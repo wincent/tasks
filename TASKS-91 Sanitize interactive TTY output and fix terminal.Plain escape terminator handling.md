@@ -1,6 +1,6 @@
 # TASKS-91: Sanitize interactive TTY output and fix terminal.Plain escape terminator handling
 
-Status: active
+Status: merged
 
 ## Description
 
