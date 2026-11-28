@@ -1,6 +1,6 @@
 # TASKS-93: Fix bare-repo verbose listing, open-task empty-state hint, and tasks close lock ordering
 
-Status: open
+Status: active
 
 ## Description
 
