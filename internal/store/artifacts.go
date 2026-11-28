@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/wincent/tasks/internal/git"
@@ -21,9 +22,16 @@ func (store *Store) ArtifactPath(task Task, name string) string {
 }
 
 func validArtifactName(name string) bool {
-	return name != "" && name != "." && name != ".." && utf8.ValidString(name) &&
-		!strings.ContainsAny(name, "/\\\x00\n\r") && !strings.EqualFold(name, ".git") &&
-		!strings.EqualFold(name, ".gitattributes")
+	if name == "" || name == "." || name == ".." || !utf8.ValidString(name) ||
+		strings.EqualFold(name, ".git") || strings.EqualFold(name, ".gitattributes") {
+		return false
+	}
+	for _, r := range name {
+		if r == '/' || r == '\\' || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }
 
 // Artifacts lists committed filenames, not untracked or staged worktree edits.

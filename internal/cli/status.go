@@ -67,13 +67,13 @@ func statusTask(directory string, tasks *store.Store, a arguments, streams IO) e
 	for _, task := range result.Tasks {
 		fmt.Fprintf(streams.Out, "%s  %s  %s\n", p.paint(tasks.Prefix.ID(task.Number), "4"), p.status(task.Status), p.paint(task.Title, "3"))
 		if task.Worktree != "" {
-			fmt.Fprintln(streams.Out, "  Checkout:", task.Worktree)
+			fmt.Fprintln(streams.Out, "  Checkout:", p.inline(task.Worktree))
 		}
 		if task.Session != "" {
-			fmt.Fprintln(streams.Out, "  Session:", task.Session)
+			fmt.Fprintln(streams.Out, "  Session:", p.inline(task.Session))
 		}
 		if task.Reason != "" {
-			fmt.Fprintln(streams.Out, "  "+task.Reason)
+			fmt.Fprintln(streams.Out, "  "+p.text(task.Reason))
 		}
 	}
 	if err == nil && !result.Merging && len(result.Tasks) == 0 {

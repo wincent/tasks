@@ -215,7 +215,11 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 	}
 
 	diagnostics := streams.presentation(streams.Err)
-	fmt.Fprintf(streams.Err, "%s\nTopic: %s\nCheckout: %s\nSession: %s\n", diagnostics.task(task.ID(), task.Title, ": "), target, root, record.SessionFile)
+	fmt.Fprintf(streams.Err, "%s\nTopic: %s\nCheckout: %s\nSession: %s\n",
+		diagnostics.task(task.ID(), task.Title, ": "),
+		diagnostics.inline(string(target)),
+		diagnostics.inline(root),
+		diagnostics.inline(record.SessionFile))
 	prompt := launchPrompt(task, interactive, a.value("--prompt"))
 	argv := []string{executable, "--session", record.SessionFile}
 	progress := &piProgress{out: streams.Out, env: streams.Env}
@@ -289,7 +293,7 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 			return err
 		}
 		p.printTaskHeadline(task, "✅", "", " "+p.paint("closed without changes", "1;32")+".")
-		fmt.Fprintf(streams.Out, "Checkout: %s; session: %s\n", root, record.SessionFile)
+		fmt.Fprintf(streams.Out, "Checkout: %s; session: %s\n", p.inline(root), p.inline(record.SessionFile))
 		return nil
 	}
 	if interactive || a.flags["--no-merge"] {
@@ -297,7 +301,7 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 			return err
 		}
 		p.printTaskHeadline(task, "✅", "", " "+p.paint("ready for review", "1;32")+".")
-		fmt.Fprintf(streams.Out, "Checkout: %s; session: %s\n", root, record.SessionFile)
+		fmt.Fprintf(streams.Out, "Checkout: %s; session: %s\n", p.inline(root), p.inline(record.SessionFile))
 		return nil
 	}
 	return mergeWork(ctx, repo, directory, cwd, prefix, defaultTarget, n, root, target, streams)

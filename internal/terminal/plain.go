@@ -5,8 +5,9 @@ import (
 	"unicode"
 )
 
-// Plain removes terminal controls, including OSC links/titles and incomplete
-// escape sequences. Newlines and tabs remain usable in redirected diagnostics.
+// Plain removes terminal controls, including 7-bit and 8-bit CSI/OSC/DCS/APC/PM/SOS
+// sequences and incomplete escape sequences. Newlines and tabs remain usable in
+// redirected diagnostics.
 func Plain(text string) string {
 	var out strings.Builder
 	state := byte(0)
@@ -14,36 +15,56 @@ func Plain(text string) string {
 		switch state {
 		case 1:
 			switch r {
-			case '[':
+			case 27:
+				state = 1
+			case '[', 0x9b:
 				state = 2
-			case ']', 'P', '^', '_', 'X':
+			case ']', 'P', '^', '_', 'X', 0x90, 0x98, 0x9d, 0x9e, 0x9f:
 				state = 3
 			default:
 				state = 0
 			}
 			continue
 		case 2:
-			if r >= 0x40 && r <= 0x7e {
+			switch {
+			case r == 27:
+				state = 1
+			case r == 0x9b:
+				state = 2
+			case r == 0x90 || r == 0x98 || r == 0x9d || r == 0x9e || r == 0x9f:
+				state = 3
+			case r >= 0x40 && r <= 0x7e:
 				state = 0
 			}
 			continue
 		case 3:
-			if r == 7 {
+			switch r {
+			case 7, 0x9c:
 				state = 0
-			} else if r == 27 {
+			case 27:
 				state = 4
 			}
 			continue
 		case 4:
-			if r == '\\' {
+			switch r {
+			case '\\', 7, 0x9c:
 				state = 0
-			} else {
+			case 27:
+				state = 4
+			default:
 				state = 3
 			}
 			continue
 		}
-		if r == 27 {
+		switch r {
+		case 27:
 			state = 1
+			continue
+		case 0x9b:
+			state = 2
+			continue
+		case 0x90, 0x98, 0x9d, 0x9e, 0x9f:
+			state = 3
 			continue
 		}
 		if r == '\n' || r == '\t' || !unicode.IsControl(r) {

@@ -159,11 +159,11 @@ func printTaskListing(p presentation, tasks *store.Store, selected []store.Task,
 		for _, activity := range task.Activity {
 			suffix := ""
 			if activity.SessionFile != "" {
-				suffix = "; Pi session: " + activity.SessionFile
+				suffix = "; Pi session: " + p.inline(activity.SessionFile)
 			} else if activity.SessionID != nil {
-				suffix = "; Pi session: " + *activity.SessionID
+				suffix = "; Pi session: " + p.inline(*activity.SessionID)
 			}
-			if _, err := fmt.Fprintf(p.out, "  Worktree: %s%s\n", activity.Worktree, suffix); err != nil {
+			if _, err := fmt.Fprintf(p.out, "  Worktree: %s%s\n", p.inline(activity.Worktree), suffix); err != nil {
 				return err
 			}
 		}

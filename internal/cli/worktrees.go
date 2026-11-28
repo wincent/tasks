@@ -14,6 +14,7 @@ import (
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/store"
+	"github.com/wincent/tasks/internal/terminal"
 )
 
 func resolvePath(path string) (string, error) {
@@ -198,6 +199,9 @@ func printTaskWorktree(repo *git.Repository, cwd, directory string, prefix store
 	relative, err := filepath.Rel(caller, source.Paths.WorkDir)
 	if err != nil {
 		return err
+	}
+	if terminal.IsTerminal(out) {
+		relative = withoutControls(terminal.Plain(relative))
 	}
 	_, err = fmt.Fprintln(out, relative)
 	return err

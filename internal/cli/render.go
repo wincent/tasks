@@ -15,7 +15,8 @@ import (
 )
 
 func renderMarkdown(ctx context.Context, cwd, content string, raw bool, streams IO) error {
-	if !raw && terminal.IsTerminal(streams.Out) {
+	interactive := !raw && terminal.IsTerminal(streams.Out)
+	if interactive {
 		if binary, err := streams.lookPath("glow"); err == nil {
 			command := exec.CommandContext(ctx, binary, "-")
 			command.Dir = cwd
@@ -26,9 +27,14 @@ func renderMarkdown(ctx context.Context, cwd, content string, raw bool, streams 
 			if err := command.Run(); err == nil {
 				return nil
 			} else {
-				fmt.Fprintf(streams.Err, "tasks: glow failed (%v); showing raw Markdown\n", err)
+				errText := err.Error()
+				if terminal.IsTerminal(streams.Err) {
+					errText = terminal.Plain(errText)
+				}
+				fmt.Fprintf(streams.Err, "tasks: glow failed (%s); showing raw Markdown\n", errText)
 			}
 		}
+		content = terminal.Plain(content)
 	}
 	_, err := fmt.Fprint(streams.Out, content)
 	return err
@@ -42,11 +48,24 @@ type presentation struct {
 	styled      bool
 }
 
-func (p presentation) paint(value, code string) string {
+func (p presentation) inline(value string) string {
 	if p.interactive {
-		// Don't interpret control characters from task titles or other data.
-		value = withoutControls(value)
+		// Don't interpret escape sequences or control characters from task
+		// titles, paths, or other data.
+		return withoutControls(terminal.Plain(value))
 	}
+	return value
+}
+
+func (p presentation) text(value string) string {
+	if p.interactive {
+		return terminal.Plain(value)
+	}
+	return value
+}
+
+func (p presentation) paint(value, code string) string {
+	value = p.inline(value)
 	if p.styled && code != "" && value != "" {
 		return "\x1b[" + code + "m" + value + "\x1b[0m"
 	}

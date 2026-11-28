@@ -67,6 +67,7 @@ func cleanupTask(ctx context.Context, cwd string, repo *git.Repository, a argume
 		return err
 	}
 	matches := func(n int) bool { return n != 0 && (a.number() == 0 || a.number() == n) }
+	p := streams.presentation(streams.Out)
 	previewRemovals := 0
 	attempt := func(n int, label string, clean func() error) bool {
 		err := func() error {
@@ -87,13 +88,14 @@ func cleanupTask(ctx context.Context, cwd string, repo *git.Repository, a argume
 			}
 			return clean()
 		}()
+		display := p.inline(label)
 		switch {
 		case err != nil:
-			fmt.Fprintf(streams.Out, "Keep %s: %v\n", label, err)
+			fmt.Fprintf(streams.Out, "Keep %s: %s\n", display, p.text(err.Error()))
 		case apply:
-			fmt.Fprintln(streams.Out, "Removed", label)
+			fmt.Fprintln(streams.Out, "Removed", display)
 		default:
-			fmt.Fprintln(streams.Out, "Would remove", label)
+			fmt.Fprintln(streams.Out, "Would remove", display)
 			previewRemovals++
 		}
 		return err == nil

@@ -21,7 +21,7 @@ This command does not fetch, push, or reset the branch.`,
 				return err
 			}
 			defer tasks.Close()
-			_, err = fmt.Fprintln(streams.Out, tasks.Path)
+			_, err = fmt.Fprintln(streams.Out, streams.presentation(streams.Out).inline(tasks.Path))
 			return err
 		}),
 	})

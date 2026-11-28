@@ -231,3 +231,132 @@ func TestScanCRLFTaskFiles(t *testing.T) {
 		})
 	}
 }
+
+func TestValidTitleAndArtifactNameRejectControls(t *testing.T) {
+	t.Parallel()
+	for _, valid := range []string{"Simple title", "Unicode title — café"} {
+		if !ValidTitle(valid) {
+			t.Errorf("ValidTitle(%q) = false; want true", valid)
+		}
+	}
+	for _, invalid := range []string{
+		"",
+		" leading",
+		"trailing ",
+		"slash/title",
+		`back\slash`,
+		"nul\x00title",
+		"bel\x07title",
+		"tab\ttitle",
+		"lf\ntitle",
+		"cr\rtitle",
+		"esc\x1b[31mtitle",
+		"del\x7ftitle",
+		"c1-pad\u0080title",
+		"c1-nel\u0085title",
+		"c1-csi\u009b31mtitle",
+		"c1-osc\u009d0;title\u009c",
+		"c1-apc\u009ftitle",
+		"bad-utf8-\xff",
+	} {
+		if ValidTitle(invalid) {
+			t.Errorf("ValidTitle(%q) = true; want false", invalid)
+		}
+	}
+
+	for _, valid := range []string{"result.json", "z result.json", "report-ü.txt"} {
+		if !validArtifactName(valid) {
+			t.Errorf("validArtifactName(%q) = false; want true", valid)
+		}
+	}
+	for _, invalid := range []string{
+		"",
+		".",
+		"..",
+		".git",
+		".GIT",
+		".gitattributes",
+		"dir/file",
+		`dir\file`,
+		"nul\x00.txt",
+		"bel\x07.txt",
+		"tab\t.txt",
+		"lf\n.txt",
+		"cr\r.txt",
+		"esc\x1b[31m.txt",
+		"del\x7f.txt",
+		"c1-pad\u0080.txt",
+		"c1-nel\u0085.txt",
+		"c1-csi\u009b31m.txt",
+		"c1-osc\u009d0;evil\u009c.txt",
+		"c1-apc\u009f.txt",
+		"bad-utf8-\xff.txt",
+	} {
+		if validArtifactName(invalid) {
+			t.Errorf("validArtifactName(%q) = true; want false", invalid)
+		}
+	}
+}
+
+func TestReadRejectsInvalidCommittedTitle(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		filename string
+	}{
+		{"c0-esc", "EXAMPLE-1 Bad\x1b[31mTitle.md"},
+		{"c1-csi", "EXAMPLE-1 Bad\u009b31mTitle.md"},
+		{"c1-osc", "EXAMPLE-1 Bad\u009d0;evil\u009cTitle.md"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo, err := git.Init(filepath.Join(t.TempDir(), "repository"), "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(repo.Close)
+
+			content := "# EXAMPLE-1: Evil\n\nStatus: open\n"
+			blob, err := repo.WriteBlob([]byte(content))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tree, err := repo.WriteTree([]git.TreeEntry{{Name: tc.filename, ID: blob, Mode: 0100644}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			revision, err := repo.WriteCommit(tree, nil, signature, signature, "tasks\n")
+			if err != nil {
+				t.Fatal(err)
+			}
+			publish(t, repo, Branch, revision, git.ID{})
+			path := t.TempDir()
+			mustWrite(t, filepath.Join(path, tc.filename), []byte(content))
+
+			for _, mode := range []struct {
+				name        string
+				prospective bool
+				revision    git.ID
+			}{
+				{"checkout", false, git.ID{}},
+				{"tree", true, revision},
+			} {
+				t.Run(mode.name, func(t *testing.T) {
+					s := Store{Prefix: "EXAMPLE", Path: path, Repository: repo, prospective: mode.prospective, revision: mode.revision}
+					if _, err := s.Read(1); err == nil || !strings.Contains(err.Error(), "invalid task title") {
+						t.Fatalf("Read(1) error = %v; want invalid task title", err)
+					}
+					if _, err := s.ReadForDisplay(1); err == nil || !strings.Contains(err.Error(), "invalid task title") {
+						t.Fatalf("ReadForDisplay(1) error = %v; want invalid task title", err)
+					}
+					if _, err := s.ReadLatest(); err == nil || !strings.Contains(err.Error(), "invalid task title") {
+						t.Fatalf("ReadLatest() error = %v; want invalid task title", err)
+					}
+					if _, err := s.Scan(true); err == nil || !strings.Contains(err.Error(), "invalid task title") {
+						t.Fatalf("Scan() error = %v; want invalid task title", err)
+					}
+				})
+			}
+		})
+	}
+}

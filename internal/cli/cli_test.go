@@ -76,6 +76,7 @@ func TestWriteError(t *testing.T) {
 		{"reported", reported, ""},
 		{"reported joined with nil", errors.Join(errors.Join(reported, nil), nil), ""},
 		{"reported joined with extra", errors.Join(reported, errors.New("save failed")), "tasks: save failed\n"},
+		{"non-terminal preserves raw bytes", errors.New("bad \x1b]52;c;ZGF0YQ==\x07\u009b31mpath\x1b[0m"), "tasks: bad \x1b]52;c;ZGF0YQ==\x07\u009b31mpath\x1b[0m\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -83,6 +84,46 @@ func TestWriteError(t *testing.T) {
 			WriteError(&buf, tc.err)
 			if buf.String() != tc.want {
 				t.Errorf("WriteError(%v) = %q; want %q", tc.err, buf.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestWriteErrorSanitizesTerminalOutput(t *testing.T) {
+	t.Parallel()
+	reported := &reportedError{err: errors.New("already shown")}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "strips ansi osc dcs c1 and cr",
+			err:  errors.New("bad \x1b[31m\x1b]52;c;ZGF0YQ==\x07\x1bPtmux;\x1b\x1b]0;t\x07\x1b\\\u009b31m\u009d0;x\u009c\rpath\x1b[0m"),
+			want: "tasks: bad path\n",
+		},
+		{
+			name: "preserves newlines in joined errors",
+			err:  errors.Join(errors.New("line \x1b[31mone\x1b[0m"), errors.New("line \u009b32mtwo\u009b0m")),
+			want: "tasks: line one\nline two\n",
+		},
+		{
+			name: "unterminated escape keeps trailing newline",
+			err:  errors.New("bad \x1b]0;unterminated"),
+			want: "tasks: bad \n",
+		},
+		{
+			name: "reported joined with unreported sanitizes unreported",
+			err:  errors.Join(reported, errors.New("save \x1b]0;title\x1b\x1b\\failed")),
+			want: "tasks: save failed\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tty, readTTY := sizedTerminalOutput(t, 120)
+			WriteError(tty, tc.err)
+			if got := readTTY(); got != tc.want {
+				t.Errorf("WriteError(tty, %v) = %q; want %q", tc.err, got, tc.want)
 			}
 		})
 	}

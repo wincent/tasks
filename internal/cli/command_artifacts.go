@@ -11,6 +11,7 @@ import (
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/store"
+	"github.com/wincent/tasks/internal/terminal"
 )
 
 func init() {
@@ -57,10 +58,14 @@ func printArtifacts(out io.Writer, cwd string, tasks *store.Store, task store.Ta
 	if err != nil {
 		return err
 	}
+	interactive := terminal.IsTerminal(out)
 	for _, name := range names {
 		path, err := filepath.Rel(cwd, tasks.ArtifactPath(task, name))
 		if err != nil {
 			return err
+		}
+		if interactive {
+			path = withoutControls(terminal.Plain(path))
 		}
 		if _, err := fmt.Fprintln(out, path); err != nil {
 			return err

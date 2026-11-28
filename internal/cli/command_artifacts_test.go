@@ -158,3 +158,52 @@ func TestStoreArtifactsRefusesObstructions(t *testing.T) {
 		t.Fatalf("task branch moved: %v, %v", after, err)
 	}
 }
+
+func TestStoreArtifactsRejectsControlNamesAndSanitizesTTYListing(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	run(t, root, "create", "Artifacts", "--body", "Evidence")
+
+	for _, tc := range []struct {
+		name     string
+		filename string
+	}{
+		{"esc", "bad-\x1b[31m.txt"},
+		{"bel", "bad-\x07.txt"},
+		{"c1-csi", "bad-\u009b31m.txt"},
+		{"c1-osc", "bad-\u009d0;evil\u009c.txt"},
+	} {
+		t.Run("reject-"+tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.filename)
+			writeSafetyFile(t, path, "data\n")
+			fails(t, root, "invalid artifact filename", "store", "1", path)
+		})
+	}
+
+	// Defense in depth: if a repository already committed an artifact name with
+	// escape sequences, TTY listing sanitizes it while piped listing stays raw.
+	tasks, err := store.Open(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tasks.Close()
+	dirtyName := "evil-\x1b]52;c;ZGF0YQ==\x07\u009b31m.txt"
+	artifactPath := filepath.Join(tasks.Path, "storage", "EXAMPLE-1", dirtyName)
+	if err := os.MkdirAll(filepath.Dir(artifactPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeSafetyFile(t, artifactPath, "data\n")
+	systemGit(t, tasks.Path, "add", "--", "storage/EXAMPLE-1/"+dirtyName)
+	systemGit(t, tasks.Path, "commit", "-m", "commit control artifact")
+
+	gotTTY, diag, err := outputTerminalEnv(t, root, withEnv(nil, "TERM=dumb"), "store", "1")
+	if err != nil || diag != "" {
+		t.Fatalf("store list tty = %q, %q, %v", gotTTY, diag, err)
+	}
+	if strings.ContainsAny(gotTTY, "\x1b\x07\u009b") || gotTTY != "tasks/storage/EXAMPLE-1/evil-.txt\n" {
+		t.Fatalf("store list tty = %q; want sanitized path", gotTTY)
+	}
+	if gotPiped := run(t, root, "store", "1"); gotPiped != "tasks/storage/EXAMPLE-1/"+dirtyName+"\n" {
+		t.Fatalf("store list piped = %q; want raw path", gotPiped)
+	}
+}

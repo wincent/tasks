@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 func boolPtr(v bool) *bool { return &v }
@@ -250,6 +251,24 @@ func TestParseUserConfigErrors(t *testing.T) {
 		{
 			name:     "NUL byte",
 			input:    []byte("models:\n  aliases:\n    sol: foo\x00bar\n"),
+			wantLine: "line 3:",
+			wantMsg:  "control character",
+		},
+		{
+			name:     "C1 CSI control",
+			input:    []byte("models:\n  aliases:\n    sol: foo\u009b31mbar\n"),
+			wantLine: "line 3:",
+			wantMsg:  "control character",
+		},
+		{
+			name:     "C1 OSC control",
+			input:    []byte("models:\n  aliases:\n    sol: foo\u009d0;title\u009cbar\n"),
+			wantLine: "line 3:",
+			wantMsg:  "control character",
+		},
+		{
+			name:     "C1 NEL control",
+			input:    []byte("models:\n  aliases:\n    sol: foo\u0085bar\n"),
 			wantLine: "line 3:",
 			wantMsg:  "control character",
 		},
@@ -1023,13 +1042,19 @@ func TestFormatUserConfig(t *testing.T) {
 				"'quoted'":  " leading-and-trailing ",
 				`"dq"`:      "tab\there",
 				"esc":       "a\x1b\"b\\c\x01\x7f",
+				"c1":        "a\u0080\u0085\u009b31m\u009d0;title\u009c\u009fz",
 				"unicode":   "provider/modèl-é",
 				"plain-ish": "it's:low",
 			},
 		}
 		got := formatUserConfig(cfg)
-		if strings.ContainsAny(got, "\x1b\x01\x7f") {
-			t.Fatalf("formatted config must not contain raw control characters: %q", got)
+		for _, r := range got {
+			if r != '\n' && unicode.IsControl(r) {
+				t.Fatalf("formatted config must not contain raw control rune %U: %q", r, got)
+			}
+		}
+		if !strings.Contains(got, `c1: "a\x80\x85\x9b31m\x9d0;title\x9c\x9fz"`) {
+			t.Fatalf("formatted config missing escaped C1 controls:\n%s", got)
 		}
 		parsed, err := parseUserConfig([]byte(got))
 		if err != nil {
@@ -1288,6 +1313,18 @@ func TestConfigCommand(t *testing.T) {
 		wantErr := "warning: subcommand `cofnig` does not exist; using `config` instead.\n"
 		if err != nil || out != wantOut || stderr != wantErr {
 			t.Fatalf("got out=%q stderr=%q err=%v, want out=%q stderr=%q", out, stderr, err, wantOut, wantErr)
+		}
+	})
+
+	t.Run("escapes C1 controls in config output", func(t *testing.T) {
+		t.Parallel()
+		xdg := t.TempDir()
+		writeConfig(t, filepath.Join(xdg, "tasks", "config.yml"), "models:\n  aliases:\n    c1: \"provider/\\u009b31mmodel\\x9d0;title\\x9c\"\n")
+
+		out, stderr, err := runConfig(outsideRepo, []string{"XDG_CONFIG_HOME=" + xdg}, "config")
+		wantOut := "models:\n  aliases:\n    c1: \"provider/\\x9b31mmodel\\x9d0;title\\x9c\"\n"
+		if err != nil || out != wantOut || stderr != "" {
+			t.Fatalf("got out=%q stderr=%q err=%v, want %q", out, stderr, err, wantOut)
 		}
 	})
 }

@@ -75,9 +75,8 @@ func formatYAMLScalar(s string) string {
 	}
 	var b strings.Builder
 	b.WriteByte('"')
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		switch ch {
+	for _, r := range s {
+		switch r {
 		case '"':
 			b.WriteString(`\"`)
 		case '\\':
@@ -101,10 +100,10 @@ func formatYAMLScalar(s string) string {
 		case 0x1b:
 			b.WriteString(`\e`)
 		default:
-			if ch < 0x20 || ch == 0x7f {
-				fmt.Fprintf(&b, `\x%02x`, ch)
+			if unicode.IsControl(r) {
+				fmt.Fprintf(&b, `\x%02x`, r)
 			} else {
-				b.WriteByte(ch)
+				b.WriteRune(r)
 			}
 		}
 	}
@@ -130,15 +129,14 @@ func needsYAMLQuoting(s string) bool {
 		s == "..." || strings.HasPrefix(s, "... ") || strings.HasPrefix(s, "...\t") {
 		return true
 	}
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if ch < 0x20 || ch == 0x7f {
+	for i, r := range s {
+		if unicode.IsControl(r) {
 			return true
 		}
-		if ch == '#' && i > 0 && (s[i-1] == ' ' || s[i-1] == '\t') {
+		if r == '#' && i > 0 && (s[i-1] == ' ' || s[i-1] == '\t') {
 			return true
 		}
-		if ch == ':' && (i+1 == len(s) || s[i+1] == ' ' || s[i+1] == '\t') {
+		if r == ':' && (i+1 == len(s) || s[i+1] == ' ' || s[i+1] == '\t') {
 			return true
 		}
 	}
@@ -252,10 +250,9 @@ func parseUserConfig(data []byte) (userConfig, error) {
 	for idx, rawLine := range lines {
 		lineNo := idx + 1
 		line := strings.TrimSuffix(rawLine, "\r")
-		for i := 0; i < len(line); i++ {
-			b := line[i]
-			if b == '\r' || b == 0x7f || (b < 0x20 && b != '\t') {
-				return userConfig{}, fmt.Errorf("line %d: unsupported control character 0x%02x", lineNo, b)
+		for _, r := range line {
+			if r != '\t' && unicode.IsControl(r) {
+				return userConfig{}, fmt.Errorf("line %d: unsupported control character 0x%02x", lineNo, r)
 			}
 		}
 

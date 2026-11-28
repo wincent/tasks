@@ -16,6 +16,7 @@ import (
 	"github.com/wincent/tasks/internal/process"
 	"github.com/wincent/tasks/internal/query"
 	"github.com/wincent/tasks/internal/store"
+	"github.com/wincent/tasks/internal/terminal"
 )
 
 type IO struct {
@@ -209,7 +210,7 @@ func WriteError(w io.Writer, err error) {
 	}
 	var reported *reportedError
 	if !errors.As(err, &reported) {
-		fmt.Fprintf(w, "tasks: %v\n", err)
+		writeErrorMessage(w, err)
 		return
 	}
 	if _, ok := err.(*reportedError); ok {
@@ -221,7 +222,15 @@ func WriteError(w io.Writer, err error) {
 		}
 		return
 	}
-	fmt.Fprintf(w, "tasks: %v\n", err)
+	writeErrorMessage(w, err)
+}
+
+func writeErrorMessage(w io.Writer, err error) {
+	message := err.Error()
+	if terminal.IsTerminal(w) {
+		message = terminal.Plain(message)
+	}
+	fmt.Fprintf(w, "tasks: %s\n", message)
 }
 
 // Run operates in an explicit directory and never changes the process cwd.
@@ -240,7 +249,11 @@ func Run(ctx context.Context, cwd string, args []string, streams IO) (err error)
 		return &usageError{err}
 	}
 	if c := a.correction; c.from != "" {
-		if _, err := fmt.Fprintf(streams.Err, "warning: subcommand `%s` does not exist; using `%s` instead.\n", c.from, c.to); err != nil {
+		from := c.from
+		if terminal.IsTerminal(streams.Err) {
+			from = withoutControls(terminal.Plain(from))
+		}
+		if _, err := fmt.Fprintf(streams.Err, "warning: subcommand `%s` does not exist; using `%s` instead.\n", from, c.to); err != nil {
 			return err
 		}
 	}

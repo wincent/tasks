@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/wincent/tasks/internal/git"
@@ -60,7 +61,7 @@ func ValidTitle(title string) bool {
 		return false
 	}
 	for _, r := range title {
-		if r < 32 || r == 127 || r == '/' || r == '\\' {
+		if unicode.IsControl(r) || r == '/' || r == '\\' {
 			return false
 		}
 	}
@@ -208,11 +209,14 @@ func (store *Store) read(number int, includeArchived, forDisplay bool) (Task, er
 	}
 	entry := selected[0]
 	path := filepath.Join(store.Path, entry.name)
+	match := store.matchTicket(filepath.Base(entry.name))
+	if !ValidTitle(match[3]) {
+		return Task{}, fmt.Errorf("%s: invalid task title", path)
+	}
 	data, err := store.readTaskEntry(entry, store.prospective, true)
 	if err != nil {
 		return Task{}, fmt.Errorf("%s: %w", path, err)
 	}
-	match := store.matchTicket(filepath.Base(entry.name))
 	return Task{Number: number, Title: match[3], Path: path, Content: string(data), Archived: filepath.Dir(entry.name) != "."}, nil
 }
 

@@ -162,7 +162,8 @@ func editTask(ctx context.Context, cwd string, repo *git.Repository, prefix stor
 		if saved {
 			os.RemoveAll(directory)
 		} else {
-			fmt.Fprintf(streams.Err, "Task edit was not completed; draft retained at %s\n", draft)
+			errP := streams.presentation(streams.Err)
+			fmt.Fprintf(streams.Err, "Task edit was not completed; draft retained at %s\n", errP.inline(draft))
 		}
 	}()
 	if err := os.WriteFile(draft, []byte(task.Content), 0600); err != nil {

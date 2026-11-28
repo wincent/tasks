@@ -239,3 +239,157 @@ func TestTaskStatusPresentation(t *testing.T) {
 		})
 	}
 }
+
+func TestTerminalSanitizationAcrossStatusListingCleanupAndLaunch(t *testing.T) {
+	t.Parallel()
+
+	t.Run("status and verbose listing", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t)
+		path := strings.TrimSpace(run(t, root, "create", "Session controls", "--body", "details"))
+		content := strings.Replace(run(t, root, "show", "1", "--raw"), "Status: open", "Status: blocked", 1)
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := stateDirectory(paths)
+		dirtyWorktree := filepath.Join(root, "wt-\x1b]52;c;ZGF0YQ==\x07\u009b31m1\x1b[0m")
+		dirtySession := filepath.Join(root, "sess-\x1b]0;title\x1b\x1b\\\u009d0;x\u009c.jsonl")
+		dirtyReason := "failed \x1b[31m\x1bPtmux;\x1b\x1b]0;t\x07\x1b\\\rnow\nline \u009b32mtwo\u009b0m"
+		if err := writeTaskSession(dir, 1, taskSession{
+			Worktree:    dirtyWorktree,
+			SessionFile: dirtySession,
+			Reason:      dirtyReason,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		env := withEnv(nil, "TERM=dumb")
+		// Interactive TTY sanitizes status output.
+		gotStatus, diag, err := outputTerminalEnv(t, root, env, "status")
+		if err != nil || diag != "" {
+			t.Fatalf("status tty = %q, %q, %v", gotStatus, diag, err)
+		}
+		wantStatus := "EXAMPLE-1  blocked  Session controls\n" +
+			"  Checkout: " + filepath.Join(root, "wt-1") + "\n" +
+			"  Session: " + filepath.Join(root, "sess-.jsonl") + "\n" +
+			"  failed now\nline two\n"
+		if gotStatus != wantStatus {
+			t.Fatalf("status tty =\n%q\nwant:\n%q", gotStatus, wantStatus)
+		}
+		// Piped status preserves raw bytes.
+		pipedStatus := run(t, root, "status")
+		if !strings.Contains(pipedStatus, dirtyWorktree) || !strings.Contains(pipedStatus, dirtySession) || !strings.Contains(pipedStatus, dirtyReason) {
+			t.Fatalf("piped status altered fields: %q", pipedStatus)
+		}
+		// JSON on TTY preserves machine-readable values.
+		jsonStatus, diag, err := outputTerminalEnv(t, root, env, "status", "--json")
+		if err != nil || diag != "" || jsonStatus != run(t, root, "status", "--json") {
+			t.Fatalf("status --json tty = %q, %q, %v", jsonStatus, diag, err)
+		}
+
+		// Interactive TTY sanitizes verbose listing worktree and session fields.
+		gotList, diag, err := outputTerminalEnv(t, root, env, "list", "all", "--verbose")
+		if err != nil || diag != "" {
+			t.Fatalf("list --verbose tty = %q, %q, %v", gotList, diag, err)
+		}
+		wantList := "EXAMPLE-1  blocked  Session controls (M)\n" +
+			"  Worktree: wt-1; Pi session: " + filepath.Join(root, "sess-.jsonl") + "\n"
+		if gotList != wantList {
+			t.Fatalf("list --verbose tty =\n%q\nwant:\n%q", gotList, wantList)
+		}
+		// Piped verbose listing preserves raw bytes.
+		pipedList := run(t, root, "list", "all", "--verbose")
+		if !strings.Contains(pipedList, "wt-\x1b]52;c;ZGF0YQ==\x07\u009b31m1\x1b[0m") || !strings.Contains(pipedList, dirtySession) {
+			t.Fatalf("piped list --verbose altered fields: %q", pipedList)
+		}
+		// JSON on TTY preserves machine-readable values.
+		jsonList, diag, err := outputTerminalEnv(t, root, env, "list", "all", "--verbose", "--json")
+		if err != nil || diag != "" || jsonList != run(t, root, "list", "all", "--verbose", "--json") {
+			t.Fatalf("list --verbose --json tty = %q, %q, %v", jsonList, diag, err)
+		}
+	})
+
+	t.Run("cleanup", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t)
+		run(t, root, "create", "Cleanup escape", "--body", "details")
+		head, err := repo.Head()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dirtyCheckout := filepath.Join(root, ".agent-worktrees", "wt-\x1b]52;c;ZGF0YQ==\x07\u009b31m1\x1b[0m")
+		if err := os.MkdirAll(filepath.Dir(dirtyCheckout), 0755); err != nil {
+			t.Fatal(err)
+		}
+		systemGit(t, root, "worktree", "add", "-b", "task/example-1-1", dirtyCheckout, head.ID.String())
+		// Put a nested .git directory with an escape sequence in its name so Keep prints an error with escapes too.
+		nested := filepath.Join(dirtyCheckout, "sub-\x1b]0;evil\x1b\x1b\\dir", ".git")
+		if err := os.MkdirAll(nested, 0755); err != nil {
+			t.Fatal(err)
+		}
+
+		env := withEnv(nil, "TERM=dumb")
+		gotTTY, _, err := outputTerminalEnv(t, root, env, "cleanup", "1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.ContainsAny(gotTTY, "\x1b\x07\u009b") {
+			t.Fatalf("cleanup tty leaked escape/control bytes: %q", gotTTY)
+		}
+		if !strings.Contains(gotTTY, "Keep "+filepath.Join(root, ".agent-worktrees", "wt-1")+": nested Git repository at "+filepath.Join(root, ".agent-worktrees", "wt-1", "sub-dir")) {
+			t.Fatalf("cleanup tty unexpected output: %q", gotTTY)
+		}
+		piped := run(t, root, "cleanup", "1")
+		if !strings.Contains(piped, dirtyCheckout) {
+			t.Fatalf("piped cleanup altered checkout path: %q", piped)
+		}
+	})
+
+	t.Run("launch diagnostics and completion", func(t *testing.T) {
+		t.Parallel()
+		wf := taskWorkflowFixture(t)
+		run(t, wf.root, "create", "Launch escape", "--body", "details")
+		head, err := wf.repo.Head()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dirtyCheckout := filepath.Join(wf.root, ".agent-worktrees", "wt-\x1b]52;c;ZGF0YQ==\x07\u009b31m1\x1b[0m")
+		if err := os.MkdirAll(filepath.Dir(dirtyCheckout), 0755); err != nil {
+			t.Fatal(err)
+		}
+		systemGit(t, wf.root, "worktree", "add", "-b", "task/example-1-1", dirtyCheckout, head.ID.String())
+
+		out, readOut := sizedTerminalOutput(t, 120)
+		diag, readDiag := sizedTerminalOutput(t, 120)
+		runner := piFixture(func(_ context.Context, child process.Command) process.Result {
+			commitImplementation(t, piWorktree(t, child), "change.txt", "ok\n")
+			return process.Result{}
+		})
+		err = Run(context.Background(), wf.root, []string{"run", "1", "--worktree", dirtyCheckout, "--no-merge"}, IO{
+			Out:    out,
+			Err:    diag,
+			Runner: runner,
+			Env:    withEnv(wf.env, "TERM=dumb"),
+		})
+		gotOut, gotErr := readOut(), readDiag()
+		if err != nil {
+			t.Fatalf("run failed: %v\nout=%q\nerr=%q", err, gotOut, gotErr)
+		}
+		for label, text := range map[string]string{"stdout": gotOut, "stderr": gotErr} {
+			if strings.ContainsAny(text, "\x1b\x07\u009b") {
+				t.Fatalf("launch %s on tty leaked escape/control bytes: %q", label, text)
+			}
+		}
+		cleanCheckout := filepath.Join(wf.root, ".agent-worktrees", "wt-1")
+		if !strings.Contains(gotErr, "Checkout: "+cleanCheckout+"\n") {
+			t.Fatalf("launch stderr missing sanitized checkout: %q", gotErr)
+		}
+		if !strings.Contains(gotOut, "Checkout: "+cleanCheckout+"; session: ") {
+			t.Fatalf("launch stdout missing sanitized checkout: %q", gotOut)
+		}
+	})
+}

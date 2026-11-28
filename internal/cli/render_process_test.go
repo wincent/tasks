@@ -213,3 +213,67 @@ func TestActualTerminalListOverviewAndJSONColorPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestRenderMarkdownFallbackSanitizesTerminal(t *testing.T) {
+	t.Parallel()
+	_, root := fixture(t)
+	path := strings.TrimSpace(run(t, root, "create", "Escape test", "--body", "text"))
+	raw := "# Safe\n\n\x1b[31mred\x1b[0m \x1b]52;c;ZGF0YQ==\x07\x1bPtmux;\x1b\x1b]0;title\x1b\x1b\\\x1b\\\u009b32mgreen\u009b0m \u009d0;evil\u009c\rvisible\n"
+	sanitized := "# Safe\n\nred green visible\n"
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("tty without glow sanitizes", func(t *testing.T) {
+		t.Parallel()
+		env := withEnv(nil, "PATH="+t.TempDir())
+		got, diagnostic, err := outputTerminalEnv(t, root, env, "show", "1")
+		if err != nil || diagnostic != "" || got != sanitized {
+			t.Fatalf("show tty fallback = %q, %q, %v; want %q", got, diagnostic, err, sanitized)
+		}
+	})
+
+	t.Run("tty when glow fails sanitizes", func(t *testing.T) {
+		t.Parallel()
+		tools := t.TempDir()
+		executable, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		capture := filepath.Join(t.TempDir(), "capture")
+		script := "#!/bin/sh\nexec '" + strings.ReplaceAll(executable, "'", "'\\''") + "' -test.run=^TestGlowProcess$ -- \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(tools, "glow"), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		env := withEnv(nil,
+			"TASK_TEST_GLOW_HELPER=1",
+			"TASK_TEST_GLOW_CAPTURE="+capture,
+			"TASK_TEST_GLOW_MODE=fail",
+			"PATH="+tools,
+		)
+		got, diagnostic, err := outputTerminalEnv(t, root, env, "show", "1")
+		if err != nil || !strings.Contains(diagnostic, "glow failed") || got != sanitized {
+			t.Fatalf("show tty glow-fail fallback = %q, %q, %v; want %q", got, diagnostic, err, sanitized)
+		}
+	})
+
+	t.Run("tty raw preserves bytes", func(t *testing.T) {
+		t.Parallel()
+		env := withEnv(nil, "PATH="+t.TempDir())
+		got, diagnostic, err := outputTerminalEnv(t, root, env, "show", "1", "--raw")
+		// PTY line discipline translates \n -> \r\n and outputTerminalEnv normalizes \r\n -> \n,
+		// so assert the escape sequences themselves are preserved verbatim.
+		if err != nil || diagnostic != "" || !strings.Contains(got, "\x1b[31mred\x1b[0m") || !strings.Contains(got, "\x1b]52;c;ZGF0YQ==\x07") || !strings.Contains(got, "\u009b32mgreen\u009b0m") {
+			t.Fatalf("show --raw on tty = %q, %q, %v", got, diagnostic, err)
+		}
+	})
+
+	t.Run("piped preserves exact bytes", func(t *testing.T) {
+		t.Parallel()
+		var out, diag bytes.Buffer
+		err := Run(context.Background(), root, []string{"show", "1"}, IO{In: strings.NewReader(""), Out: &out, Err: &diag, Env: withEnv(nil, "PATH="+t.TempDir())})
+		if err != nil || diag.String() != "" || out.String() != raw {
+			t.Fatalf("piped show = %q, %q, %v; want %q", out.String(), diag.String(), err, raw)
+		}
+	})
+}

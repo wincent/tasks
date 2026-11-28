@@ -121,7 +121,7 @@ func mergeWork(ctx context.Context, repo *git.Repository, directory, cwd string,
 	}
 	if !already {
 		p := streams.presentation(streams.Err)
-		p.printTaskHeadline(task, "🔄", p.paint("Merging", "1;36")+" ", fmt.Sprintf(" into local %s...", target))
+		p.printTaskHeadline(task, "🔄", p.paint("Merging", "1;36")+" ", fmt.Sprintf(" into local %s...", p.inline(string(target))))
 		if err := publishMerge(ctx, repo, source, task, prefix, defaultTarget, target, base, streams); err != nil {
 			if saved == nil || (source.Paths.WorkDir != "" && source.Paths.WorkDir != saved.Worktree) {
 				saved = &taskSession{Worktree: source.Paths.WorkDir, Branch: source.Head.Branch}
@@ -154,10 +154,11 @@ func mergeWork(ctx context.Context, repo *git.Repository, directory, cwd string,
 	if err := setResultForTopic(finish, repo, prefix, defaultTarget, n, "merged", "", target); err != nil {
 		return fmt.Errorf("%s is in local %s, but recording the result failed; rerun `tasks merge %d`: %w", task.ID(), target, n, err)
 	}
+	errP := streams.presentation(streams.Err)
 	if saved != nil && saved.Reason != "" && (saved.Branch == "" || saved.Branch == source.Head.Branch) {
 		saved.Reason = ""
 		if err := writeTaskSession(directory, n, *saved); err != nil {
-			fmt.Fprintf(streams.Err, "Could not clear the saved failure reason locally: %v\n", err)
+			fmt.Fprintf(streams.Err, "Could not clear the saved failure reason locally: %s\n", errP.text(err.Error()))
 		}
 	}
 	p := streams.presentation(streams.Out)
@@ -172,7 +173,7 @@ func mergeWork(ctx context.Context, repo *git.Repository, directory, cwd string,
 			}
 		}
 		if err != nil {
-			fmt.Fprintf(streams.Err, "Kept checkout %s: %v\n", source.Paths.WorkDir, err)
+			fmt.Fprintf(streams.Err, "Kept checkout %s: %s\n", errP.inline(source.Paths.WorkDir), errP.text(err.Error()))
 		}
 	}
 	return nil
@@ -363,7 +364,8 @@ func publishMerge(ctx context.Context, repo *git.Repository, source checkout, ta
 	}
 	if destinationRepo != nil {
 		if err := hook(ctx, destinationRepo, "post-merge", []string{"0"}, streams); err != nil {
-			fmt.Fprintf(streams.Err, "Local %s was updated, but post-merge failed: %v\n", target, err)
+			errP := streams.presentation(streams.Err)
+			fmt.Fprintf(streams.Err, "Local %s was updated, but post-merge failed: %s\n", errP.inline(string(target)), errP.text(err.Error()))
 		}
 	}
 	return nil
@@ -394,7 +396,8 @@ func buildMerge(ctx context.Context, repo *git.Repository, source checkout, task
 	}
 	defer func() {
 		if e := repo.RemoveWorktree(scratch.Name, scratch.Paths, scratch.Head, false); e != nil {
-			fmt.Fprintf(streams.Err, "Kept temporary merge checkout %s: %v\n", scratch.Paths.WorkDir, e)
+			errP := streams.presentation(streams.Err)
+			fmt.Fprintf(streams.Err, "Kept temporary merge checkout %s: %s\n", errP.inline(scratch.Paths.WorkDir), errP.text(e.Error()))
 		}
 	}()
 	merge, _, err := openCheckout(scratch)
