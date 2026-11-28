@@ -1,6 +1,6 @@
 # TASKS-94: Speed up signing, tail, process, store, and git tests by removing sleeps, repo setup, and oversized loops
 
-Status: active
+Status: merged
 
 ## Description
 
