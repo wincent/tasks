@@ -33,12 +33,14 @@ func TestProcessHelper(t *testing.T) {
 	os.Exit(8)
 }
 func TestNativeProcessExitSignalsAndCancellation(t *testing.T) {
+	t.Parallel()
 	binary, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, mode := range []string{"success", "failure", "signal", "wait"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			if mode == "wait" {
@@ -58,6 +60,7 @@ func TestNativeProcessExitSignalsAndCancellation(t *testing.T) {
 	}
 }
 func TestProcessErrorsKeepDiagnostics(t *testing.T) {
+	t.Parallel()
 	result := (Native{}).Run(context.Background(), Command{Args: []string{"/nonexistent/task-validator"}})
 	if result.Code != 127 || result.Err == nil {
 		t.Fatal(result)

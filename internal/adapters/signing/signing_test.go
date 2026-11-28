@@ -158,41 +158,60 @@ func TestSigningKeyFallbackAndSSHDefaultCommand(t *testing.T) {
 
 func TestMergeVerificationGPGAndX509TrustStatuses(t *testing.T) {
 	t.Parallel()
-	for _, format := range []string{"openpgp", "x509"} {
-		for _, status := range []string{"GOODSIG", "BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "absent", "duplicate"} {
-			for _, level := range trustNames {
-				t.Run(format+"/"+status+"/"+level, func(t *testing.T) {
-					p := policy(format)
-					a := Adapter{Runner: runnerFunc(func(_ context.Context, c process.Command) process.Result {
-						if c.Args[0] != p.Programs[format] {
-							t.Fatal(c.Args)
-						}
-						data, err := io.ReadAll(c.In)
-						if err != nil || string(data) != payload {
-							t.Fatalf("payload %q %v", data, err)
-						}
-						if status != "absent" {
-							fmt.Fprintf(c.Out, "[GNUPG:] %s KEY User\n", status)
-						}
-						if status == "duplicate" {
-							fmt.Fprintln(c.Out, "[GNUPG:] GOODSIG KEY User\n[GNUPG:] GOODSIG KEY User")
-						}
-						fmt.Fprintf(c.Out, "[GNUPG:] TRUST_%s\n", strings.ToUpper(level))
-						return process.Result{}
-					})}
-					err := a.VerifyMerge(context.Background(), p, []byte(payload), []byte(armor(format)))
-					rank, _ := trust(level)
-					if (err == nil) != (status == "GOODSIG" && rank >= p.MinimumTrust) {
-						t.Fatalf("err=%v", err)
-					}
-					p.MinimumTrust = 0
-					err = a.VerifyMerge(context.Background(), p, []byte(payload), []byte(armor(format)))
-					if (err == nil) != (status == "GOODSIG") {
-						t.Fatalf("configured minimum: %v", err)
-					}
-				})
-			}
+	type verifyCase struct {
+		format, status, level string
+	}
+	cases := make([]verifyCase, 0, 8*len(trustNames)+4)
+	for _, status := range []string{"GOODSIG", "BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "absent", "duplicate"} {
+		for _, level := range trustNames {
+			cases = append(cases, verifyCase{"openpgp", status, level})
 		}
+	}
+	// OpenPGP and X.509 share status/trust parsing; cover X.509 dispatch and
+	// representative outcomes without duplicating the full 40-case matrix.
+	cases = append(cases,
+		verifyCase{"x509", "GOODSIG", "marginal"},
+		verifyCase{"x509", "GOODSIG", "never"},
+		verifyCase{"x509", "BADSIG", "ultimate"},
+		verifyCase{"x509", "duplicate", "ultimate"},
+	)
+	for _, tc := range cases {
+		t.Run(tc.format+"/"+tc.status+"/"+tc.level, func(t *testing.T) {
+			t.Parallel()
+			p := policy(tc.format)
+			a := Adapter{Runner: runnerFunc(func(_ context.Context, c process.Command) process.Result {
+				if c.Args[0] != p.Programs[tc.format] {
+					t.Fatal(c.Args)
+				}
+				hasKeyIDFormat := len(c.Args) > 1 && c.Args[1] == "--keyid-format=long"
+				if hasKeyIDFormat != (tc.format == "openpgp") {
+					t.Fatalf("unexpected args for %s: %q", tc.format, c.Args)
+				}
+				data, err := io.ReadAll(c.In)
+				if err != nil || string(data) != payload {
+					t.Fatalf("payload %q %v", data, err)
+				}
+				switch tc.status {
+				case "absent":
+				case "duplicate":
+					fmt.Fprintln(c.Out, "[GNUPG:] GOODSIG KEY User\n[GNUPG:] GOODSIG KEY User")
+				default:
+					fmt.Fprintf(c.Out, "[GNUPG:] %s KEY User\n", tc.status)
+				}
+				fmt.Fprintf(c.Out, "[GNUPG:] TRUST_%s\n", strings.ToUpper(tc.level))
+				return process.Result{}
+			})}
+			err := a.VerifyMerge(context.Background(), p, []byte(payload), []byte(armor(tc.format)))
+			rank, _ := trust(tc.level)
+			if (err == nil) != (tc.status == "GOODSIG" && rank >= p.MinimumTrust) {
+				t.Fatalf("err=%v", err)
+			}
+			p.MinimumTrust = 0
+			err = a.VerifyMerge(context.Background(), p, []byte(payload), []byte(armor(tc.format)))
+			if (err == nil) != (tc.status == "GOODSIG") {
+				t.Fatalf("configured minimum: %v", err)
+			}
+		})
 	}
 }
 
@@ -408,80 +427,78 @@ func TestSigningPolicyFileFreshnessAndFrozenCommandIncludes(t *testing.T) {
 
 func TestSigningPolicySnapshotBooleanAssignments(t *testing.T) {
 	t.Parallel()
-	for _, value := range []string{"", " = true", " = false", " = 0", " = -2", " ="} {
-		t.Run(value, func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		entry    git.ConfigurationEntry
+		wantSign bool
+	}{
+		{"implicit", git.ConfigurationEntry{Name: "commit.gpgsign"}, true},
+		{"true", git.ConfigurationEntry{Name: "commit.gpgsign", Value: "true", HasValue: true}, true},
+		{"false", git.ConfigurationEntry{Name: "commit.gpgsign", Value: "false", HasValue: true}, false},
+		{"zero", git.ConfigurationEntry{Name: "commit.gpgsign", Value: "0", HasValue: true}, false},
+		{"negative", git.ConfigurationEntry{Name: "commit.gpgsign", Value: "-2", HasValue: true}, true},
+		{"empty", git.ConfigurationEntry{Name: "commit.gpgsign", Value: "", HasValue: true}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			repo, err := git.Init(filepath.Join(t.TempDir(), "repo"), "", false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer repo.Close()
-			include := filepath.Join(t.TempDir(), "policy.config")
-			if err := os.WriteFile(include, []byte("[commit]\ngpgSign"+value+"\n[merge]\nverifySignatures = false\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			if err := repo.SetLocalConfig("include.path", include); err != nil {
-				t.Fatal(err)
-			}
-			p, err := loadPolicy(repo)
-			want := value == "" || value == " = true" || value == " = -2"
-			if err != nil || p.Sign != want || p.Verify {
+			p, err := ParsePolicy([]git.ConfigurationEntry{
+				tc.entry,
+				{Name: "merge.verifysignatures", Value: "false", HasValue: true},
+			})
+			if err != nil || p.Sign != tc.wantSign || p.Verify {
 				t.Fatalf("policy=%+v err=%v", p, err)
-			}
-			// Like Git's merge callback, reject even an overridden invalid entry.
-			if err := os.WriteFile(include, []byte("[commit]\ngpgSign = invalid\ngpgSign = false\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := loadPolicy(repo); err == nil {
-				t.Fatal("accepted shadowed invalid boolean")
 			}
 		})
 	}
+	t.Run("shadowed-invalid", func(t *testing.T) {
+		t.Parallel()
+		// Like Git's merge callback, reject even an overridden invalid entry.
+		if _, err := ParsePolicy([]git.ConfigurationEntry{
+			{Name: "commit.gpgsign", Value: "invalid", HasValue: true},
+			{Name: "commit.gpgsign", Value: "false", HasValue: true},
+		}); err == nil {
+			t.Fatal("accepted shadowed invalid boolean")
+		}
+	})
 }
 
 func TestSigningPolicyOrderedAliasesAndInvalidSettings(t *testing.T) {
 	t.Parallel()
-	repo, err := git.Init(filepath.Join(t.TempDir(), "repo"), "", false)
-	if err != nil {
-		t.Fatal(err)
+	entry := func(name, value string) git.ConfigurationEntry {
+		return git.ConfigurationEntry{Name: name, Value: value, HasValue: true}
 	}
-	defer repo.Close()
-	for _, entry := range [][2]string{{"commit.gpgsign", "true"}, {"gpg.program", "legacy"}, {"gpg.openpgp.program", "modern"}, {"gpg.format", "x509"}, {"gpg.x509.program", "x509 program"}, {"gpg.mintrustlevel", "ULTIMATE"}, {"user.signingkey", "identity"}} {
-		if err := repo.SetLocalConfig(entry[0], entry[1]); err != nil {
-			t.Fatal(err)
-		}
+	base := []git.ConfigurationEntry{
+		entry("commit.gpgsign", "true"),
+		entry("gpg.program", "legacy"),
+		entry("gpg.openpgp.program", "modern"),
+		entry("gpg.format", "x509"),
+		entry("gpg.x509.program", "x509 program"),
+		entry("gpg.mintrustlevel", "ULTIMATE"),
+		entry("user.signingkey", "identity"),
 	}
-	p, err := loadPolicy(repo)
-	if err != nil || p.Programs["openpgp"] != "modern" || p.Format != "x509" || p.MinimumTrust != 4 || p.Key != "identity" {
+	p, err := ParsePolicy(base)
+	if err != nil || p.Programs["openpgp"] != "modern" || p.Programs["x509"] != "x509 program" || p.Format != "x509" || p.MinimumTrust != 4 || p.Key != "identity" {
 		t.Fatalf("%+v %v", p, err)
 	}
-	// An included later legacy alias must override the earlier format alias.
-	include := filepath.Join(t.TempDir(), "later.config")
-	if err := os.WriteFile(include, []byte("[gpg]\nprogram = later\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := repo.SetLocalConfig("include.path", include); err != nil {
-		t.Fatal(err)
-	}
-	p, err = loadPolicy(repo)
+	// A later legacy alias must override the earlier format alias.
+	p, err = ParsePolicy(append(append([]git.ConfigurationEntry(nil), base...), entry("gpg.program", "later")))
 	if err != nil || p.Programs["openpgp"] != "later" {
 		t.Fatalf("%+v %v", p, err)
 	}
-	for _, entry := range [][2]string{{"commit.gpgsign", "invalid"}, {"merge.verifysignatures", "invalid"}, {"gpg.format", "unknown"}, {"gpg.mintrustlevel", "unknown"}} {
-		original, e := repo.Config(entry[0])
-		if git.HasCode(e, git.NotFound) {
-			original = "false"
-		} else if e != nil {
-			t.Fatal(e)
-		}
-		if err := repo.SetLocalConfig(entry[0], entry[1]); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := loadPolicy(repo); err == nil {
-			t.Fatalf("accepted %v", entry)
-		}
-		if err := repo.SetLocalConfig(entry[0], original); err != nil {
-			t.Fatal(err)
-		}
+	for _, tc := range []struct {
+		name    string
+		entries []git.ConfigurationEntry
+	}{
+		{"invalid-commit-gpgsign", []git.ConfigurationEntry{entry("commit.gpgsign", "invalid")}},
+		{"invalid-merge-verifysignatures", []git.ConfigurationEntry{entry("merge.verifysignatures", "invalid")}},
+		{"invalid-gpg-format", []git.ConfigurationEntry{entry("commit.gpgsign", "true"), entry("gpg.format", "unknown")}},
+		{"invalid-gpg-mintrustlevel", []git.ConfigurationEntry{entry("commit.gpgsign", "true"), entry("gpg.mintrustlevel", "unknown")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := ParsePolicy(tc.entries); err == nil {
+				t.Fatalf("accepted %v", tc.entries)
+			}
+		})
 	}
 }

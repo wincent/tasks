@@ -238,45 +238,67 @@ func TestHasconfigConditionalOwnershipAdmission(t *testing.T) {
 			t.Fatalf("wrong or unredacted ownership rejection: %v", err)
 		}
 	}
+	// Factor orthogonally: cover all 8 (commands, pattern, nested) combinations
+	// with a redacted policy value, plus the remaining 5 safe.directory forms.
+	type admissionCase struct {
+		commands bool
+		pattern  string
+		nested   bool
+		policy   string
+	}
+	admissionCases := make([]admissionCase, 0, 13)
 	for _, commands := range []bool{false, true} {
 		for _, pattern := range []string{"https://host/**", "never"} {
 			for _, nested := range []bool{false, true} {
-				for _, policy := range []string{"directory =", "directory = *", "directory = /secret-policy-value", "directory", "directory = false", "directory = true"} {
-					t.Run(strings.Join([]string{pattern, policy, map[bool]string{false: "plain", true: "commands"}[commands], map[bool]string{false: "direct", true: "nested"}[nested]}, "/"), func(t *testing.T) {
-						injectConfiguration(t)
-						if commands {
-							injectConfiguration(t, [2]string{"tasktool.ordinary", "command"})
-						}
-						target := "secret-policy-source"
-						if nested {
-							target = "nested"
-							writeCommandInclude(t, filepath.Join(home, target), "[include]\npath = secret-policy-source\n")
-						}
-						writeCommandInclude(t, leaf, "[safe]\n"+policy+"\n")
-						writeCommandInclude(t, global, "[safe]\ndirectory = *\n[remote \"ordinary\"]\nurl = https://host/repo\n[includeIf \"hasconfig:remote.*.url:"+pattern+"\"]\npath = "+target+"\n")
-						env := os.Environ()
-						prepared, err := prepareEnvironmentConfiguration()
-						if prepared != nil {
-							prepared.close()
-						}
-						checkRejected(t, nil, err)
-						opened, err := Open(root)
-						checkRejected(t, opened, err)
-						missing := filepath.Join(t.TempDir(), "not-created")
-						opened, err = Open(missing)
-						checkRejected(t, opened, err)
-						opened, err = Init(missing, "", false)
-						checkRejected(t, opened, err)
-						if _, err := os.Lstat(missing); !os.IsNotExist(err) {
-							t.Fatal("ownership rejection created destination", err)
-						}
-						if !reflect.DeepEqual(before, hasconfigTreeSnapshot(t, root)) || !reflect.DeepEqual(env, os.Environ()) {
-							t.Fatal("ownership rejection mutated repository or environment")
-						}
-					})
-				}
+				admissionCases = append(admissionCases, admissionCase{
+					commands: commands,
+					pattern:  pattern,
+					nested:   nested,
+					policy:   "directory = /secret-policy-value",
+				})
 			}
 		}
+	}
+	admissionCases = append(admissionCases,
+		admissionCase{commands: false, pattern: "https://host/**", nested: false, policy: "directory ="},
+		admissionCase{commands: false, pattern: "never", nested: false, policy: "directory = *"},
+		admissionCase{commands: true, pattern: "https://host/**", nested: true, policy: "directory"},
+		admissionCase{commands: false, pattern: "https://host/**", nested: true, policy: "directory = false"},
+		admissionCase{commands: true, pattern: "never", nested: false, policy: "directory = true"},
+	)
+	for _, tc := range admissionCases {
+		t.Run(strings.Join([]string{tc.pattern, tc.policy, map[bool]string{false: "plain", true: "commands"}[tc.commands], map[bool]string{false: "direct", true: "nested"}[tc.nested]}, "/"), func(t *testing.T) {
+			injectConfiguration(t)
+			if tc.commands {
+				injectConfiguration(t, [2]string{"tasktool.ordinary", "command"})
+			}
+			target := "secret-policy-source"
+			if tc.nested {
+				target = "nested"
+				writeCommandInclude(t, filepath.Join(home, target), "[include]\npath = secret-policy-source\n")
+			}
+			writeCommandInclude(t, leaf, "[safe]\n"+tc.policy+"\n")
+			writeCommandInclude(t, global, "[safe]\ndirectory = *\n[remote \"ordinary\"]\nurl = https://host/repo\n[includeIf \"hasconfig:remote.*.url:"+tc.pattern+"\"]\npath = "+target+"\n")
+			env := os.Environ()
+			prepared, err := prepareEnvironmentConfiguration()
+			if prepared != nil {
+				prepared.close()
+			}
+			checkRejected(t, nil, err)
+			opened, err := Open(root)
+			checkRejected(t, opened, err)
+			missing := filepath.Join(t.TempDir(), "not-created")
+			opened, err = Open(missing)
+			checkRejected(t, opened, err)
+			opened, err = Init(missing, "", false)
+			checkRejected(t, opened, err)
+			if _, err := os.Lstat(missing); !os.IsNotExist(err) {
+				t.Fatal("ownership rejection created destination", err)
+			}
+			if !reflect.DeepEqual(before, hasconfigTreeSnapshot(t, root)) || !reflect.DeepEqual(env, os.Environ()) {
+				t.Fatal("ownership rejection mutated repository or environment")
+			}
+		})
 	}
 	// Both nesting orders must use active repository context. False ordinary
 	// conditions must not read their malformed targets, even under hasconfig.

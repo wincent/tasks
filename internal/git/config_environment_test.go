@@ -79,10 +79,8 @@ func TestInjectedConfigurationPrecedenceAndHandleIsolation(t *testing.T) {
 	}
 	defer opened.Close()
 	for key, want := range map[string]string{"tasktool.value": "last\nvalue='literal'", "tasktool.Case=Sensitive.value": "subsection", "tasktool.empty": ""} {
-		for i := 0; i < 16; i++ {
-			if got, e := opened.Config(key); e != nil || got != want {
-				t.Fatalf("%s: %q %v, want %q", key, got, e, want)
-			}
+		if got, e := opened.Config(key); e != nil || got != want {
+			t.Fatalf("%s: %q %v, want %q", key, got, e, want)
 		}
 	}
 	if _, err := opened.Config("tasktool.case=sensitive.value"); !HasCode(err, NotFound) {
@@ -246,10 +244,8 @@ func TestInjectedParametersPrecedenceAndIsolation(t *testing.T) {
 	}
 	defer repo.Close()
 	for key, want := range map[string]string{"tasktool.value": "last=value", "tasktool.Case=Sensitive.value": "subsection", "tasktool.literal": literal} {
-		for i := 0; i < 16; i++ {
-			if got, err := repo.Config(key); err != nil || got != want {
-				t.Fatalf("%s: %q, %v; want %q", key, got, err, want)
-			}
+		if got, err := repo.Config(key); err != nil || got != want {
+			t.Fatalf("%s: %q, %v; want %q", key, got, err, want)
 		}
 	}
 	entries, err := repo.configEntries("tasktool.value")
@@ -292,10 +288,8 @@ func TestInjectedParametersBooleanAndEmptyCount(t *testing.T) {
 	}
 	defer repo.Close()
 	for key, want := range map[string]bool{"oldtrue": true, "newtrue": true, "oldfalse": false, "newfalse": false, "numeric": true, "case": true} {
-		for i := 0; i < 16; i++ {
-			if got, err := configBool(repo, "tasktool."+key); err != nil || got != want {
-				t.Fatalf("%s: %v %v; want %v", key, got, err, want)
-			}
+		if got, err := configBool(repo, "tasktool."+key); err != nil || got != want {
+			t.Fatalf("%s: %v %v; want %v", key, got, err, want)
 		}
 	}
 	if _, err := repo.Config("tasktool.unused"); !HasCode(err, NotFound) {

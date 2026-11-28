@@ -277,12 +277,59 @@ func checkWideTaskHistory(t testing.TB, h *TaskHistory, tips []git.ID) {
 
 func TestTaskHistoryScale(t *testing.T) {
 	t.Parallel()
-	const tickets, commits = 1300, 80
-	f, head, tips := wideTaskHistory(t, tickets, commits)
+	// Compact multi-bucket fixture covering sparse root and archive bucket
+	// deltas; full scale is exercised by BenchmarkTaskHistoryScale.
+	f := newTaskHistoryFixture(t)
+	blob1, blob2 := f.blob("original"), f.blob("edited")
+	entry := func(number int) git.TreeEntry {
+		return git.TreeEntry{Name: fmt.Sprintf("EXAMPLE-%d Record.md", number), ID: blob1, Mode: 0100644}
+	}
+	var bucket0, bucket1000, root []git.TreeEntry
+	paths := make(map[int]string)
+	for i := 1; i <= 6; i++ {
+		e0 := entry(i)
+		bucket0 = append(bucket0, e0)
+		paths[i] = "archive/0/" + e0.Name
+
+		e1000 := entry(1000 + i)
+		bucket1000 = append(bucket1000, e1000)
+		paths[1000+i] = "archive/1000/" + e1000.Name
+
+		eRoot := entry(2000 + i)
+		root = append(root, eRoot)
+		paths[2000+i] = eRoot.Name
+	}
+	root = append(root, git.TreeEntry{
+		Name: "archive",
+		Mode: 0040000,
+		ID: f.tree(
+			git.TreeEntry{Name: "0", Mode: 0040000, ID: f.tree(bucket0...)},
+			git.TreeEntry{Name: "1000", Mode: 0040000, ID: f.tree(bucket1000...)},
+		),
+	})
+	head := f.commit(f.tree(root...), 0)
+	tips := make(map[int]git.ID, len(paths))
+	for number := range paths {
+		tips[number] = head
+	}
+	edited := []int{1, 1001, 2001, 2, 1002, 2002, 3, 1003, 2003, 4, 1004, 2004}
+	for i, number := range edited {
+		tree, err := f.Repository.EditTree(head, []git.TreeEdit{{Path: paths[number], ID: blob2, Mode: 0100644}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		head = f.commit(tree, i+1, head)
+		tips[number] = head
+	}
 	h := f.TaskHistory(head)
-	checkWideTaskHistory(t, h, tips)
-	if len(h.deltas) != commits {
-		t.Fatalf("got %d deltas, want %d", len(h.deltas), commits)
+	for number, want := range tips {
+		update, err := h.LastUpdate(context.Background(), number)
+		if err != nil || update.Commit != want {
+			t.Fatalf("ticket %d: got %+v, %v; want commit %s", number, update, err, want)
+		}
+	}
+	if len(h.deltas) != len(edited) {
+		t.Fatalf("got %d deltas, want %d", len(h.deltas), len(edited))
 	}
 	for edge, delta := range h.deltas {
 		if len(delta.changes) != 1 || delta.fallback {

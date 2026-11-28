@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ func record(role, text string) string {
 	data, _ := json.Marshal(map[string]any{"type": "message", "message": map[string]any{"role": role, "content": text}})
 	return string(data) + "\n"
 }
+
 func session(t *testing.T, body string) (*os.File, string) {
 	t.Helper()
 	directory := t.TempDir()
@@ -33,16 +35,6 @@ func session(t *testing.T, body string) (*os.File, string) {
 	return file, directory
 }
 
-func readWindow(file *os.File, root string, out, diagnostic io.Writer) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer cancel()
-	err := Follow(ctx, file, root, "exact-session", false, out, diagnostic)
-	if errors.Is(err, context.DeadlineExceeded) {
-		return nil
-	}
-	return err
-}
-
 type callbackWriter struct {
 	buffer   bytes.Buffer
 	callback func([]byte)
@@ -53,6 +45,27 @@ func (w *callbackWriter) Write(data []byte) (int, error) {
 	w.callback(data)
 	return n, err
 }
+
+func followUntil(t *testing.T, file *os.File, root, sentinel string) (string, string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	writer := &callbackWriter{callback: func(data []byte) {
+		if bytes.Contains(data, []byte(sentinel)) {
+			cancel()
+		}
+	}}
+	var diagnostic bytes.Buffer
+	err := Follow(ctx, file, root, "exact-session", false, writer, &diagnostic)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Follow: %v", err)
+	}
+	return writer.buffer.String(), diagnostic.String()
+}
+
+type failingWriter struct{ err error }
+
+func (w failingWriter) Write([]byte) (int, error) { return 0, w.err }
 
 func TestFollowDetectsReplacementTruncationAndCancellation(t *testing.T) {
 	t.Parallel()
@@ -125,22 +138,165 @@ func TestFollowCompletesPartialRecordWithoutSwitchingSession(t *testing.T) {
 	}
 }
 
+func TestFollowPropagatesWriterFailures(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("consumer gone")
+	for _, diagnostic := range []bool{false, true} {
+		body := record("assistant", "text")
+		if diagnostic {
+			body = "broken\n"
+		}
+		file, root := session(t, body)
+		var out, errout io.Writer = io.Discard, io.Discard
+		if diagnostic {
+			errout = failingWriter{sentinel}
+		} else {
+			out = failingWriter{sentinel}
+		}
+		if err := Follow(context.Background(), file, root, "exact-session", false, out, errout); !errors.Is(err, sentinel) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestHistoryBoundaryMatrix(t *testing.T) {
+	t.Parallel()
+	for _, count := range []int{0, 1, 39, 40, 41, 83} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			t.Parallel()
+			var body strings.Builder
+			for i := 0; i < count; i++ {
+				body.WriteString(record("assistant", fmt.Sprintf("Activity %d\nsecond line", i)))
+			}
+			body.WriteString(strings.TrimSuffix(record("assistant", "PARTIAL"), "\n"))
+			file, root := session(t, body.String())
+			var out, diagnostic string
+			if count == 0 {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				var outBuf, diagBuf bytes.Buffer
+				if err := Follow(ctx, file, root, "exact-session", false, &outBuf, &diagBuf); !errors.Is(err, context.Canceled) {
+					t.Fatalf("Follow: %v", err)
+				}
+				out, diagnostic = outBuf.String(), diagBuf.String()
+			} else {
+				out, diagnostic = followUntil(t, file, root, fmt.Sprintf("Activity %d\n", count-1))
+			}
+			skipped := 0
+			if count > HistoryLines {
+				skipped = count - HistoryLines
+			}
+			if strings.Contains(out, "PARTIAL") || diagnostic != "" {
+				t.Fatalf("%s %s", out, diagnostic)
+			}
+			if strings.Contains(out, "skipped") != (skipped > 0) {
+				t.Fatal(out)
+			}
+			if skipped > 0 && !strings.Contains(out, fmt.Sprintf("[showing recent session activity; skipped %d lines]", skipped)) {
+				t.Fatal(out)
+			}
+			for i := 0; i < count; i++ {
+				present := strings.Contains(out, fmt.Sprintf("Activity %d\n", i))
+				if present != (i >= skipped) {
+					t.Fatalf("record %d present=%v skipped=%d", i, present, skipped)
+				}
+			}
+		})
+	}
+}
+
+func TestFollowPhysicalHiddenAndCorruptHistory(t *testing.T) {
+	t.Parallel()
+	var body strings.Builder
+	body.WriteString(record("assistant", "OMITTED"))
+	body.WriteString("bad omitted json\n")
+	body.WriteString(record("system", "HIDDEN"))
+	body.WriteString("{\"type\":\"unknown\"}\n")
+	body.WriteString("bad visible json\n")
+	for i := 0; i < 37; i++ {
+		body.WriteString(record("assistant", fmt.Sprintf("Visible %d", i)))
+	}
+	file, root := session(t, body.String())
+	out, diagnostic := followUntil(t, file, root, "Visible 36")
+	if !strings.Contains(out, "[showing recent session activity; skipped 2 lines]") ||
+		strings.Contains(out, "OMITTED") ||
+		strings.Contains(out, "HIDDEN") ||
+		!strings.Contains(diagnostic, "malformed session record at line 6") ||
+		strings.Contains(diagnostic, "at line 3") {
+		t.Fatalf("%s\n%s", out, diagnostic)
+	}
+}
+
+func TestDecodeRejectsCorruptionWithoutDiscardingNextRecord(t *testing.T) {
+	t.Parallel()
+	for _, bad := range []string{"{", "{} {}", "null true", string([]byte{0xff}), ""} {
+		t.Run(fmt.Sprintf("%q", bad), func(t *testing.T) {
+			t.Parallel()
+			file, root := session(t, bad+"\n"+record("assistant", "survives"))
+			out, diagnostic := followUntil(t, file, root, "survives")
+			if !strings.Contains(out, "survives") || diagnostic != "tasks tail: skipping malformed session record at line 2\n" {
+				t.Fatalf("%q %q", out, diagnostic)
+			}
+		})
+	}
+	t.Run("controls-and-incomplete-snapshot", func(t *testing.T) {
+		t.Parallel()
+		file, root := session(t, "not json\nnull\n{\"type\":\"future_type\"}\n"+record("assistant", "safe\x1b]52;c;unsafe\a\u009b31m\rsafe")+"{\"type\":")
+		out, diagnostic := followUntil(t, file, root, "safe")
+		if !strings.Contains(out, "safe") || strings.Contains(out, "{\"type\":") || !strings.Contains(diagnostic, "skipping malformed session record at line 2") {
+			t.Fatalf("%q %q", out, diagnostic)
+		}
+		for _, r := range out {
+			if r < 32 && r != '\n' && r != '\t' || r >= 127 && r <= 159 {
+				t.Fatalf("unsafe rune %U", r)
+			}
+		}
+	})
+}
+
 func TestHeaderRequiresExactOwnerAndID(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
 	other := t.TempDir()
-	for _, header := range []map[string]any{{"type": "session", "id": "wrong", "cwd": root}, {"type": "session", "id": "exact-session", "cwd": other}, {"type": "session", "id": "exact-session", "cwd": "relative"}, {"type": "other", "id": "exact-session", "cwd": root}} {
+	for _, header := range []map[string]any{
+		{"type": "session", "id": "wrong", "cwd": root},
+		{"type": "session", "id": "exact-session", "cwd": other},
+		{"type": "session", "id": "exact-session", "cwd": "relative"},
+		{"type": "other", "id": "exact-session", "cwd": root},
+	} {
 		data, _ := json.Marshal(header)
 		if err := ValidateHeader(data, root, "exact-session"); err == nil {
 			t.Fatal(header)
 		}
+	}
+	for _, input := range []string{
+		"null",
+		"[]",
+		"{}",
+		`{"type":"session","id":1,"cwd":"relative"}`,
+		`{"type":"session","id":"","cwd":"/"}`,
+		"{} {}",
+	} {
+		if err := ValidateHeader([]byte(input), root, ""); err == nil {
+			t.Fatalf("accepted %s", input)
+		}
+	}
+	valid, _ := json.Marshal(map[string]any{"type": "session", "id": "saved", "cwd": root})
+	if err := ValidateHeader(valid, root, "saved"); err != nil {
+		t.Fatal(err)
 	}
 }
 
 func TestRendererSafetyVisibilityAndPreview(t *testing.T) {
 	t.Parallel()
 	renderer := Renderer{}
-	for _, value := range []any{nil, []any{}, map[string]any{"type": "message", "message": map[string]any{"role": "system", "content": "secret"}}, map[string]any{"type": "custom_message", "display": false, "content": "secret"}} {
+	for _, value := range []any{
+		nil,
+		[]any{},
+		map[string]any{"type": "message", "message": map[string]any{"role": "system", "content": "secret"}},
+		map[string]any{"type": "custom", "data": "HIDDEN STATE"},
+		map[string]any{"type": "custom_message", "display": false, "content": "secret"},
+	} {
 		if got := renderer.Entry(value); got != "" {
 			t.Fatal(got)
 		}
@@ -148,17 +304,43 @@ func TestRendererSafetyVisibilityAndPreview(t *testing.T) {
 	entry := map[string]any{"type": "message", "timestamp": "now", "message": map[string]any{"role": "assistant", "content": []any{
 		map[string]any{"type": "thinking", "thinking": "visible thought"},
 		map[string]any{"type": "text", "text": "\x1b[2J**bold**\x00\u009b"},
-		map[string]any{"type": "toolCall", "name": "edit", "arguments": map[string]any{"path": "a\nb", "edits": []any{1, 2}}},
-		map[string]any{"type": "image"},
+		map[string]any{"type": "toolCall", "name": "bash", "id": "raw-id", "arguments": map[string]any{"command": "npm run check", "timeout": 60}},
+		map[string]any{"type": "toolCall", "name": "read", "arguments": map[string]any{"path": "src/main.ts", "offset": 42}},
+		map[string]any{"type": "toolCall", "name": "edit", "arguments": map[string]any{"path": "a\nb", "edits": []any{map[string]any{"oldText": "old", "newText": "new"}, map[string]any{"oldText": "a", "newText": "b"}}}},
+		map[string]any{"type": "toolCall", "name": "unknown", "arguments": map[string]any{"custom": "payload"}},
+		map[string]any{"type": "image", "data": "HIDDEN BASE64"},
 	}}}
 	got := renderer.Entry(entry)
-	for _, want := range []string{"[assistant] now", "[thinking]", "visible thought", "**bold**", "tool edit → a b (2 edits)", "[image]"} {
+	for _, want := range []string{
+		"[assistant] now",
+		"[thinking]\nvisible thought",
+		"**bold**",
+		"[tool bash → npm run check]",
+		"[tool read → src/main.ts]",
+		"[tool edit → a b (2 edits)]",
+		"[tool unknown → custom]",
+		"[image]",
+	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %q in %s", want, got)
 		}
 	}
+	for _, hidden := range []string{"raw-id", "\"timeout\"", "\"oldText\"", "HIDDEN BASE64"} {
+		if strings.Contains(got, hidden) {
+			t.Fatalf("leaked %s in %s", hidden, got)
+		}
+	}
 	if strings.ContainsAny(got, "\x1b\x00\u009b") {
 		t.Fatal("session controls escaped sanitizer")
+	}
+
+	linePreview := renderer.Entry(map[string]any{"type": "message", "message": map[string]any{"role": "toolResult", "toolName": "bash", "toolCallId": "raw-id", "content": "one\ntwo\nthree\nfour\nfive"}})
+	if !strings.Contains(linePreview, "[result bash: ok]\none\ntwo\nthree\n[… 10 characters omitted]") || strings.Contains(linePreview, "four") || strings.Contains(linePreview, "raw-id") {
+		t.Fatal(linePreview)
+	}
+	charPreview := renderer.Entry(map[string]any{"type": "message", "message": map[string]any{"role": "toolResult", "toolName": "read", "content": strings.Repeat("x", 350)}})
+	if !strings.Contains(charPreview, "[… 50 characters omitted]") {
+		t.Fatal(charPreview)
 	}
 	long := strings.Repeat("雪", 400) + "\nfour\nfive\nsix"
 	result := map[string]any{"type": "message", "message": map[string]any{"role": "toolResult", "toolName": "bash", "toolCallId": "id", "content": long}}
@@ -166,14 +348,69 @@ func TestRendererSafetyVisibilityAndPreview(t *testing.T) {
 	if !strings.Contains(got, "characters omitted") || strings.Contains(got, "six") {
 		t.Fatal(got)
 	}
+	diagnostic := strings.Repeat("failure context\n", 30) + "LAST DIAGNOSTIC"
+	result["message"].(map[string]any)["content"] = diagnostic
 	result["message"].(map[string]any)["isError"] = true
 	got = renderer.Entry(result)
-	if !strings.Contains(got, "six") || strings.Contains(got, "omitted") || !strings.Contains(got, "ERROR") {
+	if !strings.Contains(got, "[result bash: ERROR]") || !strings.Contains(got, diagnostic) || strings.Contains(got, "omitted") {
 		t.Fatal(got)
+	}
+	bashErr := renderer.Entry(map[string]any{"type": "message", "message": map[string]any{"role": "bashExecution", "command": "false", "exitCode": 1, "output": diagnostic}})
+	if !strings.Contains(bashErr, "[bash: ERROR, exit 1] false") || !strings.Contains(bashErr, diagnostic) {
+		t.Fatal(bashErr)
 	}
 	color := Renderer{Color: true}
 	if got := color.Entry(entry); !strings.Contains(got, "\x1b[1m**bold**\x1b[0m") {
 		t.Fatal(got)
+	}
+}
+
+func TestRendererRecordMatrix(t *testing.T) {
+	t.Parallel()
+	cases := []struct{ input, want string }{
+		{`{"type":"message","message":{"role":"user","content":"literal **text**"}}`, "[user]\nliteral **text**"},
+		{`{"type":"message","message":{"role":"assistant","content":"partial","stopReason":"error"}}`, "[assistant]\npartial\n[ERROR]"},
+		{`{"type":"message","message":{"role":"assistant","content":"partial","stopReason":"aborted"}}`, "[assistant]\npartial\n[ABORTED]"},
+		{`{"type":"message","message":{"role":"assistant","errorMessage":"provider failed"}}`, "[assistant]\n\n[ERROR] provider failed"},
+		{`{"type":"message","message":{"role":"custom","customType":"notice","content":"shown"}}`, "[extension notice]\nshown"},
+		{`{"type":"custom_message","display":true,"customType":"notice","content":"Visible extension"}`, "[extension notice]\nVisible extension"},
+		{`{"type":"compaction","summary":"compact"}`, "[compaction]\ncompact"},
+		{`{"type":"branch_summary","summary":"branch"}`, "[branch_summary]\nbranch"},
+		{`{"type":"model_change","provider":"vendor","modelId":"model"}`, "[model] vendor/model"},
+		{`{"type":"thinking_level_change","thinkingLevel":"high"}`, "[thinking level] high"},
+		{`{"type":"message","message":{"role":"bashExecution","command":"true","exitCode":0.0,"output":"ok"}}`, "[bash: exit 0.0] true\nok"},
+		{`{"type":"message","message":{"role":"bashExecution","command":"false","exitCode":1,"output":"failure"}}`, "[bash: ERROR, exit 1] false\nfailure"},
+		{`{"type":"message","message":{"role":"bashExecution","command":"sleep","exitCode":0,"cancelled":true,"output":"cancelled"}}`, "[bash: ERROR, exit 0] sleep\ncancelled"},
+		{`{"type":"message","timestamp":"outer","message":{"role":"assistant","timestamp":"inner","content":"text"}}`, "[assistant] outer\ntext"},
+		{`{"type":"message","message":{"role":"assistant","timestamp":"inner","content":"text"}}`, "[assistant] inner\ntext"},
+	}
+	for _, test := range cases {
+		entry, err := decode([]byte(test.input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := (Renderer{}).Entry(entry); got != test.want {
+			t.Fatalf("%s: %q != %q", test.input, got, test.want)
+		}
+	}
+}
+
+func TestFalseDisplayValuesRemainHidden(t *testing.T) {
+	t.Parallel()
+	for _, value := range []string{"false", "null", `""`, "0", "0.0", "-0", "0e5", "[]", "{}"} {
+		for _, kind := range []string{"custom_message", "message"} {
+			input := fmt.Sprintf(`{"type":"custom_message","display":%s,"content":"secret"}`, value)
+			if kind == "message" {
+				input = fmt.Sprintf(`{"type":"message","message":{"role":"custom","display":%s,"content":"secret"}}`, value)
+			}
+			entry, err := decode([]byte(input))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := (Renderer{}).Entry(entry); got != "" {
+				t.Fatalf("%s: %q", input, got)
+			}
+		}
 	}
 }
 
@@ -194,6 +431,7 @@ func TestFollowHandlesLinesLargerThanScanBuffer(t *testing.T) {
 		{"oversize", strings.Repeat("q", oversize)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			var body strings.Builder
 			// 5 skipped lines, including an oversized line.
 			body.WriteString(record("assistant", "skip-0"))
@@ -212,19 +450,7 @@ func TestFollowHandlesLinesLargerThanScanBuffer(t *testing.T) {
 			body.WriteString(tc.trailing)
 
 			file, root := session(t, body.String())
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			writer := &callbackWriter{callback: func(data []byte) {
-				if bytes.Contains(data, []byte("keep-last")) {
-					cancel()
-				}
-			}}
-			var diagnostic bytes.Buffer
-			err := Follow(ctx, file, root, "exact-session", false, writer, &diagnostic)
-			if !errors.Is(err, context.Canceled) {
-				t.Fatalf("Follow: %v", err)
-			}
-			got := writer.buffer.String()
+			got, diagnostic := followUntil(t, file, root, "keep-last")
 			if !strings.Contains(got, "[showing recent session activity; skipped 5 lines]") {
 				t.Fatalf("missing skipped banner:\n%s", got)
 			}
@@ -235,8 +461,8 @@ func TestFollowHandlesLinesLargerThanScanBuffer(t *testing.T) {
 				t.Fatalf("missing retained lines")
 			}
 			// Line 1 = header, lines 2..6 = 5 skipped, line 7 = keep-0, line 8 = malformed.
-			if diagnostic.String() != "tasks tail: skipping malformed session record at line 8\n" {
-				t.Fatalf("diagnostic: %q", diagnostic.String())
+			if diagnostic != "tasks tail: skipping malformed session record at line 8\n" {
+				t.Fatalf("diagnostic: %q", diagnostic)
 			}
 		})
 	}
