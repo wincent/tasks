@@ -1,6 +1,6 @@
 # TASKS-84: Audit: correctness bugs
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -26,3 +26,14 @@ Codebase-wide audit for non-performance, non-security correctness bugs across `c
 - **Asymmetric `UTF-16BE-BOM` support in the `working-tree-encoding` filter** (`internal/git/encoding.go:224-229`): `task_encoding_convert` explicitly supports `UTF-16BE-BOM` on smudge (`to`, lines 227-229) but only maps `UTF-16LE-BOM` on clean (`from`, line 224). Checking out a `UTF-16BE-BOM` file succeeds, but subsequent status/clean/commit operations fail `iconv_open("UTF-8", "UTF-16BE-BOM")`, leaving the freshly checked-out file reported as dirty and rejecting clean writes. Fix: either reject `UTF-16BE-BOM` on smudge as well (matching upstream Git, which only defines `UTF-16LE-BOM`) or also map `16BE-BOM` to `"UTF-16"` on clean.
 - **`terminal.Plain` fails to terminate OSC/DCS escape strings on `ESC ESC \`** (`internal/terminal/plain.go:37-43`): In state 4 (after reading `ESC` inside an OSC/DCS/APC/PM/SOS string), any rune other than `\` resets state to 3, including a second `ESC` (`27`). Thus `ESC ESC \` transitions 3 -> 4 -> 3 instead of staying in state 4 on the second `ESC`, causing `\` to be missed as the String Terminator and swallowing all subsequent output. Fix: keep `state = 4` when `r == 27` in state 4 (`else if r != 27 { state = 3 }`).
 - **`tasks close` acquires the per-task lock while holding the global metadata session lock** (`internal/cli/command_close.go:9`, `internal/cli/mutate.go:19-26`, cf. `internal/store/session.go:14`, `internal/cli/command_archive.go:18`): `store/session.go:14` requires workflow/task locks to be acquired before `store.Begin`, and `command_archive.go` enforces this via `storeRequirements{mutation: true, taskLock: true}`. `command_close.go` omits `taskLock: true` and acquires `taskLock()` inside `addNote` while already holding the global metadata lock. Although `taskLock` uses non-blocking `TryLock` today, this inverts the documented lock order and holds the global metadata lock during task-lock checks. Fix: set `taskLock: true` in `internal/cli/command_close.go:9` and remove the inner `taskLock` call from `internal/cli/mutate.go:20-24`.
+
+## Closed (2026-11-28T17:38:30Z)
+
+Split all 12 correctness bug findings into prioritized, actionable tasks (deduplicating the empty `core.hooksPath` overlap with TASKS-83 and pairing `terminal.Plain` with TASKS-83):
+
+- TASKS-86: Disable hooks on empty core.hooksPath and expand tilde via git.ConfigurationPath
+- TASKS-87: Fix SSH revocation check bypass on epoch-0 commits
+- TASKS-90: Validate UTF-8 for body flags and support CRLF task files
+- TASKS-91: Sanitize interactive TTY output and fix terminal.Plain escape terminator handling
+- TASKS-92: Fix merge.ff, core.filemode, cleanup merge config allowlist, and UTF-16BE-BOM symmetry
+- TASKS-93: Fix bare-repo verbose listing, open-task empty-state hint, and tasks close lock ordering
