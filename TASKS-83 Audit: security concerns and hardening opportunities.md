@@ -1,6 +1,6 @@
 # TASKS-83: Audit: security concerns and hardening opportunities
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -53,3 +53,15 @@ Codebase-wide security audit of tracked production code (`cmd/tasks/`, `internal
 - References: `internal/store/commit.go:54-68` (`regularContents`), `internal/cli/command_artifacts.go:122-130` (`saveArtifacts`), `internal/cli/cleanup_branches.go:118-126` (`readBranchReservation`), `internal/store/bootstrap.go:71-86` (`ignoreCheckoutAt`), `internal/git/sparse.go:93-103` (`readSparsePolicy`), `internal/git/operation_safety.go:265-277` (`validateWorktreeContentWithValidation`)
 - Impact: These helpers check `os.Lstat` + `info.Mode().IsRegular()` and then perform a separate `os.ReadFile` or `os.OpenFile` without `syscall.O_NOFOLLOW|syscall.O_NONBLOCK`. A concurrent local process (including an agent subprocess running inside a worktree) can swap a checked path for a symlink or FIFO between `Lstat` and `Open`, allowing unintended file reads, appending `/tasks/` to a symlink target in `ignoreCheckoutAt`, or blocking on a FIFO.
 - Remediation: Consolidate regular-file reads onto a shared `os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)` + `f.Stat().Mode().IsRegular()` helper (matching `openRegular` in `internal/cli/task_session.go:79` and `validateIndexFormat` in `internal/git/index_format.go:18`), and add `syscall.O_NOFOLLOW` to `os.OpenFile` in `ignoreCheckoutAt`.
+
+## Closed (2026-11-28T17:38:29Z)
+
+Split all 7 security findings into prioritized, actionable tasks (deduplicating the empty `core.hooksPath` overlap with TASKS-84 and pairing overlapping files with TASKS-81/TASKS-84):
+
+- TASKS-85: Mask same-line config include headers and enforce include_depth == 0
+- TASKS-86: Disable hooks on empty core.hooksPath and expand tilde via git.ConfigurationPath
+- TASKS-88: Validate repository ownership before reading untrusted git config and remove redundant discovery
+- TASKS-89: Pin GitHub Actions workflow references to immutable commit SHAs
+- TASKS-91: Sanitize interactive TTY output and fix terminal.Plain escape terminator handling
+- TASKS-97: Check working-tree-encoding attribute before reading blobs or files and bounds-check C.GoBytes copies
+- TASKS-105: Eliminate Lstat-to-Open TOCTOU symlink windows in regular-file helpers
