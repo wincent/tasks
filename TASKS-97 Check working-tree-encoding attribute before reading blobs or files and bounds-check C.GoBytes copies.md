@@ -1,6 +1,6 @@
 # TASKS-97: Check working-tree-encoding attribute before reading blobs or files and bounds-check C.GoBytes copies
 
-Status: active
+Status: merged
 
 ## Description
 
