@@ -1,6 +1,6 @@
 # TASKS-87: Fix SSH revocation check bypass on epoch-0 commits
 
-Status: open
+Status: active
 
 ## Description
 
