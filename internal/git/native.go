@@ -305,17 +305,25 @@ func openRepository(path string, inspect bool) (*Repository, CheckoutSummary, er
 	if err := nativeError("discover ownership include context", C.git_repository_discover(&discovered, name, across, ceiling)); err != nil {
 		return nil, summary, err
 	}
-	context, err := configurationAdmissionContext(C.GoString(discovered.ptr), "")
+	gitdir := filepath.Clean(C.GoString(discovered.ptr))
+	workdir, viaDotGit, err := discoveryOrigin(path, gitdir)
+	if err != nil {
+		return nil, summary, err
+	}
+	if err := validateRepositoryOwnership(configuration, gitdir, workdir); err != nil {
+		return nil, summary, err
+	}
+	context, err := configurationAdmissionContext(gitdir, "")
 	if err != nil {
 		return nil, summary, err
 	}
 	if err := configuration.validateConditionalOwnership(context); err != nil {
 		return nil, summary, err
 	}
-	if err := validateBareDiscoveryPolicy(path, flags, ceiling, configuration); err != nil {
+	if err := validateBareDiscoveryPolicy(gitdir, viaDotGit, configuration); err != nil {
 		return nil, summary, err
 	}
-	if err := validateRepositoryFormat(name, flags, ceiling); err != nil {
+	if err := validateRepositoryFormat(gitdir, configuration); err != nil {
 		return nil, summary, err
 	}
 	var repo *C.git_repository

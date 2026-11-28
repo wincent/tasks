@@ -249,15 +249,15 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, errors.New(progress.summary))
 	}
 
-	opened, err := openCheckout(source)
+	opened, summary, err := openCheckout(source)
 	if err != nil {
 		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, err)
 	}
 	defer opened.Close()
-	head, err := opened.Head()
-	if err != nil {
-		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, err)
+	if summary.HeadErr != nil {
+		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, summary.HeadErr)
 	}
+	head := summary.Head
 	if head.Branch != source.Head.Branch {
 		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, errors.New("Pi changed the task branch; switch back to the task branch and inspect the checkout"))
 	}
@@ -325,7 +325,7 @@ func launchBlocked(repo *git.Repository, directory string, prefix store.Prefix, 
 }
 
 func checkoutHook(ctx context.Context, source checkout, base git.ID, streams IO) error {
-	repo, err := openCheckout(source)
+	repo, _, err := openCheckout(source)
 	if err != nil {
 		return err
 	}

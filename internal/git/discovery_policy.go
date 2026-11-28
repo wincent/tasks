@@ -16,27 +16,7 @@ import (
 // libgit2 discovers repositories but does not enforce safe.bareRepository.
 // Preserve the discovery origin: an absolute pathname is not an explicit Git
 // directory selection, and core.bare=false does not make bare discovery safe.
-func validateBareDiscoveryPolicy(path string, flags C.uint, ceiling *C.char, configuration *environmentConfiguration) error {
-	name, err := cstring(path)
-	if err != nil {
-		return err
-	}
-	defer free(name)
-	var discovered C.git_buf
-	defer C.git_buf_dispose(&discovered)
-	var across C.int
-	if flags&C.GIT_REPOSITORY_OPEN_CROSS_FS != 0 {
-		across = 1
-	}
-	if C.git_repository_discover(&discovered, name, across, ceiling) < 0 {
-		// The ordinary opening path retains its existing discovery diagnostic.
-		return nil
-	}
-	gitdir := filepath.Clean(C.GoString(discovered.ptr))
-	viaDotGit, err := discoveryUsesDotGit(path, gitdir)
-	if err != nil {
-		return err
-	}
+func validateBareDiscoveryPolicy(gitdir string, viaDotGit bool, configuration *environmentConfiguration) error {
 	if viaDotGit {
 		return nil
 	}
@@ -65,18 +45,18 @@ func implicitGitDirectory(path string) bool {
 	return filepath.Base(path) == ".git" || strings.Contains(path, "/.git/worktrees/") || strings.Contains(path, "/.git/modules/")
 }
 
-func discoveryUsesDotGit(start, gitdir string) (bool, error) {
+func discoveryOrigin(start, gitdir string) (string, bool, error) {
 	found, err := os.Stat(gitdir)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	current, err := filepath.EvalSymlinks(start)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	info, err := os.Stat(current)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	if !info.IsDir() {
 		current = filepath.Dir(current)
@@ -88,24 +68,24 @@ func discoveryUsesDotGit(start, gitdir string) (bool, error) {
 		if _, err := os.Lstat(marker); err == nil {
 			matches, err := dotGitSelects(marker, current, found)
 			if err != nil {
-				return false, err
+				return "", false, err
 			}
 			if matches {
-				return true, nil
+				return current, true, nil
 			}
 		} else if !os.IsNotExist(err) {
-			return false, err
+			return "", false, err
 		}
 		info, err := os.Stat(current)
 		if err != nil {
-			return false, err
+			return "", false, err
 		}
 		if os.SameFile(info, found) {
-			return false, nil
+			return "", false, nil
 		}
 		parent := filepath.Dir(current)
 		if parent == current {
-			return false, errors.New("cannot establish the native repository discovery origin")
+			return "", false, errors.New("cannot establish the native repository discovery origin")
 		}
 		current = parent
 	}

@@ -322,16 +322,15 @@ func cleanMergedWithPreview(repo *git.Repository, entry checkout, cwd string, pr
 	if !ok {
 		return fmt.Errorf("branch is not merged into local %s", dest)
 	}
-	present, err := openCheckout(entry)
+	present, summary, err := openCheckout(entry)
 	if err != nil {
 		return err
 	}
 	defer present.Close()
-	head, err := present.Head()
-	if err != nil {
-		return err
+	if summary.HeadErr != nil {
+		return summary.HeadErr
 	}
-	if head != entry.Head {
+	if summary.Head != entry.Head {
 		return errors.New("task checkout has changed")
 	}
 	if err := requireClean(present); err != nil {
@@ -439,7 +438,7 @@ func cleanupIntegrated(repo *git.Repository, source, tip git.ID, dest destinatio
 		if entry.Head.ID != tip {
 			return false, fmt.Errorf("local %s changed during cleanup", dest)
 		}
-		repo, err = openCheckout(*entry)
+		repo, _, err = openCheckout(*entry)
 		if err != nil {
 			return false, err
 		}

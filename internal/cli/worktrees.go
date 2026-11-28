@@ -348,20 +348,15 @@ func createCheckout(repo *git.Repository, prefix string, revision git.ID, existi
 	if err := repo.AddWorktree(name, directory, branch); err != nil {
 		return checkout{}, fmt.Errorf("worktree setup failed; inspect retained branch %s and path %s: %w", branch, directory, err)
 	}
-	opened, err := git.Open(directory)
+	opened, summary, err := git.OpenCheckout(directory)
 	if err != nil {
 		return checkout{}, err
 	}
-	defer opened.Close()
-	paths, err := opened.Paths()
-	if err != nil {
-		return checkout{}, err
+	opened.Close()
+	if summary.HeadErr != nil {
+		return checkout{}, summary.HeadErr
 	}
-	head, err := opened.Head()
-	if err != nil {
-		return checkout{}, err
-	}
-	return checkout{Name: name, Paths: paths, Head: head}, nil
+	return checkout{Name: name, Paths: summary.Paths, Head: summary.Head}, nil
 }
 
 func createDetachedCheckout(repo *git.Repository, prefix string, revision git.ID) (checkout, error) {
@@ -383,20 +378,15 @@ func createDetachedCheckout(repo *git.Repository, prefix string, revision git.ID
 	}); err != nil {
 		return checkout{}, err
 	}
-	opened, err := git.Open(directory)
+	opened, summary, err := git.OpenCheckout(directory)
 	if err != nil {
 		return checkout{}, fmt.Errorf("inspect retained detached candidate %s: %w", directory, err)
 	}
-	defer opened.Close()
-	paths, err := opened.Paths()
-	if err != nil {
-		return checkout{}, err
+	opened.Close()
+	if summary.HeadErr != nil {
+		return checkout{}, summary.HeadErr
 	}
-	head, err := opened.Head()
-	if err != nil {
-		return checkout{}, err
-	}
-	return checkout{Name: name, Paths: paths, Head: head}, nil
+	return checkout{Name: name, Paths: summary.Paths, Head: summary.Head}, nil
 }
 
 func withMetadata(ctx context.Context, repo *git.Repository, body func(*store.Session) error) error {

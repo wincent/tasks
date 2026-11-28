@@ -57,23 +57,18 @@ func (r *Repository) RemoveWorktree(name string, expected Paths, head Head, disc
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return errors.New("worktree path is not a real directory")
 	}
-	repo, err := Open(expected.WorkDir)
+	repo, summary, err := OpenCheckout(expected.WorkDir)
 	if err != nil {
 		return err
 	}
 	defer repo.Close()
-	paths, err := repo.Paths()
-	if err != nil {
-		return err
-	}
-	if paths != expected {
+	if summary.Paths != expected {
 		return errors.New("worktree Git-directory identity changed")
 	}
-	current, err := repo.Head()
-	if err != nil {
-		return err
+	if summary.HeadErr != nil {
+		return summary.HeadErr
 	}
-	if current != head {
+	if summary.Head != head {
 		return errors.New("worktree HEAD changed")
 	}
 	entries, err := repo.IndexEntries()

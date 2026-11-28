@@ -229,7 +229,7 @@ func publishMerge(ctx context.Context, repo *git.Repository, source checkout, ta
 	}
 	var destinationRepo *git.Repository
 	if destinationTree != nil {
-		destinationRepo, err = openCheckout(*destinationTree)
+		destinationRepo, _, err = openCheckout(*destinationTree)
 		if err != nil {
 			return err
 		}
@@ -397,7 +397,7 @@ func buildMerge(ctx context.Context, repo *git.Repository, source checkout, task
 			fmt.Fprintf(streams.Err, "Kept temporary merge checkout %s: %v\n", scratch.Paths.WorkDir, e)
 		}
 	}()
-	merge, err := openCheckout(scratch)
+	merge, _, err := openCheckout(scratch)
 	if err != nil {
 		return id, err
 	}
@@ -478,36 +478,31 @@ func buildMerge(ctx context.Context, repo *git.Repository, source checkout, task
 	return id, nil
 }
 
-func openCheckout(entry checkout) (*git.Repository, error) {
-	repo, err := git.Open(entry.Paths.WorkDir)
+func openCheckout(entry checkout) (*git.Repository, git.CheckoutSummary, error) {
+	repo, summary, err := git.OpenCheckout(entry.Paths.WorkDir)
 	if err != nil {
-		return nil, err
+		return nil, summary, err
 	}
-	paths, err := repo.Paths()
-	if err == nil && paths != entry.Paths {
-		err = errors.New("checkout identity changed; retry")
-	}
-	if err != nil {
+	if summary.Paths != entry.Paths {
 		repo.Close()
-		return nil, err
+		return nil, summary, errors.New("checkout identity changed; retry")
 	}
-	return repo, nil
+	return repo, summary, nil
 }
 
 func unchangedSource(source checkout) error {
 	if source.Paths.WorkDir == "" {
 		return nil
 	}
-	repo, err := openCheckout(source)
+	repo, summary, err := openCheckout(source)
 	if err != nil {
 		return err
 	}
 	defer repo.Close()
-	head, err := repo.Head()
-	if err != nil {
-		return err
+	if summary.HeadErr != nil {
+		return summary.HeadErr
 	}
-	if head != source.Head {
+	if summary.Head != source.Head {
 		return errors.New("task branch changed during merge; retry")
 	}
 	return requireClean(repo)

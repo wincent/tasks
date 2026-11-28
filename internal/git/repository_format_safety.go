@@ -8,61 +8,283 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 )
 
-// Inspect native config before opening the repository: the stable libgit2 ABI
-// cannot represent SHA-256 OIDs and must never attempt format conversion.
-func validateRepositoryFormat(path *C.char, flags C.uint, ceiling *C.char) error {
-	var discovered C.git_buf
-	across := C.int(0)
-	if flags&C.GIT_REPOSITORY_OPEN_CROSS_FS != 0 {
-		across = 1
+const (
+	errOwnerCode             = int(C.GIT_EOWNER)
+	maxAdmissionHeadBytes    = 64 << 10
+	maxCommondirBytes        = 64 << 10
+	maxRepositoryConfigBytes = configurationParseCacheBytes
+)
+
+var (
+	errNotRegularFile = errors.New("not a regular file")
+	errFileTooLarge   = errors.New("file exceeds maximum size")
+)
+
+// readBoundedRegularFile opens path without following symlinks or blocking on
+// FIFOs/devices, verifies it is a regular file, and reads at most maxBytes.
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
 	}
-	if err := nativeError("discover repository format", C.git_repository_discover(&discovered, path, across, ceiling)); err != nil {
-		return err
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
 	}
-	defer C.git_buf_dispose(&discovered)
-	dir := C.GoString(discovered.ptr)
-	common, err := os.ReadFile(filepath.Join(dir, "commondir"))
-	if err == nil {
-		name := strings.TrimSpace(string(common))
-		if filepath.IsAbs(name) {
-			dir = name
-		} else {
-			dir = filepath.Join(dir, name)
+	if !info.Mode().IsRegular() {
+		return nil, errNotRegularFile
+	}
+	if info.Size() > maxBytes {
+		return nil, errFileTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errFileTooLarge
+	}
+	return data, nil
+}
+
+// repositoryPathOwnedByCurrentUser reports whether path is owned by the current
+// effective user (or SUDO_UID when running as root). Overridden only in
+// package-internal tests to simulate foreign-owned repositories without root.
+var repositoryPathOwnedByCurrentUser = pathOwnedByCurrentUser
+
+func pathOwnedByCurrentUser(path string) (bool, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return false, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false, errors.New("cannot determine repository directory owner")
+	}
+	euid := os.Geteuid()
+	if int(stat.Uid) == euid {
+		return true, nil
+	}
+	if euid == 0 {
+		if raw := os.Getenv("SUDO_UID"); raw != "" {
+			if sudoUID, err := strconv.ParseUint(raw, 10, 32); err == nil && stat.Uid == uint32(sudoUID) {
+				return true, nil
+			}
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
 	}
-	name, err := cstring(filepath.Join(dir, "config"))
+	return false, nil
+}
+
+func ownershipRejectedError() error {
+	return &Error{
+		Operation: "validate repository ownership",
+		Code:      errOwnerCode,
+		Message:   "repository path is not owned by current user",
+	}
+}
+
+func normalizeSafeDirectoryPath(path string) string {
+	return filepath.ToSlash(filepath.Clean(path))
+}
+
+func safeDirectoryPathForms(path string) []string {
+	if path == "" {
+		return nil
+	}
+	cleaned := normalizeSafeDirectoryPath(path)
+	forms := []string{cleaned}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		if norm := normalizeSafeDirectoryPath(resolved); norm != cleaned {
+			forms = append(forms, norm)
+		}
+	}
+	return forms
+}
+
+func safeDirectoryAllows(values []*string, candidates ...string) bool {
+	var normalized []string
+	for _, candidate := range candidates {
+		if candidate == "" {
+			continue
+		}
+		if resolved, err := filepath.EvalSymlinks(candidate); err == nil {
+			normalized = append(normalized, normalizeSafeDirectoryPath(resolved))
+		} else {
+			normalized = append(normalized, normalizeSafeDirectoryPath(candidate))
+		}
+	}
+	if len(normalized) == 0 {
+		return false
+	}
+	allowed := false
+	for _, value := range values {
+		if value == nil {
+			continue
+		}
+		entry := *value
+		if entry == "" {
+			allowed = false
+			continue
+		}
+		if entry == "*" {
+			allowed = true
+			continue
+		}
+		if strings.HasPrefix(entry, "%(prefix)/") {
+			entry = strings.TrimPrefix(entry, "%(prefix)")
+		}
+		if strings.HasSuffix(entry, "/*") {
+			prefix := strings.TrimSuffix(entry, "/*")
+			if prefix == "" {
+				prefix = "/"
+			}
+			for _, form := range safeDirectoryPathForms(prefix) {
+				for _, candidate := range normalized {
+					if candidate == form || (form == "/" && strings.HasPrefix(candidate, "/")) || strings.HasPrefix(candidate, form+"/") {
+						allowed = true
+					}
+				}
+			}
+			continue
+		}
+		for _, form := range safeDirectoryPathForms(entry) {
+			for _, candidate := range normalized {
+				if candidate == form {
+					allowed = true
+				}
+			}
+		}
+	}
+	return allowed
+}
+
+func validateRepositoryOwnership(configuration *environmentConfiguration, gitdir, workdir string) error {
+	checkPaths := []string{gitdir}
+	allowCandidates := []string{gitdir}
+	if workdir != "" {
+		checkPaths = append(checkPaths, workdir, filepath.Join(workdir, ".git"))
+		allowCandidates = append(allowCandidates, workdir)
+	}
+	unowned := false
+	for _, p := range checkPaths {
+		owned, err := repositoryPathOwnedByCurrentUser(p)
+		if err != nil {
+			return errors.New("cannot validate repository ownership")
+		}
+		if !owned {
+			unowned = true
+			break
+		}
+	}
+	if !unowned {
+		return nil
+	}
+	values, err := configuration.protectedValues("safe.directory")
 	if err != nil {
 		return err
 	}
-	defer free(name)
-	var config *C.git_config
-	if err := nativeError("read repository format", C.git_config_open_ondisk(&config, name)); err != nil {
+	if safeDirectoryAllows(values, allowCandidates...) {
+		return nil
+	}
+	return ownershipRejectedError()
+}
+
+func validateCommonDirOwnership(configuration *environmentConfiguration, commonDir string) error {
+	resolved, err := filepath.EvalSymlinks(commonDir)
+	if err != nil {
+		return errors.New("cannot validate repository common directory ownership")
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.IsDir() {
+		return errors.New("cannot validate repository common directory ownership")
+	}
+	owned, err := repositoryPathOwnedByCurrentUser(resolved)
+	if err != nil {
+		return errors.New("cannot validate repository common directory ownership")
+	}
+	if owned {
+		return nil
+	}
+	candidates := []string{resolved}
+	cleaned := filepath.Clean(resolved)
+	if filepath.Base(cleaned) == ".git" {
+		if parent := filepath.Dir(cleaned); parent != cleaned {
+			candidates = append(candidates, parent)
+		}
+	}
+	values, err := configuration.protectedValues("safe.directory")
+	if err != nil {
 		return err
 	}
-	defer C.git_config_free(config)
+	if safeDirectoryAllows(values, candidates...) {
+		return nil
+	}
+	return ownershipRejectedError()
+}
+
+// Inspect native config before opening the repository: the stable libgit2 ABI
+// cannot represent SHA-256 OIDs and must never attempt format conversion.
+func validateRepositoryFormat(gitdir string, configuration *environmentConfiguration) error {
+	dir := filepath.Clean(gitdir)
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = filepath.Clean(resolved)
+	}
+	common, err := readBoundedRegularFile(filepath.Join(dir, "commondir"), maxCommondirBytes)
+	if err == nil {
+		name := strings.TrimSpace(string(common))
+		if name == "" || strings.ContainsRune(name, 0) {
+			return errors.New("cannot read repository common directory")
+		}
+		if filepath.IsAbs(name) {
+			dir = filepath.Clean(name)
+		} else {
+			dir = filepath.Clean(filepath.Join(dir, name))
+		}
+		if err := validateCommonDirOwnership(configuration, dir); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return errors.New("cannot read repository common directory")
+	}
+	configPath := filepath.Join(dir, "config")
+	data, err := readBoundedRegularFile(configPath, maxRepositoryConfigBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return errors.New("cannot read repository format configuration")
+	}
+	records, err := configurationParseFileRecords(configPath, data)
+	if err != nil {
+		return errors.New("cannot parse repository format configuration")
+	}
+	values := make(map[string]*string, 2)
+	for _, record := range records {
+		if record.name == "extensions.objectformat" || record.name == "extensions.refstorage" {
+			values[record.name] = record.value
+		}
+	}
 	for _, setting := range []struct{ key, supported, description string }{
 		{"extensions.objectformat", "sha1", "SHA-256 object format"},
 		{"extensions.refstorage", "files", "reftable reference storage"},
 	} {
-		key, _ := cstring(setting.key)
-		var value C.git_buf
-		code := C.git_config_get_string_buf(&value, config, key)
-		free(key)
-		if code == C.GIT_ENOTFOUND {
+		value, ok := values[setting.key]
+		if !ok {
 			continue
 		}
-		if err := nativeError("read "+setting.key, code); err != nil {
-			return err
+		if value == nil {
+			return fmt.Errorf("unsupported repository %s (%s); tasktool requires SHA-1 with files-based refs and leaves this repository unchanged; use a compatible checkout or your normal Git workflow", setting.description, setting.key)
 		}
-		format := C.GoString(value.ptr)
-		C.git_buf_dispose(&value)
+		format := *value
 		if !strings.EqualFold(format, setting.supported) {
 			return fmt.Errorf("unsupported repository %s (%s=%q); tasktool requires SHA-1 with files-based refs and leaves this repository unchanged; use a compatible checkout or your normal Git workflow", setting.description, setting.key, format)
 		}
