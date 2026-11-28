@@ -1,6 +1,6 @@
 # TASKS-81: Audit: performance improvement opportunities
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -101,3 +101,17 @@ Codebase-wide performance audit covering `cmd/tasks/`, `internal/adapters/signin
 - **Locations**: `internal/git/inspect.go:187` (`treeEntries`), `internal/git/inspect.go:373` (`readableDirectories`), `internal/git/inspect.go:441`, `internal/git/inspect.go:454` (`Status`), `internal/git/index.go:63` (`IndexEntries`), `internal/git/operation_safety.go:167`, `internal/git/operation_safety.go:250`, `internal/git/operation_safety.go:286`, `internal/git/sparse.go:161`, `internal/git/sparse.go:177`, `internal/git/sparse.go:316`, `internal/git/sparse.go:357`, `internal/git/sparse.go:379`, `internal/git/sparse.go:459`
 - **Bottleneck**: Multiple loops evaluate `C.git_index_entrycount`, `C.git_tree_entrycount`, `C.git_status_list_entrycount`, or `C.git_diff_num_deltas` inside the `for` condition (crossing cgo on every iteration) or call `C.GoString(C.git_repository_workdir(repo))` inside per-entry loops, and `IndexEntries` appends without preallocating to `count`.
 - **Fix**: Hoist invariant cgo counts and `workdir` strings outside loops and preallocate result slices (`make([]IndexEntry, 0, int(count))`) when entry counts are known.
+
+## Closed (2026-11-28T17:38:29Z)
+
+Split all 15 performance findings into prioritized, actionable tasks:
+
+- TASKS-88: Validate repository ownership before reading untrusted git config and remove redundant discovery
+- TASKS-97: Check working-tree-encoding attribute before reading blobs or files and bounds-check C.GoBytes copies
+- TASKS-98: Memoize checkHistoryIndependence and reuse open Store across locked Session operations
+- TASKS-99: Optimize batch archive and unarchive directory scans, index lookups, and blob validation
+- TASKS-100: Optimize Status, readableDirectories, and filtered Reference iteration
+- TASKS-101: Cache RecordedTopics and prune MergeWouldKeepTree attribute walks during cleanup
+- TASKS-102: Batch TaskHistory.LastUpdates and avoid full root-tree re-hashing in HistoryPaths
+- TASKS-103: Replace full-index Go loops in MergeCleanIntoIndex with single-pass C sparse merge walk
+- TASKS-104: Eliminate minor allocation, syscall, and subprocess bottlenecks in store, tail, listing, and changelog checks
