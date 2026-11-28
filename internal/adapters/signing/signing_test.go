@@ -259,6 +259,105 @@ func TestSSHVerificationPrincipalsTimeRevocationAndTrust(t *testing.T) {
 	}
 }
 
+func TestSSHVerificationEpochZeroOmitsVerifyTimeArg(t *testing.T) {
+	t.Parallel()
+	const epochZeroPayload = "tree 0000000000000000000000000000000000000000\ncommitter C <c@example.invalid> 0 +0000\n\nmessage\n"
+
+	for _, tc := range []struct {
+		name      string
+		principal string
+		revoked   bool
+		wantErr   bool
+	}{
+		{name: "valid-with-revocation-file", principal: "signer@example.invalid", revoked: false, wantErr: false},
+		{name: "revoked-with-revocation-file", principal: "signer@example.invalid", revoked: true, wantErr: true},
+		{name: "unknown-principal-check-novalidate", principal: "", revoked: false, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			p := policy("ssh")
+			p.AllowedSigners = "allowed signers"
+			p.Revocation = "revoked"
+			if err := os.WriteFile(filepath.Join(root, p.Revocation), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			var calls [][]string
+			a := Adapter{Directory: root, Runner: runnerFunc(func(_ context.Context, c process.Command) process.Result {
+				args := append([]string(nil), c.Args...)
+				calls = append(calls, args)
+				for _, arg := range args {
+					if arg == "" || strings.HasPrefix(arg, "-Overify-time=") {
+						t.Fatalf("unexpected empty or verify-time arg in %q", args)
+					}
+				}
+				switch args[2] {
+				case "find-principals":
+					if tc.principal != "" {
+						fmt.Fprintln(c.Out, tc.principal)
+					}
+					return process.Result{}
+				case "check-novalidate":
+					return process.Result{}
+				case "verify":
+					// Simulate POSIX getopt: stop option parsing at the first non-option argument.
+					hasRevocation := false
+					for i := 1; i < len(args); i++ {
+						if !strings.HasPrefix(args[i], "-") || args[i] == "-" {
+							break
+						}
+						switch args[i] {
+						case "-Y", "-n", "-f", "-I", "-s", "-O":
+							i++
+						case "-r":
+							if i+1 < len(args) && args[i+1] == p.Revocation {
+								hasRevocation = true
+							}
+							i++
+						}
+					}
+					if !hasRevocation {
+						t.Fatalf("verify did not receive parseable -r %q before non-option args: %q", p.Revocation, args)
+					}
+					if tc.revoked {
+						return process.Result{Code: 1}
+					}
+					fmt.Fprintf(c.Out, "Good \"git\" signature for %s with ED25519 key SHA256:fixture\n", tc.principal)
+					return process.Result{}
+				default:
+					t.Fatalf("unexpected ssh-keygen operation: %q", args)
+					return process.Result{Code: 1}
+				}
+			})}
+
+			err := a.VerifyMerge(context.Background(), p, []byte(epochZeroPayload), []byte(armor("ssh")))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("VerifyMerge err=%v, wantErr=%v", err, tc.wantErr)
+			}
+			if len(calls) != 2 {
+				t.Fatalf("expected 2 ssh-keygen invocations, got %d: %q", len(calls), calls)
+			}
+			sigPath := calls[0][6]
+			wantFind := []string{p.Programs["ssh"], "-Y", "find-principals", "-f", p.AllowedSigners, "-s", sigPath}
+			if !reflect.DeepEqual(calls[0], wantFind) {
+				t.Fatalf("find-principals argv = %q, want %q", calls[0], wantFind)
+			}
+			if tc.principal == "" {
+				wantCheck := []string{p.Programs["ssh"], "-Y", "check-novalidate", "-n", "git", "-s", sigPath}
+				if !reflect.DeepEqual(calls[1], wantCheck) {
+					t.Fatalf("check-novalidate argv = %q, want %q", calls[1], wantCheck)
+				}
+			} else {
+				wantVerify := []string{p.Programs["ssh"], "-Y", "verify", "-n", "git", "-f", p.AllowedSigners, "-I", tc.principal, "-s", sigPath, "-r", p.Revocation}
+				if !reflect.DeepEqual(calls[1], wantVerify) {
+					t.Fatalf("verify argv = %q, want %q", calls[1], wantVerify)
+				}
+			}
+		})
+	}
+}
+
 func loadPolicy(repo *git.Repository) (Policy, error) {
 	entries, err := repo.ConfigurationEntries()
 	if err != nil {

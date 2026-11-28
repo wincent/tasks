@@ -393,13 +393,21 @@ func (a Adapter) verifySSH(ctx context.Context, p Policy, payload []byte, path s
 	if err != nil {
 		return err
 	}
-	principals, _, findErr := a.run(ctx, []string{p.Programs["ssh"], "-Y", "find-principals", "-f", p.AllowedSigners, "-s", path, when}, nil)
+	findArgs := []string{p.Programs["ssh"], "-Y", "find-principals", "-f", p.AllowedSigners, "-s", path}
+	if when != "" {
+		findArgs = append(findArgs, when)
+	}
+	principals, _, findErr := a.run(ctx, findArgs, nil)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if findErr != nil || principals == "" {
 		// Git runs check-novalidate for diagnostics, but never accepts unknown keys.
-		_, _, checkErr := a.run(ctx, []string{p.Programs["ssh"], "-Y", "check-novalidate", "-n", "git", "-s", path, when}, payload)
+		checkArgs := []string{p.Programs["ssh"], "-Y", "check-novalidate", "-n", "git", "-s", path}
+		if when != "" {
+			checkArgs = append(checkArgs, when)
+		}
+		_, _, checkErr := a.run(ctx, checkArgs, payload)
 		return errors.Join(errors.New("SSH signature has no allowed principal"), findErr, checkErr)
 	}
 	revocation := p.Revocation
@@ -424,7 +432,10 @@ func (a Adapter) verifySSH(ctx context.Context, p Policy, payload []byte, path s
 		if principal == "" {
 			continue
 		}
-		args := []string{p.Programs["ssh"], "-Y", "verify", "-n", "git", "-f", p.AllowedSigners, "-I", principal, "-s", path, when}
+		args := []string{p.Programs["ssh"], "-Y", "verify", "-n", "git", "-f", p.AllowedSigners, "-I", principal, "-s", path}
+		if when != "" {
+			args = append(args, when)
+		}
 		if revocation != "" {
 			args = append(args, "-r", revocation)
 		}

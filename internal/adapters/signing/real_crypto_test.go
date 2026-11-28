@@ -355,17 +355,23 @@ func (f *cryptoFixture) policy(format string) Policy {
 	return Policy{Sign: true, Verify: true, Format: format, Programs: map[string]string{"openpgp": "gpg", "x509": "gpgsm", "ssh": "ssh-keygen"}, HasKey: true, MinimumTrust: 2}
 }
 func (f *cryptoFixture) adapter() Adapter { return Adapter{Directory: f.directory, Environment: f.env} }
-func (f *cryptoFixture) payload() []byte {
+func (f *cryptoFixture) payloadAt(when time.Time) []byte {
 	f.t.Helper()
 	tree, err := f.repo.WriteTree(nil)
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	data, err := f.repo.CommitBuffer(tree, []git.ID{f.base}, f.who, f.who, "signed incoming\n")
+	who := f.who
+	who.When = when
+	data, err := f.repo.CommitBuffer(tree, []git.ID{f.base}, who, who, "signed incoming\n")
 	if err != nil {
 		f.t.Fatal(err)
 	}
 	return data
+}
+func (f *cryptoFixture) payload() []byte {
+	f.t.Helper()
+	return f.payloadAt(f.who.When)
 }
 func (f *cryptoFixture) sign(p Policy, data []byte) []byte {
 	f.t.Helper()
@@ -448,6 +454,13 @@ func TestRealCryptoGitParity(t *testing.T) {
 			bad[len(bad)-2] ^= 1
 			f.compare(p, bad, sig, false, false)
 			if format == "ssh" {
+				epochZero := f.payloadAt(time.Unix(0, 0).UTC())
+				if when, err := commitTime(epochZero); err != nil || when != "" {
+					t.Fatalf("epoch-0 commitTime = %q, %v; want empty", when, err)
+				}
+				epochZeroSig := f.sign(p, epochZero)
+				f.compare(p, epochZero, epochZeroSig, true, true)
+
 				public, err := os.ReadFile(p.Key + ".pub")
 				if err != nil {
 					t.Fatal(err)
@@ -455,6 +468,26 @@ func TestRealCryptoGitParity(t *testing.T) {
 				p.Revocation = filepath.Join(f.root, "revoked")
 				f.write(p.Revocation, string(public))
 				f.compare(p, data, sig, false, false)
+
+				// Do not compare against Git here: upstream Git passes an empty
+				// verify-time argument ahead of -r on epoch-0 commits, which
+				// bypasses revocation under POSIX getopt. Verify the adapter
+				// rejects the revoked signature both with the default environment
+				// and with POSIXLY_CORRECT=1 (forcing strict POSIX getopt on GNU).
+				for _, extraEnv := range [][]string{nil, {"POSIXLY_CORRECT=1"}} {
+					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					adapter := f.adapter()
+					adapter.Environment = append(append([]string{}, adapter.Environment...), extraEnv...)
+					err := adapter.VerifyMerge(ctx, p, epochZero, epochZeroSig)
+					ctxErr := ctx.Err()
+					cancel()
+					if ctxErr != nil {
+						t.Fatalf("epoch-0 SSH revocation check timed out: %v", err)
+					}
+					if err == nil {
+						t.Fatalf("adapter accepted revoked SSH signature on epoch-0 commit (extraEnv=%v)", extraEnv)
+					}
+				}
 			}
 			if format == "openpgp" {
 				// GnuPG automatically creates a revocation certificate for this fixture key.
