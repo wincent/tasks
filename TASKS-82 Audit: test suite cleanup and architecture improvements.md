@@ -1,6 +1,6 @@
 # TASKS-82: Audit: test suite cleanup and architecture improvements
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -33,3 +33,13 @@ Codebase-wide audit of the test suite (97 `*_test.go` files, `internal/testutil/
 - **Remove dead editor helper branches and move fake `Test*` re-exec helpers into `TestMain` (`internal/cli/editor_test.go:21-66`, `internal/cli/render_process_test.go:17-43`, `internal/process/process_test.go:15-34`)**: `TestEditorProcess` has dead `case "interrupt"` (lines 39-41) and `case "manual"` / `TASK_TEST_TASK_FILE` (lines 42-45) branches that are never invoked anywhere in the repository. In addition, `TestEditorProcess`, `TestGlowProcess`, and `TestProcessHelper` are declared as top-level `Test*` functions that immediately `return` during normal runs (polluting `go test -v` and `-list`), whereas `cmd/tasks/main_test.go:25` and `internal/cli/command_fixture_test.go:18` handle helper dispatch cleanly in `TestMain`. Delete the dead branches and move re-exec dispatch into `TestMain`.
 - **Clean up migration-era test file fragmentation (`internal/git/config_*_test.go`, `internal/git/encoding_bom_test.go`, `internal/git/parity_test.go`, `internal/state/lock_parity_test.go`, `internal/store/parity_test.go`, `internal/cli/query_editor_oracle_test.go`, `internal/cli/local_bootstrap_test.go`, `internal/cli/local_init_identity_test.go`)**: Several packages retain historical `parity_test.go`, `*_oracle_test.go`, and `*_regression_test.go` filenames from past migrations, including 13 separate `config_*_test.go` files in `internal/git/` (such as 24-line `config_context_test.go`), 49-line `internal/git/parity_test.go`, 85-line `internal/state/lock_parity_test.go`, and `internal/cli/query_editor_oracle_test.go` (which defines the widely used `uiBytes` helper in an unrelated file). Merge tiny and migration-named files into cohesive topic files (`lock` tests in `internal/state/state_test.go`, `encoding_bom_test.go` into `encoding_test.go`, `query_editor_oracle_test.go` into `editor_test.go`, `local_init_identity_test.go` into `local_bootstrap_test.go`) and place package-wide helpers in `fixture_test.go` files.
 - **Decompose monolithic tests and reduce timer/internal-field fragility (`internal/cli/default_target_branch_test.go:118-315`, `internal/cli/command_query_test.go:254-256`, `internal/cli/config_test.go:224-685`, `internal/state/state_test.go:139-147`, `internal/state/state_test.go:203-222`)**: Break the 198-line sequential `TestDefaultTargetBranchEndToEndWorkflow` into smaller focused tests/subtests for clearer failure localization; replace the timing-dependent `time.AfterFunc(20*time.Millisecond, cancel)` in `TestQueryArchivePreviewAndApply` (`command_query_test.go:255`) with deterministic synchronization (e.g., canceling after stdin read starts or via a blocking reader); optionally group `TestParseUserConfigErrors` (462 lines) into named sub-tables by error category for readability; and consider testing `state.Batch` sync behavior through observable sync/filesystem effects (like `internal/store/archive_test.go:70-88`) rather than inspecting unexported `batch.directories` and `batch.seen` fields directly.
+
+## Closed (2026-11-28T17:38:29Z)
+
+Split all 16 test suite findings into prioritized, actionable tasks:
+
+- TASKS-94: Speed up signing, tail, process, store, and git tests by removing sleeps, repo setup, and oversized loops
+- TASKS-95: Trim redundant CLI and subprocess tests and replace boilerplate systemGit calls with native helpers
+- TASKS-96: Consolidate duplicated test helpers for PTYs, tree snapshots, global Git config, and repo fixtures
+- TASKS-106: Consolidate duplicated config cache, policy, and merge-driver tests in internal git
+- TASKS-107: Clean up dead re-exec test helpers, migration-era test files, and monolithic CLI and state tests
