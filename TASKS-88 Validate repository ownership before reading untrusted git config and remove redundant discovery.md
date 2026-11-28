@@ -1,6 +1,6 @@
 # TASKS-88: Validate repository ownership before reading untrusted git config and remove redundant discovery
 
-Status: active
+Status: merged
 
 ## Description
 
