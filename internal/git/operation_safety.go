@@ -239,15 +239,20 @@ func validateWorktreeContent(repo *C.git_repository, paths []string) error {
 }
 
 func validateWorktreeContentWithValidation(repo *C.git_repository, paths []string, validatePaths bool) error {
+	workdir := C.GoString(C.git_repository_workdir(repo))
 	var regular []string
-	contents := make(map[string][]byte)
+	seen := make(map[string]struct{}, len(paths))
 	for _, path := range paths {
 		if validatePaths {
 			if err := literalPath(path); err != nil {
 				return err
 			}
 		}
-		full := filepath.Join(C.GoString(C.git_repository_workdir(repo)), filepath.FromSlash(path))
+		if _, ok := seen[path]; ok {
+			continue
+		}
+		seen[path] = struct{}{}
+		full := filepath.Join(workdir, filepath.FromSlash(path))
 		info, err := os.Lstat(full)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -258,12 +263,7 @@ func validateWorktreeContentWithValidation(repo *C.git_repository, paths []strin
 		if !info.Mode().IsRegular() {
 			continue
 		}
-		data, err := os.ReadFile(full)
-		if err != nil {
-			return err
-		}
 		regular = append(regular, path)
-		contents[path] = data
 	}
 	if validatePaths {
 		if err := validateOperationPaths(repo, regular, "clean", false); err != nil {
@@ -271,7 +271,8 @@ func validateWorktreeContentWithValidation(repo *C.git_repository, paths []strin
 		}
 	}
 	for _, path := range regular {
-		if err := validateEncodingContent(repo, path, contents[path], true, false); err != nil {
+		full := filepath.Join(workdir, filepath.FromSlash(path))
+		if err := validateEncodingWorktree(repo, path, full); err != nil {
 			return err
 		}
 	}
@@ -279,23 +280,23 @@ func validateWorktreeContentWithValidation(repo *C.git_repository, paths []strin
 }
 
 func validateIndexContent(repo *C.git_repository, index *C.git_index, paths []string) error {
-	selected := make(map[string]bool)
+	seen := make(map[string]struct{}, len(paths))
 	for _, path := range paths {
-		selected[path] = true
-	}
-	for i := C.size_t(0); i < C.git_index_entrycount(index); i++ {
-		entry := C.git_index_get_byindex(index, i)
-		path := C.GoString(entry.path)
-		if !selected[path] || (entry.mode != 0100644 && entry.mode != 0100755) {
+		if _, ok := seen[path]; ok {
 			continue
 		}
-		var blob *C.git_blob
-		if err := nativeError("read encoding content", C.git_blob_lookup(&blob, repo, &entry.id)); err != nil {
+		seen[path] = struct{}{}
+		p, err := cstring(path)
+		if err != nil {
 			return err
 		}
-		data := C.GoBytes(C.git_blob_rawcontent(blob), C.int(C.git_blob_rawsize(blob)))
-		err := validateEncodingContent(repo, path, data, false, true)
-		C.git_blob_free(blob)
+		entry := C.git_index_get_bypath(index, p, 0)
+		if entry == nil || (entry.mode != 0100644 && entry.mode != 0100755) {
+			free(p)
+			continue
+		}
+		err = validateEncodingBlob(repo, p, &entry.id, false, true)
+		free(p)
 		if err != nil {
 			return err
 		}

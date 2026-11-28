@@ -59,7 +59,11 @@ func (r *Repository) CommitBuffer(treeID ID, parents []ID, author, committer Sig
 		if err := nativeError("write commit", C.git_commit_create_buffer(&payload, repo, a, c, nil, text, tree, C.size_t(len(parents)), parentList)); err != nil {
 			return err
 		}
-		result = C.GoBytes(unsafe.Pointer(payload.ptr), C.int(payload.size))
+		data, err := copyNativeBytes(unsafe.Pointer(payload.ptr), uint64(payload.size), "commit buffer")
+		if err != nil {
+			return err
+		}
+		result = data
 		return nil
 	})
 	return result, err
@@ -104,8 +108,15 @@ func (r *Repository) ExtractCommitSignature(id ID) (signature, payload []byte, e
 		if err := nativeError("extract commit signature", C.git_commit_extract_signature(&sig, &data, repo, &oid, nil)); err != nil {
 			return err
 		}
-		signature = C.GoBytes(unsafe.Pointer(sig.ptr), C.int(sig.size))
-		payload = C.GoBytes(unsafe.Pointer(data.ptr), C.int(data.size))
+		s, err := copyNativeBytes(unsafe.Pointer(sig.ptr), uint64(sig.size), "commit signature")
+		if err != nil {
+			return err
+		}
+		p, err := copyNativeBytes(unsafe.Pointer(data.ptr), uint64(data.size), "commit payload")
+		if err != nil {
+			return err
+		}
+		signature, payload = s, p
 		return nil
 	})
 	return

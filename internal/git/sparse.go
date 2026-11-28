@@ -274,8 +274,11 @@ func sparseCheckClean(repo *C.git_repository, entry *C.git_index_entry, path str
 		if err := nativeError("clean sparse content", C.git_filter_list_apply_to_buffer(&output, filters, input, C.size_t(len(raw)))); err != nil {
 			return err
 		}
-		data = C.GoBytes(unsafe.Pointer(output.ptr), C.int(output.size))
+		data, err = copyNativeBytes(unsafe.Pointer(output.ptr), uint64(output.size), "cleaned sparse content")
 		C.git_buf_dispose(&output)
+		if err != nil {
+			return err
+		}
 		filemode, err := configuredBool(repo, "core.filemode", true)
 		if err != nil {
 			return err

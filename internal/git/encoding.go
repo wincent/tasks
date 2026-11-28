@@ -369,19 +369,21 @@ static int task_encoding_register(void) {
     return git_filter_register("tasktool-working-tree-encoding", &task_encoding_filter, 150);
 }
 
-static int task_encoding_validate(git_repository *repo, const char *path,
-                                  const char *input, size_t size, int clean, int index_only) {
+static int task_encoding_prepare(void **payload, git_repository *repo,
+                                 const char *path, int index_only) {
     const char *attribute = NULL;
-    void *payload = NULL;
-    char *output = NULL;
-    size_t output_size = 0;
     int error = git_attr_get(&attribute, repo, index_only ? GIT_ATTR_CHECK_INDEX_ONLY :
                              GIT_ATTR_CHECK_FILE_THEN_INDEX, path, "working-tree-encoding");
     if (error) return error;
-    error = task_encoding_payload_new(&payload, repo, path, attribute);
-    if (error == GIT_PASSTHROUGH) return 0;
-    if (!error) error = task_encoding_convert(&output, &output_size, payload, input, size, clean);
-    if (error && payload && clean && !((task_encoding_payload *)payload)->strict_clean) {
+    return task_encoding_payload_new(payload, repo, path, attribute);
+}
+
+static int task_encoding_validate_payload(const task_encoding_payload *payload,
+                                          const char *input, size_t size, int clean) {
+    char *output = NULL;
+    size_t output_size = 0;
+    int error = task_encoding_convert(&output, &output_size, payload, input, size, clean);
+    if (error && clean && !payload->strict_clean) {
         const git_error *failure = git_error_last();
         if (failure && failure->klass == GIT_ERROR_FILTER) {
             git_error_clear();
@@ -389,13 +391,58 @@ static int task_encoding_validate(git_repository *repo, const char *path,
         }
     }
     free(output);
+    return error;
+}
+
+static int task_encoding_validate(git_repository *repo, const char *path,
+                                  const char *input, size_t size, int clean, int index_only) {
+    void *payload = NULL;
+    int error = task_encoding_prepare(&payload, repo, path, index_only);
+    if (error == GIT_PASSTHROUGH) return 0;
+    if (!error) error = task_encoding_validate_payload(payload, input, size, clean);
+    task_encoding_cleanup(NULL, payload);
+    return error;
+}
+
+static int task_encoding_validate_blob(git_repository *repo, const char *path,
+                                       const git_oid *id, int clean, int index_only,
+                                       const char **failed_op) {
+    void *payload = NULL;
+    git_blob *blob = NULL;
+    int error = task_encoding_prepare(&payload, repo, path, index_only);
+    if (error == GIT_PASSTHROUGH) return 0;
+    if (error) {
+        *failed_op = "preflight working-tree-encoding";
+        return error;
+    }
+    error = git_blob_lookup(&blob, repo, id);
+    if (error) {
+        *failed_op = "read encoding content";
+        task_encoding_cleanup(NULL, payload);
+        return error;
+    }
+    git_object_size_t raw_size = git_blob_rawsize(blob);
+    if (raw_size > (git_object_size_t)SIZE_MAX) {
+        git_error_set_oom();
+        *failed_op = "preflight working-tree-encoding";
+        git_blob_free(blob);
+        task_encoding_cleanup(NULL, payload);
+        return -1;
+    }
+    error = task_encoding_validate_payload(payload,
+        (const char *)git_blob_rawcontent(blob), (size_t)raw_size, clean);
+    if (error) *failed_op = "preflight working-tree-encoding";
+    git_blob_free(blob);
     task_encoding_cleanup(NULL, payload);
     return error;
 }
 */
 import "C"
 
-import "unsafe"
+import (
+	"os"
+	"unsafe"
+)
 
 // initializeEncodingFilter must run once, on the initialization OS thread,
 // immediately after git_libgit2_init and before publishing any native handles.
@@ -436,4 +483,54 @@ func validateEncodingContent(repo *C.git_repository, path string, data []byte, c
 		indexFlag = 1
 	}
 	return nativeError("preflight working-tree-encoding", C.task_encoding_validate(repo, p, input, C.size_t(len(data)), cleanFlag, indexFlag))
+}
+
+// validateEncodingBlob checks working-tree-encoding before looking up id in the
+// ODB and validates blob bytes directly in C without copying onto the Go heap.
+func validateEncodingBlob(repo *C.git_repository, path *C.char, id *C.git_oid, clean, indexOnly bool) error {
+	var cleanFlag, indexFlag C.int
+	if clean {
+		cleanFlag = 1
+	}
+	if indexOnly {
+		indexFlag = 1
+	}
+	var failedOp *C.char
+	code := C.task_encoding_validate_blob(repo, path, id, cleanFlag, indexFlag, &failedOp)
+	if code < 0 {
+		op := "preflight working-tree-encoding"
+		if failedOp != nil {
+			op = C.GoString(failedOp)
+		}
+		return nativeError(op, code)
+	}
+	return nil
+}
+
+// validateEncodingWorktree checks working-tree-encoding before reading full.
+// Unspecified and UTF-8 attributes return immediately without reading full.
+func validateEncodingWorktree(repo *C.git_repository, path, full string) error {
+	p, err := cstring(path)
+	if err != nil {
+		return err
+	}
+	defer free(p)
+	var payload unsafe.Pointer
+	code := C.task_encoding_prepare(&payload, repo, p, 0)
+	if code == C.GIT_PASSTHROUGH {
+		return nil
+	}
+	if err := nativeError("preflight working-tree-encoding", code); err != nil {
+		return err
+	}
+	defer C.task_encoding_cleanup(nil, payload)
+	data, err := os.ReadFile(full)
+	if err != nil {
+		return err
+	}
+	var input *C.char
+	if len(data) != 0 {
+		input = (*C.char)(unsafe.Pointer(&data[0]))
+	}
+	return nativeError("preflight working-tree-encoding", C.task_encoding_validate_payload((*C.task_encoding_payload)(payload), input, C.size_t(len(data)), 1))
 }

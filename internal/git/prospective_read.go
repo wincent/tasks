@@ -40,7 +40,11 @@ func (r *Repository) WorktreeBlob(path string, id ID) ([]byte, error) {
 		if err := nativeError("smudge prospective blob", C.git_filter_list_apply_to_blob(&output, filters, blob)); err != nil {
 			return err
 		}
-		result = append([]byte{}, unsafe.Slice((*byte)(unsafe.Pointer(output.ptr)), int(output.size))...)
+		data, err := copyNativeBytes(unsafe.Pointer(output.ptr), uint64(output.size), "worktree blob")
+		if err != nil {
+			return err
+		}
+		result = data
 		return nil
 	})
 	return result, err

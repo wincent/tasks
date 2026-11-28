@@ -1,16 +1,20 @@
 package git
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 var testSignature = Signature{
@@ -655,5 +659,47 @@ func TestExternalProcessCannotPublishLockedReference(t *testing.T) {
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCopyNativeBytes(t *testing.T) {
+	t.Parallel()
+	source := []byte("hello world")
+	copied, err := copyNativeBytes(unsafe.Pointer(&source[0]), uint64(len(source)), "test buffer")
+	if err != nil {
+		t.Fatalf("copy valid bytes: %v", err)
+	}
+	if !bytes.Equal(copied, source) {
+		t.Fatalf("copied %q, want %q", copied, source)
+	}
+	source[0] = 'X'
+	if string(copied) != "hello world" {
+		t.Fatalf("copy aliases source memory: %q", copied)
+	}
+
+	for _, tc := range []struct {
+		name string
+		ptr  unsafe.Pointer
+	}{
+		{"zero-non-nil", unsafe.Pointer(&source[0])},
+		{"zero-nil", nil},
+	} {
+		got, err := copyNativeBytes(tc.ptr, 0, "empty buffer")
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+		if got == nil || len(got) != 0 {
+			t.Fatalf("%s: got %#v, want empty non-nil slice", tc.name, got)
+		}
+	}
+
+	for _, size := range []uint64{uint64(math.MaxInt) + 1, math.MaxUint64} {
+		if _, err := copyNativeBytes(unsafe.Pointer(&source[0]), size, "oversized blob"); err == nil || !strings.Contains(err.Error(), "oversized blob does not fit in memory") {
+			t.Fatalf("size %d: expected bounds error, got %v", size, err)
+		}
+	}
+
+	if _, err := copyNativeBytes(nil, 4, "null buffer"); err == nil || !strings.Contains(err.Error(), "null buffer") {
+		t.Fatalf("expected null buffer error, got %v", err)
 	}
 }

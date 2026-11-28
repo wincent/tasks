@@ -290,11 +290,11 @@ func (r *Repository) Blob(id ID) ([]byte, error) {
 			return err
 		}
 		defer C.git_blob_free(blob)
-		size := uint64(C.git_blob_rawsize(blob))
-		if size > uint64(int(^uint(0)>>1)) {
-			return errors.New("blob does not fit in memory")
+		data, err := copyNativeBytes(C.git_blob_rawcontent(blob), uint64(C.git_blob_rawsize(blob)), "blob")
+		if err != nil {
+			return err
 		}
-		result = append([]byte{}, unsafe.Slice((*byte)(C.git_blob_rawcontent(blob)), int(size))...)
+		result = data
 		return nil
 	})
 	return result, err

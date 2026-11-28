@@ -101,7 +101,7 @@ func preflightWorktree(source *C.git_repository, config *C.git_config, tree *C.g
 			for _, path := range paths {
 				output, err := cleanValidatedWorktreeBuffer(repo, path, contents[path])
 				if err == nil {
-					cleaned[path] = append([]byte(nil), unsafe.Slice((*byte)(unsafe.Pointer(output.ptr)), int(output.size))...)
+					cleaned[path], err = copyNativeBytes(unsafe.Pointer(output.ptr), uint64(output.size), "cleaned worktree content")
 				}
 				C.git_buf_dispose(&output)
 				if err != nil {

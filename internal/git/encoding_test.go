@@ -3,6 +3,7 @@ package git
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -310,6 +311,230 @@ func TestNativeEncodingMergeConflictAndPreflight(t *testing.T) {
 		}
 		if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
 			t.Fatal("failed encoding merge preflight mutated state")
+		}
+	})
+}
+
+func TestNativeEncodingIndexPreflightSkipsUnattributedBlobs(t *testing.T) {
+	t.Parallel()
+	looseObjectPath := func(t *testing.T, repo *Repository, id ID) string {
+		t.Helper()
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		hex := id.String()
+		return filepath.Join(paths.GitDir, "objects", hex[:2], hex[2:])
+	}
+
+	t.Run("skips-unattributed-and-utf8-reads-encoded", func(t *testing.T) {
+		t.Parallel()
+		repo, _ := fixture(t, false)
+		attrs := strings.Join([]string{
+			"utf8.txt working-tree-encoding=UTF-8",
+			"unset.txt !working-tree-encoding",
+			"encoded.txt working-tree-encoding=ISO-8859-1 -text",
+			"link working-tree-encoding=not-a-real-encoding",
+		}, "\n") + "\n"
+		base := commitFiles(t, repo, ID{}, map[string]string{
+			".gitattributes": attrs,
+			"plain.txt":      "plain content\n",
+			"utf8.txt":       "utf8 content\n",
+			"unset.txt":      "unset content\n",
+			"encoded.txt":    "café\n",
+		})
+		linkBlob, err := repo.WriteBlob([]byte("plain.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tree, err := repo.EditTree(base, []TreeEdit{{Path: "link", ID: linkBlob, Mode: 0120000}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tip, err := repo.WriteCommit(tree, []ID{base}, testSignature, testSignature, "mixed attributes\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		publish(t, repo, "refs/heads/main", tip, ID{})
+
+		// Remove loose objects for blobs that should not be read during preflight.
+		for _, name := range []string{"plain.txt", "utf8.txt", "unset.txt", "link"} {
+			entry, err := repo.Entry(tip, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(looseObjectPath(t, repo, entry.ID)); err != nil {
+				t.Fatalf("remove loose object for %s: %v", name, err)
+			}
+		}
+
+		if err := repo.ValidateProspectiveWorktreeContents("child", "refs/heads/main", nil); err != nil {
+			t.Fatalf("preflight read unattributed/UTF-8/symlink blob: %v", err)
+		}
+
+		// Removing the encoded blob must fail because encoded files are still validated.
+		encodedEntry, err := repo.Entry(tip, "encoded.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(looseObjectPath(t, repo, encodedEntry.ID)); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.ValidateProspectiveWorktreeContents("child", "refs/heads/main", nil); !HasCode(err, NotFound) {
+			t.Fatalf("expected missing encoded blob error, got %v", err)
+		}
+	})
+
+	for _, attr := range []string{"working-tree-encoding", "-working-tree-encoding", "working-tree-encoding="} {
+		t.Run("invalid-attr-checked-before-blob-read/"+attr, func(t *testing.T) {
+			t.Parallel()
+			repo, _ := fixture(t, false)
+			tip := commitFiles(t, repo, ID{}, map[string]string{
+				".gitattributes": "content.txt " + attr + "\n",
+				"content.txt":    "hello\n",
+			})
+			publish(t, repo, "refs/heads/main", tip, ID{})
+			entry, err := repo.Entry(tip, "content.txt")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(looseObjectPath(t, repo, entry.ID)); err != nil {
+				t.Fatal(err)
+			}
+			err = repo.ValidateProspectiveWorktreeContents("child", "refs/heads/main", nil)
+			if err == nil || !strings.Contains(err.Error(), "true/false and empty assignments") {
+				t.Fatalf("expected invalid attribute error before blob lookup, got %v", err)
+			}
+		})
+	}
+}
+
+func TestNativeEncodingWorktreePreflightSkipsUnattributedFiles(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t, false)
+	attrs := strings.Join([]string{
+		"utf8.txt working-tree-encoding=UTF-8",
+		"unset.txt !working-tree-encoding",
+		"encoded.txt working-tree-encoding=UTF-16LE -text",
+		"bool-true.txt working-tree-encoding",
+		"bool-false.txt -working-tree-encoding",
+		"empty-attr.txt working-tree-encoding=",
+		"link working-tree-encoding=not-a-real-encoding",
+	}, "\n") + "\n"
+	writeFile(t, filepath.Join(root, ".gitattributes"), []byte(attrs))
+	for _, name := range []string{"plain.txt", "utf8.txt", "unset.txt", "bool-true.txt", "bool-false.txt", "empty-attr.txt"} {
+		writeFile(t, filepath.Join(root, name), []byte("data\n"))
+	}
+	writeFile(t, filepath.Join(root, "encoded.txt"), []byte("A\x00"))
+	if err := os.Symlink("encoded.txt", filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid encoded file and symlink pass.
+	if err := repo.ValidateWorktreePaths([]string{"encoded.txt", "encoded.txt", "link"}); err != nil {
+		t.Fatalf("valid encoded file and symlink rejected: %v", err)
+	}
+	// Invalid encoded content fails.
+	writeFile(t, filepath.Join(root, "encoded.txt"), []byte("x"))
+	if err := repo.ValidateWorktreePaths([]string{"encoded.txt"}); err == nil || !strings.Contains(err.Error(), "working-tree-encoding") {
+		t.Fatalf("expected encoding failure for invalid UTF-16LE file, got %v", err)
+	}
+	writeFile(t, filepath.Join(root, "encoded.txt"), []byte("A\x00"))
+
+	// Invalid boolean/empty attributes fail even before reading the file.
+	for _, name := range []string{"bool-true.txt", "bool-false.txt", "empty-attr.txt"} {
+		full := filepath.Join(root, name)
+		if err := os.Chmod(full, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(full, 0600) })
+		if err := repo.ValidateWorktreePaths([]string{name}); err == nil || !strings.Contains(err.Error(), "true/false and empty assignments") {
+			t.Fatalf("%s: expected invalid attribute error, got %v", name, err)
+		}
+	}
+
+	// Unattributed and UTF-8 worktree files must not be read.
+	for _, name := range []string{"plain.txt", "utf8.txt", "unset.txt"} {
+		full := filepath.Join(root, name)
+		if err := os.Chmod(full, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(full, 0600) })
+	}
+	if _, err := os.ReadFile(filepath.Join(root, "plain.txt")); err == nil {
+		t.Skip("host can read mode-000 files; unreadable-file behavior cannot be exercised")
+	}
+	if err := repo.ValidateWorktreePaths([]string{"plain.txt", "utf8.txt", "unset.txt"}); err != nil {
+		t.Fatalf("preflight read unattributed/UTF-8 worktree file: %v", err)
+	}
+
+	// Encoded worktree file must still be read and fail when unreadable.
+	encodedPath := filepath.Join(root, "encoded.txt")
+	if err := os.Chmod(encodedPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(encodedPath, 0600) })
+	if err := repo.ValidateWorktreePaths([]string{"encoded.txt"}); err == nil {
+		t.Fatal("expected unreadable encoded worktree file to fail")
+	}
+}
+
+func BenchmarkNativeEncodingPreflightSkipsUnattributedReads(b *testing.B) {
+	root := filepath.Join(b.TempDir(), "repository")
+	repo, err := Init(root, "", false)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(repo.Close)
+
+	payload := bytes.Repeat([]byte("a"), 64*1024)
+	blob, err := repo.WriteBlob(payload)
+	if err != nil {
+		b.Fatal(err)
+	}
+	const fileCount = 200
+	edits := make([]TreeEdit, 0, fileCount)
+	paths := make([]string, 0, fileCount)
+	for i := range fileCount {
+		name := fmt.Sprintf("file-%03d.bin", i)
+		edits = append(edits, TreeEdit{Path: name, ID: blob, Mode: 0100644})
+		paths = append(paths, name)
+		if err := os.WriteFile(filepath.Join(root, name), payload, 0600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	tree, err := repo.EditTree(ID{}, edits)
+	if err != nil {
+		b.Fatal(err)
+	}
+	tip, err := repo.WriteCommit(tree, nil, testSignature, testSignature, "benchmark fixture\n")
+	if err != nil {
+		b.Fatal(err)
+	}
+	tx, err := repo.Prepare("refs/heads/main", tip, map[string]ID{"refs/heads/main": {}}, testSignature, "publish")
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		tx.Close()
+		b.Fatal(err)
+	}
+	tx.Close()
+
+	b.Run("index-preflight", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := repo.ValidateProspectiveWorktreeContents("bench", "refs/heads/main", nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("worktree-preflight", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := repo.ValidateWorktreePaths(paths); err != nil {
+				b.Fatal(err)
+			}
 		}
 	})
 }

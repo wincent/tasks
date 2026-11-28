@@ -80,6 +80,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -105,6 +106,19 @@ func objectID(id *C.git_oid) ID {
 	var result ID
 	copy(result[:], unsafe.Slice((*byte)(unsafe.Pointer(&id.id[0])), len(result)))
 	return result
+}
+
+func copyNativeBytes(ptr unsafe.Pointer, size uint64, label string) ([]byte, error) {
+	if size > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("%s does not fit in memory", label)
+	}
+	if size == 0 {
+		return []byte{}, nil
+	}
+	if ptr == nil {
+		return nil, fmt.Errorf("%s has null buffer with non-zero size", label)
+	}
+	return append([]byte{}, unsafe.Slice((*byte)(ptr), int(size))...), nil
 }
 
 // Error preserves native codes so callers need not classify localized messages.
