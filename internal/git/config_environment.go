@@ -644,6 +644,10 @@ func configurationParseInclude(path string, data []byte) (*C.task_config_overlay
 	// Mask recursive includes in an immutable private parser input. The native
 	// parser preserves syntax, nil values and order; restore lexical origins.
 	input, prefix := configurationWithoutIncludes(string(data))
+	return configurationParseMaskedInclude(path, input, prefix)
+}
+
+func configurationParseMaskedInclude(path, input, prefix string) (*C.task_config_overlay, error) {
 	dir, err := os.MkdirTemp("", "task-config-capture-")
 	if err != nil {
 		return nil, errors.New("cannot create Git include parser input")
@@ -680,6 +684,10 @@ func configurationParseInclude(path string, data []byte) (*C.task_config_overlay
 		if code < 0 {
 			C.task_config_backend_free(&included.base)
 			return nil, fmt.Errorf("cannot parse command Git include (libgit2 %d)", int(code))
+		}
+		if entry.include_depth != 0 {
+			C.task_config_backend_free(&included.base)
+			return nil, errors.New("cannot parse Git configuration without native include expansion")
 		}
 		name := C.GoString(entry.name)
 		if strings.HasPrefix(name, prefix+".") || strings.HasPrefix(name, prefix+"if.") {

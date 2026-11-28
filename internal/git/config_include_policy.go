@@ -364,7 +364,8 @@ func configurationIncludeIdentity(path string) (string, error) {
 }
 
 // Rename all include sections without interpreting their values.
-// Only a header at the beginning of a logical line can start a section; quoted
+// Only a header at the beginning of a logical line, or immediately after
+// another section header on the same line, can start a section; quoted
 // values, comments and continued lines remain byte-for-byte parser inputs.
 // Pick a namespace absent from the input so real user keys cannot collide.
 func configurationWithoutIncludes(input string) (string, string) {
@@ -373,7 +374,7 @@ func configurationWithoutIncludes(input string) (string, string) {
 		prefix += "x"
 	}
 	var out strings.Builder
-	quoted, comment, escaped, lineStart := false, false, false, true
+	quoted, comment, escaped, header, headerStart := false, false, false, false, true
 	for i := 0; i < len(input); i++ {
 		if i == 0 && strings.HasPrefix(input, "\xef\xbb\xbf") {
 			out.WriteString(input[:3])
@@ -381,25 +382,30 @@ func configurationWithoutIncludes(input string) (string, string) {
 			continue
 		}
 		c := input[i]
-		if lineStart && !quoted && !comment && !escaped {
-			if c == '[' && len(input)-i >= 8 && strings.EqualFold(input[i+1:i+8], "include") &&
-				(i+8 == len(input) || strings.ContainsRune("]. \t\r\n\v\f", rune(input[i+8])) ||
-					len(input)-i >= 10 && strings.EqualFold(input[i+8:i+10], "if") &&
-						(i+10 == len(input) || strings.ContainsRune("]. \t\r\n\v\f", rune(input[i+10])))) {
-				out.WriteByte('[')
-				out.WriteString(prefix)
-				i += 7
-				lineStart = false
-				continue
-			}
-			if !strings.ContainsRune(" \t\r\v\f", rune(c)) {
-				lineStart = false
+		if headerStart && !quoted && !comment && !escaped {
+			if c == '[' {
+				header = true
+				headerStart = false
+				if len(input)-i >= 8 && strings.EqualFold(input[i+1:i+8], "include") &&
+					(i+8 == len(input) || strings.ContainsRune("]. \t\r\n\v\f", rune(input[i+8])) ||
+						len(input)-i >= 10 && strings.EqualFold(input[i+8:i+10], "if") &&
+							(i+10 == len(input) || strings.ContainsRune("]. \t\r\n\v\f", rune(input[i+10])))) {
+					out.WriteByte('[')
+					out.WriteString(prefix)
+					i += 7
+					continue
+				}
+			} else if !strings.ContainsRune(" \t\r\v\f", rune(c)) {
+				headerStart = false
 			}
 		}
 		out.WriteByte(c)
 		if c == '\n' {
-			lineStart = !escaped
-			escaped, comment = false, false
+			headerStart = !escaped
+			if !escaped {
+				quoted = false
+			}
+			header, escaped, comment = false, false, false
 			continue
 		}
 		if comment {
@@ -420,6 +426,12 @@ func configurationWithoutIncludes(input string) (string, string) {
 		case '#', ';':
 			if !quoted {
 				comment = true
+				header = false
+			}
+		case ']':
+			if header && !quoted {
+				header = false
+				headerStart = true
 			}
 		}
 	}
