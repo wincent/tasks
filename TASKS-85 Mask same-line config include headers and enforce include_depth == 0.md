@@ -1,6 +1,6 @@
 # TASKS-85: Mask same-line config include headers and enforce include_depth == 0
 
-Status: active
+Status: merged
 
 ## Description
 
