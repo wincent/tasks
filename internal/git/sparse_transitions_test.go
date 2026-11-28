@@ -14,7 +14,7 @@ func TestSparseCheckoutCleanFlaggedAndPatternTransitions(t *testing.T) {
 	// A present clean skipped file may safely be removed; assume-valid does not
 	// prevent a clean included file from being updated.
 	writeFile(t, filepath.Join(root, "omit/file"), []byte("base"))
-	next := sparseCommit(t, r, base, map[string]string{"assumed": "next", "omit/file": "next"})
+	next := commitFiles(t, r, base, map[string]string{"assumed": "next", "omit/file": "next"})
 	if err := r.Checkout(base, next); err != nil {
 		t.Fatal(err)
 	}
@@ -83,8 +83,8 @@ func TestSparsePatternTransitionProtectsDirtyAndStaged(t *testing.T) {
 func TestSparseMergeRefusesConflictsOutsideSelection(t *testing.T) {
 	t.Parallel()
 	r, root, base, index := setupSparse(t, "/*\n!/*/\n/keep/\n")
-	ours := sparseCommit(t, r, base, map[string]string{"omit/file": "ours\n"})
-	theirs := sparseCommit(t, r, base, map[string]string{"omit/file": "theirs\n"})
+	ours := commitFiles(t, r, base, map[string]string{"omit/file": "ours\n"})
+	theirs := commitFiles(t, r, base, map[string]string{"omit/file": "theirs\n"})
 	if err := r.Checkout(base, ours); err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestSparseMergeRefusesConflictsOutsideSelection(t *testing.T) {
 func TestSparseMergeDirtyPreflightDoesNotMutate(t *testing.T) {
 	t.Parallel()
 	r, root, base, index := setupSparse(t, "/*\n!/*/\n/keep/\n")
-	tip := sparseCommit(t, r, base, map[string]string{"omit/file": "theirs"})
+	tip := commitFiles(t, r, base, map[string]string{"omit/file": "theirs"})
 	writeFile(t, filepath.Join(root, "omit/file"), []byte("precious"))
 	before := readFile(t, index)
 	if _, err := r.MergeCleanIntoIndex(tip); err == nil {
@@ -124,7 +124,7 @@ func TestSparseMergeDirtyPreflightDoesNotMutate(t *testing.T) {
 func TestSparseLinkedWorktreePatternLocationAndInheritedConfig(t *testing.T) {
 	t.Parallel()
 	r, _ := fixture(t, false)
-	base := sparseCommit(t, r, ID{}, map[string]string{"keep/file": "base", "omit/file": "base"})
+	base := commitFiles(t, r, ID{}, map[string]string{"keep/file": "base", "omit/file": "base"})
 	publish(t, r, "refs/heads/main", base, ID{})
 	publish(t, r, "refs/heads/linked", base, ID{})
 	root := filepath.Join(t.TempDir(), "linked")
@@ -155,7 +155,7 @@ func TestSparseLinkedWorktreePatternLocationAndInheritedConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(lp.GitDir, "info/sparse-checkout"), []byte("/keep/\n"))
-	next := sparseCommit(t, r, base, map[string]string{"keep/new": "included", "omit/new": "excluded"})
+	next := commitFiles(t, r, base, map[string]string{"keep/new": "included", "omit/new": "excluded"})
 	if err := linked.Checkout(base, next); err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +170,7 @@ func TestSparseLinkedWorktreePatternLocationAndInheritedConfig(t *testing.T) {
 func TestSparseOmittedEncodingDoesNotBlockCheckout(t *testing.T) {
 	t.Parallel()
 	r, root, base, _ := setupSparse(t, "/*\n!/*/\n/keep/\n")
-	next := sparseCommit(t, r, base, map[string]string{".gitattributes": "omit/* working-tree-encoding=UNKNOWN-TEST-ENCODING\n", "omit/file": "unconvertible", "keep/file": "next"})
+	next := commitFiles(t, r, base, map[string]string{".gitattributes": "omit/* working-tree-encoding=UNKNOWN-TEST-ENCODING\n", "omit/file": "unconvertible", "keep/file": "next"})
 	if err := r.Checkout(base, next); err != nil {
 		t.Fatal(err)
 	}

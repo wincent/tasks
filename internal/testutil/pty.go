@@ -18,8 +18,14 @@ static int task_openpty(int *master, int *slave, unsigned short columns) {
 import "C"
 
 import (
+	"bytes"
+	"io"
 	"os"
+	"strings"
+	"sync"
 	"syscall"
+	"testing"
+	"time"
 )
 
 func OpenPTY() (*os.File, *os.File, error) {
@@ -49,4 +55,52 @@ func OpenPTYWithWidth(columns uint16) (*os.File, *os.File, error) {
 func ClosePTY(master, slave *os.File) {
 	master.Close()
 	slave.Close()
+}
+
+// CapturePTY opens a PTY (with optional column width when columns > 0) and
+// drains output from the master descriptor concurrently. Calling the returned
+// function flushes up to an internal sentinel before closing the descriptors so
+// Darwin PTYs do not drop unread trailing bytes.
+func CapturePTY(t testing.TB, columns uint16) (*os.File, func() string) {
+	t.Helper()
+	master, slave, err := OpenPTYWithWidth(columns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ClosePTY(master, slave) })
+	const sentinel = "<<TASKS_TEST_PTY_EOF>>"
+	if err := master.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan string, 1)
+	go func() {
+		var buf bytes.Buffer
+		tmp := make([]byte, 4096)
+		for {
+			n, err := master.Read(tmp)
+			if n > 0 {
+				buf.Write(tmp[:n])
+				if idx := bytes.Index(buf.Bytes(), []byte(sentinel)); idx >= 0 {
+					done <- strings.ReplaceAll(string(buf.Bytes()[:idx]), "\r\n", "\n")
+					return
+				}
+			}
+			if err != nil {
+				done <- strings.ReplaceAll(buf.String(), "\r\n", "\n")
+				return
+			}
+		}
+	}()
+	var once sync.Once
+	var out string
+	return slave, func() string {
+		once.Do(func() {
+			// Drain up to a sentinel before closing the last slave descriptor;
+			// Darwin PTYs can drop unread trailing bytes when the slave closes.
+			_, _ = io.WriteString(slave, sentinel)
+			out = <-done
+			ClosePTY(master, slave)
+		})
+		return out
+	}
 }

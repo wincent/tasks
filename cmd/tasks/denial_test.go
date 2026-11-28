@@ -4,28 +4,13 @@ import (
 	"context"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/wincent/tasks/internal/git"
 )
 
 func TestNativeLifecycleWithOSExecutionDenied(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "repository")
-	repo, err := git.Init(root, "", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer repo.Close()
-	seedMain(t, repo)
-	seedLocalTaskHistory(t, repo)
-	for key, value := range map[string]string{"user.name": "Fixture", "user.email": "fixture@example.invalid"} {
-		if err := repo.SetLocalConfig(key, value); err != nil {
-			t.Fatal(err)
-		}
-	}
+	root, _ := seedRepo(t)
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

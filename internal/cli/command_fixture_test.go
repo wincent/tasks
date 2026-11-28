@@ -22,7 +22,7 @@ func TestMain(m *testing.M) {
 
 const mainRef = "refs/heads/main"
 
-func fixture(t *testing.T) (*git.Repository, string) {
+func initFixtureRepo(t *testing.T, branch string) (*git.Repository, string) {
 	t.Helper()
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -39,12 +39,27 @@ func fixture(t *testing.T) (*git.Repository, string) {
 			t.Fatal(err)
 		}
 	}
-	seedMain(t, repo)
+	ref := "refs/heads/" + branch
+	if branch != "main" {
+		writeSafetyFile(t, filepath.Join(root, ".git", "HEAD"), "ref: "+ref+"\n")
+	}
+	seedBranch(t, repo, ref)
+	return repo, root
+}
+
+func fixture(t *testing.T) (*git.Repository, string) {
+	t.Helper()
+	repo, root := initFixtureRepo(t, "main")
 	seedLocalTasks(t, repo)
 	return repo, root
 }
 
 func seedMain(t *testing.T, repo *git.Repository) git.ID {
+	t.Helper()
+	return seedBranch(t, repo, mainRef)
+}
+
+func seedBranch(t *testing.T, repo *git.Repository, ref string) git.ID {
 	t.Helper()
 	who := git.Signature{Name: "Task Test", Email: "task@example.invalid", When: time.Unix(1700000000, 0)}
 	empty, err := repo.WriteTree(nil)
@@ -58,7 +73,7 @@ func seedMain(t *testing.T, repo *git.Repository) git.ID {
 	if err := repo.Checkout(base, base); err != nil {
 		t.Fatal(err)
 	}
-	setRef(t, repo, mainRef, base, git.ID{})
+	setRef(t, repo, ref, base, git.ID{})
 	return base
 }
 
@@ -206,4 +221,34 @@ func fails(t *testing.T, root, contains string, args ...string) {
 	if err == nil || !strings.Contains(err.Error(), contains) {
 		t.Fatalf("%v: expected %q, got %v", args, contains, err)
 	}
+}
+
+func outputTerminalEnv(t *testing.T, root string, env []string, args ...string) (string, string, error) {
+	t.Helper()
+	return captureTerminalEnv(t, root, false, env, args...)
+}
+
+// With a shared terminal, capture the editor and command output in order.
+func captureTerminalEnv(t *testing.T, root string, shared bool, env []string, args ...string) (string, string, error) {
+	t.Helper()
+	slave, readTTY := testutil.CapturePTY(t, 0)
+	var diagnostic bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	streams := IO{Out: slave, Err: &diagnostic, Env: env}
+	if shared {
+		streams.In, streams.Err = slave, slave
+	}
+	err := Run(ctx, root, args, streams)
+	return readTTY(), diagnostic.String(), err
+}
+
+func uiTerminalEnv(t *testing.T, root string, env []string, args ...string) (string, string, error) {
+	t.Helper()
+	slave, readTTY := testutil.CapturePTY(t, 0)
+	var out bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := Run(ctx, root, args, IO{In: slave, Out: &out, Err: slave, Env: env})
+	return out.String(), readTTY(), err
 }

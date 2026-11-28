@@ -1,12 +1,12 @@
 package git
 
 import (
-	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestProtectedBareRepositoryDiscovery(t *testing.T) {
@@ -71,7 +71,7 @@ func TestProtectedBareRepositoryDiscovery(t *testing.T) {
 			}
 			reject := mode == "bare" || mode == "nested-bare" || mode == "misleading-core-bare"
 			injectConfiguration(t, [2]string{"safe.bareRepository", "explicit"})
-			before := mergePreflightSnapshot(t, base)
+			before := testutil.SnapshotTree(t, base)
 			opened, err := Open(path)
 			if opened != nil {
 				opened.Close()
@@ -83,7 +83,7 @@ func TestProtectedBareRepositoryDiscovery(t *testing.T) {
 			} else if err != nil {
 				t.Fatal(err)
 			}
-			if after := mergePreflightSnapshot(t, base); !reflect.DeepEqual(before, after) {
+			if after := testutil.SnapshotTree(t, base); !reflect.DeepEqual(before, after) {
 				t.Fatal("discovery policy changed repository state")
 			}
 			injectConfiguration(t, [2]string{"safe.bareRepository", "all"})
@@ -132,30 +132,16 @@ func TestProtectedBareRepositoryCommandIncludesAndPrecedence(t *testing.T) {
 }
 
 func TestProtectedBareRepositoryGlobalPolicy(t *testing.T) {
-	const child = "TASK_NATIVE_BARE_POLICY_CHILD"
-	if root := os.Getenv(child); root != "" {
-		if repo, err := Open(root); err == nil {
-			repo.Close()
-			t.Fatal("ignored protected global bare policy")
-		} else if !strings.Contains(err.Error(), "safe.bareRepository") {
-			t.Fatal(err)
-		}
+	if testutil.RunWithGlobalGitConfig(t, map[string]string{
+		".gitconfig": "[safe]\nbareRepository = explicit\n",
+	}) {
 		return
 	}
 	_, root := fixture(t, true)
-	home := t.TempDir()
-	writeFile(t, filepath.Join(home, ".gitconfig"), []byte("[safe]\nbareRepository = explicit\n"))
-	executable, err := os.Executable()
-	if err != nil {
+	if repo, err := Open(root); err == nil {
+		repo.Close()
+		t.Fatal("ignored protected global bare policy")
+	} else if !strings.Contains(err.Error(), "safe.bareRepository") {
 		t.Fatal(err)
-	}
-	// A fresh process gives the controlled HOME fixture its own native default
-	// config discovery, without changing cached process-global search paths.
-	injectConfiguration(t)
-	t.Setenv("GIT_CONFIG_PARAMETERS", "")
-	command := exec.CommandContext(t.Context(), executable, "-test.run=^TestProtectedBareRepositoryGlobalPolicy$")
-	command.Env = append(os.Environ(), "HOME="+home, child+"="+root)
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("global policy child: %v\n%s", err, output)
 	}
 }

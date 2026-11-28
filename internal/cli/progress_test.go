@@ -3,10 +3,7 @@ package cli
 import (
 	"bytes"
 	"fmt"
-	"io"
-	"strings"
 	"testing"
-	"time"
 
 	"github.com/wincent/tasks/internal/testutil"
 )
@@ -29,22 +26,7 @@ func TestPiProgressAttentionPresentation(t *testing.T) {
 			progress := piProgress{out: &buffer, env: []string{"TERM=" + tc.term, "NO_COLOR=" + tc.noColor}}
 			readOutput := buffer.String
 			if tc.tty {
-				master, slave, err := testutil.OpenPTY()
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer testutil.ClosePTY(master, slave)
-				if err := master.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-					t.Fatal(err)
-				}
-				done := make(chan []byte, 1)
-				go func() { data, _ := io.ReadAll(master); done <- data }()
-				progress.out = slave
-				readOutput = func() string {
-					// Close the slave to let the reader finish draining the master.
-					slave.Close()
-					return strings.ReplaceAll(string(<-done), "\r\n", "\n")
-				}
+				progress.out, readOutput = testutil.CapturePTY(t, 0)
 			}
 
 			const ordinary = "Quoted Needs attention: in an ordinary summary."

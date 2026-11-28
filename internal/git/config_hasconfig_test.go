@@ -2,11 +2,12 @@ package git
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestHasconfigURLWildmatch(t *testing.T) {
@@ -141,19 +142,10 @@ func TestHasconfigCommandOwnershipRejectedBeforeInit(t *testing.T) {
 }
 
 func TestHasconfigGlobalLocalWorktreeAndProtectedScope(t *testing.T) {
-	if os.Getenv("TASKTOOL_HASCONFIG_CHILD") != "1" {
-		home := t.TempDir()
-		writeCommandInclude(t, filepath.Join(home, ".gitconfig"), "[includeIf \"hasconfig:remote.*.url:https://local/**\"]\npath = conditional\n[tasktool]\norder = global\n[safe]\nbareRepository = explicit\n")
-		writeCommandInclude(t, filepath.Join(home, "conditional"), "[tasktool]\nmatched = global\n[safe]\nbareRepository = all\n")
-		t.Setenv("HOME", home)
-		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
-		t.Setenv("TASKTOOL_HASCONFIG_CHILD", "1")
-		injectConfiguration(t)
-		t.Setenv("GIT_CONFIG_PARAMETERS", "")
-		command := exec.Command(os.Args[0], "-test.run=^TestHasconfigGlobalLocalWorktreeAndProtectedScope$")
-		if output, err := command.CombinedOutput(); err != nil {
-			t.Fatalf("child: %v\n%s", err, output)
-		}
+	if testutil.RunWithGlobalGitConfig(t, map[string]string{
+		".gitconfig":  "[includeIf \"hasconfig:remote.*.url:https://local/**\"]\npath = conditional\n[tasktool]\norder = global\n[safe]\nbareRepository = explicit\n",
+		"conditional": "[tasktool]\nmatched = global\n[safe]\nbareRepository = all\n",
+	}) {
 		return
 	}
 	repo, root := fixture(t, false)
@@ -206,18 +198,9 @@ func TestHasconfigGlobalLocalWorktreeAndProtectedScope(t *testing.T) {
 // HOME is isolated before native initialization; only this disposable fixture's
 // global file is changed. The subprocess inherits ceilings and other environment.
 func TestHasconfigConditionalOwnershipAdmission(t *testing.T) {
-	if os.Getenv("TASKTOOL_HASCONFIG_OWNERSHIP_CHILD") != "1" {
-		home := t.TempDir()
-		writeCommandInclude(t, filepath.Join(home, ".gitconfig"), "[tasktool]\nfixture = true\n")
-		t.Setenv("HOME", home)
-		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
-		t.Setenv("TASKTOOL_HASCONFIG_OWNERSHIP_CHILD", "1")
-		injectConfiguration(t)
-		t.Setenv("GIT_CONFIG_PARAMETERS", "")
-		command := exec.Command(os.Args[0], "-test.run=^TestHasconfigConditionalOwnershipAdmission$")
-		if output, err := command.CombinedOutput(); err != nil {
-			t.Fatalf("ownership subprocess: %v\n%s", err, output)
-		}
+	if testutil.RunWithGlobalGitConfig(t, map[string]string{
+		".gitconfig": "[tasktool]\nfixture = true\n",
+	}) {
 		return
 	}
 	repo, root := fixture(t, false)
@@ -228,7 +211,7 @@ func TestHasconfigConditionalOwnershipAdmission(t *testing.T) {
 	home := os.Getenv("HOME")
 	global := filepath.Join(home, ".gitconfig")
 	leaf := filepath.Join(home, "secret-policy-source")
-	before := hasconfigTreeSnapshot(t, root)
+	before := testutil.SnapshotTree(t, root)
 	checkRejected := func(t *testing.T, opened *Repository, err error) {
 		t.Helper()
 		if opened != nil {
@@ -295,7 +278,7 @@ func TestHasconfigConditionalOwnershipAdmission(t *testing.T) {
 			if _, err := os.Lstat(missing); !os.IsNotExist(err) {
 				t.Fatal("ownership rejection created destination", err)
 			}
-			if !reflect.DeepEqual(before, hasconfigTreeSnapshot(t, root)) || !reflect.DeepEqual(env, os.Environ()) {
+			if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) || !reflect.DeepEqual(env, os.Environ()) {
 				t.Fatal("ownership rejection mutated repository or environment")
 			}
 		})
@@ -373,7 +356,7 @@ func TestHasconfigConditionalOwnershipAdmission(t *testing.T) {
 		t.Fatal("unconditional ownership allowance rejected", err)
 	}
 	opened.Close()
-	if !reflect.DeepEqual(before, hasconfigTreeSnapshot(t, root)) {
+	if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
 		t.Fatal("admission checks changed existing repository")
 	}
 }
@@ -452,29 +435,6 @@ func TestHasconfigOwnershipReadOnlyBranchContext(t *testing.T) {
 			t.Fatal("read-only context changed HEAD")
 		}
 	}
-}
-
-func hasconfigTreeSnapshot(t *testing.T, root string) map[string]string {
-	t.Helper()
-	result := make(map[string]string)
-	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		result[path] = info.Mode().String()
-		if info.Mode().IsRegular() {
-			contents, err := os.ReadFile(path)
-			if err != nil {
-				return err
-			}
-			result[path] += string(contents)
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return result
 }
 
 func TestHasconfigDepthAndFalseNestedClosure(t *testing.T) {

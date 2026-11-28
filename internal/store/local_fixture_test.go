@@ -11,6 +11,20 @@ import (
 	"github.com/wincent/tasks/internal/git"
 )
 
+func editIndex(t *testing.T, tasks *Store, edits ...git.TreeEdit) {
+	t.Helper()
+	index := filepath.Join(tasks.Paths.GitDir, "index")
+	isolated := filepath.Join(tasks.Paths.GitDir, "fixture-index")
+	defer os.Remove(isolated)
+	mustWrite(t, isolated, mustRead(t, index))
+	if err := tasks.Repository.EditIndexFile(isolated, git.ID{}, edits); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(isolated, index); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func seedLocalTasks(t *testing.T, repo *git.Repository) git.ID {
 	t.Helper()
 	tree, err := repo.WriteTree(nil)

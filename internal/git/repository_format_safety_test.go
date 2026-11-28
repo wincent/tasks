@@ -3,11 +3,12 @@ package git
 import (
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestReadBoundedRegularFileRejectsSymlinkFIFOAndOversized(t *testing.T) {
@@ -278,18 +279,9 @@ func TestValidateRepositoryFormatDoesNotFollowIncludesOrUnsafeFiles(t *testing.T
 }
 
 func TestCommondirEscapeToForeignOwnedDirectoryRejected(t *testing.T) {
-	if os.Getenv("TASKTOOL_COMMONDIR_ESCAPE_CHILD") != "1" {
-		home := t.TempDir()
-		writeCommandInclude(t, filepath.Join(home, ".gitconfig"), "[tasktool]\nfixture = true\n")
-		t.Setenv("HOME", home)
-		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
-		t.Setenv("TASKTOOL_COMMONDIR_ESCAPE_CHILD", "1")
-		injectConfiguration(t)
-		t.Setenv("GIT_CONFIG_PARAMETERS", "")
-		command := exec.Command(os.Args[0], "-test.run=^TestCommondirEscapeToForeignOwnedDirectoryRejected$")
-		if output, err := command.CombinedOutput(); err != nil {
-			t.Fatalf("commondir escape child: %v\n%s", err, output)
-		}
+	if testutil.RunWithGlobalGitConfig(t, map[string]string{
+		".gitconfig": "[tasktool]\nfixture = true\n",
+	}) {
 		return
 	}
 
@@ -401,18 +393,9 @@ func TestCommondirEscapeToForeignOwnedDirectoryRejected(t *testing.T) {
 }
 
 func TestUnownedRepositoryRejectedBeforeUntrustedReadsAndIncludes(t *testing.T) {
-	if os.Getenv("TASKTOOL_UNOWNED_PREOPEN_CHILD") != "1" {
-		home := t.TempDir()
-		writeCommandInclude(t, filepath.Join(home, ".gitconfig"), "[tasktool]\nfixture = true\n")
-		t.Setenv("HOME", home)
-		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
-		t.Setenv("TASKTOOL_UNOWNED_PREOPEN_CHILD", "1")
-		injectConfiguration(t)
-		t.Setenv("GIT_CONFIG_PARAMETERS", "")
-		command := exec.Command(os.Args[0], "-test.run=^TestUnownedRepositoryRejectedBeforeUntrustedReadsAndIncludes$")
-		if output, err := command.CombinedOutput(); err != nil {
-			t.Fatalf("unowned preopen child: %v\n%s", err, output)
-		}
+	if testutil.RunWithGlobalGitConfig(t, map[string]string{
+		".gitconfig": "[tasktool]\nfixture = true\n",
+	}) {
 		return
 	}
 

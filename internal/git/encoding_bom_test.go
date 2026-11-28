@@ -19,7 +19,7 @@ func TestNativeEncodingGenericBOMSmudge(t *testing.T) {
 		t.Run(tt.encoding, func(t *testing.T) {
 			t.Parallel()
 			repo, root := fixture(t, false)
-			tip := safetyTip(t, repo, ID{}, map[string]string{
+			tip := commitFiles(t, repo, ID{}, map[string]string{
 				".gitattributes": "content.txt working-tree-encoding=" + tt.encoding + " -text\n",
 				"content.txt":    "A",
 			})
@@ -55,7 +55,7 @@ func TestNativeEncodingLargeAndStatefulContent(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			repo, root := fixture(t, false)
-			tip := safetyTip(t, repo, ID{}, map[string]string{
+			tip := commitFiles(t, repo, ID{}, map[string]string{
 				".gitattributes": "content.txt working-tree-encoding=" + tt.encoding + " -text\n",
 				"content.txt":    tt.utf8,
 			})

@@ -116,15 +116,7 @@ func TestCommitSelectedFilesPreservesOtherContentAndStaging(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	index := filepath.Join(store.Paths.GitDir, "index")
-	isolated := filepath.Join(store.Paths.GitDir, "test-index")
-	mustWrite(t, isolated, mustRead(t, index))
-	if err := store.Repository.EditIndexFile(isolated, git.ID{}, []git.TreeEdit{{Path: "unrelated", ID: blob, Mode: 0100755}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(isolated, index); err != nil {
-		t.Fatal(err)
-	}
+	editIndex(t, store, git.TreeEdit{Path: "unrelated", ID: blob, Mode: 0100755})
 	mustWrite(t, filepath.Join(store.Path, "unrelated"), []byte("unstaged bytes"))
 	mustWrite(t, filepath.Join(store.Path, "untracked"), []byte("untracked bytes"))
 	mustWrite(t, filepath.Join(store.Path, ".gitignore"), []byte("ignored\n"))
@@ -159,7 +151,7 @@ func TestCommitSelectedFilesPreservesOtherContentAndStaging(t *testing.T) {
 	if ancestor, err := repo.IsAncestor(first, revision); err != nil || !ancestor {
 		t.Fatalf("lost history: %v %v", ancestor, err)
 	}
-	if _, err := os.Lstat(index + ".lock"); !os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(store.Paths.GitDir, "index.lock")); !os.IsNotExist(err) {
 		t.Fatalf("index lock leaked: %v", err)
 	}
 }
@@ -410,16 +402,8 @@ func TestBatchArchiveMoveChecksSharedIndexEntries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	index := filepath.Join(tasks.Paths.GitDir, "index")
-	isolated := filepath.Join(tasks.Paths.GitDir, "batch-check-index")
-	mustWrite(t, isolated, mustRead(t, index))
 	dupPath := filepath.Join("archive", "0", "EXAMPLE-2 Duplicate.md")
-	if err := tasks.Repository.EditIndexFile(isolated, git.ID{}, []git.TreeEdit{{Path: dupPath, ID: blob, Mode: 0100644}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(isolated, index); err != nil {
-		t.Fatal(err)
-	}
+	editIndex(t, tasks, git.TreeEdit{Path: dupPath, ID: blob, Mode: 0100644})
 
 	session, err := Begin(ctx, repo)
 	if err != nil {
@@ -432,13 +416,7 @@ func TestBatchArchiveMoveChecksSharedIndexEntries(t *testing.T) {
 	}
 
 	// Remove the duplicate index entry and confirm the whole batch succeeds.
-	mustWrite(t, isolated, mustRead(t, index))
-	if err := tasks.Repository.EditIndexFile(isolated, git.ID{}, []git.TreeEdit{{Path: dupPath}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(isolated, index); err != nil {
-		t.Fatal(err)
-	}
+	editIndex(t, tasks, git.TreeEdit{Path: dupPath})
 	moved, err := session.MoveTasks("EXAMPLE", []int{1, 2, 3}, true)
 	if err != nil {
 		t.Fatalf("batch archive failed: %v", err)

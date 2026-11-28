@@ -50,21 +50,7 @@ func TestStoreArtifacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	index := filepath.Join(tasks.Paths.GitDir, "index")
-	pending := filepath.Join(tasks.Paths.GitDir, "pending-index")
-	original, err := os.ReadFile(index)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(pending, original, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := tasks.Repository.EditIndexFile(pending, git.ID{}, []git.TreeEdit{staged}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(pending, index); err != nil {
-		t.Fatal(err)
-	}
+	fixtureEditIndex(t, tasks.Repository, staged)
 	ref := func() git.ID {
 		t.Helper()
 		value, err := repo.Reference(store.Branch)

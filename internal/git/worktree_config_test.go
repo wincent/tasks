@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestWorktreeConfigMaterialization(t *testing.T) {
@@ -16,7 +18,7 @@ func TestWorktreeConfigMaterialization(t *testing.T) {
 			if err := original.SetLocalConfig("core.autocrlf", "false"); err != nil {
 				t.Fatal(err)
 			}
-			tip := safetyTip(t, original, ID{}, map[string]string{
+			tip := commitFiles(t, original, ID{}, map[string]string{
 				"fixture.txt":    "line\n",
 				"encoded.txt":    "A\n",
 				".gitattributes": "encoded.txt text eol=crlf working-tree-encoding=UTF-16LE\n",
@@ -91,9 +93,9 @@ func TestWorktreeConfigRejectsBeforeRegistration(t *testing.T) {
 			if mode == "selected-encoding" {
 				attrs = "*.txt working-tree-encoding=UTF-16LE\n"
 			}
-			tip := safetyTip(t, original, ID{}, map[string]string{".gitattributes": attrs})
+			tip := commitFiles(t, original, ID{}, map[string]string{".gitattributes": attrs})
 			if mode == "smudge" || mode == "process" {
-				tip = safetyTip(t, original, ID{}, map[string]string{".gitattributes": attrs, "fixture.txt": "line\n"})
+				tip = commitFiles(t, original, ID{}, map[string]string{".gitattributes": attrs, "fixture.txt": "line\n"})
 			}
 			publish(t, original, "refs/heads/tasks", tip, ID{})
 			include := filepath.Join(t.TempDir(), "future")
@@ -115,7 +117,7 @@ func TestWorktreeConfigRejectsBeforeRegistration(t *testing.T) {
 			}
 			defer repo.Close()
 			destination := filepath.Join(t.TempDir(), "child")
-			before := mergePreflightSnapshot(t, root)
+			before := testutil.SnapshotTree(t, root)
 			if strings.HasPrefix(mode, "selected-") {
 				err = repo.ValidateProspectiveWorktreeContents("child", "refs/heads/tasks", map[string][]byte{"new.txt": []byte("x")})
 			} else {
@@ -128,7 +130,7 @@ func TestWorktreeConfigRejectsBeforeRegistration(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("expected %s: %v", want, err)
 			}
-			if after := mergePreflightSnapshot(t, root); !reflect.DeepEqual(before, after) {
+			if after := testutil.SnapshotTree(t, root); !reflect.DeepEqual(before, after) {
 				t.Fatal("rejection changed registration, index, workdir or ODB")
 			}
 			if _, err := os.Lstat(destination); !os.IsNotExist(err) {
@@ -165,11 +167,11 @@ func TestWorktreeConfigProspectiveUnbornAndFrozenConditional(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	before := mergePreflightSnapshot(t, root)
+	before := testutil.SnapshotTree(t, root)
 	if err := repo.ValidateProspectiveWorktreeContents("child", "refs/heads/tasks", map[string][]byte{"new.md": []byte("new\n")}); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(before, mergePreflightSnapshot(t, root)) {
+	if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
 		t.Fatal("unborn preflight mutated source")
 	}
 }

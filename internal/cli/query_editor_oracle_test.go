@@ -1,19 +1,14 @@
 package cli
 
 import (
-	"bytes"
-	"context"
-	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/store"
-	"github.com/wincent/tasks/internal/testutil"
 )
 
 func uiBytes(t *testing.T, path string) []byte {
@@ -30,27 +25,6 @@ func uiAbsent(t *testing.T, path string) {
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
 		t.Fatalf("expected absent %s: %v", path, err)
 	}
-}
-
-func uiTerminalEnv(t *testing.T, root string, env []string, args ...string) (string, string, error) {
-	t.Helper()
-	master, slave, err := testutil.OpenPTY()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer testutil.ClosePTY(master, slave)
-	if err := master.SetReadDeadline(time.Now().Add(8 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan []byte, 1)
-	go func() { data, _ := io.ReadAll(master); done <- data }()
-	var out bytes.Buffer
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	err = Run(ctx, root, args, IO{In: slave, Out: &out, Err: slave, Env: env})
-	// Close the slave to let the reader finish draining the master.
-	slave.Close()
-	return out.String(), strings.ReplaceAll(string(<-done), "\r\n", "\n"), err
 }
 
 func uiStage(t *testing.T, tasks *store.Store, path, content string) {

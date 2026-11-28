@@ -12,7 +12,7 @@ import (
 func encodingComparisonFixture(t *testing.T) (*Repository, string, ID) {
 	t.Helper()
 	repo, root := fixture(t, false)
-	tip := safetyTip(t, repo, ID{}, map[string]string{".gitattributes": "content.txt working-tree-encoding=UTF-16LE-BOM -text\n", "content.txt": "A"})
+	tip := commitFiles(t, repo, ID{}, map[string]string{".gitattributes": "content.txt working-tree-encoding=UTF-16LE-BOM -text\n", "content.txt": "A"})
 	publish(t, repo, "refs/heads/main", tip, ID{})
 	if err := repo.SetLocalConfig("core.checkRoundtripEncoding", "UTF-16LE-BOM"); err != nil {
 		t.Fatal(err)
@@ -50,7 +50,7 @@ func TestNativeEncodingComparisonDoesNotRelaxObjectWrites(t *testing.T) {
 func TestNativeEncodingCheckoutComparisonRetainsStrictSmudge(t *testing.T) {
 	t.Parallel()
 	repo, root, base := encodingComparisonFixture(t)
-	next := safetyTip(t, repo, base, map[string]string{"content.txt": "B"})
+	next := commitFiles(t, repo, base, map[string]string{"content.txt": "B"})
 	if err := repo.Checkout(base, next); err != nil {
 		t.Fatal(err)
 	}

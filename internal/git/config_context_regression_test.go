@@ -1,26 +1,17 @@
 package git
 
 import (
-	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestProspectiveConfigurationNormalGlobalContext(t *testing.T) {
-	if os.Getenv("TASKTOOL_PROSPECTIVE_GLOBAL_CHILD") != "1" {
-		home := t.TempDir()
-		writeCommandInclude(t, filepath.Join(home, ".gitconfig"), "[tasktool]\nsource = global\n[includeIf \"onbranch:tasks\"]\npath = future\n")
-		writeCommandInclude(t, filepath.Join(home, "future"), "[core]\nautocrlf = true\n[tasktool]\nfuture = global-conditional\n")
-		t.Setenv("HOME", home)
-		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
-		t.Setenv("TASKTOOL_PROSPECTIVE_GLOBAL_CHILD", "1")
-		injectConfiguration(t)
-		t.Setenv("GIT_CONFIG_PARAMETERS", "")
-		command := exec.Command(os.Args[0], "-test.run=^TestProspectiveConfigurationNormalGlobalContext$")
-		if output, err := command.CombinedOutput(); err != nil {
-			t.Fatalf("normal global context: %v\n%s", err, output)
-		}
+	if testutil.RunWithGlobalGitConfig(t, map[string]string{
+		".gitconfig": "[tasktool]\nsource = global\n[includeIf \"onbranch:tasks\"]\npath = future\n",
+		"future":     "[core]\nautocrlf = true\n[tasktool]\nfuture = global-conditional\n",
+	}) {
 		return
 	}
 	repo, _ := fixture(t, false)
@@ -43,7 +34,7 @@ func TestProspectiveConfigurationNormalGlobalContext(t *testing.T) {
 func TestProspectiveConfigurationFromLinkedWorktree(t *testing.T) {
 	t.Parallel()
 	repo, _ := fixture(t, false)
-	tip := safetyTip(t, repo, ID{}, map[string]string{"file.txt": "line\n"})
+	tip := commitFiles(t, repo, ID{}, map[string]string{"file.txt": "line\n"})
 	publish(t, repo, "refs/heads/parent", tip, ID{})
 	parentPath := filepath.Join(t.TempDir(), "parent")
 	if err := repo.AddWorktree("parent", parentPath, "refs/heads/parent"); err != nil {

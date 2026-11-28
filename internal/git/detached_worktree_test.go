@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func detachedActors(t *testing.T) {
@@ -30,7 +32,7 @@ func TestDetachedWorktreeUsesFinalConfiguration(t *testing.T) {
 			if err := original.SetLocalConfig("core.logAllRefUpdates", "true"); err != nil {
 				t.Fatal(err)
 			}
-			tip := safetyTip(t, original, ID{}, map[string]string{".gitattributes": "*.txt text filter=future\n", "file.txt": "line\n"})
+			tip := commitFiles(t, original, ID{}, map[string]string{".gitattributes": "*.txt text filter=future\n", "file.txt": "line\n"})
 			// The explicit target is not HEAD: planning must use its actual tree.
 			publish(t, original, "refs/heads/main", commit(t, original, "source"), ID{})
 			paths, err := original.Paths()
@@ -141,7 +143,7 @@ func TestDetachedWorktreeAdmissionIsReadOnly(t *testing.T) {
 			case "encoding":
 				attrs, data, want = "*.txt working-tree-encoding=NOT-A-CHARSET\n", "[core]\nautocrlf = false\n", "encoding"
 			}
-			tip := safetyTip(t, original, ID{}, map[string]string{".gitattributes": attrs, "file.txt": "line\n"})
+			tip := commitFiles(t, original, ID{}, map[string]string{".gitattributes": attrs, "file.txt": "line\n"})
 			paths, err := original.Paths()
 			if err != nil {
 				t.Fatal(err)
@@ -160,7 +162,7 @@ func TestDetachedWorktreeAdmissionIsReadOnly(t *testing.T) {
 				t.Fatalf("source identity: %v", err)
 			}
 			parent := filepath.Join(root, "new-parent")
-			before := mergePreflightSnapshot(t, root)
+			before := testutil.SnapshotTree(t, root)
 			prepared := false
 			err = repo.AddDetachedWorktree("child", filepath.Join(parent, "child"), tip, func() error { prepared = true; return os.Mkdir(parent, 0755) })
 			if err == nil || !strings.Contains(err.Error(), want) {
@@ -169,7 +171,7 @@ func TestDetachedWorktreeAdmissionIsReadOnly(t *testing.T) {
 			if prepared {
 				t.Fatal("parent creation preceded admission")
 			}
-			if !reflect.DeepEqual(before, mergePreflightSnapshot(t, root)) {
+			if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
 				t.Fatal("refusal changed checkout, refs, registration, index or ODB")
 			}
 		})
@@ -209,12 +211,12 @@ func TestDetachedWorktreePreservesCollisions(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			before := mergePreflightSnapshot(t, root, parent)
+			before := testutil.SnapshotTree(t, root, parent)
 			if err := repo.AddDetachedWorktree("child", destination, tip, prepare); err == nil {
 				t.Fatal("accepted collision")
 			}
 			if mode == "path" {
-				if !reflect.DeepEqual(before, mergePreflightSnapshot(t, root, parent)) {
+				if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root, parent)) {
 					t.Fatal("collision changed existing inputs")
 				}
 			} else if mode == "ref" {

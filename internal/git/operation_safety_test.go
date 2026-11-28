@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestNativeExternalFilterPreflightPreservesAffectedState(t *testing.T) {
@@ -15,8 +17,8 @@ func TestNativeExternalFilterPreflightPreservesAffectedState(t *testing.T) {
 		t.Run(command, func(t *testing.T) {
 			t.Parallel()
 			repo, root := fixture(t, false)
-			base := safetyTip(t, repo, ID{}, map[string]string{"content.txt": "base\n", "unrelated": "untouched\n", ".gitattributes": "content.txt filter=custom\n"})
-			next := safetyTip(t, repo, base, map[string]string{".gitattributes": "content.txt filter=custom\n", "content.txt": "next\n"})
+			base := commitFiles(t, repo, ID{}, map[string]string{"content.txt": "base\n", "unrelated": "untouched\n", ".gitattributes": "content.txt filter=custom\n"})
+			next := commitFiles(t, repo, base, map[string]string{".gitattributes": "content.txt filter=custom\n", "content.txt": "next\n"})
 			publish(t, repo, "refs/heads/main", base, ID{})
 			publish(t, repo, "refs/heads/next", next, ID{})
 			checkoutInitial(t, repo, base)
@@ -24,12 +26,12 @@ func TestNativeExternalFilterPreflightPreservesAffectedState(t *testing.T) {
 				t.Fatal(err)
 			}
 			paths, _ := repo.Paths()
-			before := safetyFiles(t, root)
+			before := testutil.SnapshotTree(t, root)
 			err := repo.Checkout(base, next)
 			if err == nil || !strings.Contains(err.Error(), "external filter") || !strings.Contains(err.Error(), "content.txt") {
 				t.Fatalf("%v", err)
 			}
-			if !reflect.DeepEqual(before, safetyFiles(t, root)) {
+			if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
 				t.Fatal("rejected checkout modified state")
 			}
 			destination := filepath.Join(t.TempDir(), "worktree")
@@ -56,7 +58,7 @@ func TestNativeUnrelatedFiltersAndNativeLineEndings(t *testing.T) {
 	repo, root := fixture(t, false)
 	// A fixture-specific driver avoids inheriting an installed Git LFS command
 	// before the baseline checkout. The operation under test enables it below.
-	base := safetyTip(t, repo, ID{}, map[string]string{"content.txt": "base\n", "large.bin": "pointer\n", ".gitattributes": "large.bin filter=tasktool-fixture-lfs\ncontent.txt text eol=crlf\n"})
+	base := commitFiles(t, repo, ID{}, map[string]string{"content.txt": "base\n", "large.bin": "pointer\n", ".gitattributes": "large.bin filter=tasktool-fixture-lfs\ncontent.txt text eol=crlf\n"})
 	publish(t, repo, "refs/heads/main", base, ID{})
 	checkoutInitial(t, repo, base)
 	for _, key := range []string{"filter.tasktool-fixture-lfs.clean", "filter.tasktool-fixture-lfs.smudge", "filter.tasktool-fixture-lfs.process"} {
@@ -64,7 +66,7 @@ func TestNativeUnrelatedFiltersAndNativeLineEndings(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	next := safetyTip(t, repo, base, map[string]string{"content.txt": "next\n"})
+	next := commitFiles(t, repo, base, map[string]string{"content.txt": "next\n"})
 	if err := repo.Checkout(base, next); err != nil {
 		t.Fatal(err)
 	}
@@ -82,11 +84,11 @@ func TestNativeUnrelatedFiltersAndNativeLineEndings(t *testing.T) {
 	if err != nil || string(data) != "clean\n" {
 		t.Fatalf("native clean: %q %v", data, err)
 	}
-	before := safetyFiles(t, root)
+	before := testutil.SnapshotTree(t, root)
 	if err := repo.ValidateWorktreePaths([]string{"content.txt", "large.bin"}); err == nil || !strings.Contains(err.Error(), "large.bin") {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(before, safetyFiles(t, root)) {
+	if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
 		t.Fatal("selected-path validation wrote state")
 	}
 }
@@ -97,7 +99,7 @@ func TestNativeExternalMergeDriverOnlyRejectsRequiredOperation(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			repo, root := fixture(t, false)
-			base := safetyTip(t, repo, ID{}, map[string]string{"content.txt": "one\ntwo\nthree\n", "other": "base\n", ".gitattributes": "content.txt merge=custom\n"})
+			base := commitFiles(t, repo, ID{}, map[string]string{"content.txt": "one\ntwo\nthree\n", "other": "base\n", ".gitattributes": "content.txt merge=custom\n"})
 			leftFiles, rightFiles := map[string]string{"content.txt": "left\ntwo\nthree\n"}, map[string]string{"content.txt": "right\ntwo\nthree\n"}
 			switch scenario {
 			case "clean-content-merge":
@@ -108,7 +110,7 @@ func TestNativeExternalMergeDriverOnlyRejectsRequiredOperation(t *testing.T) {
 			case "one-sided":
 				leftFiles = map[string]string{"other": "left\n"}
 			}
-			left, right := safetyTip(t, repo, base, leftFiles), safetyTip(t, repo, base, rightFiles)
+			left, right := commitFiles(t, repo, base, leftFiles), commitFiles(t, repo, base, rightFiles)
 			publish(t, repo, "refs/heads/main", left, ID{})
 			checkoutInitial(t, repo, left)
 			if err := repo.SetLocalConfig("merge.custom.driver", "external-merge %O %A %B"); err != nil {
@@ -150,7 +152,7 @@ func TestNativeUnsupportedRepositoryFormatsAreNonmutating(t *testing.T) {
 				t.Fatal(err)
 			}
 			repo.Close()
-			before := safetyFiles(t, root)
+			before := testutil.SnapshotTree(t, root)
 			opened, err := Open(root)
 			if opened != nil {
 				opened.Close()
@@ -158,7 +160,7 @@ func TestNativeUnsupportedRepositoryFormatsAreNonmutating(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("%v", err)
 			}
-			if !reflect.DeepEqual(before, safetyFiles(t, root)) {
+			if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
 				t.Fatal("modified unsupported repository")
 			}
 		})

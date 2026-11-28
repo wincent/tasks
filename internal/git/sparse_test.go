@@ -15,7 +15,12 @@ import (
 func sparseIndexFixture(t *testing.T, r *Repository, entries []IndexEntry) string {
 	t.Helper()
 	entries = append([]IndexEntry(nil), entries...)
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].Path != entries[j].Path {
+			return entries[i].Path < entries[j].Path
+		}
+		return entries[i].Stage < entries[j].Stage
+	})
 	var data bytes.Buffer
 	data.WriteString("DIRC")
 	binary.Write(&data, binary.BigEndian, uint32(3))
@@ -65,38 +70,10 @@ func sparseIndexFixture(t *testing.T, r *Repository, entries []IndexEntry) strin
 	return file
 }
 
-func sparseCommit(t *testing.T, r *Repository, base ID, contents map[string]string, removed ...string) ID {
-	t.Helper()
-	var edits []TreeEdit
-	for path, content := range contents {
-		id, err := r.WriteBlob([]byte(content))
-		if err != nil {
-			t.Fatal(err)
-		}
-		edits = append(edits, TreeEdit{Path: path, ID: id, Mode: 0100644})
-	}
-	for _, path := range removed {
-		edits = append(edits, TreeEdit{Path: path})
-	}
-	tree, err := r.EditTree(base, edits)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var parents []ID
-	if base != (ID{}) {
-		parents = []ID{base}
-	}
-	id, err := r.WriteCommit(tree, parents, testSignature, testSignature, "sparse fixture\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return id
-}
-
 func setupSparse(t *testing.T, patterns string) (*Repository, string, ID, string) {
 	t.Helper()
 	r, root := fixture(t, false)
-	base := sparseCommit(t, r, ID{}, map[string]string{"keep/file": "base", "omit/file": "base", "assumed": "base", "unrelated": "base"})
+	base := commitFiles(t, r, ID{}, map[string]string{"keep/file": "base", "omit/file": "base", "assumed": "base", "unrelated": "base"})
 	publish(t, r, "refs/heads/main", base, ID{})
 	checkoutInitial(t, r, base)
 	entries, err := r.IndexEntries()
@@ -298,7 +275,7 @@ func TestSparseCheckoutPreservesOmissionsFlagsAndUnrelatedState(t *testing.T) {
 	writeFile(t, filepath.Join(root, "untracked"), []byte("precious"))
 	writeFile(t, filepath.Join(root, ".gitignore"), []byte("ignored\n"))
 	writeFile(t, filepath.Join(root, "ignored"), []byte("ignored precious"))
-	next := sparseCommit(t, r, base, map[string]string{"keep/file": "next", "keep/new": "new", "omit/file": "next", "omit/new": "new", "newdir/file": "new"})
+	next := commitFiles(t, r, base, map[string]string{"keep/file": "next", "keep/new": "new", "omit/file": "next", "omit/new": "new", "newdir/file": "new"})
 	if err := r.Checkout(base, next); err != nil {
 		t.Fatal(err)
 	}
@@ -332,7 +309,7 @@ func TestSparseCheckoutPreservesOmissionsFlagsAndUnrelatedState(t *testing.T) {
 func TestSparseCheckoutRenamesAcrossSelectionAndDeletes(t *testing.T) {
 	t.Parallel()
 	r, root, base, _ := setupSparse(t, "/keep/\n/assumed\n/unrelated\n")
-	next := sparseCommit(t, r, base, map[string]string{"keep/from-omit": "base", "omit/from-keep": "base"}, "keep/file", "omit/file")
+	next := commitFiles(t, r, base, map[string]string{"keep/from-omit": "base", "omit/from-keep": "base"}, "keep/file", "omit/file")
 	if err := r.Checkout(base, next); err != nil {
 		t.Fatal(err)
 	}
@@ -387,7 +364,7 @@ func TestSparseCheckoutProtectsDirtyIgnoredAndStagedPaths(t *testing.T) {
 				sparseIndexFixture(t, r, entries)
 			}
 			before := readFile(t, index)
-			next := sparseCommit(t, r, base, map[string]string{path: "replacement"})
+			next := commitFiles(t, r, base, map[string]string{path: "replacement"})
 			if err := r.Checkout(base, next); err == nil {
 				t.Fatal("overwrote protected path")
 			}
@@ -401,7 +378,7 @@ func TestSparseCheckoutProtectsDirtyIgnoredAndStagedPaths(t *testing.T) {
 func TestSparsePerFileFlagsWithoutSparseConfiguration(t *testing.T) {
 	t.Parallel()
 	r, root, base, _ := setupSparse(t, "")
-	next := sparseCommit(t, r, base, map[string]string{"omit/file": "next", "newdir/file": "new"})
+	next := commitFiles(t, r, base, map[string]string{"omit/file": "next", "newdir/file": "new"})
 	if err := r.Checkout(base, next); err != nil {
 		t.Fatal(err)
 	}
@@ -416,7 +393,7 @@ func TestSparsePerFileFlagsWithoutSparseConfiguration(t *testing.T) {
 func TestSparseMergePreservesOmissions(t *testing.T) {
 	t.Parallel()
 	r, root, base, index := setupSparse(t, "/*\n!/*/\n/keep/\n")
-	tip := sparseCommit(t, r, base, map[string]string{"omit/file": "theirs"})
+	tip := commitFiles(t, r, base, map[string]string{"omit/file": "theirs"})
 	merged, err := r.MergeCleanIntoIndex(tip)
 	if err != nil || merged == (ID{}) {
 		t.Fatalf("sparse merge: %s %v", merged, err)
@@ -485,7 +462,7 @@ func TestSparseCheckoutFilemodeBooleans(t *testing.T) {
 			if err := os.Chmod(filepath.Join(root, "keep/file"), 0755); err != nil {
 				t.Fatal(err)
 			}
-			next := sparseCommit(t, r, base, map[string]string{"keep/file": "next"})
+			next := commitFiles(t, r, base, map[string]string{"keep/file": "next"})
 			err = r.Checkout(base, next)
 			if tc.wantErrText != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErrText) {

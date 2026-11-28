@@ -15,66 +15,9 @@ import (
 	"github.com/wincent/tasks/internal/testutil"
 )
 
-func masterWorkflowFixture(t *testing.T, config string) workflowFixture {
-	t.Helper()
-	path := t.TempDir()
-	if err := os.WriteFile(filepath.Join(path, "pi"), []byte("#!/bin/sh\nexit 99\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	home := t.TempDir()
-	env := withEnv(nil,
-		"PATH="+path+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"PI_CODING_AGENT_DIR=",
-		"HOME="+home,
-		"XDG_CONFIG_HOME",
-	)
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	root = filepath.Join(root, "repository")
-	repo, err := git.Init(root, "", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(repo.Close)
-	for key, value := range map[string]string{"user.name": "Task Test", "user.email": "task@example.invalid", "commit.gpgsign": "false"} {
-		if err := repo.SetLocalConfig(key, value); err != nil {
-			t.Fatal(err)
-		}
-	}
-	const masterRef = "refs/heads/master"
-	writeSafetyFile(t, filepath.Join(root, ".git", "HEAD"), "ref: "+masterRef+"\n")
-	who := git.Signature{Name: "Task Test", Email: "task@example.invalid", When: time.Unix(1700000000, 0)}
-	empty, err := repo.WriteTree(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	base, err := repo.WriteCommit(empty, nil, who, who, "initial master\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := repo.Checkout(base, base); err != nil {
-		t.Fatal(err)
-	}
-	setRef(t, repo, masterRef, base, git.ID{})
-
-	if config != "" {
-		commitTasksConfig(t, repo, config)
-	} else {
-		seedEmptyLocalTasks(t, repo)
-	}
-	info := filepath.Join(root, ".git", "info")
-	if err := os.MkdirAll(info, 0700); err != nil {
-		t.Fatal(err)
-	}
-	writeSafetyFile(t, filepath.Join(info, "exclude"), "/.agent-worktrees/\n")
-	return workflowFixture{repo: repo, root: root, home: home, env: env}
-}
-
 func TestInitBootstrapWithoutConfigThenCommitConfig(t *testing.T) {
 	t.Parallel()
-	wf := masterWorkflowFixture(t, "")
+	wf := taskWorkflowFixtureWith(t, "master", "")
 	root := wf.root
 
 	// tasks init succeeds on an empty orphan refs/heads/tasks (no .tasks.yml yet).
@@ -116,7 +59,7 @@ func TestInitBootstrapWithoutConfigThenCommitConfig(t *testing.T) {
 
 func TestDefaultTargetBranchEndToEndWorkflow(t *testing.T) {
 	t.Parallel()
-	wf := masterWorkflowFixture(t, "prefix: DEMO\ndefault_target_branch: master\n")
+	wf := taskWorkflowFixtureWith(t, "master", "prefix: DEMO\ndefault_target_branch: master\n")
 	repo, root := wf.repo, wf.root
 	const masterRef = "refs/heads/master"
 
@@ -154,19 +97,14 @@ func TestDefaultTargetBranchEndToEndWorkflow(t *testing.T) {
 	capture := filepath.Join(t.TempDir(), "capture.json")
 	visual := "'" + strings.ReplaceAll(binary, "'", "'\\''") + "' -test.run=TestEditorProcess --"
 	runEdit := func(content string, args ...string) error {
-		master, slave, err := testutil.OpenPTY()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer testutil.ClosePTY(master, slave)
 		env := withEnv(nil,
 			"TASK_TEST_EDITOR_HELPER=1",
 			"TASK_TEST_CAPTURE="+capture,
 			"VISUAL="+visual,
 			"TASK_TEST_CONTENT="+content,
 		)
-		var out bytes.Buffer
-		return Run(context.Background(), root, args, IO{In: slave, Out: &out, Err: slave, Env: env})
+		_, _, err := uiTerminalEnv(t, root, env, args...)
+		return err
 	}
 	directory, err := operationState(repo)
 	if err != nil {
@@ -315,7 +253,7 @@ func TestDefaultTargetBranchEndToEndWorkflow(t *testing.T) {
 
 func TestDefaultTargetBranchMissingRefusedAndSymbolicRejected(t *testing.T) {
 	t.Parallel()
-	wf := masterWorkflowFixture(t, "prefix: DEMO\ndefault_target_branch: trunk\n")
+	wf := taskWorkflowFixtureWith(t, "master", "prefix: DEMO\ndefault_target_branch: trunk\n")
 	repo, root := wf.repo, wf.root
 
 	// Missing trunk is tolerated by init and create.
@@ -358,7 +296,7 @@ func TestDefaultTargetBranchOrphanCheckAndSymlinkConfig(t *testing.T) {
 	t.Parallel()
 	t.Run("shared history with configured default_target_branch", func(t *testing.T) {
 		t.Parallel()
-		wf := masterWorkflowFixture(t, "")
+		wf := taskWorkflowFixtureWith(t, "master", "")
 		repo, root := wf.repo, wf.root
 		master, err := repo.ResolveCommit("refs/heads/master")
 		if err != nil {
@@ -392,7 +330,7 @@ func TestDefaultTargetBranchOrphanCheckAndSymlinkConfig(t *testing.T) {
 
 	t.Run("symlink .tasks.yml rejected", func(t *testing.T) {
 		t.Parallel()
-		wf := masterWorkflowFixture(t, "")
+		wf := taskWorkflowFixtureWith(t, "master", "")
 		repo, root := wf.repo, wf.root
 		oldTasks, err := repo.ResolveCommit(store.Branch)
 		if err != nil {

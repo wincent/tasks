@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestConfigurationSharedParseHandlesAndContexts(t *testing.T) {
@@ -351,19 +352,9 @@ func TestConfigurationSharedParseConcurrentHandles(t *testing.T) {
 }
 
 func TestConfigurationSharedParseOwnershipRechecked(t *testing.T) {
-	const child = "TASKTOOL_SHARED_PARSE_POLICY_CHILD"
-	if os.Getenv(child) != "1" {
-		home := t.TempDir()
-		writeCommandInclude(t, filepath.Join(home, ".gitconfig"), "[tasktool]\nvalue = global\n")
-		t.Setenv("HOME", home)
-		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
-		t.Setenv(child, "1")
-		injectConfiguration(t)
-		t.Setenv("GIT_CONFIG_PARAMETERS", "")
-		command := exec.Command(os.Args[0], "-test.run=^TestConfigurationSharedParseOwnershipRechecked$")
-		if output, err := command.CombinedOutput(); err != nil {
-			t.Fatalf("shared policy subprocess: %v\n%s", err, output)
-		}
+	if testutil.RunWithGlobalGitConfig(t, map[string]string{
+		".gitconfig": "[tasktool]\nvalue = global\n",
+	}) {
 		return
 	}
 	_, root := fixture(t, false)

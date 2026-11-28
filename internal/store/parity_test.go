@@ -76,15 +76,7 @@ func TestNumberingAccountsForIndexAndWorktree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	index := filepath.Join(store.Paths.GitDir, "index")
-	isolated := filepath.Join(store.Paths.GitDir, "staged-index")
-	mustWrite(t, isolated, mustRead(t, index))
-	if err := store.Repository.EditIndexFile(isolated, git.ID{}, []git.TreeEdit{{Path: "EXAMPLE-12 Staged.md", ID: blob, Mode: 0100644}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(isolated, index); err != nil {
-		t.Fatal(err)
-	}
+	editIndex(t, store, git.TreeEdit{Path: "EXAMPLE-12 Staged.md", ID: blob, Mode: 0100644})
 	manual := filepath.Join(store.Path, "EXAMPLE-20 Manual.md")
 	mustWrite(t, manual, []byte("Status: open\n"))
 	withSession(t, repo, func(session *Session) {

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestValueOptionsDoNotConsumeHelp(t *testing.T) {
@@ -120,7 +122,7 @@ func TestWriteErrorSanitizesTerminalOutput(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			tty, readTTY := sizedTerminalOutput(t, 120)
+			tty, readTTY := testutil.CapturePTY(t, 120)
 			WriteError(tty, tc.err)
 			if got := readTTY(); got != tc.want {
 				t.Errorf("WriteError(tty, %v) = %q; want %q", tc.err, got, tc.want)

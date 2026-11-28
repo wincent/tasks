@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -15,7 +14,6 @@ import (
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/store"
 	"github.com/wincent/tasks/internal/terminal"
-	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestEditorProcess(t *testing.T) {
@@ -98,14 +96,8 @@ func (e *editorTestFixture) setEnv(overrides ...string) {
 
 func (e editorTestFixture) runTerminal(t *testing.T, root string, args ...string) (string, error) {
 	t.Helper()
-	master, slave, err := testutil.OpenPTY()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer testutil.ClosePTY(master, slave)
-	var out bytes.Buffer
-	err = Run(context.Background(), root, args, IO{In: slave, Out: &out, Err: slave, Env: e.env})
-	return out.String(), err
+	out, _, err := uiTerminalEnv(t, root, e.env, args...)
+	return out, err
 }
 func captured(t *testing.T, path string) map[string]any {
 	t.Helper()

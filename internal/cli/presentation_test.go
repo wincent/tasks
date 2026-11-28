@@ -4,12 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/wincent/tasks/internal/process"
 	"github.com/wincent/tasks/internal/testutil"
@@ -26,8 +24,8 @@ func TestMergeHeadlinesUseDestinationWidth(t *testing.T) {
 		t.Fatalf("prepare merge: %v\n%s", err, out)
 	}
 
-	out, readOut := sizedTerminalOutput(t, 50)
-	diagnostic, readDiagnostic := sizedTerminalOutput(t, 47)
+	out, readOut := testutil.CapturePTY(t, 50)
+	diagnostic, readDiagnostic := testutil.CapturePTY(t, 47)
 	if err := Run(context.Background(), wf.root, []string{"merge", "1"}, IO{Out: out, Err: diagnostic, Env: withEnv(wf.env, "TERM=xterm", "NO_COLOR=")}); err != nil {
 		t.Fatal(err)
 	}
@@ -71,8 +69,8 @@ func TestMergeConflictPresentation(t *testing.T) {
 			var gotOut, gotErr string
 			var err error
 			if tc.terminal {
-				out, readOut := sizedTerminalOutput(t, 120)
-				diagnostic, readDiagnostic := sizedTerminalOutput(t, 120)
+				out, readOut := testutil.CapturePTY(t, 120)
+				diagnostic, readDiagnostic := testutil.CapturePTY(t, 120)
 				err = Run(context.Background(), wf.root, []string{"merge", "1"}, IO{Out: out, Err: diagnostic, Env: env})
 				gotOut, gotErr = readOut(), readDiagnostic()
 			} else {
@@ -103,25 +101,6 @@ func TestMergeConflictPresentation(t *testing.T) {
 				t.Errorf("WriteError wrote %q; want empty", extra.String())
 			}
 		})
-	}
-}
-
-func sizedTerminalOutput(t *testing.T, columns uint16) (*os.File, func() string) {
-	t.Helper()
-	master, slave, err := testutil.OpenPTYWithWidth(columns)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { testutil.ClosePTY(master, slave) })
-	if err := master.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan []byte, 1)
-	go func() { data, _ := io.ReadAll(master); done <- data }()
-	return slave, func() string {
-		// Close the slave to let the reader finish draining the master.
-		slave.Close()
-		return strings.ReplaceAll(string(<-done), "\r\n", "\n")
 	}
 }
 
@@ -357,8 +336,8 @@ func TestTerminalSanitizationAcrossStatusListingCleanupAndLaunch(t *testing.T) {
 		dirtyCheckout := filepath.Join(wf.root, ".agent-worktrees", "wt-\x1b]52;c;ZGF0YQ==\x07\u009b31m1\x1b[0m")
 		fixtureAddBranchWorktree(t, wf.repo, "task/example-1-1", dirtyCheckout, head.ID.String())
 
-		out, readOut := sizedTerminalOutput(t, 120)
-		diag, readDiag := sizedTerminalOutput(t, 120)
+		out, readOut := testutil.CapturePTY(t, 120)
+		diag, readDiag := testutil.CapturePTY(t, 120)
 		runner := piFixture(func(_ context.Context, child process.Command) process.Result {
 			commitImplementation(t, piWorktree(t, child), "change.txt", "ok\n")
 			return process.Result{}

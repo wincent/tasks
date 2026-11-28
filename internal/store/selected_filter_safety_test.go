@@ -2,37 +2,25 @@ package store
 
 import (
 	"context"
-	"io/fs"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
-func selectedFilterFiles(t *testing.T, roots ...string) map[string]string {
+func snapshotWithoutLockDirMtime(t *testing.T, tasks *Store) map[string]testutil.TreeEntry {
 	t.Helper()
-	result := map[string]string{}
-	for _, root := range roots {
-		if err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if !entry.IsDir() {
-				data, err := os.ReadFile(path)
-				if err != nil {
-					return err
-				}
-				result[path] = string(data)
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
+	snap := testutil.SnapshotTree(t, tasks.Paths.CommonDir, tasks.Path)
+	// CommitFiles acquires and removes index.lock in tasks.Paths.GitDir
+	// before preflight validation, bumping that directory's mtime.
+	if entry, ok := snap[tasks.Paths.GitDir]; ok {
+		entry.Modified = 0
+		snap[tasks.Paths.GitDir] = entry
 	}
-	return result
+	return snap
 }
 
 func TestSelectedFilterCommitPreflightsEntireSelection(t *testing.T) {
@@ -50,7 +38,7 @@ func TestSelectedFilterCommitPreflightsEntireSelection(t *testing.T) {
 			if err := repo.SetLocalConfig("filter.custom."+command, "never-execute-this"); err != nil {
 				t.Fatal(err)
 			}
-			before := selectedFilterFiles(t, tasks.Paths.CommonDir, tasks.Path)
+			before := snapshotWithoutLockDirMtime(t, tasks)
 			_, err = session.CommitFiles(map[string][]byte{
 				"EXAMPLE-1 Allowed.md":  []byte("must not write even this first blob\n"),
 				"EXAMPLE-2 Filtered.md": []byte("must not bypass filter\n"),
@@ -58,7 +46,7 @@ func TestSelectedFilterCommitPreflightsEntireSelection(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "external filter") || !strings.Contains(err.Error(), "EXAMPLE-2 Filtered.md") {
 				t.Fatalf("expected selected-filter refusal: %v", err)
 			}
-			if !reflect.DeepEqual(before, selectedFilterFiles(t, tasks.Paths.CommonDir, tasks.Path)) {
+			if !reflect.DeepEqual(before, snapshotWithoutLockDirMtime(t, tasks)) {
 				t.Fatal("refusal changed objects, index, refs, metadata or worktree content")
 			}
 		})
@@ -85,7 +73,7 @@ func TestSelectedContentPreflightDoesNotWriteEarlierBlobs(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			before := selectedFilterFiles(t, tasks.Paths.CommonDir, tasks.Path)
+			before := snapshotWithoutLockDirMtime(t, tasks)
 			_, err = session.CommitFiles(map[string][]byte{
 				"EXAMPLE-1 Allowed.md": []byte("must not persist this earlier valid blob\n"),
 				"EXAMPLE-2 Invalid.md": []byte(tc.content),
@@ -93,7 +81,7 @@ func TestSelectedContentPreflightDoesNotWriteEarlierBlobs(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.diagnostic) || !strings.Contains(err.Error(), "EXAMPLE-2 Invalid.md") {
 				t.Fatalf("expected complete-selection conversion refusal: %v", err)
 			}
-			if !reflect.DeepEqual(before, selectedFilterFiles(t, tasks.Paths.CommonDir, tasks.Path)) {
+			if !reflect.DeepEqual(before, snapshotWithoutLockDirMtime(t, tasks)) {
 				t.Fatal("invalid later content changed objects, index, refs, metadata or worktree")
 			}
 		})
@@ -118,15 +106,7 @@ func TestSelectedFilterCommitCleansCRLFAndPreservesUnrelatedStaging(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	index := filepath.Join(tasks.Paths.GitDir, "index")
-	isolated := filepath.Join(tasks.Paths.GitDir, "selected-filter-index")
-	mustWrite(t, isolated, mustRead(t, index))
-	if err := tasks.Repository.EditIndexFile(isolated, git.ID{}, []git.TreeEdit{{Path: "large.bin", ID: staged, Mode: 0100755}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(isolated, index); err != nil {
-		t.Fatal(err)
-	}
+	editIndex(t, tasks, git.TreeEdit{Path: "large.bin", ID: staged, Mode: 0100755})
 	mustWrite(t, filepath.Join(tasks.Path, "large.bin"), []byte("unrelated manual content\n"))
 	content := []byte("native\r\nline endings\r\n")
 	revision, err := commitTestFiles(ctx, repo, map[string][]byte{name: content}, options())

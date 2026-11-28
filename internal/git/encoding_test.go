@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 // These are independently specified byte fixtures, not output captured from a
@@ -34,7 +36,7 @@ func TestNativeEncodingKnownBytes(t *testing.T) {
 			t.Parallel()
 			repo, root := fixture(t, false)
 			attributes := "content.txt working-tree-encoding=" + tt.encoding + " -text\n"
-			tip := safetyTip(t, repo, ID{}, map[string]string{".gitattributes": attributes, "content.txt": tt.utf8})
+			tip := commitFiles(t, repo, ID{}, map[string]string{".gitattributes": attributes, "content.txt": tt.utf8})
 			publish(t, repo, "refs/heads/main", tip, ID{})
 			checkoutInitial(t, repo, tip)
 			if got := readFile(t, filepath.Join(root, "content.txt")); string(got) != tt.worktree {
@@ -84,13 +86,13 @@ func TestNativeEncodingBOMAndInvalidClean(t *testing.T) {
 			t.Parallel()
 			repo, root := fixture(t, false)
 			writeFile(t, filepath.Join(root, ".gitattributes"), []byte("content.txt working-tree-encoding="+tt.encoding+" -text\n"))
-			before := safetyFiles(t, root)
+			before := testutil.SnapshotTree(t, root)
 			id, err := repo.WriteWorktreeBlob("content.txt", []byte(tt.data))
 			if tt.errorText != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.errorText) || !strings.Contains(err.Error(), "content.txt") {
 					t.Fatalf("expected %s for content.txt, got %v", tt.errorText, err)
 				}
-				if !reflect.DeepEqual(before, safetyFiles(t, root)) {
+				if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
 					t.Fatal("failed clean wrote repository state")
 				}
 				return
@@ -166,7 +168,7 @@ func TestNativeEncodingRoundtripConfigurationIsPerHandle(t *testing.T) {
 func TestNativeEncodingUTF16BEBOMStatusAndRoundtrip(t *testing.T) {
 	t.Parallel()
 	repo, root := fixture(t, false)
-	tip := safetyTip(t, repo, ID{}, map[string]string{
+	tip := commitFiles(t, repo, ID{}, map[string]string{
 		".gitattributes": "content.txt working-tree-encoding=UTF-16BE-BOM -text\n",
 		"content.txt":    "Aé\n",
 	})
@@ -205,7 +207,7 @@ func TestNativeEncodingCRLFIdentAndSymlink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	base := safetyTip(t, repo, ID{}, map[string]string{".gitattributes": attrs, "plain.txt": "plain\n"})
+	base := commitFiles(t, repo, ID{}, map[string]string{".gitattributes": attrs, "plain.txt": "plain\n"})
 	tree, err := repo.EditTree(base, []TreeEdit{{Path: "content.txt", ID: blob, Mode: 0100644}, {Path: "link", ID: link, Mode: 0120000}})
 	if err != nil {
 		t.Fatal(err)
@@ -243,16 +245,16 @@ func TestNativeEncodingCheckoutFailurePreflight(t *testing.T) {
 		t.Run(data, func(t *testing.T) {
 			t.Parallel()
 			repo, root := fixture(t, false)
-			base := safetyTip(t, repo, ID{}, map[string]string{"a.txt": "before\n", "z.txt": "before\n"})
+			base := commitFiles(t, repo, ID{}, map[string]string{"a.txt": "before\n", "z.txt": "before\n"})
 			publish(t, repo, "refs/heads/main", base, ID{})
 			checkoutInitial(t, repo, base)
-			next := safetyTip(t, repo, base, map[string]string{"a.txt": "after\n", "z.txt": data, ".gitattributes": "z.txt working-tree-encoding=ISO-8859-1\n"})
+			next := commitFiles(t, repo, base, map[string]string{"a.txt": "after\n", "z.txt": data, ".gitattributes": "z.txt working-tree-encoding=ISO-8859-1\n"})
 			publish(t, repo, "refs/heads/next", next, ID{})
-			before := safetyFiles(t, root)
+			before := testutil.SnapshotTree(t, root)
 			if err := repo.Checkout(base, next); err == nil || !strings.Contains(err.Error(), "working-tree-encoding") {
 				t.Fatalf("expected encoding failure, got %v", err)
 			}
-			if !reflect.DeepEqual(before, safetyFiles(t, root)) {
+			if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
 				t.Fatal("failed encoding checkout mutated files/index/objects/refs")
 			}
 			destination := filepath.Join(t.TempDir(), "encoded-worktree")
@@ -262,7 +264,7 @@ func TestNativeEncodingCheckoutFailurePreflight(t *testing.T) {
 			if _, err := os.Lstat(destination); !os.IsNotExist(err) {
 				t.Fatalf("failed preflight created worktree: %v", err)
 			}
-			if !reflect.DeepEqual(before, safetyFiles(t, root)) {
+			if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
 				t.Fatal("failed encoding preflight created worktree registration")
 			}
 		})
@@ -274,39 +276,39 @@ func TestNativeEncodingMergeConflictAndPreflight(t *testing.T) {
 	t.Run("conflict", func(t *testing.T) {
 		t.Parallel()
 		repo, root := fixture(t, false)
-		base := safetyTip(t, repo, ID{}, map[string]string{
+		base := commitFiles(t, repo, ID{}, map[string]string{
 			".gitattributes": "content.txt working-tree-encoding=ISO-8859-1 -text\n",
 			"content.txt":    "base\n",
 		})
-		left := safetyTip(t, repo, base, map[string]string{"content.txt": "left\n"})
-		right := safetyTip(t, repo, base, map[string]string{"content.txt": "right €\n"})
+		left := commitFiles(t, repo, base, map[string]string{"content.txt": "left\n"})
+		right := commitFiles(t, repo, base, map[string]string{"content.txt": "right €\n"})
 		publish(t, repo, "refs/heads/main", left, ID{})
 		checkoutInitial(t, repo, left)
-		before := safetyFiles(t, root)
+		before := testutil.SnapshotTree(t, root)
 		if _, err := repo.MergeCleanIntoIndex(right); !errors.Is(err, ErrMergeConflict) {
 			t.Fatalf("expected ErrMergeConflict, got %v", err)
 		}
-		if !reflect.DeepEqual(before, safetyFiles(t, root)) {
+		if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
 			t.Fatal("conflicted merge with unrepresentable encoding mutated state")
 		}
 	})
 	t.Run("clean-preflight", func(t *testing.T) {
 		t.Parallel()
 		repo, root := fixture(t, false)
-		base := safetyTip(t, repo, ID{}, map[string]string{
+		base := commitFiles(t, repo, ID{}, map[string]string{
 			".gitattributes": "content.txt working-tree-encoding=ISO-8859-1 -text\n",
 			"content.txt":    "base\n",
 			"other.txt":      "base\n",
 		})
-		left := safetyTip(t, repo, base, map[string]string{"other.txt": "left\n"})
-		right := safetyTip(t, repo, base, map[string]string{"content.txt": "right €\n"})
+		left := commitFiles(t, repo, base, map[string]string{"other.txt": "left\n"})
+		right := commitFiles(t, repo, base, map[string]string{"content.txt": "right €\n"})
 		publish(t, repo, "refs/heads/main", left, ID{})
 		checkoutInitial(t, repo, left)
-		before := safetyFiles(t, root)
+		before := testutil.SnapshotTree(t, root)
 		if _, err := repo.MergeCleanIntoIndex(right); err == nil || !strings.Contains(err.Error(), "working-tree-encoding") {
 			t.Fatalf("expected encoding failure on clean merge, got %v", err)
 		}
-		if !reflect.DeepEqual(before, safetyFiles(t, root)) {
+		if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
 			t.Fatal("failed encoding merge preflight mutated state")
 		}
 	})

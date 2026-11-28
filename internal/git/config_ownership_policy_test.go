@@ -3,11 +3,12 @@ package git
 import (
 	"bytes"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 // A low-level prepare/apply test must query through that same configuration
@@ -166,18 +167,9 @@ func TestCommandIncludePolicySnapshotSurvivesSourceReplacement(t *testing.T) {
 // not been cached by unrelated tests. This proves config compatibility only,
 // not admission of a foreign-owned repository.
 func TestCommandOwnershipPolicyLeavesFilePolicyAlone(t *testing.T) {
-	if os.Getenv("TASKTOOL_CONFIG_POLICY_CHILD") != "1" {
-		home := t.TempDir()
-		writeCommandInclude(t, filepath.Join(home, ".gitconfig"), "[safe]\ndirectory = *\n")
-		t.Setenv("HOME", home)
-		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
-		t.Setenv("TASKTOOL_CONFIG_POLICY_CHILD", "1")
-		injectConfiguration(t)
-		t.Setenv("GIT_CONFIG_PARAMETERS", "")
-		command := exec.Command(os.Args[0], "-test.run=^TestCommandOwnershipPolicyLeavesFilePolicyAlone$")
-		if output, err := command.CombinedOutput(); err != nil {
-			t.Fatalf("file policy subprocess: %v\n%s", err, output)
-		}
+	if testutil.RunWithGlobalGitConfig(t, map[string]string{
+		".gitconfig": "[safe]\ndirectory = *\n",
+	}) {
 		return
 	}
 	repo, root := fixture(t, false)

@@ -9,9 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
-
-	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestGlowProcess(t *testing.T) {
@@ -40,37 +37,6 @@ func TestGlowProcess(t *testing.T) {
 	}
 	fmt.Fprintln(os.Stdout, "rendered marker")
 	os.Exit(0)
-}
-func outputTerminalEnv(t *testing.T, root string, env []string, args ...string) (string, string, error) {
-	t.Helper()
-	return captureTerminalEnv(t, root, false, env, args...)
-}
-
-// With a shared terminal, capture the editor and command output in order.
-func captureTerminalEnv(t *testing.T, root string, shared bool, env []string, args ...string) (string, string, error) {
-	t.Helper()
-	master, slave, err := testutil.OpenPTY()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer testutil.ClosePTY(master, slave)
-	if err := master.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan []byte, 1)
-	go func() { data, _ := io.ReadAll(master); done <- data }()
-	var diagnostic bytes.Buffer
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	streams := IO{Out: slave, Err: &diagnostic, Env: env}
-	if shared {
-		streams.In, streams.Err = slave, slave
-	}
-	err = Run(ctx, root, args, streams)
-	// Close the slave to let the reader finish draining the master.
-	slave.Close()
-	data := <-done
-	return strings.ReplaceAll(string(data), "\r\n", "\n"), diagnostic.String(), err
 }
 func TestRealGlowInvocationFallbackAndUnlockedMetadata(t *testing.T) {
 	t.Parallel()

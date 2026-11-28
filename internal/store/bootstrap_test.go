@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func emptyRepository(t *testing.T) *git.Repository {
@@ -105,7 +106,7 @@ func TestBootstrapMissingLocalBranchNeverContactsRemotes(t *testing.T) {
 				// Begin's persistent lock directory is allowed; Ensure itself must not
 				// create objects, refs, tracking config, a ledger or worktree metadata.
 				paths, _ := repo.Paths()
-				before := bootstrapSnapshot(t, paths.CommonDir)
+				before := testutil.SnapshotTree(t, paths.CommonDir)
 				opened, err := session.Ensure()
 				if opened != nil {
 					opened.Close()
@@ -119,7 +120,7 @@ func TestBootstrapMissingLocalBranchNeverContactsRemotes(t *testing.T) {
 						t.Fatalf("missing %q: %v", message, err)
 					}
 				}
-				if !reflect.DeepEqual(before, bootstrapSnapshot(t, paths.CommonDir)) {
+				if !reflect.DeepEqual(before, testutil.SnapshotTree(t, paths.CommonDir)) {
 					t.Fatal("mutated uninitialized repository")
 				}
 				if _, err := repo.Reference(Branch); !git.HasCode(err, git.NotFound) {
@@ -144,7 +145,7 @@ func TestBootstrapDoesNotAdoptLocalTrackingRef(t *testing.T) {
 	copyFixtureTasks(t, remote, repo)
 	withSession(t, repo, func(session *Session) {
 		paths, _ := repo.Paths()
-		before := bootstrapSnapshot(t, paths.CommonDir)
+		before := testutil.SnapshotTree(t, paths.CommonDir)
 		opened, err := session.Ensure()
 		if opened != nil {
 			opened.Close()
@@ -153,41 +154,10 @@ func TestBootstrapDoesNotAdoptLocalTrackingRef(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "local refs/heads/tasks is missing") {
 			t.Fatalf("%v", err)
 		}
-		if !reflect.DeepEqual(before, bootstrapSnapshot(t, paths.CommonDir)) {
+		if !reflect.DeepEqual(before, testutil.SnapshotTree(t, paths.CommonDir)) {
 			t.Fatal("mutated tracking-only repository")
 		}
 	})
-}
-
-func bootstrapSnapshot(t *testing.T, root string) map[string]string {
-	t.Helper()
-	snapshot := map[string]string{}
-	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		relative, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		snapshot[relative] = info.Mode().String()
-		if !entry.IsDir() {
-			data, err := os.ReadFile(path)
-			if err != nil {
-				return err
-			}
-			snapshot[relative] += string(data)
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return snapshot
 }
 
 func TestBootstrapRejectsNonOrphanBeforeCreatingCheckout(t *testing.T) {
@@ -200,7 +170,7 @@ func TestBootstrapRejectsNonOrphanBeforeCreatingCheckout(t *testing.T) {
 	publish(t, repo, Branch, main.ID, git.ID{})
 	withSession(t, repo, func(session *Session) {
 		paths, _ := repo.Paths()
-		before := bootstrapSnapshot(t, paths.CommonDir)
+		before := testutil.SnapshotTree(t, paths.CommonDir)
 		opened, err := session.Ensure()
 		if opened != nil {
 			opened.Close()
@@ -208,7 +178,7 @@ func TestBootstrapRejectsNonOrphanBeforeCreatingCheckout(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "shares implementation history") {
 			t.Fatalf("%v", err)
 		}
-		if !reflect.DeepEqual(before, bootstrapSnapshot(t, paths.CommonDir)) {
+		if !reflect.DeepEqual(before, testutil.SnapshotTree(t, paths.CommonDir)) {
 			t.Fatal("modified rejected history")
 		}
 	})

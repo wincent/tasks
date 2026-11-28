@@ -10,50 +10,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
-
-func safetyTip(t *testing.T, repo *Repository, base ID, files map[string]string) ID {
-	t.Helper()
-	edits := []TreeEdit{}
-	for path, content := range files {
-		blob, err := repo.WriteBlob([]byte(content))
-		if err != nil {
-			t.Fatal(err)
-		}
-		edits = append(edits, TreeEdit{Path: path, ID: blob, Mode: 0100644})
-	}
-	tree, err := repo.EditTree(base, edits)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var parents []ID
-	if base != (ID{}) {
-		parents = []ID{base}
-	}
-	id, err := repo.WriteCommit(tree, parents, testSignature, testSignature, "safety fixture")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return id
-}
-
-func safetyFiles(t *testing.T, root string) map[string]string {
-	t.Helper()
-	result := map[string]string{}
-	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !entry.IsDir() {
-			result[strings.TrimPrefix(path, root)] = string(readFile(t, path))
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return result
-}
 
 func TestNativeMergeNeverInterferesWithRerere(t *testing.T) {
 	for _, mode := range []string{"enabled", "autoupdate", "injected", "custom-markers", "disabled", "implicit-cache"} {
@@ -63,9 +22,9 @@ func TestNativeMergeNeverInterferesWithRerere(t *testing.T) {
 			if mode == "custom-markers" {
 				attributes = "content.txt conflict-marker-size=13\n"
 			}
-			base := safetyTip(t, repo, ID{}, map[string]string{"content.txt": "base\n", ".gitattributes": attributes})
-			left := safetyTip(t, repo, base, map[string]string{"content.txt": "left\n"})
-			right := safetyTip(t, repo, base, map[string]string{"content.txt": "right\n"})
+			base := commitFiles(t, repo, ID{}, map[string]string{"content.txt": "base\n", ".gitattributes": attributes})
+			left := commitFiles(t, repo, base, map[string]string{"content.txt": "left\n"})
+			right := commitFiles(t, repo, base, map[string]string{"content.txt": "right\n"})
 			publish(t, repo, "refs/heads/main", left, ID{})
 			checkoutInitial(t, repo, left)
 			paths, err := repo.Paths()
@@ -99,13 +58,13 @@ func TestNativeMergeNeverInterferesWithRerere(t *testing.T) {
 			writeFile(t, filepath.Join(entry, "postimage"), []byte("tempting remembered resolution\n"))
 			writeFile(t, filepath.Join(entry, "thisimage"), []byte("do not update\n"))
 			writeFile(t, filepath.Join(paths.GitDir, "MERGE_RR"), []byte("existing manual rerere state\x00"))
-			before, config := safetyFiles(t, cache), readFile(t, filepath.Join(paths.CommonDir, "config"))
+			before, config := testutil.SnapshotTree(t, cache), readFile(t, filepath.Join(paths.CommonDir, "config"))
 			beforeIndex := readFile(t, filepath.Join(paths.GitDir, "index"))
 			_, err = repo.MergeCleanIntoIndex(right)
 			if !errors.Is(err, ErrMergeConflict) || strings.Contains(err.Error(), "preimage") {
 				t.Fatalf("%v", err)
 			}
-			if !reflect.DeepEqual(before, safetyFiles(t, cache)) {
+			if !reflect.DeepEqual(before, testutil.SnapshotTree(t, cache)) {
 				t.Fatal("modified rerere cache")
 			}
 			if string(readFile(t, filepath.Join(paths.GitDir, "MERGE_RR"))) != "existing manual rerere state\x00" {

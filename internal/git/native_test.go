@@ -45,6 +45,34 @@ func commit(t *testing.T, r *Repository, message string, parents ...ID) ID {
 	return id
 }
 
+func commitFiles(t *testing.T, r *Repository, base ID, contents map[string]string, removed ...string) ID {
+	t.Helper()
+	var edits []TreeEdit
+	for path, content := range contents {
+		id, err := r.WriteBlob([]byte(content))
+		if err != nil {
+			t.Fatal(err)
+		}
+		edits = append(edits, TreeEdit{Path: path, ID: id, Mode: 0100644})
+	}
+	for _, path := range removed {
+		edits = append(edits, TreeEdit{Path: path})
+	}
+	tree, err := r.EditTree(base, edits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parents []ID
+	if base != (ID{}) {
+		parents = []ID{base}
+	}
+	id, err := r.WriteCommit(tree, parents, testSignature, testSignature, "fixture\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
 func publish(t *testing.T, r *Repository, name string, next, old ID) {
 	t.Helper()
 	tx, err := r.Prepare(name, next, map[string]ID{name: old}, testSignature, "test publication")

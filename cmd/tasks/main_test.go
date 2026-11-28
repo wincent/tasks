@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/wincent/tasks/internal/cli"
-	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/testutil"
 )
@@ -85,24 +84,7 @@ func TestExecutableVersionOutsideRepository(t *testing.T) {
 func TestExecutableForwardsAndPreservesSignalsAfterChildCleanup(t *testing.T) {
 	for _, value := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
 		t.Run(value.String(), func(t *testing.T) {
-			root := filepath.Join(t.TempDir(), "repo")
-			repo, err := git.Init(root, "", false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer repo.Close()
-			seedMain(t, repo)
-			seedLocalTaskHistory(t, repo)
-			for key, value := range map[string]string{"user.name": "Fixture", "user.email": "fixture@example.com"} {
-				if err := repo.SetLocalConfig(key, value); err != nil {
-					t.Fatal(err)
-				}
-			}
-			paths, err := repo.Paths()
-			if err != nil {
-				t.Fatal(err)
-			}
-			root = paths.WorkDir
+			root, paths := seedRepo(t)
 			if err := os.WriteFile(filepath.Join(paths.CommonDir, "info", "exclude"), []byte("/tasks/\n/.agent-worktrees/\n"), 0600); err != nil {
 				t.Fatal(err)
 			}

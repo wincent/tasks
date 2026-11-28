@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestCleanupApplyHint(t *testing.T) {
@@ -52,9 +53,9 @@ func TestCleanupApplyHint(t *testing.T) {
 			readOut, readErr := out.String, diagnostic.String
 			if tc.redirectStderr {
 				// A terminal on stdout must not enable the stderr hint.
-				streams.Out, readOut = sizedTerminalOutput(t, 80)
+				streams.Out, readOut = testutil.CapturePTY(t, 80)
 			} else {
-				streams.Err, readErr = sizedTerminalOutput(t, 80)
+				streams.Err, readErr = testutil.CapturePTY(t, 80)
 			}
 			if err := Run(context.Background(), root, append([]string{"cleanup"}, tc.args...), streams); err != nil {
 				t.Fatal(err)

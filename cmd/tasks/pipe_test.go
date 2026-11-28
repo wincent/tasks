@@ -12,28 +12,10 @@ import (
 	"time"
 
 	"github.com/wincent/tasks/internal/cli"
-	"github.com/wincent/tasks/internal/git"
 )
 
 func TestExecutableTailClosedPipeExitsNormally(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "repository")
-	repo, err := git.Init(root, "", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer repo.Close()
-	seedMain(t, repo)
-	seedLocalTaskHistory(t, repo)
-	for key, value := range map[string]string{"user.name": "Fixture", "user.email": "fixture@example.invalid"} {
-		if err := repo.SetLocalConfig(key, value); err != nil {
-			t.Fatal(err)
-		}
-	}
-	paths, err := repo.Paths()
-	if err != nil {
-		t.Fatal(err)
-	}
-	root = paths.WorkDir
+	root, paths := seedRepo(t)
 	file := filepath.Join(t.TempDir(), "session.jsonl")
 	header, _ := json.Marshal(map[string]any{"type": "session", "id": "pipe-session", "cwd": root})
 	body := `{"type":"message","message":{"role":"assistant","content":"pipeline output"}}` + "\n"

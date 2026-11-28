@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -12,26 +11,15 @@ import (
 	"time"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestMetadataRemainsUnsignedWithSigningPolicy(t *testing.T) {
 	for _, scope := range []string{"global", "local"} {
 		t.Run(scope, func(t *testing.T) {
-			const globalChild = "TASKS_TEST_METADATA_GLOBAL_SIGNING_CHILD"
-			if scope == "global" && os.Getenv(globalChild) != "1" {
-				// libgit2 caches global config search paths at initialization.
-				// Use a fresh process so earlier tests cannot select another home.
-				home := t.TempDir()
-				mustWrite(t, filepath.Join(home, ".gitconfig"), []byte("[commit]\ngpgSign = true\n[gpg]\nprogram = /nonexistent/signer\n"))
-				t.Setenv("HOME", home)
-				t.Setenv("XDG_CONFIG_HOME", home)
-				t.Setenv("GIT_CONFIG_COUNT", "0")
-				t.Setenv("GIT_CONFIG_PARAMETERS", "")
-				t.Setenv(globalChild, "1")
-				command := exec.Command(os.Args[0], "-test.run=^TestMetadataRemainsUnsignedWithSigningPolicy$/^global$")
-				if output, err := command.CombinedOutput(); err != nil {
-					t.Fatalf("global signing policy in fresh process: %v\n%s", err, output)
-				}
+			if scope == "global" && testutil.RunWithGlobalGitConfig(t, map[string]string{
+				".gitconfig": "[commit]\ngpgSign = true\n[gpg]\nprogram = /nonexistent/signer\n",
+			}) {
 				return
 			}
 			for key, value := range map[string]string{"GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid", "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"} {
@@ -126,22 +114,22 @@ func TestRuntimeInvalidSignatureDoesNotCreateSessionOrObjects(t *testing.T) {
 			t.Setenv("GIT_COMMITTER_NAME", "Committer")
 			t.Setenv("GIT_COMMITTER_EMAIL", "committer@example.invalid")
 			t.Setenv(key, "invalid-date")
-			before := bootstrapSnapshot(t, filepath.Dir(tasks.Paths.CommonDir))
+			before := testutil.SnapshotTree(t, filepath.Dir(tasks.Paths.CommonDir))
 			if _, err := MetadataSignatures(repo); err == nil {
 				t.Fatal("invalid date accepted by MetadataSignatures")
 			}
-			if !reflect.DeepEqual(before, bootstrapSnapshot(t, filepath.Dir(tasks.Paths.CommonDir))) {
+			if !reflect.DeepEqual(before, testutil.SnapshotTree(t, filepath.Dir(tasks.Paths.CommonDir))) {
 				t.Fatal("identity refusal changed repository")
 			}
 			if _, err := os.Stat(filepath.Join(tasks.Paths.CommonDir, "tasks")); !os.IsNotExist(err) {
 				t.Fatalf("session created: %v", err)
 			}
 			withSession(t, repo, func(session *Session) {
-				afterBegin := bootstrapSnapshot(t, filepath.Dir(tasks.Paths.CommonDir))
+				afterBegin := testutil.SnapshotTree(t, filepath.Dir(tasks.Paths.CommonDir))
 				if _, err := session.CommitFiles(map[string][]byte{"EXAMPLE-1 Refused.md": []byte("body\n")}, CommitOptions{FromEnvironment: true, Message: "refused"}); err == nil {
 					t.Fatal("invalid date accepted by CommitFiles")
 				}
-				if !reflect.DeepEqual(afterBegin, bootstrapSnapshot(t, filepath.Dir(tasks.Paths.CommonDir))) {
+				if !reflect.DeepEqual(afterBegin, testutil.SnapshotTree(t, filepath.Dir(tasks.Paths.CommonDir))) {
 					t.Fatal("commit identity refusal changed repository")
 				}
 			})

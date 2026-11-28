@@ -8,45 +8,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
-
-// Include directories and mtimes: an empty object fanout directory or freshened
-// existing object is a mutation too. Access times are not a write guarantee.
-type mergePreflightFile struct {
-	Mode     os.FileMode
-	Modified int64
-	Content  string
-}
-
-func mergePreflightSnapshot(t *testing.T, roots ...string) map[string]mergePreflightFile {
-	t.Helper()
-	result := map[string]mergePreflightFile{}
-	for _, root := range roots {
-		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			info, err := entry.Info()
-			if err != nil {
-				return err
-			}
-			value := mergePreflightFile{Mode: info.Mode(), Modified: info.ModTime().UnixNano()}
-			if info.Mode()&os.ModeSymlink != 0 {
-				value.Content, err = os.Readlink(path)
-			} else if !entry.IsDir() {
-				var data []byte
-				data, err = os.ReadFile(path)
-				value.Content = string(data)
-			}
-			result[path] = value
-			return err
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	return result
-}
 
 func mergePreflightBlobID(content string) ID {
 	return ID(sha1.Sum([]byte(fmt.Sprintf("blob %d\x00%s", len(content), content))))
@@ -63,9 +27,9 @@ func TestNativeMergePreflightQuarantinesEarlierBlobs(t *testing.T) {
 				if rejection != "driver" {
 					attributes = "z.txt filter=custom\n"
 				}
-				base := safetyTip(t, repo, ID{}, map[string]string{".gitattributes": attributes, "a.txt": "one\ntwo\nthree\nfour\nfive\n", "z.txt": "one\ntwo\nthree\nfour\nfive\n"})
-				left := safetyTip(t, repo, base, map[string]string{"a.txt": "left\ntwo\nthree\nfour\nfive\n", "z.txt": "left\ntwo\nthree\nfour\nfive\n"})
-				right := safetyTip(t, repo, base, map[string]string{"a.txt": "one\ntwo\nthree\nfour\nright\n", "z.txt": "one\ntwo\nthree\nfour\nright\n"})
+				base := commitFiles(t, repo, ID{}, map[string]string{".gitattributes": attributes, "a.txt": "one\ntwo\nthree\nfour\nfive\n", "z.txt": "one\ntwo\nthree\nfour\nfive\n"})
+				left := commitFiles(t, repo, base, map[string]string{"a.txt": "left\ntwo\nthree\nfour\nfive\n", "z.txt": "left\ntwo\nthree\nfour\nfive\n"})
+				right := commitFiles(t, repo, base, map[string]string{"a.txt": "one\ntwo\nthree\nfour\nright\n", "z.txt": "one\ntwo\nthree\nfour\nright\n"})
 				publish(t, repo, "refs/heads/main", left, ID{})
 				publish(t, repo, "refs/heads/source", right, ID{})
 				checkoutInitial(t, repo, left)
@@ -118,13 +82,13 @@ func TestNativeMergePreflightQuarantinesEarlierBlobs(t *testing.T) {
 					}
 					defer repo.Close()
 				}
-				before := mergePreflightSnapshot(t, roots...)
+				before := testutil.SnapshotTree(t, roots...)
 				for attempt := 0; attempt < 2; attempt++ {
 					_, err := repo.MergeCleanIntoIndex(right)
 					if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "z.txt") {
 						t.Fatalf("%v", err)
 					}
-					if after := mergePreflightSnapshot(t, roots...); !reflect.DeepEqual(before, after) {
+					if after := testutil.SnapshotTree(t, roots...); !reflect.DeepEqual(before, after) {
 						t.Fatal("rejection changed ODB/index/worktree/refs/operation state")
 					}
 					if rejection != "existing-object" {
@@ -170,13 +134,13 @@ func TestNativeMergePreflightDefaultAndBuiltinDrivers(t *testing.T) {
 				if attribute == "boolean" {
 					attributes = "content merge\n"
 				}
-				base := safetyTip(t, repo, ID{}, map[string]string{".gitattributes": attributes, "content": "one\ntwo\nthree\nfour\nfive\n"})
+				base := commitFiles(t, repo, ID{}, map[string]string{".gitattributes": attributes, "content": "one\ntwo\nthree\nfour\nfive\n"})
 				leftFiles := map[string]string{"content": "left\ntwo\nthree\nfour\nfive\n"}
 				if attribute == "one-sided" {
 					leftFiles = map[string]string{"unrelated": "left\n"}
 				}
-				left := safetyTip(t, repo, base, leftFiles)
-				right := safetyTip(t, repo, base, map[string]string{"content": "one\ntwo\nthree\nfour\nright\n"})
+				left := commitFiles(t, repo, base, leftFiles)
+				right := commitFiles(t, repo, base, map[string]string{"content": "one\ntwo\nthree\nfour\nright\n"})
 				publish(t, repo, "refs/heads/main", left, ID{})
 				checkoutInitial(t, repo, left)
 				if err := repo.SetLocalConfig("merge."+driver+".driver", "never-execute-this"); err != nil {
@@ -185,7 +149,7 @@ func TestNativeMergePreflightDefaultAndBuiltinDrivers(t *testing.T) {
 				if err := repo.SetLocalConfig("merge.default", driver); err != nil {
 					t.Fatal(err)
 				}
-				before := mergePreflightSnapshot(t, root)
+				before := testutil.SnapshotTree(t, root)
 				_, err := repo.MergeCleanIntoIndex(right)
 				if attribute == "boolean" || attribute == "one-sided" {
 					if err != nil {
@@ -195,7 +159,7 @@ func TestNativeMergePreflightDefaultAndBuiltinDrivers(t *testing.T) {
 					if err == nil || !strings.Contains(err.Error(), "external merge driver") {
 						t.Fatalf("%v", err)
 					}
-					if !reflect.DeepEqual(before, mergePreflightSnapshot(t, root)) {
+					if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
 						t.Fatal("driver refusal mutated state")
 					}
 				}
@@ -208,8 +172,8 @@ func TestNativeMergePreflightUsesRenameDriverPath(t *testing.T) {
 	t.Parallel()
 	repo, root := fixture(t, false)
 	content := strings.Repeat("stable line\n", 30)
-	base := safetyTip(t, repo, ID{}, map[string]string{".gitattributes": "renamed merge=custom\n", "original": content})
-	left := safetyTip(t, repo, base, map[string]string{"original": "left\n" + content})
+	base := commitFiles(t, repo, ID{}, map[string]string{".gitattributes": "renamed merge=custom\n", "original": content})
+	left := commitFiles(t, repo, base, map[string]string{"original": "left\n" + content})
 	blob, err := repo.WriteBlob([]byte(content + "right\n"))
 	if err != nil {
 		t.Fatal(err)
@@ -227,12 +191,12 @@ func TestNativeMergePreflightUsesRenameDriverPath(t *testing.T) {
 	if err := repo.SetLocalConfig("merge.custom.driver", "never-execute-this"); err != nil {
 		t.Fatal(err)
 	}
-	before := mergePreflightSnapshot(t, root)
+	before := testutil.SnapshotTree(t, root)
 	_, err = repo.MergeCleanIntoIndex(right)
 	if err == nil || !strings.Contains(err.Error(), "external merge driver") {
 		t.Fatalf("%v", err)
 	}
-	if !reflect.DeepEqual(before, mergePreflightSnapshot(t, root)) {
+	if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
 		t.Fatal("rename rejection mutated state")
 	}
 }
@@ -251,7 +215,7 @@ func TestNativeMergePreflightTargetNestedAttributes(t *testing.T) {
 			if scenario == "merged-attributes" {
 				baseFiles["dir/.gitattributes"] = "# one\n# two\n# three\n# four\n# five\n"
 			}
-			base := safetyTip(t, repo, ID{}, baseFiles)
+			base := commitFiles(t, repo, ID{}, baseFiles)
 			leftFiles := map[string]string{"a.txt": "left\ntwo\nthree\nfour\nfive\n"}
 			rightFiles := map[string]string{"dir/content": "right\n", "a.txt": "one\ntwo\nthree\nfour\nright\n"}
 			if scenario == "new-filter" {
@@ -267,13 +231,13 @@ func TestNativeMergePreflightTargetNestedAttributes(t *testing.T) {
 				leftFiles["dir/other"] = "left\n"
 				delete(rightFiles, "a.txt")
 			}
-			left, right := safetyTip(t, repo, base, leftFiles), safetyTip(t, repo, base, rightFiles)
+			left, right := commitFiles(t, repo, base, leftFiles), commitFiles(t, repo, base, rightFiles)
 			publish(t, repo, "refs/heads/main", left, ID{})
 			checkoutInitial(t, repo, left)
 			if err := repo.SetLocalConfig("filter.custom.smudge", "never-execute-this"); err != nil {
 				t.Fatal(err)
 			}
-			before := mergePreflightSnapshot(t, root)
+			before := testutil.SnapshotTree(t, root)
 			_, err := repo.MergeCleanIntoIndex(right)
 			if scenario == "nested-override" {
 				if err != nil {
@@ -283,7 +247,7 @@ func TestNativeMergePreflightTargetNestedAttributes(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), "external filter") || !strings.Contains(err.Error(), "dir/content") {
 					t.Fatalf("%v", err)
 				}
-				if !reflect.DeepEqual(before, mergePreflightSnapshot(t, root)) {
+				if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
 					t.Fatal("target attribute refusal mutated state")
 				}
 			}
@@ -294,17 +258,17 @@ func TestNativeMergePreflightTargetNestedAttributes(t *testing.T) {
 func TestCleanupMergeQuarantinesTreeAndBlob(t *testing.T) {
 	t.Parallel()
 	repo, root := fixture(t, false)
-	base := safetyTip(t, repo, ID{}, map[string]string{"file": "one\ntwo\nthree\nfour\nfive\n"})
-	ours := safetyTip(t, repo, base, map[string]string{"file": "left\ntwo\nthree\nfour\nfive\n"})
-	theirs := safetyTip(t, repo, base, map[string]string{"file": "one\ntwo\nthree\nfour\nright\n"})
+	base := commitFiles(t, repo, ID{}, map[string]string{"file": "one\ntwo\nthree\nfour\nfive\n"})
+	ours := commitFiles(t, repo, base, map[string]string{"file": "left\ntwo\nthree\nfour\nfive\n"})
+	theirs := commitFiles(t, repo, base, map[string]string{"file": "one\ntwo\nthree\nfour\nright\n"})
 	publish(t, repo, "refs/heads/main", ours, ID{})
 	publish(t, repo, "refs/heads/source", theirs, ID{})
 	checkoutInitial(t, repo, ours)
-	before := mergePreflightSnapshot(t, root)
+	before := testutil.SnapshotTree(t, root)
 	if same, err := repo.MergeWouldKeepTree(theirs, ours, "refs/heads/main"); same || err != nil {
 		t.Fatalf("expected a clean but different result, got %v, %v", same, err)
 	}
-	if after := mergePreflightSnapshot(t, root); !reflect.DeepEqual(before, after) {
+	if after := testutil.SnapshotTree(t, root); !reflect.DeepEqual(before, after) {
 		t.Fatal("simulation changed ODB/index/worktree/refs/operation state")
 	}
 	id := mergePreflightBlobID("left\ntwo\nthree\nfour\nright\n")
@@ -318,9 +282,9 @@ func TestCleanupMergeConfigAllowlist(t *testing.T) {
 	newSquashed := func(t *testing.T) (*Repository, ID, ID) {
 		t.Helper()
 		repo, _ := fixture(t, false)
-		base := safetyTip(t, repo, ID{}, map[string]string{"file": "base\n"})
-		ours := safetyTip(t, repo, base, map[string]string{"file": "updated\n"})
-		theirs := safetyTip(t, repo, base, map[string]string{"file": "updated\n"})
+		base := commitFiles(t, repo, ID{}, map[string]string{"file": "base\n"})
+		ours := commitFiles(t, repo, base, map[string]string{"file": "updated\n"})
+		theirs := commitFiles(t, repo, base, map[string]string{"file": "updated\n"})
 		publish(t, repo, "refs/heads/main", ours, ID{})
 		publish(t, repo, "refs/heads/source", theirs, ID{})
 		checkoutInitial(t, repo, ours)

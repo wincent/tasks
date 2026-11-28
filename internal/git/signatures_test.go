@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func clearSignatureEnvironment(t *testing.T) {
@@ -29,7 +31,7 @@ func TestSignaturesEnvironmentOnlyAndIndependentDates(t *testing.T) {
 	} {
 		t.Setenv(key, value)
 	}
-	before := mergePreflightSnapshot(t, root)
+	before := testutil.SnapshotTree(t, root)
 	actors, err := repo.Signatures()
 	if err != nil {
 		t.Fatal(err)
@@ -48,7 +50,7 @@ func TestSignaturesEnvironmentOnlyAndIndependentDates(t *testing.T) {
 			t.Fatalf("unexpected signature: %+v", check.got)
 		}
 	}
-	if !reflect.DeepEqual(before, mergePreflightSnapshot(t, root)) {
+	if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
 		t.Fatal("resolving signatures mutated repository")
 	}
 }
@@ -85,11 +87,11 @@ func TestSignaturesInvalidDateIsReadOnlyAndCommitterDoesNotRequireAuthor(t *test
 	for _, key := range []string{"GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"} {
 		t.Run(key, func(t *testing.T) {
 			t.Setenv(key, "not-a-date")
-			before := mergePreflightSnapshot(t, root)
+			before := testutil.SnapshotTree(t, root)
 			if _, err := repo.Signatures(); err == nil {
 				t.Fatal("accepted invalid date")
 			}
-			if !reflect.DeepEqual(before, mergePreflightSnapshot(t, root)) {
+			if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
 				t.Fatal("invalid date mutated repository")
 			}
 			if key == "GIT_AUTHOR_DATE" {

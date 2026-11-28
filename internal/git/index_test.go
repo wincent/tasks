@@ -2,8 +2,6 @@ package git
 
 import (
 	"bytes"
-	"crypto/sha1"
-	"encoding/binary"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -110,44 +108,6 @@ func TestIsolatedIndexPreservesUnrelatedStaging(t *testing.T) {
 	}
 }
 
-// Version-3 fixture encoding is independent of libgit2's index writer. It
-// supplies conflict stages and flags that ordinary tree construction cannot.
-func writeFlaggedIndex(t *testing.T, path string, id ID) {
-	t.Helper()
-	var data bytes.Buffer
-	data.WriteString("DIRC")
-	binary.Write(&data, binary.BigEndian, uint32(3))
-	binary.Write(&data, binary.BigEndian, uint32(6))
-	for _, entry := range []struct {
-		name            string
-		flags, extended uint16
-	}{
-		{"assumed", 0x8000, 0}, {"conflict", 0x1000, 0}, {"conflict", 0x2000, 0}, {"conflict", 0x3000, 0}, {"skipped", 0x4000, 0x4000}, {"zz-intent", 0x4000, 0x2000},
-	} {
-		start := data.Len()
-		for i := 0; i < 10; i++ {
-			var value uint32
-			if i == 6 {
-				value = 0100644
-			}
-			binary.Write(&data, binary.BigEndian, value)
-		}
-		data.Write(id[:])
-		binary.Write(&data, binary.BigEndian, entry.flags|uint16(len(entry.name)))
-		if entry.flags&0x4000 != 0 {
-			binary.Write(&data, binary.BigEndian, entry.extended)
-		}
-		data.WriteString(entry.name)
-		data.WriteByte(0)
-		for (data.Len()-start)%8 != 0 {
-			data.WriteByte(0)
-		}
-	}
-	checksum := sha1.Sum(data.Bytes())
-	data.Write(checksum[:])
-	writeFile(t, path, data.Bytes())
-}
-
 func TestIsolatedIndexPreservesConflictStagesAndFlags(t *testing.T) {
 	t.Parallel()
 	r, _ := fixture(t, false)
@@ -156,8 +116,14 @@ func TestIsolatedIndexPreservesConflictStagesAndFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 	paths, _ := r.Paths()
-	real := filepath.Join(paths.GitDir, "index")
-	writeFlaggedIndex(t, real, blob)
+	real := sparseIndexFixture(t, r, []IndexEntry{
+		{Path: "assumed", ID: blob, Mode: 0100644, AssumeValid: true},
+		{Path: "conflict", ID: blob, Mode: 0100644, Stage: 1},
+		{Path: "conflict", ID: blob, Mode: 0100644, Stage: 2},
+		{Path: "conflict", ID: blob, Mode: 0100644, Stage: 3},
+		{Path: "skipped", ID: blob, Mode: 0100644, SkipWorktree: true},
+		{Path: "zz-intent", ID: blob, Mode: 0100644, IntentToAdd: true},
+	})
 	before, err := r.IndexEntries()
 	if err != nil || len(before) != 6 || !before[5].IntentToAdd || !before[0].AssumeValid || before[1].Stage != 1 || before[2].Stage != 2 || before[3].Stage != 3 || !before[4].SkipWorktree {
 		t.Fatalf("fixture: %+v %v", before, err)

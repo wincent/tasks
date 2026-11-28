@@ -5,58 +5,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/wincent/tasks/internal/process"
 	"github.com/wincent/tasks/internal/testutil"
 )
-
-func ptyCapture(t *testing.T) (*os.File, func() string) {
-	t.Helper()
-	master, slave, err := testutil.OpenPTYWithWidth(120)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { testutil.ClosePTY(master, slave) })
-	const sentinel = "<<TASKS_TEST_PTY_EOF>>"
-	if err := master.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan string, 1)
-	go func() {
-		var buf bytes.Buffer
-		tmp := make([]byte, 4096)
-		for {
-			n, err := master.Read(tmp)
-			if n > 0 {
-				buf.Write(tmp[:n])
-				if idx := bytes.Index(buf.Bytes(), []byte(sentinel)); idx >= 0 {
-					done <- strings.ReplaceAll(string(buf.Bytes()[:idx]), "\r\n", "\n")
-					return
-				}
-			}
-			if err != nil {
-				done <- strings.ReplaceAll(buf.String(), "\r\n", "\n")
-				return
-			}
-		}
-	}()
-	return slave, func() string {
-		// Drain up to a sentinel before closing the last slave descriptor;
-		// Darwin PTYs can drop unread trailing bytes when the slave closes.
-		_, _ = io.WriteString(slave, sentinel)
-		out := <-done
-		slave.Close()
-		return out
-	}
-}
 
 var tmuxOSC7501Pattern = regexp.MustCompile(`\x1bPtmux;\x1b\x1b\]7501;([^\x1b]+)\x1b\x1b\\\x1b\\`)
 
@@ -145,7 +103,7 @@ func TestProgramStatusRunAndGoSuccess(t *testing.T) {
 				run(t, wf.root, "create", "Status test", "--body", "requirements")
 			}
 
-			out, readOut := ptyCapture(t)
+			out, readOut := testutil.CapturePTY(t, 120)
 			var diag bytes.Buffer
 			env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
 			err := Run(context.Background(), wf.root, tc.args, IO{
@@ -177,7 +135,7 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 		t.Parallel()
 		wf := taskWorkflowFixture(t)
 		run(t, wf.root, "create", "Failing run", "--body", "requirements")
-		out, readOut := ptyCapture(t)
+		out, readOut := testutil.CapturePTY(t, 120)
 		var diag bytes.Buffer
 		env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
 		err := Run(context.Background(), wf.root, []string{"run", "1"}, IO{
@@ -200,7 +158,7 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 		t.Parallel()
 		wf := taskWorkflowFixture(t)
 		run(t, wf.root, "create", "Attention run", "--body", "requirements")
-		out, readOut := ptyCapture(t)
+		out, readOut := testutil.CapturePTY(t, 120)
 		var diag bytes.Buffer
 		env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
 		err := Run(context.Background(), wf.root, []string{"run", "1"}, IO{
@@ -225,7 +183,7 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 		wf := taskWorkflowFixture(t)
 		commitImplementation(t, wf.root, "conflict.txt", "base\n")
 		run(t, wf.root, "create", "Merge conflict", "--body", "requirements")
-		out, readOut := ptyCapture(t)
+		out, readOut := testutil.CapturePTY(t, 120)
 		var diag bytes.Buffer
 		env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
 		err := Run(context.Background(), wf.root, []string{"run", "1"}, IO{
@@ -257,7 +215,7 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		out, readOut := ptyCapture(t)
+		out, readOut := testutil.CapturePTY(t, 120)
 		var diag bytes.Buffer
 		env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
 		err := Run(context.Background(), wf.root, []string{"run", "1"}, IO{
@@ -282,7 +240,7 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 	t.Run("go failure emits error", func(t *testing.T) {
 		t.Parallel()
 		wf := taskWorkflowFixture(t)
-		out, readOut := ptyCapture(t)
+		out, readOut := testutil.CapturePTY(t, 120)
 		var diag bytes.Buffer
 		env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
 		err := Run(context.Background(), wf.root, []string{"go", "Failing go"}, IO{
@@ -307,7 +265,7 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 		run(t, wf.root, "create", "Resume status", "--body", "requirements")
 		env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
 
-		out1, readOut1 := ptyCapture(t)
+		out1, readOut1 := testutil.CapturePTY(t, 120)
 		var diag1 bytes.Buffer
 		err := Run(context.Background(), wf.root, []string{"run", "1"}, IO{
 			Out: out1,
@@ -324,7 +282,7 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 		}
 		assertOSC7501States(t, got1, "working", "error")
 
-		out2, readOut2 := ptyCapture(t)
+		out2, readOut2 := testutil.CapturePTY(t, 120)
 		var diag2 bytes.Buffer
 		err = Run(context.Background(), wf.root, []string{"run", "1"}, IO{
 			Out: out2,
@@ -354,7 +312,7 @@ func TestProgramStatusCancellationClearsRecord(t *testing.T) {
 	run(t, wf.root, "create", "Cancelled run", "--body", "requirements")
 
 	ctx, cancel := context.WithCancel(context.Background())
-	out, readOut := ptyCapture(t)
+	out, readOut := testutil.CapturePTY(t, 120)
 	var diag bytes.Buffer
 	env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
 	err := Run(ctx, wf.root, []string{"run", "1"}, IO{
@@ -459,7 +417,7 @@ func TestProgramStatusGatingConditions(t *testing.T) {
 			}
 			var readOut func() string
 			if tc.tty {
-				slave, reader := ptyCapture(t)
+				slave, reader := testutil.CapturePTY(t, 120)
 				streams.In, streams.Out = slave, slave
 				readOut = reader
 			} else {
@@ -546,7 +504,7 @@ func TestProgramStatusConfigAndEnvPrecedence(t *testing.T) {
 				env = withEnv(env, "XDG_CONFIG_HOME="+xdg)
 			}
 
-			slave, readOut := ptyCapture(t)
+			slave, readOut := testutil.CapturePTY(t, 120)
 			var diag bytes.Buffer
 			streams := IO{
 				In:  slave,

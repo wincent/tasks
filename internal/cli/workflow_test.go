@@ -34,6 +34,11 @@ type workflowFixture struct {
 
 func taskWorkflowFixture(t *testing.T) workflowFixture {
 	t.Helper()
+	return taskWorkflowFixtureWith(t, "main", "prefix: EXAMPLE\n")
+}
+
+func taskWorkflowFixtureWith(t *testing.T, branch, config string) workflowFixture {
+	t.Helper()
 	path := t.TempDir()
 	if err := os.WriteFile(filepath.Join(path, "pi"), []byte("#!/bin/sh\nexit 99\n"), 0700); err != nil {
 		t.Fatal(err)
@@ -46,7 +51,12 @@ func taskWorkflowFixture(t *testing.T) workflowFixture {
 		"XDG_CONFIG_HOME",
 		"TASKS_TERMINAL_STATUS",
 	)
-	repo, root := fixture(t)
+	repo, root := initFixtureRepo(t, branch)
+	if config != "" {
+		commitTasksConfig(t, repo, config)
+	} else {
+		seedEmptyLocalTasks(t, repo)
+	}
 	// Keep task worktrees out of main's status without relying on a global ignore.
 	info := filepath.Join(root, ".git", "info")
 	if err := os.MkdirAll(info, 0700); err != nil {
