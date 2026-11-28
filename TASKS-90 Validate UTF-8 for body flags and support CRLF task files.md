@@ -1,6 +1,6 @@
 # TASKS-90: Validate UTF-8 for body flags and support CRLF task files
 
-Status: open
+Status: active
 
 ## Description
 
