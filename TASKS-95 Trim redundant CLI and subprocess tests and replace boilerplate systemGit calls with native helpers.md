@@ -1,6 +1,6 @@
 # TASKS-95: Trim redundant CLI and subprocess tests and replace boilerplate systemGit calls with native helpers
 
-Status: open
+Status: active
 
 ## Description
 
