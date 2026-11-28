@@ -1,6 +1,6 @@
 # TASKS-86: Disable hooks on empty core.hooksPath and expand tilde via git.ConfigurationPath
 
-Status: active
+Status: merged
 
 ## Description
 
