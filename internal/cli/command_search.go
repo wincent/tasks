@@ -47,7 +47,7 @@ func init() {
 			if status == "" {
 				status = "all"
 			}
-			return listTasks(ctx, a, streams, invocation, tasks, listingOptions{status: status, pattern: strings.ToLower(a.positional[0])})
+			return listTasks(ctx, cwd, a, streams, invocation, tasks, listingOptions{status: status, pattern: strings.ToLower(a.positional[0])})
 		}),
 	})
 }

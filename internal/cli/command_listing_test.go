@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/store"
 )
@@ -235,4 +236,166 @@ func TestListingProcessPartialJSONAndExitStatus(t *testing.T) {
 			t.Fatal(out.String())
 		}
 	}
+}
+
+func TestBareRepoVerboseListingAndSearch(t *testing.T) {
+	t.Parallel()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	container := filepath.Join(base, "bare-container")
+	gitDir := filepath.Join(container, ".git")
+	repo, err := git.Init(gitDir, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(repo.Close)
+	for key, value := range map[string]string{"user.name": "Task Test", "user.email": "task@example.invalid", "commit.gpgsign": "false"} {
+		if err := repo.SetLocalConfig(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedLocalTasks(t, repo)
+	baseCommit, err := repo.ResolveCommit(store.Branch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskBlob, err := repo.WriteBlob([]byte("# EXAMPLE-1: Bare verbose task\n\nStatus: open\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := repo.EditTree(baseCommit, []git.TreeEdit{
+		{Path: "EXAMPLE-1 Bare verbose task.md", ID: taskBlob, Mode: 0100644},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	who := git.Signature{Name: "Task Test", Email: "task@example.invalid", When: time.Unix(1700000100, 0)}
+	tip, err := repo.WriteCommit(tree, []git.ID{baseCommit}, who, who, "seed bare task\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	setRef(t, repo, store.Branch, tip, baseCommit)
+
+	directory, err := operationState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worktree := filepath.Join(container, ".agent-worktrees", "example-1-1234")
+	sessionFile := filepath.Join(container, "session.jsonl")
+	if err := writeTaskSession(directory, 1, taskSession{
+		Worktree:    worktree,
+		Branch:      "refs/heads/task/example-1-1234",
+		SessionFile: sessionFile,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		dir      string
+		wantPath string
+	}{
+		{name: "container-root", dir: container, wantPath: filepath.Join(".agent-worktrees", "example-1-1234")},
+		{name: "bare-git-dir", dir: gitDir, wantPath: filepath.Join("..", ".agent-worktrees", "example-1-1234")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, args := range [][]string{
+				{"list", "--verbose"},
+				{"search", "Bare verbose", "--verbose"},
+			} {
+				out := run(t, tc.dir, args...)
+				wantLine := "  Worktree: " + tc.wantPath + "; Pi session: " + sessionFile
+				if !strings.Contains(out, wantLine) {
+					t.Fatalf("%v: got %q, want %q", args, out, wantLine)
+				}
+			}
+			for _, args := range [][]string{
+				{"list", "--verbose", "--json"},
+				{"search", "Bare verbose", "--verbose", "--json"},
+			} {
+				out := run(t, tc.dir, args...)
+				var selected []store.Task
+				if err := json.Unmarshal([]byte(out), &selected); err != nil {
+					t.Fatalf("%v: %v\n%s", args, err, out)
+				}
+				if len(selected) != 1 || len(selected[0].Activity) != 1 ||
+					selected[0].Activity[0].Worktree != tc.wantPath ||
+					selected[0].Activity[0].SessionFile != sessionFile {
+					t.Fatalf("%v: got %+v, want worktree %q and session %q", args, selected, tc.wantPath, sessionFile)
+				}
+			}
+		})
+	}
+
+	t.Run("absolute-fallback-without-base", func(t *testing.T) {
+		tasks, err := store.Inspect(repo, "EXAMPLE")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tasks.Close()
+		var out, diagnostic bytes.Buffer
+		a := arguments{flags: map[string]bool{"--verbose": true, "--json": true}}
+		if err := listTasks(context.Background(), "", a, IO{Out: &out, Err: &diagnostic}, storeInvocation{
+			repository: repo,
+			directory:  directory,
+		}, tasks, listingOptions{status: "all"}); err != nil {
+			t.Fatalf("listTasks: %v", err)
+		}
+		var selected []store.Task
+		if err := json.Unmarshal(out.Bytes(), &selected); err != nil {
+			t.Fatalf("%v\n%s", err, out.String())
+		}
+		if len(selected) != 1 || len(selected[0].Activity) != 1 || selected[0].Activity[0].Worktree != worktree {
+			t.Fatalf("got %+v, want absolute worktree %q", selected, worktree)
+		}
+	})
+}
+
+func TestListingOpenEmptyStateUsesEffectiveActivityStatus(t *testing.T) {
+	t.Parallel()
+
+	t.Run("stopped-active-task-advises-blocked", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t)
+		path := strings.TrimSpace(run(t, root, "create", "Stopped run", "--body", "requirements"))
+		commitTaskText(t, repo, path, "Status: active\n")
+
+		out, diagnostic, err := invoke(root, "", "list", "open")
+		if err != nil || out != "" {
+			t.Fatalf("stdout = %q, stderr = %q, error = %v", out, diagnostic, err)
+		}
+		want := "There are no available open tasks.\nRun `tasks list blocked` to see tasks waiting for a decision or other input.\n"
+		if diagnostic != want {
+			t.Fatalf("stderr = %q, want %q", diagnostic, want)
+		}
+		if blocked := run(t, root, "list", "blocked"); !strings.Contains(blocked, "EXAMPLE-1\tblocked\tStopped run") {
+			t.Fatalf("list blocked = %q", blocked)
+		}
+	})
+
+	t.Run("live-lock-on-open-task-advises-active", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t)
+		run(t, root, "create", "Running task", "--body", "requirements")
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		live, err := state.TryLock(runLockPath(stateDirectory(paths), 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer live.Close()
+
+		out, diagnostic, err := invoke(root, "", "list", "open")
+		if err != nil || out != "" {
+			t.Fatalf("stdout = %q, stderr = %q, error = %v", out, diagnostic, err)
+		}
+		want := "There are no available open tasks.\nRun `tasks list active --verbose` to see active work.\n"
+		if diagnostic != want {
+			t.Fatalf("stderr = %q, want %q", diagnostic, want)
+		}
+	})
 }

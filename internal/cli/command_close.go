@@ -6,6 +6,6 @@ func init() {
 		usage:   "NUMBER " + bodyUsage,
 		summary: "Close a task with a note, without merging or discarding work.",
 		details: bodyHelp,
-		run:     withTaskStore(storeRequirements{mutation: true, body: true}, addNote),
+		run:     withTaskStore(storeRequirements{mutation: true, taskLock: true, body: true}, addNote),
 	})
 }

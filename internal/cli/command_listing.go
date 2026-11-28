@@ -16,8 +16,15 @@ type listingOptions struct {
 	recent          bool
 }
 
-func listTasks(ctx context.Context, a arguments, streams IO, invocation storeInvocation, tasks *store.Store, listing listingOptions) (err error) {
-	directory, root := invocation.directory, invocation.root
+func listTasks(ctx context.Context, cwd string, a arguments, streams IO, invocation storeInvocation, tasks *store.Store, listing listingOptions) (err error) {
+	directory, base := invocation.directory, invocation.root
+	if base == "" && cwd != "" {
+		if resolved, err := resolvePath(cwd); err == nil {
+			base = resolved
+		} else {
+			base = cwd
+		}
+	}
 	matcher := queryMatcher{expr: a.query, tasks: tasks}
 	scanned, scanErr := tasks.Scan(a.flags["--include-archived"])
 	// Preserve the normal error/exit-status contract while making valid results
@@ -33,6 +40,7 @@ func listTasks(ctx context.Context, a arguments, streams IO, invocation storeInv
 	}
 	selected := []store.Task{}
 	verbose := a.flags["--verbose"]
+	hasActive, hasBlocked := false, false
 	for _, task := range scanned {
 		if pattern != "" && !strings.Contains(strings.ToLower(task.Title), pattern) {
 			continue
@@ -41,6 +49,8 @@ func listTasks(ctx context.Context, a arguments, streams IO, invocation storeInv
 		if err != nil {
 			return err
 		}
+		hasActive = hasActive || info.Status == "active"
+		hasBlocked = hasBlocked || info.Status == "blocked"
 		if !listing.recent && status != "all" && status != info.Status &&
 			!(status == "" && (info.Status == "open" || info.Status == "active" || info.Status == "blocked")) {
 			continue
@@ -54,11 +64,13 @@ func listTasks(ctx context.Context, a arguments, streams IO, invocation storeInv
 		}
 		task.Status = info.Status
 		if verbose && record != nil {
-			relative, err := filepath.Rel(root, record.Worktree)
-			if err != nil {
-				return err
+			worktree := record.Worktree
+			if base != "" {
+				if relative, err := filepath.Rel(base, record.Worktree); err == nil {
+					worktree = relative
+				}
 			}
-			task.Activity = []store.Activity{{Worktree: relative, SessionID: record.SessionID, SessionFile: record.SessionFile}}
+			task.Activity = []store.Activity{{Worktree: worktree, SessionID: record.SessionID, SessionFile: record.SessionFile}}
 		}
 		selected = append(selected, task)
 	}
@@ -85,17 +97,12 @@ func listTasks(ctx context.Context, a arguments, streams IO, invocation storeInv
 		} else if listing.recent {
 			fmt.Fprintln(streams.Out, "No tasks yet. Create one with: `tasks create \"Task title\"`")
 		} else if status == "" || status == "open" {
-			active, blocked := false, false
-			for _, task := range scanned {
-				active = active || task.Status == "active"
-				blocked = blocked || task.Status == "blocked"
-			}
-			if active || blocked {
+			if hasActive || hasBlocked {
 				fmt.Fprintln(streams.Err, "There are no available open tasks.")
-				if active {
+				if hasActive {
 					fmt.Fprintln(streams.Err, "Run `tasks list active --verbose` to see active work.")
 				}
-				if blocked {
+				if hasBlocked {
 					fmt.Fprintln(streams.Err, "Run `tasks list blocked` to see tasks waiting for a decision or other input.")
 				}
 			} else {

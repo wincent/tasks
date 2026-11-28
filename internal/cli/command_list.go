@@ -44,7 +44,7 @@ Options:
 			if len(a.positional) > 0 {
 				status = a.positional[0]
 			}
-			return listTasks(ctx, a, streams, invocation, tasks, listingOptions{status: status})
+			return listTasks(ctx, cwd, a, streams, invocation, tasks, listingOptions{status: status})
 		}),
 	})
 }

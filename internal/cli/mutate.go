@@ -17,11 +17,6 @@ func bodyOptions() map[string]optionKind {
 func addNote(_ context.Context, _ string, a arguments, streams IO, invocation storeInvocation) error {
 	target, heading, action := "", "Comment", "Commented on"
 	if a.action == "close" {
-		lock, err := taskLock(invocation.session.Directory, a.prefix, a.number())
-		if err != nil {
-			return err
-		}
-		defer lock.Close()
 		target, heading, action = "closed", "Closed", "Closed"
 	}
 	task, err := updateTask(invocation.session, a.prefix, a.defaultTarget, a.number(), target, heading, invocation.body, a.action, "")

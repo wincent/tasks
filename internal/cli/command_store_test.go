@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -225,4 +226,77 @@ func TestCRLFTaskFilesCLIWorkflows(t *testing.T) {
 			t.Fatalf("checked out task content = %q", shown)
 		}
 	})
+}
+
+func TestCloseAcquiresTaskLockBeforeMetadataSession(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	run(t, root, "create", "Lock ordering task", "--body", "Initial description")
+	before := fixtureRevision(t, repo, store.Branch)
+
+	directory, err := operationState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := taskLock(directory, "EXAMPLE", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if lock != nil {
+			lock.Close()
+		}
+	}()
+
+	// Hold the task lock and metadata session in the documented lock order.
+	// `tasks close` must fail immediately on the busy task lock rather than
+	// blocking on the global metadata session lock.
+	session, err := store.Begin(context.Background(), repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if session != nil {
+			session.Close()
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var out, diagnostic bytes.Buffer
+	err = Run(ctx, root, []string{"close", "1", "--body", "Closing while locked"}, IO{
+		In:  strings.NewReader(""),
+		Out: &out,
+		Err: &diagnostic,
+	})
+	if err == nil || !strings.Contains(err.Error(), "EXAMPLE-1 already has a running agent or task operation") {
+		t.Fatalf("expected immediate task lock error, got err = %v (stdout=%q, stderr=%q)", err, out.String(), diagnostic.String())
+	}
+
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	session = nil
+
+	fails(t, root, "EXAMPLE-1 already has a running agent or task operation", "close", "1", "--body", "Still locked")
+	if after := fixtureRevision(t, repo, store.Branch); after != before {
+		t.Fatalf("rejected close changed tasks ref: %s, want %s", after, before)
+	}
+
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	lock = nil
+
+	run(t, root, "close", "1", "--body", "Now unlocked")
+	if got := run(t, root, "list", "closed"); !strings.Contains(got, "EXAMPLE-1\tclosed\tLock ordering task") {
+		t.Fatalf("list closed = %q", got)
+	}
+	reacquired, err := taskLock(directory, "EXAMPLE", 1)
+	if err != nil {
+		t.Fatalf("close did not release task lock: %v", err)
+	}
+	if err := reacquired.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
