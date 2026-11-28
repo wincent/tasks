@@ -1,6 +1,6 @@
 # TASKS-92: Fix merge.ff, core.filemode, cleanup merge config allowlist, and UTF-16BE-BOM symmetry
 
-Status: active
+Status: merged
 
 ## Description
 
