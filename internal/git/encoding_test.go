@@ -26,6 +26,7 @@ func TestNativeEncodingKnownBytes(t *testing.T) {
 		{"UTF-16LE", "A\x00\xe9\x00\n\x00", "Aé\n"},
 		{"UTF-16BE", "\x00A\x00\xe9\x00\n", "Aé\n"},
 		{"UTF-16LE-BOM", "\xff\xfeA\x00\xe9\x00\n\x00", "Aé\n"},
+		{"UTF-16BE-BOM", "\xfe\xff\x00A\x00\xe9\x00\n", "Aé\n"},
 		{"UTF-32LE", "A\x00\x00\x00\xe9\x00\x00\x00\n\x00\x00\x00", "Aé\n"},
 		{"UTF-32BE", "\x00\x00\x00A\x00\x00\x00\xe9\x00\x00\x00\n", "Aé\n"},
 	} {
@@ -75,8 +76,9 @@ func TestNativeEncodingBOMAndInvalidClean(t *testing.T) {
 		{"surrogate32", "UTF-32LE", "\x00\xd8\x00\x00", "", "invalid"},
 		{"max-scalar", "UTF-32LE", "\xff\xff\x10\x00", "\xf4\x8f\xbf\xbf", ""},
 		{"unknown", "not-a-real-encoding", "A", "", "does not support"},
-		// Git treats this spelling as UTF-16 on input, including BE BOMs.
+		// Git treats this spelling as UTF-16 on input, including opposite-endian BOMs.
 		{"le-bom-accepts-be", "UTF-16LE-BOM", "\xfe\xff\x00A", "A", ""},
+		{"be-bom-accepts-le", "UTF-16BE-BOM", "\xff\xfeA\x00", "A", ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -158,6 +160,36 @@ func TestNativeEncodingRoundtripConfigurationIsPerHandle(t *testing.T) {
 				t.Fatalf("configuration leaked across handles: %v", err)
 			}
 		})
+	}
+}
+
+func TestNativeEncodingUTF16BEBOMStatusAndRoundtrip(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t, false)
+	tip := safetyTip(t, repo, ID{}, map[string]string{
+		".gitattributes": "content.txt working-tree-encoding=UTF-16BE-BOM -text\n",
+		"content.txt":    "Aé\n",
+	})
+	publish(t, repo, "refs/heads/main", tip, ID{})
+	checkoutInitial(t, repo, tip)
+	if got := readFile(t, filepath.Join(root, "content.txt")); string(got) != "\xfe\xff\x00A\x00\xe9\x00\n" {
+		t.Fatalf("smudge: %x", got)
+	}
+	if changes, err := repo.Status(false); err != nil || len(changes) != 0 {
+		t.Fatalf("status after UTF-16BE-BOM checkout: %+v %v", changes, err)
+	}
+	if err := repo.SetLocalConfig("core.checkRoundtripEncoding", "UTF-16BE-BOM"); err != nil {
+		t.Fatal(err)
+	}
+	id, err := repo.WriteWorktreeBlob("content.txt", []byte("\xfe\xff\x00A\x00\xe9\x00\n"))
+	if err != nil {
+		t.Fatalf("clean BE BOM with roundtrip enabled: %v", err)
+	}
+	if got, err := repo.Blob(id); err != nil || string(got) != "Aé\n" {
+		t.Fatalf("cleaned blob: %x %v", got, err)
+	}
+	if _, err := repo.WriteWorktreeBlob("content.txt", []byte("\xff\xfeA\x00")); err == nil || !strings.Contains(err.Error(), "roundtrip") {
+		t.Fatalf("expected roundtrip error for LE BOM under UTF-16BE-BOM, got %v", err)
 	}
 }
 

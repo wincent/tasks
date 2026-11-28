@@ -186,6 +186,28 @@ func sparseIndexPaths(indexes ...*C.git_index) []string {
 	return paths
 }
 
+func configuredBool(repo *C.git_repository, key string, fallback bool) (bool, error) {
+	var config *C.git_config
+	if err := nativeError("read operation configuration", C.git_repository_config_snapshot(&config, repo)); err != nil {
+		return false, err
+	}
+	defer C.git_config_free(config)
+	name, err := cstring(key)
+	if err != nil {
+		return false, err
+	}
+	defer free(name)
+	var value C.int
+	code := C.git_config_get_bool(&value, config, name)
+	if code == C.GIT_ENOTFOUND {
+		return fallback, nil
+	}
+	if err := nativeError("read "+key, code); err != nil {
+		return false, err
+	}
+	return value != 0, nil
+}
+
 // Explicitly clean/hash flagged files without writing an object or trusting
 // index stat caches. The complete plan is checked before checkout can mutate.
 func sparseCheckClean(repo *C.git_repository, entry *C.git_index_entry, path string, current *C.git_index) error {
@@ -254,11 +276,11 @@ func sparseCheckClean(repo *C.git_repository, entry *C.git_index_entry, path str
 		}
 		data = C.GoBytes(unsafe.Pointer(output.ptr), C.int(output.size))
 		C.git_buf_dispose(&output)
-		filemode, err := configuredCommand(repo, "core.filemode")
+		filemode, err := configuredBool(repo, "core.filemode", true)
 		if err != nil {
 			return err
 		}
-		if filemode != "false" && ((info.Mode()&0111 != 0) != (entry.mode == 0100755)) {
+		if filemode && ((info.Mode()&0111 != 0) != (entry.mode == 0100755)) {
 			return fmt.Errorf("checkout would overwrite dirty mode at %q", path)
 		}
 	} else {

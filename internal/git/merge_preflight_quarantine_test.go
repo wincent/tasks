@@ -312,3 +312,69 @@ func TestCleanupMergeQuarantinesTreeAndBlob(t *testing.T) {
 		t.Fatalf("merged blob accessible in live ODB: %v", err)
 	}
 }
+
+func TestCleanupMergeConfigAllowlist(t *testing.T) {
+	t.Parallel()
+	newSquashed := func(t *testing.T) (*Repository, ID, ID) {
+		t.Helper()
+		repo, _ := fixture(t, false)
+		base := safetyTip(t, repo, ID{}, map[string]string{"file": "base\n"})
+		ours := safetyTip(t, repo, base, map[string]string{"file": "updated\n"})
+		theirs := safetyTip(t, repo, base, map[string]string{"file": "updated\n"})
+		publish(t, repo, "refs/heads/main", ours, ID{})
+		publish(t, repo, "refs/heads/source", theirs, ID{})
+		checkoutInitial(t, repo, ours)
+		return repo, theirs, ours
+	}
+
+	t.Run("benign-keys-allowed", func(t *testing.T) {
+		t.Parallel()
+		repo, theirs, ours := newSquashed(t)
+		for key, value := range map[string]string{
+			"merge.autoStash":         "true",
+			"merge.branchdesc":        "true",
+			"merge.conflictStyle":     "zdiff3",
+			"merge.defaultToUpstream": "true",
+			"merge.ff":                "only",
+			"merge.guitool":           "meld",
+			"merge.log":               "true",
+			"merge.stat":              "false",
+			"merge.summary":           "true",
+			"merge.suppressDest":      "main",
+			"merge.tool":              "vimdiff",
+			"merge.verbosity":         "1",
+			"merge.verifySignatures":  "true",
+		} {
+			if err := repo.SetLocalConfig(key, value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if same, err := repo.MergeWouldKeepTree(theirs, ours, "refs/heads/main"); !same || err != nil {
+			t.Fatalf("expected benign merge.* config to succeed, got same=%v err=%v", same, err)
+		}
+	})
+
+	for _, tc := range []struct {
+		key, value, want string
+	}{
+		{"merge.gitsign", "true", "merge.gitsign"},
+		{"merge.default", "custom", "merge.default"},
+		{"merge.custom.driver", "true", "merge.custom.driver"},
+		{"merge.renames", "false", "merge.renames"},
+		{"merge.renormalize", "true", "merge.renormalize"},
+		{"merge.directoryRenames", "false", "merge.directoryrenames"},
+		{"branch.main.mergeoptions", "--no-ff", "branch.main.mergeoptions"},
+	} {
+		t.Run("reject-"+tc.key, func(t *testing.T) {
+			t.Parallel()
+			repo, theirs, ours := newSquashed(t)
+			if err := repo.SetLocalConfig(tc.key, tc.value); err != nil {
+				t.Fatal(err)
+			}
+			same, err := repo.MergeWouldKeepTree(theirs, ours, "refs/heads/main")
+			if same || err == nil || !strings.Contains(err.Error(), "unsupported cleanup merge policy: "+tc.want) {
+				t.Fatalf("got same=%v err=%v, want unsupported cleanup merge policy: %s", same, err, tc.want)
+			}
+		})
+	}
+}

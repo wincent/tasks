@@ -168,7 +168,19 @@ func checkCleanupMergeConfig(repo *C.git_repository, destinationRef string) erro
 		}
 		key := C.GoString(entry.name)
 		switch key {
-		case "merge.ff", "merge.autostash", "merge.conflictstyle", "merge.gitsign", "merge.log", "merge.stat", "merge.verifysignatures":
+		case "merge.autostash",
+			"merge.branchdesc",
+			"merge.conflictstyle",
+			"merge.defaulttoupstream",
+			"merge.ff",
+			"merge.guitool",
+			"merge.log",
+			"merge.stat",
+			"merge.summary",
+			"merge.suppressdest",
+			"merge.tool",
+			"merge.verbosity",
+			"merge.verifysignatures":
 			continue // These do not select a content merge policy.
 		}
 		if key == branchOptions || strings.HasPrefix(key, "merge.") {

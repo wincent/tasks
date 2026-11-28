@@ -439,3 +439,66 @@ func TestSparseMergePreservesOmissions(t *testing.T) {
 		}
 	}
 }
+
+func TestSparseCheckoutFilemodeBooleans(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		configLine  string
+		unset       bool
+		wantErrText string
+	}{
+		{name: "false", configLine: "[core]\n\tfilemode = false\n"},
+		{name: "zero", configLine: "[core]\n\tfilemode = 0\n"},
+		{name: "no", configLine: "[core]\n\tfilemode = no\n"},
+		{name: "off", configLine: "[core]\n\tfilemode = off\n"},
+		{name: "False-mixed-case", configLine: "[core]\n\tfilemode = False\n"},
+		{name: "empty", configLine: "[core]\n\tfilemode =\n"},
+		{name: "unset-defaults-true", unset: true, wantErrText: "checkout would overwrite dirty mode"},
+		{name: "true", configLine: "[core]\n\tfilemode = true\n", wantErrText: "checkout would overwrite dirty mode"},
+		{name: "one", configLine: "[core]\n\tfilemode = 1\n", wantErrText: "checkout would overwrite dirty mode"},
+		{name: "valueless-is-true", configLine: "[core]\n\tfilemode\n", wantErrText: "checkout would overwrite dirty mode"},
+		{name: "invalid", configLine: "[core]\n\tfilemode = bogus\n", wantErrText: "read core.filemode"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, root, base, _ := setupSparse(t, "/*\n!/*/\n/keep/\n")
+			paths, err := r.Paths()
+			if err != nil {
+				t.Fatal(err)
+			}
+			configPath := filepath.Join(paths.CommonDir, "config")
+			if tc.unset {
+				raw := string(readFile(t, configPath))
+				var kept []string
+				for _, line := range strings.Split(raw, "\n") {
+					if strings.Contains(strings.ToLower(line), "filemode") {
+						continue
+					}
+					kept = append(kept, line)
+				}
+				writeFile(t, configPath, []byte(strings.Join(kept, "\n")))
+			} else {
+				raw := readFile(t, configPath)
+				writeFile(t, configPath, append(raw, []byte("\n"+tc.configLine)...))
+			}
+			if err := os.Chmod(filepath.Join(root, "keep/file"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			next := sparseCommit(t, r, base, map[string]string{"keep/file": "next"})
+			err = r.Checkout(base, next)
+			if tc.wantErrText != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrText) {
+					t.Fatalf("got err=%v, want substring %q", err, tc.wantErrText)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := string(readFile(t, filepath.Join(root, "keep/file"))); got != "next" {
+				t.Fatalf("keep/file = %q, want %q", got, "next")
+			}
+		})
+	}
+}

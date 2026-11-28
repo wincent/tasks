@@ -735,6 +735,69 @@ func TestCreateNumbersSharedAcrossWorktrees(t *testing.T) {
 	}
 }
 
+func TestMergeFFEmptyAndValuelessSettings(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		configLine  string
+		diverge     bool
+		wantMerge   bool
+		wantErrText string
+	}{
+		{name: "empty-disables-ff", configLine: "[merge]\n\tff =\n", wantMerge: true},
+		{name: "valueless-enables-ff", configLine: "[merge]\n\tff\n", wantMerge: false},
+		{name: "only-fast-forwards", configLine: "[merge]\n\tff = only\n", wantMerge: false},
+		{name: "only-rejects-diverged", configLine: "[merge]\n\tff = only\n", diverge: true, wantErrText: "merge.ff=only"},
+		{name: "invalid-bool-errors", configLine: "[merge]\n\tff = bogus\n", wantErrText: "merge.ff:"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			wf := taskWorkflowFixture(t)
+			repo, root := wf.repo, wf.root
+			base := fixtureRevision(t, repo, mainRef)
+			run(t, root, "create", "Merge ff "+tc.name, "--body", "requirements")
+			var impl git.ID
+			_, err := wf.invokePi(context.Background(), root, func(_ context.Context, child process.Command) process.Result {
+				impl = commitImplementation(t, piWorktree(t, child), "delivered.txt", "task\n")
+				return process.Result{}
+			}, "run", "1", "--no-merge")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.diverge {
+				base = commitImplementation(t, root, "other.txt", "main\n")
+			}
+			configPath := filepath.Join(fixturePaths(t, repo).CommonDir, "config")
+			existing := string(uiBytes(t, configPath))
+			writeSafetyFile(t, configPath, existing+"\n"+tc.configLine)
+
+			if tc.wantErrText != "" {
+				fails(t, root, tc.wantErrText, "merge", "1")
+				if got := fixtureRevision(t, repo, mainRef); got != base {
+					t.Fatalf("main moved to %s on failed merge", got)
+				}
+				return
+			}
+			run(t, root, "merge", "1")
+			assertStatus(t, root, "merged")
+			head := fixtureRevision(t, repo, mainRef)
+			parents := systemGit(t, root, "show", "-s", "--format=%P", "HEAD")
+			if tc.wantMerge {
+				if head == impl {
+					t.Fatalf("expected merge commit, got fast-forward to %s", head)
+				}
+				if want := base.String() + " " + impl.String(); parents != want {
+					t.Fatalf("parents = %q, want %q", parents, want)
+				}
+			} else {
+				if head != impl {
+					t.Fatalf("expected fast-forward to %s, got %s (parents %q)", impl, head, parents)
+				}
+			}
+		})
+	}
+}
+
 func TestRemovedCommandsAndFlagsAreNotAliases(t *testing.T) {
 	t.Parallel()
 	for _, args := range [][]string{{"queue"}, {"admission"}, {"start", "1"}, {"stop", "1"}, {"complete", "1"}, {"block", "1"}, {"unblock", "1"}, {"reopen", "1"}, {"handoff", "1"}, {"integrate", "1"}, {"submit", "1"}, {"mark-merged", "1"}, {"reservations"}, {"reserve-ticket-number"}, {"release-ticket-number", "1"}, {"validation-plan"}, {"run", "1", "--reuse"}, {"run", "1", "--queue-bound"}, {"pi", "1", "--in-place"}, {"pi", "1", "--resume"}, {"tail", "1", "--no-follow"}, {"tail", "1", "--all"}, {"tail", "1", "--full"}, {"merge", "1", "--no-test"}, {"create", "Title", "--number", "1"}, {"close", "1", "--commit", "HEAD"}} {

@@ -258,14 +258,11 @@ func publishMerge(ctx context.Context, repo *git.Repository, source checkout, ta
 		if entry.Name != "merge.ff" {
 			continue
 		}
-		switch entry.Value {
-		case "only":
+		if entry.HasValue && entry.Value == "only" {
 			if !ff {
 				return fmt.Errorf("merge.ff=only: merge local %s into the task branch, then retry", target)
 			}
-		case "":
-			// Preserve the default for a missing or empty setting.
-		default:
+		} else {
 			allowed, err := git.ConfigurationBool(entry)
 			if err != nil {
 				return fmt.Errorf("merge.ff: %w", err)

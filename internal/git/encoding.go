@@ -221,7 +221,8 @@ static int task_encoding_convert(char **output, size_t *output_size,
     if (clean && task_encoding_validate_bom(p, input, size)) return -1;
     if (!clean && !task_encoding_valid_utf8(input, size))
         return task_encoding_error(p, "invalid UTF-8 input for conversion");
-    if (task_encoding_utf(from, "16LE-BOM")) from = "UTF-16";
+    if (task_encoding_utf(from, "16LE-BOM") || task_encoding_utf(from, "16BE-BOM"))
+        from = "UTF-16";
     if (task_encoding_utf(to, "16LE-BOM")) {
         to = "UTF-16LE"; bom = "\xff\xfe"; prefix = 2;
     } else if (task_encoding_utf(to, "16BE-BOM")) {
