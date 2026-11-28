@@ -1,0 +1,274 @@
+package cli
+
+import (
+	"context"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/process"
+)
+
+func writeExecutableHook(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHookDisabledOnEmptyHooksPath(t *testing.T) {
+	t.Parallel()
+
+	t.Run("hook skips worktree root and default hooks", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t)
+		setFixtureConfig(t, repo, "core.hooksPath", "")
+
+		hookNames := []string{"post-checkout", "pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-merge"}
+		for _, name := range hookNames {
+			writeExecutableHook(t, filepath.Join(root, name))
+			writeExecutableHook(t, filepath.Join(root, ".git", "hooks", name))
+		}
+
+		for _, name := range hookNames {
+			var called bool
+			err := hook(context.Background(), repo, name, nil, IO{
+				Out: io.Discard,
+				Err: io.Discard,
+				Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+					called = true
+					t.Errorf("hook %s unexpectedly ran: %q", name, child.Args)
+					return process.Result{}
+				}),
+			})
+			if err != nil {
+				t.Fatalf("hook %s returned error: %v", name, err)
+			}
+			if called {
+				t.Fatalf("hook %s should not execute when core.hooksPath is empty", name)
+			}
+		}
+	})
+
+	t.Run("merge ignores committed root hooks and default hooks", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t)
+		run(t, root, "create", "Empty hooksPath merge", "--body", "Original")
+
+		mergeHooks := []string{"pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-merge"}
+		for _, name := range mergeHooks {
+			writeExecutableHook(t, filepath.Join(root, name))
+			writeExecutableHook(t, filepath.Join(root, ".git", "hooks", name))
+		}
+		commitFixtureFiles(t, root, "commit root hook-named files", mergeHooks...)
+
+		worktree := filepath.Join(t.TempDir(), "task")
+		systemGit(t, root, "worktree", "add", "-b", "task/example-1", worktree, "main")
+		commitImplementation(t, worktree, "feature.txt", "task change\n")
+
+		setFixtureConfig(t, repo, "core.hooksPath", "")
+
+		var called []string
+		err := Run(context.Background(), root, []string{"merge", "1"}, IO{
+			Out: io.Discard,
+			Err: io.Discard,
+			Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+				called = append(called, strings.Join(child.Args, " "))
+				return process.Result{}
+			}),
+		})
+		if err != nil {
+			t.Fatalf("merge with empty core.hooksPath failed: %v", err)
+		}
+		if len(called) != 0 {
+			t.Fatalf("merge unexpectedly invoked commands with empty core.hooksPath: %q", called)
+		}
+		assertStatus(t, root, "merged")
+	})
+}
+
+func TestHookExpandsTildeViaConfigurationPath(t *testing.T) {
+	home, err := git.ConfigurationPath("~")
+	if err != nil {
+		t.Fatalf("expand ~: %v", err)
+	}
+	envHome := os.Getenv("HOME")
+	homeInfo, err := os.Stat(home)
+	if err != nil {
+		t.Fatalf("stat expanded home %q: %v", home, err)
+	}
+	envInfo, err := os.Stat(envHome)
+	if err != nil {
+		t.Fatalf("stat HOME %q: %v", envHome, err)
+	}
+	if !os.SameFile(homeInfo, envInfo) {
+		t.Fatalf("expanded home %q does not match HOME %q", home, envHome)
+	}
+
+	t.Run("bare tilde resolves against home directory", func(t *testing.T) {
+		repo, root := fixture(t)
+		setFixtureConfig(t, repo, "core.hooksPath", "~")
+
+		// Decoy at <WorkDir>/~/post-checkout must not be executed.
+		writeExecutableHook(t, filepath.Join(root, "~", "post-checkout"))
+
+		wantPath := filepath.Join(home, "post-checkout")
+		writeExecutableHook(t, wantPath)
+		t.Cleanup(func() { _ = os.Remove(wantPath) })
+
+		var got process.Command
+		var called bool
+		err := hook(context.Background(), repo, "post-checkout", []string{"old", "new", "1"}, IO{
+			Out: io.Discard,
+			Err: io.Discard,
+			Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+				called = true
+				got = child
+				return process.Result{}
+			}),
+		})
+		if err != nil {
+			t.Fatalf("hook returned error: %v", err)
+		}
+		if !called {
+			t.Fatal("expected hook at ~/post-checkout to execute")
+		}
+		if len(got.Args) == 0 || got.Args[0] != wantPath {
+			t.Fatalf("executed %q, want %q", got.Args, wantPath)
+		}
+		if got.Directory != root {
+			t.Fatalf("hook directory %q, want %q", got.Directory, root)
+		}
+	})
+
+	t.Run("tilde slash resolves subdirectory against home directory", func(t *testing.T) {
+		repo, root := fixture(t)
+		sub, err := os.MkdirTemp(home, "hooks-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sub) })
+		name := filepath.Base(sub)
+
+		setFixtureConfig(t, repo, "core.hooksPath", "~/"+name)
+
+		// Decoy at <WorkDir>/~/<name>/post-checkout must not be executed.
+		writeExecutableHook(t, filepath.Join(root, "~", name, "post-checkout"))
+
+		wantPath := filepath.Join(sub, "post-checkout")
+		writeExecutableHook(t, wantPath)
+
+		var got process.Command
+		var called bool
+		err = hook(context.Background(), repo, "post-checkout", []string{"old", "new", "1"}, IO{
+			Out: io.Discard,
+			Err: io.Discard,
+			Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+				called = true
+				got = child
+				return process.Result{}
+			}),
+		})
+		if err != nil {
+			t.Fatalf("hook returned error: %v", err)
+		}
+		if !called {
+			t.Fatalf("expected hook at %q to execute", wantPath)
+		}
+		if len(got.Args) == 0 || got.Args[0] != wantPath {
+			t.Fatalf("executed %q, want %q", got.Args, wantPath)
+		}
+		if got.Directory != root {
+			t.Fatalf("hook directory %q, want %q", got.Directory, root)
+		}
+	})
+
+	t.Run("tilde user fails via ConfigurationPath instead of resolving under worktree", func(t *testing.T) {
+		repo, root := fixture(t)
+		setFixtureConfig(t, repo, "core.hooksPath", "~someone/hooks")
+		writeExecutableHook(t, filepath.Join(root, "~someone", "hooks", "post-checkout"))
+
+		var called bool
+		err := hook(context.Background(), repo, "post-checkout", nil, IO{
+			Out: io.Discard,
+			Err: io.Discard,
+			Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+				called = true
+				t.Errorf("unexpectedly executed %q", child.Args)
+				return process.Result{}
+			}),
+		})
+		if err == nil {
+			t.Fatal("expected error expanding ~someone/hooks, got nil")
+		}
+		if called {
+			t.Fatal("worktree decoy under ~someone/hooks must not execute")
+		}
+	})
+
+	t.Run("relative hooksPath still resolves against worktree root", func(t *testing.T) {
+		repo, root := fixture(t)
+		setFixtureConfig(t, repo, "core.hooksPath", "custom-hooks")
+
+		wantPath := filepath.Join(root, "custom-hooks", "post-checkout")
+		writeExecutableHook(t, wantPath)
+
+		var got process.Command
+		var called bool
+		err := hook(context.Background(), repo, "post-checkout", nil, IO{
+			Out: io.Discard,
+			Err: io.Discard,
+			Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+				called = true
+				got = child
+				return process.Result{}
+			}),
+		})
+		if err != nil {
+			t.Fatalf("hook returned error: %v", err)
+		}
+		if !called {
+			t.Fatal("expected relative hook to execute")
+		}
+		if len(got.Args) == 0 || got.Args[0] != wantPath {
+			t.Fatalf("executed %q, want %q", got.Args, wantPath)
+		}
+	})
+}
+
+func TestHookCommandConfigEmptyHooksPathDisablesHooks(t *testing.T) {
+	repo, root := fixture(t)
+	hooks := t.TempDir()
+	setFixtureConfig(t, repo, "core.hooksPath", hooks)
+	writeExecutableHook(t, filepath.Join(hooks, "post-checkout"))
+	writeExecutableHook(t, filepath.Join(root, "post-checkout"))
+	writeExecutableHook(t, filepath.Join(root, ".git", "hooks", "post-checkout"))
+
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "core.hooksPath")
+	t.Setenv("GIT_CONFIG_VALUE_0", "")
+
+	reopened := openFixtureRepo(t, root)
+	var called bool
+	err := hook(context.Background(), reopened, "post-checkout", nil, IO{
+		Out: io.Discard,
+		Err: io.Discard,
+		Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+			called = true
+			t.Errorf("unexpectedly executed %q", child.Args)
+			return process.Result{}
+		}),
+	})
+	if err != nil {
+		t.Fatalf("hook returned error: %v", err)
+	}
+	if called {
+		t.Fatal("command-level empty core.hooksPath should disable hooks")
+	}
+}

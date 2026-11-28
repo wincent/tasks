@@ -103,6 +103,9 @@ func ConfigurationBool(entry ConfigurationEntry) (bool, error) {
 
 // ConfigurationPath applies Git configuration pathname interpolation.
 func ConfigurationPath(value string) (string, error) {
+	if err := initialize(); err != nil {
+		return "", err
+	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	return configurationExpandPath(value)

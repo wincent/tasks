@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 
 	"github.com/wincent/tasks/internal/git"
@@ -22,13 +21,16 @@ func hook(ctx context.Context, repo *git.Repository, name string, args []string,
 		directory = filepath.Join(paths.CommonDir, "hooks")
 	} else if err != nil {
 		return err
-	}
-	if strings.HasPrefix(directory, "~/") {
-		home, err := streams.userHomeDir()
+	} else if directory == "" {
+		return nil
+	} else {
+		directory, err = git.ConfigurationPath(directory)
 		if err != nil {
 			return err
 		}
-		directory = filepath.Join(home, strings.TrimPrefix(directory, "~/"))
+		if directory == "" {
+			return nil
+		}
 	}
 	if !filepath.IsAbs(directory) {
 		directory = filepath.Join(paths.WorkDir, directory)
