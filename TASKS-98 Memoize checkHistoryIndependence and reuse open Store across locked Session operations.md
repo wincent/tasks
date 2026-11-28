@@ -1,6 +1,6 @@
 # TASKS-98: Memoize checkHistoryIndependence and reuse open Store across locked Session operations
 
-Status: active
+Status: merged
 
 ## Description
 
