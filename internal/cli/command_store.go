@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/state"
@@ -72,6 +73,9 @@ func withTaskStore(require storeRequirements, run func(context.Context, string, 
 					return err
 				}
 				body = string(data)
+			}
+			if !utf8.ValidString(body) {
+				return errors.New("task text must be UTF-8")
 			}
 			body = strings.TrimSpace(body)
 			if body == "" {

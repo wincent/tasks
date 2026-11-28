@@ -17,7 +17,7 @@ import (
 
 var ticketName = regexp.MustCompile(`^([A-Z][A-Z0-9]*)-([1-9][0-9]*) (.+)\.md$`)
 var ticketNumber = regexp.MustCompile(`^(?:([A-Za-z][A-Za-z0-9]*)-)?([1-9][0-9]*)$`)
-var statusLine = regexp.MustCompile(`(?m)^Status: (.*)$`)
+var statusLine = regexp.MustCompile(`(?m)^Status: (.*?)(\r?)$`)
 
 // ErrTaskNotFound means no task record exists for the requested number.
 var ErrTaskNotFound = errors.New("task not found")
@@ -95,7 +95,7 @@ func WithStatus(content, status string) (string, error) {
 		return "", err
 	}
 	header, body := taskHeader(content)
-	return statusLine.ReplaceAllString(header, "Status: "+status) + body, nil
+	return statusLine.ReplaceAllString(header, "Status: "+status+"$2") + body, nil
 }
 
 // ValidTopic accepts local branch names other than the shared metadata branch.
@@ -112,6 +112,7 @@ func Topic(content string) (string, error) {
 	header, _ := taskHeader(content)
 	var topic string
 	for line := range strings.SplitSeq(header, "\n") {
+		line = strings.TrimSuffix(line, "\r")
 		value, found := strings.CutPrefix(line, "Topic:")
 		if !found {
 			continue

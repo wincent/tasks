@@ -1,0 +1,228 @@
+package cli
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/process"
+	"github.com/wincent/tasks/internal/store"
+)
+
+func TestBodyFlagsRejectInvalidUTF8(t *testing.T) {
+	t.Parallel()
+	invalid := string([]byte{'b', 'a', 'd', ' ', 0xff, 0xfe, '\n'})
+
+	t.Run("create-before-bootstrap-or-allocation", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t)
+		before := fixtureRevision(t, repo, store.Branch)
+		badFile := filepath.Join(t.TempDir(), "invalid.md")
+		writeSafetyFile(t, badFile, invalid)
+
+		for _, tc := range []struct {
+			name  string
+			input string
+			args  []string
+		}{
+			{"body-flag", "", []string{"create", "Invalid UTF-8", "--body", invalid}},
+			{"body-file", "", []string{"create", "Invalid UTF-8", "--body-file", badFile}},
+			{"body-stdin", invalid, []string{"create", "Invalid UTF-8", "--body-file", "-"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, _, err := invoke(root, tc.input, tc.args...)
+				if err == nil || !strings.Contains(err.Error(), "task text must be UTF-8") {
+					t.Fatalf("%v: got err = %v; want UTF-8 error", tc.args, err)
+				}
+			})
+		}
+
+		if after := fixtureRevision(t, repo, store.Branch); after != before {
+			t.Fatal("invalid UTF-8 create changed task history")
+		}
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(paths.CommonDir, "tasks", "ledger.json")); !os.IsNotExist(err) {
+			t.Fatalf("invalid UTF-8 create allocated ledger: %v", err)
+		}
+		if got := run(t, root, "check"); !strings.Contains(got, "Checked 0 task(s): OK") {
+			t.Fatalf("check after rejected creates = %q", got)
+		}
+	})
+
+	t.Run("comment-and-close", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t)
+		run(t, root, "create", "Valid task", "--body", "Initial description")
+		before := fixtureRevision(t, repo, store.Branch)
+		beforeContent := run(t, root, "show", "1", "--raw")
+		badFile := filepath.Join(t.TempDir(), "invalid.md")
+		writeSafetyFile(t, badFile, invalid)
+
+		for _, cmd := range []string{"comment", "close"} {
+			for _, tc := range []struct {
+				name  string
+				input string
+				args  []string
+			}{
+				{"body-flag", "", []string{cmd, "1", "--body", invalid}},
+				{"body-file", "", []string{cmd, "1", "--body-file", badFile}},
+				{"body-stdin", invalid, []string{cmd, "1", "--body-file", "-"}},
+			} {
+				t.Run(cmd+"/"+tc.name, func(t *testing.T) {
+					_, _, err := invoke(root, tc.input, tc.args...)
+					if err == nil || !strings.Contains(err.Error(), "task text must be UTF-8") {
+						t.Fatalf("%v: got err = %v; want UTF-8 error", tc.args, err)
+					}
+				})
+			}
+		}
+
+		if after := fixtureRevision(t, repo, store.Branch); after != before {
+			t.Fatal("invalid UTF-8 comment/close changed task history")
+		}
+		if got := run(t, root, "show", "1", "--raw"); got != beforeContent {
+			t.Fatalf("task content changed: %q", got)
+		}
+		if got := run(t, root, "check"); !strings.Contains(got, "Checked 1 task(s): OK") {
+			t.Fatalf("check after rejected mutations = %q", got)
+		}
+		if got := run(t, root, "list", "all"); !strings.Contains(got, "EXAMPLE-1") {
+			t.Fatalf("list after rejected mutations = %q", got)
+		}
+	})
+}
+
+func TestCRLFTaskFilesCLIWorkflows(t *testing.T) {
+	t.Parallel()
+
+	t.Run("literal-crlf-check-list-comment-close-run-merge", func(t *testing.T) {
+		t.Parallel()
+		wf := taskWorkflowFixture(t)
+		repo, root := wf.repo, wf.root
+		who := git.Signature{Name: "Task Test", Email: "task@example.invalid", When: time.Unix(1700000100, 0)}
+		base, err := repo.ResolveCommit(store.Branch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task1 := "# EXAMPLE-1: Close CRLF\r\n\r\nStatus: open\r\n\r\n## Description\r\n\r\nBody\r\n"
+		task2 := "# EXAMPLE-2: Run CRLF\r\n\r\nStatus: open\r\nTopic: delivery\r\n\r\n## Description\r\n\r\nImplement on topic.\r\n"
+		blob1, err := repo.WriteBlob([]byte(task1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		blob2, err := repo.WriteBlob([]byte(task2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tree, err := repo.EditTree(base, []git.TreeEdit{
+			{Path: "EXAMPLE-1 Close CRLF.md", ID: blob1, Mode: 0100644},
+			{Path: "EXAMPLE-2 Run CRLF.md", ID: blob2, Mode: 0100644},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tip, err := repo.WriteCommit(tree, []git.ID{base}, who, who, "seed crlf tasks\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		setRef(t, repo, store.Branch, tip, base)
+
+		if got := run(t, root, "check"); !strings.Contains(got, "Checked 2 task(s): OK") {
+			t.Fatalf("check = %q", got)
+		}
+		if got := run(t, root, "list", "open"); !strings.Contains(got, "EXAMPLE-1") || !strings.Contains(got, "EXAMPLE-2") {
+			t.Fatalf("list open = %q", got)
+		}
+
+		run(t, root, "comment", "1", "--body", "Comment on CRLF task")
+		run(t, root, "close", "1", "--body", "Closing CRLF task")
+		closedContent := run(t, root, "show", "1", "--raw")
+		if !strings.Contains(closedContent, "Status: closed\r\n") {
+			t.Fatalf("close did not preserve CRLF status line: %q", closedContent)
+		}
+		if got := run(t, root, "list", "closed"); !strings.Contains(got, "EXAMPLE-1") {
+			t.Fatalf("list closed = %q", got)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		out, err := wf.invokePi(ctx, root, func(_ context.Context, child process.Command) process.Result {
+			running := run(t, root, "show", "2", "--raw")
+			if !strings.Contains(running, "Status: active\r\n") {
+				t.Fatalf("run did not preserve CRLF active status: %q", running)
+			}
+			commitImplementation(t, piWorktree(t, child), "crlf.txt", "done\n")
+			return process.Result{}
+		}, "run", "2")
+		if err != nil || !strings.Contains(out, "EXAMPLE-2 (Run CRLF) merged into local delivery.\n") {
+			t.Fatalf("run 2 failed: %v\n%s", err, out)
+		}
+		mergedContent := run(t, root, "show", "2", "--raw")
+		if !strings.Contains(mergedContent, "Status: merged\r\n") {
+			t.Fatalf("merge did not preserve CRLF merged status: %q", mergedContent)
+		}
+		if got := systemGit(t, root, "show", "delivery:crlf.txt"); got != "done" {
+			t.Fatalf("delivery branch content = %q; want %q", got, "done")
+		}
+		if got := run(t, root, "check"); !strings.Contains(got, "Checked 2 task(s): OK") {
+			t.Fatalf("final check = %q", got)
+		}
+	})
+
+	t.Run("gitattributes-eol-crlf", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t)
+		who := git.Signature{Name: "Task Test", Email: "task@example.invalid", When: time.Unix(1700000100, 0)}
+		base, err := repo.ResolveCommit(store.Branch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		attrBlob, err := repo.WriteBlob([]byte("EXAMPLE-* text eol=crlf\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		taskBlob, err := repo.WriteBlob([]byte("# EXAMPLE-1: Smudged CRLF\n\nStatus: open\nTopic: release\n\n## Description\n\nBody\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tree, err := repo.EditTree(base, []git.TreeEdit{
+			{Path: ".gitattributes", ID: attrBlob, Mode: 0100644},
+			{Path: "EXAMPLE-1 Smudged CRLF.md", ID: taskBlob, Mode: 0100644},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tip, err := repo.WriteCommit(tree, []git.ID{base}, who, who, "seed crlf attributes\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		setRef(t, repo, store.Branch, tip, base)
+
+		if got := run(t, root, "check"); !strings.Contains(got, "Checked 1 task(s): OK") {
+			t.Fatalf("check (prospective) = %q", got)
+		}
+		if got := run(t, root, "list", "open"); !strings.Contains(got, "EXAMPLE-1") {
+			t.Fatalf("list open (prospective) = %q", got)
+		}
+		run(t, root, "comment", "1", "--body", "Smudged comment")
+		run(t, root, "close", "1", "--body", "Smudged close")
+		// Now the tasks checkout exists on disk with CRLF smudged files.
+		if got := run(t, root, "check"); !strings.Contains(got, "Checked 1 task(s): OK") {
+			t.Fatalf("check (checked out) = %q", got)
+		}
+		if got := run(t, root, "list", "closed"); !strings.Contains(got, "EXAMPLE-1") {
+			t.Fatalf("list closed (checked out) = %q", got)
+		}
+		shown := run(t, root, "show", "1", "--raw")
+		if !strings.Contains(shown, "Status: closed\r\n") || !strings.Contains(shown, "Topic: release\r\n") {
+			t.Fatalf("checked out task content = %q", shown)
+		}
+	})
+}
