@@ -10,12 +10,30 @@ import (
 
 // Preview validates the existing checkout or describes its committed future
 // state without registration, ignore-file edits, or object/index writes. The
-// caller can retain the metadata lock across inspection and Ensure.
+// caller can retain the metadata lock across inspection and Ensure. Returned
+// non-prospective stores borrow the session's open handle and remain valid
+// until the session is closed.
 func (s *Session) Preview(prefix Prefix) (*Store, error) {
 	if err := s.check(); err != nil {
 		return nil, err
 	}
-	return Inspect(s.Repository, prefix)
+	if opened, ok, err := s.reusableStore(); err != nil {
+		return nil, err
+	} else if ok {
+		opened.Prefix = prefix
+		return opened, nil
+	}
+	opened, err := inspectDetailed(s.Repository)
+	if err != nil {
+		return nil, err
+	}
+	if !opened.store.prospective {
+		view := s.adoptStore(opened)
+		view.Prefix = prefix
+		return view, nil
+	}
+	opened.store.Prefix = prefix
+	return opened.store, nil
 }
 
 // Inspect reads the registered checkout or the local task branch without
@@ -30,58 +48,76 @@ func Inspect(repo *git.Repository, prefix Prefix) (*Store, error) {
 }
 
 func inspect(repo *git.Repository) (*Store, error) {
-	paths, trees, err := repo.PathsAndWorktrees()
+	opened, err := inspectDetailed(repo)
 	if err != nil {
 		return nil, err
+	}
+	return opened.store, nil
+}
+
+func inspectDetailed(repo *git.Repository) (openedStore, error) {
+	paths, trees, err := repo.PathsAndWorktrees()
+	if err != nil {
+		return openedStore{}, err
 	}
 	path, common, err := locationFromPaths(paths)
 	if err != nil {
-		return nil, err
+		return openedStore{}, err
 	}
-	return inspectWith(repo, path, common, trees)
+	return inspectWithDetailed(repo, path, common, trees)
 }
 
 func inspectWith(repo *git.Repository, path, originalCommon string, trees []git.Worktree) (*Store, error) {
-	if _, err := os.Lstat(path); err == nil {
-		return openWith(path, originalCommon, trees)
-	} else if !errors.Is(err, os.ErrNotExist) {
+	opened, err := inspectWithDetailed(repo, path, originalCommon, trees)
+	if err != nil {
 		return nil, err
+	}
+	return opened.store, nil
+}
+
+func inspectWithDetailed(repo *git.Repository, path, originalCommon string, trees []git.Worktree) (openedStore, error) {
+	if _, err := os.Lstat(path); err == nil {
+		return openWithDetailed(path, originalCommon, trees)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return openedStore{}, err
 	}
 	for _, tree := range trees {
 		// Invalid registrations are not permission to create a replacement checkout.
 		if tree.InvalidReason != "" {
-			return nil, fmt.Errorf("inspect invalid worktree %s before bootstrapping tasks: %s", tree.Path, tree.InvalidReason)
+			return openedStore{}, fmt.Errorf("inspect invalid worktree %s before bootstrapping tasks: %s", tree.Path, tree.InvalidReason)
 		}
 		other, summary, err := git.OpenCheckout(tree.Path)
 		if err != nil {
-			return nil, err
+			return openedStore{}, err
 		}
 		other.Close()
 		if summary.HeadErr != nil {
-			return nil, summary.HeadErr
+			return openedStore{}, summary.HeadErr
 		}
 		if summary.Head.Branch == Branch {
-			return nil, fmt.Errorf("tasks is checked out at %s; relocate it to %s without resetting it", tree.Path, path)
+			return openedStore{}, fmt.Errorf("tasks is checked out at %s; relocate it to %s without resetting it", tree.Path, path)
 		}
 	}
 	ref, err := repo.Reference(Branch)
 	if err != nil && !git.HasCode(err, git.NotFound) {
-		return nil, err
+		return openedStore{}, err
 	}
 	if git.HasCode(err, git.NotFound) {
-		return nil, ErrMissingLocalHistory
+		return openedStore{}, ErrMissingLocalHistory
 	} else if ref.Symbolic != "" {
-		return nil, fmt.Errorf("%s must be a direct branch", Branch)
+		return openedStore{}, fmt.Errorf("%s must be a direct branch", Branch)
 	}
 	targetBranch, err := targetBranchAt(repo, ref.ID)
 	if err != nil {
-		return nil, err
+		return openedStore{}, err
 	}
-	if err := checkHistoryIndependence(repo, ref.ID, targetBranch); err != nil {
-		return nil, err
+	if err := checkHistoryIndependence(repo, originalCommon, ref.ID, targetBranch); err != nil {
+		return openedStore{}, err
 	}
 
-	return &Store{Path: path, Repository: repo, prospective: true, revision: ref.ID}, nil
+	return openedStore{
+		store: &Store{Path: path, Repository: repo, prospective: true, revision: ref.ID},
+	}, nil
 }
 
 func (store *Store) Head() (git.Head, error) {

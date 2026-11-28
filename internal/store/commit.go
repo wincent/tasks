@@ -2,7 +2,6 @@ package store
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -119,7 +118,7 @@ func (store *Store) cleanSelectedWithIndex(names []string, entries []git.IndexEn
 	return nil
 }
 
-func commitFiles(ctx context.Context, repository *git.Repository, changes map[string][]byte, options CommitOptions) (revision git.ID, err error) {
+func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) (revision git.ID, err error) {
 	if len(changes) == 0 {
 		return revision, errors.New("task metadata commit requires at least one file")
 	}
@@ -148,7 +147,7 @@ func commitFiles(ctx context.Context, repository *git.Repository, changes map[st
 	for ref, value := range options.ExpectedRefs {
 		expected[ref] = value
 	}
-	store, err := Open(repository)
+	store, err := s.openStore()
 	if err != nil {
 		return revision, err
 	}
@@ -301,7 +300,7 @@ func commitFiles(ctx context.Context, repository *git.Repository, changes map[st
 			return revision, err
 		}
 	}
-	if err := ctx.Err(); err != nil {
+	if err := s.ctx.Err(); err != nil {
 		return revision, err
 	}
 	if currentDir, statErr := os.Lstat(store.Path); statErr != nil || !os.SameFile(storeDirInfo, currentDir) {
@@ -314,7 +313,7 @@ func commitFiles(ctx context.Context, repository *git.Repository, changes map[st
 		return revision, err
 	}
 	if options.BeforePublish != nil {
-		fresh, err := Open(repository)
+		fresh, err := Open(s.Repository)
 		if err != nil {
 			return revision, err
 		}
@@ -435,7 +434,7 @@ func commitFiles(ctx context.Context, repository *git.Repository, changes map[st
 			return revision, err
 		}
 	}
-	if err := ctx.Err(); err != nil {
+	if err := s.ctx.Err(); err != nil {
 		return revision, err
 	}
 	attempted = true

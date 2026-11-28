@@ -11,9 +11,19 @@ import (
 
 // Ensure never resets an existing branch or replaces a filesystem obstruction.
 // Initialization is local-only: users supply task history through their own Git workflow.
+// Returned stores borrow the session's open handle and remain valid until the
+// session is closed.
 func (s *Session) Ensure() (*Store, error) {
 	if err := s.check(); err != nil {
 		return nil, err
+	}
+	if opened, ok, err := s.reusableStore(); err != nil {
+		return nil, err
+	} else if ok {
+		if err := s.ignoreCheckoutAt(opened.Paths.CommonDir); err != nil {
+			return nil, err
+		}
+		return opened, nil
 	}
 	paths, worktrees, err := s.Repository.PathsAndWorktrees()
 	if err != nil {
@@ -24,15 +34,15 @@ func (s *Session) Ensure() (*Store, error) {
 		return nil, err
 	}
 	if _, err := os.Lstat(path); err == nil {
-		store, err := openWith(path, common, worktrees)
+		opened, err := openWithDetailed(path, common, worktrees)
 		if err != nil {
 			return nil, err
 		}
 		if err := s.ignoreCheckoutAt(paths.CommonDir); err != nil {
-			store.Close()
+			opened.store.Close()
 			return nil, err
 		}
-		return store, nil
+		return s.adoptStore(opened), nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
@@ -47,7 +57,11 @@ func (s *Session) Ensure() (*Store, error) {
 	if err := s.Repository.AddWorktree("tasks", path, Branch); err != nil {
 		return nil, err
 	}
-	return Open(s.Repository)
+	opened, err := openDetailed(s.Repository)
+	if err != nil {
+		return nil, err
+	}
+	return s.adoptStore(opened), nil
 }
 
 func (s *Session) ignoreCheckoutAt(commonDir string) error {

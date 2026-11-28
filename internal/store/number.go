@@ -50,42 +50,58 @@ func (s *Session) NextTaskNumber(prefix Prefix) (int, error) {
 	return max + 1, nil
 }
 
+func appendObservedStoreNames(store *Store, names *[]string) error {
+	entries, err := store.entries("", git.ID{})
+	if err != nil {
+		return err
+	}
+	archived, err := store.archiveEntries(git.ID{})
+	if err != nil {
+		return err
+	}
+	for _, entry := range append(entries, archived...) {
+		*names = append(*names, entry.name)
+	}
+	index, err := store.Repository.IndexEntries()
+	if err != nil {
+		return err
+	}
+	for _, entry := range index {
+		*names = append(*names, entry.Path)
+	}
+	return nil
+}
+
 func (s *Session) observedNumbers(prefix Prefix) ([]int, error) {
 	names := []string{}
-	paths, worktrees, err := s.Repository.PathsAndWorktrees()
-	if err != nil {
+	if opened, ok, err := s.reusableStore(); err != nil {
 		return nil, err
-	}
-	path, common, err := locationFromPaths(paths)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := os.Lstat(path); err == nil {
-		store, err := openWith(path, common, worktrees)
+	} else if ok {
+		if err := appendObservedStoreNames(opened, &names); err != nil {
+			return nil, err
+		}
+	} else {
+		paths, worktrees, err := s.Repository.PathsAndWorktrees()
 		if err != nil {
 			return nil, err
 		}
-		defer store.Close()
-		entries, err := store.entries("", git.ID{})
+		path, common, err := locationFromPaths(paths)
 		if err != nil {
 			return nil, err
 		}
-		archived, err := store.archiveEntries(git.ID{})
-		if err != nil {
+		if _, err := os.Lstat(path); err == nil {
+			opened, err := openWithDetailed(path, common, worktrees)
+			if err != nil {
+				return nil, err
+			}
+			view := s.adoptStore(opened)
+			defer view.Close()
+			if err := appendObservedStoreNames(view, &names); err != nil {
+				return nil, err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
-		for _, entry := range append(entries, archived...) {
-			names = append(names, entry.name)
-		}
-		index, err := store.Repository.IndexEntries()
-		if err != nil {
-			return nil, err
-		}
-		for _, entry := range index {
-			names = append(names, entry.Path)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
 	}
 	refs := []string{Branch}
 	remotes, err := s.Repository.Remotes()
