@@ -1,6 +1,6 @@
 # TASKS-96: Consolidate duplicated test helpers for PTYs, tree snapshots, global Git config, and repo fixtures
 
-Status: active
+Status: merged
 
 ## Description
 
