@@ -322,10 +322,7 @@ func TestTerminalSanitizationAcrossStatusListingCleanupAndLaunch(t *testing.T) {
 			t.Fatal(err)
 		}
 		dirtyCheckout := filepath.Join(root, ".agent-worktrees", "wt-\x1b]52;c;ZGF0YQ==\x07\u009b31m1\x1b[0m")
-		if err := os.MkdirAll(filepath.Dir(dirtyCheckout), 0755); err != nil {
-			t.Fatal(err)
-		}
-		systemGit(t, root, "worktree", "add", "-b", "task/example-1-1", dirtyCheckout, head.ID.String())
+		fixtureAddBranchWorktree(t, repo, "task/example-1-1", dirtyCheckout, head.ID.String())
 		// Put a nested .git directory with an escape sequence in its name so Keep prints an error with escapes too.
 		nested := filepath.Join(dirtyCheckout, "sub-\x1b]0;evil\x1b\x1b\\dir", ".git")
 		if err := os.MkdirAll(nested, 0755); err != nil {
@@ -358,10 +355,7 @@ func TestTerminalSanitizationAcrossStatusListingCleanupAndLaunch(t *testing.T) {
 			t.Fatal(err)
 		}
 		dirtyCheckout := filepath.Join(wf.root, ".agent-worktrees", "wt-\x1b]52;c;ZGF0YQ==\x07\u009b31m1\x1b[0m")
-		if err := os.MkdirAll(filepath.Dir(dirtyCheckout), 0755); err != nil {
-			t.Fatal(err)
-		}
-		systemGit(t, wf.root, "worktree", "add", "-b", "task/example-1-1", dirtyCheckout, head.ID.String())
+		fixtureAddBranchWorktree(t, wf.repo, "task/example-1-1", dirtyCheckout, head.ID.String())
 
 		out, readOut := sizedTerminalOutput(t, 120)
 		diag, readDiag := sizedTerminalOutput(t, 120)

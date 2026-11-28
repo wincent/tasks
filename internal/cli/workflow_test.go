@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -119,7 +120,7 @@ func TestTaskRunStartsAtMainAndMergesWithoutChecks(t *testing.T) {
 	wf := taskWorkflowFixture(t)
 	repo, root := wf.repo, wf.root
 	main := commitImplementation(t, root, "base.txt", "from main\n")
-	systemGit(t, root, "switch", "-c", "other")
+	fixtureCreateAndSwitchBranch(t, repo, "other", "HEAD")
 	other := commitImplementation(t, root, "other.txt", "unrelated\n")
 	writeSafetyFile(t, filepath.Join(root, "unsaved.txt"), "preserve\n")
 	path := strings.TrimSpace(run(t, root, "create", "Ship something", "--body", "requirements"))
@@ -781,17 +782,17 @@ func TestMergeFFEmptyAndValuelessSettings(t *testing.T) {
 			run(t, root, "merge", "1")
 			assertStatus(t, root, "merged")
 			head := fixtureRevision(t, repo, mainRef)
-			parents := systemGit(t, root, "show", "-s", "--format=%P", "HEAD")
+			parents := fixtureParents(t, repo, "HEAD")
 			if tc.wantMerge {
 				if head == impl {
 					t.Fatalf("expected merge commit, got fast-forward to %s", head)
 				}
-				if want := base.String() + " " + impl.String(); parents != want {
-					t.Fatalf("parents = %q, want %q", parents, want)
+				if want := []git.ID{base, impl}; !slices.Equal(parents, want) {
+					t.Fatalf("parents = %v, want %v", parents, want)
 				}
 			} else {
 				if head != impl {
-					t.Fatalf("expected fast-forward to %s, got %s (parents %q)", impl, head, parents)
+					t.Fatalf("expected fast-forward to %s, got %s (parents %v)", impl, head, parents)
 				}
 			}
 		})

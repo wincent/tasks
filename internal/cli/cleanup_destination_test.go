@@ -15,7 +15,7 @@ func TestMergeKeepsCheckoutUsedAsRecordedDestination(t *testing.T) {
 	for _, dirty := range []bool{false, true} {
 		t.Run(map[bool]string{false: "clean", true: "dirty"}[dirty], func(t *testing.T) {
 			t.Parallel()
-			_, root := fixture(t)
+			repo, root := fixture(t)
 			const branch = "task/example-1"
 			run(t, root, "create", "Parent", "--body", "Merge into main")
 			path := strings.TrimSpace(run(t, root, "create", "Child", "--body", "Uses a legacy destination"))
@@ -32,7 +32,7 @@ func TestMergeKeepsCheckoutUsedAsRecordedDestination(t *testing.T) {
 				t.Fatal(err)
 			}
 			checkout := filepath.Join(dir, "task")
-			systemGit(t, root, "worktree", "add", "-b", branch, checkout, "main")
+			fixtureAddBranchWorktree(t, repo, branch, checkout, "main")
 			commitImplementation(t, checkout, ".gitignore", "ignored.txt\n")
 			ignored := filepath.Join(checkout, "ignored.txt")
 			writeSafetyFile(t, ignored, "preserve me\n")
@@ -70,7 +70,7 @@ func TestCleanupRejectsRetargetAfterDestinationSelection(t *testing.T) {
 			var entry checkout
 			if removal == "worktree" {
 				path := filepath.Join(t.TempDir(), "task")
-				systemGit(t, root, "worktree", "add", path, branch)
+				fixtureAddWorktree(t, repo, path, branch)
 				entry, err = findCheckout(repo, root, "EXAMPLE", 1, path, nil)
 				if err != nil {
 					t.Fatal(err)
@@ -92,7 +92,7 @@ func TestCleanupRejectsRetargetAfterDestinationSelection(t *testing.T) {
 
 			// Direct Git commits do not honor the task lock.
 			writeSafetyFile(t, ticket, strings.Replace(string(uiBytes(t, ticket)), "Topic: before\n", "Topic: after\n", 1))
-			systemGit(t, filepath.Dir(ticket), "commit", "-am", "retarget task")
+			commitFixtureFiles(t, filepath.Dir(ticket), "retarget task", filepath.Base(ticket))
 			if removal == "worktree" {
 				err = cleanMerged(repo, entry, root, "EXAMPLE", "main", target, true)
 			} else {
@@ -130,7 +130,7 @@ func TestCleanupProtectsWorkingOnlyDestination(t *testing.T) {
 
 func TestCleanupPreviewReusesDestinationsAcrossMultipleBranches(t *testing.T) {
 	t.Parallel()
-	_, root := fixture(t)
+	repo, root := fixture(t)
 	const protected = "task/example-1-protected"
 	const removableA = "task/example-2-first"
 	const removableB = "task/example-2-second"
@@ -142,23 +142,22 @@ func TestCleanupPreviewReusesDestinationsAcrossMultipleBranches(t *testing.T) {
 	run(t, root, "create", "Pending", "--body", "Has unmerged commits")
 	content := string(uiBytes(t, childPath))
 	writeSafetyFile(t, childPath, strings.Replace(content, "Status: open\n", "Status: open\nTopic: "+protected+"\n", 1))
-	metadata := filepath.Dir(childPath)
-	systemGit(t, metadata, "add", "--", filepath.Base(childPath))
-	systemGit(t, metadata, "commit", "-m", "record protected destination")
+	commitFixtureFiles(t, filepath.Dir(childPath), "record protected destination", filepath.Base(childPath))
 
-	systemGit(t, root, "branch", protected)
-	systemGit(t, root, "branch", removableA)
-	systemGit(t, root, "branch", removableB)
-	systemGit(t, root, "switch", "-c", unmerged)
+	base := fixtureRevision(t, repo, mainRef)
+	for _, branch := range []string{protected, removableA, removableB} {
+		setRef(t, repo, "refs/heads/"+branch, base, git.ID{})
+	}
+	fixtureCreateAndSwitchBranch(t, repo, unmerged, "HEAD")
 	commitImplementation(t, root, "unmerged.txt", "pending work\n")
-	systemGit(t, root, "switch", "main")
+	fixtureSwitchBranch(t, repo, "main")
 
 	worktreeDir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	wt := filepath.Join(worktreeDir, "example-2")
-	systemGit(t, root, "worktree", "add", wt, removableA)
+	fixtureAddWorktree(t, repo, wt, removableA)
 
 	out := run(t, root, "cleanup")
 	for _, want := range []string{

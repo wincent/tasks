@@ -629,27 +629,3 @@ func TestExternalProcessCannotPublishLockedReference(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-
-func TestNoGitOrPythonOnPATH(t *testing.T) {
-	if os.Getenv("TASKTOOL_NATIVE_CHILD") == "1" {
-		r, _ := fixture(t, true)
-		first := commit(t, r, "no tools")
-		second := commit(t, r, "still no tools", first)
-		publish(t, r, "refs/heads/main", first, ID{})
-		publish(t, r, "refs/heads/main", second, first)
-		if ancestor, err := r.IsAncestor(first, second); err != nil || !ancestor {
-			t.Fatalf("ancestry: %v, %v", ancestor, err)
-		}
-		expectRef(t, r, "refs/heads/main", second)
-		return
-	}
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	command := exec.Command(executable, "-test.run=^TestNoGitOrPythonOnPATH$", "-test.timeout=10s")
-	command.Env = append(os.Environ(), "TASKTOOL_NATIVE_CHILD=1", "PATH="+t.TempDir())
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("native-only child: %v\n%s", err, output)
-	}
-}

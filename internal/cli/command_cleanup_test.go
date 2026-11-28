@@ -43,7 +43,7 @@ func TestCleanupApplyHint(t *testing.T) {
 			wantOut := tc.wantOut
 			if tc.checkout {
 				path := filepath.Join(filepath.Dir(root), "checkout")
-				systemGit(t, root, "worktree", "add", path, branch)
+				fixtureAddWorktree(t, repo, path, branch)
 				wantOut = "Would remove " + path + "\n" + wantOut
 			}
 

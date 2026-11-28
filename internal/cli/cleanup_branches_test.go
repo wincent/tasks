@@ -18,9 +18,9 @@ func TestCleanupBranchesDefaultsToLocalMainWithoutTaskRecords(t *testing.T) {
 	for _, name := range []string{"task/dev-7-first", "task/dev-7-second", "task/dev-70", "task/example-7", "other"} {
 		setRef(t, repo, "refs/heads/"+name, base, git.ID{})
 	}
-	systemGit(t, root, "switch", "-c", "task/dev-7-unmerged")
+	fixtureCreateAndSwitchBranch(t, repo, "task/dev-7-unmerged", "HEAD")
 	tip := commitImplementation(t, root, "unmerged.txt", "not in local main\n")
-	systemGit(t, root, "switch", "main")
+	fixtureSwitchBranch(t, repo, "main")
 	writeFixtureLooseRef(t, repo, "refs/remotes/origin/main", tip)
 	systemGit(t, root, "symbolic-ref", "refs/heads/task/dev-7-alias", "refs/heads/main")
 	systemGit(t, root, "pack-refs", "--all")
@@ -77,13 +77,13 @@ func TestCleanupKeepsLegacyTaskDestination(t *testing.T) {
 	systemGit(t, metadata, "commit", "-m", "retain an old implementation prefix")
 	path = filepath.Join(metadata, legacy)
 
-	systemGit(t, root, "switch", "-c", child)
+	fixtureCreateAndSwitchBranch(t, repo, child, "HEAD")
 	childTip := commitImplementation(t, root, "child.txt", "child changes\n")
-	systemGit(t, root, "switch", "-c", parent, "main")
+	fixtureCreateAndSwitchBranch(t, repo, parent, "main")
 	systemGit(t, root, "merge", "--squash", child)
 	systemGit(t, root, "commit", "-m", "squash child")
 	parentTip := commitImplementation(t, root, "parent.txt", "parent changes\n")
-	systemGit(t, root, "switch", "main")
+	fixtureSwitchBranch(t, repo, "main")
 	systemGit(t, root, "merge", "--squash", parent)
 	systemGit(t, root, "commit", "-m", "squash parent")
 
@@ -92,7 +92,7 @@ func TestCleanupKeepsLegacyTaskDestination(t *testing.T) {
 		t.Fatal(err)
 	}
 	worktree := filepath.Join(directory, "parent")
-	systemGit(t, root, "worktree", "add", worktree, parent)
+	fixtureAddWorktree(t, repo, worktree, parent)
 	ignored := filepath.Join(worktree, "ignored.txt")
 	setFixtureConfig(t, repo, "core.excludesFile", filepath.Join(directory, "excludes"))
 	writeSafetyFile(t, filepath.Join(directory, "excludes"), "ignored.txt\n")
@@ -123,7 +123,7 @@ func TestCleanupKeepsLegacyTaskDestination(t *testing.T) {
 		t.Fatalf("child branch moved: %s", got)
 	}
 	// Once no checkout reserves the branch, the committed topic still does.
-	systemGit(t, worktree, "switch", "--detach")
+	fixtureDetachHead(t, openFixtureRepo(t, worktree))
 	if out := run(t, root, "cleanup", "2", "--apply"); !strings.Contains(out, "Keep branch "+parent+": branch is the recorded destination for OLD-1") {
 		t.Fatal(out)
 	}
@@ -137,16 +137,15 @@ func TestCleanupMatchesRewrittenCommitTrees(t *testing.T) {
 	const revert = "task/example-7-revert"
 	base := fixtureRevision(t, repo, mainRef)
 
-	systemGit(t, root, "switch", "-c", rewritten)
+	fixtureCreateAndSwitchBranch(t, repo, rewritten, "HEAD")
 	commitImplementation(t, root, "one.txt", "first task change\n")
 	commitImplementation(t, root, "two.txt", "second task change\n")
-	systemGit(t, root, "switch", "-c", mode)
+	fixtureCreateAndSwitchBranch(t, repo, mode, "HEAD")
 	if err := os.Chmod(filepath.Join(root, "one.txt"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	systemGit(t, root, "update-index", "--chmod=+x", "one.txt")
-	systemGit(t, root, "commit", "-m", "make one.txt executable")
-	systemGit(t, root, "switch", "main")
+	commitFixtureFiles(t, root, "make one.txt executable", "one.txt")
+	fixtureSwitchBranch(t, repo, "main")
 
 	systemGit(t, root, "merge", "--squash", rewritten)
 	systemGit(t, root, "commit", "-m", "squash the task changes")
@@ -156,10 +155,15 @@ func TestCleanupMatchesRewrittenCommitTrees(t *testing.T) {
 		t.Fatalf("squash tree %s does not match task tree %s", squashTree, taskTree)
 	}
 	main := commitImplementation(t, root, "later.txt", "destination moved on\n")
-	systemGit(t, root, "switch", "-c", revert)
-	systemGit(t, root, "restore", "--source="+base.String(), "--staged", "--worktree", "--", ".")
-	systemGit(t, root, "commit", "-m", "restore the old shared snapshot")
-	systemGit(t, root, "switch", "main")
+	who, err := repo.Signatures()
+	if err != nil {
+		t.Fatal(err)
+	}
+	revertCommit, err := repo.WriteCommit(fixtureRootTree(t, repo, base), []git.ID{main}, who.Author, who.Committer, "restore the old shared snapshot\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	setRef(t, repo, "refs/heads/"+revert, revertCommit, git.ID{})
 
 	for _, apply := range []bool{false, true} {
 		args, action := []string{"cleanup", "7"}, "Would remove"
@@ -199,7 +203,7 @@ func TestCleanupKeepsBranchesInUse(t *testing.T) {
 		setRef(t, repo, "refs/heads/"+name, base, git.ID{})
 	}
 	// A task branch checked out at the primary worktree is never removable.
-	systemGit(t, root, "switch", "task/example-7-current")
+	fixtureSwitchBranch(t, repo, "task/example-7-current")
 	directory, err := operationState(repo)
 	if err != nil {
 		t.Fatal(err)
@@ -211,7 +215,7 @@ func TestCleanupKeepsBranchesInUse(t *testing.T) {
 	defer lock.Close()
 
 	worktree := filepath.Join(t.TempDir(), "detached")
-	systemGit(t, root, "worktree", "add", "--detach", worktree, "main")
+	fixtureAddDetachedWorktree(t, repo, worktree, "main")
 	gitDir := fixturePaths(t, openFixtureRepo(t, worktree)).GitDir
 	rebase := filepath.Join(gitDir, "rebase-merge")
 	if err := os.Mkdir(rebase, 0700); err != nil {
@@ -270,7 +274,7 @@ func TestCleanupBranchRechecksRefAndCheckout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	systemGit(t, root, "worktree", "add", filepath.Join(t.TempDir(), "new"), "task/example-7")
+	fixtureAddWorktree(t, repo, filepath.Join(t.TempDir(), "new"), "task/example-7")
 	if err := cleanMergedBranch(repo, name, ref, nil, "EXAMPLE", "main", target, true, nil); err == nil || !strings.Contains(err.Error(), "still checked out") {
 		t.Fatalf("expected refusal with new checkout, got %v", err)
 	}
@@ -301,12 +305,15 @@ func TestCleanupUsesCurrentMergeResult(t *testing.T) {
 				t.Fatal(err)
 			}
 			checkout := filepath.Join(dir, "task")
-			systemGit(t, root, "worktree", "add", checkout, branch)
-			systemGit(t, checkout, "commit", "--allow-empty", "-m", "distinct task history")
+			fixtureAddWorktree(t, repo, checkout, branch)
+			commitFixtureFiles(t, checkout, "distinct task history")
 			tip := commitImplementation(t, checkout, "feature.txt", "incoming\n")
 			switch scenario {
 			case "ancestral-revert":
-				systemGit(t, root, "merge", "--ff-only", branch)
+				if err := repo.Checkout(base, tip); err != nil {
+					t.Fatal(err)
+				}
+				setRef(t, repo, mainRef, tip, base)
 				systemGit(t, root, "revert", "--no-edit", "HEAD")
 			case "ours-strategy", "custom-attribute":
 				systemGit(t, root, "cherry-pick", tip.String())

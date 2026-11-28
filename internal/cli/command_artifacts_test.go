@@ -193,8 +193,7 @@ func TestStoreArtifactsRejectsControlNamesAndSanitizesTTYListing(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeSafetyFile(t, artifactPath, "data\n")
-	systemGit(t, tasks.Path, "add", "--", "storage/EXAMPLE-1/"+dirtyName)
-	systemGit(t, tasks.Path, "commit", "-m", "commit control artifact")
+	commitFixtureFiles(t, tasks.Path, "commit control artifact", "storage/EXAMPLE-1/"+dirtyName)
 
 	gotTTY, diag, err := outputTerminalEnv(t, root, withEnv(nil, "TERM=dumb"), "store", "1")
 	if err != nil || diag != "" {

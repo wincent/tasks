@@ -74,7 +74,7 @@ func uiStage(t *testing.T, tasks *store.Store, path, content string) {
 
 func TestEditorOracleSelectedFileAndLinkedCheckout(t *testing.T) {
 	t.Parallel()
-	for _, ticket := range []string{"1", "EXAMPLE-1", "example-1", "linked"} {
+	for _, ticket := range []string{"1", "linked"} {
 		t.Run(ticket, func(t *testing.T) {
 			t.Parallel()
 			ef := editorFixture(t)

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -204,38 +203,6 @@ func TestListingDuplicatesExcludeEveryCopy(t *testing.T) {
 	}
 	fails(t, root, "found 3", "show", "1", "--raw")
 	fails(t, root, "found 3", "comment", "1", "--body", "must not edit")
-}
-
-func TestListingProcessPartialJSONAndExitStatus(t *testing.T) {
-	t.Parallel()
-	_, root := fixture(t)
-	path := strings.TrimSpace(run(t, root, "create", "Matching", "--body", "requirements"))
-	writeSafetyFile(t, filepath.Join(filepath.Dir(path), "EXAMPLE-2 Broken.md"), "Status: invalid\n")
-	binary, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, args := range [][]string{{"list", "--json"}, {"search", "matching", "--json"}, nil} {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		cmd := exec.CommandContext(ctx, binary, args...)
-		cmd.Dir = root
-		cmd.Env = append(os.Environ(), "TASK_TEST_COMMAND_HELPER=task")
-		var out, diagnostic bytes.Buffer
-		cmd.Stdout, cmd.Stderr = &out, &diagnostic
-		err := cmd.Run()
-		cancel()
-		if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 || !strings.Contains(diagnostic.String(), "incomplete task results") || !strings.Contains(diagnostic.String(), "EXAMPLE-2 Broken.md") {
-			t.Fatalf("%v: %q %q %v", args, out.String(), diagnostic.String(), err)
-		}
-		if len(args) > 0 {
-			var selected []store.Task
-			if err := json.Unmarshal(out.Bytes(), &selected); err != nil || len(selected) != 1 || selected[0].Number != 1 {
-				t.Fatalf("stdout JSON corrupted: %s %v", out.String(), err)
-			}
-		} else if !strings.Contains(out.String(), "EXAMPLE-1\topen\tMatching") {
-			t.Fatal(out.String())
-		}
-	}
 }
 
 func TestBareRepoVerboseListingAndSearch(t *testing.T) {

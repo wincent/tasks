@@ -104,8 +104,7 @@ func TestInitBootstrapWithoutConfigThenCommitConfig(t *testing.T) {
 	}
 
 	// Commit tasks/.tasks.yml on refs/heads/tasks; commands now succeed.
-	systemGit(t, tasksDir, "add", ".tasks.yml")
-	systemGit(t, tasksDir, "commit", "-m", "chore: configure tasks")
+	commitFixtureFiles(t, tasksDir, "chore: configure tasks", ".tasks.yml")
 	created := strings.TrimSpace(run(t, root, "create", "First task", "--body", "Configured on tasks branch"))
 	if filepath.Base(created) != "DEMO-1 First task.md" {
 		t.Fatalf("created = %q", created)

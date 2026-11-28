@@ -48,7 +48,7 @@ func TestGoCreatesAndRunsNewTask(t *testing.T) {
 	if got := run(t, root, "show", "2", "--raw"); !strings.Contains(got, "\nStatus: merged\n") {
 		t.Fatalf("new task not marked merged: %q", got)
 	}
-	if got := systemGit(t, root, "show", "main:quick.txt"); got != "done" {
+	if got := fixtureBlobText(t, wf.repo, "main", "quick.txt"); got != "done\n" {
 		t.Fatalf("implementation not merged: %q", got)
 	}
 }

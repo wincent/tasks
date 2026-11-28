@@ -1,19 +1,22 @@
 package cli
 
 import (
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
 )
 
-// Use systemGit for fixtures that exercise Git CLI interoperability and for
-// assertions that need an independent view of the repository.
+// Use systemGit strictly for fixtures that exercise Git CLI interoperability
+// (e.g. merge --squash, revert, cherry-pick, pack-refs, symbolic-ref,
+// config --worktree, mv, or conflict resolution).
 func systemGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"}, args...)...)
@@ -116,9 +119,197 @@ func setFixtureConfig(t *testing.T, repo *git.Repository, key, value string) {
 	}
 }
 
+var fixtureWorktreeCounter atomic.Uint64
+
+func nextFixtureWorktreeName() string {
+	return fmt.Sprintf("fixture-wt-%d", fixtureWorktreeCounter.Add(1))
+}
+
+func fixtureAddWorktree(t *testing.T, repo *git.Repository, path, branch string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.AddWorktree(nextFixtureWorktreeName(), path, "refs/heads/"+branch); err != nil {
+		t.Fatalf("add fixture worktree %s (%s): %v", path, branch, err)
+	}
+}
+
+func fixtureAddBranchWorktree(t *testing.T, repo *git.Repository, branch, path, baseRevision string) {
+	t.Helper()
+	base := fixtureRevision(t, repo, baseRevision)
+	setRef(t, repo, "refs/heads/"+branch, base, git.ID{})
+	fixtureAddWorktree(t, repo, path, branch)
+}
+
+func fixtureAddDetachedWorktree(t *testing.T, repo *git.Repository, path, baseRevision string) {
+	t.Helper()
+	base := fixtureRevision(t, repo, baseRevision)
+	if err := repo.AddDetachedWorktree(nextFixtureWorktreeName(), path, base, func() error {
+		return os.MkdirAll(filepath.Dir(path), 0755)
+	}); err != nil {
+		t.Fatalf("add detached fixture worktree %s: %v", path, err)
+	}
+}
+
+func fixtureRemoveWorktree(t *testing.T, repo *git.Repository, dir string) {
+	t.Helper()
+	want, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trees, err := repo.Worktrees()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tree := range trees {
+		actual, err := filepath.EvalSymlinks(tree.Path)
+		if err != nil {
+			continue
+		}
+		if actual == want {
+			wtRepo, err := git.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			expected := fixturePaths(t, wtRepo)
+			head := fixtureHead(t, wtRepo)
+			wtRepo.Close()
+			if err := repo.RemoveWorktree(tree.Name, expected, head, false); err != nil {
+				t.Fatalf("remove fixture worktree %s: %v", dir, err)
+			}
+			return
+		}
+	}
+	t.Fatalf("fixture worktree not registered: %s", dir)
+}
+
+func fixtureSwitchBranch(t *testing.T, repo *git.Repository, branch string) {
+	t.Helper()
+	current := fixtureHead(t, repo)
+	refName := "refs/heads/" + branch
+	target := fixtureRevision(t, repo, refName)
+	if err := repo.Checkout(current.ID, target); err != nil {
+		t.Fatalf("switch fixture branch %s: %v", branch, err)
+	}
+	writeSafetyFile(t, filepath.Join(fixturePaths(t, repo).GitDir, "HEAD"), "ref: "+refName+"\n")
+}
+
+func fixtureCreateAndSwitchBranch(t *testing.T, repo *git.Repository, branch, baseRevision string) {
+	t.Helper()
+	target := fixtureRevision(t, repo, baseRevision)
+	setRef(t, repo, "refs/heads/"+branch, target, git.ID{})
+	fixtureSwitchBranch(t, repo, branch)
+}
+
+func fixtureDetachHead(t *testing.T, repo *git.Repository) {
+	t.Helper()
+	current := fixtureHead(t, repo)
+	writeSafetyFile(t, filepath.Join(fixturePaths(t, repo).GitDir, "HEAD"), current.ID.String()+"\n")
+}
+
+func fixtureParents(t *testing.T, repo *git.Repository, revision string) []git.ID {
+	t.Helper()
+	info, err := repo.CommitInfo(fixtureRevision(t, repo, revision))
+	if err != nil {
+		t.Fatalf("read parents of %q: %v", revision, err)
+	}
+	return info.Parents
+}
+
+func fixtureEntry(t *testing.T, repo *git.Repository, revision, path string) (git.TreeEntry, bool) {
+	t.Helper()
+	entry, err := repo.Entry(fixtureRevision(t, repo, revision), path)
+	if err != nil {
+		if git.HasCode(err, git.NotFound) {
+			return git.TreeEntry{}, false
+		}
+		t.Fatalf("read entry %s:%s: %v", revision, path, err)
+	}
+	return entry, true
+}
+
+func fixtureBlobText(t *testing.T, repo *git.Repository, revision, path string) string {
+	t.Helper()
+	entry, ok := fixtureEntry(t, repo, revision, path)
+	if !ok {
+		t.Fatalf("missing entry %s:%s", revision, path)
+	}
+	data, err := repo.Blob(entry.ID)
+	if err != nil {
+		t.Fatalf("read blob %s:%s: %v", revision, path, err)
+	}
+	return string(data)
+}
+
+func fixtureIndexEntry(t *testing.T, repo *git.Repository, path string) (git.IndexEntry, bool) {
+	t.Helper()
+	entries, err := repo.IndexEntries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Path == path {
+			return entry, true
+		}
+	}
+	return git.IndexEntry{}, false
+}
+
+func assertFixtureClean(t *testing.T, dir string) {
+	t.Helper()
+	repo := openFixtureRepo(t, dir)
+	changes, err := repo.Status(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(changes) != 0 {
+		t.Fatalf("expected clean checkout %s, got changes: %+v", dir, changes)
+	}
+}
+
+func fixtureEditIndex(t *testing.T, repo *git.Repository, edits ...git.TreeEdit) {
+	t.Helper()
+	paths := fixturePaths(t, repo)
+	index := filepath.Join(paths.GitDir, "index")
+	pending := filepath.Join(paths.GitDir, "fixture-index")
+	defer os.Remove(pending)
+	if err := os.WriteFile(pending, uiBytes(t, index), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.EditIndexFile(pending, git.ID{}, edits); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(pending, index); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func fixtureUnstageFile(t *testing.T, repo *git.Repository, name string) {
+	t.Helper()
+	fixtureEditIndex(t, repo, git.TreeEdit{Path: name})
+}
+
+func fixtureRestoreFile(t *testing.T, repo *git.Repository, name string) {
+	t.Helper()
+	entry, ok := fixtureEntry(t, repo, "HEAD", name)
+	if !ok {
+		t.Fatalf("missing HEAD entry %s", name)
+	}
+	data, err := repo.Blob(entry.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSafetyFile(t, filepath.Join(fixturePaths(t, repo).WorkDir, name), string(data))
+	fixtureEditIndex(t, repo, git.TreeEdit{Path: name, ID: entry.ID, Mode: entry.Mode})
+}
+
 // Stage regular fixture files without checking out or disturbing other entries.
 func stageFixtureFiles(t *testing.T, repo *git.Repository, names ...string) {
 	t.Helper()
+	if len(names) == 0 {
+		return
+	}
 	paths := fixturePaths(t, repo)
 	var edits []git.TreeEdit
 	for _, name := range names {
@@ -140,18 +331,7 @@ func stageFixtureFiles(t *testing.T, repo *git.Repository, names ...string) {
 		}
 		edits = append(edits, git.TreeEdit{Path: name, ID: blob, Mode: mode})
 	}
-	index := filepath.Join(paths.GitDir, "index")
-	pending := filepath.Join(paths.GitDir, "fixture-index")
-	defer os.Remove(pending)
-	if err := os.WriteFile(pending, uiBytes(t, index), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := repo.EditIndexFile(pending, git.ID{}, edits); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(pending, index); err != nil {
-		t.Fatal(err)
-	}
+	fixtureEditIndex(t, repo, edits...)
 }
 
 // Make an ordinary one-parent commit. Tests completing a real Git merge or

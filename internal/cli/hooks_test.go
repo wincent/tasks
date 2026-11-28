@@ -69,7 +69,7 @@ func TestHookDisabledOnEmptyHooksPath(t *testing.T) {
 		commitFixtureFiles(t, root, "commit root hook-named files", mergeHooks...)
 
 		worktree := filepath.Join(t.TempDir(), "task")
-		systemGit(t, root, "worktree", "add", "-b", "task/example-1", worktree, "main")
+		fixtureAddBranchWorktree(t, repo, "task/example-1", worktree, "main")
 		commitImplementation(t, worktree, "feature.txt", "task change\n")
 
 		setFixtureConfig(t, repo, "core.hooksPath", "")

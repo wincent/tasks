@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -40,18 +41,18 @@ func TestArchiveRoundTrip(t *testing.T) {
 			run(t, root, "store", id, "report.txt")
 			before := fixtureRevision(t, repo, store.Branch)
 			if tt.prospective {
-				systemGit(t, root, "worktree", "remove", metadata)
+				fixtureRemoveWorktree(t, repo, metadata)
 			}
 
 			run(t, root, "archive", strings.ToLower(id))
 			archivedHead := fixtureRevision(t, repo, store.Branch)
-			assertTicketMove(t, root, before, name, archived)
+			assertTicketMove(t, repo, before, name, archived)
 			if got := string(uiBytes(t, filepath.Join(metadata, archived))); got != original {
 				t.Fatalf("changed ticket bytes: %q", got)
 			}
 			fails(t, root, "already archived", "archive", id)
 			if tt.prospective {
-				systemGit(t, root, "worktree", "remove", metadata)
+				fixtureRemoveWorktree(t, repo, metadata)
 			}
 
 			for _, args := range [][]string{{"list"}, {"list", "all"}, nil, {"search", "literal"}, {"show"}} {
@@ -96,7 +97,7 @@ func TestArchiveRoundTrip(t *testing.T) {
 			}
 
 			run(t, root, "unarchive", fmt.Sprint(tt.number))
-			assertTicketMove(t, root, archivedHead, archived, name)
+			assertTicketMove(t, repo, archivedHead, archived, name)
 			fails(t, root, "is not archived", "unarchive", id)
 			if got := run(t, root, "show", id); got != original {
 				t.Fatalf("changed ticket: %q", got)
@@ -104,9 +105,7 @@ func TestArchiveRoundTrip(t *testing.T) {
 			if got := string(uiBytes(t, filepath.Join(metadata, artifact))); got != "artifact bytes\n" {
 				t.Fatalf("changed artifact: %q", got)
 			}
-			if got := systemGit(t, metadata, "status", "--porcelain"); got != "" {
-				t.Fatalf("round trip left changes: %s", got)
-			}
+			assertFixtureClean(t, metadata)
 		})
 	}
 }
@@ -131,9 +130,7 @@ func TestArchiveMultipleTasks(t *testing.T) {
 	if got := fixtureRevision(t, repo, store.Branch+"^"); got != before {
 		t.Fatalf("archive should write one commit on %s, got parent %s", before, got)
 	}
-	if got := systemGit(t, metadata, "status", "--porcelain"); got != "" {
-		t.Fatalf("archive left changes: %s", got)
-	}
+	assertFixtureClean(t, metadata)
 	for i, path := range archived {
 		if got, want := string(uiBytes(t, path)), originals[i]; got != want {
 			t.Fatalf("archive changed ticket contents: %q, want %q", got, want)
@@ -147,12 +144,10 @@ func TestArchiveMultipleTasks(t *testing.T) {
 	if got := fixtureRevision(t, repo, store.Branch+"^"); got != archivedHead {
 		t.Fatalf("unarchive should write one commit on %s, got parent %s", archivedHead, got)
 	}
-	if got := systemGit(t, root, "diff", "--name-status", before.String(), store.Branch, "--"); got != "" {
-		t.Fatalf("round trip changed the tasks tree: %s", got)
+	if fixtureRootTree(t, repo, before) != fixtureRootTree(t, repo, fixtureRevision(t, repo, store.Branch)) {
+		t.Fatalf("round trip changed the tasks tree")
 	}
-	if got := systemGit(t, metadata, "status", "--porcelain"); got != "" {
-		t.Fatalf("round trip left changes: %s", got)
-	}
+	assertFixtureClean(t, metadata)
 }
 
 func TestArchiveBatchRejectsInvalidSelections(t *testing.T) {
@@ -166,9 +161,7 @@ func TestArchiveBatchRejectsInvalidSelections(t *testing.T) {
 		if got := fixtureRevision(t, repo, store.Branch); got != before {
 			t.Fatalf("rejected batch changed tasks ref: %s, want %s", got, before)
 		}
-		if got := systemGit(t, metadata, "status", "--porcelain"); got != "" {
-			t.Fatalf("rejected batch left changes: %s", got)
-		}
+		assertFixtureClean(t, metadata)
 	}
 	before := fixtureRevision(t, repo, store.Branch)
 	fails(t, root, "unexpected task prefix WRONG", "archive", "1", "WRONG-2")
@@ -202,17 +195,28 @@ func TestArchiveBatchRejectsInvalidSelections(t *testing.T) {
 	assertUnchanged(before)
 }
 
-func assertTicketMove(t *testing.T, root string, previous git.ID, from, to string) {
+func assertTicketMove(t *testing.T, repo *git.Repository, previous git.ID, from, to string) {
 	t.Helper()
-	if got := systemGit(t, root, "show", "-s", "--format=%P", store.Branch); got != previous.String() {
-		t.Fatalf("expected one metadata commit on %s, got parents %s", previous, got)
+	after := fixtureRevision(t, repo, store.Branch)
+	if got := fixtureParents(t, repo, store.Branch); !slices.Equal(got, []git.ID{previous}) {
+		t.Fatalf("expected one metadata commit on %s, got parents %v", previous, got)
 	}
-	want := "R100\t" + from + "\t" + to
-	if got := systemGit(t, root, "diff", "--name-status", "-M100%", previous.String(), store.Branch); got != want {
-		t.Fatalf("commit changed more than the ticket path: %q, want %q", got, want)
+	fromEntry, ok := fixtureEntry(t, repo, previous.String(), from)
+	if !ok {
+		t.Fatalf("missing source ticket %s in %s", from, previous)
 	}
-	if got := systemGit(t, root, "ls-tree", "tasks", "--", to); !strings.HasPrefix(got, "100755 blob ") {
-		t.Fatalf("ticket mode changed: %q", got)
+	if fromEntry.Mode != 0100755 {
+		t.Fatalf("source ticket mode = %o, want 100755", fromEntry.Mode)
+	}
+	wantTree, err := repo.EditTree(previous, []git.TreeEdit{
+		{Path: from},
+		{Path: to, ID: fromEntry.ID, Mode: fromEntry.Mode},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotTree := fixtureRootTree(t, repo, after); gotTree != wantTree {
+		t.Fatalf("commit changed more than the ticket move %s -> %s: got tree %s, want %s", from, to, gotTree, wantTree)
 	}
 }
 
@@ -246,7 +250,7 @@ func TestArchiveRejectsInvalidMovesAndPreservesLocalChanges(t *testing.T) {
 	fails(t, root, "manual changes", "archive", "1")
 	stageFixtureFiles(t, tasksRepo, filepath.Base(path))
 	fails(t, root, "manual changes", "archive", "1")
-	systemGit(t, metadata, "restore", "--source=HEAD", "--staged", "--worktree", "--", filepath.Base(path))
+	fixtureRestoreFile(t, tasksRepo, filepath.Base(path))
 	bucket := filepath.Join(metadata, "archive", "0")
 	if err := os.MkdirAll(bucket, 0755); err != nil {
 		t.Fatal(err)
@@ -270,7 +274,7 @@ func TestArchiveRejectsInvalidMovesAndPreservesLocalChanges(t *testing.T) {
 	stageFixtureFiles(t, tasksRepo, filepath.Join("archive", "0", filepath.Base(duplicate)))
 	remove(duplicate)
 	fails(t, root, "duplicate path in the task index", "archive", "1")
-	systemGit(t, metadata, "reset", "--", filepath.Join("archive", "0", filepath.Base(duplicate)))
+	fixtureUnstageFile(t, tasksRepo, filepath.Join("archive", "0", filepath.Base(duplicate)))
 	remove(bucket)
 	outside := t.TempDir()
 	if err := os.Symlink(outside, bucket); err != nil {
@@ -286,10 +290,15 @@ func TestArchiveRejectsInvalidMovesAndPreservesLocalChanges(t *testing.T) {
 	writeSafetyFile(t, unrelated, "staged")
 	stageFixtureFiles(t, tasksRepo, "unrelated")
 	writeSafetyFile(t, unrelated, "unstaged")
-	staged := systemGit(t, metadata, "ls-files", "--stage", "--", "unrelated")
+	staged, ok := fixtureIndexEntry(t, tasksRepo, "unrelated")
+	if !ok {
+		t.Fatal("missing staged unrelated index entry")
+	}
 	assertUnrelated := func() {
 		t.Helper()
-		if systemGit(t, metadata, "ls-files", "--stage", "--", "unrelated") != staged || string(uiBytes(t, unrelated)) != "unstaged" || systemGit(t, metadata, "ls-tree", "HEAD", "--", "unrelated") != "" {
+		gotIndex, ok := fixtureIndexEntry(t, tasksRepo, "unrelated")
+		_, inHead := fixtureEntry(t, tasksRepo, "HEAD", "unrelated")
+		if !ok || gotIndex != staged || string(uiBytes(t, unrelated)) != "unstaged" || inHead {
 			t.Fatal("move disturbed unrelated staged or unstaged changes")
 		}
 	}
@@ -351,7 +360,7 @@ func TestCleanupArchivedTaskUsesRecordedTopic(t *testing.T) {
 	repo, root := fixture(t)
 	run(t, root, "create", "Topic task", "--topic", "delivery", "--body", "Only on the topic")
 	worktree := filepath.Join(filepath.Dir(root), "topic-task")
-	systemGit(t, root, "worktree", "add", "-b", "task/example-1", worktree, "main")
+	fixtureAddBranchWorktree(t, repo, "task/example-1", worktree, "main")
 	tip := commitImplementation(t, worktree, "only-on-topic.txt", "not in main\n")
 	setRef(t, repo, "refs/heads/delivery", tip, git.ID{})
 	directory, err := operationState(repo)
@@ -369,7 +378,7 @@ func TestCleanupArchivedTaskUsesRecordedTopic(t *testing.T) {
 		t.Fatal("archive disturbed implementation worktree, branch, or saved session")
 	}
 	metadata := filepath.Join(root, "tasks")
-	systemGit(t, root, "worktree", "remove", metadata)
+	fixtureRemoveWorktree(t, repo, metadata)
 	if got := run(t, root, "cleanup", "EXAMPLE-1"); !strings.Contains(got, "Would remove branch task/example-1") {
 		t.Fatal(got)
 	}

@@ -17,18 +17,7 @@ import (
 
 func TestMain(m *testing.M) {
 	state.DisableSyncForTesting()
-	if os.Getenv("TASK_TEST_COMMAND_HELPER") != "task" {
-		os.Exit(testutil.RunWithIsolatedHome(m.Run))
-	}
-	cwd, err := os.Getwd()
-	if err == nil {
-		err = Run(context.Background(), cwd, os.Args[1:], IO{In: os.Stdin, Out: os.Stdout, Err: os.Stderr})
-	}
-	if err != nil {
-		WriteError(os.Stderr, err)
-		os.Exit(ExitCode(err))
-	}
-	os.Exit(0)
+	os.Exit(testutil.RunWithIsolatedHome(m.Run))
 }
 
 const mainRef = "refs/heads/main"

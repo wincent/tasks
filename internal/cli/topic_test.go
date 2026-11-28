@@ -36,7 +36,7 @@ func TestTopicCreationIsDeferredUntilRun(t *testing.T) {
 		t.Fatal("filing created an implementation branch or checkout")
 	}
 	main := commitImplementation(t, root, "new-base.txt", "new local main\n")
-	systemGit(t, root, "switch", "-c", "other", "main^")
+	fixtureCreateAndSwitchBranch(t, repo, "other", "main^")
 	other := commitImplementation(t, root, "other.txt", "caller branch\n")
 	var implementation git.ID
 	out, err := wf.invokePi(context.Background(), root, func(_ context.Context, child process.Command) process.Result {
@@ -62,7 +62,7 @@ func TestGoUsesExistingTopicAndUpdatesItsCheckout(t *testing.T) {
 	repo, root := wf.repo, wf.root
 	main := fixtureRevision(t, repo, mainRef)
 	topicDir := filepath.Join(t.TempDir(), "topic")
-	systemGit(t, root, "worktree", "add", "-b", "delivery", topicDir, "main")
+	fixtureAddBranchWorktree(t, repo, "delivery", topicDir, "main")
 	topic := commitImplementation(t, topicDir, ".tasks.yml", "prefix: DIFFERENT\n")
 	var topicAdvance, implementation git.ID
 	out, err := wf.invokePi(context.Background(), root, func(_ context.Context, child process.Command) process.Result {
@@ -80,15 +80,16 @@ func TestGoUsesExistingTopicAndUpdatesItsCheckout(t *testing.T) {
 	if err != nil || !strings.Contains(out, "merged into local delivery.\n") {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	if got := systemGit(t, topicDir, "show", "-s", "--format=%P", "HEAD"); got != topicAdvance.String()+" "+implementation.String() {
-		t.Fatalf("wrong topic merge parents: %s", got)
+	if got := fixtureParents(t, openFixtureRepo(t, topicDir), "HEAD"); !slices.Equal(got, []git.ID{topicAdvance, implementation}) {
+		t.Fatalf("wrong topic merge parents: %v", got)
 	}
 	if got := string(uiBytes(t, filepath.Join(topicDir, "delivery.txt"))); got != "done\n" {
 		t.Fatal(got)
 	}
-	if fixtureRevision(t, repo, mainRef) != main || systemGit(t, root, "status", "--porcelain") != "" {
-		t.Fatal("topic merge changed the main checkout")
+	if fixtureRevision(t, repo, mainRef) != main {
+		t.Fatal("topic merge changed main ref")
 	}
+	assertFixtureClean(t, root)
 }
 
 func TestRerunMergedTopicTaskStartsAtCurrentTopicTip(t *testing.T) {
@@ -96,7 +97,7 @@ func TestRerunMergedTopicTaskStartsAtCurrentTopicTip(t *testing.T) {
 	wf := taskWorkflowFixture(t)
 	repo, root := wf.repo, wf.root
 	main := fixtureRevision(t, repo, mainRef)
-	systemGit(t, root, "switch", "-c", "delivery")
+	fixtureCreateAndSwitchBranch(t, repo, "delivery", "HEAD")
 	setFixtureConfig(t, repo, "merge.ff", "only")
 	run(t, root, "create", "Deliver", "--topic", "delivery", "--body", "Topic only.")
 
@@ -140,7 +141,7 @@ func TestTopicReviewResumeAndExplicitMerge(t *testing.T) {
 	repo, root := wf.repo, wf.root
 	main := fixtureRevision(t, repo, mainRef)
 	topicDir := filepath.Join(t.TempDir(), "topic")
-	systemGit(t, root, "worktree", "add", "-b", "review", topicDir, "main")
+	fixtureAddBranchWorktree(t, repo, "review", topicDir, "main")
 	topicRepo := openFixtureRepo(t, topicDir)
 	topic := commitImplementation(t, topicDir, "review.txt", "topic base\n")
 	run(t, root, "create", "Review me", "--topic", "review", "--body", "Review before merging.")
@@ -157,7 +158,7 @@ func TestTopicReviewResumeAndExplicitMerge(t *testing.T) {
 	}
 	for _, retained := range []bool{false, true} {
 		if retained {
-			systemGit(t, root, "worktree", "remove", worktree)
+			fixtureRemoveWorktree(t, repo, worktree)
 		}
 		out, err := wf.invokePi(context.Background(), root, func(_ context.Context, child process.Command) process.Result {
 			current := piWorktree(t, child)
@@ -209,7 +210,7 @@ func TestUncheckedOutTopicEnforcesSignaturePolicy(t *testing.T) {
 			base := fixtureRevision(t, repo, mainRef)
 			setRef(t, repo, "refs/heads/"+topic, base, git.ID{})
 			source := filepath.Join(t.TempDir(), "task")
-			systemGit(t, root, "worktree", "add", "-b", "task/example-1", source, topic)
+			fixtureAddBranchWorktree(t, repo, "task/example-1", source, topic)
 			implementation := commitImplementation(t, source, "delivery.txt", "done\n")
 
 			common := filepath.Join(root, ".git")
@@ -253,7 +254,7 @@ func TestTopicCleanupUsesEachRecordedDestination(t *testing.T) {
 	}
 	setRef(t, repo, "refs/heads/delivery", main, git.ID{})
 	worktree := filepath.Join(filepath.Dir(root), "task")
-	systemGit(t, root, "worktree", "add", "-b", "task/example-1", worktree, "delivery")
+	fixtureAddBranchWorktree(t, repo, "task/example-1", worktree, "delivery")
 	implementation := commitImplementation(t, worktree, "topic-only.txt", "not in main\n")
 	setRef(t, repo, "refs/heads/task/example-2", implementation, git.ID{})
 	tree := fixtureRootTree(t, repo, implementation)
@@ -294,10 +295,10 @@ func TestMissingTopicKeepsExistingWork(t *testing.T) {
 	run(t, root, "create", "Restore topic", "--topic", "missing", "--body", "Do not fall back to main.")
 	worktree := filepath.Join(t.TempDir(), "task")
 	// The task tip is in main. Falling back would allow both merge and cleanup.
-	systemGit(t, root, "worktree", "add", "-b", "task/example-1", worktree, "main")
+	fixtureAddBranchWorktree(t, repo, "task/example-1", worktree, "main")
 	for _, retained := range []bool{false, true} {
 		if retained {
-			systemGit(t, root, "worktree", "remove", worktree)
+			fixtureRemoveWorktree(t, repo, worktree)
 		}
 		out, err := wf.invokePi(context.Background(), root, func(context.Context, process.Command) process.Result {
 			t.Fatal("Pi launched with a missing topic")
@@ -389,11 +390,11 @@ func TestMergeRechecksTopicAfterPreMergeHook(t *testing.T) {
 	repo, root := fixture(t)
 	ticket := strings.TrimSpace(run(t, root, "create", "Merge me", "--topic", "before", "--body", "Original"))
 	setRef(t, repo, "refs/heads/after", fixtureRevision(t, repo, mainRef), git.ID{})
-	systemGit(t, root, "switch", "-c", "before")
+	fixtureCreateAndSwitchBranch(t, repo, "before", "HEAD")
 	before := commitImplementation(t, root, "destination.txt", "destination change\n")
-	systemGit(t, root, "switch", "main")
+	fixtureSwitchBranch(t, repo, "main")
 	worktree := filepath.Join(t.TempDir(), "task")
-	systemGit(t, root, "worktree", "add", "-b", "task/example-1", worktree, "main")
+	fixtureAddBranchWorktree(t, repo, "task/example-1", worktree, "main")
 	commitImplementation(t, worktree, "feature.txt", "task change\n")
 
 	hooks := t.TempDir()
@@ -411,9 +412,7 @@ func TestMergeRechecksTopicAfterPreMergeHook(t *testing.T) {
 			called = true
 			// Simulate a direct Git edit, outside the tasks lock protocol.
 			writeSafetyFile(t, ticket, strings.Replace(string(uiBytes(t, ticket)), "Topic: before", "Topic: after", 1))
-			metadata := filepath.Dir(ticket)
-			systemGit(t, metadata, "add", "--", filepath.Base(ticket))
-			systemGit(t, metadata, "commit", "-m", "retarget task")
+			commitFixtureFiles(t, filepath.Dir(ticket), "retarget task", filepath.Base(ticket))
 			return process.Result{}
 		}),
 	})
@@ -461,7 +460,7 @@ func TestMergePublicationRejectsRawCommitAfterConfirmation(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeSafetyFile(t, ticket, strings.Replace(string(uiBytes(t, ticket)), "Topic: before", "Topic: after", 1))
-	systemGit(t, filepath.Dir(ticket), "commit", "-am", "retarget after confirmation")
+	commitFixtureFiles(t, filepath.Dir(ticket), "retarget after confirmation", filepath.Base(ticket))
 	tx, err := prepareMergePublication(repo, "before", source.Head.ID, base, metadata, source.Head, actor)
 	if tx != nil {
 		tx.Close()
@@ -510,7 +509,7 @@ func TestRecordingMergeResultRejectsRawCommitAfterRead(t *testing.T) {
 	retargeted := strings.Replace(task.Content, "Topic: before", "Topic: after", 1)
 	writeSafetyFile(t, ticket, retargeted)
 	metadata := filepath.Dir(ticket)
-	systemGit(t, metadata, "commit", "-am", "retarget after reading task")
+	commitFixtureFiles(t, metadata, "retarget after reading task", filepath.Base(ticket))
 	tasksRepo := openFixtureRepo(t, metadata)
 	after := fixtureRevision(t, tasksRepo, "HEAD")
 	if _, err := writeTask(session, tasks, head.ID, filepath.Base(ticket), result, "record merged for "+task.ID()); err == nil || !strings.Contains(err.Error(), "tasks ref differs from caller expectation") {

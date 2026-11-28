@@ -169,8 +169,8 @@ func TestCRLFTaskFilesCLIWorkflows(t *testing.T) {
 		if !strings.Contains(mergedContent, "Status: merged\r\n") {
 			t.Fatalf("merge did not preserve CRLF merged status: %q", mergedContent)
 		}
-		if got := systemGit(t, root, "show", "delivery:crlf.txt"); got != "done" {
-			t.Fatalf("delivery branch content = %q; want %q", got, "done")
+		if got := fixtureBlobText(t, wf.repo, "delivery", "crlf.txt"); got != "done\n" {
+			t.Fatalf("delivery branch content = %q; want %q", got, "done\n")
 		}
 		if got := run(t, root, "check"); !strings.Contains(got, "Checked 2 task(s): OK") {
 			t.Fatalf("final check = %q", got)

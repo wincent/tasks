@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -58,7 +59,7 @@ func TestQueryPreservesCommandFilters(t *testing.T) {
 }
 
 func TestQueryUpdatedUsesCommittedRecordHistory(t *testing.T) {
-	_, root := fixture(t)
+	repo, root := fixture(t)
 	metadata := filepath.Join(root, "tasks")
 	run(t, root, "init")
 	first, second := "EXAMPLE-1 Export draft.md", "EXAMPLE-1 Export report.md"
@@ -89,11 +90,11 @@ func TestQueryUpdatedUsesCommittedRecordHistory(t *testing.T) {
 	wantDay("2024-03-02")
 	writeSafetyFile(t, filepath.Join(metadata, second), "Status: open\n\nLocal edit\n")
 	wantDay("2024-03-02")
-	systemGit(t, metadata, "restore", second)
+	writeSafetyFile(t, filepath.Join(metadata, second), "Status: open\n\nCommitted edit\n")
 	t.Setenv("GIT_COMMITTER_DATE", "2024-04-01T00:00:00Z")
 	run(t, root, "archive", "1")
 	wantDay("2024-03-02")
-	systemGit(t, root, "worktree", "remove", metadata)
+	fixtureRemoveWorktree(t, repo, metadata)
 	wantDay("2024-03-02")
 	run(t, root, "unarchive", "1")
 	wantDay("2024-03-02")
@@ -218,7 +219,7 @@ func TestQueryArchivePreviewAndApply(t *testing.T) {
 			checkPreview := true
 			switch mode {
 			case "noninteractive":
-				systemGit(t, root, "worktree", "remove", metadata)
+				fixtureRemoveWorktree(t, repo, metadata)
 				out, _, err = invoke(root, "yes\n", "archive", "--query", "status:merged")
 				if _, err := os.Stat(metadata); !os.IsNotExist(err) {
 					t.Fatalf("preview bootstrapped checkout: %v", err)
@@ -244,7 +245,7 @@ func TestQueryArchivePreviewAndApply(t *testing.T) {
 				err = nil
 			default:
 				if mode == "new match" {
-					systemGit(t, root, "worktree", "remove", metadata)
+					fixtureRemoveWorktree(t, repo, metadata)
 				}
 				out, err = archiveAtPromptEnv(t, root, noColorEnv, func(cancel context.CancelFunc, input io.Writer) {
 					answer := "yes\n"
@@ -311,15 +312,13 @@ func TestQueryArchivePreviewAndApply(t *testing.T) {
 				}
 			}
 			if mode == "new match" {
-				if got := systemGit(t, root, "show", "-s", "--format=%P", store.Branch); got != before.String() {
-					t.Fatalf("expected one archive commit after %s: %s", before, got)
+				if got := fixtureParents(t, repo, store.Branch); !slices.Equal(got, []git.ID{before}) {
+					t.Fatalf("expected one archive commit after %s: %v", before, got)
 				}
 				if got := run(t, root, "list", "all", "-q", "status:merged"); got != "EXAMPLE-4\tmerged\tNew match\n" {
 					t.Fatalf("changed preview set: %q", got)
 				}
-				if got := systemGit(t, metadata, "status", "--porcelain"); got != "" {
-					t.Fatalf("dirty metadata after batch: %q", got)
-				}
+				assertFixtureClean(t, metadata)
 			} else if got := readHead(); got != before {
 				t.Fatalf("archive changed metadata: %s != %s", got, before)
 			}
@@ -328,7 +327,7 @@ func TestQueryArchivePreviewAndApply(t *testing.T) {
 }
 
 func TestQueryArchiveProspectiveBatch(t *testing.T) {
-	_, root := fixture(t)
+	repo, root := fixture(t)
 	metadata := filepath.Join(root, "tasks")
 	var names []string
 	for _, title := range []string{"One", "Two"} {
@@ -338,7 +337,7 @@ func TestQueryArchiveProspectiveBatch(t *testing.T) {
 	}
 	t.Setenv("GIT_COMMITTER_DATE", "2024-03-01T00:00:00Z")
 	commitFixtureFiles(t, metadata, "mark merged", names...)
-	systemGit(t, root, "worktree", "remove", metadata)
+	fixtureRemoveWorktree(t, repo, metadata)
 	out, err := archiveAtPrompt(t, root, func(_ context.CancelFunc, input io.Writer) {
 		if _, err := io.WriteString(input, "yes\n"); err != nil {
 			t.Fatal(err)
@@ -357,7 +356,7 @@ func TestQueryUpdatedReportsShallowHistory(t *testing.T) {
 	repo, root := fixture(t)
 	metadata := filepath.Join(root, "tasks")
 	run(t, root, "create", "Target", "--body", "Details")
-	systemGit(t, root, "worktree", "remove", metadata)
+	fixtureRemoveWorktree(t, repo, metadata)
 	// In a depth-one clone the boundary still records a parent, but the
 	// parent object is missing. Create just such a boundary in the fixture.
 	head, err := repo.Reference(store.Branch)
