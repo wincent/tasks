@@ -1,6 +1,6 @@
 # TASKS-115: Teach `tasks run` to take multiple task numbers
 
-Status: open
+Status: active
 
 ## Description
 
