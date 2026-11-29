@@ -1,6 +1,6 @@
 # TASKS-110: Avoid caching destination branch tips in cleanup --apply
 
-Status: active
+Status: merged
 
 ## Description
 
