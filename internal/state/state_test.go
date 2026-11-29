@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -281,5 +282,64 @@ func TestDisableSyncForTestingValidatesDescriptorsAndDirectories(t *testing.T) {
 	}
 	if got, err := os.ReadFile(target); err != nil || string(got) != "hello" {
 		t.Fatalf("AtomicWrite content: %q %v", got, err)
+	}
+}
+
+func TestOpenAndReadRegularRejectsNonRegularFiles(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	regular := filepath.Join(dir, "regular.txt")
+	if err := os.WriteFile(regular, []byte("hello"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadRegular(regular)
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("ReadRegular(regular) = %q, %v", got, err)
+	}
+
+	empty := filepath.Join(dir, "empty.txt")
+	if err := os.WriteFile(empty, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = ReadRegular(empty)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("ReadRegular(empty) = %q, %v", got, err)
+	}
+
+	if _, err := ReadRegular(filepath.Join(dir, "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadRegular(missing) = %v, want os.ErrNotExist", err)
+	}
+
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(regular, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadRegular(link); !errors.Is(err, ErrNotRegularFile) || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadRegular(symlink) = %v, want ErrNotRegularFile", err)
+	}
+
+	dangling := filepath.Join(dir, "dangling")
+	if err := os.Symlink(filepath.Join(dir, "absent"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadRegular(dangling); !errors.Is(err, ErrNotRegularFile) || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadRegular(dangling) = %v, want ErrNotRegularFile", err)
+	}
+
+	fifo := filepath.Join(dir, "trap.fifo")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadRegular(fifo); !errors.Is(err, ErrNotRegularFile) {
+		t.Fatalf("ReadRegular(fifo) = %v, want ErrNotRegularFile", err)
+	}
+
+	subdir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadRegular(subdir); !errors.Is(err, ErrNotRegularFile) {
+		t.Fatalf("ReadRegular(dir) = %v, want ErrNotRegularFile", err)
 	}
 }

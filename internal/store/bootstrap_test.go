@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
@@ -182,4 +183,139 @@ func TestBootstrapRejectsNonOrphanBeforeCreatingCheckout(t *testing.T) {
 			t.Fatal("modified rejected history")
 		}
 	})
+}
+
+func TestIgnoreCheckoutAtRejectsSymlinkFIFOAndDirectory(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"symlink", "dangling", "fifo", "directory"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			commonDir := filepath.Join(t.TempDir(), "common")
+			infoDir := filepath.Join(commonDir, "info")
+			if err := os.MkdirAll(infoDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			exclude := filepath.Join(infoDir, "exclude")
+			outside := filepath.Join(t.TempDir(), "outside.txt")
+			switch kind {
+			case "symlink":
+				mustWrite(t, outside, []byte("precious\n"))
+				if err := os.Symlink(outside, exclude); err != nil {
+					t.Fatal(err)
+				}
+			case "dangling":
+				if err := os.Symlink(outside, exclude); err != nil {
+					t.Fatal(err)
+				}
+			case "fifo":
+				if err := syscall.Mkfifo(exclude, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "directory":
+				if err := os.Mkdir(exclude, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var session Session
+			err := session.ignoreCheckoutAt(commonDir)
+			if err == nil || !strings.Contains(err.Error(), "regular file") {
+				t.Fatalf("ignoreCheckoutAt(%s) = %v, want regular file error", kind, err)
+			}
+			switch kind {
+			case "symlink":
+				if got := string(mustRead(t, outside)); got != "precious\n" {
+					t.Fatalf("symlink target modified: %q", got)
+				}
+			case "dangling":
+				if _, err := os.Lstat(outside); !os.IsNotExist(err) {
+					t.Fatalf("dangling symlink target created: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestOpenRegularAppendRejectsSymlinkFIFOAndDirectory(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	regular := filepath.Join(dir, "exclude")
+	mustWrite(t, regular, []byte("existing\n"))
+	file, err := openRegularAppend(regular, 0644)
+	if err != nil {
+		t.Fatalf("openRegularAppend(regular) = %v", err)
+	}
+	if _, err := file.WriteString("/tasks/\n"); err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(mustRead(t, regular)); got != "existing\n/tasks/\n" {
+		t.Fatalf("regular append content = %q", got)
+	}
+
+	outside := filepath.Join(dir, "outside")
+	mustWrite(t, outside, []byte("precious\n"))
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := openRegularAppend(link, 0644); err == nil {
+		f.Close()
+		t.Fatal("openRegularAppend followed symlink")
+	}
+	if got := string(mustRead(t, outside)); got != "precious\n" {
+		t.Fatalf("symlink target modified: %q", got)
+	}
+
+	absent := filepath.Join(dir, "absent")
+	dangling := filepath.Join(dir, "dangling")
+	if err := os.Symlink(absent, dangling); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := openRegularAppend(dangling, 0644); err == nil {
+		f.Close()
+		t.Fatal("openRegularAppend followed dangling symlink")
+	}
+	if _, err := os.Lstat(absent); !os.IsNotExist(err) {
+		t.Fatalf("dangling target created: %v", err)
+	}
+
+	fifo := filepath.Join(dir, "trap.fifo")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// No reader: O_NONBLOCK must fail immediately without blocking.
+	if f, err := openRegularAppend(fifo, 0644); err == nil || !strings.Contains(err.Error(), "regular file") {
+		if f != nil {
+			f.Close()
+		}
+		t.Fatalf("openRegularAppend(fifo no reader) = %v", err)
+	}
+	// Active reader: open succeeds, fstat rejects non-regular before any write.
+	reader, err := os.OpenFile(fifo, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if f, err := openRegularAppend(fifo, 0644); err == nil || !strings.Contains(err.Error(), "regular file") {
+		if f != nil {
+			f.Close()
+		}
+		t.Fatalf("openRegularAppend(fifo with reader) = %v", err)
+	}
+
+	subdir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := openRegularAppend(subdir, 0644); err == nil || !strings.Contains(err.Error(), "regular file") {
+		if f != nil {
+			f.Close()
+		}
+		t.Fatalf("openRegularAppend(directory) = %v", err)
+	}
 }

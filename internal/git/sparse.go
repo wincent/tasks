@@ -378,6 +378,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"unsafe"
@@ -417,16 +418,12 @@ func readSparsePolicy(repo *C.git_repository) (sparsePolicy, error) {
 	// sparse-checkout is per-worktree, even when the ordinary info directory
 	// comes from the common repository. Never fall back to another worktree's file.
 	path := filepath.Join(C.GoString(C.git_repository_path(repo)), "info", "sparse-checkout")
-	info, err := os.Lstat(path)
-	if err != nil {
-		return policy, fmt.Errorf("read sparse-checkout patterns: %w", err)
-	}
-	if !info.Mode().IsRegular() {
+	data, err := readRegularFile(path)
+	if errors.Is(err, errNotRegularFile) {
 		return policy, errors.New("sparse-checkout patterns must be a regular file")
 	}
-	data, err := os.ReadFile(path)
 	if err != nil {
-		return policy, err
+		return policy, fmt.Errorf("read sparse-checkout patterns: %w", err)
 	}
 	policy.patterns, err = parseSparsePatterns(string(data), ignoreCase)
 	return policy, err
@@ -576,9 +573,20 @@ func sparseCheckClean(repo *C.git_repository, workdir string, entry *C.git_index
 		if err := validateWorktreeContent(repo, []string{path}); err != nil {
 			return err
 		}
-		raw, err := os.ReadFile(full)
+		file, openedInfo, err := openRegularFile(full)
 		if err != nil {
+			if errors.Is(err, errNotRegularFile) {
+				return fmt.Errorf("checkout would overwrite changed file type at %q", path)
+			}
 			return err
+		}
+		raw, readErr := io.ReadAll(file)
+		closeErr := file.Close()
+		if readErr != nil {
+			return readErr
+		}
+		if closeErr != nil {
+			return closeErr
 		}
 		p, _ := cstring(path)
 		defer free(p)
@@ -604,7 +612,7 @@ func sparseCheckClean(repo *C.git_repository, workdir string, entry *C.git_index
 		if err != nil {
 			return err
 		}
-		if filemode && ((info.Mode()&0111 != 0) != (entry.mode == 0100755)) {
+		if filemode && ((openedInfo.Mode()&0111 != 0) != (entry.mode == 0100755)) {
 			return fmt.Errorf("checkout would overwrite dirty mode at %q", path)
 		}
 	} else {

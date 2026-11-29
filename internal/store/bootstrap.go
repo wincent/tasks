@@ -2,9 +2,11 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/wincent/tasks/internal/state"
 )
@@ -91,7 +93,7 @@ func (s *Session) ignoreCheckoutAt(commonDir string) error {
 		suffix = "\n" + suffix
 	}
 	// Append preserves preexisting exclusion rules and file permissions.
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	file, err := openRegularAppend(path, 0644)
 	if err != nil {
 		return err
 	}
@@ -100,4 +102,24 @@ func (s *Session) ignoreCheckoutAt(commonDir string) error {
 		return err
 	}
 	return state.SyncFile(file)
+}
+
+func openRegularAppend(path string, perm os.FileMode) (*os.File, error) {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, perm)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.EISDIR) {
+			return nil, fmt.Errorf("Git exclude must be a regular file: %s", path)
+		}
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		file.Close()
+		return nil, fmt.Errorf("Git exclude must be a regular file: %s", path)
+	}
+	return file, nil
 }

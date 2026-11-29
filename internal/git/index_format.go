@@ -5,31 +5,20 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"syscall"
 )
 
 // Validate extensions before libgit2 can discard an optional extension on write.
 // v4 prefix compression is parsed only to locate extension boundaries; libgit2
 // remains responsible for checksum, entry semantics and object validation.
 func validateIndexFormat(path string) error {
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	data, err := readRegularFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
+	if errors.Is(err, errNotRegularFile) {
 		return errors.New("Git index must be a regular non-symlink file")
 	}
-	data, err := io.ReadAll(file)
 	if err != nil {
 		return err
 	}

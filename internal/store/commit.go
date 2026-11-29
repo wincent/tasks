@@ -44,17 +44,13 @@ func (e *RecoveryError) Error() string {
 func (e *RecoveryError) Unwrap() error { return e.Err }
 
 func regularContents(path string) ([]byte, error) {
-	info, err := os.Lstat(path)
+	data, err := state.ReadRegular(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
+	if errors.Is(err, state.ErrNotRegularFile) {
 		return nil, fmt.Errorf("task must be a regular file: %s", path)
 	}
-	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}

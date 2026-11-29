@@ -28,21 +28,52 @@ var (
 	errFileTooLarge   = errors.New("file exceeds maximum size")
 )
 
-// readBoundedRegularFile opens path without following symlinks or blocking on
-// FIFOs/devices, verifies it is a regular file, and reads at most maxBytes.
-func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+func isNonRegularOpenError(err error) bool {
+	return errors.Is(err, syscall.ELOOP) ||
+		errors.Is(err, syscall.ENXIO) ||
+		errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.EISDIR)
+}
+
+// openRegularFile opens path without following symlinks or blocking on
+// FIFOs/devices and verifies via fstat that it refers to a regular file.
+func openRegularFile(path string) (*os.File, os.FileInfo, error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if isNonRegularOpenError(err) {
+			return nil, nil, errNotRegularFile
+		}
+		return nil, nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		file.Close()
+		return nil, nil, errNotRegularFile
+	}
+	return file, info, nil
+}
+
+func readRegularFile(path string) ([]byte, error) {
+	file, _, err := openRegularFile(path)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
-	info, err := file.Stat()
+	return io.ReadAll(file)
+}
+
+// readBoundedRegularFile opens path without following symlinks or blocking on
+// FIFOs/devices, verifies it is a regular file, and reads at most maxBytes.
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	file, info, err := openRegularFile(path)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() {
-		return nil, errNotRegularFile
-	}
+	defer file.Close()
 	if info.Size() > maxBytes {
 		return nil, errFileTooLarge
 	}

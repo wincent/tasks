@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -428,5 +429,61 @@ func TestBatchArchiveMoveChecksSharedIndexEntries(t *testing.T) {
 		if !task.Archived {
 			t.Fatalf("expected %s to be archived", task.ID())
 		}
+	}
+}
+
+func TestRegularContentsRejectsSymlinkFIFOAndDirectory(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	regular := filepath.Join(dir, "task.md")
+	mustWrite(t, regular, []byte("hello"))
+	got, err := regularContents(regular)
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("regular: %q, %v", got, err)
+	}
+
+	empty := filepath.Join(dir, "empty.md")
+	mustWrite(t, empty, nil)
+	got, err = regularContents(empty)
+	if err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("empty: %#v, %v", got, err)
+	}
+
+	got, err = regularContents(filepath.Join(dir, "missing.md"))
+	if err != nil || got != nil {
+		t.Fatalf("missing: %#v, %v", got, err)
+	}
+
+	link := filepath.Join(dir, "link.md")
+	if err := os.Symlink(regular, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := regularContents(link); err == nil || !strings.Contains(err.Error(), "task must be a regular file") {
+		t.Fatalf("symlink: got %v", err)
+	}
+
+	dangling := filepath.Join(dir, "dangling.md")
+	if err := os.Symlink(filepath.Join(dir, "absent"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := regularContents(dangling); err == nil || !strings.Contains(err.Error(), "task must be a regular file") {
+		t.Fatalf("dangling symlink: got %v", err)
+	}
+
+	fifo := filepath.Join(dir, "trap.fifo")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := regularContents(fifo); err == nil || !strings.Contains(err.Error(), "task must be a regular file") {
+		t.Fatalf("fifo: got %v", err)
+	}
+
+	subdir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := regularContents(subdir); err == nil || !strings.Contains(err.Error(), "task must be a regular file") {
+		t.Fatalf("directory: got %v", err)
 	}
 }

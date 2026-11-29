@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"crypto/sha1"
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -475,6 +477,53 @@ func TestSparseCheckoutFilemodeBooleans(t *testing.T) {
 			}
 			if got := string(readFile(t, filepath.Join(root, "keep/file"))); got != "next" {
 				t.Fatalf("keep/file = %q, want %q", got, "next")
+			}
+		})
+	}
+}
+
+func TestReadSparsePolicyRejectsSymlinkFIFOAndDirectory(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"symlink", "dangling", "fifo", "directory", "missing"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			r, _, base, index := setupSparse(t, "/*\n!/*/\n/keep/\n")
+			next := commitFiles(t, r, base, map[string]string{"keep/file": "next"})
+			sparsePath := filepath.Join(filepath.Dir(index), "info", "sparse-checkout")
+			if err := os.Remove(sparsePath); err != nil {
+				t.Fatal(err)
+			}
+			switch kind {
+			case "symlink":
+				target := filepath.Join(t.TempDir(), "patterns")
+				writeFile(t, target, []byte("/*\n"))
+				if err := os.Symlink(target, sparsePath); err != nil {
+					t.Fatal(err)
+				}
+			case "dangling":
+				if err := os.Symlink(filepath.Join(t.TempDir(), "absent"), sparsePath); err != nil {
+					t.Fatal(err)
+				}
+			case "fifo":
+				if err := syscall.Mkfifo(sparsePath, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "directory":
+				if err := os.Mkdir(sparsePath, 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "missing":
+				// Already removed.
+			}
+			err := r.Checkout(base, next)
+			if kind == "missing" {
+				if err == nil || !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "read sparse-checkout patterns") {
+					t.Fatalf("missing sparse-checkout: got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "sparse-checkout patterns must be a regular file") {
+				t.Fatalf("%s sparse-checkout: got %v", kind, err)
 			}
 		})
 	}

@@ -440,7 +440,6 @@ static int task_encoding_validate_blob(git_repository *repo, const char *path,
 import "C"
 
 import (
-	"os"
 	"unsafe"
 )
 
@@ -524,7 +523,7 @@ func validateEncodingWorktree(repo *C.git_repository, path, full string) error {
 		return err
 	}
 	defer C.task_encoding_cleanup(nil, payload)
-	data, err := os.ReadFile(full)
+	data, err := readRegularFile(full)
 	if err != nil {
 		return err
 	}
@@ -533,4 +532,10 @@ func validateEncodingWorktree(repo *C.git_repository, path, full string) error {
 		input = (*C.char)(unsafe.Pointer(&data[0]))
 	}
 	return nativeError("preflight working-tree-encoding", C.task_encoding_validate_payload((*C.task_encoding_payload)(payload), input, C.size_t(len(data)), 1))
+}
+
+func (r *Repository) validateEncodingWorktreePath(path, full string) error {
+	return r.call("validate worktree encoding", func(repo *C.git_repository) error {
+		return validateEncodingWorktree(repo, path, full)
+	})
 }

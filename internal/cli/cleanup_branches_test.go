@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
@@ -349,6 +350,94 @@ func TestCleanupUsesCurrentMergeResult(t *testing.T) {
 				}
 			} else if _, err := os.Stat(checkout); !os.IsNotExist(err) {
 				t.Fatalf("checkout not removed: %v", err)
+			}
+		})
+	}
+}
+
+func TestReadBranchReservationRejectsSymlinkFIFOAndDirectory(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	regular := filepath.Join(dir, "head-name")
+	writeSafetyFile(t, regular, "refs/heads/task/example-1\n")
+	got, err := readBranchReservation(regular)
+	if err != nil || string(got) != "refs/heads/task/example-1\n" {
+		t.Fatalf("regular: %q, %v", got, err)
+	}
+	if _, err := readBranchReservation(filepath.Join(dir, "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing: %v, want os.ErrNotExist", err)
+	}
+
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(regular, link); err != nil {
+		t.Fatal(err)
+	}
+	dangling := filepath.Join(dir, "dangling")
+	if err := os.Symlink(filepath.Join(dir, "absent"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(dir, "trap.fifo")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	subdir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"symlink", link},
+		{"dangling", dangling},
+		{"fifo", fifo},
+		{"directory", subdir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := readBranchReservation(tc.path)
+			if err == nil || errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "cannot inspect branch reservation") {
+				t.Fatalf("%s: got %v", tc.name, err)
+			}
+		})
+	}
+
+	// End-to-end: a FIFO or symlink at BISECT_START blocks branch deletion without hanging.
+	for _, kind := range []string{"symlink", "dangling", "fifo"} {
+		t.Run("cleanup-"+kind, func(t *testing.T) {
+			t.Parallel()
+			repo, root := fixture(t)
+			const branch = "task/example-7-reserved"
+			base := fixtureRevision(t, repo, mainRef)
+			setRef(t, repo, "refs/heads/"+branch, base, git.ID{})
+			worktree := filepath.Join(t.TempDir(), "detached")
+			fixtureAddDetachedWorktree(t, repo, worktree, "main")
+			gitDir := fixturePaths(t, openFixtureRepo(t, worktree)).GitDir
+			bisectPath := filepath.Join(gitDir, "BISECT_START")
+			switch kind {
+			case "symlink":
+				target := filepath.Join(t.TempDir(), "secret")
+				writeSafetyFile(t, target, "other-branch\n")
+				if err := os.Symlink(target, bisectPath); err != nil {
+					t.Fatal(err)
+				}
+			case "dangling":
+				if err := os.Symlink(filepath.Join(t.TempDir(), "absent"), bisectPath); err != nil {
+					t.Fatal(err)
+				}
+			case "fifo":
+				if err := syscall.Mkfifo(bisectPath, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, args := range [][]string{{"cleanup", "7"}, {"cleanup", "7", "--apply"}} {
+				out := run(t, root, args...)
+				if !strings.Contains(out, "Keep branch "+branch+": cannot inspect branch reservation") {
+					t.Fatalf("%v output:\n%s", args, out)
+				}
+				if _, err := repo.Reference("refs/heads/" + branch); err != nil {
+					t.Fatalf("lost branch %s after %v: %v", branch, args, err)
+				}
 			}
 		})
 	}

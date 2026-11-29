@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/store"
 )
 
@@ -126,14 +127,11 @@ func checkBranchReservations(entries []checkout, name string) error {
 }
 
 func readBranchReservation(path string) ([]byte, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
+	data, err := state.ReadRegular(path)
+	if errors.Is(err, state.ErrNotRegularFile) {
 		return nil, fmt.Errorf("cannot inspect branch reservation at %s", path)
 	}
-	return os.ReadFile(path)
+	return data, err
 }
 
 func checkRebaseUpdates(dir, name string) error {

@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"path/filepath"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/store"
 	"github.com/wincent/tasks/internal/terminal"
 )
@@ -117,14 +117,10 @@ func saveArtifacts(_ context.Context, cwd string, a arguments, streams IO, invoc
 		if !filepath.IsAbs(path) {
 			path = filepath.Join(cwd, path)
 		}
-		info, err := os.Lstat(path)
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
+		data, err := state.ReadRegular(path)
+		if errors.Is(err, state.ErrNotRegularFile) {
 			return fmt.Errorf("artifact must be a regular file: %q", inputs[i])
 		}
-		data, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}

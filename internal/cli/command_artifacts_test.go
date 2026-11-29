@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
@@ -190,5 +191,54 @@ func TestStoreArtifactsRejectsControlNamesAndSanitizesTTYListing(t *testing.T) {
 	}
 	if gotPiped := run(t, root, "store", "1"); gotPiped != "tasks/storage/EXAMPLE-1/"+dirtyName+"\n" {
 		t.Fatalf("store list piped = %q; want raw path", gotPiped)
+	}
+}
+
+func TestStoreArtifactsRejectsSymlinkFIFOAndDirectory(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	run(t, root, "create", "Artifacts", "--body", "Evidence")
+	before, err := repo.Reference(store.Branch)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "secret.txt")
+	writeSafetyFile(t, target, "secret\n")
+
+	link := filepath.Join(dir, "link.txt")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	dangling := filepath.Join(dir, "dangling.txt")
+	if err := os.Symlink(filepath.Join(dir, "absent"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(dir, "trap.fifo")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	subdir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"symlink", link},
+		{"dangling", dangling},
+		{"fifo", fifo},
+		{"directory", subdir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fails(t, root, "artifact must be a regular file", "store", "1", tc.path)
+			after, err := repo.Reference(store.Branch)
+			if err != nil || after != before {
+				t.Fatalf("task branch moved for %s: %v, %v", tc.name, after, err)
+			}
+		})
 	}
 }

@@ -7,12 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf16"
 
@@ -39,7 +37,7 @@ func taskSessionPath(directory string, n int) string {
 }
 
 func readTaskSession(directory string, n int) (*taskSession, error) {
-	data, err := readRegular(taskSessionPath(directory, n))
+	data, err := state.ReadRegular(taskSessionPath(directory, n))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -79,31 +77,6 @@ func checkoutSessionPath(directory, worktree, branch string) string {
 	return filepath.Join(directory, fmt.Sprintf("checkout-%x.json", key))
 }
 
-func openRegular(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	info, err := f.Stat()
-	if err == nil && !info.Mode().IsRegular() {
-		err = fmt.Errorf("not a regular file: %s", path)
-	}
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
-	return f, nil
-}
-
-func readRegular(path string) ([]byte, error) {
-	f, err := openRegular(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return io.ReadAll(f)
-}
-
 // Older launches kept an exact checkout-to-session pointer. Read it when
 // continuing existing work; never search by timestamp.
 func legacySession(directory, worktree string, n int) (string, error) {
@@ -124,7 +97,7 @@ func legacySession(directory, worktree string, n int) (string, error) {
 		}
 	}
 	hash := sha256.Sum256([]byte(fmt.Sprintf("[%s, %d]", quoted.String(), n)))
-	data, err := readRegular(filepath.Join(directory, fmt.Sprintf("session-%x.launch", hash)))
+	data, err := state.ReadRegular(filepath.Join(directory, fmt.Sprintf("session-%x.launch", hash)))
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil
 	}
@@ -139,7 +112,7 @@ func legacySession(directory, worktree string, n int) (string, error) {
 }
 
 func openSession(record taskSession) (*os.File, error) {
-	file, err := openRegular(record.SessionFile)
+	file, err := state.OpenRegular(record.SessionFile)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +163,7 @@ func prepareSession(directory, scope, root, branch string, n int, saved *taskSes
 	if saved != nil && saved.Worktree == root && (saved.Branch == "" || saved.Branch == branch) {
 		record.SessionFile, record.SessionID = saved.SessionFile, saved.SessionID
 	} else {
-		data, err := readRegular(checkoutSessionPath(directory, root, branch))
+		data, err := state.ReadRegular(checkoutSessionPath(directory, root, branch))
 		if err == nil {
 			var previous taskSession
 			if err := json.Unmarshal(data, &previous); err != nil {

@@ -234,7 +234,9 @@ func validateCheckoutOperation(repo *C.git_repository, base, target *C.git_tree)
 }
 
 // Validate the entire regular-file selection before any object or file writes.
-// Lstat deliberately excludes symlinks; their target bytes are never encoded.
+// Lstat deliberately excludes symlinks without opening unattributed files; when
+// encoding validation reads a file, validateEncodingWorktree opens it once with
+// O_NOFOLLOW|O_NONBLOCK and verifies fstat reports a regular file.
 func validateWorktreeContent(repo *C.git_repository, paths []string) error {
 	return validateWorktreeContentWithValidation(repo, paths, true)
 }

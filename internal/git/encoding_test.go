@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/wincent/tasks/internal/testutil"
@@ -476,6 +477,67 @@ func TestNativeEncodingWorktreePreflightSkipsUnattributedFiles(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(encodedPath, 0600) })
 	if err := repo.ValidateWorktreePaths([]string{"encoded.txt"}); err == nil {
 		t.Fatal("expected unreadable encoded worktree file to fail")
+	}
+}
+
+func TestValidateEncodingWorktreeRejectsSymlinkFIFOAndDirectory(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t, false)
+	writeFile(t, filepath.Join(root, ".gitattributes"), []byte("*.txt working-tree-encoding=UTF-16LE -text\n"))
+
+	validTarget := filepath.Join(t.TempDir(), "valid.txt")
+	writeFile(t, validTarget, []byte("A\x00"))
+	insideTarget := filepath.Join(root, "inside.bin")
+	writeFile(t, insideTarget, []byte("A\x00"))
+
+	linkOutside := filepath.Join(root, "link-outside.txt")
+	if err := os.Symlink(validTarget, linkOutside); err != nil {
+		t.Fatal(err)
+	}
+	linkInside := filepath.Join(root, "link-inside.txt")
+	if err := os.Symlink(insideTarget, linkInside); err != nil {
+		t.Fatal(err)
+	}
+	dangling := filepath.Join(root, "dangling.txt")
+	if err := os.Symlink(filepath.Join(t.TempDir(), "absent"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(root, "trap.txt")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	subdir := filepath.Join(root, "dir.txt")
+	if err := os.Mkdir(subdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// ValidateWorktreePaths skips non-regular worktree entries without blocking.
+	if err := repo.ValidateWorktreePaths([]string{"link-outside.txt", "link-inside.txt", "dangling.txt", "trap.txt", "dir.txt"}); err != nil {
+		t.Fatalf("ValidateWorktreePaths with non-regular entries: %v", err)
+	}
+
+	// Simulate post-Lstat TOCTOU swaps directly at validateEncodingWorktree:
+	// O_NOFOLLOW|O_NONBLOCK + fstat must reject symlinks, FIFOs, and directories
+	// without following links or blocking.
+	regular := filepath.Join(root, "regular.txt")
+	writeFile(t, regular, []byte("A\x00"))
+	for _, tc := range []struct {
+		label string
+		name  string
+		full  string
+	}{
+		{"symlink-outside", "regular.txt", linkOutside},
+		{"symlink-inside", "link-inside.txt", linkInside},
+		{"dangling", "dangling.txt", dangling},
+		{"fifo", "trap.txt", fifo},
+		{"directory", "dir.txt", subdir},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			err := repo.validateEncodingWorktreePath(tc.name, tc.full)
+			if !errors.Is(err, errNotRegularFile) {
+				t.Fatalf("validateEncodingWorktreePath(%s) = %v, want errNotRegularFile", tc.label, err)
+			}
+		})
 	}
 }
 
