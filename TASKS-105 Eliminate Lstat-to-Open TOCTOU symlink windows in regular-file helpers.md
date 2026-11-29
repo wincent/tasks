@@ -1,6 +1,6 @@
 # TASKS-105: Eliminate Lstat-to-Open TOCTOU symlink windows in regular-file helpers
 
-Status: open
+Status: active
 
 ## Description
 
