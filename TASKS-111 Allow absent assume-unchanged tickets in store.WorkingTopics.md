@@ -1,6 +1,6 @@
 # TASKS-111: Allow absent assume-unchanged tickets in store.WorkingTopics
 
-Status: active
+Status: merged
 
 ## Description
 
