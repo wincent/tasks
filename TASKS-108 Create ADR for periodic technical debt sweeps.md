@@ -1,6 +1,6 @@
 # TASKS-108: Create ADR for periodic technical debt sweeps
 
-Status: active
+Status: merged
 
 ## Description
 
