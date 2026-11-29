@@ -387,6 +387,106 @@ func TestRendererSafetyVisibilityAndPreview(t *testing.T) {
 	}
 }
 
+func assertBalancedANSI(t *testing.T, rendered string) {
+	t.Helper()
+	open := false
+	for i := 0; i < len(rendered); i++ {
+		if rendered[i] != 0x1b {
+			continue
+		}
+		if i+1 >= len(rendered) || rendered[i+1] != '[' {
+			t.Fatalf("broken ANSI escape at offset %d in %q", i, rendered)
+		}
+		j := i + 2
+		for j < len(rendered) && ((rendered[j] >= '0' && rendered[j] <= '9') || rendered[j] == ';') {
+			j++
+		}
+		if j == i+2 || j >= len(rendered) || rendered[j] != 'm' {
+			t.Fatalf("unterminated ANSI escape at offset %d in %q", i, rendered)
+		}
+		code := rendered[i+2 : j]
+		if code == "0" {
+			if !open {
+				t.Fatalf("unexpected ANSI reset at offset %d in %q", i, rendered)
+			}
+			open = false
+		} else {
+			if open {
+				t.Fatalf("nested/unclosed ANSI escape before offset %d in %q", i, rendered)
+			}
+			open = true
+		}
+		i = j
+	}
+	if open {
+		t.Fatalf("unclosed ANSI escape in %q", rendered)
+	}
+}
+
+func TestRendererColorToolResultPreviewNoBrokenANSI(t *testing.T) {
+	t.Parallel()
+	color := Renderer{Color: true}
+	cases := []struct {
+		name    string
+		content []any
+	}{
+		{
+			name: "thinking-mid-escape",
+			content: []any{
+				map[string]any{"type": "text", "text": strings.Repeat("a", 295)},
+				map[string]any{"type": "thinking", "thinking": strings.Repeat("t", 40)},
+			},
+		},
+		{
+			name: "thinking-unclosed-reset",
+			content: []any{
+				map[string]any{"type": "text", "text": strings.Repeat("a", 285)},
+				map[string]any{"type": "thinking", "thinking": strings.Repeat("t", 40)},
+			},
+		},
+		{
+			name: "toolCall-mid-escape",
+			content: []any{
+				map[string]any{"type": "text", "text": strings.Repeat("a", 295)},
+				map[string]any{"type": "toolCall", "name": "bash", "arguments": map[string]any{"command": "echo hi"}},
+			},
+		},
+		{
+			name: "toolCall-unclosed-reset",
+			content: []any{
+				map[string]any{"type": "toolCall", "name": strings.Repeat("n", 300), "arguments": map[string]any{"command": "echo hi"}},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			entry := map[string]any{
+				"type": "message",
+				"message": map[string]any{
+					"role":     "toolResult",
+					"toolName": "nested",
+					"content":  tc.content,
+				},
+			}
+			got := color.Entry(entry)
+			assertBalancedANSI(t, got)
+			wantHeading := "\x1b[32m[result nested: ok]\x1b[0m\n"
+			if !strings.HasPrefix(got, wantHeading) {
+				t.Fatalf("missing colored heading in %q", got)
+			}
+			if !strings.Contains(got, "\x1b[2m\n[… ") || !strings.HasSuffix(got, " characters omitted]\x1b[0m") {
+				t.Fatalf("missing colored truncation footer in %q", got)
+			}
+			body := strings.TrimPrefix(got, wantHeading)
+			footerStart := strings.LastIndex(body, "\x1b[2m\n[… ")
+			if strings.ContainsRune(body[:footerStart], '\x1b') {
+				t.Fatalf("preview body retained raw ESC byte: %q", body[:footerStart])
+			}
+		})
+	}
+}
+
 func TestRendererRecordMatrix(t *testing.T) {
 	t.Parallel()
 	cases := []struct{ input, want string }{

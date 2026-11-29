@@ -74,6 +74,9 @@ func (r Renderer) markdown(value any) string {
 	return strings.Join(lines, "\n")
 }
 func (r Renderer) preview(text string) string {
+	if strings.IndexByte(text, 0x1b) >= 0 {
+		text = Safe(text)
+	}
 	lines := strings.SplitN(text, "\n", 4)
 	truncated := len(lines) > 3
 	if truncated {
