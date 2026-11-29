@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/wincent/tasks/internal/testutil"
@@ -60,6 +61,45 @@ func TestPromptValuesDoNotConsumeNoMerge(t *testing.T) {
 		a, err := parse(args)
 		if err != nil || a.value("--prompt") != tc.want || !a.flags["--no-merge"] {
 			t.Errorf("parse(%q): prompt = %q, no-merge = %v, error = %v", args, a.value("--prompt"), a.flags["--no-merge"], err)
+		}
+	}
+}
+
+func TestParseRunMultipleTaskNumbers(t *testing.T) {
+	t.Parallel()
+	a, err := parse([]string{"run", "3", "EXAMPLE-1", "2", "--model", "sol:high", "--prompt", "Focus on tests."})
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if got := a.numbers(); len(got) != 3 || got[0] != 3 || got[1] != 1 || got[2] != 2 {
+		t.Fatalf("numbers = %v, want [3 1 2]", got)
+	}
+	if a.value("--model") != "sol:high" || a.value("--prompt") != "Focus on tests." {
+		t.Fatalf("model=%q prompt=%q", a.value("--model"), a.value("--prompt"))
+	}
+
+	// --prompt=--no-merge is allowed with multiple tasks because --no-merge is not set as a flag.
+	a, err = parse([]string{"run", "1", "2", "--prompt=--no-merge"})
+	if err != nil || a.flags["--no-merge"] || a.value("--prompt") != "--no-merge" {
+		t.Fatalf("parse prompt=--no-merge: flags=%v prompt=%q err=%v", a.flags, a.value("--prompt"), err)
+	}
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"run"}, "`tasks run` expects at least 1 positional argument(s)"},
+		{[]string{"run", "1", "abc"}, "expected a positive ticket number"},
+		{[]string{"run", "1", "2", "--no-merge"}, "--no-merge"},
+		{[]string{"run", "--no-merge", "1", "2"}, "--no-merge"},
+		{[]string{"run", "1", "--no-merge", "2"}, "--no-merge"},
+		{[]string{"run", "1", "2", "--worktree", "/tmp/wt"}, "--worktree"},
+		{[]string{"run", "1", "2", "--worktree=/tmp/wt"}, "--worktree"},
+		{[]string{"run", "1", "2", "--worktree", ""}, "--worktree"},
+	} {
+		_, err := parse(tc.args)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("parse(%q): got %v, want error containing %q", tc.args, err, tc.want)
 		}
 	}
 }
