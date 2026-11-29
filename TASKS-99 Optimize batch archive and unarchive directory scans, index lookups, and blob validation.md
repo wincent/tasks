@@ -1,6 +1,6 @@
 # TASKS-99: Optimize batch archive and unarchive directory scans, index lookups, and blob validation
 
-Status: blocked
+Status: active
 
 ## Description
 
