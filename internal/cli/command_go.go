@@ -34,8 +34,8 @@ func init() {
 		summary: "Create and run a task from its title alone.",
 		details: "Quote a title that contains spaces. Create a task with \"None provided.\" as its\n" +
 			"description, then run Pi non-interactively and merge successful work into the\n" +
-			"recorded topic (default_target_branch, or main by default). Pi must be on PATH.\n" +
-			"To run an existing task, use `tasks run NUMBER`.\n\nOptions:\n" + modelHelp + topicHelp + terminalStatusHelp,
+			"recorded topic (default_target_branch, or main by default).\n" +
+			"To run an existing task, use `tasks run NUMBER`.\n\nOptions:\n" + modelHelp + topicHelp,
 		validate: func(a arguments) error {
 			if err := validateGo(a); err != nil {
 				return err
