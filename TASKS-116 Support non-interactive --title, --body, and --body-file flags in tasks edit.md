@@ -1,6 +1,6 @@
 # TASKS-116: Support non-interactive --title, --body, and --body-file flags in tasks edit
 
-Status: active
+Status: merged
 
 ## Description
 
