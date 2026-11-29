@@ -1,6 +1,6 @@
 # TASKS-100: Optimize Status, readableDirectories, and filtered Reference iteration
 
-Status: active
+Status: merged
 
 ## Description
 
