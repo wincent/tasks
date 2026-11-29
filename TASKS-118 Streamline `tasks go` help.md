@@ -1,6 +1,6 @@
 # TASKS-118: Streamline `tasks go` help
 
-Status: active
+Status: merged
 
 ## Description
 
