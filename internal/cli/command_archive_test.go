@@ -87,7 +87,7 @@ func TestArchiveRoundTrip(t *testing.T) {
 			if got := run(t, root, "store", id); strings.TrimSpace(got) != filepath.Join("tasks", artifact) {
 				t.Fatal(got)
 			}
-			for _, args := range [][]string{{"run", id}, {"edit", id}, {"merge", id}, {"close", id, "--body", "no"}, {"comment", id, "--body", "no"}, {"store", id, "report.txt"}} {
+			for _, args := range [][]string{{"run", id}, {"edit", id}, {"edit", id, "--title", "Renamed"}, {"edit", id, "--body", "no"}, {"merge", id}, {"close", id, "--body", "no"}, {"comment", id, "--body", "no"}, {"store", id, "report.txt"}} {
 				fails(t, root, id+" is archived; run 'tasks unarchive "+id+"' first", args...)
 			}
 			if tt.prospective {

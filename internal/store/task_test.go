@@ -384,3 +384,150 @@ func TestReadRejectsInvalidCommittedTitle(t *testing.T) {
 		})
 	}
 }
+
+func TestWithTitle(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		content string
+		id      string
+		title   string
+		want    string
+	}{
+		{
+			name:    "standard-lf",
+			content: "# EXAMPLE-1: Old title\n\nStatus: open\nTopic: feat/x\n\n## Description\n\nBody.\n\n## Comment (2026-01-01T00:00:00Z)\n\nNote.\n",
+			id:      "EXAMPLE-1",
+			title:   "New title",
+			want:    "# EXAMPLE-1: New title\n\nStatus: open\nTopic: feat/x\n\n## Description\n\nBody.\n\n## Comment (2026-01-01T00:00:00Z)\n\nNote.\n",
+		},
+		{
+			name:    "noop",
+			content: "# EXAMPLE-1: Same\n\nStatus: open\n\n## Description\n\nBody.\n",
+			id:      "EXAMPLE-1",
+			title:   "Same",
+			want:    "# EXAMPLE-1: Same\n\nStatus: open\n\n## Description\n\nBody.\n",
+		},
+		{
+			name:    "crlf",
+			content: "# EXAMPLE-1: Old\r\n\r\nStatus: open\r\n\r\n## Description\r\n\r\nBody.\r\n",
+			id:      "EXAMPLE-1",
+			title:   "New",
+			want:    "# EXAMPLE-1: New\r\n\r\nStatus: open\r\n\r\n## Description\r\n\r\nBody.\r\n",
+		},
+		{
+			name:    "missing-heading-does-not-touch-body-comment",
+			content: "Status: open\n\n## Description\n\n# shell comment\n",
+			id:      "EXAMPLE-1",
+			title:   "Added",
+			want:    "# EXAMPLE-1: Added\n\nStatus: open\n\n## Description\n\n# shell comment\n",
+		},
+		{
+			name:    "missing-heading-crlf",
+			content: "Status: open\r\n\r\n## Description\r\n\r\nBody.\r\n",
+			id:      "EXAMPLE-1",
+			title:   "Added",
+			want:    "# EXAMPLE-1: Added\r\n\r\nStatus: open\r\n\r\n## Description\r\n\r\nBody.\r\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := WithTitle(tc.content, tc.id, tc.title)
+			if err != nil || got != tc.want {
+				t.Fatalf("WithTitle() = %q, %v; want %q", got, err, tc.want)
+			}
+		})
+	}
+
+	if _, err := WithTitle("# EXAMPLE-1: Old\n\nStatus: open\n", "EXAMPLE-1", "bad/title"); err == nil {
+		t.Fatal("accepted invalid title")
+	}
+	if _, err := WithTitle("# EXAMPLE-1: Old\n\nStatus: open\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n", "EXAMPLE-1", "Valid"); err == nil {
+		t.Fatal("accepted unresolved conflict markers")
+	}
+}
+
+func TestWithDescription(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		content string
+		body    string
+		want    string
+	}{
+		{
+			name:    "replace-only-description",
+			content: "# EXAMPLE-1: Title\n\nStatus: open\nTopic: feat\n\n## Description\n\nOld body.\n",
+			body:    "New body.\n\n- Item 1\n- Item 2\n",
+			want:    "# EXAMPLE-1: Title\n\nStatus: open\nTopic: feat\n\n## Description\n\nNew body.\n\n- Item 1\n- Item 2\n",
+		},
+		{
+			name:    "preserve-comments-and-ignore-fenced-headings",
+			content: "# EXAMPLE-1: Title\n\nStatus: blocked\n\n## Description\n\nOld intro.\n\n### Subheading\n\n```markdown\n## Heading inside backtick fence\n```\n\n~~~\n## Heading inside tilde fence\n~~~\n\nOld outro.\n\n## Comment (2026-01-01T00:00:00Z)\n\nKeep comment.\n\n## Run result (2026-01-02T00:00:00Z)\n\nKeep result.\n",
+			body:    "Fresh description.",
+			want:    "# EXAMPLE-1: Title\n\nStatus: blocked\n\n## Description\n\nFresh description.\n\n## Comment (2026-01-01T00:00:00Z)\n\nKeep comment.\n\n## Run result (2026-01-02T00:00:00Z)\n\nKeep result.\n",
+		},
+		{
+			name:    "noop-exact",
+			content: "# EXAMPLE-1: Title\n\nStatus: open\n\n## Description\n\nSame body.\n\n## Comment (2026-01-01T00:00:00Z)\n\nNote.\n",
+			body:    "  Same body.\n\n",
+			want:    "# EXAMPLE-1: Title\n\nStatus: open\n\n## Description\n\nSame body.\n\n## Comment (2026-01-01T00:00:00Z)\n\nNote.\n",
+		},
+		{
+			name:    "crlf-preserved",
+			content: "# EXAMPLE-1: Title\r\n\r\nStatus: open\r\n\r\n## Description\r\n\r\nOld\r\n\r\n## Comment (2026-01-01T00:00:00Z)\r\n\r\nNote\r\n",
+			body:    "Line 1\nLine 2",
+			want:    "# EXAMPLE-1: Title\r\n\r\nStatus: open\r\n\r\n## Description\r\n\r\nLine 1\r\nLine 2\r\n\r\n## Comment (2026-01-01T00:00:00Z)\r\n\r\nNote\r\n",
+		},
+		{
+			name:    "crlf-noop",
+			content: "# EXAMPLE-1: Title\r\n\r\nStatus: open\r\n\r\n## Description\r\n\r\nLine 1\r\nLine 2\r\n",
+			body:    "Line 1\nLine 2",
+			want:    "# EXAMPLE-1: Title\r\n\r\nStatus: open\r\n\r\n## Description\r\n\r\nLine 1\r\nLine 2\r\n",
+		},
+		{
+			name:    "insert-missing-description-before-comment",
+			content: "# EXAMPLE-1: Title\n\nStatus: open\n\n## Comment (2026-01-01T00:00:00Z)\n\nNote.\n",
+			body:    "Added description.",
+			want:    "# EXAMPLE-1: Title\n\nStatus: open\n\n## Description\n\nAdded description.\n\n## Comment (2026-01-01T00:00:00Z)\n\nNote.\n",
+		},
+		{
+			name:    "insert-missing-description-at-eof",
+			content: "# EXAMPLE-1: Title\n\nStatus: open\n",
+			body:    "Added description.",
+			want:    "# EXAMPLE-1: Title\n\nStatus: open\n\n## Description\n\nAdded description.\n",
+		},
+		{
+			name:    "fenced-conflict-example-allowed",
+			content: "# EXAMPLE-1: Title\n\nStatus: open\n\n## Description\n\nOld.\n",
+			body:    "```diff\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n```",
+			want:    "# EXAMPLE-1: Title\n\nStatus: open\n\n## Description\n\n```diff\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n```\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := WithDescription(tc.content, tc.body)
+			if err != nil || got != tc.want {
+				t.Fatalf("WithDescription() = %q, %v; want %q", got, err, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		content string
+		body    string
+	}{
+		{"empty-body", "# EXAMPLE-1: Title\n\nStatus: open\n\n## Description\n\nOld.\n", "   \n\t"},
+		{"invalid-utf8", "# EXAMPLE-1: Title\n\nStatus: open\n\n## Description\n\nOld.\n", "bad-\xff"},
+		{"existing-conflict", "# EXAMPLE-1: Title\n\nStatus: open\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n", "New"},
+		{"introduced-conflict", "# EXAMPLE-1: Title\n\nStatus: open\n\n## Description\n\nOld.\n", "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other"},
+	} {
+		t.Run("reject-"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got, err := WithDescription(tc.content, tc.body); err == nil {
+				t.Fatalf("WithDescription() accepted %s: %q", tc.name, got)
+			}
+		})
+	}
+}

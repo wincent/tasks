@@ -54,7 +54,7 @@ func createTask(ctx context.Context, cwd string, repo *git.Repository, a argumen
 		}
 		title := strings.TrimSpace(a.positional[0])
 		id := a.prefix.ID(n)
-		name := fmt.Sprintf("%s %s.md", id, title)
+		name := store.TaskFilename(id, title)
 		description := invocation.body
 		if !withBody {
 			description = "None provided."

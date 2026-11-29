@@ -25,7 +25,7 @@ A command-line task tracker that stores tickets on a separate branch in your Git
 | `tasks close`     | Close a task with a note, without merging or discarding work. |
 | `tasks comment`   | Add a Markdown comment to a task.                             |
 | `tasks config`    | Show parsed user configuration.                               |
-| `tasks edit`      | Edit a task's Markdown in your editor.                        |
+| `tasks edit`      | Edit a task's title, description, or Markdown.                |
 | `tasks go`        | Create and run a task from its title alone.                   |
 | `tasks help`      | Show help for tasks or a specific command.                    |
 | `tasks init`      | Set up the local tasks checkout.                              |

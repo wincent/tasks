@@ -58,6 +58,9 @@ func TestCommandCorrectionRejectsUnsafeAndUnknown(t *testing.T) {
 		{[]string{"cretae", "Example task", "--body-file", "-"}, "subcommand `cretae` does not exist; did you mean `create`?"},
 		{[]string{"clsoe", "1", "--body", "Note"}, "subcommand `clsoe` does not exist; did you mean `close`?"},
 		{[]string{"commnet", "1", "--body-file=-"}, "subcommand `commnet` does not exist; did you mean `comment`?"},
+		{[]string{"edti", "1", "--title", "Renamed"}, "subcommand `edti` does not exist; did you mean `edit`?"},
+		{[]string{"edti", "1", "--body", "Updated"}, "subcommand `edti` does not exist; did you mean `edit`?"},
+		{[]string{"edti", "1", "--body-file", "-"}, "subcommand `edti` does not exist; did you mean `edit`?"},
 		{[]string{"cleanpu", "--apply"}, "subcommand `cleanpu` does not exist; did you mean `cleanup`?"},
 		{[]string{"sotre", "1", "--", "--help"}, "subcommand `sotre` does not exist; did you mean `store`?"},
 		{[]string{"so"}, "unknown command: so"}, // One edit from both "go" and "sh".

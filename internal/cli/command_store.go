@@ -38,6 +38,37 @@ func usesBodyEditor(a arguments) bool {
 	return len(a.values["--body"]) == 0 && len(a.values["--body-file"]) == 0
 }
 
+func readBodyOption(cwd string, a arguments, streams IO) (string, error) {
+	var body string
+	if len(a.values["--body"]) > 0 {
+		body = a.value("--body")
+	} else {
+		var data []byte
+		var err error
+		if a.value("--body-file") == "-" {
+			data, err = io.ReadAll(streams.In)
+		} else {
+			path := a.value("--body-file")
+			if !filepath.IsAbs(path) {
+				path = filepath.Join(cwd, path)
+			}
+			data, err = os.ReadFile(path)
+		}
+		if err != nil {
+			return "", err
+		}
+		body = string(data)
+	}
+	if !utf8.ValidString(body) {
+		return "", errors.New("task text must be UTF-8")
+	}
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return "", errors.New("task text must not be empty")
+	}
+	return body, nil
+}
+
 // withTaskStore preserves the shared precondition and cleanup order. Commands
 // explicitly choose facilities; read-only commands never acquire an actor.
 func withTaskStore(require storeRequirements, run func(context.Context, string, arguments, IO, storeInvocation) error) commandHandler {
@@ -50,36 +81,23 @@ func withTaskStore(require storeRequirements, run func(context.Context, string, 
 		var body string
 		var err error
 		if require.body {
-			switch {
-			case usesBodyEditor(a):
+			if usesBodyEditor(a) {
 				body, err = editorBody(ctx, cwd, repository, a, streams)
 				if err != nil {
 					return err
 				}
-			case len(a.values["--body"]) > 0:
-				body = a.value("--body")
-			default:
-				var data []byte
-				if a.value("--body-file") == "-" {
-					data, err = io.ReadAll(streams.In)
-				} else {
-					path := a.value("--body-file")
-					if !filepath.IsAbs(path) {
-						path = filepath.Join(cwd, path)
-					}
-					data, err = os.ReadFile(path)
+				if !utf8.ValidString(body) {
+					return errors.New("task text must be UTF-8")
 				}
+				body = strings.TrimSpace(body)
+				if body == "" {
+					return errors.New("task text must not be empty")
+				}
+			} else {
+				body, err = readBodyOption(cwd, a, streams)
 				if err != nil {
 					return err
 				}
-				body = string(data)
-			}
-			if !utf8.ValidString(body) {
-				return errors.New("task text must be UTF-8")
-			}
-			body = strings.TrimSpace(body)
-			if body == "" {
-				return errors.New("task text must not be empty")
 			}
 		}
 		paths, err := repository.Paths()

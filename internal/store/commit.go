@@ -28,6 +28,7 @@ type CommitOptions struct {
 
 	artifactDirectory string // Nonempty only for append-only artifact batches.
 	moves             []archiveMove
+	rename            *taskRename
 }
 
 // RecoveryError never promises rollback once reference publication has been
@@ -121,9 +122,12 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 	names := make([]string, 0, len(changes))
 	// Freeze caller-owned data before lock acquisition.
 	contents := make(map[string][]byte)
-	sources := make(map[string]bool, len(options.moves))
+	sources := make(map[string]bool, len(options.moves)+1)
 	for _, move := range options.moves {
 		sources[move.source] = true
+	}
+	if options.rename != nil {
+		sources[options.rename.source] = true
 	}
 	for name, content := range changes {
 		if len(options.moves) == 0 && options.artifactDirectory == "" && (name == "" || name == "." || name == ".." || strings.EqualFold(name, ".git") || strings.ContainsAny(name, "/\x00")) {
@@ -179,6 +183,12 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 				}
 			}
 		}
+		if options.rename != nil {
+			paths.snapshot = store.newTicketSnapshot(head.ID)
+			if err := options.rename.check(store, head.ID, &paths); err != nil {
+				return err
+			}
+		}
 		if options.artifactDirectory != "" {
 			if err := store.requireNewPaths(options.artifactDirectory, "artifact", names, head.ID, &paths); err != nil {
 				return err
@@ -215,6 +225,10 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 	}
 	originals := make(map[string][]byte)
 	for _, name := range names {
+		if options.rename != nil && name == options.rename.destination {
+			originals[name] = nil
+			continue
+		}
 		data, err := regularContents(filepath.Join(store.Path, name))
 		if err != nil {
 			return revision, err
@@ -256,6 +270,18 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 		edits, err = archiveMovesTreeEdits(store.Repository, head.ID, options.moves, moveData)
 		if err != nil {
 			return revision, err
+		}
+	} else if options.rename != nil {
+		if originals[options.rename.source] == nil {
+			return revision, fmt.Errorf("task changed during rename planning: %s; retry", options.rename.source)
+		}
+		blob, err := store.Repository.WriteWorktreeBlob(options.rename.destination, contents[options.rename.destination])
+		if err != nil {
+			return revision, err
+		}
+		edits = []git.TreeEdit{
+			{Path: options.rename.source},
+			{Path: options.rename.destination, ID: blob, Mode: 0100644},
 		}
 	} else {
 		for _, name := range names {
@@ -343,13 +369,19 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 	if !equalContents(currentIndex, index) {
 		return revision, errors.New("task index changed despite reserved index lock")
 	}
-	for _, name := range names {
-		current, err := regularContents(filepath.Join(store.Path, name))
-		if err != nil {
+	if options.rename != nil {
+		if err := options.rename.recheck(store.Path, originals[options.rename.source]); err != nil {
 			return revision, err
 		}
-		if !equalContents(current, originals[name]) {
-			return revision, fmt.Errorf("task changed during metadata commit: %s; retry", name)
+	} else {
+		for _, name := range names {
+			current, err := regularContents(filepath.Join(store.Path, name))
+			if err != nil {
+				return revision, err
+			}
+			if !equalContents(current, originals[name]) {
+				return revision, fmt.Errorf("task changed during metadata commit: %s; retry", name)
+			}
 		}
 	}
 	attempted := false
@@ -372,6 +404,7 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 		}
 	}
 	var archiveLinks []archiveLink
+	var renamed *installedRename
 	var written []string
 	defer func() {
 		if err == nil {
@@ -381,6 +414,12 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 			retain = true
 			err = &RecoveryError{Revision: revision, Directory: temporary, Err: err}
 			return
+		}
+		if renamed != nil {
+			if restoreErr := renamed.rollback(); restoreErr != nil {
+				retain = true
+				err = errors.Join(err, fmt.Errorf("restore task rename (recovery in %s): %w", temporary, restoreErr))
+			}
 		}
 		for i := len(archiveLinks) - 1; i >= 0; i-- {
 			if restoreErr := archiveLinks[i].rollback(); restoreErr != nil {
@@ -408,6 +447,11 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 	}()
 	if len(options.moves) != 0 {
 		archiveLinks, err = installArchiveMoves(store.Path, options.moves, created, state.SyncDirectory)
+		if err != nil {
+			return revision, err
+		}
+	} else if options.rename != nil {
+		renamed, err = installTaskRename(store.Path, options.rename, contents[options.rename.destination], originals[options.rename.source], state.SyncDirectory)
 		if err != nil {
 			return revision, err
 		}

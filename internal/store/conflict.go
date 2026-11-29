@@ -2,32 +2,43 @@ package store
 
 import "strings"
 
+type markdownFence struct {
+	char  byte
+	width int
+}
+
+// step updates fence state for line (without trailing CR/LF) and reports
+// whether line is inside or delimiting a fenced code block.
+func (f *markdownFence) step(line string) bool {
+	trimmed := strings.TrimLeft(line, " ")
+	if len(line)-len(trimmed) <= 3 && len(trimmed) > 0 && (trimmed[0] == '`' || trimmed[0] == '~') {
+		width := markerRun(trimmed)
+		if f.char != 0 {
+			if trimmed[0] == f.char && width >= f.width && strings.TrimSpace(trimmed[width:]) == "" {
+				f.char, f.width = 0, 0
+			}
+			return true
+		}
+		if width >= 3 && (trimmed[0] != '`' || !strings.Contains(trimmed[width:], "`")) {
+			f.char, f.width = trimmed[0], width
+			return true
+		}
+	}
+	return f.char != 0
+}
+
 // Recognize complete Git conflict groups, including diff3 and custom marker
 // widths. Fenced Markdown examples are literal text, not unresolved metadata.
 func hasMergeConflict(content string) bool {
 	if !strings.Contains(content, "<<<<<<<") {
 		return false
 	}
-	var fence byte
-	fenceWidth, markerWidth, state := 0, 0, 0
+	var fence markdownFence
+	markerWidth, state := 0, 0
 	for line := range strings.SplitSeq(content, "\n") {
 		line = strings.TrimSuffix(line, "\r")
-		if state == 0 {
-			trimmed := strings.TrimLeft(line, " ")
-			if len(line)-len(trimmed) <= 3 && len(trimmed) > 0 && (trimmed[0] == '`' || trimmed[0] == '~') {
-				width := markerRun(trimmed)
-				if fence != 0 {
-					if trimmed[0] == fence && width >= fenceWidth && strings.TrimSpace(trimmed[width:]) == "" {
-						fence = 0
-					}
-				} else if width >= 3 && (trimmed[0] != '`' || !strings.Contains(trimmed[width:], "`")) {
-					fence, fenceWidth = trimmed[0], width
-				}
-				continue
-			}
-			if fence != 0 {
-				continue
-			}
+		if state == 0 && fence.step(line) {
+			continue
 		}
 		if len(line) < 7 {
 			continue

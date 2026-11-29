@@ -136,6 +136,130 @@ func WithStatus(content, status string) (string, error) {
 	return statusLine.ReplaceAllString(header, "Status: "+status+"$2") + body, nil
 }
 
+// TaskFilename builds the literal filename for a task record.
+func TaskFilename(id, title string) string {
+	return fmt.Sprintf("%s %s.md", id, title)
+}
+
+func contentEOL(content string) string {
+	if strings.Contains(content, "\r\n") {
+		return "\r\n"
+	}
+	return "\n"
+}
+
+func normalizeLF(text string) string {
+	return strings.ReplaceAll(text, "\r\n", "\n")
+}
+
+// WithTitle updates the top-level Markdown heading in the task preamble while
+// preserving status, topic, description, comments, and line endings.
+func WithTitle(content, id, title string) (string, error) {
+	if !ValidTitle(title) {
+		return "", errors.New("title must be nonempty, single-line text without path separators")
+	}
+	if _, _, err := parseTaskMetadata(content); err != nil {
+		return "", err
+	}
+	header, rest := taskHeader(content)
+	heading := "# " + id + ": " + title
+	lines := strings.Split(header, "\n")
+	for i, line := range lines {
+		stripped, hasCR := strings.CutSuffix(line, "\r")
+		if strings.HasPrefix(stripped, "# ") {
+			if stripped == heading {
+				return content, nil
+			}
+			if hasCR {
+				lines[i] = heading + "\r"
+			} else {
+				lines[i] = heading
+			}
+			return strings.Join(lines, "\n") + rest, nil
+		}
+	}
+	eol := contentEOL(content)
+	return heading + eol + eol + strings.TrimLeft(content, "\r\n"), nil
+}
+
+// WithDescription replaces the task's ## Description body while preserving all
+// metadata and other sections (such as comments and run results).
+func WithDescription(content, body string) (string, error) {
+	if !utf8.ValidString(body) {
+		return "", errors.New("task text must be UTF-8")
+	}
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return "", errors.New("task text must not be empty")
+	}
+	if _, _, err := parseTaskMetadata(content); err != nil {
+		return "", err
+	}
+
+	var fence markdownFence
+	descLineStart, descLineEnd, nextSectionStart := -1, -1, len(content)
+	descEOL := contentEOL(content)
+	for offset := 0; offset < len(content); {
+		nl := strings.IndexByte(content[offset:], '\n')
+		var lineEnd, nextOffset int
+		if nl < 0 {
+			lineEnd = len(content)
+			nextOffset = len(content)
+		} else {
+			lineEnd = offset + nl
+			nextOffset = lineEnd + 1
+		}
+		rawLine := content[offset:lineEnd]
+		line, hasCR := strings.CutSuffix(rawLine, "\r")
+		if !fence.step(line) {
+			if descLineStart < 0 {
+				if strings.TrimRight(line, " \t") == "## Description" {
+					descLineStart = offset
+					descLineEnd = nextOffset
+					if hasCR {
+						descEOL = "\r\n"
+					} else if nl >= 0 {
+						descEOL = "\n"
+					}
+				}
+			} else if strings.HasPrefix(line, "## ") {
+				nextSectionStart = offset
+				break
+			}
+		}
+		offset = nextOffset
+	}
+
+	formatted := trimmed
+	if descEOL == "\r\n" {
+		formatted = strings.ReplaceAll(normalizeLF(trimmed), "\n", "\r\n")
+	}
+
+	var updated string
+	if descLineStart >= 0 {
+		existing := content[descLineEnd:nextSectionStart]
+		if strings.TrimSpace(normalizeLF(existing)) == normalizeLF(trimmed) {
+			return content, nil
+		}
+		if nextSectionStart < len(content) {
+			updated = content[:descLineStart] + "## Description" + descEOL + descEOL + formatted + descEOL + descEOL + content[nextSectionStart:]
+		} else {
+			updated = content[:descLineStart] + "## Description" + descEOL + descEOL + formatted + descEOL
+		}
+	} else {
+		header, rest := taskHeader(content)
+		if rest == "" {
+			updated = strings.TrimRight(content, "\r\n") + descEOL + descEOL + "## Description" + descEOL + descEOL + formatted + descEOL
+		} else {
+			updated = strings.TrimRight(header, "\r\n") + descEOL + descEOL + "## Description" + descEOL + descEOL + formatted + descEOL + descEOL + strings.TrimLeft(rest, "\r\n")
+		}
+	}
+	if _, _, err := parseTaskMetadata(updated); err != nil {
+		return "", err
+	}
+	return updated, nil
+}
+
 // ValidTopic accepts local branch names other than the shared metadata branch.
 func ValidTopic(name string) bool {
 	return utf8.ValidString(name) && !strings.HasPrefix(name, "refs/") && !strings.EqualFold("refs/heads/"+name, Branch) && git.ValidBranchName(name)
