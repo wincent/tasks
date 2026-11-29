@@ -1,6 +1,6 @@
 # TASKS-107: Clean up dead re-exec test helpers, migration-era test files, and monolithic CLI and state tests
 
-Status: active
+Status: merged
 
 ## Description
 
