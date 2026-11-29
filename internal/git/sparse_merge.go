@@ -59,7 +59,6 @@ import "C"
 
 import (
 	"errors"
-	"fmt"
 	"os"
 )
 
@@ -143,23 +142,7 @@ func withSparseMergePlan(source *C.git_repository, tip ID, driver *C.char, apply
 	if err := nativeError("refresh sparse merge index", C.git_index_read(current, 1)); err != nil {
 		return err
 	}
-	// Native merge refuses staging anywhere unless it already equals the result.
-	// Check this before it can write MERGE_HEAD or produce source ODB objects.
-	for _, name := range sparseIndexPaths(before, current) {
-		p, _ := cstring(name)
-		old, entry, next := C.git_index_get_bypath(before, p, 0), C.git_index_get_bypath(current, p, 0), C.git_index_get_bypath(after, p, 0)
-		free(p)
-		if !sparseEqual(old, entry) && !sparseEqual(entry, next) {
-			return fmt.Errorf("merge would overwrite staged changes at %q", name)
-		}
-	}
-	if C.git_index_has_conflicts(current) != 0 {
-		return errors.New("checkout requires an index without conflicts")
-	}
-	if C.git_index_has_conflicts(after) != 0 {
-		return ErrMergeConflict
-	}
-	plan, err := planSparseIndex(repo, before, after, current)
+	plan, err := planSparseMerge(repo, before, after, current)
 	if err != nil {
 		return err
 	}

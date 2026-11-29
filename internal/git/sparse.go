@@ -2,7 +2,10 @@ package git
 
 /*
 #include <git2.h>
+#include <git2/sys/errors.h>
+#include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 static int task_sparse_checkout(git_repository *repo, git_tree *base,
                                 git_index *target, char **paths, size_t count) {
@@ -40,6 +43,335 @@ static int task_sparse_update(git_index *index, const git_index_entry *target,
     }
     return git_index_add(index, &entry);
 }
+
+static int task_sparse_entry_equal(const git_index_entry *a, const git_index_entry *b) {
+    if (!a && !b) return 1;
+    if (!a || !b) return 0;
+    return a->mode == b->mode && git_oid_equal(&a->id, &b->id) != 0;
+}
+
+static const git_index_entry *task_next_stage0(git_index *index, size_t *pos, size_t count) {
+    while (*pos < count) {
+        const git_index_entry *e = git_index_get_byindex(index, *pos);
+        if (GIT_INDEX_ENTRY_STAGE(e) == 0) {
+            return e;
+        }
+        (*pos)++;
+    }
+    return NULL;
+}
+
+typedef struct {
+    const char *path;
+    size_t path_len;
+    const git_index_entry *entry;
+    unsigned char changed;
+    unsigned char has_next;
+    unsigned char staged_conflict;
+} task_sparse_diff_item;
+
+typedef struct {
+    task_sparse_diff_item *items;
+    size_t count;
+    size_t cap;
+    const char *staged_conflict_path;
+} task_sparse_diff;
+
+static void task_sparse_diff_free(task_sparse_diff *diff) {
+    free(diff->items);
+    diff->items = NULL;
+    diff->count = 0;
+    diff->cap = 0;
+    diff->staged_conflict_path = NULL;
+}
+
+static int task_sparse_diff_push(task_sparse_diff *diff,
+                                 const char *path,
+                                 const git_index_entry *entry,
+                                 int changed,
+                                 int has_next,
+                                 int staged_conflict) {
+    if (diff->count == diff->cap) {
+        size_t cap = diff->cap ? diff->cap : 16;
+        if (diff->cap) {
+            if (cap > SIZE_MAX / 2) {
+                git_error_set_oom();
+                return GIT_ERROR;
+            }
+            cap *= 2;
+        }
+        if (cap > SIZE_MAX / sizeof(task_sparse_diff_item)) {
+            git_error_set_oom();
+            return GIT_ERROR;
+        }
+        task_sparse_diff_item *next = realloc(diff->items, cap * sizeof(task_sparse_diff_item));
+        if (!next) {
+            git_error_set_oom();
+            return GIT_ERROR;
+        }
+        diff->items = next;
+        diff->cap = cap;
+    }
+    task_sparse_diff_item *item = &diff->items[diff->count++];
+    item->path = path;
+    item->path_len = strlen(path);
+    item->entry = entry;
+    item->changed = changed ? 1 : 0;
+    item->has_next = has_next ? 1 : 0;
+    item->staged_conflict = staged_conflict ? 1 : 0;
+    return 0;
+}
+
+static int task_sparse_diff_visit(task_sparse_diff *out,
+                                  const char *path,
+                                  const git_index_entry *old,
+                                  const git_index_entry *next,
+                                  const git_index_entry *entry,
+                                  int check_staged_all,
+                                  int include_unchanged_after) {
+    int staged_conflict = !task_sparse_entry_equal(old, entry) &&
+                          !task_sparse_entry_equal(entry, next);
+    if (check_staged_all && staged_conflict) {
+        out->staged_conflict_path = path;
+        return 1;
+    }
+    int changed = !task_sparse_entry_equal(old, next);
+    if (!changed && (!include_unchanged_after || next == NULL)) {
+        return 0;
+    }
+    return task_sparse_diff_push(out, path, entry, changed, next != NULL, staged_conflict);
+}
+
+static int task_sparse_diff_item_cmp(const void *a, const void *b) {
+    const task_sparse_diff_item *ia = (const task_sparse_diff_item *)a;
+    const task_sparse_diff_item *ib = (const task_sparse_diff_item *)b;
+    return strcmp(ia->path, ib->path);
+}
+
+static int task_sparse_walk(task_sparse_diff *out,
+                            git_index *before,
+                            git_index *after,
+                            git_index *current,
+                            int check_staged_all,
+                            int include_unchanged_after) {
+    memset(out, 0, sizeof(*out));
+    int before_ic = before && (git_index_caps(before) & GIT_INDEX_CAPABILITY_IGNORE_CASE);
+    int after_ic = after && (git_index_caps(after) & GIT_INDEX_CAPABILITY_IGNORE_CASE);
+    int current_ic = current && (git_index_caps(current) & GIT_INDEX_CAPABILITY_IGNORE_CASE);
+
+    size_t bn = before ? git_index_entrycount(before) : 0;
+    size_t an = after ? git_index_entrycount(after) : 0;
+    size_t cn = current ? git_index_entrycount(current) : 0;
+
+    if (!before_ic && !after_ic && !current_ic) {
+        size_t bi = 0, ai = 0, ci = 0;
+        for (;;) {
+            const git_index_entry *be = task_next_stage0(before, &bi, bn);
+            const git_index_entry *ae = task_next_stage0(after, &ai, an);
+            const git_index_entry *ce = task_next_stage0(current, &ci, cn);
+            if (!be && !ae && !ce) break;
+
+            const char *path = NULL;
+            if (be) path = be->path;
+            if (ae && (!path || strcmp(ae->path, path) < 0)) path = ae->path;
+            if (ce && (!path || strcmp(ce->path, path) < 0)) path = ce->path;
+
+            const git_index_entry *old = NULL, *next = NULL, *entry = NULL;
+            if (be && strcmp(be->path, path) == 0) { old = be; bi++; }
+            if (ae && strcmp(ae->path, path) == 0) { next = ae; ai++; }
+            if (ce && strcmp(ce->path, path) == 0) { entry = ce; ci++; }
+
+            int res = task_sparse_diff_visit(out, path, old, next, entry,
+                                             check_staged_all, include_unchanged_after);
+            if (res < 0) {
+                task_sparse_diff_free(out);
+                return res;
+            }
+            if (res > 0) return 0;
+        }
+        return 0;
+    }
+
+    if (!before_ic && !after_ic) {
+        // before and after are case-sensitively sorted; current is case-insensitively
+        // sorted (e.g. core.ignoreCase=true). Walk (before, after) in sorted order
+        // and look up current via libgit2's index lookup.
+        size_t bi = 0, ai = 0;
+        size_t matched_exact = 0;
+        for (;;) {
+            const git_index_entry *be = task_next_stage0(before, &bi, bn);
+            const git_index_entry *ae = task_next_stage0(after, &ai, an);
+            if (!be && !ae) break;
+
+            const char *path = NULL;
+            if (be) path = be->path;
+            if (ae && (!path || strcmp(ae->path, path) < 0)) path = ae->path;
+
+            const git_index_entry *old = NULL, *next = NULL;
+            if (be && strcmp(be->path, path) == 0) { old = be; bi++; }
+            if (ae && strcmp(ae->path, path) == 0) { next = ae; ai++; }
+
+            const git_index_entry *entry = current ? git_index_get_bypath(current, path, 0) : NULL;
+            if (entry && strcmp(entry->path, path) == 0) {
+                matched_exact++;
+            }
+
+            int res = task_sparse_diff_visit(out, path, old, next, entry,
+                                             check_staged_all, include_unchanged_after);
+            if (res < 0) {
+                task_sparse_diff_free(out);
+                return res;
+            }
+            if (res > 0) return 0;
+        }
+        if (check_staged_all && current &&
+            (git_index_has_conflicts(current) != 0 || matched_exact != cn)) {
+            const char *best = NULL;
+            for (size_t ci = 0; ci < cn; ci++) {
+                const git_index_entry *ce = git_index_get_byindex(current, ci);
+                if (GIT_INDEX_ENTRY_STAGE(ce) != 0) continue;
+                if (before && git_index_get_bypath(before, ce->path, 0) != NULL) continue;
+                if (after && git_index_get_bypath(after, ce->path, 0) != NULL) continue;
+                if (!best || strcmp(ce->path, best) < 0) {
+                    best = ce->path;
+                }
+            }
+            if (best) {
+                out->staged_conflict_path = best;
+            }
+        }
+        return 0;
+    }
+
+    // Defensive fallback if before or after ever had IGNORE_CASE set.
+    const char *best_staged = NULL;
+    for (size_t bi = 0; bi < bn; bi++) {
+        const git_index_entry *be = git_index_get_byindex(before, bi);
+        if (GIT_INDEX_ENTRY_STAGE(be) != 0) continue;
+        const git_index_entry *next = after ? git_index_get_bypath(after, be->path, 0) : NULL;
+        const git_index_entry *entry = current ? git_index_get_bypath(current, be->path, 0) : NULL;
+        int res = task_sparse_diff_visit(out, be->path, be, next, entry,
+                                         check_staged_all, include_unchanged_after);
+        if (res < 0) {
+            task_sparse_diff_free(out);
+            return res;
+        }
+        if (res > 0) {
+            if (!best_staged || strcmp(be->path, best_staged) < 0) best_staged = be->path;
+            out->staged_conflict_path = NULL;
+        }
+    }
+    for (size_t ai = 0; ai < an; ai++) {
+        const git_index_entry *ae = git_index_get_byindex(after, ai);
+        if (GIT_INDEX_ENTRY_STAGE(ae) != 0) continue;
+        if (before && git_index_get_bypath(before, ae->path, 0) != NULL) continue;
+        const git_index_entry *entry = current ? git_index_get_bypath(current, ae->path, 0) : NULL;
+        int res = task_sparse_diff_visit(out, ae->path, NULL, ae, entry,
+                                         check_staged_all, include_unchanged_after);
+        if (res < 0) {
+            task_sparse_diff_free(out);
+            return res;
+        }
+        if (res > 0) {
+            if (!best_staged || strcmp(ae->path, best_staged) < 0) best_staged = ae->path;
+            out->staged_conflict_path = NULL;
+        }
+    }
+    if (check_staged_all && current) {
+        for (size_t ci = 0; ci < cn; ci++) {
+            const git_index_entry *ce = git_index_get_byindex(current, ci);
+            if (GIT_INDEX_ENTRY_STAGE(ce) != 0) continue;
+            if (before && git_index_get_bypath(before, ce->path, 0) != NULL) continue;
+            if (after && git_index_get_bypath(after, ce->path, 0) != NULL) continue;
+            if (!best_staged || strcmp(ce->path, best_staged) < 0) best_staged = ce->path;
+        }
+    }
+    if (best_staged) {
+        out->staged_conflict_path = best_staged;
+        return 0;
+    }
+    if (out->count > 1) {
+        qsort(out->items, out->count, sizeof(task_sparse_diff_item), task_sparse_diff_item_cmp);
+    }
+    return 0;
+}
+
+typedef struct {
+    const char **paths;
+    size_t count;
+    size_t cap;
+} task_sparse_paths;
+
+static void task_sparse_paths_free(task_sparse_paths *list) {
+    free(list->paths);
+    list->paths = NULL;
+    list->count = 0;
+    list->cap = 0;
+}
+
+static int task_sparse_collect_skip_candidates(task_sparse_paths *out, git_index *index) {
+    memset(out, 0, sizeof(*out));
+    size_t count = git_index_entrycount(index);
+    for (size_t i = 0; i < count; i++) {
+        const git_index_entry *e = git_index_get_byindex(index, i);
+        if ((e->flags_extended & GIT_INDEX_ENTRY_SKIP_WORKTREE) == 0) continue;
+        if ((e->flags & GIT_INDEX_ENTRY_VALID) != 0) continue;
+        if (GIT_INDEX_ENTRY_STAGE(e) != 0) continue;
+        if (out->count == out->cap) {
+            size_t cap = out->cap ? out->cap : 16;
+            if (out->cap) {
+                if (cap > SIZE_MAX / 2) {
+                    git_error_set_oom();
+                    task_sparse_paths_free(out);
+                    return GIT_ERROR;
+                }
+                cap *= 2;
+            }
+            if (cap > SIZE_MAX / sizeof(const char *)) {
+                git_error_set_oom();
+                task_sparse_paths_free(out);
+                return GIT_ERROR;
+            }
+            const char **next = realloc(out->paths, cap * sizeof(const char *));
+            if (!next) {
+                git_error_set_oom();
+                task_sparse_paths_free(out);
+                return GIT_ERROR;
+            }
+            out->paths = next;
+            out->cap = cap;
+        }
+        out->paths[out->count++] = e->path;
+    }
+    return 0;
+}
+
+static int task_copy_index(git_index **out, git_index *source) {
+    git_index *result = NULL;
+    int error = git_index_new(&result);
+    if (error < 0) return error;
+    size_t count = git_index_entrycount(source);
+    for (size_t i = 0; i < count; i++) {
+        error = git_index_add(result, git_index_get_byindex(source, i));
+        if (error < 0) {
+            git_index_free(result);
+            return error;
+        }
+    }
+    *out = result;
+    return 0;
+}
+
+static int task_index_has_sparse_flags(git_index *index) {
+    size_t count = git_index_entrycount(index);
+    for (size_t i = 0; i < count; i++) {
+        const git_index_entry *e = git_index_get_byindex(index, i);
+        if ((e->flags & GIT_INDEX_ENTRY_VALID) != 0 || e->flags_extended != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
 */
 import "C"
 
@@ -48,7 +380,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"unsafe"
 )
 
@@ -126,15 +457,19 @@ func sparseOperationPaths(repo *C.git_repository, paths []string) ([]string, err
 		return nil, err
 	}
 	var selected []string
-	for _, path := range paths {
-		p, _ := cstring(path)
-		omitted := sparseOmitted(policy, index, p)
-		free(p)
-		_, presentErr := os.Lstat(filepath.Join(C.GoString(C.git_repository_workdir(repo)), filepath.FromSlash(path)))
-		if !omitted || presentErr == nil {
-			selected = append(selected, path)
-		} else if !errors.Is(presentErr, os.ErrNotExist) {
-			return nil, presentErr
+	if len(paths) > 0 {
+		selected = make([]string, 0, len(paths))
+		workdir := C.GoString(C.git_repository_workdir(repo))
+		for _, path := range paths {
+			p, _ := cstring(path)
+			omitted := sparseOmitted(policy, index, p)
+			free(p)
+			_, presentErr := os.Lstat(filepath.Join(workdir, filepath.FromSlash(path)))
+			if !omitted || presentErr == nil {
+				selected = append(selected, path)
+			} else if !errors.Is(presentErr, os.ErrNotExist) {
+				return nil, presentErr
+			}
 		}
 	}
 	return selected, nil
@@ -150,6 +485,9 @@ func sparseCheckoutPaths(repo *C.git_repository, base, target *C.git_tree) ([]st
 	if err != nil {
 		return nil, err
 	}
+	if !policy.enabled {
+		return paths, nil
+	}
 	var index *C.git_index
 	if err := nativeError("read sparse transitions", C.git_repository_index(&index, repo)); err != nil {
 		return nil, err
@@ -158,32 +496,15 @@ func sparseCheckoutPaths(repo *C.git_repository, base, target *C.git_tree) ([]st
 	if err := nativeError("refresh sparse transitions", C.git_index_read(index, 1)); err != nil {
 		return nil, err
 	}
-	for i := C.size_t(0); i < C.git_index_entrycount(index); i++ {
+	count := C.git_index_entrycount(index)
+	for i := C.size_t(0); i < count; i++ {
 		e := C.git_index_get_byindex(index, i)
-		if sparseOmitted(policy, index, e.path) != (e.flags_extended&C.GIT_INDEX_ENTRY_SKIP_WORKTREE != 0) {
-			paths = append(paths, C.GoString(e.path))
+		path := C.GoString(e.path)
+		if !policy.patterns.includes(path) != (e.flags_extended&C.GIT_INDEX_ENTRY_SKIP_WORKTREE != 0) {
+			paths = append(paths, path)
 		}
 	}
 	return paths, nil
-}
-
-func sparseEqual(a, b *C.git_index_entry) bool {
-	return a == nil && b == nil || a != nil && b != nil && a.mode == b.mode && C.git_oid_equal(&a.id, &b.id) != 0
-}
-
-func sparseIndexPaths(indexes ...*C.git_index) []string {
-	names := map[string]bool{}
-	for _, index := range indexes {
-		for i := C.size_t(0); i < C.git_index_entrycount(index); i++ {
-			names[C.GoString(C.git_index_get_byindex(index, i).path)] = true
-		}
-	}
-	paths := make([]string, 0, len(names))
-	for p := range names {
-		paths = append(paths, p)
-	}
-	sort.Strings(paths)
-	return paths
 }
 
 func configuredBool(repo *C.git_repository, key string, fallback bool) (bool, error) {
@@ -210,8 +531,8 @@ func configuredBool(repo *C.git_repository, key string, fallback bool) (bool, er
 
 // Explicitly clean/hash flagged files without writing an object or trusting
 // index stat caches. The complete plan is checked before checkout can mutate.
-func sparseCheckClean(repo *C.git_repository, entry *C.git_index_entry, path string, current *C.git_index) error {
-	full := filepath.Join(C.GoString(C.git_repository_workdir(repo)), filepath.FromSlash(path))
+func sparseCheckClean(repo *C.git_repository, workdir string, entry *C.git_index_entry, path string, current *C.git_index) error {
+	full := filepath.Join(workdir, filepath.FromSlash(path))
 	info, err := os.Lstat(full)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -228,7 +549,7 @@ func sparseCheckClean(repo *C.git_repository, entry *C.git_index_entry, path str
 				if d.IsDir() {
 					return nil
 				}
-				name, err := filepath.Rel(C.GoString(C.git_repository_workdir(repo)), child)
+				name, err := filepath.Rel(workdir, child)
 				if err != nil {
 					return err
 				}
@@ -239,7 +560,7 @@ func sparseCheckClean(repo *C.git_repository, entry *C.git_index_entry, path str
 				if tracked == nil {
 					return fmt.Errorf("checkout would overwrite untracked or ignored path %q", name)
 				}
-				return sparseCheckClean(repo, tracked, name, current)
+				return sparseCheckClean(repo, workdir, tracked, name, current)
 			})
 		}
 		return fmt.Errorf("checkout would overwrite untracked or ignored path %q", path)
@@ -312,37 +633,86 @@ type sparsePlan struct {
 	selected []string
 }
 
-func planSparseIndex(repo *C.git_repository, before, after, current *C.git_index) (sparsePlan, error) {
+func planSparseMerge(repo *C.git_repository, before, after, current *C.git_index) (sparsePlan, error) {
 	var plan sparsePlan
-	policy, err := readSparsePolicy(repo)
-	if err != nil {
+	hasConflicts := C.git_index_has_conflicts(current) != 0 || C.git_index_has_conflicts(after) != 0
+	var policy sparsePolicy
+	var policyErr error
+	if !hasConflicts {
+		policy, policyErr = readSparsePolicy(repo)
+	}
+	var includeUnchanged C.int
+	if !hasConflicts && policyErr == nil && policy.enabled {
+		includeUnchanged = 1
+	}
+	var diff C.task_sparse_diff
+	if err := nativeError("walk sparse merge index", C.task_sparse_walk(&diff, before, after, current, 1, includeUnchanged)); err != nil {
 		return plan, err
+	}
+	defer C.task_sparse_diff_free(&diff)
+	// Native merge refuses staging anywhere unless it already equals the result.
+	// Check this before it can write MERGE_HEAD or produce source ODB objects.
+	if diff.staged_conflict_path != nil {
+		return plan, fmt.Errorf("merge would overwrite staged changes at %q", C.GoString(diff.staged_conflict_path))
 	}
 	if C.git_index_has_conflicts(current) != 0 {
 		return plan, errors.New("checkout requires an index without conflicts")
 	}
-	for _, name := range sparseIndexPaths(before, after, current) {
-		p, _ := cstring(name)
-		old, next, entry := C.git_index_get_bypath(before, p, 0), C.git_index_get_bypath(after, p, 0), C.git_index_get_bypath(current, p, 0)
-		omitted := sparseOmitted(policy, current, p)
-		wasOmitted := entry != nil && entry.flags_extended&C.GIT_INDEX_ENTRY_SKIP_WORKTREE != 0
-		free(p)
-		transition := next != nil && omitted != wasOmitted
-		if sparseEqual(old, next) && !transition {
-			continue
-		}
-		if !sparseEqual(entry, old) && !sparseEqual(entry, next) {
-			return plan, fmt.Errorf("checkout would overwrite staged changes at %q", name)
-		}
-		if err := sparseCheckClean(repo, entry, name, current); err != nil {
-			return plan, err
-		}
-		plan.updates = append(plan.updates, sparseUpdate{name, omitted})
-		_, presentErr := os.Lstat(filepath.Join(C.GoString(C.git_repository_workdir(repo)), filepath.FromSlash(name)))
-		if !omitted || presentErr == nil {
-			plan.selected = append(plan.selected, name)
-		} else if !errors.Is(presentErr, os.ErrNotExist) {
-			return plan, presentErr
+	if C.git_index_has_conflicts(after) != 0 {
+		return plan, ErrMergeConflict
+	}
+	if policyErr != nil {
+		return plan, policyErr
+	}
+	return planSparseIndexWithDiff(repo, policy, after, current, &diff)
+}
+
+func planSparseIndex(repo *C.git_repository, policy sparsePolicy, before, after, current *C.git_index) (sparsePlan, error) {
+	var plan sparsePlan
+	if C.git_index_has_conflicts(current) != 0 {
+		return plan, errors.New("checkout requires an index without conflicts")
+	}
+	var includeUnchanged C.int
+	if policy.enabled {
+		includeUnchanged = 1
+	}
+	var diff C.task_sparse_diff
+	if err := nativeError("walk sparse index", C.task_sparse_walk(&diff, before, after, current, 0, includeUnchanged)); err != nil {
+		return plan, err
+	}
+	defer C.task_sparse_diff_free(&diff)
+	return planSparseIndexWithDiff(repo, policy, after, current, &diff)
+}
+
+func planSparseIndexWithDiff(repo *C.git_repository, policy sparsePolicy, after, current *C.git_index, diff *C.task_sparse_diff) (sparsePlan, error) {
+	var plan sparsePlan
+	if diff.count > 0 {
+		workdir := C.GoString(C.git_repository_workdir(repo))
+		for _, item := range unsafe.Slice(diff.items, int(diff.count)) {
+			wasOmitted := item.entry != nil && item.entry.flags_extended&C.GIT_INDEX_ENTRY_SKIP_WORKTREE != 0
+			omitted := wasOmitted
+			if policy.enabled {
+				pathView := unsafe.String((*byte)(unsafe.Pointer(item.path)), int(item.path_len))
+				omitted = !policy.patterns.includes(pathView)
+			}
+			transition := item.has_next != 0 && omitted != wasOmitted
+			if item.changed == 0 && !transition {
+				continue
+			}
+			name := C.GoString(item.path)
+			if item.staged_conflict != 0 {
+				return plan, fmt.Errorf("checkout would overwrite staged changes at %q", name)
+			}
+			if err := sparseCheckClean(repo, workdir, item.entry, name, current); err != nil {
+				return plan, err
+			}
+			plan.updates = append(plan.updates, sparseUpdate{name, omitted})
+			_, presentErr := os.Lstat(filepath.Join(workdir, filepath.FromSlash(name)))
+			if !omitted || presentErr == nil {
+				plan.selected = append(plan.selected, name)
+			} else if !errors.Is(presentErr, os.ErrNotExist) {
+				return plan, presentErr
+			}
 		}
 	}
 	if err := validateWorktreeContent(repo, plan.selected); err != nil {
@@ -354,7 +724,7 @@ func planSparseIndex(repo *C.git_repository, before, after, current *C.git_index
 			smudge = append(smudge, u.path)
 		}
 	}
-	err = withAttributeIndex(repo, current, after, func() error {
+	err := withAttributeIndex(repo, current, after, func() error {
 		if err := validateOperationPaths(repo, smudge, "smudge", true); err != nil {
 			return err
 		}
@@ -367,6 +737,19 @@ func planSparseIndex(repo *C.git_repository, before, after, current *C.git_index
 // Temporarily mark only verified absent skipped entries for native merge's
 // safety diff. The native dry run must never write this borrowed index.
 func withSparseMergeFlags(repo *C.git_repository, index *C.git_index, f func() error) (err error) {
+	var candidates C.task_sparse_paths
+	if err := nativeError("scan sparse merge flags", C.task_sparse_collect_skip_candidates(&candidates, index)); err != nil {
+		return err
+	}
+	if candidates.count == 0 {
+		return f()
+	}
+	paths := make([]string, int(candidates.count))
+	for i, cpath := range unsafe.Slice(candidates.paths, int(candidates.count)) {
+		paths[i] = C.GoString(cpath)
+	}
+	C.task_sparse_paths_free(&candidates)
+
 	var marked []string
 	defer func() {
 		for _, path := range marked {
@@ -375,69 +758,78 @@ func withSparseMergeFlags(repo *C.git_repository, index *C.git_index, f func() e
 			free(p)
 		}
 	}()
-	for _, path := range sparseIndexPaths(index) {
-		p, _ := cstring(path)
-		e := C.git_index_get_bypath(index, p, 0)
-		if e != nil && e.flags_extended&C.GIT_INDEX_ENTRY_SKIP_WORKTREE != 0 && e.flags&C.GIT_INDEX_ENTRY_VALID == 0 {
-			_, statErr := os.Lstat(filepath.Join(C.GoString(C.git_repository_workdir(repo)), filepath.FromSlash(path)))
-			if errors.Is(statErr, os.ErrNotExist) {
-				if err := nativeError("mask absent sparse merge path", C.task_sparse_valid(index, p, 1)); err != nil {
-					free(p)
-					return err
-				}
-				marked = append(marked, path)
-			} else if statErr != nil {
-				free(p)
-				return statErr
+	workdir := C.GoString(C.git_repository_workdir(repo))
+	for _, path := range paths {
+		_, statErr := os.Lstat(filepath.Join(workdir, filepath.FromSlash(path)))
+		if errors.Is(statErr, os.ErrNotExist) {
+			p, _ := cstring(path)
+			maskErr := nativeError("mask absent sparse merge path", C.task_sparse_valid(index, p, 1))
+			free(p)
+			if maskErr != nil {
+				return maskErr
 			}
+			marked = append(marked, path)
+		} else if statErr != nil {
+			return statErr
 		}
-		free(p)
 	}
 	return f()
 }
 
 func copySparseIndex(source *C.git_index) (*C.git_index, error) {
 	var result *C.git_index
-	if err := nativeError("create index copy", C.git_index_new(&result)); err != nil {
+	if err := nativeError("copy index", C.task_copy_index(&result, source)); err != nil {
 		return nil, err
-	}
-	for i := C.size_t(0); i < C.git_index_entrycount(source); i++ {
-		if err := nativeError("copy index entry", C.git_index_add(result, C.git_index_get_byindex(source, i))); err != nil {
-			C.git_index_free(result)
-			return nil, err
-		}
 	}
 	return result, nil
 }
 
 func applySparseIndex(repo *C.git_repository, base *C.git_tree, after, current *C.git_index, plan sparsePlan) error {
-	visible, err := copySparseIndex(after)
-	if err != nil {
-		return err
-	}
-	defer C.git_index_free(visible)
-	for _, u := range plan.updates {
-		if u.omitted {
-			p, _ := cstring(u.path)
-			code := C.git_index_remove_bypath(visible, p)
-			free(p)
-			if code != C.GIT_ENOTFOUND {
-				if err := nativeError("omit sparse target", code); err != nil {
-					return err
+	if len(plan.selected) > 0 {
+		hasOmitted := false
+		for _, u := range plan.updates {
+			if u.omitted {
+				hasOmitted = true
+				break
+			}
+		}
+		visible := after
+		if hasOmitted {
+			var err error
+			visible, err = copySparseIndex(after)
+			if err != nil {
+				return err
+			}
+			defer C.git_index_free(visible)
+			for _, u := range plan.updates {
+				if u.omitted {
+					p, _ := cstring(u.path)
+					code := C.git_index_remove_bypath(visible, p)
+					free(p)
+					if code != C.GIT_ENOTFOUND {
+						if err := nativeError("omit sparse target", code); err != nil {
+							return err
+						}
+					}
 				}
 			}
 		}
-	}
-	if len(plan.selected) > 0 {
 		array := C.malloc(C.size_t(len(plan.selected)) * C.size_t(unsafe.Sizeof(uintptr(0))))
 		if array == nil {
 			return errors.New("allocate sparse paths")
 		}
 		defer C.free(array)
 		pointers := unsafe.Slice((**C.char)(array), len(plan.selected))
+		for i := range pointers {
+			pointers[i] = nil
+		}
+		defer func() {
+			for _, ptr := range pointers {
+				free(ptr)
+			}
+		}()
 		for i, p := range plan.selected {
 			pointers[i], _ = cstring(p)
-			defer free(pointers[i])
 		}
 		if err := nativeError("checkout sparse selection", C.task_sparse_checkout(repo, base, visible, (**C.char)(array), C.size_t(len(plan.selected)))); err != nil {
 			return err
@@ -480,11 +872,7 @@ func checkoutPreservingSparse(repo *C.git_repository, base, target *C.git_tree, 
 	if err := nativeError("refresh sparse index", C.git_index_read(current, 1)); err != nil {
 		return err
 	}
-	adapt := policy.enabled
-	for i := C.size_t(0); i < C.git_index_entrycount(current); i++ {
-		e := C.git_index_get_byindex(current, i)
-		adapt = adapt || e.flags&C.GIT_INDEX_ENTRY_VALID != 0 || e.flags_extended != 0
-	}
+	adapt := policy.enabled || C.task_index_has_sparse_flags(current) != 0
 	if !adapt {
 		return ordinary()
 	}
@@ -504,7 +892,7 @@ func checkoutPreservingSparse(repo *C.git_repository, base, target *C.git_tree, 
 	if err := nativeError("read sparse target", C.git_index_read_tree(after, target)); err != nil {
 		return err
 	}
-	plan, err := planSparseIndex(repo, before, after, current)
+	plan, err := planSparseIndex(repo, policy, before, after, current)
 	if err != nil {
 		return err
 	}

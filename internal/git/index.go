@@ -60,7 +60,11 @@ func (r *Repository) IndexEntries() ([]IndexEntry, error) {
 			return err
 		}
 		defer C.git_index_free(index)
-		for i := C.size_t(0); i < C.git_index_entrycount(index); i++ {
+		count := C.git_index_entrycount(index)
+		if count > 0 {
+			result = make([]IndexEntry, 0, int(count))
+		}
+		for i := C.size_t(0); i < count; i++ {
 			entry := C.git_index_get_byindex(index, i)
 			result = append(result, IndexEntry{
 				Path: C.GoString(entry.path), ID: objectID(&entry.id), Mode: uint32(entry.mode),

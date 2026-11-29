@@ -117,8 +117,11 @@ func (r *Repository) TreeChanges(before, after ID, limit int) (changes []TreeCha
 				Mode: uint32(C.git_tree_entry_filemode_raw(e)),
 			}
 		}
-		for _, change := range buf[:n] {
-			changes = append(changes, TreeChange{Before: entry(change.before), After: entry(change.after)})
+		if n > 0 {
+			changes = make([]TreeChange, 0, n)
+			for _, change := range buf[:n] {
+				changes = append(changes, TreeChange{Before: entry(change.before), After: entry(change.after)})
+			}
 		}
 		complete = true
 		return nil
@@ -142,12 +145,16 @@ func (r *Repository) CommitInfo(revision ID) (CommitInfo, error) {
 			return err
 		}
 		defer C.git_commit_free(commit)
-		if C.git_commit_parentcount(commit) == 0 && strings.Contains(C.GoString(C.git_commit_raw_header(commit)), "\nparent ") {
+		parentCount := C.git_commit_parentcount(commit)
+		if parentCount == 0 && strings.Contains(C.GoString(C.git_commit_raw_header(commit)), "\nparent ") {
 			return fmt.Errorf("shallow history at %s", revision)
 		}
 		result.Time = time.Unix(int64(C.git_commit_time(commit)), 0).UTC()
-		for i := C.uint(0); i < C.git_commit_parentcount(commit); i++ {
-			result.Parents = append(result.Parents, objectID(C.git_commit_parent_id(commit, i)))
+		if parentCount > 0 {
+			result.Parents = make([]ID, 0, int(parentCount))
+			for i := C.uint(0); i < parentCount; i++ {
+				result.Parents = append(result.Parents, objectID(C.git_commit_parent_id(commit, i)))
+			}
 		}
 		return nil
 	})

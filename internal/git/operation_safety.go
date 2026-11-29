@@ -163,8 +163,9 @@ func changedOperationPaths(repo *C.git_repository, base, target *C.git_tree) ([]
 		return nil, err
 	}
 	defer C.git_diff_free(diff)
-	paths := []string{}
-	for i := C.size_t(0); i < C.git_diff_num_deltas(diff); i++ {
+	count := C.git_diff_num_deltas(diff)
+	paths := make([]string, 0, int(count))
+	for i := C.size_t(0); i < count; i++ {
 		delta := C.git_diff_get_delta(diff, i)
 		// Deletions require no smudge transformation, but checkout safety may need
 		// to clean the existing file before deciding whether it can remove it.

@@ -203,8 +203,11 @@ func (r *Repository) MergeBases(a, b ID) ([]ID, error) {
 		if err := nativeError("find merge bases", code); err != nil {
 			return err
 		}
-		for _, id := range unsafe.Slice(ids.ids, int(ids.count)) {
-			result = append(result, objectID(&id))
+		if ids.count > 0 {
+			result = make([]ID, 0, int(ids.count))
+			for _, id := range unsafe.Slice(ids.ids, int(ids.count)) {
+				result = append(result, objectID(&id))
+			}
 		}
 		return nil
 	})
@@ -226,8 +229,9 @@ func commitTree(repo *C.git_repository, revision ID) (*C.git_tree, error) {
 }
 
 func treeEntries(tree *C.git_tree) []TreeEntry {
-	result := make([]TreeEntry, 0, int(C.git_tree_entrycount(tree)))
-	for i := C.size_t(0); i < C.git_tree_entrycount(tree); i++ {
+	count := C.git_tree_entrycount(tree)
+	result := make([]TreeEntry, 0, int(count))
+	for i := C.size_t(0); i < count; i++ {
 		entry := C.git_tree_entry_byindex(tree, i)
 		result = append(result, TreeEntry{
 			Name: C.GoString(C.git_tree_entry_name(entry)),
@@ -488,26 +492,31 @@ func (r *Repository) Status(includeIgnored bool) ([]Change, error) {
 			return err
 		}
 		defer C.git_status_list_free(list)
-		for i := C.size_t(0); i < C.git_status_list_entrycount(list); i++ {
-			entry := C.git_status_byindex(list, i)
-			delta := entry.index_to_workdir
-			if delta == nil {
-				delta = entry.head_to_index
-			}
-			if delta == nil {
-				return errors.New("status entry has no path")
-			}
-			path := C.GoString(delta.old_file.path)
-			status := Status(entry.status)
-			tracked := C.git_index_get_bypath(index, delta.old_file.path, 0)
-			if tracked != nil && tracked.flags_extended&C.GIT_INDEX_ENTRY_SKIP_WORKTREE != 0 {
-				if _, err := os.Lstat(filepath.Join(C.GoString(C.git_repository_workdir(repo)), filepath.FromSlash(path))); errors.Is(err, os.ErrNotExist) {
-					// Absence is intentional, but staged deltas remain visible.
-					status &^= WorktreeDeleted
+		count := C.git_status_list_entrycount(list)
+		if count > 0 {
+			result = make([]Change, 0, int(count))
+			workdir := C.GoString(C.git_repository_workdir(repo))
+			for i := C.size_t(0); i < count; i++ {
+				entry := C.git_status_byindex(list, i)
+				delta := entry.index_to_workdir
+				if delta == nil {
+					delta = entry.head_to_index
 				}
-			}
-			if status != 0 {
-				result = append(result, Change{Path: path, Status: status})
+				if delta == nil {
+					return errors.New("status entry has no path")
+				}
+				path := C.GoString(delta.old_file.path)
+				status := Status(entry.status)
+				tracked := C.git_index_get_bypath(index, delta.old_file.path, 0)
+				if tracked != nil && tracked.flags_extended&C.GIT_INDEX_ENTRY_SKIP_WORKTREE != 0 {
+					if _, err := os.Lstat(filepath.Join(workdir, filepath.FromSlash(path))); errors.Is(err, os.ErrNotExist) {
+						// Absence is intentional, but staged deltas remain visible.
+						status &^= WorktreeDeleted
+					}
+				}
+				if status != 0 {
+					result = append(result, Change{Path: path, Status: status})
+				}
 			}
 		}
 		return readableDirectories(repo, index, includeIgnored)
