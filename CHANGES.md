@@ -1,5 +1,10 @@
 # Changes
 
+## v0.6.0 — 2026-11-29
+
+- feat: teach `tasks run` to accept multiple task numbers (`tasks run NUMBER [NUMBER ...]`) and run them serially in order.
+- feat: teach `tasks edit` to accept `--title`, `--body`, and `--body-file` (including `-` for stdin) for non-interactive title and description updates.
+
 ## v0.5.0 — 2026-11-28
 
 - feat: emit [OSC 7501 terminal program status](https://mitchellh.com/writing/program-status-osc7501) (`working`, `done`, `error`, `clear`) via tmux passthrough during `tasks run` and `tasks go` invocations. [Program status reporting can be configured](https://github.com/wincent/tasks/blob/v0.5.0/docs/usage/configuration.md#terminal-status) via `terminal.status` in `$XDG_CONFIG_HOME/tasks/config.yml` and the `TASKS_TERMINAL_STATUS` environment variable.
