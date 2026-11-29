@@ -1,6 +1,6 @@
 # TASKS-117: Streamline `tasks run` help
 
-Status: active
+Status: merged
 
 ## Description
 
