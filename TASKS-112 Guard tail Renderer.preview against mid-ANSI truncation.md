@@ -1,6 +1,6 @@
 # TASKS-112: Guard tail Renderer.preview against mid-ANSI truncation
 
-Status: open
+Status: active
 
 ## Description
 
