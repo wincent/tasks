@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -668,5 +669,48 @@ func TestNativeEncodingLargeAndStatefulContent(t *testing.T) {
 				t.Fatalf("clean mismatch: got %d bytes, want %d: %v", len(clean), len(tt.utf8), err)
 			}
 		})
+	}
+}
+
+func TestNativeEncodingConcurrentConversions(t *testing.T) {
+	t.Parallel()
+	const workers = 8
+	const iterations = 16
+	repos := make([]*Repository, workers)
+	for i := range workers {
+		repo, root := fixture(t, false)
+		// SHIFT-JIS has core.checkRoundtripEncoding enabled by default,
+		// exercising both clean and recursive smudge conversions.
+		writeFile(t, filepath.Join(root, ".gitattributes"), []byte("content.txt working-tree-encoding=SHIFT-JIS -text\n"))
+		repos[i] = repo
+	}
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(repo *Repository) {
+			defer wg.Done()
+			for range iterations {
+				id, err := repo.WriteWorktreeBlob("content.txt", []byte("\x82\xa0\n"))
+				if err != nil {
+					errs <- err
+					return
+				}
+				got, err := repo.Blob(id)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if string(got) != "あ\n" {
+					errs <- fmt.Errorf("clean mismatch: %x", got)
+					return
+				}
+			}
+		}(repos[i])
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
 	}
 }

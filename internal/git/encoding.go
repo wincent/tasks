@@ -7,6 +7,9 @@ package git
 #include <git2/sys/errors.h>
 #include <iconv.h>
 #include <errno.h>
+#ifdef __APPLE__
+#include <pthread.h>
+#endif
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -203,6 +206,48 @@ static int task_encoding_valid_utf8(const char *data, size_t size) {
     return 1;
 }
 
+#ifdef __APPLE__
+// macOS 14+ system libiconv guards iconv_open/iconv_close with a process-wide
+// pthread_rwlock_t that can lose wakeups when waiting threads receive signals
+// (including Go's SIGURG preemption and SIGCHLD). Serialize open/close with a
+// mutex while keeping iconv() and iconvctl() outside the lock.
+static pthread_mutex_t task_iconv_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static iconv_t task_iconv_open(const char *tocode, const char *fromcode) {
+    int lock_err = pthread_mutex_lock(&task_iconv_mutex);
+    if (lock_err != 0) {
+        errno = lock_err;
+        return (iconv_t)-1;
+    }
+    iconv_t cd = iconv_open(tocode, fromcode);
+    int saved_errno = errno;
+    pthread_mutex_unlock(&task_iconv_mutex);
+    errno = saved_errno;
+    return cd;
+}
+
+static int task_iconv_close(iconv_t cd) {
+    int lock_err = pthread_mutex_lock(&task_iconv_mutex);
+    if (lock_err != 0) {
+        errno = lock_err;
+        return -1;
+    }
+    int result = iconv_close(cd);
+    int saved_errno = errno;
+    pthread_mutex_unlock(&task_iconv_mutex);
+    errno = saved_errno;
+    return result;
+}
+#else
+static iconv_t task_iconv_open(const char *tocode, const char *fromcode) {
+    return iconv_open(tocode, fromcode);
+}
+
+static int task_iconv_close(iconv_t cd) {
+    return iconv_close(cd);
+}
+#endif
+
 // Buffers allocated here are always freed here, never passed off as git_buf
 // allocations. Use the public writestream ABI to deliver converted bytes.
 static int task_encoding_convert(char **output, size_t *output_size,
@@ -228,9 +273,9 @@ static int task_encoding_convert(char **output, size_t *output_size,
     } else if (task_encoding_utf(to, "16BE-BOM")) {
         to = "UTF-16BE"; bom = "\xfe\xff"; prefix = 2;
     }
-    converter = iconv_open(to, from);
+    converter = task_iconv_open(to, from);
     if (converter == (iconv_t)-1)
-        converter = iconv_open(task_encoding_fallback(to), task_encoding_fallback(from));
+        converter = task_iconv_open(task_encoding_fallback(to), task_encoding_fallback(from));
     if (converter == (iconv_t)-1)
         return task_encoding_error(p, "host iconv does not support this conversion");
 #ifdef __APPLE__
@@ -238,14 +283,14 @@ static int task_encoding_convert(char **output, size_t *output_size,
     // instead of silently substituting a replacement character.
     int invalid_is_error = 1;
     if (iconvctl(converter, ICONV_SET_ILSEQ_INVALID, &invalid_is_error)) {
-        iconv_close(converter);
+        task_iconv_close(converter);
         return task_encoding_error(p, "cannot enable strict host iconv conversion");
     }
 #endif
-    if (size > SIZE_MAX - 32) { iconv_close(converter); return task_encoding_oom(); }
+    if (size > SIZE_MAX - 32) { task_iconv_close(converter); return task_encoding_oom(); }
     capacity = size + 32;
     buffer = malloc(capacity);
-    if (!buffer) { iconv_close(converter); return task_encoding_oom(); }
+    if (!buffer) { task_iconv_close(converter); return task_encoding_oom(); }
     if (prefix) memcpy(buffer, bom, prefix);
     used = prefix;
     for (;;) {
@@ -257,24 +302,27 @@ static int task_encoding_convert(char **output, size_t *output_size,
         used = out - buffer;
         if (count != (size_t)-1) {
             if (count) {
-                free(buffer); iconv_close(converter);
+                free(buffer); task_iconv_close(converter);
                 return task_encoding_error(p, "non-reversible host iconv conversion");
             }
             break;
         }
         if (errno != E2BIG) {
-            free(buffer); iconv_close(converter);
+            free(buffer); task_iconv_close(converter);
             return task_encoding_error(p, "invalid or unrepresentable input for conversion");
         }
         if (capacity > SIZE_MAX / 2) {
-            free(buffer); iconv_close(converter); return task_encoding_oom();
+            free(buffer); task_iconv_close(converter); return task_encoding_oom();
         }
         capacity *= 2;
         char *grown = realloc(buffer, capacity);
-        if (!grown) { free(buffer); iconv_close(converter); return task_encoding_oom(); }
+        if (!grown) { free(buffer); task_iconv_close(converter); return task_encoding_oom(); }
         buffer = grown;
     }
-    iconv_close(converter);
+    if (task_iconv_close(converter) != 0) {
+        free(buffer);
+        return task_encoding_error(p, "cannot close host iconv converter");
+    }
     if (clean && !task_encoding_valid_utf8(buffer, used)) {
         free(buffer);
         return task_encoding_error(p, "invalid Unicode scalar in converted content");
