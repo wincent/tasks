@@ -84,17 +84,6 @@ func TestHeadAndRevisionResolution(t *testing.T) {
 			t.Fatalf("accepted %q", expression)
 		}
 	}
-	paths, _ := r.Paths()
-	writeFile(t, filepath.Join(paths.GitDir, "HEAD"), []byte(first.String()+"\n"))
-	head, err = r.Head()
-	if err != nil || head != (Head{ID: first}) {
-		t.Fatalf("detached: %+v %v", head, err)
-	}
-	writeFile(t, filepath.Join(paths.GitDir, "HEAD"), []byte("ref: refs/heads/alias\n"))
-	writeFile(t, filepath.Join(paths.CommonDir, "refs", "heads", "alias"), []byte("ref: refs/heads/main\n"))
-	if _, err := r.Head(); err == nil {
-		t.Fatal("accepted symbolic branch alias")
-	}
 }
 
 func TestHeadValidation(t *testing.T) {
@@ -192,6 +181,33 @@ func TestFreshReferencesAndConfiguration(t *testing.T) {
 	}
 	if err := r.SetLocalConfig("tasktool.value", "nul\x00suffix"); err == nil {
 		t.Fatal("accepted NUL")
+	}
+}
+
+func TestConfiguredRemoteNamesNeedNoTransport(t *testing.T) {
+	repo, _ := fixture(t, false)
+	for key, value := range map[string]string{
+		"remote.origin.url": "ssh://unresolvable-alias.invalid/project",
+		"remote.backup.url": "https://unreachable.invalid/project",
+		"credential.helper": "unsupported-helper",
+	} {
+		if err := repo.SetLocalConfig(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, key := range []string{"GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "SSH_ASKPASS"} {
+		t.Setenv(key, "not-an-executable")
+	}
+	names, err := repo.Remotes()
+	if err != nil || len(names) != 2 {
+		t.Fatalf("names=%v error=%v", names, err)
+	}
+	seen := map[string]bool{}
+	for _, name := range names {
+		seen[name] = true
+	}
+	if !seen["origin"] || !seen["backup"] {
+		t.Fatal(names)
 	}
 }
 

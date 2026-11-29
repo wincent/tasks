@@ -111,14 +111,20 @@ func TestProtectedBareRepositoryCommandIncludesAndPrecedence(t *testing.T) {
 		t.Fatal(err)
 	}
 	repo.Close()
-	// A repo-dependent include is not active in the protected-config pass.
+	// Repo-dependent includes (both nested and direct) are not active in the
+	// protected-config pass and cannot relax bare discovery policy.
+	conditional := filepath.Join(filepath.Dir(file), "conditional")
 	writeFile(t, file, []byte("[includeIf \"onbranch:main\"]\npath = conditional\n"))
-	writeFile(t, filepath.Join(filepath.Dir(file), "conditional"), []byte("[safe]\nbareRepository = all\n"))
+	writeFile(t, conditional, []byte("[safe]\nbareRepository = all\n"))
 	t.Setenv("GIT_CONFIG_PARAMETERS", "")
-	injectConfiguration(t, [2]string{"safe.bareRepository", "explicit"}, [2]string{"include.path", file})
-	if repo, err := Open(root); err == nil {
-		repo.Close()
-		t.Fatal("conditional ordinary configuration relaxed protected policy")
+	for _, entry := range [][2]string{{"include.path", file}, {"includeIf.gitdir:.path", conditional}} {
+		injectConfiguration(t, [2]string{"safe.bareRepository", "explicit"}, entry)
+		if repo, err := Open(root); err == nil {
+			repo.Close()
+			t.Fatalf("conditional ordinary configuration (%s) relaxed protected policy", entry[0])
+		} else if !strings.Contains(err.Error(), "safe.bareRepository") {
+			t.Fatalf("wrong discovery policy error for %s: %v", entry[0], err)
+		}
 	}
 	for _, value := range []string{"", "EXPLICIT", "secret-invalid-policy"} {
 		injectConfiguration(t, [2]string{"safe.bareRepository", value}, [2]string{"safe.bareRepository", "all"})

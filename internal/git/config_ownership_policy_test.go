@@ -196,34 +196,3 @@ func TestCommandOwnershipPolicyLeavesFilePolicyAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-
-func TestCommandProtectedAndRepositoryConditionalContextsRemainDistinct(t *testing.T) {
-	repo, _ := fixture(t, false)
-	dir := t.TempDir()
-	top, nested := filepath.Join(dir, "top"), filepath.Join(dir, "nested")
-	writeCommandInclude(t, top, "[include]\npath = nested\n[tasktool]\nvalue = after\n")
-	writeCommandInclude(t, nested, "[includeIf \"onbranch:main\"]\npath = branch\n[includeIf \"onbranch:not-main\"]\npath = malformed\n")
-	writeCommandInclude(t, filepath.Join(dir, "branch"), "[safe]\ndirectory =\n[tasktool]\nvalue = conditional\n")
-	writeCommandInclude(t, filepath.Join(dir, "malformed"), "[malformed")
-	injectConfiguration(t, [2]string{"include.path", top})
-	t.Setenv("GIT_CONFIG_PARAMETERS", "")
-	prepared, err := prepareEnvironmentConfiguration()
-	if err != nil {
-		t.Fatal("repo-dependent policy treated as protected", err)
-	}
-	defer prepared.close()
-	// Retain the original real-file origin and directives, not their new text.
-	writeCommandInclude(t, nested, "[safe]\ndirectory = *\n")
-	if err := prepared.apply(repo.ptr); err != nil {
-		t.Fatal(err)
-	}
-	view := preparedConfigurationView(repo, prepared)
-	if got, err := view.Config("safe.directory"); err != nil || got != "" {
-		t.Fatal("ordinary conditional config missing", got, err)
-	}
-	entries, err := view.configEntries("tasktool.value")
-	want := []configurationEntry{{"tasktool.value", "conditional"}, {"tasktool.value", "after"}}
-	if err != nil || !reflect.DeepEqual(entries, want) {
-		t.Fatalf("conditional inline ordering: %#v %v", entries, err)
-	}
-}

@@ -9,15 +9,43 @@ import (
 )
 
 func TestCommandConditionsMatchWithoutReadingFalseTargets(t *testing.T) {
-	for _, mode := range []string{"gitdir", "gitdir-relative", "gitdir-directory", "gitdir-empty", "gitdir-false", "gitdir-insensitive", "gitdir-insensitive-empty", "branch", "branch-directory", "branch-empty", "branch-false", "detached", "non-head-symbolic", "unknown", "hasconfig"} {
-		t.Run(mode, func(t *testing.T) {
+	cases := []struct {
+		mode   string
+		frozen bool
+	}{
+		{mode: "gitdir"},
+		{mode: "gitdir-relative"},
+		{mode: "gitdir-directory"},
+		{mode: "gitdir-empty"},
+		{mode: "gitdir-false"},
+		{mode: "gitdir-insensitive"},
+		{mode: "gitdir-insensitive-empty"},
+		{mode: "branch"},
+		{mode: "branch", frozen: true},
+		{mode: "branch-directory"},
+		{mode: "branch-empty"},
+		{mode: "branch-empty", frozen: true},
+		{mode: "branch-false"},
+		{mode: "detached"},
+		{mode: "detached", frozen: true},
+		{mode: "non-head-symbolic"},
+		{mode: "non-head-symbolic", frozen: true},
+		{mode: "unknown"},
+		{mode: "hasconfig"},
+	}
+	for _, tc := range cases {
+		name := tc.mode
+		if tc.frozen {
+			name += "-frozen"
+		}
+		t.Run(name, func(t *testing.T) {
 			repo, root := fixture(t, false)
 			paths, err := repo.Paths()
 			if err != nil {
 				t.Fatal(err)
 			}
 			condition, active := "", true
-			switch mode {
+			switch tc.mode {
 			case "gitdir":
 				condition = "gitdir:" + filepath.Clean(paths.GitDir)
 			case "gitdir-relative":
@@ -54,13 +82,20 @@ func TestCommandConditionsMatchWithoutReadingFalseTargets(t *testing.T) {
 				// branch/gitdir conditions that do not read false targets.
 				condition, active = "hasconfig:remote.*.url:*", false
 			}
-			target := filepath.Join(t.TempDir(), "target")
+			dir := t.TempDir()
+			target := filepath.Join(dir, "target")
 			contents := "[malformed secret target"
 			if active {
 				contents = "[tasktool]\ncondition = matched\n"
 			}
 			writeCommandInclude(t, target, contents)
-			injectConfiguration(t, [2]string{"includeIf." + condition + ".path", target})
+			if tc.frozen {
+				top := filepath.Join(dir, "top")
+				writeCommandInclude(t, top, "[includeIf \""+condition+"\"]\npath = target\n")
+				injectConfiguration(t, [2]string{"include.path", top})
+			} else {
+				injectConfiguration(t, [2]string{"includeIf." + condition + ".path", target})
+			}
 			t.Setenv("GIT_CONFIG_PARAMETERS", "")
 			temp := t.TempDir()
 			t.Setenv("TMPDIR", temp)
@@ -68,7 +103,7 @@ func TestCommandConditionsMatchWithoutReadingFalseTargets(t *testing.T) {
 			if opened != nil {
 				defer opened.Close()
 			}
-			if mode == "hasconfig" {
+			if tc.mode == "hasconfig" {
 				if err == nil || strings.Contains(err.Error(), "secret") {
 					t.Fatalf("malformed false hasconfig target must fail without leaking content: %v", err)
 				}
@@ -83,6 +118,38 @@ func TestCommandConditionsMatchWithoutReadingFalseTargets(t *testing.T) {
 			}
 			if entries, err := os.ReadDir(temp); err != nil || len(entries) != 0 {
 				t.Fatal("condition parser left temporary inputs", entries, err)
+			}
+		})
+	}
+}
+
+func TestFrozenFileGitdirConditionRetainsOrigin(t *testing.T) {
+	repo, _ := fixture(t, false)
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(paths.GitDir)
+	top := filepath.Join(dir, "command-include")
+	target := filepath.Join(dir, "conditional-values")
+	writeCommandInclude(t, target, "[tasktool]\ncondition = matched\n")
+	for _, prefix := range []string{"gitdir:", "gitdir/i:"} {
+		t.Run(prefix, func(t *testing.T) {
+			writeCommandInclude(t, top, "[includeIf \""+prefix+"./"+filepath.Base(paths.GitDir)+"\"]\npath = conditional-values\n")
+			injectConfiguration(t, [2]string{"include.path", top})
+			t.Setenv("GIT_CONFIG_PARAMETERS", "")
+			prepared, err := prepareEnvironmentConfiguration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer prepared.close()
+			writeCommandInclude(t, top, "[malformed")
+			if err := prepared.apply(repo.ptr); err != nil {
+				t.Fatal(err)
+			}
+			view := preparedConfigurationView(repo, prepared)
+			if got, err := view.Config("tasktool.condition"); err != nil || got != "matched" {
+				t.Fatal("relative condition or target lost real origin", got, err)
 			}
 		})
 	}
@@ -214,57 +281,76 @@ func TestCommandConditionalOrderingOriginsAndIsolation(t *testing.T) {
 }
 
 func TestCommandConditionalsDoNotEnterProtectedPolicy(t *testing.T) {
-	repo, _ := fixture(t, false)
-	target := filepath.Join(t.TempDir(), "conditional")
-	writeCommandInclude(t, target, "[safe]\ndirectory = *\nbareRepository = all\n[tasktool]\ncondition = matched\n")
-	injectConfiguration(t, [2]string{"safe.bareRepository", "explicit"})
-	t.Setenv("GIT_CONFIG_PARAMETERS", "")
-	baseline, err := prepareEnvironmentConfiguration()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer baseline.close()
-	ownerBefore, err := baseline.protectedValues("safe.directory")
-	if err != nil {
-		t.Fatal(err)
-	}
-	injectConfiguration(t, [2]string{"safe.bareRepository", "explicit"}, [2]string{"includeIf.onbranch:main.path", target})
-	prepared, err := prepareEnvironmentConfiguration()
-	if err != nil {
-		t.Fatal("repository-dependent ownership value rejected as unconditional", err)
-	}
-	defer prepared.close()
-	if values, err := prepared.protectedValues("safe.directory"); err != nil || !reflect.DeepEqual(values, ownerBefore) {
-		t.Fatal("conditional ownership value promoted to protected policy", values, err)
-	}
-	if values, err := prepared.protectedValues("safe.barerepository"); err != nil || len(values) == 0 || values[len(values)-1] == nil || *values[len(values)-1] != "explicit" {
-		t.Fatal("conditional bare policy promoted to protected policy", values, err)
-	}
-	// The prepared directive is immutable even if command inputs change.
-	injectConfiguration(t, [2]string{"includeIf.onbranch:main.path", "/secret-replacement"})
-	if err := prepared.apply(repo.ptr); err != nil {
-		t.Fatal(err)
-	}
-	view := preparedConfigurationView(repo, prepared)
-	for key, want := range map[string]string{"safe.directory": "*", "safe.barerepository": "all", "tasktool.condition": "matched"} {
-		if got, err := view.Config(key); err != nil || got != want {
-			t.Fatal("ordinary conditional value missing", key, got, err)
+	t.Run("direct", func(t *testing.T) {
+		repo, _ := fixture(t, false)
+		target := filepath.Join(t.TempDir(), "conditional")
+		writeCommandInclude(t, target, "[safe]\ndirectory = *\nbareRepository = all\n[tasktool]\ncondition = matched\n")
+		injectConfiguration(t, [2]string{"safe.bareRepository", "explicit"})
+		t.Setenv("GIT_CONFIG_PARAMETERS", "")
+		baseline, err := prepareEnvironmentConfiguration()
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-}
+		defer baseline.close()
+		ownerBefore, err := baseline.protectedValues("safe.directory")
+		if err != nil {
+			t.Fatal(err)
+		}
+		injectConfiguration(t, [2]string{"safe.bareRepository", "explicit"}, [2]string{"includeIf.onbranch:main.path", target})
+		prepared, err := prepareEnvironmentConfiguration()
+		if err != nil {
+			t.Fatal("repository-dependent ownership value rejected as unconditional", err)
+		}
+		defer prepared.close()
+		if values, err := prepared.protectedValues("safe.directory"); err != nil || !reflect.DeepEqual(values, ownerBefore) {
+			t.Fatal("conditional ownership value promoted to protected policy", values, err)
+		}
+		if values, err := prepared.protectedValues("safe.barerepository"); err != nil || len(values) == 0 || values[len(values)-1] == nil || *values[len(values)-1] != "explicit" {
+			t.Fatal("conditional bare policy promoted to protected policy", values, err)
+		}
+		// The prepared directive is immutable even if command inputs change.
+		injectConfiguration(t, [2]string{"includeIf.onbranch:main.path", "/secret-replacement"})
+		if err := prepared.apply(repo.ptr); err != nil {
+			t.Fatal(err)
+		}
+		view := preparedConfigurationView(repo, prepared)
+		for key, want := range map[string]string{"safe.directory": "*", "safe.barerepository": "all", "tasktool.condition": "matched"} {
+			if got, err := view.Config(key); err != nil || got != want {
+				t.Fatal("ordinary conditional value missing", key, got, err)
+			}
+		}
+	})
 
-func TestCommandConditionalCannotRelaxBareDiscoveryPolicy(t *testing.T) {
-	_, root := fixture(t, true)
-	target := filepath.Join(t.TempDir(), "target")
-	writeCommandInclude(t, target, "[safe]\nbareRepository = all\n")
-	injectConfiguration(t, [2]string{"safe.bareRepository", "explicit"}, [2]string{"includeIf.gitdir:.path", target})
-	t.Setenv("GIT_CONFIG_PARAMETERS", "")
-	if opened, err := Open(root); err == nil {
-		opened.Close()
-		t.Fatal("conditional target relaxed protected bare discovery policy")
-	} else if !strings.Contains(err.Error(), "safe.bareRepository") {
-		t.Fatal("wrong discovery policy error", err)
-	}
+	t.Run("nested-include", func(t *testing.T) {
+		repo, _ := fixture(t, false)
+		dir := t.TempDir()
+		top, nested := filepath.Join(dir, "top"), filepath.Join(dir, "nested")
+		writeCommandInclude(t, top, "[include]\npath = nested\n[tasktool]\nvalue = after\n")
+		writeCommandInclude(t, nested, "[includeIf \"onbranch:main\"]\npath = branch\n[includeIf \"onbranch:not-main\"]\npath = malformed\n")
+		writeCommandInclude(t, filepath.Join(dir, "branch"), "[safe]\ndirectory =\n[tasktool]\nvalue = conditional\n")
+		writeCommandInclude(t, filepath.Join(dir, "malformed"), "[malformed")
+		injectConfiguration(t, [2]string{"include.path", top})
+		t.Setenv("GIT_CONFIG_PARAMETERS", "")
+		prepared, err := prepareEnvironmentConfiguration()
+		if err != nil {
+			t.Fatal("repo-dependent policy treated as protected", err)
+		}
+		defer prepared.close()
+		// Retain the original real-file origin and directives, not their new text.
+		writeCommandInclude(t, nested, "[safe]\ndirectory = *\n")
+		if err := prepared.apply(repo.ptr); err != nil {
+			t.Fatal(err)
+		}
+		view := preparedConfigurationView(repo, prepared)
+		if got, err := view.Config("safe.directory"); err != nil || got != "" {
+			t.Fatal("ordinary conditional config missing", got, err)
+		}
+		entries, err := view.configEntries("tasktool.value")
+		want := []configurationEntry{{"tasktool.value", "conditional"}, {"tasktool.value", "after"}}
+		if err != nil || !reflect.DeepEqual(entries, want) {
+			t.Fatalf("conditional inline ordering: %#v %v", entries, err)
+		}
+	})
 }
 
 func TestCommandConditionalInitUsesRepositoryContext(t *testing.T) {

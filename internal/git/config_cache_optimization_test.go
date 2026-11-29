@@ -8,8 +8,8 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
-	"sync"
 	"testing"
+	"time"
 )
 
 func TestConfigurationEffectiveCacheInvalidation(t *testing.T) {
@@ -145,7 +145,8 @@ func TestConfigurationEffectiveCacheInvalidation(t *testing.T) {
 		t.Fatalf("branch switch did not invalidate cache: %+v", work)
 	}
 
-	// Switching back onto main sees the malformed file and invalidates cache.
+	// Switching back onto main sees the malformed file, invalidates cache,
+	// and refuses both read and write operations without mutating local config.
 	writeCommandInclude(t, filepath.Join(paths.GitDir, "HEAD"), "ref: refs/heads/main\n")
 	if _, err := repo.Config("tasktool.branch"); err == nil {
 		t.Fatal("malformed active include was bypassed by cache")
@@ -153,7 +154,16 @@ func TestConfigurationEffectiveCacheInvalidation(t *testing.T) {
 	if repo.configuration.cached != nil {
 		t.Fatal("failed apply retained stale cached config")
 	}
+	if _, err := repo.Paths(); err == nil {
+		t.Fatal("Paths bypassed fresh malformed include")
+	}
+	if err := repo.SetLocalConfig("tasktool.mustnotwrite", "bad"); err == nil {
+		t.Fatal("local mutation bypassed fresh malformed include")
+	}
 	writeCommandInclude(t, branchLeaf, "[tasktool]\nbranch = recovered\n")
+	if _, err := repo.Config("tasktool.mustnotwrite"); !HasCode(err, NotFound) {
+		t.Fatalf("refused mutation changed local configuration: %v", err)
+	}
 	if got, err := repo.Config("tasktool.branch"); err != nil || got != "recovered" {
 		t.Fatalf("recovery after malformed include: %q %v", got, err)
 	}
@@ -172,6 +182,221 @@ func TestConfigurationEffectiveCacheInvalidation(t *testing.T) {
 		if got, err := repo.Config("tasktool.branch"); err != nil || got != "recovered" {
 			t.Fatalf("recovery after chmod: %q %v", got, err)
 		}
+	}
+}
+
+func TestConfigurationEffectiveOperationWork(t *testing.T) {
+	for _, mode := range []string{"ordinary", "command", "empty-command-include", "worktree", "empty-worktree"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("GIT_CONFIG_COUNT", "0")
+			t.Setenv("GIT_CONFIG_PARAMETERS", "")
+			setup := time.Now()
+			repo, root := fixture(t, false)
+			paths, err := repo.Paths()
+			if err != nil {
+				t.Fatal(err)
+			}
+			leaf := filepath.Join(t.TempDir(), "leaf")
+			writeCommandInclude(t, leaf, "[tasktool]\nvalue = ordinary\n")
+			if err := repo.SetLocalConfig("include.path", leaf); err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case "command":
+				injectConfiguration(t, [2]string{"tasktool.value", "command"})
+			case "empty-command-include":
+				empty := filepath.Join(t.TempDir(), "empty")
+				writeCommandInclude(t, empty, "")
+				injectConfiguration(t, [2]string{"include.path", empty})
+			case "worktree", "empty-worktree":
+				if err := repo.SetLocalConfig("extensions.worktreeConfig", "true"); err != nil {
+					t.Fatal(err)
+				}
+				contents := ""
+				if mode == "worktree" {
+					contents = "[tasktool]\nvalue = worktree\n"
+				}
+				writeCommandInclude(t, filepath.Join(paths.GitDir, "config.worktree"), contents)
+			}
+			setupTime := time.Since(setup)
+			start := time.Now()
+			opened, err := Open(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer opened.Close()
+			openTime := time.Since(start)
+			var work configurationWork
+			opened.configuration.work = &work
+			parses := parseCacheCount(&opened.configuration.parsedFiles)
+			start = time.Now()
+			for range 2 {
+				if got, err := opened.Paths(); err != nil || got != paths {
+					t.Fatalf("paths changed: %+v %v", got, err)
+				}
+			}
+			want := "ordinary"
+			if mode == "command" || mode == "worktree" {
+				want = mode
+			}
+			if got, err := opened.Config("tasktool.value"); err != nil || got != want {
+				t.Fatalf("value = %q, want %q: %v", got, want, err)
+			}
+			operationTime := time.Since(start)
+			if work.paths != 2 || work.evaluations != 0 || work.assemblies != 0 || work.nativeRecords != 0 || work.reads < 6 {
+				t.Fatalf("unexpected cached operation work: %+v", work)
+			}
+			// Modifying an active ordinary source invalidates the cached
+			// effective configuration and triggers one fresh re-evaluation and
+			// native overlay assembly.
+			work = configurationWork{}
+			writeCommandInclude(t, leaf, "[tasktool]\nvalue = ordinary-updated\n")
+			updatedWant := "ordinary-updated"
+			if mode == "command" || mode == "worktree" {
+				updatedWant = mode
+			}
+			if got, err := opened.Config("tasktool.value"); err != nil || got != updatedWant {
+				t.Fatalf("updated value = %q, want %q: %v", got, updatedWant, err)
+			}
+			evaluations := uint64(2)
+			if mode == "ordinary" {
+				evaluations = 1
+			}
+			if work.evaluations != evaluations || work.assemblies != 1 || work.copies != work.nativeRecords || work.reads < 2 {
+				t.Fatalf("unexpected miss operation work: %+v", work)
+			}
+			if got, err := opened.Config("tasktool.value"); err != nil || got != updatedWant {
+				t.Fatalf("recached value = %q, want %q: %v", got, updatedWant, err)
+			}
+			if work.evaluations != evaluations || work.assemblies != 1 {
+				t.Fatalf("second read after update did not reuse cached config: %+v", work)
+			}
+			if count := parseCacheCount(&opened.configuration.parsedFiles) - parses; count != 1 {
+				t.Fatalf("expected exactly 1 parse miss for updated leaf, got %d", count)
+			}
+			t.Logf("setup=%s open/discovery/admission=%s opens=1 operations=%s work=%+v (capture/graph durations overlap)", setupTime, openTime, operationTime, work)
+		})
+	}
+}
+
+func TestConfigurationEffectiveReuseFreshnessAndRecords(t *testing.T) {
+	injectConfiguration(t)
+	t.Setenv("GIT_CONFIG_PARAMETERS", "")
+	repo, _ := fixture(t, false)
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	top, alias := filepath.Join(dir, "top"), filepath.Join(dir, "alias")
+	first := filepath.Join(dir, "first")
+	writeCommandInclude(t, first, "[tasktool]\nvalue = first\nimplicit\nempty =\n")
+	if err := os.Symlink(first, alias); err != nil {
+		t.Fatal(err)
+	}
+	writeCommandInclude(t, top, "[include]\npath = alias\n[includeIf \"onbranch:main\"]\npath = alias\n[includeIf \"gitdir:"+paths.GitDir+"\"]\npath = alias\n[includeIf \"hasconfig:remote.*.url:https://host/**\"]\npath = alias\n[remote \"later\"]\nurl = https://host/repo\n")
+	if err := repo.SetLocalConfig("include.path", top); err != nil {
+		t.Fatal(err)
+	}
+	// Compare the fast path to a complete final evaluation, including origins,
+	// ordering, levels, depths, nil values, and independent duplicate values.
+	func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		configuration := repo.configuration
+		files := newConfigurationFileCapture(&configuration.parsedFiles)
+		locations, err := findConfigurationLocations(repo.ptr, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sources, err := configuration.sourcesFromLocations(files, locations)
+		if err != nil {
+			t.Fatal(err)
+		}
+		context := configurationContext{gitdir: paths.GitDir, branch: "refs/heads/main"}
+		want, err := (&hasconfigEvaluation{matches: context.matches}).evaluate(sources)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var work configurationWork
+		configuration.work = &work
+		defer func() { configuration.work = nil }()
+		got, err := configuration.effectiveRecords(repo.ptr, nil)
+		if err != nil || !reflect.DeepEqual(got, want) || work.evaluations != 1 {
+			t.Fatalf("single evaluation differs: %v work=%+v", err, work)
+		}
+		found := 0
+		for i := range got {
+			if got[i].name == "tasktool.value" {
+				if got[i].value == nil || *got[i].value != "first" || got[i].origin != alias {
+					t.Fatalf("lost fresh value/lexical origin or aliased occurrence: %+v", got[i])
+				}
+				*got[i].value = "private mutation"
+				found++
+			}
+		}
+		if found < 3 {
+			t.Fatalf("missing include occurrences: %d", found)
+		}
+		if again, err := configuration.effectiveRecords(repo.ptr, nil); err != nil || !reflect.DeepEqual(again, want) {
+			t.Fatalf("output mutated a retained input: %v", err)
+		}
+	}()
+	// The disabled worktree and false hasconfig closure remain validated with
+	// exactly the old error precedence, even after a successful fast operation.
+	writeCommandInclude(t, top, "[extensions]\nworktreeConfig = invalid\n[include]\npath\n")
+	if _, err := repo.Paths(); err == nil || !strings.Contains(err.Error(), "active Git include.path requires a value") {
+		t.Fatalf("value conversion masked graph failure: %v", err)
+	}
+	writeCommandInclude(t, top, "[extensions]\nworktreeConfig = invalid\n")
+	if _, err := repo.Paths(); err == nil || err.Error() != "invalid extensions.worktreeConfig" {
+		t.Fatalf("conversion failure lost: %v", err)
+	}
+	writeCommandInclude(t, top, "[extensions]\nworktreeConfig = false\n[includeIf \"hasconfig:remote.*.url:never\"]\npath = alias\n")
+	writeCommandInclude(t, first, "[remote \"forbidden\"]\nurl = https://host/repo\n")
+	if _, err := repo.Paths(); err == nil || !strings.Contains(err.Error(), "remote URLs cannot be configured") {
+		t.Fatalf("false closure validation bypassed: %v", err)
+	}
+}
+
+func TestConfigurationEffectiveReuseRequiresIdenticalSources(t *testing.T) {
+	for _, scope := range []string{"command", "worktree"} {
+		t.Run(scope, func(t *testing.T) {
+			injectConfiguration(t)
+			t.Setenv("GIT_CONFIG_PARAMETERS", "")
+			repo, root := fixture(t, false)
+			paths, err := repo.Paths()
+			if err != nil {
+				t.Fatal(err)
+			}
+			leaf := filepath.Join(t.TempDir(), "leaf")
+			writeCommandInclude(t, leaf, "[tasktool]\nmatched = final\n")
+			if err := repo.SetLocalConfig("includeIf.hasconfig:remote.*.url:https://later/**.path", leaf); err != nil {
+				t.Fatal(err)
+			}
+			if scope == "command" {
+				injectConfiguration(t, [2]string{"remote.later.url", "https://later/repo"})
+			} else {
+				if err := repo.SetLocalConfig("extensions.worktreeConfig", "true"); err != nil {
+					t.Fatal(err)
+				}
+				writeCommandInclude(t, filepath.Join(paths.GitDir, "config.worktree"), "[remote \"later\"]\nurl = https://later/repo\n")
+			}
+			opened, err := Open(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer opened.Close()
+			var work configurationWork
+			opened.configuration.work = &work
+			if got, err := opened.Config("tasktool.matched"); err != nil || got != "final" || work.evaluations != 0 || work.assemblies != 0 {
+				t.Fatalf("cached config not reused on unchanged sources: %q %v %+v", got, err, work)
+			}
+			writeCommandInclude(t, leaf, "[tasktool]\nmatched = refreshed\n")
+			if got, err := opened.Config("tasktool.matched"); err != nil || got != "refreshed" || work.evaluations != 2 || work.assemblies != 1 {
+				t.Fatalf("ordinary graph reused despite later URL: %q %v %+v", got, err, work)
+			}
+		})
 	}
 }
 
@@ -375,67 +600,4 @@ func TestValidateIndexSingleApply(t *testing.T) {
 		return repo.EditIndexFile(isolated, first, nil)
 	})
 	repo.configuration.work = nil
-}
-
-func TestConfigurationWildmatchCacheAndEdgeCases(t *testing.T) {
-	cases := []struct {
-		pattern string
-		subject string
-		fold    bool
-		want    bool
-	}{
-		{"**/repo/**", "/a/b/repo/c/d", false, true},
-		{"**/REPO/**", "/a/b/repo/c/d", true, true},
-		{"**/REPO/**", "/a/b/repo/c/d", false, false},
-		{"a?c", "abc", false, true},
-		{"a?c", "a/c", false, false},
-		{"prefix\\*", "prefix*", false, true},
-		{"trailing\\", "trailing\\", false, false},
-		{"[unclosed", "a", false, false},
-		{"[a-z]", "m", false, true},
-		{"raw/\xff/*", "raw/\xff/file", false, true},
-		{"raw/\xff/*", "raw/\xfe/file", false, false},
-	}
-	for range 2 {
-		for _, tc := range cases {
-			got, err := configurationWildmatch(tc.pattern, tc.subject, tc.fold)
-			if err != nil || got != tc.want {
-				t.Fatalf("wildmatch(%q, %q, %v) = %v, %v; want %v", tc.pattern, tc.subject, tc.fold, got, err, tc.want)
-			}
-		}
-	}
-	if matched, err := hasconfigMatches("https://host/**", nil); err != nil || matched {
-		t.Fatalf("hasconfigMatches empty urls: %v %v", matched, err)
-	}
-	if matched, err := hasconfigMatches("https://host/**", []string{"https://other/repo", "https://host/repo"}); err != nil || !matched {
-		t.Fatalf("hasconfigMatches multi urls: %v %v", matched, err)
-	}
-	// Oversized patterns are not cached but still match accurately.
-	huge := strings.Repeat("a", configurationWildmatchCacheMaxPattern+10)
-	if got, err := configurationWildmatch(huge, huge, false); err != nil || !got {
-		t.Fatalf("oversized pattern: %v %v", got, err)
-	}
-	// Concurrent matching and cache bound eviction remain race-free.
-	var workers sync.WaitGroup
-	for g := range 8 {
-		workers.Add(1)
-		go func(id int) {
-			defer workers.Done()
-			for i := range configurationWildmatchCacheEntries/4 + 16 {
-				pattern := fmt.Sprintf("**/group-%d/item-%d/**", id, i)
-				subject := fmt.Sprintf("/root/group-%d/item-%d/file", id, i)
-				if got, err := configurationWildmatch(pattern, subject, i%2 == 0); err != nil || !got {
-					t.Errorf("concurrent wildmatch %q: %v %v", pattern, got, err)
-					return
-				}
-			}
-		}(g)
-	}
-	workers.Wait()
-	configurationWildmatchCache.mu.RLock()
-	size := len(configurationWildmatchCache.entries)
-	configurationWildmatchCache.mu.RUnlock()
-	if size > configurationWildmatchCacheEntries {
-		t.Fatalf("wildmatch cache exceeded bound: %d > %d", size, configurationWildmatchCacheEntries)
-	}
 }

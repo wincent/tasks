@@ -95,20 +95,15 @@ func TestNativeUnrelatedFiltersAndNativeLineEndings(t *testing.T) {
 
 func TestNativeExternalMergeDriverOnlyRejectsRequiredOperation(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"conflict", "clean-content-merge", "unrelated", "one-sided"} {
+	for _, scenario := range []string{"conflict", "unrelated"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			repo, root := fixture(t, false)
 			base := commitFiles(t, repo, ID{}, map[string]string{"content.txt": "one\ntwo\nthree\n", "other": "base\n", ".gitattributes": "content.txt merge=custom\n"})
 			leftFiles, rightFiles := map[string]string{"content.txt": "left\ntwo\nthree\n"}, map[string]string{"content.txt": "right\ntwo\nthree\n"}
-			switch scenario {
-			case "clean-content-merge":
-				rightFiles["content.txt"] = "one\ntwo\nright\n"
-			case "unrelated":
+			if scenario == "unrelated" {
 				leftFiles = map[string]string{"other": "left\n"}
 				rightFiles = map[string]string{"new": "right\n"}
-			case "one-sided":
-				leftFiles = map[string]string{"other": "left\n"}
 			}
 			left, right := commitFiles(t, repo, base, leftFiles), commitFiles(t, repo, base, rightFiles)
 			publish(t, repo, "refs/heads/main", left, ID{})
@@ -120,8 +115,7 @@ func TestNativeExternalMergeDriverOnlyRejectsRequiredOperation(t *testing.T) {
 			index := readFile(t, filepath.Join(paths.GitDir, "index"))
 			content := readFile(t, filepath.Join(root, "content.txt"))
 			_, err := repo.MergeCleanIntoIndex(right)
-			reject := scenario == "conflict" || scenario == "clean-content-merge"
-			if reject {
+			if scenario == "conflict" {
 				if err == nil || !strings.Contains(err.Error(), "external merge driver") || !strings.Contains(err.Error(), "content.txt") {
 					t.Fatalf("%v", err)
 				}

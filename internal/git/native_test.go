@@ -166,6 +166,22 @@ func TestRepositoryDiscovery(t *testing.T) {
 	}
 }
 
+func TestOpenRejectsAmbientRepositoryOverrides(t *testing.T) {
+	_, root := fixture(t, false)
+	for _, key := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_COUNT", "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY"} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, "not-the-requested-repository")
+			repo, err := Open(root)
+			if repo != nil {
+				repo.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), key) {
+				t.Fatalf("ignored %s: %v", key, err)
+			}
+		})
+	}
+}
+
 func TestSeparateGitDirectory(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()

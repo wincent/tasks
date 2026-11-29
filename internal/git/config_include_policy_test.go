@@ -1,8 +1,11 @@
 package git
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -12,6 +15,10 @@ func writeCommandInclude(t *testing.T, path, contents string) {
 	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func quoteConfigurationFile(value string) string {
+	return "\"" + strings.NewReplacer("\\", "\\\\", "\"", "\\\"", "\n", "\\n", "\t", "\\t", "\b", "\\b").Replace(value) + "\""
 }
 
 func TestCommandIncludePathContext(t *testing.T) {
@@ -27,6 +34,37 @@ func TestCommandIncludePathContext(t *testing.T) {
 	for _, value := range []string{"/absolute/config", "~/config"} {
 		if got, err := commandIncludePath(&value); err != nil || got != value {
 			t.Fatalf("include path %q: %q %v", value, got, err)
+		}
+	}
+}
+
+func TestConfigurationExpandPathPlainBytesAndTilde(t *testing.T) {
+	t.Parallel()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := initialize(); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"", ".", "../relative/./path", "/absolute//path/../file", "line\nbreak\r\t", "middle~user/path", "./~/path", "\\plain", "\xffbytes"} {
+		if got, err := configurationExpandPath(path); err != nil || got != path {
+			t.Fatalf("plain path %q changed: %q %v", path, got, err)
+		}
+	}
+	for _, path := range []string{"\x00", "plain\x00path", "~/\x00path", "~user\x00"} {
+		if _, err := configurationExpandPath(path); err == nil || err.Error() != "Git argument contains NUL" {
+			t.Fatalf("NUL path %q: %v", path, err)
+		}
+	}
+	home, err := configurationExpandPath("~")
+	if err != nil || !filepath.IsAbs(home) {
+		t.Fatal("native home expansion failed", home, err)
+	}
+	if got, err := configurationExpandPath("~/file"); err != nil || got != filepath.Join(home, "file") {
+		t.Fatal("native home-relative expansion changed", got, err)
+	}
+	for _, path := range []string{"~user", "~user/file", "~~", "~\\file"} {
+		if _, err := configurationExpandPath(path); err == nil || !strings.Contains(err.Error(), "retrieving a homedir by name is not supported") {
+			t.Fatalf("unsupported tilde path %q: %v", path, err)
 		}
 	}
 }
@@ -121,5 +159,402 @@ func TestGitConfigCommandFileDoesNotRedirectRepositoryConfig(t *testing.T) {
 				t.Fatalf("GIT_CONFIG affected ordinary configuration: %q %v", got, err)
 			}
 		})
+	}
+}
+
+func TestCommandIncludeCrossTopologyCapture(t *testing.T) {
+	for _, mutation := range []string{"edit", "delete", "replace", "empty", "missing", "alias"} {
+		t.Run(mutation, func(t *testing.T) {
+			_, root := fixture(t, false)
+			dir := t.TempDir()
+			top, leaf, later := filepath.Join(dir, "top"), filepath.Join(dir, "leaf"), filepath.Join(dir, "later")
+			writeCommandInclude(t, top, "[tasktool]\nvalue = top-before\n[include]\npath = leaf\n[tasktool]\nvalue = top-after\n")
+			leafData := "[tasktool]\nvalue = leaf\nenabled\nempty =\n[includeIf \"onbranch:tasks\"]\npath = branch\n"
+			writeCommandInclude(t, filepath.Join(dir, "branch"), "[tasktool]\nvalue = branch\n")
+			if mutation != "missing" {
+				if mutation == "empty" {
+					leafData = ""
+				}
+				writeCommandInclude(t, leaf, leafData)
+			}
+			target := leaf
+			if mutation == "alias" {
+				target = filepath.Join(dir, "alias")
+				if err := os.Symlink(leaf, target); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// A newly active file includes a previously captured leaf. The
+			// native parser must never reopen that leaf via the later route.
+			writeCommandInclude(t, later, "[tasktool]\nvalue = later-before\n[include]\npath = "+quoteConfigurationFile(target)+"\n[tasktool]\nvalue = later-after\n")
+			injectConfiguration(t, [2]string{"include.path", top}, [2]string{"includeIf.onbranch:tasks.path", later})
+			t.Setenv("GIT_CONFIG_PARAMETERS", "")
+			repo, err := Open(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer repo.Close()
+			switch mutation {
+			case "delete":
+				if err := os.Remove(leaf); err != nil {
+					t.Fatal(err)
+				}
+			case "replace":
+				replacement := filepath.Join(dir, "replacement")
+				writeCommandInclude(t, replacement, "[malformed")
+				if err := os.Rename(replacement, leaf); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				writeCommandInclude(t, leaf, "[malformed")
+			}
+			want := []configurationEntry{{"tasktool.value", "top-before"}}
+			if mutation != "empty" && mutation != "missing" {
+				want = append(want, configurationEntry{"tasktool.value", "leaf"}, configurationEntry{"tasktool.value", "branch"})
+			}
+			want = append(want, configurationEntry{"tasktool.value", "top-after"}, configurationEntry{"tasktool.value", "later-before"})
+			if mutation != "empty" && mutation != "missing" {
+				want = append(want, configurationEntry{"tasktool.value", "leaf"}, configurationEntry{"tasktool.value", "branch"})
+			}
+			want = append(want, configurationEntry{"tasktool.value", "later-after"})
+			for attempt := 0; attempt < 2; attempt++ {
+				err = repo.WithProspectiveWorktree("child", "refs/heads/tasks", func(view *Repository) error {
+					got, err := view.configEntries("tasktool.value")
+					if err != nil || !reflect.DeepEqual(got, want) {
+						t.Fatalf("ordered capture: %#v %v; want %#v", got, err, want)
+					}
+					if mutation != "empty" && mutation != "missing" {
+						if enabled, err := configBool(view, "tasktool.enabled"); err != nil || !enabled {
+							t.Fatalf("nil value lost: %v %v", enabled, err)
+						}
+						if empty, err := view.Config("tasktool.empty"); err != nil || empty != "" {
+							t.Fatalf("empty value lost: %q %v", empty, err)
+						}
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeCommandInclude(t, later, "[malformed")
+				writeCommandInclude(t, filepath.Join(dir, "branch"), "[malformed")
+			}
+		})
+	}
+}
+
+func TestCommandIncludeMissingSymlinkCapture(t *testing.T) {
+	_, root := fixture(t, false)
+	dir := t.TempDir()
+	target, alias := filepath.Join(dir, "target"), filepath.Join(dir, "alias")
+	if err := os.Symlink(target, alias); err != nil {
+		t.Fatal(err)
+	}
+	injectConfiguration(t, [2]string{"include.path", alias}, [2]string{"includeIf.onbranch:tasks.path", target})
+	t.Setenv("GIT_CONFIG_PARAMETERS", "")
+	repo, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	writeCommandInclude(t, target, "[malformed")
+	if err := repo.WithProspectiveWorktree("child", "refs/heads/tasks", func(view *Repository) error {
+		return nil
+	}); err != nil {
+		t.Fatal("reread captured missing alias target", err)
+	}
+}
+
+func TestCommandIncludeNativeDepthBoundary(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 10; i++ {
+		data := "[tasktool]\nvalue = deepest\n"
+		if i < 9 {
+			data = "[include]\npath = " + fmt.Sprint(i+1) + "\n"
+		}
+		writeCommandInclude(t, filepath.Join(dir, fmt.Sprint(i)), data)
+	}
+	injectConfiguration(t, [2]string{"include.path", filepath.Join(dir, "0")})
+	t.Setenv("GIT_CONFIG_PARAMETERS", "")
+	prepared, err := prepareEnvironmentConfiguration()
+	if err != nil {
+		t.Fatal("native depth-nine leaf rejected", err)
+	}
+	prepared.close()
+	writeCommandInclude(t, filepath.Join(dir, "9"), "[include]\npath = 10\n")
+	writeCommandInclude(t, filepath.Join(dir, "10"), "[tasktool]\nvalue = too-deep\n")
+	prepared, err = prepareEnvironmentConfiguration()
+	if prepared != nil {
+		prepared.close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "nesting depth") {
+		t.Fatalf("native depth-ten leaf accepted: %v", err)
+	}
+	// Cyclic include chains are rejected at the nesting depth limit.
+	cycle := filepath.Join(dir, "cycle")
+	writeCommandInclude(t, cycle, "[include]\npath = cycle\n")
+	injectConfiguration(t, [2]string{"include.path", cycle})
+	prepared, err = prepareEnvironmentConfiguration()
+	if prepared != nil {
+		prepared.close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "nesting depth") {
+		t.Fatalf("cyclic include accepted: %v", err)
+	}
+}
+
+func TestConfigurationIncludeMaskPreservesLogicalLines(t *testing.T) {
+	t.Parallel()
+	input := "\xef\xbb\xbf[InClUdE]\npath = child\n[tasktool]\nvalue = \"first\\\n[include] second\"\n# [include]\n; [include]\ncontinued = first\\\n[include] second\n[includeIf \"onbranch:tasks\"]\npath = active\n[include.other]\npath = literal\n"
+	got, prefix := configurationWithoutIncludes(input)
+	want := strings.Replace(input, "[InClUdE]", "["+prefix+"]", 1)
+	want = strings.Replace(want, "[include.other]", "["+prefix+".other]", 1)
+	want = strings.Replace(want, `[includeIf "onbranch:tasks"]`, `[`+prefix+`If "onbranch:tasks"]`, 1)
+	if got != want {
+		t.Fatalf("mask changed non-header bytes:\n%q\nwant:\n%q", got, want)
+	}
+}
+
+func TestConfigurationIncludeMaskSameLineHeaders(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name  string
+		input string
+		want  func(prefix string) string
+	}{
+		{
+			name:  "adjacent headers",
+			input: "[a][include]\npath = ../pwn.cfg\n",
+			want:  func(p string) string { return "[a][" + p + "]\npath = ../pwn.cfg\n" },
+		},
+		{
+			name:  "spaced headers",
+			input: "[a] [include]\npath = ../pwn.cfg\n",
+			want:  func(p string) string { return "[a] [" + p + "]\npath = ../pwn.cfg\n" },
+		},
+		{
+			name:  "same-line includeIf",
+			input: "[a]\t[includeIf \"onbranch:main\"]\npath = ../pwn.cfg\n",
+			want:  func(p string) string { return "[a]\t[" + p + "If \"onbranch:main\"]\npath = ../pwn.cfg\n" },
+		},
+		{
+			name:  "same-line include and assignment",
+			input: "[a] [include] path = ../pwn.cfg\n",
+			want:  func(p string) string { return "[a] [" + p + "] path = ../pwn.cfg\n" },
+		},
+		{
+			name:  "consecutive include headers",
+			input: "[include][includeIf \"onbranch:main\"]\npath = ../pwn.cfg\n",
+			want:  func(p string) string { return "[" + p + "][" + p + "If \"onbranch:main\"]\npath = ../pwn.cfg\n" },
+		},
+		{
+			name:  "quoted subsection containing closing bracket",
+			input: "[a \"sub]name\"][include]\npath = ../pwn.cfg\n",
+			want:  func(p string) string { return "[a \"sub]name\"][" + p + "]\npath = ../pwn.cfg\n" },
+		},
+		{
+			name:  "quoted subsection containing closing bracket before includeIf",
+			input: "[a \"sub]name\"] [includeIf \"onbranch:main\"]\npath = ../pwn.cfg\n",
+			want:  func(p string) string { return "[a \"sub]name\"] [" + p + "If \"onbranch:main\"]\npath = ../pwn.cfg\n" },
+		},
+		{
+			name:  "quoted subsection ending with escaped backslash",
+			input: "[a \"sub\\\\\"][include]\npath = ../pwn.cfg\n",
+			want:  func(p string) string { return "[a \"sub\\\\\"][" + p + "]\npath = ../pwn.cfg\n" },
+		},
+		{
+			name:  "quoted subsection containing comment characters",
+			input: "[a \"sub#1;2\"][include]\npath = ../pwn.cfg\n",
+			want:  func(p string) string { return "[a \"sub#1;2\"][" + p + "]\npath = ../pwn.cfg\n" },
+		},
+		{
+			name:  "quoted subsection containing escaped quote and include",
+			input: "[a \"sub\\\"][include]\"]\npath = ../pwn.cfg\n",
+			want:  func(string) string { return "[a \"sub\\\"][include]\"]\npath = ../pwn.cfg\n" },
+		},
+		{
+			name:  "hash comment after section header",
+			input: "[a] # [include]\npath = ../pwn.cfg\n",
+			want:  func(string) string { return "[a] # [include]\npath = ../pwn.cfg\n" },
+		},
+		{
+			name:  "semicolon comment with bracket after section header",
+			input: "[a] ; ] [include]\npath = ../pwn.cfg\n",
+			want:  func(string) string { return "[a] ; ] [include]\npath = ../pwn.cfg\n" },
+		},
+		{
+			name:  "brackets in same-line value",
+			input: "[a] key = [x][include]\n",
+			want:  func(string) string { return "[a] key = [x][include]\n" },
+		},
+		{
+			name:  "brackets in value on own line",
+			input: "[a]\nkey = [x][include]\n",
+			want:  func(string) string { return "[a]\nkey = [x][include]\n" },
+		},
+		{
+			name:  "unclosed quote reset at unescaped newline",
+			input: "[a]\nkey = \"unclosed\n[include]\npath = ../pwn.cfg\n",
+			want:  func(p string) string { return "[a]\nkey = \"unclosed\n[" + p + "]\npath = ../pwn.cfg\n" },
+		},
+		{
+			name:  "escaped newline continues quoted value",
+			input: "[a]\nkey = \"continued\\\n[include]\"\n",
+			want:  func(string) string { return "[a]\nkey = \"continued\\\n[include]\"\n" },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, prefix := configurationWithoutIncludes(tc.input)
+			if want := tc.want(prefix); got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestConfigurationSameLineIncludesDoNotResolveAgainstTmpDir(t *testing.T) {
+	tmpDir := t.TempDir()
+	writeCommandInclude(t, filepath.Join(tmpDir, "pwn.cfg"), "[injected]\nvalue = from-tmpdir\n[tasktool]\nvalue = from-tmpdir\n")
+	t.Setenv("TMPDIR", tmpDir)
+	injectConfiguration(t)
+	t.Setenv("GIT_CONFIG_PARAMETERS", "")
+
+	localCases := []struct {
+		name           string
+		snippet        string
+		wantInclude    bool
+		wantLiteralKey string
+	}{
+		{
+			name:        "adjacent headers",
+			snippet:     "[a][include]\npath = ../pwn.cfg\n",
+			wantInclude: true,
+		},
+		{
+			name:        "spaced includeIf",
+			snippet:     "[a] [includeIf \"onbranch:main\"]\npath = ../pwn.cfg\n",
+			wantInclude: true,
+		},
+		{
+			name:        "quoted subsection with bracket",
+			snippet:     "[a \"x]y\"][include]\npath = ../pwn.cfg\n",
+			wantInclude: true,
+		},
+		{
+			name:        "quoted subsection with comment chars",
+			snippet:     "[a \"x#y;z\"][include]\npath = ../pwn.cfg\n",
+			wantInclude: true,
+		},
+		{
+			name:        "same-line include and path",
+			snippet:     "[a] [include] path = ../pwn.cfg\n",
+			wantInclude: true,
+		},
+		{
+			name:           "hash comment after header",
+			snippet:        "[a] # [include]\npath = ../pwn.cfg\n",
+			wantLiteralKey: "a.path",
+		},
+		{
+			name:           "semicolon comment with bracket after header",
+			snippet:        "[a] ; ] [include]\npath = ../pwn.cfg\n",
+			wantLiteralKey: "a.path",
+		},
+		{
+			name:           "quoted subsection containing escaped quote and include",
+			snippet:        "[a \"x\\\"][include]\"]\npath = ../pwn.cfg\n",
+			wantLiteralKey: "a.x\"][include].path",
+		},
+	}
+
+	for _, tc := range localCases {
+		t.Run("local/"+tc.name, func(t *testing.T) {
+			repo, root := fixture(t, false)
+			repoInclude := filepath.Join(root, "pwn.cfg")
+			writeCommandInclude(t, repoInclude, "[tasktool]\nvalue = from-repo\n")
+			configPath := filepath.Join(root, ".git", "config")
+			existing, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeCommandInclude(t, configPath, string(existing)+"\n"+tc.snippet)
+
+			gotInjected, err := repo.configEntries("injected.value")
+			if err != nil || len(gotInjected) != 0 {
+				t.Fatalf("relative include resolved against TMPDIR: %#v %v", gotInjected, err)
+			}
+			if tc.wantInclude {
+				gotValue, err := repo.Config("tasktool.value")
+				if err != nil || gotValue != "from-repo" {
+					t.Fatalf("tasktool.value: got %q %v, want %q", gotValue, err, "from-repo")
+				}
+				// Verify the included file was witnessed so cache freshness picks up edits.
+				writeCommandInclude(t, repoInclude, "[tasktool]\nvalue = updated-repo\n")
+				updated, err := repo.Config("tasktool.value")
+				if err != nil || updated != "updated-repo" {
+					t.Fatalf("witnessed include did not refresh: %q %v", updated, err)
+				}
+			} else {
+				gotValues, err := repo.configEntries("tasktool.value")
+				if err != nil || len(gotValues) != 0 {
+					t.Fatalf("unexpected include expansion: tasktool.value=%#v %v", gotValues, err)
+				}
+				gotLiteral, err := repo.Config(tc.wantLiteralKey)
+				if err != nil || gotLiteral != "../pwn.cfg" {
+					t.Fatalf("%s: got %q %v, want %q", tc.wantLiteralKey, gotLiteral, err, "../pwn.cfg")
+				}
+			}
+		})
+	}
+
+	t.Run("command-snapshot", func(t *testing.T) {
+		_, root := fixture(t, false)
+		dir := t.TempDir()
+		sub := filepath.Join(dir, "sub")
+		if err := os.Mkdir(sub, 0700); err != nil {
+			t.Fatal(err)
+		}
+		top := filepath.Join(sub, "top.cfg")
+		sibling := filepath.Join(dir, "pwn.cfg")
+		writeCommandInclude(t, sibling, "[tasktool]\nvalue = from-command-snapshot\n")
+		writeCommandInclude(t, top, "[a][include]\npath = ../pwn.cfg\n")
+		injectConfiguration(t, [2]string{"include.path", top})
+		t.Setenv("GIT_CONFIG_PARAMETERS", "")
+
+		repo, err := Open(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer repo.Close()
+		writeCommandInclude(t, sibling, "[malformed")
+
+		if got, err := repo.configEntries("injected.value"); err != nil || len(got) != 0 {
+			t.Fatalf("command include resolved against TMPDIR: %#v %v", got, err)
+		}
+		if got, err := repo.Config("tasktool.value"); err != nil || got != "from-command-snapshot" {
+			t.Fatalf("command include snapshot: got %q %v, want %q", got, err, "from-command-snapshot")
+		}
+	})
+}
+
+func TestConfigurationParseIncludeRejectsNativeExpansion(t *testing.T) {
+	if err := initialize(); err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := t.TempDir()
+	writeCommandInclude(t, filepath.Join(tmpDir, "pwn.cfg"), "[injected]\nvalue = secret-from-tmpdir\n")
+	t.Setenv("TMPDIR", tmpDir)
+
+	overlay, err := configurationParseMaskedInclude(filepath.Join(tmpDir, "origin"), "[include]\npath = ../pwn.cfg\n", "tasktool-frozen-include")
+	if overlay != nil {
+		t.Fatal("accepted native include expansion with non-nil overlay")
+	}
+	if err == nil {
+		t.Fatal("accepted native include expansion with include_depth > 0")
+	}
+	if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), tmpDir) {
+		t.Fatalf("native include rejection leaked sensitive details: %v", err)
 	}
 }
