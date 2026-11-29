@@ -1,6 +1,6 @@
 # TASKS-119: Serialize iconv_open and iconv_close on macOS in encoding filter
 
-Status: open
+Status: active
 
 ## Description
 
