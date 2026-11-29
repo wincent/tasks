@@ -87,7 +87,7 @@ func (r *Repository) RemoveWorktree(name string, expected Paths, head Head, disc
 	if len(changes) > 0 {
 		return fmt.Errorf("worktree has %s; preserve local changes before cleanup", DescribeChanges(changes))
 	}
-	if err := repo.RequireClean(); err != nil {
+	if err := repo.RequireIdle(); err != nil {
 		return err
 	}
 	actual, err := os.Lstat(expected.WorkDir)

@@ -180,6 +180,18 @@ func TestRemoveWorktreeProtectsIgnoredAndChangedResources(t *testing.T) {
 	if err := os.Remove(filepath.Join(paths.GitDir, "locked")); err != nil {
 		t.Fatal(err)
 	}
+	mergeHead := filepath.Join(paths.GitDir, "MERGE_HEAD")
+	if err := os.WriteFile(mergeHead, []byte(base.String()+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, discardIgnored := range []bool{false, true} {
+		if err := repo.RemoveWorktree("linked", paths, head, discardIgnored); err == nil || !strings.Contains(err.Error(), "MERGE_HEAD") {
+			t.Fatalf("discardIgnored=%v: did not reject in-progress merge: %v", discardIgnored, err)
+		}
+	}
+	if err := os.Remove(mergeHead); err != nil {
+		t.Fatal(err)
+	}
 	if err := repo.RemoveWorktree("linked", paths, head, false); err != nil {
 		t.Fatal(err)
 	}

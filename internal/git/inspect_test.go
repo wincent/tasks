@@ -195,6 +195,181 @@ func TestFreshReferencesAndConfiguration(t *testing.T) {
 	}
 }
 
+func TestReferencesGlobEscapingAndNamespaceFiltering(t *testing.T) {
+	t.Parallel()
+	r, _ := fixture(t, false)
+	first := commit(t, r, "first")
+	second := commit(t, r, "second", first)
+	paths, err := r.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeLooseRef := func(name, content string) {
+		t.Helper()
+		full := filepath.Join(paths.CommonDir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, full, []byte(content+"\n"))
+	}
+
+	// Standard refs across multiple namespaces, plus valid branch names with ']'.
+	publish(t, r, "refs/heads/main", first, ID{})
+	publish(t, r, "refs/heads/main-extra", second, ID{})
+	publish(t, r, "refs/heads/feat]1", first, ID{})
+	publish(t, r, "refs/heads/feat]1-extra", second, ID{})
+	publish(t, r, "refs/heads/dir]name/branch", first, ID{})
+	publish(t, r, "refs/heads/Feature/branch", second, ID{})
+	publish(t, r, "refs/heads/Upper", first, ID{})
+	writeLooseRef("refs/tags/v1", first.String())
+	writeLooseRef("refs/tags/main", second.String())
+	writeLooseRef("refs/remotes/origin/main", second.String())
+	writeLooseRef("refs/heads/alias", "ref: refs/heads/main")
+
+	// Loose refs containing glob metacharacters alongside lookalikes that an
+	// unescaped wildmatch glob would match.
+	writeLooseRef("refs/heads/star*ref", first.String())
+	writeLooseRef("refs/heads/starXref", second.String())
+	writeLooseRef("refs/heads/q?ref", first.String())
+	writeLooseRef("refs/heads/qXref", second.String())
+	writeLooseRef("refs/heads/class[ab]ref", first.String())
+	writeLooseRef("refs/heads/classaref", second.String())
+	writeLooseRef("refs/heads/classbref", second.String())
+	writeLooseRef("refs/heads/dir[1]/branch", first.String())
+	writeLooseRef("refs/heads/dir1/branch", second.String())
+	writeLooseRef("refs/heads/bs\\ref", first.String())
+	writeLooseRef("refs/heads/bsref", second.String())
+
+	// Packed refs across namespaces, including a metacharacter in the name.
+	writeFile(t, filepath.Join(paths.CommonDir, "packed-refs"), []byte(
+		"# pack-refs with: peeled fully-peeled sorted\n"+
+			first.String()+" refs/heads/packed]ref\n"+
+			second.String()+" refs/heads/packed-other\n"+
+			second.String()+" refs/remotes/origin/packed-remote\n"+
+			first.String()+" refs/tags/packed-tag\n",
+	))
+
+	cases := []struct {
+		prefix string
+		want   map[string]Reference
+	}{
+		{
+			prefix: "refs/heads/star*",
+			want:   map[string]Reference{"refs/heads/star*ref": {ID: first}},
+		},
+		{
+			prefix: "refs/heads/q?",
+			want:   map[string]Reference{"refs/heads/q?ref": {ID: first}},
+		},
+		{
+			prefix: "refs/heads/class[ab]",
+			want:   map[string]Reference{"refs/heads/class[ab]ref": {ID: first}},
+		},
+		{
+			prefix: "refs/heads/dir[1]/",
+			want:   map[string]Reference{"refs/heads/dir[1]/branch": {ID: first}},
+		},
+		{
+			prefix: "refs/heads/bs\\",
+			want:   map[string]Reference{"refs/heads/bs\\ref": {ID: first}},
+		},
+		{
+			prefix: "refs/heads/feat]",
+			want: map[string]Reference{
+				"refs/heads/feat]1":       {ID: first},
+				"refs/heads/feat]1-extra": {ID: second},
+			},
+		},
+		{
+			prefix: "refs/heads/dir]name/",
+			want:   map[string]Reference{"refs/heads/dir]name/branch": {ID: first}},
+		},
+		{
+			prefix: "refs/heads/packed]",
+			want:   map[string]Reference{"refs/heads/packed]ref": {ID: first}},
+		},
+		{
+			prefix: "refs/heads/main",
+			want: map[string]Reference{
+				"refs/heads/main":       {ID: first},
+				"refs/heads/main-extra": {ID: second},
+			},
+		},
+		{
+			prefix: "refs/heads/alias",
+			want:   map[string]Reference{"refs/heads/alias": {Symbolic: "refs/heads/main"}},
+		},
+		{
+			prefix: "refs/tags/",
+			want: map[string]Reference{
+				"refs/tags/v1":         {ID: first},
+				"refs/tags/main":       {ID: second},
+				"refs/tags/packed-tag": {ID: first},
+			},
+		},
+		{
+			prefix: "refs/remotes/",
+			want: map[string]Reference{
+				"refs/remotes/origin/main":          {ID: second},
+				"refs/remotes/origin/packed-remote": {ID: second},
+			},
+		},
+		{
+			prefix: "refs/heads/Feature/branch",
+			want:   map[string]Reference{"refs/heads/Feature/branch": {ID: second}},
+		},
+		{
+			// Exact on-disk casing must be preserved even on case-insensitive filesystems.
+			prefix: "refs/heads/feature/branch",
+			want:   map[string]Reference{},
+		},
+		{
+			prefix: "refs/heads/upper",
+			want:   map[string]Reference{},
+		},
+		{
+			prefix: "refs/HEADS/main",
+			want:   map[string]Reference{},
+		},
+		{
+			prefix: "refs/heads/nonexistent",
+			want:   map[string]Reference{},
+		},
+		{
+			prefix: "refs/heads/main\x00",
+			want:   map[string]Reference{},
+		},
+	}
+
+	for _, tc := range cases {
+		got, err := r.References(tc.prefix)
+		if err != nil {
+			t.Fatalf("References(%q): %v", tc.prefix, err)
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("References(%q) = %+v, want %+v", tc.prefix, got, tc.want)
+		}
+	}
+
+	all, err := r.References("")
+	if err != nil {
+		t.Fatalf("References(%q): %v", "", err)
+	}
+	for _, mustContain := range []string{
+		"refs/heads/main",
+		"refs/heads/alias",
+		"refs/heads/star*ref",
+		"refs/heads/packed]ref",
+		"refs/tags/v1",
+		"refs/remotes/origin/main",
+	} {
+		if _, ok := all[mustContain]; !ok {
+			t.Fatalf("References(\"\") missing %q in %+v", mustContain, all)
+		}
+	}
+}
+
 func TestMergeBasesAndHistoricalNames(t *testing.T) {
 	t.Parallel()
 	r, _ := fixture(t, false)
@@ -585,6 +760,46 @@ func TestStatusRejectsUnreadableDirectory(t *testing.T) {
 	}
 	if changes, err := r.Status(true); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("ignored directory omitted from full status: %+v %v", changes, err)
+	}
+
+	// Tracked nested directories sharing ancestors must still be inspected
+	// under Status(false) even when an ignore rule matches their subtree.
+	if err := os.Chmod(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	blob, err := r.WriteBlob([]byte("tracked"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := r.WriteTree([]TreeEntry{
+		{Name: "one.txt", ID: blob, Mode: 0100644},
+		{Name: "two.txt", ID: blob, Mode: 0100644},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mid, err := r.WriteTree([]TreeEntry{{Name: "sub", ID: leaf, Mode: 0040000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := r.WriteTree([]TreeEntry{{Name: "deep", ID: mid, Mode: 0040000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nested, err := r.WriteCommit(tree, []ID{first}, testSignature, testSignature, "nested\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish(t, r, "refs/heads/main", nested, first)
+	checkoutInitial(t, r, nested)
+	writeFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("hidden/\ndeep/\n"))
+	deepSub := filepath.Join(root, "deep", "sub")
+	if err := os.Chmod(deepSub, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(deepSub, 0700) })
+	if changes, err := r.Status(false); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("unreadable tracked nested directory omitted: %+v %v", changes, err)
 	}
 }
 

@@ -40,14 +40,11 @@ func cleanupTask(ctx context.Context, cwd string, repo *git.Repository, a argume
 		return err
 	}
 	apply := a.flags["--apply"]
-	var preview *cleanupPreview
-	if !apply {
-		preview = &cleanupPreview{repo: repo, prefix: a.prefix, defaultTarget: a.defaultTarget}
-		defer preview.close()
-	}
+	pass := &cleanupPass{repo: repo, prefix: a.prefix, defaultTarget: a.defaultTarget}
+	defer pass.close()
 	selectDestination := func(n int) (cleanupTarget, error) {
-		if preview != nil {
-			return preview.destination(n)
+		if !apply {
+			return pass.destination(n)
 		}
 		return cleanupDestination(repo, a.prefix, a.defaultTarget, n)
 	}
@@ -113,7 +110,7 @@ func cleanupTask(ctx context.Context, cwd string, repo *git.Repository, a argume
 			if err != nil {
 				return err
 			}
-			return cleanMergedWithPreview(repo, entry, cwd, a.prefix, a.defaultTarget, target, apply, preview)
+			return cleanMergedWithPreview(repo, entry, cwd, a.prefix, a.defaultTarget, target, apply, pass)
 		}) {
 			retained = append(retained, entry)
 		}
@@ -135,7 +132,7 @@ func cleanupTask(ctx context.Context, cwd string, repo *git.Repository, a argume
 			if err != nil {
 				return err
 			}
-			return cleanMergedBranch(repo, name, refs[name], retained, a.prefix, a.defaultTarget, target, apply, preview)
+			return cleanMergedBranch(repo, name, refs[name], retained, a.prefix, a.defaultTarget, target, apply, pass)
 		})
 	}
 	if previewRemovals > 0 && terminal.IsTerminal(streams.Err) {
@@ -153,12 +150,19 @@ type cachedCleanupTarget struct {
 	err    error
 }
 
-// cleanupPreview reuses one open store handle, per-task destinations, and one
-// RecordedTopics scan across a read-only preview pass.
-type cleanupPreview struct {
+type cachedDestinationTip struct {
+	id  git.ID
+	err error
+}
+
+// cleanupPass caches per-pass state across a cleanupTask run. Destination tips
+// are cached across the pass; store, topic, and per-task destination caching is
+// used only during read-only preview passes.
+type cleanupPass struct {
 	repo          *git.Repository
 	prefix        store.Prefix
 	defaultTarget destination
+	tips          map[destination]cachedDestinationTip
 	storeLoaded   bool
 	tasks         *store.Store
 	storeErr      error
@@ -168,14 +172,33 @@ type cleanupPreview struct {
 	targets       map[int]cachedCleanupTarget
 }
 
-func (p *cleanupPreview) close() {
+func (p *cleanupPass) close() {
 	if p != nil && p.tasks != nil {
 		p.tasks.Close()
 		p.tasks = nil
 	}
 }
 
-func (p *cleanupPreview) store() (*store.Store, error) {
+func (p *cleanupPass) tip(dest destination) (git.ID, error) {
+	if cached, ok := p.tips[dest]; ok {
+		return cached.id, cached.err
+	}
+	id, err := dest.tip(p.repo, p.defaultTarget)
+	if p.tips == nil {
+		p.tips = make(map[destination]cachedDestinationTip)
+	}
+	p.tips[dest] = cachedDestinationTip{id: id, err: err}
+	return id, err
+}
+
+func resolveDestinationTip(repo *git.Repository, defaultTarget, dest destination, pass *cleanupPass) (git.ID, error) {
+	if pass != nil {
+		return pass.tip(dest)
+	}
+	return dest.tip(repo, defaultTarget)
+}
+
+func (p *cleanupPass) store() (*store.Store, error) {
 	if !p.storeLoaded {
 		p.tasks, p.storeErr = store.Inspect(p.repo, p.prefix)
 		p.storeLoaded = true
@@ -183,7 +206,7 @@ func (p *cleanupPreview) store() (*store.Store, error) {
 	return p.tasks, p.storeErr
 }
 
-func (p *cleanupPreview) destination(n int) (cleanupTarget, error) {
+func (p *cleanupPass) destination(n int) (cleanupTarget, error) {
 	if cached, ok := p.targets[n]; ok {
 		return cached.target, cached.err
 	}
@@ -199,7 +222,7 @@ func (p *cleanupPreview) destination(n int) (cleanupTarget, error) {
 	return target, err
 }
 
-func (p *cleanupPreview) requireUnrecordedDestination(ref string) error {
+func (p *cleanupPass) requireUnrecordedDestination(ref string) error {
 	if !p.topicsLoaded {
 		tasks, err := p.store()
 		if err != nil {
@@ -296,7 +319,7 @@ func cleanMerged(repo *git.Repository, entry checkout, cwd string, prefix store.
 	return cleanMergedWithPreview(repo, entry, cwd, prefix, defaultTarget, selected, apply, nil)
 }
 
-func cleanMergedWithPreview(repo *git.Repository, entry checkout, cwd string, prefix store.Prefix, defaultTarget destination, selected cleanupTarget, apply bool, preview *cleanupPreview) error {
+func cleanMergedWithPreview(repo *git.Repository, entry checkout, cwd string, prefix store.Prefix, defaultTarget destination, selected cleanupTarget, apply bool, pass *cleanupPass) error {
 	dest := selected.destination
 	n := taskBranchNumber(prefix, entry.Head.Branch)
 	if entry.Name == "" || entry.Locked || entry.Invalid != "" || n == 0 {
@@ -313,7 +336,7 @@ func cleanMergedWithPreview(repo *git.Repository, entry checkout, cwd string, pr
 	if inside(caller, target) {
 		return errors.New("current directory is inside this checkout; run `tasks cleanup` elsewhere")
 	}
-	base, err := dest.tip(repo, defaultTarget)
+	base, err := resolveDestinationTip(repo, defaultTarget, dest, pass)
 	if err != nil {
 		return err
 	}
@@ -335,11 +358,14 @@ func cleanMergedWithPreview(repo *git.Repository, entry checkout, cwd string, pr
 	if summary.Head != entry.Head {
 		return errors.New("task checkout has changed")
 	}
-	if err := requireClean(present); err != nil {
+	if err := present.RequireClean(); err != nil {
 		return err
 	}
 	index, err := present.IndexEntries()
 	if err != nil {
+		return err
+	}
+	if err := requireInspectableIndex(index); err != nil {
 		return err
 	}
 	for _, file := range index {
@@ -378,8 +404,8 @@ func cleanMergedWithPreview(repo *git.Repository, entry checkout, cwd string, pr
 	}
 	leasePath := checkoutUseLockPath(stateDirectory(entry.Paths), prefix, n)
 	if !apply {
-		if preview != nil {
-			if err := preview.requireUnrecordedDestination(entry.Head.Branch); err != nil {
+		if pass != nil {
+			if err := pass.requireUnrecordedDestination(entry.Head.Branch); err != nil {
 				return err
 			}
 		} else if err := requireUnrecordedDestination(repo, prefix, entry.Head.Branch); err != nil {

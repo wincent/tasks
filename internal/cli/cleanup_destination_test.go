@@ -172,3 +172,91 @@ func TestCleanupPreviewReusesDestinationsAcrossMultipleBranches(t *testing.T) {
 		}
 	}
 }
+
+func TestCleanupPassCachesDestinationTips(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	initial := fixtureRevision(t, repo, mainRef)
+	setRef(t, repo, "refs/heads/topic", initial, git.ID{})
+
+	pass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main"}
+	defer pass.close()
+
+	gotMain, err := pass.tip("main")
+	if err != nil || gotMain != initial {
+		t.Fatalf("initial main tip = %s, %v; want %s", gotMain, err, initial)
+	}
+	// Advance main after caching; the pass must return the cached tip for main
+	// while still resolving uncached destinations fresh.
+	next := commitImplementation(t, root, "advanced.txt", "next\n")
+	if next == initial {
+		t.Fatal("commit did not advance main")
+	}
+	if cached, err := pass.tip("main"); err != nil || cached != initial {
+		t.Fatalf("cached main tip = %s, %v; want %s", cached, err, initial)
+	}
+	if gotTopic, err := pass.tip("topic"); err != nil || gotTopic != initial {
+		t.Fatalf("topic tip = %s, %v; want %s", gotTopic, err, initial)
+	}
+	if _, err := pass.tip("missing"); err == nil {
+		t.Fatal("expected error for missing destination")
+	}
+	setRef(t, repo, "refs/heads/missing", next, git.ID{})
+	if _, err := pass.tip("missing"); err == nil {
+		t.Fatal("expected cached error for missing destination")
+	}
+}
+
+func TestCleanupRejectsAssumeValidSkipWorktreeAndSubmodule(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		prep func(t *testing.T, repo *git.Repository, wt string)
+		want string
+	}{
+		{
+			name: "assume-unchanged",
+			prep: func(t *testing.T, _ *git.Repository, wt string) {
+				systemGit(t, wt, "update-index", "--assume-unchanged", "file.txt")
+			},
+			want: "assume-unchanged index entry",
+		},
+		{
+			name: "skip-worktree",
+			prep: func(t *testing.T, _ *git.Repository, wt string) {
+				systemGit(t, wt, "update-index", "--skip-worktree", "file.txt")
+			},
+			want: "skip-worktree",
+		},
+		{
+			name: "submodule",
+			prep: func(t *testing.T, repo *git.Repository, wt string) {
+				sub := fixtureRevision(t, repo, mainRef)
+				systemGit(t, wt, "update-index", "--add", "--cacheinfo", "160000,"+sub.String()+",submod")
+				systemGit(t, wt, "commit", "-m", "add submodule")
+				// Advance main to include the submodule commit so cleanup reaches index inspection.
+				tip := fixtureRevision(t, repo, "refs/heads/task/example-1")
+				setRef(t, repo, mainRef, tip, sub)
+			},
+			want: "submodule",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo, root := fixture(t)
+			commitImplementation(t, root, "file.txt", "hello\n")
+			const branch = "task/example-1"
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			wt := filepath.Join(dir, "task")
+			fixtureAddBranchWorktree(t, repo, branch, wt, "main")
+			tc.prep(t, repo, wt)
+			out := run(t, root, "cleanup")
+			if !strings.Contains(out, "Keep "+wt+":") || !strings.Contains(out, tc.want) {
+				t.Fatalf("cleanup output = %q, want Keep with %q", out, tc.want)
+			}
+		})
+	}
+}

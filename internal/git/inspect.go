@@ -102,14 +102,57 @@ func (r *Repository) ResolveCommit(revision string) (ID, error) {
 	return result, err
 }
 
+// referenceGlob turns a literal reference prefix into a libgit2 wildmatch glob.
+// It escapes glob metacharacters so prefixes are matched literally, and limits
+// libgit2's loose-ref directory shortcut to canonical top-level namespaces so
+// case-insensitive filesystems still enumerate user-named ref directories with
+// their true on-disk casing.
+func referenceGlob(prefix string) string {
+	namespace := ""
+	for _, root := range []string{"refs/heads/", "refs/tags/", "refs/remotes/", "refs/notes/", "refs/"} {
+		if strings.HasPrefix(prefix, root) {
+			namespace = root
+			break
+		}
+	}
+	rest := prefix[len(namespace):]
+	var b strings.Builder
+	b.Grow(len(prefix) + 4)
+	b.WriteString(namespace)
+	escapeFirst := strings.ContainsRune(rest, '/')
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if (i == 0 && escapeFirst) || c == '*' || c == '?' || c == '[' || c == ']' || c == '\\' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(c)
+	}
+	b.WriteByte('*')
+	return b.String()
+}
+
 // References returns an independent, freshly enumerated snapshot. Prefixes
 // are literal: "refs/heads/main" also matches "refs/heads/main-extra".
 func (r *Repository) References(prefix string) (map[string]Reference, error) {
 	result := make(map[string]Reference)
+	if strings.ContainsRune(prefix, 0) {
+		return result, nil
+	}
 	err := r.call("list references", func(repo *C.git_repository) error {
 		var iterator *C.git_reference_iterator
-		if err := nativeError("create reference iterator", C.git_reference_iterator_new(&iterator, repo)); err != nil {
-			return err
+		if prefix == "" {
+			if err := nativeError("create reference iterator", C.git_reference_iterator_new(&iterator, repo)); err != nil {
+				return err
+			}
+		} else {
+			glob, err := cstring(referenceGlob(prefix))
+			if err != nil {
+				return err
+			}
+			defer free(glob)
+			if err := nativeError("create reference iterator", C.git_reference_iterator_glob_new(&iterator, repo, glob)); err != nil {
+				return err
+			}
 		}
 		defer C.git_reference_iterator_free(iterator)
 		for {
@@ -369,11 +412,18 @@ func DescribeChanges(changes []Change) string {
 // clean checkout. Ignore rules may skip untracked trees, never tracked paths.
 func readableDirectories(repo *C.git_repository, index *C.git_index, includeIgnored bool) error {
 	root := C.GoString(C.git_repository_workdir(repo))
-	tracked := make(map[string]bool)
-	for i := C.size_t(0); i < C.git_index_entrycount(index); i++ {
-		entry := C.git_index_get_byindex(index, i)
-		for parent := filepath.Dir(C.GoString(entry.path)); parent != "." && parent != string(filepath.Separator); parent = filepath.Dir(parent) {
-			tracked[parent] = true
+	var tracked map[string]bool
+	if !includeIgnored {
+		tracked = make(map[string]bool)
+		count := C.git_index_entrycount(index)
+		for i := C.size_t(0); i < count; i++ {
+			entry := C.git_index_get_byindex(index, i)
+			for parent := filepath.Dir(C.GoString(entry.path)); parent != "." && parent != string(filepath.Separator); parent = filepath.Dir(parent) {
+				if tracked[parent] {
+					break
+				}
+				tracked[parent] = true
+			}
 		}
 	}
 	var visit func(string) error

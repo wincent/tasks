@@ -12,12 +12,12 @@ import (
 )
 
 // The caller holds the task lock in apply mode.
-func cleanMergedBranch(repo *git.Repository, name string, ref git.Reference, retained []checkout, prefix store.Prefix, defaultTarget destination, selected cleanupTarget, apply bool, preview *cleanupPreview) error {
+func cleanMergedBranch(repo *git.Repository, name string, ref git.Reference, retained []checkout, prefix store.Prefix, defaultTarget destination, selected cleanupTarget, apply bool, pass *cleanupPass) error {
 	dest := selected.destination
 	if ref.Symbolic != "" {
 		return errors.New("symbolic branch refs are protected")
 	}
-	tip, err := dest.tip(repo, defaultTarget)
+	tip, err := resolveDestinationTip(repo, defaultTarget, dest, pass)
 	if err != nil {
 		return err
 	}
@@ -29,8 +29,8 @@ func cleanMergedBranch(repo *git.Repository, name string, ref git.Reference, ret
 		return fmt.Errorf("branch is not merged into local %s", dest)
 	}
 	if !apply {
-		if preview != nil {
-			if err := preview.requireUnrecordedDestination(name); err != nil {
+		if pass != nil {
+			if err := pass.requireUnrecordedDestination(name); err != nil {
 				return err
 			}
 		} else if err := requireUnrecordedDestination(repo, prefix, name); err != nil {

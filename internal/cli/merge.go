@@ -529,7 +529,11 @@ func requireClean(repo *git.Repository) error {
 	if err := repo.RequireClean(); err != nil {
 		return err
 	}
-	return requireInspectable(repo)
+	index, err := repo.IndexEntries()
+	if err != nil {
+		return err
+	}
+	return requireInspectableIndex(index)
 }
 
 func requireInspectable(repo *git.Repository) error {
@@ -540,6 +544,10 @@ func requireInspectable(repo *git.Repository) error {
 	if err != nil {
 		return err
 	}
+	return requireInspectableIndex(index)
+}
+
+func requireInspectableIndex(index []git.IndexEntry) error {
 	for _, entry := range index {
 		if entry.AssumeValid {
 			return fmt.Errorf("cannot verify worktree with assume-unchanged index entry %q", entry.Path)
