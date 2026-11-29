@@ -87,13 +87,18 @@ func launchTaskWithOptions(ctx context.Context, cwd string, repo *git.Repository
 		status = newProgramStatus(streams)
 		defer status.clearIfActive()
 	}
-	err := runLaunchTask(ctx, cwd, repo, a, opts.model, opts.hasModel, streams, status)
+	var err error
+	for _, n := range a.numbers() {
+		if err = runLaunchTask(ctx, cwd, repo, a, n, opts.model, opts.hasModel, streams, status); err != nil {
+			break
+		}
+	}
 	status.finish(ctx, err)
 	return err
 }
 
-func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a arguments, model string, hasModel bool, streams IO, status *programStatus) error {
-	prefix, defaultTarget, n := a.prefix, a.defaultTarget, a.number()
+func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a arguments, n int, model string, hasModel bool, streams IO, status *programStatus) error {
+	prefix, defaultTarget := a.prefix, a.defaultTarget
 	interactive := a.action == "pi"
 	if err := store.RequireLocalHistory(repo); err != nil {
 		return err
