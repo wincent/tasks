@@ -287,7 +287,8 @@ func TestValidateRepositoryFormatDoesNotFollowIncludesOrUnsafeFiles(t *testing.T
 
 func TestCommondirEscapeToForeignOwnedDirectoryRejected(t *testing.T) {
 	if testutil.RunWithGlobalGitConfig(t, map[string]string{
-		".gitconfig": "[tasktool]\nfixture = true\n",
+		"xdg/git/config": "[safe]\n\tdirectory = *\n",
+		".gitconfig":     "[safe]\n\tdirectory =\n[tasktool]\nfixture = true\n",
 	}) {
 		return
 	}
@@ -311,7 +312,7 @@ func TestCommondirEscapeToForeignOwnedDirectoryRejected(t *testing.T) {
 
 					// Even allowing root/* in safe.directory must not authorize a
 					// commondir escape to /etc (directly or via symlink).
-					writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory = "+filepath.Dir(root)+"/*\n")
+					writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+filepath.Dir(root)+"/*\n")
 					cfg, err := prepareEnvironmentConfiguration()
 					if err != nil {
 						t.Fatal(err)
@@ -362,7 +363,7 @@ func TestCommondirEscapeToForeignOwnedDirectoryRejected(t *testing.T) {
 		}
 		repo.Close()
 
-		writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory = "+filepath.Dir(root)+"/*\n")
+		writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+filepath.Dir(root)+"/*\n")
 		target := foreignPaths.CommonDir + "\n"
 		if viaSymlink {
 			link := filepath.Join(paths.GitDir, "escape-link")
@@ -401,7 +402,8 @@ func TestCommondirEscapeToForeignOwnedDirectoryRejected(t *testing.T) {
 
 func TestUnownedRepositoryRejectedBeforeUntrustedReadsAndIncludes(t *testing.T) {
 	if testutil.RunWithGlobalGitConfig(t, map[string]string{
-		".gitconfig": "[tasktool]\nfixture = true\n",
+		"xdg/git/config": "[safe]\n\tdirectory = *\n",
+		".gitconfig":     "[safe]\n\tdirectory =\n[tasktool]\nfixture = true\n",
 	}) {
 		return
 	}
@@ -430,7 +432,7 @@ func TestUnownedRepositoryRejectedBeforeUntrustedReadsAndIncludes(t *testing.T) 
 
 	for _, scenario := range []string{"config-include-fifo", "config-fifo", "head-symlink", "commondir-fifo", "sha256-format"} {
 		t.Run(scenario, func(t *testing.T) {
-			writeCommandInclude(t, globalConfig, "[tasktool]\nfixture = true\n")
+			writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n[tasktool]\nfixture = true\n")
 			repo, root := fixture(t, false)
 			paths, err := repo.Paths()
 			if err != nil {
@@ -487,7 +489,7 @@ func TestUnownedRepositoryRejectedBeforeUntrustedReadsAndIncludes(t *testing.T) 
 	}
 
 	t.Run("head-fifo-does-not-block", func(t *testing.T) {
-		writeCommandInclude(t, globalConfig, "[tasktool]\nfixture = true\n")
+		writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n[tasktool]\nfixture = true\n")
 		repo, root := fixture(t, false)
 		paths, err := repo.Paths()
 		if err != nil {
@@ -520,16 +522,34 @@ func TestUnownedRepositoryRejectedBeforeUntrustedReadsAndIncludes(t *testing.T) 
 
 		withUnowned(t, filepath.Dir(root))
 
-		// Wildcard allows unowned repository.
-		writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory = *\n")
+		// Inherited lower-precedence wildcard allows unowned repository until reset.
+		writeCommandInclude(t, globalConfig, "[tasktool]\nfixture = true\n")
 		opened, err := Open(root)
+		if err != nil {
+			t.Fatalf("inherited wildcard safe.directory rejected: %v", err)
+		}
+		opened.Close()
+
+		// Empty safe.directory in global config overrides an earlier wildcard from a lower-precedence file.
+		writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n")
+		opened, err = Open(root)
+		if opened != nil {
+			opened.Close()
+		}
+		if !HasCode(err, errOwnerCode) {
+			t.Fatalf("global reset of earlier wildcard did not reject: %v", err)
+		}
+
+		// Wildcard allows unowned repository.
+		writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = *\n")
+		opened, err = Open(root)
 		if err != nil {
 			t.Fatalf("wildcard safe.directory rejected: %v", err)
 		}
 		opened.Close()
 
 		// Empty safe.directory resets prior wildcard.
-		writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory = *\n\tdirectory =\n")
+		writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = *\n\tdirectory =\n")
 		opened, err = Open(root)
 		if opened != nil {
 			opened.Close()
@@ -539,7 +559,7 @@ func TestUnownedRepositoryRejectedBeforeUntrustedReadsAndIncludes(t *testing.T) 
 		}
 
 		// Exact workdir path allows only that repository.
-		writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory = "+root+"\n")
+		writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+root+"\n")
 		opened, err = Open(root)
 		if err != nil {
 			t.Fatalf("exact safe.directory rejected: %v", err)
