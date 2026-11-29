@@ -67,24 +67,25 @@ func readRegularFile(path string) ([]byte, error) {
 }
 
 // readBoundedRegularFile opens path without following symlinks or blocking on
-// FIFOs/devices, verifies it is a regular file, and reads at most maxBytes.
-func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+// FIFOs/devices, verifies it is a regular file, and reads at most maxBytes,
+// returning the bytes along with the opened descriptor's FileInfo.
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, os.FileInfo, error) {
 	file, info, err := openRegularFile(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer file.Close()
 	if info.Size() > maxBytes {
-		return nil, errFileTooLarge
+		return nil, nil, errFileTooLarge
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, errFileTooLarge
+		return nil, nil, errFileTooLarge
 	}
-	return data, nil
+	return data, info, nil
 }
 
 // repositoryPathOwnedByCurrentUser reports whether path is owned by the current
@@ -229,47 +230,50 @@ func validateRepositoryOwnership(configuration *environmentConfiguration, gitdir
 	return ownershipRejectedError()
 }
 
-func validateCommonDirOwnership(configuration *environmentConfiguration, commonDir string) error {
+func validateCommonDirOwnership(configuration *environmentConfiguration, commonDir string) (string, error) {
 	resolved, err := filepath.EvalSymlinks(commonDir)
 	if err != nil {
-		return errors.New("cannot validate repository common directory ownership")
+		return "", errors.New("cannot validate repository common directory ownership")
 	}
+	resolved = filepath.Clean(resolved)
 	info, err := os.Stat(resolved)
 	if err != nil || !info.IsDir() {
-		return errors.New("cannot validate repository common directory ownership")
+		return "", errors.New("cannot validate repository common directory ownership")
 	}
 	owned, err := repositoryPathOwnedByCurrentUser(resolved)
 	if err != nil {
-		return errors.New("cannot validate repository common directory ownership")
+		return "", errors.New("cannot validate repository common directory ownership")
 	}
 	if owned {
-		return nil
+		return resolved, nil
 	}
 	candidates := []string{resolved}
-	cleaned := filepath.Clean(resolved)
-	if filepath.Base(cleaned) == ".git" {
-		if parent := filepath.Dir(cleaned); parent != cleaned {
+	if filepath.Base(resolved) == ".git" {
+		if parent := filepath.Dir(resolved); parent != resolved {
 			candidates = append(candidates, parent)
 		}
 	}
 	values, err := configuration.protectedValues("safe.directory")
 	if err != nil {
-		return err
+		return "", err
 	}
 	if safeDirectoryAllows(values, candidates...) {
-		return nil
+		return resolved, nil
 	}
-	return ownershipRejectedError()
+	return "", ownershipRejectedError()
 }
 
 // Inspect native config before opening the repository: the stable libgit2 ABI
 // cannot represent SHA-256 OIDs and must never attempt format conversion.
 func validateRepositoryFormat(gitdir string, configuration *environmentConfiguration) error {
 	dir := filepath.Clean(gitdir)
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
 	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
 		dir = filepath.Clean(resolved)
 	}
-	common, err := readBoundedRegularFile(filepath.Join(dir, "commondir"), maxCommondirBytes)
+	common, _, err := readBoundedRegularFile(filepath.Join(dir, "commondir"), maxCommondirBytes)
 	if err == nil {
 		name := strings.TrimSpace(string(common))
 		if name == "" || strings.ContainsRune(name, 0) {
@@ -280,26 +284,30 @@ func validateRepositoryFormat(gitdir string, configuration *environmentConfigura
 		} else {
 			dir = filepath.Clean(filepath.Join(dir, name))
 		}
-		if err := validateCommonDirOwnership(configuration, dir); err != nil {
+		resolved, err := validateCommonDirOwnership(configuration, dir)
+		if err != nil {
 			return err
 		}
+		dir = resolved
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return errors.New("cannot read repository common directory")
 	}
 	configPath := filepath.Join(dir, "config")
-	data, err := readBoundedRegularFile(configPath, maxRepositoryConfigBytes)
+	data, info, err := readBoundedRegularFile(configPath, maxRepositoryConfigBytes)
 	if errors.Is(err, os.ErrNotExist) {
+		configuration.parsedFiles.forget(configPath)
 		return nil
 	}
 	if err != nil {
+		configuration.parsedFiles.forget(configPath)
 		return errors.New("cannot read repository format configuration")
 	}
-	records, err := configurationParseFileRecords(configPath, data)
+	parsed, _, err := configuration.parsedFiles.borrowFile(configPath, configPath, configurationFileContents{info: info, data: data})
 	if err != nil {
 		return errors.New("cannot parse repository format configuration")
 	}
 	values := make(map[string]*string, 2)
-	for _, record := range records {
+	for _, record := range parsed.records {
 		if record.name == "extensions.objectformat" || record.name == "extensions.refstorage" {
 			values[record.name] = record.value
 		}

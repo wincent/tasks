@@ -17,12 +17,19 @@ func TestReadBoundedRegularFileRejectsSymlinkFIFOAndOversized(t *testing.T) {
 
 	regular := filepath.Join(dir, "regular")
 	writeFile(t, regular, []byte("hello"))
-	got, err := readBoundedRegularFile(regular, 16)
-	if err != nil || string(got) != "hello" {
-		t.Fatalf("regular file: %q %v", got, err)
+	got, info, err := readBoundedRegularFile(regular, 16)
+	if err != nil || string(got) != "hello" || info == nil || !info.Mode().IsRegular() {
+		t.Fatalf("regular file: %q info=%v err=%v", got, info, err)
+	}
+	statInfo, err := os.Stat(regular)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(statInfo, info) {
+		t.Fatalf("regular file FileInfo does not match stat")
 	}
 
-	if _, err := readBoundedRegularFile(filepath.Join(dir, "missing"), 16); !errors.Is(err, os.ErrNotExist) {
+	if _, _, err := readBoundedRegularFile(filepath.Join(dir, "missing"), 16); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing file: %v", err)
 	}
 
@@ -30,7 +37,7 @@ func TestReadBoundedRegularFileRejectsSymlinkFIFOAndOversized(t *testing.T) {
 	if err := os.Symlink(regular, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readBoundedRegularFile(link, 16); err == nil || errors.Is(err, os.ErrNotExist) {
+	if _, _, err := readBoundedRegularFile(link, 16); err == nil || errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("symlink accepted or treated as missing: %v", err)
 	}
 
@@ -38,7 +45,7 @@ func TestReadBoundedRegularFileRejectsSymlinkFIFOAndOversized(t *testing.T) {
 	if err := os.Symlink(filepath.Join(dir, "absent"), dangling); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readBoundedRegularFile(dangling, 16); err == nil || errors.Is(err, os.ErrNotExist) {
+	if _, _, err := readBoundedRegularFile(dangling, 16); err == nil || errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("dangling symlink accepted or treated as missing: %v", err)
 	}
 
@@ -46,7 +53,7 @@ func TestReadBoundedRegularFileRejectsSymlinkFIFOAndOversized(t *testing.T) {
 	if err := syscall.Mkfifo(fifo, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readBoundedRegularFile(fifo, 16); !errors.Is(err, errNotRegularFile) {
+	if _, _, err := readBoundedRegularFile(fifo, 16); !errors.Is(err, errNotRegularFile) {
 		t.Fatalf("fifo: %v", err)
 	}
 
@@ -54,13 +61,13 @@ func TestReadBoundedRegularFileRejectsSymlinkFIFOAndOversized(t *testing.T) {
 	if err := os.Mkdir(subdir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readBoundedRegularFile(subdir, 16); !errors.Is(err, errNotRegularFile) {
+	if _, _, err := readBoundedRegularFile(subdir, 16); !errors.Is(err, errNotRegularFile) {
 		t.Fatalf("directory: %v", err)
 	}
 
 	oversized := filepath.Join(dir, "oversized")
 	writeFile(t, oversized, []byte("12345678901234567"))
-	if _, err := readBoundedRegularFile(oversized, 16); !errors.Is(err, errFileTooLarge) {
+	if _, _, err := readBoundedRegularFile(oversized, 16); !errors.Is(err, errFileTooLarge) {
 		t.Fatalf("oversized: %v", err)
 	}
 }
@@ -587,5 +594,217 @@ func TestSafeDirectoryAllowsRules(t *testing.T) {
 				t.Fatalf("safeDirectoryAllows(%s) = %v, want %v", tc.name, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestValidateRepositoryFormatUsesParseCache(t *testing.T) {
+	injectConfiguration(t)
+	t.Setenv("GIT_CONFIG_PARAMETERS", "")
+
+	repo, root := fixture(t, false)
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo.Close()
+
+	configPath := filepath.Join(paths.CommonDir, "config")
+	baseData, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialConfig := string(baseData) + "\n[tasktool]\n\tformatcache = initial\n"
+	writeFile(t, configPath, []byte(initialConfig))
+
+	// First open after an unseen config parses .git/config once in
+	// validateRepositoryFormat and reuses that entry in effectiveRecords.
+	sharedBefore := parseCacheCount(&sharedConfigurationParses)
+	first, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := parseCacheCount(&first.configuration.parsedFiles); got != 1 {
+		first.Close()
+		t.Fatalf("first open handle parse count = %d, want 1", got)
+	}
+	if got := parseCacheCount(&sharedConfigurationParses) - sharedBefore; got != 1 {
+		first.Close()
+		t.Fatalf("first open shared parse delta = %d, want 1", got)
+	}
+	if got, err := first.Config("tasktool.formatcache"); err != nil || got != "initial" {
+		first.Close()
+		t.Fatalf("tasktool.formatcache = %q, %v", got, err)
+	}
+	if got := parseCacheCount(&first.configuration.parsedFiles); got != 1 {
+		first.Close()
+		t.Fatalf("Config after first open triggered extra parse: %d", got)
+	}
+	first.Close()
+
+	// Pre-create a linked commondir (pointing through a symlink) to confirm
+	// commondir resolution hits the same cached config entry.
+	linkedGitDir := filepath.Join(t.TempDir(), "linked-gitdir")
+	if err := os.Mkdir(linkedGitDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	commonLink := filepath.Join(linkedGitDir, "common-link")
+	if err := os.Symlink(paths.CommonDir, commonLink); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(linkedGitDir, "commondir"), []byte("common-link\n"))
+
+	// Repeated Open, OpenCheckout, and validateRepositoryFormat calls must hit
+	// the shared parse cache without creating temporary parser inputs.
+	nonexistentTmp := filepath.Join(t.TempDir(), "nonexistent")
+	t.Run("repeated-open-and-open-checkout-hit-shared-cache", func(t *testing.T) {
+		t.Setenv("TMPDIR", nonexistentTmp)
+
+		opened, err := Open(root)
+		if err != nil {
+			t.Fatalf("warm Open failed without TMPDIR: %v", err)
+		}
+		if got := parseCacheCount(&opened.configuration.parsedFiles); got != 0 {
+			opened.Close()
+			t.Fatalf("warm Open parse count = %d, want 0", got)
+		}
+		if got, err := opened.Config("tasktool.formatcache"); err != nil || got != "initial" {
+			opened.Close()
+			t.Fatalf("warm Open config = %q, %v", got, err)
+		}
+		opened.Close()
+
+		checkedOut, summary, err := OpenCheckout(root)
+		if err != nil {
+			t.Fatalf("warm OpenCheckout failed without TMPDIR: %v", err)
+		}
+		if summary.Paths.CommonDir != paths.CommonDir {
+			checkedOut.Close()
+			t.Fatalf("OpenCheckout CommonDir = %q, want %q", summary.Paths.CommonDir, paths.CommonDir)
+		}
+		if got := parseCacheCount(&checkedOut.configuration.parsedFiles); got != 0 {
+			checkedOut.Close()
+			t.Fatalf("warm OpenCheckout parse count = %d, want 0", got)
+		}
+		if got, err := checkedOut.Config("tasktool.formatcache"); err != nil || got != "initial" {
+			checkedOut.Close()
+			t.Fatalf("warm OpenCheckout config = %q, %v", got, err)
+		}
+		checkedOut.Close()
+
+		cfg := &environmentConfiguration{parsedFiles: configurationParseCache{shared: &sharedConfigurationParses}}
+		defer cfg.close()
+		if err := validateRepositoryFormat(linkedGitDir, cfg); err != nil {
+			t.Fatalf("warm symlinked commondir validateRepositoryFormat failed: %v", err)
+		}
+		if got := parseCacheCount(&cfg.parsedFiles); got != 0 {
+			t.Fatalf("warm symlinked commondir parse count = %d, want 0", got)
+		}
+	})
+
+	// Same-size, same-mtime content change invalidates the cache and parses once.
+	info, err := os.Stat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedConfig := strings.Replace(initialConfig, "formatcache = initial", "formatcache = updated", 1)
+	if len(updatedConfig) != len(initialConfig) {
+		t.Fatal("test setup expected equal-length content replacement")
+	}
+	writeFile(t, configPath, []byte(updatedConfig))
+	if err := os.Chtimes(configPath, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	afterEdit, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := parseCacheCount(&afterEdit.configuration.parsedFiles); got != 1 {
+		afterEdit.Close()
+		t.Fatalf("same-size same-mtime edit parse count = %d, want 1", got)
+	}
+	if got, err := afterEdit.Config("tasktool.formatcache"); err != nil || got != "updated" {
+		afterEdit.Close()
+		t.Fatalf("same-size same-mtime edit value = %q, %v", got, err)
+	}
+	afterEdit.Close()
+
+	// Same-bytes, same-mtime inode replacement invalidates the cache and parses once.
+	info, err = os.Stat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := filepath.Join(paths.CommonDir, "config.replacement")
+	writeFile(t, replacement, []byte(updatedConfig))
+	if err := os.Chtimes(replacement, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, configPath); err != nil {
+		t.Fatal(err)
+	}
+	afterRename, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := parseCacheCount(&afterRename.configuration.parsedFiles); got != 1 {
+		afterRename.Close()
+		t.Fatalf("inode replacement parse count = %d, want 1", got)
+	}
+	afterRename.Close()
+
+	t.Run("re-warmed-after-inode-replacement", func(t *testing.T) {
+		t.Setenv("TMPDIR", nonexistentTmp)
+		reopened, _, err := OpenCheckout(root)
+		if err != nil {
+			t.Fatalf("OpenCheckout after inode replacement failed without TMPDIR: %v", err)
+		}
+		if got := parseCacheCount(&reopened.configuration.parsedFiles); got != 0 {
+			reopened.Close()
+			t.Fatalf("re-warmed OpenCheckout parse count = %d, want 0", got)
+		}
+		reopened.Close()
+	})
+
+	// Same-size, same-mtime switch to an unsupported format extension is caught
+	// immediately by validateRepositoryFormat rather than serving stale cache.
+	sha1Config := "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha1  \n"
+	sha256Config := "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n"
+	if len(sha1Config) != len(sha256Config) {
+		t.Fatal("test setup expected equal-length format configs")
+	}
+	writeFile(t, configPath, []byte(sha1Config))
+	warmSha1, err := Open(root)
+	if err != nil {
+		t.Fatalf("valid sha1 format rejected: %v", err)
+	}
+	warmSha1.Close()
+	info, err = os.Stat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, configPath, []byte(sha256Config))
+	if err := os.Chtimes(configPath, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if rejected, err := Open(root); err == nil || !strings.Contains(err.Error(), "SHA-256") {
+		if rejected != nil {
+			rejected.Close()
+		}
+		t.Fatalf("same-size same-mtime sha256 switch was not rejected: %v", err)
+	}
+
+	// Replacing a cached config with a symlink still enforces regular-file safety.
+	outsideTarget := filepath.Join(t.TempDir(), "outside-config")
+	writeFile(t, outsideTarget, []byte(sha1Config))
+	if err := os.Remove(configPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideTarget, configPath); err != nil {
+		t.Fatal(err)
+	}
+	if rejected, err := Open(root); err == nil || !strings.Contains(err.Error(), "cannot read repository format configuration") {
+		if rejected != nil {
+			rejected.Close()
+		}
+		t.Fatalf("symlink config after cache warm was not rejected: %v", err)
 	}
 }

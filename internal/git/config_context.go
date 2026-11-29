@@ -20,7 +20,7 @@ func configurationAdmissionContext(gitdir, initialBranch string) (configurationC
 		return configurationContext{}, errors.New("cannot resolve Git ownership include context")
 	}
 	context := configurationContext{gitdir: resolved, branch: initialBranch}
-	head, err := readBoundedRegularFile(filepath.Join(resolved, "HEAD"), maxAdmissionHeadBytes)
+	head, _, err := readBoundedRegularFile(filepath.Join(resolved, "HEAD"), maxAdmissionHeadBytes)
 	if os.IsNotExist(err) {
 		return context, nil
 	}
