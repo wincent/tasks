@@ -1,6 +1,6 @@
 # TASKS-102: Batch TaskHistory.LastUpdates and avoid full root-tree re-hashing in HistoryPaths
 
-Status: open
+Status: active
 
 ## Description
 
