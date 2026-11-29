@@ -41,6 +41,13 @@ func listTasks(ctx context.Context, cwd string, a arguments, streams IO, invocat
 	selected := []store.Task{}
 	verbose := a.flags["--verbose"]
 	hasActive, hasBlocked := false, false
+	type listedCandidate struct {
+		task   store.Task
+		info   taskActivity
+		record *taskSession
+	}
+	candidates := make([]listedCandidate, 0, len(scanned))
+	candidateTasks := make([]store.Task, 0, len(scanned))
 	for _, task := range scanned {
 		if pattern != "" && !strings.Contains(strings.ToLower(task.Title), pattern) {
 			continue
@@ -55,6 +62,14 @@ func listTasks(ctx context.Context, cwd string, a arguments, streams IO, invocat
 			!(status == "" && (info.Status == "open" || info.Status == "active" || info.Status == "blocked")) {
 			continue
 		}
+		candidates = append(candidates, listedCandidate{task: task, info: info, record: record})
+		candidateTasks = append(candidateTasks, task)
+	}
+	if err := matcher.prefetch(ctx, candidateTasks); err != nil {
+		return err
+	}
+	for _, candidate := range candidates {
+		task := candidate.task
 		match, _, err := matcher.match(ctx, task)
 		if err != nil {
 			return err
@@ -62,15 +77,15 @@ func listTasks(ctx context.Context, cwd string, a arguments, streams IO, invocat
 		if !match {
 			continue
 		}
-		task.Status = info.Status
-		if verbose && record != nil {
-			worktree := record.Worktree
+		task.Status = candidate.info.Status
+		if verbose && candidate.record != nil {
+			worktree := candidate.record.Worktree
 			if base != "" {
-				if relative, err := filepath.Rel(base, record.Worktree); err == nil {
+				if relative, err := filepath.Rel(base, candidate.record.Worktree); err == nil {
 					worktree = relative
 				}
 			}
-			task.Activity = []store.Activity{{Worktree: worktree, SessionID: record.SessionID, SessionFile: record.SessionFile}}
+			task.Activity = []store.Activity{{Worktree: worktree, SessionID: candidate.record.SessionID, SessionFile: candidate.record.SessionFile}}
 		}
 		selected = append(selected, task)
 	}

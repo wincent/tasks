@@ -275,6 +275,23 @@ func checkWideTaskHistory(t testing.TB, h *TaskHistory, tips []git.ID) {
 	}
 }
 
+func checkWideTaskHistoryBatched(t testing.TB, h *TaskHistory, tips []git.ID) {
+	t.Helper()
+	numbers := make([]int, len(tips)-1)
+	for i := range numbers {
+		numbers[i] = i + 1
+	}
+	updates, err := h.LastUpdates(context.Background(), numbers)
+	if err != nil {
+		t.Fatalf("LastUpdates: %v", err)
+	}
+	for number := 1; number < len(tips); number++ {
+		if update, ok := updates[number]; !ok || update.Commit != tips[number] {
+			t.Fatalf("ticket %d: got %+v (ok=%v); want commit %s", number, update, ok, tips[number])
+		}
+	}
+}
+
 func TestTaskHistoryScale(t *testing.T) {
 	t.Parallel()
 	// Compact multi-bucket fixture covering sparse root and archive bucket
@@ -371,6 +388,15 @@ func BenchmarkTaskHistoryDense(b *testing.B) {
 	}
 }
 
+func BenchmarkTaskHistoryDenseBatched(b *testing.B) {
+	f, head, tips := denseTaskHistory(b)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		checkWideTaskHistoryBatched(b, f.TaskHistory(head), tips)
+	}
+}
+
 func BenchmarkTaskHistoryScale(b *testing.B) {
 	f, head, tips := wideTaskHistory(b, 3000, 240)
 	b.ReportAllocs()
@@ -378,4 +404,265 @@ func BenchmarkTaskHistoryScale(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		checkWideTaskHistory(b, f.TaskHistory(head), tips)
 	}
+}
+
+func BenchmarkTaskHistoryScaleBatched(b *testing.B) {
+	f, head, tips := wideTaskHistory(b, 3000, 240)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		checkWideTaskHistoryBatched(b, f.TaskHistory(head), tips)
+	}
+}
+
+func TestTaskHistoryLastUpdatesParity(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("empty and duplicates and cached reuse", func(t *testing.T) {
+		t.Parallel()
+		f := newTaskHistoryFixture(t)
+		e1 := git.TreeEntry{Name: "EXAMPLE-1 First.md", ID: f.blob("one"), Mode: 0100644}
+		e2 := git.TreeEntry{Name: "EXAMPLE-2 Second.md", ID: f.blob("two"), Mode: 0100644}
+		c1 := f.commit(f.tree(e1), 0)
+		c2 := f.commit(f.tree(e1, e2), 1, c1)
+
+		h := f.TaskHistory(c2)
+		empty, err := h.LastUpdates(ctx, nil)
+		if err != nil || len(empty) != 0 {
+			t.Fatalf("empty LastUpdates: %+v, %v", empty, err)
+		}
+		// Pre-populate ticket 1 via LastUpdate, then request [2, 1, 2].
+		u1, err := h.LastUpdate(ctx, 1)
+		if err != nil || u1.Commit != c1 {
+			t.Fatalf("ticket 1: %+v, %v", u1, err)
+		}
+		got, err := h.LastUpdates(ctx, []int{2, 1, 2})
+		if err != nil || len(got) != 2 || got[1] != u1 || got[2].Commit != c2 {
+			t.Fatalf("batched: %+v, %v", got, err)
+		}
+		// Subsequent LastUpdate uses cached resolution.
+		u2, err := h.LastUpdate(ctx, 2)
+		if err != nil || u2 != got[2] {
+			t.Fatalf("cached LastUpdate: %+v, %v", u2, err)
+		}
+	})
+
+	t.Run("merge diamond with normal and skewed timestamps", func(t *testing.T) {
+		t.Parallel()
+		for _, skewed := range []bool{false, true} {
+			name := "normal"
+			if skewed {
+				name = "skewed"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				f := newTaskHistoryFixture(t)
+				b1 := f.blob("v1")
+				b2 := f.blob("v2")
+				e1 := git.TreeEntry{Name: "EXAMPLE-1 One.md", ID: b1, Mode: 0100644}
+				e2 := git.TreeEntry{Name: "EXAMPLE-2 Two.md", ID: b1, Mode: 0100644}
+				e3 := git.TreeEntry{Name: "EXAMPLE-3 Three.md", ID: b1, Mode: 0100644}
+				e4 := git.TreeEntry{Name: "EXAMPLE-4 Four.md", ID: b1, Mode: 0100644}
+
+				baseAge, leftAge, rightAge, mergeAge := 0, 10, 20, 30
+				if skewed {
+					// Child timestamps older than or equal to parent timestamps.
+					baseAge, leftAge, rightAge, mergeAge = 30, 10, 10, 5
+				}
+				root := f.commit(f.tree(e1, e2, e3), baseAge)
+				e2Left := e2
+				e2Left.ID = b2
+				// Left edits 2 and archives 1.
+				left := f.commit(f.tree(f.archive("0", e1), e2Left, e3), leftAge, root)
+				// Right edits 3 and adds 4; also edits 1 so left wins by parent order.
+				e1Right := e1
+				e1Right.ID = b2
+				e3Right := e3
+				e3Right.ID = b2
+				right := f.commit(f.tree(e1Right, e2, e3Right, e4), rightAge, root)
+				// Merge keeps e1 (matching left -> root), e2Left (matching left),
+				// e3Right (matching right), e4 (matching right), plus new edit on 5.
+				e5 := git.TreeEntry{Name: "EXAMPLE-5 Five.md", ID: b2, Mode: 0100644}
+				merged := f.commit(f.tree(e1, e2Left, e3Right, e4, e5), mergeAge, left, right)
+
+				numbers := []int{1, 2, 3, 4, 5}
+				got, err := f.TaskHistory(merged).LastUpdates(ctx, numbers)
+				if err != nil {
+					t.Fatalf("LastUpdates: %v", err)
+				}
+				single := f.TaskHistory(merged)
+				for _, n := range numbers {
+					want, err := single.LastUpdate(ctx, n)
+					if err != nil {
+						t.Fatalf("LastUpdate(%d): %v", n, err)
+					}
+					if got[n] != want {
+						t.Fatalf("ticket %d: LastUpdates=%+v, LastUpdate=%+v", n, got[n], want)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("dense fallback and archive moves", func(t *testing.T) {
+		t.Parallel()
+		f := newTaskHistoryFixture(t)
+		blob1, blob2 := f.blob("v1"), f.blob("v2")
+		entries := make([]git.TreeEntry, historyDeltaLimit+10)
+		for i := range entries {
+			entries[i] = git.TreeEntry{Name: fmt.Sprintf("EXAMPLE-%d Record.md", i+1), ID: blob1, Mode: 0100644}
+		}
+		base := f.commit(f.tree(entries...), 0)
+		// Flip modes of all entries (> historyDeltaLimit -> dense fallback) and
+		// edit ticket 5 and archive ticket 10.
+		var rootNext []git.TreeEntry
+		var archived10 git.TreeEntry
+		for i, e := range entries {
+			e.Mode = 0100755
+			if i+1 == 5 {
+				e.ID = blob2
+			}
+			if i+1 == 10 {
+				archived10 = e
+				continue
+			}
+			rootNext = append(rootNext, e)
+		}
+		rootNext = append(rootNext, f.archive("0", archived10))
+		head := f.commit(f.tree(rootNext...), 1, base)
+
+		numbers := make([]int, len(entries))
+		for i := range numbers {
+			numbers[i] = i + 1
+		}
+		h := f.TaskHistory(head)
+		got, err := h.LastUpdates(ctx, numbers)
+		if err != nil {
+			t.Fatalf("LastUpdates: %v", err)
+		}
+		if delta := h.deltas[historyEdge{head, base}]; !delta.fallback || len(delta.changes) != 0 {
+			t.Fatalf("expected dense fallback edge, got %+v", delta)
+		}
+		single := f.TaskHistory(head)
+		for _, n := range numbers {
+			want, err := single.LastUpdate(ctx, n)
+			if err != nil {
+				t.Fatalf("LastUpdate(%d): %v", n, err)
+			}
+			if got[n] != want {
+				t.Fatalf("ticket %d: LastUpdates=%+v, LastUpdate=%+v", n, got[n], want)
+			}
+		}
+	})
+
+	t.Run("wide multi-bucket history", func(t *testing.T) {
+		t.Parallel()
+		f, head, tips := wideTaskHistory(t, 1200, 40)
+		checkWideTaskHistoryBatched(t, f.TaskHistory(head), tips)
+	})
+}
+
+func TestTaskHistoryLastUpdatesErrors(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newTaskHistoryFixture(t)
+	entry := git.TreeEntry{Name: "EXAMPLE-1 Record.md", ID: f.blob("record"), Mode: 0100644}
+	other := git.TreeEntry{Name: "EXAMPLE-1001 Other.md", ID: entry.ID, Mode: entry.Mode}
+	duplicate := entry
+	duplicate.Name = "EXAMPLE-1 Duplicate.md"
+	symlink := entry
+	symlink.Mode = 0120000
+	obstruction := git.TreeEntry{Name: "archive", ID: entry.ID, Mode: entry.Mode}
+	badBucket := git.TreeEntry{Name: "archive", Mode: 0040000, ID: f.tree(
+		git.TreeEntry{Name: "1000", Mode: 0100644, ID: entry.ID},
+	)}
+	current := f.tree(entry, other)
+
+	for _, tc := range []struct {
+		name string
+		tree git.ID
+		want string
+	}{
+		{"duplicate in root", f.tree(entry, duplicate, other), "ambiguous committed record"},
+		{"duplicate across archive and root", f.tree(entry, other, f.archive("0", entry)), "ambiguous committed record"},
+		{"nonregular record", f.tree(symlink, other), "not a regular committed record"},
+		{"obstructed archive", f.tree(entry, other, obstruction), "archive directory is obstructed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := f.commit(tc.tree, 0)
+			valid := f.commit(current, 1)
+			head := f.commit(current, 2, parent, valid)
+			if _, err := f.TaskHistory(head).LastUpdates(ctx, []int{1, 1001}); err == nil ||
+				!strings.Contains(err.Error(), "EXAMPLE-1: updated history unavailable") ||
+				!strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want history error containing %q", err, tc.want)
+			}
+			// Bad second parent is not inspected when all tickets match parent 1.
+			head = f.commit(current, 2, valid, parent)
+			got, err := f.TaskHistory(head).LastUpdates(ctx, []int{1, 1001})
+			if err != nil || got[1].Commit != valid || got[1001].Commit != valid {
+				t.Fatalf("got %+v, %v; want %s", got, err, valid)
+			}
+		})
+	}
+
+	t.Run("unrelated obstructed bucket", func(t *testing.T) {
+		parent := f.commit(f.tree(entry, other, badBucket), 0)
+		head := f.commit(current, 1, parent)
+		got, err := f.TaskHistory(head).LastUpdates(ctx, []int{1})
+		if err != nil || got[1].Commit != parent {
+			t.Fatalf("ticket 1: got %+v, %v; want %s", got, err, parent)
+		}
+		if _, err := f.TaskHistory(head).LastUpdates(ctx, []int{1, 1001}); err == nil ||
+			!strings.Contains(err.Error(), "EXAMPLE-1001: updated history unavailable") ||
+			!strings.Contains(err.Error(), "expected a directory") {
+			t.Fatalf("got %v, want obstructed bucket error for EXAMPLE-1001", err)
+		}
+	})
+
+	t.Run("deterministic error order on fallback commit", func(t *testing.T) {
+		blob := f.blob("record")
+		entries := make([]git.TreeEntry, historyDeltaLimit+2)
+		for i := range entries {
+			entries[i] = git.TreeEntry{Name: fmt.Sprintf("EXAMPLE-%d Record.md", i+1), ID: blob, Mode: 0100644}
+		}
+		badEntries := append([]git.TreeEntry(nil), entries...)
+		for i := range badEntries {
+			badEntries[i].Mode = 0100755
+		}
+		badEntries[0].Mode = 0120000 // EXAMPLE-1 nonregular
+		badEntries[1].Mode = 0120000 // EXAMPLE-2 nonregular
+		parent := f.commit(f.tree(badEntries...), 0)
+		head := f.commit(f.tree(entries...), 1, parent)
+		for _, order := range [][]int{{1, 2, 3}, {2, 1, 3}} {
+			_, err := f.TaskHistory(head).LastUpdates(ctx, order)
+			wantPrefix := fmt.Sprintf("EXAMPLE-%d: updated history unavailable", order[0])
+			if err == nil || !strings.Contains(err.Error(), wantPrefix) || !strings.Contains(err.Error(), "not a regular committed record") {
+				t.Fatalf("order %v: got %v, want %q", order, err, wantPrefix)
+			}
+		}
+	})
+
+	t.Run("absent record and cancellation", func(t *testing.T) {
+		head := f.commit(current, 0)
+		if _, err := f.TaskHistory(head).LastUpdates(ctx, []int{1, 2}); err == nil ||
+			!strings.Contains(err.Error(), "EXAMPLE-2: updated history unavailable") ||
+			!strings.Contains(err.Error(), "no committed task record") {
+			t.Fatalf("got %v, want missing record error", err)
+		}
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, err := f.TaskHistory(head).LastUpdates(canceled, []int{1}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v, want context cancellation", err)
+		}
+		// Cancellation also applies when all numbers are already cached.
+		h := f.TaskHistory(head)
+		if _, err := h.LastUpdates(ctx, []int{1}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.LastUpdates(canceled, []int{1}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cached cancel: got %v, want context cancellation", err)
+		}
+	})
 }

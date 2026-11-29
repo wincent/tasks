@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/wincent/tasks/internal/git"
@@ -24,11 +25,53 @@ Example:
   ` + example + "\n\n"
 }
 
+var errNeedsUpdated = errors.New("needs updated timestamp")
+
 type queryMatcher struct {
 	expr    *query.Expression
 	tasks   *store.Store
 	head    git.ID
 	history *store.TaskHistory
+}
+
+func (m *queryMatcher) ensureHistory() (*store.TaskHistory, error) {
+	if m.history == nil {
+		if m.head == (git.ID{}) {
+			head, err := m.tasks.Head()
+			if err != nil {
+				return nil, err
+			}
+			m.head = head.ID
+		}
+		m.history = m.tasks.TaskHistory(m.head)
+	}
+	return m.history, nil
+}
+
+// prefetch resolves updated timestamps in one batched walk for only the tasks
+// whose query evaluation actually reaches an updated: predicate.
+func (m *queryMatcher) prefetch(ctx context.Context, tasks []store.Task) error {
+	if m.expr == nil || len(tasks) == 0 {
+		return nil
+	}
+	var needed []int
+	for _, task := range tasks {
+		_, err := m.expr.Evaluate(query.Record{Status: task.Status, Title: task.Title}, func() (time.Time, error) {
+			return time.Time{}, errNeedsUpdated
+		})
+		if errors.Is(err, errNeedsUpdated) {
+			needed = append(needed, task.Number)
+		}
+	}
+	if len(needed) == 0 {
+		return nil
+	}
+	history, err := m.ensureHistory()
+	if err != nil {
+		return err
+	}
+	_, err = history.LastUpdates(ctx, needed)
+	return err
 }
 
 func (m *queryMatcher) match(ctx context.Context, task store.Task) (bool, store.TaskUpdate, error) {
@@ -38,18 +81,11 @@ func (m *queryMatcher) match(ctx context.Context, task store.Task) (bool, store.
 		if loaded {
 			return update.Time, nil
 		}
-		if m.history == nil {
-			if m.head == (git.ID{}) {
-				head, err := m.tasks.Head()
-				if err != nil {
-					return time.Time{}, err
-				}
-				m.head = head.ID
-			}
-			m.history = m.tasks.TaskHistory(m.head)
+		history, err := m.ensureHistory()
+		if err != nil {
+			return time.Time{}, err
 		}
-		var err error
-		update, err = m.history.LastUpdate(ctx, task.Number)
+		update, err = history.LastUpdate(ctx, task.Number)
 		loaded = err == nil
 		return update.Time, err
 	})

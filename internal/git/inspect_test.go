@@ -579,6 +579,223 @@ func TestHistoryPathsSubtreesAndDeduplication(t *testing.T) {
 	}
 }
 
+func TestHistoryPathsDiffEdgeCases(t *testing.T) {
+	t.Parallel()
+	r, _ := fixture(t, false)
+	b1, err := r.WriteBlob([]byte("v1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := r.WriteBlob([]byte("v2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyTree, err := r.WriteTree(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTree := func(entries ...TreeEntry) ID {
+		t.Helper()
+		id, err := r.WriteTree(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	writeCommit := func(tree ID, parents ...ID) ID {
+		t.Helper()
+		id, err := r.WriteCommit(tree, parents, testSignature, testSignature, "diff test\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	// Build a history exercising prefix/suffix diffs, insertions/deletions at
+	// boundaries, mode-only and content-only changes, Git tree sort order
+	// neighbors ("foo", "foo-bar", "foo/", "foo0"), empty intermediate commit,
+	// archive file<->dir transitions in both directions, and evolving archive
+	// buckets across merge branches.
+	bucket0A := writeTree(
+		TreeEntry{Name: "EXAMPLE-1 a.md", ID: b1, Mode: 0100644},
+		TreeEntry{Name: "EXAMPLE-2 b.md", ID: b1, Mode: 0100644},
+	)
+	bucket0B := writeTree(
+		TreeEntry{Name: "EXAMPLE-1 a.md", ID: b2, Mode: 0100755},
+		TreeEntry{Name: "EXAMPLE-2 b.md", ID: b1, Mode: 0100644},
+		TreeEntry{Name: "EXAMPLE-3 c.md", ID: b1, Mode: 0100644},
+	)
+	bucket1000 := writeTree(
+		TreeEntry{Name: "EXAMPLE-1001 d.md", ID: b1, Mode: 0100644},
+	)
+	archA := writeTree(
+		TreeEntry{Name: "0", ID: bucket0A, Mode: 0040000},
+	)
+	archB := writeTree(
+		TreeEntry{Name: "0", ID: bucket0B, Mode: 0040000},
+		TreeEntry{Name: "1000", ID: bucket1000, Mode: 0040000},
+	)
+	archC := writeTree(
+		TreeEntry{Name: "0", ID: bucket0A, Mode: 0040000},
+		TreeEntry{Name: "2000", ID: writeTree(TreeEntry{Name: "EXAMPLE-2001 e.md", ID: b1, Mode: 0100644}), Mode: 0040000},
+	)
+	fooDir := writeTree(TreeEntry{Name: "ignored.md", ID: b1, Mode: 0100644})
+
+	c1 := writeCommit(writeTree(
+		TreeEntry{Name: "EXAMPLE-10 root.md", ID: b1, Mode: 0100644},
+		TreeEntry{Name: "archive", ID: archA, Mode: 0040000},
+		TreeEntry{Name: "foo", ID: b1, Mode: 0100644},
+		TreeEntry{Name: "foo-bar", ID: b1, Mode: 0100644},
+		TreeEntry{Name: "zzz.md", ID: b1, Mode: 0100644},
+	))
+	// Transition archive from dir -> file, foo from file -> dir, insert at head/tail.
+	c2 := writeCommit(writeTree(
+		TreeEntry{Name: "000-first.md", ID: b1, Mode: 0100644},
+		TreeEntry{Name: "EXAMPLE-10 root.md", ID: b2, Mode: 0100755},
+		TreeEntry{Name: "archive", ID: b1, Mode: 0100644},
+		TreeEntry{Name: "foo", ID: fooDir, Mode: 0040000},
+		TreeEntry{Name: "foo0", ID: b1, Mode: 0100644},
+	), c1)
+	// Empty tree intermediate commit.
+	cEmpty := writeCommit(emptyTree, c2)
+	// Left branch: transition archive back to dir with evolved buckets.
+	cLeft := writeCommit(writeTree(
+		TreeEntry{Name: "EXAMPLE-10 root.md", ID: b1, Mode: 0100644},
+		TreeEntry{Name: "EXAMPLE-11 left.md", ID: b1, Mode: 0100644},
+		TreeEntry{Name: "archive", ID: archB, Mode: 0040000},
+		TreeEntry{Name: "zzz.md", ID: b2, Mode: 0100644},
+	), cEmpty)
+	// Right branch: divergent archive buckets + high-byte UTF-8 name.
+	cRight := writeCommit(writeTree(
+		TreeEntry{Name: "EXAMPLE-10 root.md", ID: b1, Mode: 0100644},
+		TreeEntry{Name: "EXAMPLE-12 café.md", ID: b1, Mode: 0100644},
+		TreeEntry{Name: "archive", ID: archC, Mode: 0040000},
+	), c1)
+	cMerge := writeCommit(writeTree(
+		TreeEntry{Name: "EXAMPLE-10 root.md", ID: b2, Mode: 0100644},
+		TreeEntry{Name: "archive", ID: archB, Mode: 0040000},
+		TreeEntry{Name: "tail-added.md", ID: b1, Mode: 0100644},
+	), cLeft, cRight)
+
+	got, err := r.HistoryPaths([]ID{cMerge}, "archive", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"000-first.md",
+		"EXAMPLE-10 root.md",
+		"EXAMPLE-11 left.md",
+		"EXAMPLE-12 café.md",
+		"archive",
+		"archive/0",
+		"archive/0/EXAMPLE-1 a.md",
+		"archive/0/EXAMPLE-2 b.md",
+		"archive/0/EXAMPLE-3 c.md",
+		"archive/1000",
+		"archive/1000/EXAMPLE-1001 d.md",
+		"archive/2000",
+		"archive/2000/EXAMPLE-2001 e.md",
+		"foo",
+		"foo-bar",
+		"foo0",
+		"tail-added.md",
+		"zzz.md",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("HistoryPaths diff edge cases:\ngot:  %v\nwant: %v", got, want)
+	}
+}
+
+func TestHistoryRecords(t *testing.T) {
+	t.Parallel()
+	r, _ := fixture(t, false)
+	blob, err := r.WriteBlob([]byte("record"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTree := func(entries ...TreeEntry) ID {
+		t.Helper()
+		id, err := r.WriteTree(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	e1 := TreeEntry{Name: "EXAMPLE-1 One.md", ID: blob, Mode: 0100644}
+	e2 := TreeEntry{Name: "EXAMPLE-2 Two.md", ID: blob, Mode: 0100755}
+	e3Root := TreeEntry{Name: "EXAMPLE-3 Three.md", ID: blob, Mode: 0100644}
+	e4Symlink := TreeEntry{Name: "EXAMPLE-4 Link.md", ID: blob, Mode: 0120000}
+	e5DupA := TreeEntry{Name: "EXAMPLE-5 A.md", ID: blob, Mode: 0100644}
+	e5DupB := TreeEntry{Name: "EXAMPLE-5 B.md", ID: blob, Mode: 0100644}
+	e10 := TreeEntry{Name: "EXAMPLE-10 Ten.md", ID: blob, Mode: 0100644}
+	malformed := TreeEntry{Name: "EXAMPLE-1 Line\nbreak.md", ID: blob, Mode: 0100644}
+	prefixDir := TreeEntry{Name: "EXAMPLE-1", ID: writeTree(), Mode: 0040000}
+
+	bucket0 := writeTree(e2, e3Root, malformed)
+	archive := writeTree(
+		TreeEntry{Name: "0", ID: bucket0, Mode: 0040000},
+		TreeEntry{Name: "1000", ID: blob, Mode: 0100644}, // obstructed bucket
+	)
+	root := writeTree(e1, e3Root, e4Symlink, e5DupA, e5DupB, e10, prefixDir, TreeEntry{Name: "archive", ID: archive, Mode: 0040000})
+
+	reqs := []HistoryRecordRequest{
+		{Bucket: "archive/0", Prefix: "EXAMPLE-1 "},
+		{Bucket: "archive/0", Prefix: "EXAMPLE-2 "},
+		{Bucket: "archive/0", Prefix: "EXAMPLE-3 "},
+		{Bucket: "archive/0", Prefix: "EXAMPLE-4 "},
+		{Bucket: "archive/0", Prefix: "EXAMPLE-5 "},
+		{Bucket: "archive/0", Prefix: "EXAMPLE-10 "},
+		{Bucket: "archive/0", Prefix: "EXAMPLE-99 "},
+		{Bucket: "archive/1000", Prefix: "EXAMPLE-1001 "},
+		{Bucket: "archive/0", Prefix: "EXAMPLE-1\x00 "},
+	}
+	got, err := r.HistoryRecords(root, reqs)
+	if err != nil {
+		t.Fatalf("HistoryRecords: %v", err)
+	}
+	if len(got) != len(reqs) {
+		t.Fatalf("len(got) = %d, want %d", len(got), len(reqs))
+	}
+	for i, req := range reqs {
+		wantEntry, wantErr := r.HistoryRecord(root, req.Bucket, req.Prefix)
+		if (got[i].Err == nil) != (wantErr == nil) {
+			t.Fatalf("req[%d] %+v: err=%v, want %v", i, req, got[i].Err, wantErr)
+		}
+		if wantErr != nil {
+			if got[i].Err.Error() != wantErr.Error() {
+				t.Fatalf("req[%d] %+v: err=%q, want %q", i, req, got[i].Err, wantErr)
+			}
+			continue
+		}
+		if got[i].Entry != wantEntry {
+			t.Fatalf("req[%d] %+v: entry=%+v, want %+v", i, req, got[i].Entry, wantEntry)
+		}
+	}
+
+	// Root error precedes archive obstruction error.
+	obstructedRoot := writeTree(e1, e4Symlink, TreeEntry{Name: "archive", ID: blob, Mode: 0100644})
+	obsGot, err := r.HistoryRecords(obstructedRoot, []HistoryRecordRequest{
+		{Bucket: "archive/0", Prefix: "EXAMPLE-4 "},
+		{Bucket: "archive/0", Prefix: "EXAMPLE-1 "},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obsGot[0].Err == nil || !strings.Contains(obsGot[0].Err.Error(), "not a regular committed record") {
+		t.Fatalf("expected root mode error before archive obstruction, got %+v", obsGot[0])
+	}
+	if obsGot[1].Err == nil || !strings.Contains(obsGot[1].Err.Error(), "archive directory is obstructed") {
+		t.Fatalf("expected archive obstruction error, got %+v", obsGot[1])
+	}
+
+	if empty, err := r.HistoryRecords(root, nil); err != nil || len(empty) != 0 {
+		t.Fatalf("empty requests: %+v, %v", empty, err)
+	}
+	if _, err := r.HistoryRecords(ID{1}, reqs[:1]); err == nil {
+		t.Fatal("accepted missing root tree")
+	}
+}
+
 func BenchmarkHistoryPaths(b *testing.B) {
 	root := filepath.Join(b.TempDir(), "repository")
 	r, err := Init(root, "", true)

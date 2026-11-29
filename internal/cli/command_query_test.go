@@ -378,3 +378,49 @@ func TestQueryUpdatedReportsShallowHistory(t *testing.T) {
 	fails(t, root, "EXAMPLE-1: updated history unavailable", "list", "-q", "updated:today")
 	fails(t, root, "EXAMPLE-1: updated history unavailable", "archive", "-q", "updated:today")
 }
+
+func TestQueryUpdatedBatchedSelectionAndShortCircuit(t *testing.T) {
+	_, root := fixture(t)
+	metadata := filepath.Join(root, "tasks")
+	run(t, root, "init")
+	commitAt := func(date, file, content, msg string) {
+		t.Helper()
+		writeSafetyFile(t, filepath.Join(metadata, file), content)
+		t.Setenv("GIT_COMMITTER_DATE", date)
+		commitFixtureFiles(t, metadata, msg, file)
+	}
+	commitAt("2024-01-10T12:00:00Z", "EXAMPLE-1 Old merged.md", "Status: merged\n", "one")
+	commitAt("2024-02-10T12:00:00Z", "EXAMPLE-2 Mid merged.md", "Status: merged\n", "two")
+	commitAt("2024-03-10T12:00:00Z", "EXAMPLE-3 Recent open.md", "Status: open\n", "three")
+	commitAt("2024-01-15T12:00:00Z", "EXAMPLE-4 Archived old.md", "Status: done\n", "four")
+	t.Setenv("GIT_COMMITTER_DATE", "2024-04-01T00:00:00Z")
+	run(t, root, "archive", "4")
+	// Uncommitted ticket: short-circuiting predicates must not trigger a
+	// batched history error for it, while reaching updated: must still fail.
+	writeSafetyFile(t, filepath.Join(metadata, "EXAMPLE-5 Uncommitted draft.md"), "Status: open\n")
+
+	// Status filter excludes merged/done; title filter short-circuits EXAMPLE-5.
+	got := run(t, root, "list", "all", "--include-archived", "-q", "(status:merged OR status:done) AND updated:<2024-02-01")
+	want := "EXAMPLE-1\tmerged\tOld merged\nEXAMPLE-4\tdone\tArchived old (archived)\n"
+	if got != want {
+		t.Fatalf("batched list = %q, want %q", got, want)
+	}
+	// Pattern filter in search excludes EXAMPLE-5 before prefetch.
+	got = run(t, root, "search", "merged", "--status", "all", "-q", "updated:>=2024-02-01")
+	want = "EXAMPLE-2\tmerged\tMid merged\n"
+	if got != want {
+		t.Fatalf("batched search = %q, want %q", got, want)
+	}
+	// Archive query short-circuits EXAMPLE-5 via status:merged, previews 1 & 2,
+	// and applies cleanly with batched revalidation in ArchiveTasks.
+	out, err := archiveAtPrompt(t, root, func(_ context.CancelFunc, input io.Writer) {
+		if _, err := io.WriteString(input, "yes\n"); err != nil {
+			t.Fatal(err)
+		}
+	}, "archive", "-q", "status:merged AND updated:<2024-03-01")
+	if err != nil || !strings.Contains(out, "Tasks to archive (2):") || !strings.Contains(out, "Archived 2 task(s).") {
+		t.Fatalf("batched archive = %q, %v", out, err)
+	}
+	// When EXAMPLE-5 is not short-circuited, batched prefetch reports its error.
+	fails(t, root, "EXAMPLE-5: updated history unavailable", "list", "-q", "status:open AND updated:2024")
+}

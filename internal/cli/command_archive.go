@@ -87,6 +87,9 @@ func archiveByQuery(ctx context.Context, _ string, a arguments, streams IO, invo
 		return fmt.Errorf("incomplete archive selection: %w", err)
 	}
 	matcher := queryMatcher{expr: a.query, tasks: tasks, head: head.ID}
+	if err := matcher.prefetch(ctx, candidates); err != nil {
+		return err
+	}
 	var selected []store.Task
 	updates := make(map[int]store.TaskUpdate)
 	for _, task := range candidates {

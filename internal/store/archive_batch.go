@@ -94,8 +94,8 @@ func (s *Session) ArchiveTasks(plan ArchivePlan) ([]Task, error) {
 		return nil, err
 	}
 	snap := tasks.newTicketSnapshot(head.ID)
-	var history *TaskHistory
 	selected := make([]Task, 0, len(plan.tickets))
+	var needHistory []int
 	for _, ticket := range plan.tickets {
 		task, err := snap.readWorking(tasks.Prefix, ticket.task.Number)
 		if err != nil {
@@ -112,18 +112,20 @@ func (s *Session) ArchiveTasks(plan ArchivePlan) ([]Task, error) {
 			return nil, archiveChanged(ticket.task)
 		}
 		if ticket.update != (TaskUpdate{}) {
-			if history == nil {
-				history = tasks.TaskHistory(head.ID)
-			}
-			update, err := history.LastUpdate(s.ctx, task.Number)
-			if err != nil {
-				return nil, err
-			}
-			if update != ticket.update {
+			needHistory = append(needHistory, task.Number)
+		}
+		selected = append(selected, task)
+	}
+	if len(needHistory) > 0 {
+		updates, err := tasks.TaskHistory(head.ID).LastUpdates(s.ctx, needHistory)
+		if err != nil {
+			return nil, err
+		}
+		for _, ticket := range plan.tickets {
+			if ticket.update != (TaskUpdate{}) && updates[ticket.task.Number] != ticket.update {
 				return nil, archiveChanged(ticket.task)
 			}
 		}
-		selected = append(selected, task)
 	}
 	return s.moveTasks(tasks, head.ID, selected, true, fmt.Sprintf("chore: archive %d selected tasks", len(selected)))
 }

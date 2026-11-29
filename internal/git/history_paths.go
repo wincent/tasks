@@ -28,11 +28,14 @@ typedef struct {
 
 typedef struct {
 	git_repository *repo;
+	git_odb *odb;
 	task_byteset paths;
 	task_byteset seen_roots;
 	task_byteset seen_subtrees;
 	task_scratch path_buf;
 	task_scratch key_buf;
+	const char *directory;
+	size_t dir_len;
 	const char **failed_op;
 } task_history_ctx;
 
@@ -157,7 +160,307 @@ static int task_scratch_reserve(task_scratch *b, size_t needed) {
 	return 0;
 }
 
-static int task_history_visit_subtree(task_history_ctx *ctx, const git_oid *oid,
+typedef struct {
+	const char *name;
+	size_t name_len;
+	const unsigned char *oid;
+	int is_tree;
+	size_t next_pos;
+} task_raw_entry;
+
+static int task_parse_raw_entry(const unsigned char *data, size_t len, size_t pos, task_raw_entry *out) {
+	unsigned int mode = 0;
+	size_t p = pos;
+	while (p < len && data[p] != ' ') {
+		if (data[p] < '0' || data[p] > '7') {
+			return -1;
+		}
+		mode = (mode << 3) | (unsigned int)(data[p] - '0');
+		p++;
+	}
+	if (p == pos || p >= len) {
+		return -1;
+	}
+	p++; // skip ' '
+	const unsigned char *nul = (const unsigned char *)memchr(data + p, '\0', len - p);
+	if (!nul) {
+		return -1;
+	}
+	size_t name_len = (size_t)(nul - (data + p));
+	if (name_len == 0) {
+		return -1;
+	}
+	size_t oid_pos = p + name_len + 1;
+	if (oid_pos > len || len - oid_pos < GIT_OID_SHA1_SIZE) {
+		return -1;
+	}
+	out->name = (const char *)(data + p);
+	out->name_len = name_len;
+	out->oid = data + oid_pos;
+	out->is_tree = (mode == GIT_FILEMODE_TREE);
+	out->next_pos = oid_pos + GIT_OID_SHA1_SIZE;
+	return 0;
+}
+
+static int task_tree_name_cmp(const task_raw_entry *a, const task_raw_entry *b) {
+	size_t min_len = a->name_len < b->name_len ? a->name_len : b->name_len;
+	int cmp = memcmp(a->name, b->name, min_len);
+	if (cmp != 0) {
+		return cmp;
+	}
+	if (a->name_len == b->name_len) {
+		if (a->is_tree == b->is_tree) {
+			return 0;
+		}
+		return a->is_tree ? 1 : -1;
+	}
+	int ac = a->name_len > min_len ? (unsigned char)a->name[min_len] : (a->is_tree ? '/' : 0);
+	int bc = b->name_len > min_len ? (unsigned char)b->name[min_len] : (b->is_tree ? '/' : 0);
+	return ac - bc;
+}
+
+static size_t task_common_prefix(const unsigned char *a, size_t a_len,
+                                 const unsigned char *b, size_t b_len) {
+	size_t limit = a_len < b_len ? a_len : b_len;
+	size_t i = 0;
+	while (i + sizeof(uint64_t) <= limit) {
+		uint64_t wa, wb;
+		memcpy(&wa, a + i, sizeof(wa));
+		memcpy(&wb, b + i, sizeof(wb));
+		if (wa != wb) {
+			break;
+		}
+		i += sizeof(uint64_t);
+	}
+	while (i < limit && a[i] == b[i]) {
+		i++;
+	}
+	return i;
+}
+
+static size_t task_common_suffix(const unsigned char *a, size_t a_len,
+                                 const unsigned char *b, size_t b_len,
+                                 size_t max_len) {
+	size_t i = 0;
+	while (i + sizeof(uint64_t) <= max_len) {
+		uint64_t wa, wb;
+		memcpy(&wa, a + a_len - i - sizeof(uint64_t), sizeof(wa));
+		memcpy(&wb, b + b_len - i - sizeof(uint64_t), sizeof(wb));
+		if (wa != wb) {
+			break;
+		}
+		i += sizeof(uint64_t);
+	}
+	while (i < max_len && a[a_len - 1 - i] == b[b_len - 1 - i]) {
+		i++;
+	}
+	return i;
+}
+
+static int task_history_visit_subtree(task_history_ctx *ctx, const unsigned char *oid_bytes,
+                                      const unsigned char *prev_oid_bytes,
+                                      size_t prefix_len, int depth);
+
+static int task_history_visit_tree_fallback(task_history_ctx *ctx, const git_oid *oid,
+                                            size_t prefix_len, int depth, int is_root,
+                                            const char *lookup_op) {
+	git_tree *tree = NULL;
+	int rc = git_tree_lookup(&tree, ctx->repo, oid);
+	if (rc < 0) {
+		*ctx->failed_op = lookup_op;
+		return rc;
+	}
+	size_t count = git_tree_entrycount(tree);
+	for (size_t i = 0; i < count; i++) {
+		const git_tree_entry *entry = git_tree_entry_byindex(tree, i);
+		const char *name = git_tree_entry_name(entry);
+		size_t name_len = strlen(name);
+		int is_tree = (git_tree_entry_filemode_raw(entry) == GIT_FILEMODE_TREE);
+		if (is_root) {
+			if (task_byteset_add(&ctx->paths, name, name_len, 1) < 0) {
+				git_tree_free(tree);
+				return 1;
+			}
+			if (ctx->dir_len > 0 && depth > 0 && is_tree && name_len == ctx->dir_len &&
+				memcmp(name, ctx->directory, ctx->dir_len) == 0) {
+				if (task_scratch_reserve(&ctx->path_buf, ctx->dir_len) < 0) {
+					git_tree_free(tree);
+					return 1;
+				}
+				memcpy(ctx->path_buf.data, ctx->directory, ctx->dir_len);
+				rc = task_history_visit_subtree(ctx, git_tree_entry_id(entry)->id, NULL, ctx->dir_len, depth);
+				if (rc != 0) {
+					git_tree_free(tree);
+					return rc;
+				}
+			}
+		} else {
+			if (name_len > SIZE_MAX - prefix_len - 1) {
+				git_tree_free(tree);
+				return 1;
+			}
+			size_t child_len = prefix_len + 1 + name_len;
+			if (task_scratch_reserve(&ctx->path_buf, child_len) < 0) {
+				git_tree_free(tree);
+				return 1;
+			}
+			ctx->path_buf.data[prefix_len] = '/';
+			memcpy(ctx->path_buf.data + prefix_len + 1, name, name_len);
+			if (task_byteset_add(&ctx->paths, ctx->path_buf.data, child_len, 1) < 0) {
+				git_tree_free(tree);
+				return 1;
+			}
+			if (depth > 1 && is_tree) {
+				rc = task_history_visit_subtree(ctx, git_tree_entry_id(entry)->id, NULL, child_len, depth - 1);
+				if (rc != 0) {
+					git_tree_free(tree);
+					return rc;
+				}
+			}
+		}
+	}
+	git_tree_free(tree);
+	return 0;
+}
+
+static int task_history_emit_entry(task_history_ctx *ctx, const task_raw_entry *ea,
+                                   const unsigned char *prev_child_oid, int matched_in_b,
+                                   size_t prefix_len, int depth, int is_root) {
+	if (is_root) {
+		if (!matched_in_b) {
+			if (task_byteset_add(&ctx->paths, ea->name, ea->name_len, 1) < 0) {
+				return 1;
+			}
+		}
+		if (ctx->dir_len > 0 && depth > 0 && ea->is_tree && ea->name_len == ctx->dir_len &&
+			memcmp(ea->name, ctx->directory, ctx->dir_len) == 0) {
+			if (prev_child_oid != NULL && memcmp(ea->oid, prev_child_oid, GIT_OID_SHA1_SIZE) == 0) {
+				return 0;
+			}
+			if (task_scratch_reserve(&ctx->path_buf, ctx->dir_len) < 0) {
+				return 1;
+			}
+			memcpy(ctx->path_buf.data, ctx->directory, ctx->dir_len);
+			return task_history_visit_subtree(ctx, ea->oid, prev_child_oid, ctx->dir_len, depth);
+		}
+		return 0;
+	}
+
+	int descend = (depth > 1 && ea->is_tree &&
+		(prev_child_oid == NULL || memcmp(ea->oid, prev_child_oid, GIT_OID_SHA1_SIZE) != 0));
+	if (matched_in_b && !descend) {
+		return 0;
+	}
+	if (ea->name_len > SIZE_MAX - prefix_len - 1) {
+		return 1;
+	}
+	size_t child_len = prefix_len + 1 + ea->name_len;
+	if (task_scratch_reserve(&ctx->path_buf, child_len) < 0) {
+		return 1;
+	}
+	ctx->path_buf.data[prefix_len] = '/';
+	memcpy(ctx->path_buf.data + prefix_len + 1, ea->name, ea->name_len);
+	if (!matched_in_b) {
+		if (task_byteset_add(&ctx->paths, ctx->path_buf.data, child_len, 1) < 0) {
+			return 1;
+		}
+	}
+	if (descend) {
+		return task_history_visit_subtree(ctx, ea->oid, prev_child_oid, child_len, depth - 1);
+	}
+	return 0;
+}
+
+// Returns 0 on success, -2 if raw tree data is malformed (caller should fall
+// back to git_tree_lookup), or another non-zero code on error/OOM.
+static int task_history_scan_raw_tree(task_history_ctx *ctx,
+                                      const unsigned char *a, size_t a_len,
+                                      const unsigned char *b, size_t b_len,
+                                      size_t prefix_len, int depth, int is_root) {
+	if (a_len == 0) {
+		return 0;
+	}
+	size_t a_pos = 0;
+	size_t b_pos = 0;
+	size_t suffix_same = 0;
+	if (b != NULL && b_len > 0) {
+		size_t prefix_diff = task_common_prefix(a, a_len, b, b_len);
+		size_t min_len = a_len < b_len ? a_len : b_len;
+		suffix_same = task_common_suffix(a, a_len, b, b_len, min_len - prefix_diff);
+		while (a_pos < prefix_diff) {
+			const unsigned char *nul = (const unsigned char *)memchr(a + a_pos, '\0', a_len - a_pos);
+			if (!nul) {
+				return -2;
+			}
+			size_t next = (size_t)(nul - a) + 1 + GIT_OID_SHA1_SIZE;
+			if (next > a_len) {
+				return -2;
+			}
+			if (next > prefix_diff) {
+				break;
+			}
+			a_pos = next;
+			b_pos = next;
+		}
+	}
+
+	task_raw_entry ea, eb;
+	int have_a = 0;
+	int have_b = 0;
+	while (a_pos < a_len) {
+		if (b != NULL && (a_len - a_pos) == (b_len - b_pos) && (a_len - a_pos) <= suffix_same) {
+			break;
+		}
+		if (!have_a) {
+			if (task_parse_raw_entry(a, a_len, a_pos, &ea) < 0) {
+				return -2;
+			}
+			have_a = 1;
+		}
+		if (b == NULL || b_pos >= b_len) {
+			int rc = task_history_emit_entry(ctx, &ea, NULL, 0, prefix_len, depth, is_root);
+			if (rc != 0) {
+				return rc;
+			}
+			a_pos = ea.next_pos;
+			have_a = 0;
+			continue;
+		}
+		if (!have_b) {
+			if (task_parse_raw_entry(b, b_len, b_pos, &eb) < 0) {
+				b = NULL;
+				b_pos = b_len;
+				continue;
+			}
+			have_b = 1;
+		}
+		int order = task_tree_name_cmp(&ea, &eb);
+		if (order == 0) {
+			int rc = task_history_emit_entry(ctx, &ea, eb.oid, 1, prefix_len, depth, is_root);
+			if (rc != 0) {
+				return rc;
+			}
+			a_pos = ea.next_pos;
+			b_pos = eb.next_pos;
+			have_a = 0;
+			have_b = 0;
+		} else if (order < 0) {
+			int rc = task_history_emit_entry(ctx, &ea, NULL, 0, prefix_len, depth, is_root);
+			if (rc != 0) {
+				return rc;
+			}
+			a_pos = ea.next_pos;
+			have_a = 0;
+		} else {
+			b_pos = eb.next_pos;
+			have_b = 0;
+		}
+	}
+	return 0;
+}
+
+static int task_history_visit_subtree(task_history_ctx *ctx, const unsigned char *oid_bytes,
+                                      const unsigned char *prev_oid_bytes,
                                       size_t prefix_len, int depth) {
 	if (depth <= 0) {
 		return 0;
@@ -169,7 +472,7 @@ static int task_history_visit_subtree(task_history_ctx *ctx, const git_oid *oid,
 	if (task_scratch_reserve(&ctx->key_buf, key_len) < 0) {
 		return 1;
 	}
-	memcpy(ctx->key_buf.data, oid->id, GIT_OID_SHA1_SIZE);
+	memcpy(ctx->key_buf.data, oid_bytes, GIT_OID_SHA1_SIZE);
 	memcpy(ctx->key_buf.data + GIT_OID_SHA1_SIZE, ctx->path_buf.data, prefix_len);
 	int added = task_byteset_add(&ctx->seen_subtrees, ctx->key_buf.data, key_len, 0);
 	if (added < 0) {
@@ -178,42 +481,48 @@ static int task_history_visit_subtree(task_history_ctx *ctx, const git_oid *oid,
 	if (added == 0) {
 		return 0;
 	}
-	git_tree *tree = NULL;
-	int rc = git_tree_lookup(&tree, ctx->repo, oid);
+
+	git_oid oid;
+	memcpy(oid.id, oid_bytes, GIT_OID_SHA1_SIZE);
+	git_odb_object *curr_obj = NULL;
+	int rc = git_odb_read(&curr_obj, ctx->odb, &oid);
 	if (rc < 0) {
 		*ctx->failed_op = "read historical subtree";
 		return rc;
 	}
-	size_t count = git_tree_entrycount(tree);
-	for (size_t i = 0; i < count; i++) {
-		const git_tree_entry *child = git_tree_entry_byindex(tree, i);
-		const char *name = git_tree_entry_name(child);
-		size_t name_len = strlen(name);
-		if (name_len > SIZE_MAX - prefix_len - 1) {
-			git_tree_free(tree);
-			return 1;
-		}
-		size_t child_len = prefix_len + 1 + name_len;
-		if (task_scratch_reserve(&ctx->path_buf, child_len) < 0) {
-			git_tree_free(tree);
-			return 1;
-		}
-		ctx->path_buf.data[prefix_len] = '/';
-		memcpy(ctx->path_buf.data + prefix_len + 1, name, name_len);
-		if (task_byteset_add(&ctx->paths, ctx->path_buf.data, child_len, 1) < 0) {
-			git_tree_free(tree);
-			return 1;
-		}
-		if (depth > 1 && git_tree_entry_filemode_raw(child) == GIT_FILEMODE_TREE) {
-			rc = task_history_visit_subtree(ctx, git_tree_entry_id(child), child_len, depth - 1);
-			if (rc != 0) {
-				git_tree_free(tree);
-				return rc;
+	if (git_odb_object_type(curr_obj) != GIT_OBJECT_TREE) {
+		git_odb_object_free(curr_obj);
+		return task_history_visit_tree_fallback(ctx, &oid, prefix_len, depth, 0, "read historical subtree");
+	}
+
+	git_odb_object *prev_obj = NULL;
+	const unsigned char *prev_data = NULL;
+	size_t prev_len = 0;
+	if (prev_oid_bytes != NULL) {
+		git_oid prev_oid;
+		memcpy(prev_oid.id, prev_oid_bytes, GIT_OID_SHA1_SIZE);
+		if (git_odb_read(&prev_obj, ctx->odb, &prev_oid) == 0) {
+			if (git_odb_object_type(prev_obj) == GIT_OBJECT_TREE) {
+				prev_len = git_odb_object_size(prev_obj);
+				if (prev_len > 0) {
+					prev_data = (const unsigned char *)git_odb_object_data(prev_obj);
+				}
+			} else {
+				git_odb_object_free(prev_obj);
+				prev_obj = NULL;
 			}
 		}
 	}
-	git_tree_free(tree);
-	return 0;
+
+	size_t curr_len = git_odb_object_size(curr_obj);
+	const unsigned char *curr_data = curr_len > 0 ? (const unsigned char *)git_odb_object_data(curr_obj) : NULL;
+	rc = task_history_scan_raw_tree(ctx, curr_data, curr_len, prev_data, prev_len, prefix_len, depth, 0);
+	git_odb_object_free(prev_obj);
+	git_odb_object_free(curr_obj);
+	if (rc == -2) {
+		return task_history_visit_tree_fallback(ctx, &oid, prefix_len, depth, 0, "read historical subtree");
+	}
+	return rc;
 }
 
 static int task_history_paths(git_repository *repo, const git_oid *tips, size_t tip_count,
@@ -240,10 +549,25 @@ static int task_history_paths(git_repository *repo, const git_oid *tips, size_t 
 		}
 	}
 
+	git_odb *odb = NULL;
+	rc = git_repository_odb(&odb, repo);
+	if (rc < 0) {
+		*failed_op = "open object database";
+		git_revwalk_free(walk);
+		return rc;
+	}
+
 	task_history_ctx ctx;
 	memset(&ctx, 0, sizeof(ctx));
 	ctx.repo = repo;
+	ctx.odb = odb;
+	ctx.directory = directory;
+	ctx.dir_len = dir_len;
 	ctx.failed_op = failed_op;
+
+	git_odb_object *prev_obj = NULL;
+	const unsigned char *prev_data = NULL;
+	size_t prev_len = 0;
 
 	git_oid oid;
 	for (;;) {
@@ -262,53 +586,59 @@ static int task_history_paths(git_repository *repo, const git_oid *tips, size_t 
 			*failed_op = "lookup commit";
 			break;
 		}
-		const git_oid *tree_id = git_commit_tree_id(commit);
-		int unseen_root = task_byteset_add(&ctx.seen_roots, tree_id->id, GIT_OID_SHA1_SIZE, 0);
+		git_oid tree_id = *git_commit_tree_id(commit);
+		git_commit_free(commit);
+
+		int unseen_root = task_byteset_add(&ctx.seen_roots, tree_id.id, GIT_OID_SHA1_SIZE, 0);
 		if (unseen_root < 0) {
-			git_commit_free(commit);
 			rc = 1;
 			break;
 		}
 		if (unseen_root == 0) {
-			git_commit_free(commit);
 			continue;
 		}
-		git_tree *tree = NULL;
-		rc = git_commit_tree(&tree, commit);
-		git_commit_free(commit);
+
+		git_odb_object *curr_obj = NULL;
+		rc = git_odb_read(&curr_obj, odb, &tree_id);
 		if (rc < 0) {
 			*failed_op = "read commit tree";
 			break;
 		}
-		size_t count = git_tree_entrycount(tree);
-		for (size_t i = 0; i < count; i++) {
-			const git_tree_entry *entry = git_tree_entry_byindex(tree, i);
-			const char *name = git_tree_entry_name(entry);
-			size_t name_len = strlen(name);
-			if (task_byteset_add(&ctx.paths, name, name_len, 1) < 0) {
-				rc = 1;
+		if (git_odb_object_type(curr_obj) != GIT_OBJECT_TREE) {
+			git_odb_object_free(curr_obj);
+			rc = task_history_visit_tree_fallback(&ctx, &tree_id, 0, depth, 1, "read commit tree");
+			if (rc != 0) {
 				break;
 			}
-			if (dir_len > 0 && depth > 0 && name_len == dir_len &&
-				memcmp(name, directory, dir_len) == 0 &&
-				git_tree_entry_filemode_raw(entry) == GIT_FILEMODE_TREE) {
-				if (task_scratch_reserve(&ctx.path_buf, dir_len) < 0) {
-					rc = 1;
-					break;
-				}
-				memcpy(ctx.path_buf.data, directory, dir_len);
-				rc = task_history_visit_subtree(&ctx, git_tree_entry_id(entry), dir_len, depth);
-				if (rc != 0) {
-					break;
-				}
-			}
+			continue;
 		}
-		git_tree_free(tree);
+		size_t curr_len = git_odb_object_size(curr_obj);
+		const unsigned char *curr_data = curr_len > 0 ? (const unsigned char *)git_odb_object_data(curr_obj) : NULL;
+		rc = task_history_scan_raw_tree(&ctx, curr_data, curr_len, prev_data, prev_len, 0, depth, 1);
+		if (rc == -2) {
+			git_odb_object_free(curr_obj);
+			rc = task_history_visit_tree_fallback(&ctx, &tree_id, 0, depth, 1, "read commit tree");
+			if (rc != 0) {
+				break;
+			}
+			continue;
+		}
 		if (rc != 0) {
+			git_odb_object_free(curr_obj);
 			break;
+		}
+		if (curr_len > 0) {
+			git_odb_object_free(prev_obj);
+			prev_obj = curr_obj;
+			prev_data = curr_data;
+			prev_len = curr_len;
+		} else {
+			git_odb_object_free(curr_obj);
 		}
 	}
 
+	git_odb_object_free(prev_obj);
+	git_odb_free(odb);
 	git_revwalk_free(walk);
 	task_byteset_free(&ctx.seen_roots);
 	task_byteset_free(&ctx.seen_subtrees);
