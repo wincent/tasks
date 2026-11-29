@@ -1,6 +1,6 @@
 # TASKS-109: Use config parse cache in validateRepositoryFormat
 
-Status: active
+Status: merged
 
 ## Description
 
