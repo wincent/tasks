@@ -1,6 +1,6 @@
 # TASKS-101: Cache RecordedTopics and prune MergeWouldKeepTree attribute walks during cleanup
 
-Status: open
+Status: active
 
 ## Description
 
