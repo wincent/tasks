@@ -172,19 +172,23 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 		return revision, err
 	}
 	checkSelected := func() error {
-		var indexEntries []git.IndexEntry
-		var indexedTickets map[ticketKey][]string
-		for _, move := range options.moves {
-			if err := move.check(store, head.ID, &indexEntries, &indexedTickets); err != nil {
-				return err
+		var paths newPathState
+		if len(options.moves) != 0 {
+			paths.checkedDirs = make(map[string]bool)
+			paths.snapshot = store.newTicketSnapshot(head.ID)
+			var indexedTickets map[ticketKey][]string
+			for _, move := range options.moves {
+				if err := move.check(store, head.ID, &paths, &indexedTickets); err != nil {
+					return err
+				}
 			}
 		}
 		if options.artifactDirectory != "" {
-			if err := store.requireNewPaths(options.artifactDirectory, "artifact", names, head.ID); err != nil {
+			if err := store.requireNewPaths(options.artifactDirectory, "artifact", names, head.ID, &paths); err != nil {
 				return err
 			}
 		}
-		return store.cleanSelectedWithIndex(names, indexEntries, indexedTickets != nil)
+		return store.cleanSelectedWithIndex(names, paths.indexEntries, paths.haveIndex)
 	}
 	if value, exists := expected[Branch]; exists && value != head.ID {
 		return revision, errors.New("tasks ref differs from caller expectation")
@@ -245,16 +249,17 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 	}
 	var edits []git.TreeEdit
 	if len(options.moves) != 0 {
-		for _, move := range options.moves {
+		moveData := make([][]byte, len(options.moves))
+		for i, move := range options.moves {
 			data := originals[move.source]
 			if data == nil || !equalContents(data, contents[move.destination]) {
 				return revision, fmt.Errorf("task changed during archive planning: %s; retry", move.source)
 			}
-			moveEdits, err := move.treeEdits(store.Repository, head.ID, data)
-			if err != nil {
-				return revision, err
-			}
-			edits = append(edits, moveEdits...)
+			moveData[i] = data
+		}
+		edits, err = archiveMovesTreeEdits(store.Repository, head.ID, options.moves, moveData)
+		if err != nil {
+			return revision, err
 		}
 	} else {
 		for _, name := range names {

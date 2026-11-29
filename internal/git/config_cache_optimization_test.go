@@ -358,6 +358,14 @@ func TestValidateIndexSingleApply(t *testing.T) {
 	checkSingle("ValidateWorktreeContents", func() error {
 		return repo.ValidateWorktreeContents(map[string][]byte{"content.txt": []byte("hello\n")})
 	})
+	checkSingle("WorktreeBlobIDs", func() error {
+		inputs := make([]WorktreeBlobInput, 10)
+		for i := range inputs {
+			inputs[i] = WorktreeBlobInput{Path: fmt.Sprintf("archive/0/TASK-%d.md", i+1), Data: []byte("hello\n")}
+		}
+		_, err := repo.WorktreeBlobIDs(inputs)
+		return err
+	})
 	checkSingle("IndexTree", func() error {
 		_, err := repo.IndexTree()
 		return err

@@ -86,9 +86,10 @@ func (s *Session) MoveTasks(prefix Prefix, numbers []int, archive bool) ([]Task,
 	if err != nil {
 		return nil, err
 	}
+	snap := tasks.newTicketSnapshot(head.ID)
 	selected := make([]Task, 0, len(numbers))
 	for _, number := range numbers {
-		task, err := tasks.Read(number)
+		task, err := snap.read(tasks.Prefix, number, true, false)
 		if err != nil {
 			return nil, err
 		}
@@ -126,13 +127,13 @@ func (s *Session) moveTasks(tasks *Store, head git.ID, selected []Task, archive 
 		moved = append(moved, task)
 	}
 	if tasks.Prospective() {
+		moveData := make([][]byte, len(moves))
+		for i, move := range moves {
+			moveData[i] = changes[move.destination]
+		}
 		if err := tasks.withProspectiveView(func(view *git.Repository) error {
-			for _, move := range moves {
-				if _, err := move.treeEdits(view, head, changes[move.destination]); err != nil {
-					return err
-				}
-			}
-			return nil
+			_, err := archiveMovesTreeEdits(view, head, moves, moveData)
+			return err
 		}); err != nil {
 			return nil, err
 		}
@@ -173,12 +174,11 @@ func indexTicketPaths(entries []git.IndexEntry) map[ticketKey][]string {
 	return result
 }
 
-func (move *archiveMove) check(store *Store, head git.ID, indexEntries *[]git.IndexEntry, indexedTickets *map[ticketKey][]string) error {
-	if err := store.requireNewPaths(move.directory(), "archive move destination", []string{move.destination}, head); err != nil {
+func (move *archiveMove) check(store *Store, head git.ID, paths *newPathState, indexedTickets *map[ticketKey][]string) error {
+	if err := store.requireNewPaths(move.directory(), "archive move destination", []string{move.destination}, head, paths); err != nil {
 		return err
 	}
-	store.Prefix = move.prefix
-	task, err := store.Read(move.number)
+	task, err := paths.snapshot.read(move.prefix, move.number, true, false)
 	if err != nil {
 		return err
 	}
@@ -186,11 +186,10 @@ func (move *archiveMove) check(store *Store, head git.ID, indexEntries *[]git.In
 		return fmt.Errorf("%s moved during archive planning; retry", task.ID())
 	}
 	if *indexedTickets == nil {
-		entries, err := store.Repository.IndexEntries()
+		entries, err := paths.ensureIndex(store.Repository)
 		if err != nil {
 			return err
 		}
-		*indexEntries = entries
 		*indexedTickets = indexTicketPaths(entries)
 	}
 	for _, path := range (*indexedTickets)[ticketKey{prefix: move.prefix, number: move.number}] {
@@ -201,26 +200,48 @@ func (move *archiveMove) check(store *Store, head git.ID, indexEntries *[]git.In
 	return nil
 }
 
-// The tree move uses the original blob and mode, not freshly encoded bytes.
-// Reject attributes that would make the moved working file dirty.
-func (move *archiveMove) treeEdits(repo *git.Repository, head git.ID, data []byte) ([]git.TreeEdit, error) {
-	entry, err := repo.Entry(head, move.source)
-	if err != nil {
-		return nil, err
+// archiveMovesTreeEdits builds tree edits using each ticket's original blob
+// and mode, not freshly encoded bytes. It validates all move paths under a
+// single attribute-cache flush and rejects attributes that would make any moved
+// working file dirty.
+func archiveMovesTreeEdits(repo *git.Repository, head git.ID, moves []archiveMove, data [][]byte) ([]git.TreeEdit, error) {
+	if len(moves) == 0 {
+		return nil, nil
 	}
-	if entry.Mode != 0100644 && entry.Mode != 0100755 {
-		return nil, fmt.Errorf("task must be a regular file: %s", move.source)
-	}
-	for _, name := range []string{move.source, move.destination} {
-		id, err := repo.WorktreeBlobID(name, data)
+	entries := make([]git.TreeEntry, len(moves))
+	inputs := make([]git.WorktreeBlobInput, 0, 2*len(moves))
+	for i, move := range moves {
+		entry, err := repo.Entry(head, move.source)
 		if err != nil {
 			return nil, err
 		}
-		if id != entry.ID {
-			return nil, fmt.Errorf("%s would not preserve the committed task contents; check for local edits or conflicting Git attributes", name)
+		if entry.Mode != 0100644 && entry.Mode != 0100755 {
+			return nil, fmt.Errorf("task must be a regular file: %s", move.source)
 		}
+		entries[i] = entry
+		inputs = append(inputs,
+			git.WorktreeBlobInput{Path: move.source, Data: data[i]},
+			git.WorktreeBlobInput{Path: move.destination, Data: data[i]},
+		)
 	}
-	return []git.TreeEdit{{Path: move.source}, {Path: move.destination, ID: entry.ID, Mode: entry.Mode}}, nil
+	ids, err := repo.WorktreeBlobIDs(inputs)
+	if err != nil {
+		return nil, err
+	}
+	edits := make([]git.TreeEdit, 0, 2*len(moves))
+	for i, move := range moves {
+		if ids[2*i] != entries[i].ID {
+			return nil, fmt.Errorf("%s would not preserve the committed task contents; check for local edits or conflicting Git attributes", move.source)
+		}
+		if ids[2*i+1] != entries[i].ID {
+			return nil, fmt.Errorf("%s would not preserve the committed task contents; check for local edits or conflicting Git attributes", move.destination)
+		}
+		edits = append(edits,
+			git.TreeEdit{Path: move.source},
+			git.TreeEdit{Path: move.destination, ID: entries[i].ID, Mode: entries[i].Mode},
+		)
+	}
+	return edits, nil
 }
 
 type archiveLink struct {

@@ -197,19 +197,23 @@ func (store *Store) read(number int, includeArchived, forDisplay bool) (Task, er
 			}
 		}
 	}
+	return store.finishRead(store.Prefix, number, selected, missing)
+}
+
+func (store *Store) finishRead(prefix Prefix, number int, selected []taskEntry, missing string) (Task, error) {
 	switch {
 	case len(selected) > 1:
-		return Task{}, fmt.Errorf("expected one %s task in the shared store; found %d", store.Prefix.ID(number), len(selected))
+		return Task{}, fmt.Errorf("expected one %s task in the shared store; found %d", prefix.ID(number), len(selected))
 	case len(selected) != 0 && missing != "":
-		return Task{}, fmt.Errorf("ambiguous %s: %s is committed but missing from the shared checkout", store.Prefix.ID(number), missing)
+		return Task{}, fmt.Errorf("ambiguous %s: %s is committed but missing from the shared checkout", prefix.ID(number), missing)
 	case missing != "":
 		return Task{}, fmt.Errorf("%s is missing from the shared checkout; restore it before retrying", missing)
 	case len(selected) == 0:
-		return Task{}, fmt.Errorf("expected one %s task in the shared store; found 0: %w", store.Prefix.ID(number), ErrTaskNotFound)
+		return Task{}, fmt.Errorf("expected one %s task in the shared store; found 0: %w", prefix.ID(number), ErrTaskNotFound)
 	}
 	entry := selected[0]
 	path := filepath.Join(store.Path, entry.name)
-	match := store.matchTicket(filepath.Base(entry.name))
+	match := ticketName.FindStringSubmatch(filepath.Base(entry.name))
 	if !ValidTitle(match[3]) {
 		return Task{}, fmt.Errorf("%s: invalid task title", path)
 	}
@@ -218,6 +222,139 @@ func (store *Store) read(number int, includeArchived, forDisplay bool) (Task, er
 		return Task{}, fmt.Errorf("%s: %w", path, err)
 	}
 	return Task{Number: number, Title: match[3], Path: path, Content: string(data), Archived: filepath.Dir(entry.name) != "."}, nil
+}
+
+type dirIndex struct {
+	byName   map[string]taskEntry
+	byTicket map[ticketKey][]taskEntry
+}
+
+func indexDirEntries(entries []taskEntry) *dirIndex {
+	idx := &dirIndex{
+		byName:   make(map[string]taskEntry, len(entries)),
+		byTicket: make(map[ticketKey][]taskEntry, len(entries)),
+	}
+	for _, entry := range entries {
+		idx.byName[entry.name] = entry
+		match := ticketName.FindStringSubmatch(filepath.Base(entry.name))
+		if match == nil {
+			continue
+		}
+		n, err := strconv.Atoi(match[2])
+		if err != nil {
+			continue
+		}
+		key := ticketKey{prefix: Prefix(match[1]), number: n}
+		idx.byTicket[key] = append(idx.byTicket[key], entry)
+	}
+	return idx
+}
+
+// ticketSnapshot caches directory scans and ticket-number indexes for root and
+// touched archive buckets across a single batch pass, keeping M ticket lookups
+// in a store with N tasks O(N + M) instead of O(M * N).
+type ticketSnapshot struct {
+	store          *Store
+	head           git.ID
+	working        map[string]*dirIndex
+	committed      map[string]*dirIndex
+	workingScans   int
+	committedScans int
+}
+
+func (store *Store) newTicketSnapshot(head git.ID) *ticketSnapshot {
+	return &ticketSnapshot{
+		store:     store,
+		head:      head,
+		working:   make(map[string]*dirIndex),
+		committed: make(map[string]*dirIndex),
+	}
+}
+
+func (s *ticketSnapshot) dir(dir string, committed bool) (*dirIndex, error) {
+	if committed {
+		if s.store.prospective && s.head == s.store.revision {
+			return s.dir(dir, false)
+		}
+		if idx, ok := s.committed[dir]; ok {
+			return idx, nil
+		}
+		entries, err := s.store.entries(dir, s.head)
+		if err != nil {
+			return nil, err
+		}
+		idx := indexDirEntries(entries)
+		s.committed[dir] = idx
+		s.committedScans++
+		return idx, nil
+	}
+	if idx, ok := s.working[dir]; ok {
+		return idx, nil
+	}
+	entries, err := s.store.entries(dir, s.store.revision)
+	if err != nil {
+		return nil, err
+	}
+	idx := indexDirEntries(entries)
+	s.working[dir] = idx
+	s.workingScans++
+	return idx, nil
+}
+
+func (s *ticketSnapshot) read(prefix Prefix, number int, includeArchived, forDisplay bool) (Task, error) {
+	dirs := []string{""}
+	if includeArchived {
+		dirs = append(dirs, archiveBucket(number))
+	}
+	key := ticketKey{prefix: prefix, number: number}
+	var selected []taskEntry
+	for _, dir := range dirs {
+		idx, err := s.dir(dir, false)
+		if err != nil {
+			return Task{}, err
+		}
+		selected = append(selected, idx.byTicket[key]...)
+	}
+	missing := ""
+	if !s.store.prospective && (!forDisplay || len(selected) == 0) {
+		for _, dir := range dirs {
+			idx, err := s.dir(dir, true)
+			if err != nil {
+				return Task{}, err
+			}
+			for _, entry := range idx.byTicket[key] {
+				if !slices.ContainsFunc(selected, func(other taskEntry) bool { return other.name == entry.name }) {
+					missing = entry.name
+				}
+			}
+		}
+	}
+	return s.store.finishRead(prefix, number, selected, missing)
+}
+
+func (s *ticketSnapshot) readWorking(prefix Prefix, number int) (Task, error) {
+	task, err := s.read(prefix, number, true, false)
+	if err == nil && task.Archived {
+		return Task{}, fmt.Errorf("%s is archived; run 'tasks unarchive %s' first", task.ID(), task.ID())
+	}
+	return task, err
+}
+
+func (s *ticketSnapshot) committedEntry(path string) (git.TreeEntry, error) {
+	dir := filepath.Dir(path)
+	if dir == "." {
+		dir = ""
+	}
+	if dir == "" || validArchiveBucket(dir) {
+		idx, err := s.dir(dir, true)
+		if err != nil {
+			return git.TreeEntry{}, err
+		}
+		if te, ok := idx.byName[path]; ok {
+			return git.TreeEntry{Name: path, ID: te.tree.ID, Mode: te.tree.Mode}, nil
+		}
+	}
+	return s.store.Repository.Entry(s.head, path)
 }
 
 func (store *Store) matchNumber(entries []taskEntry, number int) []taskEntry {

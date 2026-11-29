@@ -166,3 +166,95 @@ func TestNativeUnsupportedRepositoryFormatsAreNonmutating(t *testing.T) {
 		})
 	}
 }
+
+func TestWorktreeBlobIDsBatchParityAndSafety(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t, false)
+	base := commitFiles(t, repo, ID{}, map[string]string{
+		".gitattributes": "crlf.txt text eol=crlf\nbin.dat -text\nfiltered.txt filter=custom\nutf16.txt working-tree-encoding=UTF-16\nstrict.txt text eol=lf\n",
+		"plain.txt":      "hello\n",
+	})
+	publish(t, repo, "refs/heads/main", base, ID{})
+	checkoutInitial(t, repo, base)
+
+	if ids, err := repo.WorktreeBlobIDs(nil); err != nil || ids != nil {
+		t.Fatalf("empty batch = %v, %v; want nil, nil", ids, err)
+	}
+
+	inputs := []WorktreeBlobInput{
+		{Path: "plain.txt", Data: []byte("plain\n")},
+		{Path: "crlf.txt", Data: []byte("one\r\ntwo\r\n")},
+		{Path: "bin.dat", Data: []byte("raw\r\nbytes\x00")},
+		{Path: "archive/0/empty.md", Data: []byte{}},
+		{Path: "archive/1000/nested.md", Data: []byte("nested content\n")},
+	}
+	before := testutil.SnapshotTree(t, root)
+	got, err := repo.WorktreeBlobIDs(inputs)
+	if err != nil {
+		t.Fatalf("WorktreeBlobIDs: %v", err)
+	}
+	if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
+		t.Fatal("WorktreeBlobIDs modified repository state")
+	}
+	if len(got) != len(inputs) {
+		t.Fatalf("len(got) = %d, want %d", len(got), len(inputs))
+	}
+	for i, input := range inputs {
+		want, err := repo.WorktreeBlobID(input.Path, input.Data)
+		if err != nil {
+			t.Fatalf("WorktreeBlobID(%q): %v", input.Path, err)
+		}
+		if got[i] != want {
+			t.Fatalf("input %d (%q): got %s, want %s", i, input.Path, got[i], want)
+		}
+	}
+
+	// Clean filter on CRLF text must match LF blob hash.
+	lfID, err := repo.WorktreeBlobID("plain.txt", []byte("one\ntwo\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[1] != lfID {
+		t.Fatalf("crlf clean hash %s != LF hash %s", got[1], lfID)
+	}
+
+	// External filter driver on a later path rejects the batch.
+	if err := repo.SetLocalConfig("filter.custom.clean", "never-execute"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.WorktreeBlobIDs([]WorktreeBlobInput{
+		{Path: "plain.txt", Data: []byte("ok\n")},
+		{Path: "filtered.txt", Data: []byte("blocked\n")},
+	}); err == nil || !strings.Contains(err.Error(), "external filter") || !strings.Contains(err.Error(), "filtered.txt") {
+		t.Fatalf("expected external filter rejection, got %v", err)
+	}
+
+	// Working-tree-encoding violation on a later path rejects the batch.
+	if _, err := repo.WorktreeBlobIDs([]WorktreeBlobInput{
+		{Path: "plain.txt", Data: []byte("ok\n")},
+		{Path: "utf16.txt", Data: []byte("missing BOM")},
+	}); err == nil || !strings.Contains(err.Error(), "BOM") {
+		t.Fatalf("expected encoding rejection, got %v", err)
+	}
+
+	// core.safecrlf violation rejects the batch.
+	for key, value := range map[string]string{"core.autocrlf": "false", "core.safecrlf": "true"} {
+		if err := repo.SetLocalConfig(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := repo.WorktreeBlobIDs([]WorktreeBlobInput{
+		{Path: "plain.txt", Data: []byte("ok\n")},
+		{Path: "strict.txt", Data: []byte("one\r\ntwo\n")},
+	}); err == nil || !strings.Contains(err.Error(), "LF") {
+		t.Fatalf("expected safecrlf rejection, got %v", err)
+	}
+
+	// Unsafe path rejects the batch.
+	if _, err := repo.WorktreeBlobIDs([]WorktreeBlobInput{
+		{Path: "plain.txt", Data: []byte("ok\n")},
+		{Path: "../escape", Data: []byte("bad\n")},
+	}); err == nil {
+		t.Fatal("accepted unsafe path in WorktreeBlobIDs")
+	}
+}

@@ -46,12 +46,13 @@ type archiveTicket struct {
 
 func (store *Store) PlanArchive(head git.ID, selected []Task, updates map[int]TaskUpdate) (ArchivePlan, error) {
 	plan := ArchivePlan{prefix: store.Prefix}
+	snap := store.newTicketSnapshot(head)
 	for _, task := range selected {
-		entry, err := store.Repository.Entry(head, store.RelativePath(task))
+		entry, err := snap.committedEntry(store.RelativePath(task))
 		if err != nil {
 			return ArchivePlan{}, fmt.Errorf("%s: cannot preview an uncommitted or missing archive source: %w", task.ID(), err)
 		}
-		current, err := store.ReadWorking(task.Number)
+		current, err := snap.readWorking(store.Prefix, task.Number)
 		if err != nil {
 			return ArchivePlan{}, err
 		}
@@ -92,17 +93,18 @@ func (s *Session) ArchiveTasks(plan ArchivePlan) ([]Task, error) {
 	if err != nil {
 		return nil, err
 	}
+	snap := tasks.newTicketSnapshot(head.ID)
 	var history *TaskHistory
 	selected := make([]Task, 0, len(plan.tickets))
 	for _, ticket := range plan.tickets {
-		task, err := tasks.ReadWorking(ticket.task.Number)
+		task, err := snap.readWorking(tasks.Prefix, ticket.task.Number)
 		if err != nil {
 			return nil, err
 		}
 		if task.Path != ticket.task.Path || task.Content != ticket.task.Content {
 			return nil, archiveChanged(ticket.task)
 		}
-		entry, err := tasks.Repository.Entry(head.ID, filepath.Base(task.Path))
+		entry, err := snap.committedEntry(filepath.Base(task.Path))
 		if err != nil {
 			return nil, err
 		}
