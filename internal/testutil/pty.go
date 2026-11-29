@@ -19,13 +19,13 @@ import "C"
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
-	"time"
 )
 
 func OpenPTY() (*os.File, *os.File, error) {
@@ -67,13 +67,19 @@ func CapturePTY(t testing.TB, columns uint16) (*os.File, func() string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ClosePTY(master, slave) })
+	return capturePTY(t, master, slave)
+}
+
+func capturePTY(t testing.TB, master, slave *os.File) (*os.File, func() string) {
+	t.Helper()
 	const sentinel = "<<TASKS_TEST_PTY_EOF>>"
-	if err := master.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan string, 1)
+	done := make(chan struct{})
+	var (
+		captured string
+		readErr  error
+	)
 	go func() {
+		defer close(done)
 		var buf bytes.Buffer
 		tmp := make([]byte, 4096)
 		for {
@@ -81,25 +87,43 @@ func CapturePTY(t testing.TB, columns uint16) (*os.File, func() string) {
 			if n > 0 {
 				buf.Write(tmp[:n])
 				if idx := bytes.Index(buf.Bytes(), []byte(sentinel)); idx >= 0 {
-					done <- strings.ReplaceAll(string(buf.Bytes()[:idx]), "\r\n", "\n")
+					captured = strings.ReplaceAll(string(buf.Bytes()[:idx]), "\r\n", "\n")
 					return
 				}
 			}
 			if err != nil {
-				done <- strings.ReplaceAll(buf.String(), "\r\n", "\n")
+				readErr = err
+				captured = strings.ReplaceAll(buf.String(), "\r\n", "\n")
 				return
 			}
 		}
 	}()
+	t.Cleanup(func() {
+		ClosePTY(master, slave)
+		<-done
+	})
 	var once sync.Once
 	var out string
 	return slave, func() string {
+		t.Helper()
 		once.Do(func() {
 			// Drain up to a sentinel before closing the last slave descriptor;
 			// Darwin PTYs can drop unread trailing bytes when the slave closes.
-			_, _ = io.WriteString(slave, sentinel)
-			out = <-done
+			_, writeErr := io.WriteString(slave, sentinel)
+			if writeErr != nil {
+				ClosePTY(master, slave)
+				<-done
+				if readErr != nil && !errors.Is(readErr, os.ErrClosed) {
+					t.Fatalf("capture PTY: write EOF sentinel: %v (read error: %v)", writeErr, readErr)
+				}
+				t.Fatalf("capture PTY: write EOF sentinel: %v", writeErr)
+			}
+			<-done
 			ClosePTY(master, slave)
+			if readErr != nil {
+				t.Fatalf("capture PTY: read before EOF sentinel: %v", readErr)
+			}
+			out = captured
 		})
 		return out
 	}
