@@ -284,6 +284,62 @@ func TestRecordedTopicsProspectiveStore(t *testing.T) {
 	}
 }
 
+func TestRecordedTopicsAllowsAbsentAssumeUnchangedTicket(t *testing.T) {
+	t.Parallel()
+	repo := emptyRepository(t)
+	if err := repo.SetLocalConfig("user.name", signature.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetLocalConfig("user.email", signature.Email); err != nil {
+		t.Fatal(err)
+	}
+	seedLocalTasks(t, repo)
+
+	var tasksPath string
+	withSession(t, repo, func(session *Session) {
+		opened, err := session.Ensure()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tasksPath = opened.Path
+		opened.Close()
+
+		if _, err := session.CommitFiles(map[string][]byte{
+			"EXAMPLE-1 First.md": []byte("# EXAMPLE-1: First\n\nStatus: open\nTopic: topic-one\n\n## Description\n\nOne.\n"),
+		}, CommitOptions{Signature: signature, Message: "add task"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	tasks, err := Inspect(repo, "EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tasks.Close()
+
+	runStoreGit(t, tasksPath, "update-index", "--assume-unchanged", "EXAMPLE-1 First.md")
+	if err := os.Remove(filepath.Join(tasksPath, "EXAMPLE-1 First.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	working, err := tasks.WorkingTopics()
+	if err != nil {
+		t.Fatalf("WorkingTopics with absent assume-unchanged ticket: %v", err)
+	}
+	if len(working) != 0 {
+		t.Fatalf("WorkingTopics with absent assume-unchanged ticket = %v, want empty", working)
+	}
+
+	got, err := tasks.RecordedTopics()
+	if err != nil {
+		t.Fatalf("RecordedTopics with absent assume-unchanged ticket: %v", err)
+	}
+	want := map[string]string{"topic-one": "EXAMPLE-1"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("RecordedTopics with absent assume-unchanged ticket = %v, want %v", got, want)
+	}
+}
+
 func TestInspectorReusesHandleAndDetectsChanges(t *testing.T) {
 	t.Parallel()
 	repo := emptyRepository(t)

@@ -115,7 +115,7 @@ func (store *Store) workingTopics() (map[string]string, int, error) {
 		if !ok {
 			continue
 		}
-		allowMissing := entry.SkipWorktree || entry.Stage != 0
+		allowMissing := entry.SkipWorktree || entry.AssumeValid || entry.Stage != 0
 		if existing, exists := candidates[name]; exists {
 			existing.allowMissing = existing.allowMissing || allowMissing
 			candidates[name] = existing
