@@ -1,6 +1,6 @@
 # TASKS-103: Replace full-index Go loops in MergeCleanIntoIndex with single-pass C sparse merge walk
 
-Status: active
+Status: merged
 
 ## Description
 
