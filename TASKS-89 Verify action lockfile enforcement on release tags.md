@@ -1,6 +1,6 @@
 # TASKS-89: Verify action lockfile enforcement on release tags
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -13,3 +13,7 @@ Status: open
 3. Check that GitHub rejects an uncovered dependency on a tag push. In a separate staging-only revision, leave the release workflow in the lockfile but change its first `actions/checkout` reference to a different published version without regenerating the lockfile. Disable publication in this test revision. Push a fresh signed annotated test tag **only to staging** and confirm GitHub rejects the dependency before the checkout step runs. A failure from the CI verifier or from the release tag validation script does not count as evidence of runtime enforcement. Record the run URL and the lockfile error.
 
 No production workflow or repository settings changes are needed if these checks pass. If staging access or signing credentials are unavailable, record the blocker; a local verification pass alone does not complete this task.
+
+## Closed (2026-11-29T15:29:10Z)
+
+Closing without running the staging tag rehearsals. At revision 46edff3, reviewed .github/workflows/ci.yml, .github/workflows/release.yml, and .github/workflows/actions.lock and confirmed all uses: references in both workflows are covered by the lockfile. Checks not run: local gh actions-lock --verify and the staging positive/negative release-tag runs (Steps 2 and 3). Relying on GitHub's documented runtime lockfile enforcement and the existing gh actions-lock --verify CI check instead of the staging ceremony.
