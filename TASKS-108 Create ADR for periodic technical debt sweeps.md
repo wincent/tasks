@@ -27,6 +27,13 @@ I followed up with:
 
 Finally, after all the tasks were completed, I issued one final prompt in a new session to identify any follow-ups:
 
-> See recent commits (from $rev1 up to the current `HEAD`) which were made in response to TASKS-85 through TASKS-107 (tasks created as part of an audit looking for performance improvements, security concerns, other bugs, and test suite optimizations aimed at reducing cost while maintaining useful coverage and removing not-useful coverage). Perform a final review sweep over the total diff to identify any follow-up actions that should be completed before finalizing this audit.
+> See recent commits (from $rev1 up to the current `HEAD`) which were made in response to TASKS-85 through TASKS-107. These were tasks created as part of an audit looking for:
+>
+> - Performance improvements.
+> - Security concerns.
+> - Other (non-performance, non-security) bugs.
+> - Test suite optimizations aimed at reducing cost, improving readability, while maintaining useful coverage and removing not-useful and duplicate coverage).
+>
+> Perform a final review sweep over the total diff to identify any follow-up actions that should be completed before finalizing this audit.
 
 The goal of this task is to codify this process in a document that we can use on a periodic basis to guide future audits. The document itself can be evolved as we discover additional aspects that could benefit from this kind of sweep, and as we learn how to increase the efficacy of the existing instructions.
