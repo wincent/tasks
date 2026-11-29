@@ -17,6 +17,12 @@ import (
 
 func TestMain(m *testing.M) {
 	state.DisableSyncForTesting()
+	if os.Getenv("TASK_TEST_EDITOR_HELPER") == "1" {
+		runEditorHelper()
+	}
+	if os.Getenv("TASK_TEST_GLOW_HELPER") == "1" {
+		runGlowHelper()
+	}
 	os.Exit(testutil.RunWithIsolatedHome(m.Run))
 }
 
@@ -200,6 +206,15 @@ func writeSafetyFile(t *testing.T, path, content string) {
 	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func uiBytes(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }
 
 func run(t *testing.T, root string, args ...string) string {

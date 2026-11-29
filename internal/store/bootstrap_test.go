@@ -47,6 +47,7 @@ func withSession(t *testing.T, repo *git.Repository, fn func(*Session)) {
 
 func TestBootstrapExplicitLocalHistory(t *testing.T) {
 	remote, tasks, _ := fixture(t)
+	remotePaths, _ := remote.Paths()
 	id, err := commitTestFiles(context.Background(), remote, map[string][]byte{"EXAMPLE-42 Remote.md": []byte("Status: open\n")}, options())
 	if err != nil {
 		t.Fatal(err)
@@ -54,16 +55,22 @@ func TestBootstrapExplicitLocalHistory(t *testing.T) {
 	repo := emptyRepository(t)
 	copyFixtureTasks(t, remote, repo)
 	publish(t, repo, Branch, id, git.ID{})
-	for key, value := range map[string]string{"remote.origin.url": "git@private-alias:project.git", "remote.second.url": "/missing/repository.git"} {
+	for key, value := range map[string]string{
+		"remote.origin.url":   remotePaths.WorkDir,
+		"remote.origin.fetch": "+refs/heads/main:refs/remotes/origin/main",
+		"remote.alias.url":    "git@private-alias:project.git",
+		"remote.second.url":   "/missing/repository.git",
+	} {
 		if err := repo.SetLocalConfig(key, value); err != nil {
 			t.Fatal(err)
 		}
 	}
 	paths, _ := repo.Paths()
-	config := mustRead(t, filepath.Join(paths.CommonDir, "config"))
+	configPath := filepath.Join(paths.CommonDir, "config")
+	config := mustRead(t, configPath)
 	t.Setenv("PATH", "/nonexistent")
-	withSession(t, repo, func(session *Session) {
-		for range 2 {
+	for i := range 2 {
+		withSession(t, repo, func(session *Session) {
 			opened, err := session.Ensure()
 			if err != nil {
 				t.Fatal(err)
@@ -71,19 +78,84 @@ func TestBootstrapExplicitLocalHistory(t *testing.T) {
 			head, err := opened.Repository.Head()
 			opened.Close()
 			if err != nil || head.ID != id {
-				t.Fatalf("head %v %v", head, err)
+				t.Fatalf("advanced existing local tasks: head %v %v", head, err)
+			}
+			if i == 1 {
+				n, err := session.NextTaskNumber("EXAMPLE")
+				if err != nil || n != 43 {
+					t.Fatalf("next number %d %v", n, err)
+				}
+			}
+		})
+		if !reflect.DeepEqual(config, mustRead(t, configPath)) {
+			t.Fatal("changed remote/tracking configuration")
+		}
+		if i == 0 {
+			if _, err := commitTestFiles(context.Background(), remote, map[string][]byte{"EXAMPLE-43 Remote.md": []byte("new remote")}, options()); err != nil {
+				t.Fatal(err)
 			}
 		}
-		n, err := session.NextTaskNumber("EXAMPLE")
-		if err != nil || n != 43 {
-			t.Fatalf("next number %d %v", n, err)
-		}
-	})
-	if !reflect.DeepEqual(config, mustRead(t, filepath.Join(paths.CommonDir, "config"))) {
-		t.Fatal("changed remote/tracking configuration")
 	}
 	if _, err := os.Stat(filepath.Join(tasks.Path, "EXAMPLE-42 Remote.md")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestBootstrapUnbornAndLayoutMarkerIsolation(t *testing.T) {
+	t.Parallel()
+	for _, layout := range []string{"ordinary", "bare-container", "separate"} {
+		t.Run(layout, func(t *testing.T) {
+			t.Parallel()
+			root := filepath.Join(t.TempDir(), "odd\tquote'\nroot")
+			path, workdir, bare := root, "", false
+			if layout == "bare-container" {
+				path = filepath.Join(root, ".git")
+				bare = true
+			}
+			if layout == "separate" {
+				path = filepath.Join(root, "private")
+				workdir = filepath.Join(root, "checkout")
+			}
+			repo, err := git.Init(path, workdir, bare)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer repo.Close()
+			seedLocalTasks(t, repo)
+			withSession(t, repo, func(session *Session) {
+				opened, err := session.Ensure()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer opened.Close()
+				paths, _ := repo.Paths()
+				for _, marker := range []string{"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_START"} {
+					private := filepath.Join(opened.Paths.GitDir, marker)
+					mustWrite(t, filepath.Join(paths.GitDir, marker), []byte("another checkout"))
+					if err := opened.RequireClean("EXAMPLE-1 task.md"); err != nil {
+						t.Fatalf("foreign %s contaminated tasks: %v", marker, err)
+					}
+					for range 2 {
+						mustWrite(t, private, []byte("local operation"))
+						if err := opened.RequireClean("EXAMPLE-1 task.md"); err == nil {
+							t.Fatalf("ignored %s", marker)
+						}
+						if err := os.Remove(private); err != nil {
+							t.Fatal(err)
+						}
+						if err := opened.RequireClean("EXAMPLE-1 task.md"); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := os.Remove(filepath.Join(paths.GitDir, marker)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := repo.Reference("refs/heads/main"); !git.HasCode(err, git.NotFound) {
+					t.Fatalf("created implementation history: %v", err)
+				}
+			})
+		})
 	}
 }
 

@@ -1,12 +1,36 @@
 package store
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
 )
+
+func TestNumberingAccountsForIndexAndWorktree(t *testing.T) {
+	t.Parallel()
+	repo, store, _ := fixture(t)
+	blob, err := repo.WriteBlob([]byte("Status: open\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	editIndex(t, store, git.TreeEdit{Path: "EXAMPLE-12 Staged.md", ID: blob, Mode: 0100644})
+	manual := filepath.Join(store.Path, "EXAMPLE-20 Manual.md")
+	mustWrite(t, manual, []byte("Status: open\n"))
+	withSession(t, repo, func(session *Session) {
+		if n, err := session.NextTaskNumber("EXAMPLE"); err != nil || n != 21 {
+			t.Fatalf("next number %d %v", n, err)
+		}
+		if err := os.Remove(manual); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := session.NextTaskNumber("EXAMPLE"); err != nil || n != 13 {
+			t.Fatalf("next number %d %v", n, err)
+		}
+	})
+}
 
 func TestScanIgnoresDotfiles(t *testing.T) {
 	t.Parallel()

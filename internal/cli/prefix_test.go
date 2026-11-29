@@ -110,16 +110,8 @@ func TestTaskConfigIsRequiredOnTasksBranch(t *testing.T) {
 		name, config, want string
 		initSucceeds       bool
 	}{
-		{"missing", "", "missing from refs/heads/tasks", true},
-		{"empty", "# comment only\n", "missing prefix", false},
-		{"duplicates", "prefix: EXAMPLE\nprefix: WEB\n", "invalid .tasks.yml", false},
-		{"duplicate target", "prefix: EXAMPLE\ndefault_target_branch: main\ndefault_target_branch: master\n", "invalid .tasks.yml", false},
-		{"list", "prefix: [EXAMPLE, WEB]\n", "invalid .tasks.yml", false},
-		{"invalid characters", "prefix: EXAMPLE-\n", "invalid .tasks.yml", false},
-		{"unknown key", "prefix: EXAMPLE\nextra: ignored\n", "invalid .tasks.yml", false},
-		{"invalid target branch", "prefix: EXAMPLE\ndefault_target_branch: task/foo\n", "invalid .tasks.yml", false},
-		{"tasks target branch", "prefix: EXAMPLE\ndefault_target_branch: tasks\n", "invalid .tasks.yml", false},
-		{"refs target branch", "prefix: EXAMPLE\ndefault_target_branch: refs/heads/main\n", "invalid .tasks.yml", false},
+		{"missing", "", ".tasks.yml is missing from refs/heads/tasks", true},
+		{"invalid", "prefix: EXAMPLE-\n", "invalid .tasks.yml", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -128,22 +120,23 @@ func TestTaskConfigIsRequiredOnTasksBranch(t *testing.T) {
 			// A valid but uncommitted file in the implementation worktree does
 			// not rescue the committed setting on refs/heads/tasks.
 			writeSafetyFile(t, filepath.Join(root, ".tasks.yml"), "prefix: EXAMPLE\n")
+			tasksDir := filepath.Join(root, "tasks")
 			if tt.initSucceeds {
-				if out := strings.TrimSpace(run(t, root, "init")); out != filepath.Join(root, "tasks") {
+				if out := strings.TrimSpace(run(t, root, "init")); out != tasksDir {
 					t.Fatalf("init without .tasks.yml: %q", out)
 				}
 				// An uncommitted tasks/.tasks.yml also does not rescue the committed setting.
-				writeSafetyFile(t, filepath.Join(root, "tasks", ".tasks.yml"), "prefix: EXAMPLE\n")
+				writeSafetyFile(t, filepath.Join(tasksDir, ".tasks.yml"), "prefix: DEMO\n")
 			} else {
 				out, _, err := invoke(root, "", "init")
 				if out != "" || err == nil || !strings.Contains(err.Error(), tt.want) || !strings.Contains(err.Error(), "commit a root .tasks.yml to refs/heads/tasks") {
 					t.Fatalf("init: out=%q error=%v", out, err)
 				}
-				if _, err := os.Stat(filepath.Join(root, "tasks")); !os.IsNotExist(err) {
+				if _, err := os.Stat(tasksDir); !os.IsNotExist(err) {
 					t.Fatalf("created task checkout: %v", err)
 				}
 			}
-			for _, args := range [][]string{{"create", "No config", "--body", "fixture"}, {"show", "1"}, {"cleanup"}} {
+			for _, args := range [][]string{{"create", "No config", "--body", "fixture"}, {"list", "all"}, {"show", "1"}, {"cleanup"}} {
 				out, _, err := invoke(root, "", args...)
 				if out != "" || err == nil || !strings.Contains(err.Error(), tt.want) || !strings.Contains(err.Error(), "commit a root .tasks.yml to refs/heads/tasks") {
 					t.Fatalf("%v: out=%q error=%v", args, out, err)
@@ -151,6 +144,17 @@ func TestTaskConfigIsRequiredOnTasksBranch(t *testing.T) {
 			}
 			if out := run(t, t.TempDir(), "show", "--help"); !strings.Contains(out, "Usage: tasks show") {
 				t.Fatalf("help: %s", out)
+			}
+			if tt.initSucceeds {
+				// Committing tasks/.tasks.yml on refs/heads/tasks unblocks commands.
+				commitFixtureFiles(t, tasksDir, "chore: configure tasks", ".tasks.yml")
+				created := strings.TrimSpace(run(t, root, "create", "First task", "--body", "Configured on tasks branch"))
+				if filepath.Base(created) != "DEMO-1 First task.md" {
+					t.Fatalf("created = %q", created)
+				}
+				if out := run(t, root, "check"); !strings.Contains(out, "Checked 1 task(s)") {
+					t.Fatalf("check: %s", out)
+				}
 			}
 		})
 	}

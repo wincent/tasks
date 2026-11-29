@@ -12,26 +12,26 @@ import (
 	"time"
 )
 
-func TestProcessHelper(t *testing.T) {
-	mode := os.Getenv("TASK_TEST_PROCESS_HELPER")
-	if mode == "" {
-		return
+func TestMain(m *testing.M) {
+	if mode := os.Getenv("TASK_TEST_PROCESS_HELPER"); mode != "" {
+		switch mode {
+		case "success":
+			fmt.Fprintln(os.Stdout, "stdout diagnostic")
+			fmt.Fprintln(os.Stderr, "stderr diagnostic")
+			os.Exit(0)
+		case "failure":
+			os.Exit(7)
+		case "signal":
+			_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+			os.Exit(9)
+		case "wait":
+			time.Sleep(time.Hour)
+		}
+		os.Exit(8)
 	}
-	switch mode {
-	case "success":
-		fmt.Fprintln(os.Stdout, "stdout diagnostic")
-		fmt.Fprintln(os.Stderr, "stderr diagnostic")
-		os.Exit(0)
-	case "failure":
-		os.Exit(7)
-	case "signal":
-		_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
-		os.Exit(9)
-	case "wait":
-		time.Sleep(time.Hour)
-	}
-	os.Exit(8)
+	os.Exit(m.Run())
 }
+
 func TestNativeProcessExitSignalsAndCancellation(t *testing.T) {
 	t.Parallel()
 	binary, err := os.Executable()
@@ -48,7 +48,7 @@ func TestNativeProcessExitSignalsAndCancellation(t *testing.T) {
 				defer cancel()
 			}
 			var out, diagnostic bytes.Buffer
-			result := (Native{}).Run(ctx, Command{Args: []string{binary, "-test.run=TestProcessHelper"}, Environment: append(os.Environ(), "TASK_TEST_PROCESS_HELPER="+mode), Out: &out, Err: &diagnostic, Group: true, RequireGroupExit: true})
+			result := (Native{}).Run(ctx, Command{Args: []string{binary}, Environment: append(os.Environ(), "TASK_TEST_PROCESS_HELPER="+mode), Out: &out, Err: &diagnostic, Group: true, RequireGroupExit: true})
 			want := map[string]int{"success": 0, "failure": 7, "signal": -int(syscall.SIGTERM), "wait": -int(syscall.SIGTERM)}[mode]
 			if result.Code != want {
 				t.Fatalf("%+v want %d", result, want)

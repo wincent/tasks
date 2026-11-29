@@ -34,6 +34,7 @@ func TestInitRequiresExplicitLocalTaskHistory(t *testing.T) {
 			t.Fatalf("%v: %q %v", args, output, err)
 		}
 		for _, example := range []string{
+			"local refs/heads/tasks is missing",
 			"\n\n    git fetch REMOTE refs/heads/tasks:refs/heads/tasks\n\n",
 			"\n    commit=$(git commit-tree ",
 			"Then run `tasks init`.",
@@ -44,6 +45,9 @@ func TestInitRequiresExplicitLocalTaskHistory(t *testing.T) {
 		}
 		if _, err := repo.Reference(store.Branch); !git.HasCode(err, git.NotFound) {
 			t.Fatalf("created tasks branch: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(paths.CommonDir, "tasks")); !os.IsNotExist(err) {
+			t.Fatalf("created task state before missing-history refusal: %v", err)
 		}
 		if _, err := os.Lstat(filepath.Join(root, "tasks")); !os.IsNotExist(err) {
 			t.Fatalf("created checkout: %v", err)
@@ -65,5 +69,21 @@ func TestInitRequiresExplicitLocalTaskHistory(t *testing.T) {
 		if !strings.Contains(help, fragment) {
 			t.Fatalf("help missing %q: %s", fragment, help)
 		}
+	}
+}
+
+func TestLocalInitDoesNotRequireCommitIdentity(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	for _, key := range []string{"user.name", "user.email"} {
+		if err := repo.SetLocalConfig(key, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, diagnostic, err := invoke(root, "", "init"); err != nil || out == "" {
+		t.Fatalf("out=%q diagnostic=%q error=%v", out, diagnostic, err)
+	}
+	if _, _, err := invoke(root, "", "create", "Identity required", "--body", "fixture"); err == nil {
+		t.Fatal("metadata commit accepted missing identity")
 	}
 }

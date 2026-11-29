@@ -7,73 +7,33 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/process"
-	"github.com/wincent/tasks/internal/store"
 	"github.com/wincent/tasks/internal/testutil"
 )
 
-func TestInitBootstrapWithoutConfigThenCommitConfig(t *testing.T) {
-	t.Parallel()
-	wf := taskWorkflowFixtureWith(t, "master", "")
-	root := wf.root
+const masterRef = "refs/heads/master"
 
-	// tasks init succeeds on an empty orphan refs/heads/tasks (no .tasks.yml yet).
-	got := strings.TrimSpace(run(t, root, "init"))
-	if got != filepath.Join(root, "tasks") {
-		t.Fatalf("init path = %q, want %q", got, filepath.Join(root, "tasks"))
-	}
-
-	// Commands requiring prefix fail cleanly with refs/heads/tasks guidance.
-	for _, args := range [][]string{
-		{"create", "Before config", "--body", "Needs config"},
-		{"list", "all"},
-		{"show", "1"},
-		{"cleanup"},
-	} {
-		out, _, err := invoke(root, "", args...)
-		if out != "" || err == nil || !strings.Contains(err.Error(), ".tasks.yml is missing from refs/heads/tasks") {
-			t.Fatalf("%v without .tasks.yml: out=%q err=%v", args, out, err)
-		}
-	}
-
-	// Uncommitted tasks/.tasks.yml is not enough.
-	tasksDir := filepath.Join(root, "tasks")
-	writeSafetyFile(t, filepath.Join(tasksDir, ".tasks.yml"), "prefix: DEMO\ndefault_target_branch: master\n")
-	if _, _, err := invoke(root, "", "create", "Still uncommitted", "--body", "x"); err == nil || !strings.Contains(err.Error(), ".tasks.yml is missing from refs/heads/tasks") {
-		t.Fatalf("uncommitted tasks/.tasks.yml accepted: %v", err)
-	}
-
-	// Commit tasks/.tasks.yml on refs/heads/tasks; commands now succeed.
-	commitFixtureFiles(t, tasksDir, "chore: configure tasks", ".tasks.yml")
-	created := strings.TrimSpace(run(t, root, "create", "First task", "--body", "Configured on tasks branch"))
-	if filepath.Base(created) != "DEMO-1 First task.md" {
-		t.Fatalf("created = %q", created)
-	}
-	if out := run(t, root, "check"); !strings.Contains(out, "Checked 1 task(s)") {
-		t.Fatalf("check: %s", out)
-	}
-}
-
-func TestDefaultTargetBranchEndToEndWorkflow(t *testing.T) {
-	t.Parallel()
+func defaultMasterFixture(t *testing.T) workflowFixture {
+	t.Helper()
 	wf := taskWorkflowFixtureWith(t, "master", "prefix: DEMO\ndefault_target_branch: master\n")
-	repo, root := wf.repo, wf.root
-	const masterRef = "refs/heads/master"
-
-	// Confirm main does not exist in this repository.
-	if fixtureHasBranch(t, repo, "main") {
+	if fixtureHasBranch(t, wf.repo, "main") {
 		t.Fatal("fixture unexpectedly has refs/heads/main")
 	}
-
-	if got := strings.TrimSpace(run(t, root, "init")); got != filepath.Join(root, "tasks") {
+	if got := strings.TrimSpace(run(t, wf.root, "init")); got != filepath.Join(wf.root, "tasks") {
 		t.Fatalf("init: %q", got)
 	}
+	return wf
+}
 
-	// 1. Create tasks: omitted --topic and --topic master both omit Topic:;
-	// --topic main writes Topic: main as a custom topic branch.
+func TestDefaultTargetBranchCreateAndEditTopicLock(t *testing.T) {
+	t.Parallel()
+	wf := defaultMasterFixture(t)
+	repo, root := wf.repo, wf.root
+
+	// Omitted --topic and --topic master both omit Topic:; --topic main writes
+	// Topic: main as a custom topic branch.
 	run(t, root, "create", "Default work", "--body", "Lands on master.")
 	run(t, root, "create", "Explicit default", "--topic", "master", "--body", "Also lands on master.")
 	run(t, root, "create", "Main topic", "--topic", "main", "--body", "Uses main as custom topic.")
@@ -88,14 +48,14 @@ func TestDefaultTargetBranchEndToEndWorkflow(t *testing.T) {
 		t.Fatalf("DEMO-3 should record Topic: main:\n%s", raw)
 	}
 
-	// 2. Edit: changing DEMO-2 from default (master) to Topic: main requires
-	// the task lock; adding Topic: master (same effective destination) does not.
+	// Changing DEMO-2 from default (master) to Topic: main requires the task
+	// lock; writing Topic: master (same effective destination) does not.
 	binary, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	capture := filepath.Join(t.TempDir(), "capture.json")
-	visual := "'" + strings.ReplaceAll(binary, "'", "'\\''") + "' -test.run=TestEditorProcess --"
+	visual := "'" + strings.ReplaceAll(binary, "'", "'\\''") + "'"
 	runEdit := func(content string, args ...string) error {
 		env := withEnv(nil,
 			"TASK_TEST_EDITOR_HELPER=1",
@@ -114,26 +74,29 @@ func TestDefaultTargetBranchEndToEndWorkflow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Changing effective topic from master to main must be blocked by taskLock.
 	if err := runEdit("# DEMO-2: Explicit default\n\nStatus: open\nTopic: main\n\n## Description\n\nRetargeted.\n", "edit", "2"); err == nil || !strings.Contains(err.Error(), "change topic:") {
 		lock2.Close()
 		t.Fatalf("edit changing default master to Topic: main while locked: %v", err)
 	}
-	// Writing Topic: master keeps the same destination (master), so it succeeds while locked.
 	if err := runEdit("# DEMO-2: Explicit default\n\nStatus: open\nTopic: master\n\n## Description\n\nExplicit master.\n", "edit", "2"); err != nil {
 		lock2.Close()
 		t.Fatalf("edit keeping destination master while locked: %v", err)
 	}
 	lock2.Close()
-	// After releasing the lock, retargeting to Topic: main succeeds.
 	if err := runEdit("# DEMO-2: Explicit default\n\nStatus: open\nTopic: main\n\n## Description\n\nRetargeted to main.\n", "edit", "2"); err != nil {
 		t.Fatalf("edit retargeting to Topic: main: %v", err)
 	}
 	if raw := run(t, root, "show", "2", "--raw"); !strings.Contains(raw, "\nTopic: main\n") {
 		t.Fatalf("DEMO-2 after edit:\n%s", raw)
 	}
+}
 
-	// 3. Run DEMO-1 (default_target_branch = master): starts from master, merges into master.
+func TestDefaultTargetBranchRunMergesIntoConfiguredBranch(t *testing.T) {
+	t.Parallel()
+	wf := defaultMasterFixture(t)
+	repo, root := wf.repo, wf.root
+
+	run(t, root, "create", "Default work", "--body", "Lands on master.")
 	masterTip := commitImplementation(t, root, "base.txt", "from master\n")
 	var demo1Commit git.ID
 	out, err := wf.invokePi(context.Background(), root, func(_ context.Context, child process.Command) process.Result {
@@ -153,78 +116,114 @@ func TestDefaultTargetBranchEndToEndWorkflow(t *testing.T) {
 	if fixtureHasBranch(t, repo, "main") {
 		t.Fatal("running default-target task created main")
 	}
+}
 
-	// 4. Interactive `tasks pi 3` (Topic: main): auto-creates refs/heads/main from
-	// master without merging; then `tasks merge 3` merges into local main.
-	var demo3Worktree string
-	var demo3Commit git.ID
+func TestDefaultTargetBranchPiAndMergeCustomMainTopic(t *testing.T) {
+	t.Parallel()
+	wf := defaultMasterFixture(t)
+	repo, root := wf.repo, wf.root
+
+	run(t, root, "create", "Main topic", "--topic", "main", "--body", "Uses main as custom topic.")
+	masterTip := commitImplementation(t, root, "base.txt", "from master\n")
+
+	// Interactive `tasks pi` auto-creates refs/heads/main from master without
+	// merging; then `tasks merge` merges into local main.
+	var demoCommit git.ID
 	ptyMaster, ptySlave, err := testutil.OpenPTY()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer testutil.ClosePTY(ptyMaster, ptySlave)
 	var piErr bytes.Buffer
-	err = Run(context.Background(), root, []string{"pi", "3"}, IO{
+	err = Run(context.Background(), root, []string{"pi", "1"}, IO{
 		In: ptySlave, Out: ptySlave, Err: &piErr, Env: wf.env,
 		Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
-			demo3Worktree = piWorktree(t, child)
-			if head := fixtureRevision(t, openFixtureRepo(t, demo3Worktree), "HEAD"); head != demo1Commit {
-				t.Fatalf("DEMO-3 started at %s, want master %s", head, demo1Commit)
+			wt := piWorktree(t, child)
+			if head := fixtureRevision(t, openFixtureRepo(t, wt), "HEAD"); head != masterTip {
+				t.Fatalf("DEMO-1 started at %s, want master %s", head, masterTip)
 			}
-			demo3Commit = commitImplementation(t, demo3Worktree, "main-only.txt", "on main topic\n")
+			demoCommit = commitImplementation(t, wt, "main-only.txt", "on main topic\n")
 			return process.Result{}
 		}),
 	})
 	if err != nil || !strings.Contains(piErr.String(), "Topic: main\n") {
-		t.Fatalf("pi 3: %v\n%s", err, piErr.String())
+		t.Fatalf("pi 1: %v\n%s", err, piErr.String())
 	}
-	if got := fixtureRevision(t, repo, mainRef); got != demo1Commit {
-		t.Fatalf("auto-created topic main = %s, want master %s", got, demo1Commit)
+	if got := fixtureRevision(t, repo, mainRef); got != masterTip {
+		t.Fatalf("auto-created topic main = %s, want master %s", got, masterTip)
 	}
-	if got := fixtureRevision(t, repo, masterRef); got != demo1Commit {
-		t.Fatalf("pi 3 moved master to %s", got)
-	}
-
-	mergeOut := run(t, root, "merge", "3")
-	if !strings.Contains(mergeOut, "DEMO-3 (Main topic) merged into local main.\n") {
-		t.Fatalf("merge 3: %s", mergeOut)
-	}
-	if got := fixtureRevision(t, repo, mainRef); got != demo3Commit {
-		t.Fatalf("main = %s, want %s", got, demo3Commit)
-	}
-	if got := fixtureRevision(t, repo, masterRef); got != demo1Commit {
-		t.Fatalf("merge 3 into Topic: main moved master to %s", got)
+	if got := fixtureRevision(t, repo, masterRef); got != masterTip {
+		t.Fatalf("pi 1 moved master to %s", got)
 	}
 
-	// 5. `tasks go` with a custom topic auto-creates it from master and merges there.
+	mergeOut := run(t, root, "merge", "1")
+	if !strings.Contains(mergeOut, "DEMO-1 (Main topic) merged into local main.\n") {
+		t.Fatalf("merge 1: %s", mergeOut)
+	}
+	if got := fixtureRevision(t, repo, mainRef); got != demoCommit {
+		t.Fatalf("main = %s, want %s", got, demoCommit)
+	}
+	if got := fixtureRevision(t, repo, masterRef); got != masterTip {
+		t.Fatalf("merge 1 into Topic: main moved master to %s", got)
+	}
+}
+
+func TestDefaultTargetBranchGoCreatesCustomTopicFromDefault(t *testing.T) {
+	t.Parallel()
+	wf := defaultMasterFixture(t)
+	repo, root := wf.repo, wf.root
+
+	masterTip := commitImplementation(t, root, "base.txt", "from master\n")
 	var autoCommit git.ID
 	goOut, err := wf.invokePi(context.Background(), root, func(_ context.Context, child process.Command) process.Result {
 		wt := piWorktree(t, child)
-		if head := fixtureRevision(t, openFixtureRepo(t, wt), "HEAD"); head != demo1Commit {
-			t.Fatalf("DEMO-4 started at %s, want master %s", head, demo1Commit)
+		if head := fixtureRevision(t, openFixtureRepo(t, wt), "HEAD"); head != masterTip {
+			t.Fatalf("DEMO-1 started at %s, want master %s", head, masterTip)
 		}
 		autoCommit = commitImplementation(t, wt, "auto.txt", "auto topic\n")
 		return process.Result{}
 	}, "go", "Auto topic", "--topic", "feature/auto")
-	if err != nil || !strings.Contains(goOut, "DEMO-4 (Auto topic) merged into local feature/auto.\n") {
+	if err != nil || !strings.Contains(goOut, "DEMO-1 (Auto topic) merged into local feature/auto.\n") {
 		t.Fatalf("go --topic feature/auto: %v\n%s", err, goOut)
 	}
 	if got := fixtureRevision(t, repo, "refs/heads/feature/auto"); got != autoCommit {
 		t.Fatalf("feature/auto = %s, want %s", got, autoCommit)
 	}
-	if got := fixtureRevision(t, repo, masterRef); got != demo1Commit {
+	if got := fixtureRevision(t, repo, masterRef); got != masterTip {
 		t.Fatalf("go --topic feature/auto moved master to %s", got)
 	}
+}
 
-	// 6. Cleanup: orphaned branches without ticket records fall back to master;
-	// DEMO-2 (Topic: main) checks main, not master.
-	// Create a branch for DEMO-2 containing demo3Commit (in main, not in master)
-	// and another branch for DEMO-2 containing a new unmerged commit not in main.
-	setRef(t, repo, "refs/heads/task/demo-2-in-main", demo3Commit, git.ID{})
-	setRef(t, repo, "refs/heads/task/demo-2-not-in-main", autoCommit, git.ID{})
-	// Orphaned branches for unrecorded task 99: one in master, one only in main.
-	setRef(t, repo, "refs/heads/task/demo-99-in-master", demo1Commit, git.ID{})
-	setRef(t, repo, "refs/heads/task/demo-99-only-in-main", demo3Commit, git.ID{})
+func TestDefaultTargetBranchCleanupUsesConfiguredDefaultAndTaskTopic(t *testing.T) {
+	t.Parallel()
+	wf := defaultMasterFixture(t)
+	repo, root := wf.repo, wf.root
+
+	run(t, root, "create", "Main topic", "--topic", "main", "--body", "Uses main as custom topic.")
+	masterTip := commitImplementation(t, root, "base.txt", "from master\n")
+
+	// Create distinct topic commits on main and feature/other (both ahead of master).
+	mainWt, err := createCheckout(repo, "topic-main-", masterTip, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainTip := commitImplementation(t, mainWt.Paths.WorkDir, "main.txt", "on main\n")
+	setRef(t, repo, mainRef, mainTip, git.ID{})
+	fixtureRemoveWorktree(t, repo, mainWt.Paths.WorkDir)
+
+	otherWt, err := createCheckout(repo, "topic-other-", masterTip, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherTip := commitImplementation(t, otherWt.Paths.WorkDir, "other.txt", "on other\n")
+	fixtureRemoveWorktree(t, repo, otherWt.Paths.WorkDir)
+
+	// DEMO-1 (Topic: main) checks main, not master; orphaned branches for
+	// unrecorded task 99 fall back to default_target_branch (master).
+	setRef(t, repo, "refs/heads/task/demo-1-in-main", mainTip, git.ID{})
+	setRef(t, repo, "refs/heads/task/demo-1-not-in-main", otherTip, git.ID{})
+	setRef(t, repo, "refs/heads/task/demo-99-in-master", masterTip, git.ID{})
+	setRef(t, repo, "refs/heads/task/demo-99-only-in-main", mainTip, git.ID{})
 
 	for _, apply := range []bool{false, true} {
 		args, action := []string{"cleanup"}, "Would remove"
@@ -233,8 +232,8 @@ func TestDefaultTargetBranchEndToEndWorkflow(t *testing.T) {
 		}
 		cleanupOut := run(t, root, args...)
 		for _, want := range []string{
-			action + " branch task/demo-2-in-main",
-			"Keep branch task/demo-2-not-in-main: branch is not merged into local main",
+			action + " branch task/demo-1-in-main",
+			"Keep branch task/demo-1-not-in-main: branch is not merged into local main",
 			action + " branch task/demo-99-in-master",
 			"Keep branch task/demo-99-only-in-main: branch is not merged into local master",
 		} {
@@ -243,10 +242,10 @@ func TestDefaultTargetBranchEndToEndWorkflow(t *testing.T) {
 			}
 		}
 	}
-	if fixtureHasBranch(t, repo, "task/demo-2-in-main") || fixtureHasBranch(t, repo, "task/demo-99-in-master") {
+	if fixtureHasBranch(t, repo, "task/demo-1-in-main") || fixtureHasBranch(t, repo, "task/demo-99-in-master") {
 		t.Fatal("cleanup --apply did not remove eligible branches")
 	}
-	if !fixtureHasBranch(t, repo, "task/demo-2-not-in-main") || !fixtureHasBranch(t, repo, "task/demo-99-only-in-main") {
+	if !fixtureHasBranch(t, repo, "task/demo-1-not-in-main") || !fixtureHasBranch(t, repo, "task/demo-99-only-in-main") {
 		t.Fatal("cleanup --apply removed unmerged branches")
 	}
 }
@@ -290,71 +289,4 @@ func TestDefaultTargetBranchMissingRefusedAndSymbolicRejected(t *testing.T) {
 	if _, _, err := invoke(root, "", "init"); err == nil || !strings.Contains(err.Error(), "trunk must be a direct branch to verify task history independence") {
 		t.Fatalf("symbolic default_target_branch: %v", err)
 	}
-}
-
-func TestDefaultTargetBranchOrphanCheckAndSymlinkConfig(t *testing.T) {
-	t.Parallel()
-	t.Run("shared history with configured default_target_branch", func(t *testing.T) {
-		t.Parallel()
-		wf := taskWorkflowFixtureWith(t, "master", "")
-		repo, root := wf.repo, wf.root
-		master, err := repo.ResolveCommit("refs/heads/master")
-		if err != nil {
-			t.Fatal(err)
-		}
-		oldTasks, err := repo.ResolveCommit(store.Branch)
-		if err != nil {
-			t.Fatal(err)
-		}
-		blob, err := repo.WriteBlob([]byte("prefix: DEMO\ndefault_target_branch: master\n"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		tree, err := repo.WriteTree([]git.TreeEntry{{Name: ".tasks.yml", ID: blob, Mode: 0100644}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		who := git.Signature{Name: "Task Test", Email: "task@example.invalid", When: time.Unix(1700000000, 0)}
-		shared, err := repo.WriteCommit(tree, []git.ID{master}, who, who, "non-orphan tasks\n")
-		if err != nil {
-			t.Fatal(err)
-		}
-		setRef(t, repo, store.Branch, shared, oldTasks)
-
-		for _, args := range [][]string{{"init"}, {"create", "Shared", "--body", "x"}, {"list", "all"}} {
-			if _, _, err := invoke(root, "", args...); err == nil || !strings.Contains(err.Error(), "tasks shares implementation history with master") {
-				t.Fatalf("%v shared with master: %v", args, err)
-			}
-		}
-	})
-
-	t.Run("symlink .tasks.yml rejected", func(t *testing.T) {
-		t.Parallel()
-		wf := taskWorkflowFixtureWith(t, "master", "")
-		repo, root := wf.repo, wf.root
-		oldTasks, err := repo.ResolveCommit(store.Branch)
-		if err != nil {
-			t.Fatal(err)
-		}
-		target, err := repo.WriteBlob([]byte("other.yml"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		tree, err := repo.WriteTree([]git.TreeEntry{{Name: ".tasks.yml", ID: target, Mode: 0120000}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		who := git.Signature{Name: "Task Test", Email: "task@example.invalid", When: time.Unix(1700000000, 0)}
-		symlinkCommit, err := repo.WriteCommit(tree, []git.ID{oldTasks}, who, who, "symlink config\n")
-		if err != nil {
-			t.Fatal(err)
-		}
-		setRef(t, repo, store.Branch, symlinkCommit, oldTasks)
-
-		for _, args := range [][]string{{"init"}, {"show", "1"}, {"cleanup"}} {
-			if _, _, err := invoke(root, "", args...); err == nil || !strings.Contains(err.Error(), ".tasks.yml on refs/heads/tasks must be a regular file") {
-				t.Fatalf("%v symlink config: %v", args, err)
-			}
-		}
-	})
 }

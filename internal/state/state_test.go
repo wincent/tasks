@@ -4,10 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"maps"
 	"os"
 	"path/filepath"
-	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -79,6 +78,82 @@ func TestLockRejectsSymlinkAndDirectory(t *testing.T) {
 	}
 }
 
+func TestLentLockRetainsOwnershipUntilLastDescriptorCloses(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "permanent")
+	lock, err := TryLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duplicate, err := lock.Lend()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer duplicate.Close()
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := TryLock(path); !errors.Is(err, ErrBusy) {
+		if other != nil {
+			other.Close()
+		}
+		t.Fatalf("lost inherited lock: %v", err)
+	}
+	if err := duplicate.Close(); err != nil {
+		t.Fatal(err)
+	}
+	other, err := TryLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
+}
+
+func TestLockReleaseUnlocksEvenAfterLend(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "permanent")
+	lock, err := TryLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duplicate, err := lock.Lend()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer duplicate.Close()
+	if err := lock.Release(); err != nil {
+		t.Fatal(err)
+	}
+	other, err := TryLock(path)
+	if err != nil {
+		t.Fatalf("expected released lock to be acquirable: %v", err)
+	}
+	other.Close()
+}
+
+func TestWaitingLockRejectsReplacedInode(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "permanent")
+	file, err := openLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("new owner"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := try(file, syscall.LOCK_EX); err == nil {
+		t.Fatal("acquired obsolete inode")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "new owner" {
+		t.Fatal("changed replacement lock", err)
+	}
+}
+
 func TestAtomicStateReplacement(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "state.json")
@@ -136,15 +211,13 @@ func TestBatchDeduplicatesDirectoriesAndInstallsFiles(t *testing.T) {
 		t.Fatalf("existing file changed: %q %v", got, err)
 	}
 
-	wantDirs := []string{dirA, dirB}
-	if !slices.Equal(batch.directories, wantDirs) {
-		t.Fatalf("recorded directories = %v, want %v", batch.directories, wantDirs)
+	// Remove dirC before syncing: the failed AtomicCreate must not have
+	// queued dirC for directory sync.
+	if err := os.RemoveAll(dirC); err != nil {
+		t.Fatal(err)
 	}
 	if err := batch.SyncDirectories(); err != nil {
 		t.Fatal(err)
-	}
-	if len(batch.directories) != 0 {
-		t.Fatalf("directories not cleared after sync: %v", batch.directories)
 	}
 	for path, want := range map[string]string{
 		filepath.Join(dirA, "one.txt"):   "one",
@@ -161,6 +234,16 @@ func TestBatchDeduplicatesDirectoriesAndInstallsFiles(t *testing.T) {
 		if err != nil || len(entries) != 2 {
 			t.Fatalf("unexpected entries in %s: %v %v", dir, entries, err)
 		}
+	}
+	// Removing synced directories and syncing again must be a no-op, proving
+	// completed directories were cleared from the batch.
+	for _, dir := range []string{dirA, dirB} {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := batch.SyncDirectories(); err != nil {
+		t.Fatalf("SyncDirectories after completion = %v, want nil", err)
 	}
 
 	ephemeral := filepath.Join(root, "removed")
@@ -193,33 +276,68 @@ func TestBatchSyncDirectoriesResumesAfterFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-
-	moved := filepath.Join(root, "moved")
-	if err := os.Rename(dirB, moved); err != nil {
+	// A second write to dirA must be deduplicated so dirA is not retried once synced.
+	if err := batch.AtomicWrite(filepath.Join(dirA, "second"), []byte("data")); err != nil {
 		t.Fatal(err)
 	}
-	if err := batch.SyncDirectories(); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("SyncDirectories with missing directory = %v, want os.ErrNotExist", err)
-	}
-	if want := []string{dirB, dirC}; !slices.Equal(batch.directories, want) {
-		t.Fatalf("pending directories = %v, want %v", batch.directories, want)
-	}
-	if want := map[string]bool{dirB: true, dirC: true}; !maps.Equal(batch.seen, want) {
-		t.Fatalf("seen directories = %v, want %v", batch.seen, want)
-	}
 
-	// Restore the failed directory and make the completed directory unavailable.
-	if err := os.Rename(moved, dirB); err != nil {
+	movedA := filepath.Join(root, "moved-a")
+	movedB := filepath.Join(root, "moved-b")
+	movedC := filepath.Join(root, "moved-c")
+	if err := os.Rename(dirB, movedB); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(dirA, moved); err != nil {
+	if err := batch.SyncDirectories(); !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), dirB) {
+		t.Fatalf("SyncDirectories with missing dirB = %v, want os.ErrNotExist for %s", err, dirB)
+	}
+
+	// Restore dirB, hide completed dirA and remaining dirC: retry must skip
+	// completed dirA, sync restored dirB, and fail on pending dirC.
+	if err := os.Rename(movedB, dirB); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dirA, movedA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dirC, movedC); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.SyncDirectories(); !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), dirC) {
+		t.Fatalf("SyncDirectories retry with missing dirC = %v, want os.ErrNotExist for %s", err, dirC)
+	}
+
+	// Restore dirC and hide already-synced dirB: retry must finish dirC alone.
+	if err := os.Rename(movedC, dirC); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dirB, movedB); err != nil {
 		t.Fatal(err)
 	}
 	if err := batch.SyncDirectories(); err != nil {
-		t.Fatalf("SyncDirectories retry: %v", err)
+		t.Fatalf("SyncDirectories final retry: %v", err)
 	}
-	if len(batch.directories) != 0 || len(batch.seen) != 0 {
-		t.Fatalf("batch not cleared after retry: directories=%v seen=%v", batch.directories, batch.seen)
+
+	// Hide dirC too and sync again: nothing remains pending.
+	if err := os.Rename(dirC, movedC); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.SyncDirectories(); err != nil {
+		t.Fatalf("SyncDirectories after clearing batch: %v", err)
+	}
+
+	// Restore dirA and write again on the same batch: previously completed
+	// directories must be eligible to be tracked and synced again.
+	if err := os.Rename(movedA, dirA); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.AtomicWrite(filepath.Join(dirA, "third"), []byte("data")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dirA); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.SyncDirectories(); !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), dirA) {
+		t.Fatalf("SyncDirectories after reusing batch for dirA = %v, want os.ErrNotExist for %s", err, dirA)
 	}
 }
 

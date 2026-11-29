@@ -253,7 +253,7 @@ func TestQueryArchivePreviewAndApply(t *testing.T) {
 					case "decline":
 						answer = "no\n"
 					case "cancel":
-						time.AfterFunc(20*time.Millisecond, cancel)
+						cancel()
 						return
 					case "new match":
 						run(t, root, "init")

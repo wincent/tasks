@@ -224,480 +224,139 @@ func TestParseUserConfigValid(t *testing.T) {
 
 func TestParseUserConfigErrors(t *testing.T) {
 	t.Parallel()
-	cases := []struct {
+	type errorCase struct {
 		name     string
 		input    []byte
 		wantLine string
 		wantMsg  string
+	}
+	groups := []struct {
+		name  string
+		cases []errorCase
 	}{
 		{
-			name:     "invalid UTF-8 on line 1",
-			input:    []byte{0xff, 0xfe},
-			wantLine: "line 1:",
-			wantMsg:  "invalid UTF-8",
-		},
-		{
-			name:     "invalid UTF-8 on line 3",
-			input:    []byte("models:\n  aliases:\n    sol: \xff\n"),
-			wantLine: "line 3:",
-			wantMsg:  "invalid UTF-8",
-		},
-		{
-			name:     "bare CR",
-			input:    []byte("models:\r  aliases:\n"),
-			wantLine: "line 1:",
-			wantMsg:  "control character",
-		},
-		{
-			name:     "NUL byte",
-			input:    []byte("models:\n  aliases:\n    sol: foo\x00bar\n"),
-			wantLine: "line 3:",
-			wantMsg:  "control character",
-		},
-		{
-			name:     "C1 CSI control",
-			input:    []byte("models:\n  aliases:\n    sol: foo\u009b31mbar\n"),
-			wantLine: "line 3:",
-			wantMsg:  "control character",
-		},
-		{
-			name:     "C1 OSC control",
-			input:    []byte("models:\n  aliases:\n    sol: foo\u009d0;title\u009cbar\n"),
-			wantLine: "line 3:",
-			wantMsg:  "control character",
-		},
-		{
-			name:     "C1 NEL control",
-			input:    []byte("models:\n  aliases:\n    sol: foo\u0085bar\n"),
-			wantLine: "line 3:",
-			wantMsg:  "control character",
-		},
-		{
-			name:     "unknown top-level key",
-			input:    []byte("other:\n"),
-			wantLine: "line 1:",
-			wantMsg:  `unknown top-level key "other"`,
-		},
-		{
-			name:     "unknown key under models",
-			input:    []byte("models:\n  default: sol\n"),
-			wantLine: "line 2:",
-			wantMsg:  `unknown key "default" under models`,
-		},
-		{
-			name:     "unknown key under models after empty aliases",
-			input:    []byte("models:\n  aliases:\n  extra: foo\n"),
-			wantLine: "line 3:",
-			wantMsg:  `unknown key "extra" under models`,
-		},
-		{
-			name:     "duplicate top-level models",
-			input:    []byte("models:\nmodels:\n"),
-			wantLine: "line 2:",
-			wantMsg:  `duplicate key "models"`,
-		},
-		{
-			name:     "duplicate top-level models quoted",
-			input:    []byte("models:\n  aliases:\n    sol: a\n\"models\":\n"),
-			wantLine: "line 4:",
-			wantMsg:  `duplicate key "models"`,
-		},
-		{
-			name:     "duplicate aliases under models",
-			input:    []byte("models:\n  aliases:\n    sol: a\n  aliases:\n"),
-			wantLine: "line 4:",
-			wantMsg:  `duplicate key "aliases" under models`,
-		},
-		{
-			name:     "duplicate alias name plain",
-			input:    []byte("models:\n  aliases:\n    sol: a\n    sol: b\n"),
-			wantLine: "line 4:",
-			wantMsg:  `duplicate model alias "sol"`,
-		},
-		{
-			name:     "duplicate alias name quoted",
-			input:    []byte("models:\n  aliases:\n    sol: a\n    'sol': b\n"),
-			wantLine: "line 4:",
-			wantMsg:  `duplicate model alias "sol"`,
-		},
-		{
-			name:     "scalar value for models",
-			input:    []byte("models: sol\n"),
-			wantLine: "line 1:",
-			wantMsg:  `"models" must be a mapping`,
-		},
-		{
-			name:     "scalar value for aliases",
-			input:    []byte("models:\n  aliases: sol\n"),
-			wantLine: "line 2:",
-			wantMsg:  `"aliases" must be a mapping`,
-		},
-		{
-			name:     "empty alias name quoted",
-			input:    []byte("models:\n  aliases:\n    \"\": openai-codex/gpt-6.2-sol\n"),
-			wantLine: "line 3:",
-			wantMsg:  "must not be empty",
-		},
-		{
-			name:     "whitespace-only alias name",
-			input:    []byte("models:\n  aliases:\n    '   ': openai-codex/gpt-6.2-sol\n"),
-			wantLine: "line 3:",
-			wantMsg:  "must not be empty",
-		},
-		{
-			name:     "empty alias name before colon",
-			input:    []byte("models:\n  aliases:\n    : openai-codex/gpt-6.2-sol\n"),
-			wantLine: "line 3:",
-			wantMsg:  "must not be empty",
-		},
-		{
-			name:     "alias name with space unquoted",
-			input:    []byte("models:\n  aliases:\n    my sol: openai-codex/gpt-6.2-sol\n"),
-			wantLine: "line 3:",
-			wantMsg:  "must not contain whitespace",
-		},
-		{
-			name:     "alias name with tab quoted",
-			input:    []byte("models:\n  aliases:\n    \"my\\tsol\": openai-codex/gpt-6.2-sol\n"),
-			wantLine: "line 3:",
-			wantMsg:  "must not contain whitespace",
-		},
-		{
-			name:     "alias name with colon unquoted",
-			input:    []byte("models:\n  aliases:\n    sol:high: openai-codex/gpt-6.2-sol:high\n"),
-			wantLine: "line 3:",
-			wantMsg:  "must not contain ':'",
-		},
-		{
-			name:     "alias name with colon quoted",
-			input:    []byte("models:\n  aliases:\n    \"sol:high\": openai-codex/gpt-6.2-sol:high\n"),
-			wantLine: "line 3:",
-			wantMsg:  "must not contain ':'",
-		},
-		{
-			name:     "missing alias target value",
-			input:    []byte("models:\n  aliases:\n    sol:\n"),
-			wantLine: "line 3:",
-			wantMsg:  "requires a nonempty value",
-		},
-		{
-			name:     "comment-only alias target value",
-			input:    []byte("models:\n  aliases:\n    sol: # comment\n"),
-			wantLine: "line 3:",
-			wantMsg:  "requires a nonempty value",
-		},
-		{
-			name:     "empty quoted alias target value",
-			input:    []byte("models:\n  aliases:\n    sol: \"\"\n"),
-			wantLine: "line 3:",
-			wantMsg:  "requires a nonempty value",
-		},
-		{
-			name:     "whitespace-only quoted alias target value",
-			input:    []byte("models:\n  aliases:\n    sol: '   '\n"),
-			wantLine: "line 3:",
-			wantMsg:  "requires a nonempty value",
-		},
-		{
-			name:     "escaped newline in alias target value",
-			input:    []byte("models:\n  aliases:\n    sol: \"a\\nb\"\n"),
-			wantLine: "line 3:",
-			wantMsg:  "must be a single line",
-		},
-		{
-			name:     "tab indentation on aliases",
-			input:    []byte("models:\n\taliases:\n"),
-			wantLine: "line 2:",
-			wantMsg:  "tabs are not allowed",
-		},
-		{
-			name:     "mixed space and tab indentation",
-			input:    []byte("models:\n  aliases:\n  \tsol: foo\n"),
-			wantLine: "line 3:",
-			wantMsg:  "tabs are not allowed",
-		},
-		{
-			name:     "leading indentation at root",
-			input:    []byte("  models:\n"),
-			wantLine: "line 1:",
-			wantMsg:  "unexpected indentation",
-		},
-		{
-			name:     "inconsistent indentation under aliases (fewer spaces)",
-			input:    []byte("models:\n  aliases:\n    sol: a\n   fast: b\n"),
-			wantLine: "line 4:",
-			wantMsg:  "inconsistent indentation",
-		},
-		{
-			name:     "inconsistent indentation under aliases (more spaces)",
-			input:    []byte("models:\n  aliases:\n    sol: a\n      fast: b\n"),
-			wantLine: "line 4:",
-			wantMsg:  "inconsistent indentation",
-		},
-		{
-			name:     "inconsistent dedent below modelsIndent",
-			input:    []byte("models:\n    aliases:\n  other: x\n"),
-			wantLine: "line 3:",
-			wantMsg:  "inconsistent indentation",
-		},
-		{
-			name:     "flow mapping on models",
-			input:    []byte("models: {}\n"),
-			wantLine: "line 1:",
-			wantMsg:  "flow collections are not supported",
-		},
-		{
-			name:     "flow sequence on aliases",
-			input:    []byte("models:\n  aliases: []\n"),
-			wantLine: "line 2:",
-			wantMsg:  "flow collections are not supported",
-		},
-		{
-			name:     "flow mapping at root",
-			input:    []byte("{models: {}}\n"),
-			wantLine: "line 1:",
-			wantMsg:  "flow collections are not supported",
-		},
-		{
-			name:     "flow sequence as alias value",
-			input:    []byte("models:\n  aliases:\n    sol: [a, b]\n"),
-			wantLine: "line 3:",
-			wantMsg:  "flow collections are not supported",
-		},
-		{
-			name:     "sequence under aliases",
-			input:    []byte("models:\n  aliases:\n    - sol: a\n"),
-			wantLine: "line 3:",
-			wantMsg:  "sequences are not supported",
-		},
-		{
-			name:     "block scalar literal",
-			input:    []byte("models:\n  aliases:\n    sol: |\n      openai-codex/gpt-6.2-sol\n"),
-			wantLine: "line 3:",
-			wantMsg:  "multiline scalars are not supported",
-		},
-		{
-			name:     "block scalar folded",
-			input:    []byte("models:\n  aliases:\n    sol: >-\n      openai-codex/gpt-6.2-sol\n"),
-			wantLine: "line 3:",
-			wantMsg:  "multiline scalars are not supported",
-		},
-		{
-			name:     "multiline double-quoted scalar",
-			input:    []byte("models:\n  aliases:\n    sol: \"openai-codex/\n      gpt-6.2-sol\"\n"),
-			wantLine: "line 3:",
-			wantMsg:  "unterminated double-quoted scalar",
-		},
-		{
-			name:     "multiline single-quoted scalar",
-			input:    []byte("models:\n  aliases:\n    sol: 'openai-codex/\n      gpt-6.2-sol'\n"),
-			wantLine: "line 3:",
-			wantMsg:  "unterminated single-quoted scalar",
-		},
-		{
-			name:     "multiline plain continuation",
-			input:    []byte("models:\n  aliases:\n    sol: openai-codex/\n      gpt-6.2-sol\n"),
-			wantLine: "line 4:",
-			wantMsg:  "expected mapping entry",
-		},
-		{
-			name:     "anchor on value",
-			input:    []byte("models:\n  aliases:\n    sol: &base openai-codex/gpt-6.2-sol\n"),
-			wantLine: "line 3:",
-			wantMsg:  "anchors and aliases are not supported",
-		},
-		{
-			name:     "alias reference on value",
-			input:    []byte("models:\n  aliases:\n    fast: *base\n"),
-			wantLine: "line 3:",
-			wantMsg:  "anchors and aliases are not supported",
-		},
-		{
-			name:     "tag on value",
-			input:    []byte("models:\n  aliases:\n    sol: !!str openai-codex/gpt-6.2-sol\n"),
-			wantLine: "line 3:",
-			wantMsg:  "tags are not supported",
-		},
-		{
-			name:     "document marker",
-			input:    []byte("---\nmodels:\n"),
-			wantLine: "line 1:",
-			wantMsg:  "document markers are not supported",
-		},
-		{
-			name:     "YAML directive",
-			input:    []byte("%YAML 1.2\nmodels:\n"),
-			wantLine: "line 1:",
-			wantMsg:  "YAML directives are not supported",
-		},
-		{
-			name:     "explicit mapping key",
-			input:    []byte("? models\n"),
-			wantLine: "line 1:",
-			wantMsg:  "explicit mapping keys are not supported",
-		},
-		{
-			name:     "trailing characters after quoted scalar",
-			input:    []byte("models:\n  aliases:\n    sol: \"foo\"bar\n"),
-			wantLine: "line 3:",
-			wantMsg:  "unexpected trailing characters",
-		},
-		{
-			name:     "hash without whitespace after quoted scalar",
-			input:    []byte("models:\n  aliases:\n    sol: 'foo'#comment\n"),
-			wantLine: "line 3:",
-			wantMsg:  "unexpected trailing characters",
-		},
-		{
-			name:     "inline mapping colon in plain value",
-			input:    []byte("models:\n  aliases:\n    sol: foo: bar\n"),
-			wantLine: "line 3:",
-			wantMsg:  "unexpected ':'",
-		},
-		{
-			name:     "trailing colon in plain value",
-			input:    []byte("models:\n  aliases:\n    sol: foo:\n"),
-			wantLine: "line 3:",
-			wantMsg:  "unexpected ':'",
-		},
-		{
-			name:     "missing whitespace after colon",
-			input:    []byte("models:#comment\n"),
-			wantLine: "line 1:",
-			wantMsg:  "expected mapping entry",
-		},
-		{
-			name:     "unsupported double-quoted escape",
-			input:    []byte("models:\n  aliases:\n    sol: \"foo\\qbar\"\n"),
-			wantLine: "line 3:",
-			wantMsg:  "unsupported escape sequence",
-		},
-		{
-			name:     "unknown key under terminal",
-			input:    []byte("terminal:\n  bell: false\n"),
-			wantLine: "line 2:",
-			wantMsg:  `unknown key "bell" under terminal`,
-		},
-		{
-			name:     "duplicate top-level terminal",
-			input:    []byte("terminal:\nterminal:\n"),
-			wantLine: "line 2:",
-			wantMsg:  `duplicate key "terminal"`,
-		},
-		{
-			name:     "duplicate top-level terminal quoted",
-			input:    []byte("terminal:\n  status: false\n\"terminal\":\n"),
-			wantLine: "line 3:",
-			wantMsg:  `duplicate key "terminal"`,
-		},
-		{
-			name:     "duplicate status under terminal",
-			input:    []byte("terminal:\n  status: true\n  status: false\n"),
-			wantLine: "line 3:",
-			wantMsg:  `duplicate key "status" under terminal`,
-		},
-		{
-			name:     "duplicate status under terminal quoted",
-			input:    []byte("terminal:\n  status: true\n  'status': false\n"),
-			wantLine: "line 3:",
-			wantMsg:  `duplicate key "status" under terminal`,
-		},
-		{
-			name:     "scalar value for terminal",
-			input:    []byte("terminal: false\n"),
-			wantLine: "line 1:",
-			wantMsg:  `"terminal" must be a mapping`,
-		},
-		{
-			name:     "flow mapping on terminal",
-			input:    []byte("terminal: {}\n"),
-			wantLine: "line 1:",
-			wantMsg:  "flow collections are not supported",
-		},
-		{
-			name:     "flow sequence on terminal status",
-			input:    []byte("terminal:\n  status: []\n"),
-			wantLine: "line 2:",
-			wantMsg:  "flow collections are not supported",
-		},
-		{
-			name:     "sequence under terminal",
-			input:    []byte("terminal:\n  - status: false\n"),
-			wantLine: "line 2:",
-			wantMsg:  "sequences are not supported",
-		},
-		{
-			name:     "missing terminal status value",
-			input:    []byte("terminal:\n  status:\n"),
-			wantLine: "line 2:",
-			wantMsg:  "terminal.status requires a boolean value",
-		},
-		{
-			name:     "comment-only terminal status value",
-			input:    []byte("terminal:\n  status: # comment\n"),
-			wantLine: "line 2:",
-			wantMsg:  "terminal.status requires a boolean value",
-		},
-		{
-			name:     "empty quoted terminal status value",
-			input:    []byte("terminal:\n  status: \"\"\n"),
-			wantLine: "line 2:",
-			wantMsg:  "terminal.status requires a boolean value",
-		},
-		{
-			name:     "whitespace-only quoted terminal status value",
-			input:    []byte("terminal:\n  status: '   '\n"),
-			wantLine: "line 2:",
-			wantMsg:  "terminal.status requires a boolean value",
-		},
-		{
-			name:     "unrecognized terminal status value yes",
-			input:    []byte("terminal:\n  status: yes\n"),
-			wantLine: "line 2:",
-			wantMsg:  `terminal.status: invalid boolean value "yes"`,
-		},
-		{
-			name:     "unrecognized terminal status value 2",
-			input:    []byte("terminal:\n  status: 2\n"),
-			wantLine: "line 2:",
-			wantMsg:  `terminal.status: invalid boolean value "2"`,
-		},
-		{
-			name:     "quoted terminal status value with spaces",
-			input:    []byte("terminal:\n  status: \" true \"\n"),
-			wantLine: "line 2:",
-			wantMsg:  `terminal.status: invalid boolean value " true "`,
-		},
-		{
-			name:     "escaped newline in terminal status value",
-			input:    []byte("terminal:\n  status: \"false\\n\"\n"),
-			wantLine: "line 2:",
-			wantMsg:  `terminal.status: invalid boolean value "false\n"`,
-		},
-		{
-			name:     "tab indentation under terminal",
-			input:    []byte("terminal:\n\tstatus: false\n"),
-			wantLine: "line 2:",
-			wantMsg:  "tabs are not allowed",
-		},
-		{
-			name:     "inconsistent indentation under terminal",
-			input:    []byte("terminal:\n  status: false\n    nested: true\n"),
-			wantLine: "line 3:",
-			wantMsg:  "inconsistent indentation",
+			name: "encoding and controls",
+			cases: []errorCase{
+				{"invalid UTF-8 on line 1", []byte{0xff, 0xfe}, "line 1:", "invalid UTF-8"},
+				{"invalid UTF-8 on line 3", []byte("models:\n  aliases:\n    sol: \xff\n"), "line 3:", "invalid UTF-8"},
+				{"bare CR", []byte("models:\r  aliases:\n"), "line 1:", "control character"},
+				{"NUL byte", []byte("models:\n  aliases:\n    sol: foo\x00bar\n"), "line 3:", "control character"},
+				{"C1 CSI control", []byte("models:\n  aliases:\n    sol: foo\u009b31mbar\n"), "line 3:", "control character"},
+				{"C1 OSC control", []byte("models:\n  aliases:\n    sol: foo\u009d0;title\u009cbar\n"), "line 3:", "control character"},
+				{"C1 NEL control", []byte("models:\n  aliases:\n    sol: foo\u0085bar\n"), "line 3:", "control character"},
+			},
+		},
+		{
+			name: "unknown and duplicate keys",
+			cases: []errorCase{
+				{"unknown top-level key", []byte("other:\n"), "line 1:", `unknown top-level key "other"`},
+				{"unknown key under models", []byte("models:\n  default: sol\n"), "line 2:", `unknown key "default" under models`},
+				{"unknown key under models after empty aliases", []byte("models:\n  aliases:\n  extra: foo\n"), "line 3:", `unknown key "extra" under models`},
+				{"duplicate top-level models", []byte("models:\nmodels:\n"), "line 2:", `duplicate key "models"`},
+				{"duplicate top-level models quoted", []byte("models:\n  aliases:\n    sol: a\n\"models\":\n"), "line 4:", `duplicate key "models"`},
+				{"duplicate aliases under models", []byte("models:\n  aliases:\n    sol: a\n  aliases:\n"), "line 4:", `duplicate key "aliases" under models`},
+				{"duplicate alias name plain", []byte("models:\n  aliases:\n    sol: a\n    sol: b\n"), "line 4:", `duplicate model alias "sol"`},
+				{"duplicate alias name quoted", []byte("models:\n  aliases:\n    sol: a\n    'sol': b\n"), "line 4:", `duplicate model alias "sol"`},
+				{"unknown key under terminal", []byte("terminal:\n  bell: false\n"), "line 2:", `unknown key "bell" under terminal`},
+				{"duplicate top-level terminal", []byte("terminal:\nterminal:\n"), "line 2:", `duplicate key "terminal"`},
+				{"duplicate top-level terminal quoted", []byte("terminal:\n  status: false\n\"terminal\":\n"), "line 3:", `duplicate key "terminal"`},
+				{"duplicate status under terminal", []byte("terminal:\n  status: true\n  status: false\n"), "line 3:", `duplicate key "status" under terminal`},
+				{"duplicate status under terminal quoted", []byte("terminal:\n  status: true\n  'status': false\n"), "line 3:", `duplicate key "status" under terminal`},
+			},
+		},
+		{
+			name: "models and aliases",
+			cases: []errorCase{
+				{"scalar value for models", []byte("models: sol\n"), "line 1:", `"models" must be a mapping`},
+				{"scalar value for aliases", []byte("models:\n  aliases: sol\n"), "line 2:", `"aliases" must be a mapping`},
+				{"empty alias name quoted", []byte("models:\n  aliases:\n    \"\": openai-codex/gpt-6.2-sol\n"), "line 3:", "must not be empty"},
+				{"whitespace-only alias name", []byte("models:\n  aliases:\n    '   ': openai-codex/gpt-6.2-sol\n"), "line 3:", "must not be empty"},
+				{"empty alias name before colon", []byte("models:\n  aliases:\n    : openai-codex/gpt-6.2-sol\n"), "line 3:", "must not be empty"},
+				{"alias name with space unquoted", []byte("models:\n  aliases:\n    my sol: openai-codex/gpt-6.2-sol\n"), "line 3:", "must not contain whitespace"},
+				{"alias name with tab quoted", []byte("models:\n  aliases:\n    \"my\\tsol\": openai-codex/gpt-6.2-sol\n"), "line 3:", "must not contain whitespace"},
+				{"alias name with colon unquoted", []byte("models:\n  aliases:\n    sol:high: openai-codex/gpt-6.2-sol:high\n"), "line 3:", "must not contain ':'"},
+				{"alias name with colon quoted", []byte("models:\n  aliases:\n    \"sol:high\": openai-codex/gpt-6.2-sol:high\n"), "line 3:", "must not contain ':'"},
+				{"missing alias target value", []byte("models:\n  aliases:\n    sol:\n"), "line 3:", "requires a nonempty value"},
+				{"comment-only alias target value", []byte("models:\n  aliases:\n    sol: # comment\n"), "line 3:", "requires a nonempty value"},
+				{"empty quoted alias target value", []byte("models:\n  aliases:\n    sol: \"\"\n"), "line 3:", "requires a nonempty value"},
+				{"whitespace-only quoted alias target value", []byte("models:\n  aliases:\n    sol: '   '\n"), "line 3:", "requires a nonempty value"},
+				{"escaped newline in alias target value", []byte("models:\n  aliases:\n    sol: \"a\\nb\"\n"), "line 3:", "must be a single line"},
+			},
+		},
+		{
+			name: "terminal status",
+			cases: []errorCase{
+				{"scalar value for terminal", []byte("terminal: false\n"), "line 1:", `"terminal" must be a mapping`},
+				{"missing terminal status value", []byte("terminal:\n  status:\n"), "line 2:", "terminal.status requires a boolean value"},
+				{"comment-only terminal status value", []byte("terminal:\n  status: # comment\n"), "line 2:", "terminal.status requires a boolean value"},
+				{"empty quoted terminal status value", []byte("terminal:\n  status: \"\"\n"), "line 2:", "terminal.status requires a boolean value"},
+				{"whitespace-only quoted terminal status value", []byte("terminal:\n  status: '   '\n"), "line 2:", "terminal.status requires a boolean value"},
+				{"unrecognized terminal status value yes", []byte("terminal:\n  status: yes\n"), "line 2:", `terminal.status: invalid boolean value "yes"`},
+				{"unrecognized terminal status value 2", []byte("terminal:\n  status: 2\n"), "line 2:", `terminal.status: invalid boolean value "2"`},
+				{"quoted terminal status value with spaces", []byte("terminal:\n  status: \" true \"\n"), "line 2:", `terminal.status: invalid boolean value " true "`},
+				{"escaped newline in terminal status value", []byte("terminal:\n  status: \"false\\n\"\n"), "line 2:", `terminal.status: invalid boolean value "false\n"`},
+			},
+		},
+		{
+			name: "indentation",
+			cases: []errorCase{
+				{"tab indentation on aliases", []byte("models:\n\taliases:\n"), "line 2:", "tabs are not allowed"},
+				{"mixed space and tab indentation", []byte("models:\n  aliases:\n  \tsol: foo\n"), "line 3:", "tabs are not allowed"},
+				{"leading indentation at root", []byte("  models:\n"), "line 1:", "unexpected indentation"},
+				{"inconsistent indentation under aliases (fewer spaces)", []byte("models:\n  aliases:\n    sol: a\n   fast: b\n"), "line 4:", "inconsistent indentation"},
+				{"inconsistent indentation under aliases (more spaces)", []byte("models:\n  aliases:\n    sol: a\n      fast: b\n"), "line 4:", "inconsistent indentation"},
+				{"inconsistent dedent below modelsIndent", []byte("models:\n    aliases:\n  other: x\n"), "line 3:", "inconsistent indentation"},
+				{"tab indentation under terminal", []byte("terminal:\n\tstatus: false\n"), "line 2:", "tabs are not allowed"},
+				{"inconsistent indentation under terminal", []byte("terminal:\n  status: false\n    nested: true\n"), "line 3:", "inconsistent indentation"},
+			},
+		},
+		{
+			name: "unsupported YAML syntax",
+			cases: []errorCase{
+				{"flow mapping on models", []byte("models: {}\n"), "line 1:", "flow collections are not supported"},
+				{"flow sequence on aliases", []byte("models:\n  aliases: []\n"), "line 2:", "flow collections are not supported"},
+				{"flow mapping at root", []byte("{models: {}}\n"), "line 1:", "flow collections are not supported"},
+				{"flow sequence as alias value", []byte("models:\n  aliases:\n    sol: [a, b]\n"), "line 3:", "flow collections are not supported"},
+				{"flow mapping on terminal", []byte("terminal: {}\n"), "line 1:", "flow collections are not supported"},
+				{"flow sequence on terminal status", []byte("terminal:\n  status: []\n"), "line 2:", "flow collections are not supported"},
+				{"sequence under aliases", []byte("models:\n  aliases:\n    - sol: a\n"), "line 3:", "sequences are not supported"},
+				{"sequence under terminal", []byte("terminal:\n  - status: false\n"), "line 2:", "sequences are not supported"},
+				{"block scalar literal", []byte("models:\n  aliases:\n    sol: |\n      openai-codex/gpt-6.2-sol\n"), "line 3:", "multiline scalars are not supported"},
+				{"block scalar folded", []byte("models:\n  aliases:\n    sol: >-\n      openai-codex/gpt-6.2-sol\n"), "line 3:", "multiline scalars are not supported"},
+				{"multiline double-quoted scalar", []byte("models:\n  aliases:\n    sol: \"openai-codex/\n      gpt-6.2-sol\"\n"), "line 3:", "unterminated double-quoted scalar"},
+				{"multiline single-quoted scalar", []byte("models:\n  aliases:\n    sol: 'openai-codex/\n      gpt-6.2-sol'\n"), "line 3:", "unterminated single-quoted scalar"},
+				{"multiline plain continuation", []byte("models:\n  aliases:\n    sol: openai-codex/\n      gpt-6.2-sol\n"), "line 4:", "expected mapping entry"},
+				{"anchor on value", []byte("models:\n  aliases:\n    sol: &base openai-codex/gpt-6.2-sol\n"), "line 3:", "anchors and aliases are not supported"},
+				{"alias reference on value", []byte("models:\n  aliases:\n    fast: *base\n"), "line 3:", "anchors and aliases are not supported"},
+				{"tag on value", []byte("models:\n  aliases:\n    sol: !!str openai-codex/gpt-6.2-sol\n"), "line 3:", "tags are not supported"},
+				{"document marker", []byte("---\nmodels:\n"), "line 1:", "document markers are not supported"},
+				{"YAML directive", []byte("%YAML 1.2\nmodels:\n"), "line 1:", "YAML directives are not supported"},
+				{"explicit mapping key", []byte("? models\n"), "line 1:", "explicit mapping keys are not supported"},
+				{"trailing characters after quoted scalar", []byte("models:\n  aliases:\n    sol: \"foo\"bar\n"), "line 3:", "unexpected trailing characters"},
+				{"hash without whitespace after quoted scalar", []byte("models:\n  aliases:\n    sol: 'foo'#comment\n"), "line 3:", "unexpected trailing characters"},
+				{"inline mapping colon in plain value", []byte("models:\n  aliases:\n    sol: foo: bar\n"), "line 3:", "unexpected ':'"},
+				{"trailing colon in plain value", []byte("models:\n  aliases:\n    sol: foo:\n"), "line 3:", "unexpected ':'"},
+				{"missing whitespace after colon", []byte("models:#comment\n"), "line 1:", "expected mapping entry"},
+				{"unsupported double-quoted escape", []byte("models:\n  aliases:\n    sol: \"foo\\qbar\"\n"), "line 3:", "unsupported escape sequence"},
+			},
 		},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, group := range groups {
+		t.Run(group.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := parseUserConfig(tc.input)
-			if err == nil {
-				t.Fatalf("parseUserConfig(%q): expected error containing %q and %q, got nil", tc.input, tc.wantLine, tc.wantMsg)
-			}
-			msg := err.Error()
-			if !strings.Contains(msg, tc.wantLine) || !strings.Contains(msg, tc.wantMsg) {
-				t.Fatalf("parseUserConfig(%q): error = %q, want both %q and %q", tc.input, msg, tc.wantLine, tc.wantMsg)
+			for _, tc := range group.cases {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+					_, err := parseUserConfig(tc.input)
+					if err == nil {
+						t.Fatalf("parseUserConfig(%q): expected error containing %q and %q, got nil", tc.input, tc.wantLine, tc.wantMsg)
+					}
+					msg := err.Error()
+					if !strings.Contains(msg, tc.wantLine) || !strings.Contains(msg, tc.wantMsg) {
+						t.Fatalf("parseUserConfig(%q): error = %q, want both %q and %q", tc.input, msg, tc.wantLine, tc.wantMsg)
+					}
+				})
 			}
 		})
 	}

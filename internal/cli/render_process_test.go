@@ -11,10 +11,7 @@ import (
 	"testing"
 )
 
-func TestGlowProcess(t *testing.T) {
-	if os.Getenv("TASK_TEST_GLOW_HELPER") != "1" {
-		return
-	}
+func runGlowHelper() {
 	data, err := io.ReadAll(os.Stdin)
 	if err != nil {
 		os.Exit(3)
@@ -38,6 +35,7 @@ func TestGlowProcess(t *testing.T) {
 	fmt.Fprintln(os.Stdout, "rendered marker")
 	os.Exit(0)
 }
+
 func TestRealGlowInvocationFallbackAndUnlockedMetadata(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"render", "latest", "create", "fail", "spawn-failure", "unavailable", "raw", "pipe", "missing"} {
@@ -61,12 +59,14 @@ func TestRealGlowInvocationFallbackAndUnlockedMetadata(t *testing.T) {
 				"TASK_TEST_GLOW_MODE="+mode,
 				"PATH="+tools,
 			)
-			script := "#!/bin/sh\nexec '" + strings.ReplaceAll(executable, "'", "'\\''") + "' -test.run=^TestGlowProcess$ -- \"$@\"\n"
-			if mode == "spawn-failure" {
-				script = "invalid executable without an interpreter\n"
-			}
-			if mode != "unavailable" {
-				if err := os.WriteFile(filepath.Join(tools, "glow"), []byte(script), 0700); err != nil {
+			switch mode {
+			case "spawn-failure":
+				if err := os.WriteFile(filepath.Join(tools, "glow"), []byte("invalid executable without an interpreter\n"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "unavailable":
+			default:
+				if err := os.Symlink(executable, filepath.Join(tools, "glow")); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -207,8 +207,7 @@ func TestRenderMarkdownFallbackSanitizesTerminal(t *testing.T) {
 			t.Fatal(err)
 		}
 		capture := filepath.Join(t.TempDir(), "capture")
-		script := "#!/bin/sh\nexec '" + strings.ReplaceAll(executable, "'", "'\\''") + "' -test.run=^TestGlowProcess$ -- \"$@\"\n"
-		if err := os.WriteFile(filepath.Join(tools, "glow"), []byte(script), 0700); err != nil {
+		if err := os.Symlink(executable, filepath.Join(tools, "glow")); err != nil {
 			t.Fatal(err)
 		}
 		env := withEnv(nil,

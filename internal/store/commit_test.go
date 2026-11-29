@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -429,6 +430,37 @@ func TestBatchArchiveMoveChecksSharedIndexEntries(t *testing.T) {
 		if !task.Archived {
 			t.Fatalf("expected %s to be archived", task.ID())
 		}
+	}
+}
+
+func TestConcurrentMetadataCommitsDoNotLoseUpdates(t *testing.T) {
+	t.Parallel()
+	repo, store, _ := fixture(t)
+	var wg sync.WaitGroup
+	failures := make(chan error, 6)
+	for i := range 6 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			name := "EXAMPLE-" + string(rune('1'+i)) + " concurrent.md"
+			_, err := commitTestFiles(context.Background(), repo, map[string][]byte{name: []byte(name)}, options())
+			failures <- err
+		}(i)
+	}
+	wg.Wait()
+	close(failures)
+	for err := range failures {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	head, err := store.Repository.Head()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := repo.Tree(head.ID)
+	if err != nil || len(tree) != 6 {
+		t.Fatalf("lost commits: %+v %v", tree, err)
 	}
 }
 
