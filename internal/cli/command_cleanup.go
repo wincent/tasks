@@ -162,11 +162,12 @@ type cachedWorktree struct {
 	headInfo os.FileInfo
 }
 
-// cleanupPass caches per-pass state across a cleanupTask run. Destination tips,
-// committed topic maps (keyed by immutable store.Branch OID), and validated
-// worktree/store handles are reused across both preview and apply passes while
-// apply mode still re-verifies mutable working-tree topics, registrations, and
-// branch reservations at every mutation boundary.
+// cleanupPass caches per-pass state across a cleanupTask run. Committed topic
+// maps (keyed by immutable store.Branch OID) and validated worktree/store
+// handles are reused across both preview and apply passes; destination tips
+// and full checkout snapshots are cached only in preview mode while apply mode
+// re-resolves destination tips and re-verifies mutable working-tree topics,
+// registrations, and branch reservations at every mutation boundary.
 type cleanupPass struct {
 	repo                *git.Repository
 	prefix              store.Prefix
@@ -243,6 +244,11 @@ func (p *cleanupPass) checkouts() ([]checkout, error) {
 	return entries, nil
 }
 
+// freshCheckouts returns current worktree entries, reusing cached entries when
+// a worktree's HEAD file stat is unchanged. Because advancing a checked-out
+// branch updates its ref without modifying HEAD, cache hits guarantee fresh
+// Paths, Locked, Invalid, and Head.Branch, and intentionally zero Head.ID.
+// Callers that need a verified HEAD OID must re-open the checkout.
 func (p *cleanupPass) freshCheckouts() ([]checkout, error) {
 	if !p.primaryLoaded {
 		primary, err := p.repo.PrimaryPaths()
@@ -269,7 +275,9 @@ func (p *cleanupPass) freshCheckouts() ([]checkout, error) {
 			}
 			entry := checkout{Paths: p.primary, Head: summary.Head}
 			if headInfo := statRegularHead(p.primary.GitDir); headInfo != nil {
-				p.primaryCache = &cachedWorktree{entry: entry, headInfo: headInfo}
+				cached := entry
+				cached.Head.ID = git.ID{}
+				p.primaryCache = &cachedWorktree{entry: cached, headInfo: headInfo}
 			} else {
 				p.primaryCache = nil
 			}
@@ -305,7 +313,9 @@ func (p *cleanupPass) freshCheckouts() ([]checkout, error) {
 			}
 			item.Paths, item.Head = summary.Paths, summary.Head
 			if headInfo := statRegularHead(summary.Paths.GitDir); headInfo != nil {
-				nextLinked[tree.Name] = cachedWorktree{entry: item, rawPath: tree.Path, headInfo: headInfo}
+				cached := item
+				cached.Head.ID = git.ID{}
+				nextLinked[tree.Name] = cachedWorktree{entry: cached, rawPath: tree.Path, headInfo: headInfo}
 			}
 		}
 		result = append(result, item)
@@ -369,6 +379,9 @@ func (p *cleanupPass) requireUnrecordedDestinationForApply(expectedMetadata git.
 }
 
 func (p *cleanupPass) tip(dest destination) (git.ID, error) {
+	if p.apply {
+		return dest.tip(p.repo, p.defaultTarget)
+	}
 	if cached, ok := p.tips[dest]; ok {
 		return cached.id, cached.err
 	}

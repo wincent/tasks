@@ -175,36 +175,92 @@ func TestCleanupPreviewReusesDestinationsAcrossMultipleBranches(t *testing.T) {
 
 func TestCleanupPassCachesDestinationTips(t *testing.T) {
 	t.Parallel()
-	repo, root := fixture(t)
-	initial := fixtureRevision(t, repo, mainRef)
-	setRef(t, repo, "refs/heads/topic", initial, git.ID{})
+	t.Run("preview", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t)
+		initial := fixtureRevision(t, repo, mainRef)
+		setRef(t, repo, "refs/heads/topic", initial, git.ID{})
 
-	pass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main"}
-	defer pass.close()
+		pass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main"}
+		defer pass.close()
 
-	gotMain, err := pass.tip("main")
-	if err != nil || gotMain != initial {
-		t.Fatalf("initial main tip = %s, %v; want %s", gotMain, err, initial)
-	}
-	// Advance main after caching; the pass must return the cached tip for main
-	// while still resolving uncached destinations fresh.
-	next := commitImplementation(t, root, "advanced.txt", "next\n")
-	if next == initial {
-		t.Fatal("commit did not advance main")
-	}
-	if cached, err := pass.tip("main"); err != nil || cached != initial {
-		t.Fatalf("cached main tip = %s, %v; want %s", cached, err, initial)
-	}
-	if gotTopic, err := pass.tip("topic"); err != nil || gotTopic != initial {
-		t.Fatalf("topic tip = %s, %v; want %s", gotTopic, err, initial)
-	}
-	if _, err := pass.tip("missing"); err == nil {
-		t.Fatal("expected error for missing destination")
-	}
-	setRef(t, repo, "refs/heads/missing", next, git.ID{})
-	if _, err := pass.tip("missing"); err == nil {
-		t.Fatal("expected cached error for missing destination")
-	}
+		gotMain, err := pass.tip("main")
+		if err != nil || gotMain != initial {
+			t.Fatalf("initial main tip = %s, %v; want %s", gotMain, err, initial)
+		}
+		// Advance main after caching; preview mode returns the cached tip for
+		// main while still resolving uncached destinations fresh.
+		next := commitImplementation(t, root, "advanced.txt", "next\n")
+		if next == initial {
+			t.Fatal("commit did not advance main")
+		}
+		if cached, err := pass.tip("main"); err != nil || cached != initial {
+			t.Fatalf("cached main tip = %s, %v; want %s", cached, err, initial)
+		}
+		if gotTopic, err := pass.tip("topic"); err != nil || gotTopic != initial {
+			t.Fatalf("topic tip = %s, %v; want %s", gotTopic, err, initial)
+		}
+		if _, err := pass.tip("missing"); err == nil {
+			t.Fatal("expected error for missing destination")
+		}
+		setRef(t, repo, "refs/heads/missing", next, git.ID{})
+		if _, err := pass.tip("missing"); err == nil {
+			t.Fatal("expected cached error for missing destination")
+		}
+	})
+
+	t.Run("apply", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t)
+		initial := fixtureRevision(t, repo, mainRef)
+		setRef(t, repo, "refs/heads/topic", initial, git.ID{})
+
+		pass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main", apply: true}
+		defer pass.close()
+
+		gotMain, err := pass.tip("main")
+		if err != nil || gotMain != initial {
+			t.Fatalf("initial main tip = %s, %v; want %s", gotMain, err, initial)
+		}
+		// Apply mode must resolve destination tips fresh on every call so
+		// concurrent advances, rewinds, or newly created branches are observed.
+		next := commitImplementation(t, root, "advanced.txt", "next\n")
+		if next == initial {
+			t.Fatal("commit did not advance main")
+		}
+		if fresh, err := pass.tip("main"); err != nil || fresh != next {
+			t.Fatalf("fresh main tip after advance = %s, %v; want %s", fresh, err, next)
+		}
+		if _, err := pass.tip("missing"); err == nil {
+			t.Fatal("expected error for missing destination")
+		}
+		setRef(t, repo, "refs/heads/missing", next, git.ID{})
+		if fresh, err := pass.tip("missing"); err != nil || fresh != next {
+			t.Fatalf("fresh missing tip after creation = %s, %v; want %s", fresh, err, next)
+		}
+
+		// Simulate a destination branch rewinding mid-pass between two candidates.
+		setRef(t, repo, "refs/heads/topic", next, initial)
+		setRef(t, repo, "refs/heads/task/example-1", next, git.ID{})
+		setRef(t, repo, "refs/heads/task/example-2", next, git.ID{})
+		meta := fixtureRevision(t, repo, store.Branch)
+		target := cleanupTarget{destination: "topic", metadata: meta}
+
+		if err := cleanMergedBranch(repo, "refs/heads/task/example-1", git.Reference{ID: next}, nil, "EXAMPLE", "main", target, true, pass); err != nil {
+			t.Fatalf("clean first merged branch: %v", err)
+		}
+		setRef(t, repo, "refs/heads/topic", initial, next)
+		if fresh, err := pass.tip("topic"); err != nil || fresh != initial {
+			t.Fatalf("fresh topic tip after rewind = %s, %v; want %s", fresh, err, initial)
+		}
+		err = cleanMergedBranch(repo, "refs/heads/task/example-2", git.Reference{ID: next}, nil, "EXAMPLE", "main", target, true, pass)
+		if err == nil || !strings.Contains(err.Error(), "branch is not merged into local topic") {
+			t.Fatalf("expected unmerged rejection after destination rewind, got %v", err)
+		}
+		if ref, err := repo.Reference("refs/heads/task/example-2"); err != nil || ref.ID != next {
+			t.Fatalf("second branch should be preserved after rewind, got %+v, %v", ref, err)
+		}
+	})
 }
 
 func TestCleanupRejectsAssumeValidSkipWorktreeAndSubmodule(t *testing.T) {
@@ -318,7 +374,7 @@ func TestCleanupApplyCachesCommittedTopicsAndRechecksDirtyAndNewCommits(t *testi
 
 func TestCleanupApplyFreshCheckoutsReusesUnchangedAndDetectsMutations(t *testing.T) {
 	t.Parallel()
-	repo, _ := fixture(t)
+	repo, root := fixture(t)
 	base := fixtureRevision(t, repo, mainRef)
 	for _, branch := range []string{"task/example-1", "task/example-2", "task/example-3"} {
 		setRef(t, repo, "refs/heads/"+branch, base, git.ID{})
@@ -341,8 +397,18 @@ func TestCleanupApplyFreshCheckoutsReusesUnchangedAndDetectsMutations(t *testing
 	if initialOpens != len(initial) {
 		t.Fatalf("initial checkoutOpens = %d, want %d", initialOpens, len(initial))
 	}
+	for _, entry := range initial {
+		if entry.Head.ID == (git.ID{}) {
+			t.Fatalf("initial checkout %s has zero Head.ID", entry.Paths.WorkDir)
+		}
+	}
 
-	// Repeated freshCheckouts with no changes reuses all cached checkouts without reopening them.
+	// Advancing a checked-out branch does not modify HEAD. Cache hits reuse
+	// the checkout without reopening, preserve Head.Branch, and zero Head.ID
+	// so callers cannot read a stale commit OID.
+	if next := commitImplementation(t, root, "advance.txt", "next\n"); next == base {
+		t.Fatal("commit did not advance main")
+	}
 	again, err := pass.freshCheckouts()
 	if err != nil {
 		t.Fatal(err)
@@ -352,6 +418,14 @@ func TestCleanupApplyFreshCheckoutsReusesUnchangedAndDetectsMutations(t *testing
 	}
 	if pass.checkoutOpens != initialOpens {
 		t.Fatalf("unchanged freshCheckouts opened %d checkouts, want 0", pass.checkoutOpens-initialOpens)
+	}
+	for i, entry := range again {
+		if entry.Head.Branch != initial[i].Head.Branch {
+			t.Fatalf("cached checkout %d Head.Branch = %q, want %q", i, entry.Head.Branch, initial[i].Head.Branch)
+		}
+		if entry.Head.ID != (git.ID{}) {
+			t.Fatalf("cached checkout %d Head.ID = %s, want zero", i, entry.Head.ID)
+		}
 	}
 
 	// Switching a worktree to another branch invalidates only that worktree's HEAD stat.
