@@ -1,6 +1,6 @@
 # TASKS-113: Respect IO.Env HOME for tilde core.hooksPath expansion
 
-Status: active
+Status: merged
 
 ## Description
 
