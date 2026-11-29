@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/wincent/tasks/internal/git"
@@ -21,10 +22,8 @@ func hook(ctx context.Context, repo *git.Repository, name string, args []string,
 		directory = filepath.Join(paths.CommonDir, "hooks")
 	} else if err != nil {
 		return err
-	} else if directory == "" {
-		return nil
 	} else {
-		directory, err = git.ConfigurationPath(directory)
+		directory, err = expandHooksPath(directory, streams)
 		if err != nil {
 			return err
 		}
@@ -60,4 +59,27 @@ func hook(ctx context.Context, repo *git.Repository, name string, args []string,
 		return process.Failure(arguments, result, "", "")
 	}
 	return nil
+}
+
+func expandHooksPath(directory string, streams IO) (string, error) {
+	if directory == "" {
+		return "", nil
+	}
+	if directory == "~" || strings.HasPrefix(directory, "~/") {
+		if strings.ContainsRune(directory, 0) {
+			return "", errors.New("Git argument contains NUL")
+		}
+		home, err := streams.userHomeDir()
+		if err != nil {
+			return "", err
+		}
+		if strings.ContainsRune(home, 0) {
+			return "", errors.New("Git argument contains NUL")
+		}
+		if directory == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, strings.TrimPrefix(directory, "~/")), nil
+	}
+	return git.ConfigurationPath(directory)
 }

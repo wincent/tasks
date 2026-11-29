@@ -272,3 +272,165 @@ func TestHookCommandConfigEmptyHooksPathDisablesHooks(t *testing.T) {
 		t.Fatal("command-level empty core.hooksPath should disable hooks")
 	}
 }
+
+func TestHookTildeRespectsIOEnvHome(t *testing.T) {
+	t.Parallel()
+
+	processHome := os.Getenv("HOME")
+
+	t.Run("bare tilde resolves against IO.Env HOME", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t)
+		customHome := t.TempDir()
+		if customHome == processHome {
+			t.Fatalf("customHome %q unexpectedly equals process HOME", customHome)
+		}
+		setFixtureConfig(t, repo, "core.hooksPath", "~")
+
+		// Decoy at <WorkDir>/~/post-checkout must not be executed.
+		writeExecutableHook(t, filepath.Join(root, "~", "post-checkout"))
+
+		wantPath := filepath.Join(customHome, "post-checkout")
+		writeExecutableHook(t, wantPath)
+
+		var got process.Command
+		var called bool
+		err := hook(context.Background(), repo, "post-checkout", []string{"old", "new", "1"}, IO{
+			Env: []string{"HOME=" + customHome},
+			Out: io.Discard,
+			Err: io.Discard,
+			Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+				called = true
+				got = child
+				return process.Result{}
+			}),
+		})
+		if err != nil {
+			t.Fatalf("hook returned error: %v", err)
+		}
+		if !called {
+			t.Fatalf("expected hook at %q to execute", wantPath)
+		}
+		if len(got.Args) == 0 || got.Args[0] != wantPath {
+			t.Fatalf("executed %q, want %q", got.Args, wantPath)
+		}
+		if got.Directory != root {
+			t.Fatalf("hook directory %q, want %q", got.Directory, root)
+		}
+		if os.Getenv("HOME") != processHome {
+			t.Fatalf("process HOME mutated: got %q, want %q", os.Getenv("HOME"), processHome)
+		}
+	})
+
+	t.Run("tilde slash resolves subdirectory against IO.Env HOME", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t)
+		customHome := t.TempDir()
+		setFixtureConfig(t, repo, "core.hooksPath", "~/custom-hooks")
+
+		// Decoy at <WorkDir>/~/custom-hooks/post-checkout must not be executed.
+		writeExecutableHook(t, filepath.Join(root, "~", "custom-hooks", "post-checkout"))
+
+		wantPath := filepath.Join(customHome, "custom-hooks", "post-checkout")
+		writeExecutableHook(t, wantPath)
+
+		var got process.Command
+		var called bool
+		err := hook(context.Background(), repo, "post-checkout", []string{"old", "new", "1"}, IO{
+			Env: []string{"HOME=" + customHome},
+			Out: io.Discard,
+			Err: io.Discard,
+			Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+				called = true
+				got = child
+				return process.Result{}
+			}),
+		})
+		if err != nil {
+			t.Fatalf("hook returned error: %v", err)
+		}
+		if !called {
+			t.Fatalf("expected hook at %q to execute", wantPath)
+		}
+		if len(got.Args) == 0 || got.Args[0] != wantPath {
+			t.Fatalf("executed %q, want %q", got.Args, wantPath)
+		}
+		if got.Directory != root {
+			t.Fatalf("hook directory %q, want %q", got.Directory, root)
+		}
+	})
+
+	t.Run("tilde user still fails with IO.Env HOME", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t)
+		customHome := t.TempDir()
+		setFixtureConfig(t, repo, "core.hooksPath", "~someone/hooks")
+
+		writeExecutableHook(t, filepath.Join(root, "~someone", "hooks", "post-checkout"))
+		writeExecutableHook(t, filepath.Join(customHome, "hooks", "post-checkout"))
+
+		var called bool
+		err := hook(context.Background(), repo, "post-checkout", nil, IO{
+			Env: []string{"HOME=" + customHome},
+			Out: io.Discard,
+			Err: io.Discard,
+			Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+				called = true
+				t.Errorf("unexpectedly executed %q", child.Args)
+				return process.Result{}
+			}),
+		})
+		if err == nil {
+			t.Fatal("expected error expanding ~someone/hooks, got nil")
+		}
+		if called {
+			t.Fatal("decoy under ~someone/hooks must not execute")
+		}
+	})
+
+	t.Run("unset HOME in IO.Env fails tilde expansion", func(t *testing.T) {
+		t.Parallel()
+		repo, _ := fixture(t)
+		setFixtureConfig(t, repo, "core.hooksPath", "~/hooks")
+
+		var called bool
+		err := hook(context.Background(), repo, "post-checkout", nil, IO{
+			Env: []string{"PATH=/usr/bin"},
+			Out: io.Discard,
+			Err: io.Discard,
+			Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+				called = true
+				t.Errorf("unexpectedly executed %q", child.Args)
+				return process.Result{}
+			}),
+		})
+		if err == nil {
+			t.Fatal("expected error expanding ~/hooks when HOME is unset in IO.Env, got nil")
+		}
+		if called {
+			t.Fatal("hook must not execute when HOME is unset in IO.Env")
+		}
+	})
+
+	t.Run("expandHooksPath preserves NUL validation and empty disabling", func(t *testing.T) {
+		t.Parallel()
+		customHome := t.TempDir()
+		streams := IO{Env: []string{"HOME=" + customHome}}
+
+		if got, err := expandHooksPath("", streams); err != nil || got != "" {
+			t.Fatalf("expandHooksPath empty: got %q, %v; want empty, nil", got, err)
+		}
+		if got, err := expandHooksPath("~/", streams); err != nil || got != customHome {
+			t.Fatalf("expandHooksPath ~/: got %q, %v; want %q, nil", got, err, customHome)
+		}
+		if _, err := expandHooksPath("~/\x00hooks", streams); err == nil || err.Error() != "Git argument contains NUL" {
+			t.Fatalf("expandHooksPath NUL directory: got %v, want Git argument contains NUL", err)
+		}
+		badHome := IO{Env: []string{"HOME=" + customHome + "\x00bad"}}
+		for _, path := range []string{"~", "~/hooks"} {
+			if _, err := expandHooksPath(path, badHome); err == nil || err.Error() != "Git argument contains NUL" {
+				t.Fatalf("expandHooksPath %q with NUL HOME: got %v, want Git argument contains NUL", path, err)
+			}
+		}
+	})
+}
