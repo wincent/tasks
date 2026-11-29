@@ -260,3 +260,124 @@ func TestCleanupRejectsAssumeValidSkipWorktreeAndSubmodule(t *testing.T) {
 		})
 	}
 }
+
+func TestCleanupApplyCachesCommittedTopicsAndRechecksDirtyAndNewCommits(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+
+	ticket1 := strings.TrimSpace(run(t, root, "create", "First", "--body", "Initial task"))
+	ticket2 := strings.TrimSpace(run(t, root, "create", "Second", "--body", "Another task"))
+	base := fixtureRevision(t, repo, mainRef)
+	for _, branch := range []string{"task/example-1", "task/example-2", "task/example-3", "task/example-4"} {
+		setRef(t, repo, "refs/heads/"+branch, base, git.ID{})
+	}
+
+	pass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main", apply: true}
+	defer pass.close()
+
+	meta1 := fixtureRevision(t, repo, store.Branch)
+	for _, branch := range []string{"refs/heads/task/example-1", "refs/heads/task/example-2"} {
+		if err := pass.requireUnrecordedDestinationForApply(meta1, branch); err != nil {
+			t.Fatalf("unexpected protection for %s: %v", branch, err)
+		}
+	}
+	if pass.committedTopicScans != 1 {
+		t.Fatalf("committedTopicScans = %d, want 1", pass.committedTopicScans)
+	}
+
+	// Uncommitted working-tree topic edit is detected immediately without rescanning committed trees.
+	orig1 := string(uiBytes(t, ticket1))
+	writeSafetyFile(t, ticket1, strings.Replace(orig1, "Status: open\n", "Status: open\nTopic: task/example-3\n", 1))
+	if err := pass.requireUnrecordedDestinationForApply(meta1, "refs/heads/task/example-3"); err == nil || !strings.Contains(err.Error(), "recorded destination for EXAMPLE-1") {
+		t.Fatalf("expected dirty working-tree topic protection, got %v", err)
+	}
+	if pass.committedTopicScans != 1 {
+		t.Fatalf("committedTopicScans after dirty edit = %d, want 1", pass.committedTopicScans)
+	}
+	writeSafetyFile(t, ticket1, orig1)
+
+	// A new commit on refs/heads/tasks misses the OID-keyed cache and detects the newly recorded topic.
+	orig2 := string(uiBytes(t, ticket2))
+	writeSafetyFile(t, ticket2, strings.Replace(orig2, "Status: open\n", "Status: open\nTopic: task/example-4\n", 1))
+	commitFixtureFiles(t, filepath.Dir(ticket2), "record destination during cleanup", filepath.Base(ticket2))
+	meta2 := fixtureRevision(t, repo, store.Branch)
+	if meta2 == meta1 {
+		t.Fatal("commit did not advance tasks branch")
+	}
+	// Passing the stale pinned OID must fail rather than trusting a stale cache entry.
+	if err := pass.requireUnrecordedDestinationForApply(meta1, "refs/heads/task/example-1"); err == nil || !strings.Contains(err.Error(), "metadata changed") {
+		t.Fatalf("expected metadata changed error for stale OID, got %v", err)
+	}
+	if err := pass.requireUnrecordedDestinationForApply(meta2, "refs/heads/task/example-4"); err == nil || !strings.Contains(err.Error(), "recorded destination for EXAMPLE-2") {
+		t.Fatalf("expected newly committed topic protection, got %v", err)
+	}
+	if pass.committedTopicScans != 2 {
+		t.Fatalf("committedTopicScans after new commit = %d, want 2", pass.committedTopicScans)
+	}
+}
+
+func TestCleanupApplyFreshCheckoutsReusesUnchangedAndDetectsMutations(t *testing.T) {
+	t.Parallel()
+	repo, _ := fixture(t)
+	base := fixtureRevision(t, repo, mainRef)
+	for _, branch := range []string{"task/example-1", "task/example-2", "task/example-3"} {
+		setRef(t, repo, "refs/heads/"+branch, base, git.ID{})
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt1 := filepath.Join(dir, "wt1")
+	fixtureAddWorktree(t, repo, wt1, "task/example-1")
+
+	pass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main", apply: true}
+	defer pass.close()
+
+	initial, err := pass.checkouts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialOpens := pass.checkoutOpens
+	if initialOpens != len(initial) {
+		t.Fatalf("initial checkoutOpens = %d, want %d", initialOpens, len(initial))
+	}
+
+	// Repeated freshCheckouts with no changes reuses all cached checkouts without reopening them.
+	again, err := pass.freshCheckouts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again) != len(initial) {
+		t.Fatalf("freshCheckouts len = %d, want %d", len(again), len(initial))
+	}
+	if pass.checkoutOpens != initialOpens {
+		t.Fatalf("unchanged freshCheckouts opened %d checkouts, want 0", pass.checkoutOpens-initialOpens)
+	}
+
+	// Switching a worktree to another branch invalidates only that worktree's HEAD stat.
+	fixtureSwitchBranch(t, openFixtureRepo(t, wt1), "task/example-2")
+	afterSwitch, err := pass.freshCheckouts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pass.checkoutOpens != initialOpens+1 {
+		t.Fatalf("after switch checkoutOpens = %d, want %d", pass.checkoutOpens, initialOpens+1)
+	}
+	if err := checkBranchReservations(afterSwitch, "refs/heads/task/example-2"); err == nil || !strings.Contains(err.Error(), "still checked out") {
+		t.Fatalf("expected reservation on switched branch, got %v", err)
+	}
+
+	// Adding a brand-new worktree opens only the newly registered worktree.
+	wt2 := filepath.Join(dir, "wt2")
+	fixtureAddWorktree(t, repo, wt2, "task/example-3")
+	afterAdd, err := pass.freshCheckouts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pass.checkoutOpens != initialOpens+2 {
+		t.Fatalf("after add checkoutOpens = %d, want %d", pass.checkoutOpens, initialOpens+2)
+	}
+	if err := checkBranchReservations(afterAdd, "refs/heads/task/example-3"); err == nil || !strings.Contains(err.Error(), "still checked out") {
+		t.Fatalf("expected reservation on newly added worktree, got %v", err)
+	}
+}

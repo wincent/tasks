@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -40,13 +41,13 @@ func cleanupTask(ctx context.Context, cwd string, repo *git.Repository, a argume
 		return err
 	}
 	apply := a.flags["--apply"]
-	pass := &cleanupPass{repo: repo, prefix: a.prefix, defaultTarget: a.defaultTarget}
+	pass := &cleanupPass{repo: repo, prefix: a.prefix, defaultTarget: a.defaultTarget, apply: apply}
 	defer pass.close()
 	selectDestination := func(n int) (cleanupTarget, error) {
 		if !apply {
 			return pass.destination(n)
 		}
-		return cleanupDestination(repo, a.prefix, a.defaultTarget, n)
+		return pass.destinationForApply(n)
 	}
 	directory := stateDirectory(paths)
 	if apply {
@@ -55,7 +56,7 @@ func cleanupTask(ctx context.Context, cwd string, repo *git.Repository, a argume
 			return err
 		}
 	}
-	entries, err := checkouts(repo)
+	entries, err := pass.checkouts()
 	if err != nil {
 		return err
 	}
@@ -155,28 +156,216 @@ type cachedDestinationTip struct {
 	err error
 }
 
-// cleanupPass caches per-pass state across a cleanupTask run. Destination tips
-// are cached across the pass; store, topic, and per-task destination caching is
-// used only during read-only preview passes.
+type cachedWorktree struct {
+	entry    checkout
+	rawPath  string
+	headInfo os.FileInfo
+}
+
+// cleanupPass caches per-pass state across a cleanupTask run. Destination tips,
+// committed topic maps (keyed by immutable store.Branch OID), and validated
+// worktree/store handles are reused across both preview and apply passes while
+// apply mode still re-verifies mutable working-tree topics, registrations, and
+// branch reservations at every mutation boundary.
 type cleanupPass struct {
-	repo          *git.Repository
-	prefix        store.Prefix
-	defaultTarget destination
-	tips          map[destination]cachedDestinationTip
-	storeLoaded   bool
-	tasks         *store.Store
-	storeErr      error
-	topicsLoaded  bool
-	topics        map[string]string
-	topicsErr     error
-	targets       map[int]cachedCleanupTarget
+	repo                *git.Repository
+	prefix              store.Prefix
+	defaultTarget       destination
+	apply               bool
+	tips                map[destination]cachedDestinationTip
+	storeLoaded         bool
+	tasks               *store.Store
+	storeErr            error
+	inspector           *store.Inspector
+	topicsLoaded        bool
+	topics              map[string]string
+	topicsErr           error
+	committedTopics     map[git.ID]map[string]string
+	committedTopicScans int
+	targets             map[int]cachedCleanupTarget
+	primaryLoaded       bool
+	primary             git.Paths
+	primaryCache        *cachedWorktree
+	linkedCache         map[string]cachedWorktree
+	entriesLoaded       bool
+	entries             []checkout
+	checkoutOpens       int
 }
 
 func (p *cleanupPass) close() {
-	if p != nil && p.tasks != nil {
+	if p == nil {
+		return
+	}
+	if p.tasks != nil {
 		p.tasks.Close()
 		p.tasks = nil
 	}
+	if p.inspector != nil {
+		p.inspector.Close()
+		p.inspector = nil
+	}
+}
+
+func (p *cleanupPass) inspectStore() (*store.Store, error) {
+	if p.inspector == nil {
+		p.inspector = store.NewInspector(p.repo)
+	}
+	return p.inspector.Inspect(p.prefix)
+}
+
+func (p *cleanupPass) destinationForApply(n int) (cleanupTarget, error) {
+	tasks, err := p.inspectStore()
+	if err != nil {
+		return cleanupTarget{}, err
+	}
+	defer tasks.Close()
+	return cleanupDestinationWithStore(tasks, p.defaultTarget, n)
+}
+
+func statRegularHead(gitDir string) os.FileInfo {
+	if gitDir == "" {
+		return nil
+	}
+	info, err := os.Lstat(filepath.Join(gitDir, "HEAD"))
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	return info
+}
+
+func (p *cleanupPass) checkouts() ([]checkout, error) {
+	entries, err := p.freshCheckouts()
+	if err != nil {
+		return nil, err
+	}
+	p.entries = entries
+	p.entriesLoaded = true
+	return entries, nil
+}
+
+func (p *cleanupPass) freshCheckouts() ([]checkout, error) {
+	if !p.primaryLoaded {
+		primary, err := p.repo.PrimaryPaths()
+		if err != nil {
+			return nil, err
+		}
+		p.primary = primary
+		p.primaryLoaded = true
+	}
+	result := []checkout{}
+	if !p.primary.Bare {
+		curHead := statRegularHead(p.primary.GitDir)
+		if p.primaryCache != nil && p.primaryCache.headInfo != nil && curHead != nil && state.SameVersion(p.primaryCache.headInfo, curHead) {
+			result = append(result, p.primaryCache.entry)
+		} else {
+			opened, summary, err := git.OpenCheckout(p.primary.WorkDir)
+			if err != nil {
+				return nil, err
+			}
+			opened.Close()
+			p.checkoutOpens++
+			if summary.HeadErr != nil {
+				return nil, summary.HeadErr
+			}
+			entry := checkout{Paths: p.primary, Head: summary.Head}
+			if headInfo := statRegularHead(p.primary.GitDir); headInfo != nil {
+				p.primaryCache = &cachedWorktree{entry: entry, headInfo: headInfo}
+			} else {
+				p.primaryCache = nil
+			}
+			result = append(result, entry)
+		}
+	}
+	trees, err := p.repo.Worktrees()
+	if err != nil {
+		return nil, err
+	}
+	nextLinked := make(map[string]cachedWorktree, len(trees))
+	for _, tree := range trees {
+		item := checkout{Name: tree.Name, Locked: tree.Locked, Invalid: tree.InvalidReason, Paths: git.Paths{WorkDir: tree.Path}}
+		if tree.InvalidReason == "" {
+			if cached, ok := p.linkedCache[tree.Name]; ok && cached.rawPath == tree.Path && cached.headInfo != nil {
+				if curHead := statRegularHead(cached.entry.Paths.GitDir); curHead != nil && state.SameVersion(cached.headInfo, curHead) {
+					item = cached.entry
+					item.Locked = tree.Locked
+					item.Invalid = ""
+					nextLinked[tree.Name] = cached
+					result = append(result, item)
+					continue
+				}
+			}
+			opened, summary, err := git.OpenCheckout(tree.Path)
+			if err != nil {
+				return nil, err
+			}
+			opened.Close()
+			p.checkoutOpens++
+			if summary.HeadErr != nil {
+				return nil, summary.HeadErr
+			}
+			item.Paths, item.Head = summary.Paths, summary.Head
+			if headInfo := statRegularHead(summary.Paths.GitDir); headInfo != nil {
+				nextLinked[tree.Name] = cachedWorktree{entry: item, rawPath: tree.Path, headInfo: headInfo}
+			}
+		}
+		result = append(result, item)
+	}
+	p.linkedCache = nextLinked
+	return result, nil
+}
+
+func (p *cleanupPass) destinationCheckout(dest destination) (*checkout, error) {
+	if !p.apply {
+		if !p.entriesLoaded {
+			if _, err := p.checkouts(); err != nil {
+				return nil, err
+			}
+		}
+		return destinationCheckoutFromEntries(p.entries, dest)
+	}
+	entries, err := p.freshCheckouts()
+	if err != nil {
+		return nil, err
+	}
+	return destinationCheckoutFromEntries(entries, dest)
+}
+
+func (p *cleanupPass) requireUnrecordedDestinationForApply(expectedMetadata git.ID, ref string) error {
+	tasks, err := p.inspectStore()
+	if err != nil {
+		return fmt.Errorf("cannot verify task destinations: %w", err)
+	}
+	defer tasks.Close()
+	head, err := tasks.Head()
+	if err != nil {
+		return fmt.Errorf("cannot verify task destinations: %w", err)
+	}
+	if head.Branch != store.Branch || head.ID == (git.ID{}) {
+		return fmt.Errorf("cannot verify task destinations: task checkout is not on the committed tasks branch")
+	}
+	if expectedMetadata != (git.ID{}) && head.ID != expectedMetadata {
+		return fmt.Errorf("cannot verify task destinations: task metadata changed during cleanup; retry")
+	}
+	committed, ok := p.committedTopics[head.ID]
+	if !ok {
+		committed, err = tasks.CommittedTopics(head.ID)
+		if err != nil {
+			return fmt.Errorf("cannot verify task destinations: %w", err)
+		}
+		if p.committedTopics == nil {
+			p.committedTopics = make(map[git.ID]map[string]string)
+		}
+		p.committedTopics[head.ID] = committed
+		p.committedTopicScans++
+	}
+	working, err := tasks.WorkingTopics()
+	if err != nil {
+		return fmt.Errorf("cannot verify task destinations: %w", err)
+	}
+	if err := checkUnrecordedDestination(committed, ref); err != nil {
+		return err
+	}
+	return checkUnrecordedDestination(working, ref)
 }
 
 func (p *cleanupPass) tip(dest destination) (git.ID, error) {
@@ -340,7 +529,7 @@ func cleanMergedWithPreview(repo *git.Repository, entry checkout, cwd string, pr
 	if err != nil {
 		return err
 	}
-	ok, err := cleanupIntegrated(repo, entry.Head.ID, base, dest)
+	ok, err := cleanupIntegrated(repo, entry.Head.ID, base, dest, pass)
 	if err != nil {
 		return err
 	}
@@ -448,29 +637,43 @@ func cleanMergedWithPreview(repo *git.Repository, entry checkout, cwd string, pr
 		return err
 	}
 	defer refs.Close()
-	if err := requireUnrecordedDestination(repo, prefix, entry.Head.Branch); err != nil {
+	if pass != nil {
+		if err := pass.requireUnrecordedDestinationForApply(selected.metadata, entry.Head.Branch); err != nil {
+			return err
+		}
+	} else if err := requireUnrecordedDestination(repo, prefix, entry.Head.Branch); err != nil {
 		return err
 	}
 	return repo.RemoveWorktree(entry.Name, entry.Paths, entry.Head, true)
 }
 
-func cleanupIntegrated(repo *git.Repository, source, tip git.ID, dest destination) (bool, error) {
+func cleanupIntegrated(repo *git.Repository, source, tip git.ID, dest destination, pass *cleanupPass) (bool, error) {
 	if reachable, err := repo.IsAncestor(source, tip); err != nil || reachable {
 		return reachable, err
 	}
-	entry, err := destinationCheckout(repo, dest)
+	var entry *checkout
+	var err error
+	if pass != nil {
+		entry, err = pass.destinationCheckout(dest)
+	} else {
+		entry, err = destinationCheckout(repo, dest)
+	}
 	if err != nil {
 		return false, err
 	}
 	if entry != nil {
-		if entry.Head.ID != tip {
-			return false, fmt.Errorf("local %s changed during cleanup", dest)
-		}
-		repo, _, err = openCheckout(*entry)
+		opened, summary, err := openCheckout(*entry)
 		if err != nil {
 			return false, err
 		}
-		defer repo.Close()
+		defer opened.Close()
+		if summary.HeadErr != nil {
+			return false, summary.HeadErr
+		}
+		if summary.Head.Branch != dest.ref() || summary.Head.ID != tip {
+			return false, fmt.Errorf("local %s changed during cleanup", dest)
+		}
+		repo = opened
 	}
 	return repo.MergeWouldKeepTree(source, tip, dest.ref())
 }

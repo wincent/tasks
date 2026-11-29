@@ -21,7 +21,7 @@ func cleanMergedBranch(repo *git.Repository, name string, ref git.Reference, ret
 	if err != nil {
 		return err
 	}
-	merged, err := cleanupIntegrated(repo, ref.ID, tip, dest)
+	merged, err := cleanupIntegrated(repo, ref.ID, tip, dest, pass)
 	if err != nil {
 		return err
 	}
@@ -48,10 +48,19 @@ func cleanMergedBranch(repo *git.Repository, name string, ref git.Reference, ret
 		return err
 	}
 	defer tx.Close()
-	if err := requireUnrecordedDestination(repo, prefix, name); err != nil {
+	if pass != nil {
+		if err := pass.requireUnrecordedDestinationForApply(selected.metadata, name); err != nil {
+			return err
+		}
+	} else if err := requireUnrecordedDestination(repo, prefix, name); err != nil {
 		return err
 	}
-	fresh, err := checkouts(repo)
+	var fresh []checkout
+	if pass != nil {
+		fresh, err = pass.freshCheckouts()
+	} else {
+		fresh, err = checkouts(repo)
+	}
 	if err != nil {
 		return err
 	}

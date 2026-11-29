@@ -342,3 +342,190 @@ func TestCleanupMergeConfigAllowlist(t *testing.T) {
 		})
 	}
 }
+
+func TestCleanupMergePrunesUnchangedSubtreesAndDetectsChangedAttrs(t *testing.T) {
+	t.Parallel()
+	commitDistinctPair := func(t *testing.T, repo *Repository, base ID, changes map[string]string) (ours, theirs ID) {
+		t.Helper()
+		var edits []TreeEdit
+		for path, content := range changes {
+			id, err := repo.WriteBlob([]byte(content))
+			if err != nil {
+				t.Fatal(err)
+			}
+			edits = append(edits, TreeEdit{Path: path, ID: id, Mode: 0100644})
+		}
+		tree, err := repo.EditTree(base, edits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ours, err = repo.WriteCommit(tree, []ID{base}, testSignature, testSignature, "squash ours")
+		if err != nil {
+			t.Fatal(err)
+		}
+		theirs, err = repo.WriteCommit(tree, []ID{base}, testSignature, testSignature, "squash theirs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ours, theirs
+	}
+
+	t.Run("prunes-unchanged-subtrees", func(t *testing.T) {
+		t.Parallel()
+		repo, _ := fixture(t, false)
+		baseFiles := map[string]string{
+			".gitattributes":         "unchanged/** merge=custom\nchanged/sibling.txt merge=custom\n",
+			"changed/target.txt":     "base\n",
+			"changed/sibling.txt":    "untouched sibling\n",
+			"foo-bar":                "dash sorts before slash\n",
+			"foo.txt":                "dot sorts before slash\n",
+			"foo/nested.txt":         "dir sorts as foo/\n",
+			"foo0":                   "zero sorts after slash\n",
+			"unchanged/a/one.txt":    "1\n",
+			"unchanged/a/two.txt":    "2\n",
+			"unchanged/b/deep/x.txt": "x\n",
+			"unchanged/b/deep/y.txt": "y\n",
+			"unchanged/c/z.txt":      "z\n",
+		}
+		for i := range 20 {
+			baseFiles[fmt.Sprintf("unchanged/many/file-%02d.txt", i)] = "static\n"
+		}
+		base := commitFiles(t, repo, ID{}, baseFiles)
+		ours, theirs := commitDistinctPair(t, repo, base, map[string]string{"changed/target.txt": "updated\n"})
+		publish(t, repo, "refs/heads/main", ours, ID{})
+		publish(t, repo, "refs/heads/source", theirs, ID{})
+		checkoutInitial(t, repo, ours)
+
+		same, checks, err := repo.mergeWouldKeepTree(theirs, ours, "refs/heads/main")
+		if !same || err != nil {
+			t.Fatalf("mergeWouldKeepTree = (%v, %v), want (true, nil)", same, err)
+		}
+		// Only changed/target.txt differs from base: checked once per pass (flags=0 and INDEX_ONLY).
+		if checks != 2 {
+			t.Fatalf("attr checks = %d, want 2 (unchanged subtrees/files must be pruned)", checks)
+		}
+	})
+
+	t.Run("zero-diff-skips-attr-checks", func(t *testing.T) {
+		t.Parallel()
+		repo, _ := fixture(t, false)
+		base := commitFiles(t, repo, ID{}, map[string]string{
+			".gitattributes": "file.txt merge=custom\n",
+			"file.txt":       "same\n",
+		})
+		baseEntry, err := repo.Entry(base, "file.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tree, err := repo.EditTree(base, []TreeEdit{{Path: "file.txt", ID: baseEntry.ID, Mode: baseEntry.Mode}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ours, err := repo.WriteCommit(tree, []ID{base}, testSignature, testSignature, "empty ours")
+		if err != nil {
+			t.Fatal(err)
+		}
+		theirs, err := repo.WriteCommit(tree, []ID{base}, testSignature, testSignature, "empty theirs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		publish(t, repo, "refs/heads/main", ours, ID{})
+		publish(t, repo, "refs/heads/source", theirs, ID{})
+		checkoutInitial(t, repo, ours)
+
+		same, checks, err := repo.mergeWouldKeepTree(theirs, ours, "refs/heads/main")
+		if !same || err != nil || checks != 0 {
+			t.Fatalf("mergeWouldKeepTree = (%v, %d, %v), want (true, 0, nil)", same, checks, err)
+		}
+	})
+
+	t.Run("rejects-workdir-attr-on-changed-file", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t, false)
+		base := commitFiles(t, repo, ID{}, map[string]string{"dir/file.txt": "base\n"})
+		ours, theirs := commitDistinctPair(t, repo, base, map[string]string{"dir/file.txt": "updated\n"})
+		publish(t, repo, "refs/heads/main", ours, ID{})
+		publish(t, repo, "refs/heads/source", theirs, ID{})
+		checkoutInitial(t, repo, ours)
+		// Uncommitted workdir .gitattributes must still reject changed files.
+		writeFile(t, filepath.Join(root, ".gitattributes"), []byte("dir/file.txt merge=union\n"))
+
+		same, err := repo.MergeWouldKeepTree(theirs, ours, "refs/heads/main")
+		if same || err == nil || !strings.Contains(err.Error(), "unsupported cleanup merge attribute at 'dir/file.txt'") {
+			t.Fatalf("got (%v, %v), want unsupported cleanup merge attribute at 'dir/file.txt'", same, err)
+		}
+	})
+
+	t.Run("rejects-committed-index-attr-when-unchecked-out", func(t *testing.T) {
+		t.Parallel()
+		repo, _ := fixture(t, false)
+		base := commitFiles(t, repo, ID{}, map[string]string{"feature.txt": "base\n"})
+		ours := commitFiles(t, repo, base, map[string]string{
+			".gitattributes": "feature.txt merge=ours\n",
+			"feature.txt":    "updated\n",
+		})
+		theirs := commitFiles(t, repo, base, map[string]string{"feature.txt": "updated\n"})
+		publish(t, repo, "refs/heads/main", base, ID{})
+		publish(t, repo, "refs/heads/topic", ours, ID{})
+		publish(t, repo, "refs/heads/source", theirs, ID{})
+		// Check out base (no .gitattributes in workdir) while evaluating topic.
+		checkoutInitial(t, repo, base)
+
+		same, err := repo.MergeWouldKeepTree(theirs, ours, "refs/heads/topic")
+		if same || err == nil || !strings.Contains(err.Error(), "unsupported cleanup merge attribute at 'feature.txt'") {
+			t.Fatalf("got (%v, %v), want unsupported cleanup merge attribute at 'feature.txt'", same, err)
+		}
+	})
+
+	t.Run("rejects-mode-only-change-with-attr", func(t *testing.T) {
+		t.Parallel()
+		repo, _ := fixture(t, false)
+		base := commitFiles(t, repo, ID{}, map[string]string{
+			".gitattributes": "script.sh merge=custom\n",
+			"script.sh":      "#!/bin/sh\necho hi\n",
+		})
+		entry, err := repo.Entry(base, "script.sh")
+		if err != nil {
+			t.Fatal(err)
+		}
+		execTree, err := repo.EditTree(base, []TreeEdit{{Path: "script.sh", ID: entry.ID, Mode: 0100755}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ours, err := repo.WriteCommit(execTree, []ID{base}, testSignature, testSignature, "chmod ours")
+		if err != nil {
+			t.Fatal(err)
+		}
+		theirs, err := repo.WriteCommit(execTree, []ID{base}, testSignature, testSignature, "chmod theirs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		publish(t, repo, "refs/heads/main", ours, ID{})
+		publish(t, repo, "refs/heads/source", theirs, ID{})
+		checkoutInitial(t, repo, ours)
+
+		same, err := repo.MergeWouldKeepTree(theirs, ours, "refs/heads/main")
+		if same || err == nil || !strings.Contains(err.Error(), "unsupported cleanup merge attribute at 'script.sh'") {
+			t.Fatalf("got (%v, %v), want unsupported cleanup merge attribute at 'script.sh'", same, err)
+		}
+	})
+
+	t.Run("rejects-added-deep-path-with-attr", func(t *testing.T) {
+		t.Parallel()
+		repo, _ := fixture(t, false)
+		longPath := strings.Repeat("segment1234567890/", 18) + "added.txt"
+		base := commitFiles(t, repo, ID{}, map[string]string{
+			".gitattributes": "*.txt merge=custom\n",
+			"keep.md":        "base\n",
+		})
+		ours, theirs := commitDistinctPair(t, repo, base, map[string]string{longPath: "new\n"})
+		publish(t, repo, "refs/heads/main", ours, ID{})
+		publish(t, repo, "refs/heads/source", theirs, ID{})
+		checkoutInitial(t, repo, ours)
+
+		same, err := repo.MergeWouldKeepTree(theirs, ours, "refs/heads/main")
+		if same || err == nil || !strings.Contains(err.Error(), "unsupported cleanup merge attribute at '"+longPath+"'") {
+			t.Fatalf("got (%v, %v), want unsupported cleanup merge attribute at %q", same, err, longPath)
+		}
+	})
+}

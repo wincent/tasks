@@ -1,0 +1,345 @@
+package store
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/wincent/tasks/internal/git"
+)
+
+func runStoreGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+func TestRecordedTopicsReadsOnlyDirtyWorkingFiles(t *testing.T) {
+	t.Parallel()
+	repo := emptyRepository(t)
+	if err := repo.SetLocalConfig("user.name", signature.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetLocalConfig("user.email", signature.Email); err != nil {
+		t.Fatal(err)
+	}
+	seedLocalTasks(t, repo)
+
+	var tasksPath string
+	withSession(t, repo, func(session *Session) {
+		opened, err := session.Ensure()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tasksPath = opened.Path
+		opened.Close()
+
+		if _, err := session.CommitFiles(map[string][]byte{
+			"EXAMPLE-1 First.md":  []byte("# EXAMPLE-1: First\n\nStatus: open\nTopic: topic-one\n\n## Description\n\nOne.\n"),
+			"EXAMPLE-2 Second.md": []byte("# EXAMPLE-2: Second\n\nStatus: open\n\n## Description\n\nTwo.\n"),
+			"EXAMPLE-3 Third.md":  []byte("# EXAMPLE-3: Third\n\nStatus: open\nTopic: topic-three\n\n## Description\n\nThree.\n"),
+		}, CommitOptions{Signature: signature, Message: "add initial tasks"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := session.MoveTasks("EXAMPLE", []int{3}, true); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	tasks, err := Inspect(repo, "EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tasks.Close()
+
+	// Clean checkout: workingTopics performs zero filesystem ticket reads,
+	// while RecordedTopics returns both active and archived committed topics.
+	working, reads, err := tasks.workingTopics()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reads != 0 || len(working) != 0 {
+		t.Fatalf("clean workingTopics = %v (reads=%d), want empty (reads=0)", working, reads)
+	}
+	got, err := tasks.RecordedTopics()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"topic-one":   "EXAMPLE-1",
+		"topic-three": "EXAMPLE-3",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("clean RecordedTopics = %v, want %v", got, want)
+	}
+
+	// Modify one active ticket on disk: only that single dirty file is read,
+	// and RecordedTopics retains both the committed and working topics.
+	firstPath := filepath.Join(tasksPath, "EXAMPLE-1 First.md")
+	firstOrig := mustRead(t, firstPath)
+	mustWrite(t, firstPath, []byte(strings.Replace(string(firstOrig), "Topic: topic-one", "Topic: topic-dirty", 1)))
+
+	working, reads, err = tasks.workingTopics()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reads != 1 {
+		t.Fatalf("dirty workingTopics reads = %d, want 1", reads)
+	}
+	if !reflect.DeepEqual(working, map[string]string{"topic-dirty": "EXAMPLE-1"}) {
+		t.Fatalf("dirty workingTopics = %v", working)
+	}
+	got, err = tasks.RecordedTopics()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantWithDirty := map[string]string{
+		"topic-one":   "EXAMPLE-1",
+		"topic-dirty": "EXAMPLE-1",
+		"topic-three": "EXAMPLE-3",
+	}
+	if !reflect.DeepEqual(got, wantWithDirty) {
+		t.Fatalf("dirty RecordedTopics = %v, want %v", got, wantWithDirty)
+	}
+
+	// Stage the change: IndexModified is still read from the working tree.
+	runStoreGit(t, tasksPath, "add", "EXAMPLE-1 First.md")
+	working, reads, err = tasks.workingTopics()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reads != 1 || working["topic-dirty"] != "EXAMPLE-1" {
+		t.Fatalf("staged workingTopics = %v (reads=%d)", working, reads)
+	}
+	runStoreGit(t, tasksPath, "reset", "HEAD", "--", "EXAMPLE-1 First.md")
+	mustWrite(t, firstPath, firstOrig)
+
+	// Untracked root, untracked archived, and gitignored ticket files are all read.
+	untrackedRoot := filepath.Join(tasksPath, "EXAMPLE-4 Untracked.md")
+	untrackedArchived := filepath.Join(tasksPath, "archive", "0", "OLD-5 Archived.md")
+	ignoredPath := filepath.Join(tasksPath, "EXAMPLE-6 Ignored.md")
+	gitignorePath := filepath.Join(tasksPath, ".gitignore")
+	mustWrite(t, gitignorePath, []byte("EXAMPLE-6 Ignored.md\n"))
+	mustWrite(t, untrackedRoot, []byte("# EXAMPLE-4: Untracked\n\nStatus: open\nTopic: topic-untracked\n"))
+	mustWrite(t, untrackedArchived, []byte("# OLD-5: Archived\n\nStatus: open\nTopic: topic-archived-untracked\n"))
+	mustWrite(t, ignoredPath, []byte("# EXAMPLE-6: Ignored\n\nStatus: open\nTopic: topic-ignored\n"))
+
+	working, reads, err = tasks.workingTopics()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reads != 3 {
+		t.Fatalf("untracked/ignored workingTopics reads = %d, want 3", reads)
+	}
+	wantUntracked := map[string]string{
+		"topic-untracked":          "EXAMPLE-4",
+		"topic-archived-untracked": "OLD-5",
+		"topic-ignored":            "EXAMPLE-6",
+	}
+	if !reflect.DeepEqual(working, wantUntracked) {
+		t.Fatalf("untracked/ignored workingTopics = %v, want %v", working, wantUntracked)
+	}
+	for _, p := range []string{untrackedRoot, untrackedArchived, ignoredPath, gitignorePath} {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Deleted working-tree ticket (unstaged and staged) does not error and
+	// preserves the committed topic.
+	if err := os.Remove(firstPath); err != nil {
+		t.Fatal(err)
+	}
+	got, err = tasks.RecordedTopics()
+	if err != nil {
+		t.Fatalf("RecordedTopics after unstaged delete: %v", err)
+	}
+	if got["topic-one"] != "EXAMPLE-1" {
+		t.Fatalf("lost committed topic after unstaged delete: %v", got)
+	}
+	runStoreGit(t, tasksPath, "rm", "--quiet", "EXAMPLE-1 First.md")
+	got, err = tasks.RecordedTopics()
+	if err != nil {
+		t.Fatalf("RecordedTopics after staged delete: %v", err)
+	}
+	if got["topic-one"] != "EXAMPLE-1" {
+		t.Fatalf("lost committed topic after staged delete: %v", got)
+	}
+	runStoreGit(t, tasksPath, "reset", "HEAD", "--", "EXAMPLE-1 First.md")
+	mustWrite(t, firstPath, firstOrig)
+
+	// Staged deletion with modified working copy (`git rm --cached`) reads the disk copy.
+	runStoreGit(t, tasksPath, "rm", "--cached", "--quiet", "EXAMPLE-1 First.md")
+	mustWrite(t, firstPath, []byte(strings.Replace(string(firstOrig), "Topic: topic-one", "Topic: topic-cached-rm", 1)))
+	working, reads, err = tasks.workingTopics()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reads != 1 || working["topic-cached-rm"] != "EXAMPLE-1" {
+		t.Fatalf("git rm --cached workingTopics = %v (reads=%d)", working, reads)
+	}
+	runStoreGit(t, tasksPath, "reset", "HEAD", "--", "EXAMPLE-1 First.md")
+	mustWrite(t, firstPath, firstOrig)
+
+	// assume-unchanged and skip-worktree ticket edits are still inspected on disk.
+	secondPath := filepath.Join(tasksPath, "EXAMPLE-2 Second.md")
+	secondOrig := mustRead(t, secondPath)
+	runStoreGit(t, tasksPath, "update-index", "--assume-unchanged", "EXAMPLE-2 Second.md")
+	mustWrite(t, secondPath, []byte(strings.Replace(string(secondOrig), "Status: open\n", "Status: open\nTopic: topic-assume\n", 1)))
+	working, reads, err = tasks.workingTopics()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reads != 1 || working["topic-assume"] != "EXAMPLE-2" {
+		t.Fatalf("assume-unchanged workingTopics = %v (reads=%d)", working, reads)
+	}
+	runStoreGit(t, tasksPath, "update-index", "--no-assume-unchanged", "EXAMPLE-2 Second.md")
+	mustWrite(t, secondPath, secondOrig)
+
+	runStoreGit(t, tasksPath, "update-index", "--skip-worktree", "EXAMPLE-2 Second.md")
+	mustWrite(t, secondPath, []byte(strings.Replace(string(secondOrig), "Status: open\n", "Status: open\nTopic: topic-skip\n", 1)))
+	working, reads, err = tasks.workingTopics()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reads != 1 || working["topic-skip"] != "EXAMPLE-2" {
+		t.Fatalf("skip-worktree modified workingTopics = %v (reads=%d)", working, reads)
+	}
+	if err := os.Remove(secondPath); err != nil {
+		t.Fatal(err)
+	}
+	working, reads, err = tasks.workingTopics()
+	if err != nil {
+		t.Fatalf("skip-worktree absent workingTopics: %v", err)
+	}
+	if reads != 0 || len(working) != 0 {
+		t.Fatalf("skip-worktree absent workingTopics = %v (reads=%d)", working, reads)
+	}
+	runStoreGit(t, tasksPath, "update-index", "--no-skip-worktree", "EXAMPLE-2 Second.md")
+	mustWrite(t, secondPath, secondOrig)
+
+	// Merge conflict markers in a modified working-tree ticket fail.
+	mustWrite(t, secondPath, []byte("# EXAMPLE-2: Second\n\n<<<<<<< HEAD\nStatus: open\n=======\nStatus: done\n>>>>>>> other\n"))
+	if _, err := tasks.WorkingTopics(); err == nil || !strings.Contains(err.Error(), "conflict") {
+		t.Fatalf("expected conflict error, got %v", err)
+	}
+	mustWrite(t, secondPath, secondOrig)
+
+	// Symlink replacing a ticket file is rejected.
+	if err := os.Remove(secondPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(firstPath, secondPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tasks.WorkingTopics(); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("expected regular file error for symlink, got %v", err)
+	}
+	if err := os.Remove(secondPath); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, secondPath, secondOrig)
+}
+
+func TestRecordedTopicsProspectiveStore(t *testing.T) {
+	t.Parallel()
+	repo := emptyRepository(t)
+	blob, err := repo.WriteBlob([]byte("# EXAMPLE-1: Prospective\n\nStatus: open\nTopic: topic-prospective\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := repo.WriteTree([]git.TreeEntry{{Name: "EXAMPLE-1 Prospective.md", ID: blob, Mode: 0100644}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit, err := repo.WriteCommit(tree, nil, signature, signature, "seed prospective tasks\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish(t, repo, Branch, commit, git.ID{})
+
+	tasks, err := Inspect(repo, "EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tasks.Close()
+	if !tasks.Prospective() {
+		t.Fatal("expected prospective store")
+	}
+	working, reads, err := tasks.workingTopics()
+	if err != nil || reads != 0 || working != nil {
+		t.Fatalf("prospective workingTopics = %v, reads=%d, err=%v", working, reads, err)
+	}
+	got, err := tasks.RecordedTopics()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, map[string]string{"topic-prospective": "EXAMPLE-1"}) {
+		t.Fatalf("prospective RecordedTopics = %v", got)
+	}
+}
+
+func TestInspectorReusesHandleAndDetectsChanges(t *testing.T) {
+	t.Parallel()
+	repo := emptyRepository(t)
+	seedLocalTasks(t, repo)
+
+	var tasksPath string
+	withSession(t, repo, func(session *Session) {
+		opened, err := session.Ensure()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tasksPath = opened.Path
+		opened.Close()
+	})
+
+	inspector := NewInspector(repo)
+	defer inspector.Close()
+
+	first, err := inspector.Inspect("EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+	if inspector.opens != 1 {
+		t.Fatalf("opens after first Inspect = %d, want 1", inspector.opens)
+	}
+
+	second, err := inspector.Inspect("EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.Close()
+	if inspector.opens != 1 {
+		t.Fatalf("opens after second Inspect = %d, want 1", inspector.opens)
+	}
+
+	// Advancing refs/heads/tasks re-validates without reopening the checkout.
+	withSession(t, repo, func(session *Session) {
+		if _, err := session.CommitFiles(map[string][]byte{
+			"EXAMPLE-1 Task.md": []byte("# EXAMPLE-1: Task\n\nStatus: open\n"),
+		}, CommitOptions{Signature: signature, Message: "add task"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	third, err := inspector.Inspect("EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	third.Close()
+	if inspector.opens != 1 {
+		t.Fatalf("opens after tasks commit = %d, want 1", inspector.opens)
+	}
+
+	// Detaching HEAD on the tasks checkout is detected immediately.
+	runStoreGit(t, tasksPath, "checkout", "--detach", "HEAD")
+	if _, err := inspector.Inspect("EXAMPLE"); err == nil || !strings.Contains(err.Error(), "committed tasks branch") {
+		t.Fatalf("expected detached tasks error, got %v", err)
+	}
+}

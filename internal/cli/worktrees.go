@@ -212,6 +212,10 @@ func destinationCheckout(repo *git.Repository, target destination) (*checkout, e
 	if err != nil {
 		return nil, err
 	}
+	return destinationCheckoutFromEntries(entries, target)
+}
+
+func destinationCheckoutFromEntries(entries []checkout, target destination) (*checkout, error) {
 	var result *checkout
 	for _, entry := range entries {
 		if entry.Invalid != "" {

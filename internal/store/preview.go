@@ -47,6 +47,46 @@ func Inspect(repo *git.Repository, prefix Prefix) (*Store, error) {
 	return tasks, nil
 }
 
+// Inspector reuses a validated tasks checkout handle across repeated read-only
+// inspections. Each call re-verifies filesystem registration identity, HEAD,
+// and history independence, falling back to a fresh inspect on any change.
+type Inspector struct {
+	repo *git.Repository
+	storeCache
+}
+
+// NewInspector creates a reusable read-only store inspector for repo.
+func NewInspector(repo *git.Repository) *Inspector {
+	return &Inspector{repo: repo}
+}
+
+// Inspect returns a validated tasks Store for prefix. Non-prospective stores
+// borrow the Inspector's open handle and remain valid until Close.
+func (i *Inspector) Inspect(prefix Prefix) (*Store, error) {
+	if opened, ok, err := i.reusableStore(); err != nil {
+		return nil, err
+	} else if ok {
+		opened.Prefix = prefix
+		return opened, nil
+	}
+	opened, err := inspectDetailed(i.repo)
+	if err != nil {
+		return nil, err
+	}
+	if !opened.store.prospective {
+		view := i.adoptStore(opened)
+		view.Prefix = prefix
+		return view, nil
+	}
+	opened.store.Prefix = prefix
+	return opened.store, nil
+}
+
+// Close releases any cached store handles retained by the inspector.
+func (i *Inspector) Close() {
+	i.closeStores()
+}
+
 func inspect(repo *git.Repository) (*Store, error) {
 	opened, err := inspectDetailed(repo)
 	if err != nil {
