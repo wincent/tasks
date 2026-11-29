@@ -1,6 +1,6 @@
 # TASKS-104: Eliminate minor allocation, syscall, and subprocess bottlenecks in store, tail, listing, and changelog checks
 
-Status: open
+Status: active
 
 ## Description
 
