@@ -1,6 +1,6 @@
 # TASKS-121: Add a watch mode to `tasks status`
 
-Status: open
+Status: active
 
 ## Description
 
