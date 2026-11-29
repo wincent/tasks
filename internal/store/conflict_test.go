@@ -47,3 +47,55 @@ func TestStatusConflictDiagnostics(t *testing.T) {
 		}
 	}
 }
+
+func TestParseTaskMetadataMatchesStatusAndTopic(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		content   string
+		status    string
+		topic     string
+		wantError string
+	}{
+		{
+			name:    "valid-without-topic",
+			content: "# EXAMPLE-1: Clean\n\nStatus: open\n\n## Description\n\nBody\n",
+			status:  "open",
+		},
+		{
+			name:    "valid-with-topic-and-fenced-conflict",
+			content: "# EXAMPLE-1: Clean\n\nStatus: active\nTopic: feat/perf\n\n## Description\n\n```diff\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n```\n",
+			status:  "active",
+			topic:   "feat/perf",
+		},
+		{
+			name:      "conflict",
+			content:   "Status: open\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n",
+			wantError: "unresolved merge conflict markers; resolve the task record before editing it",
+		},
+		{
+			name:      "invalid-status",
+			content:   "Status: bogus\nTopic: feat/perf\n",
+			wantError: "expected exactly one Status:",
+		},
+		{
+			name:      "invalid-topic",
+			content:   "Status: open\nTopic: refs/heads/bad\n",
+			wantError: "expected at most one Topic:",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			status, topic, err := parseTaskMetadata(tc.content)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("parseTaskMetadata() = (%q, %q, %v); want error containing %q", status, topic, err, tc.wantError)
+				}
+				return
+			}
+			if err != nil || status != tc.status || topic != tc.topic {
+				t.Fatalf("parseTaskMetadata() = (%q, %q, %v); want (%q, %q, nil)", status, topic, err, tc.status, tc.topic)
+			}
+		})
+	}
+}

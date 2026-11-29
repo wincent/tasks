@@ -363,6 +363,28 @@ func TestRendererSafetyVisibilityAndPreview(t *testing.T) {
 	if got := color.Entry(entry); !strings.Contains(got, "\x1b[1m**bold**\x1b[0m") {
 		t.Fatal(got)
 	}
+
+	// Preview edge cases: exact boundaries, trailing newline, multi-byte runes, color footer, and many lines.
+	for _, tc := range []struct {
+		name  string
+		color bool
+		text  string
+		want  string
+	}{
+		{"three-lines-exact", false, "a\nb\nc", "a\nb\nc"},
+		{"three-lines-trailing-newline", false, "a\nb\nc\n", "a\nb\nc\n[… 1 characters omitted]"},
+		{"three-hundred-multibyte", false, strings.Repeat("雪", 300), strings.Repeat("雪", 300)},
+		{"three-hundred-one-multibyte", false, strings.Repeat("雪", 301), strings.Repeat("雪", 300) + "\n[… 1 characters omitted]"},
+		{"color-footer", true, "a\nb\nc\nd", "a\nb\nc\x1b[2m\n[… 2 characters omitted]\x1b[0m"},
+		{"many-lines", false, "l1\nl2\nl3" + strings.Repeat("\nmore", 5000), "l1\nl2\nl3\n[… 25000 characters omitted]"},
+	} {
+		t.Run("preview-"+tc.name, func(t *testing.T) {
+			r := Renderer{Color: tc.color}
+			if got := r.preview(tc.text); got != tc.want {
+				t.Fatalf("preview = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestRendererRecordMatrix(t *testing.T) {
@@ -466,6 +488,41 @@ func TestFollowHandlesLinesLargerThanScanBuffer(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("split-oversize-partial-then-normal", func(t *testing.T) {
+		t.Parallel()
+		fullBig := record("assistant", "split-big "+bigPayload)
+		splitAt := len(fullBig) / 2
+		file, root := session(t, record("assistant", "before-split")+fullBig[:splitAt])
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		appended := false
+		writer := &callbackWriter{callback: func(data []byte) {
+			switch {
+			case bytes.Contains(data, []byte("after-split")):
+				cancel()
+			case !appended && bytes.Contains(data, []byte("before-split")):
+				appended = true
+				f, err := os.OpenFile(file.Name(), os.O_WRONLY|os.O_APPEND, 0600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+				if _, err := f.WriteString(fullBig[splitAt:] + record("assistant", "after-split")); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}}
+		var diagnostic bytes.Buffer
+		err := Follow(ctx, file, root, "exact-session", false, writer, &diagnostic)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Follow: %v", err)
+		}
+		got := writer.buffer.String()
+		if !strings.Contains(got, "split-big "+bigPayload) || !strings.Contains(got, "after-split") || diagnostic.Len() != 0 {
+			t.Fatalf("got len=%d diagnostic=%q", len(got), diagnostic.String())
+		}
+	})
 }
 
 func BenchmarkFollowInitialScan(b *testing.B) {

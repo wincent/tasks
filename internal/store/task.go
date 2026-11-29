@@ -76,16 +76,53 @@ func ValidStatus(status string) bool {
 	return false
 }
 
-func Status(content string) (string, error) {
-	if hasMergeConflict(content) {
-		return "", errors.New("unresolved merge conflict markers; resolve the task record before editing it")
-	}
-	header, _ := taskHeader(content)
+func parseStatusHeader(header string) (string, error) {
 	matches := statusLine.FindAllStringSubmatch(header, -1)
 	if len(matches) != 1 || !ValidStatus(matches[0][1]) {
 		return "", errors.New("expected exactly one Status: open, active, blocked, done, merged, or closed line")
 	}
 	return matches[0][1], nil
+}
+
+func parseTopicHeader(header string) (string, error) {
+	var topic string
+	for line := range strings.SplitSeq(header, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		value, found := strings.CutPrefix(line, "Topic:")
+		if !found {
+			continue
+		}
+		name, spaced := strings.CutPrefix(value, " ")
+		if topic != "" || !spaced || !ValidTopic(name) {
+			return "", errors.New("expected at most one Topic: BRANCH line naming a local implementation branch")
+		}
+		topic = name
+	}
+	return topic, nil
+}
+
+func parseTaskMetadata(content string) (string, string, error) {
+	if hasMergeConflict(content) {
+		return "", "", errors.New("unresolved merge conflict markers; resolve the task record before editing it")
+	}
+	header, _ := taskHeader(content)
+	status, err := parseStatusHeader(header)
+	if err != nil {
+		return "", "", err
+	}
+	topic, err := parseTopicHeader(header)
+	if err != nil {
+		return "", "", err
+	}
+	return status, topic, nil
+}
+
+func Status(content string) (string, error) {
+	if hasMergeConflict(content) {
+		return "", errors.New("unresolved merge conflict markers; resolve the task record before editing it")
+	}
+	header, _ := taskHeader(content)
+	return parseStatusHeader(header)
 }
 
 func WithStatus(content, status string) (string, error) {
@@ -111,20 +148,7 @@ func Topic(content string) (string, error) {
 		return "", errors.New("unresolved merge conflict markers; resolve the task record first")
 	}
 	header, _ := taskHeader(content)
-	var topic string
-	for line := range strings.SplitSeq(header, "\n") {
-		line = strings.TrimSuffix(line, "\r")
-		value, found := strings.CutPrefix(line, "Topic:")
-		if !found {
-			continue
-		}
-		name, spaced := strings.CutPrefix(value, " ")
-		if topic != "" || !spaced || !ValidTopic(name) {
-			return "", errors.New("expected at most one Topic: BRANCH line naming a local implementation branch")
-		}
-		topic = name
-	}
-	return topic, nil
+	return parseTopicHeader(header)
 }
 
 // Task metadata is in the preamble, not in Markdown notes.
@@ -459,16 +483,13 @@ func (store *Store) Scan(includeArchived bool) ([]Task, error) {
 			failures = append(failures, fmt.Errorf("%s: %w", path, err))
 			continue
 		}
-		status, err := Status(string(data))
+		content := string(data)
+		status, _, err := parseTaskMetadata(content)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", path, err))
 			continue
 		}
-		if _, err := Topic(string(data)); err != nil {
-			failures = append(failures, fmt.Errorf("%s: %w", path, err))
-			continue
-		}
-		tasks = append(tasks, Task{Number: n, Title: match[3], Status: status, Path: path, Content: string(data), Archived: archived})
+		tasks = append(tasks, Task{Number: n, Title: match[3], Status: status, Path: path, Content: content, Archived: archived})
 	}
 	// Neither side of an ambiguous ticket number is authoritative, including
 	// when a caller elects to display partial results alongside scan errors.

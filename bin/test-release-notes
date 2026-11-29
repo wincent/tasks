@@ -399,7 +399,83 @@ No version headings here.
 EOF
 reject_cmd 'No version headings found' "$check_changelog" "$work/CHANGES.md"
 
-# 14. Validate the repository's real CHANGES.md.
+# 14. Direct render-release-notes --check-all tests (valid, empty at EOF, empty before non-version boundary,
+#     fenced duplicate ignored, duplicate, no versions, invalid usage).
+write_fixture <<'EOF'
+# Changes
+
+## v1.1.0 — 2026-11-28
+
+```markdown
+## v1.1.0 — fenced duplicate must be ignored
+## v1.0.0 — fenced duplicate must be ignored
+```
+
+## v1.0.0
+
+- Initial release.
+EOF
+"$render" --check-all "$work/CHANGES.md"
+
+write_fixture <<'EOF'
+# Changes
+
+## v1.1.0 — 2026-11-28
+
+- ok.
+
+## v1.0.0 — 2026-11-27
+EOF
+reject_cmd 'Changelog section for v1.0.0 is empty' "$render" --check-all "$work/CHANGES.md"
+
+write_fixture <<'EOF'
+# Changes
+
+## v1.0.0 — 2026-11-28
+
+# Appendix
+
+- not part of v1.0.0.
+EOF
+reject_cmd 'Changelog section for v1.0.0 is empty' "$render" --check-all "$work/CHANGES.md"
+
+write_fixture <<'EOF'
+# Changes
+
+## v1.0.0 — 2026-11-28
+
+## Unreleased
+
+- not part of v1.0.0.
+EOF
+reject_cmd 'Changelog section for v1.0.0 is empty' "$render" --check-all "$work/CHANGES.md"
+
+write_fixture <<'EOF'
+# Changes
+
+## v1.0.0 — 2026-11-28
+
+- first.
+
+## v1.0.0
+
+- second.
+EOF
+reject_cmd 'Duplicate changelog section found for v1.0.0' "$render" --check-all "$work/CHANGES.md"
+
+write_fixture <<'EOF'
+# Changes
+
+```markdown
+## v1.0.0 — inside fence only
+```
+EOF
+reject_cmd 'No version headings found' "$render" --check-all "$work/CHANGES.md"
+
+reject_cmd 'Usage:' "$render" --check-all "$work/CHANGES.md" extra-arg
+
+# 15. Validate the repository's real CHANGES.md.
+"$render" --check-all "$repo_root/CHANGES.md"
 "$check_changelog" "$repo_root/CHANGES.md"
 GITHUB_REPOSITORY=wincent/tasks "$render" v0.4.0 "$repo_root/CHANGES.md" > "$work/real-v0.4.0.md"
 grep -Fq 'tasks tail' "$work/real-v0.4.0.md"

@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const HistoryLines = 40
@@ -15,9 +16,14 @@ const HistoryLines = 40
 type Renderer struct{ Color bool }
 
 func Safe(value any) string {
-	text := fmt.Sprint(value)
-	if value == nil {
-		text = ""
+	var text string
+	switch v := value.(type) {
+	case nil:
+		return ""
+	case string:
+		text = v
+	default:
+		text = fmt.Sprint(v)
 	}
 	return strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\t' || (r >= 32 && (r < 127 || r > 159)) {
@@ -26,12 +32,14 @@ func Safe(value any) string {
 		return -1
 	}, text)
 }
-func (r Renderer) paint(value any, code string) string {
-	text := Safe(value)
+func (r Renderer) paintSafe(text, code string) string {
 	if r.Color {
 		return "\x1b[" + code + "m" + text + "\x1b[0m"
 	}
 	return text
+}
+func (r Renderer) paint(value any, code string) string {
+	return r.paintSafe(Safe(value), code)
 }
 func (r Renderer) heading(label, code string) string { return r.paint("["+label+"]", code) }
 
@@ -48,38 +56,48 @@ func (r Renderer) markdown(value any) string {
 	for i, line := range lines {
 		if strings.HasPrefix(strings.TrimLeftFunc(line, unicode.IsSpace), "```") || strings.HasPrefix(strings.TrimLeftFunc(line, unicode.IsSpace), "~~~") {
 			fenced = !fenced
-			lines[i] = r.paint(line, "2")
+			lines[i] = r.paintSafe(line, "2")
 		} else if fenced {
-			lines[i] = r.paint(line, "36")
+			lines[i] = r.paintSafe(line, "36")
 		} else if markdownHeading.MatchString(line) {
-			lines[i] = r.paint(line, "1;36")
+			lines[i] = r.paintSafe(line, "1;36")
 		} else {
 			lines[i] = markdownInline.ReplaceAllStringFunc(line, func(match string) string {
 				code := "1"
 				if strings.HasPrefix(match, "`") {
 					code = "36"
 				}
-				return r.paint(match, code)
+				return r.paintSafe(match, code)
 			})
 		}
 	}
 	return strings.Join(lines, "\n")
 }
-func (r Renderer) preview(value any) string {
-	text := Safe(value)
-	lines := strings.Split(text, "\n")
-	if len(lines) > 3 {
+func (r Renderer) preview(text string) string {
+	lines := strings.SplitN(text, "\n", 4)
+	truncated := len(lines) > 3
+	if truncated {
 		lines = lines[:3]
 	}
-	preview := []rune(strings.Join(lines, "\n"))
-	if len(preview) > 300 {
-		preview = preview[:300]
+	joined := strings.Join(lines, "\n")
+	preview := joined
+	previewRunes := 0
+	for i := range joined {
+		if previewRunes == 300 {
+			preview = joined[:i]
+			truncated = true
+			break
+		}
+		previewRunes++
 	}
-	omitted := len([]rune(text)) - len(preview)
+	if !truncated {
+		return preview
+	}
+	omitted := utf8.RuneCountInString(text) - previewRunes
 	if omitted > 0 {
-		return string(preview) + r.paint(fmt.Sprintf("\n[… %d characters omitted]", omitted), "2")
+		return preview + r.paintSafe(fmt.Sprintf("\n[… %d characters omitted]", omitted), "2")
 	}
-	return string(preview)
+	return preview
 }
 func value(object map[string]any, key, fallback string) string {
 	if v, ok := object[key]; ok {

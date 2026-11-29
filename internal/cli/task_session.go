@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -29,8 +30,12 @@ type taskSession struct {
 	Summary     string  `json:"summary,omitempty"`
 }
 
+func taskSessionName(n int) string {
+	return "claim-" + strconv.Itoa(n) + ".json"
+}
+
 func taskSessionPath(directory string, n int) string {
-	return filepath.Join(directory, fmt.Sprintf("claim-%d.json", n))
+	return filepath.Join(directory, taskSessionName(n))
 }
 
 func readTaskSession(directory string, n int) (*taskSession, error) {
@@ -253,14 +258,18 @@ func lockHeld(path string) (bool, error) {
 	return p.Held, p.Close()
 }
 
-func runLockPath(directory string, n int) string {
-	return filepath.Join(directory, fmt.Sprintf("run-%d.lock", n))
+func runLockName(n int) string {
+	return "run-" + strconv.Itoa(n) + ".lock"
 }
 
-func running(directory string, prefix store.Prefix, n int, saved *taskSession) (bool, error) {
+func runLockPath(directory string, n int) string {
+	return filepath.Join(directory, runLockName(n))
+}
+
+func activeLockPath(directory string, prefix store.Prefix, n int, saved *taskSession) string {
 	if saved != nil && saved.Branch == "" {
 		// Older launchers only held the task-wide lifetime lock.
-		return lockHeld(taskLockPath(directory, prefix, n))
+		return taskLockPath(directory, prefix, n)
 	}
-	return lockHeld(runLockPath(directory, n))
+	return runLockPath(directory, n)
 }

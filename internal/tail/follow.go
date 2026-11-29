@@ -133,17 +133,29 @@ func Follow(ctx context.Context, file *os.File, worktree, sessionID string, colo
 	}
 	reader.Reset(file)
 	offset := start
-	pending := []byte{}
+	var pending []byte
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		line, readErr := reader.ReadBytes('\n')
 		offset += int64(len(line))
-		pending = append(pending, line...)
-		if len(pending) > 0 && pending[len(pending)-1] == '\n' {
+		var record []byte
+		if len(pending) == 0 {
+			if len(line) > 0 && line[len(line)-1] == '\n' {
+				record = line
+			} else if len(line) > 0 {
+				pending = append(pending, line...)
+			}
+		} else {
+			pending = append(pending, line...)
+			if pending[len(pending)-1] == '\n' {
+				record = pending
+			}
+		}
+		if record != nil {
 			lineNumber++
-			entry, err := decode(pending)
+			entry, err := decode(record)
 			if err != nil {
 				if _, err := fmt.Fprintf(diagnostic, "tasks tail: skipping malformed session record at line %d\n", lineNumber); err != nil {
 					return err
@@ -153,7 +165,13 @@ func Follow(ctx context.Context, file *os.File, worktree, sessionID string, colo
 					return err
 				}
 			}
-			pending = pending[:0]
+			if len(pending) > 0 {
+				if cap(pending) > scanBufferSize {
+					pending = nil
+				} else {
+					pending = pending[:0]
+				}
+			}
 		}
 		if readErr == nil {
 			continue

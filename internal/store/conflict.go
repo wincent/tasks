@@ -5,9 +5,12 @@ import "strings"
 // Recognize complete Git conflict groups, including diff3 and custom marker
 // widths. Fenced Markdown examples are literal text, not unresolved metadata.
 func hasMergeConflict(content string) bool {
+	if !strings.Contains(content, "<<<<<<<") {
+		return false
+	}
 	var fence byte
 	fenceWidth, markerWidth, state := 0, 0, 0
-	for _, line := range strings.Split(content, "\n") {
+	for line := range strings.SplitSeq(content, "\n") {
 		line = strings.TrimSuffix(line, "\r")
 		if state == 0 {
 			trimmed := strings.TrimLeft(line, " ")

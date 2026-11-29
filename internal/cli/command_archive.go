@@ -114,8 +114,9 @@ func archiveByQuery(ctx context.Context, _ string, a arguments, streams IO, invo
 	}
 	// The query and plan use recorded status; only the preview shows the
 	// effective status, just as list does.
+	activity := readActivityState(invocation.directory)
 	for i, task := range selected {
-		info, _, err := describeActivity(invocation.directory, tasks.Prefix, task)
+		info, _, err := describeActivity(activity, tasks.Prefix, task, false)
 		if err != nil {
 			return err
 		}

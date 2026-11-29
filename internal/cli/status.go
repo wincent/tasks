@@ -3,7 +3,9 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/wincent/tasks/internal/store"
 )
@@ -17,11 +19,52 @@ type taskActivity struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
-func describeActivity(directory string, prefix store.Prefix, task store.Task) (taskActivity, *taskSession, error) {
-	result := taskActivity{Number: task.Number, Title: task.Title, Status: task.Status}
-	record, err := readTaskSession(directory, task.Number)
+// activityState caches the set of existing claim-*.json and *.lock entries in
+// the local state directory from a single ReadDir so per-task activity checks
+// skip absent files without issuing per-task ENOENT syscalls.
+type activityState struct {
+	directory string
+	present   map[string]struct{} // nil if ReadDir failed with a non-NotExist error
+}
+
+func readActivityState(directory string) *activityState {
+	entries, err := os.ReadDir(directory)
 	if err != nil {
-		return result, nil, err
+		if errors.Is(err, os.ErrNotExist) {
+			return &activityState{directory: directory, present: map[string]struct{}{}}
+		}
+		return &activityState{directory: directory}
+	}
+	present := make(map[string]struct{})
+	for _, entry := range entries {
+		name := entry.Name()
+		if (strings.HasPrefix(name, "claim-") && strings.HasSuffix(name, ".json")) || strings.HasSuffix(name, ".lock") {
+			present[name] = struct{}{}
+		}
+	}
+	return &activityState{directory: directory, present: present}
+}
+
+func (s *activityState) has(name string) bool {
+	if s == nil || s.present == nil {
+		return true
+	}
+	_, ok := s.present[name]
+	return ok
+}
+
+func describeActivity(state *activityState, prefix store.Prefix, task store.Task, includeArchivedSession bool) (taskActivity, *taskSession, error) {
+	result := taskActivity{Number: task.Number, Title: task.Title, Status: task.Status}
+	if task.Archived && !includeArchivedSession {
+		return result, nil, nil
+	}
+	var record *taskSession
+	if state.has(taskSessionName(task.Number)) {
+		var err error
+		record, err = readTaskSession(state.directory, task.Number)
+		if err != nil {
+			return result, nil, err
+		}
 	}
 	if record != nil {
 		result.Worktree, result.Session, result.Reason = record.Worktree, record.SessionFile, record.Reason
@@ -29,9 +72,14 @@ func describeActivity(directory string, prefix store.Prefix, task store.Task) (t
 	if task.Archived {
 		return result, record, nil
 	}
-	live, err := running(directory, prefix, task.Number, record)
-	if err != nil {
-		return result, nil, err
+	live := false
+	lockPath := activeLockPath(state.directory, prefix, task.Number, record)
+	if state.has(filepath.Base(lockPath)) {
+		var err error
+		live, err = lockHeld(lockPath)
+		if err != nil {
+			return result, nil, err
+		}
 	}
 	switch {
 	case live:
@@ -44,17 +92,18 @@ func describeActivity(directory string, prefix store.Prefix, task store.Task) (t
 
 func statusTask(directory string, tasks *store.Store, a arguments, streams IO) error {
 	scanned, err := tasks.Scan(false)
+	activity := readActivityState(directory)
 	result := struct {
 		Tasks   []taskActivity `json:"tasks"`
 		Merging bool           `json:"merging"`
 	}{Tasks: []taskActivity{}}
-	result.Merging, err = joinMergeStatus(directory, err)
+	result.Merging, err = joinMergeStatus(activity, err)
 	for _, task := range scanned {
-		activity, _, e := describeActivity(directory, tasks.Prefix, task)
+		info, _, e := describeActivity(activity, tasks.Prefix, task, false)
 		if e != nil {
 			err = errors.Join(err, e)
-		} else if activity.Status == "active" || activity.Status == "blocked" {
-			result.Tasks = append(result.Tasks, activity)
+		} else if info.Status == "active" || info.Status == "blocked" {
+			result.Tasks = append(result.Tasks, info)
 		}
 	}
 	if a.flags["--json"] {
@@ -82,7 +131,10 @@ func statusTask(directory string, tasks *store.Store, a arguments, streams IO) e
 	return err
 }
 
-func joinMergeStatus(directory string, err error) (bool, error) {
-	held, e := lockHeld(filepath.Join(directory, "merge.lock"))
+func joinMergeStatus(state *activityState, err error) (bool, error) {
+	if !state.has("merge.lock") {
+		return false, err
+	}
+	held, e := lockHeld(filepath.Join(state.directory, "merge.lock"))
 	return held, errors.Join(err, e)
 }

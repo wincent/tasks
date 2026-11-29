@@ -48,11 +48,12 @@ func listTasks(ctx context.Context, cwd string, a arguments, streams IO, invocat
 	}
 	candidates := make([]listedCandidate, 0, len(scanned))
 	candidateTasks := make([]store.Task, 0, len(scanned))
+	activity := readActivityState(directory)
 	for _, task := range scanned {
 		if pattern != "" && !strings.Contains(strings.ToLower(task.Title), pattern) {
 			continue
 		}
-		info, record, err := describeActivity(directory, tasks.Prefix, task)
+		info, record, err := describeActivity(activity, tasks.Prefix, task, verbose)
 		if err != nil {
 			return err
 		}

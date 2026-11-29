@@ -29,12 +29,13 @@ func inferActiveTask(directory string, tasks *store.Store) (int, error) {
 		return 0, fmt.Errorf("cannot infer active task; use `tasks tail NUMBER`: %w", err)
 	}
 	var active []store.Task
+	activity := readActivityState(directory)
 	for _, task := range scanned {
-		activity, _, err := describeActivity(directory, tasks.Prefix, task)
+		info, _, err := describeActivity(activity, tasks.Prefix, task, false)
 		if err != nil {
 			return 0, fmt.Errorf("cannot infer active task; use `tasks tail NUMBER`: %w", err)
 		}
-		if activity.Status == "active" {
+		if info.Status == "active" {
 			active = append(active, task)
 		}
 	}

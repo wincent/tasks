@@ -366,3 +366,49 @@ func TestListingOpenEmptyStateUsesEffectiveActivityStatus(t *testing.T) {
 		}
 	})
 }
+
+func TestListingArchivedSkipsSessionReadWithoutVerbose(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	run(t, root, "create", "Archived task", "--body", "requirements")
+	run(t, root, "close", "1", "--body", "done")
+	run(t, root, "archive", "1")
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := stateDirectory(paths)
+
+	// Without --verbose, archived tasks must not open claim-N.json.
+	writeSafetyFile(t, taskSessionPath(directory, 1), "{not json")
+	out := run(t, root, "list", "all", "--include-archived")
+	if !strings.Contains(out, "EXAMPLE-1\tclosed\tArchived task (archived)") {
+		t.Fatalf("list all --include-archived = %q", out)
+	}
+	// With --verbose, archived tasks still read claim-N.json and surface errors.
+	_, _, err = invoke(root, "", "list", "all", "--include-archived", "--verbose")
+	if err == nil {
+		t.Fatal("expected --verbose to read and reject corrupt archived claim-1.json")
+	}
+
+	// Valid archived claim-1.json is shown only when --verbose is set.
+	worktree := filepath.Join(root, ".agent-worktrees", "example-1-arch")
+	sessionFile := filepath.Join(root, "archived.jsonl")
+	if err := writeTaskSession(directory, 1, taskSession{
+		Worktree:    worktree,
+		Branch:      "refs/heads/task/example-1-arch",
+		SessionFile: sessionFile,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out = run(t, root, "list", "all", "--include-archived", "--verbose")
+	if !strings.Contains(out, "Pi session: "+sessionFile) {
+		t.Fatalf("list --verbose = %q", out)
+	}
+
+	// readActivityState treats a missing state directory as an empty presence set.
+	missing := readActivityState(filepath.Join(t.TempDir(), "does-not-exist"))
+	if missing.has(taskSessionName(1)) || missing.has(runLockName(1)) || missing.has("merge.lock") {
+		t.Fatalf("missing state directory unexpectedly reported files present: %+v", missing.present)
+	}
+}
