@@ -1,6 +1,6 @@
 # TASKS-120: Reset system safe.directory in ownership safety tests
 
-Status: open
+Status: active
 
 ## Description
 
