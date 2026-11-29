@@ -1,6 +1,6 @@
 # TASKS-106: Consolidate duplicated config cache, policy, and merge-driver tests in internal git
 
-Status: open
+Status: active
 
 ## Description
 
