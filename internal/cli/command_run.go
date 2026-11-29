@@ -27,10 +27,9 @@ func init() {
 			"                 [--prompt TEXT] [--worktree PATH]",
 		summary: "Run Pi non-interactively and merge into the recorded topic.",
 		details: "Uses a separate checkout and resumes the saved Pi session when available.\n" +
-			"If interrupted, run the same task again to continue. Pi must be on PATH.\n" +
-			"Fresh checkouts start from the recorded topic (default_target_branch, or main\n" +
-			"by default). A successful run merges clean, committed work there without\n" +
-			"pushing.\n\n" +
+			"If interrupted, run the same task again to continue. Fresh checkouts\n" +
+			"start from the recorded topic (default_target_branch, or main by default).\n" +
+			"A successful run merges clean, committed work there without pushing.\n\n" +
 			"When given multiple task numbers, runs them in order one at a time with a\n" +
 			"separate Pi session for each, stopping at the first task that needs attention.\n\n" +
 			"Options:\n" + modelHelp +
@@ -38,8 +37,7 @@ func init() {
 			"                   Single task only; use `--topic BRANCH` for serial work.\n" +
 			promptHelp +
 			worktreeHelp +
-			"\n                   Single task only." +
-			terminalStatusHelp,
+			"\n                   Single task only.",
 		run: func(ctx context.Context, cwd string, repo *git.Repository, a arguments, streams IO) error {
 			return launchTask(ctx, cwd, repo, a, streams)
 		},
