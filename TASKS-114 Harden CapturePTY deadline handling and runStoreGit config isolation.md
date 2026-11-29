@@ -1,6 +1,6 @@
 # TASKS-114: Harden CapturePTY deadline handling and runStoreGit config isolation
 
-Status: active
+Status: merged
 
 ## Description
 
