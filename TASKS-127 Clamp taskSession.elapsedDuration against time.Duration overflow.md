@@ -1,6 +1,6 @@
 # TASKS-127: Clamp taskSession.elapsedDuration against time.Duration overflow
 
-Status: open
+Status: active
 
 ## Description
 
