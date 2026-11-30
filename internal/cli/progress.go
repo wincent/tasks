@@ -16,6 +16,23 @@ func needsAttention(summary string) bool {
 	return len(summary) >= len(attentionLabel) && strings.EqualFold(summary[:len(attentionLabel)], attentionLabel)
 }
 
+var (
+	piEventToolStart  = []byte(`"tool_execution_start"`)
+	piEventToolEnd    = []byte(`"tool_execution_end"`)
+	piEventMessageEnd = []byte(`"message_end"`)
+)
+
+const (
+	piProgressMaxLine   = 1024 * 1024
+	piProgressRetainCap = 64 * 1024
+)
+
+func mayMatchPiProgressEvent(line []byte) bool {
+	return bytes.Contains(line, piEventToolStart) ||
+		bytes.Contains(line, piEventToolEnd) ||
+		bytes.Contains(line, piEventMessageEnd)
+}
+
 // Pi's JSON mode streams native events instead of waiting until the final
 // response. Display compact progress and keep the exact transcript on disk.
 type piProgress struct {
@@ -24,17 +41,25 @@ type piProgress struct {
 	pending          []byte
 	skip             bool
 	summary, failure string
+	unmarshals       int
 }
 
 func (p *piProgress) Write(data []byte) (int, error) {
 	length := len(data)
 	for len(data) > 0 {
 		line, rest, end := bytes.Cut(data, []byte{'\n'})
-		if len(p.pending)+len(line) > 1024*1024 {
+		if len(p.pending)+len(line) > piProgressMaxLine {
 			p.skip = true
 			p.pending = nil
 		}
 		if !p.skip {
+			if end && len(p.pending) == 0 {
+				if err := p.event(line); err != nil {
+					return 0, err
+				}
+				data = rest
+				continue
+			}
 			p.pending = append(p.pending, line...)
 		}
 		if end {
@@ -43,7 +68,11 @@ func (p *piProgress) Write(data []byte) (int, error) {
 					return 0, err
 				}
 			}
-			p.pending = p.pending[:0]
+			if cap(p.pending) > piProgressRetainCap {
+				p.pending = nil
+			} else {
+				p.pending = p.pending[:0]
+			}
 			p.skip = false
 		}
 		data = rest
@@ -60,6 +89,10 @@ func shortResult(s string) string {
 }
 
 func (p *piProgress) event(line []byte) error {
+	if !mayMatchPiProgressEvent(line) {
+		return nil
+	}
+	p.unmarshals++
 	var e struct {
 		Type     string `json:"type"`
 		ToolName string `json:"toolName"`
