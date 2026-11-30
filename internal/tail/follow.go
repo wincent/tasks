@@ -69,7 +69,22 @@ func ValidateHeader(line []byte, worktree, sessionID string) error {
 	return nil
 }
 
-const scanBufferSize = 64 * 1024
+const (
+	scanBufferSize        = 64 * 1024
+	followMinPollInterval = 100 * time.Millisecond
+	followMaxPollInterval = time.Second
+)
+
+func nextFollowWait(current time.Duration, hadData bool) time.Duration {
+	if hadData || current < followMinPollInterval {
+		return followMinPollInterval
+	}
+	next := current * 2
+	if next > followMaxPollInterval {
+		return followMaxPollInterval
+	}
+	return next
+}
 
 // scanHistoryWindow finds the starting byte offset of the last HistoryLines
 // complete lines in [start, size) and the count of skipped complete lines,
@@ -134,12 +149,51 @@ func Follow(ctx context.Context, file *os.File, worktree, sessionID string, colo
 	reader.Reset(file)
 	offset := start
 	var pending []byte
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	wait := followMinPollInterval
+	atEOF := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if atEOF {
+			current, err := os.Lstat(file.Name())
+			if err != nil {
+				return err
+			}
+			if !os.SameFile(identity, current) {
+				return errors.New("saved Pi session was replaced; restart `tasks tail` to inspect it")
+			}
+			if current.Size() < offset {
+				return errors.New("saved Pi session was truncated; restart `tasks tail` to inspect it")
+			}
+			if current.Size() == offset {
+				if timer == nil {
+					timer = time.NewTimer(wait)
+				} else {
+					timer.Reset(wait)
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-timer.C:
+				}
+				wait = nextFollowWait(wait, false)
+				continue
+			}
+			atEOF = false
+			wait = followMinPollInterval
+		}
 		line, readErr := reader.ReadBytes('\n')
 		offset += int64(len(line))
+		if len(line) > 0 {
+			wait = followMinPollInterval
+		}
 		var record []byte
 		if len(pending) == 0 {
 			if len(line) > 0 && line[len(line)-1] == '\n' {
@@ -179,22 +233,6 @@ func Follow(ctx context.Context, file *os.File, worktree, sessionID string, colo
 		if readErr != io.EOF {
 			return readErr
 		}
-		current, err := os.Stat(file.Name())
-		if err != nil {
-			return err
-		}
-		if !os.SameFile(identity, current) {
-			return errors.New("saved Pi session was replaced; restart `tasks tail` to inspect it")
-		}
-		if current.Size() < offset {
-			return errors.New("saved Pi session was truncated; restart `tasks tail` to inspect it")
-		}
-		timer := time.NewTimer(100 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
+		atEOF = true
 	}
 }

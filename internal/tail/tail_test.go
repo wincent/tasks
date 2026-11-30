@@ -69,7 +69,7 @@ func (w failingWriter) Write([]byte) (int, error) { return 0, w.err }
 
 func TestFollowDetectsReplacementTruncationAndCancellation(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"replacement", "truncation", "cancel"} {
+	for _, mode := range []string{"replacement", "symlink", "truncation", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			file, root := session(t, record("assistant", "first"))
@@ -82,6 +82,14 @@ func TestFollowDetectsReplacementTruncationAndCancellation(t *testing.T) {
 						t.Fatal(err)
 					}
 					if err := os.WriteFile(file.Name(), []byte("new"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				case "symlink":
+					moved := file.Name() + ".old"
+					if err := os.Rename(file.Name(), moved); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(moved, file.Name()); err != nil {
 						t.Fatal(err)
 					}
 				case "truncation":
@@ -97,7 +105,7 @@ func TestFollowDetectsReplacementTruncationAndCancellation(t *testing.T) {
 			if err == nil {
 				t.Fatal("follow did not stop")
 			}
-			want := map[string]string{"replacement": "replaced", "truncation": "truncated", "cancel": "context canceled"}[mode]
+			want := map[string]string{"replacement": "replaced", "symlink": "replaced", "truncation": "truncated", "cancel": "context canceled"}[mode]
 			if !strings.Contains(err.Error(), want) {
 				t.Fatal(err)
 			}
@@ -623,6 +631,29 @@ func TestFollowHandlesLinesLargerThanScanBuffer(t *testing.T) {
 			t.Fatalf("got len=%d diagnostic=%q", len(got), diagnostic.String())
 		}
 	})
+}
+
+func TestNextFollowWait(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		current time.Duration
+		hadData bool
+		want    time.Duration
+	}{
+		{0, false, 100 * time.Millisecond},
+		{100 * time.Millisecond, false, 200 * time.Millisecond},
+		{200 * time.Millisecond, false, 400 * time.Millisecond},
+		{400 * time.Millisecond, false, 800 * time.Millisecond},
+		{800 * time.Millisecond, false, time.Second},
+		{time.Second, false, time.Second},
+		{time.Second, true, 100 * time.Millisecond},
+		{400 * time.Millisecond, true, 100 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		if got := nextFollowWait(tc.current, tc.hadData); got != tc.want {
+			t.Errorf("nextFollowWait(%v, %v) = %v, want %v", tc.current, tc.hadData, got, tc.want)
+		}
+	}
 }
 
 func BenchmarkFollowInitialScan(b *testing.B) {
