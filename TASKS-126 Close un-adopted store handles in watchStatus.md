@@ -1,6 +1,6 @@
 # TASKS-126: Close un-adopted store handles in watchStatus
 
-Status: open
+Status: active
 
 ## Description
 
