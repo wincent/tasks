@@ -1,5 +1,6 @@
-// Package terminal contains the small POSIX terminal adapter shared by command
-// rendering and interactive editing. It does not install signal handlers.
+// Package terminal provides POSIX terminal detection, sizing, and cancellable
+// input, alongside terminal control-sequence stripping (Plain) and OSC 7501
+// program status emission (ProgramStatus). It does not install signal handlers.
 package terminal
 
 /*
