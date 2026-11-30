@@ -221,3 +221,13 @@ func TestConfigCommand(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveLaunchOptionsTerminalStatusError(t *testing.T) {
+	t.Parallel()
+
+	_, err := resolveLaunchOptions(arguments{}, IO{Env: []string{"TASKS_TERMINAL_STATUS=flase"}})
+	want := `TASKS_TERMINAL_STATUS: invalid boolean value "flase" (expected true, 1, on, false, 0, or off)`
+	if err == nil || err.Error() != want {
+		t.Fatalf("resolveLaunchOptions error = %v, want %q", err, want)
+	}
+}

@@ -21,10 +21,10 @@ type Config struct {
 	TerminalStatus *bool
 }
 
-// Path returns the resolved user configuration path. When xdgConfigHome is an
-// absolute path, it returns $XDG_CONFIG_HOME/tasks/config.yml; otherwise it
-// falls back to $HOME/.config/tasks/config.yml when home is nonempty.
-func Path(xdgConfigHome, home string) (string, bool) {
+// configPath returns the resolved user configuration path. When xdgConfigHome
+// is an absolute path, it returns $XDG_CONFIG_HOME/tasks/config.yml; otherwise
+// it falls back to $HOME/.config/tasks/config.yml when home is nonempty.
+func configPath(xdgConfigHome, home string) (string, bool) {
 	if xdgConfigHome != "" && filepath.IsAbs(xdgConfigHome) {
 		return filepath.Join(xdgConfigHome, "tasks", "config.yml"), true
 	}
@@ -37,7 +37,7 @@ func Path(xdgConfigHome, home string) (string, bool) {
 // Load reads and parses user configuration from the resolved config path.
 // A missing config file or unset config directory returns an empty Config.
 func Load(xdgConfigHome, home string) (Config, error) {
-	path, ok := Path(xdgConfigHome, home)
+	path, ok := configPath(xdgConfigHome, home)
 	if !ok {
 		return Config{}, nil
 	}
@@ -163,15 +163,11 @@ func parseBoolSetting(s string) (bool, error) {
 }
 
 // ResolveTerminalStatus returns whether terminal program status emission is
-// enabled, applying precedence: nonempty envOverride (TASKS_TERMINAL_STATUS) >
-// config terminal.status > default (true).
-func (c Config) ResolveTerminalStatus(envOverride string) (bool, error) {
-	if envOverride != "" {
-		enabled, err := parseBoolSetting(envOverride)
-		if err != nil {
-			return false, fmt.Errorf("TASKS_TERMINAL_STATUS: %w", err)
-		}
-		return enabled, nil
+// enabled, applying precedence: nonempty override > config terminal.status >
+// default (true).
+func (c Config) ResolveTerminalStatus(override string) (bool, error) {
+	if override != "" {
+		return parseBoolSetting(override)
 	}
 	if c.TerminalStatus != nil {
 		return *c.TerminalStatus, nil

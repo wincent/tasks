@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -613,7 +614,7 @@ func TestResolveTerminalStatus(t *testing.T) {
 		}
 	})
 
-	t.Run("invalid nonempty env values return error", func(t *testing.T) {
+	t.Run("invalid nonempty override values return error", func(t *testing.T) {
 		t.Parallel()
 		for _, bad := range []string{" ", "yes", "no", "2", "flase", " true ", "false\n"} {
 			t.Run(bad, func(t *testing.T) {
@@ -622,9 +623,9 @@ func TestResolveTerminalStatus(t *testing.T) {
 				if err == nil {
 					t.Fatalf("ResolveTerminalStatus(%q): expected error, got nil", bad)
 				}
-				msg := err.Error()
-				if !strings.Contains(msg, "TASKS_TERMINAL_STATUS") || !strings.Contains(msg, "invalid boolean value") {
-					t.Fatalf("ResolveTerminalStatus(%q): unexpected error %q", bad, msg)
+				want := fmt.Sprintf("invalid boolean value %q (expected true, 1, on, false, 0, or off)", bad)
+				if err.Error() != want {
+					t.Fatalf("ResolveTerminalStatus(%q): error = %q, want %q", bad, err.Error(), want)
 				}
 			})
 		}

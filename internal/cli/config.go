@@ -1,6 +1,11 @@
 package cli
 
-import "github.com/wincent/tasks/internal/config"
+import (
+	"fmt"
+	"path/filepath"
+
+	"github.com/wincent/tasks/internal/config"
+)
 
 type launchOptions struct {
 	model          string
@@ -9,8 +14,14 @@ type launchOptions struct {
 }
 
 func loadUserConfig(streams IO) (config.Config, error) {
-	home, _ := streams.userHomeDir()
-	return config.Load(streams.getenv("XDG_CONFIG_HOME"), home)
+	xdg := streams.getenv("XDG_CONFIG_HOME")
+	var home string
+	if xdg == "" || !filepath.IsAbs(xdg) {
+		if dir, err := streams.userHomeDir(); err == nil {
+			home = dir
+		}
+	}
+	return config.Load(xdg, home)
 }
 
 func resolveLaunchOptions(a arguments, streams IO) (launchOptions, error) {
@@ -20,7 +31,7 @@ func resolveLaunchOptions(a arguments, streams IO) (launchOptions, error) {
 	}
 	terminalStatus, err := cfg.ResolveTerminalStatus(streams.getenv("TASKS_TERMINAL_STATUS"))
 	if err != nil {
-		return launchOptions{}, err
+		return launchOptions{}, fmt.Errorf("TASKS_TERMINAL_STATUS: %w", err)
 	}
 	opts := launchOptions{terminalStatus: terminalStatus}
 	if len(a.values["--model"]) > 0 {
