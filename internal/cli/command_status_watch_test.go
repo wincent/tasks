@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1563,4 +1564,136 @@ func TestWatchStatusClosesInspectedStores(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestWatchedTaskElapsedAtClamping(t *testing.T) {
+	t.Parallel()
+	int64Ptr := func(v int64) *int64 { return &v }
+	t0 := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+	maxMSDur := time.Duration(maxElapsedMS) * time.Millisecond
+	maxDur := time.Duration(math.MaxInt64)
+
+	cases := []struct {
+		name    string
+		task    watchedTask
+		now     time.Time
+		want    time.Duration
+		wantFmt string
+	}{
+		{
+			name: "max-minus-1ms-plus-1ms-exact",
+			task: watchedTask{
+				elapsed:   (&taskSession{ElapsedMS: int64Ptr(maxElapsedMS - 1)}).elapsedDuration(),
+				startedAt: t0,
+				ticking:   true,
+			},
+			now:     t0.Add(time.Millisecond),
+			want:    maxMSDur,
+			wantFmt: "2562047h47m16s",
+		},
+		{
+			name: "exact-max-ms-plus-sub-overflow-delta",
+			task: watchedTask{
+				elapsed:   (&taskSession{ElapsedMS: int64Ptr(maxElapsedMS)}).elapsedDuration(),
+				startedAt: t0,
+				ticking:   true,
+			},
+			now:     t0.Add(500 * time.Microsecond),
+			want:    maxMSDur + 500*time.Microsecond,
+			wantFmt: "2562047h47m16s",
+		},
+		{
+			name: "exact-max-ms-plus-1ms-saturates",
+			task: watchedTask{
+				elapsed:   (&taskSession{ElapsedMS: int64Ptr(maxElapsedMS)}).elapsedDuration(),
+				startedAt: t0,
+				ticking:   true,
+			},
+			now:     t0.Add(time.Millisecond),
+			want:    maxDur,
+			wantFmt: "2562047h47m16s",
+		},
+		{
+			name: "max-plus-1-ms-plus-5s-saturates",
+			task: watchedTask{
+				elapsed:   (&taskSession{ElapsedMS: int64Ptr(maxElapsedMS + 1)}).elapsedDuration(),
+				startedAt: t0,
+				ticking:   true,
+			},
+			now:     t0.Add(5 * time.Second),
+			want:    maxDur,
+			wantFmt: "2562047h47m16s",
+		},
+		{
+			name: "max-int64-ms-plus-5s-saturates",
+			task: watchedTask{
+				elapsed:   (&taskSession{ElapsedMS: int64Ptr(math.MaxInt64)}).elapsedDuration(),
+				startedAt: t0,
+				ticking:   true,
+			},
+			now:     t0.Add(5 * time.Second),
+			want:    maxDur,
+			wantFmt: "2562047h47m16s",
+		},
+		{
+			name: "max-duration-plus-1ns-saturates",
+			task: watchedTask{
+				elapsed:   maxDur,
+				startedAt: t0,
+				ticking:   true,
+			},
+			now:     t0.Add(time.Nanosecond),
+			want:    maxDur,
+			wantFmt: "2562047h47m16s",
+		},
+		{
+			name: "exact-max-ms-plus-400y-saturates",
+			task: watchedTask{
+				elapsed:   maxMSDur,
+				startedAt: t0,
+				ticking:   true,
+			},
+			now:     t0.AddDate(400, 0, 0),
+			want:    maxDur,
+			wantFmt: "2562047h47m16s",
+		},
+		{
+			name: "exact-max-ms-backwards-clock-preserves",
+			task: watchedTask{
+				elapsed:   maxMSDur,
+				startedAt: t0,
+				ticking:   true,
+			},
+			now:     t0.Add(-5 * time.Second),
+			want:    maxMSDur,
+			wantFmt: "2562047h47m16s",
+		},
+		{
+			name: "frozen-max-int64-ms",
+			task: watchedTask{
+				elapsed:   (&taskSession{ElapsedMS: int64Ptr(math.MaxInt64)}).elapsedDuration(),
+				startedAt: t0,
+				ticking:   false,
+			},
+			now:     t0.Add(5 * time.Second),
+			want:    maxMSDur,
+			wantFmt: "2562047h47m16s",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := tc.task.elapsedAt(tc.now)
+			if got != tc.want {
+				t.Fatalf("elapsedAt() = %v, want %v", got, tc.want)
+			}
+			if gotFmt := formatElapsedDuration(got); gotFmt != tc.wantFmt {
+				t.Fatalf("formatElapsedDuration(%v) = %q, want %q", got, gotFmt, tc.wantFmt)
+			}
+			if step := nextElapsedStep(got); step <= 0 || step > time.Second {
+				t.Fatalf("nextElapsedStep(%v) = %v, want (0, 1s]", got, step)
+			}
+		})
+	}
 }

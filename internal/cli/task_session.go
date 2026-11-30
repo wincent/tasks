@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -41,11 +42,27 @@ func parseStartedAt(raw string) (time.Time, bool) {
 	return t, true
 }
 
+const maxElapsedMS = math.MaxInt64 / int64(time.Millisecond)
+
+func addDurationClamped(base, delta time.Duration) time.Duration {
+	if delta <= 0 {
+		return base
+	}
+	if base > time.Duration(math.MaxInt64)-delta {
+		return time.Duration(math.MaxInt64)
+	}
+	return base + delta
+}
+
 func (r *taskSession) elapsedDuration() time.Duration {
 	if r == nil || r.ElapsedMS == nil || *r.ElapsedMS <= 0 {
 		return 0
 	}
-	return time.Duration(*r.ElapsedMS) * time.Millisecond
+	ms := *r.ElapsedMS
+	if ms > maxElapsedMS {
+		ms = maxElapsedMS
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
 func (r *taskSession) setElapsedDuration(d time.Duration) {
@@ -70,7 +87,7 @@ func (r *taskSession) finishRun(at time.Time) {
 	if delta < 0 {
 		delta = 0
 	}
-	r.setElapsedDuration(r.elapsedDuration() + delta)
+	r.setElapsedDuration(addDurationClamped(r.elapsedDuration(), delta))
 }
 
 func taskSessionName(n int) string {
@@ -257,7 +274,7 @@ func prepareSession(directory, scope, root, branch string, n int, saved *taskSes
 							segment = delta
 						}
 					}
-					record.setElapsedDuration(record.elapsedDuration() + segment)
+					record.setElapsedDuration(addDurationClamped(record.elapsedDuration(), segment))
 					return record, closeErr
 				}
 				record.setElapsedDuration(record.elapsedDuration())

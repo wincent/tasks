@@ -178,7 +178,7 @@ func (t watchedTask) elapsedAt(now time.Time) time.Duration {
 	d := t.elapsed
 	if t.ticking {
 		if delta := now.Sub(t.startedAt); delta > 0 {
-			d += delta
+			d = addDurationClamped(d, delta)
 		}
 	}
 	if d < 0 {
@@ -365,7 +365,7 @@ func (c *watchStateCache) collect(tasks *store.Store, inspectErr error, now time
 				elapsed := record.elapsedDuration()
 				if hasAct && !act.At.IsZero() {
 					if delta := act.At.Sub(startedAt); delta > 0 {
-						elapsed += delta
+						elapsed = addDurationClamped(elapsed, delta)
 					}
 				}
 				watched.elapsed = elapsed

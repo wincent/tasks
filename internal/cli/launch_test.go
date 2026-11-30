@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -578,5 +579,113 @@ func TestLaunchResumesCrashedClaimCappingAtLatestActivity(t *testing.T) {
 	afterMissing, err := readTaskSession(directory, 1)
 	if err != nil || afterMissing == nil || afterMissing.ElapsedMS == nil || *afterMissing.ElapsedMS != 80000 || afterMissing.StartedAt != "" {
 		t.Fatalf("afterMissing = %+v (err %v), want elapsed=80000 started_at=\"\"", afterMissing, err)
+	}
+}
+
+func TestTaskSessionElapsedDurationClamping(t *testing.T) {
+	t.Parallel()
+	int64Ptr := func(v int64) *int64 { return &v }
+	maxDur := time.Duration(maxElapsedMS) * time.Millisecond
+
+	var nilSession *taskSession
+	if got := nilSession.elapsedDuration(); got != 0 {
+		t.Fatalf("nil.elapsedDuration() = %v, want 0", got)
+	}
+
+	cases := []struct {
+		name      string
+		elapsedMS *int64
+		want      time.Duration
+	}{
+		{name: "nil", elapsedMS: nil, want: 0},
+		{name: "min-int64", elapsedMS: int64Ptr(math.MinInt64), want: 0},
+		{name: "negative", elapsedMS: int64Ptr(-1), want: 0},
+		{name: "zero", elapsedMS: int64Ptr(0), want: 0},
+		{name: "positive", elapsedMS: int64Ptr(1234), want: 1234 * time.Millisecond},
+		{name: "max-minus-one", elapsedMS: int64Ptr(maxElapsedMS - 1), want: time.Duration(maxElapsedMS-1) * time.Millisecond},
+		{name: "exact-max-boundary", elapsedMS: int64Ptr(maxElapsedMS), want: maxDur},
+		{name: "max-plus-one", elapsedMS: int64Ptr(maxElapsedMS + 1), want: maxDur},
+		{name: "max-int64", elapsedMS: int64Ptr(math.MaxInt64), want: maxDur},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rec := &taskSession{ElapsedMS: tc.elapsedMS}
+			if got := rec.elapsedDuration(); got != tc.want {
+				t.Fatalf("elapsedDuration(%v) = %v, want %v", tc.elapsedMS, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTaskSessionFinishRunClamping(t *testing.T) {
+	t.Parallel()
+	int64Ptr := func(v int64) *int64 { return &v }
+	t0 := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name      string
+		elapsedMS *int64
+		finishAt  time.Time
+		wantMS    int64
+	}{
+		{
+			name:      "max-minus-one-plus-1ms-reaches-max",
+			elapsedMS: int64Ptr(maxElapsedMS - 1),
+			finishAt:  t0.Add(time.Millisecond),
+			wantMS:    maxElapsedMS,
+		},
+		{
+			name:      "max-minus-one-plus-10s-clamps",
+			elapsedMS: int64Ptr(maxElapsedMS - 1),
+			finishAt:  t0.Add(10 * time.Second),
+			wantMS:    maxElapsedMS,
+		},
+		{
+			name:      "exact-max-plus-5s-clamps",
+			elapsedMS: int64Ptr(maxElapsedMS),
+			finishAt:  t0.Add(5 * time.Second),
+			wantMS:    maxElapsedMS,
+		},
+		{
+			name:      "max-plus-one-plus-5s-clamps",
+			elapsedMS: int64Ptr(maxElapsedMS + 1),
+			finishAt:  t0.Add(5 * time.Second),
+			wantMS:    maxElapsedMS,
+		},
+		{
+			name:      "max-int64-plus-5s-clamps",
+			elapsedMS: int64Ptr(math.MaxInt64),
+			finishAt:  t0.Add(5 * time.Second),
+			wantMS:    maxElapsedMS,
+		},
+		{
+			name:      "max-int64-with-backwards-clock-preserves-clamped-max",
+			elapsedMS: int64Ptr(math.MaxInt64),
+			finishAt:  t0.Add(-5 * time.Second),
+			wantMS:    maxElapsedMS,
+		},
+		{
+			name:      "zero-plus-saturated-delta-clamps",
+			elapsedMS: int64Ptr(0),
+			finishAt:  t0.AddDate(400, 0, 0),
+			wantMS:    maxElapsedMS,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rec := &taskSession{ElapsedMS: tc.elapsedMS}
+			rec.startRun(t0)
+			rec.finishRun(tc.finishAt)
+			if rec.StartedAt != "" {
+				t.Fatalf("StartedAt = %q, want empty", rec.StartedAt)
+			}
+			if rec.ElapsedMS == nil || *rec.ElapsedMS != tc.wantMS {
+				t.Fatalf("ElapsedMS = %v, want %d", rec.ElapsedMS, tc.wantMS)
+			}
+		})
 	}
 }
