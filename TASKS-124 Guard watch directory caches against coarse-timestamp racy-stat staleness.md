@@ -1,6 +1,6 @@
 # TASKS-124: Guard watch directory caches against coarse-timestamp racy-stat staleness
 
-Status: open
+Status: active
 
 ## Description
 
