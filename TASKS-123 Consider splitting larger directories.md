@@ -1,6 +1,6 @@
 # TASKS-123: Consider splitting larger directories
 
-Status: active
+Status: merged
 
 ## Description
 
