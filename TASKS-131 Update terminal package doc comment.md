@@ -1,6 +1,6 @@
 # TASKS-131: Update terminal package doc comment
 
-Status: open
+Status: active
 
 ## Description
 
