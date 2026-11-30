@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -585,5 +586,79 @@ func TestScanCacheVerifiesOpenedDirectoryInfo(t *testing.T) {
 	}
 	if symlinkCache.dirReads != 2 || symlinkCache.dirInfo != nil {
 		t.Fatalf("steady symlink must not cache: dirReads=%d dirInfo=%v, want 2/nil", symlinkCache.dirReads, symlinkCache.dirInfo)
+	}
+}
+
+func TestStoreCacheAdoptStoreHandleOwnership(t *testing.T) {
+	t.Parallel()
+	repo := emptyRepository(t)
+	seedLocalTasks(t, repo)
+
+	withSession(t, repo, func(session *Session) {
+		opened, err := session.Ensure()
+		if err != nil {
+			t.Fatal(err)
+		}
+		opened.Close()
+	})
+
+	// Un-adopted store (captureCheckoutIdentity fails): returned directly with
+	// borrowed=false and prospective=false, not tracked by storeCache; caller's
+	// Close releases the underlying repository handle.
+	opened, err := openDetailed(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unadoptedOpened := opened
+	unadoptedOpened.commonDir = filepath.Join(t.TempDir(), "missing-commondir")
+	var cache storeCache
+	unadopted := cache.adoptStore(unadoptedOpened)
+	if cache.opened != nil || len(cache.retired) != 0 {
+		t.Fatalf("un-adopted store mutated cache: opened=%v retired=%d", cache.opened, len(cache.retired))
+	}
+	if unadopted.borrowed || unadopted.prospective {
+		t.Fatalf("un-adopted flags: borrowed=%v prospective=%v, want false/false", unadopted.borrowed, unadopted.prospective)
+	}
+	if _, err := unadopted.Repository.Head(); err != nil {
+		t.Fatalf("un-adopted Head before Close: %v", err)
+	}
+	unadopted.Close()
+	if _, err := unadopted.Repository.Head(); !errors.Is(err, git.ErrClosed) {
+		t.Fatalf("un-adopted Head after Close = %v, want git.ErrClosed", err)
+	}
+	cache.closeStores()
+
+	// Adopted store: returned as borrowed view; Store.Close is a no-op until
+	// storeCache.closeStores runs.
+	opened2, err := openDetailed(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	borrowed := cache.adoptStore(opened2)
+	if cache.opened == nil || !borrowed.borrowed || borrowed.prospective {
+		t.Fatalf("adopted store state: opened=%v borrowed=%v prospective=%v", cache.opened != nil, borrowed.borrowed, borrowed.prospective)
+	}
+	borrowed.Close()
+	if _, err := borrowed.Repository.Head(); err != nil {
+		t.Fatalf("borrowed Head after Store.Close = %v, want nil", err)
+	}
+	cache.closeStores()
+	if _, err := borrowed.Repository.Head(); !errors.Is(err, git.ErrClosed) {
+		t.Fatalf("borrowed Head after closeStores = %v, want git.ErrClosed", err)
+	}
+
+	// Prospective store: Store.Close is a no-op and leaves repo open.
+	prospRepo := emptyRepository(t)
+	seedLocalTasks(t, prospRepo)
+	prosp, err := Inspect(prospRepo, "EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !prosp.Prospective() {
+		t.Fatal("expected prospective store")
+	}
+	prosp.Close()
+	if _, err := prospRepo.Head(); err != nil {
+		t.Fatalf("prospective repo Head after Store.Close = %v, want nil", err)
 	}
 }

@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/store"
 	"github.com/wincent/tasks/internal/tail"
@@ -1340,4 +1342,225 @@ func TestWatchStatusCumulativeExecutionTimeAndCrashCapping(t *testing.T) {
 			}
 		}
 	}
+}
+
+type funcStatusInspector func(store.Prefix) (*store.Store, error)
+
+func (f funcStatusInspector) Inspect(prefix store.Prefix) (*store.Store, error) {
+	return f(prefix)
+}
+
+type watchWriteFunc func([]byte) (int, error)
+
+func (f watchWriteFunc) Write(p []byte) (int, error) {
+	return f(p)
+}
+
+func TestWatchStatusClosesInspectedStores(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	run(t, root, "create", "Watched handle task", "--body", "requirements")
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := stateDirectory(paths)
+
+	t.Run("unadopted-closed-after-each-poll", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var opened []*store.Store
+		inspectCalls := 0
+		inspector := funcStatusInspector(func(prefix store.Prefix) (*store.Store, error) {
+			inspectCalls++
+			if inspectCalls == 2 {
+				return nil, errors.New("transient inspect failure")
+			}
+			st, err := store.Inspect(repo, prefix)
+			if err != nil {
+				return nil, err
+			}
+			opened = append(opened, st)
+			return st, nil
+		})
+
+		now := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+		step := 0
+		var frames recordedWatchFrames
+		clock := watchClock{
+			now: func() time.Time { return now },
+			after: func(d time.Duration) (<-chan time.Time, func()) {
+				// Every previously opened un-adopted store must already be closed
+				// before waiting for the next tick.
+				for i, st := range opened {
+					if _, headErr := st.Repository.Head(); !errors.Is(headErr, git.ErrClosed) {
+						t.Errorf("step %d: opened[%d] Head err = %v, want git.ErrClosed", step, i, headErr)
+					}
+				}
+				step++
+				switch step {
+				case 1, 2:
+					now = now.Add(d)
+				case 3:
+					cancel()
+				}
+				ch := make(chan time.Time, 1)
+				ch <- now
+				return ch, func() {}
+			},
+		}
+
+		err := watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{Out: &frames, Env: withEnv(nil, "TERM=xterm", "NO_COLOR=1")}, clock)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("watchStatus err = %v, want context.Canceled", err)
+		}
+		if inspectCalls != 3 || len(opened) != 2 {
+			t.Fatalf("inspectCalls=%d opened=%d, want 3/2", inspectCalls, len(opened))
+		}
+		for i, st := range opened {
+			if _, headErr := st.Repository.Head(); !errors.Is(headErr, git.ErrClosed) {
+				t.Errorf("after return: opened[%d] Head err = %v, want git.ErrClosed", i, headErr)
+			}
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		writeErr error
+		wantErr  error
+	}{
+		{"early-return-watchEnter-error", errors.New("terminal write failed"), errors.New("terminal write failed")},
+		{"early-return-watchEnter-epipe", syscall.EPIPE, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var opened *store.Store
+			inspector := funcStatusInspector(func(prefix store.Prefix) (*store.Store, error) {
+				st, err := store.Inspect(repo, prefix)
+				if err != nil {
+					return nil, err
+				}
+				opened = st
+				return st, nil
+			})
+			out := watchWriteFunc(func([]byte) (int, error) {
+				return 0, tc.writeErr
+			})
+			err := watchStatus(context.Background(), directory, inspector, store.Prefix("EXAMPLE"), IO{Out: out, Env: withEnv(nil, "TERM=xterm", "NO_COLOR=1")}, systemWatchClock())
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("watchStatus err = %v, want nil", err)
+				}
+			} else if err == nil || err.Error() != tc.wantErr.Error() {
+				t.Fatalf("watchStatus err = %v, want %v", err, tc.wantErr)
+			}
+			if opened == nil {
+				t.Fatal("expected initial Inspect call")
+			}
+			if _, headErr := opened.Repository.Head(); !errors.Is(headErr, git.ErrClosed) {
+				t.Fatalf("initial store Head err = %v, want git.ErrClosed", headErr)
+			}
+		})
+	}
+
+	t.Run("early-return-canceled-before-first-collect", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var opened *store.Store
+		inspector := funcStatusInspector(func(prefix store.Prefix) (*store.Store, error) {
+			st, err := store.Inspect(repo, prefix)
+			if err != nil {
+				return nil, err
+			}
+			opened = st
+			return st, nil
+		})
+		var writes []string
+		out := watchWriteFunc(func(p []byte) (int, error) {
+			s := string(p)
+			writes = append(writes, s)
+			if s == watchEnter {
+				cancel()
+			}
+			return len(p), nil
+		})
+		err := watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{Out: out, Env: withEnv(nil, "TERM=xterm", "NO_COLOR=1")}, systemWatchClock())
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("watchStatus err = %v, want context.Canceled", err)
+		}
+		if opened == nil {
+			t.Fatal("expected initial Inspect call")
+		}
+		if _, headErr := opened.Repository.Head(); !errors.Is(headErr, git.ErrClosed) {
+			t.Fatalf("initial store Head err = %v, want git.ErrClosed", headErr)
+		}
+		if len(writes) != 2 || writes[0] != watchEnter || writes[1] != watchLeave {
+			t.Fatalf("writes = %q, want [watchEnter watchLeave]", writes)
+		}
+	})
+
+	t.Run("borrowed-stays-open-until-inspector-close", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		realInspector := store.NewInspector(repo)
+		defer realInspector.Close()
+
+		var borrowed []*store.Store
+		inspector := funcStatusInspector(func(prefix store.Prefix) (*store.Store, error) {
+			st, err := realInspector.Inspect(prefix)
+			if err != nil {
+				return nil, err
+			}
+			borrowed = append(borrowed, st)
+			return st, nil
+		})
+
+		now := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+		step := 0
+		var frames recordedWatchFrames
+		clock := watchClock{
+			now: func() time.Time { return now },
+			after: func(d time.Duration) (<-chan time.Time, func()) {
+				for i, st := range borrowed {
+					if _, headErr := st.Repository.Head(); headErr != nil {
+						t.Errorf("step %d: borrowed[%d] Head err = %v, want nil", step, i, headErr)
+					}
+				}
+				step++
+				if step == 1 {
+					now = now.Add(d)
+				} else {
+					cancel()
+				}
+				ch := make(chan time.Time, 1)
+				ch <- now
+				return ch, func() {}
+			},
+		}
+
+		err := watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{Out: &frames, Env: withEnv(nil, "TERM=xterm", "NO_COLOR=1")}, clock)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("watchStatus err = %v, want context.Canceled", err)
+		}
+		if len(borrowed) != 2 {
+			t.Fatalf("len(borrowed) = %d, want 2", len(borrowed))
+		}
+		for i, st := range borrowed {
+			if _, headErr := st.Repository.Head(); headErr != nil {
+				t.Errorf("before inspector.Close: borrowed[%d] Head err = %v, want nil", i, headErr)
+			}
+		}
+		realInspector.Close()
+		for i, st := range borrowed {
+			if _, headErr := st.Repository.Head(); !errors.Is(headErr, git.ErrClosed) {
+				t.Errorf("after inspector.Close: borrowed[%d] Head err = %v, want git.ErrClosed", i, headErr)
+			}
+		}
+	})
 }

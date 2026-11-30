@@ -484,14 +484,23 @@ func formatWatchFrame(lines []string) string {
 	return b.String()
 }
 
-func watchStatus(ctx context.Context, directory string, inspector *store.Inspector, prefix store.Prefix, streams IO, clock watchClock) error {
+type statusInspector interface {
+	Inspect(store.Prefix) (*store.Store, error)
+}
+
+func watchStatus(ctx context.Context, directory string, inspector statusInspector, prefix store.Prefix, streams IO, clock watchClock) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	tasks, err := inspector.Inspect(prefix)
+	initialTasks, err := inspector.Inspect(prefix)
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if initialTasks != nil {
+			initialTasks.Close()
+		}
+	}()
 	if _, err := io.WriteString(streams.Out, watchEnter); err != nil {
 		if errors.Is(err, syscall.EPIPE) {
 			return nil
@@ -515,13 +524,19 @@ func watchStatus(ctx context.Context, directory string, inspector *store.Inspect
 		}
 		now := clock.now()
 		if first || pollDue || now.Sub(lastPoll) >= watchStateInterval(snapshot) {
+			var tasks *store.Store
 			var inspectErr error
 			if first {
 				first = false
+				tasks = initialTasks
+				initialTasks = nil
 			} else {
 				tasks, inspectErr = inspector.Inspect(prefix)
 			}
 			snapshot = stateCache.collect(tasks, inspectErr, now)
+			if tasks != nil {
+				tasks.Close()
+			}
 			lastPoll = now
 		}
 		frame := formatWatchFrame(renderWatchLines(p, prefix, terminal.Columns(streams.Out), snapshot, now))
