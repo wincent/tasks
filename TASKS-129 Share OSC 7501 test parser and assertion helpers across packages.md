@@ -1,6 +1,6 @@
 # TASKS-129: Share OSC 7501 test parser and assertion helpers across packages
 
-Status: open
+Status: active
 
 ## Description
 
