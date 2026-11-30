@@ -22,32 +22,204 @@ import (
 func TestFormatActivityDurationAndStep(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		d        time.Duration
-		wantText string
-		wantStep time.Duration
+		d               time.Duration
+		wantActivity    string
+		wantActStep     time.Duration
+		wantElapsed     string
+		wantElapsedStep time.Duration
 	}{
-		{-500 * time.Millisecond, "0.0s", 100 * time.Millisecond},
-		{0, "0.0s", 100 * time.Millisecond},
-		{50 * time.Millisecond, "0.0s", 50 * time.Millisecond},
-		{99 * time.Millisecond, "0.0s", 1 * time.Millisecond},
-		{100 * time.Millisecond, "0.1s", 100 * time.Millisecond},
-		{1500 * time.Millisecond, "1.5s", 100 * time.Millisecond},
-		{1540 * time.Millisecond, "1.5s", 60 * time.Millisecond},
-		{29900 * time.Millisecond, "29.9s", 100 * time.Millisecond},
-		{29999 * time.Millisecond, "29.9s", 1 * time.Millisecond},
-		{30 * time.Second, "30s", time.Second},
-		{30250 * time.Millisecond, "30s", 750 * time.Millisecond},
-		{30999 * time.Millisecond, "30s", 1 * time.Millisecond},
-		{31 * time.Second, "31s", time.Second},
-		{125400 * time.Millisecond, "125s", 600 * time.Millisecond},
+		{-2 * time.Minute, "0.0s", 100 * time.Millisecond, "0s", time.Second},
+		{-500 * time.Millisecond, "0.0s", 100 * time.Millisecond, "0s", time.Second},
+		{0, "0.0s", 100 * time.Millisecond, "0s", time.Second},
+		{50 * time.Millisecond, "0.0s", 50 * time.Millisecond, "0s", 950 * time.Millisecond},
+		{99 * time.Millisecond, "0.0s", 1 * time.Millisecond, "0s", 901 * time.Millisecond},
+		{100 * time.Millisecond, "0.1s", 100 * time.Millisecond, "0s", 900 * time.Millisecond},
+		{1400 * time.Millisecond, "1.4s", 100 * time.Millisecond, "1s", 600 * time.Millisecond},
+		{1500 * time.Millisecond, "1.5s", 100 * time.Millisecond, "1s", 500 * time.Millisecond},
+		{1540 * time.Millisecond, "1.5s", 60 * time.Millisecond, "1s", 460 * time.Millisecond},
+		{29900 * time.Millisecond, "29.9s", 100 * time.Millisecond, "29s", 100 * time.Millisecond},
+		{29999 * time.Millisecond, "29.9s", 1 * time.Millisecond, "29s", 1 * time.Millisecond},
+		{30 * time.Second, "30s", time.Second, "30s", time.Second},
+		{30250 * time.Millisecond, "30s", 750 * time.Millisecond, "30s", 750 * time.Millisecond},
+		{30999 * time.Millisecond, "30s", 1 * time.Millisecond, "30s", 1 * time.Millisecond},
+		{31 * time.Second, "31s", time.Second, "31s", time.Second},
+		{35 * time.Second, "35s", time.Second, "35s", time.Second},
+		{115 * time.Second, "115s", time.Second, "115s", time.Second},
+		{119 * time.Second, "119s", time.Second, "119s", time.Second},
+		{119999 * time.Millisecond, "119s", 1 * time.Millisecond, "119s", 1 * time.Millisecond},
+		{120 * time.Second, "2m0s", time.Second, "2m0s", time.Second},
+		{125400 * time.Millisecond, "2m5s", 600 * time.Millisecond, "2m5s", 600 * time.Millisecond},
+		{130 * time.Second, "2m10s", time.Second, "2m10s", time.Second},
+		{59*time.Minute + 30*time.Second, "59m30s", time.Second, "59m30s", time.Second},
+		{time.Hour, "1h0m0s", time.Second, "1h0m0s", time.Second},
+		{time.Hour + 5*time.Minute + 15*time.Second, "1h5m15s", time.Second, "1h5m15s", time.Second},
 	}
 	for _, tc := range cases {
-		if got := formatActivityDuration(tc.d); got != tc.wantText {
-			t.Errorf("formatActivityDuration(%v) = %q, want %q", tc.d, got, tc.wantText)
+		if got := formatActivityDuration(tc.d); got != tc.wantActivity {
+			t.Errorf("formatActivityDuration(%v) = %q, want %q", tc.d, got, tc.wantActivity)
 		}
-		if got := nextActivityStep(tc.d); got != tc.wantStep {
-			t.Errorf("nextActivityStep(%v) = %v, want %v", tc.d, got, tc.wantStep)
+		if got := nextActivityStep(tc.d); got != tc.wantActStep {
+			t.Errorf("nextActivityStep(%v) = %v, want %v", tc.d, got, tc.wantActStep)
 		}
+		if got := formatElapsedDuration(tc.d); got != tc.wantElapsed {
+			t.Errorf("formatElapsedDuration(%v) = %q, want %q", tc.d, got, tc.wantElapsed)
+		}
+		if got := nextElapsedStep(tc.d); got != tc.wantElapsedStep {
+			t.Errorf("nextElapsedStep(%v) = %v, want %v", tc.d, got, tc.wantElapsedStep)
+		}
+	}
+}
+
+func TestNextWatchWaitCumulativeTimerAlignment(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 4, 1, 10, 5, 0, 0, time.UTC)
+
+	cases := []struct {
+		name           string
+		snapshot       watchSnapshot
+		wantWait       time.Duration
+		wantPollOnWake bool
+	}{
+		{
+			name: "active-no-activity-aligns-to-1s-boundary",
+			snapshot: watchSnapshot{
+				tasks: []watchedTask{{
+					info:       taskActivity{Number: 1, Status: "active"},
+					elapsed:    0,
+					startedAt:  now.Add(-1900 * time.Millisecond),
+					hasElapsed: true,
+					ticking:    true,
+				}},
+			},
+			wantWait:       100 * time.Millisecond,
+			wantPollOnWake: false,
+		},
+		{
+			name: "active-no-activity-does-not-schedule-10hz",
+			snapshot: watchSnapshot{
+				tasks: []watchedTask{{
+					info:       taskActivity{Number: 1, Status: "active"},
+					elapsed:    0,
+					startedAt:  now.Add(-1500 * time.Millisecond),
+					hasElapsed: true,
+					ticking:    true,
+				}},
+			},
+			wantWait:       watchPollInterval,
+			wantPollOnWake: true,
+		},
+		{
+			name: "active-no-activity-equal-to-poll-interval-keeps-poll",
+			snapshot: watchSnapshot{
+				tasks: []watchedTask{{
+					info:       taskActivity{Number: 1, Status: "active"},
+					elapsed:    0,
+					startedAt:  now.Add(-1750 * time.Millisecond),
+					hasElapsed: true,
+					ticking:    true,
+				}},
+			},
+			wantWait:       watchPollInterval,
+			wantPollOnWake: true,
+		},
+		{
+			name: "active-resumed-with-prior-elapsed-ms-aligns",
+			snapshot: watchSnapshot{
+				tasks: []watchedTask{{
+					info:       taskActivity{Number: 1, Status: "active"},
+					elapsed:    90500 * time.Millisecond,
+					startedAt:  now.Add(-350 * time.Millisecond),
+					hasElapsed: true,
+					ticking:    true,
+				}},
+			},
+			wantWait:       150 * time.Millisecond,
+			wantPollOnWake: false,
+		},
+		{
+			name: "active-with-slow-activity-uses-earlier-elapsed-boundary",
+			snapshot: watchSnapshot{
+				tasks: []watchedTask{{
+					info:        taskActivity{Number: 1, Status: "active"},
+					activity:    tail.Activity{Description: "Running bash...", At: now.Add(-45200 * time.Millisecond)},
+					hasActivity: true,
+					elapsed:     120 * time.Second,
+					startedAt:   now.Add(-900 * time.Millisecond),
+					hasElapsed:  true,
+					ticking:     true,
+				}},
+			},
+			wantWait:       100 * time.Millisecond,
+			wantPollOnWake: false,
+		},
+		{
+			name: "active-with-slow-activity-uses-earlier-activity-boundary",
+			snapshot: watchSnapshot{
+				tasks: []watchedTask{{
+					info:        taskActivity{Number: 1, Status: "active"},
+					activity:    tail.Activity{Description: "Running bash...", At: now.Add(-45950 * time.Millisecond)},
+					hasActivity: true,
+					elapsed:     120 * time.Second,
+					startedAt:   now.Add(-900 * time.Millisecond),
+					hasElapsed:  true,
+					ticking:     true,
+				}},
+			},
+			wantWait:       50 * time.Millisecond,
+			wantPollOnWake: false,
+		},
+		{
+			name: "active-clock-skew-negative-delta-clamps",
+			snapshot: watchSnapshot{
+				tasks: []watchedTask{{
+					info:       taskActivity{Number: 1, Status: "active"},
+					elapsed:    0,
+					startedAt:  now.Add(500 * time.Millisecond),
+					hasElapsed: true,
+					ticking:    true,
+				}},
+			},
+			wantWait:       watchPollInterval,
+			wantPollOnWake: true,
+		},
+		{
+			name: "blocked-frozen-does-not-trigger-timer-wakeup",
+			snapshot: watchSnapshot{
+				tasks: []watchedTask{{
+					info:       taskActivity{Number: 1, Status: "blocked"},
+					elapsed:    1900 * time.Millisecond,
+					hasElapsed: true,
+					ticking:    false,
+				}},
+			},
+			wantWait:       watchPollInterval,
+			wantPollOnWake: true,
+		},
+		{
+			name: "blocked-frozen-with-slow-activity-ignores-elapsed-boundary",
+			snapshot: watchSnapshot{
+				tasks: []watchedTask{{
+					info:        taskActivity{Number: 1, Status: "blocked"},
+					activity:    tail.Activity{Description: "Finished bash.", At: now.Add(-45200 * time.Millisecond)},
+					hasActivity: true,
+					elapsed:     252900 * time.Millisecond,
+					hasElapsed:  true,
+					ticking:     false,
+				}},
+			},
+			wantWait:       watchPollInterval,
+			wantPollOnWake: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			wait, poll := nextWatchWait(tc.snapshot, now)
+			if wait != tc.wantWait || poll != tc.wantPollOnWake {
+				t.Fatalf("nextWatchWait() = (%v, %v), want (%v, %v)", wait, poll, tc.wantWait, tc.wantPollOnWake)
+			}
+		})
 	}
 }
 
@@ -745,6 +917,253 @@ func TestWatchStatusDecouplesDisplayTicksFromStatePolls(t *testing.T) {
 	for i, want := range wantSubstrings {
 		if !strings.Contains(rendered[i], want) {
 			t.Errorf("frame[%d] missing %q:\n%q", i, want, rendered[i])
+		}
+	}
+}
+
+func TestRenderWatchLinesCumulativeDurationStyling(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 4, 1, 10, 5, 0, 0, time.UTC)
+	snapshot := watchSnapshot{
+		tasks: []watchedTask{
+			{
+				info:       taskActivity{Number: 1, Title: "Active task", Status: "active"},
+				elapsed:    4 * time.Minute,
+				startedAt:  now.Add(-12900 * time.Millisecond),
+				hasElapsed: true,
+				ticking:    true,
+			},
+			{
+				info:       taskActivity{Number: 2, Title: "Blocked task", Status: "blocked"},
+				elapsed:    4*time.Minute + 12*time.Second,
+				hasElapsed: true,
+				ticking:    false,
+			},
+			{
+				info:       taskActivity{Number: 3, Title: "Legacy task", Status: "active"},
+				hasElapsed: false,
+			},
+		},
+	}
+
+	plain := renderWatchLines(presentation{interactive: true, styled: false}, store.Prefix("EXAMPLE"), 80, snapshot, now)
+	wantPlain := []string{
+		"EXAMPLE-1  active (4m12s)  Active task",
+		"EXAMPLE-2  blocked (4m12s)  Blocked task",
+		"EXAMPLE-3  active  Legacy task",
+	}
+	if len(plain) != len(wantPlain) {
+		t.Fatalf("plain lines = %q, want %q", plain, wantPlain)
+	}
+	for i := range wantPlain {
+		if plain[i] != wantPlain[i] {
+			t.Errorf("plain[%d] = %q, want %q", i, plain[i], wantPlain[i])
+		}
+	}
+
+	styled := renderWatchLines(presentation{interactive: true, styled: true}, store.Prefix("EXAMPLE"), 80, snapshot, now)
+	if !strings.Contains(styled[0], "\x1b[36mactive\x1b[0m (4m12s)") {
+		t.Errorf("styled active line = %q", styled[0])
+	}
+	if !strings.Contains(styled[1], "\x1b[33mblocked\x1b[0m (4m12s)") {
+		t.Errorf("styled blocked line = %q", styled[1])
+	}
+	if strings.Contains(styled[2], "(") {
+		t.Errorf("styled legacy line unexpectedly has duration: %q", styled[2])
+	}
+}
+
+func TestWatchStatusCumulativeExecutionTimeAndCrashCapping(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	run(t, root, "create", "Ticking active task", "--body", "requirements")
+	run(t, root, "create", "Frozen blocked task", "--body", "requirements")
+	run(t, root, "create", "Crashed with activity", "--body", "requirements")
+	run(t, root, "create", "Crashed without activity", "--body", "requirements")
+	run(t, root, "create", "Legacy active task", "--body", "requirements")
+
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := stateDirectory(paths)
+	t0 := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+
+	// Task 1: active, prior elapsed 118.5s, started_at t0, old activity (>30s ago)
+	// so cumulative timer drives the 1s boundary wakeup.
+	writeWatchSessionFile(t, directory, 1, root, "refs/heads/task/example-1-a", t0.Add(-40*time.Second),
+		`{"type":"message","timestamp":"`+t0.Add(-40*time.Second).Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"bash"}]}}`,
+	)
+	rec1, err := readTaskSession(directory, 1)
+	if err != nil || rec1 == nil {
+		t.Fatalf("readTaskSession(1): %v %+v", err, rec1)
+	}
+	rec1.setElapsedDuration(118500 * time.Millisecond)
+	rec1.startRun(t0)
+	if err := writeTaskSession(directory, 1, *rec1); err != nil {
+		t.Fatal(err)
+	}
+	lock1, err := state.TryLock(runLockPath(directory, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock1.Close()
+
+	// Task 2: blocked with frozen 4m12s elapsed and fresh activity at t0.
+	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 2, "blocked", ""); err != nil {
+		t.Fatal(err)
+	}
+	writeWatchSessionFile(t, directory, 2, root, "refs/heads/task/example-2-b", t0,
+		`{"type":"message","timestamp":"`+t0.Format(time.RFC3339Nano)+`","message":{"role":"toolResult","toolCallId":"c2","toolName":"bash","content":"ok"}}`,
+	)
+	rec2, err := readTaskSession(directory, 2)
+	if err != nil || rec2 == nil {
+		t.Fatalf("readTaskSession(2): %v %+v", err, rec2)
+	}
+	rec2.setElapsedDuration(4*time.Minute + 12*time.Second)
+	rec2.Reason = "waiting for input"
+	if err := writeTaskSession(directory, 2, *rec2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Task 3: hard-crashed (status=active in git, no run lock, started_at left set).
+	// Prior elapsed 60s, crashed run started 10m ago, last activity 45s after start -> capped at 105s.
+	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 3, "active", ""); err != nil {
+		t.Fatal(err)
+	}
+	crashStart3 := t0.Add(-10 * time.Minute)
+	writeWatchSessionFile(t, directory, 3, root, "refs/heads/task/example-3-c", crashStart3,
+		`{"type":"message","timestamp":"`+crashStart3.Add(45*time.Second).Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"toolCall","id":"c3","name":"read"}]}}`,
+	)
+	rec3, err := readTaskSession(directory, 3)
+	if err != nil || rec3 == nil {
+		t.Fatalf("readTaskSession(3): %v %+v", err, rec3)
+	}
+	rec3.setElapsedDuration(60 * time.Second)
+	rec3.startRun(crashStart3)
+	if err := writeTaskSession(directory, 3, *rec3); err != nil {
+		t.Fatal(err)
+	}
+
+	// Task 4: hard-crashed without activity after started_at (activity precedes started_at).
+	// Prior elapsed 30s -> capped at 30s (0s added).
+	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 4, "active", ""); err != nil {
+		t.Fatal(err)
+	}
+	crashStart4 := t0.Add(-5 * time.Minute)
+	writeWatchSessionFile(t, directory, 4, root, "refs/heads/task/example-4-d", crashStart4.Add(-2*time.Minute),
+		`{"type":"message","timestamp":"`+crashStart4.Add(-time.Minute).Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"text","text":"Old run output."}]}}`,
+	)
+	rec4, err := readTaskSession(directory, 4)
+	if err != nil || rec4 == nil {
+		t.Fatalf("readTaskSession(4): %v %+v", err, rec4)
+	}
+	rec4.setElapsedDuration(30 * time.Second)
+	rec4.startRun(crashStart4)
+	if err := writeTaskSession(directory, 4, *rec4); err != nil {
+		t.Fatal(err)
+	}
+
+	// Task 5: legacy active claim with neither elapsed_ms nor started_at -> omitted.
+	writeWatchSessionFile(t, directory, 5, root, "refs/heads/task/example-5-e", t0.Add(-40*time.Second),
+		`{"type":"message","timestamp":"`+t0.Add(-40*time.Second).Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"toolCall","id":"c5","name":"edit"}]}}`,
+	)
+	lock5, err := state.TryLock(runLockPath(directory, 5))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock5.Close()
+
+	// Also verify watchStateCache steady-state efficiency (no extra claim reads across ticks).
+	inspector := store.NewInspector(repo)
+	defer inspector.Close()
+	tasks, err := inspector.Inspect(store.Prefix("EXAMPLE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := newWatchStateCache(directory)
+	defer cache.close()
+	snap := cache.collect(tasks, nil, t0.Add(400*time.Millisecond))
+	if snap.err != nil || len(snap.tasks) != 5 {
+		t.Fatalf("snapshot = %+v", snap)
+	}
+	initialClaimReads := cache.claimReads
+	for i := 1; i <= 4; i++ {
+		_ = cache.collect(tasks, nil, t0.Add(time.Duration(400+i*100)*time.Millisecond))
+	}
+	if cache.claimReads != initialClaimReads {
+		t.Fatalf("steady-state ticks performed extra claim reads: %d -> %d", initialClaimReads, cache.claimReads)
+	}
+
+	// Drive watchStatus across 118.9s -> 119.0s -> 120.0s (2m0s).
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	now := t0.Add(400 * time.Millisecond)
+	step := 0
+	var frames recordedWatchFrames
+	clock := watchClock{
+		now: func() time.Time { return now },
+		after: func(d time.Duration) (<-chan time.Time, func()) {
+			step++
+			switch step {
+			case 1:
+				// Advance to t0 + 500ms (task 1 elapsed = 119.0s).
+				now = t0.Add(500 * time.Millisecond)
+			case 2:
+				// Jump to t0 + 1500ms (task 1 elapsed = 120.0s = 2m0s).
+				now = t0.Add(1500 * time.Millisecond)
+			case 3:
+				cancel()
+			}
+			ch := make(chan time.Time, 1)
+			ch <- now
+			return ch, func() {}
+		},
+	}
+
+	err = watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{Out: &frames, Env: withEnv(nil, "TERM=xterm", "NO_COLOR=1")}, clock)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("watchStatus err = %v, want context.Canceled", err)
+	}
+	rendered := frames.writes[1 : len(frames.writes)-1]
+	if len(rendered) != 3 {
+		t.Fatalf("got %d rendered frames, want 3:\n%q", len(rendered), rendered)
+	}
+
+	frameChecks := []struct {
+		index    int
+		contains []string
+	}{
+		{0, []string{
+			"EXAMPLE-1  active (118s)  Ticking active task",
+			"EXAMPLE-2  blocked (4m12s)  Frozen blocked task",
+			"  Last activity (0.4s): Finished bash.",
+			"EXAMPLE-3  blocked (105s)  Crashed with activity",
+			"EXAMPLE-4  blocked (30s)  Crashed without activity",
+			"EXAMPLE-5  active  Legacy active task",
+		}},
+		{1, []string{
+			"EXAMPLE-1  active (119s)  Ticking active task",
+			"EXAMPLE-2  blocked (4m12s)  Frozen blocked task",
+			"  Last activity (0.5s): Finished bash.",
+			"EXAMPLE-3  blocked (105s)  Crashed with activity",
+			"EXAMPLE-4  blocked (30s)  Crashed without activity",
+			"EXAMPLE-5  active  Legacy active task",
+		}},
+		{2, []string{
+			"EXAMPLE-1  active (2m0s)  Ticking active task",
+			"EXAMPLE-2  blocked (4m12s)  Frozen blocked task",
+			"  Last activity (1.5s): Finished bash.",
+			"EXAMPLE-3  blocked (105s)  Crashed with activity",
+			"EXAMPLE-4  blocked (30s)  Crashed without activity",
+			"EXAMPLE-5  active  Legacy active task",
+		}},
+	}
+	for _, check := range frameChecks {
+		for _, want := range check.contains {
+			if !strings.Contains(rendered[check.index], want) {
+				t.Errorf("frame[%d] missing %q:\n%q", check.index, want, rendered[check.index])
+			}
 		}
 	}
 }

@@ -24,6 +24,14 @@ type IO struct {
 	Out, Err io.Writer
 	Runner   process.Runner
 	Env      []string
+	now      func() time.Time
+}
+
+func (streams IO) currentTime() time.Time {
+	if streams.now != nil {
+		return streams.now()
+	}
+	return time.Now()
 }
 
 type taskArgument struct {

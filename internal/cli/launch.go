@@ -215,16 +215,8 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 	if err := setResult(ctx, repo, prefix, defaultTarget, n, "active", ""); err != nil {
 		return err
 	}
-	if err := writeTaskSession(directory, n, record); err != nil {
-		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, err)
-	}
 
 	diagnostics := streams.presentation(streams.Err)
-	fmt.Fprintf(streams.Err, "%s\nTopic: %s\nCheckout: %s\nSession: %s\n",
-		diagnostics.task(task.ID(), task.Title, ": "),
-		diagnostics.inline(string(target)),
-		diagnostics.inline(root),
-		diagnostics.inline(record.SessionFile))
 	prompt := launchPrompt(task, interactive, a.value("--prompt"))
 	argv := []string{executable, "--session", record.SessionFile}
 	progress := &piProgress{out: streams.Out, env: streams.Env}
@@ -243,8 +235,20 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 	if runner == nil {
 		runner = process.Native{}
 	}
+	record.startRun(streams.currentTime())
+	if err := writeTaskSession(directory, n, record); err != nil {
+		record.StartedAt = ""
+		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, err)
+	}
+	fmt.Fprintf(streams.Err, "%s\nTopic: %s\nCheckout: %s\nSession: %s\n",
+		diagnostics.task(task.ID(), task.Title, ": "),
+		diagnostics.inline(string(target)),
+		diagnostics.inline(root),
+		diagnostics.inline(record.SessionFile))
 	status.working()
 	result := runner.Run(ctx, child)
+	record.finishRun(streams.currentTime())
+	_ = writeTaskSession(directory, n, record)
 	live.Close()
 	runLock.Release()
 	switch {

@@ -26,6 +26,51 @@ type taskSession struct {
 	SessionFile string  `json:"session_file,omitempty"`
 	Reason      string  `json:"reason,omitempty"`
 	Summary     string  `json:"summary,omitempty"`
+	ElapsedMS   *int64  `json:"elapsed_ms,omitempty"`
+	StartedAt   string  `json:"started_at,omitempty"`
+}
+
+func parseStartedAt(raw string) (time.Time, bool) {
+	if raw == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+func (r *taskSession) elapsedDuration() time.Duration {
+	if r == nil || r.ElapsedMS == nil || *r.ElapsedMS <= 0 {
+		return 0
+	}
+	return time.Duration(*r.ElapsedMS) * time.Millisecond
+}
+
+func (r *taskSession) setElapsedDuration(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	ms := d.Milliseconds()
+	r.ElapsedMS = &ms
+}
+
+func (r *taskSession) startRun(at time.Time) {
+	r.StartedAt = at.UTC().Format(time.RFC3339Nano)
+}
+
+func (r *taskSession) finishRun(at time.Time) {
+	startedAt, ok := parseStartedAt(r.StartedAt)
+	r.StartedAt = ""
+	if !ok {
+		return
+	}
+	delta := at.Sub(startedAt)
+	if delta < 0 {
+		delta = 0
+	}
+	r.setElapsedDuration(r.elapsedDuration() + delta)
 }
 
 func taskSessionName(n int) string {
@@ -165,8 +210,9 @@ func newSessionDirectory(scope string, streams IO) (string, error) {
 
 func prepareSession(directory, scope, root, branch string, n int, saved *taskSession, streams IO) (taskSession, error) {
 	record := taskSession{Worktree: root, Branch: branch}
+	var prior *taskSession
 	if saved != nil && saved.Worktree == root && (saved.Branch == "" || saved.Branch == branch) {
-		record.SessionFile, record.SessionID = saved.SessionFile, saved.SessionID
+		prior = saved
 	} else {
 		data, err := state.ReadRegular(checkoutSessionPath(directory, root, branch))
 		if err == nil {
@@ -177,10 +223,19 @@ func prepareSession(directory, scope, root, branch string, n int, saved *taskSes
 			if previous.Worktree != root || previous.Branch != branch || !filepath.IsAbs(previous.SessionFile) {
 				return record, errors.New("saved session identifies a different task checkout")
 			}
-			record.SessionFile, record.SessionID = previous.SessionFile, previous.SessionID
+			prior = &previous
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return record, err
 		}
+	}
+	var crashedStart time.Time
+	var hasCrashedStart bool
+	if prior != nil {
+		record.SessionFile, record.SessionID = prior.SessionFile, prior.SessionID
+		if prior.ElapsedMS != nil {
+			record.setElapsedDuration(prior.elapsedDuration())
+		}
+		crashedStart, hasCrashedStart = parseStartedAt(prior.StartedAt)
 	}
 	var err error
 	if record.SessionFile == "" {
@@ -192,11 +247,30 @@ func prepareSession(directory, scope, root, branch string, n int, saved *taskSes
 	if record.SessionFile != "" {
 		file, err := openSession(record)
 		if err == nil {
+			if hasCrashedStart {
+				var segment time.Duration
+				if tracker, err := tail.NewActivityTracker(file); err == nil {
+					act, hasAct, pollErr := tracker.Poll(time.Time{})
+					closeErr := tracker.Close()
+					if pollErr == nil && hasAct && !act.At.IsZero() {
+						if delta := act.At.Sub(crashedStart); delta > 0 {
+							segment = delta
+						}
+					}
+					record.setElapsedDuration(record.elapsedDuration() + segment)
+					return record, closeErr
+				}
+				record.setElapsedDuration(record.elapsedDuration())
+				return record, file.Close()
+			}
 			return record, file.Close()
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return record, fmt.Errorf("open saved Pi session: %w", err)
 		}
+	}
+	if hasCrashedStart {
+		record.setElapsedDuration(record.elapsedDuration())
 	}
 
 	path, err := newSessionDirectory(scope, streams)
@@ -224,7 +298,7 @@ func prepareSession(directory, scope, root, branch string, n int, saved *taskSes
 	if err != nil {
 		return record, err
 	}
-	err = json.NewEncoder(f).Encode(map[string]any{"type": "session", "version": 3, "id": id, "cwd": root, "timestamp": time.Now().UTC().Format(time.RFC3339Nano)})
+	err = json.NewEncoder(f).Encode(map[string]any{"type": "session", "version": 3, "id": id, "cwd": root, "timestamp": streams.currentTime().UTC().Format(time.RFC3339Nano)})
 	return record, errors.Join(err, f.Close())
 }
 

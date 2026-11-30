@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wincent/tasks/internal/process"
 	"github.com/wincent/tasks/internal/store"
@@ -274,5 +276,307 @@ func TestLaunchInvalidConfigOrEnvFailsBeforeMutatingState(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func readCheckoutSession(t *testing.T, directory, worktree, branch string) taskSession {
+	t.Helper()
+	data, err := os.ReadFile(checkoutSessionPath(directory, worktree, branch))
+	if err != nil {
+		t.Fatalf("read checkout session: %v", err)
+	}
+	var record taskSession
+	if err := json.Unmarshal(data, &record); err != nil {
+		t.Fatalf("unmarshal checkout session: %v", err)
+	}
+	return record
+}
+
+func TestLaunchTracksCumulativeExecutionTime(t *testing.T) {
+	t.Parallel()
+	wf := taskWorkflowFixture(t)
+	root := wf.root
+	directory := filepath.Join(root, ".git", "tasks")
+	run(t, root, "create", "Track execution time", "--body", "requirements")
+
+	now := time.Date(2026, 4, 1, 10, 0, 0, 123000000, time.UTC)
+	clock := func() time.Time { return now }
+
+	assertSession := func(t *testing.T, label string, wantElapsedMS *int64, wantStartedAt string) *taskSession {
+		t.Helper()
+		rec, err := readTaskSession(directory, 1)
+		if err != nil || rec == nil {
+			t.Fatalf("%s: readTaskSession = (%+v, %v)", label, rec, err)
+		}
+		checkoutRec := readCheckoutSession(t, directory, rec.Worktree, rec.Branch)
+		for _, pair := range []struct {
+			where string
+			s     taskSession
+		}{{"claim", *rec}, {"checkout", checkoutRec}} {
+			if pair.s.StartedAt != wantStartedAt {
+				t.Fatalf("%s (%s): started_at = %q, want %q", label, pair.where, pair.s.StartedAt, wantStartedAt)
+			}
+			switch {
+			case wantElapsedMS == nil && pair.s.ElapsedMS != nil:
+				t.Fatalf("%s (%s): elapsed_ms = %d, want nil", label, pair.where, *pair.s.ElapsedMS)
+			case wantElapsedMS != nil && (pair.s.ElapsedMS == nil || *pair.s.ElapsedMS != *wantElapsedMS):
+				t.Fatalf("%s (%s): elapsed_ms = %v, want %d", label, pair.where, pair.s.ElapsedMS, *wantElapsedMS)
+			}
+		}
+		return rec
+	}
+
+	int64Ptr := func(v int64) *int64 { return &v }
+
+	// Run 1: exits with error after 45s.
+	tRun1Start := now
+	err := Run(context.Background(), root, []string{"run", "1"}, IO{
+		Env: wf.env,
+		now: clock,
+		Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+			piWorktree(t, child)
+			assertSession(t, "during run 1", nil, tRun1Start.UTC().Format(time.RFC3339Nano))
+			now = now.Add(45 * time.Second)
+			return process.Result{Code: 17}
+		}),
+	})
+	if err == nil || ExitCode(err) != 17 {
+		t.Fatalf("run 1 err = %v (code %d), want exit 17", err, ExitCode(err))
+	}
+	assertSession(t, "after run 1 (error)", int64Ptr(45000), "")
+
+	// Run 2: resumes after a 10m wall-clock gap (must not be counted) and emits Needs attention after 30s.
+	now = now.Add(10 * time.Minute)
+	tRun2Start := now
+	err = Run(context.Background(), root, []string{"run", "1"}, IO{
+		Env: wf.env,
+		now: clock,
+		Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+			piWorktree(t, child)
+			assertSession(t, "during run 2", int64Ptr(45000), tRun2Start.UTC().Format(time.RFC3339Nano))
+			now = now.Add(30 * time.Second)
+			fmt.Fprintln(child.Out, `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Needs attention: waiting on decision"}]}}`)
+			return process.Result{}
+		}),
+	})
+	if err == nil || !strings.Contains(err.Error(), "Needs attention: waiting on decision") {
+		t.Fatalf("run 2 err = %v, want Needs attention", err)
+	}
+	assertSession(t, "after run 2 (needs attention)", int64Ptr(75000), "")
+
+	// Run 3: resumes and is interrupted via context cancellation after 12.5s.
+	now = now.Add(5 * time.Minute)
+	tRun3Start := now
+	run3Ctx, cancelRun3 := context.WithCancel(context.Background())
+	err = Run(run3Ctx, root, []string{"run", "1"}, IO{
+		Env: wf.env,
+		now: clock,
+		Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+			piWorktree(t, child)
+			assertSession(t, "during run 3", int64Ptr(75000), tRun3Start.UTC().Format(time.RFC3339Nano))
+			now = now.Add(12500 * time.Millisecond)
+			cancelRun3()
+			return process.Result{Code: 130}
+		}),
+	})
+	if err == nil || !strings.Contains(err.Error(), "Pi interrupted") {
+		t.Fatalf("run 3 err = %v, want Pi interrupted", err)
+	}
+	assertSession(t, "after run 3 (interrupted)", int64Ptr(87500), "")
+
+	// Run 4: resumes with backwards clock skew (-5s) and commits cleanly (--no-merge).
+	now = now.Add(2 * time.Minute)
+	tRun4Start := now
+	err = Run(context.Background(), root, []string{"run", "1", "--no-merge"}, IO{
+		Env: wf.env,
+		now: clock,
+		Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+			wt := piWorktree(t, child)
+			assertSession(t, "during run 4", int64Ptr(87500), tRun4Start.UTC().Format(time.RFC3339Nano))
+			now = now.Add(-5 * time.Second)
+			commitImplementation(t, wt, "impl", "done\n")
+			return process.Result{}
+		}),
+	})
+	if err != nil {
+		t.Fatalf("run 4 err = %v", err)
+	}
+	rec := assertSession(t, "after run 4 (clock skew clamped)", int64Ptr(87500), "")
+
+	// Run 5: resumes cleanly for 40s.
+	now = now.Add(3 * time.Minute)
+	tRun5Start := now
+	err = Run(context.Background(), root, []string{"run", "1", "--no-merge"}, IO{
+		Env: wf.env,
+		now: clock,
+		Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+			piWorktree(t, child)
+			assertSession(t, "during run 5", int64Ptr(87500), tRun5Start.UTC().Format(time.RFC3339Nano))
+			now = now.Add(40 * time.Second)
+			return process.Result{}
+		}),
+	})
+	if err != nil {
+		t.Fatalf("run 5 err = %v", err)
+	}
+	rec = assertSession(t, "after run 5 (success)", int64Ptr(127500), "")
+
+	// Run 6: delete claim-1.json so prepareSession must recover accumulated elapsed time from checkout-<hash>.json.
+	if err := os.Remove(taskSessionPath(directory, 1)); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	tRun6Start := now
+	err = Run(context.Background(), root, []string{"run", "1", "--worktree", rec.Worktree, "--no-merge"}, IO{
+		Env: wf.env,
+		now: clock,
+		Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+			piWorktree(t, child)
+			assertSession(t, "during run 6 (from checkout-<hash>.json)", int64Ptr(127500), tRun6Start.UTC().Format(time.RFC3339Nano))
+			now = now.Add(10 * time.Second)
+			return process.Result{}
+		}),
+	})
+	if err != nil {
+		t.Fatalf("run 6 err = %v", err)
+	}
+	assertSession(t, "after run 6", int64Ptr(137500), "")
+}
+
+func TestLaunchResumesCrashedClaimCappingAtLatestActivity(t *testing.T) {
+	t.Parallel()
+	wf := taskWorkflowFixture(t)
+	root := wf.root
+	directory := filepath.Join(root, ".git", "tasks")
+	run(t, root, "create", "Crashed run recovery", "--body", "requirements")
+
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	// First run establishes worktree + session with 20s elapsed.
+	err := Run(context.Background(), root, []string{"run", "1"}, IO{
+		Env: wf.env,
+		now: clock,
+		Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+			wt := piWorktree(t, child)
+			commitImplementation(t, wt, "step1", "v1\n")
+			now = now.Add(20 * time.Second)
+			return process.Result{Code: 1}
+		}),
+	})
+	if err == nil {
+		t.Fatalf("expected run 1 to fail")
+	}
+	rec, err := readTaskSession(directory, 1)
+	if err != nil || rec == nil {
+		t.Fatalf("readTaskSession: %v %+v", err, rec)
+	}
+
+	// Simulate hard crash (SIGKILL): leave started_at set 1 hour in the past,
+	// with latest activity timestamp 37s after crashed start.
+	crashedStart := now.Add(time.Minute)
+	lastActivity := crashedStart.Add(37 * time.Second)
+	appendWatchSessionEntry(t, rec.SessionFile, `{"type":"message","timestamp":"`+lastActivity.Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"bash"}]}}`)
+	rec.startRun(crashedStart)
+	if err := writeTaskSession(directory, 1, *rec); err != nil {
+		t.Fatal(err)
+	}
+
+	// Resume 1 hour later and run for 15s: must fold 37s (not 1h!) -> 20s + 37s = 57s during run, 72s after.
+	now = crashedStart.Add(time.Hour)
+	resumeStart := now
+	err = Run(context.Background(), root, []string{"run", "1", "--no-merge"}, IO{
+		Env: wf.env,
+		now: clock,
+		Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+			piWorktree(t, child)
+			during, err := readTaskSession(directory, 1)
+			if err != nil || during == nil {
+				t.Fatalf("during resume readTaskSession: %v %+v", err, during)
+			}
+			if during.ElapsedMS == nil || *during.ElapsedMS != 57000 {
+				t.Fatalf("during resume elapsed_ms = %v, want 57000", during.ElapsedMS)
+			}
+			if during.StartedAt != resumeStart.UTC().Format(time.RFC3339Nano) {
+				t.Fatalf("during resume started_at = %q, want %q", during.StartedAt, resumeStart.UTC().Format(time.RFC3339Nano))
+			}
+			now = now.Add(15 * time.Second)
+			return process.Result{}
+		}),
+	})
+	if err != nil {
+		t.Fatalf("resume after crash err = %v", err)
+	}
+	after, err := readTaskSession(directory, 1)
+	if err != nil || after == nil {
+		t.Fatalf("after resume readTaskSession: %v %+v", err, after)
+	}
+	if after.ElapsedMS == nil || *after.ElapsedMS != 72000 || after.StartedAt != "" {
+		t.Fatalf("after resume = (elapsed=%v, started_at=%q), want (72000, \"\")", after.ElapsedMS, after.StartedAt)
+	}
+
+	// Simulate another hard crash where latest activity precedes crashedStart (0s added).
+	crashedStart2 := now.Add(10 * time.Minute)
+	after.startRun(crashedStart2)
+	if err := writeTaskSession(directory, 1, *after); err != nil {
+		t.Fatal(err)
+	}
+	now = crashedStart2.Add(30 * time.Minute)
+	err = Run(context.Background(), root, []string{"run", "1", "--no-merge"}, IO{
+		Env: wf.env,
+		now: clock,
+		Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+			piWorktree(t, child)
+			during, err := readTaskSession(directory, 1)
+			if err != nil || during == nil {
+				t.Fatalf("during resume 2 readTaskSession: %v %+v", err, during)
+			}
+			if during.ElapsedMS == nil || *during.ElapsedMS != 72000 {
+				t.Fatalf("during resume 2 elapsed_ms = %v, want 72000 (clamped 0s crashed segment)", during.ElapsedMS)
+			}
+			now = now.Add(5 * time.Second)
+			return process.Result{}
+		}),
+	})
+	if err != nil {
+		t.Fatalf("resume 2 err = %v", err)
+	}
+	final, err := readTaskSession(directory, 1)
+	if err != nil || final == nil || final.ElapsedMS == nil || *final.ElapsedMS != 77000 || final.StartedAt != "" {
+		t.Fatalf("final = %+v (err %v), want elapsed=77000 started_at=\"\"", final, err)
+	}
+
+	// Simulate hard crash where the session file is missing on disk: crashed segment is 0 and prior elapsed is preserved.
+	if err := os.Remove(final.SessionFile); err != nil {
+		t.Fatal(err)
+	}
+	crashedStart3 := now.Add(5 * time.Minute)
+	final.startRun(crashedStart3)
+	if err := writeTaskSession(directory, 1, *final); err != nil {
+		t.Fatal(err)
+	}
+	now = crashedStart3.Add(20 * time.Minute)
+	err = Run(context.Background(), root, []string{"run", "1", "--no-merge"}, IO{
+		Env: wf.env,
+		now: clock,
+		Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+			piWorktree(t, child)
+			during, err := readTaskSession(directory, 1)
+			if err != nil || during == nil {
+				t.Fatalf("during resume 3 readTaskSession: %v %+v", err, during)
+			}
+			if during.ElapsedMS == nil || *during.ElapsedMS != 77000 {
+				t.Fatalf("during resume 3 elapsed_ms = %v, want 77000 (missing session -> 0s crashed segment)", during.ElapsedMS)
+			}
+			now = now.Add(3 * time.Second)
+			return process.Result{}
+		}),
+	})
+	if err != nil {
+		t.Fatalf("resume 3 err = %v", err)
+	}
+	afterMissing, err := readTaskSession(directory, 1)
+	if err != nil || afterMissing == nil || afterMissing.ElapsedMS == nil || *afterMissing.ElapsedMS != 80000 || afterMissing.StartedAt != "" {
+		t.Fatalf("afterMissing = %+v (err %v), want elapsed=80000 started_at=\"\"", afterMissing, err)
 	}
 }

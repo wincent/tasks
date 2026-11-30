@@ -21,6 +21,7 @@ import (
 
 const (
 	watchFastThreshold    = 30 * time.Second
+	watchCompactThreshold = 120 * time.Second
 	watchFastStep         = 100 * time.Millisecond
 	watchSlowStep         = time.Second
 	watchPollInterval     = 250 * time.Millisecond
@@ -45,6 +46,16 @@ func systemWatchClock() watchClock {
 	}
 }
 
+func formatElapsedDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	if d < watchCompactThreshold {
+		return fmt.Sprintf("%ds", d/watchSlowStep)
+	}
+	return d.Truncate(watchSlowStep).String()
+}
+
 func formatActivityDuration(d time.Duration) string {
 	if d < 0 {
 		d = 0
@@ -53,7 +64,7 @@ func formatActivityDuration(d time.Duration) string {
 		tenths := d / watchFastStep
 		return fmt.Sprintf("%d.%ds", tenths/10, tenths%10)
 	}
-	return fmt.Sprintf("%ds", d/watchSlowStep)
+	return formatElapsedDuration(d)
 }
 
 func nextActivityStep(age time.Duration) time.Duration {
@@ -64,6 +75,13 @@ func nextActivityStep(age time.Duration) time.Duration {
 		return watchFastStep - (age % watchFastStep)
 	}
 	return watchSlowStep - (age % watchSlowStep)
+}
+
+func nextElapsedStep(elapsed time.Duration) time.Duration {
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	return watchSlowStep - (elapsed % watchSlowStep)
 }
 
 type sessionKey struct {
@@ -150,6 +168,23 @@ type watchedTask struct {
 	info        taskActivity
 	activity    tail.Activity
 	hasActivity bool
+	elapsed     time.Duration
+	startedAt   time.Time
+	hasElapsed  bool
+	ticking     bool
+}
+
+func (t watchedTask) elapsedAt(now time.Time) time.Duration {
+	d := t.elapsed
+	if t.ticking {
+		if delta := now.Sub(t.startedAt); delta > 0 {
+			d += delta
+		}
+	}
+	if d < 0 {
+		return 0
+	}
+	return d
 }
 
 type watchSnapshot struct {
@@ -234,10 +269,10 @@ func (c *watchStateCache) readClaim(n int) (*taskSession, error) {
 	return record, err
 }
 
-func (c *watchStateCache) describeActivity(activity *activityState, prefix store.Prefix, task store.Task, seenClaims map[int]struct{}, seenLocks map[string]struct{}) (taskActivity, *taskSession, error) {
+func (c *watchStateCache) describeActivity(activity *activityState, prefix store.Prefix, task store.Task, seenClaims map[int]struct{}, seenLocks map[string]struct{}) (taskActivity, *taskSession, bool, error) {
 	result := taskActivity{Number: task.Number, Title: task.Title, Status: task.Status}
 	if task.Archived {
-		return result, nil, nil
+		return result, nil, false, nil
 	}
 	var record *taskSession
 	if activity.has(taskSessionName(task.Number)) {
@@ -245,7 +280,7 @@ func (c *watchStateCache) describeActivity(activity *activityState, prefix store
 		var err error
 		record, err = c.readClaim(task.Number)
 		if err != nil {
-			return result, nil, err
+			return result, nil, false, err
 		}
 	}
 	if record != nil {
@@ -258,7 +293,7 @@ func (c *watchStateCache) describeActivity(activity *activityState, prefix store
 		var err error
 		live, err = c.locks.Held(lockPath)
 		if err != nil {
-			return result, nil, err
+			return result, nil, false, err
 		}
 	}
 	switch {
@@ -267,7 +302,7 @@ func (c *watchStateCache) describeActivity(activity *activityState, prefix store
 	case result.Status == "active":
 		result.Status, result.Reason = "blocked", "previous run stopped; run this task again to continue"
 	}
-	return result, record, nil
+	return result, record, live, nil
 }
 
 func (c *watchStateCache) collect(tasks *store.Store, inspectErr error, now time.Time) watchSnapshot {
@@ -294,7 +329,7 @@ func (c *watchStateCache) collect(tasks *store.Store, inspectErr error, now time
 	seenClaims := make(map[int]struct{})
 	seenSessions := make(map[int]struct{})
 	for _, task := range scanned {
-		info, record, e := c.describeActivity(activity, tasks.Prefix, task, seenClaims, seenLocks)
+		info, record, live, e := c.describeActivity(activity, tasks.Prefix, task, seenClaims, seenLocks)
 		if e != nil {
 			snapshot.err = errors.Join(snapshot.err, e)
 			continue
@@ -304,11 +339,34 @@ func (c *watchStateCache) collect(tasks *store.Store, inspectErr error, now time
 		}
 		seenSessions[info.Number] = struct{}{}
 		act, hasAct := c.sessions.poll(info.Number, record, now)
-		snapshot.tasks = append(snapshot.tasks, watchedTask{
+		watched := watchedTask{
 			info:        info,
 			activity:    act,
 			hasActivity: hasAct,
-		})
+		}
+		if record != nil {
+			startedAt, hasStarted := parseStartedAt(record.StartedAt)
+			switch {
+			case live && hasStarted:
+				watched.elapsed = record.elapsedDuration()
+				watched.startedAt = startedAt
+				watched.hasElapsed = true
+				watched.ticking = true
+			case !live && hasStarted:
+				elapsed := record.elapsedDuration()
+				if hasAct && !act.At.IsZero() {
+					if delta := act.At.Sub(startedAt); delta > 0 {
+						elapsed += delta
+					}
+				}
+				watched.elapsed = elapsed
+				watched.hasElapsed = true
+			case record.ElapsedMS != nil:
+				watched.elapsed = record.elapsedDuration()
+				watched.hasElapsed = true
+			}
+		}
+		snapshot.tasks = append(snapshot.tasks, watched)
 	}
 	for n := range c.claims {
 		if _, ok := seenClaims[n]; !ok {
@@ -335,13 +393,19 @@ func nextWatchWait(snapshot watchSnapshot, now time.Time) (wait time.Duration, p
 	wait = watchStateInterval(snapshot)
 	pollOnWake = true
 	for _, task := range snapshot.tasks {
-		if !task.hasActivity {
-			continue
+		if task.hasActivity {
+			step := nextActivityStep(now.Sub(task.activity.At))
+			if step < wait {
+				wait = step
+				pollOnWake = false
+			}
 		}
-		step := nextActivityStep(now.Sub(task.activity.At))
-		if step < wait {
-			wait = step
-			pollOnWake = false
+		if task.ticking {
+			step := nextElapsedStep(task.elapsedAt(now))
+			if step < wait {
+				wait = step
+				pollOnWake = false
+			}
 		}
 	}
 	return wait, pollOnWake
@@ -353,7 +417,11 @@ func renderWatchLines(p presentation, prefix store.Prefix, columns int, snapshot
 		lines = append(lines, p.label("A local merge operation is in progress.", "🔄", "1;36"))
 	}
 	for _, task := range snapshot.tasks {
-		lines = append(lines, fmt.Sprintf("%s  %s  %s", p.paint(prefix.ID(task.info.Number), "4"), p.status(task.info.Status), p.paint(task.info.Title, "3")))
+		status := p.status(task.info.Status)
+		if task.hasElapsed {
+			status = fmt.Sprintf("%s (%s)", status, formatElapsedDuration(task.elapsedAt(now)))
+		}
+		lines = append(lines, fmt.Sprintf("%s  %s  %s", p.paint(prefix.ID(task.info.Number), "4"), status, p.paint(task.info.Title, "3")))
 		if task.info.Worktree != "" {
 			lines = append(lines, "  Checkout: "+p.inline(task.info.Worktree))
 		}
