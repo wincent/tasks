@@ -1,6 +1,6 @@
 # TASKS-128: Teach `tasks go` to accept the `--prompt` switch
 
-Status: active
+Status: merged
 
 ## Description
 
