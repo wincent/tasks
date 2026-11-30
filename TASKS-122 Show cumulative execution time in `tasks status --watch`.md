@@ -1,6 +1,6 @@
 # TASKS-122: Show cumulative execution time in `tasks status --watch`
 
-Status: open
+Status: active
 
 ## Description
 
