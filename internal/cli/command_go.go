@@ -29,13 +29,13 @@ func validateGo(a arguments) error {
 func init() {
 	commands.register(commandSpec{
 		name: "go", min: 1, max: 1,
-		options: map[string]optionKind{"--topic": valueOption, "--model": valueOption},
-		usage:   "TITLE [--model MODEL] " + topicUsage,
+		options: map[string]optionKind{"--topic": valueOption, "--model": valueOption, "--prompt": valueOption},
+		usage:   "TITLE [--model MODEL] [--prompt TEXT] " + topicUsage,
 		summary: "Create and run a task from its title alone.",
 		details: "Quote a title that contains spaces. Create a task with \"None provided.\" as its\n" +
 			"description, then run Pi non-interactively and merge successful work into the\n" +
 			"recorded topic (default_target_branch, or main by default).\n" +
-			"To run an existing task, use `tasks run NUMBER`.\n\nOptions:\n" + modelHelp + topicHelp,
+			"To run an existing task, use `tasks run NUMBER`.\n\nOptions:\n" + modelHelp + promptHelp + topicHelp,
 		validate: func(a arguments) error {
 			if err := validateGo(a); err != nil {
 				return err
@@ -52,12 +52,16 @@ func init() {
 				return err
 			}
 			// Creation has released the metadata lock that launchTask needs.
-			return launchTaskWithOptions(ctx, cwd, repo, arguments{
+			launchArgs := arguments{
 				action:        "run",
 				prefix:        a.prefix,
 				defaultTarget: a.defaultTarget,
 				tasks:         []taskArgument{{number: n}},
-			}, opts, streams)
+			}
+			if prompt := a.values["--prompt"]; len(prompt) > 0 {
+				launchArgs.values = map[string][]string{"--prompt": prompt}
+			}
+			return launchTaskWithOptions(ctx, cwd, repo, launchArgs, opts, streams)
 		},
 	})
 }
