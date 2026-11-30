@@ -82,10 +82,10 @@ func launchTask(ctx context.Context, cwd string, repo *git.Repository, a argumen
 }
 
 func launchTaskWithOptions(ctx context.Context, cwd string, repo *git.Repository, a arguments, opts launchOptions, streams IO) error {
-	var status *programStatus
+	var status *terminal.ProgramStatus
 	if a.action != "pi" && opts.terminalStatus {
-		status = newProgramStatus(streams)
-		defer status.clearIfActive()
+		status = terminal.NewProgramStatus(streams.Out, streams.getenv("TMUX"), streams.getenv("TERM"))
+		defer status.ClearIfActive()
 	}
 	var err error
 	for _, n := range a.numbers() {
@@ -93,11 +93,11 @@ func launchTaskWithOptions(ctx context.Context, cwd string, repo *git.Repository
 			break
 		}
 	}
-	status.finish(ctx, err)
+	status.Finish(ctx, err)
 	return err
 }
 
-func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a arguments, n int, model string, hasModel bool, streams IO, status *programStatus) error {
+func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a arguments, n int, model string, hasModel bool, streams IO, status *terminal.ProgramStatus) error {
 	prefix, defaultTarget := a.prefix, a.defaultTarget
 	interactive := a.action == "pi"
 	if err := store.RequireLocalHistory(repo); err != nil {
@@ -170,7 +170,7 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 		if previous.Branch != "" {
 			base = previous.ID
 		}
-		status.working()
+		status.Working()
 		source, err = createCheckout(repo, branchStem(prefix, n)+"-", base, previous.Branch)
 		if err != nil {
 			return err
@@ -245,7 +245,7 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 		diagnostics.inline(string(target)),
 		diagnostics.inline(root),
 		diagnostics.inline(record.SessionFile))
-	status.working()
+	status.Working()
 	result := runner.Run(ctx, child)
 	record.finishRun(streams.currentTime())
 	_ = writeTaskSession(directory, n, record)

@@ -1,4 +1,4 @@
-package cli
+package terminal
 
 import (
 	"context"
@@ -6,8 +6,6 @@ import (
 	"encoding/hex"
 	"io"
 	"strings"
-
-	"github.com/wincent/tasks/internal/terminal"
 )
 
 type programStatusState string
@@ -19,10 +17,9 @@ const (
 	programStatusClear   programStatusState = "clear"
 )
 
-// programStatus emits OSC 7501 program status escape sequences wrapped in tmux
-// DCS passthrough when running non-interactive task runs on an interactive
-// terminal inside tmux.
-type programStatus struct {
+// ProgramStatus emits OSC 7501 program status escape sequences wrapped in tmux
+// DCS passthrough when running on an interactive terminal inside tmux.
+type ProgramStatus struct {
 	out     io.Writer
 	id      string
 	enabled bool
@@ -30,20 +27,24 @@ type programStatus struct {
 	last    string
 }
 
-func newProgramStatus(streams IO) *programStatus {
-	if !terminal.IsTerminal(streams.Out) || streams.getenv("TMUX") == "" || streams.getenv("TERM") == "dumb" {
-		return &programStatus{}
+// NewProgramStatus returns an emitter for out when out is an interactive
+// terminal running inside tmux with a non-dumb TERM. Otherwise it returns a
+// disabled emitter whose methods are no-ops.
+func NewProgramStatus(out io.Writer, tmux, term string) *ProgramStatus {
+	if !IsTerminal(out) || tmux == "" || term == "dumb" {
+		return &ProgramStatus{}
 	}
 	var token [16]byte
 	_, _ = rand.Read(token[:])
-	return &programStatus{
-		out:     streams.Out,
+	return &ProgramStatus{
+		out:     out,
 		id:      "tasks/" + hex.EncodeToString(token[:]),
 		enabled: true,
 	}
 }
 
-func (s *programStatus) working() {
+// Working marks the operation as in progress.
+func (s *ProgramStatus) Working() {
 	if s == nil || !s.enabled {
 		return
 	}
@@ -51,7 +52,9 @@ func (s *programStatus) working() {
 	s.write(programStatusWorking)
 }
 
-func (s *programStatus) finish(ctx context.Context, err error) {
+// Finish transitions an active status to done, clear (when ctx is cancelled),
+// or error depending on err and ctx.
+func (s *ProgramStatus) Finish(ctx context.Context, err error) {
 	if s == nil || !s.active {
 		return
 	}
@@ -66,9 +69,9 @@ func (s *programStatus) finish(ctx context.Context, err error) {
 	}
 }
 
-// clearIfActive removes an in-flight working record if unwinding unexpectedly
-// before finish runs.
-func (s *programStatus) clearIfActive() {
+// ClearIfActive removes an in-flight working record if unwinding unexpectedly
+// before Finish runs.
+func (s *ProgramStatus) ClearIfActive() {
 	if s == nil || !s.active {
 		return
 	}
@@ -76,7 +79,7 @@ func (s *programStatus) clearIfActive() {
 	s.write(programStatusClear)
 }
 
-func (s *programStatus) write(state programStatusState) {
+func (s *ProgramStatus) write(state programStatusState) {
 	if s == nil || !s.enabled {
 		return
 	}
