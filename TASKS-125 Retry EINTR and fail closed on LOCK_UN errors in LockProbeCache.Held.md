@@ -1,6 +1,6 @@
 # TASKS-125: Retry EINTR and fail closed on LOCK_UN errors in LockProbeCache.Held
 
-Status: open
+Status: active
 
 ## Description
 
