@@ -28,21 +28,34 @@ type activityState struct {
 }
 
 func readActivityState(directory string) *activityState {
-	entries, err := os.ReadDir(directory)
+	activity, _ := readActivityStateInfo(directory)
+	return activity
+}
+
+func readActivityStateInfo(directory string) (*activityState, os.FileInfo) {
+	dir, err := os.Open(directory)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return &activityState{directory: directory, present: map[string]struct{}{}}
+			return &activityState{directory: directory, present: map[string]struct{}{}}, nil
 		}
-		return &activityState{directory: directory}
+		return &activityState{directory: directory}, nil
+	}
+	defer dir.Close()
+	info, statErr := dir.Stat()
+	names, err := dir.Readdirnames(-1)
+	if err != nil {
+		return &activityState{directory: directory}, nil
 	}
 	present := make(map[string]struct{})
-	for _, entry := range entries {
-		name := entry.Name()
+	for _, name := range names {
 		if (strings.HasPrefix(name, "claim-") && strings.HasSuffix(name, ".json")) || strings.HasSuffix(name, ".lock") {
 			present[name] = struct{}{}
 		}
 	}
-	return &activityState{directory: directory, present: present}
+	if statErr != nil || !info.IsDir() {
+		info = nil
+	}
+	return &activityState{directory: directory, present: present}, info
 }
 
 func (s *activityState) has(name string) bool {

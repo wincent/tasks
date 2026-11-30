@@ -461,3 +461,140 @@ func TestOpenAndReadRegularRejectsNonRegularFiles(t *testing.T) {
 		t.Fatalf("ReadRegular(dir) = %v, want ErrNotRegularFile", err)
 	}
 }
+
+func TestLockProbeCacheReuseAndSafety(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "run-1.lock")
+
+	cache := NewLockProbeCache()
+	defer cache.Close()
+
+	// Absent lock returns not held without caching a descriptor.
+	if held, err := cache.Held(path); err != nil || held {
+		t.Fatalf("absent Held = (%v, %v), want (false, nil)", held, err)
+	}
+	if cache.opens != 1 {
+		t.Fatalf("opens after absent = %d, want 1", cache.opens)
+	}
+
+	// Acquire an exclusive lock; first probe opens and caches the descriptor.
+	lock, err := TryLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held, err := cache.Held(path); err != nil || !held {
+		t.Fatalf("held lock = (%v, %v), want (true, nil)", held, err)
+	}
+	if cache.opens != 2 {
+		t.Fatalf("opens after first live probe = %d, want 2", cache.opens)
+	}
+
+	// Repeated probes reuse the cached descriptor with zero additional opens.
+	for range 5 {
+		if held, err := cache.Held(path); err != nil || !held {
+			t.Fatalf("cached held lock = (%v, %v), want (true, nil)", held, err)
+		}
+	}
+	if cache.opens != 2 {
+		t.Fatalf("opens after repeated held probes = %d, want 2", cache.opens)
+	}
+
+	// Releasing the lock is observed immediately without reopening, and the
+	// cache must not retain a shared lock that blocks a subsequent TryLock.
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := cache.Held(path); err != nil || held {
+		t.Fatalf("released lock = (%v, %v), want (false, nil)", held, err)
+	}
+	if cache.opens != 2 {
+		t.Fatalf("opens after release probe = %d, want 2", cache.opens)
+	}
+	reacquired, err := TryLock(path)
+	if err != nil {
+		t.Fatalf("TryLock after cached probe failed: %v", err)
+	}
+	if held, err := cache.Held(path); err != nil || !held {
+		t.Fatalf("reacquired lock = (%v, %v), want (true, nil)", held, err)
+	}
+	if cache.opens != 2 {
+		t.Fatalf("opens after reacquire = %d, want 2", cache.opens)
+	}
+	if err := reacquired.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Removing the file clears the cached entry.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := cache.Held(path); err != nil || held {
+		t.Fatalf("removed lock = (%v, %v), want (false, nil)", held, err)
+	}
+
+	// Recreating the file opens the new inode and caches it.
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := cache.Held(path); err != nil || held {
+		t.Fatalf("recreated lock = (%v, %v), want (false, nil)", held, err)
+	}
+	opensBeforeReplace := cache.opens
+
+	// Atomic replacement with a new regular file detects the inode change.
+	replacement := filepath.Join(dir, "replacement.lock")
+	if err := os.WriteFile(replacement, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := cache.Held(path); err != nil || held {
+		t.Fatalf("replaced lock = (%v, %v), want (false, nil)", held, err)
+	}
+	if cache.opens != opensBeforeReplace+1 {
+		t.Fatalf("opens after atomic replace = %d, want %d", cache.opens, opensBeforeReplace+1)
+	}
+
+	// Replacing with a symlink must fail closed.
+	target := filepath.Join(dir, "target.lock")
+	if err := os.WriteFile(target, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := cache.Held(path); err == nil || held {
+		t.Fatalf("symlink lock = (%v, %v), want error", held, err)
+	}
+
+	// Prune releases entries not in keep.
+	kept := filepath.Join(dir, "kept.lock")
+	pruned := filepath.Join(dir, "pruned.lock")
+	for _, p := range []string{kept, pruned} {
+		if err := os.WriteFile(p, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if held, err := cache.Held(p); err != nil || held {
+			t.Fatalf("Held(%s) = (%v, %v)", p, held, err)
+		}
+	}
+	opensBeforePrune := cache.opens
+	cache.Prune(map[string]struct{}{kept: {}})
+	if _, err := cache.Held(kept); err != nil {
+		t.Fatal(err)
+	}
+	if cache.opens != opensBeforePrune {
+		t.Fatalf("kept path reopened: %d vs %d", cache.opens, opensBeforePrune)
+	}
+	if _, err := cache.Held(pruned); err != nil {
+		t.Fatal(err)
+	}
+	if cache.opens != opensBeforePrune+1 {
+		t.Fatalf("pruned path did not reopen: %d vs %d", cache.opens, opensBeforePrune+1)
+	}
+}

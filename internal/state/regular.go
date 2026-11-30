@@ -19,36 +19,53 @@ func isNonRegularOpenError(err error) bool {
 		errors.Is(err, syscall.EISDIR)
 }
 
-// OpenRegular opens path for reading without following a final symlink or
-// blocking on FIFOs/devices, and verifies via fstat that the opened descriptor
-// refers to a regular file.
-func OpenRegular(path string) (*os.File, error) {
+func openRegularInfo(path string) (*os.File, os.FileInfo, error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if isNonRegularOpenError(err) {
-			return nil, fmt.Errorf("%w: %s", ErrNotRegularFile, path)
+			return nil, nil, fmt.Errorf("%w: %s", ErrNotRegularFile, path)
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	info, err := file.Stat()
 	if err != nil {
 		file.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	if !info.Mode().IsRegular() {
 		file.Close()
-		return nil, fmt.Errorf("%w: %s", ErrNotRegularFile, path)
+		return nil, nil, fmt.Errorf("%w: %s", ErrNotRegularFile, path)
 	}
-	return file, nil
+	return file, info, nil
+}
+
+// OpenRegular opens path for reading without following a final symlink or
+// blocking on FIFOs/devices, and verifies via fstat that the opened descriptor
+// refers to a regular file.
+func OpenRegular(path string) (*os.File, error) {
+	file, _, err := openRegularInfo(path)
+	return file, err
+}
+
+// ReadRegularInfo reads the contents of a regular non-symlink file without
+// blocking on FIFOs/devices and returns the FileInfo observed on the opened
+// descriptor before reading.
+func ReadRegularInfo(path string) ([]byte, os.FileInfo, error) {
+	file, info, err := openRegularInfo(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return nil, nil, err
+	}
+	return data, info, nil
 }
 
 // ReadRegular reads the contents of a regular non-symlink file without
 // blocking on FIFOs/devices.
 func ReadRegular(path string) ([]byte, error) {
-	file, err := OpenRegular(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	return io.ReadAll(file)
+	data, _, err := ReadRegularInfo(path)
+	return data, err
 }

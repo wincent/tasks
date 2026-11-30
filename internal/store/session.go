@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/state"
@@ -20,12 +21,129 @@ type checkoutIdentity struct {
 	commonDirInfo     os.FileInfo
 }
 
+type refFileWitness struct {
+	info os.FileInfo // nil means ENOENT
+}
+
+func captureRefFile(path string) (refFileWitness, bool) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return refFileWitness{}, true
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return refFileWitness{}, false
+	}
+	return refFileWitness{info: info}, true
+}
+
+func (w refFileWitness) same(other refFileWitness) bool {
+	if w.info == nil || other.info == nil {
+		return w.info == nil && other.info == nil
+	}
+	return state.SameVersion(w.info, other.info)
+}
+
+type checkoutRefState struct {
+	configInfo     os.FileInfo
+	refsDirInfo    os.FileInfo
+	headsDirInfo   os.FileInfo
+	targetDirs     []os.FileInfo
+	headFile       refFileWitness
+	tasksRefFile   refFileWitness
+	targetRefFile  refFileWitness
+	packedRefsFile refFileWitness
+}
+
+func captureCheckoutRefState(gitDir, commonDir, targetBranch string) (checkoutRefState, bool) {
+	configInfo, err := os.Lstat(filepath.Join(commonDir, "config"))
+	if err != nil || !configInfo.Mode().IsRegular() {
+		return checkoutRefState{}, false
+	}
+	refsDirInfo, err := os.Lstat(filepath.Join(commonDir, "refs"))
+	if err != nil || !refsDirInfo.IsDir() {
+		return checkoutRefState{}, false
+	}
+	headsDir := filepath.Join(commonDir, "refs", "heads")
+	headsDirInfo, err := os.Lstat(headsDir)
+	if err != nil || !headsDirInfo.IsDir() {
+		return checkoutRefState{}, false
+	}
+	var targetDirs []os.FileInfo
+	if strings.Contains(targetBranch, "/") {
+		parts := strings.Split(targetBranch, "/")
+		cur := headsDir
+		for _, part := range parts[:len(parts)-1] {
+			cur = filepath.Join(cur, part)
+			info, err := os.Lstat(cur)
+			if errors.Is(err, os.ErrNotExist) {
+				targetDirs = append(targetDirs, nil)
+				break
+			}
+			if err != nil || !info.IsDir() {
+				return checkoutRefState{}, false
+			}
+			targetDirs = append(targetDirs, info)
+		}
+	}
+	headFile, ok := captureRefFile(filepath.Join(gitDir, "HEAD"))
+	if !ok || headFile.info == nil {
+		return checkoutRefState{}, false
+	}
+	tasksRefFile, ok := captureRefFile(filepath.Join(headsDir, "tasks"))
+	if !ok {
+		return checkoutRefState{}, false
+	}
+	targetRefFile, ok := captureRefFile(filepath.Join(headsDir, filepath.FromSlash(targetBranch)))
+	if !ok {
+		return checkoutRefState{}, false
+	}
+	packedRefsFile, ok := captureRefFile(filepath.Join(commonDir, "packed-refs"))
+	if !ok {
+		return checkoutRefState{}, false
+	}
+	return checkoutRefState{
+		configInfo:     configInfo,
+		refsDirInfo:    refsDirInfo,
+		headsDirInfo:   headsDirInfo,
+		targetDirs:     targetDirs,
+		headFile:       headFile,
+		tasksRefFile:   tasksRefFile,
+		targetRefFile:  targetRefFile,
+		packedRefsFile: packedRefsFile,
+	}, true
+}
+
+func (a checkoutRefState) same(b checkoutRefState) bool {
+	if !state.SameVersion(a.configInfo, b.configInfo) ||
+		!os.SameFile(a.refsDirInfo, b.refsDirInfo) ||
+		!os.SameFile(a.headsDirInfo, b.headsDirInfo) ||
+		len(a.targetDirs) != len(b.targetDirs) {
+		return false
+	}
+	for i := range a.targetDirs {
+		if a.targetDirs[i] == nil || b.targetDirs[i] == nil {
+			if a.targetDirs[i] != nil || b.targetDirs[i] != nil {
+				return false
+			}
+			continue
+		}
+		if !os.SameFile(a.targetDirs[i], b.targetDirs[i]) {
+			return false
+		}
+	}
+	return a.headFile.same(b.headFile) &&
+		a.tasksRefFile.same(b.tasksRefFile) &&
+		a.targetRefFile.same(b.targetRefFile) &&
+		a.packedRefsFile.same(b.packedRefsFile)
+}
+
 type sessionStore struct {
 	store           *Store
 	commonDir       string
 	identity        checkoutIdentity
 	validatedHead   git.ID
 	validatedTarget string
+	refState        *checkoutRefState
 }
 
 func captureCheckoutIdentity(st *Store, commonDir string) (checkoutIdentity, bool) {
@@ -98,9 +216,10 @@ func (o *sessionStore) borrow() *Store {
 }
 
 type storeCache struct {
-	opened  *sessionStore
-	retired []*Store
-	opens   int
+	opened    *sessionStore
+	retired   []*Store
+	opens     int
+	refChecks int
 }
 
 func (c *storeCache) retireStore() {
@@ -148,6 +267,14 @@ func (c *storeCache) reusableStore() (*Store, bool, error) {
 		c.retireStore()
 		return nil, false, nil
 	}
+	if o.refState != nil {
+		if cur, ok := captureCheckoutRefState(o.store.Paths.GitDir, o.commonDir, o.validatedTarget); ok && o.refState.same(cur) {
+			return o.borrow(), true, nil
+		}
+		o.refState = nil
+	}
+	c.refChecks++
+	before, beforeOK := captureCheckoutRefState(o.store.Paths.GitDir, o.commonDir, o.validatedTarget)
 	head, err := o.store.Repository.Head()
 	if err != nil {
 		c.retireStore()
@@ -169,8 +296,14 @@ func (c *storeCache) reusableStore() (*Store, bool, error) {
 		c.retireStore()
 		return nil, false, err
 	}
+	sameTarget := targetBranch == o.validatedTarget
 	o.validatedHead = head.ID
 	o.validatedTarget = targetBranch
+	if beforeOK && sameTarget {
+		if after, afterOK := captureCheckoutRefState(o.store.Paths.GitDir, o.commonDir, targetBranch); afterOK && before.same(after) {
+			o.refState = &after
+		}
+	}
 	return o.borrow(), true, nil
 }
 

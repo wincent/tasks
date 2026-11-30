@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/state"
 )
 
 var ticketName = regexp.MustCompile(`^([A-Z][A-Z0-9]*)-([1-9][0-9]*) (.+)\.md$`)
@@ -560,7 +561,6 @@ func (store *Store) Scan(includeArchived bool) ([]Task, error) {
 	if err != nil {
 		return nil, err
 	}
-	tasks := []Task{}
 	var failures []error
 	if includeArchived {
 		archived, err := store.archiveEntries(store.revision)
@@ -569,6 +569,22 @@ func (store *Store) Scan(includeArchived bool) ([]Task, error) {
 			failures = append(failures, err)
 		}
 	}
+	return store.scanEntries(entries, failures, func(entry taskEntry, _ string) (string, string, error) {
+		data, err := store.readTaskEntry(entry, store.prospective, false)
+		if err != nil {
+			return "", "", err
+		}
+		content := string(data)
+		status, _, err := parseTaskMetadata(content)
+		if err != nil {
+			return "", "", err
+		}
+		return status, content, nil
+	})
+}
+
+func (store *Store) scanEntries(entries []taskEntry, failures []error, readEntry func(entry taskEntry, path string) (status, content string, err error)) ([]Task, error) {
+	tasks := []Task{}
 	seen := map[int]string{}
 	duplicates := map[int]bool{}
 	for _, entry := range entries {
@@ -602,13 +618,7 @@ func (store *Store) Scan(includeArchived bool) ([]Task, error) {
 			failures = append(failures, fmt.Errorf("%s: invalid task title", path))
 			continue
 		}
-		data, err := store.readTaskEntry(entry, store.prospective, false)
-		if err != nil {
-			failures = append(failures, fmt.Errorf("%s: %w", path, err))
-			continue
-		}
-		content := string(data)
-		status, _, err := parseTaskMetadata(content)
+		status, content, err := readEntry(entry, path)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", path, err))
 			continue
@@ -626,6 +636,129 @@ func (store *Store) Scan(includeArchived bool) ([]Task, error) {
 	tasks = valid
 	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Number < tasks[j].Number })
 	return tasks, errors.Join(failures...)
+}
+
+type cachedTaskEntry struct {
+	info   os.FileInfo
+	status string
+	err    error
+}
+
+// ScanCache caches unarchived task summaries (all Task fields except Content)
+// across repeated read-only scans such as `tasks status --watch`. Cached file
+// and directory entries are reused only when state.SameVersion matches, and
+// fall back to fail-closed regular-file reads on any change.
+type ScanCache struct {
+	prefix      Prefix
+	path        string
+	prospective bool
+	revision    git.ID
+	prospTasks  []Task
+	prospErr    error
+
+	dirInfo    os.FileInfo
+	dirEntries []taskEntry
+	files      map[string]cachedTaskEntry
+	dirReads   int
+	fileReads  int
+}
+
+// ScanSummaries scans unarchived tasks in store, reusing cached metadata for
+// unchanged files. Returned Task values omit Content.
+func (c *ScanCache) ScanSummaries(store *Store) ([]Task, error) {
+	if store.prospective {
+		if c.prospective && c.prefix == store.Prefix && c.path == store.Path && c.revision == store.revision {
+			return slices.Clone(c.prospTasks), c.prospErr
+		}
+		tasks, err := store.Scan(false)
+		for i := range tasks {
+			tasks[i].Content = ""
+		}
+		c.prospective = true
+		c.prefix = store.Prefix
+		c.path = store.Path
+		c.revision = store.revision
+		c.prospTasks = tasks
+		c.prospErr = err
+		c.dirInfo = nil
+		c.dirEntries = nil
+		c.files = nil
+		return slices.Clone(tasks), err
+	}
+
+	if c.prospective || c.prefix != store.Prefix || c.path != store.Path {
+		c.prospective = false
+		c.prefix = store.Prefix
+		c.path = store.Path
+		c.revision = git.ID{}
+		c.prospTasks = nil
+		c.prospErr = nil
+		c.dirInfo = nil
+		c.dirEntries = nil
+		c.files = nil
+	}
+
+	var entries []taskEntry
+	curDir, lstatErr := os.Lstat(store.Path)
+	if lstatErr == nil && curDir.IsDir() && c.dirInfo != nil && state.SameVersion(c.dirInfo, curDir) {
+		entries = c.dirEntries
+	} else {
+		c.dirReads++
+		var err error
+		entries, err = store.entries("", git.ID{})
+		if err != nil {
+			c.dirInfo = nil
+			c.dirEntries = nil
+			return nil, err
+		}
+		if lstatErr == nil && curDir.IsDir() {
+			c.dirInfo = curDir
+			c.dirEntries = entries
+		} else {
+			c.dirInfo = nil
+			c.dirEntries = nil
+		}
+	}
+
+	seenFiles := make(map[string]struct{}, len(entries))
+	tasks, err := store.scanEntries(entries, nil, func(entry taskEntry, path string) (string, string, error) {
+		seenFiles[entry.name] = struct{}{}
+		if curInfo, statErr := os.Lstat(path); statErr == nil && curInfo.Mode().IsRegular() {
+			if prev, ok := c.files[entry.name]; ok && state.SameVersion(prev.info, curInfo) {
+				return prev.status, "", prev.err
+			}
+		}
+		c.fileReads++
+		data, info, readErr := regularContentsInfo(path)
+		if readErr != nil {
+			delete(c.files, entry.name)
+			return "", "", readErr
+		}
+		if data == nil {
+			delete(c.files, entry.name)
+			return "", "", errors.New("task disappeared while reading")
+		}
+		var status string
+		var parseErr error
+		if !utf8.Valid(data) {
+			parseErr = errors.New("task must be UTF-8")
+		} else {
+			status, _, parseErr = parseTaskMetadata(string(data))
+		}
+		if info != nil {
+			if c.files == nil {
+				c.files = map[string]cachedTaskEntry{}
+			}
+			c.files[entry.name] = cachedTaskEntry{info: info, status: status, err: parseErr}
+		}
+		return status, "", parseErr
+	})
+	for name := range c.files {
+		if _, ok := seenFiles[name]; !ok {
+			delete(c.files, name)
+		}
+	}
+	return tasks, err
 }
 
 type taskEntry struct {

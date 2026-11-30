@@ -44,22 +44,27 @@ func (e *RecoveryError) Error() string {
 }
 func (e *RecoveryError) Unwrap() error { return e.Err }
 
-func regularContents(path string) ([]byte, error) {
-	data, err := state.ReadRegular(path)
+func regularContentsInfo(path string) ([]byte, os.FileInfo, error) {
+	data, info, err := state.ReadRegularInfo(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if errors.Is(err, state.ErrNotRegularFile) {
-		return nil, fmt.Errorf("task must be a regular file: %s", path)
+		return nil, nil, fmt.Errorf("task must be a regular file: %s", path)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Preserve the distinction between an absent and an empty file.
 	if data == nil {
 		data = []byte{}
 	}
-	return data, nil
+	return data, info, nil
+}
+
+func regularContents(path string) ([]byte, error) {
+	data, _, err := regularContentsInfo(path)
+	return data, err
 }
 
 func equalContents(a, b []byte) bool { return (a == nil) == (b == nil) && bytes.Equal(a, b) }

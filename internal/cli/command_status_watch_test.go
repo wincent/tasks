@@ -321,6 +321,9 @@ func TestWatchStatusUpdateCadenceAndTransitions(t *testing.T) {
 			t.Errorf("wait[%d] = %v, want %v (all waits: %v)", i, waits[i], want, waits)
 		}
 	}
+	if lastWait := waits[len(waits)-1]; lastWait != watchIdlePollInterval {
+		t.Errorf("idle wait = %v, want %v (all waits: %v)", lastWait, watchIdlePollInterval, waits)
+	}
 
 	rendered := frames.writes[1 : len(frames.writes)-1]
 	// Because 30.25s, 30.50s, and 30.75s produce the same "30s" frame, there must
@@ -558,5 +561,190 @@ func TestSessionActivityCacheRecoveryAndSafety(t *testing.T) {
 	}
 	if act, ok := cache.poll(1, record, t2); ok {
 		t.Fatalf("symlink swap unexpectedly returned activity %+v", act)
+	}
+}
+
+func TestWatchStateCacheReuseAndInvalidation(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	run(t, root, "create", "Cached watched task", "--body", "requirements")
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := stateDirectory(paths)
+
+	t0 := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+	writeWatchSessionFile(t, directory, 1, root, "refs/heads/task/example-1-a", t0,
+		`{"type":"message","timestamp":"`+t0.Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"read"}]}}`,
+	)
+
+	inspector := store.NewInspector(repo)
+	defer inspector.Close()
+	tasks, err := inspector.Inspect(store.Prefix("EXAMPLE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cache := newWatchStateCache(directory)
+	defer cache.close()
+
+	// Initial idle collect reads directory and claim-1.json once.
+	snap := cache.collect(tasks, nil, t0)
+	if snap.err != nil || snap.merging || len(snap.tasks) != 0 {
+		t.Fatalf("initial idle snapshot = %+v", snap)
+	}
+	if cache.dirReads != 1 || cache.claimReads != 1 {
+		t.Fatalf("initial counts: dirReads=%d claimReads=%d, want 1/1", cache.dirReads, cache.claimReads)
+	}
+
+	// Repeated idle collects perform zero directory or claim reads.
+	for range 5 {
+		snap = cache.collect(tasks, nil, t0.Add(time.Second))
+		if snap.err != nil || snap.merging || len(snap.tasks) != 0 {
+			t.Fatalf("steady idle snapshot = %+v", snap)
+		}
+	}
+	if cache.dirReads != 1 || cache.claimReads != 1 {
+		t.Fatalf("steady idle counts: dirReads=%d claimReads=%d, want 1/1", cache.dirReads, cache.claimReads)
+	}
+
+	// Acquiring a run lock creates run-1.lock (1 dir read, 0 claim reads) and
+	// surfaces task 1 as active.
+	lock1, err := state.TryLock(runLockPath(directory, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock1.Close()
+	snap = cache.collect(tasks, nil, t0.Add(2*time.Second))
+	if snap.err != nil || len(snap.tasks) != 1 || snap.tasks[0].info.Status != "active" || !snap.tasks[0].hasActivity {
+		t.Fatalf("active snapshot = %+v", snap)
+	}
+	if cache.dirReads != 2 || cache.claimReads != 1 {
+		t.Fatalf("after lock create: dirReads=%d claimReads=%d, want 2/1", cache.dirReads, cache.claimReads)
+	}
+
+	// Releasing and reacquiring the permanent lock inode requires zero dir or
+	// claim reads.
+	if err := lock1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	snap = cache.collect(tasks, nil, t0.Add(3*time.Second))
+	if snap.err != nil || len(snap.tasks) != 0 {
+		t.Fatalf("released snapshot = %+v", snap)
+	}
+	if cache.dirReads != 2 || cache.claimReads != 1 {
+		t.Fatalf("after lock release: dirReads=%d claimReads=%d, want 2/1", cache.dirReads, cache.claimReads)
+	}
+
+	// Updating claim-1.json invalidates only that claim cache entry.
+	claimPath := taskSessionPath(directory, 1)
+	if err := writeTaskSession(directory, 1, taskSession{
+		Worktree: root,
+		Branch:   "refs/heads/task/example-1-a",
+		Reason:   "waiting for input",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lock2, err := state.TryLock(runLockPath(directory, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock2.Close()
+	snap = cache.collect(tasks, nil, t0.Add(4*time.Second))
+	if snap.err != nil || len(snap.tasks) != 1 || snap.tasks[0].info.Reason != "waiting for input" {
+		t.Fatalf("updated claim snapshot = %+v", snap)
+	}
+	if cache.claimReads != 2 {
+		t.Fatalf("after claim update: claimReads=%d, want 2", cache.claimReads)
+	}
+
+	// Swapping claim-1.json for a symlink must fail closed.
+	target := filepath.Join(t.TempDir(), "claim-target.json")
+	writeSafetyFile(t, target, `{"worktree":"`+root+`"}`)
+	if err := os.Remove(claimPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, claimPath); err != nil {
+		t.Fatal(err)
+	}
+	snap = cache.collect(tasks, nil, t0.Add(5*time.Second))
+	if snap.err == nil {
+		t.Fatalf("expected symlink claim error, got %+v", snap)
+	}
+}
+
+func TestWatchStatusDecouplesDisplayTicksFromStatePolls(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	run(t, root, "create", "Fast timer task", "--body", "requirements")
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := stateDirectory(paths)
+
+	t0 := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+	sess1 := writeWatchSessionFile(t, directory, 1, root, "refs/heads/task/example-1-a", t0,
+		`{"type":"message","timestamp":"`+t0.Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"read"}]}}`,
+	)
+	lock1, err := state.TryLock(runLockPath(directory, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock1.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Advance 100ms at a time: 1.4s -> 1.5s -> 1.6s -> 1.7s.
+	// Append a new session entry right after the 1.4s initial poll:
+	// - 1.5s (+100ms) and 1.6s (+200ms) are display-only ticks (must still
+	//   redraw 1.5s and 1.6s without polling the filesystem).
+	// - 1.7s (+300ms >= 250ms) triggers a state poll and picks up the new entry.
+	now := t0.Add(1400 * time.Millisecond)
+	step := 0
+	var frames recordedWatchFrames
+	clock := watchClock{
+		now: func() time.Time { return now },
+		after: func(d time.Duration) (<-chan time.Time, func()) {
+			step++
+			switch step {
+			case 1:
+				appendWatchSessionEntry(t, sess1, `{"type":"message","timestamp":"`+t0.Add(1450*time.Millisecond).Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"toolCall","id":"c2","name":"edit"}]}}`)
+				now = now.Add(d) // 1.5s
+			case 2:
+				now = now.Add(d) // 1.6s
+			case 3:
+				now = now.Add(d) // 1.7s
+			case 4:
+				cancel()
+			}
+			ch := make(chan time.Time, 1)
+			ch <- now
+			return ch, func() {}
+		},
+	}
+
+	inspector := store.NewInspector(repo)
+	defer inspector.Close()
+	err = watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{Out: &frames, Env: withEnv(nil, "TERM=xterm", "NO_COLOR=1")}, clock)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("watchStatus err = %v, want context.Canceled", err)
+	}
+	rendered := frames.writes[1 : len(frames.writes)-1]
+	if len(rendered) != 4 {
+		t.Fatalf("got %d rendered frames, want 4:\n%q", len(rendered), rendered)
+	}
+	wantSubstrings := []string{
+		"Last activity (1.4s): Running read...",
+		"Last activity (1.5s): Running read...",
+		"Last activity (1.6s): Running read...",
+		"Last activity (0.2s): Running edit...",
+	}
+	for i, want := range wantSubstrings {
+		if !strings.Contains(rendered[i], want) {
+			t.Errorf("frame[%d] missing %q:\n%q", i, want, rendered[i])
+		}
 	}
 }

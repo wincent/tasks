@@ -37,21 +37,26 @@ func taskSessionPath(directory string, n int) string {
 }
 
 func readTaskSession(directory string, n int) (*taskSession, error) {
-	data, err := state.ReadRegular(taskSessionPath(directory, n))
+	record, _, err := readTaskSessionInfo(directory, n)
+	return record, err
+}
+
+func readTaskSessionInfo(directory string, n int) (*taskSession, os.FileInfo, error) {
+	data, info, err := state.ReadRegularInfo(taskSessionPath(directory, n))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var record taskSession
 	if err := json.Unmarshal(data, &record); err != nil {
-		return nil, err
+		return nil, info, err
 	}
 	if !filepath.IsAbs(record.Worktree) || (record.SessionFile != "" && !filepath.IsAbs(record.SessionFile)) {
-		return nil, fmt.Errorf("invalid saved checkout or session in %s", filepath.Base(taskSessionPath(directory, n)))
+		return nil, info, fmt.Errorf("invalid saved checkout or session in %s", filepath.Base(taskSessionPath(directory, n)))
 	}
-	return &record, nil
+	return &record, info, nil
 }
 
 func writeTaskSession(directory string, n int, record taskSession) error {

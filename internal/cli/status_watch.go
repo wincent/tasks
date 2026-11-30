@@ -5,22 +5,26 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/rivo/uniseg"
 
+	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/store"
 	"github.com/wincent/tasks/internal/tail"
 	"github.com/wincent/tasks/internal/terminal"
 )
 
 const (
-	watchFastThreshold = 30 * time.Second
-	watchFastStep      = 100 * time.Millisecond
-	watchSlowStep      = time.Second
-	watchPollInterval  = 250 * time.Millisecond
+	watchFastThreshold    = 30 * time.Second
+	watchFastStep         = 100 * time.Millisecond
+	watchSlowStep         = time.Second
+	watchPollInterval     = 250 * time.Millisecond
+	watchIdlePollInterval = time.Second
 
 	watchEnter = "\x1b[?1049h\x1b[?25l"
 	watchLeave = "\x1b[?25h\x1b[?1049l"
@@ -154,19 +158,143 @@ type watchSnapshot struct {
 	err     error
 }
 
-func collectWatchSnapshot(directory string, tasks *store.Store, inspectErr error, cache *sessionActivityCache, now time.Time) watchSnapshot {
-	activity := readActivityState(directory)
-	merging, err := joinMergeStatus(activity, inspectErr)
+type cachedTaskSession struct {
+	info   os.FileInfo
+	record *taskSession
+	err    error
+}
+
+type watchStateCache struct {
+	directory  string
+	dirInfo    os.FileInfo
+	dirAbsent  bool
+	activity   *activityState
+	scan       store.ScanCache
+	claims     map[int]cachedTaskSession
+	locks      *state.LockProbeCache
+	sessions   *sessionActivityCache
+	dirReads   int
+	claimReads int
+}
+
+func newWatchStateCache(directory string) *watchStateCache {
+	return &watchStateCache{
+		directory: directory,
+		claims:    map[int]cachedTaskSession{},
+		locks:     state.NewLockProbeCache(),
+		sessions:  newSessionActivityCache(),
+	}
+}
+
+func (c *watchStateCache) close() {
+	c.locks.Close()
+	c.sessions.close()
+}
+
+func (c *watchStateCache) readActivity() *activityState {
+	curInfo, err := os.Lstat(c.directory)
+	if errors.Is(err, os.ErrNotExist) {
+		if c.dirAbsent && c.activity != nil {
+			return c.activity
+		}
+		c.dirInfo = nil
+		c.dirAbsent = true
+		c.activity = &activityState{directory: c.directory, present: map[string]struct{}{}}
+		return c.activity
+	}
+	if err == nil && curInfo.IsDir() && !c.dirAbsent && c.dirInfo != nil && state.SameVersion(c.dirInfo, curInfo) && c.activity != nil {
+		return c.activity
+	}
+	c.dirReads++
+	activity, info := readActivityStateInfo(c.directory)
+	c.dirAbsent = false
+	if info != nil && err == nil && curInfo.IsDir() && state.SameVersion(curInfo, info) {
+		c.dirInfo = info
+	} else {
+		c.dirInfo = nil
+	}
+	c.activity = activity
+	return activity
+}
+
+func (c *watchStateCache) readClaim(n int) (*taskSession, error) {
+	path := taskSessionPath(c.directory, n)
+	if curInfo, err := os.Lstat(path); err == nil && curInfo.Mode().IsRegular() {
+		if prev, ok := c.claims[n]; ok && prev.info != nil && state.SameVersion(prev.info, curInfo) {
+			return prev.record, prev.err
+		}
+	}
+	c.claimReads++
+	record, info, err := readTaskSessionInfo(c.directory, n)
+	if info != nil {
+		c.claims[n] = cachedTaskSession{info: info, record: record, err: err}
+	} else {
+		delete(c.claims, n)
+	}
+	return record, err
+}
+
+func (c *watchStateCache) describeActivity(activity *activityState, prefix store.Prefix, task store.Task, seenClaims map[int]struct{}, seenLocks map[string]struct{}) (taskActivity, *taskSession, error) {
+	result := taskActivity{Number: task.Number, Title: task.Title, Status: task.Status}
+	if task.Archived {
+		return result, nil, nil
+	}
+	var record *taskSession
+	if activity.has(taskSessionName(task.Number)) {
+		seenClaims[task.Number] = struct{}{}
+		var err error
+		record, err = c.readClaim(task.Number)
+		if err != nil {
+			return result, nil, err
+		}
+	}
+	if record != nil {
+		result.Worktree, result.Session, result.Reason = record.Worktree, record.SessionFile, record.Reason
+	}
+	live := false
+	lockPath := activeLockPath(c.directory, prefix, task.Number, record)
+	if activity.has(filepath.Base(lockPath)) {
+		seenLocks[lockPath] = struct{}{}
+		var err error
+		live, err = c.locks.Held(lockPath)
+		if err != nil {
+			return result, nil, err
+		}
+	}
+	switch {
+	case live:
+		result.Status = "active"
+	case result.Status == "active":
+		result.Status, result.Reason = "blocked", "previous run stopped; run this task again to continue"
+	}
+	return result, record, nil
+}
+
+func (c *watchStateCache) collect(tasks *store.Store, inspectErr error, now time.Time) watchSnapshot {
+	activity := c.readActivity()
+	seenLocks := make(map[string]struct{})
+	var merging bool
+	err := inspectErr
+	if activity.has("merge.lock") {
+		mergeLock := filepath.Join(c.directory, "merge.lock")
+		seenLocks[mergeLock] = struct{}{}
+		var lockErr error
+		merging, lockErr = c.locks.Held(mergeLock)
+		err = errors.Join(err, lockErr)
+	}
 	snapshot := watchSnapshot{merging: merging, err: err}
 	if tasks == nil {
-		cache.prune(nil)
+		c.locks.Prune(seenLocks)
+		c.sessions.prune(nil)
+		clear(c.claims)
 		return snapshot
 	}
-	scanned, scanErr := tasks.Scan(false)
+	scanned, scanErr := c.scan.ScanSummaries(tasks)
 	snapshot.err = errors.Join(snapshot.err, scanErr)
-	seen := make(map[int]struct{})
+	seenClaims := make(map[int]struct{})
+	seenSessions := make(map[int]struct{})
 	for _, task := range scanned {
-		info, record, e := describeActivity(activity, tasks.Prefix, task, false)
+		info, record, e := c.describeActivity(activity, tasks.Prefix, task, seenClaims, seenLocks)
 		if e != nil {
 			snapshot.err = errors.Join(snapshot.err, e)
 			continue
@@ -174,20 +302,38 @@ func collectWatchSnapshot(directory string, tasks *store.Store, inspectErr error
 		if info.Status != "active" && info.Status != "blocked" {
 			continue
 		}
-		seen[info.Number] = struct{}{}
-		act, hasAct := cache.poll(info.Number, record, now)
+		seenSessions[info.Number] = struct{}{}
+		act, hasAct := c.sessions.poll(info.Number, record, now)
 		snapshot.tasks = append(snapshot.tasks, watchedTask{
 			info:        info,
 			activity:    act,
 			hasActivity: hasAct,
 		})
 	}
-	cache.prune(seen)
+	for n := range c.claims {
+		if _, ok := seenClaims[n]; !ok {
+			delete(c.claims, n)
+		}
+	}
+	c.locks.Prune(seenLocks)
+	c.sessions.prune(seenSessions)
 	return snapshot
 }
 
-func nextWatchWait(snapshot watchSnapshot, now time.Time) time.Duration {
-	wait := watchPollInterval
+func watchSnapshotIdle(snapshot watchSnapshot) bool {
+	return snapshot.err == nil && !snapshot.merging && len(snapshot.tasks) == 0
+}
+
+func watchStateInterval(snapshot watchSnapshot) time.Duration {
+	if watchSnapshotIdle(snapshot) {
+		return watchIdlePollInterval
+	}
+	return watchPollInterval
+}
+
+func nextWatchWait(snapshot watchSnapshot, now time.Time) (wait time.Duration, pollOnWake bool) {
+	wait = watchStateInterval(snapshot)
+	pollOnWake = true
 	for _, task := range snapshot.tasks {
 		if !task.hasActivity {
 			continue
@@ -195,9 +341,10 @@ func nextWatchWait(snapshot watchSnapshot, now time.Time) time.Duration {
 		step := nextActivityStep(now.Sub(task.activity.At))
 		if step < wait {
 			wait = step
+			pollOnWake = false
 		}
 	}
-	return wait
+	return wait, pollOnWake
 }
 
 func renderWatchLines(p presentation, prefix store.Prefix, columns int, snapshot watchSnapshot, now time.Time) []string {
@@ -276,24 +423,30 @@ func watchStatus(ctx context.Context, directory string, inspector *store.Inspect
 	}
 	defer io.WriteString(streams.Out, watchLeave)
 
-	cache := newSessionActivityCache()
-	defer cache.close()
+	stateCache := newWatchStateCache(directory)
+	defer stateCache.close()
 
 	p := streams.presentation(streams.Out)
 	var lastFrame string
+	var snapshot watchSnapshot
+	var lastPoll time.Time
 	first := true
+	pollDue := true
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var inspectErr error
-		if first {
-			first = false
-		} else {
-			tasks, inspectErr = inspector.Inspect(prefix)
-		}
 		now := clock.now()
-		snapshot := collectWatchSnapshot(directory, tasks, inspectErr, cache, now)
+		if first || pollDue || now.Sub(lastPoll) >= watchStateInterval(snapshot) {
+			var inspectErr error
+			if first {
+				first = false
+			} else {
+				tasks, inspectErr = inspector.Inspect(prefix)
+			}
+			snapshot = stateCache.collect(tasks, inspectErr, now)
+			lastPoll = now
+		}
 		frame := formatWatchFrame(renderWatchLines(p, prefix, terminal.Columns(streams.Out), snapshot, now))
 		if frame != lastFrame {
 			if _, err := io.WriteString(streams.Out, frame); err != nil {
@@ -304,7 +457,9 @@ func watchStatus(ctx context.Context, directory string, inspector *store.Inspect
 			}
 			lastFrame = frame
 		}
-		ch, stop := clock.after(nextWatchWait(snapshot, now))
+		wait, wakeForPoll := nextWatchWait(snapshot, now)
+		pollDue = wakeForPoll
+		ch, stop := clock.after(wait)
 		select {
 		case <-ctx.Done():
 			stop()

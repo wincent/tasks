@@ -25,6 +25,21 @@ func ProbeExclusiveLock(path string) (*Probe, error) {
 	return probeLock(path, syscall.LOCK_EX)
 }
 
+const maxCachedLockProbes = 128
+
+func flockNonBlock(fd int, mode int) (bool, error) {
+	for {
+		err := syscall.Flock(fd, mode|syscall.LOCK_NB)
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return true, nil
+		}
+		return false, err
+	}
+}
+
 func probeLock(path string, mode int) (*Probe, error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
@@ -41,15 +56,8 @@ func probeLock(path string, mode int) (*Probe, error) {
 	if !info.Mode().IsRegular() {
 		return closeError(errors.New("lock probe requires a regular file"))
 	}
-	var lockErr error
-	for {
-		lockErr = syscall.Flock(int(file.Fd()), mode|syscall.LOCK_NB)
-		if !errors.Is(lockErr, syscall.EINTR) {
-			break
-		}
-	}
-	held := errors.Is(lockErr, syscall.EWOULDBLOCK)
-	if lockErr != nil && !held {
+	held, lockErr := flockNonBlock(int(file.Fd()), mode)
+	if lockErr != nil {
 		return closeError(lockErr)
 	}
 	actual, err := os.Lstat(path)
@@ -67,6 +75,7 @@ func probeLock(path string, mode int) (*Probe, error) {
 	}
 	return &Probe{Held: held, file: file}, nil
 }
+
 func (probe *Probe) Close() error {
 	if probe.file == nil {
 		return nil
@@ -77,4 +86,130 @@ func (probe *Probe) Close() error {
 		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
 	}
 	return file.Close()
+}
+
+type cachedLockProbe struct {
+	file *os.File
+	info os.FileInfo
+}
+
+// LockProbeCache reuses read-only descriptors for repeated non-blocking shared
+// lock probes against permanent lock inodes without opening or closing on every
+// poll. Descriptors never hold locks between calls, and removal, replacement,
+// or swap to a non-regular file is detected fail-closed.
+type LockProbeCache struct {
+	entries map[string]*cachedLockProbe
+	opens   int
+}
+
+// NewLockProbeCache creates an empty reusable lock probe cache.
+func NewLockProbeCache() *LockProbeCache {
+	return &LockProbeCache{entries: map[string]*cachedLockProbe{}}
+}
+
+// Held reports whether path currently has an exclusive kernel lock held.
+func (c *LockProbeCache) Held(path string) (bool, error) {
+	if c != nil {
+		if entry, ok := c.entries[path]; ok {
+			held, err := flockNonBlock(int(entry.file.Fd()), syscall.LOCK_SH)
+			if err != nil {
+				c.delete(path)
+				return false, err
+			}
+			actual, lstatErr := os.Lstat(path)
+			if !held {
+				_ = syscall.Flock(int(entry.file.Fd()), syscall.LOCK_UN)
+			}
+			if errors.Is(lstatErr, os.ErrNotExist) {
+				c.delete(path)
+				return false, nil
+			}
+			if lstatErr != nil {
+				c.delete(path)
+				return false, lstatErr
+			}
+			if actual.Mode().IsRegular() && os.SameFile(entry.info, actual) {
+				return held, nil
+			}
+			c.delete(path)
+		}
+	}
+
+	if c != nil {
+		c.opens++
+	}
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		file.Close()
+		return false, errors.New("lock probe requires a regular file")
+	}
+	held, err := flockNonBlock(int(file.Fd()), syscall.LOCK_SH)
+	if err != nil {
+		file.Close()
+		return false, err
+	}
+	actual, lstatErr := os.Lstat(path)
+	if !held {
+		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+	}
+	if lstatErr != nil {
+		file.Close()
+		return false, lstatErr
+	}
+	if !actual.Mode().IsRegular() || !os.SameFile(info, actual) {
+		file.Close()
+		return false, errors.New("lock identity changed during probe")
+	}
+	if c != nil && len(c.entries) < maxCachedLockProbes {
+		if c.entries == nil {
+			c.entries = map[string]*cachedLockProbe{}
+		}
+		c.entries[path] = &cachedLockProbe{file: file, info: info}
+	} else {
+		_ = file.Close()
+	}
+	return held, nil
+}
+
+func (c *LockProbeCache) delete(path string) {
+	if c == nil {
+		return
+	}
+	if entry, ok := c.entries[path]; ok {
+		_ = entry.file.Close()
+		delete(c.entries, path)
+	}
+}
+
+// Prune closes and removes cached descriptors not present in keep.
+func (c *LockProbeCache) Prune(keep map[string]struct{}) {
+	if c == nil {
+		return
+	}
+	for path := range c.entries {
+		if _, ok := keep[path]; !ok {
+			c.delete(path)
+		}
+	}
+}
+
+// Close releases all cached file descriptors.
+func (c *LockProbeCache) Close() {
+	if c == nil {
+		return
+	}
+	for path := range c.entries {
+		c.delete(path)
+	}
 }
