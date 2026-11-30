@@ -7,79 +7,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
-	"slices"
 	"strings"
 	"testing"
 
 	"github.com/wincent/tasks/internal/process"
 	"github.com/wincent/tasks/internal/testutil"
 )
-
-var tmuxOSC7501Pattern = regexp.MustCompile(`\x1bPtmux;\x1b\x1b\]7501;([^\x1b]+)\x1b\x1b\\\x1b\\`)
-
-type osc7501Record struct {
-	state string
-	id    string
-	app   string
-}
-
-var osc7501IDPattern = regexp.MustCompile(`^tasks/[0-9a-f]{32}$`)
-
-func parseTmuxOSC7501(t *testing.T, raw string) []osc7501Record {
-	t.Helper()
-	matches := tmuxOSC7501Pattern.FindAllStringSubmatch(raw, -1)
-	var records []osc7501Record
-	for _, match := range matches {
-		fields := map[string]string{}
-		for _, pair := range strings.Split(match[1], ":") {
-			k, v, ok := strings.Cut(pair, "=")
-			if !ok {
-				t.Fatalf("malformed OSC 7501 field %q in %q", pair, match[0])
-			}
-			fields[k] = v
-		}
-		if len(fields) != 3 {
-			t.Fatalf("unexpected OSC 7501 fields %v in %q", fields, match[0])
-		}
-		rec := osc7501Record{
-			state: fields["state"],
-			id:    fields["id"],
-			app:   fields["app"],
-		}
-		if !osc7501IDPattern.MatchString(rec.id) {
-			t.Fatalf("unexpected OSC 7501 id %q in %q", rec.id, match[0])
-		}
-		if rec.app != "tasks" {
-			t.Fatalf("unexpected OSC 7501 app %q in %q", rec.app, match[0])
-		}
-		records = append(records, rec)
-	}
-	return records
-}
-
-func assertOSC7501States(t *testing.T, raw string, want ...string) {
-	t.Helper()
-	records := parseTmuxOSC7501(t, raw)
-	var got []string
-	var id string
-	for i, rec := range records {
-		got = append(got, rec.state)
-		if i == 0 {
-			id = rec.id
-		} else if rec.id != id {
-			t.Fatalf("OSC 7501 id changed mid-run: %q -> %q (%+v)", id, rec.id, records)
-		}
-	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("OSC 7501 states = %q, want %q\nraw output: %q", got, want, raw)
-	}
-	// Ensure no unparsed 7501 sequences remain.
-	stripped := tmuxOSC7501Pattern.ReplaceAllString(raw, "")
-	if strings.Contains(stripped, "7501;") {
-		t.Fatalf("found unparsed OSC 7501 sequence in %q", stripped)
-	}
-}
 
 func TestProgramStatusRunAndGoSuccess(t *testing.T) {
 	t.Parallel()
@@ -121,7 +54,7 @@ func TestProgramStatusRunAndGoSuccess(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%v failed: %v\nstderr: %s", tc.args, err, diag.String())
 			}
-			assertOSC7501States(t, gotOut, "working", "done")
+			testutil.AssertOSC7501States(t, gotOut, "working", "done")
 			if strings.Contains(diag.String(), "7501;") {
 				t.Fatalf("unexpected OSC 7501 sequence on stderr: %q", diag.String())
 			}
@@ -151,7 +84,7 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 		if err == nil || ExitCode(err) != 17 {
 			t.Fatalf("got error %v, want exit 17", err)
 		}
-		assertOSC7501States(t, gotOut, "working", "error")
+		testutil.AssertOSC7501States(t, gotOut, "working", "error")
 	})
 
 	t.Run("pi needs attention", func(t *testing.T) {
@@ -175,7 +108,7 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error for Needs attention response")
 		}
-		assertOSC7501States(t, gotOut, "working", "error")
+		testutil.AssertOSC7501States(t, gotOut, "working", "error")
 	})
 
 	t.Run("merge conflict", func(t *testing.T) {
@@ -200,7 +133,7 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected merge conflict error")
 		}
-		assertOSC7501States(t, gotOut, "working", "error")
+		testutil.AssertOSC7501States(t, gotOut, "working", "error")
 	})
 
 	t.Run("post-checkout hook failure", func(t *testing.T) {
@@ -234,7 +167,7 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected post-checkout hook error")
 		}
-		assertOSC7501States(t, gotOut, "working", "error")
+		testutil.AssertOSC7501States(t, gotOut, "working", "error")
 	})
 
 	t.Run("go failure emits error", func(t *testing.T) {
@@ -256,7 +189,7 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 		if err == nil || ExitCode(err) != 17 {
 			t.Fatalf("got error %v, want exit 17", err)
 		}
-		assertOSC7501States(t, gotOut, "working", "error")
+		testutil.AssertOSC7501States(t, gotOut, "working", "error")
 	})
 
 	t.Run("resumed checkout emits working and done with distinct id", func(t *testing.T) {
@@ -280,7 +213,7 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 		if err == nil || ExitCode(err) != 17 {
 			t.Fatalf("first run: got error %v, want exit 17", err)
 		}
-		assertOSC7501States(t, got1, "working", "error")
+		testutil.AssertOSC7501States(t, got1, "working", "error")
 
 		out2, readOut2 := testutil.CapturePTY(t, 120)
 		var diag2 bytes.Buffer
@@ -297,9 +230,9 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 		if err != nil {
 			t.Fatalf("second run failed: %v\nstderr: %s", err, diag2.String())
 		}
-		assertOSC7501States(t, got2, "working", "done")
-		id1 := parseTmuxOSC7501(t, got1)[0].id
-		id2 := parseTmuxOSC7501(t, got2)[0].id
+		testutil.AssertOSC7501States(t, got2, "working", "done")
+		id1 := testutil.ParseTmuxOSC7501(t, got1)[0].ID
+		id2 := testutil.ParseTmuxOSC7501(t, got2)[0].ID
 		if id1 == id2 {
 			t.Fatalf("expected distinct OSC 7501 ids across runs, both were %q", id1)
 		}
@@ -329,7 +262,7 @@ func TestProgramStatusCancellationClearsRecord(t *testing.T) {
 	if err == nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("got error %v, want context.Canceled", err)
 	}
-	assertOSC7501States(t, gotOut, "working", "clear")
+	testutil.AssertOSC7501States(t, gotOut, "working", "clear")
 }
 
 func TestProgramStatusGatingConditions(t *testing.T) {
@@ -435,7 +368,7 @@ func TestProgramStatusGatingConditions(t *testing.T) {
 			} else if err != nil {
 				t.Fatalf("%v failed: %v\nstderr: %s", tc.args, err, diag.String())
 			}
-			assertOSC7501States(t, gotOut, tc.wantStates...)
+			testutil.AssertOSC7501States(t, gotOut, tc.wantStates...)
 		})
 	}
 }
@@ -522,7 +455,7 @@ func TestProgramStatusConfigAndEnvPrecedence(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%v failed: %v\nstderr: %s", tc.args, err, diag.String())
 			}
-			assertOSC7501States(t, gotOut, tc.wantStates...)
+			testutil.AssertOSC7501States(t, gotOut, tc.wantStates...)
 		})
 	}
 }

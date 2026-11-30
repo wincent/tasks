@@ -353,7 +353,7 @@ func TestRunMultipleTasksProgramStatus(t *testing.T) {
 		if err != nil {
 			t.Fatalf("run 1 2 failed: %v\nstderr: %s", err, diag.String())
 		}
-		assertOSC7501States(t, gotOut, "working", "done")
+		testutil.AssertOSC7501States(t, gotOut, "working", "done")
 	})
 
 	t.Run("second task fails preflight", func(t *testing.T) {
@@ -377,7 +377,7 @@ func TestRunMultipleTasksProgramStatus(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error for missing second task")
 		}
-		assertOSC7501States(t, gotOut, "working", "error")
+		testutil.AssertOSC7501States(t, gotOut, "working", "error")
 	})
 
 	t.Run("cancelled during second task", func(t *testing.T) {
@@ -409,6 +409,6 @@ func TestRunMultipleTasksProgramStatus(t *testing.T) {
 		if err == nil || !errors.Is(err, context.Canceled) {
 			t.Fatalf("got err %v, want context.Canceled", err)
 		}
-		assertOSC7501States(t, gotOut, "working", "clear")
+		testutil.AssertOSC7501States(t, gotOut, "working", "clear")
 	})
 }
