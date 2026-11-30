@@ -210,6 +210,7 @@ type watchStateCache struct {
 	sessions   *sessionActivityCache
 	dirReads   int
 	claimReads int
+	now        func() time.Time
 }
 
 func newWatchStateCache(directory string) *watchStateCache {
@@ -226,7 +227,15 @@ func (c *watchStateCache) close() {
 	c.sessions.close()
 }
 
+func (c *watchStateCache) currentTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
 func (c *watchStateCache) readActivity() *activityState {
+	capturedAt := c.currentTime()
 	curInfo, err := os.Lstat(c.directory)
 	if errors.Is(err, os.ErrNotExist) {
 		if c.dirAbsent && c.activity != nil {
@@ -237,13 +246,13 @@ func (c *watchStateCache) readActivity() *activityState {
 		c.activity = &activityState{directory: c.directory, present: map[string]struct{}{}}
 		return c.activity
 	}
-	if err == nil && curInfo.IsDir() && !c.dirAbsent && c.dirInfo != nil && state.SameVersion(c.dirInfo, curInfo) && c.activity != nil {
+	if err == nil && curInfo.IsDir() && !c.dirAbsent && c.dirInfo != nil && state.SameVersion(c.dirInfo, curInfo) && state.VersionSettled(curInfo, capturedAt) && c.activity != nil {
 		return c.activity
 	}
 	c.dirReads++
 	activity, info := readActivityStateInfo(c.directory)
 	c.dirAbsent = false
-	if info != nil && err == nil && curInfo.IsDir() && state.SameVersion(curInfo, info) {
+	if info != nil && err == nil && curInfo.IsDir() && state.SameVersion(curInfo, info) && state.VersionSettled(info, capturedAt) {
 		c.dirInfo = info
 	} else {
 		c.dirInfo = nil

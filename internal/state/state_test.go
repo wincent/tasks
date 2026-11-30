@@ -598,3 +598,79 @@ func TestLockProbeCacheReuseAndSafety(t *testing.T) {
 		t.Fatalf("pruned path did not reopen: %d vs %d", cache.opens, opensBeforePrune+1)
 	}
 }
+
+type syntheticFileInfo struct {
+	modTime time.Time
+}
+
+func (f syntheticFileInfo) Name() string       { return "dir" }
+func (f syntheticFileInfo) Size() int64        { return 0 }
+func (f syntheticFileInfo) Mode() os.FileMode  { return os.ModeDir | 0700 }
+func (f syntheticFileInfo) ModTime() time.Time { return f.modTime }
+func (f syntheticFileInfo) IsDir() bool        { return true }
+func (f syntheticFileInfo) Sys() any           { return nil }
+
+func TestVersionSettled(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	info, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct, ok := statCtime(info)
+	if !ok {
+		t.Fatal("expected statCtime to succeed for real directory")
+	}
+	ctime := time.Unix(int64(ct.Sec), int64(ct.Nsec))
+	latest := info.ModTime()
+	if ctime.After(latest) {
+		latest = ctime
+	}
+
+	if VersionSettled(nil, latest.Add(time.Second)) {
+		t.Fatal("VersionSettled(nil) = true, want false")
+	}
+	if VersionSettled(info, time.Time{}) {
+		t.Fatal("VersionSettled(zero capturedAt) = true, want false")
+	}
+	if VersionSettled(syntheticFileInfo{modTime: latest.Add(-time.Hour)}, latest.Add(time.Second)) {
+		t.Fatal("VersionSettled(synthetic without Stat_t) = true, want false")
+	}
+	if VersionSettled(info, latest) {
+		t.Fatal("VersionSettled at age 0 = true, want false")
+	}
+	if VersionSettled(info, latest.Add(RacyStatMargin/2)) {
+		t.Fatal("VersionSettled within margin = true, want false")
+	}
+	if VersionSettled(info, latest.Add(RacyStatMargin)) {
+		t.Fatal("VersionSettled at exact margin boundary = true, want false")
+	}
+	if !VersionSettled(info, latest.Add(RacyStatMargin+time.Nanosecond)) {
+		t.Fatal("VersionSettled strictly past margin = false, want true")
+	}
+	if VersionSettled(info, latest.Add(-time.Second)) {
+		t.Fatal("VersionSettled with future timestamps = true, want false")
+	}
+
+	// Backdating mtime via os.Chtimes leaves ctime fresh; VersionSettled must
+	// still reject the directory until ctime ages past RacyStatMargin.
+	past := latest.Add(-time.Hour)
+	if err := os.Chtimes(dir, past, past); err != nil {
+		t.Fatal(err)
+	}
+	chtimedInfo, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newCT, ok := statCtime(chtimedInfo)
+	if !ok {
+		t.Fatal("expected statCtime after Chtimes")
+	}
+	newCtime := time.Unix(int64(newCT.Sec), int64(newCT.Nsec))
+	if VersionSettled(chtimedInfo, newCtime.Add(RacyStatMargin)) {
+		t.Fatal("VersionSettled accepted fresh ctime with backdated mtime")
+	}
+	if !VersionSettled(chtimedInfo, newCtime.Add(RacyStatMargin+time.Nanosecond)) {
+		t.Fatal("VersionSettled rejected settled ctime with backdated mtime")
+	}
+}

@@ -759,6 +759,7 @@ func TestWatchStateCacheReuseAndInvalidation(t *testing.T) {
 	}
 
 	cache := newWatchStateCache(directory)
+	cache.now = func() time.Time { return time.Now().Add(state.RacyStatMargin + time.Second) }
 	defer cache.close()
 
 	// Initial idle collect reads directory and claim-1.json once.
@@ -843,6 +844,179 @@ func TestWatchStateCacheReuseAndInvalidation(t *testing.T) {
 	snap = cache.collect(tasks, nil, t0.Add(5*time.Second))
 	if snap.err == nil {
 		t.Fatalf("expected symlink claim error, got %+v", snap)
+	}
+}
+
+func settledAfterInfo(info os.FileInfo) time.Time {
+	base := time.Now()
+	if info != nil && info.ModTime().After(base) {
+		base = info.ModTime()
+	}
+	return base.Add(state.RacyStatMargin + time.Second)
+}
+
+func TestWatchStateCacheRacyStatGuard(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	run(t, root, "create", "Racy watched task", "--body", "requirements")
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := stateDirectory(paths)
+
+	t0 := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+	writeWatchSessionFile(t, directory, 1, root, "refs/heads/task/example-1-a", t0,
+		`{"type":"message","timestamp":"`+t0.Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"read"}]}}`,
+	)
+
+	inspector := store.NewInspector(repo)
+	defer inspector.Close()
+	tasks, err := inspector.Inspect(store.Prefix("EXAMPLE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dirInfo, err := os.Lstat(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := dirInfo.ModTime()
+	cache := newWatchStateCache(directory)
+	cache.now = func() time.Time { return now }
+	defer cache.close()
+
+	// Freshly modified directory inside the racy window must not retain dirInfo.
+	snap := cache.collect(tasks, nil, t0)
+	if snap.err != nil || snap.merging || len(snap.tasks) != 0 {
+		t.Fatalf("racy initial snapshot = %+v", snap)
+	}
+	if cache.dirReads != 1 || cache.claimReads != 1 || cache.dirInfo != nil {
+		t.Fatalf("after racy initial collect: dirReads=%d claimReads=%d dirInfo=%v, want 1/1/nil", cache.dirReads, cache.claimReads, cache.dirInfo)
+	}
+
+	// At the exact boundary (age == RacyStatMargin): still must re-read directory,
+	// while claim file cache continues to avoid re-reading claim-1.json.
+	now = dirInfo.ModTime().Add(state.RacyStatMargin)
+	snap = cache.collect(tasks, nil, t0.Add(time.Second))
+	if snap.err != nil || len(snap.tasks) != 0 {
+		t.Fatalf("boundary snapshot = %+v", snap)
+	}
+	if cache.dirReads != 2 || cache.claimReads != 1 || cache.dirInfo != nil {
+		t.Fatalf("after boundary collect: dirReads=%d claimReads=%d dirInfo=%v, want 2/1/nil", cache.dirReads, cache.claimReads, cache.dirInfo)
+	}
+
+	// Backdating mtime via os.Chtimes leaves ctime fresh; must still refuse to cache.
+	beforeChtimes := time.Now()
+	past := dirInfo.ModTime().Add(-time.Hour)
+	if err := os.Chtimes(directory, past, past); err != nil {
+		t.Fatal(err)
+	}
+	now = beforeChtimes
+	snap = cache.collect(tasks, nil, t0.Add(2*time.Second))
+	if snap.err != nil || len(snap.tasks) != 0 {
+		t.Fatalf("chtimed snapshot = %+v", snap)
+	}
+	if cache.dirReads != 3 || cache.dirInfo != nil {
+		t.Fatalf("after backdated mtime with fresh ctime: dirReads=%d dirInfo=%v, want 3/nil", cache.dirReads, cache.dirInfo)
+	}
+
+	// Once strictly outside the racy window, one poll caches dirInfo and
+	// subsequent steady-state polls perform zero directory reads.
+	chtimedInfo, err := os.Lstat(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = settledAfterInfo(chtimedInfo)
+	snap = cache.collect(tasks, nil, t0.Add(3*time.Second))
+	if snap.err != nil || len(snap.tasks) != 0 {
+		t.Fatalf("settling snapshot = %+v", snap)
+	}
+	if cache.dirReads != 4 || cache.dirInfo == nil {
+		t.Fatalf("after settling collect: dirReads=%d dirInfo=%v, want 4/non-nil", cache.dirReads, cache.dirInfo)
+	}
+	for range 5 {
+		snap = cache.collect(tasks, nil, t0.Add(4*time.Second))
+		if snap.err != nil || len(snap.tasks) != 0 {
+			t.Fatalf("steady idle snapshot = %+v", snap)
+		}
+	}
+	if cache.dirReads != 4 || cache.claimReads != 1 {
+		t.Fatalf("steady-state counts: dirReads=%d claimReads=%d, want 4/1", cache.dirReads, cache.claimReads)
+	}
+
+	// Stepping clock back into the racy window fails closed and re-reads.
+	now = beforeChtimes
+	snap = cache.collect(tasks, nil, t0.Add(5*time.Second))
+	if snap.err != nil || len(snap.tasks) != 0 {
+		t.Fatalf("backward clock snapshot = %+v", snap)
+	}
+	if cache.dirReads != 5 || cache.dirInfo != nil {
+		t.Fatalf("after backward clock: dirReads=%d dirInfo=%v, want 5/nil", cache.dirReads, cache.dirInfo)
+	}
+
+	// Re-settle, then create run-1.lock and poll within its racy window:
+	// cache invalidates, surfaces the active task, refuses to cache while fresh,
+	// then settles into zero-readdir caching once past RacyStatMargin.
+	now = settledAfterInfo(chtimedInfo)
+	_ = cache.collect(tasks, nil, t0.Add(6*time.Second))
+	if cache.dirReads != 6 || cache.dirInfo == nil {
+		t.Fatalf("after re-settling: dirReads=%d dirInfo=%v, want 6/non-nil", cache.dirReads, cache.dirInfo)
+	}
+	lock1, err := state.TryLock(runLockPath(directory, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock1.Close()
+	afterLockInfo, err := os.Lstat(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = afterLockInfo.ModTime().Add(state.RacyStatMargin / 2)
+	snap = cache.collect(tasks, nil, t0.Add(7*time.Second))
+	if snap.err != nil || len(snap.tasks) != 1 || snap.tasks[0].info.Status != "active" {
+		t.Fatalf("active racy snapshot = %+v", snap)
+	}
+	if cache.dirReads != 7 || cache.dirInfo != nil {
+		t.Fatalf("after lock create (racy): dirReads=%d dirInfo=%v, want 7/nil", cache.dirReads, cache.dirInfo)
+	}
+	snap = cache.collect(tasks, nil, t0.Add(8*time.Second))
+	if snap.err != nil || len(snap.tasks) != 1 {
+		t.Fatalf("second racy collect after lock = %+v", snap)
+	}
+	if cache.dirReads != 8 || cache.dirInfo != nil {
+		t.Fatalf("second racy collect: dirReads=%d dirInfo=%v, want 8/nil", cache.dirReads, cache.dirInfo)
+	}
+	now = settledAfterInfo(afterLockInfo)
+	snap = cache.collect(tasks, nil, t0.Add(9*time.Second))
+	if snap.err != nil || len(snap.tasks) != 1 {
+		t.Fatalf("settled collect after lock = %+v", snap)
+	}
+	if cache.dirReads != 9 || cache.dirInfo == nil {
+		t.Fatalf("settled collect after lock: dirReads=%d dirInfo=%v, want 9/non-nil", cache.dirReads, cache.dirInfo)
+	}
+	for range 4 {
+		snap = cache.collect(tasks, nil, t0.Add(10*time.Second))
+		if snap.err != nil || len(snap.tasks) != 1 {
+			t.Fatalf("post-lock steady snapshot = %+v", snap)
+		}
+	}
+	if cache.dirReads != 9 {
+		t.Fatalf("post-lock steady dirReads=%d, want 9", cache.dirReads)
+	}
+
+	// Symlinked state directory must never be cached even with settled timestamps.
+	symlinkDir := filepath.Join(t.TempDir(), "state-link")
+	if err := os.Symlink(directory, symlinkDir); err != nil {
+		t.Fatal(err)
+	}
+	symlinkCache := newWatchStateCache(symlinkDir)
+	symlinkCache.now = func() time.Time { return time.Now().Add(state.RacyStatMargin + time.Hour) }
+	defer symlinkCache.close()
+	_ = symlinkCache.readActivity()
+	_ = symlinkCache.readActivity()
+	if symlinkCache.dirReads != 2 || symlinkCache.dirInfo != nil {
+		t.Fatalf("symlink state dir cached: dirReads=%d dirInfo=%v, want 2/nil", symlinkCache.dirReads, symlinkCache.dirInfo)
 	}
 }
 

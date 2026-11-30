@@ -7,17 +7,13 @@ import (
 	"syscall"
 )
 
-func SameVersion(a, b os.FileInfo) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
+func statCtime(info os.FileInfo) (syscall.Timespec, bool) {
+	if info == nil {
+		return syscall.Timespec{}, false
 	}
-	before, ok := a.Sys().(*syscall.Stat_t)
+	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return false
+		return syscall.Timespec{}, false
 	}
-	after, ok := b.Sys().(*syscall.Stat_t)
-	if !ok {
-		return false
-	}
-	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime() == b.ModTime() && before.Ctim == after.Ctim
+	return st.Ctim, true
 }

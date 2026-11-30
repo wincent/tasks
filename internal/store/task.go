@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -646,8 +647,10 @@ type cachedTaskEntry struct {
 
 // ScanCache caches unarchived task summaries (all Task fields except Content)
 // across repeated read-only scans such as `tasks status --watch`. Cached file
-// and directory entries are reused only when state.SameVersion matches, and
-// fall back to fail-closed regular-file reads on any change.
+// entries are reused only when state.SameVersion matches, and cached directory
+// listings additionally require matching opened-directory metadata whose
+// timestamps are outside the racy-stat window, falling back to fail-closed
+// reads on any change.
 type ScanCache struct {
 	prefix      Prefix
 	path        string
@@ -656,11 +659,20 @@ type ScanCache struct {
 	prospTasks  []Task
 	prospErr    error
 
-	dirInfo    os.FileInfo
-	dirEntries []taskEntry
-	files      map[string]cachedTaskEntry
-	dirReads   int
-	fileReads  int
+	dirInfo       os.FileInfo
+	dirEntries    []taskEntry
+	files         map[string]cachedTaskEntry
+	dirReads      int
+	fileReads     int
+	now           func() time.Time
+	beforeReadDir func()
+}
+
+func (c *ScanCache) currentTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
 }
 
 // ScanSummaries scans unarchived tasks in store, reusing cached metadata for
@@ -698,21 +710,26 @@ func (c *ScanCache) ScanSummaries(store *Store) ([]Task, error) {
 		c.files = nil
 	}
 
+	capturedAt := c.currentTime()
 	var entries []taskEntry
 	curDir, lstatErr := os.Lstat(store.Path)
-	if lstatErr == nil && curDir.IsDir() && c.dirInfo != nil && state.SameVersion(c.dirInfo, curDir) {
+	if lstatErr == nil && curDir.IsDir() && c.dirInfo != nil && state.SameVersion(c.dirInfo, curDir) && state.VersionSettled(curDir, capturedAt) {
 		entries = c.dirEntries
 	} else {
+		if c.beforeReadDir != nil {
+			c.beforeReadDir()
+		}
 		c.dirReads++
+		var dirInfo os.FileInfo
 		var err error
-		entries, err = store.entries("", git.ID{})
+		entries, dirInfo, err = store.readFilesystemEntriesInfo("")
 		if err != nil {
 			c.dirInfo = nil
 			c.dirEntries = nil
 			return nil, err
 		}
-		if lstatErr == nil && curDir.IsDir() {
-			c.dirInfo = curDir
+		if dirInfo != nil && lstatErr == nil && curDir.IsDir() && state.SameVersion(curDir, dirInfo) && state.VersionSettled(dirInfo, capturedAt) {
+			c.dirInfo = dirInfo
 			c.dirEntries = entries
 		} else {
 			c.dirInfo = nil
@@ -798,23 +815,45 @@ func (store *Store) entries(dir string, revision git.ID) ([]taskEntry, error) {
 			result = append(result, taskEntry{name: filepath.Join(dir, entry.Name), tree: entry, directory: entry.Mode == 0040000})
 		}
 	} else {
-		if dir != "" {
-			if err := metadataParents(store.Path, dir, "archive", nil); err != nil {
-				return nil, err
-			}
-		}
-		entries, err := os.ReadDir(filepath.Join(store.Path, dir))
-		if dir != "" && errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
+		entries, _, err := store.readFilesystemEntriesInfo(dir)
 		if err != nil {
 			return nil, err
 		}
-		for _, entry := range entries {
-			result = append(result, taskEntry{name: filepath.Join(dir, entry.Name()), directory: entry.IsDir()})
-		}
+		result = entries
 	}
 	return result, nil
+}
+
+func (store *Store) readFilesystemEntriesInfo(dir string) ([]taskEntry, os.FileInfo, error) {
+	if dir != "" {
+		if err := metadataParents(store.Path, dir, "archive", nil); err != nil {
+			return nil, nil, err
+		}
+	}
+	f, err := os.Open(filepath.Join(store.Path, dir))
+	if dir != "" && errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	info, statErr := f.Stat()
+	dirEntries, err := f.ReadDir(-1)
+	if err != nil {
+		return nil, nil, err
+	}
+	slices.SortFunc(dirEntries, func(a, b os.DirEntry) int {
+		return strings.Compare(a.Name(), b.Name())
+	})
+	result := make([]taskEntry, 0, len(dirEntries))
+	for _, entry := range dirEntries {
+		result = append(result, taskEntry{name: filepath.Join(dir, entry.Name()), directory: entry.IsDir()})
+	}
+	if statErr != nil || !info.IsDir() {
+		info = nil
+	}
+	return result, info, nil
 }
 
 func (store *Store) readTaskEntry(entry taskEntry, committed, smudge bool) ([]byte, error) {

@@ -5,8 +5,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/state"
 )
 
 func TestInspectorRefWitnessCacheAndInvalidation(t *testing.T) {
@@ -171,7 +173,9 @@ func TestScanCacheSummariesAndInvalidation(t *testing.T) {
 	}
 	defer st.Close()
 
-	var cache ScanCache
+	cache := ScanCache{
+		now: func() time.Time { return time.Now().Add(state.RacyStatMargin + time.Second) },
+	}
 
 	// Initial scan reads the directory once and both files once.
 	got, err := cache.ScanSummaries(st)
@@ -306,5 +310,280 @@ func TestScanCacheSummariesAndInvalidation(t *testing.T) {
 	p3, err := prospCache.ScanSummaries(prosp2)
 	if err != nil || len(p3) != 1 || p3[0].Number != 1 {
 		t.Fatalf("prospective updated = (%+v, %v)", p3, err)
+	}
+}
+
+func settledAfter(info os.FileInfo) time.Time {
+	base := time.Now()
+	if info != nil && info.ModTime().After(base) {
+		base = info.ModTime()
+	}
+	return base.Add(state.RacyStatMargin + time.Second)
+}
+
+func TestScanCacheRacyStatGuard(t *testing.T) {
+	t.Parallel()
+	repo := emptyRepository(t)
+	seedLocalTasks(t, repo)
+
+	withSession(t, repo, func(session *Session) {
+		opened, err := session.Ensure()
+		if err != nil {
+			t.Fatal(err)
+		}
+		opened.Close()
+		if _, err := session.CommitFiles(map[string][]byte{
+			"EXAMPLE-1 First.md": []byte("# EXAMPLE-1: First\n\nStatus: open\n"),
+		}, CommitOptions{Signature: signature, Message: "seed task"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	inspector := NewInspector(repo)
+	defer inspector.Close()
+	st, err := inspector.Inspect("EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	dirInfo, err := os.Lstat(st.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := dirInfo.ModTime()
+	cache := ScanCache{now: func() time.Time { return now }}
+
+	// Initial scan inside the racy window reads the directory without caching dirInfo.
+	got, err := cache.ScanSummaries(st)
+	if err != nil || len(got) != 1 || got[0].Number != 1 {
+		t.Fatalf("racy initial scan = (%+v, %v)", got, err)
+	}
+	if cache.dirReads != 1 || cache.fileReads != 1 || cache.dirInfo != nil {
+		t.Fatalf("after racy initial scan: dirReads=%d fileReads=%d dirInfo=%v, want 1/1/nil", cache.dirReads, cache.fileReads, cache.dirInfo)
+	}
+
+	// Still at the exact racy boundary (age == RacyStatMargin): must re-read
+	// the directory rather than trusting the prior listing.
+	now = dirInfo.ModTime().Add(state.RacyStatMargin)
+	got, err = cache.ScanSummaries(st)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("boundary scan = (%+v, %v)", got, err)
+	}
+	if cache.dirReads != 2 || cache.fileReads != 1 || cache.dirInfo != nil {
+		t.Fatalf("after boundary scan: dirReads=%d fileReads=%d dirInfo=%v, want 2/1/nil", cache.dirReads, cache.fileReads, cache.dirInfo)
+	}
+
+	// Backdating mtime updates ctime to now; the guard must check ctime as well.
+	beforeChtimes := time.Now()
+	past := dirInfo.ModTime().Add(-time.Hour)
+	if err := os.Chtimes(st.Path, past, past); err != nil {
+		t.Fatal(err)
+	}
+	now = beforeChtimes
+	got, err = cache.ScanSummaries(st)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("chtimed scan = (%+v, %v)", got, err)
+	}
+	if cache.dirReads != 3 || cache.dirInfo != nil {
+		t.Fatalf("after backdated mtime with fresh ctime: dirReads=%d dirInfo=%v, want 3/nil", cache.dirReads, cache.dirInfo)
+	}
+
+	// Once both mtime and ctime are strictly older than capturedAt - RacyStatMargin,
+	// one scan caches dirInfo and subsequent scans hit the zero-readdir cache.
+	chtimedInfo, err := os.Lstat(st.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = settledAfter(chtimedInfo)
+	got, err = cache.ScanSummaries(st)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("settling scan = (%+v, %v)", got, err)
+	}
+	if cache.dirReads != 4 || cache.dirInfo == nil {
+		t.Fatalf("after settling scan: dirReads=%d dirInfo=%v, want 4/non-nil", cache.dirReads, cache.dirInfo)
+	}
+	for range 4 {
+		got, err = cache.ScanSummaries(st)
+		if err != nil || len(got) != 1 {
+			t.Fatalf("steady scan = (%+v, %v)", got, err)
+		}
+	}
+	if cache.dirReads != 4 || cache.fileReads != 1 {
+		t.Fatalf("steady-state counts: dirReads=%d fileReads=%d, want 4/1", cache.dirReads, cache.fileReads)
+	}
+
+	// Stepping the clock back into the racy window fails closed and re-reads.
+	now = beforeChtimes
+	got, err = cache.ScanSummaries(st)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("backward clock scan = (%+v, %v)", got, err)
+	}
+	if cache.dirReads != 5 || cache.dirInfo != nil {
+		t.Fatalf("after backward clock: dirReads=%d dirInfo=%v, want 5/nil", cache.dirReads, cache.dirInfo)
+	}
+
+	// Re-settle, then add a new file and poll within its racy window: cache
+	// invalidates immediately, does not cache while fresh, then re-settles.
+	now = settledAfter(chtimedInfo)
+	if _, err := cache.ScanSummaries(st); err != nil {
+		t.Fatal(err)
+	}
+	if cache.dirReads != 6 || cache.dirInfo == nil {
+		t.Fatalf("after re-settling: dirReads=%d dirInfo=%v, want 6/non-nil", cache.dirReads, cache.dirInfo)
+	}
+	secondPath := filepath.Join(st.Path, "EXAMPLE-2 Second.md")
+	if err := os.WriteFile(secondPath, []byte("# EXAMPLE-2: Second\n\nStatus: active\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	afterAddInfo, err := os.Lstat(st.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = afterAddInfo.ModTime().Add(state.RacyStatMargin / 2)
+	got, err = cache.ScanSummaries(st)
+	if err != nil || len(got) != 2 || got[1].Number != 2 {
+		t.Fatalf("after add (racy) = (%+v, %v)", got, err)
+	}
+	if cache.dirReads != 7 || cache.dirInfo != nil {
+		t.Fatalf("after add (racy): dirReads=%d dirInfo=%v, want 7/nil", cache.dirReads, cache.dirInfo)
+	}
+	got, err = cache.ScanSummaries(st)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("second racy poll after add = (%+v, %v)", got, err)
+	}
+	if cache.dirReads != 8 || cache.dirInfo != nil {
+		t.Fatalf("second racy poll after add: dirReads=%d dirInfo=%v, want 8/nil", cache.dirReads, cache.dirInfo)
+	}
+	now = settledAfter(afterAddInfo)
+	got, err = cache.ScanSummaries(st)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("settled poll after add = (%+v, %v)", got, err)
+	}
+	if cache.dirReads != 9 || cache.dirInfo == nil {
+		t.Fatalf("settled poll after add: dirReads=%d dirInfo=%v, want 9/non-nil", cache.dirReads, cache.dirInfo)
+	}
+	for range 3 {
+		got, err = cache.ScanSummaries(st)
+		if err != nil || len(got) != 2 {
+			t.Fatalf("post-add steady scan = (%+v, %v)", got, err)
+		}
+	}
+	if cache.dirReads != 9 {
+		t.Fatalf("post-add steady dirReads=%d, want 9", cache.dirReads)
+	}
+}
+
+func TestScanCacheVerifiesOpenedDirectoryInfo(t *testing.T) {
+	t.Parallel()
+	repo := emptyRepository(t)
+	seedLocalTasks(t, repo)
+
+	withSession(t, repo, func(session *Session) {
+		opened, err := session.Ensure()
+		if err != nil {
+			t.Fatal(err)
+		}
+		opened.Close()
+		if _, err := session.CommitFiles(map[string][]byte{
+			"EXAMPLE-1 First.md": []byte("# EXAMPLE-1: First\n\nStatus: open\n"),
+		}, CommitOptions{Signature: signature, Message: "seed task"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	inspector := NewInspector(repo)
+	defer inspector.Close()
+	st, err := inspector.Inspect("EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Mutating store.Path between os.Lstat and opening the directory must
+	// prevent ScanCache from caching the mismatched os.Lstat FileInfo even
+	// when timestamps are outside the racy window. Backdate mtime first so the
+	// concurrent file creation always changes mtime even within a coarse clock tick.
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(st.Path, past, past); err != nil {
+		t.Fatal(err)
+	}
+	mutated := false
+	cache := ScanCache{
+		now: func() time.Time { return time.Now().Add(state.RacyStatMargin + time.Hour) },
+		beforeReadDir: func() {
+			if mutated {
+				return
+			}
+			mutated = true
+			second := filepath.Join(st.Path, "EXAMPLE-2 Concurrent.md")
+			if err := os.WriteFile(second, []byte("# EXAMPLE-2: Concurrent\n\nStatus: active\n"), 0600); err != nil {
+				t.Errorf("write concurrent task: %v", err)
+			}
+		},
+	}
+
+	got, err := cache.ScanSummaries(st)
+	if err != nil || len(got) != 2 || got[1].Number != 2 {
+		t.Fatalf("concurrent mutation scan = (%+v, %v)", got, err)
+	}
+	if cache.dirReads != 1 || cache.dirInfo != nil {
+		t.Fatalf("after Lstat/fstat mismatch: dirReads=%d dirInfo=%v, want 1/nil", cache.dirReads, cache.dirInfo)
+	}
+
+	// Next scan with matching Lstat/fstat caches cleanly.
+	got, err = cache.ScanSummaries(st)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("post-mismatch scan = (%+v, %v)", got, err)
+	}
+	if cache.dirReads != 2 || cache.dirInfo == nil {
+		t.Fatalf("after matching scan: dirReads=%d dirInfo=%v, want 2/non-nil", cache.dirReads, cache.dirInfo)
+	}
+
+	// Swapping store.Path for a symlink to another directory must never be
+	// cached (both on the race transition and on subsequent scans).
+	twinDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(twinDir, "EXAMPLE-1 Twin.md"), []byte("# EXAMPLE-1: Twin\n\nStatus: open\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	realDir := filepath.Join(t.TempDir(), "real-store")
+	if err := os.Mkdir(realDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "EXAMPLE-1 Real.md"), []byte("# EXAMPLE-1: Real\n\nStatus: open\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	swappedStore := &Store{Prefix: "EXAMPLE", Path: realDir}
+	backupDir := realDir + ".moved"
+	swapped := false
+	symlinkCache := ScanCache{
+		now: func() time.Time { return time.Now().Add(state.RacyStatMargin + time.Hour) },
+		beforeReadDir: func() {
+			if swapped {
+				return
+			}
+			swapped = true
+			if err := os.Rename(realDir, backupDir); err != nil {
+				t.Errorf("rename realDir: %v", err)
+				return
+			}
+			if err := os.Symlink(twinDir, realDir); err != nil {
+				t.Errorf("symlink twinDir: %v", err)
+			}
+		},
+	}
+	got, err = symlinkCache.ScanSummaries(swappedStore)
+	if err != nil || len(got) != 1 || got[0].Title != "Twin" {
+		t.Fatalf("symlink race scan = (%+v, %v)", got, err)
+	}
+	if symlinkCache.dirReads != 1 || symlinkCache.dirInfo != nil {
+		t.Fatalf("after symlink race: dirReads=%d dirInfo=%v, want 1/nil", symlinkCache.dirReads, symlinkCache.dirInfo)
+	}
+	got, err = symlinkCache.ScanSummaries(swappedStore)
+	if err != nil || len(got) != 1 || got[0].Title != "Twin" {
+		t.Fatalf("steady symlink scan = (%+v, %v)", got, err)
+	}
+	if symlinkCache.dirReads != 2 || symlinkCache.dirInfo != nil {
+		t.Fatalf("steady symlink must not cache: dirReads=%d dirInfo=%v, want 2/nil", symlinkCache.dirReads, symlinkCache.dirInfo)
 	}
 }
