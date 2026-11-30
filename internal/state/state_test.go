@@ -599,6 +599,217 @@ func TestLockProbeCacheReuseAndSafety(t *testing.T) {
 	}
 }
 
+func TestUnlockFlockRetriesEINTRAndReturnsErrors(t *testing.T) {
+	t.Parallel()
+
+	// Retries EINTR until LOCK_UN succeeds.
+	attempts := 0
+	err := unlockFlockWith(42, func(fd, how int) error {
+		if fd != 42 || how != syscall.LOCK_UN {
+			t.Fatalf("flock(%d, %d), want (42, %d)", fd, how, syscall.LOCK_UN)
+		}
+		attempts++
+		if attempts <= 3 {
+			return syscall.EINTR
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("unlockFlockWith after EINTR retries = %v, want nil", err)
+	}
+	if attempts != 4 {
+		t.Fatalf("unlockFlockWith attempts = %d, want 4", attempts)
+	}
+
+	// Retries EINTR and returns non-EINTR errors without further retries.
+	attempts = 0
+	err = unlockFlockWith(7, func(fd, how int) error {
+		if fd != 7 || how != syscall.LOCK_UN {
+			t.Fatalf("flock(%d, %d), want (7, %d)", fd, how, syscall.LOCK_UN)
+		}
+		attempts++
+		if attempts == 1 {
+			return syscall.EINTR
+		}
+		return syscall.EIO
+	})
+	if !errors.Is(err, syscall.EIO) {
+		t.Fatalf("unlockFlockWith permanent error = %v, want EIO", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("unlockFlockWith attempts on permanent error = %d, want 2", attempts)
+	}
+
+	// Real file descriptor: releases a shared lock and reports EBADF on invalid fd.
+	path := filepath.Join(t.TempDir(), "real.lock")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	held, err := flockNonBlock(int(file.Fd()), syscall.LOCK_SH)
+	if err != nil || held {
+		t.Fatalf("flockNonBlock(LOCK_SH) = (%v, %v), want (false, nil)", held, err)
+	}
+	if other, err := TryLock(path); !errors.Is(err, ErrBusy) {
+		if other != nil {
+			other.Close()
+		}
+		t.Fatalf("TryLock while LOCK_SH held = %v, want ErrBusy", err)
+	}
+	if err := unlockFlock(int(file.Fd())); err != nil {
+		t.Fatalf("unlockFlock(real fd) = %v, want nil", err)
+	}
+	lock, err := TryLock(path)
+	if err != nil {
+		t.Fatalf("TryLock after unlockFlock failed: %v", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := unlockFlock(-1); !errors.Is(err, syscall.EBADF) {
+		t.Fatalf("unlockFlock(-1) = %v, want EBADF", err)
+	}
+}
+
+func TestLockProbeCacheHeldUnlockErrorHandling(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	// EINTR during LOCK_UN is retried on both slow and cached fast paths,
+	// retaining the cached descriptor and releasing LOCK_SH.
+	eintrPath := filepath.Join(dir, "eintr.lock")
+	if err := os.WriteFile(eintrPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cache := NewLockProbeCache()
+	defer cache.Close()
+	eintrInjections := 0
+	cache.unlock = func(fd int) error {
+		remaining := 2
+		return unlockFlockWith(fd, func(fd, how int) error {
+			if remaining > 0 {
+				remaining--
+				eintrInjections++
+				return syscall.EINTR
+			}
+			return syscall.Flock(fd, how)
+		})
+	}
+	if held, err := cache.Held(eintrPath); err != nil || held {
+		t.Fatalf("slow path Held with EINTR = (%v, %v), want (false, nil)", held, err)
+	}
+	if _, ok := cache.entries[eintrPath]; !ok {
+		t.Fatal("slow path Held with retried EINTR did not cache descriptor")
+	}
+	if eintrInjections != 2 {
+		t.Fatalf("slow path EINTR retries = %d, want 2", eintrInjections)
+	}
+	opensAfterSlow := cache.opens
+	lock, err := TryLock(eintrPath)
+	if err != nil {
+		t.Fatalf("TryLock after slow path EINTR unlock failed: %v", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := cache.Held(eintrPath); err != nil || held {
+		t.Fatalf("fast path Held with EINTR = (%v, %v), want (false, nil)", held, err)
+	}
+	if cache.opens != opensAfterSlow {
+		t.Fatalf("fast path Held with EINTR reopened descriptor: %d vs %d", cache.opens, opensAfterSlow)
+	}
+	if eintrInjections != 4 {
+		t.Fatalf("fast path EINTR retries = %d, want 4", eintrInjections)
+	}
+	lock, err = TryLock(eintrPath)
+	if err != nil {
+		t.Fatalf("TryLock after fast path EINTR unlock failed: %v", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cached fast path: an unlock failure fails closed by evicting and closing
+	// the cached descriptor so LOCK_SH is never retained across polls.
+	fastPath := filepath.Join(dir, "fast-fail.lock")
+	if err := os.WriteFile(fastPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cache.unlock = nil
+	if held, err := cache.Held(fastPath); err != nil || held {
+		t.Fatalf("warm fastPath Held = (%v, %v), want (false, nil)", held, err)
+	}
+	cachedEntry, ok := cache.entries[fastPath]
+	if !ok {
+		t.Fatal("expected fastPath to be cached before unlock failure")
+	}
+	cachedFile := cachedEntry.file
+	opensBeforeFail := cache.opens
+	unlockErr := errors.New("synthetic unlock failure")
+	cache.unlock = func(int) error {
+		// Deliberately skip syscall.LOCK_UN to confirm closing the evicted
+		// descriptor releases LOCK_SH in the kernel.
+		return unlockErr
+	}
+	if held, err := cache.Held(fastPath); !errors.Is(err, unlockErr) || held {
+		t.Fatalf("fast path Held on unlock failure = (%v, %v), want (false, %v)", held, err, unlockErr)
+	}
+	if _, ok := cache.entries[fastPath]; ok {
+		t.Fatal("cached descriptor was retained after unlock failure")
+	}
+	if _, err := cachedFile.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("evicted cachedFile.Stat() = %v, want os.ErrClosed", err)
+	}
+	lock, err = TryLock(fastPath)
+	if err != nil {
+		t.Fatalf("TryLock after fast path unlock failure failed (LOCK_SH leaked): %v", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cache.unlock = nil
+	if held, err := cache.Held(fastPath); err != nil || held {
+		t.Fatalf("fastPath Held after recovery = (%v, %v), want (false, nil)", held, err)
+	}
+	if cache.opens != opensBeforeFail+1 {
+		t.Fatalf("opens after evicted fastPath recovery = %d, want %d", cache.opens, opensBeforeFail+1)
+	}
+
+	// Slow path: an unlock failure closes the newly opened descriptor and does
+	// not cache it.
+	slowPath := filepath.Join(dir, "slow-fail.lock")
+	if err := os.WriteFile(slowPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cache.unlock = func(int) error {
+		return unlockErr
+	}
+	if held, err := cache.Held(slowPath); !errors.Is(err, unlockErr) || held {
+		t.Fatalf("slow path Held on unlock failure = (%v, %v), want (false, %v)", held, err, unlockErr)
+	}
+	if _, ok := cache.entries[slowPath]; ok {
+		t.Fatal("slow path cached descriptor after unlock failure")
+	}
+	lock, err = TryLock(slowPath)
+	if err != nil {
+		t.Fatalf("TryLock after slow path unlock failure failed (LOCK_SH leaked): %v", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cache.unlock = nil
+	if held, err := cache.Held(slowPath); err != nil || held {
+		t.Fatalf("slowPath Held after recovery = (%v, %v), want (false, nil)", held, err)
+	}
+	if _, ok := cache.entries[slowPath]; !ok {
+		t.Fatal("expected slowPath to be cached after recovery")
+	}
+}
+
 type syntheticFileInfo struct {
 	modTime time.Time
 }

@@ -40,6 +40,20 @@ func flockNonBlock(fd int, mode int) (bool, error) {
 	}
 }
 
+func unlockFlock(fd int) error {
+	return unlockFlockWith(fd, syscall.Flock)
+}
+
+func unlockFlockWith(fd int, flock func(int, int) error) error {
+	for {
+		err := flock(fd, syscall.LOCK_UN)
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		return err
+	}
+}
+
 func probeLock(path string, mode int) (*Probe, error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
@@ -63,13 +77,13 @@ func probeLock(path string, mode int) (*Probe, error) {
 	actual, err := os.Lstat(path)
 	if err != nil {
 		if !held {
-			_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+			_ = unlockFlock(int(file.Fd()))
 		}
 		return closeError(err)
 	}
 	if !actual.Mode().IsRegular() || !os.SameFile(info, actual) {
 		if !held {
-			_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+			_ = unlockFlock(int(file.Fd()))
 		}
 		return closeError(errors.New("lock identity changed during probe"))
 	}
@@ -83,7 +97,7 @@ func (probe *Probe) Close() error {
 	file := probe.file
 	probe.file = nil
 	if !probe.Held {
-		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+		_ = unlockFlock(int(file.Fd()))
 	}
 	return file.Close()
 }
@@ -100,11 +114,19 @@ type cachedLockProbe struct {
 type LockProbeCache struct {
 	entries map[string]*cachedLockProbe
 	opens   int
+	unlock  func(int) error
 }
 
 // NewLockProbeCache creates an empty reusable lock probe cache.
 func NewLockProbeCache() *LockProbeCache {
 	return &LockProbeCache{entries: map[string]*cachedLockProbe{}}
+}
+
+func (c *LockProbeCache) unlockFD(fd int) error {
+	if c != nil && c.unlock != nil {
+		return c.unlock(fd)
+	}
+	return unlockFlock(fd)
 }
 
 // Held reports whether path currently has an exclusive kernel lock held.
@@ -118,7 +140,10 @@ func (c *LockProbeCache) Held(path string) (bool, error) {
 			}
 			actual, lstatErr := os.Lstat(path)
 			if !held {
-				_ = syscall.Flock(int(entry.file.Fd()), syscall.LOCK_UN)
+				if err := c.unlockFD(int(entry.file.Fd())); err != nil {
+					c.delete(path)
+					return false, err
+				}
 			}
 			if errors.Is(lstatErr, os.ErrNotExist) {
 				c.delete(path)
@@ -161,7 +186,10 @@ func (c *LockProbeCache) Held(path string) (bool, error) {
 	}
 	actual, lstatErr := os.Lstat(path)
 	if !held {
-		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+		if err := c.unlockFD(int(file.Fd())); err != nil {
+			file.Close()
+			return false, err
+		}
 	}
 	if lstatErr != nil {
 		file.Close()
