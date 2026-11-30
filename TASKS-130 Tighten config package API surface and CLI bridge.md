@@ -1,6 +1,6 @@
 # TASKS-130: Tighten config package API surface and CLI bridge
 
-Status: open
+Status: active
 
 ## Description
 
