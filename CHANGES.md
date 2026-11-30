@@ -1,5 +1,9 @@
 # Changes
 
+## v0.7.0 — 2026-11-30
+
+- feat: add a `--watch` option to `tasks status` (and its `tasks st` alias) to continuously monitor running merges, active and blocked tasks, latest Pi session activity, and cumulative execution time in an interactive terminal.
+
 ## v0.6.0 — 2026-11-29
 
 - feat: teach `tasks run` to accept multiple task numbers (`tasks run NUMBER [NUMBER ...]`) and run them serially in order.
