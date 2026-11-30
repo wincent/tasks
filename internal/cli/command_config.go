@@ -21,7 +21,7 @@ if it is invalid.`,
 			if err != nil {
 				return err
 			}
-			formatted := formatUserConfig(cfg)
+			formatted := cfg.Format()
 			if formatted == "" {
 				return nil
 			}
