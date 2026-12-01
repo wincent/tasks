@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -338,6 +339,63 @@ func TestBatchSyncDirectoriesResumesAfterFailure(t *testing.T) {
 	}
 	if err := batch.SyncDirectories(); !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), dirA) {
 		t.Fatalf("SyncDirectories after reusing batch for dirA = %v, want os.ErrNotExist for %s", err, dirA)
+	}
+}
+
+func TestBatchRecordDirectoryAndSyncDirectoriesWith(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	storage := filepath.Join(root, "storage")
+	leaf := filepath.Join(storage, "TASK-1")
+	if err := os.MkdirAll(leaf, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	var batch Batch
+	if installed, err := batch.AtomicCreate(filepath.Join(leaf, "artifact.txt"), []byte("payload")); err != nil || !installed {
+		t.Fatalf("AtomicCreate: installed=%v err=%v", installed, err)
+	}
+	// Duplicate leaf (with trailing slash) must deduplicate against AtomicCreate,
+	// while storage and root remain ordered leaves-to-root.
+	batch.RecordDirectory(leaf + string(filepath.Separator))
+	batch.RecordDirectory(storage)
+	batch.RecordDirectory(storage + string(filepath.Separator))
+	batch.RecordDirectory(root)
+
+	syncErr := errors.New("injected sync failure")
+	var synced []string
+	failOnce := true
+	err := batch.SyncDirectoriesWith(func(dir string) error {
+		synced = append(synced, dir)
+		if failOnce && dir == storage {
+			failOnce = false
+			return syncErr
+		}
+		return SyncDirectory(dir)
+	})
+	if !errors.Is(err, syncErr) {
+		t.Fatalf("SyncDirectoriesWith first attempt = %v, want %v", err, syncErr)
+	}
+	if !slices.Equal(synced, []string{leaf, storage}) {
+		t.Fatalf("first attempt synced = %v, want %v", synced, []string{leaf, storage})
+	}
+
+	// Retrying resumes at the failed directory and finishes root without re-syncing leaf.
+	synced = nil
+	if err := batch.SyncDirectoriesWith(func(dir string) error {
+		synced = append(synced, dir)
+		return SyncDirectory(dir)
+	}); err != nil {
+		t.Fatalf("SyncDirectoriesWith retry = %v, want nil", err)
+	}
+	if !slices.Equal(synced, []string{storage, root}) {
+		t.Fatalf("retry synced = %v, want %v", synced, []string{storage, root})
+	}
+
+	// Nil sync callback falls back to SyncDirectory, and empty paths fail closed.
+	batch.RecordDirectory("")
+	if err := batch.SyncDirectoriesWith(nil); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("SyncDirectoriesWith(nil) on empty path = %v, want os.ErrNotExist", err)
 	}
 }
 

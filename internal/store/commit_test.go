@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/state"
 )
 
 var signature = git.Signature{Name: "Task Test", Email: "task@example.invalid", When: time.Unix(1700000000, 0).UTC()}
@@ -577,5 +579,112 @@ func TestCleanSelectedScopedToRequestedPaths(t *testing.T) {
 	// Selected path whose own parent directory is unreadable MUST be rejected.
 	if err := tasks.RequireClean("archive/0/EXAMPLE-3 Archived.md"); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("expected permission error for unreadable parent directory, got %v", err)
+	}
+}
+
+func TestCommitArtifactsSyncsCreatedParentDirectories(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		setup     func(t *testing.T, root string)
+		wantSyncs []string
+		failDir   string
+	}{
+		{
+			name:      "new storage and task directory",
+			wantSyncs: []string{"storage/EXAMPLE-1", "storage", "."},
+		},
+		{
+			name: "existing storage directory",
+			setup: func(t *testing.T, root string) {
+				if err := os.Mkdir(filepath.Join(root, "storage"), 0755); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantSyncs: []string{"storage/EXAMPLE-1", "storage"},
+		},
+		{
+			name: "existing task artifact directory",
+			setup: func(t *testing.T, root string) {
+				if err := os.MkdirAll(filepath.Join(root, "storage", "EXAMPLE-1"), 0755); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantSyncs: []string{"storage/EXAMPLE-1"},
+		},
+		{
+			name:      "sync failure rolls back files and created directories",
+			wantSyncs: []string{"storage/EXAMPLE-1", "storage"},
+			failDir:   "storage",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo, tasks, initial := fixture(t)
+			if tc.setup != nil {
+				tc.setup(t, tasks.Path)
+			}
+			changes := map[string][]byte{
+				"storage/EXAMPLE-1/a.txt": []byte("alpha\n"),
+				"storage/EXAMPLE-1/b.txt": []byte("beta\n"),
+			}
+			syncErr := errors.New("injected artifact directory sync failure")
+			var synced []string
+			opts := options()
+			opts.artifactDirectory = "storage/EXAMPLE-1"
+			opts.syncDirectory = func(dir string) error {
+				ref, err := repo.Reference(Branch)
+				if err != nil {
+					return err
+				}
+				if ref.ID != initial {
+					t.Fatalf("tasks ref published before syncing %s: got %s, want %s", dir, ref.ID, initial)
+				}
+				for name, want := range changes {
+					if got := mustRead(t, filepath.Join(tasks.Path, name)); !bytes.Equal(got, want) {
+						t.Fatalf("artifact %s = %q during sync of %s, want %q", name, got, dir, want)
+					}
+				}
+				rel, err := filepath.Rel(tasks.Path, dir)
+				if err != nil {
+					return err
+				}
+				synced = append(synced, rel)
+				if tc.failDir != "" && rel == tc.failDir {
+					return syncErr
+				}
+				return state.SyncDirectory(dir)
+			}
+
+			revision, err := commitTestFiles(context.Background(), repo, changes, opts)
+			if !slices.Equal(synced, tc.wantSyncs) {
+				t.Fatalf("directory syncs = %v, want %v (err: %v)", synced, tc.wantSyncs, err)
+			}
+			if tc.failDir != "" {
+				if !errors.Is(err, syncErr) {
+					t.Fatalf("commitFiles error = %v, want %v", err, syncErr)
+				}
+				ref, refErr := repo.Reference(Branch)
+				if refErr != nil || ref.ID != initial {
+					t.Fatalf("tasks ref changed after sync failure: %+v (%v)", ref, refErr)
+				}
+				if _, statErr := os.Lstat(filepath.Join(tasks.Path, "storage")); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("created storage directory not rolled back: %v", statErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("commitFiles failed: %v", err)
+			}
+			ref, err := repo.Reference(Branch)
+			if err != nil || ref.ID != revision {
+				t.Fatalf("tasks ref = %+v (%v), want %s", ref, err, revision)
+			}
+			for name, want := range changes {
+				if got := mustRead(t, filepath.Join(tasks.Path, name)); !bytes.Equal(got, want) {
+					t.Fatalf("committed artifact %s = %q, want %q", name, got, want)
+				}
+			}
+		})
 	}
 }

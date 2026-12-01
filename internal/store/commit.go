@@ -29,6 +29,7 @@ type CommitOptions struct {
 	artifactDirectory string // Nonempty only for append-only artifact batches.
 	moves             []archiveMove
 	rename            *taskRename
+	syncDirectory     func(string) error
 }
 
 // RecoveryError never promises rollback once reference publication has been
@@ -443,37 +444,23 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 			}
 		}
 	}()
+	syncDirectory := options.syncDirectory
+	if syncDirectory == nil {
+		syncDirectory = state.SyncDirectory
+	}
 	if len(options.moves) != 0 {
-		archiveLinks, err = installArchiveMoves(store.Path, options.moves, created, state.SyncDirectory)
+		archiveLinks, err = installArchiveMoves(store.Path, options.moves, created, syncDirectory)
 		if err != nil {
 			return revision, err
 		}
 	} else if options.rename != nil {
-		renamed, err = installTaskRename(store.Path, options.rename, contents[options.rename.destination], originals[options.rename.source], state.SyncDirectory)
+		renamed, err = installTaskRename(store.Path, options.rename, contents[options.rename.destination], originals[options.rename.source], syncDirectory)
 		if err != nil {
 			return revision, err
 		}
 	} else {
-		written = make([]string, 0, len(names))
-		var batch state.Batch
-		for _, name := range names {
-			path := filepath.Join(store.Path, name)
-			if options.artifactDirectory != "" {
-				installed, err := batch.AtomicCreate(path, contents[name])
-				if installed {
-					written = append(written, name)
-				}
-				if err != nil {
-					return revision, err
-				}
-			} else {
-				written = append(written, name)
-				if err := batch.AtomicWrite(path, contents[name]); err != nil {
-					return revision, err
-				}
-			}
-		}
-		if err := batch.SyncDirectories(); err != nil {
+		written, err = installCommitFiles(store.Path, names, contents, options.artifactDirectory != "", created, syncDirectory)
+		if err != nil {
 			return revision, err
 		}
 	}
@@ -507,4 +494,37 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 		return revision, err
 	}
 	return revision, nil
+}
+
+// installCommitFiles installs files in names and returns all installed names,
+// even on error, for the caller to roll back before publication. It flushes
+// each file's containing directory and the parent directories of newly created
+// directories from leaves up to the root.
+func installCommitFiles(root string, names []string, contents map[string][]byte, createOnly bool, created []string, syncDirectory func(string) error) ([]string, error) {
+	written := make([]string, 0, len(names))
+	var batch state.Batch
+	for _, name := range names {
+		path := filepath.Join(root, name)
+		if createOnly {
+			installed, err := batch.AtomicCreate(path, contents[name])
+			if installed {
+				written = append(written, name)
+			}
+			if err != nil {
+				return written, err
+			}
+		} else {
+			written = append(written, name)
+			if err := batch.AtomicWrite(path, contents[name]); err != nil {
+				return written, err
+			}
+		}
+	}
+	for i := len(created) - 1; i >= 0; i-- {
+		batch.RecordDirectory(filepath.Dir(created[i]))
+	}
+	if err := batch.SyncDirectoriesWith(syncDirectory); err != nil {
+		return written, err
+	}
+	return written, nil
 }
