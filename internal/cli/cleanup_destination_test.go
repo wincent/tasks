@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -594,14 +595,17 @@ func TestDestinationChangesAndRequireCleanAuditErrors(t *testing.T) {
 	// Staged-only change is permitted by destinationChanges (returning staged=true)
 	// and rejected by requireClean.
 	writeSafetyFile(t, filepath.Join(root, "staged.txt"), "staged\n")
-	systemGit(t, root, "add", "staged.txt")
+	stageFixtureFiles(t, repo, "staged.txt")
 	if staged, err := destinationChanges(repo, destination("main")); err != nil || !staged {
 		t.Fatalf("staged destinationChanges = %v, %v; want true, nil", staged, err)
 	}
 	if err := requireClean(repo); err == nil || !strings.Contains(err.Error(), "worktree is dirty:") {
 		t.Fatalf("staged requireClean = %v, want dirty error", err)
 	}
-	systemGit(t, root, "reset", "--hard", "HEAD")
+	fixtureEditIndex(t, repo, git.TreeEdit{Path: "staged.txt"})
+	if err := os.Remove(filepath.Join(root, "staged.txt")); err != nil {
+		t.Fatal(err)
+	}
 
 	// Assume-unchanged entry is rejected with its exact path by both helpers.
 	systemGit(t, root, "update-index", "--assume-unchanged", "file.txt")

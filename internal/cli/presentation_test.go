@@ -385,35 +385,31 @@ func TestMergeSSHRevocationDiagnosticSanitizesTTY(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			wf := taskWorkflowFixture(t)
-			run(t, wf.root, "create", "Signed merge", "--body", "requirements")
-			if out, err := wf.invokePi(context.Background(), wf.root, func(_ context.Context, child process.Command) process.Result {
-				dir := piWorktree(t, child)
-				writeSafetyFile(t, filepath.Join(dir, "signed.txt"), "signed\n")
-				wtRepo := openFixtureRepo(t, dir)
-				head := fixtureHead(t, wtRepo)
-				stageFixtureFiles(t, wtRepo, "signed.txt")
-				tree, err := wtRepo.IndexTree()
-				if err != nil {
-					t.Fatal(err)
-				}
-				actors, err := wtRepo.Signatures()
-				if err != nil {
-					t.Fatal(err)
-				}
-				payload, err := wtRepo.CommitBuffer(tree, []git.ID{head.ID}, actors.Author, actors.Committer, "signed commit\n")
-				if err != nil {
-					t.Fatal(err)
-				}
-				id, err := wtRepo.WriteSignedCommit(payload, []byte(sshArmor))
-				if err != nil {
-					t.Fatal(err)
-				}
-				setRef(t, wtRepo, head.Branch, id, head.ID)
-				return process.Result{}
-			}, "run", "1", "--no-merge"); err != nil {
-				t.Fatalf("prepare signed commit: %v\n%s", err, out)
+			repo, root := fixture(t)
+			run(t, root, "create", "Signed merge", "--body", "requirements")
+			worktree := filepath.Join(filepath.Dir(root), "task")
+			fixtureAddBranchWorktree(t, repo, "task/example-1", worktree, "main")
+			writeSafetyFile(t, filepath.Join(worktree, "signed.txt"), "signed\n")
+			wtRepo := openFixtureRepo(t, worktree)
+			head := fixtureHead(t, wtRepo)
+			stageFixtureFiles(t, wtRepo, "signed.txt")
+			tree, err := wtRepo.IndexTree()
+			if err != nil {
+				t.Fatal(err)
 			}
+			actors, err := wtRepo.Signatures()
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload, err := wtRepo.CommitBuffer(tree, []git.ID{head.ID}, actors.Author, actors.Committer, "signed commit\n")
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, err := wtRepo.WriteSignedCommit(payload, []byte(sshArmor))
+			if err != nil {
+				t.Fatal(err)
+			}
+			setRef(t, wtRepo, head.Branch, id, head.ID)
 
 			for key, value := range map[string]string{
 				"merge.verifySignatures":     "true",
@@ -421,7 +417,7 @@ func TestMergeSSHRevocationDiagnosticSanitizesTTY(t *testing.T) {
 				"gpg.ssh.allowedSignersFile": "allowed",
 				"gpg.ssh.revocationFile":     dirtyRevocation,
 			} {
-				setFixtureConfig(t, wf.repo, key, value)
+				setFixtureConfig(t, repo, key, value)
 			}
 
 			sshRunner := piFixture(func(_ context.Context, c process.Command) process.Result {
@@ -439,18 +435,17 @@ func TestMergeSSHRevocationDiagnosticSanitizesTTY(t *testing.T) {
 				return process.Result{Code: 1}
 			})
 
-			env := withEnv(wf.env, "TERM=dumb")
+			env := withEnv(nil, "TERM=dumb")
 			var gotErr string
-			var err error
 			if interactive {
 				out, readOut := testutil.CapturePTY(t, 120)
 				diag, readDiag := testutil.CapturePTY(t, 120)
-				err = Run(context.Background(), wf.root, []string{"merge", "1"}, IO{Out: out, Err: diag, Runner: sshRunner, Env: env})
+				err = Run(context.Background(), root, []string{"merge", "1"}, IO{Out: out, Err: diag, Runner: sshRunner, Env: env})
 				_ = readOut()
 				gotErr = readDiag()
 			} else {
 				var out, diag bytes.Buffer
-				err = Run(context.Background(), wf.root, []string{"merge", "1"}, IO{Out: &out, Err: &diag, Runner: sshRunner, Env: env})
+				err = Run(context.Background(), root, []string{"merge", "1"}, IO{Out: &out, Err: &diag, Runner: sshRunner, Env: env})
 				gotErr = diag.String()
 			}
 			if err != nil {
