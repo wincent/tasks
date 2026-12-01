@@ -1,6 +1,6 @@
 # TASKS-151: Load sparsePolicy and refresh the index once per Repository.Checkout
 
-Status: open
+Status: active
 
 ## Description
 
