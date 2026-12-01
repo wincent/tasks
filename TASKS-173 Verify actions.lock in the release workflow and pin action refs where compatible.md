@@ -1,6 +1,6 @@
 # TASKS-173: Verify actions.lock in the release workflow and pin action refs where compatible
 
-Status: blocked
+Status: closed
 
 ## Description
 
@@ -20,3 +20,7 @@ Split from TASKS-168 (Security audit round 2 of `HEAD` `f28492b94c5299685c3a235d
 
 - `gh actions-lock --verify` (when `gh` and the `actions-lock` extension are available)
 - `bin/check-format` and `bin/test-release` (or `bin/test-release-notes && bin/test-publish-release`)
+
+## Closed (2026-12-01T16:55:20Z)
+
+Rejected as a duplicate of TASKS-89. GitHub Actions natively enforces `.github/workflows/actions.lock` at runtime for onboarded workflows (`.github/workflows/ci.yml` and `.github/workflows/release.yml`), pinning the exact commit SHAs GitHub may execute while version tags in `uses:` declare requested versions; `gh actions-lock --verify` in CI already validates lockfile coverage before merge, and `gh-actions-lock` `v0.5.0` is an immutable release. Updated `docs/adrs/0002-provenance-based-releases.md` to document runtime lockfile enforcement and explicitly instruct against replacing `uses:` tags with raw commit SHAs or adding redundant `gh actions-lock --verify` steps to `.github/workflows/release.yml`.
