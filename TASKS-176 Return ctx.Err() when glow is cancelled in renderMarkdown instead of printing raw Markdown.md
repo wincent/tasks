@@ -1,6 +1,6 @@
 # TASKS-176: Return ctx.Err() when glow is cancelled in renderMarkdown instead of printing raw Markdown
 
-Status: active
+Status: merged
 
 ## Description
 
