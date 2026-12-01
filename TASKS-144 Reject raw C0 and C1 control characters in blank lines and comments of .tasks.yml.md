@@ -1,6 +1,6 @@
 # TASKS-144: Reject raw C0 and C1 control characters in blank lines and comments of .tasks.yml
 
-Status: open
+Status: active
 
 ## Description
 
