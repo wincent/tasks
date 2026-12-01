@@ -657,3 +657,92 @@ func TestTopicOptionRejectsNonBranchValues(t *testing.T) {
 		}
 	}
 }
+
+func TestDestinationTipExactCasingPackedAndSlashBranches(t *testing.T) {
+	t.Parallel()
+	wf := taskWorkflowFixture(t)
+	repo, root := wf.repo, wf.root
+	mainTip := fixtureRevision(t, repo, mainRef)
+	paths := fixturePaths(t, repo)
+
+	// Create loose slash-containing branches with distinct parent directories
+	// (on case-insensitive filesystems, creating feature/ then Feature/ would
+	// reuse the lowercase directory) and a symbolic alias.
+	setRef(t, repo, "refs/heads/feature/auth", mainTip, git.ID{})
+	setRef(t, repo, "refs/heads/Topic/Mixed", mainTip, git.ID{})
+	writeSafetyFile(t, filepath.Join(paths.CommonDir, "refs", "heads", "alias"), "ref: refs/heads/main\n")
+
+	// Add packed-only slash-containing branch refs without loose files.
+	writeSafetyFile(t, filepath.Join(paths.CommonDir, "packed-refs"),
+		"# pack-refs with: peeled fully-peeled sorted\n"+
+			mainTip.String()+" refs/heads/release/v1/auth\n"+
+			mainTip.String()+" refs/heads/Release/V2/Auth\n",
+	)
+
+	// Exact-case loose and packed slash-containing branches resolve cleanly.
+	for _, branch := range []destination{"main", "feature/auth", "Topic/Mixed", "release/v1/auth", "Release/V2/Auth"} {
+		got, err := branch.tip(repo, "main")
+		if err != nil || got != mainTip {
+			t.Fatalf("destination(%q).tip = %s, %v; want %s", branch, got, err, mainTip)
+		}
+	}
+
+	// Symbolic destination branch is rejected.
+	if _, err := destination("alias").tip(repo, "main"); err == nil || !strings.Contains(err.Error(), "is a symbolic ref") {
+		t.Fatalf("symbolic destination tip: %v", err)
+	}
+
+	// Wrong-case packed-only branch is always treated as missing.
+	if _, err := destination("release/V1/auth").tip(repo, "main"); !git.HasCode(err, git.NotFound) || !strings.Contains(err.Error(), `recorded topic "release/V1/auth" is missing`) {
+		t.Fatalf("wrong-case packed topic tip: %v", err)
+	}
+
+	// Cleanup works against a packed-only slash-containing topic branch.
+	run(t, root, "create", "Packed topic", "--topic", "release/v1/auth", "--body", "Packed destination.")
+	setRef(t, repo, "refs/heads/task/example-1", mainTip, git.ID{})
+	if out := run(t, root, "cleanup", "1", "--apply"); !strings.Contains(out, "Removed branch task/example-1\n") {
+		t.Fatalf("cleanup against packed slash topic:\n%s", out)
+	}
+	if fixtureHasBranch(t, repo, "task/example-1") {
+		t.Fatal("task/example-1 was not removed against packed slash topic")
+	}
+
+	// Case-mismatch on a loose slash-containing branch (directory, leaf, and both).
+	_, statErr := os.Lstat(filepath.Join(paths.CommonDir, "refs", "heads", "topic", "mixed"))
+	caseInsensitive := statErr == nil
+
+	for _, mismatched := range []destination{"topic/mixed", "Topic/mixed", "topic/Mixed"} {
+		_, err := mismatched.tip(repo, "main")
+		if caseInsensitive {
+			want := `local branch "` + string(mismatched) + `" changed or does not match the exact branch name`
+			if err == nil || git.HasCode(err, git.NotFound) || !strings.Contains(err.Error(), want) {
+				t.Fatalf("case-mismatched loose tip %q on case-insensitive FS: %v", mismatched, err)
+			}
+		} else {
+			if !git.HasCode(err, git.NotFound) || !strings.Contains(err.Error(), `recorded topic "`+string(mismatched)+`" is missing`) {
+				t.Fatalf("case-mismatched loose tip %q on case-sensitive FS: %v", mismatched, err)
+			}
+		}
+	}
+	if caseInsensitive {
+		// launchDestination must not treat a case-mismatched loose ref as NotFound
+		// and overwrite Topic/Mixed.
+		stateDir, err := operationState(repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := launchDestination(context.Background(), repo, stateDir, "topic/mixed", "main", true); err == nil || !strings.Contains(err.Error(), "does not match the exact branch name") {
+			t.Fatalf("launchDestination with case-mismatched loose branch: %v", err)
+		}
+		// cleanup --apply must keep a task branch targeting a case-mismatched topic.
+		run(t, root, "create", "Case mismatch", "--topic", "topic/mixed", "--body", "Mismatch.")
+		setRef(t, repo, "refs/heads/task/example-2", mainTip, git.ID{})
+		out := run(t, root, "cleanup", "2", "--apply")
+		if strings.Contains(out, "Removed branch task/example-2") || !strings.Contains(out, `does not match the exact branch name`) {
+			t.Fatalf("cleanup did not preserve task branch on case mismatch:\n%s", out)
+		}
+		if !fixtureHasBranch(t, repo, "task/example-2") {
+			t.Fatal("cleanup deleted task branch despite destination case mismatch")
+		}
+	}
+}

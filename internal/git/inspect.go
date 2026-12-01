@@ -282,6 +282,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"unsafe"
 )
 
@@ -386,6 +387,164 @@ func (r *Repository) PeelCommit(id ID) (ID, error) {
 		return nil
 	})
 	return result, err
+}
+
+// ErrReferenceMismatch reports that a reference resolved by libgit2 did not
+// match the exact on-disk reference name (for example on a case-insensitive
+// filesystem) or changed concurrently during verification.
+var ErrReferenceMismatch = errors.New("reference changed or does not match the exact reference name")
+
+// ReferenceExact looks up name and verifies that its on-disk spelling matches
+// name exactly, without enumerating unrelated loose refs.
+func (r *Repository) ReferenceExact(name string) (Reference, error) {
+	var result Reference
+	err := r.call("lookup exact reference", func(repo *C.git_repository) error {
+		ref, err := lookup(repo, name)
+		if err != nil {
+			return err
+		}
+		if err := verifyExactReference(repo, name, ref); err != nil {
+			return err
+		}
+		result = ref
+		return nil
+	})
+	return result, err
+}
+
+func isPerWorktreeRef(name string) bool {
+	return !strings.HasPrefix(name, "refs/") ||
+		strings.HasPrefix(name, "refs/bisect/") ||
+		strings.HasPrefix(name, "refs/worktree/") ||
+		strings.HasPrefix(name, "refs/rewritten/")
+}
+
+func isMissingLooseRef(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
+func looseRefExists(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if isMissingLooseRef(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if info.IsDir() {
+		return false, nil
+	}
+	return true, nil
+}
+
+func dirHasExactEntry(dir, target string) (bool, error) {
+	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	for {
+		names, err := f.Readdirnames(256)
+		for _, name := range names {
+			if name == target {
+				return true, nil
+			}
+		}
+		if err == io.EOF {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+}
+
+func verifyExactLoosePath(baseDir string, parts []string) (bool, error) {
+	dir := baseDir
+	for _, part := range parts {
+		found, err := dirHasExactEntry(dir, part)
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			return false, nil
+		}
+		dir = filepath.Join(dir, part)
+	}
+	return true, nil
+}
+
+func verifyExactReference(repo *C.git_repository, name string, ref Reference) error {
+	parts := strings.Split(name, "/")
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return fmt.Errorf("invalid reference name %q", name)
+		}
+	}
+	paths := readPaths(repo)
+	perWorktree := isPerWorktreeRef(name)
+	baseDir := paths.CommonDir
+	if perWorktree {
+		baseDir = paths.GitDir
+	}
+	loosePath := filepath.Join(baseDir, filepath.FromSlash(name))
+	exists, err := looseRefExists(loosePath)
+	if err != nil {
+		return err
+	}
+	if exists {
+		matched, err := verifyExactLoosePath(baseDir, parts)
+		if err == nil {
+			if !matched {
+				return ErrReferenceMismatch
+			}
+			return nil
+		}
+		if !isMissingLooseRef(err) {
+			return err
+		}
+		// The loose ref or an ancestor directory vanished mid-check; fall
+		// through to packed-ref verification in case it was concurrently packed.
+	}
+
+	// No loose ref file currently exists at loosePath. Symbolic and
+	// per-worktree refs are never stored in packed-refs, so they must have
+	// vanished concurrently.
+	if ref.Symbolic != "" || perWorktree {
+		return ErrReferenceMismatch
+	}
+
+	// Re-lookup via libgit2 while loosePath is absent. libgit2 compares
+	// packed-refs entries case-sensitively (strcmp), so a matching lookup with
+	// no loose ref confirms an exact packed-ref match without enumerating
+	// unrelated loose refs.
+	again, err := lookup(repo, name)
+	if err != nil {
+		if HasCode(err, NotFound) {
+			return ErrReferenceMismatch
+		}
+		return err
+	}
+	if again != ref {
+		return ErrReferenceMismatch
+	}
+	existsAfter, err := looseRefExists(loosePath)
+	if err != nil {
+		return err
+	}
+	if existsAfter {
+		matched, err := verifyExactLoosePath(baseDir, parts)
+		if err != nil {
+			if isMissingLooseRef(err) {
+				return ErrReferenceMismatch
+			}
+			return err
+		}
+		if !matched {
+			return ErrReferenceMismatch
+		}
+	}
+	return nil
 }
 
 // referenceGlob turns a literal reference prefix into a libgit2 wildmatch glob.

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -56,8 +57,11 @@ func (d destination) validate() error {
 }
 
 func (d destination) tip(repo *git.Repository, defaultTarget destination) (git.ID, error) {
-	ref, err := repo.Reference(d.ref())
+	ref, err := repo.ReferenceExact(d.ref())
 	if err != nil {
+		if errors.Is(err, git.ErrReferenceMismatch) {
+			return git.ID{}, fmt.Errorf("local branch %q changed or does not match the exact branch name", d)
+		}
 		if d != defaultTarget && git.HasCode(err, git.NotFound) {
 			return git.ID{}, fmt.Errorf("recorded topic %q is missing; restore it before continuing: %w", d, err)
 		}
@@ -65,15 +69,6 @@ func (d destination) tip(repo *git.Repository, defaultTarget destination) (git.I
 	}
 	if ref.Symbolic != "" {
 		return git.ID{}, fmt.Errorf("local %s is a symbolic ref", d)
-	}
-	// A case-insensitive filesystem can resolve a differently spelled
-	// loose ref. Do not update it as if it were a separate branch.
-	refs, err := repo.References(d.ref())
-	if err != nil {
-		return git.ID{}, err
-	}
-	if refs[d.ref()] != ref {
-		return git.ID{}, fmt.Errorf("local branch %q changed or does not match the exact branch name", d)
 	}
 	return ref.ID, nil
 }

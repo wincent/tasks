@@ -475,6 +475,253 @@ func TestReferencesGlobEscapingAndNamespaceFiltering(t *testing.T) {
 	}
 }
 
+func TestReferenceExactMatchingPackedAndCaseSensitivity(t *testing.T) {
+	t.Parallel()
+	r, _ := fixture(t, false)
+	first := commit(t, r, "first")
+	second := commit(t, r, "second", first)
+	paths, err := r.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeLooseRef := func(name, content string) {
+		t.Helper()
+		full := filepath.Join(paths.CommonDir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, full, []byte(content+"\n"))
+	}
+
+	publish(t, r, "refs/heads/main", first, ID{})
+	publish(t, r, "refs/heads/Upper", first, ID{})
+	publish(t, r, "refs/heads/Feature/Auth", second, ID{})
+	publish(t, r, "refs/heads/team/area/sub", first, ID{})
+	publish(t, r, "refs/heads/dir]name/branch", second, ID{})
+	publish(t, r, "refs/heads/override/branch", second, ID{})
+	writeLooseRef("refs/heads/Alias", "ref: refs/heads/main")
+	writeLooseRef("refs/heads/Shadow/Branch", second.String())
+	writeLooseRef("refs/heads/Shadow/Same", first.String())
+
+	// Packed-only refs plus entries shadowed by loose refs.
+	writeFile(t, filepath.Join(paths.CommonDir, "packed-refs"), []byte(
+		"# pack-refs with: peeled fully-peeled sorted\n"+
+			first.String()+" refs/heads/Packed/Mixed/Case\n"+
+			first.String()+" refs/heads/override/branch\n"+
+			first.String()+" refs/heads/packed-main\n"+
+			second.String()+" refs/heads/packed/feature/auth\n"+
+			first.String()+" refs/heads/shadow/branch\n"+
+			first.String()+" refs/heads/shadow/same\n",
+	))
+
+	// Exact matches for loose, symbolic, metacharacter, overridden, and packed-only refs.
+	exactCases := map[string]Reference{
+		"HEAD":                           {Symbolic: "refs/heads/main"},
+		"refs/heads/main":                {ID: first},
+		"refs/heads/Upper":               {ID: first},
+		"refs/heads/Feature/Auth":        {ID: second},
+		"refs/heads/team/area/sub":       {ID: first},
+		"refs/heads/dir]name/branch":     {ID: second},
+		"refs/heads/Alias":               {Symbolic: "refs/heads/main"},
+		"refs/heads/override/branch":     {ID: second},
+		"refs/heads/packed-main":         {ID: first},
+		"refs/heads/packed/feature/auth": {ID: second},
+		"refs/heads/Packed/Mixed/Case":   {ID: first},
+	}
+	for name, want := range exactCases {
+		got, err := r.ReferenceExact(name)
+		if err != nil || got != want {
+			t.Fatalf("ReferenceExact(%q) = %+v, %v; want %+v", name, got, err, want)
+		}
+	}
+
+	// Packed-only refs with wrong casing must be rejected as NotFound on all filesystems.
+	for _, name := range []string{
+		"refs/heads/PACKED-MAIN",
+		"refs/heads/packed/Feature/auth",
+		"refs/heads/packed/mixed/case",
+		"refs/heads/nonexistent",
+		"refs/heads/nonexistent/branch",
+	} {
+		if got, err := r.ReferenceExact(name); !HasCode(err, NotFound) {
+			t.Fatalf("ReferenceExact(%q) = %+v, %v; want NotFound", name, got, err)
+		}
+	}
+
+	// Detect whether the underlying filesystem folds case for loose refs.
+	_, statErr := os.Lstat(filepath.Join(paths.CommonDir, "refs", "heads", "feature", "auth"))
+	caseInsensitive := statErr == nil
+
+	looseCaseMismatches := []string{
+		"refs/heads/upper",
+		"refs/heads/feature/auth",
+		"refs/heads/Feature/auth",
+		"refs/heads/feature/Auth",
+		"refs/heads/alias",
+		"refs/HEADS/main",
+	}
+	for _, name := range looseCaseMismatches {
+		got, err := r.ReferenceExact(name)
+		if caseInsensitive {
+			if _, looseErr := r.Reference(name); looseErr != nil {
+				t.Fatalf("expected case-insensitive Reference(%q) to resolve, got %v", name, looseErr)
+			}
+			if !errors.Is(err, ErrReferenceMismatch) || HasCode(err, NotFound) {
+				t.Fatalf("ReferenceExact(%q) on case-insensitive FS = %+v, %v; want ErrReferenceMismatch", name, got, err)
+			}
+		} else {
+			if !HasCode(err, NotFound) {
+				t.Fatalf("ReferenceExact(%q) on case-sensitive FS = %+v, %v; want NotFound", name, got, err)
+			}
+		}
+	}
+
+	// Loose ref with different casing shadowing an exact packed ref:
+	// case-insensitive FS opens the mismatched loose ref and must reject it
+	// (even when both point to the same OID); case-sensitive FS resolves the
+	// distinct exact packed ref cleanly.
+	for _, tc := range []struct {
+		name string
+		want Reference
+	}{
+		{"refs/heads/shadow/branch", Reference{ID: first}},
+		{"refs/heads/shadow/same", Reference{ID: first}},
+	} {
+		got, err := r.ReferenceExact(tc.name)
+		if caseInsensitive {
+			if !errors.Is(err, ErrReferenceMismatch) || HasCode(err, NotFound) {
+				t.Fatalf("ReferenceExact(%q) with mismatched loose shadow = %+v, %v; want ErrReferenceMismatch", tc.name, got, err)
+			}
+		} else {
+			if err != nil || got != tc.want {
+				t.Fatalf("ReferenceExact(%q) on case-sensitive FS = %+v, %v; want %+v", tc.name, got, err, tc.want)
+			}
+		}
+	}
+
+	// Linked worktree handles must resolve shared refs under CommonDir and
+	// per-worktree HEAD under GitDir.
+	linkedDir := filepath.Join(t.TempDir(), "linked")
+	publish(t, r, "refs/heads/linked/wt", first, ID{})
+	if err := r.AddWorktree("linked", linkedDir, "refs/heads/linked/wt"); err != nil {
+		t.Fatal(err)
+	}
+	linkedRepo, err := Open(linkedDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer linkedRepo.Close()
+	if got, err := linkedRepo.ReferenceExact("HEAD"); err != nil || got != (Reference{Symbolic: "refs/heads/linked/wt"}) {
+		t.Fatalf("linked ReferenceExact(HEAD) = %+v, %v", got, err)
+	}
+	if got, err := linkedRepo.ReferenceExact("refs/heads/Feature/Auth"); err != nil || got != (Reference{ID: second}) {
+		t.Fatalf("linked ReferenceExact(refs/heads/Feature/Auth) = %+v, %v", got, err)
+	}
+	if got, err := linkedRepo.ReferenceExact("refs/heads/packed/feature/auth"); err != nil || got != (Reference{ID: second}) {
+		t.Fatalf("linked ReferenceExact(packed) = %+v, %v", got, err)
+	}
+	if caseInsensitive {
+		if _, err := linkedRepo.ReferenceExact("refs/heads/feature/auth"); !errors.Is(err, ErrReferenceMismatch) {
+			t.Fatalf("linked ReferenceExact(refs/heads/feature/auth) = %v, want ErrReferenceMismatch", err)
+		}
+	}
+
+	// Unrelated unreadable directories under refs/heads/ must not be walked.
+	unrelated := filepath.Join(paths.CommonDir, "refs", "heads", "aa-unreadable")
+	if err := os.MkdirAll(unrelated, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(unrelated, "branch"), []byte(first.String()+"\n"))
+	if err := os.Chmod(unrelated, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(unrelated, 0700) })
+	if _, err := os.ReadDir(unrelated); err != nil {
+		if got, err := r.ReferenceExact("refs/heads/Feature/Auth"); err != nil || got != (Reference{ID: second}) {
+			t.Fatalf("ReferenceExact loose walked unrelated dir: %+v, %v", got, err)
+		}
+		if got, err := r.ReferenceExact("refs/heads/packed/feature/auth"); err != nil || got != (Reference{ID: second}) {
+			t.Fatalf("ReferenceExact packed walked unrelated dir: %+v, %v", got, err)
+		}
+	}
+
+	// Invalid names and closed repositories fail cleanly.
+	for _, bad := range []string{"", "refs/heads/main\x00", "refs/heads/../HEAD"} {
+		if _, err := r.ReferenceExact(bad); err == nil {
+			t.Fatalf("ReferenceExact(%q) unexpectedly succeeded", bad)
+		}
+	}
+	closed, err := Open(paths.GitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed.Close()
+	if _, err := closed.ReferenceExact("refs/heads/main"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("closed ReferenceExact = %v, want ErrClosed", err)
+	}
+}
+
+func BenchmarkReferenceExactSlashBranch(b *testing.B) {
+	root := filepath.Join(b.TempDir(), "repository")
+	r, err := Init(root, "", true)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer r.Close()
+	blob, err := r.WriteBlob([]byte("bench\n"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	tree, err := r.WriteTree([]TreeEntry{{Name: "a.txt", ID: blob, Mode: 0100644}})
+	if err != nil {
+		b.Fatal(err)
+	}
+	tip, err := r.WriteCommit(tree, nil, testSignature, testSignature, "bench\n")
+	if err != nil {
+		b.Fatal(err)
+	}
+	paths, err := r.Paths()
+	if err != nil {
+		b.Fatal(err)
+	}
+	oidLine := []byte(tip.String() + "\n")
+	for i := range 200 {
+		dir := filepath.Join(paths.CommonDir, "refs", "heads", fmt.Sprintf("ns-%03d", i))
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			b.Fatal(err)
+		}
+		for j := range 5 {
+			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("branch-%d", j)), oidLine, 0600); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	target := "refs/heads/ns-100/branch-2"
+	b.Run("ReferenceExact", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			ref, err := r.ReferenceExact(target)
+			if err != nil || ref.ID != tip {
+				b.Fatalf("ReferenceExact: %+v %v", ref, err)
+			}
+		}
+	})
+	b.Run("Reference+References", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			ref, err := r.Reference(target)
+			if err != nil || ref.ID != tip {
+				b.Fatalf("Reference: %+v %v", ref, err)
+			}
+			refs, err := r.References(target)
+			if err != nil || refs[target] != ref {
+				b.Fatalf("References: %+v %v", refs, err)
+			}
+		}
+	})
+}
+
 func TestMergeBasesAndHistoricalNames(t *testing.T) {
 	t.Parallel()
 	r, _ := fixture(t, false)
