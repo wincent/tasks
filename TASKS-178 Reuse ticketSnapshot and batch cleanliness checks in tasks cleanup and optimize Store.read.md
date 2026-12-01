@@ -1,6 +1,6 @@
 # TASKS-178: Reuse ticketSnapshot and batch cleanliness checks in tasks cleanup and optimize Store.read
 
-Status: open
+Status: active
 
 ## Description
 
