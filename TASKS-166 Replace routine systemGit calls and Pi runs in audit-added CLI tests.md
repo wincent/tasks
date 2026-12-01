@@ -1,6 +1,6 @@
 # TASKS-166: Replace routine systemGit calls and Pi runs in audit-added CLI tests
 
-Status: open
+Status: active
 
 ## Description
 
