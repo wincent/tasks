@@ -1,6 +1,6 @@
 # TASKS-143: Fix sparseBracket case-folded character ranges to match Git WM_CASEFOLD
 
-Status: open
+Status: active
 
 ## Description
 
