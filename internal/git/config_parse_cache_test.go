@@ -47,7 +47,11 @@ type parseCacheHarness struct {
 
 func (h parseCacheHarness) next() *configurationParseCache {
 	if h.shared {
-		return &configurationParseCache{shared: h.root}
+		return &configurationParseCache{
+			shared:     h.root,
+			maxEntries: h.root.maxEntries,
+			maxBytes:   h.root.maxBytes,
+		}
 	}
 	return h.root
 }
@@ -341,7 +345,20 @@ func TestConfigurationParseCacheBoundsAndLifetime(t *testing.T) {
 	if err := initialize(); err != nil {
 		t.Fatal(err)
 	}
+	var defaultCache configurationParseCache
+	if configurationParseCacheEntries != 128 || configurationParseCacheBytes != 8<<20 ||
+		defaultCache.entryLimit() != configurationParseCacheEntries || defaultCache.byteLimit() != configurationParseCacheBytes {
+		t.Fatalf("unexpected default parse cache bounds: entries=%d/%d bytes=%d/%d",
+			defaultCache.entryLimit(), configurationParseCacheEntries,
+			defaultCache.byteLimit(), configurationParseCacheBytes)
+	}
 	forEachParseCacheMode(t, true, func(t *testing.T, h parseCacheHarness) {
+		const (
+			testEntries = 4
+			testBytes   = 16 << 10
+		)
+		h.root.maxEntries = testEntries
+		h.root.maxBytes = testBytes
 		checkBounds := func() {
 			t.Helper()
 			h.root.mu.Lock()
@@ -350,7 +367,7 @@ func TestConfigurationParseCacheBoundsAndLifetime(t *testing.T) {
 			for _, file := range h.root.entries {
 				size += file.size
 			}
-			if len(h.root.entries) > configurationParseCacheEntries || size != h.root.bytes || size > configurationParseCacheBytes {
+			if len(h.root.entries) > testEntries || size != h.root.bytes || size > testBytes {
 				t.Fatal("cache exceeded entry/byte accounting bounds")
 			}
 		}
@@ -366,11 +383,16 @@ func TestConfigurationParseCacheBoundsAndLifetime(t *testing.T) {
 		h2 := h.next()
 		parseCacheLoad(t, h2, first)
 
-		for i := range configurationParseCacheEntries {
+		for i := range testEntries {
 			name := filepath.Join(dir, fmt.Sprint(i))
 			writeCommandInclude(t, name, "[tasktool]\nvalue = bounded\n")
 			parseCacheLoad(t, h.next(), name)
 			checkBounds()
+			if i < testEntries-1 {
+				if _, ok := h.root.entries[first]; !ok {
+					t.Fatalf("initial file evicted early at entry %d/%d", i+2, testEntries)
+				}
+			}
 		}
 		if _, ok := h.root.entries[first]; ok {
 			t.Fatal("entry limit did not evict initial file")
@@ -402,21 +424,24 @@ func TestConfigurationParseCacheBoundsAndLifetime(t *testing.T) {
 			t.Fatal("eviction/close invalidated borrowed records")
 		}
 
-		for i := range 4 {
+		for i := range testEntries - 1 {
 			name := filepath.Join(dir, fmt.Sprintf("bytes-%d", i))
-			writeCommandInclude(t, name, "#"+strings.Repeat("x", configurationParseCacheBytes/3)+"\n[tasktool]\nvalue = bytes\n")
+			writeCommandInclude(t, name, "#"+strings.Repeat("x", testBytes/3)+"\n[tasktool]\nvalue = bytes\n")
 			parseCacheLoad(t, h.next(), name)
 			checkBounds()
 		}
 		if _, ok := h.root.entries[filepath.Join(dir, "bytes-0")]; ok {
 			t.Fatal("byte limit did not evict earlier files")
 		}
+		if _, ok := h.root.entries[filepath.Join(dir, fmt.Sprintf("bytes-%d", testEntries-2))]; !ok {
+			t.Fatal("latest byte-bounded file was not retained")
+		}
 
 		// A file within maxRepositoryConfigBytes whose retained cache entry size
-		// (raw bytes + record/metadata overhead) exceeds configurationParseCacheBytes
+		// (raw bytes + record/metadata overhead) exceeds the cache byte budget
 		// is parsed normally without being retained in the cache.
 		large := filepath.Join(dir, "large")
-		writeCommandInclude(t, large, "#"+strings.Repeat("x", maxRepositoryConfigBytes-128)+"\n[tasktool]\nvalue = large\n")
+		writeCommandInclude(t, large, "#"+strings.Repeat("x", testBytes-128)+"\n[tasktool]\nvalue = large\n")
 		count = parseCacheCount(h.root)
 		for i := range 2 {
 			cache := h.next()

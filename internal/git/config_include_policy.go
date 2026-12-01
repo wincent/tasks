@@ -32,11 +32,27 @@ type configurationParsedFile struct {
 var sharedConfigurationParses configurationParseCache
 
 type configurationParseCache struct {
-	shared  *configurationParseCache // immutable after construction; parent has no parent
-	mu      sync.Mutex
-	entries map[string]configurationParsedFile
-	bytes   int
-	parses  uint64 // parser attempts on misses, including malformed inputs
+	shared     *configurationParseCache // immutable after construction; parent has no parent
+	maxEntries int                      // optional override; zero defaults to configurationParseCacheEntries
+	maxBytes   int                      // optional override; zero defaults to configurationParseCacheBytes
+	mu         sync.Mutex
+	entries    map[string]configurationParsedFile
+	bytes      int
+	parses     uint64 // parser attempts on misses, including malformed inputs
+}
+
+func (cache *configurationParseCache) entryLimit() int {
+	if cache.maxEntries > 0 {
+		return cache.maxEntries
+	}
+	return configurationParseCacheEntries
+}
+
+func (cache *configurationParseCache) byteLimit() int {
+	if cache.maxBytes > 0 {
+		return cache.maxBytes
+	}
+	return configurationParseCacheBytes
 }
 
 func (cache *configurationParseCache) clear() {
@@ -94,8 +110,9 @@ func (cache *configurationParseCache) borrowFile(path, identity string, contents
 		return configurationParsedFile{}, parsed, err
 	}
 	size := file.size
-	if size <= configurationParseCacheBytes {
-		if len(cache.entries) >= configurationParseCacheEntries || cache.bytes+size > configurationParseCacheBytes {
+	maxBytes := cache.byteLimit()
+	if size <= maxBytes {
+		if len(cache.entries) >= cache.entryLimit() || cache.bytes+size > maxBytes {
 			cache.entries, cache.bytes = nil, 0
 		}
 		if cache.entries == nil {
