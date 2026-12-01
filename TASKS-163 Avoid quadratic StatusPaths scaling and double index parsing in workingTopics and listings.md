@@ -1,6 +1,6 @@
 # TASKS-163: Avoid quadratic StatusPaths scaling and double index parsing in workingTopics and listings
 
-Status: active
+Status: merged
 
 ## Description
 
