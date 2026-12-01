@@ -1,6 +1,6 @@
 # TASKS-158: Use small test bounds in TestConfigurationParseCacheBoundsAndLifetime
 
-Status: active
+Status: merged
 
 ## Description
 
