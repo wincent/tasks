@@ -16,7 +16,7 @@ import (
 )
 
 // Use systemGit strictly for fixtures that exercise Git CLI interoperability
-// (e.g. merge --squash, revert, cherry-pick, pack-refs, symbolic-ref,
+// (e.g. merge --squash, revert, cherry-pick, pack-refs,
 // config --worktree, mv, or conflict resolution).
 func systemGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
@@ -25,16 +25,21 @@ func systemGit(t *testing.T, dir string, args ...string) string {
 
 func systemGitEnv(t *testing.T, dir string, env []string, args ...string) string {
 	t.Helper()
+	out, err := runSystemGit(dir, env, args...)
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return out
+}
+
+func runSystemGit(dir string, env []string, args ...string) (string, error) {
 	cmd := exec.Command("git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"}, args...)...)
 	cmd.Dir = dir
 	if env != nil {
 		cmd.Env = env
 	}
 	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out)
-	}
-	return strings.TrimSpace(string(out))
+	return strings.TrimSpace(string(out)), err
 }
 
 func openFixtureRepo(t *testing.T, dir string) *git.Repository {
@@ -119,6 +124,15 @@ func writeFixtureLooseRef(t *testing.T, repo *git.Repository, name string, id gi
 		t.Fatal(err)
 	}
 	writeSafetyFile(t, path, id.String()+"\n")
+}
+
+func writeFixtureSymbolicRef(t *testing.T, repo *git.Repository, name, target string) {
+	t.Helper()
+	path := filepath.Join(fixturePaths(t, repo).CommonDir, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeSafetyFile(t, path, "ref: "+target+"\n")
 }
 
 func setFixtureConfig(t *testing.T, repo *git.Repository, key, value string) {

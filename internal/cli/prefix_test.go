@@ -96,7 +96,7 @@ func TestTaskConfigRequiresExactLocalTasksBranch(t *testing.T) {
 		}
 	}
 	setRef(t, repo, "refs/heads/other", tasksRef.ID, git.ID{})
-	systemGit(t, root, "symbolic-ref", store.Branch, "refs/heads/other")
+	writeFixtureSymbolicRef(t, repo, store.Branch, "refs/heads/other")
 	for _, args := range [][]string{{"init"}, {"show", "1"}, {"cleanup"}} {
 		if _, _, err := invoke(root, "", args...); err == nil || !strings.Contains(err.Error(), "refs/heads/tasks must be a direct branch") {
 			t.Fatalf("%v symbolic tasks: %v", args, err)

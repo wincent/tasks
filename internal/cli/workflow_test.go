@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -575,10 +574,8 @@ func TestMergeConflictRetainsTaskAndRetryUsesCurrentTip(t *testing.T) {
 	if got := string(uiBytes(t, filepath.Join(path, "conflict"))); got != "task\n" {
 		t.Fatal(got)
 	}
-	cmd := exec.Command("git", "merge", "--no-edit", "main")
-	cmd.Dir = path
-	if err := cmd.Run(); err == nil {
-		t.Fatal("expected a conflict on the task branch")
+	if out, err := runSystemGit(path, nil, "merge", "--no-edit", "main"); err == nil {
+		t.Fatalf("expected a conflict on the task branch, got:\n%s", out)
 	}
 	// Complete the Git CLI merge, preserving its second parent and clearing its state.
 	writeSafetyFile(t, filepath.Join(path, "conflict"), "resolved\n")

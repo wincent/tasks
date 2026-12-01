@@ -281,7 +281,7 @@ func TestDefaultTargetBranchMissingRefusedAndSymbolicRejected(t *testing.T) {
 	}
 
 	// Symbolic default_target_branch is rejected by init / store verification.
-	systemGit(t, root, "symbolic-ref", "refs/heads/trunk", "refs/heads/master")
+	writeFixtureSymbolicRef(t, repo, "refs/heads/trunk", "refs/heads/master")
 	if _, _, err := invoke(root, "", "init"); err == nil || !strings.Contains(err.Error(), "trunk must be a direct branch to verify task history independence") {
 		t.Fatalf("symbolic default_target_branch: %v", err)
 	}

@@ -17,13 +17,14 @@ func TestInspectorRefWitnessCacheAndInvalidation(t *testing.T) {
 	repo := emptyRepository(t)
 	seedLocalTasks(t, repo)
 
-	var tasksPath string
+	var tasksPath, tasksGitDir string
 	withSession(t, repo, func(session *Session) {
 		opened, err := session.Ensure()
 		if err != nil {
 			t.Fatal(err)
 		}
 		tasksPath = opened.Path
+		tasksGitDir = opened.Paths.GitDir
 		opened.Close()
 	})
 
@@ -141,7 +142,7 @@ func TestInspectorRefWitnessCacheAndInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.Close()
-	runStoreGit(t, tasksPath, "checkout", "--detach", "HEAD")
+	detachTasksHead(t, repo, tasksGitDir)
 	if _, err := inspector.Inspect("EXAMPLE"); err == nil || !strings.Contains(err.Error(), "committed tasks branch") {
 		t.Fatalf("expected detached tasks error, got %v", err)
 	}

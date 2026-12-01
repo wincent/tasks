@@ -12,6 +12,8 @@ import (
 	"github.com/wincent/tasks/internal/git"
 )
 
+// Use runStoreGit strictly for Git CLI interoperability fixtures
+// (e.g. update-index --assume-unchanged/--skip-worktree or pack-refs).
 func runStoreGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"}, args...)...)
@@ -109,7 +111,7 @@ func TestRecordedTopicsReadsOnlyDirtyWorkingFiles(t *testing.T) {
 	}
 
 	// Stage the change: IndexModified is still read from the working tree.
-	runStoreGit(t, tasksPath, "add", "EXAMPLE-1 First.md")
+	stageIndexFile(t, tasks, "EXAMPLE-1 First.md")
 	working, reads, err = tasks.workingTopics()
 	if err != nil {
 		t.Fatal(err)
@@ -117,7 +119,7 @@ func TestRecordedTopicsReadsOnlyDirtyWorkingFiles(t *testing.T) {
 	if reads != 1 || working["topic-dirty"] != "EXAMPLE-1" {
 		t.Fatalf("staged workingTopics = %v (reads=%d)", working, reads)
 	}
-	runStoreGit(t, tasksPath, "reset", "HEAD", "--", "EXAMPLE-1 First.md")
+	resetIndexEntry(t, tasks, "EXAMPLE-1 First.md")
 	mustWrite(t, firstPath, firstOrig)
 
 	// Untracked root, untracked archived, and gitignored ticket files are all read.
@@ -163,7 +165,7 @@ func TestRecordedTopicsReadsOnlyDirtyWorkingFiles(t *testing.T) {
 	if got["topic-one"] != "EXAMPLE-1" {
 		t.Fatalf("lost committed topic after unstaged delete: %v", got)
 	}
-	runStoreGit(t, tasksPath, "rm", "--quiet", "EXAMPLE-1 First.md")
+	editIndex(t, tasks, git.TreeEdit{Path: "EXAMPLE-1 First.md"})
 	got, err = tasks.RecordedTopics()
 	if err != nil {
 		t.Fatalf("RecordedTopics after staged delete: %v", err)
@@ -171,11 +173,11 @@ func TestRecordedTopicsReadsOnlyDirtyWorkingFiles(t *testing.T) {
 	if got["topic-one"] != "EXAMPLE-1" {
 		t.Fatalf("lost committed topic after staged delete: %v", got)
 	}
-	runStoreGit(t, tasksPath, "reset", "HEAD", "--", "EXAMPLE-1 First.md")
+	resetIndexEntry(t, tasks, "EXAMPLE-1 First.md")
 	mustWrite(t, firstPath, firstOrig)
 
 	// Staged deletion with modified working copy (`git rm --cached`) reads the disk copy.
-	runStoreGit(t, tasksPath, "rm", "--cached", "--quiet", "EXAMPLE-1 First.md")
+	editIndex(t, tasks, git.TreeEdit{Path: "EXAMPLE-1 First.md"})
 	mustWrite(t, firstPath, []byte(strings.Replace(string(firstOrig), "Topic: topic-one", "Topic: topic-cached-rm", 1)))
 	working, reads, err = tasks.workingTopics()
 	if err != nil {
@@ -184,7 +186,7 @@ func TestRecordedTopicsReadsOnlyDirtyWorkingFiles(t *testing.T) {
 	if reads != 1 || working["topic-cached-rm"] != "EXAMPLE-1" {
 		t.Fatalf("git rm --cached workingTopics = %v (reads=%d)", working, reads)
 	}
-	runStoreGit(t, tasksPath, "reset", "HEAD", "--", "EXAMPLE-1 First.md")
+	resetIndexEntry(t, tasks, "EXAMPLE-1 First.md")
 	mustWrite(t, firstPath, firstOrig)
 
 	// assume-unchanged and skip-worktree ticket edits are still inspected on disk.
@@ -346,13 +348,13 @@ func TestInspectorReusesHandleAndDetectsChanges(t *testing.T) {
 	repo := emptyRepository(t)
 	seedLocalTasks(t, repo)
 
-	var tasksPath string
+	var tasksGitDir string
 	withSession(t, repo, func(session *Session) {
 		opened, err := session.Ensure()
 		if err != nil {
 			t.Fatal(err)
 		}
-		tasksPath = opened.Path
+		tasksGitDir = opened.Paths.GitDir
 		opened.Close()
 	})
 
@@ -395,7 +397,7 @@ func TestInspectorReusesHandleAndDetectsChanges(t *testing.T) {
 	}
 
 	// Detaching HEAD on the tasks checkout is detected immediately.
-	runStoreGit(t, tasksPath, "checkout", "--detach", "HEAD")
+	detachTasksHead(t, repo, tasksGitDir)
 	if _, err := inspector.Inspect("EXAMPLE"); err == nil || !strings.Contains(err.Error(), "committed tasks branch") {
 		t.Fatalf("expected detached tasks error, got %v", err)
 	}

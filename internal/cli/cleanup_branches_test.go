@@ -23,7 +23,7 @@ func TestCleanupBranchesDefaultsToLocalMainWithoutTaskRecords(t *testing.T) {
 	tip := commitImplementation(t, root, "unmerged.txt", "not in local main\n")
 	fixtureSwitchBranch(t, repo, "main")
 	writeFixtureLooseRef(t, repo, "refs/remotes/origin/main", tip)
-	systemGit(t, root, "symbolic-ref", "refs/heads/task/dev-7-alias", "refs/heads/main")
+	writeFixtureSymbolicRef(t, repo, "refs/heads/task/dev-7-alias", "refs/heads/main")
 	systemGit(t, root, "pack-refs", "--all")
 
 	for _, apply := range []bool{false, true} {

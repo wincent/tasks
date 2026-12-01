@@ -37,7 +37,7 @@ func TestCleanupApplyHint(t *testing.T) {
 			t.Parallel()
 			repo, root := fixture(t)
 			if tc.keep {
-				systemGit(t, root, "symbolic-ref", "refs/heads/"+branch, mainRef)
+				writeFixtureSymbolicRef(t, repo, "refs/heads/"+branch, mainRef)
 			} else {
 				setRef(t, repo, "refs/heads/"+branch, fixtureRevision(t, repo, mainRef), git.ID{})
 			}
