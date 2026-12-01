@@ -918,6 +918,46 @@ func trackedDirectories(index *C.git_index) (map[string]struct{}, error) {
 	return tracked, nil
 }
 
+func openDirectory(path string, noFollow bool) (*os.File, error) {
+	for len(path) > 1 && os.IsPathSeparator(path[len(path)-1]) {
+		path = path[:len(path)-1]
+	}
+	flags := os.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NONBLOCK
+	if noFollow {
+		flags |= syscall.O_NOFOLLOW
+	}
+	f, err := os.OpenFile(path, flags, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if !info.IsDir() {
+		f.Close()
+		return nil, fmt.Errorf("not a directory: %s", path)
+	}
+	return f, nil
+}
+
+func readDirectoryEntries(path string, noFollow bool) ([]os.DirEntry, error) {
+	f, err := openDirectory(path, noFollow)
+	if err != nil {
+		return nil, err
+	}
+	entries, readErr := f.ReadDir(-1)
+	closeErr := f.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return entries, nil
+}
+
 // libgit2 1.9 can omit unreadable directories even with INCLUDE_UNREADABLE.
 // Check directory access independently so an incomplete scan cannot report a
 // clean checkout. Ignore rules may skip untracked trees, never tracked paths.
@@ -933,7 +973,7 @@ func readableDirectories(repo *C.git_repository, index *C.git_index, includeIgno
 	}
 	var visit func(string) error
 	visit = func(relative string) error {
-		entries, err := os.ReadDir(filepath.Join(root, relative))
+		entries, err := readDirectoryEntries(filepath.Join(root, relative), relative != "")
 		if err != nil {
 			return fmt.Errorf("inspect worktree directories: %w", err)
 		}
@@ -977,9 +1017,12 @@ func checkDirectoryExecutable(clean string) error {
 	return nil
 }
 
-func checkDirectoryReadable(path string) error {
-	clean := filepath.Clean(path)
-	f, err := os.Open(clean)
+func checkDirectoryReadable(path string, noFollow bool) error {
+	clean := path
+	if clean != "" {
+		clean = filepath.Clean(clean)
+	}
+	f, err := openDirectory(clean, noFollow)
 	if err != nil {
 		return fmt.Errorf("inspect worktree directories: %w", err)
 	}
@@ -994,19 +1037,14 @@ func checkDirectoryReadable(path string) error {
 	return checkDirectoryExecutable(clean)
 }
 
-func readDirectoryChecked(path string) ([]os.DirEntry, error) {
-	clean := filepath.Clean(path)
-	f, err := os.Open(clean)
+func readDirectoryChecked(path string, noFollow bool) ([]os.DirEntry, error) {
+	clean := path
+	if clean != "" {
+		clean = filepath.Clean(clean)
+	}
+	entries, err := readDirectoryEntries(clean, noFollow)
 	if err != nil {
 		return nil, fmt.Errorf("inspect worktree directories: %w", err)
-	}
-	entries, readErr := f.ReadDir(-1)
-	closeErr := f.Close()
-	if readErr != nil {
-		return nil, fmt.Errorf("inspect worktree directories: %w", readErr)
-	}
-	if closeErr != nil {
-		return nil, fmt.Errorf("inspect worktree directories: %w", closeErr)
 	}
 	if err := checkDirectoryExecutable(clean); err != nil {
 		return nil, err
@@ -1084,13 +1122,13 @@ func readablePathDirectories(repo *C.git_repository, index *C.git_index, paths [
 	}
 	listings := make(map[string]dirListing)
 	if childCount[""] >= dirReadBatchThreshold || len(paths) > statusPathsLiteralThreshold {
-		entries, err := readDirectoryChecked(root)
+		entries, err := readDirectoryChecked(root, false)
 		if err != nil {
 			return nil, err
 		}
 		listings[""] = listingFromEntries(entries)
 	} else {
-		if err := checkDirectoryReadable(root); err != nil {
+		if err := checkDirectoryReadable(root, false); err != nil {
 			return nil, err
 		}
 	}
@@ -1111,7 +1149,7 @@ func readablePathDirectories(repo *C.git_repository, index *C.git_index, paths [
 			}
 		} else {
 			full := filepath.Join(root, filepath.FromSlash(slashDir))
-			entries, err := readDirectoryChecked(full)
+			entries, err := readDirectoryChecked(full, true)
 			if err != nil {
 				return err
 			}
@@ -1188,13 +1226,13 @@ func readablePathDirectories(repo *C.git_repository, index *C.git_index, paths [
 					}
 				}
 				if childCount[dir] >= dirReadBatchThreshold {
-					entries, err := readDirectoryChecked(full)
+					entries, err := readDirectoryChecked(full, true)
 					if err != nil {
 						return nil, err
 					}
 					listings[dir] = listingFromEntries(entries)
 				} else {
-					if err := checkDirectoryReadable(full); err != nil {
+					if err := checkDirectoryReadable(full, true); err != nil {
 						return nil, err
 					}
 				}

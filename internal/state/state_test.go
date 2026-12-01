@@ -352,6 +352,167 @@ func TestSyncDirectoryRejectsRegularFile(t *testing.T) {
 	}
 }
 
+func TestSyncDirectoryAndOpenDirectoryRejectFIFOAndSymlinks(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+
+	realDir := filepath.Join(root, "real")
+	if err := os.Mkdir(realDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	regular := filepath.Join(root, "regular.txt")
+	if err := os.WriteFile(regular, []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(root, "trap.fifo")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(root, "link-dir")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	linkFIFO := filepath.Join(root, "link-fifo")
+	if err := os.Symlink(fifo, linkFIFO); err != nil {
+		t.Fatal(err)
+	}
+	linkFile := filepath.Join(root, "link-file")
+	if err := os.Symlink(regular, linkFile); err != nil {
+		t.Fatal(err)
+	}
+	dangling := filepath.Join(root, "dangling")
+	if err := os.Symlink(filepath.Join(root, "absent"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(root, "missing")
+
+	// OpenDirectory / OpenDirectoryInfo must accept real directories and reject
+	// FIFOs, regular files, and all symlinks (including with trailing slash).
+	f, info, err := OpenDirectoryInfo(realDir)
+	if err != nil {
+		t.Fatalf("OpenDirectoryInfo(realDir) = %v", err)
+	}
+	f.Close()
+	if info == nil || !info.IsDir() {
+		t.Fatalf("OpenDirectoryInfo(realDir) info = %v, want dir", info)
+	}
+	if _, err := OpenDirectory(missing); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("OpenDirectory(missing) = %v, want os.ErrNotExist", err)
+	}
+	if _, err := OpenDirectory(""); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("OpenDirectory(\"\") = %v, want os.ErrNotExist", err)
+	}
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"regular", regular},
+		{"fifo", fifo},
+		{"link-dir", linkDir},
+		{"link-dir-trailing-slash", linkDir + string(filepath.Separator)},
+		{"link-fifo", linkFIFO},
+		{"link-file", linkFile},
+		{"dangling", dangling},
+	} {
+		if dir, err := OpenDirectory(tc.path); err == nil {
+			dir.Close()
+			t.Fatalf("OpenDirectory(%s) succeeded, want error", tc.name)
+		} else if tc.name == "dangling" && errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("OpenDirectory(dangling) = %v, want symlink error (not os.ErrNotExist)", err)
+		}
+	}
+
+	// OpenDirectoryFollowing / SyncDirectory preserve symlinked root directories
+	// while rejecting FIFOs, regular files, and dangling links without blocking.
+	for _, valid := range []string{realDir, linkDir} {
+		dir, info, err := OpenDirectoryFollowingInfo(valid)
+		if err != nil {
+			t.Fatalf("OpenDirectoryFollowingInfo(%s) = %v", valid, err)
+		}
+		dir.Close()
+		if info == nil || !info.IsDir() {
+			t.Fatalf("OpenDirectoryFollowingInfo(%s) info = %v, want dir", valid, info)
+		}
+		if err := SyncDirectory(valid); err != nil {
+			t.Fatalf("SyncDirectory(%s) = %v", valid, err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"regular", regular},
+		{"fifo", fifo},
+		{"link-fifo", linkFIFO},
+		{"link-file", linkFile},
+		{"dangling", dangling},
+		{"missing", missing},
+	} {
+		if dir, err := OpenDirectoryFollowing(tc.path); err == nil {
+			dir.Close()
+			t.Fatalf("OpenDirectoryFollowing(%s) succeeded, want error", tc.name)
+		}
+		if err := SyncDirectory(tc.path); err == nil {
+			t.Fatalf("SyncDirectory(%s) succeeded, want error", tc.name)
+		}
+	}
+}
+
+func TestLockRejectsFIFOWithoutBlocking(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	fifo := filepath.Join(dir, "trap.lock")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	linkFIFO := filepath.Join(dir, "link-fifo.lock")
+	if err := os.Symlink(fifo, linkFIFO); err != nil {
+		t.Fatal(err)
+	}
+	absent := filepath.Join(dir, "absent.lock")
+	dangling := filepath.Join(dir, "dangling.lock")
+	if err := os.Symlink(absent, dangling); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"fifo", fifo},
+		{"link-fifo", linkFIFO},
+		{"dangling", dangling},
+	} {
+		if lock, err := TryLock(tc.path); err == nil {
+			lock.Close()
+			t.Fatalf("TryLock(%s) succeeded, want error", tc.name)
+		}
+		if lock, err := TrySharedLock(tc.path); err == nil {
+			lock.Close()
+			t.Fatalf("TrySharedLock(%s) succeeded, want error", tc.name)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		lock, err := Acquire(ctx, tc.path)
+		cancel()
+		if err == nil {
+			lock.Close()
+			t.Fatalf("Acquire(%s) succeeded, want error", tc.name)
+		}
+		if probe, err := ProbeLock(tc.path); err == nil {
+			probe.Close()
+			t.Fatalf("ProbeLock(%s) succeeded, want error", tc.name)
+		}
+		if probe, err := ProbeExclusiveLock(tc.path); err == nil {
+			probe.Close()
+			t.Fatalf("ProbeExclusiveLock(%s) succeeded, want error", tc.name)
+		}
+	}
+	if _, err := os.Lstat(absent); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dangling lock target created: %v", err)
+	}
+}
+
 func TestDisableSyncForTestingValidatesDescriptorsAndDirectories(t *testing.T) {
 	// Intentionally non-parallel: mutates package-wide skipSync and restores it
 	// before any parallel tests in this package run.

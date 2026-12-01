@@ -925,15 +925,23 @@ func (store *Store) readFilesystemEntriesInfo(dir string) ([]taskEntry, os.FileI
 			return nil, nil, err
 		}
 	}
-	f, err := os.Open(filepath.Join(store.Path, dir))
-	if dir != "" && errors.Is(err, os.ErrNotExist) {
-		return nil, nil, nil
+	var (
+		f    *os.File
+		info os.FileInfo
+		err  error
+	)
+	if dir == "" {
+		f, info, err = state.OpenDirectoryFollowingInfo(store.Path)
+	} else {
+		f, info, err = state.OpenDirectoryInfo(filepath.Join(store.Path, dir))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, nil
+		}
 	}
 	if err != nil {
 		return nil, nil, err
 	}
 	defer f.Close()
-	info, statErr := f.Stat()
 	dirEntries, err := f.ReadDir(-1)
 	if err != nil {
 		return nil, nil, err
@@ -944,9 +952,6 @@ func (store *Store) readFilesystemEntriesInfo(dir string) ([]taskEntry, os.FileI
 	result := make([]taskEntry, 0, len(dirEntries))
 	for _, entry := range dirEntries {
 		result = append(result, taskEntry{name: filepath.Join(dir, entry.Name()), directory: entry.IsDir()})
-	}
-	if statErr != nil || !info.IsDir() {
-		info = nil
 	}
 	return result, info, nil
 }

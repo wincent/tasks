@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/store"
 )
 
@@ -33,7 +34,7 @@ func readActivityState(directory string) *activityState {
 }
 
 func readActivityStateInfo(directory string) (*activityState, os.FileInfo) {
-	dir, err := os.Open(directory)
+	dir, info, err := state.OpenDirectoryInfo(directory)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return &activityState{directory: directory, present: map[string]struct{}{}}, nil
@@ -41,7 +42,6 @@ func readActivityStateInfo(directory string) (*activityState, os.FileInfo) {
 		return &activityState{directory: directory}, nil
 	}
 	defer dir.Close()
-	info, statErr := dir.Stat()
 	names, err := dir.Readdirnames(-1)
 	if err != nil {
 		return &activityState{directory: directory}, nil
@@ -51,9 +51,6 @@ func readActivityStateInfo(directory string) (*activityState, os.FileInfo) {
 		if (strings.HasPrefix(name, "claim-") && strings.HasSuffix(name, ".json")) || strings.HasSuffix(name, ".lock") {
 			present[name] = struct{}{}
 		}
-	}
-	if statErr != nil || !info.IsDir() {
-		info = nil
 	}
 	return &activityState{directory: directory, present: present}, info
 }

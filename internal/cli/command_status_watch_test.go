@@ -1657,3 +1657,65 @@ func TestWatchedTaskElapsedAtClamping(t *testing.T) {
 		})
 	}
 }
+
+func TestReadActivityStateRejectsFIFOAndSymlinks(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+
+	realDir := filepath.Join(root, "real")
+	if err := os.Mkdir(realDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeSafetyFile(t, filepath.Join(realDir, "claim-1.json"), `{}`)
+	writeSafetyFile(t, filepath.Join(realDir, "run-1.lock"), "")
+
+	activity, info := readActivityStateInfo(realDir)
+	if info == nil || !info.IsDir() {
+		t.Fatalf("readActivityStateInfo(realDir) info = %v, want dir", info)
+	}
+	if !activity.has("claim-1.json") || !activity.has("run-1.lock") || activity.has("merge.lock") {
+		t.Fatalf("readActivityStateInfo(realDir) present = %+v", activity.present)
+	}
+
+	missing, missingInfo := readActivityStateInfo(filepath.Join(root, "missing"))
+	if missingInfo != nil || missing.present == nil || missing.has("claim-1.json") {
+		t.Fatalf("readActivityStateInfo(missing) = (%+v, %v), want empty present set", missing, missingInfo)
+	}
+
+	fifo := filepath.Join(root, "tasks.fifo")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(root, "tasks-link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	dangling := filepath.Join(root, "tasks-dangling")
+	if err := os.Symlink(filepath.Join(root, "absent"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	regular := filepath.Join(root, "tasks.file")
+	writeSafetyFile(t, regular, "not a directory")
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"fifo", fifo},
+		{"symlink-dir", linkDir},
+		{"symlink-dir-slash", linkDir + string(filepath.Separator)},
+		{"dangling-symlink", dangling},
+		{"regular-file", regular},
+	} {
+		got, gotInfo := readActivityStateInfo(tc.path)
+		if gotInfo != nil {
+			t.Fatalf("readActivityStateInfo(%s) info = %v, want nil", tc.name, gotInfo)
+		}
+		if got.present != nil {
+			t.Fatalf("readActivityStateInfo(%s) present = %+v, want nil (fail-closed)", tc.name, got.present)
+		}
+		if !got.has("merge.lock") {
+			t.Fatalf("readActivityStateInfo(%s) fail-closed state must report has=true", tc.name)
+		}
+	}
+}

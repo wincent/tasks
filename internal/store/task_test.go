@@ -1,9 +1,11 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
@@ -720,6 +722,133 @@ func TestTitleHeaderAndStrictScan(t *testing.T) {
 						}
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestScanAndReadFilesystemEntriesRejectFIFOAndSymlinks(t *testing.T) {
+	t.Parallel()
+	external := t.TempDir()
+	mustWrite(t, filepath.Join(external, "EXAMPLE-99 External.md"), []byte("# EXAMPLE-99: External\n\nStatus: closed\n"))
+	externalBucket := filepath.Join(external, "0")
+	if err := os.Mkdir(externalBucket, 0700); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(externalBucket, "EXAMPLE-98 Archived external.md"), []byte("# EXAMPLE-98: Archived external\n\nStatus: closed\n"))
+
+	// Top-level store.Path (dir == "") rejects a FIFO without blocking while
+	// preserving a symlinked top-level store root.
+	fifoRoot := filepath.Join(t.TempDir(), "root.fifo")
+	if err := syscall.Mkfifo(fifoRoot, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := (&Store{Prefix: "EXAMPLE", Path: fifoRoot}).readFilesystemEntriesInfo(""); err == nil {
+		t.Fatal("readFilesystemEntriesInfo(\"\") on FIFO root succeeded, want error")
+	}
+
+	symlinkRoot := filepath.Join(t.TempDir(), "link-root")
+	if err := os.Symlink(external, symlinkRoot); err != nil {
+		t.Fatal(err)
+	}
+	entries, info, err := (&Store{Prefix: "EXAMPLE", Path: symlinkRoot}).readFilesystemEntriesInfo("")
+	if err != nil || info == nil || !info.IsDir() || len(entries) != 2 {
+		t.Fatalf("readFilesystemEntriesInfo(\"\") on symlink root = (%+v, %v, %v)", entries, info, err)
+	}
+
+	// Child archive and archive/<bucket> directories must reject FIFOs, symlinks
+	// to directories, and dangling symlinks without blocking or following.
+	cases := []struct {
+		name  string
+		dir   string
+		setup func(t *testing.T, root string)
+	}{
+		{
+			name: "archive-fifo",
+			dir:  archiveDirectory,
+			setup: func(t *testing.T, root string) {
+				if err := syscall.Mkfifo(filepath.Join(root, archiveDirectory), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "archive-symlink",
+			dir:  archiveDirectory,
+			setup: func(t *testing.T, root string) {
+				if err := os.Symlink(external, filepath.Join(root, archiveDirectory)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "archive-dangling-symlink",
+			dir:  archiveDirectory,
+			setup: func(t *testing.T, root string) {
+				if err := os.Symlink(filepath.Join(root, "absent"), filepath.Join(root, archiveDirectory)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "bucket-fifo",
+			dir:  filepath.Join(archiveDirectory, "0"),
+			setup: func(t *testing.T, root string) {
+				if err := os.Mkdir(filepath.Join(root, archiveDirectory), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := syscall.Mkfifo(filepath.Join(root, archiveDirectory, "0"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "bucket-symlink",
+			dir:  filepath.Join(archiveDirectory, "0"),
+			setup: func(t *testing.T, root string) {
+				if err := os.Mkdir(filepath.Join(root, archiveDirectory), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(externalBucket, filepath.Join(root, archiveDirectory, "0")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "bucket-dangling-symlink",
+			dir:  filepath.Join(archiveDirectory, "0"),
+			setup: func(t *testing.T, root string) {
+				if err := os.Mkdir(filepath.Join(root, archiveDirectory), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join(root, "absent"), filepath.Join(root, archiveDirectory, "0")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			mustWrite(t, filepath.Join(root, "EXAMPLE-1 Active.md"), []byte("# EXAMPLE-1: Active\n\nStatus: open\n"))
+			tc.setup(t, root)
+			s := &Store{Prefix: "EXAMPLE", Path: root}
+			if _, _, err := s.readFilesystemEntriesInfo(tc.dir); err == nil {
+				t.Fatalf("readFilesystemEntriesInfo(%q) succeeded, want error", tc.dir)
+			}
+			scanned, err := s.Scan(true)
+			if err == nil {
+				t.Fatalf("Scan(true) with %s succeeded (%+v), want error", tc.name, scanned)
+			}
+			for _, task := range scanned {
+				if task.Number == 98 || task.Number == 99 {
+					t.Fatalf("Scan(true) followed symlink into external task: %+v", task)
+				}
+			}
+			if errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("Scan(true) with %s returned os.ErrNotExist: %v", tc.name, err)
 			}
 		})
 	}

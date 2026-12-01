@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -2722,5 +2723,143 @@ func TestStatusPathsWideFallbackParityAndStorageExclusion(t *testing.T) {
 		if strings.HasPrefix(path, "storage/") {
 			t.Fatalf("storage/ path leaked into wide StatusPaths: %+v", gotWithArchive)
 		}
+	}
+}
+
+func TestReadableDirectoriesAndHelpersRejectFIFOAndSymlinks(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+
+	realDir := filepath.Join(tmp, "real")
+	if err := os.Mkdir(realDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(realDir, "item.txt"), []byte("ok\n"))
+	regular := filepath.Join(tmp, "regular.txt")
+	writeFile(t, regular, []byte("file\n"))
+	fifo := filepath.Join(tmp, "trap.fifo")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(tmp, "link-dir")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	linkFIFO := filepath.Join(tmp, "link-fifo")
+	if err := os.Symlink(fifo, linkFIFO); err != nil {
+		t.Fatal(err)
+	}
+	dangling := filepath.Join(tmp, "dangling")
+	if err := os.Symlink(filepath.Join(tmp, "absent"), dangling); err != nil {
+		t.Fatal(err)
+	}
+
+	// Child directory mode (noFollow=true) accepts real directories and rejects
+	// symlinks (even with a trailing slash), dangling links, FIFOs, and files
+	// without blocking.
+	if err := checkDirectoryReadable(realDir, true); err != nil {
+		t.Fatalf("checkDirectoryReadable(realDir, true) = %v", err)
+	}
+	if entries, err := readDirectoryChecked(realDir, true); err != nil || len(entries) != 1 {
+		t.Fatalf("readDirectoryChecked(realDir, true) = (%v, %v)", entries, err)
+	}
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"regular", regular},
+		{"fifo", fifo},
+		{"link-dir", linkDir},
+		{"link-dir-slash", linkDir + string(filepath.Separator)},
+		{"link-fifo", linkFIFO},
+		{"dangling", dangling},
+	} {
+		if err := checkDirectoryReadable(tc.path, true); err == nil {
+			t.Fatalf("checkDirectoryReadable(%s, true) succeeded, want error", tc.name)
+		}
+		if entries, err := readDirectoryChecked(tc.path, true); err == nil {
+			t.Fatalf("readDirectoryChecked(%s, true) = %v, want error", tc.name, entries)
+		}
+		if entries, err := readDirectoryEntries(tc.path, true); err == nil {
+			t.Fatalf("readDirectoryEntries(%s, true) = %v, want error", tc.name, entries)
+		}
+	}
+
+	// Top-level root mode (noFollow=false) preserves symlinked roots while still
+	// rejecting FIFOs, symlinked FIFOs, regular files, and dangling links without
+	// blocking.
+	if err := checkDirectoryReadable(linkDir, false); err != nil {
+		t.Fatalf("checkDirectoryReadable(linkDir, false) = %v", err)
+	}
+	if entries, err := readDirectoryChecked(linkDir, false); err != nil || len(entries) != 1 {
+		t.Fatalf("readDirectoryChecked(linkDir, false) = (%v, %v)", entries, err)
+	}
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"regular", regular},
+		{"fifo", fifo},
+		{"link-fifo", linkFIFO},
+		{"dangling", dangling},
+	} {
+		if err := checkDirectoryReadable(tc.path, false); err == nil {
+			t.Fatalf("checkDirectoryReadable(%s, false) succeeded, want error", tc.name)
+		}
+		if entries, err := readDirectoryChecked(tc.path, false); err == nil {
+			t.Fatalf("readDirectoryChecked(%s, false) = %v, want error", tc.name, entries)
+		}
+	}
+
+	// End-to-end worktree status must not block on FIFOs or traverse symlinks
+	// pointing outside the worktree (including unreadable external directories).
+	r, root := fixture(t, false)
+	first := commit(t, r, "first")
+	publish(t, r, "refs/heads/main", first, ID{})
+	checkoutInitial(t, r, first)
+
+	outside := filepath.Join(t.TempDir(), "outside-unreadable")
+	if err := os.Mkdir(outside, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(outside, "secret.txt"), []byte("secret\n"))
+	if err := os.Chmod(outside, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(outside, 0700) })
+
+	worktreeFIFO := filepath.Join(root, "worktree.fifo")
+	if err := syscall.Mkfifo(worktreeFIFO, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "outside-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(worktreeFIFO, filepath.Join(root, "fifo-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.Status(true); err != nil {
+		t.Fatalf("Status(true) with worktree FIFO and symlinked outside dir: %v", err)
+	}
+	if _, err := r.StatusPaths([]string{"worktree.fifo", "outside-link", "outside-link/secret.txt", "fifo-link"}, true); err != nil {
+		t.Fatalf("StatusPaths(true) with worktree FIFO and symlinked outside dir: %v", err)
+	}
+
+	// Opening the repository through a symlinked worktree root remains supported.
+	symlinkRoot := filepath.Join(t.TempDir(), "symlinked-repo")
+	if err := os.Symlink(root, symlinkRoot); err != nil {
+		t.Fatal(err)
+	}
+	linked, err := Open(symlinkRoot)
+	if err != nil {
+		t.Fatalf("Open(symlinkRoot): %v", err)
+	}
+	defer linked.Close()
+	if _, err := linked.Status(false); err != nil {
+		t.Fatalf("linked.Status(false): %v", err)
+	}
+	if _, err := linked.StatusPaths([]string{"content.txt"}, false); err != nil {
+		t.Fatalf("linked.StatusPaths(false): %v", err)
 	}
 }
