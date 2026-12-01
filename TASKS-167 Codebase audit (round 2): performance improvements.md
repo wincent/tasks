@@ -1,6 +1,6 @@
 # TASKS-167: Codebase audit (round 2): performance improvements
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -65,3 +65,20 @@ Read-only performance audit of `HEAD` `ad94c7d433afa3e094239c0e18ff7a99d674018d`
 - Locations: `internal/store/task.go:651-676` (`Store.Scan`), `internal/cli/command_listing.go:29` (`listTasks`), `internal/cli/status.go:107` (`statusTask`), `internal/cli/command_tail.go:27` (`inferActiveTask`), `internal/cli/command_check.go:18` (`check`), `internal/store/task.go:778` (`ScanCache.ScanSummaries`)
 - Rationale: `tasks list`, `tasks search`, `tasks recent`, `tasks status`, `tasks check`, and `tasks tail` (without `NUMBER`) all call `tasks.Scan(...)` and never read `Task.Content`, yet `Store.Scan` converts every ticket's raw `[]byte` into `string(data)` and retains the full Markdown body on every `Task` in the returned slice (including all archived tickets when `--include-archived` is passed). `ScanCache.ScanSummaries` in prospective mode (`task.go:778-781`) similarly calls `store.Scan(false)` and immediately clears `tasks[i].Content = ""`.
 - Recommended fix: Add a `Store.ScanSummaries(includeArchived bool)` method that performs the same strict record validation without retaining `Content` on returned `Task` values (keeping full `Content` retention only for `ScanArchiveCandidates`), and use it across `listTasks`, `statusTask`, `inferActiveTask`, `check`, and prospective `ScanCache.ScanSummaries`.
+
+## Closed (2026-12-01T15:16:34Z)
+
+Split approved findings from this audit into focused tasks:
+
+- TASKS-177: Validate preflightWorktree attributes and encodings in a single-crossing C helper (Finding 1)
+- TASKS-178: Reuse ticketSnapshot and batch cleanliness checks in tasks cleanup and optimize Store.read (Finding 2)
+- TASKS-179: Avoid redundant primary and linked worktree opens in PrimaryPaths, checkouts, and findCheckout (Finding 4)
+- TASKS-180: Hoist attribute flushes and config snapshots out of sparseCheckClean and remove duplicate validation (Finding 5)
+- TASKS-181: Preallocate readRegularFile and cache settled validateIndexFormat results (Finding 6)
+- TASKS-182: Pack Repository.IndexEntries in a single-crossing C helper (Finding 7)
+- TASKS-183: Batch clean-filter validation and blob writes in commitFiles via WriteWorktreeBlobs (Finding 8)
+- TASKS-184: Add Store.ScanSummaries to avoid retaining full Content strings on summary-only commands (Finding 9)
+
+Deferred findings:
+
+- Finding 3 (C-side ODB scan with C-side `Topic:` preamble and `<<<<<<<` conflict-marker parsing in `Store.CommittedTopics`): Deferred (same decision as TASKS-132 Finding 6). Duplicating ticket Markdown and conflict-marker parsing policy in C conflicts with ADR-0012's rule to keep policy code in Go unless profiling on real archives proves a clear bottleneck.
