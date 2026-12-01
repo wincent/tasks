@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -502,5 +503,96 @@ func TestListingScopesStatusAndSkipsStatusWhenEmpty(t *testing.T) {
 	out, diagnostic, err = invoke(root, "", "search", "no-such-task")
 	if err != nil || out != "" || !strings.Contains(diagnostic, "No tasks match") {
 		t.Fatalf("empty search invoked Status: out=%q diag=%q err=%v", out, diagnostic, err)
+	}
+}
+
+func TestListWideSelectionPreservesMarkersAndStorageExclusion(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	run(t, root, "create", "Seed", "--body", "seed")
+
+	tasks, err := store.Open(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tasks.Close()
+
+	// Seed > 64 root tasks and > 64 archived tasks so both root-only and
+	// archived listings exercise the wide StatusPaths fallback.
+	const wideCount = 70
+	files := make(map[string][]byte, wideCount*2)
+	archiveNumbers := make([]int, 0, wideCount)
+	for i := 2; i <= wideCount+1; i++ {
+		name := fmt.Sprintf("EXAMPLE-%d Open %d.md", i, i)
+		files[name] = []byte(fmt.Sprintf("# EXAMPLE-%d: Open %d\n\nStatus: open\n", i, i))
+	}
+	for i := 100; i < 100+wideCount; i++ {
+		name := fmt.Sprintf("EXAMPLE-%d Archived %d.md", i, i)
+		files[name] = []byte(fmt.Sprintf("# EXAMPLE-%d: Archived %d\n\nStatus: closed\n", i, i))
+		archiveNumbers = append(archiveNumbers, i)
+	}
+	session, err := store.Begin(context.Background(), repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.CommitFiles(files, store.CommitOptions{
+		Signature: git.Signature{Name: "Test User", Email: "test@example.com"},
+		Message:   "seed wide listing tasks",
+	}); err != nil {
+		session.Close()
+		t.Fatal(err)
+	}
+	if _, err := session.MoveTasks("EXAMPLE", archiveNumbers, true); err != nil {
+		session.Close()
+		t.Fatal(err)
+	}
+	session.Close()
+
+	storageSecret := filepath.Join(tasks.Path, "storage", "EXAMPLE-1", "secret")
+	archiveSecret := filepath.Join(tasks.Path, "archive", "1000")
+	for _, dir := range []string{storageSecret, archiveSecret} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		writeSafetyFile(t, filepath.Join(dir, "hidden.txt"), "hidden\n")
+		if err := os.Chmod(dir, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(dir, 0700) })
+	}
+	if _, err := os.ReadDir(storageSecret); err == nil {
+		t.Skip("host can read mode-000 directories; unreadable-directory scoping cannot be exercised")
+	}
+
+	dirtyRoot := filepath.Join(tasks.Path, "EXAMPLE-5 Open 5.md")
+	writeSafetyFile(t, dirtyRoot, string(uiBytes(t, dirtyRoot))+"\nlocal edit\n")
+	untrackedRoot := filepath.Join(tasks.Path, "EXAMPLE-500 Untracked.md")
+	writeSafetyFile(t, untrackedRoot, "# EXAMPLE-500: Untracked\n\nStatus: open\n")
+	dirtyArchived := filepath.Join(tasks.Path, "archive", "0", "EXAMPLE-105 Archived 105.md")
+	writeSafetyFile(t, dirtyArchived, string(uiBytes(t, dirtyArchived))+"\narchived edit\n")
+
+	// Wide root listing (> 64 root tasks) skips unreadable storage/ and archive/1000.
+	out := run(t, root, "list")
+	if !strings.Contains(out, "EXAMPLE-5\topen\tOpen 5 (M)") {
+		t.Fatalf("missing (M) marker in wide root listing: %q", out)
+	}
+	if !strings.Contains(out, "EXAMPLE-500\topen\tUntracked (?)") {
+		t.Fatalf("missing (?) marker in wide root listing: %q", out)
+	}
+	if strings.Contains(out, "EXAMPLE-6\topen\tOpen 6 (") {
+		t.Fatalf("unexpected marker on clean task in wide root listing: %q", out)
+	}
+
+	// Wide archived-only listing (> 64 tasks in archive/0) uses Level 1
+	// directory-scoped compaction, skipping storage/ and archive/1000.
+	out, diagnostic, err := invoke(root, "", "list", "closed", "--include-archived")
+	if err == nil || !strings.Contains(err.Error(), "incomplete task results") {
+		t.Fatalf("expected scan error from unreadable archive/1000, got out=%q diag=%q err=%v", out, diagnostic, err)
+	}
+	if !strings.Contains(out, "EXAMPLE-105\tclosed\tArchived 105 (archived) (M)") {
+		t.Fatalf("missing archived (M) marker in wide archived listing: %q", out)
+	}
+	if strings.Contains(out, "EXAMPLE-106\tclosed\tArchived 106 (archived) (") {
+		t.Fatalf("unexpected marker on clean archived task: %q", out)
 	}
 }

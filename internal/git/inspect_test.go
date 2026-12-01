@@ -2294,3 +2294,433 @@ func TestReadableDirectoriesTrackedSlabGrowthAndUnreadableNested(t *testing.T) {
 		t.Fatalf("StatusAndIndexAudit(false) missed unreadable tracked dir after slab growth: %v", err)
 	}
 }
+
+func TestCompactStatusScanPathsAndMatcher(t *testing.T) {
+	t.Parallel()
+	// At or below threshold: keep literal pathspecs unchanged without Go filter.
+	small := make([]string, statusPathsLiteralThreshold)
+	for i := range small {
+		small[i] = fmt.Sprintf("root-%03d.md", i)
+	}
+	scan, useGlob, filter := compactStatusScanPaths(small, nil)
+	if useGlob || filter || !reflect.DeepEqual(scan, small) {
+		t.Fatalf("below/at threshold: scan=%d useGlob=%v filter=%v", len(scan), useGlob, filter)
+	}
+
+	// Level 1: many subdirectory paths plus a few root paths collapse to parent
+	// directories with nested prefixes pruned.
+	level1 := []string{"root-a.md", "root-b.md", "archive"}
+	for i := range statusPathsLiteralThreshold + 10 {
+		level1 = append(level1, fmt.Sprintf("archive/0/TASK-%03d.md", i))
+		level1 = append(level1, fmt.Sprintf("other/sub/file-%03d.md", i))
+	}
+	scan, useGlob, filter = compactStatusScanPaths(level1, nil)
+	wantLevel1 := []string{"root-a.md", "root-b.md", "archive", "other/sub"}
+	if useGlob || !filter || !reflect.DeepEqual(scan, wantLevel1) {
+		t.Fatalf("Level 1 compaction: scan=%v useGlob=%v filter=%v, want %v", scan, useGlob, filter, wantLevel1)
+	}
+
+	// Level 2: > threshold distinct subdirectories under one top-level dir
+	// collapse to the top-level directory, still excluding sibling dirs like storage/.
+	level2 := []string{"root-a.md"}
+	for i := range statusPathsLiteralThreshold + 10 {
+		level2 = append(level2, fmt.Sprintf("archive/%d/TASK-%d.md", i*1000, i+1))
+	}
+	scan, useGlob, filter = compactStatusScanPaths(level2, nil)
+	wantLevel2 := []string{"root-a.md", "archive"}
+	if useGlob || !filter || !reflect.DeepEqual(scan, wantLevel2) {
+		t.Fatalf("Level 2 compaction: scan=%v useGlob=%v filter=%v, want %v", scan, useGlob, filter, wantLevel2)
+	}
+
+	// Level 3 without unrequested top-level directories falls back to unscoped scan.
+	level3 := make([]string, statusPathsLiteralThreshold+1)
+	for i := range level3 {
+		level3[i] = fmt.Sprintf("TASK-%03d.md", i+1)
+	}
+	scan, useGlob, filter = compactStatusScanPaths(level3, map[string]struct{}{".git": {}})
+	if useGlob || !filter || scan != nil {
+		t.Fatalf("Level 3 without excluded dirs: scan=%v useGlob=%v filter=%v, want nil, false, true", scan, useGlob, filter)
+	}
+
+	// Level 3 with unrequested top-level directories (storage/, archive/) groups
+	// root files into compact glob prefixes that exclude those directories.
+	rootDirs := map[string]struct{}{".git": {}, "storage": {}, "archive": {}}
+	scan, useGlob, filter = compactStatusScanPaths(level3, rootDirs)
+	wantLevel3 := []string{"T*"}
+	if !useGlob || !filter || !reflect.DeepEqual(scan, wantLevel3) {
+		t.Fatalf("Level 3 excluding storage/archive: scan=%v useGlob=%v filter=%v, want %v", scan, useGlob, filter, wantLevel3)
+	}
+
+	// Colliding prefix (STORE-* vs storage/) refines until collision clears,
+	// while exact prefixes ("s", "st") are emitted without wildcards.
+	colliding := make([]string, 0, statusPathsLiteralThreshold+5)
+	colliding = append(colliding, "s", "st", "storage-notes.md", "archive/0/TASK-1.md")
+	for i := range statusPathsLiteralThreshold + 1 {
+		colliding = append(colliding, fmt.Sprintf("STORE-%03d.md", i+1))
+	}
+	scan, useGlob, filter = compactStatusScanPaths(colliding, rootDirs)
+	wantColliding := []string{"archive/0", "s", "st", "storage-*", "STORE*"}
+	if !useGlob || !filter || !reflect.DeepEqual(scan, wantColliding) {
+		t.Fatalf("Level 3 colliding prefixes: scan=%v useGlob=%v filter=%v, want %v", scan, useGlob, filter, wantColliding)
+	}
+
+	// Exact and directory-prefix literal matching must not match sibling prefixes.
+	exact := map[string]struct{}{
+		"content.txt":           {},
+		"ignored-dir":           {},
+		"literal[abc]\nname.md": {},
+		"archive/0/TASK-1.md":   {},
+	}
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{"content.txt", true},
+		{"content.txt.bak", false},
+		{"ignored-dir", true},
+		{"ignored-dir/", true},
+		{"ignored-dir/sub/deep.txt", true},
+		{"ignored-dir2/file.txt", false},
+		{"literal[abc]\nname.md", true},
+		{"literala\nname.md", false},
+		{"archive/0/TASK-1.md", true},
+		{"archive/0/TASK-2.md", false},
+		{"storage/EXAMPLE-1/blob.txt", false},
+	} {
+		if got := matchesLiteralPaths(tc.path, exact); got != tc.want {
+			t.Fatalf("matchesLiteralPaths(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestStatusPathsAndFlaggedIndexSinglePassFreshAndReadOnly(t *testing.T) {
+	t.Parallel()
+	r, root := fixture(t, false)
+	blob, err := r.WriteBlob([]byte("fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherBlob, err := r.WriteBlob([]byte("staged"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := r.WriteTree([]TreeEntry{
+		{Name: "assumed.txt", ID: blob, Mode: 0100644},
+		{Name: "clean.txt", ID: blob, Mode: 0100644},
+		{Name: "dirty.txt", ID: blob, Mode: 0100644},
+		{Name: "skipped.txt", ID: blob, Mode: 0100644},
+		{Name: "unrelated-dirty.txt", ID: blob, Mode: 0100644},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tip, err := r.WriteCommit(tree, nil, testSignature, testSignature, "seed\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish(t, r, "refs/heads/main", tip, ID{})
+	checkoutInitial(t, r, tip)
+
+	indexPath := sparseIndexFixture(t, r, []IndexEntry{
+		{Path: "assumed.txt", ID: blob, Mode: 0100644, AssumeValid: true},
+		{Path: "clean.txt", ID: blob, Mode: 0100644},
+		{Path: "conflict.txt", ID: blob, Mode: 0100644, Stage: 2},
+		{Path: "dirty.txt", ID: blob, Mode: 0100644},
+		{Path: "intent.txt", ID: blob, Mode: 0100644, IntentToAdd: true},
+		{Path: "skipped.txt", ID: blob, Mode: 0100644, SkipWorktree: true},
+		{Path: "unrelated-dirty.txt", ID: blob, Mode: 0100644},
+	})
+	writeFile(t, filepath.Join(root, "dirty.txt"), []byte("modified"))
+	writeFile(t, filepath.Join(root, "unrelated-dirty.txt"), []byte("unrelated"))
+	if err := os.Remove(filepath.Join(root, "skipped.txt")); err != nil {
+		t.Fatal(err)
+	}
+	before := readFile(t, indexPath)
+
+	// Invalid paths are rejected before native calls.
+	for _, bad := range []string{"", "/abs", "../escape", ".git/config", "a//b", "nul\x00byte"} {
+		if _, _, err := r.StatusPathsAndFlaggedIndex([]string{bad}, true); err == nil {
+			t.Fatalf("StatusPathsAndFlaggedIndex accepted unsafe path %q", bad)
+		}
+	}
+
+	wantFlagged, err := r.FlaggedIndexEntries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wantFlagged) != 4 {
+		t.Fatalf("expected 4 flagged index entries, got %+v", wantFlagged)
+	}
+
+	// Empty path slice skips status/directory scanning while still returning
+	// all flagged index entries across the repository.
+	changes, flagged, err := r.StatusPathsAndFlaggedIndex(nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(changes) != 0 {
+		t.Fatalf("empty paths returned status changes: %+v", changes)
+	}
+	if !reflect.DeepEqual(flagged, wantFlagged) {
+		t.Fatalf("empty paths flagged = %+v, want %+v", flagged, wantFlagged)
+	}
+
+	// Scoped paths return only scoped status changes AND full-index flagged entries.
+	changes, flagged, err = r.StatusPathsAndFlaggedIndex([]string{"dirty.txt", "clean.txt"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(changes, []Change{{Path: "dirty.txt", Status: WorktreeModified}}) {
+		t.Fatalf("scoped changes = %+v", changes)
+	}
+	if !reflect.DeepEqual(flagged, wantFlagged) {
+		t.Fatalf("scoped flagged = %+v, want %+v", flagged, wantFlagged)
+	}
+	if !bytes.Equal(before, readFile(t, indexPath)) {
+		t.Fatal("read-only StatusPathsAndFlaggedIndex changed index bytes")
+	}
+
+	// Atomic replacement of .git/index is immediately visible.
+	replacement := filepath.Join(filepath.Dir(indexPath), "replacement-flagged")
+	if err := r.EditIndexFile(replacement, tip, []TreeEdit{{Path: "clean.txt", ID: otherBlob, Mode: 0100644}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, indexPath); err != nil {
+		t.Fatal(err)
+	}
+	changes, flagged, err = r.StatusPathsAndFlaggedIndex([]string{"clean.txt"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(flagged) != 0 || !reflect.DeepEqual(changes, []Change{{Path: "clean.txt", Status: IndexModified | WorktreeModified}}) {
+		t.Fatalf("stale StatusPathsAndFlaggedIndex after index replacement: changes=%+v flagged=%+v", changes, flagged)
+	}
+}
+
+func TestStatusPathsWideFallbackParityAndStorageExclusion(t *testing.T) {
+	t.Parallel()
+	r, root := fixture(t, false)
+	blob, err := r.WriteBlob([]byte("clean\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a repository with > statusPathsLiteralThreshold root files,
+	// > statusPathsLiteralThreshold files in archive/0, another archive bucket
+	// archive/1000, and tracked + untracked files under storage/.
+	const wideCount = statusPathsLiteralThreshold + 16
+	rootFiles := make([]string, 0, wideCount)
+	archive0Files := make([]string, 0, wideCount)
+	var rootEntries []TreeEntry
+	var archive0Entries []TreeEntry
+	for i := range wideCount {
+		rName := fmt.Sprintf("TASK-%03d.md", i+1)
+		rootFiles = append(rootFiles, rName)
+		rootEntries = append(rootEntries, TreeEntry{Name: rName, ID: blob, Mode: 0100644})
+
+		aName := fmt.Sprintf("TASK-%03d.md", i+1000)
+		archive0Files = append(archive0Files, "archive/0/"+aName)
+		archive0Entries = append(archive0Entries, TreeEntry{Name: aName, ID: blob, Mode: 0100644})
+	}
+	archive0Tree, err := r.WriteTree(archive0Entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive1000Tree, err := r.WriteTree([]TreeEntry{{Name: "TASK-2000.md", ID: blob, Mode: 0100644}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	archiveTree, err := r.WriteTree([]TreeEntry{
+		{Name: "0", ID: archive0Tree, Mode: 0040000},
+		{Name: "1000", ID: archive1000Tree, Mode: 0040000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	storageTrackedTree, err := r.WriteTree([]TreeEntry{{Name: "artifact.bin", ID: blob, Mode: 0100644}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	storageReadableTree, err := r.WriteTree([]TreeEntry{{Name: "secret.bin", ID: blob, Mode: 0100644}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	storageTree, err := r.WriteTree([]TreeEntry{
+		{Name: "readable", ID: storageReadableTree, Mode: 0040000},
+		{Name: "tracked", ID: storageTrackedTree, Mode: 0040000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootEntries = append(rootEntries,
+		TreeEntry{Name: "archive", ID: archiveTree, Mode: 0040000},
+		TreeEntry{Name: "storage", ID: storageTree, Mode: 0040000},
+	)
+	tree, err := r.WriteTree(rootEntries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tip, err := r.WriteCommit(tree, nil, testSignature, testSignature, "wide store\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish(t, r, "refs/heads/main", tip, ID{})
+	checkoutInitial(t, r, tip)
+
+	// Introduce dirty, untracked, ignored, and glob-metacharacter files, plus
+	// unrelated dirty files in storage/ and archive/1000/.
+	writeFile(t, filepath.Join(root, ".gitignore"), []byte("ignored-root.md\narchive/0/ignored-arch.md\n"))
+	writeFile(t, filepath.Join(root, "TASK-005.md"), []byte("modified root\n"))
+	writeFile(t, filepath.Join(root, "untracked-root.md"), []byte("new root\n"))
+	writeFile(t, filepath.Join(root, "ignored-root.md"), []byte("ignored root\n"))
+	writeFile(t, filepath.Join(root, "literal[abc]\nname.md"), []byte("glob literal\n"))
+	writeFile(t, filepath.Join(root, "literala\nname.md"), []byte("glob lookalike\n"))
+	writeFile(t, filepath.Join(root, "[lead].md"), []byte("leading bracket\n"))
+	writeFile(t, filepath.Join(root, "archive", "0", "TASK-1005.md"), []byte("modified arch\n"))
+	writeFile(t, filepath.Join(root, "archive", "0", "untracked-arch.md"), []byte("new arch\n"))
+	writeFile(t, filepath.Join(root, "archive", "0", "ignored-arch.md"), []byte("ignored arch\n"))
+	writeFile(t, filepath.Join(root, "archive", "1000", "TASK-2000.md"), []byte("unrelated arch\n"))
+	writeFile(t, filepath.Join(root, "storage", "tracked", "artifact.bin"), []byte("dirty storage\n"))
+	storageSecretFile := filepath.Join(root, "storage", "readable", "secret.bin")
+	writeFile(t, storageSecretFile, []byte("other\n"))
+	if err := os.Chmod(storageSecretFile, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(storageSecretFile, 0600) })
+
+	// Make both an untracked storage/ subdirectory AND a tracked storage/
+	// subdirectory unreadable, plus an unrelated archive/1000 bucket unreadable.
+	storageUntrackedHidden := filepath.Join(root, "storage", "untracked-hidden")
+	if err := os.MkdirAll(storageUntrackedHidden, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(storageUntrackedHidden, "secret.txt"), []byte("hidden\n"))
+	storageTrackedDir := filepath.Join(root, "storage", "tracked")
+	archive1000Dir := filepath.Join(root, "archive", "1000")
+	for _, dir := range []string{storageUntrackedHidden, storageTrackedDir, archive1000Dir} {
+		if err := os.Chmod(dir, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(dir, 0700) })
+	}
+	if _, err := os.ReadDir(storageUntrackedHidden); err == nil {
+		t.Skip("host can read mode-000 directories; unreadable-directory behavior cannot be exercised")
+	}
+
+	toMap := func(changes []Change) map[string]Status {
+		m := make(map[string]Status, len(changes))
+		for _, c := range changes {
+			m[c.Path] = c.Status
+		}
+		return m
+	}
+
+	// Level 1 wide fallback (many paths under archive/0 + a few root paths):
+	// skips unreadable storage/ and archive/1000/, matches exact paths only.
+	level1Paths := append([]string{"TASK-005.md", "literal[abc]\nname.md", "archive/0/untracked-arch.md", "archive/0/ignored-arch.md"}, archive0Files...)
+	changes, err := r.StatusPaths(level1Paths, true)
+	if err != nil {
+		t.Fatalf("Level 1 wide StatusPaths(true): %v", err)
+	}
+	wantLevel1True := map[string]Status{
+		"TASK-005.md":                 WorktreeModified,
+		"literal[abc]\nname.md":       WorktreeNew,
+		"archive/0/TASK-1005.md":      WorktreeModified,
+		"archive/0/untracked-arch.md": WorktreeNew,
+		"archive/0/ignored-arch.md":   Ignored,
+	}
+	if got := toMap(changes); !reflect.DeepEqual(got, wantLevel1True) {
+		t.Fatalf("Level 1 wide StatusPaths(true) = %+v, want %+v", got, wantLevel1True)
+	}
+	changes, err = r.StatusPaths(level1Paths, false)
+	if err != nil {
+		t.Fatalf("Level 1 wide StatusPaths(false): %v", err)
+	}
+	delete(wantLevel1True, "archive/0/ignored-arch.md")
+	if got := toMap(changes); !reflect.DeepEqual(got, wantLevel1True) {
+		t.Fatalf("Level 1 wide StatusPaths(false) = %+v, want %+v", got, wantLevel1True)
+	}
+
+	// Level 3 wide fallback (> threshold root files): skips unreadable storage/
+	// (tracked dir, untracked dir, and mode-000 tracked file) and unreadable
+	// archive/1000, matches only requested literal paths.
+	level3Paths := append([]string{"untracked-root.md", "ignored-root.md", "literal[abc]\nname.md", "[lead].md"}, rootFiles...)
+	changes, err = r.StatusPaths(level3Paths, true)
+	if err != nil {
+		t.Fatalf("Level 3 wide StatusPaths(true): %v", err)
+	}
+	wantLevel3True := map[string]Status{
+		"TASK-005.md":           WorktreeModified,
+		"untracked-root.md":     WorktreeNew,
+		"ignored-root.md":       Ignored,
+		"literal[abc]\nname.md": WorktreeNew,
+		"[lead].md":             WorktreeNew,
+	}
+	if got := toMap(changes); !reflect.DeepEqual(got, wantLevel3True) {
+		t.Fatalf("Level 3 wide StatusPaths(true) = %+v, want %+v", got, wantLevel3True)
+	}
+	changes, flagged, err := r.StatusPathsAndFlaggedIndex(level3Paths, true)
+	if err != nil {
+		t.Fatalf("Level 3 wide StatusPathsAndFlaggedIndex: %v", err)
+	}
+	if len(flagged) != 0 {
+		t.Fatalf("expected no flagged entries, got %+v", flagged)
+	}
+	if got := toMap(changes); !reflect.DeepEqual(got, wantLevel3True) {
+		t.Fatalf("Level 3 wide StatusPathsAndFlaggedIndex = %+v, want %+v", got, wantLevel3True)
+	}
+	changes, flagged, err = r.StatusAndIndexFlags(level3Paths, false)
+	if err != nil {
+		t.Fatalf("Level 3 wide StatusAndIndexFlags(false): %v", err)
+	}
+	delete(wantLevel3True, "ignored-root.md")
+	if len(flagged) != 0 || !reflect.DeepEqual(toMap(changes), wantLevel3True) {
+		t.Fatalf("Level 3 wide StatusAndIndexFlags(false) = %+v, flagged=%+v, want %+v", changes, flagged, wantLevel3True)
+	}
+
+	// Requesting "archive" alongside > threshold root files MUST still fail
+	// because archive/1000 is unreadable.
+	withArchive := append(append([]string(nil), level3Paths...), "archive")
+	if _, err := r.StatusPaths(withArchive, true); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("Level 3 wide StatusPaths with unreadable archive/1000: got %v, want permission error", err)
+	}
+
+	// Restore archive/1000 and verify empty + non-empty mode-0444 directories
+	// inside visitSubtree (merged readDirectoryChecked) still fail with permission error.
+	if err := os.Chmod(archive1000Dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	emptyNoExec := filepath.Join(root, "archive", "empty-noexec")
+	if err := os.Mkdir(emptyNoExec, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(emptyNoExec, 0444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(emptyNoExec, 0700) })
+	if _, err := r.StatusPaths([]string{"archive"}, true); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("visitSubtree missed empty mode-0444 directory: %v", err)
+	}
+	if err := os.Chmod(emptyNoExec, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(emptyNoExec); err != nil {
+		t.Fatal(err)
+	}
+
+	// With archive/1000 readable, requesting root files + "archive" succeeds
+	// even while storage/ (both tracked and untracked) remains unreadable.
+	changes, err = r.StatusPaths(withArchive, true)
+	if err != nil {
+		t.Fatalf("Level 3 wide StatusPaths with readable archive and unreadable storage: %v", err)
+	}
+	gotWithArchive := toMap(changes)
+	if gotWithArchive["archive/1000/TASK-2000.md"] != WorktreeModified || gotWithArchive["TASK-005.md"] != WorktreeModified {
+		t.Fatalf("missing expected changes in wide root+archive scan: %+v", gotWithArchive)
+	}
+	for path := range gotWithArchive {
+		if strings.HasPrefix(path, "storage/") {
+			t.Fatalf("storage/ path leaked into wide StatusPaths: %+v", gotWithArchive)
+		}
+	}
+}

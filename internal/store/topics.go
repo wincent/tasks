@@ -94,11 +94,7 @@ func (store *Store) workingTopics() (map[string]string, int, error) {
 			scopePaths = append(scopePaths, name)
 		}
 	}
-	changes, err := store.Repository.StatusPaths(scopePaths, true)
-	if err != nil {
-		return nil, 0, err
-	}
-	indexEntries, err := store.Repository.FlaggedIndexEntries()
+	changes, indexEntries, err := store.Repository.StatusPathsAndFlaggedIndex(scopePaths, true)
 	if err != nil {
 		return nil, 0, err
 	}

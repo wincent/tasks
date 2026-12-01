@@ -583,6 +583,23 @@ func TestValidateIndexSingleApply(t *testing.T) {
 		_, err := repo.StatusPaths([]string{"content.txt"}, true)
 		return err
 	})
+	widePaths := make([]string, statusPathsLiteralThreshold+10)
+	for i := range widePaths {
+		widePaths[i] = fmt.Sprintf("missing-%03d.txt", i)
+	}
+	widePaths[0] = "content.txt"
+	checkSingle("StatusPathsWide", func() error {
+		_, err := repo.StatusPaths(widePaths, true)
+		return err
+	})
+	checkSingle("StatusPathsAndFlaggedIndex", func() error {
+		_, _, err := repo.StatusPathsAndFlaggedIndex([]string{"content.txt"}, true)
+		return err
+	})
+	checkSingle("StatusPathsAndFlaggedIndexEmpty", func() error {
+		_, _, err := repo.StatusPathsAndFlaggedIndex(nil, true)
+		return err
+	})
 	checkSingle("StatusAndIndexFlags", func() error {
 		_, _, err := repo.StatusAndIndexFlags([]string{"content.txt"}, true)
 		return err
