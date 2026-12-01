@@ -1,0 +1,3 @@
+#!/bin/sh
+
+cloc --fullpath --not-match-d='(^|/)\.[^/]+(/|$)' --exclude-dir=tasks .
