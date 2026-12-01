@@ -1,6 +1,6 @@
 # TASKS-137: Enforce O_NONBLOCK, regular-file, and size bounds on Git config includes and config.worktree
 
-Status: open
+Status: active
 
 ## Description
 
