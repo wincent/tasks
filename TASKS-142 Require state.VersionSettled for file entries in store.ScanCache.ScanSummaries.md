@@ -1,6 +1,6 @@
 # TASKS-142: Require state.VersionSettled for file entries in store.ScanCache.ScanSummaries
 
-Status: open
+Status: active
 
 ## Description
 
