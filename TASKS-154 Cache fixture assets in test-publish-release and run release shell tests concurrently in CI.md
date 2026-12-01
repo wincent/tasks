@@ -1,6 +1,6 @@
 # TASKS-154: Cache fixture assets in test-publish-release and run release shell tests concurrently in CI
 
-Status: active
+Status: merged
 
 ## Description
 
