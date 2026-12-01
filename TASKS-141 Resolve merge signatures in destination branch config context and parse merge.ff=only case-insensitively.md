@@ -1,6 +1,6 @@
 # TASKS-141: Resolve merge signatures in destination branch config context and parse merge.ff=only case-insensitively
 
-Status: active
+Status: merged
 
 ## Description
 
