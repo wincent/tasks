@@ -51,7 +51,35 @@ func runEditor(ctx context.Context, cwd string, command []string, draft string, 
 	return nil
 }
 
+type editorDraft struct {
+	directory string
+	path      string
+	label     string
+}
+
+func (d *editorDraft) finish(saved bool, streams IO) {
+	if d == nil {
+		return
+	}
+	if saved {
+		os.RemoveAll(d.directory)
+		return
+	}
+	errP := streams.presentation(streams.Err)
+	fmt.Fprintf(streams.Err, "%s was not completed; draft retained at %s\n", d.label, errP.inline(d.path))
+}
+
 func openForEditor(ctx context.Context, repo *git.Repository, prefix store.Prefix) (*store.Session, *store.Store, error) {
+	paths, err := repo.Paths()
+	if err != nil {
+		return nil, nil, err
+	}
+	if paths.WorkDir == "" {
+		return nil, nil, errors.New("run task commands from an implementation worktree")
+	}
+	if err := store.RequireLocalHistory(repo); err != nil {
+		return nil, nil, err
+	}
 	if _, err := store.MetadataSignatures(repo); err != nil {
 		return nil, nil, err
 	}
@@ -67,64 +95,75 @@ func openForEditor(ctx context.Context, repo *git.Repository, prefix store.Prefi
 	return session, tasks, nil
 }
 
-func editorBody(ctx context.Context, cwd string, repo *git.Repository, a arguments, streams IO) (string, error) {
+func editorBody(ctx context.Context, cwd string, repo *git.Repository, a arguments, streams IO) (string, *editorDraft, error) {
 	if !terminal.IsTerminal(streams.In) || !terminal.IsTerminal(streams.Err) {
-		return "", errors.New("--body or --body-file is required outside an interactive terminal (use `--body-file -` for stdin)")
+		return "", nil, errors.New("--body or --body-file is required outside an interactive terminal (use `--body-file -` for stdin)")
 	}
 	session, tasks, err := openForEditor(ctx, repo, a.prefix)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
+	stateDir := session.Directory
 	p := streams.presentation(streams.Err)
 	label := p.paint("Creating task:", "1") + " " + p.paint(strings.TrimSpace(a.positional[0]), "3")
 	kind := "description"
 	operation := "task creation"
+	draftLabel := "Task creation"
 	if a.action != "create" {
 		task, err := tasks.ReadWorking(a.number())
 		if err != nil {
 			tasks.Close()
 			session.Close()
-			return "", err
+			return "", nil, err
 		}
 		label = p.task(task.ID(), task.Title, ": ")
 		kind = "comment"
 		operation = "task " + a.action
+		draftLabel = "Task " + a.action
 	}
 	tasks.Close()
 	session.Close()
 	command, err := editorCommand(streams)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	directory, err := os.MkdirTemp("", "task-")
+	directory, err := os.MkdirTemp(stateDir, "task-")
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	defer os.RemoveAll(directory)
-	draft := filepath.Join(directory, "body.md")
-	if err := os.WriteFile(draft, nil, 0600); err != nil {
-		return "", err
+	keepDraft := false
+	defer func() {
+		if !keepDraft {
+			os.RemoveAll(directory)
+		}
+	}()
+	draftPath := filepath.Join(directory, "body.md")
+	if err := os.WriteFile(draftPath, nil, 0600); err != nil {
+		return "", nil, err
 	}
 	// An interactive create already gets a one-line confirmation on stdout.
 	// Keep guidance if that stream is redirected or if adding a note.
 	if a.action != "create" || !terminal.IsTerminal(streams.Out) {
 		fmt.Fprintf(streams.Err, "%s\nWrite the %s, then save and quit. Leave it empty to cancel.\n", label, kind)
 	}
-	if err := runEditor(ctx, cwd, command, draft, streams); err != nil {
-		return "", fmt.Errorf("%s cancelled: %w", operation, err)
+	if err := runEditor(ctx, cwd, command, draftPath, streams); err != nil {
+		return "", nil, fmt.Errorf("%s cancelled: %w", operation, err)
 	}
-	data, err := os.ReadFile(draft)
+	data, err := os.ReadFile(draftPath)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
+	draft := &editorDraft{directory: directory, path: draftPath, label: draftLabel}
 	if !utf8.Valid(data) {
-		return "", errors.New("editor body must be UTF-8")
+		keepDraft = true
+		return "", draft, errors.New("editor body must be UTF-8")
 	}
 	body := strings.TrimSpace(string(data))
 	if body == "" {
-		return "", fmt.Errorf("empty %s; %s cancelled", kind, operation)
+		return "", nil, fmt.Errorf("empty %s; %s cancelled", kind, operation)
 	}
-	return body, nil
+	keepDraft = true
+	return body, draft, nil
 }
 
 func editTask(ctx context.Context, cwd string, repo *git.Repository, prefix store.Prefix, defaultTarget destination, n int, streams IO) (err error) {
@@ -156,26 +195,25 @@ func editTask(ctx context.Context, cwd string, repo *git.Repository, prefix stor
 	if err != nil {
 		return err
 	}
-	draft := filepath.Join(directory, filepath.Base(task.Path))
+	draft := &editorDraft{
+		directory: directory,
+		path:      filepath.Join(directory, filepath.Base(task.Path)),
+		label:     "Task edit",
+	}
 	saved := false
 	defer func() {
-		if saved {
-			os.RemoveAll(directory)
-		} else {
-			errP := streams.presentation(streams.Err)
-			fmt.Fprintf(streams.Err, "Task edit was not completed; draft retained at %s\n", errP.inline(draft))
-		}
+		draft.finish(saved, streams)
 	}()
-	if err := os.WriteFile(draft, []byte(task.Content), 0600); err != nil {
+	if err := os.WriteFile(draft.path, []byte(task.Content), 0600); err != nil {
 		return err
 	}
 	p := streams.presentation(streams.Err)
 	fmt.Fprintf(streams.Err, "%s %s. Save and quit to commit; leave unchanged to cancel.\n",
 		p.paint("Editing", "1"), p.task(task.ID(), task.Title, " "))
-	if err := runEditor(ctx, cwd, command, draft, streams); err != nil {
+	if err := runEditor(ctx, cwd, command, draft.path, streams); err != nil {
 		return err
 	}
-	data, err := os.ReadFile(draft)
+	data, err := os.ReadFile(draft.path)
 	if err != nil {
 		return err
 	}

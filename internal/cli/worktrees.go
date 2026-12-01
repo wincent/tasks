@@ -269,14 +269,18 @@ func checkoutUseLockPath(directory string, prefix store.Prefix, n int) string {
 	return filepath.Join(directory, "checkout-use-"+branchStem(prefix, n)+".lock")
 }
 
+func taskLockBusyError(directory string, prefix store.Prefix, n int) error {
+	detail := ""
+	if saved, _ := readTaskSession(directory, n); saved != nil {
+		detail = ": " + saved.Worktree
+	}
+	return fmt.Errorf("%s already has a running agent or task operation%s", prefix.ID(n), detail)
+}
+
 func taskLock(directory string, prefix store.Prefix, n int) (*state.Lock, error) {
 	lock, err := state.TryLock(taskLockPath(directory, prefix, n))
 	if errors.Is(err, state.ErrBusy) {
-		detail := ""
-		if saved, _ := readTaskSession(directory, n); saved != nil {
-			detail = ": " + saved.Worktree
-		}
-		return nil, fmt.Errorf("%s already has a running agent or task operation%s", prefix.ID(n), detail)
+		return nil, taskLockBusyError(directory, prefix, n)
 	}
 	return lock, err
 }

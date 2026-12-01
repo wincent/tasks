@@ -80,24 +80,10 @@ func withTaskStore(require storeRequirements, run func(context.Context, string, 
 		}
 		var body string
 		var err error
-		if require.body {
-			if usesBodyEditor(a) {
-				body, err = editorBody(ctx, cwd, repository, a, streams)
-				if err != nil {
-					return err
-				}
-				if !utf8.ValidString(body) {
-					return errors.New("task text must be UTF-8")
-				}
-				body = strings.TrimSpace(body)
-				if body == "" {
-					return errors.New("task text must not be empty")
-				}
-			} else {
-				body, err = readBodyOption(cwd, a, streams)
-				if err != nil {
-					return err
-				}
+		if require.body && !usesBodyEditor(a) {
+			body, err = readBodyOption(cwd, a, streams)
+			if err != nil {
+				return err
 			}
 		}
 		paths, err := repository.Paths()
@@ -121,6 +107,25 @@ func withTaskStore(require storeRequirements, run func(context.Context, string, 
 				return err
 			}
 		}
+		saved := false
+		if require.body && usesBodyEditor(a) {
+			if require.taskLock {
+				// Probe without holding the lock across the editor session.
+				if err := checkTasksUnlocked(stateDirectory(paths), a.prefix, a.numbers()); err != nil {
+					return err
+				}
+			}
+			var draft *editorDraft
+			body, draft, err = editorBody(ctx, cwd, repository, a, streams)
+			if draft != nil {
+				defer func() {
+					draft.finish(saved, streams)
+				}()
+			}
+			if err != nil {
+				return err
+			}
+		}
 		if require.taskLock {
 			directory, err := operationState(repository)
 			if err != nil {
@@ -137,8 +142,37 @@ func withTaskStore(require storeRequirements, run func(context.Context, string, 
 			return err
 		}
 		defer session.Close()
-		return run(ctx, cwd, a, streams, storeInvocation{repository: repository, session: session, root: root, directory: session.Directory, body: body})
+		if err := run(ctx, cwd, a, streams, storeInvocation{repository: repository, session: session, root: root, directory: session.Directory, body: body}); err != nil {
+			return err
+		}
+		saved = true
+		return nil
 	}
+}
+
+func checkTasksUnlocked(directory string, prefix store.Prefix, numbers []int) error {
+	info, err := os.Lstat(directory)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("task state must be a real directory")
+	}
+	ordered := slices.Clone(numbers)
+	slices.Sort(ordered)
+	for _, number := range ordered {
+		held, err := lockHeld(taskLockPath(directory, prefix, number))
+		if err != nil {
+			return err
+		}
+		if held {
+			return taskLockBusyError(directory, prefix, number)
+		}
+	}
+	return nil
 }
 
 // lockTasks takes lifetime locks in ticket order before the metadata session.

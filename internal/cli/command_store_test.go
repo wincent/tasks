@@ -300,3 +300,113 @@ func TestCloseAcquiresTaskLockBeforeMetadataSession(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestInteractiveCloseRejectsHeldTaskLockBeforeOpeningEditor(t *testing.T) {
+	t.Parallel()
+	ef := editorFixture(t)
+	run(t, ef.root, "create", "Locked close task", "--body", "Initial description.")
+	before := fixtureRevision(t, ef.repo, store.Branch)
+
+	directory, err := operationState(ef.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worktree := filepath.Join(filepath.Dir(ef.root), ".agent-worktrees", "example-1-active")
+	if err := writeTaskSession(directory, 1, taskSession{
+		Worktree: worktree,
+		Branch:   "refs/heads/task/example-1-active",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := taskLock(directory, "EXAMPLE", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if lock != nil {
+			lock.Close()
+		}
+	}()
+
+	// Hold both the task lock and metadata session lock in documented order:
+	// interactive close must fail immediately on the busy task lock without
+	// blocking on store.Begin or opening the editor.
+	session, err := store.Begin(context.Background(), ef.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if session != nil {
+			session.Close()
+		}
+	}()
+
+	wantErr := "EXAMPLE-1 already has a running agent or task operation: " + worktree
+	out, _, err := uiTerminalEnv(t, ef.root, ef.env, "close", "1")
+	if out != "" || err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Fatalf("locked close with active session: out=%q err=%v; want %q", out, err, wantErr)
+	}
+	uiAbsent(t, ef.capture)
+
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	session = nil
+
+	// Even with the metadata session unlocked, a held task lock must still
+	// reject interactive close before opening the editor.
+	out, _, err = uiTerminalEnv(t, ef.root, ef.env, "close", "1")
+	if out != "" || err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Fatalf("locked close without session: out=%q err=%v; want %q", out, err, wantErr)
+	}
+	uiAbsent(t, ef.capture)
+	if after := fixtureRevision(t, ef.repo, store.Branch); after != before {
+		t.Fatalf("rejected interactive close changed tasks ref: %s, want %s", after, before)
+	}
+
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	lock = nil
+
+	ef.setEnv("TASK_TEST_CONTENT=Closed interactively after lock release.\n")
+	out, _, err = uiTerminalEnv(t, ef.root, ef.env, "close", "1")
+	if err != nil || !strings.HasSuffix(strings.TrimSpace(out), "EXAMPLE-1 Locked close task.md") {
+		t.Fatalf("interactive close after unlock: out=%q err=%v", out, err)
+	}
+	uiAbsent(t, captured(t, ef.capture)["draft"].(string))
+	if shown := run(t, ef.root, "show", "1"); !strings.Contains(shown, "Status: closed") || !strings.Contains(shown, "Closed interactively after lock release.") {
+		t.Fatalf("unexpected closed task: %s", shown)
+	}
+}
+
+func TestWithTaskStoreChecksHistoryBeforeEditor(t *testing.T) {
+	t.Parallel()
+	ef := editorFixture(t)
+	ref, err := ef.repo.Reference(store.Branch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setRef(t, ef.repo, store.Branch, git.ID{}, ref.ID)
+	paths, err := ef.repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	handler := withTaskStore(storeRequirements{mutation: true, body: true}, func(_ context.Context, _ string, _ arguments, _ IO, _ storeInvocation) error {
+		t.Fatal("handler should not run when local history is missing")
+		return nil
+	})
+	err = handler(context.Background(), ef.root, ef.repo, arguments{
+		action:     "create",
+		positional: []string{"Missing history"},
+		values:     map[string][]string{},
+		flags:      map[string]bool{},
+		prefix:     "EXAMPLE",
+	}, IO{In: strings.NewReader(""), Out: &bytes.Buffer{}, Err: &bytes.Buffer{}, Env: ef.env})
+	if err == nil || !strings.Contains(err.Error(), "local refs/heads/tasks is missing") {
+		t.Fatalf("withTaskStore without local history: err=%v; want missing local history error", err)
+	}
+	uiAbsent(t, ef.capture)
+	uiAbsent(t, filepath.Join(paths.CommonDir, "tasks"))
+}

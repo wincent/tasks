@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/store"
@@ -76,6 +77,25 @@ func runEditorHelper() {
 		if err := os.Rename(temp, filepath.Join(tasks.Paths.GitDir, "index")); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(14)
+		}
+	case "wait-proceed":
+		if ready := os.Getenv("TASK_TEST_READY_FILE"); ready != "" {
+			if err := os.WriteFile(ready, []byte("ready\n"), 0600); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(15)
+			}
+		}
+		proceed := os.Getenv("TASK_TEST_PROCEED_FILE")
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(proceed); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				fmt.Fprintln(os.Stderr, "timed out waiting for proceed file")
+				os.Exit(16)
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 	}
 	if err := os.WriteFile(draft, []byte(os.Getenv("TASK_TEST_CONTENT")), 0600); err != nil {
@@ -686,4 +706,315 @@ func TestEditPTYHeadingRenameLockAndValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func bareEditorRepo(t *testing.T) (*git.Repository, string, string) {
+	t.Helper()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	container := filepath.Join(base, "bare-container")
+	gitDir := filepath.Join(container, ".git")
+	repo, err := git.Init(gitDir, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(repo.Close)
+	for key, value := range map[string]string{"user.name": "Task Test", "user.email": "task@example.invalid", "commit.gpgsign": "false"} {
+		if err := repo.SetLocalConfig(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedLocalTasks(t, repo)
+	baseCommit, err := repo.ResolveCommit(store.Branch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskBlob, err := repo.WriteBlob([]byte("# EXAMPLE-1: Bare task\n\nStatus: open\n\n## Description\n\nBody.\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := repo.EditTree(baseCommit, []git.TreeEdit{
+		{Path: "EXAMPLE-1 Bare task.md", ID: taskBlob, Mode: 0100644},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	who := git.Signature{Name: "Task Test", Email: "task@example.invalid", When: time.Unix(1700000100, 0)}
+	tip, err := repo.WriteCommit(tree, []git.ID{baseCommit}, who, who, "seed bare task\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	setRef(t, repo, store.Branch, tip, baseCommit)
+	return repo, container, gitDir
+}
+
+func TestBareRepoRejectsInteractiveEditors(t *testing.T) {
+	t.Parallel()
+	for _, location := range []string{"container-root", "bare-git-dir"} {
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{"create", []string{"create", "Bare interactive"}},
+			{"comment", []string{"comment", "1"}},
+			{"close", []string{"close", "1"}},
+			{"edit", []string{"edit", "1"}},
+		} {
+			t.Run(location+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				repo, container, gitDir := bareEditorRepo(t)
+				dir := container
+				if location == "bare-git-dir" {
+					dir = gitDir
+				}
+				before := fixtureRevision(t, repo, store.Branch)
+				capture, _, env := editorEnv(t)
+
+				out, _, err := uiTerminalEnv(t, dir, env, tc.args...)
+				if out != "" || err == nil || !strings.Contains(err.Error(), "run task commands from an implementation worktree") {
+					t.Fatalf("%v: out=%q err=%v; want worktree error", tc.args, out, err)
+				}
+				uiAbsent(t, capture)
+				uiAbsent(t, filepath.Join(gitDir, "tasks"))
+				if got := fixtureRevision(t, repo, store.Branch); got != before {
+					t.Fatalf("%v mutated tasks ref in bare repo: %s (was %s)", tc.args, got, before)
+				}
+			})
+		}
+	}
+}
+
+func TestInteractiveEditorPreconditionsBeforeOpeningEditor(t *testing.T) {
+	t.Parallel()
+
+	t.Run("missing-actor-before-editor", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name  string
+			seed  bool
+			args  []string
+			noDir bool
+		}{
+			{"create", false, []string{"create", "No actor"}, true},
+			{"comment", true, []string{"comment", "1"}, false},
+			{"close", true, []string{"close", "1"}, false},
+			{"edit", true, []string{"edit", "1"}, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				ef := editorFixture(t)
+				if tc.seed {
+					run(t, ef.root, "create", "Seeded", "--body", "Original body.")
+				}
+				for _, key := range []string{"user.name", "user.email"} {
+					if err := ef.repo.SetLocalConfig(key, ""); err != nil {
+						t.Fatal(err)
+					}
+				}
+				paths, err := ef.repo.Paths()
+				if err != nil {
+					t.Fatal(err)
+				}
+				before := fixtureRevision(t, ef.repo, store.Branch)
+
+				out, _, err := uiTerminalEnv(t, ef.root, ef.env, tc.args...)
+				if out != "" || err == nil {
+					t.Fatalf("%v: out=%q err=%v; want missing identity error", tc.args, out, err)
+				}
+				uiAbsent(t, ef.capture)
+				if tc.noDir {
+					uiAbsent(t, filepath.Join(paths.CommonDir, "tasks"))
+				}
+				if got := fixtureRevision(t, ef.repo, store.Branch); got != before {
+					t.Fatalf("%v changed tasks ref: %s (was %s)", tc.args, got, before)
+				}
+			})
+		}
+	})
+
+	t.Run("openForEditor-requires-local-history", func(t *testing.T) {
+		t.Parallel()
+		repo, _ := fixture(t)
+		ref, err := repo.Reference(store.Branch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		setRef(t, repo, store.Branch, git.ID{}, ref.ID)
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		session, tasks, err := openForEditor(context.Background(), repo, "EXAMPLE")
+		if tasks != nil {
+			tasks.Close()
+		}
+		if session != nil {
+			session.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "local refs/heads/tasks is missing") {
+			t.Fatalf("openForEditor without tasks branch: err=%v; want missing local history error", err)
+		}
+		uiAbsent(t, filepath.Join(paths.CommonDir, "tasks"))
+	})
+}
+
+func TestInteractiveBodyDraftRetentionOnPostEditorFailure(t *testing.T) {
+	t.Parallel()
+
+	t.Run("close-post-editor-lock-failure-retains-draft", func(t *testing.T) {
+		t.Parallel()
+		ef := editorFixture(t)
+		run(t, ef.root, "create", "Close race", "--body", "Initial description.")
+		before := fixtureRevision(t, ef.repo, store.Branch)
+		directory, err := operationState(ef.repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		syncDir := t.TempDir()
+		ready := filepath.Join(syncDir, "ready")
+		proceed := filepath.Join(syncDir, "proceed")
+		note := "Closing note written before concurrent lock.\n"
+		ef.setEnv(
+			"TASK_TEST_EDITOR_MODE=wait-proceed",
+			"TASK_TEST_READY_FILE="+ready,
+			"TASK_TEST_PROCEED_FILE="+proceed,
+			"TASK_TEST_CONTENT="+note,
+		)
+
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		var heldLock interface{ Close() error }
+		var lockErr error
+		go func() {
+			defer close(done)
+			for {
+				if _, err := os.Stat(ready); err == nil {
+					heldLock, lockErr = taskLock(directory, "EXAMPLE", 1)
+					_ = os.WriteFile(proceed, []byte("go\n"), 0600)
+					return
+				}
+				select {
+				case <-stop:
+					return
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+		}()
+
+		out, diagnostic, err := uiTerminalEnv(t, ef.root, ef.env, "close", "1")
+		close(stop)
+		<-done
+		defer func() {
+			if heldLock != nil {
+				heldLock.Close()
+			}
+		}()
+		if lockErr != nil {
+			t.Fatalf("concurrent taskLock while editor was open failed: %v", lockErr)
+		}
+		if out != "" || err == nil || !strings.Contains(err.Error(), "EXAMPLE-1 already has a running agent or task operation") {
+			t.Fatalf("out=%q err=%v diagnostic=%q; want post-editor task lock error", out, err, diagnostic)
+		}
+		draft := captured(t, ef.capture)["draft"].(string)
+		t.Cleanup(func() { os.RemoveAll(filepath.Dir(draft)) })
+		if got := string(uiBytes(t, draft)); got != note {
+			t.Fatalf("retained draft = %q, want %q", got, note)
+		}
+		wantNotice := "Task close was not completed; draft retained at " + draft
+		if !strings.Contains(diagnostic, wantNotice) {
+			t.Fatalf("diagnostic %q missing %q", diagnostic, wantNotice)
+		}
+		if got := fixtureRevision(t, ef.repo, store.Branch); got != before {
+			t.Fatalf("failed close committed %s (was %s)", got, before)
+		}
+
+		if err := heldLock.Close(); err != nil {
+			t.Fatal(err)
+		}
+		heldLock = nil
+
+		ef.setEnv("TASK_TEST_EDITOR_MODE=", "TASK_TEST_CONTENT=Closed after unlock.\n")
+		out, _, err = uiTerminalEnv(t, ef.root, ef.env, "close", "1")
+		if err != nil || !strings.HasSuffix(strings.TrimSpace(out), "EXAMPLE-1 Close race.md") {
+			t.Fatalf("interactive close after unlock: out=%q err=%v", out, err)
+		}
+		uiAbsent(t, captured(t, ef.capture)["draft"].(string))
+		if shown := run(t, ef.root, "show", "1"); !strings.Contains(shown, "Status: closed") || !strings.Contains(shown, "Closed after unlock.") {
+			t.Fatalf("unexpected closed task: %s", shown)
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		wantLabel string
+	}{
+		{"create", []string{"create", "CRLF create"}, "Task creation"},
+		{"comment", []string{"comment", "1"}, "Task comment"},
+		{"close", []string{"close", "1"}, "Task close"},
+	} {
+		t.Run("commit-failure/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			ef := editorFixture(t)
+			metadata := filepath.Join(ef.root, "tasks")
+			run(t, ef.root, "create", "Existing LF task", "--body", "Initial body.")
+			writeSafetyFile(t, filepath.Join(metadata, ".gitattributes"), "*.md text eol=lf\n")
+			commitFixtureFiles(t, metadata, "enforce lf line endings", ".gitattributes")
+			for key, value := range map[string]string{"core.autocrlf": "false", "core.safecrlf": "true"} {
+				if err := ef.repo.SetLocalConfig(key, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := fixtureRevision(t, ef.repo, store.Branch)
+
+			body := "first\r\nsecond\n"
+			ef.setEnv("TASK_TEST_CONTENT=" + body)
+			out, diagnostic, err := uiTerminalEnv(t, ef.root, ef.env, tc.args...)
+			if out != "" || err == nil || !strings.Contains(err.Error(), "LF") {
+				t.Fatalf("%v: out=%q err=%v; want safecrlf LF rejection", tc.args, out, err)
+			}
+			draft := captured(t, ef.capture)["draft"].(string)
+			t.Cleanup(func() { os.RemoveAll(filepath.Dir(draft)) })
+			if got := string(uiBytes(t, draft)); got != body {
+				t.Fatalf("retained draft = %q, want %q", got, body)
+			}
+			wantNotice := tc.wantLabel + " was not completed; draft retained at " + draft
+			if !strings.Contains(diagnostic, wantNotice) {
+				t.Fatalf("diagnostic %q missing %q", diagnostic, wantNotice)
+			}
+			if got := fixtureRevision(t, ef.repo, store.Branch); got != before {
+				t.Fatalf("rejected %s committed %s (was %s)", tc.name, got, before)
+			}
+		})
+	}
+
+	t.Run("invalid-utf8-retains-draft", func(t *testing.T) {
+		t.Parallel()
+		ef := editorFixture(t)
+		run(t, ef.root, "create", "UTF8 task", "--body", "Initial body.")
+		before := fixtureRevision(t, ef.repo, store.Branch)
+
+		invalid := string([]byte{'b', 'a', 'd', ' ', 0xff, 0xfe, '\n'})
+		ef.setEnv("TASK_TEST_CONTENT=" + invalid)
+		out, diagnostic, err := uiTerminalEnv(t, ef.root, ef.env, "comment", "1")
+		if out != "" || err == nil || !strings.Contains(err.Error(), "editor body must be UTF-8") {
+			t.Fatalf("out=%q err=%v; want UTF-8 error", out, err)
+		}
+		draft := captured(t, ef.capture)["draft"].(string)
+		t.Cleanup(func() { os.RemoveAll(filepath.Dir(draft)) })
+		if got := string(uiBytes(t, draft)); got != invalid {
+			t.Fatalf("retained draft bytes mismatch: %x, want %x", got, invalid)
+		}
+		wantNotice := "Task comment was not completed; draft retained at " + draft
+		if !strings.Contains(diagnostic, wantNotice) {
+			t.Fatalf("diagnostic %q missing %q", diagnostic, wantNotice)
+		}
+		if got := fixtureRevision(t, ef.repo, store.Branch); got != before {
+			t.Fatalf("rejected invalid UTF-8 committed %s (was %s)", got, before)
+		}
+	})
 }
