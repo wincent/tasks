@@ -1,6 +1,6 @@
 # TASKS-132: Codebase audit: performance improvements
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -65,3 +65,21 @@ Read-only performance audit of `HEAD` `2925cfa835571b4741d7cb5b27fad62e631cbbe5`
 - Locations: `internal/cli/destination.go:58-79` (`destination.tip`), `internal/git/inspect.go:130-201` (`referenceGlob`, `Repository.References`)
 - Rationale: To detect case-insensitive filesystem mismatches on loose refs, `destination.tip` follows `repo.Reference(d.ref())` with `repo.References(d.ref())`. Whenever a topic branch name contains a slash (for example `feature/auth`), `referenceGlob` (`internal/git/inspect.go:147-156`) escapes the first character after `refs/heads/` (`refs/heads/\feature/auth*`), disabling libgit2's loose-ref subdirectory shortcut and forcing a recursive walk of the entire `refs/heads/` tree and a scan of `packed-refs` on every `destination.tip` call (which is uncached per item in `tasks cleanup --apply` via `cleanupPass.tip` at `internal/cli/command_cleanup.go:381-384`).
 - Recommended fix: Add a focused exact-name ref-verification helper (checking literal directory entry names component-by-component along `refs/heads/...` when a loose ref exists, or exact match in `packed-refs` otherwise) so `destination.tip` verifies exact casing in O(path depth) rather than enumerating all local branches.
+
+## Closed (2026-12-01T09:01:19Z)
+
+Split approved findings from this audit into focused tasks:
+
+- TASKS-145: Skip redundant pre-commit RequireClean and ValidateContents on non-prospective task writes (Finding 1)
+- TASKS-146: Scope Status and index flag checks to requested paths in store validation, listings, and WorkingTopics (Finding 2)
+- TASKS-147: Eliminate per-entry cgo loops and double index parsing in Status, readableDirectories, and index flag audits (Finding 3)
+- TASKS-148: Use a minimal typed JSON struct in tail.ActivityTracker.Poll instead of generic map decoding (Finding 4)
+- TASKS-149: Avoid redundant ResolveCommit and sorting during tasks create ticket numbering (Finding 5, scoped to direct-ref ODB peeling and unsorted numbering)
+- TASKS-150: Pack Repository.Tree and Repository.TreeAt entries in a single-crossing C helper (Finding 7)
+- TASKS-151: Load sparsePolicy and refresh the index once per Repository.Checkout (Finding 8)
+- TASKS-152: Verify exact branch ref casing in destination.tip without walking all local branch refs (Finding 9)
+
+Deferred findings:
+
+- Finding 5 (persistent on-disk tip-OID cache under `.git/tasks/` for `observedNumbers`): Deferred. `task_history_paths` is already a raw-ODB C helper (ADR-0012), and adding a persistent on-disk cache introduces crash-safety, corruption, and invalidation complexity not justified without profiling evidence on large task histories.
+- Finding 6 (batched C ODB scan with C-side `Topic:` and conflict-marker parsing in `Store.CommittedTopics`): Deferred. Duplicating ticket Markdown and conflict-marker parsing in C conflicts with ADR-0012's rule to keep policy logic in Go unless profiling proves a clear bottleneck on real archives.
