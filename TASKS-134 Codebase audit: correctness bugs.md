@@ -1,6 +1,6 @@
 # TASKS-134: Codebase audit: correctness bugs
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -53,3 +53,16 @@ Read-only correctness audit (non-performance, non-security bugs) of `HEAD` `2925
 - Locations: `internal/store/prefix.go:38-53` (`parseConfig`).
 - Rationale: ADR-0007 specifies that both `.tasks.yml` and user `config.yml` reject raw C0/C1 control characters. `internal/config/config.go:203-210` enforces `r != '\t' && unicode.IsControl(r)` on every line before skipping blank/comment lines, whereas `store.parseConfig` checks only `utf8.Valid(data)` and skips blank/comment lines and inline comment tails without checking for raw control characters (such as NUL, ESC, or C1 controls).
 - Recommended fix: Strip at most one trailing `'\r'` per line and reject any rune satisfying `r != '\t' && unicode.IsControl(r)` in `store.parseConfig` before blank/comment skipping, matching `internal/config/config.go:203-210`.
+
+## Closed (2026-12-01T09:01:19Z)
+
+Split all approved findings from this audit into focused tasks:
+
+- TASKS-139: Allow nested paths in preflightWorktree so tasks store works on prospective checkouts (Finding 1)
+- TASKS-140: Isolate unchecked-out destination config and .gitattributes in MergeWouldKeepTree for tasks cleanup (Finding 2)
+- TASKS-141: Resolve merge signatures in destination branch config context and parse merge.ff=only case-insensitively (Findings 3 and 5)
+- TASKS-142: Require state.VersionSettled for file entries in store.ScanCache.ScanSummaries (Finding 4)
+- TASKS-143: Fix sparseBracket case-folded character ranges to match Git WM_CASEFOLD (Finding 6)
+- TASKS-144: Reject raw C0 and C1 control characters in blank lines and comments of .tasks.yml (Finding 7)
+
+Deferred or rejected findings: none.
