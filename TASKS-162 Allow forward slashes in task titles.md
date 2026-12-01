@@ -1,6 +1,6 @@
 # TASKS-162: Allow forward slashes in task titles
 
-Status: active
+Status: merged
 
 ## Description
 
