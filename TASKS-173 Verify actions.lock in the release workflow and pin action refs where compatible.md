@@ -1,6 +1,6 @@
 # TASKS-173: Verify actions.lock in the release workflow and pin action refs where compatible
 
-Status: open
+Status: active
 
 ## Description
 
