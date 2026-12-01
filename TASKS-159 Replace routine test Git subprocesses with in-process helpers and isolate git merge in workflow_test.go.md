@@ -1,6 +1,6 @@
 # TASKS-159: Replace routine test Git subprocesses with in-process helpers and isolate git merge in workflow_test.go
 
-Status: active
+Status: merged
 
 ## Description
 
