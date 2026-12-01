@@ -1,6 +1,6 @@
 # TASKS-155: Remove unnecessary t.Setenv and shared HOME mutations to parallelize five sequential CLI tests
 
-Status: open
+Status: active
 
 ## Description
 
