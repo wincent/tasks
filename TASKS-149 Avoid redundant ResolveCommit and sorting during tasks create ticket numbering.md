@@ -1,6 +1,6 @@
 # TASKS-149: Avoid redundant ResolveCommit and sorting during tasks create ticket numbering
 
-Status: open
+Status: active
 
 ## Description
 
