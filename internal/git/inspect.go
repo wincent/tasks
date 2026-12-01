@@ -184,6 +184,93 @@ static int task_collect_tracked_dirs(git_index *index, task_tracked_dirs *out) {
     }
     return 0;
 }
+
+typedef struct {
+    size_t name_offset;
+    size_t name_len;
+    git_oid id;
+    uint32_t mode;
+} task_packed_tree_entry;
+
+typedef struct {
+    task_packed_tree_entry *entries;
+    size_t count;
+    char *names;
+    size_t names_len;
+} task_packed_tree;
+
+static void task_packed_tree_free(task_packed_tree *t) {
+    free(t->entries);
+    free(t->names);
+    t->entries = NULL;
+    t->count = 0;
+    t->names = NULL;
+    t->names_len = 0;
+}
+
+static int task_collect_tree_entries(git_tree *tree, task_packed_tree *out) {
+    memset(out, 0, sizeof(*out));
+    size_t count = git_tree_entrycount(tree);
+    if (count == 0) {
+        return 0;
+    }
+    if (count > SIZE_MAX / sizeof(task_packed_tree_entry)) {
+        git_error_set_oom();
+        return GIT_ERROR;
+    }
+    task_packed_tree_entry *entries = (task_packed_tree_entry *)malloc(count * sizeof(task_packed_tree_entry));
+    if (!entries) {
+        git_error_set_oom();
+        return GIT_ERROR;
+    }
+    size_t names_len = 0;
+    for (size_t i = 0; i < count; i++) {
+        const git_tree_entry *entry = git_tree_entry_byindex(tree, i);
+        if (!entry) {
+            free(entries);
+            git_error_set_str(GIT_ERROR_TREE, "tree entry missing at index");
+            return GIT_ERROR;
+        }
+        const char *name = git_tree_entry_name(entry);
+        size_t len = name ? strlen(name) : 0;
+        if (len > SIZE_MAX - 1 || names_len > SIZE_MAX - len - 1) {
+            free(entries);
+            git_error_set_oom();
+            return GIT_ERROR;
+        }
+        entries[i].name_offset = names_len;
+        entries[i].name_len = len;
+        const git_oid *oid = git_tree_entry_id(entry);
+        if (oid) {
+            entries[i].id = *oid;
+        } else {
+            memset(&entries[i].id, 0, sizeof(entries[i].id));
+        }
+        entries[i].mode = (uint32_t)git_tree_entry_filemode_raw(entry);
+        names_len += len + 1;
+    }
+    char *names = (char *)malloc(names_len);
+    if (!names) {
+        free(entries);
+        git_error_set_oom();
+        return GIT_ERROR;
+    }
+    for (size_t i = 0; i < count; i++) {
+        const git_tree_entry *entry = git_tree_entry_byindex(tree, i);
+        const char *name = git_tree_entry_name(entry);
+        size_t offset = entries[i].name_offset;
+        size_t len = entries[i].name_len;
+        if (len > 0) {
+            memcpy(names + offset, name, len);
+        }
+        names[offset + len] = '\0';
+    }
+    out->entries = entries;
+    out->count = count;
+    out->names = names;
+    out->names_len = names_len;
+    return 0;
+}
 */
 import "C"
 
@@ -427,18 +514,42 @@ func commitTree(repo *C.git_repository, revision ID) (*C.git_tree, error) {
 	return tree, nil
 }
 
-func treeEntries(tree *C.git_tree) []TreeEntry {
-	count := C.git_tree_entrycount(tree)
-	result := make([]TreeEntry, 0, int(count))
-	for i := C.size_t(0); i < count; i++ {
-		entry := C.git_tree_entry_byindex(tree, i)
-		result = append(result, TreeEntry{
-			Name: C.GoString(C.git_tree_entry_name(entry)),
-			ID:   objectID(C.git_tree_entry_id(entry)),
-			Mode: uint32(C.git_tree_entry_filemode_raw(entry)),
-		})
+func treeEntries(tree *C.git_tree) ([]TreeEntry, error) {
+	var packed C.task_packed_tree
+	if err := nativeError("collect tree entries", C.task_collect_tree_entries(tree, &packed)); err != nil {
+		return nil, err
 	}
-	return result
+	if packed.count == 0 {
+		return make([]TreeEntry, 0), nil
+	}
+	defer C.task_packed_tree_free(&packed)
+	if packed.count > C.size_t(math.MaxInt) {
+		return nil, errors.New("tree entry count does not fit in memory")
+	}
+	if packed.entries == nil {
+		return nil, errors.New("tree entries have null buffer with non-zero count")
+	}
+	rawNames, err := copyNativeBytes(unsafe.Pointer(packed.names), uint64(packed.names_len), "tree entry names")
+	if err != nil {
+		return nil, err
+	}
+	names := unsafe.String(unsafe.SliceData(rawNames), len(rawNames))
+	nativeEntries := unsafe.Slice(packed.entries, int(packed.count))
+	result := make([]TreeEntry, len(nativeEntries))
+	for i := range nativeEntries {
+		entry := &nativeEntries[i]
+		if entry.name_offset > packed.names_len || entry.name_len > packed.names_len-entry.name_offset {
+			return nil, errors.New("tree entry name out of bounds")
+		}
+		start := int(entry.name_offset)
+		end := start + int(entry.name_len)
+		result[i] = TreeEntry{
+			Name: names[start:end],
+			ID:   objectID(&entry.id),
+			Mode: uint32(entry.mode),
+		}
+	}
+	return result, nil
 }
 
 // Tree returns root entries of a commit, without touching its checkout/index.
@@ -450,8 +561,8 @@ func (r *Repository) Tree(revision ID) ([]TreeEntry, error) {
 			return err
 		}
 		defer C.git_tree_free(tree)
-		result = treeEntries(tree)
-		return nil
+		result, err = treeEntries(tree)
+		return err
 	})
 	return result, err
 }
@@ -492,8 +603,8 @@ func (r *Repository) TreeAt(revision ID, path string) ([]TreeEntry, error) {
 			return err
 		}
 		defer C.git_tree_free(tree)
-		result = treeEntries(tree)
-		return nil
+		result, err = treeEntries(tree)
+		return err
 	})
 	return result, err
 }

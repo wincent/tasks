@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -1029,6 +1030,227 @@ func TestLiteralTreeAndBlobReading(t *testing.T) {
 	if _, err := r.Blob(tree); err == nil {
 		t.Fatal("read tree as blob")
 	}
+}
+
+func TestTreeAndTreeAtPackedEntries(t *testing.T) {
+	t.Parallel()
+	r, _ := fixture(t, false)
+	b1, err := r.WriteBlob([]byte("blob-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := r.WriteBlob([]byte("blob-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b3, err := r.WriteBlob([]byte("target"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyTree, err := r.WriteTree(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyCommit, err := r.WriteCommit(emptyTree, nil, testSignature, testSignature, "empty\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyEntries, err := r.Tree(emptyCommit)
+	if err != nil || emptyEntries == nil || len(emptyEntries) != 0 {
+		t.Fatalf("empty root Tree: got %#v err=%v, want non-nil empty slice", emptyEntries, err)
+	}
+
+	// Build a wide subtree with 300 entries to exercise slab packing and ordering.
+	const wideCount = 300
+	wideInput := make([]TreeEntry, 0, wideCount)
+	for i := wideCount - 1; i >= 0; i-- {
+		blob := b1
+		mode := uint32(0100644)
+		if i%2 == 1 {
+			blob = b2
+			mode = 0100755
+		}
+		wideInput = append(wideInput, TreeEntry{
+			Name: fmt.Sprintf("TASKS-%04d Task title %d.md", i, i),
+			ID:   blob,
+			Mode: mode,
+		})
+	}
+	wideSubtree, err := r.WriteTree(wideInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nestedDir, err := r.WriteTree([]TreeEntry{{Name: "inner.txt", ID: b1, Mode: 0100644}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Include every Git file mode plus special characters and Git sort neighbors.
+	rootEntries := []TreeEntry{
+		{Name: "café.md", ID: b1, Mode: 0100644},
+		{Name: "empty-dir", ID: emptyTree, Mode: 0040000},
+		{Name: "exec.sh", ID: b2, Mode: 0100755},
+		{Name: "foo", ID: nestedDir, Mode: 0040000},
+		{Name: "foo-bar", ID: b1, Mode: 0100644},
+		{Name: "foo0", ID: b2, Mode: 0100644},
+		{Name: "gitlink", ID: emptyCommit, Mode: 0160000},
+		{Name: "line\nbreak", ID: b1, Mode: 0100644},
+		{Name: "link", ID: b3, Mode: 0120000},
+		{Name: "literal[abc]\tname", ID: b2, Mode: 0100644},
+		{Name: "wide", ID: wideSubtree, Mode: 0040000},
+	}
+	rootTree, err := r.WriteTree(rootEntries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev, err := r.WriteCommit(rootTree, nil, testSignature, testSignature, "packed tree test\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gotRoot, err := r.Tree(rev)
+	if err != nil {
+		t.Fatalf("Tree: %v", err)
+	}
+	gotWide, err := r.TreeAt(rev, "wide")
+	if err != nil {
+		t.Fatalf("TreeAt(wide): %v", err)
+	}
+	gotEmptyDir, err := r.TreeAt(rev, "empty-dir")
+	if err != nil || gotEmptyDir == nil || len(gotEmptyDir) != 0 {
+		t.Fatalf("TreeAt(empty-dir): got %#v err=%v, want non-nil empty slice", gotEmptyDir, err)
+	}
+
+	// Force GC to ensure packed name slabs are owned by Go memory and remain
+	// valid after C buffers are freed.
+	runtime.GC()
+
+	// Git tree ordering sorts directories as if suffixed with '/':
+	// "foo-bar" ('-'=45) < "foo/" ('/'=47) < "foo0" ('0'=48).
+	wantRoot := []TreeEntry{
+		{Name: "café.md", ID: b1, Mode: 0100644},
+		{Name: "empty-dir", ID: emptyTree, Mode: 0040000},
+		{Name: "exec.sh", ID: b2, Mode: 0100755},
+		{Name: "foo-bar", ID: b1, Mode: 0100644},
+		{Name: "foo", ID: nestedDir, Mode: 0040000},
+		{Name: "foo0", ID: b2, Mode: 0100644},
+		{Name: "gitlink", ID: emptyCommit, Mode: 0160000},
+		{Name: "line\nbreak", ID: b1, Mode: 0100644},
+		{Name: "link", ID: b3, Mode: 0120000},
+		{Name: "literal[abc]\tname", ID: b2, Mode: 0100644},
+		{Name: "wide", ID: wideSubtree, Mode: 0040000},
+	}
+	if !reflect.DeepEqual(gotRoot, wantRoot) {
+		t.Fatalf("Tree mismatch:\ngot:  %+v\nwant: %+v", gotRoot, wantRoot)
+	}
+
+	if len(gotWide) != wideCount {
+		t.Fatalf("TreeAt(wide) len = %d, want %d", len(gotWide), wideCount)
+	}
+	for i := range wideCount {
+		wantBlob := b1
+		wantMode := uint32(0100644)
+		if i%2 == 1 {
+			wantBlob = b2
+			wantMode = 0100755
+		}
+		want := TreeEntry{
+			Name: fmt.Sprintf("TASKS-%04d Task title %d.md", i, i),
+			ID:   wantBlob,
+			Mode: wantMode,
+		}
+		if gotWide[i] != want {
+			t.Fatalf("TreeAt(wide)[%d] = %+v, want %+v", i, gotWide[i], want)
+		}
+	}
+
+	// Preserve exact error semantics for invalid revisions, paths, non-dirs, and closed handles.
+	if _, err := r.Tree(ID{1}); !HasCode(err, NotFound) {
+		t.Fatalf("Tree(missing): got %v, want NotFound", err)
+	}
+	if _, err := r.Tree(b1); err == nil {
+		t.Fatal("Tree(blob): expected error")
+	}
+	if _, err := r.TreeAt(rev, "missing"); !HasCode(err, NotFound) {
+		t.Fatalf("TreeAt(missing): got %v, want NotFound", err)
+	}
+	for _, nonDir := range []string{"exec.sh", "link", "gitlink"} {
+		if _, err := r.TreeAt(rev, nonDir); err == nil || !strings.Contains(err.Error(), "expected a directory") {
+			t.Fatalf("TreeAt(%q): got %v, want directory error", nonDir, err)
+		}
+	}
+	for _, bad := range []string{"", "/wide", "wide//x", "../wide", ".git/hooks", "wide\x00"} {
+		if _, err := r.TreeAt(rev, bad); err == nil {
+			t.Fatalf("TreeAt(%q): accepted unsafe path", bad)
+		}
+	}
+	paths, err := r.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed, err := Open(paths.GitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed.Close()
+	if _, err := closed.Tree(rev); !errors.Is(err, ErrClosed) {
+		t.Fatalf("closed Tree: got %v, want ErrClosed", err)
+	}
+	if _, err := closed.TreeAt(rev, "wide"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("closed TreeAt: got %v, want ErrClosed", err)
+	}
+}
+
+func BenchmarkTree(b *testing.B) {
+	root := filepath.Join(b.TempDir(), "repository")
+	r, err := Init(root, "", true)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer r.Close()
+	blob, err := r.WriteBlob([]byte("task content\n"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	const width = 500
+	entries := make([]TreeEntry, 0, width)
+	for i := range width {
+		entries = append(entries, TreeEntry{
+			Name: fmt.Sprintf("TASKS-%04d Benchmark task entry title %d.md", i+1, i+1),
+			ID:   blob,
+			Mode: 0100644,
+		})
+	}
+	subtree, err := r.WriteTree(entries)
+	if err != nil {
+		b.Fatal(err)
+	}
+	rootTree, err := r.WriteTree(append(entries, TreeEntry{Name: "archive", ID: subtree, Mode: 0040000}))
+	if err != nil {
+		b.Fatal(err)
+	}
+	rev, err := r.WriteCommit(rootTree, nil, testSignature, testSignature, "bench\n")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("Tree", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			got, err := r.Tree(rev)
+			if err != nil || len(got) != width+1 {
+				b.Fatalf("Tree: %d %v", len(got), err)
+			}
+		}
+	})
+	b.Run("TreeAt", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			got, err := r.TreeAt(rev, "archive")
+			if err != nil || len(got) != width {
+				b.Fatalf("TreeAt: %d %v", len(got), err)
+			}
+		}
+	})
 }
 
 func TestStatusIncludesUnreadableTrackedContent(t *testing.T) {
