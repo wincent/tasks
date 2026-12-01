@@ -1,6 +1,6 @@
 # TASKS-136: Validate workdir and gitdir ownership independently for .git gitfiles
 
-Status: active
+Status: merged
 
 ## Description
 
