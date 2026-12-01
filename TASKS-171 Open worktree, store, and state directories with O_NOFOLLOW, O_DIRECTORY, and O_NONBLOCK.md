@@ -1,6 +1,6 @@
 # TASKS-171: Open worktree, store, and state directories with O_NOFOLLOW, O_DIRECTORY, and O_NONBLOCK
 
-Status: open
+Status: active
 
 ## Description
 
