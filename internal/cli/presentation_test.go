@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/process"
 	"github.com/wincent/tasks/internal/testutil"
 )
@@ -365,4 +366,106 @@ func TestTerminalSanitizationAcrossStatusListingCleanupAndLaunch(t *testing.T) {
 			t.Fatalf("launch stdout missing sanitized checkout: %q", gotOut)
 		}
 	})
+}
+
+func TestMergeSSHRevocationDiagnosticSanitizesTTY(t *testing.T) {
+	t.Parallel()
+	const sshArmor = "-----BEGIN SSH SIGNATURE-----\nc2ln\n-----END SSH SIGNATURE-----\n"
+	dirtyRevocation := "missing-\x1b[31mred\x1b[0m-\x1b]52;c;ZGF0YQ==\x07\x1bPtmux;\x1b\x1b]0;t\x07\x1b\\\u009b32mgreen\u009b0m\u009d0;evil\u009c\rfile"
+	cleanRevocation := "missing-red-greenfile"
+
+	for _, interactive := range []bool{true, false} {
+		name := "piped"
+		if interactive {
+			name = "tty"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			wf := taskWorkflowFixture(t)
+			run(t, wf.root, "create", "Signed merge", "--body", "requirements")
+			if out, err := wf.invokePi(context.Background(), wf.root, func(_ context.Context, child process.Command) process.Result {
+				dir := piWorktree(t, child)
+				writeSafetyFile(t, filepath.Join(dir, "signed.txt"), "signed\n")
+				wtRepo := openFixtureRepo(t, dir)
+				head := fixtureHead(t, wtRepo)
+				stageFixtureFiles(t, wtRepo, "signed.txt")
+				tree, err := wtRepo.IndexTree()
+				if err != nil {
+					t.Fatal(err)
+				}
+				actors, err := wtRepo.Signatures()
+				if err != nil {
+					t.Fatal(err)
+				}
+				payload, err := wtRepo.CommitBuffer(tree, []git.ID{head.ID}, actors.Author, actors.Committer, "signed commit\n")
+				if err != nil {
+					t.Fatal(err)
+				}
+				id, err := wtRepo.WriteSignedCommit(payload, []byte(sshArmor))
+				if err != nil {
+					t.Fatal(err)
+				}
+				setRef(t, wtRepo, head.Branch, id, head.ID)
+				return process.Result{}
+			}, "run", "1", "--no-merge"); err != nil {
+				t.Fatalf("prepare signed commit: %v\n%s", err, out)
+			}
+
+			for key, value := range map[string]string{
+				"merge.verifySignatures":     "true",
+				"gpg.format":                 "ssh",
+				"gpg.ssh.allowedSignersFile": "allowed",
+				"gpg.ssh.revocationFile":     dirtyRevocation,
+			} {
+				setFixtureConfig(t, wf.repo, key, value)
+			}
+
+			sshRunner := piFixture(func(_ context.Context, c process.Command) process.Result {
+				if len(c.Args) >= 3 && c.Args[1] == "-Y" {
+					switch c.Args[2] {
+					case "find-principals":
+						fmt.Fprintln(c.Out, "signer@example.invalid")
+						return process.Result{}
+					case "verify":
+						fmt.Fprintln(c.Out, "Good \"git\" signature for signer@example.invalid with ED25519 key SHA256:fixture")
+						return process.Result{}
+					}
+				}
+				t.Fatalf("unexpected process command: %q", c.Args)
+				return process.Result{Code: 1}
+			})
+
+			env := withEnv(wf.env, "TERM=dumb")
+			var gotErr string
+			var err error
+			if interactive {
+				out, readOut := testutil.CapturePTY(t, 120)
+				diag, readDiag := testutil.CapturePTY(t, 120)
+				err = Run(context.Background(), wf.root, []string{"merge", "1"}, IO{Out: out, Err: diag, Runner: sshRunner, Env: env})
+				_ = readOut()
+				gotErr = readDiag()
+			} else {
+				var out, diag bytes.Buffer
+				err = Run(context.Background(), wf.root, []string{"merge", "1"}, IO{Out: &out, Err: &diag, Runner: sshRunner, Env: env})
+				gotErr = diag.String()
+			}
+			if err != nil {
+				t.Fatalf("merge failed: %v\nstderr=%q", err, gotErr)
+			}
+			if interactive {
+				if strings.ContainsAny(gotErr, "\x1b\x07\u009b\u009d\u009c") {
+					t.Fatalf("merge tty stderr leaked escape/control bytes: %q", gotErr)
+				}
+				want := "warning: ssh signing revocation file configured but not found: " + cleanRevocation + "\n"
+				if !strings.Contains(gotErr, want) {
+					t.Fatalf("merge tty stderr = %q; want substring %q", gotErr, want)
+				}
+			} else {
+				want := "warning: ssh signing revocation file configured but not found: " + dirtyRevocation + "\n"
+				if !strings.Contains(gotErr, want) {
+					t.Fatalf("merge piped stderr = %q; want substring %q", gotErr, want)
+				}
+			}
+		})
+	}
 }

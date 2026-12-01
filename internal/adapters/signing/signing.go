@@ -17,6 +17,7 @@ import (
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/process"
+	"github.com/wincent/tasks/internal/terminal"
 )
 
 type Policy struct {
@@ -421,7 +422,11 @@ func (a Adapter) verifySSH(ctx context.Context, p Policy, payload []byte, path s
 				return err
 			}
 			if a.Diagnostic != nil {
-				fmt.Fprintf(a.Diagnostic, "warning: ssh signing revocation file configured but not found: %s\n", revocation)
+				display := revocation
+				if terminal.IsTerminal(a.Diagnostic) {
+					display = terminal.Plain(display)
+				}
+				fmt.Fprintf(a.Diagnostic, "warning: ssh signing revocation file configured but not found: %s\n", display)
 			}
 			revocation = ""
 		}

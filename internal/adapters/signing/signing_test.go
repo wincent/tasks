@@ -1,6 +1,7 @@
 package signing
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/process"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 type runnerFunc func(context.Context, process.Command) process.Result
@@ -273,6 +275,65 @@ func TestSSHVerificationPrincipalsTimeRevocationAndTrust(t *testing.T) {
 			}
 			if mode == "missing-revocation" && !strings.Contains(diagnostic.String(), "not found") {
 				t.Fatal("missing warning")
+			}
+		})
+	}
+}
+
+func TestSSHVerificationMissingRevocationSanitizesTTYDiagnostic(t *testing.T) {
+	t.Parallel()
+	runner := runnerFunc(func(_ context.Context, c process.Command) process.Result {
+		switch c.Args[2] {
+		case "find-principals":
+			fmt.Fprintln(c.Out, "signer@example.invalid")
+		case "verify":
+			fmt.Fprintln(c.Out, "Good \"git\" signature for signer@example.invalid with ED25519 key SHA256:fixture")
+		default:
+			t.Fatalf("unexpected ssh-keygen operation: %q", c.Args)
+		}
+		return process.Result{}
+	})
+
+	for _, tc := range []struct {
+		name       string
+		revocation string
+		wantTTY    string
+	}{
+		{
+			name:       "strips ansi osc dcs c1 and cr",
+			revocation: "missing-\x1b[31mred\x1b[0m-\x1b]52;c;ZGF0YQ==\x07\x1bPtmux;\x1b\x1b]0;t\x07\x1b\\\u009b32mgreen\u009b0m\u009d0;evil\u009c\rfile",
+			wantTTY:    "warning: ssh signing revocation file configured but not found: missing-red-greenfile\n",
+		},
+		{
+			name:       "unterminated osc keeps trailing newline",
+			revocation: "missing\x1b]0;unterminated",
+			wantTTY:    "warning: ssh signing revocation file configured but not found: missing\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := policy("ssh")
+			p.AllowedSigners = "allowed"
+			p.Revocation = tc.revocation
+			root := t.TempDir()
+
+			tty, readTTY := testutil.CapturePTY(t, 120)
+			a := Adapter{Directory: root, Diagnostic: tty, Runner: runner}
+			if err := a.VerifyMerge(context.Background(), p, []byte(payload), []byte(armor("ssh"))); err != nil {
+				t.Fatalf("VerifyMerge(tty): %v", err)
+			}
+			if got := readTTY(); got != tc.wantTTY {
+				t.Fatalf("tty diagnostic = %q; want %q", got, tc.wantTTY)
+			}
+
+			var buf bytes.Buffer
+			a.Diagnostic = &buf
+			if err := a.VerifyMerge(context.Background(), p, []byte(payload), []byte(armor("ssh"))); err != nil {
+				t.Fatalf("VerifyMerge(buffer): %v", err)
+			}
+			wantRaw := fmt.Sprintf("warning: ssh signing revocation file configured but not found: %s\n", tc.revocation)
+			if buf.String() != wantRaw {
+				t.Fatalf("non-tty diagnostic = %q; want %q", buf.String(), wantRaw)
 			}
 		})
 	}

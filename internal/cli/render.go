@@ -17,6 +17,7 @@ import (
 func renderMarkdown(ctx context.Context, cwd, content string, raw bool, streams IO) error {
 	interactive := !raw && terminal.IsTerminal(streams.Out)
 	if interactive {
+		content = terminal.Plain(content)
 		if binary, err := streams.lookPath("glow"); err == nil {
 			command := exec.CommandContext(ctx, binary, "-")
 			command.Dir = cwd
@@ -34,7 +35,6 @@ func renderMarkdown(ctx context.Context, cwd, content string, raw bool, streams 
 				fmt.Fprintf(streams.Err, "tasks: glow failed (%s); showing raw Markdown\n", errText)
 			}
 		}
-		content = terminal.Plain(content)
 	}
 	_, err := fmt.Fprint(streams.Out, content)
 	return err

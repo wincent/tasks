@@ -180,7 +180,7 @@ func TestActualTerminalListOverviewAndJSONColorPolicy(t *testing.T) {
 	}
 }
 
-func TestRenderMarkdownFallbackSanitizesTerminal(t *testing.T) {
+func TestRenderMarkdownSanitizesTerminal(t *testing.T) {
 	t.Parallel()
 	_, root := fixture(t)
 	path := strings.TrimSpace(run(t, root, "create", "Escape test", "--body", "text"))
@@ -189,6 +189,37 @@ func TestRenderMarkdownFallbackSanitizesTerminal(t *testing.T) {
 	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
 		t.Fatal(err)
 	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	newGlowEnv := func(t *testing.T, mode string) ([]string, string) {
+		t.Helper()
+		tools := t.TempDir()
+		if err := os.Symlink(executable, filepath.Join(tools, "glow")); err != nil {
+			t.Fatal(err)
+		}
+		capture := filepath.Join(t.TempDir(), "capture")
+		return withEnv(nil,
+			"TASK_TEST_GLOW_HELPER=1",
+			"TASK_TEST_GLOW_CAPTURE="+capture,
+			"TASK_TEST_GLOW_MODE="+mode,
+			"PATH="+tools,
+		), capture
+	}
+
+	t.Run("tty with glow sanitizes stdin", func(t *testing.T) {
+		t.Parallel()
+		env, capture := newGlowEnv(t, "render")
+		got, diagnostic, err := outputTerminalEnv(t, root, env, "show", "1")
+		if err != nil || diagnostic != "" || got != "rendered marker\n" {
+			t.Fatalf("show tty glow = %q, %q, %v; want %q", got, diagnostic, err, "rendered marker\n")
+		}
+		data, readErr := os.ReadFile(capture)
+		if readErr != nil || string(data) != sanitized {
+			t.Fatalf("glow stdin = %q, %v; want %q", data, readErr, sanitized)
+		}
+	})
 
 	t.Run("tty without glow sanitizes", func(t *testing.T) {
 		t.Parallel()
@@ -201,44 +232,41 @@ func TestRenderMarkdownFallbackSanitizesTerminal(t *testing.T) {
 
 	t.Run("tty when glow fails sanitizes", func(t *testing.T) {
 		t.Parallel()
-		tools := t.TempDir()
-		executable, err := os.Executable()
-		if err != nil {
-			t.Fatal(err)
-		}
-		capture := filepath.Join(t.TempDir(), "capture")
-		if err := os.Symlink(executable, filepath.Join(tools, "glow")); err != nil {
-			t.Fatal(err)
-		}
-		env := withEnv(nil,
-			"TASK_TEST_GLOW_HELPER=1",
-			"TASK_TEST_GLOW_CAPTURE="+capture,
-			"TASK_TEST_GLOW_MODE=fail",
-			"PATH="+tools,
-		)
+		env, capture := newGlowEnv(t, "fail")
 		got, diagnostic, err := outputTerminalEnv(t, root, env, "show", "1")
 		if err != nil || !strings.Contains(diagnostic, "glow failed") || got != sanitized {
 			t.Fatalf("show tty glow-fail fallback = %q, %q, %v; want %q", got, diagnostic, err, sanitized)
+		}
+		data, readErr := os.ReadFile(capture)
+		if readErr != nil || string(data) != sanitized {
+			t.Fatalf("glow stdin on fail = %q, %v; want %q", data, readErr, sanitized)
 		}
 	})
 
 	t.Run("tty raw preserves bytes", func(t *testing.T) {
 		t.Parallel()
-		env := withEnv(nil, "PATH="+t.TempDir())
+		env, capture := newGlowEnv(t, "render")
 		got, diagnostic, err := outputTerminalEnv(t, root, env, "show", "1", "--raw")
 		// PTY line discipline translates \n -> \r\n and outputTerminalEnv normalizes \r\n -> \n,
 		// so assert the escape sequences themselves are preserved verbatim.
 		if err != nil || diagnostic != "" || !strings.Contains(got, "\x1b[31mred\x1b[0m") || !strings.Contains(got, "\x1b]52;c;ZGF0YQ==\x07") || !strings.Contains(got, "\u009b32mgreen\u009b0m") {
 			t.Fatalf("show --raw on tty = %q, %q, %v", got, diagnostic, err)
 		}
+		if _, statErr := os.Stat(capture); !os.IsNotExist(statErr) {
+			t.Fatalf("glow unexpectedly invoked for --raw: %v", statErr)
+		}
 	})
 
 	t.Run("piped preserves exact bytes", func(t *testing.T) {
 		t.Parallel()
+		env, capture := newGlowEnv(t, "render")
 		var out, diag bytes.Buffer
-		err := Run(context.Background(), root, []string{"show", "1"}, IO{In: strings.NewReader(""), Out: &out, Err: &diag, Env: withEnv(nil, "PATH="+t.TempDir())})
+		err := Run(context.Background(), root, []string{"show", "1"}, IO{In: strings.NewReader(""), Out: &out, Err: &diag, Env: env})
 		if err != nil || diag.String() != "" || out.String() != raw {
 			t.Fatalf("piped show = %q, %q, %v; want %q", out.String(), diag.String(), err, raw)
+		}
+		if _, statErr := os.Stat(capture); !os.IsNotExist(statErr) {
+			t.Fatalf("glow unexpectedly invoked for piped output: %v", statErr)
 		}
 	})
 }
