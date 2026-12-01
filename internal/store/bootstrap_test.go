@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -162,15 +164,51 @@ func TestBootstrapUnbornAndLayoutMarkerIsolation(t *testing.T) {
 func TestBootstrapMissingLocalBranchNeverContactsRemotes(t *testing.T) {
 	t.Parallel()
 	var contacts atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		contacts.Add(1)
-		http.Error(w, "remote must not be contacted", http.StatusForbidden)
-	}))
-	defer server.Close()
-	for _, remotes := range [][]string{nil, {"/missing/repository.git"}, {"git@private-ssh-alias:project.git"}, {server.URL}, {server.URL, "git@another-alias:project.git"}} {
-		t.Run(strings.Join(remotes, ","), func(t *testing.T) {
+	var serverURL string
+	var skipHTTPErr error
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		if l6, err6 := net.Listen("tcp6", "[::1]:0"); err6 == nil {
+			listener, err = l6, nil
+		}
+	}
+	if err != nil {
+		if os.Getenv("CI") == "" && (errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES)) {
+			skipHTTPErr = err
+		} else {
+			t.Fatalf("listen loopback: %v", err)
+		}
+	} else {
+		if err := listener.Close(); err != nil {
+			t.Fatalf("close loopback probe: %v", err)
+		}
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			contacts.Add(1)
+			http.Error(w, "remote must not be contacted", http.StatusForbidden)
+		}))
+		server.Start()
+		defer server.Close()
+		serverURL = server.URL
+	}
+	type remoteCase struct {
+		name     string
+		remotes  []string
+		needHTTP bool
+	}
+	cases := []remoteCase{
+		{name: "none", remotes: nil},
+		{name: "/missing/repository.git", remotes: []string{"/missing/repository.git"}},
+		{name: "git@private-ssh-alias:project.git", remotes: []string{"git@private-ssh-alias:project.git"}},
+		{name: "http", remotes: []string{serverURL}, needHTTP: true},
+		{name: "http,git@another-alias:project.git", remotes: []string{serverURL, "git@another-alias:project.git"}, needHTTP: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.needHTTP && skipHTTPErr != nil {
+				t.Skipf("loopback bind denied outside CI: %v", skipHTTPErr)
+			}
 			repo := emptyRepository(t)
-			for i, url := range remotes {
+			for i, url := range tc.remotes {
 				if err := repo.SetLocalConfig("remote.remote"+string(rune('a'+i))+".url", url); err != nil {
 					t.Fatal(err)
 				}
