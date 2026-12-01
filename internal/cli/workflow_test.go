@@ -759,6 +759,8 @@ func TestMergeFFEmptyAndValuelessSettings(t *testing.T) {
 		{name: "valueless-enables-ff", configLine: "[merge]\n\tff\n", wantMerge: false},
 		{name: "only-fast-forwards", configLine: "[merge]\n\tff = only\n", wantMerge: false},
 		{name: "only-rejects-diverged", configLine: "[merge]\n\tff = only\n", diverge: true, wantErrText: "merge.ff=only"},
+		{name: "ONLY-fast-forwards", configLine: "[merge]\n\tff = ONLY\n", wantMerge: false},
+		{name: "Only-rejects-diverged", configLine: "[merge]\n\tff = Only\n", diverge: true, wantErrText: "merge.ff=only"},
 		{name: "invalid-bool-errors", configLine: "[merge]\n\tff = bogus\n", wantErrText: "merge.ff:"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

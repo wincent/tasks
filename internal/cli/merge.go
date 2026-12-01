@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/wincent/tasks/internal/adapters/signing"
@@ -243,11 +244,9 @@ func publishMerge(ctx context.Context, repo *git.Repository, source checkout, ta
 	if err != nil {
 		return err
 	}
-	config := repo
 	var entries []git.ConfigurationEntry
 	if destinationRepo != nil {
-		config = destinationRepo
-		entries, err = config.ConfigurationEntries()
+		entries, err = destinationRepo.ConfigurationEntries()
 	} else {
 		entries, err = repo.BranchConfigurationEntries(target.ref())
 	}
@@ -258,7 +257,7 @@ func publishMerge(ctx context.Context, repo *git.Repository, source checkout, ta
 		if entry.Name != "merge.ff" {
 			continue
 		}
-		if entry.HasValue && entry.Value == "only" {
+		if entry.HasValue && strings.EqualFold(entry.Value, "only") {
 			if !ff {
 				return fmt.Errorf("merge.ff=only: merge local %s into the task branch, then retry", target)
 			}
@@ -275,7 +274,12 @@ func publishMerge(ctx context.Context, repo *git.Repository, source checkout, ta
 	if err != nil {
 		return fmt.Errorf("read signature policy for %s: %w", target, err)
 	}
-	paths, err := config.Paths()
+	var paths git.Paths
+	if destinationRepo != nil {
+		paths, err = destinationRepo.Paths()
+	} else {
+		paths, err = repo.Paths()
+	}
 	if err != nil {
 		return err
 	}
@@ -297,12 +301,17 @@ func publishMerge(ctx context.Context, repo *git.Repository, source checkout, ta
 	}
 	merged := source.Head.ID
 	if !ff {
-		merged, err = buildMerge(ctx, repo, source, task, target, base, policy, crypto, streams)
+		merged, err = buildMerge(ctx, repo, destinationRepo, source, task, target, base, policy, crypto, streams)
 		if err != nil {
 			return err
 		}
 	}
-	actor, err := config.CommitterSignature()
+	var actor git.Signature
+	if destinationRepo != nil {
+		actor, err = destinationRepo.CommitterSignature()
+	} else {
+		actor, err = repo.BranchCommitterSignature(target.ref())
+	}
 	if err != nil {
 		return err
 	}
@@ -386,8 +395,18 @@ func (e *mergeConflictError) Error() string {
 	return e.summary() + ". " + e.instructions()
 }
 
-func buildMerge(ctx context.Context, repo *git.Repository, source checkout, task store.Task, target destination, base git.ID, policy signing.Policy, crypto signing.Adapter, streams IO) (id git.ID, err error) {
-	scratch, err := createDetachedCheckout(repo, "task-merge-", base)
+func buildMerge(ctx context.Context, repo, destinationRepo *git.Repository, source checkout, task store.Task, target destination, base git.ID, policy signing.Policy, crypto signing.Adapter, streams IO) (id git.ID, err error) {
+	resolveSignatures := func() (git.Signatures, error) {
+		if destinationRepo != nil {
+			return destinationRepo.Signatures()
+		}
+		return repo.BranchSignatures(target.ref())
+	}
+	actors, err := resolveSignatures()
+	if err != nil {
+		return id, err
+	}
+	scratch, err := createDetachedCheckout(repo, "task-merge-", base, actors.Committer)
 	if err != nil {
 		return id, err
 	}
@@ -433,7 +452,7 @@ func buildMerge(ctx context.Context, repo *git.Repository, source checkout, task
 	if err != nil {
 		return id, err
 	}
-	actors, err := merge.Signatures()
+	actors, err = resolveSignatures()
 	if err != nil {
 		return id, err
 	}

@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wincent/tasks/internal/testutil"
 )
@@ -228,5 +229,58 @@ func TestDetachedWorktreePreservesCollisions(t *testing.T) {
 				t.Fatal("discarded unowned content")
 			}
 		})
+	}
+}
+
+func TestAddDetachedWorktreeWithCommitter(t *testing.T) {
+	clearSignatureEnvironment(t)
+	repo, root := fixture(t, false)
+	if err := repo.SetLocalConfig("core.logAllRefUpdates", "true"); err != nil {
+		t.Fatal(err)
+	}
+	tip := commit(t, repo, "base")
+
+	// Without any configured user.name/user.email, an invalid supplied committer
+	// is rejected read-only before creating anything.
+	parent := filepath.Join(root, "detached-parent")
+	before := testutil.SnapshotTree(t, root)
+	prepared := false
+	err := repo.AddDetachedWorktreeWithCommitter("child", filepath.Join(parent, "child"), tip, Signature{}, func() error {
+		prepared = true
+		return os.Mkdir(parent, 0755)
+	})
+	if err == nil {
+		t.Fatal("accepted empty committer signature")
+	}
+	if prepared {
+		t.Fatal("prepareParent ran before validating committer")
+	}
+	if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
+		t.Fatal("invalid committer mutated repository")
+	}
+
+	// A valid supplied committer succeeds even when the detached worktree has no
+	// user.name/user.email of its own, and is recorded in the HEAD reflog.
+	destination := filepath.Join(t.TempDir(), "child")
+	committer := Signature{
+		Name:  "Destination Actor",
+		Email: "dest@example.invalid",
+		When:  time.Unix(1700000123, 0).In(time.FixedZone("", -4*3600-30*60)),
+	}
+	if err := repo.AddDetachedWorktreeWithCommitter("child", destination, tip, committer, nil); err != nil {
+		t.Fatal(err)
+	}
+	child, err := Open(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Close()
+	childPaths, err := child.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := string(readFile(t, filepath.Join(childPaths.GitDir, "logs", "HEAD")))
+	if !strings.Contains(log, "Destination Actor <dest@example.invalid> 1700000123 -0430\tdetach integration candidate") {
+		t.Fatalf("HEAD reflog actor: %q", log)
 	}
 }

@@ -28,6 +28,18 @@ import (
 // After writes begin, failures retain evidence rather than remove unknown paths.
 // The checked configuration is retained through checkout, not a filesystem lease.
 func (r *Repository) AddDetachedWorktree(name, path string, revision ID, prepareParent func() error) error {
+	return r.addDetachedWorktree(name, path, revision, nil, prepareParent)
+}
+
+// AddDetachedWorktreeWithCommitter works like AddDetachedWorktree, but uses the
+// supplied reflog committer instead of resolving commit identity from the
+// detached worktree's configuration. Use when the caller resolves commit
+// identity in another context, such as a merge destination branch.
+func (r *Repository) AddDetachedWorktreeWithCommitter(name, path string, revision ID, committer Signature, prepareParent func() error) error {
+	return r.addDetachedWorktree(name, path, revision, &committer, prepareParent)
+}
+
+func (r *Repository) addDetachedWorktree(name, path string, revision ID, actor *Signature, prepareParent func() error) error {
 	absolute, err := filepath.Abs(path)
 	if err != nil {
 		return err
@@ -46,13 +58,24 @@ func (r *Repository) AddDetachedWorktree(name, path string, revision ID, prepare
 			return err
 		}
 		defer C.git_tree_free(tree)
-		var actors Signatures
-		if err := withProspectiveWorktreeView(repo, config, tree, func(view *Repository) error {
-			var err error
-			actors, err = view.Signatures()
-			return err
-		}); err != nil {
-			return err
+		var committer Signature
+		if actor != nil {
+			sig, err := signature(*actor)
+			if err != nil {
+				return err
+			}
+			C.git_signature_free(sig)
+			committer = *actor
+		} else {
+			var actors Signatures
+			if err := withProspectiveWorktreeView(repo, config, tree, func(view *Repository) error {
+				var err error
+				actors, err = view.Signatures()
+				return err
+			}); err != nil {
+				return err
+			}
+			committer = actors.Committer
 		}
 		if err := preflightWorktree(repo, config, tree, nil); err != nil {
 			return err
@@ -90,7 +113,7 @@ func (r *Repository) AddDetachedWorktree(name, path string, revision ID, prepare
 		// native handle and takes explicit actors; it does not resolve source identity.
 		source := &Repository{ptr: repo}
 		update := func(next, expected ID, message string) error {
-			tx, err := source.Prepare(branch, next, map[string]ID{branch: expected}, actors.Committer, message)
+			tx, err := source.Prepare(branch, next, map[string]ID{branch: expected}, committer, message)
 			if err != nil {
 				return err
 			}
@@ -124,7 +147,7 @@ func (r *Repository) AddDetachedWorktree(name, path string, revision ID, prepare
 		if err := nativeError("select detached configuration", C.git_repository_set_config(child, config)); err != nil {
 			return retain(err)
 		}
-		if err := detachRegisteredWorktree(child, branch, revision, actors.Committer); err != nil {
+		if err := detachRegisteredWorktree(child, branch, revision, committer); err != nil {
 			return retain(err)
 		}
 		if err := materializeWorktree(p, config, tree); err != nil {

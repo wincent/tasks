@@ -367,7 +367,7 @@ func createCheckout(repo *git.Repository, prefix string, revision git.ID, existi
 	return checkout{Name: name, Paths: summary.Paths, Head: summary.Head}, nil
 }
 
-func createDetachedCheckout(repo *git.Repository, prefix string, revision git.ID) (checkout, error) {
+func createDetachedCheckout(repo *git.Repository, prefix string, revision git.ID, committer git.Signature) (checkout, error) {
 	parent, err := plannedWorktreeParent(repo)
 	if err != nil {
 		return checkout{}, err
@@ -380,7 +380,7 @@ func createDetachedCheckout(repo *git.Repository, prefix string, revision git.ID
 	// Native registration creates both directories exclusively after admission.
 	name := prefix + suffix
 	directory := filepath.Join(parent, name)
-	if err := repo.AddDetachedWorktree(name, directory, revision, func() error {
+	if err := repo.AddDetachedWorktreeWithCommitter(name, directory, revision, committer, func() error {
 		_, err := ensureWorktreeParent(parent)
 		return err
 	}); err != nil {

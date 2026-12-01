@@ -242,6 +242,119 @@ func TestUncheckedOutTopicEnforcesSignaturePolicy(t *testing.T) {
 	}
 }
 
+func TestTopicMergeResolvesSignaturesInDestinationContext(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		topic      string
+		checkedOut bool
+		ff         bool
+		sign       bool
+		wantActor  string
+	}{
+		{name: "onbranch-ff", topic: "release/delivery", checkedOut: false, ff: true, wantActor: "Release Actor <release@example.invalid>"},
+		{name: "onbranch-no-ff", topic: "release/delivery", checkedOut: false, ff: false, wantActor: "Release Actor <release@example.invalid>"},
+		{name: "onbranch-no-ff-signed", topic: "release/delivery", checkedOut: false, ff: false, sign: true, wantActor: "Release Actor <release@example.invalid>"},
+		{name: "worktree-ff", topic: "delivery", checkedOut: true, ff: true, wantActor: "Topic Worktree <worktree@example.invalid>"},
+		{name: "worktree-no-ff", topic: "delivery", checkedOut: true, ff: false, wantActor: "Topic Worktree <worktree@example.invalid>"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			wf := taskWorkflowFixture(t)
+			repo, root := wf.repo, wf.root
+			setFixtureConfig(t, repo, "core.logAllRefUpdates", "true")
+			run(t, root, "create", "Deliver", "--topic", tc.topic, "--body", "Topic only.")
+			base := fixtureRevision(t, repo, mainRef)
+			setRef(t, repo, "refs/heads/"+tc.topic, base, git.ID{})
+
+			source := filepath.Join(t.TempDir(), "task")
+			fixtureAddBranchWorktree(t, repo, "task/example-1", source, tc.topic)
+			implementation := commitImplementation(t, source, "delivery.txt", "done\n")
+
+			common := fixturePaths(t, repo).CommonDir
+			setFixtureConfig(t, repo, "extensions.worktreeConfig", "true")
+			// Give the caller checkout a distinct worktree identity and remove the
+			// shared identity so any accidental fallback to caller or detached
+			// scratch worktree configuration fails or records the wrong actor.
+			systemGit(t, source, "config", "--worktree", "user.name", "Caller Actor")
+			systemGit(t, source, "config", "--worktree", "user.email", "caller@example.invalid")
+			systemGit(t, root, "config", "--unset", "user.name")
+			systemGit(t, root, "config", "--unset", "user.email")
+
+			writeSafetyFile(t, filepath.Join(common, "tasks-identity"), "[user]\n\tname = Tasks Metadata\n\temail = tasks@example.invalid\n")
+			setFixtureConfig(t, repo, "includeIf.onbranch:tasks.path", "tasks-identity")
+
+			var signerArgsPath string
+			if tc.checkedOut {
+				topicDir := filepath.Join(t.TempDir(), "topic")
+				fixtureAddWorktree(t, repo, topicDir, tc.topic)
+				systemGit(t, topicDir, "config", "--worktree", "user.name", "Topic Worktree")
+				systemGit(t, topicDir, "config", "--worktree", "user.email", "worktree@example.invalid")
+				if !tc.ff {
+					systemGit(t, topicDir, "config", "--worktree", "merge.ff", "false")
+				}
+			} else {
+				var topicConfig strings.Builder
+				topicConfig.WriteString("[user]\n\tname = Release Actor\n\temail = release@example.invalid\n")
+				if !tc.ff {
+					topicConfig.WriteString("[merge]\n\tff = false\n")
+				}
+				if tc.sign {
+					signerArgsPath = filepath.Join(t.TempDir(), "signer-args.txt")
+					signer := filepath.Join(common, "topic-signer")
+					script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"" + signerArgsPath + "\"\nprintf '%s\\n' '-----BEGIN PGP SIGNATURE-----' 'fake' '-----END PGP SIGNATURE-----'\nprintf '[GNUPG:] SIG_CREATED D 1 8 00 1700000000 0000000000000000000000000000000000000000\\n' >&2\n"
+					if err := os.WriteFile(signer, []byte(script), 0700); err != nil {
+						t.Fatal(err)
+					}
+					topicConfig.WriteString("[commit]\n\tgpgSign = true\n[gpg]\n\tformat = openpgp\n[gpg \"openpgp\"]\n\tprogram = ./topic-signer\n")
+				}
+				writeSafetyFile(t, filepath.Join(common, "release-identity"), topicConfig.String())
+				setFixtureConfig(t, repo, "includeIf.onbranch:release/.path", "release-identity")
+			}
+
+			run(t, source, "merge", "1")
+			assertStatus(t, root, "merged")
+
+			tip := fixtureRevision(t, repo, tc.topic)
+			if tc.ff {
+				if tip != implementation {
+					t.Fatalf("expected fast-forward to %s, got %s", implementation, tip)
+				}
+			} else {
+				if tip == implementation {
+					t.Fatalf("expected merge commit, got fast-forward to %s", tip)
+				}
+				if parents := fixtureParents(t, repo, tc.topic); !slices.Equal(parents, []git.ID{base, implementation}) {
+					t.Fatalf("parents = %v, want [%s %s]", parents, base, implementation)
+				}
+				gotActors := systemGit(t, root, "log", "-1", "--format=%an <%ae>|%cn <%ce>", tip.String())
+				wantActors := tc.wantActor + "|" + tc.wantActor
+				if gotActors != wantActors {
+					t.Fatalf("merge commit actors = %q, want %q", gotActors, wantActors)
+				}
+				if tc.sign {
+					signerArgs := string(uiBytes(t, signerArgsPath))
+					if !strings.Contains(signerArgs, "\n-bsau\n"+tc.wantActor+"\n") {
+						t.Fatalf("signer did not receive destination default key %q:\n%s", tc.wantActor, signerArgs)
+					}
+				}
+			}
+
+			reflogPath := filepath.Join(common, "logs", "refs", "heads", filepath.FromSlash(tc.topic))
+			reflog := string(uiBytes(t, reflogPath))
+			lines := strings.Split(strings.TrimSpace(reflog), "\n")
+			last := lines[len(lines)-1]
+			if !strings.Contains(last, tc.wantActor) || !strings.HasSuffix(last, "\ttask merge") {
+				t.Fatalf("reflog last line = %q, want actor %q with task merge", last, tc.wantActor)
+			}
+			if strings.Contains(last, "Caller Actor") || strings.Contains(last, "Tasks Metadata") {
+				t.Fatalf("reflog leaked non-destination actor: %q", last)
+			}
+		})
+	}
+}
+
 func TestTopicCleanupUsesEachRecordedDestination(t *testing.T) {
 	t.Parallel()
 	wf := taskWorkflowFixture(t)

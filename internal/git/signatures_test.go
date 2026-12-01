@@ -2,6 +2,7 @@ package git
 
 import (
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -123,5 +124,106 @@ func TestSignaturesNativeDateFormats(t *testing.T) {
 				t.Fatalf("date %q: %+v", date, actors)
 			}
 		})
+	}
+}
+
+func TestBranchSignaturesContextAndIsolation(t *testing.T) {
+	clearSignatureEnvironment(t)
+	repo, root := fixture(t, false)
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseInclude := filepath.Join(paths.CommonDir, "release-identity")
+	if err := os.WriteFile(releaseInclude, []byte("[user]\nname = Release Actor\nemail = release@example.invalid\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	callerInclude := filepath.Join(paths.CommonDir, "caller-identity")
+	if err := os.WriteFile(callerInclude, []byte("[user]\nname = Caller Branch\nemail = caller-branch@example.invalid\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetLocalConfig("includeIf.onbranch:release/.path", "release-identity"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetLocalConfig("includeIf.onbranch:main.path", "caller-identity"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetLocalConfig("extensions.worktreeConfig", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(paths.GitDir, "config.worktree"), []byte("[user]\nname = Caller Worktree\nemail = caller-wt@example.invalid\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	before := testutil.SnapshotTree(t, root)
+	start := time.Now().Unix()
+	actors, err := repo.BranchSignatures("refs/heads/release/delivery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actors.Author.Name != "Release Actor" || actors.Author.Email != "release@example.invalid" ||
+		actors.Committer.Name != "Release Actor" || actors.Committer.Email != "release@example.invalid" {
+		t.Fatalf("unexpected branch signatures: %+v", actors)
+	}
+	if !actors.Author.When.Equal(actors.Committer.When) || actors.Author.When.Unix() < start || actors.Author.When.Unix() > time.Now().Unix() {
+		t.Fatalf("branch signatures timestamp: %+v", actors)
+	}
+	who, err := repo.BranchCommitterSignature("refs/heads/release/delivery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if who.Name != "Release Actor" || who.Email != "release@example.invalid" {
+		t.Fatalf("unexpected branch committer: %+v", who)
+	}
+
+	// Branch without matching onbranch identity fails rather than inheriting the
+	// caller's onbranch or config.worktree identity.
+	if _, err := repo.BranchSignatures("refs/heads/other"); err == nil {
+		t.Fatal("expected missing identity for refs/heads/other")
+	}
+	if _, err := repo.BranchCommitterSignature("refs/heads/other"); err == nil {
+		t.Fatal("expected missing committer identity for refs/heads/other")
+	}
+
+	// Environment overrides apply, and BranchCommitterSignature does not require
+	// a valid author date.
+	t.Setenv("GIT_AUTHOR_NAME", "Env Author")
+	t.Setenv("GIT_AUTHOR_DATE", "not-a-date")
+	if _, err := repo.BranchSignatures("refs/heads/release/delivery"); err == nil {
+		t.Fatal("accepted invalid GIT_AUTHOR_DATE")
+	}
+	who, err = repo.BranchCommitterSignature("refs/heads/release/delivery")
+	if err != nil || who.Name != "Release Actor" || who.Email != "release@example.invalid" {
+		t.Fatalf("branch committer required valid author date: %+v %v", who, err)
+	}
+	t.Setenv("GIT_AUTHOR_DATE", "1700000000 +0000")
+	actors, err = repo.BranchSignatures("refs/heads/release/delivery")
+	if err != nil || actors.Author.Name != "Env Author" || actors.Author.Email != "release@example.invalid" || actors.Committer.Name != "Release Actor" {
+		t.Fatalf("branch env override: %+v %v", actors, err)
+	}
+
+	// Invalid branch names and planning views are rejected.
+	for _, invalid := range []string{"", "release/delivery", "refs/heads/", "refs/tags/v1"} {
+		if _, err := repo.BranchSignatures(invalid); err == nil {
+			t.Fatalf("BranchSignatures accepted invalid branch %q", invalid)
+		}
+		if _, err := repo.BranchCommitterSignature(invalid); err == nil {
+			t.Fatalf("BranchCommitterSignature accepted invalid branch %q", invalid)
+		}
+	}
+	if err := repo.WithProspectiveWorktree("planning", "refs/heads/release/delivery", func(view *Repository) error {
+		if _, err := view.BranchSignatures("refs/heads/release/delivery"); err == nil {
+			t.Fatal("BranchSignatures accepted planning view")
+		}
+		if _, err := view.BranchCommitterSignature("refs/heads/release/delivery"); err == nil {
+			t.Fatal("BranchCommitterSignature accepted planning view")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
+		t.Fatal("branch signature resolution mutated repository")
 	}
 }
