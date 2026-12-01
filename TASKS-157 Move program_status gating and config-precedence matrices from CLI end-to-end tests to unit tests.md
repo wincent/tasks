@@ -1,6 +1,6 @@
 # TASKS-157: Move program_status gating and config-precedence matrices from CLI end-to-end tests to unit tests
 
-Status: active
+Status: merged
 
 ## Description
 
