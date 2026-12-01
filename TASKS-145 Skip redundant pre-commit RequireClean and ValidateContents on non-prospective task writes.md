@@ -1,6 +1,6 @@
 # TASKS-145: Skip redundant pre-commit RequireClean and ValidateContents on non-prospective task writes
 
-Status: open
+Status: active
 
 ## Description
 
