@@ -1,6 +1,6 @@
 # TASKS-174: Sync parent directories of newly created artifact directories before publishing refs
 
-Status: active
+Status: blocked
 
 ## Description
 
