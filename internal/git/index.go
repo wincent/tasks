@@ -2,6 +2,7 @@ package git
 
 /*
 #include <git2.h>
+#include <string.h>
 
 static int task_index_add(git_index *index, const char *path,
                           const git_oid *id, unsigned int mode) {
@@ -55,6 +56,52 @@ static size_t task_index_flagged_bypath(git_index *index, const char *path,
     }
     return n;
 }
+
+typedef struct {
+    int has_assume_valid;
+    const char *first_assume_valid;
+    size_t first_assume_valid_len;
+    int has_skip_worktree;
+    int has_intent_to_add;
+    int has_conflicts;
+    int has_gitlink;
+} task_index_audit_result;
+
+static void task_index_audit(git_index *index, task_index_audit_result *out) {
+    out->has_assume_valid = 0;
+    out->first_assume_valid = NULL;
+    out->first_assume_valid_len = 0;
+    out->has_skip_worktree = 0;
+    out->has_intent_to_add = 0;
+    out->has_conflicts = 0;
+    out->has_gitlink = 0;
+    size_t count = git_index_entrycount(index);
+    for (size_t i = 0; i < count; i++) {
+        const git_index_entry *entry = git_index_get_byindex(index, i);
+        if (!entry) {
+            continue;
+        }
+        if (entry->flags & GIT_INDEX_ENTRY_VALID) {
+            if (!out->has_assume_valid) {
+                out->has_assume_valid = 1;
+                out->first_assume_valid = entry->path;
+                out->first_assume_valid_len = entry->path ? strlen(entry->path) : 0;
+            }
+        }
+        if (entry->flags_extended & GIT_INDEX_ENTRY_SKIP_WORKTREE) {
+            out->has_skip_worktree = 1;
+        }
+        if (entry->flags_extended & GIT_INDEX_ENTRY_INTENT_TO_ADD) {
+            out->has_intent_to_add = 1;
+        }
+        if (git_index_entry_stage(entry) != 0) {
+            out->has_conflicts = 1;
+        }
+        if (entry->mode == GIT_FILEMODE_COMMIT) {
+            out->has_gitlink = 1;
+        }
+    }
+}
 */
 import "C"
 
@@ -63,7 +110,19 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"unsafe"
 )
+
+// IndexAudit summarizes safety-relevant flags and gitlink entries across an
+// index without copying index entries across cgo.
+type IndexAudit struct {
+	HasAssumeValid  bool
+	AssumeValidPath string
+	HasSkipWorktree bool
+	HasIntentToAdd  bool
+	HasConflicts    bool
+	HasGitlink      bool
+}
 
 // IndexEntry retains the safety-relevant flags in addition to mode/object/path.
 // A nonzero stage is a conflict; AssumeValid and SkipWorktree hide local content
@@ -130,6 +189,51 @@ func flaggedEntriesForPaths(index *C.git_index, paths []string) ([]IndexEntry, e
 		}
 	}
 	return result, nil
+}
+
+func auditIndex(index *C.git_index) (IndexAudit, error) {
+	var raw C.task_index_audit_result
+	C.task_index_audit(index, &raw)
+	audit := IndexAudit{
+		HasAssumeValid:  raw.has_assume_valid != 0,
+		HasSkipWorktree: raw.has_skip_worktree != 0,
+		HasIntentToAdd:  raw.has_intent_to_add != 0,
+		HasConflicts:    raw.has_conflicts != 0,
+		HasGitlink:      raw.has_gitlink != 0,
+	}
+	if audit.HasAssumeValid {
+		data, err := copyNativeBytes(unsafe.Pointer(raw.first_assume_valid), uint64(raw.first_assume_valid_len), "assume-valid index path")
+		if err != nil {
+			return IndexAudit{}, err
+		}
+		audit.AssumeValidPath = string(data)
+	}
+	return audit, nil
+}
+
+// AuditIndex opens a fresh handle to the on-disk index and audits all entries
+// for safety-relevant flags and gitlinks in a single C scan without copying
+// index entries to Go. It never creates, refreshes, or writes the real index.
+func (r *Repository) AuditIndex() (IndexAudit, error) {
+	var result IndexAudit
+	err := r.call("audit index", func(repo *C.git_repository) error {
+		if err := validateRepositoryIndex(repo); err != nil {
+			return err
+		}
+		var cached, index *C.git_index
+		if err := nativeError("locate index", C.git_repository_index(&cached, repo)); err != nil {
+			return err
+		}
+		defer C.git_index_free(cached)
+		if err := nativeError("open fresh index", C.git_index_open(&index, C.git_index_path(cached))); err != nil {
+			return err
+		}
+		defer C.git_index_free(index)
+		var err error
+		result, err = auditIndex(index)
+		return err
+	})
+	return result, err
 }
 
 // IndexEntries opens a new handle to the on-disk index, not a repository-cached

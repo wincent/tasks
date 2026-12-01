@@ -2,7 +2,10 @@ package git
 
 /*
 #include <git2.h>
+#include <git2/sys/errors.h>
+#include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 static int task_status_paths(git_status_list **out, git_repository *repo,
                              int ignored, char **paths, size_t count) {
@@ -20,6 +23,167 @@ static int task_status_paths(git_status_list **out, git_repository *repo,
     }
     return git_status_list_new(out, repo, &options);
 }
+
+typedef struct {
+    uint64_t hash;
+    size_t offset; // 1-based byte offset in data (0 = empty)
+    size_t len;
+} task_dir_slot;
+
+typedef struct {
+    task_dir_slot *slots;
+    size_t cap;
+    size_t count;
+    char *data;
+    size_t data_len;
+    size_t data_cap;
+} task_tracked_dirs;
+
+static uint64_t task_dir_fnv1a(const char *ptr, size_t len) {
+    const unsigned char *p = (const unsigned char *)ptr;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void task_tracked_dirs_free(task_tracked_dirs *d) {
+    free(d->slots);
+    free(d->data);
+    d->slots = NULL;
+    d->data = NULL;
+    d->cap = 0;
+    d->count = 0;
+    d->data_len = 0;
+    d->data_cap = 0;
+}
+
+static int task_tracked_dirs_grow(task_tracked_dirs *d) {
+    if (d->cap > SIZE_MAX / 2) {
+        return -1;
+    }
+    size_t new_cap = d->cap ? d->cap * 2 : 64;
+    if (new_cap > SIZE_MAX / sizeof(task_dir_slot)) {
+        return -1;
+    }
+    task_dir_slot *new_slots = (task_dir_slot *)calloc(new_cap, sizeof(task_dir_slot));
+    if (!new_slots) {
+        return -1;
+    }
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < d->cap; i++) {
+        if (d->slots[i].offset == 0) {
+            continue;
+        }
+        size_t idx = (size_t)d->slots[i].hash & mask;
+        while (new_slots[idx].offset != 0) {
+            idx = (idx + 1) & mask;
+        }
+        new_slots[idx] = d->slots[i];
+    }
+    free(d->slots);
+    d->slots = new_slots;
+    d->cap = new_cap;
+    return 0;
+}
+
+// Returns 1 if newly inserted, 0 if already present, -1 on OOM.
+static int task_tracked_dirs_add(task_tracked_dirs *d, const char *ptr, size_t len) {
+    if (d->cap == 0 || d->count + 1 > d->cap / 2) {
+        if (task_tracked_dirs_grow(d) < 0) {
+            return -1;
+        }
+    }
+    uint64_t hash = task_dir_fnv1a(ptr, len);
+    size_t mask = d->cap - 1;
+    size_t idx = (size_t)hash & mask;
+    while (d->slots[idx].offset != 0) {
+        if (d->slots[idx].hash == hash && d->slots[idx].len == len &&
+            memcmp(d->data + (d->slots[idx].offset - 1), ptr, len) == 0) {
+            return 0;
+        }
+        idx = (idx + 1) & mask;
+    }
+    if (len > SIZE_MAX - 1 || d->data_len > SIZE_MAX - len - 1) {
+        return -1;
+    }
+    size_t needed = d->data_len + len + 1;
+    if (needed > d->data_cap) {
+        size_t new_cap = d->data_cap ? d->data_cap : 1024;
+        while (new_cap < needed) {
+            if (new_cap > SIZE_MAX / 2) {
+                new_cap = needed;
+                break;
+            }
+            new_cap *= 2;
+        }
+        char *new_data = (char *)realloc(d->data, new_cap);
+        if (!new_data) {
+            return -1;
+        }
+        d->data = new_data;
+        d->data_cap = new_cap;
+    }
+    size_t offset = d->data_len;
+    memcpy(d->data + offset, ptr, len);
+    d->data[offset + len] = '\0';
+    d->data_len = needed;
+    d->slots[idx].hash = hash;
+    d->slots[idx].offset = offset + 1;
+    d->slots[idx].len = len;
+    d->count++;
+    return 1;
+}
+
+static int task_collect_tracked_dirs(git_index *index, task_tracked_dirs *out) {
+    memset(out, 0, sizeof(*out));
+    size_t count = git_index_entrycount(index);
+    const char *last_dir = NULL;
+    size_t last_dir_len = 0;
+    for (size_t i = 0; i < count; i++) {
+        const git_index_entry *entry = git_index_get_byindex(index, i);
+        if (!entry || !entry->path) {
+            continue;
+        }
+        const char *path = entry->path;
+        const char *slash = strrchr(path, '/');
+        if (!slash) {
+            continue;
+        }
+        size_t len = (size_t)(slash - path);
+        while (len > 0 && path[len - 1] == '/') {
+            len--;
+        }
+        if (len == 0) {
+            continue;
+        }
+        if (last_dir && len == last_dir_len && memcmp(path, last_dir, len) == 0) {
+            continue;
+        }
+        last_dir = path;
+        last_dir_len = len;
+        while (len > 0) {
+            int added = task_tracked_dirs_add(out, path, len);
+            if (added < 0) {
+                task_tracked_dirs_free(out);
+                git_error_set_oom();
+                return GIT_ERROR;
+            }
+            if (added == 0) {
+                break;
+            }
+            while (len > 0 && path[len - 1] != '/') {
+                len--;
+            }
+            while (len > 0 && path[len - 1] == '/') {
+                len--;
+            }
+        }
+    }
+    return 0;
+}
 */
 import "C"
 
@@ -27,6 +191,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -419,23 +584,52 @@ func DescribeChanges(changes []Change) string {
 	return strings.Join(parts, "; ")
 }
 
+func trackedDirectories(index *C.git_index) (map[string]struct{}, error) {
+	var dirs C.task_tracked_dirs
+	if err := nativeError("collect tracked directories", C.task_collect_tracked_dirs(index, &dirs)); err != nil {
+		return nil, err
+	}
+	defer C.task_tracked_dirs_free(&dirs)
+	if dirs.count == 0 {
+		return nil, nil
+	}
+	if dirs.count > C.size_t(math.MaxInt) {
+		return nil, errors.New("tracked directory count does not fit in memory")
+	}
+	raw, err := copyNativeBytes(unsafe.Pointer(dirs.data), uint64(dirs.data_len), "tracked directories")
+	if err != nil {
+		return nil, err
+	}
+	slab := string(raw)
+	tracked := make(map[string]struct{}, int(dirs.count))
+	for start := 0; start < len(slab); {
+		end := strings.IndexByte(slab[start:], 0)
+		if end < 0 {
+			end = len(slab) - start
+		}
+		if end > 0 {
+			dir := slab[start : start+end]
+			if filepath.Separator != '/' {
+				dir = filepath.FromSlash(dir)
+			}
+			tracked[dir] = struct{}{}
+		}
+		start += end + 1
+	}
+	return tracked, nil
+}
+
 // libgit2 1.9 can omit unreadable directories even with INCLUDE_UNREADABLE.
 // Check directory access independently so an incomplete scan cannot report a
 // clean checkout. Ignore rules may skip untracked trees, never tracked paths.
 func readableDirectories(repo *C.git_repository, index *C.git_index, includeIgnored bool) error {
 	root := C.GoString(C.git_repository_workdir(repo))
-	var tracked map[string]bool
+	var tracked map[string]struct{}
 	if !includeIgnored {
-		tracked = make(map[string]bool)
-		count := C.git_index_entrycount(index)
-		for i := C.size_t(0); i < count; i++ {
-			entry := C.git_index_get_byindex(index, i)
-			for parent := filepath.Dir(C.GoString(entry.path)); parent != "." && parent != string(filepath.Separator); parent = filepath.Dir(parent) {
-				if tracked[parent] {
-					break
-				}
-				tracked[parent] = true
-			}
+		var err error
+		tracked, err = trackedDirectories(index)
+		if err != nil {
+			return err
 		}
 	}
 	var visit func(string) error
@@ -449,7 +643,7 @@ func readableDirectories(repo *C.git_repository, index *C.git_index, includeIgno
 				continue
 			}
 			path := filepath.Join(relative, entry.Name())
-			if !includeIgnored && !tracked[path] {
+			if _, ok := tracked[path]; !includeIgnored && !ok {
 				name, err := cstring(filepath.ToSlash(path) + "/")
 				if err != nil {
 					return err
@@ -769,6 +963,41 @@ func (r *Repository) Status(includeIgnored bool) ([]Change, error) {
 		return readableDirectories(repo, index, includeIgnored)
 	})
 	return result, err
+}
+
+// StatusAndIndexAudit inspects full-worktree status and audits all index
+// entries for safety-relevant flags and gitlinks in a single refreshed index
+// pass, validating .git/index once and sharing the native index handle across
+// status, directory checks, and index auditing.
+func (r *Repository) StatusAndIndexAudit(includeIgnored bool) ([]Change, IndexAudit, error) {
+	var changes []Change
+	var audit IndexAudit
+	err := r.call("read status and index audit", func(repo *C.git_repository) error {
+		if err := validateRepositoryIndex(repo); err != nil {
+			return err
+		}
+		restore := encodingComparison(repo)
+		defer restore()
+		var index *C.git_index
+		if err := nativeError("open status index", C.git_repository_index(&index, repo)); err != nil {
+			return err
+		}
+		defer C.git_index_free(index)
+		if err := nativeError("refresh status index", C.git_index_read(index, 1)); err != nil {
+			return err
+		}
+		var err error
+		changes, err = statusWithIndex(repo, index, nil, includeIgnored)
+		if err != nil {
+			return err
+		}
+		if err := readableDirectories(repo, index, includeIgnored); err != nil {
+			return err
+		}
+		audit, err = auditIndex(index)
+		return err
+	})
+	return changes, audit, err
 }
 
 // StatusPaths inspects worktree and index status scoped to literal repository-

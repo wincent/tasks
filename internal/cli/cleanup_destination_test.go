@@ -577,3 +577,54 @@ func TestCleanupUncheckedOutDestinationIsolation(t *testing.T) {
 		}
 	})
 }
+
+func TestDestinationChangesAndRequireCleanAuditErrors(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	commitImplementation(t, root, "file.txt", "hello\n")
+
+	// Clean repository passes both requireClean and destinationChanges.
+	if err := requireClean(repo); err != nil {
+		t.Fatalf("clean requireClean: %v", err)
+	}
+	if staged, err := destinationChanges(repo, destination("main")); err != nil || staged {
+		t.Fatalf("clean destinationChanges = %v, %v; want false, nil", staged, err)
+	}
+
+	// Staged-only change is permitted by destinationChanges (returning staged=true)
+	// and rejected by requireClean.
+	writeSafetyFile(t, filepath.Join(root, "staged.txt"), "staged\n")
+	systemGit(t, root, "add", "staged.txt")
+	if staged, err := destinationChanges(repo, destination("main")); err != nil || !staged {
+		t.Fatalf("staged destinationChanges = %v, %v; want true, nil", staged, err)
+	}
+	if err := requireClean(repo); err == nil || !strings.Contains(err.Error(), "worktree is dirty:") {
+		t.Fatalf("staged requireClean = %v, want dirty error", err)
+	}
+	systemGit(t, root, "reset", "--hard", "HEAD")
+
+	// Assume-unchanged entry is rejected with its exact path by both helpers.
+	systemGit(t, root, "update-index", "--assume-unchanged", "file.txt")
+	if err := requireClean(repo); err == nil || !strings.Contains(err.Error(), `assume-unchanged index entry "file.txt"`) {
+		t.Fatalf("assume-unchanged requireClean = %v", err)
+	}
+	if _, err := destinationChanges(repo, destination("main")); err == nil || !strings.Contains(err.Error(), `assume-unchanged index entry "file.txt"`) {
+		t.Fatalf("assume-unchanged destinationChanges = %v", err)
+	}
+	systemGit(t, root, "update-index", "--no-assume-unchanged", "file.txt")
+
+	// In-progress merge is rejected by both helpers.
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tip := fixtureRevision(t, repo, mainRef)
+	mergeHead := filepath.Join(paths.GitDir, "MERGE_HEAD")
+	writeSafetyFile(t, mergeHead, tip.String()+"\n")
+	if err := requireClean(repo); err == nil || !strings.Contains(err.Error(), "MERGE_HEAD") {
+		t.Fatalf("MERGE_HEAD requireClean = %v", err)
+	}
+	if _, err := destinationChanges(repo, destination("main")); err == nil || !strings.Contains(err.Error(), "MERGE_HEAD") {
+		t.Fatalf("MERGE_HEAD destinationChanges = %v", err)
+	}
+}

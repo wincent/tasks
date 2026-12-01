@@ -528,10 +528,7 @@ func unchangedSource(source checkout) error {
 }
 
 func destinationChanges(repo *git.Repository, target destination) (staged bool, err error) {
-	if err := requireInspectable(repo); err != nil {
-		return false, err
-	}
-	changes, err := repo.Status(false)
+	changes, err := requireInspectable(repo)
 	if err != nil {
 		return false, err
 	}
@@ -545,32 +542,48 @@ func destinationChanges(repo *git.Repository, target destination) (staged bool, 
 }
 
 func requireClean(repo *git.Repository) error {
-	if err := repo.RequireClean(); err != nil {
-		return err
-	}
-	index, err := repo.IndexEntries()
-	if err != nil {
-		return err
-	}
-	return requireInspectableIndex(index)
+	_, err := requireCleanAudit(repo)
+	return err
 }
 
-func requireInspectable(repo *git.Repository) error {
-	if err := repo.RequireIdle(); err != nil {
-		return err
-	}
-	index, err := repo.IndexEntries()
+func requireCleanAudit(repo *git.Repository) (git.IndexAudit, error) {
+	changes, audit, err := repo.StatusAndIndexAudit(false)
 	if err != nil {
-		return err
+		return git.IndexAudit{}, err
 	}
-	return requireInspectableIndex(index)
-}
-
-func requireInspectableIndex(index []git.IndexEntry) error {
-	for _, entry := range index {
-		if entry.AssumeValid {
-			return fmt.Errorf("cannot verify worktree with assume-unchanged index entry %q", entry.Path)
+	if len(changes) != 0 {
+		paths, err := repo.Paths()
+		if err != nil {
+			return git.IndexAudit{}, err
 		}
+		return git.IndexAudit{}, fmt.Errorf("worktree is dirty: %s; commit or move changes before merging", paths.WorkDir)
+	}
+	if err := repo.RequireIdle(); err != nil {
+		return git.IndexAudit{}, err
+	}
+	if err := requireInspectableIndex(audit); err != nil {
+		return git.IndexAudit{}, err
+	}
+	return audit, nil
+}
+
+func requireInspectable(repo *git.Repository) ([]git.Change, error) {
+	if err := repo.RequireIdle(); err != nil {
+		return nil, err
+	}
+	changes, audit, err := repo.StatusAndIndexAudit(false)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireInspectableIndex(audit); err != nil {
+		return nil, err
+	}
+	return changes, nil
+}
+
+func requireInspectableIndex(audit git.IndexAudit) error {
+	if audit.HasAssumeValid {
+		return fmt.Errorf("cannot verify worktree with assume-unchanged index entry %q", audit.AssumeValidPath)
 	}
 	return nil
 }

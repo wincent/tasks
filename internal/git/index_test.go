@@ -297,3 +297,132 @@ func TestFlaggedIndexEntriesFiltersCleanEntries(t *testing.T) {
 		t.Fatalf("FlaggedIndexEntries got %d entries, want %d\ngot:  %+v\nwant: %+v", len(flagged), len(want), flagged[:min(3, len(flagged))], want[:min(3, len(want))])
 	}
 }
+
+func TestAuditIndexReportsFlagsAndGitlinks(t *testing.T) {
+	t.Parallel()
+	r, _ := fixture(t, false)
+
+	// Missing index on unborn repo reports an empty audit without error.
+	audit, err := r.AuditIndex()
+	if err != nil || audit != (IndexAudit{}) {
+		t.Fatalf("missing index AuditIndex = %+v, %v; want zero", audit, err)
+	}
+
+	blob, err := r.WriteBlob([]byte("fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	subCommit := commit(t, r, "submodule-target")
+
+	// Clean index returns zero audit and leaves index bytes untouched.
+	cleanEntries := make([]IndexEntry, 0, 32)
+	for i := range 32 {
+		cleanEntries = append(cleanEntries, IndexEntry{
+			Path: fmt.Sprintf("dir-%02d/clean-%02d.txt", i/4, i),
+			ID:   blob,
+			Mode: 0100644,
+		})
+	}
+	indexPath := sparseIndexFixture(t, r, cleanEntries)
+	before := readFile(t, indexPath)
+	audit, err = r.AuditIndex()
+	if err != nil || audit != (IndexAudit{}) {
+		t.Fatalf("clean AuditIndex = %+v, %v; want zero", audit, err)
+	}
+	if !bytes.Equal(before, readFile(t, indexPath)) {
+		t.Fatal("AuditIndex modified index bytes")
+	}
+
+	// Individual flags and gitlinks are reported accurately without leaking into
+	// unrelated fields.
+	cases := []struct {
+		name    string
+		entries []IndexEntry
+		want    IndexAudit
+	}{
+		{
+			name: "assume-valid-first-path",
+			entries: []IndexEntry{
+				{Path: "a-clean.txt", ID: blob, Mode: 0100644},
+				{Path: "b-first-assumed.txt", ID: blob, Mode: 0100644, AssumeValid: true},
+				{Path: "c-second-assumed.txt", ID: blob, Mode: 0100644, AssumeValid: true},
+			},
+			want: IndexAudit{HasAssumeValid: true, AssumeValidPath: "b-first-assumed.txt"},
+		},
+		{
+			name: "skip-worktree",
+			entries: []IndexEntry{
+				{Path: "a-clean.txt", ID: blob, Mode: 0100644},
+				{Path: "b-skipped.txt", ID: blob, Mode: 0100644, SkipWorktree: true},
+			},
+			want: IndexAudit{HasSkipWorktree: true},
+		},
+		{
+			name: "intent-to-add",
+			entries: []IndexEntry{
+				{Path: "a-clean.txt", ID: blob, Mode: 0100644},
+				{Path: "b-intent.txt", ID: blob, Mode: 0100644, IntentToAdd: true},
+			},
+			want: IndexAudit{HasIntentToAdd: true},
+		},
+		{
+			name: "conflict-stage",
+			entries: []IndexEntry{
+				{Path: "a-clean.txt", ID: blob, Mode: 0100644},
+				{Path: "b-conflict.txt", ID: blob, Mode: 0100644, Stage: 2},
+			},
+			want: IndexAudit{HasConflicts: true},
+		},
+		{
+			name: "gitlink",
+			entries: []IndexEntry{
+				{Path: "a-clean.txt", ID: blob, Mode: 0100644},
+				{Path: "submod", ID: subCommit, Mode: 0160000},
+			},
+			want: IndexAudit{HasGitlink: true},
+		},
+		{
+			name: "combined",
+			entries: []IndexEntry{
+				{Path: "a-clean.txt", ID: blob, Mode: 0100644},
+				{Path: "b-assumed.txt", ID: blob, Mode: 0100644, AssumeValid: true},
+				{Path: "c-conflict.txt", ID: blob, Mode: 0100644, Stage: 1},
+				{Path: "c-conflict.txt", ID: blob, Mode: 0100644, Stage: 3},
+				{Path: "d-intent.txt", ID: blob, Mode: 0100644, IntentToAdd: true},
+				{Path: "e-skipped.txt", ID: blob, Mode: 0100644, SkipWorktree: true},
+				{Path: "f-submod", ID: subCommit, Mode: 0160000},
+			},
+			want: IndexAudit{
+				HasAssumeValid:  true,
+				AssumeValidPath: "b-assumed.txt",
+				HasSkipWorktree: true,
+				HasIntentToAdd:  true,
+				HasConflicts:    true,
+				HasGitlink:      true,
+			},
+		},
+	}
+	for _, tc := range cases {
+		sparseIndexFixture(t, r, tc.entries)
+		got, err := r.AuditIndex()
+		if err != nil {
+			t.Fatalf("%s: AuditIndex error: %v", tc.name, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: AuditIndex = %+v, want %+v", tc.name, got, tc.want)
+		}
+	}
+
+	// Atomically replacing the index on disk is immediately observed.
+	replacement := filepath.Join(filepath.Dir(indexPath), "replacement-audit-index")
+	if err := os.WriteFile(replacement, before, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, indexPath); err != nil {
+		t.Fatal(err)
+	}
+	audit, err = r.AuditIndex()
+	if err != nil || audit != (IndexAudit{}) {
+		t.Fatalf("post-replacement AuditIndex = %+v, %v; want zero", audit, err)
+	}
+}

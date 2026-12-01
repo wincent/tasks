@@ -560,23 +560,15 @@ func cleanMergedWithPreview(repo *git.Repository, entry checkout, cwd string, pr
 	if summary.Head != entry.Head {
 		return errors.New("task checkout has changed")
 	}
-	if err := present.RequireClean(); err != nil {
-		return err
-	}
-	index, err := present.IndexEntries()
+	audit, err := requireCleanAudit(present)
 	if err != nil {
 		return err
 	}
-	if err := requireInspectableIndex(index); err != nil {
-		return err
+	if audit.HasSkipWorktree {
+		return errors.New("index has skip-worktree entries")
 	}
-	for _, file := range index {
-		if file.SkipWorktree {
-			return errors.New("index has skip-worktree entries")
-		}
-		if file.Mode == 0160000 {
-			return errors.New("checkout contains a submodule")
-		}
+	if audit.HasGitlink {
+		return errors.New("checkout contains a submodule")
 	}
 	trees, err := repo.Worktrees()
 	if err != nil {

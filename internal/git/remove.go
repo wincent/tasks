@@ -71,18 +71,12 @@ func (r *Repository) RemoveWorktree(name string, expected Paths, head Head, disc
 	if summary.Head != head {
 		return errors.New("worktree HEAD changed")
 	}
-	entries, err := repo.IndexEntries()
+	changes, audit, err := repo.StatusAndIndexAudit(!discardIgnored)
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		if entry.AssumeValid || entry.SkipWorktree {
-			return errors.New("worktree has assume-unchanged or skip-worktree index entries")
-		}
-	}
-	changes, err := repo.Status(!discardIgnored)
-	if err != nil {
-		return err
+	if audit.HasAssumeValid || audit.HasSkipWorktree {
+		return errors.New("worktree has assume-unchanged or skip-worktree index entries")
 	}
 	if len(changes) > 0 {
 		return fmt.Errorf("worktree has %s; preserve local changes before cleanup", DescribeChanges(changes))

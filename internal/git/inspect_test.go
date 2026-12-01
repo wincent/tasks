@@ -1502,3 +1502,222 @@ func TestStatusAndIndexFlagsScopedAndFresh(t *testing.T) {
 		t.Fatalf("stale StatusAndIndexFlags after index replacement: changes=%+v flagged=%+v", changes, flagged)
 	}
 }
+
+func TestStatusAndIndexAuditSinglePassFreshAndReadOnly(t *testing.T) {
+	t.Parallel()
+	r, root := fixture(t, false)
+	blob, err := r.WriteBlob([]byte("fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherBlob, err := r.WriteBlob([]byte("staged"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	subCommit := commit(t, r, "submod-target")
+	tree, err := r.WriteTree([]TreeEntry{
+		{Name: "assumed.txt", ID: blob, Mode: 0100644},
+		{Name: "clean.txt", ID: blob, Mode: 0100644},
+		{Name: "conflict.txt", ID: blob, Mode: 0100644},
+		{Name: "skipped-absent.txt", ID: blob, Mode: 0100644},
+		{Name: "skipped-staged.txt", ID: blob, Mode: 0100644},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tip, err := r.WriteCommit(tree, nil, testSignature, testSignature, "seed\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish(t, r, "refs/heads/main", tip, ID{})
+	checkoutInitial(t, r, tip)
+
+	// Clean checkout returns empty changes and zero audit without touching index.
+	paths, err := r.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexPath := filepath.Join(paths.GitDir, "index")
+	cleanIndexBytes := readFile(t, indexPath)
+	changes, audit, err := r.StatusAndIndexAudit(false)
+	if err != nil || len(changes) != 0 || audit != (IndexAudit{}) {
+		t.Fatalf("clean StatusAndIndexAudit: changes=%+v audit=%+v err=%v", changes, audit, err)
+	}
+	if !bytes.Equal(cleanIndexBytes, readFile(t, indexPath)) {
+		t.Fatal("clean StatusAndIndexAudit changed index bytes")
+	}
+
+	// Populate every safety-relevant flag plus gitlink and ignored/untracked files.
+	sparseIndexFixture(t, r, []IndexEntry{
+		{Path: "assumed.txt", ID: blob, Mode: 0100644, AssumeValid: true},
+		{Path: "clean.txt", ID: blob, Mode: 0100644},
+		{Path: "conflict.txt", ID: blob, Mode: 0100644, Stage: 2},
+		{Path: "intent.txt", ID: blob, Mode: 0100644, IntentToAdd: true},
+		{Path: "skipped-absent.txt", ID: blob, Mode: 0100644, SkipWorktree: true},
+		{Path: "skipped-staged.txt", ID: otherBlob, Mode: 0100644, SkipWorktree: true},
+		{Path: "submod", ID: subCommit, Mode: 0160000},
+	})
+	if err := os.Remove(filepath.Join(root, "skipped-absent.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, "skipped-staged.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(paths.CommonDir, "info"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("ignored.txt\n"))
+	writeFile(t, filepath.Join(root, "ignored.txt"), []byte("keep"))
+	writeFile(t, filepath.Join(root, "assumed.txt"), []byte("hidden local edit"))
+	before := readFile(t, indexPath)
+
+	wantAudit := IndexAudit{
+		HasAssumeValid:  true,
+		AssumeValidPath: "assumed.txt",
+		HasSkipWorktree: true,
+		HasIntentToAdd:  true,
+		HasConflicts:    true,
+		HasGitlink:      true,
+	}
+	changesFalse, auditFalse, err := r.StatusAndIndexAudit(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if auditFalse != wantAudit {
+		t.Fatalf("StatusAndIndexAudit(false) audit = %+v, want %+v", auditFalse, wantAudit)
+	}
+	statusFalse, err := r.Status(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(changesFalse, statusFalse) {
+		t.Fatalf("StatusAndIndexAudit(false) changes = %+v, Status(false) = %+v", changesFalse, statusFalse)
+	}
+
+	changesTrue, auditTrue, err := r.StatusAndIndexAudit(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if auditTrue != wantAudit {
+		t.Fatalf("StatusAndIndexAudit(true) audit = %+v, want %+v", auditTrue, wantAudit)
+	}
+	statusTrue, err := r.Status(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(changesTrue, statusTrue) {
+		t.Fatalf("StatusAndIndexAudit(true) changes = %+v, Status(true) = %+v", changesTrue, statusTrue)
+	}
+	if !bytes.Equal(before, readFile(t, indexPath)) {
+		t.Fatal("StatusAndIndexAudit modified index bytes")
+	}
+
+	// Atomically replacing the on-disk index while the handle stays open is
+	// immediately visible to StatusAndIndexAudit.
+	replacement := filepath.Join(filepath.Dir(indexPath), "replacement-audit")
+	writeFile(t, replacement, cleanIndexBytes)
+	if err := os.Rename(replacement, indexPath); err != nil {
+		t.Fatal(err)
+	}
+	_, auditAfter, err := r.StatusAndIndexAudit(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if auditAfter != (IndexAudit{}) {
+		t.Fatalf("stale StatusAndIndexAudit after index replacement: %+v", auditAfter)
+	}
+}
+
+func TestReadableDirectoriesTrackedSlabGrowthAndUnreadableNested(t *testing.T) {
+	t.Parallel()
+	r, root := fixture(t, false)
+	blob, err := r.WriteBlob([]byte("data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a tree with > 100 unique tracked directories (exercising C hash table
+	// growth past initial cap 64 and packed slab realloc past 1024 bytes),
+	// multiple sibling files per directory (exercising the last_dir fast path),
+	// shared ancestor chains, and root-level files.
+	const groups = 40
+	var rootEntries []TreeEntry
+	rootEntries = append(rootEntries, TreeEntry{Name: "root-a.txt", ID: blob, Mode: 0100644})
+	rootEntries = append(rootEntries, TreeEntry{Name: "root-b.txt", ID: blob, Mode: 0100644})
+	for g := range groups {
+		leaf, err := r.WriteTree([]TreeEntry{
+			{Name: "one.txt", ID: blob, Mode: 0100644},
+			{Name: "two.txt", ID: blob, Mode: 0100644},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mid, err := r.WriteTree([]TreeEntry{
+			{Name: fmt.Sprintf("sub-a-%02d", g), ID: leaf, Mode: 0040000},
+			{Name: fmt.Sprintf("sub-b-%02d", g), ID: leaf, Mode: 0040000},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rootEntries = append(rootEntries, TreeEntry{
+			Name: fmt.Sprintf("dir-long-prefix-%02d", g),
+			ID:   mid,
+			Mode: 0040000,
+		})
+	}
+	tree, err := r.WriteTree(rootEntries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tip, err := r.WriteCommit(tree, nil, testSignature, testSignature, "wide tree\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish(t, r, "refs/heads/main", tip, ID{})
+	checkoutInitial(t, r, tip)
+
+	paths, err := r.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(paths.CommonDir, "info"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Ignore all tracked subtrees and an untracked hidden directory.
+	writeFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("dir-long-prefix-*/\nuntracked-hidden/\n"))
+
+	// Unreadable untracked ignored directory is skipped when includeIgnored=false,
+	// but caught when includeIgnored=true.
+	untrackedHidden := filepath.Join(root, "untracked-hidden")
+	if err := os.Mkdir(untrackedHidden, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(untrackedHidden, "secret"), []byte("keep"))
+	if err := os.Chmod(untrackedHidden, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(untrackedHidden, 0700) })
+	if _, err := os.ReadDir(untrackedHidden); err == nil {
+		t.Skip("host can read mode-000 directories; unreadable-directory behavior cannot be exercised")
+	}
+	if changes, audit, err := r.StatusAndIndexAudit(false); err != nil || len(changes) != 0 || audit != (IndexAudit{}) {
+		t.Fatalf("StatusAndIndexAudit(false) with untracked ignored hidden dir: changes=%+v audit=%+v err=%v", changes, audit, err)
+	}
+	if _, _, err := r.StatusAndIndexAudit(true); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("StatusAndIndexAudit(true) did not reject unreadable ignored dir: %v", err)
+	}
+
+	// Unreadable tracked directory near the end of the grown hash table/slab
+	// must still be inspected even though its ancestor matches an ignore rule.
+	trackedLeaf := filepath.Join(root, fmt.Sprintf("dir-long-prefix-%02d", groups-1), fmt.Sprintf("sub-b-%02d", groups-1))
+	if err := os.Chmod(trackedLeaf, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(trackedLeaf, 0700) })
+	if _, err := r.Status(false); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("Status(false) missed unreadable tracked dir after slab growth: %v", err)
+	}
+	if _, _, err := r.StatusAndIndexAudit(false); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("StatusAndIndexAudit(false) missed unreadable tracked dir after slab growth: %v", err)
+	}
+}
