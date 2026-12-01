@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/wincent/tasks/internal/git"
 )
@@ -19,8 +20,16 @@ import (
 // config --worktree, mv, or conflict resolution).
 func systemGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
+	return systemGitEnv(t, dir, nil, args...)
+}
+
+func systemGitEnv(t *testing.T, dir string, env []string, args ...string) string {
+	t.Helper()
 	cmd := exec.Command("git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"}, args...)...)
 	cmd.Dir = dir
+	if env != nil {
+		cmd.Env = env
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
@@ -338,6 +347,11 @@ func stageFixtureFiles(t *testing.T, repo *git.Repository, names ...string) {
 // simulating an external Git writer should still use the Git CLI.
 func commitFixtureFiles(t *testing.T, dir, message string, names ...string) git.ID {
 	t.Helper()
+	return commitFixtureFilesAt(t, dir, message, time.Time{}, names...)
+}
+
+func commitFixtureFilesAt(t *testing.T, dir, message string, when time.Time, names ...string) git.ID {
+	t.Helper()
 	repo := openFixtureRepo(t, dir)
 	if err := repo.RequireIdle(); err != nil {
 		t.Fatal(err)
@@ -354,6 +368,10 @@ func commitFixtureFiles(t *testing.T, dir, message string, names ...string) git.
 	who, err := repo.Signatures()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !when.IsZero() {
+		who.Author.When = when
+		who.Committer.When = when
 	}
 	id, err := repo.WriteCommit(tree, []git.ID{head.ID}, who.Author, who.Committer, message+"\n")
 	if err != nil {

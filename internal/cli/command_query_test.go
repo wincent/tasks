@@ -59,6 +59,7 @@ func TestQueryPreservesCommandFilters(t *testing.T) {
 }
 
 func TestQueryUpdatedUsesCommittedRecordHistory(t *testing.T) {
+	t.Parallel()
 	repo, root := fixture(t)
 	metadata := filepath.Join(root, "tasks")
 	run(t, root, "init")
@@ -66,10 +67,12 @@ func TestQueryUpdatedUsesCommittedRecordHistory(t *testing.T) {
 	// Use Git-authored history to check committer dates and rename tracking.
 	commit := func(date, message string) {
 		t.Helper()
-		t.Setenv("GIT_COMMITTER_DATE", date+"T22:00:00-04:00") // next UTC day
-		t.Setenv("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z")
-		systemGit(t, metadata, "add", "-A")
-		systemGit(t, metadata, "commit", "-m", message)
+		env := withEnv(nil,
+			"GIT_COMMITTER_DATE="+date+"T22:00:00-04:00", // next UTC day
+			"GIT_AUTHOR_DATE=2020-01-01T00:00:00Z",
+		)
+		systemGitEnv(t, metadata, env, "add", "-A")
+		systemGitEnv(t, metadata, env, "commit", "-m", message)
 	}
 	wantDay := func(day string) {
 		t.Helper()
@@ -91,14 +94,13 @@ func TestQueryUpdatedUsesCommittedRecordHistory(t *testing.T) {
 	writeSafetyFile(t, filepath.Join(metadata, second), "Status: open\n\nLocal edit\n")
 	wantDay("2024-03-02")
 	writeSafetyFile(t, filepath.Join(metadata, second), "Status: open\n\nCommitted edit\n")
-	t.Setenv("GIT_COMMITTER_DATE", "2024-04-01T00:00:00Z")
 	run(t, root, "archive", "1")
 	wantDay("2024-03-02")
 	fixtureRemoveWorktree(t, repo, metadata)
 	wantDay("2024-03-02")
 	run(t, root, "unarchive", "1")
 	wantDay("2024-03-02")
-	if got := run(t, root, "search", "export", "--query", "updated:2024-04"); got != "" {
+	if got := run(t, root, "search", "export", "--query", "updated:today"); got != "" {
 		t.Fatalf("an archive move counted as an update: %q", got)
 	}
 
@@ -327,6 +329,7 @@ func TestQueryArchivePreviewAndApply(t *testing.T) {
 }
 
 func TestQueryArchiveProspectiveBatch(t *testing.T) {
+	t.Parallel()
 	repo, root := fixture(t)
 	metadata := filepath.Join(root, "tasks")
 	var names []string
@@ -335,8 +338,7 @@ func TestQueryArchiveProspectiveBatch(t *testing.T) {
 		writeSafetyFile(t, path, "Status: merged\n")
 		names = append(names, filepath.Base(path))
 	}
-	t.Setenv("GIT_COMMITTER_DATE", "2024-03-01T00:00:00Z")
-	commitFixtureFiles(t, metadata, "mark merged", names...)
+	commitFixtureFilesAt(t, metadata, "mark merged", time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), names...)
 	fixtureRemoveWorktree(t, repo, metadata)
 	out, err := archiveAtPrompt(t, root, func(_ context.CancelFunc, input io.Writer) {
 		if _, err := io.WriteString(input, "yes\n"); err != nil {
@@ -380,20 +382,23 @@ func TestQueryUpdatedReportsShallowHistory(t *testing.T) {
 }
 
 func TestQueryUpdatedBatchedSelectionAndShortCircuit(t *testing.T) {
+	t.Parallel()
 	_, root := fixture(t)
 	metadata := filepath.Join(root, "tasks")
 	run(t, root, "init")
 	commitAt := func(date, file, content, msg string) {
 		t.Helper()
+		when, err := time.Parse(time.RFC3339, date)
+		if err != nil {
+			t.Fatal(err)
+		}
 		writeSafetyFile(t, filepath.Join(metadata, file), content)
-		t.Setenv("GIT_COMMITTER_DATE", date)
-		commitFixtureFiles(t, metadata, msg, file)
+		commitFixtureFilesAt(t, metadata, msg, when, file)
 	}
 	commitAt("2024-01-10T12:00:00Z", "EXAMPLE-1 Old merged.md", "Status: merged\n", "one")
 	commitAt("2024-02-10T12:00:00Z", "EXAMPLE-2 Mid merged.md", "Status: merged\n", "two")
 	commitAt("2024-03-10T12:00:00Z", "EXAMPLE-3 Recent open.md", "Status: open\n", "three")
 	commitAt("2024-01-15T12:00:00Z", "EXAMPLE-4 Archived old.md", "Status: done\n", "four")
-	t.Setenv("GIT_COMMITTER_DATE", "2024-04-01T00:00:00Z")
 	run(t, root, "archive", "4")
 	// Uncommitted ticket: short-circuiting predicates must not trigger a
 	// batched history error for it, while reaching updated: must still fail.
@@ -404,6 +409,9 @@ func TestQueryUpdatedBatchedSelectionAndShortCircuit(t *testing.T) {
 	want := "EXAMPLE-1\tmerged\tOld merged\nEXAMPLE-4\tdone\tArchived old (archived)\n"
 	if got != want {
 		t.Fatalf("batched list = %q, want %q", got, want)
+	}
+	if got := run(t, root, "list", "all", "--include-archived", "-q", "status:done AND updated:today"); got != "" {
+		t.Fatalf("an archive move counted as an update: %q", got)
 	}
 	// Pattern filter in search excludes EXAMPLE-5 before prefetch.
 	got = run(t, root, "search", "merged", "--status", "all", "-q", "updated:>=2024-02-01")

@@ -226,8 +226,11 @@ func run(t *testing.T, root string, args ...string) string {
 	return out
 }
 func invoke(root, input string, args ...string) (string, string, error) {
+	return invokeEnv(root, input, nil, args...)
+}
+func invokeEnv(root, input string, env []string, args ...string) (string, string, error) {
 	var out, diagnostic bytes.Buffer
-	err := Run(context.Background(), root, args, IO{In: strings.NewReader(input), Out: &out, Err: &diagnostic})
+	err := Run(context.Background(), root, args, IO{In: strings.NewReader(input), Out: &out, Err: &diagnostic, Env: env})
 	return out.String(), diagnostic.String(), err
 }
 func fails(t *testing.T, root, contains string, args ...string) {

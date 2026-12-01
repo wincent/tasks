@@ -18,6 +18,7 @@ import (
 )
 
 func TestShRunsCommandInTaskCheckout(t *testing.T) {
+	t.Parallel()
 	repo, root := fixture(t)
 	run(t, root, "create", "Inspect the checkout", "--body", "Fixture")
 	base, err := repo.ResolveCommit(mainRef)
@@ -51,11 +52,11 @@ printf '<%s>\n' "$@"
 	}
 	defer lock.Close()
 
-	t.Setenv("SH_TEST_VALUE", "inherited")
+	env := withEnv(nil, "SH_TEST_VALUE=inherited")
 	argv := []string{"./print args", "--help", "--worktree", "--", "", "a b", "$HOME; pwd"}
 	want := worktree + "\ninherited\n<--help>\n<--worktree>\n<-->\n<>\n<a b>\n<$HOME; pwd>\n"
 	for _, args := range [][]string{{"sh", "1", "--"}, {"sh", "example-1"}} {
-		out, diagnostic, err := invoke(root, "from stdin\n", append(args, argv...)...)
+		out, diagnostic, err := invokeEnv(root, "from stdin\n", env, append(args, argv...)...)
 		if err != nil || out != want || diagnostic != "input: from stdin\n" {
 			t.Errorf("%v: stdout %q, stderr %q, error %v", args, out, diagnostic, err)
 		}
