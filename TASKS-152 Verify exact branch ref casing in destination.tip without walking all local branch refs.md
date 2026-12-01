@@ -1,6 +1,6 @@
 # TASKS-152: Verify exact branch ref casing in destination.tip without walking all local branch refs
 
-Status: open
+Status: active
 
 ## Description
 
