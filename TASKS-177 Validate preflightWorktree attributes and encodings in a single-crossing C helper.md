@@ -1,6 +1,6 @@
 # TASKS-177: Validate preflightWorktree attributes and encodings in a single-crossing C helper
 
-Status: active
+Status: blocked
 
 ## Description
 
