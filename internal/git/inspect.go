@@ -8,7 +8,7 @@ package git
 #include <string.h>
 
 static int task_status_paths(git_status_list **out, git_repository *repo,
-                             int ignored, char **paths, size_t count) {
+                             int ignored, int literal, char **paths, size_t count) {
     git_status_options options = GIT_STATUS_OPTIONS_INIT;
     options.show = GIT_STATUS_SHOW_INDEX_AND_WORKDIR;
     options.flags = GIT_STATUS_OPT_INCLUDE_UNTRACKED |
@@ -17,7 +17,9 @@ static int task_status_paths(git_status_list **out, git_repository *repo,
     if (ignored) options.flags |= GIT_STATUS_OPT_INCLUDE_IGNORED |
         GIT_STATUS_OPT_RECURSE_IGNORED_DIRS;
     if (count > 0) {
-        options.flags |= GIT_STATUS_OPT_DISABLE_PATHSPEC_MATCH;
+        if (literal) {
+            options.flags |= GIT_STATUS_OPT_DISABLE_PATHSPEC_MATCH;
+        }
         options.pathspec.strings = paths;
         options.pathspec.count = count;
     }
@@ -283,6 +285,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -963,6 +966,17 @@ func readableDirectories(repo *C.git_repository, index *C.git_index, includeIgno
 	return visit("")
 }
 
+func checkDirectoryExecutable(clean string) error {
+	dot := clean + string(filepath.Separator) + "."
+	if strings.HasSuffix(clean, string(filepath.Separator)) {
+		dot = clean + "."
+	}
+	if _, err := os.Lstat(dot); err != nil {
+		return fmt.Errorf("inspect worktree directories: %w", err)
+	}
+	return nil
+}
+
 func checkDirectoryReadable(path string) error {
 	clean := filepath.Clean(path)
 	f, err := os.Open(clean)
@@ -977,14 +991,27 @@ func checkDirectoryReadable(path string) error {
 	if closeErr != nil {
 		return fmt.Errorf("inspect worktree directories: %w", closeErr)
 	}
-	dot := clean + string(filepath.Separator) + "."
-	if strings.HasSuffix(clean, string(filepath.Separator)) {
-		dot = clean + "."
+	return checkDirectoryExecutable(clean)
+}
+
+func readDirectoryChecked(path string) ([]os.DirEntry, error) {
+	clean := filepath.Clean(path)
+	f, err := os.Open(clean)
+	if err != nil {
+		return nil, fmt.Errorf("inspect worktree directories: %w", err)
 	}
-	if _, err := os.Lstat(dot); err != nil {
-		return fmt.Errorf("inspect worktree directories: %w", err)
+	entries, readErr := f.ReadDir(-1)
+	closeErr := f.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("inspect worktree directories: %w", readErr)
 	}
-	return nil
+	if closeErr != nil {
+		return nil, fmt.Errorf("inspect worktree directories: %w", closeErr)
+	}
+	if err := checkDirectoryExecutable(clean); err != nil {
+		return nil, err
+	}
+	return entries, nil
 }
 
 func directoryHasTrackedEntries(index *C.git_index, slashDir string) (bool, error) {
@@ -1017,10 +1044,55 @@ func directoryIsIgnored(repo *C.git_repository, slashDir string) (bool, error) {
 	return ignored != 0, nil
 }
 
-func readablePathDirectories(repo *C.git_repository, index *C.git_index, paths []string, includeIgnored bool) error {
+const (
+	dirReadBatchThreshold       = 8
+	statusPathsLiteralThreshold = 64
+)
+
+type dirListing struct {
+	dirs    map[string]struct{}
+	nonDirs map[string]struct{}
+}
+
+func listingFromEntries(entries []os.DirEntry) dirListing {
+	listing := dirListing{
+		nonDirs: make(map[string]struct{}, len(entries)),
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() {
+			if listing.dirs == nil {
+				listing.dirs = make(map[string]struct{})
+			}
+			listing.dirs[name] = struct{}{}
+		} else {
+			listing.nonDirs[name] = struct{}{}
+		}
+	}
+	return listing
+}
+
+func readablePathDirectories(repo *C.git_repository, index *C.git_index, paths []string, includeIgnored bool) (map[string]struct{}, error) {
 	root := filepath.Clean(C.GoString(C.git_repository_workdir(repo)))
-	if err := checkDirectoryReadable(root); err != nil {
-		return err
+	childCount := make(map[string]int)
+	for _, p := range paths {
+		parent := ""
+		if slash := strings.LastIndexByte(p, '/'); slash >= 0 {
+			parent = p[:slash]
+		}
+		childCount[parent]++
+	}
+	listings := make(map[string]dirListing)
+	if childCount[""] >= dirReadBatchThreshold || len(paths) > statusPathsLiteralThreshold {
+		entries, err := readDirectoryChecked(root)
+		if err != nil {
+			return nil, err
+		}
+		listings[""] = listingFromEntries(entries)
+	} else {
+		if err := checkDirectoryReadable(root); err != nil {
+			return nil, err
+		}
 	}
 	checked := make(map[string]bool)
 	recursed := make(map[string]bool)
@@ -1030,19 +1102,27 @@ func readablePathDirectories(repo *C.git_repository, index *C.git_index, paths [
 			return nil
 		}
 		recursed[slashDir] = true
-		full := filepath.Join(root, filepath.FromSlash(slashDir))
-		if err := checkDirectoryReadable(full); err != nil {
-			return err
-		}
-		entries, err := os.ReadDir(full)
-		if err != nil {
-			return fmt.Errorf("inspect worktree directories: %w", err)
-		}
-		for _, entry := range entries {
-			if !entry.IsDir() || entry.Name() == ".git" {
-				continue
+		var subdirs []string
+		if listing, ok := listings[slashDir]; ok {
+			for name := range listing.dirs {
+				if name != ".git" {
+					subdirs = append(subdirs, name)
+				}
 			}
-			child := slashDir + "/" + entry.Name()
+		} else {
+			full := filepath.Join(root, filepath.FromSlash(slashDir))
+			entries, err := readDirectoryChecked(full)
+			if err != nil {
+				return err
+			}
+			for _, entry := range entries {
+				if entry.IsDir() && entry.Name() != ".git" {
+					subdirs = append(subdirs, entry.Name())
+				}
+			}
+		}
+		for _, name := range subdirs {
+			child := slashDir + "/" + name
 			if !includeIgnored {
 				tracked, err := directoryHasTrackedEntries(index, child)
 				if err != nil {
@@ -1066,77 +1146,115 @@ func readablePathDirectories(repo *C.git_repository, index *C.git_index, paths [
 	}
 
 	for _, p := range paths {
-		parts := strings.Split(p, "/")
 		skipped := false
-		for i := 0; i < len(parts)-1; i++ {
-			dir := strings.Join(parts[:i+1], "/")
+		for i := strings.IndexByte(p, '/'); i >= 0; {
+			dir := p[:i]
 			if ok, seen := checked[dir]; seen {
 				if !ok {
 					skipped = true
 					break
 				}
-				continue
-			}
-			full := filepath.Join(root, filepath.FromSlash(dir))
-			info, err := os.Lstat(full)
-			if errors.Is(err, os.ErrNotExist) {
-				checked[dir] = false
-				skipped = true
-				break
-			}
-			if err != nil {
-				return fmt.Errorf("inspect worktree directories: %w", err)
-			}
-			if !info.IsDir() {
-				checked[dir] = false
-				skipped = true
-				break
-			}
-			if !includeIgnored {
-				tracked, err := directoryHasTrackedEntries(index, dir)
+			} else {
+				full := filepath.Join(root, filepath.FromSlash(dir))
+				info, err := os.Lstat(full)
+				if errors.Is(err, os.ErrNotExist) {
+					checked[dir] = false
+					skipped = true
+					break
+				}
 				if err != nil {
-					return err
+					return nil, fmt.Errorf("inspect worktree directories: %w", err)
 				}
-				if !tracked {
-					ignored, err := directoryIsIgnored(repo, dir)
+				if !info.IsDir() {
+					checked[dir] = false
+					skipped = true
+					break
+				}
+				if !includeIgnored {
+					tracked, err := directoryHasTrackedEntries(index, dir)
 					if err != nil {
-						return err
+						return nil, err
 					}
-					if ignored {
-						checked[dir] = false
-						skipped = true
-						break
+					if !tracked {
+						ignored, err := directoryIsIgnored(repo, dir)
+						if err != nil {
+							return nil, err
+						}
+						if ignored {
+							checked[dir] = false
+							skipped = true
+							break
+						}
 					}
 				}
+				if childCount[dir] >= dirReadBatchThreshold {
+					entries, err := readDirectoryChecked(full)
+					if err != nil {
+						return nil, err
+					}
+					listings[dir] = listingFromEntries(entries)
+				} else {
+					if err := checkDirectoryReadable(full); err != nil {
+						return nil, err
+					}
+				}
+				checked[dir] = true
 			}
-			if err := checkDirectoryReadable(full); err != nil {
-				return err
+			next := strings.IndexByte(p[i+1:], '/')
+			if next < 0 {
+				break
 			}
-			checked[dir] = true
+			i += 1 + next
 		}
 		if skipped {
 			continue
 		}
-		full := filepath.Join(root, filepath.FromSlash(p))
-		info, err := os.Lstat(full)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
+		parent := ""
+		base := p
+		if slash := strings.LastIndexByte(p, '/'); slash >= 0 {
+			parent = p[:slash]
+			base = p[slash+1:]
 		}
-		if err != nil {
-			return fmt.Errorf("inspect worktree directories: %w", err)
+		isDir := false
+		if listing, hasListing := listings[parent]; hasListing {
+			if _, ok := listing.dirs[base]; ok {
+				isDir = true
+			} else if _, ok := listing.nonDirs[base]; ok {
+				isDir = false
+			} else if len(listing.dirs) > 0 {
+				full := filepath.Join(root, filepath.FromSlash(p))
+				info, err := os.Lstat(full)
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				if err != nil {
+					return nil, fmt.Errorf("inspect worktree directories: %w", err)
+				}
+				isDir = info.IsDir()
+			}
+		} else {
+			full := filepath.Join(root, filepath.FromSlash(p))
+			info, err := os.Lstat(full)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("inspect worktree directories: %w", err)
+			}
+			isDir = info.IsDir()
 		}
-		if !info.IsDir() {
+		if !isDir {
 			continue
 		}
 		if !includeIgnored {
 			tracked, err := directoryHasTrackedEntries(index, p)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if !tracked {
 				ignored, err := directoryIsIgnored(repo, p)
 				if err != nil {
-					return err
+					return nil, err
 				}
 				if ignored {
 					continue
@@ -1144,10 +1262,283 @@ func readablePathDirectories(repo *C.git_repository, index *C.git_index, paths [
 			}
 		}
 		if err := visitSubtree(p); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return listings[""].dirs, nil
+}
+
+func pruneCoveredPaths(order []string, set map[string]struct{}) []string {
+	result := make([]string, 0, len(order))
+	for _, p := range order {
+		covered := false
+		for i := strings.IndexByte(p, '/'); i >= 0; {
+			if _, ok := set[p[:i]]; ok {
+				covered = true
+				break
+			}
+			next := strings.IndexByte(p[i+1:], '/')
+			if next < 0 {
+				break
+			}
+			i += 1 + next
+		}
+		if !covered {
+			result = append(result, p)
+		}
+	}
+	return result
+}
+
+func escapePathspecLiteral(s string) string {
+	if !strings.ContainsAny(s, `\*?[]`) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 4)
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\', '*', '?', '[', ']':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func prefixCollidesWithExcluded(prefix string, excludedLower []string) bool {
+	if prefix == "" {
+		return len(excludedLower) > 0
+	}
+	lower := strings.ToLower(prefix)
+	for _, dir := range excludedLower {
+		if strings.HasPrefix(dir, lower) {
+			return true
+		}
+	}
+	return false
+}
+
+func partitionRootPrefixes(rootFiles []string, excluded []string, budget int) ([]string, bool) {
+	if budget <= 0 {
+		return nil, false
+	}
+	excludedLower := make([]string, len(excluded))
+	for i, dir := range excluded {
+		excludedLower[i] = strings.ToLower(dir)
+	}
+	patterns := make([]string, 0, min(budget, len(rootFiles)))
+	var split func(prefix string, names []string) bool
+	split = func(prefix string, names []string) bool {
+		if len(names) == 0 {
+			return true
+		}
+		if !prefixCollidesWithExcluded(prefix, excludedLower) {
+			if len(patterns) >= budget {
+				return false
+			}
+			patterns = append(patterns, escapePathspecLiteral(prefix)+"*")
+			return true
+		}
+		var exact []string
+		buckets := make(map[string][]string)
+		bucketOrder := make([]string, 0)
+		for _, name := range names {
+			if len(name) == len(prefix) {
+				exact = append(exact, name)
+				continue
+			}
+			_, size := utf8.DecodeRuneInString(name[len(prefix):])
+			next := name[:len(prefix)+size]
+			if _, ok := buckets[next]; !ok {
+				bucketOrder = append(bucketOrder, next)
+			}
+			buckets[next] = append(buckets[next], name)
+		}
+		for _, name := range exact {
+			if len(patterns) >= budget {
+				return false
+			}
+			patterns = append(patterns, escapePathspecLiteral(name))
+		}
+		for _, next := range bucketOrder {
+			if !split(next, buckets[next]) {
+				return false
+			}
+		}
+		return true
+	}
+	if !split("", rootFiles) {
+		return nil, false
+	}
+	return patterns, true
+}
+
+func compactStatusScanPaths(unique []string, rootDirs map[string]struct{}) ([]string, bool, bool) {
+	if len(unique) <= statusPathsLiteralThreshold {
+		return unique, false, false
+	}
+	parentSet := make(map[string]struct{})
+	parentOrder := make([]string, 0)
+	for _, p := range unique {
+		candidate := p
+		if slash := strings.LastIndexByte(p, '/'); slash >= 0 {
+			candidate = p[:slash]
+		}
+		if _, seen := parentSet[candidate]; !seen {
+			parentSet[candidate] = struct{}{}
+			parentOrder = append(parentOrder, candidate)
+		}
+	}
+	compacted := pruneCoveredPaths(parentOrder, parentSet)
+	if len(compacted) <= statusPathsLiteralThreshold {
+		return compacted, false, true
+	}
+
+	topSet := make(map[string]struct{})
+	topOrder := make([]string, 0)
+	for _, p := range compacted {
+		candidate := p
+		if slash := strings.IndexByte(p, '/'); slash >= 0 {
+			candidate = p[:slash]
+		}
+		if _, seen := topSet[candidate]; !seen {
+			topSet[candidate] = struct{}{}
+			topOrder = append(topOrder, candidate)
+		}
+	}
+	if len(topOrder) <= statusPathsLiteralThreshold {
+		return topOrder, false, true
+	}
+
+	// Level 3: group root-level file names into compact glob prefix patterns
+	// that exclude unrequested top-level directories (such as storage/) so
+	// libgit2 prunes them instead of walking or opening files inside them.
+	dirSpecs := make([]string, 0)
+	rootFiles := make([]string, 0, len(compacted))
+	for _, p := range compacted {
+		if strings.IndexByte(p, '/') >= 0 {
+			dirSpecs = append(dirSpecs, p)
+			continue
+		}
+		if _, isDir := rootDirs[p]; isDir {
+			dirSpecs = append(dirSpecs, p)
+			continue
+		}
+		rootFiles = append(rootFiles, p)
+	}
+	tryPrefixScan := func(specs []string) ([]string, bool) {
+		if len(specs) >= statusPathsLiteralThreshold {
+			return nil, false
+		}
+		dirSpecSet := make(map[string]struct{}, len(specs))
+		for _, d := range specs {
+			dirSpecSet[d] = struct{}{}
+		}
+		excluded := make([]string, 0, len(rootDirs))
+		for dir := range rootDirs {
+			if dir == ".git" {
+				continue
+			}
+			if _, requested := dirSpecSet[dir]; !requested {
+				excluded = append(excluded, dir)
+			}
+		}
+		if len(excluded) == 0 {
+			return nil, false
+		}
+		rootPatterns, ok := partitionRootPrefixes(rootFiles, excluded, statusPathsLiteralThreshold-len(specs))
+		if !ok {
+			return nil, false
+		}
+		scan := make([]string, 0, len(specs)+len(rootPatterns))
+		for _, d := range specs {
+			scan = append(scan, escapePathspecLiteral(d))
+		}
+		scan = append(scan, rootPatterns...)
+		return scan, true
+	}
+
+	if len(rootFiles) > 0 && len(rootDirs) > 0 {
+		if scan, ok := tryPrefixScan(dirSpecs); ok {
+			return scan, true, true
+		}
+		// If narrow subdirectory specs left insufficient budget for root
+		// prefixes, collapse dirSpecs to top-level directories and retry so
+		// unrelated directories like storage/ remain excluded.
+		seen := make(map[string]struct{}, len(dirSpecs))
+		collapsed := make([]string, 0, len(dirSpecs))
+		for _, p := range dirSpecs {
+			top := p
+			if slash := strings.IndexByte(p, '/'); slash >= 0 {
+				top = p[:slash]
+			}
+			if _, ok := seen[top]; !ok {
+				seen[top] = struct{}{}
+				collapsed = append(collapsed, top)
+			}
+		}
+		if len(collapsed) < len(dirSpecs) {
+			if scan, ok := tryPrefixScan(collapsed); ok {
+				return scan, true, true
+			}
+		}
+	}
+
+	return nil, false, true
+}
+
+func matchesLiteralPaths(path string, exact map[string]struct{}) bool {
+	if _, ok := exact[path]; ok {
+		return true
+	}
+	for i := strings.IndexByte(path, '/'); i >= 0; {
+		if _, ok := exact[path[:i]]; ok {
+			return true
+		}
+		next := strings.IndexByte(path[i+1:], '/')
+		if next < 0 {
+			break
+		}
+		i += 1 + next
+	}
+	return false
+}
+
+func filterChangesByLiteralPaths(changes []Change, paths []string) []Change {
+	if len(changes) == 0 {
+		return nil
+	}
+	exact := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		exact[p] = struct{}{}
+	}
+	filtered := make([]Change, 0, min(len(changes), len(paths)))
+	for _, change := range changes {
+		if matchesLiteralPaths(change.Path, exact) {
+			filtered = append(filtered, change)
+		}
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	return filtered
+}
+
+func statusPathsWithIndex(repo *C.git_repository, index *C.git_index, unique []string, includeIgnored bool) ([]Change, error) {
+	rootDirs, err := readablePathDirectories(repo, index, unique, includeIgnored)
+	if err != nil {
+		return nil, err
+	}
+	scanPaths, useGlob, filterInGo := compactStatusScanPaths(unique, rootDirs)
+	changes, err := statusWithIndex(repo, index, scanPaths, includeIgnored, useGlob)
+	if err != nil {
+		return nil, err
+	}
+	if filterInGo {
+		changes = filterChangesByLiteralPaths(changes, unique)
+	}
+	return changes, nil
 }
 
 func deduplicateLiteralPaths(paths []string) ([]string, error) {
@@ -1166,10 +1557,13 @@ func deduplicateLiteralPaths(paths []string) ([]string, error) {
 	return unique, nil
 }
 
-func statusWithIndex(repo *C.git_repository, index *C.git_index, paths []string, includeIgnored bool) ([]Change, error) {
-	var flags C.int
+func statusWithIndex(repo *C.git_repository, index *C.git_index, paths []string, includeIgnored bool, useGlob bool) ([]Change, error) {
+	var flags, literal C.int
 	if includeIgnored {
 		flags = 1
+	}
+	if !useGlob {
+		literal = 1
 	}
 	var cPaths **C.char
 	var cCount C.size_t
@@ -1198,7 +1592,7 @@ func statusWithIndex(repo *C.git_repository, index *C.git_index, paths []string,
 		cCount = C.size_t(len(paths))
 	}
 	var list *C.git_status_list
-	if err := nativeError("read status", C.task_status_paths(&list, repo, flags, cPaths, cCount)); err != nil {
+	if err := nativeError("read status", C.task_status_paths(&list, repo, flags, literal, cPaths, cCount)); err != nil {
 		return nil, err
 	}
 	defer C.git_status_list_free(list)
@@ -1252,7 +1646,7 @@ func (r *Repository) Status(includeIgnored bool) ([]Change, error) {
 			return err
 		}
 		var err error
-		result, err = statusWithIndex(repo, index, nil, includeIgnored)
+		result, err = statusWithIndex(repo, index, nil, includeIgnored, false)
 		if err != nil {
 			return err
 		}
@@ -1283,7 +1677,7 @@ func (r *Repository) StatusAndIndexAudit(includeIgnored bool) ([]Change, IndexAu
 			return err
 		}
 		var err error
-		changes, err = statusWithIndex(repo, index, nil, includeIgnored)
+		changes, err = statusWithIndex(repo, index, nil, includeIgnored, false)
 		if err != nil {
 			return err
 		}
@@ -1324,13 +1718,53 @@ func (r *Repository) StatusPaths(paths []string, includeIgnored bool) ([]Change,
 			return err
 		}
 		var err error
-		result, err = statusWithIndex(repo, index, unique, includeIgnored)
-		if err != nil {
-			return err
-		}
-		return readablePathDirectories(repo, index, unique, includeIgnored)
+		result, err = statusPathsWithIndex(repo, index, unique, includeIgnored)
+		return err
 	})
 	return result, err
+}
+
+// StatusPathsAndFlaggedIndex inspects path-scoped status (like StatusPaths)
+// and returns all safety-flagged entries across the full index (like
+// FlaggedIndexEntries) in a single refreshed index pass. When paths is empty,
+// status and directory checks are skipped while flagged index entries are
+// still returned.
+func (r *Repository) StatusPathsAndFlaggedIndex(paths []string, includeIgnored bool) ([]Change, []IndexEntry, error) {
+	var unique []string
+	if len(paths) > 0 {
+		var err error
+		unique, err = deduplicateLiteralPaths(paths)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	var changes []Change
+	var flagged []IndexEntry
+	err := r.call("read status and flagged index", func(repo *C.git_repository) error {
+		if err := validateRepositoryIndex(repo); err != nil {
+			return err
+		}
+		var index *C.git_index
+		if err := nativeError("open status index", C.git_repository_index(&index, repo)); err != nil {
+			return err
+		}
+		defer C.git_index_free(index)
+		if err := nativeError("refresh status index", C.git_index_read(index, 1)); err != nil {
+			return err
+		}
+		if len(unique) > 0 {
+			restore := encodingComparison(repo)
+			defer restore()
+			var err error
+			changes, err = statusPathsWithIndex(repo, index, unique, includeIgnored)
+			if err != nil {
+				return err
+			}
+		}
+		flagged = flaggedEntriesFromIndex(index)
+		return nil
+	})
+	return changes, flagged, err
 }
 
 // StatusAndIndexFlags inspects status and safety-relevant index flags
@@ -1361,11 +1795,8 @@ func (r *Repository) StatusAndIndexFlags(paths []string, includeIgnored bool) ([
 			return err
 		}
 		var err error
-		changes, err = statusWithIndex(repo, index, unique, includeIgnored)
+		changes, err = statusPathsWithIndex(repo, index, unique, includeIgnored)
 		if err != nil {
-			return err
-		}
-		if err := readablePathDirectories(repo, index, unique, includeIgnored); err != nil {
 			return err
 		}
 		flagged, err = flaggedEntriesForPaths(index, unique)

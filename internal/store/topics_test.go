@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -506,5 +507,94 @@ func TestWorkingTopicsSkipsStorageAndInspectsArchiveAndFlags(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(archiveBucketDir, 0700) })
 	if _, _, err := tasks.workingTopics(); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("expected permission error for unreadable archive bucket, got %v", err)
+	}
+}
+
+func TestWorkingTopicsWideStoreFallbackPreservesStorageExclusionAndFlags(t *testing.T) {
+	t.Parallel()
+	repo := emptyRepository(t)
+	if err := repo.SetLocalConfig("user.name", signature.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetLocalConfig("user.email", signature.Email); err != nil {
+		t.Fatal(err)
+	}
+	seedLocalTasks(t, repo)
+
+	const ticketCount = 80
+	var tasksPath string
+	withSession(t, repo, func(session *Session) {
+		opened, err := session.Ensure()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tasksPath = opened.Path
+		opened.Close()
+
+		files := make(map[string][]byte, ticketCount)
+		for i := 1; i <= ticketCount; i++ {
+			name := fmt.Sprintf("EXAMPLE-%d Ticket %d.md", i, i)
+			files[name] = []byte(fmt.Sprintf("# EXAMPLE-%d: Ticket %d\n\nStatus: open\nTopic: topic-%d\n", i, i, i))
+		}
+		if _, err := session.CommitFiles(files, CommitOptions{Signature: signature, Message: "seed wide tickets"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := session.MoveTasks("EXAMPLE", []int{ticketCount}, true); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	tasks, err := Inspect(repo, "EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tasks.Close()
+
+	// Unreadable directory and ticket lookalike under storage/ must not break
+	// or leak into workingTopics even above the literal-pathspec threshold.
+	storageHidden := filepath.Join(tasksPath, "storage", "EXAMPLE-1", "hidden")
+	if err := os.MkdirAll(storageHidden, 0700); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(storageHidden, "EXAMPLE-999 Lookalike.md"), []byte("# EXAMPLE-999: Fake\n\nStatus: open\nTopic: topic-storage\n"))
+	if err := os.Chmod(storageHidden, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(storageHidden, 0700) })
+	if _, err := os.ReadDir(storageHidden); err == nil {
+		t.Skip("host can read mode-000 directories; unreadable-storage behavior cannot be exercised")
+	}
+
+	// Clean wide store performs zero ticket reads.
+	working, reads, err := tasks.workingTopics()
+	if err != nil {
+		t.Fatalf("clean wide workingTopics: %v", err)
+	}
+	if reads != 0 || len(working) != 0 {
+		t.Fatalf("clean wide workingTopics = %v (reads=%d)", working, reads)
+	}
+
+	// Dirty root ticket, untracked root ticket, and assume-unchanged archived
+	// ticket are all detected in a single index pass without reading clean files.
+	dirtyPath := filepath.Join(tasksPath, "EXAMPLE-5 Ticket 5.md")
+	mustWrite(t, dirtyPath, []byte("# EXAMPLE-5: Ticket 5\n\nStatus: open\nTopic: topic-5-dirty\n"))
+	untrackedPath := filepath.Join(tasksPath, "EXAMPLE-200 Untracked.md")
+	mustWrite(t, untrackedPath, []byte("# EXAMPLE-200: Untracked\n\nStatus: open\nTopic: topic-200\n"))
+	archivedRel := fmt.Sprintf("archive/0/EXAMPLE-%d Ticket %d.md", ticketCount, ticketCount)
+	archivedPath := filepath.Join(tasksPath, filepath.FromSlash(archivedRel))
+	runStoreGit(t, tasksPath, "update-index", "--assume-unchanged", archivedRel)
+	mustWrite(t, archivedPath, []byte(fmt.Sprintf("# EXAMPLE-%d: Ticket %d\n\nStatus: open\nTopic: topic-archived-assume\n", ticketCount, ticketCount)))
+
+	working, reads, err = tasks.workingTopics()
+	if err != nil {
+		t.Fatalf("dirty wide workingTopics: %v", err)
+	}
+	want := map[string]string{
+		"topic-5-dirty":         "EXAMPLE-5",
+		"topic-200":             "EXAMPLE-200",
+		"topic-archived-assume": fmt.Sprintf("EXAMPLE-%d", ticketCount),
+	}
+	if reads != 3 || !reflect.DeepEqual(working, want) {
+		t.Fatalf("dirty wide workingTopics = %v (reads=%d), want %v (reads=3)", working, reads, want)
 	}
 }
