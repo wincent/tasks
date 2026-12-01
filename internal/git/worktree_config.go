@@ -68,9 +68,6 @@ func preflightWorktree(source *C.git_repository, config *C.git_config, tree *C.g
 			if err := literalPath(path); err != nil {
 				return err
 			}
-			if strings.Contains(path, "/") {
-				return errors.New("prospective content must be a root regular file")
-			}
 			paths = append(paths, path)
 		}
 		sort.Strings(paths)
@@ -86,10 +83,16 @@ func preflightWorktree(source *C.git_repository, config *C.git_config, tree *C.g
 			// Model the future workdir's attributes before cleaning ANY selection.
 			// Keep other baseline entries until cleaning is complete: safeCRLF
 			// consults the old index, not an uncleaned copy of the proposed file.
-			if attrs, ok := contents[".gitattributes"]; ok {
-				if err := addProspectiveContent(repo, index, ".gitattributes", attrs); err != nil {
-					return err
+			stagedAttributes := false
+			for _, path := range paths {
+				if path == ".gitattributes" || strings.HasSuffix(path, "/.gitattributes") {
+					if err := addProspectiveContent(repo, index, path, contents[path]); err != nil {
+						return err
+					}
+					stagedAttributes = true
 				}
+			}
+			if stagedAttributes {
 				if err := nativeError("refresh proposed attributes", C.git_attr_cache_flush(repo)); err != nil {
 					return err
 				}
@@ -206,8 +209,9 @@ func (r *Repository) WithProspectiveWorktree(name, branch string, inspect func(*
 	})
 }
 
-// ValidateProspectiveWorktreeContents checks initial checkout and proposed root
+// ValidateProspectiveWorktreeContents checks initial checkout and proposed
 // regular-file contents before Session.Ensure or any reservation/object write.
+// Paths in contents must be literal repository-relative paths.
 // branch may be unborn; it must be the exact fully-qualified future branch.
 // This is read-only admission, not a lease: AddWorktree repeats checkout
 // admission, and callers must retain/revalidate their selected contents.

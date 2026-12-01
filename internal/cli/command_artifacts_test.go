@@ -242,3 +242,116 @@ func TestStoreArtifactsRejectsSymlinkFIFOAndDirectory(t *testing.T) {
 		})
 	}
 }
+
+func TestStoreArtifactsOnProspectiveCheckout(t *testing.T) {
+	t.Parallel()
+
+	seedTicket := func(t *testing.T, repo *git.Repository, extra map[string]string) git.ID {
+		t.Helper()
+		base, err := repo.ResolveCommit(store.Branch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		who, err := repo.CommitterSignature()
+		if err != nil {
+			t.Fatal(err)
+		}
+		files := map[string]string{
+			"EXAMPLE-1 Prospective.md": "# EXAMPLE-1: Prospective\n\nStatus: open\n",
+		}
+		for name, content := range extra {
+			files[name] = content
+		}
+		edits := make([]git.TreeEdit, 0, len(files))
+		for name, content := range files {
+			blob, err := repo.WriteBlob([]byte(content))
+			if err != nil {
+				t.Fatal(err)
+			}
+			edits = append(edits, git.TreeEdit{Path: name, ID: blob, Mode: 0100644})
+		}
+		tree, err := repo.EditTree(base, edits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tip, err := repo.WriteCommit(tree, []git.ID{base}, who, who, "seed ticket\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		setRef(t, repo, store.Branch, tip, base)
+		return tip
+	}
+
+	t.Run("bootstraps-and-stores", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t)
+		before := seedTicket(t, repo, nil)
+		tasksDir := filepath.Join(root, "tasks")
+		if _, err := os.Lstat(tasksDir); !os.IsNotExist(err) {
+			t.Fatalf("tasks/ unexpectedly exists before store: %v", err)
+		}
+		if out := run(t, root, "store", "1"); out != "" {
+			t.Fatalf("expected empty listing, got %q", out)
+		}
+		if _, err := os.Lstat(tasksDir); !os.IsNotExist(err) {
+			t.Fatalf("store listing materialized tasks/: %v", err)
+		}
+
+		first := filepath.Join(root, "result.json")
+		second := filepath.Join(root, "raw.bin")
+		writeSafetyFile(t, first, "{}\n")
+		writeSafetyFile(t, second, "\x00\xff\x01")
+
+		const wantOut = "tasks/storage/EXAMPLE-1/result.json\ntasks/storage/EXAMPLE-1/raw.bin\n"
+		if out := run(t, root, "store", "1", first, second); out != wantOut {
+			t.Fatalf("store output = %q; want %q", out, wantOut)
+		}
+		if info, err := os.Lstat(tasksDir); err != nil || !info.IsDir() {
+			t.Fatalf("expected tasks/ worktree after store: %v, %v", info, err)
+		}
+		ref, err := repo.Reference(store.Branch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parent, err := repo.ResolveCommit(ref.ID.String() + "^")
+		if err != nil || parent != before {
+			t.Fatalf("expected one artifact commit over %s, got parent %s (%v)", before, parent, err)
+		}
+		for name, want := range map[string]string{"result.json": "{}\n", "raw.bin": "\x00\xff\x01"} {
+			entry, err := repo.Entry(ref.ID, "storage/EXAMPLE-1/"+name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if blob, err := repo.Blob(entry.ID); err != nil || string(blob) != want {
+				t.Fatalf("committed %s = %q, %v; want %q", name, blob, err, want)
+			}
+			if disk, err := os.ReadFile(filepath.Join(tasksDir, "storage", "EXAMPLE-1", name)); err != nil || string(disk) != want {
+				t.Fatalf("worktree %s = %q, %v; want %q", name, disk, err, want)
+			}
+		}
+		const wantList = "tasks/storage/EXAMPLE-1/raw.bin\ntasks/storage/EXAMPLE-1/result.json\n"
+		if out := run(t, root, "store", "1"); out != wantList {
+			t.Fatalf("store listing = %q; want %q", out, wantList)
+		}
+	})
+
+	t.Run("rejects-filtered-artifact-without-bootstrapping", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t)
+		before := seedTicket(t, repo, map[string]string{".gitattributes": "storage/** filter=custom\n"})
+		if err := repo.SetLocalConfig("filter.custom.clean", "must-not-run"); err != nil {
+			t.Fatal(err)
+		}
+		input := filepath.Join(root, "result.txt")
+		writeSafetyFile(t, input, "data\n")
+
+		fails(t, root, "external filter", "store", "1", input)
+		if _, err := os.Lstat(filepath.Join(root, "tasks")); !os.IsNotExist(err) {
+			t.Fatalf("rejected store materialized tasks/: %v", err)
+		}
+		ref, err := repo.Reference(store.Branch)
+		if err != nil || ref.ID != before {
+			t.Fatalf("task branch moved on rejection: %v, %v", ref, err)
+		}
+	})
+}
