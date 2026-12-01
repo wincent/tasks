@@ -7,7 +7,5 @@ gh actions-lock --verify
 bin/test
 bin/vet
 bin/check-changelog
-bin/test-release-notes
-bin/test-release-tag
-bin/test-publish-release
+bin/test-release
 exec bin/check-format

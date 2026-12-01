@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d /tmp/tasks-release-tests.XXXXXX)
+pids=()
+
+# shellcheck disable=SC2329 # Invoked via EXIT trap.
+cleanup() {
+  if (( ${#pids[@]} > 0 )); then
+    kill "${pids[@]}" 2>/dev/null || :
+    wait "${pids[@]}" 2>/dev/null || :
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+scripts=(
+  test-release-notes
+  test-release-tag
+  test-publish-release
+)
+logs=()
+
+for script in "${scripts[@]}"; do
+  log="$work/$script.log"
+  logs+=("$log")
+  "$script_dir/$script" > "$log" 2>&1 &
+  pids+=("$!")
+done
+
+status=0
+for i in "${!scripts[@]}"; do
+  rc=0
+  wait "${pids[$i]}" || rc=$?
+  unset 'pids[i]'
+  if (( rc == 0 )); then
+    cat "${logs[$i]}"
+  else
+    printf '=== %s failed (exit %d) ===\n' "${scripts[$i]}" "$rc" >&2
+    cat "${logs[$i]}" >&2
+    status=1
+  fi
+done
+
+exit "$status"

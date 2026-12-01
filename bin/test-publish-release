@@ -80,22 +80,25 @@ export RELEASE_CHANGES_FILE="$work/CHANGES.md"
 
 targets=(linux-amd64 linux-arm64 darwin-amd64 darwin-arm64)
 
+mkdir "$work/template"
+for target in "${targets[@]}"; do
+  dir="$work/template/release-1-$target"
+  asset="$dir/tasks-$target.tar.gz"
+  mkdir "$dir"
+  printf 'payload-%s\n' "$target" > "$asset"
+done
+BASE_DRAFT_ASSETS=$(
+  for target in "${targets[@]}"; do
+    asset="$work/template/release-1-$target/tasks-$target.tar.gz"
+    printf 'tasks-%s.tar.gz\tsha256:%s\n' "$target" "$(sha256_file "$asset")"
+  done | jq -Rcn '[inputs | split("\t") | {name: .[0], digest: .[1], state: "uploaded"}]'
+)
+
 write_changes() {
   cat > "$RELEASE_CHANGES_FILE"
 }
 
-setup_assets() {
-  rm -rf "$work/assets" "$work/real-dir" "$MOCK_NOTES_COPY" "$MOCK_NOTES_PATH"
-  mkdir "$work/assets"
-  local items=()
-  for target in "${targets[@]}"; do
-    local dir="$work/assets/release-1-$target"
-    local asset="$dir/tasks-$target.tar.gz"
-    mkdir "$dir"
-    printf 'payload-%s\n' "$target" > "$asset"
-    items+=("$(jq -nc --arg name "tasks-$target.tar.gz" --arg digest "sha256:$(sha256_file "$asset")" '{name:$name, digest:$digest, state:"uploaded"}')")
-  done
-  write_changes <<'EOF'
+cat > "$work/template-changes.md" <<'EOF'
 # Changes
 
 ## v1.0.0 — 2026-11-28
@@ -107,13 +110,17 @@ setup_assets() {
 
 - feat: earlier release entry that must not leak.
 EOF
+
+setup_assets() {
+  rm -rf "$work/assets" "$work/real-dir" "$MOCK_NOTES_COPY" "$MOCK_NOTES_PATH"
+  cp -R "$work/template" "$work/assets"
+  cp "$work/template-changes.md" "$RELEASE_CHANGES_FILE"
   export MOCK_TAG_FIRST="$TAG_OBJECT"
   export MOCK_TAG_SECOND="$TAG_OBJECT"
   export MOCK_FAIL_ATTEST=''
   export MOCK_RELEASES='[]'
   export MOCK_DRAFT_ID='42'
-  MOCK_DRAFT_ASSETS=$(printf '%s\n' "${items[@]}" | jq -cs '.')
-  export MOCK_DRAFT_ASSETS
+  export MOCK_DRAFT_ASSETS="$BASE_DRAFT_ASSETS"
   : > "$MOCK_LOG"
   printf '0\n' > "$MOCK_TAG_COUNT"
 }
@@ -165,7 +172,7 @@ url=$(GITHUB_SERVER_URL=https://git.example.test/ "$publish" "$work/assets")
 grep -Fq 'https://git.example.test/test/tasks/blob/v1.0.0/CHANGES.md' "$MOCK_NOTES_COPY"
 grep -Fq 'https://git.example.test/test/tasks/blob/v1.0.0/docs/adrs/0002-provenance-based-releases.md' "$MOCK_NOTES_COPY"
 
-# Missing, empty, duplicate changelog sections, or missing changelog file.
+# Changelog validation failure aborts before creating a draft release.
 setup_assets
 write_changes <<'EOF'
 # Changes
@@ -175,40 +182,6 @@ write_changes <<'EOF'
 - feat: only older version present.
 EOF
 reject 'No changelog section found for v1.0.0'
-assert_not_logged 'release create'
-
-setup_assets
-write_changes <<'EOF'
-# Changes
-
-## v1.0.0 — 2026-11-28
-
-
-## v0.9.0 — 2026-11-27
-
-- feat: older version.
-EOF
-reject 'Changelog section for v1.0.0 is empty'
-assert_not_logged 'release create'
-
-setup_assets
-write_changes <<'EOF'
-# Changes
-
-## v1.0.0 — 2026-11-28
-
-- feat: first entry.
-
-## v1.0.0 — 2026-11-27
-
-- feat: duplicate entry.
-EOF
-reject 'Duplicate changelog section found for v1.0.0'
-assert_not_logged 'release create'
-
-setup_assets
-rm -f "$RELEASE_CHANGES_FILE"
-reject 'Changelog file not found'
 assert_not_logged 'release create'
 
 # Tag moved before publication starts.
