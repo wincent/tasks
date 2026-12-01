@@ -3,12 +3,16 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func runGlowHelper() {
@@ -31,6 +35,16 @@ func runGlowHelper() {
 	}
 	if os.Getenv("TASK_TEST_GLOW_MODE") == "fail" {
 		os.Exit(7)
+	}
+	if os.Getenv("TASK_TEST_GLOW_MODE") == "block" {
+		if ready := os.Getenv("TASK_TEST_GLOW_READY"); ready != "" {
+			if err := os.WriteFile(ready, []byte("ready\n"), 0600); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(8)
+			}
+		}
+		time.Sleep(10 * time.Second)
+		os.Exit(9)
 	}
 	fmt.Fprintln(os.Stdout, "rendered marker")
 	os.Exit(0)
@@ -267,6 +281,118 @@ func TestRenderMarkdownSanitizesTerminal(t *testing.T) {
 		}
 		if _, statErr := os.Stat(capture); !os.IsNotExist(statErr) {
 			t.Fatalf("glow unexpectedly invoked for piped output: %v", statErr)
+		}
+	})
+}
+
+func TestRenderMarkdownCanceled(t *testing.T) {
+	t.Parallel()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const content = "# Example task\n\nBody text\n"
+
+	t.Run("while glow is running", func(t *testing.T) {
+		t.Parallel()
+		tools := t.TempDir()
+		if err := os.Symlink(executable, filepath.Join(tools, "glow")); err != nil {
+			t.Fatal(err)
+		}
+		syncDir := t.TempDir()
+		capture := filepath.Join(syncDir, "capture")
+		ready := filepath.Join(syncDir, "ready")
+		env := withEnv(nil,
+			"TASK_TEST_GLOW_HELPER=1",
+			"TASK_TEST_GLOW_CAPTURE="+capture,
+			"TASK_TEST_GLOW_READY="+ready,
+			"TASK_TEST_GLOW_MODE=block",
+			"PATH="+tools,
+		)
+
+		slave, readTTY := testutil.CapturePTY(t, 0)
+		var diag bytes.Buffer
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- renderMarkdown(ctx, t.TempDir(), content, false, IO{Out: slave, Err: &diag, Env: env})
+		}()
+
+		deadline := time.NewTimer(5 * time.Second)
+		defer deadline.Stop()
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+	waitReady:
+		for {
+			select {
+			case err := <-errCh:
+				t.Fatalf("renderMarkdown returned before glow signaled ready: %v (stderr=%q)", err, diag.String())
+			case <-deadline.C:
+				t.Fatalf("timed out waiting for fake glow to start")
+			case <-ticker.C:
+				if _, err := os.Stat(ready); err == nil {
+					break waitReady
+				}
+			}
+		}
+
+		cancel()
+
+		var gotErr error
+		select {
+		case gotErr = <-errCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for renderMarkdown to exit after cancel")
+		}
+
+		if !errors.Is(gotErr, context.Canceled) {
+			t.Fatalf("renderMarkdown err = %v, want %v", gotErr, context.Canceled)
+		}
+		if gotOut := readTTY(); gotOut != "" {
+			t.Fatalf("renderMarkdown wrote fallback output %q on cancel, want empty", gotOut)
+		}
+		if gotDiag := diag.String(); gotDiag != "" {
+			t.Fatalf("renderMarkdown wrote diagnostic %q on cancel, want empty", gotDiag)
+		}
+		data, readErr := os.ReadFile(capture)
+		if readErr != nil || string(data) != content {
+			t.Fatalf("glow stdin = %q, %v; want %q", data, readErr, content)
+		}
+	})
+
+	t.Run("already canceled", func(t *testing.T) {
+		t.Parallel()
+		tools := t.TempDir()
+		if err := os.Symlink(executable, filepath.Join(tools, "glow")); err != nil {
+			t.Fatal(err)
+		}
+		capture := filepath.Join(t.TempDir(), "capture")
+		env := withEnv(nil,
+			"TASK_TEST_GLOW_HELPER=1",
+			"TASK_TEST_GLOW_CAPTURE="+capture,
+			"TASK_TEST_GLOW_MODE=render",
+			"PATH="+tools,
+		)
+
+		slave, readTTY := testutil.CapturePTY(t, 0)
+		var diag bytes.Buffer
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		gotErr := renderMarkdown(ctx, t.TempDir(), content, false, IO{Out: slave, Err: &diag, Env: env})
+		if !errors.Is(gotErr, context.Canceled) {
+			t.Fatalf("renderMarkdown err = %v, want %v", gotErr, context.Canceled)
+		}
+		if gotOut := readTTY(); gotOut != "" {
+			t.Fatalf("renderMarkdown wrote fallback output %q on pre-canceled ctx, want empty", gotOut)
+		}
+		if gotDiag := diag.String(); gotDiag != "" {
+			t.Fatalf("renderMarkdown wrote diagnostic %q on pre-canceled ctx, want empty", gotDiag)
+		}
+		if _, statErr := os.Stat(capture); !os.IsNotExist(statErr) {
+			t.Fatalf("glow unexpectedly invoked for pre-canceled ctx: %v", statErr)
 		}
 	})
 }

@@ -25,15 +25,18 @@ func renderMarkdown(ctx context.Context, cwd, content string, raw bool, streams 
 			command.Stdin = strings.NewReader(content)
 			command.Stdout = streams.Out
 			command.Stderr = streams.Err
-			if err := command.Run(); err == nil {
+			err := command.Run()
+			if err == nil {
 				return nil
-			} else {
-				errText := err.Error()
-				if terminal.IsTerminal(streams.Err) {
-					errText = terminal.Plain(errText)
-				}
-				fmt.Fprintf(streams.Err, "tasks: glow failed (%s); showing raw Markdown\n", errText)
 			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			errText := err.Error()
+			if terminal.IsTerminal(streams.Err) {
+				errText = terminal.Plain(errText)
+			}
+			fmt.Fprintf(streams.Err, "tasks: glow failed (%s); showing raw Markdown\n", errText)
 		}
 	}
 	_, err := fmt.Fprint(streams.Out, content)
