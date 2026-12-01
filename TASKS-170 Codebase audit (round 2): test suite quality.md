@@ -1,6 +1,6 @@
 # TASKS-170: Codebase audit (round 2): test suite quality
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -68,3 +68,18 @@ Read-only test suite quality audit of `HEAD` `ad94c7d433afa3e094239c0e18ff7a99d6
 - Locations: `internal/git/sparse_transitions_test.go:202-235` (`TestSparseMergeWalkCaseSensitivityAndStagedChecks`, `setupMixed`)
 - Rationale: `setupMixed` adds 40 static files (`dir/file-00.txt` .. `dir/file-39.txt`) alongside its 6 mixed-case test files in every one of its 12 subtests (`{case-sensitive, ignore-case} x 6` = 480 extra blobs/worktree files/index entries), contributing 4.43 CPU-seconds (0.34s-0.42s per subtest, also increasing hold time on `mergeDriverRegistry.Lock()`). `task_sparse_walk` (`internal/git/sparse.go:154-275`) has no entry-count threshold.
 - Recommended fix: Reduce the static filler loop at `internal/git/sparse_transitions_test.go:220` from `40` to `2`-`3` files, preserving multi-entry subdirectory walk coverage while avoiding ~450 unnecessary blob writes and worktree checkouts.
+
+## Closed (2026-12-01T15:16:34Z)
+
+Split approved findings from this audit into focused tasks:
+
+- TASKS-185: Use compact two-bucket fixture in TestTaskHistoryLastUpdatesParity (Finding 1)
+- TASKS-186: Parallelize testutil.RunWithGlobalGitConfig in parent process and export EnvWithOverrides (Finding 2 and Finding 6 `EnvWithOverrides` consolidation)
+- TASKS-187: Trim redundant full-workflow PTY subtests in program_status_test.go (Finding 3)
+- TASKS-188: Replace routine git config subprocesses in topic_test.go and cleanup_destination_test.go (Finding 4)
+- TASKS-189: Replace t.Setenv with command.Env and enable t.Parallel across cmd tasks tests (Finding 5)
+- TASKS-190: Parallelize non-env internal git tests and trim filler files in TestSparseMergeWalkCaseSensitivityAndStagedChecks (Findings 7 and 8)
+
+Deferred findings:
+
+- Finding 6 (creating a new `internal/gittest` package to share ~40 lines of `git.Repository` index-staging and repo-seeding helpers across `internal/store`, `internal/cli`, and `cmd/tasks`): Deferred. Exporting `testutil.EnvWithOverrides` captures the zero-new-package consolidation, while adding a new internal package solely for small fixture wrappers adds package surface for minimal benefit.
