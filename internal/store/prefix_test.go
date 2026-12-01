@@ -46,6 +46,11 @@ func TestParseConfigValid(t *testing.T) {
 			data: "prefix: DEMO\t# tab comment\ndefault_target_branch: main\t# explicit default\n",
 			want: Config{Prefix: "DEMO", DefaultTargetBranch: "main"},
 		},
+		{
+			name: "tabs and CRLF in blank lines full-line comments and inline comments",
+			data: " \t \r\n\t# comment\twith\ttabs\r\nprefix:\tDEMO\t# inline\tcomment\r\ndefault_target_branch:\t\"main\"\t# quoted\tinline\r\n\t\r\n",
+			want: Config{Prefix: "DEMO", DefaultTargetBranch: "main"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -94,6 +99,22 @@ func TestParseConfigInvalid(t *testing.T) {
 		{"unterminated single quote", "prefix: 'A\n", "unterminated single-quoted scalar"},
 		{"unterminated double quote", "prefix: \"A\n", "unterminated double-quoted scalar"},
 		{"invalid utf8", "prefix: A\n# \xff\n", "UTF-8"},
+		{"blank line C0 NUL", "\x00\nprefix: DEMO\n", "at line 1: unsupported control character 0x00"},
+		{"blank line C0 ESC", "  \x1b \nprefix: DEMO\n", "at line 1: unsupported control character 0x1b"},
+		{"blank line double CR", "\r\r\nprefix: DEMO\n", "at line 1: unsupported control character 0x0d"},
+		{"blank line C1 NEL", "\u0085\nprefix: DEMO\n", "at line 1: unsupported control character 0x85"},
+		{"blank line C1 CSI", " \u009b31m\nprefix: DEMO\n", "at line 1: unsupported control character 0x9b"},
+		{"full-line comment C0 NUL", "# comment\x00\nprefix: DEMO\n", "at line 1: unsupported control character 0x00"},
+		{"full-line comment C0 ESC", "prefix: DEMO\n# \x1b[31mred\n", "at line 2: unsupported control character 0x1b"},
+		{"full-line comment DEL", "# comment\x7f\nprefix: DEMO\n", "at line 1: unsupported control character 0x7f"},
+		{"full-line comment C1 OSC", "# \u009d0;title\u009c\nprefix: DEMO\n", "at line 1: unsupported control character 0x9d"},
+		{"inline comment plain value C0 ESC", "prefix: DEMO # \x1b[31m\n", "at line 1: unsupported control character 0x1b"},
+		{"inline comment plain value C1 CSI", "prefix: DEMO # \u009b31m\n", "at line 1: unsupported control character 0x9b"},
+		{"inline comment quoted value C0 NUL", "prefix: \"DEMO\" # \x00\n", "at line 1: unsupported control character 0x00"},
+		{"inline comment quoted value C1 OSC", "prefix: 'DEMO' # \u009d0;title\u009c\n", "at line 1: unsupported control character 0x9d"},
+		{"bare CR embedded in line", "prefix: DEMO\rdefault_target_branch: main\n", "at line 1: unsupported control character 0x0d"},
+		{"double CR after value", "prefix: DEMO\r\r\n", "at line 1: unsupported control character 0x0d"},
+		{"CR before trailing space", "prefix: DEMO\r \n", "at line 1: unsupported control character 0x0d"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

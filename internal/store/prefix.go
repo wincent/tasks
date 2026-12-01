@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/wincent/tasks/internal/git"
@@ -41,10 +42,15 @@ func parseConfig(data []byte) (Config, error) {
 	}
 	cfg := Config{DefaultTargetBranch: DefaultTargetBranch}
 	var seenPrefix, seenTarget bool
-	for i, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimRight(line, " \t\r")
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+	for i, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		for _, r := range line {
+			if r != '\t' && unicode.IsControl(r) {
+				return Config{}, fmt.Errorf("invalid .tasks.yml at line %d: unsupported control character 0x%02x; %s", i+1, r, configSetup)
+			}
+		}
+		trimmed := strings.TrimLeft(line, " \t")
+		if trimmed == "" || trimmed[0] == '#' {
 			continue
 		}
 		key, value, err := parseConfigLine(line)
