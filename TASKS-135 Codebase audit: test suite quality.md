@@ -1,6 +1,6 @@
 # TASKS-135: Codebase audit: test suite quality
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -112,3 +112,21 @@ Read-only test suite quality audit of `HEAD` `2925cfa835571b4741d7cb5b27fad62e63
 - Locations: `bin/ci:8-13`, `.github/workflows/ci.yml:36-41`.
 - Rationale: `bin/test-release-notes`, `bin/test-release-tag`, and `bin/test-publish-release` operate on completely isolated `/tmp` directories and mock `gh` shims, yet run sequentially after `bin/test`, adding ~15s-24s of serial wall time to every local `bin/ci` and GitHub Actions run.
 - Recommended fix: In addition to caching `setup_assets` in `bin/test-publish-release` (Finding 2), run the three independent shell test scripts concurrently in `bin/ci` (capturing logs and propagating any non-zero exit status) so their wall time overlaps.
+
+## Closed (2026-12-01T09:01:19Z)
+
+Split approved findings from this audit into focused tasks:
+
+- TASKS-153: Replace raw OpenPTY calls with CapturePTY and remove fixed timeouts in TestStatusWatchInteractivePTY (Findings 1 and 4)
+- TASKS-154: Cache fixture assets in test-publish-release and run release shell tests concurrently in CI (Findings 2 and 13)
+- TASKS-155: Remove unnecessary t.Setenv and shared HOME mutations to parallelize five sequential CLI tests (Finding 3)
+- TASKS-156: Trim redundant loops and fixtures in CLI show, archive, presentation, run, and merge-ff tests (Findings 5, 6 partial, and 11)
+- TASKS-157: Move program_status gating and config-precedence matrices from CLI end-to-end tests to unit tests (Finding 6 `program_status_test.go`)
+- TASKS-158: Use small test bounds in TestConfigurationParseCacheBoundsAndLifetime (Finding 7)
+- TASKS-159: Replace routine test Git subprocesses with in-process helpers and isolate git merge in workflow_test.go (Finding 8)
+- TASKS-160: Consolidate duplicated filesystem, racy-stat, index-edit, editor, and session test helpers (Finding 10)
+- TASKS-161: Avoid httptest.NewServer panic in TestBootstrapMissingLocalBranchNeverContactsRemotes inside sandboxes (Finding 12)
+
+Deferred findings:
+
+- Finding 9 (adding per-test environment lookup plumbing to `internal/git` to parallelize 46 `t.Setenv` tests): Deferred. `internal/git` (~4.6s) is already off the critical path behind `internal/cli` (~10.3s) during `go test ./...`, ADR-0011 explicitly accepts keeping global-state tests sequential, and plumbing custom env lookups across `internal/git` alongside native libgit2 C `getenv` calls adds invasive production code surface for no full-suite wall-time improvement.
