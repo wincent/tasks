@@ -1,6 +1,6 @@
 # TASKS-138: Sanitize interactive TTY output passed to glow and SSH signing diagnostics
 
-Status: open
+Status: active
 
 ## Description
 
