@@ -2,6 +2,7 @@ package git
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -174,4 +175,274 @@ func TestWorktreeConfigProspectiveUnbornAndFrozenConditional(t *testing.T) {
 	if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
 		t.Fatal("unborn preflight mutated source")
 	}
+}
+
+func TestPreflightWorktreeLiteralPathParity(t *testing.T) {
+	t.Parallel()
+	cases := []string{
+		"",
+		"/",
+		"/abs.txt",
+		".",
+		"..",
+		"../escape.txt",
+		"a/.",
+		"a/..",
+		"a/./b.txt",
+		"a/../b.txt",
+		"a//b.txt",
+		"a/",
+		".git",
+		".GIT",
+		".Git",
+		"a/.git/config",
+		"a/.GIT/hook",
+		"a/.gIt",
+		"a/b\x00c",
+		".gitattributes",
+		".gitignore",
+		".github/workflows/ci.yml",
+		"file.txt",
+		"a/b/c/file.txt",
+		"a/.git-keep/file.txt",
+	}
+	for _, path := range cases {
+		want := literalPath(path)
+		got := checkPreflightLiteralPath(path)
+		if (want == nil) != (got == nil) {
+			t.Fatalf("path %q: got %v, want %v", path, got, want)
+		}
+		if want != nil && got.Error() != want.Error() {
+			t.Fatalf("path %q: got %q, want %q", path, got.Error(), want.Error())
+		}
+	}
+}
+
+func TestPreflightWorktreeIndexFiltersAndEncodings(t *testing.T) {
+	t.Parallel()
+
+	t.Run("smudge-precedes-process-with-exact-error", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t, false)
+		tip := commitFiles(t, repo, ID{}, map[string]string{
+			".gitattributes": "sub/*.txt filter=My.Driver\n",
+			"sub/file.txt":   "hello\n",
+		})
+		publish(t, repo, "refs/heads/tasks", tip, ID{})
+		if err := repo.SetLocalConfig("filter.My.Driver.smudge", "must-not-run-smudge"); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.SetLocalConfig("filter.My.Driver.process", "must-not-run-process"); err != nil {
+			t.Fatal(err)
+		}
+		before := testutil.SnapshotTree(t, root)
+		err := repo.ValidateProspectiveWorktreeContents("child", "refs/heads/tasks", nil)
+		want := fmt.Sprintf("path %q requires external filter driver %q (smudge); tasktool does not execute external drivers; perform this operation with your normal Git workflow and retry (no filter bypass)", "sub/file.txt", "My.Driver")
+		if err == nil || err.Error() != want {
+			t.Fatalf("got %v, want %q", err, want)
+		}
+		if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
+			t.Fatal("preflight mutated repository")
+		}
+	})
+
+	t.Run("long-driver-name-process-exact-error", func(t *testing.T) {
+		t.Parallel()
+		repo, _ := fixture(t, false)
+		driver := strings.Repeat("driver", 30) // > 128 bytes to exercise heap key allocation
+		tip := commitFiles(t, repo, ID{}, map[string]string{
+			".gitattributes": "file.txt filter=" + driver + "\n",
+			"file.txt":       "hello\n",
+		})
+		publish(t, repo, "refs/heads/tasks", tip, ID{})
+		if err := repo.SetLocalConfig("filter."+driver+".process", "must-not-run"); err != nil {
+			t.Fatal(err)
+		}
+		err := repo.ValidateProspectiveWorktreeContents("child", "refs/heads/tasks", nil)
+		want := fmt.Sprintf("path %q requires external filter driver %q (process); tasktool does not execute external drivers; perform this operation with your normal Git workflow and retry (no filter bypass)", "file.txt", driver)
+		if err == nil || err.Error() != want {
+			t.Fatalf("got %v, want %q", err, want)
+		}
+	})
+
+	t.Run("clean-only-empty-boolean-and-unconfigured-filters-allowed", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t, false)
+		tip := commitFiles(t, repo, ID{}, map[string]string{
+			".gitattributes": strings.Join([]string{
+				"cleanonly.txt filter=cleanonly",
+				"emptycmd.txt filter=emptycmd",
+				"unused.txt filter=unused",
+				"booltrue.txt filter",
+				"boolfalse.txt -filter",
+				"unset.txt !filter",
+			}, "\n") + "\n",
+			"cleanonly.txt": "a\n",
+			"emptycmd.txt":  "b\n",
+			"unused.txt":    "c\n",
+			"booltrue.txt":  "d\n",
+			"boolfalse.txt": "e\n",
+			"unset.txt":     "f\n",
+		})
+		publish(t, repo, "refs/heads/tasks", tip, ID{})
+		if err := repo.SetLocalConfig("filter.cleanonly.clean", "must-not-run"); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.SetLocalConfig("filter.emptycmd.smudge", ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.SetLocalConfig("filter.emptycmd.process", ""); err != nil {
+			t.Fatal(err)
+		}
+		before := testutil.SnapshotTree(t, root)
+		if err := repo.ValidateProspectiveWorktreeContents("child", "refs/heads/tasks", nil); err != nil {
+			t.Fatalf("unexpected rejection: %v", err)
+		}
+		if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
+			t.Fatal("preflight mutated repository")
+		}
+	})
+
+	t.Run("valueless-filter-config-treated-as-empty", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t, false)
+		tip := commitFiles(t, repo, ID{}, map[string]string{
+			".gitattributes": "file.txt filter=valueless\n",
+			"file.txt":       "hello\n",
+		})
+		publish(t, repo, "refs/heads/tasks", tip, ID{})
+		cfgPath := filepath.Join(root, ".git", "config")
+		existing := readFile(t, cfgPath)
+		writeFile(t, cfgPath, append(existing, []byte("\n[filter \"valueless\"]\n\tsmudge\n")...))
+		// libgit2's git_config_get_string returns NULL for valueless boolean keys,
+		// matching configuredCommand()'s C.GoString(nil) == "" behavior.
+		if err := repo.ValidateProspectiveWorktreeContents("child", "refs/heads/tasks", nil); err != nil {
+			t.Fatalf("unexpected error for valueless filter key: %v", err)
+		}
+	})
+
+	t.Run("executable-validated-and-symlink-skipped", func(t *testing.T) {
+		t.Parallel()
+		repo, _ := fixture(t, false)
+		attrsBlob, err := repo.WriteBlob([]byte("*.sh filter=custom\n*.link filter=custom working-tree-encoding=UTF-16LE\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		execBlob, err := repo.WriteBlob([]byte("#!/bin/sh\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		linkBlob, err := repo.WriteBlob([]byte("\xffinvalid-utf8-target"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Symlink only: must be skipped even though attributes match both filter and encoding.
+		linkTree, err := repo.EditTree(ID{}, []TreeEdit{
+			{Path: ".gitattributes", ID: attrsBlob, Mode: 0100644},
+			{Path: "bad.link", ID: linkBlob, Mode: 0120000},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		linkTip, err := repo.WriteCommit(linkTree, nil, testSignature, testSignature, "symlink only\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		publish(t, repo, "refs/heads/tasks", linkTip, ID{})
+		if err := repo.SetLocalConfig("filter.custom.smudge", "must-not-run"); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.ValidateProspectiveWorktreeContents("child", "refs/heads/tasks", nil); err != nil {
+			t.Fatalf("symlink should be skipped: %v", err)
+		}
+
+		// Executable blob (0100755): must be checked and rejected.
+		execTree, err := repo.EditTree(linkTip, []TreeEdit{
+			{Path: "run.sh", ID: execBlob, Mode: 0100755},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		execTip, err := repo.WriteCommit(execTree, []ID{linkTip}, testSignature, testSignature, "add exec\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		publish(t, repo, "refs/heads/tasks", execTip, linkTip)
+		if err := repo.ValidateProspectiveWorktreeContents("child", "refs/heads/tasks", nil); err == nil || !strings.Contains(err.Error(), "run.sh") || !strings.Contains(err.Error(), "external filter") {
+			t.Fatalf("expected executable external filter error, got %v", err)
+		}
+	})
+
+	t.Run("encoding-validation-states", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			attrs   string
+			content string
+			wantErr string
+		}{
+			{"valid-utf16le", "f.txt working-tree-encoding=UTF-16LE\n", "hello\n", ""},
+			{"invalid-utf8-blob", "f.txt working-tree-encoding=UTF-16LE\n", "\xff", "working-tree-encoding"},
+			{"utf8-bypass-invalid-bytes", "f.txt working-tree-encoding=UTF-8\n", "\xff", ""},
+			{"utf8-mixed-case-bypass", "f.txt working-tree-encoding=uTf8\n", "\xff", ""},
+			{"unset-bypass-invalid-bytes", "f.txt !working-tree-encoding\n", "\xff", ""},
+			{"empty-blob-unknown-encoding", "f.txt working-tree-encoding=not-a-real-encoding\n", "", ""},
+			{"nonempty-blob-unknown-encoding", "f.txt working-tree-encoding=not-a-real-encoding\n", "x", "does not support"},
+			{"boolean-true-rejected", "f.txt working-tree-encoding\n", "x", "true/false and empty assignments"},
+			{"boolean-false-rejected", "f.txt -working-tree-encoding\n", "x", "true/false and empty assignments"},
+			{"empty-assignment-rejected", "f.txt working-tree-encoding=\n", "x", "true/false and empty assignments"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				repo, _ := fixture(t, false)
+				tip := commitFiles(t, repo, ID{}, map[string]string{
+					".gitattributes": tc.attrs,
+					"f.txt":          tc.content,
+				})
+				publish(t, repo, "refs/heads/tasks", tip, ID{})
+				err := repo.ValidateProspectiveWorktreeContents("child", "refs/heads/tasks", nil)
+				if tc.wantErr == "" {
+					if err != nil {
+						t.Fatalf("unexpected error: %v", err)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !strings.Contains(err.Error(), "f.txt") {
+					t.Fatalf("got %v, want error containing %q and %q", err, tc.wantErr, "f.txt")
+				}
+			})
+		}
+	})
+
+	t.Run("invalid-checkRoundtripEncoding-config", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t, false)
+		tip := commitFiles(t, repo, ID{}, map[string]string{
+			".gitattributes": "f.txt working-tree-encoding=UTF-16LE\n",
+			"f.txt":          "hello\n",
+		})
+		publish(t, repo, "refs/heads/tasks", tip, ID{})
+		cfgPath := filepath.Join(root, ".git", "config")
+		existing := readFile(t, cfgPath)
+		writeFile(t, cfgPath, append(existing, []byte("\n[core]\n\tcheckRoundtripEncoding\n")...))
+		err := repo.ValidateProspectiveWorktreeContents("child", "refs/heads/tasks", nil)
+		if err == nil || !strings.Contains(err.Error(), "core.checkRoundtripEncoding requires a value") {
+			t.Fatalf("expected checkRoundtripEncoding config error, got %v", err)
+		}
+	})
+
+	t.Run("subdir-gitattributes-applied", func(t *testing.T) {
+		t.Parallel()
+		repo, _ := fixture(t, false)
+		tip := commitFiles(t, repo, ID{}, map[string]string{
+			"plain.txt":          "\xff",
+			"sub/.gitattributes": "*.txt working-tree-encoding=UTF-16LE\n",
+			"sub/bad.txt":        "\xff",
+		})
+		publish(t, repo, "refs/heads/tasks", tip, ID{})
+		err := repo.ValidateProspectiveWorktreeContents("child", "refs/heads/tasks", nil)
+		if err == nil || !strings.Contains(err.Error(), "sub/bad.txt") || !strings.Contains(err.Error(), "working-tree-encoding") {
+			t.Fatalf("expected subdir encoding error for sub/bad.txt, got %v", err)
+		}
+	})
 }

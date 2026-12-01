@@ -92,13 +92,14 @@ static void task_encoding_cleanup(git_filter *self, void *payload) {
     free(p);
 }
 
-static int task_encoding_payload_new(void **out, git_repository *repo,
-                                     const char *path, const char *attribute) {
-    git_config *config = NULL;
+static int task_encoding_payload_new_with_config(void **out, git_repository *repo,
+                                                 git_config *config,
+                                                 const char *path, const char *attribute) {
+    git_config *owned_config = NULL;
     git_config_entry *setting = NULL;
     const char *roundtrip = "SHIFT-JIS";
     task_encoding_payload *p;
-    int error;
+    int error = 0;
     *out = NULL;
     if (GIT_ATTR_IS_UNSPECIFIED(attribute)) return GIT_PASSTHROUGH;
     // Stable libgit2 collapses an empty assignment into boolean true. Reject
@@ -120,7 +121,10 @@ static int task_encoding_payload_new(void **out, git_repository *repo,
         return task_encoding_oom();
     }
     p->strict_clean = !task_encoding_comparing(repo);
-    error = git_repository_config_snapshot(&config, repo);
+    if (!config) {
+        error = git_repository_config_snapshot(&owned_config, repo);
+        config = owned_config;
+    }
     if (!error) {
         error = git_config_get_entry(&setting, config, "core.checkroundtripencoding");
         if (error == GIT_ENOTFOUND) {
@@ -135,10 +139,15 @@ static int task_encoding_payload_new(void **out, git_repository *repo,
     }
     if (!error) p->roundtrip = task_encoding_roundtrip(roundtrip, attribute);
     git_config_entry_free(setting);
-    git_config_free(config);
+    git_config_free(owned_config);
     if (error) { task_encoding_cleanup(NULL, p); return error; }
     *out = p;
     return 0;
+}
+
+static int task_encoding_payload_new(void **out, git_repository *repo,
+                                     const char *path, const char *attribute) {
+    return task_encoding_payload_new_with_config(out, repo, NULL, path, attribute);
 }
 
 static int task_encoding_check(git_filter *self, void **payload,
@@ -452,12 +461,13 @@ static int task_encoding_validate(git_repository *repo, const char *path,
     return error;
 }
 
-static int task_encoding_validate_blob(git_repository *repo, const char *path,
-                                       const git_oid *id, int clean, int index_only,
-                                       const char **failed_op) {
+static int task_encoding_validate_blob_attr(git_repository *repo, git_config *config,
+                                            const char *path, const git_oid *id,
+                                            const char *attribute, int clean,
+                                            const char **failed_op) {
     void *payload = NULL;
     git_blob *blob = NULL;
-    int error = task_encoding_prepare(&payload, repo, path, index_only);
+    int error = task_encoding_payload_new_with_config(&payload, repo, config, path, attribute);
     if (error == GIT_PASSTHROUGH) return 0;
     if (error) {
         *failed_op = "preflight working-tree-encoding";
@@ -484,10 +494,256 @@ static int task_encoding_validate_blob(git_repository *repo, const char *path,
     task_encoding_cleanup(NULL, payload);
     return error;
 }
+
+static int task_encoding_validate_blob(git_repository *repo, const char *path,
+                                       const git_oid *id, int clean, int index_only,
+                                       const char **failed_op) {
+    const char *attribute = NULL;
+    int error = git_attr_get(&attribute, repo, index_only ? GIT_ATTR_CHECK_INDEX_ONLY :
+                             GIT_ATTR_CHECK_FILE_THEN_INDEX, path, "working-tree-encoding");
+    if (error) {
+        *failed_op = "preflight working-tree-encoding";
+        return error;
+    }
+    return task_encoding_validate_blob_attr(repo, NULL, path, id, attribute, clean, failed_op);
+}
+
+enum {
+    TASK_PREFLIGHT_OK = 0,
+    TASK_PREFLIGHT_ERR_NATIVE = 1,
+    TASK_PREFLIGHT_ERR_INVALID_PATH = 2,
+    TASK_PREFLIGHT_ERR_UNSAFE_PATH = 3,
+    TASK_PREFLIGHT_ERR_EXTERNAL_FILTER = 4,
+    TASK_PREFLIGHT_ERR_CONFIG = 5
+};
+
+typedef struct {
+    int kind;
+    int native_code;
+    const char *failed_op;
+    const char *filter_key;
+    char *path;
+    char *driver;
+    char *config_key;
+} task_preflight_result;
+
+static void task_preflight_result_free(task_preflight_result *r) {
+    if (!r) return;
+    free(r->path);
+    free(r->driver);
+    free(r->config_key);
+    r->path = NULL;
+    r->driver = NULL;
+    r->config_key = NULL;
+}
+
+// Mirrors Go literalPath() for NUL-terminated index entry paths:
+// 0 = valid, 1 = invalid ("expected a literal..."), 2 = unsafe ("unsafe...").
+static int task_preflight_check_literal_path(const char *path) {
+    if (!path || path[0] == '\0' || path[0] == '/') {
+        return 1;
+    }
+    const char *p = path;
+    for (;;) {
+        const char *slash = strchr(p, '/');
+        size_t len = slash ? (size_t)(slash - p) : strlen(p);
+        if (len == 0) {
+            return 2;
+        }
+        if (len == 1 && p[0] == '.') {
+            return 2;
+        }
+        if (len == 2 && p[0] == '.' && p[1] == '.') {
+            return 2;
+        }
+        if (len == 4 &&
+            p[0] == '.' &&
+            (p[1] == 'g' || p[1] == 'G') &&
+            (p[2] == 'i' || p[2] == 'I') &&
+            (p[3] == 't' || p[3] == 'T')) {
+            return 2;
+        }
+        if (!slash) {
+            break;
+        }
+        p = slash + 1;
+    }
+    return 0;
+}
+
+// Single-crossing preflight over the already-populated in-memory index:
+// validates literal paths, external smudge/process filter drivers, and
+// working-tree-encoding blobs in one pass without per-entry cgo crossings.
+static void task_preflight_index(task_preflight_result *out, git_repository *repo) {
+    git_index *index = NULL;
+    git_config *config = NULL;
+    memset(out, 0, sizeof(*out));
+
+    int error = git_attr_cache_flush(repo);
+    if (error) {
+        out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+        out->native_code = error;
+        out->failed_op = "refresh attributes";
+        goto cleanup;
+    }
+
+    error = git_repository_index(&index, repo);
+    if (error) {
+        out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+        out->native_code = error;
+        out->failed_op = "read planned worktree index";
+        goto cleanup;
+    }
+
+    const char *attr_names[2] = {"filter", "working-tree-encoding"};
+    static const char *const filter_keys[2] = {"smudge", "process"};
+    size_t count = git_index_entrycount(index);
+
+    for (size_t i = 0; i < count; i++) {
+        const git_index_entry *entry = git_index_get_byindex(index, i);
+        if (!entry) continue;
+        if (git_index_entry_stage(entry) != 0) continue;
+        if (entry->mode != GIT_FILEMODE_BLOB && entry->mode != GIT_FILEMODE_BLOB_EXECUTABLE) {
+            continue;
+        }
+
+        int path_status = task_preflight_check_literal_path(entry->path);
+        if (path_status != 0) {
+            out->path = strdup(entry->path ? entry->path : "");
+            if (!out->path) {
+                git_error_set_oom();
+                out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+                out->native_code = -1;
+                out->failed_op = "validate worktree path";
+            } else {
+                out->kind = path_status == 1 ? TASK_PREFLIGHT_ERR_INVALID_PATH
+                                             : TASK_PREFLIGHT_ERR_UNSAFE_PATH;
+            }
+            goto cleanup;
+        }
+
+        const char *values[2] = {NULL, NULL};
+        error = git_attr_get_many(values, repo, GIT_ATTR_CHECK_INDEX_ONLY,
+                                  entry->path, 2, attr_names);
+        if (error) {
+            out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+            out->native_code = error;
+            out->failed_op = "read worktree attributes";
+            goto cleanup;
+        }
+
+        if (git_attr_value(values[0]) == GIT_ATTR_VALUE_STRING && values[0][0] != '\0') {
+            if (!config) {
+                error = git_repository_config_snapshot(&config, repo);
+                if (error) {
+                    out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+                    out->native_code = error;
+                    out->failed_op = "read operation configuration";
+                    goto cleanup;
+                }
+            }
+            const char *driver = values[0];
+            size_t driver_len = strlen(driver);
+            for (int k = 0; k < 2; k++) {
+                const char *key = filter_keys[k];
+                size_t key_len = strlen(key);
+                if (driver_len > SIZE_MAX - 9 - key_len) {
+                    git_error_set_oom();
+                    out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+                    out->native_code = -1;
+                    out->failed_op = "read filter configuration";
+                    goto cleanup;
+                }
+                size_t cfg_len = 7 + driver_len + 1 + key_len + 1;
+                char stack_key[128];
+                char *heap_key = NULL;
+                char *cfg_key = stack_key;
+                if (cfg_len > sizeof(stack_key)) {
+                    heap_key = malloc(cfg_len);
+                    if (!heap_key) {
+                        git_error_set_oom();
+                        out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+                        out->native_code = -1;
+                        out->failed_op = "read filter configuration";
+                        goto cleanup;
+                    }
+                    cfg_key = heap_key;
+                }
+                memcpy(cfg_key, "filter.", 7);
+                memcpy(cfg_key + 7, driver, driver_len);
+                cfg_key[7 + driver_len] = '.';
+                memcpy(cfg_key + 7 + driver_len + 1, key, key_len + 1);
+
+                const char *command = NULL;
+                int cfg_err = git_config_get_string(&command, config, cfg_key);
+                if (cfg_err == GIT_ENOTFOUND) {
+                    git_error_clear();
+                    free(heap_key);
+                    continue;
+                }
+                if (cfg_err < 0) {
+                    out->config_key = heap_key ? heap_key : strdup(cfg_key);
+                    if (!out->config_key) {
+                        git_error_set_oom();
+                        out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+                        out->native_code = -1;
+                        out->failed_op = "read filter configuration";
+                    } else {
+                        out->kind = TASK_PREFLIGHT_ERR_CONFIG;
+                        out->native_code = cfg_err;
+                    }
+                    goto cleanup;
+                }
+                free(heap_key);
+                if (command && command[0] != '\0') {
+                    out->path = strdup(entry->path);
+                    out->driver = strdup(driver);
+                    if (!out->path || !out->driver) {
+                        git_error_set_oom();
+                        out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+                        out->native_code = -1;
+                        out->failed_op = "preflight external filter";
+                    } else {
+                        out->kind = TASK_PREFLIGHT_ERR_EXTERNAL_FILTER;
+                        out->filter_key = key;
+                    }
+                    goto cleanup;
+                }
+            }
+        }
+
+        if (!GIT_ATTR_IS_UNSPECIFIED(values[1])) {
+            if (!config && GIT_ATTR_HAS_VALUE(values[1]) && values[1][0] != '\0' &&
+                !task_encoding_utf(values[1], "8")) {
+                error = git_repository_config_snapshot(&config, repo);
+                if (error) {
+                    out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+                    out->native_code = error;
+                    out->failed_op = "preflight working-tree-encoding";
+                    goto cleanup;
+                }
+            }
+            const char *failed_op = NULL;
+            error = task_encoding_validate_blob_attr(repo, config, entry->path,
+                                                     &entry->id, values[1], 0, &failed_op);
+            if (error) {
+                out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+                out->native_code = error;
+                out->failed_op = failed_op ? failed_op : "preflight working-tree-encoding";
+                goto cleanup;
+            }
+        }
+    }
+
+cleanup:
+    git_config_free(config);
+    git_index_free(index);
+}
 */
 import "C"
 
 import (
+	"fmt"
 	"unsafe"
 )
 
@@ -586,4 +842,49 @@ func (r *Repository) validateEncodingWorktreePath(path, full string) error {
 	return r.call("validate worktree encoding", func(repo *C.git_repository) error {
 		return validateEncodingWorktree(repo, path, full)
 	})
+}
+
+// preflightWorktreeIndex validates all regular-file entries in repo's active
+// in-memory index (literal path rules, external smudge/process filter drivers,
+// and working-tree-encoding blobs) in a single cgo crossing.
+func preflightWorktreeIndex(repo *C.git_repository) error {
+	var result C.task_preflight_result
+	C.task_preflight_index(&result, repo)
+	if result.kind == C.TASK_PREFLIGHT_OK {
+		return nil
+	}
+	defer C.task_preflight_result_free(&result)
+	switch result.kind {
+	case C.TASK_PREFLIGHT_ERR_INVALID_PATH:
+		return fmt.Errorf("expected a literal repository-relative path: %q", C.GoString(result.path))
+	case C.TASK_PREFLIGHT_ERR_UNSAFE_PATH:
+		return fmt.Errorf("unsafe repository-relative path: %q", C.GoString(result.path))
+	case C.TASK_PREFLIGHT_ERR_EXTERNAL_FILTER:
+		return fmt.Errorf("path %q requires external filter driver %q (%s); tasktool does not execute external drivers; perform this operation with your normal Git workflow and retry (no filter bypass)",
+			C.GoString(result.path), C.GoString(result.driver), C.GoString(result.filter_key))
+	case C.TASK_PREFLIGHT_ERR_CONFIG:
+		return nativeError("read "+C.GoString(result.config_key), result.native_code)
+	default:
+		op := "preflight worktree"
+		if result.failed_op != nil {
+			op = C.GoString(result.failed_op)
+		}
+		return nativeError(op, result.native_code)
+	}
+}
+
+func checkPreflightLiteralPath(path string) error {
+	p, err := cstring(path)
+	if err != nil {
+		return fmt.Errorf("expected a literal repository-relative path: %q", path)
+	}
+	defer free(p)
+	switch C.task_preflight_check_literal_path(p) {
+	case 0:
+		return nil
+	case 1:
+		return fmt.Errorf("expected a literal repository-relative path: %q", path)
+	default:
+		return fmt.Errorf("unsafe repository-relative path: %q", path)
+	}
 }

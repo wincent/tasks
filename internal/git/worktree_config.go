@@ -47,19 +47,7 @@ func preflightWorktree(source *C.git_repository, config *C.git_config, tree *C.g
 	return withProspectiveWorktreeView(source, config, tree, func(view *Repository) error {
 		repo := view.ptr
 		if tree != nil {
-			paths, err := changedOperationPaths(repo, nil, tree)
-			if err != nil {
-				return err
-			}
-			if err := validateOperationPaths(repo, paths, "smudge", true); err != nil {
-				return err
-			}
-			var index *C.git_index
-			if err := nativeError("read planned worktree index", C.git_repository_index(&index, repo)); err != nil {
-				return err
-			}
-			defer C.git_index_free(index)
-			if err := validateIndexContent(repo, index, paths); err != nil {
+			if err := preflightWorktreeIndex(repo); err != nil {
 				return err
 			}
 		}
