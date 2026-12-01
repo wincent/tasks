@@ -1,6 +1,6 @@
 # TASKS-164: Share pre-open configuration capture across validation checks in openRepository
 
-Status: active
+Status: merged
 
 ## Description
 
