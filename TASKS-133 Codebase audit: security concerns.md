@@ -1,6 +1,6 @@
 # TASKS-133: Codebase audit: security concerns
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -35,3 +35,13 @@ Read-only security audit of `HEAD` `2925cfa835571b4741d7cb5b27fad62e631cbbe5` ac
 - Location: `internal/adapters/signing/signing.go:423-425` (`Adapter.verifySSH`), wired to `streams.Err` at `internal/cli/merge.go:288` (`publishMerge`)
 - Rationale: During `tasks merge` or `tasks run` when `merge.verifySignatures = true`, `gpg.format = ssh`, and `gpg.ssh.revocationFile` points to a nonexistent path, `verifySSH` writes `fmt.Fprintf(a.Diagnostic, "warning: ssh signing revocation file configured but not found: %s\n", revocation)` directly to `a.Diagnostic` (`streams.Err`) without stripping terminal control sequences. Unlike all other stderr diagnostics in `internal/cli/merge.go` (lines 161, 176, 365, 397, which sanitize via `errP.inline` / `errP.text`), a repository-controlled `gpg.ssh.revocationFile` value containing escape sequences is emitted raw to an interactive TTY stderr.
 - Recommended fix: Sanitize `revocation` when writing to an interactive terminal (for example, by passing a TTY-sanitizing `io.Writer` for `Diagnostic` in `internal/cli/merge.go:288` or sanitizing with `terminal.Plain` in `verifySSH` when `a.Diagnostic` is a TTY).
+
+## Closed (2026-12-01T09:01:19Z)
+
+Split all approved findings from this audit into focused tasks:
+
+- TASKS-136: Validate workdir and gitdir ownership independently for .git gitfiles (Finding 1)
+- TASKS-137: Enforce O_NONBLOCK, regular-file, and size bounds on Git config includes and config.worktree (Finding 2)
+- TASKS-138: Sanitize interactive TTY output passed to glow and SSH signing diagnostics (Findings 3 and 4)
+
+Deferred or rejected findings: none.
