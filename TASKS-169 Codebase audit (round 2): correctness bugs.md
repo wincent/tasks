@@ -1,6 +1,6 @@
 # TASKS-169: Codebase audit (round 2): correctness bugs
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -37,3 +37,13 @@ No concrete High-severity correctness defects met the verification bar.
 - Locations: `internal/cli/render.go:17-41` (`renderMarkdown`); caller: `internal/cli/command_show.go:42` (`tasks show`)
 - Rationale: When `tasks show` renders interactively and `glow` is found on `PATH`, `renderMarkdown` invokes `exec.CommandContext(ctx, binary, "-")` (line 22). If `ctx` is cancelled (for example via SIGINT or SIGTERM) while `glow` is running, `command.Run()` returns an error, and the `else` branch (lines 30-40) does not check `ctx.Err()`. Instead, it prints `"tasks: glow failed (...); showing raw Markdown"` to `streams.Err`, writes the entire raw Markdown body to `streams.Out`, and returns `nil`, masking cancellation and producing unexpected output after interruption.
 - Recommended fix: Check `if ctx.Err() != nil { return ctx.Err() }` inside the `command.Run()` error branch (`internal/cli/render.go:30`) before logging the fallback diagnostic or printing raw Markdown.
+
+## Closed (2026-12-01T15:16:34Z)
+
+Split all approved findings from this audit into focused tasks:
+
+- TASKS-174: Sync parent directories of newly created artifact directories before publishing refs (Finding 1)
+- TASKS-175: Check worktree, history, and task-lock preconditions before opening editors and retain drafts on failure (Findings 2 and 3)
+- TASKS-176: Return ctx.Err() when glow is cancelled in renderMarkdown instead of printing raw Markdown (Finding 4)
+
+Deferred or rejected findings: none.
