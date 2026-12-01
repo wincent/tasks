@@ -1,6 +1,6 @@
 # TASKS-172: Reject C0 and C1 control characters in topics, .tasks.yml escapes, and user config YAML escapes
 
-Status: active
+Status: merged
 
 ## Description
 
