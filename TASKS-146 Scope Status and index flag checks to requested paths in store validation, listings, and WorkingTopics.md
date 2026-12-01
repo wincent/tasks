@@ -1,6 +1,6 @@
 # TASKS-146: Scope Status and index flag checks to requested paths in store validation, listings, and WorkingTopics
 
-Status: open
+Status: active
 
 ## Description
 
