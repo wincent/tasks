@@ -1,6 +1,6 @@
 # TASKS-153: Replace raw OpenPTY calls with CapturePTY and remove fixed timeouts in TestStatusWatchInteractivePTY
 
-Status: open
+Status: active
 
 ## Description
 
