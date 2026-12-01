@@ -222,6 +222,193 @@ func TestConfigCommand(t *testing.T) {
 	})
 }
 
+func TestResolveLaunchOptionsTerminalStatusPrecedence(t *testing.T) {
+	t.Parallel()
+
+	writeConfig := func(t *testing.T, path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cases := []struct {
+		name       string
+		configYAML string
+		homeYAML   string
+		env        []string
+		modelFlag  string
+		want       launchOptions
+	}{
+		{
+			name: "default enabled when config and env unset",
+			want: launchOptions{terminalStatus: true},
+		},
+		{
+			name:       "config false without model",
+			configYAML: "terminal:\n  status: false\n",
+			want:       launchOptions{terminalStatus: false},
+		},
+		{
+			name:       "config true without model",
+			configYAML: "terminal:\n  status: true\n",
+			want:       launchOptions{terminalStatus: true},
+		},
+		{
+			name:       "empty env preserves config false",
+			configYAML: "terminal:\n  status: false\n",
+			env:        []string{"TASKS_TERMINAL_STATUS="},
+			want:       launchOptions{terminalStatus: false},
+		},
+		{
+			name:       "empty env preserves config true",
+			configYAML: "terminal:\n  status: true\n",
+			env:        []string{"TASKS_TERMINAL_STATUS="},
+			want:       launchOptions{terminalStatus: true},
+		},
+		{
+			name: "env 0 overrides default",
+			env:  []string{"TASKS_TERMINAL_STATUS=0"},
+			want: launchOptions{terminalStatus: false},
+		},
+		{
+			name: "env false overrides default",
+			env:  []string{"TASKS_TERMINAL_STATUS=false"},
+			want: launchOptions{terminalStatus: false},
+		},
+		{
+			name: "env off overrides default",
+			env:  []string{"TASKS_TERMINAL_STATUS=off"},
+			want: launchOptions{terminalStatus: false},
+		},
+		{
+			name: "env 1 overrides default",
+			env:  []string{"TASKS_TERMINAL_STATUS=1"},
+			want: launchOptions{terminalStatus: true},
+		},
+		{
+			name: "env true overrides default",
+			env:  []string{"TASKS_TERMINAL_STATUS=true"},
+			want: launchOptions{terminalStatus: true},
+		},
+		{
+			name: "env on overrides default",
+			env:  []string{"TASKS_TERMINAL_STATUS=on"},
+			want: launchOptions{terminalStatus: true},
+		},
+		{
+			name:       "env 0 overrides config true",
+			configYAML: "terminal:\n  status: true\n",
+			env:        []string{"TASKS_TERMINAL_STATUS=0"},
+			want:       launchOptions{terminalStatus: false},
+		},
+		{
+			name:       "env FALSE overrides config true",
+			configYAML: "terminal:\n  status: true\n",
+			env:        []string{"TASKS_TERMINAL_STATUS=FALSE"},
+			want:       launchOptions{terminalStatus: false},
+		},
+		{
+			name:       "env Off overrides config true",
+			configYAML: "terminal:\n  status: true\n",
+			env:        []string{"TASKS_TERMINAL_STATUS=Off"},
+			want:       launchOptions{terminalStatus: false},
+		},
+		{
+			name:       "env 1 overrides config false",
+			configYAML: "terminal:\n  status: false\n",
+			env:        []string{"TASKS_TERMINAL_STATUS=1"},
+			want:       launchOptions{terminalStatus: true},
+		},
+		{
+			name:       "env true overrides config false",
+			configYAML: "terminal:\n  status: false\n",
+			env:        []string{"TASKS_TERMINAL_STATUS=true"},
+			want:       launchOptions{terminalStatus: true},
+		},
+		{
+			name:       "env ON overrides config false",
+			configYAML: "terminal:\n  status: false\n",
+			env:        []string{"TASKS_TERMINAL_STATUS=ON"},
+			want:       launchOptions{terminalStatus: true},
+		},
+		{
+			name:       "env override combines with model alias expansion",
+			configYAML: "models:\n  aliases:\n    sol: openai-codex/gpt-6.2-sol\nterminal:\n  status: false\n",
+			env:        []string{"TASKS_TERMINAL_STATUS=1"},
+			modelFlag:  "sol:high",
+			want: launchOptions{
+				model:          "openai-codex/gpt-6.2-sol:high",
+				hasModel:       true,
+				terminalStatus: true,
+			},
+		},
+		{
+			name:     "HOME config fallback when XDG_CONFIG_HOME unset",
+			homeYAML: "terminal:\n  status: false\n",
+			want:     launchOptions{terminalStatus: false},
+		},
+		{
+			name:     "HOME config fallback when XDG_CONFIG_HOME relative",
+			homeYAML: "terminal:\n  status: false\n",
+			env:      []string{"XDG_CONFIG_HOME=relative/xdg"},
+			want:     launchOptions{terminalStatus: false},
+		},
+		{
+			name:       "XDG_CONFIG_HOME overrides HOME config",
+			configYAML: "terminal:\n  status: false\n",
+			homeYAML:   "terminal:\n  status: true\n",
+			want:       launchOptions{terminalStatus: false},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := []string{}
+			if tc.homeYAML != "" {
+				home := t.TempDir()
+				writeConfig(t, filepath.Join(home, ".config", "tasks", "config.yml"), tc.homeYAML)
+				env = append(env, "HOME="+home)
+			}
+			if tc.configYAML != "" {
+				xdg := t.TempDir()
+				writeConfig(t, filepath.Join(xdg, "tasks", "config.yml"), tc.configYAML)
+				env = append(env, "XDG_CONFIG_HOME="+xdg)
+			}
+			env = append(env, tc.env...)
+
+			var args arguments
+			if tc.modelFlag != "" {
+				args.values = map[string][]string{"--model": {tc.modelFlag}}
+			}
+
+			got, err := resolveLaunchOptions(args, IO{Env: env})
+			if err != nil {
+				t.Fatalf("resolveLaunchOptions unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("resolveLaunchOptions = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("invalid config returns error even with valid env", func(t *testing.T) {
+		t.Parallel()
+		xdg := t.TempDir()
+		cfgPath := filepath.Join(xdg, "tasks", "config.yml")
+		writeConfig(t, cfgPath, "terminal:\n  status: maybe\n")
+
+		_, err := resolveLaunchOptions(arguments{}, IO{Env: []string{"XDG_CONFIG_HOME=" + xdg, "TASKS_TERMINAL_STATUS=1"}})
+		if err == nil || !strings.Contains(err.Error(), "invalid config") || !strings.Contains(err.Error(), cfgPath) {
+			t.Fatalf("resolveLaunchOptions error = %v, want invalid config referencing %s", err, cfgPath)
+		}
+	})
+}
+
 func TestResolveLaunchOptionsTerminalStatusError(t *testing.T) {
 	t.Parallel()
 

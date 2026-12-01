@@ -265,155 +265,52 @@ func TestProgramStatusCancellationClearsRecord(t *testing.T) {
 	testutil.AssertOSC7501States(t, gotOut, "working", "clear")
 }
 
-func TestProgramStatusGatingConditions(t *testing.T) {
+func TestProgramStatusLaunchWiring(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name       string
 		args       []string
-		tty        bool
+		setupTask  bool
+		commit     bool
+		configYAML string
 		envUpdates []string
 		wantStates []string
 	}{
 		{
-			name:       "outside tmux",
+			name:       "run disabled via config",
 			args:       []string{"run", "1"},
-			tty:        true,
-			envUpdates: []string{"TMUX", "TERM=xterm-256color"},
-			wantStates: nil,
-		},
-		{
-			name:       "empty tmux",
-			args:       []string{"run", "1"},
-			tty:        true,
-			envUpdates: []string{"TMUX=", "TERM=xterm-256color"},
-			wantStates: nil,
-		},
-		{
-			name:       "non-terminal stdout",
-			args:       []string{"run", "1"},
-			tty:        false,
+			setupTask:  true,
+			configYAML: "terminal:\n  status: false\n",
 			envUpdates: []string{"TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color"},
 			wantStates: nil,
 		},
 		{
-			name:       "dumb terminal",
+			name:       "go disabled via env",
+			args:       []string{"go", "Disabled status"},
+			setupTask:  false,
+			envUpdates: []string{"TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color", "TASKS_TERMINAL_STATUS=0"},
+			wantStates: nil,
+		},
+		{
+			name:       "env enable still respects outside tmux gating",
 			args:       []string{"run", "1"},
-			tty:        true,
-			envUpdates: []string{"TMUX=/tmp/tmux-1000/default,123,0", "TERM=dumb"},
+			setupTask:  true,
+			envUpdates: []string{"TMUX", "TERM=xterm-256color", "TASKS_TERMINAL_STATUS=1"},
 			wantStates: nil,
 		},
 		{
 			name:       "no color still emits program status",
 			args:       []string{"run", "1"},
-			tty:        true,
+			setupTask:  true,
 			envUpdates: []string{"TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color", "NO_COLOR=1"},
 			wantStates: []string{"working", "done"},
 		},
 		{
 			name:       "tasks pi does not emit",
 			args:       []string{"pi", "1"},
-			tty:        true,
-			envUpdates: []string{"TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color"},
-			wantStates: nil,
-		},
-		{
-			name:       "preflight error emits nothing",
-			args:       []string{"run", "999"},
-			tty:        true,
-			envUpdates: []string{"TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color"},
-			wantStates: nil,
-		},
-		{
-			name:       "non-launch command emits nothing",
-			args:       []string{"list"},
-			tty:        true,
-			envUpdates: []string{"TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color"},
-			wantStates: nil,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			wf := taskWorkflowFixture(t)
-			run(t, wf.root, "create", "Gating test", "--body", "requirements")
-
-			env := withEnv(wf.env, tc.envUpdates...)
-			var diag bytes.Buffer
-			streams := IO{
-				Err: &diag,
-				Env: env,
-				Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
-					commitImplementation(t, piWorktree(t, child), "ok.txt", "done\n")
-					return process.Result{}
-				}),
-			}
-			var readOut func() string
-			if tc.tty {
-				slave, reader := testutil.CapturePTY(t, 120)
-				streams.In, streams.Out = slave, slave
-				readOut = reader
-			} else {
-				var buf bytes.Buffer
-				streams.Out = &buf
-				readOut = buf.String
-			}
-
-			err := Run(context.Background(), wf.root, tc.args, streams)
-			gotOut := readOut()
-			if tc.name == "preflight error emits nothing" {
-				if err == nil {
-					t.Fatal("expected preflight error for nonexistent task")
-				}
-			} else if err != nil {
-				t.Fatalf("%v failed: %v\nstderr: %s", tc.args, err, diag.String())
-			}
-			testutil.AssertOSC7501States(t, gotOut, tc.wantStates...)
-		})
-	}
-}
-
-func TestProgramStatusConfigAndEnvPrecedence(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		name       string
-		args       []string
-		setupTask  bool
-		configYAML string
-		envUpdates []string
-		wantStates []string
-	}{
-		{
-			name:       "run disabled via config without model",
-			args:       []string{"run", "1"},
 			setupTask:  true,
-			configYAML: "terminal:\n  status: false\n",
+			commit:     true,
 			envUpdates: []string{"TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color"},
-			wantStates: nil,
-		},
-		{
-			name:       "run env false overrides config true",
-			args:       []string{"run", "1"},
-			setupTask:  true,
-			configYAML: "terminal:\n  status: true\n",
-			envUpdates: []string{"TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color", "TASKS_TERMINAL_STATUS=FALSE"},
-			wantStates: nil,
-		},
-		{
-			name:       "go env on overrides config false",
-			args:       []string{"go", "Env on go"},
-			setupTask:  false,
-			configYAML: "terminal:\n  status: false\n",
-			envUpdates: []string{"TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color", "TASKS_TERMINAL_STATUS=ON"},
-			wantStates: []string{"working", "done"},
-		},
-		{
-			name:       "env 1 still respects outside tmux gating",
-			args:       []string{"run", "1"},
-			setupTask:  true,
-			configYAML: "terminal:\n  status: false\n",
-			envUpdates: []string{"TMUX", "TERM=xterm-256color", "TASKS_TERMINAL_STATUS=1"},
 			wantStates: nil,
 		},
 	}
@@ -423,7 +320,7 @@ func TestProgramStatusConfigAndEnvPrecedence(t *testing.T) {
 			t.Parallel()
 			wf := taskWorkflowFixture(t)
 			if tc.setupTask {
-				run(t, wf.root, "create", "Status config test", "--body", "requirements")
+				run(t, wf.root, "create", "Status wiring test", "--body", "requirements")
 			}
 
 			env := withEnv(wf.env, tc.envUpdates...)
@@ -439,18 +336,20 @@ func TestProgramStatusConfigAndEnvPrecedence(t *testing.T) {
 
 			slave, readOut := testutil.CapturePTY(t, 120)
 			var diag bytes.Buffer
-			streams := IO{
+			err := Run(context.Background(), wf.root, tc.args, IO{
 				In:  slave,
 				Out: slave,
 				Err: &diag,
 				Env: env,
 				Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
-					commitImplementation(t, piWorktree(t, child), "status-cfg.txt", "ok\n")
+					if tc.commit {
+						commitImplementation(t, piWorktree(t, child), "ok.txt", "done\n")
+					} else {
+						piWorktree(t, child)
+					}
 					return process.Result{}
 				}),
-			}
-
-			err := Run(context.Background(), wf.root, tc.args, streams)
+			})
 			gotOut := readOut()
 			if err != nil {
 				t.Fatalf("%v failed: %v\nstderr: %s", tc.args, err, diag.String())
@@ -458,4 +357,42 @@ func TestProgramStatusConfigAndEnvPrecedence(t *testing.T) {
 			testutil.AssertOSC7501States(t, gotOut, tc.wantStates...)
 		})
 	}
+}
+
+func TestProgramStatusReadOnlyAndPreflight(t *testing.T) {
+	t.Parallel()
+	wf := taskWorkflowFixture(t)
+	env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
+
+	t.Run("preflight error emits nothing", func(t *testing.T) {
+		slave, readOut := testutil.CapturePTY(t, 120)
+		var diag bytes.Buffer
+		err := Run(context.Background(), wf.root, []string{"run", "999"}, IO{
+			In:  slave,
+			Out: slave,
+			Err: &diag,
+			Env: env,
+		})
+		gotOut := readOut()
+		if err == nil {
+			t.Fatal("expected preflight error for nonexistent task")
+		}
+		testutil.AssertOSC7501States(t, gotOut)
+	})
+
+	t.Run("non-launch command emits nothing", func(t *testing.T) {
+		slave, readOut := testutil.CapturePTY(t, 120)
+		var diag bytes.Buffer
+		err := Run(context.Background(), wf.root, []string{"list"}, IO{
+			In:  slave,
+			Out: slave,
+			Err: &diag,
+			Env: env,
+		})
+		gotOut := readOut()
+		if err != nil {
+			t.Fatalf("list failed: %v\nstderr: %s", err, diag.String())
+		}
+		testutil.AssertOSC7501States(t, gotOut)
+	})
 }

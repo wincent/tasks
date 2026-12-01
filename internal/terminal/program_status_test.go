@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"os"
 	"testing"
 
 	"github.com/wincent/tasks/internal/testutil"
@@ -81,6 +83,14 @@ func TestProgramStatusHelpers(t *testing.T) {
 func TestNewProgramStatusGating(t *testing.T) {
 	t.Parallel()
 
+	t.Run("disabled for nil writer", func(t *testing.T) {
+		t.Parallel()
+		s := NewProgramStatus(nil, "/tmp/tmux-1000/default,123,0", "tmux-256color")
+		s.Working()
+		s.Finish(context.Background(), nil)
+		s.ClearIfActive()
+	})
+
 	t.Run("disabled for non-terminal writer", func(t *testing.T) {
 		t.Parallel()
 		var buf bytes.Buffer
@@ -89,6 +99,28 @@ func TestNewProgramStatusGating(t *testing.T) {
 		s.Finish(context.Background(), nil)
 		if buf.Len() != 0 {
 			t.Fatalf("expected no output for non-terminal writer, got %q", buf.String())
+		}
+	})
+
+	t.Run("disabled for non-terminal file descriptor", func(t *testing.T) {
+		t.Parallel()
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = r.Close() })
+		s := NewProgramStatus(w, "/tmp/tmux-1000/default,123,0", "tmux-256color")
+		s.Working()
+		s.Finish(context.Background(), nil)
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("expected no output for non-terminal pipe fd, got %q", string(got))
 		}
 	})
 
@@ -108,6 +140,15 @@ func TestNewProgramStatusGating(t *testing.T) {
 		s.Working()
 		s.Finish(context.Background(), nil)
 		testutil.AssertOSC7501States(t, readOut())
+	})
+
+	t.Run("enabled with empty TERM inside tmux", func(t *testing.T) {
+		t.Parallel()
+		out, readOut := testutil.CapturePTY(t, 80)
+		s := NewProgramStatus(out, "/tmp/tmux-1000/default,123,0", "")
+		s.Working()
+		s.Finish(context.Background(), nil)
+		testutil.AssertOSC7501States(t, readOut(), "working", "done")
 	})
 
 	t.Run("enabled on PTY inside tmux with distinct ids", func(t *testing.T) {
