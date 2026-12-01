@@ -455,3 +455,125 @@ func TestCleanupApplyFreshCheckoutsReusesUnchangedAndDetectsMutations(t *testing
 		t.Fatalf("expected reservation on newly added worktree, got %v", err)
 	}
 }
+
+func TestCleanupUncheckedOutDestinationIsolation(t *testing.T) {
+	t.Parallel()
+	const topic = "release/delivery"
+	const taskBranch = "task/example-1"
+
+	setupSquashedUncheckedOut := func(t *testing.T) (*git.Repository, string, string) {
+		t.Helper()
+		repo, root := fixture(t)
+		base := fixtureRevision(t, repo, mainRef)
+		run(t, root, "create", "Deliver", "--topic", topic, "--body", "Squashed onto unchecked-out topic.")
+		setRef(t, repo, "refs/heads/"+topic, base, git.ID{})
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		wt := filepath.Join(dir, "task")
+		fixtureAddBranchWorktree(t, repo, taskBranch, wt, topic)
+		impl := commitImplementation(t, wt, "delivery.txt", "done\n")
+		tree := fixtureRootTree(t, repo, impl)
+		who, err := repo.Signatures()
+		if err != nil {
+			t.Fatal(err)
+		}
+		squashed, err := repo.WriteCommit(tree, []git.ID{base}, who.Author, who.Committer, "squash delivery\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		setRef(t, repo, "refs/heads/"+topic, squashed, base)
+		return repo, root, wt
+	}
+
+	t.Run("onbranch-policy-blocks-cleanup", func(t *testing.T) {
+		t.Parallel()
+		repo, root, wt := setupSquashedUncheckedOut(t)
+		common := filepath.Join(root, ".git")
+		writeSafetyFile(t, filepath.Join(common, "topic-policy"), "[merge]\n\trenames = false\n")
+		setFixtureConfig(t, repo, "includeIf.onbranch:release/.path", "topic-policy")
+
+		for _, args := range [][]string{{"cleanup"}, {"cleanup", "--apply"}} {
+			out := run(t, root, args...)
+			for _, want := range []string{
+				"Keep " + wt + ": unsupported cleanup merge policy: merge.renames",
+				"Keep branch " + taskBranch + ": unsupported cleanup merge policy: merge.renames",
+			} {
+				if !strings.Contains(out, want+"\n") {
+					t.Fatalf("%v missing %q in:\n%s", args, want, out)
+				}
+			}
+		}
+		if !fixtureHasBranch(t, repo, taskBranch) {
+			t.Fatalf("%s should be preserved when destination onbranch policy is unsupported", taskBranch)
+		}
+	})
+
+	t.Run("caller-worktree-config-does-not-block-cleanup", func(t *testing.T) {
+		t.Parallel()
+		for _, linked := range []bool{false, true} {
+			name := "main-checkout"
+			if linked {
+				name = "linked-worktree"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				repo, root, wt := setupSquashedUncheckedOut(t)
+				setFixtureConfig(t, repo, "extensions.worktreeConfig", "true")
+				callerDir := root
+				if linked {
+					dir, err := filepath.EvalSymlinks(t.TempDir())
+					if err != nil {
+						t.Fatal(err)
+					}
+					callerDir = filepath.Join(dir, "caller")
+					fixtureAddBranchWorktree(t, repo, "caller-branch", callerDir, "main")
+				}
+				systemGit(t, callerDir, "config", "--worktree", "merge.renames", "false")
+				systemGit(t, callerDir, "config", "--worktree", "branch."+topic+".mergeoptions", "--no-ff")
+
+				preview := run(t, callerDir, "cleanup")
+				for _, want := range []string{"Would remove " + wt, "Would remove branch " + taskBranch} {
+					if !strings.Contains(preview, want+"\n") {
+						t.Fatalf("preview missing %q in:\n%s", want, preview)
+					}
+				}
+				applied := run(t, callerDir, "cleanup", "--apply")
+				for _, want := range []string{"Removed " + wt, "Removed branch " + taskBranch} {
+					if !strings.Contains(applied, want+"\n") {
+						t.Fatalf("apply missing %q in:\n%s", want, applied)
+					}
+				}
+				if fixtureHasBranch(t, repo, taskBranch) {
+					t.Fatalf("%s should have been removed", taskBranch)
+				}
+			})
+		}
+	})
+
+	t.Run("caller-workdir-gitattributes-does-not-block-cleanup", func(t *testing.T) {
+		t.Parallel()
+		repo, root, wt := setupSquashedUncheckedOut(t)
+		// Commit .gitattributes on main (caller's branch/index) AND write an
+		// uncommitted .gitattributes in caller's working directory.
+		commitImplementation(t, root, ".gitattributes", "delivery.txt merge=custom\n")
+		writeSafetyFile(t, filepath.Join(root, ".gitattributes"), "* merge=union\n")
+
+		preview := run(t, root, "cleanup")
+		for _, want := range []string{"Would remove " + wt, "Would remove branch " + taskBranch} {
+			if !strings.Contains(preview, want+"\n") {
+				t.Fatalf("preview missing %q in:\n%s", want, preview)
+			}
+		}
+		applied := run(t, root, "cleanup", "--apply")
+		for _, want := range []string{"Removed " + wt, "Removed branch " + taskBranch} {
+			if !strings.Contains(applied, want+"\n") {
+				t.Fatalf("apply missing %q in:\n%s", want, applied)
+			}
+		}
+		if fixtureHasBranch(t, repo, taskBranch) {
+			t.Fatalf("%s should have been removed", taskBranch)
+		}
+	})
+}

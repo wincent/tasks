@@ -235,11 +235,13 @@ func attachReadOnlyObjects(target *C.git_odb, source *C.git_repository) error {
 	return nativeError("attach read-only objects", C.task_add_readonly_odb(target, source))
 }
 
-// Use a separate handle at the same repository location, with the caller's
-// configuration snapshot. Its object cache and all merge writes are disposable;
-// swapping an ODB on the live handle would leave quarantined objects cached.
-// The caller holds both the repository and merge-driver registry locks.
-func withMergeQuarantine(source *C.git_repository, run func(*C.git_repository) error) (err error) {
+// Use a separate handle at the same repository location (or bare at commondir
+// for an unchecked-out destination), with the supplied configuration snapshot
+// (or the caller's snapshot when config is nil). Its object cache and all merge
+// writes are disposable; swapping an ODB on the live handle would leave
+// quarantined objects cached. The caller holds both the repository and
+// merge-driver registry locks.
+func withMergeQuarantine(source *C.git_repository, config *C.git_config, bare bool, run func(*C.git_repository) error) (err error) {
 	directory, err := os.MkdirTemp("", "tasktool-merge-preflight-")
 	if err != nil {
 		return fmt.Errorf("create merge quarantine: %w", err)
@@ -263,18 +265,25 @@ func withMergeQuarantine(source *C.git_repository, run func(*C.git_repository) e
 		return err
 	}
 	var repo *C.git_repository
-	if err := nativeError("open merge preflight", C.git_repository_open(&repo, C.git_repository_path(source))); err != nil {
-		return err
+	if bare {
+		if err := nativeError("open merge preflight", C.git_repository_open_bare(&repo, C.git_repository_commondir(source))); err != nil {
+			return err
+		}
+	} else {
+		if err := nativeError("open merge preflight", C.git_repository_open(&repo, C.git_repository_path(source))); err != nil {
+			return err
+		}
 	}
 	defer C.git_repository_free(repo)
 	if err := nativeError("select merge quarantine", C.git_repository_set_odb(repo, odb)); err != nil {
 		return err
 	}
-	var config *C.git_config
-	if err := nativeError("read merge configuration", C.git_repository_config_snapshot(&config, source)); err != nil {
-		return err
+	if config == nil {
+		if err := nativeError("read merge configuration", C.git_repository_config_snapshot(&config, source)); err != nil {
+			return err
+		}
+		defer C.git_config_free(config)
 	}
-	defer C.git_config_free(config)
 	if err := nativeError("select preflight configuration", C.git_repository_set_config(repo, config)); err != nil {
 		return err
 	}

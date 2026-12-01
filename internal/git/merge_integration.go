@@ -155,30 +155,73 @@ static int task_check_changed_merge_attrs(
 import "C"
 
 import (
+	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 )
 
-// MergeWouldKeepTree tests the default three-way merge, not the history of
-// destination snapshots. Callers should check literal ancestry first.
+// MergeWouldKeepTree tests the default three-way merge against a checked-out
+// destination repository, not the history of destination snapshots. Callers
+// should check literal ancestry first.
 func (r *Repository) MergeWouldKeepTree(source, destination ID, destinationRef string) (bool, error) {
-	same, _, err := r.mergeWouldKeepTree(source, destination, destinationRef)
+	same, _, err := r.mergeWouldKeepTree(source, destination, destinationRef, true)
 	return same, err
 }
 
-func (r *Repository) mergeWouldKeepTree(source, destination ID, destinationRef string) (bool, uint64, error) {
+// BranchMergeWouldKeepTree tests the default three-way merge for an
+// unchecked-out destination branch. Shared configuration is evaluated in
+// destinationRef's branch context (matching BranchConfigurationEntries) without
+// any worktree's private configuration, and merge attributes are checked
+// strictly from the destination tree in a bare quarantine handle.
+func (r *Repository) BranchMergeWouldKeepTree(source, destination ID, destinationRef string) (bool, error) {
+	same, _, err := r.mergeWouldKeepTree(source, destination, destinationRef, false)
+	return same, err
+}
+
+func (r *Repository) mergeWouldKeepTree(source, destination ID, destinationRef string, checkedOut bool) (bool, uint64, error) {
+	if !checkedOut && (!strings.HasPrefix(destinationRef, "refs/heads/") || destinationRef == "refs/heads/") {
+		return false, 0, errors.New("branch cleanup merge requires a fully qualified branch reference")
+	}
 	mergeDriverRegistry.Lock()
 	defer mergeDriverRegistry.Unlock()
 	var same bool
 	var attrChecks uint64
-	err := r.call("simulate cleanup merge", func(repo *C.git_repository) error {
+	err := r.callNative("simulate cleanup merge", checkedOut, func(repo *C.git_repository) error {
 		if C.git_repository_is_shallow(repo) != 0 {
 			return fmt.Errorf("cannot simulate cleanup merge with shallow history")
 		}
-		if err := checkCleanupMergeConfig(repo, destinationRef); err != nil {
-			return err
+		var config *C.git_config
+		if checkedOut {
+			if err := nativeError("read cleanup merge configuration", C.git_repository_config_snapshot(&config, repo)); err != nil {
+				return err
+			}
+			defer C.git_config_free(config)
+			if err := checkCleanupMergeConfig(config, destinationRef); err != nil {
+				return err
+			}
+		} else {
+			if r.configuration == nil {
+				return errors.New("branch cleanup merge requires an open repository, not a planning view")
+			}
+			context := configurationContext{
+				gitdir: filepath.Clean(C.GoString(C.git_repository_commondir(repo))),
+				branch: destinationRef,
+			}
+			records, err := r.configuration.effectiveRecords(repo, &context)
+			if err != nil {
+				return err
+			}
+			if err := checkCleanupMergeConfigRecords(records, destinationRef); err != nil {
+				return err
+			}
+			config, err = r.configuration.nativeRecords(records)
+			if err != nil {
+				return err
+			}
+			defer C.git_config_free(config)
 		}
-		return withMergeQuarantine(repo, func(quarantine *C.git_repository) error {
+		return withMergeQuarantine(repo, config, !checkedOut, func(quarantine *C.git_repository) error {
 			var ours, theirs *C.git_commit
 			dst, src := nativeID(destination), nativeID(source)
 			if err := nativeError("read cleanup destination", C.git_commit_lookup(&ours, quarantine, &dst)); err != nil {
@@ -189,6 +232,19 @@ func (r *Repository) mergeWouldKeepTree(source, destination ID, destinationRef s
 				return err
 			}
 			defer C.git_commit_free(theirs)
+			var oursTree *C.git_tree
+			if err := nativeError("read destination attribute tree", C.git_commit_tree(&oursTree, ours)); err != nil {
+				return err
+			}
+			defer C.git_tree_free(oursTree)
+			if !checkedOut {
+				// Isolate git_merge_commits and attribute checks from any
+				// on-disk worktree index by seeding a disposable index from
+				// the destination tree.
+				if err := setCleanupAttributeIndex(quarantine, oursTree); err != nil {
+					return err
+				}
+			}
 			var base C.git_oid
 			if err := nativeError("find cleanup merge base", C.git_merge_base(&base, quarantine, &dst, &src)); err != nil {
 				return err
@@ -221,20 +277,16 @@ func (r *Repository) mergeWouldKeepTree(source, destination ID, destinationRef s
 				return err
 			}
 			defer C.git_commit_free(baseCommit)
-			var baseTree, oursTree, theirsTree *C.git_tree
+			var baseTree, theirsTree *C.git_tree
 			if err := nativeError("read merge base attribute tree", C.git_commit_tree(&baseTree, baseCommit)); err != nil {
 				return err
 			}
 			defer C.git_tree_free(baseTree)
-			if err := nativeError("read destination attribute tree", C.git_commit_tree(&oursTree, ours)); err != nil {
-				return err
-			}
-			defer C.git_tree_free(oursTree)
 			if err := nativeError("read source attribute tree", C.git_commit_tree(&theirsTree, theirs)); err != nil {
 				return err
 			}
 			defer C.git_tree_free(theirsTree)
-			checked, err := checkCleanupMergeAttrs(quarantine, baseTree, oursTree, theirsTree)
+			checked, err := checkCleanupMergeAttrs(quarantine, baseTree, oursTree, theirsTree, checkedOut)
 			attrChecks = checked
 			if err != nil {
 				return err
@@ -246,27 +298,36 @@ func (r *Repository) mergeWouldKeepTree(source, destination ID, destinationRef s
 	return same && err == nil, attrChecks, err
 }
 
-func checkCleanupMergeAttrs(repo *C.git_repository, base, ours, theirs *C.git_tree) (uint64, error) {
+func setCleanupAttributeIndex(repo *C.git_repository, tree *C.git_tree) error {
+	var index *C.git_index
+	if err := nativeError("create cleanup attribute index", C.git_index_new(&index)); err != nil {
+		return err
+	}
+	defer C.git_index_free(index)
+	if err := nativeError("load cleanup attribute index", C.git_index_read_tree(index, tree)); err != nil {
+		return err
+	}
+	if err := nativeError("select cleanup attribute index", C.git_repository_set_index(repo, index)); err != nil {
+		return err
+	}
+	return nativeError("refresh cleanup attributes", C.git_attr_cache_flush(repo))
+}
+
+func checkCleanupMergeAttrs(repo *C.git_repository, base, ours, theirs *C.git_tree, checkedOut bool) (uint64, error) {
+	if !checkedOut {
+		var indexChecked C.size_t
+		err := nativeError("verify cleanup merge attributes", C.task_check_changed_merge_attrs(repo, base, ours, theirs, C.GIT_ATTR_CHECK_INDEX_ONLY, &indexChecked))
+		return uint64(indexChecked), err
+	}
 	var checked C.size_t
 	err := nativeError("verify cleanup merge attributes", C.task_check_changed_merge_attrs(repo, base, ours, theirs, 0, &checked))
 	total := uint64(checked)
 	if err != nil || checked == 0 {
 		return total, err
 	}
-	// The destination need not be checked out. Check its attributes in
-	// isolation from the working checkout, using a disposable index.
-	var index *C.git_index
-	if err := nativeError("create cleanup attribute index", C.git_index_new(&index)); err != nil {
-		return total, err
-	}
-	defer C.git_index_free(index)
-	if err := nativeError("load cleanup attribute index", C.git_index_read_tree(index, ours)); err != nil {
-		return total, err
-	}
-	if err := nativeError("select cleanup attribute index", C.git_repository_set_index(repo, index)); err != nil {
-		return total, err
-	}
-	if err := nativeError("refresh cleanup attributes", C.git_attr_cache_flush(repo)); err != nil {
+	// Also verify committed destination attributes in isolation from the
+	// working checkout, using a disposable index.
+	if err := setCleanupAttributeIndex(repo, ours); err != nil {
 		return total, err
 	}
 	var indexChecked C.size_t
@@ -275,12 +336,7 @@ func checkCleanupMergeAttrs(repo *C.git_repository, base, ours, theirs *C.git_tr
 	return total, err
 }
 
-func checkCleanupMergeConfig(repo *C.git_repository, destinationRef string) error {
-	var config *C.git_config
-	if err := nativeError("read cleanup merge configuration", C.git_repository_config_snapshot(&config, repo)); err != nil {
-		return err
-	}
-	defer C.git_config_free(config)
+func checkCleanupMergeConfig(config *C.git_config, destinationRef string) error {
 	var iterator *C.git_config_iterator
 	if err := nativeError("iterate cleanup merge configuration", C.git_config_iterator_new(&iterator, config)); err != nil {
 		return err
@@ -296,25 +352,41 @@ func checkCleanupMergeConfig(repo *C.git_repository, destinationRef string) erro
 		if err := nativeError("read cleanup merge configuration entry", code); err != nil {
 			return err
 		}
-		key := C.GoString(entry.name)
-		switch key {
-		case "merge.autostash",
-			"merge.branchdesc",
-			"merge.conflictstyle",
-			"merge.defaulttoupstream",
-			"merge.ff",
-			"merge.guitool",
-			"merge.log",
-			"merge.stat",
-			"merge.summary",
-			"merge.suppressdest",
-			"merge.tool",
-			"merge.verbosity",
-			"merge.verifysignatures":
-			continue // These do not select a content merge policy.
-		}
-		if key == branchOptions || strings.HasPrefix(key, "merge.") {
-			return fmt.Errorf("unsupported cleanup merge policy: %s", key)
+		if err := checkCleanupMergeConfigKey(C.GoString(entry.name), branchOptions); err != nil {
+			return err
 		}
 	}
+}
+
+func checkCleanupMergeConfigRecords(records []hasconfigRecord, destinationRef string) error {
+	branchOptions := "branch." + strings.TrimPrefix(destinationRef, "refs/heads/") + ".mergeoptions"
+	for _, record := range records {
+		if err := checkCleanupMergeConfigKey(record.name, branchOptions); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkCleanupMergeConfigKey(key, branchOptions string) error {
+	switch key {
+	case "merge.autostash",
+		"merge.branchdesc",
+		"merge.conflictstyle",
+		"merge.defaulttoupstream",
+		"merge.ff",
+		"merge.guitool",
+		"merge.log",
+		"merge.stat",
+		"merge.summary",
+		"merge.suppressdest",
+		"merge.tool",
+		"merge.verbosity",
+		"merge.verifysignatures":
+		return nil // These do not select a content merge policy.
+	}
+	if key == branchOptions || strings.HasPrefix(key, "merge.") {
+		return fmt.Errorf("unsupported cleanup merge policy: %s", key)
+	}
+	return nil
 }

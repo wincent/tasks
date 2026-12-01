@@ -396,7 +396,7 @@ func TestCleanupMergePrunesUnchangedSubtreesAndDetectsChangedAttrs(t *testing.T)
 		publish(t, repo, "refs/heads/source", theirs, ID{})
 		checkoutInitial(t, repo, ours)
 
-		same, checks, err := repo.mergeWouldKeepTree(theirs, ours, "refs/heads/main")
+		same, checks, err := repo.mergeWouldKeepTree(theirs, ours, "refs/heads/main", true)
 		if !same || err != nil {
 			t.Fatalf("mergeWouldKeepTree = (%v, %v), want (true, nil)", same, err)
 		}
@@ -433,7 +433,7 @@ func TestCleanupMergePrunesUnchangedSubtreesAndDetectsChangedAttrs(t *testing.T)
 		publish(t, repo, "refs/heads/source", theirs, ID{})
 		checkoutInitial(t, repo, ours)
 
-		same, checks, err := repo.mergeWouldKeepTree(theirs, ours, "refs/heads/main")
+		same, checks, err := repo.mergeWouldKeepTree(theirs, ours, "refs/heads/main", true)
 		if !same || err != nil || checks != 0 {
 			t.Fatalf("mergeWouldKeepTree = (%v, %d, %v), want (true, 0, nil)", same, checks, err)
 		}
@@ -471,7 +471,7 @@ func TestCleanupMergePrunesUnchangedSubtreesAndDetectsChangedAttrs(t *testing.T)
 		// Check out base (no .gitattributes in workdir) while evaluating topic.
 		checkoutInitial(t, repo, base)
 
-		same, err := repo.MergeWouldKeepTree(theirs, ours, "refs/heads/topic")
+		same, err := repo.BranchMergeWouldKeepTree(theirs, ours, "refs/heads/topic")
 		if same || err == nil || !strings.Contains(err.Error(), "unsupported cleanup merge attribute at 'feature.txt'") {
 			t.Fatalf("got (%v, %v), want unsupported cleanup merge attribute at 'feature.txt'", same, err)
 		}
@@ -526,6 +526,278 @@ func TestCleanupMergePrunesUnchangedSubtreesAndDetectsChangedAttrs(t *testing.T)
 		same, err := repo.MergeWouldKeepTree(theirs, ours, "refs/heads/main")
 		if same || err == nil || !strings.Contains(err.Error(), "unsupported cleanup merge attribute at '"+longPath+"'") {
 			t.Fatalf("got (%v, %v), want unsupported cleanup merge attribute at %q", same, err, longPath)
+		}
+	})
+}
+
+func TestBranchMergeWouldKeepTreeIsolation(t *testing.T) {
+	t.Parallel()
+	const destRef = "refs/heads/release/topic"
+
+	newUncheckedOutSquashed := func(t *testing.T) (*Repository, string, ID, ID, ID) {
+		t.Helper()
+		repo, root := fixture(t, false)
+		base := commitFiles(t, repo, ID{}, map[string]string{"file.txt": "base\n"})
+		blob, err := repo.WriteBlob([]byte("updated\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tree, err := repo.EditTree(base, []TreeEdit{{Path: "file.txt", ID: blob, Mode: 0100644}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ours, err := repo.WriteCommit(tree, []ID{base}, testSignature, testSignature, "squash destination")
+		if err != nil {
+			t.Fatal(err)
+		}
+		theirs, err := repo.WriteCommit(tree, []ID{base}, testSignature, testSignature, "task commit")
+		if err != nil {
+			t.Fatal(err)
+		}
+		publish(t, repo, "refs/heads/main", base, ID{})
+		publish(t, repo, destRef, ours, ID{})
+		publish(t, repo, "refs/heads/source", theirs, ID{})
+		checkoutInitial(t, repo, base)
+		return repo, root, base, ours, theirs
+	}
+
+	t.Run("enforces-onbranch-include-merge-policy", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name   string
+			policy func(t *testing.T, common string) string
+			want   string
+		}{
+			{
+				name: "merge-renames",
+				policy: func(*testing.T, string) string {
+					return "[merge]\n\trenames = false\n"
+				},
+				want: "unsupported cleanup merge policy: merge.renames",
+			},
+			{
+				name: "branch-mergeoptions",
+				policy: func(*testing.T, string) string {
+					return "[branch \"release/topic\"]\n\tmergeOptions = --no-ff\n"
+				},
+				want: "unsupported cleanup merge policy: branch.release/topic.mergeoptions",
+			},
+			{
+				name: "core-attributesfile",
+				policy: func(t *testing.T, common string) string {
+					attrs := filepath.Join(common, "topic-attrs")
+					writeFile(t, attrs, []byte("file.txt merge=union\n"))
+					return fmt.Sprintf("[core]\n\tattributesFile = %s\n", filepath.ToSlash(attrs))
+				},
+				want: "unsupported cleanup merge attribute at 'file.txt'",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				repo, root, _, ours, theirs := newUncheckedOutSquashed(t)
+				paths, err := repo.Paths()
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, filepath.Join(paths.CommonDir, "topic-policy"), []byte(tc.policy(t, paths.CommonDir)))
+				if err := repo.SetLocalConfig("includeIf.onbranch:release/.path", "topic-policy"); err != nil {
+					t.Fatal(err)
+				}
+				before := testutil.SnapshotTree(t, root)
+				same, err := repo.BranchMergeWouldKeepTree(theirs, ours, destRef)
+				if same || err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("BranchMergeWouldKeepTree = (%v, %v), want %q", same, err, tc.want)
+				}
+				if after := testutil.SnapshotTree(t, root); !reflect.DeepEqual(before, after) {
+					t.Fatal("branch merge simulation mutated repository state")
+				}
+			})
+		}
+	})
+
+	t.Run("ignores-caller-onbranch-include-policy", func(t *testing.T) {
+		t.Parallel()
+		repo, root, _, ours, theirs := newUncheckedOutSquashed(t)
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		attrs := filepath.Join(paths.CommonDir, "main-attrs")
+		writeFile(t, attrs, []byte("file.txt merge=union\n"))
+		writeFile(t, filepath.Join(paths.CommonDir, "main-policy"), []byte(fmt.Sprintf("[merge]\n\trenames = false\n[core]\n\tattributesFile = %s\n", filepath.ToSlash(attrs))))
+		if err := repo.SetLocalConfig("includeIf.onbranch:main.path", "main-policy"); err != nil {
+			t.Fatal(err)
+		}
+		before := testutil.SnapshotTree(t, root)
+		same, checks, err := repo.mergeWouldKeepTree(theirs, ours, destRef, false)
+		if !same || err != nil || checks != 1 {
+			t.Fatalf("mergeWouldKeepTree(false) = (%v, %d, %v), want (true, 1, nil)", same, checks, err)
+		}
+		if after := testutil.SnapshotTree(t, root); !reflect.DeepEqual(before, after) {
+			t.Fatal("branch merge simulation mutated repository state")
+		}
+	})
+
+	t.Run("ignores-caller-worktree-config", func(t *testing.T) {
+		t.Parallel()
+		for _, linked := range []bool{false, true} {
+			name := "main-checkout"
+			if linked {
+				name = "linked-worktree"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				repo, root, base, ours, theirs := newUncheckedOutSquashed(t)
+				paths, err := repo.Paths()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := repo.SetLocalConfig("extensions.worktreeConfig", "true"); err != nil {
+					t.Fatal(err)
+				}
+				caller := repo
+				callerGitDir := paths.GitDir
+				roots := []string{root}
+				if linked {
+					wtPath := filepath.Join(t.TempDir(), "caller-wt")
+					publish(t, repo, "refs/heads/caller", base, ID{})
+					if err := repo.AddWorktree("caller-wt", wtPath, "refs/heads/caller"); err != nil {
+						t.Fatal(err)
+					}
+					opened, err := Open(wtPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer opened.Close()
+					wtPaths, err := opened.Paths()
+					if err != nil {
+						t.Fatal(err)
+					}
+					caller = opened
+					callerGitDir = wtPaths.GitDir
+					roots = append(roots, wtPath)
+				}
+				attrs := filepath.Join(paths.CommonDir, "wt-attrs")
+				writeFile(t, attrs, []byte("file.txt merge=union\n"))
+				writeFile(t, filepath.Join(callerGitDir, "config.worktree"), []byte(fmt.Sprintf(
+					"[merge]\n\trenames = false\n[branch \"release/topic\"]\n\tmergeOptions = --no-ff\n[core]\n\tattributesFile = %s\n",
+					filepath.ToSlash(attrs),
+				)))
+				before := testutil.SnapshotTree(t, roots...)
+				same, checks, err := caller.mergeWouldKeepTree(theirs, ours, destRef, false)
+				if !same || err != nil || checks != 1 {
+					t.Fatalf("mergeWouldKeepTree(false) = (%v, %d, %v), want (true, 1, nil)", same, checks, err)
+				}
+				if after := testutil.SnapshotTree(t, roots...); !reflect.DeepEqual(before, after) {
+					t.Fatal("branch merge simulation mutated repository state")
+				}
+			})
+		}
+	})
+
+	t.Run("ignores-caller-workdir-and-index-gitattributes", func(t *testing.T) {
+		t.Parallel()
+		for _, linked := range []bool{false, true} {
+			name := "main-checkout"
+			if linked {
+				name = "linked-worktree"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				repo, root, base, ours, theirs := newUncheckedOutSquashed(t)
+				// Commit a custom merge attribute on the caller's checked-out branch
+				// (affecting both the on-disk index and working directory) AND
+				// overwrite the working directory with an uncommitted .gitattributes.
+				callerTip := commitFiles(t, repo, base, map[string]string{
+					".gitattributes": "file.txt merge=custom\n",
+				})
+				publish(t, repo, "refs/heads/main", callerTip, base)
+				if err := repo.Checkout(base, callerTip); err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, filepath.Join(root, ".gitattributes"), []byte("* merge=union\n"))
+
+				caller := repo
+				roots := []string{root}
+				if linked {
+					wtPath := filepath.Join(t.TempDir(), "caller-wt")
+					publish(t, repo, "refs/heads/caller", callerTip, ID{})
+					if err := repo.AddWorktree("caller-wt", wtPath, "refs/heads/caller"); err != nil {
+						t.Fatal(err)
+					}
+					writeFile(t, filepath.Join(wtPath, ".gitattributes"), []byte("* merge=union\n"))
+					opened, err := Open(wtPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer opened.Close()
+					caller = opened
+					roots = append(roots, wtPath)
+				}
+				before := testutil.SnapshotTree(t, roots...)
+				same, checks, err := caller.mergeWouldKeepTree(theirs, ours, destRef, false)
+				if !same || err != nil || checks != 1 {
+					t.Fatalf("mergeWouldKeepTree(false) = (%v, %d, %v), want (true, 1, nil)", same, checks, err)
+				}
+				if after := testutil.SnapshotTree(t, roots...); !reflect.DeepEqual(before, after) {
+					t.Fatal("branch merge simulation mutated repository state")
+				}
+			})
+		}
+	})
+
+	t.Run("ignores-caller-binary-gitattributes-during-merge-simulation", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t, false)
+		base := commitFiles(t, repo, ID{}, map[string]string{
+			"file.txt": "one\ntwo\nthree\nfour\nfive\n",
+		})
+		// Simulate cherry-picking theirs onto a destination that also edited line 1.
+		ours := commitFiles(t, repo, base, map[string]string{
+			"file.txt": "left\ntwo\nthree\nfour\nright\n",
+		})
+		theirs := commitFiles(t, repo, base, map[string]string{
+			"file.txt": "one\ntwo\nthree\nfour\nright\n",
+		})
+		callerTip := commitFiles(t, repo, base, map[string]string{
+			".gitattributes": "file.txt binary\n",
+		})
+		publish(t, repo, "refs/heads/main", callerTip, ID{})
+		publish(t, repo, destRef, ours, ID{})
+		publish(t, repo, "refs/heads/source", theirs, ID{})
+		checkoutInitial(t, repo, callerTip)
+		writeFile(t, filepath.Join(root, ".gitattributes"), []byte("file.txt binary\n"))
+
+		same, err := repo.BranchMergeWouldKeepTree(theirs, ours, destRef)
+		if !same || err != nil {
+			t.Fatalf("BranchMergeWouldKeepTree = (%v, %v), want (true, nil)", same, err)
+		}
+	})
+
+	t.Run("enforces-info-attributes", func(t *testing.T) {
+		t.Parallel()
+		repo, _, _, ours, theirs := newUncheckedOutSquashed(t)
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(paths.CommonDir, "info"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(paths.CommonDir, "info", "attributes"), []byte("file.txt merge=union\n"))
+		same, err := repo.BranchMergeWouldKeepTree(theirs, ours, destRef)
+		if same || err == nil || !strings.Contains(err.Error(), "unsupported cleanup merge attribute at 'file.txt'") {
+			t.Fatalf("BranchMergeWouldKeepTree = (%v, %v), want unsupported cleanup merge attribute", same, err)
+		}
+	})
+
+	t.Run("rejects-invalid-branch-ref", func(t *testing.T) {
+		t.Parallel()
+		repo, _, _, ours, theirs := newUncheckedOutSquashed(t)
+		for _, bad := range []string{"", "main", "refs/heads/", "refs/tags/v1"} {
+			if same, err := repo.BranchMergeWouldKeepTree(theirs, ours, bad); same || err == nil {
+				t.Fatalf("BranchMergeWouldKeepTree(%q) = (%v, %v), want error", bad, same, err)
+			}
 		}
 	})
 }

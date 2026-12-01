@@ -686,7 +686,7 @@ func cleanupIntegrated(repo *git.Repository, source, tip git.ID, dest destinatio
 		if summary.Head.Branch != dest.ref() || summary.Head.ID != tip {
 			return false, fmt.Errorf("local %s changed during cleanup", dest)
 		}
-		repo = opened
+		return opened.MergeWouldKeepTree(source, tip, dest.ref())
 	}
-	return repo.MergeWouldKeepTree(source, tip, dest.ref())
+	return repo.BranchMergeWouldKeepTree(source, tip, dest.ref())
 }
