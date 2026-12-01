@@ -178,23 +178,14 @@ func changedOperationPaths(repo *C.git_repository, base, target *C.git_tree) ([]
 	return paths, nil
 }
 
-func validateCheckoutOperation(repo *C.git_repository, base, target *C.git_tree) error {
-	paths, err := sparseCheckoutPaths(repo, base, target)
+func validateCheckoutOperation(repo *C.git_repository, base, target *C.git_tree, policy sparsePolicy, current *C.git_index) error {
+	paths, err := sparseCheckoutPaths(repo, base, target, policy, current)
 	if err == nil {
-		paths, err = sparseOperationPaths(repo, paths)
+		paths, err = sparseOperationPaths(repo, paths, policy, current)
 	}
 	if err != nil {
 		return err
 	}
-	policy, err := readSparsePolicy(repo)
-	if err != nil {
-		return err
-	}
-	var current *C.git_index
-	if err := nativeError("read checkout selection", C.git_repository_index(&current, repo)); err != nil {
-		return err
-	}
-	defer C.git_index_free(current)
 	if err := validateWorktreeContent(repo, paths); err != nil {
 		return err
 	}

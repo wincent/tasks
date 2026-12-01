@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -581,5 +582,238 @@ func TestReadSparsePolicyRejectsSymlinkFIFOAndDirectory(t *testing.T) {
 				t.Fatalf("%s sparse-checkout: got %v", kind, err)
 			}
 		})
+	}
+}
+
+func TestCheckoutRefreshesExternalIndexAndPreservesAttributes(t *testing.T) {
+	t.Parallel()
+	t.Run("sparse-policy", func(t *testing.T) {
+		t.Parallel()
+		r, root, base, _ := setupSparse(t, "/*\n!/*/\n/keep/\n")
+		// Prime libgit2's cached index handle, then rewrite the index on disk so
+		// Checkout must refresh it before validation and checkout.
+		entries, err := r.IndexEntries()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range entries {
+			entries[i].SkipWorktree = entries[i].Path == "omit/file"
+		}
+		sparseIndexFixture(t, r, entries)
+
+		next := commitFiles(t, r, base, map[string]string{
+			".gitattributes": "keep/file text\n",
+			"keep/file":      "updated-keep\n",
+			"omit/file":      "updated-omit\n",
+		})
+		if err := r.Checkout(base, next); err != nil {
+			t.Fatalf("Checkout: %v", err)
+		}
+		if got := string(readFile(t, filepath.Join(root, "keep/file"))); got != "updated-keep\n" {
+			t.Fatalf("keep/file = %q, want %q", got, "updated-keep\n")
+		}
+		if _, err := os.Lstat(filepath.Join(root, "omit/file")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("omit/file materialized: %v", err)
+		}
+		after, err := r.IndexEntries()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sawKeep, sawOmit bool
+		for _, e := range after {
+			if e.Path == "keep/file" {
+				sawKeep = true
+				if e.SkipWorktree {
+					t.Fatalf("keep/file unexpectedly skip-worktree: %+v", e)
+				}
+			}
+			if e.Path == "omit/file" {
+				sawOmit = true
+				if !e.SkipWorktree {
+					t.Fatalf("omit/file missing skip-worktree: %+v", e)
+				}
+			}
+		}
+		if !sawKeep || !sawOmit {
+			t.Fatalf("missing entries: sawKeep=%v sawOmit=%v", sawKeep, sawOmit)
+		}
+	})
+
+	t.Run("sparse-flags-only", func(t *testing.T) {
+		t.Parallel()
+		r, root := fixture(t, false)
+		base := commitFiles(t, r, ID{}, map[string]string{
+			"keep/file": "base-keep\n",
+			"omit/file": "base-omit\n",
+		})
+		publish(t, r, "refs/heads/main", base, ID{})
+		checkoutInitial(t, r, base)
+		// Prime libgit2's cached index with no skip-worktree flags, then add
+		// skip-worktree on disk without touching r.
+		entries, err := r.IndexEntries()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range entries {
+			entries[i].SkipWorktree = entries[i].Path == "omit/file"
+		}
+		sparseIndexFixture(t, r, entries)
+		if err := os.Remove(filepath.Join(root, "omit/file")); err != nil {
+			t.Fatal(err)
+		}
+
+		next := commitFiles(t, r, base, map[string]string{
+			".gitattributes": "keep/file text\n",
+			"keep/file":      "next-keep\n",
+			"omit/file":      "next-omit\n",
+		})
+		if err := r.Checkout(base, next); err != nil {
+			t.Fatalf("Checkout: %v", err)
+		}
+		if got := string(readFile(t, filepath.Join(root, "keep/file"))); got != "next-keep\n" {
+			t.Fatalf("keep/file = %q, want %q", got, "next-keep\n")
+		}
+		if _, err := os.Lstat(filepath.Join(root, "omit/file")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("omit/file materialized despite refreshed skip-worktree flag: %v", err)
+		}
+		after, err := r.IndexEntries()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range after {
+			if e.Path == "omit/file" && !e.SkipWorktree {
+				t.Fatalf("omit/file lost skip-worktree: %+v", e)
+			}
+		}
+	})
+
+	t.Run("ordinary", func(t *testing.T) {
+		t.Parallel()
+		r, root := fixture(t, false)
+		base := commitFiles(t, r, ID{}, map[string]string{"keep/file": "base\n"})
+		publish(t, r, "refs/heads/main", base, ID{})
+		checkoutInitial(t, r, base)
+
+		next := commitFiles(t, r, base, map[string]string{
+			".gitattributes": "keep/file text\n",
+			"keep/file":      "next\n",
+		})
+		if err := r.Checkout(base, next); err != nil {
+			t.Fatalf("Checkout: %v", err)
+		}
+		if got := string(readFile(t, filepath.Join(root, "keep/file"))); got != "next\n" {
+			t.Fatalf("keep/file = %q, want %q", got, "next\n")
+		}
+	})
+}
+
+func BenchmarkCheckoutSparse(b *testing.B) {
+	dir := b.TempDir()
+	r, err := Init(dir, "", false)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { r.Close() })
+
+	buildCommit := func(parent ID, keepValue, omitValue string) ID {
+		var keepEntries, omitEntries []TreeEntry
+		for i := range 50 {
+			keepBlob, err := r.WriteBlob([]byte(fmt.Sprintf("%s-%02d\n", keepValue, i)))
+			if err != nil {
+				b.Fatal(err)
+			}
+			keepEntries = append(keepEntries, TreeEntry{
+				Name: fmt.Sprintf("file-%02d.txt", i),
+				ID:   keepBlob,
+				Mode: 0100644,
+			})
+			omitBlob, err := r.WriteBlob([]byte(fmt.Sprintf("%s-%02d\n", omitValue, i)))
+			if err != nil {
+				b.Fatal(err)
+			}
+			omitEntries = append(omitEntries, TreeEntry{
+				Name: fmt.Sprintf("file-%02d.txt", i),
+				ID:   omitBlob,
+				Mode: 0100644,
+			})
+		}
+		keepTree, err := r.WriteTree(keepEntries)
+		if err != nil {
+			b.Fatal(err)
+		}
+		omitTree, err := r.WriteTree(omitEntries)
+		if err != nil {
+			b.Fatal(err)
+		}
+		rootTree, err := r.WriteTree([]TreeEntry{
+			{Name: "keep", ID: keepTree, Mode: 0040000},
+			{Name: "omit", ID: omitTree, Mode: 0040000},
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		var parents []ID
+		if parent != (ID{}) {
+			parents = []ID{parent}
+		}
+		id, err := r.WriteCommit(rootTree, parents, testSignature, testSignature, "bench\n")
+		if err != nil {
+			b.Fatal(err)
+		}
+		return id
+	}
+
+	emptyTree, err := r.WriteTree(nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	emptyCommit, err := r.WriteCommit(emptyTree, nil, testSignature, testSignature, "empty\n")
+	if err != nil {
+		b.Fatal(err)
+	}
+	first := buildCommit(ID{}, "first", "first")
+	second := buildCommit(first, "second", "second")
+	tx, err := r.Prepare("refs/heads/main", first, map[string]ID{"refs/heads/main": ID{}}, testSignature, "bench")
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		tx.Close()
+		b.Fatal(err)
+	}
+	tx.Close()
+	if err := r.Checkout(emptyCommit, first); err != nil {
+		b.Fatal(err)
+	}
+	if err := r.SetLocalConfig("core.sparseCheckout", "true"); err != nil {
+		b.Fatal(err)
+	}
+	paths, err := r.Paths()
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(paths.GitDir, "info"), 0700); err != nil {
+		b.Fatal(err)
+	}
+	var patterns strings.Builder
+	patterns.WriteString("/*\n!/*/\n/keep/\n")
+	for i := range 50 {
+		fmt.Fprintf(&patterns, "/extra-pattern-%02d/**/*.go\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(paths.GitDir, "info", "sparse-checkout"), []byte(patterns.String()), 0600); err != nil {
+		b.Fatal(err)
+	}
+	if err := r.Checkout(first, first); err != nil {
+		b.Fatal(err)
+	}
+
+	from, to := first, second
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := r.Checkout(from, to); err != nil {
+			b.Fatal(err)
+		}
+		from, to = to, from
 	}
 }

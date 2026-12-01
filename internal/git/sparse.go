@@ -440,19 +440,7 @@ func sparseOmitted(policy sparsePolicy, index *C.git_index, path *C.char) bool {
 	return false
 }
 
-func sparseOperationPaths(repo *C.git_repository, paths []string) ([]string, error) {
-	policy, err := readSparsePolicy(repo)
-	if err != nil {
-		return nil, err
-	}
-	var index *C.git_index
-	if err := nativeError("read sparse operation index", C.git_repository_index(&index, repo)); err != nil {
-		return nil, err
-	}
-	defer C.git_index_free(index)
-	if err := nativeError("refresh sparse operation index", C.git_index_read(index, 1)); err != nil {
-		return nil, err
-	}
+func sparseOperationPaths(repo *C.git_repository, paths []string, policy sparsePolicy, index *C.git_index) ([]string, error) {
 	var selected []string
 	if len(paths) > 0 {
 		selected = make([]string, 0, len(paths))
@@ -473,25 +461,13 @@ func sparseOperationPaths(repo *C.git_repository, paths []string) ([]string, err
 }
 
 // Include pattern transitions even when the tree content did not change.
-func sparseCheckoutPaths(repo *C.git_repository, base, target *C.git_tree) ([]string, error) {
+func sparseCheckoutPaths(repo *C.git_repository, base, target *C.git_tree, policy sparsePolicy, index *C.git_index) ([]string, error) {
 	paths, err := changedOperationPaths(repo, base, target)
-	if err != nil {
-		return nil, err
-	}
-	policy, err := readSparsePolicy(repo)
 	if err != nil {
 		return nil, err
 	}
 	if !policy.enabled {
 		return paths, nil
-	}
-	var index *C.git_index
-	if err := nativeError("read sparse transitions", C.git_repository_index(&index, repo)); err != nil {
-		return nil, err
-	}
-	defer C.git_index_free(index)
-	if err := nativeError("refresh sparse transitions", C.git_index_read(index, 1)); err != nil {
-		return nil, err
 	}
 	count := C.git_index_entrycount(index)
 	for i := C.size_t(0); i < count; i++ {
@@ -867,23 +843,12 @@ func applySparseIndex(repo *C.git_repository, base *C.git_tree, after, current *
 	return nativeError("write sparse index", C.git_index_write(current))
 }
 
-func checkoutPreservingSparse(repo *C.git_repository, base, target *C.git_tree, ordinary func() error) error {
-	policy, err := readSparsePolicy(repo)
-	if err != nil {
-		return err
-	}
-	var current, before, after *C.git_index
-	if err := nativeError("read sparse index", C.git_repository_index(&current, repo)); err != nil {
-		return err
-	}
-	defer C.git_index_free(current)
-	if err := nativeError("refresh sparse index", C.git_index_read(current, 1)); err != nil {
-		return err
-	}
+func checkoutPreservingSparse(repo *C.git_repository, base, target *C.git_tree, policy sparsePolicy, current *C.git_index, ordinary func() error) error {
 	adapt := policy.enabled || C.task_index_has_sparse_flags(current) != 0
 	if !adapt {
 		return ordinary()
 	}
+	var before, after *C.git_index
 	if err := nativeError("create sparse baseline", C.git_index_new(&before)); err != nil {
 		return err
 	}

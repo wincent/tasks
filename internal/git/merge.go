@@ -195,10 +195,22 @@ func (r *Repository) Checkout(base, target ID) error {
 			return err
 		}
 		defer C.git_tree_free(next)
-		if err := validateCheckoutOperation(repo, old, next); err != nil {
+		policy, err := readSparsePolicy(repo)
+		if err != nil {
 			return err
 		}
-		return checkoutPreservingSparse(repo, old, next, func() error {
+		var current *C.git_index
+		if err := nativeError("read checkout index", C.git_repository_index(&current, repo)); err != nil {
+			return err
+		}
+		defer C.git_index_free(current)
+		if err := nativeError("refresh checkout index", C.git_index_read(current, 1)); err != nil {
+			return err
+		}
+		if err := validateCheckoutOperation(repo, old, next, policy, current); err != nil {
+			return err
+		}
+		return checkoutPreservingSparse(repo, old, next, policy, current, func() error {
 			return nativeError("checkout implementation", C.task_checkout_implementation(repo, old, next))
 		})
 	})
