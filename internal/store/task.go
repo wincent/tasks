@@ -647,9 +647,10 @@ type cachedTaskEntry struct {
 
 // ScanCache caches unarchived task summaries (all Task fields except Content)
 // across repeated read-only scans such as `tasks status --watch`. Cached file
-// entries are reused only when state.SameVersion matches, and cached directory
-// listings additionally require matching opened-directory metadata whose
-// timestamps are outside the racy-stat window, falling back to fail-closed
+// entries and directory listings are cached and reused only when
+// state.SameVersion matches and state.VersionSettled confirms their timestamps
+// are outside the racy-stat window (cached directory listings additionally
+// require matching opened-directory metadata), falling back to fail-closed
 // reads on any change.
 type ScanCache struct {
 	prefix      Prefix
@@ -741,7 +742,7 @@ func (c *ScanCache) ScanSummaries(store *Store) ([]Task, error) {
 	tasks, err := store.scanEntries(entries, nil, func(entry taskEntry, path string) (string, string, error) {
 		seenFiles[entry.name] = struct{}{}
 		if curInfo, statErr := os.Lstat(path); statErr == nil && curInfo.Mode().IsRegular() {
-			if prev, ok := c.files[entry.name]; ok && state.SameVersion(prev.info, curInfo) {
+			if prev, ok := c.files[entry.name]; ok && state.SameVersion(prev.info, curInfo) && state.VersionSettled(curInfo, capturedAt) {
 				return prev.status, "", prev.err
 			}
 		}
@@ -762,11 +763,13 @@ func (c *ScanCache) ScanSummaries(store *Store) ([]Task, error) {
 		} else {
 			status, _, parseErr = parseTaskMetadata(string(data))
 		}
-		if info != nil {
+		if info != nil && state.VersionSettled(info, capturedAt) {
 			if c.files == nil {
 				c.files = map[string]cachedTaskEntry{}
 			}
 			c.files[entry.name] = cachedTaskEntry{info: info, status: status, err: parseErr}
+		} else {
+			delete(c.files, entry.name)
 		}
 		return status, "", parseErr
 	})

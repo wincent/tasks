@@ -371,8 +371,8 @@ func TestScanCacheRacyStatGuard(t *testing.T) {
 	if err != nil || len(got) != 1 {
 		t.Fatalf("boundary scan = (%+v, %v)", got, err)
 	}
-	if cache.dirReads != 2 || cache.fileReads != 1 || cache.dirInfo != nil {
-		t.Fatalf("after boundary scan: dirReads=%d fileReads=%d dirInfo=%v, want 2/1/nil", cache.dirReads, cache.fileReads, cache.dirInfo)
+	if cache.dirReads != 2 || cache.fileReads != 2 || cache.dirInfo != nil {
+		t.Fatalf("after boundary scan: dirReads=%d fileReads=%d dirInfo=%v, want 2/2/nil", cache.dirReads, cache.fileReads, cache.dirInfo)
 	}
 
 	// Backdating mtime updates ctime to now; the guard must check ctime as well.
@@ -401,17 +401,18 @@ func TestScanCacheRacyStatGuard(t *testing.T) {
 	if err != nil || len(got) != 1 {
 		t.Fatalf("settling scan = (%+v, %v)", got, err)
 	}
-	if cache.dirReads != 4 || cache.dirInfo == nil {
-		t.Fatalf("after settling scan: dirReads=%d dirInfo=%v, want 4/non-nil", cache.dirReads, cache.dirInfo)
+	if cache.dirReads != 4 || cache.dirInfo == nil || len(cache.files) != 1 {
+		t.Fatalf("after settling scan: dirReads=%d dirInfo=%v cachedFiles=%d, want 4/non-nil/1", cache.dirReads, cache.dirInfo, len(cache.files))
 	}
+	settledFileReads := cache.fileReads
 	for range 4 {
 		got, err = cache.ScanSummaries(st)
 		if err != nil || len(got) != 1 {
 			t.Fatalf("steady scan = (%+v, %v)", got, err)
 		}
 	}
-	if cache.dirReads != 4 || cache.fileReads != 1 {
-		t.Fatalf("steady-state counts: dirReads=%d fileReads=%d, want 4/1", cache.dirReads, cache.fileReads)
+	if cache.dirReads != 4 || cache.fileReads != settledFileReads {
+		t.Fatalf("steady-state counts: dirReads=%d fileReads=%d, want 4/%d", cache.dirReads, cache.fileReads, settledFileReads)
 	}
 
 	// Stepping the clock back into the racy window fails closed and re-reads.
@@ -472,6 +473,198 @@ func TestScanCacheRacyStatGuard(t *testing.T) {
 	}
 	if cache.dirReads != 9 {
 		t.Fatalf("post-add steady dirReads=%d, want 9", cache.dirReads)
+	}
+}
+
+func TestScanCacheFileRacyStatGuard(t *testing.T) {
+	t.Parallel()
+	repo := emptyRepository(t)
+	seedLocalTasks(t, repo)
+
+	const taskName = "EXAMPLE-1 First.md"
+	openContent := []byte("# EXAMPLE-1: First\n\nStatus: open\n")
+	doneContent := []byte("# EXAMPLE-1: First\n\nStatus: done\n")
+	if len(openContent) != len(doneContent) {
+		t.Fatalf("test fixture length mismatch: %d vs %d", len(openContent), len(doneContent))
+	}
+
+	withSession(t, repo, func(session *Session) {
+		opened, err := session.Ensure()
+		if err != nil {
+			t.Fatal(err)
+		}
+		opened.Close()
+		if _, err := session.CommitFiles(map[string][]byte{
+			taskName: openContent,
+		}, CommitOptions{Signature: signature, Message: "seed task"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	inspector := NewInspector(repo)
+	defer inspector.Close()
+	st, err := inspector.Inspect("EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	firstPath := filepath.Join(st.Path, taskName)
+	fileInfo, err := os.Lstat(firstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := fileInfo.ModTime()
+	cache := ScanCache{now: func() time.Time { return now }}
+
+	// Initial scan inside the racy window reads the file without caching it.
+	got, err := cache.ScanSummaries(st)
+	if err != nil || len(got) != 1 || got[0].Status != "open" {
+		t.Fatalf("racy initial scan = (%+v, %v)", got, err)
+	}
+	if _, cached := cache.files[taskName]; cache.fileReads != 1 || cached {
+		t.Fatalf("after racy initial scan: fileReads=%d cached=%v, want 1/false", cache.fileReads, cached)
+	}
+
+	// Still at the exact racy boundary (age == RacyStatMargin): must re-read
+	// the file even when its stat metadata has not changed.
+	now = fileInfo.ModTime().Add(state.RacyStatMargin)
+	got, err = cache.ScanSummaries(st)
+	if err != nil || len(got) != 1 || got[0].Status != "open" {
+		t.Fatalf("boundary scan = (%+v, %v)", got, err)
+	}
+	if _, cached := cache.files[taskName]; cache.fileReads != 2 || cached {
+		t.Fatalf("after boundary scan: fileReads=%d cached=%v, want 2/false", cache.fileReads, cached)
+	}
+
+	// Same-size in-place status edit while unsettled is observed immediately
+	// and remains uncached until settled.
+	if err := os.WriteFile(firstPath, doneContent, 0600); err != nil {
+		t.Fatal(err)
+	}
+	editedInfo, err := os.Lstat(firstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(fileInfo, editedInfo) || fileInfo.Size() != editedInfo.Size() {
+		t.Fatalf("expected same-inode same-size edit: before=%v(%d) after=%v(%d)", fileInfo, fileInfo.Size(), editedInfo, editedInfo.Size())
+	}
+	now = editedInfo.ModTime()
+	got, err = cache.ScanSummaries(st)
+	if err != nil || len(got) != 1 || got[0].Status != "done" {
+		t.Fatalf("racy post-edit scan = (%+v, %v)", got, err)
+	}
+	if _, cached := cache.files[taskName]; cache.fileReads != 3 || cached {
+		t.Fatalf("after racy post-edit scan: fileReads=%d cached=%v, want 3/false", cache.fileReads, cached)
+	}
+	now = editedInfo.ModTime().Add(state.RacyStatMargin / 2)
+	got, err = cache.ScanSummaries(st)
+	if err != nil || len(got) != 1 || got[0].Status != "done" {
+		t.Fatalf("second racy post-edit scan = (%+v, %v)", got, err)
+	}
+	if _, cached := cache.files[taskName]; cache.fileReads != 4 || cached {
+		t.Fatalf("after second racy post-edit scan: fileReads=%d cached=%v, want 4/false", cache.fileReads, cached)
+	}
+
+	// Backdating mtime updates ctime to now; the file guard must check ctime too.
+	beforeChtimes := time.Now()
+	past := editedInfo.ModTime().Add(-time.Hour)
+	if err := os.Chtimes(firstPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	now = beforeChtimes
+	got, err = cache.ScanSummaries(st)
+	if err != nil || len(got) != 1 || got[0].Status != "done" {
+		t.Fatalf("chtimed file scan = (%+v, %v)", got, err)
+	}
+	if _, cached := cache.files[taskName]; cache.fileReads != 5 || cached {
+		t.Fatalf("after backdated file mtime with fresh ctime: fileReads=%d cached=%v, want 5/false", cache.fileReads, cached)
+	}
+
+	// Once both mtime and ctime are strictly older than capturedAt - RacyStatMargin,
+	// one scan caches the file entry and subsequent scans reuse it.
+	chtimedInfo, err := os.Lstat(firstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = settledAfter(chtimedInfo)
+	got, err = cache.ScanSummaries(st)
+	if err != nil || len(got) != 1 || got[0].Status != "done" {
+		t.Fatalf("settling file scan = (%+v, %v)", got, err)
+	}
+	if _, cached := cache.files[taskName]; cache.fileReads != 6 || !cached {
+		t.Fatalf("after settling file scan: fileReads=%d cached=%v, want 6/true", cache.fileReads, cached)
+	}
+	for range 4 {
+		got, err = cache.ScanSummaries(st)
+		if err != nil || len(got) != 1 || got[0].Status != "done" {
+			t.Fatalf("steady file scan = (%+v, %v)", got, err)
+		}
+	}
+	if cache.fileReads != 6 {
+		t.Fatalf("steady-state fileReads=%d, want 6", cache.fileReads)
+	}
+
+	// Stepping the clock back into the racy window refuses to reuse the cached
+	// entry even though SameVersion matches, re-reads, and evicts the entry.
+	now = beforeChtimes
+	got, err = cache.ScanSummaries(st)
+	if err != nil || len(got) != 1 || got[0].Status != "done" {
+		t.Fatalf("backward clock file scan = (%+v, %v)", got, err)
+	}
+	if _, cached := cache.files[taskName]; cache.fileReads != 7 || cached {
+		t.Fatalf("after backward clock file scan: fileReads=%d cached=%v, want 7/false", cache.fileReads, cached)
+	}
+
+	// Re-settle, then apply another same-size in-place status edit and poll
+	// within its racy window: stale cache entry is evicted immediately, new
+	// status is read, remains uncached while racy, and re-settles cleanly.
+	now = settledAfter(chtimedInfo)
+	got, err = cache.ScanSummaries(st)
+	if err != nil || len(got) != 1 || got[0].Status != "done" {
+		t.Fatalf("re-settling file scan = (%+v, %v)", got, err)
+	}
+	if _, cached := cache.files[taskName]; cache.fileReads != 8 || !cached {
+		t.Fatalf("after re-settling file scan: fileReads=%d cached=%v, want 8/true", cache.fileReads, cached)
+	}
+	if err := os.WriteFile(firstPath, openContent, 0600); err != nil {
+		t.Fatal(err)
+	}
+	revertedInfo, err := os.Lstat(firstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = revertedInfo.ModTime().Add(state.RacyStatMargin / 2)
+	got, err = cache.ScanSummaries(st)
+	if err != nil || len(got) != 1 || got[0].Status != "open" {
+		t.Fatalf("racy post-revert scan = (%+v, %v)", got, err)
+	}
+	if _, cached := cache.files[taskName]; cache.fileReads != 9 || cached {
+		t.Fatalf("after racy post-revert scan: fileReads=%d cached=%v, want 9/false", cache.fileReads, cached)
+	}
+	got, err = cache.ScanSummaries(st)
+	if err != nil || len(got) != 1 || got[0].Status != "open" {
+		t.Fatalf("second racy post-revert scan = (%+v, %v)", got, err)
+	}
+	if _, cached := cache.files[taskName]; cache.fileReads != 10 || cached {
+		t.Fatalf("after second racy post-revert scan: fileReads=%d cached=%v, want 10/false", cache.fileReads, cached)
+	}
+	now = settledAfter(revertedInfo)
+	got, err = cache.ScanSummaries(st)
+	if err != nil || len(got) != 1 || got[0].Status != "open" {
+		t.Fatalf("settled post-revert scan = (%+v, %v)", got, err)
+	}
+	if _, cached := cache.files[taskName]; cache.fileReads != 11 || !cached {
+		t.Fatalf("after settled post-revert scan: fileReads=%d cached=%v, want 11/true", cache.fileReads, cached)
+	}
+	for range 3 {
+		got, err = cache.ScanSummaries(st)
+		if err != nil || len(got) != 1 || got[0].Status != "open" {
+			t.Fatalf("post-revert steady scan = (%+v, %v)", got, err)
+		}
+	}
+	if cache.fileReads != 11 {
+		t.Fatalf("post-revert steady fileReads=%d, want 11", cache.fileReads)
 	}
 }
 
