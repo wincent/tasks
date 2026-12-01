@@ -1,6 +1,6 @@
 # TASKS-156: Trim redundant loops and fixtures in CLI show, archive, presentation, run, and merge-ff tests
 
-Status: open
+Status: active
 
 ## Description
 
