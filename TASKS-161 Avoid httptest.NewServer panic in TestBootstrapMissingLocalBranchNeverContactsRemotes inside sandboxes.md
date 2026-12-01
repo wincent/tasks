@@ -1,6 +1,6 @@
 # TASKS-161: Avoid httptest.NewServer panic in TestBootstrapMissingLocalBranchNeverContactsRemotes inside sandboxes
 
-Status: open
+Status: active
 
 ## Description
 
