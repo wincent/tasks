@@ -146,6 +146,61 @@ func TestSparsePatterns(t *testing.T) {
 			t.Fatalf("malformed bracket %q: %v", pattern, err)
 		}
 	}
+	// Pin Git wildmatch.c WM_CASEFOLD semantics for bracket expressions:
+	// standalone uppercase literals do not fold (matching nothing on folded
+	// input), while ranges keep raw endpoints and fold uppercase bytes
+	// covered by the range, and POSIX [:upper:] folds to ASCII letters.
+	for _, tc := range []struct {
+		pattern    string
+		ignoreCase bool
+		included   []string
+		omitted    []string
+	}{
+		{"[D]", true, nil, []string{"d", "D", "a", "A"}},
+		{"[!D]", true, []string{"d", "D", "a", "A", "9"}, nil},
+		{`[\D]`, true, nil, []string{"d", "D", `\`}},
+		{"[AD]", true, nil, []string{"a", "A", "d", "D"}},
+		{"[Ad]", true, []string{"d", "D"}, []string{"a", "A"}},
+		{"[D-]", true, []string{"-"}, []string{"d", "D", "a"}},
+		{"[-D]", true, []string{"-"}, []string{"d", "D", "a"}},
+		{"[D-A]", true, nil, []string{"a", "A", "b", "B", "c", "C", "d", "D"}},
+		{"[d-a]", true, []string{"d", "D"}, []string{"a", "A", "b", "B", "c", "C"}},
+		{"[a-C]", true, []string{"a", "A"}, []string{"b", "B", "c", "C"}},
+		{"[c-A]", true, []string{"c", "C"}, []string{"a", "A", "b", "B"}},
+		{"[z-a]", true, []string{"z", "Z"}, []string{"a", "A", "m", "M"}},
+		{"[a-D]", true, []string{"a", "A"}, []string{"b", "B", "c", "C", "d", "D"}},
+		{"[a-Z]", true, []string{"a", "A"}, []string{"b", "B", "z", "Z"}},
+		{"[D-D]", true, []string{"d", "D"}, []string{"c", "C", "e", "E"}},
+		{"[A-c]", true, []string{"a", "A", "b", "B", "c", "C", "d", "D", "z", "Z", "[", "^", "_", "`"}, []string{"@", "0", "{"}},
+		{"[Z-a]", true, []string{"a", "A", "z", "Z", "[", "^", "_", "`"}, []string{"b", "B", "y", "Y"}},
+		{"[B-a]", true, []string{"a", "A", "b", "B", "z", "Z", "[", "_"}, []string{"@", "0"}},
+		{"[Z-y]", true, []string{"a", "A", "y", "Y", "z", "Z", "[", "_"}, []string{"@", "0"}},
+		{"[A-_]", true, []string{"a", "A", "m", "M", "z", "Z", "[", "_"}, []string{"`", "@", "0"}},
+		{"[D-a]", true, []string{"a", "A", "d", "D", "z", "Z", "[", "_"}, []string{"b", "B", "c", "C"}},
+		{"[[:upper:]]", true, []string{"a", "A", "z", "Z"}, []string{"0", "_"}},
+		{"[![:upper:]]", true, []string{"0", "_"}, []string{"a", "A", "z", "Z"}},
+		{"[D]", false, []string{"D"}, []string{"d", "a"}},
+		{"[!D]", false, []string{"d", "a"}, []string{"D"}},
+		{"[D-A]", false, []string{"D"}, []string{"d", "A", "a"}},
+		{"[A-c]", false, []string{"A", "D", "Z", "_", "a", "c"}, []string{"d", "z"}},
+		{"[Z-a]", false, []string{"Z", "_", "a"}, []string{"A", "z"}},
+		{"[[:upper:]]", false, []string{"A", "Z"}, []string{"a", "z", "0"}},
+	} {
+		rules, err := parseSparsePatterns("/"+tc.pattern, tc.ignoreCase)
+		if err != nil {
+			t.Fatalf("bracket %q (ignoreCase=%v): %v", tc.pattern, tc.ignoreCase, err)
+		}
+		for _, path := range tc.included {
+			if !rules.includes(path) {
+				t.Errorf("pattern %q (ignoreCase=%v): omitted %q", tc.pattern, tc.ignoreCase, path)
+			}
+		}
+		for _, path := range tc.omitted {
+			if rules.includes(path) {
+				t.Errorf("pattern %q (ignoreCase=%v): included %q", tc.pattern, tc.ignoreCase, path)
+			}
+		}
+	}
 	// Non-ASCII and raw high bytes must still match byte-by-byte with optional
 	// ASCII case folding and directory/ancestor slicing.
 	for _, tc := range []struct {

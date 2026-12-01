@@ -33,11 +33,7 @@ func sparseBracket(pattern string, start int, fold bool) (string, int, bool) {
 				if byte(n) == '/' {
 					continue
 				}
-				matched := set[n]
-				if fold && n >= 'a' && n <= 'z' {
-					matched = matched || set[n-'a'+'A']
-				}
-				if matched != negate {
+				if set[n] != negate {
 					fmt.Fprintf(&out, "\\x{%x}", n)
 				}
 			}
@@ -69,6 +65,9 @@ func sparseBracket(pattern string, start int, fold bool) (string, int, bool) {
 			}
 			for n := int(previous); n <= int(end); n++ {
 				set[n] = true
+				if fold && n >= 'A' && n <= 'Z' {
+					set[n-'A'+'a'] = true
+				}
 			}
 			previous = 0
 		case b == '[' && i+1 < len(pattern) && pattern[i+1] == ':':
@@ -112,7 +111,12 @@ func sparseBracket(pattern string, start int, fold bool) (string, int, bool) {
 				default:
 					return "", i, false
 				}
-				set[n] = set[n] || match
+				if match {
+					set[n] = true
+					if fold && v >= 'A' && v <= 'Z' {
+						set[v-'A'+'a'] = true
+					}
+				}
 			}
 			i += end + 3
 			previous = 0
