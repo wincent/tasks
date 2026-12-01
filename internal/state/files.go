@@ -67,13 +67,29 @@ func (batch *Batch) AtomicCreate(path string, data []byte) (installed bool, err 
 	return installed, err
 }
 
-// SyncDirectories flushes each unique containing directory recorded by the
-// batch once. On error, the failed directory and any unattempted directories
-// remain pending for a retry.
+// RecordDirectory queues directory to be flushed on the next SyncDirectories
+// call, deduplicated with directories recorded by AtomicWrite and AtomicCreate.
+func (batch *Batch) RecordDirectory(directory string) {
+	batch.record(directory)
+}
+
+// SyncDirectories flushes each unique directory recorded by the batch once. On
+// error, the failed directory and any unattempted directories remain pending
+// for a retry.
 func (batch *Batch) SyncDirectories() error {
+	return batch.SyncDirectoriesWith(SyncDirectory)
+}
+
+// SyncDirectoriesWith flushes each unique directory recorded by the batch once
+// using syncDirectory (or SyncDirectory when nil). On error, the failed
+// directory and any unattempted directories remain pending for a retry.
+func (batch *Batch) SyncDirectoriesWith(syncDirectory func(string) error) error {
+	if syncDirectory == nil {
+		syncDirectory = SyncDirectory
+	}
 	for len(batch.directories) > 0 {
 		directory := batch.directories[0]
-		if err := SyncDirectory(directory); err != nil {
+		if err := syncDirectory(directory); err != nil {
 			return fmt.Errorf("state installed but directory sync failed for %s: %w", directory, err)
 		}
 		delete(batch.seen, directory)
@@ -86,6 +102,9 @@ func (batch *Batch) SyncDirectories() error {
 }
 
 func (batch *Batch) record(directory string) {
+	if directory != "" {
+		directory = filepath.Clean(directory)
+	}
 	if batch.seen == nil {
 		batch.seen = make(map[string]bool)
 	}
