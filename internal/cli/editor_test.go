@@ -524,3 +524,166 @@ func TestEditPTYCleanAndContentValidationRejection(t *testing.T) {
 		}
 	})
 }
+
+func TestEditPTYHeadingRenameLockAndValidation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("heading-change-renames-file-with-slashes-and-topic", func(t *testing.T) {
+		t.Parallel()
+		ef := editorFixture(t)
+		metadata := filepath.Join(ef.root, "tasks")
+		oldPath := strings.TrimSpace(run(t, ef.root, "create", "Original title", "--body", "Original body."))
+		initial := string(uiBytes(t, oldPath))
+
+		newTitle := "Move ADRs from docs/adr/ to docs/adrs/"
+		updated := strings.Replace(initial, "# EXAMPLE-1: Original title", "# EXAMPLE-1: "+newTitle, 1)
+		updated = strings.Replace(updated, "Status: open\n", "Status: open\nTopic: feat/adrs\n", 1)
+		before := fixtureRevision(t, ef.repo, store.Branch)
+
+		ef.setEnv("TASK_TEST_CONTENT=" + updated)
+		out, err := ef.runTerminal(t, ef.root, "edit", "1")
+		if err != nil {
+			t.Fatalf("interactive heading+topic rename failed: %v (out=%q)", err, out)
+		}
+		wantPath := filepath.Join(metadata, store.TaskFilename("EXAMPLE-1", newTitle))
+		if strings.TrimSpace(out) != wantPath {
+			t.Fatalf("output path = %q, want %q", strings.TrimSpace(out), wantPath)
+		}
+		if got := fixtureRevision(t, ef.repo, store.Branch+"^"); got != before {
+			t.Fatalf("heading+topic edit should create one commit")
+		}
+		uiAbsent(t, oldPath)
+		if got := string(uiBytes(t, wantPath)); got != updated {
+			t.Fatalf("renamed content mismatch: %q", got)
+		}
+		draft := captured(t, ef.capture)["draft"].(string)
+		uiAbsent(t, draft)
+		if checked := run(t, ef.root, "check"); !strings.Contains(checked, "Checked 1 task(s): OK") {
+			t.Fatalf("check failed: %q", checked)
+		}
+	})
+
+	t.Run("heading-rename-blocked-by-task-lock-retains-draft", func(t *testing.T) {
+		t.Parallel()
+		ef := editorFixture(t)
+		path := strings.TrimSpace(run(t, ef.root, "create", "Locked title", "--body", "Body."))
+		initial := string(uiBytes(t, path))
+		before := fixtureRevision(t, ef.repo, store.Branch)
+
+		directory, err := operationState(ef.repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lock, err := taskLock(directory, "EXAMPLE", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+
+		updated := strings.Replace(initial, "# EXAMPLE-1: Locked title", "# EXAMPLE-1: Renamed/locked", 1)
+		ef.setEnv("TASK_TEST_CONTENT=" + updated)
+		out, err := ef.runTerminal(t, ef.root, "edit", "1")
+		if out != "" || err == nil || !strings.Contains(err.Error(), "already has a running agent") {
+			t.Fatalf("locked heading rename: out=%q err=%v; want running agent lock error", out, err)
+		}
+		draft := captured(t, ef.capture)["draft"].(string)
+		t.Cleanup(func() { os.RemoveAll(filepath.Dir(draft)) })
+		if got := string(uiBytes(t, draft)); got != updated {
+			t.Fatalf("draft not retained on lock failure: %q", got)
+		}
+		if got := fixtureRevision(t, ef.repo, store.Branch); got != before {
+			t.Fatalf("locked rename committed %s (was %s)", got, before)
+		}
+		if got := string(uiBytes(t, path)); got != initial {
+			t.Fatalf("original file changed on locked rename: %q", got)
+		}
+	})
+
+	t.Run("self-heals-existing-mismatch", func(t *testing.T) {
+		t.Parallel()
+		ef := editorFixture(t)
+		metadata := filepath.Join(ef.root, "tasks")
+		run(t, ef.root, "init")
+		oldPath := filepath.Join(metadata, "EXAMPLE-1 Stale filename.md")
+		initial := "# EXAMPLE-1: Canonical/heading\n\nStatus: open\n\n## Description\n\nOriginal.\n"
+		commitTaskText(t, ef.repo, oldPath, initial)
+		fails(t, ef.root, "does not match filename", "check")
+
+		updated := strings.Replace(initial, "Original.", "Repaired.", 1)
+		ef.setEnv("TASK_TEST_CONTENT=" + updated)
+		out, err := ef.runTerminal(t, ef.root, "edit", "1")
+		if err != nil {
+			t.Fatalf("self-healing interactive edit failed: %v (out=%q)", err, out)
+		}
+		wantPath := filepath.Join(metadata, "EXAMPLE-1 Canonical\u2215heading.md")
+		if strings.TrimSpace(out) != wantPath {
+			t.Fatalf("output path = %q, want %q", strings.TrimSpace(out), wantPath)
+		}
+		uiAbsent(t, oldPath)
+		if checked := run(t, ef.root, "check"); !strings.Contains(checked, "Checked 1 task(s): OK") {
+			t.Fatalf("check failed after self-heal: %q", checked)
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{
+			name:    "missing-heading",
+			content: "Status: open\n\n## Description\n\nBody.\n",
+			wantErr: "missing '# EXAMPLE-1: <title>' heading",
+		},
+		{
+			name:    "wrong-id",
+			content: "# EXAMPLE-2: Wrong ID\n\nStatus: open\n\n## Description\n\nBody.\n",
+			wantErr: "expected '# EXAMPLE-1: <title>' heading",
+		},
+		{
+			name:    "duplicate-heading",
+			content: "# EXAMPLE-1: One\n# EXAMPLE-1: Two\n\nStatus: open\n\n## Description\n\nBody.\n",
+			wantErr: "expected exactly one '# EXAMPLE-1: <title>' heading",
+		},
+		{
+			name:    "division-slash-in-heading",
+			content: "# EXAMPLE-1: Bad\u2215Title\n\nStatus: open\n\n## Description\n\nBody.\n",
+			wantErr: "invalid task title",
+		},
+		{
+			name:    "backslash-in-heading",
+			content: "# EXAMPLE-1: Bad\\Title\n\nStatus: open\n\n## Description\n\nBody.\n",
+			wantErr: "invalid task title",
+		},
+		{
+			name:    "trailing-space-in-heading",
+			content: "# EXAMPLE-1: Spaced \n\nStatus: open\n\n## Description\n\nBody.\n",
+			wantErr: "invalid task title",
+		},
+	} {
+		t.Run("invalid-heading/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			ef := editorFixture(t)
+			path := strings.TrimSpace(run(t, ef.root, "create", "Valid title", "--body", "Body."))
+			initial := string(uiBytes(t, path))
+			before := fixtureRevision(t, ef.repo, store.Branch)
+
+			ef.setEnv("TASK_TEST_CONTENT=" + tc.content)
+			out, err := ef.runTerminal(t, ef.root, "edit", "1")
+			if out != "" || err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("out=%q err=%v; want error containing %q", out, err, tc.wantErr)
+			}
+			draft := captured(t, ef.capture)["draft"].(string)
+			t.Cleanup(func() { os.RemoveAll(filepath.Dir(draft)) })
+			if got := string(uiBytes(t, draft)); got != tc.content {
+				t.Fatalf("draft not retained: %q", got)
+			}
+			if got := fixtureRevision(t, ef.repo, store.Branch); got != before {
+				t.Fatalf("invalid heading edit committed %s (was %s)", got, before)
+			}
+			if got := string(uiBytes(t, path)); got != initial {
+				t.Fatalf("original file modified on invalid heading: %q", got)
+			}
+		})
+	}
+}

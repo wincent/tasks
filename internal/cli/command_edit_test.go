@@ -208,7 +208,7 @@ func TestEditNonInteractiveValidationAndMutualExclusion(t *testing.T) {
 	}{
 		{[]string{"edit", "1", "--title", ""}, "", "title must be nonempty"},
 		{[]string{"edit", "1", "--title", "   "}, "", "title must be nonempty"},
-		{[]string{"edit", "1", "--title", "bad/title"}, "", "title must be nonempty"},
+		{[]string{"edit", "1", "--title", "bad\u2215title"}, "", "title must be nonempty"},
 		{[]string{"edit", "1", "--title", `bad\title`}, "", "title must be nonempty"},
 		{[]string{"edit", "1", "--title", "line1\nline2"}, "", "title must be nonempty"},
 		{[]string{"edit", "1", "--title", "bad\x1btitle"}, "", "title must be nonempty"},
@@ -552,5 +552,58 @@ func TestEditAndWriteFilterAndContentRejection(t *testing.T) {
 				t.Fatalf("rejected materialized write modified task file: %q", got)
 			}
 		})
+	}
+}
+
+func TestEditNonInteractiveSlashTitleAndMismatchRepair(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	metadata := filepath.Join(root, "tasks")
+	run(t, root, "create", "Plain title", "--body", "Initial body.")
+
+	// Rename to a title with multiple slashes (including trailing slash).
+	slashTitle := "Move ADRs from docs/adr/ to docs/adrs/"
+	wantFile := store.TaskFilename("EXAMPLE-1", slashTitle)
+	gotPath := strings.TrimSpace(run(t, root, "edit", "1", "--title", slashTitle))
+	if gotPath != filepath.Join(metadata, wantFile) {
+		t.Fatalf("slash rename path = %q, want %q", gotPath, filepath.Join(metadata, wantFile))
+	}
+	if !testutil.HasLiteralEntry(t, metadata, wantFile) {
+		t.Fatalf("missing literal encoded file %q", wantFile)
+	}
+	if shown := run(t, root, "show", "1", "--raw"); !strings.HasPrefix(shown, "# EXAMPLE-1: "+slashTitle+"\n") {
+		t.Fatalf("heading not updated with literal '/':\n%s", shown)
+	}
+	if listed := run(t, root, "list", "all"); !strings.Contains(listed, "EXAMPLE-1\topen\t"+slashTitle+"\n") {
+		t.Fatalf("list did not show '/': %q", listed)
+	}
+	if checked := run(t, root, "check"); !strings.Contains(checked, "Checked 1 task(s): OK") {
+		t.Fatalf("check failed after slash rename: %q", checked)
+	}
+
+	// Self-heal a heading/filename mismatch by matching the heading via --title
+	// (even though ReadWorking already parses task.Title as the heading title).
+	oldPath := filepath.Join(metadata, "EXAMPLE-2 Old name.md")
+	commitTaskText(t, repo, oldPath, "# EXAMPLE-2: New/name\n\nStatus: open\n\n## Description\n\nBody.\n")
+	fails(t, root, "does not match filename", "check")
+	healed := strings.TrimSpace(run(t, root, "edit", "2", "--title", "New/name"))
+	wantHealed := filepath.Join(metadata, "EXAMPLE-2 New\u2215name.md")
+	if healed != wantHealed {
+		t.Fatalf("self-heal rename path = %q, want %q", healed, wantHealed)
+	}
+	if checked := run(t, root, "check"); !strings.Contains(checked, "Checked 2 task(s): OK") {
+		t.Fatalf("check failed after self-heal rename: %q", checked)
+	}
+
+	// Self-heal a mismatch in the other direction (fix heading to match filename).
+	thirdPath := filepath.Join(metadata, "EXAMPLE-3 Keep filename.md")
+	commitTaskText(t, repo, thirdPath, "# EXAMPLE-3: Wrong heading\n\nStatus: open\n\n## Description\n\nBody.\n")
+	fails(t, root, "does not match filename", "check")
+	fixed := strings.TrimSpace(run(t, root, "edit", "3", "--title", "Keep filename"))
+	if fixed != thirdPath {
+		t.Fatalf("self-heal heading path = %q, want %q", fixed, thirdPath)
+	}
+	if checked := run(t, root, "check"); !strings.Contains(checked, "Checked 3 task(s): OK") {
+		t.Fatalf("check failed after self-heal heading fix: %q", checked)
 	}
 }

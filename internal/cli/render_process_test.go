@@ -140,7 +140,7 @@ func TestActualTerminalListOverviewAndJSONColorPolicy(t *testing.T) {
 			if err := os.WriteFile(path, append(original, []byte("manual edit\n")...), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(filepath.Dir(path), "EXAMPLE-10 Manual.md"), []byte("Status: merged\n"), 0600); err != nil {
+			if err := os.WriteFile(filepath.Join(filepath.Dir(path), "EXAMPLE-10 Manual.md"), []byte("# EXAMPLE-10: Manual\n\nStatus: merged\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
 			env := withEnv(nil, "TERM="+policy.term, "NO_COLOR="+policy.noColor)

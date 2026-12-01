@@ -34,6 +34,8 @@ tasks create "First task" --body "Describe the work"
 tasks list
 ```
 
+Task titles may include forward slashes (`/`); they are stored as U+2215 (`∕`) in task filenames. Backslashes (`\`) and U+2215 (`∕`) are disallowed in titles.
+
 Run `tasks --help` for available commands or `tasks <command> --help` for command options.
 
 ## Optional: Push both branches by default

@@ -186,22 +186,33 @@ func editTask(ctx context.Context, cwd string, repo *git.Repository, prefix stor
 	if !utf8.Valid(data) {
 		return errors.New("edited task must be UTF-8")
 	}
-	if _, err := store.Status(string(data)); err != nil {
-		return err
-	}
-	target, err := taskDestination(string(data), defaultTarget)
+	editedContent := string(data)
+	editedTitle, err := store.Title(editedContent, task.ID())
 	if err != nil {
 		return err
 	}
+	if _, err := store.Status(editedContent); err != nil {
+		return err
+	}
+	target, err := taskDestination(editedContent, defaultTarget)
+	if err != nil {
+		return err
+	}
+	newName := store.TaskFilename(task.ID(), editedTitle)
+	renaming := newName != filepath.Base(task.Path)
 	previous, err := store.Topic(task.Content)
 	if previous == "" && err == nil {
 		previous = string(defaultTarget)
 	}
-	if err != nil || destination(previous) != target {
+	changingTopic := err != nil || destination(previous) != target
+	if renaming || changingTopic {
 		// Do not hold the lock while the editor runs. Take it before the
 		// metadata lock and recheck the original record below.
 		lock, err := taskLock(session.Directory, prefix, n)
 		if err != nil {
+			if renaming {
+				return fmt.Errorf("rename %s: %w", task.ID(), err)
+			}
 			return fmt.Errorf("change topic: %w", err)
 		}
 		defer lock.Close()
@@ -234,23 +245,32 @@ func editTask(ctx context.Context, cwd string, repo *git.Repository, prefix stor
 	if current.Path != task.Path || current.Content != task.Content || (original != nil && !state.SameVersion(original, actual)) {
 		return errors.New("task changed while the editor was open; reconcile the draft and retry")
 	}
-	changes := map[string][]byte{filepath.Base(task.Path): data}
-	if tasks.Prospective() {
-		if err := tasks.RequireClean(filepath.Base(task.Path)); err != nil {
-			return err
-		}
-		if err := tasks.ValidateContents(changes); err != nil {
-			return err
-		}
-		opened, err := session.Ensure()
+	resultPath := task.Path
+	if renaming {
+		path, err := session.RenameTask(tasks, head.ID, current, newName, data, "chore: edit "+task.ID())
 		if err != nil {
 			return err
 		}
-		opened.Close()
-	}
-	if _, err := session.CommitFiles(changes, store.CommitOptions{FromEnvironment: true, Message: "chore: edit " + task.ID(), ExpectedRefs: map[string]git.ID{store.Branch: head.ID}}); err != nil {
-		return err
+		resultPath = filepath.Clean(path)
+	} else {
+		changes := map[string][]byte{filepath.Base(task.Path): data}
+		if tasks.Prospective() {
+			if err := tasks.RequireClean(filepath.Base(task.Path)); err != nil {
+				return err
+			}
+			if err := tasks.ValidateContents(changes); err != nil {
+				return err
+			}
+			opened, err := session.Ensure()
+			if err != nil {
+				return err
+			}
+			opened.Close()
+		}
+		if _, err := session.CommitFiles(changes, store.CommitOptions{FromEnvironment: true, Message: "chore: edit " + task.ID(), ExpectedRefs: map[string]git.ID{store.Branch: head.ID}}); err != nil {
+			return err
+		}
 	}
 	saved = true
-	return taskResult(streams, "Edited", task.ID(), task.Title, task.Path)
+	return taskResult(streams, "Edited", task.ID(), editedTitle, resultPath)
 }

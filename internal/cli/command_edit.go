@@ -27,10 +27,13 @@ func init() {
 		summary:  "Edit a task's title, description, or Markdown.",
 		details: `Without options, open the task's Markdown in an interactive editor using
 $VISUAL, then $EDITOR, then vi. Save and quit to commit the edit, or leave
-it unchanged to cancel. If saving fails, print the path to the saved draft.
+it unchanged to cancel. Editing the '# <ID>: <title>' heading automatically
+renames the task file. If saving fails, print the path to the saved draft.
 
 With --title, --body, or --body-file, update the task non-interactively in a
 single commit while preserving status, topic, comments, and stored artifacts.
+Forward slashes (/) are allowed in titles (stored as U+2215 (∕) in filenames);
+backslashes (\) and U+2215 (∕) are disallowed.
 
 Options:
   --title TEXT      Rename the task file and update its top-level heading.
@@ -51,7 +54,7 @@ func editTaskNonInteractive(ctx context.Context, cwd string, repo *git.Repositor
 	if hasTitle {
 		newTitle = strings.TrimSpace(a.value("--title"))
 		if !store.ValidTitle(newTitle) {
-			return errors.New("title must be nonempty, single-line text without path separators")
+			return store.ErrInvalidTitle
 		}
 	}
 	hasBody := len(a.values["--body"]) > 0 || len(a.values["--body-file"]) > 0
@@ -94,7 +97,7 @@ func editTaskNonInteractive(ctx context.Context, cwd string, repo *git.Repositor
 				return "", "", false, err
 			}
 			title = newTitle
-			renaming = newTitle != task.Title
+			renaming = store.TaskFilename(task.ID(), newTitle) != filepath.Base(task.Path)
 		}
 		if hasBody {
 			content, err = store.WithDescription(content, newBody)

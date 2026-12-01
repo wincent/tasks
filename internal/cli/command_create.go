@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -19,8 +18,10 @@ func init() {
 		usage:    "TITLE " + topicUsage + " " + bodyUsage,
 		validate: validateTopicOption,
 		summary:  "Create a task.",
-		details: `Quote a title that contains spaces. On a terminal, print a creation
-confirmation; when stdout is redirected, print the task's file path.
+		details: `Quote a title that contains spaces. Forward slashes (/) are allowed in titles
+and are stored as U+2215 (∕) in task filenames; backslashes (\) and U+2215 (∕)
+are disallowed. On a terminal, print a creation confirmation; when stdout is
+redirected, print the task's file path.
 
 ` + "Options:\n" + topicHelp + "\n" + bodyOptionsHelp,
 		run: func(ctx context.Context, cwd string, repo *git.Repository, a arguments, streams IO) error {
@@ -34,7 +35,7 @@ func createTask(ctx context.Context, cwd string, repo *git.Repository, a argumen
 	var number int
 	create := withTaskStore(storeRequirements{mutation: true, body: withBody, prepare: func(a arguments) error {
 		if !store.ValidTitle(strings.TrimSpace(a.positional[0])) {
-			return errors.New("title must be nonempty, single-line text without path separators")
+			return store.ErrInvalidTitle
 		}
 		return nil
 	}}, func(_ context.Context, _ string, a arguments, streams IO, invocation storeInvocation) error {

@@ -18,10 +18,11 @@ func TestSearchTitleSubstringsAndFilters(t *testing.T) {
 	run(t, root, "init")
 	statuses := []string{"open", "active", "blocked", "done", "merged", "closed"}
 	for i, status := range statuses {
-		commitTaskText(t, repo, filepath.Join(root, "tasks", fmt.Sprintf("EXAMPLE-%d A FooBAR title %d.md", i+1, i+1)), "Status: "+status+"\n")
+		title := fmt.Sprintf("A FooBAR title %d", i+1)
+		commitTaskText(t, repo, filepath.Join(root, "tasks", fmt.Sprintf("EXAMPLE-%d %s.md", i+1, title)), fmt.Sprintf("# EXAMPLE-%d: %s\n\nStatus: %s\n", i+1, title, status))
 	}
-	commitTaskText(t, repo, filepath.Join(root, "tasks", "EXAMPLE-7 Other title.md"), "Status: open\n\nfoobar only in the description\n")
-	commitTaskText(t, repo, filepath.Join(root, "tasks", "EXAMPLE-8 Literal [x].* -dash 雪 ÄPFEL.md"), "Status: open\n")
+	commitTaskText(t, repo, filepath.Join(root, "tasks", "EXAMPLE-7 Other title.md"), "# EXAMPLE-7: Other title\n\nStatus: open\n\nfoobar only in the description\n")
+	commitTaskText(t, repo, filepath.Join(root, "tasks", "EXAMPLE-8 Literal [x].* -dash 雪 ÄPFEL.md"), "# EXAMPLE-8: Literal [x].* -dash 雪 ÄPFEL\n\nStatus: open\n")
 	runLock, err := state.TryLock(runLockPath(filepath.Join(root, ".git", "tasks"), 2))
 	if err != nil {
 		t.Fatal(err)
@@ -86,7 +87,7 @@ func TestSearchPreservesListMarkersAndOwnership(t *testing.T) {
 	repo, root := fixture(t)
 	path := strings.TrimSpace(run(t, root, "create", "Matching title", "--body", "description"))
 	writeSafetyFile(t, path, string(uiBytes(t, path))+"\nManual change\n")
-	writeSafetyFile(t, filepath.Join(filepath.Dir(path), "EXAMPLE-2 Another matching title.md"), "Status: open\n")
+	writeSafetyFile(t, filepath.Join(filepath.Dir(path), "EXAMPLE-2 Another matching title.md"), "# EXAMPLE-2: Another matching title\n\nStatus: open\n")
 	tasks, err := store.Open(repo)
 	if err != nil {
 		t.Fatal(err)

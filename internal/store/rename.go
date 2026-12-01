@@ -174,7 +174,7 @@ func (s *Session) RenameTask(preview *Store, expected git.ID, task Task, newName
 		return "", fmt.Errorf("invalid task rename: %q -> %q", oldName, newName)
 	}
 	match := ticketName.FindStringSubmatch(newName)
-	if match == nil || Prefix(match[1]) != preview.Prefix || match[2] != strconv.Itoa(task.Number) || !ValidTitle(match[3]) {
+	if match == nil || Prefix(match[1]) != preview.Prefix || match[2] != strconv.Itoa(task.Number) || !validFilenameTitle(match[3]) {
 		return "", fmt.Errorf("invalid task filename: %q", newName)
 	}
 	rename := &taskRename{

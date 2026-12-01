@@ -29,7 +29,7 @@ func TestArchiveRoundTrip(t *testing.T) {
 			id := store.Prefix("EXAMPLE").ID(tt.number)
 			archived := filepath.Join("archive", fmt.Sprint(tt.bucket), name)
 			artifact := filepath.Join("storage", id, "report.txt")
-			original := "# Task\n\nStatus: closed\n\nExact bytes, no final newline"
+			original := "# " + id + ": Task [literal]\n\nStatus: closed\n\nExact bytes, no final newline"
 			run(t, root, "create", "Working task", "--body", "Visible")
 			writeSafetyFile(t, filepath.Join(metadata, name), original)
 			if err := os.Chmod(filepath.Join(metadata, name), 0755); err != nil {

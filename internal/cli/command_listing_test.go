@@ -32,7 +32,7 @@ func TestListingPartialResultsAndStatusWarnings(t *testing.T) {
 	conflict := "<<<<<<< HEAD\nStatus: open\n=======\nStatus: blocked\n>>>>>>> incoming\n"
 	commitTaskText(t, repo, conflicted, conflict)
 	broken := filepath.Join(filepath.Dir(path), "EXAMPLE-4 Unrelated malformed.md")
-	writeSafetyFile(t, broken, "Status: invalid\n")
+	writeSafetyFile(t, broken, "# EXAMPLE-4: Unrelated malformed\n\nStatus: invalid\n")
 	tasks, err := store.Open(repo)
 	if err != nil {
 		t.Fatal(err)
@@ -153,7 +153,7 @@ func TestListingNoUncompletedTasksHint(t *testing.T) {
 	t.Parallel()
 	repo, root := fixture(t)
 	path := strings.TrimSpace(run(t, root, "create", "Merged task", "--body", "requirements"))
-	commitTaskText(t, repo, path, "Status: merged\n")
+	commitTaskText(t, repo, path, "# EXAMPLE-1: Merged task\n\nStatus: merged\n")
 
 	out, diagnostic, err := invoke(root, "", "list")
 	if err != nil || out != "" {
@@ -328,7 +328,7 @@ func TestListingOpenEmptyStateUsesEffectiveActivityStatus(t *testing.T) {
 		t.Parallel()
 		repo, root := fixture(t)
 		path := strings.TrimSpace(run(t, root, "create", "Stopped run", "--body", "requirements"))
-		commitTaskText(t, repo, path, "Status: active\n")
+		commitTaskText(t, repo, path, "# EXAMPLE-1: Stopped run\n\nStatus: active\n")
 
 		out, diagnostic, err := invoke(root, "", "list", "open")
 		if err != nil || out != "" {

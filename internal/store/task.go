@@ -58,7 +58,24 @@ func (task Task) ID() string {
 	return id
 }
 
+const filenameSlash = '\u2215' // DIVISION SLASH (∕), substitutes '/' in task filenames.
+
+// ErrInvalidTitle describes the validation rules enforced by ValidTitle.
+var ErrInvalidTitle = errors.New("title must be nonempty, single-line text without backslashes or U+2215 (∕)")
+
 func ValidTitle(title string) bool {
+	if title == "" || strings.TrimSpace(title) != title || !utf8.ValidString(title) {
+		return false
+	}
+	for _, r := range title {
+		if unicode.IsControl(r) || r == '\\' || r == filenameSlash {
+			return false
+		}
+	}
+	return true
+}
+
+func validFilenameTitle(title string) bool {
 	if title == "" || strings.TrimSpace(title) != title || !utf8.ValidString(title) {
 		return false
 	}
@@ -70,12 +87,80 @@ func ValidTitle(title string) bool {
 	return true
 }
 
+func encodeFilenameTitle(title string) string {
+	return strings.ReplaceAll(title, "/", string(filenameSlash))
+}
+
+func decodeFilenameTitle(segment string) string {
+	return strings.ReplaceAll(segment, string(filenameSlash), "/")
+}
+
 func ValidStatus(status string) bool {
 	switch status {
 	case "open", "active", "blocked", "done", "merged", "closed":
 		return true
 	}
 	return false
+}
+
+func parseTitleHeader(header, id string) (string, error) {
+	prefix := "# " + id + ": "
+	var title string
+	found := false
+	for line := range strings.SplitSeq(header, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if !strings.HasPrefix(line, "# ") {
+			continue
+		}
+		if found {
+			return "", fmt.Errorf("expected exactly one '# %s: <title>' heading", id)
+		}
+		value, ok := strings.CutPrefix(line, prefix)
+		if !ok {
+			return "", fmt.Errorf("expected '# %s: <title>' heading", id)
+		}
+		if !ValidTitle(value) {
+			return "", fmt.Errorf("invalid task title in '# %s: <title>' heading: %w", id, ErrInvalidTitle)
+		}
+		title = value
+		found = true
+	}
+	if !found {
+		return "", fmt.Errorf("missing '# %s: <title>' heading", id)
+	}
+	return title, nil
+}
+
+// Title reads and validates the canonical '# <ID>: <title>' heading from the
+// task preamble.
+func Title(content, id string) (string, error) {
+	if hasMergeConflict(content) {
+		return "", errors.New("unresolved merge conflict markers; resolve the task record before editing it")
+	}
+	header, _ := taskHeader(content)
+	return parseTitleHeader(header, id)
+}
+
+func parseTaskRecord(content, id, base string) (string, string, error) {
+	if hasMergeConflict(content) {
+		return "", "", errors.New("unresolved merge conflict markers; resolve the task record before editing it")
+	}
+	header, _ := taskHeader(content)
+	title, err := parseTitleHeader(header, id)
+	if err != nil {
+		return "", "", err
+	}
+	if expected := TaskFilename(id, title); base != expected {
+		return "", "", fmt.Errorf("heading title %q does not match filename %q (expected %q)", title, base, expected)
+	}
+	status, err := parseStatusHeader(header)
+	if err != nil {
+		return "", "", err
+	}
+	if _, err := parseTopicHeader(header); err != nil {
+		return "", "", err
+	}
+	return title, status, nil
 }
 
 func parseStatusHeader(header string) (string, error) {
@@ -138,9 +223,10 @@ func WithStatus(content, status string) (string, error) {
 	return statusLine.ReplaceAllString(header, "Status: "+status+"$2") + body, nil
 }
 
-// TaskFilename builds the literal filename for a task record.
+// TaskFilename builds the literal filename for a task record, substituting
+// '/' with U+2215 (∕) so titles with slashes map 1:1 to root filenames.
 func TaskFilename(id, title string) string {
-	return fmt.Sprintf("%s %s.md", id, title)
+	return fmt.Sprintf("%s %s.md", id, encodeFilenameTitle(title))
 }
 
 func contentEOL(content string) string {
@@ -158,7 +244,7 @@ func normalizeLF(text string) string {
 // preserving status, topic, description, comments, and line endings.
 func WithTitle(content, id, title string) (string, error) {
 	if !ValidTitle(title) {
-		return "", errors.New("title must be nonempty, single-line text without path separators")
+		return "", ErrInvalidTitle
 	}
 	if _, _, err := parseTaskMetadata(content); err != nil {
 		return "", err
@@ -364,14 +450,19 @@ func (store *Store) finishRead(prefix Prefix, number int, selected []taskEntry, 
 	entry := selected[0]
 	path := filepath.Join(store.Path, entry.name)
 	match := ticketName.FindStringSubmatch(filepath.Base(entry.name))
-	if !ValidTitle(match[3]) {
+	if !validFilenameTitle(match[3]) {
 		return Task{}, fmt.Errorf("%s: invalid task title", path)
 	}
 	data, err := store.readTaskEntry(entry, store.prospective, true)
 	if err != nil {
 		return Task{}, fmt.Errorf("%s: %w", path, err)
 	}
-	return Task{Number: number, Title: match[3], Path: path, Content: string(data), Archived: filepath.Dir(entry.name) != "."}, nil
+	content := string(data)
+	title, err := Title(content, prefix.ID(number))
+	if err != nil {
+		title = decodeFilenameTitle(match[3])
+	}
+	return Task{Number: number, Title: title, Path: path, Content: content, Archived: filepath.Dir(entry.name) != "."}, nil
 }
 
 type dirIndex struct {
@@ -570,21 +661,21 @@ func (store *Store) Scan(includeArchived bool) ([]Task, error) {
 			failures = append(failures, err)
 		}
 	}
-	return store.scanEntries(entries, failures, func(entry taskEntry, _ string) (string, string, error) {
+	return store.scanEntries(entries, failures, func(entry taskEntry, _, id, base string) (string, string, string, error) {
 		data, err := store.readTaskEntry(entry, store.prospective, false)
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 		content := string(data)
-		status, _, err := parseTaskMetadata(content)
+		title, status, err := parseTaskRecord(content, id, base)
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
-		return status, content, nil
+		return title, status, content, nil
 	})
 }
 
-func (store *Store) scanEntries(entries []taskEntry, failures []error, readEntry func(entry taskEntry, path string) (status, content string, err error)) ([]Task, error) {
+func (store *Store) scanEntries(entries []taskEntry, failures []error, readEntry func(entry taskEntry, path, id, base string) (title, status, content string, err error)) ([]Task, error) {
 	tasks := []Task{}
 	seen := map[int]string{}
 	duplicates := map[int]bool{}
@@ -615,16 +706,16 @@ func (store *Store) scanEntries(entries []taskEntry, failures []error, readEntry
 			continue
 		}
 		seen[n] = path
-		if !ValidTitle(match[3]) {
+		if !validFilenameTitle(match[3]) {
 			failures = append(failures, fmt.Errorf("%s: invalid task title", path))
 			continue
 		}
-		status, content, err := readEntry(entry, path)
+		title, status, content, err := readEntry(entry, path, store.Prefix.ID(n), base)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", path, err))
 			continue
 		}
-		tasks = append(tasks, Task{Number: n, Title: match[3], Status: status, Path: path, Content: content, Archived: archived})
+		tasks = append(tasks, Task{Number: n, Title: title, Status: status, Path: path, Content: content, Archived: archived})
 	}
 	// Neither side of an ambiguous ticket number is authoritative, including
 	// when a caller elects to display partial results alongside scan errors.
@@ -641,6 +732,7 @@ func (store *Store) scanEntries(entries []taskEntry, failures []error, readEntry
 
 type cachedTaskEntry struct {
 	info   os.FileInfo
+	title  string
 	status string
 	err    error
 }
@@ -739,39 +831,39 @@ func (c *ScanCache) ScanSummaries(store *Store) ([]Task, error) {
 	}
 
 	seenFiles := make(map[string]struct{}, len(entries))
-	tasks, err := store.scanEntries(entries, nil, func(entry taskEntry, path string) (string, string, error) {
+	tasks, err := store.scanEntries(entries, nil, func(entry taskEntry, path, id, base string) (string, string, string, error) {
 		seenFiles[entry.name] = struct{}{}
 		if curInfo, statErr := os.Lstat(path); statErr == nil && curInfo.Mode().IsRegular() {
 			if prev, ok := c.files[entry.name]; ok && state.SameVersion(prev.info, curInfo) && state.VersionSettled(curInfo, capturedAt) {
-				return prev.status, "", prev.err
+				return prev.title, prev.status, "", prev.err
 			}
 		}
 		c.fileReads++
 		data, info, readErr := regularContentsInfo(path)
 		if readErr != nil {
 			delete(c.files, entry.name)
-			return "", "", readErr
+			return "", "", "", readErr
 		}
 		if data == nil {
 			delete(c.files, entry.name)
-			return "", "", errors.New("task disappeared while reading")
+			return "", "", "", errors.New("task disappeared while reading")
 		}
-		var status string
+		var title, status string
 		var parseErr error
 		if !utf8.Valid(data) {
 			parseErr = errors.New("task must be UTF-8")
 		} else {
-			status, _, parseErr = parseTaskMetadata(string(data))
+			title, status, parseErr = parseTaskRecord(string(data), id, base)
 		}
 		if info != nil && state.VersionSettled(info, capturedAt) {
 			if c.files == nil {
 				c.files = map[string]cachedTaskEntry{}
 			}
-			c.files[entry.name] = cachedTaskEntry{info: info, status: status, err: parseErr}
+			c.files[entry.name] = cachedTaskEntry{info: info, title: title, status: status, err: parseErr}
 		} else {
 			delete(c.files, entry.name)
 		}
-		return status, "", parseErr
+		return title, status, "", parseErr
 	})
 	for name := range c.files {
 		if _, ok := seenFiles[name]; !ok {

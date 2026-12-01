@@ -776,6 +776,77 @@ func TestScanCacheVerifiesOpenedDirectoryInfo(t *testing.T) {
 	}
 }
 
+func TestScanCacheCachesHeadingTitleAndStrictValidation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	slashTitle := "Move ADRs from docs/adr/ to docs/adrs/"
+	fileName := TaskFilename("EXAMPLE-1", slashTitle)
+	filePath := filepath.Join(dir, fileName)
+	validContent := "# EXAMPLE-1: " + slashTitle + "\n\nStatus: open\n"
+	mustWrite(t, filePath, []byte(validContent))
+
+	st := &Store{Prefix: "EXAMPLE", Path: dir}
+	settled := time.Now().Add(state.RacyStatMargin + time.Hour)
+	cache := ScanCache{now: func() time.Time { return settled }}
+
+	// First scan reads the file and parses the heading title with '/'.
+	got, err := cache.ScanSummaries(st)
+	if err != nil || len(got) != 1 || got[0].Title != slashTitle || got[0].Status != "open" {
+		t.Fatalf("first ScanSummaries = (%+v, %v); want title %q", got, err, slashTitle)
+	}
+	if cache.fileReads != 1 {
+		t.Fatalf("first scan fileReads = %d, want 1", cache.fileReads)
+	}
+
+	// Second scan reuses cached title and status with zero extra file reads.
+	got, err = cache.ScanSummaries(st)
+	if err != nil || len(got) != 1 || got[0].Title != slashTitle || got[0].Status != "open" {
+		t.Fatalf("cached ScanSummaries = (%+v, %v); want title %q", got, err, slashTitle)
+	}
+	if cache.fileReads != 1 {
+		t.Fatalf("cached scan fileReads = %d, want 1 (zero extra reads)", cache.fileReads)
+	}
+
+	// Mutating the file to break the heading invalidates cache and reports errors.
+	for _, tc := range []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{"missing-heading", "Status: open\n", "missing '# EXAMPLE-1: <title>' heading"},
+		{"invalid-u2215", "# EXAMPLE-1: Bad\u2215Title\n\nStatus: open\n", "invalid task title"},
+		{"mismatch", "# EXAMPLE-1: Different/Title\n\nStatus: open\n", "does not match filename"},
+	} {
+		// Advance mtime by 2s and shift size to guarantee SameVersion changes.
+		mustWrite(t, filePath, []byte(tc.content))
+		settled = settled.Add(time.Minute)
+		readsBefore := cache.fileReads
+		got, err := cache.ScanSummaries(st)
+		if err == nil || !strings.Contains(err.Error(), tc.wantErr) || len(got) != 0 {
+			t.Fatalf("%s: ScanSummaries = (%+v, %v); want error containing %q", tc.name, got, err, tc.wantErr)
+		}
+		if cache.fileReads != readsBefore+1 {
+			t.Fatalf("%s: fileReads = %d, want %d", tc.name, cache.fileReads, readsBefore+1)
+		}
+		// Subsequent scan reuses the cached error with zero extra reads.
+		got, err = cache.ScanSummaries(st)
+		if err == nil || !strings.Contains(err.Error(), tc.wantErr) || len(got) != 0 {
+			t.Fatalf("%s cached: ScanSummaries = (%+v, %v); want error containing %q", tc.name, got, err, tc.wantErr)
+		}
+		if cache.fileReads != readsBefore+1 {
+			t.Fatalf("%s cached: fileReads = %d, want %d", tc.name, cache.fileReads, readsBefore+1)
+		}
+	}
+
+	// Restoring valid content recovers cleanly.
+	mustWrite(t, filePath, []byte(validContent))
+	settled = settled.Add(time.Minute)
+	got, err = cache.ScanSummaries(st)
+	if err != nil || len(got) != 1 || got[0].Title != slashTitle {
+		t.Fatalf("recovered ScanSummaries = (%+v, %v); want title %q", got, err, slashTitle)
+	}
+}
+
 func TestStoreCacheAdoptStoreHandleOwnership(t *testing.T) {
 	t.Parallel()
 	repo := emptyRepository(t)

@@ -22,9 +22,9 @@ func TestQueryPreservesCommandFilters(t *testing.T) {
 	repo, root := fixture(t)
 	run(t, root, "init")
 	metadata := filepath.Join(root, "tasks")
-	commitTaskText(t, repo, filepath.Join(metadata, "EXAMPLE-1 Export Report.md"), "Status: merged\n")
-	commitTaskText(t, repo, filepath.Join(metadata, "EXAMPLE-2 Export draft.md"), "Status: open\n")
-	commitTaskText(t, repo, filepath.Join(metadata, "EXAMPLE-3 Literal STATUS:MERGED.md"), "Status: open\n")
+	commitTaskText(t, repo, filepath.Join(metadata, "EXAMPLE-1 Export Report.md"), "# EXAMPLE-1: Export Report\n\nStatus: merged\n")
+	commitTaskText(t, repo, filepath.Join(metadata, "EXAMPLE-2 Export draft.md"), "# EXAMPLE-2: Export draft\n\nStatus: open\n")
+	commitTaskText(t, repo, filepath.Join(metadata, "EXAMPLE-3 Literal STATUS:MERGED.md"), "# EXAMPLE-3: Literal STATUS:MERGED\n\nStatus: open\n")
 	run(t, root, "archive", "1")
 	for _, tc := range []struct {
 		args []string
@@ -80,20 +80,21 @@ func TestQueryUpdatedUsesCommittedRecordHistory(t *testing.T) {
 			t.Fatalf("not updated on %s: %q", day, got)
 		}
 	}
-	writeSafetyFile(t, filepath.Join(metadata, first), "Status: open\n")
+	writeSafetyFile(t, filepath.Join(metadata, first), "# EXAMPLE-1: Export draft\n\nStatus: open\n")
 	commit("2024-01-01", "create")
 	wantDay("2024-01-02")
 	if err := os.Rename(filepath.Join(metadata, first), filepath.Join(metadata, second)); err != nil {
 		t.Fatal(err)
 	}
+	writeSafetyFile(t, filepath.Join(metadata, second), "# EXAMPLE-1: Export report\n\nStatus: open\n")
 	commit("2024-02-01", "title only")
 	wantDay("2024-02-02")
-	writeSafetyFile(t, filepath.Join(metadata, second), "Status: open\n\nCommitted edit\n")
+	writeSafetyFile(t, filepath.Join(metadata, second), "# EXAMPLE-1: Export report\n\nStatus: open\n\nCommitted edit\n")
 	commit("2024-03-01", "contents only")
 	wantDay("2024-03-02")
-	writeSafetyFile(t, filepath.Join(metadata, second), "Status: open\n\nLocal edit\n")
+	writeSafetyFile(t, filepath.Join(metadata, second), "# EXAMPLE-1: Export report\n\nStatus: open\n\nLocal edit\n")
 	wantDay("2024-03-02")
-	writeSafetyFile(t, filepath.Join(metadata, second), "Status: open\n\nCommitted edit\n")
+	writeSafetyFile(t, filepath.Join(metadata, second), "# EXAMPLE-1: Export report\n\nStatus: open\n\nCommitted edit\n")
 	run(t, root, "archive", "1")
 	wantDay("2024-03-02")
 	fixtureRemoveWorktree(t, repo, metadata)
@@ -104,7 +105,7 @@ func TestQueryUpdatedUsesCommittedRecordHistory(t *testing.T) {
 		t.Fatalf("an archive move counted as an update: %q", got)
 	}
 
-	writeSafetyFile(t, filepath.Join(metadata, "EXAMPLE-2 Uncommitted.md"), "Status: open\n")
+	writeSafetyFile(t, filepath.Join(metadata, "EXAMPLE-2 Uncommitted.md"), "# EXAMPLE-2: Uncommitted\n\nStatus: open\n")
 	if got := run(t, root, "search", "uncommitted", "--query", "status:open"); !strings.Contains(got, "EXAMPLE-2\t") {
 		t.Fatalf("non-history query lost uncommitted ticket: %q", got)
 	}
@@ -173,9 +174,9 @@ func TestQueryArchivePreviewMatchesList(t *testing.T) {
 	run(t, root, "init")
 	metadata := filepath.Join(root, "tasks")
 	first := filepath.Join(metadata, "EXAMPLE-1 First task.md")
-	commitTaskText(t, repo, first, "Status: active\n")
-	commitTaskText(t, repo, filepath.Join(metadata, "EXAMPLE-10 Second task.md"), "Status: done\n")
-	writeSafetyFile(t, first, "Status: active\n\nLocal edit\n")
+	commitTaskText(t, repo, first, "# EXAMPLE-1: First task\n\nStatus: active\n")
+	commitTaskText(t, repo, filepath.Join(metadata, "EXAMPLE-10 Second task.md"), "# EXAMPLE-10: Second task\n\nStatus: done\n")
+	writeSafetyFile(t, first, "# EXAMPLE-1: First task\n\nStatus: active\n\nLocal edit\n")
 
 	// The recorded status matches the query even though the stopped task
 	// appears as blocked. The preview also shows the local edit marker.
@@ -210,8 +211,9 @@ func TestQueryArchivePreviewAndApply(t *testing.T) {
 			run(t, root, "init")
 			metadata := filepath.Join(root, "tasks")
 			names := []string{"EXAMPLE-1 First.md", "EXAMPLE-2 Second.md", "EXAMPLE-3 Already archived.md"}
-			for _, name := range names {
-				commitTaskText(t, repo, filepath.Join(metadata, name), "Status: merged\n")
+			headings := []string{"# EXAMPLE-1: First", "# EXAMPLE-2: Second", "# EXAMPLE-3: Already archived"}
+			for i, name := range names {
+				commitTaskText(t, repo, filepath.Join(metadata, name), headings[i]+"\n\nStatus: merged\n")
 			}
 			run(t, root, "archive", "3")
 			readHead := func() git.ID { return fixtureRevision(t, repo, store.Branch) }
@@ -259,11 +261,11 @@ func TestQueryArchivePreviewAndApply(t *testing.T) {
 						return
 					case "new match":
 						run(t, root, "init")
-						commitTaskText(t, repo, filepath.Join(metadata, "EXAMPLE-4 New match.md"), "Status: merged\n")
+						commitTaskText(t, repo, filepath.Join(metadata, "EXAMPLE-4 New match.md"), "# EXAMPLE-4: New match\n\nStatus: merged\n")
 					case "changed":
-						commitTaskText(t, repo, filepath.Join(metadata, names[1]), "Status: merged\n\nChanged\n")
+						commitTaskText(t, repo, filepath.Join(metadata, names[1]), "# EXAMPLE-2: Second\n\nStatus: merged\n\nChanged\n")
 					case "dirty":
-						writeSafetyFile(t, filepath.Join(metadata, names[1]), "Status: merged\n\nDirty\n")
+						writeSafetyFile(t, filepath.Join(metadata, names[1]), "# EXAMPLE-2: Second\n\nStatus: merged\n\nDirty\n")
 					case "busy":
 						directory, err := operationState(repo)
 						if err != nil {
@@ -333,9 +335,9 @@ func TestQueryArchiveProspectiveBatch(t *testing.T) {
 	repo, root := fixture(t)
 	metadata := filepath.Join(root, "tasks")
 	var names []string
-	for _, title := range []string{"One", "Two"} {
+	for i, title := range []string{"One", "Two"} {
 		path := strings.TrimSpace(run(t, root, "create", title, "--body", "Details"))
-		writeSafetyFile(t, path, "Status: merged\n")
+		writeSafetyFile(t, path, "# "+store.Prefix("EXAMPLE").ID(i+1)+": "+title+"\n\nStatus: merged\n")
 		names = append(names, filepath.Base(path))
 	}
 	commitFixtureFilesAt(t, metadata, "mark merged", time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), names...)
@@ -395,14 +397,14 @@ func TestQueryUpdatedBatchedSelectionAndShortCircuit(t *testing.T) {
 		writeSafetyFile(t, filepath.Join(metadata, file), content)
 		commitFixtureFilesAt(t, metadata, msg, when, file)
 	}
-	commitAt("2024-01-10T12:00:00Z", "EXAMPLE-1 Old merged.md", "Status: merged\n", "one")
-	commitAt("2024-02-10T12:00:00Z", "EXAMPLE-2 Mid merged.md", "Status: merged\n", "two")
-	commitAt("2024-03-10T12:00:00Z", "EXAMPLE-3 Recent open.md", "Status: open\n", "three")
-	commitAt("2024-01-15T12:00:00Z", "EXAMPLE-4 Archived old.md", "Status: done\n", "four")
+	commitAt("2024-01-10T12:00:00Z", "EXAMPLE-1 Old merged.md", "# EXAMPLE-1: Old merged\n\nStatus: merged\n", "one")
+	commitAt("2024-02-10T12:00:00Z", "EXAMPLE-2 Mid merged.md", "# EXAMPLE-2: Mid merged\n\nStatus: merged\n", "two")
+	commitAt("2024-03-10T12:00:00Z", "EXAMPLE-3 Recent open.md", "# EXAMPLE-3: Recent open\n\nStatus: open\n", "three")
+	commitAt("2024-01-15T12:00:00Z", "EXAMPLE-4 Archived old.md", "# EXAMPLE-4: Archived old\n\nStatus: done\n", "four")
 	run(t, root, "archive", "4")
 	// Uncommitted ticket: short-circuiting predicates must not trigger a
 	// batched history error for it, while reaching updated: must still fail.
-	writeSafetyFile(t, filepath.Join(metadata, "EXAMPLE-5 Uncommitted draft.md"), "Status: open\n")
+	writeSafetyFile(t, filepath.Join(metadata, "EXAMPLE-5 Uncommitted draft.md"), "# EXAMPLE-5: Uncommitted draft\n\nStatus: open\n")
 
 	// Status filter excludes merged/done; title filter short-circuits EXAMPLE-5.
 	got := run(t, root, "list", "all", "--include-archived", "-q", "(status:merged OR status:done) AND updated:<2024-02-01")

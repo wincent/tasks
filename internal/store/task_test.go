@@ -258,7 +258,7 @@ func TestScanCRLFTaskFiles(t *testing.T) {
 
 func TestValidTitleAndArtifactNameRejectControls(t *testing.T) {
 	t.Parallel()
-	for _, valid := range []string{"Simple title", "Unicode title — café"} {
+	for _, valid := range []string{"Simple title", "Unicode title — café", "slash/title", "Move ADRs from docs/adr/ to docs/adrs/", "/", "//"} {
 		if !ValidTitle(valid) {
 			t.Errorf("ValidTitle(%q) = false; want true", valid)
 		}
@@ -267,7 +267,8 @@ func TestValidTitleAndArtifactNameRejectControls(t *testing.T) {
 		"",
 		" leading",
 		"trailing ",
-		"slash/title",
+		"division\u2215slash",
+		"\u2215",
 		`back\slash`,
 		"nul\x00title",
 		"bel\x07title",
@@ -423,6 +424,13 @@ func TestWithTitle(t *testing.T) {
 			want:    "# EXAMPLE-1: Added\n\nStatus: open\n\n## Description\n\n# shell comment\n",
 		},
 		{
+			name:    "slash-title",
+			content: "# EXAMPLE-1: Old title\n\nStatus: open\n\n## Description\n\nBody.\n",
+			id:      "EXAMPLE-1",
+			title:   "Move ADRs from docs/adr/ to docs/adrs/",
+			want:    "# EXAMPLE-1: Move ADRs from docs/adr/ to docs/adrs/\n\nStatus: open\n\n## Description\n\nBody.\n",
+		},
+		{
 			name:    "missing-heading-crlf",
 			content: "Status: open\r\n\r\n## Description\r\n\r\nBody.\r\n",
 			id:      "EXAMPLE-1",
@@ -439,8 +447,11 @@ func TestWithTitle(t *testing.T) {
 		})
 	}
 
-	if _, err := WithTitle("# EXAMPLE-1: Old\n\nStatus: open\n", "EXAMPLE-1", "bad/title"); err == nil {
-		t.Fatal("accepted invalid title")
+	if _, err := WithTitle("# EXAMPLE-1: Old\n\nStatus: open\n", "EXAMPLE-1", `bad\title`); err == nil {
+		t.Fatal("accepted backslash title")
+	}
+	if _, err := WithTitle("# EXAMPLE-1: Old\n\nStatus: open\n", "EXAMPLE-1", "bad\u2215title"); err == nil {
+		t.Fatal("accepted division slash title")
 	}
 	if _, err := WithTitle("# EXAMPLE-1: Old\n\nStatus: open\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n", "EXAMPLE-1", "Valid"); err == nil {
 		t.Fatal("accepted unresolved conflict markers")
@@ -527,6 +538,188 @@ func TestWithDescription(t *testing.T) {
 			t.Parallel()
 			if got, err := WithDescription(tc.content, tc.body); err == nil {
 				t.Fatalf("WithDescription() accepted %s: %q", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestTaskFilenameSlashBijection(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		title    string
+		wantFile string
+	}{
+		{"Simple title", "EXAMPLE-1 Simple title.md"},
+		{"Move ADRs from docs/adr/ to docs/adrs/", "EXAMPLE-1 Move ADRs from docs\u2215adr\u2215 to docs\u2215adrs\u2215.md"},
+		{"/", "EXAMPLE-1 \u2215.md"},
+		{"//", "EXAMPLE-1 \u2215\u2215.md"},
+		{"a//b/", "EXAMPLE-1 a\u2215\u2215b\u2215.md"},
+	} {
+		if !ValidTitle(tc.title) {
+			t.Fatalf("ValidTitle(%q) = false; want true", tc.title)
+		}
+		got := TaskFilename("EXAMPLE-1", tc.title)
+		if got != tc.wantFile {
+			t.Fatalf("TaskFilename(%q) = %q; want %q", tc.title, got, tc.wantFile)
+		}
+		match := ticketName.FindStringSubmatch(got)
+		if match == nil || match[1] != "EXAMPLE" || match[2] != "1" {
+			t.Fatalf("ticketName did not match %q: %v", got, match)
+		}
+		if !validFilenameTitle(match[3]) {
+			t.Fatalf("validFilenameTitle(%q) = false; want true", match[3])
+		}
+		if decoded := decodeFilenameTitle(match[3]); decoded != tc.title {
+			t.Fatalf("decodeFilenameTitle(%q) = %q; want %q", match[3], decoded, tc.title)
+		}
+	}
+
+	for _, invalidSegment := range []string{"", " leading", "trailing ", "a/b", `a\b`, "bad\x1b", "bad-\xff"} {
+		if validFilenameTitle(invalidSegment) {
+			t.Errorf("validFilenameTitle(%q) = true; want false", invalidSegment)
+		}
+	}
+}
+
+func TestTitleHeaderAndStrictScan(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{"simple", "# EXAMPLE-1: Simple\n\nStatus: open\n", "Simple"},
+		{"slashes", "# EXAMPLE-1: Move docs/adr/ to docs/adrs/\n\nStatus: open\n", "Move docs/adr/ to docs/adrs/"},
+		{"slash-only", "# EXAMPLE-1: /\n\nStatus: open\n", "/"},
+		{"crlf", "# EXAMPLE-1: CRLF/title\r\n\r\nStatus: open\r\n", "CRLF/title"},
+		{"body-hash-ignored", "# EXAMPLE-1: Real\n\nStatus: open\n\n## Description\n\n# not a heading\n", "Real"},
+	} {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := Title(tc.content, "EXAMPLE-1")
+			if err != nil || got != tc.want {
+				t.Fatalf("Title() = (%q, %v); want (%q, nil)", got, err, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{"missing", "Status: open\n\n## Description\n\n# body comment\n", "missing '# EXAMPLE-1: <title>' heading"},
+		{"wrong-id", "# EXAMPLE-2: Wrong\n\nStatus: open\n", "expected '# EXAMPLE-1: <title>' heading"},
+		{"duplicate", "# EXAMPLE-1: First\n# EXAMPLE-1: Second\n\nStatus: open\n", "expected exactly one '# EXAMPLE-1: <title>' heading"},
+		{"division-slash", "# EXAMPLE-1: Bad\u2215Title\n\nStatus: open\n", "invalid task title"},
+		{"backslash", "# EXAMPLE-1: Bad\\Title\n\nStatus: open\n", "invalid task title"},
+		{"control", "# EXAMPLE-1: Bad\x1bTitle\n\nStatus: open\n", "invalid task title"},
+		{"double-cr", "# EXAMPLE-1: Bad\r\r\n\r\nStatus: open\r\n", "invalid task title"},
+		{"empty-title", "# EXAMPLE-1: \n\nStatus: open\n", "invalid task title"},
+		{"leading-space", "# EXAMPLE-1:  Spaced\n\nStatus: open\n", "invalid task title"},
+		{"trailing-space", "# EXAMPLE-1: Spaced \n\nStatus: open\n", "invalid task title"},
+		{"conflict", "# EXAMPLE-1: Good\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n", "unresolved merge conflict"},
+	} {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got, err := Title(tc.content, "EXAMPLE-1"); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Title() = (%q, %v); want error containing %q", got, err, tc.wantErr)
+			}
+		})
+	}
+
+	// Verify Scan strictness and Read/ReadForDisplay fallback in both checkout
+	// and prospective tree modes.
+	for _, tc := range []struct {
+		name      string
+		filename  string
+		content   string
+		wantScan  string // empty means Scan must succeed
+		wantTitle string
+	}{
+		{
+			name:      "valid-slash-title",
+			filename:  "EXAMPLE-1 Move docs\u2215adr\u2215 to docs\u2215adrs\u2215.md",
+			content:   "# EXAMPLE-1: Move docs/adr/ to docs/adrs/\n\nStatus: open\n",
+			wantTitle: "Move docs/adr/ to docs/adrs/",
+		},
+		{
+			name:      "missing-heading-fallback",
+			filename:  "EXAMPLE-1 Move docs\u2215adr\u2215.md",
+			content:   "Status: open\n",
+			wantScan:  "missing '# EXAMPLE-1: <title>' heading",
+			wantTitle: "Move docs/adr/",
+		},
+		{
+			name:      "invalid-heading-u2215-fallback",
+			filename:  "EXAMPLE-1 Move docs\u2215adr\u2215.md",
+			content:   "# EXAMPLE-1: Move docs\u2215adr\u2215\n\nStatus: open\n",
+			wantScan:  "invalid task title",
+			wantTitle: "Move docs/adr/",
+		},
+		{
+			name:      "mismatch-heading-preferred-on-read",
+			filename:  "EXAMPLE-1 Old title.md",
+			content:   "# EXAMPLE-1: New/title\n\nStatus: open\n",
+			wantScan:  "does not match filename",
+			wantTitle: "New/title",
+		},
+		{
+			name:      "case-mismatch",
+			filename:  "EXAMPLE-1 Old Title.md",
+			content:   "# EXAMPLE-1: old title\n\nStatus: open\n",
+			wantScan:  "does not match filename",
+			wantTitle: "old title",
+		},
+	} {
+		t.Run("store/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo, err := git.Init(filepath.Join(t.TempDir(), "repository"), "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(repo.Close)
+			blob, err := repo.WriteBlob([]byte(tc.content))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tree, err := repo.WriteTree([]git.TreeEntry{{Name: tc.filename, ID: blob, Mode: 0100644}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			revision, err := repo.WriteCommit(tree, nil, signature, signature, "tasks\n")
+			if err != nil {
+				t.Fatal(err)
+			}
+			publish(t, repo, Branch, revision, git.ID{})
+			path := t.TempDir()
+			mustWrite(t, filepath.Join(path, tc.filename), []byte(tc.content))
+
+			for _, mode := range []struct {
+				name        string
+				prospective bool
+				revision    git.ID
+			}{{"checkout", false, git.ID{}}, {"tree", true, revision}} {
+				t.Run(mode.name, func(t *testing.T) {
+					s := Store{Prefix: "EXAMPLE", Path: path, Repository: repo, prospective: mode.prospective, revision: mode.revision}
+					scanned, err := s.Scan(true)
+					if tc.wantScan == "" {
+						if err != nil || len(scanned) != 1 || scanned[0].Title != tc.wantTitle {
+							t.Fatalf("Scan() = (%+v, %v); want title %q", scanned, err, tc.wantTitle)
+						}
+					} else if err == nil || !strings.Contains(err.Error(), tc.wantScan) || len(scanned) != 0 {
+						t.Fatalf("Scan() = (%+v, %v); want error containing %q", scanned, err, tc.wantScan)
+					}
+					for _, read := range []struct {
+						label string
+						fn    func(int) (Task, error)
+					}{{"Read", s.Read}, {"ReadForDisplay", s.ReadForDisplay}} {
+						task, err := read.fn(1)
+						if err != nil || task.Title != tc.wantTitle {
+							t.Fatalf("%s(1) = (%+v, %v); want title %q", read.label, task, err, tc.wantTitle)
+						}
+					}
+				})
 			}
 		})
 	}

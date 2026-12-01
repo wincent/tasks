@@ -309,3 +309,65 @@ func TestSessionRenameCollisionsAndDirtyRejected(t *testing.T) {
 		}
 	})
 }
+
+func TestSessionRenameTaskSlashFilenameValidation(t *testing.T) {
+	t.Parallel()
+	repo, st, _ := fixture(t)
+	for key, value := range map[string]string{"user.name": "Task Test", "user.email": "task@example.invalid"} {
+		if err := repo.SetLocalConfig(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	initial := "# EXAMPLE-1: Plain title\n\nStatus: open\n\n## Description\n\nBody.\n"
+	if _, err := commitTestFiles(ctx, repo, map[string][]byte{
+		"EXAMPLE-1 Plain title.md": []byte(initial),
+	}, options()); err != nil {
+		t.Fatal(err)
+	}
+
+	withSession(t, repo, func(session *Session) {
+		preview, err := session.Preview("EXAMPLE")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer preview.Close()
+		head, err := preview.Head()
+		if err != nil {
+			t.Fatal(err)
+		}
+		task, err := preview.ReadWorking(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Reject literal forward slash and backslash in destination filenames.
+		for _, badName := range []string{
+			"EXAMPLE-1 bad/name.md",
+			`EXAMPLE-1 bad\name.md`,
+		} {
+			if _, err := session.RenameTask(preview, head.ID, task, badName, []byte(initial), "chore: edit EXAMPLE-1"); err == nil {
+				t.Fatalf("RenameTask accepted %q", badName)
+			}
+		}
+
+		// Accept encoded U+2215 filename produced by TaskFilename.
+		slashTitle := "Move ADRs from docs/adr/ to docs/adrs/"
+		encodedName := TaskFilename("EXAMPLE-1", slashTitle)
+		updated := "# EXAMPLE-1: " + slashTitle + "\n\nStatus: open\n\n## Description\n\nBody.\n"
+		gotPath, err := session.RenameTask(preview, head.ID, task, encodedName, []byte(updated), "chore: edit EXAMPLE-1")
+		if err != nil {
+			t.Fatalf("RenameTask(%q) failed: %v", encodedName, err)
+		}
+		if filepath.Base(gotPath) != encodedName {
+			t.Fatalf("RenameTask path = %q; want basename %q", gotPath, encodedName)
+		}
+		if !testutil.HasLiteralEntry(t, st.Path, encodedName) {
+			t.Fatalf("missing literal encoded file %q in %v", encodedName, literalDirNames(t, st.Path))
+		}
+		scanned, err := preview.Scan(true)
+		if err != nil || len(scanned) != 1 || scanned[0].Title != slashTitle {
+			t.Fatalf("Scan() after slash rename = (%+v, %v); want title %q", scanned, err, slashTitle)
+		}
+	})
+}

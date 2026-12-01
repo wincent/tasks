@@ -178,7 +178,8 @@ func TestGoRejectsInvalidArgumentsWithoutCreatingTask(t *testing.T) {
 	fails(t, root, "--prompt requires a value", "go", "Title", "--prompt", "--topic")
 	fails(t, root, "--prompt may only be supplied once", "go", "Title", "--prompt", "one", "--prompt", "two")
 	fails(t, root, "title must be nonempty", "go", " ")
-	fails(t, root, "without path separators", "go", "bad/title")
+	fails(t, root, "without backslashes or U+2215", "go", `bad\title`)
+	fails(t, root, "without backslashes or U+2215", "go", "bad\u2215title")
 	fails(t, root, "task text must not be empty", "create", "Title", "--body", "")
 	if after := fixtureRevision(t, repo, store.Branch); after != before {
 		t.Fatal("invalid arguments changed task history")
