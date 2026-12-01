@@ -412,8 +412,11 @@ func TestConfigurationParseCacheBoundsAndLifetime(t *testing.T) {
 			t.Fatal("byte limit did not evict earlier files")
 		}
 
+		// A file within maxRepositoryConfigBytes whose retained cache entry size
+		// (raw bytes + record/metadata overhead) exceeds configurationParseCacheBytes
+		// is parsed normally without being retained in the cache.
 		large := filepath.Join(dir, "large")
-		writeCommandInclude(t, large, "#"+strings.Repeat("x", configurationParseCacheBytes)+"\n[tasktool]\nvalue = large\n")
+		writeCommandInclude(t, large, "#"+strings.Repeat("x", maxRepositoryConfigBytes-128)+"\n[tasktool]\nvalue = large\n")
 		count = parseCacheCount(h.root)
 		for i := range 2 {
 			cache := h.next()
@@ -430,6 +433,23 @@ func TestConfigurationParseCacheBoundsAndLifetime(t *testing.T) {
 		}
 		if _, ok := h.root.entries[large]; ok {
 			t.Fatal("oversized input was retained")
+		}
+
+		// Files exceeding maxRepositoryConfigBytes are rejected before parsing.
+		tooLarge := filepath.Join(dir, "too-large")
+		f, err := os.Create(tooLarge)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(maxRepositoryConfigBytes + 1); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := newConfigurationFileCapture(h.next()).borrowRecords(tooLarge); err == nil || err.Error() != "cannot read ordinary Git configuration" {
+			t.Fatalf("oversized config file accepted or wrong error: %v", err)
 		}
 
 		// A caller-owned capture buffer must not become a mutable exact-byte witness.

@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -556,5 +557,199 @@ func TestConfigurationParseIncludeRejectsNativeExpansion(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), tmpDir) {
 		t.Fatalf("native include rejection leaked sensitive details: %v", err)
+	}
+}
+
+func TestCommandIncludeRejectsUnsafeNonRegularAndOversizedFiles(t *testing.T) {
+	_, root := fixture(t, false)
+	for _, mode := range []string{
+		"fifo",
+		"dev-zero",
+		"directory",
+		"oversized",
+		"symlink-to-fifo",
+		"symlink-to-dev-zero",
+		"symlink-to-oversized",
+		"nested-fifo",
+		"parameters-fifo",
+		"parameters-oversized",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			var includeTarget string
+			viaParameters := false
+			switch mode {
+			case "fifo", "parameters-fifo":
+				includeTarget = filepath.Join(dir, "secret-cmd.fifo")
+				if err := syscall.Mkfifo(includeTarget, 0600); err != nil {
+					t.Fatal(err)
+				}
+				viaParameters = mode == "parameters-fifo"
+			case "dev-zero":
+				includeTarget = "/dev/zero"
+			case "directory":
+				includeTarget = filepath.Join(dir, "secret-dir")
+				if err := os.Mkdir(includeTarget, 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "oversized", "parameters-oversized":
+				includeTarget = filepath.Join(dir, "secret-oversized.cfg")
+				writeOversizedSparseFile(t, includeTarget, maxRepositoryConfigBytes+1)
+				viaParameters = mode == "parameters-oversized"
+			case "symlink-to-fifo":
+				fifo := filepath.Join(dir, "secret-target.fifo")
+				if err := syscall.Mkfifo(fifo, 0600); err != nil {
+					t.Fatal(err)
+				}
+				includeTarget = filepath.Join(dir, "secret-link")
+				if err := os.Symlink(fifo, includeTarget); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink-to-dev-zero":
+				includeTarget = filepath.Join(dir, "secret-link-zero")
+				if err := os.Symlink("/dev/zero", includeTarget); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink-to-oversized":
+				oversized := filepath.Join(dir, "secret-oversized.cfg")
+				writeOversizedSparseFile(t, oversized, maxRepositoryConfigBytes+1)
+				includeTarget = filepath.Join(dir, "secret-link-oversized")
+				if err := os.Symlink(oversized, includeTarget); err != nil {
+					t.Fatal(err)
+				}
+			case "nested-fifo":
+				fifo := filepath.Join(dir, "secret-nested.fifo")
+				if err := syscall.Mkfifo(fifo, 0600); err != nil {
+					t.Fatal(err)
+				}
+				includeTarget = filepath.Join(dir, "top.cfg")
+				writeCommandInclude(t, includeTarget, "[include]\npath = secret-nested.fifo\n")
+			}
+
+			if viaParameters {
+				injectConfiguration(t)
+				t.Setenv("GIT_CONFIG_PARAMETERS", "'include.path'="+quoteConfigurationParameter(includeTarget))
+			} else {
+				injectConfiguration(t, [2]string{"include.path", includeTarget})
+				t.Setenv("GIT_CONFIG_PARAMETERS", "")
+			}
+
+			opened, err := Open(root)
+			if opened != nil {
+				opened.Close()
+			}
+			if err == nil || err.Error() != "cannot read command Git include" || strings.Contains(err.Error(), "secret") {
+				t.Fatalf("Open mode %s: got %v, want redacted command include error", mode, err)
+			}
+
+			created := filepath.Join(t.TempDir(), "not-created")
+			inited, err := Init(created, "", false)
+			if inited != nil {
+				inited.Close()
+			}
+			if err == nil || err.Error() != "cannot read command Git include" || strings.Contains(err.Error(), "secret") {
+				t.Fatalf("Init mode %s: got %v, want redacted command include error", mode, err)
+			}
+			if _, statErr := os.Stat(created); !os.IsNotExist(statErr) {
+				t.Fatalf("unsafe command include created repository: %v", statErr)
+			}
+		})
+	}
+
+	// Symlink command include pointing to a valid regular file remains supported.
+	t.Run("symlink-to-regular-allowed", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "regular.cfg")
+		writeCommandInclude(t, target, "[tasktool]\nvalue = from-symlink\n")
+		link := filepath.Join(dir, "alias.cfg")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		injectConfiguration(t, [2]string{"include.path", link})
+		t.Setenv("GIT_CONFIG_PARAMETERS", "")
+
+		opened, err := Open(root)
+		if err != nil {
+			t.Fatalf("valid symlink command include rejected: %v", err)
+		}
+		defer opened.Close()
+		if got, err := opened.Config("tasktool.value"); err != nil || got != "from-symlink" {
+			t.Fatalf("tasktool.value = %q, %v; want %q", got, err, "from-symlink")
+		}
+	})
+}
+
+func TestConfigurationFileCaptureRejectsNonRegularAndOversized(t *testing.T) {
+	t.Parallel()
+	if err := initialize(); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+
+	fifo := filepath.Join(dir, "trap.fifo")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	subdir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	oversized := filepath.Join(dir, "oversized.cfg")
+	writeOversizedSparseFile(t, oversized, maxRepositoryConfigBytes+1)
+	regular := filepath.Join(dir, "regular.cfg")
+	writeCommandInclude(t, regular, "[tasktool]\nvalue = ok\n")
+	linkRegular := filepath.Join(dir, "link-regular.cfg")
+	if err := os.Symlink(regular, linkRegular); err != nil {
+		t.Fatal(err)
+	}
+	linkFifo := filepath.Join(dir, "link-fifo.cfg")
+	if err := os.Symlink(fifo, linkFifo); err != nil {
+		t.Fatal(err)
+	}
+	linkZero := filepath.Join(dir, "link-zero.cfg")
+	if err := os.Symlink("/dev/zero", linkZero); err != nil {
+		t.Fatal(err)
+	}
+	linkOversized := filepath.Join(dir, "link-oversized.cfg")
+	if err := os.Symlink(oversized, linkOversized); err != nil {
+		t.Fatal(err)
+	}
+	dangling := filepath.Join(dir, "dangling.cfg")
+	if err := os.Symlink(filepath.Join(dir, "absent.cfg"), dangling); err != nil {
+		t.Fatal(err)
+	}
+
+	var cache configurationParseCache
+	for _, path := range []string{fifo, "/dev/zero", subdir, oversized, linkFifo, linkZero, linkOversized} {
+		if _, err := newConfigurationFileCapture(&cache).borrowRecords(path); err == nil || err.Error() != "cannot read ordinary Git configuration" {
+			t.Fatalf("borrowRecords(%s): got %v, want read error", path, err)
+		}
+		if _, err := newConfigurationFileCapture(&cache).borrowRegularRecords(path); err == nil || err.Error() != "cannot read ordinary Git configuration" {
+			t.Fatalf("borrowRegularRecords(%s): got %v, want read error", path, err)
+		}
+	}
+
+	// Regular file at exact maxRepositoryConfigBytes bound is accepted.
+	exact := filepath.Join(dir, "exact.cfg")
+	prefix := "[tasktool]\nvalue = exact\n#"
+	writeCommandInclude(t, exact, prefix+strings.Repeat("x", maxRepositoryConfigBytes-len(prefix)))
+	if got, err := newConfigurationFileCapture(&cache).borrowRecords(exact); err != nil || len(got) != 1 || *got[0].value != "exact" {
+		t.Fatalf("exact-bound config file failed: %#v %v", got, err)
+	}
+
+	// borrowRecords follows symlinks to regular files and treats dangling symlinks as missing,
+	// whereas borrowRegularRecords rejects both unconditionally (even in the same capture).
+	capture := newConfigurationFileCapture(&cache)
+	if got, err := capture.borrowRecords(linkRegular); err != nil || len(got) != 1 || *got[0].value != "ok" {
+		t.Fatalf("borrowRecords(linkRegular): %#v %v", got, err)
+	}
+	if _, err := capture.borrowRegularRecords(linkRegular); err == nil || err.Error() != "cannot read ordinary Git configuration" {
+		t.Fatalf("borrowRegularRecords(linkRegular) after borrowRecords: got %v, want error", err)
+	}
+	if got, err := capture.borrowRecords(dangling); err != nil || len(got) != 0 {
+		t.Fatalf("borrowRecords(dangling): %#v %v", got, err)
+	}
+	if _, err := capture.borrowRegularRecords(dangling); err == nil || err.Error() != "cannot read ordinary Git configuration" {
+		t.Fatalf("borrowRegularRecords(dangling) after borrowRecords: got %v, want error", err)
 	}
 }

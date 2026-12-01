@@ -30,6 +30,7 @@ type hasconfigEvaluation struct {
 	matches                func(string, string) (bool, error)
 	urls                   []string
 	scan                   bool
+	inHasconfig            bool
 	protectedOwnership     bool
 	rejectCommandOwnership bool
 }
@@ -147,6 +148,7 @@ func (evaluation *hasconfigEvaluation) walk(source hasconfigSource, records []ha
 			}
 		}
 		if !evaluation.scan && visit != nil {
+			evaluation.inHasconfig = forbidden
 			if err := visit(record); err != nil {
 				return err
 			}

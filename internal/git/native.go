@@ -337,7 +337,7 @@ func openRepository(path string, inspect bool) (*Repository, CheckoutSummary, er
 	if err := validateBareDiscoveryPolicy(gitdir, viaDotGit, configuration); err != nil {
 		return nil, summary, err
 	}
-	if err := validateRepositoryFormat(gitdir, configuration); err != nil {
+	if err := validateRepositoryFormatAndConfig(gitdir, context, configuration); err != nil {
 		return nil, summary, err
 	}
 	var repo *C.git_repository

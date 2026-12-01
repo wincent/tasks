@@ -616,8 +616,15 @@ func (configuration *environmentConfiguration) include(path string) (*C.task_con
 	}
 	data, captured := configuration.includeContents[identity]
 	if !captured {
-		data, err = os.ReadFile(path)
-		if err != nil && !os.IsNotExist(err) {
+		var readErr error
+		file, info, openErr := openConfigurationFile(path, false)
+		if openErr == nil {
+			data, readErr = readConfigurationFile(file, info)
+			readErr = errors.Join(readErr, file.Close())
+		} else if !os.IsNotExist(openErr) {
+			readErr = openErr
+		}
+		if readErr != nil {
 			return nil, errors.New("cannot read command Git include")
 		}
 		configuration.includeContents[identity] = data // Missing and empty files are captures too.
@@ -791,10 +798,31 @@ func findConfigurationLocations(repo *C.git_repository, wantBranch bool) (config
 	return locations, nil
 }
 
+func parseConfigurationBool(value *string) (bool, error) {
+	var raw *C.char
+	if value != nil {
+		raw = C.CString(*value)
+		defer C.free(unsafe.Pointer(raw))
+	}
+	var parsed C.int
+	if C.git_config_parse_bool(&parsed, raw) < 0 {
+		return false, errors.New("invalid boolean Git configuration value")
+	}
+	return parsed != 0, nil
+}
+
 func (configuration *environmentConfiguration) sourcesFromLocations(files *configurationFileCapture, locations configurationLocations) ([]hasconfigSource, error) {
 	sources := make([]hasconfigSource, 0, len(locations.roots)+1)
 	for _, root := range locations.roots {
-		records, err := files.borrowRecords(root.path)
+		var (
+			records []hasconfigRecord
+			err     error
+		)
+		if root.level == int(C.GIT_CONFIG_LEVEL_LOCAL) {
+			records, err = files.borrowRegularRecords(root.path)
+		} else {
+			records, err = files.borrowRecords(root.path)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -871,18 +899,12 @@ func (configuration *environmentConfiguration) effectiveRecordsWithLocations(fil
 			if record.name != "extensions.worktreeconfig" || conversionError != nil {
 				return nil
 			}
-			var value *C.char
-			if record.value != nil {
-				value = C.CString(*record.value)
-			}
-			var parsed C.int
-			code := C.git_config_parse_bool(&parsed, value)
-			C.free(unsafe.Pointer(value))
-			if code < 0 {
+			parsed, err := parseConfigurationBool(record.value)
+			if err != nil {
 				conversionError = errors.New("invalid extensions.worktreeConfig")
 				return nil
 			}
-			enabled = parsed != 0
+			enabled = parsed
 			return nil
 		})
 		if err != nil {
@@ -908,7 +930,7 @@ func (configuration *environmentConfiguration) effectiveRecordsWithLocations(fil
 			return ordinaryRecords, nil
 		}
 		if enabled {
-			records, err := files.borrowRecords(filepath.Join(locations.gitdir, "config.worktree"))
+			records, err := files.borrowRegularRecords(filepath.Join(locations.gitdir, "config.worktree"))
 			if err != nil {
 				return nil, err
 			}

@@ -116,46 +116,63 @@ type configurationFileWitness struct {
 	path     string
 	identity string
 	exists   bool
+	noFollow bool
 	info     os.FileInfo
 	data     []byte
 	records  []hasconfigRecord
 }
 
 func readConfigurationFile(file *os.File, info os.FileInfo) ([]byte, error) {
-	if size := info.Size(); size >= 0 && size <= configurationParseCacheBytes {
-		data := make([]byte, 0, int(size)+1)
-		for {
-			n, err := file.Read(data[len(data):cap(data)])
-			data = data[:len(data)+n]
-			if err == io.EOF {
-				return data, nil
-			}
+	if !info.Mode().IsRegular() {
+		return nil, errNotRegularFile
+	}
+	size := info.Size()
+	if size > maxRepositoryConfigBytes {
+		return nil, errFileTooLarge
+	}
+	if size < 0 {
+		size = 0
+	}
+	// Preallocate size+1 so an unchanged regular file completes in one Read + EOF,
+	// while LimitReader bounds concurrent growth past maxRepositoryConfigBytes.
+	data := make([]byte, 0, int(size)+1)
+	limited := io.LimitReader(file, maxRepositoryConfigBytes+1)
+	for {
+		if len(data) == cap(data) {
+			rest, err := io.ReadAll(limited)
 			if err != nil {
 				return nil, err
 			}
-			if len(data) == cap(data) {
-				rest, err := io.ReadAll(file)
-				if err != nil {
-					return nil, err
-				}
-				return append(data, rest...), nil
-			}
+			data = append(data, rest...)
+			break
+		}
+		n, err := limited.Read(data[len(data):cap(data)])
+		data = data[:len(data)+n]
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
 		}
 	}
-	return io.ReadAll(file)
+	if int64(len(data)) > maxRepositoryConfigBytes {
+		return nil, errFileTooLarge
+	}
+	return data, nil
 }
 
 // A fresh capture is created at each operation boundary. Aliases share captured
 // bytes, but retain distinct lexical origins for relative includes and gitdir:./.
 // Neither condition results nor missing files survive the operation boundary.
 type configurationFileCapture struct {
-	work         *configurationWork
-	cache        *configurationParseCache
-	contents     map[string]configurationFileContents
-	records      map[string][]hasconfigRecord
-	dirIdentity  map[string]string
-	witnessOrder []configurationFileWitness
-	witnessed    map[string]struct{}
+	work            *configurationWork
+	cache           *configurationParseCache
+	contents        map[string]configurationFileContents
+	records         map[string][]hasconfigRecord
+	noFollowChecked map[string]struct{}
+	dirIdentity     map[string]string
+	witnessOrder    []configurationFileWitness
+	witnessed       map[string]int
 }
 
 func newConfigurationFileCapture(cache *configurationParseCache) *configurationFileCapture {
@@ -177,7 +194,7 @@ func (capture *configurationFileCapture) resolveDir(dir string) (string, bool) {
 	return resolved, true
 }
 
-func (capture *configurationFileCapture) captureFile(path string) (string, configurationFileContents, error, error) {
+func (capture *configurationFileCapture) captureFile(path string, noFollow bool) (string, configurationFileContents, error, error) {
 	if filepath.IsAbs(path) && path != "/" && filepath.Clean(path) == path {
 		dir, base := filepath.Dir(path), filepath.Base(path)
 		if resolvedDir, ok := capture.resolveDir(dir); ok {
@@ -186,8 +203,11 @@ func (capture *configurationFileCapture) captureFile(path string) (string, confi
 				if info, err := os.Lstat(candidate); err == nil && info.Mode()&os.ModeSymlink == 0 || os.IsNotExist(err) {
 					return candidate, existing, nil, nil
 				}
+				if noFollow {
+					return candidate, configurationFileContents{}, nil, errNotRegularFile
+				}
 			} else {
-				file, err := os.OpenFile(candidate, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+				file, err := os.OpenFile(candidate, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 				if err == nil {
 					if capture.work != nil {
 						capture.work.reads++
@@ -212,8 +232,51 @@ func (capture *configurationFileCapture) captureFile(path string) (string, confi
 					capture.contents[candidate] = contents
 					return candidate, contents, nil, nil
 				}
+				if noFollow {
+					if isNonRegularOpenError(err) {
+						err = errNotRegularFile
+					}
+					return candidate, configurationFileContents{}, nil, err
+				}
+				if errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.EISDIR) {
+					return candidate, configurationFileContents{}, nil, errNotRegularFile
+				}
 			}
 		}
+	}
+	if noFollow {
+		file, info, err := openConfigurationFile(path, true)
+		if os.IsNotExist(err) {
+			identity, resolveErr := configurationIncludeIdentity(path)
+			if resolveErr != nil {
+				return "", configurationFileContents{}, resolveErr, nil
+			}
+			if capture.work != nil {
+				capture.work.reads++
+			}
+			var contents configurationFileContents
+			capture.contents[identity] = contents
+			return identity, contents, nil, nil
+		}
+		if err != nil {
+			return "", configurationFileContents{}, nil, err
+		}
+		if capture.work != nil {
+			capture.work.reads++
+		}
+		var contents configurationFileContents
+		contents.info = info
+		contents.data, err = readConfigurationFile(file, info)
+		err = errors.Join(err, file.Close())
+		if err != nil {
+			return "", configurationFileContents{}, nil, err
+		}
+		identity, resolveErr := configurationIncludeIdentity(path)
+		if resolveErr != nil {
+			return "", configurationFileContents{}, resolveErr, nil
+		}
+		capture.contents[identity] = contents
+		return identity, contents, nil, nil
 	}
 	identity, err := configurationIncludeIdentity(path)
 	if err != nil {
@@ -224,16 +287,14 @@ func (capture *configurationFileCapture) captureFile(path string) (string, confi
 		if capture.work != nil {
 			capture.work.reads++
 		}
-		file, err := os.Open(path)
+		file, info, err := openConfigurationFile(path, false)
 		if os.IsNotExist(err) {
 			capture.contents[identity] = contents
 		} else if err != nil {
 			return identity, configurationFileContents{}, nil, err
 		} else {
-			contents.info, err = file.Stat()
-			if err == nil {
-				contents.data, err = readConfigurationFile(file, contents.info)
-			}
+			contents.info = info
+			contents.data, err = readConfigurationFile(file, info)
 			err = errors.Join(err, file.Close())
 			if err != nil {
 				return identity, configurationFileContents{}, nil, err
@@ -246,12 +307,15 @@ func (capture *configurationFileCapture) captureFile(path string) (string, confi
 
 func (capture *configurationFileCapture) recordWitness(w configurationFileWitness) {
 	if capture.witnessed == nil {
-		capture.witnessed = make(map[string]struct{})
+		capture.witnessed = make(map[string]int)
 	}
-	if _, ok := capture.witnessed[w.path]; ok {
+	if idx, ok := capture.witnessed[w.path]; ok {
+		if w.noFollow {
+			capture.witnessOrder[idx].noFollow = true
+		}
 		return
 	}
-	capture.witnessed[w.path] = struct{}{}
+	capture.witnessed[w.path] = len(capture.witnessOrder)
 	capture.witnessOrder = append(capture.witnessOrder, w)
 }
 
@@ -265,7 +329,7 @@ func (capture *configurationFileCapture) validateWitness(w configurationFileWitn
 		start := time.Now()
 		defer func() { work.captureTime += time.Since(start) }()
 	}
-	identity, contents, resolveErr, readErr := capture.captureFile(w.path)
+	identity, contents, resolveErr, readErr := capture.captureFile(w.path, w.noFollow)
 	if resolveErr != nil || readErr != nil || identity != w.identity {
 		return false
 	}
@@ -274,7 +338,13 @@ func (capture *configurationFileCapture) validateWitness(w configurationFileWitn
 			return false
 		}
 		capture.records[w.path] = nil
-		capture.recordWitness(configurationFileWitness{path: w.path, identity: identity})
+		if w.noFollow {
+			if capture.noFollowChecked == nil {
+				capture.noFollowChecked = make(map[string]struct{})
+			}
+			capture.noFollowChecked[w.path] = struct{}{}
+		}
+		capture.recordWitness(configurationFileWitness{path: w.path, identity: identity, noFollow: w.noFollow})
 		return true
 	}
 	if contents.info == nil {
@@ -285,6 +355,12 @@ func (capture *configurationFileCapture) validateWitness(w configurationFileWitn
 		return false
 	}
 	capture.records[w.path] = w.records
+	if w.noFollow {
+		if capture.noFollowChecked == nil {
+			capture.noFollowChecked = make(map[string]struct{})
+		}
+		capture.noFollowChecked[w.path] = struct{}{}
+	}
 	capture.recordWitness(w)
 	return true
 }
@@ -292,19 +368,34 @@ func (capture *configurationFileCapture) validateWitness(w configurationFileWitn
 // The capture and parse cache share immutable records; callers must treat
 // returned slices and value pointers as read-only.
 func (capture *configurationFileCapture) borrowRecords(path string) ([]hasconfigRecord, error) {
+	return capture.borrowRecordsWithPolicy(path, false)
+}
+
+// borrowRegularRecords enforces O_NOFOLLOW unconditionally on path (used for
+// <commondir>/config and <gitdir>/config.worktree).
+func (capture *configurationFileCapture) borrowRegularRecords(path string) ([]hasconfigRecord, error) {
+	return capture.borrowRecordsWithPolicy(path, true)
+}
+
+func (capture *configurationFileCapture) borrowRecordsWithPolicy(path string, noFollow bool) ([]hasconfigRecord, error) {
 	path, err := configurationAbsoluteIncludePath(path)
 	if err != nil {
 		return nil, err
 	}
 	if records, ok := capture.records[path]; ok {
-		return records, nil
+		if !noFollow {
+			return records, nil
+		}
+		if _, checked := capture.noFollowChecked[path]; checked {
+			return records, nil
+		}
 	}
 	if work := capture.work; work != nil {
 		work.captures++
 		start := time.Now()
 		defer func() { work.captureTime += time.Since(start) }()
 	}
-	identity, contents, resolveErr, readErr := capture.captureFile(path)
+	identity, contents, resolveErr, readErr := capture.captureFile(path, noFollow)
 	if resolveErr != nil {
 		capture.cache.forget(path)
 		return nil, errors.New("cannot resolve ordinary Git configuration")
@@ -313,10 +404,16 @@ func (capture *configurationFileCapture) borrowRecords(path string) ([]hasconfig
 		capture.cache.forget(path)
 		return nil, errors.New("cannot read ordinary Git configuration")
 	}
+	if noFollow {
+		if capture.noFollowChecked == nil {
+			capture.noFollowChecked = make(map[string]struct{})
+		}
+		capture.noFollowChecked[path] = struct{}{}
+	}
 	if contents.info == nil {
 		capture.cache.forget(path)
 		capture.records[path] = nil
-		capture.recordWitness(configurationFileWitness{path: path, identity: identity})
+		capture.recordWitness(configurationFileWitness{path: path, identity: identity, noFollow: noFollow})
 		return nil, nil
 	}
 	file, _, err := capture.cache.borrowFile(path, identity, contents)
@@ -328,6 +425,7 @@ func (capture *configurationFileCapture) borrowRecords(path string) ([]hasconfig
 		path:     path,
 		identity: identity,
 		exists:   true,
+		noFollow: noFollow,
 		info:     file.contents.info,
 		data:     file.contents.data,
 		records:  file.records,

@@ -35,10 +35,15 @@ func isNonRegularOpenError(err error) bool {
 		errors.Is(err, syscall.EISDIR)
 }
 
-// openRegularFile opens path without following symlinks or blocking on
-// FIFOs/devices and verifies via fstat that it refers to a regular file.
-func openRegularFile(path string) (*os.File, os.FileInfo, error) {
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+// openConfigurationFile opens path without blocking on FIFOs/devices and
+// verifies via fstat that it refers to a regular file. When noFollow is true,
+// O_NOFOLLOW is enforced on the final path component.
+func openConfigurationFile(path string, noFollow bool) (*os.File, os.FileInfo, error) {
+	flags := os.O_RDONLY | syscall.O_NONBLOCK
+	if noFollow {
+		flags |= syscall.O_NOFOLLOW
+	}
+	file, err := os.OpenFile(path, flags, 0)
 	if err != nil {
 		if isNonRegularOpenError(err) {
 			return nil, nil, errNotRegularFile
@@ -55,6 +60,12 @@ func openRegularFile(path string) (*os.File, os.FileInfo, error) {
 		return nil, nil, errNotRegularFile
 	}
 	return file, info, nil
+}
+
+// openRegularFile opens path without following symlinks or blocking on
+// FIFOs/devices and verifies via fstat that it refers to a regular file.
+func openRegularFile(path string) (*os.File, os.FileInfo, error) {
+	return openConfigurationFile(path, true)
 }
 
 func readRegularFile(path string) ([]byte, error) {
@@ -311,6 +322,11 @@ func validateCommonDirOwnership(configuration *environmentConfiguration, commonD
 // Inspect native config before opening the repository: the stable libgit2 ABI
 // cannot represent SHA-256 OIDs and must never attempt format conversion.
 func validateRepositoryFormat(gitdir string, configuration *environmentConfiguration) error {
+	_, err := inspectRepositoryFormat(gitdir, configuration)
+	return err
+}
+
+func inspectRepositoryFormat(gitdir string, configuration *environmentConfiguration) ([]hasconfigRecord, error) {
 	dir := filepath.Clean(gitdir)
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
@@ -322,7 +338,7 @@ func validateRepositoryFormat(gitdir string, configuration *environmentConfigura
 	if err == nil {
 		name := strings.TrimSpace(string(common))
 		if name == "" || strings.ContainsRune(name, 0) {
-			return errors.New("cannot read repository common directory")
+			return nil, errors.New("cannot read repository common directory")
 		}
 		if filepath.IsAbs(name) {
 			dir = filepath.Clean(name)
@@ -331,25 +347,25 @@ func validateRepositoryFormat(gitdir string, configuration *environmentConfigura
 		}
 		resolved, err := validateCommonDirOwnership(configuration, dir)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		dir = resolved
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return errors.New("cannot read repository common directory")
+		return nil, errors.New("cannot read repository common directory")
 	}
 	configPath := filepath.Join(dir, "config")
 	data, info, err := readBoundedRegularFile(configPath, maxRepositoryConfigBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		configuration.parsedFiles.forget(configPath)
-		return nil
+		return nil, nil
 	}
 	if err != nil {
 		configuration.parsedFiles.forget(configPath)
-		return errors.New("cannot read repository format configuration")
+		return nil, errors.New("cannot read repository format configuration")
 	}
 	parsed, _, err := configuration.parsedFiles.borrowFile(configPath, configPath, configurationFileContents{info: info, data: data})
 	if err != nil {
-		return errors.New("cannot parse repository format configuration")
+		return nil, errors.New("cannot parse repository format configuration")
 	}
 	values := make(map[string]*string, 2)
 	for _, record := range parsed.records {
@@ -366,12 +382,96 @@ func validateRepositoryFormat(gitdir string, configuration *environmentConfigura
 			continue
 		}
 		if value == nil {
-			return fmt.Errorf("unsupported repository %s (%s); tasktool requires SHA-1 with files-based refs and leaves this repository unchanged; use a compatible checkout or your normal Git workflow", setting.description, setting.key)
+			return nil, fmt.Errorf("unsupported repository %s (%s); tasktool requires SHA-1 with files-based refs and leaves this repository unchanged; use a compatible checkout or your normal Git workflow", setting.description, setting.key)
 		}
 		format := *value
 		if !strings.EqualFold(format, setting.supported) {
-			return fmt.Errorf("unsupported repository %s (%s=%q); tasktool requires SHA-1 with files-based refs and leaves this repository unchanged; use a compatible checkout or your normal Git workflow", setting.description, setting.key, format)
+			return nil, fmt.Errorf("unsupported repository %s (%s=%q); tasktool requires SHA-1 with files-based refs and leaves this repository unchanged; use a compatible checkout or your normal Git workflow", setting.description, setting.key, format)
 		}
+	}
+	return parsed.records, nil
+}
+
+// Preflight local includes referenced by <commondir>/config and
+// <gitdir>/config.worktree before calling C.git_repository_open_ext so
+// libgit2's git_config_add_file_ondisk cannot block on a FIFO or read
+// unbounded special devices during repository open.
+func validateRepositoryFormatAndConfig(gitdir string, context configurationContext, configuration *environmentConfiguration) error {
+	localRecords, err := inspectRepositoryFormat(gitdir, configuration)
+	if err != nil {
+		return err
+	}
+	preflightMatches := func(condition, origin string) (bool, error) {
+		matched, err := context.matchesOwnership(condition, origin)
+		if err != nil || matched {
+			return matched, err
+		}
+		rawGitDir := filepath.Clean(gitdir)
+		if rawGitDir != context.gitdir && (strings.HasPrefix(condition, "gitdir:") || strings.HasPrefix(condition, "gitdir/i:")) {
+			rawContext := configurationContext{gitdir: rawGitDir, branch: context.branch}
+			return rawContext.matchesOwnership(condition, origin)
+		}
+		return false, nil
+	}
+	files := newConfigurationFileCapture(&configuration.parsedFiles)
+	sources, err := configuration.sources(files)
+	if err != nil {
+		return err
+	}
+	// Drop command-scope records: libgit2 does not read them during open and
+	// extensions.worktreeConfig is determined without command-scope overrides.
+	sources = append(sources[:len(sources)-1], hasconfigSource{
+		records: localRecords,
+		load:    files.borrowRecords,
+		level:   int(C.GIT_CONFIG_LEVEL_LOCAL),
+	})
+	eval := &hasconfigEvaluation{matches: preflightMatches}
+	worktreeEnabled := false
+	nativeWorktreeEnabled := false
+	var conversionErr error
+	err = eval.evaluateEach(sources, func(record hasconfigRecord) error {
+		if record.name != "extensions.worktreeconfig" || conversionErr != nil {
+			return nil
+		}
+		parsed, err := parseConfigurationBool(record.value)
+		if err != nil {
+			conversionErr = errors.New("invalid extensions.worktreeConfig")
+			return nil
+		}
+		worktreeEnabled = parsed
+		if !eval.inHasconfig {
+			nativeWorktreeEnabled = parsed
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if conversionErr != nil {
+		return conversionErr
+	}
+	worktreePath := filepath.Join(context.gitdir, "config.worktree")
+	if worktreeEnabled || nativeWorktreeEnabled {
+		worktreeRecords, err := files.borrowRegularRecords(worktreePath)
+		if err != nil {
+			return err
+		}
+		return (&hasconfigEvaluation{matches: preflightMatches}).evaluateEach([]hasconfigSource{{
+			records: worktreeRecords,
+			load:    files.borrowRecords,
+			level:   int(C.GIT_CONFIG_LEVEL_WORKTREE),
+		}}, nil)
+	}
+	file, info, err := openConfigurationFile(worktreePath, true)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return errors.New("cannot read ordinary Git configuration")
+	}
+	oversized := info.Size() > maxRepositoryConfigBytes
+	if err := file.Close(); err != nil || oversized {
+		return errors.New("cannot read ordinary Git configuration")
 	}
 	return nil
 }

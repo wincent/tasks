@@ -1112,3 +1112,400 @@ func TestValidateRepositoryFormatUsesParseCache(t *testing.T) {
 		t.Fatalf("symlink config after cache warm was not rejected: %v", err)
 	}
 }
+
+func writeOversizedSparseFile(t *testing.T, path string, size int64) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(size); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestValidateRepositoryFormatPreflightsUnsafeIncludesAndWorktreeConfig(t *testing.T) {
+	t.Parallel()
+
+	t.Run("local-includes", func(t *testing.T) {
+		t.Parallel()
+		for _, mode := range []string{
+			"include-fifo",
+			"include-dev-zero",
+			"include-directory",
+			"include-oversized",
+			"include-symlink-to-fifo",
+			"include-symlink-to-dev-zero",
+			"include-symlink-to-oversized",
+			"includeif-gitdir-dot-slash-fifo",
+			"includeif-onbranch-fifo",
+			"nested-include-fifo",
+		} {
+			t.Run(mode, func(t *testing.T) {
+				t.Parallel()
+				repo, root := fixture(t, false)
+				paths, err := repo.Paths()
+				if err != nil {
+					t.Fatal(err)
+				}
+				repo.Close()
+
+				configPath := filepath.Join(paths.CommonDir, "config")
+				base, err := os.ReadFile(configPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				var snippet string
+				switch mode {
+				case "include-fifo":
+					fifo := filepath.Join(paths.CommonDir, "secret-trap.fifo")
+					if err := syscall.Mkfifo(fifo, 0600); err != nil {
+						t.Fatal(err)
+					}
+					snippet = "[include]\n\tpath = ./secret-trap.fifo\n"
+				case "include-dev-zero":
+					snippet = "[include]\n\tpath = /dev/zero\n"
+				case "include-directory":
+					dir := filepath.Join(paths.CommonDir, "secret-dir")
+					if err := os.Mkdir(dir, 0700); err != nil {
+						t.Fatal(err)
+					}
+					snippet = "[include]\n\tpath = ./secret-dir\n"
+				case "include-oversized":
+					oversized := filepath.Join(paths.CommonDir, "secret-oversized.cfg")
+					writeOversizedSparseFile(t, oversized, maxRepositoryConfigBytes+1)
+					snippet = "[include]\n\tpath = ./secret-oversized.cfg\n"
+				case "include-symlink-to-fifo":
+					fifo := filepath.Join(t.TempDir(), "secret-trap.fifo")
+					if err := syscall.Mkfifo(fifo, 0600); err != nil {
+						t.Fatal(err)
+					}
+					link := filepath.Join(paths.CommonDir, "secret-link")
+					if err := os.Symlink(fifo, link); err != nil {
+						t.Fatal(err)
+					}
+					snippet = "[include]\n\tpath = ./secret-link\n"
+				case "include-symlink-to-dev-zero":
+					link := filepath.Join(paths.CommonDir, "secret-link-zero")
+					if err := os.Symlink("/dev/zero", link); err != nil {
+						t.Fatal(err)
+					}
+					snippet = "[include]\n\tpath = ./secret-link-zero\n"
+				case "include-symlink-to-oversized":
+					oversized := filepath.Join(t.TempDir(), "secret-oversized.cfg")
+					writeOversizedSparseFile(t, oversized, maxRepositoryConfigBytes+1)
+					link := filepath.Join(paths.CommonDir, "secret-link-oversized")
+					if err := os.Symlink(oversized, link); err != nil {
+						t.Fatal(err)
+					}
+					snippet = "[include]\n\tpath = ./secret-link-oversized\n"
+				case "includeif-gitdir-dot-slash-fifo":
+					fifo := filepath.Join(paths.CommonDir, "secret-gitdir.fifo")
+					if err := syscall.Mkfifo(fifo, 0600); err != nil {
+						t.Fatal(err)
+					}
+					snippet = "[includeIf \"gitdir:./\"]\n\tpath = ./secret-gitdir.fifo\n"
+				case "includeif-onbranch-fifo":
+					fifo := filepath.Join(paths.CommonDir, "secret-branch.fifo")
+					if err := syscall.Mkfifo(fifo, 0600); err != nil {
+						t.Fatal(err)
+					}
+					snippet = "[includeIf \"onbranch:main\"]\n\tpath = ./secret-branch.fifo\n"
+				case "nested-include-fifo":
+					fifo := filepath.Join(paths.CommonDir, "secret-nested.fifo")
+					if err := syscall.Mkfifo(fifo, 0600); err != nil {
+						t.Fatal(err)
+					}
+					writeFile(t, filepath.Join(paths.CommonDir, "mid.cfg"), []byte("[include]\n\tpath = ./secret-nested.fifo\n"))
+					snippet = "[include]\n\tpath = ./mid.cfg\n"
+				}
+				writeFile(t, configPath, append(append([]byte{}, base...), []byte("\n"+snippet)...))
+
+				opened, err := Open(root)
+				if opened != nil {
+					opened.Close()
+				}
+				if err == nil || err.Error() != "cannot read ordinary Git configuration" || strings.Contains(err.Error(), "secret") {
+					t.Fatalf("mode %s: got %v, want redacted ordinary config read error", mode, err)
+				}
+			})
+		}
+
+		// Symlink includes pointing to valid regular files remain supported.
+		t.Run("include-symlink-to-regular-allowed", func(t *testing.T) {
+			t.Parallel()
+			repo, root := fixture(t, false)
+			paths, err := repo.Paths()
+			if err != nil {
+				t.Fatal(err)
+			}
+			repo.Close()
+
+			target := filepath.Join(t.TempDir(), "regular.cfg")
+			writeFile(t, target, []byte("[tasktool]\n\tsymlinkinclude = ok\n"))
+			link := filepath.Join(paths.CommonDir, "ok-link.cfg")
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+			configPath := filepath.Join(paths.CommonDir, "config")
+			base, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, configPath, append(append([]byte{}, base...), []byte("\n[include]\n\tpath = ./ok-link.cfg\n")...))
+
+			opened, err := Open(root)
+			if err != nil {
+				t.Fatalf("valid symlink include rejected: %v", err)
+			}
+			defer opened.Close()
+			if got, err := opened.Config("tasktool.symlinkinclude"); err != nil || got != "ok" {
+				t.Fatalf("tasktool.symlinkinclude = %q, %v; want %q", got, err, "ok")
+			}
+		})
+	})
+
+	t.Run("config-worktree", func(t *testing.T) {
+		t.Parallel()
+		for _, mode := range []string{
+			"fifo-enabled",
+			"symlink-enabled",
+			"dangling-symlink-enabled",
+			"symlink-dev-zero-enabled",
+			"directory-enabled",
+			"oversized-enabled",
+			"include-fifo-enabled",
+			"include-dev-zero-enabled",
+			"include-oversized-enabled",
+			"fifo-disabled",
+			"symlink-disabled",
+			"oversized-disabled",
+			"include-fifo-hidden-by-hasconfig",
+			"symlink-pre-included-by-local",
+		} {
+			t.Run(mode, func(t *testing.T) {
+				t.Parallel()
+				repo, root := fixture(t, false)
+				paths, err := repo.Paths()
+				if err != nil {
+					t.Fatal(err)
+				}
+				repo.Close()
+
+				configPath := filepath.Join(paths.CommonDir, "config")
+				base, err := os.ReadFile(configPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				worktreePath := filepath.Join(paths.GitDir, "config.worktree")
+
+				enableWorktree := !strings.HasSuffix(mode, "-disabled")
+				var extraConfig string
+				if enableWorktree {
+					extraConfig = "\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n"
+				} else {
+					extraConfig = "\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = false\n"
+				}
+
+				switch mode {
+				case "fifo-enabled", "fifo-disabled":
+					if err := syscall.Mkfifo(worktreePath, 0600); err != nil {
+						t.Fatal(err)
+					}
+				case "symlink-enabled", "symlink-disabled", "symlink-pre-included-by-local":
+					target := filepath.Join(t.TempDir(), "secret-worktree.cfg")
+					writeFile(t, target, []byte("[tasktool]\n\tworktree = symlinked\n"))
+					if err := os.Symlink(target, worktreePath); err != nil {
+						t.Fatal(err)
+					}
+					if mode == "symlink-pre-included-by-local" {
+						extraConfig += "[include]\n\tpath = ./config.worktree\n"
+					}
+				case "dangling-symlink-enabled":
+					if err := os.Symlink(filepath.Join(t.TempDir(), "secret-absent"), worktreePath); err != nil {
+						t.Fatal(err)
+					}
+				case "symlink-dev-zero-enabled":
+					if err := os.Symlink("/dev/zero", worktreePath); err != nil {
+						t.Fatal(err)
+					}
+				case "directory-enabled":
+					if err := os.Mkdir(worktreePath, 0700); err != nil {
+						t.Fatal(err)
+					}
+				case "oversized-enabled", "oversized-disabled":
+					writeOversizedSparseFile(t, worktreePath, maxRepositoryConfigBytes+1)
+				case "include-fifo-enabled":
+					fifo := filepath.Join(paths.GitDir, "secret-wt.fifo")
+					if err := syscall.Mkfifo(fifo, 0600); err != nil {
+						t.Fatal(err)
+					}
+					writeFile(t, worktreePath, []byte("[include]\n\tpath = ./secret-wt.fifo\n"))
+				case "include-dev-zero-enabled":
+					writeFile(t, worktreePath, []byte("[include]\n\tpath = /dev/zero\n"))
+				case "include-oversized-enabled":
+					oversized := filepath.Join(paths.GitDir, "secret-wt-oversized.cfg")
+					writeOversizedSparseFile(t, oversized, maxRepositoryConfigBytes+1)
+					writeFile(t, worktreePath, []byte("[include]\n\tpath = ./secret-wt-oversized.cfg\n"))
+				case "include-fifo-hidden-by-hasconfig":
+					// Even if a hasconfig include disables extensions.worktreeConfig,
+					// libgit2 ignores hasconfig during open and would still read
+					// config.worktree; preflight must still check it.
+					fifo := filepath.Join(paths.GitDir, "secret-wt-hidden.fifo")
+					if err := syscall.Mkfifo(fifo, 0600); err != nil {
+						t.Fatal(err)
+					}
+					writeFile(t, filepath.Join(paths.CommonDir, "disable.cfg"), []byte("[extensions]\n\tworktreeConfig = false\n"))
+					extraConfig += "[remote \"origin\"]\n\turl = https://host/repo\n[includeIf \"hasconfig:remote.*.url:https://host/**\"]\n\tpath = ./disable.cfg\n"
+					writeFile(t, worktreePath, []byte("[include]\n\tpath = ./secret-wt-hidden.fifo\n"))
+				}
+				writeFile(t, configPath, append(append([]byte{}, base...), []byte(extraConfig)...))
+
+				opened, err := Open(root)
+				if opened != nil {
+					opened.Close()
+				}
+				if err == nil || err.Error() != "cannot read ordinary Git configuration" || strings.Contains(err.Error(), "secret") {
+					t.Fatalf("mode %s: got %v, want redacted ordinary config read error", mode, err)
+				}
+			})
+		}
+
+		t.Run("linked-worktree-config-fifo", func(t *testing.T) {
+			t.Parallel()
+			repo, _ := fixture(t, false)
+			tip := commitFiles(t, repo, ID{}, map[string]string{"file.txt": "line\n"})
+			publish(t, repo, "refs/heads/wtbranch", tip, ID{})
+			wtDir := filepath.Join(t.TempDir(), "wt")
+			if err := repo.AddWorktree("wt", wtDir, "refs/heads/wtbranch"); err != nil {
+				t.Fatal(err)
+			}
+			paths, err := repo.Paths()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := repo.SetLocalConfig("core.repositoryformatversion", "1"); err != nil {
+				t.Fatal(err)
+			}
+			if err := repo.SetLocalConfig("extensions.worktreeConfig", "true"); err != nil {
+				t.Fatal(err)
+			}
+			repo.Close()
+
+			wtConfig := filepath.Join(paths.CommonDir, "worktrees", "wt", "config.worktree")
+			if err := syscall.Mkfifo(wtConfig, 0600); err != nil {
+				t.Fatal(err)
+			}
+			opened, err := Open(wtDir)
+			if opened != nil {
+				opened.Close()
+			}
+			if err == nil || err.Error() != "cannot read ordinary Git configuration" {
+				t.Fatalf("linked worktree FIFO config.worktree: got %v", err)
+			}
+		})
+	})
+
+	t.Run("post-open-apply-and-witness-invalidation", func(t *testing.T) {
+		t.Parallel()
+		for _, mode := range []string{
+			"worktree-replaced-by-same-bytes-symlink",
+			"worktree-replaced-by-fifo",
+			"worktree-replaced-by-oversized",
+			"local-config-replaced-by-same-bytes-symlink",
+			"include-replaced-by-fifo",
+			"include-replaced-by-dev-zero-symlink",
+			"include-replaced-by-oversized",
+		} {
+			t.Run(mode, func(t *testing.T) {
+				t.Parallel()
+				repo, _ := fixture(t, false)
+				paths, err := repo.Paths()
+				if err != nil {
+					t.Fatal(err)
+				}
+				incPath := filepath.Join(paths.CommonDir, "inc.cfg")
+				writeFile(t, incPath, []byte("[tasktool]\n\tinc = initial\n"))
+				worktreePath := filepath.Join(paths.GitDir, "config.worktree")
+				worktreeData := []byte("[tasktool]\n\twt = initial\n")
+				writeFile(t, worktreePath, worktreeData)
+				if err := repo.SetLocalConfig("include.path", incPath); err != nil {
+					t.Fatal(err)
+				}
+				if err := repo.SetLocalConfig("core.repositoryformatversion", "1"); err != nil {
+					t.Fatal(err)
+				}
+				if err := repo.SetLocalConfig("extensions.worktreeConfig", "true"); err != nil {
+					t.Fatal(err)
+				}
+				// Warm witness cache on the live handle.
+				if got, err := repo.Config("tasktool.wt"); err != nil || got != "initial" {
+					t.Fatalf("warm worktree config: %q %v", got, err)
+				}
+				if got, err := repo.Config("tasktool.inc"); err != nil || got != "initial" {
+					t.Fatalf("warm include config: %q %v", got, err)
+				}
+
+				switch mode {
+				case "worktree-replaced-by-same-bytes-symlink":
+					target := filepath.Join(t.TempDir(), "wt-target")
+					writeFile(t, target, worktreeData)
+					if err := os.Remove(worktreePath); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(target, worktreePath); err != nil {
+						t.Fatal(err)
+					}
+				case "worktree-replaced-by-fifo":
+					if err := os.Remove(worktreePath); err != nil {
+						t.Fatal(err)
+					}
+					if err := syscall.Mkfifo(worktreePath, 0600); err != nil {
+						t.Fatal(err)
+					}
+				case "worktree-replaced-by-oversized":
+					writeOversizedSparseFile(t, worktreePath, maxRepositoryConfigBytes+1)
+				case "local-config-replaced-by-same-bytes-symlink":
+					configPath := filepath.Join(paths.CommonDir, "config")
+					raw, err := os.ReadFile(configPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					target := filepath.Join(t.TempDir(), "config-target")
+					writeFile(t, target, raw)
+					if err := os.Remove(configPath); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(target, configPath); err != nil {
+						t.Fatal(err)
+					}
+				case "include-replaced-by-fifo":
+					if err := os.Remove(incPath); err != nil {
+						t.Fatal(err)
+					}
+					if err := syscall.Mkfifo(incPath, 0600); err != nil {
+						t.Fatal(err)
+					}
+				case "include-replaced-by-dev-zero-symlink":
+					if err := os.Remove(incPath); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink("/dev/zero", incPath); err != nil {
+						t.Fatal(err)
+					}
+				case "include-replaced-by-oversized":
+					writeOversizedSparseFile(t, incPath, maxRepositoryConfigBytes+1)
+				}
+
+				if _, err := repo.Config("tasktool.wt"); err == nil || err.Error() != "cannot read ordinary Git configuration" {
+					t.Fatalf("mode %s: got %v, want redacted ordinary config read error", mode, err)
+				}
+			})
+		}
+	})
+}
