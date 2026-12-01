@@ -2209,11 +2209,11 @@ func TestReadableDirectoriesTrackedSlabGrowthAndUnreadableNested(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Build a tree with > 100 unique tracked directories (exercising C hash table
-	// growth past initial cap 64 and packed slab realloc past 1024 bytes),
-	// multiple sibling files per directory (exercising the last_dir fast path),
-	// shared ancestor chains, and root-level files.
-	const groups = 40
+	// Build a tree with 42 unique tracked directories (exercising C hash table
+	// growth past the 32-entry threshold for initial cap 64 and packed slab
+	// realloc past 1024 bytes), multiple sibling files per directory (exercising
+	// the last_dir fast path), shared ancestor chains, and root-level files.
+	const groups = 14
 	var rootEntries []TreeEntry
 	rootEntries = append(rootEntries, TreeEntry{Name: "root-a.txt", ID: blob, Mode: 0100644})
 	rootEntries = append(rootEntries, TreeEntry{Name: "root-b.txt", ID: blob, Mode: 0100644})
@@ -2226,14 +2226,14 @@ func TestReadableDirectoriesTrackedSlabGrowthAndUnreadableNested(t *testing.T) {
 			t.Fatal(err)
 		}
 		mid, err := r.WriteTree([]TreeEntry{
-			{Name: fmt.Sprintf("sub-a-%02d", g), ID: leaf, Mode: 0040000},
-			{Name: fmt.Sprintf("sub-b-%02d", g), ID: leaf, Mode: 0040000},
+			{Name: fmt.Sprintf("subdir-a-%02d", g), ID: leaf, Mode: 0040000},
+			{Name: fmt.Sprintf("subdir-b-%02d", g), ID: leaf, Mode: 0040000},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		rootEntries = append(rootEntries, TreeEntry{
-			Name: fmt.Sprintf("dir-long-prefix-%02d", g),
+			Name: fmt.Sprintf("tracked-directory-prefix-%02d", g),
 			ID:   mid,
 			Mode: 0040000,
 		})
@@ -2257,7 +2257,7 @@ func TestReadableDirectoriesTrackedSlabGrowthAndUnreadableNested(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Ignore all tracked subtrees and an untracked hidden directory.
-	writeFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("dir-long-prefix-*/\nuntracked-hidden/\n"))
+	writeFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("tracked-directory-prefix-*/\nuntracked-hidden/\n"))
 
 	// Unreadable untracked ignored directory is skipped when includeIgnored=false,
 	// but caught when includeIgnored=true.
@@ -2282,7 +2282,7 @@ func TestReadableDirectoriesTrackedSlabGrowthAndUnreadableNested(t *testing.T) {
 
 	// Unreadable tracked directory near the end of the grown hash table/slab
 	// must still be inspected even though its ancestor matches an ignore rule.
-	trackedLeaf := filepath.Join(root, fmt.Sprintf("dir-long-prefix-%02d", groups-1), fmt.Sprintf("sub-b-%02d", groups-1))
+	trackedLeaf := filepath.Join(root, fmt.Sprintf("tracked-directory-prefix-%02d", groups-1), fmt.Sprintf("subdir-b-%02d", groups-1))
 	if err := os.Chmod(trackedLeaf, 0); err != nil {
 		t.Fatal(err)
 	}
