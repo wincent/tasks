@@ -1,6 +1,6 @@
 # TASKS-168: Codebase audit (round 2): security concerns
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -47,3 +47,13 @@ No High-severity findings were identified.
 - Locations: `.github/workflows/release.yml:27` (`actions/checkout@v7.0.1`), `.github/workflows/release.yml:52-55, 84, 89` (`build` job with `id-token: write` and `attestations: write`), `.github/workflows/release.yml:105, 115` (`publish` job with `contents: write`), `.github/workflows/ci.yml:17-22` (`actions/checkout@v7.0.1` executes before `gh actions-lock --verify`)
 - Rationale: `.github/workflows/actions.lock` records pinned commit SHAs for all five actions used in `.github/workflows/release.yml`, and ADR-0002 states that release workflow actions are covered by lockfile verification. However, `gh actions-lock --verify` is only executed in `.github/workflows/ci.yml:22` (at the time `main` CI runs, and only after `actions/checkout@v7.0.1` has already run) and is never run in `.github/workflows/release.yml`. Because release tags can be pushed long after the `main` CI run completed, any upstream retargeting of those mutable tags between CI and release time would execute unverified action code inside jobs holding `id-token: write`, `attestations: write`, and `contents: write`.
 - Recommended fix: Pin all `uses:` action references in `.github/workflows/release.yml` (and `.github/workflows/ci.yml`) directly to the full 40-character commit SHAs recorded in `.github/workflows/actions.lock` (keeping the version tag as an inline comment, e.g. `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1`), and also run `gh actions-lock --verify` in `release.yml`'s `verify-tag` job to enforce lockfile parity at release time.
+
+## Closed (2026-12-01T15:16:34Z)
+
+Split all approved findings from this audit into focused tasks:
+
+- TASKS-171: Open worktree, store, and state directories with O_NOFOLLOW, O_DIRECTORY, and O_NONBLOCK (Finding 1)
+- TASKS-172: Reject C0 and C1 control characters in topics, .tasks.yml escapes, and user config YAML escapes (Findings 2 and 3)
+- TASKS-173: Verify actions.lock in the release workflow and pin action refs where compatible (Finding 4)
+
+Deferred or rejected findings: none.
