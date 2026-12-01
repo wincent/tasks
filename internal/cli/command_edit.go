@@ -107,6 +107,9 @@ func editTaskNonInteractive(ctx context.Context, cwd string, repo *git.Repositor
 
 	commitEdit := func(session *store.Session, tasks *store.Store, head git.ID, task store.Task, title, content string, renaming bool) error {
 		if !renaming && content == task.Content {
+			if err := tasks.RequireClean(filepath.Base(task.Path)); err != nil {
+				return err
+			}
 			return taskResult(streams, "Unchanged", task.ID(), task.Title, filepath.Clean(task.Path))
 		}
 		if !renaming {
@@ -145,13 +148,11 @@ func editTaskNonInteractive(ctx context.Context, cwd string, repo *git.Repositor
 		session.Close()
 		return err
 	}
-	if err := tasks.RequireClean(filepath.Base(task.Path)); err != nil {
-		tasks.Close()
-		session.Close()
-		return err
-	}
 	title, content, renaming, err := applyEdits(task)
 	if err != nil {
+		if cleanErr := tasks.RequireClean(filepath.Base(task.Path)); cleanErr != nil {
+			err = cleanErr
+		}
 		tasks.Close()
 		session.Close()
 		return err
@@ -160,6 +161,11 @@ func editTaskNonInteractive(ctx context.Context, cwd string, repo *git.Repositor
 		defer session.Close()
 		defer tasks.Close()
 		return commitEdit(session, tasks, head.ID, task, title, content, false)
+	}
+	if err := tasks.RequireClean(filepath.Base(task.Path)); err != nil {
+		tasks.Close()
+		session.Close()
+		return err
 	}
 
 	// Renaming changes the task file path; acquire the task-lifetime lock
@@ -192,11 +198,11 @@ func editTaskNonInteractive(ctx context.Context, cwd string, repo *git.Repositor
 	if err != nil {
 		return err
 	}
-	if err := tasks.RequireClean(filepath.Base(task.Path)); err != nil {
-		return err
-	}
 	title, content, renaming, err = applyEdits(task)
 	if err != nil {
+		if cleanErr := tasks.RequireClean(filepath.Base(task.Path)); cleanErr != nil {
+			err = cleanErr
+		}
 		return err
 	}
 	return commitEdit(session, tasks, head.ID, task, title, content, renaming)

@@ -235,17 +235,19 @@ func editTask(ctx context.Context, cwd string, repo *git.Repository, prefix stor
 		return errors.New("task changed while the editor was open; reconcile the draft and retry")
 	}
 	changes := map[string][]byte{filepath.Base(task.Path): data}
-	if err := tasks.RequireClean(filepath.Base(task.Path)); err != nil {
-		return err
+	if tasks.Prospective() {
+		if err := tasks.RequireClean(filepath.Base(task.Path)); err != nil {
+			return err
+		}
+		if err := tasks.ValidateContents(changes); err != nil {
+			return err
+		}
+		opened, err := session.Ensure()
+		if err != nil {
+			return err
+		}
+		opened.Close()
 	}
-	if err := tasks.ValidateContents(changes); err != nil {
-		return err
-	}
-	opened, err := session.Ensure()
-	if err != nil {
-		return err
-	}
-	opened.Close()
 	if _, err := session.CommitFiles(changes, store.CommitOptions{FromEnvironment: true, Message: "chore: edit " + task.ID(), ExpectedRefs: map[string]git.ID{store.Branch: head.ID}}); err != nil {
 		return err
 	}

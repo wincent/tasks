@@ -309,7 +309,9 @@ func TestEditNonInteractiveDirtyWorktreeAndCollisions(t *testing.T) {
 	first := strings.TrimSpace(run(t, root, "create", "First task", "--body", "First body."))
 	second := strings.TrimSpace(run(t, root, "create", "Second task", "--body", "Second body."))
 
-	// Dirty changes on EXAMPLE-1 block both --body and --title edits.
+	// Dirty changes on EXAMPLE-1 block both --body and --title edits,
+	// including unchanged no-ops, edits when manual changes broke Status,
+	// and renames even while a task lock is held.
 	originalFirst := string(uiBytes(t, first))
 	dirtyFirst := originalFirst + "\nUncommitted manual edit.\n"
 	writeSafetyFile(t, first, dirtyFirst)
@@ -317,6 +319,31 @@ func TestEditNonInteractiveDirtyWorktreeAndCollisions(t *testing.T) {
 
 	fails(t, root, "manual changes to", "edit", "1", "--body", "Attempt overwrite")
 	fails(t, root, "manual changes to", "edit", "1", "--title", "Attempt rename")
+	fails(t, root, "manual changes to", "edit", "1", "--title", "First task")
+	fails(t, root, "manual changes to", "edit", "1", "--body", "First body.\n\nUncommitted manual edit.")
+	fails(t, root, "manual changes to", "comment", "1", "--body", "Blocked comment")
+	fails(t, root, "manual changes to", "close", "1", "--body", "Blocked close")
+
+	// A dirty edit that breaks Status should still report manual changes before
+	// reporting a status parse error.
+	brokenStatus := strings.Replace(originalFirst, "Status: open", "Status: bogus", 1)
+	writeSafetyFile(t, first, brokenStatus)
+	fails(t, root, "manual changes to", "edit", "1", "--body", "Attempt overwrite")
+	fails(t, root, "manual changes to", "edit", "1", "--title", "Attempt rename")
+
+	// A dirty rename fails before contending on the running-agent task lock.
+	writeSafetyFile(t, first, dirtyFirst)
+	stateDir, err := operationState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := taskLock(stateDir, "EXAMPLE", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fails(t, root, "manual changes to", "edit", "1", "--title", "Attempt locked rename")
+	lock.Close()
+
 	if got := string(uiBytes(t, first)); got != dirtyFirst {
 		t.Fatalf("dirty file was overwritten: %q", got)
 	}
@@ -464,5 +491,92 @@ func TestEditNonInteractiveProspectiveStore(t *testing.T) {
 	shown := run(t, root, "show", "1", "--raw")
 	if !strings.HasPrefix(shown, "# EXAMPLE-1: After prospective\n") || !strings.Contains(shown, "Updated body.") {
 		t.Fatalf("unexpected prospective edit content:\n%s", shown)
+	}
+}
+
+func TestEditAndWriteFilterAndContentRejection(t *testing.T) {
+	t.Parallel()
+	for _, prospective := range []bool{false, true} {
+		mode := "materialized"
+		if prospective {
+			mode = "prospective"
+		}
+		t.Run(mode+"/external-filter", func(t *testing.T) {
+			t.Parallel()
+			repo, root := fixture(t)
+			metadata := filepath.Join(root, "tasks")
+			first := strings.TrimSpace(run(t, root, "create", "Filtered task", "--body", "Initial body."))
+			original := string(uiBytes(t, first))
+
+			// Commit .gitattributes enabling an external filter for task files.
+			writeSafetyFile(t, filepath.Join(metadata, ".gitattributes"), "*.md filter=custom\n")
+			commitFixtureFiles(t, metadata, "add filter attributes", ".gitattributes")
+			if err := repo.SetLocalConfig("filter.custom.clean", "must-not-run"); err != nil {
+				t.Fatal(err)
+			}
+			if prospective {
+				fixtureRemoveWorktree(t, repo, metadata)
+			}
+			before := fixtureRevision(t, repo, store.Branch)
+
+			for _, args := range [][]string{
+				{"create", "New filtered", "--body", "Body."},
+				{"comment", "1", "--body", "Comment."},
+				{"close", "1", "--body", "Close."},
+				{"edit", "1", "--body", "Updated body."},
+				{"edit", "1", "--title", "Renamed filtered"},
+			} {
+				fails(t, root, "external filter", args...)
+			}
+			if got := fixtureRevision(t, repo, store.Branch); got != before {
+				t.Fatalf("external filter rejection moved tasks ref from %s to %s", before, got)
+			}
+			if prospective {
+				if _, err := os.Lstat(metadata); !os.IsNotExist(err) {
+					t.Fatalf("rejected prospective write materialized tasks/: %v", err)
+				}
+			} else if got := string(uiBytes(t, first)); got != original {
+				t.Fatalf("rejected materialized write modified task file: %q", got)
+			}
+		})
+
+		t.Run(mode+"/safecrlf-content", func(t *testing.T) {
+			t.Parallel()
+			repo, root := fixture(t)
+			metadata := filepath.Join(root, "tasks")
+			first := strings.TrimSpace(run(t, root, "create", "Line endings", "--body", "Initial body."))
+			original := string(uiBytes(t, first))
+
+			writeSafetyFile(t, filepath.Join(metadata, ".gitattributes"), "*.md text eol=lf\n")
+			commitFixtureFiles(t, metadata, "enforce lf line endings", ".gitattributes")
+			for key, value := range map[string]string{"core.autocrlf": "false", "core.safecrlf": "true"} {
+				if err := repo.SetLocalConfig(key, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if prospective {
+				fixtureRemoveWorktree(t, repo, metadata)
+			}
+			before := fixtureRevision(t, repo, store.Branch)
+
+			for _, args := range [][]string{
+				{"create", "CRLF task", "--body", "first\r\nsecond"},
+				{"comment", "1", "--body", "first\r\nsecond"},
+				{"edit", "1", "--body", "first\r\nsecond"},
+				{"edit", "1", "--title", "CRLF renamed", "--body", "first\r\nsecond"},
+			} {
+				fails(t, root, "LF", args...)
+			}
+			if got := fixtureRevision(t, repo, store.Branch); got != before {
+				t.Fatalf("safecrlf rejection moved tasks ref from %s to %s", before, got)
+			}
+			if prospective {
+				if _, err := os.Lstat(metadata); !os.IsNotExist(err) {
+					t.Fatalf("rejected prospective write materialized tasks/: %v", err)
+				}
+			} else if got := string(uiBytes(t, first)); got != original {
+				t.Fatalf("rejected materialized write modified task file: %q", got)
+			}
+		})
 	}
 }

@@ -68,18 +68,20 @@ func updateTask(session *store.Session, prefix store.Prefix, defaultTarget desti
 }
 
 func writeTask(session *store.Session, tasks *store.Store, expected git.ID, name, content, message string) (string, error) {
-	if err := tasks.RequireClean(name); err != nil {
-		return "", err
-	}
 	changes := map[string][]byte{name: []byte(content)}
-	if err := tasks.ValidateContents(changes); err != nil {
-		return "", err
+	if tasks.Prospective() {
+		if err := tasks.RequireClean(name); err != nil {
+			return "", err
+		}
+		if err := tasks.ValidateContents(changes); err != nil {
+			return "", err
+		}
+		opened, err := session.Ensure()
+		if err != nil {
+			return "", err
+		}
+		opened.Close()
 	}
-	opened, err := session.Ensure()
-	if err != nil {
-		return "", err
-	}
-	opened.Close()
 	if _, err := session.CommitFiles(changes, store.CommitOptions{
 		FromEnvironment: true, Message: "chore: " + message, ExpectedRefs: map[string]git.ID{store.Branch: expected},
 	}); err != nil {

@@ -44,6 +44,39 @@ func runEditorHelper() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(6)
 		}
+	case "stage":
+		cwd, _ := os.Getwd()
+		repo, err := git.Open(cwd)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(9)
+		}
+		defer repo.Close()
+		tasks, err := store.Open(repo)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(10)
+		}
+		defer tasks.Close()
+		head, err := tasks.Repository.Head()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(11)
+		}
+		blob, err := tasks.Repository.WriteBlob(append(append([]byte{}, original...), []byte("\nStaged while editor open.\n")...))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(12)
+		}
+		temp := filepath.Join(tasks.Paths.GitDir, "editor-stage-index")
+		if err := tasks.Repository.EditIndexFile(temp, head.ID, []git.TreeEdit{{Path: filepath.Base(draft), ID: blob, Mode: 0100644}}); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(13)
+		}
+		if err := os.Rename(temp, filepath.Join(tasks.Paths.GitDir, "index")); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(14)
+		}
 	}
 	if err := os.WriteFile(draft, []byte(os.Getenv("TASK_TEST_CONTENT")), 0600); err != nil {
 		os.Exit(8)
@@ -427,4 +460,79 @@ func TestEditorOracleActualFallbacks(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestEditPTYCleanAndContentValidationRejection(t *testing.T) {
+	t.Parallel()
+	for _, prospective := range []bool{false, true} {
+		mode := "materialized"
+		if prospective {
+			mode = "prospective"
+		}
+		t.Run(mode+"/safecrlf-content", func(t *testing.T) {
+			t.Parallel()
+			ef := editorFixture(t)
+			metadata := filepath.Join(ef.root, "tasks")
+			path := strings.TrimSpace(run(t, ef.root, "create", "Interactive LF", "--body", "Original body."))
+			initial := string(uiBytes(t, path))
+
+			writeSafetyFile(t, filepath.Join(metadata, ".gitattributes"), "*.md text eol=lf\n")
+			commitFixtureFiles(t, metadata, "enforce lf line endings", ".gitattributes")
+			for key, value := range map[string]string{"core.autocrlf": "false", "core.safecrlf": "true"} {
+				if err := ef.repo.SetLocalConfig(key, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if prospective {
+				fixtureRemoveWorktree(t, ef.repo, metadata)
+			}
+			before := fixtureRevision(t, ef.repo, store.Branch)
+
+			updated := strings.Replace(initial, "Original body.", "first\r\nsecond", 1)
+			ef.setEnv("TASK_TEST_CONTENT=" + updated)
+			out, err := ef.runTerminal(t, ef.root, "edit", "1")
+			if out != "" || err == nil || !strings.Contains(err.Error(), "LF") {
+				t.Fatalf("out=%q err=%v; want safecrlf LF rejection", out, err)
+			}
+			draft := captured(t, ef.capture)["draft"].(string)
+			t.Cleanup(func() { os.RemoveAll(filepath.Dir(draft)) })
+			if got := string(uiBytes(t, draft)); got != updated {
+				t.Fatalf("draft not preserved: %q", got)
+			}
+			if got := fixtureRevision(t, ef.repo, store.Branch); got != before {
+				t.Fatalf("rejected edit committed %s (was %s)", got, before)
+			}
+			if prospective {
+				uiAbsent(t, metadata)
+			} else if got := string(uiBytes(t, path)); got != initial {
+				t.Fatalf("rejected edit modified task file: %q", got)
+			}
+		})
+	}
+
+	t.Run("materialized/staged-index-while-editor-open", func(t *testing.T) {
+		t.Parallel()
+		ef := editorFixture(t)
+		path := strings.TrimSpace(run(t, ef.root, "create", "Staged mid-edit", "--body", "Original body."))
+		initial := string(uiBytes(t, path))
+		before := fixtureRevision(t, ef.repo, store.Branch)
+
+		updated := strings.Replace(initial, "Original body.", "Edited body.", 1)
+		ef.setEnv("TASK_TEST_EDITOR_MODE=stage", "TASK_TEST_CONTENT="+updated)
+		out, err := ef.runTerminal(t, ef.root, "edit", "1")
+		if out != "" || err == nil || !strings.Contains(err.Error(), "manual changes to") {
+			t.Fatalf("out=%q err=%v; want manual changes rejection", out, err)
+		}
+		draft := captured(t, ef.capture)["draft"].(string)
+		t.Cleanup(func() { os.RemoveAll(filepath.Dir(draft)) })
+		if got := string(uiBytes(t, draft)); got != updated {
+			t.Fatalf("draft not preserved: %q", got)
+		}
+		if got := fixtureRevision(t, ef.repo, store.Branch); got != before {
+			t.Fatalf("dirty index edit committed %s (was %s)", got, before)
+		}
+		if got := string(uiBytes(t, path)); got != initial {
+			t.Fatalf("dirty index edit modified worktree file: %q", got)
+		}
+	})
 }
