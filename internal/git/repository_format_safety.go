@@ -199,32 +199,82 @@ func safeDirectoryAllows(values []*string, candidates ...string) bool {
 	return allowed
 }
 
-func validateRepositoryOwnership(configuration *environmentConfiguration, gitdir, workdir string) error {
-	checkPaths := []string{gitdir}
-	allowCandidates := []string{gitdir}
-	if workdir != "" {
-		checkPaths = append(checkPaths, workdir, filepath.Join(workdir, ".git"))
-		allowCandidates = append(allowCandidates, workdir)
+func gitDirectorySafeCandidates(resolved string) []string {
+	candidates := []string{resolved}
+	if filepath.Base(resolved) == ".git" {
+		if parent := filepath.Dir(resolved); parent != resolved {
+			candidates = append(candidates, parent)
+		}
 	}
-	unowned := false
-	for _, p := range checkPaths {
-		owned, err := repositoryPathOwnedByCurrentUser(p)
+	return candidates
+}
+
+func validateRepositoryOwnership(configuration *environmentConfiguration, gitdir, workdir string) error {
+	resolvedGitDir, err := filepath.EvalSymlinks(gitdir)
+	if err != nil {
+		return errors.New("cannot validate repository ownership")
+	}
+	resolvedGitDir = filepath.Clean(resolvedGitDir)
+
+	gitDirOwned, err := repositoryPathOwnedByCurrentUser(resolvedGitDir)
+	if err != nil {
+		return errors.New("cannot validate repository ownership")
+	}
+
+	var (
+		values       []*string
+		loadedValues bool
+	)
+	loadSafeDirectory := func() ([]*string, error) {
+		if !loadedValues {
+			var err error
+			values, err = configuration.protectedValues("safe.directory")
+			if err != nil {
+				return nil, err
+			}
+			loadedValues = true
+		}
+		return values, nil
+	}
+
+	if workdir != "" {
+		resolvedWorkDir, err := filepath.EvalSymlinks(workdir)
 		if err != nil {
 			return errors.New("cannot validate repository ownership")
 		}
-		if !owned {
-			unowned = true
-			break
+		resolvedWorkDir = filepath.Clean(resolvedWorkDir)
+		dotGit := filepath.Join(resolvedWorkDir, ".git")
+
+		workdirOwned, err := repositoryPathOwnedByCurrentUser(resolvedWorkDir)
+		if err != nil {
+			return errors.New("cannot validate repository ownership")
+		}
+		dotGitOwned := gitDirOwned
+		if resolvedGitDir != dotGit {
+			dotGitOwned, err = repositoryPathOwnedByCurrentUser(dotGit)
+			if err != nil {
+				return errors.New("cannot validate repository ownership")
+			}
+		}
+		if !workdirOwned || !dotGitOwned {
+			safeValues, err := loadSafeDirectory()
+			if err != nil {
+				return err
+			}
+			if !safeDirectoryAllows(safeValues, resolvedWorkDir) {
+				return ownershipRejectedError()
+			}
 		}
 	}
-	if !unowned {
+
+	if gitDirOwned {
 		return nil
 	}
-	values, err := configuration.protectedValues("safe.directory")
+	safeValues, err := loadSafeDirectory()
 	if err != nil {
 		return err
 	}
-	if safeDirectoryAllows(values, allowCandidates...) {
+	if safeDirectoryAllows(safeValues, gitDirectorySafeCandidates(resolvedGitDir)...) {
 		return nil
 	}
 	return ownershipRejectedError()
@@ -247,12 +297,7 @@ func validateCommonDirOwnership(configuration *environmentConfiguration, commonD
 	if owned {
 		return resolved, nil
 	}
-	candidates := []string{resolved}
-	if filepath.Base(resolved) == ".git" {
-		if parent := filepath.Dir(resolved); parent != resolved {
-			candidates = append(candidates, parent)
-		}
-	}
+	candidates := gitDirectorySafeCandidates(resolved)
 	values, err := configuration.protectedValues("safe.directory")
 	if err != nil {
 		return "", err

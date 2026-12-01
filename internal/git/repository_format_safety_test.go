@@ -400,6 +400,290 @@ func TestCommondirEscapeToForeignOwnedDirectoryRejected(t *testing.T) {
 	}
 }
 
+func TestGitfileOwnershipValidatedIndependently(t *testing.T) {
+	if testutil.RunWithGlobalGitConfig(t, map[string]string{
+		"xdg/git/config": "[safe]\n\tdirectory = *\n",
+		".gitconfig":     "[safe]\n\tdirectory =\n[tasktool]\nfixture = true\n",
+	}) {
+		return
+	}
+
+	globalConfig := filepath.Join(os.Getenv("HOME"), ".gitconfig")
+
+	withUnowned := func(t *testing.T, roots ...string) {
+		t.Helper()
+		resolvedRoots := make([]string, len(roots))
+		for i, root := range roots {
+			resolved, err := filepath.EvalSymlinks(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resolvedRoots[i] = filepath.Clean(resolved)
+		}
+		original := repositoryPathOwnedByCurrentUser
+		repositoryPathOwnedByCurrentUser = func(path string) (bool, error) {
+			resolved, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				return false, err
+			}
+			resolved = filepath.Clean(resolved)
+			for _, unowned := range resolvedRoots {
+				if resolved == unowned || strings.HasPrefix(resolved, unowned+string(filepath.Separator)) {
+					return false, nil
+				}
+			}
+			return original(path)
+		}
+		t.Cleanup(func() { repositoryPathOwnedByCurrentUser = original })
+	}
+
+	hasSharedParse := func(path string) bool {
+		cleaned := filepath.Clean(path)
+		resolved := cleaned
+		if target, err := filepath.EvalSymlinks(path); err == nil {
+			resolved = filepath.Clean(target)
+		}
+		sharedConfigurationParses.mu.Lock()
+		defer sharedConfigurationParses.mu.Unlock()
+		_, rawHit := sharedConfigurationParses.entries[cleaned]
+		_, resolvedHit := sharedConfigurationParses.entries[resolved]
+		return rawHit || resolvedHit
+	}
+
+	t.Run("allowed-workdir-cannot-authorize-foreign-gitdir", func(t *testing.T) {
+		for _, mode := range []string{"separate-gitdir", "dotgit-gitdir", "gitfile-via-symlink", "dotgit-symlink"} {
+			t.Run(mode, func(t *testing.T) {
+				for _, workdirUnowned := range []bool{false, true} {
+					sharedBase := t.TempDir()
+					workdir := filepath.Join(sharedBase, "repo")
+					if err := os.MkdirAll(workdir, 0700); err != nil {
+						t.Fatal(err)
+					}
+
+					var foreignUnownedRoot, foreignGitDir, explicitGitDirSafeEntry string
+					switch mode {
+					case "dotgit-gitdir":
+						foreignRepo, foreignRoot := fixture(t, false)
+						foreignPaths, err := foreignRepo.Paths()
+						if err != nil {
+							t.Fatal(err)
+						}
+						foreignRepo.Close()
+						foreignUnownedRoot = foreignRoot
+						foreignGitDir = foreignPaths.GitDir
+						explicitGitDirSafeEntry = foreignRoot
+						writeFile(t, filepath.Join(workdir, ".git"), []byte("gitdir: "+foreignGitDir+"\n"))
+					case "separate-gitdir", "gitfile-via-symlink", "dotgit-symlink":
+						foreignBase := t.TempDir()
+						foreignGitDir = filepath.Join(foreignBase, "evil-gitdir")
+						foreignRepo, err := Init(foreignGitDir, "", true)
+						if err != nil {
+							t.Fatal(err)
+						}
+						foreignRepo.Close()
+						foreignUnownedRoot = foreignBase
+						explicitGitDirSafeEntry = foreignGitDir
+						switch mode {
+						case "separate-gitdir":
+							writeFile(t, filepath.Join(workdir, ".git"), []byte("gitdir: "+foreignGitDir+"\n"))
+						case "gitfile-via-symlink":
+							link := filepath.Join(workdir, "escape-link")
+							if err := os.Symlink(foreignGitDir, link); err != nil {
+								t.Fatal(err)
+							}
+							writeFile(t, filepath.Join(workdir, ".git"), []byte("gitdir: escape-link\n"))
+						case "dotgit-symlink":
+							if err := os.Symlink(foreignGitDir, filepath.Join(workdir, ".git")); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+
+					configPath := filepath.Join(foreignGitDir, "config")
+					originalConfig, err := os.ReadFile(configPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					// Use an unseen unsupported-format config so any premature read
+					// either changes the error away from GIT_EOWNER or warms the shared cache.
+					writeFile(t, configPath, []byte("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n"))
+
+					unownedRoots := []string{foreignUnownedRoot}
+					if workdirUnowned {
+						unownedRoots = append(unownedRoots, workdir)
+					}
+					withUnowned(t, unownedRoots...)
+
+					for _, safeEntry := range []string{workdir, sharedBase + "/*"} {
+						writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+safeEntry+"\n")
+						sharedConfigurationParses.clear()
+						opened, err := Open(workdir)
+						if opened != nil {
+							opened.Close()
+						}
+						if !HasCode(err, errOwnerCode) || strings.Contains(err.Error(), "SHA-256") {
+							t.Fatalf("mode=%s workdirUnowned=%v safe=%q: expected GIT_EOWNER before foreign reads, got %v", mode, workdirUnowned, safeEntry, err)
+						}
+						if hasSharedParse(configPath) {
+							t.Fatalf("mode=%s workdirUnowned=%v safe=%q: rejected foreign gitdir config entered shared parse cache", mode, workdirUnowned, safeEntry)
+						}
+					}
+
+					// Explicitly permitting the foreign gitdir (or its parent when named .git) allows Open.
+					writeFile(t, configPath, originalConfig)
+					writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+workdir+"\n\tdirectory = "+explicitGitDirSafeEntry+"\n")
+					sharedConfigurationParses.clear()
+					opened, err := Open(workdir)
+					if err != nil {
+						t.Fatalf("mode=%s workdirUnowned=%v: explicit gitdir safe.directory rejected: %v", mode, workdirUnowned, err)
+					}
+					opened.Close()
+					if !hasSharedParse(configPath) {
+						t.Fatalf("mode=%s workdirUnowned=%v: expected admitted gitdir config to populate shared parse cache", mode, workdirUnowned)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("allowed-gitdir-cannot-authorize-unowned-workdir", func(t *testing.T) {
+		for _, mode := range []string{"owned-gitdir", "safe-separate-gitdir", "safe-dotgit-gitdir"} {
+			t.Run(mode, func(t *testing.T) {
+				foreignBase := t.TempDir()
+				foreignWorkdir := filepath.Join(foreignBase, "workdir")
+				if err := os.MkdirAll(foreignWorkdir, 0700); err != nil {
+					t.Fatal(err)
+				}
+
+				var gitDir, safeGitDirEntry, safeGitDirWildcard string
+				unownedRoots := []string{foreignBase}
+				switch mode {
+				case "owned-gitdir":
+					ownedBase := t.TempDir()
+					gitDir = filepath.Join(ownedBase, "gitdir")
+					repo, err := Init(gitDir, foreignWorkdir, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					repo.Close()
+					safeGitDirEntry = gitDir
+					safeGitDirWildcard = ownedBase + "/*"
+				case "safe-separate-gitdir":
+					gitDirBase := t.TempDir()
+					gitDir = filepath.Join(gitDirBase, "gitdir")
+					repo, err := Init(gitDir, foreignWorkdir, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					repo.Close()
+					unownedRoots = append(unownedRoots, gitDirBase)
+					safeGitDirEntry = gitDir
+					safeGitDirWildcard = gitDirBase + "/*"
+				case "safe-dotgit-gitdir":
+					repo, repoRoot := fixture(t, false)
+					paths, err := repo.Paths()
+					if err != nil {
+						t.Fatal(err)
+					}
+					repo.Close()
+					gitDir = paths.GitDir
+					writeFile(t, filepath.Join(foreignWorkdir, ".git"), []byte("gitdir: "+gitDir+"\n"))
+					unownedRoots = append(unownedRoots, repoRoot)
+					safeGitDirEntry = repoRoot
+					safeGitDirWildcard = filepath.Dir(repoRoot) + "/*"
+				}
+
+				configPath := filepath.Join(gitDir, "config")
+				originalConfig, err := os.ReadFile(configPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, configPath, append(append([]byte{}, originalConfig...), []byte("\n[tasktool]\n\tprobe = untouched\n")...))
+
+				withUnowned(t, unownedRoots...)
+
+				for _, safeEntry := range []string{safeGitDirEntry, safeGitDirWildcard} {
+					writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+safeEntry+"\n")
+					sharedConfigurationParses.clear()
+					opened, err := Open(foreignWorkdir)
+					if opened != nil {
+						opened.Close()
+					}
+					if !HasCode(err, errOwnerCode) {
+						t.Fatalf("mode=%s safe=%q: expected GIT_EOWNER for unowned workdir, got %v", mode, safeEntry, err)
+					}
+					if hasSharedParse(configPath) {
+						t.Fatalf("mode=%s safe=%q: rejected unowned workdir gitdir config entered shared parse cache", mode, safeEntry)
+					}
+				}
+
+				// Explicitly permitting the unowned workdir as well allows Open.
+				writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+safeGitDirEntry+"\n\tdirectory = "+foreignWorkdir+"\n")
+				sharedConfigurationParses.clear()
+				opened, err := Open(foreignWorkdir)
+				if err != nil {
+					t.Fatalf("mode=%s: explicit workdir+gitdir safe.directory rejected: %v", mode, err)
+				}
+				opened.Close()
+				if !hasSharedParse(configPath) {
+					t.Fatalf("mode=%s: expected admitted gitdir config to populate shared parse cache", mode)
+				}
+			})
+		}
+	})
+
+	t.Run("embedded-dotgit-authorized-by-workdir-not-vice-versa", func(t *testing.T) {
+		repo, root := fixture(t, false)
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		repo.Close()
+
+		t.Run("both-unowned", func(t *testing.T) {
+			withUnowned(t, root)
+
+			// Allowing only .git must not authorize an unowned workdir.
+			writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+paths.GitDir+"\n")
+			opened, err := Open(root)
+			if opened != nil {
+				opened.Close()
+			}
+			if !HasCode(err, errOwnerCode) {
+				t.Fatalf("safe.directory=.git admitted unowned workdir: %v", err)
+			}
+
+			// Allowing the workdir authorizes its standard embedded .git directory.
+			writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+root+"\n")
+			opened, err = Open(root)
+			if err != nil {
+				t.Fatalf("safe.directory=workdir rejected embedded .git: %v", err)
+			}
+			opened.Close()
+		})
+
+		t.Run("owned-workdir-unowned-embedded-dotgit", func(t *testing.T) {
+			withUnowned(t, paths.GitDir)
+
+			writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n")
+			opened, err := Open(root)
+			if opened != nil {
+				opened.Close()
+			}
+			if !HasCode(err, errOwnerCode) {
+				t.Fatalf("unowned embedded .git admitted without safe.directory: %v", err)
+			}
+
+			writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+root+"\n")
+			opened, err = Open(root)
+			if err != nil {
+				t.Fatalf("safe.directory=workdir rejected unowned embedded .git: %v", err)
+			}
+			opened.Close()
+		})
+	})
+}
+
 func TestUnownedRepositoryRejectedBeforeUntrustedReadsAndIncludes(t *testing.T) {
 	if testutil.RunWithGlobalGitConfig(t, map[string]string{
 		"xdg/git/config": "[safe]\n\tdirectory = *\n",
