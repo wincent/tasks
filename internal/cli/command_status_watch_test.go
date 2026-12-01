@@ -605,7 +605,7 @@ func TestStatusWatchInteractivePTY(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock1.Close()
+	t.Cleanup(func() { lock1.Close() })
 
 	// Task 2 points to a symlinked session file; watch must reject it fail-closed
 	// and omit Last activity without crashing.
@@ -624,7 +624,7 @@ func TestStatusWatchInteractivePTY(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock2.Close()
+	t.Cleanup(func() { lock2.Close() })
 
 	for _, tc := range []struct {
 		name    string
@@ -636,9 +636,14 @@ func TestStatusWatchInteractivePTY(t *testing.T) {
 		{"alias-no-color", "st", "1", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			slave, readTTY := testutil.CapturePTY(t, 120)
-			ctx, cancel := context.WithTimeout(context.Background(), 220*time.Millisecond)
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
+			slave, readTTY := testutil.CapturePTYWithObserver(t, 120, func(output string) {
+				if strings.Count(output, "\x1b[?2026h\x1b[H") >= 2 {
+					cancel()
+				}
+			})
 			var diag bytes.Buffer
 			err := Run(ctx, root, []string{tc.cmd, "--watch"}, IO{
 				In:  slave,
@@ -647,8 +652,8 @@ func TestStatusWatchInteractivePTY(t *testing.T) {
 				Env: withEnv(nil, "TERM=xterm", "NO_COLOR="+tc.noColor),
 			})
 			got := readTTY()
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("Run err = %v, want DeadlineExceeded (stderr=%q)", err, diag.String())
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Run err = %v, want Canceled (stderr=%q)", err, diag.String())
 			}
 			if diag.Len() != 0 {
 				t.Fatalf("unexpected stderr: %q", diag.String())
@@ -662,11 +667,11 @@ func TestStatusWatchInteractivePTY(t *testing.T) {
 			if !strings.Contains(got, "Symlink session task") {
 				t.Fatalf("missing task 2 in PTY output: %q", got)
 			}
-			// Verify at least 2 frames were rendered (0.1s cadence over 220ms) and
-			// task 2 never displays task 1's activity via the symlinked session path.
+			// Verify at least 2 frames were rendered and task 2 never displays
+			// task 1's activity via the symlinked session path.
 			frameParts := strings.Split(got, "\x1b[?2026h\x1b[H")
 			if len(frameParts)-1 < 2 {
-				t.Fatalf("expected >= 2 watch frames over 220ms, got %d:\n%q", len(frameParts)-1, got)
+				t.Fatalf("expected >= 2 watch frames, got %d:\n%q", len(frameParts)-1, got)
 			}
 			for i, frame := range frameParts[1:] {
 				if count := strings.Count(frame, "Last activity ("); count != 1 {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -48,6 +49,31 @@ func TestCapturePTY(t *testing.T) {
 	}
 }
 
+func TestCapturePTYWithObserver(t *testing.T) {
+	t.Parallel()
+	seen := make(chan struct{})
+	var once sync.Once
+	slave, readOut := CapturePTYWithObserver(t, 80, func(output string) {
+		if strings.Count(output, "frame\n") >= 2 {
+			once.Do(func() { close(seen) })
+		}
+	})
+	if _, err := io.WriteString(slave, "frame\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(slave, "frame\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-seen:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CapturePTYWithObserver did not observe expected frames")
+	}
+	if got, want := readOut(), "frame\nframe\n"; got != want {
+		t.Fatalf("CapturePTYWithObserver read = %q, want %q", got, want)
+	}
+}
+
 func TestCapturePTYCleanupWithoutDrainUnblocksReader(t *testing.T) {
 	t.Parallel()
 	stub := &captureStubTB{TB: t}
@@ -83,7 +109,7 @@ func TestCapturePTYReportsReadErrorBeforeSentinel(t *testing.T) {
 	}
 
 	stub := &captureStubTB{TB: t}
-	_, readOut := capturePTY(stub, master, slave)
+	_, readOut := capturePTY(stub, master, slave, nil)
 	defer stub.runCleanups()
 
 	if _, err := io.WriteString(slave, "partial output"); err != nil {

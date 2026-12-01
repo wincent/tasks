@@ -63,14 +63,23 @@ func ClosePTY(master, slave *os.File) {
 // Darwin PTYs do not drop unread trailing bytes.
 func CapturePTY(t testing.TB, columns uint16) (*os.File, func() string) {
 	t.Helper()
+	return CapturePTYWithObserver(t, columns, nil)
+}
+
+// CapturePTYWithObserver opens a PTY like CapturePTY and invokes onOutput with
+// the accumulated normalized output after each read from the master descriptor.
+// onOutput runs on the internal reader goroutine, so it must not call testing.TB
+// failure methods directly.
+func CapturePTYWithObserver(t testing.TB, columns uint16, onOutput func(string)) (*os.File, func() string) {
+	t.Helper()
 	master, slave, err := OpenPTYWithWidth(columns)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return capturePTY(t, master, slave)
+	return capturePTY(t, master, slave, onOutput)
 }
 
-func capturePTY(t testing.TB, master, slave *os.File) (*os.File, func() string) {
+func capturePTY(t testing.TB, master, slave *os.File, onOutput func(string)) (*os.File, func() string) {
 	t.Helper()
 	const sentinel = "<<TASKS_TEST_PTY_EOF>>"
 	done := make(chan struct{})
@@ -89,6 +98,9 @@ func capturePTY(t testing.TB, master, slave *os.File) (*os.File, func() string) 
 				if idx := bytes.Index(buf.Bytes(), []byte(sentinel)); idx >= 0 {
 					captured = strings.ReplaceAll(string(buf.Bytes()[:idx]), "\r\n", "\n")
 					return
+				}
+				if onOutput != nil {
+					onOutput(strings.ReplaceAll(buf.String(), "\r\n", "\n"))
 				}
 			}
 			if err != nil {

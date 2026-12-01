@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -34,12 +33,7 @@ func TestLaunchModelOverride(t *testing.T) {
 			}
 			streams := IO{Env: wf.env}
 			if command == "pi" {
-				master, slave, err := testutil.OpenPTY()
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer testutil.ClosePTY(master, slave)
-				go io.Copy(io.Discard, master)
+				slave, _ := testutil.CapturePTY(t, 0)
 				streams.In, streams.Out = slave, slave
 			}
 			var session string
@@ -111,12 +105,7 @@ func TestLaunchModelAliases(t *testing.T) {
 
 			streams := IO{Env: env}
 			if command == "pi" {
-				master, slave, err := testutil.OpenPTY()
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer testutil.ClosePTY(master, slave)
-				go io.Copy(io.Discard, master)
+				slave, _ := testutil.CapturePTY(t, 0)
 				streams.In, streams.Out = slave, slave
 			}
 
@@ -230,12 +219,7 @@ func TestLaunchInvalidConfigOrEnvFailsBeforeMutatingState(t *testing.T) {
 					}),
 				}
 				if command == "pi" {
-					master, slave, err := testutil.OpenPTY()
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer testutil.ClosePTY(master, slave)
-					go io.Copy(io.Discard, master)
+					slave, _ := testutil.CapturePTY(t, 0)
 					streams.In, streams.Out = slave, slave
 				}
 

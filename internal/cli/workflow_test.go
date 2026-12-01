@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -403,12 +402,7 @@ func TestPiPromptIsPerInvocation(t *testing.T) {
 	const retry = "- Skip the browser suite.\n- Still run the worker suite."
 	fails(t, root, "`tasks pi` requires a terminal", "pi", "1", "--prompt", first)
 
-	master, slave, err := testutil.OpenPTY()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer testutil.ClosePTY(master, slave)
-	go io.Copy(io.Discard, master) // Keep repeated launches from filling the terminal buffer.
+	slave, _ := testutil.CapturePTY(t, 0)
 
 	var worktree, session, standard string
 	for i, hint := range []string{first, retry, ""} {
@@ -488,11 +482,7 @@ func TestExistingTaskSessionAndDeletedTranscript(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	master, slave, err := testutil.OpenPTY()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer testutil.ClosePTY(master, slave)
+	slave, _ := testutil.CapturePTY(t, 0)
 	interactive := func(f piFixture) error {
 		return Run(context.Background(), root, []string{"pi", "1"}, IO{In: slave, Out: slave, Runner: f, Env: wf.env})
 	}

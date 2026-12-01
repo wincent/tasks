@@ -129,13 +129,9 @@ func TestDefaultTargetBranchPiAndMergeCustomMainTopic(t *testing.T) {
 	// Interactive `tasks pi` auto-creates refs/heads/main from master without
 	// merging; then `tasks merge` merges into local main.
 	var demoCommit git.ID
-	ptyMaster, ptySlave, err := testutil.OpenPTY()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer testutil.ClosePTY(ptyMaster, ptySlave)
+	ptySlave, _ := testutil.CapturePTY(t, 0)
 	var piErr bytes.Buffer
-	err = Run(context.Background(), root, []string{"pi", "1"}, IO{
+	err := Run(context.Background(), root, []string{"pi", "1"}, IO{
 		In: ptySlave, Out: ptySlave, Err: &piErr, Env: wf.env,
 		Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
 			wt := piWorktree(t, child)

@@ -436,13 +436,9 @@ func TestPiCreatesTopicWithoutMerging(t *testing.T) {
 	repo, root := wf.repo, wf.root
 	run(t, root, "create", "Interactive", "--topic", "interactive", "--body", "Write the implementation.")
 	main := commitImplementation(t, root, "new-base.txt", "latest main\n")
-	master, slave, err := testutil.OpenPTY()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer testutil.ClosePTY(master, slave)
+	slave, _ := testutil.CapturePTY(t, 0)
 	var worktree string
-	err = Run(context.Background(), root, []string{"pi", "1"}, IO{In: slave, Out: slave, Env: wf.env, Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+	err := Run(context.Background(), root, []string{"pi", "1"}, IO{In: slave, Out: slave, Env: wf.env, Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
 		worktree = piWorktree(t, child)
 		if fixtureRevision(t, openFixtureRepo(t, worktree), "HEAD") != main {
 			t.Fatal("Pi did not start from the new topic")
