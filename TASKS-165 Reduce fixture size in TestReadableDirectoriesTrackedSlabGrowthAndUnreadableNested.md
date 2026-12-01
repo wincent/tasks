@@ -1,6 +1,6 @@
 # TASKS-165: Reduce fixture size in TestReadableDirectoriesTrackedSlabGrowthAndUnreadableNested
 
-Status: open
+Status: active
 
 ## Description
 
