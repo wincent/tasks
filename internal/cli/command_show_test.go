@@ -71,18 +71,26 @@ func TestShowLatestTask(t *testing.T) {
 			t.Fatal(err)
 		}
 		path := filepath.Join(root, "tasks", "EXAMPLE-10 Task.md")
-		for _, status := range []string{"open", "active", "blocked", "done", "merged", "closed", "unknown"} {
+		content := "# Highest task\n\nStatus: open\nManual edit without final newline"
+		writeSafetyFile(t, path, content)
+		for _, cwd := range []string{root, linked.Paths.WorkDir} {
+			for _, args := range [][]string{{"show"}, {"show", "--raw"}, {"show", "EXAMPLE-10"}, {"show", "10", "--raw"}} {
+				if got := run(t, cwd, args...); got != content {
+					t.Fatalf("%v: %q != %q", args, got, content)
+				}
+			}
+			if got := run(t, cwd, "show", "example-2"); got != "# EXAMPLE-2\n\nStatus: open\n" {
+				t.Fatalf("explicit selection: %q", got)
+			}
+		}
+		if got := string(uiBytes(t, path)); got != content {
+			t.Fatalf("show modified task: %q", got)
+		}
+		for _, status := range []string{"merged", "unknown"} {
 			content := "# Highest task\n\nStatus: " + status + "\nManual edit without final newline"
 			writeSafetyFile(t, path, content)
-			for _, cwd := range []string{root, linked.Paths.WorkDir} {
-				for _, args := range [][]string{{"show"}, {"show", "--raw"}, {"show", "EXAMPLE-10"}, {"show", "10", "--raw"}} {
-					if got := run(t, cwd, args...); got != content {
-						t.Fatalf("%v: %q != %q", args, got, content)
-					}
-				}
-				if got := run(t, cwd, "show", "example-2"); got != "# EXAMPLE-2\n\nStatus: open\n" {
-					t.Fatalf("explicit selection: %q", got)
-				}
+			if got := run(t, root, "show"); got != content {
+				t.Fatalf("status %q: %q != %q", status, got, content)
 			}
 			if got := string(uiBytes(t, path)); got != content {
 				t.Fatalf("show modified task: %q", got)

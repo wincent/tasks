@@ -42,6 +42,19 @@ func TestMergeHeadlinesUseDestinationWidth(t *testing.T) {
 
 func TestMergeConflictPresentation(t *testing.T) {
 	t.Parallel()
+	wf := taskWorkflowFixture(t)
+	commitImplementation(t, wf.root, "conflict", "base\n")
+	run(t, wf.root, "create", "Conflict", "--body", "requirements")
+	var worktree string
+	if out, err := wf.invokePi(context.Background(), wf.root, func(_ context.Context, child process.Command) process.Result {
+		worktree = piWorktree(t, child)
+		commitImplementation(t, worktree, "conflict", "task\n")
+		commitImplementation(t, wf.root, "conflict", "main\n")
+		return process.Result{}
+	}, "run", "1", "--no-merge"); err != nil {
+		t.Fatalf("prepare conflict: %v\n%s", err, out)
+	}
+
 	for _, tc := range []struct {
 		name, term, noColor string
 		terminal, styled    bool
@@ -52,20 +65,6 @@ func TestMergeConflictPresentation(t *testing.T) {
 		{"non-terminal", "xterm", "", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			wf := taskWorkflowFixture(t)
-			commitImplementation(t, wf.root, "conflict", "base\n")
-			run(t, wf.root, "create", "Conflict", "--body", "requirements")
-			var worktree string
-			if out, err := wf.invokePi(context.Background(), wf.root, func(_ context.Context, child process.Command) process.Result {
-				worktree = piWorktree(t, child)
-				commitImplementation(t, worktree, "conflict", "task\n")
-				commitImplementation(t, wf.root, "conflict", "main\n")
-				return process.Result{}
-			}, "run", "1", "--no-merge"); err != nil {
-				t.Fatalf("prepare conflict: %v\n%s", err, out)
-			}
-
 			env := withEnv(wf.env, "TERM="+tc.term, "NO_COLOR="+tc.noColor)
 			var gotOut, gotErr string
 			var err error
@@ -128,33 +127,38 @@ func TestEllipsizeTaskTitle(t *testing.T) {
 
 func TestCreateConfirmationOnTerminal(t *testing.T) {
 	t.Parallel()
+	_, root := fixture(t)
+	next := 0
 	for _, tc := range []struct {
 		name, term, noColor, want string
 	}{
-		{"styled", "xterm", "", "✅ \x1b[1;32mCreated:\x1b[0m \x1b[4;32mEXAMPLE-1\x1b[0m \x1b[3;32mTask title\x1b[0m\n"},
-		{"no color", "xterm", "1", "Created: EXAMPLE-1 Task title\n"},
-		{"dumb terminal", "dumb", "", "Created: EXAMPLE-1 Task title\n"},
+		{"styled", "xterm", "", "✅ \x1b[1;32mCreated:\x1b[0m \x1b[4;32mEXAMPLE-%d\x1b[0m \x1b[3;32mTask title\x1b[0m\n"},
+		{"no color", "xterm", "1", "Created: EXAMPLE-%d Task title\n"},
+		{"dumb terminal", "dumb", "", "Created: EXAMPLE-%d Task title\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			_, root := fixture(t)
+			next++
 			env := withEnv(nil, "TERM="+tc.term, "NO_COLOR="+tc.noColor)
+			want := fmt.Sprintf(tc.want, next)
 			got, diagnostic, err := outputTerminalEnv(t, root, env, "create", "Task title", "--body", "details")
-			if err != nil || diagnostic != "" || got != tc.want {
-				t.Fatalf("create = %q, %q, %v; want %q", got, diagnostic, err, tc.want)
-			}
-
-			// A script gets a usable path, not terminal presentation.
-			got = run(t, root, "create", "Scripted", "--body", "details")
-			path := strings.TrimSuffix(got, "\n")
-			if !filepath.IsAbs(path) || filepath.Base(path) != "EXAMPLE-2 Scripted.md" {
-				t.Fatalf("create did not print an absolute task path: %q", got)
-			}
-			if _, err := os.Stat(path); err != nil {
-				t.Fatal(err)
+			if err != nil || diagnostic != "" || got != want {
+				t.Fatalf("create = %q, %q, %v; want %q", got, diagnostic, err, want)
 			}
 		})
 	}
+	t.Run("non-terminal", func(t *testing.T) {
+		next++
+		// A script gets a usable path, not terminal presentation.
+		got := run(t, root, "create", "Scripted", "--body", "details")
+		path := strings.TrimSuffix(got, "\n")
+		wantName := fmt.Sprintf("EXAMPLE-%d Scripted.md", next)
+		if !filepath.IsAbs(path) || filepath.Base(path) != wantName {
+			t.Fatalf("create did not print an absolute task path: %q", got)
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestInteractiveCreateDoesNotPrintPreEditorBanner(t *testing.T) {

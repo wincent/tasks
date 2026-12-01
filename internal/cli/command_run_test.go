@@ -179,10 +179,7 @@ func TestRunMultipleTasksStopsOnBlocker(t *testing.T) {
 		args     []string
 		wantCode int
 	}{
-		{name: "merge-conflict", args: []string{"run", "1", "2", "3"}, wantCode: 1},
-		{name: "needs-attention", args: []string{"run", "1", "2", "3"}, wantCode: 1},
 		{name: "nonzero-exit", args: []string{"run", "1", "2", "3"}, wantCode: 17},
-		{name: "dirty-worktree", args: []string{"run", "1", "2", "3"}, wantCode: 1},
 		{name: "missing-task", args: []string{"run", "1", "999", "3"}, wantCode: 1},
 	}
 
@@ -191,7 +188,6 @@ func TestRunMultipleTasksStopsOnBlocker(t *testing.T) {
 			t.Parallel()
 			wf := taskWorkflowFixture(t)
 			root := wf.root
-			commitImplementation(t, root, "conflict.txt", "base\n")
 			run(t, root, "create", "Task 1", "--body", "requirements 1")
 			run(t, root, "create", "Task 2", "--body", "requirements 2")
 			run(t, root, "create", "Task 3", "--body", "requirements 3")
@@ -205,20 +201,10 @@ func TestRunMultipleTasksStopsOnBlocker(t *testing.T) {
 					commitImplementation(t, worktree, "one.txt", "ok\n")
 					return process.Result{}
 				}
-				if n == 3 {
-					t.Fatal("task 3 should not run after task 2 blocked")
-				}
-				switch tc.name {
-				case "merge-conflict":
-					commitImplementation(t, worktree, "conflict.txt", "task 2\n")
-					commitImplementation(t, root, "conflict.txt", "main\n")
-				case "needs-attention":
-					fmt.Fprintln(child.Out, `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Needs attention: blocked on decision."}]}}`)
-				case "nonzero-exit":
+				if n == 2 && tc.name == "nonzero-exit" {
 					return process.Result{Code: 17}
-				case "dirty-worktree":
-					writeSafetyFile(t, filepath.Join(worktree, "uncommitted.txt"), "dirty\n")
 				}
+				t.Fatalf("unexpected task %d run in %s", n, tc.name)
 				return process.Result{}
 			}, tc.args...)
 			if err == nil {

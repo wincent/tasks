@@ -19,7 +19,7 @@ func TestArchiveRoundTrip(t *testing.T) {
 		number, bucket int
 		prospective    bool
 	}{
-		{999, 0, false}, {1000, 1000, true}, {42017, 42000, true},
+		{999, 0, false}, {42017, 42000, true},
 	} {
 		t.Run(fmt.Sprint(tt.number), func(t *testing.T) {
 			t.Parallel()

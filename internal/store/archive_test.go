@@ -9,6 +9,25 @@ import (
 	"testing"
 )
 
+func TestArchiveBucket(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		number int
+		want   string
+	}{
+		{0, "archive/0"},
+		{999, "archive/0"},
+		{1000, "archive/1000"},
+		{1999, "archive/1000"},
+		{2000, "archive/2000"},
+		{42017, "archive/42000"},
+	} {
+		if got := archiveBucket(tc.number); got != tc.want {
+			t.Errorf("archiveBucket(%d) = %q, want %q", tc.number, got, tc.want)
+		}
+	}
+}
+
 func archiveMoveFixture(t *testing.T, archive bool) (root string, moves []archiveMove, created []string, originals []os.FileInfo) {
 	t.Helper()
 	root = t.TempDir()

@@ -755,18 +755,12 @@ func TestMergeFFEmptyAndValuelessSettings(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			wf := taskWorkflowFixture(t)
-			repo, root := wf.repo, wf.root
+			repo, root := fixture(t)
 			base := fixtureRevision(t, repo, mainRef)
 			run(t, root, "create", "Merge ff "+tc.name, "--body", "requirements")
-			var impl git.ID
-			_, err := wf.invokePi(context.Background(), root, func(_ context.Context, child process.Command) process.Result {
-				impl = commitImplementation(t, piWorktree(t, child), "delivered.txt", "task\n")
-				return process.Result{}
-			}, "run", "1", "--no-merge")
-			if err != nil {
-				t.Fatal(err)
-			}
+			worktree := filepath.Join(filepath.Dir(root), "task")
+			fixtureAddBranchWorktree(t, repo, "task/example-1", worktree, "main")
+			impl := commitImplementation(t, worktree, "delivered.txt", "task\n")
 			if tc.diverge {
 				base = commitImplementation(t, root, "other.txt", "main\n")
 			}
