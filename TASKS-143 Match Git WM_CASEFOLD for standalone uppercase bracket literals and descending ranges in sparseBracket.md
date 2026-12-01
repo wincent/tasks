@@ -1,6 +1,6 @@
 # TASKS-143: Match Git WM_CASEFOLD for standalone uppercase bracket literals and descending ranges in sparseBracket
 
-Status: active
+Status: merged
 
 ## Description
 
