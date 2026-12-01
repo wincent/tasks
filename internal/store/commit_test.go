@@ -519,3 +519,63 @@ func TestRegularContentsRejectsSymlinkFIFOAndDirectory(t *testing.T) {
 		t.Fatalf("directory: got %v", err)
 	}
 }
+
+func TestCleanSelectedScopedToRequestedPaths(t *testing.T) {
+	t.Parallel()
+	repo, tasks, _ := fixture(t)
+	ctx := context.Background()
+	first := "EXAMPLE-1 First.md"
+	second := "EXAMPLE-2 Second.md"
+	if _, err := commitTestFiles(ctx, repo, map[string][]byte{
+		first:  []byte("# EXAMPLE-1: First\n\nStatus: open\n"),
+		second: []byte("# EXAMPLE-2: Second\n\nStatus: open\n"),
+	}, options()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unrelated unreadable directories under storage/ and archive/ must not
+	// block cleanSelected / CommitFiles on a root ticket.
+	storageSecret := filepath.Join(tasks.Path, "storage", "EXAMPLE-1", "secret")
+	archiveSecret := filepath.Join(tasks.Path, "archive", "0")
+	for _, dir := range []string{storageSecret, archiveSecret} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(dir, "hidden.txt"), []byte("hidden"))
+		if err := os.Chmod(dir, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(dir, 0700) })
+	}
+	if _, err := os.ReadDir(storageSecret); err == nil {
+		t.Skip("host can read mode-000 directories; unreadable-directory scoping cannot be exercised")
+	}
+
+	// Unrelated dirty and index-flagged tickets must not block committing first.
+	mustWrite(t, filepath.Join(tasks.Path, second), []byte("# EXAMPLE-2: Second\n\nStatus: done\n"))
+	runStoreGit(t, tasks.Path, "update-index", "--assume-unchanged", second)
+	if err := tasks.RequireClean(first); err != nil {
+		t.Fatalf("RequireClean(%q) blocked by unrelated state: %v", first, err)
+	}
+	if _, err := commitTestFiles(ctx, repo, map[string][]byte{
+		first: []byte("# EXAMPLE-1: First\n\nStatus: open\n\nUpdated.\n"),
+	}, options()); err != nil {
+		t.Fatalf("CommitFiles(%q) blocked by unrelated state: %v", first, err)
+	}
+
+	// Selected path with assume-unchanged or skip-worktree MUST be rejected.
+	if err := tasks.RequireClean(second); err == nil || !strings.Contains(err.Error(), "index flags or conflict") {
+		t.Fatalf("expected index flag refusal for %q, got %v", second, err)
+	}
+	runStoreGit(t, tasks.Path, "update-index", "--no-assume-unchanged", second)
+	runStoreGit(t, tasks.Path, "update-index", "--skip-worktree", second)
+	if err := tasks.RequireClean(second); err == nil || !strings.Contains(err.Error(), "index flags or conflict") {
+		t.Fatalf("expected skip-worktree refusal for %q, got %v", second, err)
+	}
+	runStoreGit(t, tasks.Path, "update-index", "--no-skip-worktree", second)
+
+	// Selected path whose own parent directory is unreadable MUST be rejected.
+	if err := tasks.RequireClean("archive/0/EXAMPLE-3 Archived.md"); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected permission error for unreadable parent directory, got %v", err)
+	}
+}

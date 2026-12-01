@@ -81,10 +81,6 @@ func (store *Store) RequireClean(names ...string) error {
 }
 
 func (store *Store) cleanSelected(names []string) error {
-	return store.cleanSelectedWithIndex(names, nil, false)
-}
-
-func (store *Store) cleanSelectedWithIndex(names []string, entries []git.IndexEntry, haveIndex bool) error {
 	// Check the complete selection before status inspection or any index,
 	// object, content or reference preparation. Do not reject unrelated paths.
 	if err := store.Repository.ValidateWorktreePaths(names); err != nil {
@@ -93,11 +89,14 @@ func (store *Store) cleanSelectedWithIndex(names []string, entries []git.IndexEn
 	if err := store.noOperation(); err != nil {
 		return err
 	}
-	selected := make(map[string]bool)
+	if len(names) == 0 {
+		return nil
+	}
+	selected := make(map[string]bool, len(names))
 	for _, name := range names {
 		selected[name] = true
 	}
-	changes, err := store.Repository.Status(true)
+	changes, flagged, err := store.Repository.StatusAndIndexFlags(names, true)
 	if err != nil {
 		return err
 	}
@@ -106,14 +105,8 @@ func (store *Store) cleanSelectedWithIndex(names []string, entries []git.IndexEn
 			return fmt.Errorf("manual changes to %s; commit or move those changes before retrying", filepath.Join(store.Path, change.Path))
 		}
 	}
-	if !haveIndex {
-		entries, err = store.Repository.IndexEntries()
-		if err != nil {
-			return err
-		}
-	}
-	for _, entry := range entries {
-		if selected[entry.Path] && (entry.AssumeValid || entry.SkipWorktree || entry.IntentToAdd || entry.Stage != 0) {
+	for _, entry := range flagged {
+		if entry.AssumeValid || entry.SkipWorktree || entry.IntentToAdd || entry.Stage != 0 {
 			return fmt.Errorf("task index flags or conflict hide local state: %s", entry.Path)
 		}
 	}
@@ -199,7 +192,7 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 				return err
 			}
 		}
-		return store.cleanSelectedWithIndex(names, paths.indexEntries, paths.haveIndex)
+		return store.cleanSelected(names)
 	}
 	if value, exists := expected[Branch]; exists && value != head.ID {
 		return revision, errors.New("tasks ref differs from caller expectation")

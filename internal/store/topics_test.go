@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -397,5 +398,111 @@ func TestInspectorReusesHandleAndDetectsChanges(t *testing.T) {
 	runStoreGit(t, tasksPath, "checkout", "--detach", "HEAD")
 	if _, err := inspector.Inspect("EXAMPLE"); err == nil || !strings.Contains(err.Error(), "committed tasks branch") {
 		t.Fatalf("expected detached tasks error, got %v", err)
+	}
+}
+
+func TestWorkingTopicsSkipsStorageAndInspectsArchiveAndFlags(t *testing.T) {
+	t.Parallel()
+	repo := emptyRepository(t)
+	if err := repo.SetLocalConfig("user.name", signature.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetLocalConfig("user.email", signature.Email); err != nil {
+		t.Fatal(err)
+	}
+	seedLocalTasks(t, repo)
+
+	var tasksPath string
+	withSession(t, repo, func(session *Session) {
+		opened, err := session.Ensure()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tasksPath = opened.Path
+		opened.Close()
+
+		if _, err := session.CommitFiles(map[string][]byte{
+			"EXAMPLE-1 First.md":  []byte("# EXAMPLE-1: First\n\nStatus: open\nTopic: topic-one\n"),
+			"EXAMPLE-2 Second.md": []byte("# EXAMPLE-2: Second\n\nStatus: open\nTopic: topic-two\n"),
+		}, CommitOptions{Signature: signature, Message: "add tasks"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := session.MoveTasks("EXAMPLE", []int{2}, true); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	tasks, err := Inspect(repo, "EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tasks.Close()
+
+	// Unreadable directory and ticket-lookalike files under storage/ must never
+	// be walked or read by workingTopics.
+	storageHidden := filepath.Join(tasksPath, "storage", "EXAMPLE-1", "hidden")
+	if err := os.MkdirAll(storageHidden, 0700); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(storageHidden, "EXAMPLE-99 Lookalike.md"), []byte("# EXAMPLE-99: Fake\n\nStatus: open\nTopic: topic-storage\n"))
+	if err := os.Chmod(storageHidden, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(storageHidden, 0700) })
+	if _, err := os.ReadDir(storageHidden); err == nil {
+		t.Skip("host can read mode-000 directories; unreadable-storage behavior cannot be exercised")
+	}
+
+	working, reads, err := tasks.workingTopics()
+	if err != nil {
+		t.Fatalf("workingTopics walked storage/: %v", err)
+	}
+	if reads != 0 || len(working) != 0 {
+		t.Fatalf("clean workingTopics with unreadable storage = %v (reads=%d)", working, reads)
+	}
+
+	// Ignored archive directory still reports ignored archived tickets.
+	gitignorePath := filepath.Join(tasksPath, ".gitignore")
+	mustWrite(t, gitignorePath, []byte("archive/\n"))
+	ignoredArchived := filepath.Join(tasksPath, "archive", "0", "EXAMPLE-5 Ignored.md")
+	mustWrite(t, ignoredArchived, []byte("# EXAMPLE-5: Ignored\n\nStatus: open\nTopic: topic-ignored-archive\n"))
+	working, reads, err = tasks.workingTopics()
+	if err != nil {
+		t.Fatalf("workingTopics with ignored archive/: %v", err)
+	}
+	if reads != 1 || working["topic-ignored-archive"] != "EXAMPLE-5" {
+		t.Fatalf("workingTopics with ignored archive/ = %v (reads=%d)", working, reads)
+	}
+	if err := os.Remove(ignoredArchived); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(gitignorePath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Flagged archived index entry (assume-unchanged) is still inspected via
+	// FlaggedIndexEntries without copying clean entries.
+	archivedPath := filepath.Join(tasksPath, "archive", "0", "EXAMPLE-2 Second.md")
+	archivedOrig := mustRead(t, archivedPath)
+	runStoreGit(t, tasksPath, "update-index", "--assume-unchanged", "archive/0/EXAMPLE-2 Second.md")
+	mustWrite(t, archivedPath, []byte(strings.Replace(string(archivedOrig), "Topic: topic-two", "Topic: topic-two-assume", 1)))
+	working, reads, err = tasks.workingTopics()
+	if err != nil {
+		t.Fatalf("workingTopics with assume-unchanged archived ticket: %v", err)
+	}
+	if reads != 1 || working["topic-two-assume"] != "EXAMPLE-2" {
+		t.Fatalf("assume-unchanged archived workingTopics = %v (reads=%d)", working, reads)
+	}
+	runStoreGit(t, tasksPath, "update-index", "--no-assume-unchanged", "archive/0/EXAMPLE-2 Second.md")
+	mustWrite(t, archivedPath, archivedOrig)
+
+	// Unreadable archive bucket directory MUST still fail.
+	archiveBucketDir := filepath.Join(tasksPath, "archive", "0")
+	if err := os.Chmod(archiveBucketDir, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(archiveBucketDir, 0700) })
+	if _, _, err := tasks.workingTopics(); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected permission error for unreadable archive bucket, got %v", err)
 	}
 }

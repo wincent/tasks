@@ -135,8 +135,12 @@ func listTasks(ctx context.Context, cwd string, a arguments, streams IO, invocat
 
 func printTaskListing(p presentation, tasks *store.Store, selected []store.Task, heading string) error {
 	markers := map[string]string{}
-	if !tasks.Prospective() {
-		changes, err := tasks.Repository.Status(true)
+	if !tasks.Prospective() && len(selected) > 0 {
+		paths := make([]string, 0, len(selected))
+		for _, task := range selected {
+			paths = append(paths, filepath.ToSlash(tasks.RelativePath(task)))
+		}
+		changes, err := tasks.Repository.StatusPaths(paths, true)
 		if err != nil {
 			return err
 		}
@@ -173,7 +177,7 @@ func printTaskListing(p presentation, tasks *store.Store, selected []store.Task,
 		if task.Archived {
 			suffix = " (archived)"
 		}
-		if marker := markers[tasks.RelativePath(task)]; marker != "" {
+		if marker := markers[filepath.ToSlash(tasks.RelativePath(task))]; marker != "" {
 			suffix += " (" + p.changeMarker(marker) + ")"
 		}
 		if _, err := fmt.Fprintf(p.out, "%s%s%s%s%s%s\n", p.paint(id, "4"), afterID, p.status(task.Status), afterStatus, p.paint(task.Title, "3"), suffix); err != nil {

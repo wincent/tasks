@@ -412,3 +412,95 @@ func TestListingArchivedSkipsSessionReadWithoutVerbose(t *testing.T) {
 		t.Fatalf("missing state directory unexpectedly reported files present: %+v", missing.present)
 	}
 }
+
+func TestListingScopesStatusAndSkipsStatusWhenEmpty(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	firstPath := strings.TrimSpace(run(t, root, "create", "Open task", "--body", "requirements"))
+	run(t, root, "create", "Archived task", "--body", "requirements")
+	run(t, root, "close", "2", "--body", "done")
+	run(t, root, "archive", "2")
+
+	tasks, err := store.Open(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tasks.Close()
+
+	// Make storage/ unreadable AND create an unreadable bucket under archive/
+	// (bucket 1000, not needed by archived EXAMPLE-2 in bucket 0).
+	storageSecret := filepath.Join(tasks.Path, "storage", "EXAMPLE-1", "secret")
+	archiveSecret := filepath.Join(tasks.Path, "archive", "1000")
+	for _, dir := range []string{storageSecret, archiveSecret} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		writeSafetyFile(t, filepath.Join(dir, "hidden.txt"), "hidden\n")
+		if err := os.Chmod(dir, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(dir, 0700) })
+	}
+	if _, err := os.ReadDir(storageSecret); err == nil {
+		t.Skip("host can read mode-000 directories; unreadable-directory scoping cannot be exercised")
+	}
+
+	// Dirty the root task and add an untracked root task; non-archived listing
+	// skips storage/ and archive/ while still displaying (M) and (?) markers.
+	writeSafetyFile(t, firstPath, string(uiBytes(t, firstPath))+"\nlocal edit\n")
+	untrackedPath := filepath.Join(tasks.Path, "EXAMPLE-3 Untracked task.md")
+	writeSafetyFile(t, untrackedPath, "# EXAMPLE-3: Untracked task\n\nStatus: open\n")
+
+	out := run(t, root, "list")
+	if !strings.Contains(out, "EXAMPLE-1\topen\tOpen task (M)") {
+		t.Fatalf("missing (M) marker in root listing: %q", out)
+	}
+	if !strings.Contains(out, "EXAMPLE-3\topen\tUntracked task (?)") {
+		t.Fatalf("missing (?) marker in root listing: %q", out)
+	}
+
+	// Listing with --include-archived inspects archive/0 for EXAMPLE-2 while
+	// still skipping storage/ and unrelated archive/1000.
+	archivedPath := filepath.Join(tasks.Path, "archive", "0", "EXAMPLE-2 Archived task.md")
+	writeSafetyFile(t, archivedPath, string(uiBytes(t, archivedPath))+"\narchived edit\n")
+	out, diagnostic, err := invoke(root, "", "list", "all", "--include-archived")
+	// archive/1000 is unreadable during Scan(includeArchived=true) (reported as
+	// incomplete results), while printTaskListing itself still renders EXAMPLE-2
+	// with (archived) (M) without failing on storage/ or archive/1000.
+	if err == nil || !strings.Contains(err.Error(), "incomplete task results") {
+		t.Fatalf("expected scan error from unreadable archive/1000, got out=%q diag=%q err=%v", out, diagnostic, err)
+	}
+	if !strings.Contains(out, "EXAMPLE-2\tclosed\tArchived task (archived) (M)") {
+		t.Fatalf("missing archived (M) marker: %q", out)
+	}
+
+	// Make archive/1000 readable again and verify --include-archived succeeds
+	// cleanly even while storage/ remains unreadable.
+	if err := os.Chmod(archiveSecret, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(archiveSecret); err != nil {
+		t.Fatal(err)
+	}
+	out = run(t, root, "list", "all", "--include-archived")
+	if !strings.Contains(out, "EXAMPLE-2\tclosed\tArchived task (archived) (M)") {
+		t.Fatalf("missing archived (M) marker with unreadable storage/: %q", out)
+	}
+
+	// Empty listing short-circuits Status completely: even with an unreadable
+	// tasks index, `list closed` (0 selected) and `search "no match"` succeed
+	// without calling StatusPaths.
+	indexPath := filepath.Join(tasks.Paths.GitDir, "index")
+	indexBackup := uiBytes(t, indexPath)
+	writeSafetyFile(t, indexPath, "CORRUPT-INDEX")
+	t.Cleanup(func() { os.WriteFile(indexPath, indexBackup, 0600) })
+
+	out, diagnostic, err = invoke(root, "", "list", "done")
+	if err != nil || out != "" {
+		t.Fatalf("empty list done invoked Status: out=%q diag=%q err=%v", out, diagnostic, err)
+	}
+	out, diagnostic, err = invoke(root, "", "search", "no-such-task")
+	if err != nil || out != "" || !strings.Contains(diagnostic, "No tasks match") {
+		t.Fatalf("empty search invoked Status: out=%q diag=%q err=%v", out, diagnostic, err)
+	}
+}

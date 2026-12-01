@@ -2,6 +2,7 @@ package git
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -236,5 +237,63 @@ func TestSafeCheckoutPreservesDirtyAndIgnoredFiles(t *testing.T) {
 			}
 			expectRef(t, r, "refs/heads/main", first)
 		})
+	}
+}
+
+func TestFlaggedIndexEntriesFiltersCleanEntries(t *testing.T) {
+	t.Parallel()
+	r, _ := fixture(t, false)
+	blob, err := r.WriteBlob([]byte("fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Clean index returns nil without error.
+	cleanEntries := make([]IndexEntry, 0, 20)
+	for i := range 20 {
+		cleanEntries = append(cleanEntries, IndexEntry{
+			Path: fmt.Sprintf("clean-%02d.txt", i),
+			ID:   blob,
+			Mode: 0100644,
+		})
+	}
+	indexPath := sparseIndexFixture(t, r, cleanEntries)
+	before := readFile(t, indexPath)
+	flagged, err := r.FlaggedIndexEntries()
+	if err != nil || len(flagged) != 0 {
+		t.Fatalf("clean FlaggedIndexEntries: %+v %v", flagged, err)
+	}
+	if !bytes.Equal(before, readFile(t, indexPath)) {
+		t.Fatal("FlaggedIndexEntries modified index bytes")
+	}
+
+	// Mixed index with > 64 flagged entries exercises the overflow allocation
+	// path while excluding all clean entries.
+	mixed := make([]IndexEntry, 0, 160)
+	want := make([]IndexEntry, 0, 80)
+	for i := range 80 {
+		clean := IndexEntry{Path: fmt.Sprintf("a-clean-%03d.txt", i), ID: blob, Mode: 0100644}
+		mixed = append(mixed, clean)
+		var entry IndexEntry
+		switch i % 4 {
+		case 0:
+			entry = IndexEntry{Path: fmt.Sprintf("b-flagged-%03d.txt", i), ID: blob, Mode: 0100644, AssumeValid: true}
+		case 1:
+			entry = IndexEntry{Path: fmt.Sprintf("b-flagged-%03d.txt", i), ID: blob, Mode: 0100644, SkipWorktree: true}
+		case 2:
+			entry = IndexEntry{Path: fmt.Sprintf("b-flagged-%03d.txt", i), ID: blob, Mode: 0100644, IntentToAdd: true}
+		case 3:
+			entry = IndexEntry{Path: fmt.Sprintf("b-flagged-%03d.txt", i), ID: blob, Mode: 0100644, Stage: 2}
+		}
+		mixed = append(mixed, entry)
+		want = append(want, entry)
+	}
+	sparseIndexFixture(t, r, mixed)
+	flagged, err = r.FlaggedIndexEntries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(flagged, want) {
+		t.Fatalf("FlaggedIndexEntries got %d entries, want %d\ngot:  %+v\nwant: %+v", len(flagged), len(want), flagged[:min(3, len(flagged))], want[:min(3, len(want))])
 	}
 }

@@ -16,6 +16,45 @@ static int task_index_add(git_index *index, const char *path,
     entry.mode = mode;
     return git_index_add(index, &entry);
 }
+
+static int task_index_is_flagged(const git_index_entry *entry) {
+    return entry && (
+        (entry->flags & GIT_INDEX_ENTRY_VALID) ||
+        (entry->flags_extended & (GIT_INDEX_ENTRY_SKIP_WORKTREE | GIT_INDEX_ENTRY_INTENT_TO_ADD)) ||
+        git_index_entry_stage(entry) != 0
+    );
+}
+
+static size_t task_index_collect_flagged(git_index *index, size_t *positions, size_t cap) {
+    size_t count = git_index_entrycount(index);
+    size_t found = 0;
+    for (size_t i = 0; i < count; i++) {
+        const git_index_entry *entry = git_index_get_byindex(index, i);
+        if (task_index_is_flagged(entry)) {
+            if (positions && found < cap) {
+                positions[found] = i;
+            }
+            found++;
+        }
+    }
+    return found;
+}
+
+static size_t task_index_flagged_bypath(git_index *index, const char *path,
+                                        const git_index_entry **out) {
+    size_t n = 0;
+    const git_index_entry *stage0 = git_index_get_bypath(index, path, 0);
+    if (task_index_is_flagged(stage0)) {
+        out[n++] = stage0;
+    }
+    const git_index_entry *ancestor = NULL, *ours = NULL, *theirs = NULL;
+    if (git_index_conflict_get(&ancestor, &ours, &theirs, index, path) == 0) {
+        if (ancestor) out[n++] = ancestor;
+        if (ours) out[n++] = ours;
+        if (theirs) out[n++] = theirs;
+    }
+    return n;
+}
 */
 import "C"
 
@@ -43,6 +82,56 @@ func validateRepositoryIndex(repo *C.git_repository) error {
 	return validateIndexFormat(filepath.Clean(C.GoString(C.git_repository_path(repo))) + "/index")
 }
 
+func indexEntryFromNative(entry *C.git_index_entry) IndexEntry {
+	return IndexEntry{
+		Path:         C.GoString(entry.path),
+		ID:           objectID(&entry.id),
+		Mode:         uint32(entry.mode),
+		Stage:        int(C.git_index_entry_stage(entry)),
+		AssumeValid:  entry.flags&C.GIT_INDEX_ENTRY_VALID != 0,
+		SkipWorktree: entry.flags_extended&C.GIT_INDEX_ENTRY_SKIP_WORKTREE != 0,
+		IntentToAdd:  entry.flags_extended&C.GIT_INDEX_ENTRY_INTENT_TO_ADD != 0,
+	}
+}
+
+func flaggedEntriesFromIndex(index *C.git_index) []IndexEntry {
+	var inline [64]C.size_t
+	found := C.task_index_collect_flagged(index, &inline[0], C.size_t(len(inline)))
+	if found == 0 {
+		return nil
+	}
+	var positions []C.size_t
+	if int(found) <= len(inline) {
+		positions = inline[:int(found)]
+	} else {
+		positions = make([]C.size_t, int(found))
+		C.task_index_collect_flagged(index, &positions[0], found)
+	}
+	result := make([]IndexEntry, 0, len(positions))
+	for _, pos := range positions {
+		result = append(result, indexEntryFromNative(C.git_index_get_byindex(index, pos)))
+	}
+	return result
+}
+
+func flaggedEntriesForPaths(index *C.git_index, paths []string) ([]IndexEntry, error) {
+	var result []IndexEntry
+	var out [4]*C.git_index_entry
+	for _, path := range paths {
+		p, err := cstring(path)
+		if err != nil {
+			return nil, err
+		}
+		n := C.task_index_flagged_bypath(index, p, &out[0])
+		free(p)
+		for i := C.size_t(0); i < n; i++ {
+			result = append(result, indexEntryFromNative(out[i]))
+			out[i] = nil
+		}
+	}
+	return result, nil
+}
+
 // IndexEntries opens a new handle to the on-disk index, not a repository-cached
 // copy. It never creates, refreshes or writes the real index.
 func (r *Repository) IndexEntries() ([]IndexEntry, error) {
@@ -65,15 +154,33 @@ func (r *Repository) IndexEntries() ([]IndexEntry, error) {
 			result = make([]IndexEntry, 0, int(count))
 		}
 		for i := C.size_t(0); i < count; i++ {
-			entry := C.git_index_get_byindex(index, i)
-			result = append(result, IndexEntry{
-				Path: C.GoString(entry.path), ID: objectID(&entry.id), Mode: uint32(entry.mode),
-				Stage:        int(C.git_index_entry_stage(entry)),
-				AssumeValid:  entry.flags&C.GIT_INDEX_ENTRY_VALID != 0,
-				SkipWorktree: entry.flags_extended&C.GIT_INDEX_ENTRY_SKIP_WORKTREE != 0,
-				IntentToAdd:  entry.flags_extended&C.GIT_INDEX_ENTRY_INTENT_TO_ADD != 0,
-			})
+			result = append(result, indexEntryFromNative(C.git_index_get_byindex(index, i)))
 		}
+		return nil
+	})
+	return result, err
+}
+
+// FlaggedIndexEntries opens a fresh handle to the on-disk index and returns
+// only entries with safety-relevant flags (AssumeValid, SkipWorktree,
+// IntentToAdd) or conflict stages, scanning clean entries in C without copying
+// them to Go.
+func (r *Repository) FlaggedIndexEntries() ([]IndexEntry, error) {
+	var result []IndexEntry
+	err := r.call("read flagged index entries", func(repo *C.git_repository) error {
+		if err := validateRepositoryIndex(repo); err != nil {
+			return err
+		}
+		var cached, index *C.git_index
+		if err := nativeError("locate index", C.git_repository_index(&cached, repo)); err != nil {
+			return err
+		}
+		defer C.git_index_free(cached)
+		if err := nativeError("open fresh index", C.git_index_open(&index, C.git_index_path(cached))); err != nil {
+			return err
+		}
+		defer C.git_index_free(index)
+		result = flaggedEntriesFromIndex(index)
 		return nil
 	})
 	return result, err

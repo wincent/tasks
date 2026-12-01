@@ -2,8 +2,10 @@ package git
 
 /*
 #include <git2.h>
+#include <stdlib.h>
 
-static int task_status(git_status_list **out, git_repository *repo, int ignored) {
+static int task_status_paths(git_status_list **out, git_repository *repo,
+                             int ignored, char **paths, size_t count) {
     git_status_options options = GIT_STATUS_OPTIONS_INIT;
     options.show = GIT_STATUS_SHOW_INDEX_AND_WORKDIR;
     options.flags = GIT_STATUS_OPT_INCLUDE_UNTRACKED |
@@ -11,6 +13,11 @@ static int task_status(git_status_list **out, git_repository *repo, int ignored)
         GIT_STATUS_OPT_INCLUDE_UNREADABLE;
     if (ignored) options.flags |= GIT_STATUS_OPT_INCLUDE_IGNORED |
         GIT_STATUS_OPT_RECURSE_IGNORED_DIRS;
+    if (count > 0) {
+        options.flags |= GIT_STATUS_OPT_DISABLE_PATHSPEC_MATCH;
+        options.pathspec.strings = paths;
+        options.pathspec.count = count;
+    }
     return git_status_list_new(out, repo, &options);
 }
 */
@@ -19,6 +26,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -465,6 +473,276 @@ func readableDirectories(repo *C.git_repository, index *C.git_index, includeIgno
 	return visit("")
 }
 
+func checkDirectoryReadable(path string) error {
+	clean := filepath.Clean(path)
+	f, err := os.Open(clean)
+	if err != nil {
+		return fmt.Errorf("inspect worktree directories: %w", err)
+	}
+	_, readErr := f.Readdirnames(1)
+	closeErr := f.Close()
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return fmt.Errorf("inspect worktree directories: %w", readErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("inspect worktree directories: %w", closeErr)
+	}
+	dot := clean + string(filepath.Separator) + "."
+	if strings.HasSuffix(clean, string(filepath.Separator)) {
+		dot = clean + "."
+	}
+	if _, err := os.Lstat(dot); err != nil {
+		return fmt.Errorf("inspect worktree directories: %w", err)
+	}
+	return nil
+}
+
+func directoryHasTrackedEntries(index *C.git_index, slashDir string) (bool, error) {
+	prefix, err := cstring(slashDir + "/")
+	if err != nil {
+		return false, err
+	}
+	defer free(prefix)
+	code := C.git_index_find_prefix(nil, index, prefix)
+	if code == 0 {
+		return true, nil
+	}
+	if code == C.GIT_ENOTFOUND {
+		return false, nil
+	}
+	return false, nativeError("check tracked directory prefix", code)
+}
+
+func directoryIsIgnored(repo *C.git_repository, slashDir string) (bool, error) {
+	name, err := cstring(slashDir + "/")
+	if err != nil {
+		return false, err
+	}
+	defer free(name)
+	var ignored C.int
+	code := C.git_ignore_path_is_ignored(&ignored, repo, name)
+	if err := nativeError("check directory ignore rules", code); err != nil {
+		return false, err
+	}
+	return ignored != 0, nil
+}
+
+func readablePathDirectories(repo *C.git_repository, index *C.git_index, paths []string, includeIgnored bool) error {
+	root := filepath.Clean(C.GoString(C.git_repository_workdir(repo)))
+	if err := checkDirectoryReadable(root); err != nil {
+		return err
+	}
+	checked := make(map[string]bool)
+	recursed := make(map[string]bool)
+	var visitSubtree func(slashDir string) error
+	visitSubtree = func(slashDir string) error {
+		if recursed[slashDir] {
+			return nil
+		}
+		recursed[slashDir] = true
+		full := filepath.Join(root, filepath.FromSlash(slashDir))
+		if err := checkDirectoryReadable(full); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(full)
+		if err != nil {
+			return fmt.Errorf("inspect worktree directories: %w", err)
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() || entry.Name() == ".git" {
+				continue
+			}
+			child := slashDir + "/" + entry.Name()
+			if !includeIgnored {
+				tracked, err := directoryHasTrackedEntries(index, child)
+				if err != nil {
+					return err
+				}
+				if !tracked {
+					ignored, err := directoryIsIgnored(repo, child)
+					if err != nil {
+						return err
+					}
+					if ignored {
+						continue
+					}
+				}
+			}
+			if err := visitSubtree(child); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	for _, p := range paths {
+		parts := strings.Split(p, "/")
+		skipped := false
+		for i := 0; i < len(parts)-1; i++ {
+			dir := strings.Join(parts[:i+1], "/")
+			if ok, seen := checked[dir]; seen {
+				if !ok {
+					skipped = true
+					break
+				}
+				continue
+			}
+			full := filepath.Join(root, filepath.FromSlash(dir))
+			info, err := os.Lstat(full)
+			if errors.Is(err, os.ErrNotExist) {
+				checked[dir] = false
+				skipped = true
+				break
+			}
+			if err != nil {
+				return fmt.Errorf("inspect worktree directories: %w", err)
+			}
+			if !info.IsDir() {
+				checked[dir] = false
+				skipped = true
+				break
+			}
+			if !includeIgnored {
+				tracked, err := directoryHasTrackedEntries(index, dir)
+				if err != nil {
+					return err
+				}
+				if !tracked {
+					ignored, err := directoryIsIgnored(repo, dir)
+					if err != nil {
+						return err
+					}
+					if ignored {
+						checked[dir] = false
+						skipped = true
+						break
+					}
+				}
+			}
+			if err := checkDirectoryReadable(full); err != nil {
+				return err
+			}
+			checked[dir] = true
+		}
+		if skipped {
+			continue
+		}
+		full := filepath.Join(root, filepath.FromSlash(p))
+		info, err := os.Lstat(full)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("inspect worktree directories: %w", err)
+		}
+		if !info.IsDir() {
+			continue
+		}
+		if !includeIgnored {
+			tracked, err := directoryHasTrackedEntries(index, p)
+			if err != nil {
+				return err
+			}
+			if !tracked {
+				ignored, err := directoryIsIgnored(repo, p)
+				if err != nil {
+					return err
+				}
+				if ignored {
+					continue
+				}
+			}
+		}
+		if err := visitSubtree(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func deduplicateLiteralPaths(paths []string) ([]string, error) {
+	seen := make(map[string]bool, len(paths))
+	unique := make([]string, 0, len(paths))
+	for _, path := range paths {
+		if err := literalPath(path); err != nil {
+			return nil, err
+		}
+		if seen[path] {
+			continue
+		}
+		seen[path] = true
+		unique = append(unique, path)
+	}
+	return unique, nil
+}
+
+func statusWithIndex(repo *C.git_repository, index *C.git_index, paths []string, includeIgnored bool) ([]Change, error) {
+	var flags C.int
+	if includeIgnored {
+		flags = 1
+	}
+	var cPaths **C.char
+	var cCount C.size_t
+	if len(paths) > 0 {
+		array := C.calloc(C.size_t(len(paths)), C.size_t(unsafe.Sizeof((*C.char)(nil))))
+		if array == nil {
+			return nil, errors.New("allocate status paths")
+		}
+		defer C.free(array)
+		pointers := unsafe.Slice((**C.char)(array), len(paths))
+		defer func() {
+			for _, ptr := range pointers {
+				if ptr != nil {
+					free(ptr)
+				}
+			}
+		}()
+		for i, path := range paths {
+			p, err := cstring(path)
+			if err != nil {
+				return nil, err
+			}
+			pointers[i] = p
+		}
+		cPaths = (**C.char)(array)
+		cCount = C.size_t(len(paths))
+	}
+	var list *C.git_status_list
+	if err := nativeError("read status", C.task_status_paths(&list, repo, flags, cPaths, cCount)); err != nil {
+		return nil, err
+	}
+	defer C.git_status_list_free(list)
+	count := C.git_status_list_entrycount(list)
+	var result []Change
+	if count > 0 {
+		result = make([]Change, 0, int(count))
+		workdir := C.GoString(C.git_repository_workdir(repo))
+		for i := C.size_t(0); i < count; i++ {
+			entry := C.git_status_byindex(list, i)
+			delta := entry.index_to_workdir
+			if delta == nil {
+				delta = entry.head_to_index
+			}
+			if delta == nil {
+				return nil, errors.New("status entry has no path")
+			}
+			path := C.GoString(delta.old_file.path)
+			status := Status(entry.status)
+			tracked := C.git_index_get_bypath(index, delta.old_file.path, 0)
+			if tracked != nil && tracked.flags_extended&C.GIT_INDEX_ENTRY_SKIP_WORKTREE != 0 {
+				if _, err := os.Lstat(filepath.Join(workdir, filepath.FromSlash(path))); errors.Is(err, os.ErrNotExist) {
+					// Absence is intentional, but staged deltas remain visible.
+					status &^= WorktreeDeleted
+				}
+			}
+			if status != 0 {
+				result = append(result, Change{Path: path, Status: status})
+			}
+		}
+	}
+	return result, nil
+}
+
 // Status never refreshes/writes the real index, including on read-only query
 // paths. A fresh index read avoids cached state on a long-lived native handle.
 func (r *Repository) Status(includeIgnored bool) ([]Change, error) {
@@ -483,45 +761,92 @@ func (r *Repository) Status(includeIgnored bool) ([]Change, error) {
 		if err := nativeError("refresh status index", C.git_index_read(index, 1)); err != nil {
 			return err
 		}
-		var flags C.int
-		if includeIgnored {
-			flags = 1
-		}
-		var list *C.git_status_list
-		if err := nativeError("read status", C.task_status(&list, repo, flags)); err != nil {
+		var err error
+		result, err = statusWithIndex(repo, index, nil, includeIgnored)
+		if err != nil {
 			return err
-		}
-		defer C.git_status_list_free(list)
-		count := C.git_status_list_entrycount(list)
-		if count > 0 {
-			result = make([]Change, 0, int(count))
-			workdir := C.GoString(C.git_repository_workdir(repo))
-			for i := C.size_t(0); i < count; i++ {
-				entry := C.git_status_byindex(list, i)
-				delta := entry.index_to_workdir
-				if delta == nil {
-					delta = entry.head_to_index
-				}
-				if delta == nil {
-					return errors.New("status entry has no path")
-				}
-				path := C.GoString(delta.old_file.path)
-				status := Status(entry.status)
-				tracked := C.git_index_get_bypath(index, delta.old_file.path, 0)
-				if tracked != nil && tracked.flags_extended&C.GIT_INDEX_ENTRY_SKIP_WORKTREE != 0 {
-					if _, err := os.Lstat(filepath.Join(workdir, filepath.FromSlash(path))); errors.Is(err, os.ErrNotExist) {
-						// Absence is intentional, but staged deltas remain visible.
-						status &^= WorktreeDeleted
-					}
-				}
-				if status != 0 {
-					result = append(result, Change{Path: path, Status: status})
-				}
-			}
 		}
 		return readableDirectories(repo, index, includeIgnored)
 	})
 	return result, err
+}
+
+// StatusPaths inspects worktree and index status scoped to literal repository-
+// relative paths (or literal directory prefixes), checking directory
+// readability only along parent directories of the requested paths and any
+// requested directory subtrees. An empty slice returns nil without scanning.
+func (r *Repository) StatusPaths(paths []string, includeIgnored bool) ([]Change, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	unique, err := deduplicateLiteralPaths(paths)
+	if err != nil {
+		return nil, err
+	}
+	var result []Change
+	err = r.call("read status", func(repo *C.git_repository) error {
+		if err := validateRepositoryIndex(repo); err != nil {
+			return err
+		}
+		restore := encodingComparison(repo)
+		defer restore()
+		var index *C.git_index
+		if err := nativeError("open status index", C.git_repository_index(&index, repo)); err != nil {
+			return err
+		}
+		defer C.git_index_free(index)
+		if err := nativeError("refresh status index", C.git_index_read(index, 1)); err != nil {
+			return err
+		}
+		var err error
+		result, err = statusWithIndex(repo, index, unique, includeIgnored)
+		if err != nil {
+			return err
+		}
+		return readablePathDirectories(repo, index, unique, includeIgnored)
+	})
+	return result, err
+}
+
+// StatusAndIndexFlags inspects status and safety-relevant index flags
+// (AssumeValid, SkipWorktree, IntentToAdd, or conflict stages) scoped to
+// literal repository-relative paths in a single refreshed index pass.
+func (r *Repository) StatusAndIndexFlags(paths []string, includeIgnored bool) ([]Change, []IndexEntry, error) {
+	if len(paths) == 0 {
+		return nil, nil, nil
+	}
+	unique, err := deduplicateLiteralPaths(paths)
+	if err != nil {
+		return nil, nil, err
+	}
+	var changes []Change
+	var flagged []IndexEntry
+	err = r.call("read status and index flags", func(repo *C.git_repository) error {
+		if err := validateRepositoryIndex(repo); err != nil {
+			return err
+		}
+		restore := encodingComparison(repo)
+		defer restore()
+		var index *C.git_index
+		if err := nativeError("open status index", C.git_repository_index(&index, repo)); err != nil {
+			return err
+		}
+		defer C.git_index_free(index)
+		if err := nativeError("refresh status index", C.git_index_read(index, 1)); err != nil {
+			return err
+		}
+		var err error
+		changes, err = statusWithIndex(repo, index, unique, includeIgnored)
+		if err != nil {
+			return err
+		}
+		if err := readablePathDirectories(repo, index, unique, includeIgnored); err != nil {
+			return err
+		}
+		flagged, err = flaggedEntriesForPaths(index, unique)
+		return err
+	})
+	return changes, flagged, err
 }
 
 // Config reads a fresh effective configuration snapshot. NotFound is distinct

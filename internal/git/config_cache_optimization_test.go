@@ -573,8 +573,20 @@ func TestValidateIndexSingleApply(t *testing.T) {
 		_, err := repo.Status(false)
 		return err
 	})
+	checkSingle("StatusPaths", func() error {
+		_, err := repo.StatusPaths([]string{"content.txt"}, true)
+		return err
+	})
+	checkSingle("StatusAndIndexFlags", func() error {
+		_, _, err := repo.StatusAndIndexFlags([]string{"content.txt"}, true)
+		return err
+	})
 	checkSingle("IndexEntries", func() error {
 		_, err := repo.IndexEntries()
+		return err
+	})
+	checkSingle("FlaggedIndexEntries", func() error {
+		_, err := repo.FlaggedIndexEntries()
 		return err
 	})
 	checkSingle("ValidateWorktreePaths", func() error {

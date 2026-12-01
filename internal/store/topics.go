@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -76,11 +77,28 @@ func (store *Store) workingTopics() (map[string]string, int, error) {
 	if store.Prospective() {
 		return nil, 0, nil
 	}
-	changes, err := store.Repository.Status(true)
+	rootEntries, err := os.ReadDir(store.Path)
 	if err != nil {
 		return nil, 0, err
 	}
-	indexEntries, err := store.Repository.IndexEntries()
+	scopePaths := make([]string, 0, len(rootEntries))
+	for _, entry := range rootEntries {
+		name := entry.Name()
+		if name == archiveDirectory {
+			scopePaths = append(scopePaths, name)
+			continue
+		}
+		if _, ok, err := parseTicketTopicPath(name); err != nil {
+			return nil, 0, err
+		} else if ok {
+			scopePaths = append(scopePaths, name)
+		}
+	}
+	changes, err := store.Repository.StatusPaths(scopePaths, true)
+	if err != nil {
+		return nil, 0, err
+	}
+	indexEntries, err := store.Repository.FlaggedIndexEntries()
 	if err != nil {
 		return nil, 0, err
 	}

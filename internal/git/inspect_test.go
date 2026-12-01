@@ -1108,3 +1108,397 @@ func TestStatusAndIndexAreFreshAndReadOnly(t *testing.T) {
 		t.Fatalf("stale status: %+v", got)
 	}
 }
+
+func TestStatusPathsScopedBehaviorAndLiteralMatching(t *testing.T) {
+	t.Parallel()
+	r, root := fixture(t, false)
+	first := commit(t, r, "original")
+	publish(t, r, "refs/heads/main", first, ID{})
+	checkoutInitial(t, r, first)
+
+	// Empty path slice returns nil without touching worktree/index.
+	if changes, err := r.StatusPaths(nil, true); err != nil || len(changes) != 0 {
+		t.Fatalf("empty StatusPaths: %+v %v", changes, err)
+	}
+	if changes, flagged, err := r.StatusAndIndexFlags(nil, true); err != nil || len(changes) != 0 || len(flagged) != 0 {
+		t.Fatalf("empty StatusAndIndexFlags: %+v %+v %v", changes, flagged, err)
+	}
+
+	// Unsafe/invalid paths are rejected before calling native status.
+	for _, bad := range []string{"", "/abs", "../escape", ".git/config", "a//b", "nul\x00byte"} {
+		if _, err := r.StatusPaths([]string{bad}, true); err == nil {
+			t.Fatalf("StatusPaths accepted unsafe path %q", bad)
+		}
+		if _, _, err := r.StatusAndIndexFlags([]string{bad}, true); err == nil {
+			t.Fatalf("StatusAndIndexFlags accepted unsafe path %q", bad)
+		}
+	}
+
+	// Set up tracked modified, untracked nested, ignored file, ignored dir,
+	// and glob-metacharacter lookalikes.
+	writeFile(t, filepath.Join(root, "content.txt"), []byte("changed"))
+	writeFile(t, filepath.Join(root, ".gitignore"), []byte("ignored-file.txt\nignored-dir/\n"))
+	writeFile(t, filepath.Join(root, "ignored-file.txt"), []byte("ignored"))
+	if err := os.MkdirAll(filepath.Join(root, "ignored-dir", "sub"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(root, "ignored-dir", "sub", "deep.txt"), []byte("deep ignored"))
+	if err := os.MkdirAll(filepath.Join(root, "untracked-dir", "sub"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(root, "untracked-dir", "sub", "file.txt"), []byte("untracked nested"))
+	writeFile(t, filepath.Join(root, "literal[abc]\nname.md"), []byte("glob literal"))
+	writeFile(t, filepath.Join(root, "literala\nname.md"), []byte("lookalike"))
+	writeFile(t, filepath.Join(root, "unrelated.txt"), []byte("unrelated"))
+
+	paths, _ := r.Paths()
+	indexPath := filepath.Join(paths.GitDir, "index")
+	before := readFile(t, indexPath)
+
+	// Requesting a single modified tracked file excludes all other paths.
+	changes, err := r.StatusPaths([]string{"content.txt", "content.txt"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(changes, []Change{{Path: "content.txt", Status: WorktreeModified}}) {
+		t.Fatalf("scoped content.txt: %+v", changes)
+	}
+
+	// Requesting a glob-metacharacter filename matches only that literal file,
+	// not its fnmatch lookalike.
+	changes, err = r.StatusPaths([]string{"literal[abc]\nname.md"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(changes, []Change{{Path: "literal[abc]\nname.md", Status: WorktreeNew}}) {
+		t.Fatalf("literal pathspec: %+v", changes)
+	}
+
+	// Untracked file inside an untracked directory hierarchy.
+	changes, err = r.StatusPaths([]string{"untracked-dir/sub/file.txt"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(changes, []Change{{Path: "untracked-dir/sub/file.txt", Status: WorktreeNew}}) {
+		t.Fatalf("untracked nested file: %+v", changes)
+	}
+
+	// Ignored file and ignored file inside an ignored directory hierarchy.
+	changes, err = r.StatusPaths([]string{"ignored-file.txt", "ignored-dir/sub/deep.txt"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]Status, len(changes))
+	for _, change := range changes {
+		got[change.Path] = change.Status
+	}
+	want := map[string]Status{
+		"ignored-file.txt":         Ignored,
+		"ignored-dir/sub/deep.txt": Ignored,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ignored paths (includeIgnored=true): got %+v, want %+v", got, want)
+	}
+
+	// With includeIgnored=false, ignored files and ignored dirs are omitted.
+	changes, err = r.StatusPaths([]string{"ignored-file.txt", "ignored-dir/sub/deep.txt"}, false)
+	if err != nil || len(changes) != 0 {
+		t.Fatalf("ignored paths (includeIgnored=false): %+v %v", changes, err)
+	}
+
+	// Directory prefix scope ("ignored-dir") recurses into ignored subdirs
+	// when includeIgnored=true without touching unrelated paths.
+	changes, err = r.StatusPaths([]string{"ignored-dir"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(changes, []Change{{Path: "ignored-dir/sub/deep.txt", Status: Ignored}}) {
+		t.Fatalf("ignored directory prefix: %+v", changes)
+	}
+
+	// Absent path returns no changes and no error.
+	changes, err = r.StatusPaths([]string{"does/not/exist.md"}, true)
+	if err != nil || len(changes) != 0 {
+		t.Fatalf("absent path: %+v %v", changes, err)
+	}
+
+	if !bytes.Equal(before, readFile(t, indexPath)) {
+		t.Fatal("read-only StatusPaths changed index bytes")
+	}
+}
+
+func TestStatusPathsUnreadableDirectoriesAndFiles(t *testing.T) {
+	t.Parallel()
+	r, root := fixture(t, false)
+	first := commit(t, r, "first")
+	publish(t, r, "refs/heads/main", first, ID{})
+	checkoutInitial(t, r, first)
+
+	// Unrelated unreadable directory (e.g. storage/) must not affect status
+	// of a requested path outside it.
+	unrelated := filepath.Join(root, "storage", "secret")
+	if err := os.MkdirAll(unrelated, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(unrelated, "blob"), []byte("hidden"))
+	if err := os.Chmod(unrelated, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(unrelated, 0700) })
+	if _, err := os.ReadDir(unrelated); err == nil {
+		t.Skip("host can read mode-000 directories; unreadable-directory behavior cannot be exercised")
+	}
+
+	if changes, err := r.StatusPaths([]string{"content.txt"}, true); err != nil || len(changes) != 0 {
+		t.Fatalf("unrelated unreadable directory broke scoped status: %+v %v", changes, err)
+	}
+
+	// Unreadable parent directory of a requested path MUST fail.
+	hidden := filepath.Join(root, "hidden")
+	if err := os.Mkdir(hidden, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(hidden, "precious"), []byte("local"))
+	if err := os.Chmod(hidden, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(hidden, 0700) })
+
+	if changes, err := r.StatusPaths([]string{"hidden/precious"}, false); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("unreadable parent directory omitted: %+v %v", changes, err)
+	}
+	if changes, err := r.StatusPaths([]string{"hidden"}, true); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("unreadable requested directory omitted: %+v %v", changes, err)
+	}
+
+	// Ignored unreadable parent directory is skipped only when includeIgnored=false
+	// and nothing under it is tracked.
+	paths, _ := r.Paths()
+	if err := os.MkdirAll(filepath.Join(paths.CommonDir, "info"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("hidden/\n"))
+	if changes, err := r.StatusPaths([]string{"hidden/precious"}, false); err != nil || len(changes) != 0 {
+		t.Fatalf("ignored unreadable parent not excluded when includeIgnored=false: %+v %v", changes, err)
+	}
+	if changes, err := r.StatusPaths([]string{"hidden/precious"}, true); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("ignored unreadable parent omitted when includeIgnored=true: %+v %v", changes, err)
+	}
+
+	// Mode-0444 parent directory (readable, not searchable/executable) MUST fail.
+	noExec := filepath.Join(root, "noexec")
+	if err := os.Mkdir(noExec, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(noExec, "file.txt"), []byte("data"))
+	if err := os.Chmod(noExec, 0444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(noExec, 0700) })
+	if changes, err := r.StatusPaths([]string{"noexec/file.txt"}, true); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("mode-0444 parent directory omitted: %+v %v", changes, err)
+	}
+	if err := os.Chmod(hidden, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(noExec, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tracked nested directory under an ignored ancestor still fails even when
+	// includeIgnored=false.
+	blob, err := r.WriteBlob([]byte("tracked"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	contentEntry, err := r.Entry(first, "content.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := r.WriteTree([]TreeEntry{{Name: "one.txt", ID: blob, Mode: 0100644}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mid, err := r.WriteTree([]TreeEntry{{Name: "sub", ID: leaf, Mode: 0040000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := r.WriteTree([]TreeEntry{
+		{Name: "content.txt", ID: contentEntry.ID, Mode: 0100644},
+		{Name: "deep", ID: mid, Mode: 0040000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nested, err := r.WriteCommit(tree, []ID{first}, testSignature, testSignature, "nested\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish(t, r, "refs/heads/main", nested, first)
+	if err := os.Remove(filepath.Join(root, "content.txt")); err != nil {
+		t.Fatal(err)
+	}
+	checkoutInitial(t, r, nested)
+	writeFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("hidden/\ndeep/\n"))
+	deepSub := filepath.Join(root, "deep", "sub")
+	if err := os.Chmod(deepSub, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(deepSub, 0700) })
+	if changes, err := r.StatusPaths([]string{"deep/sub/one.txt"}, false); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("unreadable tracked nested directory omitted: %+v %v", changes, err)
+	}
+	if changes, err := r.StatusPaths([]string{"deep"}, false); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("unreadable tracked directory prefix omitted: %+v %v", changes, err)
+	}
+
+	// Unreadable tracked regular file with same-size modified content is not
+	// silently reported clean.
+	contentPath := filepath.Join(root, "content.txt")
+	writeFile(t, contentPath, []byte("other"))
+	if err := os.Chmod(contentPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(contentPath, 0600) })
+	if _, err := os.ReadFile(contentPath); err == nil {
+		t.Skip("host can read mode-000 files; unreadable-file behavior cannot be exercised")
+	}
+	changes, err := r.StatusPaths([]string{"content.txt"}, true)
+	if err != nil {
+		if !HasCode(err, Locked) {
+			t.Fatalf("unexpected unreadable-file error: %v", err)
+		}
+		return
+	}
+	if len(changes) != 1 || changes[0].Path != "content.txt" || changes[0].Status&WorktreeUnreadable == 0 {
+		t.Fatalf("unreadable file omitted from StatusPaths: %+v", changes)
+	}
+}
+
+func TestStatusAndIndexFlagsScopedAndFresh(t *testing.T) {
+	t.Parallel()
+	r, root := fixture(t, false)
+	blob, err := r.WriteBlob([]byte("fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherBlob, err := r.WriteBlob([]byte("staged"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := r.WriteTree([]TreeEntry{
+		{Name: "assumed.txt", ID: blob, Mode: 0100644},
+		{Name: "clean.txt", ID: blob, Mode: 0100644},
+		{Name: "conflict.txt", ID: blob, Mode: 0100644},
+		{Name: "skipped-absent.txt", ID: blob, Mode: 0100644},
+		{Name: "skipped-staged.txt", ID: blob, Mode: 0100644},
+		{Name: "unrelated-assumed.txt", ID: blob, Mode: 0100644},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tip, err := r.WriteCommit(tree, nil, testSignature, testSignature, "seed\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish(t, r, "refs/heads/main", tip, ID{})
+	checkoutInitial(t, r, tip)
+
+	indexPath := sparseIndexFixture(t, r, []IndexEntry{
+		{Path: "assumed.txt", ID: blob, Mode: 0100644, AssumeValid: true},
+		{Path: "clean.txt", ID: blob, Mode: 0100644},
+		{Path: "conflict.txt", ID: blob, Mode: 0100644, Stage: 1},
+		{Path: "conflict.txt", ID: blob, Mode: 0100644, Stage: 2},
+		{Path: "conflict.txt", ID: blob, Mode: 0100644, Stage: 3},
+		{Path: "intent.txt", ID: blob, Mode: 0100644, IntentToAdd: true},
+		{Path: "partial-conflict.txt", ID: blob, Mode: 0100644, Stage: 2},
+		{Path: "skipped-absent.txt", ID: blob, Mode: 0100644, SkipWorktree: true},
+		{Path: "skipped-staged.txt", ID: otherBlob, Mode: 0100644, SkipWorktree: true},
+		{Path: "unrelated-assumed.txt", ID: blob, Mode: 0100644, AssumeValid: true},
+	})
+	if err := os.Remove(filepath.Join(root, "skipped-absent.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, "skipped-staged.txt")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(root, "assumed.txt"), []byte("hidden local edit"))
+	before := readFile(t, indexPath)
+
+	// Clean path returns empty changes and empty flagged entries even though
+	// unrelated paths have flags and conflicts.
+	changes, flagged, err := r.StatusAndIndexFlags([]string{"clean.txt"}, true)
+	if err != nil || len(changes) != 0 || len(flagged) != 0 {
+		t.Fatalf("clean path: changes=%+v flagged=%+v err=%v", changes, flagged, err)
+	}
+
+	// AssumeValid hides worktree diff from Status, but flagged lookup catches it.
+	changes, flagged, err = r.StatusAndIndexFlags([]string{"assumed.txt"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(flagged) != 1 || flagged[0].Path != "assumed.txt" || !flagged[0].AssumeValid {
+		t.Fatalf("assumed.txt flagged: %+v (changes=%+v)", flagged, changes)
+	}
+
+	// SkipWorktree absent: WorktreeDeleted is suppressed, staged delta remains
+	// visible, and flagged lookup reports SkipWorktree for both.
+	changes, flagged, err = r.StatusAndIndexFlags([]string{"skipped-absent.txt", "skipped-staged.txt"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(changes, []Change{{Path: "skipped-staged.txt", Status: IndexModified}}) {
+		t.Fatalf("skip-worktree changes: %+v", changes)
+	}
+	if len(flagged) != 2 || !flagged[0].SkipWorktree || !flagged[1].SkipWorktree {
+		t.Fatalf("skip-worktree flagged: %+v", flagged)
+	}
+
+	// IntentToAdd is detected.
+	_, flagged, err = r.StatusAndIndexFlags([]string{"intent.txt"}, true)
+	if err != nil || len(flagged) != 1 || flagged[0].Path != "intent.txt" || !flagged[0].IntentToAdd {
+		t.Fatalf("intent.txt flagged: %+v %v", flagged, err)
+	}
+
+	// Full (stages 1,2,3) and partial (stage 2 only) conflicts are detected.
+	changes, flagged, err = r.StatusAndIndexFlags([]string{"conflict.txt", "partial-conflict.txt"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(flagged) != 4 ||
+		flagged[0].Path != "conflict.txt" || flagged[0].Stage != 1 ||
+		flagged[1].Path != "conflict.txt" || flagged[1].Stage != 2 ||
+		flagged[2].Path != "conflict.txt" || flagged[2].Stage != 3 ||
+		flagged[3].Path != "partial-conflict.txt" || flagged[3].Stage != 2 {
+		t.Fatalf("conflict flagged: %+v (changes=%+v)", flagged, changes)
+	}
+	changeByPath := make(map[string]Status, len(changes))
+	for _, change := range changes {
+		changeByPath[change.Path] = change.Status
+	}
+	if changeByPath["conflict.txt"]&Conflicted == 0 || changeByPath["partial-conflict.txt"]&Conflicted == 0 {
+		t.Fatalf("conflict status missing Conflicted: %+v", changeByPath)
+	}
+
+	if !bytes.Equal(before, readFile(t, indexPath)) {
+		t.Fatal("read-only StatusAndIndexFlags changed index bytes")
+	}
+
+	// Atomically replacing the on-disk index while the handle stays open is
+	// immediately visible to StatusAndIndexFlags and FlaggedIndexEntries.
+	replacement := filepath.Join(filepath.Dir(indexPath), "replacement-index")
+	writeFile(t, replacement, before)
+	if err := r.EditIndexFile(replacement, ID{}, []TreeEdit{{Path: "clean.txt", ID: otherBlob, Mode: 0100644}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, indexPath); err != nil {
+		t.Fatal(err)
+	}
+	changes, flagged, err = r.StatusAndIndexFlags([]string{"clean.txt"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(flagged) != 0 || !reflect.DeepEqual(changes, []Change{{Path: "clean.txt", Status: IndexModified | WorktreeModified}}) {
+		t.Fatalf("stale StatusAndIndexFlags after index replacement: changes=%+v flagged=%+v", changes, flagged)
+	}
+}
