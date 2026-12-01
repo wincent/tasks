@@ -376,6 +376,17 @@ type cachedEffectiveConfig struct {
 	config  *C.git_config
 }
 
+// preOpenConfiguration holds a single pre-open capture of global/system/XDG
+// and command configuration shared across pre-open validation checks before
+// C.git_repository_open_ext or C.task_repository_init. It is never stored on
+// environmentConfiguration, so configuration.apply(repo) and later operations
+// always perform fresh captures and witness validation.
+type preOpenConfiguration struct {
+	files     *configurationFileCapture
+	sources   []hasconfigSource
+	protected []hasconfigRecord
+}
+
 // Injected configuration belongs to an individual native handle, not to global
 // libgit2 settings or an on-disk config file. Private worktrees receive the same
 // command configuration without redirecting their repository or index identity.
@@ -408,13 +419,21 @@ func configurationKey(key string) (string, bool) {
 }
 
 func prepareEnvironmentConfiguration() (*environmentConfiguration, error) {
-	result := &environmentConfiguration{parsedFiles: configurationParseCache{shared: &sharedConfigurationParses}}
+	configuration, _, err := prepareEnvironmentConfigurationWithPreOpen(nil)
+	return configuration, err
+}
+
+func prepareEnvironmentConfigurationWithPreOpen(work *configurationWork) (*environmentConfiguration, *preOpenConfiguration, error) {
+	result := &environmentConfiguration{
+		parsedFiles: configurationParseCache{shared: &sharedConfigurationParses},
+		work:        work,
+	}
 	count := 0
 	if value := os.Getenv("GIT_CONFIG_COUNT"); value != "" {
 		var err error
 		count, err = strconv.Atoi(strings.TrimLeft(value, " \t\r\n\v\f"))
 		if err != nil || count < 0 || count > 1<<31-1 {
-			return nil, errors.New("GIT_CONFIG_COUNT must be a nonnegative decimal integer no larger than 2147483647")
+			return nil, nil, errors.New("GIT_CONFIG_COUNT must be a nonnegative decimal integer no larger than 2147483647")
 		}
 	}
 	// Do not allocate from an untrusted count before checking its actual keys.
@@ -448,47 +467,50 @@ func prepareEnvironmentConfiguration() (*environmentConfiguration, error) {
 		key, keyExists := os.LookupEnv(fmt.Sprintf("GIT_CONFIG_KEY_%d", i))
 		value, valueExists := os.LookupEnv(fmt.Sprintf("GIT_CONFIG_VALUE_%d", i))
 		if !keyExists || key == "" || !valueExists {
-			return nil, fmt.Errorf("injected Git configuration entry %d requires a nonempty GIT_CONFIG_KEY_%d and GIT_CONFIG_VALUE_%d", i, i, i)
+			return nil, nil, fmt.Errorf("injected Git configuration entry %d requires a nonempty GIT_CONFIG_KEY_%d and GIT_CONFIG_VALUE_%d", i, i, i)
 		}
 		if err := appendPair(key, &value); err != nil {
-			return nil, fmt.Errorf("injected Git configuration entry %d: %w", i, err)
+			return nil, nil, fmt.Errorf("injected Git configuration entry %d: %w", i, err)
 		}
 	}
 	// Git propagates explicit -c options after counted environment entries.
 	parameters, err := configurationParameters(os.Getenv("GIT_CONFIG_PARAMETERS"))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for i, pair := range parameters {
 		if err := appendPair(pair.key, pair.value); err != nil {
-			return nil, fmt.Errorf("GIT_CONFIG_PARAMETERS entry %d: %w", i, err)
+			return nil, nil, fmt.Errorf("GIT_CONFIG_PARAMETERS entry %d: %w", i, err)
 		}
 	}
-	if len(values) == 0 {
-		if _, affected, err := result.protectedRecords(); err != nil || affected {
+	if len(values) > 0 {
+		code := C.task_config_from_pairs(&result.backend, (**C.char)(unsafe.Pointer(&values[0])), C.size_t(len(values)/2))
+		if code < 0 {
 			result.close()
-			if err == nil {
-				err = conditionalOwnershipPolicyError()
-			}
-			return nil, err
+			// Native parser diagnostics can contain credential-bearing keys/values.
+			return nil, nil, fmt.Errorf("invalid injected Git configuration (libgit2 %d)", int(code))
 		}
-		return result, nil
+		result.commands, result.backend = result.backend, nil
 	}
-	code := C.task_config_from_pairs(&result.backend, (**C.char)(unsafe.Pointer(&values[0])), C.size_t(len(values)/2))
-	if code < 0 {
-		result.close()
-		// Native parser diagnostics can contain credential-bearing keys/values.
-		return nil, fmt.Errorf("invalid injected Git configuration (libgit2 %d)", int(code))
-	}
-	result.commands, result.backend = result.backend, nil
-	if _, affected, err := result.protectedRecords(); err != nil || affected {
+	preOpen, affected, err := result.capturePreOpen()
+	if err != nil || affected {
 		result.close()
 		if err == nil {
 			err = conditionalOwnershipPolicyError()
 		}
-		return nil, err
+		return nil, nil, err
 	}
-	return result, nil
+	return result, preOpen, nil
+}
+
+func protectedRecordValues(records []hasconfigRecord, name string) []*string {
+	var values []*string
+	for _, record := range records {
+		if record.name == name {
+			values = append(values, record.value)
+		}
+	}
+	return values
 }
 
 // protectedValues reads system/global and frozen command configuration only.
@@ -498,13 +520,14 @@ func (configuration *environmentConfiguration) protectedValues(name string) ([]*
 	if err != nil {
 		return nil, err
 	}
-	var values []*string
-	for _, record := range records {
-		if record.name == name {
-			values = append(values, record.value)
-		}
+	return protectedRecordValues(records, name), nil
+}
+
+func (configuration *environmentConfiguration) protectedValuesFrom(preOpen *preOpenConfiguration, name string) ([]*string, error) {
+	if preOpen != nil {
+		return protectedRecordValues(preOpen.protected, name), nil
 	}
-	return values, nil
+	return configuration.protectedValues(name)
 }
 
 func conditionalOwnershipPolicyError() error {
@@ -832,44 +855,78 @@ func (configuration *environmentConfiguration) sourcesFromLocations(files *confi
 	return sources, nil
 }
 
+func (configuration *environmentConfiguration) findLocations(repo *C.git_repository, wantBranch bool) (configurationLocations, error) {
+	if configuration.work != nil {
+		configuration.work.locations++
+	}
+	return findConfigurationLocations(repo, wantBranch)
+}
+
 func (configuration *environmentConfiguration) sources(files *configurationFileCapture) ([]hasconfigSource, error) {
-	locations, err := findConfigurationLocations(nil, false)
+	locations, err := configuration.findLocations(nil, false)
 	if err != nil {
 		return nil, err
 	}
 	return configuration.sourcesFromLocations(files, locations)
 }
 
-// Pure analysis: the caller must separately decide how to handle an ownership
-// policy native admission cannot evaluate. No ownership setting is changed here.
-func (configuration *environmentConfiguration) protectedRecords() ([]hasconfigRecord, bool, error) {
+func (configuration *environmentConfiguration) capturePreOpen() (*preOpenConfiguration, bool, error) {
 	files := newConfigurationFileCapture(&configuration.parsedFiles)
-	sources, err := configuration.sources(files)
+	files.work = configuration.work
+	locations, err := configuration.findLocations(nil, false)
 	if err != nil {
 		return nil, false, err
 	}
-	evaluation := &hasconfigEvaluation{rejectCommandOwnership: true}
+	sources, err := configuration.sourcesFromLocations(files, locations)
+	if err != nil {
+		return nil, false, err
+	}
+	evaluation := &hasconfigEvaluation{rejectCommandOwnership: true, work: configuration.work}
 	records, err := evaluation.evaluate(sources)
-	return records, evaluation.protectedOwnership, err
+	if err != nil {
+		return nil, evaluation.protectedOwnership, err
+	}
+	return &preOpenConfiguration{
+		files:     files,
+		sources:   sources,
+		protected: records,
+	}, evaluation.protectedOwnership, nil
+}
+
+// Pure analysis: the caller must separately decide how to handle an ownership
+// policy native admission cannot evaluate. No ownership setting is changed here.
+func (configuration *environmentConfiguration) protectedRecords() ([]hasconfigRecord, bool, error) {
+	preOpen, affected, err := configuration.capturePreOpen()
+	if err != nil {
+		return nil, affected, err
+	}
+	return preOpen.protected, affected, nil
 }
 
 // Ownership admission needs repository-dependent conditions, unlike protected
 // bare policy. Scan only global/system sources here: ordinary command branch
 // includes retain their existing non-protected scope. Never open a repository
 // handle to obtain this context, or ownership admission would already be over.
-func (configuration *environmentConfiguration) validateConditionalOwnership(context configurationContext) error {
-	files := newConfigurationFileCapture(&configuration.parsedFiles)
-	sources, err := configuration.sources(files)
-	if err != nil {
-		return err
+func (configuration *environmentConfiguration) validateConditionalOwnership(context configurationContext, preOpen *preOpenConfiguration) error {
+	var sources []hasconfigSource
+	if preOpen != nil {
+		sources = preOpen.sources
+	} else {
+		files := newConfigurationFileCapture(&configuration.parsedFiles)
+		files.work = configuration.work
+		var err error
+		sources, err = configuration.sources(files)
+		if err != nil {
+			return err
+		}
 	}
-	return (&hasconfigEvaluation{matches: context.matchesOwnership}).validateOwnership(sources)
+	return (&hasconfigEvaluation{matches: context.matchesOwnership, work: configuration.work}).validateOwnership(sources)
 }
 
 func (configuration *environmentConfiguration) effectiveRecords(repo *C.git_repository, context *configurationContext) ([]hasconfigRecord, error) {
 	files := newConfigurationFileCapture(&configuration.parsedFiles)
 	files.work = configuration.work
-	locations, err := findConfigurationLocations(repo, context == nil)
+	locations, err := configuration.findLocations(repo, context == nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1034,7 +1091,7 @@ func configurationWitnessWithinBudget(witnesses []configurationFileWitness) bool
 }
 
 func (configuration *environmentConfiguration) apply(repo *C.git_repository) error {
-	locations, err := findConfigurationLocations(repo, true)
+	locations, err := configuration.findLocations(repo, true)
 	if err != nil {
 		configuration.clearCached()
 		return err

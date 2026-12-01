@@ -220,7 +220,7 @@ func gitDirectorySafeCandidates(resolved string) []string {
 	return candidates
 }
 
-func validateRepositoryOwnership(configuration *environmentConfiguration, gitdir, workdir string) error {
+func validateRepositoryOwnership(configuration *environmentConfiguration, gitdir, workdir string, preOpen *preOpenConfiguration) error {
 	resolvedGitDir, err := filepath.EvalSymlinks(gitdir)
 	if err != nil {
 		return errors.New("cannot validate repository ownership")
@@ -239,7 +239,7 @@ func validateRepositoryOwnership(configuration *environmentConfiguration, gitdir
 	loadSafeDirectory := func() ([]*string, error) {
 		if !loadedValues {
 			var err error
-			values, err = configuration.protectedValues("safe.directory")
+			values, err = configuration.protectedValuesFrom(preOpen, "safe.directory")
 			if err != nil {
 				return nil, err
 			}
@@ -291,7 +291,7 @@ func validateRepositoryOwnership(configuration *environmentConfiguration, gitdir
 	return ownershipRejectedError()
 }
 
-func validateCommonDirOwnership(configuration *environmentConfiguration, commonDir string) (string, error) {
+func validateCommonDirOwnership(configuration *environmentConfiguration, commonDir string, preOpen *preOpenConfiguration) (string, error) {
 	resolved, err := filepath.EvalSymlinks(commonDir)
 	if err != nil {
 		return "", errors.New("cannot validate repository common directory ownership")
@@ -309,7 +309,7 @@ func validateCommonDirOwnership(configuration *environmentConfiguration, commonD
 		return resolved, nil
 	}
 	candidates := gitDirectorySafeCandidates(resolved)
-	values, err := configuration.protectedValues("safe.directory")
+	values, err := configuration.protectedValuesFrom(preOpen, "safe.directory")
 	if err != nil {
 		return "", err
 	}
@@ -322,11 +322,11 @@ func validateCommonDirOwnership(configuration *environmentConfiguration, commonD
 // Inspect native config before opening the repository: the stable libgit2 ABI
 // cannot represent SHA-256 OIDs and must never attempt format conversion.
 func validateRepositoryFormat(gitdir string, configuration *environmentConfiguration) error {
-	_, err := inspectRepositoryFormat(gitdir, configuration)
+	_, err := inspectRepositoryFormat(gitdir, configuration, nil)
 	return err
 }
 
-func inspectRepositoryFormat(gitdir string, configuration *environmentConfiguration) ([]hasconfigRecord, error) {
+func inspectRepositoryFormat(gitdir string, configuration *environmentConfiguration, preOpen *preOpenConfiguration) ([]hasconfigRecord, error) {
 	dir := filepath.Clean(gitdir)
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
@@ -345,7 +345,7 @@ func inspectRepositoryFormat(gitdir string, configuration *environmentConfigurat
 		} else {
 			dir = filepath.Clean(filepath.Join(dir, name))
 		}
-		resolved, err := validateCommonDirOwnership(configuration, dir)
+		resolved, err := validateCommonDirOwnership(configuration, dir, preOpen)
 		if err != nil {
 			return nil, err
 		}
@@ -396,8 +396,8 @@ func inspectRepositoryFormat(gitdir string, configuration *environmentConfigurat
 // <gitdir>/config.worktree before calling C.git_repository_open_ext so
 // libgit2's git_config_add_file_ondisk cannot block on a FIFO or read
 // unbounded special devices during repository open.
-func validateRepositoryFormatAndConfig(gitdir string, context configurationContext, configuration *environmentConfiguration) error {
-	localRecords, err := inspectRepositoryFormat(gitdir, configuration)
+func validateRepositoryFormatAndConfig(gitdir string, context configurationContext, configuration *environmentConfiguration, preOpen *preOpenConfiguration) error {
+	localRecords, err := inspectRepositoryFormat(gitdir, configuration, preOpen)
 	if err != nil {
 		return err
 	}
@@ -413,19 +413,32 @@ func validateRepositoryFormatAndConfig(gitdir string, context configurationConte
 		}
 		return false, nil
 	}
-	files := newConfigurationFileCapture(&configuration.parsedFiles)
-	sources, err := configuration.sources(files)
-	if err != nil {
-		return err
+	var (
+		files       *configurationFileCapture
+		baseSources []hasconfigSource
+	)
+	if preOpen != nil {
+		files = preOpen.files
+		baseSources = preOpen.sources
+	} else {
+		files = newConfigurationFileCapture(&configuration.parsedFiles)
+		files.work = configuration.work
+		baseSources, err = configuration.sources(files)
+		if err != nil {
+			return err
+		}
 	}
 	// Drop command-scope records: libgit2 does not read them during open and
 	// extensions.worktreeConfig is determined without command-scope overrides.
-	sources = append(sources[:len(sources)-1], hasconfigSource{
+	// Copy into a fresh slice so preOpen.sources is never mutated.
+	sources := make([]hasconfigSource, len(baseSources))
+	copy(sources, baseSources[:len(baseSources)-1])
+	sources[len(sources)-1] = hasconfigSource{
 		records: localRecords,
 		load:    files.borrowRecords,
 		level:   int(C.GIT_CONFIG_LEVEL_LOCAL),
-	})
-	eval := &hasconfigEvaluation{matches: preflightMatches}
+	}
+	eval := &hasconfigEvaluation{matches: preflightMatches, work: configuration.work}
 	worktreeEnabled := false
 	nativeWorktreeEnabled := false
 	var conversionErr error
@@ -456,7 +469,7 @@ func validateRepositoryFormatAndConfig(gitdir string, context configurationConte
 		if err != nil {
 			return err
 		}
-		return (&hasconfigEvaluation{matches: preflightMatches}).evaluateEach([]hasconfigSource{{
+		return (&hasconfigEvaluation{matches: preflightMatches, work: configuration.work}).evaluateEach([]hasconfigSource{{
 			records: worktreeRecords,
 			load:    files.borrowRecords,
 			level:   int(C.GIT_CONFIG_LEVEL_WORKTREE),

@@ -16,11 +16,11 @@ import (
 // libgit2 discovers repositories but does not enforce safe.bareRepository.
 // Preserve the discovery origin: an absolute pathname is not an explicit Git
 // directory selection, and core.bare=false does not make bare discovery safe.
-func validateBareDiscoveryPolicy(gitdir string, viaDotGit bool, configuration *environmentConfiguration) error {
+func validateBareDiscoveryPolicy(gitdir string, viaDotGit bool, configuration *environmentConfiguration, preOpen *preOpenConfiguration) error {
 	if viaDotGit {
 		return nil
 	}
-	values, err := configuration.protectedValues("safe.barerepository")
+	values, err := configuration.protectedValuesFrom(preOpen, "safe.barerepository")
 	if err != nil {
 		return err
 	}

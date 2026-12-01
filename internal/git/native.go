@@ -265,6 +265,10 @@ func OpenCheckout(path string) (*Repository, CheckoutSummary, error) {
 }
 
 func openRepository(path string, inspect bool) (*Repository, CheckoutSummary, error) {
+	return openRepositoryWithPreOpenWork(path, inspect, nil)
+}
+
+func openRepositoryWithPreOpenWork(path string, inspect bool, preOpenWork *configurationWork) (*Repository, CheckoutSummary, error) {
 	var summary CheckoutSummary
 	if err := validateEnvironment(); err != nil {
 		return nil, summary, err
@@ -272,7 +276,7 @@ func openRepository(path string, inspect bool) (*Repository, CheckoutSummary, er
 	if err := initialize(); err != nil {
 		return nil, summary, err
 	}
-	configuration, err := prepareEnvironmentConfiguration()
+	configuration, preOpen, err := prepareEnvironmentConfigurationWithPreOpen(preOpenWork)
 	if err != nil {
 		return nil, summary, err
 	}
@@ -324,22 +328,23 @@ func openRepository(path string, inspect bool) (*Repository, CheckoutSummary, er
 	if err != nil {
 		return nil, summary, err
 	}
-	if err := validateRepositoryOwnership(configuration, gitdir, workdir); err != nil {
+	if err := validateRepositoryOwnership(configuration, gitdir, workdir, preOpen); err != nil {
 		return nil, summary, err
 	}
 	context, err := configurationAdmissionContext(gitdir, "")
 	if err != nil {
 		return nil, summary, err
 	}
-	if err := configuration.validateConditionalOwnership(context); err != nil {
+	if err := configuration.validateConditionalOwnership(context, preOpen); err != nil {
 		return nil, summary, err
 	}
-	if err := validateBareDiscoveryPolicy(gitdir, viaDotGit, configuration); err != nil {
+	if err := validateBareDiscoveryPolicy(gitdir, viaDotGit, configuration, preOpen); err != nil {
 		return nil, summary, err
 	}
-	if err := validateRepositoryFormatAndConfig(gitdir, context, configuration); err != nil {
+	if err := validateRepositoryFormatAndConfig(gitdir, context, configuration, preOpen); err != nil {
 		return nil, summary, err
 	}
+	configuration.work = nil
 	var repo *C.git_repository
 	if err := nativeError("open repository", C.git_repository_open_ext(&repo, name, flags, ceiling)); err != nil {
 		return nil, summary, err
@@ -369,7 +374,7 @@ func Init(path, workdir string, bare bool) (*Repository, error) {
 	if err := initialize(); err != nil {
 		return nil, err
 	}
-	configuration, err := prepareEnvironmentConfiguration()
+	configuration, preOpen, err := prepareEnvironmentConfigurationWithPreOpen(nil)
 	if err != nil {
 		return nil, err
 	}
@@ -408,7 +413,7 @@ func Init(path, workdir string, bare bool) (*Repository, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := configuration.validateConditionalOwnership(context); err != nil {
+	if err := configuration.validateConditionalOwnership(context, preOpen); err != nil {
 		return nil, err
 	}
 	var flags C.int

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestConfigurationEffectiveCacheInvalidation(t *testing.T) {
@@ -643,4 +645,266 @@ func TestValidateIndexSingleApply(t *testing.T) {
 		return repo.EditIndexFile(isolated, first, nil)
 	})
 	repo.configuration.work = nil
+}
+
+func TestOpenRepositorySharesPreOpenConfigurationCapture(t *testing.T) {
+	t.Parallel()
+	if testutil.RunWithGlobalGitConfig(t, map[string]string{
+		"xdg/git/config": "[tasktool]\n\txdg = loaded\n",
+		".gitconfig":     "[safe]\n\tdirectory = *\n[safe]\n\tbareRepository = all\n[tasktool]\n\tglobal = loaded\n",
+	}) {
+		return
+	}
+	if err := initialize(); err != nil {
+		t.Fatal(err)
+	}
+
+	home := os.Getenv("HOME")
+	globalConfig := filepath.Join(home, ".gitconfig")
+	globalUnconditional := filepath.Join(home, "unconditional.cfg")
+	writeCommandInclude(t, globalUnconditional, "[tasktool]\n\tunconditional = yes\n")
+	baseGlobal := "[safe]\n\tdirectory = *\n[safe]\n\tbareRepository = all\n[include]\n\tpath = " + globalUnconditional + "\n[tasktool]\n\tglobal = loaded\n"
+	writeCommandInclude(t, globalConfig, baseGlobal)
+
+	// Measure a single pre-open capture baseline (system if present + XDG +
+	// global + unconditional include).
+	var baseline configurationWork
+	cfg, _, err := prepareEnvironmentConfigurationWithPreOpen(&baseline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.close()
+	if baseline.locations != 1 || baseline.reads < 3 || baseline.captures != baseline.reads {
+		t.Fatalf("unexpected single-capture baseline: %+v", baseline)
+	}
+
+	// Ordinary repo (owned, via .git).
+	repo, root := fixture(t, false)
+	tip := commitFiles(t, repo, ID{}, map[string]string{"file.txt": "line\n"})
+	publish(t, repo, "refs/heads/main", tip, ID{})
+	publish(t, repo, "refs/heads/wtbranch", tip, ID{})
+	wtDir := filepath.Join(t.TempDir(), "wt")
+	if err := repo.AddWorktree("wt", wtDir, "refs/heads/wtbranch"); err != nil {
+		t.Fatal(err)
+	}
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo.Close()
+
+	_, bareRoot := fixture(t, true)
+
+	t.Run("ordinary", func(t *testing.T) {
+		var work configurationWork
+		opened, _, err := openRepositoryWithPreOpenWork(root, false, &work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer opened.Close()
+		if opened.configuration.work != nil {
+			t.Fatal("pre-open work tracker leaked onto opened repository")
+		}
+		if work.locations != 1 || work.reads != baseline.reads || work.captures != baseline.captures {
+			t.Fatalf("ordinary open repeated pre-open capture: got %+v, want locations=1 reads=%d captures=%d", work, baseline.reads, baseline.captures)
+		}
+		if got, err := opened.Config("tasktool.unconditional"); err != nil || got != "yes" {
+			t.Fatalf("tasktool.unconditional = %q, %v", got, err)
+		}
+	})
+
+	t.Run("bare", func(t *testing.T) {
+		var work configurationWork
+		opened, _, err := openRepositoryWithPreOpenWork(bareRoot, false, &work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer opened.Close()
+		if work.locations != 1 || work.reads != baseline.reads || work.captures != baseline.captures {
+			t.Fatalf("bare open repeated pre-open capture: got %+v, want locations=1 reads=%d captures=%d", work, baseline.reads, baseline.captures)
+		}
+	})
+
+	t.Run("unowned-allowed", func(t *testing.T) {
+		resolvedRoot, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		original := repositoryPathOwnedByCurrentUser
+		repositoryPathOwnedByCurrentUser = func(path string) (bool, error) {
+			resolved, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				return false, err
+			}
+			if resolved == resolvedRoot || strings.HasPrefix(resolved, resolvedRoot+string(filepath.Separator)) {
+				return false, nil
+			}
+			return original(path)
+		}
+		defer func() { repositoryPathOwnedByCurrentUser = original }()
+
+		var work configurationWork
+		opened, _, err := openRepositoryWithPreOpenWork(root, false, &work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer opened.Close()
+		if work.locations != 1 || work.reads != baseline.reads || work.captures != baseline.captures {
+			t.Fatalf("unowned open repeated pre-open capture: got %+v, want locations=1 reads=%d captures=%d", work, baseline.reads, baseline.captures)
+		}
+	})
+
+	t.Run("linked-unowned-commondir", func(t *testing.T) {
+		resolvedCommon, err := filepath.EvalSymlinks(paths.CommonDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		original := repositoryPathOwnedByCurrentUser
+		repositoryPathOwnedByCurrentUser = func(path string) (bool, error) {
+			resolved, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				return false, err
+			}
+			if resolved == resolvedCommon || strings.HasPrefix(resolved, resolvedCommon+string(filepath.Separator)) {
+				return false, nil
+			}
+			return original(path)
+		}
+		defer func() { repositoryPathOwnedByCurrentUser = original }()
+
+		var work configurationWork
+		opened, _, err := openRepositoryWithPreOpenWork(wtDir, false, &work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer opened.Close()
+		if work.locations != 1 || work.reads != baseline.reads || work.captures != baseline.captures {
+			t.Fatalf("linked worktree unowned commondir open repeated pre-open capture: got %+v, want locations=1 reads=%d captures=%d", work, baseline.reads, baseline.captures)
+		}
+	})
+
+	t.Run("global-conditional-include", func(t *testing.T) {
+		branchInc := filepath.Join(home, "branch.cfg")
+		writeCommandInclude(t, branchInc, "[tasktool]\n\tbranchinc = active\n")
+		writeCommandInclude(t, globalConfig, baseGlobal+"[includeIf \"onbranch:main\"]\n\tpath = "+branchInc+"\n")
+		defer writeCommandInclude(t, globalConfig, baseGlobal)
+
+		var work configurationWork
+		opened, _, err := openRepositoryWithPreOpenWork(root, false, &work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer opened.Close()
+		// branch.cfg is loaded once during validateConditionalOwnership and
+		// reused by validateRepositoryFormatAndConfig without re-reading.
+		if work.locations != 1 || work.reads != baseline.reads+1 || work.captures != baseline.captures+1 {
+			t.Fatalf("conditional include open repeated pre-open capture: got %+v, want locations=1 reads=%d captures=%d", work, baseline.reads+1, baseline.captures+1)
+		}
+		if got, err := opened.Config("tasktool.branchinc"); err != nil || got != "active" {
+			t.Fatalf("tasktool.branchinc = %q, %v", got, err)
+		}
+	})
+
+	t.Run("local-include-worktree-and-post-open-freshness", func(t *testing.T) {
+		localInc := filepath.Join(paths.CommonDir, "local-inc.cfg")
+		writeCommandInclude(t, localInc, "[tasktool]\n\tlocalinc = yes\n")
+		wtConfig := filepath.Join(paths.GitDir, "config.worktree")
+		writeCommandInclude(t, wtConfig, "[tasktool]\n\twt = initial\n")
+		configPath := filepath.Join(paths.CommonDir, "config")
+		originalConfig, err := os.ReadFile(configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = os.Remove(wtConfig)
+			_ = os.Remove(localInc)
+			writeFile(t, configPath, originalConfig)
+		}()
+		writeFile(t, configPath, append(append([]byte{}, originalConfig...), []byte("\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n[include]\n\tpath = "+localInc+"\n")...))
+
+		var work configurationWork
+		opened, _, err := openRepositoryWithPreOpenWork(root, false, &work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer opened.Close()
+		if work.locations != 1 || work.reads != baseline.reads+2 || work.captures != baseline.captures+2 {
+			t.Fatalf("local include + worktree open repeated pre-open capture: got %+v, want locations=1 reads=%d captures=%d", work, baseline.reads+2, baseline.captures+2)
+		}
+		if got, err := opened.Config("tasktool.localinc"); err != nil || got != "yes" {
+			t.Fatalf("tasktool.localinc = %q, %v", got, err)
+		}
+		if got, err := opened.Config("tasktool.wt"); err != nil || got != "initial" {
+			t.Fatalf("tasktool.wt = %q, %v", got, err)
+		}
+
+		// Confirm configuration.apply(repo) built fresh witnesses rather than
+		// retaining preOpen: modifying global config or replacing config.worktree
+		// with a symlink is immediately observed on the live handle.
+		writeCommandInclude(t, globalConfig, strings.Replace(baseGlobal, "global = loaded", "global = updated", 1))
+		defer writeCommandInclude(t, globalConfig, baseGlobal)
+		if got, err := opened.Config("tasktool.global"); err != nil || got != "updated" {
+			t.Fatalf("post-open global update missed: %q, %v", got, err)
+		}
+
+		target := filepath.Join(t.TempDir(), "wt-symlink-target")
+		writeCommandInclude(t, target, "[tasktool]\n\twt = initial\n")
+		if err := os.Remove(wtConfig); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, wtConfig); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := opened.Config("tasktool.wt"); err == nil || err.Error() != "cannot read ordinary Git configuration" {
+			t.Fatalf("post-open symlinked config.worktree was not rejected: %v", err)
+		}
+	})
+
+	t.Run("global-include-cannot-bypass-worktree-config-nofollow", func(t *testing.T) {
+		defer writeCommandInclude(t, globalConfig, baseGlobal)
+		for _, enabled := range []bool{true, false} {
+			name := "disabled"
+			if enabled {
+				name = "enabled"
+			}
+			t.Run(name, func(t *testing.T) {
+				r, rRoot := fixture(t, false)
+				rPaths, err := r.Paths()
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.Close()
+
+				configPath := filepath.Join(rPaths.CommonDir, "config")
+				base, err := os.ReadFile(configPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				extra := "\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = false\n"
+				if enabled {
+					extra = "\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n"
+				}
+				writeFile(t, configPath, append(append([]byte{}, base...), []byte(extra)...))
+
+				target := filepath.Join(t.TempDir(), "secret-wt-target")
+				writeFile(t, target, []byte("[tasktool]\n\tfromglobal = yes\n"))
+				worktreePath := filepath.Join(rPaths.GitDir, "config.worktree")
+				if err := os.Symlink(target, worktreePath); err != nil {
+					t.Fatal(err)
+				}
+
+				// Pre-include the symlinked config.worktree from global config so
+				// it enters the shared pre-open configurationFileCapture via a
+				// regular (symlink-following) include before worktree validation.
+				writeCommandInclude(t, globalConfig, baseGlobal+"[include]\n\tpath = "+worktreePath+"\n")
+				opened, err := Open(rRoot)
+				if opened != nil {
+					opened.Close()
+				}
+				if err == nil || err.Error() != "cannot read ordinary Git configuration" || strings.Contains(err.Error(), "secret") {
+					t.Fatalf("enabled=%v: symlinked config.worktree pre-included by global config got %v, want redacted ordinary config read error", enabled, err)
+				}
+			})
+		}
+	})
 }

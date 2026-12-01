@@ -7,6 +7,6 @@ import "time"
 // Durations overlap: graph traversal includes capture of included files, and
 // captures include parse misses. They must not be added as independent phases.
 type configurationWork struct {
-	captures, reads, evaluations, copies, assemblies, nativeRecords, paths uint64
-	captureTime, evaluationTime, assemblyTime                              time.Duration
+	locations, captures, reads, evaluations, copies, assemblies, nativeRecords, paths uint64
+	captureTime, evaluationTime, assemblyTime                                         time.Duration
 }
