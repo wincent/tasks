@@ -1,6 +1,6 @@
 # TASKS-148: Use a minimal typed JSON struct in tail.ActivityTracker.Poll instead of generic map decoding
 
-Status: active
+Status: merged
 
 ## Description
 
