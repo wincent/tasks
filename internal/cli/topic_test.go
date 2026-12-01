@@ -50,7 +50,7 @@ func TestTopicCreationIsDeferredUntilRun(t *testing.T) {
 	if err != nil || !strings.Contains(out, "Topic: feature/export\n") || !strings.Contains(out, "merged into local feature/export.\n") {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	assertStatus(t, root, "merged")
+	assertTaskStatus(t, root, 1, "merged")
 	if fixtureRevision(t, repo, "feature/export") != implementation || fixtureRevision(t, repo, mainRef) != main || fixtureRevision(t, repo, "HEAD") != other {
 		t.Fatal("run must update only the recorded topic, not main or the caller")
 	}
@@ -129,7 +129,7 @@ func TestRerunMergedTopicTaskStartsAtCurrentTopicTip(t *testing.T) {
 	if err != nil || fixtureRevision(t, repo, "delivery") != second {
 		t.Fatalf("rerun did not fast-forward delivery: %v\n%s", err, out)
 	}
-	assertStatus(t, root, "merged")
+	assertTaskStatus(t, root, 1, "merged")
 	if fixtureRevision(t, repo, branch) != first || fixtureRevision(t, repo, mainRef) != main {
 		t.Fatal("rerun changed the old task branch or main")
 	}
@@ -237,7 +237,7 @@ func TestUncheckedOutTopicEnforcesSignaturePolicy(t *testing.T) {
 			if got := fixtureRevision(t, repo, topic); got != base {
 				t.Fatalf("merge moved %s from %s to %s despite its policy", topic, base, got)
 			}
-			assertStatus(t, root, "blocked")
+			assertTaskStatus(t, root, 1, "blocked")
 		})
 	}
 }
@@ -314,7 +314,7 @@ func TestTopicMergeResolvesSignaturesInDestinationContext(t *testing.T) {
 			}
 
 			run(t, source, "merge", "1")
-			assertStatus(t, root, "merged")
+			assertTaskStatus(t, root, 1, "merged")
 
 			tip := fixtureRevision(t, repo, tc.topic)
 			if tc.ff {
@@ -449,7 +449,7 @@ func TestPiCreatesTopicWithoutMerging(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertStatus(t, root, "done")
+	assertTaskStatus(t, root, 1, "done")
 	if fixtureRevision(t, repo, "interactive") != main || fixtureRevision(t, repo, mainRef) != main {
 		t.Fatal("interactive run merged implementation work")
 	}
@@ -537,7 +537,7 @@ func TestMergeRechecksTopicAfterPreMergeHook(t *testing.T) {
 	if err := setResultForTopic(context.Background(), repo, "EXAMPLE", "main", 1, "merged", "", "before"); err == nil || !strings.Contains(err.Error(), "topic changed") {
 		t.Fatalf("could record merged on a different topic: %v", err)
 	}
-	assertStatus(t, root, "open")
+	assertTaskStatus(t, root, 1, "open")
 }
 
 func TestMergePublicationRejectsRawCommitAfterConfirmation(t *testing.T) {

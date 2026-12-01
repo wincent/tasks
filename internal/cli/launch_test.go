@@ -242,7 +242,7 @@ func TestLaunchInvalidConfigOrEnvFailsBeforeMutatingState(t *testing.T) {
 					t.Fatalf("%s mutated task history despite %s", command, tc.name)
 				}
 				if command != "go" {
-					assertStatus(t, root, "open")
+					assertTaskStatus(t, root, 1, "open")
 				}
 				if _, err := os.Stat(filepath.Join(root, ".agent-worktrees")); !os.IsNotExist(err) {
 					t.Fatalf("%s created worktree directory despite %s: %v", command, tc.name, err)

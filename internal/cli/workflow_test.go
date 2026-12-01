@@ -15,7 +15,6 @@ import (
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/process"
-	"github.com/wincent/tasks/internal/store"
 	"github.com/wincent/tasks/internal/testutil"
 )
 
@@ -94,14 +93,6 @@ func piWorktree(t *testing.T, child process.Command) string {
 	return header.Cwd
 }
 
-func assertStatus(t *testing.T, root, status string) {
-	t.Helper()
-	actual, err := store.Status(run(t, root, "show", "1", "--raw"))
-	if err != nil || actual != status {
-		t.Fatalf("status %q, want %q: %v", actual, status, err)
-	}
-}
-
 type cancelOnOutput struct {
 	bytes.Buffer
 	cancel context.CancelFunc
@@ -168,7 +159,7 @@ func TestTaskRunStartsAtMainAndMergesWithoutChecks(t *testing.T) {
 		!strings.Contains(out, "EXAMPLE-1 (Ship something) merged into local main.\n") {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	assertStatus(t, root, "merged")
+	assertTaskStatus(t, root, 1, "merged")
 	if head := fixtureHead(t, repo); head.ID != other {
 		t.Fatal("unrelated checkout moved")
 	}
@@ -212,7 +203,7 @@ func TestRunReviewThenMergeAmendedBranch(t *testing.T) {
 	if err != nil || !strings.Contains(out, "ready for review") {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	assertStatus(t, root, "done")
+	assertTaskStatus(t, root, 1, "done")
 	if got := fixtureRevision(t, repo, mainRef); got != base {
 		t.Fatal("review run merged")
 	}
@@ -222,7 +213,7 @@ func TestRunReviewThenMergeAmendedBranch(t *testing.T) {
 	commitImplementation(t, checkoutPath, "two.txt", "amendment\n")
 	commitImplementation(t, root, "meanwhile.txt", "main advanced\n")
 	run(t, checkoutPath, "merge") // Infer the task from the checked-out branch.
-	assertStatus(t, root, "merged")
+	assertTaskStatus(t, root, 1, "merged")
 	for _, name := range []string{"one.txt", "two.txt", "meanwhile.txt"} {
 		uiBytes(t, filepath.Join(root, name))
 	}
@@ -287,7 +278,7 @@ func TestRunKeepsWorkOnFailureOrInterruption(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "needs attention") {
 				t.Fatalf("%v\n%s", err, out)
 			}
-			assertStatus(t, root, "blocked")
+			assertTaskStatus(t, root, 1, "blocked")
 			if got := fixtureRevision(t, repo, mainRef); got != base {
 				t.Fatal("failed run merged")
 			}
@@ -302,7 +293,7 @@ func TestRunKeepsWorkOnFailureOrInterruption(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%v\n%s", err, out)
 			}
-			assertStatus(t, root, "merged")
+			assertTaskStatus(t, root, 1, "merged")
 		})
 	}
 }
@@ -320,7 +311,7 @@ func TestRunRejectsMissingPromptBeforeStartingPi(t *testing.T) {
 	if err == nil || err.Error() != "--prompt requires a value" || ExitCode(err) != 2 || out != "" {
 		t.Fatalf("expected a usage error with no launch output, got %v\n%s", err, out)
 	}
-	assertStatus(t, root, "open")
+	assertTaskStatus(t, root, 1, "open")
 }
 
 func TestRunPromptIsPerInvocation(t *testing.T) {
@@ -375,12 +366,12 @@ func TestRunPromptIsPerInvocation(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "needs attention") {
 				t.Fatalf("%v\n%s", err, out)
 			}
-			assertStatus(t, root, "blocked")
+			assertTaskStatus(t, root, 1, "blocked")
 		} else {
 			if err != nil || !strings.Contains(out, "ready for review") {
 				t.Fatalf("%v\n%s", err, out)
 			}
-			assertStatus(t, root, "done")
+			assertTaskStatus(t, root, 1, "done")
 		}
 		if task := run(t, root, "show", "1", "--raw"); strings.Contains(task, first) || strings.Contains(task, retry) {
 			t.Fatalf("hint leaked into task file: %q", task)
@@ -439,7 +430,7 @@ func TestPiPromptIsPerInvocation(t *testing.T) {
 		if err := Run(context.Background(), root, args, IO{In: slave, Out: slave, Runner: runner, Env: wf.env}); err != nil {
 			t.Fatal(err)
 		}
-		assertStatus(t, root, "done")
+		assertTaskStatus(t, root, 1, "done")
 		if task := run(t, root, "show", "1", "--raw"); strings.Contains(task, first) || strings.Contains(task, retry) {
 			t.Fatalf("hint leaked into task file: %q", task)
 		}
@@ -566,7 +557,7 @@ func TestMergeConflictRetainsTaskAndRetryUsesCurrentTip(t *testing.T) {
 	if written.Len() != 0 {
 		t.Fatalf("merge conflict should already be reported, WriteError wrote %q", written.String())
 	}
-	assertStatus(t, root, "blocked")
+	assertTaskStatus(t, root, 1, "blocked")
 	path := filepath.Join(root, strings.TrimSpace(run(t, root, "worktree", "1")))
 	if got := string(uiBytes(t, filepath.Join(root, "conflict"))); got != "main\n" {
 		t.Fatal(got)
@@ -582,7 +573,7 @@ func TestMergeConflictRetainsTaskAndRetryUsesCurrentTip(t *testing.T) {
 	systemGit(t, path, "add", "--", "conflict")
 	systemGit(t, path, "commit", "-m", "resolve conflict")
 	run(t, root, "merge", "1")
-	assertStatus(t, root, "merged")
+	assertTaskStatus(t, root, 1, "merged")
 	if got := string(uiBytes(t, filepath.Join(root, "conflict"))); got != "resolved\n" {
 		t.Fatal(got)
 	}
@@ -627,7 +618,7 @@ func TestMergeRetryFinishesAnInterruptedCheckoutUpdate(t *testing.T) {
 	if actual, _ := repo.ResolveCommit(mainRef); actual != tip {
 		t.Fatal(actual)
 	}
-	assertStatus(t, root, "merged")
+	assertTaskStatus(t, root, 1, "merged")
 }
 
 func TestMergePreservesMainEditsAndDoesNotBypassSigning(t *testing.T) {
@@ -674,7 +665,7 @@ func TestMergePreservesMainEditsAndDoesNotBypassSigning(t *testing.T) {
 	if got := fixtureRevision(t, repo, mainRef); got != base {
 		t.Fatal("unsigned merge published", got)
 	}
-	assertStatus(t, root, "blocked")
+	assertTaskStatus(t, root, 1, "blocked")
 }
 
 func TestRunWithoutChangesClosesWithExplanation(t *testing.T) {
@@ -693,7 +684,7 @@ func TestRunWithoutChangesClosesWithExplanation(t *testing.T) {
 	if got := run(t, root, "show", "1"); !strings.Contains(got, "The feature already works.") {
 		t.Fatal(got)
 	}
-	assertStatus(t, root, "closed")
+	assertTaskStatus(t, root, 1, "closed")
 	if got := fixtureRevision(t, repo, mainRef); got != base {
 		t.Fatal("no-change run touched main")
 	}
@@ -773,7 +764,7 @@ func TestMergeFFEmptyAndValuelessSettings(t *testing.T) {
 				return
 			}
 			run(t, root, "merge", "1")
-			assertStatus(t, root, "merged")
+			assertTaskStatus(t, root, 1, "merged")
 			head := fixtureRevision(t, repo, mainRef)
 			parents := fixtureParents(t, repo, "HEAD")
 			if tc.wantMerge {

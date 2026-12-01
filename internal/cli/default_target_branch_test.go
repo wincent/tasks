@@ -3,7 +3,6 @@ package cli
 import (
 	"bytes"
 	"context"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -50,20 +49,9 @@ func TestDefaultTargetBranchCreateAndEditTopicLock(t *testing.T) {
 
 	// Changing DEMO-2 from default (master) to Topic: main requires the task
 	// lock; writing Topic: master (same effective destination) does not.
-	binary, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	capture := filepath.Join(t.TempDir(), "capture.json")
-	visual := "'" + strings.ReplaceAll(binary, "'", "'\\''") + "'"
+	_, _, baseEnv := editorEnv(t)
 	runEdit := func(content string, args ...string) error {
-		env := withEnv(nil,
-			"TASK_TEST_EDITOR_HELPER=1",
-			"TASK_TEST_CAPTURE="+capture,
-			"VISUAL="+visual,
-			"TASK_TEST_CONTENT="+content,
-		)
-		_, _, err := uiTerminalEnv(t, root, env, args...)
+		_, _, err := uiTerminalEnv(t, root, withEnv(baseEnv, "TASK_TEST_CONTENT="+content), args...)
 		return err
 	}
 	directory, err := operationState(repo)

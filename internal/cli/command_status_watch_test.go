@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -311,42 +310,6 @@ func (r *recordedWatchFrames) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func writeWatchSessionFile(t *testing.T, directory string, n int, worktree, branch string, headerTime time.Time, entries ...string) string {
-	t.Helper()
-	if err := os.MkdirAll(directory, 0700); err != nil {
-		t.Fatal(err)
-	}
-	sessionID := fmt.Sprintf("22222222-3333-4444-a555-%012d", n)
-	sessionFile := filepath.Join(t.TempDir(), sessionID+".jsonl")
-	header, err := json.Marshal(map[string]any{
-		"type":      "session",
-		"version":   3,
-		"id":        sessionID,
-		"cwd":       worktree,
-		"timestamp": headerTime.UTC().Format(time.RFC3339Nano),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var body strings.Builder
-	body.Write(header)
-	body.WriteByte('\n')
-	for _, entry := range entries {
-		body.WriteString(entry)
-		body.WriteByte('\n')
-	}
-	writeSafetyFile(t, sessionFile, body.String())
-	if err := writeTaskSession(directory, n, taskSession{
-		Worktree:    worktree,
-		Branch:      branch,
-		SessionID:   &sessionID,
-		SessionFile: sessionFile,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return sessionFile
-}
-
 func appendWatchSessionEntry(t *testing.T, sessionFile, entry string) {
 	t.Helper()
 	f, err := os.OpenFile(sessionFile, os.O_WRONLY|os.O_APPEND, 0600)
@@ -371,7 +334,7 @@ func TestWatchStatusUpdateCadenceAndTransitions(t *testing.T) {
 	directory := stateDirectory(paths)
 
 	t0 := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
-	sess1 := writeWatchSessionFile(t, directory, 1, root, "refs/heads/task/example-1-a", t0,
+	sess1 := writeSessionFixture(t, directory, 1, root, "refs/heads/task/example-1-a", t0,
 		`{"type":"message","timestamp":"`+t0.Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"go test"}}]}}`,
 	)
 	lock1, err := state.TryLock(runLockPath(directory, 1))
@@ -426,7 +389,7 @@ func TestWatchStatusUpdateCadenceAndTransitions(t *testing.T) {
 				// Tool error + start second task in parallel.
 				errAt := now
 				appendWatchSessionEntry(t, sess1, `{"type":"message","timestamp":"`+errAt.Format(time.RFC3339Nano)+`","message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","isError":true,"content":"failed"}}`)
-				writeWatchSessionFile(t, directory, 2, root, "refs/heads/task/example-2-b", errAt,
+				writeSessionFixture(t, directory, 2, root, "refs/heads/task/example-2-b", errAt,
 					`{"type":"message","timestamp":"`+errAt.Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"toolCall","id":"c2","name":"codemode","arguments":{}}]}}`,
 				)
 				var err error
@@ -598,7 +561,7 @@ func TestStatusWatchInteractivePTY(t *testing.T) {
 	directory := stateDirectory(paths)
 
 	started := time.Now().Add(-1500 * time.Millisecond)
-	sess1 := writeWatchSessionFile(t, directory, 1, root, "refs/heads/task/example-1-a", started,
+	sess1 := writeSessionFixture(t, directory, 1, root, "refs/heads/task/example-1-a", started,
 		`{"type":"message","timestamp":"`+started.UTC().Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"main.go"}}]}}`,
 	)
 	lock1, err := state.TryLock(runLockPath(directory, 1))
@@ -694,7 +657,7 @@ func TestSessionActivityCacheRecoveryAndSafety(t *testing.T) {
 	t1 := t0.Add(5 * time.Second)
 	t2 := t0.Add(10 * time.Second)
 
-	sessPath := writeWatchSessionFile(t, dir, 1, worktree, "refs/heads/task/example-1-a", t0,
+	sessPath := writeSessionFixture(t, dir, 1, worktree, "refs/heads/task/example-1-a", t0,
 		`{"type":"message","timestamp":"`+t0.Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"edit"}]}}`,
 	)
 	record, err := readTaskSession(dir, 1)
@@ -755,7 +718,7 @@ func TestWatchStateCacheReuseAndInvalidation(t *testing.T) {
 	directory := stateDirectory(paths)
 
 	t0 := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
-	writeWatchSessionFile(t, directory, 1, root, "refs/heads/task/example-1-a", t0,
+	writeSessionFixture(t, directory, 1, root, "refs/heads/task/example-1-a", t0,
 		`{"type":"message","timestamp":"`+t0.Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"read"}]}}`,
 	)
 
@@ -767,7 +730,7 @@ func TestWatchStateCacheReuseAndInvalidation(t *testing.T) {
 	}
 
 	cache := newWatchStateCache(directory)
-	cache.now = func() time.Time { return time.Now().Add(state.RacyStatMargin + time.Second) }
+	cache.now = func() time.Time { return testutil.SettledAfter(nil, state.RacyStatMargin) }
 	defer cache.close()
 
 	// Initial idle collect reads directory and claim-1.json once.
@@ -855,14 +818,6 @@ func TestWatchStateCacheReuseAndInvalidation(t *testing.T) {
 	}
 }
 
-func settledAfterInfo(info os.FileInfo) time.Time {
-	base := time.Now()
-	if info != nil && info.ModTime().After(base) {
-		base = info.ModTime()
-	}
-	return base.Add(state.RacyStatMargin + time.Second)
-}
-
 func TestWatchStateCacheRacyStatGuard(t *testing.T) {
 	t.Parallel()
 	repo, root := fixture(t)
@@ -874,7 +829,7 @@ func TestWatchStateCacheRacyStatGuard(t *testing.T) {
 	directory := stateDirectory(paths)
 
 	t0 := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
-	writeWatchSessionFile(t, directory, 1, root, "refs/heads/task/example-1-a", t0,
+	writeSessionFixture(t, directory, 1, root, "refs/heads/task/example-1-a", t0,
 		`{"type":"message","timestamp":"`+t0.Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"read"}]}}`,
 	)
 
@@ -935,7 +890,7 @@ func TestWatchStateCacheRacyStatGuard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now = settledAfterInfo(chtimedInfo)
+	now = testutil.SettledAfter(chtimedInfo, state.RacyStatMargin)
 	snap = cache.collect(tasks, nil, t0.Add(3*time.Second))
 	if snap.err != nil || len(snap.tasks) != 0 {
 		t.Fatalf("settling snapshot = %+v", snap)
@@ -966,7 +921,7 @@ func TestWatchStateCacheRacyStatGuard(t *testing.T) {
 	// Re-settle, then create run-1.lock and poll within its racy window:
 	// cache invalidates, surfaces the active task, refuses to cache while fresh,
 	// then settles into zero-readdir caching once past RacyStatMargin.
-	now = settledAfterInfo(chtimedInfo)
+	now = testutil.SettledAfter(chtimedInfo, state.RacyStatMargin)
 	_ = cache.collect(tasks, nil, t0.Add(6*time.Second))
 	if cache.dirReads != 6 || cache.dirInfo == nil {
 		t.Fatalf("after re-settling: dirReads=%d dirInfo=%v, want 6/non-nil", cache.dirReads, cache.dirInfo)
@@ -995,7 +950,7 @@ func TestWatchStateCacheRacyStatGuard(t *testing.T) {
 	if cache.dirReads != 8 || cache.dirInfo != nil {
 		t.Fatalf("second racy collect: dirReads=%d dirInfo=%v, want 8/nil", cache.dirReads, cache.dirInfo)
 	}
-	now = settledAfterInfo(afterLockInfo)
+	now = testutil.SettledAfter(afterLockInfo, state.RacyStatMargin)
 	snap = cache.collect(tasks, nil, t0.Add(9*time.Second))
 	if snap.err != nil || len(snap.tasks) != 1 {
 		t.Fatalf("settled collect after lock = %+v", snap)
@@ -1039,7 +994,7 @@ func TestWatchStatusDecouplesDisplayTicksFromStatePolls(t *testing.T) {
 	directory := stateDirectory(paths)
 
 	t0 := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
-	sess1 := writeWatchSessionFile(t, directory, 1, root, "refs/heads/task/example-1-a", t0,
+	sess1 := writeSessionFixture(t, directory, 1, root, "refs/heads/task/example-1-a", t0,
 		`{"type":"message","timestamp":"`+t0.Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"read"}]}}`,
 	)
 	lock1, err := state.TryLock(runLockPath(directory, 1))
@@ -1173,7 +1128,7 @@ func TestWatchStatusCumulativeExecutionTimeAndCrashCapping(t *testing.T) {
 
 	// Task 1: active, prior elapsed 118.5s, started_at t0, old activity (>30s ago)
 	// so cumulative timer drives the 1s boundary wakeup.
-	writeWatchSessionFile(t, directory, 1, root, "refs/heads/task/example-1-a", t0.Add(-40*time.Second),
+	writeSessionFixture(t, directory, 1, root, "refs/heads/task/example-1-a", t0.Add(-40*time.Second),
 		`{"type":"message","timestamp":"`+t0.Add(-40*time.Second).Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"bash"}]}}`,
 	)
 	rec1, err := readTaskSession(directory, 1)
@@ -1195,7 +1150,7 @@ func TestWatchStatusCumulativeExecutionTimeAndCrashCapping(t *testing.T) {
 	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 2, "blocked", ""); err != nil {
 		t.Fatal(err)
 	}
-	writeWatchSessionFile(t, directory, 2, root, "refs/heads/task/example-2-b", t0,
+	writeSessionFixture(t, directory, 2, root, "refs/heads/task/example-2-b", t0,
 		`{"type":"message","timestamp":"`+t0.Format(time.RFC3339Nano)+`","message":{"role":"toolResult","toolCallId":"c2","toolName":"bash","content":"ok"}}`,
 	)
 	rec2, err := readTaskSession(directory, 2)
@@ -1214,7 +1169,7 @@ func TestWatchStatusCumulativeExecutionTimeAndCrashCapping(t *testing.T) {
 		t.Fatal(err)
 	}
 	crashStart3 := t0.Add(-10 * time.Minute)
-	writeWatchSessionFile(t, directory, 3, root, "refs/heads/task/example-3-c", crashStart3,
+	writeSessionFixture(t, directory, 3, root, "refs/heads/task/example-3-c", crashStart3,
 		`{"type":"message","timestamp":"`+crashStart3.Add(45*time.Second).Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"toolCall","id":"c3","name":"read"}]}}`,
 	)
 	rec3, err := readTaskSession(directory, 3)
@@ -1233,7 +1188,7 @@ func TestWatchStatusCumulativeExecutionTimeAndCrashCapping(t *testing.T) {
 		t.Fatal(err)
 	}
 	crashStart4 := t0.Add(-5 * time.Minute)
-	writeWatchSessionFile(t, directory, 4, root, "refs/heads/task/example-4-d", crashStart4.Add(-2*time.Minute),
+	writeSessionFixture(t, directory, 4, root, "refs/heads/task/example-4-d", crashStart4.Add(-2*time.Minute),
 		`{"type":"message","timestamp":"`+crashStart4.Add(-time.Minute).Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"text","text":"Old run output."}]}}`,
 	)
 	rec4, err := readTaskSession(directory, 4)
@@ -1247,7 +1202,7 @@ func TestWatchStatusCumulativeExecutionTimeAndCrashCapping(t *testing.T) {
 	}
 
 	// Task 5: legacy active claim with neither elapsed_ms nor started_at -> omitted.
-	writeWatchSessionFile(t, directory, 5, root, "refs/heads/task/example-5-e", t0.Add(-40*time.Second),
+	writeSessionFixture(t, directory, 5, root, "refs/heads/task/example-5-e", t0.Add(-40*time.Second),
 		`{"type":"message","timestamp":"`+t0.Add(-40*time.Second).Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"toolCall","id":"c5","name":"edit"}]}}`,
 	)
 	lock5, err := state.TryLock(runLockPath(directory, 5))

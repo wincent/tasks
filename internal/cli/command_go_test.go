@@ -131,7 +131,7 @@ func TestGoKeepsTaskWhenRunFails(t *testing.T) {
 	if err == nil || ExitCode(err) != 17 || !strings.Contains(err.Error(), "Continue with `tasks run 1`") {
 		t.Fatalf("expected Pi failure and retry instructions: %v\n%s", err, out)
 	}
-	assertStatus(t, root, "blocked")
+	assertTaskStatus(t, root, 1, "blocked")
 }
 
 func TestGoRejectsTaskReferencesWithoutCreatingTask(t *testing.T) {

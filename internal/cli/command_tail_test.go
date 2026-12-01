@@ -32,23 +32,8 @@ func assertTailArgs(t *testing.T, cwd, wantOut, wantErr string, args ...string) 
 	}
 }
 
-func writeTestSession(t *testing.T, directory string, n int, worktree, branch, text string) string {
+func assistantTextEntry(t *testing.T, text string) string {
 	t.Helper()
-	if err := os.MkdirAll(directory, 0700); err != nil {
-		t.Fatal(err)
-	}
-	sessionID := fmt.Sprintf("11111111-2222-4333-a444-%012d", n)
-	sessionFile := filepath.Join(t.TempDir(), sessionID+".jsonl")
-	header, err := json.Marshal(map[string]any{
-		"type":      "session",
-		"version":   3,
-		"id":        sessionID,
-		"cwd":       worktree,
-		"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	message, err := json.Marshal(map[string]any{
 		"type": "message",
 		"message": map[string]any{
@@ -59,16 +44,7 @@ func writeTestSession(t *testing.T, directory string, n int, worktree, branch, t
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeSafetyFile(t, sessionFile, string(header)+"\n"+string(message)+"\n")
-	if err := writeTaskSession(directory, n, taskSession{
-		Worktree:    worktree,
-		Branch:      branch,
-		SessionID:   &sessionID,
-		SessionFile: sessionFile,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return sessionFile
+	return string(message)
 }
 
 func TestTailInfersSingleActiveTask(t *testing.T) {
@@ -134,8 +110,8 @@ func TestTailInferEdgeCases(t *testing.T) {
 			t.Fatal(err)
 		}
 		directory := stateDirectory(paths)
-		writeTestSession(t, directory, 1, root, "refs/heads/task/example-1-stale", "Stale transcript.")
-		writeTestSession(t, directory, 2, root, "refs/heads/task/example-2-live", "Live transcript.")
+		writeSessionFixture(t, directory, 1, root, "refs/heads/task/example-1-stale", time.Time{}, assistantTextEntry(t, "Stale transcript."))
+		writeSessionFixture(t, directory, 2, root, "refs/heads/task/example-2-live", time.Time{}, assistantTextEntry(t, "Live transcript."))
 
 		// Without a live run lock, Status: active is treated as blocked, not active.
 		fails(t, root, "no active tasks; use `tasks tail NUMBER`", "tail")
@@ -160,8 +136,8 @@ func TestTailInferEdgeCases(t *testing.T) {
 			t.Fatal(err)
 		}
 		directory := stateDirectory(paths)
-		writeTestSession(t, directory, 1, root, "refs/heads/task/example-1-a", "First transcript.")
-		writeTestSession(t, directory, 2, root, "refs/heads/task/example-2-b", "Second transcript.")
+		writeSessionFixture(t, directory, 1, root, "refs/heads/task/example-1-a", time.Time{}, assistantTextEntry(t, "First transcript."))
+		writeSessionFixture(t, directory, 2, root, "refs/heads/task/example-2-b", time.Time{}, assistantTextEntry(t, "Second transcript."))
 		lock1, err := state.TryLock(runLockPath(directory, 1))
 		if err != nil {
 			t.Fatal(err)
@@ -190,7 +166,7 @@ func TestTailInferEdgeCases(t *testing.T) {
 			t.Fatal(err)
 		}
 		directory := stateDirectory(paths)
-		writeTestSession(t, directory, 1, root, "refs/heads/task/example-1-a", "Active transcript.")
+		writeSessionFixture(t, directory, 1, root, "refs/heads/task/example-1-a", time.Time{}, assistantTextEntry(t, "Active transcript."))
 		live, err := state.TryLock(runLockPath(directory, 1))
 		if err != nil {
 			t.Fatal(err)
@@ -220,7 +196,7 @@ func TestTailInferEdgeCases(t *testing.T) {
 			t.Fatal(err)
 		}
 		directory := stateDirectory(paths)
-		writeTestSession(t, directory, 1, root, "refs/heads/task/example-1-a", "Active transcript.")
+		writeSessionFixture(t, directory, 1, root, "refs/heads/task/example-1-a", time.Time{}, assistantTextEntry(t, "Active transcript."))
 		writeSafetyFile(t, taskSessionPath(directory, 2), "{not json")
 		live, err := state.TryLock(runLockPath(directory, 1))
 		if err != nil {
@@ -245,7 +221,7 @@ func TestTailInferEdgeCases(t *testing.T) {
 			t.Fatal(err)
 		}
 		directory := stateDirectory(paths)
-		writeTestSession(t, directory, 1, root, "", "Legacy transcript.")
+		writeSessionFixture(t, directory, 1, root, "", time.Time{}, assistantTextEntry(t, "Legacy transcript."))
 		lock, err := state.TryLock(taskLockPath(directory, store.Prefix("EXAMPLE"), 1))
 		if err != nil {
 			t.Fatal(err)

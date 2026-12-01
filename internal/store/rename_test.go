@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func literalDirNames(t *testing.T, dir string) []string {
@@ -22,29 +23,6 @@ func literalDirNames(t *testing.T, dir string) []string {
 		names = append(names, entry.Name())
 	}
 	return names
-}
-
-func hasLiteralEntry(t *testing.T, dir, name string) bool {
-	t.Helper()
-	for _, entry := range literalDirNames(t, dir) {
-		if entry == name {
-			return true
-		}
-	}
-	return false
-}
-
-func isCaseInsensitiveDir(t *testing.T, dir string) bool {
-	t.Helper()
-	probe := filepath.Join(dir, "CaseProbe.tmp")
-	mustWrite(t, probe, []byte("x"))
-	defer os.Remove(probe)
-	a, err := os.Lstat(probe)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := os.Lstat(filepath.Join(dir, "caseprobe.tmp"))
-	return err == nil && os.SameFile(a, b)
 }
 
 func TestInstallTaskRenameRollbackNonAlias(t *testing.T) {
@@ -146,7 +124,7 @@ func TestInstallTaskRenameRollbackAlias(t *testing.T) {
 				if err != nil {
 					t.Fatalf("installTaskRename() unexpected error: %v", err)
 				}
-				if !hasLiteralEntry(t, root, dstName) {
+				if !testutil.HasLiteralEntry(t, root, dstName) {
 					t.Fatalf("missing literal destination %q in %v", dstName, literalDirNames(t, root))
 				}
 			} else if err == nil {
@@ -156,10 +134,10 @@ func TestInstallTaskRenameRollbackAlias(t *testing.T) {
 			if err := installed.rollback(); err != nil {
 				t.Fatalf("rollback() failed: %v", err)
 			}
-			if !hasLiteralEntry(t, root, srcName) {
+			if !testutil.HasLiteralEntry(t, root, srcName) {
 				t.Fatalf("missing literal source %q after rollback in %v", srcName, literalDirNames(t, root))
 			}
-			if hasLiteralEntry(t, root, dstName) {
+			if testutil.HasLiteralEntry(t, root, dstName) {
 				t.Fatalf("destination %q remained after rollback in %v", dstName, literalDirNames(t, root))
 			}
 			for _, name := range literalDirNames(t, root) {
@@ -224,7 +202,7 @@ func TestSessionRenameTaskAndCaseOnly(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("case-only rename failed: %v", err)
 		}
-		if !hasLiteralEntry(t, st.Path, caseName) || hasLiteralEntry(t, st.Path, "EXAMPLE-1 Old Title.md") {
+		if !testutil.HasLiteralEntry(t, st.Path, caseName) || testutil.HasLiteralEntry(t, st.Path, "EXAMPLE-1 Old Title.md") {
 			t.Fatalf("unexpected entries after case-only rename: %v", literalDirNames(t, st.Path))
 		}
 		if got := string(mustRead(t, filepath.Join(st.Path, caseName))); got != caseContent {
@@ -257,7 +235,7 @@ func TestSessionRenameCollisionsAndDirtyRejected(t *testing.T) {
 	}
 
 	// Collision with a distinct existing file on case-insensitive FS (lowercase prefix).
-	if isCaseInsensitiveDir(t, st.Path) {
+	if testutil.IsCaseInsensitiveDir(t, st.Path) {
 		blocker := filepath.Join(st.Path, "example-1 second.md")
 		mustWrite(t, blocker, []byte("keep me\n"))
 		withSession(t, repo, func(session *Session) {

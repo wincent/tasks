@@ -8,22 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/wincent/tasks/internal/process"
-	"github.com/wincent/tasks/internal/store"
 	"github.com/wincent/tasks/internal/testutil"
 )
-
-func assertTaskStatus(t *testing.T, root string, n int, want string) {
-	t.Helper()
-	actual, err := store.Status(run(t, root, "show", strconv.Itoa(n), "--raw"))
-	if err != nil || actual != want {
-		t.Fatalf("task %d status = %q, want %q: %v", n, actual, want, err)
-	}
-}
 
 func TestRunMultipleTasksInOrder(t *testing.T) {
 	t.Parallel()

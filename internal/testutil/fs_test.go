@@ -1,0 +1,67 @@
+package testutil
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestHasLiteralEntry(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "MixedCase.txt"), []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !HasLiteralEntry(t, dir, "MixedCase.txt") {
+		t.Fatal("HasLiteralEntry returned false for exact match")
+	}
+	if HasLiteralEntry(t, dir, "mixedcase.txt") {
+		t.Fatal("HasLiteralEntry returned true for different-case name")
+	}
+	if HasLiteralEntry(t, dir, "missing.txt") {
+		t.Fatal("HasLiteralEntry returned true for missing entry")
+	}
+}
+
+func TestIsCaseInsensitiveDirCleansUpProbe(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	_ = IsCaseInsensitiveDir(t, dir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("IsCaseInsensitiveDir left probe entries behind: %v", entries)
+	}
+}
+
+func TestSettledAfter(t *testing.T) {
+	t.Parallel()
+	margin := 100 * time.Millisecond
+
+	before := time.Now()
+	gotNil := SettledAfter(nil, margin)
+	if !gotNil.After(before.Add(margin)) {
+		t.Fatalf("SettledAfter(nil) = %v, want after %v", gotNil, before.Add(margin))
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "future.txt")
+	if err := os.WriteFile(path, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(5 * time.Minute).Truncate(time.Second)
+	if err := os.Chtimes(path, future, future); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotFuture := SettledAfter(info, margin)
+	if !gotFuture.After(info.ModTime().Add(margin)) {
+		t.Fatalf("SettledAfter(future) = %v, want after %v", gotFuture, info.ModTime().Add(margin))
+	}
+}

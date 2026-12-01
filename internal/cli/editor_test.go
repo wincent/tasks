@@ -93,22 +93,28 @@ type editorTestFixture struct {
 	env     []string
 }
 
-func editorFixture(t *testing.T) editorTestFixture {
+func editorEnv(t *testing.T) (capture, visual string, env []string) {
 	t.Helper()
-	repo, root := fixture(t)
 	binary, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	capture := filepath.Join(t.TempDir(), "capture.json")
-	visual := "'" + strings.ReplaceAll(binary, "'", "'\\''") + "' --flag 'argument with spaces'"
-	env := withEnv(nil,
+	capture = filepath.Join(t.TempDir(), "capture.json")
+	visual = "'" + strings.ReplaceAll(binary, "'", "'\\''") + "' --flag 'argument with spaces'"
+	env = withEnv(nil,
 		"TASK_TEST_EDITOR_HELPER=1",
 		"TASK_TEST_CAPTURE="+capture,
 		"VISUAL="+visual,
 		"EDITOR=/nonexistent/editor",
 		"TASK_TEST_CONTENT=Description from editor.\n\n- Criterion\n",
 	)
+	return capture, visual, env
+}
+
+func editorFixture(t *testing.T) editorTestFixture {
+	t.Helper()
+	repo, root := fixture(t)
+	capture, visual, env := editorEnv(t)
 	return editorTestFixture{repo: repo, root: root, capture: capture, visual: visual, env: env}
 }
 
@@ -280,25 +286,6 @@ func uiAbsent(t *testing.T, path string) {
 	}
 }
 
-func uiStage(t *testing.T, tasks *store.Store, path, content string) {
-	t.Helper()
-	head, err := tasks.Repository.Head()
-	if err != nil {
-		t.Fatal(err)
-	}
-	blob, err := tasks.Repository.WriteBlob([]byte(content))
-	if err != nil {
-		t.Fatal(err)
-	}
-	temp := filepath.Join(tasks.Paths.GitDir, "ui-fixture-index")
-	if err := tasks.Repository.EditIndexFile(temp, head.ID, []git.TreeEdit{{Path: filepath.Base(path), ID: blob, Mode: 0100644}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(temp, filepath.Join(tasks.Paths.GitDir, "index")); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestEditorOracleSelectedFileAndLinkedCheckout(t *testing.T) {
 	t.Parallel()
 	for _, ticket := range []string{"1", "linked"} {
@@ -318,7 +305,8 @@ func TestEditorOracleSelectedFileAndLinkedCheckout(t *testing.T) {
 			otherCommitted := string(uiBytes(t, other))
 			staged := otherCommitted + "\nStaged change\n"
 			unstaged := staged + "\nUnstaged change\n"
-			uiStage(t, tasks, other, staged)
+			writeSafetyFile(t, other, staged)
+			stageFixtureFiles(t, tasks.Repository, filepath.Base(other))
 			writeSafetyFile(t, other, unstaged)
 			beforeIndex, err := tasks.Repository.IndexEntries()
 			if err != nil {

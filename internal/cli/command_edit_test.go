@@ -8,34 +8,8 @@ import (
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/store"
+	"github.com/wincent/tasks/internal/testutil"
 )
-
-func hasLiteralFile(t *testing.T, dir, name string) bool {
-	t.Helper()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, entry := range entries {
-		if entry.Name() == name {
-			return true
-		}
-	}
-	return false
-}
-
-func isCaseInsensitivePath(t *testing.T, dir string) bool {
-	t.Helper()
-	probe := filepath.Join(dir, "CaseProbe.tmp")
-	writeSafetyFile(t, probe, "x")
-	defer os.Remove(probe)
-	a, err := os.Lstat(probe)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := os.Lstat(filepath.Join(dir, "caseprobe.tmp"))
-	return err == nil && os.SameFile(a, b)
-}
 
 func TestEditNonInteractiveTitleBodyAndBodyFile(t *testing.T) {
 	t.Parallel()
@@ -394,7 +368,7 @@ func TestEditNonInteractiveDirtyWorktreeAndCollisions(t *testing.T) {
 
 	// On case-insensitive filesystems, a distinct file whose name collides by
 	// case must be preserved and the rename refused.
-	if isCaseInsensitivePath(t, metadata) {
+	if testutil.IsCaseInsensitiveDir(t, metadata) {
 		blocker := filepath.Join(metadata, "example-1 target.md")
 		writeSafetyFile(t, blocker, "unrelated file\n")
 		fails(t, root, "destination path already exists", "edit", "1", "--title", "Target")
@@ -426,7 +400,7 @@ func TestEditNonInteractiveCaseOnlyRename(t *testing.T) {
 	if got := fixtureRevision(t, repo, store.Branch+"^"); got != before {
 		t.Fatalf("case-only rename should create one commit")
 	}
-	if !hasLiteralFile(t, metadata, "EXAMPLE-1 mixed case title.md") || hasLiteralFile(t, metadata, "EXAMPLE-1 Mixed Case Title.md") {
+	if !testutil.HasLiteralEntry(t, metadata, "EXAMPLE-1 mixed case title.md") || testutil.HasLiteralEntry(t, metadata, "EXAMPLE-1 Mixed Case Title.md") {
 		t.Fatalf("unexpected directory entries after case-only rename")
 	}
 	if shown := run(t, root, "show", "1", "--raw"); !strings.HasPrefix(shown, "# EXAMPLE-1: mixed case title\n") {
@@ -447,7 +421,7 @@ func TestEditNonInteractiveCaseOnlyRename(t *testing.T) {
 	if got := fixtureRevision(t, repo, store.Branch+"^"); got != mid {
 		t.Fatalf("combined case-only rename should create one commit")
 	}
-	if !hasLiteralFile(t, metadata, "EXAMPLE-1 MIXED CASE TITLE.md") {
+	if !testutil.HasLiteralEntry(t, metadata, "EXAMPLE-1 MIXED CASE TITLE.md") {
 		t.Fatalf("missing literal upper-case file")
 	}
 	shown := run(t, root, "show", "1", "--raw")

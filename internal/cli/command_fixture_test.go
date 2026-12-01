@@ -3,8 +3,11 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -259,6 +262,53 @@ func captureTerminalEnv(t *testing.T, root string, shared bool, env []string, ar
 	}
 	err := Run(ctx, root, args, streams)
 	return readTTY(), diagnostic.String(), err
+}
+
+func assertTaskStatus(t *testing.T, root string, n int, want string) {
+	t.Helper()
+	actual, err := store.Status(run(t, root, "show", strconv.Itoa(n), "--raw"))
+	if err != nil || actual != want {
+		t.Fatalf("task %d status = %q, want %q: %v", n, actual, want, err)
+	}
+}
+
+func writeSessionFixture(t *testing.T, directory string, n int, worktree, branch string, headerTime time.Time, entries ...string) string {
+	t.Helper()
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if headerTime.IsZero() {
+		headerTime = time.Now()
+	}
+	sessionID := fmt.Sprintf("22222222-3333-4444-a555-%012d", n)
+	sessionFile := filepath.Join(t.TempDir(), sessionID+".jsonl")
+	header, err := json.Marshal(map[string]any{
+		"type":      "session",
+		"version":   3,
+		"id":        sessionID,
+		"cwd":       worktree,
+		"timestamp": headerTime.UTC().Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body strings.Builder
+	body.Write(header)
+	body.WriteByte('\n')
+	for _, entry := range entries {
+		body.WriteString(entry)
+		body.WriteByte('\n')
+	}
+	writeSafetyFile(t, sessionFile, body.String())
+	if err := writeTaskSession(directory, n, taskSession{
+		Worktree:    worktree,
+		Branch:      branch,
+		SessionID:   &sessionID,
+		SessionFile: sessionFile,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return sessionFile
 }
 
 func uiTerminalEnv(t *testing.T, root string, env []string, args ...string) (string, string, error) {

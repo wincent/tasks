@@ -89,7 +89,7 @@ func TestHookDisabledOnEmptyHooksPath(t *testing.T) {
 		if len(called) != 0 {
 			t.Fatalf("merge unexpectedly invoked commands with empty core.hooksPath: %q", called)
 		}
-		assertStatus(t, root, "merged")
+		assertTaskStatus(t, root, 1, "merged")
 	})
 }
 

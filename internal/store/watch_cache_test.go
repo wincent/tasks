@@ -10,6 +10,7 @@ import (
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/state"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestInspectorRefWitnessCacheAndInvalidation(t *testing.T) {
@@ -176,7 +177,7 @@ func TestScanCacheSummariesAndInvalidation(t *testing.T) {
 	defer st.Close()
 
 	cache := ScanCache{
-		now: func() time.Time { return time.Now().Add(state.RacyStatMargin + time.Second) },
+		now: func() time.Time { return testutil.SettledAfter(nil, state.RacyStatMargin) },
 	}
 
 	// Initial scan reads the directory once and both files once.
@@ -315,14 +316,6 @@ func TestScanCacheSummariesAndInvalidation(t *testing.T) {
 	}
 }
 
-func settledAfter(info os.FileInfo) time.Time {
-	base := time.Now()
-	if info != nil && info.ModTime().After(base) {
-		base = info.ModTime()
-	}
-	return base.Add(state.RacyStatMargin + time.Second)
-}
-
 func TestScanCacheRacyStatGuard(t *testing.T) {
 	t.Parallel()
 	repo := emptyRepository(t)
@@ -397,7 +390,7 @@ func TestScanCacheRacyStatGuard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now = settledAfter(chtimedInfo)
+	now = testutil.SettledAfter(chtimedInfo, state.RacyStatMargin)
 	got, err = cache.ScanSummaries(st)
 	if err != nil || len(got) != 1 {
 		t.Fatalf("settling scan = (%+v, %v)", got, err)
@@ -428,7 +421,7 @@ func TestScanCacheRacyStatGuard(t *testing.T) {
 
 	// Re-settle, then add a new file and poll within its racy window: cache
 	// invalidates immediately, does not cache while fresh, then re-settles.
-	now = settledAfter(chtimedInfo)
+	now = testutil.SettledAfter(chtimedInfo, state.RacyStatMargin)
 	if _, err := cache.ScanSummaries(st); err != nil {
 		t.Fatal(err)
 	}
@@ -458,7 +451,7 @@ func TestScanCacheRacyStatGuard(t *testing.T) {
 	if cache.dirReads != 8 || cache.dirInfo != nil {
 		t.Fatalf("second racy poll after add: dirReads=%d dirInfo=%v, want 8/nil", cache.dirReads, cache.dirInfo)
 	}
-	now = settledAfter(afterAddInfo)
+	now = testutil.SettledAfter(afterAddInfo, state.RacyStatMargin)
 	got, err = cache.ScanSummaries(st)
 	if err != nil || len(got) != 2 {
 		t.Fatalf("settled poll after add = (%+v, %v)", got, err)
@@ -588,7 +581,7 @@ func TestScanCacheFileRacyStatGuard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now = settledAfter(chtimedInfo)
+	now = testutil.SettledAfter(chtimedInfo, state.RacyStatMargin)
 	got, err = cache.ScanSummaries(st)
 	if err != nil || len(got) != 1 || got[0].Status != "done" {
 		t.Fatalf("settling file scan = (%+v, %v)", got, err)
@@ -620,7 +613,7 @@ func TestScanCacheFileRacyStatGuard(t *testing.T) {
 	// Re-settle, then apply another same-size in-place status edit and poll
 	// within its racy window: stale cache entry is evicted immediately, new
 	// status is read, remains uncached while racy, and re-settles cleanly.
-	now = settledAfter(chtimedInfo)
+	now = testutil.SettledAfter(chtimedInfo, state.RacyStatMargin)
 	got, err = cache.ScanSummaries(st)
 	if err != nil || len(got) != 1 || got[0].Status != "done" {
 		t.Fatalf("re-settling file scan = (%+v, %v)", got, err)
@@ -650,7 +643,7 @@ func TestScanCacheFileRacyStatGuard(t *testing.T) {
 	if _, cached := cache.files[taskName]; cache.fileReads != 10 || cached {
 		t.Fatalf("after second racy post-revert scan: fileReads=%d cached=%v, want 10/false", cache.fileReads, cached)
 	}
-	now = settledAfter(revertedInfo)
+	now = testutil.SettledAfter(revertedInfo, state.RacyStatMargin)
 	got, err = cache.ScanSummaries(st)
 	if err != nil || len(got) != 1 || got[0].Status != "open" {
 		t.Fatalf("settled post-revert scan = (%+v, %v)", got, err)
