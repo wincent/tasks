@@ -1,6 +1,6 @@
 # TASKS-160: Consolidate duplicated filesystem, racy-stat, index-edit, editor, and session test helpers
 
-Status: active
+Status: merged
 
 ## Description
 
