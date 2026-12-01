@@ -1,6 +1,6 @@
 # TASKS-175: Check worktree, history, and task-lock preconditions before opening editors and retain drafts on failure
 
-Status: active
+Status: blocked
 
 ## Description
 
