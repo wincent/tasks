@@ -1,6 +1,6 @@
 # TASKS-147: Eliminate per-entry cgo loops and double index parsing in Status, readableDirectories, and index flag audits
 
-Status: open
+Status: active
 
 ## Description
 
