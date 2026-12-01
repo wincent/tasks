@@ -120,14 +120,18 @@ func (s *Session) observedNumbers(prefix Prefix) ([]int, error) {
 		if err != nil {
 			return nil, err
 		}
-		id, err := s.Repository.ResolveCommit(name)
+		var id git.ID
+		if ref.Symbolic == "" {
+			id, err = s.Repository.PeelCommit(ref.ID)
+		} else {
+			id, err = s.Repository.ResolveCommit(name)
+		}
 		if err != nil {
 			return nil, err
 		}
-		_ = ref
 		tips = append(tips, id)
 	}
-	history, err := s.Repository.HistoryPaths(tips, archiveDirectory, 2)
+	history, err := s.Repository.HistoryPathsUnsorted(tips, archiveDirectory, 2)
 	if err != nil {
 		return nil, err
 	}

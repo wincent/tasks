@@ -2,11 +2,14 @@ package git
 
 import (
 	"bytes"
+	"compress/zlib"
+	"crypto/sha1"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -83,6 +86,91 @@ func TestHeadAndRevisionResolution(t *testing.T) {
 		if _, err := r.ResolveCommit(expression); err == nil {
 			t.Fatalf("accepted %q", expression)
 		}
+	}
+}
+
+func writeLooseTag(t *testing.T, commonDir string, target ID, targetType, name string) ID {
+	t.Helper()
+	body := fmt.Sprintf("object %s\ntype %s\ntag %s\ntagger Test <test@example.invalid> 1700000000 +0000\n\nannotated tag\n", target, targetType, name)
+	raw := append([]byte(fmt.Sprintf("tag %d\x00", len(body))), body...)
+	id := ID(sha1.Sum(raw))
+	hex := id.String()
+	objectPath := filepath.Join(commonDir, "objects", hex[:2], hex[2:])
+	if err := os.MkdirAll(filepath.Dir(objectPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var compressed bytes.Buffer
+	zw := zlib.NewWriter(&compressed)
+	if _, err := zw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, objectPath, compressed.Bytes())
+	return id
+}
+
+func TestPeelCommit(t *testing.T) {
+	t.Parallel()
+	r, _ := fixture(t, false)
+	paths, err := r.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err := r.WriteBlob([]byte("hello\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := r.WriteTree([]TreeEntry{{Name: "hello.txt", ID: blob, Mode: 0100644}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitID, err := r.WriteCommit(tree, nil, testSignature, testSignature, "commit\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tagToCommit := writeLooseTag(t, paths.CommonDir, commitID, "commit", "v1")
+	nestedTag := writeLooseTag(t, paths.CommonDir, tagToCommit, "tag", "v1-nested")
+	tagToBlob := writeLooseTag(t, paths.CommonDir, blob, "blob", "blob-tag")
+
+	for name, input := range map[string]ID{
+		"commit":     commitID,
+		"tag":        tagToCommit,
+		"nested-tag": nestedTag,
+	} {
+		got, err := r.PeelCommit(input)
+		if err != nil || got != commitID {
+			t.Fatalf("PeelCommit(%s): got %s err=%v, want %s", name, got, err, commitID)
+		}
+	}
+
+	for name, input := range map[string]ID{
+		"blob":        blob,
+		"tree":        tree,
+		"tag-to-blob": tagToBlob,
+	} {
+		if _, err := r.PeelCommit(input); err == nil {
+			t.Fatalf("PeelCommit(%s): expected error for non-commit", name)
+		}
+	}
+
+	for name, input := range map[string]ID{
+		"zero":    {},
+		"missing": {1},
+	} {
+		if _, err := r.PeelCommit(input); !HasCode(err, NotFound) {
+			t.Fatalf("PeelCommit(%s): got err=%v, want NotFound", name, err)
+		}
+	}
+
+	closed, err := Open(paths.GitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed.Close()
+	if _, err := closed.PeelCommit(commitID); !errors.Is(err, ErrClosed) {
+		t.Fatalf("PeelCommit on closed repo: got %v, want ErrClosed", err)
 	}
 }
 
@@ -592,6 +680,22 @@ func TestHistoryPathsSubtreesAndDeduplication(t *testing.T) {
 	var nativeErr *Error
 	if !errors.As(err, &nativeErr) || nativeErr.Code != NotFound || nativeErr.Message == "" {
 		t.Fatalf("invalid tip error: %#v", err)
+	}
+
+	// HistoryPathsUnsorted returns the same deduplicated set without sorting.
+	unsorted, err := r.HistoryPathsUnsorted([]ID{c4}, "archive", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(unsorted)
+	if !reflect.DeepEqual(unsorted, want) {
+		t.Fatalf("unsorted depth 2:\ngot:  %v\nwant: %v", unsorted, want)
+	}
+	if empty, err := r.HistoryPathsUnsorted(nil, "archive", 2); err != nil || len(empty) != 0 {
+		t.Fatalf("unsorted empty tips: %v %v", empty, err)
+	}
+	if _, err := r.HistoryPathsUnsorted([]ID{{1}}, "archive", 2); !HasCode(err, NotFound) {
+		t.Fatalf("unsorted invalid tip: %v", err)
 	}
 }
 

@@ -2,6 +2,9 @@ package store
 
 import (
 	"bytes"
+	"compress/zlib"
+	"crypto/sha1"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -183,6 +186,100 @@ func TestEnsureObstructionAndFreshRevalidation(t *testing.T) {
 		}
 		if err == nil {
 			t.Fatal("cached history validity")
+		}
+	})
+}
+
+func writeLooseTagObject(t *testing.T, commonDir string, target git.ID, targetType, name string) git.ID {
+	t.Helper()
+	body := fmt.Sprintf("object %s\ntype %s\ntag %s\ntagger Test <test@example.invalid> 1700000000 +0000\n\nannotated tag\n", target, targetType, name)
+	raw := append([]byte(fmt.Sprintf("tag %d\x00", len(body))), body...)
+	id := git.ID(sha1.Sum(raw))
+	hex := id.String()
+	objectPath := filepath.Join(commonDir, "objects", hex[:2], hex[2:])
+	if err := os.MkdirAll(filepath.Dir(objectPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var compressed bytes.Buffer
+	zw := zlib.NewWriter(&compressed)
+	if _, err := zw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, objectPath, compressed.Bytes())
+	return id
+}
+
+func TestNumberingPeelsDirectRefsAndResolvesSymbolicRefs(t *testing.T) {
+	t.Parallel()
+	repo := emptyRepository(t)
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err := repo.WriteBlob([]byte("# EXAMPLE-41: Tagged\n\nStatus: open\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree41, err := repo.WriteTree([]git.TreeEntry{{Name: "EXAMPLE-41 Tagged.md", ID: blob, Mode: 0100644}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit41, err := repo.WriteCommit(tree41, nil, signature, signature, "task 41\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree57, err := repo.WriteTree([]git.TreeEntry{{Name: "EXAMPLE-57 Symbolic.md", ID: blob, Mode: 0100644}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit57, err := repo.WriteCommit(tree57, nil, signature, signature, "task 57\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Configure two remotes: "tagged" has a direct ref pointing to an annotated
+	// tag object; "sym" has a symbolic remote-tracking ref pointing to a branch.
+	if err := repo.SetLocalConfig("remote.tagged.url", "https://example.invalid/tagged.git"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetLocalConfig("remote.sym.url", "https://example.invalid/sym.git"); err != nil {
+		t.Fatal(err)
+	}
+	tagID := writeLooseTagObject(t, paths.CommonDir, commit41, "commit", "tasks-tag")
+	writeLooseRef := func(name, content string) {
+		t.Helper()
+		full := filepath.Join(paths.CommonDir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, full, []byte(content+"\n"))
+	}
+	writeLooseRef("refs/remotes/tagged/tasks", tagID.String())
+
+	withSession(t, repo, func(s *Session) {
+		n, err := s.NextTaskNumber("EXAMPLE")
+		if err != nil || n != 42 {
+			t.Fatalf("annotated tag remote ref: got %d, %v; want 42", n, err)
+		}
+	})
+
+	publish(t, repo, "refs/heads/sym-target", commit57, git.ID{})
+	writeLooseRef("refs/remotes/sym/tasks", "ref: refs/heads/sym-target")
+
+	withSession(t, repo, func(s *Session) {
+		n, err := s.NextTaskNumber("EXAMPLE")
+		if err != nil || n != 58 {
+			t.Fatalf("symbolic remote ref: got %d, %v; want 58", n, err)
+		}
+	})
+
+	// Direct ref pointing to a non-commit (blob) must still fail.
+	writeLooseRef("refs/remotes/tagged/tasks", blob.String())
+	withSession(t, repo, func(s *Session) {
+		if _, err := s.NextTaskNumber("EXAMPLE"); err == nil {
+			t.Fatal("expected error for direct ref pointing to blob")
 		}
 	})
 }

@@ -275,6 +275,32 @@ func (r *Repository) ResolveCommit(revision string) (ID, error) {
 	return result, err
 }
 
+// PeelCommit validates that id refers to a commit or an annotated tag chain
+// peeling to a commit, without refreshing repository configuration.
+func (r *Repository) PeelCommit(id ID) (ID, error) {
+	var result ID
+	err := r.callNative("peel commit", false, func(repo *C.git_repository) error {
+		oid := nativeID(id)
+		var object *C.git_object
+		if err := nativeError("lookup object", C.git_object_lookup(&object, repo, &oid, C.GIT_OBJECT_ANY)); err != nil {
+			return err
+		}
+		defer C.git_object_free(object)
+		if C.git_object_type(object) == C.GIT_OBJECT_COMMIT {
+			result = objectID(C.git_object_id(object))
+			return nil
+		}
+		var commit *C.git_object
+		if err := nativeError("peel commit", C.git_object_peel(&commit, object, C.GIT_OBJECT_COMMIT)); err != nil {
+			return err
+		}
+		defer C.git_object_free(commit)
+		result = objectID(C.git_object_id(commit))
+		return nil
+	})
+	return result, err
+}
+
 // referenceGlob turns a literal reference prefix into a libgit2 wildmatch glob.
 // It escapes glob metacharacters so prefixes are matched literally, and limits
 // libgit2's loose-ref directory shortcut to canonical top-level namespaces so
