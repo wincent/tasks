@@ -598,3 +598,83 @@ func TestWorkingTopicsWideStoreFallbackPreservesStorageExclusionAndFlags(t *test
 		t.Fatalf("dirty wide workingTopics = %v (reads=%d), want %v (reads=3)", working, reads, want)
 	}
 }
+
+func TestValidTopicAndTopicHeaderRejectControlCharacters(t *testing.T) {
+	t.Parallel()
+	for _, valid := range []string{"main", "feature/export", "feature/café"} {
+		if !ValidTopic(valid) {
+			t.Errorf("ValidTopic(%q) = false; want true", valid)
+		}
+		if !ValidTargetBranch(valid) {
+			t.Errorf("ValidTargetBranch(%q) = false; want true", valid)
+		}
+		got, err := Topic("# EXAMPLE-1: Title\n\nStatus: open\nTopic: " + valid + "\n")
+		if err != nil || got != valid {
+			t.Errorf("Topic(%q) = %q, %v; want %q, nil", valid, got, err, valid)
+		}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		topic string
+	}{
+		{"c0-nul", "feature/a\x00b"},
+		{"c0-bel", "feature/a\ab"},
+		{"c0-bs", "feature/a\bb"},
+		{"c0-tab", "feature/a\tb"},
+		{"c0-lf", "feature/a\nb"},
+		{"c0-vt", "feature/a\vb"},
+		{"c0-ff", "feature/a\fb"},
+		{"c0-cr", "feature/a\rb"},
+		{"c0-esc", "feature/a\x1b[31mb"},
+		{"del", "feature/a\x7fb"},
+		{"c1-pad", "feature/a\u0080b"},
+		{"c1-nel", "feature/a\u0085b"},
+		{"c1-csi", "feature/a\u009b31mb"},
+		{"c1-st", "feature/a\u009cb"},
+		{"c1-osc", "feature/a\u009d0;title\u009cb"},
+		{"c1-apc", "feature/a\u009fb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if ValidTopic(tc.topic) {
+				t.Errorf("ValidTopic(%q) = true; want false", tc.topic)
+			}
+			if ValidTargetBranch(tc.topic) {
+				t.Errorf("ValidTargetBranch(%q) = true; want false", tc.topic)
+			}
+			if !strings.Contains(tc.topic, "\n") {
+				if got, err := Topic("# EXAMPLE-1: Title\n\nStatus: open\nTopic: " + tc.topic + "\n"); err == nil {
+					t.Errorf("Topic(%q) accepted %q; want error", tc.topic, got)
+				}
+			}
+		})
+	}
+}
+
+func TestWorkingTopicsRejectsC1ControlInTopicHeader(t *testing.T) {
+	t.Parallel()
+	repo := emptyRepository(t)
+	seedLocalTasks(t, repo)
+
+	var tasksPath string
+	withSession(t, repo, func(session *Session) {
+		opened, err := session.Ensure()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tasksPath = opened.Path
+		opened.Close()
+	})
+
+	tasks, err := Inspect(repo, "EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tasks.Close()
+
+	mustWrite(t, filepath.Join(tasksPath, "EXAMPLE-1 Evil.md"), []byte("# EXAMPLE-1: Evil\n\nStatus: open\nTopic: feature/\u009b31mevil\n"))
+	if _, err := tasks.WorkingTopics(); err == nil || !strings.Contains(err.Error(), "Topic: BRANCH") {
+		t.Fatalf("WorkingTopics() with C1 control topic = %v; want Topic validation error", err)
+	}
+}

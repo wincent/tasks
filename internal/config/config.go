@@ -338,8 +338,13 @@ func Parse(data []byte) (Config, error) {
 			if !hasValue || strings.TrimSpace(value) == "" {
 				return Config{}, fmt.Errorf("line %d: model alias %q requires a nonempty value", lineNo, key)
 			}
-			if strings.ContainsAny(value, "\x00\n\r") {
+			if strings.ContainsAny(value, "\n\r") {
 				return Config{}, fmt.Errorf("line %d: model alias %q value must be a single line", lineNo, key)
+			}
+			for _, r := range value {
+				if unicode.IsControl(r) {
+					return Config{}, fmt.Errorf("line %d: model alias %q value contains unsupported control character 0x%02x", lineNo, key, r)
+				}
 			}
 			if aliases == nil {
 				aliases = make(map[string]string)
@@ -396,8 +401,8 @@ func validateAliasName(name string) error {
 		if r == ':' {
 			return fmt.Errorf("invalid model alias %q: must not contain ':'", name)
 		}
-		if r == 0 {
-			return fmt.Errorf("invalid model alias %q: must not contain NUL", name)
+		if unicode.IsControl(r) {
+			return fmt.Errorf("invalid model alias %q: unsupported control character 0x%02x", name, r)
 		}
 	}
 	return nil

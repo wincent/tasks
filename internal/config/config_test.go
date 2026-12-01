@@ -243,6 +243,34 @@ func TestParseErrors(t *testing.T) {
 				{"C1 CSI control", []byte("models:\n  aliases:\n    sol: foo\u009b31mbar\n"), "line 3:", "control character"},
 				{"C1 OSC control", []byte("models:\n  aliases:\n    sol: foo\u009d0;title\u009cbar\n"), "line 3:", "control character"},
 				{"C1 NEL control", []byte("models:\n  aliases:\n    sol: foo\u0085bar\n"), "line 3:", "control character"},
+				{"alias key raw C1 CSI", []byte("models:\n  aliases:\n    sol\u009b31m: foo\n"), "line 3:", "control character"},
+				{"alias key escaped NUL", []byte("models:\n  aliases:\n    \"sol\\0\": foo\n"), "line 3:", "unsupported control character 0x00"},
+				{"alias key escaped BEL", []byte("models:\n  aliases:\n    \"sol\\a\": foo\n"), "line 3:", "unsupported control character 0x07"},
+				{"alias key escaped BS", []byte("models:\n  aliases:\n    \"sol\\b\": foo\n"), "line 3:", "unsupported control character 0x08"},
+				{"alias key escaped VT", []byte("models:\n  aliases:\n    \"sol\\v\": foo\n"), "line 3:", "must not contain whitespace"},
+				{"alias key escaped FF", []byte("models:\n  aliases:\n    \"sol\\f\": foo\n"), "line 3:", "must not contain whitespace"},
+				{"alias key escaped ESC", []byte("models:\n  aliases:\n    \"sol\\e\": foo\n"), "line 3:", "unsupported control character 0x1b"},
+				{"alias key escaped hex ESC", []byte("models:\n  aliases:\n    \"sol\\x1b\": foo\n"), "line 3:", "unsupported control character 0x1b"},
+				{"alias key escaped hex DEL", []byte("models:\n  aliases:\n    \"sol\\x7f\": foo\n"), "line 3:", "unsupported control character 0x7f"},
+				{"alias key escaped hex C1 CSI", []byte("models:\n  aliases:\n    \"sol\\x9b31m\": foo\n"), "line 3:", "unsupported control character 0x9b"},
+				{"alias key escaped u009b", []byte("models:\n  aliases:\n    \"sol\\u009b31m\": foo\n"), "line 3:", "unsupported control character 0x9b"},
+				{"alias key escaped u009d", []byte("models:\n  aliases:\n    \"sol\\u009d0;title\\u009c\": foo\n"), "line 3:", "unsupported control character 0x9d"},
+				{"alias key escaped U0000009b", []byte("models:\n  aliases:\n    \"sol\\U0000009b31m\": foo\n"), "line 3:", "unsupported control character 0x9b"},
+				{"alias value escaped NUL", []byte("models:\n  aliases:\n    sol: \"foo\\0bar\"\n"), "line 3:", "unsupported control character 0x00"},
+				{"alias value escaped BEL", []byte("models:\n  aliases:\n    sol: \"foo\\abar\"\n"), "line 3:", "unsupported control character 0x07"},
+				{"alias value escaped BS", []byte("models:\n  aliases:\n    sol: \"foo\\bbar\"\n"), "line 3:", "unsupported control character 0x08"},
+				{"alias value escaped TAB", []byte("models:\n  aliases:\n    sol: \"foo\\tbar\"\n"), "line 3:", "unsupported control character 0x09"},
+				{"alias value raw TAB in double quotes", []byte("models:\n  aliases:\n    sol: \"foo\tbar\"\n"), "line 3:", "unsupported control character 0x09"},
+				{"alias value raw TAB in single quotes", []byte("models:\n  aliases:\n    sol: 'foo\tbar'\n"), "line 3:", "unsupported control character 0x09"},
+				{"alias value escaped VT", []byte("models:\n  aliases:\n    sol: \"foo\\vbar\"\n"), "line 3:", "unsupported control character 0x0b"},
+				{"alias value escaped FF", []byte("models:\n  aliases:\n    sol: \"foo\\fbar\"\n"), "line 3:", "unsupported control character 0x0c"},
+				{"alias value escaped ESC", []byte("models:\n  aliases:\n    sol: \"foo\\e[31mbar\"\n"), "line 3:", "unsupported control character 0x1b"},
+				{"alias value escaped hex ESC", []byte("models:\n  aliases:\n    sol: \"foo\\x1b[31mbar\"\n"), "line 3:", "unsupported control character 0x1b"},
+				{"alias value escaped hex DEL", []byte("models:\n  aliases:\n    sol: \"foo\\x7fbar\"\n"), "line 3:", "unsupported control character 0x7f"},
+				{"alias value escaped hex C1 CSI", []byte("models:\n  aliases:\n    sol: \"foo\\x9b31mbar\"\n"), "line 3:", "unsupported control character 0x9b"},
+				{"alias value escaped u009b", []byte("models:\n  aliases:\n    sol: \"foo\\u009b31mbar\"\n"), "line 3:", "unsupported control character 0x9b"},
+				{"alias value escaped u009d", []byte("models:\n  aliases:\n    sol: \"foo\\u009d0;title\\u009cbar\"\n"), "line 3:", "unsupported control character 0x9d"},
+				{"alias value escaped U0000009b", []byte("models:\n  aliases:\n    sol: \"foo\\U0000009b31mbar\"\n"), "line 3:", "unsupported control character 0x9b"},
 			},
 		},
 		{
@@ -690,9 +718,7 @@ func TestFormat(t *testing.T) {
 				"?":         "? key",
 				"%pct":      ": val",
 				"'quoted'":  " leading-and-trailing ",
-				`"dq"`:      "tab\there",
-				"esc":       "a\x1b\"b\\c\x01\x7f",
-				"c1":        "a\u0080\u0085\u009b31m\u009d0;title\u009c\u009fz",
+				`"dq"`:      `a"b\c`,
 				"unicode":   "provider/modèl-é",
 				"plain-ish": "it's:low",
 			},
@@ -703,15 +729,41 @@ func TestFormat(t *testing.T) {
 				t.Fatalf("formatted config must not contain raw control rune %U: %q", r, got)
 			}
 		}
-		if !strings.Contains(got, `c1: "a\x80\x85\x9b31m\x9d0;title\x9c\x9fz"`) {
-			t.Fatalf("formatted config missing escaped C1 controls:\n%s", got)
-		}
 		parsed, err := Parse([]byte(got))
 		if err != nil {
 			t.Fatalf("round-trip parse failed for:\n%s\nerr: %v", got, err)
 		}
 		if !maps.Equal(parsed.ModelAliases, cfg.ModelAliases) {
 			t.Fatalf("round-trip aliases = %#v, want %#v", parsed.ModelAliases, cfg.ModelAliases)
+		}
+	})
+
+	t.Run("defensively escapes control characters in formatted output", func(t *testing.T) {
+		t.Parallel()
+		cfg := Config{
+			ModelAliases: map[string]string{
+				"tab": "tab\there",
+				"esc": "a\x1b\"b\\c\x01\x7f",
+				"c1":  "a\u0080\u0085\u009b31m\u009d0;title\u009c\u009fz",
+			},
+		}
+		got := cfg.Format()
+		for _, r := range got {
+			if r != '\n' && unicode.IsControl(r) {
+				t.Fatalf("formatted config must not contain raw control rune %U: %q", r, got)
+			}
+		}
+		for _, wantLine := range []string{
+			`    tab: "tab\there"`,
+			`    esc: "a\e\"b\\c\x01\x7f"`,
+			`    c1: "a\x80\x85\x9b31m\x9d0;title\x9c\x9fz"`,
+		} {
+			if !strings.Contains(got, wantLine+"\n") {
+				t.Fatalf("formatted config missing %q:\n%s", wantLine, got)
+			}
+		}
+		if _, err := Parse([]byte(got)); err == nil || !strings.Contains(err.Error(), "unsupported control character") {
+			t.Fatalf("Parse(formatted control config) = %v; want unsupported control character error", err)
 		}
 	})
 

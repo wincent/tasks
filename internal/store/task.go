@@ -350,7 +350,15 @@ func WithDescription(content, body string) (string, error) {
 
 // ValidTopic accepts local branch names other than the shared metadata branch.
 func ValidTopic(name string) bool {
-	return utf8.ValidString(name) && !strings.HasPrefix(name, "refs/") && !strings.EqualFold("refs/heads/"+name, Branch) && git.ValidBranchName(name)
+	if !utf8.ValidString(name) || strings.HasPrefix(name, "refs/") || strings.EqualFold("refs/heads/"+name, Branch) {
+		return false
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return git.ValidBranchName(name)
 }
 
 // Topic reads the optional destination from the task preamble. An empty result

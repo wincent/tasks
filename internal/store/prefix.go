@@ -57,6 +57,16 @@ func parseConfig(data []byte) (Config, error) {
 		if err != nil {
 			return Config{}, fmt.Errorf("invalid .tasks.yml at line %d: %v; %s", i+1, err, configSetup)
 		}
+		for _, r := range key {
+			if unicode.IsControl(r) {
+				return Config{}, fmt.Errorf("invalid .tasks.yml at line %d: unsupported control character 0x%02x; %s", i+1, r, configSetup)
+			}
+		}
+		for _, r := range value {
+			if unicode.IsControl(r) {
+				return Config{}, fmt.Errorf("invalid .tasks.yml at line %d: unsupported control character 0x%02x; %s", i+1, r, configSetup)
+			}
+		}
 		switch key {
 		case "prefix":
 			if seenPrefix {

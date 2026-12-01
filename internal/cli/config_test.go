@@ -209,15 +209,27 @@ func TestConfigCommand(t *testing.T) {
 		}
 	})
 
-	t.Run("escapes C1 controls in config output", func(t *testing.T) {
+	t.Run("rejects escaped C0 and C1 controls in config file", func(t *testing.T) {
 		t.Parallel()
-		xdg := t.TempDir()
-		writeConfig(t, filepath.Join(xdg, "tasks", "config.yml"), "models:\n  aliases:\n    c1: \"provider/\\u009b31mmodel\\x9d0;title\\x9c\"\n")
+		for _, tc := range []struct {
+			name    string
+			content string
+		}{
+			{"escaped C1 CSI and OSC", "models:\n  aliases:\n    c1: \"provider/\\u009b31mmodel\\x9d0;title\\x9c\"\n"},
+			{"escaped C0 ESC", "models:\n  aliases:\n    esc: \"provider/\\e[31mmodel\"\n"},
+			{"escaped DEL", "models:\n  aliases:\n    del: \"provider/\\x7fmodel\"\n"},
+			{"escaped key C1", "models:\n  aliases:\n    \"c1\\u009b\": provider/model\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				xdg := t.TempDir()
+				writeConfig(t, filepath.Join(xdg, "tasks", "config.yml"), tc.content)
 
-		out, stderr, err := runConfig(outsideRepo, []string{"XDG_CONFIG_HOME=" + xdg}, "config")
-		wantOut := "models:\n  aliases:\n    c1: \"provider/\\x9b31mmodel\\x9d0;title\\x9c\"\n"
-		if err != nil || out != wantOut || stderr != "" {
-			t.Fatalf("got out=%q stderr=%q err=%v, want %q", out, stderr, err, wantOut)
+				out, stderr, err := runConfig(outsideRepo, []string{"XDG_CONFIG_HOME=" + xdg}, "config")
+				if err == nil || ExitCode(err) != 1 || out != "" || stderr != "" || !strings.Contains(err.Error(), "unsupported control character") {
+					t.Fatalf("got out=%q stderr=%q err=%v (exit %d), want exit 1 unsupported control character error", out, stderr, err, ExitCode(err))
+				}
+			})
 		}
 	})
 }

@@ -645,7 +645,10 @@ func TestTopicOptionRejectsTaskNamespace(t *testing.T) {
 
 func TestTopicOptionRejectsNonBranchValues(t *testing.T) {
 	t.Parallel()
-	for _, value := range []string{"", "HEAD", "main^", "-name", "@{-1}", "refs/heads/topic", "one two", "line\nbreak", "tasks"} {
+	for _, value := range []string{
+		"", "HEAD", "main^", "-name", "@{-1}", "refs/heads/topic", "one two", "line\nbreak", "tasks",
+		"topic\a", "topic\x1b[31m", "topic\x7f", "topic\u0080", "topic\u0085", "topic\u009b31m", "topic\u009d0;title\u009c",
+	} {
 		for _, args := range [][]string{{"go", "Title"}, {"create", "Title", "--body", "Description"}} {
 			if _, err := parse(append(args, "--topic="+value)); err == nil || !strings.Contains(err.Error(), "local implementation branch name") {
 				t.Errorf("%s accepted %q: %v", args[0], value, err)
