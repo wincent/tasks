@@ -1,6 +1,6 @@
 # TASKS-139: Allow nested paths in preflightWorktree so tasks store works on prospective checkouts
 
-Status: active
+Status: merged
 
 ## Description
 
