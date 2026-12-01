@@ -1,6 +1,6 @@
 # TASKS-140: Isolate unchecked-out destination config and .gitattributes in MergeWouldKeepTree for tasks cleanup
 
-Status: active
+Status: merged
 
 ## Description
 
