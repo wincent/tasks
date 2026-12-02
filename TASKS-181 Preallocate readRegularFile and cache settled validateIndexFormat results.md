@@ -1,6 +1,6 @@
 # TASKS-181: Preallocate readRegularFile and cache settled validateIndexFormat results
 
-Status: open
+Status: active
 
 ## Description
 
