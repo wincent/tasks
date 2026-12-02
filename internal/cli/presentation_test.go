@@ -27,7 +27,7 @@ func TestMergeHeadlinesUseDestinationWidth(t *testing.T) {
 
 	out, readOut := testutil.CapturePTY(t, 50)
 	diagnostic, readDiagnostic := testutil.CapturePTY(t, 47)
-	if err := Run(context.Background(), wf.root, []string{"merge", "1"}, IO{Out: out, Err: diagnostic, Env: withEnv(wf.env, "TERM=xterm", "NO_COLOR=")}); err != nil {
+	if err := Run(context.Background(), wf.root, []string{"merge", "1"}, IO{Out: out, Err: diagnostic, Env: testutil.EnvWithOverrides(wf.env, "TERM=xterm", "NO_COLOR=")}); err != nil {
 		t.Fatal(err)
 	}
 	wantProgress := "🔄 \x1b[1;36mMerging\x1b[0m \x1b[4mEXAMPLE-1\x1b[0m (\x1b[3m界界…\x1b[0m) into local main...\n"
@@ -65,7 +65,7 @@ func TestMergeConflictPresentation(t *testing.T) {
 		{"non-terminal", "xterm", "", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			env := withEnv(wf.env, "TERM="+tc.term, "NO_COLOR="+tc.noColor)
+			env := testutil.EnvWithOverrides(wf.env, "TERM="+tc.term, "NO_COLOR="+tc.noColor)
 			var gotOut, gotErr string
 			var err error
 			if tc.terminal {
@@ -138,7 +138,7 @@ func TestCreateConfirmationOnTerminal(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			next++
-			env := withEnv(nil, "TERM="+tc.term, "NO_COLOR="+tc.noColor)
+			env := testutil.EnvWithOverrides(nil, "TERM="+tc.term, "NO_COLOR="+tc.noColor)
 			want := fmt.Sprintf(tc.want, next)
 			got, diagnostic, err := outputTerminalEnv(t, root, env, "create", "Task title", "--body", "details")
 			if err != nil || diagnostic != "" || got != want {
@@ -200,7 +200,7 @@ func TestTaskStatusPresentation(t *testing.T) {
 	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
 		t.Fatal(err)
 	}
-	env := withEnv(nil, "TERM=xterm", "NO_COLOR=")
+	env := testutil.EnvWithOverrides(nil, "TERM=xterm", "NO_COLOR=")
 
 	want := "\x1b[4mEXAMPLE-1\x1b[0m  \x1b[33mblocked\x1b[0m  \x1b[3mNeeds input\x1b[0m\n"
 	wantJSON := run(t, root, "status", "--json")
@@ -251,7 +251,7 @@ func TestTerminalSanitizationAcrossStatusListingCleanupAndLaunch(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		env := withEnv(nil, "TERM=dumb")
+		env := testutil.EnvWithOverrides(nil, "TERM=dumb")
 		// Interactive TTY sanitizes status output.
 		gotStatus, diag, err := outputTerminalEnv(t, root, env, "status")
 		if err != nil || diag != "" {
@@ -313,7 +313,7 @@ func TestTerminalSanitizationAcrossStatusListingCleanupAndLaunch(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		env := withEnv(nil, "TERM=dumb")
+		env := testutil.EnvWithOverrides(nil, "TERM=dumb")
 		gotTTY, _, err := outputTerminalEnv(t, root, env, "cleanup", "1")
 		if err != nil {
 			t.Fatal(err)
@@ -351,7 +351,7 @@ func TestTerminalSanitizationAcrossStatusListingCleanupAndLaunch(t *testing.T) {
 			Out:    out,
 			Err:    diag,
 			Runner: runner,
-			Env:    withEnv(wf.env, "TERM=dumb"),
+			Env:    testutil.EnvWithOverrides(wf.env, "TERM=dumb"),
 		})
 		gotOut, gotErr := readOut(), readDiag()
 		if err != nil {
@@ -435,7 +435,7 @@ func TestMergeSSHRevocationDiagnosticSanitizesTTY(t *testing.T) {
 				return process.Result{Code: 1}
 			})
 
-			env := withEnv(nil, "TERM=dumb")
+			env := testutil.EnvWithOverrides(nil, "TERM=dumb")
 			var gotErr string
 			if interactive {
 				out, readOut := testutil.CapturePTY(t, 120)

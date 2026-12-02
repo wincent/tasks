@@ -67,7 +67,7 @@ func TestRealGlowInvocationFallbackAndUnlockedMetadata(t *testing.T) {
 				t.Fatal(err)
 			}
 			capture := filepath.Join(t.TempDir(), "capture")
-			env := withEnv(nil,
+			env := testutil.EnvWithOverrides(nil,
 				"TASK_TEST_GLOW_HELPER=1",
 				"TASK_TEST_GLOW_CAPTURE="+capture,
 				"TASK_TEST_GLOW_MODE="+mode,
@@ -157,7 +157,7 @@ func TestActualTerminalListOverviewAndJSONColorPolicy(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(filepath.Dir(path), "EXAMPLE-10 Manual.md"), []byte("# EXAMPLE-10: Manual\n\nStatus: merged\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			env := withEnv(nil, "TERM="+policy.term, "NO_COLOR="+policy.noColor)
+			env := testutil.EnvWithOverrides(nil, "TERM="+policy.term, "NO_COLOR="+policy.noColor)
 			for _, args := range [][]string{{"list", "all"}, {}, {"search", "edited"}} {
 				output, diagnostic, err := outputTerminalEnv(t, root, env, args...)
 				if err != nil {
@@ -214,7 +214,7 @@ func TestRenderMarkdownSanitizesTerminal(t *testing.T) {
 			t.Fatal(err)
 		}
 		capture := filepath.Join(t.TempDir(), "capture")
-		return withEnv(nil,
+		return testutil.EnvWithOverrides(nil,
 			"TASK_TEST_GLOW_HELPER=1",
 			"TASK_TEST_GLOW_CAPTURE="+capture,
 			"TASK_TEST_GLOW_MODE="+mode,
@@ -237,7 +237,7 @@ func TestRenderMarkdownSanitizesTerminal(t *testing.T) {
 
 	t.Run("tty without glow sanitizes", func(t *testing.T) {
 		t.Parallel()
-		env := withEnv(nil, "PATH="+t.TempDir())
+		env := testutil.EnvWithOverrides(nil, "PATH="+t.TempDir())
 		got, diagnostic, err := outputTerminalEnv(t, root, env, "show", "1")
 		if err != nil || diagnostic != "" || got != sanitized {
 			t.Fatalf("show tty fallback = %q, %q, %v; want %q", got, diagnostic, err, sanitized)
@@ -302,7 +302,7 @@ func TestRenderMarkdownCanceled(t *testing.T) {
 		syncDir := t.TempDir()
 		capture := filepath.Join(syncDir, "capture")
 		ready := filepath.Join(syncDir, "ready")
-		env := withEnv(nil,
+		env := testutil.EnvWithOverrides(nil,
 			"TASK_TEST_GLOW_HELPER=1",
 			"TASK_TEST_GLOW_CAPTURE="+capture,
 			"TASK_TEST_GLOW_READY="+ready,
@@ -369,7 +369,7 @@ func TestRenderMarkdownCanceled(t *testing.T) {
 			t.Fatal(err)
 		}
 		capture := filepath.Join(t.TempDir(), "capture")
-		env := withEnv(nil,
+		env := testutil.EnvWithOverrides(nil,
 			"TASK_TEST_GLOW_HELPER=1",
 			"TASK_TEST_GLOW_CAPTURE="+capture,
 			"TASK_TEST_GLOW_MODE=render",

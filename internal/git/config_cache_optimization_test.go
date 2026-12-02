@@ -656,7 +656,6 @@ func TestValidateIndexSingleApply(t *testing.T) {
 }
 
 func TestOpenRepositorySharesPreOpenConfigurationCapture(t *testing.T) {
-	t.Parallel()
 	if testutil.RunWithGlobalGitConfig(t, map[string]string{
 		"xdg/git/config": "[tasktool]\n\txdg = loaded\n",
 		".gitconfig":     "[safe]\n\tdirectory = *\n[safe]\n\tbareRepository = all\n[tasktool]\n\tglobal = loaded\n",

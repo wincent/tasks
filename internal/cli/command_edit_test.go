@@ -162,7 +162,7 @@ func TestEditNonInteractiveNoOpsAndConfirmations(t *testing.T) {
 	}
 
 	// Verify interactive terminal confirmation formatting for Unchanged and Edited.
-	env := withEnv(nil, "TERM=xterm", "NO_COLOR=")
+	env := testutil.EnvWithOverrides(nil, "TERM=xterm", "NO_COLOR=")
 	got, diagnostic, err := outputTerminalEnv(t, root, env, "edit", "1", "--title", "Steady title")
 	wantUnchanged := "ℹ️ \x1b[1;36mUnchanged:\x1b[0m \x1b[4;36mEXAMPLE-1\x1b[0m \x1b[3;36mSteady title\x1b[0m\n"
 	if err != nil || diagnostic != "" || got != wantUnchanged {

@@ -235,7 +235,7 @@ func TestRunMultipleTasksModelAndPrompt(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeSafetyFile(t, cfgPath, "models:\n  aliases:\n    sol: openai-codex/gpt-6.2-sol\n")
-	wf.env = withEnv(wf.env, "XDG_CONFIG_HOME="+xdg)
+	wf.env = testutil.EnvWithOverrides(wf.env, "XDG_CONFIG_HOME="+xdg)
 
 	path1 := strings.TrimSpace(run(t, root, "create", "First", "--body", "requirements 1"))
 	path2 := strings.TrimSpace(run(t, root, "create", "Second", "--body", "requirements 2"))
@@ -313,7 +313,7 @@ func TestRunMultipleTasksProgramStatus(t *testing.T) {
 
 		out, readOut := testutil.CapturePTY(t, 120)
 		var diag bytes.Buffer
-		env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
+		env := testutil.EnvWithOverrides(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
 		err := Run(context.Background(), wf.root, []string{"run", "1", "2"}, IO{
 			Out: out,
 			Err: &diag,
@@ -339,7 +339,7 @@ func TestRunMultipleTasksProgramStatus(t *testing.T) {
 
 		out, readOut := testutil.CapturePTY(t, 120)
 		var diag bytes.Buffer
-		env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
+		env := testutil.EnvWithOverrides(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
 		err := Run(context.Background(), wf.root, []string{"run", "1", "999"}, IO{
 			Out: out,
 			Err: &diag,
@@ -365,7 +365,7 @@ func TestRunMultipleTasksProgramStatus(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		out, readOut := testutil.CapturePTY(t, 120)
 		var diag bytes.Buffer
-		env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
+		env := testutil.EnvWithOverrides(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
 		err := Run(ctx, wf.root, []string{"run", "1", "2"}, IO{
 			Out: out,
 			Err: &diag,

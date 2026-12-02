@@ -97,7 +97,7 @@ func TestLaunchModelAliases(t *testing.T) {
 				t.Fatal(err)
 			}
 			writeSafetyFile(t, cfgPath, configYAML)
-			env := withEnv(wf.env, "XDG_CONFIG_HOME="+xdg)
+			env := testutil.EnvWithOverrides(wf.env, "XDG_CONFIG_HOME="+xdg)
 
 			if command != "go" {
 				run(t, root, "create", "Model aliases", "--body", "requirements")
@@ -149,7 +149,7 @@ func TestNonLaunchCommandsIgnoreInvalidConfig(t *testing.T) {
 	writeSafetyFile(t, cfgPath, invalidYAML)
 
 	run(t, root, "create", "Non-launch config", "--body", "requirements")
-	env := withEnv(wf.env, "TASKS_TERMINAL_STATUS=bogus")
+	env := testutil.EnvWithOverrides(wf.env, "TASKS_TERMINAL_STATUS=bogus")
 
 	for _, cmd := range [][]string{
 		{"list"},
@@ -212,7 +212,7 @@ func TestLaunchInvalidConfigOrEnvFailsBeforeMutatingState(t *testing.T) {
 				beforeTasks := fixtureRevision(t, repo, store.Branch)
 
 				streams := IO{
-					Env: withEnv(wf.env, tc.envUpdates...),
+					Env: testutil.EnvWithOverrides(wf.env, tc.envUpdates...),
 					Runner: piFixture(func(context.Context, process.Command) process.Result {
 						t.Fatalf("Pi should not be launched for %s", tc.name)
 						return process.Result{}

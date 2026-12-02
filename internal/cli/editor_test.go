@@ -14,6 +14,7 @@ import (
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/store"
 	"github.com/wincent/tasks/internal/terminal"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func runEditorHelper() {
@@ -121,7 +122,7 @@ func editorEnv(t *testing.T) (capture, visual string, env []string) {
 	}
 	capture = filepath.Join(t.TempDir(), "capture.json")
 	visual = "'" + strings.ReplaceAll(binary, "'", "'\\''") + "' --flag 'argument with spaces'"
-	env = withEnv(nil,
+	env = testutil.EnvWithOverrides(nil,
 		"TASK_TEST_EDITOR_HELPER=1",
 		"TASK_TEST_CAPTURE="+capture,
 		"VISUAL="+visual,
@@ -139,7 +140,7 @@ func editorFixture(t *testing.T) editorTestFixture {
 }
 
 func (e *editorTestFixture) setEnv(overrides ...string) {
-	e.env = withEnv(e.env, overrides...)
+	e.env = testutil.EnvWithOverrides(e.env, overrides...)
 }
 
 func (e editorTestFixture) runTerminal(t *testing.T, root string, args ...string) (string, error) {

@@ -51,7 +51,7 @@ func TestDefaultTargetBranchCreateAndEditTopicLock(t *testing.T) {
 	// lock; writing Topic: master (same effective destination) does not.
 	_, _, baseEnv := editorEnv(t)
 	runEdit := func(content string, args ...string) error {
-		_, _, err := uiTerminalEnv(t, root, withEnv(baseEnv, "TASK_TEST_CONTENT="+content), args...)
+		_, _, err := uiTerminalEnv(t, root, testutil.EnvWithOverrides(baseEnv, "TASK_TEST_CONTENT="+content), args...)
 		return err
 	}
 	directory, err := operationState(repo)

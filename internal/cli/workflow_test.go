@@ -41,7 +41,7 @@ func taskWorkflowFixtureWith(t *testing.T, branch, config string) workflowFixtur
 		t.Fatal(err)
 	}
 	home := t.TempDir()
-	env := withEnv(nil,
+	env := testutil.EnvWithOverrides(nil,
 		"PATH="+path+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"PI_CODING_AGENT_DIR=",
 		"HOME="+home,
@@ -444,7 +444,7 @@ func TestExistingTaskSessionAndDeletedTranscript(t *testing.T) {
 	t.Parallel()
 	wf := taskWorkflowFixture(t)
 	repo, root := wf.repo, wf.root
-	wf.env = withEnv(wf.env, "PI_CODING_AGENT_DIR=~/custom-agent")
+	wf.env = testutil.EnvWithOverrides(wf.env, "PI_CODING_AGENT_DIR=~/custom-agent")
 	run(t, root, "create", "Keep the old transcript", "--body", "requirements")
 	base, err := repo.ResolveCommit(mainRef)
 	if err != nil {

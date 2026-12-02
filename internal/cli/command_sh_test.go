@@ -15,6 +15,7 @@ import (
 
 	"github.com/wincent/tasks/internal/process"
 	"github.com/wincent/tasks/internal/state"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestShRunsCommandInTaskCheckout(t *testing.T) {
@@ -52,7 +53,7 @@ printf '<%s>\n' "$@"
 	}
 	defer lock.Close()
 
-	env := withEnv(nil, "SH_TEST_VALUE=inherited")
+	env := testutil.EnvWithOverrides(nil, "SH_TEST_VALUE=inherited")
 	argv := []string{"./print args", "--help", "--worktree", "--", "", "a b", "$HOME; pwd"}
 	want := worktree + "\ninherited\n<--help>\n<--worktree>\n<-->\n<>\n<a b>\n<$HOME; pwd>\n"
 	for _, args := range [][]string{{"sh", "1", "--"}, {"sh", "example-1"}} {

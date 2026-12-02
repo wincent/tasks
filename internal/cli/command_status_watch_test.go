@@ -255,7 +255,7 @@ func TestStatusWatchRequiresInteractiveTerminalAndValidation(t *testing.T) {
 			In:  strings.NewReader(""),
 			Out: slave,
 			Err: &diag,
-			Env: withEnv(nil, "TERM=xterm"),
+			Env: testutil.EnvWithOverrides(nil, "TERM=xterm"),
 		})
 		got := readTTY()
 		if err == nil || ExitCode(err) != 1 || got != "" || diag.Len() != 0 || !strings.Contains(err.Error(), "requires an interactive terminal") {
@@ -271,7 +271,7 @@ func TestStatusWatchRequiresInteractiveTerminalAndValidation(t *testing.T) {
 			In:  slave,
 			Out: &out,
 			Err: &diag,
-			Env: withEnv(nil, "TERM=xterm"),
+			Env: testutil.EnvWithOverrides(nil, "TERM=xterm"),
 		})
 		_ = readTTY()
 		if err == nil || ExitCode(err) != 1 || out.Len() != 0 || diag.Len() != 0 || !strings.Contains(err.Error(), "requires an interactive terminal") {
@@ -281,7 +281,7 @@ func TestStatusWatchRequiresInteractiveTerminalAndValidation(t *testing.T) {
 
 	t.Run("dumb-terminal", func(t *testing.T) {
 		t.Parallel()
-		got, diag, err := captureTerminalEnv(t, root, true, withEnv(nil, "TERM=dumb"), "status", "--watch")
+		got, diag, err := captureTerminalEnv(t, root, true, testutil.EnvWithOverrides(nil, "TERM=dumb"), "status", "--watch")
 		if err == nil || ExitCode(err) != 1 || got != "" || diag != "" || !strings.Contains(err.Error(), "requires an interactive terminal") {
 			t.Fatalf("dumb-terminal: out=%q diag=%q err=%v (code %d)", got, diag, err, ExitCode(err))
 		}
@@ -427,7 +427,7 @@ func TestWatchStatusUpdateCadenceAndTransitions(t *testing.T) {
 
 	inspector := store.NewInspector(repo)
 	defer inspector.Close()
-	err = watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{Out: &frames, Env: withEnv(nil, "TERM=xterm", "NO_COLOR=1")}, clock)
+	err = watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{Out: &frames, Env: testutil.EnvWithOverrides(nil, "TERM=xterm", "NO_COLOR=1")}, clock)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("watchStatus err = %v, want context.Canceled", err)
 	}
@@ -612,7 +612,7 @@ func TestStatusWatchInteractivePTY(t *testing.T) {
 				In:  slave,
 				Out: slave,
 				Err: &diag,
-				Env: withEnv(nil, "TERM=xterm", "NO_COLOR="+tc.noColor),
+				Env: testutil.EnvWithOverrides(nil, "TERM=xterm", "NO_COLOR="+tc.noColor),
 			})
 			got := readTTY()
 			if !errors.Is(err, context.Canceled) {
@@ -1037,7 +1037,7 @@ func TestWatchStatusDecouplesDisplayTicksFromStatePolls(t *testing.T) {
 
 	inspector := store.NewInspector(repo)
 	defer inspector.Close()
-	err = watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{Out: &frames, Env: withEnv(nil, "TERM=xterm", "NO_COLOR=1")}, clock)
+	err = watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{Out: &frames, Env: testutil.EnvWithOverrides(nil, "TERM=xterm", "NO_COLOR=1")}, clock)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("watchStatus err = %v, want context.Canceled", err)
 	}
@@ -1258,7 +1258,7 @@ func TestWatchStatusCumulativeExecutionTimeAndCrashCapping(t *testing.T) {
 		},
 	}
 
-	err = watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{Out: &frames, Env: withEnv(nil, "TERM=xterm", "NO_COLOR=1")}, clock)
+	err = watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{Out: &frames, Env: testutil.EnvWithOverrides(nil, "TERM=xterm", "NO_COLOR=1")}, clock)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("watchStatus err = %v, want context.Canceled", err)
 	}
@@ -1373,7 +1373,7 @@ func TestWatchStatusClosesInspectedStores(t *testing.T) {
 			},
 		}
 
-		err := watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{Out: &frames, Env: withEnv(nil, "TERM=xterm", "NO_COLOR=1")}, clock)
+		err := watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{Out: &frames, Env: testutil.EnvWithOverrides(nil, "TERM=xterm", "NO_COLOR=1")}, clock)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("watchStatus err = %v, want context.Canceled", err)
 		}
@@ -1409,7 +1409,7 @@ func TestWatchStatusClosesInspectedStores(t *testing.T) {
 			out := watchWriteFunc(func([]byte) (int, error) {
 				return 0, tc.writeErr
 			})
-			err := watchStatus(context.Background(), directory, inspector, store.Prefix("EXAMPLE"), IO{Out: out, Env: withEnv(nil, "TERM=xterm", "NO_COLOR=1")}, systemWatchClock())
+			err := watchStatus(context.Background(), directory, inspector, store.Prefix("EXAMPLE"), IO{Out: out, Env: testutil.EnvWithOverrides(nil, "TERM=xterm", "NO_COLOR=1")}, systemWatchClock())
 			if tc.wantErr == nil {
 				if err != nil {
 					t.Fatalf("watchStatus err = %v, want nil", err)
@@ -1449,7 +1449,7 @@ func TestWatchStatusClosesInspectedStores(t *testing.T) {
 			}
 			return len(p), nil
 		})
-		err := watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{Out: out, Env: withEnv(nil, "TERM=xterm", "NO_COLOR=1")}, systemWatchClock())
+		err := watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{Out: out, Env: testutil.EnvWithOverrides(nil, "TERM=xterm", "NO_COLOR=1")}, systemWatchClock())
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("watchStatus err = %v, want context.Canceled", err)
 		}
@@ -1505,7 +1505,7 @@ func TestWatchStatusClosesInspectedStores(t *testing.T) {
 			},
 		}
 
-		err := watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{Out: &frames, Env: withEnv(nil, "TERM=xterm", "NO_COLOR=1")}, clock)
+		err := watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{Out: &frames, Env: testutil.EnvWithOverrides(nil, "TERM=xterm", "NO_COLOR=1")}, clock)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("watchStatus err = %v, want context.Canceled", err)
 		}

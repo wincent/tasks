@@ -2,12 +2,10 @@ package testutil
 
 import (
 	"fmt"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"testing"
 )
@@ -46,13 +44,21 @@ func RunWithIsolatedHome(run func() int) int {
 // with HOME populated by files (relative paths under HOME, such as
 // ".gitconfig"). Because libgit2 caches global config search paths at
 // initialization, a fresh process ensures the fixture HOME is discovered
-// without mutating process-global state. It returns true in the parent after
-// the child succeeds, and false inside the child so the test body executes.
+// without mutating process-global state.
+//
+// In the parent process, RunWithGlobalGitConfig calls t.Parallel() so the
+// subprocess runs concurrently with other parallel tests, while the child
+// process runs the single targeted test sequentially (so the test body may
+// call t.Setenv or mutate package-global test hooks). Callers must invoke
+// RunWithGlobalGitConfig before any non-parallel setup and must not call
+// t.Parallel() beforehand. It returns true in the parent after the child
+// succeeds, and false inside the child so the test body executes.
 func RunWithGlobalGitConfig(t *testing.T, files map[string]string) bool {
 	t.Helper()
 	if os.Getenv(globalConfigChildEnv) == t.Name() {
 		return false
 	}
+	t.Parallel()
 	home := t.TempDir()
 	for rel, content := range files {
 		dst := filepath.Join(home, filepath.FromSlash(rel))
@@ -72,18 +78,14 @@ func RunWithGlobalGitConfig(t *testing.T, files map[string]string) bool {
 		parts[i] = "^" + regexp.QuoteMeta(part) + "$"
 	}
 	command := exec.CommandContext(t.Context(), executable, "-test.run="+strings.Join(parts, "/"))
-	command.Env = envWithOverrides(
-		os.Environ(),
-		map[string]string{
-			"HOME":                  home,
-			"XDG_CONFIG_HOME":       filepath.Join(home, "xdg"),
-			"GIT_CONFIG_COUNT":      "0",
-			"GIT_CONFIG_PARAMETERS": "",
-			isolatedHomeEnv:         "1",
-			globalConfigChildEnv:    t.Name(),
-		},
-		"GIT_CONFIG_KEY_",
-		"GIT_CONFIG_VALUE_",
+	command.Env = EnvWithOverrides(
+		dropEnvPrefixes(os.Environ(), "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"),
+		"HOME="+home,
+		"XDG_CONFIG_HOME="+filepath.Join(home, "xdg"),
+		"GIT_CONFIG_COUNT=0",
+		"GIT_CONFIG_PARAMETERS=",
+		isolatedHomeEnv+"=1",
+		globalConfigChildEnv+"="+t.Name(),
 	)
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("%s subprocess: %v\n%s", t.Name(), err, output)
@@ -91,18 +93,61 @@ func RunWithGlobalGitConfig(t *testing.T, files map[string]string) bool {
 	return true
 }
 
-func envWithOverrides(base []string, overrides map[string]string, dropPrefix ...string) []string {
-	result := make([]string, 0, len(base)+len(overrides))
-	for _, entry := range base {
-		key, _, ok := strings.Cut(entry, "=")
-		if !ok {
+// EnvWithOverrides returns a copy of base (or os.Environ() when base is nil)
+// with overrides applied in order. Each override in "KEY=VALUE" form sets or
+// replaces KEY (removing any prior occurrences in base); a bare "KEY" without
+// "=" removes all occurrences of KEY. Base entries without "=" or with an
+// empty key are omitted.
+func EnvWithOverrides(base []string, overrides ...string) []string {
+	if base == nil {
+		base = os.Environ()
+	}
+	overrideKeys := make(map[string]struct{}, len(overrides))
+	effective := make(map[string]string, len(overrides))
+	order := make([]string, 0, len(overrides))
+	for _, override := range overrides {
+		key, value, hasValue := strings.Cut(override, "=")
+		if key == "" {
 			continue
 		}
-		if _, replaced := overrides[key]; replaced {
+		if _, seen := overrideKeys[key]; !seen {
+			overrideKeys[key] = struct{}{}
+			order = append(order, key)
+		}
+		if hasValue {
+			effective[key] = value
+		} else {
+			delete(effective, key)
+		}
+	}
+	result := make([]string, 0, len(base)+len(effective))
+	for _, entry := range base {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok || key == "" {
+			continue
+		}
+		if _, overridden := overrideKeys[key]; overridden {
+			continue
+		}
+		result = append(result, entry)
+	}
+	for _, key := range order {
+		if value, ok := effective[key]; ok {
+			result = append(result, key+"="+value)
+		}
+	}
+	return result
+}
+
+func dropEnvPrefixes(base []string, prefixes ...string) []string {
+	result := make([]string, 0, len(base))
+	for _, entry := range base {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok || key == "" {
 			continue
 		}
 		drop := false
-		for _, prefix := range dropPrefix {
+		for _, prefix := range prefixes {
 			if strings.HasPrefix(key, prefix) {
 				drop = true
 				break
@@ -111,9 +156,6 @@ func envWithOverrides(base []string, overrides map[string]string, dropPrefix ...
 		if !drop {
 			result = append(result, entry)
 		}
-	}
-	for _, key := range slices.Sorted(maps.Keys(overrides)) {
-		result = append(result, key+"="+overrides[key])
 	}
 	return result
 }

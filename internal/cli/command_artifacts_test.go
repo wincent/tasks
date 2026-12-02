@@ -9,6 +9,7 @@ import (
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/store"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestStoreArtifacts(t *testing.T) {
@@ -182,7 +183,7 @@ func TestStoreArtifactsRejectsControlNamesAndSanitizesTTYListing(t *testing.T) {
 	writeSafetyFile(t, artifactPath, "data\n")
 	commitFixtureFiles(t, tasks.Path, "commit control artifact", "storage/EXAMPLE-1/"+dirtyName)
 
-	gotTTY, diag, err := outputTerminalEnv(t, root, withEnv(nil, "TERM=dumb"), "store", "1")
+	gotTTY, diag, err := outputTerminalEnv(t, root, testutil.EnvWithOverrides(nil, "TERM=dumb"), "store", "1")
 	if err != nil || diag != "" {
 		t.Fatalf("store list tty = %q, %q, %v", gotTTY, diag, err)
 	}

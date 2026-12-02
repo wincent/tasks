@@ -38,7 +38,7 @@ func TestProgramStatusRunAndGoSuccess(t *testing.T) {
 
 			out, readOut := testutil.CapturePTY(t, 120)
 			var diag bytes.Buffer
-			env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
+			env := testutil.EnvWithOverrides(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
 			err := Run(context.Background(), wf.root, tc.args, IO{
 				Out: out,
 				Err: &diag,
@@ -70,7 +70,7 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 		run(t, wf.root, "create", "Failing run", "--body", "requirements")
 		out, readOut := testutil.CapturePTY(t, 120)
 		var diag bytes.Buffer
-		env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
+		env := testutil.EnvWithOverrides(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
 		err := Run(context.Background(), wf.root, []string{"run", "1"}, IO{
 			Out: out,
 			Err: &diag,
@@ -93,7 +93,7 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 		run(t, wf.root, "create", "Attention run", "--body", "requirements")
 		out, readOut := testutil.CapturePTY(t, 120)
 		var diag bytes.Buffer
-		env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
+		env := testutil.EnvWithOverrides(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
 		err := Run(context.Background(), wf.root, []string{"run", "1"}, IO{
 			Out: out,
 			Err: &diag,
@@ -118,7 +118,7 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 		run(t, wf.root, "create", "Merge conflict", "--body", "requirements")
 		out, readOut := testutil.CapturePTY(t, 120)
 		var diag bytes.Buffer
-		env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
+		env := testutil.EnvWithOverrides(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
 		err := Run(context.Background(), wf.root, []string{"run", "1"}, IO{
 			Out: out,
 			Err: &diag,
@@ -150,7 +150,7 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 
 		out, readOut := testutil.CapturePTY(t, 120)
 		var diag bytes.Buffer
-		env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
+		env := testutil.EnvWithOverrides(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
 		err := Run(context.Background(), wf.root, []string{"run", "1"}, IO{
 			Out: out,
 			Err: &diag,
@@ -175,7 +175,7 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 		wf := taskWorkflowFixture(t)
 		out, readOut := testutil.CapturePTY(t, 120)
 		var diag bytes.Buffer
-		env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
+		env := testutil.EnvWithOverrides(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
 		err := Run(context.Background(), wf.root, []string{"go", "Failing go"}, IO{
 			Out: out,
 			Err: &diag,
@@ -196,7 +196,7 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 		t.Parallel()
 		wf := taskWorkflowFixture(t)
 		run(t, wf.root, "create", "Resume status", "--body", "requirements")
-		env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
+		env := testutil.EnvWithOverrides(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
 
 		out1, readOut1 := testutil.CapturePTY(t, 120)
 		var diag1 bytes.Buffer
@@ -247,7 +247,7 @@ func TestProgramStatusCancellationClearsRecord(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	out, readOut := testutil.CapturePTY(t, 120)
 	var diag bytes.Buffer
-	env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
+	env := testutil.EnvWithOverrides(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
 	err := Run(ctx, wf.root, []string{"run", "1"}, IO{
 		Out: out,
 		Err: &diag,
@@ -323,7 +323,7 @@ func TestProgramStatusLaunchWiring(t *testing.T) {
 				run(t, wf.root, "create", "Status wiring test", "--body", "requirements")
 			}
 
-			env := withEnv(wf.env, tc.envUpdates...)
+			env := testutil.EnvWithOverrides(wf.env, tc.envUpdates...)
 			if tc.configYAML != "" {
 				xdg := t.TempDir()
 				cfgPath := filepath.Join(xdg, "tasks", "config.yml")
@@ -331,7 +331,7 @@ func TestProgramStatusLaunchWiring(t *testing.T) {
 					t.Fatal(err)
 				}
 				writeSafetyFile(t, cfgPath, tc.configYAML)
-				env = withEnv(env, "XDG_CONFIG_HOME="+xdg)
+				env = testutil.EnvWithOverrides(env, "XDG_CONFIG_HOME="+xdg)
 			}
 
 			slave, readOut := testutil.CapturePTY(t, 120)
@@ -362,7 +362,7 @@ func TestProgramStatusLaunchWiring(t *testing.T) {
 func TestProgramStatusReadOnlyAndPreflight(t *testing.T) {
 	t.Parallel()
 	wf := taskWorkflowFixture(t)
-	env := withEnv(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
+	env := testutil.EnvWithOverrides(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
 
 	t.Run("preflight error emits nothing", func(t *testing.T) {
 		slave, readOut := testutil.CapturePTY(t, 120)

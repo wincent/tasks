@@ -67,7 +67,7 @@ func TestQueryUpdatedUsesCommittedRecordHistory(t *testing.T) {
 	// Use Git-authored history to check committer dates and rename tracking.
 	commit := func(date, message string) {
 		t.Helper()
-		env := withEnv(nil,
+		env := testutil.EnvWithOverrides(nil,
 			"GIT_COMMITTER_DATE="+date+"T22:00:00-04:00", // next UTC day
 			"GIT_AUTHOR_DATE=2020-01-01T00:00:00Z",
 		)
@@ -187,7 +187,7 @@ func TestQueryArchivePreviewMatchesList(t *testing.T) {
 		{"dumb terminal", "dumb", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			env := withEnv(nil, "TERM="+tc.term, "NO_COLOR="+tc.noColor)
+			env := testutil.EnvWithOverrides(nil, "TERM="+tc.term, "NO_COLOR="+tc.noColor)
 			rows, diagnostic, err := outputTerminalEnv(t, root, env, "list", "all", "-q", query)
 			if err != nil || diagnostic != "" || !strings.Contains(rows, "blocked") || !strings.Contains(rows, "EXAMPLE-10") {
 				t.Fatalf("list = %q, %q, %v", rows, diagnostic, err)
@@ -203,7 +203,7 @@ func TestQueryArchivePreviewMatchesList(t *testing.T) {
 
 func TestQueryArchivePreviewAndApply(t *testing.T) {
 	t.Parallel()
-	noColorEnv := withEnv(nil, "NO_COLOR=1")
+	noColorEnv := testutil.EnvWithOverrides(nil, "NO_COLOR=1")
 	for _, mode := range []string{"noninteractive", "empty", "decline", "cancel", "new match", "changed", "dirty", "busy", "incomplete", "missing", "archived"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
