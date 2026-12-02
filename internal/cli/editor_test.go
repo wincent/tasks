@@ -89,6 +89,12 @@ func runEditorHelper() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(6)
 		}
+	case "concurrent-rename":
+		cwd, _ := os.Getwd()
+		if err := Run(context.Background(), cwd, []string{"edit", "1", "--title", "Concurrent rename"}, IO{In: os.Stdin, Out: os.Stdout, Err: os.Stderr}); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(25)
+		}
 	case "stage":
 		cwd, _ := os.Getwd()
 		repo, err := git.Open(cwd)
@@ -340,6 +346,46 @@ func TestEditPTYAndConcurrentDraftPreservation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestEditPTYConcurrentRenameReportsConflictAndPreservesDraft(t *testing.T) {
+	t.Parallel()
+	ef := editorFixture(t)
+	metadata := filepath.Join(ef.root, "tasks")
+	oldPath := strings.TrimSpace(run(t, ef.root, "create", "Original title", "--body", "Original body."))
+	initial := string(uiBytes(t, oldPath))
+	updated := strings.Replace(initial, "Original body.", "Edited body.", 1)
+	before := fixtureRevision(t, ef.repo, store.Branch)
+
+	ef.setEnv("TASK_TEST_EDITOR_MODE=concurrent-rename", "TASK_TEST_CONTENT="+updated)
+	out, diagnostic, err := uiTerminalEnv(t, ef.root, ef.env, "edit", "1")
+	const wantErr = "task changed while the editor was open; reconcile the draft and retry"
+	if out != "" || err == nil || err.Error() != wantErr {
+		t.Fatalf("out=%q err=%v; want %q", out, err, wantErr)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("err wrapped os.ErrNotExist: %v", err)
+	}
+
+	draft := captured(t, ef.capture)["draft"].(string)
+	t.Cleanup(func() { os.RemoveAll(filepath.Dir(draft)) })
+	if got := string(uiBytes(t, draft)); got != updated {
+		t.Fatalf("retained draft = %q, want %q", got, updated)
+	}
+	wantNotice := "Task edit was not completed; draft retained at " + draft
+	if !strings.Contains(diagnostic, wantNotice) {
+		t.Fatalf("diagnostic %q missing %q", diagnostic, wantNotice)
+	}
+
+	if got := fixtureRevision(t, ef.repo, store.Branch+"^"); got != before {
+		t.Fatalf("rejected edit changed commit history: parent=%s want=%s", got, before)
+	}
+	uiAbsent(t, oldPath)
+	renamedPath := filepath.Join(metadata, "EXAMPLE-1 Concurrent rename.md")
+	got := string(uiBytes(t, renamedPath))
+	if !strings.HasPrefix(got, "# EXAMPLE-1: Concurrent rename\n") || !strings.Contains(got, "Original body.") || strings.Contains(got, "Edited body.") {
+		t.Fatalf("unexpected task content after concurrent rename: %q", got)
 	}
 }
 

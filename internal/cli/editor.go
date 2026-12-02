@@ -269,10 +269,17 @@ func editTask(ctx context.Context, cwd string, repo *git.Repository, prefix stor
 	if err != nil {
 		return err
 	}
+	conflictErr := errors.New("task changed while the editor was open; reconcile the draft and retry")
+	if current.Path != task.Path || current.Content != task.Content {
+		return conflictErr
+	}
 	var actual os.FileInfo
 	if !tasks.Prospective() {
 		actual, err = os.Lstat(task.Path)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return conflictErr
+			}
 			return err
 		}
 	}
@@ -280,8 +287,8 @@ func editTask(ctx context.Context, cwd string, repo *git.Repository, prefix stor
 	if err != nil {
 		return err
 	}
-	if current.Path != task.Path || current.Content != task.Content || (original != nil && !state.SameVersion(original, actual)) {
-		return errors.New("task changed while the editor was open; reconcile the draft and retry")
+	if original != nil && !state.SameVersion(original, actual) {
+		return conflictErr
 	}
 	resultPath := task.Path
 	if renaming {
