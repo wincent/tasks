@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -15,8 +16,73 @@ const (
 	globalConfigChildEnv = "TASKS_TEST_GLOBAL_CONFIG_CHILD"
 )
 
-// RunWithIsolatedHome keeps tests from loading personal Git configuration.
-// Call it from TestMain before libgit2 caches its config search paths.
+// sanitizedGitEnvKeys and sanitizedGitEnvPrefixes define the shared Git
+// environment sanitization list cleared by RunWithIsolatedHome and
+// RunWithGlobalGitConfig so ambient developer Git settings cannot leak into
+// tests.
+var (
+	sanitizedGitEnvKeys = []string{
+		"GIT_CONFIG_GLOBAL",
+		"GIT_CONFIG_SYSTEM",
+		"GIT_CONFIG_NOSYSTEM",
+		"GIT_CONFIG",
+		"GIT_CONFIG_COUNT",
+		"GIT_CONFIG_PARAMETERS",
+		"GIT_DIR",
+		"GIT_WORK_TREE",
+		"GIT_COMMON_DIR",
+		"GIT_INDEX_FILE",
+		"GIT_NAMESPACE",
+		"GIT_OBJECT_DIRECTORY",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+		"GIT_CEILING_DIRECTORIES",
+		"GIT_DISCOVERY_ACROSS_FILESYSTEM",
+	}
+	sanitizedGitEnvPrefixes = []string{
+		"GIT_CONFIG_KEY_",
+		"GIT_CONFIG_VALUE_",
+		"GIT_AUTHOR_",
+		"GIT_COMMITTER_",
+	}
+)
+
+type savedEnvVar struct {
+	key   string
+	value string
+	ok    bool
+}
+
+func isSanitizedGitEnvKey(key string) bool {
+	if slices.Contains(sanitizedGitEnvKeys, key) {
+		return true
+	}
+	for _, prefix := range sanitizedGitEnvPrefixes {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func saveEnvVar(key string) savedEnvVar {
+	value, ok := os.LookupEnv(key)
+	return savedEnvVar{key: key, value: value, ok: ok}
+}
+
+func restoreEnvVars(saved []savedEnvVar) {
+	for i := len(saved) - 1; i >= 0; i-- {
+		entry := saved[i]
+		if entry.ok {
+			_ = os.Setenv(entry.key, entry.value)
+		} else {
+			_ = os.Unsetenv(entry.key)
+		}
+	}
+}
+
+// RunWithIsolatedHome keeps tests from loading personal Git configuration or
+// inheriting ambient Git environment overrides. Call it from TestMain before
+// libgit2 caches its config search paths.
 func RunWithIsolatedHome(run func() int) int {
 	if os.Getenv(isolatedHomeEnv) == "1" {
 		// Re-executed test binaries inherit the parent's isolated home or an
@@ -31,7 +97,33 @@ func RunWithIsolatedHome(run func() int) int {
 	}
 	defer os.RemoveAll(home)
 
+	var saved []savedEnvVar
+	seen := make(map[string]struct{})
+	saveOnce := func(key string) {
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		saved = append(saved, saveEnvVar(key))
+	}
+	defer func() {
+		restoreEnvVars(saved)
+	}()
+
+	for _, entry := range os.Environ() {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok || !isSanitizedGitEnvKey(key) {
+			continue
+		}
+		saveOnce(key)
+		if err := os.Unsetenv(key); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+	}
+
 	for _, setting := range [][2]string{{"HOME", home}, {"XDG_CONFIG_HOME", home}, {isolatedHomeEnv, "1"}} {
+		saveOnce(setting[0])
 		if err := os.Setenv(setting[0], setting[1]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
@@ -78,14 +170,17 @@ func RunWithGlobalGitConfig(t *testing.T, files map[string]string) bool {
 		parts[i] = "^" + regexp.QuoteMeta(part) + "$"
 	}
 	command := exec.CommandContext(t.Context(), executable, "-test.run="+strings.Join(parts, "/"))
-	command.Env = EnvWithOverrides(
-		dropEnvPrefixes(os.Environ(), "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"),
+	overrides := make([]string, 0, len(sanitizedGitEnvKeys)+4)
+	overrides = append(overrides, sanitizedGitEnvKeys...)
+	overrides = append(overrides,
 		"HOME="+home,
 		"XDG_CONFIG_HOME="+filepath.Join(home, "xdg"),
-		"GIT_CONFIG_COUNT=0",
-		"GIT_CONFIG_PARAMETERS=",
 		isolatedHomeEnv+"=1",
 		globalConfigChildEnv+"="+t.Name(),
+	)
+	command.Env = EnvWithOverrides(
+		dropEnvPrefixes(os.Environ(), sanitizedGitEnvPrefixes...),
+		overrides...,
 	)
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("%s subprocess: %v\n%s", t.Name(), err, output)
