@@ -1,6 +1,6 @@
 # TASKS-202: Durably fsync newly created Pi session files before publishing claim-N.json
 
-Status: open
+Status: active
 
 ## Description
 
