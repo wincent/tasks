@@ -1,6 +1,6 @@
 # TASKS-184: Add Store.ScanSummaries to avoid retaining full Content strings on summary-only commands
 
-Status: open
+Status: active
 
 ## Description
 
