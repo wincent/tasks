@@ -1,6 +1,6 @@
 # TASKS-228: Audit findings: security concerns
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -43,3 +43,12 @@ Verified against standing trust-boundary invariants in `docs/adrs/0008-security-
 - Native cgo and C helpers (`copyNativeBytes`, `nativeSliceCount`, `nativeStringView`, `copyNativeOIDs`, `copyNativeStrings`, and `SIZE_MAX` overflow guards).
 - Interactive TTY sanitization and metadata control-character rejection (`internal/terminal/`, `internal/tail/`, `internal/cli/`, `internal/config/`, `internal/store/`).
 - External process invocation, hook handling, and Pi launch containment (`internal/cli/hooks.go`, `internal/cli/editor.go`, `internal/cli/launch.go`, `internal/cli/command_sh.go`, `internal/process/`).
+
+## Closed (2026-12-02T16:03:07Z)
+
+Split all 3 findings from this security audit into focused implementation tasks:
+
+- `TASKS-232`: Reject NUL bytes and bound multiplicative include expansion in Git config parsing (findings #1 and #2)
+- `TASKS-233`: Require VALIDSIG, reject duplicate TRUST lines, and harden temp paths in signing adapter (finding #3)
+
+No findings were rejected or deferred.
