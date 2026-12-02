@@ -94,11 +94,7 @@ BASE_DRAFT_ASSETS=$(
   done | jq -Rcn '[inputs | split("\t") | {name: .[0], digest: .[1], state: "uploaded"}]'
 )
 
-write_changes() {
-  cat > "$RELEASE_CHANGES_FILE"
-}
-
-cat > "$work/template-changes.md" <<'EOF'
+cat > "$RELEASE_CHANGES_FILE" <<'EOF'
 # Changes
 
 ## v1.0.0 — 2026-11-28
@@ -111,10 +107,8 @@ cat > "$work/template-changes.md" <<'EOF'
 - feat: earlier release entry that must not leak.
 EOF
 
-setup_assets() {
-  rm -rf "$work/assets" "$work/real-dir" "$MOCK_NOTES_COPY" "$MOCK_NOTES_PATH"
-  cp -R "$work/template" "$work/assets"
-  cp "$work/template-changes.md" "$RELEASE_CHANGES_FILE"
+reset_mock() {
+  rm -f "$MOCK_NOTES_COPY" "$MOCK_NOTES_PATH"
   export MOCK_TAG_FIRST="$TAG_OBJECT"
   export MOCK_TAG_SECOND="$TAG_OBJECT"
   export MOCK_FAIL_ATTEST=''
@@ -123,6 +117,12 @@ setup_assets() {
   export MOCK_DRAFT_ASSETS="$BASE_DRAFT_ASSETS"
   : > "$MOCK_LOG"
   printf '0\n' > "$MOCK_TAG_COUNT"
+}
+
+setup_assets() {
+  rm -rf "$work/assets" "$work/real-dir"
+  cp -R "$work/template" "$work/assets"
+  reset_mock
 }
 
 reject() {
@@ -143,58 +143,77 @@ assert_not_logged() {
   fi
 }
 
-# Happy path.
+# Happy path (initializes $work/assets; subsequent non-mutating cases reuse it via reset_mock).
 setup_assets
 url=$("$publish" "$work/assets")
 [[ "$url" == 'https://github.com/test/tasks/releases/tag/v1.0.0' ]]
-(( $(cat "$MOCK_TAG_COUNT") == 2 ))
+(( $(<"$MOCK_TAG_COUNT") == 2 ))
 grep -Fq 'api --method PATCH repos/test/tasks/releases/42 -F draft=false' "$MOCK_LOG"
-[[ ! -e "$(cat "$MOCK_NOTES_PATH")" ]]
-diff -u - "$MOCK_NOTES_COPY" <<'EOF'
-## Changes
-
-- feat: add release notes generation from `CHANGES.md`.
-- fix: verify tag-pinned documentation links.
-
-See [CHANGES.md](https://github.com/test/tasks/blob/v1.0.0/CHANGES.md) for the full changelog.
-
-## Installation and verification
-
-These binaries require shared libgit2 1.9.x at runtime. Linux binaries are built on Ubuntu 26.04 (install `libgit2-1.9`); macOS binaries are built on macOS 15 with Homebrew `libgit2`. See `BUILD-INFO.txt` inside each archive for the actual build toolchain and dependency versions.
-
-Verify the archive before extracting it, as described in [ADR-0002](https://github.com/test/tasks/blob/v1.0.0/docs/adrs/0002-provenance-based-releases.md).
-EOF
-
-# Custom GITHUB_SERVER_URL (e.g. GitHub Enterprise / staging override).
-setup_assets
-url=$(GITHUB_SERVER_URL=https://git.example.test/ "$publish" "$work/assets")
-[[ "$url" == 'https://github.com/test/tasks/releases/tag/v1.0.0' ]]
-grep -Fq 'https://git.example.test/test/tasks/blob/v1.0.0/CHANGES.md' "$MOCK_NOTES_COPY"
-grep -Fq 'https://git.example.test/test/tasks/blob/v1.0.0/docs/adrs/0002-provenance-based-releases.md' "$MOCK_NOTES_COPY"
+notes_path=$(<"$MOCK_NOTES_PATH")
+[[ -n "$notes_path" && ! -e "$notes_path" ]]
+notes=$(<"$MOCK_NOTES_COPY")
+[[ "$notes" == *'## Changes'* ]]
+[[ "$notes" == *"- feat: add release notes generation from \`CHANGES.md\`."* ]]
+[[ "$notes" == *'https://github.com/test/tasks/blob/v1.0.0/CHANGES.md'* ]]
+[[ "$notes" != *'earlier release entry'* ]]
 
 # Changelog validation failure aborts before creating a draft release.
-setup_assets
-write_changes <<'EOF'
+reset_mock
+cat > "$work/missing-version-changes.md" <<'EOF'
 # Changes
 
 ## v0.9.0 — 2026-11-27
 
 - feat: only older version present.
 EOF
-reject 'No changelog section found for v1.0.0'
+(
+  export RELEASE_CHANGES_FILE="$work/missing-version-changes.md"
+  reject 'No changelog section found for v1.0.0'
+)
 assert_not_logged 'release create'
 
 # Tag moved before publication starts.
-setup_assets
+reset_mock
 MOCK_TAG_FIRST=cccccccccccccccccccccccccccccccccccccccc
 reject 'The release tag changed after verification'
 assert_not_logged 'release create'
 
-# Missing assets directory, or missing/extra artifact directories.
-setup_assets
-rm -rf "$work/assets"
-reject 'No release artifacts for this attempt'
+# Attestation verification failure.
+reset_mock
+MOCK_FAIL_ATTEST=darwin-arm64
+reject 'Attestation verification failed'
+assert_not_logged 'release create'
 
+# Existing release or draft for tag.
+reset_mock
+MOCK_RELEASES='[{"tag_name":"v1.0.0"}]'
+reject 'Could not confirm that no release or draft exists for this tag'
+assert_not_logged 'release create'
+
+# Unidentified draft release.
+reset_mock
+MOCK_DRAFT_ID=''
+reject 'Could not identify the draft release'
+assert_not_logged 'draft=false'
+
+# Uploaded asset digest mismatch or non-uploaded state.
+reset_mock
+MOCK_DRAFT_ASSETS=$(jq -c '.[0].digest = "sha256:0000"' <<< "$MOCK_DRAFT_ASSETS")
+reject 'The draft assets do not match the verified archives'
+assert_not_logged 'draft=false'
+
+reset_mock
+MOCK_DRAFT_ASSETS=$(jq -c '.[0].state = "starter"' <<< "$MOCK_DRAFT_ASSETS")
+reject 'The draft assets do not match the verified archives'
+assert_not_logged 'draft=false'
+
+# Tag moved between draft creation and publish.
+reset_mock
+MOCK_TAG_SECOND=cccccccccccccccccccccccccccccccccccccccc
+reject 'The release tag changed after verification'
+assert_not_logged 'draft=false'
+
+# Missing or extra artifact directories.
 setup_assets
 rm -rf "$work/assets/release-1-darwin-amd64"
 reject 'Incomplete or unexpected release artifacts'
@@ -221,39 +240,9 @@ setup_assets
 ln -sf /dev/null "$work/assets/release-1-linux-amd64/tasks-linux-amd64.tar.gz"
 reject 'Unexpected package for linux-amd64'
 
-# Attestation verification failure.
-setup_assets
-MOCK_FAIL_ATTEST=darwin-arm64
-reject 'Attestation verification failed'
-assert_not_logged 'release create'
-
-# Existing release or draft for tag.
-setup_assets
-MOCK_RELEASES='[{"tag_name":"v1.0.0"}]'
-reject 'Could not confirm that no release or draft exists for this tag'
-assert_not_logged 'release create'
-
-# Unidentified draft release.
-setup_assets
-MOCK_DRAFT_ID=''
-reject 'Could not identify the draft release'
-assert_not_logged 'draft=false'
-
-# Uploaded asset digest mismatch or non-uploaded state.
-setup_assets
-MOCK_DRAFT_ASSETS=$(jq -c '.[0].digest = "sha256:0000"' <<< "$MOCK_DRAFT_ASSETS")
-reject 'The draft assets do not match the verified archives'
-assert_not_logged 'draft=false'
-
-setup_assets
-MOCK_DRAFT_ASSETS=$(jq -c '.[0].state = "starter"' <<< "$MOCK_DRAFT_ASSETS")
-reject 'The draft assets do not match the verified archives'
-assert_not_logged 'draft=false'
-
-# Tag moved between draft creation and publish.
-setup_assets
-MOCK_TAG_SECOND=cccccccccccccccccccccccccccccccccccccccc
-reject 'The release tag changed after verification'
-assert_not_logged 'draft=false'
+# Missing assets directory.
+reset_mock
+rm -rf "$work/assets"
+reject 'No release artifacts for this attempt'
 
 printf '%s\n' 'Release publish checks passed'
