@@ -7,7 +7,12 @@ import (
 	"time"
 )
 
-const hasconfigURLPrefix = "hasconfig:remote.*.url:"
+const (
+	hasconfigURLPrefix = "hasconfig:remote.*.url:"
+
+	hasconfigMaxVisitedRecords    = 100000
+	hasconfigMaxIncludeExpansions = 4096
+)
 
 // A record keeps its file origin and scope even when evaluated in an application
 // backend. Command captures and ordinary per-operation files have distinct loaders.
@@ -29,6 +34,8 @@ type hasconfigEvaluation struct {
 	work                   *configurationWork
 	matches                func(string, string) (bool, error)
 	urls                   []string
+	visitedRecords         int
+	includeExpansions      int
 	scan                   bool
 	inHasconfig            bool
 	protectedOwnership     bool
@@ -39,6 +46,7 @@ type hasconfigEvaluation struct {
 // It does not apply any records or extend the protected scope of command includes.
 func (evaluation *hasconfigEvaluation) validateOwnership(sources []hasconfigSource) error {
 	evaluation.scan = true
+	evaluation.visitedRecords, evaluation.includeExpansions = 0, 0
 	for _, source := range sources {
 		if source.command {
 			continue
@@ -107,6 +115,7 @@ func (evaluation *hasconfigEvaluation) evaluateEach(sources []hasconfigSource, v
 		defer func() { work.evaluationTime += time.Since(start) }()
 	}
 	evaluation.scan, evaluation.urls = true, nil
+	evaluation.visitedRecords, evaluation.includeExpansions = 0, 0
 	for _, source := range sources {
 		if err := evaluation.walk(source, source.records, 0, source.level, false, nil); err != nil {
 			return err
@@ -126,6 +135,10 @@ func (evaluation *hasconfigEvaluation) walk(source hasconfigSource, records []ha
 		return errors.New("Git includes exceed the maximum nesting depth")
 	}
 	for _, record := range records {
+		evaluation.visitedRecords++
+		if evaluation.visitedRecords > hasconfigMaxVisitedRecords {
+			return errors.New("Git configuration exceeds the maximum visited records")
+		}
 		// Change only the stack-local record, never the source slice or value.
 		if depth > 0 || level != 0 {
 			record.level = level
@@ -182,6 +195,10 @@ func (evaluation *hasconfigEvaluation) walk(source hasconfigSource, records []ha
 				return errors.New("relative command Git include has no originating configuration file")
 			}
 			path = filepath.Dir(record.origin) + string(filepath.Separator) + path
+		}
+		evaluation.includeExpansions++
+		if evaluation.includeExpansions > hasconfigMaxIncludeExpansions {
+			return errors.New("Git includes exceed the maximum expansion count")
 		}
 		included, err := source.load(path)
 		if err != nil {

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func writeCommandInclude(t *testing.T, path, contents string) {
@@ -854,4 +855,409 @@ func TestConfigurationFileCaptureRejectsNonRegularAndOversized(t *testing.T) {
 	if _, err := capture.borrowRegularRecords(dangling); err == nil || err.Error() != "cannot read ordinary Git configuration" {
 		t.Fatalf("borrowRegularRecords(dangling) after borrowRecords: got %v, want error", err)
 	}
+}
+
+func TestConfigurationParseRejectsNULBytes(t *testing.T) {
+	if err := initialize(); err != nil {
+		t.Fatal(err)
+	}
+
+	makeTargets := func(t *testing.T) (regular, fifo string) {
+		t.Helper()
+		dir := t.TempDir()
+		regular = filepath.Join(dir, "secret-target.cfg")
+		writeCommandInclude(t, regular, "[tasktool]\nvalue = secret-from-target\n")
+		fifo = filepath.Join(dir, "secret-target.fifo")
+		if err := syscall.Mkfifo(fifo, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return regular, fifo
+	}
+
+	payloads := func(target string) []struct {
+		name    string
+		content string
+	} {
+		return []struct {
+			name    string
+			content string
+		}{
+			{
+				name:    "include-after-nul-backslash",
+				content: "[a]\nk = x\x00\\\n[include]\n\tpath = " + target + "\n",
+			},
+			{
+				name:    "includeIf-after-nul-backslash",
+				content: "[a]\nk = x\x00\\\n[includeIf \"gitdir:**\"]\n\tpath = " + target + "\n",
+			},
+			{
+				name:    "include-after-quoted-nul-backslash",
+				content: "[a]\nk = \"x\x00\"\\\n[include]\n\tpath = " + target + "\n",
+			},
+			{
+				name:    "include-after-nul-comment-backslash",
+				content: "[a]\nk = x\x00 # comment\\\n[include]\n\tpath = " + target + "\n",
+			},
+			{
+				name:    "includeIf-after-nul-backslash-crlf",
+				content: "[a]\nk = x\x00\\\r\n[includeIf \"onbranch:main\"]\n\tpath = " + target + "\n",
+			},
+		}
+	}
+
+	t.Run("direct-parsers", func(t *testing.T) {
+		regular, fifo := makeTargets(t)
+		origin := filepath.Join(t.TempDir(), "secret-origin.cfg")
+		t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "nonexistent-tmpdir"))
+		for _, targetKind := range []struct {
+			name string
+			path string
+		}{
+			{name: "regular", path: regular},
+			{name: "fifo", path: fifo},
+		} {
+			for _, tc := range payloads(targetKind.path) {
+				t.Run(targetKind.name+"/"+tc.name, func(t *testing.T) {
+					checkErr := func(label string, err error) {
+						t.Helper()
+						if err == nil || err.Error() != errConfigurationContainsNUL.Error() {
+							t.Fatalf("%s: got %v, want %v", label, err, errConfigurationContainsNUL)
+						}
+						if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), targetKind.path) {
+							t.Fatalf("%s leaked sensitive details: %v", label, err)
+						}
+					}
+
+					records, err := configurationParseFileRecords(origin, []byte(tc.content))
+					if len(records) != 0 {
+						t.Fatalf("configurationParseFileRecords returned records: %#v", records)
+					}
+					checkErr("configurationParseFileRecords", err)
+
+					overlay, err := configurationParseInclude(origin, []byte(tc.content))
+					if overlay != nil {
+						t.Fatal("configurationParseInclude returned non-nil overlay")
+					}
+					checkErr("configurationParseInclude", err)
+
+					records, err = configurationParseMaskedFileRecords(origin, tc.content, "tasktool-frozen-include")
+					if len(records) != 0 {
+						t.Fatalf("configurationParseMaskedFileRecords returned records: %#v", records)
+					}
+					checkErr("configurationParseMaskedFileRecords", err)
+
+					overlay, err = configurationParseMaskedInclude(origin, tc.content, "tasktool-frozen-include")
+					if overlay != nil {
+						t.Fatal("configurationParseMaskedInclude returned non-nil overlay")
+					}
+					checkErr("configurationParseMaskedInclude", err)
+
+					err = configurationParseMaskedEach(tc.content, "tasktool-frozen-include", nil)
+					checkErr("configurationParseMaskedEach", err)
+				})
+			}
+		}
+	})
+
+	t.Run("repository-open-and-command-includes", func(t *testing.T) {
+		regular, fifo := makeTargets(t)
+		for _, targetKind := range []struct {
+			name string
+			path string
+		}{
+			{name: "regular", path: regular},
+			{name: "fifo", path: fifo},
+		} {
+			for _, tc := range payloads(targetKind.path)[:2] {
+				t.Run("local-config/"+targetKind.name+"/"+tc.name, func(t *testing.T) {
+					_, root := fixture(t, false)
+					configPath := filepath.Join(root, ".git", "config")
+					existing, err := os.ReadFile(configPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					writeCommandInclude(t, configPath, string(existing)+"\n"+tc.content)
+
+					opened, err := Open(root)
+					if opened != nil {
+						opened.Close()
+					}
+					if err == nil {
+						t.Fatal("Open accepted NUL-bearing local config")
+					}
+					if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), targetKind.path) {
+						t.Fatalf("Open error leaked sensitive details: %v", err)
+					}
+				})
+
+				t.Run("local-include/"+targetKind.name+"/"+tc.name, func(t *testing.T) {
+					_, root := fixture(t, false)
+					incPath := filepath.Join(t.TempDir(), "secret-included.cfg")
+					writeCommandInclude(t, incPath, tc.content)
+					configPath := filepath.Join(root, ".git", "config")
+					existing, err := os.ReadFile(configPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					writeCommandInclude(t, configPath, string(existing)+"\n[include]\n\tpath = "+incPath+"\n")
+
+					opened, err := Open(root)
+					if opened != nil {
+						opened.Close()
+					}
+					if err == nil || err.Error() != errConfigurationContainsNUL.Error() {
+						t.Fatalf("Open local include: got %v, want %v", err, errConfigurationContainsNUL)
+					}
+				})
+
+				t.Run("command-include/"+targetKind.name+"/"+tc.name, func(t *testing.T) {
+					_, root := fixture(t, false)
+					cmdPath := filepath.Join(t.TempDir(), "secret-command.cfg")
+					writeCommandInclude(t, cmdPath, tc.content)
+					injectConfiguration(t, [2]string{"include.path", cmdPath})
+					t.Setenv("GIT_CONFIG_PARAMETERS", "")
+
+					opened, err := Open(root)
+					if opened != nil {
+						opened.Close()
+					}
+					if err == nil || err.Error() != errConfigurationContainsNUL.Error() {
+						t.Fatalf("Open command include: got %v, want %v", err, errConfigurationContainsNUL)
+					}
+				})
+			}
+		}
+
+		t.Run("post-open-refresh", func(t *testing.T) {
+			repo, root := fixture(t, false)
+			configPath := filepath.Join(root, ".git", "config")
+			existing, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeCommandInclude(t, configPath, string(existing)+"\n[a]\nk = x\x00\\\n[include]\n\tpath = "+fifo+"\n")
+
+			if _, err := repo.Config("tasktool.value"); err == nil || err.Error() != errConfigurationContainsNUL.Error() {
+				t.Fatalf("Config after NUL edit: got %v, want %v", err, errConfigurationContainsNUL)
+			}
+		})
+	})
+}
+
+// writeIncludeBomb writes files for include depths 1..maxDepth where each
+// internal level includes the next level fanout times, returning the level-1
+// path so a depth-0 root including it stays within the depth-10 limit.
+func writeIncludeBomb(t *testing.T, dir string, maxDepth, fanout int, section string) string {
+	t.Helper()
+	leaf := filepath.Join(dir, fmt.Sprintf("level-%d.cfg", maxDepth))
+	writeCommandInclude(t, leaf, "[tasktool]\n\tvalue = bomb\n")
+	for level := maxDepth - 1; level >= 1; level-- {
+		next := fmt.Sprintf("level-%d.cfg", level+1)
+		var b strings.Builder
+		for i := 0; i < fanout; i++ {
+			b.WriteString(section)
+			b.WriteString("\n\tpath = ")
+			b.WriteString(next)
+			b.WriteByte('\n')
+		}
+		writeCommandInclude(t, filepath.Join(dir, fmt.Sprintf("level-%d.cfg", level)), b.String())
+	}
+	return filepath.Join(dir, "level-1.cfg")
+}
+
+func TestHasconfigEvaluationBoundsIncludeExpansionAndVisitedRecords(t *testing.T) {
+	t.Run("high-fanout-depth-10-open-preflight", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			section string
+		}{
+			{name: "include", section: "[include]"},
+			{name: "hasconfig", section: `[includeIf "hasconfig:remote.*.url:never"]`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, root := fixture(t, false)
+				bombDir := t.TempDir()
+				entry := writeIncludeBomb(t, bombDir, 10, 10, tc.section)
+				configPath := filepath.Join(root, ".git", "config")
+				existing, err := os.ReadFile(configPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var extra strings.Builder
+				extra.Write(existing)
+				extra.WriteByte('\n')
+				for i := 0; i < 10; i++ {
+					extra.WriteString(tc.section)
+					extra.WriteString("\n\tpath = ")
+					extra.WriteString(entry)
+					extra.WriteByte('\n')
+				}
+				writeCommandInclude(t, configPath, extra.String())
+
+				start := time.Now()
+				opened, err := Open(root)
+				elapsed := time.Since(start)
+				if opened != nil {
+					opened.Close()
+				}
+				if err == nil || err.Error() != "Git includes exceed the maximum expansion count" {
+					t.Fatalf("Open %s bomb: got %v, want expansion limit error", tc.name, err)
+				}
+				if strings.Contains(err.Error(), bombDir) {
+					t.Fatalf("Open %s bomb error leaked path: %v", tc.name, err)
+				}
+				if elapsed > 5*time.Second {
+					t.Fatalf("Open %s bomb took too long: %v", tc.name, elapsed)
+				}
+			})
+		}
+	})
+
+	t.Run("high-fanout-depth-10-command-include", func(t *testing.T) {
+		_, root := fixture(t, false)
+		bombDir := t.TempDir()
+		entry := writeIncludeBomb(t, bombDir, 10, 10, "[include]")
+		injectConfiguration(t, [2]string{"include.path", entry})
+		t.Setenv("GIT_CONFIG_PARAMETERS", "")
+
+		start := time.Now()
+		opened, err := Open(root)
+		elapsed := time.Since(start)
+		if opened != nil {
+			opened.Close()
+		}
+		if err == nil || err.Error() != "Git includes exceed the maximum expansion count" {
+			t.Fatalf("Open command bomb: got %v, want expansion limit error", err)
+		}
+		if elapsed > 5*time.Second {
+			t.Fatalf("Open command bomb took too long: %v", elapsed)
+		}
+	})
+
+	t.Run("high-fanout-depth-10-effective-config-refresh", func(t *testing.T) {
+		repo, root := fixture(t, false)
+		bombDir := t.TempDir()
+		entry := writeIncludeBomb(t, bombDir, 10, 10, "[include]")
+		configPath := filepath.Join(root, ".git", "config")
+		existing, err := os.ReadFile(configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeCommandInclude(t, configPath, string(existing)+"\n[include]\n\tpath = "+entry+"\n")
+
+		start := time.Now()
+		_, err = repo.Config("tasktool.value")
+		elapsed := time.Since(start)
+		if err == nil || err.Error() != "Git includes exceed the maximum expansion count" {
+			t.Fatalf("Config bomb refresh: got %v, want expansion limit error", err)
+		}
+		if elapsed > 5*time.Second {
+			t.Fatalf("Config bomb refresh took too long: %v", elapsed)
+		}
+	})
+
+	t.Run("synthetic-expansion-and-ownership-bounds", func(t *testing.T) {
+		t.Parallel()
+		// Depth-10 fanout-10 graph fails promptly in both validateOwnership and evaluate.
+		levels := make([][]hasconfigRecord, 11)
+		for level := 0; level < 10; level++ {
+			next := fmt.Sprintf("/level-%d", level+1)
+			recs := make([]hasconfigRecord, 10)
+			for i := range recs {
+				target := next
+				recs[i] = hasconfigRecord{name: "include.path", value: &target}
+			}
+			levels[level] = recs
+		}
+		levels[10] = []hasconfigRecord{{name: "tasktool.leaf"}}
+
+		for _, mode := range []string{"ownership", "evaluate"} {
+			loads := 0
+			source := hasconfigSource{
+				records: levels[0],
+				load: func(path string) ([]hasconfigRecord, error) {
+					loads++
+					var idx int
+					if _, err := fmt.Sscanf(path, "/level-%d", &idx); err != nil {
+						return nil, err
+					}
+					return levels[idx], nil
+				},
+			}
+			var err error
+			if mode == "ownership" {
+				err = (&hasconfigEvaluation{}).validateOwnership([]hasconfigSource{source})
+			} else {
+				_, err = (&hasconfigEvaluation{}).evaluate([]hasconfigSource{source})
+			}
+			if err == nil || err.Error() != "Git includes exceed the maximum expansion count" {
+				t.Fatalf("%s bomb: got %v, want expansion limit error", mode, err)
+			}
+			if loads != hasconfigMaxIncludeExpansions {
+				t.Fatalf("%s bomb loaded %d times, want exactly %d", mode, loads, hasconfigMaxIncludeExpansions)
+			}
+		}
+
+		// Exact expansion boundaries for single-pass ownership and two-pass evaluate.
+		emptyTarget := "/empty"
+		makeIncludes := func(n int) hasconfigSource {
+			recs := make([]hasconfigRecord, n)
+			for i := range recs {
+				recs[i] = hasconfigRecord{name: "include.path", value: &emptyTarget}
+			}
+			return hasconfigSource{
+				records: recs,
+				load:    func(string) ([]hasconfigRecord, error) { return nil, nil },
+			}
+		}
+		if err := (&hasconfigEvaluation{}).validateOwnership([]hasconfigSource{makeIncludes(hasconfigMaxIncludeExpansions)}); err != nil {
+			t.Fatalf("validateOwnership at exact expansion bound failed: %v", err)
+		}
+		if err := (&hasconfigEvaluation{}).validateOwnership([]hasconfigSource{makeIncludes(hasconfigMaxIncludeExpansions + 1)}); err == nil || err.Error() != "Git includes exceed the maximum expansion count" {
+			t.Fatalf("validateOwnership over expansion bound: got %v", err)
+		}
+		if _, err := (&hasconfigEvaluation{}).evaluate([]hasconfigSource{makeIncludes(hasconfigMaxIncludeExpansions / 2)}); err != nil {
+			t.Fatalf("evaluate at exact expansion bound failed: %v", err)
+		}
+		if _, err := (&hasconfigEvaluation{}).evaluate([]hasconfigSource{makeIncludes(hasconfigMaxIncludeExpansions/2 + 1)}); err == nil || err.Error() != "Git includes exceed the maximum expansion count" {
+			t.Fatalf("evaluate over expansion bound: got %v", err)
+		}
+	})
+
+	t.Run("visited-records-bound", func(t *testing.T) {
+		t.Parallel()
+		// Low expansion count (200) multiplying a 1,000-record leaf exceeds the visited-records ceiling.
+		leafPath := "/leaf"
+		leaf := make([]hasconfigRecord, 1000)
+		for i := range leaf {
+			leaf[i] = hasconfigRecord{name: "tasktool.item"}
+		}
+		root := make([]hasconfigRecord, 200)
+		for i := range root {
+			root[i] = hasconfigRecord{name: "include.path", value: &leafPath}
+		}
+		source := hasconfigSource{
+			records: root,
+			load:    func(string) ([]hasconfigRecord, error) { return leaf, nil },
+		}
+		if err := (&hasconfigEvaluation{}).validateOwnership([]hasconfigSource{source}); err == nil || err.Error() != "Git configuration exceeds the maximum visited records" {
+			t.Fatalf("validateOwnership visited-records bound: got %v", err)
+		}
+		if _, err := (&hasconfigEvaluation{}).evaluate([]hasconfigSource{source}); err == nil || err.Error() != "Git configuration exceeds the maximum visited records" {
+			t.Fatalf("evaluate visited-records bound: got %v", err)
+		}
+
+		// Exact visited-records boundary in validateOwnership.
+		exact := make([]hasconfigRecord, hasconfigMaxVisitedRecords)
+		for i := range exact {
+			exact[i] = hasconfigRecord{name: "tasktool.item"}
+		}
+		if err := (&hasconfigEvaluation{}).validateOwnership([]hasconfigSource{{records: exact}}); err != nil {
+			t.Fatalf("validateOwnership at exact visited-records bound failed: %v", err)
+		}
+		over := append(exact, hasconfigRecord{name: "tasktool.item"})
+		if err := (&hasconfigEvaluation{}).validateOwnership([]hasconfigSource{{records: over}}); err == nil || err.Error() != "Git configuration exceeds the maximum visited records" {
+			t.Fatalf("validateOwnership over visited-records bound: got %v", err)
+		}
+	})
 }
