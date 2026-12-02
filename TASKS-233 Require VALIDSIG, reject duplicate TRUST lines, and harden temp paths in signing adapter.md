@@ -1,6 +1,6 @@
 # TASKS-233: Require VALIDSIG, reject duplicate TRUST lines, and harden temp paths in signing adapter
 
-Status: open
+Status: active
 
 ## Description
 
