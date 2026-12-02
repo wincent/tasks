@@ -1042,3 +1042,113 @@ func TestCleanupPreviewAndApplyProspectiveStore(t *testing.T) {
 		t.Fatal("expected filtered task/example-3 to be kept")
 	}
 }
+
+func TestCleanupTopicIndexCaseInsensitiveAndDeterministic(t *testing.T) {
+	t.Parallel()
+
+	topics := map[string]string{
+		"task/Example-1": "EXAMPLE-9",
+		"task/EXAMPLE-1": "EXAMPLE-2",
+		"TASK/example-1": "EXAMPLE-5",
+		"release/Alpha":  "EXAMPLE-4",
+	}
+	wantErr := "branch is the recorded destination for EXAMPLE-2; retarget that task first"
+
+	// Repeated builds and direct scans must produce identical, deterministic
+	// errors regardless of Go map iteration order.
+	for range 32 {
+		idx := indexRecordedTopics(topics)
+		for _, ref := range []string{
+			"refs/heads/task/example-1",
+			"refs/heads/task/EXAMPLE-1",
+			"REFS/HEADS/Task/Example-1",
+		} {
+			gotIdx := idx.check(ref)
+			gotScan := checkUnrecordedDestination(topics, ref)
+			if gotIdx == nil || gotIdx.Error() != wantErr {
+				t.Fatalf("idx.check(%q) = %v, want %q", ref, gotIdx, wantErr)
+			}
+			if gotScan == nil || gotScan.Error() != wantErr {
+				t.Fatalf("checkUnrecordedDestination(%q) = %v, want %q", ref, gotScan, wantErr)
+			}
+		}
+		for _, ref := range []string{
+			"refs/heads/task/example-2",
+			"refs/tags/task/example-1",
+			"task/example-1",
+		} {
+			if err := idx.check(ref); err != nil {
+				t.Fatalf("idx.check(%q) = %v, want nil", ref, err)
+			}
+			if err := checkUnrecordedDestination(topics, ref); err != nil {
+				t.Fatalf("checkUnrecordedDestination(%q) = %v, want nil", ref, err)
+			}
+		}
+	}
+	if err := indexRecordedTopics(nil).check("refs/heads/task/example-1"); err != nil {
+		t.Fatalf("nil index check = %v, want nil", err)
+	}
+	if err := checkUnrecordedDestination(nil, "refs/heads/task/example-1"); err != nil {
+		t.Fatalf("nil scan check = %v, want nil", err)
+	}
+
+	// End-to-end cleanupPass: preview and apply index case-colliding topics
+	// deterministically and reload the committed index when store.Branch moves.
+	repo, root := fixture(t)
+	ticket1 := strings.TrimSpace(run(t, root, "create", "First", "--body", "Records upper-case topic"))
+	ticket2 := strings.TrimSpace(run(t, root, "create", "Second", "--body", "Records mixed-case topic"))
+	ticket3 := strings.TrimSpace(run(t, root, "create", "Third", "--body", "Will record another topic later"))
+	tasksDir := filepath.Dir(ticket1)
+
+	setTopic := func(path, topic string) {
+		t.Helper()
+		content := string(testutil.ReadFile(t, path))
+		updated := strings.Replace(content, "Status: open\n", "Status: open\nTopic: "+topic+"\n", 1)
+		if updated == content {
+			t.Fatalf("failed to inject topic into %s", path)
+		}
+		testutil.WriteFile(t, path, []byte(updated))
+	}
+	setTopic(ticket1, "task/EXAMPLE-10")
+	setTopic(ticket2, "task/Example-10")
+	commitFixtureFiles(t, tasksDir, "record case-colliding topics", filepath.Base(ticket1), filepath.Base(ticket2))
+	meta1 := fixtureRevision(t, repo, store.Branch)
+
+	previewPass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main"}
+	defer previewPass.close()
+	wantTicket1 := "branch is the recorded destination for EXAMPLE-1; retarget that task first"
+	for _, ref := range []string{"refs/heads/task/example-10", "refs/heads/task/EXAMPLE-10"} {
+		if err := previewPass.requireUnrecordedDestination(ref); err == nil || err.Error() != wantTicket1 {
+			t.Fatalf("preview requireUnrecordedDestination(%q) = %v, want %q", ref, err, wantTicket1)
+		}
+	}
+	if err := previewPass.requireUnrecordedDestination("refs/heads/task/example-11"); err != nil {
+		t.Fatalf("preview unrecorded branch = %v, want nil", err)
+	}
+
+	applyPass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main", apply: true}
+	defer applyPass.close()
+	for _, ref := range []string{"refs/heads/task/example-10", "refs/heads/task/EXAMPLE-10"} {
+		if err := applyPass.requireUnrecordedDestinationForApply(meta1, ref); err == nil || err.Error() != wantTicket1 {
+			t.Fatalf("apply requireUnrecordedDestinationForApply(%q) = %v, want %q", ref, err, wantTicket1)
+		}
+	}
+	if applyPass.committedTopicScans != 1 {
+		t.Fatalf("committedTopicScans = %d, want 1", applyPass.committedTopicScans)
+	}
+
+	// Commit a new topic on a new head.ID and verify the committed index reloads.
+	setTopic(ticket3, "task/ExAmPlE-11")
+	commitFixtureFiles(t, tasksDir, "record mixed-case topic on new head", filepath.Base(ticket3))
+	meta2 := fixtureRevision(t, repo, store.Branch)
+	if meta2 == meta1 {
+		t.Fatal("commit did not advance tasks branch")
+	}
+	wantTicket3 := "branch is the recorded destination for EXAMPLE-3; retarget that task first"
+	if err := applyPass.requireUnrecordedDestinationForApply(meta2, "refs/heads/task/example-11"); err == nil || err.Error() != wantTicket3 {
+		t.Fatalf("apply after reload = %v, want %q", err, wantTicket3)
+	}
+	if applyPass.committedTopicScans != 2 {
+		t.Fatalf("committedTopicScans after reload = %d, want 2", applyPass.committedTopicScans)
+	}
+}

@@ -127,6 +127,9 @@ func cleanupTask(ctx context.Context, cwd string, repo *git.Repository, a argume
 			retained = append(retained, entry)
 		}
 	}
+	if !apply && len(branches) > 0 {
+		pass.preparePreviewReservations(retained)
+	}
 	for _, name := range branches {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -166,41 +169,45 @@ type cachedWorktree struct {
 	headInfo os.FileInfo
 }
 
-// cleanupPass caches per-pass state across a cleanupTask run. Committed topic
-// maps (keyed by immutable store.Branch OID) and validated worktree/store
-// handles are reused across both preview and apply passes; destination tips
-// and full checkout snapshots are cached only in preview mode while apply mode
-// re-resolves destination tips and re-verifies mutable working-tree topics,
-// registrations, and branch reservations at every mutation boundary.
+// cleanupPass caches per-pass state across a cleanupTask run. Indexed
+// committed topic maps (keyed by immutable store.Branch OID) and validated
+// worktree/store handles are reused across both preview and apply passes;
+// destination tips, full checkout snapshots, and retained branch reservations
+// are cached only in preview mode while apply mode re-resolves destination
+// tips and re-verifies mutable working-tree topics, registrations, and branch
+// reservations at every mutation boundary.
 type cleanupPass struct {
-	repo                *git.Repository
-	prefix              store.Prefix
-	defaultTarget       destination
-	apply               bool
-	tips                map[destination]cachedDestinationTip
-	storeLoaded         bool
-	tasks               *store.Store
-	storeErr            error
-	inspector           *store.Inspector
-	topicsLoaded        bool
-	topics              map[string]string
-	topicsErr           error
-	committedTopics     map[git.ID]map[string]string
-	committedTopicScans int
-	targets             map[int]cachedCleanupTarget
-	previewCandidates   []int
-	previewBatchDone    bool
-	snapshot            *store.TicketSnapshot
-	snapshotHead        git.ID
-	cleanChecks         int
-	primaryLoaded       bool
-	primary             git.Paths
-	primaryCache        *cachedWorktree
-	linkedCache         map[string]cachedWorktree
-	entriesLoaded       bool
-	entries             []checkout
-	checkoutOpens       int
-	now                 func() time.Time
+	repo                      *git.Repository
+	prefix                    store.Prefix
+	defaultTarget             destination
+	apply                     bool
+	tips                      map[destination]cachedDestinationTip
+	storeLoaded               bool
+	tasks                     *store.Store
+	storeErr                  error
+	inspector                 *store.Inspector
+	topicsLoaded              bool
+	topicIndex                topicIndex
+	topicsErr                 error
+	committedTopics           map[git.ID]topicIndex
+	committedTopicScans       int
+	targets                   map[int]cachedCleanupTarget
+	previewCandidates         []int
+	previewBatchDone          bool
+	previewReservationsLoaded bool
+	previewReservations       branchReservations
+	previewReservationScans   int
+	snapshot                  *store.TicketSnapshot
+	snapshotHead              git.ID
+	cleanChecks               int
+	primaryLoaded             bool
+	primary                   git.Paths
+	primaryCache              *cachedWorktree
+	linkedCache               map[string]cachedWorktree
+	entriesLoaded             bool
+	entries                   []checkout
+	checkoutOpens             int
+	now                       func() time.Time
 }
 
 func (p *cleanupPass) currentTime() time.Time {
@@ -419,12 +426,13 @@ func (p *cleanupPass) requireUnrecordedDestinationForApply(expectedMetadata git.
 	}
 	committed, ok := p.committedTopics[head.ID]
 	if !ok {
-		committed, err = tasks.CommittedTopics(head.ID)
+		raw, err := tasks.CommittedTopics(head.ID)
 		if err != nil {
 			return fmt.Errorf("cannot verify task destinations: %w", err)
 		}
+		committed = indexRecordedTopics(raw)
 		if p.committedTopics == nil {
-			p.committedTopics = make(map[git.ID]map[string]string)
+			p.committedTopics = make(map[git.ID]topicIndex)
 		}
 		p.committedTopics[head.ID] = committed
 		p.committedTopicScans++
@@ -433,7 +441,7 @@ func (p *cleanupPass) requireUnrecordedDestinationForApply(expectedMetadata git.
 	if err != nil {
 		return fmt.Errorf("cannot verify task destinations: %w", err)
 	}
-	if err := checkUnrecordedDestination(committed, ref); err != nil {
+	if err := committed.check(ref); err != nil {
 		return err
 	}
 	return checkUnrecordedDestination(working, ref)
@@ -619,15 +627,66 @@ func (p *cleanupPass) resolvePreviewDestinations(numbers []int) {
 	}
 }
 
+func (p *cleanupPass) preparePreviewReservations(retained []checkout) {
+	if p.apply || p.previewReservationsLoaded {
+		return
+	}
+	p.previewReservations = collectBranchReservations(retained)
+	p.previewReservationsLoaded = true
+	p.previewReservationScans++
+}
+
+func (p *cleanupPass) checkPreviewBranchReservations(retained []checkout, name string) error {
+	if p.apply {
+		return checkBranchReservations(retained, name)
+	}
+	p.preparePreviewReservations(retained)
+	return p.previewReservations.check(name)
+}
+
+// topicIndex maps lowercased full branch refs ("refs/heads/<topic>") to the
+// lexicographically smallest task ID recording that destination.
+type topicIndex map[string]string
+
+func indexRecordedTopics(topics map[string]string) topicIndex {
+	if len(topics) == 0 {
+		return nil
+	}
+	index := make(topicIndex, len(topics))
+	for topic, id := range topics {
+		key := strings.ToLower(destination(topic).ref())
+		if existing, ok := index[key]; !ok || id < existing {
+			index[key] = id
+		}
+	}
+	return index
+}
+
+func (idx topicIndex) check(ref string) error {
+	if len(idx) == 0 {
+		return nil
+	}
+	if id, ok := idx[strings.ToLower(ref)]; ok {
+		return recordedDestinationError(id)
+	}
+	return nil
+}
+
+func recordedDestinationError(id string) error {
+	return fmt.Errorf("branch is the recorded destination for %s; retarget that task first", id)
+}
+
 func (p *cleanupPass) requireUnrecordedDestination(ref string) error {
 	if !p.topicsLoaded {
 		tasks, err := p.store()
 		if err != nil {
 			p.topicsErr = fmt.Errorf("cannot verify task destinations: %w", err)
 		} else {
-			p.topics, p.topicsErr = tasks.RecordedTopics()
-			if p.topicsErr != nil {
-				p.topicsErr = fmt.Errorf("cannot verify task destinations: %w", p.topicsErr)
+			topics, err := tasks.RecordedTopics()
+			if err != nil {
+				p.topicsErr = fmt.Errorf("cannot verify task destinations: %w", err)
+			} else {
+				p.topicIndex = indexRecordedTopics(topics)
 			}
 		}
 		p.topicsLoaded = true
@@ -635,14 +694,29 @@ func (p *cleanupPass) requireUnrecordedDestination(ref string) error {
 	if p.topicsErr != nil {
 		return p.topicsErr
 	}
-	return checkUnrecordedDestination(p.topics, ref)
+	return p.topicIndex.check(ref)
 }
 
 func checkUnrecordedDestination(topics map[string]string, ref string) error {
+	if len(topics) == 0 {
+		return nil
+	}
+	rest, ok := strings.CutPrefix(strings.ToLower(ref), "refs/heads/")
+	if !ok {
+		return nil
+	}
+	var matched string
+	found := false
 	for topic, id := range topics {
-		if strings.EqualFold(destination(topic).ref(), ref) {
-			return fmt.Errorf("branch is the recorded destination for %s; retarget that task first", id)
+		if strings.ToLower(topic) == rest {
+			if !found || id < matched {
+				matched = id
+				found = true
+			}
 		}
+	}
+	if found {
+		return recordedDestinationError(matched)
 	}
 	return nil
 }
