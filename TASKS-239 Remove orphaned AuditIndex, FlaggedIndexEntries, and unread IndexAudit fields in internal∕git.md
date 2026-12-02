@@ -1,6 +1,6 @@
 # TASKS-239: Remove orphaned AuditIndex, FlaggedIndexEntries, and unread IndexAudit fields in internal/git
 
-Status: active
+Status: merged
 
 ## Description
 
