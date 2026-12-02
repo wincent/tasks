@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/testutil"
 )
@@ -17,7 +18,7 @@ import (
 func TestInspectorRefWitnessCacheAndInvalidation(t *testing.T) {
 	t.Parallel()
 	repo := emptyRepository(t)
-	seedLocalTasks(t, repo)
+	gittest.SeedLocalTasks(t, repo, "")
 
 	var tasksPath, tasksGitDir string
 	withSession(t, repo, func(session *Session) {
@@ -87,7 +88,7 @@ func TestInspectorRefWitnessCacheAndInvalidation(t *testing.T) {
 	}
 
 	// Packing refs changes loose/packed ref witnesses and triggers re-validation.
-	runStoreGit(t, tasksPath, "pack-refs", "--all")
+	testutil.RunGit(t, tasksPath, "pack-refs", "--all")
 	st, err = inspector.Inspect("EXAMPLE")
 	if err != nil {
 		t.Fatal(err)
@@ -128,12 +129,12 @@ func TestInspectorRefWitnessCacheAndInvalidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publish(t, repo, "refs/heads/main", tasksRef.ID, mainRef.ID)
+	gittest.PublishRef(t, repo, "refs/heads/main", tasksRef.ID, mainRef.ID)
 	if _, err := inspector.Inspect("EXAMPLE"); err == nil || !strings.Contains(err.Error(), "shares implementation history") {
 		t.Fatalf("expected shared history error, got %v", err)
 	}
 	// Restore main and verify detached HEAD is caught immediately.
-	publish(t, repo, "refs/heads/main", mainRef.ID, tasksRef.ID)
+	gittest.PublishRef(t, repo, "refs/heads/main", mainRef.ID, tasksRef.ID)
 	st, err = inspector.Inspect("EXAMPLE")
 	if err != nil {
 		t.Fatal(err)
@@ -153,7 +154,7 @@ func TestInspectorRefWitnessCacheAndInvalidation(t *testing.T) {
 func TestScanCacheSummariesAndInvalidation(t *testing.T) {
 	t.Parallel()
 	repo := emptyRepository(t)
-	seedLocalTasks(t, repo)
+	gittest.SeedLocalTasks(t, repo, "")
 
 	withSession(t, repo, func(session *Session) {
 		opened, err := session.Ensure()
@@ -272,7 +273,7 @@ func TestScanCacheSummariesAndInvalidation(t *testing.T) {
 
 	// Prospective store caching keys on revision.
 	prospRepo := emptyRepository(t)
-	seedLocalTasks(t, prospRepo)
+	gittest.SeedLocalTasks(t, prospRepo, "")
 	prosp, err := Inspect(prospRepo, "EXAMPLE")
 	if err != nil {
 		t.Fatal(err)
@@ -306,7 +307,7 @@ func TestScanCacheSummariesAndInvalidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publish(t, prospRepo, Branch, tip, ref.ID)
+	gittest.PublishRef(t, prospRepo, Branch, tip, ref.ID)
 	prosp2, err := Inspect(prospRepo, "EXAMPLE")
 	if err != nil {
 		t.Fatal(err)
@@ -320,7 +321,7 @@ func TestScanCacheSummariesAndInvalidation(t *testing.T) {
 func TestScanCacheRacyStatGuard(t *testing.T) {
 	t.Parallel()
 	repo := emptyRepository(t)
-	seedLocalTasks(t, repo)
+	gittest.SeedLocalTasks(t, repo, "")
 
 	withSession(t, repo, func(session *Session) {
 		opened, err := session.Ensure()
@@ -474,7 +475,7 @@ func TestScanCacheRacyStatGuard(t *testing.T) {
 func TestScanCacheFileRacyStatGuard(t *testing.T) {
 	t.Parallel()
 	repo := emptyRepository(t)
-	seedLocalTasks(t, repo)
+	gittest.SeedLocalTasks(t, repo, "")
 
 	const taskName = "EXAMPLE-1 First.md"
 	openContent := []byte("# EXAMPLE-1: First\n\nStatus: open\n")
@@ -666,7 +667,7 @@ func TestScanCacheFileRacyStatGuard(t *testing.T) {
 func TestScanCacheVerifiesOpenedDirectoryInfo(t *testing.T) {
 	t.Parallel()
 	repo := emptyRepository(t)
-	seedLocalTasks(t, repo)
+	gittest.SeedLocalTasks(t, repo, "")
 
 	withSession(t, repo, func(session *Session) {
 		opened, err := session.Ensure()
@@ -784,7 +785,7 @@ func TestScanCacheCachesHeadingTitleAndStrictValidation(t *testing.T) {
 	fileName := TaskFilename("EXAMPLE-1", slashTitle)
 	filePath := filepath.Join(dir, fileName)
 	validContent := "# EXAMPLE-1: " + slashTitle + "\n\nStatus: open\n"
-	mustWrite(t, filePath, []byte(validContent))
+	testutil.WriteFile(t, filePath, []byte(validContent))
 
 	st := &Store{Prefix: "EXAMPLE", Path: dir}
 	settled := time.Now().Add(state.RacyStatMargin + time.Hour)
@@ -819,7 +820,7 @@ func TestScanCacheCachesHeadingTitleAndStrictValidation(t *testing.T) {
 		{"mismatch", "# EXAMPLE-1: Different/Title\n\nStatus: open\n", "does not match filename"},
 	} {
 		// Advance mtime by 2s and shift size to guarantee SameVersion changes.
-		mustWrite(t, filePath, []byte(tc.content))
+		testutil.WriteFile(t, filePath, []byte(tc.content))
 		settled = settled.Add(time.Minute)
 		readsBefore := cache.fileReads
 		got, err := cache.ScanSummaries(st)
@@ -840,7 +841,7 @@ func TestScanCacheCachesHeadingTitleAndStrictValidation(t *testing.T) {
 	}
 
 	// Restoring valid content recovers cleanly.
-	mustWrite(t, filePath, []byte(validContent))
+	testutil.WriteFile(t, filePath, []byte(validContent))
 	settled = settled.Add(time.Minute)
 	got, err = cache.ScanSummaries(st)
 	if err != nil || len(got) != 1 || got[0].Title != slashTitle {
@@ -854,16 +855,16 @@ func TestScanCacheSkeletonParityAndInvalidation(t *testing.T) {
 
 	// Seed directory with unsorted ticket numbers, dotfiles, and ignored storage
 	// directories alongside valid tickets.
-	mustWrite(t, filepath.Join(dir, ".gitignore"), []byte("ignored\n"))
+	testutil.WriteFile(t, filepath.Join(dir, ".gitignore"), []byte("ignored\n"))
 	if err := os.Mkdir(filepath.Join(dir, archiveDirectory), 0700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Mkdir(filepath.Join(dir, artifactStorage), 0700); err != nil {
 		t.Fatal(err)
 	}
-	mustWrite(t, filepath.Join(dir, "EXAMPLE-10 Ten.md"), []byte("# EXAMPLE-10: Ten\n\nStatus: active\n"))
-	mustWrite(t, filepath.Join(dir, "EXAMPLE-2 Two.md"), []byte("# EXAMPLE-2: Two\n\nStatus: open\n"))
-	mustWrite(t, filepath.Join(dir, "EXAMPLE-1 One.md"), []byte("# EXAMPLE-1: One\n\nStatus: blocked\n"))
+	testutil.WriteFile(t, filepath.Join(dir, "EXAMPLE-10 Ten.md"), []byte("# EXAMPLE-10: Ten\n\nStatus: active\n"))
+	testutil.WriteFile(t, filepath.Join(dir, "EXAMPLE-2 Two.md"), []byte("# EXAMPLE-2: Two\n\nStatus: open\n"))
+	testutil.WriteFile(t, filepath.Join(dir, "EXAMPLE-1 One.md"), []byte("# EXAMPLE-1: One\n\nStatus: blocked\n"))
 
 	st := &Store{Prefix: "EXAMPLE", Path: dir}
 	now := time.Now().Add(state.RacyStatMargin + time.Hour)
@@ -915,11 +916,11 @@ func TestScanCacheSkeletonParityAndInvalidation(t *testing.T) {
 	dupAlphaPath := filepath.Join(dir, "EXAMPLE-5 Alpha.md")
 	dupBetaPath := filepath.Join(dir, "EXAMPLE-5 Beta.md")
 	twoPath := filepath.Join(dir, "EXAMPLE-2 Two.md")
-	mustWrite(t, unexpectedPath, []byte("not a ticket\n"))
-	mustWrite(t, invalidTitlePath, []byte("# EXAMPLE-3: TrailingSpace \n\nStatus: open\n"))
-	mustWrite(t, dupAlphaPath, []byte("# EXAMPLE-5: Alpha\n\nStatus: open\n"))
-	mustWrite(t, dupBetaPath, []byte("# EXAMPLE-5: Beta\n\nStatus: active\n"))
-	mustWrite(t, twoPath, []byte("# EXAMPLE-2: Two\n\nStatus: bogus\n"))
+	testutil.WriteFile(t, unexpectedPath, []byte("not a ticket\n"))
+	testutil.WriteFile(t, invalidTitlePath, []byte("# EXAMPLE-3: TrailingSpace \n\nStatus: open\n"))
+	testutil.WriteFile(t, dupAlphaPath, []byte("# EXAMPLE-5: Alpha\n\nStatus: open\n"))
+	testutil.WriteFile(t, dupBetaPath, []byte("# EXAMPLE-5: Beta\n\nStatus: active\n"))
+	testutil.WriteFile(t, twoPath, []byte("# EXAMPLE-2: Two\n\nStatus: bogus\n"))
 	now = now.Add(time.Minute)
 
 	// Directory miss rebuilds skeleton; untouched settled files (1, 10) are not
@@ -958,7 +959,7 @@ func TestScanCacheSkeletonParityAndInvalidation(t *testing.T) {
 	}
 
 	// In-place edit fixes EXAMPLE-2 without invalidating the cached skeleton.
-	mustWrite(t, twoPath, []byte("# EXAMPLE-2: Two\n\nStatus: active\n"))
+	testutil.WriteFile(t, twoPath, []byte("# EXAMPLE-2: Two\n\nStatus: active\n"))
 	now = now.Add(time.Minute)
 	got, err = assertParity("in-place-repair", st)
 	if err == nil || len(got) != 3 || got[0].Number != 1 || got[1].Number != 2 || got[1].Status != "active" || got[2].Number != 10 {
@@ -1002,7 +1003,7 @@ func TestScanCacheSkeletonParityAndInvalidation(t *testing.T) {
 	if err := os.Chtimes(dir, past, past); err != nil {
 		t.Fatal(err)
 	}
-	mustWrite(t, filepath.Join(dir, "EXAMPLE-4 Four.md"), []byte("# EXAMPLE-4: Four\n\nStatus: done\n"))
+	testutil.WriteFile(t, filepath.Join(dir, "EXAMPLE-4 Four.md"), []byte("# EXAMPLE-4: Four\n\nStatus: done\n"))
 	now = now.Add(time.Minute)
 	got, err = assertParity("after-addition", st)
 	if err != nil || len(got) != 5 || got[2].Number != 4 {
@@ -1065,7 +1066,7 @@ func TestScanCacheSkeletonParityAndInvalidation(t *testing.T) {
 
 	// Changing Path clears cached skeleton and files and loads the new directory.
 	otherDir := t.TempDir()
-	mustWrite(t, filepath.Join(otherDir, "OTHER-7 Seven.md"), []byte("# OTHER-7: Seven\n\nStatus: open\n"))
+	testutil.WriteFile(t, filepath.Join(otherDir, "OTHER-7 Seven.md"), []byte("# OTHER-7: Seven\n\nStatus: open\n"))
 	otherPath := &Store{Prefix: "OTHER", Path: otherDir}
 	now = time.Now().Add(state.RacyStatMargin + time.Hour)
 	got, err = assertParity("path-change", otherPath)
@@ -1092,7 +1093,7 @@ func TestScanCacheSkeletonParityAndInvalidation(t *testing.T) {
 func TestStoreCacheAdoptStoreHandleOwnership(t *testing.T) {
 	t.Parallel()
 	repo := emptyRepository(t)
-	seedLocalTasks(t, repo)
+	gittest.SeedLocalTasks(t, repo, "")
 
 	withSession(t, repo, func(session *Session) {
 		opened, err := session.Ensure()
@@ -1149,7 +1150,7 @@ func TestStoreCacheAdoptStoreHandleOwnership(t *testing.T) {
 
 	// Prospective store: Store.Close is a no-op and leaves repo open.
 	prospRepo := emptyRepository(t)
-	seedLocalTasks(t, prospRepo)
+	gittest.SeedLocalTasks(t, prospRepo, "")
 	prosp, err := Inspect(prospRepo, "EXAMPLE")
 	if err != nil {
 		t.Fatal(err)

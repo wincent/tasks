@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func encodingComparisonFixture(t *testing.T) (*Repository, string, ID) {
@@ -19,7 +21,7 @@ func encodingComparisonFixture(t *testing.T) (*Repository, string, ID) {
 	}
 	checkoutInitial(t, repo, tip)
 	path := filepath.Join(root, "content.txt")
-	writeFile(t, path, []byte("\xfe\xff\x00A"))
+	testutil.WriteFile(t, path, []byte("\xfe\xff\x00A"))
 	if err := os.Chtimes(path, time.Unix(1, 0), time.Unix(1, 0)); err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +56,7 @@ func TestNativeEncodingCheckoutComparisonRetainsStrictSmudge(t *testing.T) {
 	if err := repo.Checkout(base, next); err != nil {
 		t.Fatal(err)
 	}
-	if got := string(readFile(t, filepath.Join(root, "content.txt"))); got != "\xff\xfeB\x00" {
+	if got := string(testutil.ReadFile(t, filepath.Join(root, "content.txt"))); got != "\xff\xfeB\x00" {
 		t.Fatalf("checkout smudge: %x", got)
 	}
 	if _, err := repo.WriteWorktreeBlob("content.txt", []byte("\xfe\xff\x00B")); err == nil || !strings.Contains(err.Error(), "roundtrip") {
@@ -65,7 +67,7 @@ func TestNativeEncodingCheckoutComparisonRetainsStrictSmudge(t *testing.T) {
 func TestNativeEncodingInvalidComparisonStillDetectsChanges(t *testing.T) {
 	t.Parallel()
 	repo, root, _ := encodingComparisonFixture(t)
-	writeFile(t, filepath.Join(root, "content.txt"), []byte{0xff})
+	testutil.WriteFile(t, filepath.Join(root, "content.txt"), []byte{0xff})
 	changes, err := repo.Status(false)
 	if err != nil || len(changes) != 1 || changes[0].Path != "content.txt" || changes[0].Status != WorktreeModified {
 		t.Fatalf("invalid comparison must retain raw bytes and detect changes: %+v %v", changes, err)

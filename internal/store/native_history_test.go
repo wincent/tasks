@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestNumberingReadsFetchedMergedAwayHistoryWithoutAdvancingLocal(t *testing.T) {
@@ -42,7 +44,7 @@ func TestNumberingReadsFetchedMergedAwayHistoryWithoutAdvancingLocal(t *testing.
 			if err != nil {
 				t.Fatal(err)
 			}
-			publish(t, remote, Branch, merged, original.ID)
+			gittest.PublishRef(t, remote, Branch, merged, original.ID)
 			local := emptyRepository(t)
 			remotePaths, _ := remote.Paths()
 			if err := local.SetLocalConfig("remote.origin.url", remotePaths.WorkDir); err != nil {
@@ -51,7 +53,7 @@ func TestNumberingReadsFetchedMergedAwayHistoryWithoutAdvancingLocal(t *testing.
 			copyFixtureTasks(t, remote, local)
 			var localTip git.ID
 			if checkout {
-				publish(t, local, Branch, merged, git.ID{})
+				gittest.PublishRef(t, local, Branch, merged, git.ID{})
 				withSession(t, local, func(s *Session) {
 					store, err := s.Ensure()
 					if err != nil {
@@ -76,7 +78,7 @@ func TestNumberingReadsFetchedMergedAwayHistoryWithoutAdvancingLocal(t *testing.
 			if err != nil {
 				t.Fatal(err)
 			}
-			publish(t, remote, Branch, deleted, merged)
+			gittest.PublishRef(t, remote, Branch, deleted, merged)
 			copyFixtureTasks(t, remote, local)
 			withSession(t, local, func(s *Session) {
 				n, err := s.NextTaskNumber("EXAMPLE")
@@ -105,15 +107,15 @@ func TestEnsureObstructionAndFreshRevalidation(t *testing.T) {
 			location := testLocation(t, repo)
 			switch kind {
 			case "file":
-				mustWrite(t, location, []byte("precious"))
+				testutil.WriteFile(t, location, []byte("precious"))
 			case "directory":
 				if err := os.Mkdir(location, 0700); err != nil {
 					t.Fatal(err)
 				}
-				mustWrite(t, filepath.Join(location, "precious"), []byte("precious"))
+				testutil.WriteFile(t, filepath.Join(location, "precious"), []byte("precious"))
 			case "symlink":
 				target := t.TempDir()
-				mustWrite(t, filepath.Join(target, "precious"), []byte("precious"))
+				testutil.WriteFile(t, filepath.Join(target, "precious"), []byte("precious"))
 				if err := os.Symlink(target, location); err != nil {
 					t.Fatal(err)
 				}
@@ -123,7 +125,7 @@ func TestEnsureObstructionAndFreshRevalidation(t *testing.T) {
 					t.Fatal(err)
 				}
 				foreign.Close()
-				mustWrite(t, filepath.Join(location, "precious"), []byte("precious"))
+				testutil.WriteFile(t, filepath.Join(location, "precious"), []byte("precious"))
 			case "elsewhere":
 				tree, err := repo.WriteTree(nil)
 				if err != nil {
@@ -133,7 +135,7 @@ func TestEnsureObstructionAndFreshRevalidation(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				publish(t, repo, Branch, id, git.ID{})
+				gittest.PublishRef(t, repo, Branch, id, git.ID{})
 				if err := repo.AddWorktree("other-tasks", filepath.Join(t.TempDir(), "elsewhere"), Branch); err != nil {
 					t.Fatal(err)
 				}
@@ -148,11 +150,11 @@ func TestEnsureObstructionAndFreshRevalidation(t *testing.T) {
 				}
 			})
 			if kind == "file" {
-				if string(mustRead(t, location)) != "precious" {
+				if string(testutil.ReadFile(t, location)) != "precious" {
 					t.Fatal("changed obstruction")
 				}
 			} else if kind != "elsewhere" {
-				if string(mustRead(t, filepath.Join(location, "precious"))) != "precious" {
+				if string(testutil.ReadFile(t, filepath.Join(location, "precious"))) != "precious" {
 					t.Fatal("changed obstruction")
 				}
 			}
@@ -161,14 +163,14 @@ func TestEnsureObstructionAndFreshRevalidation(t *testing.T) {
 	repo, store, _ := fixture(t)
 	paths, _ := repo.Paths()
 	exclude := filepath.Join(paths.CommonDir, "info", "exclude")
-	mustWrite(t, exclude, []byte("user-rule"))
+	testutil.WriteFile(t, exclude, []byte("user-rule"))
 	withSession(t, repo, func(s *Session) {
 		opened, err := s.Ensure()
 		if err != nil {
 			t.Fatal(err)
 		}
 		opened.Close()
-		if !bytes.Equal(mustRead(t, exclude), []byte("user-rule\n/tasks/\n")) {
+		if !bytes.Equal(testutil.ReadFile(t, exclude), []byte("user-rule\n/tasks/\n")) {
 			t.Fatal("lost excludes")
 		}
 		main, err := repo.ResolveCommit("refs/heads/main")
@@ -179,7 +181,7 @@ func TestEnsureObstructionAndFreshRevalidation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		publish(t, repo, Branch, main, head.ID)
+		gittest.PublishRef(t, repo, Branch, main, head.ID)
 		opened, err = s.Ensure()
 		if opened != nil {
 			opened.Close()
@@ -208,7 +210,7 @@ func writeLooseTagObject(t *testing.T, commonDir string, target git.ID, targetTy
 	if err := zw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	mustWrite(t, objectPath, compressed.Bytes())
+	testutil.WriteFile(t, objectPath, compressed.Bytes())
 	return id
 }
 
@@ -254,7 +256,7 @@ func TestNumberingPeelsDirectRefsAndResolvesSymbolicRefs(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
 			t.Fatal(err)
 		}
-		mustWrite(t, full, []byte(content+"\n"))
+		testutil.WriteFile(t, full, []byte(content+"\n"))
 	}
 	writeLooseRef("refs/remotes/tagged/tasks", tagID.String())
 
@@ -265,7 +267,7 @@ func TestNumberingPeelsDirectRefsAndResolvesSymbolicRefs(t *testing.T) {
 		}
 	})
 
-	publish(t, repo, "refs/heads/sym-target", commit57, git.ID{})
+	gittest.PublishRef(t, repo, "refs/heads/sym-target", commit57, git.ID{})
 	writeLooseRef("refs/remotes/sym/tasks", "ref: refs/heads/sym-target")
 
 	withSession(t, repo, func(s *Session) {

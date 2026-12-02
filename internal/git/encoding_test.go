@@ -42,7 +42,7 @@ func TestNativeEncodingKnownBytes(t *testing.T) {
 			tip := commitFiles(t, repo, ID{}, map[string]string{".gitattributes": attributes, "content.txt": tt.utf8})
 			publish(t, repo, "refs/heads/main", tip, ID{})
 			checkoutInitial(t, repo, tip)
-			if got := readFile(t, filepath.Join(root, "content.txt")); string(got) != tt.worktree {
+			if got := testutil.ReadFile(t, filepath.Join(root, "content.txt")); string(got) != tt.worktree {
 				t.Fatalf("smudge: %x, want %x", got, tt.worktree)
 			}
 			id, err := repo.WriteWorktreeBlob("content.txt", []byte(tt.worktree))
@@ -88,7 +88,7 @@ func TestNativeEncodingBOMAndInvalidClean(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			repo, root := fixture(t, false)
-			writeFile(t, filepath.Join(root, ".gitattributes"), []byte("content.txt working-tree-encoding="+tt.encoding+" -text\n"))
+			testutil.WriteFile(t, filepath.Join(root, ".gitattributes"), []byte("content.txt working-tree-encoding="+tt.encoding+" -text\n"))
 			before := testutil.SnapshotTree(t, root)
 			id, err := repo.WriteWorktreeBlob("content.txt", []byte(tt.data))
 			if tt.errorText != "" {
@@ -117,7 +117,7 @@ func TestNativeEncodingAttributeStates(t *testing.T) {
 		t.Run(attribute, func(t *testing.T) {
 			t.Parallel()
 			repo, root := fixture(t, false)
-			writeFile(t, filepath.Join(root, ".gitattributes"), []byte("content.txt -text "+attribute+"\n"))
+			testutil.WriteFile(t, filepath.Join(root, ".gitattributes"), []byte("content.txt -text "+attribute+"\n"))
 			input := []byte{0xff, 0, '\r', '\n'} // UTF-8 is a bypass, not validation.
 			id, err := repo.WriteWorktreeBlob("content.txt", input)
 			if attribute == "working-tree-encoding" || attribute == "-working-tree-encoding" || attribute == "working-tree-encoding=" {
@@ -146,7 +146,7 @@ func TestNativeEncodingRoundtripConfigurationIsPerHandle(t *testing.T) {
 		t.Run(list, func(t *testing.T) {
 			t.Parallel()
 			repo, root := fixture(t, false)
-			writeFile(t, filepath.Join(root, ".gitattributes"), []byte("content.txt working-tree-encoding=UTF-16LE-BOM -text\n"))
+			testutil.WriteFile(t, filepath.Join(root, ".gitattributes"), []byte("content.txt working-tree-encoding=UTF-16LE-BOM -text\n"))
 			if err := repo.SetLocalConfig("core.checkRoundtripEncoding", list); err != nil {
 				t.Fatal(err)
 			}
@@ -160,7 +160,7 @@ func TestNativeEncodingRoundtripConfigurationIsPerHandle(t *testing.T) {
 				t.Fatal(err)
 			}
 			other, otherRoot := fixture(t, false)
-			writeFile(t, filepath.Join(otherRoot, ".gitattributes"), []byte("content.txt working-tree-encoding=UTF-16LE-BOM -text\n"))
+			testutil.WriteFile(t, filepath.Join(otherRoot, ".gitattributes"), []byte("content.txt working-tree-encoding=UTF-16LE-BOM -text\n"))
 			if _, err := other.WriteWorktreeBlob("content.txt", []byte("\xfe\xff\x00A")); err != nil {
 				t.Fatalf("configuration leaked across handles: %v", err)
 			}
@@ -177,7 +177,7 @@ func TestNativeEncodingUTF16BEBOMStatusAndRoundtrip(t *testing.T) {
 	})
 	publish(t, repo, "refs/heads/main", tip, ID{})
 	checkoutInitial(t, repo, tip)
-	if got := readFile(t, filepath.Join(root, "content.txt")); string(got) != "\xfe\xff\x00A\x00\xe9\x00\n" {
+	if got := testutil.ReadFile(t, filepath.Join(root, "content.txt")); string(got) != "\xfe\xff\x00A\x00\xe9\x00\n" {
 		t.Fatalf("smudge: %x", got)
 	}
 	if changes, err := repo.Status(false); err != nil || len(changes) != 0 {
@@ -226,7 +226,7 @@ func TestNativeEncodingCRLFIdentAndSymlink(t *testing.T) {
 	for _, r := range want {
 		encoded = append(encoded, byte(r), byte(r>>8))
 	}
-	got := readFile(t, filepath.Join(root, "content.txt"))
+	got := testutil.ReadFile(t, filepath.Join(root, "content.txt"))
 	if !bytes.Equal(got, encoded) {
 		t.Fatalf("CRLF/ident/encoding smudge ordering: %x, want %x", got, encoded)
 	}
@@ -234,7 +234,7 @@ func TestNativeEncodingCRLFIdentAndSymlink(t *testing.T) {
 	if err != nil || cleaned != blob {
 		t.Fatalf("encoding/ident/CRLF clean ordering: %s %v, want %s", cleaned, err, blob)
 	}
-	if got := string(readFile(t, filepath.Join(root, "plain.txt"))); got != "plain\r\n" {
+	if got := string(testutil.ReadFile(t, filepath.Join(root, "plain.txt"))); got != "plain\r\n" {
 		t.Fatalf("unrelated native transform: %q", got)
 	}
 	if got, err := os.Readlink(filepath.Join(root, "link")); err != nil || got != "content.txt" {
@@ -423,11 +423,11 @@ func TestNativeEncodingWorktreePreflightSkipsUnattributedFiles(t *testing.T) {
 		"empty-attr.txt working-tree-encoding=",
 		"link working-tree-encoding=not-a-real-encoding",
 	}, "\n") + "\n"
-	writeFile(t, filepath.Join(root, ".gitattributes"), []byte(attrs))
+	testutil.WriteFile(t, filepath.Join(root, ".gitattributes"), []byte(attrs))
 	for _, name := range []string{"plain.txt", "utf8.txt", "unset.txt", "bool-true.txt", "bool-false.txt", "empty-attr.txt"} {
-		writeFile(t, filepath.Join(root, name), []byte("data\n"))
+		testutil.WriteFile(t, filepath.Join(root, name), []byte("data\n"))
 	}
-	writeFile(t, filepath.Join(root, "encoded.txt"), []byte("A\x00"))
+	testutil.WriteFile(t, filepath.Join(root, "encoded.txt"), []byte("A\x00"))
 	if err := os.Symlink("encoded.txt", filepath.Join(root, "link")); err != nil {
 		t.Fatal(err)
 	}
@@ -437,11 +437,11 @@ func TestNativeEncodingWorktreePreflightSkipsUnattributedFiles(t *testing.T) {
 		t.Fatalf("valid encoded file and symlink rejected: %v", err)
 	}
 	// Invalid encoded content fails.
-	writeFile(t, filepath.Join(root, "encoded.txt"), []byte("x"))
+	testutil.WriteFile(t, filepath.Join(root, "encoded.txt"), []byte("x"))
 	if err := repo.ValidateWorktreePaths([]string{"encoded.txt"}); err == nil || !strings.Contains(err.Error(), "working-tree-encoding") {
 		t.Fatalf("expected encoding failure for invalid UTF-16LE file, got %v", err)
 	}
-	writeFile(t, filepath.Join(root, "encoded.txt"), []byte("A\x00"))
+	testutil.WriteFile(t, filepath.Join(root, "encoded.txt"), []byte("A\x00"))
 
 	// Invalid boolean/empty attributes fail even before reading the file.
 	for _, name := range []string{"bool-true.txt", "bool-false.txt", "empty-attr.txt"} {
@@ -484,12 +484,12 @@ func TestNativeEncodingWorktreePreflightSkipsUnattributedFiles(t *testing.T) {
 func TestValidateEncodingWorktreeRejectsSymlinkFIFOAndDirectory(t *testing.T) {
 	t.Parallel()
 	repo, root := fixture(t, false)
-	writeFile(t, filepath.Join(root, ".gitattributes"), []byte("*.txt working-tree-encoding=UTF-16LE -text\n"))
+	testutil.WriteFile(t, filepath.Join(root, ".gitattributes"), []byte("*.txt working-tree-encoding=UTF-16LE -text\n"))
 
 	validTarget := filepath.Join(t.TempDir(), "valid.txt")
-	writeFile(t, validTarget, []byte("A\x00"))
+	testutil.WriteFile(t, validTarget, []byte("A\x00"))
 	insideTarget := filepath.Join(root, "inside.bin")
-	writeFile(t, insideTarget, []byte("A\x00"))
+	testutil.WriteFile(t, insideTarget, []byte("A\x00"))
 
 	linkOutside := filepath.Join(root, "link-outside.txt")
 	if err := os.Symlink(validTarget, linkOutside); err != nil {
@@ -521,7 +521,7 @@ func TestValidateEncodingWorktreeRejectsSymlinkFIFOAndDirectory(t *testing.T) {
 	// O_NOFOLLOW|O_NONBLOCK + fstat must reject symlinks, FIFOs, and directories
 	// without following links or blocking.
 	regular := filepath.Join(root, "regular.txt")
-	writeFile(t, regular, []byte("A\x00"))
+	testutil.WriteFile(t, regular, []byte("A\x00"))
 	for _, tc := range []struct {
 		label string
 		name  string
@@ -621,7 +621,7 @@ func TestNativeEncodingGenericBOMSmudge(t *testing.T) {
 			publish(t, repo, "refs/heads/main", tip, ID{})
 			checkoutInitial(t, repo, tip)
 			// Git preserves the host iconv's endian choice, but requires a BOM.
-			got := readFile(t, filepath.Join(root, "content.txt"))
+			got := testutil.ReadFile(t, filepath.Join(root, "content.txt"))
 			if !bytes.Equal(got, tt.le) && !bytes.Equal(got, tt.be) {
 				t.Fatalf("missing/incorrect BOM or encoded content: %x", got)
 			}
@@ -656,7 +656,7 @@ func TestNativeEncodingLargeAndStatefulContent(t *testing.T) {
 			})
 			publish(t, repo, "refs/heads/main", tip, ID{})
 			checkoutInitial(t, repo, tip)
-			got := readFile(t, filepath.Join(root, "content.txt"))
+			got := testutil.ReadFile(t, filepath.Join(root, "content.txt"))
 			if string(got) != tt.encoded {
 				t.Fatalf("smudge mismatch: got %d bytes, want %d", len(got), len(tt.encoded))
 			}
@@ -681,7 +681,7 @@ func TestNativeEncodingConcurrentConversions(t *testing.T) {
 		repo, root := fixture(t, false)
 		// SHIFT-JIS has core.checkRoundtripEncoding enabled by default,
 		// exercising both clean and recursive smudge conversions.
-		writeFile(t, filepath.Join(root, ".gitattributes"), []byte("content.txt working-tree-encoding=SHIFT-JIS -text\n"))
+		testutil.WriteFile(t, filepath.Join(root, ".gitattributes"), []byte("content.txt working-tree-encoding=SHIFT-JIS -text\n"))
 		repos[i] = repo
 	}
 	errs := make(chan error, workers)

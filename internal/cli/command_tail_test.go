@@ -15,6 +15,7 @@ import (
 	"github.com/wincent/tasks/internal/process"
 	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/store"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func assertTailArgs(t *testing.T, cwd, wantOut, wantErr string, args ...string) {
@@ -174,7 +175,7 @@ func TestTailInferEdgeCases(t *testing.T) {
 		defer live.Close()
 
 		broken := filepath.Join(filepath.Dir(path), "EXAMPLE-2 Broken.md")
-		writeSafetyFile(t, broken, "Status: invalid\n")
+		testutil.WriteFile(t, broken, []byte("Status: invalid\n"))
 
 		out, diagnostic, err := invoke(root, "", "tail")
 		if err == nil || ExitCode(err) != 1 || out != "" || diagnostic != "" ||
@@ -197,7 +198,7 @@ func TestTailInferEdgeCases(t *testing.T) {
 		}
 		directory := stateDirectory(paths)
 		writeSessionFixture(t, directory, 1, root, "refs/heads/task/example-1-a", time.Time{}, assistantTextEntry(t, "Active transcript."))
-		writeSafetyFile(t, taskSessionPath(directory, 2), "{not json")
+		testutil.WriteFile(t, taskSessionPath(directory, 2), []byte("{not json"))
 		live, err := state.TryLock(runLockPath(directory, 1))
 		if err != nil {
 			t.Fatal(err)

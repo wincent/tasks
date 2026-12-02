@@ -9,55 +9,8 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/testutil"
 )
-
-func editIndex(t *testing.T, tasks *Store, edits ...git.TreeEdit) {
-	t.Helper()
-	index := filepath.Join(tasks.Paths.GitDir, "index")
-	isolated := filepath.Join(tasks.Paths.GitDir, "fixture-index")
-	defer os.Remove(isolated)
-	mustWrite(t, isolated, mustRead(t, index))
-	if err := tasks.Repository.EditIndexFile(isolated, git.ID{}, edits); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(isolated, index); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func stageIndexFile(t *testing.T, tasks *Store, name string) {
-	t.Helper()
-	path := filepath.Join(tasks.Path, filepath.FromSlash(name))
-	info, err := os.Lstat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !info.Mode().IsRegular() {
-		t.Fatalf("expected regular file to stage: %s", path)
-	}
-	mode := uint32(0100644)
-	if info.Mode()&0100 != 0 {
-		mode = 0100755
-	}
-	blob, err := tasks.Repository.WriteWorktreeBlob(name, mustRead(t, path))
-	if err != nil {
-		t.Fatal(err)
-	}
-	editIndex(t, tasks, git.TreeEdit{Path: name, ID: blob, Mode: mode})
-}
-
-func resetIndexEntry(t *testing.T, tasks *Store, name string) {
-	t.Helper()
-	head, err := tasks.Repository.Head()
-	if err != nil {
-		t.Fatal(err)
-	}
-	entry, err := tasks.Repository.Entry(head.ID, name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	editIndex(t, tasks, git.TreeEdit{Path: name, ID: entry.ID, Mode: entry.Mode})
-}
 
 func detachTasksHead(t *testing.T, repo *git.Repository, tasksGitDir string) {
 	t.Helper()
@@ -65,22 +18,7 @@ func detachTasksHead(t *testing.T, repo *git.Repository, tasksGitDir string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mustWrite(t, filepath.Join(tasksGitDir, "HEAD"), []byte(ref.ID.String()+"\n"))
-}
-
-func seedLocalTasks(t *testing.T, repo *git.Repository) git.ID {
-	t.Helper()
-	tree, err := repo.WriteTree(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	who := signature
-	id, err := repo.WriteCommit(tree, nil, who, who, "orphan tasks\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	publish(t, repo, Branch, id, git.ID{})
-	return id
+	testutil.WriteFile(t, filepath.Join(tasksGitDir, "HEAD"), []byte(ref.ID.String()+"\n"))
 }
 
 // copyFixtureTasks transfers immutable fixture objects and a tracking ref in

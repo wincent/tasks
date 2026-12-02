@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/testutil"
 )
 
@@ -39,7 +40,7 @@ func TestCleanupApplyHint(t *testing.T) {
 			if tc.keep {
 				writeFixtureSymbolicRef(t, repo, "refs/heads/"+branch, mainRef)
 			} else {
-				setRef(t, repo, "refs/heads/"+branch, fixtureRevision(t, repo, mainRef), git.ID{})
+				gittest.PublishRef(t, repo, "refs/heads/"+branch, fixtureRevision(t, repo, mainRef), git.ID{})
 			}
 			wantOut := tc.wantOut
 			if tc.checkout {

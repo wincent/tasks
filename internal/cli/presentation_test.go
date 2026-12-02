@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/process"
 	"github.com/wincent/tasks/internal/testutil"
 )
@@ -389,10 +390,10 @@ func TestMergeSSHRevocationDiagnosticSanitizesTTY(t *testing.T) {
 			run(t, root, "create", "Signed merge", "--body", "requirements")
 			worktree := filepath.Join(filepath.Dir(root), "task")
 			fixtureAddBranchWorktree(t, repo, "task/example-1", worktree, "main")
-			writeSafetyFile(t, filepath.Join(worktree, "signed.txt"), "signed\n")
+			testutil.WriteFile(t, filepath.Join(worktree, "signed.txt"), []byte("signed\n"))
 			wtRepo := openFixtureRepo(t, worktree)
 			head := fixtureHead(t, wtRepo)
-			stageFixtureFiles(t, wtRepo, "signed.txt")
+			gittest.StageFiles(t, wtRepo, "signed.txt")
 			tree, err := wtRepo.IndexTree()
 			if err != nil {
 				t.Fatal(err)
@@ -409,7 +410,7 @@ func TestMergeSSHRevocationDiagnosticSanitizesTTY(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			setRef(t, wtRepo, head.Branch, id, head.ID)
+			gittest.PublishRef(t, wtRepo, head.Branch, id, head.ID)
 
 			for key, value := range map[string]string{
 				"merge.verifySignatures":     "true",

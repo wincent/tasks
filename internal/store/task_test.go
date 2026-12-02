@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 var ticketName = regexp.MustCompile(`^([A-Z][A-Z0-9]*)-([1-9][0-9]*) (.+)\.md$`)
@@ -24,9 +26,9 @@ func TestNumberingAccountsForIndexAndWorktree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	editIndex(t, store, git.TreeEdit{Path: "EXAMPLE-12 Staged.md", ID: blob, Mode: 0100644})
+	gittest.EditIndex(t, store.Repository, git.TreeEdit{Path: "EXAMPLE-12 Staged.md", ID: blob, Mode: 0100644})
 	manual := filepath.Join(store.Path, "EXAMPLE-20 Manual.md")
-	mustWrite(t, manual, []byte("Status: open\n"))
+	testutil.WriteFile(t, manual, []byte("Status: open\n"))
 	withSession(t, repo, func(session *Session) {
 		if n, err := session.NextTaskNumber("EXAMPLE"); err != nil || n != 21 {
 			t.Fatalf("next number %d %v", n, err)
@@ -71,7 +73,7 @@ func TestScanIgnoresDotfiles(t *testing.T) {
 	}
 	path := t.TempDir()
 	for name, content := range files {
-		mustWrite(t, filepath.Join(path, name), []byte(content))
+		testutil.WriteFile(t, filepath.Join(path, name), []byte(content))
 	}
 	for _, tc := range []struct {
 		name        string
@@ -86,7 +88,7 @@ func TestScanIgnoresDotfiles(t *testing.T) {
 		})
 	}
 
-	mustWrite(t, filepath.Join(path, "unexpected"), []byte("not a ticket\n"))
+	testutil.WriteFile(t, filepath.Join(path, "unexpected"), []byte("not a ticket\n"))
 	store := Store{Prefix: "EXAMPLE", Path: path}
 	if _, err := store.Scan(true); err == nil || !strings.Contains(err.Error(), "unexpected") {
 		t.Fatalf("Scan() error = %v; want a diagnostic for unexpected", err)
@@ -238,9 +240,9 @@ func TestScanCRLFTaskFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publish(t, repo, Branch, revision, git.ID{})
+	gittest.PublishRef(t, repo, Branch, revision, git.ID{})
 	path := t.TempDir()
-	mustWrite(t, filepath.Join(path, "EXAMPLE-1 CRLF task.md"), []byte(content))
+	testutil.WriteFile(t, filepath.Join(path, "EXAMPLE-1 CRLF task.md"), []byte(content))
 
 	for _, tc := range []struct {
 		name        string
@@ -362,9 +364,9 @@ func TestReadRejectsInvalidCommittedTitle(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			publish(t, repo, Branch, revision, git.ID{})
+			gittest.PublishRef(t, repo, Branch, revision, git.ID{})
 			path := t.TempDir()
-			mustWrite(t, filepath.Join(path, tc.filename), []byte(content))
+			testutil.WriteFile(t, filepath.Join(path, tc.filename), []byte(content))
 
 			for _, mode := range []struct {
 				name        string
@@ -699,9 +701,9 @@ func TestTitleHeaderAndStrictScan(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			publish(t, repo, Branch, revision, git.ID{})
+			gittest.PublishRef(t, repo, Branch, revision, git.ID{})
 			path := t.TempDir()
-			mustWrite(t, filepath.Join(path, tc.filename), []byte(tc.content))
+			testutil.WriteFile(t, filepath.Join(path, tc.filename), []byte(tc.content))
 
 			for _, mode := range []struct {
 				name        string
@@ -736,12 +738,12 @@ func TestTitleHeaderAndStrictScan(t *testing.T) {
 func TestScanAndReadFilesystemEntriesRejectFIFOAndSymlinks(t *testing.T) {
 	t.Parallel()
 	external := t.TempDir()
-	mustWrite(t, filepath.Join(external, "EXAMPLE-99 External.md"), []byte("# EXAMPLE-99: External\n\nStatus: closed\n"))
+	testutil.WriteFile(t, filepath.Join(external, "EXAMPLE-99 External.md"), []byte("# EXAMPLE-99: External\n\nStatus: closed\n"))
 	externalBucket := filepath.Join(external, "0")
 	if err := os.Mkdir(externalBucket, 0700); err != nil {
 		t.Fatal(err)
 	}
-	mustWrite(t, filepath.Join(externalBucket, "EXAMPLE-98 Archived external.md"), []byte("# EXAMPLE-98: Archived external\n\nStatus: closed\n"))
+	testutil.WriteFile(t, filepath.Join(externalBucket, "EXAMPLE-98 Archived external.md"), []byte("# EXAMPLE-98: Archived external\n\nStatus: closed\n"))
 
 	// Top-level store.Path (dir == "") rejects a FIFO without blocking while
 	// preserving a symlinked top-level store root.
@@ -838,7 +840,7 @@ func TestScanAndReadFilesystemEntriesRejectFIFOAndSymlinks(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			root := t.TempDir()
-			mustWrite(t, filepath.Join(root, "EXAMPLE-1 Active.md"), []byte("# EXAMPLE-1: Active\n\nStatus: open\n"))
+			testutil.WriteFile(t, filepath.Join(root, "EXAMPLE-1 Active.md"), []byte("# EXAMPLE-1: Active\n\nStatus: open\n"))
 			tc.setup(t, root)
 			s := &Store{Prefix: "EXAMPLE", Path: root}
 			if _, _, err := s.readFilesystemEntriesInfo(tc.dir); err == nil {
@@ -1045,7 +1047,7 @@ func TestNumberingOverflowPrefixDistinction(t *testing.T) {
 			t.Fatalf("NextTaskNumber(EXAMPLE) with retired overflow = %d, %v; want 6, nil", n, err)
 		}
 	})
-	mustWrite(t, filepath.Join(tasks.Path, "EXAMPLE-999999999999999999999999999 Overflow.md"), []byte("# EXAMPLE-999999999999999999999999999: Overflow\n\nStatus: open\n"))
+	testutil.WriteFile(t, filepath.Join(tasks.Path, "EXAMPLE-999999999999999999999999999 Overflow.md"), []byte("# EXAMPLE-999999999999999999999999999: Overflow\n\nStatus: open\n"))
 	withSession(t, repo, func(session *Session) {
 		_, err := session.NextTaskNumber("EXAMPLE")
 		if !errors.Is(err, strconv.ErrRange) {
@@ -1092,10 +1094,10 @@ func TestReadAndSnapshotErrorParity(t *testing.T) {
 		if err := os.Remove(filepath.Join(tasks.Path, "EXAMPLE-4 Renamed.md")); err != nil {
 			t.Fatal(err)
 		}
-		mustWrite(t, filepath.Join(tasks.Path, "EXAMPLE-4 Local.md"), []byte("# EXAMPLE-4: Local\n\nStatus: open\n"))
+		testutil.WriteFile(t, filepath.Join(tasks.Path, "EXAMPLE-4 Local.md"), []byte("# EXAMPLE-4: Local\n\nStatus: open\n"))
 		// 5: duplicated across root and archive/0 locally.
-		mustWrite(t, filepath.Join(tasks.Path, "EXAMPLE-5 DupB.md"), []byte("# EXAMPLE-5: DupB\n\nStatus: open\n"))
-		mustWrite(t, filepath.Join(tasks.Path, "archive", "0", "EXAMPLE-5 DupC.md"), []byte("# EXAMPLE-5: DupC\n\nStatus: open\n"))
+		testutil.WriteFile(t, filepath.Join(tasks.Path, "EXAMPLE-5 DupB.md"), []byte("# EXAMPLE-5: DupB\n\nStatus: open\n"))
+		testutil.WriteFile(t, filepath.Join(tasks.Path, "archive", "0", "EXAMPLE-5 DupC.md"), []byte("# EXAMPLE-5: DupC\n\nStatus: open\n"))
 
 		head, err := tasks.Head()
 		if err != nil {
@@ -1188,7 +1190,7 @@ func TestReadAndSnapshotErrorParity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		publish(t, repo, Branch, commit, git.ID{})
+		gittest.PublishRef(t, repo, Branch, commit, git.ID{})
 
 		tasks, err := Inspect(repo, "EXAMPLE")
 		if err != nil {
@@ -1230,7 +1232,7 @@ func TestReadAndSnapshotErrorParity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		publish(t, repo, Branch, obsCommit, commit)
+		gittest.PublishRef(t, repo, Branch, obsCommit, commit)
 		obsTasks, err := Inspect(repo, "EXAMPLE")
 		if err != nil {
 			t.Fatal(err)
@@ -1254,7 +1256,7 @@ func TestCheckCleanBatchParityAndIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	seedLocalTasks(t, repo)
+	gittest.SeedLocalTasks(t, repo, "")
 
 	var tasksPath, tasksGitDir string
 	withSession(t, repo, func(session *Session) {
@@ -1292,17 +1294,17 @@ func TestCheckCleanBatchParityAndIsolation(t *testing.T) {
 	defer tasks.Close()
 
 	// Create diverse working-tree and index states.
-	mustWrite(t, filepath.Join(tasksPath, "EXAMPLE-2 Dirty.md"), []byte("# EXAMPLE-2: Dirty\n\nStatus: active\n"))
-	mustWrite(t, filepath.Join(tasksPath, "EXAMPLE-3 Staged.md"), []byte("# EXAMPLE-3: Staged\n\nStatus: active\n"))
-	stageIndexFile(t, tasks, "EXAMPLE-3 Staged.md")
-	runStoreGit(t, tasksPath, "update-index", "--assume-unchanged", "EXAMPLE-4 AssumeValid.md")
-	runStoreGit(t, tasksPath, "update-index", "--skip-worktree", "EXAMPLE-5 SkipWorktree.md")
-	mustWrite(t, filepath.Join(tasksPath, "archive", "0", "EXAMPLE-7 ArchivedDirty.md"), []byte("# EXAMPLE-7: ArchivedDirty\n\nStatus: closed\n"))
-	mustWrite(t, filepath.Join(tasksPath, "EXAMPLE-10 Untracked.md"), []byte("# EXAMPLE-10: Untracked\n\nStatus: open\n"))
-	mustWrite(t, filepath.Join(tasksPath, ".gitignore"), []byte("EXAMPLE-11 Ignored.md\n"))
-	mustWrite(t, filepath.Join(tasksPath, "EXAMPLE-11 Ignored.md"), []byte("# EXAMPLE-11: Ignored\n\nStatus: open\n"))
+	testutil.WriteFile(t, filepath.Join(tasksPath, "EXAMPLE-2 Dirty.md"), []byte("# EXAMPLE-2: Dirty\n\nStatus: active\n"))
+	testutil.WriteFile(t, filepath.Join(tasksPath, "EXAMPLE-3 Staged.md"), []byte("# EXAMPLE-3: Staged\n\nStatus: active\n"))
+	gittest.StageFiles(t, tasks.Repository, "EXAMPLE-3 Staged.md")
+	testutil.RunGit(t, tasksPath, "update-index", "--assume-unchanged", "EXAMPLE-4 AssumeValid.md")
+	testutil.RunGit(t, tasksPath, "update-index", "--skip-worktree", "EXAMPLE-5 SkipWorktree.md")
+	testutil.WriteFile(t, filepath.Join(tasksPath, "archive", "0", "EXAMPLE-7 ArchivedDirty.md"), []byte("# EXAMPLE-7: ArchivedDirty\n\nStatus: closed\n"))
+	testutil.WriteFile(t, filepath.Join(tasksPath, "EXAMPLE-10 Untracked.md"), []byte("# EXAMPLE-10: Untracked\n\nStatus: open\n"))
+	testutil.WriteFile(t, filepath.Join(tasksPath, ".gitignore"), []byte("EXAMPLE-11 Ignored.md\n"))
+	testutil.WriteFile(t, filepath.Join(tasksPath, "EXAMPLE-11 Ignored.md"), []byte("# EXAMPLE-11: Ignored\n\nStatus: open\n"))
 	// Dirty unrelated ticket must not affect selected paths.
-	mustWrite(t, filepath.Join(tasksPath, "EXAMPLE-99 Unrelated.md"), []byte("# EXAMPLE-99: Unrelated\n\nStatus: blocked\n"))
+	testutil.WriteFile(t, filepath.Join(tasksPath, "EXAMPLE-99 Unrelated.md"), []byte("# EXAMPLE-99: Unrelated\n\nStatus: blocked\n"))
 
 	// Unreadable directory under storage/ must not break CheckClean.
 	storageHidden := filepath.Join(tasksPath, "storage", "EXAMPLE-1", "hidden")
@@ -1350,7 +1352,7 @@ func TestCheckCleanBatchParityAndIsolation(t *testing.T) {
 	// External filter on EXAMPLE-8 isolates the validation error to EXAMPLE-8
 	// without failing clean paths or altering dirty/flagged errors on others.
 	attrPath := filepath.Join(tasksPath, ".gitattributes")
-	mustWrite(t, attrPath, []byte("EXAMPLE-8* filter=custom\n"))
+	testutil.WriteFile(t, attrPath, []byte("EXAMPLE-8* filter=custom\n"))
 	if err := repo.SetLocalConfig("filter.custom.clean", "never-run"); err != nil {
 		t.Fatal(err)
 	}
@@ -1369,7 +1371,7 @@ func TestCheckCleanBatchParityAndIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mustWrite(t, mergeHead, []byte(head.ID.String()+"\n"))
+	testutil.WriteFile(t, mergeHead, []byte(head.ID.String()+"\n"))
 	assertParity("with-merge-head")
 	if err := os.Remove(mergeHead); err != nil {
 		t.Fatal(err)
@@ -1383,7 +1385,7 @@ func TestCheckCleanBatchParityAndIsolation(t *testing.T) {
 	if err := prospRepo.SetLocalConfig("filter.custom.clean", "never-run"); err != nil {
 		t.Fatal(err)
 	}
-	seed := seedLocalTasks(t, prospRepo)
+	seed := gittest.SeedLocalTasks(t, prospRepo, "")
 	bClean, err := prospRepo.WriteBlob([]byte("# EXAMPLE-1: Clean\n\nStatus: open\n"))
 	if err != nil {
 		t.Fatal(err)
@@ -1408,7 +1410,7 @@ func TestCheckCleanBatchParityAndIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publish(t, prospRepo, Branch, prospCommit, seed)
+	gittest.PublishRef(t, prospRepo, Branch, prospCommit, seed)
 	prospTasks, err := Inspect(prospRepo, "EXAMPLE")
 	if err != nil {
 		t.Fatal(err)
@@ -1474,7 +1476,7 @@ func TestScanSummariesMatchesScan(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(fullPath), 0700); err != nil {
 				t.Fatal(err)
 			}
-			mustWrite(t, fullPath, body)
+			testutil.WriteFile(t, fullPath, body)
 			blob, err := repo.WriteBlob(body)
 			if err != nil {
 				t.Fatal(err)

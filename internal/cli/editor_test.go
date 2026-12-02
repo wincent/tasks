@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/store"
 	"github.com/wincent/tasks/internal/terminal"
@@ -354,7 +355,7 @@ func TestEditPTYConcurrentRenameReportsConflictAndPreservesDraft(t *testing.T) {
 	ef := editorFixture(t)
 	metadata := filepath.Join(ef.root, "tasks")
 	oldPath := strings.TrimSpace(run(t, ef.root, "create", "Original title", "--body", "Original body."))
-	initial := string(uiBytes(t, oldPath))
+	initial := string(testutil.ReadFile(t, oldPath))
 	updated := strings.Replace(initial, "Original body.", "Edited body.", 1)
 	before := fixtureRevision(t, ef.repo, store.Branch)
 
@@ -370,7 +371,7 @@ func TestEditPTYConcurrentRenameReportsConflictAndPreservesDraft(t *testing.T) {
 
 	draft := captured(t, ef.capture)["draft"].(string)
 	t.Cleanup(func() { os.RemoveAll(filepath.Dir(draft)) })
-	if got := string(uiBytes(t, draft)); got != updated {
+	if got := string(testutil.ReadFile(t, draft)); got != updated {
 		t.Fatalf("retained draft = %q, want %q", got, updated)
 	}
 	wantNotice := "Task edit was not completed; draft retained at " + draft
@@ -383,7 +384,7 @@ func TestEditPTYConcurrentRenameReportsConflictAndPreservesDraft(t *testing.T) {
 	}
 	uiAbsent(t, oldPath)
 	renamedPath := filepath.Join(metadata, "EXAMPLE-1 Concurrent rename.md")
-	got := string(uiBytes(t, renamedPath))
+	got := string(testutil.ReadFile(t, renamedPath))
 	if !strings.HasPrefix(got, "# EXAMPLE-1: Concurrent rename\n") || !strings.Contains(got, "Original body.") || strings.Contains(got, "Edited body.") {
 		t.Fatalf("unexpected task content after concurrent rename: %q", got)
 	}
@@ -404,7 +405,7 @@ func TestEditorOracleSelectedFileAndLinkedCheckout(t *testing.T) {
 			ef := editorFixture(t)
 			repo, root, capture := ef.repo, ef.root, ef.capture
 			path := strings.TrimSpace(run(t, root, "create", "Edited", "--body", "Original description"))
-			original := string(uiBytes(t, path))
+			original := string(testutil.ReadFile(t, path))
 			updated := strings.Replace(original, "Original description", "Edited description", 1)
 			other := strings.TrimSpace(run(t, root, "create", "Other", "--body", "Other description"))
 			tasks, err := store.Open(repo)
@@ -412,12 +413,12 @@ func TestEditorOracleSelectedFileAndLinkedCheckout(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer tasks.Close()
-			otherCommitted := string(uiBytes(t, other))
+			otherCommitted := string(testutil.ReadFile(t, other))
 			staged := otherCommitted + "\nStaged change\n"
 			unstaged := staged + "\nUnstaged change\n"
-			writeSafetyFile(t, other, staged)
-			stageFixtureFiles(t, tasks.Repository, filepath.Base(other))
-			writeSafetyFile(t, other, unstaged)
+			testutil.WriteFile(t, other, []byte(staged))
+			gittest.StageFiles(t, tasks.Repository, filepath.Base(other))
+			testutil.WriteFile(t, other, []byte(unstaged))
 			beforeIndex, err := tasks.Repository.IndexEntries()
 			if err != nil {
 				t.Fatal(err)
@@ -456,7 +457,7 @@ func TestEditorOracleSelectedFileAndLinkedCheckout(t *testing.T) {
 				t.Fatal(args)
 			}
 			uiAbsent(t, c["draft"].(string))
-			if string(uiBytes(t, path)) != updated || string(uiBytes(t, other)) != unstaged {
+			if string(testutil.ReadFile(t, path)) != updated || string(testutil.ReadFile(t, other)) != unstaged {
 				t.Fatal("editor changed wrong bytes")
 			}
 			afterHead, err := tasks.Repository.Head()
@@ -544,7 +545,7 @@ func TestEditorOracleActualFallbacks(t *testing.T) {
 				if err != nil || !strings.Contains(diagnostic, "editor output") {
 					t.Fatalf("%q %v", diagnostic, err)
 				}
-				if string(uiBytes(t, strings.TrimSpace(out))) != updated && action == "edit" {
+				if string(testutil.ReadFile(t, strings.TrimSpace(out))) != updated && action == "edit" {
 					t.Fatal("fallback lost edited text")
 				}
 				if !strings.Contains(run(t, root, "show", "1"), strings.TrimSpace(updated)) {
@@ -572,9 +573,9 @@ func TestEditPTYCleanAndContentValidationRejection(t *testing.T) {
 			ef := editorFixture(t)
 			metadata := filepath.Join(ef.root, "tasks")
 			path := strings.TrimSpace(run(t, ef.root, "create", "Interactive LF", "--body", "Original body."))
-			initial := string(uiBytes(t, path))
+			initial := string(testutil.ReadFile(t, path))
 
-			writeSafetyFile(t, filepath.Join(metadata, ".gitattributes"), "*.md text eol=lf\n")
+			testutil.WriteFile(t, filepath.Join(metadata, ".gitattributes"), []byte("*.md text eol=lf\n"))
 			commitFixtureFiles(t, metadata, "enforce lf line endings", ".gitattributes")
 			for key, value := range map[string]string{"core.autocrlf": "false", "core.safecrlf": "true"} {
 				if err := ef.repo.SetLocalConfig(key, value); err != nil {
@@ -594,7 +595,7 @@ func TestEditPTYCleanAndContentValidationRejection(t *testing.T) {
 			}
 			draft := captured(t, ef.capture)["draft"].(string)
 			t.Cleanup(func() { os.RemoveAll(filepath.Dir(draft)) })
-			if got := string(uiBytes(t, draft)); got != updated {
+			if got := string(testutil.ReadFile(t, draft)); got != updated {
 				t.Fatalf("draft not preserved: %q", got)
 			}
 			if got := fixtureRevision(t, ef.repo, store.Branch); got != before {
@@ -602,7 +603,7 @@ func TestEditPTYCleanAndContentValidationRejection(t *testing.T) {
 			}
 			if prospective {
 				uiAbsent(t, metadata)
-			} else if got := string(uiBytes(t, path)); got != initial {
+			} else if got := string(testutil.ReadFile(t, path)); got != initial {
 				t.Fatalf("rejected edit modified task file: %q", got)
 			}
 		})
@@ -612,7 +613,7 @@ func TestEditPTYCleanAndContentValidationRejection(t *testing.T) {
 		t.Parallel()
 		ef := editorFixture(t)
 		path := strings.TrimSpace(run(t, ef.root, "create", "Staged mid-edit", "--body", "Original body."))
-		initial := string(uiBytes(t, path))
+		initial := string(testutil.ReadFile(t, path))
 		before := fixtureRevision(t, ef.repo, store.Branch)
 
 		updated := strings.Replace(initial, "Original body.", "Edited body.", 1)
@@ -623,13 +624,13 @@ func TestEditPTYCleanAndContentValidationRejection(t *testing.T) {
 		}
 		draft := captured(t, ef.capture)["draft"].(string)
 		t.Cleanup(func() { os.RemoveAll(filepath.Dir(draft)) })
-		if got := string(uiBytes(t, draft)); got != updated {
+		if got := string(testutil.ReadFile(t, draft)); got != updated {
 			t.Fatalf("draft not preserved: %q", got)
 		}
 		if got := fixtureRevision(t, ef.repo, store.Branch); got != before {
 			t.Fatalf("dirty index edit committed %s (was %s)", got, before)
 		}
-		if got := string(uiBytes(t, path)); got != initial {
+		if got := string(testutil.ReadFile(t, path)); got != initial {
 			t.Fatalf("dirty index edit modified worktree file: %q", got)
 		}
 	})
@@ -643,7 +644,7 @@ func TestEditPTYHeadingRenameLockAndValidation(t *testing.T) {
 		ef := editorFixture(t)
 		metadata := filepath.Join(ef.root, "tasks")
 		oldPath := strings.TrimSpace(run(t, ef.root, "create", "Original title", "--body", "Original body."))
-		initial := string(uiBytes(t, oldPath))
+		initial := string(testutil.ReadFile(t, oldPath))
 
 		newTitle := "Move ADRs from docs/adr/ to docs/adrs/"
 		updated := strings.Replace(initial, "# EXAMPLE-1: Original title", "# EXAMPLE-1: "+newTitle, 1)
@@ -663,7 +664,7 @@ func TestEditPTYHeadingRenameLockAndValidation(t *testing.T) {
 			t.Fatalf("heading+topic edit should create one commit")
 		}
 		uiAbsent(t, oldPath)
-		if got := string(uiBytes(t, wantPath)); got != updated {
+		if got := string(testutil.ReadFile(t, wantPath)); got != updated {
 			t.Fatalf("renamed content mismatch: %q", got)
 		}
 		draft := captured(t, ef.capture)["draft"].(string)
@@ -677,7 +678,7 @@ func TestEditPTYHeadingRenameLockAndValidation(t *testing.T) {
 		t.Parallel()
 		ef := editorFixture(t)
 		path := strings.TrimSpace(run(t, ef.root, "create", "Locked title", "--body", "Body."))
-		initial := string(uiBytes(t, path))
+		initial := string(testutil.ReadFile(t, path))
 		before := fixtureRevision(t, ef.repo, store.Branch)
 
 		directory, err := operationState(ef.repo)
@@ -698,13 +699,13 @@ func TestEditPTYHeadingRenameLockAndValidation(t *testing.T) {
 		}
 		draft := captured(t, ef.capture)["draft"].(string)
 		t.Cleanup(func() { os.RemoveAll(filepath.Dir(draft)) })
-		if got := string(uiBytes(t, draft)); got != updated {
+		if got := string(testutil.ReadFile(t, draft)); got != updated {
 			t.Fatalf("draft not retained on lock failure: %q", got)
 		}
 		if got := fixtureRevision(t, ef.repo, store.Branch); got != before {
 			t.Fatalf("locked rename committed %s (was %s)", got, before)
 		}
-		if got := string(uiBytes(t, path)); got != initial {
+		if got := string(testutil.ReadFile(t, path)); got != initial {
 			t.Fatalf("original file changed on locked rename: %q", got)
 		}
 	})
@@ -775,7 +776,7 @@ func TestEditPTYHeadingRenameLockAndValidation(t *testing.T) {
 			t.Parallel()
 			ef := editorFixture(t)
 			path := strings.TrimSpace(run(t, ef.root, "create", "Valid title", "--body", "Body."))
-			initial := string(uiBytes(t, path))
+			initial := string(testutil.ReadFile(t, path))
 			before := fixtureRevision(t, ef.repo, store.Branch)
 
 			ef.setEnv("TASK_TEST_CONTENT=" + tc.content)
@@ -785,13 +786,13 @@ func TestEditPTYHeadingRenameLockAndValidation(t *testing.T) {
 			}
 			draft := captured(t, ef.capture)["draft"].(string)
 			t.Cleanup(func() { os.RemoveAll(filepath.Dir(draft)) })
-			if got := string(uiBytes(t, draft)); got != tc.content {
+			if got := string(testutil.ReadFile(t, draft)); got != tc.content {
 				t.Fatalf("draft not retained: %q", got)
 			}
 			if got := fixtureRevision(t, ef.repo, store.Branch); got != before {
 				t.Fatalf("invalid heading edit committed %s (was %s)", got, before)
 			}
-			if got := string(uiBytes(t, path)); got != initial {
+			if got := string(testutil.ReadFile(t, path)); got != initial {
 				t.Fatalf("original file modified on invalid heading: %q", got)
 			}
 		})
@@ -800,10 +801,7 @@ func TestEditPTYHeadingRenameLockAndValidation(t *testing.T) {
 
 func bareEditorRepo(t *testing.T) (*git.Repository, string, string) {
 	t.Helper()
-	base, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	base := testutil.TempDir(t)
 	container := filepath.Join(base, "bare-container")
 	gitDir := filepath.Join(container, ".git")
 	repo, err := git.Init(gitDir, "", true)
@@ -816,7 +814,7 @@ func bareEditorRepo(t *testing.T) (*git.Repository, string, string) {
 			t.Fatal(err)
 		}
 	}
-	seedLocalTasks(t, repo)
+	gittest.SeedLocalTasks(t, repo, "prefix: EXAMPLE\n")
 	baseCommit, err := repo.ResolveCommit(store.Branch)
 	if err != nil {
 		t.Fatal(err)
@@ -836,7 +834,7 @@ func bareEditorRepo(t *testing.T) (*git.Repository, string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	setRef(t, repo, store.Branch, tip, baseCommit)
+	gittest.PublishRef(t, repo, store.Branch, tip, baseCommit)
 	return repo, container, gitDir
 }
 
@@ -931,7 +929,7 @@ func TestInteractiveEditorPreconditionsBeforeOpeningEditor(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		setRef(t, repo, store.Branch, git.ID{}, ref.ID)
+		gittest.PublishRef(t, repo, store.Branch, git.ID{}, ref.ID)
 		paths, err := repo.Paths()
 		if err != nil {
 			t.Fatal(err)
@@ -1011,7 +1009,7 @@ func TestInteractiveBodyDraftRetentionOnPostEditorFailure(t *testing.T) {
 		}
 		draft := captured(t, ef.capture)["draft"].(string)
 		t.Cleanup(func() { os.RemoveAll(filepath.Dir(draft)) })
-		if got := string(uiBytes(t, draft)); got != note {
+		if got := string(testutil.ReadFile(t, draft)); got != note {
 			t.Fatalf("retained draft = %q, want %q", got, note)
 		}
 		wantNotice := "Task close was not completed; draft retained at " + draft
@@ -1052,7 +1050,7 @@ func TestInteractiveBodyDraftRetentionOnPostEditorFailure(t *testing.T) {
 			ef := editorFixture(t)
 			metadata := filepath.Join(ef.root, "tasks")
 			run(t, ef.root, "create", "Existing LF task", "--body", "Initial body.")
-			writeSafetyFile(t, filepath.Join(metadata, ".gitattributes"), "*.md text eol=lf\n")
+			testutil.WriteFile(t, filepath.Join(metadata, ".gitattributes"), []byte("*.md text eol=lf\n"))
 			commitFixtureFiles(t, metadata, "enforce lf line endings", ".gitattributes")
 			for key, value := range map[string]string{"core.autocrlf": "false", "core.safecrlf": "true"} {
 				if err := ef.repo.SetLocalConfig(key, value); err != nil {
@@ -1069,7 +1067,7 @@ func TestInteractiveBodyDraftRetentionOnPostEditorFailure(t *testing.T) {
 			}
 			draft := captured(t, ef.capture)["draft"].(string)
 			t.Cleanup(func() { os.RemoveAll(filepath.Dir(draft)) })
-			if got := string(uiBytes(t, draft)); got != body {
+			if got := string(testutil.ReadFile(t, draft)); got != body {
 				t.Fatalf("retained draft = %q, want %q", got, body)
 			}
 			wantNotice := tc.wantLabel + " was not completed; draft retained at " + draft
@@ -1096,7 +1094,7 @@ func TestInteractiveBodyDraftRetentionOnPostEditorFailure(t *testing.T) {
 		}
 		draft := captured(t, ef.capture)["draft"].(string)
 		t.Cleanup(func() { os.RemoveAll(filepath.Dir(draft)) })
-		if got := string(uiBytes(t, draft)); got != invalid {
+		if got := string(testutil.ReadFile(t, draft)); got != invalid {
 			t.Fatalf("retained draft bytes mismatch: %x, want %x", got, invalid)
 		}
 		wantNotice := "Task comment was not completed; draft retained at " + draft

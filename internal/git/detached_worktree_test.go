@@ -81,7 +81,7 @@ func TestDetachedWorktreeUsesFinalConfiguration(t *testing.T) {
 			if mode == "frozen-gitdir" {
 				want = "line\r\n"
 			}
-			if got := string(readFile(t, filepath.Join(destination, "file.txt"))); got != want {
+			if got := string(testutil.ReadFile(t, filepath.Join(destination, "file.txt"))); got != want {
 				t.Fatalf("checkout = %q, want %q", got, want)
 			}
 			child, err := Open(destination)
@@ -113,7 +113,7 @@ func TestDetachedWorktreeUsesFinalConfiguration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			log := string(readFile(t, filepath.Join(childPaths.GitDir, "logs", "HEAD")))
+			log := string(testutil.ReadFile(t, filepath.Join(childPaths.GitDir, "logs", "HEAD")))
 			if !strings.Contains(log, "Detached Committer <committer@example.invalid> 1700000123 -0430\tdetach integration candidate") || strings.Contains(log, "Detached Author") {
 				t.Fatalf("HEAD reflog actor: %q", log)
 			}
@@ -228,7 +228,7 @@ func TestDetachedWorktreePreservesCollisions(t *testing.T) {
 				if _, err := os.Lstat(destination); !os.IsNotExist(err) {
 					t.Fatalf("destination exists: %v", err)
 				}
-			} else if got := string(readFile(t, filepath.Join(occupied, "sentinel"))); got != "unowned\n" {
+			} else if got := string(testutil.ReadFile(t, filepath.Join(occupied, "sentinel"))); got != "unowned\n" {
 				t.Fatal("discarded unowned content")
 			}
 		})
@@ -282,7 +282,7 @@ func TestAddDetachedWorktreeWithCommitter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	log := string(readFile(t, filepath.Join(childPaths.GitDir, "logs", "HEAD")))
+	log := string(testutil.ReadFile(t, filepath.Join(childPaths.GitDir, "logs", "HEAD")))
 	if !strings.Contains(log, "Destination Actor <dest@example.invalid> 1700000123 -0430\tdetach integration candidate") {
 		t.Fatalf("HEAD reflog actor: %q", log)
 	}

@@ -11,39 +11,14 @@ import (
 	"sync"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/state"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
-var signature = git.Signature{Name: "Task Test", Email: "task@example.invalid", When: time.Unix(1700000000, 0).UTC()}
-
-func mustWrite(t *testing.T, path string, data []byte) {
-	t.Helper()
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-}
-func mustRead(t *testing.T, path string) []byte {
-	t.Helper()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return data
-}
-func publish(t *testing.T, repo *git.Repository, name string, next, previous git.ID) {
-	t.Helper()
-	tx, err := repo.Prepare(name, next, map[string]git.ID{name: previous}, signature, "fixture")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Close()
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-}
+var signature = gittest.Signature
 
 func testLocation(t *testing.T, repo *git.Repository) string {
 	t.Helper()
@@ -74,20 +49,8 @@ func fixture(t *testing.T) (*git.Repository, *Store, git.ID) {
 		t.Fatal(err)
 	}
 	t.Cleanup(repo.Close)
-	tree, err := repo.WriteTree(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	main, err := repo.WriteCommit(tree, nil, signature, signature, "implementation\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	publish(t, repo, "refs/heads/main", main, git.ID{})
-	initial, err := repo.WriteCommit(tree, nil, signature, signature, "orphan tasks\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	publish(t, repo, Branch, initial, git.ID{})
+	gittest.SeedMain(t, repo)
+	initial := gittest.SeedLocalTasks(t, repo, "")
 	path := testLocation(t, repo)
 	if err := repo.AddWorktree("tasks", path, Branch); err != nil {
 		t.Fatal(err)
@@ -120,11 +83,11 @@ func TestCommitSelectedFilesPreservesOtherContentAndStaging(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	editIndex(t, store, git.TreeEdit{Path: "unrelated", ID: blob, Mode: 0100755})
-	mustWrite(t, filepath.Join(store.Path, "unrelated"), []byte("unstaged bytes"))
-	mustWrite(t, filepath.Join(store.Path, "untracked"), []byte("untracked bytes"))
-	mustWrite(t, filepath.Join(store.Path, ".gitignore"), []byte("ignored\n"))
-	mustWrite(t, filepath.Join(store.Path, "ignored"), []byte("ignored bytes"))
+	gittest.EditIndex(t, store.Repository, git.TreeEdit{Path: "unrelated", ID: blob, Mode: 0100755})
+	testutil.WriteFile(t, filepath.Join(store.Path, "unrelated"), []byte("unstaged bytes"))
+	testutil.WriteFile(t, filepath.Join(store.Path, "untracked"), []byte("untracked bytes"))
+	testutil.WriteFile(t, filepath.Join(store.Path, ".gitignore"), []byte("ignored\n"))
+	testutil.WriteFile(t, filepath.Join(store.Path, "ignored"), []byte("ignored bytes"))
 	revision, err := commitTestFiles(ctx, repo, map[string][]byte{name: []byte("updated\n")}, options())
 	if err != nil {
 		t.Fatal(err)
@@ -136,11 +99,11 @@ func TestCommitSelectedFilesPreservesOtherContentAndStaging(t *testing.T) {
 	if entries[1].Path != "unrelated" || entries[1].ID != blob || entries[1].Mode != 0100755 {
 		t.Fatalf("lost unrelated staging: %+v", entries)
 	}
-	if string(mustRead(t, filepath.Join(store.Path, "unrelated"))) != "unstaged bytes" {
+	if string(testutil.ReadFile(t, filepath.Join(store.Path, "unrelated"))) != "unstaged bytes" {
 		t.Fatal("lost unstaged bytes")
 	}
 	for _, path := range []string{"untracked", "ignored"} {
-		if string(mustRead(t, filepath.Join(store.Path, path))) != path+" bytes" {
+		if string(testutil.ReadFile(t, filepath.Join(store.Path, path))) != path+" bytes" {
 			t.Fatalf("lost %s", path)
 		}
 	}
@@ -172,7 +135,7 @@ func TestMetadataRefVerificationAndRacePreservation(t *testing.T) {
 				t.Fatal(err)
 			}
 			index := filepath.Join(store.Paths.GitDir, "index")
-			beforeIndex := mustRead(t, index)
+			beforeIndex := testutil.ReadFile(t, index)
 			opts := options()
 			main, _ := repo.Reference("refs/heads/main")
 			opts.ExpectedRefs = map[string]git.ID{"refs/heads/main": main.ID}
@@ -193,18 +156,18 @@ func TestMetadataRefVerificationAndRacePreservation(t *testing.T) {
 				case "callback-error":
 					return callbackErr
 				case "file":
-					mustWrite(t, filepath.Join(store.Path, name), []byte("other writer"))
+					testutil.WriteFile(t, filepath.Join(store.Path, name), []byte("other writer"))
 				case "index":
-					mustWrite(t, index, []byte("other index"))
+					testutil.WriteFile(t, index, []byte("other index"))
 				case "index-lock":
 					if err := os.Remove(index + ".lock"); err != nil {
 						t.Fatal(err)
 					}
-					mustWrite(t, index+".lock", []byte("new owner"))
+					testutil.WriteFile(t, index+".lock", []byte("new owner"))
 				case "head":
-					mustWrite(t, filepath.Join(store.Paths.GitDir, "HEAD"), []byte(first.String()+"\n"))
+					testutil.WriteFile(t, filepath.Join(store.Paths.GitDir, "HEAD"), []byte(first.String()+"\n"))
 				case "operation":
-					mustWrite(t, filepath.Join(store.Paths.GitDir, "MERGE_HEAD"), []byte(main.ID.String()+"\n"))
+					testutil.WriteFile(t, filepath.Join(store.Paths.GitDir, "MERGE_HEAD"), []byte(main.ID.String()+"\n"))
 				}
 				return nil
 			}
@@ -223,17 +186,17 @@ func TestMetadataRefVerificationAndRacePreservation(t *testing.T) {
 			if race == "file" {
 				want = "other writer"
 			}
-			if string(mustRead(t, filepath.Join(store.Path, name))) != want {
+			if string(testutil.ReadFile(t, filepath.Join(store.Path, name))) != want {
 				t.Fatal("overwrote task content")
 			}
-			if race != "index" && !bytes.Equal(beforeIndex, mustRead(t, index)) {
+			if race != "index" && !bytes.Equal(beforeIndex, testutil.ReadFile(t, index)) {
 				t.Fatal("changed index on failed commit")
 			}
-			if race == "index" && string(mustRead(t, index)) != "other index" {
+			if race == "index" && string(testutil.ReadFile(t, index)) != "other index" {
 				t.Fatal("discarded concurrent index")
 			}
 			if race == "index-lock" {
-				if string(mustRead(t, index+".lock")) != "new owner" {
+				if string(testutil.ReadFile(t, index+".lock")) != "new owner" {
 					t.Fatal("removed another owner's replacement lock")
 				}
 			} else if _, err := os.Lstat(index + ".lock"); !os.IsNotExist(err) {
@@ -260,7 +223,7 @@ func TestMetadataRefusesManualChangesAndOperationMarkers(t *testing.T) {
 			}
 			switch obstruction {
 			case "untracked", "modified":
-				mustWrite(t, path, []byte("precious"))
+				testutil.WriteFile(t, path, []byte("precious"))
 			case "symlink":
 				if err := os.Symlink("missing-target", path); err != nil {
 					t.Fatal(err)
@@ -270,9 +233,9 @@ func TestMetadataRefusesManualChangesAndOperationMarkers(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "operation":
-				mustWrite(t, filepath.Join(store.Paths.GitDir, "CHERRY_PICK_HEAD"), []byte(initial.String()+"\n"))
+				testutil.WriteFile(t, filepath.Join(store.Paths.GitDir, "CHERRY_PICK_HEAD"), []byte(initial.String()+"\n"))
 			case "index-lock":
-				mustWrite(t, filepath.Join(store.Paths.GitDir, "index.lock"), []byte("other owner"))
+				testutil.WriteFile(t, filepath.Join(store.Paths.GitDir, "index.lock"), []byte("other owner"))
 			case "traversal":
 				name = "../escape"
 			}
@@ -284,7 +247,7 @@ func TestMetadataRefusesManualChangesAndOperationMarkers(t *testing.T) {
 			if err != nil || ref.ID != initial {
 				t.Fatalf("ref changed: %+v %v", ref, err)
 			}
-			if obstruction == "index-lock" && string(mustRead(t, filepath.Join(store.Paths.GitDir, "index.lock"))) != "other owner" {
+			if obstruction == "index-lock" && string(testutil.ReadFile(t, filepath.Join(store.Paths.GitDir, "index.lock"))) != "other owner" {
 				t.Fatal("removed another operation's index lock")
 			}
 		})
@@ -295,7 +258,7 @@ func TestPublicationFailureRetainsRecoveryEvidence(t *testing.T) {
 	t.Parallel()
 	repo, store, initial := fixture(t)
 	index := filepath.Join(store.Paths.GitDir, "index")
-	before := mustRead(t, index)
+	before := testutil.ReadFile(t, index)
 	opts := options()
 	opts.BeforePublish = func() error {
 		// Fault injection affects only this disposable fixture's own ref lock.
@@ -306,13 +269,13 @@ func TestPublicationFailureRetainsRecoveryEvidence(t *testing.T) {
 	if !errors.As(err, &recovery) || recovery.Revision != revision {
 		t.Fatalf("missing uncertainty: %v", err)
 	}
-	if len(mustRead(t, filepath.Join(recovery.Directory, "recovery.json"))) == 0 || len(mustRead(t, filepath.Join(recovery.Directory, "user-index"))) == 0 {
+	if len(testutil.ReadFile(t, filepath.Join(recovery.Directory, "recovery.json"))) == 0 || len(testutil.ReadFile(t, filepath.Join(recovery.Directory, "user-index"))) == 0 {
 		t.Fatal("missing recovery artifacts")
 	}
-	if string(mustRead(t, filepath.Join(store.Path, "EXAMPLE-1 task.md"))) != "proposed" {
+	if string(testutil.ReadFile(t, filepath.Join(store.Path, "EXAMPLE-1 task.md"))) != "proposed" {
 		t.Fatal("silently rolled back after publication attempt")
 	}
-	if !bytes.Equal(before, mustRead(t, index)) {
+	if !bytes.Equal(before, testutil.ReadFile(t, index)) {
 		t.Fatal("installed index after failed ref publication")
 	}
 	ref, err := repo.Reference(Branch)
@@ -365,13 +328,13 @@ func TestStoreRejectsRelatedHistoryAndWrongBranch(t *testing.T) {
 		t.Fatal(err)
 	}
 	main, _ := repo.Reference("refs/heads/main")
-	publish(t, repo, "refs/heads/main", initial, main.ID)
+	gittest.PublishRef(t, repo, "refs/heads/main", initial, main.ID)
 	if opened, err := Open(repo); err == nil {
 		opened.Close()
 		t.Fatal("accepted related tasks history")
 	}
-	publish(t, repo, "refs/heads/main", main.ID, initial)
-	mustWrite(t, filepath.Join(store.Paths.GitDir, "HEAD"), []byte("ref: refs/heads/main\n"))
+	gittest.PublishRef(t, repo, "refs/heads/main", main.ID, initial)
+	testutil.WriteFile(t, filepath.Join(store.Paths.GitDir, "HEAD"), []byte("ref: refs/heads/main\n"))
 	if opened, err := Open(repo); err == nil {
 		opened.Close()
 		t.Fatal("accepted wrong branch")
@@ -407,7 +370,7 @@ func TestBatchArchiveMoveChecksSharedIndexEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	dupPath := filepath.Join("archive", "0", "EXAMPLE-2 Duplicate.md")
-	editIndex(t, tasks, git.TreeEdit{Path: dupPath, ID: blob, Mode: 0100644})
+	gittest.EditIndex(t, tasks.Repository, git.TreeEdit{Path: dupPath, ID: blob, Mode: 0100644})
 
 	session, err := Begin(ctx, repo)
 	if err != nil {
@@ -420,7 +383,7 @@ func TestBatchArchiveMoveChecksSharedIndexEntries(t *testing.T) {
 	}
 
 	// Remove the duplicate index entry and confirm the whole batch succeeds.
-	editIndex(t, tasks, git.TreeEdit{Path: dupPath})
+	gittest.EditIndex(t, tasks.Repository, git.TreeEdit{Path: dupPath})
 	moved, err := session.MoveTasks("EXAMPLE", []int{1, 2, 3}, true)
 	if err != nil {
 		t.Fatalf("batch archive failed: %v", err)
@@ -471,14 +434,14 @@ func TestRegularContentsRejectsSymlinkFIFOAndDirectory(t *testing.T) {
 	dir := t.TempDir()
 
 	regular := filepath.Join(dir, "task.md")
-	mustWrite(t, regular, []byte("hello"))
+	testutil.WriteFile(t, regular, []byte("hello"))
 	got, err := regularContents(regular)
 	if err != nil || string(got) != "hello" {
 		t.Fatalf("regular: %q, %v", got, err)
 	}
 
 	empty := filepath.Join(dir, "empty.md")
-	mustWrite(t, empty, nil)
+	testutil.WriteFile(t, empty, nil)
 	got, err = regularContents(empty)
 	if err != nil || got == nil || len(got) != 0 {
 		t.Fatalf("empty: %#v, %v", got, err)
@@ -543,7 +506,7 @@ func TestCleanSelectedScopedToRequestedPaths(t *testing.T) {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
-		mustWrite(t, filepath.Join(dir, "hidden.txt"), []byte("hidden"))
+		testutil.WriteFile(t, filepath.Join(dir, "hidden.txt"), []byte("hidden"))
 		if err := os.Chmod(dir, 0); err != nil {
 			t.Fatal(err)
 		}
@@ -554,8 +517,8 @@ func TestCleanSelectedScopedToRequestedPaths(t *testing.T) {
 	}
 
 	// Unrelated dirty and index-flagged tickets must not block committing first.
-	mustWrite(t, filepath.Join(tasks.Path, second), []byte("# EXAMPLE-2: Second\n\nStatus: done\n"))
-	runStoreGit(t, tasks.Path, "update-index", "--assume-unchanged", second)
+	testutil.WriteFile(t, filepath.Join(tasks.Path, second), []byte("# EXAMPLE-2: Second\n\nStatus: done\n"))
+	testutil.RunGit(t, tasks.Path, "update-index", "--assume-unchanged", second)
 	if err := tasks.RequireClean(first); err != nil {
 		t.Fatalf("RequireClean(%q) blocked by unrelated state: %v", first, err)
 	}
@@ -569,12 +532,12 @@ func TestCleanSelectedScopedToRequestedPaths(t *testing.T) {
 	if err := tasks.RequireClean(second); err == nil || !strings.Contains(err.Error(), "index flags or conflict") {
 		t.Fatalf("expected index flag refusal for %q, got %v", second, err)
 	}
-	runStoreGit(t, tasks.Path, "update-index", "--no-assume-unchanged", second)
-	runStoreGit(t, tasks.Path, "update-index", "--skip-worktree", second)
+	testutil.RunGit(t, tasks.Path, "update-index", "--no-assume-unchanged", second)
+	testutil.RunGit(t, tasks.Path, "update-index", "--skip-worktree", second)
 	if err := tasks.RequireClean(second); err == nil || !strings.Contains(err.Error(), "index flags or conflict") {
 		t.Fatalf("expected skip-worktree refusal for %q, got %v", second, err)
 	}
-	runStoreGit(t, tasks.Path, "update-index", "--no-skip-worktree", second)
+	testutil.RunGit(t, tasks.Path, "update-index", "--no-skip-worktree", second)
 
 	// Selected path whose own parent directory is unreadable MUST be rejected.
 	if err := tasks.RequireClean("archive/0/EXAMPLE-3 Archived.md"); !errors.Is(err, os.ErrPermission) {
@@ -641,7 +604,7 @@ func TestCommitArtifactsSyncsCreatedParentDirectories(t *testing.T) {
 					t.Fatalf("tasks ref published before syncing %s: got %s, want %s", dir, ref.ID, initial)
 				}
 				for name, want := range changes {
-					if got := mustRead(t, filepath.Join(tasks.Path, name)); !bytes.Equal(got, want) {
+					if got := testutil.ReadFile(t, filepath.Join(tasks.Path, name)); !bytes.Equal(got, want) {
 						t.Fatalf("artifact %s = %q during sync of %s, want %q", name, got, dir, want)
 					}
 				}
@@ -681,7 +644,7 @@ func TestCommitArtifactsSyncsCreatedParentDirectories(t *testing.T) {
 				t.Fatalf("tasks ref = %+v (%v), want %s", ref, err, revision)
 			}
 			for name, want := range changes {
-				if got := mustRead(t, filepath.Join(tasks.Path, name)); !bytes.Equal(got, want) {
+				if got := testutil.ReadFile(t, filepath.Join(tasks.Path, name)); !bytes.Equal(got, want) {
 					t.Fatalf("committed artifact %s = %q, want %q", name, got, want)
 				}
 			}

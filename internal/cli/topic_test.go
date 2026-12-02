@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/process"
 	"github.com/wincent/tasks/internal/store"
 	"github.com/wincent/tasks/internal/testutil"
@@ -83,7 +84,7 @@ func TestGoUsesExistingTopicAndUpdatesItsCheckout(t *testing.T) {
 	if got := fixtureParents(t, openFixtureRepo(t, topicDir), "HEAD"); !slices.Equal(got, []git.ID{topicAdvance, implementation}) {
 		t.Fatalf("wrong topic merge parents: %v", got)
 	}
-	if got := string(uiBytes(t, filepath.Join(topicDir, "delivery.txt"))); got != "done\n" {
+	if got := string(testutil.ReadFile(t, filepath.Join(topicDir, "delivery.txt"))); got != "done\n" {
 		t.Fatal(got)
 	}
 	if fixtureRevision(t, repo, mainRef) != main {
@@ -174,9 +175,9 @@ func TestTopicReviewResumeAndExplicitMerge(t *testing.T) {
 		}
 	}
 	unsaved := filepath.Join(topicDir, "unsaved.txt")
-	writeSafetyFile(t, unsaved, "keep\n")
+	testutil.WriteFile(t, unsaved, []byte("keep\n"))
 	fails(t, root, "worktree is dirty: review", "merge", "1")
-	if fixtureRevision(t, topicRepo, "HEAD") != topic || string(uiBytes(t, unsaved)) != "keep\n" {
+	if fixtureRevision(t, topicRepo, "HEAD") != topic || string(testutil.ReadFile(t, unsaved)) != "keep\n" {
 		t.Fatal("failed merge modified the topic")
 	}
 	if err := os.Remove(unsaved); err != nil {
@@ -208,7 +209,7 @@ func TestUncheckedOutTopicEnforcesSignaturePolicy(t *testing.T) {
 			const topic = "release/delivery"
 			run(t, root, "create", "Deliver", "--topic", topic, "--body", "Topic only.")
 			base := fixtureRevision(t, repo, mainRef)
-			setRef(t, repo, "refs/heads/"+topic, base, git.ID{})
+			gittest.PublishRef(t, repo, "refs/heads/"+topic, base, git.ID{})
 			source := filepath.Join(t.TempDir(), "task")
 			fixtureAddBranchWorktree(t, repo, "task/example-1", source, topic)
 			implementation := commitImplementation(t, source, "delivery.txt", "done\n")
@@ -219,14 +220,14 @@ func TestUncheckedOutTopicEnforcesSignaturePolicy(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			writeSafetyFile(t, filepath.Join(common, "topic-policy"), test.policy)
+			testutil.WriteFile(t, filepath.Join(common, "topic-policy"), []byte(test.policy))
 			if err := repo.SetLocalConfig("includeIf.onbranch:release/.path", "topic-policy"); err != nil {
 				t.Fatal(err)
 			}
 			if test.failure == "" {
 				setFixtureConfig(t, repo, "extensions.worktreeConfig", "true")
 				// Exercise a worktree config written by Git itself.
-				systemGit(t, source, "config", "--worktree", "merge.verifySignatures", "true")
+				testutil.RunGit(t, source, "config", "--worktree", "merge.verifySignatures", "true")
 				run(t, source, "merge", "1")
 				if got := fixtureRevision(t, repo, topic); got != implementation {
 					t.Fatalf("expected %s to fast-forward to %s, got %s", topic, implementation, got)
@@ -266,7 +267,7 @@ func TestTopicMergeResolvesSignaturesInDestinationContext(t *testing.T) {
 			setFixtureConfig(t, repo, "core.logAllRefUpdates", "true")
 			run(t, root, "create", "Deliver", "--topic", tc.topic, "--body", "Topic only.")
 			base := fixtureRevision(t, repo, mainRef)
-			setRef(t, repo, "refs/heads/"+tc.topic, base, git.ID{})
+			gittest.PublishRef(t, repo, "refs/heads/"+tc.topic, base, git.ID{})
 
 			source := filepath.Join(t.TempDir(), "task")
 			fixtureAddBranchWorktree(t, repo, "task/example-1", source, tc.topic)
@@ -280,7 +281,7 @@ func TestTopicMergeResolvesSignaturesInDestinationContext(t *testing.T) {
 			writeFixtureWorktreeConfig(t, source, "[user]\n\tname = Caller Actor\n\temail = caller@example.invalid\n")
 			unsetFixtureLocalConfig(t, repo, "user.name", "user.email")
 
-			writeSafetyFile(t, filepath.Join(common, "tasks-identity"), "[user]\n\tname = Tasks Metadata\n\temail = tasks@example.invalid\n")
+			testutil.WriteFile(t, filepath.Join(common, "tasks-identity"), []byte("[user]\n\tname = Tasks Metadata\n\temail = tasks@example.invalid\n"))
 			setFixtureConfig(t, repo, "includeIf.onbranch:tasks.path", "tasks-identity")
 
 			var signerArgsPath string
@@ -307,7 +308,7 @@ func TestTopicMergeResolvesSignaturesInDestinationContext(t *testing.T) {
 					}
 					topicConfig.WriteString("[commit]\n\tgpgSign = true\n[gpg]\n\tformat = openpgp\n[gpg \"openpgp\"]\n\tprogram = ./topic-signer\n")
 				}
-				writeSafetyFile(t, filepath.Join(common, "release-identity"), topicConfig.String())
+				testutil.WriteFile(t, filepath.Join(common, "release-identity"), []byte(topicConfig.String()))
 				setFixtureConfig(t, repo, "includeIf.onbranch:release/.path", "release-identity")
 			}
 
@@ -326,13 +327,13 @@ func TestTopicMergeResolvesSignaturesInDestinationContext(t *testing.T) {
 				if parents := fixtureParents(t, repo, tc.topic); !slices.Equal(parents, []git.ID{base, implementation}) {
 					t.Fatalf("parents = %v, want [%s %s]", parents, base, implementation)
 				}
-				gotActors := systemGit(t, root, "log", "-1", "--format=%an <%ae>|%cn <%ce>", tip.String())
+				gotActors := testutil.RunGit(t, root, "log", "-1", "--format=%an <%ae>|%cn <%ce>", tip.String())
 				wantActors := tc.wantActor + "|" + tc.wantActor
 				if gotActors != wantActors {
 					t.Fatalf("merge commit actors = %q, want %q", gotActors, wantActors)
 				}
 				if tc.sign {
-					signerArgs := string(uiBytes(t, signerArgsPath))
+					signerArgs := string(testutil.ReadFile(t, signerArgsPath))
 					if !strings.Contains(signerArgs, "\n-bsau\n"+tc.wantActor+"\n") {
 						t.Fatalf("signer did not receive destination default key %q:\n%s", tc.wantActor, signerArgs)
 					}
@@ -340,7 +341,7 @@ func TestTopicMergeResolvesSignaturesInDestinationContext(t *testing.T) {
 			}
 
 			reflogPath := filepath.Join(common, "logs", "refs", "heads", filepath.FromSlash(tc.topic))
-			reflog := string(uiBytes(t, reflogPath))
+			reflog := string(testutil.ReadFile(t, reflogPath))
 			lines := strings.Split(strings.TrimSpace(reflog), "\n")
 			last := lines[len(lines)-1]
 			if !strings.Contains(last, tc.wantActor) || !strings.HasSuffix(last, "\ttask merge") {
@@ -363,11 +364,11 @@ func TestTopicCleanupUsesEachRecordedDestination(t *testing.T) {
 	if got := run(t, root, "show", "2", "--raw"); strings.Contains(got, "\nTopic:") {
 		t.Fatal(got)
 	}
-	setRef(t, repo, "refs/heads/delivery", main, git.ID{})
+	gittest.PublishRef(t, repo, "refs/heads/delivery", main, git.ID{})
 	worktree := filepath.Join(filepath.Dir(root), "task")
 	fixtureAddBranchWorktree(t, repo, "task/example-1", worktree, "delivery")
 	implementation := commitImplementation(t, worktree, "topic-only.txt", "not in main\n")
-	setRef(t, repo, "refs/heads/task/example-2", implementation, git.ID{})
+	gittest.PublishRef(t, repo, "refs/heads/task/example-2", implementation, git.ID{})
 	tree := fixtureRootTree(t, repo, implementation)
 	who, err := repo.Signatures()
 	if err != nil {
@@ -377,7 +378,7 @@ func TestTopicCleanupUsesEachRecordedDestination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	setRef(t, repo, "refs/heads/delivery", rewritten, main)
+	gittest.PublishRef(t, repo, "refs/heads/delivery", rewritten, main)
 
 	for _, args := range [][]string{{"cleanup"}, {"cleanup", "--apply"}} {
 		out := run(t, root, args...)
@@ -451,7 +452,7 @@ func TestPiCreatesTopicWithoutMerging(t *testing.T) {
 	if fixtureRevision(t, repo, "interactive") != main || fixtureRevision(t, repo, mainRef) != main {
 		t.Fatal("interactive run merged implementation work")
 	}
-	uiBytes(t, filepath.Join(worktree, "interactive.txt"))
+	testutil.ReadFile(t, filepath.Join(worktree, "interactive.txt"))
 }
 
 func TestTopicEditRespectsTaskLock(t *testing.T) {
@@ -496,7 +497,7 @@ func TestMergeRechecksTopicAfterPreMergeHook(t *testing.T) {
 	t.Parallel()
 	repo, root := fixture(t)
 	ticket := strings.TrimSpace(run(t, root, "create", "Merge me", "--topic", "before", "--body", "Original"))
-	setRef(t, repo, "refs/heads/after", fixtureRevision(t, repo, mainRef), git.ID{})
+	gittest.PublishRef(t, repo, "refs/heads/after", fixtureRevision(t, repo, mainRef), git.ID{})
 	fixtureCreateAndSwitchBranch(t, repo, "before", "HEAD")
 	before := commitImplementation(t, root, "destination.txt", "destination change\n")
 	fixtureSwitchBranch(t, repo, "main")
@@ -518,7 +519,7 @@ func TestMergeRechecksTopicAfterPreMergeHook(t *testing.T) {
 			}
 			called = true
 			// Simulate a direct Git edit, outside the tasks lock protocol.
-			writeSafetyFile(t, ticket, strings.Replace(string(uiBytes(t, ticket)), "Topic: before", "Topic: after", 1))
+			testutil.WriteFile(t, ticket, []byte(strings.Replace(string(testutil.ReadFile(t, ticket)), "Topic: before", "Topic: after", 1)))
 			commitFixtureFiles(t, filepath.Dir(ticket), "retarget task", filepath.Base(ticket))
 			return process.Result{}
 		}),
@@ -543,7 +544,7 @@ func TestMergePublicationRejectsRawCommitAfterConfirmation(t *testing.T) {
 	ctx := context.Background()
 	repo, root := fixture(t)
 	ticket := strings.TrimSpace(run(t, root, "create", "Merge me", "--topic", "before", "--body", "Original"))
-	setRef(t, repo, "refs/heads/before", fixtureRevision(t, repo, mainRef), git.ID{})
+	gittest.PublishRef(t, repo, "refs/heads/before", fixtureRevision(t, repo, mainRef), git.ID{})
 	base, err := destination("before").tip(repo, "main")
 	if err != nil {
 		t.Fatal(err)
@@ -566,7 +567,7 @@ func TestMergePublicationRejectsRawCommitAfterConfirmation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeSafetyFile(t, ticket, strings.Replace(string(uiBytes(t, ticket)), "Topic: before", "Topic: after", 1))
+	testutil.WriteFile(t, ticket, []byte(strings.Replace(string(testutil.ReadFile(t, ticket)), "Topic: before", "Topic: after", 1)))
 	commitFixtureFiles(t, filepath.Dir(ticket), "retarget after confirmation", filepath.Base(ticket))
 	tx, err := prepareMergePublication(repo, "before", source.Head.ID, base, metadata, source.Head, actor)
 	if tx != nil {
@@ -614,7 +615,7 @@ func TestRecordingMergeResultRejectsRawCommitAfterRead(t *testing.T) {
 	// A raw Git commit can retarget the task after the result check but
 	// before the conditional write, bypassing the metadata session lock.
 	retargeted := strings.Replace(task.Content, "Topic: before", "Topic: after", 1)
-	writeSafetyFile(t, ticket, retargeted)
+	testutil.WriteFile(t, ticket, []byte(retargeted))
 	metadata := filepath.Dir(ticket)
 	commitFixtureFiles(t, metadata, "retarget after reading task", filepath.Base(ticket))
 	tasksRepo := openFixtureRepo(t, metadata)
@@ -625,7 +626,7 @@ func TestRecordingMergeResultRejectsRawCommitAfterRead(t *testing.T) {
 	if got := fixtureRevision(t, tasksRepo, "HEAD"); got != after {
 		t.Errorf("metadata ref moved from %s to %s", after, got)
 	}
-	if got := string(uiBytes(t, ticket)); got != retargeted {
+	if got := string(testutil.ReadFile(t, ticket)); got != retargeted {
 		t.Errorf("stale merge result changed retargeted task: %s", got)
 	}
 }
@@ -665,16 +666,14 @@ func TestDestinationTipExactCasingPackedAndSlashBranches(t *testing.T) {
 	// Create loose slash-containing branches with distinct parent directories
 	// (on case-insensitive filesystems, creating feature/ then Feature/ would
 	// reuse the lowercase directory) and a symbolic alias.
-	setRef(t, repo, "refs/heads/feature/auth", mainTip, git.ID{})
-	setRef(t, repo, "refs/heads/Topic/Mixed", mainTip, git.ID{})
-	writeSafetyFile(t, filepath.Join(paths.CommonDir, "refs", "heads", "alias"), "ref: refs/heads/main\n")
+	gittest.PublishRef(t, repo, "refs/heads/feature/auth", mainTip, git.ID{})
+	gittest.PublishRef(t, repo, "refs/heads/Topic/Mixed", mainTip, git.ID{})
+	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "refs", "heads", "alias"), []byte("ref: refs/heads/main\n"))
 
 	// Add packed-only slash-containing branch refs without loose files.
-	writeSafetyFile(t, filepath.Join(paths.CommonDir, "packed-refs"),
-		"# pack-refs with: peeled fully-peeled sorted\n"+
-			mainTip.String()+" refs/heads/release/v1/auth\n"+
-			mainTip.String()+" refs/heads/Release/V2/Auth\n",
-	)
+	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "packed-refs"), []byte("# pack-refs with: peeled fully-peeled sorted\n"+
+		mainTip.String()+" refs/heads/release/v1/auth\n"+
+		mainTip.String()+" refs/heads/Release/V2/Auth\n"))
 
 	// Exact-case loose and packed slash-containing branches resolve cleanly.
 	for _, branch := range []destination{"main", "feature/auth", "Topic/Mixed", "release/v1/auth", "Release/V2/Auth"} {
@@ -696,7 +695,7 @@ func TestDestinationTipExactCasingPackedAndSlashBranches(t *testing.T) {
 
 	// Cleanup works against a packed-only slash-containing topic branch.
 	run(t, root, "create", "Packed topic", "--topic", "release/v1/auth", "--body", "Packed destination.")
-	setRef(t, repo, "refs/heads/task/example-1", mainTip, git.ID{})
+	gittest.PublishRef(t, repo, "refs/heads/task/example-1", mainTip, git.ID{})
 	if out := run(t, root, "cleanup", "1", "--apply"); !strings.Contains(out, "Removed branch task/example-1\n") {
 		t.Fatalf("cleanup against packed slash topic:\n%s", out)
 	}
@@ -733,7 +732,7 @@ func TestDestinationTipExactCasingPackedAndSlashBranches(t *testing.T) {
 		}
 		// cleanup --apply must keep a task branch targeting a case-mismatched topic.
 		run(t, root, "create", "Case mismatch", "--topic", "topic/mixed", "--body", "Mismatch.")
-		setRef(t, repo, "refs/heads/task/example-2", mainTip, git.ID{})
+		gittest.PublishRef(t, repo, "refs/heads/task/example-2", mainTip, git.ID{})
 		out := run(t, root, "cleanup", "2", "--apply")
 		if strings.Contains(out, "Removed branch task/example-2") || !strings.Contains(out, `does not match the exact branch name`) {
 			t.Fatalf("cleanup did not preserve task branch on case mismatch:\n%s", out)

@@ -13,12 +13,39 @@ import (
 	"github.com/wincent/tasks/internal/testutil"
 )
 
+func withUnownedPaths(t *testing.T, roots ...string) {
+	t.Helper()
+	resolvedRoots := make([]string, len(roots))
+	for i, root := range roots {
+		resolved, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolvedRoots[i] = filepath.Clean(resolved)
+	}
+	original := repositoryPathOwnedByCurrentUser
+	repositoryPathOwnedByCurrentUser = func(path string) (bool, error) {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return false, err
+		}
+		resolved = filepath.Clean(resolved)
+		for _, unowned := range resolvedRoots {
+			if resolved == unowned || strings.HasPrefix(resolved, unowned+string(filepath.Separator)) {
+				return false, nil
+			}
+		}
+		return original(path)
+	}
+	t.Cleanup(func() { repositoryPathOwnedByCurrentUser = original })
+}
+
 func TestReadBoundedRegularFileRejectsSymlinkFIFOAndOversized(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 
 	regular := filepath.Join(dir, "regular")
-	writeFile(t, regular, []byte("hello"))
+	testutil.WriteFile(t, regular, []byte("hello"))
 	got, info, err := readBoundedRegularFile(regular, 16)
 	if err != nil || string(got) != "hello" || info == nil || !info.Mode().IsRegular() {
 		t.Fatalf("regular file: %q info=%v err=%v", got, info, err)
@@ -68,7 +95,7 @@ func TestReadBoundedRegularFileRejectsSymlinkFIFOAndOversized(t *testing.T) {
 	}
 
 	oversized := filepath.Join(dir, "oversized")
-	writeFile(t, oversized, []byte("12345678901234567"))
+	testutil.WriteFile(t, oversized, []byte("12345678901234567"))
 	if _, _, err := readBoundedRegularFile(oversized, 16); !errors.Is(err, errFileTooLarge) {
 		t.Fatalf("oversized: %v", err)
 	}
@@ -91,7 +118,7 @@ func TestReadBoundedRegularFilePreallocationAndLimits(t *testing.T) {
 
 	// Empty file: exact limit (0), generous limit, and negative limit.
 	empty := filepath.Join(dir, "empty")
-	writeFile(t, empty, nil)
+	testutil.WriteFile(t, empty, nil)
 	for _, maxBytes := range []int64{0, 16} {
 		got, info, err := readBoundedRegularFile(empty, maxBytes)
 		if err != nil {
@@ -117,7 +144,7 @@ func TestReadBoundedRegularFilePreallocationAndLimits(t *testing.T) {
 			t.Parallel()
 			content := bytes.Repeat([]byte("0123456789abcdef"), (tc.size/16)+1)[:tc.size]
 			path := filepath.Join(dir, tc.name)
-			writeFile(t, path, content)
+			testutil.WriteFile(t, path, content)
 
 			// Under limit: preallocated to size+1.
 			got, info, err := readBoundedRegularFile(path, int64(tc.size)+1024)
@@ -147,14 +174,14 @@ func TestReadBoundedRegularFilePreallocationAndLimits(t *testing.T) {
 	// Concurrent growth after fstat: succeeds up to exact limit, rejects over limit.
 	growingExact := filepath.Join(dir, "growing-exact")
 	initial := bytes.Repeat([]byte("a"), 128)
-	writeFile(t, growingExact, initial)
+	testutil.WriteFile(t, growingExact, initial)
 	fExact, staleExact, err := openRegularFile(growingExact)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer fExact.Close()
 	grownExact := append(append([]byte(nil), initial...), bytes.Repeat([]byte("b"), 1920)...) // 2048 bytes
-	writeFile(t, growingExact, grownExact)
+	testutil.WriteFile(t, growingExact, grownExact)
 	got, err := readBoundedPreallocated(fExact, staleExact.Size(), int64(len(grownExact)))
 	if err != nil {
 		t.Fatalf("concurrent growth to exact limit: %v", err)
@@ -164,14 +191,14 @@ func TestReadBoundedRegularFilePreallocationAndLimits(t *testing.T) {
 	}
 
 	growingOver := filepath.Join(dir, "growing-over")
-	writeFile(t, growingOver, initial)
+	testutil.WriteFile(t, growingOver, initial)
 	fOver, staleOver, err := openRegularFile(growingOver)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer fOver.Close()
 	grownOver := append(append([]byte(nil), grownExact...), 'c') // 2049 bytes
-	writeFile(t, growingOver, grownOver)
+	testutil.WriteFile(t, growingOver, grownOver)
 	if _, err := readBoundedPreallocated(fOver, staleOver.Size(), int64(len(grownExact))); !errors.Is(err, errFileTooLarge) {
 		t.Fatalf("concurrent growth over limit = %v, want errFileTooLarge", err)
 	}
@@ -235,7 +262,7 @@ func TestConfigurationAdmissionContextRejectsUnsafeHEAD(t *testing.T) {
 			switch mode {
 			case "symlink":
 				target := filepath.Join(dir, "secret-branch-target")
-				writeFile(t, target, []byte("ref: refs/heads/secret-branch\n"))
+				testutil.WriteFile(t, target, []byte("ref: refs/heads/secret-branch\n"))
 				if err := os.Symlink(target, headPath); err != nil {
 					t.Fatal(err)
 				}
@@ -289,14 +316,14 @@ func TestValidateRepositoryFormatDoesNotFollowIncludesOrUnsafeFiles(t *testing.T
 			t.Fatal(err)
 		}
 		secret := filepath.Join(outside, "secret-outside-file")
-		writeFile(t, secret, []byte("[secret-malformed-outside-content\n"))
+		testutil.WriteFile(t, secret, []byte("[secret-malformed-outside-content\n"))
 
 		configText := "[core]\n\trepositoryformatversion = 1\n" +
 			"[include]\n\tpath = " + fifo + "\n" +
 			"[include]\n\tpath = " + secret + "\n" +
 			"[includeIf \"gitdir:./\"]\n\tpath = " + fifo + "\n" +
 			"[extensions]\n\tobjectformat = sha256\n"
-		writeFile(t, filepath.Join(paths.CommonDir, "config"), []byte(configText))
+		testutil.WriteFile(t, filepath.Join(paths.CommonDir, "config"), []byte(configText))
 
 		opened, err := Open(root)
 		if opened != nil {
@@ -319,7 +346,7 @@ func TestValidateRepositoryFormatDoesNotFollowIncludesOrUnsafeFiles(t *testing.T
 
 			outside := t.TempDir()
 			secretTarget := filepath.Join(outside, "secret-target")
-			writeFile(t, secretTarget, []byte("[secret-content\n"))
+			testutil.WriteFile(t, secretTarget, []byte("[secret-content\n"))
 
 			headPath := filepath.Join(paths.GitDir, "HEAD")
 			configPath := filepath.Join(paths.CommonDir, "config")
@@ -329,7 +356,7 @@ func TestValidateRepositoryFormatDoesNotFollowIncludesOrUnsafeFiles(t *testing.T
 			switch mode {
 			case "head-symlink":
 				validHead := filepath.Join(outside, "secret-head-target")
-				writeFile(t, validHead, []byte("ref: refs/heads/secret-branch\n"))
+				testutil.WriteFile(t, validHead, []byte("ref: refs/heads/secret-branch\n"))
 				if err := os.Remove(headPath); err != nil {
 					t.Fatal(err)
 				}
@@ -370,7 +397,7 @@ func TestValidateRepositoryFormatDoesNotFollowIncludesOrUnsafeFiles(t *testing.T
 				// Point the symlink at a valid commondir payload so native
 				// discovery succeeds and validateRepositoryFormat enforces O_NOFOLLOW.
 				validCommon := filepath.Join(outside, "secret-commondir")
-				writeFile(t, validCommon, []byte(paths.CommonDir+"\n"))
+				testutil.WriteFile(t, validCommon, []byte(paths.CommonDir+"\n"))
 				if err := os.Symlink(validCommon, commondirPath); err != nil {
 					t.Fatal(err)
 				}
@@ -381,10 +408,10 @@ func TestValidateRepositoryFormatDoesNotFollowIncludesOrUnsafeFiles(t *testing.T
 				}
 				want = "cannot read repository common directory"
 			case "malformed-config":
-				writeFile(t, configPath, []byte("[secret-malformed-header"))
+				testutil.WriteFile(t, configPath, []byte("[secret-malformed-header"))
 				want = "cannot parse repository format configuration"
 			case "valueless-extension":
-				writeFile(t, configPath, []byte("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat\n"))
+				testutil.WriteFile(t, configPath, []byte("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat\n"))
 				want = "SHA-256"
 			}
 
@@ -423,7 +450,7 @@ func TestValidateRepositoryFormatDoesNotFollowIncludesOrUnsafeFiles(t *testing.T
 					t.Fatal(err)
 				}
 			case "commondir-empty":
-				writeFile(t, commondirPath, []byte("   \n"))
+				testutil.WriteFile(t, commondirPath, []byte("   \n"))
 			}
 
 			err = validateRepositoryFormat(paths.GitDir, &environmentConfiguration{})
@@ -476,7 +503,7 @@ func TestCommondirEscapeToForeignOwnedDirectoryRejected(t *testing.T) {
 						}
 						target = "escape-link\n"
 					}
-					writeFile(t, filepath.Join(paths.GitDir, "commondir"), []byte(target))
+					testutil.WriteFile(t, filepath.Join(paths.GitDir, "commondir"), []byte(target))
 
 					err = validateRepositoryFormat(paths.GitDir, cfg)
 					cfg.close()
@@ -491,61 +518,51 @@ func TestCommondirEscapeToForeignOwnedDirectoryRejected(t *testing.T) {
 	// End-to-end Open check where commondir points to a valid Git directory
 	// (so native discovery succeeds) that is owned by another user and contains
 	// a trap FIFO include in its config.
-	for _, viaSymlink := range []bool{false, true} {
-		foreignRepo, foreignRoot := fixture(t, false)
-		foreignPaths, err := foreignRepo.Paths()
-		if err != nil {
-			t.Fatal(err)
-		}
-		foreignRepo.Close()
-
-		fifo := filepath.Join(t.TempDir(), "trap.fifo")
-		if err := syscall.Mkfifo(fifo, 0600); err != nil {
-			t.Fatal(err)
-		}
-		writeFile(t, filepath.Join(foreignPaths.CommonDir, "config"), []byte("[include]\n\tpath = "+fifo+"\n"))
-
-		repo, root := fixture(t, false)
-		paths, err := repo.Paths()
-		if err != nil {
-			t.Fatal(err)
-		}
-		repo.Close()
-
-		writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+filepath.Dir(root)+"/*\n")
-		target := foreignPaths.CommonDir + "\n"
-		if viaSymlink {
-			link := filepath.Join(paths.GitDir, "escape-link")
-			if err := os.Symlink(foreignPaths.CommonDir, link); err != nil {
+	for _, tc := range []struct {
+		name       string
+		viaSymlink bool
+	}{{"direct", false}, {"symlink", true}} {
+		t.Run("commondir-escape-"+tc.name, func(t *testing.T) {
+			foreignRepo, foreignRoot := fixture(t, false)
+			foreignPaths, err := foreignRepo.Paths()
+			if err != nil {
 				t.Fatal(err)
 			}
-			target = link + "\n"
-		}
-		writeFile(t, filepath.Join(paths.GitDir, "commondir"), []byte(target))
+			foreignRepo.Close()
 
-		resolvedForeign, err := filepath.EvalSymlinks(foreignRoot)
-		if err != nil {
-			t.Fatal(err)
-		}
-		original := repositoryPathOwnedByCurrentUser
-		repositoryPathOwnedByCurrentUser = func(path string) (bool, error) {
-			resolved, err := filepath.EvalSymlinks(path)
+			fifo := filepath.Join(t.TempDir(), "trap.fifo")
+			if err := syscall.Mkfifo(fifo, 0600); err != nil {
+				t.Fatal(err)
+			}
+			testutil.WriteFile(t, filepath.Join(foreignPaths.CommonDir, "config"), []byte("[include]\n\tpath = "+fifo+"\n"))
+
+			repo, root := fixture(t, false)
+			paths, err := repo.Paths()
 			if err != nil {
-				return false, err
+				t.Fatal(err)
 			}
-			if resolved == resolvedForeign || strings.HasPrefix(resolved, resolvedForeign+string(filepath.Separator)) {
-				return false, nil
+			repo.Close()
+
+			writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+filepath.Dir(root)+"/*\n")
+			target := foreignPaths.CommonDir + "\n"
+			if tc.viaSymlink {
+				link := filepath.Join(paths.GitDir, "escape-link")
+				if err := os.Symlink(foreignPaths.CommonDir, link); err != nil {
+					t.Fatal(err)
+				}
+				target = link + "\n"
 			}
-			return original(path)
-		}
-		opened, err := Open(root)
-		repositoryPathOwnedByCurrentUser = original
-		if opened != nil {
-			opened.Close()
-		}
-		if !HasCode(err, errOwnerCode) {
-			t.Fatalf("end-to-end commondir escape viaSymlink=%v: expected GIT_EOWNER, got %v", viaSymlink, err)
-		}
+			testutil.WriteFile(t, filepath.Join(paths.GitDir, "commondir"), []byte(target))
+
+			withUnownedPaths(t, foreignRoot)
+			opened, err := Open(root)
+			if opened != nil {
+				opened.Close()
+			}
+			if !HasCode(err, errOwnerCode) {
+				t.Fatalf("end-to-end commondir escape viaSymlink=%v: expected GIT_EOWNER, got %v", tc.viaSymlink, err)
+			}
+		})
 	}
 }
 
@@ -558,33 +575,6 @@ func TestGitfileOwnershipValidatedIndependently(t *testing.T) {
 	}
 
 	globalConfig := filepath.Join(os.Getenv("HOME"), ".gitconfig")
-
-	withUnowned := func(t *testing.T, roots ...string) {
-		t.Helper()
-		resolvedRoots := make([]string, len(roots))
-		for i, root := range roots {
-			resolved, err := filepath.EvalSymlinks(root)
-			if err != nil {
-				t.Fatal(err)
-			}
-			resolvedRoots[i] = filepath.Clean(resolved)
-		}
-		original := repositoryPathOwnedByCurrentUser
-		repositoryPathOwnedByCurrentUser = func(path string) (bool, error) {
-			resolved, err := filepath.EvalSymlinks(path)
-			if err != nil {
-				return false, err
-			}
-			resolved = filepath.Clean(resolved)
-			for _, unowned := range resolvedRoots {
-				if resolved == unowned || strings.HasPrefix(resolved, unowned+string(filepath.Separator)) {
-					return false, nil
-				}
-			}
-			return original(path)
-		}
-		t.Cleanup(func() { repositoryPathOwnedByCurrentUser = original })
-	}
 
 	hasSharedParse := func(path string) bool {
 		cleaned := filepath.Clean(path)
@@ -621,7 +611,7 @@ func TestGitfileOwnershipValidatedIndependently(t *testing.T) {
 						foreignUnownedRoot = foreignRoot
 						foreignGitDir = foreignPaths.GitDir
 						explicitGitDirSafeEntry = foreignRoot
-						writeFile(t, filepath.Join(workdir, ".git"), []byte("gitdir: "+foreignGitDir+"\n"))
+						testutil.WriteFile(t, filepath.Join(workdir, ".git"), []byte("gitdir: "+foreignGitDir+"\n"))
 					case "separate-gitdir", "gitfile-via-symlink", "dotgit-symlink":
 						foreignBase := t.TempDir()
 						foreignGitDir = filepath.Join(foreignBase, "evil-gitdir")
@@ -634,13 +624,13 @@ func TestGitfileOwnershipValidatedIndependently(t *testing.T) {
 						explicitGitDirSafeEntry = foreignGitDir
 						switch mode {
 						case "separate-gitdir":
-							writeFile(t, filepath.Join(workdir, ".git"), []byte("gitdir: "+foreignGitDir+"\n"))
+							testutil.WriteFile(t, filepath.Join(workdir, ".git"), []byte("gitdir: "+foreignGitDir+"\n"))
 						case "gitfile-via-symlink":
 							link := filepath.Join(workdir, "escape-link")
 							if err := os.Symlink(foreignGitDir, link); err != nil {
 								t.Fatal(err)
 							}
-							writeFile(t, filepath.Join(workdir, ".git"), []byte("gitdir: escape-link\n"))
+							testutil.WriteFile(t, filepath.Join(workdir, ".git"), []byte("gitdir: escape-link\n"))
 						case "dotgit-symlink":
 							if err := os.Symlink(foreignGitDir, filepath.Join(workdir, ".git")); err != nil {
 								t.Fatal(err)
@@ -655,13 +645,13 @@ func TestGitfileOwnershipValidatedIndependently(t *testing.T) {
 					}
 					// Use an unseen unsupported-format config so any premature read
 					// either changes the error away from GIT_EOWNER or warms the shared cache.
-					writeFile(t, configPath, []byte("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n"))
+					testutil.WriteFile(t, configPath, []byte("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n"))
 
 					unownedRoots := []string{foreignUnownedRoot}
 					if workdirUnowned {
 						unownedRoots = append(unownedRoots, workdir)
 					}
-					withUnowned(t, unownedRoots...)
+					withUnownedPaths(t, unownedRoots...)
 
 					for _, safeEntry := range []string{workdir, sharedBase + "/*"} {
 						writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+safeEntry+"\n")
@@ -679,7 +669,7 @@ func TestGitfileOwnershipValidatedIndependently(t *testing.T) {
 					}
 
 					// Explicitly permitting the foreign gitdir (or its parent when named .git) allows Open.
-					writeFile(t, configPath, originalConfig)
+					testutil.WriteFile(t, configPath, originalConfig)
 					writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+workdir+"\n\tdirectory = "+explicitGitDirSafeEntry+"\n")
 					sharedConfigurationParses.clear()
 					opened, err := Open(workdir)
@@ -736,7 +726,7 @@ func TestGitfileOwnershipValidatedIndependently(t *testing.T) {
 					}
 					repo.Close()
 					gitDir = paths.GitDir
-					writeFile(t, filepath.Join(foreignWorkdir, ".git"), []byte("gitdir: "+gitDir+"\n"))
+					testutil.WriteFile(t, filepath.Join(foreignWorkdir, ".git"), []byte("gitdir: "+gitDir+"\n"))
 					unownedRoots = append(unownedRoots, repoRoot)
 					safeGitDirEntry = repoRoot
 					safeGitDirWildcard = filepath.Dir(repoRoot) + "/*"
@@ -747,9 +737,9 @@ func TestGitfileOwnershipValidatedIndependently(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				writeFile(t, configPath, append(append([]byte{}, originalConfig...), []byte("\n[tasktool]\n\tprobe = untouched\n")...))
+				testutil.WriteFile(t, configPath, append(append([]byte{}, originalConfig...), []byte("\n[tasktool]\n\tprobe = untouched\n")...))
 
-				withUnowned(t, unownedRoots...)
+				withUnownedPaths(t, unownedRoots...)
 
 				for _, safeEntry := range []string{safeGitDirEntry, safeGitDirWildcard} {
 					writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+safeEntry+"\n")
@@ -790,7 +780,7 @@ func TestGitfileOwnershipValidatedIndependently(t *testing.T) {
 		repo.Close()
 
 		t.Run("both-unowned", func(t *testing.T) {
-			withUnowned(t, root)
+			withUnownedPaths(t, root)
 
 			// Allowing only .git must not authorize an unowned workdir.
 			writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+paths.GitDir+"\n")
@@ -812,7 +802,7 @@ func TestGitfileOwnershipValidatedIndependently(t *testing.T) {
 		})
 
 		t.Run("owned-workdir-unowned-embedded-dotgit", func(t *testing.T) {
-			withUnowned(t, paths.GitDir)
+			withUnownedPaths(t, paths.GitDir)
 
 			writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n")
 			opened, err := Open(root)
@@ -843,26 +833,6 @@ func TestUnownedRepositoryRejectedBeforeUntrustedReadsAndIncludes(t *testing.T) 
 
 	globalConfig := filepath.Join(os.Getenv("HOME"), ".gitconfig")
 
-	withUnowned := func(t *testing.T, unownedRoot string) {
-		t.Helper()
-		resolvedUnowned, err := filepath.EvalSymlinks(unownedRoot)
-		if err != nil {
-			t.Fatal(err)
-		}
-		original := repositoryPathOwnedByCurrentUser
-		repositoryPathOwnedByCurrentUser = func(path string) (bool, error) {
-			resolved, err := filepath.EvalSymlinks(path)
-			if err != nil {
-				return false, err
-			}
-			if resolved == resolvedUnowned || strings.HasPrefix(resolved, resolvedUnowned+string(filepath.Separator)) {
-				return false, nil
-			}
-			return original(path)
-		}
-		t.Cleanup(func() { repositoryPathOwnedByCurrentUser = original })
-	}
-
 	for _, scenario := range []string{"config-include-fifo", "config-fifo", "head-symlink", "commondir-fifo", "sha256-format"} {
 		t.Run(scenario, func(t *testing.T) {
 			writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n[tasktool]\nfixture = true\n")
@@ -879,11 +849,11 @@ func TestUnownedRepositoryRejectedBeforeUntrustedReadsAndIncludes(t *testing.T) 
 				t.Fatal(err)
 			}
 			secret := filepath.Join(outside, "secret-outside")
-			writeFile(t, secret, []byte("[secret-unowned-leak\n"))
+			testutil.WriteFile(t, secret, []byte("[secret-unowned-leak\n"))
 
 			switch scenario {
 			case "config-include-fifo":
-				writeFile(t, filepath.Join(paths.CommonDir, "config"), []byte("[include]\n\tpath = "+fifo+"\n[include]\n\tpath = "+secret+"\n"))
+				testutil.WriteFile(t, filepath.Join(paths.CommonDir, "config"), []byte("[include]\n\tpath = "+fifo+"\n[include]\n\tpath = "+secret+"\n"))
 			case "config-fifo":
 				configPath := filepath.Join(paths.CommonDir, "config")
 				if err := os.Remove(configPath); err != nil {
@@ -894,7 +864,7 @@ func TestUnownedRepositoryRejectedBeforeUntrustedReadsAndIncludes(t *testing.T) 
 				}
 			case "head-symlink":
 				validHead := filepath.Join(outside, "secret-head")
-				writeFile(t, validHead, []byte("ref: refs/heads/main\n"))
+				testutil.WriteFile(t, validHead, []byte("ref: refs/heads/main\n"))
 				headPath := filepath.Join(paths.GitDir, "HEAD")
 				if err := os.Remove(headPath); err != nil {
 					t.Fatal(err)
@@ -907,10 +877,10 @@ func TestUnownedRepositoryRejectedBeforeUntrustedReadsAndIncludes(t *testing.T) 
 					t.Fatal(err)
 				}
 			case "sha256-format":
-				writeFile(t, filepath.Join(paths.CommonDir, "config"), []byte("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n"))
+				testutil.WriteFile(t, filepath.Join(paths.CommonDir, "config"), []byte("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n"))
 			}
 
-			withUnowned(t, root)
+			withUnownedPaths(t, root)
 			opened, err := Open(root)
 			if opened != nil {
 				opened.Close()
@@ -937,7 +907,7 @@ func TestUnownedRepositoryRejectedBeforeUntrustedReadsAndIncludes(t *testing.T) 
 		if err := syscall.Mkfifo(headPath, 0600); err != nil {
 			t.Fatal(err)
 		}
-		withUnowned(t, root)
+		withUnownedPaths(t, root)
 		opened, err := Open(root)
 		if opened != nil {
 			opened.Close()
@@ -953,7 +923,7 @@ func TestUnownedRepositoryRejectedBeforeUntrustedReadsAndIncludes(t *testing.T) 
 		other, otherRoot := fixture(t, false)
 		other.Close()
 
-		withUnowned(t, filepath.Dir(root))
+		withUnownedPaths(t, filepath.Dir(root))
 
 		// Inherited lower-precedence wildcard allows unowned repository until reset.
 		writeCommandInclude(t, globalConfig, "[tasktool]\nfixture = true\n")
@@ -999,7 +969,7 @@ func TestUnownedRepositoryRejectedBeforeUntrustedReadsAndIncludes(t *testing.T) 
 		}
 		opened.Close()
 
-		withUnowned(t, otherRoot)
+		withUnownedPaths(t, otherRoot)
 		opened, err = Open(otherRoot)
 		if opened != nil {
 			opened.Close()
@@ -1067,7 +1037,7 @@ func TestValidateRepositoryFormatUsesParseCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	initialConfig := string(baseData) + "\n[tasktool]\n\tformatcache = initial\n"
-	writeFile(t, configPath, []byte(initialConfig))
+	testutil.WriteFile(t, configPath, []byte(initialConfig))
 
 	// First open after an unseen config parses .git/config once in
 	// validateRepositoryFormat and reuses that entry in effectiveRecords.
@@ -1104,7 +1074,7 @@ func TestValidateRepositoryFormatUsesParseCache(t *testing.T) {
 	if err := os.Symlink(paths.CommonDir, commonLink); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(linkedGitDir, "commondir"), []byte("common-link\n"))
+	testutil.WriteFile(t, filepath.Join(linkedGitDir, "commondir"), []byte("common-link\n"))
 
 	// Repeated Open, OpenCheckout, and validateRepositoryFormat calls must hit
 	// the shared parse cache without creating temporary parser inputs.
@@ -1163,7 +1133,7 @@ func TestValidateRepositoryFormatUsesParseCache(t *testing.T) {
 	if len(updatedConfig) != len(initialConfig) {
 		t.Fatal("test setup expected equal-length content replacement")
 	}
-	writeFile(t, configPath, []byte(updatedConfig))
+	testutil.WriteFile(t, configPath, []byte(updatedConfig))
 	if err := os.Chtimes(configPath, info.ModTime(), info.ModTime()); err != nil {
 		t.Fatal(err)
 	}
@@ -1187,7 +1157,7 @@ func TestValidateRepositoryFormatUsesParseCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	replacement := filepath.Join(paths.CommonDir, "config.replacement")
-	writeFile(t, replacement, []byte(updatedConfig))
+	testutil.WriteFile(t, replacement, []byte(updatedConfig))
 	if err := os.Chtimes(replacement, info.ModTime(), info.ModTime()); err != nil {
 		t.Fatal(err)
 	}
@@ -1224,7 +1194,7 @@ func TestValidateRepositoryFormatUsesParseCache(t *testing.T) {
 	if len(sha1Config) != len(sha256Config) {
 		t.Fatal("test setup expected equal-length format configs")
 	}
-	writeFile(t, configPath, []byte(sha1Config))
+	testutil.WriteFile(t, configPath, []byte(sha1Config))
 	warmSha1, err := Open(root)
 	if err != nil {
 		t.Fatalf("valid sha1 format rejected: %v", err)
@@ -1234,7 +1204,7 @@ func TestValidateRepositoryFormatUsesParseCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, configPath, []byte(sha256Config))
+	testutil.WriteFile(t, configPath, []byte(sha256Config))
 	if err := os.Chtimes(configPath, info.ModTime(), info.ModTime()); err != nil {
 		t.Fatal(err)
 	}
@@ -1247,7 +1217,7 @@ func TestValidateRepositoryFormatUsesParseCache(t *testing.T) {
 
 	// Replacing a cached config with a symlink still enforces regular-file safety.
 	outsideTarget := filepath.Join(t.TempDir(), "outside-config")
-	writeFile(t, outsideTarget, []byte(sha1Config))
+	testutil.WriteFile(t, outsideTarget, []byte(sha1Config))
 	if err := os.Remove(configPath); err != nil {
 		t.Fatal(err)
 	}
@@ -1370,10 +1340,10 @@ func TestValidateRepositoryFormatPreflightsUnsafeIncludesAndWorktreeConfig(t *te
 					if err := syscall.Mkfifo(fifo, 0600); err != nil {
 						t.Fatal(err)
 					}
-					writeFile(t, filepath.Join(paths.CommonDir, "mid.cfg"), []byte("[include]\n\tpath = ./secret-nested.fifo\n"))
+					testutil.WriteFile(t, filepath.Join(paths.CommonDir, "mid.cfg"), []byte("[include]\n\tpath = ./secret-nested.fifo\n"))
 					snippet = "[include]\n\tpath = ./mid.cfg\n"
 				}
-				writeFile(t, configPath, append(append([]byte{}, base...), []byte("\n"+snippet)...))
+				testutil.WriteFile(t, configPath, append(append([]byte{}, base...), []byte("\n"+snippet)...))
 
 				opened, err := Open(root)
 				if opened != nil {
@@ -1396,7 +1366,7 @@ func TestValidateRepositoryFormatPreflightsUnsafeIncludesAndWorktreeConfig(t *te
 			repo.Close()
 
 			target := filepath.Join(t.TempDir(), "regular.cfg")
-			writeFile(t, target, []byte("[tasktool]\n\tsymlinkinclude = ok\n"))
+			testutil.WriteFile(t, target, []byte("[tasktool]\n\tsymlinkinclude = ok\n"))
 			link := filepath.Join(paths.CommonDir, "ok-link.cfg")
 			if err := os.Symlink(target, link); err != nil {
 				t.Fatal(err)
@@ -1406,7 +1376,7 @@ func TestValidateRepositoryFormatPreflightsUnsafeIncludesAndWorktreeConfig(t *te
 			if err != nil {
 				t.Fatal(err)
 			}
-			writeFile(t, configPath, append(append([]byte{}, base...), []byte("\n[include]\n\tpath = ./ok-link.cfg\n")...))
+			testutil.WriteFile(t, configPath, append(append([]byte{}, base...), []byte("\n[include]\n\tpath = ./ok-link.cfg\n")...))
 
 			opened, err := Open(root)
 			if err != nil {
@@ -1468,7 +1438,7 @@ func TestValidateRepositoryFormatPreflightsUnsafeIncludesAndWorktreeConfig(t *te
 					}
 				case "symlink-enabled", "symlink-disabled", "symlink-pre-included-by-local":
 					target := filepath.Join(t.TempDir(), "secret-worktree.cfg")
-					writeFile(t, target, []byte("[tasktool]\n\tworktree = symlinked\n"))
+					testutil.WriteFile(t, target, []byte("[tasktool]\n\tworktree = symlinked\n"))
 					if err := os.Symlink(target, worktreePath); err != nil {
 						t.Fatal(err)
 					}
@@ -1494,13 +1464,13 @@ func TestValidateRepositoryFormatPreflightsUnsafeIncludesAndWorktreeConfig(t *te
 					if err := syscall.Mkfifo(fifo, 0600); err != nil {
 						t.Fatal(err)
 					}
-					writeFile(t, worktreePath, []byte("[include]\n\tpath = ./secret-wt.fifo\n"))
+					testutil.WriteFile(t, worktreePath, []byte("[include]\n\tpath = ./secret-wt.fifo\n"))
 				case "include-dev-zero-enabled":
-					writeFile(t, worktreePath, []byte("[include]\n\tpath = /dev/zero\n"))
+					testutil.WriteFile(t, worktreePath, []byte("[include]\n\tpath = /dev/zero\n"))
 				case "include-oversized-enabled":
 					oversized := filepath.Join(paths.GitDir, "secret-wt-oversized.cfg")
 					writeOversizedSparseFile(t, oversized, maxRepositoryConfigBytes+1)
-					writeFile(t, worktreePath, []byte("[include]\n\tpath = ./secret-wt-oversized.cfg\n"))
+					testutil.WriteFile(t, worktreePath, []byte("[include]\n\tpath = ./secret-wt-oversized.cfg\n"))
 				case "include-fifo-hidden-by-hasconfig":
 					// Even if a hasconfig include disables extensions.worktreeConfig,
 					// libgit2 ignores hasconfig during open and would still read
@@ -1509,11 +1479,11 @@ func TestValidateRepositoryFormatPreflightsUnsafeIncludesAndWorktreeConfig(t *te
 					if err := syscall.Mkfifo(fifo, 0600); err != nil {
 						t.Fatal(err)
 					}
-					writeFile(t, filepath.Join(paths.CommonDir, "disable.cfg"), []byte("[extensions]\n\tworktreeConfig = false\n"))
+					testutil.WriteFile(t, filepath.Join(paths.CommonDir, "disable.cfg"), []byte("[extensions]\n\tworktreeConfig = false\n"))
 					extraConfig += "[remote \"origin\"]\n\turl = https://host/repo\n[includeIf \"hasconfig:remote.*.url:https://host/**\"]\n\tpath = ./disable.cfg\n"
-					writeFile(t, worktreePath, []byte("[include]\n\tpath = ./secret-wt-hidden.fifo\n"))
+					testutil.WriteFile(t, worktreePath, []byte("[include]\n\tpath = ./secret-wt-hidden.fifo\n"))
 				}
-				writeFile(t, configPath, append(append([]byte{}, base...), []byte(extraConfig)...))
+				testutil.WriteFile(t, configPath, append(append([]byte{}, base...), []byte(extraConfig)...))
 
 				opened, err := Open(root)
 				if opened != nil {
@@ -1579,10 +1549,10 @@ func TestValidateRepositoryFormatPreflightsUnsafeIncludesAndWorktreeConfig(t *te
 					t.Fatal(err)
 				}
 				incPath := filepath.Join(paths.CommonDir, "inc.cfg")
-				writeFile(t, incPath, []byte("[tasktool]\n\tinc = initial\n"))
+				testutil.WriteFile(t, incPath, []byte("[tasktool]\n\tinc = initial\n"))
 				worktreePath := filepath.Join(paths.GitDir, "config.worktree")
 				worktreeData := []byte("[tasktool]\n\twt = initial\n")
-				writeFile(t, worktreePath, worktreeData)
+				testutil.WriteFile(t, worktreePath, worktreeData)
 				if err := repo.SetLocalConfig("include.path", incPath); err != nil {
 					t.Fatal(err)
 				}
@@ -1603,7 +1573,7 @@ func TestValidateRepositoryFormatPreflightsUnsafeIncludesAndWorktreeConfig(t *te
 				switch mode {
 				case "worktree-replaced-by-same-bytes-symlink":
 					target := filepath.Join(t.TempDir(), "wt-target")
-					writeFile(t, target, worktreeData)
+					testutil.WriteFile(t, target, worktreeData)
 					if err := os.Remove(worktreePath); err != nil {
 						t.Fatal(err)
 					}
@@ -1626,7 +1596,7 @@ func TestValidateRepositoryFormatPreflightsUnsafeIncludesAndWorktreeConfig(t *te
 						t.Fatal(err)
 					}
 					target := filepath.Join(t.TempDir(), "config-target")
-					writeFile(t, target, raw)
+					testutil.WriteFile(t, target, raw)
 					if err := os.Remove(configPath); err != nil {
 						t.Fatal(err)
 					}
@@ -1717,7 +1687,7 @@ func TestDotGitSymlinkOwnershipValidatedWithLstat(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		writeFile(t, configPath, []byte("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n"))
+		testutil.WriteFile(t, configPath, []byte("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n"))
 
 		// Without safe.directory, and even when only targetGitDir is marked safe,
 		// a foreign-owned .git symlink must be rejected before reading config.
@@ -1738,7 +1708,7 @@ func TestDotGitSymlinkOwnershipValidatedWithLstat(t *testing.T) {
 		}
 
 		// Explicitly permitting workdir in safe.directory allows Open.
-		writeFile(t, configPath, originalConfig)
+		testutil.WriteFile(t, configPath, originalConfig)
 		writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+workdir+"\n")
 		opened, err := Open(workdir)
 		if err != nil {
@@ -1760,7 +1730,7 @@ func TestDotGitSymlinkOwnershipValidatedWithLstat(t *testing.T) {
 		targetRepo.Close()
 
 		gitfile := filepath.Join(t.TempDir(), ".git")
-		writeFile(t, gitfile, []byte("gitdir: "+targetGitDir+"\n"))
+		testutil.WriteFile(t, gitfile, []byte("gitdir: "+targetGitDir+"\n"))
 		dotGit := filepath.Join(workdir, ".git")
 		if err := os.Symlink(gitfile, dotGit); err != nil {
 			t.Fatal(err)
@@ -1820,7 +1790,7 @@ func TestOpenRejectsPostOpenGitDirMismatch(t *testing.T) {
 		repoB.Close()
 
 		dotGit := filepath.Join(workdir, ".git")
-		writeFile(t, dotGit, []byte("gitdir: "+gitDirA+"\n"))
+		testutil.WriteFile(t, dotGit, []byte("gitdir: "+gitDirA+"\n"))
 
 		original := beforeOpenRepositoryHook
 		t.Cleanup(func() { beforeOpenRepositoryHook = original })
@@ -1836,7 +1806,7 @@ func TestOpenRejectsPostOpenGitDirMismatch(t *testing.T) {
 			t.Fatalf("Open after gitfile redirect: got (%v, %v), want mismatch error", opened, err)
 		}
 
-		writeFile(t, dotGit, []byte("gitdir: "+gitDirA+"\n"))
+		testutil.WriteFile(t, dotGit, []byte("gitdir: "+gitDirA+"\n"))
 		opened, _, err = OpenCheckout(workdir)
 		if opened != nil {
 			opened.Close()

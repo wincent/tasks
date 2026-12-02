@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestNativeMergePreservesBothParents(t *testing.T) {
@@ -32,7 +34,7 @@ func TestNativeMergePreservesBothParents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(paths.GitDir, "HEAD"), []byte(base.String()+"\n"))
+	testutil.WriteFile(t, filepath.Join(paths.GitDir, "HEAD"), []byte(base.String()+"\n"))
 	mergedTree, err := repo.MergeCleanIntoIndex(tip)
 	if err != nil {
 		t.Fatal(err)
@@ -92,14 +94,14 @@ func TestNativeMergeRefusesConflictedCandidate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	beforeIndex := readFile(t, filepath.Join(paths.GitDir, "index"))
+	beforeIndex := testutil.ReadFile(t, filepath.Join(paths.GitDir, "index"))
 	if _, err := repo.MergeCleanIntoIndex(right); !errors.Is(err, ErrMergeConflict) {
 		t.Fatalf("expected ErrMergeConflict, got %v", err)
 	}
-	if !bytes.Equal(beforeIndex, readFile(t, filepath.Join(paths.GitDir, "index"))) {
+	if !bytes.Equal(beforeIndex, testutil.ReadFile(t, filepath.Join(paths.GitDir, "index"))) {
 		t.Fatal("conflicted merge mutated index")
 	}
-	if got := string(readFile(t, filepath.Join(root, "conflict"))); got != "left\n" {
+	if got := string(testutil.ReadFile(t, filepath.Join(root, "conflict"))); got != "left\n" {
 		t.Fatalf("conflicted merge mutated worktree: %q", got)
 	}
 	if _, err := os.Lstat(filepath.Join(paths.GitDir, "MERGE_HEAD")); !os.IsNotExist(err) {

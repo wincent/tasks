@@ -71,7 +71,7 @@ func TestNativeUnrelatedFiltersAndNativeLineEndings(t *testing.T) {
 	if err := repo.Checkout(base, next); err != nil {
 		t.Fatal(err)
 	}
-	if got := string(readFile(t, filepath.Join(root, "content.txt"))); got != "next\r\n" {
+	if got := string(testutil.ReadFile(t, filepath.Join(root, "content.txt"))); got != "next\r\n" {
 		t.Fatalf("native smudge bypassed: %q", got)
 	}
 	if err := repo.ValidateWorktreePaths([]string{"content.txt"}); err != nil {
@@ -113,14 +113,14 @@ func TestNativeExternalMergeDriverOnlyRejectsRequiredOperation(t *testing.T) {
 				t.Fatal(err)
 			}
 			paths, _ := repo.Paths()
-			index := readFile(t, filepath.Join(paths.GitDir, "index"))
-			content := readFile(t, filepath.Join(root, "content.txt"))
+			index := testutil.ReadFile(t, filepath.Join(paths.GitDir, "index"))
+			content := testutil.ReadFile(t, filepath.Join(root, "content.txt"))
 			_, err := repo.MergeCleanIntoIndex(right)
 			if scenario == "conflict" {
 				if err == nil || !strings.Contains(err.Error(), "external merge driver") || !strings.Contains(err.Error(), "content.txt") {
 					t.Fatalf("%v", err)
 				}
-				if !bytes.Equal(index, readFile(t, filepath.Join(paths.GitDir, "index"))) || !bytes.Equal(content, readFile(t, filepath.Join(root, "content.txt"))) {
+				if !bytes.Equal(index, testutil.ReadFile(t, filepath.Join(paths.GitDir, "index"))) || !bytes.Equal(content, testutil.ReadFile(t, filepath.Join(root, "content.txt"))) {
 					t.Fatal("rejected driver changed affected state")
 				}
 				if _, err := os.Lstat(filepath.Join(paths.GitDir, "MERGE_HEAD")); !os.IsNotExist(err) {

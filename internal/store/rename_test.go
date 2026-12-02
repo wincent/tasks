@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/testutil"
 )
 
@@ -37,7 +38,7 @@ func TestInstallTaskRenameRollbackNonAlias(t *testing.T) {
 			updated := []byte("# EXAMPLE-1: New\n\nStatus: open\n")
 			srcPath := filepath.Join(root, srcName)
 			dstPath := filepath.Join(root, dstName)
-			mustWrite(t, srcPath, original)
+			testutil.WriteFile(t, srcPath, original)
 			srcInfo, err := os.Lstat(srcPath)
 			if err != nil {
 				t.Fatal(err)
@@ -55,7 +56,7 @@ func TestInstallTaskRenameRollbackNonAlias(t *testing.T) {
 					if err := os.Rename(srcPath, srcPath+".orig"); err != nil {
 						t.Fatal(err)
 					}
-					mustWrite(t, srcPath, []byte("replaced\n"))
+					testutil.WriteFile(t, srcPath, []byte("replaced\n"))
 				case failure == "source-sync" && syncCalls == 2:
 					return syncErr
 				}
@@ -76,12 +77,12 @@ func TestInstallTaskRenameRollbackNonAlias(t *testing.T) {
 				t.Fatalf("destination remained after rollback: %v", err)
 			}
 			if failure == "source-changed" {
-				if got := string(mustRead(t, srcPath)); got != "replaced\n" {
+				if got := string(testutil.ReadFile(t, srcPath)); got != "replaced\n" {
 					t.Fatalf("rollback overwrote replacement source: %q", got)
 				}
 				return
 			}
-			if got := string(mustRead(t, srcPath)); got != string(original) {
+			if got := string(testutil.ReadFile(t, srcPath)); got != string(original) {
 				t.Fatalf("source after rollback = %q, want %q", got, original)
 			}
 		})
@@ -99,7 +100,7 @@ func TestInstallTaskRenameRollbackAlias(t *testing.T) {
 			original := []byte("# EXAMPLE-1: Old\n\nStatus: open\n")
 			updated := []byte("# EXAMPLE-1: old\n\nStatus: open\n")
 			srcPath := filepath.Join(root, srcName)
-			mustWrite(t, srcPath, original)
+			testutil.WriteFile(t, srcPath, original)
 			srcInfo, err := os.Lstat(srcPath)
 			if err != nil {
 				t.Fatal(err)
@@ -145,7 +146,7 @@ func TestInstallTaskRenameRollbackAlias(t *testing.T) {
 					t.Fatalf("temporary file %q leaked after rollback", name)
 				}
 			}
-			if got := string(mustRead(t, srcPath)); got != string(original) {
+			if got := string(testutil.ReadFile(t, srcPath)); got != string(original) {
 				t.Fatalf("source after rollback = %q, want %q", got, original)
 			}
 		})
@@ -166,7 +167,7 @@ func TestSessionRenameTaskAndCaseOnly(t *testing.T) {
 	}
 	// Leave unrelated local edit on EXAMPLE-2; rename of EXAMPLE-1 must preserve it.
 	dirtyOther := other + "\nManual edit\n"
-	mustWrite(t, filepath.Join(st.Path, "EXAMPLE-2 Other.md"), []byte(dirtyOther))
+	testutil.WriteFile(t, filepath.Join(st.Path, "EXAMPLE-2 Other.md"), []byte(dirtyOther))
 
 	withSession(t, repo, func(session *Session) {
 		preview, err := session.Preview("EXAMPLE")
@@ -205,10 +206,10 @@ func TestSessionRenameTaskAndCaseOnly(t *testing.T) {
 		if !testutil.HasLiteralEntry(t, st.Path, caseName) || testutil.HasLiteralEntry(t, st.Path, "EXAMPLE-1 Old Title.md") {
 			t.Fatalf("unexpected entries after case-only rename: %v", literalDirNames(t, st.Path))
 		}
-		if got := string(mustRead(t, filepath.Join(st.Path, caseName))); got != caseContent {
+		if got := string(testutil.ReadFile(t, filepath.Join(st.Path, caseName))); got != caseContent {
 			t.Fatalf("case-only renamed content = %q", got)
 		}
-		if got := string(mustRead(t, filepath.Join(st.Path, "EXAMPLE-2 Other.md"))); got != dirtyOther {
+		if got := string(testutil.ReadFile(t, filepath.Join(st.Path, "EXAMPLE-2 Other.md"))); got != dirtyOther {
 			t.Fatalf("unrelated dirty file changed: %q", got)
 		}
 		changes, err := st.Repository.Status(true)
@@ -237,7 +238,7 @@ func TestSessionRenameCollisionsAndDirtyRejected(t *testing.T) {
 	// Collision with a distinct existing file on case-insensitive FS (lowercase prefix).
 	if testutil.IsCaseInsensitiveDir(t, st.Path) {
 		blocker := filepath.Join(st.Path, "example-1 second.md")
-		mustWrite(t, blocker, []byte("keep me\n"))
+		testutil.WriteFile(t, blocker, []byte("keep me\n"))
 		withSession(t, repo, func(session *Session) {
 			preview, err := session.Preview("EXAMPLE")
 			if err != nil {
@@ -266,7 +267,7 @@ func TestSessionRenameCollisionsAndDirtyRejected(t *testing.T) {
 				t.Fatalf("expected collision error, got %v", err)
 			}
 		})
-		if got := string(mustRead(t, blocker)); got != "keep me\n" {
+		if got := string(testutil.ReadFile(t, blocker)); got != "keep me\n" {
 			t.Fatalf("collision blocker modified: %q", got)
 		}
 		if err := os.Remove(blocker); err != nil {
@@ -279,7 +280,7 @@ func TestSessionRenameCollisionsAndDirtyRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	editIndex(t, st, git.TreeEdit{Path: "EXAMPLE-1 Staged.md", ID: blob, Mode: 0100644})
+	gittest.EditIndex(t, st.Repository, git.TreeEdit{Path: "EXAMPLE-1 Staged.md", ID: blob, Mode: 0100644})
 	withSession(t, repo, func(session *Session) {
 		preview, err := session.Preview("EXAMPLE")
 		if err != nil {

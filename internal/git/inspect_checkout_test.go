@@ -42,10 +42,7 @@ func TestInspectCheckoutMatchesOpenCheckout(t *testing.T) {
 		publish(t, r, "refs/heads/linked-b", first, ID{})
 		publish(t, r, "refs/heads/linked-bad", first, ID{})
 
-		parent, err := filepath.EvalSymlinks(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
+		parent := testutil.TempDir(t)
 		wtA := filepath.Join(parent, "wt-a")
 		wtB := filepath.Join(parent, "wt-b")
 		wtBad := filepath.Join(parent, "wt-bad")
@@ -65,7 +62,7 @@ func TestInspectCheckoutMatchesOpenCheckout(t *testing.T) {
 			t.Fatal(err)
 		}
 		wtBOpened.Close()
-		writeFile(t, filepath.Join(wtBSummary.Paths.GitDir, "HEAD"), []byte(first.String()+"\n"))
+		testutil.WriteFile(t, filepath.Join(wtBSummary.Paths.GitDir, "HEAD"), []byte(first.String()+"\n"))
 
 		// Corrupt wt-bad HEAD so HeadErr is populated alongside valid Paths.
 		wtBadOpened, wtBadSummary, err := OpenCheckout(wtBad)
@@ -73,7 +70,7 @@ func TestInspectCheckoutMatchesOpenCheckout(t *testing.T) {
 			t.Fatal(err)
 		}
 		wtBadOpened.Close()
-		writeFile(t, filepath.Join(wtBadSummary.Paths.GitDir, "HEAD"), []byte("ref: refs/tags/not-a-branch\n"))
+		testutil.WriteFile(t, filepath.Join(wtBadSummary.Paths.GitDir, "HEAD"), []byte("ref: refs/tags/not-a-branch\n"))
 
 		// Unborn repository.
 		unbornRepo, unbornRoot := fixture(t, false)
@@ -131,10 +128,7 @@ func TestInspectCheckoutMatchesOpenCheckout(t *testing.T) {
 
 	t.Run("bare-in-dot-git-and-separate-git-dir", func(t *testing.T) {
 		t.Parallel()
-		container, err := filepath.EvalSymlinks(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
+		container := testutil.TempDir(t)
 		gitDir := filepath.Join(container, ".git")
 		bare, err := Init(gitDir, "", true)
 		if err != nil {
@@ -148,12 +142,9 @@ func TestInspectCheckoutMatchesOpenCheckout(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Corrupt bare HEAD to verify Bare=true and Paths still match OpenCheckout.
-		writeFile(t, filepath.Join(gitDir, "HEAD"), []byte("ref: refs/tags/not-a-branch\n"))
+		testutil.WriteFile(t, filepath.Join(gitDir, "HEAD"), []byte("ref: refs/tags/not-a-branch\n"))
 
-		sepBase, err := filepath.EvalSymlinks(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
+		sepBase := testutil.TempDir(t)
 		sepGit := filepath.Join(sepBase, "separate-git")
 		sepWork := filepath.Join(sepBase, "checkout")
 		sep, err := Init(sepGit, sepWork, false)
@@ -222,10 +213,7 @@ func TestInspectCheckoutSkipsOverlayAndSharesPreOpenCapture(t *testing.T) {
 	repo, root := fixture(t, false)
 	tip := commitFiles(t, repo, ID{}, map[string]string{"file.txt": "line\n"})
 	publish(t, repo, "refs/heads/main", tip, ID{})
-	parent, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	parent := testutil.TempDir(t)
 	var wtPaths []string
 	for _, name := range []string{"wt1", "wt2", "wt3"} {
 		publish(t, repo, "refs/heads/"+name, tip, ID{})
@@ -312,10 +300,7 @@ func TestInspectCheckoutEnforcesOwnershipSafety(t *testing.T) {
 	publish(t, repo, "refs/heads/wt1", tip, ID{})
 	publish(t, repo, "refs/heads/wt2", tip, ID{})
 
-	parent, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	parent := testutil.TempDir(t)
 	wt1 := filepath.Join(parent, "wt1")
 	wt2 := filepath.Join(parent, "wt2")
 	if err := repo.AddWorktree("wt1", wt1, "refs/heads/wt1"); err != nil {
@@ -402,10 +387,7 @@ func TestInspectCheckoutEnforcesOwnershipSafety(t *testing.T) {
 	})
 
 	t.Run("foreign-owned-dotgit-symlink", func(t *testing.T) {
-		symBase, err := filepath.EvalSymlinks(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
+		symBase := testutil.TempDir(t)
 		targetGitDir := filepath.Join(symBase, "real.git")
 		bare, err := Init(targetGitDir, "", true)
 		if err != nil {
@@ -462,10 +444,7 @@ func TestInspectCheckoutEnforcesBareDiscoveryPolicy(t *testing.T) {
 	tip := commit(t, repo, "first")
 	publish(t, repo, "refs/heads/main", tip, ID{})
 
-	bareBase, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	bareBase := testutil.TempDir(t)
 	explicitBare := filepath.Join(bareBase, "repo.git")
 	bare, err := Init(explicitBare, "", true)
 	if err != nil {
@@ -473,10 +452,7 @@ func TestInspectCheckoutEnforcesBareDiscoveryPolicy(t *testing.T) {
 	}
 	bare.Close()
 
-	implicitContainer, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	implicitContainer := testutil.TempDir(t)
 	implicitDotGit := filepath.Join(implicitContainer, ".git")
 	implicitBare, err := Init(implicitDotGit, "", true)
 	if err != nil {
@@ -548,7 +524,7 @@ func TestInspectCheckoutEnforcesFormatAndSymlinkSafety(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.Close()
-		writeFile(t, filepath.Join(paths.CommonDir, "config"), []byte("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n"))
+		testutil.WriteFile(t, filepath.Join(paths.CommonDir, "config"), []byte("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n"))
 		assertRejectedSameAsOpen(t, root, "SHA-256")
 	})
 
@@ -559,7 +535,7 @@ func TestInspectCheckoutEnforcesFormatAndSymlinkSafety(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.Close()
-		writeFile(t, filepath.Join(paths.CommonDir, "config"), []byte("[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefstorage = reftable\n"))
+		testutil.WriteFile(t, filepath.Join(paths.CommonDir, "config"), []byte("[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefstorage = reftable\n"))
 		assertRejectedSameAsOpen(t, root, "reftable")
 	})
 
@@ -571,7 +547,7 @@ func TestInspectCheckoutEnforcesFormatAndSymlinkSafety(t *testing.T) {
 		}
 		r.Close()
 		outside := filepath.Join(t.TempDir(), "outside-config")
-		writeFile(t, outside, []byte("[core]\n\trepositoryformatversion = 0\n"))
+		testutil.WriteFile(t, outside, []byte("[core]\n\trepositoryformatversion = 0\n"))
 		configPath := filepath.Join(paths.CommonDir, "config")
 		if err := os.Remove(configPath); err != nil {
 			t.Fatal(err)
@@ -597,7 +573,7 @@ func TestInspectCheckoutEnforcesFormatAndSymlinkSafety(t *testing.T) {
 		}
 		wtOpened.Close()
 		outside := filepath.Join(t.TempDir(), "commondir-target")
-		writeFile(t, outside, []byte(wtSummary.Paths.CommonDir+"\n"))
+		testutil.WriteFile(t, outside, []byte(wtSummary.Paths.CommonDir+"\n"))
 		commondirFile := filepath.Join(wtSummary.Paths.GitDir, "commondir")
 		if err := os.Remove(commondirFile); err != nil {
 			t.Fatal(err)
@@ -616,7 +592,7 @@ func TestInspectCheckoutEnforcesFormatAndSymlinkSafety(t *testing.T) {
 		}
 		r.Close()
 		outside := filepath.Join(t.TempDir(), "head-target")
-		writeFile(t, outside, []byte("ref: refs/heads/main\n"))
+		testutil.WriteFile(t, outside, []byte("ref: refs/heads/main\n"))
 		headPath := filepath.Join(paths.GitDir, "HEAD")
 		if err := os.Remove(headPath); err != nil {
 			t.Fatal(err)
@@ -649,10 +625,10 @@ func TestInspectCheckoutEnforcesFormatAndSymlinkSafety(t *testing.T) {
 				if enabled {
 					extra = "\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n"
 				}
-				writeFile(t, configPath, append(append([]byte{}, base...), []byte(extra)...))
+				testutil.WriteFile(t, configPath, append(append([]byte{}, base...), []byte(extra)...))
 
 				outside := filepath.Join(t.TempDir(), "wt-target")
-				writeFile(t, outside, []byte("[tasktool]\n\tk = v\n"))
+				testutil.WriteFile(t, outside, []byte("[tasktool]\n\tk = v\n"))
 				wtConfig := filepath.Join(paths.GitDir, "config.worktree")
 				if err := os.Symlink(outside, wtConfig); err != nil {
 					t.Fatal(err)
@@ -668,10 +644,7 @@ func TestInspectCheckoutEnforcesFormatAndSymlinkSafety(t *testing.T) {
 		publish(t, r, "refs/heads/main", first, ID{})
 		publish(t, r, "refs/heads/wt1", first, ID{})
 		publish(t, r, "refs/heads/wt2", first, ID{})
-		parent, err := filepath.EvalSymlinks(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
+		parent := testutil.TempDir(t)
 		wt1 := filepath.Join(parent, "wt1")
 		wt2 := filepath.Join(parent, "wt2")
 		if err := r.AddWorktree("wt1", wt1, "refs/heads/wt1"); err != nil {
@@ -693,10 +666,10 @@ func TestInspectCheckoutEnforcesFormatAndSymlinkSafety(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		writeFile(t, configPath, append(append([]byte{}, base...), []byte("\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n")...))
+		testutil.WriteFile(t, configPath, append(append([]byte{}, base...), []byte("\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n")...))
 
 		outside := filepath.Join(t.TempDir(), "secret-wt2-target")
-		writeFile(t, outside, []byte("[tasktool]\n\tk = v\n"))
+		testutil.WriteFile(t, outside, []byte("[tasktool]\n\tk = v\n"))
 		wt2Config := filepath.Join(wt2Summary.Paths.GitDir, "config.worktree")
 		if err := os.Symlink(outside, wt2Config); err != nil {
 			t.Fatal(err)
@@ -704,7 +677,7 @@ func TestInspectCheckoutEnforcesFormatAndSymlinkSafety(t *testing.T) {
 		// wt1's config.worktree includes wt2's symlinked config.worktree via a
 		// regular include (which follows symlinks) before wt2 is inspected in
 		// the same batch; wt2 must still reject the symlinked config.worktree.
-		writeFile(t, filepath.Join(wt1Summary.Paths.GitDir, "config.worktree"), []byte("[include]\n\tpath = "+wt2Config+"\n"))
+		testutil.WriteFile(t, filepath.Join(wt1Summary.Paths.GitDir, "config.worktree"), []byte("[include]\n\tpath = "+wt2Config+"\n"))
 
 		if _, err := r.InspectCheckouts([]string{wt1, wt2}); err == nil || err.Error() != "cannot read ordinary Git configuration" {
 			t.Fatalf("InspectCheckouts([wt1, wt2]) = %v, want regular-file rejection", err)
@@ -739,12 +712,12 @@ func TestInspectCheckoutEnforcesFormatAndSymlinkSafety(t *testing.T) {
 			return nil
 		}
 
-		writeFile(t, dotGit, []byte("gitdir: "+gitDirA+"\n"))
+		testutil.WriteFile(t, dotGit, []byte("gitdir: "+gitDirA+"\n"))
 		if _, err := InspectCheckout(workdir); err == nil || !strings.Contains(err.Error(), "opened repository changed during discovery") {
 			t.Fatalf("InspectCheckout after gitfile redirect = %v, want mismatch error", err)
 		}
 
-		writeFile(t, dotGit, []byte("gitdir: "+gitDirA+"\n"))
+		testutil.WriteFile(t, dotGit, []byte("gitdir: "+gitDirA+"\n"))
 		if _, err := host.InspectCheckouts([]string{hostRoot, workdir}); err == nil || !strings.Contains(err.Error(), "opened repository changed during discovery") {
 			t.Fatalf("InspectCheckouts after gitfile redirect = %v, want mismatch error", err)
 		}

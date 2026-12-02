@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/store"
 	"github.com/wincent/tasks/internal/testutil"
@@ -29,15 +30,11 @@ func TestMain(m *testing.M) {
 	os.Exit(testutil.RunWithIsolatedHome(m.Run))
 }
 
-const mainRef = "refs/heads/main"
+const mainRef = gittest.MainBranch
 
 func initFixtureRepo(t *testing.T, branch string) (*git.Repository, string) {
 	t.Helper()
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	root = filepath.Join(root, "repository")
+	root := filepath.Join(testutil.TempDir(t), "repository")
 	repo, err := git.Init(root, "", false)
 	if err != nil {
 		t.Fatal(err)
@@ -50,40 +47,17 @@ func initFixtureRepo(t *testing.T, branch string) (*git.Repository, string) {
 	}
 	ref := "refs/heads/" + branch
 	if branch != "main" {
-		writeSafetyFile(t, filepath.Join(root, ".git", "HEAD"), "ref: "+ref+"\n")
+		testutil.WriteFile(t, filepath.Join(root, ".git", "HEAD"), []byte("ref: "+ref+"\n"))
 	}
-	seedBranch(t, repo, ref)
+	gittest.SeedBranch(t, repo, ref)
 	return repo, root
 }
 
 func fixture(t *testing.T) (*git.Repository, string) {
 	t.Helper()
 	repo, root := initFixtureRepo(t, "main")
-	seedLocalTasks(t, repo)
+	gittest.SeedLocalTasks(t, repo, "prefix: EXAMPLE\n")
 	return repo, root
-}
-
-func seedMain(t *testing.T, repo *git.Repository) git.ID {
-	t.Helper()
-	return seedBranch(t, repo, mainRef)
-}
-
-func seedBranch(t *testing.T, repo *git.Repository, ref string) git.ID {
-	t.Helper()
-	who := git.Signature{Name: "Task Test", Email: "task@example.invalid", When: time.Unix(1700000000, 0)}
-	empty, err := repo.WriteTree(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	base, err := repo.WriteCommit(empty, nil, who, who, "initial\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := repo.Checkout(base, base); err != nil {
-		t.Fatal(err)
-	}
-	setRef(t, repo, ref, base, git.ID{})
-	return base
 }
 
 // An empty config string means no file (or removal from an existing tree).
@@ -145,21 +119,8 @@ func commitTasksConfig(t *testing.T, repo *git.Repository, config string) git.ID
 			}
 		}
 	}
-	setRef(t, repo, store.Branch, id, base)
+	gittest.PublishRef(t, repo, store.Branch, id, base)
 	return id
-}
-
-func setRef(t *testing.T, repo *git.Repository, name string, id, old git.ID) {
-	t.Helper()
-	who := git.Signature{Name: "Task Test", Email: "task@example.invalid", When: time.Now()}
-	tx, err := repo.Prepare(name, id, map[string]git.ID{name: old}, who, "fixture")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Close()
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func commitTaskText(t *testing.T, repo *git.Repository, path, content string) {
@@ -176,22 +137,6 @@ func commitTaskText(t *testing.T, repo *git.Repository, path, content string) {
 	if _, err := session.CommitFiles(map[string][]byte{filepath.Base(path): []byte(content)}, store.CommitOptions{Signature: who, Message: "fixture task state"}); err != nil {
 		t.Fatal(err)
 	}
-}
-
-func writeSafetyFile(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func uiBytes(t *testing.T, path string) []byte {
-	t.Helper()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return data
 }
 
 func run(t *testing.T, root string, args ...string) string {
@@ -273,7 +218,7 @@ func writeSessionFixture(t *testing.T, directory string, n int, worktree, branch
 		body.WriteString(entry)
 		body.WriteByte('\n')
 	}
-	writeSafetyFile(t, sessionFile, body.String())
+	testutil.WriteFile(t, sessionFile, []byte(body.String()))
 	if err := writeTaskSession(directory, n, taskSession{
 		Worktree:    worktree,
 		Branch:      branch,

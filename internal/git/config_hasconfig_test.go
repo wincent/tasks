@@ -431,7 +431,7 @@ func TestHasconfigOwnershipReadOnlyBranchContext(t *testing.T) {
 		if err != nil || matched != strings.HasPrefix(head, "ref: refs/heads/") {
 			t.Fatal("wrong detached/unborn branch context", context.branch, err)
 		}
-		if got := readFile(t, filepath.Join(gitdir, "HEAD")); string(got) != head {
+		if got := testutil.ReadFile(t, filepath.Join(gitdir, "HEAD")); string(got) != head {
 			t.Fatal("read-only context changed HEAD")
 		}
 	}

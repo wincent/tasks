@@ -99,7 +99,7 @@ func TestRuntimeCommitSignaturesAndReflog(t *testing.T) {
 	if err != nil || expected != revision {
 		t.Fatalf("commit signatures: got %s want %s: %v", revision, expected, err)
 	}
-	log := mustRead(t, filepath.Join(tasks.Paths.CommonDir, "logs", "refs", "heads", "tasks"))
+	log := testutil.ReadFile(t, filepath.Join(tasks.Paths.CommonDir, "logs", "refs", "heads", "tasks"))
 	if !strings.Contains(string(log), "Committer <committer@example.invalid> 1700000123 -0430\tactors") {
 		t.Fatalf("reflog: %s", log)
 	}

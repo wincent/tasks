@@ -50,15 +50,15 @@ func TestRunMultipleTasksInOrder(t *testing.T) {
 		case 3:
 			commitImplementation(t, worktree, "step3.txt", "three\n")
 		case 1:
-			if got := string(uiBytes(t, filepath.Join(worktree, "step3.txt"))); got != "three\n" {
+			if got := string(testutil.ReadFile(t, filepath.Join(worktree, "step3.txt"))); got != "three\n" {
 				t.Fatalf("task 1 did not see merged task 3 work: %q", got)
 			}
 			commitImplementation(t, worktree, "step1.txt", "one\n")
 		case 2:
-			if got := string(uiBytes(t, filepath.Join(worktree, "step3.txt"))); got != "three\n" {
+			if got := string(testutil.ReadFile(t, filepath.Join(worktree, "step3.txt"))); got != "three\n" {
 				t.Fatalf("task 2 did not see merged task 3 work: %q", got)
 			}
-			if got := string(uiBytes(t, filepath.Join(worktree, "step1.txt"))); got != "one\n" {
+			if got := string(testutil.ReadFile(t, filepath.Join(worktree, "step1.txt"))); got != "one\n" {
 				t.Fatalf("task 2 did not see merged task 1 work: %q", got)
 			}
 			commitImplementation(t, worktree, "step2.txt", "two\n")
@@ -82,7 +82,7 @@ func TestRunMultipleTasksInOrder(t *testing.T) {
 		}
 	}
 	for name, want := range map[string]string{"step1.txt": "one\n", "step2.txt": "two\n", "step3.txt": "three\n"} {
-		if got := string(uiBytes(t, filepath.Join(root, name))); got != want {
+		if got := string(testutil.ReadFile(t, filepath.Join(root, name))); got != want {
 			t.Fatalf("main %s = %q, want %q", name, got, want)
 		}
 	}
@@ -104,7 +104,7 @@ func TestRunMultipleTasksSharedTopic(t *testing.T) {
 		if n == 1 {
 			commitImplementation(t, worktree, "topic1.txt", "first\n")
 		} else {
-			if got := string(uiBytes(t, filepath.Join(worktree, "topic1.txt"))); got != "first\n" {
+			if got := string(testutil.ReadFile(t, filepath.Join(worktree, "topic1.txt"))); got != "first\n" {
 				t.Fatalf("task 2 did not see task 1 on feature topic: %q", got)
 			}
 			commitImplementation(t, worktree, "topic2.txt", "second\n")
@@ -124,10 +124,10 @@ func TestRunMultipleTasksSharedTopic(t *testing.T) {
 	assertTaskStatus(t, root, 2, "merged")
 
 	fixtureSwitchBranch(t, repo, "feature")
-	if got := string(uiBytes(t, filepath.Join(root, "topic1.txt"))); got != "first\n" {
+	if got := string(testutil.ReadFile(t, filepath.Join(root, "topic1.txt"))); got != "first\n" {
 		t.Fatalf("feature topic1.txt = %q", got)
 	}
-	if got := string(uiBytes(t, filepath.Join(root, "topic2.txt"))); got != "second\n" {
+	if got := string(testutil.ReadFile(t, filepath.Join(root, "topic2.txt"))); got != "second\n" {
 		t.Fatalf("feature topic2.txt = %q", got)
 	}
 }
@@ -157,7 +157,7 @@ func TestRunMultipleTasksContinuesAfterClosedWithoutChanges(t *testing.T) {
 	}
 	assertTaskStatus(t, root, 1, "closed")
 	assertTaskStatus(t, root, 2, "merged")
-	if got := string(uiBytes(t, filepath.Join(root, "real.txt"))); got != "done\n" {
+	if got := string(testutil.ReadFile(t, filepath.Join(root, "real.txt"))); got != "done\n" {
 		t.Fatalf("main real.txt = %q", got)
 	}
 }
@@ -234,7 +234,7 @@ func TestRunMultipleTasksModelAndPrompt(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(cfgPath), 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeSafetyFile(t, cfgPath, "models:\n  aliases:\n    sol: openai-codex/gpt-6.2-sol\n")
+	testutil.WriteFile(t, cfgPath, []byte("models:\n  aliases:\n    sol: openai-codex/gpt-6.2-sol\n"))
 	wf.env = testutil.EnvWithOverrides(wf.env, "XDG_CONFIG_HOME="+xdg)
 
 	path1 := strings.TrimSpace(run(t, root, "create", "First", "--body", "requirements 1"))

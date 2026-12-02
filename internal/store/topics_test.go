@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -13,17 +12,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
+	"github.com/wincent/tasks/internal/testutil"
 )
-
-// Use runStoreGit strictly for Git CLI interoperability fixtures
-// (e.g. update-index --assume-unchanged/--skip-worktree or pack-refs).
-func runStoreGit(t *testing.T, dir string, args ...string) {
-	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"}, args...)...)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out)
-	}
-}
 
 func TestRecordedTopicsReadsOnlyDirtyWorkingFiles(t *testing.T) {
 	t.Parallel()
@@ -34,7 +25,7 @@ func TestRecordedTopicsReadsOnlyDirtyWorkingFiles(t *testing.T) {
 	if err := repo.SetLocalConfig("user.email", signature.Email); err != nil {
 		t.Fatal(err)
 	}
-	seedLocalTasks(t, repo)
+	gittest.SeedLocalTasks(t, repo, "")
 
 	var tasksPath string
 	withSession(t, repo, func(session *Session) {
@@ -87,8 +78,8 @@ func TestRecordedTopicsReadsOnlyDirtyWorkingFiles(t *testing.T) {
 	// Modify one active ticket on disk: only that single dirty file is read,
 	// and RecordedTopics retains both the committed and working topics.
 	firstPath := filepath.Join(tasksPath, "EXAMPLE-1 First.md")
-	firstOrig := mustRead(t, firstPath)
-	mustWrite(t, firstPath, []byte(strings.Replace(string(firstOrig), "Topic: topic-one", "Topic: topic-dirty", 1)))
+	firstOrig := testutil.ReadFile(t, firstPath)
+	testutil.WriteFile(t, firstPath, []byte(strings.Replace(string(firstOrig), "Topic: topic-one", "Topic: topic-dirty", 1)))
 
 	working, reads, err = tasks.workingTopics()
 	if err != nil {
@@ -114,7 +105,7 @@ func TestRecordedTopicsReadsOnlyDirtyWorkingFiles(t *testing.T) {
 	}
 
 	// Stage the change: IndexModified is still read from the working tree.
-	stageIndexFile(t, tasks, "EXAMPLE-1 First.md")
+	gittest.StageFiles(t, tasks.Repository, "EXAMPLE-1 First.md")
 	working, reads, err = tasks.workingTopics()
 	if err != nil {
 		t.Fatal(err)
@@ -122,18 +113,18 @@ func TestRecordedTopicsReadsOnlyDirtyWorkingFiles(t *testing.T) {
 	if reads != 1 || working["topic-dirty"] != "EXAMPLE-1" {
 		t.Fatalf("staged workingTopics = %v (reads=%d)", working, reads)
 	}
-	resetIndexEntry(t, tasks, "EXAMPLE-1 First.md")
-	mustWrite(t, firstPath, firstOrig)
+	gittest.ResetIndexEntry(t, tasks.Repository, "EXAMPLE-1 First.md")
+	testutil.WriteFile(t, firstPath, firstOrig)
 
 	// Untracked root, untracked archived, and gitignored ticket files are all read.
 	untrackedRoot := filepath.Join(tasksPath, "EXAMPLE-4 Untracked.md")
 	untrackedArchived := filepath.Join(tasksPath, "archive", "0", "OLD-5 Archived.md")
 	ignoredPath := filepath.Join(tasksPath, "EXAMPLE-6 Ignored.md")
 	gitignorePath := filepath.Join(tasksPath, ".gitignore")
-	mustWrite(t, gitignorePath, []byte("EXAMPLE-6 Ignored.md\n"))
-	mustWrite(t, untrackedRoot, []byte("# EXAMPLE-4: Untracked\n\nStatus: open\nTopic: topic-untracked\n"))
-	mustWrite(t, untrackedArchived, []byte("# OLD-5: Archived\n\nStatus: open\nTopic: topic-archived-untracked\n"))
-	mustWrite(t, ignoredPath, []byte("# EXAMPLE-6: Ignored\n\nStatus: open\nTopic: topic-ignored\n"))
+	testutil.WriteFile(t, gitignorePath, []byte("EXAMPLE-6 Ignored.md\n"))
+	testutil.WriteFile(t, untrackedRoot, []byte("# EXAMPLE-4: Untracked\n\nStatus: open\nTopic: topic-untracked\n"))
+	testutil.WriteFile(t, untrackedArchived, []byte("# OLD-5: Archived\n\nStatus: open\nTopic: topic-archived-untracked\n"))
+	testutil.WriteFile(t, ignoredPath, []byte("# EXAMPLE-6: Ignored\n\nStatus: open\nTopic: topic-ignored\n"))
 
 	working, reads, err = tasks.workingTopics()
 	if err != nil {
@@ -168,7 +159,7 @@ func TestRecordedTopicsReadsOnlyDirtyWorkingFiles(t *testing.T) {
 	if got["topic-one"] != "EXAMPLE-1" {
 		t.Fatalf("lost committed topic after unstaged delete: %v", got)
 	}
-	editIndex(t, tasks, git.TreeEdit{Path: "EXAMPLE-1 First.md"})
+	gittest.EditIndex(t, tasks.Repository, git.TreeEdit{Path: "EXAMPLE-1 First.md"})
 	got, err = tasks.RecordedTopics()
 	if err != nil {
 		t.Fatalf("RecordedTopics after staged delete: %v", err)
@@ -176,12 +167,12 @@ func TestRecordedTopicsReadsOnlyDirtyWorkingFiles(t *testing.T) {
 	if got["topic-one"] != "EXAMPLE-1" {
 		t.Fatalf("lost committed topic after staged delete: %v", got)
 	}
-	resetIndexEntry(t, tasks, "EXAMPLE-1 First.md")
-	mustWrite(t, firstPath, firstOrig)
+	gittest.ResetIndexEntry(t, tasks.Repository, "EXAMPLE-1 First.md")
+	testutil.WriteFile(t, firstPath, firstOrig)
 
 	// Staged deletion with modified working copy (`git rm --cached`) reads the disk copy.
-	editIndex(t, tasks, git.TreeEdit{Path: "EXAMPLE-1 First.md"})
-	mustWrite(t, firstPath, []byte(strings.Replace(string(firstOrig), "Topic: topic-one", "Topic: topic-cached-rm", 1)))
+	gittest.EditIndex(t, tasks.Repository, git.TreeEdit{Path: "EXAMPLE-1 First.md"})
+	testutil.WriteFile(t, firstPath, []byte(strings.Replace(string(firstOrig), "Topic: topic-one", "Topic: topic-cached-rm", 1)))
 	working, reads, err = tasks.workingTopics()
 	if err != nil {
 		t.Fatal(err)
@@ -189,14 +180,14 @@ func TestRecordedTopicsReadsOnlyDirtyWorkingFiles(t *testing.T) {
 	if reads != 1 || working["topic-cached-rm"] != "EXAMPLE-1" {
 		t.Fatalf("git rm --cached workingTopics = %v (reads=%d)", working, reads)
 	}
-	resetIndexEntry(t, tasks, "EXAMPLE-1 First.md")
-	mustWrite(t, firstPath, firstOrig)
+	gittest.ResetIndexEntry(t, tasks.Repository, "EXAMPLE-1 First.md")
+	testutil.WriteFile(t, firstPath, firstOrig)
 
 	// assume-unchanged and skip-worktree ticket edits are still inspected on disk.
 	secondPath := filepath.Join(tasksPath, "EXAMPLE-2 Second.md")
-	secondOrig := mustRead(t, secondPath)
-	runStoreGit(t, tasksPath, "update-index", "--assume-unchanged", "EXAMPLE-2 Second.md")
-	mustWrite(t, secondPath, []byte(strings.Replace(string(secondOrig), "Status: open\n", "Status: open\nTopic: topic-assume\n", 1)))
+	secondOrig := testutil.ReadFile(t, secondPath)
+	testutil.RunGit(t, tasksPath, "update-index", "--assume-unchanged", "EXAMPLE-2 Second.md")
+	testutil.WriteFile(t, secondPath, []byte(strings.Replace(string(secondOrig), "Status: open\n", "Status: open\nTopic: topic-assume\n", 1)))
 	working, reads, err = tasks.workingTopics()
 	if err != nil {
 		t.Fatal(err)
@@ -204,11 +195,11 @@ func TestRecordedTopicsReadsOnlyDirtyWorkingFiles(t *testing.T) {
 	if reads != 1 || working["topic-assume"] != "EXAMPLE-2" {
 		t.Fatalf("assume-unchanged workingTopics = %v (reads=%d)", working, reads)
 	}
-	runStoreGit(t, tasksPath, "update-index", "--no-assume-unchanged", "EXAMPLE-2 Second.md")
-	mustWrite(t, secondPath, secondOrig)
+	testutil.RunGit(t, tasksPath, "update-index", "--no-assume-unchanged", "EXAMPLE-2 Second.md")
+	testutil.WriteFile(t, secondPath, secondOrig)
 
-	runStoreGit(t, tasksPath, "update-index", "--skip-worktree", "EXAMPLE-2 Second.md")
-	mustWrite(t, secondPath, []byte(strings.Replace(string(secondOrig), "Status: open\n", "Status: open\nTopic: topic-skip\n", 1)))
+	testutil.RunGit(t, tasksPath, "update-index", "--skip-worktree", "EXAMPLE-2 Second.md")
+	testutil.WriteFile(t, secondPath, []byte(strings.Replace(string(secondOrig), "Status: open\n", "Status: open\nTopic: topic-skip\n", 1)))
 	working, reads, err = tasks.workingTopics()
 	if err != nil {
 		t.Fatal(err)
@@ -226,15 +217,15 @@ func TestRecordedTopicsReadsOnlyDirtyWorkingFiles(t *testing.T) {
 	if reads != 0 || len(working) != 0 {
 		t.Fatalf("skip-worktree absent workingTopics = %v (reads=%d)", working, reads)
 	}
-	runStoreGit(t, tasksPath, "update-index", "--no-skip-worktree", "EXAMPLE-2 Second.md")
-	mustWrite(t, secondPath, secondOrig)
+	testutil.RunGit(t, tasksPath, "update-index", "--no-skip-worktree", "EXAMPLE-2 Second.md")
+	testutil.WriteFile(t, secondPath, secondOrig)
 
 	// Merge conflict markers in a modified working-tree ticket fail.
-	mustWrite(t, secondPath, []byte("# EXAMPLE-2: Second\n\n<<<<<<< HEAD\nStatus: open\n=======\nStatus: done\n>>>>>>> other\n"))
+	testutil.WriteFile(t, secondPath, []byte("# EXAMPLE-2: Second\n\n<<<<<<< HEAD\nStatus: open\n=======\nStatus: done\n>>>>>>> other\n"))
 	if _, err := tasks.WorkingTopics(); err == nil || !strings.Contains(err.Error(), "conflict") {
 		t.Fatalf("expected conflict error, got %v", err)
 	}
-	mustWrite(t, secondPath, secondOrig)
+	testutil.WriteFile(t, secondPath, secondOrig)
 
 	// Symlink replacing a ticket file is rejected.
 	if err := os.Remove(secondPath); err != nil {
@@ -249,7 +240,7 @@ func TestRecordedTopicsReadsOnlyDirtyWorkingFiles(t *testing.T) {
 	if err := os.Remove(secondPath); err != nil {
 		t.Fatal(err)
 	}
-	mustWrite(t, secondPath, secondOrig)
+	testutil.WriteFile(t, secondPath, secondOrig)
 }
 
 func TestRecordedTopicsProspectiveStore(t *testing.T) {
@@ -267,7 +258,7 @@ func TestRecordedTopicsProspectiveStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publish(t, repo, Branch, commit, git.ID{})
+	gittest.PublishRef(t, repo, Branch, commit, git.ID{})
 
 	tasks, err := Inspect(repo, "EXAMPLE")
 	if err != nil {
@@ -299,7 +290,7 @@ func TestRecordedTopicsAllowsAbsentAssumeUnchangedTicket(t *testing.T) {
 	if err := repo.SetLocalConfig("user.email", signature.Email); err != nil {
 		t.Fatal(err)
 	}
-	seedLocalTasks(t, repo)
+	gittest.SeedLocalTasks(t, repo, "")
 
 	var tasksPath string
 	withSession(t, repo, func(session *Session) {
@@ -323,7 +314,7 @@ func TestRecordedTopicsAllowsAbsentAssumeUnchangedTicket(t *testing.T) {
 	}
 	defer tasks.Close()
 
-	runStoreGit(t, tasksPath, "update-index", "--assume-unchanged", "EXAMPLE-1 First.md")
+	testutil.RunGit(t, tasksPath, "update-index", "--assume-unchanged", "EXAMPLE-1 First.md")
 	if err := os.Remove(filepath.Join(tasksPath, "EXAMPLE-1 First.md")); err != nil {
 		t.Fatal(err)
 	}
@@ -349,7 +340,7 @@ func TestRecordedTopicsAllowsAbsentAssumeUnchangedTicket(t *testing.T) {
 func TestInspectorReusesHandleAndDetectsChanges(t *testing.T) {
 	t.Parallel()
 	repo := emptyRepository(t)
-	seedLocalTasks(t, repo)
+	gittest.SeedLocalTasks(t, repo, "")
 
 	var tasksGitDir string
 	withSession(t, repo, func(session *Session) {
@@ -415,7 +406,7 @@ func TestWorkingTopicsSkipsStorageAndInspectsArchiveAndFlags(t *testing.T) {
 	if err := repo.SetLocalConfig("user.email", signature.Email); err != nil {
 		t.Fatal(err)
 	}
-	seedLocalTasks(t, repo)
+	gittest.SeedLocalTasks(t, repo, "")
 
 	var tasksPath string
 	withSession(t, repo, func(session *Session) {
@@ -449,7 +440,7 @@ func TestWorkingTopicsSkipsStorageAndInspectsArchiveAndFlags(t *testing.T) {
 	if err := os.MkdirAll(storageHidden, 0700); err != nil {
 		t.Fatal(err)
 	}
-	mustWrite(t, filepath.Join(storageHidden, "EXAMPLE-99 Lookalike.md"), []byte("# EXAMPLE-99: Fake\n\nStatus: open\nTopic: topic-storage\n"))
+	testutil.WriteFile(t, filepath.Join(storageHidden, "EXAMPLE-99 Lookalike.md"), []byte("# EXAMPLE-99: Fake\n\nStatus: open\nTopic: topic-storage\n"))
 	if err := os.Chmod(storageHidden, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -468,9 +459,9 @@ func TestWorkingTopicsSkipsStorageAndInspectsArchiveAndFlags(t *testing.T) {
 
 	// Ignored archive directory still reports ignored archived tickets.
 	gitignorePath := filepath.Join(tasksPath, ".gitignore")
-	mustWrite(t, gitignorePath, []byte("archive/\n"))
+	testutil.WriteFile(t, gitignorePath, []byte("archive/\n"))
 	ignoredArchived := filepath.Join(tasksPath, "archive", "0", "EXAMPLE-5 Ignored.md")
-	mustWrite(t, ignoredArchived, []byte("# EXAMPLE-5: Ignored\n\nStatus: open\nTopic: topic-ignored-archive\n"))
+	testutil.WriteFile(t, ignoredArchived, []byte("# EXAMPLE-5: Ignored\n\nStatus: open\nTopic: topic-ignored-archive\n"))
 	working, reads, err = tasks.workingTopics()
 	if err != nil {
 		t.Fatalf("workingTopics with ignored archive/: %v", err)
@@ -488,9 +479,9 @@ func TestWorkingTopicsSkipsStorageAndInspectsArchiveAndFlags(t *testing.T) {
 	// Flagged archived index entry (assume-unchanged) is still inspected via
 	// FlaggedIndexEntries without copying clean entries.
 	archivedPath := filepath.Join(tasksPath, "archive", "0", "EXAMPLE-2 Second.md")
-	archivedOrig := mustRead(t, archivedPath)
-	runStoreGit(t, tasksPath, "update-index", "--assume-unchanged", "archive/0/EXAMPLE-2 Second.md")
-	mustWrite(t, archivedPath, []byte(strings.Replace(string(archivedOrig), "Topic: topic-two", "Topic: topic-two-assume", 1)))
+	archivedOrig := testutil.ReadFile(t, archivedPath)
+	testutil.RunGit(t, tasksPath, "update-index", "--assume-unchanged", "archive/0/EXAMPLE-2 Second.md")
+	testutil.WriteFile(t, archivedPath, []byte(strings.Replace(string(archivedOrig), "Topic: topic-two", "Topic: topic-two-assume", 1)))
 	working, reads, err = tasks.workingTopics()
 	if err != nil {
 		t.Fatalf("workingTopics with assume-unchanged archived ticket: %v", err)
@@ -498,8 +489,8 @@ func TestWorkingTopicsSkipsStorageAndInspectsArchiveAndFlags(t *testing.T) {
 	if reads != 1 || working["topic-two-assume"] != "EXAMPLE-2" {
 		t.Fatalf("assume-unchanged archived workingTopics = %v (reads=%d)", working, reads)
 	}
-	runStoreGit(t, tasksPath, "update-index", "--no-assume-unchanged", "archive/0/EXAMPLE-2 Second.md")
-	mustWrite(t, archivedPath, archivedOrig)
+	testutil.RunGit(t, tasksPath, "update-index", "--no-assume-unchanged", "archive/0/EXAMPLE-2 Second.md")
+	testutil.WriteFile(t, archivedPath, archivedOrig)
 
 	// Unreadable archive bucket directory MUST still fail.
 	archiveBucketDir := filepath.Join(tasksPath, "archive", "0")
@@ -521,7 +512,7 @@ func TestWorkingTopicsWideStoreFallbackPreservesStorageExclusionAndFlags(t *test
 	if err := repo.SetLocalConfig("user.email", signature.Email); err != nil {
 		t.Fatal(err)
 	}
-	seedLocalTasks(t, repo)
+	gittest.SeedLocalTasks(t, repo, "")
 
 	const ticketCount = 80
 	var tasksPath string
@@ -558,7 +549,7 @@ func TestWorkingTopicsWideStoreFallbackPreservesStorageExclusionAndFlags(t *test
 	if err := os.MkdirAll(storageHidden, 0700); err != nil {
 		t.Fatal(err)
 	}
-	mustWrite(t, filepath.Join(storageHidden, "EXAMPLE-999 Lookalike.md"), []byte("# EXAMPLE-999: Fake\n\nStatus: open\nTopic: topic-storage\n"))
+	testutil.WriteFile(t, filepath.Join(storageHidden, "EXAMPLE-999 Lookalike.md"), []byte("# EXAMPLE-999: Fake\n\nStatus: open\nTopic: topic-storage\n"))
 	if err := os.Chmod(storageHidden, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -579,13 +570,13 @@ func TestWorkingTopicsWideStoreFallbackPreservesStorageExclusionAndFlags(t *test
 	// Dirty root ticket, untracked root ticket, and assume-unchanged archived
 	// ticket are all detected in a single index pass without reading clean files.
 	dirtyPath := filepath.Join(tasksPath, "EXAMPLE-5 Ticket 5.md")
-	mustWrite(t, dirtyPath, []byte("# EXAMPLE-5: Ticket 5\n\nStatus: open\nTopic: topic-5-dirty\n"))
+	testutil.WriteFile(t, dirtyPath, []byte("# EXAMPLE-5: Ticket 5\n\nStatus: open\nTopic: topic-5-dirty\n"))
 	untrackedPath := filepath.Join(tasksPath, "EXAMPLE-200 Untracked.md")
-	mustWrite(t, untrackedPath, []byte("# EXAMPLE-200: Untracked\n\nStatus: open\nTopic: topic-200\n"))
+	testutil.WriteFile(t, untrackedPath, []byte("# EXAMPLE-200: Untracked\n\nStatus: open\nTopic: topic-200\n"))
 	archivedRel := fmt.Sprintf("archive/0/EXAMPLE-%d Ticket %d.md", ticketCount, ticketCount)
 	archivedPath := filepath.Join(tasksPath, filepath.FromSlash(archivedRel))
-	runStoreGit(t, tasksPath, "update-index", "--assume-unchanged", archivedRel)
-	mustWrite(t, archivedPath, []byte(fmt.Sprintf("# EXAMPLE-%d: Ticket %d\n\nStatus: open\nTopic: topic-archived-assume\n", ticketCount, ticketCount)))
+	testutil.RunGit(t, tasksPath, "update-index", "--assume-unchanged", archivedRel)
+	testutil.WriteFile(t, archivedPath, []byte(fmt.Sprintf("# EXAMPLE-%d: Ticket %d\n\nStatus: open\nTopic: topic-archived-assume\n", ticketCount, ticketCount)))
 
 	working, reads, err = tasks.workingTopics()
 	if err != nil {
@@ -657,7 +648,7 @@ func TestValidTopicAndTopicHeaderRejectControlCharacters(t *testing.T) {
 func TestWorkingTopicsRejectsC1ControlInTopicHeader(t *testing.T) {
 	t.Parallel()
 	repo := emptyRepository(t)
-	seedLocalTasks(t, repo)
+	gittest.SeedLocalTasks(t, repo, "")
 
 	var tasksPath string
 	withSession(t, repo, func(session *Session) {
@@ -675,7 +666,7 @@ func TestWorkingTopicsRejectsC1ControlInTopicHeader(t *testing.T) {
 	}
 	defer tasks.Close()
 
-	mustWrite(t, filepath.Join(tasksPath, "EXAMPLE-1 Evil.md"), []byte("# EXAMPLE-1: Evil\n\nStatus: open\nTopic: feature/\u009b31mevil\n"))
+	testutil.WriteFile(t, filepath.Join(tasksPath, "EXAMPLE-1 Evil.md"), []byte("# EXAMPLE-1: Evil\n\nStatus: open\nTopic: feature/\u009b31mevil\n"))
 	if _, err := tasks.WorkingTopics(); err == nil || !strings.Contains(err.Error(), "Topic: BRANCH") {
 		t.Fatalf("WorkingTopics() with C1 control topic = %v; want Topic validation error", err)
 	}
@@ -713,7 +704,7 @@ func TestTopicsIgnoreOutOfRangeNumericSuffixes(t *testing.T) {
 	if err := repo.SetLocalConfig("user.email", signature.Email); err != nil {
 		t.Fatal(err)
 	}
-	seed := seedLocalTasks(t, repo)
+	seed := gittest.SeedLocalTasks(t, repo, "")
 	var edits []git.TreeEdit
 	for path, body := range map[string][]byte{
 		"EXAMPLE-1 First.md":                                 []byte("# EXAMPLE-1: First\n\nStatus: open\nTopic: topic-one\n"),
@@ -734,7 +725,7 @@ func TestTopicsIgnoreOutOfRangeNumericSuffixes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publish(t, repo, Branch, commit, seed)
+	gittest.PublishRef(t, repo, Branch, commit, seed)
 
 	var tasksPath string
 	withSession(t, repo, func(session *Session) {
@@ -784,11 +775,11 @@ func TestTopicsIgnoreOutOfRangeNumericSuffixes(t *testing.T) {
 
 	// Working-tree untracked, modified, and index-flagged files with out-of-range
 	// numeric suffixes must be ignored while valid working tickets are still read.
-	mustWrite(t, filepath.Join(tasksPath, "EXAMPLE-99999999999999999999999 draft.md"), []byte("# EXAMPLE-99999999999999999999999: Draft\n\nStatus: open\nTopic: topic-overflow-working\n"))
-	mustWrite(t, filepath.Join(tasksPath, "archive", "0", "EXAMPLE-99999999999999999999999 draft.md"), []byte("# EXAMPLE-99999999999999999999999: Draft\n\nStatus: open\nTopic: topic-overflow-working-archive\n"))
-	runStoreGit(t, tasksPath, "update-index", "--assume-unchanged", "NOTE-99999999999999999999999 summary.md")
-	mustWrite(t, filepath.Join(tasksPath, "NOTE-99999999999999999999999 summary.md"), []byte("# NOTE-99999999999999999999999: Modified\n\nStatus: open\nTopic: topic-overflow-flagged\n"))
-	mustWrite(t, filepath.Join(tasksPath, "EXAMPLE-2 Second.md"), []byte("# EXAMPLE-2: Second\n\nStatus: open\nTopic: topic-two\n"))
+	testutil.WriteFile(t, filepath.Join(tasksPath, "EXAMPLE-99999999999999999999999 draft.md"), []byte("# EXAMPLE-99999999999999999999999: Draft\n\nStatus: open\nTopic: topic-overflow-working\n"))
+	testutil.WriteFile(t, filepath.Join(tasksPath, "archive", "0", "EXAMPLE-99999999999999999999999 draft.md"), []byte("# EXAMPLE-99999999999999999999999: Draft\n\nStatus: open\nTopic: topic-overflow-working-archive\n"))
+	testutil.RunGit(t, tasksPath, "update-index", "--assume-unchanged", "NOTE-99999999999999999999999 summary.md")
+	testutil.WriteFile(t, filepath.Join(tasksPath, "NOTE-99999999999999999999999 summary.md"), []byte("# NOTE-99999999999999999999999: Modified\n\nStatus: open\nTopic: topic-overflow-flagged\n"))
+	testutil.WriteFile(t, filepath.Join(tasksPath, "EXAMPLE-2 Second.md"), []byte("# EXAMPLE-2: Second\n\nStatus: open\nTopic: topic-two\n"))
 
 	wantWorking := map[string]string{"topic-two": "EXAMPLE-2"}
 	working, reads, err = tasks.workingTopics()
@@ -1008,7 +999,7 @@ func TestCommittedTopicsParityAndEdgeCases(t *testing.T) {
 	t.Run("valid-active-archived-executable-fenced-and-body-topics", func(t *testing.T) {
 		t.Parallel()
 		repo := emptyRepository(t)
-		seed := seedLocalTasks(t, repo)
+		seed := gittest.SeedLocalTasks(t, repo, "")
 		rev := commitTreeFiles(t, repo, seed, map[string]struct {
 			body []byte
 			mode uint32
@@ -1145,7 +1136,7 @@ func TestCommittedTopicsParityAndEdgeCases(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			repo := emptyRepository(t)
-			seed := seedLocalTasks(t, repo)
+			seed := gittest.SeedLocalTasks(t, repo, "")
 			rev := commitTreeFiles(t, repo, seed, tc.files)
 			s := &Store{Prefix: "EXAMPLE", Repository: repo}
 			_, err := assertParity(t, s, rev)

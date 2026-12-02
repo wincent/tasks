@@ -14,23 +14,9 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
-
-func writeFile(t *testing.T, path string, data []byte) {
-	t.Helper()
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func readFile(t *testing.T, path string) []byte {
-	t.Helper()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return data
-}
 
 func TestDescribeChanges(t *testing.T) {
 	t.Parallel()
@@ -109,7 +95,7 @@ func writeLooseTag(t *testing.T, commonDir string, target ID, targetType, name s
 	if err := zw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, objectPath, compressed.Bytes())
+	testutil.WriteFile(t, objectPath, compressed.Bytes())
 	return id
 }
 
@@ -192,32 +178,32 @@ func TestHeadValidation(t *testing.T) {
 			want := Head{Branch: "refs/heads/main", ID: tip}
 			switch mode {
 			case "detached":
-				writeFile(t, head, []byte(tip.String()+"\n"))
+				testutil.WriteFile(t, head, []byte(tip.String()+"\n"))
 				want = Head{ID: tip}
 			case "unborn":
-				writeFile(t, head, []byte("ref: refs/heads/unborn\n"))
+				testutil.WriteFile(t, head, []byte("ref: refs/heads/unborn\n"))
 				want = Head{Branch: "refs/heads/unborn"}
 			case "nonbranch":
-				writeFile(t, head, []byte("ref: refs/tags/not-a-branch\n"))
+				testutil.WriteFile(t, head, []byte("ref: refs/tags/not-a-branch\n"))
 			case "alias":
-				writeFile(t, head, []byte("ref: refs/heads/alias\n"))
-				writeFile(t, filepath.Join(paths.CommonDir, "refs", "heads", "alias"), []byte("ref: refs/heads/main\n"))
+				testutil.WriteFile(t, head, []byte("ref: refs/heads/alias\n"))
+				testutil.WriteFile(t, filepath.Join(paths.CommonDir, "refs", "heads", "alias"), []byte("ref: refs/heads/main\n"))
 			case "missing-object":
-				writeFile(t, head, []byte(strings.Repeat("1", 40)+"\n"))
+				testutil.WriteFile(t, head, []byte(strings.Repeat("1", 40)+"\n"))
 			case "blob":
 				blob, err := r.WriteBlob([]byte("not a commit"))
 				if err != nil {
 					t.Fatal(err)
 				}
-				writeFile(t, head, []byte(blob.String()+"\n"))
+				testutil.WriteFile(t, head, []byte(blob.String()+"\n"))
 			case "malformed":
-				writeFile(t, head, []byte("invalid HEAD\n"))
+				testutil.WriteFile(t, head, []byte("invalid HEAD\n"))
 			case "missing":
 				if err := os.Remove(head); err != nil {
 					t.Fatal(err)
 				}
 			case "configuration":
-				writeFile(t, filepath.Join(paths.CommonDir, "config"), []byte("[invalid\n"))
+				testutil.WriteFile(t, filepath.Join(paths.CommonDir, "config"), []byte("[invalid\n"))
 			}
 			got, err := r.Head()
 			accepted := mode == "attached" || mode == "bare" || mode == "detached" || mode == "unborn"
@@ -234,7 +220,7 @@ func TestFreshReferencesAndConfiguration(t *testing.T) {
 	first := commit(t, r, "first")
 	publish(t, r, "refs/heads/main", first, ID{})
 	paths, _ := r.Paths()
-	writeFile(t, filepath.Join(paths.CommonDir, "refs", "heads", "alias"), []byte("ref: refs/heads/main\n"))
+	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "refs", "heads", "alias"), []byte("ref: refs/heads/main\n"))
 	refs, err := r.References("refs/heads/")
 	if err != nil || len(refs) != 2 || refs["refs/heads/main"].ID != first || refs["refs/heads/alias"].Symbolic != "refs/heads/main" {
 		t.Fatalf("references: %+v %v", refs, err)
@@ -317,7 +303,7 @@ func TestReferencesGlobEscapingAndNamespaceFiltering(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
 			t.Fatal(err)
 		}
-		writeFile(t, full, []byte(content+"\n"))
+		testutil.WriteFile(t, full, []byte(content+"\n"))
 	}
 
 	// Standard refs across multiple namespaces, plus valid branch names with ']'.
@@ -348,7 +334,7 @@ func TestReferencesGlobEscapingAndNamespaceFiltering(t *testing.T) {
 	writeLooseRef("refs/heads/bsref", second.String())
 
 	// Packed refs across namespaces, including a metacharacter in the name.
-	writeFile(t, filepath.Join(paths.CommonDir, "packed-refs"), []byte(
+	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "packed-refs"), []byte(
 		"# pack-refs with: peeled fully-peeled sorted\n"+
 			first.String()+" refs/heads/packed]ref\n"+
 			second.String()+" refs/heads/packed-other\n"+
@@ -492,7 +478,7 @@ func TestReferenceExactMatchingPackedAndCaseSensitivity(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
 			t.Fatal(err)
 		}
-		writeFile(t, full, []byte(content+"\n"))
+		testutil.WriteFile(t, full, []byte(content+"\n"))
 	}
 
 	publish(t, r, "refs/heads/main", first, ID{})
@@ -506,7 +492,7 @@ func TestReferenceExactMatchingPackedAndCaseSensitivity(t *testing.T) {
 	writeLooseRef("refs/heads/Shadow/Same", first.String())
 
 	// Packed-only refs plus entries shadowed by loose refs.
-	writeFile(t, filepath.Join(paths.CommonDir, "packed-refs"), []byte(
+	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "packed-refs"), []byte(
 		"# pack-refs with: peeled fully-peeled sorted\n"+
 			first.String()+" refs/heads/Packed/Mixed/Case\n"+
 			first.String()+" refs/heads/override/branch\n"+
@@ -633,7 +619,7 @@ func TestReferenceExactMatchingPackedAndCaseSensitivity(t *testing.T) {
 	if err := os.MkdirAll(unrelated, 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(unrelated, "branch"), []byte(first.String()+"\n"))
+	testutil.WriteFile(t, filepath.Join(unrelated, "branch"), []byte(first.String()+"\n"))
 	if err := os.Chmod(unrelated, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -1614,7 +1600,7 @@ func TestStatusIncludesUnreadableTrackedContent(t *testing.T) {
 	path := filepath.Join(root, "content.txt")
 	// Keep the size unchanged so status must inspect content instead of
 	// classifying a size change without trying to read the file.
-	writeFile(t, path, []byte("other"))
+	testutil.WriteFile(t, path, []byte("other"))
 	readable, err := r.Status(false)
 	if err != nil || len(readable) != 1 || readable[0].Status != WorktreeModified {
 		t.Fatalf("readable fixture status: %+v %v", readable, err)
@@ -1650,7 +1636,7 @@ func TestStatusRejectsUnreadableDirectory(t *testing.T) {
 	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(path, "precious"), []byte("local data"))
+	testutil.WriteFile(t, filepath.Join(path, "precious"), []byte("local data"))
 	if err := os.Chmod(path, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -1665,7 +1651,7 @@ func TestStatusRejectsUnreadableDirectory(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(paths.CommonDir, "info"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("hidden/\n"))
+	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("hidden/\n"))
 	if changes, err := r.Status(false); err != nil || len(changes) != 0 {
 		t.Fatalf("untracked ignored directory not excluded: %+v %v", changes, err)
 	}
@@ -1703,7 +1689,7 @@ func TestStatusRejectsUnreadableDirectory(t *testing.T) {
 	}
 	publish(t, r, "refs/heads/main", nested, first)
 	checkoutInitial(t, r, nested)
-	writeFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("hidden/\ndeep/\n"))
+	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("hidden/\ndeep/\n"))
 	deepSub := filepath.Join(root, "deep", "sub")
 	if err := os.Chmod(deepSub, 0); err != nil {
 		t.Fatal(err)
@@ -1722,18 +1708,18 @@ func TestStatusAndIndexAreFreshAndReadOnly(t *testing.T) {
 	checkoutInitial(t, r, first)
 	paths, _ := r.Paths()
 	indexPath := filepath.Join(paths.GitDir, "index")
-	before := readFile(t, indexPath)
+	before := testutil.ReadFile(t, indexPath)
 	changes, err := r.Status(false)
 	if err != nil || len(changes) != 0 {
 		t.Fatalf("initial status: %+v %v", changes, err)
 	}
-	writeFile(t, filepath.Join(root, "content.txt"), []byte("changed"))
-	writeFile(t, filepath.Join(root, ".gitignore"), []byte("ignored/\n"))
+	testutil.WriteFile(t, filepath.Join(root, "content.txt"), []byte("changed"))
+	testutil.WriteFile(t, filepath.Join(root, ".gitignore"), []byte("ignored/\n"))
 	if err := os.Mkdir(filepath.Join(root, "ignored"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(root, "ignored", "precious"), []byte("keep"))
-	writeFile(t, filepath.Join(root, "new\nfile"), []byte("new"))
+	testutil.WriteFile(t, filepath.Join(root, "ignored", "precious"), []byte("keep"))
+	testutil.WriteFile(t, filepath.Join(root, "new\nfile"), []byte("new"))
 	changes, err = r.Status(true)
 	if err != nil {
 		t.Fatal(err)
@@ -1750,7 +1736,7 @@ func TestStatusAndIndexAreFreshAndReadOnly(t *testing.T) {
 	if err != nil || len(entries) != 1 || entries[0].Path != "content.txt" || entries[0].Stage != 0 {
 		t.Fatalf("index: %+v %v", entries, err)
 	}
-	if !bytes.Equal(before, readFile(t, indexPath)) {
+	if !bytes.Equal(before, testutil.ReadFile(t, indexPath)) {
 		t.Fatal("read-only status/index changed index bytes")
 	}
 	changes, err = r.Status(false)
@@ -1763,7 +1749,7 @@ func TestStatusAndIndexAreFreshAndReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	replacement := filepath.Join(paths.GitDir, "replacement")
-	writeFile(t, replacement, before)
+	testutil.WriteFile(t, replacement, before)
 	if err := r.EditIndexFile(replacement, ID{}, []TreeEdit{{Path: "content.txt", ID: blob, Mode: 0100644}}); err != nil {
 		t.Fatal(err)
 	}
@@ -1814,24 +1800,24 @@ func TestStatusPathsScopedBehaviorAndLiteralMatching(t *testing.T) {
 
 	// Set up tracked modified, untracked nested, ignored file, ignored dir,
 	// and glob-metacharacter lookalikes.
-	writeFile(t, filepath.Join(root, "content.txt"), []byte("changed"))
-	writeFile(t, filepath.Join(root, ".gitignore"), []byte("ignored-file.txt\nignored-dir/\n"))
-	writeFile(t, filepath.Join(root, "ignored-file.txt"), []byte("ignored"))
+	testutil.WriteFile(t, filepath.Join(root, "content.txt"), []byte("changed"))
+	testutil.WriteFile(t, filepath.Join(root, ".gitignore"), []byte("ignored-file.txt\nignored-dir/\n"))
+	testutil.WriteFile(t, filepath.Join(root, "ignored-file.txt"), []byte("ignored"))
 	if err := os.MkdirAll(filepath.Join(root, "ignored-dir", "sub"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(root, "ignored-dir", "sub", "deep.txt"), []byte("deep ignored"))
+	testutil.WriteFile(t, filepath.Join(root, "ignored-dir", "sub", "deep.txt"), []byte("deep ignored"))
 	if err := os.MkdirAll(filepath.Join(root, "untracked-dir", "sub"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(root, "untracked-dir", "sub", "file.txt"), []byte("untracked nested"))
-	writeFile(t, filepath.Join(root, "literal[abc]\nname.md"), []byte("glob literal"))
-	writeFile(t, filepath.Join(root, "literala\nname.md"), []byte("lookalike"))
-	writeFile(t, filepath.Join(root, "unrelated.txt"), []byte("unrelated"))
+	testutil.WriteFile(t, filepath.Join(root, "untracked-dir", "sub", "file.txt"), []byte("untracked nested"))
+	testutil.WriteFile(t, filepath.Join(root, "literal[abc]\nname.md"), []byte("glob literal"))
+	testutil.WriteFile(t, filepath.Join(root, "literala\nname.md"), []byte("lookalike"))
+	testutil.WriteFile(t, filepath.Join(root, "unrelated.txt"), []byte("unrelated"))
 
 	paths, _ := r.Paths()
 	indexPath := filepath.Join(paths.GitDir, "index")
-	before := readFile(t, indexPath)
+	before := testutil.ReadFile(t, indexPath)
 
 	// Requesting a single modified tracked file excludes all other paths.
 	changes, err := r.StatusPaths([]string{"content.txt", "content.txt"}, true)
@@ -1900,7 +1886,7 @@ func TestStatusPathsScopedBehaviorAndLiteralMatching(t *testing.T) {
 		t.Fatalf("absent path: %+v %v", changes, err)
 	}
 
-	if !bytes.Equal(before, readFile(t, indexPath)) {
+	if !bytes.Equal(before, testutil.ReadFile(t, indexPath)) {
 		t.Fatal("read-only StatusPaths changed index bytes")
 	}
 }
@@ -1918,7 +1904,7 @@ func TestStatusPathsUnreadableDirectoriesAndFiles(t *testing.T) {
 	if err := os.MkdirAll(unrelated, 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(unrelated, "blob"), []byte("hidden"))
+	testutil.WriteFile(t, filepath.Join(unrelated, "blob"), []byte("hidden"))
 	if err := os.Chmod(unrelated, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -1936,7 +1922,7 @@ func TestStatusPathsUnreadableDirectoriesAndFiles(t *testing.T) {
 	if err := os.Mkdir(hidden, 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(hidden, "precious"), []byte("local"))
+	testutil.WriteFile(t, filepath.Join(hidden, "precious"), []byte("local"))
 	if err := os.Chmod(hidden, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -1955,7 +1941,7 @@ func TestStatusPathsUnreadableDirectoriesAndFiles(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(paths.CommonDir, "info"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("hidden/\n"))
+	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("hidden/\n"))
 	if changes, err := r.StatusPaths([]string{"hidden/precious"}, false); err != nil || len(changes) != 0 {
 		t.Fatalf("ignored unreadable parent not excluded when includeIgnored=false: %+v %v", changes, err)
 	}
@@ -1968,7 +1954,7 @@ func TestStatusPathsUnreadableDirectoriesAndFiles(t *testing.T) {
 	if err := os.Mkdir(noExec, 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(noExec, "file.txt"), []byte("data"))
+	testutil.WriteFile(t, filepath.Join(noExec, "file.txt"), []byte("data"))
 	if err := os.Chmod(noExec, 0444); err != nil {
 		t.Fatal(err)
 	}
@@ -2017,7 +2003,7 @@ func TestStatusPathsUnreadableDirectoriesAndFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkoutInitial(t, r, nested)
-	writeFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("hidden/\ndeep/\n"))
+	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("hidden/\ndeep/\n"))
 	deepSub := filepath.Join(root, "deep", "sub")
 	if err := os.Chmod(deepSub, 0); err != nil {
 		t.Fatal(err)
@@ -2033,7 +2019,7 @@ func TestStatusPathsUnreadableDirectoriesAndFiles(t *testing.T) {
 	// Unreadable tracked regular file with same-size modified content is not
 	// silently reported clean.
 	contentPath := filepath.Join(root, "content.txt")
-	writeFile(t, contentPath, []byte("other"))
+	testutil.WriteFile(t, contentPath, []byte("other"))
 	if err := os.Chmod(contentPath, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -2100,8 +2086,8 @@ func TestStatusAndIndexFlagsScopedAndFresh(t *testing.T) {
 	if err := os.Remove(filepath.Join(root, "skipped-staged.txt")); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(root, "assumed.txt"), []byte("hidden local edit"))
-	before := readFile(t, indexPath)
+	testutil.WriteFile(t, filepath.Join(root, "assumed.txt"), []byte("hidden local edit"))
+	before := testutil.ReadFile(t, indexPath)
 
 	// Clean path returns empty changes and empty flagged entries even though
 	// unrelated paths have flags and conflicts.
@@ -2158,14 +2144,14 @@ func TestStatusAndIndexFlagsScopedAndFresh(t *testing.T) {
 		t.Fatalf("conflict status missing Conflicted: %+v", changeByPath)
 	}
 
-	if !bytes.Equal(before, readFile(t, indexPath)) {
+	if !bytes.Equal(before, testutil.ReadFile(t, indexPath)) {
 		t.Fatal("read-only StatusAndIndexFlags changed index bytes")
 	}
 
 	// Atomically replacing the on-disk index while the handle stays open is
 	// immediately visible to StatusAndIndexFlags and FlaggedIndexEntries.
 	replacement := filepath.Join(filepath.Dir(indexPath), "replacement-index")
-	writeFile(t, replacement, before)
+	testutil.WriteFile(t, replacement, before)
 	if err := r.EditIndexFile(replacement, ID{}, []TreeEdit{{Path: "clean.txt", ID: otherBlob, Mode: 0100644}}); err != nil {
 		t.Fatal(err)
 	}
@@ -2216,12 +2202,12 @@ func TestStatusAndIndexAuditSinglePassFreshAndReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	indexPath := filepath.Join(paths.GitDir, "index")
-	cleanIndexBytes := readFile(t, indexPath)
+	cleanIndexBytes := testutil.ReadFile(t, indexPath)
 	changes, audit, err := r.StatusAndIndexAudit(false)
 	if err != nil || len(changes) != 0 || audit != (IndexAudit{}) {
 		t.Fatalf("clean StatusAndIndexAudit: changes=%+v audit=%+v err=%v", changes, audit, err)
 	}
-	if !bytes.Equal(cleanIndexBytes, readFile(t, indexPath)) {
+	if !bytes.Equal(cleanIndexBytes, testutil.ReadFile(t, indexPath)) {
 		t.Fatal("clean StatusAndIndexAudit changed index bytes")
 	}
 
@@ -2244,10 +2230,10 @@ func TestStatusAndIndexAuditSinglePassFreshAndReadOnly(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(paths.CommonDir, "info"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("ignored.txt\n"))
-	writeFile(t, filepath.Join(root, "ignored.txt"), []byte("keep"))
-	writeFile(t, filepath.Join(root, "assumed.txt"), []byte("hidden local edit"))
-	before := readFile(t, indexPath)
+	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("ignored.txt\n"))
+	testutil.WriteFile(t, filepath.Join(root, "ignored.txt"), []byte("keep"))
+	testutil.WriteFile(t, filepath.Join(root, "assumed.txt"), []byte("hidden local edit"))
+	before := testutil.ReadFile(t, indexPath)
 
 	wantAudit := IndexAudit{
 		HasAssumeValid:  true,
@@ -2286,14 +2272,14 @@ func TestStatusAndIndexAuditSinglePassFreshAndReadOnly(t *testing.T) {
 	if !reflect.DeepEqual(changesTrue, statusTrue) {
 		t.Fatalf("StatusAndIndexAudit(true) changes = %+v, Status(true) = %+v", changesTrue, statusTrue)
 	}
-	if !bytes.Equal(before, readFile(t, indexPath)) {
+	if !bytes.Equal(before, testutil.ReadFile(t, indexPath)) {
 		t.Fatal("StatusAndIndexAudit modified index bytes")
 	}
 
 	// Atomically replacing the on-disk index while the handle stays open is
 	// immediately visible to StatusAndIndexAudit.
 	replacement := filepath.Join(filepath.Dir(indexPath), "replacement-audit")
-	writeFile(t, replacement, cleanIndexBytes)
+	testutil.WriteFile(t, replacement, cleanIndexBytes)
 	if err := os.Rename(replacement, indexPath); err != nil {
 		t.Fatal(err)
 	}
@@ -2362,7 +2348,7 @@ func TestReadableDirectoriesTrackedSlabGrowthAndUnreadableNested(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Ignore all tracked subtrees and an untracked hidden directory.
-	writeFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("tracked-directory-prefix-*/\nuntracked-hidden/\n"))
+	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("tracked-directory-prefix-*/\nuntracked-hidden/\n"))
 
 	// Unreadable untracked ignored directory is skipped when includeIgnored=false,
 	// but caught when includeIgnored=true.
@@ -2370,7 +2356,7 @@ func TestReadableDirectoriesTrackedSlabGrowthAndUnreadableNested(t *testing.T) {
 	if err := os.Mkdir(untrackedHidden, 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(untrackedHidden, "secret"), []byte("keep"))
+	testutil.WriteFile(t, filepath.Join(untrackedHidden, "secret"), []byte("keep"))
 	if err := os.Chmod(untrackedHidden, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -2535,12 +2521,12 @@ func TestStatusPathsAndFlaggedIndexSinglePassFreshAndReadOnly(t *testing.T) {
 		{Path: "skipped.txt", ID: blob, Mode: 0100644, SkipWorktree: true},
 		{Path: "unrelated-dirty.txt", ID: blob, Mode: 0100644},
 	})
-	writeFile(t, filepath.Join(root, "dirty.txt"), []byte("modified"))
-	writeFile(t, filepath.Join(root, "unrelated-dirty.txt"), []byte("unrelated"))
+	testutil.WriteFile(t, filepath.Join(root, "dirty.txt"), []byte("modified"))
+	testutil.WriteFile(t, filepath.Join(root, "unrelated-dirty.txt"), []byte("unrelated"))
 	if err := os.Remove(filepath.Join(root, "skipped.txt")); err != nil {
 		t.Fatal(err)
 	}
-	before := readFile(t, indexPath)
+	before := testutil.ReadFile(t, indexPath)
 
 	// Invalid paths are rejected before native calls.
 	for _, bad := range []string{"", "/abs", "../escape", ".git/config", "a//b", "nul\x00byte"} {
@@ -2581,7 +2567,7 @@ func TestStatusPathsAndFlaggedIndexSinglePassFreshAndReadOnly(t *testing.T) {
 	if !reflect.DeepEqual(flagged, wantFlagged) {
 		t.Fatalf("scoped flagged = %+v, want %+v", flagged, wantFlagged)
 	}
-	if !bytes.Equal(before, readFile(t, indexPath)) {
+	if !bytes.Equal(before, testutil.ReadFile(t, indexPath)) {
 		t.Fatal("read-only StatusPathsAndFlaggedIndex changed index bytes")
 	}
 
@@ -2674,20 +2660,20 @@ func TestStatusPathsWideFallbackParityAndStorageExclusion(t *testing.T) {
 
 	// Introduce dirty, untracked, ignored, and glob-metacharacter files, plus
 	// unrelated dirty files in storage/ and archive/1000/.
-	writeFile(t, filepath.Join(root, ".gitignore"), []byte("ignored-root.md\narchive/0/ignored-arch.md\n"))
-	writeFile(t, filepath.Join(root, "TASK-005.md"), []byte("modified root\n"))
-	writeFile(t, filepath.Join(root, "untracked-root.md"), []byte("new root\n"))
-	writeFile(t, filepath.Join(root, "ignored-root.md"), []byte("ignored root\n"))
-	writeFile(t, filepath.Join(root, "literal[abc]\nname.md"), []byte("glob literal\n"))
-	writeFile(t, filepath.Join(root, "literala\nname.md"), []byte("glob lookalike\n"))
-	writeFile(t, filepath.Join(root, "[lead].md"), []byte("leading bracket\n"))
-	writeFile(t, filepath.Join(root, "archive", "0", "TASK-1005.md"), []byte("modified arch\n"))
-	writeFile(t, filepath.Join(root, "archive", "0", "untracked-arch.md"), []byte("new arch\n"))
-	writeFile(t, filepath.Join(root, "archive", "0", "ignored-arch.md"), []byte("ignored arch\n"))
-	writeFile(t, filepath.Join(root, "archive", "1000", "TASK-2000.md"), []byte("unrelated arch\n"))
-	writeFile(t, filepath.Join(root, "storage", "tracked", "artifact.bin"), []byte("dirty storage\n"))
+	testutil.WriteFile(t, filepath.Join(root, ".gitignore"), []byte("ignored-root.md\narchive/0/ignored-arch.md\n"))
+	testutil.WriteFile(t, filepath.Join(root, "TASK-005.md"), []byte("modified root\n"))
+	testutil.WriteFile(t, filepath.Join(root, "untracked-root.md"), []byte("new root\n"))
+	testutil.WriteFile(t, filepath.Join(root, "ignored-root.md"), []byte("ignored root\n"))
+	testutil.WriteFile(t, filepath.Join(root, "literal[abc]\nname.md"), []byte("glob literal\n"))
+	testutil.WriteFile(t, filepath.Join(root, "literala\nname.md"), []byte("glob lookalike\n"))
+	testutil.WriteFile(t, filepath.Join(root, "[lead].md"), []byte("leading bracket\n"))
+	testutil.WriteFile(t, filepath.Join(root, "archive", "0", "TASK-1005.md"), []byte("modified arch\n"))
+	testutil.WriteFile(t, filepath.Join(root, "archive", "0", "untracked-arch.md"), []byte("new arch\n"))
+	testutil.WriteFile(t, filepath.Join(root, "archive", "0", "ignored-arch.md"), []byte("ignored arch\n"))
+	testutil.WriteFile(t, filepath.Join(root, "archive", "1000", "TASK-2000.md"), []byte("unrelated arch\n"))
+	testutil.WriteFile(t, filepath.Join(root, "storage", "tracked", "artifact.bin"), []byte("dirty storage\n"))
 	storageSecretFile := filepath.Join(root, "storage", "readable", "secret.bin")
-	writeFile(t, storageSecretFile, []byte("other\n"))
+	testutil.WriteFile(t, storageSecretFile, []byte("other\n"))
 	if err := os.Chmod(storageSecretFile, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -2699,7 +2685,7 @@ func TestStatusPathsWideFallbackParityAndStorageExclusion(t *testing.T) {
 	if err := os.MkdirAll(storageUntrackedHidden, 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(storageUntrackedHidden, "secret.txt"), []byte("hidden\n"))
+	testutil.WriteFile(t, filepath.Join(storageUntrackedHidden, "secret.txt"), []byte("hidden\n"))
 	storageTrackedDir := filepath.Join(root, "storage", "tracked")
 	archive1000Dir := filepath.Join(root, "archive", "1000")
 	for _, dir := range []string{storageUntrackedHidden, storageTrackedDir, archive1000Dir} {
@@ -2838,9 +2824,9 @@ func TestReadableDirectoriesAndHelpersRejectFIFOAndSymlinks(t *testing.T) {
 	if err := os.Mkdir(realDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(realDir, "item.txt"), []byte("ok\n"))
+	testutil.WriteFile(t, filepath.Join(realDir, "item.txt"), []byte("ok\n"))
 	regular := filepath.Join(tmp, "regular.txt")
-	writeFile(t, regular, []byte("file\n"))
+	testutil.WriteFile(t, regular, []byte("file\n"))
 	fifo := filepath.Join(tmp, "trap.fifo")
 	if err := syscall.Mkfifo(fifo, 0600); err != nil {
 		t.Fatal(err)
@@ -2926,7 +2912,7 @@ func TestReadableDirectoriesAndHelpersRejectFIFOAndSymlinks(t *testing.T) {
 	if err := os.Mkdir(outside, 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(outside, "secret.txt"), []byte("secret\n"))
+	testutil.WriteFile(t, filepath.Join(outside, "secret.txt"), []byte("secret\n"))
 	if err := os.Chmod(outside, 0); err != nil {
 		t.Fatal(err)
 	}

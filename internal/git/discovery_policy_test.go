@@ -143,7 +143,7 @@ func TestProtectedBareRepositoryDiscovery(t *testing.T) {
 func TestProtectedBareRepositoryCommandIncludesAndPrecedence(t *testing.T) {
 	_, root := fixture(t, true)
 	file := filepath.Join(t.TempDir(), "included")
-	writeFile(t, file, []byte("[safe]\nbareRepository = explicit\n"))
+	testutil.WriteFile(t, file, []byte("[safe]\nbareRepository = explicit\n"))
 	injectConfiguration(t, [2]string{"safe.bareRepository", "all"}, [2]string{"include.path", file})
 	if repo, err := Open(root); err == nil {
 		repo.Close()
@@ -158,8 +158,8 @@ func TestProtectedBareRepositoryCommandIncludesAndPrecedence(t *testing.T) {
 	// Repo-dependent includes (both nested and direct) are not active in the
 	// protected-config pass and cannot relax bare discovery policy.
 	conditional := filepath.Join(filepath.Dir(file), "conditional")
-	writeFile(t, file, []byte("[includeIf \"onbranch:main\"]\npath = conditional\n"))
-	writeFile(t, conditional, []byte("[safe]\nbareRepository = all\n"))
+	testutil.WriteFile(t, file, []byte("[includeIf \"onbranch:main\"]\npath = conditional\n"))
+	testutil.WriteFile(t, conditional, []byte("[safe]\nbareRepository = all\n"))
 	t.Setenv("GIT_CONFIG_PARAMETERS", "")
 	for _, entry := range [][2]string{{"include.path", file}, {"includeIf.gitdir:.path", conditional}} {
 		injectConfiguration(t, [2]string{"safe.bareRepository", "explicit"}, entry)

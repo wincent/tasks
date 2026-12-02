@@ -8,8 +8,10 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/process"
 	"github.com/wincent/tasks/internal/store"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestRepositoryTaskPrefix(t *testing.T) {
@@ -43,7 +45,7 @@ func TestRepositoryTaskPrefix(t *testing.T) {
 		t.Fatalf("list: %s", out)
 	}
 	artifact := filepath.Join(t.TempDir(), "evidence.txt")
-	writeSafetyFile(t, artifact, "fixture evidence")
+	testutil.WriteFile(t, artifact, []byte("fixture evidence"))
 	if out := strings.TrimSpace(run(t, root, "store", "RUN-1", artifact)); out != "tasks/storage/RUN-1/evidence.txt" {
 		t.Fatalf("store: %s", out)
 	}
@@ -72,7 +74,7 @@ func TestRepositoryTaskPrefix(t *testing.T) {
 	if out := run(t, root, "check"); !strings.Contains(out, "Checked 1 task(s)") {
 		t.Fatalf("check: %s", out)
 	}
-	writeSafetyFile(t, filepath.Join(root, "tasks", "EXAMPLE-9000 Wrong prefix.md"), "Status: open\n")
+	testutil.WriteFile(t, filepath.Join(root, "tasks", "EXAMPLE-9000 Wrong prefix.md"), []byte("Status: open\n"))
 	if path := strings.TrimSpace(run(t, root, "create", "Next task", "--body", "fixture")); filepath.Base(path) != "RUN-2 Next task.md" {
 		t.Fatalf("wrong-prefix file affected allocation: %s", path)
 	}
@@ -89,13 +91,13 @@ func TestTaskConfigRequiresExactLocalTasksBranch(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFixtureLooseRef(t, repo, "refs/tags/"+store.Branch, tasksRef.ID)
-	setRef(t, repo, store.Branch, git.ID{}, tasksRef.ID)
+	gittest.PublishRef(t, repo, store.Branch, git.ID{}, tasksRef.ID)
 	for _, args := range [][]string{{"init"}, {"show", "1"}, {"cleanup"}} {
 		if _, _, err := invoke(root, "", args...); err == nil || !strings.Contains(err.Error(), "local refs/heads/tasks is missing") {
 			t.Fatalf("%v missing tasks with lookalike tag: %v", args, err)
 		}
 	}
-	setRef(t, repo, "refs/heads/other", tasksRef.ID, git.ID{})
+	gittest.PublishRef(t, repo, "refs/heads/other", tasksRef.ID, git.ID{})
 	writeFixtureSymbolicRef(t, repo, store.Branch, "refs/heads/other")
 	for _, args := range [][]string{{"init"}, {"show", "1"}, {"cleanup"}} {
 		if _, _, err := invoke(root, "", args...); err == nil || !strings.Contains(err.Error(), "refs/heads/tasks must be a direct branch") {
@@ -119,14 +121,14 @@ func TestTaskConfigIsRequiredOnTasksBranch(t *testing.T) {
 			commitTasksConfig(t, repo, tt.config)
 			// A valid but uncommitted file in the implementation worktree does
 			// not rescue the committed setting on refs/heads/tasks.
-			writeSafetyFile(t, filepath.Join(root, ".tasks.yml"), "prefix: EXAMPLE\n")
+			testutil.WriteFile(t, filepath.Join(root, ".tasks.yml"), []byte("prefix: EXAMPLE\n"))
 			tasksDir := filepath.Join(root, "tasks")
 			if tt.initSucceeds {
 				if out := strings.TrimSpace(run(t, root, "init")); out != tasksDir {
 					t.Fatalf("init without .tasks.yml: %q", out)
 				}
 				// An uncommitted tasks/.tasks.yml also does not rescue the committed setting.
-				writeSafetyFile(t, filepath.Join(tasksDir, ".tasks.yml"), "prefix: DEMO\n")
+				testutil.WriteFile(t, filepath.Join(tasksDir, ".tasks.yml"), []byte("prefix: DEMO\n"))
 			} else {
 				out, _, err := invoke(root, "", "init")
 				if out != "" || err == nil || !strings.Contains(err.Error(), tt.want) || !strings.Contains(err.Error(), "commit a root .tasks.yml to refs/heads/tasks") {

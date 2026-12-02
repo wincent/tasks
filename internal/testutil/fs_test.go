@@ -1,11 +1,31 @@
 package testutil
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+func TestTempDirAndFileHelpers(t *testing.T) {
+	t.Parallel()
+	dir := TempDir(t)
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dir != resolved {
+		t.Fatalf("TempDir = %q, want resolved %q", dir, resolved)
+	}
+
+	file := filepath.Join(dir, "sample.txt")
+	want := []byte("hello world\n")
+	WriteFile(t, file, want)
+	if got := ReadFile(t, file); !bytes.Equal(got, want) {
+		t.Fatalf("ReadFile = %q, want %q", got, want)
+	}
+}
 
 func TestHasLiteralEntry(t *testing.T) {
 	t.Parallel()

@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func commitEmpty(t *testing.T, repo *git.Repository, parents []git.ID, message string) git.ID {
@@ -86,7 +88,7 @@ func TestHistoryIndependenceCacheHitsMissesAndRejections(t *testing.T) {
 	}
 
 	// Changed target branch ref OID misses cache, walks once, then hits.
-	publish(t, repo, "refs/heads/main", main2, mainRef.ID)
+	gittest.PublishRef(t, repo, "refs/heads/main", main2, mainRef.ID)
 	if err := cache.check(repo, commonDir, orphan2, "main"); err != nil {
 		t.Fatalf("changed target OID: %v", err)
 	}
@@ -143,7 +145,7 @@ func TestHistoryIndependenceCacheHitsMissesAndRejections(t *testing.T) {
 	}
 
 	// Symbolic target branch is rejected before any cache hit or walk.
-	mustWrite(t, filepath.Join(paths.CommonDir, "refs", "heads", "alias"), []byte("ref: refs/heads/main\n"))
+	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "refs", "heads", "alias"), []byte("ref: refs/heads/main\n"))
 	before = cache.walkCount()
 	if err := cache.check(repo, commonDir, orphan2, "alias"); err == nil || !strings.Contains(err.Error(), "must be a direct branch") {
 		t.Fatalf("symbolic target branch: got %v", err)
@@ -322,7 +324,7 @@ func TestSharedHistoryIndependenceViaStoreAPIs(t *testing.T) {
 
 	// Pointing main at initial must be rejected across all entry points and
 	// must not be cached.
-	publish(t, repo, "refs/heads/main", initial, mainRef.ID)
+	gittest.PublishRef(t, repo, "refs/heads/main", initial, mainRef.ID)
 	badKey := historyIndependenceKey{commonDir: commonDir, tasksID: initial, targetID: initial}
 	if opened, err := Open(repo); err == nil {
 		opened.Close()
@@ -346,7 +348,7 @@ func TestSharedHistoryIndependenceViaStoreAPIs(t *testing.T) {
 	}
 
 	// Restore main and verify the checkout still opens cleanly.
-	publish(t, repo, "refs/heads/main", mainRef.ID, initial)
+	gittest.PublishRef(t, repo, "refs/heads/main", mainRef.ID, initial)
 	if head, err := tasks.Head(); err != nil || head.ID != initial {
 		t.Fatalf("head after restore: %+v %v", head, err)
 	}
@@ -425,7 +427,7 @@ func TestSessionReusesOpenStoreAcrossPhases(t *testing.T) {
 	t.Run("bootstrap-from-prospective", func(t *testing.T) {
 		t.Parallel()
 		repo := emptyRepository(t)
-		initial := seedLocalTasks(t, repo)
+		initial := gittest.SeedLocalTasks(t, repo, "")
 		withSession(t, repo, func(s *Session) {
 			preview, err := s.Preview("EXAMPLE")
 			if err != nil {
@@ -481,7 +483,7 @@ func TestSessionStoreReuseRevalidatesExternalChanges(t *testing.T) {
 			defer preview.Close()
 
 			// Force-update main to share history with tasks while session is open.
-			publish(t, repo, "refs/heads/main", initial, mainRef.ID)
+			gittest.PublishRef(t, repo, "refs/heads/main", initial, mainRef.ID)
 			if opened, err := s.Ensure(); err == nil || !strings.Contains(err.Error(), "shares implementation history") {
 				if opened != nil {
 					opened.Close()
@@ -504,7 +506,7 @@ func TestSessionStoreReuseRevalidatesExternalChanges(t *testing.T) {
 			}
 			defer preview.Close()
 
-			mustWrite(t, filepath.Join(tasks.Paths.GitDir, "HEAD"), []byte("ref: refs/heads/main\n"))
+			testutil.WriteFile(t, filepath.Join(tasks.Paths.GitDir, "HEAD"), []byte("ref: refs/heads/main\n"))
 			if opened, err := s.Ensure(); err == nil || !strings.Contains(err.Error(), "must have the committed tasks branch checked out") {
 				if opened != nil {
 					opened.Close()
@@ -577,7 +579,7 @@ func TestSessionStoreReuseRevalidatesExternalChanges(t *testing.T) {
 			t.Fatalf("opens after Preview = %d, want 1", session.opens)
 		}
 
-		mustWrite(t, filepath.Join(tasks.Path, ".gitattributes"), []byte("EXAMPLE-1* filter=custom\n"))
+		testutil.WriteFile(t, filepath.Join(tasks.Path, ".gitattributes"), []byte("EXAMPLE-1* filter=custom\n"))
 		if err := repo.SetLocalConfig("filter.custom.clean", "never-execute-this"); err != nil {
 			t.Fatal(err)
 		}

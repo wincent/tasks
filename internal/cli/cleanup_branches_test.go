@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestCleanupBranchesDefaultsToLocalMainWithoutTaskRecords(t *testing.T) {
@@ -17,14 +19,14 @@ func TestCleanupBranchesDefaultsToLocalMainWithoutTaskRecords(t *testing.T) {
 	commitTasksConfig(t, repo, "prefix: DEV\n")
 	base := fixtureRevision(t, repo, mainRef)
 	for _, name := range []string{"task/dev-7-first", "task/dev-7-second", "task/dev-70", "task/example-7", "other"} {
-		setRef(t, repo, "refs/heads/"+name, base, git.ID{})
+		gittest.PublishRef(t, repo, "refs/heads/"+name, base, git.ID{})
 	}
 	fixtureCreateAndSwitchBranch(t, repo, "task/dev-7-unmerged", "HEAD")
 	tip := commitImplementation(t, root, "unmerged.txt", "not in local main\n")
 	fixtureSwitchBranch(t, repo, "main")
 	writeFixtureLooseRef(t, repo, "refs/remotes/origin/main", tip)
 	writeFixtureSymbolicRef(t, repo, "refs/heads/task/dev-7-alias", "refs/heads/main")
-	systemGit(t, root, "pack-refs", "--all")
+	testutil.RunGit(t, root, "pack-refs", "--all")
 
 	for _, apply := range []bool{false, true} {
 		args, action := []string{"cleanup", "7"}, "Would remove"
@@ -68,36 +70,33 @@ func TestCleanupKeepsLegacyTaskDestination(t *testing.T) {
 	run(t, root, "create", "Parent", "--body", "Land on main")
 	path := strings.TrimSpace(ticket)
 	metadata := filepath.Dir(path)
-	content := strings.Replace(string(uiBytes(t, path)), "Status: open\n", "Status: open\nTopic: "+parent+"\n", 1)
-	writeSafetyFile(t, path, content)
+	content := strings.Replace(string(testutil.ReadFile(t, path)), "Status: open\n", "Status: open\nTopic: "+parent+"\n", 1)
+	testutil.WriteFile(t, path, []byte(content))
 	commitFixtureFiles(t, metadata, "record legacy topic", filepath.Base(path))
 	run(t, root, "archive", "1")
 	dir := filepath.Join("archive", "0")
 	legacy := filepath.Join(dir, "OLD-1 Child.md")
-	systemGit(t, metadata, "mv", filepath.Join(dir, filepath.Base(path)), legacy)
-	systemGit(t, metadata, "commit", "-m", "retain an old implementation prefix")
+	testutil.RunGit(t, metadata, "mv", filepath.Join(dir, filepath.Base(path)), legacy)
+	testutil.RunGit(t, metadata, "commit", "-m", "retain an old implementation prefix")
 	path = filepath.Join(metadata, legacy)
 
 	fixtureCreateAndSwitchBranch(t, repo, child, "HEAD")
 	childTip := commitImplementation(t, root, "child.txt", "child changes\n")
 	fixtureCreateAndSwitchBranch(t, repo, parent, "main")
-	systemGit(t, root, "merge", "--squash", child)
-	systemGit(t, root, "commit", "-m", "squash child")
+	testutil.RunGit(t, root, "merge", "--squash", child)
+	testutil.RunGit(t, root, "commit", "-m", "squash child")
 	parentTip := commitImplementation(t, root, "parent.txt", "parent changes\n")
 	fixtureSwitchBranch(t, repo, "main")
-	systemGit(t, root, "merge", "--squash", parent)
-	systemGit(t, root, "commit", "-m", "squash parent")
+	testutil.RunGit(t, root, "merge", "--squash", parent)
+	testutil.RunGit(t, root, "commit", "-m", "squash parent")
 
-	directory, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	directory := testutil.TempDir(t)
 	worktree := filepath.Join(directory, "parent")
 	fixtureAddWorktree(t, repo, worktree, parent)
 	ignored := filepath.Join(worktree, "ignored.txt")
 	setFixtureConfig(t, repo, "core.excludesFile", filepath.Join(directory, "excludes"))
-	writeSafetyFile(t, filepath.Join(directory, "excludes"), "ignored.txt\n")
-	writeSafetyFile(t, ignored, "preserve me\n")
+	testutil.WriteFile(t, filepath.Join(directory, "excludes"), []byte("ignored.txt\n"))
+	testutil.WriteFile(t, ignored, []byte("preserve me\n"))
 	protect := func(args ...string) {
 		t.Helper()
 		out := run(t, root, args...)
@@ -106,12 +105,12 @@ func TestCleanupKeepsLegacyTaskDestination(t *testing.T) {
 				t.Fatalf("%v did not protect %s:\n%s", args, label, out)
 			}
 		}
-		if got := string(uiBytes(t, ignored)); got != "preserve me\n" {
+		if got := string(testutil.ReadFile(t, ignored)); got != "preserve me\n" {
 			t.Fatal(got)
 		}
 	}
 	protect("cleanup", "2")
-	writeSafetyFile(t, path, strings.Replace(string(uiBytes(t, path)), "Topic: "+parent+"\n", "", 1))
+	testutil.WriteFile(t, path, []byte(strings.Replace(string(testutil.ReadFile(t, path)), "Topic: "+parent+"\n", "", 1)))
 	protect("cleanup", "2", "--apply")
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
@@ -124,7 +123,7 @@ func TestCleanupKeepsLegacyTaskDestination(t *testing.T) {
 		t.Fatalf("child branch moved: %s", got)
 	}
 	// Once no checkout reserves the branch, the committed topic still does.
-	fixtureDetachHead(t, openFixtureRepo(t, worktree))
+	gittest.DetachHead(t, openFixtureRepo(t, worktree))
 	if out := run(t, root, "cleanup", "2", "--apply"); !strings.Contains(out, "Keep branch "+parent+": branch is the recorded destination for OLD-1") {
 		t.Fatal(out)
 	}
@@ -148,8 +147,8 @@ func TestCleanupMatchesRewrittenCommitTrees(t *testing.T) {
 	commitFixtureFiles(t, root, "make one.txt executable", "one.txt")
 	fixtureSwitchBranch(t, repo, "main")
 
-	systemGit(t, root, "merge", "--squash", rewritten)
-	systemGit(t, root, "commit", "-m", "squash the task changes")
+	testutil.RunGit(t, root, "merge", "--squash", rewritten)
+	testutil.RunGit(t, root, "commit", "-m", "squash the task changes")
 	squashTree := fixtureRootTree(t, repo, fixtureRevision(t, repo, mainRef))
 	taskTree := fixtureRootTree(t, repo, fixtureRevision(t, repo, "refs/heads/"+rewritten))
 	if squashTree != taskTree {
@@ -164,7 +163,7 @@ func TestCleanupMatchesRewrittenCommitTrees(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	setRef(t, repo, "refs/heads/"+revert, revertCommit, git.ID{})
+	gittest.PublishRef(t, repo, "refs/heads/"+revert, revertCommit, git.ID{})
 
 	for _, apply := range []bool{false, true} {
 		args, action := []string{"cleanup", "7"}, "Would remove"
@@ -201,7 +200,7 @@ func TestCleanupKeepsBranchesInUse(t *testing.T) {
 	repo, root := fixture(t)
 	base := fixtureRevision(t, repo, mainRef)
 	for _, name := range []string{"task/example-7-current", "task/example-7-rebase", "task/example-7-rebase-update", "task/example-7-bisect", "task/example-7-unused", "task/example-8-running"} {
-		setRef(t, repo, "refs/heads/"+name, base, git.ID{})
+		gittest.PublishRef(t, repo, "refs/heads/"+name, base, git.ID{})
 	}
 	// A task branch checked out at the primary worktree is never removable.
 	fixtureSwitchBranch(t, repo, "task/example-7-current")
@@ -222,9 +221,9 @@ func TestCleanupKeepsBranchesInUse(t *testing.T) {
 	if err := os.Mkdir(rebase, 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeSafetyFile(t, filepath.Join(rebase, "head-name"), "refs/heads/task/example-7-rebase\n")
-	writeSafetyFile(t, filepath.Join(rebase, "update-refs"), "refs/heads/task/example-7-rebase-update\n"+base.String()+"\n"+(git.ID{}).String()+"\n")
-	writeSafetyFile(t, filepath.Join(gitDir, "BISECT_START"), "task/example-7-bisect\n")
+	testutil.WriteFile(t, filepath.Join(rebase, "head-name"), []byte("refs/heads/task/example-7-rebase\n"))
+	testutil.WriteFile(t, filepath.Join(rebase, "update-refs"), []byte("refs/heads/task/example-7-rebase-update\n"+base.String()+"\n"+(git.ID{}).String()+"\n"))
+	testutil.WriteFile(t, filepath.Join(gitDir, "BISECT_START"), []byte("task/example-7-bisect\n"))
 	for _, apply := range []bool{false, true} {
 		args, action := []string{"cleanup"}, "Would remove"
 		if apply {
@@ -256,13 +255,13 @@ func TestCleanupBranchRechecksRefAndCheckout(t *testing.T) {
 	t.Parallel()
 	repo, root := fixture(t)
 	const name = "refs/heads/task/example-7"
-	setRef(t, repo, name, fixtureRevision(t, repo, mainRef), git.ID{})
+	gittest.PublishRef(t, repo, name, fixtureRevision(t, repo, mainRef), git.ID{})
 	ref, err := repo.Reference(name)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tip := commitImplementation(t, root, "main.txt", "another merged commit\n")
-	setRef(t, repo, name, tip, ref.ID)
+	gittest.PublishRef(t, repo, name, tip, ref.ID)
 	target, err := cleanupDestination(repo, "EXAMPLE", "main", 7)
 	if err != nil {
 		t.Fatal(err)
@@ -292,19 +291,16 @@ func TestCleanupUsesCurrentMergeResult(t *testing.T) {
 			repo, root := fixture(t)
 			const branch = "task/example-9"
 			base := commitImplementation(t, root, "feature.txt", "base\n")
-			setRef(t, repo, "refs/heads/"+branch, base, git.ID{})
+			gittest.PublishRef(t, repo, "refs/heads/"+branch, base, git.ID{})
 
 			switch scenario {
 			case "historical-tree":
 				commitImplementation(t, root, "feature.txt", "incoming\n")
-				systemGit(t, root, "revert", "--no-edit", "HEAD")
+				testutil.RunGit(t, root, "revert", "--no-edit", "HEAD")
 			case "conflict":
 				commitImplementation(t, root, "feature.txt", "destination\n")
 			}
-			dir, err := filepath.EvalSymlinks(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
+			dir := testutil.TempDir(t)
 			checkout := filepath.Join(dir, "task")
 			fixtureAddWorktree(t, repo, checkout, branch)
 			commitFixtureFiles(t, checkout, "distinct task history")
@@ -314,10 +310,10 @@ func TestCleanupUsesCurrentMergeResult(t *testing.T) {
 				if err := repo.Checkout(base, tip); err != nil {
 					t.Fatal(err)
 				}
-				setRef(t, repo, mainRef, tip, base)
-				systemGit(t, root, "revert", "--no-edit", "HEAD")
+				gittest.PublishRef(t, repo, mainRef, tip, base)
+				testutil.RunGit(t, root, "revert", "--no-edit", "HEAD")
 			case "ours-strategy", "custom-attribute":
-				systemGit(t, root, "cherry-pick", tip.String())
+				testutil.RunGit(t, root, "cherry-pick", tip.String())
 				commitImplementation(t, root, "unrelated.txt", "different tree\n")
 				if scenario == "ours-strategy" {
 					setFixtureConfig(t, repo, "branch.main.mergeOptions", "-s ours")
@@ -360,7 +356,7 @@ func TestReadBranchReservationRejectsSymlinkFIFOAndDirectory(t *testing.T) {
 	dir := t.TempDir()
 
 	regular := filepath.Join(dir, "head-name")
-	writeSafetyFile(t, regular, "refs/heads/task/example-1\n")
+	testutil.WriteFile(t, regular, []byte("refs/heads/task/example-1\n"))
 	got, err := readBranchReservation(regular)
 	if err != nil || string(got) != "refs/heads/task/example-1\n" {
 		t.Fatalf("regular: %q, %v", got, err)
@@ -409,7 +405,7 @@ func TestReadBranchReservationRejectsSymlinkFIFOAndDirectory(t *testing.T) {
 			repo, root := fixture(t)
 			const branch = "task/example-7-reserved"
 			base := fixtureRevision(t, repo, mainRef)
-			setRef(t, repo, "refs/heads/"+branch, base, git.ID{})
+			gittest.PublishRef(t, repo, "refs/heads/"+branch, base, git.ID{})
 			worktree := filepath.Join(t.TempDir(), "detached")
 			fixtureAddDetachedWorktree(t, repo, worktree, "main")
 			gitDir := fixturePaths(t, openFixtureRepo(t, worktree)).GitDir
@@ -417,7 +413,7 @@ func TestReadBranchReservationRejectsSymlinkFIFOAndDirectory(t *testing.T) {
 			switch kind {
 			case "symlink":
 				target := filepath.Join(t.TempDir(), "secret")
-				writeSafetyFile(t, target, "other-branch\n")
+				testutil.WriteFile(t, target, []byte("other-branch\n"))
 				if err := os.Symlink(target, bisectPath); err != nil {
 					t.Fatal(err)
 				}

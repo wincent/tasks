@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/store"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestListingPartialResultsAndStatusWarnings(t *testing.T) {
@@ -32,14 +34,14 @@ func TestListingPartialResultsAndStatusWarnings(t *testing.T) {
 	conflict := "<<<<<<< HEAD\nStatus: open\n=======\nStatus: blocked\n>>>>>>> incoming\n"
 	commitTaskText(t, repo, conflicted, conflict)
 	broken := filepath.Join(filepath.Dir(path), "EXAMPLE-4 Unrelated malformed.md")
-	writeSafetyFile(t, broken, "# EXAMPLE-4: Unrelated malformed\n\nStatus: invalid\n")
+	testutil.WriteFile(t, broken, []byte("# EXAMPLE-4: Unrelated malformed\n\nStatus: invalid\n"))
 	tasks, err := store.Open(repo)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tasks.Close()
 	head, _ := tasks.Repository.Head()
-	index := uiBytes(t, filepath.Join(tasks.Paths.GitDir, "index"))
+	index := testutil.ReadFile(t, filepath.Join(tasks.Paths.GitDir, "index"))
 	contents := map[string][]byte{}
 	entries, err := os.ReadDir(tasks.Path)
 	if err != nil {
@@ -48,7 +50,7 @@ func TestListingPartialResultsAndStatusWarnings(t *testing.T) {
 	for _, entry := range entries {
 		if entry.Name() != ".git" {
 			name := filepath.Join(tasks.Path, entry.Name())
-			contents[name] = uiBytes(t, name)
+			contents[name] = testutil.ReadFile(t, name)
 		}
 	}
 	for _, args := range [][]string{{"list"}, {"list", "--json"}, {"list", "active", "--verbose"}, {"search", "matching"}, {"search", "matching", "--json"}, nil, {"status"}, {"status", "--json"}} {
@@ -117,24 +119,24 @@ func TestListingPartialResultsAndStatusWarnings(t *testing.T) {
 	fails(t, root, "unresolved merge conflict", "close", "3", "--body", "never")
 	fails(t, root, "unresolved merge conflict", "close", "3", "--body", "must not change status")
 	after, _ := tasks.Repository.Head()
-	if after != head || !bytes.Equal(index, uiBytes(t, filepath.Join(tasks.Paths.GitDir, "index"))) {
+	if after != head || !bytes.Equal(index, testutil.ReadFile(t, filepath.Join(tasks.Paths.GitDir, "index"))) {
 		t.Fatal("queries or rejected mutations changed task HEAD/index")
 	}
 	for name, before := range contents {
-		if !bytes.Equal(before, uiBytes(t, name)) {
+		if !bytes.Equal(before, testutil.ReadFile(t, name)) {
 			t.Fatalf("changed %s", name)
 		}
 	}
 	// Queries remain available during shared-store synchronization, but a
 	// mutation must still refuse the in-progress Git operation.
 	marker := filepath.Join(tasks.Paths.GitDir, "MERGE_HEAD")
-	writeSafetyFile(t, marker, head.ID.String()+"\n")
+	testutil.WriteFile(t, marker, []byte(head.ID.String()+"\n"))
 	out, _, err := invoke(root, "", "list", "--json")
 	if err == nil || !strings.Contains(out, `"number": 1`) || !strings.Contains(out, `"number": 2`) {
 		t.Fatalf("merge hid unrelated records: %s %v", out, err)
 	}
 	fails(t, root, "Git operation in progress", "comment", "1", "--body", "never")
-	if string(uiBytes(t, marker)) != head.ID.String()+"\n" {
+	if string(testutil.ReadFile(t, marker)) != head.ID.String()+"\n" {
 		t.Fatal("query or rejected mutation changed merge state")
 	}
 }
@@ -169,7 +171,7 @@ func TestListingOnlyInvalidRecordsDoesNotClaimEmptyStore(t *testing.T) {
 	t.Parallel()
 	_, root := fixture(t)
 	path := strings.TrimSpace(run(t, root, "create", "Broken", "--body", "requirements"))
-	writeSafetyFile(t, path, "Status: invalid\n")
+	testutil.WriteFile(t, path, []byte("Status: invalid\n"))
 	for _, args := range [][]string{nil, {"list"}, {"search", "broken"}, {"list", "--json"}, {"search", "broken", "--json"}} {
 		out, diagnostic, err := invoke(root, "", args...)
 		if err == nil || ExitCode(err) != 1 || !strings.Contains(err.Error(), path) || diagnostic != "" {
@@ -191,8 +193,8 @@ func TestListingDuplicatesExcludeEveryCopy(t *testing.T) {
 	_, root := fixture(t)
 	path := strings.TrimSpace(run(t, root, "create", "Original", "--body", "requirements"))
 	run(t, root, "create", "Unrelated", "--body", "requirements")
-	writeSafetyFile(t, filepath.Join(filepath.Dir(path), "EXAMPLE-1 A duplicate.md"), "Status: active\n")
-	writeSafetyFile(t, filepath.Join(filepath.Dir(path), "EXAMPLE-1 Z duplicate.md"), "Status: invalid\n")
+	testutil.WriteFile(t, filepath.Join(filepath.Dir(path), "EXAMPLE-1 A duplicate.md"), []byte("Status: active\n"))
+	testutil.WriteFile(t, filepath.Join(filepath.Dir(path), "EXAMPLE-1 Z duplicate.md"), []byte("Status: invalid\n"))
 	for _, args := range [][]string{{"list", "all", "--json"}, {"search", "original", "--json"}, {"status", "--json"}} {
 		out, _, err := invoke(root, "", args...)
 		if err == nil || !strings.Contains(err.Error(), "duplicate EXAMPLE-1") {
@@ -208,10 +210,7 @@ func TestListingDuplicatesExcludeEveryCopy(t *testing.T) {
 
 func TestBareRepoVerboseListingAndSearch(t *testing.T) {
 	t.Parallel()
-	base, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	base := testutil.TempDir(t)
 	container := filepath.Join(base, "bare-container")
 	gitDir := filepath.Join(container, ".git")
 	repo, err := git.Init(gitDir, "", true)
@@ -224,7 +223,7 @@ func TestBareRepoVerboseListingAndSearch(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	seedLocalTasks(t, repo)
+	gittest.SeedLocalTasks(t, repo, "prefix: EXAMPLE\n")
 	baseCommit, err := repo.ResolveCommit(store.Branch)
 	if err != nil {
 		t.Fatal(err)
@@ -244,7 +243,7 @@ func TestBareRepoVerboseListingAndSearch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	setRef(t, repo, store.Branch, tip, baseCommit)
+	gittest.PublishRef(t, repo, store.Branch, tip, baseCommit)
 
 	directory, err := operationState(repo)
 	if err != nil {
@@ -381,7 +380,7 @@ func TestListingArchivedSkipsSessionReadWithoutVerbose(t *testing.T) {
 	directory := stateDirectory(paths)
 
 	// Without --verbose, archived tasks must not open claim-N.json.
-	writeSafetyFile(t, taskSessionPath(directory, 1), "{not json")
+	testutil.WriteFile(t, taskSessionPath(directory, 1), []byte("{not json"))
 	out := run(t, root, "list", "all", "--include-archived")
 	if !strings.Contains(out, "EXAMPLE-1\tclosed\tArchived task (archived)") {
 		t.Fatalf("list all --include-archived = %q", out)
@@ -436,7 +435,7 @@ func TestListingScopesStatusAndSkipsStatusWhenEmpty(t *testing.T) {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
-		writeSafetyFile(t, filepath.Join(dir, "hidden.txt"), "hidden\n")
+		testutil.WriteFile(t, filepath.Join(dir, "hidden.txt"), []byte("hidden\n"))
 		if err := os.Chmod(dir, 0); err != nil {
 			t.Fatal(err)
 		}
@@ -448,9 +447,9 @@ func TestListingScopesStatusAndSkipsStatusWhenEmpty(t *testing.T) {
 
 	// Dirty the root task and add an untracked root task; non-archived listing
 	// skips storage/ and archive/ while still displaying (M) and (?) markers.
-	writeSafetyFile(t, firstPath, string(uiBytes(t, firstPath))+"\nlocal edit\n")
+	testutil.WriteFile(t, firstPath, []byte(string(testutil.ReadFile(t, firstPath))+"\nlocal edit\n"))
 	untrackedPath := filepath.Join(tasks.Path, "EXAMPLE-3 Untracked task.md")
-	writeSafetyFile(t, untrackedPath, "# EXAMPLE-3: Untracked task\n\nStatus: open\n")
+	testutil.WriteFile(t, untrackedPath, []byte("# EXAMPLE-3: Untracked task\n\nStatus: open\n"))
 
 	out := run(t, root, "list")
 	if !strings.Contains(out, "EXAMPLE-1\topen\tOpen task (M)") {
@@ -463,7 +462,7 @@ func TestListingScopesStatusAndSkipsStatusWhenEmpty(t *testing.T) {
 	// Listing with --include-archived inspects archive/0 for EXAMPLE-2 while
 	// still skipping storage/ and unrelated archive/1000.
 	archivedPath := filepath.Join(tasks.Path, "archive", "0", "EXAMPLE-2 Archived task.md")
-	writeSafetyFile(t, archivedPath, string(uiBytes(t, archivedPath))+"\narchived edit\n")
+	testutil.WriteFile(t, archivedPath, []byte(string(testutil.ReadFile(t, archivedPath))+"\narchived edit\n"))
 	out, diagnostic, err := invoke(root, "", "list", "all", "--include-archived")
 	// archive/1000 is unreadable during Scan(includeArchived=true) (reported as
 	// incomplete results), while printTaskListing itself still renders EXAMPLE-2
@@ -492,8 +491,8 @@ func TestListingScopesStatusAndSkipsStatusWhenEmpty(t *testing.T) {
 	// tasks index, `list closed` (0 selected) and `search "no match"` succeed
 	// without calling StatusPaths.
 	indexPath := filepath.Join(tasks.Paths.GitDir, "index")
-	indexBackup := uiBytes(t, indexPath)
-	writeSafetyFile(t, indexPath, "CORRUPT-INDEX")
+	indexBackup := testutil.ReadFile(t, indexPath)
+	testutil.WriteFile(t, indexPath, []byte("CORRUPT-INDEX"))
 	t.Cleanup(func() { os.WriteFile(indexPath, indexBackup, 0600) })
 
 	out, diagnostic, err = invoke(root, "", "list", "done")
@@ -554,7 +553,7 @@ func TestListWideSelectionPreservesMarkersAndStorageExclusion(t *testing.T) {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
-		writeSafetyFile(t, filepath.Join(dir, "hidden.txt"), "hidden\n")
+		testutil.WriteFile(t, filepath.Join(dir, "hidden.txt"), []byte("hidden\n"))
 		if err := os.Chmod(dir, 0); err != nil {
 			t.Fatal(err)
 		}
@@ -565,11 +564,11 @@ func TestListWideSelectionPreservesMarkersAndStorageExclusion(t *testing.T) {
 	}
 
 	dirtyRoot := filepath.Join(tasks.Path, "EXAMPLE-5 Open 5.md")
-	writeSafetyFile(t, dirtyRoot, string(uiBytes(t, dirtyRoot))+"\nlocal edit\n")
+	testutil.WriteFile(t, dirtyRoot, []byte(string(testutil.ReadFile(t, dirtyRoot))+"\nlocal edit\n"))
 	untrackedRoot := filepath.Join(tasks.Path, "EXAMPLE-500 Untracked.md")
-	writeSafetyFile(t, untrackedRoot, "# EXAMPLE-500: Untracked\n\nStatus: open\n")
+	testutil.WriteFile(t, untrackedRoot, []byte("# EXAMPLE-500: Untracked\n\nStatus: open\n"))
 	dirtyArchived := filepath.Join(tasks.Path, "archive", "0", "EXAMPLE-105 Archived 105.md")
-	writeSafetyFile(t, dirtyArchived, string(uiBytes(t, dirtyArchived))+"\narchived edit\n")
+	testutil.WriteFile(t, dirtyArchived, []byte(string(testutil.ReadFile(t, dirtyArchived))+"\narchived edit\n"))
 
 	// Wide root listing (> 64 root tasks) skips unreadable storage/ and archive/1000.
 	out := run(t, root, "list")

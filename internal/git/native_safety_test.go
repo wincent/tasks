@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func indexFixture(t *testing.T, file string, version uint32, extension string, id ID) {
@@ -58,7 +60,7 @@ func indexFixture(t *testing.T, file string, version uint32, extension string, i
 	}
 	sum := sha1.Sum(b.Bytes())
 	b.Write(sum[:])
-	writeFile(t, file, b.Bytes())
+	testutil.WriteFile(t, file, b.Bytes())
 }
 
 func TestNativeIndexVersionFourPreservation(t *testing.T) {
@@ -78,16 +80,16 @@ func TestNativeIndexVersionFourPreservation(t *testing.T) {
 	if err != nil || len(before) != 2 || !before[0].AssumeValid || !before[1].SkipWorktree {
 		t.Fatalf("%+v %v", before, err)
 	}
-	original := readFile(t, real)
+	original := testutil.ReadFile(t, real)
 	isolated := filepath.Join(paths.GitDir, "isolated")
-	writeFile(t, isolated, original)
+	testutil.WriteFile(t, isolated, original)
 	if err := r.EditIndexFile(isolated, ID{}, []TreeEdit{{Path: "z-task", ID: id, Mode: 0100644}}); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(original, readFile(t, real)) {
+	if !bytes.Equal(original, testutil.ReadFile(t, real)) {
 		t.Fatal("changed real index")
 	}
-	if version := binary.BigEndian.Uint32(readFile(t, isolated)[4:8]); version != 4 {
+	if version := binary.BigEndian.Uint32(testutil.ReadFile(t, isolated)[4:8]); version != 4 {
 		t.Fatalf("downgraded v4 to %d", version)
 	}
 	if err := os.Rename(isolated, real); err != nil {
@@ -111,16 +113,16 @@ func TestNativeIndexUnsupportedFormatsPreserveBytes(t *testing.T) {
 			paths, _ := r.Paths()
 			real := filepath.Join(paths.GitDir, "index")
 			indexFixture(t, real, tc.version, tc.extension, ID{})
-			before := readFile(t, real)
+			before := testutil.ReadFile(t, real)
 			if _, err := r.IndexEntries(); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("%v", err)
 			}
 			isolated := filepath.Join(paths.GitDir, "isolated")
-			writeFile(t, isolated, before)
+			testutil.WriteFile(t, isolated, before)
 			if err := r.EditIndexFile(isolated, ID{}, nil); err == nil {
 				t.Fatal("edited unsupported index")
 			}
-			if !bytes.Equal(before, readFile(t, real)) || !bytes.Equal(before, readFile(t, isolated)) {
+			if !bytes.Equal(before, testutil.ReadFile(t, real)) || !bytes.Equal(before, testutil.ReadFile(t, isolated)) {
 				t.Fatal("changed unsupported index")
 			}
 		})

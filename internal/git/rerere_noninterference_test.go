@@ -67,12 +67,12 @@ func assertNativeMergeNeverInterferesWithRerere(t *testing.T, mode string) {
 	if err := os.MkdirAll(entry, 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(entry, "preimage"), []byte("<<<<<<<\nleft\n=======\nright\n>>>>>>>\n"))
-	writeFile(t, filepath.Join(entry, "postimage"), []byte("tempting remembered resolution\n"))
-	writeFile(t, filepath.Join(entry, "thisimage"), []byte("do not update\n"))
-	writeFile(t, filepath.Join(paths.GitDir, "MERGE_RR"), []byte("existing manual rerere state\x00"))
-	before, config := testutil.SnapshotTree(t, cache), readFile(t, filepath.Join(paths.CommonDir, "config"))
-	beforeIndex := readFile(t, filepath.Join(paths.GitDir, "index"))
+	testutil.WriteFile(t, filepath.Join(entry, "preimage"), []byte("<<<<<<<\nleft\n=======\nright\n>>>>>>>\n"))
+	testutil.WriteFile(t, filepath.Join(entry, "postimage"), []byte("tempting remembered resolution\n"))
+	testutil.WriteFile(t, filepath.Join(entry, "thisimage"), []byte("do not update\n"))
+	testutil.WriteFile(t, filepath.Join(paths.GitDir, "MERGE_RR"), []byte("existing manual rerere state\x00"))
+	before, config := testutil.SnapshotTree(t, cache), testutil.ReadFile(t, filepath.Join(paths.CommonDir, "config"))
+	beforeIndex := testutil.ReadFile(t, filepath.Join(paths.GitDir, "index"))
 	_, err = repo.MergeCleanIntoIndex(right)
 	if !errors.Is(err, ErrMergeConflict) || strings.Contains(err.Error(), "preimage") {
 		t.Fatalf("%v", err)
@@ -80,16 +80,16 @@ func assertNativeMergeNeverInterferesWithRerere(t *testing.T, mode string) {
 	if !reflect.DeepEqual(before, testutil.SnapshotTree(t, cache)) {
 		t.Fatal("modified rerere cache")
 	}
-	if string(readFile(t, filepath.Join(paths.GitDir, "MERGE_RR"))) != "existing manual rerere state\x00" {
+	if string(testutil.ReadFile(t, filepath.Join(paths.GitDir, "MERGE_RR"))) != "existing manual rerere state\x00" {
 		t.Fatal("modified manual rerere state")
 	}
-	if !bytes.Equal(config, readFile(t, filepath.Join(paths.CommonDir, "config"))) {
+	if !bytes.Equal(config, testutil.ReadFile(t, filepath.Join(paths.CommonDir, "config"))) {
 		t.Fatal("modified user configuration")
 	}
-	if content := string(readFile(t, filepath.Join(root, "content.txt"))); content != "left\n" {
+	if content := string(testutil.ReadFile(t, filepath.Join(root, "content.txt"))); content != "left\n" {
 		t.Fatalf("modified worktree: %q", content)
 	}
-	if !bytes.Equal(beforeIndex, readFile(t, filepath.Join(paths.GitDir, "index"))) {
+	if !bytes.Equal(beforeIndex, testutil.ReadFile(t, filepath.Join(paths.GitDir, "index"))) {
 		t.Fatal("modified index")
 	}
 	expectRef(t, repo, "refs/heads/main", left)

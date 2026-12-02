@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 )
 
 func TestParseConfigValid(t *testing.T) {
@@ -176,7 +177,7 @@ func TestLoadConfigValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publish(t, repo, Branch, emptyCommit, git.ID{})
+	gittest.PublishRef(t, repo, Branch, emptyCommit, git.ID{})
 	if _, err := LoadConfig(repo); err == nil || !strings.Contains(err.Error(), ".tasks.yml is missing from refs/heads/tasks") {
 		t.Fatalf("missing .tasks.yml: %v", err)
 	}
@@ -194,7 +195,7 @@ func TestLoadConfigValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publish(t, repo, Branch, symlinkCommit, emptyCommit)
+	gittest.PublishRef(t, repo, Branch, symlinkCommit, emptyCommit)
 	if _, err := LoadConfig(repo); err == nil || !strings.Contains(err.Error(), ".tasks.yml on refs/heads/tasks must be a regular file") {
 		t.Fatalf("symlink .tasks.yml: %v", err)
 	}
@@ -212,7 +213,7 @@ func TestLoadConfigValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publish(t, repo, Branch, cfgCommit, symlinkCommit)
+	gittest.PublishRef(t, repo, Branch, cfgCommit, symlinkCommit)
 	cfg, err := LoadConfig(repo)
 	if err != nil {
 		t.Fatalf("valid .tasks.yml: %v", err)
@@ -251,7 +252,7 @@ func TestOrphanHistoryCheckUsesDefaultTargetBranch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publish(t, repo, "refs/heads/master", master, git.ID{})
+	gittest.PublishRef(t, repo, "refs/heads/master", master, git.ID{})
 
 	// Make refs/heads/tasks descend from master with default_target_branch: master.
 	cfgBlob, err := repo.WriteBlob([]byte("prefix: DEMO\ndefault_target_branch: master\n"))
@@ -266,7 +267,7 @@ func TestOrphanHistoryCheckUsesDefaultTargetBranch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publish(t, repo, Branch, shared, git.ID{})
+	gittest.PublishRef(t, repo, Branch, shared, git.ID{})
 
 	if _, err := Inspect(repo, "DEMO"); err == nil || !strings.Contains(err.Error(), "tasks shares implementation history with master") {
 		t.Fatalf("Inspect shared with master: %v", err)
@@ -285,7 +286,7 @@ func TestOrphanHistoryCheckUsesDefaultTargetBranch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publish(t, repo, Branch, orphan, shared)
+	gittest.PublishRef(t, repo, Branch, orphan, shared)
 
 	withSession(t, repo, func(session *Session) {
 		opened, err := session.Ensure()
@@ -296,14 +297,14 @@ func TestOrphanHistoryCheckUsesDefaultTargetBranch(t *testing.T) {
 	})
 
 	// Open also checks independence against master (not main).
-	publish(t, repo, "refs/heads/master", orphan, master)
+	gittest.PublishRef(t, repo, "refs/heads/master", orphan, master)
 	if opened, err := Open(repo); err == nil || !strings.Contains(err.Error(), "tasks shares implementation history with master") {
 		if opened != nil {
 			opened.Close()
 		}
 		t.Fatalf("Open shared with master: %v", err)
 	}
-	publish(t, repo, "refs/heads/master", master, orphan)
+	gittest.PublishRef(t, repo, "refs/heads/master", master, orphan)
 	opened, err := Open(repo)
 	if err != nil {
 		t.Fatalf("Open independent from master: %v", err)

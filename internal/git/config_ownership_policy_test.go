@@ -28,7 +28,7 @@ func TestCommandOwnershipPolicyRejectedBeforeOpenAndInit(t *testing.T) {
 		t.Fatal(err)
 	}
 	config := filepath.Join(paths.CommonDir, "config")
-	before := readFile(t, config)
+	before := testutil.ReadFile(t, config)
 	for _, mode := range []string{"counted-empty", "counted-star", "counted-path", "old-empty", "new-empty", "old-nil", "new-nil", "nested-reset", "nested-nil", "parameter-nested"} {
 		t.Run(mode, func(t *testing.T) {
 			injectConfiguration(t)
@@ -92,7 +92,7 @@ func TestCommandOwnershipPolicyRejectedBeforeOpenAndInit(t *testing.T) {
 			if got, err := original.Config("tasktool.value"); err != nil || got != "local" {
 				t.Fatal("policy check changed another handle", got, err)
 			}
-			if !bytes.Equal(before, readFile(t, config)) {
+			if !bytes.Equal(before, testutil.ReadFile(t, config)) {
 				t.Fatal("policy check changed local configuration")
 			}
 		})

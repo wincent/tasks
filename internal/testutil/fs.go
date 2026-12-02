@@ -8,6 +8,36 @@ import (
 	"time"
 )
 
+// TempDir returns a temporary directory whose symlinks have been resolved,
+// matching canonical paths reported by Git and libgit2 on platforms where
+// TMPDIR contains symlinks (such as /var -> /private/var on macOS).
+func TempDir(t testing.TB) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// WriteFile writes data to path with 0600 permissions and fails t on error.
+func WriteFile(t testing.TB, path string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ReadFile reads and returns the contents of path, failing t on error.
+func ReadFile(t testing.TB, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
 // HasLiteralEntry reports whether dir directly contains an entry whose exact
 // name matches name, without case-folding.
 func HasLiteralEntry(t testing.TB, dir, name string) bool {

@@ -9,7 +9,9 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/store"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestMergeKeepsCheckoutUsedAsRecordedDestination(t *testing.T) {
@@ -21,29 +23,26 @@ func TestMergeKeepsCheckoutUsedAsRecordedDestination(t *testing.T) {
 			const branch = "task/example-1"
 			run(t, root, "create", "Parent", "--body", "Merge into main")
 			path := strings.TrimSpace(run(t, root, "create", "Child", "--body", "Uses a legacy destination"))
-			content := string(uiBytes(t, path))
-			writeSafetyFile(t, path, strings.Replace(content, "Status: open\n", "Status: open\nTopic: "+branch+"\n", 1))
+			content := string(testutil.ReadFile(t, path))
+			testutil.WriteFile(t, path, []byte(strings.Replace(content, "Status: open\n", "Status: open\nTopic: "+branch+"\n", 1)))
 			commitFixtureFiles(t, filepath.Dir(path), "record a dependent topic", filepath.Base(path))
 
 			if dirty {
-				writeSafetyFile(t, path, content)
+				testutil.WriteFile(t, path, []byte(content))
 			}
 
-			dir, err := filepath.EvalSymlinks(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
+			dir := testutil.TempDir(t)
 			checkout := filepath.Join(dir, "task")
 			fixtureAddBranchWorktree(t, repo, branch, checkout, "main")
 			commitImplementation(t, checkout, ".gitignore", "ignored.txt\n")
 			ignored := filepath.Join(checkout, "ignored.txt")
-			writeSafetyFile(t, ignored, "preserve me\n")
+			testutil.WriteFile(t, ignored, []byte("preserve me\n"))
 			out, diagnostic, err := invoke(root, "", "merge", "1")
 			if err != nil || !strings.Contains(out, "merged into local main") ||
 				!strings.Contains(diagnostic, "recorded destination for EXAMPLE-2") {
 				t.Fatalf("merge: %v\n%s\n%s", err, out, diagnostic)
 			}
-			if got := string(uiBytes(t, ignored)); got != "preserve me\n" {
+			if got := string(testutil.ReadFile(t, ignored)); got != "preserve me\n" {
 				t.Fatal(got)
 			}
 		})
@@ -59,10 +58,10 @@ func TestCleanupRejectsRetargetAfterDestinationSelection(t *testing.T) {
 			const branch = "task/example-1"
 			const refName = "refs/heads/" + branch
 			ticket := strings.TrimSpace(run(t, root, "create", "Land on a topic", "--topic", "before", "--body", "Implementation"))
-			setRef(t, repo, "refs/heads/after", fixtureRevision(t, repo, mainRef), git.ID{})
+			gittest.PublishRef(t, repo, "refs/heads/after", fixtureRevision(t, repo, mainRef), git.ID{})
 			tip := commitImplementation(t, root, "feature.txt", "task work\n")
-			setRef(t, repo, "refs/heads/before", tip, git.ID{})
-			setRef(t, repo, refName, tip, git.ID{})
+			gittest.PublishRef(t, repo, "refs/heads/before", tip, git.ID{})
+			gittest.PublishRef(t, repo, refName, tip, git.ID{})
 
 			ref, err := repo.Reference(refName)
 			if err != nil {
@@ -93,7 +92,7 @@ func TestCleanupRejectsRetargetAfterDestinationSelection(t *testing.T) {
 			}
 
 			// Direct Git commits do not honor the task lock.
-			writeSafetyFile(t, ticket, strings.Replace(string(uiBytes(t, ticket)), "Topic: before\n", "Topic: after\n", 1))
+			testutil.WriteFile(t, ticket, []byte(strings.Replace(string(testutil.ReadFile(t, ticket)), "Topic: before\n", "Topic: after\n", 1)))
 			commitFixtureFiles(t, filepath.Dir(ticket), "retarget task", filepath.Base(ticket))
 			if removal == "worktree" {
 				err = cleanMerged(repo, entry, root, "EXAMPLE", "main", target, true)
@@ -108,7 +107,7 @@ func TestCleanupRejectsRetargetAfterDestinationSelection(t *testing.T) {
 				t.Errorf("branch changed: %+v, %v", actual, err)
 			}
 			if removal == "worktree" {
-				if got := string(uiBytes(t, filepath.Join(entry.Paths.WorkDir, "feature.txt"))); got != "task work\n" {
+				if got := string(testutil.ReadFile(t, filepath.Join(entry.Paths.WorkDir, "feature.txt"))); got != "task work\n" {
 					t.Errorf("worktree content changed: %q", got)
 				}
 			}
@@ -122,9 +121,9 @@ func TestCleanupProtectsWorkingOnlyDestination(t *testing.T) {
 
 	const branch = "task/example-2"
 	path := strings.TrimSpace(run(t, root, "create", "Child", "--body", "Will use a legacy destination"))
-	content := string(uiBytes(t, path))
-	writeSafetyFile(t, path, strings.Replace(content, "Status: open\n", "Status: open\nTopic: "+branch+"\n", 1))
-	setRef(t, repo, "refs/heads/"+branch, fixtureRevision(t, repo, mainRef), git.ID{})
+	content := string(testutil.ReadFile(t, path))
+	testutil.WriteFile(t, path, []byte(strings.Replace(content, "Status: open\n", "Status: open\nTopic: "+branch+"\n", 1)))
+	gittest.PublishRef(t, repo, "refs/heads/"+branch, fixtureRevision(t, repo, mainRef), git.ID{})
 	if out := run(t, root, "cleanup", "--apply"); !strings.Contains(out, "recorded destination for EXAMPLE-1") {
 		t.Fatal(out)
 	}
@@ -142,22 +141,19 @@ func TestCleanupPreviewReusesDestinationsAcrossMultipleBranches(t *testing.T) {
 	run(t, root, "create", "Removable", "--body", "Merged into main")
 	childPath := strings.TrimSpace(run(t, root, "create", "Child", "--body", "Uses protected branch"))
 	run(t, root, "create", "Pending", "--body", "Has unmerged commits")
-	content := string(uiBytes(t, childPath))
-	writeSafetyFile(t, childPath, strings.Replace(content, "Status: open\n", "Status: open\nTopic: "+protected+"\n", 1))
+	content := string(testutil.ReadFile(t, childPath))
+	testutil.WriteFile(t, childPath, []byte(strings.Replace(content, "Status: open\n", "Status: open\nTopic: "+protected+"\n", 1)))
 	commitFixtureFiles(t, filepath.Dir(childPath), "record protected destination", filepath.Base(childPath))
 
 	base := fixtureRevision(t, repo, mainRef)
 	for _, branch := range []string{protected, removableA, removableB} {
-		setRef(t, repo, "refs/heads/"+branch, base, git.ID{})
+		gittest.PublishRef(t, repo, "refs/heads/"+branch, base, git.ID{})
 	}
 	fixtureCreateAndSwitchBranch(t, repo, unmerged, "HEAD")
 	commitImplementation(t, root, "unmerged.txt", "pending work\n")
 	fixtureSwitchBranch(t, repo, "main")
 
-	worktreeDir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	worktreeDir := testutil.TempDir(t)
 	wt := filepath.Join(worktreeDir, "example-2")
 	fixtureAddWorktree(t, repo, wt, removableA)
 
@@ -181,7 +177,7 @@ func TestCleanupPassCachesDestinationTips(t *testing.T) {
 		t.Parallel()
 		repo, root := fixture(t)
 		initial := fixtureRevision(t, repo, mainRef)
-		setRef(t, repo, "refs/heads/topic", initial, git.ID{})
+		gittest.PublishRef(t, repo, "refs/heads/topic", initial, git.ID{})
 
 		pass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main"}
 		defer pass.close()
@@ -205,7 +201,7 @@ func TestCleanupPassCachesDestinationTips(t *testing.T) {
 		if _, err := pass.tip("missing"); err == nil {
 			t.Fatal("expected error for missing destination")
 		}
-		setRef(t, repo, "refs/heads/missing", next, git.ID{})
+		gittest.PublishRef(t, repo, "refs/heads/missing", next, git.ID{})
 		if _, err := pass.tip("missing"); err == nil {
 			t.Fatal("expected cached error for missing destination")
 		}
@@ -215,7 +211,7 @@ func TestCleanupPassCachesDestinationTips(t *testing.T) {
 		t.Parallel()
 		repo, root := fixture(t)
 		initial := fixtureRevision(t, repo, mainRef)
-		setRef(t, repo, "refs/heads/topic", initial, git.ID{})
+		gittest.PublishRef(t, repo, "refs/heads/topic", initial, git.ID{})
 
 		pass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main", apply: true}
 		defer pass.close()
@@ -236,22 +232,22 @@ func TestCleanupPassCachesDestinationTips(t *testing.T) {
 		if _, err := pass.tip("missing"); err == nil {
 			t.Fatal("expected error for missing destination")
 		}
-		setRef(t, repo, "refs/heads/missing", next, git.ID{})
+		gittest.PublishRef(t, repo, "refs/heads/missing", next, git.ID{})
 		if fresh, err := pass.tip("missing"); err != nil || fresh != next {
 			t.Fatalf("fresh missing tip after creation = %s, %v; want %s", fresh, err, next)
 		}
 
 		// Simulate a destination branch rewinding mid-pass between two candidates.
-		setRef(t, repo, "refs/heads/topic", next, initial)
-		setRef(t, repo, "refs/heads/task/example-1", next, git.ID{})
-		setRef(t, repo, "refs/heads/task/example-2", next, git.ID{})
+		gittest.PublishRef(t, repo, "refs/heads/topic", next, initial)
+		gittest.PublishRef(t, repo, "refs/heads/task/example-1", next, git.ID{})
+		gittest.PublishRef(t, repo, "refs/heads/task/example-2", next, git.ID{})
 		meta := fixtureRevision(t, repo, store.Branch)
 		target := cleanupTarget{destination: "topic", metadata: meta}
 
 		if err := cleanMergedBranch(repo, "refs/heads/task/example-1", git.Reference{ID: next}, nil, "EXAMPLE", "main", target, true, pass); err != nil {
 			t.Fatalf("clean first merged branch: %v", err)
 		}
-		setRef(t, repo, "refs/heads/topic", initial, next)
+		gittest.PublishRef(t, repo, "refs/heads/topic", initial, next)
 		if fresh, err := pass.tip("topic"); err != nil || fresh != initial {
 			t.Fatalf("fresh topic tip after rewind = %s, %v; want %s", fresh, err, initial)
 		}
@@ -275,14 +271,14 @@ func TestCleanupRejectsAssumeValidSkipWorktreeAndSubmodule(t *testing.T) {
 		{
 			name: "assume-unchanged",
 			prep: func(t *testing.T, _ *git.Repository, wt string) {
-				systemGit(t, wt, "update-index", "--assume-unchanged", "file.txt")
+				testutil.RunGit(t, wt, "update-index", "--assume-unchanged", "file.txt")
 			},
 			want: "assume-unchanged index entry",
 		},
 		{
 			name: "skip-worktree",
 			prep: func(t *testing.T, _ *git.Repository, wt string) {
-				systemGit(t, wt, "update-index", "--skip-worktree", "file.txt")
+				testutil.RunGit(t, wt, "update-index", "--skip-worktree", "file.txt")
 			},
 			want: "skip-worktree",
 		},
@@ -290,11 +286,11 @@ func TestCleanupRejectsAssumeValidSkipWorktreeAndSubmodule(t *testing.T) {
 			name: "submodule",
 			prep: func(t *testing.T, repo *git.Repository, wt string) {
 				sub := fixtureRevision(t, repo, mainRef)
-				systemGit(t, wt, "update-index", "--add", "--cacheinfo", "160000,"+sub.String()+",submod")
-				systemGit(t, wt, "commit", "-m", "add submodule")
+				testutil.RunGit(t, wt, "update-index", "--add", "--cacheinfo", "160000,"+sub.String()+",submod")
+				testutil.RunGit(t, wt, "commit", "-m", "add submodule")
 				// Advance main to include the submodule commit so cleanup reaches index inspection.
 				tip := fixtureRevision(t, repo, "refs/heads/task/example-1")
-				setRef(t, repo, mainRef, tip, sub)
+				gittest.PublishRef(t, repo, mainRef, tip, sub)
 			},
 			want: "submodule",
 		},
@@ -304,10 +300,7 @@ func TestCleanupRejectsAssumeValidSkipWorktreeAndSubmodule(t *testing.T) {
 			repo, root := fixture(t)
 			commitImplementation(t, root, "file.txt", "hello\n")
 			const branch = "task/example-1"
-			dir, err := filepath.EvalSymlinks(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
+			dir := testutil.TempDir(t)
 			wt := filepath.Join(dir, "task")
 			fixtureAddBranchWorktree(t, repo, branch, wt, "main")
 			tc.prep(t, repo, wt)
@@ -327,7 +320,7 @@ func TestCleanupApplyCachesCommittedTopicsAndRechecksDirtyAndNewCommits(t *testi
 	ticket2 := strings.TrimSpace(run(t, root, "create", "Second", "--body", "Another task"))
 	base := fixtureRevision(t, repo, mainRef)
 	for _, branch := range []string{"task/example-1", "task/example-2", "task/example-3", "task/example-4"} {
-		setRef(t, repo, "refs/heads/"+branch, base, git.ID{})
+		gittest.PublishRef(t, repo, "refs/heads/"+branch, base, git.ID{})
 	}
 
 	pass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main", apply: true}
@@ -344,19 +337,19 @@ func TestCleanupApplyCachesCommittedTopicsAndRechecksDirtyAndNewCommits(t *testi
 	}
 
 	// Uncommitted working-tree topic edit is detected immediately without rescanning committed trees.
-	orig1 := string(uiBytes(t, ticket1))
-	writeSafetyFile(t, ticket1, strings.Replace(orig1, "Status: open\n", "Status: open\nTopic: task/example-3\n", 1))
+	orig1 := string(testutil.ReadFile(t, ticket1))
+	testutil.WriteFile(t, ticket1, []byte(strings.Replace(orig1, "Status: open\n", "Status: open\nTopic: task/example-3\n", 1)))
 	if err := pass.requireUnrecordedDestinationForApply(meta1, "refs/heads/task/example-3"); err == nil || !strings.Contains(err.Error(), "recorded destination for EXAMPLE-1") {
 		t.Fatalf("expected dirty working-tree topic protection, got %v", err)
 	}
 	if pass.committedTopicScans != 1 {
 		t.Fatalf("committedTopicScans after dirty edit = %d, want 1", pass.committedTopicScans)
 	}
-	writeSafetyFile(t, ticket1, orig1)
+	testutil.WriteFile(t, ticket1, []byte(orig1))
 
 	// A new commit on refs/heads/tasks misses the OID-keyed cache and detects the newly recorded topic.
-	orig2 := string(uiBytes(t, ticket2))
-	writeSafetyFile(t, ticket2, strings.Replace(orig2, "Status: open\n", "Status: open\nTopic: task/example-4\n", 1))
+	orig2 := string(testutil.ReadFile(t, ticket2))
+	testutil.WriteFile(t, ticket2, []byte(strings.Replace(orig2, "Status: open\n", "Status: open\nTopic: task/example-4\n", 1)))
 	commitFixtureFiles(t, filepath.Dir(ticket2), "record destination during cleanup", filepath.Base(ticket2))
 	meta2 := fixtureRevision(t, repo, store.Branch)
 	if meta2 == meta1 {
@@ -379,12 +372,9 @@ func TestCleanupApplyFreshCheckoutsReusesUnchangedAndDetectsMutations(t *testing
 	repo, root := fixture(t)
 	base := fixtureRevision(t, repo, mainRef)
 	for _, branch := range []string{"task/example-1", "task/example-2", "task/example-3"} {
-		setRef(t, repo, "refs/heads/"+branch, base, git.ID{})
+		gittest.PublishRef(t, repo, "refs/heads/"+branch, base, git.ID{})
 	}
-	dir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	dir := testutil.TempDir(t)
 	wt1 := filepath.Join(dir, "wt1")
 	fixtureAddWorktree(t, repo, wt1, "task/example-1")
 
@@ -468,11 +458,8 @@ func TestCleanupUncheckedOutDestinationIsolation(t *testing.T) {
 		repo, root := fixture(t)
 		base := fixtureRevision(t, repo, mainRef)
 		run(t, root, "create", "Deliver", "--topic", topic, "--body", "Squashed onto unchecked-out topic.")
-		setRef(t, repo, "refs/heads/"+topic, base, git.ID{})
-		dir, err := filepath.EvalSymlinks(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
+		gittest.PublishRef(t, repo, "refs/heads/"+topic, base, git.ID{})
+		dir := testutil.TempDir(t)
 		wt := filepath.Join(dir, "task")
 		fixtureAddBranchWorktree(t, repo, taskBranch, wt, topic)
 		impl := commitImplementation(t, wt, "delivery.txt", "done\n")
@@ -485,7 +472,7 @@ func TestCleanupUncheckedOutDestinationIsolation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		setRef(t, repo, "refs/heads/"+topic, squashed, base)
+		gittest.PublishRef(t, repo, "refs/heads/"+topic, squashed, base)
 		return repo, root, wt
 	}
 
@@ -493,7 +480,7 @@ func TestCleanupUncheckedOutDestinationIsolation(t *testing.T) {
 		t.Parallel()
 		repo, root, wt := setupSquashedUncheckedOut(t)
 		common := filepath.Join(root, ".git")
-		writeSafetyFile(t, filepath.Join(common, "topic-policy"), "[merge]\n\trenames = false\n")
+		testutil.WriteFile(t, filepath.Join(common, "topic-policy"), []byte("[merge]\n\trenames = false\n"))
 		setFixtureConfig(t, repo, "includeIf.onbranch:release/.path", "topic-policy")
 
 		for _, args := range [][]string{{"cleanup"}, {"cleanup", "--apply"}} {
@@ -525,10 +512,7 @@ func TestCleanupUncheckedOutDestinationIsolation(t *testing.T) {
 				setFixtureConfig(t, repo, "extensions.worktreeConfig", "true")
 				callerDir := root
 				if linked {
-					dir, err := filepath.EvalSymlinks(t.TempDir())
-					if err != nil {
-						t.Fatal(err)
-					}
+					dir := testutil.TempDir(t)
 					callerDir = filepath.Join(dir, "caller")
 					fixtureAddBranchWorktree(t, repo, "caller-branch", callerDir, "main")
 				}
@@ -559,7 +543,7 @@ func TestCleanupUncheckedOutDestinationIsolation(t *testing.T) {
 		// Commit .gitattributes on main (caller's branch/index) AND write an
 		// uncommitted .gitattributes in caller's working directory.
 		commitImplementation(t, root, ".gitattributes", "delivery.txt merge=custom\n")
-		writeSafetyFile(t, filepath.Join(root, ".gitattributes"), "* merge=union\n")
+		testutil.WriteFile(t, filepath.Join(root, ".gitattributes"), []byte("* merge=union\n"))
 
 		preview := run(t, root, "cleanup")
 		for _, want := range []string{"Would remove " + wt, "Would remove branch " + taskBranch} {
@@ -594,28 +578,28 @@ func TestDestinationChangesAndRequireCleanAuditErrors(t *testing.T) {
 
 	// Staged-only change is permitted by destinationChanges (returning staged=true)
 	// and rejected by requireClean.
-	writeSafetyFile(t, filepath.Join(root, "staged.txt"), "staged\n")
-	stageFixtureFiles(t, repo, "staged.txt")
+	testutil.WriteFile(t, filepath.Join(root, "staged.txt"), []byte("staged\n"))
+	gittest.StageFiles(t, repo, "staged.txt")
 	if staged, err := destinationChanges(repo, destination("main")); err != nil || !staged {
 		t.Fatalf("staged destinationChanges = %v, %v; want true, nil", staged, err)
 	}
 	if err := requireClean(repo); err == nil || !strings.Contains(err.Error(), "worktree is dirty:") {
 		t.Fatalf("staged requireClean = %v, want dirty error", err)
 	}
-	fixtureEditIndex(t, repo, git.TreeEdit{Path: "staged.txt"})
+	gittest.EditIndex(t, repo, git.TreeEdit{Path: "staged.txt"})
 	if err := os.Remove(filepath.Join(root, "staged.txt")); err != nil {
 		t.Fatal(err)
 	}
 
 	// Assume-unchanged entry is rejected with its exact path by both helpers.
-	systemGit(t, root, "update-index", "--assume-unchanged", "file.txt")
+	testutil.RunGit(t, root, "update-index", "--assume-unchanged", "file.txt")
 	if err := requireClean(repo); err == nil || !strings.Contains(err.Error(), `assume-unchanged index entry "file.txt"`) {
 		t.Fatalf("assume-unchanged requireClean = %v", err)
 	}
 	if _, err := destinationChanges(repo, destination("main")); err == nil || !strings.Contains(err.Error(), `assume-unchanged index entry "file.txt"`) {
 		t.Fatalf("assume-unchanged destinationChanges = %v", err)
 	}
-	systemGit(t, root, "update-index", "--no-assume-unchanged", "file.txt")
+	testutil.RunGit(t, root, "update-index", "--no-assume-unchanged", "file.txt")
 
 	// In-progress merge is rejected by both helpers.
 	paths, err := repo.Paths()
@@ -624,7 +608,7 @@ func TestDestinationChangesAndRequireCleanAuditErrors(t *testing.T) {
 	}
 	tip := fixtureRevision(t, repo, mainRef)
 	mergeHead := filepath.Join(paths.GitDir, "MERGE_HEAD")
-	writeSafetyFile(t, mergeHead, tip.String()+"\n")
+	testutil.WriteFile(t, mergeHead, []byte(tip.String()+"\n"))
 	if err := requireClean(repo); err == nil || !strings.Contains(err.Error(), "MERGE_HEAD") {
 		t.Fatalf("MERGE_HEAD requireClean = %v", err)
 	}
@@ -654,51 +638,48 @@ func TestCleanupPreviewBatchesCleanlinessAndMatchesApply(t *testing.T) {
 	if err := os.MkdirAll(bucket1000, 0755); err != nil {
 		t.Fatal(err)
 	}
-	writeSafetyFile(t, filepath.Join(bucket1000, "EXAMPLE-1001 Bucket.md"), "# EXAMPLE-1001: Bucket\n\nStatus: merged\n\n## Description\n\nArchived in 1000.\n")
+	testutil.WriteFile(t, filepath.Join(bucket1000, "EXAMPLE-1001 Bucket.md"), []byte("# EXAMPLE-1001: Bucket\n\nStatus: merged\n\n## Description\n\nArchived in 1000.\n"))
 	commitFixtureFiles(t, tasksDir, "add archived bucket 1000 ticket", "archive/1000/EXAMPLE-1001 Bucket.md")
 
 	// Archive task 2 into archive/0 (mark merged first).
-	writeSafetyFile(t, paths[2], strings.Replace(string(uiBytes(t, paths[2])), "Status: open\n", "Status: merged\n", 1))
+	testutil.WriteFile(t, paths[2], []byte(strings.Replace(string(testutil.ReadFile(t, paths[2])), "Status: open\n", "Status: merged\n", 1)))
 	commitFixtureFiles(t, tasksDir, "mark task 2 merged", filepath.Base(paths[2]))
 	run(t, root, "archive", "2")
 
 	// Topic branch for task 3 (same tip as main so task 3 is merged into release/topic).
-	setRef(t, repo, "refs/heads/release/topic", base, git.ID{})
+	gittest.PublishRef(t, repo, "refs/heads/release/topic", base, git.ID{})
 
 	// Introduce distinct per-ticket states in the tasks checkout:
 	// 1: clean root (also gets a linked worktree)
 	// 2: clean archived in archive/0
 	// 3: clean root with Topic: release/topic
 	// 4: dirty working-tree edit
-	writeSafetyFile(t, paths[4], string(uiBytes(t, paths[4]))+"\nLocal edit.\n")
+	testutil.WriteFile(t, paths[4], []byte(string(testutil.ReadFile(t, paths[4]))+"\nLocal edit.\n"))
 	// 5: assume-unchanged index flag
-	systemGit(t, tasksDir, "update-index", "--assume-unchanged", filepath.Base(paths[5]))
+	testutil.RunGit(t, tasksDir, "update-index", "--assume-unchanged", filepath.Base(paths[5]))
 	// 6: skip-worktree index flag
-	systemGit(t, tasksDir, "update-index", "--skip-worktree", filepath.Base(paths[6]))
+	testutil.RunGit(t, tasksDir, "update-index", "--skip-worktree", filepath.Base(paths[6]))
 	// 7: committed ticket deleted locally
 	if err := os.Remove(paths[7]); err != nil {
 		t.Fatal(err)
 	}
 	// 8: duplicate ticket file locally
-	writeSafetyFile(t, filepath.Join(tasksDir, "EXAMPLE-8 Duplicate.md"), "# EXAMPLE-8: Duplicate\n\nStatus: open\n")
+	testutil.WriteFile(t, filepath.Join(tasksDir, "EXAMPLE-8 Duplicate.md"), []byte("# EXAMPLE-8: Duplicate\n\nStatus: open\n"))
 	// 9: external clean filter driver configured only for EXAMPLE-9
-	writeSafetyFile(t, filepath.Join(tasksDir, ".gitattributes"), "EXAMPLE-9* filter=custom\n")
+	testutil.WriteFile(t, filepath.Join(tasksDir, ".gitattributes"), []byte("EXAMPLE-9* filter=custom\n"))
 	setFixtureConfig(t, repo, "filter.custom.clean", "never-execute")
 	// Unrelated dirty file in tasks checkout must not block clean candidates.
-	writeSafetyFile(t, filepath.Join(tasksDir, "unrelated.txt"), "manual note\n")
+	testutil.WriteFile(t, filepath.Join(tasksDir, "unrelated.txt"), []byte("manual note\n"))
 
 	// Create candidate task branches (including legacy task 2001 with no ticket record).
 	candidateNums := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 1001, 2001}
 	candidateBranches := make([]string, 0, len(candidateNums))
 	for _, n := range candidateNums {
 		ref := fmt.Sprintf("refs/heads/task/example-%d", n)
-		setRef(t, repo, ref, base, git.ID{})
+		gittest.PublishRef(t, repo, ref, base, git.ID{})
 		candidateBranches = append(candidateBranches, ref)
 	}
-	wtDir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	wtDir := testutil.TempDir(t)
 	wt1 := filepath.Join(wtDir, "example-1")
 	fixtureAddWorktree(t, repo, wt1, "task/example-1")
 
@@ -792,18 +773,18 @@ func TestCleanupPreviewAndApplyProspectiveStore(t *testing.T) {
 	t2 := strings.TrimSpace(run(t, root, "create", "Archived clean", "--body", "Archived"))
 	_ = strings.TrimSpace(run(t, root, "create", "Filtered", "--body", "Has external filter"))
 	tasksDir := filepath.Dir(t1)
-	writeSafetyFile(t, t2, strings.Replace(string(uiBytes(t, t2)), "Status: open\n", "Status: merged\n", 1))
+	testutil.WriteFile(t, t2, []byte(strings.Replace(string(testutil.ReadFile(t, t2)), "Status: open\n", "Status: merged\n", 1)))
 	commitFixtureFiles(t, tasksDir, "mark task 2 merged", filepath.Base(t2))
 	run(t, root, "archive", "2")
-	writeSafetyFile(t, filepath.Join(tasksDir, ".gitattributes"), "EXAMPLE-3* filter=custom\n")
+	testutil.WriteFile(t, filepath.Join(tasksDir, ".gitattributes"), []byte("EXAMPLE-3* filter=custom\n"))
 	commitFixtureFiles(t, tasksDir, "add filter attr", ".gitattributes")
 	setFixtureConfig(t, repo, "filter.custom.clean", "never-execute")
 
 	// Remove the tasks worktree so store.Inspect returns a prospective store.
-	systemGit(t, root, "worktree", "remove", "--force", tasksDir)
+	testutil.RunGit(t, root, "worktree", "remove", "--force", tasksDir)
 
 	for _, n := range []int{1, 2, 3, 99} {
-		setRef(t, repo, fmt.Sprintf("refs/heads/task/example-%d", n), base, git.ID{})
+		gittest.PublishRef(t, repo, fmt.Sprintf("refs/heads/task/example-%d", n), base, git.ID{})
 	}
 
 	previewOut := run(t, root, "cleanup")

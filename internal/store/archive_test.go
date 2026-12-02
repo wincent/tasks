@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestArchiveBucket(t *testing.T) {
@@ -45,7 +47,7 @@ func archiveMoveFixture(t *testing.T, archive bool) (root string, moves []archiv
 			t.Fatal(err)
 		}
 		path := filepath.Join(root, source)
-		mustWrite(t, path, []byte(name))
+		testutil.WriteFile(t, path, []byte(name))
 		info, err := os.Lstat(path)
 		if err != nil {
 			t.Fatal(err)
@@ -118,7 +120,7 @@ func TestInstallArchiveMovesRollback(t *testing.T) {
 			source := filepath.Join(root, moves[last].source)
 			destination := filepath.Join(root, moves[last].destination)
 			if failure == "link" {
-				mustWrite(t, destination, []byte("existing destination"))
+				testutil.WriteFile(t, destination, []byte("existing destination"))
 			}
 			syncErr := errors.New("injected sync failure")
 			links, err := installArchiveMoves(root, moves, nil, func(dir string) error {
@@ -131,10 +133,10 @@ func TestInstallArchiveMovesRollback(t *testing.T) {
 					if err := os.Rename(source, source+".original"); err != nil {
 						t.Fatal(err)
 					}
-					mustWrite(t, source, []byte("replacement source"))
+					testutil.WriteFile(t, source, []byte("replacement source"))
 				case dir == root && (failure == "source sync" || failure == "rollback conflict"):
 					if failure == "rollback conflict" {
-						mustWrite(t, source, []byte("replacement source"))
+						testutil.WriteFile(t, source, []byte("replacement source"))
 					}
 					return syncErr
 				}
@@ -167,7 +169,7 @@ func TestInstallArchiveMovesRollback(t *testing.T) {
 			for i, move := range moves {
 				from, to := filepath.Join(root, move.source), filepath.Join(root, move.destination)
 				if i == last && (failure == "source changed" || failure == "rollback conflict") {
-					if got := string(mustRead(t, from)); got != "replacement source" {
+					if got := string(testutil.ReadFile(t, from)); got != "replacement source" {
 						t.Fatalf("replacement source changed: %q", got)
 					}
 				} else {
@@ -175,7 +177,7 @@ func TestInstallArchiveMovesRollback(t *testing.T) {
 				}
 				switch {
 				case i == last && failure == "link":
-					if got := string(mustRead(t, to)); got != "existing destination" {
+					if got := string(testutil.ReadFile(t, to)); got != "existing destination" {
 						t.Fatalf("existing destination changed: %q", got)
 					}
 				case i == last && failure == "rollback conflict":

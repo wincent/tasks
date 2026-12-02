@@ -733,22 +733,7 @@ func TestOpenRepositorySharesPreOpenConfigurationCapture(t *testing.T) {
 	})
 
 	t.Run("unowned-allowed", func(t *testing.T) {
-		resolvedRoot, err := filepath.EvalSymlinks(root)
-		if err != nil {
-			t.Fatal(err)
-		}
-		original := repositoryPathOwnedByCurrentUser
-		repositoryPathOwnedByCurrentUser = func(path string) (bool, error) {
-			resolved, err := filepath.EvalSymlinks(path)
-			if err != nil {
-				return false, err
-			}
-			if resolved == resolvedRoot || strings.HasPrefix(resolved, resolvedRoot+string(filepath.Separator)) {
-				return false, nil
-			}
-			return original(path)
-		}
-		defer func() { repositoryPathOwnedByCurrentUser = original }()
+		withUnownedPaths(t, root)
 
 		var work configurationWork
 		opened, _, err := openRepositoryWithPreOpenWork(root, false, &work)
@@ -762,22 +747,7 @@ func TestOpenRepositorySharesPreOpenConfigurationCapture(t *testing.T) {
 	})
 
 	t.Run("linked-unowned-commondir", func(t *testing.T) {
-		resolvedCommon, err := filepath.EvalSymlinks(paths.CommonDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		original := repositoryPathOwnedByCurrentUser
-		repositoryPathOwnedByCurrentUser = func(path string) (bool, error) {
-			resolved, err := filepath.EvalSymlinks(path)
-			if err != nil {
-				return false, err
-			}
-			if resolved == resolvedCommon || strings.HasPrefix(resolved, resolvedCommon+string(filepath.Separator)) {
-				return false, nil
-			}
-			return original(path)
-		}
-		defer func() { repositoryPathOwnedByCurrentUser = original }()
+		withUnownedPaths(t, paths.CommonDir)
 
 		var work configurationWork
 		opened, _, err := openRepositoryWithPreOpenWork(wtDir, false, &work)
@@ -825,9 +795,9 @@ func TestOpenRepositorySharesPreOpenConfigurationCapture(t *testing.T) {
 		defer func() {
 			_ = os.Remove(wtConfig)
 			_ = os.Remove(localInc)
-			writeFile(t, configPath, originalConfig)
+			testutil.WriteFile(t, configPath, originalConfig)
 		}()
-		writeFile(t, configPath, append(append([]byte{}, originalConfig...), []byte("\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n[include]\n\tpath = "+localInc+"\n")...))
+		testutil.WriteFile(t, configPath, append(append([]byte{}, originalConfig...), []byte("\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n[include]\n\tpath = "+localInc+"\n")...))
 
 		var work configurationWork
 		opened, _, err := openRepositoryWithPreOpenWork(root, false, &work)
@@ -891,10 +861,10 @@ func TestOpenRepositorySharesPreOpenConfigurationCapture(t *testing.T) {
 				if enabled {
 					extra = "\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n"
 				}
-				writeFile(t, configPath, append(append([]byte{}, base...), []byte(extra)...))
+				testutil.WriteFile(t, configPath, append(append([]byte{}, base...), []byte(extra)...))
 
 				target := filepath.Join(t.TempDir(), "secret-wt-target")
-				writeFile(t, target, []byte("[tasktool]\n\tfromglobal = yes\n"))
+				testutil.WriteFile(t, target, []byte("[tasktool]\n\tfromglobal = yes\n"))
 				worktreePath := filepath.Join(rPaths.GitDir, "config.worktree")
 				if err := os.Symlink(target, worktreePath); err != nil {
 					t.Fatal(err)

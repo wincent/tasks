@@ -19,7 +19,7 @@ func TestEditNonInteractiveTitleBodyAndBodyFile(t *testing.T) {
 	oldPath := strings.TrimSpace(run(t, root, "create", "Original title", "--topic", "feature/edit", "--body", "Initial description."))
 	run(t, root, "comment", "1", "--body", "First comment.")
 	artifactSrc := filepath.Join(root, "evidence.txt")
-	writeSafetyFile(t, artifactSrc, "retained artifact\n")
+	testutil.WriteFile(t, artifactSrc, []byte("retained artifact\n"))
 	run(t, root, "store", "1", artifactSrc)
 
 	// Title-only edit renames file and updates heading while keeping metadata,
@@ -88,7 +88,7 @@ func TestEditNonInteractiveTitleBodyAndBodyFile(t *testing.T) {
 
 	// Body-only edit via --body-file (relative path) and via --body-file - (stdin).
 	relFile := "new-body.md"
-	writeSafetyFile(t, filepath.Join(root, relFile), "Body loaded from file.\n")
+	testutil.WriteFile(t, filepath.Join(root, relFile), []byte("Body loaded from file.\n"))
 	run(t, root, "edit", "1", "--body-file", relFile)
 	shown = run(t, root, "show", "1", "--raw")
 	if !strings.Contains(shown, "## Description\n\nBody loaded from file.\n") || !strings.Contains(shown, "First comment.\n") {
@@ -183,7 +183,7 @@ func TestEditNonInteractiveValidationAndMutualExclusion(t *testing.T) {
 	before := fixtureRevision(t, repo, store.Branch)
 
 	emptyFile := filepath.Join(root, "empty.md")
-	writeSafetyFile(t, emptyFile, "   \n\t\n")
+	testutil.WriteFile(t, emptyFile, []byte("   \n\t\n"))
 	invalidUTF8 := filepath.Join(root, "bad.bin")
 	if err := os.WriteFile(invalidUTF8, []byte{0xff, 0xfe}, 0600); err != nil {
 		t.Fatal(err)
@@ -286,9 +286,9 @@ func TestEditNonInteractiveDirtyWorktreeAndCollisions(t *testing.T) {
 	// Dirty changes on EXAMPLE-1 block both --body and --title edits,
 	// including unchanged no-ops, edits when manual changes broke Status,
 	// and renames even while a task lock is held.
-	originalFirst := string(uiBytes(t, first))
+	originalFirst := string(testutil.ReadFile(t, first))
 	dirtyFirst := originalFirst + "\nUncommitted manual edit.\n"
-	writeSafetyFile(t, first, dirtyFirst)
+	testutil.WriteFile(t, first, []byte(dirtyFirst))
 	before := fixtureRevision(t, repo, store.Branch)
 
 	fails(t, root, "manual changes to", "edit", "1", "--body", "Attempt overwrite")
@@ -301,12 +301,12 @@ func TestEditNonInteractiveDirtyWorktreeAndCollisions(t *testing.T) {
 	// A dirty edit that breaks Status should still report manual changes before
 	// reporting a status parse error.
 	brokenStatus := strings.Replace(originalFirst, "Status: open", "Status: bogus", 1)
-	writeSafetyFile(t, first, brokenStatus)
+	testutil.WriteFile(t, first, []byte(brokenStatus))
 	fails(t, root, "manual changes to", "edit", "1", "--body", "Attempt overwrite")
 	fails(t, root, "manual changes to", "edit", "1", "--title", "Attempt rename")
 
 	// A dirty rename fails before contending on the running-agent task lock.
-	writeSafetyFile(t, first, dirtyFirst)
+	testutil.WriteFile(t, first, []byte(dirtyFirst))
 	stateDir, err := operationState(repo)
 	if err != nil {
 		t.Fatal(err)
@@ -318,7 +318,7 @@ func TestEditNonInteractiveDirtyWorktreeAndCollisions(t *testing.T) {
 	fails(t, root, "manual changes to", "edit", "1", "--title", "Attempt locked rename")
 	lock.Close()
 
-	if got := string(uiBytes(t, first)); got != dirtyFirst {
+	if got := string(testutil.ReadFile(t, first)); got != dirtyFirst {
 		t.Fatalf("dirty file was overwritten: %q", got)
 	}
 	if got := fixtureRevision(t, repo, store.Branch); got != before {
@@ -330,12 +330,12 @@ func TestEditNonInteractiveDirtyWorktreeAndCollisions(t *testing.T) {
 	if !strings.HasSuffix(renamedSecond, "EXAMPLE-2 Second renamed.md") {
 		t.Fatalf("unrelated edit failed: %q", renamedSecond)
 	}
-	if got := string(uiBytes(t, first)); got != dirtyFirst {
+	if got := string(testutil.ReadFile(t, first)); got != dirtyFirst {
 		t.Fatalf("unrelated dirty file changed: %q", got)
 	}
 
 	// Restore EXAMPLE-1 to clean and test destination collision with a staged index entry.
-	writeSafetyFile(t, first, originalFirst)
+	testutil.WriteFile(t, first, []byte(originalFirst))
 	tasks, err := store.Open(repo)
 	if err != nil {
 		t.Fatal(err)
@@ -370,9 +370,9 @@ func TestEditNonInteractiveDirtyWorktreeAndCollisions(t *testing.T) {
 	// case must be preserved and the rename refused.
 	if testutil.IsCaseInsensitiveDir(t, metadata) {
 		blocker := filepath.Join(metadata, "example-1 target.md")
-		writeSafetyFile(t, blocker, "unrelated file\n")
+		testutil.WriteFile(t, blocker, []byte("unrelated file\n"))
 		fails(t, root, "destination path already exists", "edit", "1", "--title", "Target")
-		if got := string(uiBytes(t, blocker)); got != "unrelated file\n" {
+		if got := string(testutil.ReadFile(t, blocker)); got != "unrelated file\n" {
 			t.Fatalf("blocker modified: %q", got)
 		}
 		if _, err := os.Lstat(first); err != nil {
@@ -480,10 +480,10 @@ func TestEditAndWriteFilterAndContentRejection(t *testing.T) {
 			repo, root := fixture(t)
 			metadata := filepath.Join(root, "tasks")
 			first := strings.TrimSpace(run(t, root, "create", "Filtered task", "--body", "Initial body."))
-			original := string(uiBytes(t, first))
+			original := string(testutil.ReadFile(t, first))
 
 			// Commit .gitattributes enabling an external filter for task files.
-			writeSafetyFile(t, filepath.Join(metadata, ".gitattributes"), "*.md filter=custom\n")
+			testutil.WriteFile(t, filepath.Join(metadata, ".gitattributes"), []byte("*.md filter=custom\n"))
 			commitFixtureFiles(t, metadata, "add filter attributes", ".gitattributes")
 			if err := repo.SetLocalConfig("filter.custom.clean", "must-not-run"); err != nil {
 				t.Fatal(err)
@@ -509,7 +509,7 @@ func TestEditAndWriteFilterAndContentRejection(t *testing.T) {
 				if _, err := os.Lstat(metadata); !os.IsNotExist(err) {
 					t.Fatalf("rejected prospective write materialized tasks/: %v", err)
 				}
-			} else if got := string(uiBytes(t, first)); got != original {
+			} else if got := string(testutil.ReadFile(t, first)); got != original {
 				t.Fatalf("rejected materialized write modified task file: %q", got)
 			}
 		})
@@ -519,9 +519,9 @@ func TestEditAndWriteFilterAndContentRejection(t *testing.T) {
 			repo, root := fixture(t)
 			metadata := filepath.Join(root, "tasks")
 			first := strings.TrimSpace(run(t, root, "create", "Line endings", "--body", "Initial body."))
-			original := string(uiBytes(t, first))
+			original := string(testutil.ReadFile(t, first))
 
-			writeSafetyFile(t, filepath.Join(metadata, ".gitattributes"), "*.md text eol=lf\n")
+			testutil.WriteFile(t, filepath.Join(metadata, ".gitattributes"), []byte("*.md text eol=lf\n"))
 			commitFixtureFiles(t, metadata, "enforce lf line endings", ".gitattributes")
 			for key, value := range map[string]string{"core.autocrlf": "false", "core.safecrlf": "true"} {
 				if err := repo.SetLocalConfig(key, value); err != nil {
@@ -548,7 +548,7 @@ func TestEditAndWriteFilterAndContentRejection(t *testing.T) {
 				if _, err := os.Lstat(metadata); !os.IsNotExist(err) {
 					t.Fatalf("rejected prospective write materialized tasks/: %v", err)
 				}
-			} else if got := string(uiBytes(t, first)); got != original {
+			} else if got := string(testutil.ReadFile(t, first)); got != original {
 				t.Fatalf("rejected materialized write modified task file: %q", got)
 			}
 		})

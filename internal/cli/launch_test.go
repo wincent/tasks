@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/process"
 	"github.com/wincent/tasks/internal/store"
 	"github.com/wincent/tasks/internal/testutil"
@@ -97,7 +98,7 @@ func TestLaunchModelAliases(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(cfgPath), 0700); err != nil {
 				t.Fatal(err)
 			}
-			writeSafetyFile(t, cfgPath, configYAML)
+			testutil.WriteFile(t, cfgPath, []byte(configYAML))
 			env := testutil.EnvWithOverrides(wf.env, "XDG_CONFIG_HOME="+xdg)
 
 			if command != "go" {
@@ -147,7 +148,7 @@ func TestNonLaunchCommandsIgnoreInvalidConfig(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(cfgPath), 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeSafetyFile(t, cfgPath, invalidYAML)
+	testutil.WriteFile(t, cfgPath, []byte(invalidYAML))
 
 	run(t, root, "create", "Non-launch config", "--body", "requirements")
 	env := testutil.EnvWithOverrides(wf.env, "TASKS_TERMINAL_STATUS=bogus")
@@ -204,7 +205,7 @@ func TestLaunchInvalidConfigOrEnvFailsBeforeMutatingState(t *testing.T) {
 					if err := os.MkdirAll(filepath.Dir(cfgPath), 0700); err != nil {
 						t.Fatal(err)
 					}
-					writeSafetyFile(t, cfgPath, tc.configYAML)
+					testutil.WriteFile(t, cfgPath, []byte(tc.configYAML))
 				}
 
 				if command != "go" {
@@ -786,7 +787,7 @@ func TestPiWithoutNewCommitsPreservesMergedAndDoneStatus(t *testing.T) {
 		assertTaskStatus(t, root, 1, "done")
 
 		// Include the committed work in main without changing task status.
-		setRef(t, repo, mainRef, impl, base)
+		gittest.PublishRef(t, repo, mainRef, impl, base)
 		before := run(t, root, "show", "1", "--raw")
 
 		slave, readOut := testutil.CapturePTY(t, 120)

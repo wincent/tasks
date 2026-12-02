@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/process"
 	"github.com/wincent/tasks/internal/store"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestBodyFlagsRejectInvalidUTF8(t *testing.T) {
@@ -23,7 +25,7 @@ func TestBodyFlagsRejectInvalidUTF8(t *testing.T) {
 		repo, root := fixture(t)
 		before := fixtureRevision(t, repo, store.Branch)
 		badFile := filepath.Join(t.TempDir(), "invalid.md")
-		writeSafetyFile(t, badFile, invalid)
+		testutil.WriteFile(t, badFile, []byte(invalid))
 
 		for _, tc := range []struct {
 			name  string
@@ -64,7 +66,7 @@ func TestBodyFlagsRejectInvalidUTF8(t *testing.T) {
 		before := fixtureRevision(t, repo, store.Branch)
 		beforeContent := run(t, root, "show", "1", "--raw")
 		badFile := filepath.Join(t.TempDir(), "invalid.md")
-		writeSafetyFile(t, badFile, invalid)
+		testutil.WriteFile(t, badFile, []byte(invalid))
 
 		for _, cmd := range []string{"comment", "close"} {
 			for _, tc := range []struct {
@@ -133,7 +135,7 @@ func TestCRLFTaskFilesCLIWorkflows(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		setRef(t, repo, store.Branch, tip, base)
+		gittest.PublishRef(t, repo, store.Branch, tip, base)
 
 		if got := run(t, root, "check"); !strings.Contains(got, "Checked 2 task(s): OK") {
 			t.Fatalf("check = %q", got)
@@ -204,7 +206,7 @@ func TestCRLFTaskFilesCLIWorkflows(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		setRef(t, repo, store.Branch, tip, base)
+		gittest.PublishRef(t, repo, store.Branch, tip, base)
 
 		if got := run(t, root, "check"); !strings.Contains(got, "Checked 1 task(s): OK") {
 			t.Fatalf("check (prospective) = %q", got)
@@ -387,7 +389,7 @@ func TestWithTaskStoreChecksHistoryBeforeEditor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	setRef(t, ef.repo, store.Branch, git.ID{}, ref.ID)
+	gittest.PublishRef(t, ef.repo, store.Branch, git.ID{}, ref.ID)
 	paths, err := ef.repo.Paths()
 	if err != nil {
 		t.Fatal(err)

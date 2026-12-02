@@ -74,7 +74,7 @@ func TestNativeMergePreflightQuarantinesEarlierBlobs(t *testing.T) {
 					if err := os.MkdirAll(filepath.Join(objects, "info"), 0700); err != nil {
 						t.Fatal(err)
 					}
-					writeFile(t, filepath.Join(objects, "info", "alternates"), []byte(alternate+"\n"))
+					testutil.WriteFile(t, filepath.Join(objects, "info", "alternates"), []byte(alternate+"\n"))
 					roots = append(roots, alternate)
 					repo, err = Open(root)
 					if err != nil {
@@ -449,7 +449,7 @@ func TestCleanupMergePrunesUnchangedSubtreesAndDetectsChangedAttrs(t *testing.T)
 		publish(t, repo, "refs/heads/source", theirs, ID{})
 		checkoutInitial(t, repo, ours)
 		// Uncommitted workdir .gitattributes must still reject changed files.
-		writeFile(t, filepath.Join(root, ".gitattributes"), []byte("dir/file.txt merge=union\n"))
+		testutil.WriteFile(t, filepath.Join(root, ".gitattributes"), []byte("dir/file.txt merge=union\n"))
 
 		same, err := repo.MergeWouldKeepTree(theirs, ours, "refs/heads/main")
 		if same || err == nil || !strings.Contains(err.Error(), "unsupported cleanup merge attribute at 'dir/file.txt'") {
@@ -587,7 +587,7 @@ func TestBranchMergeWouldKeepTreeIsolation(t *testing.T) {
 				name: "core-attributesfile",
 				policy: func(t *testing.T, common string) string {
 					attrs := filepath.Join(common, "topic-attrs")
-					writeFile(t, attrs, []byte("file.txt merge=union\n"))
+					testutil.WriteFile(t, attrs, []byte("file.txt merge=union\n"))
 					return fmt.Sprintf("[core]\n\tattributesFile = %s\n", filepath.ToSlash(attrs))
 				},
 				want: "unsupported cleanup merge attribute at 'file.txt'",
@@ -600,7 +600,7 @@ func TestBranchMergeWouldKeepTreeIsolation(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				writeFile(t, filepath.Join(paths.CommonDir, "topic-policy"), []byte(tc.policy(t, paths.CommonDir)))
+				testutil.WriteFile(t, filepath.Join(paths.CommonDir, "topic-policy"), []byte(tc.policy(t, paths.CommonDir)))
 				if err := repo.SetLocalConfig("includeIf.onbranch:release/.path", "topic-policy"); err != nil {
 					t.Fatal(err)
 				}
@@ -624,8 +624,8 @@ func TestBranchMergeWouldKeepTreeIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 		attrs := filepath.Join(paths.CommonDir, "main-attrs")
-		writeFile(t, attrs, []byte("file.txt merge=union\n"))
-		writeFile(t, filepath.Join(paths.CommonDir, "main-policy"), []byte(fmt.Sprintf("[merge]\n\trenames = false\n[core]\n\tattributesFile = %s\n", filepath.ToSlash(attrs))))
+		testutil.WriteFile(t, attrs, []byte("file.txt merge=union\n"))
+		testutil.WriteFile(t, filepath.Join(paths.CommonDir, "main-policy"), []byte(fmt.Sprintf("[merge]\n\trenames = false\n[core]\n\tattributesFile = %s\n", filepath.ToSlash(attrs))))
 		if err := repo.SetLocalConfig("includeIf.onbranch:main.path", "main-policy"); err != nil {
 			t.Fatal(err)
 		}
@@ -679,8 +679,8 @@ func TestBranchMergeWouldKeepTreeIsolation(t *testing.T) {
 					roots = append(roots, wtPath)
 				}
 				attrs := filepath.Join(paths.CommonDir, "wt-attrs")
-				writeFile(t, attrs, []byte("file.txt merge=union\n"))
-				writeFile(t, filepath.Join(callerGitDir, "config.worktree"), []byte(fmt.Sprintf(
+				testutil.WriteFile(t, attrs, []byte("file.txt merge=union\n"))
+				testutil.WriteFile(t, filepath.Join(callerGitDir, "config.worktree"), []byte(fmt.Sprintf(
 					"[merge]\n\trenames = false\n[branch \"release/topic\"]\n\tmergeOptions = --no-ff\n[core]\n\tattributesFile = %s\n",
 					filepath.ToSlash(attrs),
 				)))
@@ -716,7 +716,7 @@ func TestBranchMergeWouldKeepTreeIsolation(t *testing.T) {
 				if err := repo.Checkout(base, callerTip); err != nil {
 					t.Fatal(err)
 				}
-				writeFile(t, filepath.Join(root, ".gitattributes"), []byte("* merge=union\n"))
+				testutil.WriteFile(t, filepath.Join(root, ".gitattributes"), []byte("* merge=union\n"))
 
 				caller := repo
 				roots := []string{root}
@@ -726,7 +726,7 @@ func TestBranchMergeWouldKeepTreeIsolation(t *testing.T) {
 					if err := repo.AddWorktree("caller-wt", wtPath, "refs/heads/caller"); err != nil {
 						t.Fatal(err)
 					}
-					writeFile(t, filepath.Join(wtPath, ".gitattributes"), []byte("* merge=union\n"))
+					testutil.WriteFile(t, filepath.Join(wtPath, ".gitattributes"), []byte("* merge=union\n"))
 					opened, err := Open(wtPath)
 					if err != nil {
 						t.Fatal(err)
@@ -767,7 +767,7 @@ func TestBranchMergeWouldKeepTreeIsolation(t *testing.T) {
 		publish(t, repo, destRef, ours, ID{})
 		publish(t, repo, "refs/heads/source", theirs, ID{})
 		checkoutInitial(t, repo, callerTip)
-		writeFile(t, filepath.Join(root, ".gitattributes"), []byte("file.txt binary\n"))
+		testutil.WriteFile(t, filepath.Join(root, ".gitattributes"), []byte("file.txt binary\n"))
 
 		same, err := repo.BranchMergeWouldKeepTree(theirs, ours, destRef)
 		if !same || err != nil {
@@ -785,7 +785,7 @@ func TestBranchMergeWouldKeepTreeIsolation(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(paths.CommonDir, "info"), 0700); err != nil {
 			t.Fatal(err)
 		}
-		writeFile(t, filepath.Join(paths.CommonDir, "info", "attributes"), []byte("file.txt merge=union\n"))
+		testutil.WriteFile(t, filepath.Join(paths.CommonDir, "info", "attributes"), []byte("file.txt merge=union\n"))
 		same, err := repo.BranchMergeWouldKeepTree(theirs, ours, destRef)
 		if same || err == nil || !strings.Contains(err.Error(), "unsupported cleanup merge attribute at 'file.txt'") {
 			t.Fatalf("BranchMergeWouldKeepTree = (%v, %v), want unsupported cleanup merge attribute", same, err)

@@ -11,6 +11,7 @@ import (
 	"github.com/wincent/tasks/internal/process"
 	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/store"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestSlashTitlesAcrossCommands(t *testing.T) {
@@ -144,7 +145,7 @@ func TestGoAndMergeCommitMessageWithSlashTitle(t *testing.T) {
 		t.Fatalf("merge summary missing slash title:\n%s", out)
 	}
 	// Verify the merge commit message uses the canonical '/' title, not U+2215.
-	gotMsg := strings.TrimSpace(systemGit(t, root, "log", "-1", "--format=%B", "main"))
+	gotMsg := strings.TrimSpace(testutil.RunGit(t, root, "log", "-1", "--format=%B", "main"))
 	wantMsg := "Merge EXAMPLE-1: " + title
 	if gotMsg != wantMsg {
 		t.Fatalf("merge commit message = %q, want %q", gotMsg, wantMsg)

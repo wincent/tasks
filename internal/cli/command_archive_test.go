@@ -10,7 +10,9 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/store"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestArchiveRoundTrip(t *testing.T) {
@@ -31,13 +33,13 @@ func TestArchiveRoundTrip(t *testing.T) {
 			artifact := filepath.Join("storage", id, "report.txt")
 			original := "# " + id + ": Task [literal]\n\nStatus: closed\n\nExact bytes, no final newline"
 			run(t, root, "create", "Working task", "--body", "Visible")
-			writeSafetyFile(t, filepath.Join(metadata, name), original)
+			testutil.WriteFile(t, filepath.Join(metadata, name), []byte(original))
 			if err := os.Chmod(filepath.Join(metadata, name), 0755); err != nil {
 				t.Fatal(err)
 			}
 			commitFixtureFiles(t, metadata, "seed ticket", name)
 
-			writeSafetyFile(t, filepath.Join(root, "report.txt"), "artifact bytes\n")
+			testutil.WriteFile(t, filepath.Join(root, "report.txt"), []byte("artifact bytes\n"))
 			run(t, root, "store", id, "report.txt")
 			before := fixtureRevision(t, repo, store.Branch)
 			if tt.prospective {
@@ -47,7 +49,7 @@ func TestArchiveRoundTrip(t *testing.T) {
 			run(t, root, "archive", strings.ToLower(id))
 			archivedHead := fixtureRevision(t, repo, store.Branch)
 			assertTicketMove(t, repo, before, name, archived)
-			if got := string(uiBytes(t, filepath.Join(metadata, archived))); got != original {
+			if got := string(testutil.ReadFile(t, filepath.Join(metadata, archived))); got != original {
 				t.Fatalf("changed ticket bytes: %q", got)
 			}
 			fails(t, root, "already archived", "archive", id)
@@ -102,7 +104,7 @@ func TestArchiveRoundTrip(t *testing.T) {
 			if got := run(t, root, "show", id); got != original {
 				t.Fatalf("changed ticket: %q", got)
 			}
-			if got := string(uiBytes(t, filepath.Join(metadata, artifact))); got != "artifact bytes\n" {
+			if got := string(testutil.ReadFile(t, filepath.Join(metadata, artifact))); got != "artifact bytes\n" {
 				t.Fatalf("changed artifact: %q", got)
 			}
 			assertFixtureClean(t, metadata)
@@ -118,7 +120,7 @@ func TestArchiveMultipleTasks(t *testing.T) {
 		path := strings.TrimSpace(run(t, root, "create", title, "--body", "Original"))
 		paths = append(paths, path)
 		archived = append(archived, filepath.Join(root, "tasks", "archive", "0", filepath.Base(path)))
-		originals = append(originals, string(uiBytes(t, path)))
+		originals = append(originals, string(testutil.ReadFile(t, path)))
 	}
 	metadata := filepath.Join(root, "tasks")
 	before := fixtureRevision(t, repo, store.Branch)
@@ -132,7 +134,7 @@ func TestArchiveMultipleTasks(t *testing.T) {
 	}
 	assertFixtureClean(t, metadata)
 	for i, path := range archived {
-		if got, want := string(uiBytes(t, path)), originals[i]; got != want {
+		if got, want := string(testutil.ReadFile(t, path)), originals[i]; got != want {
 			t.Fatalf("archive changed ticket contents: %q, want %q", got, want)
 		}
 	}
@@ -225,7 +227,7 @@ func TestArchiveRejectsInvalidMovesAndPreservesLocalChanges(t *testing.T) {
 	repo, root := fixture(t)
 	path := strings.TrimSpace(run(t, root, "create", "Target", "--body", "Original"))
 	metadata := filepath.Dir(path)
-	original := uiBytes(t, path)
+	original := testutil.ReadFile(t, path)
 	before := fixtureRevision(t, repo, store.Branch)
 	tasksRepo := openFixtureRepo(t, metadata)
 	for _, action := range []string{"archive", "unarchive"} {
@@ -246,11 +248,11 @@ func TestArchiveRejectsInvalidMovesAndPreservesLocalChanges(t *testing.T) {
 	if err := lock.Close(); err != nil {
 		t.Fatal(err)
 	}
-	writeSafetyFile(t, path, "unsaved edit")
+	testutil.WriteFile(t, path, []byte("unsaved edit"))
 	fails(t, root, "manual changes", "archive", "1")
-	stageFixtureFiles(t, tasksRepo, filepath.Base(path))
+	gittest.StageFiles(t, tasksRepo, filepath.Base(path))
 	fails(t, root, "manual changes", "archive", "1")
-	fixtureRestoreFile(t, tasksRepo, filepath.Base(path))
+	gittest.RestoreFile(t, tasksRepo, filepath.Base(path))
 	bucket := filepath.Join(metadata, "archive", "0")
 	if err := os.MkdirAll(bucket, 0755); err != nil {
 		t.Fatal(err)
@@ -262,19 +264,19 @@ func TestArchiveRejectsInvalidMovesAndPreservesLocalChanges(t *testing.T) {
 		}
 	}
 	collision := filepath.Join(bucket, filepath.Base(path))
-	writeSafetyFile(t, collision, "collision")
+	testutil.WriteFile(t, collision, []byte("collision"))
 	fails(t, root, "found 2", "archive", "1")
-	if got := string(uiBytes(t, collision)); got != "collision" {
+	if got := string(testutil.ReadFile(t, collision)); got != "collision" {
 		t.Fatal(got)
 	}
 	remove(collision)
 	duplicate := filepath.Join(bucket, "EXAMPLE-1 Different title.md")
-	writeSafetyFile(t, duplicate, "duplicate")
+	testutil.WriteFile(t, duplicate, []byte("duplicate"))
 	fails(t, root, "found 2", "archive", "1")
-	stageFixtureFiles(t, tasksRepo, filepath.Join("archive", "0", filepath.Base(duplicate)))
+	gittest.StageFiles(t, tasksRepo, filepath.Join("archive", "0", filepath.Base(duplicate)))
 	remove(duplicate)
 	fails(t, root, "duplicate path in the task index", "archive", "1")
-	fixtureUnstageFile(t, tasksRepo, filepath.Join("archive", "0", filepath.Base(duplicate)))
+	gittest.UnstageFile(t, tasksRepo, filepath.Join("archive", "0", filepath.Base(duplicate)))
 	remove(bucket)
 	outside := t.TempDir()
 	if err := os.Symlink(outside, bucket); err != nil {
@@ -282,14 +284,14 @@ func TestArchiveRejectsInvalidMovesAndPreservesLocalChanges(t *testing.T) {
 	}
 	fails(t, root, "archive directory is obstructed", "archive", "1")
 	remove(bucket)
-	if got := fixtureRevision(t, repo, store.Branch); got != before || string(uiBytes(t, path)) != string(original) {
+	if got := fixtureRevision(t, repo, store.Branch); got != before || string(testutil.ReadFile(t, path)) != string(original) {
 		t.Fatal("rejected archive changed the ticket or metadata ref")
 	}
 
 	unrelated := filepath.Join(metadata, "unrelated")
-	writeSafetyFile(t, unrelated, "staged")
-	stageFixtureFiles(t, tasksRepo, "unrelated")
-	writeSafetyFile(t, unrelated, "unstaged")
+	testutil.WriteFile(t, unrelated, []byte("staged"))
+	gittest.StageFiles(t, tasksRepo, "unrelated")
+	testutil.WriteFile(t, unrelated, []byte("unstaged"))
 	staged, ok := fixtureIndexEntry(t, tasksRepo, "unrelated")
 	if !ok {
 		t.Fatal("missing staged unrelated index entry")
@@ -298,15 +300,15 @@ func TestArchiveRejectsInvalidMovesAndPreservesLocalChanges(t *testing.T) {
 		t.Helper()
 		gotIndex, ok := fixtureIndexEntry(t, tasksRepo, "unrelated")
 		_, inHead := fixtureEntry(t, tasksRepo, "HEAD", "unrelated")
-		if !ok || gotIndex != staged || string(uiBytes(t, unrelated)) != "unstaged" || inHead {
+		if !ok || gotIndex != staged || string(testutil.ReadFile(t, unrelated)) != "unstaged" || inHead {
 			t.Fatal("move disturbed unrelated staged or unstaged changes")
 		}
 	}
 	run(t, root, "archive", "1")
 	assertUnrelated()
-	writeSafetyFile(t, path, "restore collision")
+	testutil.WriteFile(t, path, []byte("restore collision"))
 	fails(t, root, "found 2", "unarchive", "1")
-	if got := string(uiBytes(t, path)); got != "restore collision" {
+	if got := string(testutil.ReadFile(t, path)); got != "restore collision" {
 		t.Fatal(got)
 	}
 	remove(path)
@@ -338,7 +340,7 @@ func TestArchivedNumbersAreNotReused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	setRef(t, repo, store.Branch, onlyArchived, initial.ID)
+	gittest.PublishRef(t, repo, store.Branch, onlyArchived, initial.ID)
 	t.Run("deleted archival record still reserves its number", func(t *testing.T) {
 		empty, err := repo.EditTree(onlyArchived, []git.TreeEdit{{Path: path}})
 		if err != nil {
@@ -348,7 +350,7 @@ func TestArchivedNumbersAreNotReused(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		setRef(t, repo, store.Branch, id, onlyArchived)
+		gittest.PublishRef(t, repo, store.Branch, id, onlyArchived)
 		if got := run(t, root, "create", "Next", "--body", "body"); !strings.Contains(got, "EXAMPLE-1001 Next.md") {
 			t.Fatal(got)
 		}
@@ -362,19 +364,19 @@ func TestCleanupArchivedTaskUsesRecordedTopic(t *testing.T) {
 	worktree := filepath.Join(filepath.Dir(root), "topic-task")
 	fixtureAddBranchWorktree(t, repo, "task/example-1", worktree, "main")
 	tip := commitImplementation(t, worktree, "only-on-topic.txt", "not in main\n")
-	setRef(t, repo, "refs/heads/delivery", tip, git.ID{})
+	gittest.PublishRef(t, repo, "refs/heads/delivery", tip, git.ID{})
 	directory, err := operationState(repo)
 	if err != nil {
 		t.Fatal(err)
 	}
 	session := filepath.Join(directory, "saved.jsonl")
-	writeSafetyFile(t, session, "saved session\n")
+	testutil.WriteFile(t, session, []byte("saved session\n"))
 	if err := writeTaskSession(directory, 1, taskSession{Worktree: worktree, Branch: "refs/heads/task/example-1", SessionFile: session}); err != nil {
 		t.Fatal(err)
 	}
-	claim := uiBytes(t, taskSessionPath(directory, 1))
+	claim := testutil.ReadFile(t, taskSessionPath(directory, 1))
 	run(t, root, "archive", "1")
-	if got := fixtureRevision(t, openFixtureRepo(t, worktree), "HEAD"); got != tip || string(uiBytes(t, taskSessionPath(directory, 1))) != string(claim) || string(uiBytes(t, session)) != "saved session\n" {
+	if got := fixtureRevision(t, openFixtureRepo(t, worktree), "HEAD"); got != tip || string(testutil.ReadFile(t, taskSessionPath(directory, 1))) != string(claim) || string(testutil.ReadFile(t, session)) != "saved session\n" {
 		t.Fatal("archive disturbed implementation worktree, branch, or saved session")
 	}
 	metadata := filepath.Join(root, "tasks")

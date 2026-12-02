@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/testutil"
 )
 
@@ -34,7 +35,7 @@ func TestSelectedFilterCommitPreflightsEntireSelection(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer session.Close()
-			mustWrite(t, filepath.Join(tasks.Path, ".gitattributes"), []byte("EXAMPLE-2* filter=custom\n"))
+			testutil.WriteFile(t, filepath.Join(tasks.Path, ".gitattributes"), []byte("EXAMPLE-2* filter=custom\n"))
 			if err := repo.SetLocalConfig("filter.custom."+command, "never-execute-this"); err != nil {
 				t.Fatal(err)
 			}
@@ -67,7 +68,7 @@ func TestSelectedContentPreflightDoesNotWriteEarlierBlobs(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer session.Close()
-			mustWrite(t, filepath.Join(tasks.Path, ".gitattributes"), []byte("EXAMPLE-2* "+tc.attribute+"\n"))
+			testutil.WriteFile(t, filepath.Join(tasks.Path, ".gitattributes"), []byte("EXAMPLE-2* "+tc.attribute+"\n"))
 			for key, value := range map[string]string{"core.autocrlf": "false", "core.safecrlf": "true"} {
 				if err := repo.SetLocalConfig(key, value); err != nil {
 					t.Fatal(err)
@@ -96,7 +97,7 @@ func TestSelectedFilterCommitCleansCRLFAndPreservesUnrelatedStaging(t *testing.T
 	if _, err := commitTestFiles(ctx, repo, map[string][]byte{name: []byte("before\n"), "large.bin": []byte("pointer\n")}, options()); err != nil {
 		t.Fatal(err)
 	}
-	mustWrite(t, filepath.Join(tasks.Path, ".gitattributes"), []byte("*.md text eol=crlf\nlarge.bin filter=lfs\n"))
+	testutil.WriteFile(t, filepath.Join(tasks.Path, ".gitattributes"), []byte("*.md text eol=crlf\nlarge.bin filter=lfs\n"))
 	for _, command := range []string{"clean", "smudge", "process"} {
 		if err := repo.SetLocalConfig("filter.lfs."+command, "never-execute-this"); err != nil {
 			t.Fatal(err)
@@ -106,8 +107,8 @@ func TestSelectedFilterCommitCleansCRLFAndPreservesUnrelatedStaging(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	editIndex(t, tasks, git.TreeEdit{Path: "large.bin", ID: staged, Mode: 0100755})
-	mustWrite(t, filepath.Join(tasks.Path, "large.bin"), []byte("unrelated manual content\n"))
+	gittest.EditIndex(t, tasks.Repository, git.TreeEdit{Path: "large.bin", ID: staged, Mode: 0100755})
+	testutil.WriteFile(t, filepath.Join(tasks.Path, "large.bin"), []byte("unrelated manual content\n"))
 	content := []byte("native\r\nline endings\r\n")
 	revision, err := commitTestFiles(ctx, repo, map[string][]byte{name: content}, options())
 	if err != nil {
@@ -128,10 +129,10 @@ func TestSelectedFilterCommitCleansCRLFAndPreservesUnrelatedStaging(t *testing.T
 	if err != nil || len(tree) != 2 || tree[0].ID != entries[0].ID {
 		t.Fatalf("committed tree differs from cleaned index: %+v %v", tree, err)
 	}
-	if got := string(mustRead(t, filepath.Join(tasks.Path, name))); got != string(content) {
+	if got := string(testutil.ReadFile(t, filepath.Join(tasks.Path, name))); got != string(content) {
 		t.Fatalf("worktree CRLF bytes changed: %q", got)
 	}
-	if got := string(mustRead(t, filepath.Join(tasks.Path, "large.bin"))); got != "unrelated manual content\n" {
+	if got := string(testutil.ReadFile(t, filepath.Join(tasks.Path, "large.bin"))); got != "unrelated manual content\n" {
 		t.Fatalf("unrelated content changed: %q", got)
 	}
 	if err := tasks.RequireClean(name); err != nil {

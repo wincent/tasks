@@ -2,75 +2,39 @@ package git
 
 import (
 	"bytes"
-	"crypto/sha1"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 // Raw full-index fixture, independent of Git CLI and libgit2 flag setters.
 func sparseIndexFixture(t *testing.T, r *Repository, entries []IndexEntry) string {
 	t.Helper()
-	entries = append([]IndexEntry(nil), entries...)
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].Path != entries[j].Path {
-			return entries[i].Path < entries[j].Path
-		}
-		return entries[i].Stage < entries[j].Stage
-	})
-	var data bytes.Buffer
-	data.WriteString("DIRC")
-	binary.Write(&data, binary.BigEndian, uint32(3))
-	binary.Write(&data, binary.BigEndian, uint32(len(entries)))
-	for _, entry := range entries {
-		start := data.Len()
-		for i := 0; i < 10; i++ {
-			var value uint32
-			if i == 6 {
-				value = entry.Mode
-			}
-			binary.Write(&data, binary.BigEndian, value)
-		}
-		data.Write(entry.ID[:])
-		flags := uint16(len(entry.Path)) | uint16(entry.Stage<<12)
-		var extended uint16
-		if entry.AssumeValid {
-			flags |= 0x8000
-		}
-		if entry.SkipWorktree {
-			extended |= 0x4000
-		}
-		if entry.IntentToAdd {
-			extended |= 0x2000
-		}
-		if extended != 0 {
-			flags |= 0x4000
-		}
-		binary.Write(&data, binary.BigEndian, flags)
-		if extended != 0 {
-			binary.Write(&data, binary.BigEndian, extended)
-		}
-		data.WriteString(entry.Path)
-		data.WriteByte(0)
-		for (data.Len()-start)%8 != 0 {
-			data.WriteByte(0)
+	raw := make([]testutil.GitIndexEntry, len(entries))
+	for i, entry := range entries {
+		raw[i] = testutil.GitIndexEntry{
+			Path:         entry.Path,
+			ID:           entry.ID,
+			Mode:         entry.Mode,
+			Stage:        entry.Stage,
+			AssumeValid:  entry.AssumeValid,
+			SkipWorktree: entry.SkipWorktree,
+			IntentToAdd:  entry.IntentToAdd,
 		}
 	}
-	checksum := sha1.Sum(data.Bytes())
-	data.Write(checksum[:])
 	paths, err := r.Paths()
 	if err != nil {
 		t.Fatal(err)
 	}
 	file := filepath.Join(paths.GitDir, "index")
-	writeFile(t, file, data.Bytes())
+	testutil.WriteGitIndex(t, file, raw)
 	return file
 }
 
@@ -99,7 +63,7 @@ func setupSparse(t *testing.T, patterns string) (*Repository, string, ID, string
 		if err := os.MkdirAll(filepath.Join(filepath.Dir(index), "info"), 0700); err != nil {
 			t.Fatal(err)
 		}
-		writeFile(t, filepath.Join(filepath.Dir(index), "info", "sparse-checkout"), []byte(patterns))
+		testutil.WriteFile(t, filepath.Join(filepath.Dir(index), "info", "sparse-checkout"), []byte(patterns))
 	}
 	return r, root, base, index
 }
@@ -286,11 +250,11 @@ func BenchmarkSparsePatternsIncludes(b *testing.B) {
 func TestSparseStatusMissingAndStaged(t *testing.T) {
 	t.Parallel()
 	r, _, base, index := setupSparse(t, "/*\n!/*/\n/keep/\n")
-	before := readFile(t, index)
+	before := testutil.ReadFile(t, index)
 	if changes, err := r.Status(false); err != nil || len(changes) != 0 {
 		t.Fatalf("clean sparse status: %+v %v", changes, err)
 	}
-	if !bytes.Equal(before, readFile(t, index)) {
+	if !bytes.Equal(before, testutil.ReadFile(t, index)) {
 		t.Fatal("status rewrote index")
 	}
 	entries, err := r.IndexEntries()
@@ -330,10 +294,10 @@ func TestSparseCheckoutPreservesOmissionsFlagsAndUnrelatedState(t *testing.T) {
 		}
 	}
 	sparseIndexFixture(t, r, entries)
-	writeFile(t, filepath.Join(root, "unrelated"), []byte("unstaged"))
-	writeFile(t, filepath.Join(root, "untracked"), []byte("precious"))
-	writeFile(t, filepath.Join(root, ".gitignore"), []byte("ignored\n"))
-	writeFile(t, filepath.Join(root, "ignored"), []byte("ignored precious"))
+	testutil.WriteFile(t, filepath.Join(root, "unrelated"), []byte("unstaged"))
+	testutil.WriteFile(t, filepath.Join(root, "untracked"), []byte("precious"))
+	testutil.WriteFile(t, filepath.Join(root, ".gitignore"), []byte("ignored\n"))
+	testutil.WriteFile(t, filepath.Join(root, "ignored"), []byte("ignored precious"))
 	next := commitFiles(t, r, base, map[string]string{"keep/file": "next", "keep/new": "new", "omit/file": "next", "omit/new": "new", "newdir/file": "new"})
 	if err := r.Checkout(base, next); err != nil {
 		t.Fatal(err)
@@ -344,7 +308,7 @@ func TestSparseCheckoutPreservesOmissionsFlagsAndUnrelatedState(t *testing.T) {
 		}
 	}
 	for path, want := range map[string]string{"keep/file": "next", "keep/new": "new", "unrelated": "unstaged", "untracked": "precious", "ignored": "ignored precious"} {
-		if got := string(readFile(t, filepath.Join(root, path))); got != want {
+		if got := string(testutil.ReadFile(t, filepath.Join(root, path))); got != want {
 			t.Fatalf("%s: %q", path, got)
 		}
 	}
@@ -377,7 +341,7 @@ func TestSparseCheckoutRenamesAcrossSelectionAndDeletes(t *testing.T) {
 			t.Fatalf("unexpected %s: %v", path, err)
 		}
 	}
-	if got := string(readFile(t, filepath.Join(root, "keep/from-omit"))); got != "base" {
+	if got := string(testutil.ReadFile(t, filepath.Join(root, "keep/from-omit"))); got != "base" {
 		t.Fatal(got)
 	}
 	entries, err := r.IndexEntries()
@@ -400,12 +364,12 @@ func TestSparseCheckoutProtectsDirtyIgnoredAndStagedPaths(t *testing.T) {
 			path := "keep/file"
 			if kind == "ignored" {
 				path = "keep/new"
-				writeFile(t, filepath.Join(root, ".gitignore"), []byte("keep/new\n"))
+				testutil.WriteFile(t, filepath.Join(root, ".gitignore"), []byte("keep/new\n"))
 			}
 			if kind == "present-skipped" {
 				path = "omit/file"
 			}
-			writeFile(t, filepath.Join(root, path), []byte("precious"))
+			testutil.WriteFile(t, filepath.Join(root, path), []byte("precious"))
 			if kind == "staged" {
 				entries, err := r.IndexEntries()
 				if err != nil {
@@ -422,12 +386,12 @@ func TestSparseCheckoutProtectsDirtyIgnoredAndStagedPaths(t *testing.T) {
 				}
 				sparseIndexFixture(t, r, entries)
 			}
-			before := readFile(t, index)
+			before := testutil.ReadFile(t, index)
 			next := commitFiles(t, r, base, map[string]string{path: "replacement"})
 			if err := r.Checkout(base, next); err == nil {
 				t.Fatal("overwrote protected path")
 			}
-			if !bytes.Equal(before, readFile(t, index)) || string(readFile(t, filepath.Join(root, path))) != "precious" {
+			if !bytes.Equal(before, testutil.ReadFile(t, index)) || string(testutil.ReadFile(t, filepath.Join(root, path))) != "precious" {
 				t.Fatal("failed checkout changed state")
 			}
 		})
@@ -444,7 +408,7 @@ func TestSparsePerFileFlagsWithoutSparseConfiguration(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(root, "omit/file")); !os.IsNotExist(err) {
 		t.Fatalf("materialized skipped path: %v", err)
 	}
-	if string(readFile(t, filepath.Join(root, "newdir/file"))) != "new" {
+	if string(testutil.ReadFile(t, filepath.Join(root, "newdir/file"))) != "new" {
 		t.Fatal("per-file flags incorrectly excluded new path")
 	}
 }
@@ -505,7 +469,7 @@ func TestSparseCheckoutFilemodeBooleans(t *testing.T) {
 			}
 			configPath := filepath.Join(paths.CommonDir, "config")
 			if tc.unset {
-				raw := string(readFile(t, configPath))
+				raw := string(testutil.ReadFile(t, configPath))
 				var kept []string
 				for _, line := range strings.Split(raw, "\n") {
 					if strings.Contains(strings.ToLower(line), "filemode") {
@@ -513,10 +477,10 @@ func TestSparseCheckoutFilemodeBooleans(t *testing.T) {
 					}
 					kept = append(kept, line)
 				}
-				writeFile(t, configPath, []byte(strings.Join(kept, "\n")))
+				testutil.WriteFile(t, configPath, []byte(strings.Join(kept, "\n")))
 			} else {
-				raw := readFile(t, configPath)
-				writeFile(t, configPath, append(raw, []byte("\n"+tc.configLine)...))
+				raw := testutil.ReadFile(t, configPath)
+				testutil.WriteFile(t, configPath, append(raw, []byte("\n"+tc.configLine)...))
 			}
 			if err := os.Chmod(filepath.Join(root, "keep/file"), 0755); err != nil {
 				t.Fatal(err)
@@ -532,7 +496,7 @@ func TestSparseCheckoutFilemodeBooleans(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if got := string(readFile(t, filepath.Join(root, "keep/file"))); got != "next" {
+			if got := string(testutil.ReadFile(t, filepath.Join(root, "keep/file"))); got != "next" {
 				t.Fatalf("keep/file = %q, want %q", got, "next")
 			}
 		})
@@ -553,7 +517,7 @@ func TestReadSparsePolicyRejectsSymlinkFIFOAndDirectory(t *testing.T) {
 			switch kind {
 			case "symlink":
 				target := filepath.Join(t.TempDir(), "patterns")
-				writeFile(t, target, []byte("/*\n"))
+				testutil.WriteFile(t, target, []byte("/*\n"))
 				if err := os.Symlink(target, sparsePath); err != nil {
 					t.Fatal(err)
 				}
@@ -610,7 +574,7 @@ func TestCheckoutRefreshesExternalIndexAndPreservesAttributes(t *testing.T) {
 		if err := r.Checkout(base, next); err != nil {
 			t.Fatalf("Checkout: %v", err)
 		}
-		if got := string(readFile(t, filepath.Join(root, "keep/file"))); got != "updated-keep\n" {
+		if got := string(testutil.ReadFile(t, filepath.Join(root, "keep/file"))); got != "updated-keep\n" {
 			t.Fatalf("keep/file = %q, want %q", got, "updated-keep\n")
 		}
 		if _, err := os.Lstat(filepath.Join(root, "omit/file")); !errors.Is(err, os.ErrNotExist) {
@@ -671,7 +635,7 @@ func TestCheckoutRefreshesExternalIndexAndPreservesAttributes(t *testing.T) {
 		if err := r.Checkout(base, next); err != nil {
 			t.Fatalf("Checkout: %v", err)
 		}
-		if got := string(readFile(t, filepath.Join(root, "keep/file"))); got != "next-keep\n" {
+		if got := string(testutil.ReadFile(t, filepath.Join(root, "keep/file"))); got != "next-keep\n" {
 			t.Fatalf("keep/file = %q, want %q", got, "next-keep\n")
 		}
 		if _, err := os.Lstat(filepath.Join(root, "omit/file")); !errors.Is(err, os.ErrNotExist) {
@@ -702,7 +666,7 @@ func TestCheckoutRefreshesExternalIndexAndPreservesAttributes(t *testing.T) {
 		if err := r.Checkout(base, next); err != nil {
 			t.Fatalf("Checkout: %v", err)
 		}
-		if got := string(readFile(t, filepath.Join(root, "keep/file"))); got != "next\n" {
+		if got := string(testutil.ReadFile(t, filepath.Join(root, "keep/file"))); got != "next\n" {
 			t.Fatalf("keep/file = %q, want %q", got, "next\n")
 		}
 	})
@@ -840,7 +804,7 @@ func TestReadPreallocated(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			path := filepath.Join(dir, tc.name)
-			writeFile(t, path, tc.content)
+			testutil.WriteFile(t, path, tc.content)
 			f, _, err := openRegularFile(path)
 			if err != nil {
 				t.Fatal(err)
@@ -909,23 +873,23 @@ func TestSparseCheckCleanMultiFileMergeAndValidation(t *testing.T) {
 		checkoutInitial(t, repo, ours)
 
 		// Verify CRLF and UTF-16LE files were actually materialized in their working-tree encodings.
-		if got := readFile(t, filepath.Join(root, "crlf.txt")); !bytes.Equal(got, []byte("line1\r\nline2\r\n")) {
+		if got := testutil.ReadFile(t, filepath.Join(root, "crlf.txt")); !bytes.Equal(got, []byte("line1\r\nline2\r\n")) {
 			t.Fatalf("crlf.txt = %q, want CRLF", got)
 		}
-		if got := readFile(t, filepath.Join(root, "utf16.txt")); !bytes.Equal(got, []byte{'h', 0, 'e', 0, 'l', 0, 'l', 0, 'o', 0, '\n', 0}) {
+		if got := testutil.ReadFile(t, filepath.Join(root, "utf16.txt")); !bytes.Equal(got, []byte{'h', 0, 'e', 0, 'l', 0, 'l', 0, 'o', 0, '\n', 0}) {
 			t.Fatalf("utf16.txt = %x, want UTF-16LE", got)
 		}
 
 		if _, err := repo.MergeCleanIntoIndex(theirs); err != nil {
 			t.Fatalf("MergeCleanIntoIndex: %v", err)
 		}
-		if got := readFile(t, filepath.Join(root, "crlf.txt")); !bytes.Equal(got, []byte("line1\r\nline2-theirs\r\n")) {
+		if got := testutil.ReadFile(t, filepath.Join(root, "crlf.txt")); !bytes.Equal(got, []byte("line1\r\nline2-theirs\r\n")) {
 			t.Fatalf("merged crlf.txt = %q", got)
 		}
-		if got := readFile(t, filepath.Join(root, "utf16.txt")); !bytes.Equal(got, []byte{'w', 0, 'o', 0, 'r', 0, 'l', 0, 'd', 0, '\n', 0}) {
+		if got := testutil.ReadFile(t, filepath.Join(root, "utf16.txt")); !bytes.Equal(got, []byte{'w', 0, 'o', 0, 'r', 0, 'l', 0, 'd', 0, '\n', 0}) {
 			t.Fatalf("merged utf16.txt = %x", got)
 		}
-		if got := string(readFile(t, filepath.Join(root, "added.txt"))); got != "brand-new\n" {
+		if got := string(testutil.ReadFile(t, filepath.Join(root, "added.txt"))); got != "brand-new\n" {
 			t.Fatalf("added.txt = %q", got)
 		}
 		if _, err := os.Lstat(filepath.Join(root, "delete.txt")); !errors.Is(err, os.ErrNotExist) {
@@ -943,35 +907,35 @@ func TestSparseCheckCleanMultiFileMergeAndValidation(t *testing.T) {
 			{
 				name: "dirty-unfiltered",
 				mutate: func(t *testing.T, _ *Repository, root string) {
-					writeFile(t, filepath.Join(root, "plain.txt"), []byte("dirty\n"))
+					testutil.WriteFile(t, filepath.Join(root, "plain.txt"), []byte("dirty\n"))
 				},
 				wantErr: `checkout would overwrite dirty path "plain.txt"`,
 			},
 			{
 				name: "dirty-filtered",
 				mutate: func(t *testing.T, _ *Repository, root string) {
-					writeFile(t, filepath.Join(root, "crlf.txt"), []byte("dirty\r\n"))
+					testutil.WriteFile(t, filepath.Join(root, "crlf.txt"), []byte("dirty\r\n"))
 				},
 				wantErr: `checkout would overwrite dirty path "crlf.txt"`,
 			},
 			{
 				name: "dirty-utf16",
 				mutate: func(t *testing.T, _ *Repository, root string) {
-					writeFile(t, filepath.Join(root, "utf16.txt"), []byte{'x', 0, '\n', 0})
+					testutil.WriteFile(t, filepath.Join(root, "utf16.txt"), []byte{'x', 0, '\n', 0})
 				},
 				wantErr: `checkout would overwrite dirty path "utf16.txt"`,
 			},
 			{
 				name: "invalid-utf16-worktree-comparison",
 				mutate: func(t *testing.T, _ *Repository, root string) {
-					writeFile(t, filepath.Join(root, "utf16.txt"), []byte("odd"))
+					testutil.WriteFile(t, filepath.Join(root, "utf16.txt"), []byte("odd"))
 				},
 				wantErr: `checkout would overwrite dirty path "utf16.txt"`,
 			},
 			{
 				name: "invalid-boolean-worktree-encoding-attribute",
 				mutate: func(t *testing.T, _ *Repository, root string) {
-					writeFile(t, filepath.Join(root, ".gitattributes"), []byte("crlf.txt text eol=crlf\nutf16.txt working-tree-encoding -text\n"))
+					testutil.WriteFile(t, filepath.Join(root, ".gitattributes"), []byte("crlf.txt text eol=crlf\nutf16.txt working-tree-encoding -text\n"))
 				},
 				wantErr: "true/false and empty assignments are unsupported",
 			},
@@ -1010,7 +974,7 @@ func TestSparseCheckCleanMultiFileMergeAndValidation(t *testing.T) {
 					if err := repo.SetLocalConfig("filter.custom.clean", "never-run"); err != nil {
 						t.Fatal(err)
 					}
-					writeFile(t, filepath.Join(root, ".gitattributes"), []byte("plain.txt filter=custom\ncrlf.txt text eol=crlf\nutf16.txt working-tree-encoding=UTF-16LE -text\n"))
+					testutil.WriteFile(t, filepath.Join(root, ".gitattributes"), []byte("plain.txt filter=custom\ncrlf.txt text eol=crlf\nutf16.txt working-tree-encoding=UTF-16LE -text\n"))
 				},
 				wantErr: "external filter",
 			},

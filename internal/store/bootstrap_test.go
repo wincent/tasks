@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/testutil"
 )
 
@@ -25,15 +26,7 @@ func emptyRepository(t *testing.T) *git.Repository {
 		t.Fatal(err)
 	}
 	t.Cleanup(repo.Close)
-	tree, err := repo.WriteTree(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	main, err := repo.WriteCommit(tree, nil, signature, signature, "implementation\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	publish(t, repo, "refs/heads/main", main, git.ID{})
+	gittest.SeedMain(t, repo)
 	return repo
 }
 
@@ -56,7 +49,7 @@ func TestBootstrapExplicitLocalHistory(t *testing.T) {
 	}
 	repo := emptyRepository(t)
 	copyFixtureTasks(t, remote, repo)
-	publish(t, repo, Branch, id, git.ID{})
+	gittest.PublishRef(t, repo, Branch, id, git.ID{})
 	for key, value := range map[string]string{
 		"remote.origin.url":   remotePaths.WorkDir,
 		"remote.origin.fetch": "+refs/heads/main:refs/remotes/origin/main",
@@ -69,7 +62,7 @@ func TestBootstrapExplicitLocalHistory(t *testing.T) {
 	}
 	paths, _ := repo.Paths()
 	configPath := filepath.Join(paths.CommonDir, "config")
-	config := mustRead(t, configPath)
+	config := testutil.ReadFile(t, configPath)
 	t.Setenv("PATH", "/nonexistent")
 	for i := range 2 {
 		withSession(t, repo, func(session *Session) {
@@ -89,7 +82,7 @@ func TestBootstrapExplicitLocalHistory(t *testing.T) {
 				}
 			}
 		})
-		if !reflect.DeepEqual(config, mustRead(t, configPath)) {
+		if !reflect.DeepEqual(config, testutil.ReadFile(t, configPath)) {
 			t.Fatal("changed remote/tracking configuration")
 		}
 		if i == 0 {
@@ -123,7 +116,7 @@ func TestBootstrapUnbornAndLayoutMarkerIsolation(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer repo.Close()
-			seedLocalTasks(t, repo)
+			gittest.SeedLocalTasks(t, repo, "")
 			withSession(t, repo, func(session *Session) {
 				opened, err := session.Ensure()
 				if err != nil {
@@ -133,12 +126,12 @@ func TestBootstrapUnbornAndLayoutMarkerIsolation(t *testing.T) {
 				paths, _ := repo.Paths()
 				for _, marker := range []string{"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_START"} {
 					private := filepath.Join(opened.Paths.GitDir, marker)
-					mustWrite(t, filepath.Join(paths.GitDir, marker), []byte("another checkout"))
+					testutil.WriteFile(t, filepath.Join(paths.GitDir, marker), []byte("another checkout"))
 					if err := opened.RequireClean("EXAMPLE-1 task.md"); err != nil {
 						t.Fatalf("foreign %s contaminated tasks: %v", marker, err)
 					}
 					for range 2 {
-						mustWrite(t, private, []byte("local operation"))
+						testutil.WriteFile(t, private, []byte("local operation"))
 						if err := opened.RequireClean("EXAMPLE-1 task.md"); err == nil {
 							t.Fatalf("ignored %s", marker)
 						}
@@ -278,7 +271,7 @@ func TestBootstrapRejectsNonOrphanBeforeCreatingCheckout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publish(t, repo, Branch, main.ID, git.ID{})
+	gittest.PublishRef(t, repo, Branch, main.ID, git.ID{})
 	withSession(t, repo, func(session *Session) {
 		paths, _ := repo.Paths()
 		before := testutil.SnapshotTree(t, paths.CommonDir)
@@ -309,7 +302,7 @@ func TestIgnoreCheckoutAtRejectsSymlinkFIFOAndDirectory(t *testing.T) {
 			outside := filepath.Join(t.TempDir(), "outside.txt")
 			switch kind {
 			case "symlink":
-				mustWrite(t, outside, []byte("precious\n"))
+				testutil.WriteFile(t, outside, []byte("precious\n"))
 				if err := os.Symlink(outside, exclude); err != nil {
 					t.Fatal(err)
 				}
@@ -334,7 +327,7 @@ func TestIgnoreCheckoutAtRejectsSymlinkFIFOAndDirectory(t *testing.T) {
 			}
 			switch kind {
 			case "symlink":
-				if got := string(mustRead(t, outside)); got != "precious\n" {
+				if got := string(testutil.ReadFile(t, outside)); got != "precious\n" {
 					t.Fatalf("symlink target modified: %q", got)
 				}
 			case "dangling":
@@ -351,7 +344,7 @@ func TestOpenRegularAppendRejectsSymlinkFIFOAndDirectory(t *testing.T) {
 	dir := t.TempDir()
 
 	regular := filepath.Join(dir, "exclude")
-	mustWrite(t, regular, []byte("existing\n"))
+	testutil.WriteFile(t, regular, []byte("existing\n"))
 	file, err := openRegularAppend(regular, 0644)
 	if err != nil {
 		t.Fatalf("openRegularAppend(regular) = %v", err)
@@ -363,12 +356,12 @@ func TestOpenRegularAppendRejectsSymlinkFIFOAndDirectory(t *testing.T) {
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if got := string(mustRead(t, regular)); got != "existing\n/tasks/\n" {
+	if got := string(testutil.ReadFile(t, regular)); got != "existing\n/tasks/\n" {
 		t.Fatalf("regular append content = %q", got)
 	}
 
 	outside := filepath.Join(dir, "outside")
-	mustWrite(t, outside, []byte("precious\n"))
+	testutil.WriteFile(t, outside, []byte("precious\n"))
 	link := filepath.Join(dir, "link")
 	if err := os.Symlink(outside, link); err != nil {
 		t.Fatal(err)
@@ -377,7 +370,7 @@ func TestOpenRegularAppendRejectsSymlinkFIFOAndDirectory(t *testing.T) {
 		f.Close()
 		t.Fatal("openRegularAppend followed symlink")
 	}
-	if got := string(mustRead(t, outside)); got != "precious\n" {
+	if got := string(testutil.ReadFile(t, outside)); got != "precious\n" {
 		t.Fatalf("symlink target modified: %q", got)
 	}
 

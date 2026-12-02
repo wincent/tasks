@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 type configurationEntry struct{ name, value string }
@@ -233,7 +235,7 @@ func TestInjectedParametersPrecedenceAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	paths, _ := original.Paths()
-	before := readFile(t, filepath.Join(paths.CommonDir, "config"))
+	before := testutil.ReadFile(t, filepath.Join(paths.CommonDir, "config"))
 	sentinel := filepath.Join(t.TempDir(), "must-not-exist")
 	literal := "$(touch " + sentinel + "); quote=' and bang!\nsecond line"
 	injectConfiguration(t, [2]string{"tasktool.value", "counted"})
@@ -271,7 +273,7 @@ func TestInjectedParametersPrecedenceAndIsolation(t *testing.T) {
 	if got, err := repo.Config("tasktool.value"); err != nil || got != "last=value" {
 		t.Fatal("live handle followed changed environment", got, err)
 	}
-	if !bytes.Equal(before, readFile(t, filepath.Join(paths.CommonDir, "config"))) {
+	if !bytes.Equal(before, testutil.ReadFile(t, filepath.Join(paths.CommonDir, "config"))) {
 		t.Fatal("parameters changed repository config")
 	}
 }

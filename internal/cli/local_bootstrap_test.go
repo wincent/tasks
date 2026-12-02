@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/store"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestInitRequiresExplicitLocalTaskHistory(t *testing.T) {
@@ -16,7 +18,7 @@ func TestInitRequiresExplicitLocalTaskHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	setRef(t, repo, store.Branch, git.ID{}, ref.ID)
+	gittest.PublishRef(t, repo, store.Branch, git.ID{}, ref.ID)
 	for key, value := range map[string]string{"remote.first.url": "git@ssh-alias:project.git", "remote.second.url": "/inaccessible/project.git"} {
 		if err := repo.SetLocalConfig(key, value); err != nil {
 			t.Fatal(err)
@@ -26,7 +28,7 @@ func TestInitRequiresExplicitLocalTaskHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	config := uiBytes(t, filepath.Join(paths.CommonDir, "config"))
+	config := testutil.ReadFile(t, filepath.Join(paths.CommonDir, "config"))
 	t.Setenv("PATH", "/nonexistent")
 	for _, args := range [][]string{{"init"}, {"create", "Missing history", "--body", "requirements"}} {
 		output, _, err := invoke(root, "", args...)
@@ -52,11 +54,11 @@ func TestInitRequiresExplicitLocalTaskHistory(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(root, "tasks")); !os.IsNotExist(err) {
 			t.Fatalf("created checkout: %v", err)
 		}
-		if string(config) != string(uiBytes(t, filepath.Join(paths.CommonDir, "config"))) {
+		if string(config) != string(testutil.ReadFile(t, filepath.Join(paths.CommonDir, "config"))) {
 			t.Fatal("changed configuration")
 		}
 	}
-	seedLocalTasks(t, repo)
+	gittest.SeedLocalTasks(t, repo, "prefix: EXAMPLE\n")
 	if got := strings.TrimSpace(run(t, root, "init")); got != filepath.Join(root, "tasks") {
 		t.Fatal(got)
 	}

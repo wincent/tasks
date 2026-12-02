@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestFindCheckoutSelectedAvoidsOpeningUnrelatedWorktrees(t *testing.T) {
@@ -15,12 +17,9 @@ func TestFindCheckoutSelectedAvoidsOpeningUnrelatedWorktrees(t *testing.T) {
 	repo, root := fixture(t)
 	base := fixtureRevision(t, repo, mainRef)
 	for _, branch := range []string{"task/example-1", "task/example-2", "task/example-3"} {
-		setRef(t, repo, "refs/heads/"+branch, base, git.ID{})
+		gittest.PublishRef(t, repo, "refs/heads/"+branch, base, git.ID{})
 	}
-	dir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	dir := testutil.TempDir(t)
 	wt1 := filepath.Join(dir, "wt1")
 	wt2 := filepath.Join(dir, "wt2")
 	wt3 := filepath.Join(dir, "wt3")
@@ -32,7 +31,7 @@ func TestFindCheckoutSelectedAvoidsOpeningUnrelatedWorktrees(t *testing.T) {
 	wt2Paths := fixturePaths(t, openFixtureRepo(t, wt2))
 	// Corrupt wt2's HEAD so libgit2 still validates the worktree registration
 	// (InvalidReason == "") while git.OpenCheckout(wt2) fails with HeadErr.
-	writeSafetyFile(t, filepath.Join(wt2Paths.GitDir, "HEAD"), "ref: refs/tags/not-a-branch\n")
+	testutil.WriteFile(t, filepath.Join(wt2Paths.GitDir, "HEAD"), []byte("ref: refs/tags/not-a-branch\n"))
 
 	if _, err := checkouts(repo); err == nil || !strings.Contains(err.Error(), "non-branch") {
 		t.Fatalf("expected checkouts(repo) to fail on corrupted wt2 HEAD, got %v", err)
@@ -75,7 +74,7 @@ func TestFindCheckoutSelectedAvoidsOpeningUnrelatedWorktrees(t *testing.T) {
 	// From a linked worktree, selecting wt1 must not even open primary when
 	// primary's HEAD is corrupted.
 	primaryPaths := fixturePaths(t, repo)
-	writeSafetyFile(t, filepath.Join(primaryPaths.GitDir, "HEAD"), "ref: refs/tags/not-a-branch\n")
+	testutil.WriteFile(t, filepath.Join(primaryPaths.GitDir, "HEAD"), []byte("ref: refs/tags/not-a-branch\n"))
 	linkedRepo := openFixtureRepo(t, wt3)
 	entry, err := findCheckout(linkedRepo, wt3, "EXAMPLE", 1, wt1, nil)
 	if err != nil {
@@ -91,12 +90,9 @@ func TestFindCheckoutSelectedPreservesErrorsAndPrimarySelection(t *testing.T) {
 	repo, root := fixture(t)
 	base := fixtureRevision(t, repo, mainRef)
 	for _, branch := range []string{"task/example-1", "task/example-1-alt", "task/example-1-det", "task/example-1-inv", "task/example-2"} {
-		setRef(t, repo, "refs/heads/"+branch, base, git.ID{})
+		gittest.PublishRef(t, repo, "refs/heads/"+branch, base, git.ID{})
 	}
-	dir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	dir := testutil.TempDir(t)
 	wt1 := filepath.Join(dir, "wt1")
 	wtAlt := filepath.Join(dir, "wt-alt")
 	wt2 := filepath.Join(dir, "wt2")
@@ -110,7 +106,7 @@ func TestFindCheckoutSelectedPreservesErrorsAndPrimarySelection(t *testing.T) {
 
 	// Detach HEAD in wtDetached.
 	wtDetachedPaths := fixturePaths(t, openFixtureRepo(t, wtDetached))
-	writeSafetyFile(t, filepath.Join(wtDetachedPaths.GitDir, "HEAD"), base.String()+"\n")
+	testutil.WriteFile(t, filepath.Join(wtDetachedPaths.GitDir, "HEAD"), []byte(base.String()+"\n"))
 
 	// Invalidate wtInvalid so git_worktree_validate reports InvalidReason != ""
 	// while keeping the directory present on disk for --worktree resolution.
@@ -168,7 +164,7 @@ func TestFindCheckoutSelectedPreservesErrorsAndPrimarySelection(t *testing.T) {
 	}
 
 	// Primary checkout on a task branch can be selected both from primary and from a linked worktree.
-	setRef(t, repo, "refs/heads/task/example-3", base, git.ID{})
+	gittest.PublishRef(t, repo, "refs/heads/task/example-3", base, git.ID{})
 	fixtureSwitchBranch(t, repo, "task/example-3")
 	for _, tc := range []struct {
 		name   string
@@ -198,12 +194,9 @@ func TestWorktreeCheckoutsAndFreshCheckoutsPrimaryLayouts(t *testing.T) {
 		repo, root := fixture(t)
 		base := fixtureRevision(t, repo, mainRef)
 		for _, branch := range []string{"task/example-1", "task/example-2"} {
-			setRef(t, repo, "refs/heads/"+branch, base, git.ID{})
+			gittest.PublishRef(t, repo, "refs/heads/"+branch, base, git.ID{})
 		}
-		dir, err := filepath.EvalSymlinks(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
+		dir := testutil.TempDir(t)
 		wt1 := filepath.Join(dir, "wt1")
 		fixtureAddWorktree(t, repo, wt1, "task/example-1")
 		linked := openFixtureRepo(t, wt1)
@@ -257,10 +250,7 @@ func TestWorktreeCheckoutsAndFreshCheckoutsPrimaryLayouts(t *testing.T) {
 
 	t.Run("bare-in-dot-git-ignores-bare-head", func(t *testing.T) {
 		t.Parallel()
-		container, err := filepath.EvalSymlinks(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
+		container := testutil.TempDir(t)
 		bare, err := git.Init(filepath.Join(container, ".git"), "", true)
 		if err != nil {
 			t.Fatal(err)
@@ -284,8 +274,8 @@ func TestWorktreeCheckoutsAndFreshCheckoutsPrimaryLayouts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		setRef(t, bare, mainRef, first, git.ID{})
-		setRef(t, bare, "refs/heads/task/example-1", first, git.ID{})
+		gittest.PublishRef(t, bare, mainRef, first, git.ID{})
+		gittest.PublishRef(t, bare, "refs/heads/task/example-1", first, git.ID{})
 
 		mainDir := filepath.Join(container, "main")
 		taskDir := filepath.Join(container, "task-1")
@@ -294,7 +284,7 @@ func TestWorktreeCheckoutsAndFreshCheckoutsPrimaryLayouts(t *testing.T) {
 
 		// Even if the bare repository's HEAD points to a non-branch ref,
 		// checkouts, freshCheckouts, and findCheckout must ignore bare HEAD.
-		writeSafetyFile(t, filepath.Join(container, ".git", "HEAD"), "ref: refs/tags/not-a-branch\n")
+		testutil.WriteFile(t, filepath.Join(container, ".git", "HEAD"), []byte("ref: refs/tags/not-a-branch\n"))
 
 		linked := openFixtureRepo(t, mainDir)
 		entries, err := checkouts(linked)

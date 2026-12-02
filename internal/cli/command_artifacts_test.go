@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/store"
 	"github.com/wincent/tasks/internal/testutil"
 )
@@ -33,8 +34,8 @@ func TestStoreArtifacts(t *testing.T) {
 	}
 	first := filepath.Join(checkout, "z result.json")
 	second := filepath.Join(root, "a.bin")
-	writeSafetyFile(t, first, "{}\n")
-	writeSafetyFile(t, second, "\x00\xff\x01")
+	testutil.WriteFile(t, first, []byte("{}\n"))
+	testutil.WriteFile(t, second, []byte("\x00\xff\x01"))
 
 	tasks, err := store.Open(repo)
 	if err != nil {
@@ -46,13 +47,13 @@ func TestStoreArtifacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	modified := string(content) + "\nunrelated unstaged changes\n"
-	writeSafetyFile(t, ticket, modified)
+	testutil.WriteFile(t, ticket, []byte(modified))
 	staged := git.TreeEdit{Path: "unrelated.txt", Mode: 0100644}
 	staged.ID, err = tasks.Repository.WriteBlob([]byte("staged"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixtureEditIndex(t, tasks.Repository, staged)
+	gittest.EditIndex(t, tasks.Repository, staged)
 	ref := func() git.ID {
 		t.Helper()
 		value, err := repo.Reference(store.Branch)
@@ -131,7 +132,7 @@ func TestStoreArtifactsRefusesObstructions(t *testing.T) {
 	repo, root := fixture(t)
 	ticket := strings.TrimSpace(run(t, root, "create", "Benchmark", "--body", "Evidence"))
 	const input = "new.json"
-	writeSafetyFile(t, filepath.Join(root, input), "{}\n")
+	testutil.WriteFile(t, filepath.Join(root, input), []byte("{}\n"))
 	storage := filepath.Join(filepath.Dir(ticket), "storage")
 	if err := os.Symlink(t.TempDir(), storage); err != nil {
 		t.Fatal(err)
@@ -163,7 +164,7 @@ func TestStoreArtifactsRejectsControlNamesAndSanitizesTTYListing(t *testing.T) {
 	} {
 		t.Run("reject-"+tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), tc.filename)
-			writeSafetyFile(t, path, "data\n")
+			testutil.WriteFile(t, path, []byte("data\n"))
 			fails(t, root, "invalid artifact filename", "store", "1", path)
 		})
 	}
@@ -180,7 +181,7 @@ func TestStoreArtifactsRejectsControlNamesAndSanitizesTTYListing(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(artifactPath), 0755); err != nil {
 		t.Fatal(err)
 	}
-	writeSafetyFile(t, artifactPath, "data\n")
+	testutil.WriteFile(t, artifactPath, []byte("data\n"))
 	commitFixtureFiles(t, tasks.Path, "commit control artifact", "storage/EXAMPLE-1/"+dirtyName)
 
 	gotTTY, diag, err := outputTerminalEnv(t, root, testutil.EnvWithOverrides(nil, "TERM=dumb"), "store", "1")
@@ -206,7 +207,7 @@ func TestStoreArtifactsRejectsSymlinkFIFOAndDirectory(t *testing.T) {
 
 	dir := t.TempDir()
 	target := filepath.Join(dir, "secret.txt")
-	writeSafetyFile(t, target, "secret\n")
+	testutil.WriteFile(t, target, []byte("secret\n"))
 
 	link := filepath.Join(dir, "link.txt")
 	if err := os.Symlink(target, link); err != nil {
@@ -279,7 +280,7 @@ func TestStoreArtifactsOnProspectiveCheckout(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		setRef(t, repo, store.Branch, tip, base)
+		gittest.PublishRef(t, repo, store.Branch, tip, base)
 		return tip
 	}
 
@@ -300,8 +301,8 @@ func TestStoreArtifactsOnProspectiveCheckout(t *testing.T) {
 
 		first := filepath.Join(root, "result.json")
 		second := filepath.Join(root, "raw.bin")
-		writeSafetyFile(t, first, "{}\n")
-		writeSafetyFile(t, second, "\x00\xff\x01")
+		testutil.WriteFile(t, first, []byte("{}\n"))
+		testutil.WriteFile(t, second, []byte("\x00\xff\x01"))
 
 		const wantOut = "tasks/storage/EXAMPLE-1/result.json\ntasks/storage/EXAMPLE-1/raw.bin\n"
 		if out := run(t, root, "store", "1", first, second); out != wantOut {
@@ -344,7 +345,7 @@ func TestStoreArtifactsOnProspectiveCheckout(t *testing.T) {
 			t.Fatal(err)
 		}
 		input := filepath.Join(root, "result.txt")
-		writeSafetyFile(t, input, "data\n")
+		testutil.WriteFile(t, input, []byte("data\n"))
 
 		fails(t, root, "external filter", "store", "1", input)
 		if _, err := os.Lstat(filepath.Join(root, "tasks")); !os.IsNotExist(err) {

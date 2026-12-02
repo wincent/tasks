@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/process"
 	"github.com/wincent/tasks/internal/testutil"
 )
@@ -192,7 +193,7 @@ func TestDefaultTargetBranchCleanupUsesConfiguredDefaultAndTaskTopic(t *testing.
 		t.Fatal(err)
 	}
 	mainTip := commitImplementation(t, mainWt.Paths.WorkDir, "main.txt", "on main\n")
-	setRef(t, repo, mainRef, mainTip, git.ID{})
+	gittest.PublishRef(t, repo, mainRef, mainTip, git.ID{})
 	fixtureRemoveWorktree(t, repo, mainWt.Paths.WorkDir)
 
 	otherWt, err := createCheckout(repo, "topic-other-", masterTip, "")
@@ -204,10 +205,10 @@ func TestDefaultTargetBranchCleanupUsesConfiguredDefaultAndTaskTopic(t *testing.
 
 	// DEMO-1 (Topic: main) checks main, not master; orphaned branches for
 	// unrecorded task 99 fall back to default_target_branch (master).
-	setRef(t, repo, "refs/heads/task/demo-1-in-main", mainTip, git.ID{})
-	setRef(t, repo, "refs/heads/task/demo-1-not-in-main", otherTip, git.ID{})
-	setRef(t, repo, "refs/heads/task/demo-99-in-master", masterTip, git.ID{})
-	setRef(t, repo, "refs/heads/task/demo-99-only-in-main", mainTip, git.ID{})
+	gittest.PublishRef(t, repo, "refs/heads/task/demo-1-in-main", mainTip, git.ID{})
+	gittest.PublishRef(t, repo, "refs/heads/task/demo-1-not-in-main", otherTip, git.ID{})
+	gittest.PublishRef(t, repo, "refs/heads/task/demo-99-in-master", masterTip, git.ID{})
+	gittest.PublishRef(t, repo, "refs/heads/task/demo-99-only-in-main", mainTip, git.ID{})
 
 	for _, apply := range []bool{false, true} {
 		args, action := []string{"cleanup"}, "Would remove"

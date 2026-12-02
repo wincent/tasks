@@ -235,7 +235,7 @@ func TestProgramStatusLaunchWiring(t *testing.T) {
 				if err := os.MkdirAll(filepath.Dir(cfgPath), 0700); err != nil {
 					t.Fatal(err)
 				}
-				writeSafetyFile(t, cfgPath, tc.configYAML)
+				testutil.WriteFile(t, cfgPath, []byte(tc.configYAML))
 				env = testutil.EnvWithOverrides(env, "XDG_CONFIG_HOME="+xdg)
 			}
 

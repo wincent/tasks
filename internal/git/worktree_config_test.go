@@ -76,10 +76,10 @@ func TestWorktreeConfigMaterialization(t *testing.T) {
 			if err := repo.AddWorktree("child", destination, "refs/heads/tasks"); err != nil {
 				t.Fatal(err)
 			}
-			if got := readFile(t, filepath.Join(destination, "fixture.txt")); !bytes.Equal(got, []byte("line\r\n")) {
+			if got := testutil.ReadFile(t, filepath.Join(destination, "fixture.txt")); !bytes.Equal(got, []byte("line\r\n")) {
 				t.Fatalf("line endings: %q", got)
 			}
-			if got := readFile(t, filepath.Join(destination, "encoded.txt")); !bytes.Equal(got, []byte{'A', 0, '\r', 0, '\n', 0}) {
+			if got := testutil.ReadFile(t, filepath.Join(destination, "encoded.txt")); !bytes.Equal(got, []byte{'A', 0, '\r', 0, '\n', 0}) {
 				t.Fatalf("encoding: %x", got)
 			}
 		})
@@ -315,8 +315,8 @@ func TestPreflightWorktreeIndexFiltersAndEncodings(t *testing.T) {
 		})
 		publish(t, repo, "refs/heads/tasks", tip, ID{})
 		cfgPath := filepath.Join(root, ".git", "config")
-		existing := readFile(t, cfgPath)
-		writeFile(t, cfgPath, append(existing, []byte("\n[filter \"valueless\"]\n\tsmudge\n")...))
+		existing := testutil.ReadFile(t, cfgPath)
+		testutil.WriteFile(t, cfgPath, append(existing, []byte("\n[filter \"valueless\"]\n\tsmudge\n")...))
 		// libgit2's git_config_get_string returns NULL for valueless boolean keys,
 		// matching configuredCommand()'s C.GoString(nil) == "" behavior.
 		if err := repo.ValidateProspectiveWorktreeContents("child", "refs/heads/tasks", nil); err != nil {
@@ -426,8 +426,8 @@ func TestPreflightWorktreeIndexFiltersAndEncodings(t *testing.T) {
 		})
 		publish(t, repo, "refs/heads/tasks", tip, ID{})
 		cfgPath := filepath.Join(root, ".git", "config")
-		existing := readFile(t, cfgPath)
-		writeFile(t, cfgPath, append(existing, []byte("\n[core]\n\tcheckRoundtripEncoding\n")...))
+		existing := testutil.ReadFile(t, cfgPath)
+		testutil.WriteFile(t, cfgPath, append(existing, []byte("\n[core]\n\tcheckRoundtripEncoding\n")...))
 		err := repo.ValidateProspectiveWorktreeContents("child", "refs/heads/tasks", nil)
 		if err == nil || !strings.Contains(err.Error(), "core.checkRoundtripEncoding requires a value") {
 			t.Fatalf("expected checkRoundtripEncoding config error, got %v", err)

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestShowNumberValidation(t *testing.T) {
@@ -26,7 +28,7 @@ func TestShowStagedRename(t *testing.T) {
 	const newName = "EXAMPLE-1 New title.md"
 	const content = "# Example task\n\nStatus: open\n"
 	commitTaskText(t, repo, filepath.Join(metadata, oldName), content)
-	systemGit(t, metadata, "mv", "--", oldName, newName)
+	testutil.RunGit(t, metadata, "mv", "--", oldName, newName)
 
 	for _, args := range [][]string{{"show", "1"}, {"show"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
@@ -72,7 +74,7 @@ func TestShowLatestTask(t *testing.T) {
 		}
 		path := filepath.Join(root, "tasks", "EXAMPLE-10 Task.md")
 		content := "# Highest task\n\nStatus: open\nManual edit without final newline"
-		writeSafetyFile(t, path, content)
+		testutil.WriteFile(t, path, []byte(content))
 		for _, cwd := range []string{root, linked.Paths.WorkDir} {
 			for _, args := range [][]string{{"show"}, {"show", "--raw"}, {"show", "EXAMPLE-10"}, {"show", "10", "--raw"}} {
 				if got := run(t, cwd, args...); got != content {
@@ -83,24 +85,24 @@ func TestShowLatestTask(t *testing.T) {
 				t.Fatalf("explicit selection: %q", got)
 			}
 		}
-		if got := string(uiBytes(t, path)); got != content {
+		if got := string(testutil.ReadFile(t, path)); got != content {
 			t.Fatalf("show modified task: %q", got)
 		}
 		for _, status := range []string{"merged", "unknown"} {
 			content := "# Highest task\n\nStatus: " + status + "\nManual edit without final newline"
-			writeSafetyFile(t, path, content)
+			testutil.WriteFile(t, path, []byte(content))
 			if got := run(t, root, "show"); got != content {
 				t.Fatalf("status %q: %q != %q", status, got, content)
 			}
-			if got := string(uiBytes(t, path)); got != content {
+			if got := string(testutil.ReadFile(t, path)); got != content {
 				t.Fatalf("show modified task: %q", got)
 			}
 		}
 		// Untracked tasks count, and malformed unrelated records do not prevent
 		// reading the latest task for diagnosis.
-		writeSafetyFile(t, filepath.Join(root, "tasks", "EXAMPLE-20 Untracked.md"), "Latest untracked task")
-		writeSafetyFile(t, filepath.Join(root, "tasks", "EXAMPLE-2 Task.md"), "Broken status")
-		writeSafetyFile(t, filepath.Join(root, "tasks", "notes.md"), "Not a task")
+		testutil.WriteFile(t, filepath.Join(root, "tasks", "EXAMPLE-20 Untracked.md"), []byte("Latest untracked task"))
+		testutil.WriteFile(t, filepath.Join(root, "tasks", "EXAMPLE-2 Task.md"), []byte("Broken status"))
+		testutil.WriteFile(t, filepath.Join(root, "tasks", "notes.md"), []byte("Not a task"))
 		if got := run(t, linked.Paths.WorkDir, "show"); got != "Latest untracked task" {
 			t.Fatal(got)
 		}
@@ -127,8 +129,8 @@ func TestShowLatestTask(t *testing.T) {
 			want := "regular file"
 			switch kind {
 			case "duplicate":
-				writeSafetyFile(t, latest, "First copy")
-				writeSafetyFile(t, filepath.Join(filepath.Dir(path), "EXAMPLE-10 Duplicate.md"), "Second copy")
+				testutil.WriteFile(t, latest, []byte("First copy"))
+				testutil.WriteFile(t, filepath.Join(filepath.Dir(path), "EXAMPLE-10 Duplicate.md"), []byte("Second copy"))
 				want = "found 2"
 			case "symlink":
 				if err := os.Symlink(path, latest); err != nil {

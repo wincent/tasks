@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestWorktreeInventoryIncludesLockedAndMissing(t *testing.T) {
@@ -13,10 +15,7 @@ func TestWorktreeInventoryIncludesLockedAndMissing(t *testing.T) {
 	first := commit(t, r, "first")
 	publish(t, r, "refs/heads/main", first, ID{})
 	publish(t, r, "refs/heads/linked", first, ID{})
-	parent, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	parent := testutil.TempDir(t)
 	path := filepath.Join(parent, "linked\ncheckout")
 	if err := r.AddWorktree("linked", path, "refs/heads/linked"); err != nil {
 		t.Fatal(err)
@@ -36,7 +35,7 @@ func TestWorktreeInventoryIncludesLockedAndMissing(t *testing.T) {
 		t.Fatalf("inventory: %+v %v", entries, err)
 	}
 	paths, _ := linked.Paths()
-	writeFile(t, filepath.Join(paths.GitDir, "locked"), []byte("portable drive\n"))
+	testutil.WriteFile(t, filepath.Join(paths.GitDir, "locked"), []byte("portable drive\n"))
 	entries, err = r.Worktrees()
 	if err != nil || len(entries) != 1 || !entries[0].Locked {
 		t.Fatalf("locked: %+v %v", entries, err)
@@ -56,10 +55,7 @@ func TestOpenCheckoutAndPathsAndWorktreesMatchSeparateCalls(t *testing.T) {
 	first := commit(t, r, "first")
 	publish(t, r, "refs/heads/main", first, ID{})
 	publish(t, r, "refs/heads/linked", first, ID{})
-	parent, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	parent := testutil.TempDir(t)
 	linkedPath := filepath.Join(parent, "linked")
 	if err := r.AddWorktree("linked", linkedPath, "refs/heads/linked"); err != nil {
 		t.Fatal(err)
@@ -99,7 +95,7 @@ func TestOpenCheckoutAndPathsAndWorktreesMatchSeparateCalls(t *testing.T) {
 	}
 
 	// HeadErr must not prevent Paths from being populated.
-	writeFile(t, filepath.Join(linkedPaths.GitDir, "HEAD"), []byte("ref: refs/tags/not-a-branch\n"))
+	testutil.WriteFile(t, filepath.Join(linkedPaths.GitDir, "HEAD"), []byte("ref: refs/tags/not-a-branch\n"))
 	badHead, badSummary, err := OpenCheckout(linkedPath)
 	if err != nil {
 		t.Fatal(err)
@@ -119,10 +115,7 @@ func TestPrimaryPathsAndOpenCheckoutCommonDir(t *testing.T) {
 		first := commit(t, r, "first")
 		publish(t, r, "refs/heads/main", first, ID{})
 		publish(t, r, "refs/heads/linked", first, ID{})
-		parent, err := filepath.EvalSymlinks(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
+		parent := testutil.TempDir(t)
 		linkedPath := filepath.Join(parent, "linked")
 		if err := r.AddWorktree("linked", linkedPath, "refs/heads/linked"); err != nil {
 			t.Fatal(err)
@@ -169,7 +162,7 @@ func TestPrimaryPathsAndOpenCheckoutCommonDir(t *testing.T) {
 		}
 
 		// PrimaryPaths must still succeed when primary HEAD is invalid.
-		writeFile(t, filepath.Join(wantPaths.GitDir, "HEAD"), []byte("ref: refs/tags/not-a-branch\n"))
+		testutil.WriteFile(t, filepath.Join(wantPaths.GitDir, "HEAD"), []byte("ref: refs/tags/not-a-branch\n"))
 		gotLinkedPrimary, err = linked.PrimaryPaths()
 		if err != nil || gotLinkedPrimary != wantPaths {
 			t.Fatalf("linked.PrimaryPaths() with bad primary HEAD = (%+v, %v), want (%+v, nil)", gotLinkedPrimary, err, wantPaths)
@@ -186,10 +179,7 @@ func TestPrimaryPathsAndOpenCheckoutCommonDir(t *testing.T) {
 
 	t.Run("bare-in-dot-git", func(t *testing.T) {
 		t.Parallel()
-		container, err := filepath.EvalSymlinks(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
+		container := testutil.TempDir(t)
 		gitDir := filepath.Join(container, ".git")
 		bare, err := Init(gitDir, "", true)
 		if err != nil {
@@ -223,7 +213,7 @@ func TestPrimaryPathsAndOpenCheckoutCommonDir(t *testing.T) {
 		}
 
 		// Bare primary with invalid HEAD still reports Bare=true and valid Paths.
-		writeFile(t, filepath.Join(wantPaths.GitDir, "HEAD"), []byte("ref: refs/tags/not-a-branch\n"))
+		testutil.WriteFile(t, filepath.Join(wantPaths.GitDir, "HEAD"), []byte("ref: refs/tags/not-a-branch\n"))
 		linkedPaths, err := linked.Paths()
 		if err != nil {
 			t.Fatal(err)
@@ -243,10 +233,7 @@ func TestPrimaryPathsAndOpenCheckoutCommonDir(t *testing.T) {
 
 	t.Run("separate-git-dir", func(t *testing.T) {
 		t.Parallel()
-		base, err := filepath.EvalSymlinks(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
+		base := testutil.TempDir(t)
 		gitDir := filepath.Join(base, "separate-git")
 		workDir := filepath.Join(base, "checkout")
 		sep, err := Init(gitDir, workDir, false)

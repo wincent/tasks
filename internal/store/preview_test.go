@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 )
 
 func TestPreviewReadsNativeSmudgedTargetBytes(t *testing.T) {
@@ -50,7 +51,7 @@ func TestPreviewReadsNativeSmudgedTargetBytes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			publish(t, repo, Branch, tip, git.ID{})
+			gittest.PublishRef(t, repo, Branch, tip, git.ID{})
 			session, err := Begin(context.Background(), repo)
 			if err != nil {
 				t.Fatal(err)
@@ -127,7 +128,7 @@ func TestCommitArtifactsProspectiveStore(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		publish(t, repo, Branch, tip, git.ID{})
+		gittest.PublishRef(t, repo, Branch, tip, git.ID{})
 		return repo, tip
 	}
 

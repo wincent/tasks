@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestFindIndexObstructionMatchesLinearScan(t *testing.T) {
@@ -243,8 +245,8 @@ func TestBatchArchiveUnarchiveArtifactsAndPlanSafety(t *testing.T) {
 	}
 	neighbor := "archive/0/EXAMPLE-2 Second.md.bak"
 	descendant := "archive/0/EXAMPLE-2 Second.md/child"
-	editIndex(t, tasks, git.TreeEdit{Path: neighbor, ID: blob, Mode: 0100644})
-	editIndex(t, tasks, git.TreeEdit{Path: descendant, ID: blob, Mode: 0100644})
+	gittest.EditIndex(t, tasks.Repository, git.TreeEdit{Path: neighbor, ID: blob, Mode: 0100644})
+	gittest.EditIndex(t, tasks.Repository, git.TreeEdit{Path: descendant, ID: blob, Mode: 0100644})
 
 	withSession(t, repo, func(s *Session) {
 		_, err := s.MoveTasks("EXAMPLE", []int{1, 2, 1001}, true)
@@ -255,12 +257,12 @@ func TestBatchArchiveUnarchiveArtifactsAndPlanSafety(t *testing.T) {
 
 	// Removing only the descendant leaves the non-obstructing ".bak" entry;
 	// batch archive across buckets 0 and 1000 must now succeed.
-	editIndex(t, tasks, git.TreeEdit{Path: descendant})
+	gittest.EditIndex(t, tasks.Repository, git.TreeEdit{Path: descendant})
 
 	// Conflicting .gitattributes on destination rejects the whole batch
 	// without moving any earlier ticket.
 	attrPath := filepath.Join(tasks.Path, ".gitattributes")
-	mustWrite(t, attrPath, []byte("archive/1000/* filter=custom\n"))
+	testutil.WriteFile(t, attrPath, []byte("archive/1000/* filter=custom\n"))
 	if err := repo.SetLocalConfig("filter.custom.clean", "never-execute"); err != nil {
 		t.Fatal(err)
 	}
@@ -318,8 +320,8 @@ func TestBatchArchiveUnarchiveArtifactsAndPlanSafety(t *testing.T) {
 	}
 	artNeighbor := "storage/EXAMPLE-1/report.txt-old"
 	artDescendant := "storage/EXAMPLE-1/report.txt/nested"
-	editIndex(t, tasks, git.TreeEdit{Path: artNeighbor, ID: blob, Mode: 0100644})
-	editIndex(t, tasks, git.TreeEdit{Path: artDescendant, ID: blob, Mode: 0100644})
+	gittest.EditIndex(t, tasks.Repository, git.TreeEdit{Path: artNeighbor, ID: blob, Mode: 0100644})
+	gittest.EditIndex(t, tasks.Repository, git.TreeEdit{Path: artDescendant, ID: blob, Mode: 0100644})
 	withSession(t, repo, func(s *Session) {
 		preview, err := s.Preview("EXAMPLE")
 		if err != nil {
@@ -335,7 +337,7 @@ func TestBatchArchiveUnarchiveArtifactsAndPlanSafety(t *testing.T) {
 			t.Fatalf("expected artifact index obstruction %q, got %v", artDescendant, err)
 		}
 	})
-	editIndex(t, tasks, git.TreeEdit{Path: artDescendant})
+	gittest.EditIndex(t, tasks.Repository, git.TreeEdit{Path: artDescendant})
 	withSession(t, repo, func(s *Session) {
 		preview, err := s.Preview("EXAMPLE")
 		if err != nil {
@@ -370,14 +372,14 @@ func TestBatchArchiveUnarchiveArtifactsAndPlanSafety(t *testing.T) {
 
 	// Modifying one ticket between PlanArchive and ArchiveTasks rejects the batch.
 	t3Path := filepath.Join(tasks.Path, "EXAMPLE-3 Third.md")
-	origT3 := mustRead(t, t3Path)
-	mustWrite(t, t3Path, append(origT3, []byte("\nEdited.\n")...))
+	origT3 := testutil.ReadFile(t, t3Path)
+	testutil.WriteFile(t, t3Path, append(origT3, []byte("\nEdited.\n")...))
 	withSession(t, repo, func(s *Session) {
 		if _, err := s.ArchiveTasks(plan); err == nil || !strings.Contains(err.Error(), "changed since archive selection") {
 			t.Fatalf("expected changed-ticket rejection, got %v", err)
 		}
 	})
-	mustWrite(t, t3Path, origT3)
+	testutil.WriteFile(t, t3Path, origT3)
 
 	// With unmodified files, ArchiveTasks archives all 5 tickets in one commit.
 	withSession(t, repo, func(s *Session) {
@@ -404,7 +406,7 @@ func TestProspectiveBatchArchiveAndPlan(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	initial := seedLocalTasks(t, repo)
+	initial := gittest.SeedLocalTasks(t, repo, "")
 	var edits []git.TreeEdit
 	for _, item := range []struct{ name, body string }{
 		{"EXAMPLE-1 One.md", "# EXAMPLE-1: One\n\nStatus: merged\n"},
@@ -425,7 +427,7 @@ func TestProspectiveBatchArchiveAndPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publish(t, repo, Branch, seeded, initial)
+	gittest.PublishRef(t, repo, Branch, seeded, initial)
 
 	// Prospective PlanArchive followed by prospective ArchiveTasks bootstraps
 	// and archives all 3 tickets across two buckets in one commit.

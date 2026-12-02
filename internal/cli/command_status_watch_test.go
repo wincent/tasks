@@ -683,7 +683,7 @@ func TestSessionActivityCacheRecoveryAndSafety(t *testing.T) {
 		"timestamp": t0.Format(time.RFC3339Nano),
 	})
 	body := string(header) + "\n" + `{"type":"message","timestamp":"` + t1.Format(time.RFC3339Nano) + `","message":{"role":"assistant","content":[{"type":"toolCall","id":"c2","name":"write"}]}}` + "\n"
-	writeSafetyFile(t, replacement, body)
+	testutil.WriteFile(t, replacement, []byte(body))
 	if err := os.Rename(replacement, sessPath); err != nil {
 		t.Fatal(err)
 	}
@@ -695,7 +695,7 @@ func TestSessionActivityCacheRecoveryAndSafety(t *testing.T) {
 
 	// Swap session file with a symlink -> must fail closed and drop activity.
 	realTarget := filepath.Join(t.TempDir(), "target.jsonl")
-	writeSafetyFile(t, realTarget, body)
+	testutil.WriteFile(t, realTarget, []byte(body))
 	if err := os.Remove(sessPath); err != nil {
 		t.Fatal(err)
 	}
@@ -805,7 +805,7 @@ func TestWatchStateCacheReuseAndInvalidation(t *testing.T) {
 
 	// Swapping claim-1.json for a symlink must fail closed.
 	target := filepath.Join(t.TempDir(), "claim-target.json")
-	writeSafetyFile(t, target, `{"worktree":"`+root+`"}`)
+	testutil.WriteFile(t, target, []byte(`{"worktree":"`+root+`"}`))
 	if err := os.Remove(claimPath); err != nil {
 		t.Fatal(err)
 	}
@@ -1666,8 +1666,8 @@ func TestReadActivityStateRejectsFIFOAndSymlinks(t *testing.T) {
 	if err := os.Mkdir(realDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeSafetyFile(t, filepath.Join(realDir, "claim-1.json"), `{}`)
-	writeSafetyFile(t, filepath.Join(realDir, "run-1.lock"), "")
+	testutil.WriteFile(t, filepath.Join(realDir, "claim-1.json"), []byte(`{}`))
+	testutil.WriteFile(t, filepath.Join(realDir, "run-1.lock"), []byte(""))
 
 	activity, info := readActivityStateInfo(realDir)
 	if info == nil || !info.IsDir() {
@@ -1695,7 +1695,7 @@ func TestReadActivityStateRejectsFIFOAndSymlinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	regular := filepath.Join(root, "tasks.file")
-	writeSafetyFile(t, regular, "not a directory")
+	testutil.WriteFile(t, regular, []byte("not a directory"))
 
 	for _, tc := range []struct {
 		name string

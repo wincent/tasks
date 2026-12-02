@@ -10,6 +10,7 @@ import (
 
 	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/store"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestSearchTitleSubstringsAndFilters(t *testing.T) {
@@ -86,8 +87,8 @@ func TestSearchPreservesListMarkersAndOwnership(t *testing.T) {
 	t.Parallel()
 	repo, root := fixture(t)
 	path := strings.TrimSpace(run(t, root, "create", "Matching title", "--body", "description"))
-	writeSafetyFile(t, path, string(uiBytes(t, path))+"\nManual change\n")
-	writeSafetyFile(t, filepath.Join(filepath.Dir(path), "EXAMPLE-2 Another matching title.md"), "# EXAMPLE-2: Another matching title\n\nStatus: open\n")
+	testutil.WriteFile(t, path, []byte(string(testutil.ReadFile(t, path))+"\nManual change\n"))
+	testutil.WriteFile(t, filepath.Join(filepath.Dir(path), "EXAMPLE-2 Another matching title.md"), []byte("# EXAMPLE-2: Another matching title\n\nStatus: open\n"))
 	tasks, err := store.Open(repo)
 	if err != nil {
 		t.Fatal(err)
@@ -108,7 +109,7 @@ func TestSearchPreservesListMarkersAndOwnership(t *testing.T) {
 	if err != nil || after != before {
 		t.Fatalf("search changed metadata: %+v %v", after, err)
 	}
-	writeSafetyFile(t, filepath.Join(filepath.Dir(path), "EXAMPLE-3 Unrelated broken.md"), "Status: invalid\n")
+	testutil.WriteFile(t, filepath.Join(filepath.Dir(path), "EXAMPLE-3 Unrelated broken.md"), []byte("Status: invalid\n"))
 	out, _, err := invoke(root, "", "search", "matching")
 	if err == nil || ExitCode(err) != 1 || !strings.Contains(err.Error(), "EXAMPLE-3 Unrelated broken.md") || !strings.Contains(out, "EXAMPLE-1\topen") || !strings.Contains(out, "EXAMPLE-2\topen") {
 		t.Fatalf("search must retain matches and report malformed nonmatching tasks: %q %v", out, err)

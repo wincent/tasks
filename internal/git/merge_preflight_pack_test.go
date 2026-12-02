@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"sort"
 	"testing"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 // Construct a small nondelta pack and v2 index without invoking Git or relying
@@ -122,8 +124,8 @@ func mergePreflightPack(t *testing.T, objects string) {
 	indexHash := sha1.Sum(index.Bytes())
 	index.Write(indexHash[:])
 	name := filepath.Join(objects, "pack", "pack-"+hex.EncodeToString(packHash[:]))
-	writeFile(t, name+".pack", pack.Bytes())
-	writeFile(t, name+".idx", index.Bytes())
+	testutil.WriteFile(t, name+".pack", pack.Bytes())
+	testutil.WriteFile(t, name+".idx", index.Bytes())
 	for _, entry := range entries {
 		if err := os.Remove(entry.file); err != nil {
 			t.Fatal(err)

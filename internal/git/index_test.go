@@ -26,7 +26,7 @@ func TestEditTreeLeavesIndexAndWorktreeUntouched(t *testing.T) {
 	checkoutInitial(t, r, first)
 	paths, _ := r.Paths()
 	indexPath := filepath.Join(paths.GitDir, "index")
-	before := readFile(t, indexPath)
+	before := testutil.ReadFile(t, indexPath)
 	blob, err := r.WriteBlob([]byte("metadata"))
 	if err != nil {
 		t.Fatal(err)
@@ -51,7 +51,7 @@ func TestEditTreeLeavesIndexAndWorktreeUntouched(t *testing.T) {
 	if err != nil || entry.Mode != 0120000 {
 		t.Fatalf("symlink: %+v %v", entry, err)
 	}
-	if !bytes.Equal(before, readFile(t, indexPath)) || string(readFile(t, filepath.Join(root, "content.txt"))) != "first" {
+	if !bytes.Equal(before, testutil.ReadFile(t, indexPath)) || string(testutil.ReadFile(t, filepath.Join(root, "content.txt"))) != "first" {
 		t.Fatal("tree edit changed real checkout")
 	}
 	if _, err := os.Lstat(filepath.Join(root, "nested")); !os.IsNotExist(err) {
@@ -81,9 +81,9 @@ func TestIsolatedIndexPreservesUnrelatedStaging(t *testing.T) {
 	checkoutInitial(t, r, first)
 	paths, _ := r.Paths()
 	real := filepath.Join(paths.GitDir, "index")
-	before := readFile(t, real)
+	before := testutil.ReadFile(t, real)
 	isolated := filepath.Join(paths.GitDir, "private-index")
-	writeFile(t, isolated, before)
+	testutil.WriteFile(t, isolated, before)
 	blob, err := r.WriteBlob([]byte("staged"))
 	if err != nil {
 		t.Fatal(err)
@@ -94,7 +94,7 @@ func TestIsolatedIndexPreservesUnrelatedStaging(t *testing.T) {
 	if err := r.EditIndexFile(isolated, ID{}, []TreeEdit{{Path: "EXAMPLE-1 task.md", ID: blob, Mode: 0100644}}); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(before, readFile(t, real)) {
+	if !bytes.Equal(before, testutil.ReadFile(t, real)) {
 		t.Fatal("isolated edit changed real index")
 	}
 	if err := os.Rename(isolated, real); err != nil {
@@ -139,7 +139,7 @@ func TestIsolatedIndexPreservesConflictStagesAndFlags(t *testing.T) {
 		t.Fatalf("fixture: %+v %v", before, err)
 	}
 	isolated := filepath.Join(paths.GitDir, "isolated")
-	writeFile(t, isolated, readFile(t, real))
+	testutil.WriteFile(t, isolated, testutil.ReadFile(t, real))
 	if err := r.EditIndexFile(isolated, ID{}, []TreeEdit{{Path: "z-task", ID: blob, Mode: 0100644}}); err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +160,7 @@ func TestIsolatedIndexRejectsFilesystemAliases(t *testing.T) {
 	checkoutInitial(t, r, first)
 	paths, _ := r.Paths()
 	real := filepath.Join(paths.GitDir, "index")
-	before := readFile(t, real)
+	before := testutil.ReadFile(t, real)
 	parentAlias := filepath.Join(t.TempDir(), "gitdir")
 	if err := os.Symlink(paths.GitDir, parentAlias); err != nil {
 		t.Fatal(err)
@@ -177,7 +177,7 @@ func TestIsolatedIndexRejectsFilesystemAliases(t *testing.T) {
 		if err := r.EditIndexFile(path, ID{}, []TreeEdit{{Path: "content.txt", Mode: 0}}); err == nil {
 			t.Fatalf("accepted real index alias: %s", path)
 		}
-		if !bytes.Equal(before, readFile(t, real)) {
+		if !bytes.Equal(before, testutil.ReadFile(t, real)) {
 			t.Fatal("modified real index via alias")
 		}
 	}
@@ -194,11 +194,11 @@ func TestIsolatedIndexRejectsFilesystemAliases(t *testing.T) {
 	if err := r.EditIndexFile(empty, ID{}, nil); err != nil {
 		t.Fatal(err)
 	}
-	emptyBefore := readFile(t, empty)
+	emptyBefore := testutil.ReadFile(t, empty)
 	if err := r.EditIndexFile(empty, first, nil); err == nil {
 		t.Fatal("replaced existing empty index with a base tree")
 	}
-	if !bytes.Equal(emptyBefore, readFile(t, empty)) {
+	if !bytes.Equal(emptyBefore, testutil.ReadFile(t, empty)) {
 		t.Fatal("modified existing empty index on refusal")
 	}
 }
@@ -217,9 +217,9 @@ func TestSafeCheckoutPreservesDirtyAndIgnoredFiles(t *testing.T) {
 				path = "obstruction"
 			}
 			if obstruction == "ignored" {
-				writeFile(t, filepath.Join(root, ".gitignore"), []byte("obstruction\n"))
+				testutil.WriteFile(t, filepath.Join(root, ".gitignore"), []byte("obstruction\n"))
 			}
-			writeFile(t, filepath.Join(root, path), []byte("precious"))
+			testutil.WriteFile(t, filepath.Join(root, path), []byte("precious"))
 			blob, err := r.WriteBlob([]byte("new"))
 			if err != nil {
 				t.Fatal(err)
@@ -234,14 +234,14 @@ func TestSafeCheckoutPreservesDirtyAndIgnoredFiles(t *testing.T) {
 			}
 			paths, _ := r.Paths()
 			index := filepath.Join(paths.GitDir, "index")
-			before := readFile(t, index)
+			before := testutil.ReadFile(t, index)
 			if err := r.Checkout(first, second); err == nil {
 				t.Fatal("overwrote obstruction")
 			}
-			if string(readFile(t, filepath.Join(root, path))) != "precious" {
+			if string(testutil.ReadFile(t, filepath.Join(root, path))) != "precious" {
 				t.Fatal("lost local content")
 			}
-			if !bytes.Equal(before, readFile(t, index)) {
+			if !bytes.Equal(before, testutil.ReadFile(t, index)) {
 				t.Fatal("failed checkout changed index")
 			}
 			expectRef(t, r, "refs/heads/main", first)
@@ -267,12 +267,12 @@ func TestFlaggedIndexEntriesFiltersCleanEntries(t *testing.T) {
 		})
 	}
 	indexPath := sparseIndexFixture(t, r, cleanEntries)
-	before := readFile(t, indexPath)
+	before := testutil.ReadFile(t, indexPath)
 	flagged, err := r.FlaggedIndexEntries()
 	if err != nil || len(flagged) != 0 {
 		t.Fatalf("clean FlaggedIndexEntries: %+v %v", flagged, err)
 	}
-	if !bytes.Equal(before, readFile(t, indexPath)) {
+	if !bytes.Equal(before, testutil.ReadFile(t, indexPath)) {
 		t.Fatal("FlaggedIndexEntries modified index bytes")
 	}
 
@@ -333,12 +333,12 @@ func TestAuditIndexReportsFlagsAndGitlinks(t *testing.T) {
 		})
 	}
 	indexPath := sparseIndexFixture(t, r, cleanEntries)
-	before := readFile(t, indexPath)
+	before := testutil.ReadFile(t, indexPath)
 	audit, err = r.AuditIndex()
 	if err != nil || audit != (IndexAudit{}) {
 		t.Fatalf("clean AuditIndex = %+v, %v; want zero", audit, err)
 	}
-	if !bytes.Equal(before, readFile(t, indexPath)) {
+	if !bytes.Equal(before, testutil.ReadFile(t, indexPath)) {
 		t.Fatal("AuditIndex modified index bytes")
 	}
 
@@ -443,7 +443,7 @@ func TestReadRegularFilePreallocatesIndexBuffer(t *testing.T) {
 	for _, size := range []int{0, 64, 256 << 10} {
 		path := filepath.Join(dir, fmt.Sprintf("payload-%d.bin", size))
 		want := bytes.Repeat([]byte("a"), size)
-		writeFile(t, path, want)
+		testutil.WriteFile(t, path, want)
 
 		got, err := readRegularFile(path)
 		if err != nil {
@@ -460,7 +460,7 @@ func TestReadRegularFilePreallocatesIndexBuffer(t *testing.T) {
 	// Concurrent growth after fstat still reads the entire file.
 	growingPath := filepath.Join(dir, "growing.bin")
 	initial := bytes.Repeat([]byte("x"), 128)
-	writeFile(t, growingPath, initial)
+	testutil.WriteFile(t, growingPath, initial)
 	file, staleInfo, err := openRegularFile(growingPath)
 	if err != nil {
 		t.Fatal(err)
@@ -468,7 +468,7 @@ func TestReadRegularFilePreallocatesIndexBuffer(t *testing.T) {
 	defer file.Close()
 	extra := bytes.Repeat([]byte("y"), 4096)
 	appended := append(append([]byte(nil), initial...), extra...)
-	writeFile(t, growingPath, appended)
+	testutil.WriteFile(t, growingPath, appended)
 	got, err := readPreallocated(file, staleInfo.Size())
 	if err != nil {
 		t.Fatalf("readPreallocated(growing): %v", err)
@@ -479,7 +479,7 @@ func TestReadRegularFilePreallocatesIndexBuffer(t *testing.T) {
 
 	// Non-regular files remain rejected without following symlinks.
 	target := filepath.Join(dir, "target.bin")
-	writeFile(t, target, []byte("ok"))
+	testutil.WriteFile(t, target, []byte("ok"))
 	link := filepath.Join(dir, "link.bin")
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
@@ -603,7 +603,7 @@ func TestValidateIndexFormatCacheSettledReuseAndInvalidation(t *testing.T) {
 
 	// In-place overwrite preserving size and restoring old mtime still advances
 	// ctime and must immediately invalidate the cache even when settled.
-	originalBytes := readFile(t, indexPath)
+	originalBytes := testutil.ReadFile(t, indexPath)
 	f, err := os.OpenFile(indexPath, os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		t.Fatal(err)
@@ -639,7 +639,7 @@ func TestValidateIndexFormatCacheSettledReuseAndInvalidation(t *testing.T) {
 	// Atomic rename replacement with identical bytes and backdated mtime changes
 	// inode and ctime, immediately invalidating the cache.
 	staged := filepath.Join(dir, "index.next")
-	writeFile(t, staged, originalBytes)
+	testutil.WriteFile(t, staged, originalBytes)
 	if err := os.Chtimes(staged, past, past); err != nil {
 		t.Fatal(err)
 	}
@@ -667,7 +667,7 @@ func TestValidateIndexFormatCacheSettledReuseAndInvalidation(t *testing.T) {
 	}{
 		{
 			name:    "corrupt-header",
-			prepare: func(p string) { writeFile(t, p, []byte("NOPEnot-a-valid-git-index-payload-at-all")) },
+			prepare: func(p string) { testutil.WriteFile(t, p, []byte("NOPEnot-a-valid-git-index-payload-at-all")) },
 			wantErr: "invalid Git index header",
 		},
 		{
@@ -678,7 +678,7 @@ func TestValidateIndexFormatCacheSettledReuseAndInvalidation(t *testing.T) {
 				copy(bad[:4], "DIRC")
 				bad[7] = 2
 				bad[11] = 1
-				writeFile(t, p, bad)
+				testutil.WriteFile(t, p, bad)
 			},
 			wantErr: "malformed Git index",
 		},
@@ -932,12 +932,12 @@ func TestIndexEntriesPacked(t *testing.T) {
 
 	// Empty on-disk index returns nil without modifying index bytes.
 	sparseIndexFixture(t, r, nil)
-	emptyBefore := readFile(t, indexPath)
+	emptyBefore := testutil.ReadFile(t, indexPath)
 	emptyEntries, err := r.IndexEntries()
 	if err != nil || emptyEntries != nil {
 		t.Fatalf("empty IndexEntries = %#v, %v; want nil, nil", emptyEntries, err)
 	}
-	if !bytes.Equal(emptyBefore, readFile(t, indexPath)) {
+	if !bytes.Equal(emptyBefore, testutil.ReadFile(t, indexPath)) {
 		t.Fatal("empty IndexEntries modified index bytes")
 	}
 
@@ -988,12 +988,12 @@ func TestIndexEntriesPacked(t *testing.T) {
 	})
 
 	sparseIndexFixture(t, r, want)
-	before := readFile(t, indexPath)
+	before := testutil.ReadFile(t, indexPath)
 	got, err := r.IndexEntries()
 	if err != nil {
 		t.Fatalf("IndexEntries: %v", err)
 	}
-	if !bytes.Equal(before, readFile(t, indexPath)) {
+	if !bytes.Equal(before, testutil.ReadFile(t, indexPath)) {
 		t.Fatal("IndexEntries modified index bytes")
 	}
 
@@ -1006,7 +1006,7 @@ func TestIndexEntriesPacked(t *testing.T) {
 
 	// Atomically replacing the index on disk is immediately observed.
 	replacement := filepath.Join(paths.GitDir, "replacement-packed-index")
-	writeFile(t, replacement, emptyBefore)
+	testutil.WriteFile(t, replacement, emptyBefore)
 	if err := os.Rename(replacement, indexPath); err != nil {
 		t.Fatal(err)
 	}

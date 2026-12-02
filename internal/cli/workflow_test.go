@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/process"
 	"github.com/wincent/tasks/internal/testutil"
 )
@@ -52,14 +53,14 @@ func taskWorkflowFixtureWith(t *testing.T, branch, config string) workflowFixtur
 	if config != "" {
 		commitTasksConfig(t, repo, config)
 	} else {
-		seedEmptyLocalTasks(t, repo)
+		gittest.SeedLocalTasks(t, repo, "")
 	}
 	// Keep task worktrees out of main's status without relying on a global ignore.
 	info := filepath.Join(root, ".git", "info")
 	if err := os.MkdirAll(info, 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeSafetyFile(t, filepath.Join(info, "exclude"), "/.agent-worktrees/\n")
+	testutil.WriteFile(t, filepath.Join(info, "exclude"), []byte("/.agent-worktrees/\n"))
 	return workflowFixture{repo: repo, root: root, home: home, env: env}
 }
 
@@ -121,7 +122,7 @@ func TestTaskRunStartsAtMainAndMergesWithoutChecks(t *testing.T) {
 	main := commitImplementation(t, root, "base.txt", "from main\n")
 	fixtureCreateAndSwitchBranch(t, repo, "other", "HEAD")
 	other := commitImplementation(t, root, "other.txt", "unrelated\n")
-	writeSafetyFile(t, filepath.Join(root, "unsaved.txt"), "preserve\n")
+	testutil.WriteFile(t, filepath.Join(root, "unsaved.txt"), []byte("preserve\n"))
 	path := strings.TrimSpace(run(t, root, "create", "Ship something", "--body", "requirements"))
 	run(t, root, "comment", "1", "--body", "Also cover this.\n\nStatus: example in a note")
 	var checkoutPath, sessionPath string
@@ -142,7 +143,7 @@ func TestTaskRunStartsAtMainAndMergesWithoutChecks(t *testing.T) {
 		}
 		fmt.Fprintln(child.Out, `{"type":"tool_execution_start","toolName":"bash"}`)
 		delivered = commitImplementation(t, checkoutPath, ".gitignore", "ignored.log\n")
-		writeSafetyFile(t, filepath.Join(checkoutPath, "ignored.log"), "discard only ignored content")
+		testutil.WriteFile(t, filepath.Join(checkoutPath, "ignored.log"), []byte("discard only ignored content"))
 		f, err := os.OpenFile(sessionPath, os.O_APPEND|os.O_WRONLY, 0600)
 		if err != nil {
 			t.Fatal(err)
@@ -169,7 +170,7 @@ func TestTaskRunStartsAtMainAndMergesWithoutChecks(t *testing.T) {
 	if _, err := os.Stat(checkoutPath); !os.IsNotExist(err) {
 		t.Fatalf("checkout retained: %v", err)
 	}
-	if got := string(uiBytes(t, filepath.Join(root, "unsaved.txt"))); got != "preserve\n" {
+	if got := string(testutil.ReadFile(t, filepath.Join(root, "unsaved.txt"))); got != "preserve\n" {
 		t.Fatal(got)
 	}
 	directory := filepath.Join(root, ".git", "tasks")
@@ -215,14 +216,14 @@ func TestRunReviewThenMergeAmendedBranch(t *testing.T) {
 	run(t, checkoutPath, "merge") // Infer the task from the checked-out branch.
 	assertTaskStatus(t, root, 1, "merged")
 	for _, name := range []string{"one.txt", "two.txt", "meanwhile.txt"} {
-		uiBytes(t, filepath.Join(root, name))
+		testutil.ReadFile(t, filepath.Join(root, name))
 	}
 	branch := strings.TrimPrefix(fixtureHead(t, openFixtureRepo(t, checkoutPath)).Branch, "refs/heads/")
-	writeSafetyFile(t, filepath.Join(checkoutPath, "unfinished.txt"), "keep\n")
+	testutil.WriteFile(t, filepath.Join(checkoutPath, "unfinished.txt"), []byte("keep\n"))
 	if out := run(t, root, "cleanup", "1", "--apply"); !strings.Contains(out, "Keep branch "+branch+": still checked out") {
 		t.Fatal(out)
 	}
-	uiBytes(t, filepath.Join(checkoutPath, "unfinished.txt"))
+	testutil.ReadFile(t, filepath.Join(checkoutPath, "unfinished.txt"))
 	if err := os.Remove(filepath.Join(checkoutPath, "unfinished.txt")); err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +260,7 @@ func TestRunKeepsWorkOnFailureOrInterruption(t *testing.T) {
 				worktree, session = piWorktree(t, child), child.Args[2]
 				fails(t, root, "already has a running agent", "run", "1")
 				if mode == "dirty" {
-					writeSafetyFile(t, filepath.Join(worktree, "partial"), "keep\n")
+					testutil.WriteFile(t, filepath.Join(worktree, "partial"), []byte("keep\n"))
 					return process.Result{}
 				}
 				commitImplementation(t, worktree, "partial", "keep\n")
@@ -282,7 +283,7 @@ func TestRunKeepsWorkOnFailureOrInterruption(t *testing.T) {
 			if got := fixtureRevision(t, repo, mainRef); got != base {
 				t.Fatal("failed run merged")
 			}
-			uiBytes(t, filepath.Join(worktree, "partial"))
+			testutil.ReadFile(t, filepath.Join(worktree, "partial"))
 			out, err = wf.invokePi(context.Background(), worktree, func(_ context.Context, child process.Command) process.Result {
 				if child.Directory != root || piWorktree(t, child) != worktree || child.Args[2] != session {
 					t.Fatalf("did not continue %s %s: %+v", worktree, session, child)
@@ -464,10 +465,10 @@ func TestExistingTaskSessionAndDeletedTranscript(t *testing.T) {
 	id := "35efceb4-a9ae-4ebb-ac22-711c23b7aa01"
 	oldPath := filepath.Join(oldDir, id+".jsonl")
 	validHeader := fmt.Sprintf("{\"type\":\"session\",\"version\":3,\"id\":%q,\"cwd\":%q,\"timestamp\":\"2026-11-17T10:00:00Z\"}\n", id, worktree)
-	writeSafetyFile(t, oldPath, validHeader+`{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Original transcript."}]}}`+"\n")
+	testutil.WriteFile(t, oldPath, []byte(validHeader+`{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Original transcript."}]}}`+"\n"))
 	// A different transcript for this checkout must never replace the saved path.
 	decoy := "9667cee4-f531-425e-a1e2-ce643020500e"
-	writeSafetyFile(t, filepath.Join(oldDir, decoy+".jsonl"), strings.Replace(validHeader, id, decoy, 1))
+	testutil.WriteFile(t, filepath.Join(oldDir, decoy+".jsonl"), []byte(strings.Replace(validHeader, id, decoy, 1)))
 	if err := writeTaskSession(directory, 1, taskSession{Worktree: worktree, Branch: source.Head.Branch, SessionID: &id, SessionFile: oldPath}); err != nil {
 		t.Fatal(err)
 	}
@@ -489,7 +490,7 @@ func TestExistingTaskSessionAndDeletedTranscript(t *testing.T) {
 		{strings.Replace(validHeader, id, "different-id", 1), "does not match the active Pi session ID"},
 		{strings.Replace(validHeader, fmt.Sprintf("%q", worktree), fmt.Sprintf("%q", root), 1), "belongs to another worktree"},
 	} {
-		writeSafetyFile(t, oldPath, invalid.header)
+		testutil.WriteFile(t, oldPath, []byte(invalid.header))
 		unexpectedLaunch := piFixture(func(_ context.Context, child process.Command) process.Result {
 			t.Fatalf("launched Pi with an invalid transcript: %+v", child)
 			return process.Result{}
@@ -559,22 +560,22 @@ func TestMergeConflictRetainsTaskAndRetryUsesCurrentTip(t *testing.T) {
 	}
 	assertTaskStatus(t, root, 1, "blocked")
 	path := filepath.Join(root, strings.TrimSpace(run(t, root, "worktree", "1")))
-	if got := string(uiBytes(t, filepath.Join(root, "conflict"))); got != "main\n" {
+	if got := string(testutil.ReadFile(t, filepath.Join(root, "conflict"))); got != "main\n" {
 		t.Fatal(got)
 	}
-	if got := string(uiBytes(t, filepath.Join(path, "conflict"))); got != "task\n" {
+	if got := string(testutil.ReadFile(t, filepath.Join(path, "conflict"))); got != "task\n" {
 		t.Fatal(got)
 	}
-	if out, err := runSystemGit(path, nil, "merge", "--no-edit", "main"); err == nil {
+	if out, err := testutil.TryGit(path, nil, "merge", "--no-edit", "main"); err == nil {
 		t.Fatalf("expected a conflict on the task branch, got:\n%s", out)
 	}
 	// Complete the Git CLI merge, preserving its second parent and clearing its state.
-	writeSafetyFile(t, filepath.Join(path, "conflict"), "resolved\n")
-	systemGit(t, path, "add", "--", "conflict")
-	systemGit(t, path, "commit", "-m", "resolve conflict")
+	testutil.WriteFile(t, filepath.Join(path, "conflict"), []byte("resolved\n"))
+	testutil.RunGit(t, path, "add", "--", "conflict")
+	testutil.RunGit(t, path, "commit", "-m", "resolve conflict")
 	run(t, root, "merge", "1")
 	assertTaskStatus(t, root, 1, "merged")
-	if got := string(uiBytes(t, filepath.Join(root, "conflict"))); got != "resolved\n" {
+	if got := string(testutil.ReadFile(t, filepath.Join(root, "conflict"))); got != "resolved\n" {
 		t.Fatal(got)
 	}
 }
@@ -601,18 +602,18 @@ func TestMergeRetryFinishesAnInterruptedCheckoutUpdate(t *testing.T) {
 	if err := repo.Checkout(base, tip); err != nil {
 		t.Fatal(err)
 	}
-	writeSafetyFile(t, filepath.Join(root, "result"), "unrelated staged edit\n")
-	stageFixtureFiles(t, repo, "result")
+	testutil.WriteFile(t, filepath.Join(root, "result"), []byte("unrelated staged edit\n"))
+	gittest.StageFiles(t, repo, "result")
 	fails(t, root, "unrelated staged changes", "merge", "1")
-	if got := string(uiBytes(t, filepath.Join(root, "result"))); got != "unrelated staged edit\n" {
+	if got := string(testutil.ReadFile(t, filepath.Join(root, "result"))); got != "unrelated staged edit\n" {
 		t.Fatal(got)
 	}
 	if actual, _ := repo.ResolveCommit(mainRef); actual != base {
 		t.Fatal(actual)
 	}
 
-	writeSafetyFile(t, filepath.Join(root, "result"), "task content\n")
-	stageFixtureFiles(t, repo, "result")
+	testutil.WriteFile(t, filepath.Join(root, "result"), []byte("task content\n"))
+	gittest.StageFiles(t, repo, "result")
 	run(t, root, "merge", "1")
 	run(t, root, "merge", "1")
 	if actual, _ := repo.ResolveCommit(mainRef); actual != tip {
@@ -636,9 +637,9 @@ func TestMergePreservesMainEditsAndDoesNotBypassSigning(t *testing.T) {
 	}
 
 	collision := filepath.Join(root, "delivered")
-	writeSafetyFile(t, collision, "user edit\n")
+	testutil.WriteFile(t, collision, []byte("user edit\n"))
 	fails(t, root, "worktree is dirty", "merge", "1")
-	if got := string(uiBytes(t, collision)); got != "user edit\n" {
+	if got := string(testutil.ReadFile(t, collision)); got != "user edit\n" {
 		t.Fatal(got)
 	}
 	if got := fixtureRevision(t, repo, mainRef); got != base {
@@ -700,7 +701,7 @@ func TestCreateNumbersSharedAcrossWorktrees(t *testing.T) {
 		t.Fatal(err)
 	}
 	paths, _ := repo.Paths()
-	writeSafetyFile(t, filepath.Join(stateDirectory(paths), "ledger.json"), `{"high_water":41}`)
+	testutil.WriteFile(t, filepath.Join(stateDirectory(paths), "ledger.json"), []byte(`{"high_water":41}`))
 	results := make(chan error, 8)
 	for i := range 8 {
 		dir := root
@@ -753,8 +754,8 @@ func TestMergeFFEmptyAndValuelessSettings(t *testing.T) {
 				base = commitImplementation(t, root, "other.txt", "main\n")
 			}
 			configPath := filepath.Join(fixturePaths(t, repo).CommonDir, "config")
-			existing := string(uiBytes(t, configPath))
-			writeSafetyFile(t, configPath, existing+"\n"+tc.configLine)
+			existing := string(testutil.ReadFile(t, configPath))
+			testutil.WriteFile(t, configPath, []byte(existing+"\n"+tc.configLine))
 
 			if tc.wantErrText != "" {
 				fails(t, root, tc.wantErrText, "merge", "1")
