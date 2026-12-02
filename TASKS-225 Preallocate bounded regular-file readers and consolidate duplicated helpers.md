@@ -1,6 +1,6 @@
 # TASKS-225: Preallocate bounded regular-file readers and consolidate duplicated helpers
 
-Status: active
+Status: merged
 
 ## Description
 
