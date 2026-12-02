@@ -149,7 +149,7 @@ func editorBody(ctx context.Context, cwd string, repo *git.Repository, a argumen
 	if err := runEditor(ctx, cwd, command, draftPath, streams); err != nil {
 		return "", nil, fmt.Errorf("%s cancelled: %w", operation, err)
 	}
-	data, err := os.ReadFile(draftPath)
+	data, err := state.ReadRegular(draftPath)
 	if err != nil {
 		return "", nil, err
 	}
@@ -213,7 +213,7 @@ func editTask(ctx context.Context, cwd string, repo *git.Repository, prefix stor
 	if err := runEditor(ctx, cwd, command, draft.path, streams); err != nil {
 		return err
 	}
-	data, err := os.ReadFile(draft.path)
+	data, err := state.ReadRegular(draft.path)
 	if err != nil {
 		return err
 	}

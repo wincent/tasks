@@ -681,6 +681,96 @@ func TestOpenAndReadRegularRejectsNonRegularFiles(t *testing.T) {
 	}
 }
 
+func TestReadRegularLimit(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	regular := filepath.Join(dir, "regular.txt")
+	if err := os.WriteFile(regular, []byte("hello"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadRegularLimit(regular, 10); err != nil || string(got) != "hello" {
+		t.Fatalf("ReadRegularLimit(under) = %q, %v", got, err)
+	}
+	if got, err := ReadRegularLimit(regular, 5); err != nil || string(got) != "hello" {
+		t.Fatalf("ReadRegularLimit(exact) = %q, %v", got, err)
+	}
+	if _, err := ReadRegularLimit(regular, 4); !errors.Is(err, ErrFileTooLarge) {
+		t.Fatalf("ReadRegularLimit(over) = %v, want ErrFileTooLarge", err)
+	}
+	if _, err := ReadRegularLimit(regular, -1); !errors.Is(err, ErrFileTooLarge) {
+		t.Fatalf("ReadRegularLimit(negative) = %v, want ErrFileTooLarge", err)
+	}
+
+	empty := filepath.Join(dir, "empty.txt")
+	if err := os.WriteFile(empty, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadRegularLimit(empty, 0); err != nil || len(got) != 0 {
+		t.Fatalf("ReadRegularLimit(empty, 0) = %q, %v", got, err)
+	}
+
+	sparse := filepath.Join(dir, "sparse.bin")
+	f, err := os.Create(sparse)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(10 << 20); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadRegularLimit(sparse, 64); !errors.Is(err, ErrFileTooLarge) {
+		t.Fatalf("ReadRegularLimit(sparse) = %v, want ErrFileTooLarge", err)
+	}
+
+	if _, err := ReadRegularLimit(filepath.Join(dir, "missing"), 64); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadRegularLimit(missing) = %v, want os.ErrNotExist", err)
+	}
+
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(regular, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadRegularLimit(link, 64); !errors.Is(err, ErrNotRegularFile) || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadRegularLimit(symlink) = %v, want ErrNotRegularFile", err)
+	}
+
+	dangling := filepath.Join(dir, "dangling")
+	if err := os.Symlink(filepath.Join(dir, "absent"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadRegularLimit(dangling, 64); !errors.Is(err, ErrNotRegularFile) || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadRegularLimit(dangling) = %v, want ErrNotRegularFile", err)
+	}
+
+	fifo := filepath.Join(dir, "trap.fifo")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadRegularLimit(fifo, 64); !errors.Is(err, ErrNotRegularFile) {
+		t.Fatalf("ReadRegularLimit(fifo) = %v, want ErrNotRegularFile", err)
+	}
+
+	subdir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadRegularLimit(subdir, 64); !errors.Is(err, ErrNotRegularFile) {
+		t.Fatalf("ReadRegularLimit(dir) = %v, want ErrNotRegularFile", err)
+	}
+
+	// Verify LimitReader enforces the bound even if a regular file grows after fstat.
+	if got, err := readLimited(strings.NewReader("12345"), 5, "stream"); err != nil || string(got) != "12345" {
+		t.Fatalf("readLimited(exact) = %q, %v", got, err)
+	}
+	if _, err := readLimited(strings.NewReader("123456"), 5, "stream"); !errors.Is(err, ErrFileTooLarge) {
+		t.Fatalf("readLimited(over) = %v, want ErrFileTooLarge", err)
+	}
+}
+
 func TestLockProbeCacheReuseAndSafety(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

@@ -10,10 +10,12 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/process"
+	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/testutil"
 )
 
@@ -155,6 +157,156 @@ func TestSigningKeyFallbackAndSSHDefaultCommand(t *testing.T) {
 		if _, err := splitCommand(bad); err == nil {
 			t.Fatalf("accepted %q", bad)
 		}
+	}
+}
+
+func sshArmorWithExactSize(t *testing.T, totalBytes int) []byte {
+	t.Helper()
+	const (
+		header = "-----BEGIN SSH SIGNATURE-----\n"
+		footer = "-----END SSH SIGNATURE-----\n"
+	)
+	bodyLen := totalBytes - len(header) - len(footer)
+	if bodyLen < 5 {
+		t.Fatalf("totalBytes too small: %d", totalBytes)
+	}
+	// Trailing newline before footer plus 0-3 extra newlines so base64 data length is a multiple of 4.
+	newlines := 1 + (bodyLen-1)%4
+	encodedLen := bodyLen - newlines
+	var b strings.Builder
+	b.Grow(totalBytes)
+	b.WriteString(header)
+	b.WriteString(strings.Repeat("A", encodedLen))
+	b.WriteString(strings.Repeat("\n", newlines))
+	b.WriteString(footer)
+	if b.Len() != totalBytes {
+		t.Fatalf("built armor len = %d, want %d", b.Len(), totalBytes)
+	}
+	return []byte(b.String())
+}
+
+func TestSSHSignRejectsNonRegularAndOversizedSignatureFiles(t *testing.T) {
+	t.Parallel()
+	secretDir := t.TempDir()
+	secretSig := filepath.Join(secretDir, "secret.sig")
+	if err := os.WriteFile(secretSig, []byte(armor("ssh")), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		prepare func(t *testing.T, sigPath string)
+		wantErr error
+	}{
+		{
+			name: "symlink",
+			prepare: func(t *testing.T, sigPath string) {
+				if err := os.Symlink(secretSig, sigPath); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: state.ErrNotRegularFile,
+		},
+		{
+			name: "dangling-symlink",
+			prepare: func(t *testing.T, sigPath string) {
+				if err := os.Symlink(filepath.Join(secretDir, "missing.sig"), sigPath); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: state.ErrNotRegularFile,
+		},
+		{
+			name: "fifo",
+			prepare: func(t *testing.T, sigPath string) {
+				if err := syscall.Mkfifo(sigPath, 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: state.ErrNotRegularFile,
+		},
+		{
+			name: "directory",
+			prepare: func(t *testing.T, sigPath string) {
+				if err := os.Mkdir(sigPath, 0700); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: state.ErrNotRegularFile,
+		},
+		{
+			name: "oversized-sparse",
+			prepare: func(t *testing.T, sigPath string) {
+				f, err := os.Create(sigPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := f.Truncate(maxSSHSignatureBytes + 1); err != nil {
+					f.Close()
+					t.Fatal(err)
+				}
+				if err := f.Close(); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: state.ErrFileTooLarge,
+		},
+		{
+			name: "oversized-valid-armor",
+			prepare: func(t *testing.T, sigPath string) {
+				if err := os.WriteFile(sigPath, sshArmorWithExactSize(t, maxSSHSignatureBytes+1), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: state.ErrFileTooLarge,
+		},
+		{
+			name: "exact-limit-valid-armor",
+			prepare: func(t *testing.T, sigPath string) {
+				if err := os.WriteFile(sigPath, sshArmorWithExactSize(t, maxSSHSignatureBytes), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := policy("ssh")
+			p.HasKey = true
+			p.Key = "key::ssh-ed25519 AAAA fixture"
+			var temp string
+			a := Adapter{
+				Directory: t.TempDir(),
+				Runner: runnerFunc(func(_ context.Context, c process.Command) process.Result {
+					temp = c.Args[len(c.Args)-1]
+					tc.prepare(t, temp+".sig")
+					return process.Result{}
+				}),
+			}
+			sig, err := a.Sign(context.Background(), p, []byte(payload), git.Signature{})
+			if tc.wantErr == nil {
+				if err != nil || len(sig) != maxSSHSignatureBytes {
+					t.Fatalf("Sign(%s) = len %d, err %v; want exact-limit signature", tc.name, len(sig), err)
+				}
+			} else {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("Sign(%s) err = %v; want %v", tc.name, err, tc.wantErr)
+				}
+				if tc.name == "dangling-symlink" && errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("Sign(%s) err = %v; must not report os.ErrNotExist", tc.name, err)
+				}
+				if sig != nil {
+					t.Fatalf("Sign(%s) returned unexpected signature bytes", tc.name)
+				}
+			}
+			if temp == "" {
+				t.Fatal("expected ssh-keygen runner to be invoked")
+			}
+			if _, statErr := os.Stat(filepath.Dir(temp)); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("temporary directory not removed: %v", statErr)
+			}
+		})
 	}
 }
 

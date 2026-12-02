@@ -3,15 +3,18 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/store"
 	"github.com/wincent/tasks/internal/terminal"
 	"github.com/wincent/tasks/internal/testutil"
@@ -33,6 +36,46 @@ func runEditorHelper() {
 	case "fail":
 		os.Exit(7)
 	case "empty":
+		os.Exit(0)
+	case "replace-symlink":
+		if err := os.Remove(draft); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(17)
+		}
+		if err := os.Symlink(os.Getenv("TASK_TEST_REPLACE_TARGET"), draft); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(18)
+		}
+		os.Exit(0)
+	case "replace-dangling":
+		if err := os.Remove(draft); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(19)
+		}
+		if err := os.Symlink(filepath.Join(filepath.Dir(draft), "absent-target"), draft); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(20)
+		}
+		os.Exit(0)
+	case "replace-fifo":
+		if err := os.Remove(draft); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(21)
+		}
+		if err := syscall.Mkfifo(draft, 0600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(22)
+		}
+		os.Exit(0)
+	case "replace-dir":
+		if err := os.Remove(draft); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(23)
+		}
+		if err := os.Mkdir(draft, 0700); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(24)
+		}
 		os.Exit(0)
 	case "create":
 		cwd, _ := os.Getwd()
@@ -1018,4 +1061,70 @@ func TestInteractiveBodyDraftRetentionOnPostEditorFailure(t *testing.T) {
 			t.Fatalf("rejected invalid UTF-8 committed %s (was %s)", got, before)
 		}
 	})
+}
+
+func TestEditorRejectsNonRegularDraftFiles(t *testing.T) {
+	t.Parallel()
+
+	const secretSentinel = "SECRET_EDITOR_TARGET_SENTINEL"
+
+	for _, action := range []string{"create", "edit"} {
+		for _, mode := range []string{"replace-symlink", "replace-dangling", "replace-fifo", "replace-dir"} {
+			t.Run(action+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+				ef := editorFixture(t)
+				secretDir := t.TempDir()
+				secretPath := filepath.Join(secretDir, "secret.md")
+
+				var args []string
+				var initial string
+				if action == "create" {
+					if err := os.WriteFile(secretPath, []byte(secretSentinel+"\n"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					args = []string{"create", "Interactive safety"}
+				} else {
+					run(t, ef.root, "create", "Editable", "--body", "Original body.")
+					initial = run(t, ef.root, "show", "1")
+					updated := strings.Replace(initial, "Original body.", secretSentinel, 1)
+					if err := os.WriteFile(secretPath, []byte(updated), 0600); err != nil {
+						t.Fatal(err)
+					}
+					args = []string{"edit", "1"}
+				}
+				before := fixtureRevision(t, ef.repo, store.Branch)
+
+				ef.setEnv(
+					"TASK_TEST_EDITOR_MODE="+mode,
+					"TASK_TEST_REPLACE_TARGET="+secretPath,
+				)
+				out, _, err := uiTerminalEnv(t, ef.root, ef.env, args...)
+				if out != "" {
+					t.Fatalf("%v returned unexpected stdout %q", args, out)
+				}
+				if !errors.Is(err, state.ErrNotRegularFile) {
+					t.Fatalf("%v err = %v; want state.ErrNotRegularFile", args, err)
+				}
+				if mode == "replace-dangling" && errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("%v err = %v; must not report os.ErrNotExist", args, err)
+				}
+				if strings.Contains(err.Error(), secretSentinel) {
+					t.Fatalf("%v error leaked symlink target contents: %v", args, err)
+				}
+				if got := fixtureRevision(t, ef.repo, store.Branch); got != before {
+					t.Fatalf("%v mutated tasks ref from %s to %s", args, before, got)
+				}
+
+				draft := captured(t, ef.capture)["draft"].(string)
+				if action == "create" {
+					uiAbsent(t, draft)
+				} else {
+					t.Cleanup(func() { os.RemoveAll(filepath.Dir(draft)) })
+					if got := run(t, ef.root, "show", "1"); got != initial {
+						t.Fatalf("task content changed after rejected edit: %q", got)
+					}
+				}
+			})
+		}
+	}
 }

@@ -2,14 +2,17 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/process"
+	"github.com/wincent/tasks/internal/state"
 )
 
 func writeExecutableHook(t *testing.T, path string) {
@@ -394,4 +397,110 @@ func TestHookTildeRespectsIOEnvHome(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestMergeRejectsNonRegularMergeMsg(t *testing.T) {
+	t.Parallel()
+
+	secretDir := t.TempDir()
+	secretPath := filepath.Join(secretDir, "secret.txt")
+	const secretSentinel = "SECRET_MERGE_MSG_SENTINEL"
+	if err := os.WriteFile(secretPath, []byte(secretSentinel+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, hookName := range []string{"prepare-commit-msg", "commit-msg"} {
+		for _, kind := range []string{"symlink", "dangling-symlink", "fifo", "directory"} {
+			t.Run(hookName+"/"+kind, func(t *testing.T) {
+				t.Parallel()
+				repo, root := fixture(t)
+				run(t, root, "create", "Merge msg safety", "--body", "Original")
+
+				worktree := filepath.Join(t.TempDir(), "task")
+				fixtureAddBranchWorktree(t, repo, "task/example-1", worktree, "main")
+				commitImplementation(t, worktree, "feature.txt", "task change\n")
+				// Advance main with an independent file so buildMerge creates a merge commit.
+				commitImplementation(t, root, "main-only.txt", "main change\n")
+
+				hooksDir := t.TempDir()
+				wantHook := filepath.Join(hooksDir, hookName)
+				writeExecutableHook(t, wantHook)
+				setFixtureConfig(t, repo, "core.hooksPath", hooksDir)
+
+				beforeMain := fixtureRevision(t, repo, "main")
+				var hookRan bool
+				err := Run(context.Background(), root, []string{"merge", "1"}, IO{
+					Out: io.Discard,
+					Err: io.Discard,
+					Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+						if len(child.Args) < 2 || child.Args[0] != wantHook {
+							t.Errorf("unexpected command invoked: %q", child.Args)
+							return process.Result{Code: 1}
+						}
+						hookRan = true
+						msgPath := child.Args[1]
+						if err := os.Remove(msgPath); err != nil {
+							t.Errorf("remove MERGE_MSG: %v", err)
+							return process.Result{Code: 1}
+						}
+						switch kind {
+						case "symlink":
+							if err := os.Symlink(secretPath, msgPath); err != nil {
+								t.Errorf("symlink MERGE_MSG: %v", err)
+								return process.Result{Code: 1}
+							}
+						case "dangling-symlink":
+							if err := os.Symlink(filepath.Join(secretDir, "missing.txt"), msgPath); err != nil {
+								t.Errorf("dangling symlink MERGE_MSG: %v", err)
+								return process.Result{Code: 1}
+							}
+						case "fifo":
+							if err := syscall.Mkfifo(msgPath, 0600); err != nil {
+								t.Errorf("mkfifo MERGE_MSG: %v", err)
+								return process.Result{Code: 1}
+							}
+						case "directory":
+							if err := os.Mkdir(msgPath, 0700); err != nil {
+								t.Errorf("mkdir MERGE_MSG: %v", err)
+								return process.Result{Code: 1}
+							}
+						}
+						return process.Result{}
+					}),
+				})
+				if !hookRan {
+					t.Fatalf("expected %s hook to run", hookName)
+				}
+				if !errors.Is(err, state.ErrNotRegularFile) {
+					t.Fatalf("merge err = %v; want state.ErrNotRegularFile", err)
+				}
+				if kind == "dangling-symlink" && errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("merge err = %v; must not report os.ErrNotExist", err)
+				}
+				if strings.Contains(err.Error(), secretSentinel) {
+					t.Fatalf("merge error leaked symlink target contents: %v", err)
+				}
+				if gotMain := fixtureRevision(t, repo, "main"); gotMain != beforeMain {
+					t.Fatalf("main moved from %s to %s after rejected MERGE_MSG", beforeMain, gotMain)
+				}
+				assertTaskStatus(t, root, 1, "blocked")
+
+				// Confirm merge.lock and the task lock were released cleanly.
+				directory, err := operationState(repo)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mergeLock, err := state.TryLock(filepath.Join(directory, "merge.lock"))
+				if err != nil {
+					t.Fatalf("merge.lock remained held after error: %v", err)
+				}
+				mergeLock.Close()
+				lock, err := taskLock(directory, "EXAMPLE", 1)
+				if err != nil {
+					t.Fatalf("task lock remained held after error: %v", err)
+				}
+				lock.Close()
+			})
+		}
+	}
 }

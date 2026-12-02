@@ -17,8 +17,11 @@ import (
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/process"
+	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/terminal"
 )
+
+const maxSSHSignatureBytes = 64 << 10 // 64 KiB
 
 type Policy struct {
 	Sign, Verify                                  bool
@@ -238,7 +241,7 @@ func (a Adapter) Sign(ctx context.Context, p Policy, payload []byte, committer g
 		if _, _, err = a.run(ctx, args, nil); err != nil {
 			return nil, err
 		}
-		data, err := os.ReadFile(path + ".sig")
+		data, err := state.ReadRegularLimit(path+".sig", maxSSHSignatureBytes)
 		if err != nil {
 			return nil, err
 		}

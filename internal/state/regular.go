@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"syscall"
 )
@@ -11,6 +12,9 @@ import (
 // ErrNotRegularFile indicates that a path is a symlink, FIFO, directory, or
 // other non-regular file.
 var ErrNotRegularFile = errors.New("not a regular file")
+
+// ErrFileTooLarge indicates that a regular file exceeds the caller's byte limit.
+var ErrFileTooLarge = errors.New("file exceeds maximum size")
 
 func isNonRegularOpenError(err error) bool {
 	return errors.Is(err, syscall.ELOOP) ||
@@ -68,4 +72,37 @@ func ReadRegularInfo(path string) ([]byte, os.FileInfo, error) {
 func ReadRegular(path string) ([]byte, error) {
 	data, _, err := ReadRegularInfo(path)
 	return data, err
+}
+
+func readLimited(r io.Reader, maxBytes int64, path string) ([]byte, error) {
+	if maxBytes < 0 {
+		return nil, fmt.Errorf("%w: %s", ErrFileTooLarge, path)
+	}
+	reader := r
+	if maxBytes < math.MaxInt64 {
+		reader = io.LimitReader(r, maxBytes+1)
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%w: %s", ErrFileTooLarge, path)
+	}
+	return data, nil
+}
+
+// ReadRegularLimit reads the contents of a regular non-symlink file without
+// blocking on FIFOs/devices, failing with ErrFileTooLarge if the file exceeds
+// maxBytes.
+func ReadRegularLimit(path string, maxBytes int64) ([]byte, error) {
+	file, info, err := openRegularInfo(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	if maxBytes < 0 || info.Size() > maxBytes {
+		return nil, fmt.Errorf("%w: %s", ErrFileTooLarge, path)
+	}
+	return readLimited(file, maxBytes, path)
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -444,7 +443,7 @@ func buildMerge(ctx context.Context, repo, destinationRepo *git.Repository, sour
 	if err := hook(ctx, merge, "commit-msg", []string{messagePath}, streams); err != nil {
 		return id, err
 	}
-	message, err := os.ReadFile(messagePath)
+	message, err := state.ReadRegular(messagePath)
 	if err != nil {
 		return id, err
 	}
