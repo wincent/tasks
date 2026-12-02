@@ -1,6 +1,6 @@
 # TASKS-201: Pin dprint installation in CI workflow with SHA-256 verification
 
-Status: active
+Status: merged
 
 ## Description
 
