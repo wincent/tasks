@@ -26,7 +26,7 @@ func listTasks(ctx context.Context, cwd string, a arguments, streams IO, invocat
 		}
 	}
 	matcher := queryMatcher{expr: a.query, tasks: tasks}
-	scanned, scanErr := tasks.Scan(a.flags["--include-archived"])
+	scanned, scanErr := tasks.ScanSummaries(a.flags["--include-archived"])
 	// Preserve the normal error/exit-status contract while making valid results
 	// available on stdout. The executable reports errors on stderr, not in JSON.
 	defer func() {

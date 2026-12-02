@@ -101,7 +101,7 @@ func describeActivity(state *activityState, prefix store.Prefix, task store.Task
 }
 
 func statusTask(directory string, tasks *store.Store, a arguments, streams IO) error {
-	scanned, err := tasks.Scan(false)
+	scanned, err := tasks.ScanSummaries(false)
 	activity := readActivityState(directory)
 	result := struct {
 		Tasks   []taskActivity `json:"tasks"`

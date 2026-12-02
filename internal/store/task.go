@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -95,12 +96,27 @@ func decodeFilenameTitle(segment string) string {
 	return strings.ReplaceAll(segment, string(filenameSlash), "/")
 }
 
-func ValidStatus(status string) bool {
+func canonicalStatus(status string) (string, bool) {
 	switch status {
-	case "open", "active", "blocked", "done", "merged", "closed":
-		return true
+	case "open":
+		return "open", true
+	case "active":
+		return "active", true
+	case "blocked":
+		return "blocked", true
+	case "done":
+		return "done", true
+	case "merged":
+		return "merged", true
+	case "closed":
+		return "closed", true
 	}
-	return false
+	return "", false
+}
+
+func ValidStatus(status string) bool {
+	_, ok := canonicalStatus(status)
+	return ok
 }
 
 func parseTitleHeader(header, id string) (string, error) {
@@ -146,6 +162,24 @@ func parseTaskRecord(content, id, base string) (string, string, error) {
 		return "", "", errors.New("unresolved merge conflict markers; resolve the task record before editing it")
 	}
 	header, _ := taskHeader(content)
+	return parseTaskRecordHeader(header, id, base)
+}
+
+func parseTaskRecordBytes(data []byte, id, base string) (string, string, error) {
+	if hasMergeConflictBytes(data) {
+		return "", "", errors.New("unresolved merge conflict markers; resolve the task record before editing it")
+	}
+	header := string(taskHeaderBytes(data))
+	title, status, err := parseTaskRecordHeader(header, id, base)
+	if err != nil {
+		return "", "", err
+	}
+	// Detach title from header in case the ticket had no "## " body delimiter
+	// and header spans the full file.
+	return strings.Clone(title), status, nil
+}
+
+func parseTaskRecordHeader(header, id, base string) (string, string, error) {
 	title, err := parseTitleHeader(header, id)
 	if err != nil {
 		return "", "", err
@@ -165,10 +199,14 @@ func parseTaskRecord(content, id, base string) (string, string, error) {
 
 func parseStatusHeader(header string) (string, error) {
 	matches := statusLine.FindAllStringSubmatch(header, -1)
-	if len(matches) != 1 || !ValidStatus(matches[0][1]) {
+	if len(matches) != 1 {
 		return "", errors.New("expected exactly one Status: open, active, blocked, done, merged, or closed line")
 	}
-	return matches[0][1], nil
+	status, ok := canonicalStatus(matches[0][1])
+	if !ok {
+		return "", errors.New("expected exactly one Status: open, active, blocked, done, merged, or closed line")
+	}
+	return status, nil
 }
 
 func parseTopicHeader(header string) (string, error) {
@@ -371,12 +409,21 @@ func Topic(content string) (string, error) {
 	return parseTopicHeader(header)
 }
 
+var taskBodyMarker = []byte("\n## ")
+
 // Task metadata is in the preamble, not in Markdown notes.
 func taskHeader(content string) (string, string) {
 	if i := strings.Index(content, "\n## "); i >= 0 {
 		return content[:i], content[i:]
 	}
 	return content, ""
+}
+
+func taskHeaderBytes(content []byte) []byte {
+	if i := bytes.Index(content, taskBodyMarker); i >= 0 {
+		return content[:i]
+	}
+	return content
 }
 
 type Activity struct {
@@ -756,6 +803,16 @@ func (store *Store) ReadLatest() (Task, error) {
 }
 
 func (store *Store) Scan(includeArchived bool) ([]Task, error) {
+	return store.scan(includeArchived, true)
+}
+
+// ScanSummaries scans task metadata with the same strict validation as Scan
+// without retaining full Markdown Content on returned Task values.
+func (store *Store) ScanSummaries(includeArchived bool) ([]Task, error) {
+	return store.scan(includeArchived, false)
+}
+
+func (store *Store) scan(includeArchived, includeContent bool) ([]Task, error) {
 	entries, err := store.entries("", store.revision)
 	if err != nil {
 		return nil, err
@@ -772,6 +829,13 @@ func (store *Store) Scan(includeArchived bool) ([]Task, error) {
 		data, err := store.readTaskEntry(entry, store.prospective, false)
 		if err != nil {
 			return "", "", "", err
+		}
+		if !includeContent {
+			title, status, err := parseTaskRecordBytes(data, id, base)
+			if err != nil {
+				return "", "", "", err
+			}
+			return title, status, "", nil
 		}
 		content := string(data)
 		title, status, err := parseTaskRecord(content, id, base)
@@ -882,10 +946,7 @@ func (c *ScanCache) ScanSummaries(store *Store) ([]Task, error) {
 		if c.prospective && c.prefix == store.Prefix && c.path == store.Path && c.revision == store.revision {
 			return slices.Clone(c.prospTasks), c.prospErr
 		}
-		tasks, err := store.Scan(false)
-		for i := range tasks {
-			tasks[i].Content = ""
-		}
+		tasks, err := store.ScanSummaries(false)
 		c.prospective = true
 		c.prefix = store.Prefix
 		c.path = store.Path
@@ -960,7 +1021,7 @@ func (c *ScanCache) ScanSummaries(store *Store) ([]Task, error) {
 		if !utf8.Valid(data) {
 			parseErr = errors.New("task must be UTF-8")
 		} else {
-			title, status, parseErr = parseTaskRecord(string(data), id, base)
+			title, status, parseErr = parseTaskRecordBytes(data, id, base)
 		}
 		if info != nil && state.VersionSettled(info, capturedAt) {
 			if c.files == nil {

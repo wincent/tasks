@@ -1,6 +1,11 @@
 package store
 
-import "strings"
+import (
+	"bytes"
+	"strings"
+)
+
+var mergeConflictPrefix = []byte("<<<<<<<")
 
 type markdownFence struct {
 	char  byte
@@ -57,6 +62,13 @@ func hasMergeConflict(content string) bool {
 		}
 	}
 	return false
+}
+
+func hasMergeConflictBytes(content []byte) bool {
+	if !bytes.Contains(content, mergeConflictPrefix) {
+		return false
+	}
+	return hasMergeConflict(string(content))
 }
 
 func markerRun(line string) int {

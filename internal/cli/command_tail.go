@@ -24,7 +24,7 @@ Press Ctrl-C to stop viewing without interrupting the task.`,
 }
 
 func inferActiveTask(directory string, tasks *store.Store) (int, error) {
-	scanned, err := tasks.Scan(false)
+	scanned, err := tasks.ScanSummaries(false)
 	if err != nil {
 		return 0, fmt.Errorf("cannot infer active task; use `tasks tail NUMBER`: %w", err)
 	}

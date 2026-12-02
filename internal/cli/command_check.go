@@ -15,7 +15,7 @@ func init() {
 		details: `Checks filenames, headings, task numbers, file types and statuses, including
 those of archived tickets. Does not edit task files or run application tests.`,
 		run: withTasks(func(ctx context.Context, cwd string, a arguments, streams IO, invocation storeInvocation, tasks *store.Store) error {
-			scanned, err := tasks.Scan(true)
+			scanned, err := tasks.ScanSummaries(true)
 			if err != nil {
 				return err
 			}

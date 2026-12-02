@@ -1281,3 +1281,177 @@ func TestCheckCleanBatchParityAndIsolation(t *testing.T) {
 		t.Fatalf("prospective filtered ticket = %v, want external filter error", prospBatch["EXAMPLE-2 Filtered.md"])
 	}
 }
+
+func TestScanSummariesMatchesScan(t *testing.T) {
+	t.Parallel()
+
+	assertParity := func(t *testing.T, label string, s Store, includeArchived bool) {
+		t.Helper()
+		full, fullErr := s.Scan(includeArchived)
+		summary, summaryErr := s.ScanSummaries(includeArchived)
+		if (fullErr == nil) != (summaryErr == nil) || (fullErr != nil && fullErr.Error() != summaryErr.Error()) {
+			t.Fatalf("%s (includeArchived=%v): error mismatch:\n Scan          = %v\n ScanSummaries = %v", label, includeArchived, fullErr, summaryErr)
+		}
+		want := make([]Task, len(full))
+		for i, task := range full {
+			if task.Content == "" {
+				t.Fatalf("%s (includeArchived=%v): Scan returned empty Content for %s", label, includeArchived, task.ID())
+			}
+			task.Content = ""
+			want[i] = task
+		}
+		for _, task := range summary {
+			if task.Content != "" {
+				t.Fatalf("%s (includeArchived=%v): ScanSummaries retained Content (%d bytes) for %s", label, includeArchived, len(task.Content), task.ID())
+			}
+		}
+		if !reflect.DeepEqual(summary, want) {
+			t.Fatalf("%s (includeArchived=%v): tasks mismatch:\n got  = %+v\n want = %+v", label, includeArchived, summary, want)
+		}
+	}
+
+	buildStores := func(t *testing.T, files map[string][]byte, symlinks map[string]string) (Store, Store) {
+		t.Helper()
+		repo, err := git.Init(filepath.Join(t.TempDir(), "repository"), "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(repo.Close)
+
+		path := t.TempDir()
+		var edits []git.TreeEdit
+		for rel, body := range files {
+			fullPath := filepath.Join(path, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(fullPath), 0700); err != nil {
+				t.Fatal(err)
+			}
+			mustWrite(t, fullPath, body)
+			blob, err := repo.WriteBlob(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			edits = append(edits, git.TreeEdit{Path: rel, ID: blob, Mode: 0100644})
+		}
+		for rel, target := range symlinks {
+			fullPath := filepath.Join(path, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(fullPath), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, fullPath); err != nil {
+				t.Fatal(err)
+			}
+			blob, err := repo.WriteBlob([]byte(target))
+			if err != nil {
+				t.Fatal(err)
+			}
+			edits = append(edits, git.TreeEdit{Path: rel, ID: blob, Mode: 0120000})
+		}
+		emptyTree, err := repo.WriteTree(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		emptyCommit, err := repo.WriteCommit(emptyTree, nil, signature, signature, "init\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tree, err := repo.EditTree(emptyCommit, edits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		revision, err := repo.WriteCommit(tree, []git.ID{emptyCommit}, signature, signature, "seed\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkout := Store{Prefix: "EXAMPLE", Path: path, Repository: repo}
+		prospective := Store{Prefix: "EXAMPLE", Path: path, Repository: repo, prospective: true, revision: revision}
+		return checkout, prospective
+	}
+
+	t.Run("valid-records", func(t *testing.T) {
+		t.Parallel()
+		largeBody := strings.Repeat("Detailed markdown body line.\n", 2048)
+		files := map[string][]byte{
+			".gitignore":              []byte("ignored\n"),
+			"EXAMPLE-1 Large body.md": []byte("# EXAMPLE-1: Large body\n\nStatus: open\nTopic: feat/summaries\n\n## Description\n\n" + largeBody),
+			"EXAMPLE-2 Move docs\u2215adr\u2215 to docs\u2215adrs\u2215.md": []byte("# EXAMPLE-2: Move docs/adr/ to docs/adrs/\n\nStatus: active\n\n## Description\n\nSlash title.\n"),
+			"EXAMPLE-3 CRLF no body.md":                                     []byte("# EXAMPLE-3: CRLF no body\r\n\r\nStatus: blocked\r\n"),
+			"EXAMPLE-4 Fenced conflict.md":                                  []byte("# EXAMPLE-4: Fenced conflict\n\nStatus: done\n\n## Description\n\n```text\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n```\n"),
+			"archive/0/EXAMPLE-5 Archived zero.md":                          []byte("# EXAMPLE-5: Archived zero\n\nStatus: merged\n\n## Description\n\n" + largeBody),
+			"archive/1000/EXAMPLE-1001 Archived thousand.md":                []byte("# EXAMPLE-1001: Archived thousand\n\nStatus: closed\n\n## Description\n\nDone.\n"),
+		}
+		checkout, prospective := buildStores(t, files, nil)
+		for _, mode := range []struct {
+			name  string
+			store Store
+		}{{"checkout", checkout}, {"prospective", prospective}} {
+			for _, includeArchived := range []bool{false, true} {
+				assertParity(t, mode.name, mode.store, includeArchived)
+			}
+			gotActive, err := mode.store.ScanSummaries(false)
+			if err != nil || len(gotActive) != 4 {
+				t.Fatalf("%s ScanSummaries(false) = (%d tasks, %v); want 4 tasks", mode.name, len(gotActive), err)
+			}
+			gotAll, err := mode.store.ScanSummaries(true)
+			if err != nil || len(gotAll) != 6 {
+				t.Fatalf("%s ScanSummaries(true) = (%d tasks, %v); want 6 tasks", mode.name, len(gotAll), err)
+			}
+		}
+	})
+
+	t.Run("validation-errors-and-partial-results", func(t *testing.T) {
+		t.Parallel()
+		files := map[string][]byte{
+			"EXAMPLE-1 Valid.md":                      []byte("# EXAMPLE-1: Valid\n\nStatus: open\n\n## Description\n\nBody.\n"),
+			"EXAMPLE-2 Invalid UTF8.md":               []byte("# EXAMPLE-2: Invalid UTF8\n\nStatus: open\n\n## Description\n\n\xff\xfe\n"),
+			"EXAMPLE-3 Missing heading.md":            []byte("Status: open\n\n## Description\n\nBody.\n"),
+			"EXAMPLE-4 Filename mismatch.md":          []byte("# EXAMPLE-4: Different title\n\nStatus: open\n"),
+			"EXAMPLE-5 Duplicate heading.md":          []byte("# EXAMPLE-5: Duplicate heading\n# EXAMPLE-5: Again\n\nStatus: open\n"),
+			"EXAMPLE-6 Bad status.md":                 []byte("# EXAMPLE-6: Bad status\n\nStatus: bogus\n"),
+			"EXAMPLE-7 Duplicate status.md":           []byte("# EXAMPLE-7: Duplicate status\n\nStatus: open\nStatus: active\n"),
+			"EXAMPLE-8 Bad topic.md":                  []byte("# EXAMPLE-8: Bad topic\n\nStatus: open\nTopic: refs/heads/tasks\n"),
+			"EXAMPLE-9 Conflict in body.md":           []byte("# EXAMPLE-9: Conflict in body\n\nStatus: open\n\n## Description\n\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n"),
+			"EXAMPLE-10 Duplicate.md":                 []byte("# EXAMPLE-10: Duplicate\n\nStatus: open\n"),
+			"unexpected.txt":                          []byte("not a ticket\n"),
+			"archive/0/EXAMPLE-10 Duplicate.md":       []byte("# EXAMPLE-10: Duplicate\n\nStatus: merged\n"),
+			"archive/0/EXAMPLE-1002 Wrong bucket.md":  []byte("# EXAMPLE-1002: Wrong bucket\n\nStatus: merged\n"),
+			"archive/1000/EXAMPLE-1003 Valid arch.md": []byte("# EXAMPLE-1003: Valid arch\n\nStatus: merged\n\n## Description\n\nArchived.\n"),
+		}
+		symlinks := map[string]string{
+			"EXAMPLE-11 Symlink.md": "EXAMPLE-1 Valid.md",
+		}
+		checkout, prospective := buildStores(t, files, symlinks)
+		for _, mode := range []struct {
+			name  string
+			store Store
+		}{{"checkout", checkout}, {"prospective", prospective}} {
+			for _, includeArchived := range []bool{false, true} {
+				assertParity(t, mode.name, mode.store, includeArchived)
+			}
+			got, err := mode.store.ScanSummaries(true)
+			if err == nil {
+				t.Fatalf("%s ScanSummaries(true) succeeded unexpectedly", mode.name)
+			}
+			for _, want := range []string{
+				"task must be UTF-8",
+				"missing '# EXAMPLE-3: <title>' heading",
+				"does not match filename",
+				"expected exactly one '# EXAMPLE-5: <title>' heading",
+				"expected exactly one Status:",
+				"expected at most one Topic:",
+				"unresolved merge conflict markers",
+				"duplicate EXAMPLE-10",
+				"expected archive bucket archive/1000",
+				"unexpected.txt",
+				"task must be a regular file",
+			} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("%s ScanSummaries(true) error missing %q:\n%v", mode.name, want, err)
+				}
+			}
+			// Only EXAMPLE-1 and EXAMPLE-1003 are valid (EXAMPLE-10 is duplicated).
+			if len(got) != 2 || got[0].Number != 1 || got[1].Number != 1003 {
+				t.Fatalf("%s ScanSummaries(true) partial valid tasks = %+v; want [1, 1003]", mode.name, got)
+			}
+		}
+	})
+}
