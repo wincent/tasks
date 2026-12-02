@@ -1,6 +1,6 @@
 # TASKS-196: Harden config.Load against FIFOs, special devices, and oversized files
 
-Status: active
+Status: merged
 
 ## Description
 
