@@ -1,6 +1,6 @@
 # TASKS-185: Use compact two-bucket fixture in TestTaskHistoryLastUpdatesParity
 
-Status: active
+Status: merged
 
 ## Description
 
