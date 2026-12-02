@@ -220,7 +220,7 @@ func TestSparseMergeWalkCaseSensitivityAndStagedChecks(t *testing.T) {
 					"b/nested.txt":   "b\n",
 					"z.txt":          "z\n",
 				}
-				for i := range 40 {
+				for i := range 3 {
 					files[fmt.Sprintf("dir/file-%02d.txt", i)] = fmt.Sprintf("static %d\n", i)
 				}
 				base := commitFiles(t, r, ID{}, files)

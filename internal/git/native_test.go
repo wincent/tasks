@@ -631,6 +631,7 @@ func TestReferencePublicationPreservesUnrelatedBytes(t *testing.T) {
 }
 
 func TestExternalProcessCannotPublishLockedReference(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("TASKTOOL_LOCK_CHILD") == "1" {
 		r, err := Open(os.Getenv("TASKTOOL_LOCK_REPO"))
 		if err != nil {
