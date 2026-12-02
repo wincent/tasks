@@ -127,5 +127,5 @@ func (s *Session) ArchiveTasks(plan ArchivePlan) ([]Task, error) {
 			}
 		}
 	}
-	return s.moveTasks(tasks, head.ID, selected, true, fmt.Sprintf("chore: archive %d selected tasks", len(selected)))
+	return s.moveTasks(tasks, head.ID, snap, selected, true, fmt.Sprintf("chore: archive %d selected tasks", len(selected)))
 }

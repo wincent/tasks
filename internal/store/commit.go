@@ -268,11 +268,13 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 	if err != nil {
 		return revision, err
 	}
+	var moveSnapshot *TicketSnapshot
 	checkSelected := func() error {
 		var paths newPathState
 		if len(options.moves) != 0 {
 			paths.checkedDirs = make(map[string]bool)
 			paths.snapshot = store.TicketSnapshot(head.ID)
+			moveSnapshot = paths.snapshot
 			var indexedTickets map[ticketKey][]string
 			for _, move := range options.moves {
 				if err := move.check(store, head.ID, &paths, &indexedTickets); err != nil {
@@ -366,7 +368,7 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 			}
 			moveData[i] = data
 		}
-		edits, err = archiveMovesTreeEdits(store.Repository, head.ID, options.moves, moveData)
+		edits, err = archiveMovesTreeEdits(store.Repository, head.ID, moveSnapshot, options.moves, moveData)
 		if err != nil {
 			return revision, err
 		}

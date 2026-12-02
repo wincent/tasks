@@ -893,6 +893,32 @@ func (s *TicketSnapshot) readWorking(prefix Prefix, number int) (Task, error) {
 	return task, err
 }
 
+func (s *TicketSnapshot) cachedCommittedEntry(path string) (git.TreeEntry, bool) {
+	if s == nil {
+		return git.TreeEntry{}, false
+	}
+	dir := filepath.Dir(path)
+	if dir == "." {
+		dir = ""
+	}
+	if dir != "" && !validArchiveBucket(dir) {
+		return git.TreeEntry{}, false
+	}
+	cache := s.committed
+	if s.store.prospective && s.head == s.store.revision {
+		cache = s.working
+	}
+	idx, ok := cache[dir]
+	if !ok {
+		return git.TreeEntry{}, false
+	}
+	te, ok := idx.byName[path]
+	if !ok {
+		return git.TreeEntry{}, false
+	}
+	return git.TreeEntry{Name: path, ID: te.tree.ID, Mode: te.tree.Mode}, true
+}
+
 func (s *TicketSnapshot) committedEntry(path string) (git.TreeEntry, error) {
 	dir := filepath.Dir(path)
 	if dir == "." {

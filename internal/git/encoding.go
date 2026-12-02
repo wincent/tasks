@@ -542,6 +542,92 @@ static int task_preflight_check_literal_path(const char *path) {
     return 0;
 }
 
+static int task_check_external_filter(task_preflight_result *out,
+                                      git_repository *repo,
+                                      git_config **config,
+                                      const char *path,
+                                      const char *driver,
+                                      const char *const *filter_keys,
+                                      int key_count) {
+    if (!*config) {
+        int error = git_repository_config_snapshot(config, repo);
+        if (error) {
+            out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+            out->native_code = error;
+            out->failed_op = "read operation configuration";
+            return -1;
+        }
+    }
+    size_t driver_len = strlen(driver);
+    for (int k = 0; k < key_count; k++) {
+        const char *key = filter_keys[k];
+        size_t key_len = strlen(key);
+        if (driver_len > SIZE_MAX - 9 - key_len) {
+            git_error_set_oom();
+            out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+            out->native_code = -1;
+            out->failed_op = "read filter configuration";
+            return -1;
+        }
+        size_t cfg_len = 7 + driver_len + 1 + key_len + 1;
+        char stack_key[128];
+        char *heap_key = NULL;
+        char *cfg_key = stack_key;
+        if (cfg_len > sizeof(stack_key)) {
+            heap_key = malloc(cfg_len);
+            if (!heap_key) {
+                git_error_set_oom();
+                out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+                out->native_code = -1;
+                out->failed_op = "read filter configuration";
+                return -1;
+            }
+            cfg_key = heap_key;
+        }
+        memcpy(cfg_key, "filter.", 7);
+        memcpy(cfg_key + 7, driver, driver_len);
+        cfg_key[7 + driver_len] = '.';
+        memcpy(cfg_key + 7 + driver_len + 1, key, key_len + 1);
+
+        const char *command = NULL;
+        int cfg_err = git_config_get_string(&command, *config, cfg_key);
+        if (cfg_err == GIT_ENOTFOUND) {
+            git_error_clear();
+            free(heap_key);
+            continue;
+        }
+        if (cfg_err < 0) {
+            out->config_key = heap_key ? heap_key : strdup(cfg_key);
+            if (!out->config_key) {
+                git_error_set_oom();
+                out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+                out->native_code = -1;
+                out->failed_op = "read filter configuration";
+            } else {
+                out->kind = TASK_PREFLIGHT_ERR_CONFIG;
+                out->native_code = cfg_err;
+            }
+            return -1;
+        }
+        free(heap_key);
+        if (command && command[0] != '\0') {
+            out->path = strdup(path);
+            out->driver = strdup(driver);
+            if (!out->path || !out->driver) {
+                git_error_set_oom();
+                out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+                out->native_code = -1;
+                out->failed_op = "preflight external filter";
+            } else {
+                out->kind = TASK_PREFLIGHT_ERR_EXTERNAL_FILTER;
+                out->filter_key = key;
+            }
+            return -1;
+        }
+    }
+    return 0;
+}
+
 // Single-crossing preflight over the already-populated in-memory index:
 // validates literal paths, external smudge/process filter drivers, and
 // working-tree-encoding blobs in one pass without per-entry cgo crossings.
@@ -604,82 +690,9 @@ static void task_preflight_index(task_preflight_result *out, git_repository *rep
         }
 
         if (git_attr_value(values[0]) == GIT_ATTR_VALUE_STRING && values[0][0] != '\0') {
-            if (!config) {
-                error = git_repository_config_snapshot(&config, repo);
-                if (error) {
-                    out->kind = TASK_PREFLIGHT_ERR_NATIVE;
-                    out->native_code = error;
-                    out->failed_op = "read operation configuration";
-                    goto cleanup;
-                }
-            }
-            const char *driver = values[0];
-            size_t driver_len = strlen(driver);
-            for (int k = 0; k < 2; k++) {
-                const char *key = filter_keys[k];
-                size_t key_len = strlen(key);
-                if (driver_len > SIZE_MAX - 9 - key_len) {
-                    git_error_set_oom();
-                    out->kind = TASK_PREFLIGHT_ERR_NATIVE;
-                    out->native_code = -1;
-                    out->failed_op = "read filter configuration";
-                    goto cleanup;
-                }
-                size_t cfg_len = 7 + driver_len + 1 + key_len + 1;
-                char stack_key[128];
-                char *heap_key = NULL;
-                char *cfg_key = stack_key;
-                if (cfg_len > sizeof(stack_key)) {
-                    heap_key = malloc(cfg_len);
-                    if (!heap_key) {
-                        git_error_set_oom();
-                        out->kind = TASK_PREFLIGHT_ERR_NATIVE;
-                        out->native_code = -1;
-                        out->failed_op = "read filter configuration";
-                        goto cleanup;
-                    }
-                    cfg_key = heap_key;
-                }
-                memcpy(cfg_key, "filter.", 7);
-                memcpy(cfg_key + 7, driver, driver_len);
-                cfg_key[7 + driver_len] = '.';
-                memcpy(cfg_key + 7 + driver_len + 1, key, key_len + 1);
-
-                const char *command = NULL;
-                int cfg_err = git_config_get_string(&command, config, cfg_key);
-                if (cfg_err == GIT_ENOTFOUND) {
-                    git_error_clear();
-                    free(heap_key);
-                    continue;
-                }
-                if (cfg_err < 0) {
-                    out->config_key = heap_key ? heap_key : strdup(cfg_key);
-                    if (!out->config_key) {
-                        git_error_set_oom();
-                        out->kind = TASK_PREFLIGHT_ERR_NATIVE;
-                        out->native_code = -1;
-                        out->failed_op = "read filter configuration";
-                    } else {
-                        out->kind = TASK_PREFLIGHT_ERR_CONFIG;
-                        out->native_code = cfg_err;
-                    }
-                    goto cleanup;
-                }
-                free(heap_key);
-                if (command && command[0] != '\0') {
-                    out->path = strdup(entry->path);
-                    out->driver = strdup(driver);
-                    if (!out->path || !out->driver) {
-                        git_error_set_oom();
-                        out->kind = TASK_PREFLIGHT_ERR_NATIVE;
-                        out->native_code = -1;
-                        out->failed_op = "preflight external filter";
-                    } else {
-                        out->kind = TASK_PREFLIGHT_ERR_EXTERNAL_FILTER;
-                        out->filter_key = key;
-                    }
-                    goto cleanup;
-                }
+            if (task_check_external_filter(out, repo, &config, entry->path,
+                                           values[0], filter_keys, 2) < 0) {
+                goto cleanup;
             }
         }
 
@@ -709,6 +722,240 @@ static void task_preflight_index(task_preflight_result *out, git_repository *rep
 cleanup:
     git_config_free(config);
     git_index_free(index);
+}
+
+enum {
+    TASK_CLEAN_MODE_VALIDATE = 0,
+    TASK_CLEAN_MODE_HASH = 1,
+    TASK_CLEAN_MODE_WRITE = 2
+};
+
+typedef struct {
+    size_t path_offset;
+    size_t data_offset;
+    size_t data_len;
+} task_clean_entry;
+
+// Single-crossing clean-filter batch over packed paths and data:
+// flushes attributes once, validates literal paths, rejects external
+// clean/process drivers and invalid working-tree-encoding, runs native clean
+// filters, and either validates, hashes, or atomically writes ODB blobs (only
+// after all entries pass validation and cleaning).
+static void task_clean_worktree_batch(task_preflight_result *out,
+                                      git_repository *repo,
+                                      const task_clean_entry *entries,
+                                      size_t count,
+                                      const char *paths_buf,
+                                      size_t paths_len,
+                                      const char *data_buf,
+                                      size_t data_len,
+                                      int mode,
+                                      git_oid *out_oids) {
+    git_config *config = NULL;
+    git_buf *cleaned = NULL;
+    uint8_t *used_filter = NULL;
+    memset(out, 0, sizeof(*out));
+
+    if (count == 0) {
+        return;
+    }
+    if (!entries || !paths_buf || paths_len == 0 || paths_buf[paths_len - 1] != '\0' ||
+        (mode != TASK_CLEAN_MODE_VALIDATE && mode != TASK_CLEAN_MODE_HASH && mode != TASK_CLEAN_MODE_WRITE) ||
+        (mode != TASK_CLEAN_MODE_VALIDATE && !out_oids)) {
+        git_error_set(GIT_ERROR_INVALID, "invalid worktree clean batch arguments");
+        out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+        out->native_code = -1;
+        out->failed_op = "validate worktree batch";
+        return;
+    }
+
+    int error = git_attr_cache_flush(repo);
+    if (error) {
+        out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+        out->native_code = error;
+        out->failed_op = "refresh attributes";
+        goto cleanup;
+    }
+
+    if (mode == TASK_CLEAN_MODE_WRITE) {
+        if (count > SIZE_MAX / sizeof(git_buf)) {
+            git_error_set_oom();
+            out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+            out->native_code = -1;
+            out->failed_op = "write worktree blobs";
+            goto cleanup;
+        }
+        cleaned = calloc(count, sizeof(git_buf));
+        used_filter = calloc(count, sizeof(uint8_t));
+        if (!cleaned || !used_filter) {
+            git_error_set_oom();
+            out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+            out->native_code = -1;
+            out->failed_op = "write worktree blobs";
+            goto cleanup;
+        }
+    }
+
+    const char *attr_names[2] = {"filter", "working-tree-encoding"};
+    static const char *const clean_keys[2] = {"clean", "process"};
+
+    for (size_t i = 0; i < count; i++) {
+        size_t path_off = entries[i].path_offset;
+        size_t data_off = entries[i].data_offset;
+        size_t len = entries[i].data_len;
+        if (path_off >= paths_len || data_off > data_len || len > data_len - data_off || (len > 0 && !data_buf)) {
+            git_error_set(GIT_ERROR_INVALID, "worktree clean batch entry out of bounds");
+            out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+            out->native_code = -1;
+            out->failed_op = "validate worktree batch";
+            goto cleanup;
+        }
+        const char *path = paths_buf + path_off;
+        const char *input = len > 0 ? data_buf + data_off : "";
+
+        int path_status = task_preflight_check_literal_path(path);
+        if (path_status != 0) {
+            out->path = strdup(path);
+            if (!out->path) {
+                git_error_set_oom();
+                out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+                out->native_code = -1;
+                out->failed_op = "validate worktree path";
+            } else {
+                out->kind = path_status == 1 ? TASK_PREFLIGHT_ERR_INVALID_PATH
+                                             : TASK_PREFLIGHT_ERR_UNSAFE_PATH;
+            }
+            goto cleanup;
+        }
+
+        const char *values[2] = {NULL, NULL};
+        error = git_attr_get_many(values, repo, GIT_ATTR_CHECK_FILE_THEN_INDEX,
+                                  path, 2, attr_names);
+        if (error) {
+            out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+            out->native_code = error;
+            out->failed_op = "read worktree attributes";
+            goto cleanup;
+        }
+
+        if (git_attr_value(values[0]) == GIT_ATTR_VALUE_STRING && values[0][0] != '\0') {
+            if (task_check_external_filter(out, repo, &config, path,
+                                           values[0], clean_keys, 2) < 0) {
+                goto cleanup;
+            }
+        }
+
+        if (!GIT_ATTR_IS_UNSPECIFIED(values[1])) {
+            if (!config && GIT_ATTR_HAS_VALUE(values[1]) && values[1][0] != '\0' &&
+                !task_encoding_utf(values[1], "8")) {
+                error = git_repository_config_snapshot(&config, repo);
+                if (error) {
+                    out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+                    out->native_code = error;
+                    out->failed_op = "preflight working-tree-encoding";
+                    goto cleanup;
+                }
+            }
+            void *payload = NULL;
+            error = task_encoding_payload_new_with_config(&payload, repo, config, path, values[1]);
+            if (error == GIT_PASSTHROUGH) {
+                error = 0;
+            } else if (!error) {
+                error = task_encoding_validate_payload(payload, input, len, 1);
+                task_encoding_cleanup(NULL, payload);
+            }
+            if (error) {
+                out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+                out->native_code = error;
+                out->failed_op = "preflight working-tree-encoding";
+                goto cleanup;
+            }
+        }
+
+        git_filter_list *filters = NULL;
+        error = git_filter_list_load(&filters, repo, NULL, path, GIT_FILTER_TO_ODB, 0);
+        if (error) {
+            out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+            out->native_code = error;
+            out->failed_op = "load clean filters";
+            goto cleanup;
+        }
+
+        if (filters == NULL) {
+            if (mode == TASK_CLEAN_MODE_HASH) {
+                error = git_odb_hash(&out_oids[i], input, len, GIT_OBJECT_BLOB);
+                if (error) {
+                    out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+                    out->native_code = error;
+                    out->failed_op = "hash cleaned blob";
+                    goto cleanup;
+                }
+            }
+            continue;
+        }
+
+        git_buf local_buf = GIT_BUF_INIT;
+        git_buf *target = (mode == TASK_CLEAN_MODE_WRITE) ? &cleaned[i] : &local_buf;
+        error = git_filter_list_apply_to_buffer(target, filters, input, len);
+        git_filter_list_free(filters);
+        if (error) {
+            if (mode != TASK_CLEAN_MODE_WRITE) {
+                git_buf_dispose(&local_buf);
+            }
+            out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+            out->native_code = error;
+            out->failed_op = "clean selected content";
+            goto cleanup;
+        }
+
+        if (mode == TASK_CLEAN_MODE_VALIDATE) {
+            git_buf_dispose(&local_buf);
+        } else if (mode == TASK_CLEAN_MODE_HASH) {
+            error = git_odb_hash(&out_oids[i], local_buf.ptr ? local_buf.ptr : "",
+                                 local_buf.size, GIT_OBJECT_BLOB);
+            git_buf_dispose(&local_buf);
+            if (error) {
+                out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+                out->native_code = error;
+                out->failed_op = "hash cleaned blob";
+                goto cleanup;
+            }
+        } else {
+            used_filter[i] = 1;
+        }
+    }
+
+    if (mode == TASK_CLEAN_MODE_WRITE) {
+        for (size_t i = 0; i < count; i++) {
+            const void *blob_ptr;
+            size_t blob_len;
+            if (used_filter[i]) {
+                blob_ptr = cleaned[i].ptr ? cleaned[i].ptr : "";
+                blob_len = cleaned[i].size;
+            } else {
+                size_t len = entries[i].data_len;
+                blob_ptr = len > 0 ? (data_buf + entries[i].data_offset) : "";
+                blob_len = len;
+            }
+            error = git_blob_create_from_buffer(&out_oids[i], repo, blob_ptr, blob_len);
+            if (error) {
+                out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+                out->native_code = error;
+                out->failed_op = "write cleaned blob";
+                goto cleanup;
+            }
+        }
+    }
+
+cleanup:
+    if (cleaned) {
+        for (size_t i = 0; i < count; i++) {
+            git_buf_dispose(&cleaned[i]);
+        }
+        free(cleaned);
+    }
+    free(used_filter);
+    git_config_free(config);
 }
 */
 import "C"
@@ -815,16 +1062,11 @@ func (r *Repository) validateEncodingWorktreePath(path, full string) error {
 	})
 }
 
-// preflightWorktreeIndex validates all regular-file entries in repo's active
-// in-memory index (literal path rules, external smudge/process filter drivers,
-// and working-tree-encoding blobs) in a single cgo crossing.
-func preflightWorktreeIndex(repo *C.git_repository) error {
-	var result C.task_preflight_result
-	C.task_preflight_index(&result, repo)
+func preflightResultError(result *C.task_preflight_result, fallbackOp string) error {
 	if result.kind == C.TASK_PREFLIGHT_OK {
 		return nil
 	}
-	defer C.task_preflight_result_free(&result)
+	defer C.task_preflight_result_free(result)
 	switch result.kind {
 	case C.TASK_PREFLIGHT_ERR_INVALID_PATH:
 		return fmt.Errorf("expected a literal repository-relative path: %q", C.GoString(result.path))
@@ -836,12 +1078,124 @@ func preflightWorktreeIndex(repo *C.git_repository) error {
 	case C.TASK_PREFLIGHT_ERR_CONFIG:
 		return nativeError("read "+C.GoString(result.config_key), result.native_code)
 	default:
-		op := "preflight worktree"
+		op := fallbackOp
 		if result.failed_op != nil {
 			op = C.GoString(result.failed_op)
 		}
 		return nativeError(op, result.native_code)
 	}
+}
+
+// preflightWorktreeIndex validates all regular-file entries in repo's active
+// in-memory index (literal path rules, external smudge/process filter drivers,
+// and working-tree-encoding blobs) in a single cgo crossing.
+func preflightWorktreeIndex(repo *C.git_repository) error {
+	var result C.task_preflight_result
+	C.task_preflight_index(&result, repo)
+	return preflightResultError(&result, "preflight worktree")
+}
+
+func sameBackingBytes(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	return &a[0] == &b[0]
+}
+
+func cleanWorktreeBatch(repo *C.git_repository, inputs []WorktreeBlobInput, mode C.int) ([]ID, error) {
+	if len(inputs) == 0 {
+		return nil, nil
+	}
+	pathsTotal := 0
+	dataTotal := 0
+	for i, input := range inputs {
+		if err := literalPath(input.Path); err != nil {
+			return nil, err
+		}
+		pathsTotal += len(input.Path) + 1
+		if i > 0 && sameBackingBytes(inputs[i-1].Data, input.Data) {
+			continue
+		}
+		dataTotal += len(input.Data)
+	}
+	entries := make([]C.task_clean_entry, len(inputs))
+	pathsBuf := make([]byte, 0, pathsTotal)
+	var dataBuf []byte
+	if dataTotal > 0 {
+		dataBuf = make([]byte, 0, dataTotal)
+	}
+	for i, input := range inputs {
+		pathOff := len(pathsBuf)
+		pathsBuf = append(pathsBuf, input.Path...)
+		pathsBuf = append(pathsBuf, 0)
+
+		var dataOff int
+		if len(input.Data) == 0 {
+			dataOff = 0
+		} else if i > 0 && sameBackingBytes(inputs[i-1].Data, input.Data) {
+			dataOff = int(entries[i-1].data_offset)
+		} else {
+			dataOff = len(dataBuf)
+			dataBuf = append(dataBuf, input.Data...)
+		}
+		entries[i] = C.task_clean_entry{
+			path_offset: C.size_t(pathOff),
+			data_offset: C.size_t(dataOff),
+			data_len:    C.size_t(len(input.Data)),
+		}
+	}
+
+	var dataPtr *C.char
+	if len(dataBuf) > 0 {
+		dataPtr = (*C.char)(unsafe.Pointer(&dataBuf[0]))
+	}
+	var nativeOIDs []C.git_oid
+	var outOIDs *C.git_oid
+	if mode != C.TASK_CLEAN_MODE_VALIDATE {
+		nativeOIDs = make([]C.git_oid, len(inputs))
+		outOIDs = &nativeOIDs[0]
+	}
+
+	var result C.task_preflight_result
+	C.task_clean_worktree_batch(
+		&result,
+		repo,
+		&entries[0],
+		C.size_t(len(entries)),
+		(*C.char)(unsafe.Pointer(&pathsBuf[0])),
+		C.size_t(len(pathsBuf)),
+		dataPtr,
+		C.size_t(len(dataBuf)),
+		mode,
+		outOIDs,
+	)
+	if err := preflightResultError(&result, "clean worktree batch"); err != nil {
+		return nil, err
+	}
+	if mode == C.TASK_CLEAN_MODE_VALIDATE {
+		return nil, nil
+	}
+	ids := make([]ID, len(inputs))
+	for i := range nativeOIDs {
+		ids[i] = objectID(&nativeOIDs[i])
+	}
+	return ids, nil
+}
+
+func validateWorktreeContentsBatch(repo *C.git_repository, inputs []WorktreeBlobInput) error {
+	_, err := cleanWorktreeBatch(repo, inputs, C.TASK_CLEAN_MODE_VALIDATE)
+	return err
+}
+
+func hashWorktreeBlobsBatch(repo *C.git_repository, inputs []WorktreeBlobInput) ([]ID, error) {
+	return cleanWorktreeBatch(repo, inputs, C.TASK_CLEAN_MODE_HASH)
+}
+
+func writeWorktreeBlobsBatch(repo *C.git_repository, inputs []WorktreeBlobInput) ([]ID, error) {
+	return cleanWorktreeBatch(repo, inputs, C.TASK_CLEAN_MODE_WRITE)
 }
 
 func checkPreflightLiteralPath(path string) error {

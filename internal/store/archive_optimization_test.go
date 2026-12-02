@@ -459,3 +459,85 @@ func TestProspectiveBatchArchiveAndPlan(t *testing.T) {
 		}
 	})
 }
+
+func TestArchiveMovesTreeEditsReusesSnapshotAndFallback(t *testing.T) {
+	t.Parallel()
+	repo, tasks, _ := fixture(t)
+	tasks.Prefix = "EXAMPLE"
+	for key, value := range map[string]string{"user.name": signature.Name, "user.email": signature.Email} {
+		if err := repo.SetLocalConfig(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	files := map[string][]byte{
+		"EXAMPLE-1 First.md":     []byte("# EXAMPLE-1: First\n\nStatus: merged\n"),
+		"EXAMPLE-2 Second.md":    []byte("# EXAMPLE-2: Second\n\nStatus: merged\n"),
+		"EXAMPLE-1001 Bucket.md": []byte("# EXAMPLE-1001: Bucket\n\nStatus: merged\n"),
+	}
+	if _, err := commitTestFiles(ctx, repo, files, options()); err != nil {
+		t.Fatal(err)
+	}
+	withSession(t, repo, func(s *Session) {
+		if _, err := s.MoveTasks("EXAMPLE", []int{1001}, true); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	head, err := tasks.Head()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := tasks.TicketSnapshot(head.ID)
+	for _, n := range []int{1, 2, 1001} {
+		if _, err := snap.read("EXAMPLE", n, true, false); err != nil {
+			t.Fatalf("snap.read(%d): %v", n, err)
+		}
+	}
+	committedBefore := snap.committedScans
+	workingBefore := snap.workingScans
+
+	moves := []archiveMove{
+		{prefix: "EXAMPLE", number: 1, source: "EXAMPLE-1 First.md", destination: "archive/0/EXAMPLE-1 First.md"},
+		{prefix: "EXAMPLE", number: 2, source: "EXAMPLE-2 Second.md", destination: "archive/0/EXAMPLE-2 Second.md"},
+		{prefix: "EXAMPLE", number: 1001, source: "archive/1000/EXAMPLE-1001 Bucket.md", destination: "EXAMPLE-1001 Bucket.md"},
+	}
+	data := [][]byte{
+		files["EXAMPLE-1 First.md"],
+		files["EXAMPLE-2 Second.md"],
+		files["EXAMPLE-1001 Bucket.md"],
+	}
+
+	gotSnap, err := archiveMovesTreeEdits(tasks.Repository, head.ID, snap, moves, data)
+	if err != nil {
+		t.Fatalf("archiveMovesTreeEdits(snap): %v", err)
+	}
+	if snap.committedScans != committedBefore || snap.workingScans != workingBefore {
+		t.Fatalf("archiveMovesTreeEdits performed extra snapshot scans: got (%d, %d), want (%d, %d)",
+			snap.workingScans, snap.committedScans, workingBefore, committedBefore)
+	}
+
+	gotFallback, err := archiveMovesTreeEdits(tasks.Repository, head.ID, nil, moves, data)
+	if err != nil {
+		t.Fatalf("archiveMovesTreeEdits(nil): %v", err)
+	}
+	if !reflect.DeepEqual(gotSnap, gotFallback) {
+		t.Fatalf("snapshot edits %+v != fallback edits %+v", gotSnap, gotFallback)
+	}
+	if len(gotSnap) != 2*len(moves) {
+		t.Fatalf("len(edits) = %d, want %d", len(gotSnap), 2*len(moves))
+	}
+	for i, move := range moves {
+		wantEntry, err := tasks.Repository.Entry(head.ID, move.source)
+		if err != nil {
+			t.Fatalf("Entry(%q): %v", move.source, err)
+		}
+		if gotSnap[2*i] != (git.TreeEdit{Path: move.source}) {
+			t.Fatalf("delete edit %d = %+v, want delete %q", i, gotSnap[2*i], move.source)
+		}
+		wantAdd := git.TreeEdit{Path: move.destination, ID: wantEntry.ID, Mode: wantEntry.Mode}
+		if gotSnap[2*i+1] != wantAdd {
+			t.Fatalf("add edit %d = %+v, want %+v", i, gotSnap[2*i+1], wantAdd)
+		}
+	}
+}

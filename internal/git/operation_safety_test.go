@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
@@ -370,4 +371,201 @@ func TestWriteWorktreeBlobsBatchParityAndNoOrphanBlobs(t *testing.T) {
 		"a-valid.txt": unsafeEarlier,
 		"../escape":   []byte("bad\n"),
 	}, "")
+}
+
+func TestChangedOperationPathsDeduplicatesModifiedAndHandlesTypeChanges(t *testing.T) {
+	t.Parallel()
+	repo, _ := fixture(t, false)
+	writeBlob := func(body string) ID {
+		t.Helper()
+		id, err := repo.WriteBlob([]byte(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	makeCommit := func(parent ID, edits []TreeEdit) ID {
+		t.Helper()
+		tree, err := repo.EditTree(parent, edits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parents []ID
+		if parent != (ID{}) {
+			parents = []ID{parent}
+		}
+		id, err := repo.WriteCommit(tree, parents, testSignature, testSignature, "commit\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	base := makeCommit(ID{}, []TreeEdit{
+		{Path: "mod.txt", ID: writeBlob("v1\n"), Mode: 0100644},
+		{Path: "exec.sh", ID: writeBlob("#!/bin/sh\n"), Mode: 0100644},
+		{Path: "deleted.txt", ID: writeBlob("bye\n"), Mode: 0100644},
+		{Path: "unchanged.txt", ID: writeBlob("same\n"), Mode: 0100644},
+		{Path: "link-to-file", ID: writeBlob("target"), Mode: 0120000},
+		{Path: "file-to-link", ID: writeBlob("regular\n"), Mode: 0100644},
+		{Path: "link-to-link", ID: writeBlob("old-target"), Mode: 0120000},
+	})
+	target := makeCommit(base, []TreeEdit{
+		{Path: "mod.txt", ID: writeBlob("v2\n"), Mode: 0100644},
+		{Path: "exec.sh", ID: writeBlob("#!/bin/sh\n"), Mode: 0100755},
+		{Path: "deleted.txt"},
+		{Path: "added.txt", ID: writeBlob("hi\n"), Mode: 0100644},
+		{Path: "link-to-file", ID: writeBlob("now regular\n"), Mode: 0100644},
+		{Path: "file-to-link", ID: writeBlob("target"), Mode: 0120000},
+		{Path: "link-to-link", ID: writeBlob("new-target"), Mode: 0120000},
+	})
+
+	got, err := repo.changedOperationPaths(base, target)
+	if err != nil {
+		t.Fatalf("changedOperationPaths: %v", err)
+	}
+	want := []string{
+		"added.txt",
+		"deleted.txt",
+		"exec.sh",
+		"file-to-link",
+		"link-to-file",
+		"mod.txt",
+	}
+	sort.Strings(got)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("changedOperationPaths = %v, want %v (no duplicates)", got, want)
+	}
+}
+
+func TestWorktreeCleanBatchEncodingFiltersAndEdgeCases(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t, false)
+	longDriver := strings.Repeat("d", 140)
+	attrs := strings.Join([]string{
+		"crlf.txt text eol=crlf",
+		"utf16.txt working-tree-encoding=UTF-16",
+		"utf8.txt working-tree-encoding=UTF-8",
+		"bool-enc.txt working-tree-encoding",
+		"smudge-only.txt filter=smudgeonly",
+		"long-filter.txt filter=" + longDriver,
+	}, "\n") + "\n"
+	base := commitFiles(t, repo, ID{}, map[string]string{
+		".gitattributes": attrs,
+		"plain.txt":      "hello\n",
+	})
+	publish(t, repo, "refs/heads/main", base, ID{})
+	checkoutInitial(t, repo, base)
+
+	// A smudge-only filter does not block clean operations.
+	if err := repo.SetLocalConfig("filter.smudgeonly.smudge", "never-execute"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetLocalConfig("core.checkRoundtripEncoding", "UTF-16"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty ValidateWorktreeContents succeeds.
+	if err := repo.ValidateWorktreeContents(nil); err != nil {
+		t.Fatalf("ValidateWorktreeContents(nil): %v", err)
+	}
+	if err := repo.ValidateWorktreeContents(map[string][]byte{}); err != nil {
+		t.Fatalf("ValidateWorktreeContents(empty): %v", err)
+	}
+
+	// Valid UTF-16BE with BOM, CRLF, plain, empty, explicit UTF-8, smudge-only,
+	// plus adjacent inputs sharing the exact same backing slice (as in archive moves).
+	shared := []byte("shared archive bytes\n")
+	utf16Valid := []byte("\xfe\xff\x00A\x00\n")
+	inputs := []WorktreeBlobInput{
+		{Path: "plain.txt", Data: shared},
+		{Path: "archive/0/plain.txt", Data: shared},
+		{Path: "crlf.txt", Data: []byte("a\r\nb\r\n")},
+		{Path: "utf16.txt", Data: utf16Valid},
+		{Path: "utf8.txt", Data: []byte("utf8\n")},
+		{Path: "smudge-only.txt", Data: []byte("clean ok\n")},
+		{Path: "empty.txt", Data: []byte{}},
+	}
+	ids, err := repo.WorktreeBlobIDs(inputs)
+	if err != nil {
+		t.Fatalf("WorktreeBlobIDs: %v", err)
+	}
+	if ids[0] != ids[1] {
+		t.Fatalf("shared backing slice hashes differ: %s vs %s", ids[0], ids[1])
+	}
+	contents := map[string][]byte{
+		"plain.txt":       shared,
+		"crlf.txt":        []byte("a\r\nb\r\n"),
+		"utf16.txt":       utf16Valid,
+		"utf8.txt":        []byte("utf8\n"),
+		"smudge-only.txt": []byte("clean ok\n"),
+		"empty.txt":       {},
+	}
+	if err := repo.ValidateWorktreeContents(contents); err != nil {
+		t.Fatalf("ValidateWorktreeContents: %v", err)
+	}
+	written, err := repo.WriteWorktreeBlobs(contents)
+	if err != nil {
+		t.Fatalf("WriteWorktreeBlobs: %v", err)
+	}
+	for path, data := range contents {
+		single, err := repo.WriteWorktreeBlob(path, data)
+		if err != nil {
+			t.Fatalf("WriteWorktreeBlob(%q): %v", path, err)
+		}
+		if written[path] != single {
+			t.Fatalf("%q: batch %s != single %s", path, written[path], single)
+		}
+	}
+	utf16Blob, err := repo.Blob(written["utf16.txt"])
+	if err != nil || string(utf16Blob) != "A\n" {
+		t.Fatalf("cleaned utf16 blob = %q, %v; want %q", utf16Blob, err, "A\n")
+	}
+
+	// Reject boolean working-tree-encoding attribute.
+	for _, check := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"WorktreeBlobIDs", func() error {
+			_, err := repo.WorktreeBlobIDs([]WorktreeBlobInput{{Path: "bool-enc.txt", Data: []byte("x\n")}})
+			return err
+		}},
+		{"ValidateWorktreeContents", func() error {
+			return repo.ValidateWorktreeContents(map[string][]byte{"bool-enc.txt": []byte("x\n")})
+		}},
+		{"WriteWorktreeBlobs", func() error {
+			_, err := repo.WriteWorktreeBlobs(map[string][]byte{"bool-enc.txt": []byte("x\n")})
+			return err
+		}},
+	} {
+		if err := check.fn(); err == nil || !strings.Contains(err.Error(), "unsupported") {
+			t.Fatalf("%s on boolean working-tree-encoding = %v, want unsupported error", check.name, err)
+		}
+	}
+
+	// Reject non-roundtrip UTF-16LE (BOM flips to BE on roundtrip) in batch.
+	if err := repo.ValidateWorktreeContents(map[string][]byte{"utf16.txt": []byte("\xff\xfeA\x00")}); err == nil || !strings.Contains(err.Error(), "roundtrip") {
+		t.Fatalf("ValidateWorktreeContents non-roundtrip UTF-16 = %v, want roundtrip error", err)
+	}
+
+	// Reject long driver name (>128 byte config key, heap path) and leave no orphan blobs.
+	if err := repo.SetLocalConfig("filter."+longDriver+".clean", "never-execute"); err != nil {
+		t.Fatal(err)
+	}
+	before := testutil.SnapshotTree(t, root)
+	if _, err := repo.WriteWorktreeBlobs(map[string][]byte{
+		"a-unique.txt":    []byte("must-not-persist-long-driver\n"),
+		"long-filter.txt": []byte("blocked\n"),
+	}); err == nil || !strings.Contains(err.Error(), "external filter") {
+		t.Fatalf("long driver WriteWorktreeBlobs = %v, want external filter error", err)
+	}
+	if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
+		t.Fatal("rejected long-driver WriteWorktreeBlobs modified repository state")
+	}
+
+	// Reject embedded NUL in path.
+	if _, err := repo.WorktreeBlobIDs([]WorktreeBlobInput{{Path: "bad\x00path", Data: []byte("x\n")}}); err == nil {
+		t.Fatal("accepted NUL byte in path")
+	}
 }

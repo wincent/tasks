@@ -109,10 +109,10 @@ func (s *Session) MoveTasks(prefix Prefix, numbers []int, archive bool) ([]Task,
 	if len(selected) > 1 {
 		target = fmt.Sprintf("%d selected tasks", len(selected))
 	}
-	return s.moveTasks(tasks, head.ID, selected, archive, "chore: "+verb+" "+target)
+	return s.moveTasks(tasks, head.ID, snap, selected, archive, "chore: "+verb+" "+target)
 }
 
-func (s *Session) moveTasks(tasks *Store, head git.ID, selected []Task, archive bool, message string) ([]Task, error) {
+func (s *Session) moveTasks(tasks *Store, head git.ID, snap *TicketSnapshot, selected []Task, archive bool, message string) ([]Task, error) {
 	moves := make([]archiveMove, 0, len(selected))
 	changes := make(map[string][]byte, 2*len(selected))
 	moved := make([]Task, 0, len(selected))
@@ -132,7 +132,7 @@ func (s *Session) moveTasks(tasks *Store, head git.ID, selected []Task, archive 
 			moveData[i] = changes[move.destination]
 		}
 		if err := tasks.withProspectiveView(func(view *git.Repository) error {
-			_, err := archiveMovesTreeEdits(view, head, moves, moveData)
+			_, err := archiveMovesTreeEdits(view, head, snap, moves, moveData)
 			return err
 		}); err != nil {
 			return nil, err
@@ -197,17 +197,60 @@ func (move *archiveMove) check(store *Store, head git.ID, paths *newPathState, i
 }
 
 // archiveMovesTreeEdits builds tree edits using each ticket's original blob
-// and mode, not freshly encoded bytes. It validates all move paths under a
-// single attribute-cache flush and rejects attributes that would make any moved
-// working file dirty.
-func archiveMovesTreeEdits(repo *git.Repository, head git.ID, moves []archiveMove, data [][]byte) ([]git.TreeEdit, error) {
+// and mode, not freshly encoded bytes. It reuses snap's cached committed
+// directory entries (or caches one Tree/TreeAt lookup per unique source
+// directory on repo), validates all move paths under a single attribute-cache
+// flush, and rejects attributes that would make any moved working file dirty.
+func archiveMovesTreeEdits(repo *git.Repository, head git.ID, snap *TicketSnapshot, moves []archiveMove, data [][]byte) ([]git.TreeEdit, error) {
 	if len(moves) == 0 {
 		return nil, nil
+	}
+	var cachedDirs map[string]map[string]git.TreeEntry
+	lookupEntry := func(source string) (git.TreeEntry, error) {
+		if snap != nil && snap.head == head {
+			if entry, ok := snap.cachedCommittedEntry(source); ok {
+				return entry, nil
+			}
+		}
+		dir := filepath.Dir(source)
+		if dir == "." {
+			dir = ""
+		}
+		if cachedDirs == nil {
+			cachedDirs = make(map[string]map[string]git.TreeEntry)
+		}
+		entriesByPath, loaded := cachedDirs[dir]
+		if !loaded {
+			var (
+				treeEntries []git.TreeEntry
+				err         error
+			)
+			if dir == "" {
+				treeEntries, err = repo.Tree(head)
+			} else {
+				treeEntries, err = repo.TreeAt(head, dir)
+			}
+			if err == nil {
+				entriesByPath = make(map[string]git.TreeEntry, len(treeEntries))
+				for _, te := range treeEntries {
+					full := te.Name
+					if dir != "" {
+						full = dir + "/" + te.Name
+					}
+					entriesByPath[full] = git.TreeEntry{Name: full, ID: te.ID, Mode: te.Mode}
+				}
+			}
+			cachedDirs[dir] = entriesByPath
+		}
+		if entry, ok := entriesByPath[source]; ok {
+			return entry, nil
+		}
+		return repo.Entry(head, source)
 	}
 	entries := make([]git.TreeEntry, len(moves))
 	inputs := make([]git.WorktreeBlobInput, 0, 2*len(moves))
 	for i, move := range moves {
-		entry, err := repo.Entry(head, move.source)
+		entry, err := lookupEntry(move.source)
 		if err != nil {
 			return nil, err
 		}

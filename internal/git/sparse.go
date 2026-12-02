@@ -511,12 +511,19 @@ func sparseCheckoutPaths(repo *C.git_repository, base, target *C.git_tree, polic
 	if !policy.enabled {
 		return paths, nil
 	}
+	seen := make(map[string]struct{}, len(paths))
+	for _, path := range paths {
+		seen[path] = struct{}{}
+	}
 	count := C.git_index_entrycount(index)
 	for i := C.size_t(0); i < count; i++ {
 		e := C.git_index_get_byindex(index, i)
 		path := C.GoString(e.path)
 		if !policy.patterns.includes(path) != (e.flags_extended&C.GIT_INDEX_ENTRY_SKIP_WORKTREE != 0) {
-			paths = append(paths, path)
+			if _, ok := seen[path]; !ok {
+				seen[path] = struct{}{}
+				paths = append(paths, path)
+			}
 		}
 	}
 	return paths, nil

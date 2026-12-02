@@ -191,13 +191,41 @@ func changedOperationPaths(repo *C.git_repository, base, target *C.git_tree) ([]
 		delta := C.git_diff_get_delta(diff, i)
 		// Deletions require no smudge transformation, but checkout safety may need
 		// to clean the existing file before deciding whether it can remove it.
-		for _, file := range []*C.git_diff_file{&delta.old_file, &delta.new_file} {
-			if file.path != nil && (file.mode == 0100644 || file.mode == 0100755) {
-				paths = append(paths, C.GoString(file.path))
+		var oldPath string
+		addedOld := false
+		if delta.old_file.path != nil && (delta.old_file.mode == 0100644 || delta.old_file.mode == 0100755) {
+			oldPath = C.GoString(delta.old_file.path)
+			paths = append(paths, oldPath)
+			addedOld = true
+		}
+		if delta.new_file.path != nil && (delta.new_file.mode == 0100644 || delta.new_file.mode == 0100755) {
+			if !addedOld || delta.new_file.path != delta.old_file.path {
+				if newPath := C.GoString(delta.new_file.path); !addedOld || newPath != oldPath {
+					paths = append(paths, newPath)
+				}
 			}
 		}
 	}
 	return paths, nil
+}
+
+func (r *Repository) changedOperationPaths(base, target ID) ([]string, error) {
+	var paths []string
+	err := r.callNative("inspect affected paths", false, func(repo *C.git_repository) error {
+		baseTree, err := commitTree(repo, base)
+		if err != nil {
+			return err
+		}
+		defer C.git_tree_free(baseTree)
+		targetTree, err := commitTree(repo, target)
+		if err != nil {
+			return err
+		}
+		defer C.git_tree_free(targetTree)
+		paths, err = changedOperationPaths(repo, baseTree, targetTree)
+		return err
+	})
+	return paths, err
 }
 
 func validateCheckoutOperation(repo *C.git_repository, base, target *C.git_tree, policy sparsePolicy, current *C.git_index) error {
@@ -356,21 +384,18 @@ func (r *Repository) ValidateWorktreeContents(contents map[string][]byte) error 
 		paths = append(paths, path)
 	}
 	sort.Strings(paths)
+	inputs := make([]WorktreeBlobInput, len(paths))
+	for i, path := range paths {
+		inputs[i] = WorktreeBlobInput{Path: path, Data: contents[path]}
+	}
 	return r.call("validate proposed content", func(repo *C.git_repository) error {
 		if err := validateRepositoryIndex(repo); err != nil {
 			return err
 		}
-		if err := validateOperationPaths(repo, paths, "clean", false); err != nil {
-			return err
+		if len(inputs) == 0 {
+			return nativeError("refresh attributes", C.git_attr_cache_flush(repo))
 		}
-		for _, path := range paths {
-			output, err := cleanValidatedWorktreeBuffer(repo, path, contents[path])
-			C.git_buf_dispose(&output)
-			if err != nil {
-				return err
-			}
-		}
-		return nil
+		return validateWorktreeContentsBatch(repo, inputs)
 	})
 }
 
@@ -410,19 +435,6 @@ type WorktreeBlobInput struct {
 	Data []byte
 }
 
-func hashValidatedWorktreeBuffer(repo *C.git_repository, path string, data []byte) (ID, error) {
-	output, err := cleanValidatedWorktreeBuffer(repo, path, data)
-	defer C.git_buf_dispose(&output)
-	if err != nil {
-		return ID{}, err
-	}
-	var id C.git_oid
-	if err := nativeError("hash cleaned blob", C.git_odb_hash(&id, unsafe.Pointer(output.ptr), output.size, C.GIT_OBJECT_BLOB)); err != nil {
-		return ID{}, err
-	}
-	return objectID(&id), nil
-}
-
 // WriteWorktreeBlob applies libgit2's native clean transformations, including
 // line endings. Raw object construction remains available through WriteBlob.
 func (r *Repository) WriteWorktreeBlob(path string, data []byte) (ID, error) {
@@ -456,38 +468,25 @@ func (r *Repository) WriteWorktreeBlobs(contents map[string][]byte) (map[string]
 		paths = append(paths, path)
 	}
 	sort.Strings(paths)
-	ids := make(map[string]ID, len(paths))
+	inputs := make([]WorktreeBlobInput, len(paths))
+	for i, path := range paths {
+		inputs[i] = WorktreeBlobInput{Path: path, Data: contents[path]}
+	}
+	var batchIDs []ID
 	err := r.call("write worktree blobs", func(repo *C.git_repository) error {
 		if err := validateRepositoryIndex(repo); err != nil {
 			return err
 		}
-		if err := validateOperationPaths(repo, paths, "clean", false); err != nil {
-			return err
-		}
-		cleaned := make([]C.git_buf, 0, len(paths))
-		defer func() {
-			for i := range cleaned {
-				C.git_buf_dispose(&cleaned[i])
-			}
-		}()
-		for _, path := range paths {
-			output, err := cleanValidatedWorktreeBuffer(repo, path, contents[path])
-			cleaned = append(cleaned, output)
-			if err != nil {
-				return err
-			}
-		}
-		for i, path := range paths {
-			var id C.git_oid
-			if err := nativeError("write cleaned blob", C.git_blob_create_from_buffer(&id, repo, unsafe.Pointer(cleaned[i].ptr), cleaned[i].size)); err != nil {
-				return err
-			}
-			ids[path] = objectID(&id)
-		}
-		return nil
+		var err error
+		batchIDs, err = writeWorktreeBlobsBatch(repo, inputs)
+		return err
 	})
 	if err != nil {
 		return nil, err
+	}
+	ids := make(map[string]ID, len(paths))
+	for i, path := range paths {
+		ids[path] = batchIDs[i]
 	}
 	return ids, nil
 }
@@ -507,23 +506,11 @@ func (r *Repository) WorktreeBlobIDs(inputs []WorktreeBlobInput) ([]ID, error) {
 	if len(inputs) == 0 {
 		return nil, nil
 	}
-	paths := make([]string, len(inputs))
-	for i, input := range inputs {
-		paths[i] = input.Path
-	}
-	ids := make([]ID, len(inputs))
+	var ids []ID
 	err := r.call("hash worktree blobs", func(repo *C.git_repository) error {
-		if err := validateOperationPaths(repo, paths, "clean", false); err != nil {
-			return err
-		}
-		for i, input := range inputs {
-			id, err := hashValidatedWorktreeBuffer(repo, input.Path, input.Data)
-			if err != nil {
-				return err
-			}
-			ids[i] = id
-		}
-		return nil
+		var err error
+		ids, err = hashWorktreeBlobsBatch(repo, inputs)
+		return err
 	})
 	if err != nil {
 		return nil, err
