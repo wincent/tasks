@@ -1,6 +1,6 @@
 # TASKS-250: Index recorded topics and precompute preview-mode worktree reservations in tasks cleanup
 
-Status: open
+Status: active
 
 ## Description
 
