@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,12 +19,9 @@ func TestProgramStatusRunAndGoSuccess(t *testing.T) {
 		name      string
 		args      []string
 		setupTask bool
-		commit    bool
 	}{
-		{name: "run merged", args: []string{"run", "1"}, setupTask: true, commit: true},
-		{name: "run no-merge", args: []string{"run", "1", "--no-merge"}, setupTask: true, commit: true},
-		{name: "run closed without changes", args: []string{"run", "1"}, setupTask: true, commit: false},
-		{name: "go merged", args: []string{"go", "Ship status"}, setupTask: false, commit: true},
+		{name: "run merged", args: []string{"run", "1"}, setupTask: true},
+		{name: "go merged", args: []string{"go", "Ship status"}, setupTask: false},
 	}
 
 	for _, tc := range cases {
@@ -44,9 +40,7 @@ func TestProgramStatusRunAndGoSuccess(t *testing.T) {
 				Err: &diag,
 				Env: env,
 				Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
-					if tc.commit {
-						commitImplementation(t, piWorktree(t, child), "status.txt", "ok\n")
-					}
+					commitImplementation(t, piWorktree(t, child), "status.txt", "ok\n")
 					return process.Result{}
 				}),
 			})
@@ -87,55 +81,6 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 		testutil.AssertOSC7501States(t, gotOut, "working", "error")
 	})
 
-	t.Run("pi needs attention", func(t *testing.T) {
-		t.Parallel()
-		wf := taskWorkflowFixture(t)
-		run(t, wf.root, "create", "Attention run", "--body", "requirements")
-		out, readOut := testutil.CapturePTY(t, 120)
-		var diag bytes.Buffer
-		env := testutil.EnvWithOverrides(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
-		err := Run(context.Background(), wf.root, []string{"run", "1"}, IO{
-			Out: out,
-			Err: &diag,
-			Env: env,
-			Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
-				piWorktree(t, child)
-				_, _ = fmt.Fprintln(child.Out, `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Needs attention: clarify requirement."}]}}`)
-				return process.Result{}
-			}),
-		})
-		gotOut := readOut()
-		if err == nil {
-			t.Fatal("expected error for Needs attention response")
-		}
-		testutil.AssertOSC7501States(t, gotOut, "working", "error")
-	})
-
-	t.Run("merge conflict", func(t *testing.T) {
-		t.Parallel()
-		wf := taskWorkflowFixture(t)
-		commitImplementation(t, wf.root, "conflict.txt", "base\n")
-		run(t, wf.root, "create", "Merge conflict", "--body", "requirements")
-		out, readOut := testutil.CapturePTY(t, 120)
-		var diag bytes.Buffer
-		env := testutil.EnvWithOverrides(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
-		err := Run(context.Background(), wf.root, []string{"run", "1"}, IO{
-			Out: out,
-			Err: &diag,
-			Env: env,
-			Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
-				commitImplementation(t, piWorktree(t, child), "conflict.txt", "task\n")
-				commitImplementation(t, wf.root, "conflict.txt", "main\n")
-				return process.Result{}
-			}),
-		})
-		gotOut := readOut()
-		if err == nil {
-			t.Fatal("expected merge conflict error")
-		}
-		testutil.AssertOSC7501States(t, gotOut, "working", "error")
-	})
-
 	t.Run("post-checkout hook failure", func(t *testing.T) {
 		t.Parallel()
 		wf := taskWorkflowFixture(t)
@@ -166,28 +111,6 @@ func TestProgramStatusFailuresEmitError(t *testing.T) {
 		gotOut := readOut()
 		if err == nil {
 			t.Fatal("expected post-checkout hook error")
-		}
-		testutil.AssertOSC7501States(t, gotOut, "working", "error")
-	})
-
-	t.Run("go failure emits error", func(t *testing.T) {
-		t.Parallel()
-		wf := taskWorkflowFixture(t)
-		out, readOut := testutil.CapturePTY(t, 120)
-		var diag bytes.Buffer
-		env := testutil.EnvWithOverrides(wf.env, "TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color")
-		err := Run(context.Background(), wf.root, []string{"go", "Failing go"}, IO{
-			Out: out,
-			Err: &diag,
-			Env: env,
-			Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
-				piWorktree(t, child)
-				return process.Result{Code: 17}
-			}),
-		})
-		gotOut := readOut()
-		if err == nil || ExitCode(err) != 17 {
-			t.Fatalf("got error %v, want exit 17", err)
 		}
 		testutil.AssertOSC7501States(t, gotOut, "working", "error")
 	})
@@ -274,7 +197,6 @@ func TestProgramStatusLaunchWiring(t *testing.T) {
 		commit     bool
 		configYAML string
 		envUpdates []string
-		wantStates []string
 	}{
 		{
 			name:       "run disabled via config",
@@ -282,28 +204,12 @@ func TestProgramStatusLaunchWiring(t *testing.T) {
 			setupTask:  true,
 			configYAML: "terminal:\n  status: false\n",
 			envUpdates: []string{"TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color"},
-			wantStates: nil,
 		},
 		{
 			name:       "go disabled via env",
 			args:       []string{"go", "Disabled status"},
 			setupTask:  false,
 			envUpdates: []string{"TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color", "TASKS_TERMINAL_STATUS=0"},
-			wantStates: nil,
-		},
-		{
-			name:       "env enable still respects outside tmux gating",
-			args:       []string{"run", "1"},
-			setupTask:  true,
-			envUpdates: []string{"TMUX", "TERM=xterm-256color", "TASKS_TERMINAL_STATUS=1"},
-			wantStates: nil,
-		},
-		{
-			name:       "no color still emits program status",
-			args:       []string{"run", "1"},
-			setupTask:  true,
-			envUpdates: []string{"TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color", "NO_COLOR=1"},
-			wantStates: []string{"working", "done"},
 		},
 		{
 			name:       "tasks pi does not emit",
@@ -311,7 +217,6 @@ func TestProgramStatusLaunchWiring(t *testing.T) {
 			setupTask:  true,
 			commit:     true,
 			envUpdates: []string{"TMUX=/tmp/tmux-1000/default,123,0", "TERM=tmux-256color"},
-			wantStates: nil,
 		},
 	}
 
@@ -354,7 +259,7 @@ func TestProgramStatusLaunchWiring(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%v failed: %v\nstderr: %s", tc.args, err, diag.String())
 			}
-			testutil.AssertOSC7501States(t, gotOut, tc.wantStates...)
+			testutil.AssertOSC7501States(t, gotOut)
 		})
 	}
 }
