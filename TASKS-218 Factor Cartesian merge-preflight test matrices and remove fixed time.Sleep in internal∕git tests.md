@@ -1,6 +1,6 @@
 # TASKS-218: Factor Cartesian merge-preflight test matrices and remove fixed time.Sleep in internal/git tests
 
-Status: active
+Status: merged
 
 ## Description
 
