@@ -1,6 +1,6 @@
 # TASKS-194: Audit findings: test suite quality
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -104,3 +104,20 @@ The test suite is already well-engineered and largely aligned with ADR-0011 (hig
 - Ran `go test -count=1 -json` on 9 packages (`internal/git`: `6.299s`, `internal/store`: `2.216s`, `internal/adapters/signing`: `0.681s`, `internal/process`: `0.657s`, `internal/testutil`: `0.655s`, `internal/tail`: `0.640s`, `internal/state`: `0.636s`, `internal/config`: `0.365s`, `internal/query`: `0.361s`) -- all passed.
 - Could not execute `go test` on `internal/cli`, `internal/terminal`, or `cmd/tasks` in the sandbox due to external `GOMODCACHE` read permissions (`github.com/rivo/uniseg`); those 3 packages were audited via full source inspection.
 - Ran `bin/test-release-notes` (`2.13s`, passed) and `bin/test-publish-release` (`4.51s`, passed); `bin/test-release-tag` failed in sandbox (`gpg-agent` IPC socket denied) and was audited via source inspection.
+
+## Closed (2026-12-02T10:28:14Z)
+
+Split approved findings from this test suite quality audit into focused implementation tasks:
+
+- `TASKS-215`: Hoist read-only fixtures out of sequential test loops in internal/git (finding #1, test-only loop hoisting)
+- `TASKS-216`: Consolidate duplicated test fixture helpers into internal/testutil and internal/gittest (finding #3, plus `WriteGitIndex` foundation for finding #2)
+- `TASKS-217`: Replace avoidable git CLI subprocesses in internal/store and internal/cli tests with in-process helpers (finding #2)
+- `TASKS-218`: Factor Cartesian merge-preflight test matrices and remove fixed time.Sleep in internal/git tests (findings #4 and #7)
+- `TASKS-219`: Parallelize internal/store bootstrap tests and reduce redundant work in bootstrap_test.go and independence_test.go (findings #5 `internal/store`, #8, and #9 `internal/store`)
+- `TASKS-220`: Parallelize isolated tests in internal/cli and internal/adapters/signing and trim cleanup_branches_test.go matrix (findings #5 `internal/cli`, #6, and #9 `internal/cli`)
+- `TASKS-221`: Avoid unnecessary fixture copies and duplicated notes checks in bin/test-publish-release (finding #11)
+
+Deferred findings:
+
+- Finding #10 (splitting monolithic test files `internal/git/inspect_test.go`, `internal/cli/command_status_watch_test.go`, and six 260-382 line test functions): deferred because pure structural file/function splitting creates high diff churn and merge conflicts with active tasks without improving runtime or coverage; better handled opportunistically when editing those areas.
+- Finding #1 optional production env-lookup seam in `internal/git`: deferred until after measuring wall-time gains from test-only fixture hoisting (`TASKS-215`), keeping production `internal/git` environment handling untouched and strictly aligned with ADR-0008.
