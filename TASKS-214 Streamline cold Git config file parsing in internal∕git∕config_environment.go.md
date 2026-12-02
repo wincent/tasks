@@ -1,6 +1,6 @@
 # TASKS-214: Streamline cold Git config file parsing in internal/git/config_environment.go
 
-Status: open
+Status: active
 
 ## Description
 
