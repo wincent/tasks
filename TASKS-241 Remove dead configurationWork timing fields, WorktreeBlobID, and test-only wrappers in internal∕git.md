@@ -1,6 +1,6 @@
 # TASKS-241: Remove dead configurationWork timing fields, WorktreeBlobID, and test-only wrappers in internal/git
 
-Status: active
+Status: merged
 
 ## Description
 
