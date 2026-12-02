@@ -872,26 +872,37 @@ func TestRepositoryValidateIndexFormatCache(t *testing.T) {
 	indexPath := filepath.Join(paths.GitDir, "index")
 	canonical := canonicalIndexFormatPath(indexPath)
 
-	// Wait past RacyStatMargin so the real process-wide cache settles and caches
-	// this repository's index on the next AuditIndex call.
-	time.Sleep(state.RacyStatMargin + 25*time.Millisecond)
-	if _, err := r.AuditIndex(); err != nil {
-		t.Fatalf("settled AuditIndex: %v", err)
-	}
 	info, err := os.Lstat(indexPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sharedIndexFormatCache.mu.Lock()
-	cached, ok := sharedIndexFormatCache.entries[canonical]
-	sharedIndexFormatCache.mu.Unlock()
-	if !ok || !state.SameVersion(cached, info) {
-		t.Fatalf("sharedIndexFormatCache missing or mismatched entry for %s: ok=%v", canonical, ok)
+	now := testutil.SettledAfter(info, state.RacyStatMargin)
+	cache := &indexFormatCache{now: func() time.Time { return now }}
+	r.indexCache = cache
+
+	// Once settled past RacyStatMargin, AuditIndex populates the cache on its
+	// first read and reuses the entry on subsequent calls.
+	if _, err := r.AuditIndex(); err != nil {
+		t.Fatalf("settled AuditIndex: %v", err)
+	}
+	cache.mu.Lock()
+	cached, ok := cache.entries[canonical]
+	reads := cache.reads
+	cache.mu.Unlock()
+	if !ok || !state.SameVersion(cached, info) || reads != 1 {
+		t.Fatalf("indexFormatCache missing or mismatched entry for %s: ok=%v reads=%d", canonical, ok, reads)
 	}
 
-	// Repeated AuditIndex succeeds with the cached entry intact.
+	// Repeated AuditIndex succeeds with the cached entry intact and no reread.
 	if _, err := r.AuditIndex(); err != nil {
 		t.Fatalf("cached AuditIndex: %v", err)
+	}
+	cache.mu.Lock()
+	cached, ok = cache.entries[canonical]
+	reads = cache.reads
+	cache.mu.Unlock()
+	if !ok || !state.SameVersion(cached, info) || reads != 1 {
+		t.Fatalf("cached AuditIndex changed cache state for %s: ok=%v reads=%d", canonical, ok, reads)
 	}
 
 	// Replacing the index with an unsupported format immediately fails and
@@ -901,14 +912,20 @@ func TestRepositoryValidateIndexFormatCache(t *testing.T) {
 	if err := os.Rename(bad, indexPath); err != nil {
 		t.Fatal(err)
 	}
+	badInfo, err := os.Lstat(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = testutil.SettledAfter(badInfo, state.RacyStatMargin)
 	if _, err := r.AuditIndex(); err == nil || !strings.Contains(err.Error(), "sparse Git index") {
 		t.Fatalf("unsupported index AuditIndex err = %v, want sparse Git index error", err)
 	}
-	sharedIndexFormatCache.mu.Lock()
-	_, stillCached := sharedIndexFormatCache.entries[canonical]
-	sharedIndexFormatCache.mu.Unlock()
-	if stillCached {
-		t.Fatal("unsupported index left stale entry in sharedIndexFormatCache")
+	cache.mu.Lock()
+	_, stillCached := cache.entries[canonical]
+	reads = cache.reads
+	cache.mu.Unlock()
+	if stillCached || reads != 2 {
+		t.Fatalf("unsupported index cache state: stillCached=%v reads=%d, want false/2", stillCached, reads)
 	}
 }
 

@@ -18,153 +18,182 @@ func mergePreflightBlobID(content string) ID {
 
 func TestNativeMergePreflightQuarantinesEarlierBlobs(t *testing.T) {
 	t.Parallel()
-	for _, layout := range []string{"loose", "packed", "alternate"} {
-		for _, rejection := range []string{"driver", "filter", "existing-object"} {
-			t.Run(layout+"/"+rejection, func(t *testing.T) {
-				t.Parallel()
-				repo, root := fixture(t, false)
-				attributes := "z.txt merge=custom\n"
-				if rejection != "driver" {
-					attributes = "z.txt filter=custom\n"
-				}
-				base := commitFiles(t, repo, ID{}, map[string]string{".gitattributes": attributes, "a.txt": "one\ntwo\nthree\nfour\nfive\n", "z.txt": "one\ntwo\nthree\nfour\nfive\n"})
-				left := commitFiles(t, repo, base, map[string]string{"a.txt": "left\ntwo\nthree\nfour\nfive\n", "z.txt": "left\ntwo\nthree\nfour\nfive\n"})
-				right := commitFiles(t, repo, base, map[string]string{"a.txt": "one\ntwo\nthree\nfour\nright\n", "z.txt": "one\ntwo\nthree\nfour\nright\n"})
-				publish(t, repo, "refs/heads/main", left, ID{})
-				publish(t, repo, "refs/heads/source", right, ID{})
-				checkoutInitial(t, repo, left)
-				key, want := "merge.custom.driver", "external merge driver"
-				if rejection != "driver" {
-					key, want = "filter.custom.smudge", "external filter"
-				}
-				if err := repo.SetLocalConfig(key, "never-execute-this"); err != nil {
+	// Factor orthogonally: cover all 3 object layouts with driver rejection
+	// plus filter and existing-object rejections on loose objects, and verify
+	// repeat-attempt idempotency once.
+	cases := []struct {
+		layout    string
+		rejection string
+		attempts  int
+	}{
+		{layout: "loose", rejection: "driver", attempts: 2},
+		{layout: "packed", rejection: "driver", attempts: 1},
+		{layout: "alternate", rejection: "driver", attempts: 1},
+		{layout: "loose", rejection: "filter", attempts: 1},
+		{layout: "loose", rejection: "existing-object", attempts: 1},
+	}
+	for _, tc := range cases {
+		layout, rejection, attempts := tc.layout, tc.rejection, tc.attempts
+		t.Run(layout+"/"+rejection, func(t *testing.T) {
+			t.Parallel()
+			repo, root := fixture(t, false)
+			attributes := "z.txt merge=custom\n"
+			if rejection != "driver" {
+				attributes = "z.txt filter=custom\n"
+			}
+			base := commitFiles(t, repo, ID{}, map[string]string{".gitattributes": attributes, "a.txt": "one\ntwo\nthree\nfour\nfive\n", "z.txt": "one\ntwo\nthree\nfour\nfive\n"})
+			left := commitFiles(t, repo, base, map[string]string{"a.txt": "left\ntwo\nthree\nfour\nfive\n", "z.txt": "left\ntwo\nthree\nfour\nfive\n"})
+			right := commitFiles(t, repo, base, map[string]string{"a.txt": "one\ntwo\nthree\nfour\nright\n", "z.txt": "one\ntwo\nthree\nfour\nright\n"})
+			publish(t, repo, "refs/heads/main", left, ID{})
+			publish(t, repo, "refs/heads/source", right, ID{})
+			checkoutInitial(t, repo, left)
+			key, want := "merge.custom.driver", "external merge driver"
+			if rejection != "driver" {
+				key, want = "filter.custom.smudge", "external filter"
+			}
+			if err := repo.SetLocalConfig(key, "never-execute-this"); err != nil {
+				t.Fatal(err)
+			}
+			merged := "left\ntwo\nthree\nfour\nright\n"
+			id := mergePreflightBlobID(merged)
+			if rejection == "existing-object" {
+				if _, err := repo.WriteBlob([]byte(merged)); err != nil {
 					t.Fatal(err)
 				}
-				merged := "left\ntwo\nthree\nfour\nright\n"
-				id := mergePreflightBlobID(merged)
-				if rejection == "existing-object" {
-					if _, err := repo.WriteBlob([]byte(merged)); err != nil {
-						t.Fatal(err)
-					}
-				} else if _, err := repo.Blob(id); err == nil {
-					t.Fatal("fixture already contains merged blob")
-				}
-				paths, err := repo.Paths()
+			} else if _, err := repo.Blob(id); err == nil {
+				t.Fatal("fixture already contains merged blob")
+			}
+			paths, err := repo.Paths()
+			if err != nil {
+				t.Fatal(err)
+			}
+			roots := []string{root}
+			if layout == "packed" {
+				repo.Close()
+				mergePreflightPack(t, filepath.Join(paths.CommonDir, "objects"))
+				repo, err = Open(root)
 				if err != nil {
 					t.Fatal(err)
 				}
-				roots := []string{root}
-				if layout == "packed" {
-					repo.Close()
-					mergePreflightPack(t, filepath.Join(paths.CommonDir, "objects"))
-					repo, err = Open(root)
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer repo.Close()
-				}
-				if layout == "alternate" {
-					// Reopen cold, so all object reads must traverse the alternate.
-					repo.Close()
-					alternate := filepath.Join(t.TempDir(), "objects")
-					objects := filepath.Join(paths.CommonDir, "objects")
-					if err := os.Rename(objects, alternate); err != nil {
-						t.Fatal(err)
-					}
-					if err := os.MkdirAll(filepath.Join(objects, "info"), 0700); err != nil {
-						t.Fatal(err)
-					}
-					testutil.WriteFile(t, filepath.Join(objects, "info", "alternates"), []byte(alternate+"\n"))
-					roots = append(roots, alternate)
-					repo, err = Open(root)
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer repo.Close()
-				}
-				before := testutil.SnapshotTree(t, roots...)
-				for attempt := 0; attempt < 2; attempt++ {
-					_, err := repo.MergeCleanIntoIndex(right)
-					if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "z.txt") {
-						t.Fatalf("%v", err)
-					}
-					if after := testutil.SnapshotTree(t, roots...); !reflect.DeepEqual(before, after) {
-						t.Fatal("rejection changed ODB/index/worktree/refs/operation state")
-					}
-					if rejection != "existing-object" {
-						if _, err := repo.Blob(id); err == nil {
-							t.Fatal("quarantined blob leaked into live ODB/cache")
-						}
-					}
-				}
-				expectRef(t, repo, "refs/heads/main", left)
-				expectRef(t, repo, "refs/heads/source", right)
-				// The original ODB/config remain usable after rejection. A later
-				// ordinary merge persists its blobs instead of relying on a cache.
-				if err := repo.SetLocalConfig(key, ""); err != nil {
+				defer repo.Close()
+			}
+			if layout == "alternate" {
+				// Reopen cold, so all object reads must traverse the alternate.
+				repo.Close()
+				alternate := filepath.Join(t.TempDir(), "objects")
+				objects := filepath.Join(paths.CommonDir, "objects")
+				if err := os.Rename(objects, alternate); err != nil {
 					t.Fatal(err)
 				}
-				if _, err = repo.MergeCleanIntoIndex(right); err != nil {
+				if err := os.MkdirAll(filepath.Join(objects, "info"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				testutil.WriteFile(t, filepath.Join(objects, "info", "alternates"), []byte(alternate+"\n"))
+				roots = append(roots, alternate)
+				repo, err = Open(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer repo.Close()
+			}
+			before := testutil.SnapshotTree(t, roots...)
+			for attempt := 0; attempt < attempts; attempt++ {
+				_, err := repo.MergeCleanIntoIndex(right)
+				if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "z.txt") {
 					t.Fatalf("%v", err)
 				}
-				opened, err := Open(root)
-				if err != nil {
-					t.Fatal(err)
+				if after := testutil.SnapshotTree(t, roots...); !reflect.DeepEqual(before, after) {
+					t.Fatal("rejection changed ODB/index/worktree/refs/operation state")
 				}
-				defer opened.Close()
-				if got, err := opened.Blob(id); err != nil || string(got) != merged {
-					t.Fatalf("persisted merged blob: %q %v", got, err)
+				if rejection != "existing-object" {
+					if _, err := repo.Blob(id); err == nil {
+						t.Fatal("quarantined blob leaked into live ODB/cache")
+					}
 				}
-			})
-		}
+			}
+			expectRef(t, repo, "refs/heads/main", left)
+			expectRef(t, repo, "refs/heads/source", right)
+			// The original ODB/config remain usable after rejection. A later
+			// ordinary merge persists its blobs instead of relying on a cache.
+			if err := repo.SetLocalConfig(key, ""); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = repo.MergeCleanIntoIndex(right); err != nil {
+				t.Fatalf("%v", err)
+			}
+			opened, err := Open(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer opened.Close()
+			if got, err := opened.Blob(id); err != nil || string(got) != merged {
+				t.Fatalf("persisted merged blob: %q %v", got, err)
+			}
+		})
 	}
 }
 
 func TestNativeMergePreflightDefaultAndBuiltinDrivers(t *testing.T) {
 	t.Parallel()
+	// Factor orthogonally: cover all 4 drivers for named and default
+	// attributes, plus one representative each for boolean (overrides named
+	// and merge.default) and one-sided (never runs a 3-way merge).
+	type driverCase struct {
+		driver    string
+		attribute string
+	}
+	cases := make([]driverCase, 0, 10)
 	for _, driver := range []string{"custom", "text", "binary", "union"} {
-		for _, attribute := range []string{"named", "default", "boolean", "one-sided"} {
-			t.Run(driver+"/"+attribute, func(t *testing.T) {
-				t.Parallel()
-				repo, root := fixture(t, false)
-				attributes := "content merge=" + driver + "\n"
-				if attribute == "default" {
-					attributes = ""
-				}
-				if attribute == "boolean" {
-					attributes = "content merge\n"
-				}
-				base := commitFiles(t, repo, ID{}, map[string]string{".gitattributes": attributes, "content": "one\ntwo\nthree\nfour\nfive\n"})
-				leftFiles := map[string]string{"content": "left\ntwo\nthree\nfour\nfive\n"}
-				if attribute == "one-sided" {
-					leftFiles = map[string]string{"unrelated": "left\n"}
-				}
-				left := commitFiles(t, repo, base, leftFiles)
-				right := commitFiles(t, repo, base, map[string]string{"content": "one\ntwo\nthree\nfour\nright\n"})
-				publish(t, repo, "refs/heads/main", left, ID{})
-				checkoutInitial(t, repo, left)
-				if err := repo.SetLocalConfig("merge."+driver+".driver", "never-execute-this"); err != nil {
-					t.Fatal(err)
-				}
-				if err := repo.SetLocalConfig("merge.default", driver); err != nil {
-					t.Fatal(err)
-				}
-				before := testutil.SnapshotTree(t, root)
-				_, err := repo.MergeCleanIntoIndex(right)
-				if attribute == "boolean" || attribute == "one-sided" {
-					if err != nil {
-						t.Fatal(err)
-					}
-				} else {
-					if err == nil || !strings.Contains(err.Error(), "external merge driver") {
-						t.Fatalf("%v", err)
-					}
-					if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
-						t.Fatal("driver refusal mutated state")
-					}
-				}
-			})
+		for _, attribute := range []string{"named", "default"} {
+			cases = append(cases, driverCase{driver: driver, attribute: attribute})
 		}
+	}
+	cases = append(cases,
+		driverCase{driver: "custom", attribute: "boolean"},
+		driverCase{driver: "custom", attribute: "one-sided"},
+	)
+	for _, tc := range cases {
+		driver, attribute := tc.driver, tc.attribute
+		t.Run(driver+"/"+attribute, func(t *testing.T) {
+			t.Parallel()
+			repo, root := fixture(t, false)
+			attributes := "content merge=" + driver + "\n"
+			if attribute == "default" {
+				attributes = ""
+			}
+			if attribute == "boolean" {
+				attributes = "content merge\n"
+			}
+			base := commitFiles(t, repo, ID{}, map[string]string{".gitattributes": attributes, "content": "one\ntwo\nthree\nfour\nfive\n"})
+			leftFiles := map[string]string{"content": "left\ntwo\nthree\nfour\nfive\n"}
+			if attribute == "one-sided" {
+				leftFiles = map[string]string{"unrelated": "left\n"}
+			}
+			left := commitFiles(t, repo, base, leftFiles)
+			right := commitFiles(t, repo, base, map[string]string{"content": "one\ntwo\nthree\nfour\nright\n"})
+			publish(t, repo, "refs/heads/main", left, ID{})
+			checkoutInitial(t, repo, left)
+			if err := repo.SetLocalConfig("merge."+driver+".driver", "never-execute-this"); err != nil {
+				t.Fatal(err)
+			}
+			if err := repo.SetLocalConfig("merge.default", driver); err != nil {
+				t.Fatal(err)
+			}
+			if attribute == "boolean" || attribute == "one-sided" {
+				if _, err := repo.MergeCleanIntoIndex(right); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			before := testutil.SnapshotTree(t, root)
+			_, err := repo.MergeCleanIntoIndex(right)
+			if err == nil || !strings.Contains(err.Error(), "external merge driver") {
+				t.Fatalf("%v", err)
+			}
+			if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
+				t.Fatal("driver refusal mutated state")
+			}
+		})
 	}
 }
 

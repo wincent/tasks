@@ -241,6 +241,7 @@ type Repository struct {
 	mu            sync.Mutex
 	ptr           *C.git_repository
 	configuration *environmentConfiguration
+	indexCache    *indexFormatCache
 }
 
 var ErrClosed = errors.New("Git handle is closed")

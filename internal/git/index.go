@@ -235,8 +235,23 @@ type IndexEntry struct {
 	IntentToAdd  bool
 }
 
+func repositoryIndexPath(repo *C.git_repository) string {
+	return filepath.Clean(C.GoString(C.git_repository_path(repo))) + "/index"
+}
+
 func validateRepositoryIndex(repo *C.git_repository) error {
-	return validateIndexFormat(filepath.Clean(C.GoString(C.git_repository_path(repo))) + "/index")
+	return validateIndexFormat(repositoryIndexPath(repo))
+}
+
+func (r *Repository) validateIndexFormat(path string) error {
+	if r.indexCache != nil {
+		return r.indexCache.validate(path)
+	}
+	return validateIndexFormat(path)
+}
+
+func (r *Repository) validateRepositoryIndex(repo *C.git_repository) error {
+	return r.validateIndexFormat(repositoryIndexPath(repo))
 }
 
 func indexEntryFromNative(entry *C.git_index_entry) IndexEntry {
@@ -315,7 +330,7 @@ func auditIndex(index *C.git_index) (IndexAudit, error) {
 func (r *Repository) AuditIndex() (IndexAudit, error) {
 	var result IndexAudit
 	err := r.call("audit index", func(repo *C.git_repository) error {
-		if err := validateRepositoryIndex(repo); err != nil {
+		if err := r.validateRepositoryIndex(repo); err != nil {
 			return err
 		}
 		var cached, index *C.git_index
@@ -381,7 +396,7 @@ func indexEntries(index *C.git_index) ([]IndexEntry, error) {
 func (r *Repository) IndexEntries() ([]IndexEntry, error) {
 	var result []IndexEntry
 	err := r.call("read index entries", func(repo *C.git_repository) error {
-		if err := validateRepositoryIndex(repo); err != nil {
+		if err := r.validateRepositoryIndex(repo); err != nil {
 			return err
 		}
 		var cached, index *C.git_index
@@ -407,7 +422,7 @@ func (r *Repository) IndexEntries() ([]IndexEntry, error) {
 func (r *Repository) FlaggedIndexEntries() ([]IndexEntry, error) {
 	var result []IndexEntry
 	err := r.call("read flagged index entries", func(repo *C.git_repository) error {
-		if err := validateRepositoryIndex(repo); err != nil {
+		if err := r.validateRepositoryIndex(repo); err != nil {
 			return err
 		}
 		var cached, index *C.git_index
@@ -526,10 +541,10 @@ func (r *Repository) EditIndexFile(path string, base ID, edits []TreeEdit) error
 		return err
 	}
 	return r.call("edit isolated index", func(repo *C.git_repository) error {
-		if err := validateRepositoryIndex(repo); err != nil {
+		if err := r.validateRepositoryIndex(repo); err != nil {
 			return err
 		}
-		if err := validateIndexFormat(path); err != nil {
+		if err := r.validateIndexFormat(path); err != nil {
 			return err
 		}
 		var real *C.git_index
