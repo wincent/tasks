@@ -1,6 +1,6 @@
 # TASKS-183: Batch clean-filter validation and blob writes in commitFiles via WriteWorktreeBlobs
 
-Status: active
+Status: merged
 
 ## Description
 
