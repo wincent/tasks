@@ -238,10 +238,6 @@ func repositoryIndexPath(repo *C.git_repository) string {
 	return filepath.Clean(C.GoString(C.git_repository_path(repo))) + "/index"
 }
 
-func validateRepositoryIndex(repo *C.git_repository) error {
-	return validateIndexFormat(repositoryIndexPath(repo))
-}
-
 func (r *Repository) validateIndexFormat(path string) error {
 	if r.indexCache != nil {
 		return r.indexCache.validate(path)

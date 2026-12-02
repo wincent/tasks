@@ -929,6 +929,97 @@ func TestRepositoryValidateIndexFormatCache(t *testing.T) {
 	}
 }
 
+func TestRepositoryNonIndexOperationsHonorIndexCache(t *testing.T) {
+	t.Parallel()
+	r, _ := fixture(t, false)
+	first := commit(t, r, "first")
+	publish(t, r, "refs/heads/main", first, ID{})
+	checkoutInitial(t, r, first)
+
+	paths, err := r.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexPath := filepath.Join(paths.GitDir, "index")
+	canonical := canonicalIndexFormatPath(indexPath)
+
+	info, err := os.Lstat(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := testutil.SettledAfter(info, state.RacyStatMargin)
+
+	ops := []struct {
+		name string
+		run  func() error
+	}{
+		{"Status", func() error { _, err := r.Status(false); return err }},
+		{"StatusAndIndexAudit", func() error { _, _, err := r.StatusAndIndexAudit(false); return err }},
+		{"StatusPaths", func() error { _, err := r.StatusPaths([]string{"content.txt"}, false); return err }},
+		{"StatusPathsAndFlaggedIndex", func() error { _, _, err := r.StatusPathsAndFlaggedIndex([]string{"content.txt"}, false); return err }},
+		{"StatusAndIndexFlags", func() error { _, _, err := r.StatusAndIndexFlags([]string{"content.txt"}, false); return err }},
+		{"ValidateWorktreePaths", func() error { return r.ValidateWorktreePaths([]string{"content.txt"}) }},
+		{"ValidateWorktreeContents", func() error {
+			return r.ValidateWorktreeContents(map[string][]byte{"content.txt": []byte("updated\n")})
+		}},
+		{"WriteWorktreeBlobs", func() error {
+			_, err := r.WriteWorktreeBlobs(map[string][]byte{"content.txt": []byte("updated\n")})
+			return err
+		}},
+		{"IndexTree", func() error { _, err := r.IndexTree(); return err }},
+		{"ValidateProspectiveWorktreeContents", func() error {
+			return r.ValidateProspectiveWorktreeContents("probe", "refs/heads/main", map[string][]byte{"content.txt": []byte("updated\n")})
+		}},
+	}
+
+	for _, op := range ops {
+		cache := &indexFormatCache{now: func() time.Time { return now }}
+		r.indexCache = cache
+
+		if err := op.run(); err != nil {
+			t.Fatalf("%s first call: %v", op.name, err)
+		}
+		cache.mu.Lock()
+		cached, ok := cache.entries[canonical]
+		reads := cache.reads
+		cache.mu.Unlock()
+		if !ok || !state.SameVersion(cached, info) || reads != 1 {
+			t.Fatalf("%s first call cache state: ok=%v reads=%d, want true/1", op.name, ok, reads)
+		}
+
+		if err := op.run(); err != nil {
+			t.Fatalf("%s cached call: %v", op.name, err)
+		}
+		cache.mu.Lock()
+		cached, ok = cache.entries[canonical]
+		reads = cache.reads
+		cache.mu.Unlock()
+		if !ok || !state.SameVersion(cached, info) || reads != 1 {
+			t.Fatalf("%s cached call cache state: ok=%v reads=%d, want true/1", op.name, ok, reads)
+		}
+	}
+
+	// Verify distinct non-index.go operations share one injected cache entry.
+	shared := &indexFormatCache{now: func() time.Time { return now }}
+	r.indexCache = shared
+	if _, err := r.Status(false); err != nil {
+		t.Fatalf("shared Status: %v", err)
+	}
+	if err := r.ValidateWorktreeContents(map[string][]byte{"content.txt": []byte("updated\n")}); err != nil {
+		t.Fatalf("shared ValidateWorktreeContents: %v", err)
+	}
+	if _, err := r.IndexTree(); err != nil {
+		t.Fatalf("shared IndexTree: %v", err)
+	}
+	shared.mu.Lock()
+	cached, ok := shared.entries[canonical]
+	reads := shared.reads
+	shared.mu.Unlock()
+	if !ok || !state.SameVersion(cached, info) || reads != 1 {
+		t.Fatalf("shared cache state after cross-operation calls: ok=%v reads=%d, want true/1", ok, reads)
+	}
+}
+
 func TestIndexEntriesPacked(t *testing.T) {
 	t.Parallel()
 	r, _ := fixture(t, false)

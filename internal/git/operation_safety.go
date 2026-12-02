@@ -364,7 +364,7 @@ func validateIndexContent(repo *C.git_repository, index *C.git_index, paths []st
 // caller writes selected files, objects, indexes or refs.
 func (r *Repository) ValidateWorktreePaths(paths []string) error {
 	return r.call("validate selected paths", func(repo *C.git_repository) error {
-		if err := validateRepositoryIndex(repo); err != nil {
+		if err := r.validateRepositoryIndex(repo); err != nil {
 			return err
 		}
 		// Proposed metadata files can be absent. They still require clean
@@ -389,7 +389,7 @@ func (r *Repository) ValidateWorktreeContents(contents map[string][]byte) error 
 		inputs[i] = WorktreeBlobInput{Path: path, Data: contents[path]}
 	}
 	return r.call("validate proposed content", func(repo *C.git_repository) error {
-		if err := validateRepositoryIndex(repo); err != nil {
+		if err := r.validateRepositoryIndex(repo); err != nil {
 			return err
 		}
 		if len(inputs) == 0 {
@@ -474,7 +474,7 @@ func (r *Repository) WriteWorktreeBlobs(contents map[string][]byte) (map[string]
 	}
 	var batchIDs []ID
 	err := r.call("write worktree blobs", func(repo *C.git_repository) error {
-		if err := validateRepositoryIndex(repo); err != nil {
+		if err := r.validateRepositoryIndex(repo); err != nil {
 			return err
 		}
 		var err error

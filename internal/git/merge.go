@@ -52,7 +52,7 @@ func (r *Repository) MergeCleanIntoIndex(tip ID) (ID, error) {
 	defer mergeDriverRegistry.Unlock()
 	var tree ID
 	err := r.call("merge candidate", func(repo *C.git_repository) error {
-		if err := validateRepositoryIndex(repo); err != nil {
+		if err := r.validateRepositoryIndex(repo); err != nil {
 			return err
 		}
 		restore := encodingComparison(repo)
@@ -127,7 +127,7 @@ func (r *Repository) MergeCleanIntoIndex(tip ID) (ID, error) {
 func (r *Repository) IndexTree() (ID, error) {
 	var result ID
 	err := r.call("write index tree", func(repo *C.git_repository) error {
-		if err := validateRepositoryIndex(repo); err != nil {
+		if err := r.validateRepositoryIndex(repo); err != nil {
 			return err
 		}
 		var index *C.git_index
@@ -180,7 +180,7 @@ func (r *Repository) IndexMatches(revision ID) (bool, error) {
 // attributes and filters.
 func (r *Repository) Checkout(base, target ID) error {
 	return r.call("checkout implementation", func(repo *C.git_repository) error {
-		if err := validateRepositoryIndex(repo); err != nil {
+		if err := r.validateRepositoryIndex(repo); err != nil {
 			return err
 		}
 		restore := encodingComparison(repo)

@@ -1664,7 +1664,7 @@ func statusWithIndex(repo *C.git_repository, index *C.git_index, paths []string,
 func (r *Repository) Status(includeIgnored bool) ([]Change, error) {
 	var result []Change
 	err := r.call("read status", func(repo *C.git_repository) error {
-		if err := validateRepositoryIndex(repo); err != nil {
+		if err := r.validateRepositoryIndex(repo); err != nil {
 			return err
 		}
 		restore := encodingComparison(repo)
@@ -1695,7 +1695,7 @@ func (r *Repository) StatusAndIndexAudit(includeIgnored bool) ([]Change, IndexAu
 	var changes []Change
 	var audit IndexAudit
 	err := r.call("read status and index audit", func(repo *C.git_repository) error {
-		if err := validateRepositoryIndex(repo); err != nil {
+		if err := r.validateRepositoryIndex(repo); err != nil {
 			return err
 		}
 		restore := encodingComparison(repo)
@@ -1736,7 +1736,7 @@ func (r *Repository) StatusPaths(paths []string, includeIgnored bool) ([]Change,
 	}
 	var result []Change
 	err = r.call("read status", func(repo *C.git_repository) error {
-		if err := validateRepositoryIndex(repo); err != nil {
+		if err := r.validateRepositoryIndex(repo); err != nil {
 			return err
 		}
 		restore := encodingComparison(repo)
@@ -1773,7 +1773,7 @@ func (r *Repository) StatusPathsAndFlaggedIndex(paths []string, includeIgnored b
 	var changes []Change
 	var flagged []IndexEntry
 	err := r.call("read status and flagged index", func(repo *C.git_repository) error {
-		if err := validateRepositoryIndex(repo); err != nil {
+		if err := r.validateRepositoryIndex(repo); err != nil {
 			return err
 		}
 		var index *C.git_index
@@ -1813,7 +1813,7 @@ func (r *Repository) StatusAndIndexFlags(paths []string, includeIgnored bool) ([
 	var changes []Change
 	var flagged []IndexEntry
 	err = r.call("read status and index flags", func(repo *C.git_repository) error {
-		if err := validateRepositoryIndex(repo); err != nil {
+		if err := r.validateRepositoryIndex(repo); err != nil {
 			return err
 		}
 		restore := encodingComparison(repo)

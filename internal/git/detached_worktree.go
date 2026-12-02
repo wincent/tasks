@@ -45,7 +45,7 @@ func (r *Repository) addDetachedWorktree(name, path string, revision ID, actor *
 		return err
 	}
 	return r.call("add detached worktree", func(repo *C.git_repository) error {
-		if err := validateRepositoryIndex(repo); err != nil {
+		if err := r.validateRepositoryIndex(repo); err != nil {
 			return err
 		}
 		config, err := r.prospectiveWorktreeConfiguration(repo, name, "")

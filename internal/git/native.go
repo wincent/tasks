@@ -938,7 +938,7 @@ func (r *Repository) AddWorktree(name, path, branch string) error {
 		return errors.New("worktree requires a fully qualified branch reference")
 	}
 	return r.call("add worktree", func(repo *C.git_repository) error {
-		if err := validateRepositoryIndex(repo); err != nil {
+		if err := r.validateRepositoryIndex(repo); err != nil {
 			return err
 		}
 		n, err := cstring(name)
