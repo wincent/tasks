@@ -319,6 +319,9 @@ func TestActivityTrackerPollMatchesApply(t *testing.T) {
 		{`{"type":"message","timestamp":"` + ts(17) + `","message":{"role":"assistant","errorMessage":"\u001b[31mrate limit\u001b[0m\ndetails"}}`, "Error: rate limit"},
 		{`{"type":"message","timestamp":"` + ts(18) + `","message":{"role":"assistant","errorMessage":"\u001b[31m","stopReason":"length","content":"ignored"}}`, "Pi stopped: length"},
 		{`{"type":"message","timestamp":"` + ts(19) + `","message":{"role":"assistant","stopReason":123,"content":"non-string stopReason falls through"}}`, "non-string stopReason falls through"},
+		{`{"type":"message","timestamp":"` + ts(19) + `","message":{"role":"assistant","content":"   \n\t  "}}`, "non-string stopReason falls through"},
+		{`{"type":"message","timestamp":"` + ts(19) + `","message":{"role":"assistant","content":"before\u001b]0;title\nstill-osc\u0007after\nsecond"}}`, "beforeafter"},
+		{`{"type":"message","timestamp":"` + ts(19) + `","message":{"role":"assistant","content":"before\u009d0;title\nstill-osc\u009cafter\nsecond"}}`, "beforeafter"},
 		// Mixed non-object elements in content array and empty leading text block.
 		{`{"type":"message","timestamp":"` + ts(20) + `","message":{"role":"assistant","content":[null,123,"ignored",{"type":"text","text":"   \n  "},{"type":"text","text":"second text wins"}]}}`, "second text wins"},
 		// Unicode-escaped JSON keys/values.
@@ -517,6 +520,212 @@ func TestActivityTrackerPollPartialOversizedLines(t *testing.T) {
 	}
 	if cap(tracker.pending) > scanBufferSize {
 		t.Fatalf("idle pending buffer retained %d bytes (> %d)", cap(tracker.pending), scanBufferSize)
+	}
+}
+
+func TestSingleLine(t *testing.T) {
+	t.Parallel()
+	largeTail := strings.Repeat("additional body line with details\n", 1000)
+
+	for _, tc := range []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "empty",
+			input: "",
+			want:  "",
+		},
+		{
+			name:  "whitespace only",
+			input: "   \t\n \r\n\t  ",
+			want:  "",
+		},
+		{
+			name:  "pure ascii single line",
+			input: "All checks passed.",
+			want:  "All checks passed.",
+		},
+		{
+			name:  "pure ascii collapses spaces and tabs",
+			input: "  hello \t  world  ",
+			want:  "hello world",
+		},
+		{
+			name:  "pure ascii multiline with leading blank lines",
+			input: "\n  \t \nImplemented TASKS-213.\n" + largeTail,
+			want:  "Implemented TASKS-213.",
+		},
+		{
+			name:  "crlf and embedded c0 controls",
+			input: "hello\rworld\r\nsecond",
+			want:  "helloworld",
+		},
+		{
+			name:  "leading line with only stripped c0 controls",
+			input: "\x00\x07\r\x7f\nsecond line\nthird",
+			want:  "second line",
+		},
+		{
+			name:  "utf8 without c1 controls",
+			input: "Implemented — café 日本語 ✓ 🚀\n" + largeTail,
+			want:  "Implemented — café 日本語 ✓ 🚀",
+		},
+		{
+			name:  "utf8 with c2 lead byte",
+			input: "copyright © 2026\nsecond",
+			want:  "copyright © 2026",
+		},
+		{
+			name:  "utf8 unicode spaces collapsed",
+			input: "  \u3000héllo\u00a0world\nsecond",
+			want:  "héllo world",
+		},
+		{
+			name:  "invalid utf8 before newline",
+			input: "a\xff\nb",
+			want:  "a\ufffd",
+		},
+		{
+			name:  "invalid raw 0x9b byte",
+			input: "a\x9b31m\nb",
+			want:  "a\ufffd31m",
+		},
+		{
+			name:  "invalid lone 0xc2 byte before newline",
+			input: "a\xc2\nb",
+			want:  "a\ufffd",
+		},
+		{
+			name:  "ansi csi sgr",
+			input: "\x1b[1;31merror\x1b[0m: plain\nsecond",
+			want:  "error: plain",
+		},
+		{
+			name:  "ansi osc single line",
+			input: "before\x1b]52;c;ZGF0YQ==\x07after\nsecond",
+			want:  "beforeafter",
+		},
+		{
+			name:  "multiline 7-bit osc with bel spanning lines",
+			input: "before\x1b]0;title\nstill-osc\x07after\nsecond",
+			want:  "beforeafter",
+		},
+		{
+			name:  "multiline 7-bit osc with st spanning lines",
+			input: "before\x1b]0;title\nstill-osc\x1b\\after\nsecond",
+			want:  "beforeafter",
+		},
+		{
+			name:  "multiline 7-bit csi spanning lines",
+			input: "before\x1b[31\n;1mred\x1b[0m\nsecond",
+			want:  "beforered",
+		},
+		{
+			name:  "multiline 7-bit dcs spanning lines",
+			input: "before\x1bPpayload\nmore\x1b\x1b\\after\nsecond",
+			want:  "beforeafter",
+		},
+		{
+			name:  "esc immediately before newline swallows newline",
+			input: "hello\x1b\nworld\nthird",
+			want:  "helloworld",
+		},
+		{
+			name:  "whitespace and multiline osc before real line",
+			input: "  \x1b]0;title\nstill-osc\x07\nactual line\nrest",
+			want:  "actual line",
+		},
+		{
+			name:  "leading empty lines before multiline osc",
+			input: "\n\nhello\x1b]0;title\nignored\x07 world\nnext",
+			want:  "hello world",
+		},
+		{
+			name:  "escape sequence only on second line",
+			input: "hello\n\x1b]0;title\nworld\x07",
+			want:  "hello",
+		},
+		{
+			name:  "c1 8-bit csi single line",
+			input: "\u009b31mred\u009b0m\nsecond",
+			want:  "red",
+		},
+		{
+			name:  "multiline c1 8-bit csi spanning lines",
+			input: "before\u009b31\n;1mred\u009b0m\nsecond",
+			want:  "beforered",
+		},
+		{
+			name:  "multiline c1 8-bit osc with st spanning lines",
+			input: "before\u009d0;title\nstill-osc\u009cafter\nsecond",
+			want:  "beforeafter",
+		},
+		{
+			name:  "multiline c1 8-bit osc with bel spanning lines",
+			input: "before\u009d0;title\nstill-osc\x07after\nsecond",
+			want:  "beforeafter",
+		},
+		{
+			name:  "multiline c1 8-bit dcs spanning lines",
+			input: "a\u0090dcs\nline2\u009cb\nline3",
+			want:  "ab",
+		},
+		{
+			name:  "c1 nel control skipped",
+			input: "   \u0085   \nsecond",
+			want:  "second",
+		},
+		{
+			name:  "unterminated osc on first line swallows following lines",
+			input: "ok\x1b]0;unterminated\nsecond",
+			want:  "ok",
+		},
+		{
+			name:  "only unterminated osc returns empty",
+			input: "\x1b]0;unterminated\nsecond",
+			want:  "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := singleLine(tc.input)
+			if got != tc.want {
+				t.Fatalf("singleLine(%q) = %q; want %q", tc.input, got, tc.want)
+			}
+			if ref := singleLinePlain(tc.input); got != ref {
+				t.Fatalf("singleLine(%q) = %q; singleLinePlain = %q", tc.input, got, ref)
+			}
+		})
+	}
+}
+
+func TestSingleLineASCIIFastPathNoAllocs(t *testing.T) {
+	largeMultiline := "\nImplemented TASKS-213 on branch `task/tasks-213`.\n\n" + strings.Repeat("details line with markdown content\n", 1000)
+	for _, tc := range []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "single line",
+			input: "Running bash...",
+			want:  "Running bash...",
+		},
+		{
+			name:  "large multiline",
+			input: largeMultiline,
+			want:  "Implemented TASKS-213 on branch `task/tasks-213`.",
+		},
+	} {
+		if allocs := testing.AllocsPerRun(20, func() {
+			if got := singleLine(tc.input); got != tc.want {
+				t.Fatalf("singleLine(%s) = %q; want %q", tc.name, got, tc.want)
+			}
+		}); allocs != 0 {
+			t.Fatalf("singleLine(%s) allocs = %v, want 0", tc.name, allocs)
+		}
 	}
 }
 

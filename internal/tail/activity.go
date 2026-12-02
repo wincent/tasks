@@ -245,8 +245,8 @@ func (t *ActivityTracker) Apply(raw any, fallback time.Time) {
 	}
 }
 
+// set records a singleLine-normalized activity description.
 func (t *ActivityTracker) set(description string, at time.Time) {
-	description = singleLine(description)
 	if description == "" {
 		return
 	}
@@ -256,7 +256,7 @@ func (t *ActivityTracker) set(description string, at time.Time) {
 
 func (t *ActivityTracker) applyAssistantContent(content any, at time.Time) {
 	if text, ok := content.(string); ok {
-		t.set(text, at)
+		t.set(singleLine(text), at)
 		return
 	}
 	blocks, ok := content.([]any)
@@ -381,11 +381,66 @@ func rawValue(object map[string]any, key, fallback string) string {
 }
 
 func singleLine(s string) string {
+	rest := s
+	for len(rest) > 0 {
+		line := rest
+		found := false
+		unsafe := false
+		normalizedASCII := true
+		prevSpace := true
+		for i := 0; i < len(rest); i++ {
+			b := rest[i]
+			if b == '\n' {
+				line = rest[:i]
+				rest = rest[i+1:]
+				found = true
+				break
+			}
+			// ESC (0x1b) and C1 control sequences (UTF-8 lead byte 0xc2) can
+			// span newlines in terminal.Plain, so fall back to scanning the
+			// remaining text as a whole.
+			if b == 0x1b || b == 0xc2 {
+				unsafe = true
+				break
+			}
+			if normalizedASCII {
+				if b == ' ' {
+					if prevSpace {
+						normalizedASCII = false
+					} else {
+						prevSpace = true
+					}
+				} else if b >= 0x21 && b < 0x7f {
+					prevSpace = false
+				} else {
+					normalizedASCII = false
+				}
+			}
+		}
+		if unsafe {
+			return singleLinePlain(rest)
+		}
+		if len(line) > 0 {
+			if normalizedASCII && !prevSpace {
+				return line
+			}
+			if normalized := collapseLine(terminal.Plain(line)); normalized != "" {
+				return normalized
+			}
+		}
+		if !found {
+			break
+		}
+	}
+	return ""
+}
+
+func singleLinePlain(s string) string {
 	plain := terminal.Plain(s)
 	for len(plain) > 0 {
 		line, rest, found := strings.Cut(plain, "\n")
-		if fields := strings.Fields(line); len(fields) > 0 {
-			return strings.Join(fields, " ")
+		if normalized := collapseLine(line); normalized != "" {
+			return normalized
 		}
 		if !found {
 			break
@@ -393,6 +448,38 @@ func singleLine(s string) string {
 		plain = rest
 	}
 	return ""
+}
+
+func collapseLine(line string) string {
+	if isNormalizedASCII(line) {
+		return line
+	}
+	if fields := strings.Fields(line); len(fields) > 0 {
+		return strings.Join(fields, " ")
+	}
+	return ""
+}
+
+func isNormalizedASCII(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	prevSpace := true
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b == ' ' {
+			if prevSpace {
+				return false
+			}
+			prevSpace = true
+			continue
+		}
+		if b < 0x21 || b >= 0x7f {
+			return false
+		}
+		prevSpace = false
+	}
+	return !prevSpace
 }
 
 func entryTimestamp(entry map[string]any, fallback time.Time) time.Time {
@@ -612,7 +699,7 @@ func (t *ActivityTracker) applyAssistantContentRaw(content rawJSON, at time.Time
 		return
 	}
 	if content[0] == '"' {
-		t.set(rawJSONString(content), at)
+		t.set(singleLine(rawJSONString(content)), at)
 		return
 	}
 	if content[0] != '[' {

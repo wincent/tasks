@@ -9,9 +9,22 @@ import (
 // sequences and incomplete escape sequences. Newlines and tabs remain usable in
 // redirected diagnostics.
 func Plain(text string) string {
+	first := 0
+	for ; first < len(text); first++ {
+		b := text[first]
+		if (b < 0x20 || b >= 0x7f) && b != '\n' && b != '\t' {
+			break
+		}
+	}
+	if first == len(text) {
+		return text
+	}
+
 	var out strings.Builder
+	out.Grow(len(text))
+	out.WriteString(text[:first])
 	state := byte(0)
-	for _, r := range strings.ToValidUTF8(text, "�") {
+	for _, r := range strings.ToValidUTF8(text[first:], "�") {
 		switch state {
 		case 1:
 			switch r {

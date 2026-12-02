@@ -1,21 +1,53 @@
 package terminal
 
 import (
+	"strings"
 	"testing"
 	"unicode"
 )
 
 func TestPlain(t *testing.T) {
 	t.Parallel()
+	var allPrintableASCII strings.Builder
+	for b := byte(0x20); b < 0x7f; b++ {
+		allPrintableASCII.WriteByte(b)
+	}
+	allPrintableASCII.WriteString("\t\n")
+
 	for _, tc := range []struct {
 		name  string
 		input string
 		want  string
 	}{
 		{
+			name:  "empty string",
+			input: "",
+			want:  "",
+		},
+		{
+			name:  "all printable ascii plus tab and newline",
+			input: allPrintableASCII.String(),
+			want:  allPrintableASCII.String(),
+		},
+		{
 			name:  "plain text preserves newlines and tabs",
 			input: "hello\tworld\nsecond line",
 			want:  "hello\tworld\nsecond line",
+		},
+		{
+			name:  "valid utf8 preserved",
+			input: "Implemented — café 日本語 ✓ 🚀\nsecond line",
+			want:  "Implemented — café 日本語 ✓ 🚀\nsecond line",
+		},
+		{
+			name:  "ascii prefix before ansi sequence",
+			input: "prefix text \x1b[1;31merror\x1b[0m: plain",
+			want:  "prefix text error: plain",
+		},
+		{
+			name:  "ascii prefix before invalid utf8",
+			input: "prefix text \xffsuffix",
+			want:  "prefix text \ufffdsuffix",
 		},
 		{
 			name:  "csi sgr",
@@ -83,6 +115,31 @@ func TestPlain(t *testing.T) {
 			want:  "after",
 		},
 		{
+			name:  "multiline osc spanning lines",
+			input: "before\x1b]0;title\nstill-osc\x07after\nnext",
+			want:  "beforeafter\nnext",
+		},
+		{
+			name:  "multiline csi spanning lines",
+			input: "before\x1b[31\n;1mred\x1b[0m\nnext",
+			want:  "beforered\nnext",
+		},
+		{
+			name:  "multiline c1 osc spanning lines",
+			input: "before\u009d0;title\nstill-osc\u009cafter\nnext",
+			want:  "beforeafter\nnext",
+		},
+		{
+			name:  "multiline c1 csi spanning lines",
+			input: "before\u009b31\n;1mred\u009b0m\nnext",
+			want:  "beforered\nnext",
+		},
+		{
+			name:  "esc before newline swallows newline",
+			input: "before\x1b\nafter",
+			want:  "beforeafter",
+		},
+		{
 			name:  "c1 8-bit csi",
 			input: "\u009b31mred\u009b0m",
 			want:  "red",
@@ -140,5 +197,43 @@ func TestPlain(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPlainSingleBytes(t *testing.T) {
+	t.Parallel()
+	for b := range 256 {
+		in := string([]byte{byte(b)})
+		got := Plain(in)
+		var want string
+		switch {
+		case (b >= 0x20 && b < 0x7f) || b == '\n' || b == '\t':
+			want = in
+		case b >= 0x80:
+			want = "\ufffd"
+		default:
+			want = ""
+		}
+		if got != want {
+			t.Fatalf("Plain(0x%02x) = %q; want %q", b, got, want)
+		}
+	}
+}
+
+func TestPlainASCIIFastPathNoAllocs(t *testing.T) {
+	inputs := []string{
+		"",
+		"TASKS-213 Add ASCII fast path to terminal.Plain",
+		"hello\tworld\nsecond line\nthird line with ~!@#$%^&*()",
+		strings.Repeat("pure printable ASCII line\n", 100),
+	}
+	for _, in := range inputs {
+		if allocs := testing.AllocsPerRun(20, func() {
+			if got := Plain(in); got != in {
+				t.Fatalf("Plain(%q) = %q; want %q", in, got, in)
+			}
+		}); allocs != 0 {
+			t.Fatalf("Plain(%q) allocs = %v, want 0", in, allocs)
+		}
 	}
 }
