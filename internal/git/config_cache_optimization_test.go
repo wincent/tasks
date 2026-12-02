@@ -527,9 +527,6 @@ func TestPureODBOperationsSkipConfigurationRefresh(t *testing.T) {
 	if got, err := repo.PeelCommit(second); err != nil || got != second {
 		t.Fatalf("PeelCommit: %s %v", got, err)
 	}
-	if got, err := repo.HistoryPaths([]ID{second}, "dir", 1); err != nil || len(got) == 0 {
-		t.Fatalf("HistoryPaths: %+v %v", got, err)
-	}
 	if got, err := repo.HistoryPathsUnsorted([]ID{second}, "dir", 1); err != nil || len(got) == 0 {
 		t.Fatalf("HistoryPathsUnsorted: %+v %v", got, err)
 	}

@@ -737,7 +737,7 @@ func TestMergeBasesAndHistoricalNames(t *testing.T) {
 	right := makeCommit([]string{"EXAMPLE-3 right.md"}, first)
 	merge := makeCommit(nil, left, right)
 	orphan := makeCommit([]string{"EXAMPLE-99 orphan.md"})
-	paths, err := r.HistoryPaths([]ID{merge, orphan, first}, "", 0)
+	paths, err := sortedHistoryPaths(r, []ID{merge, orphan, first}, "", 0)
 	want := []string{"EXAMPLE-1 old.md", "EXAMPLE-2 left.md", "EXAMPLE-3 right.md", "EXAMPLE-99 orphan.md"}
 	if err != nil || !reflect.DeepEqual(paths, want) {
 		t.Fatalf("history: %v %v", paths, err)
@@ -756,13 +756,22 @@ func TestMergeBasesAndHistoricalNames(t *testing.T) {
 	if _, err := r.MergeBases(ID{}, first); err == nil {
 		t.Fatal("missing object treated as independent history")
 	}
-	if _, err := r.HistoryPaths([]ID{{}}, "", 0); err == nil {
+	if _, err := r.HistoryPathsUnsorted([]ID{{}}, "", 0); err == nil {
 		t.Fatal("accepted missing history tip")
 	}
-	paths, err = r.HistoryPaths(nil, "", 0)
+	paths, err = r.HistoryPathsUnsorted(nil, "", 0)
 	if err != nil || len(paths) != 0 {
 		t.Fatalf("empty history: %v %v", paths, err)
 	}
+}
+
+func sortedHistoryPaths(r *Repository, tips []ID, directory string, depth int) ([]string, error) {
+	paths, err := r.HistoryPathsUnsorted(tips, directory, depth)
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(paths)
+	return paths, nil
 }
 
 func TestHistoryPathsSubtreesAndDeduplication(t *testing.T) {
@@ -849,7 +858,7 @@ func TestHistoryPathsSubtreesAndDeduplication(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := r.HistoryPaths([]ID{c4}, "archive", 2)
+	got, err := sortedHistoryPaths(r, []ID{c4}, "archive", 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -872,7 +881,7 @@ func TestHistoryPathsSubtreesAndDeduplication(t *testing.T) {
 		t.Fatalf("depth 2:\ngot:  %v\nwant: %v", got, want)
 	}
 
-	gotDepth1, err := r.HistoryPaths([]ID{c4}, "archive", 1)
+	gotDepth1, err := sortedHistoryPaths(r, []ID{c4}, "archive", 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -890,7 +899,7 @@ func TestHistoryPathsSubtreesAndDeduplication(t *testing.T) {
 		t.Fatalf("depth 1:\ngot:  %v\nwant: %v", gotDepth1, wantDepth1)
 	}
 
-	gotDepth0, err := r.HistoryPaths([]ID{c4}, "archive", 0)
+	gotDepth0, err := sortedHistoryPaths(r, []ID{c4}, "archive", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -905,26 +914,16 @@ func TestHistoryPathsSubtreesAndDeduplication(t *testing.T) {
 	}
 
 	// Non-matching directory with NUL byte should behave like a non-match.
-	gotNul, err := r.HistoryPaths([]ID{c4}, "archive\x00", 2)
+	gotNul, err := sortedHistoryPaths(r, []ID{c4}, "archive\x00", 2)
 	if err != nil || !reflect.DeepEqual(gotNul, wantDepth0) {
 		t.Fatalf("nul directory: %v %v", gotNul, err)
 	}
 
 	// Verify libgit2 error code and message are preserved on invalid tip.
-	_, err = r.HistoryPaths([]ID{{1}}, "archive", 2)
+	_, err = r.HistoryPathsUnsorted([]ID{{1}}, "archive", 2)
 	var nativeErr *Error
 	if !errors.As(err, &nativeErr) || nativeErr.Code != NotFound || nativeErr.Message == "" {
 		t.Fatalf("invalid tip error: %#v", err)
-	}
-
-	// HistoryPathsUnsorted returns the same deduplicated set without sorting.
-	unsorted, err := r.HistoryPathsUnsorted([]ID{c4}, "archive", 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sort.Strings(unsorted)
-	if !reflect.DeepEqual(unsorted, want) {
-		t.Fatalf("unsorted depth 2:\ngot:  %v\nwant: %v", unsorted, want)
 	}
 	if empty, err := r.HistoryPathsUnsorted(nil, "archive", 2); err != nil || len(empty) != 0 {
 		t.Fatalf("unsorted empty tips: %v %v", empty, err)
@@ -1032,7 +1031,7 @@ func TestHistoryPathsDiffEdgeCases(t *testing.T) {
 		TreeEntry{Name: "tail-added.md", ID: b1, Mode: 0100644},
 	), cLeft, cRight)
 
-	got, err := r.HistoryPaths([]ID{cMerge}, "archive", 2)
+	got, err := sortedHistoryPaths(r, []ID{cMerge}, "archive", 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1385,9 +1384,9 @@ func BenchmarkHistoryPaths(b *testing.B) {
 	}
 	b.ResetTimer()
 	for b.Loop() {
-		paths, err := r.HistoryPaths([]ID{tip}, "archive", 2)
+		paths, err := r.HistoryPathsUnsorted([]ID{tip}, "archive", 2)
 		if err != nil || len(paths) != width {
-			b.Fatalf("HistoryPaths: %d %v", len(paths), err)
+			b.Fatalf("HistoryPathsUnsorted: %d %v", len(paths), err)
 		}
 	}
 }

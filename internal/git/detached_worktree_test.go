@@ -74,7 +74,12 @@ func TestDetachedWorktreeUsesFinalConfiguration(t *testing.T) {
 					return os.WriteFile(include, []byte("[core]\nautocrlf = false\n"), 0600)
 				}
 			}
-			if err := repo.AddDetachedWorktree("child", destination, tip, prepare); err != nil {
+			committer := Signature{
+				Name:  "Detached Committer",
+				Email: "committer@example.invalid",
+				When:  time.Unix(1700000123, 0).In(time.FixedZone("", -4*3600-30*60)),
+			}
+			if err := repo.AddDetachedWorktreeWithCommitter("child", destination, tip, committer, prepare); err != nil {
 				t.Fatal(err)
 			}
 			want := "line\n"
@@ -143,10 +148,12 @@ func TestDetachedWorktreeAdmissionIsReadOnly(t *testing.T) {
 
 	for _, mode := range []string{"invalid-name", "missing-email", "filter", "encoding"} {
 		t.Run(mode, func(t *testing.T) {
-			tip, data, want := plainTip, "[user]\nname =\n", "identity"
+			tip, data, want, committer := plainTip, "[core]\nautocrlf = false\n", "create signature", testSignature
 			switch mode {
+			case "invalid-name":
+				committer = Signature{Email: "source@example.invalid", When: testSignature.When}
 			case "missing-email":
-				data = "[user]\nemail =\n"
+				committer = Signature{Name: "Source Actor", When: testSignature.When}
 			case "filter":
 				tip, data, want = filterTip, "[filter \"future\"]\nsmudge = must-not-run\n", "external filter"
 			case "encoding":
@@ -168,7 +175,7 @@ func TestDetachedWorktreeAdmissionIsReadOnly(t *testing.T) {
 			parent := filepath.Join(root, "new-parent")
 			before := testutil.SnapshotTree(t, root)
 			prepared := false
-			err = repo.AddDetachedWorktree("child", filepath.Join(parent, "child"), tip, func() error { prepared = true; return os.Mkdir(parent, 0755) })
+			err = repo.AddDetachedWorktreeWithCommitter("child", filepath.Join(parent, "child"), tip, committer, func() error { prepared = true; return os.Mkdir(parent, 0755) })
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("expected %s refusal: %v", want, err)
 			}
@@ -216,7 +223,7 @@ func TestDetachedWorktreePreservesCollisions(t *testing.T) {
 				}
 			}
 			before := testutil.SnapshotTree(t, root, parent)
-			if err := repo.AddDetachedWorktree("child", destination, tip, prepare); err == nil {
+			if err := repo.AddDetachedWorktreeWithCommitter("child", destination, tip, testSignature, prepare); err == nil {
 				t.Fatal("accepted collision")
 			}
 			if mode == "path" {

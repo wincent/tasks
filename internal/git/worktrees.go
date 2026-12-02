@@ -12,7 +12,8 @@ import (
 )
 
 // Worktree describes a linked registration, including invalid and locked ones.
-// The primary checkout is represented separately by PrimaryPaths. Invalid
+// The primary checkout is inspected separately via the repository common
+// directory (for example, InspectCheckout(paths.CommonDir)). Invalid
 // registrations remain visible and are never interpreted as safe to delete.
 type Worktree struct {
 	Name          string
@@ -76,21 +77,4 @@ func (r *Repository) PathsAndWorktrees() (Paths, []Worktree, error) {
 		return err
 	})
 	return paths, result, err
-}
-
-// PrimaryPaths discovers the primary repository, not the invoking linked
-// checkout. Bare-in-.git layouts have no primary workdir, by design.
-func (r *Repository) PrimaryPaths() (Paths, error) {
-	paths, err := r.Paths()
-	if err != nil {
-		return Paths{}, err
-	}
-	if paths.GitDir == paths.CommonDir {
-		return paths, nil
-	}
-	summary, err := InspectCheckout(paths.CommonDir)
-	if err != nil {
-		return Paths{}, err
-	}
-	return summary.Paths, nil
 }

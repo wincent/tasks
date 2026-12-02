@@ -199,7 +199,7 @@ func fixtureAddBranchWorktree(t *testing.T, repo *git.Repository, branch, path, 
 func fixtureAddDetachedWorktree(t *testing.T, repo *git.Repository, path, baseRevision string) {
 	t.Helper()
 	base := fixtureRevision(t, repo, baseRevision)
-	if err := repo.AddDetachedWorktree(nextFixtureWorktreeName(), path, base, func() error {
+	if err := repo.AddDetachedWorktreeWithCommitter(nextFixtureWorktreeName(), path, base, gittest.Signature, func() error {
 		return os.MkdirAll(filepath.Dir(path), 0755)
 	}); err != nil {
 		t.Fatalf("add detached fixture worktree %s: %v", path, err)

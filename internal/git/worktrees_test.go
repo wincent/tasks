@@ -25,17 +25,19 @@ func TestWorktreeInventoryIncludesLockedAndMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer linked.Close()
-	primary, err := linked.PrimaryPaths()
+	linkedPaths, entries, err := linked.PathsAndWorktrees()
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary, err := InspectCheckout(linkedPaths.CommonDir)
 	want, _ := r.Paths()
-	if err != nil || primary != want {
+	if err != nil || primary.Paths != want {
 		t.Fatalf("primary: %+v %v, want %+v", primary, err, want)
 	}
-	entries, err := linked.Worktrees()
-	if err != nil || len(entries) != 1 || entries[0].Path != path || entries[0].Name != "linked" || entries[0].InvalidReason != "" || entries[0].Locked {
-		t.Fatalf("inventory: %+v %v", entries, err)
+	if len(entries) != 1 || entries[0].Path != path || entries[0].Name != "linked" || entries[0].InvalidReason != "" || entries[0].Locked {
+		t.Fatalf("inventory: %+v", entries)
 	}
-	paths, _ := linked.Paths()
-	testutil.WriteFile(t, filepath.Join(paths.GitDir, "locked"), []byte("portable drive\n"))
+	testutil.WriteFile(t, filepath.Join(linkedPaths.GitDir, "locked"), []byte("portable drive\n"))
 	entries, err = r.Worktrees()
 	if err != nil || len(entries) != 1 || !entries[0].Locked {
 		t.Fatalf("locked: %+v %v", entries, err)
@@ -106,7 +108,7 @@ func TestOpenCheckoutAndPathsAndWorktreesMatchSeparateCalls(t *testing.T) {
 	}
 }
 
-func TestPrimaryPathsAndOpenCheckoutCommonDir(t *testing.T) {
+func TestPrimaryCheckoutCommonDir(t *testing.T) {
 	t.Parallel()
 
 	t.Run("ordinary-and-linked", func(t *testing.T) {
@@ -134,19 +136,22 @@ func TestPrimaryPathsAndOpenCheckoutCommonDir(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		gotPrimary, err := r.PrimaryPaths()
-		if err != nil || gotPrimary != wantPaths {
-			t.Fatalf("primary.PrimaryPaths() = (%+v, %v), want (%+v, nil)", gotPrimary, err, wantPaths)
-		}
-		gotLinkedPrimary, err := linked.PrimaryPaths()
-		if err != nil || gotLinkedPrimary != wantPaths {
-			t.Fatalf("linked.PrimaryPaths() = (%+v, %v), want (%+v, nil)", gotLinkedPrimary, err, wantPaths)
-		}
-
-		linkedPaths, err := linked.Paths()
+		linkedPaths, linkedTrees, err := linked.PathsAndWorktrees()
 		if err != nil {
 			t.Fatal(err)
 		}
+		if linkedPaths.CommonDir != wantPaths.CommonDir || len(linkedTrees) != 1 || linkedTrees[0].Name != "linked" {
+			t.Fatalf("linked.PathsAndWorktrees() = (%+v, %+v), want common dir %s and linked worktree", linkedPaths, linkedTrees, wantPaths.CommonDir)
+		}
+		gotPrimary, err := InspectCheckout(wantPaths.CommonDir)
+		if err != nil || gotPrimary.Paths != wantPaths || gotPrimary.Head != wantHead || gotPrimary.HeadErr != nil {
+			t.Fatalf("InspectCheckout(primary.CommonDir) = (%+v, %v), want (%+v, %+v)", gotPrimary, err, wantPaths, wantHead)
+		}
+		gotLinkedPrimary, err := InspectCheckout(linkedPaths.CommonDir)
+		if err != nil || gotLinkedPrimary.Paths != wantPaths || gotLinkedPrimary.Head != wantHead || gotLinkedPrimary.HeadErr != nil {
+			t.Fatalf("InspectCheckout(linked.CommonDir) = (%+v, %v), want (%+v, %+v)", gotLinkedPrimary, err, wantPaths, wantHead)
+		}
+
 		openedCommon, commonSummary, err := OpenCheckout(linkedPaths.CommonDir)
 		if err != nil {
 			t.Fatal(err)
@@ -161,11 +166,11 @@ func TestPrimaryPathsAndOpenCheckoutCommonDir(t *testing.T) {
 			t.Fatalf("OpenCheckout(CommonDir) = %+v, OpenCheckout(WorkDir) = %+v, want (%+v, %+v)", commonSummary, workSummary, wantPaths, wantHead)
 		}
 
-		// PrimaryPaths must still succeed when primary HEAD is invalid.
+		// InspectCheckout and OpenCheckout on CommonDir must still populate Paths when primary HEAD is invalid.
 		testutil.WriteFile(t, filepath.Join(wantPaths.GitDir, "HEAD"), []byte("ref: refs/tags/not-a-branch\n"))
-		gotLinkedPrimary, err = linked.PrimaryPaths()
-		if err != nil || gotLinkedPrimary != wantPaths {
-			t.Fatalf("linked.PrimaryPaths() with bad primary HEAD = (%+v, %v), want (%+v, nil)", gotLinkedPrimary, err, wantPaths)
+		gotLinkedPrimary, err = InspectCheckout(linkedPaths.CommonDir)
+		if err != nil || gotLinkedPrimary.Paths != wantPaths || gotLinkedPrimary.HeadErr == nil {
+			t.Fatalf("InspectCheckout(CommonDir) with bad primary HEAD = (%+v, %v), want Paths with HeadErr", gotLinkedPrimary, err)
 		}
 		badOpened, badSummary, err := OpenCheckout(linkedPaths.CommonDir)
 		if err != nil {
@@ -205,19 +210,19 @@ func TestPrimaryPathsAndOpenCheckoutCommonDir(t *testing.T) {
 		if !wantPaths.Bare || wantPaths.WorkDir != "" {
 			t.Fatalf("unexpected bare Paths: %+v", wantPaths)
 		}
-		if got, err := bare.PrimaryPaths(); err != nil || got != wantPaths {
-			t.Fatalf("bare.PrimaryPaths() = (%+v, %v), want (%+v, nil)", got, err, wantPaths)
-		}
-		if got, err := linked.PrimaryPaths(); err != nil || got != wantPaths {
-			t.Fatalf("linked.PrimaryPaths() = (%+v, %v), want (%+v, nil)", got, err, wantPaths)
-		}
-
-		// Bare primary with invalid HEAD still reports Bare=true and valid Paths.
-		testutil.WriteFile(t, filepath.Join(wantPaths.GitDir, "HEAD"), []byte("ref: refs/tags/not-a-branch\n"))
 		linkedPaths, err := linked.Paths()
 		if err != nil {
 			t.Fatal(err)
 		}
+		if got, err := InspectCheckout(wantPaths.CommonDir); err != nil || got.Paths != wantPaths {
+			t.Fatalf("InspectCheckout(bare.CommonDir) = (%+v, %v), want Paths %+v", got, err, wantPaths)
+		}
+		if got, err := InspectCheckout(linkedPaths.CommonDir); err != nil || got.Paths != wantPaths {
+			t.Fatalf("InspectCheckout(linked.CommonDir) = (%+v, %v), want Paths %+v", got, err, wantPaths)
+		}
+
+		// Bare primary with invalid HEAD still reports Bare=true and valid Paths.
+		testutil.WriteFile(t, filepath.Join(wantPaths.GitDir, "HEAD"), []byte("ref: refs/tags/not-a-branch\n"))
 		opened, summary, err := OpenCheckout(linkedPaths.CommonDir)
 		if err != nil {
 			t.Fatal(err)
@@ -226,8 +231,8 @@ func TestPrimaryPathsAndOpenCheckoutCommonDir(t *testing.T) {
 		if summary.Paths != wantPaths {
 			t.Fatalf("bare OpenCheckout(CommonDir) Paths = %+v, want %+v", summary.Paths, wantPaths)
 		}
-		if got, err := linked.PrimaryPaths(); err != nil || got != wantPaths {
-			t.Fatalf("linked.PrimaryPaths() on bare with bad HEAD = (%+v, %v), want (%+v, nil)", got, err, wantPaths)
+		if got, err := InspectCheckout(linkedPaths.CommonDir); err != nil || got.Paths != wantPaths || got.HeadErr == nil {
+			t.Fatalf("InspectCheckout(CommonDir) on bare with bad HEAD = (%+v, %v), want Paths %+v with HeadErr", got, err, wantPaths)
 		}
 	})
 
@@ -252,8 +257,8 @@ func TestPrimaryPathsAndOpenCheckoutCommonDir(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, err := sep.PrimaryPaths(); err != nil || got != wantPaths {
-			t.Fatalf("sep.PrimaryPaths() = (%+v, %v), want (%+v, nil)", got, err, wantPaths)
+		if got, err := InspectCheckout(wantPaths.CommonDir); err != nil || got.Paths != wantPaths || got.Head != wantHead || got.HeadErr != nil {
+			t.Fatalf("separate-git InspectCheckout(CommonDir) = (%+v, %v), want (%+v, %+v)", got, err, wantPaths, wantHead)
 		}
 		opened, summary, err := OpenCheckout(wantPaths.CommonDir)
 		if err != nil {

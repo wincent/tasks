@@ -566,26 +566,14 @@ import "C"
 import (
 	"errors"
 	"math"
-	"sort"
 	"strings"
 	"unsafe"
 )
 
-// HistoryPaths observes every root entry in every reachable commit, plus
-// entries up to depth levels within directory (if nonempty), returning the
-// deduplicated paths in sorted order. Visiting trees includes deleted files
-// and both sides of merges.
-func (r *Repository) HistoryPaths(tips []ID, directory string, depth int) ([]string, error) {
-	result, err := r.HistoryPathsUnsorted(tips, directory, depth)
-	if err != nil {
-		return nil, err
-	}
-	sort.Strings(result)
-	return result, nil
-}
-
-// HistoryPathsUnsorted behaves like HistoryPaths without sorting the returned
-// slice.
+// HistoryPathsUnsorted observes every root entry in every reachable commit,
+// plus entries up to depth levels within directory (if nonempty), returning
+// the deduplicated paths in unspecified order. Visiting trees includes deleted
+// files and both sides of merges.
 func (r *Repository) HistoryPathsUnsorted(tips []ID, directory string, depth int) ([]string, error) {
 	if depth < 0 {
 		depth = 0

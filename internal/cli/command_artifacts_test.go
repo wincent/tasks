@@ -27,7 +27,7 @@ func TestStoreArtifacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.AddDetachedWorktree("artifact-fixture", checkout, main, func() error {
+	if err := repo.AddDetachedWorktreeWithCommitter("artifact-fixture", checkout, main, gittest.Signature, func() error {
 		return os.Mkdir(filepath.Dir(checkout), 0755)
 	}); err != nil {
 		t.Fatal(err)
