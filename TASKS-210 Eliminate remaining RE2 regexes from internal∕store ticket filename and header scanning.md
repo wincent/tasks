@@ -1,6 +1,6 @@
 # TASKS-210: Eliminate remaining RE2 regexes from internal/store ticket filename and header scanning
 
-Status: active
+Status: merged
 
 ## Description
 
