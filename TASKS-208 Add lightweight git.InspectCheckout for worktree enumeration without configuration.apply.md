@@ -1,6 +1,6 @@
 # TASKS-208: Add lightweight git.InspectCheckout for worktree enumeration without configuration.apply
 
-Status: active
+Status: merged
 
 ## Description
 
