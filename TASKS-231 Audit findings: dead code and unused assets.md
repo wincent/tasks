@@ -1,6 +1,6 @@
 # TASKS-231: Audit findings: dead code and unused assets
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -96,3 +96,16 @@ Respects mandatory exclusions for OS/build-tagged code, intentional ADR-0011 tes
 - Test helpers and fixtures: zero unused helpers in `internal/testutil/`, `internal/gittest/`, and package-level `*_test.go` files.
 - CLI flags, commands, and config keys: every registered command option across `internal/cli/command_*.go`, every `commandSpec` field, and both config sections (`models.aliases`, `terminal.status`) in `internal/config/config.go` are wired and used.
 - Scripts, workflows, licenses, and `go.mod`: all 16 scripts in `bin/`, `.github/workflows/actions.lock` and workflow steps, all 3 files in `licenses/`, and `github.com/rivo/uniseg v0.4.7` in `go.mod` are actively used.
+
+## Closed (2026-12-02T16:03:07Z)
+
+Split 11 of 12 findings from this dead-code audit into focused implementation tasks:
+
+- `TASKS-239`: Remove orphaned AuditIndex, FlaggedIndexEntries, and unread IndexAudit fields in internal/git (findings #2 and #3)
+- `TASKS-240`: Remove orphaned AddDetachedWorktree, PrimaryPaths, and HistoryPaths methods in internal/git (findings #1, #4, and #5)
+- `TASKS-241`: Remove dead configurationWork timing fields, WorktreeBlobID, and test-only wrappers in internal/git (findings #6, #8, and #9)
+- `TASKS-242`: Remove orphaned state.OpenDirectory and unused or constant parameters in internal/store, internal/tail, and internal/cli (findings #7, #10, and #12)
+
+Rejected / superseded finding:
+
+- Finding #11 (write-only-in-production `TopicBlobMatch.Flags`, `TopicBlobFlag`, and `TopicBlob*` constants): superseded by `TASKS-252` (from `TASKS-227` finding #10), which updates `(*Store).CommittedTopics` to consume `match.Flags` so clean topic-header matches copy only the preamble and skip redundant UTF-8 and conflict-marker body scans.
