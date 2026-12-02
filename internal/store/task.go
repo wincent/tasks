@@ -413,35 +413,74 @@ func (store *Store) read(number int, includeArchived, forDisplay bool) (Task, er
 	if err != nil {
 		return Task{}, err
 	}
-	dirs := []string{""}
-	if includeArchived {
-		dirs = append(dirs, archiveBucket(number))
-	}
 	var selected []taskEntry
-	for _, dir := range dirs {
-		entries, err := store.entries(dir, store.revision)
+	if store.prospective {
+		selected, err = store.committedTicketEntries(store.revision, number, includeArchived)
 		if err != nil {
 			return Task{}, err
 		}
-		selected = append(selected, store.matchNumber(entries, number)...)
-	}
-	missing := ""
-	if !store.prospective && (!forDisplay || len(selected) == 0) {
-		// A committed record missing locally is not a legacy task with no
-		// record. In particular, cleanup must not fall back to the default target branch.
+	} else {
+		dirs := []string{""}
+		if includeArchived {
+			dirs = append(dirs, archiveBucket(number))
+		}
 		for _, dir := range dirs {
-			entries, err := store.entries(dir, head.ID)
+			entries, err := store.readFilesystemTicketEntries(dir, number)
 			if err != nil {
 				return Task{}, err
 			}
-			for _, entry := range store.matchNumber(entries, number) {
-				if !slices.ContainsFunc(selected, func(other taskEntry) bool { return other.name == entry.name }) {
-					missing = entry.name
-				}
+			selected = append(selected, entries...)
+		}
+	}
+	missing := ""
+	if !store.prospective && head.ID != (git.ID{}) && (!forDisplay || len(selected) == 0) {
+		// A committed record missing locally is not a legacy task with no
+		// record. In particular, cleanup must not fall back to the default target branch.
+		committed, err := store.committedTicketEntries(head.ID, number, includeArchived)
+		if err != nil {
+			return Task{}, err
+		}
+		for _, entry := range committed {
+			if !slices.ContainsFunc(selected, func(other taskEntry) bool { return other.name == entry.name }) {
+				missing = entry.name
 			}
 		}
 	}
 	return store.finishRead(store.Prefix, number, selected, missing)
+}
+
+func (store *Store) committedTicketEntries(revision git.ID, number int, includeArchived bool) ([]taskEntry, error) {
+	bucket := ""
+	if includeArchived {
+		bucket = archiveBucket(number)
+	}
+	prefix := store.Prefix.ID(number) + " "
+	entries, err := store.Repository.TreeTicketEntries(revision, bucket, prefix)
+	if err != nil {
+		return nil, err
+	}
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	wantNum := strconv.Itoa(number)
+	result := make([]taskEntry, 0, len(entries))
+	for _, entry := range entries {
+		base := entry.Name
+		if slash := strings.LastIndexByte(entry.Name, '/'); slash >= 0 {
+			base = entry.Name[slash+1:]
+		}
+		if match := store.matchTicket(base); match == nil || match[2] != wantNum {
+			continue
+		}
+		te := entry
+		te.Name = base
+		result = append(result, taskEntry{
+			name:      filepath.FromSlash(entry.Name),
+			tree:      te,
+			directory: entry.Mode == 0040000,
+		})
+	}
+	return result, nil
 }
 
 func (store *Store) finishRead(prefix Prefix, number int, selected []taskEntry, missing string) (Task, error) {
@@ -473,6 +512,49 @@ func (store *Store) finishRead(prefix Prefix, number int, selected []taskEntry, 
 	return Task{Number: number, Title: title, Path: path, Content: content, Archived: filepath.Dir(entry.name) != "."}, nil
 }
 
+func parseTicketBase(base string) (Prefix, int, string, bool) {
+	if !strings.HasSuffix(base, ".md") {
+		return "", 0, "", false
+	}
+	space := strings.IndexByte(base, ' ')
+	if space <= 0 {
+		return "", 0, "", false
+	}
+	title := base[space+1 : len(base)-len(".md")]
+	if title == "" || strings.IndexByte(title, '\n') >= 0 {
+		return "", 0, "", false
+	}
+	id := base[:space]
+	dash := strings.IndexByte(id, '-')
+	if dash <= 0 || dash == len(id)-1 {
+		return "", 0, "", false
+	}
+	prefix := id[:dash]
+	if prefix[0] < 'A' || prefix[0] > 'Z' {
+		return "", 0, "", false
+	}
+	for i := 1; i < len(prefix); i++ {
+		c := prefix[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+			return "", 0, "", false
+		}
+	}
+	digits := id[dash+1:]
+	if digits[0] < '1' || digits[0] > '9' {
+		return "", 0, "", false
+	}
+	for i := 1; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return "", 0, "", false
+		}
+	}
+	n, err := strconv.Atoi(digits)
+	if err != nil {
+		return "", 0, "", false
+	}
+	return Prefix(prefix), n, title, true
+}
+
 type dirIndex struct {
 	byName   map[string]taskEntry
 	byTicket map[ticketKey][]taskEntry
@@ -485,24 +567,20 @@ func indexDirEntries(entries []taskEntry) *dirIndex {
 	}
 	for _, entry := range entries {
 		idx.byName[entry.name] = entry
-		match := ticketName.FindStringSubmatch(filepath.Base(entry.name))
-		if match == nil {
+		prefix, n, _, ok := parseTicketBase(filepath.Base(entry.name))
+		if !ok {
 			continue
 		}
-		n, err := strconv.Atoi(match[2])
-		if err != nil {
-			continue
-		}
-		key := ticketKey{prefix: Prefix(match[1]), number: n}
+		key := ticketKey{prefix: prefix, number: n}
 		idx.byTicket[key] = append(idx.byTicket[key], entry)
 	}
 	return idx
 }
 
-// ticketSnapshot caches directory scans and ticket-number indexes for root and
-// touched archive buckets across a single batch pass, keeping M ticket lookups
-// in a store with N tasks O(N + M) instead of O(M * N).
-type ticketSnapshot struct {
+// TicketSnapshot caches directory scans and ticket-number indexes for root and
+// touched archive buckets across a single read-only batch pass, keeping M
+// ticket lookups in a store with N tasks O(N + M) instead of O(M * N).
+type TicketSnapshot struct {
 	store          *Store
 	head           git.ID
 	working        map[string]*dirIndex
@@ -511,8 +589,10 @@ type ticketSnapshot struct {
 	committedScans int
 }
 
-func (store *Store) newTicketSnapshot(head git.ID) *ticketSnapshot {
-	return &ticketSnapshot{
+// TicketSnapshot creates a snapshot-backed reader pinned to head for batch
+// ticket lookups without rescanning directories or committed trees per ticket.
+func (store *Store) TicketSnapshot(head git.ID) *TicketSnapshot {
+	return &TicketSnapshot{
 		store:     store,
 		head:      head,
 		working:   make(map[string]*dirIndex),
@@ -520,10 +600,13 @@ func (store *Store) newTicketSnapshot(head git.ID) *ticketSnapshot {
 	}
 }
 
-func (s *ticketSnapshot) dir(dir string, committed bool) (*dirIndex, error) {
+func (s *TicketSnapshot) dir(dir string, committed bool) (*dirIndex, error) {
 	if committed {
 		if s.store.prospective && s.head == s.store.revision {
 			return s.dir(dir, false)
+		}
+		if s.head == (git.ID{}) {
+			return nil, errors.New("committed snapshot requires a non-zero revision")
 		}
 		if idx, ok := s.committed[dir]; ok {
 			return idx, nil
@@ -540,7 +623,15 @@ func (s *ticketSnapshot) dir(dir string, committed bool) (*dirIndex, error) {
 	if idx, ok := s.working[dir]; ok {
 		return idx, nil
 	}
-	entries, err := s.store.entries(dir, s.store.revision)
+	var (
+		entries []taskEntry
+		err     error
+	)
+	if s.store.revision == (git.ID{}) {
+		entries, _, err = s.store.readFilesystemEntries(dir, false)
+	} else {
+		entries, err = s.store.entries(dir, s.store.revision)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -550,7 +641,25 @@ func (s *ticketSnapshot) dir(dir string, committed bool) (*dirIndex, error) {
 	return idx, nil
 }
 
-func (s *ticketSnapshot) read(prefix Prefix, number int, includeArchived, forDisplay bool) (Task, error) {
+// Read locates an explicit task number using the cached directory and tree
+// indexes, preserving Store.Read's missing-committed-record checks and errors.
+func (s *TicketSnapshot) Read(number int) (Task, error) {
+	return s.read(s.store.Prefix, number, true, false)
+}
+
+// ReadForDisplay locates an explicit task number for display using the cached
+// directory and tree indexes.
+func (s *TicketSnapshot) ReadForDisplay(number int) (Task, error) {
+	return s.read(s.store.Prefix, number, true, true)
+}
+
+// ReadWorking resolves an unarchived task using the cached directory and tree
+// indexes.
+func (s *TicketSnapshot) ReadWorking(number int) (Task, error) {
+	return s.readWorking(s.store.Prefix, number)
+}
+
+func (s *TicketSnapshot) read(prefix Prefix, number int, includeArchived, forDisplay bool) (Task, error) {
 	dirs := []string{""}
 	if includeArchived {
 		dirs = append(dirs, archiveBucket(number))
@@ -581,7 +690,7 @@ func (s *ticketSnapshot) read(prefix Prefix, number int, includeArchived, forDis
 	return s.store.finishRead(prefix, number, selected, missing)
 }
 
-func (s *ticketSnapshot) readWorking(prefix Prefix, number int) (Task, error) {
+func (s *TicketSnapshot) readWorking(prefix Prefix, number int) (Task, error) {
 	task, err := s.read(prefix, number, true, false)
 	if err == nil && task.Archived {
 		return Task{}, fmt.Errorf("%s is archived; run 'tasks unarchive %s' first", task.ID(), task.ID())
@@ -589,7 +698,7 @@ func (s *ticketSnapshot) readWorking(prefix Prefix, number int) (Task, error) {
 	return task, err
 }
 
-func (s *ticketSnapshot) committedEntry(path string) (git.TreeEntry, error) {
+func (s *TicketSnapshot) committedEntry(path string) (git.TreeEntry, error) {
 	dir := filepath.Dir(path)
 	if dir == "." {
 		dir = ""
@@ -604,16 +713,6 @@ func (s *ticketSnapshot) committedEntry(path string) (git.TreeEntry, error) {
 		}
 	}
 	return s.store.Repository.Entry(s.head, path)
-}
-
-func (store *Store) matchNumber(entries []taskEntry, number int) []taskEntry {
-	var matches []taskEntry
-	for _, entry := range entries {
-		if match := store.matchTicket(filepath.Base(entry.name)); match != nil && match[2] == strconv.Itoa(number) {
-			matches = append(matches, entry)
-		}
-	}
-	return matches
 }
 
 // ReadWorking resolves a task for execution or mutation, not just inspection.
@@ -927,41 +1026,72 @@ func (store *Store) entries(dir string, revision git.ID) ([]taskEntry, error) {
 	return result, nil
 }
 
-func (store *Store) readFilesystemEntriesInfo(dir string) ([]taskEntry, os.FileInfo, error) {
+func (store *Store) openFilesystemDir(dir string) (*os.File, os.FileInfo, error) {
 	if dir != "" {
 		if err := metadataParents(store.Path, dir, "archive", nil); err != nil {
 			return nil, nil, err
 		}
 	}
-	var (
-		f    *os.File
-		info os.FileInfo
-		err  error
-	)
 	if dir == "" {
-		f, info, err = state.OpenDirectoryFollowingInfo(store.Path)
-	} else {
-		f, info, err = state.OpenDirectoryInfo(filepath.Join(store.Path, dir))
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil, nil
-		}
+		return state.OpenDirectoryFollowingInfo(store.Path)
 	}
-	if err != nil {
-		return nil, nil, err
+	f, info, err := state.OpenDirectoryInfo(filepath.Join(store.Path, dir))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	return f, info, err
+}
+
+func (store *Store) readFilesystemEntriesInfo(dir string) ([]taskEntry, os.FileInfo, error) {
+	return store.readFilesystemEntries(dir, true)
+}
+
+func (store *Store) readFilesystemEntries(dir string, sortEntries bool) ([]taskEntry, os.FileInfo, error) {
+	f, info, err := store.openFilesystemDir(dir)
+	if err != nil || f == nil {
+		return nil, info, err
 	}
 	defer f.Close()
 	dirEntries, err := f.ReadDir(-1)
 	if err != nil {
 		return nil, nil, err
 	}
-	slices.SortFunc(dirEntries, func(a, b os.DirEntry) int {
-		return strings.Compare(a.Name(), b.Name())
-	})
+	if sortEntries {
+		slices.SortFunc(dirEntries, func(a, b os.DirEntry) int {
+			return strings.Compare(a.Name(), b.Name())
+		})
+	}
 	result := make([]taskEntry, 0, len(dirEntries))
 	for _, entry := range dirEntries {
 		result = append(result, taskEntry{name: filepath.Join(dir, entry.Name()), directory: entry.IsDir()})
 	}
 	return result, info, nil
+}
+
+// readFilesystemTicketEntries scans one directory for a single ticket number
+// without sorting entries or allocating taskEntry structs for unrelated files.
+func (store *Store) readFilesystemTicketEntries(dir string, number int) ([]taskEntry, error) {
+	f, _, err := store.openFilesystemDir(dir)
+	if err != nil || f == nil {
+		return nil, err
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		return nil, err
+	}
+	prefix := store.Prefix.ID(number) + " "
+	wantNum := strconv.Itoa(number)
+	var result []taskEntry
+	for _, name := range names {
+		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".md") {
+			continue
+		}
+		if match := store.matchTicket(name); match != nil && match[2] == wantNum {
+			result = append(result, taskEntry{name: filepath.Join(dir, name)})
+		}
+	}
+	return result, nil
 }
 
 func (store *Store) readTaskEntry(entry taskEntry, committed, smudge bool) ([]byte, error) {

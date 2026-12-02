@@ -1165,6 +1165,110 @@ func TestHistoryRecords(t *testing.T) {
 	}
 }
 
+func TestTreeTicketEntries(t *testing.T) {
+	t.Parallel()
+	r, _ := fixture(t, false)
+	blob, err := r.WriteBlob([]byte("record"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTree := func(entries ...TreeEntry) ID {
+		t.Helper()
+		id, err := r.WriteTree(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	writeCommit := func(tree ID) ID {
+		t.Helper()
+		id, err := r.WriteCommit(tree, nil, Signature{Name: "Test", Email: "test@example.invalid"}, Signature{Name: "Test", Email: "test@example.invalid"}, "commit\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	subTree := writeTree()
+
+	e1 := TreeEntry{Name: "EXAMPLE-1 One.md", ID: blob, Mode: 0100644}
+	e1Empty := TreeEntry{Name: "EXAMPLE-1 .md", ID: blob, Mode: 0100644}
+	e1Txt := TreeEntry{Name: "EXAMPLE-1 One.txt", ID: blob, Mode: 0100644}
+	e1Dir := TreeEntry{Name: "EXAMPLE-1", ID: subTree, Mode: 0040000}
+	e1Line := TreeEntry{Name: "EXAMPLE-1 Line\nbreak.md", ID: blob, Mode: 0100644}
+	e2 := TreeEntry{Name: "EXAMPLE-2 Two.md", ID: blob, Mode: 0100755}
+	e3Root := TreeEntry{Name: "EXAMPLE-3 Three.md", ID: blob, Mode: 0100644}
+	e4Symlink := TreeEntry{Name: "EXAMPLE-4 Link.md", ID: blob, Mode: 0120000}
+	e4Dir := TreeEntry{Name: "EXAMPLE-4 Dir.md", ID: subTree, Mode: 0040000}
+	e5DupA := TreeEntry{Name: "EXAMPLE-5 A.md", ID: blob, Mode: 0100644}
+	e5DupB := TreeEntry{Name: "EXAMPLE-5 B.md", ID: blob, Mode: 0100644}
+	e10 := TreeEntry{Name: "EXAMPLE-10 Ten.md", ID: blob, Mode: 0100644}
+
+	bucket0 := writeTree(e2, e3Root, e5DupB)
+	archive := writeTree(
+		TreeEntry{Name: "0", ID: bucket0, Mode: 0040000},
+		TreeEntry{Name: "1000", ID: blob, Mode: 0100644}, // obstructed bucket
+	)
+	root := writeTree(e1, e1Empty, e1Txt, e1Dir, e1Line, e3Root, e4Symlink, e4Dir, e5DupA, e5DupB, e10, TreeEntry{Name: "archive", ID: archive, Mode: 0040000})
+	commit := writeCommit(root)
+
+	want := func(entries []TreeEntry) []string {
+		out := make([]string, len(entries))
+		for i, e := range entries {
+			out[i] = fmt.Sprintf("%s:%o", e.Name, e.Mode)
+		}
+		return out
+	}
+
+	for _, tc := range []struct {
+		name      string
+		bucket    string
+		prefix    string
+		wantNames []string
+		wantErr   string
+	}{
+		{name: "root-only", bucket: "archive/0", prefix: "EXAMPLE-1 ", wantNames: []string{"EXAMPLE-1 One.md:100644"}},
+		{name: "archive-only", bucket: "archive/0", prefix: "EXAMPLE-2 ", wantNames: []string{"archive/0/EXAMPLE-2 Two.md:100755"}},
+		{name: "archive-excluded", bucket: "", prefix: "EXAMPLE-2 ", wantNames: nil},
+		{name: "dup-root-and-archive", bucket: "archive/0", prefix: "EXAMPLE-3 ", wantNames: []string{"EXAMPLE-3 Three.md:100644", "archive/0/EXAMPLE-3 Three.md:100644"}},
+		{name: "non-regular-returned", bucket: "archive/0", prefix: "EXAMPLE-4 ", wantNames: []string{"EXAMPLE-4 Dir.md:40000", "EXAMPLE-4 Link.md:120000"}},
+		{name: "three-duplicates", bucket: "archive/0", prefix: "EXAMPLE-5 ", wantNames: []string{"EXAMPLE-5 A.md:100644", "EXAMPLE-5 B.md:100644", "archive/0/EXAMPLE-5 B.md:100644"}},
+		{name: "missing-bucket-ok", bucket: "archive/2000", prefix: "EXAMPLE-1 ", wantNames: []string{"EXAMPLE-1 One.md:100644"}},
+		{name: "not-found", bucket: "archive/0", prefix: "EXAMPLE-99 ", wantNames: nil},
+		{name: "obstructed-bucket", bucket: "archive/1000", prefix: "EXAMPLE-1001 ", wantErr: `expected a directory in the committed tree: "archive/1000"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := r.TreeTicketEntries(commit, tc.bucket, tc.prefix)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("TreeTicketEntries() = (%+v, %v), want error containing %q", got, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("TreeTicketEntries() unexpected error: %v", err)
+			}
+			gotNames := want(got)
+			if len(gotNames) != len(tc.wantNames) {
+				t.Fatalf("TreeTicketEntries() = %v, want %v", gotNames, tc.wantNames)
+			}
+			for i := range gotNames {
+				if gotNames[i] != tc.wantNames[i] {
+					t.Fatalf("TreeTicketEntries()[%d] = %q, want %q (all=%v)", i, gotNames[i], tc.wantNames[i], gotNames)
+				}
+			}
+		})
+	}
+
+	obstructedArchiveCommit := writeCommit(writeTree(e1, TreeEntry{Name: "archive", ID: blob, Mode: 0100644}))
+	if _, err := r.TreeTicketEntries(obstructedArchiveCommit, "archive/0", "EXAMPLE-1 "); err == nil || !strings.Contains(err.Error(), "archive directory is obstructed in tasks: archive") {
+		t.Fatalf("obstructed archive error = %v", err)
+	}
+	// Empty bucket skips archive inspection even if archive is obstructed.
+	if got, err := r.TreeTicketEntries(obstructedArchiveCommit, "", "EXAMPLE-1 "); err != nil || len(got) != 1 || got[0].Name != "EXAMPLE-1 One.md" {
+		t.Fatalf("empty bucket with obstructed archive = (%+v, %v)", got, err)
+	}
+}
+
 func BenchmarkHistoryPaths(b *testing.B) {
 	root := filepath.Join(b.TempDir(), "repository")
 	r, err := Init(root, "", true)

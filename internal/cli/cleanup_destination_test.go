@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -630,5 +631,199 @@ func TestDestinationChangesAndRequireCleanAuditErrors(t *testing.T) {
 	}
 	if _, err := destinationChanges(repo, destination("main")); err == nil || !strings.Contains(err.Error(), "MERGE_HEAD") {
 		t.Fatalf("MERGE_HEAD destinationChanges = %v", err)
+	}
+}
+
+func TestCleanupPreviewBatchesCleanlinessAndMatchesApply(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	base := fixtureRevision(t, repo, mainRef)
+
+	// Create tasks 1..9 in the shared tasks checkout.
+	paths := make(map[int]string)
+	for i := 1; i <= 9; i++ {
+		args := []string{"create", fmt.Sprintf("Task %d", i), "--body", fmt.Sprintf("Body %d", i)}
+		if i == 3 {
+			args = append(args, "--topic", "release/topic")
+		}
+		paths[i] = strings.TrimSpace(run(t, root, args...))
+	}
+	tasksDir := filepath.Dir(paths[1])
+
+	// Also add a committed ticket in archive/1000 so cleanup spans multiple archive buckets.
+	bucket1000 := filepath.Join(tasksDir, "archive", "1000")
+	if err := os.MkdirAll(bucket1000, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeSafetyFile(t, filepath.Join(bucket1000, "EXAMPLE-1001 Bucket.md"), "# EXAMPLE-1001: Bucket\n\nStatus: merged\n\n## Description\n\nArchived in 1000.\n")
+	commitFixtureFiles(t, tasksDir, "add archived bucket 1000 ticket", "archive/1000/EXAMPLE-1001 Bucket.md")
+
+	// Archive task 2 into archive/0 (mark merged first).
+	writeSafetyFile(t, paths[2], strings.Replace(string(uiBytes(t, paths[2])), "Status: open\n", "Status: merged\n", 1))
+	commitFixtureFiles(t, tasksDir, "mark task 2 merged", filepath.Base(paths[2]))
+	run(t, root, "archive", "2")
+
+	// Topic branch for task 3 (same tip as main so task 3 is merged into release/topic).
+	setRef(t, repo, "refs/heads/release/topic", base, git.ID{})
+
+	// Introduce distinct per-ticket states in the tasks checkout:
+	// 1: clean root (also gets a linked worktree)
+	// 2: clean archived in archive/0
+	// 3: clean root with Topic: release/topic
+	// 4: dirty working-tree edit
+	writeSafetyFile(t, paths[4], string(uiBytes(t, paths[4]))+"\nLocal edit.\n")
+	// 5: assume-unchanged index flag
+	systemGit(t, tasksDir, "update-index", "--assume-unchanged", filepath.Base(paths[5]))
+	// 6: skip-worktree index flag
+	systemGit(t, tasksDir, "update-index", "--skip-worktree", filepath.Base(paths[6]))
+	// 7: committed ticket deleted locally
+	if err := os.Remove(paths[7]); err != nil {
+		t.Fatal(err)
+	}
+	// 8: duplicate ticket file locally
+	writeSafetyFile(t, filepath.Join(tasksDir, "EXAMPLE-8 Duplicate.md"), "# EXAMPLE-8: Duplicate\n\nStatus: open\n")
+	// 9: external clean filter driver configured only for EXAMPLE-9
+	writeSafetyFile(t, filepath.Join(tasksDir, ".gitattributes"), "EXAMPLE-9* filter=custom\n")
+	setFixtureConfig(t, repo, "filter.custom.clean", "never-execute")
+	// Unrelated dirty file in tasks checkout must not block clean candidates.
+	writeSafetyFile(t, filepath.Join(tasksDir, "unrelated.txt"), "manual note\n")
+
+	// Create candidate task branches (including legacy task 2001 with no ticket record).
+	candidateNums := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 1001, 2001}
+	candidateBranches := make([]string, 0, len(candidateNums))
+	for _, n := range candidateNums {
+		ref := fmt.Sprintf("refs/heads/task/example-%d", n)
+		setRef(t, repo, ref, base, git.ID{})
+		candidateBranches = append(candidateBranches, ref)
+	}
+	wtDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt1 := filepath.Join(wtDir, "example-1")
+	fixtureAddWorktree(t, repo, wt1, "task/example-1")
+
+	// Verify cleanupPass preview mode resolves all candidates with a single
+	// batched cleanliness check and exact parity against destinationForApply.
+	pass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main"}
+	defer pass.close()
+	entries, err := pass.checkouts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pass.setPreviewCandidates(entries, candidateBranches, func(n int) bool { return n != 0 })
+
+	applyPass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main", apply: true}
+	defer applyPass.close()
+
+	for _, n := range candidateNums {
+		gotPreview, errPreview := pass.destination(n)
+		gotApply, errApply := applyPass.destinationForApply(n)
+		if (errPreview == nil) != (errApply == nil) {
+			t.Fatalf("candidate %d error mismatch: preview=%v, apply=%v", n, errPreview, errApply)
+		}
+		if errPreview != nil && errPreview.Error() != errApply.Error() {
+			t.Fatalf("candidate %d error text mismatch:\n preview=%q\n apply  =%q", n, errPreview.Error(), errApply.Error())
+		}
+		if gotPreview != gotApply {
+			t.Fatalf("candidate %d target mismatch: preview=%+v, apply=%+v", n, gotPreview, gotApply)
+		}
+	}
+	if pass.cleanChecks != 1 {
+		t.Fatalf("preview pass cleanChecks = %d, want 1", pass.cleanChecks)
+	}
+	// Repeated lookups hit cache with zero additional cleanliness checks.
+	for _, n := range candidateNums {
+		_, _ = pass.destination(n)
+	}
+	if pass.cleanChecks != 1 {
+		t.Fatalf("preview pass cleanChecks after cache reuse = %d, want 1", pass.cleanChecks)
+	}
+
+	// Verify full CLI output parity between `tasks cleanup` and `tasks cleanup --apply`.
+	previewOut := run(t, root, "cleanup")
+	applyOut := run(t, root, "cleanup", "--apply")
+
+	wantApplyFromPreview := strings.ReplaceAll(previewOut, "Would remove ", "Removed ")
+	if applyOut != wantApplyFromPreview {
+		t.Fatalf("preview vs --apply output mismatch:\n--- preview (normalized) ---\n%s\n--- apply ---\n%s", wantApplyFromPreview, applyOut)
+	}
+
+	// Sanity-check key lines and actual branch state after --apply.
+	for _, want := range []string{
+		"Removed " + wt1,
+		"Removed branch task/example-1",
+		"Removed branch task/example-2",
+		"Removed branch task/example-3",
+		"Removed branch task/example-1001",
+		"Removed branch task/example-2001",
+		"Keep branch task/example-4: manual changes to ",
+		"Keep branch task/example-5: task index flags or conflict hide local state: ",
+		"Keep branch task/example-6: task index flags or conflict hide local state: ",
+		"Keep branch task/example-7: ",
+		"Keep branch task/example-8: expected one EXAMPLE-8 task in the shared store; found 2",
+		"Keep branch task/example-9: path ",
+	} {
+		if !strings.Contains(applyOut, want) {
+			t.Fatalf("missing %q in apply output:\n%s", want, applyOut)
+		}
+	}
+	for _, removed := range []int{1, 2, 3, 1001, 2001} {
+		branch := fmt.Sprintf("task/example-%d", removed)
+		if fixtureHasBranch(t, repo, branch) {
+			t.Fatalf("expected %s to be removed", branch)
+		}
+	}
+	for _, kept := range []int{4, 5, 6, 7, 8, 9} {
+		branch := fmt.Sprintf("task/example-%d", kept)
+		if !fixtureHasBranch(t, repo, branch) {
+			t.Fatalf("expected %s to be kept", branch)
+		}
+	}
+}
+
+func TestCleanupPreviewAndApplyProspectiveStore(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	base := fixtureRevision(t, repo, mainRef)
+
+	// Seed tasks in root, archive/0, and .gitattributes with an external filter on EXAMPLE-3,
+	// then remove the tasks checkout so cleanup inspects the prospective branch snapshot.
+	t1 := strings.TrimSpace(run(t, root, "create", "Root clean", "--body", "Clean"))
+	t2 := strings.TrimSpace(run(t, root, "create", "Archived clean", "--body", "Archived"))
+	_ = strings.TrimSpace(run(t, root, "create", "Filtered", "--body", "Has external filter"))
+	tasksDir := filepath.Dir(t1)
+	writeSafetyFile(t, t2, strings.Replace(string(uiBytes(t, t2)), "Status: open\n", "Status: merged\n", 1))
+	commitFixtureFiles(t, tasksDir, "mark task 2 merged", filepath.Base(t2))
+	run(t, root, "archive", "2")
+	writeSafetyFile(t, filepath.Join(tasksDir, ".gitattributes"), "EXAMPLE-3* filter=custom\n")
+	commitFixtureFiles(t, tasksDir, "add filter attr", ".gitattributes")
+	setFixtureConfig(t, repo, "filter.custom.clean", "never-execute")
+
+	// Remove the tasks worktree so store.Inspect returns a prospective store.
+	systemGit(t, root, "worktree", "remove", "--force", tasksDir)
+
+	for _, n := range []int{1, 2, 3, 99} {
+		setRef(t, repo, fmt.Sprintf("refs/heads/task/example-%d", n), base, git.ID{})
+	}
+
+	previewOut := run(t, root, "cleanup")
+	applyOut := run(t, root, "cleanup", "--apply")
+	wantApply := strings.ReplaceAll(previewOut, "Would remove ", "Removed ")
+	if applyOut != wantApply {
+		t.Fatalf("prospective preview vs --apply mismatch:\n--- preview (normalized) ---\n%s\n--- apply ---\n%s", wantApply, applyOut)
+	}
+	for _, want := range []string{
+		"Removed branch task/example-1\n",
+		"Removed branch task/example-2\n",
+		"Removed branch task/example-99\n",
+		"Keep branch task/example-3: ",
+	} {
+		if !strings.Contains(applyOut, want) {
+			t.Fatalf("missing %q in prospective apply output:\n%s", want, applyOut)
+		}
+	}
+	if !fixtureHasBranch(t, repo, "task/example-3") {
+		t.Fatal("expected filtered task/example-3 to be kept")
 	}
 }

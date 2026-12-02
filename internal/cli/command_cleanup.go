@@ -65,6 +65,16 @@ func cleanupTask(ctx context.Context, cwd string, repo *git.Repository, a argume
 		return err
 	}
 	matches := func(n int) bool { return n != 0 && (a.number() == 0 || a.number() == n) }
+	branches := make([]string, 0, len(refs))
+	for name := range refs {
+		if matches(taskBranchNumber(a.prefix, name)) {
+			branches = append(branches, name)
+		}
+	}
+	slices.Sort(branches)
+	if !apply {
+		pass.setPreviewCandidates(entries, branches, matches)
+	}
 	p := streams.presentation(streams.Out)
 	previewRemovals := 0
 	attempt := func(n int, label string, clean func() error) bool {
@@ -116,13 +126,6 @@ func cleanupTask(ctx context.Context, cwd string, repo *git.Repository, a argume
 			retained = append(retained, entry)
 		}
 	}
-	branches := make([]string, 0, len(refs))
-	for name := range refs {
-		if matches(taskBranchNumber(a.prefix, name)) {
-			branches = append(branches, name)
-		}
-	}
-	slices.Sort(branches)
 	for _, name := range branches {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -184,6 +187,11 @@ type cleanupPass struct {
 	committedTopics     map[git.ID]map[string]string
 	committedTopicScans int
 	targets             map[int]cachedCleanupTarget
+	previewCandidates   []int
+	previewBatchDone    bool
+	snapshot            *store.TicketSnapshot
+	snapshotHead        git.ID
+	cleanChecks         int
 	primaryLoaded       bool
 	primary             git.Paths
 	primaryCache        *cachedWorktree
@@ -408,20 +416,154 @@ func (p *cleanupPass) store() (*store.Store, error) {
 	return p.tasks, p.storeErr
 }
 
+func (p *cleanupPass) setPreviewCandidates(entries []checkout, branches []string, matches func(int) bool) {
+	seen := make(map[int]struct{})
+	var numbers []int
+	add := func(n int) {
+		if !matches(n) {
+			return
+		}
+		if _, ok := seen[n]; ok {
+			return
+		}
+		seen[n] = struct{}{}
+		numbers = append(numbers, n)
+	}
+	for _, entry := range entries {
+		if entry.Name != "" {
+			add(taskBranchNumber(p.prefix, entry.Head.Branch))
+		}
+	}
+	for _, name := range branches {
+		add(taskBranchNumber(p.prefix, name))
+	}
+	p.previewCandidates = numbers
+}
+
 func (p *cleanupPass) destination(n int) (cleanupTarget, error) {
 	if cached, ok := p.targets[n]; ok {
 		return cached.target, cached.err
 	}
+	if !p.previewBatchDone && len(p.previewCandidates) > 0 {
+		p.previewBatchDone = true
+		p.resolvePreviewDestinations(p.previewCandidates)
+		if cached, ok := p.targets[n]; ok {
+			return cached.target, cached.err
+		}
+	}
+	p.resolvePreviewDestinations([]int{n})
+	cached := p.targets[n]
+	return cached.target, cached.err
+}
+
+func (p *cleanupPass) resolvePreviewDestinations(numbers []int) {
+	if len(numbers) == 0 {
+		return
+	}
+	if p.targets == nil {
+		p.targets = make(map[int]cachedCleanupTarget, len(numbers))
+	}
+	pending := make([]int, 0, len(numbers))
+	for _, n := range numbers {
+		if _, ok := p.targets[n]; !ok {
+			pending = append(pending, n)
+		}
+	}
+	if len(pending) == 0 {
+		return
+	}
 	tasks, err := p.store()
 	if err != nil {
-		return cleanupTarget{}, err
+		for _, n := range pending {
+			p.targets[n] = cachedCleanupTarget{err: err}
+		}
+		return
 	}
-	target, err := cleanupDestinationWithStore(tasks, p.defaultTarget, n)
-	if p.targets == nil {
-		p.targets = make(map[int]cachedCleanupTarget)
+	if len(pending) == 1 && p.snapshot == nil && len(p.targets) == 0 {
+		target, err := cleanupDestinationWithStore(tasks, p.defaultTarget, pending[0])
+		p.targets[pending[0]] = cachedCleanupTarget{target: target, err: err}
+		p.cleanChecks++
+		return
 	}
-	p.targets[n] = cachedCleanupTarget{target: target, err: err}
-	return target, err
+	head, err := tasks.Head()
+	if err != nil {
+		for _, n := range pending {
+			p.targets[n] = cachedCleanupTarget{err: err}
+		}
+		return
+	}
+	if head.Branch != store.Branch || head.ID == (git.ID{}) {
+		err := errors.New("task checkout is not on the committed tasks branch")
+		for _, n := range pending {
+			p.targets[n] = cachedCleanupTarget{err: err}
+		}
+		return
+	}
+	if p.snapshot == nil || p.snapshotHead != head.ID {
+		p.snapshot = tasks.TicketSnapshot(head.ID)
+		p.snapshotHead = head.ID
+	}
+	type foundTask struct {
+		number  int
+		task    store.Task
+		relPath string
+	}
+	results := make(map[int]cachedCleanupTarget, len(pending))
+	var found []foundTask
+	var relPaths []string
+	for _, n := range pending {
+		task, err := p.snapshot.Read(n)
+		if errors.Is(err, store.ErrTaskNotFound) {
+			results[n] = cachedCleanupTarget{target: cleanupTarget{destination: p.defaultTarget, metadata: head.ID}}
+			continue
+		}
+		if err != nil {
+			results[n] = cachedCleanupTarget{err: err}
+			continue
+		}
+		rel := tasks.RelativePath(task)
+		found = append(found, foundTask{number: n, task: task, relPath: rel})
+		relPaths = append(relPaths, rel)
+	}
+	if len(relPaths) > 0 {
+		p.cleanChecks++
+		cleanErrs := tasks.CheckClean(relPaths)
+		for _, item := range found {
+			if cleanErr := cleanErrs[item.relPath]; cleanErr != nil {
+				results[item.number] = cachedCleanupTarget{err: cleanErr}
+				continue
+			}
+			dest, err := taskDestination(item.task.Content, p.defaultTarget)
+			if err != nil {
+				results[item.number] = cachedCleanupTarget{err: err}
+				continue
+			}
+			results[item.number] = cachedCleanupTarget{target: cleanupTarget{destination: dest, metadata: head.ID}}
+		}
+	}
+	anySucceeded := false
+	for _, res := range results {
+		if res.err == nil {
+			anySucceeded = true
+			break
+		}
+	}
+	if anySucceeded {
+		current, err := tasks.Head()
+		if err == nil && current != head {
+			err = errors.New("task metadata changed during destination selection; retry")
+		}
+		if err != nil {
+			for n, res := range results {
+				if res.err == nil {
+					results[n] = cachedCleanupTarget{err: err}
+				}
+			}
+		}
+	}
+	for n, res := range results {
+		p.targets[n] = res
+	}
 }
 
 func (p *cleanupPass) requireUnrecordedDestination(ref string) error {

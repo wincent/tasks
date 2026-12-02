@@ -86,7 +86,7 @@ func (s *Session) MoveTasks(prefix Prefix, numbers []int, archive bool) ([]Task,
 	if err != nil {
 		return nil, err
 	}
-	snap := tasks.newTicketSnapshot(head.ID)
+	snap := tasks.TicketSnapshot(head.ID)
 	selected := make([]Task, 0, len(numbers))
 	for _, number := range numbers {
 		task, err := snap.read(tasks.Prefix, number, true, false)

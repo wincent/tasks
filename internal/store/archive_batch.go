@@ -46,7 +46,7 @@ type archiveTicket struct {
 
 func (store *Store) PlanArchive(head git.ID, selected []Task, updates map[int]TaskUpdate) (ArchivePlan, error) {
 	plan := ArchivePlan{prefix: store.Prefix}
-	snap := store.newTicketSnapshot(head)
+	snap := store.TicketSnapshot(head)
 	for _, task := range selected {
 		entry, err := snap.committedEntry(store.RelativePath(task))
 		if err != nil {
@@ -93,7 +93,7 @@ func (s *Session) ArchiveTasks(plan ArchivePlan) ([]Task, error) {
 	if err != nil {
 		return nil, err
 	}
-	snap := tasks.newTicketSnapshot(head.ID)
+	snap := tasks.TicketSnapshot(head.ID)
 	selected := make([]Task, 0, len(plan.tickets))
 	var needHistory []int
 	for _, ticket := range plan.tickets {

@@ -15,8 +15,7 @@ static int history_prefix_cmp(const git_tree_entry *entry, const char *prefix, s
  return (git_tree_entry_type(entry) == GIT_OBJECT_TREE ? '/' : 0) - (unsigned char)prefix[len];
 }
 
-static size_t history_find_record(const git_tree_entry **out, git_tree *tree,
- const char *prefix, size_t n) {
+static size_t history_prefix_lower_bound(git_tree *tree, const char *prefix, size_t n) {
  size_t count = git_tree_entrycount(tree);
  size_t lo = 0, hi = count;
  while (lo < hi) {
@@ -26,18 +25,38 @@ static size_t history_find_record(const git_tree_entry **out, git_tree *tree,
   else
    hi = mid;
  }
- for (; lo < count; lo++) {
-  const git_tree_entry *entry = git_tree_entry_byindex(tree, lo);
-  if (history_prefix_cmp(entry, prefix, n)) break;
+ return lo;
+}
+
+static const git_tree_entry *history_next_record(git_tree *tree, size_t *index,
+ const char *prefix, size_t n) {
+ size_t count = git_tree_entrycount(tree);
+ for (size_t i = *index; i < count; i++) {
+  const git_tree_entry *entry = git_tree_entry_byindex(tree, i);
+  if (history_prefix_cmp(entry, prefix, n)) {
+   *index = count;
+   return NULL;
+  }
   const char *name = git_tree_entry_name(entry) + n;
   size_t len = strlen(name);
   // Match the rest of the ticket filename: .+\.md (no linefeed).
   if (len <= 3 || memcmp(name + len - 3, ".md", 3) || strchr(name, '\n'))
    continue;
-  if (*out) return 2;
-  *out = entry;
+  *index = i + 1;
+  return entry;
  }
- return *out ? 1 : 0;
+ *index = count;
+ return NULL;
+}
+
+static size_t history_find_record(const git_tree_entry **out, git_tree *tree,
+ const char *prefix, size_t n) {
+ size_t idx = history_prefix_lower_bound(tree, prefix, n);
+ const git_tree_entry *first = history_next_record(tree, &idx, prefix, n);
+ if (!first) return 0;
+ *out = first;
+ if (history_next_record(tree, &idx, prefix, n)) return 2;
+ return 1;
 }
 
 typedef struct {
@@ -342,4 +361,90 @@ func (r *Repository) HistoryRecords(root ID, requests []HistoryRecordRequest) ([
 		return nil, err
 	}
 	return results, nil
+}
+
+// TreeTicketEntries returns all committed tree entries matching prefix
+// ("PREFIX-N ") and a nonempty ".md" title in the root of revision and, when
+// bucket is nonempty, in the specified literal archive bucket directory.
+// Returned TreeEntry.Name values are slash-separated paths relative to the
+// repository root. Unlike HistoryRecord, duplicate matches and non-regular
+// modes are returned to the caller so single-ticket reads preserve exact
+// duplicate counts and mode diagnostics without loading unrelated entries.
+func (r *Repository) TreeTicketEntries(revision ID, bucket, prefix string) ([]TreeEntry, error) {
+	if bucket != "" {
+		if err := literalPath(bucket); err != nil {
+			return nil, err
+		}
+	}
+	var result []TreeEntry
+	err := r.callNative("look up committed ticket entries", false, func(repo *C.git_repository) error {
+		p, err := cstring(prefix)
+		if err != nil {
+			return err
+		}
+		defer free(p)
+		rootTree, err := commitTree(repo, revision)
+		if err != nil {
+			return err
+		}
+		defer C.git_tree_free(rootTree)
+
+		collect := func(tree *C.git_tree, dir string) {
+			idx := C.history_prefix_lower_bound(tree, p, C.size_t(len(prefix)))
+			for {
+				entry := C.history_next_record(tree, &idx, p, C.size_t(len(prefix)))
+				if entry == nil {
+					break
+				}
+				name := C.GoString(C.git_tree_entry_name(entry))
+				if dir != "" {
+					name = dir + "/" + name
+				}
+				result = append(result, TreeEntry{
+					Name: name,
+					ID:   objectID(C.git_tree_entry_id(entry)),
+					Mode: uint32(C.git_tree_entry_filemode_raw(entry)),
+				})
+			}
+		}
+
+		collect(rootTree, "")
+		if bucket == "" {
+			return nil
+		}
+
+		dir := rootTree
+		var path string
+		for part := range strings.SplitSeq(bucket, "/") {
+			if path == "" {
+				path = part
+			} else {
+				path += "/" + part
+			}
+			name, err := cstring(part)
+			if err != nil {
+				return err
+			}
+			entry := C.git_tree_entry_byname(dir, name)
+			free(name)
+			if entry == nil {
+				return nil
+			}
+			if C.git_tree_entry_filemode_raw(entry) != 0040000 {
+				if path == "archive" {
+					return fmt.Errorf("archive directory is obstructed in tasks: %s", path)
+				}
+				return fmt.Errorf("expected a directory in the committed tree: %q", path)
+			}
+			var child *C.git_tree
+			if err := nativeError("lookup subtree", C.git_tree_lookup(&child, repo, C.git_tree_entry_id(entry))); err != nil {
+				return err
+			}
+			defer C.git_tree_free(child)
+			dir = child
+		}
+		collect(dir, bucket)
+		return nil
+	})
+	return result, err
 }

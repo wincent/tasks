@@ -152,7 +152,7 @@ type newPathState struct {
 	indexEntries []git.IndexEntry
 	haveIndex    bool
 	checkedDirs  map[string]bool
-	snapshot     *ticketSnapshot
+	snapshot     *TicketSnapshot
 }
 
 func loadSortedIndexEntries(repo *git.Repository) ([]git.IndexEntry, error) {

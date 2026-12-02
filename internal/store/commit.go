@@ -81,6 +81,100 @@ func (store *Store) RequireClean(names ...string) error {
 	return store.cleanSelected(names)
 }
 
+// CheckClean validates each selected metadata path in a single batched pass
+// and returns any per-path validation, cleanliness, or index-flag error
+// without failing unaffected paths. Like RequireClean, this is not a
+// transferable cleanliness receipt.
+func (store *Store) CheckClean(names []string) map[string]error {
+	errs := make(map[string]error)
+	if len(names) == 0 {
+		return errs
+	}
+	unique := make([]string, 0, len(names))
+	seen := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		unique = append(unique, name)
+	}
+	if store.prospective {
+		if err := store.Repository.WithProspectiveWorktree("tasks", Branch, func(view *git.Repository) error {
+			if err := view.ValidateIndexPaths(unique); err != nil {
+				for _, name := range unique {
+					if pathErr := view.ValidateIndexPaths([]string{name}); pathErr != nil {
+						errs[name] = pathErr
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			for _, name := range unique {
+				errs[name] = err
+			}
+		}
+		return errs
+	}
+
+	valid := unique
+	if err := store.Repository.ValidateWorktreePaths(unique); err != nil {
+		valid = make([]string, 0, len(unique))
+		for _, name := range unique {
+			if pathErr := store.Repository.ValidateWorktreePaths([]string{name}); pathErr != nil {
+				errs[name] = pathErr
+			} else {
+				valid = append(valid, name)
+			}
+		}
+	}
+	if len(valid) == 0 {
+		return errs
+	}
+	if err := store.noOperation(); err != nil {
+		for _, name := range valid {
+			errs[name] = err
+		}
+		return errs
+	}
+	changes, flagged, err := store.Repository.StatusAndIndexFlags(valid, true)
+	if err != nil {
+		for _, name := range valid {
+			if pathErr := store.cleanSelectedStatus([]string{name}); pathErr != nil {
+				errs[name] = pathErr
+			}
+		}
+		return errs
+	}
+	selected := make(map[string]bool, len(valid))
+	for _, name := range valid {
+		selected[name] = true
+	}
+	for _, change := range changes {
+		if selected[change.Path] && errs[change.Path] == nil {
+			errs[change.Path] = manualChangesError(store.Path, change.Path)
+		}
+	}
+	for _, entry := range flagged {
+		if selected[entry.Path] && errs[entry.Path] == nil && hasSafetyIndexFlag(entry) {
+			errs[entry.Path] = indexFlagsError(entry.Path)
+		}
+	}
+	return errs
+}
+
+func manualChangesError(root, path string) error {
+	return fmt.Errorf("manual changes to %s; commit or move those changes before retrying", filepath.Join(root, path))
+}
+
+func indexFlagsError(path string) error {
+	return fmt.Errorf("task index flags or conflict hide local state: %s", path)
+}
+
+func hasSafetyIndexFlag(entry git.IndexEntry) bool {
+	return entry.AssumeValid || entry.SkipWorktree || entry.IntentToAdd || entry.Stage != 0
+}
+
 func (store *Store) cleanSelected(names []string) error {
 	// Check the complete selection before status inspection or any index,
 	// object, content or reference preparation. Do not reject unrelated paths.
@@ -93,6 +187,10 @@ func (store *Store) cleanSelected(names []string) error {
 	if len(names) == 0 {
 		return nil
 	}
+	return store.cleanSelectedStatus(names)
+}
+
+func (store *Store) cleanSelectedStatus(names []string) error {
 	selected := make(map[string]bool, len(names))
 	for _, name := range names {
 		selected[name] = true
@@ -103,12 +201,12 @@ func (store *Store) cleanSelected(names []string) error {
 	}
 	for _, change := range changes {
 		if selected[change.Path] {
-			return fmt.Errorf("manual changes to %s; commit or move those changes before retrying", filepath.Join(store.Path, change.Path))
+			return manualChangesError(store.Path, change.Path)
 		}
 	}
 	for _, entry := range flagged {
-		if entry.AssumeValid || entry.SkipWorktree || entry.IntentToAdd || entry.Stage != 0 {
-			return fmt.Errorf("task index flags or conflict hide local state: %s", entry.Path)
+		if hasSafetyIndexFlag(entry) {
+			return indexFlagsError(entry.Path)
 		}
 	}
 	return nil
@@ -174,7 +272,7 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 		var paths newPathState
 		if len(options.moves) != 0 {
 			paths.checkedDirs = make(map[string]bool)
-			paths.snapshot = store.newTicketSnapshot(head.ID)
+			paths.snapshot = store.TicketSnapshot(head.ID)
 			var indexedTickets map[ticketKey][]string
 			for _, move := range options.moves {
 				if err := move.check(store, head.ID, &paths, &indexedTickets); err != nil {
@@ -183,7 +281,7 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 			}
 		}
 		if options.rename != nil {
-			paths.snapshot = store.newTicketSnapshot(head.ID)
+			paths.snapshot = store.TicketSnapshot(head.ID)
 			if err := options.rename.check(store, head.ID, &paths); err != nil {
 				return err
 			}

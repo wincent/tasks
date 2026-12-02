@@ -156,7 +156,7 @@ func TestTicketSnapshotScansEachTouchedDirectoryOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snap := tasks.newTicketSnapshot(head.ID)
+	snap := tasks.TicketSnapshot(head.ID)
 
 	// Read 20 tickets spanning root, archive/0, and archive/1000 (not archive/2000).
 	targets := []int{1, 2, 3, 4, 5, 11, 12, 13, 14, 15, 1001, 1002, 1003, 1006, 1007, 1008}
@@ -208,7 +208,7 @@ func TestTicketSnapshotScansEachTouchedDirectoryOnce(t *testing.T) {
 	if err := os.Remove(deletedPath); err != nil {
 		t.Fatal(err)
 	}
-	freshSnap := tasks.newTicketSnapshot(head.ID)
+	freshSnap := tasks.TicketSnapshot(head.ID)
 	if _, err := freshSnap.read("EXAMPLE", 1, true, false); err == nil || !strings.Contains(err.Error(), "missing from the shared checkout") {
 		t.Fatalf("expected missing-checkout error, got %v", err)
 	}

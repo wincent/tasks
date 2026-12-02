@@ -1,9 +1,12 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -851,5 +854,430 @@ func TestScanAndReadFilesystemEntriesRejectFIFOAndSymlinks(t *testing.T) {
 				t.Fatalf("Scan(true) with %s returned os.ErrNotExist: %v", tc.name, err)
 			}
 		})
+	}
+}
+
+func TestParseTicketBaseMatchesRegex(t *testing.T) {
+	t.Parallel()
+	samples := []string{
+		"",
+		".md",
+		" .md",
+		"EXAMPLE-1 Title.md",
+		"A-1 x.md",
+		"A9-100 a b c.md",
+		"EXAMPLE-0 Title.md",
+		"EXAMPLE-01 Title.md",
+		"9A-1 Title.md",
+		"example-1 Title.md",
+		"EXAMPLE-1 .md",
+		"EXAMPLE-1  .md",
+		"EXAMPLE-1 a\nb.md",
+		"EXAMPLE-1 a\rb.md",
+		"EXAMPLE-999999999999999999999999999 Title.md",
+		"EXAMPLE-1.md",
+		"EXAMPLE-1 Title.md ",
+		"EXAMPLE-1 Title.txt",
+		"EXAMPLE--1 Title.md",
+		"EXAMPLE-1-2 Title.md",
+		"EXAMPLE-1 ",
+		"EXAMPLE-1 Café/slash\u2215ok.md",
+	}
+	for _, base := range samples {
+		match := ticketName.FindStringSubmatch(base)
+		var wantOK bool
+		var wantPrefix Prefix
+		var wantNum int
+		var wantTitle string
+		if match != nil {
+			if n, err := strconv.Atoi(match[2]); err == nil {
+				wantOK = true
+				wantPrefix = Prefix(match[1])
+				wantNum = n
+				wantTitle = match[3]
+			}
+		}
+		gotPrefix, gotNum, gotTitle, gotOK := parseTicketBase(base)
+		if gotOK != wantOK || gotPrefix != wantPrefix || gotNum != wantNum || gotTitle != wantTitle {
+			t.Errorf("parseTicketBase(%q) = (%q, %d, %q, %v), want (%q, %d, %q, %v)",
+				base, gotPrefix, gotNum, gotTitle, gotOK, wantPrefix, wantNum, wantTitle, wantOK)
+		}
+	}
+}
+
+func TestReadAndSnapshotErrorParity(t *testing.T) {
+	t.Parallel()
+
+	t.Run("checkout", func(t *testing.T) {
+		t.Parallel()
+		repo, tasks, _ := fixture(t)
+		tasks.Prefix = "EXAMPLE"
+		for key, value := range map[string]string{"user.name": signature.Name, "user.email": signature.Email} {
+			if err := repo.SetLocalConfig(key, value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ctx := context.Background()
+		if _, err := commitTestFiles(ctx, repo, map[string][]byte{
+			"EXAMPLE-1 Root.md":      []byte("# EXAMPLE-1: Root\n\nStatus: open\n"),
+			"EXAMPLE-2 Archived.md":  []byte("# EXAMPLE-2: Archived\n\nStatus: merged\n"),
+			"EXAMPLE-3 Deleted.md":   []byte("# EXAMPLE-3: Deleted\n\nStatus: open\n"),
+			"EXAMPLE-4 Renamed.md":   []byte("# EXAMPLE-4: Renamed\n\nStatus: open\n"),
+			"EXAMPLE-5 DupA.md":      []byte("# EXAMPLE-5: DupA\n\nStatus: open\n"),
+			"EXAMPLE-1001 Bucket.md": []byte("# EXAMPLE-1001: Bucket\n\nStatus: merged\n"),
+		}, options()); err != nil {
+			t.Fatal(err)
+		}
+		withSession(t, repo, func(s *Session) {
+			if _, err := s.MoveTasks("EXAMPLE", []int{2, 1001}, true); err != nil {
+				t.Fatal(err)
+			}
+		})
+
+		// Local mutations to exercise every error branch:
+		// 3: committed in root, deleted locally.
+		if err := os.Remove(filepath.Join(tasks.Path, "EXAMPLE-3 Deleted.md")); err != nil {
+			t.Fatal(err)
+		}
+		// 4: committed in root, replaced locally with a different filename.
+		if err := os.Remove(filepath.Join(tasks.Path, "EXAMPLE-4 Renamed.md")); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(tasks.Path, "EXAMPLE-4 Local.md"), []byte("# EXAMPLE-4: Local\n\nStatus: open\n"))
+		// 5: duplicated across root and archive/0 locally.
+		mustWrite(t, filepath.Join(tasks.Path, "EXAMPLE-5 DupB.md"), []byte("# EXAMPLE-5: DupB\n\nStatus: open\n"))
+		mustWrite(t, filepath.Join(tasks.Path, "archive", "0", "EXAMPLE-5 DupC.md"), []byte("# EXAMPLE-5: DupC\n\nStatus: open\n"))
+
+		head, err := tasks.Head()
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap := tasks.TicketSnapshot(head.ID)
+
+		for _, n := range []int{1, 2, 3, 4, 5, 1001, 999} {
+			gotDirect, errDirect := tasks.Read(n)
+			gotSnap, errSnap := snap.Read(n)
+			if !reflect.DeepEqual(gotDirect, gotSnap) || (errDirect == nil) != (errSnap == nil) || (errDirect != nil && errDirect.Error() != errSnap.Error()) {
+				t.Fatalf("Read(%d) mismatch:\n direct = (%+v, %v)\n snap   = (%+v, %v)", n, gotDirect, errDirect, gotSnap, errSnap)
+			}
+
+			gotDispDirect, errDispDirect := tasks.ReadForDisplay(n)
+			gotDispSnap, errDispSnap := snap.ReadForDisplay(n)
+			if !reflect.DeepEqual(gotDispDirect, gotDispSnap) || (errDispDirect == nil) != (errDispSnap == nil) || (errDispDirect != nil && errDispDirect.Error() != errDispSnap.Error()) {
+				t.Fatalf("ReadForDisplay(%d) mismatch:\n direct = (%+v, %v)\n snap   = (%+v, %v)", n, gotDispDirect, errDispDirect, gotDispSnap, errDispSnap)
+			}
+
+			gotWorkDirect, errWorkDirect := tasks.ReadWorking(n)
+			gotWorkSnap, errWorkSnap := snap.ReadWorking(n)
+			if !reflect.DeepEqual(gotWorkDirect, gotWorkSnap) || (errWorkDirect == nil) != (errWorkSnap == nil) || (errWorkDirect != nil && errWorkDirect.Error() != errWorkSnap.Error()) {
+				t.Fatalf("ReadWorking(%d) mismatch:\n direct = (%+v, %v)\n snap   = (%+v, %v)", n, gotWorkDirect, errWorkDirect, gotWorkSnap, errWorkSnap)
+			}
+		}
+
+		// Verify exact error semantics for each failure mode.
+		if _, err := tasks.Read(3); err == nil || !strings.Contains(err.Error(), "EXAMPLE-3 Deleted.md is missing from the shared checkout") {
+			t.Fatalf("Read(3) = %v", err)
+		}
+		if _, err := tasks.Read(4); err == nil || !strings.Contains(err.Error(), "ambiguous EXAMPLE-4: EXAMPLE-4 Renamed.md is committed but missing from the shared checkout") {
+			t.Fatalf("Read(4) = %v", err)
+		}
+		if task4, err := tasks.ReadForDisplay(4); err != nil || task4.Title != "Local" {
+			t.Fatalf("ReadForDisplay(4) = (%+v, %v), want Local", task4, err)
+		}
+		if _, err := tasks.Read(5); err == nil || !strings.Contains(err.Error(), "expected one EXAMPLE-5 task in the shared store; found 3") {
+			t.Fatalf("Read(5) = %v", err)
+		}
+		if _, err := tasks.Read(999); !errors.Is(err, ErrTaskNotFound) {
+			t.Fatalf("Read(999) = %v, want ErrTaskNotFound", err)
+		}
+		if _, err := tasks.ReadWorking(2); err == nil || !strings.Contains(err.Error(), "is archived") {
+			t.Fatalf("ReadWorking(2) = %v", err)
+		}
+		// Snapshot should have scanned only root, archive/0, and archive/1000 once each.
+		if snap.workingScans != 3 || snap.committedScans != 3 {
+			t.Fatalf("snapshot scans = (working=%d, committed=%d), want (3, 3)", snap.workingScans, snap.committedScans)
+		}
+	})
+
+	t.Run("prospective-duplicates-nonregular-and-obstructions", func(t *testing.T) {
+		t.Parallel()
+		repo := emptyRepository(t)
+		writeBlob := func(body string) git.ID {
+			id, err := repo.WriteBlob([]byte(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return id
+		}
+		writeTree := func(entries ...git.TreeEntry) git.ID {
+			id, err := repo.WriteTree(entries)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return id
+		}
+		b1 := writeBlob("# EXAMPLE-1: Root\n\nStatus: open\n")
+		b2 := writeBlob("# EXAMPLE-2: Archived\n\nStatus: merged\n")
+		b3 := writeBlob("# EXAMPLE-3: Dup\n\nStatus: open\n")
+		bSym := writeBlob("EXAMPLE-1 Root.md")
+
+		bucket0 := writeTree(
+			git.TreeEntry{Name: "EXAMPLE-2 Archived.md", ID: b2, Mode: 0100644},
+			git.TreeEntry{Name: "EXAMPLE-3 Dup.md", ID: b3, Mode: 0100644},
+		)
+		archiveTree := writeTree(
+			git.TreeEntry{Name: "0", ID: bucket0, Mode: 0040000},
+			git.TreeEntry{Name: "1000", ID: b1, Mode: 0100644}, // obstructed bucket
+		)
+		rootTree := writeTree(
+			git.TreeEntry{Name: "EXAMPLE-1 Root.md", ID: b1, Mode: 0100644},
+			git.TreeEntry{Name: "EXAMPLE-3 Dup.md", ID: b3, Mode: 0100644},
+			git.TreeEntry{Name: "EXAMPLE-4 Link.md", ID: bSym, Mode: 0120000},
+			git.TreeEntry{Name: "archive", ID: archiveTree, Mode: 0040000},
+		)
+		commit, err := repo.WriteCommit(rootTree, nil, signature, signature, "seed\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		publish(t, repo, Branch, commit, git.ID{})
+
+		tasks, err := Inspect(repo, "EXAMPLE")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tasks.Close()
+		if !tasks.Prospective() {
+			t.Fatal("expected prospective store")
+		}
+		head, err := tasks.Head()
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap := tasks.TicketSnapshot(head.ID)
+
+		for _, n := range []int{1, 2, 3, 4, 999, 1001} {
+			gotDirect, errDirect := tasks.Read(n)
+			gotSnap, errSnap := snap.Read(n)
+			if !reflect.DeepEqual(gotDirect, gotSnap) || (errDirect == nil) != (errSnap == nil) || (errDirect != nil && errDirect.Error() != errSnap.Error()) {
+				t.Fatalf("prospective Read(%d) mismatch:\n direct = (%+v, %v)\n snap   = (%+v, %v)", n, gotDirect, errDirect, gotSnap, errSnap)
+			}
+		}
+		if _, err := tasks.Read(3); err == nil || !strings.Contains(err.Error(), "found 2") {
+			t.Fatalf("prospective Read(3) = %v, want found 2", err)
+		}
+		if _, err := tasks.Read(4); err == nil || !strings.Contains(err.Error(), "task must be a regular file") {
+			t.Fatalf("prospective Read(4) = %v, want regular file error", err)
+		}
+		if _, err := tasks.Read(1001); err == nil || !strings.Contains(err.Error(), `expected a directory in the committed tree: "archive/1000"`) {
+			t.Fatalf("prospective Read(1001) = %v, want obstructed bucket error", err)
+		}
+
+		// Obstructed top-level archive in committed tree.
+		obstructedTree := writeTree(
+			git.TreeEntry{Name: "EXAMPLE-1 Root.md", ID: b1, Mode: 0100644},
+			git.TreeEntry{Name: "archive", ID: b1, Mode: 0100644},
+		)
+		obsCommit, err := repo.WriteCommit(obstructedTree, []git.ID{commit}, signature, signature, "obstruct archive\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		publish(t, repo, Branch, obsCommit, commit)
+		obsTasks, err := Inspect(repo, "EXAMPLE")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer obsTasks.Close()
+		if _, err := obsTasks.Read(1); err == nil || !strings.Contains(err.Error(), "archive directory is obstructed in tasks: archive") {
+			t.Fatalf("obstructed archive Read(1) = %v", err)
+		}
+		// ReadLatest ignores archive, so it still succeeds despite obstructed archive.
+		if latest, err := obsTasks.ReadLatest(); err != nil || latest.Number != 1 {
+			t.Fatalf("obstructed archive ReadLatest() = (%+v, %v), want EXAMPLE-1", latest, err)
+		}
+	})
+}
+
+func TestCheckCleanBatchParityAndIsolation(t *testing.T) {
+	t.Parallel()
+	repo := emptyRepository(t)
+	for key, value := range map[string]string{"user.name": signature.Name, "user.email": signature.Email} {
+		if err := repo.SetLocalConfig(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedLocalTasks(t, repo)
+
+	var tasksPath, tasksGitDir string
+	withSession(t, repo, func(session *Session) {
+		opened, err := session.Ensure()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tasksPath = opened.Path
+		tasksGitDir = opened.Paths.GitDir
+		opened.Close()
+
+		files := map[string][]byte{
+			"EXAMPLE-1 Clean.md":         []byte("# EXAMPLE-1: Clean\n\nStatus: open\n"),
+			"EXAMPLE-2 Dirty.md":         []byte("# EXAMPLE-2: Dirty\n\nStatus: open\n"),
+			"EXAMPLE-3 Staged.md":        []byte("# EXAMPLE-3: Staged\n\nStatus: open\n"),
+			"EXAMPLE-4 AssumeValid.md":   []byte("# EXAMPLE-4: AssumeValid\n\nStatus: open\n"),
+			"EXAMPLE-5 SkipWorktree.md":  []byte("# EXAMPLE-5: SkipWorktree\n\nStatus: open\n"),
+			"EXAMPLE-6 ArchivedClean.md": []byte("# EXAMPLE-6: ArchivedClean\n\nStatus: merged\n"),
+			"EXAMPLE-7 ArchivedDirty.md": []byte("# EXAMPLE-7: ArchivedDirty\n\nStatus: merged\n"),
+			"EXAMPLE-8 Filtered.md":      []byte("# EXAMPLE-8: Filtered\n\nStatus: open\n"),
+			"EXAMPLE-99 Unrelated.md":    []byte("# EXAMPLE-99: Unrelated\n\nStatus: open\n"),
+		}
+		if _, err := session.CommitFiles(files, CommitOptions{Signature: signature, Message: "seed"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := session.MoveTasks("EXAMPLE", []int{6, 7}, true); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	tasks, err := Inspect(repo, "EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tasks.Close()
+
+	// Create diverse working-tree and index states.
+	mustWrite(t, filepath.Join(tasksPath, "EXAMPLE-2 Dirty.md"), []byte("# EXAMPLE-2: Dirty\n\nStatus: active\n"))
+	mustWrite(t, filepath.Join(tasksPath, "EXAMPLE-3 Staged.md"), []byte("# EXAMPLE-3: Staged\n\nStatus: active\n"))
+	stageIndexFile(t, tasks, "EXAMPLE-3 Staged.md")
+	runStoreGit(t, tasksPath, "update-index", "--assume-unchanged", "EXAMPLE-4 AssumeValid.md")
+	runStoreGit(t, tasksPath, "update-index", "--skip-worktree", "EXAMPLE-5 SkipWorktree.md")
+	mustWrite(t, filepath.Join(tasksPath, "archive", "0", "EXAMPLE-7 ArchivedDirty.md"), []byte("# EXAMPLE-7: ArchivedDirty\n\nStatus: closed\n"))
+	mustWrite(t, filepath.Join(tasksPath, "EXAMPLE-10 Untracked.md"), []byte("# EXAMPLE-10: Untracked\n\nStatus: open\n"))
+	mustWrite(t, filepath.Join(tasksPath, ".gitignore"), []byte("EXAMPLE-11 Ignored.md\n"))
+	mustWrite(t, filepath.Join(tasksPath, "EXAMPLE-11 Ignored.md"), []byte("# EXAMPLE-11: Ignored\n\nStatus: open\n"))
+	// Dirty unrelated ticket must not affect selected paths.
+	mustWrite(t, filepath.Join(tasksPath, "EXAMPLE-99 Unrelated.md"), []byte("# EXAMPLE-99: Unrelated\n\nStatus: blocked\n"))
+
+	// Unreadable directory under storage/ must not break CheckClean.
+	storageHidden := filepath.Join(tasksPath, "storage", "EXAMPLE-1", "hidden")
+	if err := os.MkdirAll(storageHidden, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(storageHidden, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(storageHidden, 0700) })
+
+	selected := []string{
+		"EXAMPLE-1 Clean.md",
+		"EXAMPLE-2 Dirty.md",
+		"EXAMPLE-3 Staged.md",
+		"EXAMPLE-4 AssumeValid.md",
+		"EXAMPLE-5 SkipWorktree.md",
+		"archive/0/EXAMPLE-6 ArchivedClean.md",
+		"archive/0/EXAMPLE-7 ArchivedDirty.md",
+		"EXAMPLE-8 Filtered.md",
+		"EXAMPLE-10 Untracked.md",
+		"EXAMPLE-11 Ignored.md",
+	}
+
+	assertParity := func(label string) {
+		t.Helper()
+		batch := tasks.CheckClean(selected)
+		for _, path := range selected {
+			want := tasks.RequireClean(path)
+			got := batch[path]
+			if (got == nil) != (want == nil) || (want != nil && got.Error() != want.Error()) {
+				t.Fatalf("%s path %q: CheckClean=%v, RequireClean=%v", label, path, got, want)
+			}
+		}
+	}
+
+	assertParity("without-filter")
+	if err := tasks.CheckClean(selected)["EXAMPLE-1 Clean.md"]; err != nil {
+		t.Fatalf("clean root ticket rejected: %v", err)
+	}
+	if err := tasks.CheckClean(selected)["archive/0/EXAMPLE-6 ArchivedClean.md"]; err != nil {
+		t.Fatalf("clean archived ticket rejected: %v", err)
+	}
+
+	// External filter on EXAMPLE-8 isolates the validation error to EXAMPLE-8
+	// without failing clean paths or altering dirty/flagged errors on others.
+	attrPath := filepath.Join(tasksPath, ".gitattributes")
+	mustWrite(t, attrPath, []byte("EXAMPLE-8* filter=custom\n"))
+	if err := repo.SetLocalConfig("filter.custom.clean", "never-run"); err != nil {
+		t.Fatal(err)
+	}
+	assertParity("with-external-filter")
+	if err := tasks.CheckClean(selected)["EXAMPLE-8 Filtered.md"]; err == nil || !strings.Contains(err.Error(), "external filter") {
+		t.Fatalf("expected external filter error on EXAMPLE-8, got %v", err)
+	}
+	if err := tasks.CheckClean(selected)["EXAMPLE-1 Clean.md"]; err != nil {
+		t.Fatalf("clean ticket affected by sibling filter error: %v", err)
+	}
+
+	// Operation marker (MERGE_HEAD) fails all non-filter-rejected paths while
+	// preserving filter error precedence on EXAMPLE-8.
+	mergeHead := filepath.Join(tasksGitDir, "MERGE_HEAD")
+	head, err := tasks.Head()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, mergeHead, []byte(head.ID.String()+"\n"))
+	assertParity("with-merge-head")
+	if err := os.Remove(mergeHead); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(attrPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Prospective store CheckClean isolates external filter to the affected path.
+	prospRepo := emptyRepository(t)
+	if err := prospRepo.SetLocalConfig("filter.custom.clean", "never-run"); err != nil {
+		t.Fatal(err)
+	}
+	seed := seedLocalTasks(t, prospRepo)
+	bClean, err := prospRepo.WriteBlob([]byte("# EXAMPLE-1: Clean\n\nStatus: open\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bFilt, err := prospRepo.WriteBlob([]byte("# EXAMPLE-2: Filtered\n\nStatus: open\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bAttr, err := prospRepo.WriteBlob([]byte("EXAMPLE-2* filter=custom\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := prospRepo.EditTree(seed, []git.TreeEdit{
+		{Path: "EXAMPLE-1 Clean.md", ID: bClean, Mode: 0100644},
+		{Path: "EXAMPLE-2 Filtered.md", ID: bFilt, Mode: 0100644},
+		{Path: ".gitattributes", ID: bAttr, Mode: 0100644},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prospCommit, err := prospRepo.WriteCommit(tree, []git.ID{seed}, signature, signature, "seed prospective\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish(t, prospRepo, Branch, prospCommit, seed)
+	prospTasks, err := Inspect(prospRepo, "EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prospTasks.Close()
+	prospPaths := []string{"EXAMPLE-1 Clean.md", "EXAMPLE-2 Filtered.md"}
+	prospBatch := prospTasks.CheckClean(prospPaths)
+	for _, p := range prospPaths {
+		want := prospTasks.RequireClean(p)
+		got := prospBatch[p]
+		if (got == nil) != (want == nil) || (want != nil && got.Error() != want.Error()) {
+			t.Fatalf("prospective %q: CheckClean=%v, RequireClean=%v", p, got, want)
+		}
+	}
+	if prospBatch["EXAMPLE-1 Clean.md"] != nil {
+		t.Fatalf("prospective clean ticket rejected: %v", prospBatch["EXAMPLE-1 Clean.md"])
+	}
+	if prospBatch["EXAMPLE-2 Filtered.md"] == nil || !strings.Contains(prospBatch["EXAMPLE-2 Filtered.md"].Error(), "external filter") {
+		t.Fatalf("prospective filtered ticket = %v, want external filter error", prospBatch["EXAMPLE-2 Filtered.md"])
 	}
 }
