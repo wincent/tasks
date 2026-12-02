@@ -1,6 +1,6 @@
 # TASKS-235: Avoid stripping kernel flock from surviving child processes after state.Lock.Lend
 
-Status: open
+Status: active
 
 ## Description
 
