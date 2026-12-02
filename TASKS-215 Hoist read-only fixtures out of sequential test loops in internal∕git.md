@@ -1,6 +1,6 @@
 # TASKS-215: Hoist read-only fixtures out of sequential test loops in internal/git
 
-Status: active
+Status: merged
 
 ## Description
 
