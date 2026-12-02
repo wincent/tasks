@@ -20,6 +20,11 @@ import (
 
 type configurationEntry struct{ name, value string }
 
+func prepareEnvironmentConfiguration() (*environmentConfiguration, error) {
+	configuration, _, err := prepareEnvironmentConfigurationWithPreOpen(nil)
+	return configuration, err
+}
+
 func (r *Repository) configEntries(prefix string) ([]configurationEntry, error) {
 	all, err := r.ConfigurationEntries()
 	if err != nil {

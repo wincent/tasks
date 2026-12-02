@@ -209,7 +209,7 @@ func changedOperationPaths(repo *C.git_repository, base, target *C.git_tree) ([]
 	return paths, nil
 }
 
-func (r *Repository) changedOperationPaths(base, target ID) ([]string, error) {
+func (r *Repository) changedOperationPathsForTesting(base, target ID) ([]string, error) {
 	var paths []string
 	err := r.callNative("inspect affected paths", false, func(repo *C.git_repository) error {
 		baseTree, err := commitTree(repo, base)
@@ -489,15 +489,6 @@ func (r *Repository) WriteWorktreeBlobs(contents map[string][]byte) (map[string]
 		ids[path] = batchIDs[i]
 	}
 	return ids, nil
-}
-
-// WorktreeBlobID identifies the clean bytes without adding an object.
-func (r *Repository) WorktreeBlobID(path string, data []byte) (ID, error) {
-	ids, err := r.WorktreeBlobIDs([]WorktreeBlobInput{{Path: path, Data: data}})
-	if err != nil {
-		return ID{}, err
-	}
-	return ids[0], nil
 }
 
 // WorktreeBlobIDs identifies the clean bytes for each input under a single

@@ -534,9 +534,9 @@ func TestValidateEncodingWorktreeRejectsSymlinkFIFOAndDirectory(t *testing.T) {
 		{"directory", "dir.txt", subdir},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
-			err := repo.validateEncodingWorktreePath(tc.name, tc.full)
+			err := repo.validateEncodingWorktreePathForTesting(tc.name, tc.full)
 			if !errors.Is(err, errNotRegularFile) {
-				t.Fatalf("validateEncodingWorktreePath(%s) = %v, want errNotRegularFile", tc.label, err)
+				t.Fatalf("validateEncodingWorktreePathForTesting(%s) = %v, want errNotRegularFile", tc.label, err)
 			}
 		})
 	}

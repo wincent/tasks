@@ -12,6 +12,18 @@ import (
 	"github.com/wincent/tasks/internal/testutil"
 )
 
+func worktreeBlobID(t *testing.T, repo *Repository, path string, data []byte) ID {
+	t.Helper()
+	ids, err := repo.WorktreeBlobIDs([]WorktreeBlobInput{{Path: path, Data: data}})
+	if err != nil {
+		t.Fatalf("WorktreeBlobIDs(%q): %v", path, err)
+	}
+	if len(ids) != 1 {
+		t.Fatalf("WorktreeBlobIDs(%q): got %d ids, want 1", path, len(ids))
+	}
+	return ids[0]
+}
+
 func TestNativeExternalFilterPreflightPreservesAffectedState(t *testing.T) {
 	t.Parallel()
 	for _, command := range []string{"clean", "smudge", "process"} {
@@ -195,20 +207,14 @@ func TestWorktreeBlobIDsBatchParityAndSafety(t *testing.T) {
 		t.Fatalf("len(got) = %d, want %d", len(got), len(inputs))
 	}
 	for i, input := range inputs {
-		want, err := repo.WorktreeBlobID(input.Path, input.Data)
-		if err != nil {
-			t.Fatalf("WorktreeBlobID(%q): %v", input.Path, err)
-		}
+		want := worktreeBlobID(t, repo, input.Path, input.Data)
 		if got[i] != want {
 			t.Fatalf("input %d (%q): got %s, want %s", i, input.Path, got[i], want)
 		}
 	}
 
 	// Clean filter on CRLF text must match LF blob hash.
-	lfID, err := repo.WorktreeBlobID("plain.txt", []byte("one\ntwo\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	lfID := worktreeBlobID(t, repo, "plain.txt", []byte("one\ntwo\n"))
 	if got[1] != lfID {
 		t.Fatalf("crlf clean hash %s != LF hash %s", got[1], lfID)
 	}
@@ -293,10 +299,7 @@ func TestWriteWorktreeBlobsBatchParityAndNoOrphanBlobs(t *testing.T) {
 		"storage/10/nested.md": []byte("nested content\n"),
 	}
 	for path, data := range contents {
-		wantID, err := repo.WorktreeBlobID(path, data)
-		if err != nil {
-			t.Fatalf("WorktreeBlobID(%q): %v", path, err)
-		}
+		wantID := worktreeBlobID(t, repo, path, data)
 		if got[path] != wantID {
 			t.Fatalf("%q: got %s, want %s", path, got[path], wantID)
 		}
@@ -311,10 +314,7 @@ func TestWriteWorktreeBlobsBatchParityAndNoOrphanBlobs(t *testing.T) {
 
 	assertNoOrphanBlob := func(t *testing.T, label string, earlierData []byte, batch map[string][]byte, wantErr string) {
 		t.Helper()
-		earlierID, err := repo.WorktreeBlobID("a-valid.txt", earlierData)
-		if err != nil {
-			t.Fatalf("%s: WorktreeBlobID: %v", label, err)
-		}
+		earlierID := worktreeBlobID(t, repo, "a-valid.txt", earlierData)
 		before := testutil.SnapshotTree(t, root)
 		ids, err := repo.WriteWorktreeBlobs(batch)
 		if err == nil || (wantErr != "" && !strings.Contains(err.Error(), wantErr)) {
@@ -420,9 +420,9 @@ func TestChangedOperationPathsDeduplicatesModifiedAndHandlesTypeChanges(t *testi
 		{Path: "link-to-link", ID: writeBlob("new-target"), Mode: 0120000},
 	})
 
-	got, err := repo.changedOperationPaths(base, target)
+	got, err := repo.changedOperationPathsForTesting(base, target)
 	if err != nil {
-		t.Fatalf("changedOperationPaths: %v", err)
+		t.Fatalf("changedOperationPathsForTesting: %v", err)
 	}
 	want := []string{
 		"added.txt",
@@ -434,7 +434,7 @@ func TestChangedOperationPathsDeduplicatesModifiedAndHandlesTypeChanges(t *testi
 	}
 	sort.Strings(got)
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("changedOperationPaths = %v, want %v (no duplicates)", got, want)
+		t.Fatalf("changedOperationPathsForTesting = %v, want %v (no duplicates)", got, want)
 	}
 }
 

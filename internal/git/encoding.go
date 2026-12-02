@@ -1056,7 +1056,7 @@ func validateEncodingWorktree(repo *C.git_repository, path, full string) error {
 	return nativeError("preflight working-tree-encoding", C.task_encoding_validate_payload((*C.task_encoding_payload)(payload), input, C.size_t(len(data)), 1))
 }
 
-func (r *Repository) validateEncodingWorktreePath(path, full string) error {
+func (r *Repository) validateEncodingWorktreePathForTesting(path, full string) error {
 	return r.call("validate worktree encoding", func(repo *C.git_repository) error {
 		return validateEncodingWorktree(repo, path, full)
 	})
@@ -1198,7 +1198,7 @@ func writeWorktreeBlobsBatch(repo *C.git_repository, inputs []WorktreeBlobInput)
 	return cleanWorktreeBatch(repo, inputs, C.TASK_CLEAN_MODE_WRITE)
 }
 
-func checkPreflightLiteralPath(path string) error {
+func checkPreflightLiteralPathForTesting(path string) error {
 	p, err := cstring(path)
 	if err != nil {
 		return fmt.Errorf("expected a literal repository-relative path: %q", path)

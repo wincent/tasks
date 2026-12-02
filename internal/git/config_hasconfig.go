@@ -4,7 +4,6 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
-	"time"
 )
 
 const (
@@ -111,8 +110,6 @@ func (evaluation *hasconfigEvaluation) evaluate(sources []hasconfigSource) ([]ha
 func (evaluation *hasconfigEvaluation) evaluateEach(sources []hasconfigSource, visit func(hasconfigRecord) error) error {
 	if work := evaluation.work; work != nil {
 		work.evaluations++
-		start := time.Now()
-		defer func() { work.evaluationTime += time.Since(start) }()
 	}
 	evaluation.scan, evaluation.urls = true, nil
 	evaluation.visitedRecords, evaluation.includeExpansions = 0, 0

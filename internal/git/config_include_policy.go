@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 
 	"github.com/wincent/tasks/internal/state"
 )
@@ -315,8 +314,6 @@ func (capture *configurationFileCapture) recordWitness(w configurationFileWitnes
 func (capture *configurationFileCapture) validateWitness(w configurationFileWitness) bool {
 	if work := capture.work; work != nil {
 		work.captures++
-		start := time.Now()
-		defer func() { work.captureTime += time.Since(start) }()
 	}
 	identity, contents, resolveErr, readErr := capture.captureFile(w.path, w.noFollow)
 	if resolveErr != nil || readErr != nil || identity != w.identity {
@@ -381,8 +378,6 @@ func (capture *configurationFileCapture) borrowRecordsWithPolicy(path string, no
 	}
 	if work := capture.work; work != nil {
 		work.captures++
-		start := time.Now()
-		defer func() { work.captureTime += time.Since(start) }()
 	}
 	identity, contents, resolveErr, readErr := capture.captureFile(path, noFollow)
 	if resolveErr != nil {

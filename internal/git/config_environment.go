@@ -350,7 +350,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 	"unsafe"
 )
 
@@ -417,11 +416,6 @@ func configurationKey(key string) (string, bool) {
 		}
 	}
 	return strings.ToLower(key[:first]) + key[first:last+1] + strings.ToLower(key[last+1:]), true
-}
-
-func prepareEnvironmentConfiguration() (*environmentConfiguration, error) {
-	configuration, _, err := prepareEnvironmentConfigurationWithPreOpen(nil)
-	return configuration, err
 }
 
 func prepareEnvironmentConfigurationWithPreOpen(work *configurationWork) (*environmentConfiguration, *preOpenConfiguration, error) {
@@ -1116,8 +1110,6 @@ func (configuration *environmentConfiguration) nativeRecords(records []hasconfig
 	if work := configuration.work; work != nil {
 		work.assemblies++
 		work.nativeRecords += uint64(len(records))
-		start := time.Now()
-		defer func() { work.assemblyTime += time.Since(start) }()
 	}
 	return configurationNativeRecords(records)
 }

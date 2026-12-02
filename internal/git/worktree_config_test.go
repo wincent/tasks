@@ -211,7 +211,7 @@ func TestPreflightWorktreeLiteralPathParity(t *testing.T) {
 	}
 	for _, path := range cases {
 		want := literalPath(path)
-		got := checkPreflightLiteralPath(path)
+		got := checkPreflightLiteralPathForTesting(path)
 		if (want == nil) != (got == nil) {
 			t.Fatalf("path %q: got %v, want %v", path, got, want)
 		}
