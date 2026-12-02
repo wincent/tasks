@@ -55,6 +55,10 @@ func unlockFlockWith(fd int, flock func(int, int) error) error {
 }
 
 func probeLock(path string, mode int) (*Probe, error) {
+	return probeLockWith(path, mode, os.Lstat)
+}
+
+func probeLockWith(path string, mode int, lstat func(string) (os.FileInfo, error)) (*Probe, error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return &Probe{}, nil
@@ -74,10 +78,14 @@ func probeLock(path string, mode int) (*Probe, error) {
 	if lockErr != nil {
 		return closeError(lockErr)
 	}
-	actual, err := os.Lstat(path)
+	actual, err := lstat(path)
 	if err != nil {
 		if !held {
 			_ = unlockFlock(int(file.Fd()))
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			_ = file.Close()
+			return &Probe{}, nil
 		}
 		return closeError(err)
 	}
@@ -115,6 +123,7 @@ type LockProbeCache struct {
 	entries map[string]*cachedLockProbe
 	opens   int
 	unlock  func(int) error
+	lstat   func(string) (os.FileInfo, error)
 }
 
 // NewLockProbeCache creates an empty reusable lock probe cache.
@@ -129,6 +138,13 @@ func (c *LockProbeCache) unlockFD(fd int) error {
 	return unlockFlock(fd)
 }
 
+func (c *LockProbeCache) lstatPath(path string) (os.FileInfo, error) {
+	if c != nil && c.lstat != nil {
+		return c.lstat(path)
+	}
+	return os.Lstat(path)
+}
+
 // Held reports whether path currently has an exclusive kernel lock held.
 func (c *LockProbeCache) Held(path string) (bool, error) {
 	if c != nil {
@@ -138,7 +154,7 @@ func (c *LockProbeCache) Held(path string) (bool, error) {
 				c.delete(path)
 				return false, err
 			}
-			actual, lstatErr := os.Lstat(path)
+			actual, lstatErr := c.lstatPath(path)
 			if !held {
 				if err := c.unlockFD(int(entry.file.Fd())); err != nil {
 					c.delete(path)
@@ -184,12 +200,18 @@ func (c *LockProbeCache) Held(path string) (bool, error) {
 		file.Close()
 		return false, err
 	}
-	actual, lstatErr := os.Lstat(path)
+	actual, lstatErr := c.lstatPath(path)
 	if !held {
 		if err := c.unlockFD(int(file.Fd())); err != nil {
 			file.Close()
+			c.delete(path)
 			return false, err
 		}
+	}
+	if errors.Is(lstatErr, os.ErrNotExist) {
+		file.Close()
+		c.delete(path)
+		return false, nil
 	}
 	if lstatErr != nil {
 		file.Close()
