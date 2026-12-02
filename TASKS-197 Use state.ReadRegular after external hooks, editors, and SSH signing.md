@@ -1,6 +1,6 @@
 # TASKS-197: Use state.ReadRegular after external hooks, editors, and SSH signing
 
-Status: open
+Status: active
 
 ## Description
 
