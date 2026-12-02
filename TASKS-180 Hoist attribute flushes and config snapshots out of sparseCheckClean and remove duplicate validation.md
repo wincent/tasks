@@ -1,6 +1,6 @@
 # TASKS-180: Hoist attribute flushes and config snapshots out of sparseCheckClean and remove duplicate validation
 
-Status: open
+Status: active
 
 ## Description
 
