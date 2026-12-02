@@ -252,27 +252,64 @@ func (p *cleanupPass) checkouts() ([]checkout, error) {
 	return entries, nil
 }
 
+func (p *cleanupPass) cachePrimary(head git.Head) checkout {
+	entry := checkout{Paths: p.primary, Head: head}
+	if headInfo := statRegularHead(p.primary.GitDir); headInfo != nil {
+		cached := entry
+		cached.Head.ID = git.ID{}
+		p.primaryCache = &cachedWorktree{entry: cached, headInfo: headInfo}
+	} else {
+		p.primaryCache = nil
+	}
+	return entry
+}
+
 // freshCheckouts returns current worktree entries, reusing cached entries when
 // a worktree's HEAD file stat is unchanged. Because advancing a checked-out
 // branch updates its ref without modifying HEAD, cache hits guarantee fresh
 // Paths, Locked, Invalid, and Head.Branch, and intentionally zero Head.ID.
 // Callers that need a verified HEAD OID must re-open the checkout.
 func (p *cleanupPass) freshCheckouts() ([]checkout, error) {
+	var (
+		paths git.Paths
+		trees []git.Worktree
+		err   error
+	)
 	if !p.primaryLoaded {
-		primary, err := p.repo.PrimaryPaths()
-		if err != nil {
-			return nil, err
-		}
-		p.primary = primary
-		p.primaryLoaded = true
+		paths, trees, err = p.repo.PathsAndWorktrees()
+	} else {
+		trees, err = p.repo.Worktrees()
 	}
-	result := []checkout{}
-	if !p.primary.Bare {
+	if err != nil {
+		return nil, err
+	}
+	result := make([]checkout, 0, len(trees)+1)
+	if !p.primaryLoaded {
+		if paths.GitDir == paths.CommonDir && paths.Bare {
+			p.primary = paths
+			p.primaryLoaded = true
+		} else {
+			opened, summary, err := git.OpenCheckout(paths.CommonDir)
+			if err != nil {
+				return nil, err
+			}
+			opened.Close()
+			p.primary = summary.Paths
+			p.primaryLoaded = true
+			if !p.primary.Bare {
+				p.checkoutOpens++
+				if summary.HeadErr != nil {
+					return nil, summary.HeadErr
+				}
+				result = append(result, p.cachePrimary(summary.Head))
+			}
+		}
+	} else if !p.primary.Bare {
 		curHead := statRegularHead(p.primary.GitDir)
 		if p.primaryCache != nil && p.primaryCache.headInfo != nil && curHead != nil && state.SameVersion(p.primaryCache.headInfo, curHead) {
 			result = append(result, p.primaryCache.entry)
 		} else {
-			opened, summary, err := git.OpenCheckout(p.primary.WorkDir)
+			opened, summary, err := git.OpenCheckout(p.primary.CommonDir)
 			if err != nil {
 				return nil, err
 			}
@@ -281,20 +318,8 @@ func (p *cleanupPass) freshCheckouts() ([]checkout, error) {
 			if summary.HeadErr != nil {
 				return nil, summary.HeadErr
 			}
-			entry := checkout{Paths: p.primary, Head: summary.Head}
-			if headInfo := statRegularHead(p.primary.GitDir); headInfo != nil {
-				cached := entry
-				cached.Head.ID = git.ID{}
-				p.primaryCache = &cachedWorktree{entry: cached, headInfo: headInfo}
-			} else {
-				p.primaryCache = nil
-			}
-			result = append(result, entry)
+			result = append(result, p.cachePrimary(summary.Head))
 		}
-	}
-	trees, err := p.repo.Worktrees()
-	if err != nil {
-		return nil, err
 	}
 	nextLinked := make(map[string]cachedWorktree, len(trees))
 	for _, tree := range trees {

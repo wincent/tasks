@@ -38,43 +38,65 @@ type checkout struct {
 	Invalid string
 }
 
-func checkouts(repo *git.Repository) ([]checkout, error) {
-	result := []checkout{}
-	primary, err := repo.PrimaryPaths()
-	if err != nil {
-		return nil, err
-	}
-	if !primary.Bare {
-		opened, summary, err := git.OpenCheckout(primary.WorkDir)
+func primaryCheckout(repo *git.Repository, paths git.Paths) (checkout, bool, error) {
+	if paths.GitDir == paths.CommonDir {
+		if paths.Bare {
+			return checkout{}, false, nil
+		}
+		head, err := repo.Head()
 		if err != nil {
-			return nil, err
+			return checkout{}, false, err
 		}
-		opened.Close()
-		if summary.HeadErr != nil {
-			return nil, summary.HeadErr
-		}
-		result = append(result, checkout{Paths: primary, Head: summary.Head})
+		return checkout{Paths: paths, Head: head}, true, nil
 	}
-	trees, err := repo.Worktrees()
+	opened, summary, err := git.OpenCheckout(paths.CommonDir)
 	if err != nil {
-		return nil, err
+		return checkout{}, false, err
+	}
+	opened.Close()
+	if summary.Paths.Bare {
+		return checkout{}, false, nil
+	}
+	if summary.HeadErr != nil {
+		return checkout{}, false, summary.HeadErr
+	}
+	return checkout{Paths: summary.Paths, Head: summary.Head}, true, nil
+}
+
+func checkouts(repo *git.Repository) ([]checkout, error) {
+	_, entries, err := checkoutsWithCaller(repo)
+	return entries, err
+}
+
+func checkoutsWithCaller(repo *git.Repository) (git.Paths, []checkout, error) {
+	paths, trees, err := repo.PathsAndWorktrees()
+	if err != nil {
+		return git.Paths{}, nil, err
+	}
+	result := make([]checkout, 0, len(trees)+1)
+	primary, ok, err := primaryCheckout(repo, paths)
+	if err != nil {
+		return git.Paths{}, nil, err
+	}
+	if ok {
+		result = append(result, primary)
 	}
 	for _, tree := range trees {
 		item := checkout{Name: tree.Name, Locked: tree.Locked, Invalid: tree.InvalidReason, Paths: git.Paths{WorkDir: tree.Path}}
 		if tree.InvalidReason == "" {
 			opened, summary, err := git.OpenCheckout(tree.Path)
 			if err != nil {
-				return nil, err
+				return git.Paths{}, nil, err
 			}
 			opened.Close()
 			if summary.HeadErr != nil {
-				return nil, summary.HeadErr
+				return git.Paths{}, nil, summary.HeadErr
 			}
 			item.Paths, item.Head = summary.Paths, summary.Head
 		}
 		result = append(result, item)
 	}
-	return result, nil
+	return paths, result, nil
 }
 
 func branchStem(prefix store.Prefix, n int) string { return strings.ToLower(prefix.ID(n)) }
@@ -92,21 +114,97 @@ func taskBranchNumber(prefix store.Prefix, branch string) int {
 	return n
 }
 
-func findCheckout(repo *git.Repository, cwd string, prefix store.Prefix, n int, selected string, saved *taskSession) (checkout, error) {
-	entries, err := checkouts(repo)
+func findSelectedCheckout(repo *git.Repository, cwd string, prefix store.Prefix, n int, selected string) (checkout, error) {
+	if !filepath.IsAbs(selected) {
+		selected = filepath.Join(cwd, selected)
+	}
+	selected, err := resolvePath(selected)
 	if err != nil {
 		return checkout{}, err
 	}
-	if selected != "" {
-		if !filepath.IsAbs(selected) {
-			selected = filepath.Join(cwd, selected)
+	paths, trees, err := repo.PathsAndWorktrees()
+	if err != nil {
+		return checkout{}, err
+	}
+	for _, tree := range trees {
+		if tree.InvalidReason != "" {
+			continue
 		}
-		selected, err = resolvePath(selected)
+		path, err := resolvePath(tree.Path)
 		if err != nil {
 			return checkout{}, err
 		}
+		if path != selected {
+			continue
+		}
+		opened, summary, err := git.OpenCheckout(tree.Path)
+		if err != nil {
+			return checkout{}, err
+		}
+		opened.Close()
+		if summary.HeadErr != nil {
+			return checkout{}, summary.HeadErr
+		}
+		resolved, err := resolvePath(summary.Paths.WorkDir)
+		if err != nil {
+			return checkout{}, err
+		}
+		if resolved != selected {
+			continue
+		}
+		if taskBranchNumber(prefix, summary.Head.Branch) == n {
+			summary.Paths.WorkDir = resolved
+			return checkout{Name: tree.Name, Locked: tree.Locked, Paths: summary.Paths, Head: summary.Head}, nil
+		}
+		return checkout{}, fmt.Errorf("%s is not a registered %s checkout", selected, prefix.ID(n))
 	}
-	caller, err := repo.Paths()
+	if paths.GitDir == paths.CommonDir {
+		if !paths.Bare {
+			primaryPath, err := resolvePath(paths.WorkDir)
+			if err != nil {
+				return checkout{}, err
+			}
+			if primaryPath == selected {
+				head, err := repo.Head()
+				if err != nil {
+					return checkout{}, err
+				}
+				if taskBranchNumber(prefix, head.Branch) == n {
+					paths.WorkDir = primaryPath
+					return checkout{Paths: paths, Head: head}, nil
+				}
+			}
+		}
+	} else {
+		opened, summary, err := git.OpenCheckout(paths.CommonDir)
+		if err != nil {
+			return checkout{}, err
+		}
+		opened.Close()
+		if !summary.Paths.Bare {
+			primaryPath, err := resolvePath(summary.Paths.WorkDir)
+			if err != nil {
+				return checkout{}, err
+			}
+			if primaryPath == selected {
+				if summary.HeadErr != nil {
+					return checkout{}, summary.HeadErr
+				}
+				if taskBranchNumber(prefix, summary.Head.Branch) == n {
+					summary.Paths.WorkDir = primaryPath
+					return checkout{Paths: summary.Paths, Head: summary.Head}, nil
+				}
+			}
+		}
+	}
+	return checkout{}, fmt.Errorf("%s is not a registered %s checkout", selected, prefix.ID(n))
+}
+
+func findCheckout(repo *git.Repository, cwd string, prefix store.Prefix, n int, selected string, saved *taskSession) (checkout, error) {
+	if selected != "" {
+		return findSelectedCheckout(repo, cwd, prefix, n, selected)
+	}
+	caller, entries, err := checkoutsWithCaller(repo)
 	if err != nil {
 		return checkout{}, err
 	}
@@ -114,7 +212,7 @@ func findCheckout(repo *git.Repository, cwd string, prefix store.Prefix, n int, 
 	var mismatched string
 	for _, entry := range entries {
 		if entry.Invalid != "" {
-			if selected == "" && saved != nil && filepath.Clean(entry.Paths.WorkDir) == filepath.Clean(saved.Worktree) {
+			if saved != nil && filepath.Clean(entry.Paths.WorkDir) == filepath.Clean(saved.Worktree) {
 				mismatched = fmt.Sprintf("saved checkout %s is invalid: %s", entry.Paths.WorkDir, entry.Invalid)
 			}
 			continue
@@ -124,21 +222,16 @@ func findCheckout(repo *git.Repository, cwd string, prefix store.Prefix, n int, 
 			return checkout{}, err
 		}
 		if taskBranchNumber(prefix, entry.Head.Branch) != n {
-			if saved != nil && path == saved.Worktree && entry.Head.ID != (git.ID{}) && (saved.Branch != "" || entry.Head.Branch == "") && selected == "" {
+			if saved != nil && path == saved.Worktree && entry.Head.ID != (git.ID{}) && (saved.Branch != "" || entry.Head.Branch == "") {
 				mismatched = fmt.Sprintf("saved checkout %s is no longer on a %s branch", path, prefix.ID(n))
 			}
 			continue
 		}
 		entry.Paths.WorkDir = path
-		if selected == path || (selected == "" && caller.WorkDir == entry.Paths.WorkDir) {
+		if caller.WorkDir == entry.Paths.WorkDir {
 			return entry, nil
 		}
-		if selected == "" {
-			matches = append(matches, entry)
-		}
-	}
-	if selected != "" {
-		return checkout{}, fmt.Errorf("%s is not a registered %s checkout", selected, prefix.ID(n))
+		matches = append(matches, entry)
 	}
 	if mismatched != "" {
 		return checkout{}, fmt.Errorf("%s; switch back or use `--worktree PATH`", mismatched)
