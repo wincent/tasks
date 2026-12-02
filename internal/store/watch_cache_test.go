@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -191,23 +192,23 @@ func TestScanCacheSummariesAndInvalidation(t *testing.T) {
 	if got[0].Content != "" || got[1].Content != "" {
 		t.Fatalf("expected empty Content in summaries: %+v", got)
 	}
-	if cache.dirReads != 1 || cache.fileReads != 2 {
-		t.Fatalf("initial counts: dirReads=%d fileReads=%d, want 1/2", cache.dirReads, cache.fileReads)
+	if cache.dirReads != 1 || cache.skeletonBuilds != 1 || cache.fileReads != 2 {
+		t.Fatalf("initial counts: dirReads=%d skeletonBuilds=%d fileReads=%d, want 1/1/2", cache.dirReads, cache.skeletonBuilds, cache.fileReads)
 	}
 
-	// Unchanged rescan performs zero directory or file reads.
+	// Unchanged rescan performs zero directory reads, skeleton builds, or file reads.
 	for range 4 {
 		got, err = cache.ScanSummaries(st)
 		if err != nil || len(got) != 2 {
 			t.Fatalf("cached rescan = (%+v, %v)", got, err)
 		}
 	}
-	if cache.dirReads != 1 || cache.fileReads != 2 {
-		t.Fatalf("steady-state counts: dirReads=%d fileReads=%d, want 1/2", cache.dirReads, cache.fileReads)
+	if cache.dirReads != 1 || cache.skeletonBuilds != 1 || cache.fileReads != 2 {
+		t.Fatalf("steady-state counts: dirReads=%d skeletonBuilds=%d fileReads=%d, want 1/1/2", cache.dirReads, cache.skeletonBuilds, cache.fileReads)
 	}
 
-	// In-place edit of one file re-reads only that file (not the directory or
-	// the untouched task).
+	// In-place edit of one file re-reads only that file (not the directory,
+	// skeleton, or untouched task).
 	firstPath := filepath.Join(st.Path, "EXAMPLE-1 First.md")
 	if err := os.WriteFile(firstPath, []byte("# EXAMPLE-1: First\n\nStatus: blocked\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -219,8 +220,8 @@ func TestScanCacheSummariesAndInvalidation(t *testing.T) {
 	if len(got) != 2 || got[0].Status != "blocked" || got[1].Status != "active" {
 		t.Fatalf("after in-place edit = %+v", got)
 	}
-	if cache.dirReads != 1 || cache.fileReads != 3 {
-		t.Fatalf("after in-place edit: dirReads=%d fileReads=%d, want 1/3", cache.dirReads, cache.fileReads)
+	if cache.dirReads != 1 || cache.skeletonBuilds != 1 || cache.fileReads != 3 {
+		t.Fatalf("after in-place edit: dirReads=%d skeletonBuilds=%d fileReads=%d, want 1/1/3", cache.dirReads, cache.skeletonBuilds, cache.fileReads)
 	}
 
 	// Invalid status error is cached across steady-state ticks and cleared once
@@ -844,6 +845,247 @@ func TestScanCacheCachesHeadingTitleAndStrictValidation(t *testing.T) {
 	got, err = cache.ScanSummaries(st)
 	if err != nil || len(got) != 1 || got[0].Title != slashTitle {
 		t.Fatalf("recovered ScanSummaries = (%+v, %v); want title %q", got, err, slashTitle)
+	}
+}
+
+func TestScanCacheSkeletonParityAndInvalidation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	// Seed directory with unsorted ticket numbers, dotfiles, and ignored storage
+	// directories alongside valid tickets.
+	mustWrite(t, filepath.Join(dir, ".gitignore"), []byte("ignored\n"))
+	if err := os.Mkdir(filepath.Join(dir, archiveDirectory), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, artifactStorage), 0700); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(dir, "EXAMPLE-10 Ten.md"), []byte("# EXAMPLE-10: Ten\n\nStatus: active\n"))
+	mustWrite(t, filepath.Join(dir, "EXAMPLE-2 Two.md"), []byte("# EXAMPLE-2: Two\n\nStatus: open\n"))
+	mustWrite(t, filepath.Join(dir, "EXAMPLE-1 One.md"), []byte("# EXAMPLE-1: One\n\nStatus: blocked\n"))
+
+	st := &Store{Prefix: "EXAMPLE", Path: dir}
+	now := time.Now().Add(state.RacyStatMargin + time.Hour)
+	cache := ScanCache{now: func() time.Time { return now }}
+
+	assertParity := func(label string, s *Store) ([]Task, error) {
+		t.Helper()
+		want, wantErr := s.ScanSummaries(false)
+		got, gotErr := cache.ScanSummaries(s)
+		if (gotErr == nil) != (wantErr == nil) || (gotErr != nil && gotErr.Error() != wantErr.Error()) {
+			t.Fatalf("%s: error mismatch:\n got  = %v\n want = %v", label, gotErr, wantErr)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: tasks mismatch:\n got  = %+v\n want = %+v", label, got, want)
+		}
+		return got, gotErr
+	}
+
+	// Initial scan builds and caches the sorted skeleton.
+	got, err := assertParity("initial", st)
+	if err != nil || len(got) != 3 || got[0].Number != 1 || got[1].Number != 2 || got[2].Number != 10 {
+		t.Fatalf("initial = (%+v, %v)", got, err)
+	}
+	if cache.dirReads != 1 || cache.skeletonBuilds != 1 || cache.fileReads != 3 {
+		t.Fatalf("initial counts: dirReads=%d skeletonBuilds=%d fileReads=%d, want 1/1/3", cache.dirReads, cache.skeletonBuilds, cache.fileReads)
+	}
+
+	// Mutating the returned slice must not affect subsequent cached scans.
+	got[0].Title = "mutated"
+	for range 3 {
+		got, err = assertParity("settled-hit", st)
+		if err != nil || got[0].Title != "One" {
+			t.Fatalf("settled-hit = (%+v, %v)", got, err)
+		}
+	}
+	if cache.dirReads != 1 || cache.skeletonBuilds != 1 || cache.fileReads != 3 {
+		t.Fatalf("steady-state counts: dirReads=%d skeletonBuilds=%d fileReads=%d, want 1/1/3", cache.dirReads, cache.skeletonBuilds, cache.fileReads)
+	}
+
+	// Add static filename errors (unexpected file, invalid filename title),
+	// duplicate ticket files, AND a per-file content error simultaneously.
+	// Backdate directory mtime before mutating so SameVersion changes reliably.
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(dir, past, past); err != nil {
+		t.Fatal(err)
+	}
+	unexpectedPath := filepath.Join(dir, "unexpected.txt")
+	invalidTitlePath := filepath.Join(dir, "EXAMPLE-3 TrailingSpace .md")
+	dupAlphaPath := filepath.Join(dir, "EXAMPLE-5 Alpha.md")
+	dupBetaPath := filepath.Join(dir, "EXAMPLE-5 Beta.md")
+	twoPath := filepath.Join(dir, "EXAMPLE-2 Two.md")
+	mustWrite(t, unexpectedPath, []byte("not a ticket\n"))
+	mustWrite(t, invalidTitlePath, []byte("# EXAMPLE-3: TrailingSpace \n\nStatus: open\n"))
+	mustWrite(t, dupAlphaPath, []byte("# EXAMPLE-5: Alpha\n\nStatus: open\n"))
+	mustWrite(t, dupBetaPath, []byte("# EXAMPLE-5: Beta\n\nStatus: active\n"))
+	mustWrite(t, twoPath, []byte("# EXAMPLE-2: Two\n\nStatus: bogus\n"))
+	now = now.Add(time.Minute)
+
+	// Directory miss rebuilds skeleton; untouched settled files (1, 10) are not
+	// re-read, duplicate 5 is excluded without reading, and 2 is re-read.
+	got, err = assertParity("mixed-errors-miss", st)
+	if err == nil {
+		t.Fatal("expected errors for invalid/duplicate filenames and bad status")
+	}
+	for _, wantSub := range []string{
+		"unexpected.txt",
+		"invalid task title",
+		"duplicate EXAMPLE-5",
+		"expected exactly one Status:",
+	} {
+		if !strings.Contains(err.Error(), wantSub) {
+			t.Fatalf("mixed errors missing %q:\n%v", wantSub, err)
+		}
+	}
+	if len(got) != 2 || got[0].Number != 1 || got[1].Number != 10 {
+		t.Fatalf("mixed errors valid tasks = %+v, want [1, 10]", got)
+	}
+	if cache.dirReads != 2 || cache.skeletonBuilds != 2 || cache.fileReads != 4 {
+		t.Fatalf("after mixed errors miss: dirReads=%d skeletonBuilds=%d fileReads=%d, want 2/2/4", cache.dirReads, cache.skeletonBuilds, cache.fileReads)
+	}
+
+	// Repeated settled cache hits reuse both cached skeleton errors and cached
+	// file errors without corrupting skeleton.failures across calls.
+	for range 3 {
+		got, err = assertParity("mixed-errors-hit", st)
+		if err == nil || len(got) != 2 {
+			t.Fatalf("mixed-errors-hit = (%+v, %v)", got, err)
+		}
+	}
+	if cache.dirReads != 2 || cache.skeletonBuilds != 2 || cache.fileReads != 4 {
+		t.Fatalf("mixed-errors-hit counts: dirReads=%d skeletonBuilds=%d fileReads=%d, want 2/2/4", cache.dirReads, cache.skeletonBuilds, cache.fileReads)
+	}
+
+	// In-place edit fixes EXAMPLE-2 without invalidating the cached skeleton.
+	mustWrite(t, twoPath, []byte("# EXAMPLE-2: Two\n\nStatus: active\n"))
+	now = now.Add(time.Minute)
+	got, err = assertParity("in-place-repair", st)
+	if err == nil || len(got) != 3 || got[0].Number != 1 || got[1].Number != 2 || got[1].Status != "active" || got[2].Number != 10 {
+		t.Fatalf("in-place-repair = (%+v, %v)", got, err)
+	}
+	if strings.Contains(err.Error(), "expected exactly one Status:") {
+		t.Fatalf("repaired status error lingered: %v", err)
+	}
+	if cache.dirReads != 2 || cache.skeletonBuilds != 2 || cache.fileReads != 5 {
+		t.Fatalf("in-place-repair counts: dirReads=%d skeletonBuilds=%d fileReads=%d, want 2/2/5", cache.dirReads, cache.skeletonBuilds, cache.fileReads)
+	}
+	// Next settled hit returns the static skeleton error directly with zero reads.
+	got, err = assertParity("static-error-only-hit", st)
+	if err == nil || len(got) != 3 {
+		t.Fatalf("static-error-only-hit = (%+v, %v)", got, err)
+	}
+	if cache.dirReads != 2 || cache.skeletonBuilds != 2 || cache.fileReads != 5 {
+		t.Fatalf("static-error-only-hit counts: dirReads=%d skeletonBuilds=%d fileReads=%d, want 2/2/5", cache.dirReads, cache.skeletonBuilds, cache.fileReads)
+	}
+
+	// Removing the duplicate and invalid filenames invalidates the skeleton,
+	// resolves all errors, and reads only newly valid EXAMPLE-5 Alpha.md.
+	if err := os.Chtimes(dir, past, past); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{unexpectedPath, invalidTitlePath, dupBetaPath} {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now = now.Add(time.Minute)
+	got, err = assertParity("after-cleanup", st)
+	if err != nil || len(got) != 4 || got[0].Number != 1 || got[1].Number != 2 || got[2].Number != 5 || got[3].Number != 10 {
+		t.Fatalf("after-cleanup = (%+v, %v)", got, err)
+	}
+	if cache.dirReads != 3 || cache.skeletonBuilds != 3 || cache.fileReads != 6 {
+		t.Fatalf("after-cleanup counts: dirReads=%d skeletonBuilds=%d fileReads=%d, want 3/3/6", cache.dirReads, cache.skeletonBuilds, cache.fileReads)
+	}
+
+	// Adding a new file invalidates the skeleton and reads only the added file.
+	if err := os.Chtimes(dir, past, past); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(dir, "EXAMPLE-4 Four.md"), []byte("# EXAMPLE-4: Four\n\nStatus: done\n"))
+	now = now.Add(time.Minute)
+	got, err = assertParity("after-addition", st)
+	if err != nil || len(got) != 5 || got[2].Number != 4 {
+		t.Fatalf("after-addition = (%+v, %v)", got, err)
+	}
+	if cache.dirReads != 4 || cache.skeletonBuilds != 4 || cache.fileReads != 7 {
+		t.Fatalf("after-addition counts: dirReads=%d skeletonBuilds=%d fileReads=%d, want 4/4/7", cache.dirReads, cache.skeletonBuilds, cache.fileReads)
+	}
+
+	// Deleting a file invalidates the skeleton, prunes cache.files, and does not
+	// re-read surviving settled files.
+	if err := os.Chtimes(dir, past, past); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(twoPath); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	got, err = assertParity("after-deletion", st)
+	if err != nil || len(got) != 4 || got[0].Number != 1 || got[1].Number != 4 || got[2].Number != 5 || got[3].Number != 10 {
+		t.Fatalf("after-deletion = (%+v, %v)", got, err)
+	}
+	if _, stillCached := cache.files["EXAMPLE-2 Two.md"]; stillCached || len(cache.files) != 4 {
+		t.Fatalf("deleted file not pruned from cache.files: stillCached=%v len=%d", stillCached, len(cache.files))
+	}
+	if cache.dirReads != 5 || cache.skeletonBuilds != 5 || cache.fileReads != 7 {
+		t.Fatalf("after-deletion counts: dirReads=%d skeletonBuilds=%d fileReads=%d, want 5/5/7", cache.dirReads, cache.skeletonBuilds, cache.fileReads)
+	}
+
+	// Unsettled dirInfo clears both dirInfo and dirSkeleton.
+	curDirInfo, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = curDirInfo.ModTime()
+	got, err = assertParity("unsettled-invalidation", st)
+	if err != nil || len(got) != 4 {
+		t.Fatalf("unsettled-invalidation = (%+v, %v)", got, err)
+	}
+	if cache.dirInfo != nil || len(cache.dirSkeleton.slots) != 0 || len(cache.dirSkeleton.failures) != 0 || cache.dirSkeleton.staticErr != nil {
+		t.Fatalf("unsettled scan retained dir cache: dirInfo=%v skeleton=%+v", cache.dirInfo, cache.dirSkeleton)
+	}
+
+	// Re-settle, then verify Prefix change clears cached skeleton and files.
+	now = testutil.SettledAfter(curDirInfo, state.RacyStatMargin)
+	if _, err := assertParity("re-settled", st); err != nil {
+		t.Fatal(err)
+	}
+	if cache.dirInfo == nil || len(cache.dirSkeleton.slots) != 4 {
+		t.Fatalf("expected settled skeleton, got dirInfo=%v slots=%d", cache.dirInfo, len(cache.dirSkeleton.slots))
+	}
+	otherPrefix := &Store{Prefix: "OTHER", Path: dir}
+	got, err = assertParity("prefix-change", otherPrefix)
+	if err == nil || len(got) != 0 || !strings.Contains(err.Error(), "expected 'OTHER-<positive number> <title>.md'") {
+		t.Fatalf("prefix-change = (%+v, %v)", got, err)
+	}
+	if len(cache.files) != 0 || len(cache.dirSkeleton.slots) != 0 || cache.dirSkeleton.staticErr == nil {
+		t.Fatalf("prefix-change did not reset cache cleanly: files=%d slots=%d staticErr=%v", len(cache.files), len(cache.dirSkeleton.slots), cache.dirSkeleton.staticErr)
+	}
+
+	// Changing Path clears cached skeleton and files and loads the new directory.
+	otherDir := t.TempDir()
+	mustWrite(t, filepath.Join(otherDir, "OTHER-7 Seven.md"), []byte("# OTHER-7: Seven\n\nStatus: open\n"))
+	otherPath := &Store{Prefix: "OTHER", Path: otherDir}
+	now = time.Now().Add(state.RacyStatMargin + time.Hour)
+	got, err = assertParity("path-change", otherPath)
+	if err != nil || len(got) != 1 || got[0].Number != 7 {
+		t.Fatalf("path-change = (%+v, %v)", got, err)
+	}
+	if len(cache.dirSkeleton.slots) != 1 || cache.dirSkeleton.staticErr != nil {
+		t.Fatalf("path-change skeleton = %+v", cache.dirSkeleton)
+	}
+
+	// Directory read failure clears both dirInfo and dirSkeleton.
+	missingPath := &Store{Prefix: "OTHER", Path: otherDir}
+	if err := os.RemoveAll(otherDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.ScanSummaries(missingPath); err == nil {
+		t.Fatal("expected error after removing store directory")
+	}
+	if cache.dirInfo != nil || len(cache.dirSkeleton.slots) != 0 || len(cache.dirSkeleton.failures) != 0 || cache.dirSkeleton.staticErr != nil {
+		t.Fatalf("dir read error retained cache: dirInfo=%v skeleton=%+v", cache.dirInfo, cache.dirSkeleton)
 	}
 }
 

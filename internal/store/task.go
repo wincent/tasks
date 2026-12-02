@@ -2,13 +2,13 @@ package store
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -884,10 +884,25 @@ func (store *Store) scan(includeArchived, includeContent bool) ([]Task, error) {
 	})
 }
 
-func (store *Store) scanEntries(entries []taskEntry, failures []error, readEntry func(entry taskEntry, path, id, base string) (title, status, content string, err error)) ([]Task, error) {
-	tasks := []Task{}
-	seen := map[int]string{}
-	duplicates := map[int]bool{}
+type scanSlot struct {
+	entry    taskEntry
+	number   int
+	path     string
+	id       string
+	base     string
+	archived bool
+}
+
+type scanSkeleton struct {
+	slots     []scanSlot
+	failures  []error
+	staticErr error
+}
+
+func (store *Store) buildScanSkeleton(entries []taskEntry, failures []error) scanSkeleton {
+	slots := make([]scanSlot, 0, len(entries))
+	seen := make(map[int]string, len(entries))
+	var duplicates map[int]bool
 	for _, entry := range entries {
 		base := filepath.Base(entry.name)
 		if strings.HasPrefix(base, ".") || (entry.directory && (entry.name == artifactStorage || entry.name == archiveDirectory)) {
@@ -910,6 +925,9 @@ func (store *Store) scanEntries(entries []taskEntry, failures []error, readEntry
 			continue
 		}
 		if previous, ok := seen[n]; ok {
+			if duplicates == nil {
+				duplicates = map[int]bool{}
+			}
 			duplicates[n] = true
 			failures = append(failures, fmt.Errorf("%s: duplicate %s (also %s)", path, store.Prefix.ID(n), previous))
 			continue
@@ -919,24 +937,63 @@ func (store *Store) scanEntries(entries []taskEntry, failures []error, readEntry
 			failures = append(failures, fmt.Errorf("%s: invalid task title", path))
 			continue
 		}
-		title, status, content, err := readEntry(entry, path, store.Prefix.ID(n), base)
-		if err != nil {
-			failures = append(failures, fmt.Errorf("%s: %w", path, err))
-			continue
-		}
-		tasks = append(tasks, Task{Number: n, Title: title, Status: status, Path: path, Content: content, Archived: archived})
+		slots = append(slots, scanSlot{
+			entry:    entry,
+			number:   n,
+			path:     path,
+			id:       store.Prefix.ID(n),
+			base:     base,
+			archived: archived,
+		})
 	}
 	// Neither side of an ambiguous ticket number is authoritative, including
 	// when a caller elects to display partial results alongside scan errors.
-	valid := tasks[:0]
-	for _, task := range tasks {
-		if !duplicates[task.Number] {
-			valid = append(valid, task)
+	if len(duplicates) > 0 {
+		valid := slots[:0]
+		for _, slot := range slots {
+			if !duplicates[slot.number] {
+				valid = append(valid, slot)
+			}
 		}
+		clear(slots[len(valid):])
+		slots = valid
 	}
-	tasks = valid
-	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Number < tasks[j].Number })
-	return tasks, errors.Join(failures...)
+	slices.SortFunc(slots, func(a, b scanSlot) int {
+		return cmp.Compare(a.number, b.number)
+	})
+	return scanSkeleton{
+		slots:     slots,
+		failures:  failures,
+		staticErr: errors.Join(failures...),
+	}
+}
+
+func (store *Store) scanEntries(entries []taskEntry, failures []error, readEntry func(entry taskEntry, path, id, base string) (title, status, content string, err error)) ([]Task, error) {
+	skeleton := store.buildScanSkeleton(entries, failures)
+	tasks := make([]Task, 0, len(skeleton.slots))
+	var combinedFailures []error
+	for _, slot := range skeleton.slots {
+		title, status, content, err := readEntry(slot.entry, slot.path, slot.id, slot.base)
+		if err != nil {
+			if combinedFailures == nil && len(skeleton.failures) > 0 {
+				combinedFailures = append(make([]error, 0, len(skeleton.failures)+1), skeleton.failures...)
+			}
+			combinedFailures = append(combinedFailures, fmt.Errorf("%s: %w", slot.path, err))
+			continue
+		}
+		tasks = append(tasks, Task{
+			Number:   slot.number,
+			Title:    title,
+			Status:   status,
+			Path:     slot.path,
+			Content:  content,
+			Archived: slot.archived,
+		})
+	}
+	if len(combinedFailures) == 0 {
+		return tasks, skeleton.staticErr
+	}
+	return tasks, errors.Join(combinedFailures...)
 }
 
 type cachedTaskEntry struct {
@@ -948,9 +1005,9 @@ type cachedTaskEntry struct {
 
 // ScanCache caches unarchived task summaries (all Task fields except Content)
 // across repeated read-only scans such as `tasks status --watch`. Cached file
-// entries and directory listings are cached and reused only when
+// entries and pre-parsed directory skeletons are cached and reused only when
 // state.SameVersion matches and state.VersionSettled confirms their timestamps
-// are outside the racy-stat window (cached directory listings additionally
+// are outside the racy-stat window (cached directory skeletons additionally
 // require matching opened-directory metadata), falling back to fail-closed
 // reads on any change.
 type ScanCache struct {
@@ -961,13 +1018,19 @@ type ScanCache struct {
 	prospTasks  []Task
 	prospErr    error
 
-	dirInfo       os.FileInfo
-	dirEntries    []taskEntry
-	files         map[string]cachedTaskEntry
-	dirReads      int
-	fileReads     int
-	now           func() time.Time
-	beforeReadDir func()
+	dirInfo        os.FileInfo
+	dirSkeleton    scanSkeleton
+	files          map[string]cachedTaskEntry
+	dirReads       int
+	skeletonBuilds int
+	fileReads      int
+	now            func() time.Time
+	beforeReadDir  func()
+}
+
+func (c *ScanCache) clearDirCache() {
+	c.dirInfo = nil
+	c.dirSkeleton = scanSkeleton{}
 }
 
 func (c *ScanCache) currentTime() time.Time {
@@ -975,6 +1038,40 @@ func (c *ScanCache) currentTime() time.Time {
 		return c.now()
 	}
 	return time.Now()
+}
+
+func (c *ScanCache) readSlot(slot scanSlot, capturedAt time.Time) (string, string, error) {
+	if curInfo, statErr := os.Lstat(slot.path); statErr == nil && curInfo.Mode().IsRegular() {
+		if prev, ok := c.files[slot.entry.name]; ok && state.SameVersion(prev.info, curInfo) && state.VersionSettled(curInfo, capturedAt) {
+			return prev.title, prev.status, prev.err
+		}
+	}
+	c.fileReads++
+	data, info, readErr := regularContentsInfo(slot.path)
+	if readErr != nil {
+		delete(c.files, slot.entry.name)
+		return "", "", readErr
+	}
+	if data == nil {
+		delete(c.files, slot.entry.name)
+		return "", "", errors.New("task disappeared while reading")
+	}
+	var title, status string
+	var parseErr error
+	if !utf8.Valid(data) {
+		parseErr = errors.New("task must be UTF-8")
+	} else {
+		title, status, parseErr = parseTaskRecordBytes(data, slot.id, slot.base)
+	}
+	if info != nil && state.VersionSettled(info, capturedAt) {
+		if c.files == nil {
+			c.files = map[string]cachedTaskEntry{}
+		}
+		c.files[slot.entry.name] = cachedTaskEntry{info: info, title: title, status: status, err: parseErr}
+	} else {
+		delete(c.files, slot.entry.name)
+	}
+	return title, status, parseErr
 }
 
 // ScanSummaries scans unarchived tasks in store, reusing cached metadata for
@@ -991,8 +1088,7 @@ func (c *ScanCache) ScanSummaries(store *Store) ([]Task, error) {
 		c.revision = store.revision
 		c.prospTasks = tasks
 		c.prospErr = err
-		c.dirInfo = nil
-		c.dirEntries = nil
+		c.clearDirCache()
 		c.files = nil
 		return slices.Clone(tasks), err
 	}
@@ -1004,79 +1100,72 @@ func (c *ScanCache) ScanSummaries(store *Store) ([]Task, error) {
 		c.revision = git.ID{}
 		c.prospTasks = nil
 		c.prospErr = nil
-		c.dirInfo = nil
-		c.dirEntries = nil
+		c.clearDirCache()
 		c.files = nil
 	}
 
 	capturedAt := c.currentTime()
-	var entries []taskEntry
+	var skeleton scanSkeleton
+	dirHit := false
 	curDir, lstatErr := os.Lstat(store.Path)
 	if lstatErr == nil && curDir.IsDir() && c.dirInfo != nil && state.SameVersion(c.dirInfo, curDir) && state.VersionSettled(curDir, capturedAt) {
-		entries = c.dirEntries
+		skeleton = c.dirSkeleton
+		dirHit = true
 	} else {
 		if c.beforeReadDir != nil {
 			c.beforeReadDir()
 		}
 		c.dirReads++
-		var dirInfo os.FileInfo
-		var err error
-		entries, dirInfo, err = store.readFilesystemEntriesInfo("")
+		entries, dirInfo, err := store.readFilesystemEntriesInfo("")
 		if err != nil {
-			c.dirInfo = nil
-			c.dirEntries = nil
+			c.clearDirCache()
 			return nil, err
 		}
+		c.skeletonBuilds++
+		skeleton = store.buildScanSkeleton(entries, nil)
 		if dirInfo != nil && lstatErr == nil && curDir.IsDir() && state.SameVersion(curDir, dirInfo) && state.VersionSettled(dirInfo, capturedAt) {
 			c.dirInfo = dirInfo
-			c.dirEntries = entries
+			c.dirSkeleton = skeleton
 		} else {
-			c.dirInfo = nil
-			c.dirEntries = nil
+			c.clearDirCache()
 		}
 	}
 
-	seenFiles := make(map[string]struct{}, len(entries))
-	tasks, err := store.scanEntries(entries, nil, func(entry taskEntry, path, id, base string) (string, string, string, error) {
-		seenFiles[entry.name] = struct{}{}
-		if curInfo, statErr := os.Lstat(path); statErr == nil && curInfo.Mode().IsRegular() {
-			if prev, ok := c.files[entry.name]; ok && state.SameVersion(prev.info, curInfo) && state.VersionSettled(curInfo, capturedAt) {
-				return prev.title, prev.status, "", prev.err
+	if !dirHit && len(c.files) > 0 {
+		seenFiles := make(map[string]struct{}, len(skeleton.slots))
+		for _, slot := range skeleton.slots {
+			seenFiles[slot.entry.name] = struct{}{}
+		}
+		for name := range c.files {
+			if _, ok := seenFiles[name]; !ok {
+				delete(c.files, name)
 			}
-		}
-		c.fileReads++
-		data, info, readErr := regularContentsInfo(path)
-		if readErr != nil {
-			delete(c.files, entry.name)
-			return "", "", "", readErr
-		}
-		if data == nil {
-			delete(c.files, entry.name)
-			return "", "", "", errors.New("task disappeared while reading")
-		}
-		var title, status string
-		var parseErr error
-		if !utf8.Valid(data) {
-			parseErr = errors.New("task must be UTF-8")
-		} else {
-			title, status, parseErr = parseTaskRecordBytes(data, id, base)
-		}
-		if info != nil && state.VersionSettled(info, capturedAt) {
-			if c.files == nil {
-				c.files = map[string]cachedTaskEntry{}
-			}
-			c.files[entry.name] = cachedTaskEntry{info: info, title: title, status: status, err: parseErr}
-		} else {
-			delete(c.files, entry.name)
-		}
-		return title, status, "", parseErr
-	})
-	for name := range c.files {
-		if _, ok := seenFiles[name]; !ok {
-			delete(c.files, name)
 		}
 	}
-	return tasks, err
+
+	tasks := make([]Task, 0, len(skeleton.slots))
+	var failures []error
+	for _, slot := range skeleton.slots {
+		title, status, err := c.readSlot(slot, capturedAt)
+		if err != nil {
+			if failures == nil && len(skeleton.failures) > 0 {
+				failures = append(make([]error, 0, len(skeleton.failures)+1), skeleton.failures...)
+			}
+			failures = append(failures, fmt.Errorf("%s: %w", slot.path, err))
+			continue
+		}
+		tasks = append(tasks, Task{
+			Number:   slot.number,
+			Title:    title,
+			Status:   status,
+			Path:     slot.path,
+			Archived: slot.archived,
+		})
+	}
+	if len(failures) == 0 {
+		return tasks, skeleton.staticErr
+	}
+	return tasks, errors.Join(failures...)
 }
 
 type taskEntry struct {
