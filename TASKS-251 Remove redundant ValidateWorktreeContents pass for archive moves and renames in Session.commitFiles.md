@@ -1,6 +1,6 @@
 # TASKS-251: Remove redundant ValidateWorktreeContents pass for archive moves and renames in Session.commitFiles
 
-Status: open
+Status: active
 
 ## Description
 
