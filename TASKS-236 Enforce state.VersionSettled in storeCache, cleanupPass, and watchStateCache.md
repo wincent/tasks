@@ -1,6 +1,6 @@
 # TASKS-236: Enforce state.VersionSettled in storeCache, cleanupPass, and watchStateCache
 
-Status: open
+Status: active
 
 ## Description
 
