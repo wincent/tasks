@@ -27,6 +27,33 @@ func TestTempDirAndFileHelpers(t *testing.T) {
 	}
 }
 
+func TestSocketTempDir(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("SOCKET_TMPDIR", base)
+
+	var created string
+	t.Run("honors SOCKET_TMPDIR and cleans up", func(t *testing.T) {
+		created = SocketTempDir(t, "tasks-sock-")
+		if filepath.Dir(created) != base {
+			t.Fatalf("SocketTempDir dir = %q, want parent %q", created, base)
+		}
+		if info, err := os.Stat(created); err != nil || !info.IsDir() {
+			t.Fatalf("SocketTempDir %q not created as directory: %v", created, err)
+		}
+	})
+	if _, err := os.Stat(created); !os.IsNotExist(err) {
+		t.Fatalf("SocketTempDir %q was not cleaned up: %v", created, err)
+	}
+
+	t.Setenv("SOCKET_TMPDIR", "")
+	t.Run("falls back to /tmp when unset", func(t *testing.T) {
+		dir := SocketTempDir(t, "tasks-sock-")
+		if filepath.Dir(dir) != "/tmp" {
+			t.Fatalf("SocketTempDir fallback dir = %q, want parent /tmp", dir)
+		}
+	})
+}
+
 func TestHasLiteralEntry(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

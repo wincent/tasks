@@ -20,6 +20,23 @@ func TempDir(t testing.TB) string {
 	return dir
 }
 
+// SocketTempDir creates a short-path temporary directory suitable for Unix
+// domain sockets (honoring SOCKET_TMPDIR when set, falling back to /tmp) and
+// registers its removal with t.Cleanup.
+func SocketTempDir(t testing.TB, pattern string) string {
+	t.Helper()
+	base := os.Getenv("SOCKET_TMPDIR")
+	if base == "" {
+		base = "/tmp"
+	}
+	dir, err := os.MkdirTemp(base, pattern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 // WriteFile writes data to path with 0600 permissions and fails t on error.
 func WriteFile(t testing.TB, path string, data []byte) {
 	t.Helper()

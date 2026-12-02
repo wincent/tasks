@@ -2,7 +2,8 @@
 set -euo pipefail
 
 check=$(cd "$(dirname "$0")" && pwd)/check-release-tag
-work=$(mktemp -d /tmp/tasks-tag-test.XXXXXX)
+socket_tmp=${SOCKET_TMPDIR:-/tmp}
+work=$(mktemp -d "${socket_tmp%/}/tasks-tag-test.XXXXXX")
 export GNUPGHOME="$work/keys"
 mkdir -m 700 "$GNUPGHOME"
 cleanup() {

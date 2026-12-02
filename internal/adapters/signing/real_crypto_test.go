@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 // Only this explicitly opted-in fixture executes Git. Protocol unit tests do not
@@ -36,11 +37,7 @@ func newCryptoFixture(t *testing.T, agent bool) *cryptoFixture {
 	if os.Getenv("TASK_CRYPTO_ORACLE") != "1" {
 		t.Skip("set TASK_CRYPTO_ORACLE=1 for disposable-key crypto/Git merge oracles")
 	}
-	root, err := os.MkdirTemp("/tmp", "task-crypto-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	root := testutil.SocketTempDir(t, "task-crypto-")
 	f := &cryptoFixture{t: t, root: root, home: filepath.Join(root, "gnupg")}
 	if err := os.Mkdir(f.home, 0700); err != nil {
 		t.Fatal(err)
@@ -54,6 +51,7 @@ func newCryptoFixture(t *testing.T, agent bool) *cryptoFixture {
 	if agent {
 		f.startAgent()
 	}
+	var err error
 	f.repo, err = git.Init(filepath.Join(root, "repository"), "", false)
 	if err != nil {
 		t.Fatal(err)

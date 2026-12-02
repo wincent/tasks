@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"unicode"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func boolPtr(v bool) *bool { return &v }
@@ -654,11 +656,7 @@ func TestLoadXDGAndErrors(t *testing.T) {
 
 	t.Run("symlink to Unix socket returns error", func(t *testing.T) {
 		t.Parallel()
-		sockDir, err := os.MkdirTemp("", "tasks-cfg-sock")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockDir := testutil.SocketTempDir(t, "tasks-cfg-sock")
 		sockPath := filepath.Join(sockDir, "s")
 		ln, err := net.Listen("unix", sockPath)
 		if err != nil {
