@@ -1,6 +1,6 @@
 # TASKS-247: Pack Repository.HistoryRecords findings into a contiguous C slab to avoid per-match cgo crossings
 
-Status: active
+Status: merged
 
 ## Description
 
