@@ -1,6 +1,6 @@
 # TASKS-190: Parallelize non-env internal git tests and trim filler files in TestSparseMergeWalkCaseSensitivityAndStagedChecks
 
-Status: active
+Status: merged
 
 ## Description
 
