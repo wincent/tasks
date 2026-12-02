@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"time"
 
@@ -114,7 +115,10 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 	if err != nil {
 		return err
 	}
-	defer lock.Release()
+	releaseLocks := true
+	defer func() {
+		finishLock(lock, releaseLocks)
+	}()
 	task, err := readTask(ctx, repo, prefix, n)
 	if err != nil {
 		return err
@@ -201,7 +205,9 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 	if err != nil {
 		return err
 	}
-	defer runLock.Release()
+	defer func() {
+		finishLock(runLock, releaseLocks)
+	}()
 	loan, err := lock.Lend()
 	if err != nil {
 		return err
@@ -246,11 +252,15 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 		diagnostics.inline(root),
 		diagnostics.inline(record.SessionFile))
 	status.Working()
+	releaseLocks = false
 	result := runner.Run(ctx, child)
+	// Only force-unlock after launch when RequireGroupExit confirmed the entire
+	// process group exited without cancellation or pending pipe teardown.
+	releaseLocks = !interactive && ctx.Err() == nil && !errors.Is(result.Err, process.ErrGroupStillRunning) && !errors.Is(result.Err, exec.ErrWaitDelay)
 	record.finishRun(streams.currentTime())
 	_ = writeTaskSession(directory, n, record)
 	live.Close()
-	runLock.Release()
+	finishLock(runLock, releaseLocks)
 	switch {
 	case ctx.Err() != nil:
 		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, fmt.Errorf("Pi interrupted: %w", ctx.Err()))
@@ -324,6 +334,14 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 		return nil
 	}
 	return mergeWork(ctx, repo, directory, cwd, prefix, defaultTarget, n, root, target, streams)
+}
+
+func finishLock(lock *state.Lock, release bool) {
+	if release {
+		_ = lock.Release()
+		return
+	}
+	_ = lock.Close()
 }
 
 func launchPrompt(task store.Task, interactive bool, hint string) string {

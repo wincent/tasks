@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"strings"
 	"syscall"
 	"testing"
@@ -26,6 +28,26 @@ func TestMain(m *testing.M) {
 			os.Exit(9)
 		case "wait":
 			time.Sleep(time.Hour)
+		case "orphan-group":
+			binary, err := os.Executable()
+			if err != nil {
+				os.Exit(11)
+			}
+			hold := os.NewFile(3, "hold")
+			done := os.NewFile(4, "done")
+			cmd := exec.Command(binary)
+			cmd.Env = append(os.Environ(), "TASK_TEST_PROCESS_HELPER=wait-eof")
+			cmd.ExtraFiles = []*os.File{hold, done}
+			if err := cmd.Start(); err != nil {
+				os.Exit(12)
+			}
+			os.Exit(0)
+		case "wait-eof":
+			hold := os.NewFile(3, "hold")
+			done := os.NewFile(4, "done")
+			_, _ = io.Copy(io.Discard, hold)
+			_ = done.Close()
+			os.Exit(0)
 		}
 		os.Exit(8)
 	}
@@ -76,5 +98,56 @@ func TestProcessErrorsKeepDiagnostics(t *testing.T) {
 	result = (Native{}).Run(ctx, Command{Args: []string{"never-start"}})
 	if !errors.Is(result.Err, context.Canceled) {
 		t.Fatal(result)
+	}
+}
+
+func TestNativeRequireGroupExitReturnsErrGroupStillRunning(t *testing.T) {
+	t.Parallel()
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdR, holdW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneR, doneW, err := os.Pipe()
+	if err != nil {
+		holdR.Close()
+		holdW.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		holdW.Close()
+		doneR.Close()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var out, diagnostic bytes.Buffer
+	result := (Native{}).Run(ctx, Command{
+		Args:             []string{binary},
+		Environment:      append(os.Environ(), "TASK_TEST_PROCESS_HELPER=orphan-group"),
+		Out:              &out,
+		Err:              &diagnostic,
+		ExtraFiles:       []*os.File{holdR, doneW},
+		Group:            true,
+		RequireGroupExit: true,
+	})
+	holdR.Close()
+	doneW.Close()
+
+	if result.Code != 1 || !errors.Is(result.Err, ErrGroupStillRunning) {
+		t.Fatalf("RequireGroupExit with surviving grandchild = %+v, want code 1 with ErrGroupStillRunning", result)
+	}
+
+	if err := holdW.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := doneR.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(doneR); err != nil {
+		t.Fatalf("grandchild did not exit after closing hold pipe: %v", err)
 	}
 }
