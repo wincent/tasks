@@ -1,6 +1,6 @@
 # TASKS-244: Accelerate TreeChanges with raw-ODB prefix/suffix skipping and include Tree ID on git.CommitInfo
 
-Status: open
+Status: active
 
 ## Description
 
