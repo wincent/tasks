@@ -106,14 +106,14 @@ func TestSignaturesInvalidDateIsReadOnlyAndCommitterDoesNotRequireAuthor(t *test
 }
 
 func TestSignaturesNativeDateFormats(t *testing.T) {
+	clearSignatureEnvironment(t)
+	repo, _ := fixture(t, false)
+	t.Setenv("GIT_AUTHOR_NAME", "Author")
+	t.Setenv("GIT_AUTHOR_EMAIL", "author@example.invalid")
+	t.Setenv("GIT_COMMITTER_NAME", "Committer")
+	t.Setenv("GIT_COMMITTER_EMAIL", "committer@example.invalid")
 	for _, date := range []string{"1700000000 +0230", "2023-11-15T00:43:20+02:30", "Tue, 14 Nov 2023 22:13:20 +0000"} {
 		t.Run(strings.ReplaceAll(date, "/", "_"), func(t *testing.T) {
-			clearSignatureEnvironment(t)
-			repo, _ := fixture(t, false)
-			t.Setenv("GIT_AUTHOR_NAME", "Author")
-			t.Setenv("GIT_AUTHOR_EMAIL", "author@example.invalid")
-			t.Setenv("GIT_COMMITTER_NAME", "Committer")
-			t.Setenv("GIT_COMMITTER_EMAIL", "committer@example.invalid")
 			t.Setenv("GIT_AUTHOR_DATE", date)
 			t.Setenv("GIT_COMMITTER_DATE", date)
 			actors, err := repo.Signatures()

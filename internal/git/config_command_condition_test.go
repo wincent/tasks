@@ -33,16 +33,27 @@ func TestCommandConditionsMatchWithoutReadingFalseTargets(t *testing.T) {
 		{mode: "unknown"},
 		{mode: "hasconfig"},
 	}
+	repo, root := fixture(t, false)
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	headPath := filepath.Join(paths.GitDir, "HEAD")
+	defaultHead, err := os.ReadFile(headPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range cases {
 		name := tc.mode
 		if tc.frozen {
 			name += "-frozen"
 		}
 		t.Run(name, func(t *testing.T) {
-			repo, root := fixture(t, false)
-			paths, err := repo.Paths()
-			if err != nil {
-				t.Fatal(err)
+			setHead := func(contents string) {
+				t.Cleanup(func() {
+					writeCommandInclude(t, headPath, string(defaultHead))
+				})
+				writeCommandInclude(t, headPath, contents)
 			}
 			condition, active := "", true
 			switch tc.mode {
@@ -63,17 +74,17 @@ func TestCommandConditionsMatchWithoutReadingFalseTargets(t *testing.T) {
 			case "branch":
 				condition = "onbranch:m*"
 			case "branch-directory":
-				writeCommandInclude(t, filepath.Join(paths.GitDir, "HEAD"), "ref: refs/heads/feature/topic\n")
+				setHead("ref: refs/heads/feature/topic\n")
 				condition = "onbranch:feature/"
 			case "branch-empty":
 				condition, active = "onbranch:", false
 			case "branch-false":
 				condition, active = "onbranch:not-main", false
 			case "detached":
-				writeCommandInclude(t, filepath.Join(paths.GitDir, "HEAD"), strings.Repeat("1", 40)+"\n")
+				setHead(strings.Repeat("1", 40) + "\n")
 				condition, active = "onbranch:*", false
 			case "non-head-symbolic":
-				writeCommandInclude(t, filepath.Join(paths.GitDir, "HEAD"), "ref: refs/tags/not-a-branch\n")
+				setHead("ref: refs/tags/not-a-branch\n")
 				condition, active = "onbranch:*", false
 			case "unknown":
 				condition, active = "unknown:*", false
@@ -156,10 +167,10 @@ func TestFrozenFileGitdirConditionRetainsOrigin(t *testing.T) {
 }
 
 func TestCommandConditionalTargetsValidateOnlyWhenActive(t *testing.T) {
+	_, root := fixture(t, false)
 	for _, active := range []bool{false, true} {
 		for _, target := range []string{"nil-old", "nil-new", "empty", "relative", "missing", "malformed", "home"} {
 			t.Run(target+"-active="+map[bool]string{false: "false", true: "true"}[active], func(t *testing.T) {
-				_, root := fixture(t, false)
 				condition := "onbranch:not-main"
 				if active {
 					condition = "onbranch:main"
@@ -281,8 +292,8 @@ func TestCommandConditionalOrderingOriginsAndIsolation(t *testing.T) {
 }
 
 func TestCommandConditionalsDoNotEnterProtectedPolicy(t *testing.T) {
+	repo, _ := fixture(t, false)
 	t.Run("direct", func(t *testing.T) {
-		repo, _ := fixture(t, false)
 		target := filepath.Join(t.TempDir(), "conditional")
 		writeCommandInclude(t, target, "[safe]\ndirectory = *\nbareRepository = all\n[tasktool]\ncondition = matched\n")
 		injectConfiguration(t, [2]string{"safe.bareRepository", "explicit"})
@@ -322,7 +333,6 @@ func TestCommandConditionalsDoNotEnterProtectedPolicy(t *testing.T) {
 	})
 
 	t.Run("nested-include", func(t *testing.T) {
-		repo, _ := fixture(t, false)
 		dir := t.TempDir()
 		top, nested := filepath.Join(dir, "top"), filepath.Join(dir, "nested")
 		writeCommandInclude(t, top, "[include]\npath = nested\n[tasktool]\nvalue = after\n")
@@ -370,9 +380,9 @@ func TestCommandConditionalInitUsesRepositoryContext(t *testing.T) {
 }
 
 func TestFrozenConditionalNilTargetValidation(t *testing.T) {
+	repo, _ := fixture(t, false)
 	for _, active := range []bool{false, true} {
 		t.Run(map[bool]string{false: "inactive", true: "active"}[active], func(t *testing.T) {
-			repo, _ := fixture(t, false)
 			condition := "onbranch:not-main"
 			if active {
 				condition = "onbranch:main"

@@ -126,28 +126,31 @@ func TestDetachedWorktreeUsesFinalConfiguration(t *testing.T) {
 }
 
 func TestDetachedWorktreeAdmissionIsReadOnly(t *testing.T) {
+	original, root := fixture(t, false)
+	clearSignatureEnvironment(t)
+	for key, value := range map[string]string{"user.name": "Source Actor", "user.email": "source@example.invalid", "core.autocrlf": "false"} {
+		if err := original.SetLocalConfig(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paths, err := original.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainTip := commitFiles(t, original, ID{}, map[string]string{".gitattributes": "", "file.txt": "line\n"})
+	filterTip := commitFiles(t, original, ID{}, map[string]string{".gitattributes": "*.txt filter=future\n", "file.txt": "line\n"})
+	encodingTip := commitFiles(t, original, ID{}, map[string]string{".gitattributes": "*.txt working-tree-encoding=NOT-A-CHARSET\n", "file.txt": "line\n"})
+
 	for _, mode := range []string{"invalid-name", "missing-email", "filter", "encoding"} {
 		t.Run(mode, func(t *testing.T) {
-			original, root := fixture(t, false)
-			clearSignatureEnvironment(t)
-			for key, value := range map[string]string{"user.name": "Source Actor", "user.email": "source@example.invalid", "core.autocrlf": "false"} {
-				if err := original.SetLocalConfig(key, value); err != nil {
-					t.Fatal(err)
-				}
-			}
-			attrs, data, want := "", "[user]\nname =\n", "identity"
+			tip, data, want := plainTip, "[user]\nname =\n", "identity"
 			switch mode {
 			case "missing-email":
 				data = "[user]\nemail =\n"
 			case "filter":
-				attrs, data, want = "*.txt filter=future\n", "[filter \"future\"]\nsmudge = must-not-run\n", "external filter"
+				tip, data, want = filterTip, "[filter \"future\"]\nsmudge = must-not-run\n", "external filter"
 			case "encoding":
-				attrs, data, want = "*.txt working-tree-encoding=NOT-A-CHARSET\n", "[core]\nautocrlf = false\n", "encoding"
-			}
-			tip := commitFiles(t, original, ID{}, map[string]string{".gitattributes": attrs, "file.txt": "line\n"})
-			paths, err := original.Paths()
-			if err != nil {
-				t.Fatal(err)
+				tip, data, want = encodingTip, "[core]\nautocrlf = false\n", "encoding"
 			}
 			include := filepath.Join(t.TempDir(), "candidate.config")
 			if err := os.WriteFile(include, []byte(data), 0600); err != nil {

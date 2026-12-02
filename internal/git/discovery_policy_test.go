@@ -10,30 +10,14 @@ import (
 )
 
 func TestProtectedBareRepositoryDiscovery(t *testing.T) {
-	for _, mode := range []string{"bare", "nested-bare", "misleading-core-bare", "ordinary", "separate", "container", "admin", "linked", "linked-admin", "submodule-admin"} {
-		t.Run(mode, func(t *testing.T) {
-			base := t.TempDir()
-			path := filepath.Join(base, "repository")
-			bare := mode == "bare" || mode == "nested-bare" || mode == "misleading-core-bare" || mode == "container" || mode == "admin" || mode == "submodule-admin"
-			workdir := ""
-			if mode == "separate" {
-				workdir = filepath.Join(base, "checkout")
-			}
-			if mode == "container" || mode == "admin" {
-				path = filepath.Join(base, "container", ".git")
-			}
-			if mode == "submodule-admin" {
-				path = filepath.Join(base, "super", ".git", "modules", "child")
-			}
-			if mode == "nested-bare" {
-				outer, err := Init(filepath.Join(base, "outer"), "", false)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer outer.Close()
-				path = filepath.Join(base, "outer", "nested", "bare")
-			}
-			repo, err := Init(path, workdir, bare)
+	parentT := t
+	var containerBase, containerGitDir string
+	ensureContainer := func(t *testing.T) (string, string) {
+		t.Helper()
+		if containerBase == "" {
+			containerBase = parentT.TempDir()
+			containerGitDir = filepath.Join(containerBase, "container", ".git")
+			repo, err := Init(containerGitDir, "", true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -41,32 +25,92 @@ func TestProtectedBareRepositoryDiscovery(t *testing.T) {
 			if err := repo.SetLocalConfig("safe.bareRepository", "all"); err != nil {
 				t.Fatal(err)
 			}
-			if mode == "misleading-core-bare" {
-				if err := repo.SetLocalConfig("core.bare", "false"); err != nil {
-					t.Fatal(err)
+		}
+		return containerBase, containerGitDir
+	}
+	var linkedBase, linkedWorktree, linkedAdmin string
+	ensureLinked := func(t *testing.T) (string, string, string) {
+		t.Helper()
+		if linkedBase == "" {
+			linkedBase = parentT.TempDir()
+			repo, err := Init(filepath.Join(linkedBase, "repository"), "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer repo.Close()
+			if err := repo.SetLocalConfig("safe.bareRepository", "all"); err != nil {
+				t.Fatal(err)
+			}
+			tip := commit(t, repo, "base\n")
+			publish(t, repo, "refs/heads/main", tip, ID{})
+			publish(t, repo, "refs/heads/linked", tip, ID{})
+			linkedWorktree = filepath.Join(linkedBase, "linked")
+			if err := repo.AddWorktree("linked", linkedWorktree, "refs/heads/linked"); err != nil {
+				t.Fatal(err)
+			}
+			paths, err := repo.Paths()
+			if err != nil {
+				t.Fatal(err)
+			}
+			linkedAdmin = filepath.Join(paths.CommonDir, "worktrees", "linked")
+		}
+		return linkedBase, linkedWorktree, linkedAdmin
+	}
+
+	for _, mode := range []string{"bare", "nested-bare", "misleading-core-bare", "ordinary", "separate", "container", "admin", "linked", "linked-admin", "submodule-admin"} {
+		t.Run(mode, func(t *testing.T) {
+			var base, path string
+			switch mode {
+			case "container", "admin":
+				var gitDir string
+				base, gitDir = ensureContainer(t)
+				if mode == "container" {
+					path = filepath.Dir(gitDir)
+				} else {
+					path = gitDir
 				}
-			}
-			if mode == "separate" {
-				path = workdir
-			}
-			if mode == "container" {
-				path = filepath.Dir(path)
-			}
-			if mode == "linked" || mode == "linked-admin" {
-				tip := commit(t, repo, "base\n")
-				publish(t, repo, "refs/heads/main", tip, ID{})
-				publish(t, repo, "refs/heads/linked", tip, ID{})
-				linked := filepath.Join(base, "linked")
-				if err := repo.AddWorktree("linked", linked, "refs/heads/linked"); err != nil {
-					t.Fatal(err)
+			case "linked", "linked-admin":
+				var wt, admin string
+				base, wt, admin = ensureLinked(t)
+				if mode == "linked" {
+					path = wt
+				} else {
+					path = admin
 				}
-				path = linked
-				if mode == "linked-admin" {
-					paths, err := repo.Paths()
+			default:
+				base = t.TempDir()
+				path = filepath.Join(base, "repository")
+				bare := mode == "bare" || mode == "nested-bare" || mode == "misleading-core-bare" || mode == "submodule-admin"
+				workdir := ""
+				if mode == "separate" {
+					workdir = filepath.Join(base, "checkout")
+				}
+				if mode == "submodule-admin" {
+					path = filepath.Join(base, "super", ".git", "modules", "child")
+				}
+				if mode == "nested-bare" {
+					outer, err := Init(filepath.Join(base, "outer"), "", false)
 					if err != nil {
 						t.Fatal(err)
 					}
-					path = filepath.Join(paths.CommonDir, "worktrees", "linked")
+					defer outer.Close()
+					path = filepath.Join(base, "outer", "nested", "bare")
+				}
+				repo, err := Init(path, workdir, bare)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer repo.Close()
+				if err := repo.SetLocalConfig("safe.bareRepository", "all"); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "misleading-core-bare" {
+					if err := repo.SetLocalConfig("core.bare", "false"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if mode == "separate" {
+					path = workdir
 				}
 			}
 			reject := mode == "bare" || mode == "nested-bare" || mode == "misleading-core-bare"

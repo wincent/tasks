@@ -164,9 +164,9 @@ func TestGitConfigCommandFileDoesNotRedirectRepositoryConfig(t *testing.T) {
 }
 
 func TestCommandIncludeCrossTopologyCapture(t *testing.T) {
+	_, root := fixture(t, false)
 	for _, mutation := range []string{"edit", "delete", "replace", "empty", "missing", "alias"} {
 		t.Run(mutation, func(t *testing.T) {
-			_, root := fixture(t, false)
 			dir := t.TempDir()
 			top, leaf, later := filepath.Join(dir, "top"), filepath.Join(dir, "leaf"), filepath.Join(dir, "later")
 			writeCommandInclude(t, top, "[tasktool]\nvalue = top-before\n[include]\npath = leaf\n[tasktool]\nvalue = top-after\n")

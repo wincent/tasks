@@ -107,13 +107,13 @@ func TestCommandOwnershipPolicyRejectedBeforeOpenAndInit(t *testing.T) {
 // This is a deterministic prepare/apply boundary test, not an ownership
 // admission test: no foreign-owner fixture or native validation bypass is used.
 func TestCommandIncludePolicySnapshotSurvivesSourceReplacement(t *testing.T) {
+	repo, _ := fixture(t, false)
+	policyBefore, err := repo.configEntries("safe.directory")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, replacement := range []string{"policy", "malformed", "removed", "previously-missing"} {
 		t.Run(replacement, func(t *testing.T) {
-			repo, _ := fixture(t, false)
-			policyBefore, err := repo.configEntries("safe.directory")
-			if err != nil {
-				t.Fatal(err)
-			}
 			dir := t.TempDir()
 			top, nested := filepath.Join(dir, "top"), filepath.Join(dir, "nested")
 			writeCommandInclude(t, top, "[tasktool]\nvalue = before\n[include]\npath = nested\n")

@@ -87,23 +87,26 @@ func TestWorktreeConfigMaterialization(t *testing.T) {
 }
 
 func TestWorktreeConfigRejectsBeforeRegistration(t *testing.T) {
+	original, root := fixture(t, false)
+	filterWithFileTip := commitFiles(t, original, ID{}, map[string]string{".gitattributes": "*.txt filter=future\n", "fixture.txt": "line\n"})
+	filterOnlyTip := commitFiles(t, original, ID{}, map[string]string{".gitattributes": "*.txt filter=future\n"})
+	encodingTip := commitFiles(t, original, ID{}, map[string]string{".gitattributes": "*.txt working-tree-encoding=UTF-16LE\n"})
+	publish(t, original, "refs/heads/tasks-filter", filterWithFileTip, ID{})
+	publish(t, original, "refs/heads/tasks-selected-clean", filterOnlyTip, ID{})
+	publish(t, original, "refs/heads/tasks-selected-encoding", encodingTip, ID{})
+
 	for _, mode := range []string{"smudge", "process", "selected-clean", "selected-encoding"} {
 		t.Run(mode, func(t *testing.T) {
-			original, root := fixture(t, false)
-			attrs := "*.txt filter=future\n"
-			if mode == "selected-encoding" {
-				attrs = "*.txt working-tree-encoding=UTF-16LE\n"
-			}
-			tip := commitFiles(t, original, ID{}, map[string]string{".gitattributes": attrs})
-			if mode == "smudge" || mode == "process" {
-				tip = commitFiles(t, original, ID{}, map[string]string{".gitattributes": attrs, "fixture.txt": "line\n"})
-			}
-			publish(t, original, "refs/heads/tasks", tip, ID{})
-			include := filepath.Join(t.TempDir(), "future")
+			branch := "tasks-filter"
 			command := mode
-			if mode == "selected-clean" {
+			switch mode {
+			case "selected-clean":
+				branch = "tasks-selected-clean"
 				command = "clean"
+			case "selected-encoding":
+				branch = "tasks-selected-encoding"
 			}
+			include := filepath.Join(t.TempDir(), "future")
 			data := "[filter \"future\"]\n" + command + " = must-not-run\n"
 			if mode == "selected-encoding" {
 				data = "[core]\nautocrlf = false\n"
@@ -111,7 +114,7 @@ func TestWorktreeConfigRejectsBeforeRegistration(t *testing.T) {
 			if err := os.WriteFile(include, []byte(data), 0600); err != nil {
 				t.Fatal(err)
 			}
-			injectConfiguration(t, [2]string{"includeIf.onbranch:tasks.path", include})
+			injectConfiguration(t, [2]string{"includeIf.onbranch:" + branch + ".path", include})
 			repo, err := Open(root)
 			if err != nil {
 				t.Fatal(err)
@@ -120,9 +123,9 @@ func TestWorktreeConfigRejectsBeforeRegistration(t *testing.T) {
 			destination := filepath.Join(t.TempDir(), "child")
 			before := testutil.SnapshotTree(t, root)
 			if strings.HasPrefix(mode, "selected-") {
-				err = repo.ValidateProspectiveWorktreeContents("child", "refs/heads/tasks", map[string][]byte{"new.txt": []byte("x")})
+				err = repo.ValidateProspectiveWorktreeContents("child", "refs/heads/"+branch, map[string][]byte{"new.txt": []byte("x")})
 			} else {
-				err = repo.AddWorktree("child", destination, "refs/heads/tasks")
+				err = repo.AddWorktree("child", destination, "refs/heads/"+branch)
 			}
 			want := "external filter"
 			if mode == "selected-encoding" {
