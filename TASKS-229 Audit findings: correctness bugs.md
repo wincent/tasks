@@ -1,6 +1,6 @@
 # TASKS-229: Audit findings: correctness bugs
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -47,3 +47,15 @@ Verified against merge-concurrency and destination invariants in `docs/adrs/0009
 - **Locations**: `internal/git/history_lookup.go:9-16` (`history_prefix_cmp`) and `internal/git/history_lookup.go:31-43` (`history_next_record`), called by exported `(*Repository).HistoryRecord`, `(*Repository).HistoryRecords`, and `(*Repository).TreeTicketEntries`.
 - **Rationale**: `history_prefix_cmp` synthesizes a trailing `'/'` for `GIT_OBJECT_TREE` entries shorter than `n` to match Git's tree sort order. If an external or future caller passes a `prefix` containing `'/'` (for example, `"archive/"`, `n = 8`) and the tree contains a directory named `"archive"` (`len = 7`), `history_prefix_cmp` computes `('/' - '/') == 0`. `history_next_record` (`history_lookup.go:39`) then evaluates `const char *name = git_tree_entry_name(entry) + n` and calls `strlen(name)`, reading past the NUL terminator of `"archive"`. Currently unreachable from `internal/store` because `store.Prefix` matches `^[A-Z][A-Z0-9]*$`, but unsafe at the exported `internal/git` boundary.
 - **Recommended fix**: In `history_next_record` (`internal/git/history_lookup.go:39`), check `size_t full_len = strlen(entry_name); if (full_len < n) continue;` before offsetting by `n`, and reject prefixes containing `'/'` at the Go entry points (`HistoryRecord`, `HistoryRecords`, `TreeTicketEntries`) if single-directory ticket prefixes are required.
+
+## Closed (2026-12-02T16:03:07Z)
+
+Split all 5 findings from this correctness audit into focused implementation tasks:
+
+- `TASKS-234`: Fix case-only rename index deletion and false staged conflicts on case-insensitive repositories (finding #1)
+- `TASKS-235`: Avoid stripping kernel flock from surviving child processes after state.Lock.Lend (finding #2)
+- `TASKS-236`: Enforce state.VersionSettled in storeCache, cleanupPass, and watchStateCache (finding #3)
+- `TASKS-237`: Normalize CRLF input to LF in store.WithDescription for LF task files (finding #4)
+- `TASKS-238`: Guard history_next_record C prefix offset against prefixes containing slash (finding #5)
+
+No findings were rejected or deferred.
