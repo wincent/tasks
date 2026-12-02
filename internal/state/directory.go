@@ -30,14 +30,6 @@ func openDirectoryInfo(path string, noFollow bool) (*os.File, os.FileInfo, error
 	return directory, info, nil
 }
 
-// OpenDirectory opens path as a directory without following a final symlink or
-// blocking on FIFOs/devices, and verifies via fstat that the opened descriptor
-// refers to a directory.
-func OpenDirectory(path string) (*os.File, error) {
-	directory, _, err := openDirectoryInfo(path, true)
-	return directory, err
-}
-
 // OpenDirectoryInfo opens path as a directory without following a final symlink
 // or blocking on FIFOs/devices and returns the FileInfo observed on the opened
 // descriptor.

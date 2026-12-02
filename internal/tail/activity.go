@@ -631,7 +631,7 @@ func (t *ActivityTracker) applyRecord(entry *activityEntry, fallback time.Time) 
 			if toolName == "" {
 				toolName = "?"
 			}
-			callID := safeJSONValue(msg.ToolCallID, "")
+			callID := safeJSONValue(msg.ToolCallID)
 			t.completeToolCall(callID, toolName)
 			if rawTruth(msg.IsError) {
 				t.set(toolName+" reported an error (see `tasks tail`).", at)
@@ -725,7 +725,7 @@ func (t *ActivityTracker) applyAssistantContentRaw(content rawJSON, at time.Time
 				name = "?"
 			}
 			calls = append(calls, pendingToolCall{
-				id:   safeJSONValue(block.ID, ""),
+				id:   safeJSONValue(block.ID),
 				name: name,
 				at:   at,
 			})
@@ -869,9 +869,9 @@ func rawJSONValue(raw rawJSON, fallback string) string {
 	return rawJSONString(raw)
 }
 
-func safeJSONValue(raw rawJSON, fallback string) string {
+func safeJSONValue(raw rawJSON) string {
 	if len(raw) == 0 {
-		return fallback
+		return ""
 	}
 	return Safe(rawJSONString(raw))
 }

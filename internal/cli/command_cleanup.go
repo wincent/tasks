@@ -712,10 +712,6 @@ func cleanupDestinationWithStore(tasks *store.Store, defaultTarget destination, 
 
 // Eligibility uses actual Git history, not the status written in Markdown.
 // The caller holds the task lock whenever it requests removal.
-func cleanMerged(repo *git.Repository, entry checkout, cwd string, prefix store.Prefix, defaultTarget destination, selected cleanupTarget, apply bool) error {
-	return cleanMergedWithPreview(repo, entry, cwd, prefix, defaultTarget, selected, apply, nil)
-}
-
 func cleanMergedWithPreview(repo *git.Repository, entry checkout, cwd string, prefix store.Prefix, defaultTarget destination, selected cleanupTarget, apply bool, pass *cleanupPass) error {
 	dest := selected.destination
 	n := taskBranchNumber(prefix, entry.Head.Branch)

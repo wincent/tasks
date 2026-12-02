@@ -766,21 +766,18 @@ func TestNextFollowWait(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		current time.Duration
-		hadData bool
 		want    time.Duration
 	}{
-		{0, false, 100 * time.Millisecond},
-		{100 * time.Millisecond, false, 200 * time.Millisecond},
-		{200 * time.Millisecond, false, 400 * time.Millisecond},
-		{400 * time.Millisecond, false, 800 * time.Millisecond},
-		{800 * time.Millisecond, false, time.Second},
-		{time.Second, false, time.Second},
-		{time.Second, true, 100 * time.Millisecond},
-		{400 * time.Millisecond, true, 100 * time.Millisecond},
+		{0, 100 * time.Millisecond},
+		{100 * time.Millisecond, 200 * time.Millisecond},
+		{200 * time.Millisecond, 400 * time.Millisecond},
+		{400 * time.Millisecond, 800 * time.Millisecond},
+		{800 * time.Millisecond, time.Second},
+		{time.Second, time.Second},
 	}
 	for _, tc := range cases {
-		if got := nextFollowWait(tc.current, tc.hadData); got != tc.want {
-			t.Errorf("nextFollowWait(%v, %v) = %v, want %v", tc.current, tc.hadData, got, tc.want)
+		if got := nextFollowWait(tc.current); got != tc.want {
+			t.Errorf("nextFollowWait(%v) = %v, want %v", tc.current, got, tc.want)
 		}
 	}
 }

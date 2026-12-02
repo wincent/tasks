@@ -39,7 +39,7 @@ func literalDirEntryExists(root, target string) (bool, error) {
 	return false, nil
 }
 
-func (rename *taskRename) check(store *Store, head git.ID, paths *newPathState) error {
+func (rename *taskRename) check(store *Store, paths *newPathState) error {
 	if !isLiteralRootFilename(rename.source) || !isLiteralRootFilename(rename.destination) || rename.source == rename.destination {
 		return fmt.Errorf("invalid task rename: %q -> %q", rename.source, rename.destination)
 	}

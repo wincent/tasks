@@ -284,7 +284,7 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 		}
 		if options.rename != nil {
 			paths.snapshot = store.TicketSnapshot(head.ID)
-			if err := options.rename.check(store, head.ID, &paths); err != nil {
+			if err := options.rename.check(store, &paths); err != nil {
 				return err
 			}
 		}

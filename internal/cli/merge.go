@@ -169,7 +169,7 @@ func mergeWork(ctx context.Context, repo *git.Repository, directory, cwd string,
 			if cleanup.destination != target {
 				err = fmt.Errorf("topic changed from %q to %q; review and retry", target, cleanup.destination)
 			} else {
-				err = cleanMerged(repo, source, cwd, prefix, defaultTarget, cleanup, true)
+				err = cleanMergedWithPreview(repo, source, cwd, prefix, defaultTarget, cleanup, true, nil)
 			}
 		}
 		if err != nil {

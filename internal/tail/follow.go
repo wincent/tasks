@@ -75,8 +75,8 @@ const (
 	followMaxPollInterval = time.Second
 )
 
-func nextFollowWait(current time.Duration, hadData bool) time.Duration {
-	if hadData || current < followMinPollInterval {
+func nextFollowWait(current time.Duration) time.Duration {
+	if current < followMinPollInterval {
 		return followMinPollInterval
 	}
 	next := current * 2
@@ -183,7 +183,7 @@ func Follow(ctx context.Context, file *os.File, worktree, sessionID string, colo
 					return ctx.Err()
 				case <-timer.C:
 				}
-				wait = nextFollowWait(wait, false)
+				wait = nextFollowWait(wait)
 				continue
 			}
 			atEOF = false

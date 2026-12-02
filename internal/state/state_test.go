@@ -634,8 +634,8 @@ func TestSyncDirectoryAndOpenDirectoryRejectFIFOAndSymlinks(t *testing.T) {
 	}
 	missing := filepath.Join(root, "missing")
 
-	// OpenDirectory / OpenDirectoryInfo must accept real directories and reject
-	// FIFOs, regular files, and all symlinks (including with trailing slash).
+	// OpenDirectoryInfo must accept real directories and reject FIFOs, regular
+	// files, and all symlinks (including with trailing slash).
 	f, info, err := OpenDirectoryInfo(realDir)
 	if err != nil {
 		t.Fatalf("OpenDirectoryInfo(realDir) = %v", err)
@@ -644,11 +644,11 @@ func TestSyncDirectoryAndOpenDirectoryRejectFIFOAndSymlinks(t *testing.T) {
 	if info == nil || !info.IsDir() {
 		t.Fatalf("OpenDirectoryInfo(realDir) info = %v, want dir", info)
 	}
-	if _, err := OpenDirectory(missing); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("OpenDirectory(missing) = %v, want os.ErrNotExist", err)
+	if _, _, err := OpenDirectoryInfo(missing); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("OpenDirectoryInfo(missing) = %v, want os.ErrNotExist", err)
 	}
-	if _, err := OpenDirectory(""); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("OpenDirectory(\"\") = %v, want os.ErrNotExist", err)
+	if _, _, err := OpenDirectoryInfo(""); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("OpenDirectoryInfo(\"\") = %v, want os.ErrNotExist", err)
 	}
 	for _, tc := range []struct {
 		name string
@@ -662,11 +662,11 @@ func TestSyncDirectoryAndOpenDirectoryRejectFIFOAndSymlinks(t *testing.T) {
 		{"link-file", linkFile},
 		{"dangling", dangling},
 	} {
-		if dir, err := OpenDirectory(tc.path); err == nil {
+		if dir, _, err := OpenDirectoryInfo(tc.path); err == nil {
 			dir.Close()
-			t.Fatalf("OpenDirectory(%s) succeeded, want error", tc.name)
+			t.Fatalf("OpenDirectoryInfo(%s) succeeded, want error", tc.name)
 		} else if tc.name == "dangling" && errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("OpenDirectory(dangling) = %v, want symlink error (not os.ErrNotExist)", err)
+			t.Fatalf("OpenDirectoryInfo(dangling) = %v, want symlink error (not os.ErrNotExist)", err)
 		}
 	}
 

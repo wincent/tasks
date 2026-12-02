@@ -97,7 +97,7 @@ func TestCleanupRejectsRetargetAfterDestinationSelection(t *testing.T) {
 			testutil.WriteFile(t, ticket, []byte(strings.Replace(string(testutil.ReadFile(t, ticket)), "Topic: before\n", "Topic: after\n", 1)))
 			commitFixtureFiles(t, filepath.Dir(ticket), "retarget task", filepath.Base(ticket))
 			if removal == "worktree" {
-				err = cleanMerged(repo, entry, root, "EXAMPLE", "main", target, true)
+				err = cleanMergedWithPreview(repo, entry, root, "EXAMPLE", "main", target, true, nil)
 			} else {
 				err = cleanMergedBranch(repo, refName, ref, nil, "EXAMPLE", "main", target, true, nil)
 			}
