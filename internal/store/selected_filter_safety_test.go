@@ -139,3 +139,175 @@ func TestSelectedFilterCommitCleansCRLFAndPreservesUnrelatedStaging(t *testing.T
 		t.Fatalf("native CRLF commit left selected file dirty: %v", err)
 	}
 }
+
+func TestArchiveMovePreflightRejectsFiltersAndEncodingsWithoutWrites(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		content    string
+		attributes string
+		config     map[string]string
+		wantErr    []string
+	}{
+		{
+			name:       "external-clean-filter",
+			content:    "# EXAMPLE-1001: Bucket\n\nStatus: merged\n",
+			attributes: "archive/1000/* filter=custom\n",
+			config:     map[string]string{"filter.custom.clean": "never-execute-this"},
+			wantErr:    []string{"external filter", "archive/1000/EXAMPLE-1001 Bucket.md"},
+		},
+		{
+			name:       "external-process-filter",
+			content:    "# EXAMPLE-1001: Bucket\n\nStatus: merged\n",
+			attributes: "archive/1000/* filter=custom\n",
+			config:     map[string]string{"filter.custom.process": "never-execute-this"},
+			wantErr:    []string{"external filter", "archive/1000/EXAMPLE-1001 Bucket.md"},
+		},
+		{
+			name:       "working-tree-encoding",
+			content:    "# EXAMPLE-1001: Bucket\n\nStatus: merged\n",
+			attributes: "archive/1000/* working-tree-encoding=UTF-16\n",
+			wantErr:    []string{"BOM", "archive/1000/EXAMPLE-1001 Bucket.md"},
+		},
+		{
+			name:       "safecrlf-line-endings",
+			content:    "# EXAMPLE-1001: Bucket\r\n\nStatus: merged\n",
+			attributes: "archive/1000/* text eol=lf\n",
+			config:     map[string]string{"core.autocrlf": "false", "core.safecrlf": "true"},
+			wantErr:    []string{"LF", "archive/1000/EXAMPLE-1001 Bucket.md"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo, tasks, _ := fixture(t)
+			for key, value := range map[string]string{"user.name": signature.Name, "user.email": signature.Email} {
+				if err := repo.SetLocalConfig(key, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := commitTestFiles(context.Background(), repo, map[string][]byte{
+				"EXAMPLE-1 First.md":     []byte("# EXAMPLE-1: First\n\nStatus: merged\n"),
+				"EXAMPLE-1001 Bucket.md": []byte(tc.content),
+			}, options()); err != nil {
+				t.Fatal(err)
+			}
+			testutil.WriteFile(t, filepath.Join(tasks.Path, ".gitattributes"), []byte(tc.attributes))
+			for key, value := range tc.config {
+				if err := repo.SetLocalConfig(key, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			session, err := Begin(context.Background(), repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Close()
+
+			before := snapshotWithoutLockDirMtime(t, tasks)
+			_, err = session.MoveTasks("EXAMPLE", []int{1, 1001}, true)
+			if err == nil {
+				t.Fatal("expected archive move preflight rejection")
+			}
+			for _, want := range tc.wantErr {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("archive move error = %v, want substring %q", err, want)
+				}
+			}
+			if !reflect.DeepEqual(before, snapshotWithoutLockDirMtime(t, tasks)) {
+				t.Fatal("rejected archive move changed objects, index, refs, metadata or worktree")
+			}
+		})
+	}
+}
+
+func TestRenameTaskPreflightRejectsFiltersAndEncodingsWithoutWrites(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		attributes string
+		config     map[string]string
+		newContent string
+		wantErr    []string
+	}{
+		{
+			name:       "external-clean-filter",
+			attributes: "*New.md filter=custom\n",
+			config:     map[string]string{"filter.custom.clean": "never-execute-this"},
+			newContent: "# EXAMPLE-1: New\n\nStatus: open\n",
+			wantErr:    []string{"external filter", "EXAMPLE-1 New.md"},
+		},
+		{
+			name:       "external-process-filter",
+			attributes: "*New.md filter=custom\n",
+			config:     map[string]string{"filter.custom.process": "never-execute-this"},
+			newContent: "# EXAMPLE-1: New\n\nStatus: open\n",
+			wantErr:    []string{"external filter", "EXAMPLE-1 New.md"},
+		},
+		{
+			name:       "working-tree-encoding",
+			attributes: "*New.md working-tree-encoding=UTF-16\n",
+			newContent: "# EXAMPLE-1: New\n\nStatus: open\n",
+			wantErr:    []string{"BOM", "EXAMPLE-1 New.md"},
+		},
+		{
+			name:       "safecrlf-line-endings",
+			attributes: "*New.md text eol=lf\n",
+			config:     map[string]string{"core.autocrlf": "false", "core.safecrlf": "true"},
+			newContent: "# EXAMPLE-1: New\r\n\nStatus: open\n",
+			wantErr:    []string{"LF", "EXAMPLE-1 New.md"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo, tasks, _ := fixture(t)
+			for key, value := range map[string]string{"user.name": signature.Name, "user.email": signature.Email} {
+				if err := repo.SetLocalConfig(key, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := commitTestFiles(context.Background(), repo, map[string][]byte{
+				"EXAMPLE-1 Old.md": []byte("# EXAMPLE-1: Old\n\nStatus: open\n"),
+			}, options()); err != nil {
+				t.Fatal(err)
+			}
+			testutil.WriteFile(t, filepath.Join(tasks.Path, ".gitattributes"), []byte(tc.attributes))
+			for key, value := range tc.config {
+				if err := repo.SetLocalConfig(key, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			session, err := Begin(context.Background(), repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Close()
+			preview, err := session.Preview("EXAMPLE")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer preview.Close()
+			head, err := preview.Head()
+			if err != nil {
+				t.Fatal(err)
+			}
+			task, err := preview.ReadWorking(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			before := snapshotWithoutLockDirMtime(t, tasks)
+			_, err = session.RenameTask(preview, head.ID, task, "EXAMPLE-1 New.md", []byte(tc.newContent), "chore: edit EXAMPLE-1")
+			if err == nil {
+				t.Fatal("expected task rename preflight rejection")
+			}
+			for _, want := range tc.wantErr {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("rename error = %v, want substring %q", err, want)
+				}
+			}
+			if !reflect.DeepEqual(before, snapshotWithoutLockDirMtime(t, tasks)) {
+				t.Fatal("rejected task rename changed objects, index, refs, metadata or worktree")
+			}
+		})
+	}
+}

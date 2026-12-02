@@ -319,11 +319,6 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 	if err := checkSelected(); err != nil {
 		return revision, err
 	}
-	if len(options.moves) != 0 || options.rename != nil {
-		if err := store.Repository.ValidateWorktreeContents(contents); err != nil {
-			return revision, err
-		}
-	}
 	originals := make(map[string][]byte)
 	for _, name := range names {
 		if options.rename != nil && name == options.rename.destination {
