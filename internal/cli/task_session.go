@@ -226,6 +226,10 @@ func newSessionDirectory(scope string, streams IO) (string, error) {
 }
 
 func prepareSession(directory, scope, root, branch string, n int, saved *taskSession, streams IO) (taskSession, error) {
+	return prepareSessionWithSync(directory, scope, root, branch, n, saved, streams, nil)
+}
+
+func prepareSessionWithSync(directory, scope, root, branch string, n int, saved *taskSession, streams IO, syncDirectory func(string) error) (taskSession, error) {
 	record := taskSession{Worktree: root, Branch: branch}
 	var prior *taskSession
 	if saved != nil && saved.Worktree == root && (saved.Branch == "" || saved.Branch == branch) {
@@ -311,12 +315,24 @@ func prepareSession(directory, scope, root, branch string, n int, saved *taskSes
 	id := hex[:8] + "-" + hex[8:12] + "-4" + hex[13:16] + "-a" + hex[17:20] + "-" + hex[20:]
 	record.SessionID = &id
 	record.SessionFile = filepath.Join(path, id+".jsonl")
-	f, err := os.OpenFile(record.SessionFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
+	var header bytes.Buffer
+	if err := json.NewEncoder(&header).Encode(map[string]any{
+		"type":      "session",
+		"version":   3,
+		"id":        id,
+		"cwd":       root,
+		"timestamp": streams.currentTime().UTC().Format(time.RFC3339Nano),
+	}); err != nil {
 		return record, err
 	}
-	err = json.NewEncoder(f).Encode(map[string]any{"type": "session", "version": 3, "id": id, "cwd": root, "timestamp": streams.currentTime().UTC().Format(time.RFC3339Nano)})
-	return record, errors.Join(err, f.Close())
+	var batch state.Batch
+	if _, err := batch.AtomicCreate(record.SessionFile, header.Bytes()); err != nil {
+		return record, err
+	}
+	if err := batch.SyncDirectoriesWith(syncDirectory); err != nil {
+		return record, err
+	}
+	return record, nil
 }
 
 func lockHeld(path string) (bool, error) {
