@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -870,6 +871,108 @@ func TestOpenAndReadRegularRejectsNonRegularFiles(t *testing.T) {
 	}
 }
 
+type errReader struct {
+	data []byte
+	err  error
+}
+
+func (r *errReader) Read(p []byte) (int, error) {
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, r.err
+}
+
+func TestReadRegularInfoPreallocation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	for _, tc := range []struct {
+		name    string
+		content []byte
+	}{
+		{name: "empty", content: nil},
+		{name: "small", content: []byte("hello, world\n")},
+		{name: "over-512", content: bytes.Repeat([]byte("a"), 513)},
+		{name: "large-4k", content: bytes.Repeat([]byte("0123456789abcdef"), 256)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(dir, tc.name)
+			if err := os.WriteFile(path, tc.content, 0600); err != nil {
+				t.Fatal(err)
+			}
+			got, info, err := ReadRegularInfo(path)
+			if err != nil {
+				t.Fatalf("ReadRegularInfo(%s): %v", tc.name, err)
+			}
+			if !bytes.Equal(got, tc.content) {
+				t.Fatalf("ReadRegularInfo(%s): got len=%d, want len=%d", tc.name, len(got), len(tc.content))
+			}
+			if info == nil || info.Size() != int64(len(tc.content)) {
+				t.Fatalf("ReadRegularInfo(%s): info=%v, want size=%d", tc.name, info, len(tc.content))
+			}
+			if cap(got) != len(tc.content)+1 {
+				t.Fatalf("ReadRegularInfo(%s): cap=%d, want %d", tc.name, cap(got), len(tc.content)+1)
+			}
+		})
+	}
+
+	// Concurrent growth after fstat still reads the entire file.
+	growingPath := filepath.Join(dir, "growing.bin")
+	initial := bytes.Repeat([]byte("x"), 128)
+	if err := os.WriteFile(growingPath, initial, 0600); err != nil {
+		t.Fatal(err)
+	}
+	file, staleInfo, err := openRegularInfo(growingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	appended := append(append([]byte(nil), initial...), bytes.Repeat([]byte("y"), 4096)...)
+	if err := os.WriteFile(growingPath, appended, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readPreallocated(file, staleInfo.Size())
+	if err != nil {
+		t.Fatalf("readPreallocated(growing): %v", err)
+	}
+	if !bytes.Equal(got, appended) {
+		t.Fatalf("readPreallocated(growing): got len=%d, want %d", len(got), len(appended))
+	}
+
+	for _, tc := range []struct {
+		name     string
+		content  []byte
+		sizeHint int64
+		wantCap  int
+	}{
+		{name: "empty-zero-hint", content: nil, sizeHint: 0, wantCap: 1},
+		{name: "grew-from-zero", content: bytes.Repeat([]byte("z"), 1024), sizeHint: 0},
+		{name: "shrunk", content: []byte("short"), sizeHint: 4096, wantCap: 4097},
+		{name: "negative-hint", content: []byte("fallback"), sizeHint: -1, wantCap: 512},
+		{name: "max-int-hint", content: []byte("overflow-guard"), sizeHint: math.MaxInt, wantCap: 512},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := readPreallocated(bytes.NewReader(tc.content), tc.sizeHint)
+			if err != nil {
+				t.Fatalf("readPreallocated(%s): %v", tc.name, err)
+			}
+			if !bytes.Equal(got, tc.content) {
+				t.Fatalf("readPreallocated(%s): got %d bytes, want %d bytes", tc.name, len(got), len(tc.content))
+			}
+			if tc.wantCap > 0 && cap(got) != tc.wantCap {
+				t.Fatalf("readPreallocated(%s): cap=%d, want %d", tc.name, cap(got), tc.wantCap)
+			}
+		})
+	}
+
+	readErr := errors.New("synthetic read error")
+	if _, err := readPreallocated(&errReader{data: []byte("partial"), err: readErr}, 16); !errors.Is(err, readErr) {
+		t.Fatalf("readPreallocated(error) = %v, want %v", err, readErr)
+	}
+}
+
 func TestReadRegularLimit(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -897,6 +1000,18 @@ func TestReadRegularLimit(t *testing.T) {
 	}
 	if got, err := ReadRegularLimit(empty, 0); err != nil || len(got) != 0 {
 		t.Fatalf("ReadRegularLimit(empty, 0) = %q, %v", got, err)
+	}
+
+	large := filepath.Join(dir, "large.txt")
+	largeData := bytes.Repeat([]byte("abcdefgh"), 256) // 2048 bytes (> 512)
+	if err := os.WriteFile(large, largeData, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadRegularLimit(large, int64(len(largeData))); err != nil || !bytes.Equal(got, largeData) {
+		t.Fatalf("ReadRegularLimit(large exact) = len %d, %v", len(got), err)
+	}
+	if _, err := ReadRegularLimit(large, int64(len(largeData))-1); !errors.Is(err, ErrFileTooLarge) {
+		t.Fatalf("ReadRegularLimit(large over) = %v, want ErrFileTooLarge", err)
 	}
 
 	sparse := filepath.Join(dir, "sparse.bin")

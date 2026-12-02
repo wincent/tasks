@@ -51,6 +51,28 @@ func OpenRegular(path string) (*os.File, error) {
 	return file, err
 }
 
+func readPreallocated(r io.Reader, sizeHint int64) ([]byte, error) {
+	capacity := 512
+	if sizeHint >= 0 && sizeHint < math.MaxInt {
+		capacity = int(sizeHint) + 1
+	}
+	data := make([]byte, 0, capacity)
+	for {
+		n, err := r.Read(data[len(data):cap(data)])
+		data = data[:len(data)+n]
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return data, nil
+			}
+			return nil, err
+		}
+		if len(data) >= cap(data) {
+			d := append(data[:cap(data)], 0)
+			data = d[:len(data)]
+		}
+	}
+}
+
 // ReadRegularInfo reads the contents of a regular non-symlink file without
 // blocking on FIFOs/devices and returns the FileInfo observed on the opened
 // descriptor before reading.
@@ -60,7 +82,7 @@ func ReadRegularInfo(path string) ([]byte, os.FileInfo, error) {
 		return nil, nil, err
 	}
 	defer file.Close()
-	data, err := io.ReadAll(file)
+	data, err := readPreallocated(file, info.Size())
 	if err != nil {
 		return nil, nil, err
 	}

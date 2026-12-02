@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -77,6 +78,50 @@ func readRegularFile(path string) ([]byte, error) {
 	return readPreallocated(file, info.Size())
 }
 
+func readBoundedPreallocated(r io.Reader, sizeHint, maxBytes int64) ([]byte, error) {
+	if maxBytes < 0 {
+		return nil, errFileTooLarge
+	}
+	capacity := 512
+	if sizeHint >= 0 {
+		hint := sizeHint
+		if hint > maxBytes {
+			hint = maxBytes
+		}
+		if hint < math.MaxInt {
+			capacity = int(hint) + 1
+		}
+	} else if maxBytes < 512 {
+		capacity = int(maxBytes) + 1
+	}
+	reader := r
+	if maxBytes < math.MaxInt64 {
+		reader = io.LimitReader(r, maxBytes+1)
+	}
+	data := make([]byte, 0, capacity)
+	for {
+		n, err := reader.Read(data[len(data):cap(data)])
+		data = data[:len(data)+n]
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, err
+		}
+		if int64(len(data)) > maxBytes {
+			return nil, errFileTooLarge
+		}
+		if len(data) >= cap(data) {
+			d := append(data[:cap(data)], 0)
+			data = d[:len(data)]
+		}
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errFileTooLarge
+	}
+	return data, nil
+}
+
 // readBoundedRegularFile opens path without following symlinks or blocking on
 // FIFOs/devices, verifies it is a regular file, and reads at most maxBytes,
 // returning the bytes along with the opened descriptor's FileInfo.
@@ -86,15 +131,12 @@ func readBoundedRegularFile(path string, maxBytes int64) ([]byte, os.FileInfo, e
 		return nil, nil, err
 	}
 	defer file.Close()
-	if info.Size() > maxBytes {
+	if maxBytes < 0 || info.Size() > maxBytes {
 		return nil, nil, errFileTooLarge
 	}
-	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	data, err := readBoundedPreallocated(file, info.Size(), maxBytes)
 	if err != nil {
 		return nil, nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, nil, errFileTooLarge
 	}
 	return data, info, nil
 }
