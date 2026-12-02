@@ -1308,6 +1308,256 @@ func TestLockProbeCacheHeldUnlockErrorHandling(t *testing.T) {
 	}
 }
 
+func TestProbeLockConcurrentUnlink(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		mode int
+	}{
+		{"shared", syscall.LOCK_SH},
+		{"exclusive", syscall.LOCK_EX},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+
+			// Unlocked file unlinked between OpenFile and Lstat returns an
+			// unlocked empty Probe and releases its flock and descriptor.
+			unlocked := filepath.Join(dir, "unlocked.lock")
+			if err := os.WriteFile(unlocked, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			hardlink := filepath.Join(dir, "unlocked-hardlink.lock")
+			if err := os.Link(unlocked, hardlink); err != nil {
+				t.Fatal(err)
+			}
+			probe, err := probeLockWith(unlocked, tc.mode, func(p string) (os.FileInfo, error) {
+				if err := os.Remove(p); err != nil {
+					t.Fatal(err)
+				}
+				return os.Lstat(p)
+			})
+			if err != nil {
+				t.Fatalf("probeLockWith(unlocked unlink) error = %v, want nil", err)
+			}
+			if probe == nil || probe.Held || probe.file != nil {
+				t.Fatalf("probeLockWith(unlocked unlink) = %+v, want empty unlocked Probe", probe)
+			}
+			if err := probe.Close(); err != nil {
+				t.Fatalf("probe.Close() = %v, want nil", err)
+			}
+			lock, err := TryLock(hardlink)
+			if err != nil {
+				t.Fatalf("TryLock on hardlink after probeLockWith unlink failed (lock leaked): %v", err)
+			}
+			if err := lock.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Exclusively locked file unlinked between OpenFile and Lstat is
+			// also treated as unlocked once the path no longer exists.
+			heldPath := filepath.Join(dir, "held.lock")
+			heldLock, err := TryLock(heldPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer heldLock.Close()
+			probe, err = probeLockWith(heldPath, tc.mode, func(p string) (os.FileInfo, error) {
+				if err := os.Remove(p); err != nil {
+					t.Fatal(err)
+				}
+				return os.Lstat(p)
+			})
+			if err != nil {
+				t.Fatalf("probeLockWith(held unlink) error = %v, want nil", err)
+			}
+			if probe == nil || probe.Held || probe.file != nil {
+				t.Fatalf("probeLockWith(held unlink) = %+v, want empty unlocked Probe", probe)
+			}
+			if err := probe.Close(); err != nil {
+				t.Fatalf("probe.Close() = %v, want nil", err)
+			}
+
+			// Non-ErrNotExist Lstat errors still fail closed and release locks.
+			errPath := filepath.Join(dir, "lstat-err.lock")
+			if err := os.WriteFile(errPath, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			probe, err = probeLockWith(errPath, tc.mode, func(string) (os.FileInfo, error) {
+				return nil, syscall.EIO
+			})
+			if !errors.Is(err, syscall.EIO) || probe != nil {
+				t.Fatalf("probeLockWith(EIO) = (%+v, %v), want (nil, EIO)", probe, err)
+			}
+			lock, err = TryLock(errPath)
+			if err != nil {
+				t.Fatalf("TryLock after probeLockWith(EIO) failed (lock leaked): %v", err)
+			}
+			if err := lock.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestLockProbeCacheHeldConcurrentUnlink(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	// Cache-miss path: unlocked file unlinked between OpenFile and Lstat
+	// unlocks, closes, leaves no cache entry, and returns (false, nil).
+	unlocked := filepath.Join(dir, "unlocked.lock")
+	if err := os.WriteFile(unlocked, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	hardlink := filepath.Join(dir, "unlocked-hardlink.lock")
+	if err := os.Link(unlocked, hardlink); err != nil {
+		t.Fatal(err)
+	}
+	cache := NewLockProbeCache()
+	defer cache.Close()
+	unlockCalls := 0
+	cache.unlock = func(fd int) error {
+		unlockCalls++
+		return unlockFlock(fd)
+	}
+	cache.lstat = func(p string) (os.FileInfo, error) {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+		return os.Lstat(p)
+	}
+	if held, err := cache.Held(unlocked); err != nil || held {
+		t.Fatalf("cache-miss Held(unlocked unlink) = (%v, %v), want (false, nil)", held, err)
+	}
+	if unlockCalls != 1 {
+		t.Fatalf("cache-miss unlock calls on unlocked unlink = %d, want 1", unlockCalls)
+	}
+	if _, ok := cache.entries[unlocked]; ok {
+		t.Fatal("cache-miss Held cached unlinked path")
+	}
+	lock, err := TryLock(hardlink)
+	if err != nil {
+		t.Fatalf("TryLock on hardlink after cache-miss unlink failed (LOCK_SH leaked): %v", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cache-miss path: exclusively locked file unlinked between OpenFile and
+	// Lstat does not call unlock, closes, leaves no cache entry, and returns
+	// (false, nil).
+	heldPath := filepath.Join(dir, "held.lock")
+	heldLock, err := TryLock(heldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer heldLock.Close()
+	unlockCalls = 0
+	if held, err := cache.Held(heldPath); err != nil || held {
+		t.Fatalf("cache-miss Held(held unlink) = (%v, %v), want (false, nil)", held, err)
+	}
+	if unlockCalls != 0 {
+		t.Fatalf("cache-miss unlock calls on held unlink = %d, want 0", unlockCalls)
+	}
+	if _, ok := cache.entries[heldPath]; ok {
+		t.Fatal("cache-miss Held cached unlinked held path")
+	}
+
+	// Cache-miss path: if unlock fails on an unlinked unlocked file, fail
+	// closed by closing the descriptor (releasing LOCK_SH) and returning the
+	// unlock error without caching.
+	unlockFailPath := filepath.Join(dir, "unlock-fail.lock")
+	if err := os.WriteFile(unlockFailPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	unlockFailLink := filepath.Join(dir, "unlock-fail-hardlink.lock")
+	if err := os.Link(unlockFailPath, unlockFailLink); err != nil {
+		t.Fatal(err)
+	}
+	unlockErr := errors.New("synthetic unlock failure")
+	cache.unlock = func(int) error {
+		return unlockErr
+	}
+	if held, err := cache.Held(unlockFailPath); !errors.Is(err, unlockErr) || held {
+		t.Fatalf("cache-miss Held(unlink + unlock error) = (%v, %v), want (false, %v)", held, err, unlockErr)
+	}
+	if _, ok := cache.entries[unlockFailPath]; ok {
+		t.Fatal("cache-miss Held cached path after unlock failure")
+	}
+	lock, err = TryLock(unlockFailLink)
+	if err != nil {
+		t.Fatalf("TryLock after unlink + unlock failure failed (LOCK_SH leaked): %v", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cache-hit inode replacement followed by cache-miss unlink evicts the old
+	// entry, leaves no stale cache entry, and returns (false, nil).
+	replacedPath := filepath.Join(dir, "replaced.lock")
+	if err := os.WriteFile(replacedPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cache.unlock = nil
+	cache.lstat = nil
+	if held, err := cache.Held(replacedPath); err != nil || held {
+		t.Fatalf("warm replacedPath Held = (%v, %v), want (false, nil)", held, err)
+	}
+	if _, ok := cache.entries[replacedPath]; !ok {
+		t.Fatal("expected replacedPath to be cached")
+	}
+	replacement := filepath.Join(dir, "replacement.lock")
+	if err := os.WriteFile(replacement, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, replacedPath); err != nil {
+		t.Fatal(err)
+	}
+	lstatCalls := 0
+	cache.lstat = func(p string) (os.FileInfo, error) {
+		lstatCalls++
+		if lstatCalls == 2 {
+			if err := os.Remove(p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return os.Lstat(p)
+	}
+	if held, err := cache.Held(replacedPath); err != nil || held {
+		t.Fatalf("replaced + unlinked Held = (%v, %v), want (false, nil)", held, err)
+	}
+	if lstatCalls != 2 {
+		t.Fatalf("lstat calls during replace + unlink = %d, want 2", lstatCalls)
+	}
+	if _, ok := cache.entries[replacedPath]; ok {
+		t.Fatal("stale cache entry remained after replace + unlink")
+	}
+
+	// Cache-miss path: non-ErrNotExist Lstat errors still fail closed and
+	// release LOCK_SH.
+	errPath := filepath.Join(dir, "lstat-err.lock")
+	if err := os.WriteFile(errPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cache.lstat = func(string) (os.FileInfo, error) {
+		return nil, syscall.EIO
+	}
+	if held, err := cache.Held(errPath); !errors.Is(err, syscall.EIO) || held {
+		t.Fatalf("cache-miss Held(EIO) = (%v, %v), want (false, EIO)", held, err)
+	}
+	if _, ok := cache.entries[errPath]; ok {
+		t.Fatal("cache-miss Held cached path after EIO")
+	}
+	lock, err = TryLock(errPath)
+	if err != nil {
+		t.Fatalf("TryLock after cache-miss Held(EIO) failed (LOCK_SH leaked): %v", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 type syntheticFileInfo struct {
 	modTime time.Time
 }
