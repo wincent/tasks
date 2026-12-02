@@ -180,7 +180,18 @@ func literalKey(key string) (string, bool) {
 	return key, strings.HasPrefix(key, "ssh-")
 }
 
-func temporary() (string, error) { return os.MkdirTemp("", "task-signature-*") }
+func temporary() (string, error) {
+	dir, err := os.MkdirTemp("", "task-signature-*")
+	if err != nil {
+		return "", err
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	return abs, nil
+}
 func writeTemporary(dir, name string, data []byte) (string, error) {
 	path := filepath.Join(dir, name)
 	return path, os.WriteFile(path, data, 0600)
@@ -237,7 +248,7 @@ func (a Adapter) Sign(ctx context.Context, p Policy, payload []byte, committer g
 		if isLiteral {
 			args = append(args, "-U")
 		}
-		args = append(args, path)
+		args = append(args, "--", path)
 		if _, _, err = a.run(ctx, args, nil); err != nil {
 			return nil, err
 		}
@@ -303,8 +314,9 @@ func validateArmor(signature, format string) error {
 	return nil
 }
 
-// VerifyMerge implements merge's stricter result policy: only GOODSIG qualifies,
-// not expired signatures/keys, even when generic Git verification accepts Y.
+// VerifyMerge implements merge's stricter result policy: only GOODSIG with
+// VALIDSIG qualifies, not expired signatures/keys, even when generic Git
+// verification accepts Y.
 func (a Adapter) VerifyMerge(ctx context.Context, p Policy, payload, signature []byte) error {
 	format := signatureFormat(string(signature))
 	if format == "" {
@@ -326,12 +338,12 @@ func (a Adapter) VerifyMerge(ctx context.Context, p Policy, payload, signature [
 	if format == "openpgp" {
 		args = append(args, "--keyid-format=long")
 	}
-	args = append(args, "--status-fd=1", "--verify", path, "-")
+	args = append(args, "--status-fd=1", "--verify", "--", path, "-")
 	output, _, err := a.run(ctx, args, payload)
 	if err != nil {
 		return err
 	}
-	good, exclusive, level := false, 0, 0
+	good, exclusive, valid, trusts, level := false, 0, 0, 0, 0
 	for _, line := range strings.Split(output, "\n") {
 		if !strings.HasPrefix(line, "[GNUPG:] ") {
 			continue
@@ -343,7 +355,14 @@ func (a Adapter) VerifyMerge(ctx context.Context, p Policy, payload, signature [
 				good = name == "GOODSIG "
 			}
 		}
+		if strings.HasPrefix(status, "VALIDSIG ") {
+			valid++
+		}
 		if strings.HasPrefix(status, "TRUST_") {
+			trusts++
+			if trusts > 1 {
+				return errors.New("commit has duplicate signature trust status")
+			}
 			fields := strings.Fields(strings.TrimPrefix(status, "TRUST_"))
 			if len(fields) == 0 {
 				return errors.New("invalid signer trust status")
@@ -354,7 +373,7 @@ func (a Adapter) VerifyMerge(ctx context.Context, p Policy, payload, signature [
 			}
 		}
 	}
-	if !good || exclusive != 1 {
+	if !good || exclusive != 1 || valid != 1 {
 		return errors.New("commit has a bad, absent, expired, revoked or ambiguous signature")
 	}
 	if level < p.MinimumTrust {
