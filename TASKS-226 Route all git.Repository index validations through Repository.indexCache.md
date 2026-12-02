@@ -1,6 +1,6 @@
 # TASKS-226: Route all git.Repository index validations through Repository.indexCache
 
-Status: active
+Status: merged
 
 ## Description
 
