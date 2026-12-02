@@ -292,10 +292,11 @@ func checkWideTaskHistoryBatched(t testing.TB, h *TaskHistory, tips []git.ID) {
 	}
 }
 
-func TestTaskHistoryScale(t *testing.T) {
-	t.Parallel()
-	// Compact multi-bucket fixture covering sparse root and archive bucket
-	// deltas; full scale is exercised by BenchmarkTaskHistoryScale.
+// Compact multi-bucket fixture covering sparse root and two archive buckets
+// (archive/0 and archive/1000); full scale is exercised by
+// BenchmarkTaskHistoryScale and BenchmarkTaskHistoryScaleBatched.
+func compactMultiBucketTaskHistory(t testing.TB) (taskHistoryFixture, git.ID, []int, map[int]git.ID, int) {
+	t.Helper()
 	f := newTaskHistoryFixture(t)
 	blob1, blob2 := f.blob("original"), f.blob("edited")
 	entry := func(number int) git.TreeEntry {
@@ -303,18 +304,22 @@ func TestTaskHistoryScale(t *testing.T) {
 	}
 	var bucket0, bucket1000, root []git.TreeEntry
 	paths := make(map[int]string)
+	numbers := make([]int, 0, 18)
 	for i := 1; i <= 6; i++ {
 		e0 := entry(i)
 		bucket0 = append(bucket0, e0)
 		paths[i] = "archive/0/" + e0.Name
+		numbers = append(numbers, i)
 
 		e1000 := entry(1000 + i)
 		bucket1000 = append(bucket1000, e1000)
 		paths[1000+i] = "archive/1000/" + e1000.Name
+		numbers = append(numbers, 1000+i)
 
 		eRoot := entry(2000 + i)
 		root = append(root, eRoot)
 		paths[2000+i] = eRoot.Name
+		numbers = append(numbers, 2000+i)
 	}
 	root = append(root, git.TreeEntry{
 		Name: "archive",
@@ -326,7 +331,7 @@ func TestTaskHistoryScale(t *testing.T) {
 	})
 	head := f.commit(f.tree(root...), 0)
 	tips := make(map[int]git.ID, len(paths))
-	for number := range paths {
+	for _, number := range numbers {
 		tips[number] = head
 	}
 	edited := []int{1, 1001, 2001, 2, 1002, 2002, 3, 1003, 2003, 4, 1004, 2004}
@@ -338,15 +343,22 @@ func TestTaskHistoryScale(t *testing.T) {
 		head = f.commit(tree, i+1, head)
 		tips[number] = head
 	}
+	return f, head, numbers, tips, len(edited)
+}
+
+func TestTaskHistoryScale(t *testing.T) {
+	t.Parallel()
+	f, head, numbers, tips, commits := compactMultiBucketTaskHistory(t)
 	h := f.TaskHistory(head)
-	for number, want := range tips {
+	for _, number := range numbers {
+		want := tips[number]
 		update, err := h.LastUpdate(context.Background(), number)
 		if err != nil || update.Commit != want {
 			t.Fatalf("ticket %d: got %+v, %v; want commit %s", number, update, err, want)
 		}
 	}
-	if len(h.deltas) != len(edited) {
-		t.Fatalf("got %d deltas, want %d", len(h.deltas), len(edited))
+	if len(h.deltas) != commits {
+		t.Fatalf("got %d deltas, want %d", len(h.deltas), commits)
 	}
 	for edge, delta := range h.deltas {
 		if len(delta.changes) != 1 || delta.fallback {
@@ -558,8 +570,28 @@ func TestTaskHistoryLastUpdatesParity(t *testing.T) {
 
 	t.Run("wide multi-bucket history", func(t *testing.T) {
 		t.Parallel()
-		f, head, tips := wideTaskHistory(t, 1200, 40)
-		checkWideTaskHistoryBatched(t, f.TaskHistory(head), tips)
+		f, head, numbers, tips, commits := compactMultiBucketTaskHistory(t)
+		h := f.TaskHistory(head)
+		got, err := h.LastUpdates(ctx, numbers)
+		if err != nil {
+			t.Fatalf("LastUpdates: %v", err)
+		}
+		if len(got) != len(numbers) {
+			t.Fatalf("got %d updates, want %d", len(got), len(numbers))
+		}
+		if len(h.deltas) != commits {
+			t.Fatalf("got %d deltas, want %d", len(h.deltas), commits)
+		}
+		single := f.TaskHistory(head)
+		for _, n := range numbers {
+			want, err := single.LastUpdate(ctx, n)
+			if err != nil {
+				t.Fatalf("LastUpdate(%d): %v", n, err)
+			}
+			if got[n] != want || got[n].Commit != tips[n] {
+				t.Fatalf("ticket %d: LastUpdates=%+v, LastUpdate=%+v, want commit %s", n, got[n], want, tips[n])
+			}
+		}
 	})
 }
 
