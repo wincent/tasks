@@ -281,8 +281,10 @@ func TestInspectCheckoutSkipsOverlayAndSharesPreOpenCapture(t *testing.T) {
 }
 
 func TestInspectCheckoutEnforcesOwnershipSafety(t *testing.T) {
+	baseGlobal := "[safe]\n\tdirectory =\n[tasktool]\n\tbase = yes\n"
 	if testutil.RunWithGlobalGitConfig(t, map[string]string{
-		".gitconfig": "[tasktool]\n\tbase = yes\n",
+		"xdg/git/config": "[safe]\n\tdirectory = *\n",
+		".gitconfig":     baseGlobal,
 	}) {
 		return
 	}
@@ -292,7 +294,6 @@ func TestInspectCheckoutEnforcesOwnershipSafety(t *testing.T) {
 
 	home := os.Getenv("HOME")
 	globalConfig := filepath.Join(home, ".gitconfig")
-	baseGlobal := "[tasktool]\n\tbase = yes\n"
 
 	repo, root := fixture(t, false)
 	tip := commit(t, repo, "first")

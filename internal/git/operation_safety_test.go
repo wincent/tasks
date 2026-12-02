@@ -444,7 +444,7 @@ func TestWorktreeCleanBatchEncodingFiltersAndEdgeCases(t *testing.T) {
 	longDriver := strings.Repeat("d", 140)
 	attrs := strings.Join([]string{
 		"crlf.txt text eol=crlf",
-		"utf16.txt working-tree-encoding=UTF-16",
+		"utf16.txt working-tree-encoding=UTF-16BE-BOM",
 		"utf8.txt working-tree-encoding=UTF-8",
 		"bool-enc.txt working-tree-encoding",
 		"smudge-only.txt filter=smudgeonly",
@@ -461,7 +461,7 @@ func TestWorktreeCleanBatchEncodingFiltersAndEdgeCases(t *testing.T) {
 	if err := repo.SetLocalConfig("filter.smudgeonly.smudge", "never-execute"); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.SetLocalConfig("core.checkRoundtripEncoding", "UTF-16"); err != nil {
+	if err := repo.SetLocalConfig("core.checkRoundtripEncoding", "UTF-16BE-BOM"); err != nil {
 		t.Fatal(err)
 	}
 
