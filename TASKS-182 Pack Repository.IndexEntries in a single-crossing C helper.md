@@ -1,6 +1,6 @@
 # TASKS-182: Pack Repository.IndexEntries in a single-crossing C helper
 
-Status: active
+Status: merged
 
 ## Description
 
