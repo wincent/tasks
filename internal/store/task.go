@@ -209,6 +209,34 @@ func parseStatusHeader(header string) (string, error) {
 	return status, nil
 }
 
+var (
+	topicLinePrefix = []byte("Topic:")
+	newlineByte     = []byte{'\n'}
+	crByte          = []byte{'\r'}
+	spaceByte       = []byte{' '}
+)
+
+func parseTopicHeaderBytes(header []byte) (string, error) {
+	var topic string
+	for line := range bytes.SplitSeq(header, newlineByte) {
+		line = bytes.TrimSuffix(line, crByte)
+		value, found := bytes.CutPrefix(line, topicLinePrefix)
+		if !found {
+			continue
+		}
+		nameBytes, spaced := bytes.CutPrefix(value, spaceByte)
+		if topic != "" || !spaced {
+			return "", errors.New("expected at most one Topic: BRANCH line naming a local implementation branch")
+		}
+		name := string(nameBytes)
+		if !ValidTopic(name) {
+			return "", errors.New("expected at most one Topic: BRANCH line naming a local implementation branch")
+		}
+		topic = name
+	}
+	return topic, nil
+}
+
 func parseTopicHeader(header string) (string, error) {
 	var topic string
 	for line := range strings.SplitSeq(header, "\n") {
@@ -407,6 +435,16 @@ func Topic(content string) (string, error) {
 	}
 	header, _ := taskHeader(content)
 	return parseTopicHeader(header)
+}
+
+// TopicBytes reads the optional destination from raw task bytes without copying
+// the full file into a string. An empty result means the repository's default
+// target branch.
+func TopicBytes(content []byte) (string, error) {
+	if hasMergeConflictBytes(content) {
+		return "", errors.New("unresolved merge conflict markers; resolve the task record first")
+	}
+	return parseTopicHeaderBytes(taskHeaderBytes(content))
 }
 
 var taskBodyMarker = []byte("\n## ")

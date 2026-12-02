@@ -33,23 +33,51 @@ func (store *Store) CommittedTopics(revision git.ID) (map[string]string, error) 
 	if err != nil {
 		return nil, err
 	}
-	topics := make(map[string]string)
-	for _, entry := range append(entries, archived...) {
+	allEntries := append(entries, archived...)
+	type committedCandidate struct {
+		name string
+		id   string
+	}
+	candidates := make([]committedCandidate, 0, len(allEntries))
+	oids := make([]git.ID, 0, len(allEntries))
+	var nonRegularName string
+	for _, entry := range allEntries {
 		id, ok := parseTicketTopicPath(entry.name)
 		if !ok {
 			continue
 		}
-		content, err := store.readTaskEntry(entry, true, false)
+		if entry.tree.Mode != 0100644 && entry.tree.Mode != 0100755 {
+			nonRegularName = entry.name
+			break
+		}
+		candidates = append(candidates, committedCandidate{name: entry.name, id: id})
+		oids = append(oids, entry.tree.ID)
+	}
+	topics := make(map[string]string)
+	if len(oids) > 0 {
+		scan, err := store.Repository.ScanTopicBlobs(oids)
 		if err != nil {
-			return nil, fmt.Errorf("read topic in %s: %w", entry.name, err)
+			return nil, err
 		}
-		topic, err := Topic(string(content))
-		if err != nil {
-			return nil, fmt.Errorf("read topic in %s: %w", entry.name, err)
+		for _, match := range scan.Matches {
+			candidate := candidates[match.Index]
+			if !utf8.Valid(match.Data) {
+				return nil, fmt.Errorf("read topic in %s: task must be UTF-8", candidate.name)
+			}
+			topic, err := TopicBytes(match.Data)
+			if err != nil {
+				return nil, fmt.Errorf("read topic in %s: %w", candidate.name, err)
+			}
+			if topic != "" {
+				topics[topic] = candidate.id
+			}
 		}
-		if topic != "" {
-			topics[topic] = id
+		if scan.FailedErr != nil {
+			return nil, fmt.Errorf("read topic in %s: %w", candidates[scan.FailedIndex].name, scan.FailedErr)
 		}
+	}
+	if nonRegularName != "" {
+		return nil, fmt.Errorf("read topic in %s: task must be a regular file", nonRegularName)
 	}
 	return topics, nil
 }
@@ -152,7 +180,7 @@ func (store *Store) workingTopics() (map[string]string, int, error) {
 		if !utf8.Valid(content) {
 			return nil, reads, fmt.Errorf("read topic in %s: task must be UTF-8", name)
 		}
-		topic, err := Topic(string(content))
+		topic, err := TopicBytes(content)
 		if err != nil {
 			return nil, reads, fmt.Errorf("read topic in %s: %w", name, err)
 		}

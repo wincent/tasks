@@ -7,8 +7,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/wincent/tasks/internal/git"
 )
@@ -816,4 +818,442 @@ func TestTopicsIgnoreOutOfRangeNumericSuffixes(t *testing.T) {
 	if !reflect.DeepEqual(recorded, wantRecorded) {
 		t.Fatalf("RecordedTopics = %v, want %v", recorded, wantRecorded)
 	}
+}
+
+func TestTopicBytesParity(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{"empty", ""},
+		{"valid-simple", "# EXAMPLE-1: Title\n\nStatus: open\nTopic: feature/one\n\n## Description\n\nBody.\n"},
+		{"valid-utf8-branch", "# EXAMPLE-1: Title\n\nStatus: open\nTopic: feature/café\n\n## Description\n\nBody.\n"},
+		{"valid-crlf", "# EXAMPLE-1: Title\r\n\r\nStatus: open\r\nTopic: feature/crlf\r\n\r\n## Description\r\n\r\nBody.\r\n"},
+		{"valid-offset-zero", "Topic: first-line\n\n## Description\n\nBody.\n"},
+		{"valid-no-body-marker", "# EXAMPLE-1: Title\n\nStatus: open\nTopic: no-body\n\nPlain text without heading.\n"},
+		{"valid-heading-at-offset-zero", "## Description\n\nTopic: offset-zero-heading\n"},
+		{"valid-adjacent-body", "# EXAMPLE-1: Title\nStatus: open\nTopic: adjacent\n## Description\n\nTopic: ignored\n"},
+		{"omitted-with-body", "# EXAMPLE-1: Title\n\nStatus: open\n\n## Description\n\nTopic: in-body\n"},
+		{"omitted-indented-and-prefix", "# EXAMPLE-1: Title\n  Topic: indented\nSubTopic: other\nTopic\n\n## Description\n\nBody.\n"},
+		{"invalid-missing-space", "# EXAMPLE-1: Title\n\nStatus: open\nTopic:\n"},
+		{"invalid-no-space-value", "# EXAMPLE-1: Title\n\nStatus: open\nTopic:feature\n"},
+		{"invalid-empty-value", "# EXAMPLE-1: Title\n\nStatus: open\nTopic: \n"},
+		{"invalid-duplicate", "# EXAMPLE-1: Title\n\nStatus: open\nTopic: one\nTopic: two\n"},
+		{"invalid-control-c0", "# EXAMPLE-1: Title\n\nStatus: open\nTopic: feat/\x00bad\n"},
+		{"invalid-control-c1", "# EXAMPLE-1: Title\n\nStatus: open\nTopic: feat/\u009b31m\n"},
+		{"invalid-branch-name", "# EXAMPLE-1: Title\n\nStatus: open\nTopic: bad..branch\n"},
+		{"invalid-tasks-branch", "# EXAMPLE-1: Title\n\nStatus: open\nTopic: tasks\n"},
+		{"invalid-refs-prefix", "# EXAMPLE-1: Title\n\nStatus: open\nTopic: refs/heads/main\n"},
+		{"conflict-in-preamble", "# EXAMPLE-1: Title\n<<<<<<< HEAD\nTopic: one\n=======\nTopic: two\n>>>>>>> other\n"},
+		{"conflict-in-body", "# EXAMPLE-1: Title\n\nStatus: open\nTopic: one\n\n## Description\n\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n"},
+		{"conflict-fenced-backticks", "# EXAMPLE-1: Title\n\nStatus: open\nTopic: fenced-ok\n\n## Description\n\n```text\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n```\n"},
+		{"conflict-fenced-tildes", "# EXAMPLE-1: Title\n\nStatus: open\n\n## Description\n\n~~~\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n~~~\n"},
+		{"conflict-incomplete", "# EXAMPLE-1: Title\n\nStatus: open\n\n## Description\n\n<<<<<<< HEAD\nno divider\n"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			wantTopic, wantErr := Topic(tc.content)
+			gotTopic, gotErr := TopicBytes([]byte(tc.content))
+			if gotTopic != wantTopic {
+				t.Fatalf("TopicBytes() topic = %q, want %q", gotTopic, wantTopic)
+			}
+			if (gotErr == nil) != (wantErr == nil) || (gotErr != nil && gotErr.Error() != wantErr.Error()) {
+				t.Fatalf("TopicBytes() err = %v, want %v", gotErr, wantErr)
+			}
+		})
+	}
+}
+
+func TestTopicBytesAvoidsFullFileCopy(t *testing.T) {
+	largeBody := strings.Repeat("Large ticket body content line for allocation check.\n", 1200) // > 60 KB
+	noTopic := []byte("# EXAMPLE-1: Large\n\nStatus: done\n\n## Description\n\n" + largeBody)
+	withTopic := []byte("# EXAMPLE-2: Large\n\nStatus: open\nTopic: feature/large\n\n## Description\n\n" + largeBody)
+	noMarkerWithTopic := []byte("# EXAMPLE-3: Large\n\nStatus: open\nTopic: feature/no-marker\n\n" + largeBody)
+
+	if allocs := testing.AllocsPerRun(20, func() {
+		topic, err := TopicBytes(noTopic)
+		if err != nil || topic != "" {
+			t.Fatalf("TopicBytes(noTopic) = %q, %v", topic, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("TopicBytes(noTopic) allocs = %v, want 0", allocs)
+	}
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want string
+	}{
+		{"with-topic", withTopic, "feature/large"},
+		{"no-marker-with-topic", noMarkerWithTopic, "feature/no-marker"},
+	} {
+		// Warm up once, then verify per-call heap bytes stay tiny compared to
+		// the 60 KB file (only the short topic string may allocate).
+		if topic, err := TopicBytes(tc.data); err != nil || topic != tc.want {
+			t.Fatalf("TopicBytes(%s) = %q, %v", tc.name, topic, err)
+		}
+		const iters = 100
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for range iters {
+			topic, err := TopicBytes(tc.data)
+			if err != nil || topic != tc.want {
+				t.Fatalf("TopicBytes(%s) = %q, %v", tc.name, topic, err)
+			}
+		}
+		runtime.ReadMemStats(&after)
+		bytesPerOp := (after.TotalAlloc - before.TotalAlloc) / iters
+		if bytesPerOp >= 1024 {
+			t.Fatalf("TopicBytes(%s) allocated %d B/op; want < 1024 B/op (must not copy full %d-byte file)", tc.name, bytesPerOp, len(tc.data))
+		}
+	}
+}
+
+// referenceCommittedTopics implements the original per-entry Blob + Topic
+// algorithm for exact parity comparison in tests.
+func referenceCommittedTopics(store *Store, revision git.ID) (map[string]string, error) {
+	if revision == (git.ID{}) {
+		return nil, fmt.Errorf("committed topics require a non-zero revision")
+	}
+	entries, err := store.entries("", revision)
+	if err != nil {
+		return nil, err
+	}
+	archived, err := store.archiveEntries(revision)
+	if err != nil {
+		return nil, err
+	}
+	topics := make(map[string]string)
+	for _, entry := range append(entries, archived...) {
+		id, ok := parseTicketTopicPath(entry.name)
+		if !ok {
+			continue
+		}
+		content, err := store.readTaskEntry(entry, true, false)
+		if err != nil {
+			return nil, fmt.Errorf("read topic in %s: %w", entry.name, err)
+		}
+		topic, err := Topic(string(content))
+		if err != nil {
+			return nil, fmt.Errorf("read topic in %s: %w", entry.name, err)
+		}
+		if topic != "" {
+			topics[topic] = id
+		}
+	}
+	return topics, nil
+}
+
+func TestCommittedTopicsParityAndEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	commitTreeFiles := func(t *testing.T, repo *git.Repository, parent git.ID, files map[string]struct {
+		body []byte
+		mode uint32
+	}) git.ID {
+		t.Helper()
+		edits := make([]git.TreeEdit, 0, len(files))
+		for path, f := range files {
+			blob, err := repo.WriteBlob(f.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mode := f.mode
+			if mode == 0 {
+				mode = 0100644
+			}
+			edits = append(edits, git.TreeEdit{Path: path, ID: blob, Mode: mode})
+		}
+		tree, err := repo.EditTree(parent, edits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parents []git.ID
+		if parent != (git.ID{}) {
+			parents = []git.ID{parent}
+		}
+		commit, err := repo.WriteCommit(tree, parents, signature, signature, "fixture\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return commit
+	}
+
+	assertParity := func(t *testing.T, s *Store, rev git.ID) (map[string]string, error) {
+		t.Helper()
+		got, gotErr := s.CommittedTopics(rev)
+		want, wantErr := referenceCommittedTopics(s, rev)
+		if (gotErr == nil) != (wantErr == nil) || (gotErr != nil && gotErr.Error() != wantErr.Error()) {
+			t.Fatalf("CommittedTopics err = %v, reference err = %v", gotErr, wantErr)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("CommittedTopics = %v, reference = %v", got, want)
+		}
+		return got, gotErr
+	}
+
+	t.Run("zero-revision", func(t *testing.T) {
+		t.Parallel()
+		repo := emptyRepository(t)
+		s := &Store{Prefix: "EXAMPLE", Repository: repo}
+		_, err := assertParity(t, s, git.ID{})
+		if err == nil || !strings.Contains(err.Error(), "non-zero revision") {
+			t.Fatalf("zero revision err = %v", err)
+		}
+	})
+
+	t.Run("valid-active-archived-executable-fenced-and-body-topics", func(t *testing.T) {
+		t.Parallel()
+		repo := emptyRepository(t)
+		seed := seedLocalTasks(t, repo)
+		rev := commitTreeFiles(t, repo, seed, map[string]struct {
+			body []byte
+			mode uint32
+		}{
+			"EXAMPLE-1 Active.md":                  {body: []byte("# EXAMPLE-1: Active\n\nStatus: open\nTopic: feature/active\n\n## Description\n\nBody.\n")},
+			"EXAMPLE-2 No topic.md":                {body: []byte("# EXAMPLE-2: No topic\n\nStatus: done\n\n## Description\n\nTopic: ignored-in-body\n")},
+			"EXAMPLE-3 Executable.md":              {body: []byte("# EXAMPLE-3: Executable\n\nStatus: open\nTopic: feature/exec\n\n## Description\n\nBody.\n"), mode: 0100755},
+			"EXAMPLE-4 Fenced conflict.md":         {body: []byte("# EXAMPLE-4: Fenced\n\nStatus: open\nTopic: feature/fenced\n\n## Description\n\n```text\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n```\n")},
+			"archive/0/EXAMPLE-5 Archived.md":      {body: []byte("# EXAMPLE-5: Archived\n\nStatus: merged\nTopic: feature/archived-0\n\n## Description\n\nBody.\n")},
+			"archive/0/EXAMPLE-6 Archived bare.md": {body: []byte("# EXAMPLE-6: Archived bare\n\nStatus: closed\n\n## Description\n\nNo topic.\n")},
+			"archive/1000/OLD-1001 Bucket.md":      {body: []byte("# OLD-1001: Bucket\r\n\r\nStatus: merged\r\nTopic: feature/bucket-1000\r\n\r\n## Description\r\n\r\nBody.\r\n")},
+		})
+		s := &Store{Prefix: "EXAMPLE", Repository: repo}
+		got, err := assertParity(t, s, rev)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := map[string]string{
+			"feature/active":      "EXAMPLE-1",
+			"feature/exec":        "EXAMPLE-3",
+			"feature/fenced":      "EXAMPLE-4",
+			"feature/archived-0":  "EXAMPLE-5",
+			"feature/bucket-1000": "OLD-1001",
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("CommittedTopics = %v, want %v", got, want)
+		}
+	})
+
+	errorCases := []struct {
+		name  string
+		files map[string]struct {
+			body []byte
+			mode uint32
+		}
+		wantSubstr string
+	}{
+		{
+			name: "invalid-utf8-active",
+			files: map[string]struct {
+				body []byte
+				mode uint32
+			}{
+				"EXAMPLE-1 Bad.md": {body: []byte("# EXAMPLE-1: Bad\n\nStatus: open\n\n## Description\n\n\xff\n")},
+			},
+			wantSubstr: "task must be UTF-8",
+		},
+		{
+			name: "invalid-utf8-archived",
+			files: map[string]struct {
+				body []byte
+				mode uint32
+			}{
+				"EXAMPLE-1 Good.md":          {body: []byte("# EXAMPLE-1: Good\n\nStatus: open\nTopic: ok\n")},
+				"archive/0/EXAMPLE-2 Bad.md": {body: []byte("# EXAMPLE-2: Bad\n\nStatus: open\n\n## Description\n\n\xed\xa0\x80\n")},
+			},
+			wantSubstr: "task must be UTF-8",
+		},
+		{
+			name: "conflict-marker-active",
+			files: map[string]struct {
+				body []byte
+				mode uint32
+			}{
+				"EXAMPLE-1 Conflict.md": {body: []byte("# EXAMPLE-1: Conflict\n\nStatus: open\n\n## Description\n\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n")},
+			},
+			wantSubstr: "unresolved merge conflict markers",
+		},
+		{
+			name: "conflict-marker-archived",
+			files: map[string]struct {
+				body []byte
+				mode uint32
+			}{
+				"archive/0/EXAMPLE-1 Conflict.md": {body: []byte("# EXAMPLE-1: Conflict\n<<<<<<< HEAD\nStatus: open\n=======\nStatus: done\n>>>>>>> other\n")},
+			},
+			wantSubstr: "unresolved merge conflict markers",
+		},
+		{
+			name: "duplicate-topic-active",
+			files: map[string]struct {
+				body []byte
+				mode uint32
+			}{
+				"EXAMPLE-1 Dup.md": {body: []byte("# EXAMPLE-1: Dup\n\nStatus: open\nTopic: first\nTopic: second\n")},
+			},
+			wantSubstr: "expected at most one Topic: BRANCH",
+		},
+		{
+			name: "malformed-topic-archived",
+			files: map[string]struct {
+				body []byte
+				mode uint32
+			}{
+				"archive/0/EXAMPLE-1 Malformed.md": {body: []byte("# EXAMPLE-1: Malformed\n\nStatus: open\nTopic:\n")},
+			},
+			wantSubstr: "expected at most one Topic: BRANCH",
+		},
+		{
+			name: "non-regular-symlink",
+			files: map[string]struct {
+				body []byte
+				mode uint32
+			}{
+				"EXAMPLE-1 Link.md": {body: []byte("target"), mode: 0120000},
+			},
+			wantSubstr: "task must be a regular file",
+		},
+		{
+			name: "earlier-utf8-error-beats-later-symlink",
+			files: map[string]struct {
+				body []byte
+				mode uint32
+			}{
+				"EXAMPLE-1 Bad.md":  {body: []byte("# EXAMPLE-1: Bad\n\xff\n")},
+				"EXAMPLE-2 Link.md": {body: []byte("target"), mode: 0120000},
+			},
+			wantSubstr: "read topic in EXAMPLE-1 Bad.md: task must be UTF-8",
+		},
+		{
+			name: "earlier-topic-error-beats-later-symlink",
+			files: map[string]struct {
+				body []byte
+				mode uint32
+			}{
+				"EXAMPLE-1 Dup.md":  {body: []byte("# EXAMPLE-1: Dup\nTopic: a\nTopic: b\n")},
+				"EXAMPLE-2 Link.md": {body: []byte("target"), mode: 0120000},
+			},
+			wantSubstr: "read topic in EXAMPLE-1 Dup.md: expected at most one Topic: BRANCH",
+		},
+	}
+
+	for _, tc := range errorCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo := emptyRepository(t)
+			seed := seedLocalTasks(t, repo)
+			rev := commitTreeFiles(t, repo, seed, tc.files)
+			s := &Store{Prefix: "EXAMPLE", Repository: repo}
+			_, err := assertParity(t, s, rev)
+			if err == nil || !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("err = %v, want substring %q", err, tc.wantSubstr)
+			}
+		})
+	}
+}
+
+func BenchmarkTopicBytes(b *testing.B) {
+	largeBody := strings.Repeat("Detailed ticket notes and history context.\n", 500) // ~22 KB
+	withTopic := []byte("# EXAMPLE-1: Benchmark\n\nStatus: open\nTopic: feature/bench\n\n## Description\n\n" + largeBody)
+	noTopic := []byte("# EXAMPLE-2: Benchmark\n\nStatus: done\n\n## Description\n\n" + largeBody)
+
+	b.Run("TopicBytes/WithTopic", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if got, err := TopicBytes(withTopic); err != nil || got != "feature/bench" {
+				b.Fatalf("TopicBytes: %q %v", got, err)
+			}
+		}
+	})
+	b.Run("TopicStringCopy/WithTopic", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if got, err := Topic(string(withTopic)); err != nil || got != "feature/bench" {
+				b.Fatalf("Topic: %q %v", got, err)
+			}
+		}
+	})
+	b.Run("TopicBytes/NoTopic", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if got, err := TopicBytes(noTopic); err != nil || got != "" {
+				b.Fatalf("TopicBytes: %q %v", got, err)
+			}
+		}
+	})
+	b.Run("TopicStringCopy/NoTopic", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if got, err := Topic(string(noTopic)); err != nil || got != "" {
+				b.Fatalf("Topic: %q %v", got, err)
+			}
+		}
+	})
+}
+
+func BenchmarkCommittedTopics(b *testing.B) {
+	repo, err := git.Init(filepath.Join(b.TempDir(), "repository"), "", true)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer repo.Close()
+
+	body := strings.Repeat("Detailed ticket notes and history context.\n", 45) // ~2 KB
+	const activeCount = 100
+	const archivedCount = 400
+	edits := make([]git.TreeEdit, 0, activeCount+archivedCount)
+	wantTopics := 0
+	for i := 1; i <= activeCount+archivedCount; i++ {
+		var content string
+		if i%10 == 0 {
+			content = fmt.Sprintf("# EXAMPLE-%d: Task %d\n\nStatus: open\nTopic: feature/topic-%d\n\n## Description\n\n%s", i, i, i, body)
+			wantTopics++
+		} else {
+			content = fmt.Sprintf("# EXAMPLE-%d: Task %d\n\nStatus: done\n\n## Description\n\n%s", i, i, body)
+		}
+		if !utf8.ValidString(content) {
+			b.Fatal("generated invalid UTF-8")
+		}
+		blob, err := repo.WriteBlob([]byte(content))
+		if err != nil {
+			b.Fatal(err)
+		}
+		name := fmt.Sprintf("EXAMPLE-%d Task %d.md", i, i)
+		if i > activeCount {
+			name = filepath.ToSlash(filepath.Join(archiveBucket(i), name))
+		}
+		edits = append(edits, git.TreeEdit{Path: name, ID: blob, Mode: 0100644})
+	}
+	tree, err := repo.EditTree(git.ID{}, edits)
+	if err != nil {
+		b.Fatal(err)
+	}
+	rev, err := repo.WriteCommit(tree, nil, signature, signature, "seed benchmark tasks\n")
+	if err != nil {
+		b.Fatal(err)
+	}
+	s := &Store{Prefix: "EXAMPLE", Repository: repo}
+
+	b.Run("Batched", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			got, err := s.CommittedTopics(rev)
+			if err != nil || len(got) != wantTopics {
+				b.Fatalf("CommittedTopics: len=%d err=%v", len(got), err)
+			}
+		}
+	})
+	b.Run("ReferencePerEntry", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			got, err := referenceCommittedTopics(s, rev)
+			if err != nil || len(got) != wantTopics {
+				b.Fatalf("referenceCommittedTopics: len=%d err=%v", len(got), err)
+			}
+		}
+	})
 }
