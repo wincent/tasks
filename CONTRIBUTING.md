@@ -18,6 +18,8 @@ gh extension install github/gh-actions-lock --pin v0.5.0
 - **Markdown plugin**: Run `dprint config update`, which updates the pinned plugin version and `@<sha256>` checksum in [.dprint.jsonc](.dprint.jsonc).
 - **Verify**: Run `DPRINT_CACHE_DIR="$(mktemp -d)" bin/check-format` to confirm a cold plugin download passes checksum verification and formatting checks (run `bin/format` first if formatting changed).
 
+If you run `bin/check-format` in an offline or sandboxed environment with a separate `DPRINT_CACHE_DIR`, warm that cache once online (for example, `DPRINT_CACHE_DIR=<path> bin/check-format`) on a fresh machine or after bumping the plugin version in [.dprint.jsonc](.dprint.jsonc).
+
 ## Releasing
 
 Releases use GitHub's [artifact attestations to establish provenance for builds](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations), using the procedure described in [ADR-0002](docs/adrs/0002-provenance-based-releases.md).
