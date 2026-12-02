@@ -486,15 +486,16 @@ func WithDescription(content, body string) (string, error) {
 		offset = nextOffset
 	}
 
-	formatted := trimmed
+	normalized := normalizeLF(trimmed)
+	formatted := normalized
 	if descEOL == "\r\n" {
-		formatted = strings.ReplaceAll(normalizeLF(trimmed), "\n", "\r\n")
+		formatted = strings.ReplaceAll(normalized, "\n", "\r\n")
 	}
 
 	var updated string
 	if descLineStart >= 0 {
 		existing := content[descLineEnd:nextSectionStart]
-		if strings.TrimSpace(normalizeLF(existing)) == normalizeLF(trimmed) {
+		if strings.TrimSpace(normalizeLF(existing)) == normalized {
 			return content, nil
 		}
 		if nextSectionStart < len(content) {

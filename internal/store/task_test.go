@@ -553,6 +553,99 @@ func TestWithDescription(t *testing.T) {
 	}
 }
 
+func TestWithDescriptionEOLNormalization(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		content string
+		body    string
+		want    string
+		wantEOL string
+	}{
+		{
+			name:    "lf-file-normalizes-crlf-input",
+			content: "# EXAMPLE-1: Title\n\nStatus: open\n\n## Description\n\nOld\n\n## Comment (2026-01-01T00:00:00Z)\n\nNote\n",
+			body:    "Line 1\r\n\r\nLine 2\r\nLine 3\r\n",
+			want:    "# EXAMPLE-1: Title\n\nStatus: open\n\n## Description\n\nLine 1\n\nLine 2\nLine 3\n\n## Comment (2026-01-01T00:00:00Z)\n\nNote\n",
+			wantEOL: "\n",
+		},
+		{
+			name:    "lf-file-normalizes-mixed-eol-input",
+			content: "# EXAMPLE-1: Title\n\nStatus: open\n\n## Description\n\nOld\n",
+			body:    "Line 1\r\nLine 2\nLine 3\r\n",
+			want:    "# EXAMPLE-1: Title\n\nStatus: open\n\n## Description\n\nLine 1\nLine 2\nLine 3\n",
+			wantEOL: "\n",
+		},
+		{
+			name:    "lf-file-crlf-noop",
+			content: "# EXAMPLE-1: Title\n\nStatus: open\n\n## Description\n\nLine 1\nLine 2\n",
+			body:    "Line 1\r\nLine 2\r\n",
+			want:    "# EXAMPLE-1: Title\n\nStatus: open\n\n## Description\n\nLine 1\nLine 2\n",
+			wantEOL: "\n",
+		},
+		{
+			name:    "lf-file-insert-missing-description-normalizes-crlf",
+			content: "# EXAMPLE-1: Title\n\nStatus: open\n\n## Comment (2026-01-01T00:00:00Z)\n\nNote\n",
+			body:    "Line 1\r\nLine 2\r\n",
+			want:    "# EXAMPLE-1: Title\n\nStatus: open\n\n## Description\n\nLine 1\nLine 2\n\n## Comment (2026-01-01T00:00:00Z)\n\nNote\n",
+			wantEOL: "\n",
+		},
+		{
+			name:    "crlf-file-normalizes-lf-input",
+			content: "# EXAMPLE-1: Title\r\n\r\nStatus: open\r\n\r\n## Description\r\n\r\nOld\r\n\r\n## Comment (2026-01-01T00:00:00Z)\r\n\r\nNote\r\n",
+			body:    "Line 1\n\nLine 2\nLine 3\n",
+			want:    "# EXAMPLE-1: Title\r\n\r\nStatus: open\r\n\r\n## Description\r\n\r\nLine 1\r\n\r\nLine 2\r\nLine 3\r\n\r\n## Comment (2026-01-01T00:00:00Z)\r\n\r\nNote\r\n",
+			wantEOL: "\r\n",
+		},
+		{
+			name:    "crlf-file-normalizes-mixed-eol-input",
+			content: "# EXAMPLE-1: Title\r\n\r\nStatus: open\r\n\r\n## Description\r\n\r\nOld\r\n",
+			body:    "Line 1\r\nLine 2\nLine 3",
+			want:    "# EXAMPLE-1: Title\r\n\r\nStatus: open\r\n\r\n## Description\r\n\r\nLine 1\r\nLine 2\r\nLine 3\r\n",
+			wantEOL: "\r\n",
+		},
+		{
+			name:    "crlf-file-lf-noop",
+			content: "# EXAMPLE-1: Title\r\n\r\nStatus: open\r\n\r\n## Description\r\n\r\nLine 1\r\nLine 2\r\n",
+			body:    "Line 1\nLine 2\n",
+			want:    "# EXAMPLE-1: Title\r\n\r\nStatus: open\r\n\r\n## Description\r\n\r\nLine 1\r\nLine 2\r\n",
+			wantEOL: "\r\n",
+		},
+		{
+			name:    "crlf-file-crlf-noop",
+			content: "# EXAMPLE-1: Title\r\n\r\nStatus: open\r\n\r\n## Description\r\n\r\nLine 1\r\nLine 2\r\n",
+			body:    "Line 1\r\nLine 2\r\n",
+			want:    "# EXAMPLE-1: Title\r\n\r\nStatus: open\r\n\r\n## Description\r\n\r\nLine 1\r\nLine 2\r\n",
+			wantEOL: "\r\n",
+		},
+		{
+			name:    "crlf-file-insert-missing-description-normalizes-lf",
+			content: "# EXAMPLE-1: Title\r\n\r\nStatus: open\r\n",
+			body:    "Line 1\nLine 2",
+			want:    "# EXAMPLE-1: Title\r\n\r\nStatus: open\r\n\r\n## Description\r\n\r\nLine 1\r\nLine 2\r\n",
+			wantEOL: "\r\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := WithDescription(tc.content, tc.body)
+			if err != nil || got != tc.want {
+				t.Fatalf("WithDescription() = %q, %v; want %q", got, err, tc.want)
+			}
+			if eol := contentEOL(got); eol != tc.wantEOL {
+				t.Fatalf("contentEOL(got) = %q; want %q", eol, tc.wantEOL)
+			}
+			// Re-applying with either EOL style must be an idempotent no-op.
+			for _, repeat := range []string{normalizeLF(tc.body), strings.ReplaceAll(normalizeLF(tc.body), "\n", "\r\n")} {
+				again, err := WithDescription(got, repeat)
+				if err != nil || again != got {
+					t.Fatalf("idempotent WithDescription(%q) = %q, %v; want %q", repeat, again, err, got)
+				}
+			}
+		})
+	}
+}
+
 func TestTaskFilenameSlashBijection(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

@@ -521,8 +521,8 @@ func TestEditAndWriteFilterAndContentRejection(t *testing.T) {
 			first := strings.TrimSpace(run(t, root, "create", "Line endings", "--body", "Initial body."))
 			original := string(testutil.ReadFile(t, first))
 
-			testutil.WriteFile(t, filepath.Join(metadata, ".gitattributes"), []byte("*.md text eol=lf\n"))
-			commitFixtureFiles(t, metadata, "enforce lf line endings", ".gitattributes")
+			testutil.WriteFile(t, filepath.Join(metadata, ".gitattributes"), []byte("*.md text eol=lf\n*EOL-CRLF*.md text eol=crlf\n"))
+			commitFixtureFiles(t, metadata, "enforce line endings", ".gitattributes")
 			for key, value := range map[string]string{"core.autocrlf": "false", "core.safecrlf": "true"} {
 				if err := repo.SetLocalConfig(key, value); err != nil {
 					t.Fatal(err)
@@ -536,8 +536,7 @@ func TestEditAndWriteFilterAndContentRejection(t *testing.T) {
 			for _, args := range [][]string{
 				{"create", "CRLF task", "--body", "first\r\nsecond"},
 				{"comment", "1", "--body", "first\r\nsecond"},
-				{"edit", "1", "--body", "first\r\nsecond"},
-				{"edit", "1", "--title", "CRLF renamed", "--body", "first\r\nsecond"},
+				{"edit", "1", "--title", "EOL-CRLF renamed", "--body", "first\r\nsecond"},
 			} {
 				fails(t, root, "LF", args...)
 			}
@@ -550,6 +549,13 @@ func TestEditAndWriteFilterAndContentRejection(t *testing.T) {
 				}
 			} else if got := string(testutil.ReadFile(t, first)); got != original {
 				t.Fatalf("rejected materialized write modified task file: %q", got)
+			}
+
+			// Editing an LF task file in place with CRLF --body normalizes to LF,
+			// so it satisfies *.md text eol=lf under core.safecrlf=true.
+			run(t, root, "edit", "1", "--body", "first\r\nsecond")
+			if shown := run(t, root, "show", "1", "--raw"); strings.Contains(shown, "\r\n") || !strings.Contains(shown, "first\nsecond\n") {
+				t.Fatalf("LF task edit did not normalize CRLF body to LF:\n%q", shown)
 			}
 		})
 	}
