@@ -1,6 +1,6 @@
 # TASKS-253: Sanitize ambient Git env vars in testutil isolation helpers and add TestMain to internal/testutil
 
-Status: active
+Status: merged
 
 ## Description
 
