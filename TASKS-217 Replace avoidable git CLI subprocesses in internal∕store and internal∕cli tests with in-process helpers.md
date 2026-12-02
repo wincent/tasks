@@ -1,6 +1,6 @@
 # TASKS-217: Replace avoidable git CLI subprocesses in internal/store and internal/cli tests with in-process helpers
 
-Status: active
+Status: merged
 
 ## Description
 
