@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
-	"strconv"
 	"time"
 
 	"github.com/wincent/tasks/internal/git"
@@ -551,12 +550,11 @@ func regularRecord(entry git.TreeEntry) bool {
 }
 
 func (h *TaskHistory) ticketNumber(name string) (int, bool) {
-	match := h.store.matchTicket(name)
-	if match == nil {
+	prefix, number, _, ok := parseTicketBase(name)
+	if !ok || prefix != h.store.Prefix {
 		return 0, false
 	}
-	number, err := strconv.Atoi(match[2])
-	return number, err == nil
+	return number, true
 }
 
 func (h *TaskHistory) record(revision git.ID, number int) (git.TreeEntry, error) {

@@ -24,7 +24,7 @@ func (store *Store) ScanArchiveCandidates(head git.ID) ([]Task, error) {
 		return nil, err
 	}
 	for _, entry := range entries {
-		if store.matchTicket(entry.Name) != nil && !present[entry.Name] {
+		if _, _, ok := store.matchTicket(entry.Name); ok && !present[entry.Name] {
 			return nil, fmt.Errorf("%s is missing from the shared checkout; restore it before retrying", entry.Name)
 		}
 	}

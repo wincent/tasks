@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/wincent/tasks/internal/git"
 )
+
+var ticketName = regexp.MustCompile(`^([A-Z][A-Z0-9]*)-([1-9][0-9]*) (.+)\.md$`)
 
 func TestNumberingAccountsForIndexAndWorktree(t *testing.T) {
 	t.Parallel()
@@ -885,6 +888,22 @@ func TestParseTicketBaseMatchesRegex(t *testing.T) {
 	}
 	for _, base := range samples {
 		match := ticketName.FindStringSubmatch(base)
+		var wantRawOK bool
+		var wantRawPrefix Prefix
+		var wantRawDigits string
+		var wantRawTitle string
+		if match != nil {
+			wantRawOK = true
+			wantRawPrefix = Prefix(match[1])
+			wantRawDigits = match[2]
+			wantRawTitle = match[3]
+		}
+		gotRawPrefix, gotRawDigits, gotRawTitle, gotRawOK := parseTicketBaseRaw(base)
+		if gotRawOK != wantRawOK || gotRawPrefix != wantRawPrefix || gotRawDigits != wantRawDigits || gotRawTitle != wantRawTitle {
+			t.Errorf("parseTicketBaseRaw(%q) = (%q, %q, %q, %v), want (%q, %q, %q, %v)",
+				base, gotRawPrefix, gotRawDigits, gotRawTitle, gotRawOK, wantRawPrefix, wantRawDigits, wantRawTitle, wantRawOK)
+		}
+
 		var wantOK bool
 		var wantPrefix Prefix
 		var wantNum int
@@ -903,6 +922,136 @@ func TestParseTicketBaseMatchesRegex(t *testing.T) {
 				base, gotPrefix, gotNum, gotTitle, gotOK, wantPrefix, wantNum, wantTitle, wantOK)
 		}
 	}
+}
+
+func TestParseStatusHeaderMatchesRegex(t *testing.T) {
+	t.Parallel()
+	statusLineRegex := regexp.MustCompile(`(?m)^Status: (.*?)(\r?)$`)
+	samples := []string{
+		"",
+		"Status: open",
+		"Status: open\n",
+		"Status: open\r\n",
+		"Status: open\r",
+		"Status: active\n",
+		"Status: blocked\r\n",
+		"Status: done\n",
+		"Status: merged\n",
+		"Status: closed\n",
+		"Status: bogus\n",
+		"Status:\n",
+		"Status: \n",
+		"Status: open \n",
+		"Status: open \r\n",
+		"Status: open\r\r\n",
+		"Status: open\rStatus: closed\r\n",
+		"# EXAMPLE-1: Title\n\nStatus: open\nTopic: feat\n",
+		"# EXAMPLE-1: Title\r\n\r\nStatus: open\r\nStatus: active\r\n",
+		"Status: bogus\nStatus: open\n",
+		"Status: open\nStatus: bogus\n",
+		"Status:\nStatus: open\n",
+		" Status: open\n",
+		"Status: open\nStatus:\n",
+	}
+	for _, header := range samples {
+		matches := statusLineRegex.FindAllStringSubmatch(header, -1)
+		var wantStatus string
+		var wantOK bool
+		if len(matches) == 1 {
+			wantStatus, wantOK = canonicalStatus(matches[0][1])
+		}
+		gotStatus, err := parseStatusHeader(header)
+		gotOK := err == nil
+		if gotOK != wantOK || gotStatus != wantStatus {
+			t.Errorf("parseStatusHeader(%q) = (%q, %v), want (%q, ok=%v)", header, gotStatus, err, wantStatus, wantOK)
+		}
+	}
+}
+
+func TestParseTaskRecordHeaderErrorPrecedence(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		header  string
+		id      string
+		base    string
+		wantErr string
+	}{
+		{
+			name:    "missing-heading-beats-invalid-status-and-topic",
+			header:  "Status: bogus\nTopic:\n",
+			id:      "EXAMPLE-1",
+			base:    "EXAMPLE-1 Title.md",
+			wantErr: "missing '# EXAMPLE-1: <title>' heading",
+		},
+		{
+			name:    "wrong-heading-beats-invalid-status",
+			header:  "Status: bogus\n# EXAMPLE-2: Title\n",
+			id:      "EXAMPLE-1",
+			base:    "EXAMPLE-1 Title.md",
+			wantErr: "expected '# EXAMPLE-1: <title>' heading",
+		},
+		{
+			name:    "duplicate-heading-beats-invalid-status",
+			header:  "Status: bogus\n# EXAMPLE-1: Title\n# EXAMPLE-1: Second\n",
+			id:      "EXAMPLE-1",
+			base:    "EXAMPLE-1 Title.md",
+			wantErr: "expected exactly one '# EXAMPLE-1: <title>' heading",
+		},
+		{
+			name:    "filename-mismatch-beats-invalid-status-and-topic",
+			header:  "Status: bogus\nTopic:\n# EXAMPLE-1: Other\n",
+			id:      "EXAMPLE-1",
+			base:    "EXAMPLE-1 Title.md",
+			wantErr: "does not match filename",
+		},
+		{
+			name:    "status-error-beats-topic-error",
+			header:  "# EXAMPLE-1: Title\nTopic:\nStatus: bogus\n",
+			id:      "EXAMPLE-1",
+			base:    "EXAMPLE-1 Title.md",
+			wantErr: "expected exactly one Status:",
+		},
+		{
+			name:    "topic-error-reported-when-title-and-status-valid",
+			header:  "# EXAMPLE-1: Title\r\nStatus: open\r\nTopic: refs/heads/tasks\r\n",
+			id:      "EXAMPLE-1",
+			base:    "EXAMPLE-1 Title.md",
+			wantErr: "expected at most one Topic:",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, _, err := parseTaskRecordHeader(tc.header, tc.id, tc.base)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("parseTaskRecordHeader() err = %v; want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestNumberingOverflowPrefixDistinction(t *testing.T) {
+	t.Parallel()
+	repo, tasks, _ := fixture(t)
+	if _, err := commitTestFiles(context.Background(), repo, map[string][]byte{
+		"OLD-999999999999999999999999999 Retired.md": []byte("# OLD-999999999999999999999999999: Retired\n\nStatus: done\n"),
+		"OLD-5 Retired.md":                           []byte("# OLD-5: Retired\n\nStatus: done\n"),
+	}, options()); err != nil {
+		t.Fatal(err)
+	}
+	withSession(t, repo, func(session *Session) {
+		n, err := session.NextTaskNumber("EXAMPLE")
+		if err != nil || n != 6 {
+			t.Fatalf("NextTaskNumber(EXAMPLE) with retired overflow = %d, %v; want 6, nil", n, err)
+		}
+	})
+	mustWrite(t, filepath.Join(tasks.Path, "EXAMPLE-999999999999999999999999999 Overflow.md"), []byte("# EXAMPLE-999999999999999999999999999: Overflow\n\nStatus: open\n"))
+	withSession(t, repo, func(session *Session) {
+		_, err := session.NextTaskNumber("EXAMPLE")
+		if !errors.Is(err, strconv.ErrRange) {
+			t.Fatalf("NextTaskNumber(EXAMPLE) with active overflow err = %v; want strconv.ErrRange", err)
+		}
+	})
 }
 
 func TestReadAndSnapshotErrorParity(t *testing.T) {

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/wincent/tasks/internal/git"
@@ -173,8 +172,8 @@ func (s *Session) RenameTask(preview *Store, expected git.ID, task Task, newName
 	if !isLiteralRootFilename(oldName) || !isLiteralRootFilename(newName) || oldName == newName {
 		return "", fmt.Errorf("invalid task rename: %q -> %q", oldName, newName)
 	}
-	match := ticketName.FindStringSubmatch(newName)
-	if match == nil || Prefix(match[1]) != preview.Prefix || match[2] != strconv.Itoa(task.Number) || !validFilenameTitle(match[3]) {
+	prefix, number, rawTitle, ok := parseTicketBase(newName)
+	if !ok || prefix != preview.Prefix || number != task.Number || !validFilenameTitle(rawTitle) {
 		return "", fmt.Errorf("invalid task filename: %q", newName)
 	}
 	rename := &taskRename{

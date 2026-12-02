@@ -19,9 +19,7 @@ import (
 	"github.com/wincent/tasks/internal/state"
 )
 
-var ticketName = regexp.MustCompile(`^([A-Z][A-Z0-9]*)-([1-9][0-9]*) (.+)\.md$`)
 var ticketNumber = regexp.MustCompile(`^(?:([A-Za-z][A-Za-z0-9]*)-)?([1-9][0-9]*)$`)
-var statusLine = regexp.MustCompile(`(?m)^Status: (.*?)(\r?)$`)
 
 // ErrTaskNotFound means no task record exists for the requested number.
 var ErrTaskNotFound = errors.New("task not found")
@@ -45,12 +43,12 @@ func decimalNumber(digits string) (int, error) {
 	return n, nil
 }
 
-func (store *Store) matchTicket(name string) []string {
-	match := ticketName.FindStringSubmatch(name)
-	if match == nil || match[1] != string(store.Prefix) {
-		return nil
+func (store *Store) matchTicket(name string) (digits, title string, ok bool) {
+	prefix, digits, title, ok := parseTicketBaseRaw(name)
+	if !ok || prefix != store.Prefix {
+		return "", "", false
 	}
-	return match
+	return digits, title, true
 }
 
 // ID returns the task identifier as recorded in its ticket filename.
@@ -119,19 +117,28 @@ func ValidStatus(status string) bool {
 	return ok
 }
 
+var (
+	errInvalidStatus = errors.New("expected exactly one Status: open, active, blocked, done, merged, or closed line")
+	errInvalidTopic  = errors.New("expected at most one Topic: BRANCH line naming a local implementation branch")
+)
+
 func parseTitleHeader(header, id string) (string, error) {
-	prefix := "# " + id + ": "
 	var title string
 	found := false
 	for line := range strings.SplitSeq(header, "\n") {
 		line = strings.TrimSuffix(line, "\r")
-		if !strings.HasPrefix(line, "# ") {
+		rest, ok := strings.CutPrefix(line, "# ")
+		if !ok {
 			continue
 		}
 		if found {
 			return "", fmt.Errorf("expected exactly one '# %s: <title>' heading", id)
 		}
-		value, ok := strings.CutPrefix(line, prefix)
+		afterID, ok := strings.CutPrefix(rest, id)
+		if !ok {
+			return "", fmt.Errorf("expected '# %s: <title>' heading", id)
+		}
+		value, ok := strings.CutPrefix(afterID, ": ")
 		if !ok {
 			return "", fmt.Errorf("expected '# %s: <title>' heading", id)
 		}
@@ -180,31 +187,114 @@ func parseTaskRecordBytes(data []byte, id, base string) (string, string, error) 
 }
 
 func parseTaskRecordHeader(header, id, base string) (string, string, error) {
-	title, err := parseTitleHeader(header, id)
-	if err != nil {
-		return "", "", err
+	var (
+		title     string
+		hasTitle  bool
+		titleErr  error
+		status    string
+		statusErr error
+		topic     string
+		topicErr  error
+	)
+	for line := range strings.SplitSeq(header, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if len(line) == 0 {
+			continue
+		}
+		switch line[0] {
+		case '#':
+			rest, ok := strings.CutPrefix(line, "# ")
+			if !ok || titleErr != nil {
+				continue
+			}
+			if hasTitle {
+				titleErr = fmt.Errorf("expected exactly one '# %s: <title>' heading", id)
+				continue
+			}
+			afterID, ok := strings.CutPrefix(rest, id)
+			if !ok {
+				titleErr = fmt.Errorf("expected '# %s: <title>' heading", id)
+				continue
+			}
+			value, ok := strings.CutPrefix(afterID, ": ")
+			if !ok {
+				titleErr = fmt.Errorf("expected '# %s: <title>' heading", id)
+				continue
+			}
+			if !ValidTitle(value) {
+				titleErr = fmt.Errorf("invalid task title in '# %s: <title>' heading: %w", id, ErrInvalidTitle)
+				continue
+			}
+			title = value
+			hasTitle = true
+		case 'S':
+			value, ok := strings.CutPrefix(line, "Status: ")
+			if !ok || statusErr != nil {
+				continue
+			}
+			if status != "" {
+				statusErr = errInvalidStatus
+				continue
+			}
+			canonical, valid := canonicalStatus(value)
+			if !valid {
+				statusErr = errInvalidStatus
+				continue
+			}
+			status = canonical
+		case 'T':
+			value, ok := strings.CutPrefix(line, "Topic:")
+			if !ok || topicErr != nil {
+				continue
+			}
+			name, spaced := strings.CutPrefix(value, " ")
+			if topic != "" || !spaced || !ValidTopic(name) {
+				topicErr = errInvalidTopic
+				continue
+			}
+			topic = name
+		}
+	}
+	if titleErr != nil {
+		return "", "", titleErr
+	}
+	if !hasTitle {
+		return "", "", fmt.Errorf("missing '# %s: <title>' heading", id)
 	}
 	if expected := TaskFilename(id, title); base != expected {
 		return "", "", fmt.Errorf("heading title %q does not match filename %q (expected %q)", title, base, expected)
 	}
-	status, err := parseStatusHeader(header)
-	if err != nil {
-		return "", "", err
+	if statusErr != nil {
+		return "", "", statusErr
 	}
-	if _, err := parseTopicHeader(header); err != nil {
-		return "", "", err
+	if status == "" {
+		return "", "", errInvalidStatus
+	}
+	if topicErr != nil {
+		return "", "", topicErr
 	}
 	return title, status, nil
 }
 
 func parseStatusHeader(header string) (string, error) {
-	matches := statusLine.FindAllStringSubmatch(header, -1)
-	if len(matches) != 1 {
-		return "", errors.New("expected exactly one Status: open, active, blocked, done, merged, or closed line")
+	var status string
+	for line := range strings.SplitSeq(header, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		value, ok := strings.CutPrefix(line, "Status: ")
+		if !ok {
+			continue
+		}
+		if status != "" {
+			return "", errInvalidStatus
+		}
+		canonical, valid := canonicalStatus(value)
+		if !valid {
+			return "", errInvalidStatus
+		}
+		status = canonical
 	}
-	status, ok := canonicalStatus(matches[0][1])
-	if !ok {
-		return "", errors.New("expected exactly one Status: open, active, blocked, done, merged, or closed line")
+	if status == "" {
+		return "", errInvalidStatus
 	}
 	return status, nil
 }
@@ -226,11 +316,11 @@ func parseTopicHeaderBytes(header []byte) (string, error) {
 		}
 		nameBytes, spaced := bytes.CutPrefix(value, spaceByte)
 		if topic != "" || !spaced {
-			return "", errors.New("expected at most one Topic: BRANCH line naming a local implementation branch")
+			return "", errInvalidTopic
 		}
 		name := string(nameBytes)
 		if !ValidTopic(name) {
-			return "", errors.New("expected at most one Topic: BRANCH line naming a local implementation branch")
+			return "", errInvalidTopic
 		}
 		topic = name
 	}
@@ -247,7 +337,7 @@ func parseTopicHeader(header string) (string, error) {
 		}
 		name, spaced := strings.CutPrefix(value, " ")
 		if topic != "" || !spaced || !ValidTopic(name) {
-			return "", errors.New("expected at most one Topic: BRANCH line naming a local implementation branch")
+			return "", errInvalidTopic
 		}
 		topic = name
 	}
@@ -286,7 +376,19 @@ func WithStatus(content, status string) (string, error) {
 		return "", err
 	}
 	header, body := taskHeader(content)
-	return statusLine.ReplaceAllString(header, "Status: "+status+"$2") + body, nil
+	lines := strings.Split(header, "\n")
+	for i, line := range lines {
+		stripped, hasCR := strings.CutSuffix(line, "\r")
+		if strings.HasPrefix(stripped, "Status: ") {
+			if hasCR {
+				lines[i] = "Status: " + status + "\r"
+			} else {
+				lines[i] = "Status: " + status
+			}
+			break
+		}
+	}
+	return strings.Join(lines, "\n") + body, nil
 }
 
 // TaskFilename builds the literal filename for a task record, substituting
@@ -547,14 +649,14 @@ func (store *Store) committedTicketEntries(revision git.ID, number int, includeA
 	if len(entries) == 0 {
 		return nil, nil
 	}
-	wantNum := strconv.Itoa(number)
 	result := make([]taskEntry, 0, len(entries))
 	for _, entry := range entries {
 		base := entry.Name
 		if slash := strings.LastIndexByte(entry.Name, '/'); slash >= 0 {
 			base = entry.Name[slash+1:]
 		}
-		if match := store.matchTicket(base); match == nil || match[2] != wantNum {
+		ticketPrefix, n, _, ok := parseTicketBase(base)
+		if !ok || ticketPrefix != store.Prefix || n != number {
 			continue
 		}
 		te := entry
@@ -581,8 +683,8 @@ func (store *Store) finishRead(prefix Prefix, number int, selected []taskEntry, 
 	}
 	entry := selected[0]
 	path := filepath.Join(store.Path, entry.name)
-	match := ticketName.FindStringSubmatch(filepath.Base(entry.name))
-	if !validFilenameTitle(match[3]) {
+	_, _, rawTitle, ok := parseTicketBase(filepath.Base(entry.name))
+	if !ok || !validFilenameTitle(rawTitle) {
 		return Task{}, fmt.Errorf("%s: invalid task title", path)
 	}
 	data, err := store.readTaskEntry(entry, store.prospective, true)
@@ -592,52 +694,60 @@ func (store *Store) finishRead(prefix Prefix, number int, selected []taskEntry, 
 	content := string(data)
 	title, err := Title(content, prefix.ID(number))
 	if err != nil {
-		title = decodeFilenameTitle(match[3])
+		title = decodeFilenameTitle(rawTitle)
 	}
 	return Task{Number: number, Title: title, Path: path, Content: content, Archived: filepath.Dir(entry.name) != "."}, nil
 }
 
-func parseTicketBase(base string) (Prefix, int, string, bool) {
+func parseTicketBaseRaw(base string) (Prefix, string, string, bool) {
 	if !strings.HasSuffix(base, ".md") {
-		return "", 0, "", false
+		return "", "", "", false
 	}
 	space := strings.IndexByte(base, ' ')
 	if space <= 0 {
-		return "", 0, "", false
+		return "", "", "", false
 	}
 	title := base[space+1 : len(base)-len(".md")]
 	if title == "" || strings.IndexByte(title, '\n') >= 0 {
-		return "", 0, "", false
+		return "", "", "", false
 	}
 	id := base[:space]
 	dash := strings.IndexByte(id, '-')
 	if dash <= 0 || dash == len(id)-1 {
-		return "", 0, "", false
+		return "", "", "", false
 	}
 	prefix := id[:dash]
 	if prefix[0] < 'A' || prefix[0] > 'Z' {
-		return "", 0, "", false
+		return "", "", "", false
 	}
 	for i := 1; i < len(prefix); i++ {
 		c := prefix[i]
 		if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
-			return "", 0, "", false
+			return "", "", "", false
 		}
 	}
 	digits := id[dash+1:]
 	if digits[0] < '1' || digits[0] > '9' {
-		return "", 0, "", false
+		return "", "", "", false
 	}
 	for i := 1; i < len(digits); i++ {
 		if digits[i] < '0' || digits[i] > '9' {
-			return "", 0, "", false
+			return "", "", "", false
 		}
+	}
+	return Prefix(prefix), digits, title, true
+}
+
+func parseTicketBase(base string) (Prefix, int, string, bool) {
+	prefix, digits, title, ok := parseTicketBaseRaw(base)
+	if !ok {
+		return "", 0, "", false
 	}
 	n, err := strconv.Atoi(digits)
 	if err != nil {
 		return "", 0, "", false
 	}
-	return Prefix(prefix), n, title, true
+	return prefix, n, title, true
 }
 
 type dirIndex struct {
@@ -824,11 +934,11 @@ func (store *Store) ReadLatest() (Task, error) {
 	}
 	latest := 0
 	for _, entry := range entries {
-		match := store.matchTicket(entry.name)
-		if match == nil {
+		digits, _, ok := store.matchTicket(entry.name)
+		if !ok {
 			continue
 		}
-		n, err := decimalNumber(match[2])
+		n, err := decimalNumber(digits)
 		if err != nil {
 			return Task{}, err
 		}
@@ -909,12 +1019,12 @@ func (store *Store) buildScanSkeleton(entries []taskEntry, failures []error) sca
 			continue
 		}
 		path := filepath.Join(store.Path, entry.name)
-		match := store.matchTicket(base)
-		if match == nil {
+		digits, rawTitle, ok := store.matchTicket(base)
+		if !ok {
 			failures = append(failures, fmt.Errorf("%s: expected '%s-<positive number> <title>.md'", path, store.Prefix))
 			continue
 		}
-		n, err := decimalNumber(match[2])
+		n, err := decimalNumber(digits)
 		if err != nil {
 			failures = append(failures, err)
 			continue
@@ -933,7 +1043,7 @@ func (store *Store) buildScanSkeleton(entries []taskEntry, failures []error) sca
 			continue
 		}
 		seen[n] = path
-		if !validFilenameTitle(match[3]) {
+		if !validFilenameTitle(rawTitle) {
 			failures = append(failures, fmt.Errorf("%s: invalid task title", path))
 			continue
 		}
@@ -1269,13 +1379,12 @@ func (store *Store) readFilesystemTicketEntries(dir string, number int) ([]taskE
 		return nil, err
 	}
 	prefix := store.Prefix.ID(number) + " "
-	wantNum := strconv.Itoa(number)
 	var result []taskEntry
 	for _, name := range names {
 		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".md") {
 			continue
 		}
-		if match := store.matchTicket(name); match != nil && match[2] == wantNum {
+		if ticketPrefix, n, _, ok := parseTicketBase(name); ok && ticketPrefix == store.Prefix && n == number {
 			result = append(result, taskEntry{name: filepath.Join(dir, name)})
 		}
 	}

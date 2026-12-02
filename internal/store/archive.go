@@ -160,15 +160,11 @@ type ticketKey struct {
 func indexTicketPaths(entries []git.IndexEntry) map[ticketKey][]string {
 	result := make(map[ticketKey][]string)
 	for _, entry := range entries {
-		match := ticketName.FindStringSubmatch(filepath.Base(entry.Path))
-		if match == nil {
+		prefix, number, _, ok := parseTicketBase(filepath.Base(entry.Path))
+		if !ok || !inTicketLocation(entry.Path, number) {
 			continue
 		}
-		number, err := strconv.Atoi(match[2])
-		if err != nil || !inTicketLocation(entry.Path, number) {
-			continue
-		}
-		key := ticketKey{prefix: Prefix(match[1]), number: number}
+		key := ticketKey{prefix: prefix, number: number}
 		result[key] = append(result[key], entry.Path)
 	}
 	return result

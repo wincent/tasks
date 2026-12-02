@@ -144,15 +144,15 @@ func (s *Session) observedNumbers(prefix Prefix) ([]int, error) {
 		if dir := filepath.Dir(name); dir != "." && !validArchiveBucket(dir) {
 			continue
 		}
-		match := ticketName.FindStringSubmatch(filepath.Base(name))
-		if match == nil {
+		ticketPrefix, digits, _, ok := parseTicketBaseRaw(filepath.Base(name))
+		if !ok {
 			continue
 		}
-		current := match[1] == string(prefix)
+		current := ticketPrefix == prefix
 		if !current && i < local {
 			continue
 		}
-		n, err := decimalNumber(match[2])
+		n, err := decimalNumber(digits)
 		if err != nil {
 			if !current {
 				continue // Not a usable historical ticket number.
