@@ -1,6 +1,6 @@
 # TASKS-243: Replace git_index round-trip in Repository.EditTree with targeted recursive git_treebuilder updates
 
-Status: active
+Status: merged
 
 ## Description
 
