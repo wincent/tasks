@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,6 +31,39 @@ type workflowFixture struct {
 	env  []string
 }
 
+var (
+	piStubOnce sync.Once
+	piStubDir  string
+	piStubErr  error
+)
+
+func sharedPiStubDir(t *testing.T) string {
+	t.Helper()
+	piStubOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "tasks-test-pi-stub-")
+		if err != nil {
+			piStubErr = err
+			return
+		}
+		if err := os.WriteFile(filepath.Join(dir, "pi"), []byte("#!/bin/sh\nexit 99\n"), 0500); err != nil {
+			_ = os.RemoveAll(dir)
+			piStubErr = err
+			return
+		}
+		piStubDir = dir
+	})
+	if piStubErr != nil {
+		t.Fatal(piStubErr)
+	}
+	return piStubDir
+}
+
+func cleanupSharedPiStub() {
+	if piStubDir != "" {
+		_ = os.RemoveAll(piStubDir)
+	}
+}
+
 func taskWorkflowFixture(t *testing.T) workflowFixture {
 	t.Helper()
 	return taskWorkflowFixtureWith(t, "main", "prefix: EXAMPLE\n")
@@ -37,10 +71,7 @@ func taskWorkflowFixture(t *testing.T) workflowFixture {
 
 func taskWorkflowFixtureWith(t *testing.T, branch, config string) workflowFixture {
 	t.Helper()
-	path := t.TempDir()
-	if err := os.WriteFile(filepath.Join(path, "pi"), []byte("#!/bin/sh\nexit 99\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
+	path := sharedPiStubDir(t)
 	home := t.TempDir()
 	env := testutil.EnvWithOverrides(nil,
 		"PATH="+path+string(os.PathListSeparator)+os.Getenv("PATH"),
@@ -50,11 +81,7 @@ func taskWorkflowFixtureWith(t *testing.T, branch, config string) workflowFixtur
 		"TASKS_TERMINAL_STATUS",
 	)
 	repo, root := initFixtureRepo(t, branch)
-	if config != "" {
-		commitTasksConfig(t, repo, config)
-	} else {
-		gittest.SeedLocalTasks(t, repo, "")
-	}
+	gittest.SeedLocalTasks(t, repo, config)
 	// Keep task worktrees out of main's status without relying on a global ignore.
 	info := filepath.Join(root, ".git", "info")
 	if err := os.MkdirAll(info, 0700); err != nil {

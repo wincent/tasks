@@ -27,10 +27,31 @@ func TestMain(m *testing.M) {
 	if os.Getenv("TASK_TEST_GLOW_HELPER") == "1" {
 		runGlowHelper()
 	}
-	os.Exit(testutil.RunWithIsolatedHome(m.Run))
+	os.Exit(testutil.RunWithIsolatedHome(func() int {
+		defer cleanupSharedPiStub()
+		return m.Run()
+	}))
 }
 
-const mainRef = gittest.MainBranch
+const (
+	mainRef               = gittest.MainBranch
+	fixtureLocalGitConfig = "[user]\n\tname = Task Test\n\temail = task@example.invalid\n[commit]\n\tgpgsign = false\n"
+)
+
+func appendFixtureGitConfig(t *testing.T, root, config string) {
+	t.Helper()
+	f, err := os.OpenFile(filepath.Join(root, ".git", "config"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(config); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func initFixtureRepo(t *testing.T, branch string) (*git.Repository, string) {
 	t.Helper()
@@ -40,11 +61,7 @@ func initFixtureRepo(t *testing.T, branch string) (*git.Repository, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(repo.Close)
-	for key, value := range map[string]string{"user.name": "Task Test", "user.email": "task@example.invalid", "commit.gpgsign": "false"} {
-		if err := repo.SetLocalConfig(key, value); err != nil {
-			t.Fatal(err)
-		}
-	}
+	appendFixtureGitConfig(t, root, fixtureLocalGitConfig)
 	ref := "refs/heads/" + branch
 	if branch != "main" {
 		testutil.WriteFile(t, filepath.Join(root, ".git", "HEAD"), []byte("ref: "+ref+"\n"))
@@ -238,4 +255,51 @@ func uiTerminalEnv(t *testing.T, root string, env []string, args ...string) (str
 	defer cancel()
 	err := Run(ctx, root, args, IO{In: slave, Out: &out, Err: slave, Env: env})
 	return out.String(), readTTY(), err
+}
+
+func TestInitFixtureRepoLocalConfig(t *testing.T) {
+	t.Parallel()
+	repo, _ := initFixtureRepo(t, "main")
+	for key, want := range map[string]string{
+		"user.name":      "Task Test",
+		"user.email":     "task@example.invalid",
+		"commit.gpgsign": "false",
+	} {
+		got, err := repo.Config(key)
+		if err != nil || got != want {
+			t.Fatalf("%s = %q (%v), want %q", key, got, err, want)
+		}
+	}
+	who, err := repo.CommitterSignature()
+	if err != nil || who.Name != "Task Test" || who.Email != "task@example.invalid" {
+		t.Fatalf("CommitterSignature() = %+v (%v)", who, err)
+	}
+	if err := repo.SetLocalConfig("commit.gpgsign", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetLocalConfig("user.name", "Override"); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{
+		"user.name":      "Override",
+		"user.email":     "task@example.invalid",
+		"commit.gpgsign": "true",
+	} {
+		got, err := repo.Config(key)
+		if err != nil || got != want {
+			t.Fatalf("after override %s = %q (%v), want %q", key, got, err, want)
+		}
+	}
+	dir1 := sharedPiStubDir(t)
+	dir2 := sharedPiStubDir(t)
+	if dir1 != dir2 {
+		t.Fatalf("sharedPiStubDir returned %q then %q", dir1, dir2)
+	}
+	info, err := os.Stat(filepath.Join(dir1, "pi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0111 == 0 {
+		t.Fatalf("shared pi stub mode = %o, want executable", info.Mode().Perm())
+	}
 }
