@@ -1,6 +1,6 @@
 # TASKS-222: Pin dprint markdown plugin checksum in .dprint.jsonc
 
-Status: active
+Status: merged
 
 ## Description
 
