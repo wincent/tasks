@@ -1,6 +1,6 @@
 # TASKS-240: Remove orphaned AddDetachedWorktree, PrimaryPaths, and HistoryPaths methods in internal/git
 
-Status: active
+Status: merged
 
 ## Description
 
