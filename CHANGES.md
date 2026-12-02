@@ -1,5 +1,10 @@
 # Changes
 
+## v0.8.0 — 2026-12-02
+
+- feat: allow forward slashes (`/`) in task titles by substituting `/` with `U+2215` (division slash) in task filenames; interactive `tasks edit` now also renames the task file when the heading title changes.
+- feat: teach `tasks go` to accept `--prompt` (matching `tasks run` and `tasks pi`) to pass additional instructions to Pi without having to include them all in the task title itself.
+
 ## v0.7.0 — 2026-11-30
 
 - feat: add a `--watch` option to `tasks status` (and its `tasks st` alias) to continuously monitor running merges, active and blocked tasks, latest Pi session activity, and cumulative execution time in an interactive terminal.
