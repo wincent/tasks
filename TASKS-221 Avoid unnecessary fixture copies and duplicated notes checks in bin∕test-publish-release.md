@@ -1,6 +1,6 @@
 # TASKS-221: Avoid unnecessary fixture copies and duplicated notes checks in bin/test-publish-release
 
-Status: active
+Status: merged
 
 ## Description
 
