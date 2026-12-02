@@ -1,6 +1,6 @@
 # TASKS-205: Treat concurrent lock unlink as unlocked in probeLock and LockProbeCache.Held
 
-Status: open
+Status: active
 
 ## Description
 
