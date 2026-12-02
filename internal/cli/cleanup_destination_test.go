@@ -7,9 +7,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/gittest"
+	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/store"
 	"github.com/wincent/tasks/internal/testutil"
 )
@@ -377,7 +379,13 @@ func TestCleanupApplyFreshCheckoutsReusesUnchangedAndDetectsMutations(t *testing
 	wt1 := filepath.Join(dir, "wt1")
 	fixtureAddWorktree(t, repo, wt1, "task/example-1")
 
-	pass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main", apply: true}
+	pass := &cleanupPass{
+		repo:          repo,
+		prefix:        "EXAMPLE",
+		defaultTarget: "main",
+		apply:         true,
+		now:           func() time.Time { return testutil.SettledAfter(nil, state.RacyStatMargin) },
+	}
 	defer pass.close()
 
 	initial, err := pass.checkouts()
@@ -444,6 +452,232 @@ func TestCleanupApplyFreshCheckoutsReusesUnchangedAndDetectsMutations(t *testing
 	}
 	if err := checkBranchReservations(afterAdd, "refs/heads/task/example-3"); err == nil || !strings.Contains(err.Error(), "still checked out") {
 		t.Fatalf("expected reservation on newly added worktree, got %v", err)
+	}
+}
+
+func TestCleanupApplyFreshCheckoutsRacyStatGuard(t *testing.T) {
+	t.Parallel()
+	repo, _ := fixture(t)
+	base := fixtureRevision(t, repo, mainRef)
+	for _, branch := range []string{"task/example-1", "task/example-2", "task/example-3", "task/example-4"} {
+		gittest.PublishRef(t, repo, "refs/heads/"+branch, base, git.ID{})
+	}
+	fixtureSwitchBranch(t, repo, "task/example-3")
+	dir := testutil.TempDir(t)
+	wt1 := filepath.Join(dir, "wt1")
+	fixtureAddWorktree(t, repo, wt1, "task/example-1")
+
+	primaryHeadPath := filepath.Join(fixturePaths(t, repo).GitDir, "HEAD")
+	wt1HeadPath := filepath.Join(fixturePaths(t, openFixtureRepo(t, wt1)).GitDir, "HEAD")
+	primaryHeadInfo, err := os.Lstat(primaryHeadPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt1HeadInfo, err := os.Lstat(wt1HeadPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	earliest := primaryHeadInfo.ModTime()
+	if wt1HeadInfo.ModTime().Before(earliest) {
+		earliest = wt1HeadInfo.ModTime()
+	}
+
+	now := earliest
+	pass := &cleanupPass{
+		repo:          repo,
+		prefix:        "EXAMPLE",
+		defaultTarget: "main",
+		apply:         true,
+		now:           func() time.Time { return now },
+	}
+	defer pass.close()
+
+	// Initial call inside the racy window opens both checkouts without caching
+	// either HEAD stat.
+	entries, err := pass.freshCheckouts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 || pass.checkoutOpens != 2 || pass.primaryCache != nil || len(pass.linkedCache) != 0 {
+		t.Fatalf("racy initial: entries=%d opens=%d primaryCache=%v linkedCache=%d, want 2/2/nil/0", len(entries), pass.checkoutOpens, pass.primaryCache, len(pass.linkedCache))
+	}
+
+	// At the exact boundary (age == RacyStatMargin): still must re-open both.
+	now = earliest.Add(state.RacyStatMargin)
+	entries, err = pass.freshCheckouts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 || pass.checkoutOpens != 4 || pass.primaryCache != nil || len(pass.linkedCache) != 0 {
+		t.Fatalf("boundary call: entries=%d opens=%d primaryCache=%v linkedCache=%d, want 2/4/nil/0", len(entries), pass.checkoutOpens, pass.primaryCache, len(pass.linkedCache))
+	}
+
+	// Same-inode, equal-length in-place HEAD updates while unsettled must be
+	// observed immediately and remain uncached.
+	wt1Head2 := []byte("ref: refs/heads/task/example-2\n")
+	if int64(len(wt1Head2)) != wt1HeadInfo.Size() {
+		t.Fatalf("linked HEAD size mismatch: %d vs %d", len(wt1Head2), wt1HeadInfo.Size())
+	}
+	if err := os.WriteFile(wt1HeadPath, wt1Head2, 0644); err != nil {
+		t.Fatal(err)
+	}
+	editedWt1Info, err := os.Lstat(wt1HeadPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(wt1HeadInfo, editedWt1Info) || wt1HeadInfo.Size() != editedWt1Info.Size() {
+		t.Fatalf("expected same-inode same-size linked HEAD edit")
+	}
+	now = editedWt1Info.ModTime().Add(state.RacyStatMargin / 2)
+	entries, err = pass.freshCheckouts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entries[1].Head.Branch != "refs/heads/task/example-2" || len(pass.linkedCache) != 0 {
+		t.Fatalf("racy linked edit: branch=%q linkedCache=%d, want task/example-2 and 0", entries[1].Head.Branch, len(pass.linkedCache))
+	}
+
+	// Backdating mtime via os.Chtimes leaves ctime fresh; ctime must block caching.
+	beforeChtimes := time.Now()
+	past := editedWt1Info.ModTime().Add(-time.Hour)
+	for _, p := range []string{primaryHeadPath, wt1HeadPath} {
+		if err := os.Chtimes(p, past, past); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now = beforeChtimes
+	opensBefore := pass.checkoutOpens
+	entries, err = pass.freshCheckouts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pass.checkoutOpens != opensBefore+2 || pass.primaryCache != nil || len(pass.linkedCache) != 0 {
+		t.Fatalf("after chtimes with fresh ctime: opens=%d primaryCache=%v linkedCache=%d, want +2/nil/0", pass.checkoutOpens-opensBefore, pass.primaryCache, len(pass.linkedCache))
+	}
+
+	// Once strictly past RacyStatMargin, one freshCheckouts caches both primary
+	// and linked checkouts, and steady-state calls open zero checkouts.
+	settledNow := time.Now().Add(time.Hour)
+	now = settledNow
+	opensBefore = pass.checkoutOpens
+	entries, err = pass.freshCheckouts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pass.checkoutOpens != opensBefore+2 || pass.primaryCache == nil || len(pass.linkedCache) != 1 {
+		t.Fatalf("after settling: opens=%d primaryCache=%v linkedCache=%d, want +2/non-nil/1", pass.checkoutOpens-opensBefore, pass.primaryCache, len(pass.linkedCache))
+	}
+	settledOpens := pass.checkoutOpens
+	for range 4 {
+		entries, err = pass.freshCheckouts()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if entries[0].Head.Branch != "refs/heads/task/example-3" || entries[1].Head.Branch != "refs/heads/task/example-2" {
+			t.Fatalf("steady branches = (%q, %q)", entries[0].Head.Branch, entries[1].Head.Branch)
+		}
+	}
+	if pass.checkoutOpens != settledOpens {
+		t.Fatalf("steady-state opened %d checkouts, want 0", pass.checkoutOpens-settledOpens)
+	}
+
+	// Stepping the clock back into the racy window refuses cached hits even
+	// though SameVersion matches, re-opens both, and evicts both caches.
+	now = beforeChtimes
+	entries, err = pass.freshCheckouts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pass.checkoutOpens != settledOpens+2 || pass.primaryCache != nil || len(pass.linkedCache) != 0 {
+		t.Fatalf("after backward clock: opens=%d primaryCache=%v linkedCache=%d, want +2/nil/0", pass.checkoutOpens-settledOpens, pass.primaryCache, len(pass.linkedCache))
+	}
+
+	// Re-settle both, then make only primary HEAD unsettled via same-size edit
+	// + racy mtime: linked worktree still hits cache while primary misses and
+	// stays uncached until settled.
+	now = settledNow
+	if _, err := pass.freshCheckouts(); err != nil {
+		t.Fatal(err)
+	}
+	if pass.primaryCache == nil || len(pass.linkedCache) != 1 {
+		t.Fatalf("after re-settle: primaryCache=%v linkedCache=%d", pass.primaryCache, len(pass.linkedCache))
+	}
+	primaryHead4 := []byte("ref: refs/heads/task/example-4\n")
+	if int64(len(primaryHead4)) != primaryHeadInfo.Size() {
+		t.Fatalf("primary HEAD size mismatch: %d vs %d", len(primaryHead4), primaryHeadInfo.Size())
+	}
+	if err := os.WriteFile(primaryHeadPath, primaryHead4, 0644); err != nil {
+		t.Fatal(err)
+	}
+	racyPrimaryTime := settledNow.Add(-state.RacyStatMargin / 2)
+	if err := os.Chtimes(primaryHeadPath, racyPrimaryTime, racyPrimaryTime); err != nil {
+		t.Fatal(err)
+	}
+	opensBefore = pass.checkoutOpens
+	entries, err = pass.freshCheckouts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pass.checkoutOpens != opensBefore+1 || pass.primaryCache != nil || len(pass.linkedCache) != 1 || entries[0].Head.Branch != "refs/heads/task/example-4" {
+		t.Fatalf("racy primary edit: opens=%d primaryCache=%v linkedCache=%d branch=%q, want +1/nil/1/task/example-4", pass.checkoutOpens-opensBefore, pass.primaryCache, len(pass.linkedCache), entries[0].Head.Branch)
+	}
+	entries, err = pass.freshCheckouts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pass.checkoutOpens != opensBefore+2 || pass.primaryCache != nil || len(pass.linkedCache) != 1 {
+		t.Fatalf("second racy primary call: opens=%d primaryCache=%v linkedCache=%d, want +2/nil/1", pass.checkoutOpens-opensBefore, pass.primaryCache, len(pass.linkedCache))
+	}
+	now = settledNow.Add(time.Second)
+	entries, err = pass.freshCheckouts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pass.checkoutOpens != opensBefore+3 || pass.primaryCache == nil || len(pass.linkedCache) != 1 {
+		t.Fatalf("settled primary call: opens=%d primaryCache=%v linkedCache=%d, want +3/non-nil/1", pass.checkoutOpens-opensBefore, pass.primaryCache, len(pass.linkedCache))
+	}
+	if _, err := pass.freshCheckouts(); err != nil {
+		t.Fatal(err)
+	}
+	if pass.checkoutOpens != opensBefore+3 {
+		t.Fatalf("post-settle steady primary call opened %d, want 0", pass.checkoutOpens-(opensBefore+3))
+	}
+
+	// Now make only linked HEAD unsettled while primary remains settled.
+	wt1Head1 := []byte("ref: refs/heads/task/example-1\n")
+	if err := os.WriteFile(wt1HeadPath, wt1Head1, 0644); err != nil {
+		t.Fatal(err)
+	}
+	racyLinkedTime := now.Add(-state.RacyStatMargin / 2)
+	if err := os.Chtimes(wt1HeadPath, racyLinkedTime, racyLinkedTime); err != nil {
+		t.Fatal(err)
+	}
+	opensBefore = pass.checkoutOpens
+	entries, err = pass.freshCheckouts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pass.checkoutOpens != opensBefore+1 || pass.primaryCache == nil || len(pass.linkedCache) != 0 || entries[1].Head.Branch != "refs/heads/task/example-1" {
+		t.Fatalf("racy linked edit: opens=%d primaryCache=%v linkedCache=%d branch=%q, want +1/non-nil/0/task/example-1", pass.checkoutOpens-opensBefore, pass.primaryCache, len(pass.linkedCache), entries[1].Head.Branch)
+	}
+	if _, err := pass.freshCheckouts(); err != nil {
+		t.Fatal(err)
+	}
+	if pass.checkoutOpens != opensBefore+2 || len(pass.linkedCache) != 0 {
+		t.Fatalf("second racy linked call: opens=%d linkedCache=%d, want +2/0", pass.checkoutOpens-opensBefore, len(pass.linkedCache))
+	}
+	now = now.Add(time.Second)
+	if _, err := pass.freshCheckouts(); err != nil {
+		t.Fatal(err)
+	}
+	if pass.checkoutOpens != opensBefore+3 || len(pass.linkedCache) != 1 {
+		t.Fatalf("settled linked call: opens=%d linkedCache=%d, want +3/1", pass.checkoutOpens-opensBefore, len(pass.linkedCache))
+	}
+	if _, err := pass.freshCheckouts(); err != nil {
+		t.Fatal(err)
+	}
+	if pass.checkoutOpens != opensBefore+3 {
+		t.Fatalf("post-settle steady linked call opened %d, want 0", pass.checkoutOpens-(opensBefore+3))
 	}
 }
 

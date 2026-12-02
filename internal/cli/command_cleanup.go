@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/state"
@@ -199,6 +200,14 @@ type cleanupPass struct {
 	entriesLoaded       bool
 	entries             []checkout
 	checkoutOpens       int
+	now                 func() time.Time
+}
+
+func (p *cleanupPass) currentTime() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
 }
 
 func (p *cleanupPass) close() {
@@ -252,9 +261,9 @@ func (p *cleanupPass) checkouts() ([]checkout, error) {
 	return entries, nil
 }
 
-func (p *cleanupPass) cachePrimary(head git.Head) checkout {
+func (p *cleanupPass) cachePrimary(head git.Head, capturedAt time.Time) checkout {
 	entry := checkout{Paths: p.primary, Head: head}
-	if headInfo := statRegularHead(p.primary.GitDir); headInfo != nil {
+	if headInfo := statRegularHead(p.primary.GitDir); headInfo != nil && state.VersionSettled(headInfo, capturedAt) {
 		cached := entry
 		cached.Head.ID = git.ID{}
 		p.primaryCache = &cachedWorktree{entry: cached, headInfo: headInfo}
@@ -265,11 +274,13 @@ func (p *cleanupPass) cachePrimary(head git.Head) checkout {
 }
 
 // freshCheckouts returns current worktree entries, reusing cached entries when
-// a worktree's HEAD file stat is unchanged. Because advancing a checked-out
-// branch updates its ref without modifying HEAD, cache hits guarantee fresh
-// Paths, Locked, Invalid, and Head.Branch, and intentionally zero Head.ID.
-// Callers that need a verified HEAD OID must re-open the checkout.
+// a worktree's HEAD file stat is unchanged and settled past state.RacyStatMargin.
+// Because advancing a checked-out branch updates its ref without modifying HEAD,
+// cache hits guarantee fresh Paths, Locked, Invalid, and Head.Branch, and
+// intentionally zero Head.ID. Callers that need a verified HEAD OID must
+// re-open the checkout.
 func (p *cleanupPass) freshCheckouts() ([]checkout, error) {
+	capturedAt := p.currentTime()
 	var (
 		paths git.Paths
 		trees []git.Worktree
@@ -296,9 +307,10 @@ func (p *cleanupPass) freshCheckouts() ([]checkout, error) {
 		}
 	} else if !p.primary.Bare {
 		curHead := statRegularHead(p.primary.GitDir)
-		if p.primaryCache != nil && p.primaryCache.headInfo != nil && curHead != nil && state.SameVersion(p.primaryCache.headInfo, curHead) {
+		if p.primaryCache != nil && p.primaryCache.headInfo != nil && curHead != nil && state.SameVersion(p.primaryCache.headInfo, curHead) && state.VersionSettled(curHead, capturedAt) {
 			useCachedPrimary = true
 		} else {
+			p.primaryCache = nil
 			needPrimaryInspect = true
 			inspectPaths = append(inspectPaths, p.primary.CommonDir)
 		}
@@ -310,7 +322,7 @@ func (p *cleanupPass) freshCheckouts() ([]checkout, error) {
 		item := checkout{Name: tree.Name, Locked: tree.Locked, Invalid: tree.InvalidReason, Paths: git.Paths{WorkDir: tree.Path}}
 		if tree.InvalidReason == "" {
 			if cached, ok := p.linkedCache[tree.Name]; ok && cached.rawPath == tree.Path && cached.headInfo != nil {
-				if curHead := statRegularHead(cached.entry.Paths.GitDir); curHead != nil && state.SameVersion(cached.headInfo, curHead) {
+				if curHead := statRegularHead(cached.entry.Paths.GitDir); curHead != nil && state.SameVersion(cached.headInfo, curHead) && state.VersionSettled(curHead, capturedAt) {
 					item = cached.entry
 					item.Locked = tree.Locked
 					item.Invalid = ""
@@ -319,6 +331,7 @@ func (p *cleanupPass) freshCheckouts() ([]checkout, error) {
 					linkedItems[i] = item
 					continue
 				}
+				delete(p.linkedCache, tree.Name)
 			}
 			inspectPaths = append(inspectPaths, tree.Path)
 		}
@@ -347,7 +360,7 @@ func (p *cleanupPass) freshCheckouts() ([]checkout, error) {
 			if summary.HeadErr != nil {
 				return nil, summary.HeadErr
 			}
-			result = append(result, p.cachePrimary(summary.Head))
+			result = append(result, p.cachePrimary(summary.Head, capturedAt))
 		}
 	}
 	for i, tree := range trees {
@@ -360,7 +373,7 @@ func (p *cleanupPass) freshCheckouts() ([]checkout, error) {
 				return nil, summary.HeadErr
 			}
 			item.Paths, item.Head = summary.Paths, summary.Head
-			if headInfo := statRegularHead(summary.Paths.GitDir); headInfo != nil {
+			if headInfo := statRegularHead(summary.Paths.GitDir); headInfo != nil && state.VersionSettled(headInfo, capturedAt) {
 				cached := item
 				cached.Head.ID = git.ID{}
 				nextLinked[tree.Name] = cachedWorktree{entry: cached, rawPath: tree.Path, headInfo: headInfo}

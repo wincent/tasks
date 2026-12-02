@@ -32,6 +32,7 @@ func TestInspectorRefWitnessCacheAndInvalidation(t *testing.T) {
 	})
 
 	inspector := NewInspector(repo)
+	inspector.now = func() time.Time { return testutil.SettledAfter(nil, state.RacyStatMargin) }
 	defer inspector.Close()
 
 	// Call 1 opens the store; call 2 validates refs once and records witnesses.
@@ -148,6 +149,278 @@ func TestInspectorRefWitnessCacheAndInvalidation(t *testing.T) {
 	detachTasksHead(t, repo, tasksGitDir)
 	if _, err := inspector.Inspect("EXAMPLE"); err == nil || !strings.Contains(err.Error(), "committed tasks branch") {
 		t.Fatalf("expected detached tasks error, got %v", err)
+	}
+}
+
+func TestInspectorRefWitnessRacyStatGuard(t *testing.T) {
+	t.Parallel()
+	repo := emptyRepository(t)
+	gittest.SeedLocalTasks(t, repo, "")
+
+	var tasksPath, tasksGitDir, commonDir string
+	withSession(t, repo, func(session *Session) {
+		opened, err := session.Ensure()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tasksPath = opened.Path
+		tasksGitDir = opened.Paths.GitDir
+		commonDir = opened.Paths.CommonDir
+		opened.Close()
+	})
+
+	// Create a second commit on main so we can test same-size in-place loose
+	// ref updates without breaking history independence.
+	mainRef1, err := repo.Reference("refs/heads/main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err := repo.WriteBlob([]byte("second\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := repo.WriteTree([]git.TreeEntry{{Name: "second.txt", ID: blob, Mode: 0100644}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainCommit2, err := repo.WriteCommit(tree, []git.ID{mainRef1.ID}, signature, signature, "second main commit\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	configPath := filepath.Join(commonDir, "config")
+	headPath := filepath.Join(tasksGitDir, "HEAD")
+	tasksRefPath := filepath.Join(commonDir, "refs", "heads", "tasks")
+	mainRefPath := filepath.Join(commonDir, "refs", "heads", "main")
+	packedRefsPath := filepath.Join(commonDir, "packed-refs")
+
+	earliestMod := func(paths ...string) time.Time {
+		t.Helper()
+		var earliest time.Time
+		for _, p := range paths {
+			info, err := os.Lstat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if earliest.IsZero() || info.ModTime().Before(earliest) {
+				earliest = info.ModTime()
+			}
+		}
+		return earliest
+	}
+
+	now := earliestMod(configPath, headPath, tasksRefPath, mainRefPath)
+	inspector := NewInspector(repo)
+	inspector.now = func() time.Time { return now }
+	defer inspector.Close()
+
+	// Call 1 opens and adopts the store (refChecks == 0).
+	st, err := inspector.Inspect("EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if inspector.opens != 1 || inspector.refChecks != 0 {
+		t.Fatalf("after initial open: opens=%d refChecks=%d, want 1/0", inspector.opens, inspector.refChecks)
+	}
+
+	// Unsettled calls (age == 0 and exact boundary age == RacyStatMargin) must
+	// re-run ref checks and refuse to cache o.refState.
+	st, err = inspector.Inspect("EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if inspector.refChecks != 1 || inspector.opened.refState != nil {
+		t.Fatalf("after racy inspect: refChecks=%d refState=%v, want 1/nil", inspector.refChecks, inspector.opened.refState)
+	}
+
+	now = now.Add(state.RacyStatMargin)
+	st, err = inspector.Inspect("EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if inspector.refChecks != 2 || inspector.opened.refState != nil {
+		t.Fatalf("after boundary inspect: refChecks=%d refState=%v, want 2/nil", inspector.refChecks, inspector.opened.refState)
+	}
+
+	// Same-inode, same-size (41-byte) loose ref overwrite while unsettled must
+	// stay uncached and re-check on every poll.
+	beforeMainInfo, err := os.Lstat(mainRefPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mainRefPath, []byte(mainCommit2.String()+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	afterMainInfo, err := os.Lstat(mainRefPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(beforeMainInfo, afterMainInfo) || beforeMainInfo.Size() != afterMainInfo.Size() {
+		t.Fatalf("expected same-inode same-size ref edit: before=%v(%d) after=%v(%d)", beforeMainInfo, beforeMainInfo.Size(), afterMainInfo, afterMainInfo.Size())
+	}
+	now = afterMainInfo.ModTime().Add(state.RacyStatMargin / 2)
+	st, err = inspector.Inspect("EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if inspector.refChecks != 3 || inspector.opened.refState != nil {
+		t.Fatalf("after racy loose-ref edit: refChecks=%d refState=%v, want 3/nil", inspector.refChecks, inspector.opened.refState)
+	}
+
+	// Backdating mtime via os.Chtimes leaves ctime fresh; ctime must block caching.
+	beforeChtimes := time.Now()
+	past := afterMainInfo.ModTime().Add(-time.Hour)
+	for _, p := range []string{configPath, headPath, tasksRefPath, mainRefPath} {
+		if err := os.Chtimes(p, past, past); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now = beforeChtimes
+	st, err = inspector.Inspect("EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if inspector.refChecks != 4 || inspector.opened.refState != nil {
+		t.Fatalf("after backdated mtime with fresh ctime: refChecks=%d refState=%v, want 4/nil", inspector.refChecks, inspector.opened.refState)
+	}
+
+	// Once strictly past RacyStatMargin, one inspect caches o.refState and
+	// steady-state calls hit the witness cache with zero additional ref checks.
+	settledNow := time.Now().Add(time.Hour)
+	now = settledNow
+	st, err = inspector.Inspect("EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if inspector.refChecks != 5 || inspector.opened.refState == nil {
+		t.Fatalf("after settling inspect: refChecks=%d refState=%v, want 5/non-nil", inspector.refChecks, inspector.opened.refState)
+	}
+	for range 4 {
+		st, err = inspector.Inspect("EXAMPLE")
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.Close()
+	}
+	if inspector.refChecks != 5 {
+		t.Fatalf("steady-state refChecks=%d, want 5", inspector.refChecks)
+	}
+
+	// Stepping the clock back into the racy window refuses to reuse the cached
+	// witness even though SameVersion matches, re-checks, and evicts o.refState.
+	now = beforeChtimes
+	st, err = inspector.Inspect("EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if inspector.refChecks != 6 || inspector.opened.refState != nil {
+		t.Fatalf("after backward clock: refChecks=%d refState=%v, want 6/nil", inspector.refChecks, inspector.opened.refState)
+	}
+
+	// Verify each individual witness file (config, HEAD, refs/heads/tasks,
+	// refs/heads/main) being unsettled prevents caching even when all others
+	// are settled.
+	wantChecks := 6
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "config", path: configPath},
+		{name: "HEAD", path: headPath},
+		{name: "tasks-ref", path: tasksRefPath},
+		{name: "target-ref", path: mainRefPath},
+	} {
+		// Re-settle all files first.
+		for _, p := range []string{configPath, headPath, tasksRefPath, mainRefPath} {
+			if err := os.Chtimes(p, past, past); err != nil {
+				t.Fatal(err)
+			}
+		}
+		now = settledNow
+		st, err = inspector.Inspect("EXAMPLE")
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.Close()
+		wantChecks++
+		if inspector.refChecks != wantChecks || inspector.opened.refState == nil {
+			t.Fatalf("%s settle: refChecks=%d refState=%v, want %d/non-nil", tc.name, inspector.refChecks, inspector.opened.refState, wantChecks)
+		}
+
+		// Move only tc.path's mtime into the racy window of settledNow.
+		racyTime := settledNow.Add(-state.RacyStatMargin / 2)
+		if err := os.Chtimes(tc.path, racyTime, racyTime); err != nil {
+			t.Fatal(err)
+		}
+		st, err = inspector.Inspect("EXAMPLE")
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.Close()
+		wantChecks++
+		if inspector.refChecks != wantChecks || inspector.opened.refState != nil {
+			t.Fatalf("%s unsettled miss: refChecks=%d refState=%v, want %d/nil", tc.name, inspector.refChecks, inspector.opened.refState, wantChecks)
+		}
+		st, err = inspector.Inspect("EXAMPLE")
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.Close()
+		wantChecks++
+		if inspector.refChecks != wantChecks || inspector.opened.refState != nil {
+			t.Fatalf("%s remains uncached while unsettled: refChecks=%d refState=%v, want %d/nil", tc.name, inspector.refChecks, inspector.opened.refState, wantChecks)
+		}
+	}
+
+	// Pack refs and verify packed-refs is also guarded by VersionSettled while
+	// missing loose refs (nil refFileWitness.info) do not block settling.
+	testutil.RunGit(t, tasksPath, "pack-refs", "--all")
+	packedInfo, err := os.Lstat(packedRefsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packedSettled := testutil.SettledAfter(packedInfo, state.RacyStatMargin).Add(2 * time.Hour)
+	racyPacked := packedSettled.Add(-state.RacyStatMargin / 2)
+	if err := os.Chtimes(packedRefsPath, racyPacked, racyPacked); err != nil {
+		t.Fatal(err)
+	}
+	now = packedSettled
+	st, err = inspector.Inspect("EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	wantChecks++
+	if inspector.refChecks != wantChecks || inspector.opened.refState != nil {
+		t.Fatalf("after unsettled packed-refs: refChecks=%d refState=%v, want %d/nil", inspector.refChecks, inspector.opened.refState, wantChecks)
+	}
+
+	now = packedSettled.Add(time.Second)
+	st, err = inspector.Inspect("EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	wantChecks++
+	if inspector.refChecks != wantChecks || inspector.opened.refState == nil {
+		t.Fatalf("after settled packed-refs: refChecks=%d refState=%v, want %d/non-nil", inspector.refChecks, inspector.opened.refState, wantChecks)
+	}
+	for range 3 {
+		st, err = inspector.Inspect("EXAMPLE")
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.Close()
+	}
+	if inspector.refChecks != wantChecks {
+		t.Fatalf("steady packed refChecks=%d, want %d", inspector.refChecks, wantChecks)
 	}
 }
 
