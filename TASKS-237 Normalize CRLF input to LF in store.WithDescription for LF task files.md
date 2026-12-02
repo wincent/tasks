@@ -1,6 +1,6 @@
 # TASKS-237: Normalize CRLF input to LF in store.WithDescription for LF task files
 
-Status: active
+Status: merged
 
 ## Description
 
