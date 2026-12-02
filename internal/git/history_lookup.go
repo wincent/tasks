@@ -2,6 +2,9 @@ package git
 
 /*
 #include <git2.h>
+#include <git2/sys/errors.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 // Git sorts a directory as if its basename ends in '/'. Include that
@@ -69,17 +72,111 @@ typedef struct {
 } history_prefix_span;
 
 typedef struct {
- const git_tree_entry *entry;
  size_t count;
+ size_t name_offset;
+ size_t name_len;
+ git_oid id;
+ uint32_t mode;
 } history_find_result;
 
-static void history_find_records(history_find_result *out, git_tree *tree,
- const char *prefixes, const history_prefix_span *spans, size_t count) {
- for (size_t i = 0; i < count; i++) {
-  out[i].entry = NULL;
-  out[i].count = history_find_record(&out[i].entry, tree,
-   prefixes + spans[i].offset, spans[i].len);
+typedef struct {
+ history_find_result *results;
+ size_t results_count;
+ size_t results_cap;
+ char *names;
+ size_t names_len;
+ size_t names_cap;
+} history_find_slab;
+
+static void history_find_slab_free(history_find_slab *slab) {
+ free(slab->results);
+ free(slab->names);
+ slab->results = NULL;
+ slab->results_count = 0;
+ slab->results_cap = 0;
+ slab->names = NULL;
+ slab->names_len = 0;
+ slab->names_cap = 0;
+}
+
+static int history_find_slab_append_name(history_find_slab *slab,
+ const char *name, size_t len, size_t *out_offset) {
+ if (len > SIZE_MAX - slab->names_len) {
+  return -1;
  }
+ size_t needed = slab->names_len + len;
+ if (needed > slab->names_cap) {
+  size_t new_cap = slab->names_cap ? slab->names_cap : 256;
+  while (new_cap < needed) {
+   if (new_cap > SIZE_MAX / 2) {
+    new_cap = needed;
+    break;
+   }
+   new_cap *= 2;
+  }
+  char *next = (char *)realloc(slab->names, new_cap);
+  if (!next) {
+   return -1;
+  }
+  slab->names = next;
+  slab->names_cap = new_cap;
+ }
+ *out_offset = slab->names_len;
+ if (len > 0) {
+  memcpy(slab->names + slab->names_len, name, len);
+ }
+ slab->names_len = needed;
+ return 0;
+}
+
+static int history_find_records(history_find_slab *slab, git_tree *tree,
+ const char *prefixes, const history_prefix_span *spans, size_t count) {
+ slab->results_count = 0;
+ slab->names_len = 0;
+ if (count == 0) {
+  return 0;
+ }
+ if (count > slab->results_cap) {
+  if (count > SIZE_MAX / sizeof(history_find_result)) {
+   git_error_set_oom();
+   return GIT_ERROR;
+  }
+  history_find_result *next = (history_find_result *)realloc(
+   slab->results, count * sizeof(history_find_result));
+  if (!next) {
+   git_error_set_oom();
+   return GIT_ERROR;
+  }
+  slab->results = next;
+  slab->results_cap = count;
+ }
+ for (size_t i = 0; i < count; i++) {
+  history_find_result *out = &slab->results[i];
+  memset(out, 0, sizeof(*out));
+  const git_tree_entry *entry = NULL;
+  size_t found = history_find_record(&entry, tree,
+   prefixes + spans[i].offset, spans[i].len);
+  out->count = found;
+  if (found != 1 || !entry) {
+   continue;
+  }
+  const char *name = git_tree_entry_name(entry);
+  size_t name_len = name ? strlen(name) : 0;
+  size_t name_offset = 0;
+  if (history_find_slab_append_name(slab, name, name_len, &name_offset) < 0) {
+   git_error_set_oom();
+   return GIT_ERROR;
+  }
+  out->name_offset = name_offset;
+  out->name_len = name_len;
+  const git_oid *oid = git_tree_entry_id(entry);
+  if (oid) {
+   out->id = *oid;
+  }
+  out->mode = (uint32_t)git_tree_entry_filemode_raw(entry);
+ }
+ slab->results_count = count;
+ return 0;
 }
 */
 import "C"
@@ -197,6 +294,80 @@ type HistoryRecordResult struct {
 	Err   error
 }
 
+type historyFindSpec struct {
+	count      uint64
+	nameOffset uint64
+	nameLen    uint64
+	id         ID
+	mode       uint32
+}
+
+func makeHistoryFindResults(specs ...historyFindSpec) []C.history_find_result {
+	out := make([]C.history_find_result, len(specs))
+	for i, spec := range specs {
+		out[i] = C.history_find_result{
+			count:       C.size_t(spec.count),
+			name_offset: C.size_t(spec.nameOffset),
+			name_len:    C.size_t(spec.nameLen),
+			id:          nativeID(spec.id),
+			mode:        C.uint32_t(spec.mode),
+		}
+	}
+	return out
+}
+
+func applyHistoryFindings(results []HistoryRecordResult, indices []int, findingsPtr unsafe.Pointer, findingCount uint64, namesPtr unsafe.Pointer, namesLen uint64) error {
+	count, err := nativeSliceCount(findingsPtr, findingCount, "history record findings")
+	if err != nil {
+		return err
+	}
+	if len(indices) == 0 {
+		return nil
+	}
+	if count < len(indices) {
+		return errors.New("history record findings count shorter than request batch")
+	}
+	rawNames, err := copyNativeBytes(namesPtr, namesLen, "history record names")
+	if err != nil {
+		return err
+	}
+	var names string
+	if len(rawNames) > 0 {
+		names = unsafe.String(unsafe.SliceData(rawNames), len(rawNames))
+	}
+	findings := unsafe.Slice((*C.history_find_result)(findingsPtr), count)
+	for j, reqIdx := range indices {
+		if reqIdx < 0 || reqIdx >= len(results) {
+			return errors.New("history record index out of bounds")
+		}
+		found := &findings[j]
+		if found.count > 1 || found.count == 1 && results[reqIdx].Entry.Name != "" {
+			results[reqIdx].Entry = TreeEntry{}
+			results[reqIdx].Err = errors.New("ambiguous committed record")
+			continue
+		}
+		if found.count == 1 {
+			mode := uint32(found.mode)
+			if mode != 0100644 && mode != 0100755 {
+				results[reqIdx].Entry = TreeEntry{}
+				results[reqIdx].Err = errors.New("not a regular committed record")
+				continue
+			}
+			off := uint64(found.name_offset)
+			length := uint64(found.name_len)
+			if off > uint64(len(names)) || length > uint64(len(names))-off {
+				return errors.New("history record name out of bounds")
+			}
+			results[reqIdx].Entry = TreeEntry{
+				Name: names[int(off) : int(off)+int(length)],
+				ID:   objectID(&found.id),
+				Mode: mode,
+			}
+		}
+	}
+	return nil
+}
+
 // HistoryRecords resolves a batch of historical ticket lookups against one
 // root tree, loading the root, archive, and each referenced bucket tree once.
 // Per-request errors preserve HistoryRecord's root-before-archive ordering and
@@ -219,7 +390,11 @@ func (r *Repository) HistoryRecords(root ID, requests []HistoryRecordRequest) ([
 		}
 		defer C.git_tree_free(rootTree)
 
-		var prefixBytes []byte
+		totalPrefixBytes := 0
+		for _, req := range requests {
+			totalPrefixBytes += len(req.Prefix)
+		}
+		prefixBytes := make([]byte, 0, totalPrefixBytes)
 		spans := make([]C.history_prefix_span, 0, len(requests))
 		active := make([]int, 0, len(requests))
 		for i, req := range requests {
@@ -244,33 +419,29 @@ func (r *Repository) HistoryRecords(root ID, requests []HistoryRecordRequest) ([
 		}
 		prefixPtr := (*C.char)(unsafe.Pointer(&prefixBytes[0]))
 
-		applyFindings := func(tree *C.git_tree, indices []int, groupSpans []C.history_prefix_span, buf []C.history_find_result) {
-			C.history_find_records(&buf[0], tree, prefixPtr, &groupSpans[0], C.size_t(len(indices)))
-			for j, reqIdx := range indices {
-				found := buf[j]
-				if found.count > 1 || found.count == 1 && results[reqIdx].Entry.Name != "" {
-					results[reqIdx].Entry = TreeEntry{}
-					results[reqIdx].Err = errors.New("ambiguous committed record")
-					continue
-				}
-				if found.count == 1 {
-					mode := uint32(C.git_tree_entry_filemode_raw(found.entry))
-					if mode != 0100644 && mode != 0100755 {
-						results[reqIdx].Entry = TreeEntry{}
-						results[reqIdx].Err = errors.New("not a regular committed record")
-						continue
-					}
-					results[reqIdx].Entry = TreeEntry{
-						Name: C.GoString(C.git_tree_entry_name(found.entry)),
-						ID:   objectID(C.git_tree_entry_id(found.entry)),
-						Mode: mode,
-					}
-				}
+		var slab C.history_find_slab
+		defer C.history_find_slab_free(&slab)
+
+		applyFindings := func(tree *C.git_tree, indices []int, groupSpans []C.history_prefix_span) error {
+			if len(indices) == 0 {
+				return nil
 			}
+			if err := nativeError("find historical records", C.history_find_records(
+				&slab, tree, prefixPtr, &groupSpans[0], C.size_t(len(indices)),
+			)); err != nil {
+				return err
+			}
+			return applyHistoryFindings(
+				results,
+				indices,
+				unsafe.Pointer(slab.results), uint64(slab.results_count),
+				unsafe.Pointer(slab.names), uint64(slab.names_len),
+			)
 		}
 
-		findBuf := make([]C.history_find_result, len(active))
-		applyFindings(rootTree, active, spans, findBuf)
+		if err := applyFindings(rootTree, active, spans); err != nil {
+			return err
+		}
 
 		// Group surviving requests by archive bucket so each intermediate
 		// directory and bucket tree is loaded at most once.
@@ -374,7 +545,9 @@ func (r *Repository) HistoryRecords(root ID, requests []HistoryRecordRequest) ([
 			if dir == nil {
 				continue
 			}
-			applyFindings(dir, g.indices, g.spans, findBuf)
+			if err := applyFindings(dir, g.indices, g.spans); err != nil {
+				return err
+			}
 		}
 		return nil
 	})

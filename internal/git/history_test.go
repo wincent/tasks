@@ -432,6 +432,118 @@ func TestTreeChangesDecodeBounds(t *testing.T) {
 	}
 }
 
+func TestHistoryRecordsDecodeBounds(t *testing.T) {
+	t.Parallel()
+	var dummy byte
+	dummyPtr := unsafe.Pointer(&dummy)
+
+	if err := applyHistoryFindings(nil, nil, nil, 0, nil, 0); err != nil {
+		t.Fatalf("empty decode: %v", err)
+	}
+	if err := applyHistoryFindings(make([]HistoryRecordResult, 1), []int{0}, nil, 1, nil, 0); err == nil || !strings.Contains(err.Error(), "null buffer") {
+		t.Fatalf("null findings: %v", err)
+	}
+	if err := applyHistoryFindings(make([]HistoryRecordResult, 1), []int{0}, dummyPtr, uint64(math.MaxInt)+1, nil, 0); err == nil || !strings.Contains(err.Error(), "does not fit in memory") {
+		t.Fatalf("overflow findings count: %v", err)
+	}
+
+	oid1 := ID{1, 2, 3, 4}
+	oid2 := ID{5, 6, 7, 8}
+	rawNames := []byte("EXAMPLE-1 First.mdEXAMPLE-2 Second.md")
+	name1Len := uint64(len("EXAMPLE-1 First.md"))
+	name2Len := uint64(len("EXAMPLE-2 Second.md"))
+
+	shortFindings := makeHistoryFindResults(historyFindSpec{count: 1, nameOffset: 0, nameLen: name1Len, id: oid1, mode: 0100644})
+	if err := applyHistoryFindings(make([]HistoryRecordResult, 2), []int{0, 1}, unsafe.Pointer(&shortFindings[0]), 1, unsafe.Pointer(&rawNames[0]), uint64(len(rawNames))); err == nil || !strings.Contains(err.Error(), "shorter than request batch") {
+		t.Fatalf("short findings: %v", err)
+	}
+	if err := applyHistoryFindings(make([]HistoryRecordResult, 1), []int{0}, unsafe.Pointer(&shortFindings[0]), 1, nil, 4); err == nil || !strings.Contains(err.Error(), "null buffer") {
+		t.Fatalf("null names: %v", err)
+	}
+	if err := applyHistoryFindings(make([]HistoryRecordResult, 1), []int{0}, unsafe.Pointer(&shortFindings[0]), 1, unsafe.Pointer(&rawNames[0]), uint64(math.MaxInt)+1); err == nil || !strings.Contains(err.Error(), "does not fit in memory") {
+		t.Fatalf("overflow names len: %v", err)
+	}
+	if err := applyHistoryFindings(make([]HistoryRecordResult, 1), []int{1}, unsafe.Pointer(&shortFindings[0]), 1, unsafe.Pointer(&rawNames[0]), uint64(len(rawNames))); err == nil || !strings.Contains(err.Error(), "index out of bounds") {
+		t.Fatalf("out-of-range reqIdx: %v", err)
+	}
+	if err := applyHistoryFindings(make([]HistoryRecordResult, 1), []int{-1}, unsafe.Pointer(&shortFindings[0]), 1, unsafe.Pointer(&rawNames[0]), uint64(len(rawNames))); err == nil || !strings.Contains(err.Error(), "index out of bounds") {
+		t.Fatalf("negative reqIdx: %v", err)
+	}
+
+	// Out-of-bounds name offsets and lengths, including uint64 addition overflow.
+	oobCases := []struct {
+		name     string
+		spec     historyFindSpec
+		namesPtr unsafe.Pointer
+		namesLen uint64
+	}{
+		{"offset past end", historyFindSpec{count: 1, nameOffset: uint64(len(rawNames)) + 1, nameLen: 0, id: oid1, mode: 0100644}, unsafe.Pointer(&rawNames[0]), uint64(len(rawNames))},
+		{"length past end from end", historyFindSpec{count: 1, nameOffset: uint64(len(rawNames)), nameLen: 1, id: oid1, mode: 0100644}, unsafe.Pointer(&rawNames[0]), uint64(len(rawNames))},
+		{"offset plus length past end", historyFindSpec{count: 1, nameOffset: 2, nameLen: uint64(len(rawNames)) - 1, id: oid1, mode: 0100644}, unsafe.Pointer(&rawNames[0]), uint64(len(rawNames))},
+		{"length uint64 overflow", historyFindSpec{count: 1, nameOffset: 1, nameLen: math.MaxUint64, id: oid1, mode: 0100644}, unsafe.Pointer(&rawNames[0]), uint64(len(rawNames))},
+		{"offset uint64 max", historyFindSpec{count: 1, nameOffset: math.MaxUint64, nameLen: 0, id: oid1, mode: 0100644}, unsafe.Pointer(&rawNames[0]), uint64(len(rawNames))},
+		{"empty slab with non-zero len", historyFindSpec{count: 1, nameOffset: 0, nameLen: 1, id: oid1, mode: 0100644}, nil, 0},
+	}
+	for _, tc := range oobCases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := makeHistoryFindResults(tc.spec)
+			results := make([]HistoryRecordResult, 1)
+			err := applyHistoryFindings(results, []int{0}, unsafe.Pointer(&f[0]), 1, tc.namesPtr, tc.namesLen)
+			if err == nil || !strings.Contains(err.Error(), "name out of bounds") {
+				t.Fatalf("expected name out of bounds error, got %v", err)
+			}
+		})
+	}
+
+	// Valid packed slab decode, copy independence, and cross-pass ambiguity.
+	slabCopy := slices.Clone(rawNames)
+	validFindings := makeHistoryFindResults(
+		historyFindSpec{count: 1, nameOffset: 0, nameLen: name1Len, id: oid1, mode: 0100644},
+		historyFindSpec{count: 1, nameOffset: name1Len, nameLen: name2Len, id: oid2, mode: 0100755},
+		historyFindSpec{count: 0},
+		historyFindSpec{count: 2},
+		historyFindSpec{count: 1, nameOffset: 0, nameLen: name1Len, id: oid1, mode: 0120000},
+	)
+	results := make([]HistoryRecordResult, 5)
+	if err := applyHistoryFindings(results, []int{0, 1, 2, 3, 4}, unsafe.Pointer(&validFindings[0]), uint64(len(validFindings)), unsafe.Pointer(&slabCopy[0]), uint64(len(slabCopy))); err != nil {
+		t.Fatalf("valid decode: %v", err)
+	}
+	// Mutating the source slab after decoding must not affect Go strings.
+	for i := range slabCopy {
+		slabCopy[i] = 'X'
+	}
+	if results[0].Err != nil || results[0].Entry != (TreeEntry{Name: "EXAMPLE-1 First.md", ID: oid1, Mode: 0100644}) {
+		t.Fatalf("results[0] = %+v", results[0])
+	}
+	if results[1].Err != nil || results[1].Entry != (TreeEntry{Name: "EXAMPLE-2 Second.md", ID: oid2, Mode: 0100755}) {
+		t.Fatalf("results[1] = %+v", results[1])
+	}
+	if results[2].Err != nil || results[2].Entry != (TreeEntry{}) {
+		t.Fatalf("results[2] = %+v", results[2])
+	}
+	if results[3].Err == nil || results[3].Err.Error() != "ambiguous committed record" {
+		t.Fatalf("results[3] = %+v", results[3])
+	}
+	if results[4].Err == nil || results[4].Err.Error() != "not a regular committed record" {
+		t.Fatalf("results[4] = %+v", results[4])
+	}
+
+	// Second pass matching an already-matched slot reports ambiguity and clears Entry.
+	secondPass := makeHistoryFindResults(
+		historyFindSpec{count: 1, nameOffset: 0, nameLen: name1Len, id: oid1, mode: 0100644},
+		historyFindSpec{count: 0},
+	)
+	if err := applyHistoryFindings(results, []int{0, 1}, unsafe.Pointer(&secondPass[0]), uint64(len(secondPass)), unsafe.Pointer(&rawNames[0]), uint64(len(rawNames))); err != nil {
+		t.Fatalf("second pass decode: %v", err)
+	}
+	if results[0].Err == nil || results[0].Err.Error() != "ambiguous committed record" || results[0].Entry != (TreeEntry{}) {
+		t.Fatalf("cross-pass ambiguity results[0] = %+v", results[0])
+	}
+	if results[1].Err != nil || results[1].Entry != (TreeEntry{Name: "EXAMPLE-2 Second.md", ID: oid2, Mode: 0100755}) {
+		t.Fatalf("preserved results[1] = %+v", results[1])
+	}
+}
+
 func TestCommitInfoTreeAndShallow(t *testing.T) {
 	t.Parallel()
 	r, _ := fixture(t, true)
