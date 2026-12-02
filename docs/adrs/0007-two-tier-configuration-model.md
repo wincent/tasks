@@ -36,7 +36,7 @@ Store personal preferences in `$XDG_CONFIG_HOME/tasks/config.yml` when `XDG_CONF
 Parse both `.tasks.yml` and `config.yml` with strict, in-repo UTF-8 parsers rather than adding a third-party YAML dependency ([ADR-0005](0005-minimize-dependency-footprint.md)).
 
 - Accept only the documented subset of space-indented block mappings, plain or quoted scalars, blank lines, and `#` comments.
-- Reject unknown keys, duplicate keys, non-regular files (such as symlinks), invalid UTF-8, and raw C0/C1 control characters.
+- Reject unknown keys, duplicate keys, invalid UTF-8, and raw C0/C1 control characters. Require regular files for both tiers with distinct symlink semantics: `.tasks.yml` on `refs/heads/tasks` rejects symlinks (and other non-regular tree entries), while user-level XDG `config.yml` follows symlinks to regular files (for dotfile setups) and rejects non-regular targets (such as FIFOs, directories, sockets, and devices) as well as oversized files.
 
 ## Consequences
 

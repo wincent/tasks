@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -11,8 +12,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"unicode"
 	"unicode/utf8"
+)
+
+const maxConfigBytes = 1 << 20 // 1 MiB
+
+var (
+	errNotRegularFile = errors.New("not a regular file")
+	errFileTooLarge   = fmt.Errorf("file exceeds maximum size of %d bytes", maxConfigBytes)
 )
 
 // Config holds parsed user configuration settings.
@@ -34,6 +43,46 @@ func configPath(xdgConfigHome, home string) (string, bool) {
 	return filepath.Join(home, ".config", "tasks", "config.yml"), true
 }
 
+func isNonRegularOpenError(err error) bool {
+	return errors.Is(err, syscall.ENXIO) ||
+		errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.EISDIR)
+}
+
+func readBounded(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errFileTooLarge
+	}
+	return data, nil
+}
+
+func readConfigFile(path string) ([]byte, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if isNonRegularOpenError(err) {
+			return nil, errNotRegularFile
+		}
+		return nil, err
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errNotRegularFile
+	}
+	if info.Size() > maxConfigBytes {
+		return nil, errFileTooLarge
+	}
+	return readBounded(file, maxConfigBytes)
+}
+
 // Load reads and parses user configuration from the resolved config path.
 // A missing config file or unset config directory returns an empty Config.
 func Load(xdgConfigHome, home string) (Config, error) {
@@ -41,7 +90,7 @@ func Load(xdgConfigHome, home string) (Config, error) {
 	if !ok {
 		return Config{}, nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return Config{}, nil

@@ -1,11 +1,15 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"unicode"
 )
@@ -555,8 +559,173 @@ func TestLoadXDGAndErrors(t *testing.T) {
 		}
 
 		_, err := Load(xdg, "")
-		if err == nil || !strings.Contains(err.Error(), dirPath) {
-			t.Fatalf("expected error referencing %s, got %v", dirPath, err)
+		if err == nil || !errors.Is(err, errNotRegularFile) || !strings.Contains(err.Error(), dirPath) {
+			t.Fatalf("expected non-regular-file error referencing %s, got %v", dirPath, err)
+		}
+	})
+
+	t.Run("config path is a FIFO returns error without blocking", func(t *testing.T) {
+		t.Parallel()
+		xdg := t.TempDir()
+		fifoPath := filepath.Join(xdg, "tasks", "config.yml")
+		if err := os.MkdirAll(filepath.Dir(fifoPath), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := Load(xdg, "")
+		if err == nil || !errors.Is(err, errNotRegularFile) || !strings.Contains(err.Error(), fifoPath) {
+			t.Fatalf("expected non-regular-file error referencing %s, got %v", fifoPath, err)
+		}
+	})
+
+	t.Run("symlink to FIFO returns error without blocking", func(t *testing.T) {
+		t.Parallel()
+		xdg := t.TempDir()
+		fifoTarget := filepath.Join(t.TempDir(), "config.fifo")
+		if err := syscall.Mkfifo(fifoTarget, 0600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(xdg, "tasks", "config.yml")
+		if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(fifoTarget, link); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := Load(xdg, "")
+		if err == nil || !errors.Is(err, errNotRegularFile) || !strings.Contains(err.Error(), link) {
+			t.Fatalf("expected non-regular-file error referencing %s, got %v", link, err)
+		}
+	})
+
+	t.Run("symlink to directory returns error", func(t *testing.T) {
+		t.Parallel()
+		xdg := t.TempDir()
+		dirTarget := t.TempDir()
+		link := filepath.Join(xdg, "tasks", "config.yml")
+		if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(dirTarget, link); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := Load(xdg, "")
+		if err == nil || !errors.Is(err, errNotRegularFile) || !strings.Contains(err.Error(), link) {
+			t.Fatalf("expected non-regular-file error referencing %s, got %v", link, err)
+		}
+	})
+
+	t.Run("symlink to special device returns error", func(t *testing.T) {
+		t.Parallel()
+		if _, err := os.Stat("/dev/zero"); err != nil {
+			t.Skipf("/dev/zero unavailable: %v", err)
+		}
+		xdg := t.TempDir()
+		link := filepath.Join(xdg, "tasks", "config.yml")
+		if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/dev/zero", link); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := Load(xdg, "")
+		if err == nil || !errors.Is(err, errNotRegularFile) || !strings.Contains(err.Error(), link) {
+			t.Fatalf("expected non-regular-file error referencing %s, got %v", link, err)
+		}
+	})
+
+	t.Run("symlink to Unix socket returns error", func(t *testing.T) {
+		t.Parallel()
+		sockDir, err := os.MkdirTemp("", "tasks-cfg-sock")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockPath := filepath.Join(sockDir, "s")
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Skipf("unix socket unavailable: %v", err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+
+		xdg := t.TempDir()
+		link := filepath.Join(xdg, "tasks", "config.yml")
+		if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(sockPath, link); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = Load(xdg, "")
+		if err == nil || !errors.Is(err, errNotRegularFile) || !strings.Contains(err.Error(), link) {
+			t.Fatalf("expected non-regular-file error referencing %s, got %v", link, err)
+		}
+	})
+
+	t.Run("oversized config file returns error before parsing", func(t *testing.T) {
+		t.Parallel()
+		xdg := t.TempDir()
+		cfgPath := filepath.Join(xdg, "tasks", "config.yml")
+		if err := os.MkdirAll(filepath.Dir(cfgPath), 0700); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Create(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(maxConfigBytes + 1); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = Load(xdg, "")
+		if err == nil || !errors.Is(err, errFileTooLarge) || !strings.Contains(err.Error(), cfgPath) {
+			t.Fatalf("expected oversized error referencing %s, got %v", cfgPath, err)
+		}
+	})
+
+	t.Run("config file at exact max size loads cleanly", func(t *testing.T) {
+		t.Parallel()
+		xdg := t.TempDir()
+		cfgPath := filepath.Join(xdg, "tasks", "config.yml")
+		prefix := "models:\n  aliases:\n    sol: from-max\n# "
+		content := prefix + strings.Repeat("x", maxConfigBytes-len(prefix))
+		writeConfig(t, cfgPath, content)
+
+		cfg, err := Load(xdg, "")
+		if err != nil {
+			t.Fatalf("Load at exact maxConfigBytes failed: %v", err)
+		}
+		if got := cfg.ResolveModel("sol"); got != "from-max" {
+			t.Fatalf("ResolveModel(sol) = %q, want from-max", got)
+		}
+	})
+
+	t.Run("readBounded rejects streams exceeding limit without reading past limit+1", func(t *testing.T) {
+		t.Parallel()
+		const limit = 16
+		got, err := readBounded(bytes.NewReader(bytes.Repeat([]byte("a"), limit)), limit)
+		if err != nil || len(got) != limit {
+			t.Fatalf("readBounded(exact) = (%d bytes, %v), want (%d, nil)", len(got), err, limit)
+		}
+
+		r := bytes.NewReader(bytes.Repeat([]byte("a"), limit*4))
+		_, err = readBounded(r, limit)
+		if !errors.Is(err, errFileTooLarge) {
+			t.Fatalf("readBounded(oversized) = %v, want errFileTooLarge", err)
+		}
+		if consumed := int64(limit*4) - int64(r.Len()); consumed != limit+1 {
+			t.Fatalf("readBounded consumed %d bytes, want %d", consumed, limit+1)
 		}
 	})
 
