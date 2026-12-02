@@ -1,6 +1,6 @@
 # TASKS-255: Reduce per-test fixture setup overhead in internal/cli initFixtureRepo and taskWorkflowFixtureWith
 
-Status: active
+Status: merged
 
 ## Description
 
