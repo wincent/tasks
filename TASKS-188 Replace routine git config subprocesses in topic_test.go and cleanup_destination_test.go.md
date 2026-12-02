@@ -1,6 +1,6 @@
 # TASKS-188: Replace routine git config subprocesses in topic_test.go and cleanup_destination_test.go
 
-Status: active
+Status: merged
 
 ## Description
 
