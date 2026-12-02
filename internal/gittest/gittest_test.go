@@ -79,3 +79,61 @@ func TestSeedAndIndexHelpers(t *testing.T) {
 		t.Fatalf("Head after DetachHead = %+v, %v; want detached at %s", head, err, v1)
 	}
 }
+
+func TestIndexFlagHelpersAndGitInterop(t *testing.T) {
+	t.Parallel()
+	root := filepath.Join(testutil.TempDir(t), "repo")
+	repo, err := git.Init(root, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(repo.Close)
+
+	mainID := SeedMain(t, repo)
+	testutil.WriteFile(t, filepath.Join(root, "a.txt"), []byte("a\n"))
+	testutil.WriteFile(t, filepath.Join(root, "b.txt"), []byte("b\n"))
+	StageFiles(t, repo, "a.txt", "b.txt")
+	tree, err := repo.IndexTree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tip, err := repo.WriteCommit(tree, []git.ID{mainID}, Signature, Signature, "seed\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	PublishRef(t, repo, MainBranch, tip, mainID)
+
+	SetAssumeValid(t, repo, "a.txt", true)
+	SetSkipWorktree(t, repo, "b.txt", true)
+	audit, err := repo.AuditIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !audit.HasAssumeValid || audit.AssumeValidPath != "a.txt" || !audit.HasSkipWorktree {
+		t.Fatalf("AuditIndex = %+v, want assume-valid on a.txt and skip-worktree", audit)
+	}
+	if got := testutil.RunGit(t, root, "ls-files", "-v"); got != "h a.txt\nS b.txt" {
+		t.Fatalf("git ls-files -v = %q, want %q", got, "h a.txt\nS b.txt")
+	}
+
+	SetAssumeValid(t, repo, "a.txt", false)
+	SetSkipWorktree(t, repo, "b.txt", false)
+	audit, err = repo.AuditIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if audit != (git.IndexAudit{}) {
+		t.Fatalf("AuditIndex after clearing flags = %+v, want empty", audit)
+	}
+
+	// Verify real `git update-index` produces the same flags observed by AuditIndex.
+	testutil.RunGit(t, root, "update-index", "--assume-unchanged", "a.txt")
+	testutil.RunGit(t, root, "update-index", "--skip-worktree", "b.txt")
+	audit, err = repo.AuditIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !audit.HasAssumeValid || audit.AssumeValidPath != "a.txt" || !audit.HasSkipWorktree {
+		t.Fatalf("AuditIndex after git update-index = %+v, want assume-valid on a.txt and skip-worktree", audit)
+	}
+}

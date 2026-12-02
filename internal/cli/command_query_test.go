@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/wincent/tasks/internal/git"
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/store"
 	"github.com/wincent/tasks/internal/testutil"
 )
@@ -64,15 +65,13 @@ func TestQueryUpdatedUsesCommittedRecordHistory(t *testing.T) {
 	metadata := filepath.Join(root, "tasks")
 	run(t, root, "init")
 	first, second := "EXAMPLE-1 Export draft.md", "EXAMPLE-1 Export report.md"
-	// Use Git-authored history to check committer dates and rename tracking.
-	commit := func(date, message string) {
+	// Use distinct author and committer dates to check committer dates and rename tracking.
+	authorTime := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	minusFour := time.FixedZone("", -4*3600)
+	commit := func(month time.Month, message string, names ...string) {
 		t.Helper()
-		env := testutil.EnvWithOverrides(nil,
-			"GIT_COMMITTER_DATE="+date+"T22:00:00-04:00", // next UTC day
-			"GIT_AUTHOR_DATE=2020-01-01T00:00:00Z",
-		)
-		testutil.RunGitEnv(t, metadata, env, "add", "-A")
-		testutil.RunGitEnv(t, metadata, env, "commit", "-m", message)
+		committerTime := time.Date(2024, month, 1, 22, 0, 0, 0, minusFour) // next UTC day
+		commitFixtureFilesWithTimes(t, metadata, message, authorTime, committerTime, names...)
 	}
 	wantDay := func(day string) {
 		t.Helper()
@@ -81,16 +80,17 @@ func TestQueryUpdatedUsesCommittedRecordHistory(t *testing.T) {
 		}
 	}
 	testutil.WriteFile(t, filepath.Join(metadata, first), []byte("# EXAMPLE-1: Export draft\n\nStatus: open\n"))
-	commit("2024-01-01", "create")
+	commit(time.January, "create", first)
 	wantDay("2024-01-02")
 	if err := os.Rename(filepath.Join(metadata, first), filepath.Join(metadata, second)); err != nil {
 		t.Fatal(err)
 	}
+	gittest.UnstageFile(t, openFixtureRepo(t, metadata), first)
 	testutil.WriteFile(t, filepath.Join(metadata, second), []byte("# EXAMPLE-1: Export report\n\nStatus: open\n"))
-	commit("2024-02-01", "title only")
+	commit(time.February, "title only", second)
 	wantDay("2024-02-02")
 	testutil.WriteFile(t, filepath.Join(metadata, second), []byte("# EXAMPLE-1: Export report\n\nStatus: open\n\nCommitted edit\n"))
-	commit("2024-03-01", "contents only")
+	commit(time.March, "contents only", second)
 	wantDay("2024-03-02")
 	testutil.WriteFile(t, filepath.Join(metadata, second), []byte("# EXAMPLE-1: Export report\n\nStatus: open\n\nLocal edit\n"))
 	wantDay("2024-03-02")

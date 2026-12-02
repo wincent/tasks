@@ -271,14 +271,14 @@ func TestCleanupRejectsAssumeValidSkipWorktreeAndSubmodule(t *testing.T) {
 		{
 			name: "assume-unchanged",
 			prep: func(t *testing.T, _ *git.Repository, wt string) {
-				testutil.RunGit(t, wt, "update-index", "--assume-unchanged", "file.txt")
+				gittest.SetAssumeValid(t, openFixtureRepo(t, wt), "file.txt", true)
 			},
 			want: "assume-unchanged index entry",
 		},
 		{
 			name: "skip-worktree",
 			prep: func(t *testing.T, _ *git.Repository, wt string) {
-				testutil.RunGit(t, wt, "update-index", "--skip-worktree", "file.txt")
+				gittest.SetSkipWorktree(t, openFixtureRepo(t, wt), "file.txt", true)
 			},
 			want: "skip-worktree",
 		},
@@ -286,10 +286,9 @@ func TestCleanupRejectsAssumeValidSkipWorktreeAndSubmodule(t *testing.T) {
 			name: "submodule",
 			prep: func(t *testing.T, repo *git.Repository, wt string) {
 				sub := fixtureRevision(t, repo, mainRef)
-				testutil.RunGit(t, wt, "update-index", "--add", "--cacheinfo", "160000,"+sub.String()+",submod")
-				testutil.RunGit(t, wt, "commit", "-m", "add submodule")
+				gittest.EditIndex(t, openFixtureRepo(t, wt), git.TreeEdit{Path: "submod", ID: sub, Mode: 0160000})
+				tip := commitFixtureFiles(t, wt, "add submodule")
 				// Advance main to include the submodule commit so cleanup reaches index inspection.
-				tip := fixtureRevision(t, repo, "refs/heads/task/example-1")
 				gittest.PublishRef(t, repo, mainRef, tip, sub)
 			},
 			want: "submodule",
@@ -592,14 +591,14 @@ func TestDestinationChangesAndRequireCleanAuditErrors(t *testing.T) {
 	}
 
 	// Assume-unchanged entry is rejected with its exact path by both helpers.
-	testutil.RunGit(t, root, "update-index", "--assume-unchanged", "file.txt")
+	gittest.SetAssumeValid(t, repo, "file.txt", true)
 	if err := requireClean(repo); err == nil || !strings.Contains(err.Error(), `assume-unchanged index entry "file.txt"`) {
 		t.Fatalf("assume-unchanged requireClean = %v", err)
 	}
 	if _, err := destinationChanges(repo, destination("main")); err == nil || !strings.Contains(err.Error(), `assume-unchanged index entry "file.txt"`) {
 		t.Fatalf("assume-unchanged destinationChanges = %v", err)
 	}
-	testutil.RunGit(t, root, "update-index", "--no-assume-unchanged", "file.txt")
+	gittest.SetAssumeValid(t, repo, "file.txt", false)
 
 	// In-progress merge is rejected by both helpers.
 	paths, err := repo.Paths()
@@ -655,10 +654,11 @@ func TestCleanupPreviewBatchesCleanlinessAndMatchesApply(t *testing.T) {
 	// 3: clean root with Topic: release/topic
 	// 4: dirty working-tree edit
 	testutil.WriteFile(t, paths[4], []byte(string(testutil.ReadFile(t, paths[4]))+"\nLocal edit.\n"))
+	tasksRepo := openFixtureRepo(t, tasksDir)
 	// 5: assume-unchanged index flag
-	testutil.RunGit(t, tasksDir, "update-index", "--assume-unchanged", filepath.Base(paths[5]))
+	gittest.SetAssumeValid(t, tasksRepo, filepath.Base(paths[5]), true)
 	// 6: skip-worktree index flag
-	testutil.RunGit(t, tasksDir, "update-index", "--skip-worktree", filepath.Base(paths[6]))
+	gittest.SetSkipWorktree(t, tasksRepo, filepath.Base(paths[6]), true)
 	// 7: committed ticket deleted locally
 	if err := os.Remove(paths[7]); err != nil {
 		t.Fatal(err)
@@ -778,10 +778,11 @@ func TestCleanupPreviewAndApplyProspectiveStore(t *testing.T) {
 	run(t, root, "archive", "2")
 	testutil.WriteFile(t, filepath.Join(tasksDir, ".gitattributes"), []byte("EXAMPLE-3* filter=custom\n"))
 	commitFixtureFiles(t, tasksDir, "add filter attr", ".gitattributes")
-	setFixtureConfig(t, repo, "filter.custom.clean", "never-execute")
 
-	// Remove the tasks worktree so store.Inspect returns a prospective store.
-	testutil.RunGit(t, root, "worktree", "remove", "--force", tasksDir)
+	// Remove the tasks worktree so store.Inspect returns a prospective store,
+	// then configure the external clean filter on the repository.
+	fixtureRemoveWorktree(t, repo, tasksDir)
+	setFixtureConfig(t, repo, "filter.custom.clean", "never-execute")
 
 	for _, n := range []int{1, 2, 3, 99} {
 		gittest.PublishRef(t, repo, fmt.Sprintf("refs/heads/task/example-%d", n), base, git.ID{})

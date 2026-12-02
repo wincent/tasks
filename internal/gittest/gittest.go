@@ -209,3 +209,74 @@ func DetachHead(t testing.TB, repo *git.Repository) {
 	}
 	testutil.WriteFile(t, filepath.Join(paths.GitDir, "HEAD"), []byte(head.ID.String()+"\n"))
 }
+
+// WriteIndex atomically writes entries to repo's Git v3 index file without
+// invoking the Git CLI.
+func WriteIndex(t testing.TB, repo *git.Repository, entries []git.IndexEntry) {
+	t.Helper()
+	raw := make([]testutil.GitIndexEntry, len(entries))
+	for i, entry := range entries {
+		raw[i] = testutil.GitIndexEntry{
+			Path:         entry.Path,
+			ID:           entry.ID,
+			Mode:         entry.Mode,
+			Stage:        entry.Stage,
+			AssumeValid:  entry.AssumeValid,
+			SkipWorktree: entry.SkipWorktree,
+			IntentToAdd:  entry.IntentToAdd,
+		}
+	}
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := filepath.Join(paths.GitDir, "index")
+	pending := filepath.Join(paths.GitDir, "fixture-index")
+	defer os.Remove(pending)
+	testutil.WriteGitIndex(t, pending, raw)
+	if err := os.Rename(pending, index); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// UpdateIndexFlags loads repo's current index entries, invokes mutate on the
+// stage-0 entry for name (failing t if absent), and atomically writes the
+// updated Git v3 index without invoking the Git CLI.
+func UpdateIndexFlags(t testing.TB, repo *git.Repository, name string, mutate func(*git.IndexEntry)) {
+	t.Helper()
+	gitPath := filepath.ToSlash(name)
+	entries, err := repo.IndexEntries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for i := range entries {
+		if entries[i].Path == gitPath && entries[i].Stage == 0 {
+			mutate(&entries[i])
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("index entry not found: %q", gitPath)
+	}
+	WriteIndex(t, repo, entries)
+}
+
+// SetAssumeValid sets or clears the assume-unchanged (valid) index flag on name
+// in repo without invoking the Git CLI.
+func SetAssumeValid(t testing.TB, repo *git.Repository, name string, value bool) {
+	t.Helper()
+	UpdateIndexFlags(t, repo, name, func(entry *git.IndexEntry) {
+		entry.AssumeValid = value
+	})
+}
+
+// SetSkipWorktree sets or clears the skip-worktree index flag on name in repo
+// without invoking the Git CLI.
+func SetSkipWorktree(t testing.TB, repo *git.Repository, name string, value bool) {
+	t.Helper()
+	UpdateIndexFlags(t, repo, name, func(entry *git.IndexEntry) {
+		entry.SkipWorktree = value
+	})
+}

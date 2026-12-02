@@ -75,20 +75,22 @@ func TestCleanupKeepsLegacyTaskDestination(t *testing.T) {
 	commitFixtureFiles(t, metadata, "record legacy topic", filepath.Base(path))
 	run(t, root, "archive", "1")
 	dir := filepath.Join("archive", "0")
+	oldRel := filepath.Join(dir, filepath.Base(path))
 	legacy := filepath.Join(dir, "OLD-1 Child.md")
-	testutil.RunGit(t, metadata, "mv", filepath.Join(dir, filepath.Base(path)), legacy)
-	testutil.RunGit(t, metadata, "commit", "-m", "retain an old implementation prefix")
+	if err := os.Rename(filepath.Join(metadata, oldRel), filepath.Join(metadata, legacy)); err != nil {
+		t.Fatal(err)
+	}
+	gittest.UnstageFile(t, openFixtureRepo(t, metadata), oldRel)
+	commitFixtureFiles(t, metadata, "retain an old implementation prefix", legacy)
 	path = filepath.Join(metadata, legacy)
 
 	fixtureCreateAndSwitchBranch(t, repo, child, "HEAD")
 	childTip := commitImplementation(t, root, "child.txt", "child changes\n")
 	fixtureCreateAndSwitchBranch(t, repo, parent, "main")
-	testutil.RunGit(t, root, "merge", "--squash", child)
-	testutil.RunGit(t, root, "commit", "-m", "squash child")
+	fixtureCommitTree(t, repo, fixtureRootTree(t, repo, childTip), "squash child")
 	parentTip := commitImplementation(t, root, "parent.txt", "parent changes\n")
 	fixtureSwitchBranch(t, repo, "main")
-	testutil.RunGit(t, root, "merge", "--squash", parent)
-	testutil.RunGit(t, root, "commit", "-m", "squash parent")
+	fixtureCommitTree(t, repo, fixtureRootTree(t, repo, parentTip), "squash parent")
 
 	directory := testutil.TempDir(t)
 	worktree := filepath.Join(directory, "parent")
@@ -147,10 +149,9 @@ func TestCleanupMatchesRewrittenCommitTrees(t *testing.T) {
 	commitFixtureFiles(t, root, "make one.txt executable", "one.txt")
 	fixtureSwitchBranch(t, repo, "main")
 
-	testutil.RunGit(t, root, "merge", "--squash", rewritten)
-	testutil.RunGit(t, root, "commit", "-m", "squash the task changes")
-	squashTree := fixtureRootTree(t, repo, fixtureRevision(t, repo, mainRef))
 	taskTree := fixtureRootTree(t, repo, fixtureRevision(t, repo, "refs/heads/"+rewritten))
+	fixtureCommitTree(t, repo, taskTree, "squash the task changes")
+	squashTree := fixtureRootTree(t, repo, fixtureRevision(t, repo, mainRef))
 	if squashTree != taskTree {
 		t.Fatalf("squash tree %s does not match task tree %s", squashTree, taskTree)
 	}
@@ -296,7 +297,7 @@ func TestCleanupUsesCurrentMergeResult(t *testing.T) {
 			switch scenario {
 			case "historical-tree":
 				commitImplementation(t, root, "feature.txt", "incoming\n")
-				testutil.RunGit(t, root, "revert", "--no-edit", "HEAD")
+				fixtureCommitTree(t, repo, fixtureRootTree(t, repo, base), "revert incoming")
 			case "conflict":
 				commitImplementation(t, root, "feature.txt", "destination\n")
 			}
@@ -311,9 +312,9 @@ func TestCleanupUsesCurrentMergeResult(t *testing.T) {
 					t.Fatal(err)
 				}
 				gittest.PublishRef(t, repo, mainRef, tip, base)
-				testutil.RunGit(t, root, "revert", "--no-edit", "HEAD")
+				fixtureCommitTree(t, repo, fixtureRootTree(t, repo, base), "revert incoming")
 			case "ours-strategy", "custom-attribute":
-				testutil.RunGit(t, root, "cherry-pick", tip.String())
+				fixtureCommitTree(t, repo, fixtureRootTree(t, repo, tip), "cherry-pick incoming")
 				commitImplementation(t, root, "unrelated.txt", "different tree\n")
 				if scenario == "ours-strategy" {
 					setFixtureConfig(t, repo, "branch.main.mergeOptions", "-s ours")

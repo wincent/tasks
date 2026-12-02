@@ -325,6 +325,11 @@ func commitFixtureFiles(t *testing.T, dir, message string, names ...string) git.
 
 func commitFixtureFilesAt(t *testing.T, dir, message string, when time.Time, names ...string) git.ID {
 	t.Helper()
+	return commitFixtureFilesWithTimes(t, dir, message, when, when, names...)
+}
+
+func commitFixtureFilesWithTimes(t *testing.T, dir, message string, authorWhen, committerWhen time.Time, names ...string) git.ID {
+	t.Helper()
 	repo := openFixtureRepo(t, dir)
 	if err := repo.RequireIdle(); err != nil {
 		t.Fatal(err)
@@ -342,12 +347,39 @@ func commitFixtureFilesAt(t *testing.T, dir, message string, when time.Time, nam
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !when.IsZero() {
-		who.Author.When = when
-		who.Committer.When = when
+	if !authorWhen.IsZero() {
+		who.Author.When = authorWhen
+	}
+	if !committerWhen.IsZero() {
+		who.Committer.When = committerWhen
 	}
 	id, err := repo.WriteCommit(tree, []git.ID{head.ID}, who.Author, who.Committer, message+"\n")
 	if err != nil {
+		t.Fatal(err)
+	}
+	ref := head.Branch
+	if ref == "" {
+		ref = "HEAD"
+	}
+	gittest.PublishRef(t, repo, ref, id, head.ID)
+	return id
+}
+
+func fixtureCommitTree(t *testing.T, repo *git.Repository, tree git.ID, message string) git.ID {
+	t.Helper()
+	head := fixtureHead(t, repo)
+	if head.ID == (git.ID{}) {
+		t.Fatal("fixture tree commit requires a parent")
+	}
+	who, err := repo.Signatures()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := repo.WriteCommit(tree, []git.ID{head.ID}, who.Author, who.Committer, message+"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Checkout(head.ID, id); err != nil {
 		t.Fatal(err)
 	}
 	ref := head.Branch

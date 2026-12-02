@@ -518,7 +518,7 @@ func TestCleanSelectedScopedToRequestedPaths(t *testing.T) {
 
 	// Unrelated dirty and index-flagged tickets must not block committing first.
 	testutil.WriteFile(t, filepath.Join(tasks.Path, second), []byte("# EXAMPLE-2: Second\n\nStatus: done\n"))
-	testutil.RunGit(t, tasks.Path, "update-index", "--assume-unchanged", second)
+	gittest.SetAssumeValid(t, tasks.Repository, second, true)
 	if err := tasks.RequireClean(first); err != nil {
 		t.Fatalf("RequireClean(%q) blocked by unrelated state: %v", first, err)
 	}
@@ -532,12 +532,14 @@ func TestCleanSelectedScopedToRequestedPaths(t *testing.T) {
 	if err := tasks.RequireClean(second); err == nil || !strings.Contains(err.Error(), "index flags or conflict") {
 		t.Fatalf("expected index flag refusal for %q, got %v", second, err)
 	}
-	testutil.RunGit(t, tasks.Path, "update-index", "--no-assume-unchanged", second)
-	testutil.RunGit(t, tasks.Path, "update-index", "--skip-worktree", second)
+	gittest.UpdateIndexFlags(t, tasks.Repository, second, func(entry *git.IndexEntry) {
+		entry.AssumeValid = false
+		entry.SkipWorktree = true
+	})
 	if err := tasks.RequireClean(second); err == nil || !strings.Contains(err.Error(), "index flags or conflict") {
 		t.Fatalf("expected skip-worktree refusal for %q, got %v", second, err)
 	}
-	testutil.RunGit(t, tasks.Path, "update-index", "--no-skip-worktree", second)
+	gittest.SetSkipWorktree(t, tasks.Repository, second, false)
 
 	// Selected path whose own parent directory is unreadable MUST be rejected.
 	if err := tasks.RequireClean("archive/0/EXAMPLE-3 Archived.md"); !errors.Is(err, os.ErrPermission) {

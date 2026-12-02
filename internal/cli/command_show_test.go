@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/testutil"
 )
 
@@ -28,7 +29,12 @@ func TestShowStagedRename(t *testing.T) {
 	const newName = "EXAMPLE-1 New title.md"
 	const content = "# Example task\n\nStatus: open\n"
 	commitTaskText(t, repo, filepath.Join(metadata, oldName), content)
-	testutil.RunGit(t, metadata, "mv", "--", oldName, newName)
+	if err := os.Rename(filepath.Join(metadata, oldName), filepath.Join(metadata, newName)); err != nil {
+		t.Fatal(err)
+	}
+	metadataRepo := openFixtureRepo(t, metadata)
+	gittest.UnstageFile(t, metadataRepo, oldName)
+	gittest.StageFiles(t, metadataRepo, newName)
 
 	for _, args := range [][]string{{"show", "1"}, {"show"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
