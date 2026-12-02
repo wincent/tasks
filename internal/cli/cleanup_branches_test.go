@@ -10,6 +10,7 @@ import (
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/gittest"
+	"github.com/wincent/tasks/internal/store"
 	"github.com/wincent/tasks/internal/testutil"
 )
 
@@ -421,6 +422,222 @@ func TestReadBranchReservationRejectsSymlinkFIFOAndDirectory(t *testing.T) {
 			if _, err := repo.Reference("refs/heads/" + branch); err != nil {
 				t.Fatalf("lost branch %s after %v: %v", branch, args, err)
 			}
+		}
+	})
+}
+
+func TestCleanupPreviewBranchReservationsParityAndCaching(t *testing.T) {
+	t.Parallel()
+
+	assertParity := func(t *testing.T, entries []checkout, branches []string) {
+		t.Helper()
+		precomputed := collectBranchReservations(entries)
+		for _, name := range branches {
+			want := checkBranchReservations(entries, name)
+			got := precomputed.check(name)
+			if (got == nil) != (want == nil) {
+				t.Fatalf("branch %q: precomputed=%v, direct=%v", name, got, want)
+			}
+			if got != nil && got.Error() != want.Error() {
+				t.Fatalf("branch %q: precomputed=%q, direct=%q", name, got.Error(), want.Error())
+			}
+		}
+	}
+
+	makeEntry := func(t *testing.T, name, branch string) checkout {
+		t.Helper()
+		root := t.TempDir()
+		gitDir := filepath.Join(root, ".git")
+		if err := os.MkdirAll(gitDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		return checkout{
+			Name:  name,
+			Paths: git.Paths{WorkDir: filepath.Join(root, name), GitDir: gitDir},
+			Head:  git.Head{Branch: branch},
+		}
+	}
+
+	t.Run("all-reservation-sources-and-precedence", func(t *testing.T) {
+		t.Parallel()
+		wtCheckedOut := makeEntry(t, "wt-checked", "refs/heads/task/example-1")
+		wtRebaseMerge := makeEntry(t, "wt-rebase-merge", "")
+		rmDir := filepath.Join(wtRebaseMerge.Paths.GitDir, "rebase-merge")
+		if err := os.Mkdir(rmDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		testutil.WriteFile(t, filepath.Join(rmDir, "head-name"), []byte("refs/heads/task/example-2\n"))
+		testutil.WriteFile(t, filepath.Join(rmDir, "update-refs"), []byte(
+			"refs/heads/task/example-3\n0000000000000000000000000000000000000000\n0000000000000000000000000000000000000000\n"+
+				"refs/heads/task/example-4\n0000000000000000000000000000000000000000\n0000000000000000000000000000000000000000\n",
+		))
+
+		wtRebaseApply := makeEntry(t, "wt-rebase-apply", "")
+		raDir := filepath.Join(wtRebaseApply.Paths.GitDir, "rebase-apply")
+		if err := os.Mkdir(raDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		testutil.WriteFile(t, filepath.Join(raDir, "head-name"), []byte("refs/heads/task/example-5\n"))
+		testutil.WriteFile(t, filepath.Join(raDir, "update-refs"), []byte(""))
+
+		wtDetachedRebaseAndBisectShort := makeEntry(t, "wt-detached-bisect-short", "")
+		drDir := filepath.Join(wtDetachedRebaseAndBisectShort.Paths.GitDir, "rebase-merge")
+		if err := os.Mkdir(drDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		testutil.WriteFile(t, filepath.Join(drDir, "head-name"), []byte("detached HEAD\n"))
+		testutil.WriteFile(t, filepath.Join(wtDetachedRebaseAndBisectShort.Paths.GitDir, "BISECT_START"), []byte("task/example-6\n"))
+
+		wtBisectFull := makeEntry(t, "wt-bisect-full", "")
+		testutil.WriteFile(t, filepath.Join(wtBisectFull.Paths.GitDir, "BISECT_START"), []byte("refs/heads/task/example-7\n"))
+
+		// Also reserve task/example-2 in a later worktree to verify first-match precedence.
+		wtDupBisect := makeEntry(t, "wt-dup-bisect", "")
+		testutil.WriteFile(t, filepath.Join(wtDupBisect.Paths.GitDir, "BISECT_START"), []byte("task/example-2\n"))
+
+		wtBisectDetached := makeEntry(t, "wt-bisect-detached", "")
+		testutil.WriteFile(t, filepath.Join(wtBisectDetached.Paths.GitDir, "BISECT_START"), []byte("0123456789abcdef0123456789abcdef01234567\n"))
+
+		entries := []checkout{
+			wtCheckedOut,
+			wtRebaseMerge,
+			wtRebaseApply,
+			wtDetachedRebaseAndBisectShort,
+			wtBisectFull,
+			wtDupBisect,
+			wtBisectDetached,
+		}
+		branches := []string{
+			"refs/heads/task/example-1",
+			"refs/heads/task/example-2",
+			"refs/heads/task/example-3",
+			"refs/heads/task/example-4",
+			"refs/heads/task/example-5",
+			"refs/heads/task/example-6",
+			"refs/heads/task/example-7",
+			"refs/heads/task/example-8",
+		}
+		assertParity(t, entries, branches)
+		res := collectBranchReservations(entries)
+		if err := res.check("refs/heads/task/example-2"); err == nil || !strings.Contains(err.Error(), "rebase at "+wtRebaseMerge.Paths.WorkDir) {
+			t.Fatalf("expected earlier rebase reservation to win, got %v", err)
+		}
+		if err := res.check("refs/heads/task/example-8"); err != nil {
+			t.Fatalf("unreserved branch got %v, want nil", err)
+		}
+	})
+
+	t.Run("global-errors-and-ordering-precedence", func(t *testing.T) {
+		t.Parallel()
+		branches := []string{
+			"refs/heads/task/example-1",
+			"refs/heads/task/example-2",
+			"refs/heads/task/example-3",
+		}
+
+		// Invalid worktree blocks unmatched and subsequent entries, but preserves earlier matches.
+		wtBefore := makeEntry(t, "wt-before", "refs/heads/task/example-1")
+		wtInvalid := checkout{Name: "wt-invalid", Invalid: "missing worktree", Paths: git.Paths{WorkDir: "/tmp/invalid"}}
+		wtAfter := makeEntry(t, "wt-after", "refs/heads/task/example-3")
+		assertParity(t, []checkout{wtBefore, wtInvalid, wtAfter}, branches)
+
+		// Non-directory rebase-merge on the same entry does not shadow entry.Head.Branch.
+		wtNonDir := makeEntry(t, "wt-nondir", "refs/heads/task/example-1")
+		testutil.WriteFile(t, filepath.Join(wtNonDir.Paths.GitDir, "rebase-merge"), []byte("not a dir\n"))
+		assertParity(t, []checkout{wtNonDir, wtAfter}, branches)
+
+		// Missing head-name in rebase-merge.
+		wtMissingHead := makeEntry(t, "wt-missing-head", "")
+		if err := os.Mkdir(filepath.Join(wtMissingHead.Paths.GitDir, "rebase-merge"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		assertParity(t, []checkout{wtBefore, wtMissingHead, wtAfter}, branches)
+
+		// Unrecognized head-name in rebase-merge.
+		wtBadHead := makeEntry(t, "wt-bad-head", "")
+		badHeadDir := filepath.Join(wtBadHead.Paths.GitDir, "rebase-merge")
+		if err := os.Mkdir(badHeadDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		testutil.WriteFile(t, filepath.Join(badHeadDir, "head-name"), []byte("bogus\n"))
+		assertParity(t, []checkout{wtBefore, wtBadHead, wtAfter}, branches)
+
+		// Malformed update-refs (not a multiple of 3 lines).
+		wtBadUpdates := makeEntry(t, "wt-bad-updates", "")
+		badUpdDir := filepath.Join(wtBadUpdates.Paths.GitDir, "rebase-merge")
+		if err := os.Mkdir(badUpdDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		testutil.WriteFile(t, filepath.Join(badUpdDir, "head-name"), []byte("refs/heads/task/example-1\n"))
+		testutil.WriteFile(t, filepath.Join(badUpdDir, "update-refs"), []byte("refs/heads/task/example-2\nonly-two-lines\n"))
+		assertParity(t, []checkout{wtBadUpdates, wtAfter}, branches)
+
+		// Invalid BISECT_START containing whitespace.
+		wtBadBisect := makeEntry(t, "wt-bad-bisect", "")
+		testutil.WriteFile(t, filepath.Join(wtBadBisect.Paths.GitDir, "BISECT_START"), []byte("bad branch\n"))
+		assertParity(t, []checkout{wtBefore, wtBadBisect, wtAfter}, branches)
+
+		// Non-regular BISECT_START (symlink).
+		wtLinkBisect := makeEntry(t, "wt-link-bisect", "")
+		if err := os.Symlink(filepath.Join(wtLinkBisect.Paths.GitDir, "absent"), filepath.Join(wtLinkBisect.Paths.GitDir, "BISECT_START")); err != nil {
+			t.Fatal(err)
+		}
+		assertParity(t, []checkout{wtBefore, wtLinkBisect, wtAfter}, branches)
+	})
+
+	t.Run("preview-scans-once-and-apply-rechecks-fresh", func(t *testing.T) {
+		t.Parallel()
+		repo, _ := fixture(t)
+		base := fixtureRevision(t, repo, mainRef)
+		for _, name := range []string{"task/example-1", "task/example-2", "task/example-3"} {
+			gittest.PublishRef(t, repo, "refs/heads/"+name, base, git.ID{})
+		}
+		wt := filepath.Join(t.TempDir(), "detached")
+		fixtureAddDetachedWorktree(t, repo, wt, "main")
+		wtGitDir := fixturePaths(t, openFixtureRepo(t, wt)).GitDir
+		testutil.WriteFile(t, filepath.Join(wtGitDir, "BISECT_START"), []byte("task/example-1\n"))
+
+		meta := fixtureRevision(t, repo, store.Branch)
+		target := cleanupTarget{destination: "main", metadata: meta}
+
+		previewPass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main"}
+		defer previewPass.close()
+		retained, err := previewPass.checkouts()
+		if err != nil {
+			t.Fatal(err)
+		}
+		previewPass.preparePreviewReservations(retained)
+
+		if err := cleanMergedBranch(repo, "refs/heads/task/example-1", git.Reference{ID: base}, retained, "EXAMPLE", "main", target, false, previewPass); err == nil || !strings.Contains(err.Error(), "bisect at") {
+			t.Fatalf("preview reserved branch = %v, want bisect error", err)
+		}
+		if err := cleanMergedBranch(repo, "refs/heads/task/example-2", git.Reference{ID: base}, retained, "EXAMPLE", "main", target, false, previewPass); err != nil {
+			t.Fatalf("preview unreserved branch = %v, want nil", err)
+		}
+		if err := cleanMergedBranch(repo, "refs/heads/task/example-3", git.Reference{ID: base}, retained, "EXAMPLE", "main", target, false, previewPass); err != nil {
+			t.Fatalf("preview third branch = %v, want nil", err)
+		}
+		if previewPass.previewReservationScans != 1 {
+			t.Fatalf("previewReservationScans = %d, want 1", previewPass.previewReservationScans)
+		}
+
+		// Under --apply, reservations must be rechecked fresh per branch (ADR-0009):
+		// deleting example-2 succeeds, then a new BISECT_START reserving example-3
+		// blocks example-3 on the same apply pass.
+		applyPass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main", apply: true}
+		defer applyPass.close()
+		if err := cleanMergedBranch(repo, "refs/heads/task/example-2", git.Reference{ID: base}, nil, "EXAMPLE", "main", target, true, applyPass); err != nil {
+			t.Fatalf("apply example-2 = %v, want nil", err)
+		}
+		testutil.WriteFile(t, filepath.Join(wtGitDir, "BISECT_START"), []byte("task/example-3\n"))
+		if err := cleanMergedBranch(repo, "refs/heads/task/example-3", git.Reference{ID: base}, nil, "EXAMPLE", "main", target, true, applyPass); err == nil || !strings.Contains(err.Error(), "bisect at") {
+			t.Fatalf("apply example-3 after mid-pass bisect = %v, want bisect error", err)
+		}
+		if applyPass.previewReservationScans != 0 {
+			t.Fatalf("apply previewReservationScans = %d, want 0", applyPass.previewReservationScans)
+		}
+		if !fixtureHasBranch(t, repo, "task/example-3") {
+			t.Fatal("task/example-3 should be preserved after mid-pass bisect reservation")
 		}
 	})
 }
