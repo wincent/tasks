@@ -27,7 +27,7 @@ func TestCleanupBranchesDefaultsToLocalMainWithoutTaskRecords(t *testing.T) {
 	fixtureSwitchBranch(t, repo, "main")
 	writeFixtureLooseRef(t, repo, "refs/remotes/origin/main", tip)
 	writeFixtureSymbolicRef(t, repo, "refs/heads/task/dev-7-alias", "refs/heads/main")
-	testutil.RunGit(t, root, "pack-refs", "--all")
+	gittest.PackRefs(t, repo)
 
 	for _, apply := range []bool{false, true} {
 		args, action := []string{"cleanup", "7"}, "Would remove"

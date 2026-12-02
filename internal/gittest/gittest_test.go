@@ -1,8 +1,10 @@
 package gittest
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
@@ -135,5 +137,132 @@ func TestIndexFlagHelpersAndGitInterop(t *testing.T) {
 	}
 	if len(changes) != 0 || !audit.HasAssumeValid || audit.AssumeValidPath != "a.txt" || !audit.HasSkipWorktree {
 		t.Fatalf("StatusAndIndexAudit after git update-index = changes=%+v audit=%+v, want clean with assume-valid on a.txt and skip-worktree", changes, audit)
+	}
+}
+
+func TestPackRefs(t *testing.T) {
+	t.Parallel()
+	root := filepath.Join(testutil.TempDir(t), "repo")
+	repo, err := git.Init(root, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(repo.Close)
+
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mainID := SeedMain(t, repo)
+	tasksID := SeedLocalTasks(t, repo, "")
+	tree, err := repo.WriteTree(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondID, err := repo.WriteCommit(tree, []git.ID{mainID}, Signature, Signature, "second\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	PublishRef(t, repo, "refs/heads/topic/sub", secondID, git.ID{})
+	if err := os.MkdirAll(filepath.Join(paths.CommonDir, "refs", "remotes", "origin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "refs", "remotes", "origin", "main"), []byte(secondID.String()+"\n"))
+	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "refs", "heads", "alias"), []byte("ref: refs/heads/main\n"))
+	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "refs", "remotes", "origin", "HEAD"), []byte("ref: refs/remotes/origin/main\n"))
+
+	// Seed pre-existing packed-refs entries: one preserved tag with a peeled
+	// line, one preserved packed-only branch, and one stale branch overridden
+	// by its newer loose ref.
+	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "packed-refs"), []byte(
+		"# pack-refs with: peeled fully-peeled sorted\n"+
+			mainID.String()+" refs/heads/existing-packed\n"+
+			mainID.String()+" refs/heads/topic/sub\n"+
+			secondID.String()+" refs/tags/v1\n"+
+			"^"+mainID.String()+"\n",
+	))
+
+	PackRefs(t, repo)
+
+	wantPacked := "# pack-refs with: peeled fully-peeled sorted\n" +
+		mainID.String() + " refs/heads/existing-packed\n" +
+		mainID.String() + " refs/heads/main\n" +
+		tasksID.String() + " refs/heads/tasks\n" +
+		secondID.String() + " refs/heads/topic/sub\n" +
+		secondID.String() + " refs/remotes/origin/main\n" +
+		secondID.String() + " refs/tags/v1\n" +
+		"^" + mainID.String() + "\n"
+	if got := string(testutil.ReadFile(t, filepath.Join(paths.CommonDir, "packed-refs"))); got != wantPacked {
+		t.Fatalf("packed-refs =\n%s\nwant:\n%s", got, wantPacked)
+	}
+
+	// Direct loose refs under refs/heads/ and refs/remotes/ are removed, along
+	// with now-empty subdirectories.
+	for _, rel := range []string{
+		"refs/heads/main",
+		"refs/heads/tasks",
+		"refs/heads/topic/sub",
+		"refs/heads/topic",
+		"refs/remotes/origin/main",
+	} {
+		if _, err := os.Lstat(filepath.Join(paths.CommonDir, filepath.FromSlash(rel))); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s to be removed, stat err = %v", rel, err)
+		}
+	}
+
+	// Symbolic refs remain loose and untouched.
+	for _, tc := range []struct {
+		rel  string
+		want string
+	}{
+		{rel: "refs/heads/alias", want: "ref: refs/heads/main\n"},
+		{rel: "refs/remotes/origin/HEAD", want: "ref: refs/remotes/origin/main\n"},
+	} {
+		if got := string(testutil.ReadFile(t, filepath.Join(paths.CommonDir, filepath.FromSlash(tc.rel)))); got != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.rel, got, tc.want)
+		}
+	}
+
+	// All packed and symbolic refs resolve through libgit2 and real git.
+	for _, tc := range []struct {
+		name string
+		want git.Reference
+	}{
+		{name: "refs/heads/existing-packed", want: git.Reference{ID: mainID}},
+		{name: "refs/heads/main", want: git.Reference{ID: mainID}},
+		{name: "refs/heads/tasks", want: git.Reference{ID: tasksID}},
+		{name: "refs/heads/topic/sub", want: git.Reference{ID: secondID}},
+		{name: "refs/heads/alias", want: git.Reference{Symbolic: "refs/heads/main"}},
+		{name: "refs/remotes/origin/main", want: git.Reference{ID: secondID}},
+		{name: "refs/remotes/origin/HEAD", want: git.Reference{Symbolic: "refs/remotes/origin/main"}},
+		{name: "refs/tags/v1", want: git.Reference{ID: secondID}},
+	} {
+		got, err := repo.Reference(tc.name)
+		if err != nil || got != tc.want {
+			t.Fatalf("Reference(%q) = %+v, %v; want %+v", tc.name, got, err, tc.want)
+		}
+	}
+
+	if got := testutil.RunGit(t, root, "rev-parse", "refs/heads/topic/sub"); got != secondID.String() {
+		t.Fatalf("git rev-parse refs/heads/topic/sub = %q, want %q", got, secondID)
+	}
+	if got := testutil.RunGit(t, root, "symbolic-ref", "refs/heads/alias"); got != "refs/heads/main" {
+		t.Fatalf("git symbolic-ref refs/heads/alias = %q, want refs/heads/main", got)
+	}
+	if got := testutil.RunGit(t, root, "show-ref"); !strings.Contains(got, secondID.String()+" refs/remotes/origin/main") {
+		t.Fatalf("git show-ref missing packed remote ref:\n%s", got)
+	}
+
+	// Advancing a packed ref and repacking updates packed-refs and removes the
+	// newly created loose ref.
+	PublishRef(t, repo, MainBranch, secondID, mainID)
+	PackRefs(t, repo)
+	if _, err := os.Lstat(filepath.Join(paths.CommonDir, "refs", "heads", "main")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected loose refs/heads/main to be removed after repack, err = %v", err)
+	}
+	if got, err := repo.Reference(MainBranch); err != nil || got.ID != secondID {
+		t.Fatalf("Reference(%q) after repack = %+v, %v; want %s", MainBranch, got, err, secondID)
 	}
 }
