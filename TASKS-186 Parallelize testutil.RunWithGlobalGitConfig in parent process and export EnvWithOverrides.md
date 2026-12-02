@@ -1,6 +1,6 @@
 # TASKS-186: Parallelize testutil.RunWithGlobalGitConfig in parent process and export EnvWithOverrides
 
-Status: active
+Status: merged
 
 ## Description
 
