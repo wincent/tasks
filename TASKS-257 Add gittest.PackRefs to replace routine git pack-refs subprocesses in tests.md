@@ -1,6 +1,6 @@
 # TASKS-257: Add gittest.PackRefs to replace routine git pack-refs subprocesses in tests
 
-Status: open
+Status: active
 
 ## Description
 
