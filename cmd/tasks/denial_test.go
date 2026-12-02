@@ -10,6 +10,7 @@ import (
 )
 
 func TestNativeLifecycleWithOSExecutionDenied(t *testing.T) {
+	t.Parallel()
 	root, _ := seedRepo(t)
 	executable, err := os.Executable()
 	if err != nil {

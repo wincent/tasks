@@ -15,6 +15,7 @@ import (
 )
 
 func TestExecutableTailClosedPipeExitsNormally(t *testing.T) {
+	t.Parallel()
 	root, paths := seedRepo(t)
 	file := filepath.Join(t.TempDir(), "session.jsonl")
 	header, _ := json.Marshal(map[string]any{"type": "session", "id": "pipe-session", "cwd": root})

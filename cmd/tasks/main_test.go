@@ -53,6 +53,7 @@ func TestMain(m *testing.M) {
 }
 
 func TestExecutableVersionOutsideRepository(t *testing.T) {
+	t.Parallel()
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -82,8 +83,10 @@ func TestExecutableVersionOutsideRepository(t *testing.T) {
 }
 
 func TestExecutableForwardsAndPreservesSignalsAfterChildCleanup(t *testing.T) {
+	t.Parallel()
 	for _, value := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
 		t.Run(value.String(), func(t *testing.T) {
+			t.Parallel()
 			root, paths := seedRepo(t)
 			if err := os.WriteFile(filepath.Join(paths.CommonDir, "info", "exclude"), []byte("/tasks/\n/.agent-worktrees/\n"), 0600); err != nil {
 				t.Fatal(err)
@@ -101,14 +104,17 @@ func TestExecutableForwardsAndPreservesSignalsAfterChildCleanup(t *testing.T) {
 				t.Fatal(err)
 			}
 			pidPath, signalPath := filepath.Join(tools, "pid"), filepath.Join(tools, "signal")
-			t.Setenv("TASK_TEST_MAIN_HELPER", "1")
-			t.Setenv("TASK_TEST_MAIN_PID", pidPath)
-			t.Setenv("TASK_TEST_MAIN_SIGNAL", signalPath)
-			t.Setenv("PATH", tools)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			command := exec.CommandContext(ctx, executable, "run", "1")
 			command.Dir = root
+			command.Env = testutil.EnvWithOverrides(
+				nil,
+				"TASK_TEST_MAIN_HELPER=1",
+				"TASK_TEST_MAIN_PID="+pidPath,
+				"TASK_TEST_MAIN_SIGNAL="+signalPath,
+				"PATH="+tools,
+			)
 			command.Stderr = &output
 			stdout, err := command.StdoutPipe()
 			if err != nil {
