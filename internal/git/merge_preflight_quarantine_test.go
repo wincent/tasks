@@ -851,6 +851,29 @@ func writeNestedTree(t *testing.T, repo *Repository, depth int, content string) 
 	return tree
 }
 
+func writePackedNestedTree(t *testing.T, objects string, depth int, content string) ID {
+	t.Helper()
+	rawObjects := make([]rawPackObject, 0, depth+2)
+	blob := newPackObject(t, packObjectBlob, []byte(content))
+	rawObjects = append(rawObjects, blob)
+
+	leaf := make([]byte, 0, len("100644 file.txt\x00")+len(blob.id))
+	leaf = append(leaf, "100644 file.txt\x00"...)
+	leaf = append(leaf, blob.id[:]...)
+	tree := newPackObject(t, packObjectTree, leaf)
+	rawObjects = append(rawObjects, tree)
+
+	for range depth {
+		entry := make([]byte, 0, len("40000 d\x00")+len(tree.id))
+		entry = append(entry, "40000 d\x00"...)
+		entry = append(entry, tree.id[:]...)
+		tree = newPackObject(t, packObjectTree, entry)
+		rawObjects = append(rawObjects, tree)
+	}
+	writePackfile(t, objects, rawObjects)
+	return tree.id
+}
+
 func TestCleanupMergeAttrTreeDepthCap(t *testing.T) {
 	t.Parallel()
 
@@ -958,10 +981,20 @@ func TestCleanupMergeAttrTreeDepthCap(t *testing.T) {
 
 	t.Run("default-depth-cap-fails-closed", func(t *testing.T) {
 		t.Parallel()
-		repo, _ := fixture(t, false)
+		repo, root := fixture(t, false)
 		depth := maxCleanupMergeAttrTreeDepth + 1
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		repo.Close()
+		updatedTree := writePackedNestedTree(t, filepath.Join(paths.CommonDir, "objects"), depth, "updated\n")
+		repo, err = Open(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer repo.Close()
 		base := commit(t, repo, "base")
-		updatedTree := writeNestedTree(t, repo, depth, "updated\n")
 		ours, err := repo.WriteCommit(updatedTree, []ID{base}, testSignature, testSignature, "ours\n")
 		if err != nil {
 			t.Fatal(err)
