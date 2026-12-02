@@ -1,6 +1,6 @@
 # TASKS-191: Audit findings: performance improvements
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -86,3 +86,19 @@ The codebase already has strong performance foundations documented in ADR-0010 a
 - Audited revision: `5addfd8fbd20a665b9542a3c3b8a57617da80045` (clean working tree, read-only static audit).
 - Cross-checked findings against `docs/adrs/0004`, `0005`, `0007`, `0008`, `0009`, `0010`, `0012` and existing optimization/safety tests.
 - Runtime benchmarks/tests were not executed as part of this static audit; measure before/after when splitting approved items into implementation subtasks.
+
+## Closed (2026-12-02T10:28:14Z)
+
+Split all findings from this performance audit into focused implementation tasks:
+
+- `TASKS-204`: Use parseTicketBase in parseTicketTopicPath to handle out-of-range numeric suffixes (deduplicates `parseTicketTopicPath` from finding #4 alongside `TASKS-193` finding #4)
+- `TASKS-207`: Batch store.CommittedTopics ODB reads in C and avoid full-file string copies in WorkingTopics (finding #1)
+- `TASKS-208`: Add lightweight git.InspectCheckout for worktree enumeration without configuration.apply (finding #2)
+- `TASKS-209`: Cache pre-parsed directory skeleton in store.ScanCache.ScanSummaries (finding #3)
+- `TASKS-210`: Eliminate remaining RE2 regexes from internal/store ticket filename and header scanning (remaining items from finding #4)
+- `TASKS-211`: Preallocate read buffers from info.Size() in state.ReadRegularInfo and git.readBoundedRegularFile (finding #5)
+- `TASKS-212`: Optimize bulk archive tree edits and deduplicate changedOperationPaths in internal/store and internal/git (findings #6 and #8)
+- `TASKS-213`: Add ASCII fast path to terminal.Plain and avoid redundant singleLine scans in tail.ActivityTracker (finding #7)
+- `TASKS-214`: Streamline cold Git config file parsing in internal/git/config_environment.go (finding #9)
+
+No findings were rejected or deferred.
