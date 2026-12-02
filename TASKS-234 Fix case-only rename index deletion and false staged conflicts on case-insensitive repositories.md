@@ -1,6 +1,6 @@
 # TASKS-234: Fix case-only rename index deletion and false staged conflicts on case-insensitive repositories
 
-Status: open
+Status: active
 
 ## Description
 
