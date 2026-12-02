@@ -1,6 +1,6 @@
 # TASKS-195: Preserve merged and done status when interactive tasks pi exits without new commits
 
-Status: active
+Status: merged
 
 ## Description
 
