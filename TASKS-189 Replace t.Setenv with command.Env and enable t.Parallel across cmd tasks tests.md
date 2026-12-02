@@ -1,6 +1,6 @@
 # TASKS-189: Replace t.Setenv with command.Env and enable t.Parallel across cmd tasks tests
 
-Status: open
+Status: active
 
 ## Description
 
