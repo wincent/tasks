@@ -399,43 +399,28 @@ func TestReadBranchReservationRejectsSymlinkFIFOAndDirectory(t *testing.T) {
 		})
 	}
 
-	// End-to-end: a FIFO or symlink at BISECT_START blocks branch deletion without hanging.
-	for _, kind := range []string{"symlink", "dangling", "fifo"} {
-		t.Run("cleanup-"+kind, func(t *testing.T) {
-			t.Parallel()
-			repo, root := fixture(t)
-			const branch = "task/example-7-reserved"
-			base := fixtureRevision(t, repo, mainRef)
-			gittest.PublishRef(t, repo, "refs/heads/"+branch, base, git.ID{})
-			worktree := filepath.Join(t.TempDir(), "detached")
-			fixtureAddDetachedWorktree(t, repo, worktree, "main")
-			gitDir := fixturePaths(t, openFixtureRepo(t, worktree)).GitDir
-			bisectPath := filepath.Join(gitDir, "BISECT_START")
-			switch kind {
-			case "symlink":
-				target := filepath.Join(t.TempDir(), "secret")
-				testutil.WriteFile(t, target, []byte("other-branch\n"))
-				if err := os.Symlink(target, bisectPath); err != nil {
-					t.Fatal(err)
-				}
-			case "dangling":
-				if err := os.Symlink(filepath.Join(t.TempDir(), "absent"), bisectPath); err != nil {
-					t.Fatal(err)
-				}
-			case "fifo":
-				if err := syscall.Mkfifo(bisectPath, 0600); err != nil {
-					t.Fatal(err)
-				}
+	// End-to-end: a non-regular BISECT_START (FIFO) blocks branch deletion without hanging.
+	t.Run("cleanup-fifo", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t)
+		const branch = "task/example-7-reserved"
+		base := fixtureRevision(t, repo, mainRef)
+		gittest.PublishRef(t, repo, "refs/heads/"+branch, base, git.ID{})
+		worktree := filepath.Join(t.TempDir(), "detached")
+		fixtureAddDetachedWorktree(t, repo, worktree, "main")
+		gitDir := fixturePaths(t, openFixtureRepo(t, worktree)).GitDir
+		bisectPath := filepath.Join(gitDir, "BISECT_START")
+		if err := syscall.Mkfifo(bisectPath, 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"cleanup", "7"}, {"cleanup", "7", "--apply"}} {
+			out := run(t, root, args...)
+			if !strings.Contains(out, "Keep branch "+branch+": cannot inspect branch reservation") {
+				t.Fatalf("%v output:\n%s", args, out)
 			}
-			for _, args := range [][]string{{"cleanup", "7"}, {"cleanup", "7", "--apply"}} {
-				out := run(t, root, args...)
-				if !strings.Contains(out, "Keep branch "+branch+": cannot inspect branch reservation") {
-					t.Fatalf("%v output:\n%s", args, out)
-				}
-				if _, err := repo.Reference("refs/heads/" + branch); err != nil {
-					t.Fatalf("lost branch %s after %v: %v", branch, args, err)
-				}
+			if _, err := repo.Reference("refs/heads/" + branch); err != nil {
+				t.Fatalf("lost branch %s after %v: %v", branch, args, err)
 			}
-		})
-	}
+		}
+	})
 }

@@ -13,6 +13,7 @@ import (
 )
 
 func TestInitRequiresExplicitLocalTaskHistory(t *testing.T) {
+	t.Parallel()
 	repo, root := fixture(t)
 	ref, err := repo.Reference(store.Branch)
 	if err != nil {
@@ -29,9 +30,9 @@ func TestInitRequiresExplicitLocalTaskHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	config := testutil.ReadFile(t, filepath.Join(paths.CommonDir, "config"))
-	t.Setenv("PATH", "/nonexistent")
+	env := testutil.EnvWithOverrides(nil, "PATH=/nonexistent")
 	for _, args := range [][]string{{"init"}, {"create", "Missing history", "--body", "requirements"}} {
-		output, _, err := invoke(root, "", args...)
+		output, _, err := invokeEnv(root, "", env, args...)
 		if output != "" || err == nil {
 			t.Fatalf("%v: %q %v", args, output, err)
 		}
@@ -59,14 +60,22 @@ func TestInitRequiresExplicitLocalTaskHistory(t *testing.T) {
 		}
 	}
 	gittest.SeedLocalTasks(t, repo, "prefix: EXAMPLE\n")
-	if got := strings.TrimSpace(run(t, root, "init")); got != filepath.Join(root, "tasks") {
+	runWithEnv := func(args ...string) string {
+		t.Helper()
+		out, diagnostic, err := invokeEnv(root, "", env, args...)
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, diagnostic)
+		}
+		return out
+	}
+	if got := strings.TrimSpace(runWithEnv("init")); got != filepath.Join(root, "tasks") {
 		t.Fatal(got)
 	}
 	const guide = "https://github.com/wincent/tasks/blob/main/docs/usage/getting-started.md"
-	if help := run(t, root, "--help"); !strings.Contains(help, guide) {
+	if help := runWithEnv("--help"); !strings.Contains(help, guide) {
 		t.Fatalf("help missing setup guide: %s", help)
 	}
-	help := run(t, root, "init", "--help")
+	help := runWithEnv("init", "--help")
 	for _, fragment := range []string{"existing local tasks branch", guide, "does not fetch, push, or reset"} {
 		if !strings.Contains(help, fragment) {
 			t.Fatalf("help missing %q: %s", fragment, help)

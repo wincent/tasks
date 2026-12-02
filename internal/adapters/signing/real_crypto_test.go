@@ -167,6 +167,7 @@ func validateAgentShutdown(code int, output string, expectedDenials int, home st
 }
 
 func TestCryptoAgentShutdownClassification(t *testing.T) {
+	t.Parallel()
 	const denial = "command 'MARKTRUSTED' failed: Not supported\n"
 	for _, tc := range []struct {
 		name   string
@@ -424,8 +425,10 @@ func (f *cryptoFixture) compare(p Policy, data, sig []byte, wantMerge, wantVerif
 }
 
 func TestRealCryptoGitParity(t *testing.T) {
+	t.Parallel()
 	for _, format := range []string{"openpgp", "ssh", "x509"} {
 		t.Run(format, func(t *testing.T) {
+			t.Parallel()
 			f := newCryptoFixture(t, format != "ssh")
 			p := f.policy(format)
 			switch format {
@@ -519,8 +522,10 @@ func TestRealCryptoGitParity(t *testing.T) {
 }
 
 func TestRealCryptoOpenPGPExpirationGitMergeParity(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"signature", "key"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			f := newCryptoFixture(t, true)
 			p := f.policy("openpgp")
 			// Generate/sign in the past, then verify at the real current time. No machine
