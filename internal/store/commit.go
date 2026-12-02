@@ -317,8 +317,10 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 	if err := checkSelected(); err != nil {
 		return revision, err
 	}
-	if err := store.Repository.ValidateWorktreeContents(contents); err != nil {
-		return revision, err
+	if len(options.moves) != 0 || options.rename != nil {
+		if err := store.Repository.ValidateWorktreeContents(contents); err != nil {
+			return revision, err
+		}
 	}
 	originals := make(map[string][]byte)
 	for _, name := range names {
@@ -381,12 +383,13 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 			{Path: options.rename.destination, ID: blob, Mode: 0100644},
 		}
 	} else {
+		blobs, err := store.Repository.WriteWorktreeBlobs(contents)
+		if err != nil {
+			return revision, err
+		}
+		edits = make([]git.TreeEdit, 0, len(names))
 		for _, name := range names {
-			blob, err := store.Repository.WriteWorktreeBlob(name, contents[name])
-			if err != nil {
-				return revision, err
-			}
-			edits = append(edits, git.TreeEdit{Path: name, ID: blob, Mode: 0100644})
+			edits = append(edits, git.TreeEdit{Path: name, ID: blobs[name], Mode: 0100644})
 		}
 	}
 	tree, err := store.Repository.EditTree(head.ID, edits)

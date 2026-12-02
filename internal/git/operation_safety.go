@@ -443,6 +443,55 @@ func (r *Repository) WriteWorktreeBlob(path string, data []byte) (ID, error) {
 	return result, err
 }
 
+// WriteWorktreeBlobs validates, cleans, and writes blobs for every proposed
+// regular-file value under a single repository call, index validation, and
+// attribute-cache flush. Blobs are written to the ODB only after all inputs
+// pass validation and cleaning, leaving no orphan blobs on error.
+func (r *Repository) WriteWorktreeBlobs(contents map[string][]byte) (map[string]ID, error) {
+	if len(contents) == 0 {
+		return nil, nil
+	}
+	paths := make([]string, 0, len(contents))
+	for path := range contents {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	ids := make(map[string]ID, len(paths))
+	err := r.call("write worktree blobs", func(repo *C.git_repository) error {
+		if err := validateRepositoryIndex(repo); err != nil {
+			return err
+		}
+		if err := validateOperationPaths(repo, paths, "clean", false); err != nil {
+			return err
+		}
+		cleaned := make([]C.git_buf, 0, len(paths))
+		defer func() {
+			for i := range cleaned {
+				C.git_buf_dispose(&cleaned[i])
+			}
+		}()
+		for _, path := range paths {
+			output, err := cleanValidatedWorktreeBuffer(repo, path, contents[path])
+			cleaned = append(cleaned, output)
+			if err != nil {
+				return err
+			}
+		}
+		for i, path := range paths {
+			var id C.git_oid
+			if err := nativeError("write cleaned blob", C.git_blob_create_from_buffer(&id, repo, unsafe.Pointer(cleaned[i].ptr), cleaned[i].size)); err != nil {
+				return err
+			}
+			ids[path] = objectID(&id)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
 // WorktreeBlobID identifies the clean bytes without adding an object.
 func (r *Repository) WorktreeBlobID(path string, data []byte) (ID, error) {
 	ids, err := r.WorktreeBlobIDs([]WorktreeBlobInput{{Path: path, Data: data}})

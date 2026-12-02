@@ -252,3 +252,122 @@ func TestWorktreeBlobIDsBatchParityAndSafety(t *testing.T) {
 		t.Fatal("accepted unsafe path in WorktreeBlobIDs")
 	}
 }
+
+func TestWriteWorktreeBlobsBatchParityAndNoOrphanBlobs(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t, false)
+	base := commitFiles(t, repo, ID{}, map[string]string{
+		".gitattributes": "crlf.txt text eol=crlf\nbin.dat -text\nz-filtered.txt filter=custom\nz-utf16.txt working-tree-encoding=UTF-16\nz-strict.txt text eol=lf\n",
+		"plain.txt":      "hello\n",
+	})
+	publish(t, repo, "refs/heads/main", base, ID{})
+	checkoutInitial(t, repo, base)
+
+	if ids, err := repo.WriteWorktreeBlobs(nil); err != nil || ids != nil {
+		t.Fatalf("nil batch = %v, %v; want nil, nil", ids, err)
+	}
+	if ids, err := repo.WriteWorktreeBlobs(map[string][]byte{}); err != nil || ids != nil {
+		t.Fatalf("empty batch = %v, %v; want nil, nil", ids, err)
+	}
+
+	contents := map[string][]byte{
+		"plain.txt":            []byte("plain\n"),
+		"crlf.txt":             []byte("one\r\ntwo\r\n"),
+		"bin.dat":              []byte("raw\r\nbytes\x00"),
+		"storage/1/empty.md":   {},
+		"storage/10/nested.md": []byte("nested content\n"),
+	}
+	got, err := repo.WriteWorktreeBlobs(contents)
+	if err != nil {
+		t.Fatalf("WriteWorktreeBlobs: %v", err)
+	}
+	if len(got) != len(contents) {
+		t.Fatalf("len(got) = %d, want %d", len(got), len(contents))
+	}
+	wantBytes := map[string][]byte{
+		"plain.txt":            []byte("plain\n"),
+		"crlf.txt":             []byte("one\ntwo\n"),
+		"bin.dat":              []byte("raw\r\nbytes\x00"),
+		"storage/1/empty.md":   {},
+		"storage/10/nested.md": []byte("nested content\n"),
+	}
+	for path, data := range contents {
+		wantID, err := repo.WorktreeBlobID(path, data)
+		if err != nil {
+			t.Fatalf("WorktreeBlobID(%q): %v", path, err)
+		}
+		if got[path] != wantID {
+			t.Fatalf("%q: got %s, want %s", path, got[path], wantID)
+		}
+		blob, err := repo.Blob(got[path])
+		if err != nil {
+			t.Fatalf("Blob(%q): %v", path, err)
+		}
+		if !bytes.Equal(blob, wantBytes[path]) {
+			t.Fatalf("Blob(%q) = %q, want %q", path, blob, wantBytes[path])
+		}
+	}
+
+	assertNoOrphanBlob := func(t *testing.T, label string, earlierData []byte, batch map[string][]byte, wantErr string) {
+		t.Helper()
+		earlierID, err := repo.WorktreeBlobID("a-valid.txt", earlierData)
+		if err != nil {
+			t.Fatalf("%s: WorktreeBlobID: %v", label, err)
+		}
+		before := testutil.SnapshotTree(t, root)
+		ids, err := repo.WriteWorktreeBlobs(batch)
+		if err == nil || (wantErr != "" && !strings.Contains(err.Error(), wantErr)) {
+			t.Fatalf("%s: got ids=%v err=%v, want error containing %q", label, ids, err, wantErr)
+		}
+		if ids != nil {
+			t.Fatalf("%s: expected nil ids on error, got %v", label, ids)
+		}
+		if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
+			t.Fatalf("%s: rejected WriteWorktreeBlobs wrote objects or modified repository state", label)
+		}
+		if _, err := repo.Blob(earlierID); !HasCode(err, NotFound) {
+			t.Fatalf("%s: earlier valid blob %s was written to ODB (err=%v)", label, earlierID, err)
+		}
+	}
+
+	// External filter driver (clean and process) on a later path leaves no orphan blobs.
+	for _, key := range []string{"clean", "process"} {
+		if err := repo.SetLocalConfig("filter.custom."+key, "never-execute"); err != nil {
+			t.Fatal(err)
+		}
+		earlier := []byte("must-not-write-external-filter-" + key + "\n")
+		assertNoOrphanBlob(t, "external-filter-"+key, earlier, map[string][]byte{
+			"a-valid.txt":    earlier,
+			"z-filtered.txt": []byte("blocked\n"),
+		}, "external filter")
+		if err := repo.SetLocalConfig("filter.custom."+key, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Working-tree-encoding violation on a later path leaves no orphan blobs.
+	encodingEarlier := []byte("must-not-write-encoding\n")
+	assertNoOrphanBlob(t, "encoding", encodingEarlier, map[string][]byte{
+		"a-valid.txt": encodingEarlier,
+		"z-utf16.txt": []byte("missing BOM"),
+	}, "BOM")
+
+	// core.safecrlf violation on a later path leaves no orphan blobs.
+	for key, value := range map[string]string{"core.autocrlf": "false", "core.safecrlf": "true"} {
+		if err := repo.SetLocalConfig(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	safecrlfEarlier := []byte("must-not-write-safecrlf\n")
+	assertNoOrphanBlob(t, "safecrlf", safecrlfEarlier, map[string][]byte{
+		"a-valid.txt":  safecrlfEarlier,
+		"z-strict.txt": []byte("one\r\ntwo\n"),
+	}, "LF")
+
+	// Unsafe path leaves no orphan blobs.
+	unsafeEarlier := []byte("must-not-write-unsafe-path\n")
+	assertNoOrphanBlob(t, "unsafe-path", unsafeEarlier, map[string][]byte{
+		"a-valid.txt": unsafeEarlier,
+		"../escape":   []byte("bad\n"),
+	}, "")
+}
