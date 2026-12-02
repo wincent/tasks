@@ -1152,6 +1152,111 @@ func TestHistoryRecords(t *testing.T) {
 	}
 }
 
+func TestHistoryRecordsSlabGrowth(t *testing.T) {
+	t.Parallel()
+	r, _ := fixture(t, false)
+	b1, err := r.WriteBlob([]byte("record-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := r.WriteBlob([]byte("record-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTree := func(entries ...TreeEntry) ID {
+		t.Helper()
+		id, err := r.WriteTree(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	// Build enough long filenames in root and multiple archive buckets so the
+	// packed C name slab grows across multiple realloc doublings (>4 KiB) and
+	// is reused across root + archive bucket passes.
+	longTitle := strings.Repeat("descriptive-ticket-title-", 3)
+	var rootEntries, bucket0Entries, bucket1000Entries []TreeEntry
+	var reqs []HistoryRecordRequest
+
+	for i := 1; i <= 40; i++ {
+		mode := uint32(0100644)
+		id := b1
+		if i%2 == 0 {
+			mode = 0100755
+			id = b2
+		}
+		rootEntries = append(rootEntries, TreeEntry{
+			Name: fmt.Sprintf("EXAMPLE-%d %sroot-%02d.md", i, longTitle, i),
+			ID:   id,
+			Mode: mode,
+		})
+		reqs = append(reqs, HistoryRecordRequest{Bucket: "archive/0", Prefix: fmt.Sprintf("EXAMPLE-%d ", i)})
+	}
+	for i := 41; i <= 80; i++ {
+		bucket0Entries = append(bucket0Entries, TreeEntry{
+			Name: fmt.Sprintf("EXAMPLE-%d %sbucket0-%02d.md", i, longTitle, i),
+			ID:   b1,
+			Mode: 0100644,
+		})
+		reqs = append(reqs, HistoryRecordRequest{Bucket: "archive/0", Prefix: fmt.Sprintf("EXAMPLE-%d ", i)})
+	}
+	for i := 1001; i <= 1040; i++ {
+		bucket1000Entries = append(bucket1000Entries, TreeEntry{
+			Name: fmt.Sprintf("EXAMPLE-%d %sbucket1000-%04d.md", i, longTitle, i),
+			ID:   b2,
+			Mode: 0100755,
+		})
+		reqs = append(reqs, HistoryRecordRequest{Bucket: "archive/1000", Prefix: fmt.Sprintf("EXAMPLE-%d ", i)})
+	}
+	// Mix in cross-root-and-archive ambiguity, misses, and non-regular entries.
+	bucket0Entries = append(bucket0Entries, TreeEntry{
+		Name: fmt.Sprintf("EXAMPLE-1 %sdup.md", longTitle),
+		ID:   b2,
+		Mode: 0100644,
+	})
+	bucket1000Entries = append(bucket1000Entries, TreeEntry{
+		Name: fmt.Sprintf("EXAMPLE-1050 %ssymlink.md", longTitle),
+		ID:   b1,
+		Mode: 0120000,
+	})
+	reqs = append(reqs,
+		HistoryRecordRequest{Bucket: "archive/0", Prefix: "EXAMPLE-999 "},
+		HistoryRecordRequest{Bucket: "archive/1000", Prefix: "EXAMPLE-1050 "},
+		HistoryRecordRequest{Bucket: "archive/2000", Prefix: "EXAMPLE-2001 "},
+	)
+
+	archive := writeTree(
+		TreeEntry{Name: "0", ID: writeTree(bucket0Entries...), Mode: 0040000},
+		TreeEntry{Name: "1000", ID: writeTree(bucket1000Entries...), Mode: 0040000},
+	)
+	rootEntries = append(rootEntries, TreeEntry{Name: "archive", ID: archive, Mode: 0040000})
+	root := writeTree(rootEntries...)
+
+	got, err := r.HistoryRecords(root, reqs)
+	if err != nil {
+		t.Fatalf("HistoryRecords: %v", err)
+	}
+	if len(got) != len(reqs) {
+		t.Fatalf("len(got) = %d, want %d", len(got), len(reqs))
+	}
+	for i, req := range reqs {
+		wantEntry, wantErr := r.HistoryRecord(root, req.Bucket, req.Prefix)
+		if (got[i].Err == nil) != (wantErr == nil) {
+			t.Fatalf("req[%d] %+v: err=%v, want %v", i, req, got[i].Err, wantErr)
+		}
+		if wantErr != nil {
+			if got[i].Err.Error() != wantErr.Error() {
+				t.Fatalf("req[%d] %+v: err=%q, want %q", i, req, got[i].Err, wantErr)
+			}
+			continue
+		}
+		if got[i].Entry != wantEntry {
+			t.Fatalf("req[%d] %+v: entry=%+v, want %+v", i, req, got[i].Entry, wantEntry)
+		}
+	}
+}
+
 func TestTreeTicketEntries(t *testing.T) {
 	t.Parallel()
 	r, _ := fixture(t, false)
