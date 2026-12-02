@@ -678,3 +678,142 @@ func TestWorkingTopicsRejectsC1ControlInTopicHeader(t *testing.T) {
 		t.Fatalf("WorkingTopics() with C1 control topic = %v; want Topic validation error", err)
 	}
 }
+
+func TestTopicsIgnoreOutOfRangeNumericSuffixes(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		path   string
+		wantID string
+		wantOK bool
+	}{
+		{name: "valid root", path: "EXAMPLE-1 First.md", wantID: "EXAMPLE-1", wantOK: true},
+		{name: "valid archive", path: "archive/0/EXAMPLE-1 First.md", wantID: "EXAMPLE-1", wantOK: true},
+		{name: "wrong archive bucket", path: "archive/1000/EXAMPLE-1 First.md", wantOK: false},
+		{name: "storage lookalike", path: "storage/EXAMPLE-1/EXAMPLE-2 Lookalike.md", wantOK: false},
+		{name: "out-of-range root", path: "NOTE-99999999999999999999999 summary.md", wantOK: false},
+		{name: "out-of-range archive", path: "archive/0/NOTE-99999999999999999999999 summary.md", wantOK: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gotID, gotOK := parseTicketTopicPath(tc.path)
+			if gotID != tc.wantID || gotOK != tc.wantOK {
+				t.Fatalf("parseTicketTopicPath(%q) = (%q, %v), want (%q, %v)", tc.path, gotID, gotOK, tc.wantID, tc.wantOK)
+			}
+		})
+	}
+
+	repo := emptyRepository(t)
+	if err := repo.SetLocalConfig("user.name", signature.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetLocalConfig("user.email", signature.Email); err != nil {
+		t.Fatal(err)
+	}
+	seed := seedLocalTasks(t, repo)
+	var edits []git.TreeEdit
+	for path, body := range map[string][]byte{
+		"EXAMPLE-1 First.md":                                 []byte("# EXAMPLE-1: First\n\nStatus: open\nTopic: topic-one\n"),
+		"NOTE-99999999999999999999999 summary.md":            []byte("# NOTE-99999999999999999999999: Summary\n\nStatus: open\nTopic: topic-overflow-root\n"),
+		"archive/0/NOTE-99999999999999999999999 archived.md": []byte("# NOTE-99999999999999999999999: Archived\n\nStatus: open\nTopic: topic-overflow-archive\n"),
+	} {
+		blob, err := repo.WriteBlob(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edits = append(edits, git.TreeEdit{Path: path, ID: blob, Mode: 0100644})
+	}
+	tree, err := repo.EditTree(seed, edits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit, err := repo.WriteCommit(tree, []git.ID{seed}, signature, signature, "add valid and out-of-range files\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish(t, repo, Branch, commit, seed)
+
+	var tasksPath string
+	withSession(t, repo, func(session *Session) {
+		opened, err := session.Ensure()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tasksPath = opened.Path
+		opened.Close()
+	})
+
+	tasks, err := Inspect(repo, "EXAMPLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tasks.Close()
+
+	head, err := tasks.Head()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wantCommitted := map[string]string{"topic-one": "EXAMPLE-1"}
+	committed, err := tasks.CommittedTopics(head.ID)
+	if err != nil {
+		t.Fatalf("CommittedTopics: %v", err)
+	}
+	if !reflect.DeepEqual(committed, wantCommitted) {
+		t.Fatalf("CommittedTopics = %v, want %v", committed, wantCommitted)
+	}
+
+	working, reads, err := tasks.workingTopics()
+	if err != nil {
+		t.Fatalf("clean workingTopics: %v", err)
+	}
+	if reads != 0 || len(working) != 0 {
+		t.Fatalf("clean workingTopics = %v (reads=%d), want empty (reads=0)", working, reads)
+	}
+
+	recorded, err := tasks.RecordedTopics()
+	if err != nil {
+		t.Fatalf("clean RecordedTopics: %v", err)
+	}
+	if !reflect.DeepEqual(recorded, wantCommitted) {
+		t.Fatalf("clean RecordedTopics = %v, want %v", recorded, wantCommitted)
+	}
+
+	// Working-tree untracked, modified, and index-flagged files with out-of-range
+	// numeric suffixes must be ignored while valid working tickets are still read.
+	mustWrite(t, filepath.Join(tasksPath, "EXAMPLE-99999999999999999999999 draft.md"), []byte("# EXAMPLE-99999999999999999999999: Draft\n\nStatus: open\nTopic: topic-overflow-working\n"))
+	mustWrite(t, filepath.Join(tasksPath, "archive", "0", "EXAMPLE-99999999999999999999999 draft.md"), []byte("# EXAMPLE-99999999999999999999999: Draft\n\nStatus: open\nTopic: topic-overflow-working-archive\n"))
+	runStoreGit(t, tasksPath, "update-index", "--assume-unchanged", "NOTE-99999999999999999999999 summary.md")
+	mustWrite(t, filepath.Join(tasksPath, "NOTE-99999999999999999999999 summary.md"), []byte("# NOTE-99999999999999999999999: Modified\n\nStatus: open\nTopic: topic-overflow-flagged\n"))
+	mustWrite(t, filepath.Join(tasksPath, "EXAMPLE-2 Second.md"), []byte("# EXAMPLE-2: Second\n\nStatus: open\nTopic: topic-two\n"))
+
+	wantWorking := map[string]string{"topic-two": "EXAMPLE-2"}
+	working, reads, err = tasks.workingTopics()
+	if err != nil {
+		t.Fatalf("workingTopics with out-of-range files: %v", err)
+	}
+	if reads != 1 || !reflect.DeepEqual(working, wantWorking) {
+		t.Fatalf("workingTopics = %v (reads=%d), want %v (reads=1)", working, reads, wantWorking)
+	}
+
+	workingPublic, err := tasks.WorkingTopics()
+	if err != nil {
+		t.Fatalf("WorkingTopics with out-of-range files: %v", err)
+	}
+	if !reflect.DeepEqual(workingPublic, wantWorking) {
+		t.Fatalf("WorkingTopics = %v, want %v", workingPublic, wantWorking)
+	}
+
+	wantRecorded := map[string]string{
+		"topic-one": "EXAMPLE-1",
+		"topic-two": "EXAMPLE-2",
+	}
+	recorded, err = tasks.RecordedTopics()
+	if err != nil {
+		t.Fatalf("RecordedTopics with out-of-range files: %v", err)
+	}
+	if !reflect.DeepEqual(recorded, wantRecorded) {
+		t.Fatalf("RecordedTopics = %v, want %v", recorded, wantRecorded)
+	}
+}
