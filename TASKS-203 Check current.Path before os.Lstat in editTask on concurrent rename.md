@@ -1,6 +1,6 @@
 # TASKS-203: Check current.Path before os.Lstat in editTask on concurrent rename
 
-Status: active
+Status: merged
 
 ## Description
 
