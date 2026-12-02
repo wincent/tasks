@@ -287,6 +287,7 @@ type Repository struct {
 	ptr           *C.git_repository
 	configuration *environmentConfiguration
 	indexCache    *indexFormatCache
+	rawTreeCache  unsafe.Pointer
 }
 
 var ErrClosed = errors.New("Git handle is closed")
@@ -670,6 +671,7 @@ func Init(path, workdir string, bare bool) (*Repository, error) {
 func (r *Repository) Close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.closeRawTreeCache()
 	if r.ptr != nil {
 		C.git_repository_free(r.ptr)
 		r.ptr = nil
