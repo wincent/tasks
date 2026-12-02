@@ -342,6 +342,7 @@ static int task_config_find_locations(task_config_locations *loc, const git_repo
 import "C"
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -661,9 +662,14 @@ func (configuration *environmentConfiguration) include(path string) (*C.task_con
 	return included, nil
 }
 
+var errConfigurationContainsNUL = errors.New("cannot parse Git configuration containing NUL")
+
 func configurationParseFileRecords(path string, data []byte) ([]hasconfigRecord, error) {
 	if len(data) == 0 {
 		return nil, nil
+	}
+	if bytes.IndexByte(data, 0) >= 0 {
+		return nil, errConfigurationContainsNUL
 	}
 	// Mask recursive includes in an immutable private parser input. The native
 	// parser preserves syntax, nil values and order; restore lexical origins.
@@ -701,6 +707,9 @@ func configurationParseInclude(path string, data []byte) (*C.task_config_overlay
 	if len(data) == 0 {
 		return configurationParseMaskedInclude(path, "", "")
 	}
+	if bytes.IndexByte(data, 0) >= 0 {
+		return nil, errConfigurationContainsNUL
+	}
 	// Mask recursive includes in an immutable private parser input. The native
 	// parser preserves syntax, nil values and order; restore lexical origins.
 	input, prefix := configurationWithoutIncludes(string(data))
@@ -736,6 +745,9 @@ func configurationParseMaskedInclude(path, input, prefix string) (*C.task_config
 func configurationParseMaskedEach(input, prefix string, visit func(entry *C.git_config_entry, name string) error) error {
 	if len(input) == 0 {
 		return nil
+	}
+	if strings.ContainsRune(input, 0) {
+		return errConfigurationContainsNUL
 	}
 	file, err := os.CreateTemp("", "task-config-capture-")
 	if err != nil {
