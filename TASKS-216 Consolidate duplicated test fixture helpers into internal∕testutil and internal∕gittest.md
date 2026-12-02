@@ -1,6 +1,6 @@
 # TASKS-216: Consolidate duplicated test fixture helpers into internal/testutil and internal/gittest
 
-Status: active
+Status: merged
 
 ## Description
 
