@@ -1,6 +1,6 @@
 # TASKS-212: Optimize bulk archive tree edits and deduplicate changedOperationPaths in internal/store and internal/git
 
-Status: open
+Status: active
 
 ## Description
 
