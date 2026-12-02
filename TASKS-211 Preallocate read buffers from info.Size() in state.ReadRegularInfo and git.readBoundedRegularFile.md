@@ -1,6 +1,6 @@
 # TASKS-211: Preallocate read buffers from info.Size() in state.ReadRegularInfo and git.readBoundedRegularFile
 
-Status: active
+Status: merged
 
 ## Description
 
