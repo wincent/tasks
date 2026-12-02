@@ -75,7 +75,7 @@ func TestSigningProtocolsAndFailureContracts(t *testing.T) {
 						if err != nil || string(data) != payload {
 							t.Fatalf("payload: %q %v", data, err)
 						}
-						if !reflect.DeepEqual(c.Args[1:7], []string{"-Y", "sign", "-n", "git", "-f", p.Key}) {
+						if !reflect.DeepEqual(c.Args[1:8], []string{"-Y", "sign", "-n", "git", "-f", p.Key, "--"}) || len(c.Args) != 9 {
 							t.Fatal(c.Args)
 						}
 						if err := os.WriteFile(temp+".sig", []byte(result), 0600); err != nil {
@@ -138,7 +138,7 @@ func TestSigningKeyFallbackAndSSHDefaultCommand(t *testing.T) {
 			fmt.Fprintln(c.Out, "ignored")
 			return process.Result{}
 		}
-		if c.Args[len(c.Args)-2] != "-U" {
+		if len(c.Args) < 3 || c.Args[len(c.Args)-3] != "-U" || c.Args[len(c.Args)-2] != "--" {
 			t.Fatal(c.Args)
 		}
 		key, err := os.ReadFile(c.Args[6])
@@ -334,12 +334,12 @@ func TestMergeVerificationGPGAndX509TrustStatuses(t *testing.T) {
 			t.Parallel()
 			p := policy(tc.format)
 			a := Adapter{Runner: runnerFunc(func(_ context.Context, c process.Command) process.Result {
-				if c.Args[0] != p.Programs[tc.format] {
-					t.Fatal(c.Args)
+				wantPrefix := []string{p.Programs[tc.format], "--status-fd=1", "--verify", "--"}
+				if tc.format == "openpgp" {
+					wantPrefix = []string{p.Programs[tc.format], "--keyid-format=long", "--status-fd=1", "--verify", "--"}
 				}
-				hasKeyIDFormat := len(c.Args) > 1 && c.Args[1] == "--keyid-format=long"
-				if hasKeyIDFormat != (tc.format == "openpgp") {
-					t.Fatalf("unexpected args for %s: %q", tc.format, c.Args)
+				if len(c.Args) != len(wantPrefix)+2 || !reflect.DeepEqual(c.Args[:len(wantPrefix)], wantPrefix) || c.Args[len(c.Args)-1] != "-" {
+					t.Fatalf("unexpected verify args for %s: %q", tc.format, c.Args)
 				}
 				data, err := io.ReadAll(c.In)
 				if err != nil || string(data) != payload {
@@ -352,6 +352,7 @@ func TestMergeVerificationGPGAndX509TrustStatuses(t *testing.T) {
 				default:
 					fmt.Fprintf(c.Out, "[GNUPG:] %s KEY User\n", tc.status)
 				}
+				fmt.Fprintln(c.Out, "[GNUPG:] VALIDSIG FINGERPRINT 2023-11-14 1700000000 0 4 0 22 8 00 FINGERPRINT")
 				fmt.Fprintf(c.Out, "[GNUPG:] TRUST_%s\n", strings.ToUpper(tc.level))
 				return process.Result{}
 			})}
@@ -367,6 +368,242 @@ func TestMergeVerificationGPGAndX509TrustStatuses(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMergeVerificationValidSigAndDuplicateTrustRegression(t *testing.T) {
+	t.Parallel()
+	const (
+		goodSig  = "[GNUPG:] GOODSIG KEY User\n"
+		validSig = "[GNUPG:] VALIDSIG FINGERPRINT 2023-11-14 1700000000 0 4 0 22 8 00 FINGERPRINT\n"
+	)
+	for _, format := range []string{"openpgp", "x509"} {
+		for _, tc := range []struct {
+			name        string
+			output      string
+			wantDefault bool
+			wantMinZero bool
+		}{
+			{
+				name:        "valid-single",
+				output:      goodSig + validSig + "[GNUPG:] TRUST_FULLY\n",
+				wantDefault: true,
+				wantMinZero: true,
+			},
+			{
+				name:        "missing-validsig",
+				output:      goodSig + "[GNUPG:] TRUST_ULTIMATE\n",
+				wantDefault: false,
+				wantMinZero: false,
+			},
+			{
+				name:        "validsig-without-space",
+				output:      goodSig + "[GNUPG:] VALIDSIG\n[GNUPG:] TRUST_ULTIMATE\n",
+				wantDefault: false,
+				wantMinZero: false,
+			},
+			{
+				name:        "duplicate-validsig",
+				output:      goodSig + validSig + validSig + "[GNUPG:] TRUST_ULTIMATE\n",
+				wantDefault: false,
+				wantMinZero: false,
+			},
+			{
+				name:        "validsig-without-goodsig",
+				output:      validSig + "[GNUPG:] TRUST_ULTIMATE\n",
+				wantDefault: false,
+				wantMinZero: false,
+			},
+			{
+				name:        "duplicate-trust-upgrade",
+				output:      goodSig + validSig + "[GNUPG:] TRUST_NEVER\n[GNUPG:] TRUST_ULTIMATE\n",
+				wantDefault: false,
+				wantMinZero: false,
+			},
+			{
+				name:        "duplicate-trust-downgrade",
+				output:      goodSig + validSig + "[GNUPG:] TRUST_ULTIMATE\n[GNUPG:] TRUST_NEVER\n",
+				wantDefault: false,
+				wantMinZero: false,
+			},
+			{
+				name:        "duplicate-trust-identical",
+				output:      goodSig + validSig + "[GNUPG:] TRUST_ULTIMATE\n[GNUPG:] TRUST_ULTIMATE\n",
+				wantDefault: false,
+				wantMinZero: false,
+			},
+			{
+				name:        "duplicate-trust-undefined",
+				output:      goodSig + validSig + "[GNUPG:] TRUST_UNDEFINED\n[GNUPG:] TRUST_UNDEFINED\n",
+				wantDefault: false,
+				wantMinZero: false,
+			},
+			{
+				name:        "missing-trust",
+				output:      goodSig + validSig,
+				wantDefault: false,
+				wantMinZero: true,
+			},
+		} {
+			t.Run(format+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				p := policy(format)
+				a := Adapter{Runner: runnerFunc(func(_ context.Context, c process.Command) process.Result {
+					fmt.Fprint(c.Out, tc.output)
+					return process.Result{}
+				})}
+				err := a.VerifyMerge(context.Background(), p, []byte(payload), []byte(armor(format)))
+				if (err == nil) != tc.wantDefault {
+					t.Fatalf("default min trust: err=%v, wantOK=%v", err, tc.wantDefault)
+				}
+				p.MinimumTrust = 0
+				err = a.VerifyMerge(context.Background(), p, []byte(payload), []byte(armor(format)))
+				if (err == nil) != tc.wantMinZero {
+					t.Fatalf("min trust 0: err=%v, wantOK=%v", err, tc.wantMinZero)
+				}
+			})
+		}
+	}
+}
+
+func TestTemporaryNormalizesLeadingDashTMPDIR(t *testing.T) {
+	base := t.TempDir()
+	dashDir := filepath.Join(base, "-tmpdir")
+	if err := os.Mkdir(dashDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(base)
+	t.Setenv("TMPDIR", "-tmpdir")
+
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantParent := filepath.Join(wd, "-tmpdir")
+
+	dir, err := temporary()
+	if err != nil {
+		t.Fatalf("temporary() failed: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	if !filepath.IsAbs(dir) || strings.HasPrefix(dir, "-") {
+		t.Fatalf("temporary() = %q; want absolute non-dash path", dir)
+	}
+	if filepath.Dir(dir) != wantParent {
+		t.Fatalf("filepath.Dir(%q) = %q; want %q", dir, filepath.Dir(dir), wantParent)
+	}
+
+	assertSafeTempPath := func(t *testing.T, path string) {
+		t.Helper()
+		if !filepath.IsAbs(path) || strings.HasPrefix(path, "-") {
+			t.Fatalf("temp path %q must be absolute and not start with '-'", path)
+		}
+		if filepath.Dir(filepath.Dir(path)) != wantParent {
+			t.Fatalf("temp path %q parent dir = %q; want %q", path, filepath.Dir(filepath.Dir(path)), wantParent)
+		}
+	}
+
+	t.Run("ssh-sign-file-key", func(t *testing.T) {
+		p := policy("ssh")
+		p.HasKey = true
+		p.Key = "id_ed25519"
+		var payloadPath string
+		a := Adapter{Directory: base, Runner: runnerFunc(func(_ context.Context, c process.Command) process.Result {
+			if len(c.Args) != 9 || !reflect.DeepEqual(c.Args[:8], []string{p.Programs["ssh"], "-Y", "sign", "-n", "git", "-f", p.Key, "--"}) {
+				t.Fatalf("unexpected ssh sign args: %q", c.Args)
+			}
+			payloadPath = c.Args[8]
+			assertSafeTempPath(t, payloadPath)
+			if err := os.WriteFile(payloadPath+".sig", []byte(armor("ssh")), 0600); err != nil {
+				t.Fatal(err)
+			}
+			return process.Result{}
+		})}
+		if _, err := a.Sign(context.Background(), p, []byte(payload), git.Signature{}); err != nil {
+			t.Fatalf("Sign failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Dir(payloadPath)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("temp dir not removed: %v", err)
+		}
+	})
+
+	t.Run("ssh-sign-literal-key", func(t *testing.T) {
+		p := policy("ssh")
+		p.HasKey = true
+		p.Key = "key::ssh-ed25519 AAAA fixture"
+		var payloadPath string
+		a := Adapter{Directory: base, Runner: runnerFunc(func(_ context.Context, c process.Command) process.Result {
+			if len(c.Args) != 10 || !reflect.DeepEqual(c.Args[:6], []string{p.Programs["ssh"], "-Y", "sign", "-n", "git", "-f"}) || !reflect.DeepEqual(c.Args[7:9], []string{"-U", "--"}) {
+				t.Fatalf("unexpected ssh literal sign args: %q", c.Args)
+			}
+			assertSafeTempPath(t, c.Args[6])
+			payloadPath = c.Args[9]
+			assertSafeTempPath(t, payloadPath)
+			if err := os.WriteFile(payloadPath+".sig", []byte(armor("ssh")), 0600); err != nil {
+				t.Fatal(err)
+			}
+			return process.Result{}
+		})}
+		if _, err := a.Sign(context.Background(), p, []byte(payload), git.Signature{}); err != nil {
+			t.Fatalf("Sign failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Dir(payloadPath)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("temp dir not removed: %v", err)
+		}
+	})
+
+	for _, format := range []string{"openpgp", "x509"} {
+		t.Run("verify-"+format, func(t *testing.T) {
+			p := policy(format)
+			var sigPath string
+			a := Adapter{Directory: base, Runner: runnerFunc(func(_ context.Context, c process.Command) process.Result {
+				wantPrefix := []string{p.Programs[format], "--status-fd=1", "--verify", "--"}
+				if format == "openpgp" {
+					wantPrefix = []string{p.Programs[format], "--keyid-format=long", "--status-fd=1", "--verify", "--"}
+				}
+				if len(c.Args) != len(wantPrefix)+2 || !reflect.DeepEqual(c.Args[:len(wantPrefix)], wantPrefix) || c.Args[len(c.Args)-1] != "-" {
+					t.Fatalf("unexpected verify args: %q", c.Args)
+				}
+				sigPath = c.Args[len(wantPrefix)]
+				assertSafeTempPath(t, sigPath)
+				fmt.Fprintln(c.Out, "[GNUPG:] GOODSIG KEY User")
+				fmt.Fprintln(c.Out, "[GNUPG:] VALIDSIG FINGERPRINT 2023-11-14 1700000000 0 4 0 22 8 00 FINGERPRINT")
+				fmt.Fprintln(c.Out, "[GNUPG:] TRUST_FULLY")
+				return process.Result{}
+			})}
+			if err := a.VerifyMerge(context.Background(), p, []byte(payload), []byte(armor(format))); err != nil {
+				t.Fatalf("VerifyMerge(%s) failed: %v", format, err)
+			}
+			if _, err := os.Stat(filepath.Dir(sigPath)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("temp dir not removed: %v", err)
+			}
+		})
+	}
+
+	t.Run("verify-ssh", func(t *testing.T) {
+		p := policy("ssh")
+		p.AllowedSigners = "allowed"
+		var sigPath string
+		a := Adapter{Directory: base, Runner: runnerFunc(func(_ context.Context, c process.Command) process.Result {
+			switch c.Args[2] {
+			case "find-principals":
+				sigPath = c.Args[6]
+				assertSafeTempPath(t, sigPath)
+				fmt.Fprintln(c.Out, "signer@example.invalid")
+			case "verify":
+				assertSafeTempPath(t, c.Args[10])
+				fmt.Fprintln(c.Out, "Good \"git\" signature for signer@example.invalid with ED25519 key SHA256:fixture")
+			default:
+				t.Fatalf("unexpected ssh verify command: %q", c.Args)
+			}
+			return process.Result{}
+		})}
+		if err := a.VerifyMerge(context.Background(), p, []byte(payload), []byte(armor("ssh"))); err != nil {
+			t.Fatalf("VerifyMerge(ssh) failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Dir(sigPath)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("temp dir not removed: %v", err)
+		}
+	})
 }
 
 func TestSSHVerificationPrincipalsTimeRevocationAndTrust(t *testing.T) {
