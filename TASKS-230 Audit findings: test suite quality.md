@@ -1,6 +1,6 @@
 # TASKS-230: Audit findings: test suite quality
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -67,3 +67,15 @@ Verified against `docs/adrs/0011-test-suite-architecture-and-isolation.md` and `
 - Parallelism and global-state discipline: all sequential top-level tests genuinely mutate process-global state or measure allocations.
 - `cmd/tasks` scope: 4 focused process-boundary tests (298 lines) with no redundant matrix duplication.
 - Ownership / `safe.directory` test isolation: all `withUnownedPaths` tests run under `RunWithGlobalGitConfig` with explicit `[safe] directory =` resets.
+
+## Closed (2026-12-02T16:03:07Z)
+
+Split all 7 findings from this test suite audit into focused implementation tasks:
+
+- `TASKS-253`: Sanitize ambient Git env vars in testutil isolation helpers and add TestMain to internal/testutil (findings #1 and #3)
+- `TASKS-254`: Build 2,049 nested trees in an in-memory packfile in TestCleanupMergeAttrTreeDepthCap (finding #2)
+- `TASKS-255`: Reduce per-test fixture setup overhead in internal/cli initFixtureRepo and taskWorkflowFixtureWith (finding #4)
+- `TASKS-256`: Consolidate duplicated WriteLooseTag, WriteLooseRef, and RequireUnreadableDir test helpers into internal/testutil (findings #5 and #6)
+- `TASKS-257`: Add gittest.PackRefs to replace routine git pack-refs subprocesses in tests (finding #7)
+
+No findings were rejected or deferred.
