@@ -1,6 +1,6 @@
 # TASKS-223: Harden remaining internal/git unsafe.Slice cgo boundary sites
 
-Status: active
+Status: merged
 
 ## Description
 
