@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -718,5 +719,95 @@ func TestCopyNativeBytes(t *testing.T) {
 
 	if _, err := copyNativeBytes(nil, 4, "null buffer"); err == nil || !strings.Contains(err.Error(), "null buffer") {
 		t.Fatalf("expected null buffer error, got %v", err)
+	}
+}
+
+func TestNativeSliceAndStringBounds(t *testing.T) {
+	t.Parallel()
+	source := []byte("alpha\x00beta\x00")
+	ptr := unsafe.Pointer(&source[0])
+
+	if count, err := nativeSliceCount(ptr, 2, "items"); err != nil || count != 2 {
+		t.Fatalf("nativeSliceCount valid = (%d, %v), want (2, nil)", count, err)
+	}
+	for _, tc := range []struct {
+		name string
+		ptr  unsafe.Pointer
+	}{
+		{"zero-non-nil", ptr},
+		{"zero-nil", nil},
+	} {
+		if count, err := nativeSliceCount(tc.ptr, 0, "items"); err != nil || count != 0 {
+			t.Fatalf("nativeSliceCount %s = (%d, %v), want (0, nil)", tc.name, count, err)
+		}
+	}
+	for _, count := range []uint64{uint64(math.MaxInt) + 1, math.MaxUint64} {
+		if _, err := nativeSliceCount(ptr, count, "items"); err == nil || !strings.Contains(err.Error(), "items does not fit in memory") {
+			t.Fatalf("nativeSliceCount oversized %d = %v", count, err)
+		}
+	}
+	if _, err := nativeSliceCount(nil, 1, "items"); err == nil || !strings.Contains(err.Error(), "null buffer") {
+		t.Fatalf("nativeSliceCount null = %v", err)
+	}
+
+	if view, err := nativeStringView(ptr, 5, "path"); err != nil || view != "alpha" {
+		t.Fatalf("nativeStringView valid = (%q, %v), want (\"alpha\", nil)", view, err)
+	}
+	for _, tc := range []struct {
+		name string
+		ptr  unsafe.Pointer
+	}{
+		{"zero-non-nil", ptr},
+		{"zero-nil", nil},
+	} {
+		if view, err := nativeStringView(tc.ptr, 0, "path"); err != nil || view != "" {
+			t.Fatalf("nativeStringView %s = (%q, %v), want (\"\", nil)", tc.name, view, err)
+		}
+	}
+	for _, length := range []uint64{uint64(math.MaxInt) + 1, math.MaxUint64} {
+		if _, err := nativeStringView(ptr, length, "path"); err == nil || !strings.Contains(err.Error(), "path does not fit in memory") {
+			t.Fatalf("nativeStringView oversized %d = %v", length, err)
+		}
+	}
+	if _, err := nativeStringView(nil, 5, "path"); err == nil || !strings.Contains(err.Error(), "null buffer") {
+		t.Fatalf("nativeStringView null = %v", err)
+	}
+}
+
+func TestHistoryPathsDecodeBounds(t *testing.T) {
+	t.Parallel()
+	source := []byte("alpha\x00beta\x00")
+	ptr := unsafe.Pointer(&source[0])
+
+	got, err := decodeHistoryPaths(ptr, uint64(len(source)), 2)
+	if err != nil {
+		t.Fatalf("decodeHistoryPaths valid: %v", err)
+	}
+	if !slices.Equal(got, []string{"alpha", "beta"}) {
+		t.Fatalf("decodeHistoryPaths valid = %#v, want [alpha beta]", got)
+	}
+	// Mutating source must not alias returned strings.
+	source[0] = 'X'
+	if got[0] != "alpha" {
+		t.Fatalf("decodeHistoryPaths aliased native buffer: %q", got[0])
+	}
+
+	if empty, err := decodeHistoryPaths(nil, 0, 0); err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("decodeHistoryPaths empty = (%#v, %v), want non-nil empty slice", empty, err)
+	}
+	if _, err := decodeHistoryPaths(ptr, uint64(len(source)), uint64(math.MaxInt)+1); err == nil || !strings.Contains(err.Error(), "does not fit in memory") {
+		t.Fatalf("oversized count: got %v", err)
+	}
+	if _, err := decodeHistoryPaths(ptr, uint64(math.MaxInt)+1, 1); err == nil || !strings.Contains(err.Error(), "does not fit in memory") {
+		t.Fatalf("oversized len: got %v", err)
+	}
+	if _, err := decodeHistoryPaths(nil, 4, 1); err == nil || !strings.Contains(err.Error(), "null buffer") {
+		t.Fatalf("null ptr with count: got %v", err)
+	}
+	if _, err := decodeHistoryPaths(nil, 4, 0); err == nil || !strings.Contains(err.Error(), "null buffer") {
+		t.Fatalf("null ptr with len: got %v", err)
+	}
+	if _, err := decodeHistoryPaths(ptr, 2, 3); err == nil || !strings.Contains(err.Error(), "exceeds buffer length") {
+		t.Fatalf("count > len: got %v", err)
 	}
 }

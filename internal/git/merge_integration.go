@@ -65,12 +65,37 @@ static int task_tree_entry_same(const git_tree_entry *a, const git_tree_entry *b
   git_oid_equal(git_tree_entry_id(a), git_tree_entry_id(b));
 }
 
+// Match Git's conservative cross-platform max_allowed_tree_depth (2048).
+#define TASK_MAX_MERGE_ATTR_TREE_DEPTH 2048
+
+typedef struct {
+ const git_tree *base;
+ const git_tree *ours;
+ const git_tree *theirs;
+ git_tree *owned_base;
+ git_tree *owned_ours;
+ git_tree *owned_theirs;
+ size_t bi, oi, ti;
+ size_t bn, on, tn;
+ size_t saved_len;
+} task_merge_attr_frame;
+
+static void task_merge_attr_frame_free(task_merge_attr_frame *frame) {
+ if (frame->owned_base) git_tree_free(frame->owned_base);
+ if (frame->owned_ours) git_tree_free(frame->owned_ours);
+ if (frame->owned_theirs) git_tree_free(frame->owned_theirs);
+ frame->owned_base = NULL;
+ frame->owned_ours = NULL;
+ frame->owned_theirs = NULL;
+}
+
 static int task_walk_changed_merge_attrs(
  git_repository *repo,
  const git_tree *base,
  const git_tree *ours,
  const git_tree *theirs,
  int flags,
+ size_t max_depth,
  task_path_buf *buf,
  size_t *checked) {
  if (!ours && !theirs) return 0;
@@ -79,24 +104,55 @@ static int task_walk_changed_merge_attrs(
   git_oid_equal(git_tree_id(base), git_tree_id(theirs))) {
   return 0;
  }
- size_t bi = 0, oi = 0, ti = 0;
- size_t bn = base ? git_tree_entrycount(base) : 0;
- size_t on = ours ? git_tree_entrycount(ours) : 0;
- size_t tn = theirs ? git_tree_entrycount(theirs) : 0;
 
- while (oi < on || ti < tn) {
-  const git_tree_entry *be = bi < bn ? git_tree_entry_byindex(base, bi) : NULL;
-  const git_tree_entry *oe = oi < on ? git_tree_entry_byindex(ours, oi) : NULL;
-  const git_tree_entry *te = ti < tn ? git_tree_entry_byindex(theirs, ti) : NULL;
+ size_t stack_cap = 16;
+ size_t sp = 0;
+ task_merge_attr_frame *stack = malloc(stack_cap * sizeof(task_merge_attr_frame));
+ if (!stack) {
+  git_error_set_oom();
+  return GIT_ERROR;
+ }
+
+ stack[sp++] = (task_merge_attr_frame){
+  .base = base,
+  .ours = ours,
+  .theirs = theirs,
+  .owned_base = NULL,
+  .owned_ours = NULL,
+  .owned_theirs = NULL,
+  .bi = 0,
+  .oi = 0,
+  .ti = 0,
+  .bn = base ? git_tree_entrycount(base) : 0,
+  .on = ours ? git_tree_entrycount(ours) : 0,
+  .tn = theirs ? git_tree_entrycount(theirs) : 0,
+  .saved_len = 0,
+ };
+
+ int error = 0;
+ while (sp > 0) {
+  task_merge_attr_frame *f = &stack[sp - 1];
+  if (f->oi >= f->on && f->ti >= f->tn) {
+   size_t restore_len = f->saved_len;
+   task_merge_attr_frame_free(f);
+   sp--;
+   buf->len = restore_len;
+   if (buf->data) buf->data[restore_len] = '\0';
+   continue;
+  }
+
+  const git_tree_entry *be = f->bi < f->bn ? git_tree_entry_byindex(f->base, f->bi) : NULL;
+  const git_tree_entry *oe = f->oi < f->on ? git_tree_entry_byindex(f->ours, f->oi) : NULL;
+  const git_tree_entry *te = f->ti < f->tn ? git_tree_entry_byindex(f->theirs, f->ti) : NULL;
 
   const git_tree_entry *min = be;
   if (oe && (!min || task_tree_entry_cmp(oe, min) < 0)) min = oe;
   if (te && (!min || task_tree_entry_cmp(te, min) < 0)) min = te;
 
   const git_tree_entry *b = NULL, *o = NULL, *t = NULL;
-  if (be && task_tree_entry_cmp(be, min) == 0) { b = be; bi++; }
-  if (oe && task_tree_entry_cmp(oe, min) == 0) { o = oe; oi++; }
-  if (te && task_tree_entry_cmp(te, min) == 0) { t = te; ti++; }
+  if (be && task_tree_entry_cmp(be, min) == 0) { b = be; f->bi++; }
+  if (oe && task_tree_entry_cmp(oe, min) == 0) { o = oe; f->oi++; }
+  if (te && task_tree_entry_cmp(te, min) == 0) { t = te; f->ti++; }
 
   if (!o && !t) continue;
   if (task_tree_entry_same(b, o) && task_tree_entry_same(b, t)) continue;
@@ -106,25 +162,82 @@ static int task_walk_changed_merge_attrs(
   size_t saved_len = buf->len;
 
   if (git_tree_entry_type(min) == GIT_OBJECT_TREE) {
-   if (task_path_buf_append(buf, name, name_len, 1) < 0) return GIT_ERROR;
+   // Root tree is depth 0 (sp == 1); descending into this subtree enters depth sp.
+   if (sp > max_depth) {
+    git_error_set(GIT_ERROR_MERGE, "cleanup merge tree exceeds maximum depth (%zu)", max_depth);
+    error = GIT_ERROR;
+    break;
+   }
    git_tree *b_sub = NULL, *o_sub = NULL, *t_sub = NULL;
-   int error = 0;
    if (b) error = git_tree_lookup(&b_sub, repo, git_tree_entry_id(b));
    if (!error && o) error = git_tree_lookup(&o_sub, repo, git_tree_entry_id(o));
    if (!error && t) error = git_tree_lookup(&t_sub, repo, git_tree_entry_id(t));
-   if (!error) {
-    error = task_walk_changed_merge_attrs(repo, b_sub, o_sub, t_sub, flags, buf, checked);
+   if (error) {
+    if (b_sub) git_tree_free(b_sub);
+    if (o_sub) git_tree_free(o_sub);
+    if (t_sub) git_tree_free(t_sub);
+    break;
    }
-   if (b_sub) git_tree_free(b_sub);
-   if (o_sub) git_tree_free(o_sub);
-   if (t_sub) git_tree_free(t_sub);
-   buf->len = saved_len;
-   if (buf->data) buf->data[saved_len] = '\0';
-   if (error) return error;
+   if ((!o_sub && !t_sub) ||
+    (b_sub && o_sub && t_sub &&
+     git_oid_equal(git_tree_id(b_sub), git_tree_id(o_sub)) &&
+     git_oid_equal(git_tree_id(b_sub), git_tree_id(t_sub)))) {
+    if (b_sub) git_tree_free(b_sub);
+    if (o_sub) git_tree_free(o_sub);
+    if (t_sub) git_tree_free(t_sub);
+    continue;
+   }
+   if (sp == stack_cap) {
+    if (stack_cap > SIZE_MAX / 2 || stack_cap * 2 > SIZE_MAX / sizeof(task_merge_attr_frame)) {
+     if (b_sub) git_tree_free(b_sub);
+     if (o_sub) git_tree_free(o_sub);
+     if (t_sub) git_tree_free(t_sub);
+     git_error_set_oom();
+     error = GIT_ERROR;
+     break;
+    }
+    size_t next_cap = stack_cap * 2;
+    task_merge_attr_frame *next = realloc(stack, next_cap * sizeof(task_merge_attr_frame));
+    if (!next) {
+     if (b_sub) git_tree_free(b_sub);
+     if (o_sub) git_tree_free(o_sub);
+     if (t_sub) git_tree_free(t_sub);
+     git_error_set_oom();
+     error = GIT_ERROR;
+     break;
+    }
+    stack = next;
+    stack_cap = next_cap;
+   }
+   if (task_path_buf_append(buf, name, name_len, 1) < 0) {
+    if (b_sub) git_tree_free(b_sub);
+    if (o_sub) git_tree_free(o_sub);
+    if (t_sub) git_tree_free(t_sub);
+    error = GIT_ERROR;
+    break;
+   }
+   stack[sp++] = (task_merge_attr_frame){
+    .base = b_sub,
+    .ours = o_sub,
+    .theirs = t_sub,
+    .owned_base = b_sub,
+    .owned_ours = o_sub,
+    .owned_theirs = t_sub,
+    .bi = 0,
+    .oi = 0,
+    .ti = 0,
+    .bn = b_sub ? git_tree_entrycount(b_sub) : 0,
+    .on = o_sub ? git_tree_entrycount(o_sub) : 0,
+    .tn = t_sub ? git_tree_entrycount(t_sub) : 0,
+    .saved_len = saved_len,
+   };
   } else {
-   if (task_path_buf_append(buf, name, name_len, 0) < 0) return GIT_ERROR;
+   if (task_path_buf_append(buf, name, name_len, 0) < 0) {
+    error = GIT_ERROR;
+    break;
+   }
    const char *value = NULL;
-   int error = git_attr_get(&value, repo, flags, buf->data, "merge");
+   error = git_attr_get(&value, repo, flags, buf->data, "merge");
    (*checked)++;
    if (!error && GIT_ATTR_HAS_VALUE(value)) {
     git_error_set(GIT_ERROR_MERGE, "unsupported cleanup merge attribute at '%s'", buf->data);
@@ -132,10 +245,16 @@ static int task_walk_changed_merge_attrs(
    }
    buf->len = saved_len;
    if (buf->data) buf->data[saved_len] = '\0';
-   if (error) return error;
+   if (error) break;
   }
  }
- return 0;
+
+ while (sp > 0) {
+  sp--;
+  task_merge_attr_frame_free(&stack[sp]);
+ }
+ free(stack);
+ return error;
 }
 
 static int task_check_changed_merge_attrs(
@@ -144,10 +263,11 @@ static int task_check_changed_merge_attrs(
  const git_tree *ours,
  const git_tree *theirs,
  int flags,
+ size_t max_depth,
  size_t *checked) {
  task_path_buf buf = { NULL, 0, 0 };
  *checked = 0;
- int error = task_walk_changed_merge_attrs(repo, base, ours, theirs, flags, &buf, checked);
+ int error = task_walk_changed_merge_attrs(repo, base, ours, theirs, flags, max_depth, &buf, checked);
  free(buf.data);
  return error;
 }
@@ -179,7 +299,16 @@ func (r *Repository) BranchMergeWouldKeepTree(source, destination ID, destinatio
 	return same, err
 }
 
+const maxCleanupMergeAttrTreeDepth = int(C.TASK_MAX_MERGE_ATTR_TREE_DEPTH)
+
 func (r *Repository) mergeWouldKeepTree(source, destination ID, destinationRef string, checkedOut bool) (bool, uint64, error) {
+	return r.mergeWouldKeepTreeWithMaxDepth(source, destination, destinationRef, checkedOut, maxCleanupMergeAttrTreeDepth)
+}
+
+func (r *Repository) mergeWouldKeepTreeWithMaxDepth(source, destination ID, destinationRef string, checkedOut bool, maxDepth int) (bool, uint64, error) {
+	if maxDepth < 0 {
+		maxDepth = 0
+	}
 	if !checkedOut && (!strings.HasPrefix(destinationRef, "refs/heads/") || destinationRef == "refs/heads/") {
 		return false, 0, errors.New("branch cleanup merge requires a fully qualified branch reference")
 	}
@@ -286,7 +415,7 @@ func (r *Repository) mergeWouldKeepTree(source, destination ID, destinationRef s
 				return err
 			}
 			defer C.git_tree_free(theirsTree)
-			checked, err := checkCleanupMergeAttrs(quarantine, baseTree, oursTree, theirsTree, checkedOut)
+			checked, err := checkCleanupMergeAttrs(quarantine, baseTree, oursTree, theirsTree, checkedOut, C.size_t(maxDepth))
 			attrChecks = checked
 			if err != nil {
 				return err
@@ -313,14 +442,14 @@ func setCleanupAttributeIndex(repo *C.git_repository, tree *C.git_tree) error {
 	return nativeError("refresh cleanup attributes", C.git_attr_cache_flush(repo))
 }
 
-func checkCleanupMergeAttrs(repo *C.git_repository, base, ours, theirs *C.git_tree, checkedOut bool) (uint64, error) {
+func checkCleanupMergeAttrs(repo *C.git_repository, base, ours, theirs *C.git_tree, checkedOut bool, maxDepth C.size_t) (uint64, error) {
 	if !checkedOut {
 		var indexChecked C.size_t
-		err := nativeError("verify cleanup merge attributes", C.task_check_changed_merge_attrs(repo, base, ours, theirs, C.GIT_ATTR_CHECK_INDEX_ONLY, &indexChecked))
+		err := nativeError("verify cleanup merge attributes", C.task_check_changed_merge_attrs(repo, base, ours, theirs, C.GIT_ATTR_CHECK_INDEX_ONLY, maxDepth, &indexChecked))
 		return uint64(indexChecked), err
 	}
 	var checked C.size_t
-	err := nativeError("verify cleanup merge attributes", C.task_check_changed_merge_attrs(repo, base, ours, theirs, 0, &checked))
+	err := nativeError("verify cleanup merge attributes", C.task_check_changed_merge_attrs(repo, base, ours, theirs, 0, maxDepth, &checked))
 	total := uint64(checked)
 	if err != nil || checked == 0 {
 		return total, err
@@ -331,7 +460,7 @@ func checkCleanupMergeAttrs(repo *C.git_repository, base, ours, theirs *C.git_tr
 		return total, err
 	}
 	var indexChecked C.size_t
-	err = nativeError("verify cleanup merge attributes", C.task_check_changed_merge_attrs(repo, base, ours, theirs, C.GIT_ATTR_CHECK_INDEX_ONLY, &indexChecked))
+	err = nativeError("verify cleanup merge attributes", C.task_check_changed_merge_attrs(repo, base, ours, theirs, C.GIT_ATTR_CHECK_INDEX_ONLY, maxDepth, &indexChecked))
 	total += uint64(indexChecked)
 	return total, err
 }

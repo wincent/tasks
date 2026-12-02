@@ -724,22 +724,39 @@ func (r *Repository) HistoryPathsUnsorted(tips []ID, directory string, depth int
 		if rc > 0 {
 			return errors.New("read historical paths: out of memory")
 		}
-		result = make([]string, 0, int(outCount))
-		if outLen > 0 {
-			blob := string(unsafe.Slice((*byte)(unsafe.Pointer(outData)), int(outLen)))
-			for len(blob) > 0 {
-				end := strings.IndexByte(blob, 0)
-				if end < 0 {
-					break
-				}
-				result = append(result, blob[:end])
-				blob = blob[end+1:]
-			}
-		}
-		return nil
+		var err error
+		result, err = decodeHistoryPaths(unsafe.Pointer(outData), uint64(outLen), uint64(outCount))
+		return err
 	})
 	if err != nil {
 		return nil, err
+	}
+	return result, nil
+}
+
+func decodeHistoryPaths(outData unsafe.Pointer, outLen, outCount uint64) ([]string, error) {
+	count, err := nativeSliceCount(outData, outCount, "historical path count")
+	if err != nil {
+		return nil, err
+	}
+	raw, err := copyNativeBytes(outData, outLen, "historical paths")
+	if err != nil {
+		return nil, err
+	}
+	if count > len(raw) {
+		return nil, errors.New("historical path count exceeds buffer length")
+	}
+	result := make([]string, 0, count)
+	if len(raw) > 0 {
+		blob := unsafe.String(unsafe.SliceData(raw), len(raw))
+		for len(blob) > 0 {
+			end := strings.IndexByte(blob, 0)
+			if end < 0 {
+				break
+			}
+			result = append(result, blob[:end])
+			blob = blob[end+1:]
+		}
 	}
 	return result, nil
 }

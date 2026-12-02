@@ -740,7 +740,11 @@ func planSparseIndex(repo *C.git_repository, policy sparsePolicy, before, after,
 func planSparseIndexWithDiff(repo *C.git_repository, policy sparsePolicy, after, current *C.git_index, diff *C.task_sparse_diff) (sparsePlan, error) {
 	var plan sparsePlan
 	var remainingSelected []string
-	if diff.count > 0 {
+	diffCount, err := nativeSliceCount(unsafe.Pointer(diff.items), uint64(diff.count), "sparse diff")
+	if err != nil {
+		return plan, err
+	}
+	if diffCount > 0 {
 		if err := nativeError("refresh attributes", C.git_attr_cache_flush(repo)); err != nil {
 			return plan, err
 		}
@@ -749,16 +753,22 @@ func planSparseIndexWithDiff(repo *C.git_repository, policy sparsePolicy, after,
 			return plan, err
 		}
 		workdir := C.GoString(C.git_repository_workdir(repo))
-		for _, item := range unsafe.Slice(diff.items, int(diff.count)) {
+		for _, item := range unsafe.Slice(diff.items, diffCount) {
 			wasOmitted := item.entry != nil && item.entry.flags_extended&C.GIT_INDEX_ENTRY_SKIP_WORKTREE != 0
 			omitted := wasOmitted
 			if policy.enabled {
-				pathView := unsafe.String((*byte)(unsafe.Pointer(item.path)), int(item.path_len))
+				pathView, err := nativeStringView(unsafe.Pointer(item.path), uint64(item.path_len), "sparse diff path")
+				if err != nil {
+					return plan, err
+				}
 				omitted = !policy.patterns.includes(pathView)
 			}
 			transition := item.has_next != 0 && omitted != wasOmitted
 			if item.changed == 0 && !transition {
 				continue
+			}
+			if item.path == nil {
+				return plan, errors.New("sparse diff path is null")
 			}
 			name := C.GoString(item.path)
 			if item.staged_conflict != 0 {
@@ -788,7 +798,7 @@ func planSparseIndexWithDiff(repo *C.git_repository, policy sparsePolicy, after,
 			smudge = append(smudge, u.path)
 		}
 	}
-	err := withAttributeIndex(repo, current, after, func() error {
+	err = withAttributeIndex(repo, current, after, func() error {
 		if err := validateOperationPaths(repo, smudge, "smudge", true); err != nil {
 			return err
 		}
@@ -805,11 +815,21 @@ func withSparseMergeFlags(repo *C.git_repository, index *C.git_index, f func() e
 	if err := nativeError("scan sparse merge flags", C.task_sparse_collect_skip_candidates(&candidates, index)); err != nil {
 		return err
 	}
-	if candidates.count == 0 {
+	candidateCount, countErr := nativeSliceCount(unsafe.Pointer(candidates.paths), uint64(candidates.count), "sparse merge candidates")
+	if countErr != nil {
+		C.task_sparse_paths_free(&candidates)
+		return countErr
+	}
+	if candidateCount == 0 {
+		C.task_sparse_paths_free(&candidates)
 		return f()
 	}
-	paths := make([]string, int(candidates.count))
-	for i, cpath := range unsafe.Slice(candidates.paths, int(candidates.count)) {
+	paths := make([]string, candidateCount)
+	for i, cpath := range unsafe.Slice(candidates.paths, candidateCount) {
+		if cpath == nil {
+			C.task_sparse_paths_free(&candidates)
+			return errors.New("sparse merge candidate path is null")
+		}
 		paths[i] = C.GoString(cpath)
 	}
 	C.task_sparse_paths_free(&candidates)

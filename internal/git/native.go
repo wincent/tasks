@@ -121,6 +121,32 @@ func copyNativeBytes(ptr unsafe.Pointer, size uint64, label string) ([]byte, err
 	return append([]byte{}, unsafe.Slice((*byte)(ptr), int(size))...), nil
 }
 
+func nativeSliceCount(ptr unsafe.Pointer, count uint64, label string) (int, error) {
+	if count > uint64(math.MaxInt) {
+		return 0, fmt.Errorf("%s does not fit in memory", label)
+	}
+	if count == 0 {
+		return 0, nil
+	}
+	if ptr == nil {
+		return 0, fmt.Errorf("%s has null buffer with non-zero count", label)
+	}
+	return int(count), nil
+}
+
+func nativeStringView(ptr unsafe.Pointer, length uint64, label string) (string, error) {
+	if length > uint64(math.MaxInt) {
+		return "", fmt.Errorf("%s does not fit in memory", label)
+	}
+	if length == 0 {
+		return "", nil
+	}
+	if ptr == nil {
+		return "", fmt.Errorf("%s has null buffer with non-zero length", label)
+	}
+	return unsafe.String((*byte)(ptr), int(length)), nil
+}
+
 // Error preserves native codes so callers need not classify localized messages.
 type Error struct {
 	Operation string

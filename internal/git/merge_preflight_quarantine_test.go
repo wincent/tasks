@@ -343,32 +343,33 @@ func TestCleanupMergeConfigAllowlist(t *testing.T) {
 	}
 }
 
+func commitDistinctPair(t *testing.T, repo *Repository, base ID, changes map[string]string) (ours, theirs ID) {
+	t.Helper()
+	var edits []TreeEdit
+	for path, content := range changes {
+		id, err := repo.WriteBlob([]byte(content))
+		if err != nil {
+			t.Fatal(err)
+		}
+		edits = append(edits, TreeEdit{Path: path, ID: id, Mode: 0100644})
+	}
+	tree, err := repo.EditTree(base, edits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ours, err = repo.WriteCommit(tree, []ID{base}, testSignature, testSignature, "squash ours")
+	if err != nil {
+		t.Fatal(err)
+	}
+	theirs, err = repo.WriteCommit(tree, []ID{base}, testSignature, testSignature, "squash theirs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ours, theirs
+}
+
 func TestCleanupMergePrunesUnchangedSubtreesAndDetectsChangedAttrs(t *testing.T) {
 	t.Parallel()
-	commitDistinctPair := func(t *testing.T, repo *Repository, base ID, changes map[string]string) (ours, theirs ID) {
-		t.Helper()
-		var edits []TreeEdit
-		for path, content := range changes {
-			id, err := repo.WriteBlob([]byte(content))
-			if err != nil {
-				t.Fatal(err)
-			}
-			edits = append(edits, TreeEdit{Path: path, ID: id, Mode: 0100644})
-		}
-		tree, err := repo.EditTree(base, edits)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ours, err = repo.WriteCommit(tree, []ID{base}, testSignature, testSignature, "squash ours")
-		if err != nil {
-			t.Fatal(err)
-		}
-		theirs, err = repo.WriteCommit(tree, []ID{base}, testSignature, testSignature, "squash theirs")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return ours, theirs
-	}
 
 	t.Run("prunes-unchanged-subtrees", func(t *testing.T) {
 		t.Parallel()
@@ -798,6 +799,155 @@ func TestBranchMergeWouldKeepTreeIsolation(t *testing.T) {
 			if same, err := repo.BranchMergeWouldKeepTree(theirs, ours, bad); same || err == nil {
 				t.Fatalf("BranchMergeWouldKeepTree(%q) = (%v, %v), want error", bad, same, err)
 			}
+		}
+	})
+}
+
+func writeNestedTree(t *testing.T, repo *Repository, depth int, content string) ID {
+	t.Helper()
+	blob, err := repo.WriteBlob([]byte(content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := repo.WriteTree([]TreeEntry{{Name: "file.txt", ID: blob, Mode: 0100644}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range depth {
+		tree, err = repo.WriteTree([]TreeEntry{{Name: "d", ID: tree, Mode: 0040000}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return tree
+}
+
+func TestCleanupMergeAttrTreeDepthCap(t *testing.T) {
+	t.Parallel()
+
+	t.Run("exact-boundary", func(t *testing.T) {
+		t.Parallel()
+		repo, _ := fixture(t, false)
+		base := commitFiles(t, repo, ID{}, map[string]string{"d0/d1/d2/file.txt": "base\n"})
+		ours, theirs := commitDistinctPair(t, repo, base, map[string]string{"d0/d1/d2/file.txt": "updated\n"})
+		publish(t, repo, "refs/heads/main", ours, ID{})
+		publish(t, repo, "refs/heads/source", theirs, ID{})
+		checkoutInitial(t, repo, ours)
+
+		for _, checkedOut := range []bool{true, false} {
+			same, checks, err := repo.mergeWouldKeepTreeWithMaxDepth(theirs, ours, "refs/heads/main", checkedOut, 3)
+			wantChecks := uint64(1)
+			if checkedOut {
+				wantChecks = 2
+			}
+			if !same || err != nil || checks != wantChecks {
+				t.Fatalf("checkedOut=%v maxDepth=3: got (%v, %d, %v), want (true, %d, nil)", checkedOut, same, checks, err, wantChecks)
+			}
+
+			same, _, err = repo.mergeWouldKeepTreeWithMaxDepth(theirs, ours, "refs/heads/main", checkedOut, 2)
+			if same || err == nil || !strings.Contains(err.Error(), "exceeds maximum depth (2)") {
+				t.Fatalf("checkedOut=%v maxDepth=2: got (%v, %v), want exceeds maximum depth (2)", checkedOut, same, err)
+			}
+		}
+	})
+
+	t.Run("unchanged-deep-subtree-pruned", func(t *testing.T) {
+		t.Parallel()
+		repo, _ := fixture(t, false)
+		base := commitFiles(t, repo, ID{}, map[string]string{
+			"changed.txt":             "base\n",
+			"deep/d1/d2/d3/d4/st.txt": "static\n",
+		})
+		ours, theirs := commitDistinctPair(t, repo, base, map[string]string{"changed.txt": "updated\n"})
+		publish(t, repo, "refs/heads/main", ours, ID{})
+		publish(t, repo, "refs/heads/source", theirs, ID{})
+		checkoutInitial(t, repo, ours)
+
+		same, checks, err := repo.mergeWouldKeepTreeWithMaxDepth(theirs, ours, "refs/heads/main", true, 2)
+		if !same || err != nil || checks != 2 {
+			t.Fatalf("got (%v, %d, %v), want (true, 2, nil)", same, checks, err)
+		}
+	})
+
+	t.Run("grows-heap-stack-and-detects-deep-attr", func(t *testing.T) {
+		t.Parallel()
+		repo, _ := fixture(t, false)
+		const depth = 32
+		baseTree := writeNestedTree(t, repo, depth, "base\n")
+		updatedTree := writeNestedTree(t, repo, depth, "updated\n")
+		base, err := repo.WriteCommit(baseTree, nil, testSignature, testSignature, "base\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ours, err := repo.WriteCommit(updatedTree, []ID{base}, testSignature, testSignature, "ours\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		theirs, err := repo.WriteCommit(updatedTree, []ID{base}, testSignature, testSignature, "theirs\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		publish(t, repo, "refs/heads/main", base, ID{})
+		publish(t, repo, "refs/heads/topic", ours, ID{})
+		publish(t, repo, "refs/heads/source", theirs, ID{})
+
+		same, checks, err := repo.mergeWouldKeepTreeWithMaxDepth(theirs, ours, "refs/heads/topic", false, depth)
+		if !same || err != nil || checks != 1 {
+			t.Fatalf("depth=%d: got (%v, %d, %v), want (true, 1, nil)", depth, same, checks, err)
+		}
+
+		// Adding a root .gitattributes matching the deep file must fail cleanly while unwinding the stack.
+		attrBlob, err := repo.WriteBlob([]byte("file.txt merge=union\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		oursWithAttrTree, err := repo.WriteTree([]TreeEntry{
+			{Name: ".gitattributes", ID: attrBlob, Mode: 0100644},
+			{Name: "d", ID: func() ID {
+				entries, err := repo.Tree(ours)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return entries[0].ID
+			}(), Mode: 0040000},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		oursWithAttr, err := repo.WriteCommit(oursWithAttrTree, []ID{base}, testSignature, testSignature, "ours attr\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		publish(t, repo, "refs/heads/topic-attr", oursWithAttr, ID{})
+
+		wantAttrErr := fmt.Sprintf("unsupported cleanup merge attribute at '%sfile.txt'", strings.Repeat("d/", depth))
+		same, _, err = repo.mergeWouldKeepTreeWithMaxDepth(theirs, oursWithAttr, "refs/heads/topic-attr", false, depth)
+		if same || err == nil || !strings.Contains(err.Error(), wantAttrErr) {
+			t.Fatalf("deep attr: got (%v, %v), want %q", same, err, wantAttrErr)
+		}
+	})
+
+	t.Run("default-depth-cap-fails-closed", func(t *testing.T) {
+		t.Parallel()
+		repo, _ := fixture(t, false)
+		depth := maxCleanupMergeAttrTreeDepth + 1
+		base := commit(t, repo, "base")
+		updatedTree := writeNestedTree(t, repo, depth, "updated\n")
+		ours, err := repo.WriteCommit(updatedTree, []ID{base}, testSignature, testSignature, "ours\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		theirs, err := repo.WriteCommit(updatedTree, []ID{base}, testSignature, testSignature, "theirs\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		publish(t, repo, "refs/heads/main", base, ID{})
+		publish(t, repo, "refs/heads/topic", ours, ID{})
+		publish(t, repo, "refs/heads/source", theirs, ID{})
+
+		same, err := repo.BranchMergeWouldKeepTree(theirs, ours, "refs/heads/topic")
+		if same || err == nil || !strings.Contains(err.Error(), fmt.Sprintf("exceeds maximum depth (%d)", maxCleanupMergeAttrTreeDepth)) {
+			t.Fatalf("depth=%d: got (%v, %v), want exceeds maximum depth (%d)", depth, same, err, maxCleanupMergeAttrTreeDepth)
 		}
 	})
 }
