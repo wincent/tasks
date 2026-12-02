@@ -372,6 +372,47 @@ static int task_index_has_sparse_flags(git_index *index) {
     }
     return 0;
 }
+
+static int task_sparse_clean_matches(int *matches,
+                                     git_repository *repo,
+                                     const char *path,
+                                     const git_oid *expected,
+                                     const char *raw,
+                                     size_t raw_len,
+                                     const char **failed_op) {
+    git_filter_list *filters = NULL;
+    int error = git_filter_list_load(&filters, repo, NULL, path, GIT_FILTER_TO_ODB, 0);
+    if (error < 0) {
+        *failed_op = "load sparse clean filters";
+        return error;
+    }
+    git_oid id;
+    if (!filters) {
+        error = git_odb_hash(&id, raw, raw_len, GIT_OBJECT_BLOB);
+        if (error < 0) {
+            *failed_op = "hash sparse content";
+            return error;
+        }
+        *matches = git_oid_equal(&id, expected) != 0;
+        return 0;
+    }
+    git_buf output = {0};
+    error = git_filter_list_apply_to_buffer(&output, filters, raw, raw_len);
+    git_filter_list_free(filters);
+    if (error < 0) {
+        git_buf_dispose(&output);
+        *failed_op = "clean sparse content";
+        return error;
+    }
+    error = git_odb_hash(&id, output.ptr, output.size, GIT_OBJECT_BLOB);
+    git_buf_dispose(&output);
+    if (error < 0) {
+        *failed_op = "hash sparse content";
+        return error;
+    }
+    *matches = git_oid_equal(&id, expected) != 0;
+    return 0;
+}
 */
 import "C"
 
@@ -379,6 +420,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"unsafe"
@@ -502,20 +544,44 @@ func configuredBool(repo *C.git_repository, key string, fallback bool) (bool, er
 	return value != 0, nil
 }
 
+func readPreallocated(file *os.File, sizeHint int64) ([]byte, error) {
+	capacity := 512
+	if sizeHint >= 0 && sizeHint < math.MaxInt {
+		capacity = int(sizeHint) + 1
+	}
+	data := make([]byte, 0, capacity)
+	for {
+		n, err := file.Read(data[len(data):cap(data)])
+		data = data[:len(data)+n]
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return data, nil
+			}
+			return nil, err
+		}
+		if len(data) >= cap(data) {
+			d := append(data[:cap(data)], 0)
+			data = d[:len(data)]
+		}
+	}
+}
+
 // Explicitly clean/hash flagged files without writing an object or trusting
 // index stat caches. The complete plan is checked before checkout can mutate.
-func sparseCheckClean(repo *C.git_repository, workdir string, entry *C.git_index_entry, path string, current *C.git_index) error {
+// Callers must flush libgit2's attribute cache and read core.filemode once
+// before invoking sparseCheckClean across a batch of paths.
+func sparseCheckClean(repo *C.git_repository, workdir string, entry *C.git_index_entry, path string, current *C.git_index, filemode bool) (present bool, validated bool, err error) {
 	full := filepath.Join(workdir, filepath.FromSlash(path))
 	info, err := os.Lstat(full)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return false, false, nil
 	}
 	if err != nil {
-		return err
+		return false, false, err
 	}
 	if entry == nil {
 		if info.IsDir() {
-			return filepath.WalkDir(full, func(child string, d os.DirEntry, err error) error {
+			err := filepath.WalkDir(full, func(child string, d os.DirEntry, err error) error {
 				if err != nil {
 					return err
 				}
@@ -533,79 +599,82 @@ func sparseCheckClean(repo *C.git_repository, workdir string, entry *C.git_index
 				if tracked == nil {
 					return fmt.Errorf("checkout would overwrite untracked or ignored path %q", name)
 				}
-				return sparseCheckClean(repo, workdir, tracked, name, current)
+				_, _, err = sparseCheckClean(repo, workdir, tracked, name, current, filemode)
+				return err
 			})
+			return true, false, err
 		}
-		return fmt.Errorf("checkout would overwrite untracked or ignored path %q", path)
+		return true, false, fmt.Errorf("checkout would overwrite untracked or ignored path %q", path)
 	}
-	var data []byte
 	if entry.mode == 0120000 && info.Mode()&os.ModeSymlink != 0 {
 		target, err := os.Readlink(full)
 		if err != nil {
-			return err
+			return true, false, err
 		}
-		data = []byte(target)
-	} else if (entry.mode == 0100644 || entry.mode == 0100755) && info.Mode().IsRegular() {
-		if err := validateWorktreeContent(repo, []string{path}); err != nil {
-			return err
+		data := []byte(target)
+		var id C.git_oid
+		var input unsafe.Pointer
+		if len(data) > 0 {
+			input = unsafe.Pointer(&data[0])
+		}
+		if err := nativeError("hash sparse content", C.git_odb_hash(&id, input, C.size_t(len(data)), C.GIT_OBJECT_BLOB)); err != nil {
+			return true, false, err
+		}
+		if C.git_oid_equal(&id, &entry.id) == 0 {
+			return true, false, fmt.Errorf("checkout would overwrite dirty path %q", path)
+		}
+		return true, false, nil
+	}
+	if (entry.mode == 0100644 || entry.mode == 0100755) && info.Mode().IsRegular() {
+		if err := validateOperationPathNoFlush(repo, path, cleanFilterKeys, false); err != nil {
+			return true, false, err
 		}
 		file, openedInfo, err := openRegularFile(full)
 		if err != nil {
 			if errors.Is(err, errNotRegularFile) {
-				return fmt.Errorf("checkout would overwrite changed file type at %q", path)
+				return true, false, fmt.Errorf("checkout would overwrite changed file type at %q", path)
 			}
-			return err
+			return true, false, err
 		}
-		raw, readErr := io.ReadAll(file)
+		raw, readErr := readPreallocated(file, openedInfo.Size())
 		closeErr := file.Close()
 		if readErr != nil {
-			return readErr
+			return true, false, readErr
 		}
 		if closeErr != nil {
-			return closeErr
+			return true, false, closeErr
 		}
-		p, _ := cstring(path)
+		if err := validateEncodingContent(repo, path, raw, true, false); err != nil {
+			return true, false, err
+		}
+		if filemode && ((openedInfo.Mode()&0111 != 0) != (entry.mode == 0100755)) {
+			return true, false, fmt.Errorf("checkout would overwrite dirty mode at %q", path)
+		}
+		p, err := cstring(path)
+		if err != nil {
+			return true, false, err
+		}
 		defer free(p)
-		var filters *C.git_filter_list
-		if err := nativeError("load sparse clean filters", C.git_filter_list_load(&filters, repo, nil, p, C.GIT_FILTER_TO_ODB, 0)); err != nil {
-			return err
-		}
-		defer C.git_filter_list_free(filters)
 		var input *C.char
 		if len(raw) > 0 {
 			input = (*C.char)(unsafe.Pointer(&raw[0]))
 		}
-		var output C.git_buf
-		if err := nativeError("clean sparse content", C.git_filter_list_apply_to_buffer(&output, filters, input, C.size_t(len(raw)))); err != nil {
-			return err
+		var matches C.int
+		var failedOp *C.char
+		code := C.task_sparse_clean_matches(&matches, repo, p, &entry.id, input, C.size_t(len(raw)), &failedOp)
+		if code < 0 {
+			op := "clean sparse content"
+			if failedOp != nil {
+				op = C.GoString(failedOp)
+			}
+			return true, false, nativeError(op, code)
 		}
-		data, err = copyNativeBytes(unsafe.Pointer(output.ptr), uint64(output.size), "cleaned sparse content")
-		C.git_buf_dispose(&output)
-		if err != nil {
-			return err
+		if matches == 0 {
+			return true, false, fmt.Errorf("checkout would overwrite dirty path %q", path)
 		}
-		filemode, err := configuredBool(repo, "core.filemode", true)
-		if err != nil {
-			return err
-		}
-		if filemode && ((openedInfo.Mode()&0111 != 0) != (entry.mode == 0100755)) {
-			return fmt.Errorf("checkout would overwrite dirty mode at %q", path)
-		}
-	} else {
-		return fmt.Errorf("checkout would overwrite changed file type at %q", path)
+		return true, true, nil
 	}
-	var id C.git_oid
-	var input unsafe.Pointer
-	if len(data) > 0 {
-		input = unsafe.Pointer(&data[0])
-	}
-	if err := nativeError("hash sparse content", C.git_odb_hash(&id, input, C.size_t(len(data)), C.GIT_OBJECT_BLOB)); err != nil {
-		return err
-	}
-	if C.git_oid_equal(&id, &entry.id) == 0 {
-		return fmt.Errorf("checkout would overwrite dirty path %q", path)
-	}
-	return nil
+	return true, false, fmt.Errorf("checkout would overwrite changed file type at %q", path)
 }
 
 type sparseUpdate struct {
@@ -670,7 +739,15 @@ func planSparseIndex(repo *C.git_repository, policy sparsePolicy, before, after,
 
 func planSparseIndexWithDiff(repo *C.git_repository, policy sparsePolicy, after, current *C.git_index, diff *C.task_sparse_diff) (sparsePlan, error) {
 	var plan sparsePlan
+	var remainingSelected []string
 	if diff.count > 0 {
+		if err := nativeError("refresh attributes", C.git_attr_cache_flush(repo)); err != nil {
+			return plan, err
+		}
+		filemode, err := configuredBool(repo, "core.filemode", true)
+		if err != nil {
+			return plan, err
+		}
 		workdir := C.GoString(C.git_repository_workdir(repo))
 		for _, item := range unsafe.Slice(diff.items, int(diff.count)) {
 			wasOmitted := item.entry != nil && item.entry.flags_extended&C.GIT_INDEX_ENTRY_SKIP_WORKTREE != 0
@@ -687,20 +764,23 @@ func planSparseIndexWithDiff(repo *C.git_repository, policy sparsePolicy, after,
 			if item.staged_conflict != 0 {
 				return plan, fmt.Errorf("checkout would overwrite staged changes at %q", name)
 			}
-			if err := sparseCheckClean(repo, workdir, item.entry, name, current); err != nil {
+			present, validated, err := sparseCheckClean(repo, workdir, item.entry, name, current, filemode)
+			if err != nil {
 				return plan, err
 			}
 			plan.updates = append(plan.updates, sparseUpdate{name, omitted})
-			_, presentErr := os.Lstat(filepath.Join(workdir, filepath.FromSlash(name)))
-			if !omitted || presentErr == nil {
+			if !omitted || present {
 				plan.selected = append(plan.selected, name)
-			} else if !errors.Is(presentErr, os.ErrNotExist) {
-				return plan, presentErr
+				if !validated {
+					remainingSelected = append(remainingSelected, name)
+				}
 			}
 		}
 	}
-	if err := validateWorktreeContent(repo, plan.selected); err != nil {
-		return plan, err
+	if len(remainingSelected) > 0 {
+		if err := validateWorktreeContentNoFlush(repo, remainingSelected); err != nil {
+			return plan, err
+		}
 	}
 	var smudge []string
 	for _, u := range plan.updates {

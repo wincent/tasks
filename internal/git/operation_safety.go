@@ -67,39 +67,61 @@ func operationAttribute(repo *C.git_repository, path, attribute string, indexOnl
 	return C.GoString(value), nil
 }
 
+var (
+	cleanFilterKeys  = []string{"clean", "process"}
+	smudgeFilterKeys = []string{"smudge", "process"}
+	allFilterKeys    = []string{"clean", "smudge", "process"}
+)
+
+func operationFilterKeys(direction string) []string {
+	switch direction {
+	case "clean":
+		return cleanFilterKeys
+	case "smudge":
+		return smudgeFilterKeys
+	default:
+		return allFilterKeys
+	}
+}
+
+func validateOperationPathNoFlush(repo *C.git_repository, path string, keys []string, indexOnly bool) error {
+	if err := literalPath(path); err != nil {
+		return err
+	}
+	driver, err := operationAttribute(repo, path, "filter", indexOnly)
+	if err != nil {
+		return err
+	}
+	if driver == "" {
+		return nil
+	}
+	for _, key := range keys {
+		command, err := configuredCommand(repo, "filter."+driver+"."+key)
+		if err != nil {
+			return err
+		}
+		if command != "" {
+			return fmt.Errorf("path %q requires external filter driver %q (%s); tasktool does not execute external drivers; perform this operation with your normal Git workflow and retry (no filter bypass)", path, driver, key)
+		}
+	}
+	return nil
+}
+
+func validateOperationPathsNoFlush(repo *C.git_repository, paths []string, direction string, indexOnly bool) error {
+	keys := operationFilterKeys(direction)
+	for _, path := range paths {
+		if err := validateOperationPathNoFlush(repo, path, keys, indexOnly); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func validateOperationPaths(repo *C.git_repository, paths []string, direction string, indexOnly bool) error {
 	if err := nativeError("refresh attributes", C.git_attr_cache_flush(repo)); err != nil {
 		return err
 	}
-	keys := []string{"clean", "smudge", "process"}
-	if direction == "clean" {
-		keys = []string{"clean", "process"}
-	}
-	if direction == "smudge" {
-		keys = []string{"smudge", "process"}
-	}
-	for _, path := range paths {
-		if err := literalPath(path); err != nil {
-			return err
-		}
-		driver, err := operationAttribute(repo, path, "filter", indexOnly)
-		if err != nil {
-			return err
-		}
-		if driver == "" {
-			continue
-		}
-		for _, key := range keys {
-			command, err := configuredCommand(repo, "filter."+driver+"."+key)
-			if err != nil {
-				return err
-			}
-			if command != "" {
-				return fmt.Errorf("path %q requires external filter driver %q (%s); tasktool does not execute external drivers; perform this operation with your normal Git workflow and retry (no filter bypass)", path, driver, key)
-			}
-		}
-	}
-	return nil
+	return validateOperationPathsNoFlush(repo, paths, direction, indexOnly)
 }
 
 // withAttributeTree installs only an in-memory index, never a disk index. This
@@ -229,10 +251,18 @@ func validateCheckoutOperation(repo *C.git_repository, base, target *C.git_tree,
 // encoding validation reads a file, validateEncodingWorktree opens it once with
 // O_NOFOLLOW|O_NONBLOCK and verifies fstat reports a regular file.
 func validateWorktreeContent(repo *C.git_repository, paths []string) error {
-	return validateWorktreeContentWithValidation(repo, paths, true)
+	return validateWorktreeContentWithOptions(repo, paths, true, true)
+}
+
+func validateWorktreeContentNoFlush(repo *C.git_repository, paths []string) error {
+	return validateWorktreeContentWithOptions(repo, paths, true, false)
 }
 
 func validateWorktreeContentWithValidation(repo *C.git_repository, paths []string, validatePaths bool) error {
+	return validateWorktreeContentWithOptions(repo, paths, validatePaths, true)
+}
+
+func validateWorktreeContentWithOptions(repo *C.git_repository, paths []string, validatePaths, flushAttrs bool) error {
 	workdir := C.GoString(C.git_repository_workdir(repo))
 	var regular []string
 	seen := make(map[string]struct{}, len(paths))
@@ -260,7 +290,11 @@ func validateWorktreeContentWithValidation(repo *C.git_repository, paths []strin
 		regular = append(regular, path)
 	}
 	if validatePaths {
-		if err := validateOperationPaths(repo, regular, "clean", false); err != nil {
+		if flushAttrs {
+			if err := validateOperationPaths(repo, regular, "clean", false); err != nil {
+				return err
+			}
+		} else if err := validateOperationPathsNoFlush(repo, regular, "clean", false); err != nil {
 			return err
 		}
 	}

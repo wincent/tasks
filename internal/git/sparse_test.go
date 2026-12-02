@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -816,4 +817,235 @@ func BenchmarkCheckoutSparse(b *testing.B) {
 		}
 		from, to = to, from
 	}
+}
+
+func TestReadPreallocated(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cases := []struct {
+		name     string
+		content  []byte
+		sizeHint int64
+	}{
+		{name: "empty-zero-hint", content: nil, sizeHint: 0},
+		{name: "small-exact", content: []byte("hello, world\n"), sizeHint: 13},
+		{name: "large-exact", content: bytes.Repeat([]byte("abcdef0123456789"), 256), sizeHint: 4096},
+		{name: "grew-from-zero", content: bytes.Repeat([]byte("x"), 1024), sizeHint: 0},
+		{name: "grew-from-small", content: bytes.Repeat([]byte("y"), 1024), sizeHint: 4},
+		{name: "shrunk", content: []byte("short"), sizeHint: 4096},
+		{name: "negative-hint", content: []byte("fallback"), sizeHint: -1},
+		{name: "max-int-hint", content: []byte("overflow-guard"), sizeHint: math.MaxInt},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(dir, tc.name)
+			writeFile(t, path, tc.content)
+			f, _, err := openRegularFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			got, err := readPreallocated(f, tc.sizeHint)
+			if err != nil {
+				t.Fatalf("readPreallocated: %v", err)
+			}
+			if !bytes.Equal(got, tc.content) {
+				t.Fatalf("got %d bytes (%q), want %d bytes (%q)", len(got), got, len(tc.content), tc.content)
+			}
+		})
+	}
+}
+
+func TestSparseCheckCleanMultiFileMergeAndValidation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("mixed-clean-merge", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t, false)
+		attrs := "crlf.txt text eol=crlf\nempty-crlf.txt text eol=crlf\nutf16.txt working-tree-encoding=UTF-16LE -text\n"
+		base := commitFiles(t, repo, ID{}, map[string]string{
+			".gitattributes": attrs,
+			"plain.txt":      "base-plain\n",
+			"empty.txt":      "",
+			"empty-crlf.txt": "",
+			"crlf.txt":       "line1\nline2\n",
+			"utf16.txt":      "hello\n",
+			"delete.txt":     "gone\n",
+			"ours.txt":       "base-ours\n",
+		})
+		linkBlob, err := repo.WriteBlob([]byte("plain.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		baseTree, err := repo.EditTree(base, []TreeEdit{{Path: "link", ID: linkBlob, Mode: 0120000}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		base, err = repo.WriteCommit(baseTree, nil, testSignature, testSignature, "base-with-link\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ours := commitFiles(t, repo, base, map[string]string{
+			"ours.txt": "ours-updated\n",
+		})
+		theirs := commitFiles(t, repo, base, map[string]string{
+			"plain.txt":      "theirs-plain\n",
+			"empty.txt":      "now-nonempty\n",
+			"empty-crlf.txt": "crlf-now\n",
+			"crlf.txt":       "line1\nline2-theirs\n",
+			"utf16.txt":      "world\n",
+			"added.txt":      "brand-new\n",
+		})
+		theirsTree, err := repo.EditTree(theirs, []TreeEdit{{Path: "delete.txt", Mode: 0}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		theirs, err = repo.WriteCommit(theirsTree, []ID{base}, testSignature, testSignature, "theirs-delete\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		publish(t, repo, "refs/heads/main", ours, ID{})
+		checkoutInitial(t, repo, ours)
+
+		// Verify CRLF and UTF-16LE files were actually materialized in their working-tree encodings.
+		if got := readFile(t, filepath.Join(root, "crlf.txt")); !bytes.Equal(got, []byte("line1\r\nline2\r\n")) {
+			t.Fatalf("crlf.txt = %q, want CRLF", got)
+		}
+		if got := readFile(t, filepath.Join(root, "utf16.txt")); !bytes.Equal(got, []byte{'h', 0, 'e', 0, 'l', 0, 'l', 0, 'o', 0, '\n', 0}) {
+			t.Fatalf("utf16.txt = %x, want UTF-16LE", got)
+		}
+
+		if _, err := repo.MergeCleanIntoIndex(theirs); err != nil {
+			t.Fatalf("MergeCleanIntoIndex: %v", err)
+		}
+		if got := readFile(t, filepath.Join(root, "crlf.txt")); !bytes.Equal(got, []byte("line1\r\nline2-theirs\r\n")) {
+			t.Fatalf("merged crlf.txt = %q", got)
+		}
+		if got := readFile(t, filepath.Join(root, "utf16.txt")); !bytes.Equal(got, []byte{'w', 0, 'o', 0, 'r', 0, 'l', 0, 'd', 0, '\n', 0}) {
+			t.Fatalf("merged utf16.txt = %x", got)
+		}
+		if got := string(readFile(t, filepath.Join(root, "added.txt"))); got != "brand-new\n" {
+			t.Fatalf("added.txt = %q", got)
+		}
+		if _, err := os.Lstat(filepath.Join(root, "delete.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("delete.txt still present: %v", err)
+		}
+	})
+
+	t.Run("dirty-and-validation-errors", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			mutate  func(t *testing.T, repo *Repository, root string)
+			wantErr string
+		}{
+			{
+				name: "dirty-unfiltered",
+				mutate: func(t *testing.T, _ *Repository, root string) {
+					writeFile(t, filepath.Join(root, "plain.txt"), []byte("dirty\n"))
+				},
+				wantErr: `checkout would overwrite dirty path "plain.txt"`,
+			},
+			{
+				name: "dirty-filtered",
+				mutate: func(t *testing.T, _ *Repository, root string) {
+					writeFile(t, filepath.Join(root, "crlf.txt"), []byte("dirty\r\n"))
+				},
+				wantErr: `checkout would overwrite dirty path "crlf.txt"`,
+			},
+			{
+				name: "dirty-utf16",
+				mutate: func(t *testing.T, _ *Repository, root string) {
+					writeFile(t, filepath.Join(root, "utf16.txt"), []byte{'x', 0, '\n', 0})
+				},
+				wantErr: `checkout would overwrite dirty path "utf16.txt"`,
+			},
+			{
+				name: "invalid-utf16-worktree-comparison",
+				mutate: func(t *testing.T, _ *Repository, root string) {
+					writeFile(t, filepath.Join(root, "utf16.txt"), []byte("odd"))
+				},
+				wantErr: `checkout would overwrite dirty path "utf16.txt"`,
+			},
+			{
+				name: "invalid-boolean-worktree-encoding-attribute",
+				mutate: func(t *testing.T, _ *Repository, root string) {
+					writeFile(t, filepath.Join(root, ".gitattributes"), []byte("crlf.txt text eol=crlf\nutf16.txt working-tree-encoding -text\n"))
+				},
+				wantErr: "true/false and empty assignments are unsupported",
+			},
+			{
+				name: "dirty-filemode-enforced",
+				mutate: func(t *testing.T, repo *Repository, root string) {
+					if err := repo.SetLocalConfig("core.filemode", "true"); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(filepath.Join(root, "plain.txt"), 0755); err != nil {
+						t.Fatal(err)
+					}
+				},
+				wantErr: `checkout would overwrite dirty mode at "plain.txt"`,
+			},
+			{
+				name: "dirty-filemode-ignored-when-false",
+				mutate: func(t *testing.T, repo *Repository, root string) {
+					if err := repo.SetLocalConfig("core.filemode", "false"); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(filepath.Join(root, "plain.txt"), 0755); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "refreshed-worktree-gitattributes-external-clean-filter",
+				mutate: func(t *testing.T, repo *Repository, root string) {
+					// Prime attribute cache first via a read-only validation call, then
+					// add an external clean filter in worktree .gitattributes so only the
+					// hoisted attribute flush in planSparseIndexWithDiff detects it.
+					if err := repo.ValidateWorktreePaths([]string{"plain.txt"}); err != nil {
+						t.Fatal(err)
+					}
+					if err := repo.SetLocalConfig("filter.custom.clean", "never-run"); err != nil {
+						t.Fatal(err)
+					}
+					writeFile(t, filepath.Join(root, ".gitattributes"), []byte("plain.txt filter=custom\ncrlf.txt text eol=crlf\nutf16.txt working-tree-encoding=UTF-16LE -text\n"))
+				},
+				wantErr: "external filter",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				repo, root := fixture(t, false)
+				base := commitFiles(t, repo, ID{}, map[string]string{
+					".gitattributes": "crlf.txt text eol=crlf\nutf16.txt working-tree-encoding=UTF-16LE -text\n",
+					"plain.txt":      "base-plain\n",
+					"crlf.txt":       "line1\n",
+					"utf16.txt":      "hello\n",
+					"ours.txt":       "base-ours\n",
+				})
+				ours := commitFiles(t, repo, base, map[string]string{"ours.txt": "ours\n"})
+				theirs := commitFiles(t, repo, base, map[string]string{
+					"plain.txt": "theirs-plain\n",
+					"crlf.txt":  "line2\n",
+					"utf16.txt": "world\n",
+				})
+				publish(t, repo, "refs/heads/main", ours, ID{})
+				checkoutInitial(t, repo, ours)
+
+				tc.mutate(t, repo, root)
+				_, err := repo.MergeCleanIntoIndex(theirs)
+				if tc.wantErr == "" {
+					if err != nil {
+						t.Fatalf("unexpected error: %v", err)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("got err=%v, want substring %q", err, tc.wantErr)
+				}
+			})
+		}
+	})
 }
