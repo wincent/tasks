@@ -105,12 +105,12 @@ func TestIndexFlagHelpersAndGitInterop(t *testing.T) {
 
 	SetAssumeValid(t, repo, "a.txt", true)
 	SetSkipWorktree(t, repo, "b.txt", true)
-	audit, err := repo.AuditIndex()
+	changes, audit, err := repo.StatusAndIndexAudit(false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !audit.HasAssumeValid || audit.AssumeValidPath != "a.txt" || !audit.HasSkipWorktree {
-		t.Fatalf("AuditIndex = %+v, want assume-valid on a.txt and skip-worktree", audit)
+	if len(changes) != 0 || !audit.HasAssumeValid || audit.AssumeValidPath != "a.txt" || !audit.HasSkipWorktree {
+		t.Fatalf("StatusAndIndexAudit = changes=%+v audit=%+v, want clean with assume-valid on a.txt and skip-worktree", changes, audit)
 	}
 	if got := testutil.RunGit(t, root, "ls-files", "-v"); got != "h a.txt\nS b.txt" {
 		t.Fatalf("git ls-files -v = %q, want %q", got, "h a.txt\nS b.txt")
@@ -118,22 +118,22 @@ func TestIndexFlagHelpersAndGitInterop(t *testing.T) {
 
 	SetAssumeValid(t, repo, "a.txt", false)
 	SetSkipWorktree(t, repo, "b.txt", false)
-	audit, err = repo.AuditIndex()
+	changes, audit, err = repo.StatusAndIndexAudit(false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if audit != (git.IndexAudit{}) {
-		t.Fatalf("AuditIndex after clearing flags = %+v, want empty", audit)
+	if len(changes) != 0 || audit != (git.IndexAudit{}) {
+		t.Fatalf("StatusAndIndexAudit after clearing flags = changes=%+v audit=%+v, want empty", changes, audit)
 	}
 
-	// Verify real `git update-index` produces the same flags observed by AuditIndex.
+	// Verify real `git update-index` produces the same flags observed by StatusAndIndexAudit.
 	testutil.RunGit(t, root, "update-index", "--assume-unchanged", "a.txt")
 	testutil.RunGit(t, root, "update-index", "--skip-worktree", "b.txt")
-	audit, err = repo.AuditIndex()
+	changes, audit, err = repo.StatusAndIndexAudit(false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !audit.HasAssumeValid || audit.AssumeValidPath != "a.txt" || !audit.HasSkipWorktree {
-		t.Fatalf("AuditIndex after git update-index = %+v, want assume-valid on a.txt and skip-worktree", audit)
+	if len(changes) != 0 || !audit.HasAssumeValid || audit.AssumeValidPath != "a.txt" || !audit.HasSkipWorktree {
+		t.Fatalf("StatusAndIndexAudit after git update-index = changes=%+v audit=%+v, want clean with assume-valid on a.txt and skip-worktree", changes, audit)
 	}
 }

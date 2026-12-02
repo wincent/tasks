@@ -614,14 +614,6 @@ func TestValidateIndexSingleApply(t *testing.T) {
 		_, err := repo.IndexEntries()
 		return err
 	})
-	checkSingle("FlaggedIndexEntries", func() error {
-		_, err := repo.FlaggedIndexEntries()
-		return err
-	})
-	checkSingle("AuditIndex", func() error {
-		_, err := repo.AuditIndex()
-		return err
-	})
 	checkSingle("ValidateWorktreePaths", func() error {
 		return repo.ValidateWorktreePaths([]string{"content.txt"})
 	})

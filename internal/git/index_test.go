@@ -249,7 +249,7 @@ func TestSafeCheckoutPreservesDirtyAndIgnoredFiles(t *testing.T) {
 	}
 }
 
-func TestFlaggedIndexEntriesFiltersCleanEntries(t *testing.T) {
+func TestStatusPathsAndFlaggedIndexFiltersCleanEntries(t *testing.T) {
 	t.Parallel()
 	r, _ := fixture(t, false)
 	blob, err := r.WriteBlob([]byte("fixture"))
@@ -268,12 +268,12 @@ func TestFlaggedIndexEntriesFiltersCleanEntries(t *testing.T) {
 	}
 	indexPath := sparseIndexFixture(t, r, cleanEntries)
 	before := testutil.ReadFile(t, indexPath)
-	flagged, err := r.FlaggedIndexEntries()
-	if err != nil || len(flagged) != 0 {
-		t.Fatalf("clean FlaggedIndexEntries: %+v %v", flagged, err)
+	changes, flagged, err := r.StatusPathsAndFlaggedIndex(nil, true)
+	if err != nil || len(changes) != 0 || len(flagged) != 0 {
+		t.Fatalf("clean StatusPathsAndFlaggedIndex: changes=%+v flagged=%+v err=%v", changes, flagged, err)
 	}
 	if !bytes.Equal(before, testutil.ReadFile(t, indexPath)) {
-		t.Fatal("FlaggedIndexEntries modified index bytes")
+		t.Fatal("StatusPathsAndFlaggedIndex modified index bytes")
 	}
 
 	// Mixed index with > 64 flagged entries exercises the overflow allocation
@@ -298,23 +298,26 @@ func TestFlaggedIndexEntriesFiltersCleanEntries(t *testing.T) {
 		want = append(want, entry)
 	}
 	sparseIndexFixture(t, r, mixed)
-	flagged, err = r.FlaggedIndexEntries()
+	changes, flagged, err = r.StatusPathsAndFlaggedIndex(nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(changes) != 0 {
+		t.Fatalf("empty paths StatusPathsAndFlaggedIndex returned changes: %+v", changes)
+	}
 	if !reflect.DeepEqual(flagged, want) {
-		t.Fatalf("FlaggedIndexEntries got %d entries, want %d\ngot:  %+v\nwant: %+v", len(flagged), len(want), flagged[:min(3, len(flagged))], want[:min(3, len(want))])
+		t.Fatalf("StatusPathsAndFlaggedIndex got %d entries, want %d\ngot:  %+v\nwant: %+v", len(flagged), len(want), flagged[:min(3, len(flagged))], want[:min(3, len(want))])
 	}
 }
 
-func TestAuditIndexReportsFlagsAndGitlinks(t *testing.T) {
+func TestStatusAndIndexAuditReportsFlagsAndGitlinks(t *testing.T) {
 	t.Parallel()
 	r, _ := fixture(t, false)
 
 	// Missing index on unborn repo reports an empty audit without error.
-	audit, err := r.AuditIndex()
-	if err != nil || audit != (IndexAudit{}) {
-		t.Fatalf("missing index AuditIndex = %+v, %v; want zero", audit, err)
+	changes, audit, err := r.StatusAndIndexAudit(false)
+	if err != nil || len(changes) != 0 || audit != (IndexAudit{}) {
+		t.Fatalf("missing index StatusAndIndexAudit = changes=%+v audit=%+v err=%v; want zero", changes, audit, err)
 	}
 
 	blob, err := r.WriteBlob([]byte("fixture"))
@@ -334,20 +337,22 @@ func TestAuditIndexReportsFlagsAndGitlinks(t *testing.T) {
 	}
 	indexPath := sparseIndexFixture(t, r, cleanEntries)
 	before := testutil.ReadFile(t, indexPath)
-	audit, err = r.AuditIndex()
+	_, audit, err = r.StatusAndIndexAudit(false)
 	if err != nil || audit != (IndexAudit{}) {
-		t.Fatalf("clean AuditIndex = %+v, %v; want zero", audit, err)
+		t.Fatalf("clean StatusAndIndexAudit = %+v, %v; want zero", audit, err)
 	}
 	if !bytes.Equal(before, testutil.ReadFile(t, indexPath)) {
-		t.Fatal("AuditIndex modified index bytes")
+		t.Fatal("StatusAndIndexAudit modified index bytes")
 	}
 
 	// Individual flags and gitlinks are reported accurately without leaking into
-	// unrelated fields.
+	// unrelated fields, while intent-to-add and conflict entries surface via changes.
 	cases := []struct {
-		name    string
-		entries []IndexEntry
-		want    IndexAudit
+		name           string
+		entries        []IndexEntry
+		wantAudit      IndexAudit
+		wantChanged    []string
+		wantConflicted []string
 	}{
 		{
 			name: "assume-valid-first-path",
@@ -356,7 +361,7 @@ func TestAuditIndexReportsFlagsAndGitlinks(t *testing.T) {
 				{Path: "b-first-assumed.txt", ID: blob, Mode: 0100644, AssumeValid: true},
 				{Path: "c-second-assumed.txt", ID: blob, Mode: 0100644, AssumeValid: true},
 			},
-			want: IndexAudit{HasAssumeValid: true, AssumeValidPath: "b-first-assumed.txt"},
+			wantAudit: IndexAudit{HasAssumeValid: true, AssumeValidPath: "b-first-assumed.txt"},
 		},
 		{
 			name: "skip-worktree",
@@ -364,7 +369,7 @@ func TestAuditIndexReportsFlagsAndGitlinks(t *testing.T) {
 				{Path: "a-clean.txt", ID: blob, Mode: 0100644},
 				{Path: "b-skipped.txt", ID: blob, Mode: 0100644, SkipWorktree: true},
 			},
-			want: IndexAudit{HasSkipWorktree: true},
+			wantAudit: IndexAudit{HasSkipWorktree: true},
 		},
 		{
 			name: "intent-to-add",
@@ -372,7 +377,8 @@ func TestAuditIndexReportsFlagsAndGitlinks(t *testing.T) {
 				{Path: "a-clean.txt", ID: blob, Mode: 0100644},
 				{Path: "b-intent.txt", ID: blob, Mode: 0100644, IntentToAdd: true},
 			},
-			want: IndexAudit{HasIntentToAdd: true},
+			wantAudit:   IndexAudit{},
+			wantChanged: []string{"b-intent.txt"},
 		},
 		{
 			name: "conflict-stage",
@@ -380,7 +386,8 @@ func TestAuditIndexReportsFlagsAndGitlinks(t *testing.T) {
 				{Path: "a-clean.txt", ID: blob, Mode: 0100644},
 				{Path: "b-conflict.txt", ID: blob, Mode: 0100644, Stage: 2},
 			},
-			want: IndexAudit{HasConflicts: true},
+			wantAudit:      IndexAudit{},
+			wantConflicted: []string{"b-conflict.txt"},
 		},
 		{
 			name: "gitlink",
@@ -388,7 +395,7 @@ func TestAuditIndexReportsFlagsAndGitlinks(t *testing.T) {
 				{Path: "a-clean.txt", ID: blob, Mode: 0100644},
 				{Path: "submod", ID: subCommit, Mode: 0160000},
 			},
-			want: IndexAudit{HasGitlink: true},
+			wantAudit: IndexAudit{HasGitlink: true},
 		},
 		{
 			name: "combined",
@@ -401,24 +408,38 @@ func TestAuditIndexReportsFlagsAndGitlinks(t *testing.T) {
 				{Path: "e-skipped.txt", ID: blob, Mode: 0100644, SkipWorktree: true},
 				{Path: "f-submod", ID: subCommit, Mode: 0160000},
 			},
-			want: IndexAudit{
+			wantAudit: IndexAudit{
 				HasAssumeValid:  true,
 				AssumeValidPath: "b-assumed.txt",
 				HasSkipWorktree: true,
-				HasIntentToAdd:  true,
-				HasConflicts:    true,
 				HasGitlink:      true,
 			},
+			wantChanged:    []string{"d-intent.txt"},
+			wantConflicted: []string{"c-conflict.txt"},
 		},
 	}
 	for _, tc := range cases {
 		sparseIndexFixture(t, r, tc.entries)
-		got, err := r.AuditIndex()
+		gotChanges, gotAudit, err := r.StatusAndIndexAudit(false)
 		if err != nil {
-			t.Fatalf("%s: AuditIndex error: %v", tc.name, err)
+			t.Fatalf("%s: StatusAndIndexAudit error: %v", tc.name, err)
 		}
-		if got != tc.want {
-			t.Fatalf("%s: AuditIndex = %+v, want %+v", tc.name, got, tc.want)
+		if gotAudit != tc.wantAudit {
+			t.Fatalf("%s: StatusAndIndexAudit = %+v, want %+v", tc.name, gotAudit, tc.wantAudit)
+		}
+		changeByPath := make(map[string]Status, len(gotChanges))
+		for _, ch := range gotChanges {
+			changeByPath[ch.Path] = ch.Status
+		}
+		for _, path := range tc.wantChanged {
+			if changeByPath[path] == 0 {
+				t.Fatalf("%s: StatusAndIndexAudit missing change for %q in %+v", tc.name, path, gotChanges)
+			}
+		}
+		for _, path := range tc.wantConflicted {
+			if changeByPath[path]&Conflicted == 0 {
+				t.Fatalf("%s: StatusAndIndexAudit missing Conflicted for %q in %+v", tc.name, path, gotChanges)
+			}
 		}
 	}
 
@@ -430,9 +451,9 @@ func TestAuditIndexReportsFlagsAndGitlinks(t *testing.T) {
 	if err := os.Rename(replacement, indexPath); err != nil {
 		t.Fatal(err)
 	}
-	audit, err = r.AuditIndex()
+	_, audit, err = r.StatusAndIndexAudit(false)
 	if err != nil || audit != (IndexAudit{}) {
-		t.Fatalf("post-replacement AuditIndex = %+v, %v; want zero", audit, err)
+		t.Fatalf("post-replacement StatusAndIndexAudit = %+v, %v; want zero", audit, err)
 	}
 }
 
@@ -880,10 +901,10 @@ func TestRepositoryValidateIndexFormatCache(t *testing.T) {
 	cache := &indexFormatCache{now: func() time.Time { return now }}
 	r.indexCache = cache
 
-	// Once settled past RacyStatMargin, AuditIndex populates the cache on its
+	// Once settled past RacyStatMargin, IndexEntries populates the cache on its
 	// first read and reuses the entry on subsequent calls.
-	if _, err := r.AuditIndex(); err != nil {
-		t.Fatalf("settled AuditIndex: %v", err)
+	if _, err := r.IndexEntries(); err != nil {
+		t.Fatalf("settled IndexEntries: %v", err)
 	}
 	cache.mu.Lock()
 	cached, ok := cache.entries[canonical]
@@ -893,16 +914,16 @@ func TestRepositoryValidateIndexFormatCache(t *testing.T) {
 		t.Fatalf("indexFormatCache missing or mismatched entry for %s: ok=%v reads=%d", canonical, ok, reads)
 	}
 
-	// Repeated AuditIndex succeeds with the cached entry intact and no reread.
-	if _, err := r.AuditIndex(); err != nil {
-		t.Fatalf("cached AuditIndex: %v", err)
+	// Repeated IndexEntries succeeds with the cached entry intact and no reread.
+	if _, err := r.IndexEntries(); err != nil {
+		t.Fatalf("cached IndexEntries: %v", err)
 	}
 	cache.mu.Lock()
 	cached, ok = cache.entries[canonical]
 	reads = cache.reads
 	cache.mu.Unlock()
 	if !ok || !state.SameVersion(cached, info) || reads != 1 {
-		t.Fatalf("cached AuditIndex changed cache state for %s: ok=%v reads=%d", canonical, ok, reads)
+		t.Fatalf("cached IndexEntries changed cache state for %s: ok=%v reads=%d", canonical, ok, reads)
 	}
 
 	// Replacing the index with an unsupported format immediately fails and
@@ -917,8 +938,8 @@ func TestRepositoryValidateIndexFormatCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = testutil.SettledAfter(badInfo, state.RacyStatMargin)
-	if _, err := r.AuditIndex(); err == nil || !strings.Contains(err.Error(), "sparse Git index") {
-		t.Fatalf("unsupported index AuditIndex err = %v, want sparse Git index error", err)
+	if _, err := r.IndexEntries(); err == nil || !strings.Contains(err.Error(), "sparse Git index") {
+		t.Fatalf("unsupported index IndexEntries err = %v, want sparse Git index error", err)
 	}
 	cache.mu.Lock()
 	_, stillCached := cache.entries[canonical]

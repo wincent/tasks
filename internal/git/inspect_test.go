@@ -2230,7 +2230,7 @@ func TestStatusAndIndexFlagsScopedAndFresh(t *testing.T) {
 	}
 
 	// Atomically replacing the on-disk index while the handle stays open is
-	// immediately visible to StatusAndIndexFlags and FlaggedIndexEntries.
+	// immediately visible to StatusAndIndexFlags.
 	replacement := filepath.Join(filepath.Dir(indexPath), "replacement-index")
 	testutil.WriteFile(t, replacement, before)
 	if err := r.EditIndexFile(replacement, ID{}, []TreeEdit{{Path: "clean.txt", ID: otherBlob, Mode: 0100644}}); err != nil {
@@ -2320,8 +2320,6 @@ func TestStatusAndIndexAuditSinglePassFreshAndReadOnly(t *testing.T) {
 		HasAssumeValid:  true,
 		AssumeValidPath: "assumed.txt",
 		HasSkipWorktree: true,
-		HasIntentToAdd:  true,
-		HasConflicts:    true,
 		HasGitlink:      true,
 	}
 	changesFalse, auditFalse, err := r.StatusAndIndexAudit(false)
@@ -2330,6 +2328,16 @@ func TestStatusAndIndexAuditSinglePassFreshAndReadOnly(t *testing.T) {
 	}
 	if auditFalse != wantAudit {
 		t.Fatalf("StatusAndIndexAudit(false) audit = %+v, want %+v", auditFalse, wantAudit)
+	}
+	changeByPath := make(map[string]Status, len(changesFalse))
+	for _, ch := range changesFalse {
+		changeByPath[ch.Path] = ch.Status
+	}
+	if changeByPath["conflict.txt"]&Conflicted == 0 {
+		t.Fatalf("StatusAndIndexAudit(false) missing Conflicted for conflict.txt: %+v", changesFalse)
+	}
+	if changeByPath["intent.txt"] == 0 {
+		t.Fatalf("StatusAndIndexAudit(false) missing change for intent.txt: %+v", changesFalse)
 	}
 	statusFalse, err := r.Status(false)
 	if err != nil {
@@ -2616,12 +2624,11 @@ func TestStatusPathsAndFlaggedIndexSinglePassFreshAndReadOnly(t *testing.T) {
 		}
 	}
 
-	wantFlagged, err := r.FlaggedIndexEntries()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(wantFlagged) != 4 {
-		t.Fatalf("expected 4 flagged index entries, got %+v", wantFlagged)
+	wantFlagged := []IndexEntry{
+		{Path: "assumed.txt", ID: blob, Mode: 0100644, AssumeValid: true},
+		{Path: "conflict.txt", ID: blob, Mode: 0100644, Stage: 2},
+		{Path: "intent.txt", ID: blob, Mode: 0100644, IntentToAdd: true},
+		{Path: "skipped.txt", ID: blob, Mode: 0100644, SkipWorktree: true},
 	}
 
 	// Empty path slice skips status/directory scanning while still returning
