@@ -9,6 +9,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/wincent/tasks/internal/terminal"
 )
 
 const HistoryLines = 40
@@ -75,7 +77,7 @@ func (r Renderer) markdown(value any) string {
 }
 func (r Renderer) preview(text string) string {
 	if strings.IndexByte(text, 0x1b) >= 0 {
-		text = Safe(text)
+		text = terminal.Plain(text)
 	}
 	lines := strings.SplitN(text, "\n", 4)
 	truncated := len(lines) > 3
@@ -182,6 +184,10 @@ func truth(value any) bool {
 		return v
 	case string:
 		return v != ""
+	case int:
+		return v != 0
+	case int64:
+		return v != 0
 	case float64:
 		return v != 0
 	case json.Number:
@@ -278,11 +284,13 @@ func (r Renderer) Entry(value any) string {
 			timestamp = message["timestamp"]
 		}
 	}
-	if timestamp != nil {
-		heading, rest, ok := strings.Cut(body, "\n")
-		body = heading + " " + r.paint(timestamp, "2")
-		if ok {
-			body += "\n" + rest
+	if truth(timestamp) {
+		if rendered := Safe(timestamp); rendered != "" {
+			heading, rest, ok := strings.Cut(body, "\n")
+			body = heading + " " + r.paintSafe(rendered, "2")
+			if ok {
+				body += "\n" + rest
+			}
 		}
 	}
 	return strings.TrimRightFunc(body, unicode.IsSpace)

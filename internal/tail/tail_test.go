@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/wincent/tasks/internal/terminal"
 )
 
 func record(role, text string) string {
@@ -384,6 +386,7 @@ func TestRendererSafetyVisibilityAndPreview(t *testing.T) {
 		{"three-hundred-multibyte", false, strings.Repeat("雪", 300), strings.Repeat("雪", 300)},
 		{"three-hundred-one-multibyte", false, strings.Repeat("雪", 301), strings.Repeat("雪", 300) + "\n[… 1 characters omitted]"},
 		{"color-footer", true, "a\nb\nc\nd", "a\nb\nc\x1b[2m\n[… 2 characters omitted]\x1b[0m"},
+		{"strip-full-ansi-before-count", true, "\x1b[2;35m[thinking]\x1b[0m\nline2\nline3\nline4", "[thinking]\nline2\nline3\x1b[2m\n[… 6 characters omitted]\x1b[0m"},
 		{"many-lines", false, "l1\nl2\nl3" + strings.Repeat("\nmore", 5000), "l1\nl2\nl3\n[… 25000 characters omitted]"},
 	} {
 		t.Run("preview-"+tc.name, func(t *testing.T) {
@@ -434,33 +437,51 @@ func assertBalancedANSI(t *testing.T, rendered string) {
 func TestRendererColorToolResultPreviewNoBrokenANSI(t *testing.T) {
 	t.Parallel()
 	color := Renderer{Color: true}
+	plain := Renderer{Color: false}
 	cases := []struct {
-		name    string
-		content []any
+		name      string
+		content   []any
+		truncated bool
 	}{
 		{
-			name: "thinking-mid-escape",
+			name: "thinking-short",
+			content: []any{
+				map[string]any{"type": "thinking", "thinking": "visible thought"},
+			},
+		},
+		{
+			name: "toolCall-short",
+			content: []any{
+				map[string]any{"type": "toolCall", "name": "bash", "arguments": map[string]any{"command": "echo hi"}},
+			},
+		},
+		{
+			name:      "thinking-mid-escape",
+			truncated: true,
 			content: []any{
 				map[string]any{"type": "text", "text": strings.Repeat("a", 295)},
 				map[string]any{"type": "thinking", "thinking": strings.Repeat("t", 40)},
 			},
 		},
 		{
-			name: "thinking-unclosed-reset",
+			name:      "thinking-unclosed-reset",
+			truncated: true,
 			content: []any{
 				map[string]any{"type": "text", "text": strings.Repeat("a", 285)},
 				map[string]any{"type": "thinking", "thinking": strings.Repeat("t", 40)},
 			},
 		},
 		{
-			name: "toolCall-mid-escape",
+			name:      "toolCall-mid-escape",
+			truncated: true,
 			content: []any{
 				map[string]any{"type": "text", "text": strings.Repeat("a", 295)},
 				map[string]any{"type": "toolCall", "name": "bash", "arguments": map[string]any{"command": "echo hi"}},
 			},
 		},
 		{
-			name: "toolCall-unclosed-reset",
+			name:      "toolCall-unclosed-reset",
+			truncated: true,
 			content: []any{
 				map[string]any{"type": "toolCall", "name": strings.Repeat("n", 300), "arguments": map[string]any{"command": "echo hi"}},
 			},
@@ -478,18 +499,30 @@ func TestRendererColorToolResultPreviewNoBrokenANSI(t *testing.T) {
 				},
 			}
 			got := color.Entry(entry)
+			wantPlain := plain.Entry(entry)
 			assertBalancedANSI(t, got)
+			if stripped := terminal.Plain(got); stripped != wantPlain {
+				t.Fatalf("Plain(color.Entry) = %q, want %q", stripped, wantPlain)
+			}
 			wantHeading := "\x1b[32m[result nested: ok]\x1b[0m\n"
 			if !strings.HasPrefix(got, wantHeading) {
 				t.Fatalf("missing colored heading in %q", got)
 			}
-			if !strings.Contains(got, "\x1b[2m\n[… ") || !strings.HasSuffix(got, " characters omitted]\x1b[0m") {
-				t.Fatalf("missing colored truncation footer in %q", got)
-			}
 			body := strings.TrimPrefix(got, wantHeading)
-			footerStart := strings.LastIndex(body, "\x1b[2m\n[… ")
-			if strings.ContainsRune(body[:footerStart], '\x1b') {
-				t.Fatalf("preview body retained raw ESC byte: %q", body[:footerStart])
+			if tc.truncated {
+				if !strings.Contains(got, "\x1b[2m\n[… ") || !strings.HasSuffix(got, " characters omitted]\x1b[0m") {
+					t.Fatalf("missing colored truncation footer in %q", got)
+				}
+				footerStart := strings.LastIndex(body, "\x1b[2m\n[… ")
+				body = body[:footerStart]
+			}
+			if strings.ContainsRune(body, '\x1b') {
+				t.Fatalf("preview body retained raw ESC byte: %q", body)
+			}
+			for _, fragment := range []string{"[2;35m", "[1;33m", "[0m"} {
+				if strings.Contains(body, fragment) {
+					t.Fatalf("preview body leaked CSI fragment %q: %q", fragment, body)
+				}
 			}
 		})
 	}
@@ -521,6 +554,102 @@ func TestRendererRecordMatrix(t *testing.T) {
 		}
 		if got := (Renderer{}).Entry(entry); got != test.want {
 			t.Fatalf("%s: %q != %q", test.input, got, test.want)
+		}
+	}
+}
+
+func TestRendererFalsyTimestampsOmitted(t *testing.T) {
+	t.Parallel()
+	falsyJSON := []string{`""`, `0`, `0.0`, `false`, `null`, `[]`, `{}`}
+	records := []struct {
+		name      string
+		template  string
+		wantPlain string
+		wantColor string
+	}{
+		{
+			name:      "model_change",
+			template:  `{"type":"model_change","timestamp":%s,"provider":"vendor","modelId":"model"}`,
+			wantPlain: "[model] vendor/model",
+			wantColor: "\x1b[2m[model]\x1b[0m vendor/model",
+		},
+		{
+			name:      "compaction",
+			template:  `{"type":"compaction","timestamp":%s,"summary":"compact"}`,
+			wantPlain: "[compaction]\ncompact",
+			wantColor: "\x1b[1;36m[compaction]\x1b[0m\ncompact",
+		},
+		{
+			name:      "branch_summary",
+			template:  `{"type":"branch_summary","timestamp":%s,"summary":"branch"}`,
+			wantPlain: "[branch_summary]\nbranch",
+			wantColor: "\x1b[1;36m[branch_summary]\x1b[0m\nbranch",
+		},
+		{
+			name:      "thinking_level_change",
+			template:  `{"type":"thinking_level_change","timestamp":%s,"thinkingLevel":"high"}`,
+			wantPlain: "[thinking level] high",
+			wantColor: "\x1b[2m[thinking level]\x1b[0m high",
+		},
+		{
+			name:      "message-falsy-outer-no-inner",
+			template:  `{"type":"message","timestamp":%s,"message":{"role":"assistant","content":"text"}}`,
+			wantPlain: "[assistant]\ntext",
+			wantColor: "\x1b[1;36m[assistant]\x1b[0m\ntext",
+		},
+		{
+			name:      "message-falsy-inner",
+			template:  `{"type":"message","message":{"role":"assistant","timestamp":%s,"content":"text"}}`,
+			wantPlain: "[assistant]\ntext",
+			wantColor: "\x1b[1;36m[assistant]\x1b[0m\ntext",
+		},
+	}
+	for _, rec := range records {
+		for _, ts := range falsyJSON {
+			input := fmt.Sprintf(rec.template, ts)
+			entry, err := decode([]byte(input))
+			if err != nil {
+				t.Fatalf("%s (%s): %v", rec.name, ts, err)
+			}
+			if got := (Renderer{Color: false}).Entry(entry); got != rec.wantPlain {
+				t.Fatalf("%s (%s) plain = %q, want %q", rec.name, ts, got, rec.wantPlain)
+			}
+			gotColor := (Renderer{Color: true}).Entry(entry)
+			assertBalancedANSI(t, gotColor)
+			if gotColor != rec.wantColor {
+				t.Fatalf("%s (%s) color = %q, want %q", rec.name, ts, gotColor, rec.wantColor)
+			}
+		}
+	}
+
+	// Go-constructed maps with int(0), float64(0), "", and control-only timestamps.
+	for _, ts := range []any{"", 0, int64(0), float64(0), "\x00"} {
+		entry := map[string]any{
+			"type":      "model_change",
+			"timestamp": ts,
+			"provider":  "vendor",
+			"modelId":   "model",
+		}
+		if got := (Renderer{Color: false}).Entry(entry); got != "[model] vendor/model" {
+			t.Fatalf("map timestamp %#v plain = %q", ts, got)
+		}
+		if got := (Renderer{Color: true}).Entry(entry); got != "\x1b[2m[model]\x1b[0m vendor/model" {
+			t.Fatalf("map timestamp %#v color = %q", ts, got)
+		}
+	}
+
+	// Falsy outer timestamp falls back to truthy inner message timestamp.
+	for _, ts := range []string{`""`, `0`} {
+		input := fmt.Sprintf(`{"type":"message","timestamp":%s,"message":{"role":"assistant","timestamp":"inner","content":"text"}}`, ts)
+		entry, err := decode([]byte(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := (Renderer{Color: false}).Entry(entry); got != "[assistant] inner\ntext" {
+			t.Fatalf("fallback (%s) plain = %q", ts, got)
+		}
+		if got := (Renderer{Color: true}).Entry(entry); got != "\x1b[1;36m[assistant]\x1b[0m \x1b[2minner\x1b[0m\ntext" {
+			t.Fatalf("fallback (%s) color = %q", ts, got)
 		}
 	}
 }
