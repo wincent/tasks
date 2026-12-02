@@ -73,6 +73,340 @@ func TestEditTreeLeavesIndexAndWorktreeUntouched(t *testing.T) {
 	}
 }
 
+func TestEditTreeNestedOperationsAndPruning(t *testing.T) {
+	t.Parallel()
+	const emptyTreeHex = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+	r, _ := fixture(t, false)
+	blobA, err := r.WriteBlob([]byte("alpha\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobB, err := r.WriteBlob([]byte("beta\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobC, err := r.WriteBlob([]byte("gamma\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignCommit := ID{0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+
+	commitTreeRev := func(tree ID, parents ...ID) ID {
+		t.Helper()
+		rev, err := r.WriteCommit(tree, parents, testSignature, testSignature, "step\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rev
+	}
+	assertEntry := func(rev ID, path string, wantID ID, wantMode uint32) {
+		t.Helper()
+		entry, err := r.Entry(rev, path)
+		if err != nil {
+			t.Fatalf("Entry(%q): %v", path, err)
+		}
+		if entry.ID != wantID || entry.Mode != wantMode {
+			t.Fatalf("Entry(%q) = %+v, want ID=%s Mode=%o", path, entry, wantID, wantMode)
+		}
+	}
+	assertAbsent := func(rev ID, path string) {
+		t.Helper()
+		if entry, err := r.Entry(rev, path); !HasCode(err, NotFound) {
+			t.Fatalf("Entry(%q) = %+v, %v; want NotFound", path, entry, err)
+		}
+	}
+
+	// Deleting a missing path from an empty base produces the empty tree.
+	emptyDel, err := r.EditTree(ID{}, []TreeEdit{{Path: "no/such/file.txt", Mode: 0}})
+	if err != nil || emptyDel.String() != emptyTreeHex {
+		t.Fatalf("delete on empty base = %s, %v; want %s", emptyDel, err, emptyTreeHex)
+	}
+
+	// Build a multi-level tree from scratch, including executable, symlink, and
+	// a gitlink whose commit OID does not exist in this repository's ODB.
+	tree1, err := r.EditTree(ID{}, []TreeEdit{
+		{Path: "root.txt", ID: blobA, Mode: 0100644},
+		{Path: "Case.md", ID: blobA, Mode: 0100644},
+		{Path: "a/b/c/only.txt", ID: blobA, Mode: 0100644},
+		{Path: "a/keep/stay.txt", ID: blobA, Mode: 0100644},
+		{Path: "x/y/one.txt", ID: blobA, Mode: 0100644},
+		{Path: "x/y/two.txt", ID: blobB, Mode: 0100755},
+		{Path: "submod", ID: foreignCommit, Mode: 0160000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev1 := commitTreeRev(tree1)
+	assertEntry(rev1, "root.txt", blobA, 0100644)
+	assertEntry(rev1, "a/b/c/only.txt", blobA, 0100644)
+	assertEntry(rev1, "a/keep/stay.txt", blobA, 0100644)
+	assertEntry(rev1, "x/y/one.txt", blobA, 0100644)
+	assertEntry(rev1, "x/y/two.txt", blobB, 0100755)
+	assertEntry(rev1, "submod", foreignCommit, 0160000)
+
+	// Nil edits and no-op edits preserve the exact base tree OID.
+	unchanged, err := r.EditTree(rev1, nil)
+	if err != nil || unchanged != tree1 {
+		t.Fatalf("EditTree(rev1, nil) = %s, %v; want %s", unchanged, err, tree1)
+	}
+	noopTree, err := r.EditTree(rev1, []TreeEdit{
+		{Path: "root.txt", ID: blobA, Mode: 0100644},
+		{Path: "missing.txt", Mode: 0},
+		{Path: "missing/nested.txt", Mode: 0},
+		// Deleting a directory path or a path underneath a file is a no-op.
+		{Path: "a", Mode: 0},
+		{Path: "a/keep", Mode: 0},
+		{Path: "root.txt/child", Mode: 0},
+	})
+	if err != nil || noopTree != tree1 {
+		t.Fatalf("no-op EditTree = %s, %v; want %s", noopTree, err, tree1)
+	}
+
+	// Overwrite content, change mode only, add nested file, do case-only rename,
+	// delete a file with a surviving sibling, and prune an emptied nested branch.
+	tree2, err := r.EditTree(rev1, []TreeEdit{
+		{Path: "x/y/one.txt", ID: blobC, Mode: 0100644},
+		{Path: "x/y/two.txt", ID: blobB, Mode: 0120000},
+		{Path: "newdir/deep/added.txt", ID: blobC, Mode: 0100755},
+		{Path: "Case.md", Mode: 0},
+		{Path: "case.md", ID: blobB, Mode: 0100644},
+		{Path: "a/b/c/only.txt", Mode: 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev2 := commitTreeRev(tree2, rev1)
+	assertEntry(rev2, "x/y/one.txt", blobC, 0100644)
+	assertEntry(rev2, "x/y/two.txt", blobB, 0120000)
+	assertEntry(rev2, "newdir/deep/added.txt", blobC, 0100755)
+	assertAbsent(rev2, "Case.md")
+	assertEntry(rev2, "case.md", blobB, 0100644)
+	// a/b/c and a/b must be pruned while a/keep/stay.txt survives.
+	assertAbsent(rev2, "a/b/c/only.txt")
+	assertAbsent(rev2, "a/b/c")
+	assertAbsent(rev2, "a/b")
+	assertEntry(rev2, "a/keep/stay.txt", blobA, 0100644)
+
+	// Atomic file -> directory replacement (both edit orders).
+	for _, edits := range [][]TreeEdit{
+		{{Path: "root.txt", Mode: 0}, {Path: "root.txt/nested.txt", ID: blobB, Mode: 0100644}},
+		{{Path: "root.txt/nested.txt", ID: blobB, Mode: 0100644}, {Path: "root.txt", Mode: 0}},
+	} {
+		replacedTree, err := r.EditTree(rev2, edits)
+		if err != nil {
+			t.Fatalf("file->dir replacement %+v: %v", edits, err)
+		}
+		replacedRev := commitTreeRev(replacedTree, rev2)
+		assertEntry(replacedRev, "root.txt/nested.txt", blobB, 0100644)
+	}
+
+	// Atomic directory -> file replacement when all files in the directory are deleted (both orders).
+	for _, edits := range [][]TreeEdit{
+		{{Path: "a/keep/stay.txt", Mode: 0}, {Path: "a", ID: blobC, Mode: 0100644}},
+		{{Path: "a", ID: blobC, Mode: 0100644}, {Path: "a/keep/stay.txt", Mode: 0}},
+	} {
+		replacedTree, err := r.EditTree(rev2, edits)
+		if err != nil {
+			t.Fatalf("dir->file replacement %+v: %v", edits, err)
+		}
+		replacedRev := commitTreeRev(replacedTree, rev2)
+		assertEntry(replacedRev, "a", blobC, 0100644)
+		assertAbsent(replacedRev, "a/keep/stay.txt")
+	}
+
+	// Deleting the last remaining file in a nested tree collapses all the way to the empty tree.
+	singleTree, err := r.EditTree(ID{}, []TreeEdit{{Path: "deep/nested/solo.txt", ID: blobA, Mode: 0100644}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	singleRev := commitTreeRev(singleTree)
+	emptiedTree, err := r.EditTree(singleRev, []TreeEdit{{Path: "deep/nested/solo.txt", Mode: 0}})
+	if err != nil || emptiedTree.String() != emptyTreeHex {
+		t.Fatalf("pruned to empty = %s, %v; want %s", emptiedTree, err, emptyTreeHex)
+	}
+}
+
+func TestEditTreeValidationAndConflicts(t *testing.T) {
+	t.Parallel()
+	r, _ := fixture(t, false)
+	blobA, err := r.WriteBlob([]byte("alpha\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobB, err := r.WriteBlob([]byte("beta\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseTree, err := r.EditTree(ID{}, []TreeEdit{
+		{Path: "file.txt", ID: blobA, Mode: 0100644},
+		{Path: "dir/one.txt", ID: blobA, Mode: 0100644},
+		{Path: "dir/two.txt", ID: blobA, Mode: 0100644},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := r.WriteCommit(baseTree, nil, testSignature, testSignature, "base\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	missingOID := ID{0x11, 0x22, 0x33, 0x44, 0x55}
+	cases := []struct {
+		name  string
+		edits []TreeEdit
+	}{
+		{"empty path", []TreeEdit{{Path: "", ID: blobA, Mode: 0100644}}},
+		{"leading slash", []TreeEdit{{Path: "/abs.txt", ID: blobA, Mode: 0100644}}},
+		{"trailing slash", []TreeEdit{{Path: "dir/", ID: blobA, Mode: 0100644}}},
+		{"empty segment", []TreeEdit{{Path: "a//b", ID: blobA, Mode: 0100644}}},
+		{"dot segment", []TreeEdit{{Path: "a/./b", ID: blobA, Mode: 0100644}}},
+		{"dotdot segment", []TreeEdit{{Path: "a/../b", ID: blobA, Mode: 0100644}}},
+		{"dotgit segment", []TreeEdit{{Path: ".git/config", ID: blobA, Mode: 0100644}}},
+		{"dotgit case-insensitive", []TreeEdit{{Path: "sub/.GIT/x", ID: blobA, Mode: 0100644}}},
+		{"nul byte", []TreeEdit{{Path: "a\x00b", ID: blobA, Mode: 0100644}}},
+		{"duplicate top-level", []TreeEdit{{Path: "dup.txt", ID: blobA, Mode: 0100644}, {Path: "dup.txt", ID: blobB, Mode: 0100644}}},
+		{"duplicate nested", []TreeEdit{{Path: "a/b.txt", ID: blobA, Mode: 0100644}, {Path: "a/b.txt", Mode: 0}}},
+		{"mode tree", []TreeEdit{{Path: "bad", ID: baseTree, Mode: 0040000}}},
+		{"mode invalid", []TreeEdit{{Path: "bad", ID: blobA, Mode: 0100600}}},
+		{"zero oid", []TreeEdit{{Path: "missing", ID: ID{}, Mode: 0100644}}},
+		{"missing oid", []TreeEdit{{Path: "missing", ID: missingOID, Mode: 0100644}}},
+		{"tree oid as blob", []TreeEdit{{Path: "wrong-type", ID: baseTree, Mode: 0100644}}},
+		{"commit oid as blob", []TreeEdit{{Path: "wrong-type", ID: base, Mode: 0100644}}},
+		{"conflict among edits file then child", []TreeEdit{
+			{Path: "conflict", ID: blobA, Mode: 0100644},
+			{Path: "conflict/child.txt", ID: blobB, Mode: 0100644},
+		}},
+		{"conflict among edits child then file", []TreeEdit{
+			{Path: "conflict/child.txt", ID: blobB, Mode: 0100644},
+			{Path: "conflict", ID: blobA, Mode: 0100644},
+		}},
+		{"conflict among edits file then deep child", []TreeEdit{
+			{Path: "conflict", ID: blobA, Mode: 0100644},
+			{Path: "conflict/a/b/c.txt", ID: blobB, Mode: 0100644},
+		}},
+		{"conflict among edits deep child then file", []TreeEdit{
+			{Path: "conflict/a/b/c.txt", ID: blobB, Mode: 0100644},
+			{Path: "conflict", ID: blobA, Mode: 0100644},
+		}},
+		{"conflict base file vs child", []TreeEdit{{Path: "file.txt/child.txt", ID: blobB, Mode: 0100644}}},
+		{"conflict base file vs deep child", []TreeEdit{{Path: "file.txt/a/b.txt", ID: blobB, Mode: 0100644}}},
+		{"conflict base dir vs file", []TreeEdit{{Path: "dir", ID: blobB, Mode: 0100644}}},
+		{"conflict base dir partially emptied vs file", []TreeEdit{
+			{Path: "dir/one.txt", Mode: 0},
+			{Path: "dir", ID: blobB, Mode: 0100644},
+		}},
+	}
+	for _, tc := range cases {
+		if _, err := r.EditTree(base, tc.edits); err == nil {
+			t.Fatalf("%s: expected error, got nil", tc.name)
+		}
+	}
+
+	// Missing base commit fails with both nil and non-nil edits.
+	if _, err := r.EditTree(missingOID, nil); err == nil {
+		t.Fatal("EditTree(missingBase, nil): expected error, got nil")
+	}
+	if _, err := r.EditTree(missingOID, []TreeEdit{{Path: "ok.txt", ID: blobA, Mode: 0100644}}); err == nil {
+		t.Fatal("EditTree(missingBase, edits): expected error, got nil")
+	}
+
+	// Closed repository returns ErrClosed.
+	paths, err := r.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed, err := Open(paths.GitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed.Close()
+	if _, err := closed.EditTree(base, nil); !errors.Is(err, ErrClosed) {
+		t.Fatalf("closed EditTree: got %v, want ErrClosed", err)
+	}
+}
+
+func TestEditTreeRetainsUntouchedSiblingSubtreesWithoutODBProbe(t *testing.T) {
+	t.Parallel()
+	r, _ := fixture(t, false)
+	blobA, err := r.WriteBlob([]byte("touched-v1\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobB, err := r.WriteBlob([]byte("touched-v2\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	untouchedBlob, err := r.WriteBlob([]byte("untouched-secret\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseTree, err := r.EditTree(ID{}, []TreeEdit{
+		{Path: "touched/file.txt", ID: blobA, Mode: 0100644},
+		{Path: "untouched/sub/secret.txt", ID: untouchedBlob, Mode: 0100644},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := r.WriteCommit(baseTree, nil, testSignature, testSignature, "seed\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	untouchedEntry, err := r.Entry(base, "untouched")
+	if err != nil || untouchedEntry.Mode != 0040000 {
+		t.Fatalf("untouched entry: %+v, %v", untouchedEntry, err)
+	}
+
+	// Remove the loose objects for the untouched subtree and its nested blob.
+	// Any index round-trip or full-tree ODB probe would fail here; targeted
+	// treebuilder updates must retain the untouched subtree OID without reading
+	// or probing it.
+	paths, err := r.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, oid := range []ID{untouchedEntry.ID, untouchedBlob} {
+		hex := oid.String()
+		objPath := filepath.Join(paths.GitDir, "objects", hex[:2], hex[2:])
+		if err := os.Remove(objPath); err != nil {
+			t.Fatalf("remove loose object %s: %v", objPath, err)
+		}
+	}
+
+	// Reopen repository to avoid any cached object handle in libgit2.
+	fresh, err := Open(paths.GitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+
+	updatedTree, err := fresh.EditTree(base, []TreeEdit{
+		{Path: "touched/file.txt", ID: blobB, Mode: 0100644},
+		{Path: "touched/added.txt", ID: blobA, Mode: 0100644},
+	})
+	if err != nil {
+		t.Fatalf("EditTree with missing untouched sibling objects: %v", err)
+	}
+	updatedRev, err := fresh.WriteCommit(updatedTree, []ID{base}, testSignature, testSignature, "update touched\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotUntouched, err := fresh.Entry(updatedRev, "untouched")
+	if err != nil || gotUntouched.ID != untouchedEntry.ID || gotUntouched.Mode != 0040000 {
+		t.Fatalf("untouched entry after edit = %+v, %v; want %+v", gotUntouched, err, untouchedEntry)
+	}
+	gotTouched, err := fresh.Entry(updatedRev, "touched/file.txt")
+	if err != nil || gotTouched.ID != blobB {
+		t.Fatalf("touched/file.txt = %+v, %v; want %s", gotTouched, err, blobB)
+	}
+	gotAdded, err := fresh.Entry(updatedRev, "touched/added.txt")
+	if err != nil || gotAdded.ID != blobA {
+		t.Fatalf("touched/added.txt = %+v, %v; want %s", gotAdded, err, blobA)
+	}
+}
+
 func TestIsolatedIndexPreservesUnrelatedStaging(t *testing.T) {
 	t.Parallel()
 	r, _ := fixture(t, false)
@@ -1201,5 +1535,85 @@ func BenchmarkIndexEntries(b *testing.B) {
 		if err != nil || len(got) != width {
 			b.Fatalf("IndexEntries: %d %v", len(got), err)
 		}
+	}
+}
+
+func BenchmarkEditTree(b *testing.B) {
+	for _, totalEntries := range []int{100, 1000, 5000} {
+		b.Run(fmt.Sprintf("untouched_siblings_%d", totalEntries), func(b *testing.B) {
+			root := filepath.Join(b.TempDir(), "repository")
+			r, err := Init(root, "", false)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer r.Close()
+
+			blobA, err := r.WriteBlob([]byte("task content A\n"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			blobB, err := r.WriteBlob([]byte("task content B\n"))
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			const bucketSize = 100
+			buckets := make([]TreeEntry, 0, (totalEntries+bucketSize-1)/bucketSize)
+			remaining := totalEntries
+			for bucketIdx := 0; remaining > 0; bucketIdx++ {
+				n := min(bucketSize, remaining)
+				entries := make([]TreeEntry, n)
+				for j := range n {
+					entries[j] = TreeEntry{
+						Name: fmt.Sprintf("TASKS-%05d Archived task %d.md", bucketIdx*bucketSize+j+1, bucketIdx*bucketSize+j+1),
+						ID:   blobA,
+						Mode: 0100644,
+					}
+				}
+				bucketTree, err := r.WriteTree(entries)
+				if err != nil {
+					b.Fatal(err)
+				}
+				buckets = append(buckets, TreeEntry{
+					Name: fmt.Sprintf("%d", bucketIdx*bucketSize),
+					ID:   bucketTree,
+					Mode: 0040000,
+				})
+				remaining -= n
+			}
+			archiveTree, err := r.WriteTree(buckets)
+			if err != nil {
+				b.Fatal(err)
+			}
+			activeTree, err := r.WriteTree([]TreeEntry{
+				{Name: "TASKS-99999 Active task.md", ID: blobA, Mode: 0100644},
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			rootTree, err := r.WriteTree([]TreeEntry{
+				{Name: "active", ID: activeTree, Mode: 0040000},
+				{Name: "archive", ID: archiveTree, Mode: 0040000},
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			base, err := r.WriteCommit(rootTree, nil, testSignature, testSignature, "seed\n")
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				id := blobB
+				if i%2 == 1 {
+					id = blobA
+				}
+				if _, err := r.EditTree(base, []TreeEdit{{Path: "active/TASKS-99999 Active task.md", ID: id, Mode: 0100644}}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
