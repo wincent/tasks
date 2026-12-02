@@ -1,6 +1,6 @@
 # TASKS-220: Parallelize isolated tests in internal/cli and internal/adapters/signing and trim cleanup_branches_test.go matrix
 
-Status: active
+Status: merged
 
 ## Description
 
