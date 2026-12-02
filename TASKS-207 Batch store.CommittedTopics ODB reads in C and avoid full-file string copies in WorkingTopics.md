@@ -1,6 +1,6 @@
 # TASKS-207: Batch store.CommittedTopics ODB reads in C and avoid full-file string copies in WorkingTopics
 
-Status: active
+Status: merged
 
 ## Description
 
