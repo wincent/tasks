@@ -1,6 +1,6 @@
 # TASKS-224: Classify internal/gittest as test code in bin/cloc
 
-Status: active
+Status: merged
 
 ## Description
 
