@@ -1,6 +1,6 @@
 # TASKS-242: Remove orphaned state.OpenDirectory and unused or constant parameters in internal/store, internal/tail, and internal/cli
 
-Status: active
+Status: merged
 
 ## Description
 
