@@ -1,6 +1,6 @@
 # TASKS-187: Trim redundant full-workflow PTY subtests in program_status_test.go
 
-Status: open
+Status: active
 
 ## Description
 
