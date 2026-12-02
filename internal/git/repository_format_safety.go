@@ -9,12 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/wincent/tasks/internal/state"
 )
 
 const (
@@ -25,28 +26,20 @@ const (
 )
 
 var (
-	errNotRegularFile = errors.New("not a regular file")
-	errFileTooLarge   = errors.New("file exceeds maximum size")
+	errNotRegularFile = state.ErrNotRegularFile
+	errFileTooLarge   = state.ErrFileTooLarge
 )
-
-func isNonRegularOpenError(err error) bool {
-	return errors.Is(err, syscall.ELOOP) ||
-		errors.Is(err, syscall.ENXIO) ||
-		errors.Is(err, syscall.EOPNOTSUPP) ||
-		errors.Is(err, syscall.EISDIR)
-}
 
 // openConfigurationFile opens path without blocking on FIFOs/devices and
 // verifies via fstat that it refers to a regular file. When noFollow is true,
 // O_NOFOLLOW is enforced on the final path component.
 func openConfigurationFile(path string, noFollow bool) (*os.File, os.FileInfo, error) {
-	flags := os.O_RDONLY | syscall.O_NONBLOCK
 	if noFollow {
-		flags |= syscall.O_NOFOLLOW
+		return state.OpenRegularInfo(path)
 	}
-	file, err := os.OpenFile(path, flags, 0)
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		if isNonRegularOpenError(err) {
+		if state.IsNonRegularOpenError(err) {
 			return nil, nil, errNotRegularFile
 		}
 		return nil, nil, err
@@ -66,79 +59,22 @@ func openConfigurationFile(path string, noFollow bool) (*os.File, os.FileInfo, e
 // openRegularFile opens path without following symlinks or blocking on
 // FIFOs/devices and verifies via fstat that it refers to a regular file.
 func openRegularFile(path string) (*os.File, os.FileInfo, error) {
-	return openConfigurationFile(path, true)
+	return state.OpenRegularInfo(path)
 }
 
 func readRegularFile(path string) ([]byte, error) {
-	file, info, err := openRegularFile(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	return readPreallocated(file, info.Size())
+	return state.ReadRegular(path)
 }
 
 func readBoundedPreallocated(r io.Reader, sizeHint, maxBytes int64) ([]byte, error) {
-	if maxBytes < 0 {
-		return nil, errFileTooLarge
-	}
-	capacity := 512
-	if sizeHint >= 0 {
-		hint := sizeHint
-		if hint > maxBytes {
-			hint = maxBytes
-		}
-		if hint < math.MaxInt {
-			capacity = int(hint) + 1
-		}
-	} else if maxBytes < 512 {
-		capacity = int(maxBytes) + 1
-	}
-	reader := r
-	if maxBytes < math.MaxInt64 {
-		reader = io.LimitReader(r, maxBytes+1)
-	}
-	data := make([]byte, 0, capacity)
-	for {
-		n, err := reader.Read(data[len(data):cap(data)])
-		data = data[:len(data)+n]
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return nil, err
-		}
-		if int64(len(data)) > maxBytes {
-			return nil, errFileTooLarge
-		}
-		if len(data) >= cap(data) {
-			d := append(data[:cap(data)], 0)
-			data = d[:len(data)]
-		}
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, errFileTooLarge
-	}
-	return data, nil
+	return state.ReadBoundedPreallocated(r, sizeHint, maxBytes)
 }
 
 // readBoundedRegularFile opens path without following symlinks or blocking on
 // FIFOs/devices, verifies it is a regular file, and reads at most maxBytes,
 // returning the bytes along with the opened descriptor's FileInfo.
 func readBoundedRegularFile(path string, maxBytes int64) ([]byte, os.FileInfo, error) {
-	file, info, err := openRegularFile(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer file.Close()
-	if maxBytes < 0 || info.Size() > maxBytes {
-		return nil, nil, errFileTooLarge
-	}
-	data, err := readBoundedPreallocated(file, info.Size(), maxBytes)
-	if err != nil {
-		return nil, nil, err
-	}
-	return data, info, nil
+	return state.ReadRegularLimitInfo(path, maxBytes)
 }
 
 // repositoryPathOwnedByCurrentUser reports whether path itself (without

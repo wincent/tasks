@@ -248,6 +248,137 @@ func TestReadBoundedRegularFilePreallocationAndLimits(t *testing.T) {
 	}
 }
 
+func TestReadConfigurationFilePreallocationAndLimits(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{name: "empty", size: 0},
+		{name: "small", size: 32},
+		{name: "over-512", size: 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			content := bytes.Repeat([]byte("#"), tc.size)
+			path := filepath.Join(dir, tc.name+".cfg")
+			testutil.WriteFile(t, path, content)
+			f, info, err := openConfigurationFile(path, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			got, err := readConfigurationFile(f, info)
+			if err != nil {
+				t.Fatalf("readConfigurationFile(%s): %v", tc.name, err)
+			}
+			if !bytes.Equal(got, content) || cap(got) != tc.size+1 {
+				t.Fatalf("readConfigurationFile(%s): len=%d cap=%d, want len=%d cap=%d", tc.name, len(got), cap(got), tc.size, tc.size+1)
+			}
+		})
+	}
+
+	// Non-regular FileInfo is rejected.
+	subdir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dirFile, err := os.Open(subdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dirFile.Close()
+	dirInfo, err := dirFile.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readConfigurationFile(dirFile, dirInfo); !errors.Is(err, errNotRegularFile) {
+		t.Fatalf("readConfigurationFile(dir) = %v, want errNotRegularFile", err)
+	}
+
+	// Exact maxRepositoryConfigBytes succeeds; +1 byte is rejected before reading.
+	exactPath := filepath.Join(dir, "exact.cfg")
+	exactFile, err := os.Create(exactPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := exactFile.Truncate(maxRepositoryConfigBytes); err != nil {
+		exactFile.Close()
+		t.Fatal(err)
+	}
+	if err := exactFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fExact, exactInfo, err := openConfigurationFile(exactPath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fExact.Close()
+	gotExact, err := readConfigurationFile(fExact, exactInfo)
+	if err != nil {
+		t.Fatalf("readConfigurationFile(exact max): %v", err)
+	}
+	if len(gotExact) != maxRepositoryConfigBytes || cap(gotExact) != maxRepositoryConfigBytes+1 {
+		t.Fatalf("readConfigurationFile(exact max): len=%d cap=%d, want %d/%d", len(gotExact), cap(gotExact), maxRepositoryConfigBytes, maxRepositoryConfigBytes+1)
+	}
+
+	overPath := filepath.Join(dir, "over.cfg")
+	overFile, err := os.Create(overPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := overFile.Truncate(maxRepositoryConfigBytes + 1); err != nil {
+		overFile.Close()
+		t.Fatal(err)
+	}
+	if err := overFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fOver, overInfo, err := openConfigurationFile(overPath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fOver.Close()
+	if _, err := readConfigurationFile(fOver, overInfo); !errors.Is(err, errFileTooLarge) {
+		t.Fatalf("readConfigurationFile(over max) = %v, want errFileTooLarge", err)
+	}
+
+	// Concurrent growth after fstat: within max succeeds, past max fails with errFileTooLarge.
+	growingPath := filepath.Join(dir, "growing.cfg")
+	initial := bytes.Repeat([]byte("a"), 128)
+	testutil.WriteFile(t, growingPath, initial)
+	fGrow, staleGrow, err := openConfigurationFile(growingPath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fGrow.Close()
+	grown := append(append([]byte(nil), initial...), bytes.Repeat([]byte("b"), 4096)...)
+	testutil.WriteFile(t, growingPath, grown)
+	gotGrown, err := readConfigurationFile(fGrow, staleGrow)
+	if err != nil {
+		t.Fatalf("readConfigurationFile(concurrent growth within limit): %v", err)
+	}
+	if !bytes.Equal(gotGrown, grown) {
+		t.Fatalf("readConfigurationFile(concurrent growth within limit): len=%d, want %d", len(gotGrown), len(grown))
+	}
+
+	growingOverPath := filepath.Join(dir, "growing-over.cfg")
+	testutil.WriteFile(t, growingOverPath, initial)
+	fGrowOver, staleGrowOver, err := openConfigurationFile(growingOverPath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fGrowOver.Close()
+	if err := os.Truncate(growingOverPath, maxRepositoryConfigBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readConfigurationFile(fGrowOver, staleGrowOver); !errors.Is(err, errFileTooLarge) {
+		t.Fatalf("readConfigurationFile(concurrent growth over limit) = %v, want errFileTooLarge", err)
+	}
+}
+
 func TestConfigurationAdmissionContextRejectsUnsafeHEAD(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"symlink", "fifo", "oversized", "directory"} {

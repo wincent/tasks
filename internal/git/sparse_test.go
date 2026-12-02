@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/testutil"
 )
 
@@ -810,9 +811,9 @@ func TestReadPreallocated(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer f.Close()
-			got, err := readPreallocated(f, tc.sizeHint)
+			got, err := state.ReadPreallocated(f, tc.sizeHint)
 			if err != nil {
-				t.Fatalf("readPreallocated: %v", err)
+				t.Fatalf("state.ReadPreallocated: %v", err)
 			}
 			if !bytes.Equal(got, tc.content) {
 				t.Fatalf("got %d bytes (%q), want %d bytes (%q)", len(got), got, len(tc.content), tc.content)

@@ -469,12 +469,12 @@ func TestReadRegularFilePreallocatesIndexBuffer(t *testing.T) {
 	extra := bytes.Repeat([]byte("y"), 4096)
 	appended := append(append([]byte(nil), initial...), extra...)
 	testutil.WriteFile(t, growingPath, appended)
-	got, err := readPreallocated(file, staleInfo.Size())
+	got, err := state.ReadPreallocated(file, staleInfo.Size())
 	if err != nil {
-		t.Fatalf("readPreallocated(growing): %v", err)
+		t.Fatalf("state.ReadPreallocated(growing): %v", err)
 	}
 	if !bytes.Equal(got, appended) {
-		t.Fatalf("readPreallocated(growing): got len=%d, want %d", len(got), len(appended))
+		t.Fatalf("state.ReadPreallocated(growing): got len=%d, want %d", len(got), len(appended))
 	}
 
 	// Non-regular files remain rejected without following symlinks.

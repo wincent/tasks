@@ -419,11 +419,11 @@ import "C"
 import (
 	"errors"
 	"fmt"
-	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"unsafe"
+
+	"github.com/wincent/tasks/internal/state"
 )
 
 type sparsePolicy struct {
@@ -551,28 +551,6 @@ func configuredBool(repo *C.git_repository, key string, fallback bool) (bool, er
 	return value != 0, nil
 }
 
-func readPreallocated(file *os.File, sizeHint int64) ([]byte, error) {
-	capacity := 512
-	if sizeHint >= 0 && sizeHint < math.MaxInt {
-		capacity = int(sizeHint) + 1
-	}
-	data := make([]byte, 0, capacity)
-	for {
-		n, err := file.Read(data[len(data):cap(data)])
-		data = data[:len(data)+n]
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return data, nil
-			}
-			return nil, err
-		}
-		if len(data) >= cap(data) {
-			d := append(data[:cap(data)], 0)
-			data = d[:len(data)]
-		}
-	}
-}
-
 // Explicitly clean/hash flagged files without writing an object or trusting
 // index stat caches. The complete plan is checked before checkout can mutate.
 // Callers must flush libgit2's attribute cache and read core.filemode once
@@ -643,7 +621,7 @@ func sparseCheckClean(repo *C.git_repository, workdir string, entry *C.git_index
 			}
 			return true, false, err
 		}
-		raw, readErr := readPreallocated(file, openedInfo.Size())
+		raw, readErr := state.ReadPreallocated(file, openedInfo.Size())
 		closeErr := file.Close()
 		if readErr != nil {
 			return true, false, readErr

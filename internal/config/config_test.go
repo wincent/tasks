@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -15,6 +16,17 @@ import (
 )
 
 func boolPtr(v bool) *bool { return &v }
+
+type errReader struct {
+	data []byte
+	err  error
+}
+
+func (r *errReader) Read(p []byte) (int, error) {
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, r.err
+}
 
 func TestParseValid(t *testing.T) {
 	t.Parallel()
@@ -711,21 +723,145 @@ func TestLoadXDGAndErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("readBounded rejects streams exceeding limit without reading past limit+1", func(t *testing.T) {
+	t.Run("readBounded preallocates and rejects streams exceeding limit without reading past limit+1", func(t *testing.T) {
 		t.Parallel()
 		const limit = 16
-		got, err := readBounded(bytes.NewReader(bytes.Repeat([]byte("a"), limit)), limit)
-		if err != nil || len(got) != limit {
-			t.Fatalf("readBounded(exact) = (%d bytes, %v), want (%d, nil)", len(got), err, limit)
+		got, err := readBounded(bytes.NewReader(bytes.Repeat([]byte("a"), limit)), limit, limit)
+		if err != nil || len(got) != limit || cap(got) != limit+1 {
+			t.Fatalf("readBounded(exact) = (%d bytes cap %d, %v), want (%d cap %d, nil)", len(got), cap(got), err, limit, limit+1)
 		}
 
 		r := bytes.NewReader(bytes.Repeat([]byte("a"), limit*4))
-		_, err = readBounded(r, limit)
+		_, err = readBounded(r, limit, limit)
 		if !errors.Is(err, errFileTooLarge) {
 			t.Fatalf("readBounded(oversized) = %v, want errFileTooLarge", err)
 		}
 		if consumed := int64(limit*4) - int64(r.Len()); consumed != limit+1 {
 			t.Fatalf("readBounded consumed %d bytes, want %d", consumed, limit+1)
+		}
+	})
+
+	t.Run("readConfigFile preallocates from file size and readBounded handles concurrent growth and edge cases", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+
+		for _, tc := range []struct {
+			name string
+			size int
+		}{
+			{name: "empty", size: 0},
+			{name: "small", size: 32},
+			{name: "over-512", size: 513},
+			{name: "large-4k", size: 4096},
+			{name: "exact-max", size: maxConfigBytes},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				content := bytes.Repeat([]byte("#"), tc.size)
+				path := filepath.Join(dir, tc.name+".yml")
+				if err := os.WriteFile(path, content, 0600); err != nil {
+					t.Fatal(err)
+				}
+				got, err := readConfigFile(path)
+				if err != nil {
+					t.Fatalf("readConfigFile(%s): %v", tc.name, err)
+				}
+				if !bytes.Equal(got, content) || cap(got) != tc.size+1 {
+					t.Fatalf("readConfigFile(%s): len=%d cap=%d, want len=%d cap=%d", tc.name, len(got), cap(got), tc.size, tc.size+1)
+				}
+			})
+		}
+
+		// Concurrent growth after fstat: succeeds up to exact limit, rejects over limit.
+		initial := bytes.Repeat([]byte("a"), 128)
+		grownExact := append(append([]byte(nil), initial...), bytes.Repeat([]byte("b"), 1920)...) // 2048 bytes
+		growingExact := filepath.Join(dir, "growing-exact.yml")
+		if err := os.WriteFile(growingExact, initial, 0600); err != nil {
+			t.Fatal(err)
+		}
+		fExact, err := os.OpenFile(growingExact, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fExact.Close()
+		staleExact, err := fExact.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(growingExact, grownExact, 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := readBounded(fExact, staleExact.Size(), int64(len(grownExact)))
+		if err != nil {
+			t.Fatalf("readBounded(concurrent growth exact): %v", err)
+		}
+		if !bytes.Equal(got, grownExact) {
+			t.Fatalf("readBounded(concurrent growth exact): got len=%d, want %d", len(got), len(grownExact))
+		}
+
+		growingOver := filepath.Join(dir, "growing-over.yml")
+		if err := os.WriteFile(growingOver, initial, 0600); err != nil {
+			t.Fatal(err)
+		}
+		fOver, err := os.OpenFile(growingOver, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fOver.Close()
+		staleOver, err := fOver.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		grownOver := append(append([]byte(nil), grownExact...), 'c') // 2049 bytes
+		if err := os.WriteFile(growingOver, grownOver, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readBounded(fOver, staleOver.Size(), int64(len(grownExact))); !errors.Is(err, errFileTooLarge) {
+			t.Fatalf("readBounded(concurrent growth over) = %v, want errFileTooLarge", err)
+		}
+
+		// Capacity clamping and overflow guards.
+		for _, tc := range []struct {
+			name     string
+			content  []byte
+			sizeHint int64
+			limit    int64
+			wantCap  int
+			wantErr  error
+		}{
+			{name: "empty-zero-limit", content: nil, sizeHint: 0, limit: 0, wantCap: 1},
+			{name: "grew-past-zero-limit", content: []byte("x"), sizeHint: 0, limit: 0, wantErr: errFileTooLarge},
+			{name: "hint-clamped-to-limit", content: bytes.Repeat([]byte("k"), 64), sizeHint: 10000, limit: 64, wantCap: 65},
+			{name: "negative-hint-clamped-to-limit", content: []byte("0123456789"), sizeHint: -1, limit: 16, wantCap: 17},
+			{name: "negative-hint-large-limit", content: []byte("0123456789"), sizeHint: -1, limit: 4096, wantCap: 512},
+			{name: "max-int-hint-max-int64-limit", content: []byte("overflow-guard"), sizeHint: math.MaxInt, limit: math.MaxInt64, wantCap: 512},
+			{name: "max-int-hint-small-limit", content: []byte("overflow-guard"), sizeHint: math.MaxInt, limit: 16, wantCap: 17},
+			{name: "negative-limit", content: nil, sizeHint: 0, limit: -1, wantErr: errFileTooLarge},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				got, err := readBounded(bytes.NewReader(tc.content), tc.sizeHint, tc.limit)
+				if tc.wantErr != nil {
+					if !errors.Is(err, tc.wantErr) {
+						t.Fatalf("readBounded(%s) = %v, want %v", tc.name, err, tc.wantErr)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("readBounded(%s): %v", tc.name, err)
+				}
+				if !bytes.Equal(got, tc.content) {
+					t.Fatalf("readBounded(%s): got %d bytes, want %d bytes", tc.name, len(got), len(tc.content))
+				}
+				if tc.wantCap > 0 && cap(got) != tc.wantCap {
+					t.Fatalf("readBounded(%s): cap=%d, want %d", tc.name, cap(got), tc.wantCap)
+				}
+			})
+		}
+
+		readErr := errors.New("synthetic read error")
+		if _, err := readBounded(&errReader{data: []byte("partial"), err: readErr}, 16, 16); !errors.Is(err, readErr) {
+			t.Fatalf("readBounded(error) = %v, want %v", err, readErr)
 		}
 	})
 
