@@ -2,11 +2,18 @@ package git
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/wincent/tasks/internal/state"
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func TestEditTreeLeavesIndexAndWorktreeUntouched(t *testing.T) {
@@ -424,5 +431,481 @@ func TestAuditIndexReportsFlagsAndGitlinks(t *testing.T) {
 	audit, err = r.AuditIndex()
 	if err != nil || audit != (IndexAudit{}) {
 		t.Fatalf("post-replacement AuditIndex = %+v, %v; want zero", audit, err)
+	}
+}
+
+func TestReadRegularFilePreallocatesIndexBuffer(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	for _, size := range []int{0, 64, 256 << 10} {
+		path := filepath.Join(dir, fmt.Sprintf("payload-%d.bin", size))
+		want := bytes.Repeat([]byte("a"), size)
+		writeFile(t, path, want)
+
+		got, err := readRegularFile(path)
+		if err != nil {
+			t.Fatalf("readRegularFile(size=%d): %v", size, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("readRegularFile(size=%d): content mismatch (len=%d)", size, len(got))
+		}
+		if cap(got) != size+1 {
+			t.Fatalf("readRegularFile(size=%d): cap=%d, want %d", size, cap(got), size+1)
+		}
+	}
+
+	// Concurrent growth after fstat still reads the entire file.
+	growingPath := filepath.Join(dir, "growing.bin")
+	initial := bytes.Repeat([]byte("x"), 128)
+	writeFile(t, growingPath, initial)
+	file, staleInfo, err := openRegularFile(growingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	extra := bytes.Repeat([]byte("y"), 4096)
+	appended := append(append([]byte(nil), initial...), extra...)
+	writeFile(t, growingPath, appended)
+	got, err := readPreallocated(file, staleInfo.Size())
+	if err != nil {
+		t.Fatalf("readPreallocated(growing): %v", err)
+	}
+	if !bytes.Equal(got, appended) {
+		t.Fatalf("readPreallocated(growing): got len=%d, want %d", len(got), len(appended))
+	}
+
+	// Non-regular files remain rejected without following symlinks.
+	target := filepath.Join(dir, "target.bin")
+	writeFile(t, target, []byte("ok"))
+	link := filepath.Join(dir, "link.bin")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readRegularFile(link); !errors.Is(err, errNotRegularFile) {
+		t.Fatalf("readRegularFile(symlink) = %v, want errNotRegularFile", err)
+	}
+	if _, err := readRegularFile(dir); !errors.Is(err, errNotRegularFile) {
+		t.Fatalf("readRegularFile(dir) = %v, want errNotRegularFile", err)
+	}
+}
+
+func TestValidateIndexFormatCacheSettledReuseAndInvalidation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	indexPath := filepath.Join(dir, "index")
+	indexFixture(t, indexPath, 2, "", ID{})
+	canonical := canonicalIndexFormatPath(indexPath)
+
+	info, err := os.Lstat(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var now time.Time
+	cache := &indexFormatCache{now: func() time.Time { return now }}
+	readCount := func() uint64 {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		return cache.reads
+	}
+	hasEntry := func(key string) bool {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		_, ok := cache.entries[key]
+		return ok
+	}
+
+	// Racy-stat timestamps (age 0, half-margin, exact boundary, and future)
+	// must read and validate every time without caching.
+	for i, ts := range []time.Time{
+		info.ModTime(),
+		info.ModTime().Add(state.RacyStatMargin / 2),
+		info.ModTime().Add(state.RacyStatMargin),
+		info.ModTime().Add(-time.Second),
+	} {
+		now = ts
+		if err := cache.validate(indexPath); err != nil {
+			t.Fatalf("racy call %d: %v", i, err)
+		}
+		if got := readCount(); got != uint64(i+1) {
+			t.Fatalf("racy call %d: reads=%d, want %d", i, got, i+1)
+		}
+		if hasEntry(canonical) {
+			t.Fatalf("racy call %d: unexpectedly cached unsettled index", i)
+		}
+	}
+
+	// Backdating mtime leaves ctime fresh; must still refuse to cache while
+	// ctime is within the racy-stat window.
+	past := info.ModTime().Add(-time.Hour)
+	if err := os.Chtimes(indexPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	now = time.Now()
+	if err := cache.validate(indexPath); err != nil {
+		t.Fatalf("backdated mtime fresh ctime: %v", err)
+	}
+	if got := readCount(); got != 5 || hasEntry(canonical) {
+		t.Fatalf("backdated mtime fresh ctime: reads=%d cached=%v, want 5/false", got, hasEntry(canonical))
+	}
+
+	// Once settled past RacyStatMargin, one full read populates the cache and
+	// subsequent calls via direct, uncleaned, and symlinked-parent paths hit.
+	chtimedInfo, err := os.Lstat(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = testutil.SettledAfter(chtimedInfo, state.RacyStatMargin)
+	if err := cache.validate(indexPath); err != nil {
+		t.Fatalf("settling validate: %v", err)
+	}
+	if got := readCount(); got != 6 || !hasEntry(canonical) {
+		t.Fatalf("settling validate: reads=%d cached=%v, want 6/true", got, hasEntry(canonical))
+	}
+
+	parentAlias := filepath.Join(t.TempDir(), "dir-alias")
+	if err := os.Symlink(dir, parentAlias); err != nil {
+		t.Fatal(err)
+	}
+	for _, alias := range []string{
+		indexPath,
+		filepath.Join(dir, ".", "index"),
+		filepath.Join(parentAlias, "index"),
+	} {
+		if err := cache.validate(alias); err != nil {
+			t.Fatalf("settled hit (%s): %v", alias, err)
+		}
+		if got := readCount(); got != 6 {
+			t.Fatalf("settled hit (%s): reads=%d, want 6", alias, got)
+		}
+	}
+
+	// Clock regression into the racy window forces re-read and evicts entry.
+	now = chtimedInfo.ModTime()
+	if err := cache.validate(indexPath); err != nil {
+		t.Fatalf("backward clock validate: %v", err)
+	}
+	if got := readCount(); got != 7 || hasEntry(canonical) {
+		t.Fatalf("backward clock validate: reads=%d cached=%v, want 7/false", got, hasEntry(canonical))
+	}
+
+	// Re-settle before testing modification invalidation.
+	now = testutil.SettledAfter(chtimedInfo, state.RacyStatMargin)
+	if err := cache.validate(indexPath); err != nil {
+		t.Fatalf("re-settle validate: %v", err)
+	}
+	if got := readCount(); got != 8 || !hasEntry(canonical) {
+		t.Fatalf("re-settle validate: reads=%d cached=%v, want 8/true", got, hasEntry(canonical))
+	}
+
+	// In-place overwrite preserving size and restoring old mtime still advances
+	// ctime and must immediately invalidate the cache even when settled.
+	originalBytes := readFile(t, indexPath)
+	f, err := os.OpenFile(indexPath, os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(originalBytes); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(indexPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	modifiedInfo, err := os.Lstat(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = testutil.SettledAfter(modifiedInfo, state.RacyStatMargin)
+	if err := cache.validate(indexPath); err != nil {
+		t.Fatalf("post-inplace-edit validate: %v", err)
+	}
+	if got := readCount(); got != 9 || !hasEntry(canonical) {
+		t.Fatalf("post-inplace-edit validate: reads=%d cached=%v, want 9/true", got, hasEntry(canonical))
+	}
+	if err := cache.validate(indexPath); err != nil {
+		t.Fatalf("post-inplace-edit settled reuse: %v", err)
+	}
+	if got := readCount(); got != 9 {
+		t.Fatalf("post-inplace-edit settled reuse: reads=%d, want 9", got)
+	}
+
+	// Atomic rename replacement with identical bytes and backdated mtime changes
+	// inode and ctime, immediately invalidating the cache.
+	staged := filepath.Join(dir, "index.next")
+	writeFile(t, staged, originalBytes)
+	if err := os.Chtimes(staged, past, past); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(staged, indexPath); err != nil {
+		t.Fatal(err)
+	}
+	renamedInfo, err := os.Lstat(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = testutil.SettledAfter(renamedInfo, state.RacyStatMargin)
+	if err := cache.validate(indexPath); err != nil {
+		t.Fatalf("post-rename validate: %v", err)
+	}
+	if got := readCount(); got != 10 || !hasEntry(canonical) {
+		t.Fatalf("post-rename validate: reads=%d cached=%v, want 10/true", got, hasEntry(canonical))
+	}
+
+	// Replacing a cached valid index with corrupt or unsupported formats must be
+	// rejected immediately and never cached.
+	badCases := []struct {
+		name    string
+		prepare func(string)
+		wantErr string
+	}{
+		{
+			name:    "corrupt-header",
+			prepare: func(p string) { writeFile(t, p, []byte("NOPEnot-a-valid-git-index-payload-at-all")) },
+			wantErr: "invalid Git index header",
+		},
+		{
+			name: "malformed-entries",
+			prepare: func(p string) {
+				// Valid DIRC v2 header claiming 1 entry, but truncated before 62-byte entry.
+				bad := make([]byte, 32)
+				copy(bad[:4], "DIRC")
+				bad[7] = 2
+				bad[11] = 1
+				writeFile(t, p, bad)
+			},
+			wantErr: "malformed Git index",
+		},
+		{
+			name:    "unsupported-version-5",
+			prepare: func(p string) { indexFixture(t, p, 5, "", ID{}) },
+			wantErr: "version 5",
+		},
+		{
+			name:    "split-index-link",
+			prepare: func(p string) { indexFixture(t, p, 2, "link", ID{}) },
+			wantErr: "split Git index",
+		},
+		{
+			name:    "sparse-index-sdir",
+			prepare: func(p string) { indexFixture(t, p, 2, "sdir", ID{}) },
+			wantErr: "sparse Git index",
+		},
+		{
+			name:    "unknown-extension",
+			prepare: func(p string) { indexFixture(t, p, 2, "ZUNK", ID{}) },
+			wantErr: "unsupported Git index extension",
+		},
+	}
+	for _, tc := range badCases {
+		// Re-prime cache with a settled valid index before each failure case.
+		tmpValid := filepath.Join(dir, "valid-"+tc.name)
+		indexFixture(t, tmpValid, 2, "", ID{})
+		if err := os.Rename(tmpValid, indexPath); err != nil {
+			t.Fatal(err)
+		}
+		validInfo, err := os.Lstat(indexPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now = testutil.SettledAfter(validInfo, state.RacyStatMargin)
+		if err := cache.validate(indexPath); err != nil {
+			t.Fatalf("%s: prime valid: %v", tc.name, err)
+		}
+		if !hasEntry(canonical) {
+			t.Fatalf("%s: valid index was not cached", tc.name)
+		}
+
+		// Atomically replace with the bad index and settle clock.
+		tmpBad := filepath.Join(dir, "bad-"+tc.name)
+		tc.prepare(tmpBad)
+		if err := os.Rename(tmpBad, indexPath); err != nil {
+			t.Fatal(err)
+		}
+		badInfo, err := os.Lstat(indexPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now = testutil.SettledAfter(badInfo, state.RacyStatMargin)
+
+		beforeReads := readCount()
+		err = cache.validate(indexPath)
+		if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Fatalf("%s: first validate err = %v, want substring %q", tc.name, err, tc.wantErr)
+		}
+		if hasEntry(canonical) {
+			t.Fatalf("%s: failed validation left cached entry", tc.name)
+		}
+		if readCount() != beforeReads+1 {
+			t.Fatalf("%s: first validate reads=%d, want %d", tc.name, readCount(), beforeReads+1)
+		}
+		// Repeated calls must keep reading and rejecting (never cache failures).
+		err = cache.validate(indexPath)
+		if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Fatalf("%s: second validate err = %v, want substring %q", tc.name, err, tc.wantErr)
+		}
+		if readCount() != beforeReads+2 {
+			t.Fatalf("%s: second validate reads=%d, want %d", tc.name, readCount(), beforeReads+2)
+		}
+	}
+
+	// Replacing a cached valid index with a symlink to a valid regular index
+	// must be rejected without following the symlink and must evict the entry.
+	tmpValid := filepath.Join(dir, "valid-before-symlink")
+	indexFixture(t, tmpValid, 2, "", ID{})
+	if err := os.Rename(tmpValid, indexPath); err != nil {
+		t.Fatal(err)
+	}
+	validInfo, err := os.Lstat(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = testutil.SettledAfter(validInfo, state.RacyStatMargin)
+	if err := cache.validate(indexPath); err != nil {
+		t.Fatalf("prime before symlink: %v", err)
+	}
+	if !hasEntry(canonical) {
+		t.Fatal("expected cached entry before symlink test")
+	}
+	target := filepath.Join(dir, "symlink-target")
+	indexFixture(t, target, 2, "", ID{})
+	if err := os.Remove(indexPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, indexPath); err != nil {
+		t.Fatal(err)
+	}
+	beforeReads := readCount()
+	if err := cache.validate(indexPath); err == nil || !strings.Contains(err.Error(), "regular non-symlink") {
+		t.Fatalf("symlink index err = %v, want regular non-symlink error", err)
+	}
+	if readCount() != beforeReads || hasEntry(canonical) {
+		t.Fatalf("symlink index: reads=%d (want %d) cached=%v (want false)", readCount(), beforeReads, hasEntry(canonical))
+	}
+
+	// Deleting a cached index returns nil and evicts the stale cache entry.
+	if err := os.Remove(indexPath); err != nil {
+		t.Fatal(err)
+	}
+	indexFixture(t, indexPath, 2, "", ID{})
+	validInfo, err = os.Lstat(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = testutil.SettledAfter(validInfo, state.RacyStatMargin)
+	if err := cache.validate(indexPath); err != nil {
+		t.Fatalf("prime before delete: %v", err)
+	}
+	if err := os.Remove(indexPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.validate(indexPath); err != nil {
+		t.Fatalf("deleted index validate: %v", err)
+	}
+	if hasEntry(canonical) {
+		t.Fatal("deleted index left stale entry in cache")
+	}
+
+	// Bounded cache never exceeds maxEntries.
+	bounded := &indexFormatCache{
+		maxEntries: 3,
+		now:        func() time.Time { return testutil.SettledAfter(nil, state.RacyStatMargin) },
+	}
+	for i := range 6 {
+		p := filepath.Join(dir, fmt.Sprintf("bounded-%d", i))
+		indexFixture(t, p, 2, "", ID{})
+		if err := bounded.validate(p); err != nil {
+			t.Fatalf("bounded validate %d: %v", i, err)
+		}
+		bounded.mu.Lock()
+		n := len(bounded.entries)
+		bounded.mu.Unlock()
+		if n > 3 {
+			t.Fatalf("bounded cache grew to %d entries, want <= 3", n)
+		}
+	}
+
+	// Concurrent validations under -race remain consistent and race-free.
+	concCache := &indexFormatCache{
+		maxEntries: 4,
+		now:        func() time.Time { return testutil.SettledAfter(nil, state.RacyStatMargin) },
+	}
+	goodPath := filepath.Join(dir, "concurrent-good")
+	badPath := filepath.Join(dir, "concurrent-bad")
+	indexFixture(t, goodPath, 4, "", ID{})
+	indexFixture(t, badPath, 2, "link", ID{})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				if err := concCache.validate(goodPath); err != nil {
+					t.Errorf("concurrent good validate: %v", err)
+				}
+				if err := concCache.validate(badPath); err == nil {
+					t.Errorf("concurrent bad validate unexpectedly succeeded")
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestRepositoryValidateIndexFormatCache(t *testing.T) {
+	t.Parallel()
+	r, _ := fixture(t, false)
+	first := commit(t, r, "first")
+	publish(t, r, "refs/heads/main", first, ID{})
+	checkoutInitial(t, r, first)
+
+	paths, err := r.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexPath := filepath.Join(paths.GitDir, "index")
+	canonical := canonicalIndexFormatPath(indexPath)
+
+	// Wait past RacyStatMargin so the real process-wide cache settles and caches
+	// this repository's index on the next AuditIndex call.
+	time.Sleep(state.RacyStatMargin + 25*time.Millisecond)
+	if _, err := r.AuditIndex(); err != nil {
+		t.Fatalf("settled AuditIndex: %v", err)
+	}
+	info, err := os.Lstat(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedIndexFormatCache.mu.Lock()
+	cached, ok := sharedIndexFormatCache.entries[canonical]
+	sharedIndexFormatCache.mu.Unlock()
+	if !ok || !state.SameVersion(cached, info) {
+		t.Fatalf("sharedIndexFormatCache missing or mismatched entry for %s: ok=%v", canonical, ok)
+	}
+
+	// Repeated AuditIndex succeeds with the cached entry intact.
+	if _, err := r.AuditIndex(); err != nil {
+		t.Fatalf("cached AuditIndex: %v", err)
+	}
+
+	// Replacing the index with an unsupported format immediately fails and
+	// evicts the cached entry.
+	bad := filepath.Join(paths.GitDir, "bad-index")
+	indexFixture(t, bad, 2, "sdir", ID{})
+	if err := os.Rename(bad, indexPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.AuditIndex(); err == nil || !strings.Contains(err.Error(), "sparse Git index") {
+		t.Fatalf("unsupported index AuditIndex err = %v, want sparse Git index error", err)
+	}
+	sharedIndexFormatCache.mu.Lock()
+	_, stillCached := sharedIndexFormatCache.entries[canonical]
+	sharedIndexFormatCache.mu.Unlock()
+	if stillCached {
+		t.Fatal("unsupported index left stale entry in sharedIndexFormatCache")
 	}
 }

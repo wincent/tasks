@@ -69,12 +69,12 @@ func openRegularFile(path string) (*os.File, os.FileInfo, error) {
 }
 
 func readRegularFile(path string) ([]byte, error) {
-	file, _, err := openRegularFile(path)
+	file, info, err := openRegularFile(path)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
-	return io.ReadAll(file)
+	return readPreallocated(file, info.Size())
 }
 
 // readBoundedRegularFile opens path without following symlinks or blocking on
