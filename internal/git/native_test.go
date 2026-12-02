@@ -811,3 +811,145 @@ func TestHistoryPathsDecodeBounds(t *testing.T) {
 		t.Fatalf("count > len: got %v", err)
 	}
 }
+
+func TestNativeOIDAndStringArrayBounds(t *testing.T) {
+	t.Parallel()
+
+	t.Run("copyNativeOIDs", func(t *testing.T) {
+		t.Parallel()
+		var first, second ID
+		first[0], first[19] = 0x11, 0x22
+		second[0], second[19] = 0xaa, 0xbb
+		source := []ID{first, second}
+		ptr := unsafe.Pointer(&source[0])
+
+		got, err := copyNativeOIDs(ptr, uint64(len(source)), "merge bases")
+		if err != nil {
+			t.Fatalf("copyNativeOIDs valid: %v", err)
+		}
+		if !slices.Equal(got, []ID{first, second}) {
+			t.Fatalf("copyNativeOIDs valid = %v, want [%v %v]", got, first, second)
+		}
+		source[0][0] = 0xff
+		if got[0] != first {
+			t.Fatalf("copyNativeOIDs aliased source buffer: %v", got[0])
+		}
+
+		for _, tc := range []struct {
+			name string
+			ptr  unsafe.Pointer
+		}{
+			{"zero-non-nil", ptr},
+			{"zero-nil", nil},
+		} {
+			empty, err := copyNativeOIDs(tc.ptr, 0, "merge bases")
+			if err != nil || empty != nil {
+				t.Fatalf("copyNativeOIDs %s = (%#v, %v), want (nil, nil)", tc.name, empty, err)
+			}
+		}
+		for _, count := range []uint64{uint64(math.MaxInt) + 1, math.MaxUint64} {
+			if _, err := copyNativeOIDs(ptr, count, "merge bases"); err == nil || !strings.Contains(err.Error(), "merge bases does not fit in memory") {
+				t.Fatalf("copyNativeOIDs oversized %d = %v", count, err)
+			}
+		}
+		if _, err := copyNativeOIDs(nil, 1, "merge bases"); err == nil || !strings.Contains(err.Error(), "null buffer") {
+			t.Fatalf("copyNativeOIDs null = %v", err)
+		}
+	})
+
+	t.Run("nativeCStrings", func(t *testing.T) {
+		t.Parallel()
+		first := []byte("alpha\x00")
+		second := []byte("beta\x00")
+		ptrs := []unsafe.Pointer{unsafe.Pointer(&first[0]), unsafe.Pointer(&second[0])}
+		arrayPtr := unsafe.Pointer(&ptrs[0])
+
+		got, err := nativeCStrings(arrayPtr, uint64(len(ptrs)), "worktree names")
+		if err != nil || len(got) != 2 {
+			t.Fatalf("nativeCStrings valid = (len=%d, %v), want (len=2, nil)", len(got), err)
+		}
+		for _, tc := range []struct {
+			name string
+			ptr  unsafe.Pointer
+		}{
+			{"zero-non-nil", arrayPtr},
+			{"zero-nil", nil},
+		} {
+			empty, err := nativeCStrings(tc.ptr, 0, "worktree names")
+			if err != nil || empty != nil {
+				t.Fatalf("nativeCStrings %s = (%#v, %v), want (nil, nil)", tc.name, empty, err)
+			}
+		}
+		for _, count := range []uint64{uint64(math.MaxInt) + 1, math.MaxUint64} {
+			if _, err := nativeCStrings(arrayPtr, count, "worktree names"); err == nil || !strings.Contains(err.Error(), "worktree names does not fit in memory") {
+				t.Fatalf("nativeCStrings oversized %d = %v", count, err)
+			}
+		}
+		if _, err := nativeCStrings(nil, 1, "worktree names"); err == nil || !strings.Contains(err.Error(), "null buffer") {
+			t.Fatalf("nativeCStrings null buffer = %v", err)
+		}
+		for _, tc := range []struct {
+			name string
+			ptrs []unsafe.Pointer
+		}{
+			{"first-null", []unsafe.Pointer{nil}},
+			{"later-null", []unsafe.Pointer{unsafe.Pointer(&first[0]), nil}},
+		} {
+			if _, err := nativeCStrings(unsafe.Pointer(&tc.ptrs[0]), uint64(len(tc.ptrs)), "worktree names"); err == nil || !strings.Contains(err.Error(), "worktree names contains null element") {
+				t.Fatalf("nativeCStrings %s = %v", tc.name, err)
+			}
+		}
+	})
+
+	t.Run("copyNativeStrings", func(t *testing.T) {
+		t.Parallel()
+		first := []byte("origin\x00")
+		second := []byte("backup\x00")
+		ptrs := []unsafe.Pointer{unsafe.Pointer(&first[0]), unsafe.Pointer(&second[0])}
+		arrayPtr := unsafe.Pointer(&ptrs[0])
+
+		got, err := copyNativeStrings(arrayPtr, uint64(len(ptrs)), "remote names")
+		if err != nil {
+			t.Fatalf("copyNativeStrings valid: %v", err)
+		}
+		if !slices.Equal(got, []string{"origin", "backup"}) {
+			t.Fatalf("copyNativeStrings valid = %#v, want [origin backup]", got)
+		}
+		first[0] = 'X'
+		if got[0] != "origin" {
+			t.Fatalf("copyNativeStrings aliased native buffer: %q", got[0])
+		}
+
+		for _, tc := range []struct {
+			name string
+			ptr  unsafe.Pointer
+		}{
+			{"zero-non-nil", arrayPtr},
+			{"zero-nil", nil},
+		} {
+			empty, err := copyNativeStrings(tc.ptr, 0, "remote names")
+			if err != nil || empty == nil || len(empty) != 0 {
+				t.Fatalf("copyNativeStrings %s = (%#v, %v), want non-nil empty slice", tc.name, empty, err)
+			}
+		}
+		for _, count := range []uint64{uint64(math.MaxInt) + 1, math.MaxUint64} {
+			if _, err := copyNativeStrings(arrayPtr, count, "remote names"); err == nil || !strings.Contains(err.Error(), "remote names does not fit in memory") {
+				t.Fatalf("copyNativeStrings oversized %d = %v", count, err)
+			}
+		}
+		if _, err := copyNativeStrings(nil, 1, "remote names"); err == nil || !strings.Contains(err.Error(), "null buffer") {
+			t.Fatalf("copyNativeStrings null buffer = %v", err)
+		}
+		for _, tc := range []struct {
+			name string
+			ptrs []unsafe.Pointer
+		}{
+			{"first-null", []unsafe.Pointer{nil}},
+			{"later-null", []unsafe.Pointer{unsafe.Pointer(&second[0]), nil}},
+		} {
+			if _, err := copyNativeStrings(unsafe.Pointer(&tc.ptrs[0]), uint64(len(tc.ptrs)), "remote names"); err == nil || !strings.Contains(err.Error(), "remote names contains null element") {
+				t.Fatalf("copyNativeStrings %s = %v", tc.name, err)
+			}
+		}
+	})
+}

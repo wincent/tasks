@@ -651,13 +651,9 @@ func (r *Repository) MergeBases(a, b ID) ([]ID, error) {
 		if err := nativeError("find merge bases", code); err != nil {
 			return err
 		}
-		if ids.count > 0 {
-			result = make([]ID, 0, int(ids.count))
-			for _, id := range unsafe.Slice(ids.ids, int(ids.count)) {
-				result = append(result, objectID(&id))
-			}
-		}
-		return nil
+		var err error
+		result, err = copyNativeOIDs(unsafe.Pointer(ids.ids), uint64(ids.count), "merge bases")
+		return err
 	})
 	return result, err
 }
@@ -681,22 +677,20 @@ func treeEntries(tree *C.git_tree) ([]TreeEntry, error) {
 	if err := nativeError("collect tree entries", C.task_collect_tree_entries(tree, &packed)); err != nil {
 		return nil, err
 	}
-	if packed.count == 0 {
-		return make([]TreeEntry, 0), nil
-	}
 	defer C.task_packed_tree_free(&packed)
-	if packed.count > C.size_t(math.MaxInt) {
-		return nil, errors.New("tree entry count does not fit in memory")
+	count, err := nativeSliceCount(unsafe.Pointer(packed.entries), uint64(packed.count), "tree entry count")
+	if err != nil {
+		return nil, err
 	}
-	if packed.entries == nil {
-		return nil, errors.New("tree entries have null buffer with non-zero count")
+	if count == 0 {
+		return make([]TreeEntry, 0), nil
 	}
 	rawNames, err := copyNativeBytes(unsafe.Pointer(packed.names), uint64(packed.names_len), "tree entry names")
 	if err != nil {
 		return nil, err
 	}
 	names := unsafe.String(unsafe.SliceData(rawNames), len(rawNames))
-	nativeEntries := unsafe.Slice(packed.entries, int(packed.count))
+	nativeEntries := unsafe.Slice(packed.entries, count)
 	result := make([]TreeEntry, len(nativeEntries))
 	for i := range nativeEntries {
 		entry := &nativeEntries[i]
