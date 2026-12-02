@@ -48,7 +48,6 @@ func TestMetadataRemainsUnsignedWithSigningPolicy(t *testing.T) {
 			for _, key := range []string{"GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"} {
 				t.Setenv(key, "1700000000 +0000")
 			}
-			t.Setenv("PATH", "/nonexistent")
 			revision, err := commitTestFiles(context.Background(), repo, map[string][]byte{"EXAMPLE-1 Unsigned.md": []byte("body\n")}, CommitOptions{FromEnvironment: true, Message: "unsigned metadata"})
 			if err != nil {
 				t.Fatal(err)

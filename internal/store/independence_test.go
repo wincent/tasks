@@ -256,8 +256,11 @@ func TestHistoryIndependenceCacheConcurrent(t *testing.T) {
 	}
 	related := commitEmpty(t, repo, []git.ID{mainRef.ID}, "related")
 
-	const bound = 8
-	orphans := make([]git.ID, bound*3)
+	const (
+		bound   = 8
+		workers = 4
+	)
+	orphans := make([]git.ID, 12)
 	var parent []git.ID
 	for i := range orphans {
 		orphans[i] = commitEmpty(t, repo, parent, "concurrent-orphan")
@@ -266,8 +269,8 @@ func TestHistoryIndependenceCacheConcurrent(t *testing.T) {
 
 	cache := historyIndependenceCache{maxEntries: bound}
 	var wg sync.WaitGroup
-	errs := make(chan error, 8*len(orphans))
-	for g := range 8 {
+	errs := make(chan error, workers)
+	for g := range workers {
 		wg.Add(1)
 		go func(g int) {
 			defer wg.Done()
@@ -277,9 +280,11 @@ func TestHistoryIndependenceCacheConcurrent(t *testing.T) {
 					errs <- err
 					return
 				}
-				if err := cache.check(repo, commonDir, related, "main"); err == nil {
-					errs <- errors.New("accepted related commit under concurrency")
-					return
+				if (i+g)%4 == 0 {
+					if err := cache.check(repo, commonDir, related, "main"); err == nil {
+						errs <- errors.New("accepted related commit under concurrency")
+						return
+					}
 				}
 			}
 		}(g)

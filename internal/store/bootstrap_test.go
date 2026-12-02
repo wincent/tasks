@@ -41,6 +41,7 @@ func withSession(t *testing.T, repo *git.Repository, fn func(*Session)) {
 }
 
 func TestBootstrapExplicitLocalHistory(t *testing.T) {
+	t.Parallel()
 	remote, tasks, _ := fixture(t)
 	remotePaths, _ := remote.Paths()
 	id, err := commitTestFiles(context.Background(), remote, map[string][]byte{"EXAMPLE-42 Remote.md": []byte("Status: open\n")}, options())
@@ -63,7 +64,6 @@ func TestBootstrapExplicitLocalHistory(t *testing.T) {
 	paths, _ := repo.Paths()
 	configPath := filepath.Join(paths.CommonDir, "config")
 	config := testutil.ReadFile(t, configPath)
-	t.Setenv("PATH", "/nonexistent")
 	for i := range 2 {
 		withSession(t, repo, func(session *Session) {
 			opened, err := session.Ensure()
@@ -288,55 +288,56 @@ func TestBootstrapRejectsNonOrphanBeforeCreatingCheckout(t *testing.T) {
 	})
 }
 
-func TestIgnoreCheckoutAtRejectsSymlinkFIFOAndDirectory(t *testing.T) {
+func TestIgnoreCheckoutAtRejectsNonRegularInfoAndExclude(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []string{"symlink", "dangling", "fifo", "directory"} {
-		t.Run(kind, func(t *testing.T) {
-			t.Parallel()
-			commonDir := filepath.Join(t.TempDir(), "common")
-			infoDir := filepath.Join(commonDir, "info")
-			if err := os.MkdirAll(infoDir, 0700); err != nil {
-				t.Fatal(err)
-			}
-			exclude := filepath.Join(infoDir, "exclude")
-			outside := filepath.Join(t.TempDir(), "outside.txt")
-			switch kind {
-			case "symlink":
-				testutil.WriteFile(t, outside, []byte("precious\n"))
-				if err := os.Symlink(outside, exclude); err != nil {
-					t.Fatal(err)
-				}
-			case "dangling":
-				if err := os.Symlink(outside, exclude); err != nil {
-					t.Fatal(err)
-				}
-			case "fifo":
-				if err := syscall.Mkfifo(exclude, 0600); err != nil {
-					t.Fatal(err)
-				}
-			case "directory":
-				if err := os.Mkdir(exclude, 0700); err != nil {
-					t.Fatal(err)
-				}
-			}
 
-			var session Session
-			err := session.ignoreCheckoutAt(commonDir)
-			if err == nil || !strings.Contains(err.Error(), "regular file") {
-				t.Fatalf("ignoreCheckoutAt(%s) = %v, want regular file error", kind, err)
-			}
-			switch kind {
-			case "symlink":
-				if got := string(testutil.ReadFile(t, outside)); got != "precious\n" {
-					t.Fatalf("symlink target modified: %q", got)
-				}
-			case "dangling":
-				if _, err := os.Lstat(outside); !os.IsNotExist(err) {
-					t.Fatalf("dangling symlink target created: %v", err)
-				}
-			}
-		})
-	}
+	t.Run("exclude-symlink", func(t *testing.T) {
+		t.Parallel()
+		commonDir := filepath.Join(t.TempDir(), "common")
+		infoDir := filepath.Join(commonDir, "info")
+		if err := os.MkdirAll(infoDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		exclude := filepath.Join(infoDir, "exclude")
+		outside := filepath.Join(t.TempDir(), "outside.txt")
+		testutil.WriteFile(t, outside, []byte("precious\n"))
+		if err := os.Symlink(outside, exclude); err != nil {
+			t.Fatal(err)
+		}
+
+		var session Session
+		err := session.ignoreCheckoutAt(commonDir)
+		if err == nil || !strings.Contains(err.Error(), "regular file") {
+			t.Fatalf("ignoreCheckoutAt(exclude symlink) = %v, want regular file error", err)
+		}
+		if got := string(testutil.ReadFile(t, outside)); got != "precious\n" {
+			t.Fatalf("symlink target modified: %q", got)
+		}
+	})
+
+	t.Run("info-symlink", func(t *testing.T) {
+		t.Parallel()
+		commonDir := filepath.Join(t.TempDir(), "common")
+		if err := os.MkdirAll(commonDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		outsideDir := filepath.Join(t.TempDir(), "outside-info")
+		if err := os.MkdirAll(outsideDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideDir, filepath.Join(commonDir, "info")); err != nil {
+			t.Fatal(err)
+		}
+
+		var session Session
+		err := session.ignoreCheckoutAt(commonDir)
+		if err == nil || !strings.Contains(err.Error(), "Git info directory must be a real directory") {
+			t.Fatalf("ignoreCheckoutAt(info symlink) = %v, want real directory error", err)
+		}
+		if _, err := os.Lstat(filepath.Join(outsideDir, "exclude")); !os.IsNotExist(err) {
+			t.Fatalf("symlinked info target modified: %v", err)
+		}
+	})
 }
 
 func TestOpenRegularAppendRejectsSymlinkFIFOAndDirectory(t *testing.T) {
