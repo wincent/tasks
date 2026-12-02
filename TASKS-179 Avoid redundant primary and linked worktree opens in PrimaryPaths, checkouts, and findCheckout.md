@@ -1,6 +1,6 @@
 # TASKS-179: Avoid redundant primary and linked worktree opens in PrimaryPaths, checkouts, and findCheckout
 
-Status: active
+Status: merged
 
 ## Description
 
