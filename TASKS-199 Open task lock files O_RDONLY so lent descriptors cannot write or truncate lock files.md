@@ -1,6 +1,6 @@
 # TASKS-199: Open task lock files O_RDONLY so lent descriptors cannot write or truncate lock files
 
-Status: open
+Status: active
 
 ## Description
 
