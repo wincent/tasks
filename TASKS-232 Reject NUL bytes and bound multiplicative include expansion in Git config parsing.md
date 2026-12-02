@@ -1,6 +1,6 @@
 # TASKS-232: Reject NUL bytes and bound multiplicative include expansion in Git config parsing
 
-Status: open
+Status: active
 
 ## Description
 
