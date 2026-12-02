@@ -28,7 +28,11 @@ func readWorktrees(repo *C.git_repository) ([]Worktree, error) {
 		return nil, err
 	}
 	defer C.git_strarray_dispose(&names)
-	for _, name := range unsafe.Slice(names.strings, int(names.count)) {
+	worktreeNames, err := nativeCStrings(unsafe.Pointer(names.strings), uint64(names.count), "worktree names")
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range worktreeNames {
 		var worktree *C.git_worktree
 		if err := nativeError("lookup worktree", C.git_worktree_lookup(&worktree, repo, name)); err != nil {
 			return nil, err

@@ -147,6 +147,51 @@ func nativeStringView(ptr unsafe.Pointer, length uint64, label string) (string, 
 	return unsafe.String((*byte)(ptr), int(length)), nil
 }
 
+func copyNativeOIDs(ptr unsafe.Pointer, count uint64, label string) ([]ID, error) {
+	n, err := nativeSliceCount(ptr, count, label)
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	result := make([]ID, n)
+	nativeIDs := unsafe.Slice((*C.git_oid)(ptr), n)
+	for i := range nativeIDs {
+		result[i] = objectID(&nativeIDs[i])
+	}
+	return result, nil
+}
+
+func nativeCStrings(ptr unsafe.Pointer, count uint64, label string) ([]*C.char, error) {
+	n, err := nativeSliceCount(ptr, count, label)
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	items := unsafe.Slice((**C.char)(ptr), n)
+	for _, item := range items {
+		if item == nil {
+			return nil, fmt.Errorf("%s contains null element", label)
+		}
+	}
+	return items, nil
+}
+
+func copyNativeStrings(ptr unsafe.Pointer, count uint64, label string) ([]string, error) {
+	items, err := nativeCStrings(ptr, count, label)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]string, len(items))
+	for i, item := range items {
+		result[i] = C.GoString(item)
+	}
+	return result, nil
+}
+
 // Error preserves native codes so callers need not classify localized messages.
 type Error struct {
 	Operation string

@@ -205,7 +205,6 @@ import "C"
 import (
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"unsafe"
@@ -354,22 +353,20 @@ func indexEntries(index *C.git_index) ([]IndexEntry, error) {
 	if err := nativeError("collect index entries", C.task_collect_index_entries(index, &packed)); err != nil {
 		return nil, err
 	}
-	if packed.count == 0 {
-		return nil, nil
-	}
 	defer C.task_packed_index_free(&packed)
-	if packed.count > C.size_t(math.MaxInt) {
-		return nil, errors.New("index entry count does not fit in memory")
+	count, err := nativeSliceCount(unsafe.Pointer(packed.entries), uint64(packed.count), "index entry count")
+	if err != nil {
+		return nil, err
 	}
-	if packed.entries == nil {
-		return nil, errors.New("index entries have null buffer with non-zero count")
+	if count == 0 {
+		return nil, nil
 	}
 	rawNames, err := copyNativeBytes(unsafe.Pointer(packed.names), uint64(packed.names_len), "index entry paths")
 	if err != nil {
 		return nil, err
 	}
 	names := unsafe.String(unsafe.SliceData(rawNames), len(rawNames))
-	nativeEntries := unsafe.Slice(packed.entries, int(packed.count))
+	nativeEntries := unsafe.Slice(packed.entries, count)
 	result := make([]IndexEntry, len(nativeEntries))
 	for i := range nativeEntries {
 		entry := &nativeEntries[i]
