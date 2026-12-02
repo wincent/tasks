@@ -416,7 +416,12 @@ func TestConfigurationIncludeMaskSameLineHeaders(t *testing.T) {
 }
 
 func TestConfigurationSameLineIncludesDoNotResolveAgainstTmpDir(t *testing.T) {
-	tmpDir := t.TempDir()
+	tmpParent := t.TempDir()
+	tmpDir := filepath.Join(tmpParent, "tmp")
+	if err := os.Mkdir(tmpDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeCommandInclude(t, filepath.Join(tmpParent, "pwn.cfg"), "[injected]\nvalue = from-tmpdir\n[tasktool]\nvalue = from-tmpdir\n")
 	writeCommandInclude(t, filepath.Join(tmpDir, "pwn.cfg"), "[injected]\nvalue = from-tmpdir\n[tasktool]\nvalue = from-tmpdir\n")
 	t.Setenv("TMPDIR", tmpDir)
 	injectConfiguration(t)
@@ -548,7 +553,10 @@ func TestConfigurationParseIncludeRejectsNativeExpansion(t *testing.T) {
 	writeCommandInclude(t, filepath.Join(tmpDir, "pwn.cfg"), "[injected]\nvalue = secret-from-tmpdir\n")
 	t.Setenv("TMPDIR", tmpDir)
 
-	overlay, err := configurationParseMaskedInclude(filepath.Join(tmpDir, "origin"), "[include]\npath = ../pwn.cfg\n", "tasktool-frozen-include")
+	origin := filepath.Join(tmpDir, "origin")
+	input := "[include]\npath = pwn.cfg\n"
+
+	overlay, err := configurationParseMaskedInclude(origin, input, "tasktool-frozen-include")
 	if overlay != nil {
 		t.Fatal("accepted native include expansion with non-nil overlay")
 	}
@@ -558,6 +566,100 @@ func TestConfigurationParseIncludeRejectsNativeExpansion(t *testing.T) {
 	if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), tmpDir) {
 		t.Fatalf("native include rejection leaked sensitive details: %v", err)
 	}
+
+	records, err := configurationParseMaskedFileRecords(origin, input, "tasktool-frozen-include")
+	if len(records) != 0 {
+		t.Fatalf("accepted native include expansion with records: %#v", records)
+	}
+	if err == nil {
+		t.Fatal("accepted native include expansion in direct records parser with include_depth > 0")
+	}
+	if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), tmpDir) {
+		t.Fatalf("direct records native include rejection leaked sensitive details: %v", err)
+	}
+}
+
+func TestConfigurationParseEmptyInputAndTempFileCleanup(t *testing.T) {
+	if err := initialize(); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("empty-avoids-temp-file", func(t *testing.T) {
+		dir := t.TempDir()
+		emptyFile := filepath.Join(dir, "empty.cfg")
+		writeCommandInclude(t, emptyFile, "")
+		t.Setenv("TMPDIR", filepath.Join(dir, "nonexistent-tmpdir"))
+
+		for _, input := range [][]byte{nil, {}} {
+			if got, err := configurationParseFileRecords(emptyFile, input); err != nil || got != nil {
+				t.Fatalf("configurationParseFileRecords(%v): got %#v, %v", input, got, err)
+			}
+		}
+		if got, err := configurationParseMaskedFileRecords(emptyFile, "", "tasktool-frozen-include"); err != nil || got != nil {
+			t.Fatalf("configurationParseMaskedFileRecords empty: got %#v, %v", got, err)
+		}
+
+		cfg := &environmentConfiguration{}
+		defer cfg.close()
+		if got, err := cfg.loadRecords(emptyFile); err != nil || len(got) != 0 {
+			t.Fatalf("loadRecords from empty file on disk: got %#v, %v", got, err)
+		}
+
+		overlay, err := configurationParseMaskedInclude(emptyFile, "", "tasktool-frozen-include")
+		if err != nil || overlay == nil {
+			t.Fatalf("configurationParseMaskedInclude empty: got %v, %v", overlay, err)
+		}
+		maskedPath := filepath.Join(dir, "masked-empty.cfg")
+		cfg.includes[maskedPath] = overlay
+		if got, err := cfg.loadRecords(maskedPath); err != nil || len(got) != 0 {
+			t.Fatalf("loadRecords from empty masked overlay: got %#v, %v", got, err)
+		}
+
+		var cache configurationParseCache
+		if got, err := newConfigurationFileCapture(&cache).borrowRecords(emptyFile); err != nil || len(got) != 0 {
+			t.Fatalf("borrowRecords from empty file on disk: got %#v, %v", got, err)
+		}
+	})
+
+	t.Run("cleanup-and-parity", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("TMPDIR", tmpDir)
+		dir := t.TempDir()
+		validPath := filepath.Join(dir, "valid.cfg")
+		malformedPath := filepath.Join(dir, "malformed.cfg")
+		input := "[tasktool]\nimplicit\nempty =\nvalue = first\n[include]\npath = leaf\n[includeIf \"onbranch:main\"]\npath = branch\n"
+		writeCommandInclude(t, validPath, input)
+		writeCommandInclude(t, malformedPath, "[malformed\n")
+
+		records, err := configurationParseFileRecords(validPath, []byte(input))
+		if err != nil {
+			t.Fatalf("configurationParseFileRecords valid: %v", err)
+		}
+		cfg := &environmentConfiguration{}
+		defer cfg.close()
+		overlayRecords, err := cfg.loadRecords(validPath)
+		if err != nil {
+			t.Fatalf("loadRecords valid: %v", err)
+		}
+		if !reflect.DeepEqual(records, overlayRecords) {
+			t.Fatalf("direct records differ from overlay records:\ngot:  %#v\nwant: %#v", records, overlayRecords)
+		}
+
+		if _, err := configurationParseFileRecords(malformedPath, []byte("[malformed\n")); err == nil {
+			t.Fatal("accepted malformed config in configurationParseFileRecords")
+		}
+		if _, err := cfg.loadRecords(malformedPath); err == nil {
+			t.Fatal("accepted malformed config in loadRecords")
+		}
+
+		entries, err := os.ReadDir(tmpDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("parser left temporary files in TMPDIR: %v", entries)
+		}
+	})
 }
 
 func TestCommandIncludeRejectsUnsafeNonRegularAndOversizedFiles(t *testing.T) {

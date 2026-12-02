@@ -662,15 +662,45 @@ func (configuration *environmentConfiguration) include(path string) (*C.task_con
 }
 
 func configurationParseFileRecords(path string, data []byte) ([]hasconfigRecord, error) {
-	included, err := configurationParseInclude(path, data)
+	if len(data) == 0 {
+		return nil, nil
+	}
+	// Mask recursive includes in an immutable private parser input. The native
+	// parser preserves syntax, nil values and order; restore lexical origins.
+	input, prefix := configurationWithoutIncludes(string(data))
+	return configurationParseMaskedFileRecords(path, input, prefix)
+}
+
+func configurationParseMaskedFileRecords(path, input, prefix string) ([]hasconfigRecord, error) {
+	if len(input) == 0 {
+		return nil, nil
+	}
+	var records []hasconfigRecord
+	err := configurationParseMaskedEach(input, prefix, func(entry *C.git_config_entry, name string) error {
+		record := hasconfigRecord{
+			name:    name,
+			origin:  path,
+			backend: C.GoString(entry.backend_type),
+			level:   int(entry.level),
+			depth:   0,
+		}
+		if entry.value != nil {
+			value := C.GoString(entry.value)
+			record.value = &value
+		}
+		records = append(records, record)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer C.task_config_backend_free(&included.base)
-	return configurationBackendRecords(&included.base), nil
+	return records, nil
 }
 
 func configurationParseInclude(path string, data []byte) (*C.task_config_overlay, error) {
+	if len(data) == 0 {
+		return configurationParseMaskedInclude(path, "", "")
+	}
 	// Mask recursive includes in an immutable private parser input. The native
 	// parser preserves syntax, nil values and order; restore lexical origins.
 	input, prefix := configurationWithoutIncludes(string(data))
@@ -678,33 +708,59 @@ func configurationParseInclude(path string, data []byte) (*C.task_config_overlay
 }
 
 func configurationParseMaskedInclude(path, input, prefix string) (*C.task_config_overlay, error) {
-	dir, err := os.MkdirTemp("", "task-config-capture-")
-	if err != nil {
-		return nil, errors.New("cannot create Git include parser input")
-	}
-	defer os.RemoveAll(dir)
-	parserPath := filepath.Join(dir, "config")
-	if err := os.WriteFile(parserPath, []byte(input), 0600); err != nil {
-		return nil, errors.New("cannot write Git include parser input")
-	}
-	nativePath, origin := C.CString(parserPath), C.CString(path)
-	defer free(nativePath)
-	defer free(origin)
-	var parsed *C.git_config
-	code := C.task_config_parse_input(&parsed, nativePath)
-	if code < 0 {
-		return nil, fmt.Errorf("cannot parse command Git include (libgit2 %d)", int(code))
-	}
-	defer C.git_config_free(parsed)
-	var iterator *C.git_config_iterator
-	if code := C.git_config_iterator_new(&iterator, parsed); code < 0 {
-		return nil, fmt.Errorf("cannot iterate command Git include (libgit2 %d)", int(code))
-	}
-	defer C.git_config_iterator_free(iterator)
 	included := C.task_config_new(0)
 	if included == nil {
 		return nil, errors.New("cannot allocate included Git configuration")
 	}
+	if len(input) == 0 {
+		return included, nil
+	}
+	origin := C.CString(path)
+	defer free(origin)
+	err := configurationParseMaskedEach(input, prefix, func(entry *C.git_config_entry, name string) error {
+		key := C.CString(name)
+		code := C.task_config_append_file(included, entry, key, origin)
+		free(key)
+		if code < 0 {
+			return errors.New("cannot retain command Git include")
+		}
+		return nil
+	})
+	if err != nil {
+		C.task_config_backend_free(&included.base)
+		return nil, err
+	}
+	return included, nil
+}
+
+func configurationParseMaskedEach(input, prefix string, visit func(entry *C.git_config_entry, name string) error) error {
+	if len(input) == 0 {
+		return nil
+	}
+	file, err := os.CreateTemp("", "task-config-capture-")
+	if err != nil {
+		return errors.New("cannot create Git include parser input")
+	}
+	parserPath := file.Name()
+	defer os.Remove(parserPath)
+	_, writeErr := file.WriteString(input)
+	closeErr := file.Close()
+	if writeErr != nil || closeErr != nil {
+		return errors.New("cannot write Git include parser input")
+	}
+	nativePath := C.CString(parserPath)
+	defer free(nativePath)
+	var parsed *C.git_config
+	code := C.task_config_parse_input(&parsed, nativePath)
+	if code < 0 {
+		return fmt.Errorf("cannot parse command Git include (libgit2 %d)", int(code))
+	}
+	defer C.git_config_free(parsed)
+	var iterator *C.git_config_iterator
+	if code := C.git_config_iterator_new(&iterator, parsed); code < 0 {
+		return fmt.Errorf("cannot iterate command Git include (libgit2 %d)", int(code))
+	}
+	defer C.git_config_iterator_free(iterator)
 	for {
 		var entry *C.git_config_entry
 		code := C.git_config_next(&entry, iterator)
@@ -712,26 +768,20 @@ func configurationParseMaskedInclude(path, input, prefix string) (*C.task_config
 			break
 		}
 		if code < 0 {
-			C.task_config_backend_free(&included.base)
-			return nil, fmt.Errorf("cannot parse command Git include (libgit2 %d)", int(code))
+			return fmt.Errorf("cannot parse command Git include (libgit2 %d)", int(code))
 		}
 		if entry.include_depth != 0 {
-			C.task_config_backend_free(&included.base)
-			return nil, errors.New("cannot parse Git configuration without native include expansion")
+			return errors.New("cannot parse Git configuration without native include expansion")
 		}
 		name := C.GoString(entry.name)
-		if strings.HasPrefix(name, prefix+".") || strings.HasPrefix(name, prefix+"if.") {
+		if prefix != "" && (strings.HasPrefix(name, prefix+".") || strings.HasPrefix(name, prefix+"if.")) {
 			name = "include" + strings.TrimPrefix(name, prefix)
 		}
-		key := C.CString(name)
-		code = C.task_config_append_file(included, entry, key, origin)
-		free(key)
-		if code < 0 {
-			C.task_config_backend_free(&included.base)
-			return nil, errors.New("cannot retain command Git include")
+		if err := visit(entry, name); err != nil {
+			return err
 		}
 	}
-	return included, nil
+	return nil
 }
 
 // Future children have no config.worktree, even when their parent does.
