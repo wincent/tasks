@@ -1757,10 +1757,9 @@ func (r *Repository) StatusPaths(paths []string, includeIgnored bool) ([]Change,
 }
 
 // StatusPathsAndFlaggedIndex inspects path-scoped status (like StatusPaths)
-// and returns all safety-flagged entries across the full index (like
-// FlaggedIndexEntries) in a single refreshed index pass. When paths is empty,
-// status and directory checks are skipped while flagged index entries are
-// still returned.
+// and returns all safety-flagged entries across the full index in a single
+// refreshed index pass. When paths is empty, status and directory checks are
+// skipped while flagged index entries are still returned.
 func (r *Repository) StatusPathsAndFlaggedIndex(paths []string, includeIgnored bool) ([]Change, []IndexEntry, error) {
 	var unique []string
 	if len(paths) > 0 {

@@ -477,7 +477,7 @@ func TestWorkingTopicsSkipsStorageAndInspectsArchiveAndFlags(t *testing.T) {
 	}
 
 	// Flagged archived index entry (assume-unchanged) is still inspected via
-	// FlaggedIndexEntries without copying clean entries.
+	// StatusPathsAndFlaggedIndex without copying clean entries.
 	archivedPath := filepath.Join(tasksPath, "archive", "0", "EXAMPLE-2 Second.md")
 	archivedOrig := testutil.ReadFile(t, archivedPath)
 	gittest.SetAssumeValid(t, tasks.Repository, "archive/0/EXAMPLE-2 Second.md", true)
