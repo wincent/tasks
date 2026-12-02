@@ -1,6 +1,6 @@
 # TASKS-193: Audit findings: correctness bugs
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -59,3 +59,16 @@ The codebase is generally solid, with strong invariants around Git transactions,
 - Audited revision: `5addfd8fbd20a665b9542a3c3b8a57617da80045` (clean working tree, read-only static audit).
 - Cross-checked findings against `docs/adrs/0004`, `0007`, `0008`, `0009`, `0010`, `0012` and existing test suites.
 - Automated tests (`go test ./...`) were not run as part of this static audit.
+
+## Closed (2026-12-02T10:28:14Z)
+
+Split all findings from this correctness audit into focused implementation tasks:
+
+- `TASKS-195`: Preserve merged and done status when interactive tasks pi exits without new commits (finding #1)
+- `TASKS-202`: Durably fsync newly created Pi session files before publishing claim-N.json (finding #2)
+- `TASKS-203`: Check current.Path before os.Lstat in editTask on concurrent rename (finding #3)
+- `TASKS-204`: Use parseTicketBase in parseTicketTopicPath to handle out-of-range numeric suffixes (finding #4, deduplicated with `TASKS-191` finding #4)
+- `TASKS-205`: Treat concurrent lock unlink as unlocked in probeLock and LockProbeCache.Held (finding #5)
+- `TASKS-206`: Strip full ANSI sequences in tail.Renderer.preview and guard falsy timestamps in Entry (finding #6)
+
+No findings were rejected or deferred.
