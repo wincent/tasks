@@ -2,6 +2,9 @@ package git
 
 /*
 #include <git2.h>
+#include <git2/sys/errors.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int task_index_add(git_index *index, const char *path,
@@ -102,12 +105,107 @@ static void task_index_audit(git_index *index, task_index_audit_result *out) {
         }
     }
 }
+
+typedef struct {
+    size_t name_offset;
+    size_t name_len;
+    git_oid id;
+    uint32_t mode;
+    int stage;
+    uint16_t flags;
+    uint16_t flags_extended;
+} task_packed_index_entry;
+
+typedef struct {
+    task_packed_index_entry *entries;
+    size_t count;
+    char *names;
+    size_t names_len;
+} task_packed_index;
+
+static void task_packed_index_free(task_packed_index *p) {
+    free(p->entries);
+    free(p->names);
+    p->entries = NULL;
+    p->count = 0;
+    p->names = NULL;
+    p->names_len = 0;
+}
+
+static int task_collect_index_entries(git_index *index, task_packed_index *out) {
+    memset(out, 0, sizeof(*out));
+    size_t count = git_index_entrycount(index);
+    if (count == 0) {
+        return 0;
+    }
+    if (count > SIZE_MAX / sizeof(task_packed_index_entry)) {
+        git_error_set_oom();
+        return GIT_ERROR;
+    }
+    task_packed_index_entry *entries = (task_packed_index_entry *)malloc(count * sizeof(task_packed_index_entry));
+    if (!entries) {
+        git_error_set_oom();
+        return GIT_ERROR;
+    }
+    size_t names_len = 0;
+    for (size_t i = 0; i < count; i++) {
+        const git_index_entry *entry = git_index_get_byindex(index, i);
+        if (!entry) {
+            free(entries);
+            git_error_set_str(GIT_ERROR_INDEX, "index entry missing at index");
+            return GIT_ERROR;
+        }
+        const char *path = entry->path;
+        size_t len = path ? strlen(path) : 0;
+        if (len > SIZE_MAX - 1 || names_len > SIZE_MAX - len - 1) {
+            free(entries);
+            git_error_set_oom();
+            return GIT_ERROR;
+        }
+        entries[i].name_offset = names_len;
+        entries[i].name_len = len;
+        entries[i].id = entry->id;
+        entries[i].mode = entry->mode;
+        entries[i].stage = git_index_entry_stage(entry);
+        entries[i].flags = entry->flags;
+        entries[i].flags_extended = entry->flags_extended;
+        names_len += len + 1;
+    }
+    char *names = (char *)malloc(names_len);
+    if (!names) {
+        free(entries);
+        git_error_set_oom();
+        return GIT_ERROR;
+    }
+    for (size_t i = 0; i < count; i++) {
+        const git_index_entry *entry = git_index_get_byindex(index, i);
+        if (!entry) {
+            free(names);
+            free(entries);
+            git_error_set_str(GIT_ERROR_INDEX, "index entry missing at index");
+            return GIT_ERROR;
+        }
+        const char *path = entry->path;
+        size_t offset = entries[i].name_offset;
+        size_t len = entries[i].name_len;
+        if (len > 0) {
+            memcpy(names + offset, path, len);
+        }
+        names[offset + len] = '\0';
+    }
+    out->entries = entries;
+    out->count = count;
+    out->names = names;
+    out->names_len = names_len;
+    return 0;
+}
 */
 import "C"
 
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"unsafe"
@@ -236,6 +334,48 @@ func (r *Repository) AuditIndex() (IndexAudit, error) {
 	return result, err
 }
 
+func indexEntries(index *C.git_index) ([]IndexEntry, error) {
+	var packed C.task_packed_index
+	if err := nativeError("collect index entries", C.task_collect_index_entries(index, &packed)); err != nil {
+		return nil, err
+	}
+	if packed.count == 0 {
+		return nil, nil
+	}
+	defer C.task_packed_index_free(&packed)
+	if packed.count > C.size_t(math.MaxInt) {
+		return nil, errors.New("index entry count does not fit in memory")
+	}
+	if packed.entries == nil {
+		return nil, errors.New("index entries have null buffer with non-zero count")
+	}
+	rawNames, err := copyNativeBytes(unsafe.Pointer(packed.names), uint64(packed.names_len), "index entry paths")
+	if err != nil {
+		return nil, err
+	}
+	names := unsafe.String(unsafe.SliceData(rawNames), len(rawNames))
+	nativeEntries := unsafe.Slice(packed.entries, int(packed.count))
+	result := make([]IndexEntry, len(nativeEntries))
+	for i := range nativeEntries {
+		entry := &nativeEntries[i]
+		if entry.name_offset > packed.names_len || entry.name_len > packed.names_len-entry.name_offset {
+			return nil, errors.New("index entry path out of bounds")
+		}
+		start := int(entry.name_offset)
+		end := start + int(entry.name_len)
+		result[i] = IndexEntry{
+			Path:         names[start:end],
+			ID:           objectID(&entry.id),
+			Mode:         uint32(entry.mode),
+			Stage:        int(entry.stage),
+			AssumeValid:  entry.flags&C.GIT_INDEX_ENTRY_VALID != 0,
+			SkipWorktree: entry.flags_extended&C.GIT_INDEX_ENTRY_SKIP_WORKTREE != 0,
+			IntentToAdd:  entry.flags_extended&C.GIT_INDEX_ENTRY_INTENT_TO_ADD != 0,
+		}
+	}
+	return result, nil
+}
+
 // IndexEntries opens a new handle to the on-disk index, not a repository-cached
 // copy. It never creates, refreshes or writes the real index.
 func (r *Repository) IndexEntries() ([]IndexEntry, error) {
@@ -253,14 +393,9 @@ func (r *Repository) IndexEntries() ([]IndexEntry, error) {
 			return err
 		}
 		defer C.git_index_free(index)
-		count := C.git_index_entrycount(index)
-		if count > 0 {
-			result = make([]IndexEntry, 0, int(count))
-		}
-		for i := C.size_t(0); i < count; i++ {
-			result = append(result, indexEntryFromNative(C.git_index_get_byindex(index, i)))
-		}
-		return nil
+		var err error
+		result, err = indexEntries(index)
+		return err
 	})
 	return result, err
 }

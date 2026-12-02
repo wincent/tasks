@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -907,5 +909,168 @@ func TestRepositoryValidateIndexFormatCache(t *testing.T) {
 	sharedIndexFormatCache.mu.Unlock()
 	if stillCached {
 		t.Fatal("unsupported index left stale entry in sharedIndexFormatCache")
+	}
+}
+
+func TestIndexEntriesPacked(t *testing.T) {
+	t.Parallel()
+	r, _ := fixture(t, false)
+	paths, err := r.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexPath := filepath.Join(paths.GitDir, "index")
+
+	// Missing index returns nil without creating .git/index on disk.
+	missing, err := r.IndexEntries()
+	if err != nil || missing != nil {
+		t.Fatalf("missing IndexEntries = %#v, %v; want nil, nil", missing, err)
+	}
+	if _, err := os.Stat(indexPath); !os.IsNotExist(err) {
+		t.Fatalf("missing IndexEntries created index file: %v", err)
+	}
+
+	// Empty on-disk index returns nil without modifying index bytes.
+	sparseIndexFixture(t, r, nil)
+	emptyBefore := readFile(t, indexPath)
+	emptyEntries, err := r.IndexEntries()
+	if err != nil || emptyEntries != nil {
+		t.Fatalf("empty IndexEntries = %#v, %v; want nil, nil", emptyEntries, err)
+	}
+	if !bytes.Equal(emptyBefore, readFile(t, indexPath)) {
+		t.Fatal("empty IndexEntries modified index bytes")
+	}
+
+	b1, err := r.WriteBlob([]byte("blob-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := r.WriteBlob([]byte("blob-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	subCommit := commit(t, r, "submodule-target")
+
+	// Build a wide index covering all file modes, safety flags, conflict
+	// stages, combined flags, and special path characters.
+	const wideCount = 300
+	want := make([]IndexEntry, 0, wideCount+10)
+	for i := range wideCount {
+		blob := b1
+		mode := uint32(0100644)
+		if i%2 == 1 {
+			blob = b2
+			mode = 0100755
+		}
+		want = append(want, IndexEntry{
+			Path: fmt.Sprintf("tasks/TASKS-%04d Task title %d.md", i, i),
+			ID:   blob,
+			Mode: mode,
+		})
+	}
+	want = append(want,
+		IndexEntry{Path: "a-assumed.txt", ID: b1, Mode: 0100644, AssumeValid: true},
+		IndexEntry{Path: "a-combined.txt", ID: b2, Mode: 0100755, AssumeValid: true, SkipWorktree: true, IntentToAdd: true},
+		IndexEntry{Path: "café/résumé.md", ID: b1, Mode: 0100644},
+		IndexEntry{Path: "conflict/file.md", ID: b1, Mode: 0100644, Stage: 1},
+		IndexEntry{Path: "conflict/file.md", ID: b2, Mode: 0100644, Stage: 2},
+		IndexEntry{Path: "conflict/file.md", ID: b1, Mode: 0100755, Stage: 3},
+		IndexEntry{Path: "nested/literal[abc]\tname", ID: b2, Mode: 0100644, IntentToAdd: true},
+		IndexEntry{Path: "sparse/hidden.txt", ID: b1, Mode: 0100644, SkipWorktree: true},
+		IndexEntry{Path: "symlink", ID: b2, Mode: 0120000},
+		IndexEntry{Path: "z-submod", ID: subCommit, Mode: 0160000},
+	)
+	sort.Slice(want, func(i, j int) bool {
+		if want[i].Path != want[j].Path {
+			return want[i].Path < want[j].Path
+		}
+		return want[i].Stage < want[j].Stage
+	})
+
+	sparseIndexFixture(t, r, want)
+	before := readFile(t, indexPath)
+	got, err := r.IndexEntries()
+	if err != nil {
+		t.Fatalf("IndexEntries: %v", err)
+	}
+	if !bytes.Equal(before, readFile(t, indexPath)) {
+		t.Fatal("IndexEntries modified index bytes")
+	}
+
+	// Force GC so any dangling pointer into freed C slab memory would fail.
+	runtime.GC()
+
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("IndexEntries mismatch: got %d entries, want %d", len(got), len(want))
+	}
+
+	// Atomically replacing the index on disk is immediately observed.
+	replacement := filepath.Join(paths.GitDir, "replacement-packed-index")
+	writeFile(t, replacement, emptyBefore)
+	if err := os.Rename(replacement, indexPath); err != nil {
+		t.Fatal(err)
+	}
+	afterReplace, err := r.IndexEntries()
+	if err != nil || afterReplace != nil {
+		t.Fatalf("post-replacement IndexEntries = %#v, %v; want nil, nil", afterReplace, err)
+	}
+
+	// Closed repository handles return ErrClosed.
+	closed, err := Open(paths.GitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed.Close()
+	if _, err := closed.IndexEntries(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("closed IndexEntries: got %v, want ErrClosed", err)
+	}
+}
+
+func BenchmarkIndexEntries(b *testing.B) {
+	root := filepath.Join(b.TempDir(), "repository")
+	r, err := Init(root, "", false)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer r.Close()
+	blob, err := r.WriteBlob([]byte("task content\n"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	const width = 500
+	edits := make([]TreeEdit, 0, width)
+	for i := range width {
+		edits = append(edits, TreeEdit{
+			Path: fmt.Sprintf("tasks/TASKS-%04d Benchmark task entry title %d.md", i+1, i+1),
+			ID:   blob,
+			Mode: 0100644,
+		})
+	}
+	tree, err := r.EditTree(ID{}, edits)
+	if err != nil {
+		b.Fatal(err)
+	}
+	rev, err := r.WriteCommit(tree, nil, testSignature, testSignature, "bench\n")
+	if err != nil {
+		b.Fatal(err)
+	}
+	paths, err := r.Paths()
+	if err != nil {
+		b.Fatal(err)
+	}
+	isolated := filepath.Join(paths.GitDir, "bench-index")
+	if err := r.EditIndexFile(isolated, rev, nil); err != nil {
+		b.Fatal(err)
+	}
+	real := filepath.Join(paths.GitDir, "index")
+	if err := os.Rename(isolated, real); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		got, err := r.IndexEntries()
+		if err != nil || len(got) != width {
+			b.Fatalf("IndexEntries: %d %v", len(got), err)
+		}
 	}
 }
