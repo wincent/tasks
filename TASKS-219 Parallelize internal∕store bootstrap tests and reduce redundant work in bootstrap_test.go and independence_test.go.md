@@ -1,6 +1,6 @@
 # TASKS-219: Parallelize internal/store bootstrap tests and reduce redundant work in bootstrap_test.go and independence_test.go
 
-Status: active
+Status: merged
 
 ## Description
 
