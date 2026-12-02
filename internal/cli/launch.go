@@ -291,8 +291,18 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 	}
 	p := streams.presentation(streams.Out)
 	if included && head.ID == source.Head.ID {
-		if interactive && (task.Status == "open" || task.Status == "blocked" || task.Status == "active") {
-			return launchBlocked(repo, directory, prefix, defaultTarget, n, record, errors.New("Pi exited without implementation commits; run again to continue, or close if no changes are needed"))
+		if interactive {
+			switch task.Status {
+			case "open", "blocked", "active":
+				return launchBlocked(repo, directory, prefix, defaultTarget, n, record, errors.New("Pi exited without implementation commits; run again to continue, or close if no changes are needed"))
+			case "merged", "done":
+				if err := setResult(ctx, repo, prefix, defaultTarget, n, task.Status, ""); err != nil {
+					return err
+				}
+				p.printTaskHeadline(task, "ℹ️", "", " "+p.paint("remains "+task.Status+" without new changes", "1;36")+".")
+				fmt.Fprintf(streams.Out, "Checkout: %s; session: %s\n", p.inline(root), p.inline(record.SessionFile))
+				return nil
+			}
 		}
 		note := record.Summary
 		if note == "" {

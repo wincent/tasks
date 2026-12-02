@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/process"
 	"github.com/wincent/tasks/internal/store"
 	"github.com/wincent/tasks/internal/testutil"
@@ -672,4 +673,240 @@ func TestTaskSessionFinishRunClamping(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPiWithoutNewCommitsPreservesMergedAndDoneStatus(t *testing.T) {
+	t.Parallel()
+
+	t.Run("merged", func(t *testing.T) {
+		t.Parallel()
+		wf := taskWorkflowFixture(t)
+		repo, root := wf.repo, wf.root
+		run(t, root, "create", "Merged task", "--body", "requirements")
+		if out, err := wf.invokePi(context.Background(), root, func(_ context.Context, child process.Command) process.Result {
+			commitImplementation(t, piWorktree(t, child), "feature.txt", "implemented\n")
+			return process.Result{}
+		}, "run", "1"); err != nil {
+			t.Fatalf("initial run: %v\n%s", err, out)
+		}
+		assertTaskStatus(t, root, 1, "merged")
+
+		// Advance main so rerunning starts a fresh worktree at the current destination tip.
+		mainTip := commitImplementation(t, root, "later.txt", "main moved\n")
+		before := run(t, root, "show", "1", "--raw")
+
+		slave, readOut := testutil.CapturePTY(t, 120)
+		var worktree, session string
+		err := Run(context.Background(), root, []string{"pi", "1"}, IO{
+			In:  slave,
+			Out: slave,
+			Env: testutil.EnvWithOverrides(wf.env, "NO_COLOR=1"),
+			Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+				worktree, session = piWorktree(t, child), child.Args[2]
+				if got := fixtureRevision(t, openFixtureRepo(t, worktree), "HEAD"); got != mainTip {
+					t.Fatalf("fresh worktree HEAD = %s, want current main %s", got, mainTip)
+				}
+				assertTaskStatus(t, root, 1, "active")
+				return process.Result{}
+			}),
+		})
+		out := readOut()
+		if err != nil {
+			t.Fatalf("tasks pi 1 on merged task failed: %v\n%s", err, out)
+		}
+		assertTaskStatus(t, root, 1, "merged")
+		if after := run(t, root, "show", "1", "--raw"); after != before {
+			t.Fatalf("task content changed:\nbefore:\n%s\nafter:\n%s", before, after)
+		}
+		if got := fixtureRevision(t, repo, mainRef); got != mainTip {
+			t.Fatalf("main moved from %s to %s", mainTip, got)
+		}
+		wantHeadline := "EXAMPLE-1 (Merged task) remains merged without new changes.\n"
+		wantCheckout := fmt.Sprintf("Checkout: %s; session: %s\n", worktree, session)
+		if !strings.Contains(out, wantHeadline) || !strings.Contains(out, wantCheckout) {
+			t.Fatalf("output = %q, want %q and %q", out, wantHeadline, wantCheckout)
+		}
+		if strings.Contains(out, "closed without changes") {
+			t.Fatalf("unexpected close output: %q", out)
+		}
+	})
+
+	t.Run("merged-with-new-commit-marks-done", func(t *testing.T) {
+		t.Parallel()
+		wf := taskWorkflowFixture(t)
+		repo, root := wf.repo, wf.root
+		run(t, root, "create", "Merged follow-up", "--body", "requirements")
+		if out, err := wf.invokePi(context.Background(), root, func(_ context.Context, child process.Command) process.Result {
+			commitImplementation(t, piWorktree(t, child), "feature.txt", "v1\n")
+			return process.Result{}
+		}, "run", "1"); err != nil {
+			t.Fatalf("initial run: %v\n%s", err, out)
+		}
+		assertTaskStatus(t, root, 1, "merged")
+		mainTip := fixtureRevision(t, repo, mainRef)
+
+		slave, readOut := testutil.CapturePTY(t, 120)
+		err := Run(context.Background(), root, []string{"pi", "1"}, IO{
+			In:  slave,
+			Out: slave,
+			Env: testutil.EnvWithOverrides(wf.env, "NO_COLOR=1"),
+			Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+				commitImplementation(t, piWorktree(t, child), "followup.txt", "v2\n")
+				return process.Result{}
+			}),
+		})
+		out := readOut()
+		if err != nil {
+			t.Fatalf("tasks pi 1 with new commit failed: %v\n%s", err, out)
+		}
+		assertTaskStatus(t, root, 1, "done")
+		if !strings.Contains(out, "EXAMPLE-1 (Merged follow-up) ready for review.\n") {
+			t.Fatalf("output = %q, want ready for review", out)
+		}
+		if got := fixtureRevision(t, repo, mainRef); got != mainTip {
+			t.Fatalf("interactive pi merged into main: %s != %s", got, mainTip)
+		}
+	})
+
+	t.Run("done-already-included", func(t *testing.T) {
+		t.Parallel()
+		wf := taskWorkflowFixture(t)
+		repo, root := wf.repo, wf.root
+		base := fixtureRevision(t, repo, mainRef)
+		run(t, root, "create", "Done task", "--body", "requirements")
+		var impl git.ID
+		var worktree string
+		if out, err := wf.invokePi(context.Background(), root, func(_ context.Context, child process.Command) process.Result {
+			worktree = piWorktree(t, child)
+			impl = commitImplementation(t, worktree, "done.txt", "implemented\n")
+			return process.Result{}
+		}, "run", "1", "--no-merge"); err != nil {
+			t.Fatalf("initial run --no-merge: %v\n%s", err, out)
+		}
+		assertTaskStatus(t, root, 1, "done")
+
+		// Include the committed work in main without changing task status.
+		setRef(t, repo, mainRef, impl, base)
+		before := run(t, root, "show", "1", "--raw")
+
+		slave, readOut := testutil.CapturePTY(t, 120)
+		var session string
+		err := Run(context.Background(), root, []string{"pi", "1"}, IO{
+			In:  slave,
+			Out: slave,
+			Env: testutil.EnvWithOverrides(wf.env, "NO_COLOR=1"),
+			Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+				if got := piWorktree(t, child); got != worktree {
+					t.Fatalf("resumed worktree = %q, want %q", got, worktree)
+				}
+				session = child.Args[2]
+				assertTaskStatus(t, root, 1, "active")
+				return process.Result{}
+			}),
+		})
+		out := readOut()
+		if err != nil {
+			t.Fatalf("tasks pi 1 on included done task failed: %v\n%s", err, out)
+		}
+		assertTaskStatus(t, root, 1, "done")
+		if after := run(t, root, "show", "1", "--raw"); after != before {
+			t.Fatalf("task content changed:\nbefore:\n%s\nafter:\n%s", before, after)
+		}
+		wantHeadline := "EXAMPLE-1 (Done task) remains done without new changes.\n"
+		wantCheckout := fmt.Sprintf("Checkout: %s; session: %s\n", worktree, session)
+		if !strings.Contains(out, wantHeadline) || !strings.Contains(out, wantCheckout) {
+			t.Fatalf("output = %q, want %q and %q", out, wantHeadline, wantCheckout)
+		}
+		if strings.Contains(out, "closed without changes") {
+			t.Fatalf("unexpected close output: %q", out)
+		}
+	})
+
+	for _, initial := range []string{"open", "blocked", "active"} {
+		t.Run("interactive-"+initial+"-blocks", func(t *testing.T) {
+			t.Parallel()
+			wf := taskWorkflowFixture(t)
+			repo, root := wf.repo, wf.root
+			run(t, root, "create", "Incomplete "+initial, "--body", "requirements")
+			if initial != "open" {
+				if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 1, initial, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			slave, _ := testutil.CapturePTY(t, 120)
+			err := Run(context.Background(), root, []string{"pi", "1"}, IO{
+				In:  slave,
+				Out: slave,
+				Env: testutil.EnvWithOverrides(wf.env, "NO_COLOR=1"),
+				Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+					piWorktree(t, child)
+					return process.Result{}
+				}),
+			})
+			if err == nil || !strings.Contains(err.Error(), "Pi exited without implementation commits") {
+				t.Fatalf("tasks pi 1 on %s task: got %v, want no-commits error", initial, err)
+			}
+			assertTaskStatus(t, root, 1, "blocked")
+		})
+	}
+
+	t.Run("interactive-closed-stays-closed", func(t *testing.T) {
+		t.Parallel()
+		wf := taskWorkflowFixture(t)
+		root := wf.root
+		run(t, root, "create", "Already closed", "--body", "requirements")
+		run(t, root, "close", "1", "--body", "wontfix")
+
+		slave, readOut := testutil.CapturePTY(t, 120)
+		err := Run(context.Background(), root, []string{"pi", "1"}, IO{
+			In:  slave,
+			Out: slave,
+			Env: testutil.EnvWithOverrides(wf.env, "NO_COLOR=1"),
+			Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+				piWorktree(t, child)
+				return process.Result{}
+			}),
+		})
+		out := readOut()
+		if err != nil {
+			t.Fatalf("tasks pi 1 on closed task failed: %v\n%s", err, out)
+		}
+		assertTaskStatus(t, root, 1, "closed")
+		if !strings.Contains(out, "EXAMPLE-1 (Already closed) closed without changes.\n") {
+			t.Fatalf("output = %q, want closed without changes", out)
+		}
+		if raw := run(t, root, "show", "1", "--raw"); !strings.Contains(raw, "Pi exited successfully without new implementation changes.") {
+			t.Fatalf("expected default close note in task content:\n%s", raw)
+		}
+	})
+
+	t.Run("noninteractive-run-on-merged-still-closes", func(t *testing.T) {
+		t.Parallel()
+		wf := taskWorkflowFixture(t)
+		root := wf.root
+		run(t, root, "create", "Merged headless", "--body", "requirements")
+		if out, err := wf.invokePi(context.Background(), root, func(_ context.Context, child process.Command) process.Result {
+			commitImplementation(t, piWorktree(t, child), "feature.txt", "implemented\n")
+			return process.Result{}
+		}, "run", "1"); err != nil {
+			t.Fatalf("initial run: %v\n%s", err, out)
+		}
+		assertTaskStatus(t, root, 1, "merged")
+
+		out, err := wf.invokePi(context.Background(), root, func(_ context.Context, child process.Command) process.Result {
+			piWorktree(t, child)
+			return process.Result{}
+		}, "run", "1")
+		if err != nil {
+			t.Fatalf("tasks run 1 on merged task failed: %v\n%s", err, out)
+		}
+		assertTaskStatus(t, root, 1, "closed")
+		if !strings.Contains(out, "EXAMPLE-1 (Merged headless) closed without changes.\n") {
+			t.Fatalf("output = %q, want closed without changes", out)
+		}
+		if raw := run(t, root, "show", "1", "--raw"); !strings.Contains(raw, "Pi exited successfully without new implementation changes.") {
+			t.Fatalf("expected default close note in task content:\n%s", raw)
+		}
+	})
 }
