@@ -5,26 +5,18 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"unicode/utf8"
 
 	"github.com/wincent/tasks/internal/git"
 )
 
-func parseTicketTopicPath(name string) (string, bool, error) {
+func parseTicketTopicPath(name string) (string, bool) {
 	// Scan all ticket prefixes; the implementation prefix can change.
-	match := ticketName.FindStringSubmatch(filepath.Base(name))
-	if match == nil {
-		return "", false, nil
+	prefix, number, _, ok := parseTicketBase(filepath.Base(name))
+	if !ok || !inTicketLocation(name, number) {
+		return "", false
 	}
-	number, err := strconv.Atoi(match[2])
-	if err != nil {
-		return "", false, err
-	}
-	if !inTicketLocation(name, number) {
-		return "", false, nil
-	}
-	return match[1] + "-" + match[2], true, nil
+	return prefix.ID(number), true
 }
 
 // CommittedTopics reads recorded topics from all active and archived tickets
@@ -43,10 +35,7 @@ func (store *Store) CommittedTopics(revision git.ID) (map[string]string, error) 
 	}
 	topics := make(map[string]string)
 	for _, entry := range append(entries, archived...) {
-		id, ok, err := parseTicketTopicPath(entry.name)
-		if err != nil {
-			return nil, err
-		}
+		id, ok := parseTicketTopicPath(entry.name)
 		if !ok {
 			continue
 		}
@@ -88,9 +77,7 @@ func (store *Store) workingTopics() (map[string]string, int, error) {
 			scopePaths = append(scopePaths, name)
 			continue
 		}
-		if _, ok, err := parseTicketTopicPath(name); err != nil {
-			return nil, 0, err
-		} else if ok {
+		if _, ok := parseTicketTopicPath(name); ok {
 			scopePaths = append(scopePaths, name)
 		}
 	}
@@ -105,10 +92,7 @@ func (store *Store) workingTopics() (map[string]string, int, error) {
 	candidates := make(map[string]workingCandidate)
 	for _, change := range changes {
 		name := filepath.FromSlash(change.Path)
-		id, ok, err := parseTicketTopicPath(name)
-		if err != nil {
-			return nil, 0, err
-		}
+		id, ok := parseTicketTopicPath(name)
 		if !ok {
 			continue
 		}
@@ -122,10 +106,7 @@ func (store *Store) workingTopics() (map[string]string, int, error) {
 			continue
 		}
 		name := filepath.FromSlash(entry.Path)
-		id, ok, err := parseTicketTopicPath(name)
-		if err != nil {
-			return nil, 0, err
-		}
+		id, ok := parseTicketTopicPath(name)
 		if !ok {
 			continue
 		}
