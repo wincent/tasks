@@ -1,6 +1,6 @@
 # TASKS-238: Guard history_next_record C prefix offset against prefixes containing slash
 
-Status: active
+Status: merged
 
 ## Description
 
