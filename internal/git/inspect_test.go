@@ -1103,6 +1103,8 @@ func TestHistoryRecords(t *testing.T) {
 		{Bucket: "archive/0", Prefix: "EXAMPLE-99 "},
 		{Bucket: "archive/1000", Prefix: "EXAMPLE-1001 "},
 		{Bucket: "archive/0", Prefix: "EXAMPLE-1\x00 "},
+		{Bucket: "archive/0", Prefix: "archive/"},
+		{Bucket: "archive/0", Prefix: "EXAMPLE-1/"},
 	}
 	got, err := r.HistoryRecords(root, reqs)
 	if err != nil {
@@ -1221,6 +1223,9 @@ func TestTreeTicketEntries(t *testing.T) {
 		{name: "missing-bucket-ok", bucket: "archive/2000", prefix: "EXAMPLE-1 ", wantNames: []string{"EXAMPLE-1 One.md:100644"}},
 		{name: "not-found", bucket: "archive/0", prefix: "EXAMPLE-99 ", wantNames: nil},
 		{name: "obstructed-bucket", bucket: "archive/1000", prefix: "EXAMPLE-1001 ", wantErr: `expected a directory in the committed tree: "archive/1000"`},
+		{name: "prefix-slash-matching-archive-dir", bucket: "archive/0", prefix: "archive/", wantErr: "must not contain '/'"},
+		{name: "prefix-slash-matching-dir-with-suffix", bucket: "archive/0", prefix: "EXAMPLE-1/One.md", wantErr: "must not contain '/'"},
+		{name: "prefix-nul", bucket: "archive/0", prefix: "EXAMPLE-1\x00 ", wantErr: "Git argument contains NUL"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := r.TreeTicketEntries(commit, tc.bucket, tc.prefix)
@@ -1252,6 +1257,82 @@ func TestTreeTicketEntries(t *testing.T) {
 	// Empty bucket skips archive inspection even if archive is obstructed.
 	if got, err := r.TreeTicketEntries(obstructedArchiveCommit, "", "EXAMPLE-1 "); err != nil || len(got) != 1 || got[0].Name != "EXAMPLE-1 One.md" {
 		t.Fatalf("empty bucket with obstructed archive = (%+v, %v)", got, err)
+	}
+}
+
+func TestHistoryPrefixSlashGuard(t *testing.T) {
+	t.Parallel()
+	r, _ := fixture(t, false)
+	blob, err := r.WriteBlob([]byte("record"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTree := func(entries ...TreeEntry) ID {
+		t.Helper()
+		id, err := r.WriteTree(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	subTree := writeTree()
+	e1 := TreeEntry{Name: "EXAMPLE-1 One.md", ID: blob, Mode: 0100644}
+	bucket0 := writeTree(TreeEntry{Name: "EXAMPLE-2 Two.md", ID: blob, Mode: 0100644})
+	archive := writeTree(TreeEntry{Name: "0", ID: bucket0, Mode: 0040000})
+	root := writeTree(
+		TreeEntry{Name: "EXAMPLE-1", ID: subTree, Mode: 0040000},
+		e1,
+		TreeEntry{Name: "archive", ID: archive, Mode: 0040000},
+		TreeEntry{Name: "archive-a.md", ID: blob, Mode: 0100644},
+		TreeEntry{Name: "archive0.md", ID: blob, Mode: 0100644},
+	)
+	commit, err := r.WriteCommit(root, nil, testSignature, testSignature, "commit\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	slashPrefixes := []string{"archive/", "archive/0/", "archive/x.md", "EXAMPLE-1/", "EXAMPLE-1/One.md"}
+	for _, prefix := range slashPrefixes {
+		if entry, err := r.HistoryRecord(root, "archive/0", prefix); err == nil || !strings.Contains(err.Error(), "must not contain '/'") {
+			t.Fatalf("HistoryRecord(%q) = (%+v, %v), want slash prefix error", prefix, entry, err)
+		}
+		if entries, err := r.TreeTicketEntries(commit, "archive/0", prefix); err == nil || !strings.Contains(err.Error(), "must not contain '/'") {
+			t.Fatalf("TreeTicketEntries(%q) = (%+v, %v), want slash prefix error", prefix, entries, err)
+		}
+	}
+
+	// HistoryRecords rejects slash prefixes per request without failing valid siblings.
+	batchReqs := []HistoryRecordRequest{
+		{Bucket: "archive/0", Prefix: "EXAMPLE-1 "},
+		{Bucket: "archive/0", Prefix: "archive/"},
+		{Bucket: "archive/0", Prefix: "EXAMPLE-1/One.md"},
+		{Bucket: "archive/0", Prefix: "EXAMPLE-2 "},
+	}
+	batchGot, err := r.HistoryRecords(root, batchReqs)
+	if err != nil {
+		t.Fatalf("HistoryRecords: %v", err)
+	}
+	if batchGot[0].Err != nil || batchGot[0].Entry != e1 {
+		t.Fatalf("batchGot[0] = %+v, want %+v", batchGot[0], e1)
+	}
+	for _, i := range []int{1, 2} {
+		if batchGot[i].Err == nil || !strings.Contains(batchGot[i].Err.Error(), "must not contain '/'") {
+			t.Fatalf("batchGot[%d] (%q) = %+v, want slash prefix error", i, batchReqs[i].Prefix, batchGot[i])
+		}
+	}
+	if batchGot[3].Err != nil || batchGot[3].Entry.Name != "EXAMPLE-2 Two.md" {
+		t.Fatalf("batchGot[3] = %+v, want EXAMPLE-2 Two.md", batchGot[3])
+	}
+
+	// Exercise the C bounds check in history_next_record directly on prefixes
+	// containing '/' that match a directory entry name in Git's tree sort order.
+	for _, prefix := range slashPrefixes {
+		if entry, err := r.historyRecord(root, "archive/0", prefix); err != nil || entry.Name != "" {
+			t.Fatalf("historyRecord(%q) = (%+v, %v), want empty match without error", prefix, entry, err)
+		}
+		if entries, err := r.treeTicketEntries(commit, "archive/0", prefix); err != nil || len(entries) != 0 {
+			t.Fatalf("treeTicketEntries(%q) = (%+v, %v), want no entries without error", prefix, entries, err)
+		}
 	}
 }
 
