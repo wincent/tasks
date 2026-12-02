@@ -1014,3 +1014,242 @@ func TestSparseCheckCleanMultiFileMergeAndValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestSparseCaseOnlyRenameIgnoreCase(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		from        string
+		to          string
+		baseContent string
+		newContent  string
+		omitted     bool
+	}{
+		{name: "materialized-lower-to-upper-unchanged", from: "keep/foo.txt", to: "keep/Foo.txt", baseContent: "same\n", newContent: "same\n", omitted: false},
+		{name: "materialized-upper-to-lower-unchanged", from: "keep/Foo.txt", to: "keep/foo.txt", baseContent: "same\n", newContent: "same\n", omitted: false},
+		{name: "materialized-lower-to-upper-modified", from: "keep/foo.txt", to: "keep/Foo.txt", baseContent: "before\n", newContent: "after\n", omitted: false},
+		{name: "materialized-upper-to-lower-modified", from: "keep/Foo.txt", to: "keep/foo.txt", baseContent: "before\n", newContent: "after\n", omitted: false},
+		{name: "omitted-lower-to-upper-unchanged", from: "omit/foo.txt", to: "omit/Foo.txt", baseContent: "same\n", newContent: "same\n", omitted: true},
+		{name: "omitted-upper-to-lower-unchanged", from: "omit/Foo.txt", to: "omit/foo.txt", baseContent: "same\n", newContent: "same\n", omitted: true},
+		{name: "omitted-lower-to-upper-modified", from: "omit/foo.txt", to: "omit/Foo.txt", baseContent: "before\n", newContent: "after\n", omitted: true},
+		{name: "omitted-upper-to-lower-modified", from: "omit/Foo.txt", to: "omit/foo.txt", baseContent: "before\n", newContent: "after\n", omitted: true},
+	}
+
+	setupSparseCaseRepo := func(t *testing.T, initialPath, initialContent string) (*Repository, string, ID) {
+		t.Helper()
+		r, root := fixture(t, false)
+		files := map[string]string{
+			"keep/other.txt": "base\n",
+			"omit/other.txt": "base\n",
+			initialPath:      initialContent,
+		}
+		base := commitFiles(t, r, ID{}, files)
+		publish(t, r, "refs/heads/main", base, ID{})
+		checkoutInitial(t, r, base)
+		entries, err := r.IndexEntries()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range entries {
+			entries[i].SkipWorktree = strings.HasPrefix(entries[i].Path, "omit/")
+		}
+		index := sparseIndexFixture(t, r, entries)
+		if err := os.RemoveAll(filepath.Join(root, "omit")); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.SetLocalConfig("core.sparseCheckout", "true"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(filepath.Dir(index), "info"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		testutil.WriteFile(t, filepath.Join(filepath.Dir(index), "info", "sparse-checkout"), []byte("/*\n!/*/\n/keep/\n"))
+		r = openWithIgnoreCase(t, r, root, true)
+		return r, root, base
+	}
+
+	verifyState := func(t *testing.T, r *Repository, root string, commitID ID, from, to, wantContent string, wantOmitted bool) {
+		t.Helper()
+		entries, err := r.IndexEntries()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var foundFrom, foundTo bool
+		var toSkip bool
+		for _, e := range entries {
+			switch e.Path {
+			case from:
+				foundFrom = true
+			case to:
+				foundTo = true
+				toSkip = e.SkipWorktree
+			}
+		}
+		if foundFrom || !foundTo {
+			t.Fatalf("index entries mismatch: foundFrom=%v foundTo=%v entries=%+v", foundFrom, foundTo, entries)
+		}
+		if toSkip != wantOmitted {
+			t.Fatalf("index %q SkipWorktree=%v, want %v", to, toSkip, wantOmitted)
+		}
+		if entry, err := r.Entry(commitID, from); err == nil {
+			t.Fatalf("tree still has %q: %+v", from, entry)
+		}
+		entry, err := r.Entry(commitID, to)
+		if err != nil {
+			t.Fatalf("tree missing %q: %v", to, err)
+		}
+		data, err := r.Blob(entry.ID)
+		if err != nil || string(data) != wantContent {
+			t.Fatalf("tree %q = (%q, %v), want %q", to, data, err, wantContent)
+		}
+		if wantOmitted {
+			if _, err := os.Lstat(filepath.Join(root, filepath.FromSlash(to))); !os.IsNotExist(err) {
+				t.Fatalf("omitted path %q exists on disk: %v", to, err)
+			}
+			if _, err := os.Lstat(filepath.Join(root, filepath.FromSlash(from))); !os.IsNotExist(err) {
+				t.Fatalf("old omitted path %q exists on disk: %v", from, err)
+			}
+		} else {
+			if got := string(testutil.ReadFile(t, filepath.Join(root, filepath.FromSlash(to)))); got != wantContent {
+				t.Fatalf("worktree %q = %q, want %q", to, got, wantContent)
+			}
+			assertExactDiskPath(t, root, to)
+		}
+		if err := r.RequireClean(); err != nil {
+			t.Fatalf("RequireClean: %v", err)
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run("merge/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, root, base := setupSparseCaseRepo(t, tc.from, tc.baseContent)
+			ours := commitFiles(t, r, base, map[string]string{"keep/other.txt": "ours\n"})
+			theirs := commitFiles(t, r, base, map[string]string{tc.to: tc.newContent}, tc.from)
+			if err := r.Checkout(base, ours); err != nil {
+				t.Fatal(err)
+			}
+			publish(t, r, "refs/heads/main", ours, base)
+
+			mergedTree, err := r.MergeCleanIntoIndex(theirs)
+			if err != nil {
+				t.Fatalf("MergeCleanIntoIndex: %v", err)
+			}
+			merged, err := r.WriteCommit(mergedTree, []ID{ours, theirs}, testSignature, testSignature, "merge\n")
+			if err != nil {
+				t.Fatal(err)
+			}
+			publish(t, r, "refs/heads/main", merged, ours)
+			if err := r.CleanupOperation(); err != nil {
+				t.Fatal(err)
+			}
+			verifyState(t, r, root, merged, tc.from, tc.to, tc.newContent, tc.omitted)
+		})
+
+		t.Run("checkout/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, root, base := setupSparseCaseRepo(t, tc.from, tc.baseContent)
+			target := commitFiles(t, r, base, map[string]string{tc.to: tc.newContent}, tc.from)
+			if err := r.Checkout(base, target); err != nil {
+				t.Fatalf("Checkout: %v", err)
+			}
+			publish(t, r, "refs/heads/main", target, base)
+			verifyState(t, r, root, target, tc.from, tc.to, tc.newContent, tc.omitted)
+		})
+	}
+
+	t.Run("checkout/refuses-dirty-materialized-case-only-rename", func(t *testing.T) {
+		t.Parallel()
+		r, root, base := setupSparseCaseRepo(t, "keep/foo.txt", "before\n")
+		target := commitFiles(t, r, base, map[string]string{"keep/Foo.txt": "after\n"}, "keep/foo.txt")
+		paths, err := r.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		indexPath := filepath.Join(paths.GitDir, "index")
+		beforeIndex := testutil.ReadFile(t, indexPath)
+
+		testutil.WriteFile(t, filepath.Join(root, "keep/foo.txt"), []byte("dirty\n"))
+		if err := r.Checkout(base, target); err == nil || !strings.Contains(err.Error(), "dirty") {
+			t.Fatalf("expected dirty error, got %v", err)
+		}
+		if !bytes.Equal(beforeIndex, testutil.ReadFile(t, indexPath)) {
+			t.Fatal("failed checkout mutated index")
+		}
+		if got := string(testutil.ReadFile(t, filepath.Join(root, "keep/foo.txt"))); got != "dirty\n" {
+			t.Fatalf("failed checkout mutated worktree: %q", got)
+		}
+	})
+
+	t.Run("merge/refuses-untracked-at-target-for-omitted-case-only-rename", func(t *testing.T) {
+		t.Parallel()
+		r, root, base := setupSparseCaseRepo(t, "omit/foo.txt", "before\n")
+		ours := commitFiles(t, r, base, map[string]string{"keep/other.txt": "ours\n"})
+		theirs := commitFiles(t, r, base, map[string]string{"omit/Foo.txt": "after\n"}, "omit/foo.txt")
+		if err := r.Checkout(base, ours); err != nil {
+			t.Fatal(err)
+		}
+		publish(t, r, "refs/heads/main", ours, base)
+		paths, err := r.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		indexPath := filepath.Join(paths.GitDir, "index")
+		beforeIndex := testutil.ReadFile(t, indexPath)
+
+		if err := os.MkdirAll(filepath.Join(root, "omit"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		testutil.WriteFile(t, filepath.Join(root, "omit/Foo.txt"), []byte("precious\n"))
+		if _, err := r.MergeCleanIntoIndex(theirs); err == nil {
+			t.Fatal("expected error protecting untracked file at omitted rename target")
+		}
+		if !bytes.Equal(beforeIndex, testutil.ReadFile(t, indexPath)) {
+			t.Fatal("failed merge mutated index")
+		}
+		if got := string(testutil.ReadFile(t, filepath.Join(root, "omit/Foo.txt"))); got != "precious\n" {
+			t.Fatalf("failed merge mutated worktree: %q", got)
+		}
+	})
+
+	t.Run("merge/preserves-already-staged-omitted-case-only-rename", func(t *testing.T) {
+		t.Parallel()
+		r, root, base := setupSparseCaseRepo(t, "omit/foo.txt", "before\n")
+		ours := commitFiles(t, r, base, map[string]string{"keep/other.txt": "ours\n"})
+		theirs := commitFiles(t, r, base, map[string]string{"omit/Foo.txt": "after\n"}, "omit/foo.txt")
+		if err := r.Checkout(base, ours); err != nil {
+			t.Fatal(err)
+		}
+		publish(t, r, "refs/heads/main", ours, base)
+
+		entries, err := r.IndexEntries()
+		if err != nil {
+			t.Fatal(err)
+		}
+		afterID, err := r.WriteBlob([]byte("after\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range entries {
+			if entries[i].Path == "omit/foo.txt" {
+				entries[i].Path = "omit/Foo.txt"
+				entries[i].ID = afterID
+			}
+		}
+		sparseIndexFixture(t, r, entries)
+
+		mergedTree, err := r.MergeCleanIntoIndex(theirs)
+		if err != nil {
+			t.Fatalf("MergeCleanIntoIndex: %v", err)
+		}
+		merged, err := r.WriteCommit(mergedTree, []ID{ours, theirs}, testSignature, testSignature, "merge\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		publish(t, r, "refs/heads/main", merged, ours)
+		if err := r.CleanupOperation(); err != nil {
+			t.Fatal(err)
+		}
+		verifyState(t, r, root, merged, "omit/foo.txt", "omit/Foo.txt", "after\n", true)
+	})
+}

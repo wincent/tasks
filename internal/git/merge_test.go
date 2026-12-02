@@ -202,3 +202,250 @@ func TestRemoveWorktreeProtectsIgnoredAndChangedResources(t *testing.T) {
 	}
 	expectRef(t, repo, "refs/heads/topic", base)
 }
+
+func TestMergeCaseOnlyRenameIgnoreCase(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		from        string
+		to          string
+		baseContent string
+		newContent  string
+	}{
+		{name: "lower-to-upper-unchanged", from: "foo.txt", to: "Foo.txt", baseContent: "same\n", newContent: "same\n"},
+		{name: "upper-to-lower-unchanged", from: "Foo.txt", to: "foo.txt", baseContent: "same\n", newContent: "same\n"},
+		{name: "lower-to-upper-modified", from: "foo.txt", to: "Foo.txt", baseContent: "before\n", newContent: "after\n"},
+		{name: "upper-to-lower-modified", from: "Foo.txt", to: "foo.txt", baseContent: "before\n", newContent: "after\n"},
+		{name: "dir-lower-to-upper-unchanged", from: "dir/foo.txt", to: "Dir/foo.txt", baseContent: "same\n", newContent: "same\n"},
+		{name: "dir-upper-to-lower-modified", from: "Dir/foo.txt", to: "dir/foo.txt", baseContent: "before\n", newContent: "after\n"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo, root := fixture(t, false)
+			base := commitFiles(t, repo, ID{}, map[string]string{
+				tc.from:     tc.baseContent,
+				"other.txt": "base\n",
+			})
+			ours := commitFiles(t, repo, base, map[string]string{"other.txt": "ours\n"})
+			theirs := commitFiles(t, repo, base, map[string]string{tc.to: tc.newContent}, tc.from)
+			publish(t, repo, "refs/heads/main", ours, ID{})
+			checkoutInitial(t, repo, ours)
+			repo = openWithIgnoreCase(t, repo, root, true)
+
+			mergedTree, err := repo.MergeCleanIntoIndex(theirs)
+			if err != nil {
+				t.Fatalf("MergeCleanIntoIndex: %v", err)
+			}
+			merged, err := repo.WriteCommit(mergedTree, []ID{ours, theirs}, testSignature, testSignature, "merge\n")
+			if err != nil {
+				t.Fatal(err)
+			}
+			publish(t, repo, "refs/heads/main", merged, ours)
+			if err := repo.CleanupOperation(); err != nil {
+				t.Fatal(err)
+			}
+			if err := repo.RequireClean(); err != nil {
+				t.Fatalf("RequireClean after merge: %v", err)
+			}
+
+			entries, err := repo.IndexEntries()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var foundFrom, foundTo bool
+			for _, e := range entries {
+				switch e.Path {
+				case tc.from:
+					foundFrom = true
+				case tc.to:
+					foundTo = true
+				}
+			}
+			if foundFrom || !foundTo {
+				t.Fatalf("index entries mismatch: foundFrom=%v foundTo=%v entries=%+v", foundFrom, foundTo, entries)
+			}
+
+			if entry, err := repo.Entry(merged, tc.from); err == nil {
+				t.Fatalf("merged tree still has %q: entry=%+v", tc.from, entry)
+			}
+			entry, err := repo.Entry(merged, tc.to)
+			if err != nil {
+				t.Fatalf("merged tree missing %q: %v", tc.to, err)
+			}
+			data, err := repo.Blob(entry.ID)
+			if err != nil || string(data) != tc.newContent {
+				t.Fatalf("merged tree %q = (%q, %v), want %q", tc.to, data, err, tc.newContent)
+			}
+			if got := string(testutil.ReadFile(t, filepath.Join(root, filepath.FromSlash(tc.to)))); got != tc.newContent {
+				t.Fatalf("worktree %q = %q, want %q", tc.to, got, tc.newContent)
+			}
+			assertExactDiskPath(t, root, tc.to)
+		})
+	}
+
+	t.Run("refuses-dirty-worktree-on-case-only-rename", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t, false)
+		base := commitFiles(t, repo, ID{}, map[string]string{
+			"foo.txt":   "base\n",
+			"other.txt": "base\n",
+		})
+		ours := commitFiles(t, repo, base, map[string]string{"other.txt": "ours\n"})
+		theirs := commitFiles(t, repo, base, map[string]string{"Foo.txt": "edited\n"}, "foo.txt")
+		publish(t, repo, "refs/heads/main", ours, ID{})
+		checkoutInitial(t, repo, ours)
+		repo = openWithIgnoreCase(t, repo, root, true)
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		indexPath := filepath.Join(paths.GitDir, "index")
+		beforeIndex := testutil.ReadFile(t, indexPath)
+
+		testutil.WriteFile(t, filepath.Join(root, "foo.txt"), []byte("dirty\n"))
+		_, err = repo.MergeCleanIntoIndex(theirs)
+		if err == nil || !strings.Contains(err.Error(), "dirty") {
+			t.Fatalf("expected dirty error, got %v", err)
+		}
+		if !bytes.Equal(beforeIndex, testutil.ReadFile(t, indexPath)) {
+			t.Fatal("failed merge mutated index")
+		}
+		if got := string(testutil.ReadFile(t, filepath.Join(root, "foo.txt"))); got != "dirty\n" {
+			t.Fatalf("failed merge mutated worktree: %q", got)
+		}
+		if _, err := os.Lstat(filepath.Join(paths.GitDir, "MERGE_HEAD")); !os.IsNotExist(err) {
+			t.Fatalf("failed merge created MERGE_HEAD: %v", err)
+		}
+	})
+
+	t.Run("refuses-staged-conflict-on-case-only-rename", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t, false)
+		base := commitFiles(t, repo, ID{}, map[string]string{
+			"foo.txt":   "base\n",
+			"other.txt": "base\n",
+		})
+		ours := commitFiles(t, repo, base, map[string]string{"other.txt": "ours\n"})
+		theirs := commitFiles(t, repo, base, map[string]string{"Foo.txt": "edited\n"}, "foo.txt")
+		publish(t, repo, "refs/heads/main", ours, ID{})
+		checkoutInitial(t, repo, ours)
+		repo = openWithIgnoreCase(t, repo, root, true)
+
+		entries, err := repo.IndexEntries()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stagedID, err := repo.WriteBlob([]byte("staged\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range entries {
+			if entries[i].Path == "foo.txt" {
+				entries[i].ID = stagedID
+			}
+		}
+		sparseIndexFixture(t, repo, entries)
+		_, err = repo.MergeCleanIntoIndex(theirs)
+		if err == nil || !strings.Contains(err.Error(), "staged changes") {
+			t.Fatalf("expected staged changes error, got %v", err)
+		}
+	})
+
+	t.Run("refuses-staged-third-casing-on-case-only-rename", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t, false)
+		base := commitFiles(t, repo, ID{}, map[string]string{
+			"foo.txt":   "base\n",
+			"other.txt": "base\n",
+		})
+		ours := commitFiles(t, repo, base, map[string]string{"other.txt": "ours\n"})
+		theirs := commitFiles(t, repo, base, map[string]string{"Foo.txt": "edited\n"}, "foo.txt")
+		publish(t, repo, "refs/heads/main", ours, ID{})
+		checkoutInitial(t, repo, ours)
+		repo = openWithIgnoreCase(t, repo, root, true)
+
+		entries, err := repo.IndexEntries()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range entries {
+			if entries[i].Path == "foo.txt" {
+				entries[i].Path = "FOO.txt"
+			}
+		}
+		sparseIndexFixture(t, repo, entries)
+		_, err = repo.MergeCleanIntoIndex(theirs)
+		if err == nil || !strings.Contains(err.Error(), `staged changes at "FOO.txt"`) {
+			t.Fatalf("expected staged changes error for FOO.txt, got %v", err)
+		}
+	})
+
+	t.Run("refuses-case-collision-when-old-case-kept", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t, false)
+		base := commitFiles(t, repo, ID{}, map[string]string{
+			"foo.txt":   "base\n",
+			"other.txt": "base\n",
+		})
+		ours := commitFiles(t, repo, base, map[string]string{"other.txt": "ours\n"})
+		// Adds Foo.txt while keeping foo.txt.
+		theirs := commitFiles(t, repo, base, map[string]string{"Foo.txt": "collision\n"})
+		publish(t, repo, "refs/heads/main", ours, ID{})
+		checkoutInitial(t, repo, ours)
+		repo = openWithIgnoreCase(t, repo, root, true)
+
+		if _, err := os.Lstat(filepath.Join(root, "Foo.txt")); errors.Is(err, os.ErrNotExist) {
+			// Case-sensitive filesystem: both entries can coexist.
+			return
+		}
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		indexPath := filepath.Join(paths.GitDir, "index")
+		beforeIndex := testutil.ReadFile(t, indexPath)
+
+		_, err = repo.MergeCleanIntoIndex(theirs)
+		if err == nil {
+			t.Fatal("expected collision error on case-insensitive filesystem")
+		}
+		if !bytes.Equal(beforeIndex, testutil.ReadFile(t, indexPath)) {
+			t.Fatal("failed merge mutated index")
+		}
+		if got := string(testutil.ReadFile(t, filepath.Join(root, "foo.txt"))); got != "base\n" {
+			t.Fatalf("failed merge mutated worktree: %q", got)
+		}
+		if _, err := os.Lstat(filepath.Join(paths.GitDir, "MERGE_HEAD")); !os.IsNotExist(err) {
+			t.Fatalf("failed merge created MERGE_HEAD: %v", err)
+		}
+	})
+}
+
+func assertExactDiskPath(t *testing.T, root, slashPath string) {
+	t.Helper()
+	parts := strings.Split(slashPath, "/")
+	dir := root
+	for _, part := range parts {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("ReadDir(%q): %v", dir, err)
+		}
+		found := false
+		for _, e := range entries {
+			if e.Name() == part {
+				found = true
+				break
+			}
+		}
+		if !found {
+			names := make([]string, len(entries))
+			for i, e := range entries {
+				names[i] = e.Name()
+			}
+			t.Fatalf("path %q missing exact component %q in %q (entries: %v)", slashPath, part, dir, names)
+		}
+		dir = filepath.Join(dir, part)
+	}
+}
