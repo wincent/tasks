@@ -1,3 +1,63 @@
 #!/bin/sh
 
-cloc --vcs=git
+set -e
+
+cd "$(dirname "$0")/.."
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
+  header_start=$(printf '\033[1;96m')
+  header_end=$(printf '\033[0m')
+else
+  header_start=''
+  header_end=''
+fi
+
+header() {
+  printf '%s%s%s\n' "$header_start" "$1" "$header_end"
+}
+
+test_re='(_test\.go$|^internal/testutil/|^bin/test-)'
+
+git ls-files | grep -Ev "$test_re" | cloc --list-file=- --quiet --hide-rate --report-file="$tmp/non-test" "$@"
+git ls-files | grep -E "$test_re" | cloc --list-file=- --quiet --hide-rate --report-file="$tmp/test" "$@"
+
+reports=''
+if [ -f "$tmp/non-test" ]; then
+  reports='non-test'
+fi
+if [ -f "$tmp/test" ]; then
+  reports="$reports test"
+fi
+
+if [ -n "$reports" ]; then
+  # shellcheck disable=SC2086
+  (cd "$tmp" && cloc --sum-reports --quiet --report-file=total $reports)
+fi
+
+if [ -f "$tmp/non-test" ]; then
+  header 'Non-test:'
+  tail -n +2 "$tmp/non-test"
+fi
+
+if [ -f "$tmp/test" ]; then
+  if [ -f "$tmp/non-test" ]; then
+    printf '\n'
+  fi
+  header 'Test:'
+  tail -n +2 "$tmp/test"
+fi
+
+if [ -f "$tmp/total.lang" ]; then
+  printf '\n'
+  header 'All:'
+  tail -n +2 "$tmp/total.lang"
+fi
+
+if [ -f "$tmp/total.file" ]; then
+  printf '\n'
+  header 'Summary:'
+  tail -n +2 "$tmp/total.file"
+fi
