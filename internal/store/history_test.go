@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -697,4 +699,78 @@ func TestTaskHistoryLastUpdatesErrors(t *testing.T) {
 			t.Fatalf("cached cancel: got %v, want context cancellation", err)
 		}
 	})
+}
+
+func TestTaskHistoryShallowParentAndTreeCaching(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newTaskHistoryFixture(t)
+	paths, err := f.Repository.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	b1 := f.blob("v1")
+	b2 := f.blob("v2")
+	e1 := git.TreeEntry{Name: "EXAMPLE-1 Edited.md", ID: b1, Mode: 0100644}
+	e2 := git.TreeEntry{Name: "EXAMPLE-2 Unchanged.md", ID: b1, Mode: 0100644}
+	e1Edited := git.TreeEntry{Name: "EXAMPLE-1 Edited.md", ID: b2, Mode: 0100644}
+
+	c0 := f.commit(f.tree(e1, e2), 0)
+	c1 := f.commit(f.tree(e1, e2), 1, c0)
+	c2 := f.commit(f.tree(e1Edited, e2), 2, c1)
+
+	// In a non-shallow repository, walking populates both commit metadata and
+	// root tree IDs together for every visited commit.
+	h := f.TaskHistory(c2)
+	got, err := h.LastUpdates(ctx, []int{1, 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[1].Commit != c2 || got[2].Commit != c0 {
+		t.Fatalf("non-shallow updates = %+v, want 1->%s 2->%s", got, c2, c0)
+	}
+	for _, rev := range []git.ID{c2, c1, c0} {
+		info, ok := h.commits[rev]
+		if !ok {
+			t.Fatalf("commit %s missing from commit cache", rev)
+		}
+		if tree, ok := h.trees[rev]; !ok || tree != info.Tree || tree == (git.ID{}) {
+			t.Fatalf("commit %s tree cache = (%s, %v), commit.Tree = %s", rev, tree, ok, info.Tree)
+		}
+	}
+
+	// Mark c1 as a shallow boundary and reopen so libgit2 loads .git/shallow.
+	// Ticket 1 changed in c2 so inspecting c1's tree succeeds without hitting
+	// the shallow error; ticket 2 is unchanged in c2 so walking into c1 must
+	// still report shallow history.
+	if err := os.WriteFile(filepath.Join(paths.CommonDir, "shallow"), []byte(c1.String()+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	shallowRepo, err := git.Open(paths.CommonDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shallowRepo.Close()
+	shallowStore := &Store{Repository: shallowRepo, Prefix: "EXAMPLE"}
+
+	hs := shallowStore.TaskHistory(c2)
+	u1, err := hs.LastUpdate(ctx, 1)
+	if err != nil || u1.Commit != c2 {
+		t.Fatalf("shallow parent changed ticket (LastUpdate): got %+v, %v; want %s", u1, err, c2)
+	}
+	if _, err := hs.LastUpdate(ctx, 2); err == nil || !strings.Contains(err.Error(), "shallow history at") {
+		t.Fatalf("shallow parent unchanged ticket (LastUpdate): got %v, want shallow history error", err)
+	}
+
+	hsBatched := shallowStore.TaskHistory(c2)
+	m1, err := hsBatched.LastUpdates(ctx, []int{1})
+	if err != nil || m1[1].Commit != c2 {
+		t.Fatalf("shallow parent changed ticket (LastUpdates): got %+v, %v; want %s", m1, err, c2)
+	}
+	if _, err := hsBatched.LastUpdates(ctx, []int{1, 2}); err == nil ||
+		!strings.Contains(err.Error(), "EXAMPLE-2: updated history unavailable") ||
+		!strings.Contains(err.Error(), "shallow history at") {
+		t.Fatalf("shallow parent unchanged ticket (LastUpdates): got %v, want shallow history error", err)
+	}
 }

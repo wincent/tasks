@@ -74,6 +74,7 @@ func (h *TaskHistory) commitInfo(revision git.ID) (git.CommitInfo, error) {
 		return git.CommitInfo{}, err
 	}
 	h.commits[revision] = info
+	h.trees[revision] = info.Tree
 	return info, nil
 }
 
@@ -533,6 +534,9 @@ func (h *TaskHistory) readDelta(edge historyEdge) historyDelta {
 func (h *TaskHistory) rootTree(revision git.ID) (git.ID, error) {
 	if tree, ok := h.trees[revision]; ok {
 		return tree, nil
+	}
+	if info, err := h.commitInfo(revision); err == nil {
+		return info.Tree, nil
 	}
 	tree, err := h.store.Repository.RootTreeID(revision)
 	if err == nil {

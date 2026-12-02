@@ -5,6 +5,7 @@ package git
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "raw_tree.h"
 
 typedef struct {
 	uint64_t hash;
@@ -160,103 +161,6 @@ static int task_scratch_reserve(task_scratch *b, size_t needed) {
 	return 0;
 }
 
-typedef struct {
-	const char *name;
-	size_t name_len;
-	const unsigned char *oid;
-	int is_tree;
-	size_t next_pos;
-} task_raw_entry;
-
-static int task_parse_raw_entry(const unsigned char *data, size_t len, size_t pos, task_raw_entry *out) {
-	unsigned int mode = 0;
-	size_t p = pos;
-	while (p < len && data[p] != ' ') {
-		if (data[p] < '0' || data[p] > '7') {
-			return -1;
-		}
-		mode = (mode << 3) | (unsigned int)(data[p] - '0');
-		p++;
-	}
-	if (p == pos || p >= len) {
-		return -1;
-	}
-	p++; // skip ' '
-	const unsigned char *nul = (const unsigned char *)memchr(data + p, '\0', len - p);
-	if (!nul) {
-		return -1;
-	}
-	size_t name_len = (size_t)(nul - (data + p));
-	if (name_len == 0) {
-		return -1;
-	}
-	size_t oid_pos = p + name_len + 1;
-	if (oid_pos > len || len - oid_pos < GIT_OID_SHA1_SIZE) {
-		return -1;
-	}
-	out->name = (const char *)(data + p);
-	out->name_len = name_len;
-	out->oid = data + oid_pos;
-	out->is_tree = (mode == GIT_FILEMODE_TREE);
-	out->next_pos = oid_pos + GIT_OID_SHA1_SIZE;
-	return 0;
-}
-
-static int task_tree_name_cmp(const task_raw_entry *a, const task_raw_entry *b) {
-	size_t min_len = a->name_len < b->name_len ? a->name_len : b->name_len;
-	int cmp = memcmp(a->name, b->name, min_len);
-	if (cmp != 0) {
-		return cmp;
-	}
-	if (a->name_len == b->name_len) {
-		if (a->is_tree == b->is_tree) {
-			return 0;
-		}
-		return a->is_tree ? 1 : -1;
-	}
-	int ac = a->name_len > min_len ? (unsigned char)a->name[min_len] : (a->is_tree ? '/' : 0);
-	int bc = b->name_len > min_len ? (unsigned char)b->name[min_len] : (b->is_tree ? '/' : 0);
-	return ac - bc;
-}
-
-static size_t task_common_prefix(const unsigned char *a, size_t a_len,
-                                 const unsigned char *b, size_t b_len) {
-	size_t limit = a_len < b_len ? a_len : b_len;
-	size_t i = 0;
-	while (i + sizeof(uint64_t) <= limit) {
-		uint64_t wa, wb;
-		memcpy(&wa, a + i, sizeof(wa));
-		memcpy(&wb, b + i, sizeof(wb));
-		if (wa != wb) {
-			break;
-		}
-		i += sizeof(uint64_t);
-	}
-	while (i < limit && a[i] == b[i]) {
-		i++;
-	}
-	return i;
-}
-
-static size_t task_common_suffix(const unsigned char *a, size_t a_len,
-                                 const unsigned char *b, size_t b_len,
-                                 size_t max_len) {
-	size_t i = 0;
-	while (i + sizeof(uint64_t) <= max_len) {
-		uint64_t wa, wb;
-		memcpy(&wa, a + a_len - i - sizeof(uint64_t), sizeof(wa));
-		memcpy(&wb, b + b_len - i - sizeof(uint64_t), sizeof(wb));
-		if (wa != wb) {
-			break;
-		}
-		i += sizeof(uint64_t);
-	}
-	while (i < max_len && a[a_len - 1 - i] == b[b_len - 1 - i]) {
-		i++;
-	}
-	return i;
-}
-
 static int task_history_visit_subtree(task_history_ctx *ctx, const unsigned char *oid_bytes,
                                       const unsigned char *prev_oid_bytes,
                                       size_t prefix_len, int depth);
@@ -332,7 +236,7 @@ static int task_history_emit_entry(task_history_ctx *ctx, const task_raw_entry *
 				return 1;
 			}
 		}
-		if (ctx->dir_len > 0 && depth > 0 && ea->is_tree && ea->name_len == ctx->dir_len &&
+		if (ctx->dir_len > 0 && depth > 0 && ea->mode == GIT_FILEMODE_TREE && ea->name_len == ctx->dir_len &&
 			memcmp(ea->name, ctx->directory, ctx->dir_len) == 0) {
 			if (prev_child_oid != NULL && memcmp(ea->oid, prev_child_oid, GIT_OID_SHA1_SIZE) == 0) {
 				return 0;
@@ -346,7 +250,7 @@ static int task_history_emit_entry(task_history_ctx *ctx, const task_raw_entry *
 		return 0;
 	}
 
-	int descend = (depth > 1 && ea->is_tree &&
+	int descend = (depth > 1 && ea->mode == GIT_FILEMODE_TREE &&
 		(prev_child_oid == NULL || memcmp(ea->oid, prev_child_oid, GIT_OID_SHA1_SIZE) != 0));
 	if (matched_in_b && !descend) {
 		return 0;
