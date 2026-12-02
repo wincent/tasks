@@ -44,9 +44,9 @@ jobs:
         env:
           # Update version and SHA-256 together from:
           # https://github.com/dprint/dprint/releases/tag/<version> (SHASUMS256.txt)
-          DPRINT_VERSION: '0.65.0'
+          DPRINT_VERSION: '0.66.1'
           DPRINT_ARCHIVE: dprint-x86_64-unknown-linux-gnu.zip
-          DPRINT_SHA256: d1aaf0c6d015931b860804eda5bf7fac9d29e2253351b7d6b0177e6b03a8776d
+          DPRINT_SHA256: 6cdca80d5a49a2782c08200a74bdb95579140365fef24dd7c48242d31c3d2991
         run: |
           set -euo pipefail
           archive="$RUNNER_TEMP/$DPRINT_ARCHIVE"

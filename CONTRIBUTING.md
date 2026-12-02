@@ -10,6 +10,14 @@ Before pushing, run `bin/ci` to run the same checks as GitHub Actions, including
 gh extension install github/gh-actions-lock --pin v0.5.0
 ```
 
+## Updating dprint
+
+`dprint` is pinned in two places: the CI binary in [.github/workflows/ci.yml](.github/workflows/ci.yml) and the Markdown plugin in [.dprint.jsonc](.dprint.jsonc).
+
+- **CI binary**: Fetch the Linux `x86_64` digest from `https://github.com/dprint/dprint/releases/download/<version>/SHASUMS256.txt` (matching `dprint-x86_64-unknown-linux-gnu.zip`) and update `DPRINT_VERSION` and `DPRINT_SHA256` together in [.github/workflows/ci.yml](.github/workflows/ci.yml).
+- **Markdown plugin**: Run `dprint config update`, which updates the pinned plugin version and `@<sha256>` checksum in [.dprint.jsonc](.dprint.jsonc).
+- **Verify**: Run `DPRINT_CACHE_DIR="$(mktemp -d)" bin/check-format` to confirm a cold plugin download passes checksum verification and formatting checks (run `bin/format` first if formatting changed).
+
 ## Releasing
 
 Releases use GitHub's [artifact attestations to establish provenance for builds](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations), using the procedure described in [ADR-0002](docs/adrs/0002-provenance-based-releases.md).

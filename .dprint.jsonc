@@ -18,6 +18,6 @@
   ],
   // Update with: `dprint config update`.
   "plugins": [
-    "https://plugins.dprint.dev/markdown-0.21.1.wasm@064467750514c9ce5192b375582d762ec64cb3ba99673413fa86645d50406279"
+    "npm:@dprint/markdown@0.29.1@07ebcb9207bffa6c43dd6e65b28fa71ac8407cfe0c69c59f41cef78d1e8ca782"
   ]
 }
