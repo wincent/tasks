@@ -1,6 +1,6 @@
 # TASKS-192: Audit findings: security concerns
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -83,3 +83,16 @@ The codebase demonstrates a strong defensive security posture with disciplined t
 - Audited revision: `5addfd8fbd20a665b9542a3c3b8a57617da80045` (clean working tree, read-only static audit).
 - Inspected all tracked non-test source files (`cmd/`, `internal/` Go and C/cgo, `bin/`, `.github/workflows/`, `docs/adrs/`) and cross-checked relevant security/policy tests.
 - Automated tests (`bin/test`) were not executed as part of this static audit.
+
+## Closed (2026-12-02T10:28:14Z)
+
+Split all findings from this security audit into focused implementation tasks:
+
+- `TASKS-196`: Harden config.Load against FIFOs, special devices, and oversized files (finding M-1)
+- `TASKS-197`: Use state.ReadRegular after external hooks, editors, and SSH signing (finding M-2)
+- `TASKS-198`: Close repository discovery-to-open TOCTOU and symlink .git ownership gap in internal/git (finding L-1)
+- `TASKS-199`: Open task lock files O_RDONLY so lent descriptors cannot write or truncate lock files (finding L-2)
+- `TASKS-200`: Harden internal/git cgo slice bounds checks and tree-walk recursion depth (findings L-3 and L-4)
+- `TASKS-201`: Pin dprint installation in CI workflow with SHA-256 verification (finding L-5)
+
+No findings were rejected or deferred.
