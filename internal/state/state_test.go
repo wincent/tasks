@@ -132,6 +132,195 @@ func TestLockReleaseUnlocksEvenAfterLend(t *testing.T) {
 	other.Close()
 }
 
+func TestLentLockDescriptorIsReadOnly(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		acquire func(string) (*Lock, error)
+		probe   func(string) (*Probe, error)
+	}{
+		{"exclusive", TryLock, ProbeLock},
+		{"shared", TrySharedLock, ProbeExclusiveLock},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "permanent")
+			if err := os.WriteFile(path, []byte("keep"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			lock, err := tc.acquire(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			duplicate, err := lock.Lend()
+			if err != nil {
+				lock.Close()
+				t.Fatal(err)
+			}
+			defer duplicate.Close()
+			if err := lock.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := duplicate.Write([]byte("overwrite")); !errors.Is(err, syscall.EBADF) {
+				t.Fatalf("Write on lent lock descriptor = %v, want EBADF", err)
+			}
+			if err := duplicate.Truncate(0); err == nil {
+				t.Fatal("Truncate on lent lock descriptor succeeded, want error")
+			}
+			data, err := os.ReadFile(path)
+			if err != nil || string(data) != "keep" {
+				t.Fatalf("lock file mutated through lent descriptor: %q (%v)", data, err)
+			}
+
+			if other, err := TryLock(path); !errors.Is(err, ErrBusy) {
+				if other != nil {
+					other.Close()
+				}
+				t.Fatalf("TryLock while lent lock held = %v, want ErrBusy", err)
+			}
+			probe, err := tc.probe(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			held := probe.Held
+			probe.Close()
+			if !held {
+				t.Fatal("probe reported lent lock not held")
+			}
+
+			if err := duplicate.Close(); err != nil {
+				t.Fatal(err)
+			}
+			other, err := TryLock(path)
+			if err != nil {
+				t.Fatalf("TryLock after closing lent descriptor = %v", err)
+			}
+			other.Close()
+		})
+	}
+}
+
+func TestSharedAndExclusiveLockInteractions(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "shared.lock")
+
+	shared1, err := TrySharedLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shared1.Close()
+
+	shared2, err := TrySharedLock(path)
+	if err != nil {
+		t.Fatalf("second TrySharedLock failed: %v", err)
+	}
+	defer shared2.Close()
+
+	if other, err := TryLock(path); !errors.Is(err, ErrBusy) {
+		if other != nil {
+			other.Close()
+		}
+		t.Fatalf("TryLock while shared locks held = %v, want ErrBusy", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if other, err := Acquire(ctx, path); !errors.Is(err, context.DeadlineExceeded) {
+		if other != nil {
+			other.Close()
+		}
+		t.Fatalf("Acquire while shared locks held = %v, want DeadlineExceeded", err)
+	}
+
+	probeSh, err := ProbeLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if probeSh.Held {
+		probeSh.Close()
+		t.Fatal("ProbeLock reported held for shared locks")
+	}
+	probeSh.Close()
+
+	probeEx, err := ProbeExclusiveLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !probeEx.Held {
+		probeEx.Close()
+		t.Fatal("ProbeExclusiveLock reported not held for shared locks")
+	}
+	probeEx.Close()
+
+	if err := shared1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := TryLock(path); !errors.Is(err, ErrBusy) {
+		if other != nil {
+			other.Close()
+		}
+		t.Fatalf("TryLock while second shared lock held = %v, want ErrBusy", err)
+	}
+	if err := shared2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	exclusive, err := Acquire(context.Background(), path)
+	if err != nil {
+		t.Fatalf("Acquire after shared locks released = %v", err)
+	}
+	defer exclusive.Close()
+
+	if other, err := TrySharedLock(path); !errors.Is(err, ErrBusy) {
+		if other != nil {
+			other.Close()
+		}
+		t.Fatalf("TrySharedLock while exclusive lock held = %v, want ErrBusy", err)
+	}
+	probeSh, err = ProbeLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !probeSh.Held {
+		probeSh.Close()
+		t.Fatal("ProbeLock reported not held for exclusive lock")
+	}
+	probeSh.Close()
+
+	probeEx, err = ProbeExclusiveLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !probeEx.Held {
+		probeEx.Close()
+		t.Fatal("ProbeExclusiveLock reported not held for exclusive lock")
+	}
+	probeEx.Close()
+
+	if err := exclusive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	probeSh, err = ProbeLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if probeSh.Held {
+		probeSh.Close()
+		t.Fatal("ProbeLock reported held after exclusive release")
+	}
+	probeSh.Close()
+
+	probeEx, err = ProbeExclusiveLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if probeEx.Held {
+		probeEx.Close()
+		t.Fatal("ProbeExclusiveLock reported held after exclusive release")
+	}
+	probeEx.Close()
+}
+
 func TestWaitingLockRejectsReplacedInode(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "permanent")
