@@ -37,8 +37,12 @@ static const git_tree_entry *history_next_record(git_tree *tree, size_t *index,
    *index = count;
    return NULL;
   }
-  const char *name = git_tree_entry_name(entry) + n;
-  size_t len = strlen(name);
+  const char *entry_name = git_tree_entry_name(entry);
+  size_t full_len = strlen(entry_name);
+  if (full_len < n)
+   continue;
+  const char *name = entry_name + n;
+  size_t len = full_len - n;
   // Match the rest of the ticket filename: .+\.md (no linefeed).
   if (len <= 3 || memcmp(name + len - 3, ".md", 3) || strchr(name, '\n'))
    continue;
@@ -87,11 +91,28 @@ import (
 	"unsafe"
 )
 
+func validateHistoryPrefix(prefix string) error {
+	if strings.ContainsRune(prefix, 0) {
+		return errors.New("Git argument contains NUL")
+	}
+	if strings.ContainsRune(prefix, '/') {
+		return fmt.Errorf("ticket filename prefix must not contain '/': %q", prefix)
+	}
+	return nil
+}
+
 // HistoryRecord searches the immediate root and the given archive bucket,
 // using a literal "PREFIX-N " prefix and a nonempty title followed by ".md".
 // It checks uniqueness and file mode without walking unrelated directories
 // or building a whole-tree index for a single ticket.
 func (r *Repository) HistoryRecord(root ID, bucket, prefix string) (TreeEntry, error) {
+	if err := validateHistoryPrefix(prefix); err != nil {
+		return TreeEntry{}, err
+	}
+	return r.historyRecord(root, bucket, prefix)
+}
+
+func (r *Repository) historyRecord(root ID, bucket, prefix string) (TreeEntry, error) {
 	var found TreeEntry
 	err := r.callNative("look up historical record", false, func(repo *C.git_repository) error {
 		p, err := cstring(prefix)
@@ -202,8 +223,8 @@ func (r *Repository) HistoryRecords(root ID, requests []HistoryRecordRequest) ([
 		spans := make([]C.history_prefix_span, 0, len(requests))
 		active := make([]int, 0, len(requests))
 		for i, req := range requests {
-			if strings.ContainsRune(req.Prefix, 0) {
-				results[i].Err = errors.New("Git argument contains NUL")
+			if err := validateHistoryPrefix(req.Prefix); err != nil {
+				results[i].Err = err
 				continue
 			}
 			spans = append(spans, C.history_prefix_span{
@@ -376,6 +397,13 @@ func (r *Repository) TreeTicketEntries(revision ID, bucket, prefix string) ([]Tr
 			return nil, err
 		}
 	}
+	if err := validateHistoryPrefix(prefix); err != nil {
+		return nil, err
+	}
+	return r.treeTicketEntries(revision, bucket, prefix)
+}
+
+func (r *Repository) treeTicketEntries(revision ID, bucket, prefix string) ([]TreeEntry, error) {
 	var result []TreeEntry
 	err := r.callNative("look up committed ticket entries", false, func(repo *C.git_repository) error {
 		p, err := cstring(prefix)
