@@ -20,13 +20,12 @@ func TestInspectorRefWitnessCacheAndInvalidation(t *testing.T) {
 	repo := emptyRepository(t)
 	gittest.SeedLocalTasks(t, repo, "")
 
-	var tasksPath, tasksGitDir string
+	var tasksGitDir string
 	withSession(t, repo, func(session *Session) {
 		opened, err := session.Ensure()
 		if err != nil {
 			t.Fatal(err)
 		}
-		tasksPath = opened.Path
 		tasksGitDir = opened.Paths.GitDir
 		opened.Close()
 	})
@@ -89,7 +88,7 @@ func TestInspectorRefWitnessCacheAndInvalidation(t *testing.T) {
 	}
 
 	// Packing refs changes loose/packed ref witnesses and triggers re-validation.
-	testutil.RunGit(t, tasksPath, "pack-refs", "--all")
+	gittest.PackRefs(t, repo)
 	st, err = inspector.Inspect("EXAMPLE")
 	if err != nil {
 		t.Fatal(err)
@@ -157,13 +156,12 @@ func TestInspectorRefWitnessRacyStatGuard(t *testing.T) {
 	repo := emptyRepository(t)
 	gittest.SeedLocalTasks(t, repo, "")
 
-	var tasksPath, tasksGitDir, commonDir string
+	var tasksGitDir, commonDir string
 	withSession(t, repo, func(session *Session) {
 		opened, err := session.Ensure()
 		if err != nil {
 			t.Fatal(err)
 		}
-		tasksPath = opened.Path
 		tasksGitDir = opened.Paths.GitDir
 		commonDir = opened.Paths.CommonDir
 		opened.Close()
@@ -381,7 +379,7 @@ func TestInspectorRefWitnessRacyStatGuard(t *testing.T) {
 
 	// Pack refs and verify packed-refs is also guarded by VersionSettled while
 	// missing loose refs (nil refFileWitness.info) do not block settling.
-	testutil.RunGit(t, tasksPath, "pack-refs", "--all")
+	gittest.PackRefs(t, repo)
 	packedInfo, err := os.Lstat(packedRefsPath)
 	if err != nil {
 		t.Fatal(err)

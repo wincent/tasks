@@ -1,8 +1,14 @@
 package gittest
 
 import (
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -279,4 +285,134 @@ func SetSkipWorktree(t testing.TB, repo *git.Repository, name string, value bool
 	UpdateIndexFlags(t, repo, name, func(entry *git.IndexEntry) {
 		entry.SkipWorktree = value
 	})
+}
+
+// PackRefs packs direct loose references under refs/heads/ and refs/remotes/
+// into <commondir>/packed-refs and removes the packed loose ref files,
+// preserving existing packed refs and leaving symbolic refs untouched.
+func PackRefs(t testing.TB, repo *git.Repository) {
+	t.Helper()
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type packedEntry struct {
+		id     string
+		peeled string
+	}
+	entries := map[string]packedEntry{}
+
+	packedPath := filepath.Join(paths.CommonDir, "packed-refs")
+	if raw, err := os.ReadFile(packedPath); err == nil {
+		var last string
+		for line := range strings.SplitSeq(string(raw), "\n") {
+			line = strings.TrimSuffix(line, "\r")
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			if strings.HasPrefix(line, "^") {
+				if last == "" {
+					t.Fatalf("unexpected peeled packed-refs entry: %q", line)
+				}
+				entry := entries[last]
+				entry.peeled = strings.TrimSpace(line[1:])
+				entries[last] = entry
+				continue
+			}
+			id, name, ok := strings.Cut(line, " ")
+			if !ok || id == "" || name == "" {
+				t.Fatalf("malformed packed-refs entry: %q", line)
+			}
+			entries[name] = packedEntry{id: id}
+			last = name
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+
+	type looseRef struct {
+		path string
+		root string
+	}
+	var loose []looseRef
+	for _, namespace := range []string{"refs/heads", "refs/remotes"} {
+		root := filepath.Join(paths.CommonDir, filepath.FromSlash(namespace))
+		if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				return nil
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			value := strings.TrimSpace(string(raw))
+			if strings.HasPrefix(value, "ref:") {
+				return nil
+			}
+			if len(value) != 40 {
+				return fmt.Errorf("unexpected loose ref %s content: %q", path, value)
+			}
+			if _, err := hex.DecodeString(value); err != nil {
+				return fmt.Errorf("invalid loose ref %s object ID %q: %w", path, value, err)
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			name := namespace + "/" + filepath.ToSlash(rel)
+			entries[name] = packedEntry{id: strings.ToLower(value)}
+			loose = append(loose, looseRef{path: path, root: root})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	names := make([]string, 0, len(entries))
+	for name := range entries {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	var buf strings.Builder
+	buf.WriteString("# pack-refs with: peeled fully-peeled sorted\n")
+	for _, name := range names {
+		entry := entries[name]
+		buf.WriteString(entry.id)
+		buf.WriteByte(' ')
+		buf.WriteString(name)
+		buf.WriteByte('\n')
+		if entry.peeled != "" {
+			buf.WriteByte('^')
+			buf.WriteString(entry.peeled)
+			buf.WriteByte('\n')
+		}
+	}
+
+	pending := filepath.Join(paths.CommonDir, "fixture-packed-refs")
+	defer os.Remove(pending)
+	testutil.WriteFile(t, pending, []byte(buf.String()))
+	if err := os.Rename(pending, packedPath); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, item := range loose {
+		if err := os.Remove(item.path); err != nil {
+			t.Fatal(err)
+		}
+		for dir := filepath.Dir(item.path); dir != item.root && dir != "." && dir != string(filepath.Separator); dir = filepath.Dir(dir) {
+			if err := os.Remove(dir); err != nil {
+				break
+			}
+		}
+	}
 }
