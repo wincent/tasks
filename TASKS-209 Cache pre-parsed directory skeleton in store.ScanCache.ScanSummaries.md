@@ -1,6 +1,6 @@
 # TASKS-209: Cache pre-parsed directory skeleton in store.ScanCache.ScanSummaries
 
-Status: active
+Status: merged
 
 ## Description
 
