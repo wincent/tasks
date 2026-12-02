@@ -38,31 +38,6 @@ type checkout struct {
 	Invalid string
 }
 
-func primaryCheckout(repo *git.Repository, paths git.Paths) (checkout, bool, error) {
-	if paths.GitDir == paths.CommonDir {
-		if paths.Bare {
-			return checkout{}, false, nil
-		}
-		head, err := repo.Head()
-		if err != nil {
-			return checkout{}, false, err
-		}
-		return checkout{Paths: paths, Head: head}, true, nil
-	}
-	opened, summary, err := git.OpenCheckout(paths.CommonDir)
-	if err != nil {
-		return checkout{}, false, err
-	}
-	opened.Close()
-	if summary.Paths.Bare {
-		return checkout{}, false, nil
-	}
-	if summary.HeadErr != nil {
-		return checkout{}, false, summary.HeadErr
-	}
-	return checkout{Paths: summary.Paths, Head: summary.Head}, true, nil
-}
-
 func checkouts(repo *git.Repository) ([]checkout, error) {
 	_, entries, err := checkoutsWithCaller(repo)
 	return entries, err
@@ -73,22 +48,47 @@ func checkoutsWithCaller(repo *git.Repository) (git.Paths, []checkout, error) {
 	if err != nil {
 		return git.Paths{}, nil, err
 	}
+	inspectPrimary := paths.GitDir != paths.CommonDir
 	result := make([]checkout, 0, len(trees)+1)
-	primary, ok, err := primaryCheckout(repo, paths)
-	if err != nil {
-		return git.Paths{}, nil, err
+	if !inspectPrimary && !paths.Bare {
+		head, err := repo.Head()
+		if err != nil {
+			return git.Paths{}, nil, err
+		}
+		result = append(result, checkout{Paths: paths, Head: head})
 	}
-	if ok {
-		result = append(result, primary)
+	inspectPaths := make([]string, 0, len(trees)+1)
+	if inspectPrimary {
+		inspectPaths = append(inspectPaths, paths.CommonDir)
+	}
+	for _, tree := range trees {
+		if tree.InvalidReason == "" {
+			inspectPaths = append(inspectPaths, tree.Path)
+		}
+	}
+	var summaries []git.CheckoutSummary
+	if len(inspectPaths) > 0 {
+		summaries, err = repo.InspectCheckouts(inspectPaths)
+		if err != nil {
+			return git.Paths{}, nil, err
+		}
+	}
+	summaryIdx := 0
+	if inspectPrimary {
+		summary := summaries[summaryIdx]
+		summaryIdx++
+		if !summary.Paths.Bare {
+			if summary.HeadErr != nil {
+				return git.Paths{}, nil, summary.HeadErr
+			}
+			result = append(result, checkout{Paths: summary.Paths, Head: summary.Head})
+		}
 	}
 	for _, tree := range trees {
 		item := checkout{Name: tree.Name, Locked: tree.Locked, Invalid: tree.InvalidReason, Paths: git.Paths{WorkDir: tree.Path}}
 		if tree.InvalidReason == "" {
-			opened, summary, err := git.OpenCheckout(tree.Path)
-			if err != nil {
-				return git.Paths{}, nil, err
-			}
-			opened.Close()
+			summary := summaries[summaryIdx]
+			summaryIdx++
 			if summary.HeadErr != nil {
 				return git.Paths{}, nil, summary.HeadErr
 			}
@@ -137,11 +137,10 @@ func findSelectedCheckout(repo *git.Repository, cwd string, prefix store.Prefix,
 		if path != selected {
 			continue
 		}
-		opened, summary, err := git.OpenCheckout(tree.Path)
+		summary, err := git.InspectCheckout(tree.Path)
 		if err != nil {
 			return checkout{}, err
 		}
-		opened.Close()
 		if summary.HeadErr != nil {
 			return checkout{}, summary.HeadErr
 		}
@@ -176,11 +175,10 @@ func findSelectedCheckout(repo *git.Repository, cwd string, prefix store.Prefix,
 			}
 		}
 	} else {
-		opened, summary, err := git.OpenCheckout(paths.CommonDir)
+		summary, err := git.InspectCheckout(paths.CommonDir)
 		if err != nil {
 			return checkout{}, err
 		}
-		opened.Close()
 		if !summary.Paths.Bare {
 			primaryPath, err := resolvePath(summary.Paths.WorkDir)
 			if err != nil {
@@ -453,11 +451,10 @@ func createCheckout(repo *git.Repository, prefix string, revision git.ID, existi
 	if err := repo.AddWorktree(name, directory, branch); err != nil {
 		return checkout{}, fmt.Errorf("worktree setup failed; inspect retained branch %s and path %s: %w", branch, directory, err)
 	}
-	opened, summary, err := git.OpenCheckout(directory)
+	summary, err := git.InspectCheckout(directory)
 	if err != nil {
 		return checkout{}, err
 	}
-	opened.Close()
 	if summary.HeadErr != nil {
 		return checkout{}, summary.HeadErr
 	}
@@ -483,11 +480,10 @@ func createDetachedCheckout(repo *git.Repository, prefix string, revision git.ID
 	}); err != nil {
 		return checkout{}, err
 	}
-	opened, summary, err := git.OpenCheckout(directory)
+	summary, err := git.InspectCheckout(directory)
 	if err != nil {
 		return checkout{}, fmt.Errorf("inspect retained detached candidate %s: %w", directory, err)
 	}
-	opened.Close()
 	if summary.HeadErr != nil {
 		return checkout{}, summary.HeadErr
 	}

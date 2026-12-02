@@ -290,6 +290,83 @@ func OpenCheckout(path string) (*Repository, CheckoutSummary, error) {
 	return openRepository(path, true)
 }
 
+// InspectCheckout validates and opens a repository at path, reads its Paths
+// and Head, and closes the native handle without assembling an effective
+// configuration overlay. It enforces the same environment, ownership,
+// bare-discovery, format, and symlink safety checks as OpenCheckout.
+func InspectCheckout(path string) (CheckoutSummary, error) {
+	return inspectCheckoutWithWork(path, nil)
+}
+
+func inspectCheckoutWithWork(path string, work *configurationWork) (CheckoutSummary, error) {
+	summaries, err := inspectCheckoutsWithWork([]string{path}, work)
+	if err != nil {
+		return CheckoutSummary{}, err
+	}
+	return summaries[0], nil
+}
+
+// InspectCheckouts validates and inspects each checkout path in order,
+// returning one CheckoutSummary per path. It preserves all per-worktree
+// ownership, bare-discovery, format, and symlink safety checks while sharing
+// one pre-open configuration capture across the batch and skipping effective
+// configuration overlay assembly.
+func (r *Repository) InspectCheckouts(paths []string) ([]CheckoutSummary, error) {
+	return r.inspectCheckoutsWithWork(paths, nil)
+}
+
+func (r *Repository) inspectCheckoutsWithWork(paths []string, work *configurationWork) ([]CheckoutSummary, error) {
+	var result []CheckoutSummary
+	err := r.callNative("inspect checkouts", false, func(*C.git_repository) error {
+		if len(paths) == 0 {
+			return nil
+		}
+		var err error
+		result, err = inspectCheckoutsOnLockedThread(paths, work)
+		return err
+	})
+	return result, err
+}
+
+func inspectCheckoutsWithWork(paths []string, work *configurationWork) ([]CheckoutSummary, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	return inspectCheckoutsOnLockedThread(paths, work)
+}
+
+func inspectCheckoutsOnLockedThread(paths []string, work *configurationWork) ([]CheckoutSummary, error) {
+	if err := validateEnvironment(); err != nil {
+		return nil, err
+	}
+	if err := initialize(); err != nil {
+		return nil, err
+	}
+	configuration, preOpen, err := prepareEnvironmentConfigurationWithPreOpen(work)
+	if err != nil {
+		return nil, err
+	}
+	defer configuration.close()
+	discovery, err := prepareOpenDiscoveryConfig()
+	if err != nil {
+		return nil, err
+	}
+	defer discovery.close()
+	result := make([]CheckoutSummary, len(paths))
+	for i, path := range paths {
+		repo, err := openValidatedNativeRepository(path, configuration, preOpen, discovery)
+		if err != nil {
+			return nil, err
+		}
+		result[i].Paths = readPaths(repo)
+		result[i].Head, result[i].HeadErr = readHead(repo)
+		C.git_repository_free(repo)
+	}
+	return result, nil
+}
+
 func openRepository(path string, inspect bool) (*Repository, CheckoutSummary, error) {
 	return openRepositoryWithPreOpenWork(path, inspect, nil)
 }
@@ -326,6 +403,109 @@ func verifyOpenedRepositoryGitDir(validatedGitDir string, validatedInfo os.FileI
 	return nil
 }
 
+type openDiscoveryConfig struct {
+	ceiling *C.char
+	flags   C.uint
+}
+
+func prepareOpenDiscoveryConfig() (openDiscoveryConfig, error) {
+	var cfg openDiscoveryConfig
+	if value := os.Getenv("GIT_CEILING_DIRECTORIES"); value != "" {
+		var err error
+		cfg.ceiling, err = cstring(value)
+		if err != nil {
+			return cfg, err
+		}
+	}
+	switch strings.ToLower(os.Getenv("GIT_DISCOVERY_ACROSS_FILESYSTEM")) {
+	case "", "0", "false", "no", "off":
+	case "1", "true", "yes", "on":
+		cfg.flags |= C.GIT_REPOSITORY_OPEN_CROSS_FS
+	default:
+		cfg.close()
+		return openDiscoveryConfig{}, errors.New("GIT_DISCOVERY_ACROSS_FILESYSTEM must be a boolean")
+	}
+	return cfg, nil
+}
+
+func (cfg *openDiscoveryConfig) close() {
+	if cfg.ceiling != nil {
+		free(cfg.ceiling)
+		cfg.ceiling = nil
+	}
+}
+
+// openValidatedNativeRepository requires the caller to hold runtime.LockOSThread().
+func openValidatedNativeRepository(
+	path string,
+	configuration *environmentConfiguration,
+	preOpen *preOpenConfiguration,
+	discovery openDiscoveryConfig,
+) (*C.git_repository, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	name, err := cstring(path)
+	if err != nil {
+		return nil, err
+	}
+	defer free(name)
+	// Public discovery is read-only and does not perform ownership admission.
+	var discovered C.git_buf
+	defer C.git_buf_dispose(&discovered)
+	across := C.int(0)
+	if discovery.flags&C.GIT_REPOSITORY_OPEN_CROSS_FS != 0 {
+		across = 1
+	}
+	if err := nativeError("discover ownership include context", C.git_repository_discover(&discovered, name, across, discovery.ceiling)); err != nil {
+		return nil, err
+	}
+	gitdir := filepath.Clean(C.GoString(discovered.ptr))
+	validatedGitDir, validatedGitDirInfo, err := repositoryGitDirIdentity(gitdir)
+	if err != nil {
+		return nil, err
+	}
+	workdir, viaDotGit, err := discoveryOrigin(path, gitdir)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateRepositoryOwnership(configuration, gitdir, workdir, preOpen); err != nil {
+		return nil, err
+	}
+	context, err := configurationAdmissionContext(gitdir, "")
+	if err != nil {
+		return nil, err
+	}
+	if err := configuration.validateConditionalOwnership(context, preOpen); err != nil {
+		return nil, err
+	}
+	if err := validateBareDiscoveryPolicy(gitdir, viaDotGit, configuration, preOpen); err != nil {
+		return nil, err
+	}
+	if err := validateRepositoryFormatAndConfig(gitdir, context, configuration, preOpen); err != nil {
+		return nil, err
+	}
+	if hook := beforeOpenRepositoryHook; hook != nil {
+		if err := hook(path, gitdir); err != nil {
+			return nil, err
+		}
+	}
+	var repo *C.git_repository
+	if err := nativeError("open repository", C.git_repository_open_ext(&repo, name, discovery.flags, discovery.ceiling)); err != nil {
+		return nil, err
+	}
+	var openedGitDir string
+	if rawGitDir := C.git_repository_path(repo); rawGitDir != nil {
+		openedGitDir = C.GoString(rawGitDir)
+	}
+	if err := verifyOpenedRepositoryGitDir(validatedGitDir, validatedGitDirInfo, openedGitDir); err != nil {
+		C.git_repository_free(repo)
+		return nil, err
+	}
+	return repo, nil
+}
+
 func openRepositoryWithPreOpenWork(path string, inspect bool, preOpenWork *configurationWork) (*Repository, CheckoutSummary, error) {
 	var summary CheckoutSummary
 	if err := validateEnvironment(); err != nil {
@@ -344,86 +524,18 @@ func openRepositoryWithPreOpenWork(path string, inspect bool, preOpenWork *confi
 			configuration.close()
 		}
 	}()
-	path, err = filepath.Abs(path)
+	discovery, err := prepareOpenDiscoveryConfig()
 	if err != nil {
 		return nil, summary, err
 	}
-	name, err := cstring(path)
-	if err != nil {
-		return nil, summary, err
-	}
-	defer free(name)
+	defer discovery.close()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	var ceiling *C.char
-	if value := os.Getenv("GIT_CEILING_DIRECTORIES"); value != "" {
-		ceiling, err = cstring(value)
-		if err != nil {
-			return nil, summary, err
-		}
-		defer free(ceiling)
-	}
-	var flags C.uint
-	switch strings.ToLower(os.Getenv("GIT_DISCOVERY_ACROSS_FILESYSTEM")) {
-	case "", "0", "false", "no", "off":
-	case "1", "true", "yes", "on":
-		flags |= C.GIT_REPOSITORY_OPEN_CROSS_FS
-	default:
-		return nil, summary, errors.New("GIT_DISCOVERY_ACROSS_FILESYSTEM must be a boolean")
-	}
-	// Public discovery is read-only and does not perform ownership admission.
-	var discovered C.git_buf
-	defer C.git_buf_dispose(&discovered)
-	across := C.int(0)
-	if flags&C.GIT_REPOSITORY_OPEN_CROSS_FS != 0 {
-		across = 1
-	}
-	if err := nativeError("discover ownership include context", C.git_repository_discover(&discovered, name, across, ceiling)); err != nil {
-		return nil, summary, err
-	}
-	gitdir := filepath.Clean(C.GoString(discovered.ptr))
-	validatedGitDir, validatedGitDirInfo, err := repositoryGitDirIdentity(gitdir)
+	repo, err := openValidatedNativeRepository(path, configuration, preOpen, discovery)
 	if err != nil {
-		return nil, summary, err
-	}
-	workdir, viaDotGit, err := discoveryOrigin(path, gitdir)
-	if err != nil {
-		return nil, summary, err
-	}
-	if err := validateRepositoryOwnership(configuration, gitdir, workdir, preOpen); err != nil {
-		return nil, summary, err
-	}
-	context, err := configurationAdmissionContext(gitdir, "")
-	if err != nil {
-		return nil, summary, err
-	}
-	if err := configuration.validateConditionalOwnership(context, preOpen); err != nil {
-		return nil, summary, err
-	}
-	if err := validateBareDiscoveryPolicy(gitdir, viaDotGit, configuration, preOpen); err != nil {
-		return nil, summary, err
-	}
-	if err := validateRepositoryFormatAndConfig(gitdir, context, configuration, preOpen); err != nil {
 		return nil, summary, err
 	}
 	configuration.work = nil
-	if hook := beforeOpenRepositoryHook; hook != nil {
-		if err := hook(path, gitdir); err != nil {
-			return nil, summary, err
-		}
-	}
-	var repo *C.git_repository
-	if err := nativeError("open repository", C.git_repository_open_ext(&repo, name, flags, ceiling)); err != nil {
-		return nil, summary, err
-	}
-	var openedGitDir string
-	if rawGitDir := C.git_repository_path(repo); rawGitDir != nil {
-		openedGitDir = C.GoString(rawGitDir)
-	}
-	if err := verifyOpenedRepositoryGitDir(validatedGitDir, validatedGitDirInfo, openedGitDir); err != nil {
-		C.git_repository_free(repo)
-		return nil, summary, err
-	}
 	if err := configuration.apply(repo); err != nil {
 		C.git_repository_free(repo)
 		return nil, summary, err

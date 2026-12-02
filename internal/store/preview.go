@@ -121,22 +121,32 @@ func inspectWithDetailed(repo *git.Repository, path, originalCommon string, tree
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return openedStore{}, err
 	}
-	for _, tree := range trees {
+	var invalidTree *git.Worktree
+	inspectPaths := make([]string, 0, len(trees))
+	for i := range trees {
 		// Invalid registrations are not permission to create a replacement checkout.
-		if tree.InvalidReason != "" {
-			return openedStore{}, fmt.Errorf("inspect invalid worktree %s before bootstrapping tasks: %s", tree.Path, tree.InvalidReason)
+		if trees[i].InvalidReason != "" {
+			invalidTree = &trees[i]
+			break
 		}
-		other, summary, err := git.OpenCheckout(tree.Path)
+		inspectPaths = append(inspectPaths, trees[i].Path)
+	}
+	if len(inspectPaths) > 0 {
+		summaries, err := repo.InspectCheckouts(inspectPaths)
 		if err != nil {
 			return openedStore{}, err
 		}
-		other.Close()
-		if summary.HeadErr != nil {
-			return openedStore{}, summary.HeadErr
+		for i, summary := range summaries {
+			if summary.HeadErr != nil {
+				return openedStore{}, summary.HeadErr
+			}
+			if summary.Head.Branch == Branch {
+				return openedStore{}, fmt.Errorf("tasks is checked out at %s; relocate it to %s without resetting it", trees[i].Path, path)
+			}
 		}
-		if summary.Head.Branch == Branch {
-			return openedStore{}, fmt.Errorf("tasks is checked out at %s; relocate it to %s without resetting it", tree.Path, path)
-		}
+	}
+	if invalidTree != nil {
+		return openedStore{}, fmt.Errorf("inspect invalid worktree %s before bootstrapping tasks: %s", invalidTree.Path, invalidTree.InvalidReason)
 	}
 	ref, err := repo.Reference(Branch)
 	if err != nil && !git.HasCode(err, git.NotFound) {

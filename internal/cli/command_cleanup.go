@@ -283,46 +283,30 @@ func (p *cleanupPass) freshCheckouts() ([]checkout, error) {
 	if err != nil {
 		return nil, err
 	}
-	result := make([]checkout, 0, len(trees)+1)
+	inspectPaths := make([]string, 0, len(trees)+1)
+	needPrimaryInspect := false
+	useCachedPrimary := false
 	if !p.primaryLoaded {
 		if paths.GitDir == paths.CommonDir && paths.Bare {
 			p.primary = paths
 			p.primaryLoaded = true
 		} else {
-			opened, summary, err := git.OpenCheckout(paths.CommonDir)
-			if err != nil {
-				return nil, err
-			}
-			opened.Close()
-			p.primary = summary.Paths
-			p.primaryLoaded = true
-			if !p.primary.Bare {
-				p.checkoutOpens++
-				if summary.HeadErr != nil {
-					return nil, summary.HeadErr
-				}
-				result = append(result, p.cachePrimary(summary.Head))
-			}
+			needPrimaryInspect = true
+			inspectPaths = append(inspectPaths, paths.CommonDir)
 		}
 	} else if !p.primary.Bare {
 		curHead := statRegularHead(p.primary.GitDir)
 		if p.primaryCache != nil && p.primaryCache.headInfo != nil && curHead != nil && state.SameVersion(p.primaryCache.headInfo, curHead) {
-			result = append(result, p.primaryCache.entry)
+			useCachedPrimary = true
 		} else {
-			opened, summary, err := git.OpenCheckout(p.primary.CommonDir)
-			if err != nil {
-				return nil, err
-			}
-			opened.Close()
-			p.checkoutOpens++
-			if summary.HeadErr != nil {
-				return nil, summary.HeadErr
-			}
-			result = append(result, p.cachePrimary(summary.Head))
+			needPrimaryInspect = true
+			inspectPaths = append(inspectPaths, p.primary.CommonDir)
 		}
 	}
 	nextLinked := make(map[string]cachedWorktree, len(trees))
-	for _, tree := range trees {
+	cachedLinked := make([]bool, len(trees))
+	linkedItems := make([]checkout, len(trees))
+	for i, tree := range trees {
 		item := checkout{Name: tree.Name, Locked: tree.Locked, Invalid: tree.InvalidReason, Paths: git.Paths{WorkDir: tree.Path}}
 		if tree.InvalidReason == "" {
 			if cached, ok := p.linkedCache[tree.Name]; ok && cached.rawPath == tree.Path && cached.headInfo != nil {
@@ -331,15 +315,46 @@ func (p *cleanupPass) freshCheckouts() ([]checkout, error) {
 					item.Locked = tree.Locked
 					item.Invalid = ""
 					nextLinked[tree.Name] = cached
-					result = append(result, item)
+					cachedLinked[i] = true
+					linkedItems[i] = item
 					continue
 				}
 			}
-			opened, summary, err := git.OpenCheckout(tree.Path)
-			if err != nil {
-				return nil, err
+			inspectPaths = append(inspectPaths, tree.Path)
+		}
+		linkedItems[i] = item
+	}
+	var summaries []git.CheckoutSummary
+	if len(inspectPaths) > 0 {
+		summaries, err = p.repo.InspectCheckouts(inspectPaths)
+		if err != nil {
+			return nil, err
+		}
+	}
+	result := make([]checkout, 0, len(trees)+1)
+	summaryIdx := 0
+	if useCachedPrimary {
+		result = append(result, p.primaryCache.entry)
+	} else if needPrimaryInspect {
+		summary := summaries[summaryIdx]
+		summaryIdx++
+		if !p.primaryLoaded {
+			p.primary = summary.Paths
+			p.primaryLoaded = true
+		}
+		if !p.primary.Bare {
+			p.checkoutOpens++
+			if summary.HeadErr != nil {
+				return nil, summary.HeadErr
 			}
-			opened.Close()
+			result = append(result, p.cachePrimary(summary.Head))
+		}
+	}
+	for i, tree := range trees {
+		item := linkedItems[i]
+		if tree.InvalidReason == "" && !cachedLinked[i] {
+			summary := summaries[summaryIdx]
+			summaryIdx++
 			p.checkoutOpens++
 			if summary.HeadErr != nil {
 				return nil, summary.HeadErr

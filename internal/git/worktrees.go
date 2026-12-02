@@ -84,10 +84,9 @@ func (r *Repository) PrimaryPaths() (Paths, error) {
 	if paths.GitDir == paths.CommonDir {
 		return paths, nil
 	}
-	primary, summary, err := OpenCheckout(paths.CommonDir)
+	summary, err := InspectCheckout(paths.CommonDir)
 	if err != nil {
 		return Paths{}, err
 	}
-	primary.Close()
 	return summary.Paths, nil
 }
