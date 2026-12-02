@@ -1,6 +1,6 @@
 # TASKS-200: Harden internal/git cgo slice bounds checks and tree-walk recursion depth
 
-Status: active
+Status: merged
 
 ## Description
 
