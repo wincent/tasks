@@ -1,20 +1,26 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/gittest"
 	"github.com/wincent/tasks/internal/process"
+	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/store"
 	"github.com/wincent/tasks/internal/testutil"
 )
@@ -908,6 +914,252 @@ func TestPiWithoutNewCommitsPreservesMergedAndDoneStatus(t *testing.T) {
 		}
 		if raw := run(t, root, "show", "1", "--raw"); !strings.Contains(raw, "Pi exited successfully without new implementation changes.") {
 			t.Fatalf("expected default close note in task content:\n%s", raw)
+		}
+	})
+}
+
+func assertLockBusy(t *testing.T, path string) {
+	t.Helper()
+	if other, err := state.TryLock(path); !errors.Is(err, state.ErrBusy) {
+		if other != nil {
+			other.Close()
+		}
+		t.Fatalf("TryLock(%s) = %v, want ErrBusy", path, err)
+	}
+}
+
+func assertLockReleased(t *testing.T, path string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	lock, err := state.Acquire(ctx, path)
+	if err != nil {
+		t.Fatalf("Acquire(%s) after exit = %v, want lock released", path, err)
+	}
+	lock.Close()
+}
+
+func readBackgroundPID(t *testing.T, path string) int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read background pid %s: %v", path, err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("parse background pid %q: %v", string(data), err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	})
+	return pid
+}
+
+func dupExtraFiles(t *testing.T, files []*os.File) []*os.File {
+	t.Helper()
+	dups := make([]*os.File, len(files))
+	for i, f := range files {
+		syscall.ForkLock.RLock()
+		fd, err := syscall.Dup(int(f.Fd()))
+		if err == nil {
+			syscall.CloseOnExec(fd)
+		}
+		syscall.ForkLock.RUnlock()
+		if err != nil {
+			for _, prev := range dups[:i] {
+				prev.Close()
+			}
+			t.Fatalf("dup ExtraFiles[%d]: %v", i, err)
+		}
+		dups[i] = os.NewFile(uintptr(fd), f.Name())
+	}
+	return dups
+}
+
+func TestLaunchPreservesLocksForSurvivingChildrenAndReleasesCleanRuns(t *testing.T) {
+	t.Parallel()
+
+	t.Run("run-group-still-running", func(t *testing.T) {
+		t.Parallel()
+		wf := taskWorkflowFixture(t)
+		root := wf.root
+		directory := filepath.Join(root, ".git", "tasks")
+		run(t, root, "create", "Surviving group child", "--body", "requirements")
+
+		binDir := t.TempDir()
+		pidFile := filepath.Join(t.TempDir(), "bg.pid")
+		script := "#!/bin/sh\nsleep 60 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > \"$BG_PID_FILE\"\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(binDir, "pi"), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		env := testutil.EnvWithOverrides(wf.env,
+			"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"BG_PID_FILE="+pidFile,
+		)
+
+		var out bytes.Buffer
+		err := Run(context.Background(), root, []string{"run", "1"}, IO{Out: &out, Err: &out, Env: env})
+		if !errors.Is(err, process.ErrGroupStillRunning) {
+			t.Fatalf("tasks run 1 err = %v, want ErrGroupStillRunning\n%s", err, out.String())
+		}
+
+		pid := readBackgroundPID(t, pidFile)
+		runLock := runLockPath(directory, 1)
+		tLock := taskLockPath(directory, "EXAMPLE", 1)
+		assertLockBusy(t, runLock)
+		assertLockBusy(t, tLock)
+
+		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+			t.Fatalf("kill background child %d: %v", pid, err)
+		}
+		assertLockReleased(t, runLock)
+		assertLockReleased(t, tLock)
+	})
+
+	t.Run("run-cancelled", func(t *testing.T) {
+		t.Parallel()
+		wf := taskWorkflowFixture(t)
+		root := wf.root
+		directory := filepath.Join(root, ".git", "tasks")
+		run(t, root, "create", "Cancelled run", "--body", "requirements")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var held []*os.File
+		t.Cleanup(func() {
+			for _, f := range held {
+				f.Close()
+			}
+		})
+
+		err := Run(ctx, root, []string{"run", "1"}, IO{
+			Out: io.Discard, Err: io.Discard, Env: wf.env,
+			Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+				piWorktree(t, child)
+				if len(child.ExtraFiles) != 2 {
+					t.Fatalf("ExtraFiles len = %d, want 2", len(child.ExtraFiles))
+				}
+				held = dupExtraFiles(t, child.ExtraFiles)
+				cancel()
+				return process.Result{Code: -int(syscall.SIGTERM)}
+			}),
+		})
+		if err == nil || !strings.Contains(err.Error(), "Pi interrupted") {
+			t.Fatalf("cancelled tasks run 1 err = %v, want Pi interrupted", err)
+		}
+
+		runLock := runLockPath(directory, 1)
+		tLock := taskLockPath(directory, "EXAMPLE", 1)
+		assertLockBusy(t, runLock)
+		assertLockBusy(t, tLock)
+
+		for _, f := range held {
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		held = nil
+
+		assertLockReleased(t, runLock)
+		assertLockReleased(t, tLock)
+	})
+
+	t.Run("interactive-pi-surviving-child", func(t *testing.T) {
+		t.Parallel()
+		wf := taskWorkflowFixture(t)
+		root := wf.root
+		directory := filepath.Join(root, ".git", "tasks")
+		run(t, root, "create", "Interactive background child", "--body", "requirements")
+
+		binDir := t.TempDir()
+		pidFile := filepath.Join(t.TempDir(), "bg.pid")
+		script := "#!/bin/sh\nsleep 60 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > \"$BG_PID_FILE\"\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(binDir, "pi"), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		env := testutil.EnvWithOverrides(wf.env,
+			"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"BG_PID_FILE="+pidFile,
+			"NO_COLOR=1",
+		)
+
+		slave, readOut := testutil.CapturePTY(t, 120)
+		err := Run(context.Background(), root, []string{"pi", "1"}, IO{
+			In:  slave,
+			Out: slave,
+			Err: io.Discard,
+			Env: env,
+		})
+		_ = readOut()
+		if err == nil || !strings.Contains(err.Error(), "Pi exited without implementation commits") {
+			t.Fatalf("tasks pi 1 err = %v, want no-commits error", err)
+		}
+
+		pid := readBackgroundPID(t, pidFile)
+		runLock := runLockPath(directory, 1)
+		tLock := taskLockPath(directory, "EXAMPLE", 1)
+		assertLockBusy(t, runLock)
+		assertLockBusy(t, tLock)
+
+		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+			t.Fatalf("kill background child %d: %v", pid, err)
+		}
+		assertLockReleased(t, runLock)
+		assertLockReleased(t, tLock)
+	})
+
+	t.Run("normal-run-releases-cleanly", func(t *testing.T) {
+		t.Parallel()
+		wf := taskWorkflowFixture(t)
+		root := wf.root
+		directory := filepath.Join(root, ".git", "tasks")
+		run(t, root, "create", "Normal native run", "--body", "requirements")
+
+		binDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(binDir, "pi"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		env := testutil.EnvWithOverrides(wf.env,
+			"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		)
+
+		var out bytes.Buffer
+		if err := Run(context.Background(), root, []string{"run", "1"}, IO{Out: &out, Err: &out, Env: env}); err != nil {
+			t.Fatalf("normal native tasks run 1 failed: %v\n%s", err, out.String())
+		}
+		for _, path := range []string{runLockPath(directory, 1), taskLockPath(directory, "EXAMPLE", 1)} {
+			lock, err := state.TryLock(path)
+			if err != nil {
+				t.Fatalf("TryLock(%s) after clean native run = %v, want unlocked", path, err)
+			}
+			lock.Close()
+		}
+
+		// Also confirm normal tasks run explicitly releases (LOCK_UN) once
+		// RequireGroupExit confirms the process group exited, even if an
+		// unrelated duplicate descriptor briefly lingers.
+		run(t, root, "create", "Normal explicit release", "--body", "requirements")
+		var held []*os.File
+		t.Cleanup(func() {
+			for _, f := range held {
+				f.Close()
+			}
+		})
+		if err := Run(context.Background(), root, []string{"run", "2"}, IO{
+			Out: io.Discard, Err: io.Discard, Env: wf.env,
+			Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+				piWorktree(t, child)
+				held = dupExtraFiles(t, child.ExtraFiles)
+				return process.Result{}
+			}),
+		}); err != nil {
+			t.Fatalf("normal tasks run 2 failed: %v", err)
+		}
+		for _, path := range []string{runLockPath(directory, 2), taskLockPath(directory, "EXAMPLE", 2)} {
+			lock, err := state.TryLock(path)
+			if err != nil {
+				t.Fatalf("TryLock(%s) after clean run = %v, want unlocked via Release", path, err)
+			}
+			lock.Close()
 		}
 	})
 }

@@ -61,7 +61,10 @@ func shellTask(ctx context.Context, cwd string, a arguments, streams IO, invocat
 	if err != nil {
 		return err
 	}
-	defer lease.Release()
+	releaseLease := true
+	defer func() {
+		finishLock(lease, releaseLease)
+	}()
 	saved, err := readTaskSession(directory, n)
 	if err != nil {
 		return err
@@ -86,6 +89,7 @@ func shellTask(ctx context.Context, cwd string, a arguments, streams IO, invocat
 	}
 	defer loan.Close()
 	argv := a.positional[1:]
+	releaseLease = false
 	result := runner.Run(ctx, process.Command{
 		Args: argv, Directory: source.Paths.WorkDir, Environment: streams.Env,
 		In: streams.In, Out: streams.Out, Err: streams.Err,

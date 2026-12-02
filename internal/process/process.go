@@ -14,6 +14,8 @@ import (
 	"time"
 )
 
+var ErrGroupStillRunning = errors.New("external command exited but its process group still has running tools; stop them before continuing")
+
 type Command struct {
 	Args             []string
 	Directory        string
@@ -106,7 +108,9 @@ func (Native) Run(ctx context.Context, command Command) Result {
 		probe := syscall.Kill(-child.Process.Pid, 0)
 		if !errors.Is(probe, syscall.ESRCH) {
 			if probe == nil {
-				probe = errors.New("external command exited but its process group still has running tools; stop them before continuing")
+				probe = ErrGroupStillRunning
+			} else {
+				probe = fmt.Errorf("%w: %w", ErrGroupStillRunning, probe)
 			}
 			return Result{1, probe}
 		}

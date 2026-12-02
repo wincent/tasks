@@ -3,11 +3,13 @@ package cli
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -243,6 +245,72 @@ func TestShLeaseSurvivesLauncherDeath(t *testing.T) {
 	lock.Close()
 	if output := run(t, root, "cleanup", "1", "--apply"); !strings.Contains(output, "Removed "+source.Paths.WorkDir) {
 		t.Fatalf("cleanup kept checkout after last user exited: %s", output)
+	}
+}
+
+func TestShLeaseSurvivesBackgroundChild(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	run(t, root, "create", "Keep checkout for background child", "--body", "Fixture")
+	base, err := repo.ResolveCommit(mainRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := createCheckout(repo, "example-1-", base, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pidFile := filepath.Join(t.TempDir(), "bg.pid")
+	env := testutil.EnvWithOverrides(nil, "BG_PID_FILE="+pidFile)
+	_, diagnostic, err := invokeEnv(root, "", env, "sh", "1", "--", "/bin/sh", "-c",
+		`sleep 60 </dev/null >/dev/null 2>&1 & printf '%s\n' "$!" > "$BG_PID_FILE"`)
+	if err != nil {
+		t.Fatalf("tasks sh 1 failed: %v\n%s", err, diagnostic)
+	}
+
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read background pid: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("parse background pid %q: %v", string(data), err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	})
+
+	directory, err := operationState(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leasePath := checkoutUseLockPath(directory, "EXAMPLE", 1)
+	if other, err := state.TryLock(leasePath); !errors.Is(err, state.ErrBusy) {
+		if other != nil {
+			other.Close()
+		}
+		t.Fatalf("TryLock(%s) while background child running = %v, want ErrBusy", leasePath, err)
+	}
+	if output := run(t, root, "cleanup", "1", "--apply"); !strings.Contains(output, "checkout is in use by tasks sh") {
+		t.Fatalf("cleanup ignored surviving background child: %s", output)
+	}
+	if _, err := os.Stat(source.Paths.WorkDir); err != nil {
+		t.Fatalf("checkout disappeared while background child was running: %v", err)
+	}
+
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatalf("kill background child %d: %v", pid, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	lock, err := state.Acquire(ctx, leasePath)
+	if err != nil {
+		t.Fatalf("background child did not release lease: %v", err)
+	}
+	lock.Close()
+	if output := run(t, root, "cleanup", "1", "--apply"); !strings.Contains(output, "Removed "+source.Paths.WorkDir) {
+		t.Fatalf("cleanup kept checkout after background child exited: %s", output)
 	}
 }
 
