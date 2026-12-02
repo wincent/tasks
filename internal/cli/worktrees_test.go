@@ -6,9 +6,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/gittest"
+	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/testutil"
 )
 
@@ -220,7 +222,13 @@ func TestWorktreeCheckoutsAndFreshCheckoutsPrimaryLayouts(t *testing.T) {
 
 		// freshCheckouts invoked from a linked worktree must also reuse cached
 		// primary and detect primary branch switches.
-		pass := &cleanupPass{repo: linked, prefix: "EXAMPLE", defaultTarget: "main", apply: true}
+		pass := &cleanupPass{
+			repo:          linked,
+			prefix:        "EXAMPLE",
+			defaultTarget: "main",
+			apply:         true,
+			now:           func() time.Time { return testutil.SettledAfter(nil, state.RacyStatMargin) },
+		}
 		defer pass.close()
 		initial, err := pass.freshCheckouts()
 		if err != nil {
@@ -302,7 +310,13 @@ func TestWorktreeCheckoutsAndFreshCheckoutsPrimaryLayouts(t *testing.T) {
 			t.Fatalf("len(bare checkouts) = %d, want 2", len(bareEntries))
 		}
 
-		pass := &cleanupPass{repo: linked, prefix: "EXAMPLE", defaultTarget: "main", apply: true}
+		pass := &cleanupPass{
+			repo:          linked,
+			prefix:        "EXAMPLE",
+			defaultTarget: "main",
+			apply:         true,
+			now:           func() time.Time { return testutil.SettledAfter(nil, state.RacyStatMargin) },
+		}
 		defer pass.close()
 		fresh, err := pass.freshCheckouts()
 		if err != nil {

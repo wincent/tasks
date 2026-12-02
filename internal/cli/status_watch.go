@@ -262,15 +262,16 @@ func (c *watchStateCache) readActivity() *activityState {
 }
 
 func (c *watchStateCache) readClaim(n int) (*taskSession, error) {
+	capturedAt := c.currentTime()
 	path := taskSessionPath(c.directory, n)
 	if curInfo, err := os.Lstat(path); err == nil && curInfo.Mode().IsRegular() {
-		if prev, ok := c.claims[n]; ok && prev.info != nil && state.SameVersion(prev.info, curInfo) {
+		if prev, ok := c.claims[n]; ok && prev.info != nil && state.SameVersion(prev.info, curInfo) && state.VersionSettled(curInfo, capturedAt) {
 			return prev.record, prev.err
 		}
 	}
 	c.claimReads++
 	record, info, err := readTaskSessionInfo(c.directory, n)
-	if info != nil {
+	if info != nil && state.VersionSettled(info, capturedAt) {
 		c.claims[n] = cachedTaskSession{info: info, record: record, err: err}
 	} else {
 		delete(c.claims, n)

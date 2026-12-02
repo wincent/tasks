@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/state"
@@ -41,6 +42,10 @@ func (w refFileWitness) same(other refFileWitness) bool {
 		return w.info == nil && other.info == nil
 	}
 	return state.SameVersion(w.info, other.info)
+}
+
+func (w refFileWitness) settled(capturedAt time.Time) bool {
+	return w.info == nil || state.VersionSettled(w.info, capturedAt)
 }
 
 type checkoutRefState struct {
@@ -137,6 +142,14 @@ func (a checkoutRefState) same(b checkoutRefState) bool {
 		a.packedRefsFile.same(b.packedRefsFile)
 }
 
+func (a checkoutRefState) settled(capturedAt time.Time) bool {
+	return state.VersionSettled(a.configInfo, capturedAt) &&
+		a.headFile.settled(capturedAt) &&
+		a.tasksRefFile.settled(capturedAt) &&
+		a.targetRefFile.settled(capturedAt) &&
+		a.packedRefsFile.settled(capturedAt)
+}
+
 type sessionStore struct {
 	store           *Store
 	commonDir       string
@@ -220,6 +233,14 @@ type storeCache struct {
 	retired   []*Store
 	opens     int
 	refChecks int
+	now       func() time.Time
+}
+
+func (c *storeCache) currentTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
 }
 
 func (c *storeCache) retireStore() {
@@ -267,8 +288,9 @@ func (c *storeCache) reusableStore() (*Store, bool, error) {
 		c.retireStore()
 		return nil, false, nil
 	}
+	capturedAt := c.currentTime()
 	if o.refState != nil {
-		if cur, ok := captureCheckoutRefState(o.store.Paths.GitDir, o.commonDir, o.validatedTarget); ok && o.refState.same(cur) {
+		if cur, ok := captureCheckoutRefState(o.store.Paths.GitDir, o.commonDir, o.validatedTarget); ok && o.refState.same(cur) && cur.settled(capturedAt) {
 			return o.borrow(), true, nil
 		}
 		o.refState = nil
@@ -300,7 +322,7 @@ func (c *storeCache) reusableStore() (*Store, bool, error) {
 	o.validatedHead = head.ID
 	o.validatedTarget = targetBranch
 	if beforeOK && sameTarget {
-		if after, afterOK := captureCheckoutRefState(o.store.Paths.GitDir, o.commonDir, targetBranch); afterOK && before.same(after) {
+		if after, afterOK := captureCheckoutRefState(o.store.Paths.GitDir, o.commonDir, targetBranch); afterOK && before.same(after) && after.settled(capturedAt) {
 			o.refState = &after
 		}
 	}

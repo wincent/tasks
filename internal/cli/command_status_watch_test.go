@@ -858,15 +858,15 @@ func TestWatchStateCacheRacyStatGuard(t *testing.T) {
 		t.Fatalf("after racy initial collect: dirReads=%d claimReads=%d dirInfo=%v, want 1/1/nil", cache.dirReads, cache.claimReads, cache.dirInfo)
 	}
 
-	// At the exact boundary (age == RacyStatMargin): still must re-read directory,
-	// while claim file cache continues to avoid re-reading claim-1.json.
+	// At the exact boundary (age == RacyStatMargin): still must re-read
+	// directory and unsettled claim-1.json.
 	now = dirInfo.ModTime().Add(state.RacyStatMargin)
 	snap = cache.collect(tasks, nil, t0.Add(time.Second))
 	if snap.err != nil || len(snap.tasks) != 0 {
 		t.Fatalf("boundary snapshot = %+v", snap)
 	}
-	if cache.dirReads != 2 || cache.claimReads != 1 || cache.dirInfo != nil {
-		t.Fatalf("after boundary collect: dirReads=%d claimReads=%d dirInfo=%v, want 2/1/nil", cache.dirReads, cache.claimReads, cache.dirInfo)
+	if cache.dirReads != 2 || cache.claimReads != 2 || cache.dirInfo != nil {
+		t.Fatalf("after boundary collect: dirReads=%d claimReads=%d dirInfo=%v, want 2/2/nil", cache.dirReads, cache.claimReads, cache.dirInfo)
 	}
 
 	// Backdating mtime via os.Chtimes leaves ctime fresh; must still refuse to cache.
@@ -895,17 +895,18 @@ func TestWatchStateCacheRacyStatGuard(t *testing.T) {
 	if snap.err != nil || len(snap.tasks) != 0 {
 		t.Fatalf("settling snapshot = %+v", snap)
 	}
-	if cache.dirReads != 4 || cache.dirInfo == nil {
-		t.Fatalf("after settling collect: dirReads=%d dirInfo=%v, want 4/non-nil", cache.dirReads, cache.dirInfo)
+	if cache.dirReads != 4 || cache.dirInfo == nil || len(cache.claims) != 1 {
+		t.Fatalf("after settling collect: dirReads=%d dirInfo=%v cachedClaims=%d, want 4/non-nil/1", cache.dirReads, cache.dirInfo, len(cache.claims))
 	}
+	settledClaimReads := cache.claimReads
 	for range 5 {
 		snap = cache.collect(tasks, nil, t0.Add(4*time.Second))
 		if snap.err != nil || len(snap.tasks) != 0 {
 			t.Fatalf("steady idle snapshot = %+v", snap)
 		}
 	}
-	if cache.dirReads != 4 || cache.claimReads != 1 {
-		t.Fatalf("steady-state counts: dirReads=%d claimReads=%d, want 4/1", cache.dirReads, cache.claimReads)
+	if cache.dirReads != 4 || cache.claimReads != settledClaimReads {
+		t.Fatalf("steady-state counts: dirReads=%d claimReads=%d, want 4/%d", cache.dirReads, cache.claimReads, settledClaimReads)
 	}
 
 	// Stepping clock back into the racy window fails closed and re-reads.
@@ -980,6 +981,191 @@ func TestWatchStateCacheRacyStatGuard(t *testing.T) {
 	_ = symlinkCache.readActivity()
 	if symlinkCache.dirReads != 2 || symlinkCache.dirInfo != nil {
 		t.Fatalf("symlink state dir cached: dirReads=%d dirInfo=%v, want 2/nil", symlinkCache.dirReads, symlinkCache.dirInfo)
+	}
+}
+
+func TestWatchStateCacheClaimRacyStatGuard(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	run(t, root, "create", "Racy claim task", "--body", "requirements")
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := stateDirectory(paths)
+
+	t0 := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+	claimPath := taskSessionPath(directory, 1)
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	lock1, err := state.TryLock(runLockPath(directory, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock1.Close()
+
+	reasonOne := []byte(`{"worktree":"` + root + `","branch":"refs/heads/task/example-1-a","reason":"step-1"}` + "\n")
+	reasonTwo := []byte(`{"worktree":"` + root + `","branch":"refs/heads/task/example-1-a","reason":"step-2"}` + "\n")
+	if len(reasonOne) != len(reasonTwo) {
+		t.Fatalf("test fixture length mismatch: %d vs %d", len(reasonOne), len(reasonTwo))
+	}
+	testutil.WriteFile(t, claimPath, reasonOne)
+
+	inspector := store.NewInspector(repo)
+	defer inspector.Close()
+	tasks, err := inspector.Inspect(store.Prefix("EXAMPLE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	claimInfo, err := os.Lstat(claimPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := claimInfo.ModTime()
+	cache := newWatchStateCache(directory)
+	cache.now = func() time.Time { return now }
+	defer cache.close()
+
+	// Initial collect inside the racy window reads claim-1.json without caching it.
+	snap := cache.collect(tasks, nil, t0)
+	if snap.err != nil || len(snap.tasks) != 1 || snap.tasks[0].info.Reason != "step-1" {
+		t.Fatalf("racy initial snapshot = %+v", snap)
+	}
+	if _, cached := cache.claims[1]; cache.claimReads != 1 || cached {
+		t.Fatalf("after racy initial collect: claimReads=%d cached=%v, want 1/false", cache.claimReads, cached)
+	}
+
+	// At the exact boundary (age == RacyStatMargin): still must re-read claim-1.json.
+	now = claimInfo.ModTime().Add(state.RacyStatMargin)
+	snap = cache.collect(tasks, nil, t0.Add(time.Second))
+	if snap.err != nil || len(snap.tasks) != 1 || snap.tasks[0].info.Reason != "step-1" {
+		t.Fatalf("boundary snapshot = %+v", snap)
+	}
+	if _, cached := cache.claims[1]; cache.claimReads != 2 || cached {
+		t.Fatalf("after boundary collect: claimReads=%d cached=%v, want 2/false", cache.claimReads, cached)
+	}
+
+	// Same-inode, same-size in-place edit while unsettled is observed immediately
+	// and remains uncached until settled.
+	if err := os.WriteFile(claimPath, reasonTwo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	editedInfo, err := os.Lstat(claimPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(claimInfo, editedInfo) || claimInfo.Size() != editedInfo.Size() {
+		t.Fatalf("expected same-inode same-size edit: before=%v(%d) after=%v(%d)", claimInfo, claimInfo.Size(), editedInfo, editedInfo.Size())
+	}
+	now = editedInfo.ModTime().Add(state.RacyStatMargin / 2)
+	snap = cache.collect(tasks, nil, t0.Add(2*time.Second))
+	if snap.err != nil || len(snap.tasks) != 1 || snap.tasks[0].info.Reason != "step-2" {
+		t.Fatalf("racy post-edit snapshot = %+v", snap)
+	}
+	if _, cached := cache.claims[1]; cache.claimReads != 3 || cached {
+		t.Fatalf("after racy post-edit collect: claimReads=%d cached=%v, want 3/false", cache.claimReads, cached)
+	}
+
+	// Backdating mtime via os.Chtimes leaves ctime fresh; ctime must block caching.
+	beforeChtimes := time.Now()
+	past := editedInfo.ModTime().Add(-time.Hour)
+	if err := os.Chtimes(claimPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	now = beforeChtimes
+	snap = cache.collect(tasks, nil, t0.Add(3*time.Second))
+	if snap.err != nil || len(snap.tasks) != 1 || snap.tasks[0].info.Reason != "step-2" {
+		t.Fatalf("chtimed snapshot = %+v", snap)
+	}
+	if _, cached := cache.claims[1]; cache.claimReads != 4 || cached {
+		t.Fatalf("after backdated mtime with fresh ctime: claimReads=%d cached=%v, want 4/false", cache.claimReads, cached)
+	}
+
+	// Once strictly outside the racy window, one poll caches claim-1.json and
+	// subsequent steady-state polls perform zero claim reads.
+	chtimedInfo, err := os.Lstat(claimPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = testutil.SettledAfter(chtimedInfo, state.RacyStatMargin)
+	snap = cache.collect(tasks, nil, t0.Add(4*time.Second))
+	if snap.err != nil || len(snap.tasks) != 1 || snap.tasks[0].info.Reason != "step-2" {
+		t.Fatalf("settling snapshot = %+v", snap)
+	}
+	if _, cached := cache.claims[1]; cache.claimReads != 5 || !cached {
+		t.Fatalf("after settling collect: claimReads=%d cached=%v, want 5/true", cache.claimReads, cached)
+	}
+	for range 4 {
+		snap = cache.collect(tasks, nil, t0.Add(5*time.Second))
+		if snap.err != nil || len(snap.tasks) != 1 || snap.tasks[0].info.Reason != "step-2" {
+			t.Fatalf("steady snapshot = %+v", snap)
+		}
+	}
+	if cache.claimReads != 5 {
+		t.Fatalf("steady-state claimReads=%d, want 5", cache.claimReads)
+	}
+
+	// Stepping clock back into the racy window refuses cached reuse even though
+	// SameVersion matches, re-reads, and evicts the cached entry.
+	now = beforeChtimes
+	snap = cache.collect(tasks, nil, t0.Add(6*time.Second))
+	if snap.err != nil || len(snap.tasks) != 1 || snap.tasks[0].info.Reason != "step-2" {
+		t.Fatalf("backward clock snapshot = %+v", snap)
+	}
+	if _, cached := cache.claims[1]; cache.claimReads != 6 || cached {
+		t.Fatalf("after backward clock: claimReads=%d cached=%v, want 6/false", cache.claimReads, cached)
+	}
+
+	// Re-settle, apply another same-size in-place edit within the racy window,
+	// verify immediate eviction and observation, then re-settle into caching.
+	now = testutil.SettledAfter(chtimedInfo, state.RacyStatMargin)
+	snap = cache.collect(tasks, nil, t0.Add(7*time.Second))
+	if snap.err != nil || len(snap.tasks) != 1 || snap.tasks[0].info.Reason != "step-2" {
+		t.Fatalf("re-settling snapshot = %+v", snap)
+	}
+	if _, cached := cache.claims[1]; cache.claimReads != 7 || !cached {
+		t.Fatalf("after re-settling: claimReads=%d cached=%v, want 7/true", cache.claimReads, cached)
+	}
+	if err := os.WriteFile(claimPath, reasonOne, 0600); err != nil {
+		t.Fatal(err)
+	}
+	revertedInfo, err := os.Lstat(claimPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = revertedInfo.ModTime().Add(state.RacyStatMargin / 2)
+	snap = cache.collect(tasks, nil, t0.Add(8*time.Second))
+	if snap.err != nil || len(snap.tasks) != 1 || snap.tasks[0].info.Reason != "step-1" {
+		t.Fatalf("racy post-revert snapshot = %+v", snap)
+	}
+	if _, cached := cache.claims[1]; cache.claimReads != 8 || cached {
+		t.Fatalf("after racy post-revert: claimReads=%d cached=%v, want 8/false", cache.claimReads, cached)
+	}
+	snap = cache.collect(tasks, nil, t0.Add(9*time.Second))
+	if snap.err != nil || len(snap.tasks) != 1 || snap.tasks[0].info.Reason != "step-1" {
+		t.Fatalf("second racy post-revert snapshot = %+v", snap)
+	}
+	if _, cached := cache.claims[1]; cache.claimReads != 9 || cached {
+		t.Fatalf("after second racy post-revert: claimReads=%d cached=%v, want 9/false", cache.claimReads, cached)
+	}
+	now = testutil.SettledAfter(revertedInfo, state.RacyStatMargin)
+	snap = cache.collect(tasks, nil, t0.Add(10*time.Second))
+	if snap.err != nil || len(snap.tasks) != 1 || snap.tasks[0].info.Reason != "step-1" {
+		t.Fatalf("settled post-revert snapshot = %+v", snap)
+	}
+	if _, cached := cache.claims[1]; cache.claimReads != 10 || !cached {
+		t.Fatalf("after settled post-revert: claimReads=%d cached=%v, want 10/true", cache.claimReads, cached)
+	}
+	for range 3 {
+		snap = cache.collect(tasks, nil, t0.Add(11*time.Second))
+		if snap.err != nil || len(snap.tasks) != 1 || snap.tasks[0].info.Reason != "step-1" {
+			t.Fatalf("post-revert steady snapshot = %+v", snap)
+		}
+	}
+	if cache.claimReads != 10 {
+		t.Fatalf("post-revert steady claimReads=%d, want 10", cache.claimReads)
 	}
 }
 
@@ -1219,6 +1405,7 @@ func TestWatchStatusCumulativeExecutionTimeAndCrashCapping(t *testing.T) {
 		t.Fatal(err)
 	}
 	cache := newWatchStateCache(directory)
+	cache.now = func() time.Time { return testutil.SettledAfter(nil, state.RacyStatMargin) }
 	defer cache.close()
 	snap := cache.collect(tasks, nil, t0.Add(400*time.Millisecond))
 	if snap.err != nil || len(snap.tasks) != 5 {
