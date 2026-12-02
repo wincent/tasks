@@ -1,6 +1,6 @@
 # TASKS-198: Close repository discovery-to-open TOCTOU and symlink .git ownership gap in internal/git
 
-Status: active
+Status: merged
 
 ## Description
 
