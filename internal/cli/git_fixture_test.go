@@ -142,6 +142,63 @@ func setFixtureConfig(t *testing.T, repo *git.Repository, key, value string) {
 	}
 }
 
+func writeFixtureWorktreeConfig(t *testing.T, dir, content string) {
+	t.Helper()
+	repo := openFixtureRepo(t, dir)
+	writeSafetyFile(t, filepath.Join(fixturePaths(t, repo).GitDir, "config.worktree"), content)
+}
+
+func unsetFixtureLocalConfig(t *testing.T, repo *git.Repository, keys ...string) {
+	t.Helper()
+	want := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		section, name, ok := strings.Cut(key, ".")
+		if !ok || section == "" || name == "" || strings.Contains(name, ".") {
+			t.Fatalf("unsetFixtureLocalConfig requires section.key without subsection, got %q", key)
+		}
+		want[strings.ToLower(key)] = true
+	}
+	configPath := filepath.Join(fixturePaths(t, repo).CommonDir, "config")
+	lines := strings.Split(string(uiBytes(t, configPath)), "\n")
+	kept := make([]string, 0, len(lines))
+	removed := make(map[string]bool, len(want))
+	var section string
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") {
+			section = ""
+			if end := strings.IndexByte(trimmed, ']'); end > 1 {
+				header := strings.TrimSpace(trimmed[1:end])
+				if !strings.ContainsAny(header, " \t\"") {
+					section = strings.ToLower(header)
+				}
+			}
+			kept = append(kept, line)
+			continue
+		}
+		if section != "" && trimmed != "" && trimmed[0] != '#' && trimmed[0] != ';' {
+			name := trimmed
+			if eq := strings.IndexByte(name, '='); eq >= 0 {
+				name = name[:eq]
+			} else if comment := strings.IndexAny(name, "#;"); comment >= 0 {
+				name = name[:comment]
+			}
+			full := section + "." + strings.ToLower(strings.TrimSpace(name))
+			if want[full] {
+				removed[full] = true
+				continue
+			}
+		}
+		kept = append(kept, line)
+	}
+	for key := range want {
+		if !removed[key] {
+			t.Fatalf("local config key %q not found in %s", key, configPath)
+		}
+	}
+	writeSafetyFile(t, configPath, strings.Join(kept, "\n"))
+}
+
 var fixtureWorktreeCounter atomic.Uint64
 
 func nextFixtureWorktreeName() string {

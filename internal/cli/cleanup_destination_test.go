@@ -532,8 +532,7 @@ func TestCleanupUncheckedOutDestinationIsolation(t *testing.T) {
 					callerDir = filepath.Join(dir, "caller")
 					fixtureAddBranchWorktree(t, repo, "caller-branch", callerDir, "main")
 				}
-				systemGit(t, callerDir, "config", "--worktree", "merge.renames", "false")
-				systemGit(t, callerDir, "config", "--worktree", "branch."+topic+".mergeoptions", "--no-ff")
+				writeFixtureWorktreeConfig(t, callerDir, "[merge]\n\trenames = false\n[branch \""+topic+"\"]\n\tmergeoptions = --no-ff\n")
 
 				preview := run(t, callerDir, "cleanup")
 				for _, want := range []string{"Would remove " + wt, "Would remove branch " + taskBranch} {

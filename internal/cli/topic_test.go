@@ -277,10 +277,8 @@ func TestTopicMergeResolvesSignaturesInDestinationContext(t *testing.T) {
 			// Give the caller checkout a distinct worktree identity and remove the
 			// shared identity so any accidental fallback to caller or detached
 			// scratch worktree configuration fails or records the wrong actor.
-			systemGit(t, source, "config", "--worktree", "user.name", "Caller Actor")
-			systemGit(t, source, "config", "--worktree", "user.email", "caller@example.invalid")
-			systemGit(t, root, "config", "--unset", "user.name")
-			systemGit(t, root, "config", "--unset", "user.email")
+			writeFixtureWorktreeConfig(t, source, "[user]\n\tname = Caller Actor\n\temail = caller@example.invalid\n")
+			unsetFixtureLocalConfig(t, repo, "user.name", "user.email")
 
 			writeSafetyFile(t, filepath.Join(common, "tasks-identity"), "[user]\n\tname = Tasks Metadata\n\temail = tasks@example.invalid\n")
 			setFixtureConfig(t, repo, "includeIf.onbranch:tasks.path", "tasks-identity")
@@ -289,11 +287,11 @@ func TestTopicMergeResolvesSignaturesInDestinationContext(t *testing.T) {
 			if tc.checkedOut {
 				topicDir := filepath.Join(t.TempDir(), "topic")
 				fixtureAddWorktree(t, repo, topicDir, tc.topic)
-				systemGit(t, topicDir, "config", "--worktree", "user.name", "Topic Worktree")
-				systemGit(t, topicDir, "config", "--worktree", "user.email", "worktree@example.invalid")
+				topicConfig := "[user]\n\tname = Topic Worktree\n\temail = worktree@example.invalid\n"
 				if !tc.ff {
-					systemGit(t, topicDir, "config", "--worktree", "merge.ff", "false")
+					topicConfig += "[merge]\n\tff = false\n"
 				}
+				writeFixtureWorktreeConfig(t, topicDir, topicConfig)
 			} else {
 				var topicConfig strings.Builder
 				topicConfig.WriteString("[user]\n\tname = Release Actor\n\temail = release@example.invalid\n")
