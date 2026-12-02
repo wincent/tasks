@@ -1,6 +1,6 @@
 # TASKS-254: Build 2,049 nested trees in an in-memory packfile in TestCleanupMergeAttrTreeDepthCap
 
-Status: open
+Status: active
 
 ## Description
 
