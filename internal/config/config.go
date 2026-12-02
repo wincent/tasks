@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -49,10 +50,43 @@ func isNonRegularOpenError(err error) bool {
 		errors.Is(err, syscall.EISDIR)
 }
 
-func readBounded(r io.Reader, limit int64) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, limit+1))
-	if err != nil {
-		return nil, err
+func readBounded(r io.Reader, sizeHint, limit int64) ([]byte, error) {
+	if limit < 0 {
+		return nil, errFileTooLarge
+	}
+	capacity := 512
+	if sizeHint >= 0 {
+		hint := sizeHint
+		if hint > limit {
+			hint = limit
+		}
+		if hint < math.MaxInt {
+			capacity = int(hint) + 1
+		}
+	} else if limit < 512 {
+		capacity = int(limit) + 1
+	}
+	reader := r
+	if limit < math.MaxInt64 {
+		reader = io.LimitReader(r, limit+1)
+	}
+	data := make([]byte, 0, capacity)
+	for {
+		n, err := reader.Read(data[len(data):cap(data)])
+		data = data[:len(data)+n]
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, err
+		}
+		if int64(len(data)) > limit {
+			return nil, errFileTooLarge
+		}
+		if len(data) >= cap(data) {
+			d := append(data[:cap(data)], 0)
+			data = d[:len(data)]
+		}
 	}
 	if int64(len(data)) > limit {
 		return nil, errFileTooLarge
@@ -80,7 +114,7 @@ func readConfigFile(path string) ([]byte, error) {
 	if info.Size() > maxConfigBytes {
 		return nil, errFileTooLarge
 	}
-	return readBounded(file, maxConfigBytes)
+	return readBounded(file, info.Size(), maxConfigBytes)
 }
 
 // Load reads and parses user configuration from the resolved config path.

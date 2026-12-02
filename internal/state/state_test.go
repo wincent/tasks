@@ -923,7 +923,7 @@ func TestReadRegularInfoPreallocation(t *testing.T) {
 	if err := os.WriteFile(growingPath, initial, 0600); err != nil {
 		t.Fatal(err)
 	}
-	file, staleInfo, err := openRegularInfo(growingPath)
+	file, staleInfo, err := OpenRegularInfo(growingPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -932,12 +932,12 @@ func TestReadRegularInfoPreallocation(t *testing.T) {
 	if err := os.WriteFile(growingPath, appended, 0600); err != nil {
 		t.Fatal(err)
 	}
-	got, err := readPreallocated(file, staleInfo.Size())
+	got, err := ReadPreallocated(file, staleInfo.Size())
 	if err != nil {
-		t.Fatalf("readPreallocated(growing): %v", err)
+		t.Fatalf("ReadPreallocated(growing): %v", err)
 	}
 	if !bytes.Equal(got, appended) {
-		t.Fatalf("readPreallocated(growing): got len=%d, want %d", len(got), len(appended))
+		t.Fatalf("ReadPreallocated(growing): got len=%d, want %d", len(got), len(appended))
 	}
 
 	for _, tc := range []struct {
@@ -954,22 +954,22 @@ func TestReadRegularInfoPreallocation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := readPreallocated(bytes.NewReader(tc.content), tc.sizeHint)
+			got, err := ReadPreallocated(bytes.NewReader(tc.content), tc.sizeHint)
 			if err != nil {
-				t.Fatalf("readPreallocated(%s): %v", tc.name, err)
+				t.Fatalf("ReadPreallocated(%s): %v", tc.name, err)
 			}
 			if !bytes.Equal(got, tc.content) {
-				t.Fatalf("readPreallocated(%s): got %d bytes, want %d bytes", tc.name, len(got), len(tc.content))
+				t.Fatalf("ReadPreallocated(%s): got %d bytes, want %d bytes", tc.name, len(got), len(tc.content))
 			}
 			if tc.wantCap > 0 && cap(got) != tc.wantCap {
-				t.Fatalf("readPreallocated(%s): cap=%d, want %d", tc.name, cap(got), tc.wantCap)
+				t.Fatalf("ReadPreallocated(%s): cap=%d, want %d", tc.name, cap(got), tc.wantCap)
 			}
 		})
 	}
 
 	readErr := errors.New("synthetic read error")
-	if _, err := readPreallocated(&errReader{data: []byte("partial"), err: readErr}, 16); !errors.Is(err, readErr) {
-		t.Fatalf("readPreallocated(error) = %v, want %v", err, readErr)
+	if _, err := ReadPreallocated(&errReader{data: []byte("partial"), err: readErr}, 16); !errors.Is(err, readErr) {
+		t.Fatalf("ReadPreallocated(error) = %v, want %v", err, readErr)
 	}
 }
 
@@ -981,14 +981,14 @@ func TestReadRegularLimit(t *testing.T) {
 	if err := os.WriteFile(regular, []byte("hello"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := ReadRegularLimit(regular, 10); err != nil || string(got) != "hello" {
-		t.Fatalf("ReadRegularLimit(under) = %q, %v", got, err)
+	if got, err := ReadRegularLimit(regular, 10); err != nil || string(got) != "hello" || cap(got) != 6 {
+		t.Fatalf("ReadRegularLimit(under) = %q (cap=%d), %v", got, cap(got), err)
 	}
-	if got, err := ReadRegularLimit(regular, 5); err != nil || string(got) != "hello" {
-		t.Fatalf("ReadRegularLimit(exact) = %q, %v", got, err)
+	if got, info, err := ReadRegularLimitInfo(regular, 5); err != nil || string(got) != "hello" || cap(got) != 6 || info == nil || info.Size() != 5 {
+		t.Fatalf("ReadRegularLimitInfo(exact) = %q (cap=%d, info=%v), %v", got, cap(got), info, err)
 	}
-	if _, err := ReadRegularLimit(regular, 4); !errors.Is(err, ErrFileTooLarge) {
-		t.Fatalf("ReadRegularLimit(over) = %v, want ErrFileTooLarge", err)
+	if _, err := ReadRegularLimit(regular, 4); !errors.Is(err, ErrFileTooLarge) || !strings.Contains(err.Error(), regular) {
+		t.Fatalf("ReadRegularLimit(over) = %v, want ErrFileTooLarge referencing %s", err, regular)
 	}
 	if _, err := ReadRegularLimit(regular, -1); !errors.Is(err, ErrFileTooLarge) {
 		t.Fatalf("ReadRegularLimit(negative) = %v, want ErrFileTooLarge", err)
@@ -998,8 +998,8 @@ func TestReadRegularLimit(t *testing.T) {
 	if err := os.WriteFile(empty, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := ReadRegularLimit(empty, 0); err != nil || len(got) != 0 {
-		t.Fatalf("ReadRegularLimit(empty, 0) = %q, %v", got, err)
+	if got, err := ReadRegularLimit(empty, 0); err != nil || len(got) != 0 || cap(got) != 1 {
+		t.Fatalf("ReadRegularLimit(empty, 0) = %q (cap=%d), %v", got, cap(got), err)
 	}
 
 	large := filepath.Join(dir, "large.txt")
@@ -1007,8 +1007,11 @@ func TestReadRegularLimit(t *testing.T) {
 	if err := os.WriteFile(large, largeData, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := ReadRegularLimit(large, int64(len(largeData))); err != nil || !bytes.Equal(got, largeData) {
-		t.Fatalf("ReadRegularLimit(large exact) = len %d, %v", len(got), err)
+	if got, err := ReadRegularLimit(large, int64(len(largeData))+1024); err != nil || !bytes.Equal(got, largeData) || cap(got) != len(largeData)+1 {
+		t.Fatalf("ReadRegularLimit(large under) = len %d cap %d, %v", len(got), cap(got), err)
+	}
+	if got, err := ReadRegularLimit(large, int64(len(largeData))); err != nil || !bytes.Equal(got, largeData) || cap(got) != len(largeData)+1 {
+		t.Fatalf("ReadRegularLimit(large exact) = len %d cap %d, %v", len(got), cap(got), err)
 	}
 	if _, err := ReadRegularLimit(large, int64(len(largeData))-1); !errors.Is(err, ErrFileTooLarge) {
 		t.Fatalf("ReadRegularLimit(large over) = %v, want ErrFileTooLarge", err)
@@ -1066,12 +1069,109 @@ func TestReadRegularLimit(t *testing.T) {
 		t.Fatalf("ReadRegularLimit(dir) = %v, want ErrNotRegularFile", err)
 	}
 
-	// Verify LimitReader enforces the bound even if a regular file grows after fstat.
-	if got, err := readLimited(strings.NewReader("12345"), 5, "stream"); err != nil || string(got) != "12345" {
-		t.Fatalf("readLimited(exact) = %q, %v", got, err)
+	// Concurrent growth after fstat: succeeds up to exact limit, rejects over limit.
+	initial := bytes.Repeat([]byte("a"), 128)
+	grownExact := append(append([]byte(nil), initial...), bytes.Repeat([]byte("b"), 1920)...) // 2048 bytes
+	growingExact := filepath.Join(dir, "growing-exact.bin")
+	if err := os.WriteFile(growingExact, initial, 0600); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := readLimited(strings.NewReader("123456"), 5, "stream"); !errors.Is(err, ErrFileTooLarge) {
-		t.Fatalf("readLimited(over) = %v, want ErrFileTooLarge", err)
+	fExact, staleExact, err := OpenRegularInfo(growingExact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fExact.Close()
+	if err := os.WriteFile(growingExact, grownExact, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadBoundedPreallocated(fExact, staleExact.Size(), int64(len(grownExact)))
+	if err != nil {
+		t.Fatalf("ReadBoundedPreallocated(concurrent growth exact): %v", err)
+	}
+	if !bytes.Equal(got, grownExact) {
+		t.Fatalf("ReadBoundedPreallocated(concurrent growth exact): got len=%d, want %d", len(got), len(grownExact))
+	}
+
+	growingOver := filepath.Join(dir, "growing-over.bin")
+	if err := os.WriteFile(growingOver, initial, 0600); err != nil {
+		t.Fatal(err)
+	}
+	fOver, staleOver, err := OpenRegularInfo(growingOver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fOver.Close()
+	grownOver := append(append([]byte(nil), grownExact...), 'c') // 2049 bytes
+	if err := os.WriteFile(growingOver, grownOver, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadBoundedPreallocated(fOver, staleOver.Size(), int64(len(grownExact))); !errors.Is(err, ErrFileTooLarge) {
+		t.Fatalf("ReadBoundedPreallocated(concurrent growth over) = %v, want ErrFileTooLarge", err)
+	}
+
+	// Capacity clamping, overflow guards, and bounded consumption in ReadBoundedPreallocated.
+	for _, tc := range []struct {
+		name     string
+		content  []byte
+		sizeHint int64
+		maxBytes int64
+		wantCap  int
+		wantErr  error
+	}{
+		{name: "empty-zero-limit", content: nil, sizeHint: 0, maxBytes: 0, wantCap: 1},
+		{name: "grew-past-zero-limit", content: []byte("x"), sizeHint: 0, maxBytes: 0, wantErr: ErrFileTooLarge},
+		{name: "exact-limit", content: []byte("12345"), sizeHint: 5, maxBytes: 5, wantCap: 6},
+		{name: "over-limit", content: []byte("123456"), sizeHint: 5, maxBytes: 5, wantErr: ErrFileTooLarge},
+		{name: "hint-clamped-to-max", content: bytes.Repeat([]byte("k"), 64), sizeHint: 10000, maxBytes: 64, wantCap: 65},
+		{name: "negative-hint-clamped-to-max", content: []byte("0123456789"), sizeHint: -1, maxBytes: 16, wantCap: 17},
+		{name: "negative-hint-large-max", content: []byte("0123456789"), sizeHint: -1, maxBytes: 4096, wantCap: 512},
+		{name: "max-int-hint-max-int64-limit", content: []byte("overflow-guard"), sizeHint: math.MaxInt, maxBytes: math.MaxInt64, wantCap: 512},
+		{name: "max-int-hint-small-limit", content: []byte("overflow-guard"), sizeHint: math.MaxInt, maxBytes: 16, wantCap: 17},
+		{name: "negative-limit", content: nil, sizeHint: 0, maxBytes: -1, wantErr: ErrFileTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := ReadBoundedPreallocated(bytes.NewReader(tc.content), tc.sizeHint, tc.maxBytes)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("ReadBoundedPreallocated(%s) = %v, want %v", tc.name, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ReadBoundedPreallocated(%s): %v", tc.name, err)
+			}
+			if !bytes.Equal(got, tc.content) {
+				t.Fatalf("ReadBoundedPreallocated(%s): got %d bytes, want %d bytes", tc.name, len(got), len(tc.content))
+			}
+			if tc.wantCap > 0 && cap(got) != tc.wantCap {
+				t.Fatalf("ReadBoundedPreallocated(%s): cap=%d, want %d", tc.name, cap(got), tc.wantCap)
+			}
+		})
+	}
+
+	r := bytes.NewReader(bytes.Repeat([]byte("a"), 64))
+	if _, err := ReadBoundedPreallocated(r, 16, 16); !errors.Is(err, ErrFileTooLarge) {
+		t.Fatalf("ReadBoundedPreallocated(oversized stream) = %v, want ErrFileTooLarge", err)
+	}
+	if consumed := 64 - r.Len(); consumed != 17 {
+		t.Fatalf("ReadBoundedPreallocated consumed %d bytes, want 17", consumed)
+	}
+
+	readErr := errors.New("synthetic read error")
+	if _, err := ReadBoundedPreallocated(&errReader{data: []byte("partial"), err: readErr}, 16, 16); !errors.Is(err, readErr) {
+		t.Fatalf("ReadBoundedPreallocated(error) = %v, want %v", err, readErr)
+	}
+
+	for _, err := range []error{syscall.ELOOP, syscall.ENXIO, syscall.EOPNOTSUPP, syscall.EISDIR} {
+		if !IsNonRegularOpenError(err) {
+			t.Fatalf("IsNonRegularOpenError(%v) = false, want true", err)
+		}
+	}
+	for _, err := range []error{nil, syscall.ENOENT, syscall.EACCES} {
+		if IsNonRegularOpenError(err) {
+			t.Fatalf("IsNonRegularOpenError(%v) = true, want false", err)
+		}
 	}
 }
 

@@ -3,13 +3,14 @@ package git
 import (
 	"bytes"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/wincent/tasks/internal/state"
 )
 
 // The cache retains only Go-owned, unevaluated parser records. Every operation
@@ -143,39 +144,10 @@ func readConfigurationFile(file *os.File, info os.FileInfo) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errNotRegularFile
 	}
-	size := info.Size()
-	if size > maxRepositoryConfigBytes {
+	if info.Size() > maxRepositoryConfigBytes {
 		return nil, errFileTooLarge
 	}
-	if size < 0 {
-		size = 0
-	}
-	// Preallocate size+1 so an unchanged regular file completes in one Read + EOF,
-	// while LimitReader bounds concurrent growth past maxRepositoryConfigBytes.
-	data := make([]byte, 0, int(size)+1)
-	limited := io.LimitReader(file, maxRepositoryConfigBytes+1)
-	for {
-		if len(data) == cap(data) {
-			rest, err := io.ReadAll(limited)
-			if err != nil {
-				return nil, err
-			}
-			data = append(data, rest...)
-			break
-		}
-		n, err := limited.Read(data[len(data):cap(data)])
-		data = data[:len(data)+n]
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
-	if int64(len(data)) > maxRepositoryConfigBytes {
-		return nil, errFileTooLarge
-	}
-	return data, nil
+	return readBoundedPreallocated(file, info.Size(), maxRepositoryConfigBytes)
 }
 
 // A fresh capture is created at each operation boundary. Aliases share captured
@@ -250,7 +222,7 @@ func (capture *configurationFileCapture) captureFile(path string, noFollow bool)
 					return candidate, contents, nil, nil
 				}
 				if noFollow {
-					if isNonRegularOpenError(err) {
+					if state.IsNonRegularOpenError(err) {
 						err = errNotRegularFile
 					}
 					return candidate, configurationFileContents{}, nil, err

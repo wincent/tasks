@@ -153,7 +153,7 @@ func (c *indexFormatCache) validate(path string) error {
 	c.reads++
 	c.mu.Unlock()
 
-	data, err := readPreallocated(file, info.Size())
+	data, err := state.ReadPreallocated(file, info.Size())
 	if err != nil {
 		c.forget(key)
 		return err
