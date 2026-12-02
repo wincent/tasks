@@ -1,6 +1,6 @@
 # TASKS-206: Strip full ANSI sequences in tail.Renderer.preview and guard falsy timestamps in Entry
 
-Status: active
+Status: merged
 
 ## Description
 
