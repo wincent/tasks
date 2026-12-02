@@ -1,6 +1,6 @@
 # TASKS-204: Use parseTicketBase in parseTicketTopicPath to handle out-of-range numeric suffixes
 
-Status: active
+Status: merged
 
 ## Description
 
