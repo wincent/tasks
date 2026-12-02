@@ -1,6 +1,6 @@
 # TASKS-227: Audit findings: performance improvements
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -77,3 +77,20 @@ Aligned with `docs/adrs/0012-in-process-libgit2-and-c-hot-paths.md` (no speculat
 - **Locations**: `internal/git/topic_blobs.go:156,222-240` (`task_scan_topic_blobs`), `internal/store/topics.go:24,58-74` (`(*Store).CommittedTopics`), and `internal/git/inspect.go:880,896` (`trackedDirectories`).
 - **Rationale**: When a committed ticket blob is valid UTF-8 with no `"<<<<<<<"` conflict marker and contains a `Topic:` preamble header (the normal case for every topic-bearing ticket), `task_scan_topic_blobs` still copies the entire blob body across cgo, and `CommittedTopics` re-runs `utf8.Valid(match.Data)` and `TopicBytes(match.Data)` (which re-scans the entire body for `"<<<<<<<"` via `hasMergeConflictBytes`), even though C already verified UTF-8 and absence of conflict markers and only the preamble before `"\n## "` is needed. Separately, `trackedDirectories` (`internal/git/inspect.go:896`) copies an already Go-owned `[]byte` returned by `copyNativeBytes` a second time via `slab := string(raw)` instead of using `unsafe.String(unsafe.SliceData(raw), len(raw))` like `treeEntries`, `indexEntries`, and `decodeHistoryPaths`.
 - **Recommended fix**: In `task_scan_topic_blobs`, copy only the preamble bytes up to `"\n## "` when `flags == TASK_TOPIC_BLOB_TOPIC_HEADER`, and in `CommittedTopics` branch on `match.Flags` so clean topic-header matches call `parseTopicHeaderBytes` directly without re-scanning the body (note: this consumes `TopicBlobMatch.Flags`, which is also flagged as currently write-only in the dead-code audit). In `trackedDirectories`, replace `slab := string(raw)` with `slab := unsafe.String(unsafe.SliceData(raw), len(raw))`.
+
+## Closed (2026-12-02T16:03:07Z)
+
+Split all 10 findings from this performance audit into focused implementation tasks:
+
+- `TASKS-243`: Replace git_index round-trip in Repository.EditTree with targeted recursive git_treebuilder updates (finding #1)
+- `TASKS-244`: Accelerate TreeChanges with raw-ODB prefix/suffix skipping and include Tree ID on git.CommitInfo (finding #2)
+- `TASKS-245`: Drop unused git_index_write_tree call and ID return from Repository.MergeCleanIntoIndex (finding #3)
+- `TASKS-246`: Batch ValidateWorktreePaths attribute and encoding preflight into a single C git_attr_get_many call (finding #4)
+- `TASKS-247`: Pack Repository.HistoryRecords findings into a contiguous C slab to avoid per-match cgo crossings (finding #5)
+- `TASKS-248`: Deduplicate sparse Checkout preflight and optimize sparsePatterns.includes with reverse scan and directory memoization (finding #6)
+- `TASKS-249`: Eliminate redundant RequireLocalHistory, Paths, and EvalSymlinks calls on CLI startup and repository open (finding #7)
+- `TASKS-250`: Index recorded topics and precompute preview-mode worktree reservations in tasks cleanup (finding #8)
+- `TASKS-251`: Remove redundant ValidateWorktreeContents pass for archive moves and renames in Session.commitFiles (finding #9)
+- `TASKS-252`: Copy only preamble bytes in ScanTopicBlobs using TopicBlobMatch.Flags and avoid slab copy in trackedDirectories (finding #10; also resolves `TASKS-231` finding #11)
+
+No findings were rejected or deferred.
