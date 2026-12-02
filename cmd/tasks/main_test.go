@@ -20,12 +20,14 @@ import (
 	"github.com/wincent/tasks/internal/testutil"
 )
 
+const denyExecSetupExitCode = 77
+
 func TestMain(m *testing.M) {
 	if os.Getenv("TASK_TEST_MAIN_HELPER") == "1" {
 		if os.Getenv("TASK_TEST_DENY_EXEC") == "1" {
 			if err := testutil.DenyExec(); err != nil {
 				fmt.Fprintln(os.Stderr, err)
-				os.Exit(77)
+				os.Exit(denyExecSetupExitCode)
 			}
 			// Positive control: an executable at an absolute path must now fail.
 			if err := exec.Command("/bin/sh", "-c", "exit 0").Run(); err == nil {
