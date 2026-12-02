@@ -99,13 +99,14 @@ func readBoundedRegularFile(path string, maxBytes int64) ([]byte, os.FileInfo, e
 	return data, info, nil
 }
 
-// repositoryPathOwnedByCurrentUser reports whether path is owned by the current
-// effective user (or SUDO_UID when running as root). Overridden only in
-// package-internal tests to simulate foreign-owned repositories without root.
+// repositoryPathOwnedByCurrentUser reports whether path itself (without
+// following a trailing symlink) is owned by the current effective user (or
+// SUDO_UID when running as root). Overridden only in package-internal tests to
+// simulate foreign-owned repositories without root.
 var repositoryPathOwnedByCurrentUser = pathOwnedByCurrentUser
 
 func pathOwnedByCurrentUser(path string) (bool, error) {
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		return false, err
 	}
@@ -262,10 +263,27 @@ func validateRepositoryOwnership(configuration *environmentConfiguration, gitdir
 		}
 		dotGitOwned := gitDirOwned
 		if resolvedGitDir != dotGit {
-			dotGitOwned, err = repositoryPathOwnedByCurrentUser(dotGit)
+			dotGitLinkOwned, err := repositoryPathOwnedByCurrentUser(dotGit)
 			if err != nil {
 				return errors.New("cannot validate repository ownership")
 			}
+			resolvedDotGit, err := filepath.EvalSymlinks(dotGit)
+			if err != nil {
+				return errors.New("cannot validate repository ownership")
+			}
+			resolvedDotGit = filepath.Clean(resolvedDotGit)
+			dotGitTargetOwned := dotGitLinkOwned
+			if resolvedDotGit != dotGit {
+				if resolvedDotGit == resolvedGitDir {
+					dotGitTargetOwned = gitDirOwned
+				} else {
+					dotGitTargetOwned, err = repositoryPathOwnedByCurrentUser(resolvedDotGit)
+					if err != nil {
+						return errors.New("cannot validate repository ownership")
+					}
+				}
+			}
+			dotGitOwned = dotGitLinkOwned && dotGitTargetOwned
 		}
 		if !workdirOwned || !dotGitOwned {
 			safeValues, err := loadSafeDirectory()

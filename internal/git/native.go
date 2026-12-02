@@ -268,6 +268,38 @@ func openRepository(path string, inspect bool) (*Repository, CheckoutSummary, er
 	return openRepositoryWithPreOpenWork(path, inspect, nil)
 }
 
+// beforeOpenRepositoryHook runs between preflight validation and
+// C.git_repository_open_ext. Overridden only in package-internal tests to
+// deterministically exercise discovery-to-open races.
+var beforeOpenRepositoryHook func(path, gitdir string) error
+
+func repositoryGitDirIdentity(gitdir string) (string, os.FileInfo, error) {
+	resolved, err := filepath.EvalSymlinks(gitdir)
+	if err != nil {
+		return "", nil, errors.New("cannot validate repository identity")
+	}
+	resolved = filepath.Clean(resolved)
+	info, err := os.Lstat(resolved)
+	if err != nil || !info.IsDir() {
+		return "", nil, errors.New("cannot validate repository identity")
+	}
+	return resolved, info, nil
+}
+
+func verifyOpenedRepositoryGitDir(validatedGitDir string, validatedInfo os.FileInfo, openedGitDir string) error {
+	if openedGitDir == "" {
+		return errors.New("opened repository changed during discovery")
+	}
+	resolved, info, err := repositoryGitDirIdentity(openedGitDir)
+	if err != nil {
+		return errors.New("opened repository changed during discovery")
+	}
+	if resolved != validatedGitDir || !os.SameFile(validatedInfo, info) {
+		return errors.New("opened repository changed during discovery")
+	}
+	return nil
+}
+
 func openRepositoryWithPreOpenWork(path string, inspect bool, preOpenWork *configurationWork) (*Repository, CheckoutSummary, error) {
 	var summary CheckoutSummary
 	if err := validateEnvironment(); err != nil {
@@ -324,6 +356,10 @@ func openRepositoryWithPreOpenWork(path string, inspect bool, preOpenWork *confi
 		return nil, summary, err
 	}
 	gitdir := filepath.Clean(C.GoString(discovered.ptr))
+	validatedGitDir, validatedGitDirInfo, err := repositoryGitDirIdentity(gitdir)
+	if err != nil {
+		return nil, summary, err
+	}
 	workdir, viaDotGit, err := discoveryOrigin(path, gitdir)
 	if err != nil {
 		return nil, summary, err
@@ -345,8 +381,21 @@ func openRepositoryWithPreOpenWork(path string, inspect bool, preOpenWork *confi
 		return nil, summary, err
 	}
 	configuration.work = nil
+	if hook := beforeOpenRepositoryHook; hook != nil {
+		if err := hook(path, gitdir); err != nil {
+			return nil, summary, err
+		}
+	}
 	var repo *C.git_repository
 	if err := nativeError("open repository", C.git_repository_open_ext(&repo, name, flags, ceiling)); err != nil {
+		return nil, summary, err
+	}
+	var openedGitDir string
+	if rawGitDir := C.git_repository_path(repo); rawGitDir != nil {
+		openedGitDir = C.GoString(rawGitDir)
+	}
+	if err := verifyOpenedRepositoryGitDir(validatedGitDir, validatedGitDirInfo, openedGitDir); err != nil {
+		C.git_repository_free(repo)
 		return nil, summary, err
 	}
 	if err := configuration.apply(repo); err != nil {

@@ -1509,3 +1509,320 @@ func TestValidateRepositoryFormatPreflightsUnsafeIncludesAndWorktreeConfig(t *te
 		}
 	})
 }
+
+func TestDotGitSymlinkOwnershipValidatedWithLstat(t *testing.T) {
+	if testutil.RunWithGlobalGitConfig(t, map[string]string{
+		"xdg/git/config": "[safe]\n\tdirectory = *\n",
+		".gitconfig":     "[safe]\n\tdirectory =\n[tasktool]\nfixture = true\n",
+	}) {
+		return
+	}
+
+	globalConfig := filepath.Join(os.Getenv("HOME"), ".gitconfig")
+
+	t.Run("pathOwnedByCurrentUser-uses-lstat", func(t *testing.T) {
+		dangling := filepath.Join(t.TempDir(), "dangling-dotgit")
+		if err := os.Symlink(filepath.Join(t.TempDir(), "nonexistent-target"), dangling); err != nil {
+			t.Fatal(err)
+		}
+		owned, err := pathOwnedByCurrentUser(dangling)
+		if err != nil || !owned {
+			t.Fatalf("pathOwnedByCurrentUser(dangling symlink) = (%v, %v), want (true, nil)", owned, err)
+		}
+	})
+
+	t.Run("foreign-owned-dotgit-symlink-to-owned-gitdir", func(t *testing.T) {
+		workdir := filepath.Join(t.TempDir(), "workdir")
+		if err := os.MkdirAll(workdir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		targetGitDir := filepath.Join(t.TempDir(), "owned-gitdir")
+		targetRepo, err := Init(targetGitDir, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		targetRepo.Close()
+
+		dotGit := filepath.Join(workdir, ".git")
+		if err := os.Symlink(targetGitDir, dotGit); err != nil {
+			t.Fatal(err)
+		}
+
+		resolvedWorkDir, err := filepath.EvalSymlinks(workdir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expectedDotGit := filepath.Join(filepath.Clean(resolvedWorkDir), ".git")
+
+		original := repositoryPathOwnedByCurrentUser
+		repositoryPathOwnedByCurrentUser = func(path string) (bool, error) {
+			if filepath.Clean(path) == expectedDotGit {
+				return false, nil
+			}
+			return original(path)
+		}
+		t.Cleanup(func() { repositoryPathOwnedByCurrentUser = original })
+
+		configPath := filepath.Join(targetGitDir, "config")
+		originalConfig, err := os.ReadFile(configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, configPath, []byte("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n"))
+
+		// Without safe.directory, and even when only targetGitDir is marked safe,
+		// a foreign-owned .git symlink must be rejected before reading config.
+		for _, safeEntry := range []string{"", targetGitDir} {
+			cfg := "[safe]\n\tdirectory =\n"
+			if safeEntry != "" {
+				cfg += "\tdirectory = " + safeEntry + "\n"
+			}
+			writeCommandInclude(t, globalConfig, cfg)
+			sharedConfigurationParses.clear()
+			opened, err := Open(workdir)
+			if opened != nil {
+				opened.Close()
+			}
+			if !HasCode(err, errOwnerCode) || strings.Contains(err.Error(), "SHA-256") {
+				t.Fatalf("safe.directory=%q: expected GIT_EOWNER for foreign-owned .git symlink, got %v", safeEntry, err)
+			}
+		}
+
+		// Explicitly permitting workdir in safe.directory allows Open.
+		writeFile(t, configPath, originalConfig)
+		writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+workdir+"\n")
+		opened, err := Open(workdir)
+		if err != nil {
+			t.Fatalf("safe.directory=workdir rejected foreign-owned .git symlink: %v", err)
+		}
+		opened.Close()
+	})
+
+	t.Run("owned-dotgit-symlink-to-foreign-gitfile", func(t *testing.T) {
+		workdir := filepath.Join(t.TempDir(), "workdir")
+		if err := os.MkdirAll(workdir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		targetGitDir := filepath.Join(t.TempDir(), "owned-gitdir")
+		targetRepo, err := Init(targetGitDir, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		targetRepo.Close()
+
+		gitfile := filepath.Join(t.TempDir(), ".git")
+		writeFile(t, gitfile, []byte("gitdir: "+targetGitDir+"\n"))
+		dotGit := filepath.Join(workdir, ".git")
+		if err := os.Symlink(gitfile, dotGit); err != nil {
+			t.Fatal(err)
+		}
+
+		resolvedGitfile, err := filepath.EvalSymlinks(gitfile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolvedGitfile = filepath.Clean(resolvedGitfile)
+
+		original := repositoryPathOwnedByCurrentUser
+		repositoryPathOwnedByCurrentUser = func(path string) (bool, error) {
+			if filepath.Clean(path) == resolvedGitfile {
+				return false, nil
+			}
+			return original(path)
+		}
+		t.Cleanup(func() { repositoryPathOwnedByCurrentUser = original })
+
+		writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n")
+		opened, err := Open(workdir)
+		if opened != nil {
+			opened.Close()
+		}
+		if !HasCode(err, errOwnerCode) {
+			t.Fatalf("expected GIT_EOWNER for symlinked foreign gitfile, got %v", err)
+		}
+
+		writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+workdir+"\n")
+		opened, err = Open(workdir)
+		if err != nil {
+			t.Fatalf("safe.directory=workdir rejected symlinked foreign gitfile: %v", err)
+		}
+		opened.Close()
+	})
+}
+
+func TestOpenRejectsPostOpenGitDirMismatch(t *testing.T) {
+	t.Run("gitfile-redirected-before-open", func(t *testing.T) {
+		workdir := filepath.Join(t.TempDir(), "workdir")
+		if err := os.MkdirAll(workdir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		gitDirA := filepath.Join(t.TempDir(), "gitdir-a")
+		repoA, err := Init(gitDirA, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		repoA.Close()
+
+		gitDirB := filepath.Join(t.TempDir(), "gitdir-b")
+		repoB, err := Init(gitDirB, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		repoB.Close()
+
+		dotGit := filepath.Join(workdir, ".git")
+		writeFile(t, dotGit, []byte("gitdir: "+gitDirA+"\n"))
+
+		original := beforeOpenRepositoryHook
+		t.Cleanup(func() { beforeOpenRepositoryHook = original })
+		beforeOpenRepositoryHook = func(string, string) error {
+			return os.WriteFile(dotGit, []byte("gitdir: "+gitDirB+"\n"), 0600)
+		}
+
+		opened, err := Open(workdir)
+		if opened != nil {
+			opened.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "opened repository changed during discovery") {
+			t.Fatalf("Open after gitfile redirect: got (%v, %v), want mismatch error", opened, err)
+		}
+
+		writeFile(t, dotGit, []byte("gitdir: "+gitDirA+"\n"))
+		opened, _, err = OpenCheckout(workdir)
+		if opened != nil {
+			opened.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "opened repository changed during discovery") {
+			t.Fatalf("OpenCheckout after gitfile redirect: got (%v, %v), want mismatch error", opened, err)
+		}
+	})
+
+	t.Run("dotgit-symlink-redirected-before-open", func(t *testing.T) {
+		workdir := filepath.Join(t.TempDir(), "workdir")
+		if err := os.MkdirAll(workdir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		gitDirA := filepath.Join(t.TempDir(), "gitdir-a")
+		repoA, err := Init(gitDirA, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		repoA.Close()
+
+		gitDirB := filepath.Join(t.TempDir(), "gitdir-b")
+		repoB, err := Init(gitDirB, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		repoB.Close()
+
+		dotGit := filepath.Join(workdir, ".git")
+		if err := os.Symlink(gitDirA, dotGit); err != nil {
+			t.Fatal(err)
+		}
+
+		original := beforeOpenRepositoryHook
+		t.Cleanup(func() { beforeOpenRepositoryHook = original })
+		beforeOpenRepositoryHook = func(string, string) error {
+			replacement := filepath.Join(workdir, ".git.swap")
+			if err := os.Symlink(gitDirB, replacement); err != nil {
+				return err
+			}
+			return os.Rename(replacement, dotGit)
+		}
+
+		opened, err := Open(workdir)
+		if opened != nil {
+			opened.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "opened repository changed during discovery") {
+			t.Fatalf("Open after symlink redirect: got (%v, %v), want mismatch error", opened, err)
+		}
+	})
+
+	t.Run("same-path-inode-replaced-before-open", func(t *testing.T) {
+		repoA, rootA := fixture(t, false)
+		repoA.Close()
+		repoB, rootB := fixture(t, false)
+		repoB.Close()
+
+		gitDirA := filepath.Join(rootA, ".git")
+		gitDirB := filepath.Join(rootB, ".git")
+		backup := filepath.Join(rootA, ".git.orig")
+
+		original := beforeOpenRepositoryHook
+		t.Cleanup(func() { beforeOpenRepositoryHook = original })
+		beforeOpenRepositoryHook = func(string, string) error {
+			if err := os.Rename(gitDirA, backup); err != nil {
+				return err
+			}
+			return os.Rename(gitDirB, gitDirA)
+		}
+
+		opened, err := Open(rootA)
+		if opened != nil {
+			opened.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "opened repository changed during discovery") {
+			t.Fatalf("Open after same-path inode swap: got (%v, %v), want mismatch error", opened, err)
+		}
+	})
+
+	t.Run("same-inode-canonical-path-moved-before-open", func(t *testing.T) {
+		workdir := filepath.Join(t.TempDir(), "workdir")
+		if err := os.MkdirAll(workdir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		base := t.TempDir()
+		gitDirA := filepath.Join(base, "gitdir-a")
+		gitDirMoved := filepath.Join(base, "gitdir-moved")
+		repoA, err := Init(gitDirA, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		repoA.Close()
+
+		dotGit := filepath.Join(workdir, ".git")
+		if err := os.Symlink(gitDirA, dotGit); err != nil {
+			t.Fatal(err)
+		}
+
+		original := beforeOpenRepositoryHook
+		t.Cleanup(func() { beforeOpenRepositoryHook = original })
+		beforeOpenRepositoryHook = func(string, string) error {
+			if err := os.Rename(gitDirA, gitDirMoved); err != nil {
+				return err
+			}
+			replacement := filepath.Join(workdir, ".git.swap")
+			if err := os.Symlink(gitDirMoved, replacement); err != nil {
+				return err
+			}
+			return os.Rename(replacement, dotGit)
+		}
+
+		opened, err := Open(workdir)
+		if opened != nil {
+			opened.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "opened repository changed during discovery") {
+			t.Fatalf("Open after moving gitdir path: got (%v, %v), want mismatch error", opened, err)
+		}
+	})
+
+	t.Run("verifyOpenedRepositoryGitDir-edge-cases", func(t *testing.T) {
+		dir := t.TempDir()
+		validated, info, err := repositoryGitDirIdentity(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyOpenedRepositoryGitDir(validated, info, dir); err != nil {
+			t.Fatalf("matching dir rejected: %v", err)
+		}
+		if err := verifyOpenedRepositoryGitDir(validated, info, ""); err == nil {
+			t.Fatal("empty openedGitDir was not rejected")
+		}
+		if err := verifyOpenedRepositoryGitDir(validated, info, filepath.Join(dir, "missing")); err == nil {
+			t.Fatal("missing openedGitDir was not rejected")
+		}
+	})
+}
