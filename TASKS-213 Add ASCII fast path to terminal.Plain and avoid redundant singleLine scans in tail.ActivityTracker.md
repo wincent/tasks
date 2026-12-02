@@ -1,6 +1,6 @@
 # TASKS-213: Add ASCII fast path to terminal.Plain and avoid redundant singleLine scans in tail.ActivityTracker
 
-Status: open
+Status: active
 
 ## Description
 
