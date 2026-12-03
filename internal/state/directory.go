@@ -37,10 +37,10 @@ func OpenDirectoryInfo(path string) (*os.File, os.FileInfo, error) {
 	return openDirectoryInfo(path, true)
 }
 
-// OpenDirectoryFollowing opens path as a directory without blocking on
+// openDirectoryFollowing opens path as a directory without blocking on
 // FIFOs/devices while allowing the final component to be a symlink to a
 // directory. Use for top-level roots that may traverse symlinks.
-func OpenDirectoryFollowing(path string) (*os.File, error) {
+func openDirectoryFollowing(path string) (*os.File, error) {
 	directory, _, err := openDirectoryInfo(path, false)
 	return directory, err
 }

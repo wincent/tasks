@@ -86,11 +86,11 @@ func nextFollowWait(current time.Duration) time.Duration {
 	return next
 }
 
-// scanHistoryWindow finds the starting byte offset of the last HistoryLines
+// scanHistoryWindow finds the starting byte offset of the last historyLines
 // complete lines in [start, size) and the count of skipped complete lines,
 // using ReadSlice and a fixed ring buffer to avoid per-line allocations.
 func scanHistoryWindow(reader *bufio.Reader, start, size int64) (int64, int, error) {
-	var offsets [HistoryLines]int64
+	var offsets [historyLines]int64
 	count := 0
 	lineStart := start
 	offset := start
@@ -106,12 +106,12 @@ func scanHistoryWindow(reader *bufio.Reader, start, size int64) (int64, int, err
 		if len(slice) == 0 || slice[len(slice)-1] != '\n' {
 			break
 		}
-		offsets[count%HistoryLines] = lineStart
+		offsets[count%historyLines] = lineStart
 		count++
 		lineStart = offset
 	}
-	if count > HistoryLines {
-		return offsets[count%HistoryLines], count - HistoryLines, nil
+	if count > historyLines {
+		return offsets[count%historyLines], count - historyLines, nil
 	}
 	return start, 0, nil
 }
@@ -137,9 +137,9 @@ func Follow(ctx context.Context, file *os.File, worktree, sessionID string, colo
 		return err
 	}
 	lineNumber := 1 + skipped
-	renderer := Renderer{Color: color}
+	r := renderer{color: color}
 	if skipped > 0 {
-		if _, err := fmt.Fprintln(out, renderer.paint(fmt.Sprintf("[showing recent session activity; skipped %d lines]", skipped), "2")+"\n"); err != nil {
+		if _, err := fmt.Fprintln(out, r.paint(fmt.Sprintf("[showing recent session activity; skipped %d lines]", skipped), "2")+"\n"); err != nil {
 			return err
 		}
 	}
@@ -214,7 +214,7 @@ func Follow(ctx context.Context, file *os.File, worktree, sessionID string, colo
 				if _, err := fmt.Fprintf(diagnostic, "tasks tail: skipping malformed session record at line %d\n", lineNumber); err != nil {
 					return err
 				}
-			} else if rendered := renderer.Entry(entry); rendered != "" {
+			} else if rendered := r.entry(entry); rendered != "" {
 				if _, err := fmt.Fprintln(out, rendered+"\n"); err != nil {
 					return err
 				}

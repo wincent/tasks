@@ -148,8 +148,8 @@ func (t *ActivityTracker) Activity() (Activity, bool) {
 	return t.activity, t.hasActivity
 }
 
-// Apply updates the tracked activity from a single decoded session record.
-func (t *ActivityTracker) Apply(raw any, fallback time.Time) {
+// apply updates the tracked activity from a single decoded session record.
+func (t *ActivityTracker) apply(raw any, fallback time.Time) {
 	entry, ok := raw.(map[string]any)
 	if !ok {
 		return
@@ -578,7 +578,7 @@ func (t *ActivityTracker) applyJSONRecord(entry *activityEntry, record []byte, f
 		var typeErr *json.UnmarshalTypeError
 		if errors.As(err, &typeErr) && firstNonSpace(record) == '{' {
 			if raw, decErr := decode(record); decErr == nil {
-				t.Apply(raw, fallback)
+				t.apply(raw, fallback)
 			}
 		}
 		return

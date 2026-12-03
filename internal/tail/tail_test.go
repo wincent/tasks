@@ -193,8 +193,8 @@ func TestHistoryBoundaryMatrix(t *testing.T) {
 				out, diagnostic = followUntil(t, file, root, fmt.Sprintf("Activity %d\n", count-1))
 			}
 			skipped := 0
-			if count > HistoryLines {
-				skipped = count - HistoryLines
+			if count > historyLines {
+				skipped = count - historyLines
 			}
 			if strings.Contains(out, "PARTIAL") || diagnostic != "" {
 				t.Fatalf("%s %s", out, diagnostic)
@@ -299,7 +299,7 @@ func TestHeaderRequiresExactOwnerAndID(t *testing.T) {
 
 func TestRendererSafetyVisibilityAndPreview(t *testing.T) {
 	t.Parallel()
-	renderer := Renderer{}
+	r := renderer{}
 	for _, value := range []any{
 		nil,
 		[]any{},
@@ -307,7 +307,7 @@ func TestRendererSafetyVisibilityAndPreview(t *testing.T) {
 		map[string]any{"type": "custom", "data": "HIDDEN STATE"},
 		map[string]any{"type": "custom_message", "display": false, "content": "secret"},
 	} {
-		if got := renderer.Entry(value); got != "" {
+		if got := r.entry(value); got != "" {
 			t.Fatal(got)
 		}
 	}
@@ -320,7 +320,7 @@ func TestRendererSafetyVisibilityAndPreview(t *testing.T) {
 		map[string]any{"type": "toolCall", "name": "unknown", "arguments": map[string]any{"custom": "payload"}},
 		map[string]any{"type": "image", "data": "HIDDEN BASE64"},
 	}}}
-	got := renderer.Entry(entry)
+	got := r.entry(entry)
 	for _, want := range []string{
 		"[assistant] now",
 		"[thinking]\nvisible thought",
@@ -344,33 +344,33 @@ func TestRendererSafetyVisibilityAndPreview(t *testing.T) {
 		t.Fatal("session controls escaped sanitizer")
 	}
 
-	linePreview := renderer.Entry(map[string]any{"type": "message", "message": map[string]any{"role": "toolResult", "toolName": "bash", "toolCallId": "raw-id", "content": "one\ntwo\nthree\nfour\nfive"}})
+	linePreview := r.entry(map[string]any{"type": "message", "message": map[string]any{"role": "toolResult", "toolName": "bash", "toolCallId": "raw-id", "content": "one\ntwo\nthree\nfour\nfive"}})
 	if !strings.Contains(linePreview, "[result bash: ok]\none\ntwo\nthree\n[… 10 characters omitted]") || strings.Contains(linePreview, "four") || strings.Contains(linePreview, "raw-id") {
 		t.Fatal(linePreview)
 	}
-	charPreview := renderer.Entry(map[string]any{"type": "message", "message": map[string]any{"role": "toolResult", "toolName": "read", "content": strings.Repeat("x", 350)}})
+	charPreview := r.entry(map[string]any{"type": "message", "message": map[string]any{"role": "toolResult", "toolName": "read", "content": strings.Repeat("x", 350)}})
 	if !strings.Contains(charPreview, "[… 50 characters omitted]") {
 		t.Fatal(charPreview)
 	}
 	long := strings.Repeat("雪", 400) + "\nfour\nfive\nsix"
 	result := map[string]any{"type": "message", "message": map[string]any{"role": "toolResult", "toolName": "bash", "toolCallId": "id", "content": long}}
-	got = renderer.Entry(result)
+	got = r.entry(result)
 	if !strings.Contains(got, "characters omitted") || strings.Contains(got, "six") {
 		t.Fatal(got)
 	}
 	diagnostic := strings.Repeat("failure context\n", 30) + "LAST DIAGNOSTIC"
 	result["message"].(map[string]any)["content"] = diagnostic
 	result["message"].(map[string]any)["isError"] = true
-	got = renderer.Entry(result)
+	got = r.entry(result)
 	if !strings.Contains(got, "[result bash: ERROR]") || !strings.Contains(got, diagnostic) || strings.Contains(got, "omitted") {
 		t.Fatal(got)
 	}
-	bashErr := renderer.Entry(map[string]any{"type": "message", "message": map[string]any{"role": "bashExecution", "command": "false", "exitCode": 1, "output": diagnostic}})
+	bashErr := r.entry(map[string]any{"type": "message", "message": map[string]any{"role": "bashExecution", "command": "false", "exitCode": 1, "output": diagnostic}})
 	if !strings.Contains(bashErr, "[bash: ERROR, exit 1] false") || !strings.Contains(bashErr, diagnostic) {
 		t.Fatal(bashErr)
 	}
-	color := Renderer{Color: true}
-	if got := color.Entry(entry); !strings.Contains(got, "\x1b[1m**bold**\x1b[0m") {
+	color := renderer{color: true}
+	if got := color.entry(entry); !strings.Contains(got, "\x1b[1m**bold**\x1b[0m") {
 		t.Fatal(got)
 	}
 
@@ -390,7 +390,7 @@ func TestRendererSafetyVisibilityAndPreview(t *testing.T) {
 		{"many-lines", false, "l1\nl2\nl3" + strings.Repeat("\nmore", 5000), "l1\nl2\nl3\n[… 25000 characters omitted]"},
 	} {
 		t.Run("preview-"+tc.name, func(t *testing.T) {
-			r := Renderer{Color: tc.color}
+			r := renderer{color: tc.color}
 			if got := r.preview(tc.text); got != tc.want {
 				t.Fatalf("preview = %q, want %q", got, tc.want)
 			}
@@ -436,8 +436,8 @@ func assertBalancedANSI(t *testing.T, rendered string) {
 
 func TestRendererColorToolResultPreviewNoBrokenANSI(t *testing.T) {
 	t.Parallel()
-	color := Renderer{Color: true}
-	plain := Renderer{Color: false}
+	color := renderer{color: true}
+	plain := renderer{color: false}
 	cases := []struct {
 		name      string
 		content   []any
@@ -498,11 +498,11 @@ func TestRendererColorToolResultPreviewNoBrokenANSI(t *testing.T) {
 					"content":  tc.content,
 				},
 			}
-			got := color.Entry(entry)
-			wantPlain := plain.Entry(entry)
+			got := color.entry(entry)
+			wantPlain := plain.entry(entry)
 			assertBalancedANSI(t, got)
 			if stripped := terminal.Plain(got); stripped != wantPlain {
-				t.Fatalf("Plain(color.Entry) = %q, want %q", stripped, wantPlain)
+				t.Fatalf("Plain(color.entry) = %q, want %q", stripped, wantPlain)
 			}
 			wantHeading := "\x1b[32m[result nested: ok]\x1b[0m\n"
 			if !strings.HasPrefix(got, wantHeading) {
@@ -552,7 +552,7 @@ func TestRendererRecordMatrix(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := (Renderer{}).Entry(entry); got != test.want {
+		if got := (renderer{}).entry(entry); got != test.want {
 			t.Fatalf("%s: %q != %q", test.input, got, test.want)
 		}
 	}
@@ -611,10 +611,10 @@ func TestRendererFalsyTimestampsOmitted(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s (%s): %v", rec.name, ts, err)
 			}
-			if got := (Renderer{Color: false}).Entry(entry); got != rec.wantPlain {
+			if got := (renderer{color: false}).entry(entry); got != rec.wantPlain {
 				t.Fatalf("%s (%s) plain = %q, want %q", rec.name, ts, got, rec.wantPlain)
 			}
-			gotColor := (Renderer{Color: true}).Entry(entry)
+			gotColor := (renderer{color: true}).entry(entry)
 			assertBalancedANSI(t, gotColor)
 			if gotColor != rec.wantColor {
 				t.Fatalf("%s (%s) color = %q, want %q", rec.name, ts, gotColor, rec.wantColor)
@@ -630,10 +630,10 @@ func TestRendererFalsyTimestampsOmitted(t *testing.T) {
 			"provider":  "vendor",
 			"modelId":   "model",
 		}
-		if got := (Renderer{Color: false}).Entry(entry); got != "[model] vendor/model" {
+		if got := (renderer{color: false}).entry(entry); got != "[model] vendor/model" {
 			t.Fatalf("map timestamp %#v plain = %q", ts, got)
 		}
-		if got := (Renderer{Color: true}).Entry(entry); got != "\x1b[2m[model]\x1b[0m vendor/model" {
+		if got := (renderer{color: true}).entry(entry); got != "\x1b[2m[model]\x1b[0m vendor/model" {
 			t.Fatalf("map timestamp %#v color = %q", ts, got)
 		}
 	}
@@ -645,10 +645,10 @@ func TestRendererFalsyTimestampsOmitted(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := (Renderer{Color: false}).Entry(entry); got != "[assistant] inner\ntext" {
+		if got := (renderer{color: false}).entry(entry); got != "[assistant] inner\ntext" {
 			t.Fatalf("fallback (%s) plain = %q", ts, got)
 		}
-		if got := (Renderer{Color: true}).Entry(entry); got != "\x1b[1;36m[assistant]\x1b[0m \x1b[2minner\x1b[0m\ntext" {
+		if got := (renderer{color: true}).entry(entry); got != "\x1b[1;36m[assistant]\x1b[0m \x1b[2minner\x1b[0m\ntext" {
 			t.Fatalf("fallback (%s) color = %q", ts, got)
 		}
 	}
@@ -666,7 +666,7 @@ func TestFalseDisplayValuesRemainHidden(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := (Renderer{}).Entry(entry); got != "" {
+			if got := (renderer{}).entry(entry); got != "" {
 				t.Fatalf("%s: %q", input, got)
 			}
 		}
@@ -702,7 +702,7 @@ func TestFollowHandlesLinesLargerThanScanBuffer(t *testing.T) {
 			body.WriteString(record("assistant", "keep-0"))
 			body.WriteString("malformed\n")
 			body.WriteString(record("assistant", "keep-big "+bigPayload))
-			for i := 3; i < HistoryLines-1; i++ {
+			for i := 3; i < historyLines-1; i++ {
 				body.WriteString(record("assistant", "keep-mid"))
 			}
 			body.WriteString(record("assistant", "keep-last"))

@@ -70,12 +70,12 @@ func (store *Store) CommittedTopics(revision git.ID) (map[string]string, error) 
 			case git.TopicBlobTopicHeader:
 				topic, err = parseTopicHeaderBytes(match.Data)
 			case git.TopicBlobConflictMarker, git.TopicBlobConflictMarker | git.TopicBlobTopicHeader:
-				topic, err = TopicBytes(match.Data)
+				topic, err = topicBytes(match.Data)
 			default:
 				if !utf8.Valid(match.Data) {
 					return nil, fmt.Errorf("read topic in %s: task must be UTF-8", candidate.name)
 				}
-				topic, err = TopicBytes(match.Data)
+				topic, err = topicBytes(match.Data)
 			}
 			if err != nil {
 				return nil, fmt.Errorf("read topic in %s: %w", candidate.name, err)
@@ -192,7 +192,7 @@ func (store *Store) workingTopics() (map[string]string, int, error) {
 		if !utf8.Valid(content) {
 			return nil, reads, fmt.Errorf("read topic in %s: task must be UTF-8", name)
 		}
-		topic, err := TopicBytes(content)
+		topic, err := topicBytes(content)
 		if err != nil {
 			return nil, reads, fmt.Errorf("read topic in %s: %w", name, err)
 		}

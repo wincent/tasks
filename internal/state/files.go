@@ -157,7 +157,7 @@ func SyncFile(file *os.File) error {
 
 // SyncDirectory flushes a directory to stable storage and rejects non-directories.
 func SyncDirectory(path string) error {
-	directory, err := OpenDirectoryFollowing(path)
+	directory, err := openDirectoryFollowing(path)
 	if err != nil {
 		return err
 	}

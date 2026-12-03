@@ -583,8 +583,8 @@ func TestValidTopicAndTopicHeaderRejectControlCharacters(t *testing.T) {
 		if !ValidTopic(valid) {
 			t.Errorf("ValidTopic(%q) = false; want true", valid)
 		}
-		if !ValidTargetBranch(valid) {
-			t.Errorf("ValidTargetBranch(%q) = false; want true", valid)
+		if !validTargetBranch(valid) {
+			t.Errorf("validTargetBranch(%q) = false; want true", valid)
 		}
 		got, err := Topic("# EXAMPLE-1: Title\n\nStatus: open\nTopic: " + valid + "\n")
 		if err != nil || got != valid {
@@ -618,8 +618,8 @@ func TestValidTopicAndTopicHeaderRejectControlCharacters(t *testing.T) {
 			if ValidTopic(tc.topic) {
 				t.Errorf("ValidTopic(%q) = true; want false", tc.topic)
 			}
-			if ValidTargetBranch(tc.topic) {
-				t.Errorf("ValidTargetBranch(%q) = true; want false", tc.topic)
+			if validTargetBranch(tc.topic) {
+				t.Errorf("validTargetBranch(%q) = true; want false", tc.topic)
 			}
 			if !strings.Contains(tc.topic, "\n") {
 				if got, err := Topic("# EXAMPLE-1: Title\n\nStatus: open\nTopic: " + tc.topic + "\n"); err == nil {
@@ -832,12 +832,12 @@ func TestTopicBytesParity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			wantTopic, wantErr := Topic(tc.content)
-			gotTopic, gotErr := TopicBytes([]byte(tc.content))
+			gotTopic, gotErr := topicBytes([]byte(tc.content))
 			if gotTopic != wantTopic {
-				t.Fatalf("TopicBytes() topic = %q, want %q", gotTopic, wantTopic)
+				t.Fatalf("topicBytes() topic = %q, want %q", gotTopic, wantTopic)
 			}
 			if (gotErr == nil) != (wantErr == nil) || (gotErr != nil && gotErr.Error() != wantErr.Error()) {
-				t.Fatalf("TopicBytes() err = %v, want %v", gotErr, wantErr)
+				t.Fatalf("topicBytes() err = %v, want %v", gotErr, wantErr)
 			}
 		})
 	}
@@ -850,12 +850,12 @@ func TestTopicBytesAvoidsFullFileCopy(t *testing.T) {
 	noMarkerWithTopic := []byte("# EXAMPLE-3: Large\n\nStatus: open\nTopic: feature/no-marker\n\n" + largeBody)
 
 	if allocs := testing.AllocsPerRun(20, func() {
-		topic, err := TopicBytes(noTopic)
+		topic, err := topicBytes(noTopic)
 		if err != nil || topic != "" {
-			t.Fatalf("TopicBytes(noTopic) = %q, %v", topic, err)
+			t.Fatalf("topicBytes(noTopic) = %q, %v", topic, err)
 		}
 	}); allocs != 0 {
-		t.Fatalf("TopicBytes(noTopic) allocs = %v, want 0", allocs)
+		t.Fatalf("topicBytes(noTopic) allocs = %v, want 0", allocs)
 	}
 
 	for _, tc := range []struct {
@@ -868,22 +868,22 @@ func TestTopicBytesAvoidsFullFileCopy(t *testing.T) {
 	} {
 		// Warm up once, then verify per-call heap bytes stay tiny compared to
 		// the 60 KB file (only the short topic string may allocate).
-		if topic, err := TopicBytes(tc.data); err != nil || topic != tc.want {
-			t.Fatalf("TopicBytes(%s) = %q, %v", tc.name, topic, err)
+		if topic, err := topicBytes(tc.data); err != nil || topic != tc.want {
+			t.Fatalf("topicBytes(%s) = %q, %v", tc.name, topic, err)
 		}
 		const iters = 100
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
 		for range iters {
-			topic, err := TopicBytes(tc.data)
+			topic, err := topicBytes(tc.data)
 			if err != nil || topic != tc.want {
-				t.Fatalf("TopicBytes(%s) = %q, %v", tc.name, topic, err)
+				t.Fatalf("topicBytes(%s) = %q, %v", tc.name, topic, err)
 			}
 		}
 		runtime.ReadMemStats(&after)
 		bytesPerOp := (after.TotalAlloc - before.TotalAlloc) / iters
 		if bytesPerOp >= 1024 {
-			t.Fatalf("TopicBytes(%s) allocated %d B/op; want < 1024 B/op (must not copy full %d-byte file)", tc.name, bytesPerOp, len(tc.data))
+			t.Fatalf("topicBytes(%s) allocated %d B/op; want < 1024 B/op (must not copy full %d-byte file)", tc.name, bytesPerOp, len(tc.data))
 		}
 	}
 }
@@ -1210,8 +1210,8 @@ func BenchmarkTopicBytes(b *testing.B) {
 	b.Run("TopicBytes/WithTopic", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			if got, err := TopicBytes(withTopic); err != nil || got != "feature/bench" {
-				b.Fatalf("TopicBytes: %q %v", got, err)
+			if got, err := topicBytes(withTopic); err != nil || got != "feature/bench" {
+				b.Fatalf("topicBytes: %q %v", got, err)
 			}
 		}
 	})
@@ -1226,8 +1226,8 @@ func BenchmarkTopicBytes(b *testing.B) {
 	b.Run("TopicBytes/NoTopic", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			if got, err := TopicBytes(noTopic); err != nil || got != "" {
-				b.Fatalf("TopicBytes: %q %v", got, err)
+			if got, err := topicBytes(noTopic); err != nil || got != "" {
+				b.Fatalf("topicBytes: %q %v", got, err)
 			}
 		}
 	})

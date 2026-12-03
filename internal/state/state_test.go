@@ -670,7 +670,7 @@ func TestSyncDirectoryAndOpenDirectoryRejectFIFOAndSymlinks(t *testing.T) {
 		}
 	}
 
-	// OpenDirectoryFollowing / SyncDirectory preserve symlinked root directories
+	// openDirectoryFollowing / SyncDirectory preserve symlinked root directories
 	// while rejecting FIFOs, regular files, and dangling links without blocking.
 	for _, valid := range []string{realDir, linkDir} {
 		dir, info, err := OpenDirectoryFollowingInfo(valid)
@@ -696,9 +696,9 @@ func TestSyncDirectoryAndOpenDirectoryRejectFIFOAndSymlinks(t *testing.T) {
 		{"dangling", dangling},
 		{"missing", missing},
 	} {
-		if dir, err := OpenDirectoryFollowing(tc.path); err == nil {
+		if dir, err := openDirectoryFollowing(tc.path); err == nil {
 			dir.Close()
-			t.Fatalf("OpenDirectoryFollowing(%s) succeeded, want error", tc.name)
+			t.Fatalf("openDirectoryFollowing(%s) succeeded, want error", tc.name)
 		}
 		if err := SyncDirectory(tc.path); err == nil {
 			t.Fatalf("SyncDirectory(%s) succeeded, want error", tc.name)

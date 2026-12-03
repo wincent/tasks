@@ -131,7 +131,7 @@ func Load(xdgConfigHome, home string) (Config, error) {
 		}
 		return Config{}, fmt.Errorf("read config %s: %w", path, err)
 	}
-	cfg, err := Parse(data)
+	cfg, err := parse(data)
 	if err != nil {
 		return Config{}, fmt.Errorf("invalid config %s: %w", path, err)
 	}
@@ -297,9 +297,9 @@ const (
 	configSectionTerminal
 )
 
-// Parse parses a strict YAML subset supporting models.aliases and
+// parse parses a strict YAML subset supporting models.aliases and
 // terminal.status without adding a third-party YAML dependency.
-func Parse(data []byte) (Config, error) {
+func parse(data []byte) (Config, error) {
 	if !utf8.Valid(data) {
 		return Config{}, fmt.Errorf("line %d: invalid UTF-8", invalidUTF8Line(data))
 	}

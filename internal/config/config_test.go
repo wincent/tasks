@@ -225,9 +225,9 @@ func TestParseValid(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			cfg, err := Parse([]byte(tc.input))
+			cfg, err := parse([]byte(tc.input))
 			if err != nil {
-				t.Fatalf("Parse(%q) unexpected error: %v", tc.input, err)
+				t.Fatalf("parse(%q) unexpected error: %v", tc.input, err)
 			}
 			if !maps.Equal(cfg.ModelAliases, tc.want) {
 				t.Fatalf("aliases = %#v, want %#v", cfg.ModelAliases, tc.want)
@@ -393,13 +393,13 @@ func TestParseErrors(t *testing.T) {
 			for _, tc := range group.cases {
 				t.Run(tc.name, func(t *testing.T) {
 					t.Parallel()
-					_, err := Parse(tc.input)
+					_, err := parse(tc.input)
 					if err == nil {
-						t.Fatalf("Parse(%q): expected error containing %q and %q, got nil", tc.input, tc.wantLine, tc.wantMsg)
+						t.Fatalf("parse(%q): expected error containing %q and %q, got nil", tc.input, tc.wantLine, tc.wantMsg)
 					}
 					msg := err.Error()
 					if !strings.Contains(msg, tc.wantLine) || !strings.Contains(msg, tc.wantMsg) {
-						t.Fatalf("Parse(%q): error = %q, want both %q and %q", tc.input, msg, tc.wantLine, tc.wantMsg)
+						t.Fatalf("parse(%q): error = %q, want both %q and %q", tc.input, msg, tc.wantLine, tc.wantMsg)
 					}
 				})
 			}
@@ -1001,7 +1001,7 @@ func TestFormat(t *testing.T) {
 		if got != want {
 			t.Fatalf("Format() =\n%s\nwant:\n%s", got, want)
 		}
-		parsed, err := Parse([]byte(got))
+		parsed, err := parse([]byte(got))
 		if err != nil {
 			t.Fatalf("round-trip parse failed: %v", err)
 		}
@@ -1032,7 +1032,7 @@ func TestFormat(t *testing.T) {
 				t.Fatalf("formatted config must not contain raw control rune %U: %q", r, got)
 			}
 		}
-		parsed, err := Parse([]byte(got))
+		parsed, err := parse([]byte(got))
 		if err != nil {
 			t.Fatalf("round-trip parse failed for:\n%s\nerr: %v", got, err)
 		}
@@ -1065,8 +1065,8 @@ func TestFormat(t *testing.T) {
 				t.Fatalf("formatted config missing %q:\n%s", wantLine, got)
 			}
 		}
-		if _, err := Parse([]byte(got)); err == nil || !strings.Contains(err.Error(), "unsupported control character") {
-			t.Fatalf("Parse(formatted control config) = %v; want unsupported control character error", err)
+		if _, err := parse([]byte(got)); err == nil || !strings.Contains(err.Error(), "unsupported control character") {
+			t.Fatalf("parse(formatted control config) = %v; want unsupported control character error", err)
 		}
 	})
 
@@ -1079,7 +1079,7 @@ func TestFormat(t *testing.T) {
 			if got != want {
 				t.Fatalf("Format(%v) = %q, want %q", value, got, want)
 			}
-			parsed, err := Parse([]byte(got))
+			parsed, err := parse([]byte(got))
 			if err != nil {
 				t.Fatalf("round-trip parse failed: %v", err)
 			}
@@ -1111,7 +1111,7 @@ func TestFormat(t *testing.T) {
 		if got != want {
 			t.Fatalf("Format() =\n%s\nwant:\n%s", got, want)
 		}
-		parsed, err := Parse([]byte(got))
+		parsed, err := parse([]byte(got))
 		if err != nil {
 			t.Fatalf("round-trip parse failed: %v", err)
 		}

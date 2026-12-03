@@ -12,7 +12,7 @@ import (
 	"github.com/wincent/tasks/internal/git"
 )
 
-const DefaultTargetBranch = "main"
+const defaultTargetBranch = "main"
 
 const configSetup = "commit a root .tasks.yml to " + Branch + " with 'prefix: YOURPREFIX' (uppercase ASCII letters, optionally followed by digits or more letters) and optional 'default_target_branch: BRANCH'"
 
@@ -27,9 +27,9 @@ type Config struct {
 
 var prefixValue = regexp.MustCompile(`^[A-Z][A-Z0-9]*$`)
 
-// ValidTargetBranch accepts local implementation branch names allowed as
+// validTargetBranch accepts local implementation branch names allowed as
 // default_target_branch (matching task topic rules, excluding reserved task/).
-func ValidTargetBranch(name string) bool {
+func validTargetBranch(name string) bool {
 	return ValidTopic(name) && !strings.HasPrefix(strings.ToLower(name), "task/")
 }
 
@@ -40,7 +40,7 @@ func parseConfig(data []byte) (Config, error) {
 	if !utf8.Valid(data) {
 		return Config{}, fmt.Errorf("invalid .tasks.yml: file must be UTF-8; %s", configSetup)
 	}
-	cfg := Config{DefaultTargetBranch: DefaultTargetBranch}
+	cfg := Config{DefaultTargetBranch: defaultTargetBranch}
 	var seenPrefix, seenTarget bool
 	for i, rawLine := range strings.Split(string(data), "\n") {
 		line := strings.TrimSuffix(rawLine, "\r")
@@ -81,7 +81,7 @@ func parseConfig(data []byte) (Config, error) {
 			if seenTarget {
 				return Config{}, fmt.Errorf("invalid .tasks.yml at line %d: duplicate key %q; %s", i+1, key, configSetup)
 			}
-			if !ValidTargetBranch(value) {
+			if !validTargetBranch(value) {
 				return Config{}, fmt.Errorf("invalid .tasks.yml at line %d: invalid default_target_branch %q; %s", i+1, value, configSetup)
 			}
 			cfg.DefaultTargetBranch = value
@@ -349,7 +349,7 @@ func targetBranchAt(repo *git.Repository, commit git.ID) (string, error) {
 		return "", err
 	}
 	if !found {
-		return DefaultTargetBranch, nil
+		return defaultTargetBranch, nil
 	}
 	return cfg.DefaultTargetBranch, nil
 }
