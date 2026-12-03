@@ -10,7 +10,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/gittest"
@@ -238,8 +237,7 @@ func TestBareRepoVerboseListingAndSearch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	who := git.Signature{Name: "Task Test", Email: "task@example.invalid", When: time.Unix(1700000100, 0)}
-	tip, err := repo.WriteCommit(tree, []git.ID{baseCommit}, who, who, "seed bare task\n")
+	tip, err := repo.WriteCommit(tree, []git.ID{baseCommit}, gittest.Signature, gittest.Signature, "seed bare task\n")
 	if err != nil {
 		t.Fatal(err)
 	}

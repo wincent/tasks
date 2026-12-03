@@ -273,8 +273,20 @@ func TestRunReviewThenMergeAmendedBranch(t *testing.T) {
 
 func TestRunKeepsWorkOnFailureOrInterruption(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"dirty", "nonzero", "interrupt", "question", "pi-error"} {
-		t.Run(mode, func(t *testing.T) {
+	// All four committed-failure modes leave identical on-disk state after the
+	// first run, so only run the second resume-and-merge cycle on the two
+	// distinct post-failure states (uncommitted dirty worktree and committed).
+	for _, tc := range []struct {
+		mode   string
+		resume bool
+	}{
+		{mode: "dirty", resume: true},
+		{mode: "nonzero", resume: true},
+		{mode: "interrupt"},
+		{mode: "question"},
+		{mode: "pi-error"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
 			t.Parallel()
 			wf := taskWorkflowFixture(t)
 			repo, root := wf.repo, wf.root
@@ -286,12 +298,12 @@ func TestRunKeepsWorkOnFailureOrInterruption(t *testing.T) {
 			out, err := wf.invokePi(ctx, root, func(_ context.Context, child process.Command) process.Result {
 				worktree, session = piWorktree(t, child), child.Args[2]
 				fails(t, root, "already has a running agent", "run", "1")
-				if mode == "dirty" {
+				if tc.mode == "dirty" {
 					testutil.WriteFile(t, filepath.Join(worktree, "partial"), []byte("keep\n"))
 					return process.Result{}
 				}
 				commitImplementation(t, worktree, "partial", "keep\n")
-				switch mode {
+				switch tc.mode {
 				case "nonzero":
 					return process.Result{Code: 7}
 				case "interrupt":
@@ -311,6 +323,12 @@ func TestRunKeepsWorkOnFailureOrInterruption(t *testing.T) {
 				t.Fatal("failed run merged")
 			}
 			testutil.ReadFile(t, filepath.Join(worktree, "partial"))
+			if record, err := readTaskSession(filepath.Join(root, ".git", "tasks"), 1); err != nil || record == nil || record.Worktree != worktree || record.SessionFile != session {
+				t.Fatalf("lost session association: %+v, %v", record, err)
+			}
+			if !tc.resume {
+				return
+			}
 			out, err = wf.invokePi(context.Background(), worktree, func(_ context.Context, child process.Command) process.Result {
 				if child.Directory != root || piWorktree(t, child) != worktree || child.Args[2] != session {
 					t.Fatalf("did not continue %s %s: %+v", worktree, session, child)

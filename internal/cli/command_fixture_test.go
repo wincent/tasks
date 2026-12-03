@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -84,7 +86,6 @@ func commitTasksConfig(t *testing.T, repo *git.Repository, config string) git.ID
 	if err != nil && !git.HasCode(err, git.NotFound) {
 		t.Fatal(err)
 	}
-	who := git.Signature{Name: "Task Test", Email: "task@example.invalid", When: time.Unix(1700000000, 0)}
 	var tree git.ID
 	var parents []git.ID
 	if base == (git.ID{}) {
@@ -115,32 +116,77 @@ func commitTasksConfig(t *testing.T, repo *git.Repository, config string) git.ID
 		}
 		parents = []git.ID{base}
 	}
-	id, err := repo.WriteCommit(tree, parents, who, who, "tasks config\n")
+	id, err := repo.WriteCommit(tree, parents, gittest.Signature, gittest.Signature, "tasks config\n")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if paths, pathErr := repo.Paths(); pathErr == nil {
-		if absCommon, absErr := filepath.Abs(paths.CommonDir); absErr == nil {
-			if common, evalErr := filepath.EvalSymlinks(absCommon); evalErr == nil {
-				location := filepath.Join(filepath.Dir(common), "tasks")
-				if _, statErr := os.Stat(location); statErr == nil && base != (git.ID{}) {
-					tasksRepo, openErr := git.Open(location)
-					if openErr != nil {
-						t.Fatal(openErr)
-					}
-					defer tasksRepo.Close()
-					if err := tasksRepo.Checkout(base, id); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-		}
-	}
+	syncTasksWorktree(t, repo, base, id)
 	gittest.PublishRef(t, repo, store.Branch, id, base)
 	return id
 }
 
-func commitTaskText(t *testing.T, repo *git.Repository, path, content string) {
+func syncTasksWorktree(t *testing.T, repo *git.Repository, base, id git.ID) {
+	t.Helper()
+	if base == (git.ID{}) {
+		return
+	}
+	paths, err := repo.Paths()
+	if err != nil {
+		return
+	}
+	absCommon, err := filepath.Abs(paths.CommonDir)
+	if err != nil {
+		return
+	}
+	common, err := filepath.EvalSymlinks(absCommon)
+	if err != nil {
+		return
+	}
+	location := filepath.Join(filepath.Dir(common), "tasks")
+	if _, err := os.Stat(location); err != nil {
+		return
+	}
+	tasksRepo, err := git.Open(location)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tasksRepo.Close()
+	if err := tasksRepo.Checkout(base, id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// seedTaskTexts writes task files (including archived paths such as
+// "archive/0/...") directly onto refs/heads/tasks in a single commit.
+func seedTaskTexts(t *testing.T, repo *git.Repository, files map[string]string) git.ID {
+	t.Helper()
+	base, err := repo.ResolveCommit(store.Branch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := slices.Sorted(maps.Keys(files))
+	edits := make([]git.TreeEdit, 0, len(names))
+	for _, name := range names {
+		blob, err := repo.WriteBlob([]byte(files[name]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		edits = append(edits, git.TreeEdit{Path: name, ID: blob, Mode: 0100644})
+	}
+	tree, err := repo.EditTree(base, edits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := repo.WriteCommit(tree, []git.ID{base}, gittest.Signature, gittest.Signature, "fixture task state\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncTasksWorktree(t, repo, base, id)
+	gittest.PublishRef(t, repo, store.Branch, id, base)
+	return id
+}
+
+func commitTaskTexts(t *testing.T, repo *git.Repository, files map[string]string) {
 	t.Helper()
 	who, err := repo.CommitterSignature()
 	if err != nil {
@@ -151,9 +197,18 @@ func commitTaskText(t *testing.T, repo *git.Repository, path, content string) {
 		t.Fatal(err)
 	}
 	defer session.Close()
-	if _, err := session.CommitFiles(map[string][]byte{filepath.Base(path): []byte(content)}, store.CommitOptions{Signature: who, Message: "fixture task state"}); err != nil {
+	changes := make(map[string][]byte, len(files))
+	for name, content := range files {
+		changes[name] = []byte(content)
+	}
+	if _, err := session.CommitFiles(changes, store.CommitOptions{Signature: who, Message: "fixture task state"}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func commitTaskText(t *testing.T, repo *git.Repository, path, content string) {
+	t.Helper()
+	commitTaskTexts(t, repo, map[string]string{filepath.Base(path): content})
 }
 
 func run(t *testing.T, root string, args ...string) string {
