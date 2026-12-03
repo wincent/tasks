@@ -19,7 +19,7 @@ Add `--background` (long-only) to `tasks go` and `tasks run`, and `--parallel` (
 - `tasks run --parallel N1 N2 N3`: usage error (exit 2): `--parallel cannot be used without --background`.
 - `tasks run --parallel N1`: print a warning to stderr (`warning: --parallel cannot be used without --background; allowing this invocation because it targets a single task.`) and run `N1` in foreground.
 - `tasks go --background 'title1'`: create the task synchronously in foreground, then run it in a detached background worker.
-- `tasks go --parallel 'title1'`: usage error (exit 2): `--parallel cannot be used with \`tasks go\``.
+- `tasks go --parallel 'title1'`: usage error (exit 2): `` --parallel cannot be used with `tasks go` ``.
 - Allow `--no-merge` with multiple task numbers when `--parallel` is set (since parallel tasks are independent); keep `--no-merge` disallowed for serial multi-task runs and `--worktree` disallowed for all multi-task runs.
 
 ### Detachment and startup handoff
