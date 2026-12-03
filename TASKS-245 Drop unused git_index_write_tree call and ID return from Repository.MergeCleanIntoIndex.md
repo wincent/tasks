@@ -1,6 +1,6 @@
 # TASKS-245: Drop unused git_index_write_tree call and ID return from Repository.MergeCleanIntoIndex
 
-Status: open
+Status: active
 
 ## Description
 
