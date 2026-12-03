@@ -118,6 +118,7 @@ typedef struct {
     const git_index_entry *entry;
     unsigned char changed;
     unsigned char has_next;
+    unsigned char next_regular;
     unsigned char staged_conflict;
 } task_sparse_diff_item;
 
@@ -141,6 +142,7 @@ static int task_sparse_diff_push(task_sparse_diff *diff,
                                  const git_index_entry *entry,
                                  int changed,
                                  int has_next,
+                                 int next_regular,
                                  int staged_conflict) {
     if (diff->count == diff->cap) {
         size_t cap = diff->cap ? diff->cap : 16;
@@ -169,6 +171,7 @@ static int task_sparse_diff_push(task_sparse_diff *diff,
     item->entry = entry;
     item->changed = changed ? 1 : 0;
     item->has_next = has_next ? 1 : 0;
+    item->next_regular = next_regular ? 1 : 0;
     item->staged_conflict = staged_conflict ? 1 : 0;
     return 0;
 }
@@ -190,7 +193,9 @@ static int task_sparse_diff_visit(task_sparse_diff *out,
     if (!changed && (!include_unchanged_after || next == NULL)) {
         return 0;
     }
-    return task_sparse_diff_push(out, path, entry, changed, next != NULL, staged_conflict);
+    int next_regular = next != NULL &&
+                       (next->mode == GIT_FILEMODE_BLOB || next->mode == GIT_FILEMODE_BLOB_EXECUTABLE);
+    return task_sparse_diff_push(out, path, entry, changed, next != NULL, next_regular, staged_conflict);
 }
 
 static int task_sparse_diff_item_cmp(const void *a, const void *b) {
@@ -567,11 +572,12 @@ func sparseCheckoutPaths(repo *C.git_repository, base, target *C.git_tree, polic
 	for _, path := range paths {
 		seen[path] = struct{}{}
 	}
+	matcher := newSparseMatcher(policy.patterns)
 	count := C.git_index_entrycount(index)
 	for i := C.size_t(0); i < count; i++ {
 		e := C.git_index_get_byindex(index, i)
 		path := C.GoString(e.path)
-		if !policy.patterns.includes(path) != (e.flags_extended&C.GIT_INDEX_ENTRY_SKIP_WORKTREE != 0) {
+		if !matcher.includes(path) != (e.flags_extended&C.GIT_INDEX_ENTRY_SKIP_WORKTREE != 0) {
 			if _, ok := seen[path]; !ok {
 				seen[path] = struct{}{}
 				paths = append(paths, path)
@@ -879,6 +885,7 @@ func planSparseIndex(repo *C.git_repository, policy sparsePolicy, before, after,
 func planSparseIndexWithDiff(repo *C.git_repository, policy sparsePolicy, after, current *C.git_index, diff *C.task_sparse_diff) (sparsePlan, error) {
 	var plan sparsePlan
 	var remainingSelected []string
+	var smudge []string
 	diffCount, err := nativeSliceCount(unsafe.Pointer(diff.items), uint64(diff.count), "sparse diff")
 	if err != nil {
 		return plan, err
@@ -894,6 +901,7 @@ func planSparseIndexWithDiff(repo *C.git_repository, policy sparsePolicy, after,
 		workdir := C.GoString(C.git_repository_workdir(repo))
 		items := unsafe.Slice(diff.items, diffCount)
 		aliases := &sparseAliasLookup{items: items}
+		matcher := newSparseMatcher(policy.patterns)
 		for _, item := range items {
 			wasOmitted := item.entry != nil && item.entry.flags_extended&C.GIT_INDEX_ENTRY_SKIP_WORKTREE != 0
 			omitted := wasOmitted
@@ -902,7 +910,7 @@ func planSparseIndexWithDiff(repo *C.git_repository, policy sparsePolicy, after,
 				if err != nil {
 					return plan, err
 				}
-				omitted = !policy.patterns.includes(pathView)
+				omitted = !matcher.includes(pathView)
 			}
 			transition := item.has_next != 0 && omitted != wasOmitted
 			if item.changed == 0 && !transition {
@@ -926,6 +934,9 @@ func planSparseIndexWithDiff(repo *C.git_repository, policy sparsePolicy, after,
 					remainingSelected = append(remainingSelected, name)
 				}
 			}
+			if !omitted && item.next_regular != 0 {
+				smudge = append(smudge, name)
+			}
 		}
 	}
 	if len(remainingSelected) > 0 {
@@ -933,18 +944,14 @@ func planSparseIndexWithDiff(repo *C.git_repository, policy sparsePolicy, after,
 			return plan, err
 		}
 	}
-	var smudge []string
-	for _, u := range plan.updates {
-		if !u.omitted {
-			smudge = append(smudge, u.path)
-		}
+	if len(smudge) > 0 {
+		err = withAttributeIndex(repo, current, after, func() error {
+			if err := validateOperationPaths(repo, smudge, "smudge", true); err != nil {
+				return err
+			}
+			return validateIndexContent(repo, after, smudge)
+		})
 	}
-	err = withAttributeIndex(repo, current, after, func() error {
-		if err := validateOperationPaths(repo, smudge, "smudge", true); err != nil {
-			return err
-		}
-		return validateIndexContent(repo, after, smudge)
-	})
 	return plan, err
 }
 

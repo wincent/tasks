@@ -10,13 +10,15 @@ import (
 // Unlike an ignore traversal, an included parent does not prevent a later rule
 // from excluding a child. Match each ancestor, carrying its last decision down.
 type sparseRule struct {
-	match      *regexp.Regexp
-	include    bool
-	directory  bool
-	ignoreCase bool
+	match     *regexp.Regexp
+	include   bool
+	directory bool
 }
 
-type sparsePatterns []sparseRule
+type sparsePatterns struct {
+	rules      []sparseRule
+	ignoreCase bool
+}
 
 func sparseFoldASCII(value string) string {
 	for i := 0; i < len(value); i++ {
@@ -34,7 +36,7 @@ func sparseFoldASCII(value string) string {
 }
 
 func parseSparsePatterns(data string, ignoreCase bool) (sparsePatterns, error) {
-	var rules sparsePatterns
+	patterns := sparsePatterns{ignoreCase: ignoreCase}
 	for number, line := range strings.Split(data, "\n") {
 		line = strings.TrimSuffix(line, "\r")
 		for strings.HasSuffix(line, " ") {
@@ -75,7 +77,7 @@ func parseSparsePatterns(data string, ignoreCase bool) (sparsePatterns, error) {
 			case '\\':
 				i++
 				if i == len(line) {
-					return nil, fmt.Errorf("sparse-checkout line %d: trailing escape", number+1)
+					return sparsePatterns{}, fmt.Errorf("sparse-checkout line %d: trailing escape", number+1)
 				}
 				pattern.WriteString(sparseLiteral(line[i], ignoreCase))
 			case '*':
@@ -108,24 +110,38 @@ func parseSparsePatterns(data string, ignoreCase bool) (sparsePatterns, error) {
 		pattern.WriteString("$")
 		compiled, err := regexp.Compile(pattern.String())
 		if err != nil {
-			return nil, fmt.Errorf("sparse-checkout line %d: %w", number+1, err)
+			return sparsePatterns{}, fmt.Errorf("sparse-checkout line %d: %w", number+1, err)
 		}
-		rules = append(rules, sparseRule{compiled, include, directory, ignoreCase})
+		patterns.rules = append(patterns.rules, sparseRule{compiled, include, directory})
 	}
-	return rules, nil
+	return patterns, nil
 }
 
 // Git wildmatch operates on bytes, not Unicode code points. Encode each raw
-// byte as its corresponding Latin-1 rune so RE2 matches byte-for-byte. Pure
-// ASCII strings are already in this form and require no allocation.
-func sparseByteString(value string) string {
+// byte as its corresponding Latin-1 rune so RE2 matches byte-for-byte, and
+// fold ASCII uppercase bytes when ignoreCase is enabled. Pure ASCII strings
+// without uppercase letters (or any pure ASCII when !ignoreCase) are already
+// in this form and require no allocation.
+func sparsePrepare(value string, ignoreCase bool) string {
 	for i := 0; i < len(value); i++ {
-		if value[i] >= 0x80 {
+		b := value[i]
+		if b >= 0x80 || (ignoreCase && b >= 'A' && b <= 'Z') {
 			var out strings.Builder
-			out.Grow(2*len(value) - i)
+			if b >= 0x80 {
+				out.Grow(2*len(value) - i)
+			} else {
+				out.Grow(len(value))
+			}
 			out.WriteString(value[:i])
 			for j := i; j < len(value); j++ {
-				out.WriteRune(rune(value[j]))
+				c := value[j]
+				if c >= 0x80 {
+					out.WriteRune(rune(c))
+				} else if ignoreCase && c >= 'A' && c <= 'Z' {
+					out.WriteByte(c + ('a' - 'A'))
+				} else {
+					out.WriteByte(c)
+				}
 			}
 			return out.String()
 		}
@@ -133,15 +149,26 @@ func sparseByteString(value string) string {
 	return value
 }
 
-func (rules sparsePatterns) includes(path string) bool {
-	if len(rules) == 0 {
+func (p sparsePatterns) matchLevel(candidate string, directory, included bool) bool {
+	for i := len(p.rules) - 1; i >= 0; i-- {
+		rule := p.rules[i]
+		if rule.directory && !directory {
+			continue
+		}
+		if rule.match.MatchString(candidate) {
+			return rule.include
+		}
+	}
+	return included
+}
+
+func (p sparsePatterns) includes(path string) bool {
+	if len(p.rules) == 0 {
 		return false
 	}
 	// Bytes >= 0x80 encode to multi-byte UTF-8 sequences with high bits set, so
 	// '/' boundaries and ASCII uppercase letters are unchanged by encoding once.
-	encoded := sparseByteString(path)
-	var folded string
-	foldedReady := false
+	encoded := sparsePrepare(path, p.ignoreCase)
 	included := false
 	for start := 0; ; {
 		slash := strings.IndexByte(encoded[start:], '/')
@@ -150,27 +177,74 @@ func (rules sparsePatterns) includes(path string) bool {
 		if directory {
 			end = start + slash
 		}
-		prefix := encoded[:end]
-		for _, rule := range rules {
-			if rule.directory && !directory {
-				continue
-			}
-			candidate := prefix
-			if rule.ignoreCase {
-				if !foldedReady {
-					folded = sparseFoldASCII(encoded)
-					foldedReady = true
-				}
-				candidate = folded[:end]
-			}
-			if rule.match.MatchString(candidate) {
-				included = rule.include
-			}
-		}
+		included = p.matchLevel(encoded[:end], directory, included)
 		if !directory {
 			break
 		}
 		start = end + 1
 	}
 	return included
+}
+
+type sparseDirFrame struct {
+	end      int
+	included bool
+}
+
+// sparseMatcher caches ancestor-directory inclusion decisions across sorted
+// index walks so sibling files under the same directory do not re-evaluate
+// their parent prefixes.
+type sparseMatcher struct {
+	patterns sparsePatterns
+	dirBuf   []byte
+	frames   []sparseDirFrame
+}
+
+func newSparseMatcher(patterns sparsePatterns) sparseMatcher {
+	return sparseMatcher{patterns: patterns}
+}
+
+func (m *sparseMatcher) includes(path string) bool {
+	if len(m.patterns.rules) == 0 {
+		return false
+	}
+	encoded := sparsePrepare(path, m.patterns.ignoreCase)
+
+	dirLen := len(m.dirBuf)
+	var start int
+	var included bool
+	if dirLen > 0 && len(encoded) >= dirLen && string(m.dirBuf) == encoded[:dirLen] {
+		start = dirLen
+		included = m.frames[len(m.frames)-1].included
+	} else if dirLen > 0 {
+		limit := min(len(encoded), dirLen)
+		diff := 0
+		for diff < limit && m.dirBuf[diff] == encoded[diff] {
+			diff++
+		}
+		keep := len(m.frames)
+		for keep > 0 && m.frames[keep-1].end >= diff {
+			keep--
+		}
+		m.frames = m.frames[:keep]
+		if keep > 0 {
+			start = m.frames[keep-1].end + 1
+			included = m.frames[keep-1].included
+			m.dirBuf = m.dirBuf[:start]
+		} else {
+			m.dirBuf = m.dirBuf[:0]
+		}
+	}
+
+	for {
+		slash := strings.IndexByte(encoded[start:], '/')
+		if slash < 0 {
+			return m.patterns.matchLevel(encoded, false, included)
+		}
+		end := start + slash
+		included = m.patterns.matchLevel(encoded[:end], true, included)
+		m.dirBuf = append(m.dirBuf, encoded[start:end+1]...)
+		m.frames = append(m.frames, sparseDirFrame{end: end, included: included})
+		start = end + 1
+	}
 }

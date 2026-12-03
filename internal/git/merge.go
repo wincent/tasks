@@ -192,10 +192,10 @@ func (r *Repository) Checkout(base, target ID) error {
 		if err := nativeError("refresh checkout index", C.git_index_read(current, 1)); err != nil {
 			return err
 		}
-		if err := validateCheckoutOperation(repo, old, next, policy, current); err != nil {
-			return err
-		}
 		return checkoutPreservingSparse(repo, old, next, policy, current, func() error {
+			if err := validateCheckoutOperation(repo, old, next, policy, current); err != nil {
+				return err
+			}
 			return nativeError("checkout implementation", C.task_checkout_implementation(repo, old, next))
 		})
 	})

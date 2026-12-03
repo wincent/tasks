@@ -7,6 +7,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -1260,5 +1262,396 @@ func TestSparseCaseOnlyRenameIgnoreCase(t *testing.T) {
 			t.Fatal(err)
 		}
 		verifyState(t, r, root, merged, "omit/foo.txt", "omit/Foo.txt", "after\n", true)
+	})
+}
+
+// Forward-scanning, unmemoized reference oracle for sparse pattern evaluation.
+func referenceSparseIncludes(p sparsePatterns, path string) bool {
+	if len(p.rules) == 0 {
+		return false
+	}
+	var encoded strings.Builder
+	for i := 0; i < len(path); i++ {
+		encoded.WriteRune(rune(path[i]))
+	}
+	raw := encoded.String()
+	folded := sparseFoldASCII(raw)
+	included := false
+	for start := 0; ; {
+		slash := strings.IndexByte(raw[start:], '/')
+		directory := slash >= 0
+		end := len(raw)
+		if directory {
+			end = start + slash
+		}
+		candidate := raw[:end]
+		if p.ignoreCase {
+			candidate = folded[:end]
+		}
+		for _, rule := range p.rules {
+			if rule.directory && !directory {
+				continue
+			}
+			if rule.match.MatchString(candidate) {
+				included = rule.include
+			}
+		}
+		if !directory {
+			break
+		}
+		start = end + 1
+	}
+	return included
+}
+
+func TestSparseMatcherParityAndReverseScan(t *testing.T) {
+	t.Parallel()
+
+	suites := []struct {
+		name     string
+		patterns string
+		paths    []string
+	}{
+		{
+			name:     "cone-and-shadowed-negations",
+			patterns: "/*\n!/*/\n/a/\n/a/b/\n!/a/b/c/\n/a/b/c/d/\n!/a/b/c/d/skip.txt\n/a/b/c/d/skip.txt\n!/a/b/c/d/skip.txt\n",
+			paths: []string{
+				"root.txt",
+				"a",
+				"a-other/file.txt",
+				"a.txt",
+				"a/file.txt",
+				"a/b",
+				"a/b-other/file.txt",
+				"a/b.txt",
+				"a/b/file.txt",
+				"a/b/c/file.txt",
+				"a/b/c/d/keep.txt",
+				"a/b/c/d/skip.txt",
+				"a/b/c/d/sub/deep.txt",
+				"a/b/c/e/file.txt",
+				"a/b/z.txt",
+				"a/b2/file.txt",
+				"other/file.txt",
+			},
+		},
+		{
+			name:     "noncone-complex-negated-and-wildcards",
+			patterns: "/*\n!/vendor/\n/vendor/keep/\n!/vendor/keep/secret*\n/vendor/keep/secret-allow.go\n*.go\n!*.gen.go\n/docs/**/README*\n!/docs/private/\n/docs/private/public.md\n",
+			paths: []string{
+				"main.go",
+				"main.gen.go",
+				"docs/README.md",
+				"docs/a/b/README.txt",
+				"docs/a/b/other.txt",
+				"docs/private/README.md",
+				"docs/private/public.md",
+				"docs/private/sub/code.go",
+				"docs/private/sub/code.gen.go",
+				"vendor/a.txt",
+				"vendor/a.go",
+				"vendor/keep/file.txt",
+				"vendor/keep/secret.txt",
+				"vendor/keep/secret.go",
+				"vendor/keep/secret/nested.txt",
+				"vendor/keep/secret/nested.go",
+				"vendor/keep/secret-allow.go",
+				"vendor-extra/file.txt",
+			},
+		},
+		{
+			name:     "directory-vs-file-shadowing",
+			patterns: "/*\n!/*/\n/foo\n!/foo/\n/bar/\n!/bar\nfoo\n!foo/\n/sub/item/\n!/sub/item\n",
+			paths: []string{
+				"foo",
+				"foo/a",
+				"foo/sub/b",
+				"bar",
+				"bar/a",
+				"sub/item",
+				"sub/item/a",
+				"sub/item/b",
+				"sub/item2/a",
+				"other/foo",
+				"other/foo/a",
+			},
+		},
+		{
+			name:     "edge-slashes-empty-and-high-bytes",
+			patterns: "/*\n!/*/\n/a//b\n/café/\n!/café/SKIP*\n/\xff/\n!/\xff/no\n",
+			paths: []string{
+				"",
+				"/",
+				"/a",
+				"/b",
+				"a",
+				"a/",
+				"a//b",
+				"a//c",
+				"a/b",
+				"café/a.txt",
+				"café/b.txt",
+				"CAFé/SKIP/child.txt",
+				"CAFé/SKIP/other.txt",
+				"café/nested/file.txt",
+				"\xfe/ok",
+				"\xff/ok",
+				"\xff/no",
+				"\xff/sub/ok",
+			},
+		},
+		{
+			name:     "case-interleaving",
+			patterns: "/*\n!/*/\n/alpha/\n!/alpha/beta/\n/alpha/beta/keep.txt\n",
+			paths: []string{
+				"ALPHA/a.txt",
+				"alpha/b.txt",
+				"Alpha/BETA/drop.txt",
+				"alpha/beta/KEEP.txt",
+				"ALPHA/Beta/keep.txt",
+				"alpha/BETA/other.txt",
+				"Alpha/c.txt",
+			},
+		},
+		{
+			name:     "empty-rules",
+			patterns: "",
+			paths:    []string{"", "a", "a/b", "a/b/c"},
+		},
+	}
+
+	for _, suite := range suites {
+		for _, ignoreCase := range []bool{false, true} {
+			name := fmt.Sprintf("%s/ignoreCase=%v", suite.name, ignoreCase)
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				rules, err := parseSparsePatterns(suite.patterns, ignoreCase)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				sorted := slices.Clone(suite.paths)
+				slices.Sort(sorted)
+				reversed := slices.Clone(sorted)
+				slices.Reverse(reversed)
+
+				orders := []struct {
+					label string
+					paths []string
+				}{
+					{"sorted", sorted},
+					{"reversed", reversed},
+					{"original", suite.paths},
+				}
+
+				for _, order := range orders {
+					matcher := newSparseMatcher(rules)
+					for _, path := range order.paths {
+						want := referenceSparseIncludes(rules, path)
+						if got := rules.includes(path); got != want {
+							t.Errorf("%s: rules.includes(%q) = %v, want %v", order.label, path, got, want)
+						}
+						if got := matcher.includes(path); got != want {
+							t.Errorf("%s: matcher.includes(%q) = %v, want %v", order.label, path, got, want)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestSparseCheckoutPreflightParity(t *testing.T) {
+	t.Parallel()
+
+	t.Run("external-filters-on-modified-kept-file", func(t *testing.T) {
+		t.Parallel()
+		for _, sparseConfig := range []bool{true, false} {
+			for _, command := range []string{"clean", "smudge", "process"} {
+				name := fmt.Sprintf("sparseConfig=%v/%s", sparseConfig, command)
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+					patterns := ""
+					if sparseConfig {
+						patterns = "/*\n!/*/\n/keep/\n"
+					}
+					r, root, base, _ := setupSparse(t, patterns)
+					withAttr := commitFiles(t, r, base, map[string]string{
+						".gitattributes": "keep/file filter=custom\n",
+					})
+					if err := r.Checkout(base, withAttr); err != nil {
+						t.Fatal(err)
+					}
+					next := commitFiles(t, r, withAttr, map[string]string{
+						"keep/file": "updated\n",
+					})
+					if err := r.SetLocalConfig("filter.custom."+command, "never-run"); err != nil {
+						t.Fatal(err)
+					}
+					before := testutil.SnapshotTree(t, root)
+					err := r.Checkout(withAttr, next)
+					if err == nil || !strings.Contains(err.Error(), "external filter") || !strings.Contains(err.Error(), "keep/file") || !strings.Contains(err.Error(), "("+command+")") {
+						t.Fatalf("Checkout(%s) = %v, want external filter error on keep/file (%s)", name, err, command)
+					}
+					if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
+						t.Fatal("rejected sparse checkout mutated repository state")
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("target-nested-gitattributes-smudge-and-process", func(t *testing.T) {
+		t.Parallel()
+		for _, command := range []string{"smudge", "process"} {
+			t.Run(command, func(t *testing.T) {
+				t.Parallel()
+				r, root, base, _ := setupSparse(t, "/*\n!/*/\n/keep/\n")
+				next := commitFiles(t, r, base, map[string]string{
+					"keep/.gitattributes": "file filter=custom\n",
+					"keep/file":           "updated\n",
+				})
+				if err := r.SetLocalConfig("filter.custom."+command, "never-run"); err != nil {
+					t.Fatal(err)
+				}
+				before := testutil.SnapshotTree(t, root)
+				err := r.Checkout(base, next)
+				if err == nil || !strings.Contains(err.Error(), "external filter") || !strings.Contains(err.Error(), "keep/file") {
+					t.Fatalf("got err=%v, want external filter on keep/file", err)
+				}
+				if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
+					t.Fatal("rejected sparse checkout mutated repository state")
+				}
+			})
+		}
+	})
+
+	t.Run("clean-only-filter-add-vs-delete-and-smudge-only-delete", func(t *testing.T) {
+		t.Parallel()
+		r, root, base, _ := setupSparse(t, "/*\n!/*/\n/keep/\n")
+		withAttr := commitFiles(t, r, base, map[string]string{
+			".gitattributes":      "keep/cleanonly.txt filter=cleanonly\nkeep/smudgeonly.txt filter=smudgeonly\n",
+			"keep/smudgeonly.txt": "existing\n",
+		})
+		if err := r.Checkout(base, withAttr); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.SetLocalConfig("filter.cleanonly.clean", "never-run"); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.SetLocalConfig("filter.smudgeonly.smudge", "never-run"); err != nil {
+			t.Fatal(err)
+		}
+
+		// Adding an absent clean-only file and deleting a smudge-only file both succeed.
+		added := commitFiles(t, r, withAttr, map[string]string{
+			"keep/cleanonly.txt": "created\n",
+		}, "keep/smudgeonly.txt")
+		if err := r.Checkout(withAttr, added); err != nil {
+			t.Fatalf("Checkout adding clean-only / deleting smudge-only failed: %v", err)
+		}
+		if got := string(testutil.ReadFile(t, filepath.Join(root, "keep/cleanonly.txt"))); got != "created\n" {
+			t.Fatalf("keep/cleanonly.txt = %q", got)
+		}
+		if _, err := os.Lstat(filepath.Join(root, "keep/smudgeonly.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("keep/smudgeonly.txt still exists: %v", err)
+		}
+
+		// Now keep/cleanonly.txt exists as a regular file; deleting it requires clean
+		// validation and must fail closed.
+		deleted := commitFiles(t, r, added, nil, "keep/cleanonly.txt")
+		before := testutil.SnapshotTree(t, root)
+		err := r.Checkout(added, deleted)
+		if err == nil || !strings.Contains(err.Error(), "external filter") || !strings.Contains(err.Error(), "keep/cleanonly.txt") {
+			t.Fatalf("Checkout deleting existing clean-only file = %v, want external filter error", err)
+		}
+		if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
+			t.Fatal("rejected sparse checkout mutated repository state")
+		}
+	})
+
+	t.Run("pattern-transitions-enforce-clean-smudge-and-encoding", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("contract-clean-filter", func(t *testing.T) {
+			t.Parallel()
+			r, root, base, index := setupSparse(t, "/*\n!/*/\n/keep/\n")
+			withAttr := commitFiles(t, r, base, map[string]string{
+				".gitattributes": "keep/file filter=custom\n",
+			})
+			if err := r.Checkout(base, withAttr); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.SetLocalConfig("filter.custom.clean", "never-run"); err != nil {
+				t.Fatal(err)
+			}
+			testutil.WriteFile(t, filepath.Join(filepath.Dir(index), "info/sparse-checkout"), []byte("/*\n!/*/\n"))
+			before := testutil.SnapshotTree(t, root)
+			err := r.Checkout(withAttr, withAttr)
+			if err == nil || !strings.Contains(err.Error(), "external filter") || !strings.Contains(err.Error(), "keep/file") {
+				t.Fatalf("contract transition = %v, want external filter on keep/file", err)
+			}
+			if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
+				t.Fatal("rejected contraction mutated repository state")
+			}
+		})
+
+		t.Run("expand-smudge-filter", func(t *testing.T) {
+			t.Parallel()
+			r, root, base, index := setupSparse(t, "/*\n!/*/\n/keep/\n")
+			withAttr := commitFiles(t, r, base, map[string]string{
+				".gitattributes": "omit/file filter=custom\n",
+			})
+			if err := r.Checkout(base, withAttr); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.SetLocalConfig("filter.custom.smudge", "never-run"); err != nil {
+				t.Fatal(err)
+			}
+			testutil.WriteFile(t, filepath.Join(filepath.Dir(index), "info/sparse-checkout"), []byte("/*\n!/*/\n/keep/\n/omit/\n"))
+			before := testutil.SnapshotTree(t, root)
+			err := r.Checkout(withAttr, withAttr)
+			if err == nil || !strings.Contains(err.Error(), "external filter") || !strings.Contains(err.Error(), "omit/file") {
+				t.Fatalf("expand transition = %v, want external filter on omit/file", err)
+			}
+			if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
+				t.Fatal("rejected expansion mutated repository state")
+			}
+		})
+
+		t.Run("expand-unknown-encoding", func(t *testing.T) {
+			t.Parallel()
+			r, root, base, index := setupSparse(t, "/*\n!/*/\n/keep/\n")
+			withAttr := commitFiles(t, r, base, map[string]string{
+				".gitattributes": "omit/file working-tree-encoding=UNKNOWN-TEST-ENCODING\n",
+			})
+			if err := r.Checkout(base, withAttr); err != nil {
+				t.Fatal(err)
+			}
+			testutil.WriteFile(t, filepath.Join(filepath.Dir(index), "info/sparse-checkout"), []byte("/*\n!/*/\n/keep/\n/omit/\n"))
+			before := testutil.SnapshotTree(t, root)
+			err := r.Checkout(withAttr, withAttr)
+			if err == nil || !strings.Contains(err.Error(), "UNKNOWN-TEST-ENCODING") {
+				t.Fatalf("expand unknown encoding = %v, want encoding error", err)
+			}
+			if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
+				t.Fatal("rejected expansion mutated repository state")
+			}
+		})
+
+		t.Run("worktree-boolean-encoding-attribute", func(t *testing.T) {
+			t.Parallel()
+			r, root, base, _ := setupSparse(t, "/*\n!/*/\n/keep/\n")
+			next := commitFiles(t, r, base, map[string]string{"keep/file": "updated\n"})
+			testutil.WriteFile(t, filepath.Join(root, ".gitattributes"), []byte("keep/file working-tree-encoding\n"))
+			before := testutil.SnapshotTree(t, root)
+			err := r.Checkout(base, next)
+			if err == nil || !strings.Contains(err.Error(), "true/false and empty assignments are unsupported") {
+				t.Fatalf("boolean working-tree-encoding = %v, want unsupported assignment error", err)
+			}
+			if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
+				t.Fatal("rejected checkout mutated repository state")
+			}
+		})
 	})
 }
