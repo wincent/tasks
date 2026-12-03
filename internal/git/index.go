@@ -500,6 +500,10 @@ type treeEditNode struct {
 	edit      *TreeEdit
 	children  map[string]*treeEditNode
 	hasUpsert bool
+
+	// Filled during validation and kept alive until all writes finish.
+	baseEntry *C.git_tree_entry // borrowed from the parent's base tree
+	baseTree  *C.git_tree       // only loaded for directories we descend into
 }
 
 type treeBuilderOp struct {
@@ -664,149 +668,107 @@ func subtreeBecomesEmpty(repo *C.git_repository, existing *C.git_tree, node *tre
 	return true, nil
 }
 
-func applyTreeEdits(repo *C.git_repository, existing *C.git_tree, node *treeEditNode, prefix string, isRoot bool) (ID, bool, bool, error) {
-	var names []string
-	if len(node.children) > 1 {
-		names = make([]string, 0, len(node.children))
-		for name := range node.children {
-			names = append(names, name)
-		}
-		slices.Sort(names)
-	}
-	var ops []treeBuilderOp
-	updateExistingSubtree := func(name string, existingID ID, child *treeEditNode) error {
-		var subTree *C.git_tree
-		subNativeID := nativeID(existingID)
-		if err := nativeError("lookup subtree", C.git_tree_lookup(&subTree, repo, &subNativeID)); err != nil {
-			return err
-		}
-		subID, subNonEmpty, subChanged, err := applyTreeEdits(repo, subTree, child, joinTreePath(prefix, name), false)
-		C.git_tree_free(subTree)
-		if err != nil {
-			return err
-		}
-		if !subNonEmpty {
-			ops = append(ops, treeBuilderOp{name: name})
-		} else if subChanged {
-			ops = append(ops, treeBuilderOp{name: name, id: subID, mode: C.GIT_FILEMODE_TREE})
+func (node *treeEditNode) visitChildren(visit func(string, *treeEditNode) error) error {
+	if len(node.children) <= 1 {
+		for name, child := range node.children {
+			return visit(name, child)
 		}
 		return nil
 	}
-	processChild := func(name string, child *treeEditNode) error {
-		var existingEntry *C.git_tree_entry
-		if existing != nil {
-			cname, err := cstring(name)
+	names := make([]string, 0, len(node.children))
+	for name := range node.children {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		if err := visit(name, node.children[name]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Validate conflicts and resolve touched subtrees before any tree is written.
+// Keep the opened trees for the write pass so it need not look them up again.
+func validateTreeEdits(repo *C.git_repository, node *treeEditNode, prefix string, opened *[]*C.git_tree) error {
+	if node.baseTree == nil {
+		return nil
+	}
+	return node.visitChildren(func(name string, child *treeEditNode) error {
+		cname := C.CString(name) // buildTreeEditTrie has already checked for NULs.
+		entry := C.git_tree_entry_byname(node.baseTree, cname)
+		free(cname)
+		child.baseEntry = entry
+		if entry == nil {
+			return nil
+		}
+		if C.git_tree_entry_filemode(entry) != C.GIT_FILEMODE_TREE {
+			if child.edit == nil && child.hasUpsert {
+				return fmt.Errorf("file/directory conflict: cannot create directory %q over existing file", joinTreePath(prefix, name))
+			}
+			return nil
+		}
+
+		upsert := child.edit != nil && child.edit.Mode != 0
+		if len(child.children) > 0 {
+			var subtree *C.git_tree
+			if err := nativeError("lookup subtree", C.git_tree_lookup(&subtree, repo, C.git_tree_entry_id(entry))); err != nil {
+				return err
+			}
+			if !upsert {
+				child.baseTree = subtree
+				*opened = append(*opened, subtree)
+				return validateTreeEdits(repo, child, joinTreePath(prefix, name), opened)
+			}
+
+			// A directory can be replaced only if the other edits empty it.
+			empty, err := subtreeBecomesEmpty(repo, subtree, child)
+			C.git_tree_free(subtree)
+			if err != nil || empty {
+				return err
+			}
+		}
+		if upsert {
+			return fmt.Errorf("file/directory conflict: cannot replace directory %q with file", joinTreePath(prefix, name))
+		}
+		return nil
+	})
+}
+
+func applyTreeEdits(repo *C.git_repository, node *treeEditNode, isRoot bool) (ID, bool, bool, error) {
+	var ops []treeBuilderOp
+	err := node.visitChildren(func(name string, child *treeEditNode) error {
+		entry := child.baseEntry
+		edit := child.edit
+		if edit != nil && edit.Mode != 0 {
+			if entry == nil || uint32(C.git_tree_entry_filemode(entry)) != edit.Mode || objectID(C.git_tree_entry_id(entry)) != edit.ID {
+				ops = append(ops, treeBuilderOp{name: name, id: edit.ID, mode: edit.Mode})
+			}
+			return nil
+		}
+
+		if child.baseTree != nil || child.hasUpsert {
+			subID, subNonEmpty, subChanged, err := applyTreeEdits(repo, child, false)
 			if err != nil {
 				return err
 			}
-			existingEntry = C.git_tree_entry_byname(existing, cname)
-			free(cname)
-		}
-		exists := existingEntry != nil
-		var existingMode uint32
-		var existingID ID
-		if exists {
-			existingMode = uint32(C.git_tree_entry_filemode(existingEntry))
-			existingID = objectID(C.git_tree_entry_id(existingEntry))
-		}
-		isDir := exists && existingMode == C.GIT_FILEMODE_TREE
-
-		switch {
-		case len(child.children) == 0:
-			if child.edit.Mode == 0 {
-				if exists && !isDir {
-					ops = append(ops, treeBuilderOp{name: name})
-				}
-				return nil
-			}
-			if isDir {
-				return fmt.Errorf("file/directory conflict: cannot replace directory %q with file", joinTreePath(prefix, name))
-			}
-			if !exists || existingID != child.edit.ID || existingMode != child.edit.Mode {
-				ops = append(ops, treeBuilderOp{name: name, id: child.edit.ID, mode: child.edit.Mode})
-			}
-			return nil
-
-		case child.edit == nil:
-			if exists && !isDir {
-				if child.hasUpsert {
-					return fmt.Errorf("file/directory conflict: cannot create directory %q over existing file", joinTreePath(prefix, name))
-				}
-				return nil
-			}
-			if !exists {
-				if !child.hasUpsert {
-					return nil
-				}
-				subID, subNonEmpty, _, err := applyTreeEdits(repo, nil, child, joinTreePath(prefix, name), false)
-				if err != nil {
-					return err
-				}
-				if subNonEmpty {
+			if subNonEmpty {
+				if subChanged {
 					ops = append(ops, treeBuilderOp{name: name, id: subID, mode: C.GIT_FILEMODE_TREE})
 				}
-				return nil
-			}
-			return updateExistingSubtree(name, existingID, child)
-
-		case child.edit.Mode == 0:
-			if isDir {
-				return updateExistingSubtree(name, existingID, child)
-			}
-			if child.hasUpsert {
-				subID, subNonEmpty, _, err := applyTreeEdits(repo, nil, child, joinTreePath(prefix, name), false)
-				if err != nil {
-					return err
-				}
-				if subNonEmpty {
-					ops = append(ops, treeBuilderOp{name: name, id: subID, mode: C.GIT_FILEMODE_TREE})
-				} else if exists {
-					ops = append(ops, treeBuilderOp{name: name})
-				}
-				return nil
-			}
-			if exists {
+			} else if entry != nil {
 				ops = append(ops, treeBuilderOp{name: name})
 			}
-			return nil
-
-		default:
-			if isDir {
-				var subTree *C.git_tree
-				subNativeID := nativeID(existingID)
-				if err := nativeError("lookup subtree", C.git_tree_lookup(&subTree, repo, &subNativeID)); err != nil {
-					return err
-				}
-				empty, err := subtreeBecomesEmpty(repo, subTree, child)
-				C.git_tree_free(subTree)
-				if err != nil {
-					return err
-				}
-				if !empty {
-					return fmt.Errorf("file/directory conflict: cannot replace directory %q with file", joinTreePath(prefix, name))
-				}
-			}
-			if !exists || existingID != child.edit.ID || existingMode != child.edit.Mode {
-				ops = append(ops, treeBuilderOp{name: name, id: child.edit.ID, mode: child.edit.Mode})
-			}
-			return nil
+		} else if edit != nil && entry != nil && C.git_tree_entry_filemode(entry) != C.GIT_FILEMODE_TREE {
+			ops = append(ops, treeBuilderOp{name: name})
 		}
+		return nil
+	})
+	if err != nil {
+		return ID{}, false, false, err
 	}
 
-	if names != nil {
-		for _, name := range names {
-			if err := processChild(name, node.children[name]); err != nil {
-				return ID{}, false, false, err
-			}
-		}
-	} else {
-		for name, child := range node.children {
-			if err := processChild(name, child); err != nil {
-				return ID{}, false, false, err
-			}
-		}
-	}
-
+	existing := node.baseTree
 	if len(ops) == 0 {
 		if existing != nil {
 			return objectID(C.git_tree_id(existing)), C.git_tree_entrycount(existing) > 0, false, nil
@@ -827,9 +789,10 @@ func applyTreeEdits(repo *C.git_repository, existing *C.git_tree, node *treeEdit
 	return newID, true, changed, nil
 }
 
-// EditTree constructs a tree from a commit plus selected edits entirely in
-// memory by recursively updating only the touched directory subtrees. A zero
-// base starts an empty tree. The real index is never involved.
+// EditTree constructs a tree from a commit plus selected edits by updating
+// only the touched directory subtrees. It checks for base-tree conflicts
+// before writing any tree objects. A zero base starts an empty tree; the real
+// index is never involved.
 func (r *Repository) EditTree(base ID, edits []TreeEdit) (ID, error) {
 	var result ID
 	err := r.callNative("edit tree", false, func(repo *C.git_repository) error {
@@ -863,7 +826,17 @@ func (r *Repository) EditTree(base ID, edits []TreeEdit) (ID, error) {
 				return err
 			}
 		}
-		id, _, _, err := applyTreeEdits(repo, baseTree, root, "", true)
+		root.baseTree = baseTree
+		var opened []*C.git_tree
+		defer func() {
+			for _, tree := range opened {
+				C.git_tree_free(tree)
+			}
+		}()
+		if err := validateTreeEdits(repo, root, "", &opened); err != nil {
+			return err
+		}
+		id, _, _, err := applyTreeEdits(repo, root, true)
 		if err != nil {
 			return err
 		}

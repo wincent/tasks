@@ -327,6 +327,110 @@ func TestEditTreeValidationAndConflicts(t *testing.T) {
 	}
 }
 
+func TestEditTreeRejectsBaseConflictsWithoutWritingLooseObjects(t *testing.T) {
+	t.Parallel()
+	r, _ := fixture(t, false)
+	paths, err := r.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err := r.WriteBlob([]byte("content\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	subtree, err := r.WriteTree([]TreeEntry{
+		{Name: "one.txt", ID: blob, Mode: 0100644},
+		{Name: "two.txt", ID: blob, Mode: 0100644},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Write the root directly so it can also reference an absent tree and a
+	// blob mislabeled as a tree.
+	baseTree := writeLooseObject(t, paths.CommonDir, "tree", bytes.Join([][]byte{
+		rawTreeEntry("40000", "aaa", subtree),
+		rawTreeEntry("40000", "zzz-dir", subtree),
+		rawTreeEntry("100644", "zzz-file", blob),
+		rawTreeEntry("40000", "zzz-missing", ID{0x42}),
+		rawTreeEntry("40000", "zzz-wrong-type", blob),
+	}, nil))
+	base, err := r.WriteCommit(baseTree, nil, testSignature, testSignature, "base\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	objects := filepath.Join(paths.CommonDir, "objects")
+	looseFiles := func(t *testing.T) []string {
+		t.Helper()
+		var files []string
+		if err := filepath.WalkDir(objects, func(path string, entry os.DirEntry, err error) error {
+			if err == nil && !entry.IsDir() {
+				files = append(files, path)
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return files
+	}
+	for _, tc := range []struct {
+		name       string
+		edits      []TreeEdit
+		wantErr    string
+		wantLookup bool
+	}{
+		{
+			name:    "replace-dir",
+			edits:   []TreeEdit{{Path: "zzz-dir", ID: blob, Mode: 0100644}},
+			wantErr: `file/directory conflict: cannot replace directory "zzz-dir" with file`,
+		},
+		{
+			name:    "replace-partially-emptied-dir",
+			edits:   []TreeEdit{{Path: "zzz-dir", ID: blob, Mode: 0100644}, {Path: "zzz-dir/one.txt"}},
+			wantErr: `file/directory conflict: cannot replace directory "zzz-dir" with file`,
+		},
+		{
+			name:    "create-dir-over-file",
+			edits:   []TreeEdit{{Path: "zzz-file/child.txt", ID: blob, Mode: 0100644}},
+			wantErr: `file/directory conflict: cannot create directory "zzz-file" over existing file`,
+		},
+		{
+			name:    "create-nested-dir-over-file",
+			edits:   []TreeEdit{{Path: "zzz-dir/one.txt/child.txt", ID: blob, Mode: 0100644}},
+			wantErr: `file/directory conflict: cannot create directory "zzz-dir/one.txt" over existing file`,
+		},
+		{
+			name:       "missing-subtree",
+			edits:      []TreeEdit{{Path: "zzz-missing/child.txt", ID: blob, Mode: 0100644}},
+			wantLookup: true,
+		},
+		{
+			name:       "wrong-subtree-type",
+			edits:      []TreeEdit{{Path: "zzz-wrong-type/child.txt", ID: blob, Mode: 0100644}},
+			wantLookup: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := looseFiles(t)
+			// The valid sibling sorts first and would write a new subtree
+			// before the conflicting edit was reached without prevalidation.
+			edits := append([]TreeEdit{{Path: "aaa/" + tc.name + ".txt", ID: blob, Mode: 0100644}}, tc.edits...)
+			_, err := r.EditTree(base, edits)
+			if tc.wantLookup {
+				var native *Error
+				if !errors.As(err, &native) || native.Operation != "lookup subtree" {
+					t.Errorf("EditTree = %v, want subtree lookup error", err)
+				}
+			} else if err == nil || err.Error() != tc.wantErr {
+				t.Errorf("EditTree = %v, want %q", err, tc.wantErr)
+			}
+			if after := looseFiles(t); !reflect.DeepEqual(before, after) {
+				t.Errorf("EditTree changed loose object files: before %d, after %d", len(before), len(after))
+			}
+		})
+	}
+}
+
 func TestEditTreeRetainsUntouchedSiblingSubtreesWithoutODBProbe(t *testing.T) {
 	t.Parallel()
 	r, _ := fixture(t, false)
