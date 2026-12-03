@@ -6,11 +6,23 @@ socket_tmp=${SOCKET_TMPDIR:-/tmp}
 work=$(mktemp -d "${socket_tmp%/}/tasks-tag-test.XXXXXX")
 export GNUPGHOME="$work/keys"
 mkdir -m 700 "$GNUPGHOME"
+pids=()
+names=()
+logs=()
+case_index=0
+
+# shellcheck disable=SC2329 # Invoked via EXIT trap.
 cleanup() {
+  if (( ${#pids[@]} > 0 )); then
+    kill "${pids[@]}" 2>/dev/null || :
+    wait "${pids[@]}" 2>/dev/null || :
+  fi
   gpgconf --kill gpg-agent 2>/dev/null || :
   rm -rf "$work"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 mkdir "$work/mock"
 export PATH="$work/mock:$PATH"
@@ -75,9 +87,10 @@ git -c commit.gpgsign=false commit -qm 'Not on main' --allow-empty
 outside=$(git rev-parse HEAD)
 tag "$approved" v1.0.5
 git checkout -q --detach "$commit"
+git worktree add -q --detach "$work/repo-outside" "$outside"
 
 export GITHUB_SERVER_URL=https://github.com GITHUB_REPOSITORY=test/tasks GITHUB_REPOSITORY_ID=123
-export GITHUB_EVENT_NAME=push GITHUB_EVENT_PATH="$work/event.json" GITHUB_OUTPUT="$work/output"
+export GITHUB_EVENT_NAME=push
 export RELEASE_REPOSITORY=test/tasks
 RELEASE_GPG_PUBLIC_KEYS=$(gpg --batch --armor --export "$fingerprint")
 export RELEASE_GPG_PUBLIC_KEYS
@@ -88,55 +101,119 @@ success=$(jq -nc --arg sha "$commit" '{workflow_runs:[{
 }]}')
 CI_RUNS=$success
 
+run_case() {
+  local name=$1
+  shift
+  case_index=$((case_index + 1))
+  case_dir="$work/case-$case_index"
+  local log="$case_dir/case.log"
+  mkdir -p "$case_dir"
+  names+=("$name")
+  logs+=("$log")
+  "$@" > "$log" 2>&1 &
+  pids+=("$!")
+}
+
+wait_cases() {
+  local status=0
+  local i rc
+  if (( ${#pids[@]} > 0 )); then
+    for i in "${!pids[@]}"; do
+      rc=0
+      wait "${pids[$i]}" || rc=$?
+      unset 'pids[i]'
+      if (( rc != 0 )); then
+        printf '=== %s failed (exit %d) ===\n' "${names[$i]}" "$rc" >&2
+        cat "${logs[$i]}" >&2
+        status=1
+      fi
+    done
+  fi
+  names=()
+  logs=()
+  return "$status"
+}
+
 prepare() {
   export GITHUB_REF="refs/tags/$1" GITHUB_SHA="$2"
+  export GITHUB_EVENT_PATH="$case_dir/event.json"
+  export GITHUB_OUTPUT="$case_dir/output"
   object=$(git rev-parse "$GITHUB_REF")
   jq -n --arg ref "$GITHUB_REF" --arg sha "${3:-$object}" \
     '{created:true, deleted:false, ref:$ref, after:$sha}' > "$GITHUB_EVENT_PATH"
   : > "$GITHUB_OUTPUT"
 }
+
 reject() {
   local message=$1
-  if "$check" > "$work/log" 2>&1 || [[ $(<"$work/log") != *"$message"* ]] || [[ -s "$GITHUB_OUTPUT" ]]; then
+  local log="$case_dir/check.log"
+  if "$check" > "$log" 2>&1 || [[ $(<"$log") != *"$message"* ]] || [[ -s "$GITHUB_OUTPUT" ]]; then
     printf 'Expected rejection: %s\n' "$message" >&2
-    head -50 "$work/log" >&2
+    head -50 "$log" >&2
     exit 1
   fi
 }
 
-prepare v1.0.0 "$commit"
-(RELEASE_GPG_PUBLIC_KEYS='' reject 'Set RELEASE_GPG_PUBLIC_KEYS')
-(RELEASE_GPG_PUBLIC_KEYS='not a GPG public key' reject 'Could not import the release GPG public keys')
-"$check"
-diff -u <(printf 'commit=%s\ntag=v1.0.0\ntag_object=%s\n' "$commit" "$object") "$GITHUB_OUTPUT"
-prepare v1.0.0 "$commit" "$commit"
-"$check"
-prepare v1.0.0 "$commit" "$outside"
-reject 'does not match the push event'
-prepare v1.0.0 "$outside"
-reject 'does not point to the event source commit'
-prepare v1.0.1 "$commit"
-reject 'not signed by an approved release key'
-prepare v1.0.2 "$commit"
-reject 'not signed by an approved release key'
-prepare v1.0.3 "$commit"
-reject 'Expected an annotated release tag'
-prepare v1.0.4 "$commit"
-reject 'signed tag name differs from the pushed ref'
-git checkout -q --detach "$outside"
-prepare v1.0.5 "$outside"
-reject 'must be reachable from the current main tip'
-git checkout -q --detach "$commit"
-prepare v1.0.0 "$commit"
+case_empty_keys() {
+  prepare v1.0.0 "$commit"
+  RELEASE_GPG_PUBLIC_KEYS=''
+  reject 'Set RELEASE_GPG_PUBLIC_KEYS'
+}
+
+case_invalid_keys() {
+  prepare v1.0.0 "$commit"
+  RELEASE_GPG_PUBLIC_KEYS='not a GPG public key'
+  reject 'Could not import the release GPG public keys'
+}
+
+case_valid_tag() {
+  prepare v1.0.0 "$commit"
+  "$check"
+  diff -u <(printf 'commit=%s\ntag=v1.0.0\ntag_object=%s\n' "$commit" "$object") "$GITHUB_OUTPUT"
+}
+
+case_valid_peeled_after() {
+  prepare v1.0.0 "$commit" "$commit"
+  "$check"
+}
+
+case_reject() {
+  local tag=$1 sha=$2 after=$3 message=$4
+  prepare "$tag" "$sha" "$after"
+  reject "$message"
+}
+
+case_outside_main() {
+  cd "$work/repo-outside"
+  prepare v1.0.5 "$outside"
+  reject 'must be reachable from the current main tip'
+}
+
+case_ci_runs() {
+  local change=$1
+  prepare v1.0.0 "$commit"
+  CI_RUNS=$(jq -c "$change" <<< "$success")
+  reject 'needs a successful CI run from a push to main in this repository'
+}
+
+run_case 'empty RELEASE_GPG_PUBLIC_KEYS' case_empty_keys
+run_case 'invalid RELEASE_GPG_PUBLIC_KEYS' case_invalid_keys
+run_case 'valid signed tag v1.0.0' case_valid_tag
+run_case 'valid signed tag v1.0.0 with peeled after' case_valid_peeled_after
+run_case 'push event mismatch' case_reject v1.0.0 "$commit" "$outside" 'does not match the push event'
+run_case 'event source commit mismatch' case_reject v1.0.0 "$outside" '' 'does not point to the event source commit'
+run_case 'unapproved signing key v1.0.1' case_reject v1.0.1 "$commit" '' 'not signed by an approved release key'
+run_case 'unsigned annotated tag v1.0.2' case_reject v1.0.2 "$commit" '' 'not signed by an approved release key'
+run_case 'lightweight tag v1.0.3' case_reject v1.0.3 "$commit" '' 'Expected an annotated release tag'
+run_case 'tag name mismatch v1.0.4' case_reject v1.0.4 "$commit" '' 'signed tag name differs from the pushed ref'
+run_case 'commit not reachable from main v1.0.5' case_outside_main
 for change in '.workflow_runs=[]' '.workflow_runs[].head_sha="different"' \
   '.workflow_runs[].head_branch="other"' '.workflow_runs[].event="pull_request"' \
   '.workflow_runs[].conclusion="failure"' '.workflow_runs[].head_repository.id=456'; do
-  CI_RUNS=$(jq -c "$change" <<< "$success")
-  reject 'needs a successful CI run from a push to main in this repository'
+  run_case "invalid CI runs ($change)" case_ci_runs "$change"
 done
-CI_RUNS=$success
-prepare v1.0.6 "$commit"
-reject 'No changelog section found for v1.0.6'
-prepare v1.0.7 "$commit"
-reject 'Changelog section for v1.0.7 is empty'
+run_case 'missing changelog section v1.0.6' case_reject v1.0.6 "$commit" '' 'No changelog section found for v1.0.6'
+run_case 'empty changelog section v1.0.7' case_reject v1.0.7 "$commit" '' 'Changelog section for v1.0.7 is empty'
+
+wait_cases
 printf '%s\n' 'Release tag checks passed'
