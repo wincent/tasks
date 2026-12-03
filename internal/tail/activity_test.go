@@ -29,7 +29,7 @@ func TestActivityTrackerEntries(t *testing.T) {
 		if err != nil {
 			t.Fatalf("decode %s: %v", line, err)
 		}
-		tracker.Apply(entry, fallback)
+		tracker.apply(entry, fallback)
 	}
 
 	assertActivity := func(t *testing.T, tracker *ActivityTracker, wantDesc string, wantAt time.Time) {
@@ -417,7 +417,7 @@ func TestActivityTrackerPollMatchesApply(t *testing.T) {
 		}
 
 		if raw, decErr := decode([]byte(line + "\n")); decErr == nil {
-			applyTracker.Apply(raw, fallback)
+			applyTracker.apply(raw, fallback)
 		}
 		wantAct, wantOK := applyTracker.Activity()
 
@@ -426,7 +426,7 @@ func TestActivityTrackerPollMatchesApply(t *testing.T) {
 			if len(preview) > 160 {
 				preview = preview[:160] + "..."
 			}
-			t.Fatalf("line %d (%s): Poll = (%+v, %v), Apply = (%+v, %v)", i, preview, gotAct, gotOK, wantAct, wantOK)
+			t.Fatalf("line %d (%s): Poll = (%+v, %v), apply = (%+v, %v)", i, preview, gotAct, gotOK, wantAct, wantOK)
 		}
 		if s.wantDesc != "" && gotAct.Description != s.wantDesc {
 			preview := line
@@ -804,7 +804,7 @@ func BenchmarkActivityTrackerPollLargeSession(b *testing.B) {
 				line, err := reader.ReadBytes('\n')
 				if len(line) > 0 && line[len(line)-1] == '\n' {
 					if entry, decErr := decode(line); decErr == nil {
-						tracker.Apply(entry, now)
+						tracker.apply(entry, now)
 					}
 				}
 				if err == io.EOF {
@@ -818,7 +818,7 @@ func BenchmarkActivityTrackerPollLargeSession(b *testing.B) {
 			act, ok := tracker.Activity()
 			if !ok || act.Description != "All checks passed." {
 				file.Close()
-				b.Fatalf("Apply = (%+v, %v)", act, ok)
+				b.Fatalf("apply = (%+v, %v)", act, ok)
 			}
 			if err := file.Close(); err != nil {
 				b.Fatal(err)

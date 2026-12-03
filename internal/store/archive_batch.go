@@ -8,10 +8,10 @@ import (
 	"github.com/wincent/tasks/internal/git"
 )
 
-// ScanArchiveCandidates requires a complete working set. Scan alone cannot
+// ScanArchiveCandidates requires a complete working set. scanFull alone cannot
 // distinguish missing checked-out files from tickets that never existed.
 func (store *Store) ScanArchiveCandidates(head git.ID) ([]Task, error) {
-	tasks, err := store.Scan(false)
+	tasks, err := store.scanFull(false)
 	if err != nil || store.Prospective() {
 		return tasks, err
 	}

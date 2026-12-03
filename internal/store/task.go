@@ -540,10 +540,10 @@ func Topic(content string) (string, error) {
 	return parseTopicHeader(header)
 }
 
-// TopicBytes reads the optional destination from raw task bytes without copying
+// topicBytes reads the optional destination from raw task bytes without copying
 // the full file into a string. An empty result means the repository's default
 // target branch.
-func TopicBytes(content []byte) (string, error) {
+func topicBytes(content []byte) (string, error) {
 	if hasMergeConflictBytes(content) {
 		return "", errors.New("unresolved merge conflict markers; resolve the task record first")
 	}
@@ -977,11 +977,11 @@ func (store *Store) ReadLatest() (Task, error) {
 	return store.read(latest, false, true)
 }
 
-func (store *Store) Scan(includeArchived bool) ([]Task, error) {
+func (store *Store) scanFull(includeArchived bool) ([]Task, error) {
 	return store.scan(includeArchived, true)
 }
 
-// ScanSummaries scans task metadata with the same strict validation as Scan
+// ScanSummaries scans task metadata with the same strict validation as scanFull
 // without retaining full Markdown Content on returned Task values.
 func (store *Store) ScanSummaries(includeArchived bool) ([]Task, error) {
 	return store.scan(includeArchived, false)

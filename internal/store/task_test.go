@@ -81,17 +81,17 @@ func TestScanIgnoresDotfiles(t *testing.T) {
 	}{{"checkout", false}, {"tree", true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := Store{Prefix: "EXAMPLE", Path: path, Repository: repo, prospective: tc.prospective, revision: revision}
-			tasks, err := store.Scan(true)
+			tasks, err := store.scanFull(true)
 			if err != nil || len(tasks) != 1 || tasks[0].Number != 1 {
-				t.Fatalf("Scan() found %d tasks, err = %v; want only EXAMPLE-1", len(tasks), err)
+				t.Fatalf("scanFull() found %d tasks, err = %v; want only EXAMPLE-1", len(tasks), err)
 			}
 		})
 	}
 
 	testutil.WriteFile(t, filepath.Join(path, "unexpected"), []byte("not a ticket\n"))
 	store := Store{Prefix: "EXAMPLE", Path: path}
-	if _, err := store.Scan(true); err == nil || !strings.Contains(err.Error(), "unexpected") {
-		t.Fatalf("Scan() error = %v; want a diagnostic for unexpected", err)
+	if _, err := store.scanFull(true); err == nil || !strings.Contains(err.Error(), "unexpected") {
+		t.Fatalf("scanFull() error = %v; want a diagnostic for unexpected", err)
 	}
 }
 
@@ -254,9 +254,9 @@ func TestScanCRLFTaskFiles(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := Store{Prefix: "EXAMPLE", Path: path, Repository: repo, prospective: tc.prospective, revision: tc.revision}
-			tasks, err := s.Scan(true)
+			tasks, err := s.scanFull(true)
 			if err != nil || len(tasks) != 1 || tasks[0].Number != 1 || tasks[0].Status != "open" {
-				t.Fatalf("Scan() = %+v, err = %v; want EXAMPLE-1 open", tasks, err)
+				t.Fatalf("scanFull() = %+v, err = %v; want EXAMPLE-1 open", tasks, err)
 			}
 			topic, err := Topic(tasks[0].Content)
 			if err != nil || topic != "feature/crlf" {
@@ -387,8 +387,8 @@ func TestReadRejectsInvalidCommittedTitle(t *testing.T) {
 					if _, err := s.ReadLatest(); err == nil || !strings.Contains(err.Error(), "invalid task title") {
 						t.Fatalf("ReadLatest() error = %v; want invalid task title", err)
 					}
-					if _, err := s.Scan(true); err == nil || !strings.Contains(err.Error(), "invalid task title") {
-						t.Fatalf("Scan() error = %v; want invalid task title", err)
+					if _, err := s.scanFull(true); err == nil || !strings.Contains(err.Error(), "invalid task title") {
+						t.Fatalf("scanFull() error = %v; want invalid task title", err)
 					}
 				})
 			}
@@ -805,13 +805,13 @@ func TestTitleHeaderAndStrictScan(t *testing.T) {
 			}{{"checkout", false, git.ID{}}, {"tree", true, revision}} {
 				t.Run(mode.name, func(t *testing.T) {
 					s := Store{Prefix: "EXAMPLE", Path: path, Repository: repo, prospective: mode.prospective, revision: mode.revision}
-					scanned, err := s.Scan(true)
+					scanned, err := s.scanFull(true)
 					if tc.wantScan == "" {
 						if err != nil || len(scanned) != 1 || scanned[0].Title != tc.wantTitle {
-							t.Fatalf("Scan() = (%+v, %v); want title %q", scanned, err, tc.wantTitle)
+							t.Fatalf("scanFull() = (%+v, %v); want title %q", scanned, err, tc.wantTitle)
 						}
 					} else if err == nil || !strings.Contains(err.Error(), tc.wantScan) || len(scanned) != 0 {
-						t.Fatalf("Scan() = (%+v, %v); want error containing %q", scanned, err, tc.wantScan)
+						t.Fatalf("scanFull() = (%+v, %v); want error containing %q", scanned, err, tc.wantScan)
 					}
 					for _, read := range []struct {
 						label string
@@ -939,17 +939,17 @@ func TestScanAndReadFilesystemEntriesRejectFIFOAndSymlinks(t *testing.T) {
 			if _, _, err := s.readFilesystemEntriesInfo(tc.dir); err == nil {
 				t.Fatalf("readFilesystemEntriesInfo(%q) succeeded, want error", tc.dir)
 			}
-			scanned, err := s.Scan(true)
+			scanned, err := s.scanFull(true)
 			if err == nil {
-				t.Fatalf("Scan(true) with %s succeeded (%+v), want error", tc.name, scanned)
+				t.Fatalf("scanFull(true) with %s succeeded (%+v), want error", tc.name, scanned)
 			}
 			for _, task := range scanned {
 				if task.Number == 98 || task.Number == 99 {
-					t.Fatalf("Scan(true) followed symlink into external task: %+v", task)
+					t.Fatalf("scanFull(true) followed symlink into external task: %+v", task)
 				}
 			}
 			if errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("Scan(true) with %s returned os.ErrNotExist: %v", tc.name, err)
+				t.Fatalf("scanFull(true) with %s returned os.ErrNotExist: %v", tc.name, err)
 			}
 		})
 	}
@@ -1528,15 +1528,15 @@ func TestScanSummariesMatchesScan(t *testing.T) {
 
 	assertParity := func(t *testing.T, label string, s Store, includeArchived bool) {
 		t.Helper()
-		full, fullErr := s.Scan(includeArchived)
+		full, fullErr := s.scanFull(includeArchived)
 		summary, summaryErr := s.ScanSummaries(includeArchived)
 		if (fullErr == nil) != (summaryErr == nil) || (fullErr != nil && fullErr.Error() != summaryErr.Error()) {
-			t.Fatalf("%s (includeArchived=%v): error mismatch:\n Scan          = %v\n ScanSummaries = %v", label, includeArchived, fullErr, summaryErr)
+			t.Fatalf("%s (includeArchived=%v): error mismatch:\n scanFull      = %v\n ScanSummaries = %v", label, includeArchived, fullErr, summaryErr)
 		}
 		want := make([]Task, len(full))
 		for i, task := range full {
 			if task.Content == "" {
-				t.Fatalf("%s (includeArchived=%v): Scan returned empty Content for %s", label, includeArchived, task.ID())
+				t.Fatalf("%s (includeArchived=%v): scanFull returned empty Content for %s", label, includeArchived, task.ID())
 			}
 			task.Content = ""
 			want[i] = task

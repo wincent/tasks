@@ -366,9 +366,9 @@ func TestSessionRenameTaskSlashFilenameValidation(t *testing.T) {
 		if !testutil.HasLiteralEntry(t, st.Path, encodedName) {
 			t.Fatalf("missing literal encoded file %q in %v", encodedName, literalDirNames(t, st.Path))
 		}
-		scanned, err := preview.Scan(true)
+		scanned, err := preview.scanFull(true)
 		if err != nil || len(scanned) != 1 || scanned[0].Title != slashTitle {
-			t.Fatalf("Scan() after slash rename = (%+v, %v); want title %q", scanned, err, slashTitle)
+			t.Fatalf("scanFull() after slash rename = (%+v, %v); want title %q", scanned, err, slashTitle)
 		}
 	})
 }

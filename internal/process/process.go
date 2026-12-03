@@ -122,21 +122,21 @@ func (Native) Run(ctx context.Context, command Command) Result {
 	return Result{code, err}
 }
 
-func Quote(value string) string {
+func quote(value string) string {
 	if value != "" && !strings.ContainsAny(value, " \t\r\n'\"\\$`;&|<>()*?![]{}~") {
 		return value
 	}
 	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
 }
-func Display(args []string) string {
+func display(args []string) string {
 	values := make([]string, len(args))
 	for i, arg := range args {
-		values[i] = Quote(arg)
+		values[i] = quote(arg)
 	}
 	return strings.Join(values, " ")
 }
 func Failure(command []string, result Result, stdout, stderr string) error {
-	parts := []string{fmt.Sprintf("Command failed (exit %d): %s", result.Code, Display(command))}
+	parts := []string{fmt.Sprintf("Command failed (exit %d): %s", result.Code, display(command))}
 	for i, value := range []string{stdout, stderr} {
 		if strings.TrimSpace(value) != "" {
 			parts = append(parts, []string{"stdout:\n", "stderr:\n"}[i]+strings.TrimSpace(value))

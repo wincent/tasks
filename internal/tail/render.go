@@ -13,9 +13,9 @@ import (
 	"github.com/wincent/tasks/internal/terminal"
 )
 
-const HistoryLines = 40
+const historyLines = 40
 
-type Renderer struct{ Color bool }
+type renderer struct{ color bool }
 
 func Safe(value any) string {
 	var text string
@@ -34,23 +34,23 @@ func Safe(value any) string {
 		return -1
 	}, text)
 }
-func (r Renderer) paintSafe(text, code string) string {
-	if r.Color {
+func (r renderer) paintSafe(text, code string) string {
+	if r.color {
 		return "\x1b[" + code + "m" + text + "\x1b[0m"
 	}
 	return text
 }
-func (r Renderer) paint(value any, code string) string {
+func (r renderer) paint(value any, code string) string {
 	return r.paintSafe(Safe(value), code)
 }
-func (r Renderer) heading(label, code string) string { return r.paint("["+label+"]", code) }
+func (r renderer) heading(label, code string) string { return r.paint("["+label+"]", code) }
 
 var markdownHeading = regexp.MustCompile(`^#{1,6} `)
 var markdownInline = regexp.MustCompile("(`[^`\n]+`|\\*\\*[^*\n]+\\*\\*)")
 
-func (r Renderer) markdown(value any) string {
+func (r renderer) markdown(value any) string {
 	text := Safe(value)
-	if !r.Color {
+	if !r.color {
 		return text
 	}
 	lines := strings.Split(text, "\n")
@@ -75,7 +75,7 @@ func (r Renderer) markdown(value any) string {
 	}
 	return strings.Join(lines, "\n")
 }
-func (r Renderer) preview(text string) string {
+func (r renderer) preview(text string) string {
 	if strings.IndexByte(text, 0x1b) >= 0 {
 		text = terminal.Plain(text)
 	}
@@ -110,7 +110,7 @@ func value(object map[string]any, key, fallback string) string {
 	}
 	return fallback
 }
-func (r Renderer) tool(block map[string]any) string {
+func (r renderer) tool(block map[string]any) string {
 	name := value(block, "name", "?")
 	arguments := block["arguments"]
 	if arguments == nil {
@@ -147,7 +147,7 @@ func (r Renderer) tool(block map[string]any) string {
 	}
 	return r.heading("tool "+name+suffix, "1;33")
 }
-func (r Renderer) content(content any, markdown bool) string {
+func (r renderer) content(content any, markdown bool) string {
 	render := Safe
 	if markdown {
 		render = r.markdown
@@ -202,7 +202,7 @@ func truth(value any) bool {
 	}
 }
 func displayed(entry map[string]any) bool { v, ok := entry["display"]; return !ok || truth(v) }
-func (r Renderer) body(entry map[string]any) string {
+func (r renderer) body(entry map[string]any) string {
 	switch entry["type"] {
 	case "message":
 		message, ok := entry["message"].(map[string]any)
@@ -269,7 +269,7 @@ func (r Renderer) body(entry map[string]any) string {
 	}
 	return ""
 }
-func (r Renderer) Entry(value any) string {
+func (r renderer) entry(value any) string {
 	entry, ok := value.(map[string]any)
 	if !ok {
 		return ""
