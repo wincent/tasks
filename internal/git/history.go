@@ -476,7 +476,7 @@ static int task_tree_changes(git_repository *repo,
 
 		int raw_rc = history_tree_changes_raw(&buf, a_data, a_len, b_data, b_len);
 
-		if (raw_rc == 0 || raw_rc == 1) {
+		if (raw_rc == 0) {
 			// Insert after first, then before, so before (the parent tree
 			// typically needed as after on the next edge) sits at MRU.
 			if (after_owned) {
@@ -485,16 +485,11 @@ static int task_tree_changes(git_repository *repo,
 			if (before_owned) {
 				task_raw_tree_cache_put(cache, before_id, before_obj);
 			}
-			if (raw_rc == 0) {
-				*out_changes = buf.items;
-				*out_count = buf.count;
-				*out_names = buf.names;
-				*out_names_len = buf.names_len;
-				*out_complete = 1;
-				return 0;
-			}
-			history_tree_change_buf_free(&buf);
-			*out_complete = 0;
+			*out_changes = buf.items;
+			*out_count = buf.count;
+			*out_names = buf.names;
+			*out_names_len = buf.names_len;
+			*out_complete = 1;
 			return 0;
 		}
 		if (after_owned) {
@@ -504,6 +499,9 @@ static int task_tree_changes(git_repository *repo,
 			git_odb_object_free(before_obj);
 		}
 		history_tree_change_buf_free(&buf);
+		if (raw_rc == 1) {
+			return 0;
+		}
 		if (raw_rc == 2) {
 			return 1;
 		}
@@ -563,10 +561,24 @@ func (r *Repository) closeRawTreeCache() {
 	}
 }
 
+// rawTreeCacheLen reports the number of cached objects for tests.
+func (r *Repository) rawTreeCacheLen() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cache := (*C.task_raw_tree_cache)(r.rawTreeCache)
+	if cache == nil {
+		return 0
+	}
+	return int(cache.count)
+}
+
 // TreeChanges compares two tree objects by entry, without descending into
 // subtrees. Zero IDs denote absent trees; zero entries denote absent paths.
 // If more than limit entries changed, complete is false and no changes are
 // returned. Equal IDs need no comparison or object read.
+//
+// The raw-object fast path can skip identical prefixes and suffixes and stop
+// at the limit, so it may not detect corruption in unparsed entries.
 func (r *Repository) TreeChanges(before, after ID, limit int) (changes []TreeChange, complete bool, err error) {
 	return r.treeChanges(before, after, limit, false)
 }
