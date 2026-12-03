@@ -1404,10 +1404,7 @@ func TestCheckCleanBatchParityAndIsolation(t *testing.T) {
 	if err := os.MkdirAll(storageHidden, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(storageHidden, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(storageHidden, 0700) })
+	testutil.RequireUnreadableDir(t, storageHidden)
 
 	selected := []string{
 		"EXAMPLE-1 Clean.md",

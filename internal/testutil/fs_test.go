@@ -2,6 +2,7 @@ package testutil
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -110,5 +111,85 @@ func TestSettledAfter(t *testing.T) {
 	gotFuture := SettledAfter(info, margin)
 	if !gotFuture.After(info.ModTime().Add(margin)) {
 		t.Fatalf("SettledAfter(future) = %v, want after %v", gotFuture, info.ModTime().Add(margin))
+	}
+}
+
+func TestRequireUnreadableDir(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	dirA := filepath.Join(base, "a")
+	dirB := filepath.Join(base, "b")
+	for _, dir := range []string{dirA, dirB} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		WriteFile(t, filepath.Join(dir, "secret.txt"), []byte("hidden\n"))
+	}
+
+	t.Run("chmods to 000 and restores on cleanup", func(t *testing.T) {
+		RequireUnreadableDir(t, dirA, dirB)
+		for _, dir := range []string{dirA, dirB} {
+			info, err := os.Stat(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if perm := info.Mode().Perm(); perm != 0 {
+				t.Fatalf("%s perm = %#o, want 0", dir, perm)
+			}
+			if _, err := os.ReadDir(dir); !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("ReadDir(%q) = %v, want permission error", dir, err)
+			}
+		}
+	})
+
+	for _, dir := range []string{dirA, dirB} {
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o755 {
+			t.Fatalf("restored %s perm = %#o, want 0755", dir, perm)
+		}
+		if _, err := os.ReadDir(dir); err != nil {
+			t.Fatalf("ReadDir(%q) after cleanup: %v", dir, err)
+		}
+	}
+}
+
+func TestRequireUnreadableFile(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	fileA := filepath.Join(base, "a.txt")
+	fileB := filepath.Join(base, "b.txt")
+	WriteFile(t, fileA, []byte("alpha\n"))
+	WriteFile(t, fileB, []byte("beta\n"))
+
+	t.Run("chmods to 000 and restores on cleanup", func(t *testing.T) {
+		RequireUnreadableFile(t, fileA, fileB)
+		for _, file := range []string{fileA, fileB} {
+			info, err := os.Stat(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if perm := info.Mode().Perm(); perm != 0 {
+				t.Fatalf("%s perm = %#o, want 0", file, perm)
+			}
+			if _, err := os.ReadFile(file); !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("ReadFile(%q) = %v, want permission error", file, err)
+			}
+		}
+	})
+
+	for _, file := range []string{fileA, fileB} {
+		info, err := os.Stat(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("restored %s perm = %#o, want 0600", file, perm)
+		}
+		if _, err := os.ReadFile(file); err != nil {
+			t.Fatalf("ReadFile(%q) after cleanup: %v", file, err)
+		}
 	}
 }

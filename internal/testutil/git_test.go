@@ -2,9 +2,13 @@ package testutil
 
 import (
 	"bytes"
+	"compress/zlib"
 	"crypto/sha1"
 	"encoding/binary"
+	"encoding/hex"
+	"io"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -57,5 +61,82 @@ func TestWriteGitIndex(t *testing.T) {
 	sum := sha1.Sum(raw[:len(raw)-20])
 	if !bytes.Equal(raw[len(raw)-20:], sum[:]) {
 		t.Fatal("index SHA-1 trailer mismatch")
+	}
+}
+
+func TestWriteLooseTag(t *testing.T) {
+	t.Parallel()
+	dir := TempDir(t)
+	RunGit(t, dir, "init", "-b", "main")
+	commonDir := filepath.Join(dir, ".git")
+
+	var target [20]byte
+	for i := range target {
+		target[i] = byte(i + 1)
+	}
+	id := WriteLooseTag(t, commonDir, target, "commit", "v1.0")
+	idHex := hex.EncodeToString(id[:])
+
+	objectPath := filepath.Join(commonDir, "objects", idHex[:2], idHex[2:])
+	zr, err := zlib.NewReader(bytes.NewReader(ReadFile(t, objectPath)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := zr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := sha1.Sum(raw); got != id {
+		t.Fatalf("object sha1 = %x, want %x", got, id)
+	}
+	if !bytes.HasPrefix(raw, []byte("tag ")) {
+		t.Fatalf("unexpected loose object header: %q", raw)
+	}
+
+	if typ := RunGit(t, dir, "cat-file", "-t", idHex); typ != "tag" {
+		t.Fatalf("git cat-file -t = %q, want tag", typ)
+	}
+	pretty := RunGit(t, dir, "cat-file", "-p", idHex)
+	for _, want := range []string{
+		"object " + hex.EncodeToString(target[:]),
+		"type commit",
+		"tag v1.0",
+	} {
+		if !strings.Contains(pretty, want) {
+			t.Fatalf("git cat-file -p missing %q:\n%s", want, pretty)
+		}
+	}
+}
+
+func TestWriteLooseRef(t *testing.T) {
+	t.Parallel()
+	dir := TempDir(t)
+	RunGit(t, dir, "init", "-b", "main")
+	commonDir := filepath.Join(dir, ".git")
+
+	oid := strings.Repeat("a", 40)
+	WriteLooseRef(t, commonDir, "refs/remotes/origin/main", oid)
+	gotDirect := string(ReadFile(t, filepath.Join(commonDir, "refs", "remotes", "origin", "main")))
+	if gotDirect != oid+"\n" {
+		t.Fatalf("direct ref content = %q, want %q", gotDirect, oid+"\n")
+	}
+
+	WriteLooseRef(t, commonDir, "refs/heads/alias", "ref: refs/heads/main")
+	gotSym := string(ReadFile(t, filepath.Join(commonDir, "refs", "heads", "alias")))
+	if gotSym != "ref: refs/heads/main\n" {
+		t.Fatalf("symbolic ref content = %q, want %q", gotSym, "ref: refs/heads/main\n")
+	}
+	if got := RunGit(t, dir, "symbolic-ref", "refs/heads/alias"); got != "refs/heads/main" {
+		t.Fatalf("git symbolic-ref = %q, want refs/heads/main", got)
+	}
+
+	// Trailing newline is not doubled when already present.
+	WriteLooseRef(t, commonDir, "refs/heads/already-terminated", oid+"\n")
+	gotTerminated := string(ReadFile(t, filepath.Join(commonDir, "refs", "heads", "already-terminated")))
+	if gotTerminated != oid+"\n" {
+		t.Fatalf("terminated ref content = %q, want %q", gotTerminated, oid+"\n")
 	}
 }

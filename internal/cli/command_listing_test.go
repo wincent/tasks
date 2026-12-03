@@ -436,14 +436,8 @@ func TestListingScopesStatusAndSkipsStatusWhenEmpty(t *testing.T) {
 			t.Fatal(err)
 		}
 		testutil.WriteFile(t, filepath.Join(dir, "hidden.txt"), []byte("hidden\n"))
-		if err := os.Chmod(dir, 0); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { os.Chmod(dir, 0700) })
 	}
-	if _, err := os.ReadDir(storageSecret); err == nil {
-		t.Skip("host can read mode-000 directories; unreadable-directory scoping cannot be exercised")
-	}
+	testutil.RequireUnreadableDir(t, storageSecret, archiveSecret)
 
 	// Dirty the root task and add an untracked root task; non-archived listing
 	// skips storage/ and archive/ while still displaying (M) and (?) markers.
@@ -554,14 +548,8 @@ func TestListWideSelectionPreservesMarkersAndStorageExclusion(t *testing.T) {
 			t.Fatal(err)
 		}
 		testutil.WriteFile(t, filepath.Join(dir, "hidden.txt"), []byte("hidden\n"))
-		if err := os.Chmod(dir, 0); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { os.Chmod(dir, 0700) })
 	}
-	if _, err := os.ReadDir(storageSecret); err == nil {
-		t.Skip("host can read mode-000 directories; unreadable-directory scoping cannot be exercised")
-	}
+	testutil.RequireUnreadableDir(t, storageSecret, archiveSecret)
 
 	dirtyRoot := filepath.Join(tasks.Path, "EXAMPLE-5 Open 5.md")
 	testutil.WriteFile(t, dirtyRoot, []byte(string(testutil.ReadFile(t, dirtyRoot))+"\nlocal edit\n"))

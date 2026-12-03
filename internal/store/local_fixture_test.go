@@ -73,13 +73,7 @@ func copyFixtureTasks(t *testing.T, source, target *git.Repository) git.ID {
 	}
 	// Seed an already-fetched loose ref, not a task publication. The runtime
 	// transaction API deliberately restricts publication to local branches.
-	trackingPath := filepath.Join(to.CommonDir, filepath.FromSlash(tracking))
-	if err := os.MkdirAll(filepath.Dir(trackingPath), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(trackingPath, []byte(ref.ID.String()+"\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteLooseRef(t, to.CommonDir, tracking, ref.ID.String())
 	if actual, err := target.Reference(tracking); err != nil || actual.ID != ref.ID {
 		t.Fatalf("fixture tracking reference: %+v %v", actual, err)
 	}

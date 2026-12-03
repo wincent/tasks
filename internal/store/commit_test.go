@@ -507,14 +507,8 @@ func TestCleanSelectedScopedToRequestedPaths(t *testing.T) {
 			t.Fatal(err)
 		}
 		testutil.WriteFile(t, filepath.Join(dir, "hidden.txt"), []byte("hidden"))
-		if err := os.Chmod(dir, 0); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { os.Chmod(dir, 0700) })
 	}
-	if _, err := os.ReadDir(storageSecret); err == nil {
-		t.Skip("host can read mode-000 directories; unreadable-directory scoping cannot be exercised")
-	}
+	testutil.RequireUnreadableDir(t, storageSecret, archiveSecret)
 
 	// Unrelated dirty and index-flagged tickets must not block committing first.
 	testutil.WriteFile(t, filepath.Join(tasks.Path, second), []byte("# EXAMPLE-2: Second\n\nStatus: done\n"))

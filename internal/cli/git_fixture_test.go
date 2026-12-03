@@ -93,20 +93,12 @@ func fixtureHasBranch(t *testing.T, repo *git.Repository, name string) bool {
 // and detached HEAD, so write the loose ref directly for tags and tracking refs.
 func writeFixtureLooseRef(t *testing.T, repo *git.Repository, name string, id git.ID) {
 	t.Helper()
-	path := filepath.Join(fixturePaths(t, repo).CommonDir, filepath.FromSlash(name))
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		t.Fatal(err)
-	}
-	testutil.WriteFile(t, path, []byte(id.String()+"\n"))
+	testutil.WriteLooseRef(t, fixturePaths(t, repo).CommonDir, name, id.String())
 }
 
 func writeFixtureSymbolicRef(t *testing.T, repo *git.Repository, name, target string) {
 	t.Helper()
-	path := filepath.Join(fixturePaths(t, repo).CommonDir, filepath.FromSlash(name))
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		t.Fatal(err)
-	}
-	testutil.WriteFile(t, path, []byte("ref: "+target+"\n"))
+	testutil.WriteLooseRef(t, fixturePaths(t, repo).CommonDir, name, "ref: "+target)
 }
 
 func setFixtureConfig(t *testing.T, repo *git.Repository, key, value string) {

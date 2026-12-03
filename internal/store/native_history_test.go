@@ -2,9 +2,6 @@ package store
 
 import (
 	"bytes"
-	"compress/zlib"
-	"crypto/sha1"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -192,28 +189,6 @@ func TestEnsureObstructionAndFreshRevalidation(t *testing.T) {
 	})
 }
 
-func writeLooseTagObject(t *testing.T, commonDir string, target git.ID, targetType, name string) git.ID {
-	t.Helper()
-	body := fmt.Sprintf("object %s\ntype %s\ntag %s\ntagger Test <test@example.invalid> 1700000000 +0000\n\nannotated tag\n", target, targetType, name)
-	raw := append([]byte(fmt.Sprintf("tag %d\x00", len(body))), body...)
-	id := git.ID(sha1.Sum(raw))
-	hex := id.String()
-	objectPath := filepath.Join(commonDir, "objects", hex[:2], hex[2:])
-	if err := os.MkdirAll(filepath.Dir(objectPath), 0700); err != nil {
-		t.Fatal(err)
-	}
-	var compressed bytes.Buffer
-	zw := zlib.NewWriter(&compressed)
-	if _, err := zw.Write(raw); err != nil {
-		t.Fatal(err)
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	testutil.WriteFile(t, objectPath, compressed.Bytes())
-	return id
-}
-
 func TestNumberingPeelsDirectRefsAndResolvesSymbolicRefs(t *testing.T) {
 	t.Parallel()
 	repo := emptyRepository(t)
@@ -249,16 +224,8 @@ func TestNumberingPeelsDirectRefsAndResolvesSymbolicRefs(t *testing.T) {
 	if err := repo.SetLocalConfig("remote.sym.url", "https://example.invalid/sym.git"); err != nil {
 		t.Fatal(err)
 	}
-	tagID := writeLooseTagObject(t, paths.CommonDir, commit41, "commit", "tasks-tag")
-	writeLooseRef := func(name, content string) {
-		t.Helper()
-		full := filepath.Join(paths.CommonDir, filepath.FromSlash(name))
-		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
-			t.Fatal(err)
-		}
-		testutil.WriteFile(t, full, []byte(content+"\n"))
-	}
-	writeLooseRef("refs/remotes/tagged/tasks", tagID.String())
+	tagID := git.ID(testutil.WriteLooseTag(t, paths.CommonDir, commit41, "commit", "tasks-tag"))
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/remotes/tagged/tasks", tagID.String())
 
 	withSession(t, repo, func(s *Session) {
 		n, err := s.NextTaskNumber("EXAMPLE")
@@ -268,7 +235,7 @@ func TestNumberingPeelsDirectRefsAndResolvesSymbolicRefs(t *testing.T) {
 	})
 
 	gittest.PublishRef(t, repo, "refs/heads/sym-target", commit57, git.ID{})
-	writeLooseRef("refs/remotes/sym/tasks", "ref: refs/heads/sym-target")
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/remotes/sym/tasks", "ref: refs/heads/sym-target")
 
 	withSession(t, repo, func(s *Session) {
 		n, err := s.NextTaskNumber("EXAMPLE")
@@ -278,7 +245,7 @@ func TestNumberingPeelsDirectRefsAndResolvesSymbolicRefs(t *testing.T) {
 	})
 
 	// Direct ref pointing to a non-commit (blob) must still fail.
-	writeLooseRef("refs/remotes/tagged/tasks", blob.String())
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/remotes/tagged/tasks", blob.String())
 	withSession(t, repo, func(s *Session) {
 		if _, err := s.NextTaskNumber("EXAMPLE"); err == nil {
 			t.Fatal("expected error for direct ref pointing to blob")

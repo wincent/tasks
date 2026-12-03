@@ -2,9 +2,14 @@ package testutil
 
 import (
 	"bytes"
+	"compress/zlib"
 	"crypto/sha1"
 	"encoding/binary"
+	"encoding/hex"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -111,4 +116,42 @@ func WriteGitIndex(t testing.TB, path string, entries []GitIndexEntry) {
 	checksum := sha1.Sum(data.Bytes())
 	data.Write(checksum[:])
 	WriteFile(t, path, data.Bytes())
+}
+
+// WriteLooseTag writes an annotated Git tag loose object under commonDir
+// targeting target (with Git object type targetType) and returns its SHA-1 ID.
+func WriteLooseTag(t testing.TB, commonDir string, target [20]byte, targetType, name string) [20]byte {
+	t.Helper()
+	body := fmt.Sprintf("object %s\ntype %s\ntag %s\ntagger Test <test@example.invalid> 1700000000 +0000\n\nannotated tag\n", hex.EncodeToString(target[:]), targetType, name)
+	raw := append([]byte(fmt.Sprintf("tag %d\x00", len(body))), body...)
+	id := sha1.Sum(raw)
+	idHex := hex.EncodeToString(id[:])
+	objectPath := filepath.Join(commonDir, "objects", idHex[:2], idHex[2:])
+	if err := os.MkdirAll(filepath.Dir(objectPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var compressed bytes.Buffer
+	zw := zlib.NewWriter(&compressed)
+	if _, err := zw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	WriteFile(t, objectPath, compressed.Bytes())
+	return id
+}
+
+// WriteLooseRef writes a loose Git reference at name under commonDir, creating
+// any missing parent directories and ensuring a trailing newline.
+func WriteLooseRef(t testing.TB, commonDir, name, content string) {
+	t.Helper()
+	full := filepath.Join(commonDir, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(content, "\n") {
+		content += "\n"
+	}
+	WriteFile(t, full, []byte(content))
 }

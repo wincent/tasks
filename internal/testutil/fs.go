@@ -1,6 +1,7 @@
 package testutil
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,4 +104,64 @@ func SettledAfter(info os.FileInfo, margin time.Duration) time.Time {
 		base = info.ModTime()
 	}
 	return base.Add(margin + time.Second)
+}
+
+// RequireUnreadableDir removes all permissions from each directory, registers
+// a cleanup to restore mode 0755, and skips t if the host can still read
+// mode-000 directories (for example, when running with root capabilities).
+func RequireUnreadableDir(t testing.TB, dirs ...string) {
+	t.Helper()
+	if len(dirs) == 0 {
+		t.Fatal("RequireUnreadableDir requires at least one directory")
+	}
+	for _, dir := range dirs {
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.IsDir() {
+			t.Fatalf("RequireUnreadableDir: %q is not a directory", dir)
+		}
+		if err := os.Chmod(dir, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	}
+	for _, dir := range dirs {
+		if _, err := os.ReadDir(dir); err == nil {
+			t.Skip("host can read mode-000 directories; unreadable-directory behavior cannot be exercised")
+		} else if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("RequireUnreadableDir: probing %q: %v", dir, err)
+		}
+	}
+}
+
+// RequireUnreadableFile removes all permissions from each file, registers a
+// cleanup to restore mode 0600, and skips t if the host can still read
+// mode-000 files (for example, when running with root capabilities).
+func RequireUnreadableFile(t testing.TB, files ...string) {
+	t.Helper()
+	if len(files) == 0 {
+		t.Fatal("RequireUnreadableFile requires at least one file")
+	}
+	for _, file := range files {
+		info, err := os.Stat(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.IsDir() {
+			t.Fatalf("RequireUnreadableFile: %q is a directory", file)
+		}
+		if err := os.Chmod(file, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(file, 0o600) })
+	}
+	for _, file := range files {
+		if _, err := os.ReadFile(file); err == nil {
+			t.Skip("host can read mode-000 files; unreadable-file behavior cannot be exercised")
+		} else if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("RequireUnreadableFile: probing %q: %v", file, err)
+		}
+	}
 }

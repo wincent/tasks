@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"unsafe"
+
+	"github.com/wincent/tasks/internal/testutil"
 )
 
 func writeLooseObject(t *testing.T, commonDir, kind string, body []byte) ID {
@@ -304,7 +306,7 @@ func TestTreeChangesFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tagID := writeLooseTag(t, paths.CommonDir, commitID, "commit", "v1")
+	tagID := ID(testutil.WriteLooseTag(t, paths.CommonDir, commitID, "commit", "v1"))
 	missingID := ID{0xde, 0xad, 0xbe, 0xef}
 
 	// Non-tree objects and missing objects must fall back and match git_tree_lookup errors.

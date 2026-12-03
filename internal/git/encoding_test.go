@@ -456,26 +456,18 @@ func TestNativeEncodingWorktreePreflightSkipsUnattributedFiles(t *testing.T) {
 	}
 
 	// Unattributed and UTF-8 worktree files must not be read.
-	for _, name := range []string{"plain.txt", "utf8.txt", "unset.txt"} {
-		full := filepath.Join(root, name)
-		if err := os.Chmod(full, 0); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { os.Chmod(full, 0600) })
-	}
-	if _, err := os.ReadFile(filepath.Join(root, "plain.txt")); err == nil {
-		t.Skip("host can read mode-000 files; unreadable-file behavior cannot be exercised")
-	}
+	testutil.RequireUnreadableFile(t,
+		filepath.Join(root, "plain.txt"),
+		filepath.Join(root, "utf8.txt"),
+		filepath.Join(root, "unset.txt"),
+	)
 	if err := repo.ValidateWorktreePaths([]string{"plain.txt", "utf8.txt", "unset.txt"}); err != nil {
 		t.Fatalf("preflight read unattributed/UTF-8 worktree file: %v", err)
 	}
 
 	// Encoded worktree file must still be read and fail when unreadable.
 	encodedPath := filepath.Join(root, "encoded.txt")
-	if err := os.Chmod(encodedPath, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(encodedPath, 0600) })
+	testutil.RequireUnreadableFile(t, encodedPath)
 	if err := repo.ValidateWorktreePaths([]string{"encoded.txt"}); err == nil {
 		t.Fatal("expected unreadable encoded worktree file to fail")
 	}

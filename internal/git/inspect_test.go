@@ -2,8 +2,6 @@ package git
 
 import (
 	"bytes"
-	"compress/zlib"
-	"crypto/sha1"
 	"errors"
 	"fmt"
 	"os"
@@ -77,28 +75,6 @@ func TestHeadAndRevisionResolution(t *testing.T) {
 	}
 }
 
-func writeLooseTag(t *testing.T, commonDir string, target ID, targetType, name string) ID {
-	t.Helper()
-	body := fmt.Sprintf("object %s\ntype %s\ntag %s\ntagger Test <test@example.invalid> 1700000000 +0000\n\nannotated tag\n", target, targetType, name)
-	raw := append([]byte(fmt.Sprintf("tag %d\x00", len(body))), body...)
-	id := ID(sha1.Sum(raw))
-	hex := id.String()
-	objectPath := filepath.Join(commonDir, "objects", hex[:2], hex[2:])
-	if err := os.MkdirAll(filepath.Dir(objectPath), 0700); err != nil {
-		t.Fatal(err)
-	}
-	var compressed bytes.Buffer
-	zw := zlib.NewWriter(&compressed)
-	if _, err := zw.Write(raw); err != nil {
-		t.Fatal(err)
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	testutil.WriteFile(t, objectPath, compressed.Bytes())
-	return id
-}
-
 func TestPeelCommit(t *testing.T) {
 	t.Parallel()
 	r, _ := fixture(t, false)
@@ -118,9 +94,9 @@ func TestPeelCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tagToCommit := writeLooseTag(t, paths.CommonDir, commitID, "commit", "v1")
-	nestedTag := writeLooseTag(t, paths.CommonDir, tagToCommit, "tag", "v1-nested")
-	tagToBlob := writeLooseTag(t, paths.CommonDir, blob, "blob", "blob-tag")
+	tagToCommit := ID(testutil.WriteLooseTag(t, paths.CommonDir, commitID, "commit", "v1"))
+	nestedTag := ID(testutil.WriteLooseTag(t, paths.CommonDir, tagToCommit, "tag", "v1-nested"))
+	tagToBlob := ID(testutil.WriteLooseTag(t, paths.CommonDir, blob, "blob", "blob-tag"))
 
 	for name, input := range map[string]ID{
 		"commit":     commitID,
@@ -297,15 +273,6 @@ func TestReferencesGlobEscapingAndNamespaceFiltering(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	writeLooseRef := func(name, content string) {
-		t.Helper()
-		full := filepath.Join(paths.CommonDir, filepath.FromSlash(name))
-		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
-			t.Fatal(err)
-		}
-		testutil.WriteFile(t, full, []byte(content+"\n"))
-	}
-
 	// Standard refs across multiple namespaces, plus valid branch names with ']'.
 	publish(t, r, "refs/heads/main", first, ID{})
 	publish(t, r, "refs/heads/main-extra", second, ID{})
@@ -314,24 +281,24 @@ func TestReferencesGlobEscapingAndNamespaceFiltering(t *testing.T) {
 	publish(t, r, "refs/heads/dir]name/branch", first, ID{})
 	publish(t, r, "refs/heads/Feature/branch", second, ID{})
 	publish(t, r, "refs/heads/Upper", first, ID{})
-	writeLooseRef("refs/tags/v1", first.String())
-	writeLooseRef("refs/tags/main", second.String())
-	writeLooseRef("refs/remotes/origin/main", second.String())
-	writeLooseRef("refs/heads/alias", "ref: refs/heads/main")
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/tags/v1", first.String())
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/tags/main", second.String())
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/remotes/origin/main", second.String())
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/heads/alias", "ref: refs/heads/main")
 
 	// Loose refs containing glob metacharacters alongside lookalikes that an
 	// unescaped wildmatch glob would match.
-	writeLooseRef("refs/heads/star*ref", first.String())
-	writeLooseRef("refs/heads/starXref", second.String())
-	writeLooseRef("refs/heads/q?ref", first.String())
-	writeLooseRef("refs/heads/qXref", second.String())
-	writeLooseRef("refs/heads/class[ab]ref", first.String())
-	writeLooseRef("refs/heads/classaref", second.String())
-	writeLooseRef("refs/heads/classbref", second.String())
-	writeLooseRef("refs/heads/dir[1]/branch", first.String())
-	writeLooseRef("refs/heads/dir1/branch", second.String())
-	writeLooseRef("refs/heads/bs\\ref", first.String())
-	writeLooseRef("refs/heads/bsref", second.String())
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/heads/star*ref", first.String())
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/heads/starXref", second.String())
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/heads/q?ref", first.String())
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/heads/qXref", second.String())
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/heads/class[ab]ref", first.String())
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/heads/classaref", second.String())
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/heads/classbref", second.String())
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/heads/dir[1]/branch", first.String())
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/heads/dir1/branch", second.String())
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/heads/bs\\ref", first.String())
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/heads/bsref", second.String())
 
 	// Packed refs across namespaces, including a metacharacter in the name.
 	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "packed-refs"), []byte(
@@ -472,24 +439,15 @@ func TestReferenceExactMatchingPackedAndCaseSensitivity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	writeLooseRef := func(name, content string) {
-		t.Helper()
-		full := filepath.Join(paths.CommonDir, filepath.FromSlash(name))
-		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
-			t.Fatal(err)
-		}
-		testutil.WriteFile(t, full, []byte(content+"\n"))
-	}
-
 	publish(t, r, "refs/heads/main", first, ID{})
 	publish(t, r, "refs/heads/Upper", first, ID{})
 	publish(t, r, "refs/heads/Feature/Auth", second, ID{})
 	publish(t, r, "refs/heads/team/area/sub", first, ID{})
 	publish(t, r, "refs/heads/dir]name/branch", second, ID{})
 	publish(t, r, "refs/heads/override/branch", second, ID{})
-	writeLooseRef("refs/heads/Alias", "ref: refs/heads/main")
-	writeLooseRef("refs/heads/Shadow/Branch", second.String())
-	writeLooseRef("refs/heads/Shadow/Same", first.String())
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/heads/Alias", "ref: refs/heads/main")
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/heads/Shadow/Branch", second.String())
+	testutil.WriteLooseRef(t, paths.CommonDir, "refs/heads/Shadow/Same", first.String())
 
 	// Packed-only refs plus entries shadowed by loose refs.
 	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "packed-refs"), []byte(
@@ -1790,13 +1748,7 @@ func TestStatusIncludesUnreadableTrackedContent(t *testing.T) {
 	if err != nil || len(readable) != 1 || readable[0].Status != WorktreeModified {
 		t.Fatalf("readable fixture status: %+v %v", readable, err)
 	}
-	if err := os.Chmod(path, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(path, 0600) })
-	if _, err := os.ReadFile(path); err == nil {
-		t.Skip("host can read mode-000 files; unreadable-file behavior cannot be exercised")
-	}
+	testutil.RequireUnreadableFile(t, path)
 	changes, err := r.Status(false)
 	if err != nil {
 		// Some native diff paths return a file-access error instead of a
@@ -1822,13 +1774,7 @@ func TestStatusRejectsUnreadableDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	testutil.WriteFile(t, filepath.Join(path, "precious"), []byte("local data"))
-	if err := os.Chmod(path, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(path, 0700) })
-	if _, err := os.ReadDir(path); err == nil {
-		t.Skip("host can read mode-000 directories; unreadable-directory behavior cannot be exercised")
-	}
+	testutil.RequireUnreadableDir(t, path)
 	if changes, err := r.Status(false); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("unreadable directory omitted: %+v %v", changes, err)
 	}
@@ -1876,10 +1822,7 @@ func TestStatusRejectsUnreadableDirectory(t *testing.T) {
 	checkoutInitial(t, r, nested)
 	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("hidden/\ndeep/\n"))
 	deepSub := filepath.Join(root, "deep", "sub")
-	if err := os.Chmod(deepSub, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(deepSub, 0700) })
+	testutil.RequireUnreadableDir(t, deepSub)
 	if changes, err := r.Status(false); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("unreadable tracked nested directory omitted: %+v %v", changes, err)
 	}
@@ -2090,13 +2033,7 @@ func TestStatusPathsUnreadableDirectoriesAndFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	testutil.WriteFile(t, filepath.Join(unrelated, "blob"), []byte("hidden"))
-	if err := os.Chmod(unrelated, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(unrelated, 0700) })
-	if _, err := os.ReadDir(unrelated); err == nil {
-		t.Skip("host can read mode-000 directories; unreadable-directory behavior cannot be exercised")
-	}
+	testutil.RequireUnreadableDir(t, unrelated)
 
 	if changes, err := r.StatusPaths([]string{"content.txt"}, true); err != nil || len(changes) != 0 {
 		t.Fatalf("unrelated unreadable directory broke scoped status: %+v %v", changes, err)
@@ -2108,10 +2045,7 @@ func TestStatusPathsUnreadableDirectoriesAndFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	testutil.WriteFile(t, filepath.Join(hidden, "precious"), []byte("local"))
-	if err := os.Chmod(hidden, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(hidden, 0700) })
+	testutil.RequireUnreadableDir(t, hidden)
 
 	if changes, err := r.StatusPaths([]string{"hidden/precious"}, false); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("unreadable parent directory omitted: %+v %v", changes, err)
@@ -2190,10 +2124,7 @@ func TestStatusPathsUnreadableDirectoriesAndFiles(t *testing.T) {
 	checkoutInitial(t, r, nested)
 	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "info", "exclude"), []byte("hidden/\ndeep/\n"))
 	deepSub := filepath.Join(root, "deep", "sub")
-	if err := os.Chmod(deepSub, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(deepSub, 0700) })
+	testutil.RequireUnreadableDir(t, deepSub)
 	if changes, err := r.StatusPaths([]string{"deep/sub/one.txt"}, false); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("unreadable tracked nested directory omitted: %+v %v", changes, err)
 	}
@@ -2205,13 +2136,7 @@ func TestStatusPathsUnreadableDirectoriesAndFiles(t *testing.T) {
 	// silently reported clean.
 	contentPath := filepath.Join(root, "content.txt")
 	testutil.WriteFile(t, contentPath, []byte("other"))
-	if err := os.Chmod(contentPath, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(contentPath, 0600) })
-	if _, err := os.ReadFile(contentPath); err == nil {
-		t.Skip("host can read mode-000 files; unreadable-file behavior cannot be exercised")
-	}
+	testutil.RequireUnreadableFile(t, contentPath)
 	changes, err := r.StatusPaths([]string{"content.txt"}, true)
 	if err != nil {
 		if !HasCode(err, Locked) {
@@ -2550,13 +2475,7 @@ func TestReadableDirectoriesTrackedSlabGrowthAndUnreadableNested(t *testing.T) {
 		t.Fatal(err)
 	}
 	testutil.WriteFile(t, filepath.Join(untrackedHidden, "secret"), []byte("keep"))
-	if err := os.Chmod(untrackedHidden, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(untrackedHidden, 0700) })
-	if _, err := os.ReadDir(untrackedHidden); err == nil {
-		t.Skip("host can read mode-000 directories; unreadable-directory behavior cannot be exercised")
-	}
+	testutil.RequireUnreadableDir(t, untrackedHidden)
 	if changes, audit, err := r.StatusAndIndexAudit(false); err != nil || len(changes) != 0 || audit != (IndexAudit{}) {
 		t.Fatalf("StatusAndIndexAudit(false) with untracked ignored hidden dir: changes=%+v audit=%+v err=%v", changes, audit, err)
 	}
@@ -2567,10 +2486,7 @@ func TestReadableDirectoriesTrackedSlabGrowthAndUnreadableNested(t *testing.T) {
 	// Unreadable tracked directory near the end of the grown hash table/slab
 	// must still be inspected even though its ancestor matches an ignore rule.
 	trackedLeaf := filepath.Join(root, fmt.Sprintf("tracked-directory-prefix-%02d", groups-1), fmt.Sprintf("subdir-b-%02d", groups-1))
-	if err := os.Chmod(trackedLeaf, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(trackedLeaf, 0700) })
+	testutil.RequireUnreadableDir(t, trackedLeaf)
 	if _, err := r.Status(false); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("Status(false) missed unreadable tracked dir after slab growth: %v", err)
 	}
@@ -2866,10 +2782,7 @@ func TestStatusPathsWideFallbackParityAndStorageExclusion(t *testing.T) {
 	testutil.WriteFile(t, filepath.Join(root, "storage", "tracked", "artifact.bin"), []byte("dirty storage\n"))
 	storageSecretFile := filepath.Join(root, "storage", "readable", "secret.bin")
 	testutil.WriteFile(t, storageSecretFile, []byte("other\n"))
-	if err := os.Chmod(storageSecretFile, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(storageSecretFile, 0600) })
+	testutil.RequireUnreadableFile(t, storageSecretFile)
 
 	// Make both an untracked storage/ subdirectory AND a tracked storage/
 	// subdirectory unreadable, plus an unrelated archive/1000 bucket unreadable.
@@ -2880,15 +2793,7 @@ func TestStatusPathsWideFallbackParityAndStorageExclusion(t *testing.T) {
 	testutil.WriteFile(t, filepath.Join(storageUntrackedHidden, "secret.txt"), []byte("hidden\n"))
 	storageTrackedDir := filepath.Join(root, "storage", "tracked")
 	archive1000Dir := filepath.Join(root, "archive", "1000")
-	for _, dir := range []string{storageUntrackedHidden, storageTrackedDir, archive1000Dir} {
-		if err := os.Chmod(dir, 0); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { os.Chmod(dir, 0700) })
-	}
-	if _, err := os.ReadDir(storageUntrackedHidden); err == nil {
-		t.Skip("host can read mode-000 directories; unreadable-directory behavior cannot be exercised")
-	}
+	testutil.RequireUnreadableDir(t, storageUntrackedHidden, storageTrackedDir, archive1000Dir)
 
 	toMap := func(changes []Change) map[string]Status {
 		m := make(map[string]Status, len(changes))

@@ -441,13 +441,7 @@ func TestWorkingTopicsSkipsStorageAndInspectsArchiveAndFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 	testutil.WriteFile(t, filepath.Join(storageHidden, "EXAMPLE-99 Lookalike.md"), []byte("# EXAMPLE-99: Fake\n\nStatus: open\nTopic: topic-storage\n"))
-	if err := os.Chmod(storageHidden, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(storageHidden, 0700) })
-	if _, err := os.ReadDir(storageHidden); err == nil {
-		t.Skip("host can read mode-000 directories; unreadable-storage behavior cannot be exercised")
-	}
+	testutil.RequireUnreadableDir(t, storageHidden)
 
 	working, reads, err := tasks.workingTopics()
 	if err != nil {
@@ -494,10 +488,7 @@ func TestWorkingTopicsSkipsStorageAndInspectsArchiveAndFlags(t *testing.T) {
 
 	// Unreadable archive bucket directory MUST still fail.
 	archiveBucketDir := filepath.Join(tasksPath, "archive", "0")
-	if err := os.Chmod(archiveBucketDir, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(archiveBucketDir, 0700) })
+	testutil.RequireUnreadableDir(t, archiveBucketDir)
 	if _, _, err := tasks.workingTopics(); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("expected permission error for unreadable archive bucket, got %v", err)
 	}
@@ -550,13 +541,7 @@ func TestWorkingTopicsWideStoreFallbackPreservesStorageExclusionAndFlags(t *test
 		t.Fatal(err)
 	}
 	testutil.WriteFile(t, filepath.Join(storageHidden, "EXAMPLE-999 Lookalike.md"), []byte("# EXAMPLE-999: Fake\n\nStatus: open\nTopic: topic-storage\n"))
-	if err := os.Chmod(storageHidden, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(storageHidden, 0700) })
-	if _, err := os.ReadDir(storageHidden); err == nil {
-		t.Skip("host can read mode-000 directories; unreadable-storage behavior cannot be exercised")
-	}
+	testutil.RequireUnreadableDir(t, storageHidden)
 
 	// Clean wide store performs zero ticket reads.
 	working, reads, err := tasks.workingTopics()
