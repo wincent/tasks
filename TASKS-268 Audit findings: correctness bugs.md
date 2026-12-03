@@ -1,6 +1,6 @@
 # TASKS-268: Audit findings: correctness bugs
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -41,3 +41,13 @@ Read-only correctness audit (non-performance, non-security) of all Go, C/header,
 - `internal/git`: `Transaction` per-ref locks and CAS, `MergeWouldKeepTree`/`BranchMergeWouldKeepTree` quarantine and attribute checks, external merge/filter driver guards, `working-tree-encoding` iconv lifecycle and macOS mutex guard, `sparse_brackets.go` Git `wildmatch.c` `WM_CASEFOLD` parity, raw-tree diffing (`raw_tree.h`, `history.go`, `history_paths.go`), `index_format.go`, and `ReferenceExact` case-insensitive verification.
 - `internal/cli/command_cleanup.go` and `internal/cli/cleanup_branches.go`: ADR-0009 fresh `--apply` tip resolution, zeroed `Head.ID` on cached worktrees, `LockRefs` pinning across worktree/branch deletion, and recorded destination protection across committed and working copies.
 - `cmd/tasks/main.go`, `internal/process`, `internal/adapters/signing`, `internal/config`, `internal/query`, `internal/tail`, `internal/terminal`, and `bin/*` release/CI scripts.
+
+## Closed (2026-12-03T14:51:07Z)
+
+Split all four verified correctness warnings into focused tasks:
+
+- `TASKS-271`: Pin refs/heads/tasks HEAD before reading ticket in editTask and saveArtifacts (Findings 1 and 2)
+- `TASKS-272`: Clean up temporary detached merge worktrees in buildMerge on hook, signing, or cancellation failures (Finding 3)
+- `TASKS-273`: Report actively merging tasks run tasks as active instead of blocked (Finding 4)
+
+No findings were rejected or deferred.
