@@ -429,6 +429,28 @@ func TestMergeCaseOnlyRenameIgnoreCase(t *testing.T) {
 	})
 }
 
+func TestMergeSparseCaseCollidingOmissions(t *testing.T) {
+	t.Parallel()
+	for _, tc := range sparseCaseCollisionEdits {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, root, base := setupSparseCaseCollision(t)
+			ours := commitFiles(t, r, base, map[string]string{"keep/file": "ours\n"})
+			if err := r.Checkout(base, ours); err != nil {
+				t.Fatal(err)
+			}
+			publish(t, r, "refs/heads/main", ours, base)
+			theirs := commitFiles(t, r, base, tc.updates, tc.deletes...)
+
+			if err := r.MergeCleanIntoIndex(theirs); err != nil {
+				t.Fatalf("MergeCleanIntoIndex: %v", err)
+			}
+			want := commitFiles(t, r, ours, tc.updates, tc.deletes...)
+			assertSparseCaseCollisionIndex(t, r, root, want)
+		})
+	}
+}
+
 func assertExactDiskPath(t *testing.T, root, slashPath string) {
 	t.Helper()
 	parts := strings.Split(slashPath, "/")

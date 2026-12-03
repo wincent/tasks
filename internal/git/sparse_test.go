@@ -1265,6 +1265,94 @@ func TestSparseCaseOnlyRenameIgnoreCase(t *testing.T) {
 	})
 }
 
+const (
+	sparseUpperPath = "omit/Foo.txt"
+	sparseLowerPath = "omit/foo.txt"
+)
+
+var sparseCaseCollisionEdits = []struct {
+	name    string
+	updates map[string]string
+	deletes []string
+}{
+	{name: "delete-lower", deletes: []string{sparseLowerPath}},
+	{name: "delete-upper", deletes: []string{sparseUpperPath}},
+	{name: "update-lower", updates: map[string]string{sparseLowerPath: "lower after\n"}},
+	{name: "update-upper", updates: map[string]string{sparseUpperPath: "upper after\n"}},
+	{name: "update-both", updates: map[string]string{sparseLowerPath: "lower after\n", sparseUpperPath: "upper after\n"}},
+}
+
+func setupSparseCaseCollision(t *testing.T) (*Repository, string, ID) {
+	t.Helper()
+	r, root := fixture(t, false)
+	visible := commitFiles(t, r, ID{}, map[string]string{"keep/file": "base\n"})
+	publish(t, r, "refs/heads/main", visible, ID{})
+	checkoutInitial(t, r, visible)
+	base := commitFiles(t, r, visible, map[string]string{
+		sparseUpperPath: "upper before\n",
+		sparseLowerPath: "lower before\n",
+	})
+	entries, err := r.IndexEntries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed both paths without ever materializing them; the filesystem may
+	// be case-insensitive.
+	for _, path := range []string{sparseUpperPath, sparseLowerPath} {
+		entry, err := r.Entry(base, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries = append(entries, IndexEntry{Path: path, ID: entry.ID, Mode: entry.Mode, SkipWorktree: true})
+	}
+	index := sparseIndexFixture(t, r, entries)
+	publish(t, r, "refs/heads/main", base, visible)
+	if err := r.SetLocalConfig("core.sparseCheckout", "true"); err != nil {
+		t.Fatal(err)
+	}
+	info := filepath.Join(filepath.Dir(index), "info")
+	if err := os.MkdirAll(info, 0700); err != nil {
+		t.Fatal(err)
+	}
+	testutil.WriteFile(t, filepath.Join(info, "sparse-checkout"), []byte("/*\n!/*/\n/keep/\n"))
+	return openWithIgnoreCase(t, r, root, true), root, base
+}
+
+func assertSparseCaseCollisionIndex(t *testing.T, r *Repository, root string, want ID) {
+	t.Helper()
+	matches, err := r.IndexMatches(want)
+	if err != nil || !matches {
+		t.Errorf("IndexMatches(%s) = (%v, %v), want (true, nil)", want, matches, err)
+	}
+	entries, err := r.IndexEntries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Path, "omit/") && (!entry.SkipWorktree || entry.AssumeValid || entry.Stage != 0) {
+			t.Errorf("incorrect sparse index flags: %+v", entry)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(root, "omit")); !os.IsNotExist(err) {
+		t.Errorf("omitted directory unexpectedly present: %v", err)
+	}
+}
+
+func TestSparseCheckoutCaseCollidingOmissions(t *testing.T) {
+	t.Parallel()
+	for _, tc := range sparseCaseCollisionEdits {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, root, base := setupSparseCaseCollision(t)
+			target := commitFiles(t, r, base, tc.updates, tc.deletes...)
+			if err := r.Checkout(base, target); err != nil {
+				t.Fatalf("Checkout: %v", err)
+			}
+			assertSparseCaseCollisionIndex(t, r, root, target)
+		})
+	}
+}
+
 // Forward-scanning, unmemoized reference oracle for sparse pattern evaluation.
 func referenceSparseIncludes(p sparsePatterns, path string) bool {
 	if len(p.rules) == 0 {

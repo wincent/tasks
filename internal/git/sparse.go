@@ -87,8 +87,7 @@ static int task_sparse_update(git_index *index, const git_index_entry *target,
 }
 
 static int task_sparse_remove(git_index *index, const char *path) {
-    const git_index_entry *e = git_index_get_bypath(index, path, 0);
-    if (!e || strcmp(e->path, path) != 0) {
+    if (!task_index_get_exact(index, path)) {
         return 0;
     }
     int code = git_index_remove_bypath(index, path);
@@ -356,6 +355,7 @@ typedef struct {
     const char **paths;
     size_t count;
     size_t cap;
+    int has_case_collision;
 } task_sparse_paths;
 
 static void task_sparse_paths_free(task_sparse_paths *list) {
@@ -367,12 +367,19 @@ static void task_sparse_paths_free(task_sparse_paths *list) {
 
 static int task_sparse_collect_skip_candidates(task_sparse_paths *out, git_index *index) {
     memset(out, 0, sizeof(*out));
+    const char *previous = NULL;
+    int ignore_case = git_index_caps(index) & GIT_INDEX_CAPABILITY_IGNORE_CASE;
     size_t count = git_index_entrycount(index);
     for (size_t i = 0; i < count; i++) {
         const git_index_entry *e = git_index_get_byindex(index, i);
+        if (GIT_INDEX_ENTRY_STAGE(e) != 0) continue;
+        if (ignore_case && !out->has_case_collision) {
+            // In an ignore-case index the aliases sort next to each other.
+            out->has_case_collision = previous && task_ascii_strcasecmp(previous, e->path) == 0;
+            previous = e->path;
+        }
         if ((e->flags_extended & GIT_INDEX_ENTRY_SKIP_WORKTREE) == 0) continue;
         if ((e->flags & GIT_INDEX_ENTRY_VALID) != 0) continue;
-        if (GIT_INDEX_ENTRY_STAGE(e) != 0) continue;
         if (out->count == out->cap) {
             size_t cap = out->cap ? out->cap : 16;
             if (out->cap) {
@@ -955,10 +962,33 @@ func planSparseIndexWithDiff(repo *C.git_repository, policy sparsePolicy, after,
 	return plan, err
 }
 
+// Borrow a clean on-disk index for exact-case operations. The callback must
+// write any changes it wants to keep before the original index is reloaded.
+func withCaseSensitiveDiskIndex(index *C.git_index, f func() error) (err error) {
+	caps := C.git_index_caps(index)
+	if caps&C.GIT_INDEX_CAPABILITY_IGNORE_CASE == 0 {
+		return f()
+	}
+	defer func() {
+		restore := nativeError("restore index capabilities", C.git_index_set_caps(index, caps))
+		reload := nativeError("reload restored index", C.git_index_read(index, 1))
+		err = errors.Join(err, restore, reload)
+	}()
+	if err := nativeError("clear index ignore-case capability", C.git_index_set_caps(index, caps&^C.GIT_INDEX_CAPABILITY_IGNORE_CASE)); err != nil {
+		return err
+	}
+	// Changing the capability re-sorts the entries but does not rehash
+	// libgit2's path lookup table. Rebuild it before mutating the index.
+	if err := nativeError("reload case-sensitive index", C.git_index_read(index, 1)); err != nil {
+		return err
+	}
+	return f()
+}
+
 // libgit2's one-sided workdir diff honors assume-valid, but not skip-worktree.
 // Temporarily mark only verified absent skipped entries for native merge's
 // safety diff. The native dry run must never write this borrowed index.
-func withSparseMergeFlags(repo *C.git_repository, index *C.git_index, f func() error) (err error) {
+func withSparseMergeFlags(repo *C.git_repository, index *C.git_index, f func() error) error {
 	var candidates C.task_sparse_paths
 	if err := nativeError("scan sparse merge flags", C.task_sparse_collect_skip_candidates(&candidates, index)); err != nil {
 		return err
@@ -968,7 +998,8 @@ func withSparseMergeFlags(repo *C.git_repository, index *C.git_index, f func() e
 		C.task_sparse_paths_free(&candidates)
 		return countErr
 	}
-	if candidateCount == 0 {
+	hasCaseCollision := candidates.has_case_collision != 0
+	if candidateCount == 0 && !hasCaseCollision {
 		C.task_sparse_paths_free(&candidates)
 		return f()
 	}
@@ -982,6 +1013,17 @@ func withSparseMergeFlags(repo *C.git_repository, index *C.git_index, f func() e
 	}
 	C.task_sparse_paths_free(&candidates)
 
+	if !hasCaseCollision {
+		return maskSparseMergeFlags(repo, index, paths, f)
+	}
+	// Use exact casing for both the temporary flag edits and native merge's
+	// index safety diff, which would otherwise conflate the colliding paths.
+	return withCaseSensitiveDiskIndex(index, func() error {
+		return maskSparseMergeFlags(repo, index, paths, f)
+	})
+}
+
+func maskSparseMergeFlags(repo *C.git_repository, index *C.git_index, paths []string, f func() error) (err error) {
 	var marked []string
 	defer func() {
 		for _, path := range marked {
@@ -1065,10 +1107,22 @@ func applySparseIndex(repo *C.git_repository, base *C.git_tree, after, current *
 			return err
 		}
 	}
-	// Apply deletions before additions/updates and verify exact-case matches
-	// so deleting an old casing under core.ignoreCase cannot remove a newly
-	// added casing.
-	for _, u := range plan.updates {
+	if len(plan.updates) == 0 {
+		return nativeError("write sparse index", C.git_index_write(current))
+	}
+	// Keep exact-case lookups through the write: libgit2 uses its path
+	// lookup table during write-time stat checks as well as during edits.
+	return withCaseSensitiveDiskIndex(current, func() error {
+		if err := updateSparseIndex(after, current, plan.updates); err != nil {
+			return err
+		}
+		return nativeError("write sparse index", C.git_index_write(current))
+	})
+}
+
+func updateSparseIndex(after, current *C.git_index, updates []sparseUpdate) error {
+	// Apply deletions before additions, including for case-only renames.
+	for _, u := range updates {
 		p, _ := cstring(u.path)
 		next := C.task_index_get_exact(after, p)
 		var code C.int
@@ -1080,7 +1134,7 @@ func applySparseIndex(repo *C.git_repository, base *C.git_tree, after, current *
 			return err
 		}
 	}
-	for _, u := range plan.updates {
+	for _, u := range updates {
 		p, _ := cstring(u.path)
 		next := C.task_index_get_exact(after, p)
 		var code C.int
@@ -1096,7 +1150,7 @@ func applySparseIndex(repo *C.git_repository, base *C.git_tree, after, current *
 			return err
 		}
 	}
-	return nativeError("write sparse index", C.git_index_write(current))
+	return nil
 }
 
 func checkoutPreservingSparse(repo *C.git_repository, base, target *C.git_tree, policy sparsePolicy, current *C.git_index, ordinary func() error) error {
