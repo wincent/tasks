@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -428,10 +429,11 @@ func TestMergeRejectsNonRegularMergeMsg(t *testing.T) {
 				setFixtureConfig(t, repo, "core.hooksPath", hooksDir)
 
 				beforeMain := fixtureRevision(t, repo, "main")
+				var stderr bytes.Buffer
 				var hookRan bool
 				err := Run(context.Background(), root, []string{"merge", "1"}, IO{
 					Out: io.Discard,
-					Err: io.Discard,
+					Err: &stderr,
 					Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
 						if len(child.Args) < 2 || child.Args[0] != wantHook {
 							t.Errorf("unexpected command invoked: %q", child.Args)
@@ -484,6 +486,10 @@ func TestMergeRejectsNonRegularMergeMsg(t *testing.T) {
 					t.Fatalf("main moved from %s to %s after rejected MERGE_MSG", beforeMain, gotMain)
 				}
 				assertTaskStatus(t, root, 1, "blocked")
+				if strings.Contains(stderr.String(), "Kept temporary merge checkout") {
+					t.Fatalf("unexpectedly kept temporary merge checkout: %s", stderr.String())
+				}
+				assertNoScratchMergeWorktrees(t, repo, root)
 
 				// Confirm merge.lock and the task lock were released cleanly.
 				directory, err := operationState(repo)
@@ -502,5 +508,337 @@ func TestMergeRejectsNonRegularMergeMsg(t *testing.T) {
 				lock.Close()
 			})
 		}
+	}
+}
+
+func assertNoScratchMergeWorktrees(t *testing.T, repo *git.Repository, root string) {
+	t.Helper()
+	trees, err := repo.Worktrees()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tree := range trees {
+		if strings.HasPrefix(tree.Name, "task-merge-") {
+			t.Fatalf("registered temporary merge worktree leaked: %+v", tree)
+		}
+	}
+	for _, dir := range []string{
+		filepath.Join(root, ".agent-worktrees"),
+		filepath.Join(root, ".git", "worktrees"),
+	} {
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("ReadDir(%q): %v", dir, err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "task-merge-") {
+				t.Fatalf("temporary merge worktree residue leaked at %s", filepath.Join(dir, entry.Name()))
+			}
+		}
+	}
+}
+
+func findPreservedScratchMergeWorktree(t *testing.T, repo *git.Repository, root string) git.Worktree {
+	t.Helper()
+	trees, err := repo.Worktrees()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found []git.Worktree
+	for _, tree := range trees {
+		if strings.HasPrefix(tree.Name, "task-merge-") {
+			found = append(found, tree)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("found %d preserved task-merge-* worktrees, want 1: %+v", len(found), found)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".agent-worktrees", found[0].Name)); err != nil {
+		t.Fatalf("expected preserved worktree directory under .agent-worktrees: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".git", "worktrees", found[0].Name)); err != nil {
+		t.Fatalf("expected preserved worktree metadata under .git/worktrees: %v", err)
+	}
+	return found[0]
+}
+
+func setupDivergedMergeTask(t *testing.T) (*git.Repository, string, string) {
+	t.Helper()
+	repo, root := fixture(t)
+	if err := os.WriteFile(filepath.Join(root, "shared.txt"), []byte("base\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "removed.txt"), []byte("remove me\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("ignored.tmp\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	commitFixtureFiles(t, root, "seed merge files", "shared.txt", "removed.txt", ".gitignore")
+	run(t, root, "create", "Merge scratch cleanup", "--body", "Original")
+
+	worktree := filepath.Join(t.TempDir(), "task")
+	fixtureAddBranchWorktree(t, repo, "task/example-1", worktree, "main")
+	worktreeRepo := openFixtureRepo(t, worktree)
+	sharedBlob, err := worktreeRepo.WriteBlob([]byte("task edit\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	addedBlob, err := worktreeRepo.WriteBlob([]byte("task added\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := worktreeRepo.EditTree(fixtureHead(t, worktreeRepo).ID, []git.TreeEdit{
+		{Path: "shared.txt", ID: sharedBlob, Mode: 0100644},
+		{Path: "nested/added.txt", ID: addedBlob, Mode: 0100644},
+		{Path: "removed.txt", Mode: 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixtureCommitTree(t, worktreeRepo, tree, "task edits")
+
+	// Advance main independently so buildMerge builds a real merge commit.
+	commitImplementation(t, root, "main-only.txt", "main change\n")
+	return repo, root, worktree
+}
+
+func TestMergeCleansTemporaryWorktreeOnAbort(t *testing.T) {
+	t.Parallel()
+
+	for _, hookName := range []string{"pre-merge-commit", "prepare-commit-msg", "commit-msg"} {
+		t.Run("hook/"+hookName, func(t *testing.T) {
+			t.Parallel()
+			repo, root, _ := setupDivergedMergeTask(t)
+			hooksDir := t.TempDir()
+			wantHook := filepath.Join(hooksDir, hookName)
+			writeExecutableHook(t, wantHook)
+			setFixtureConfig(t, repo, "core.hooksPath", hooksDir)
+
+			var stderr bytes.Buffer
+			var hookRan bool
+			err := Run(context.Background(), root, []string{"merge", "1"}, IO{
+				Out: io.Discard,
+				Err: &stderr,
+				Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+					if len(child.Args) == 0 || child.Args[0] != wantHook {
+						t.Errorf("unexpected command: %q", child.Args)
+						return process.Result{Code: 1}
+					}
+					hookRan = true
+					return process.Result{Code: 1, Err: errors.New("hook rejected")}
+				}),
+			})
+			if !hookRan {
+				t.Fatalf("expected %s hook to run", hookName)
+			}
+			if err == nil || !strings.Contains(err.Error(), hookName) {
+				t.Fatalf("merge err = %v, want %s failure", err, hookName)
+			}
+			if strings.Contains(stderr.String(), "Kept temporary merge checkout") {
+				t.Fatalf("unexpectedly kept temporary merge checkout: %s", stderr.String())
+			}
+			assertNoScratchMergeWorktrees(t, repo, root)
+		})
+	}
+
+	t.Run("signing-failure", func(t *testing.T) {
+		t.Parallel()
+		repo, root, _ := setupDivergedMergeTask(t)
+		signer := filepath.Join(t.TempDir(), "fake-gpg")
+		writeExecutableHook(t, signer)
+		for key, value := range map[string]string{
+			"commit.gpgsign":      "true",
+			"gpg.format":          "openpgp",
+			"gpg.openpgp.program": signer,
+		} {
+			setFixtureConfig(t, repo, key, value)
+		}
+
+		var stderr bytes.Buffer
+		var signerRan bool
+		err := Run(context.Background(), root, []string{"merge", "1"}, IO{
+			Out: io.Discard,
+			Err: &stderr,
+			Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+				if len(child.Args) == 0 || child.Args[0] != signer {
+					t.Errorf("unexpected command: %q", child.Args)
+					return process.Result{Code: 1}
+				}
+				signerRan = true
+				return process.Result{Code: 2, Err: errors.New("signing failed")}
+			}),
+		})
+		if !signerRan {
+			t.Fatal("expected signer to run")
+		}
+		if err == nil {
+			t.Fatal("expected signing error, got nil")
+		}
+		if strings.Contains(stderr.String(), "Kept temporary merge checkout") {
+			t.Fatalf("unexpectedly kept temporary merge checkout: %s", stderr.String())
+		}
+		assertNoScratchMergeWorktrees(t, repo, root)
+	})
+
+	t.Run("context-canceled", func(t *testing.T) {
+		t.Parallel()
+		repo, root, _ := setupDivergedMergeTask(t)
+		hooksDir := t.TempDir()
+		wantHook := filepath.Join(hooksDir, "pre-merge-commit")
+		writeExecutableHook(t, wantHook)
+		setFixtureConfig(t, repo, "core.hooksPath", hooksDir)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var stderr bytes.Buffer
+		var hookRan bool
+		err := Run(ctx, root, []string{"merge", "1"}, IO{
+			Out: io.Discard,
+			Err: &stderr,
+			Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+				if len(child.Args) == 0 || child.Args[0] != wantHook {
+					t.Errorf("unexpected command: %q", child.Args)
+					return process.Result{Code: 1}
+				}
+				hookRan = true
+				cancel()
+				return process.Result{}
+			}),
+		})
+		if !hookRan {
+			t.Fatal("expected pre-merge-commit hook to run")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("merge err = %v, want context.Canceled", err)
+		}
+		if strings.Contains(stderr.String(), "Kept temporary merge checkout") {
+			t.Fatalf("unexpectedly kept temporary merge checkout: %s", stderr.String())
+		}
+		assertNoScratchMergeWorktrees(t, repo, root)
+	})
+}
+
+func TestMergePreservesTemporaryWorktreeOnHookMutation(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		mutate    func(t *testing.T, workdir string)
+		checkPath string
+		wantBody  string
+	}{
+		{
+			name: "untracked-file",
+			mutate: func(t *testing.T, workdir string) {
+				if err := os.WriteFile(filepath.Join(workdir, "hook-note.txt"), []byte("keep me\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			checkPath: "hook-note.txt",
+			wantBody:  "keep me\n",
+		},
+		{
+			name: "unstaged-edit",
+			mutate: func(t *testing.T, workdir string) {
+				if err := os.WriteFile(filepath.Join(workdir, "shared.txt"), []byte("hook edited\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			checkPath: "shared.txt",
+			wantBody:  "hook edited\n",
+		},
+		{
+			name: "ignored-file",
+			mutate: func(t *testing.T, workdir string) {
+				if err := os.WriteFile(filepath.Join(workdir, "ignored.tmp"), []byte("ignored artifact\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			checkPath: "ignored.tmp",
+			wantBody:  "ignored artifact\n",
+		},
+		{
+			name: "staged-edit",
+			mutate: func(t *testing.T, workdir string) {
+				target := filepath.Join(workdir, "hook-staged.txt")
+				if err := os.WriteFile(target, []byte("staged by hook\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				scratchRepo := openFixtureRepo(t, workdir)
+				blob, err := scratchRepo.WriteBlob([]byte("staged by hook\n"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				paths, err := scratchRepo.Paths()
+				if err != nil {
+					t.Fatal(err)
+				}
+				indexPath := filepath.Join(paths.GitDir, "index")
+				tempIndex := filepath.Join(t.TempDir(), "index")
+				data, err := os.ReadFile(indexPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(tempIndex, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := scratchRepo.EditIndexFile(tempIndex, git.ID{}, []git.TreeEdit{{Path: "hook-staged.txt", ID: blob, Mode: 0100644}}); err != nil {
+					t.Fatal(err)
+				}
+				updated, err := os.ReadFile(tempIndex)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(indexPath, updated, 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			checkPath: "hook-staged.txt",
+			wantBody:  "staged by hook\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo, root, _ := setupDivergedMergeTask(t)
+			hooksDir := t.TempDir()
+			wantHook := filepath.Join(hooksDir, "pre-merge-commit")
+			writeExecutableHook(t, wantHook)
+			setFixtureConfig(t, repo, "core.hooksPath", hooksDir)
+
+			var stderr bytes.Buffer
+			err := Run(context.Background(), root, []string{"merge", "1"}, IO{
+				Out: io.Discard,
+				Err: &stderr,
+				Runner: piFixture(func(_ context.Context, child process.Command) process.Result {
+					if len(child.Args) == 0 || child.Args[0] != wantHook {
+						t.Errorf("unexpected command: %q", child.Args)
+						return process.Result{Code: 1}
+					}
+					tc.mutate(t, child.Directory)
+					return process.Result{Code: 1, Err: errors.New("hook rejected")}
+				}),
+			})
+			if err == nil {
+				t.Fatal("expected merge error, got nil")
+			}
+			if !strings.Contains(stderr.String(), "Kept temporary merge checkout") {
+				t.Fatalf("expected stderr to report kept temporary merge checkout, got: %s", stderr.String())
+			}
+			preserved := findPreservedScratchMergeWorktree(t, repo, root)
+			got, err := os.ReadFile(filepath.Join(preserved.Path, tc.checkPath))
+			if err != nil {
+				t.Fatalf("read preserved %s: %v", tc.checkPath, err)
+			}
+			if string(got) != tc.wantBody {
+				t.Fatalf("preserved %s = %q, want %q", tc.checkPath, string(got), tc.wantBody)
+			}
+		})
 	}
 }

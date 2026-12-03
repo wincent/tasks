@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -424,6 +425,13 @@ func buildMerge(ctx context.Context, repo, destinationRepo *git.Repository, sour
 		return id, err
 	}
 	defer merge.Close()
+	var mergedTree git.ID
+	var mergedIntoIndex, committed bool
+	defer func() {
+		if mergedIntoIndex && !committed {
+			cleanupAbortedMerge(merge, scratch, source.Head.ID, mergedTree, base)
+		}
+	}()
 	if err := merge.MergeCleanIntoIndex(source.Head.ID); err != nil {
 		if errors.Is(err, git.ErrMergeConflict) {
 			where := "the task branch"
@@ -434,6 +442,11 @@ func buildMerge(ctx context.Context, repo, destinationRepo *git.Repository, sour
 		}
 		return id, err
 	}
+	mergedTree, err = merge.IndexTree()
+	if err != nil {
+		return id, err
+	}
+	mergedIntoIndex = true
 	if err := hook(ctx, merge, "pre-merge-commit", nil, streams); err != nil {
 		return id, err
 	}
@@ -491,6 +504,7 @@ func buildMerge(ctx context.Context, repo, destinationRepo *git.Repository, sour
 		return id, err
 	}
 	scratch.Head.ID = id
+	committed = true
 	if err := merge.CleanupOperation(); err != nil {
 		return id, err
 	}
@@ -498,6 +512,42 @@ func buildMerge(ctx context.Context, repo, destinationRepo *git.Repository, sour
 		return id, err
 	}
 	return id, nil
+}
+
+const stagedOnlyChanges = git.IndexNew | git.IndexModified | git.IndexDeleted | git.IndexRenamed | git.IndexTypeChange
+
+func cleanupAbortedMerge(merge *git.Repository, scratch checkout, sourceHead, mergedTree, base git.ID) {
+	head, err := merge.Head()
+	if err != nil || head != scratch.Head {
+		return
+	}
+	if err := merge.RequireMergeOnly(); err != nil {
+		return
+	}
+	mergeHead, err := state.ReadRegular(filepath.Join(scratch.Paths.GitDir, "MERGE_HEAD"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err == nil && strings.TrimSpace(string(mergeHead)) != sourceHead.String() {
+		return
+	}
+	changes, audit, err := merge.StatusAndIndexAudit(true)
+	if err != nil || audit.HasAssumeValid || audit.HasSkipWorktree {
+		return
+	}
+	for _, change := range changes {
+		if change.Status&^stagedOnlyChanges != 0 {
+			return
+		}
+	}
+	currentTree, err := merge.IndexTree()
+	if err != nil || currentTree != mergedTree {
+		return
+	}
+	if err := merge.CheckoutFromTree(mergedTree, base); err != nil {
+		return
+	}
+	_ = merge.CleanupOperation()
 }
 
 func openCheckout(entry checkout) (*git.Repository, git.CheckoutSummary, error) {
@@ -535,9 +585,8 @@ func destinationChanges(repo *git.Repository, target destination) (staged bool, 
 	if err != nil {
 		return false, err
 	}
-	const stagedOnly = git.IndexNew | git.IndexModified | git.IndexDeleted | git.IndexRenamed | git.IndexTypeChange
 	for _, change := range changes {
-		if change.Status&^stagedOnly != 0 {
+		if change.Status&^stagedOnlyChanges != 0 {
 			return false, fmt.Errorf("worktree is dirty: %s; commit or move changes before merging (%s)", target, git.DescribeChanges(changes))
 		}
 	}

@@ -180,24 +180,52 @@ func (r *Repository) Checkout(base, target ID) error {
 			return err
 		}
 		defer C.git_tree_free(next)
-		policy, err := readSparsePolicy(repo)
+		return checkoutTrees(repo, old, next)
+	})
+}
+
+// CheckoutFromTree safely transitions a checkout whose index and worktree match
+// baselineTree to commit target, applying native attributes and filters.
+func (r *Repository) CheckoutFromTree(baselineTree, target ID) error {
+	return r.call("checkout implementation", func(repo *C.git_repository) error {
+		if err := r.validateRepositoryIndex(repo); err != nil {
+			return err
+		}
+		restore := encodingComparison(repo)
+		defer restore()
+		oid := nativeID(baselineTree)
+		var old *C.git_tree
+		if err := nativeError("read baseline tree", C.git_tree_lookup(&old, repo, &oid)); err != nil {
+			return err
+		}
+		defer C.git_tree_free(old)
+		next, err := commitTree(repo, target)
 		if err != nil {
 			return err
 		}
-		var current *C.git_index
-		if err := nativeError("read checkout index", C.git_repository_index(&current, repo)); err != nil {
+		defer C.git_tree_free(next)
+		return checkoutTrees(repo, old, next)
+	})
+}
+
+func checkoutTrees(repo *C.git_repository, old, next *C.git_tree) error {
+	policy, err := readSparsePolicy(repo)
+	if err != nil {
+		return err
+	}
+	var current *C.git_index
+	if err := nativeError("read checkout index", C.git_repository_index(&current, repo)); err != nil {
+		return err
+	}
+	defer C.git_index_free(current)
+	if err := nativeError("refresh checkout index", C.git_index_read(current, 1)); err != nil {
+		return err
+	}
+	return checkoutPreservingSparse(repo, old, next, policy, current, func() error {
+		if err := validateCheckoutOperation(repo, old, next); err != nil {
 			return err
 		}
-		defer C.git_index_free(current)
-		if err := nativeError("refresh checkout index", C.git_index_read(current, 1)); err != nil {
-			return err
-		}
-		return checkoutPreservingSparse(repo, old, next, policy, current, func() error {
-			if err := validateCheckoutOperation(repo, old, next); err != nil {
-				return err
-			}
-			return nativeError("checkout implementation", C.task_checkout_implementation(repo, old, next))
-		})
+		return nativeError("checkout implementation", C.task_checkout_implementation(repo, old, next))
 	})
 }
 
@@ -216,12 +244,26 @@ func (r *Repository) RequireClean() error {
 	return r.RequireIdle()
 }
 
+var operationMarkers = []string{"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_START", "index.lock", "HEAD.lock"}
+
 func (r *Repository) RequireIdle() error {
+	return r.requireIdleExcluding("")
+}
+
+// RequireMergeOnly rejects any non-merge Git operation or lock marker.
+func (r *Repository) RequireMergeOnly() error {
+	return r.requireIdleExcluding("MERGE_HEAD")
+}
+
+func (r *Repository) requireIdleExcluding(allowed string) error {
 	paths, err := r.Paths()
 	if err != nil {
 		return err
 	}
-	for _, name := range []string{"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_START", "index.lock", "HEAD.lock"} {
+	for _, name := range operationMarkers {
+		if name == allowed {
+			continue
+		}
 		if _, err := os.Lstat(filepath.Join(paths.GitDir, name)); err == nil {
 			return fmt.Errorf("Git operation in progress at %s: %s", paths.WorkDir, name)
 		} else if !errors.Is(err, os.ErrNotExist) {
