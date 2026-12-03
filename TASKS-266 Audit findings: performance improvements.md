@@ -1,6 +1,6 @@
 # TASKS-266: Audit findings: performance improvements
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -26,3 +26,7 @@ Every non-test Go source file, C header, and script file in the repository was a
 - **Per-branch `WorkingTopics()` and `destinationForApply()` rechecks in `tasks cleanup --apply`** (`internal/cli/command_cleanup.go:214-221`, `internal/cli/command_cleanup.go:411-445`): Committed topics are already OID-cached (`committedTopics`), and re-verifying mutable working-tree state at every mutation boundary is a deliberate, tested safety invariant (`TestCleanupApplyCachesCommittedTopicsAndRechecksDirtyAndNewCommits`).
 - **Full-history commit walk in `Session.NextTaskNumber`** (`internal/store/number.go:129`, `internal/git/history_paths.go`): Already isolated in a single-crossing C raw-ODB prefix/suffix tree-diffing helper with subtree deduplication per ADR-0012; avoiding it would require durable cross-run cache state and invalidation complexity.
 - **Full worktree directory walk for nested `.git` detection in `cleanMergedWithPreview`** (`internal/cli/command_cleanup.go:844-859`): Intentional safety invariant preventing silent deletion of nested Git repositories inside ignored trees before `RemoveWorktree(..., discardIgnored=true)`.
+
+## Closed (2026-12-03T14:51:07Z)
+
+Reviewed and closed with no split tasks. Zero performance findings cleared the strict ADR-0012 cost-benefit bar at `c78959ad9f2dc4fa155d2fad93387409386cb9bb`; the four borderline items evaluated in the audit report remain intentionally excluded because their permanent complexity or safety trade-offs outweigh their impact.
