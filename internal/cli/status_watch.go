@@ -313,7 +313,19 @@ func (c *watchStateCache) describeActivity(activity *activityState, prefix store
 			result.PID = record.PID
 		}
 	case result.Status == "active":
-		result.Status, result.Reason = "blocked", "previous run stopped; run this task again to continue"
+		taskLock := taskLockPath(c.directory, prefix, task.Number)
+		held := false
+		if lockPath != taskLock && activity.has(filepath.Base(taskLock)) {
+			seenLocks[taskLock] = struct{}{}
+			var err error
+			held, err = c.locks.Held(taskLock)
+			if err != nil {
+				return result, nil, false, err
+			}
+		}
+		if !held {
+			result.Status, result.Reason = "blocked", "previous run stopped; run this task again to continue"
+		}
 	}
 	return result, record, live, nil
 }

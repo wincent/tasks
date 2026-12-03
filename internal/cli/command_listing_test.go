@@ -583,3 +583,141 @@ func TestListWideSelectionPreservesMarkersAndStorageExclusion(t *testing.T) {
 		t.Fatalf("unexpected marker on clean archived task: %q", out)
 	}
 }
+
+func TestDescribeActivityMergingRunTaskStaysActive(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	run(t, root, "create", "Merging active task", "--body", "requirements")
+	run(t, root, "create", "Merging done task", "--body", "requirements")
+	run(t, root, "create", "Merging blocked task", "--body", "requirements")
+
+	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 1, "active", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 2, "done", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 3, "blocked", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := stateDirectory(paths)
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		number int
+		branch string
+		reason string
+	}{
+		{1, "refs/heads/task/example-1-merging", ""},
+		{2, "refs/heads/task/example-2-done", ""},
+		{3, "refs/heads/task/example-3-blocked", "waiting for input"},
+	} {
+		rec := taskSession{
+			Worktree:    filepath.Join(root, ".agent-worktrees", fmt.Sprintf("example-%d", tc.number)),
+			Branch:      tc.branch,
+			SessionFile: filepath.Join(root, fmt.Sprintf("session-%d.jsonl", tc.number)),
+			Reason:      tc.reason,
+		}
+		if err := writeTaskSession(directory, tc.number, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Simulate post-finishRun mergeWork state for task 1: run-1.lock released,
+	// task-lifetime lock (example-1.lock) still held while status is active.
+	runLock1, err := state.TryLock(runLockPath(directory, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runLock1.Release(); err != nil {
+		t.Fatal(err)
+	}
+	taskLock1, err := state.TryLock(taskLockPath(directory, store.Prefix("EXAMPLE"), 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taskLock1.Close()
+
+	// Tasks 2 and 3 hold task-lifetime locks while undergoing `tasks merge`,
+	// but their recorded statuses are done/blocked, not active.
+	taskLock2, err := state.TryLock(taskLockPath(directory, store.Prefix("EXAMPLE"), 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taskLock2.Close()
+	taskLock3, err := state.TryLock(taskLockPath(directory, store.Prefix("EXAMPLE"), 3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taskLock3.Close()
+
+	activity := readActivityState(directory)
+	info1, _, err := describeActivity(activity, store.Prefix("EXAMPLE"), store.Task{Number: 1, Title: "Merging active task", Status: "active"}, false)
+	if err != nil {
+		t.Fatalf("describeActivity(1): %v", err)
+	}
+	if info1.Status != "active" || info1.Reason != "" || info1.PID != 0 {
+		t.Fatalf("describeActivity(1) while merging = %+v, want active with empty reason and pid 0", info1)
+	}
+
+	info2, _, err := describeActivity(activity, store.Prefix("EXAMPLE"), store.Task{Number: 2, Title: "Merging done task", Status: "done"}, false)
+	if err != nil {
+		t.Fatalf("describeActivity(2): %v", err)
+	}
+	if info2.Status != "done" || info2.Reason != "" {
+		t.Fatalf("describeActivity(2) while merging done task = %+v, want done", info2)
+	}
+
+	info3, _, err := describeActivity(activity, store.Prefix("EXAMPLE"), store.Task{Number: 3, Title: "Merging blocked task", Status: "blocked"}, false)
+	if err != nil {
+		t.Fatalf("describeActivity(3): %v", err)
+	}
+	if info3.Status != "blocked" || info3.Reason != "waiting for input" {
+		t.Fatalf("describeActivity(3) while merging blocked task = %+v, want blocked with original reason", info3)
+	}
+
+	// Verify CLI commands (status and list) agree while merging.
+	var snapshot struct {
+		Tasks []taskActivity `json:"tasks"`
+	}
+	if err := json.Unmarshal([]byte(run(t, root, "status", "--json")), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Tasks) != 2 || snapshot.Tasks[0].Number != 1 || snapshot.Tasks[0].Status != "active" || snapshot.Tasks[0].Reason != "" || snapshot.Tasks[0].PID != 0 {
+		t.Fatalf("status --json while merging = %+v", snapshot.Tasks)
+	}
+	if snapshot.Tasks[1].Number != 3 || snapshot.Tasks[1].Status != "blocked" || snapshot.Tasks[1].Reason != "waiting for input" {
+		t.Fatalf("status --json task 3 = %+v", snapshot.Tasks[1])
+	}
+	if activeList := run(t, root, "list", "active"); !strings.Contains(activeList, "EXAMPLE-1\tactive\tMerging active task") {
+		t.Fatalf("list active while merging = %q", activeList)
+	}
+	if blockedList := run(t, root, "list", "blocked"); strings.Contains(blockedList, "EXAMPLE-1\t") {
+		t.Fatalf("list blocked unexpectedly included merging task 1: %q", blockedList)
+	}
+
+	// Releasing example-1.lock leaves both locks unheld: genuinely stopped active
+	// task must now report as blocked with the stopped-run reason.
+	if err := taskLock1.Release(); err != nil {
+		t.Fatal(err)
+	}
+	activity = readActivityState(directory)
+	info1, _, err = describeActivity(activity, store.Prefix("EXAMPLE"), store.Task{Number: 1, Title: "Merging active task", Status: "active"}, false)
+	if err != nil {
+		t.Fatalf("describeActivity(1) after crash: %v", err)
+	}
+	const wantStopped = "previous run stopped; run this task again to continue"
+	if info1.Status != "blocked" || info1.Reason != wantStopped {
+		t.Fatalf("describeActivity(1) after both locks released = %+v, want blocked (%q)", info1, wantStopped)
+	}
+	if blockedList := run(t, root, "list", "blocked"); !strings.Contains(blockedList, "EXAMPLE-1\tblocked\tMerging active task") {
+		t.Fatalf("list blocked after crash = %q", blockedList)
+	}
+}

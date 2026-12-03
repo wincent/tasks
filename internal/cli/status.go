@@ -99,7 +99,18 @@ func describeActivity(state *activityState, prefix store.Prefix, task store.Task
 			result.PID = record.PID
 		}
 	case result.Status == "active":
-		result.Status, result.Reason = "blocked", "previous run stopped; run this task again to continue"
+		taskLock := taskLockPath(state.directory, prefix, task.Number)
+		held := false
+		if lockPath != taskLock && state.has(filepath.Base(taskLock)) {
+			var err error
+			held, err = lockHeld(taskLock)
+			if err != nil {
+				return result, nil, err
+			}
+		}
+		if !held {
+			result.Status, result.Reason = "blocked", "previous run stopped; run this task again to continue"
+		}
 	}
 	return result, record, nil
 }

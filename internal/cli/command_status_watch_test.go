@@ -1908,3 +1908,160 @@ func TestReadActivityStateRejectsFIFOAndSymlinks(t *testing.T) {
 		}
 	}
 }
+
+func TestWatchStateCacheMergingActiveTask(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t)
+	run(t, root, "create", "Merging active task", "--body", "requirements")
+	run(t, root, "create", "Crashed active task", "--body", "requirements")
+	run(t, root, "create", "Merging done task", "--body", "requirements")
+
+	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 1, "active", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 2, "active", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 3, "done", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := stateDirectory(paths)
+	t0 := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+
+	// Task 1: active with post-finishRun claim (ElapsedMS set, StartedAt/PID cleared),
+	// run-1.lock released, task-lifetime lock (example-1.lock) still held during mergeWork.
+	writeSessionFixture(t, directory, 1, root, "refs/heads/task/example-1-a", t0,
+		`{"type":"message","timestamp":"`+t0.Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"text","text":"Ready to merge."}]}}`,
+	)
+	rec1, err := readTaskSession(directory, 1)
+	if err != nil || rec1 == nil {
+		t.Fatalf("readTaskSession(1): %v %+v", err, rec1)
+	}
+	rec1.setElapsedDuration(90 * time.Second)
+	if err := writeTaskSession(directory, 1, *rec1); err != nil {
+		t.Fatal(err)
+	}
+	runLock1, err := state.TryLock(runLockPath(directory, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runLock1.Release(); err != nil {
+		t.Fatal(err)
+	}
+	taskLock1Path := taskLockPath(directory, store.Prefix("EXAMPLE"), 1)
+	taskLock1, err := state.TryLock(taskLock1Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taskLock1.Close()
+
+	// Task 2: active with both run-2.lock and example-2.lock released (crashed).
+	writeSessionFixture(t, directory, 2, root, "refs/heads/task/example-2-b", t0,
+		`{"type":"message","timestamp":"`+t0.Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"text","text":"Stopped."}]}}`,
+	)
+	rec2, err := readTaskSession(directory, 2)
+	if err != nil || rec2 == nil {
+		t.Fatalf("readTaskSession(2): %v %+v", err, rec2)
+	}
+	rec2.setElapsedDuration(45 * time.Second)
+	if err := writeTaskSession(directory, 2, *rec2); err != nil {
+		t.Fatal(err)
+	}
+	runLock2, err := state.TryLock(runLockPath(directory, 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runLock2.Release(); err != nil {
+		t.Fatal(err)
+	}
+	taskLock2, err := state.TryLock(taskLockPath(directory, store.Prefix("EXAMPLE"), 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := taskLock2.Release(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Task 3: done task holding task-lifetime lock during `tasks merge`.
+	writeSessionFixture(t, directory, 3, root, "refs/heads/task/example-3-c", t0,
+		`{"type":"message","timestamp":"`+t0.Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"text","text":"Done."}]}}`,
+	)
+	taskLock3, err := state.TryLock(taskLockPath(directory, store.Prefix("EXAMPLE"), 3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taskLock3.Close()
+
+	cache := newWatchStateCache(directory)
+	cache.now = func() time.Time { return testutil.SettledAfter(nil, state.RacyStatMargin) }
+	defer cache.close()
+
+	// Direct describeActivity check: task 1 stays active with live=false and
+	// records taskLock1Path in seenLocks so LockProbeCache retains the descriptor.
+	activity := cache.readActivity()
+	seenClaims := map[int]struct{}{}
+	seenLocks := map[string]struct{}{}
+	info1, _, live1, err := cache.describeActivity(activity, store.Prefix("EXAMPLE"), store.Task{Number: 1, Title: "Merging active task", Status: "active"}, seenClaims, seenLocks)
+	if err != nil {
+		t.Fatalf("describeActivity(1): %v", err)
+	}
+	if live1 || info1.Status != "active" || info1.Reason != "" || info1.PID != 0 {
+		t.Fatalf("describeActivity(1) = (%+v, live=%v), want active/no-reason/pid=0/live=false", info1, live1)
+	}
+	if _, ok := seenLocks[taskLock1Path]; !ok {
+		t.Fatalf("seenLocks missing task lock %q: %+v", taskLock1Path, seenLocks)
+	}
+
+	// Full collect check: task 1 is active (non-ticking, frozen elapsed), task 2
+	// is blocked with stopped-run reason, and done task 3 is excluded.
+	inspector := store.NewInspector(repo)
+	defer inspector.Close()
+	tasks, err := inspector.Inspect(store.Prefix("EXAMPLE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := cache.collect(tasks, nil, t0.Add(10*time.Second))
+	if snap.err != nil {
+		t.Fatalf("collect err = %v", snap.err)
+	}
+	if len(snap.tasks) != 2 {
+		t.Fatalf("len(snap.tasks) = %d, want 2: %+v", len(snap.tasks), snap.tasks)
+	}
+	got1, got2 := snap.tasks[0], snap.tasks[1]
+	if got1.info.Number != 1 || got1.info.Status != "active" || got1.info.Reason != "" || got1.info.PID != 0 || got1.ticking || !got1.hasElapsed || got1.elapsed != 90*time.Second {
+		t.Fatalf("merging task 1 = %+v", got1)
+	}
+	const wantStopped = "previous run stopped; run this task again to continue"
+	if got2.info.Number != 2 || got2.info.Status != "blocked" || got2.info.Reason != wantStopped || got2.ticking {
+		t.Fatalf("crashed task 2 = %+v", got2)
+	}
+
+	rendered := strings.Join(renderWatchLines(presentation{interactive: true, styled: false}, store.Prefix("EXAMPLE"), 80, snap, t0.Add(10*time.Second)), "\n")
+	if !strings.Contains(rendered, "EXAMPLE-1  active (90s)  Merging active task") {
+		t.Fatalf("rendered missing merging active task:\n%s", rendered)
+	}
+	if strings.Contains(rendered, "EXAMPLE-1  blocked") {
+		t.Fatalf("rendered unexpectedly reported merging task 1 as blocked:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "EXAMPLE-2  blocked (45s)  Crashed active task") {
+		t.Fatalf("rendered missing crashed task 2:\n%s", rendered)
+	}
+
+	// Once taskLock1 is released while still active in git, next collect marks
+	// task 1 as blocked with the stopped-run reason.
+	if err := taskLock1.Release(); err != nil {
+		t.Fatal(err)
+	}
+	snap = cache.collect(tasks, nil, t0.Add(20*time.Second))
+	if snap.err != nil || len(snap.tasks) != 2 {
+		t.Fatalf("post-release collect = %+v", snap)
+	}
+	if snap.tasks[0].info.Status != "blocked" || snap.tasks[0].info.Reason != wantStopped {
+		t.Fatalf("task 1 after task lock release = %+v, want blocked (%q)", snap.tasks[0].info, wantStopped)
+	}
+}
