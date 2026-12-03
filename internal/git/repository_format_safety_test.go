@@ -14,7 +14,14 @@ import (
 )
 
 func validateRepositoryFormat(gitdir string, configuration *environmentConfiguration) error {
-	_, err := inspectRepositoryFormat(gitdir, configuration, nil)
+	dir := filepath.Clean(gitdir)
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if resolved, err := evalRepositorySymlinks(dir); err == nil {
+		dir = resolved
+	}
+	_, err := inspectResolvedRepositoryFormat(dir, configuration, nil)
 	return err
 }
 
@@ -531,7 +538,7 @@ func TestValidateRepositoryFormatDoesNotFollowIncludesOrUnsafeFiles(t *testing.T
 				want = "cannot read repository format configuration"
 			case "commondir-symlink":
 				// Point the symlink at a valid commondir payload so native
-				// discovery succeeds and inspectRepositoryFormat enforces O_NOFOLLOW.
+				// discovery succeeds and the format check enforces O_NOFOLLOW.
 				validCommon := filepath.Join(outside, "secret-commondir")
 				testutil.WriteFile(t, validCommon, []byte(paths.CommonDir+"\n"))
 				if err := os.Symlink(validCommon, commondirPath); err != nil {
@@ -1176,7 +1183,7 @@ func TestValidateRepositoryFormatUsesParseCache(t *testing.T) {
 	testutil.WriteFile(t, configPath, []byte(initialConfig))
 
 	// First open after an unseen config parses .git/config once in
-	// inspectRepositoryFormat and reuses that entry in effectiveRecords.
+	// inspectResolvedRepositoryFormat and reuses that entry in effectiveRecords.
 	sharedBefore := parseCacheCount(&sharedConfigurationParses)
 	first, err := Open(root)
 	if err != nil {
@@ -1324,7 +1331,7 @@ func TestValidateRepositoryFormatUsesParseCache(t *testing.T) {
 	})
 
 	// Same-size, same-mtime switch to an unsupported format extension is caught
-	// immediately by inspectRepositoryFormat rather than serving stale cache.
+	// immediately by inspectResolvedRepositoryFormat rather than serving stale cache.
 	sha1Config := "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha1  \n"
 	sha256Config := "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n"
 	if len(sha1Config) != len(sha256Config) {

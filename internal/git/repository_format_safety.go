@@ -309,17 +309,6 @@ func validateCommonDirOwnership(configuration *environmentConfiguration, commonD
 
 // Inspect native config before opening the repository: the stable libgit2 ABI
 // cannot represent SHA-256 OIDs and must never attempt format conversion.
-func inspectRepositoryFormat(gitdir string, configuration *environmentConfiguration, preOpen *preOpenConfiguration) ([]hasconfigRecord, error) {
-	dir := filepath.Clean(gitdir)
-	if abs, err := filepath.Abs(dir); err == nil {
-		dir = abs
-	}
-	if resolved, err := evalRepositorySymlinks(dir); err == nil {
-		dir = filepath.Clean(resolved)
-	}
-	return inspectResolvedRepositoryFormat(dir, configuration, preOpen)
-}
-
 func inspectResolvedRepositoryFormat(resolvedGitDir string, configuration *environmentConfiguration, preOpen *preOpenConfiguration) ([]hasconfigRecord, error) {
 	dir := filepath.Clean(resolvedGitDir)
 	common, _, err := readBoundedRegularFile(filepath.Join(dir, "commondir"), maxCommondirBytes)

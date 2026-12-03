@@ -25,7 +25,7 @@ Keep Git operations in-process via libgit2, isolate tight per-entry loops in sin
 - Reuse a single opened `*git.Repository` across a CLI command's lifetime rather than reopening per helper.
 - Represent effective Git configuration with immutable, refcounted native data (`task_config_data`) wrapped by lightweight overlay handles (`task_config_overlay`) for O(1) snapshots, packed across cgo in a single call.
 - Cache parsed configuration files (`sharedConfigurationParses`) and the last applied `*C.git_config` keyed by canonical gitdir, branch, environment, discovered roots, and ordered file witnesses (resolved symlink identity, file stat identity, and exact bytes). Reuse the parse cache during pre-open repository format validation so repeated opens do not write temp files or double-parse `.git/config`.
-- Skip configuration refresh (`callNative(..., false, ...)`) on pure ODB and commit-graph operations (`Tree`, `TreeAt`, `Entry`, `Blob`, `HistoryPaths`, `IsAncestor`, `MergeBases`, `WriteBlob`, `WriteTree`, `WriteCommit`, `EditTree`, `CommitBuffer`, and signature helpers) whose behavior does not depend on refreshed Git config.
+- Skip configuration refresh (`callNative(..., false, ...)`) on pure ODB and commit-graph operations (`Tree`, `TreeAt`, `Entry`, `Blob`, `HistoryPathsUnsorted`, `IsAncestor`, `MergeBases`, `WriteBlob`, `WriteTree`, `WriteCommit`, `EditTree`, `CommitBuffer`, and signature helpers) whose behavior does not depend on refreshed Git config.
 
 ### cgo safety and platform isolation
 

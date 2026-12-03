@@ -228,11 +228,8 @@ func (r *Repository) changedOperationPathsForTesting(base, target ID) ([]string,
 	return paths, err
 }
 
-func validateCheckoutOperation(repo *C.git_repository, base, target *C.git_tree, policy sparsePolicy, current *C.git_index) error {
-	paths, err := sparseCheckoutPaths(repo, base, target, policy, current)
-	if err == nil {
-		paths, err = sparseOperationPaths(repo, paths, policy, current)
-	}
+func validateCheckoutOperation(repo *C.git_repository, base, target *C.git_tree) error {
+	paths, err := changedOperationPaths(repo, base, target)
 	if err != nil {
 		return err
 	}
@@ -242,10 +239,6 @@ func validateCheckoutOperation(repo *C.git_repository, base, target *C.git_tree,
 	var materialized []string
 	for _, path := range paths {
 		p, _ := cstring(path)
-		if sparseOmitted(policy, current, p) {
-			free(p)
-			continue
-		}
 		var entry *C.git_tree_entry
 		code := C.git_tree_entry_bypath(&entry, target, p)
 		free(p)

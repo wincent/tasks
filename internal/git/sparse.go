@@ -535,65 +535,6 @@ func readSparsePolicy(repo *C.git_repository) (sparsePolicy, error) {
 	return policy, err
 }
 
-func sparseOmitted(policy sparsePolicy, index *C.git_index, path *C.char) bool {
-	if policy.enabled {
-		return !policy.patterns.includes(C.GoString(path))
-	}
-	entry := C.task_index_get_exact(index, path)
-	if entry != nil && entry.flags_extended&C.GIT_INDEX_ENTRY_SKIP_WORKTREE != 0 {
-		return true
-	}
-	return false
-}
-
-func sparseOperationPaths(repo *C.git_repository, paths []string, policy sparsePolicy, index *C.git_index) ([]string, error) {
-	var selected []string
-	if len(paths) > 0 {
-		selected = make([]string, 0, len(paths))
-		workdir := C.GoString(C.git_repository_workdir(repo))
-		for _, path := range paths {
-			p, _ := cstring(path)
-			omitted := sparseOmitted(policy, index, p)
-			free(p)
-			_, presentErr := os.Lstat(filepath.Join(workdir, filepath.FromSlash(path)))
-			if !omitted || presentErr == nil {
-				selected = append(selected, path)
-			} else if !errors.Is(presentErr, os.ErrNotExist) {
-				return nil, presentErr
-			}
-		}
-	}
-	return selected, nil
-}
-
-// Include pattern transitions even when the tree content did not change.
-func sparseCheckoutPaths(repo *C.git_repository, base, target *C.git_tree, policy sparsePolicy, index *C.git_index) ([]string, error) {
-	paths, err := changedOperationPaths(repo, base, target)
-	if err != nil {
-		return nil, err
-	}
-	if !policy.enabled {
-		return paths, nil
-	}
-	seen := make(map[string]struct{}, len(paths))
-	for _, path := range paths {
-		seen[path] = struct{}{}
-	}
-	matcher := newSparseMatcher(policy.patterns)
-	count := C.git_index_entrycount(index)
-	for i := C.size_t(0); i < count; i++ {
-		e := C.git_index_get_byindex(index, i)
-		path := C.GoString(e.path)
-		if !matcher.includes(path) != (e.flags_extended&C.GIT_INDEX_ENTRY_SKIP_WORKTREE != 0) {
-			if _, ok := seen[path]; !ok {
-				seen[path] = struct{}{}
-				paths = append(paths, path)
-			}
-		}
-	}
-	return paths, nil
-}
-
 func configuredBool(repo *C.git_repository, key string, fallback bool) (bool, error) {
 	var config *C.git_config
 	if err := nativeError("read operation configuration", C.git_repository_config_snapshot(&config, repo)); err != nil {

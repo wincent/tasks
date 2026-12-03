@@ -193,7 +193,7 @@ func (r *Repository) Checkout(base, target ID) error {
 			return err
 		}
 		return checkoutPreservingSparse(repo, old, next, policy, current, func() error {
-			if err := validateCheckoutOperation(repo, old, next, policy, current); err != nil {
+			if err := validateCheckoutOperation(repo, old, next); err != nil {
 				return err
 			}
 			return nativeError("checkout implementation", C.task_checkout_implementation(repo, old, next))
