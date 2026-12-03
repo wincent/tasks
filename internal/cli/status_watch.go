@@ -309,6 +309,9 @@ func (c *watchStateCache) describeActivity(activity *activityState, prefix store
 	switch {
 	case live:
 		result.Status = "active"
+		if record != nil && record.PID > 0 && lockPath == runLockPath(c.directory, task.Number) {
+			result.PID = record.PID
+		}
 	case result.Status == "active":
 		result.Status, result.Reason = "blocked", "previous run stopped; run this task again to continue"
 	}
@@ -428,8 +431,15 @@ func renderWatchLines(p presentation, prefix store.Prefix, columns int, snapshot
 	}
 	for _, task := range snapshot.tasks {
 		status := p.status(task.info.Status)
+		var meta []string
 		if task.hasElapsed {
-			status = fmt.Sprintf("%s (%s)", status, formatElapsedDuration(task.elapsedAt(now)))
+			meta = append(meta, formatElapsedDuration(task.elapsedAt(now)))
+		}
+		if task.info.PID > 0 {
+			meta = append(meta, fmt.Sprintf("pid %d", task.info.PID))
+		}
+		if len(meta) > 0 {
+			status = fmt.Sprintf("%s (%s)", status, strings.Join(meta, ", "))
 		}
 		lines = append(lines, fmt.Sprintf("%s  %s  %s", p.paint(prefix.ID(task.info.Number), "4"), status, p.paint(task.info.Title, "3")))
 		if task.info.Worktree != "" {

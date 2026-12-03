@@ -23,9 +23,10 @@ type commandSpec struct {
 	autoCorrect     func(arguments) bool // Nil means suggest the spelling without running it.
 	min, max        int
 	options         map[string]optionKind
-	numbered        bool // The first positional argument is a task number, if given.
-	numberedAll     bool // All positional arguments are task numbers.
-	passArgsAfter   int  // Pass through the remaining argv after this many positionals.
+	rejectedFlags   map[string]string // Rejected flag -> specific usage error message.
+	numbered        bool              // The first positional argument is a task number, if given.
+	numberedAll     bool              // All positional arguments are task numbers.
+	passArgsAfter   int               // Pass through the remaining argv after this many positionals.
 	validate        func(arguments) error
 	positionalError string
 	usage           string // Arguments and options, after the command name.
@@ -56,6 +57,13 @@ func (r commandRegistry) register(spec commandSpec) {
 		options[name] = kind
 	}
 	spec.options = options
+	if len(spec.rejectedFlags) > 0 {
+		rejected := make(map[string]string, len(spec.rejectedFlags))
+		for name, message := range spec.rejectedFlags {
+			rejected[name] = message
+		}
+		spec.rejectedFlags = rejected
+	}
 	r[spec.name] = spec
 }
 

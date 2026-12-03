@@ -29,6 +29,7 @@ type taskSession struct {
 	Summary     string  `json:"summary,omitempty"`
 	ElapsedMS   *int64  `json:"elapsed_ms,omitempty"`
 	StartedAt   string  `json:"started_at,omitempty"`
+	PID         int     `json:"pid,omitempty"`
 }
 
 func parseStartedAt(raw string) (time.Time, bool) {
@@ -75,11 +76,13 @@ func (r *taskSession) setElapsedDuration(d time.Duration) {
 
 func (r *taskSession) startRun(at time.Time) {
 	r.StartedAt = at.UTC().Format(time.RFC3339Nano)
+	r.PID = os.Getpid()
 }
 
 func (r *taskSession) finishRun(at time.Time) {
 	startedAt, ok := parseStartedAt(r.StartedAt)
 	r.StartedAt = ""
+	r.PID = 0
 	if !ok {
 		return
 	}

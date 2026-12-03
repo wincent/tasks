@@ -79,10 +79,20 @@ func launchTask(ctx context.Context, cwd string, repo *git.Repository, a argumen
 	if err != nil {
 		return err
 	}
+	if !a.flags["--background"] && a.flags["--parallel"] {
+		fmt.Fprintln(streams.Err, "warning: --parallel cannot be used without --background; allowing this invocation because it targets a single task.")
+	}
 	return launchTaskWithOptions(ctx, cwd, repo, a, opts, streams)
 }
 
 func launchTaskWithOptions(ctx context.Context, cwd string, repo *git.Repository, a arguments, opts launchOptions, streams IO) error {
+	if a.flags["--background"] {
+		return launchDetachedTasks(ctx, cwd, repo, a, streams)
+	}
+	return launchTaskWithOptionsDetached(ctx, cwd, repo, a, opts, streams, nil)
+}
+
+func launchTaskWithOptionsDetached(ctx context.Context, cwd string, repo *git.Repository, a arguments, opts launchOptions, streams IO, detached *detachedRuntime) error {
 	var status *terminal.ProgramStatus
 	if a.action != "pi" && opts.terminalStatus {
 		status = terminal.NewProgramStatus(streams.Out, streams.getenv("TMUX"), streams.getenv("TERM"))
@@ -94,7 +104,11 @@ func launchTaskWithOptions(ctx context.Context, cwd string, repo *git.Repository
 		if i > 0 {
 			taskArgs.localHistoryVerified = false
 		}
-		if err = runLaunchTask(ctx, cwd, repo, taskArgs, n, opts.model, opts.hasModel, streams, status); err != nil {
+		taskStreams := streams
+		if detached != nil && detached.logFile != nil {
+			taskStreams.Err = detached.logFile
+		}
+		if err = runLaunchTask(ctx, cwd, repo, taskArgs, n, opts.model, opts.hasModel, taskStreams, status, detached); err != nil {
 			break
 		}
 	}
@@ -102,7 +116,7 @@ func launchTaskWithOptions(ctx context.Context, cwd string, repo *git.Repository
 	return err
 }
 
-func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a arguments, n int, model string, hasModel bool, streams IO, status *terminal.ProgramStatus) error {
+func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a arguments, n int, model string, hasModel bool, streams IO, status *terminal.ProgramStatus, detached *detachedRuntime) error {
 	prefix, defaultTarget := a.prefix, a.defaultTarget
 	interactive := a.action == "pi"
 	if err := a.requireLocalHistory(repo); err != nil {
@@ -167,6 +181,19 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 	if err != nil {
 		return err
 	}
+	openedLog := false
+	ensureLog := func() error {
+		if detached == nil || openedLog {
+			return nil
+		}
+		file, err := detached.switchLog(runLogPath(directory, n))
+		if err != nil {
+			return err
+		}
+		streams.Err = file
+		openedLog = true
+		return nil
+	}
 	if source.Paths.WorkDir == "" {
 		if previous.Branch != "" {
 			// Resume the retained branch only if it has commits that
@@ -185,6 +212,9 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 		status.Working()
 		source, err = createCheckout(repo, branchStem(prefix, n)+"-", base, previous.Branch)
 		if err != nil {
+			return err
+		}
+		if err := ensureLog(); err != nil {
 			return err
 		}
 		if err := checkoutHook(ctx, source, base, streams); err != nil {
@@ -216,6 +246,9 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 	defer func() {
 		finishLock(runLock, releaseLocks)
 	}()
+	if err := ensureLog(); err != nil {
+		return err
+	}
 	loan, err := lock.Lend()
 	if err != nil {
 		return err
@@ -252,6 +285,7 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 	record.startRun(streams.currentTime())
 	if err := writeTaskSession(directory, n, record); err != nil {
 		record.StartedAt = ""
+		record.PID = 0
 		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, err)
 	}
 	fmt.Fprintf(streams.Err, "%s\nTopic: %s\nCheckout: %s\nSession: %s\n",
@@ -259,6 +293,21 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 		diagnostics.inline(string(target)),
 		diagnostics.inline(root),
 		diagnostics.inline(record.SessionFile))
+	if detached != nil && !detached.ready.sent {
+		if err := detached.ready.reportSuccess(detachedLaunch{
+			TaskID:   task.ID(),
+			Title:    task.Title,
+			Topic:    string(target),
+			Checkout: root,
+			Session:  record.SessionFile,
+			Log:      detached.logPath,
+			PID:      os.Getpid(),
+		}); err != nil {
+			record.finishRun(streams.currentTime())
+			_ = writeTaskSession(directory, n, record)
+			return launchBlocked(repo, directory, prefix, defaultTarget, n, record, fmt.Errorf("handoff to launcher failed: %w", err))
+		}
+	}
 	status.Working()
 	releaseLocks = false
 	result := runner.Run(ctx, child)

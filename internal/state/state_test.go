@@ -1848,3 +1848,121 @@ func TestVersionSettled(t *testing.T) {
 		t.Fatal("VersionSettled rejected settled ctime with backdated mtime")
 	}
 }
+
+func TestOpenRegularTruncate(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	// Creating a new regular file uses 0600 permissions.
+	logPath := filepath.Join(dir, "run-1.log")
+	f, err := OpenRegularTruncate(logPath, 0600)
+	if err != nil {
+		t.Fatalf("OpenRegularTruncate create: %v", err)
+	}
+	if _, err := f.WriteString("first run output\n"); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0600 {
+		t.Fatalf("permissions = %04o, want 0600", perm)
+	}
+
+	// Reopening truncates prior contents.
+	f, err = OpenRegularTruncate(logPath, 0600)
+	if err != nil {
+		t.Fatalf("OpenRegularTruncate truncate: %v", err)
+	}
+	if _, err := f.WriteString("second\n"); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "second\n" {
+		t.Fatalf("content after truncate = %q, want %q", got, "second\n")
+	}
+
+	// Symlink to an existing file is rejected without truncating its target.
+	target := filepath.Join(dir, "target.txt")
+	if err := os.WriteFile(target, []byte("precious\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.log")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if bad, err := OpenRegularTruncate(link, 0600); !errors.Is(err, ErrNotRegularFile) {
+		if bad != nil {
+			bad.Close()
+		}
+		t.Fatalf("OpenRegularTruncate(symlink) = %v, want ErrNotRegularFile", err)
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "precious\n" {
+		t.Fatalf("symlink target modified: %q, %v", got, err)
+	}
+
+	// Dangling symlink is rejected without creating its target.
+	missingTarget := filepath.Join(dir, "never-created.txt")
+	dangling := filepath.Join(dir, "dangling.log")
+	if err := os.Symlink(missingTarget, dangling); err != nil {
+		t.Fatal(err)
+	}
+	if bad, err := OpenRegularTruncate(dangling, 0600); !errors.Is(err, ErrNotRegularFile) {
+		if bad != nil {
+			bad.Close()
+		}
+		t.Fatalf("OpenRegularTruncate(dangling) = %v, want ErrNotRegularFile", err)
+	}
+	if _, err := os.Lstat(missingTarget); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dangling symlink target should not exist: %v", err)
+	}
+
+	// Directory is rejected.
+	subdir := filepath.Join(dir, "subdir.log")
+	if err := os.Mkdir(subdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if bad, err := OpenRegularTruncate(subdir, 0600); !errors.Is(err, ErrNotRegularFile) {
+		if bad != nil {
+			bad.Close()
+		}
+		t.Fatalf("OpenRegularTruncate(dir) = %v, want ErrNotRegularFile", err)
+	}
+
+	// FIFO without reader is rejected without blocking.
+	fifo := filepath.Join(dir, "fifo.log")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if bad, err := OpenRegularTruncate(fifo, 0600); !errors.Is(err, ErrNotRegularFile) {
+		if bad != nil {
+			bad.Close()
+		}
+		t.Fatalf("OpenRegularTruncate(fifo no reader) = %v, want ErrNotRegularFile", err)
+	}
+
+	// FIFO with an active reader is still rejected via fstat.
+	reader, err := os.OpenFile(fifo, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if bad, err := OpenRegularTruncate(fifo, 0600); !errors.Is(err, ErrNotRegularFile) {
+		if bad != nil {
+			bad.Close()
+		}
+		t.Fatalf("OpenRegularTruncate(fifo with reader) = %v, want ErrNotRegularFile", err)
+	}
+}
