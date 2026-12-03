@@ -453,26 +453,10 @@ func TestMergeSparseCaseCollidingOmissions(t *testing.T) {
 
 func assertExactDiskPath(t *testing.T, root, slashPath string) {
 	t.Helper()
-	parts := strings.Split(slashPath, "/")
 	dir := root
-	for _, part := range parts {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			t.Fatalf("ReadDir(%q): %v", dir, err)
-		}
-		found := false
-		for _, e := range entries {
-			if e.Name() == part {
-				found = true
-				break
-			}
-		}
-		if !found {
-			names := make([]string, len(entries))
-			for i, e := range entries {
-				names[i] = e.Name()
-			}
-			t.Fatalf("path %q missing exact component %q in %q (entries: %v)", slashPath, part, dir, names)
+	for _, part := range strings.Split(slashPath, "/") {
+		if !testutil.HasLiteralEntry(t, dir, part) {
+			t.Fatalf("path %q missing exact component %q in %q", slashPath, part, dir)
 		}
 		dir = filepath.Join(dir, part)
 	}

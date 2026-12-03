@@ -857,56 +857,131 @@ func TestConfigurationFileCaptureRejectsNonRegularAndOversized(t *testing.T) {
 	}
 }
 
+type nulConfigPayload struct {
+	name    string
+	content string
+}
+
+func nulConfigTargets(t *testing.T) (regular, fifo string) {
+	t.Helper()
+	dir := t.TempDir()
+	regular = filepath.Join(dir, "secret-target.cfg")
+	writeCommandInclude(t, regular, "[tasktool]\nvalue = secret-from-target\n")
+	fifo = filepath.Join(dir, "secret-target.fifo")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return regular, fifo
+}
+
+func nulConfigPayloads(target string) []nulConfigPayload {
+	return []nulConfigPayload{
+		{
+			name:    "include-after-nul-backslash",
+			content: "[a]\nk = x\x00\\\n[include]\n\tpath = " + target + "\n",
+		},
+		{
+			name:    "includeIf-after-nul-backslash",
+			content: "[a]\nk = x\x00\\\n[includeIf \"gitdir:**\"]\n\tpath = " + target + "\n",
+		},
+		{
+			name:    "include-after-quoted-nul-backslash",
+			content: "[a]\nk = \"x\x00\"\\\n[include]\n\tpath = " + target + "\n",
+		},
+		{
+			name:    "include-after-nul-comment-backslash",
+			content: "[a]\nk = x\x00 # comment\\\n[include]\n\tpath = " + target + "\n",
+		},
+		{
+			name:    "includeIf-after-nul-backslash-crlf",
+			content: "[a]\nk = x\x00\\\r\n[includeIf \"onbranch:main\"]\n\tpath = " + target + "\n",
+		},
+	}
+}
+
 func TestConfigurationParseRejectsNULBytes(t *testing.T) {
+	t.Parallel()
 	if err := initialize(); err != nil {
 		t.Fatal(err)
 	}
 
-	makeTargets := func(t *testing.T) (regular, fifo string) {
-		t.Helper()
-		dir := t.TempDir()
-		regular = filepath.Join(dir, "secret-target.cfg")
-		writeCommandInclude(t, regular, "[tasktool]\nvalue = secret-from-target\n")
-		fifo = filepath.Join(dir, "secret-target.fifo")
-		if err := syscall.Mkfifo(fifo, 0600); err != nil {
-			t.Fatal(err)
+	regular, fifo := nulConfigTargets(t)
+	for _, targetKind := range []struct {
+		name string
+		path string
+	}{
+		{name: "regular", path: regular},
+		{name: "fifo", path: fifo},
+	} {
+		for _, tc := range nulConfigPayloads(targetKind.path)[:2] {
+			t.Run("local-config/"+targetKind.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				_, root := fixture(t, false)
+				configPath := filepath.Join(root, ".git", "config")
+				existing, err := os.ReadFile(configPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeCommandInclude(t, configPath, string(existing)+"\n"+tc.content)
+
+				opened, err := Open(root)
+				if opened != nil {
+					opened.Close()
+				}
+				if err == nil {
+					t.Fatal("Open accepted NUL-bearing local config")
+				}
+				if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), targetKind.path) {
+					t.Fatalf("Open error leaked sensitive details: %v", err)
+				}
+			})
+
+			t.Run("local-include/"+targetKind.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				_, root := fixture(t, false)
+				incPath := filepath.Join(t.TempDir(), "secret-included.cfg")
+				writeCommandInclude(t, incPath, tc.content)
+				configPath := filepath.Join(root, ".git", "config")
+				existing, err := os.ReadFile(configPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeCommandInclude(t, configPath, string(existing)+"\n[include]\n\tpath = "+incPath+"\n")
+
+				opened, err := Open(root)
+				if opened != nil {
+					opened.Close()
+				}
+				if err == nil || err.Error() != errConfigurationContainsNUL.Error() {
+					t.Fatalf("Open local include: got %v, want %v", err, errConfigurationContainsNUL)
+				}
+			})
 		}
-		return regular, fifo
 	}
 
-	payloads := func(target string) []struct {
-		name    string
-		content string
-	} {
-		return []struct {
-			name    string
-			content string
-		}{
-			{
-				name:    "include-after-nul-backslash",
-				content: "[a]\nk = x\x00\\\n[include]\n\tpath = " + target + "\n",
-			},
-			{
-				name:    "includeIf-after-nul-backslash",
-				content: "[a]\nk = x\x00\\\n[includeIf \"gitdir:**\"]\n\tpath = " + target + "\n",
-			},
-			{
-				name:    "include-after-quoted-nul-backslash",
-				content: "[a]\nk = \"x\x00\"\\\n[include]\n\tpath = " + target + "\n",
-			},
-			{
-				name:    "include-after-nul-comment-backslash",
-				content: "[a]\nk = x\x00 # comment\\\n[include]\n\tpath = " + target + "\n",
-			},
-			{
-				name:    "includeIf-after-nul-backslash-crlf",
-				content: "[a]\nk = x\x00\\\r\n[includeIf \"onbranch:main\"]\n\tpath = " + target + "\n",
-			},
+	t.Run("post-open-refresh", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t, false)
+		configPath := filepath.Join(root, ".git", "config")
+		existing, err := os.ReadFile(configPath)
+		if err != nil {
+			t.Fatal(err)
 		}
+		writeCommandInclude(t, configPath, string(existing)+"\n[a]\nk = x\x00\\\n[include]\n\tpath = "+fifo+"\n")
+
+		if _, err := repo.Config("tasktool.value"); err == nil || err.Error() != errConfigurationContainsNUL.Error() {
+			t.Fatalf("Config after NUL edit: got %v, want %v", err, errConfigurationContainsNUL)
+		}
+	})
+}
+
+func TestConfigurationParseRejectsNULBytesWithEnvironment(t *testing.T) {
+	if err := initialize(); err != nil {
+		t.Fatal(err)
 	}
 
 	t.Run("direct-parsers", func(t *testing.T) {
-		regular, fifo := makeTargets(t)
+		regular, fifo := nulConfigTargets(t)
 		origin := filepath.Join(t.TempDir(), "secret-origin.cfg")
 		t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "nonexistent-tmpdir"))
 		for _, targetKind := range []struct {
@@ -916,7 +991,7 @@ func TestConfigurationParseRejectsNULBytes(t *testing.T) {
 			{name: "regular", path: regular},
 			{name: "fifo", path: fifo},
 		} {
-			for _, tc := range payloads(targetKind.path) {
+			for _, tc := range nulConfigPayloads(targetKind.path) {
 				t.Run(targetKind.name+"/"+tc.name, func(t *testing.T) {
 					checkErr := func(label string, err error) {
 						t.Helper()
@@ -959,8 +1034,8 @@ func TestConfigurationParseRejectsNULBytes(t *testing.T) {
 		}
 	})
 
-	t.Run("repository-open-and-command-includes", func(t *testing.T) {
-		regular, fifo := makeTargets(t)
+	t.Run("command-include", func(t *testing.T) {
+		regular, fifo := nulConfigTargets(t)
 		for _, targetKind := range []struct {
 			name string
 			path string
@@ -968,49 +1043,8 @@ func TestConfigurationParseRejectsNULBytes(t *testing.T) {
 			{name: "regular", path: regular},
 			{name: "fifo", path: fifo},
 		} {
-			for _, tc := range payloads(targetKind.path)[:2] {
-				t.Run("local-config/"+targetKind.name+"/"+tc.name, func(t *testing.T) {
-					_, root := fixture(t, false)
-					configPath := filepath.Join(root, ".git", "config")
-					existing, err := os.ReadFile(configPath)
-					if err != nil {
-						t.Fatal(err)
-					}
-					writeCommandInclude(t, configPath, string(existing)+"\n"+tc.content)
-
-					opened, err := Open(root)
-					if opened != nil {
-						opened.Close()
-					}
-					if err == nil {
-						t.Fatal("Open accepted NUL-bearing local config")
-					}
-					if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), targetKind.path) {
-						t.Fatalf("Open error leaked sensitive details: %v", err)
-					}
-				})
-
-				t.Run("local-include/"+targetKind.name+"/"+tc.name, func(t *testing.T) {
-					_, root := fixture(t, false)
-					incPath := filepath.Join(t.TempDir(), "secret-included.cfg")
-					writeCommandInclude(t, incPath, tc.content)
-					configPath := filepath.Join(root, ".git", "config")
-					existing, err := os.ReadFile(configPath)
-					if err != nil {
-						t.Fatal(err)
-					}
-					writeCommandInclude(t, configPath, string(existing)+"\n[include]\n\tpath = "+incPath+"\n")
-
-					opened, err := Open(root)
-					if opened != nil {
-						opened.Close()
-					}
-					if err == nil || err.Error() != errConfigurationContainsNUL.Error() {
-						t.Fatalf("Open local include: got %v, want %v", err, errConfigurationContainsNUL)
-					}
-				})
-
-				t.Run("command-include/"+targetKind.name+"/"+tc.name, func(t *testing.T) {
+			for _, tc := range nulConfigPayloads(targetKind.path)[:2] {
+				t.Run(targetKind.name+"/"+tc.name, func(t *testing.T) {
 					_, root := fixture(t, false)
 					cmdPath := filepath.Join(t.TempDir(), "secret-command.cfg")
 					writeCommandInclude(t, cmdPath, tc.content)
@@ -1027,20 +1061,6 @@ func TestConfigurationParseRejectsNULBytes(t *testing.T) {
 				})
 			}
 		}
-
-		t.Run("post-open-refresh", func(t *testing.T) {
-			repo, root := fixture(t, false)
-			configPath := filepath.Join(root, ".git", "config")
-			existing, err := os.ReadFile(configPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			writeCommandInclude(t, configPath, string(existing)+"\n[a]\nk = x\x00\\\n[include]\n\tpath = "+fifo+"\n")
-
-			if _, err := repo.Config("tasktool.value"); err == nil || err.Error() != errConfigurationContainsNUL.Error() {
-				t.Fatalf("Config after NUL edit: got %v, want %v", err, errConfigurationContainsNUL)
-			}
-		})
 	})
 }
 

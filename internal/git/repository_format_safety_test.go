@@ -25,6 +25,22 @@ func validateRepositoryFormat(gitdir string, configuration *environmentConfigura
 	return err
 }
 
+func withUnownedPathCheck(t *testing.T, unowned func(path string) (bool, error)) {
+	t.Helper()
+	original := repositoryPathOwnedByCurrentUser
+	repositoryPathOwnedByCurrentUser = func(path string) (bool, error) {
+		deny, err := unowned(path)
+		if err != nil {
+			return false, err
+		}
+		if deny {
+			return false, nil
+		}
+		return original(path)
+	}
+	t.Cleanup(func() { repositoryPathOwnedByCurrentUser = original })
+}
+
 func withUnownedPaths(t *testing.T, roots ...string) {
 	t.Helper()
 	resolvedRoots := make([]string, len(roots))
@@ -35,8 +51,7 @@ func withUnownedPaths(t *testing.T, roots ...string) {
 		}
 		resolvedRoots[i] = filepath.Clean(resolved)
 	}
-	original := repositoryPathOwnedByCurrentUser
-	repositoryPathOwnedByCurrentUser = func(path string) (bool, error) {
+	withUnownedPathCheck(t, func(path string) (bool, error) {
 		resolved, err := filepath.EvalSymlinks(path)
 		if err != nil {
 			return false, err
@@ -44,12 +59,28 @@ func withUnownedPaths(t *testing.T, roots ...string) {
 		resolved = filepath.Clean(resolved)
 		for _, unowned := range resolvedRoots {
 			if resolved == unowned || strings.HasPrefix(resolved, unowned+string(filepath.Separator)) {
-				return false, nil
+				return true, nil
 			}
 		}
-		return original(path)
+		return false, nil
+	})
+}
+
+func withUnownedExactPaths(t *testing.T, paths ...string) {
+	t.Helper()
+	cleaned := make([]string, len(paths))
+	for i, path := range paths {
+		cleaned[i] = filepath.Clean(path)
 	}
-	t.Cleanup(func() { repositoryPathOwnedByCurrentUser = original })
+	withUnownedPathCheck(t, func(path string) (bool, error) {
+		clean := filepath.Clean(path)
+		for _, unowned := range cleaned {
+			if clean == unowned {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
 }
 
 func TestReadBoundedRegularFileRejectsSymlinkFIFOAndOversized(t *testing.T) {
@@ -1816,14 +1847,7 @@ func TestDotGitSymlinkOwnershipValidatedWithLstat(t *testing.T) {
 		}
 		expectedDotGit := filepath.Join(filepath.Clean(resolvedWorkDir), ".git")
 
-		original := repositoryPathOwnedByCurrentUser
-		repositoryPathOwnedByCurrentUser = func(path string) (bool, error) {
-			if filepath.Clean(path) == expectedDotGit {
-				return false, nil
-			}
-			return original(path)
-		}
-		t.Cleanup(func() { repositoryPathOwnedByCurrentUser = original })
+		withUnownedExactPaths(t, expectedDotGit)
 
 		configPath := filepath.Join(targetGitDir, "config")
 		originalConfig, err := os.ReadFile(configPath)
@@ -1885,14 +1909,7 @@ func TestDotGitSymlinkOwnershipValidatedWithLstat(t *testing.T) {
 		}
 		resolvedGitfile = filepath.Clean(resolvedGitfile)
 
-		original := repositoryPathOwnedByCurrentUser
-		repositoryPathOwnedByCurrentUser = func(path string) (bool, error) {
-			if filepath.Clean(path) == resolvedGitfile {
-				return false, nil
-			}
-			return original(path)
-		}
-		t.Cleanup(func() { repositoryPathOwnedByCurrentUser = original })
+		withUnownedExactPaths(t, resolvedGitfile)
 
 		writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n")
 		opened, err := Open(workdir)

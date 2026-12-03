@@ -865,16 +865,10 @@ func TestLoadXDGAndErrors(t *testing.T) {
 
 	t.Run("unreadable config file returns error", func(t *testing.T) {
 		t.Parallel()
-		if os.Geteuid() == 0 {
-			t.Skip("root can read 0000 files")
-		}
 		xdg := t.TempDir()
 		cfgPath := filepath.Join(xdg, "tasks", "config.yml")
 		writeConfig(t, cfgPath, "models:\n  aliases:\n    sol: foo\n")
-		if err := os.Chmod(cfgPath, 0000); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.Chmod(cfgPath, 0600) })
+		testutil.RequireUnreadableFile(t, cfgPath)
 
 		_, err := Load(xdg, "")
 		if err == nil || !strings.Contains(err.Error(), cfgPath) {

@@ -314,10 +314,6 @@ func TestInspectCheckoutEnforcesOwnershipSafety(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		t.Fatal(err)
-	}
 	resolvedWt2, err := filepath.EvalSymlinks(wt2)
 	if err != nil {
 		t.Fatal(err)
@@ -325,18 +321,6 @@ func TestInspectCheckoutEnforcesOwnershipSafety(t *testing.T) {
 	resolvedCommon, err := filepath.EvalSymlinks(rootPaths.CommonDir)
 	if err != nil {
 		t.Fatal(err)
-	}
-
-	withFakeUnowned := func(t *testing.T, unowned func(path string) bool) {
-		t.Helper()
-		original := repositoryPathOwnedByCurrentUser
-		repositoryPathOwnedByCurrentUser = func(path string) (bool, error) {
-			if unowned(path) {
-				return false, nil
-			}
-			return original(path)
-		}
-		t.Cleanup(func() { repositoryPathOwnedByCurrentUser = original })
 	}
 
 	assertOwnershipRejected := func(t *testing.T, path string, batch []string) {
@@ -357,16 +341,12 @@ func TestInspectCheckoutEnforcesOwnershipSafety(t *testing.T) {
 	}
 
 	t.Run("foreign-owned-primary", func(t *testing.T) {
-		withFakeUnowned(t, func(path string) bool {
-			return path == resolvedRoot || strings.HasPrefix(path, resolvedRoot+string(filepath.Separator))
-		})
+		withUnownedPaths(t, root)
 		assertOwnershipRejected(t, root, []string{root})
 	})
 
 	t.Run("foreign-owned-linked-worktree-in-batch", func(t *testing.T) {
-		withFakeUnowned(t, func(path string) bool {
-			return path == resolvedWt2 || strings.HasPrefix(path, resolvedWt2+string(filepath.Separator))
-		})
+		withUnownedPaths(t, wt2)
 		assertOwnershipRejected(t, wt2, []string{wt1, wt2})
 
 		// Allowing wt2 via global safe.directory admits both OpenCheckout and InspectCheckout(s).
@@ -381,9 +361,7 @@ func TestInspectCheckoutEnforcesOwnershipSafety(t *testing.T) {
 	})
 
 	t.Run("foreign-owned-commondir-target", func(t *testing.T) {
-		withFakeUnowned(t, func(path string) bool {
-			return path == resolvedCommon
-		})
+		withUnownedExactPaths(t, resolvedCommon)
 		assertOwnershipRejected(t, wt1, []string{wt1})
 	})
 
@@ -403,9 +381,7 @@ func TestInspectCheckoutEnforcesOwnershipSafety(t *testing.T) {
 		if err := os.Symlink(targetGitDir, dotGit); err != nil {
 			t.Fatal(err)
 		}
-		withFakeUnowned(t, func(path string) bool {
-			return filepath.Clean(path) == filepath.Clean(dotGit)
-		})
+		withUnownedExactPaths(t, dotGit)
 		assertOwnershipRejected(t, workDir, []string{wt1, workDir})
 	})
 
@@ -496,29 +472,31 @@ func TestInspectCheckoutEnforcesBareDiscoveryPolicy(t *testing.T) {
 	}
 }
 
+func assertInspectCheckoutRejectedSameAsOpen(t *testing.T, host *Repository, hostRoot, target, wantSubstring string) {
+	t.Helper()
+	opened, _, openErr := OpenCheckout(target)
+	if opened != nil {
+		opened.Close()
+	}
+	if openErr == nil || !strings.Contains(openErr.Error(), wantSubstring) {
+		t.Fatalf("OpenCheckout(%s) = %v, want substring %q", target, openErr, wantSubstring)
+	}
+	if _, err := InspectCheckout(target); err == nil || err.Error() != openErr.Error() {
+		t.Fatalf("InspectCheckout(%s) = %v, want %q", target, err, openErr.Error())
+	}
+	if _, err := host.InspectCheckouts([]string{hostRoot, target}); err == nil || err.Error() != openErr.Error() {
+		t.Fatalf("InspectCheckouts([hostRoot, %s]) = %v, want %q", target, err, openErr.Error())
+	}
+}
+
 func TestInspectCheckoutEnforcesFormatAndSymlinkSafety(t *testing.T) {
+	t.Parallel()
 	host, hostRoot := fixture(t, false)
 	tip := commit(t, host, "first")
 	publish(t, host, "refs/heads/main", tip, ID{})
 
-	assertRejectedSameAsOpen := func(t *testing.T, target string, wantSubstring string) {
-		t.Helper()
-		opened, _, openErr := OpenCheckout(target)
-		if opened != nil {
-			opened.Close()
-		}
-		if openErr == nil || !strings.Contains(openErr.Error(), wantSubstring) {
-			t.Fatalf("OpenCheckout(%s) = %v, want substring %q", target, openErr, wantSubstring)
-		}
-		if _, err := InspectCheckout(target); err == nil || err.Error() != openErr.Error() {
-			t.Fatalf("InspectCheckout(%s) = %v, want %q", target, err, openErr.Error())
-		}
-		if _, err := host.InspectCheckouts([]string{hostRoot, target}); err == nil || err.Error() != openErr.Error() {
-			t.Fatalf("InspectCheckouts([hostRoot, %s]) = %v, want %q", target, err, openErr.Error())
-		}
-	}
-
 	t.Run("sha256-object-format", func(t *testing.T) {
+		t.Parallel()
 		r, root := fixture(t, false)
 		paths, err := r.Paths()
 		if err != nil {
@@ -526,10 +504,11 @@ func TestInspectCheckoutEnforcesFormatAndSymlinkSafety(t *testing.T) {
 		}
 		r.Close()
 		testutil.WriteFile(t, filepath.Join(paths.CommonDir, "config"), []byte("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n"))
-		assertRejectedSameAsOpen(t, root, "SHA-256")
+		assertInspectCheckoutRejectedSameAsOpen(t, host, hostRoot, root, "SHA-256")
 	})
 
 	t.Run("reftable-ref-storage", func(t *testing.T) {
+		t.Parallel()
 		r, root := fixture(t, false)
 		paths, err := r.Paths()
 		if err != nil {
@@ -537,10 +516,11 @@ func TestInspectCheckoutEnforcesFormatAndSymlinkSafety(t *testing.T) {
 		}
 		r.Close()
 		testutil.WriteFile(t, filepath.Join(paths.CommonDir, "config"), []byte("[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefstorage = reftable\n"))
-		assertRejectedSameAsOpen(t, root, "reftable")
+		assertInspectCheckoutRejectedSameAsOpen(t, host, hostRoot, root, "reftable")
 	})
 
 	t.Run("symlinked-commondir-config", func(t *testing.T) {
+		t.Parallel()
 		r, root := fixture(t, false)
 		paths, err := r.Paths()
 		if err != nil {
@@ -556,10 +536,11 @@ func TestInspectCheckoutEnforcesFormatAndSymlinkSafety(t *testing.T) {
 		if err := os.Symlink(outside, configPath); err != nil {
 			t.Fatal(err)
 		}
-		assertRejectedSameAsOpen(t, root, "cannot read repository format configuration")
+		assertInspectCheckoutRejectedSameAsOpen(t, host, hostRoot, root, "cannot read repository format configuration")
 	})
 
 	t.Run("symlinked-commondir-file", func(t *testing.T) {
+		t.Parallel()
 		r, _ := fixture(t, false)
 		first := commit(t, r, "first")
 		publish(t, r, "refs/heads/main", first, ID{})
@@ -582,10 +563,11 @@ func TestInspectCheckoutEnforcesFormatAndSymlinkSafety(t *testing.T) {
 		if err := os.Symlink(outside, commondirFile); err != nil {
 			t.Fatal(err)
 		}
-		assertRejectedSameAsOpen(t, wtDir, "cannot read repository common directory")
+		assertInspectCheckoutRejectedSameAsOpen(t, host, hostRoot, wtDir, "cannot read repository common directory")
 	})
 
 	t.Run("symlinked-head", func(t *testing.T) {
+		t.Parallel()
 		r, root := fixture(t, false)
 		paths, err := r.Paths()
 		if err != nil {
@@ -601,16 +583,18 @@ func TestInspectCheckoutEnforcesFormatAndSymlinkSafety(t *testing.T) {
 		if err := os.Symlink(outside, headPath); err != nil {
 			t.Fatal(err)
 		}
-		assertRejectedSameAsOpen(t, root, "cannot read Git ownership include branch context")
+		assertInspectCheckoutRejectedSameAsOpen(t, host, hostRoot, root, "cannot read Git ownership include branch context")
 	})
 
 	t.Run("symlinked-config-worktree", func(t *testing.T) {
+		t.Parallel()
 		for _, enabled := range []bool{false, true} {
 			name := "disabled"
 			if enabled {
 				name = "enabled"
 			}
 			t.Run(name, func(t *testing.T) {
+				t.Parallel()
 				r, root := fixture(t, false)
 				paths, err := r.Paths()
 				if err != nil {
@@ -634,12 +618,13 @@ func TestInspectCheckoutEnforcesFormatAndSymlinkSafety(t *testing.T) {
 				if err := os.Symlink(outside, wtConfig); err != nil {
 					t.Fatal(err)
 				}
-				assertRejectedSameAsOpen(t, root, "cannot read ordinary Git configuration")
+				assertInspectCheckoutRejectedSameAsOpen(t, host, hostRoot, root, "cannot read ordinary Git configuration")
 			})
 		}
 	})
 
 	t.Run("symlinked-config-worktree-preincluded-by-sibling-worktree", func(t *testing.T) {
+		t.Parallel()
 		r, _ := fixture(t, false)
 		first := commit(t, r, "first")
 		publish(t, r, "refs/heads/main", first, ID{})
@@ -684,6 +669,12 @@ func TestInspectCheckoutEnforcesFormatAndSymlinkSafety(t *testing.T) {
 			t.Fatalf("InspectCheckouts([wt1, wt2]) = %v, want regular-file rejection", err)
 		}
 	})
+}
+
+func TestInspectCheckoutEnforcesDiscoveryAndEnvironmentSafety(t *testing.T) {
+	host, hostRoot := fixture(t, false)
+	tip := commit(t, host, "first")
+	publish(t, host, "refs/heads/main", tip, ID{})
 
 	t.Run("post-open-gitdir-mismatch", func(t *testing.T) {
 		workdir := filepath.Join(t.TempDir(), "workdir")
@@ -726,6 +717,6 @@ func TestInspectCheckoutEnforcesFormatAndSymlinkSafety(t *testing.T) {
 
 	t.Run("disallowed-environment-override", func(t *testing.T) {
 		t.Setenv("GIT_DIR", hostRoot)
-		assertRejectedSameAsOpen(t, hostRoot, "GIT_DIR")
+		assertInspectCheckoutRejectedSameAsOpen(t, host, hostRoot, hostRoot, "GIT_DIR")
 	})
 }

@@ -190,10 +190,11 @@ func TestDetachedWorktreeAdmissionIsReadOnly(t *testing.T) {
 }
 
 func TestDetachedWorktreePreservesCollisions(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"path", "ref", "registration", "raced-path"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			repo, root := fixture(t, false)
-			detachedActors(t)
 			tip := commit(t, repo, "target")
 			parent := t.TempDir()
 			destination := filepath.Join(parent, "child")
@@ -243,7 +244,7 @@ func TestDetachedWorktreePreservesCollisions(t *testing.T) {
 }
 
 func TestAddDetachedWorktreeWithCommitter(t *testing.T) {
-	clearSignatureEnvironment(t)
+	t.Parallel()
 	repo, root := fixture(t, false)
 	if err := repo.SetLocalConfig("core.logAllRefUpdates", "true"); err != nil {
 		t.Fatal(err)
