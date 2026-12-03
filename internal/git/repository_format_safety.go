@@ -199,11 +199,7 @@ func gitDirectorySafeCandidates(resolved string) []string {
 	return candidates
 }
 
-func validateRepositoryOwnership(configuration *environmentConfiguration, gitdir, workdir string, preOpen *preOpenConfiguration) error {
-	resolvedGitDir, err := filepath.EvalSymlinks(gitdir)
-	if err != nil {
-		return errors.New("cannot validate repository ownership")
-	}
+func validateRepositoryOwnership(configuration *environmentConfiguration, resolvedGitDir, resolvedWorkDir string, preOpen *preOpenConfiguration) error {
 	resolvedGitDir = filepath.Clean(resolvedGitDir)
 
 	gitDirOwned, err := repositoryPathOwnedByCurrentUser(resolvedGitDir)
@@ -227,11 +223,7 @@ func validateRepositoryOwnership(configuration *environmentConfiguration, gitdir
 		return values, nil
 	}
 
-	if workdir != "" {
-		resolvedWorkDir, err := filepath.EvalSymlinks(workdir)
-		if err != nil {
-			return errors.New("cannot validate repository ownership")
-		}
+	if resolvedWorkDir != "" {
 		resolvedWorkDir = filepath.Clean(resolvedWorkDir)
 		dotGit := filepath.Join(resolvedWorkDir, ".git")
 
@@ -245,7 +237,7 @@ func validateRepositoryOwnership(configuration *environmentConfiguration, gitdir
 			if err != nil {
 				return errors.New("cannot validate repository ownership")
 			}
-			resolvedDotGit, err := filepath.EvalSymlinks(dotGit)
+			resolvedDotGit, err := evalRepositorySymlinks(dotGit)
 			if err != nil {
 				return errors.New("cannot validate repository ownership")
 			}
@@ -288,7 +280,7 @@ func validateRepositoryOwnership(configuration *environmentConfiguration, gitdir
 }
 
 func validateCommonDirOwnership(configuration *environmentConfiguration, commonDir string, preOpen *preOpenConfiguration) (string, error) {
-	resolved, err := filepath.EvalSymlinks(commonDir)
+	resolved, err := evalRepositorySymlinks(commonDir)
 	if err != nil {
 		return "", errors.New("cannot validate repository common directory ownership")
 	}
@@ -322,9 +314,14 @@ func inspectRepositoryFormat(gitdir string, configuration *environmentConfigurat
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}
-	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+	if resolved, err := evalRepositorySymlinks(dir); err == nil {
 		dir = filepath.Clean(resolved)
 	}
+	return inspectResolvedRepositoryFormat(dir, configuration, preOpen)
+}
+
+func inspectResolvedRepositoryFormat(resolvedGitDir string, configuration *environmentConfiguration, preOpen *preOpenConfiguration) ([]hasconfigRecord, error) {
+	dir := filepath.Clean(resolvedGitDir)
 	common, _, err := readBoundedRegularFile(filepath.Join(dir, "commondir"), maxCommondirBytes)
 	if err == nil {
 		name := strings.TrimSpace(string(common))
@@ -387,8 +384,8 @@ func inspectRepositoryFormat(gitdir string, configuration *environmentConfigurat
 // <gitdir>/config.worktree before calling C.git_repository_open_ext so
 // libgit2's git_config_add_file_ondisk cannot block on a FIFO or read
 // unbounded special devices during repository open.
-func validateRepositoryFormatAndConfig(gitdir string, context configurationContext, configuration *environmentConfiguration, preOpen *preOpenConfiguration) error {
-	localRecords, err := inspectRepositoryFormat(gitdir, configuration, preOpen)
+func validateRepositoryFormatAndConfig(rawGitDir string, context configurationContext, configuration *environmentConfiguration, preOpen *preOpenConfiguration) error {
+	localRecords, err := inspectResolvedRepositoryFormat(context.gitdir, configuration, preOpen)
 	if err != nil {
 		return err
 	}
@@ -397,9 +394,9 @@ func validateRepositoryFormatAndConfig(gitdir string, context configurationConte
 		if err != nil || matched {
 			return matched, err
 		}
-		rawGitDir := filepath.Clean(gitdir)
-		if rawGitDir != context.gitdir && (strings.HasPrefix(condition, "gitdir:") || strings.HasPrefix(condition, "gitdir/i:")) {
-			rawContext := configurationContext{gitdir: rawGitDir, branch: context.branch}
+		cleanedRawGitDir := filepath.Clean(rawGitDir)
+		if cleanedRawGitDir != context.gitdir && (strings.HasPrefix(condition, "gitdir:") || strings.HasPrefix(condition, "gitdir/i:")) {
+			rawContext := configurationContext{gitdir: cleanedRawGitDir, branch: context.branch}
 			return rawContext.matchesOwnership(condition, origin)
 		}
 		return false, nil

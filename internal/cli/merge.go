@@ -50,13 +50,17 @@ func mergeTask(ctx context.Context, cwd string, repo *git.Repository, a argument
 			return errors.New("cannot infer task from current branch; use `tasks merge NUMBER`")
 		}
 	}
-	if err := store.RequireLocalHistory(repo); err != nil {
+	if err := a.requireLocalHistory(repo); err != nil {
 		return err
 	}
 	if _, err := store.MetadataSignatures(repo); err != nil {
 		return err
 	}
-	directory, err := operationState(repo)
+	paths, err := a.repositoryPaths(repo)
+	if err != nil {
+		return err
+	}
+	directory, err := ensureOperationStateDirectory(stateDirectory(paths))
 	if err != nil {
 		return err
 	}

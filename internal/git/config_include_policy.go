@@ -420,7 +420,7 @@ func (capture *configurationFileCapture) borrowRecordsWithPolicy(path string, no
 // Resolve existing aliases, including an existing parent of a missing target.
 // The caller remembers this mapping before any later deletion or replacement.
 func configurationIncludeIdentity(path string) (string, error) {
-	resolved, err := filepath.EvalSymlinks(path)
+	resolved, err := evalRepositorySymlinks(path)
 	if err == nil {
 		return resolved, nil
 	}

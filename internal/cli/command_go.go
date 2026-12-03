@@ -53,10 +53,13 @@ func init() {
 			}
 			// Creation has released the metadata lock that launchTask needs.
 			launchArgs := arguments{
-				action:        "run",
-				prefix:        a.prefix,
-				defaultTarget: a.defaultTarget,
-				tasks:         []taskArgument{{number: n}},
+				action:               "run",
+				prefix:               a.prefix,
+				defaultTarget:        a.defaultTarget,
+				tasks:                []taskArgument{{number: n}},
+				paths:                a.paths,
+				hasPaths:             a.hasPaths,
+				localHistoryVerified: true,
 			}
 			if prompt := a.values["--prompt"]; len(prompt) > 0 {
 				launchArgs.values = map[string][]string{"--prompt": prompt}

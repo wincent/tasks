@@ -41,7 +41,7 @@ Options:
   --body-file FILE  Replace the Description section from FILE, or - for stdin.`,
 		run: func(ctx context.Context, cwd string, repo *git.Repository, a arguments, streams IO) error {
 			if usesEditEditor(a) {
-				return editTask(ctx, cwd, repo, a.prefix, a.defaultTarget, a.number(), streams)
+				return editTask(ctx, cwd, repo, a, streams)
 			}
 			return editTaskNonInteractive(ctx, cwd, repo, a, streams)
 		},
@@ -67,14 +67,14 @@ func editTaskNonInteractive(ctx context.Context, cwd string, repo *git.Repositor
 		}
 	}
 
-	paths, err := repo.Paths()
+	paths, err := a.repositoryPaths(repo)
 	if err != nil {
 		return err
 	}
 	if paths.WorkDir == "" {
 		return errors.New("run task commands from an implementation worktree")
 	}
-	if err := store.RequireLocalHistory(repo); err != nil {
+	if err := a.requireLocalHistory(repo); err != nil {
 		return err
 	}
 	if _, err := store.MetadataSignatures(repo); err != nil {

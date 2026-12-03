@@ -41,10 +41,10 @@ func statusCommand(ctx context.Context, cwd string, repo *git.Repository, a argu
 		if !terminal.IsTerminal(streams.In) || !terminal.IsTerminal(streams.Out) || streams.getenv("TERM") == "dumb" {
 			return errors.New("`tasks status --watch` requires an interactive terminal")
 		}
-		if err := store.RequireLocalHistory(repo); err != nil {
+		if err := a.requireLocalHistory(repo); err != nil {
 			return err
 		}
-		paths, err := repo.Paths()
+		paths, err := a.repositoryPaths(repo)
 		if err != nil {
 			return err
 		}

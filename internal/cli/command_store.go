@@ -86,7 +86,7 @@ func withTaskStore(require storeRequirements, run func(context.Context, string, 
 				return err
 			}
 		}
-		paths, err := repository.Paths()
+		paths, err := a.repositoryPaths(repository)
 		if err != nil {
 			return err
 		}
@@ -98,9 +98,12 @@ func withTaskStore(require storeRequirements, run func(context.Context, string, 
 		if err != nil {
 			return err
 		}
-		if err := store.RequireLocalHistory(repository); err != nil {
+		if err := a.requireLocalHistory(repository); err != nil {
 			return err
 		}
+		a.paths = paths
+		a.hasPaths = true
+		a.localHistoryVerified = true
 		// Reject invalid actors before even creating the metadata lock directory.
 		if require.mutation {
 			if _, err := store.MetadataSignatures(repository); err != nil {
@@ -127,7 +130,7 @@ func withTaskStore(require storeRequirements, run func(context.Context, string, 
 			}
 		}
 		if require.taskLock {
-			directory, err := operationState(repository)
+			directory, err := ensureOperationStateDirectory(stateDirectory(paths))
 			if err != nil {
 				return err
 			}
@@ -197,10 +200,10 @@ func lockTasks(directory string, prefix store.Prefix, numbers []int) (func(), er
 
 func withTasks(run func(context.Context, string, arguments, IO, storeInvocation, *store.Store) error) commandHandler {
 	return func(ctx context.Context, cwd string, repo *git.Repository, a arguments, streams IO) error {
-		if err := store.RequireLocalHistory(repo); err != nil {
+		if err := a.requireLocalHistory(repo); err != nil {
 			return err
 		}
-		paths, err := repo.Paths()
+		paths, err := a.repositoryPaths(repo)
 		if err != nil {
 			return err
 		}
