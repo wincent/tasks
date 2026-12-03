@@ -3,7 +3,22 @@ set -euo pipefail
 
 publish=$(cd "$(dirname "$0")" && pwd)/publish-release
 work=$(mktemp -d /tmp/tasks-publish-test.XXXXXX)
-trap 'rm -rf "$work"' EXIT
+pids=()
+names=()
+logs=()
+case_index=0
+
+# shellcheck disable=SC2329 # Invoked via EXIT trap.
+cleanup() {
+  if (( ${#pids[@]} > 0 )); then
+    kill "${pids[@]}" 2>/dev/null || :
+    wait "${pids[@]}" 2>/dev/null || :
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mkdir "$work/mock"
 export PATH="$work/mock:$PATH"
@@ -72,24 +87,20 @@ export GITHUB_REF=refs/tags/v1.0.0
 export GITHUB_RUN_ATTEMPT=1
 export RELEASE_COMMIT=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 export TAG_OBJECT=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-export MOCK_LOG="$work/gh.log"
-export MOCK_TAG_COUNT="$work/tag-count"
-export MOCK_NOTES_COPY="$work/notes.md"
-export MOCK_NOTES_PATH="$work/notes-path"
 export RELEASE_CHANGES_FILE="$work/CHANGES.md"
 
 targets=(linux-amd64 linux-arm64 darwin-amd64 darwin-arm64)
 
-mkdir "$work/template"
+mkdir "$work/assets"
 for target in "${targets[@]}"; do
-  dir="$work/template/release-1-$target"
+  dir="$work/assets/release-1-$target"
   asset="$dir/tasks-$target.tar.gz"
   mkdir "$dir"
   printf 'payload-%s\n' "$target" > "$asset"
 done
 BASE_DRAFT_ASSETS=$(
   for target in "${targets[@]}"; do
-    asset="$work/template/release-1-$target/tasks-$target.tar.gz"
+    asset="$work/assets/release-1-$target/tasks-$target.tar.gz"
     printf 'tasks-%s.tar.gz\tsha256:%s\n' "$target" "$(sha256_file "$asset")"
   done | jq -Rcn '[inputs | split("\t") | {name: .[0], digest: .[1], state: "uploaded"}]'
 )
@@ -107,8 +118,44 @@ cat > "$RELEASE_CHANGES_FILE" <<'EOF'
 - feat: earlier release entry that must not leak.
 EOF
 
-reset_mock() {
-  rm -f "$MOCK_NOTES_COPY" "$MOCK_NOTES_PATH"
+run_case() {
+  local name=$1
+  shift
+  case_index=$((case_index + 1))
+  case_dir="$work/case-$case_index"
+  local log="$case_dir/case.log"
+  mkdir -p "$case_dir"
+  names+=("$name")
+  logs+=("$log")
+  "$@" > "$log" 2>&1 &
+  pids+=("$!")
+}
+
+wait_cases() {
+  local status=0
+  local i rc
+  if (( ${#pids[@]} > 0 )); then
+    for i in "${!pids[@]}"; do
+      rc=0
+      wait "${pids[$i]}" || rc=$?
+      unset 'pids[i]'
+      if (( rc != 0 )); then
+        printf '=== %s failed (exit %d) ===\n' "${names[$i]}" "$rc" >&2
+        cat "${logs[$i]}" >&2
+        status=1
+      fi
+    done
+  fi
+  names=()
+  logs=()
+  return "$status"
+}
+
+init_mock() {
+  export MOCK_LOG="$case_dir/gh.log"
+  export MOCK_TAG_COUNT="$case_dir/tag-count"
+  export MOCK_NOTES_COPY="$case_dir/notes.md"
+  export MOCK_NOTES_PATH="$case_dir/notes-path"
   export MOCK_TAG_FIRST="$TAG_OBJECT"
   export MOCK_TAG_SECOND="$TAG_OBJECT"
   export MOCK_FAIL_ATTEST=''
@@ -119,17 +166,18 @@ reset_mock() {
   printf '0\n' > "$MOCK_TAG_COUNT"
 }
 
-setup_assets() {
-  rm -rf "$work/assets" "$work/real-dir"
-  cp -R "$work/template" "$work/assets"
-  reset_mock
+copy_assets() {
+  cp -R "$work/assets" "$case_dir/assets"
+  init_mock
 }
 
 reject() {
   local message=$1
-  if "$publish" "$work/assets" > "$work/log" 2>&1 || [[ $(<"$work/log") != *"$message"* ]]; then
+  local assets_dir=${2:-"$work/assets"}
+  local log="$case_dir/publish.log"
+  if "$publish" "$assets_dir" > "$log" 2>&1 || [[ $(<"$log") != *"$message"* ]]; then
     printf 'Expected rejection: %s\n' "$message" >&2
-    head -50 "$work/log" >&2
+    head -50 "$log" >&2
     exit 1
   fi
 }
@@ -143,106 +191,144 @@ assert_not_logged() {
   fi
 }
 
-# Happy path (initializes $work/assets; subsequent non-mutating cases reuse it via reset_mock).
-setup_assets
-url=$("$publish" "$work/assets")
-[[ "$url" == 'https://github.com/test/tasks/releases/tag/v1.0.0' ]]
-(( $(<"$MOCK_TAG_COUNT") == 2 ))
-grep -Fq 'api --method PATCH repos/test/tasks/releases/42 -F draft=false' "$MOCK_LOG"
-notes_path=$(<"$MOCK_NOTES_PATH")
-[[ -n "$notes_path" && ! -e "$notes_path" ]]
-notes=$(<"$MOCK_NOTES_COPY")
-[[ "$notes" == *'## Changes'* ]]
-[[ "$notes" == *"- feat: add release notes generation from \`CHANGES.md\`."* ]]
-[[ "$notes" == *'https://github.com/test/tasks/blob/v1.0.0/CHANGES.md'* ]]
-[[ "$notes" != *'earlier release entry'* ]]
+case_happy_path() {
+  init_mock
+  local url notes_path notes
+  url=$("$publish" "$work/assets")
+  [[ "$url" == 'https://github.com/test/tasks/releases/tag/v1.0.0' ]]
+  (( $(<"$MOCK_TAG_COUNT") == 2 ))
+  grep -Fq 'api --method PATCH repos/test/tasks/releases/42 -F draft=false' "$MOCK_LOG"
+  notes_path=$(<"$MOCK_NOTES_PATH")
+  [[ -n "$notes_path" && ! -e "$notes_path" ]]
+  notes=$(<"$MOCK_NOTES_COPY")
+  [[ "$notes" == *'## Changes'* ]]
+  [[ "$notes" == *"- feat: add release notes generation from \`CHANGES.md\`."* ]]
+  [[ "$notes" == *'https://github.com/test/tasks/blob/v1.0.0/CHANGES.md'* ]]
+  [[ "$notes" != *'earlier release entry'* ]]
+}
 
-# Changelog validation failure aborts before creating a draft release.
-reset_mock
-cat > "$work/missing-version-changes.md" <<'EOF'
+case_changelog_validation_failure() {
+  init_mock
+  cat > "$case_dir/missing-version-changes.md" <<'EOF'
 # Changes
 
 ## v0.9.0 — 2026-11-27
 
 - feat: only older version present.
 EOF
-(
-  export RELEASE_CHANGES_FILE="$work/missing-version-changes.md"
+  export RELEASE_CHANGES_FILE="$case_dir/missing-version-changes.md"
   reject 'No changelog section found for v1.0.0'
-)
-assert_not_logged 'release create'
+  assert_not_logged 'release create'
+}
 
-# Tag moved before publication starts.
-reset_mock
-MOCK_TAG_FIRST=cccccccccccccccccccccccccccccccccccccccc
-reject 'The release tag changed after verification'
-assert_not_logged 'release create'
+case_tag_moved_before_publish() {
+  init_mock
+  MOCK_TAG_FIRST=cccccccccccccccccccccccccccccccccccccccc
+  reject 'The release tag changed after verification'
+  assert_not_logged 'release create'
+}
 
-# Attestation verification failure.
-reset_mock
-MOCK_FAIL_ATTEST=darwin-arm64
-reject 'Attestation verification failed'
-assert_not_logged 'release create'
+case_attestation_failure() {
+  init_mock
+  MOCK_FAIL_ATTEST=darwin-arm64
+  reject 'Attestation verification failed'
+  assert_not_logged 'release create'
+}
 
-# Existing release or draft for tag.
-reset_mock
-MOCK_RELEASES='[{"tag_name":"v1.0.0"}]'
-reject 'Could not confirm that no release or draft exists for this tag'
-assert_not_logged 'release create'
+case_existing_release_or_draft() {
+  init_mock
+  MOCK_RELEASES='[{"tag_name":"v1.0.0"}]'
+  reject 'Could not confirm that no release or draft exists for this tag'
+  assert_not_logged 'release create'
+}
 
-# Unidentified draft release.
-reset_mock
-MOCK_DRAFT_ID=''
-reject 'Could not identify the draft release'
-assert_not_logged 'draft=false'
+case_unidentified_draft() {
+  init_mock
+  MOCK_DRAFT_ID=''
+  reject 'Could not identify the draft release'
+  assert_not_logged 'draft=false'
+}
 
-# Uploaded asset digest mismatch or non-uploaded state.
-reset_mock
-MOCK_DRAFT_ASSETS=$(jq -c '.[0].digest = "sha256:0000"' <<< "$MOCK_DRAFT_ASSETS")
-reject 'The draft assets do not match the verified archives'
-assert_not_logged 'draft=false'
+case_draft_digest_mismatch() {
+  init_mock
+  MOCK_DRAFT_ASSETS=$(jq -c '.[0].digest = "sha256:0000"' <<< "$MOCK_DRAFT_ASSETS")
+  reject 'The draft assets do not match the verified archives'
+  assert_not_logged 'draft=false'
+}
 
-reset_mock
-MOCK_DRAFT_ASSETS=$(jq -c '.[0].state = "starter"' <<< "$MOCK_DRAFT_ASSETS")
-reject 'The draft assets do not match the verified archives'
-assert_not_logged 'draft=false'
+case_draft_non_uploaded_state() {
+  init_mock
+  MOCK_DRAFT_ASSETS=$(jq -c '.[0].state = "starter"' <<< "$MOCK_DRAFT_ASSETS")
+  reject 'The draft assets do not match the verified archives'
+  assert_not_logged 'draft=false'
+}
 
-# Tag moved between draft creation and publish.
-reset_mock
-MOCK_TAG_SECOND=cccccccccccccccccccccccccccccccccccccccc
-reject 'The release tag changed after verification'
-assert_not_logged 'draft=false'
+case_tag_moved_before_finalize() {
+  init_mock
+  MOCK_TAG_SECOND=cccccccccccccccccccccccccccccccccccccccc
+  reject 'The release tag changed after verification'
+  assert_not_logged 'draft=false'
+}
 
-# Missing or extra artifact directories.
-setup_assets
-rm -rf "$work/assets/release-1-darwin-amd64"
-reject 'Incomplete or unexpected release artifacts'
+case_missing_artifact_dir() {
+  copy_assets
+  rm -rf "$case_dir/assets/release-1-darwin-amd64"
+  reject 'Incomplete or unexpected release artifacts' "$case_dir/assets"
+}
 
-setup_assets
-mkdir "$work/assets/extra"
-reject 'Incomplete or unexpected release artifacts'
+case_extra_artifact_dir() {
+  copy_assets
+  mkdir "$case_dir/assets/extra"
+  reject 'Incomplete or unexpected release artifacts' "$case_dir/assets"
+}
 
-# Symlinked artifact directory, extra file, empty archive, or symlinked archive.
-setup_assets
-mv "$work/assets/release-1-linux-amd64" "$work/real-dir"
-ln -s "$work/real-dir" "$work/assets/release-1-linux-amd64"
-reject 'Unexpected package for linux-amd64'
+case_symlinked_artifact_dir() {
+  copy_assets
+  mv "$case_dir/assets/release-1-linux-amd64" "$case_dir/real-dir"
+  ln -s "$case_dir/real-dir" "$case_dir/assets/release-1-linux-amd64"
+  reject 'Unexpected package for linux-amd64' "$case_dir/assets"
+}
 
-setup_assets
-printf 'extra\n' > "$work/assets/release-1-linux-amd64/extra"
-reject 'Unexpected package for linux-amd64'
+case_extra_file_in_artifact_dir() {
+  copy_assets
+  printf 'extra\n' > "$case_dir/assets/release-1-linux-amd64/extra"
+  reject 'Unexpected package for linux-amd64' "$case_dir/assets"
+}
 
-setup_assets
-: > "$work/assets/release-1-linux-amd64/tasks-linux-amd64.tar.gz"
-reject 'Unexpected package for linux-amd64'
+case_empty_archive() {
+  copy_assets
+  : > "$case_dir/assets/release-1-linux-amd64/tasks-linux-amd64.tar.gz"
+  reject 'Unexpected package for linux-amd64' "$case_dir/assets"
+}
 
-setup_assets
-ln -sf /dev/null "$work/assets/release-1-linux-amd64/tasks-linux-amd64.tar.gz"
-reject 'Unexpected package for linux-amd64'
+case_symlinked_archive() {
+  copy_assets
+  ln -sf /dev/null "$case_dir/assets/release-1-linux-amd64/tasks-linux-amd64.tar.gz"
+  reject 'Unexpected package for linux-amd64' "$case_dir/assets"
+}
 
-# Missing assets directory.
-reset_mock
-rm -rf "$work/assets"
-reject 'No release artifacts for this attempt'
+case_missing_assets_dir() {
+  init_mock
+  reject 'No release artifacts for this attempt' "$case_dir/missing-assets"
+}
 
+# Read-only cases share immutable $work/assets; mutating cases copy into $case_dir/assets.
+run_case 'happy path' case_happy_path
+run_case 'changelog validation failure' case_changelog_validation_failure
+run_case 'tag moved before publication starts' case_tag_moved_before_publish
+run_case 'attestation verification failure' case_attestation_failure
+run_case 'existing release or draft for tag' case_existing_release_or_draft
+run_case 'unidentified draft release' case_unidentified_draft
+run_case 'uploaded asset digest mismatch' case_draft_digest_mismatch
+run_case 'uploaded asset non-uploaded state' case_draft_non_uploaded_state
+run_case 'tag moved between draft creation and publish' case_tag_moved_before_finalize
+run_case 'missing artifact directory' case_missing_artifact_dir
+run_case 'extra artifact directory' case_extra_artifact_dir
+run_case 'symlinked artifact directory' case_symlinked_artifact_dir
+run_case 'extra file in artifact directory' case_extra_file_in_artifact_dir
+run_case 'empty archive' case_empty_archive
+run_case 'symlinked archive' case_symlinked_archive
+run_case 'missing assets directory' case_missing_assets_dir
+
+wait_cases
 printf '%s\n' 'Release publish checks passed'
