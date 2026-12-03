@@ -1,6 +1,6 @@
 # TASKS-278: Parallelize isolated internal/git tests and consolidate duplicated test helpers
 
-Status: active
+Status: merged
 
 ## Description
 
