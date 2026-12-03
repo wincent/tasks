@@ -1,6 +1,6 @@
 # TASKS-270: Audit findings: dead code and unused assets
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -37,3 +37,12 @@ The codebase at `c78959ad9f2dc4fa155d2fad93387409386cb9bb` has zero completely u
 - Note on `internal/testutil/pty.go:35` (`OpenPTYWithWidth`): While unreferenced externally at `c78959ad9f2dc4fa155d2fad93387409386cb9bb`, a concurrent merge on `main` (`3a51e0b`, TASKS-264) added an external caller in `cmd/tasks/background_test.go`, so it is intentionally excluded from actionable removal/unexport recommendations.
 - C and cgo boundaries: Audited all 175 C functions, `#define` macros, typedefs, enums, structs, and struct fields across `internal/git/raw_tree.h`, `internal/git/utf8.h`, and all 32 cgo `.go` files; all C functions are either called via `C.<fn>`, invoked internally, or registered in libgit2 vtables (`task_encoding_*`, `task_reject_external_merge`), and all C struct fields are read or dereferenced as out-parameters (`task_history_ctx.failed_op`).
 - CLI flags, config keys, `bin/`, `.github/workflows/`, and `go.mod`: Every registered command option in `internal/cli/command_*.go` is consumed; all 16 `bin/` scripts serve CI, release workflows, or developer workflows (`bin/cloc`, `bin/install`, `bin/format`); `.github/workflows/actions.lock` matches the exact 5 actions used by `ci.yml` and `release.yml`; and `go.mod` requires only `github.com/rivo/uniseg v0.4.7`, actively used in `internal/cli/render.go` and `internal/cli/status_watch.go` (per ADR-0005).
+
+## Closed (2026-12-03T14:51:07Z)
+
+Split all 11 over-exported internal and test-helper symbol findings into focused tasks:
+
+- `TASKS-274`: Remove unused testutil.RunGitEnv and unexport package-private gittest helpers (`RunGitEnv`, `WriteIndex`, `TasksBranch`)
+- `TASKS-275`: Unexport package-private symbols across internal/process, internal/tail, internal/store, internal/state, and internal/config (`Quote`, `Display`, `HistoryLines`, `Renderer`/`Color`/`Entry`, `ActivityTracker.Apply`, `Store.Scan`, `TopicBytes`, `DefaultTargetBranch`, `ValidTargetBranch`, `OpenDirectoryFollowing`, `Parse`)
+
+No findings were rejected or deferred (`testutil.OpenPTYWithWidth` was already excluded in the audit report because `3a51e0b` added a caller in `cmd/tasks/background_test.go`).
