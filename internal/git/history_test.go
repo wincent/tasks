@@ -370,6 +370,58 @@ func TestTreeChangesFallback(t *testing.T) {
 	}
 }
 
+func TestTreeChangesLimitDoesNotPopulateCache(t *testing.T) {
+	t.Parallel()
+	r, _ := fixture(t, true)
+	paths, err := r.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, err := r.WriteBlob([]byte("v1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := r.WriteBlob([]byte("v2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	before := writeLooseObject(t, paths.CommonDir, "tree", bytes.Join([][]byte{
+		rawTreeEntry("100644", "a.md", b1),
+		rawTreeEntry("100644", "b.md", b1),
+	}, nil))
+	after := writeLooseObject(t, paths.CommonDir, "tree", bytes.Join([][]byte{
+		rawTreeEntry("100644", "a.md", b2),
+		rawTreeEntry("100644", "b.md", b2),
+		[]byte("100644 z.md"), // Missing NUL and OID, beyond the limit cutoff.
+	}, nil))
+
+	checkLimit := func(wantCached int) {
+		t.Helper()
+		got, complete, err := r.TreeChanges(before, after, 1)
+		if got != nil || complete || err != nil {
+			t.Fatalf("limited comparison: got %+v, complete=%v, err=%v; want nil, false, nil", got, complete, err)
+		}
+		if n := r.rawTreeCacheLen(); n != wantCached {
+			t.Fatalf("cache size after limited comparison = %d, want %d", n, wantCached)
+		}
+	}
+	checkLimit(0)
+	checkLimit(0)
+
+	// A complete comparison can still populate the cache. A subsequent
+	// cutoff must neither remove the cached tree nor add the partially parsed tree.
+	if got, complete := assertTreeChangesParity(t, r, ID{}, before, 2); !complete || len(got) != 2 {
+		t.Fatalf("complete comparison: got %+v, complete=%v", got, complete)
+	}
+	checkLimit(1)
+
+	// A higher limit reaches the malformed entry and falls back to lookup.
+	if _, _, err := r.TreeChanges(before, after, 2); err == nil {
+		t.Fatal("expected error when comparison reaches the malformed entry")
+	}
+}
+
 func TestTreeChangesCacheReuseAndEviction(t *testing.T) {
 	t.Parallel()
 	r, _ := fixture(t, true)
