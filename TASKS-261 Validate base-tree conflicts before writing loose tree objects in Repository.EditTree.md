@@ -1,6 +1,6 @@
 # TASKS-261: Validate base-tree conflicts before writing loose tree objects in Repository.EditTree
 
-Status: open
+Status: active
 
 ## Description
 
