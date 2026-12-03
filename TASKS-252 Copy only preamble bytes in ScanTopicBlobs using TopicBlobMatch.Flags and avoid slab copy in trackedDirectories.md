@@ -1,6 +1,6 @@
 # TASKS-252: Copy only preamble bytes in ScanTopicBlobs using TopicBlobMatch.Flags and avoid slab copy in trackedDirectories
 
-Status: open
+Status: active
 
 ## Description
 
