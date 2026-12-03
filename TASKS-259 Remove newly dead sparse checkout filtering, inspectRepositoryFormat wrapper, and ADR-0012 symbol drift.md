@@ -1,6 +1,6 @@
 # TASKS-259: Remove newly dead sparse checkout filtering, inspectRepositoryFormat wrapper, and ADR-0012 symbol drift
 
-Status: active
+Status: merged
 
 ## Description
 
