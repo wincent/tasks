@@ -922,7 +922,7 @@ func TestInteractiveEditorPreconditionsBeforeOpeningEditor(t *testing.T) {
 		}
 	})
 
-	t.Run("openForEditor-requires-local-history", func(t *testing.T) {
+	t.Run("openForEditorWithArguments-requires-local-history", func(t *testing.T) {
 		t.Parallel()
 		repo, _ := fixture(t)
 		ref, err := repo.Reference(store.Branch)
@@ -935,7 +935,7 @@ func TestInteractiveEditorPreconditionsBeforeOpeningEditor(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		session, tasks, err := openForEditor(context.Background(), repo, "EXAMPLE")
+		session, tasks, err := openForEditorWithArguments(context.Background(), repo, arguments{prefix: "EXAMPLE"})
 		if tasks != nil {
 			tasks.Close()
 		}
@@ -943,7 +943,7 @@ func TestInteractiveEditorPreconditionsBeforeOpeningEditor(t *testing.T) {
 			session.Close()
 		}
 		if err == nil || !strings.Contains(err.Error(), "local refs/heads/tasks is missing") {
-			t.Fatalf("openForEditor without tasks branch: err=%v; want missing local history error", err)
+			t.Fatalf("openForEditorWithArguments without tasks branch: err=%v; want missing local history error", err)
 		}
 		uiAbsent(t, filepath.Join(paths.CommonDir, "tasks"))
 	})

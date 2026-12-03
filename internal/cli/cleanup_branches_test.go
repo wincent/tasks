@@ -585,13 +585,16 @@ func TestCleanupPreviewBranchReservationsParityAndCaching(t *testing.T) {
 		assertParity(t, []checkout{wtBefore, wtLinkBisect, wtAfter}, branches)
 	})
 
-	t.Run("preview-scans-once-and-apply-rechecks-fresh", func(t *testing.T) {
+	t.Run("preview-scans-lazily-once-and-apply-rechecks-fresh", func(t *testing.T) {
 		t.Parallel()
-		repo, _ := fixture(t)
+		repo, root := fixture(t)
 		base := fixtureRevision(t, repo, mainRef)
 		for _, name := range []string{"task/example-1", "task/example-2", "task/example-3"} {
 			gittest.PublishRef(t, repo, "refs/heads/"+name, base, git.ID{})
 		}
+		fixtureCreateAndSwitchBranch(t, repo, "task/example-4", "HEAD")
+		unmerged := commitImplementation(t, root, "unmerged.txt", "not in local main\n")
+		fixtureSwitchBranch(t, repo, "main")
 		wt := filepath.Join(t.TempDir(), "detached")
 		fixtureAddDetachedWorktree(t, repo, wt, "main")
 		wtGitDir := fixturePaths(t, openFixtureRepo(t, wt)).GitDir
@@ -606,7 +609,12 @@ func TestCleanupPreviewBranchReservationsParityAndCaching(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		previewPass.preparePreviewReservations(retained)
+		if err := cleanMergedBranch(repo, "refs/heads/task/example-4", git.Reference{ID: unmerged}, retained, "EXAMPLE", "main", target, false, previewPass); err == nil || !strings.Contains(err.Error(), "branch is not merged") {
+			t.Fatalf("preview unmerged branch = %v, want merge error", err)
+		}
+		if previewPass.previewReservationScans != 0 {
+			t.Fatalf("previewReservationScans = %d after unmerged branch, want 0", previewPass.previewReservationScans)
+		}
 
 		if err := cleanMergedBranch(repo, "refs/heads/task/example-1", git.Reference{ID: base}, retained, "EXAMPLE", "main", target, false, previewPass); err == nil || !strings.Contains(err.Error(), "bisect at") {
 			t.Fatalf("preview reserved branch = %v, want bisect error", err)

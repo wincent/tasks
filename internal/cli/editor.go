@@ -69,10 +69,6 @@ func (d *editorDraft) finish(saved bool, streams IO) {
 	fmt.Fprintf(streams.Err, "%s was not completed; draft retained at %s\n", d.label, errP.inline(d.path))
 }
 
-func openForEditor(ctx context.Context, repo *git.Repository, prefix store.Prefix) (*store.Session, *store.Store, error) {
-	return openForEditorWithArguments(ctx, repo, arguments{prefix: prefix})
-}
-
 func openForEditorWithArguments(ctx context.Context, repo *git.Repository, a arguments) (*store.Session, *store.Store, error) {
 	paths, err := a.repositoryPaths(repo)
 	if err != nil {

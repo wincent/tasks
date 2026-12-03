@@ -127,9 +127,6 @@ func cleanupTask(ctx context.Context, cwd string, repo *git.Repository, a argume
 			retained = append(retained, entry)
 		}
 	}
-	if !apply && len(branches) > 0 {
-		pass.preparePreviewReservations(retained)
-	}
 	for _, name := range branches {
 		if err := ctx.Err(); err != nil {
 			return err
