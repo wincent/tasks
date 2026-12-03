@@ -79,15 +79,15 @@ func launchTask(ctx context.Context, cwd string, repo *git.Repository, a argumen
 	if err != nil {
 		return err
 	}
-	if !a.flags["--background"] && a.flags["--parallel"] {
-		fmt.Fprintln(streams.Err, "warning: --parallel cannot be used without --background; allowing this invocation because it targets a single task.")
-	}
 	return launchTaskWithOptions(ctx, cwd, repo, a, opts, streams)
 }
 
 func launchTaskWithOptions(ctx context.Context, cwd string, repo *git.Repository, a arguments, opts launchOptions, streams IO) error {
 	if a.flags["--background"] {
 		return launchDetachedTasks(ctx, cwd, repo, a, streams)
+	}
+	if a.flags["--parallel"] && len(a.numbers()) > 1 {
+		return launchParallelForeground(ctx, cwd, repo, a, opts, streams)
 	}
 	return launchTaskWithOptionsDetached(ctx, cwd, repo, a, opts, streams, nil)
 }

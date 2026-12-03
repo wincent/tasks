@@ -27,41 +27,65 @@ import (
 func TestBackgroundAndParallelFlagMatrix(t *testing.T) {
 	t.Parallel()
 
-	t.Run("run --parallel multiple tasks without --background is usage error", func(t *testing.T) {
+	t.Run("run --parallel multiple tasks without --background launches foreground parallel workers", func(t *testing.T) {
 		t.Parallel()
 		wf := taskWorkflowFixture(t)
 		run(t, wf.root, "create", "One", "--body", "requirements 1")
 		run(t, wf.root, "create", "Two", "--body", "requirements 2")
 
-		for _, args := range [][]string{
-			{"run", "--parallel", "1", "2"},
-			{"run", "--parallel", "--no-merge", "1", "2"},
+		for _, tc := range []struct {
+			args        []string
+			wantNoMerge bool
+		}{
+			{[]string{"run", "--parallel", "1", "2"}, false},
+			{[]string{"run", "--parallel", "--no-merge", "1", "2"}, true},
 		} {
 			var out, errBuf bytes.Buffer
-			called := false
-			err := Run(context.Background(), wf.root, args, IO{
+			var mu sync.Mutex
+			var seen [][]string
+			err := Run(context.Background(), wf.root, tc.args, IO{
 				Out: &out,
 				Err: &errBuf,
 				Env: wf.env,
 				Runner: piFixture(func(context.Context, process.Command) process.Result {
-					t.Fatalf("Pi called for %v", args)
+					t.Fatalf("serial Pi runner called for %v", tc.args)
 					return process.Result{}
 				}),
 				launchDetached: func(context.Context, detachedRequest) (detachedLaunch, error) {
-					called = true
+					t.Fatalf("detached launcher called for foreground %v", tc.args)
 					return detachedLaunch{}, nil
 				},
+				launchParallel: func(_ context.Context, req detachedRequest) (parallelWorker, error) {
+					mu.Lock()
+					seen = append(seen, req.Args)
+					mu.Unlock()
+					n := req.Args[len(req.Args)-1]
+					return newImmediateParallelWorker(detachedLaunch{
+						TaskID: "EXAMPLE-" + n,
+						Title:  "Task " + n,
+						Log:    "/log/run-" + n + ".log",
+						PID:    4000,
+					}, nil), nil
+				},
 			})
-			if err == nil || ExitCode(err) != 2 || err.Error() != "--parallel cannot be used without --background" {
-				t.Fatalf("%v: err = %v (code %d), want exit 2 '--parallel cannot be used without --background'", args, err, ExitCode(err))
+			if err != nil {
+				t.Fatalf("%v failed: %v\nstderr: %s", tc.args, err, errBuf.String())
 			}
-			if called || out.Len() != 0 || errBuf.Len() != 0 {
-				t.Fatalf("%v: called=%v out=%q err=%q", args, called, out.String(), errBuf.String())
+			if len(seen) != 2 {
+				t.Fatalf("%v: got %d launches, want 2: %v", tc.args, len(seen), seen)
+			}
+			for _, workerArgs := range seen {
+				if slices.Contains(workerArgs, "--no-merge") != tc.wantNoMerge {
+					t.Fatalf("%v: worker args %q has --no-merge=%v, want %v", tc.args, workerArgs, slices.Contains(workerArgs, "--no-merge"), tc.wantNoMerge)
+				}
+			}
+			if errBuf.Len() != 0 {
+				t.Fatalf("%v: unexpected stderr: %q", tc.args, errBuf.String())
 			}
 		}
 	})
 
-	t.Run("run --parallel single task without --background warns and runs foreground", func(t *testing.T) {
+	t.Run("run --parallel single task without --background runs foreground without warning", func(t *testing.T) {
 		t.Parallel()
 		wf := taskWorkflowFixture(t)
 		run(t, wf.root, "create", "Single", "--body", "requirements")
@@ -81,6 +105,10 @@ func TestBackgroundAndParallelFlagMatrix(t *testing.T) {
 				t.Fatal("detached launcher should not be called for foreground single-task --parallel")
 				return detachedLaunch{}, nil
 			},
+			launchParallel: func(context.Context, detachedRequest) (parallelWorker, error) {
+				t.Fatal("parallel worker launcher should not be called for single-task --parallel")
+				return nil, nil
+			},
 		})
 		if err != nil {
 			t.Fatalf("run --parallel 1 failed: %v\nstderr: %s", err, errBuf.String())
@@ -88,9 +116,8 @@ func TestBackgroundAndParallelFlagMatrix(t *testing.T) {
 		if piCalls != 1 {
 			t.Fatalf("piCalls = %d, want 1", piCalls)
 		}
-		wantWarn := "warning: --parallel cannot be used without --background; allowing this invocation because it targets a single task.\n"
-		if !strings.Contains(errBuf.String(), wantWarn) {
-			t.Fatalf("stderr = %q, want warning %q", errBuf.String(), wantWarn)
+		if strings.Contains(errBuf.String(), "warning:") {
+			t.Fatalf("unexpected warning in stderr: %q", errBuf.String())
 		}
 		assertTaskStatus(t, wf.root, 1, "merged")
 	})
@@ -205,6 +232,7 @@ func TestBackgroundAndParallelFlagMatrix(t *testing.T) {
 			{[]string{"run", "--background", "--no-merge", "1", "2"}, "--no-merge cannot be used with multiple task numbers"},
 			{[]string{"run", "--background", "--worktree", wf.root, "1", "2"}, "--worktree cannot be used with multiple task numbers"},
 			{[]string{"run", "--background", "--parallel", "--worktree", wf.root, "1", "2"}, "--worktree cannot be used with multiple task numbers"},
+			{[]string{"run", "--parallel", "--worktree", wf.root, "1", "2"}, "--worktree cannot be used with multiple task numbers"},
 		} {
 			var out, errBuf bytes.Buffer
 			err := Run(context.Background(), wf.root, tc.args, IO{
@@ -214,6 +242,10 @@ func TestBackgroundAndParallelFlagMatrix(t *testing.T) {
 				launchDetached: func(context.Context, detachedRequest) (detachedLaunch, error) {
 					t.Fatalf("launcher called for invalid args %v", tc.args)
 					return detachedLaunch{}, nil
+				},
+				launchParallel: func(context.Context, detachedRequest) (parallelWorker, error) {
+					t.Fatalf("parallel launcher called for invalid args %v", tc.args)
+					return nil, nil
 				},
 			})
 			if err == nil || ExitCode(err) != 2 || !strings.Contains(err.Error(), tc.want) {

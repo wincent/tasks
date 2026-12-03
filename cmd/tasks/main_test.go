@@ -60,8 +60,12 @@ func TestMain(m *testing.M) {
 			os.Exit(0)
 		}
 		if filepath.Base(os.Args[0]) == "pi" {
-			if os.Getenv("TASK_TEST_PI_MODE") == "background" {
+			switch os.Getenv("TASK_TEST_PI_MODE") {
+			case "background":
 				runBackgroundPiHelper()
+				os.Exit(0)
+			case "parallel":
+				runParallelPiHelper()
 				os.Exit(0)
 			}
 			signals := make(chan os.Signal, 1)

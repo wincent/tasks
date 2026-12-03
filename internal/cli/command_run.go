@@ -20,9 +20,6 @@ func init() {
 			"--model":      valueOption,
 		},
 		validate: func(a arguments) error {
-			if a.flags["--parallel"] && !a.flags["--background"] && len(a.positional) > 1 {
-				return errors.New("--parallel cannot be used without --background")
-			}
 			if len(a.positional) > 1 {
 				if a.flags["--no-merge"] && !a.flags["--parallel"] {
 					return errors.New("--no-merge cannot be used with multiple task numbers; use `--topic BRANCH` on the tasks for serial work on a branch")
@@ -42,11 +39,12 @@ func init() {
 			"A successful run merges clean, committed work there without pushing.\n\n" +
 			"When given multiple task numbers, runs them in order one at a time with a\n" +
 			"separate Pi session for each, stopping at the first task that needs attention.\n" +
-			"Use `--background` to detach and monitor with `tasks status` or `tasks tail`.\n" +
-			"Add `--parallel` with `--background` to launch each task in its own worker.\n\n" +
+			"Use `--parallel` to launch each task concurrently in its own worker, staying in\n" +
+			"the foreground with a scoped watch view until all finish. Add `--background` to\n" +
+			"detach and monitor with `tasks status` or `tasks tail`.\n\n" +
 			"Options:\n" +
 			"  --background     Detach from the terminal and run in the background.\n" +
-			"  --parallel       Launch multiple tasks concurrently (requires --background).\n" +
+			"  --parallel       Launch multiple tasks concurrently in separate workers.\n" +
 			modelHelp +
 			"  --no-merge       Keep the work for review. Use `tasks merge NUMBER` later.\n" +
 			"                   Single task or `--parallel` only; use `--topic BRANCH`\n" +

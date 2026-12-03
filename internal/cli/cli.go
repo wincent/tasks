@@ -26,6 +26,8 @@ type IO struct {
 	Env            []string
 	now            func() time.Time
 	launchDetached detachedLauncher
+	launchParallel parallelLauncher
+	watchClock     *watchClock
 }
 
 func (streams IO) currentTime() time.Time {

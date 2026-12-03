@@ -201,6 +201,7 @@ type cachedTaskSession struct {
 
 type watchStateCache struct {
 	directory  string
+	scope      map[int]struct{}
 	dirInfo    os.FileInfo
 	dirAbsent  bool
 	activity   *activityState
@@ -214,8 +215,13 @@ type watchStateCache struct {
 }
 
 func newWatchStateCache(directory string) *watchStateCache {
+	return newWatchStateCacheWithScope(directory, nil)
+}
+
+func newWatchStateCacheWithScope(directory string, scope map[int]struct{}) *watchStateCache {
 	return &watchStateCache{
 		directory: directory,
+		scope:     scope,
 		claims:    map[int]cachedTaskSession{},
 		locks:     state.NewLockProbeCache(),
 		sessions:  newSessionActivityCache(),
@@ -354,16 +360,25 @@ func (c *watchStateCache) collect(tasks *store.Store, inspectErr error, now time
 	seenClaims := make(map[int]struct{})
 	seenSessions := make(map[int]struct{})
 	for _, task := range scanned {
+		if c.scope != nil {
+			if _, ok := c.scope[task.Number]; !ok {
+				continue
+			}
+		}
 		info, record, live, e := c.describeActivity(activity, tasks.Prefix, task, seenClaims, seenLocks)
 		if e != nil {
 			snapshot.err = errors.Join(snapshot.err, e)
 			continue
 		}
-		if info.Status != "active" && info.Status != "blocked" {
+		if c.scope == nil && info.Status != "active" && info.Status != "blocked" {
 			continue
 		}
-		seenSessions[info.Number] = struct{}{}
-		act, hasAct := c.sessions.poll(info.Number, record, now)
+		var act tail.Activity
+		var hasAct bool
+		if info.Status == "active" || info.Status == "blocked" {
+			seenSessions[info.Number] = struct{}{}
+			act, hasAct = c.sessions.poll(info.Number, record, now)
+		}
 		watched := watchedTask{
 			info:        info,
 			activity:    act,
@@ -570,9 +585,23 @@ func (w *watchProgramStatus) close() {
 	w.emitter.Clear()
 }
 
+type watchOptions struct {
+	scope map[int]struct{}
+	done  <-chan struct{}
+}
+
 func watchStatus(ctx context.Context, directory string, inspector statusInspector, prefix store.Prefix, streams IO, clock watchClock, programStatus *terminal.ProgramStatus) error {
+	return watchStatusWithOptions(ctx, directory, inspector, prefix, streams, clock, programStatus, watchOptions{})
+}
+
+func watchStatusWithOptions(ctx context.Context, directory string, inspector statusInspector, prefix store.Prefix, streams IO, clock watchClock, programStatus *terminal.ProgramStatus, opts watchOptions) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	select {
+	case <-opts.done:
+		return nil
+	default:
 	}
 	initialTasks, err := inspector.Inspect(prefix)
 	if err != nil {
@@ -594,7 +623,7 @@ func watchStatus(ctx context.Context, directory string, inspector statusInspecto
 	statusTracker := newWatchProgramStatus(programStatus)
 	defer statusTracker.close()
 
-	stateCache := newWatchStateCache(directory)
+	stateCache := newWatchStateCacheWithScope(directory, opts.scope)
 	defer stateCache.close()
 
 	p := streams.presentation(streams.Out)
@@ -606,6 +635,11 @@ func watchStatus(ctx context.Context, directory string, inspector statusInspecto
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		select {
+		case <-opts.done:
+			return nil
+		default:
 		}
 		now := clock.now()
 		polled := false
@@ -646,6 +680,12 @@ func watchStatus(ctx context.Context, directory string, inspector statusInspecto
 		case <-ctx.Done():
 			stop()
 			return ctx.Err()
+		case <-opts.done:
+			stop()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return nil
 		case <-ch:
 			stop()
 		}
