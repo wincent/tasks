@@ -1,6 +1,6 @@
 # TASKS-269: Audit findings: test suite quality
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -61,3 +61,16 @@ Read-only audit of the test suite (`*_test.go`, `internal/testutil/`, `internal/
 - Tiering and `cmd/tasks` scope: `cmd/tasks` (0.97s solo, 5 parallel tests) is cleanly scoped to process-boundary behavior (version, signal forwarding, OS execution denial, closed-pipe SIGPIPE) without duplicating internal matrix coverage.
 - Environment isolation and durability: `testutil.RunWithIsolatedHome` is wired into `TestMain` across all 7 Git/HOME-touching packages (`cmd/tasks`, `internal/git`, `internal/store`, `internal/cli`, `internal/adapters/signing`, `internal/gittest`, `internal/testutil`), while `internal/config` tests pass explicit `xdg`/`home` arguments to `Load`. `state.DisableSyncForTesting()` is enabled in `internal/cli` and `internal/store` `TestMain` while real fsyncs stay active in `internal/state` and `cmd/tasks`.
 - Sleep hygiene and Git CLI usage: All 3 `time.Sleep` occurrences (`internal/process/process_test.go:30`, `internal/cli/render_process_test.go:46`, `internal/cli/editor_test.go:149`) are blocking child-helper waits or bounded polls rather than flaky coordination sleeps, and `testutil.RunGit`/`TryGit` usage outside `internal/gittest/gittest_test.go` is limited to a handful of genuine CLI interop/oracle checks.
+
+## Closed (2026-12-03T14:51:07Z)
+
+Split approved test-suite improvements into focused tasks:
+
+- `TASKS-276`: Parallelize independent test cases in release test scripts (Finding 1)
+- `TASKS-277`: Speed up internal/cli tests by batching fixture commits, trimming redundant resume cycles, and parallelizing startup subtests (Findings 3, 4, 5, and the `internal/cli` `gittest.Signature` portion of Finding 6)
+- `TASKS-278`: Parallelize isolated internal/git tests and consolidate duplicated test helpers (Finding 2 zero-production-change parallelization and the `internal/git` and `internal/config` portions of Finding 6)
+
+Intentionally deferred:
+
+- Structural `lookupEnv` test seam in `internal/git/config_environment.go` (`prepareEnvironmentConfigurationWithPreOpen`) and `internal/git/native.go` for ~45 sequential `GIT_CONFIG_*` tests (Finding 2, part 2): `internal/git` (8.76s solo) is already well off the critical path of `go test ./...` (dominated by `internal/cli` at 16.11s), so adding a permanent env-injection seam in production open/init paths and rewriting ~45 tests adds maintenance surface without reducing end-to-end `bin/test` wall time.
+- Replacing 207 `writeCommandInclude` call sites across 9 `internal/git/*_test.go` files with `testutil.WriteFile` (Finding 6, `writeCommandInclude` sub-item): `writeCommandInclude` is a 6-line string-accepting wrapper whereas `testutil.WriteFile` takes `[]byte`, so rewriting 207 call sites across 9 files to add `[]byte(...)` casts is high-churn cosmetic diff with negligible benefit.
