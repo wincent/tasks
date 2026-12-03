@@ -202,17 +202,18 @@ func detachedArgs(cwd string, a arguments, numbers []int) ([]string, error) {
 	return args, nil
 }
 
-func prevalidateParallelLaunch(ctx context.Context, repo *git.Repository, a arguments, numbers []int, streams IO) error {
+func prevalidateParallelLaunch(ctx context.Context, repo *git.Repository, a arguments, numbers []int, streams IO) (map[int]string, error) {
 	if err := a.requireLocalHistory(repo); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := store.MetadataSignatures(repo); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := streams.lookPath("pi"); err != nil {
-		return errors.New("pi executable not found on PATH")
+		return nil, errors.New("pi executable not found on PATH")
 	}
-	return withMetadata(ctx, repo, func(session *store.Session) error {
+	titles := make(map[int]string, len(numbers))
+	err := withMetadata(ctx, repo, func(session *store.Session) error {
 		tasks, err := session.Preview(a.prefix)
 		if err != nil {
 			return err
@@ -229,9 +230,21 @@ func prevalidateParallelLaunch(ctx context.Context, repo *git.Repository, a argu
 			if _, err := taskDestination(task.Content, a.defaultTarget); err != nil {
 				return fmt.Errorf("%s: %w", task.ID(), err)
 			}
+			titles[n] = task.Title
 		}
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return titles, nil
+}
+
+func prefixTaskError(id string, err error) error {
+	if err == nil || strings.HasPrefix(err.Error(), id) {
+		return err
+	}
+	return fmt.Errorf("%s: %w", id, err)
 }
 
 func printDetachedLaunch(streams IO, info detachedLaunch) {
@@ -249,7 +262,7 @@ func launchDetachedTasks(ctx context.Context, cwd string, repo *git.Repository, 
 	numbers := a.numbers()
 	parallel := a.flags["--parallel"]
 	if parallel {
-		if err := prevalidateParallelLaunch(ctx, repo, a, numbers, streams); err != nil {
+		if _, err := prevalidateParallelLaunch(ctx, repo, a, numbers, streams); err != nil {
 			return err
 		}
 	}
@@ -306,12 +319,7 @@ func launchDetachedTasks(ctx context.Context, cwd string, repo *git.Repository, 
 	var errs []error
 	for i, res := range outcomes {
 		if res.err != nil {
-			id := a.prefix.ID(numbers[i])
-			err := res.err
-			if !strings.HasPrefix(err.Error(), id) {
-				err = fmt.Errorf("%s: %w", id, err)
-			}
-			errs = append(errs, err)
+			errs = append(errs, prefixTaskError(a.prefix.ID(numbers[i]), res.err))
 			continue
 		}
 		if printed > 0 {
@@ -354,25 +362,27 @@ func waitExitCode(cmd *exec.Cmd, waitErr error) int {
 	return 1
 }
 
-func launchDetachedNative(ctx context.Context, req detachedRequest) (detachedLaunch, error) {
+const startupCancelGrace = 2 * time.Second
+
+func startWorkerNative(ctx context.Context, req detachedRequest, detach bool) (detachedLaunch, *exec.Cmd, error) {
 	if err := ctx.Err(); err != nil {
-		return detachedLaunch{}, err
+		return detachedLaunch{}, nil, err
 	}
 	if len(req.Args) == 0 {
-		return detachedLaunch{}, errors.New("empty detached worker arguments")
+		return detachedLaunch{}, nil, errors.New("empty detached worker arguments")
 	}
 	executable, err := os.Executable()
 	if err != nil {
-		return detachedLaunch{}, fmt.Errorf("locate tasks executable: %w", err)
+		return detachedLaunch{}, nil, fmt.Errorf("locate tasks executable: %w", err)
 	}
 	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	if err != nil {
-		return detachedLaunch{}, err
+		return detachedLaunch{}, nil, err
 	}
 	readyR, readyW, err := os.Pipe()
 	if err != nil {
 		devNull.Close()
-		return detachedLaunch{}, err
+		return detachedLaunch{}, nil, err
 	}
 	defer readyR.Close()
 
@@ -392,7 +402,7 @@ func launchDetachedNative(ctx context.Context, req detachedRequest) (detachedLau
 	if err := cmd.Start(); err != nil {
 		devNull.Close()
 		readyW.Close()
-		return detachedLaunch{}, err
+		return detachedLaunch{}, nil, err
 	}
 	_ = devNull.Close()
 	_ = readyW.Close()
@@ -409,12 +419,12 @@ func launchDetachedNative(ctx context.Context, req detachedRequest) (detachedLau
 
 	select {
 	case <-ctx.Done():
-		_ = cmd.Process.Signal(syscall.SIGTERM)
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 		waitDone := make(chan error, 1)
 		go func() {
 			waitDone <- cmd.Wait()
 		}()
-		timer := time.NewTimer(2 * time.Second)
+		timer := time.NewTimer(startupCancelGrace)
 		defer timer.Stop()
 		select {
 		case <-waitDone:
@@ -423,16 +433,19 @@ func launchDetachedNative(ctx context.Context, req detachedRequest) (detachedLau
 			<-waitDone
 		}
 		<-readCh
-		return detachedLaunch{}, ctx.Err()
+		return detachedLaunch{}, nil, ctx.Err()
 	case res := <-readCh:
 		var msg detachedReady
 		if res.err == nil && len(res.data) > 0 && json.Unmarshal(res.data, &msg) == nil {
 			if msg.OK {
-				_ = cmd.Process.Release()
-				return msg.Launch, nil
+				if detach {
+					_ = cmd.Process.Release()
+					return msg.Launch, nil, nil
+				}
+				return msg.Launch, cmd, nil
 			}
 			_ = cmd.Wait()
-			return detachedLaunch{}, detachedStartupError(msg.ExitCode, msg.Error)
+			return detachedLaunch{}, nil, detachedStartupError(msg.ExitCode, msg.Error)
 		}
 		waitErr := cmd.Wait()
 		code := waitExitCode(cmd, waitErr)
@@ -440,13 +453,18 @@ func launchDetachedNative(ctx context.Context, req detachedRequest) (detachedLau
 			code = 1
 		}
 		if res.err != nil {
-			return detachedLaunch{}, &exitError{Code: code, Err: fmt.Errorf("read background worker readiness: %w", res.err)}
+			return detachedLaunch{}, nil, &exitError{Code: code, Err: fmt.Errorf("read background worker readiness: %w", res.err)}
 		}
 		if waitErr != nil {
-			return detachedLaunch{}, &exitError{Code: code, Err: fmt.Errorf("background worker exited before ready: %w", waitErr)}
+			return detachedLaunch{}, nil, &exitError{Code: code, Err: fmt.Errorf("background worker exited before ready: %w", waitErr)}
 		}
-		return detachedLaunch{}, &exitError{Code: code, Err: errors.New("background worker exited before ready")}
+		return detachedLaunch{}, nil, &exitError{Code: code, Err: errors.New("background worker exited before ready")}
 	}
+}
+
+func launchDetachedNative(ctx context.Context, req detachedRequest) (detachedLaunch, error) {
+	launch, _, err := startWorkerNative(ctx, req, true)
+	return launch, err
 }
 
 func runDetachedCommand(ctx context.Context, cwd string, _ *git.Repository, a arguments, streams IO) error {
