@@ -143,7 +143,7 @@ func archiveByQuery(ctx context.Context, _ string, a arguments, streams IO, invo
 	if _, err := store.MetadataSignatures(repo); err != nil {
 		return err
 	}
-	directory, err := operationState(repo)
+	directory, err := ensureOperationStateDirectory(invocation.directory)
 	if err != nil {
 		return err
 	}

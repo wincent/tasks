@@ -48,7 +48,7 @@ func shellTask(ctx context.Context, cwd string, a arguments, streams IO, invocat
 	if err != nil {
 		return err
 	}
-	directory, err := operationState(invocation.repository)
+	directory, err := ensureOperationStateDirectory(invocation.directory)
 	if err != nil {
 		return err
 	}

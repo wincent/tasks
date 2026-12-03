@@ -40,15 +40,32 @@ type taskArgument struct {
 }
 
 type arguments struct {
-	action        string
-	correction    commandCorrection
-	positional    []string
-	values        map[string][]string
-	flags         map[string]bool
-	prefix        store.Prefix
-	defaultTarget destination
-	tasks         []taskArgument
-	query         *query.Expression
+	action               string
+	correction           commandCorrection
+	positional           []string
+	values               map[string][]string
+	flags                map[string]bool
+	prefix               store.Prefix
+	defaultTarget        destination
+	tasks                []taskArgument
+	query                *query.Expression
+	paths                git.Paths
+	hasPaths             bool
+	localHistoryVerified bool
+}
+
+func (a arguments) repositoryPaths(repo *git.Repository) (git.Paths, error) {
+	if a.hasPaths {
+		return a.paths, nil
+	}
+	return repo.Paths()
+}
+
+func (a arguments) requireLocalHistory(repo *git.Repository) error {
+	if a.localHistoryVerified {
+		return nil
+	}
+	return store.RequireLocalHistory(repo)
 }
 
 // Match the prior argument parser's negative-number positional handling;
@@ -269,11 +286,13 @@ func Run(ctx context.Context, cwd string, args []string, streams IO) (err error)
 	if a.action == "help" || a.action == "version" || a.action == "config" {
 		return run(ctx, cwd, nil, a, streams)
 	}
-	repo, err := git.Open(cwd)
+	repo, summary, err := git.OpenCheckout(cwd)
 	if err != nil {
 		return err
 	}
 	defer repo.Close()
+	a.paths = summary.Paths
+	a.hasPaths = true
 	if a.action == "init" {
 		return run(ctx, cwd, repo, a, streams)
 	}
@@ -281,6 +300,7 @@ func Run(ctx context.Context, cwd string, args []string, streams IO) (err error)
 	if err != nil {
 		return err
 	}
+	a.localHistoryVerified = true
 	a.prefix = cfg.Prefix
 	a.defaultTarget = destination(cfg.DefaultTargetBranch)
 	seen := make(map[int]bool, len(a.tasks))

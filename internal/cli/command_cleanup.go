@@ -37,7 +37,7 @@ Options:
 }
 
 func cleanupTask(ctx context.Context, cwd string, repo *git.Repository, a arguments, streams IO) error {
-	paths, err := repo.Paths()
+	paths, err := a.repositoryPaths(repo)
 	if err != nil {
 		return err
 	}
@@ -52,7 +52,7 @@ func cleanupTask(ctx context.Context, cwd string, repo *git.Repository, a argume
 	}
 	directory := stateDirectory(paths)
 	if apply {
-		directory, err = operationState(repo)
+		directory, err = ensureOperationStateDirectory(directory)
 		if err != nil {
 			return err
 		}

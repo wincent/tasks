@@ -45,18 +45,27 @@ func implicitGitDirectory(path string) bool {
 	return filepath.Base(path) == ".git" || strings.Contains(path, "/.git/worktrees/") || strings.Contains(path, "/.git/modules/")
 }
 
-func discoveryOrigin(start, gitdir string) (string, bool, error) {
-	found, err := os.Stat(gitdir)
-	if err != nil {
-		return "", false, err
-	}
-	current, err := filepath.EvalSymlinks(start)
-	if err != nil {
-		return "", false, err
-	}
-	info, err := os.Stat(current)
-	if err != nil {
-		return "", false, err
+func discoveryOrigin(start, gitdir, validatedGitDir string, found os.FileInfo) (string, bool, error) {
+	var (
+		current string
+		info    os.FileInfo
+		err     error
+	)
+	if filepath.Clean(start) == gitdir || filepath.Clean(start) == validatedGitDir {
+		current = validatedGitDir
+		info = found
+	} else if stat, statErr := os.Stat(start); statErr == nil && os.SameFile(stat, found) {
+		current = validatedGitDir
+		info = found
+	} else {
+		current, err = evalRepositorySymlinks(start)
+		if err != nil {
+			return "", false, err
+		}
+		info, err = os.Stat(current)
+		if err != nil {
+			return "", false, err
+		}
 	}
 	if !info.IsDir() {
 		current = filepath.Dir(current)

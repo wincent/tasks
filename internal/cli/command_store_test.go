@@ -412,3 +412,177 @@ func TestWithTaskStoreChecksHistoryBeforeEditor(t *testing.T) {
 	uiAbsent(t, ef.capture)
 	uiAbsent(t, filepath.Join(paths.CommonDir, "tasks"))
 }
+
+func TestOpenCLIStartupPropagatesPathsAndVerifiedHistory(t *testing.T) {
+	repo, root := fixture(t)
+	wantPaths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("non-init-sets-paths-and-local-history-verified", func(t *testing.T) {
+		var seen arguments
+		called := false
+		commands["_probe_startup"] = commandSpec{
+			name:   "_probe_startup",
+			hidden: true,
+			min:    0, max: 0,
+			run: func(_ context.Context, _ string, _ *git.Repository, a arguments, _ IO) error {
+				called = true
+				seen = a
+				return nil
+			},
+		}
+		t.Cleanup(func() { delete(commands, "_probe_startup") })
+
+		if _, _, err := invoke(root, "", "_probe_startup"); err != nil {
+			t.Fatalf("invoke _probe_startup: %v", err)
+		}
+		if !called {
+			t.Fatal("probe command was not called")
+		}
+		if !seen.hasPaths || seen.paths != wantPaths {
+			t.Fatalf("propagated paths = (%v, %+v), want (true, %+v)", seen.hasPaths, seen.paths, wantPaths)
+		}
+		if !seen.localHistoryVerified {
+			t.Fatal("expected localHistoryVerified=true after LoadConfig")
+		}
+	})
+
+	t.Run("init-sets-paths-without-marking-history-verified", func(t *testing.T) {
+		original := commands["init"]
+		var seen arguments
+		wrapped := original
+		wrapped.run = func(ctx context.Context, cwd string, r *git.Repository, a arguments, streams IO) error {
+			seen = a
+			return original.run(ctx, cwd, r, a, streams)
+		}
+		commands["init"] = wrapped
+		t.Cleanup(func() { commands["init"] = original })
+
+		if _, _, err := invoke(root, "", "init"); err != nil {
+			t.Fatalf("invoke init: %v", err)
+		}
+		if !seen.hasPaths || seen.paths != wantPaths {
+			t.Fatalf("init propagated paths = (%v, %+v), want (true, %+v)", seen.hasPaths, seen.paths, wantPaths)
+		}
+		if seen.localHistoryVerified {
+			t.Fatal("init must not mark localHistoryVerified before RequireLocalHistory")
+		}
+	})
+
+	t.Run("helpers-skip-repo-calls-when-propagated-and-fallback-otherwise", func(t *testing.T) {
+		closed, err := git.Open(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		closed.Close()
+
+		propagated := arguments{
+			paths:                wantPaths,
+			hasPaths:             true,
+			localHistoryVerified: true,
+		}
+		if got, err := propagated.repositoryPaths(closed); err != nil || got != wantPaths {
+			t.Fatalf("propagated.repositoryPaths(closed) = (%+v, %v), want (%+v, nil)", got, err, wantPaths)
+		}
+		if err := propagated.requireLocalHistory(closed); err != nil {
+			t.Fatalf("propagated.requireLocalHistory(closed) = %v, want nil", err)
+		}
+
+		unpropagated := arguments{}
+		if _, err := unpropagated.repositoryPaths(closed); err == nil {
+			t.Fatal("unpropagated.repositoryPaths(closed) succeeded; want fallback error")
+		}
+		if err := unpropagated.requireLocalHistory(closed); err == nil {
+			t.Fatal("unpropagated.requireLocalHistory(closed) succeeded; want fallback error")
+		}
+	})
+
+	t.Run("withTasks-direct-call-checks-missing-history", func(t *testing.T) {
+		missingRepo, missingRoot := fixture(t)
+		ref, err := missingRepo.Reference(store.Branch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gittest.PublishRef(t, missingRepo, store.Branch, git.ID{}, ref.ID)
+
+		handler := withTasks(func(_ context.Context, _ string, _ arguments, _ IO, _ storeInvocation, _ *store.Store) error {
+			t.Fatal("withTasks handler should not run without local history")
+			return nil
+		})
+		err = handler(context.Background(), missingRoot, missingRepo, arguments{prefix: "EXAMPLE"}, IO{})
+		if err == nil || !strings.Contains(err.Error(), "local refs/heads/tasks is missing") {
+			t.Fatalf("withTasks without local history: got %v, want missing local history error", err)
+		}
+	})
+
+	t.Run("bare-and-missing-history-and-corrupt-head-behavior-unchanged", func(t *testing.T) {
+		// Missing history still fails for init and read commands.
+		noHistRepo, noHistRoot := fixture(t)
+		ref, err := noHistRepo.Reference(store.Branch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gittest.PublishRef(t, noHistRepo, store.Branch, git.ID{}, ref.ID)
+		fails(t, noHistRoot, "local refs/heads/tasks is missing", "init")
+		fails(t, noHistRoot, "local refs/heads/tasks is missing", "list")
+		fails(t, noHistRoot, "local refs/heads/tasks is missing", "status")
+
+		// Bare repository rejects init and create, while read commands work.
+		bareDir := filepath.Join(t.TempDir(), "bare.git")
+		bareRepo, err := git.Init(bareDir, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer bareRepo.Close()
+		fails(t, bareDir, "run task commands from an implementation worktree", "init")
+
+		who := git.Signature{Name: "Task Test", Email: "task@example.invalid", When: time.Unix(1700000100, 0)}
+		cfgBlob, err := bareRepo.WriteBlob([]byte("prefix: EXAMPLE\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		taskBlob, err := bareRepo.WriteBlob([]byte("# EXAMPLE-1: Bare task\n\nStatus: open\n\n## Description\n\nBody\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tree, err := bareRepo.WriteTree([]git.TreeEntry{
+			{Name: ".tasks.yml", ID: cfgBlob, Mode: 0100644},
+			{Name: "EXAMPLE-1 Bare task.md", ID: taskBlob, Mode: 0100644},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tip, err := bareRepo.WriteCommit(tree, nil, who, who, "seed bare tasks\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		gittest.PublishRef(t, bareRepo, store.Branch, tip, git.ID{})
+		fails(t, bareDir, "run task commands from an implementation worktree", "create", "Nope", "--body", "Body")
+		if got := run(t, bareDir, "list", "open"); !strings.Contains(got, "EXAMPLE-1\topen\tBare task") {
+			t.Fatalf("bare list = %q", got)
+		}
+		if got := run(t, bareDir, "show", "1"); !strings.Contains(got, "Bare task") {
+			t.Fatalf("bare show = %q", got)
+		}
+		if got := run(t, bareDir, "status"); got == "" {
+			t.Fatal("bare status returned empty output")
+		}
+
+		// Corrupt primary HEAD does not break read-only CLI commands via OpenCheckout.
+		corruptRepo, corruptRoot := fixture(t)
+		run(t, corruptRoot, "create", "Corrupt HEAD task", "--body", "Still readable.")
+		corruptPaths, err := corruptRepo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		testutil.WriteFile(t, filepath.Join(corruptPaths.GitDir, "HEAD"), []byte("ref: refs/tags/not-a-branch\n"))
+		if got := run(t, corruptRoot, "list", "open"); !strings.Contains(got, "EXAMPLE-1\topen\tCorrupt HEAD task") {
+			t.Fatalf("list with non-branch HEAD = %q", got)
+		}
+		if got := run(t, corruptRoot, "show", "1"); !strings.Contains(got, "Still readable.") {
+			t.Fatalf("show with non-branch HEAD = %q", got)
+		}
+	})
+}

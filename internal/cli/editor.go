@@ -70,14 +70,18 @@ func (d *editorDraft) finish(saved bool, streams IO) {
 }
 
 func openForEditor(ctx context.Context, repo *git.Repository, prefix store.Prefix) (*store.Session, *store.Store, error) {
-	paths, err := repo.Paths()
+	return openForEditorWithArguments(ctx, repo, arguments{prefix: prefix})
+}
+
+func openForEditorWithArguments(ctx context.Context, repo *git.Repository, a arguments) (*store.Session, *store.Store, error) {
+	paths, err := a.repositoryPaths(repo)
 	if err != nil {
 		return nil, nil, err
 	}
 	if paths.WorkDir == "" {
 		return nil, nil, errors.New("run task commands from an implementation worktree")
 	}
-	if err := store.RequireLocalHistory(repo); err != nil {
+	if err := a.requireLocalHistory(repo); err != nil {
 		return nil, nil, err
 	}
 	if _, err := store.MetadataSignatures(repo); err != nil {
@@ -87,7 +91,7 @@ func openForEditor(ctx context.Context, repo *git.Repository, prefix store.Prefi
 	if err != nil {
 		return nil, nil, err
 	}
-	tasks, err := session.Preview(prefix)
+	tasks, err := session.Preview(a.prefix)
 	if err != nil {
 		session.Close()
 		return nil, nil, err
@@ -99,7 +103,7 @@ func editorBody(ctx context.Context, cwd string, repo *git.Repository, a argumen
 	if !terminal.IsTerminal(streams.In) || !terminal.IsTerminal(streams.Err) {
 		return "", nil, errors.New("--body or --body-file is required outside an interactive terminal (use `--body-file -` for stdin)")
 	}
-	session, tasks, err := openForEditor(ctx, repo, a.prefix)
+	session, tasks, err := openForEditorWithArguments(ctx, repo, a)
 	if err != nil {
 		return "", nil, err
 	}
@@ -166,8 +170,9 @@ func editorBody(ctx context.Context, cwd string, repo *git.Repository, a argumen
 	return body, draft, nil
 }
 
-func editTask(ctx context.Context, cwd string, repo *git.Repository, prefix store.Prefix, defaultTarget destination, n int, streams IO) (err error) {
-	session, tasks, err := openForEditor(ctx, repo, prefix)
+func editTask(ctx context.Context, cwd string, repo *git.Repository, a arguments, streams IO) (err error) {
+	prefix, defaultTarget, n := a.prefix, a.defaultTarget, a.number()
+	session, tasks, err := openForEditorWithArguments(ctx, repo, a)
 	if err != nil {
 		return err
 	}

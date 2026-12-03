@@ -327,7 +327,10 @@ func operationState(repo *git.Repository) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	directory := stateDirectory(paths)
+	return ensureOperationStateDirectory(stateDirectory(paths))
+}
+
+func ensureOperationStateDirectory(directory string) (string, error) {
 	if err := os.Mkdir(directory, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return "", err
 	}

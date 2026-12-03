@@ -423,8 +423,13 @@ func openRepository(path string, inspect bool) (*Repository, CheckoutSummary, er
 // deterministically exercise discovery-to-open races.
 var beforeOpenRepositoryHook func(path, gitdir string) error
 
+// evalRepositorySymlinks resolves symlinks during repository open and
+// validation. Overridden only in package-internal tests to verify symlink
+// resolution counts.
+var evalRepositorySymlinks = filepath.EvalSymlinks
+
 func repositoryGitDirIdentity(gitdir string) (string, os.FileInfo, error) {
-	resolved, err := filepath.EvalSymlinks(gitdir)
+	resolved, err := evalRepositorySymlinks(gitdir)
 	if err != nil {
 		return "", nil, errors.New("cannot validate repository identity")
 	}
@@ -513,14 +518,14 @@ func openValidatedNativeRepository(
 	if err != nil {
 		return nil, err
 	}
-	workdir, viaDotGit, err := discoveryOrigin(path, gitdir)
+	workdir, viaDotGit, err := discoveryOrigin(path, gitdir, validatedGitDir, validatedGitDirInfo)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateRepositoryOwnership(configuration, gitdir, workdir, preOpen); err != nil {
+	if err := validateRepositoryOwnership(configuration, validatedGitDir, workdir, preOpen); err != nil {
 		return nil, err
 	}
-	context, err := configurationAdmissionContext(gitdir, "")
+	context, err := configurationAdmissionContextResolved(validatedGitDir, "")
 	if err != nil {
 		return nil, err
 	}

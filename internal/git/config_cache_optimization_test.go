@@ -874,3 +874,230 @@ func TestOpenRepositorySharesPreOpenConfigurationCapture(t *testing.T) {
 		}
 	})
 }
+
+func TestOpenRepositoryEvaluatesGitDirSymlinksOncePreOpen(t *testing.T) {
+	repo, root := fixture(t, false)
+	tip := commitFiles(t, repo, ID{}, map[string]string{"file.txt": "line\n"})
+	publish(t, repo, "refs/heads/main", tip, ID{})
+	publish(t, repo, "refs/heads/wtbranch", tip, ID{})
+	wtDir := filepath.Join(t.TempDir(), "wt")
+	if err := repo.AddWorktree("wt", wtDir, "refs/heads/wtbranch"); err != nil {
+		t.Fatal(err)
+	}
+	wtRepo, wtSummary, err := OpenCheckout(wtDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtRepo.Close()
+	repoPaths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo.Close()
+
+	_, bareRoot := fixture(t, true)
+
+	symlinkParent := t.TempDir()
+	symlinkRoot := filepath.Join(symlinkParent, "repo-link")
+	if err := os.Symlink(root, symlinkRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	mustResolve := func(path string) string {
+		t.Helper()
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Clean(resolved)
+	}
+	resolvedRoot := mustResolve(root)
+	resolvedGitDir := mustResolve(repoPaths.GitDir)
+	resolvedCommonDir := mustResolve(repoPaths.CommonDir)
+	resolvedWtDir := mustResolve(wtDir)
+	resolvedWtGitDir := mustResolve(wtSummary.Paths.GitDir)
+	resolvedBareRoot := mustResolve(bareRoot)
+
+	measure := func(t *testing.T, fn func() error) (preOpen, postOpen map[string]int) {
+		t.Helper()
+		preOpen = make(map[string]int)
+		postOpen = make(map[string]int)
+		afterPreOpen := false
+
+		origEval := evalRepositorySymlinks
+		origHook := beforeOpenRepositoryHook
+		t.Cleanup(func() {
+			evalRepositorySymlinks = origEval
+			beforeOpenRepositoryHook = origHook
+		})
+		evalRepositorySymlinks = func(path string) (string, error) {
+			resolved, err := origEval(path)
+			if err == nil {
+				cleaned := filepath.Clean(resolved)
+				if afterPreOpen {
+					postOpen[cleaned]++
+				} else {
+					preOpen[cleaned]++
+				}
+			}
+			return resolved, err
+		}
+		beforeOpenRepositoryHook = func(path, gitdir string) error {
+			afterPreOpen = true
+			if origHook != nil {
+				return origHook(path, gitdir)
+			}
+			return nil
+		}
+		if err := fn(); err != nil {
+			t.Fatal(err)
+		}
+		if !afterPreOpen {
+			t.Fatal("beforeOpenRepositoryHook did not run")
+		}
+		return preOpen, postOpen
+	}
+
+	for _, tc := range []struct {
+		name         string
+		target       string
+		wantGitDir   string
+		wantWorkDir  string
+		wantCommon   string
+		checkInspect bool
+	}{
+		{"ordinary", root, resolvedGitDir, resolvedRoot, "", true},
+		{"symlinked-root", symlinkRoot, resolvedGitDir, resolvedRoot, "", true},
+		{"bare", bareRoot, resolvedBareRoot, "", "", true},
+		{"linked-worktree", wtDir, resolvedWtGitDir, resolvedWtDir, resolvedCommonDir, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkCounts := func(op string, preOpen, postOpen map[string]int) {
+				t.Helper()
+				if got := preOpen[tc.wantGitDir]; got != 1 {
+					t.Fatalf("%s pre-open EvalSymlinks on gitdir (%s) = %d, want 1 (all=%v)", op, tc.wantGitDir, got, preOpen)
+				}
+				if got := postOpen[tc.wantGitDir]; got != 1 {
+					t.Fatalf("%s post-open TOCTOU EvalSymlinks on gitdir (%s) = %d, want 1 (all=%v)", op, tc.wantGitDir, got, postOpen)
+				}
+				if tc.wantWorkDir != "" {
+					if got := preOpen[tc.wantWorkDir]; got != 1 {
+						t.Fatalf("%s pre-open EvalSymlinks on workdir (%s) = %d, want 1 (all=%v)", op, tc.wantWorkDir, got, preOpen)
+					}
+				}
+				if tc.wantCommon != "" {
+					if got := preOpen[tc.wantCommon]; got != 1 {
+						t.Fatalf("%s pre-open EvalSymlinks on commondir (%s) = %d, want 1 (all=%v)", op, tc.wantCommon, got, preOpen)
+					}
+				}
+			}
+
+			pre, post := measure(t, func() error {
+				opened, err := Open(tc.target)
+				if err != nil {
+					return err
+				}
+				opened.Close()
+				return nil
+			})
+			checkCounts("Open", pre, post)
+
+			pre, post = measure(t, func() error {
+				opened, _, err := OpenCheckout(tc.target)
+				if err != nil {
+					return err
+				}
+				opened.Close()
+				return nil
+			})
+			checkCounts("OpenCheckout", pre, post)
+
+			if tc.checkInspect {
+				pre, post = measure(t, func() error {
+					_, err := InspectCheckout(tc.target)
+					return err
+				})
+				checkCounts("InspectCheckout", pre, post)
+			}
+		})
+	}
+
+	t.Run("inspect-checkouts-batch", func(t *testing.T) {
+		baseRepo, err := Open(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer baseRepo.Close()
+
+		total := make(map[string]int)
+		origEval := evalRepositorySymlinks
+		t.Cleanup(func() { evalRepositorySymlinks = origEval })
+		evalRepositorySymlinks = func(path string) (string, error) {
+			resolved, err := origEval(path)
+			if err == nil {
+				total[filepath.Clean(resolved)]++
+			}
+			return resolved, err
+		}
+		summaries, err := baseRepo.InspectCheckouts([]string{root, wtDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(summaries) != 2 {
+			t.Fatalf("len(summaries) = %d, want 2", len(summaries))
+		}
+		// root gitdir: 1 pre-open + 1 post-open (plus 1 commondir check when inspecting wtDir) = 3.
+		if got := total[resolvedGitDir]; got != 3 {
+			t.Fatalf("InspectCheckouts total EvalSymlinks on root gitdir/commondir = %d, want 3 (all=%v)", got, total)
+		}
+		// wtDir gitdir: 1 pre-open + 1 post-open = 2.
+		if got := total[resolvedWtGitDir]; got != 2 {
+			t.Fatalf("InspectCheckouts total EvalSymlinks on wt gitdir = %d, want 2 (all=%v)", got, total)
+		}
+		if got := total[resolvedRoot]; got != 1 {
+			t.Fatalf("InspectCheckouts total EvalSymlinks on root workdir = %d, want 1 (all=%v)", got, total)
+		}
+		if got := total[resolvedWtDir]; got != 1 {
+			t.Fatalf("InspectCheckouts total EvalSymlinks on wt workdir = %d, want 1 (all=%v)", got, total)
+		}
+	})
+
+	t.Run("raw-symlink-gitdir-preflight-preserved", func(t *testing.T) {
+		base := mustResolve(t.TempDir())
+		workdir := filepath.Join(base, "work")
+		if err := os.MkdirAll(workdir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		realGitDir := filepath.Join(base, "real-gitdir")
+		realRepo, err := Init(realGitDir, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		realRepo.Close()
+
+		dotGit := filepath.Join(workdir, ".git")
+		if err := os.Symlink(realGitDir, dotGit); err != nil {
+			t.Fatal(err)
+		}
+
+		badInclude := filepath.Join(base, "bad.cfg")
+		writeCommandInclude(t, badInclude, "[unterminated\n")
+		configPath := filepath.Join(realGitDir, "config")
+		originalConfig, err := os.ReadFile(configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Match ONLY the raw symlink path (workdir/.git), not realGitDir.
+		rawGitDir := filepath.ToSlash(dotGit) + "/"
+		updated := append(append([]byte{}, originalConfig...), []byte("\n[includeIf \"gitdir:"+rawGitDir+"\"]\n\tpath = "+badInclude+"\n")...)
+		testutil.WriteFile(t, configPath, updated)
+
+		opened, err := Open(workdir)
+		if opened != nil {
+			opened.Close()
+		}
+		if err == nil {
+			t.Fatal("Open(workdir) ignored includeIf matching raw symlinked .git gitdir")
+		}
+	})
+}

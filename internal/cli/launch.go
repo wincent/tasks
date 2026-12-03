@@ -89,8 +89,12 @@ func launchTaskWithOptions(ctx context.Context, cwd string, repo *git.Repository
 		defer status.ClearIfActive()
 	}
 	var err error
-	for _, n := range a.numbers() {
-		if err = runLaunchTask(ctx, cwd, repo, a, n, opts.model, opts.hasModel, streams, status); err != nil {
+	for i, n := range a.numbers() {
+		taskArgs := a
+		if i > 0 {
+			taskArgs.localHistoryVerified = false
+		}
+		if err = runLaunchTask(ctx, cwd, repo, taskArgs, n, opts.model, opts.hasModel, streams, status); err != nil {
 			break
 		}
 	}
@@ -101,13 +105,17 @@ func launchTaskWithOptions(ctx context.Context, cwd string, repo *git.Repository
 func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a arguments, n int, model string, hasModel bool, streams IO, status *terminal.ProgramStatus) error {
 	prefix, defaultTarget := a.prefix, a.defaultTarget
 	interactive := a.action == "pi"
-	if err := store.RequireLocalHistory(repo); err != nil {
+	if err := a.requireLocalHistory(repo); err != nil {
 		return err
 	}
 	if _, err := store.MetadataSignatures(repo); err != nil {
 		return err
 	}
-	directory, err := operationState(repo)
+	paths, err := a.repositoryPaths(repo)
+	if err != nil {
+		return err
+	}
+	directory, err := ensureOperationStateDirectory(stateDirectory(paths))
 	if err != nil {
 		return err
 	}
