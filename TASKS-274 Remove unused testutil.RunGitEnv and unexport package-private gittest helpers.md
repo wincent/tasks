@@ -1,6 +1,6 @@
 # TASKS-274: Remove unused testutil.RunGitEnv and unexport package-private gittest helpers
 
-Status: active
+Status: merged
 
 ## Description
 
