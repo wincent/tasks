@@ -1,6 +1,6 @@
 # TASKS-263: Fix fully-peeled header in gittest.PackRefs and sanitize GIT_TEMPLATE_DIR and sibling env vars in internal/testutil
 
-Status: active
+Status: merged
 
 ## Description
 
