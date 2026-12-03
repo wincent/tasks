@@ -127,7 +127,7 @@ func TestNativeExternalMergeDriverOnlyRejectsRequiredOperation(t *testing.T) {
 			paths, _ := repo.Paths()
 			index := testutil.ReadFile(t, filepath.Join(paths.GitDir, "index"))
 			content := testutil.ReadFile(t, filepath.Join(root, "content.txt"))
-			_, err := repo.MergeCleanIntoIndex(right)
+			err := repo.MergeCleanIntoIndex(right)
 			if scenario == "conflict" {
 				if err == nil || !strings.Contains(err.Error(), "external merge driver") || !strings.Contains(err.Error(), "content.txt") {
 					t.Fatalf("%v", err)

@@ -288,7 +288,7 @@ func TestNativeEncodingMergeConflictAndPreflight(t *testing.T) {
 		publish(t, repo, "refs/heads/main", left, ID{})
 		checkoutInitial(t, repo, left)
 		before := testutil.SnapshotTree(t, root)
-		if _, err := repo.MergeCleanIntoIndex(right); !errors.Is(err, ErrMergeConflict) {
+		if err := repo.MergeCleanIntoIndex(right); !errors.Is(err, ErrMergeConflict) {
 			t.Fatalf("expected ErrMergeConflict, got %v", err)
 		}
 		if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {
@@ -308,7 +308,7 @@ func TestNativeEncodingMergeConflictAndPreflight(t *testing.T) {
 		publish(t, repo, "refs/heads/main", left, ID{})
 		checkoutInitial(t, repo, left)
 		before := testutil.SnapshotTree(t, root)
-		if _, err := repo.MergeCleanIntoIndex(right); err == nil || !strings.Contains(err.Error(), "working-tree-encoding") {
+		if err := repo.MergeCleanIntoIndex(right); err == nil || !strings.Contains(err.Error(), "working-tree-encoding") {
 			t.Fatalf("expected encoding failure on clean merge, got %v", err)
 		}
 		if !reflect.DeepEqual(before, testutil.SnapshotTree(t, root)) {

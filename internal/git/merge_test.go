@@ -35,7 +35,10 @@ func TestNativeMergePreservesBothParents(t *testing.T) {
 		t.Fatal(err)
 	}
 	testutil.WriteFile(t, filepath.Join(paths.GitDir, "HEAD"), []byte(base.String()+"\n"))
-	mergedTree, err := repo.MergeCleanIntoIndex(tip)
+	if err := repo.MergeCleanIntoIndex(tip); err != nil {
+		t.Fatal(err)
+	}
+	mergedTree, err := repo.IndexTree()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +98,7 @@ func TestNativeMergeRefusesConflictedCandidate(t *testing.T) {
 		t.Fatal(err)
 	}
 	beforeIndex := testutil.ReadFile(t, filepath.Join(paths.GitDir, "index"))
-	if _, err := repo.MergeCleanIntoIndex(right); !errors.Is(err, ErrMergeConflict) {
+	if err := repo.MergeCleanIntoIndex(right); !errors.Is(err, ErrMergeConflict) {
 		t.Fatalf("expected ErrMergeConflict, got %v", err)
 	}
 	if !bytes.Equal(beforeIndex, testutil.ReadFile(t, filepath.Join(paths.GitDir, "index"))) {
@@ -234,9 +237,12 @@ func TestMergeCaseOnlyRenameIgnoreCase(t *testing.T) {
 			checkoutInitial(t, repo, ours)
 			repo = openWithIgnoreCase(t, repo, root, true)
 
-			mergedTree, err := repo.MergeCleanIntoIndex(theirs)
-			if err != nil {
+			if err := repo.MergeCleanIntoIndex(theirs); err != nil {
 				t.Fatalf("MergeCleanIntoIndex: %v", err)
+			}
+			mergedTree, err := repo.IndexTree()
+			if err != nil {
+				t.Fatalf("IndexTree: %v", err)
 			}
 			merged, err := repo.WriteCommit(mergedTree, []ID{ours, theirs}, testSignature, testSignature, "merge\n")
 			if err != nil {
@@ -305,7 +311,7 @@ func TestMergeCaseOnlyRenameIgnoreCase(t *testing.T) {
 		beforeIndex := testutil.ReadFile(t, indexPath)
 
 		testutil.WriteFile(t, filepath.Join(root, "foo.txt"), []byte("dirty\n"))
-		_, err = repo.MergeCleanIntoIndex(theirs)
+		err = repo.MergeCleanIntoIndex(theirs)
 		if err == nil || !strings.Contains(err.Error(), "dirty") {
 			t.Fatalf("expected dirty error, got %v", err)
 		}
@@ -347,7 +353,7 @@ func TestMergeCaseOnlyRenameIgnoreCase(t *testing.T) {
 			}
 		}
 		sparseIndexFixture(t, repo, entries)
-		_, err = repo.MergeCleanIntoIndex(theirs)
+		err = repo.MergeCleanIntoIndex(theirs)
 		if err == nil || !strings.Contains(err.Error(), "staged changes") {
 			t.Fatalf("expected staged changes error, got %v", err)
 		}
@@ -376,7 +382,7 @@ func TestMergeCaseOnlyRenameIgnoreCase(t *testing.T) {
 			}
 		}
 		sparseIndexFixture(t, repo, entries)
-		_, err = repo.MergeCleanIntoIndex(theirs)
+		err = repo.MergeCleanIntoIndex(theirs)
 		if err == nil || !strings.Contains(err.Error(), `staged changes at "FOO.txt"`) {
 			t.Fatalf("expected staged changes error for FOO.txt, got %v", err)
 		}
@@ -407,7 +413,7 @@ func TestMergeCaseOnlyRenameIgnoreCase(t *testing.T) {
 		indexPath := filepath.Join(paths.GitDir, "index")
 		beforeIndex := testutil.ReadFile(t, indexPath)
 
-		_, err = repo.MergeCleanIntoIndex(theirs)
+		err = repo.MergeCleanIntoIndex(theirs)
 		if err == nil {
 			t.Fatal("expected collision error on case-insensitive filesystem")
 		}

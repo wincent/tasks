@@ -98,7 +98,7 @@ func TestNativeMergePreflightQuarantinesEarlierBlobs(t *testing.T) {
 			}
 			before := testutil.SnapshotTree(t, roots...)
 			for attempt := 0; attempt < attempts; attempt++ {
-				_, err := repo.MergeCleanIntoIndex(right)
+				err := repo.MergeCleanIntoIndex(right)
 				if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "z.txt") {
 					t.Fatalf("%v", err)
 				}
@@ -118,7 +118,7 @@ func TestNativeMergePreflightQuarantinesEarlierBlobs(t *testing.T) {
 			if err := repo.SetLocalConfig(key, ""); err != nil {
 				t.Fatal(err)
 			}
-			if _, err = repo.MergeCleanIntoIndex(right); err != nil {
+			if err = repo.MergeCleanIntoIndex(right); err != nil {
 				t.Fatalf("%v", err)
 			}
 			opened, err := Open(root)
@@ -180,13 +180,13 @@ func TestNativeMergePreflightDefaultAndBuiltinDrivers(t *testing.T) {
 				t.Fatal(err)
 			}
 			if attribute == "boolean" || attribute == "one-sided" {
-				if _, err := repo.MergeCleanIntoIndex(right); err != nil {
+				if err := repo.MergeCleanIntoIndex(right); err != nil {
 					t.Fatal(err)
 				}
 				return
 			}
 			before := testutil.SnapshotTree(t, root)
-			_, err := repo.MergeCleanIntoIndex(right)
+			err := repo.MergeCleanIntoIndex(right)
 			if err == nil || !strings.Contains(err.Error(), "external merge driver") {
 				t.Fatalf("%v", err)
 			}
@@ -221,7 +221,7 @@ func TestNativeMergePreflightUsesRenameDriverPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := testutil.SnapshotTree(t, root)
-	_, err = repo.MergeCleanIntoIndex(right)
+	err = repo.MergeCleanIntoIndex(right)
 	if err == nil || !strings.Contains(err.Error(), "external merge driver") {
 		t.Fatalf("%v", err)
 	}
@@ -267,7 +267,7 @@ func TestNativeMergePreflightTargetNestedAttributes(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := testutil.SnapshotTree(t, root)
-			_, err := repo.MergeCleanIntoIndex(right)
+			err := repo.MergeCleanIntoIndex(right)
 			if scenario == "nested-override" {
 				if err != nil {
 					t.Fatal(err)

@@ -47,11 +47,10 @@ import (
 var ErrMergeConflict = errors.New("merge conflicts")
 
 // MergeCleanIntoIndex refuses conflicts before writing the index or worktree.
-func (r *Repository) MergeCleanIntoIndex(tip ID) (ID, error) {
+func (r *Repository) MergeCleanIntoIndex(tip ID) error {
 	mergeDriverRegistry.Lock()
 	defer mergeDriverRegistry.Unlock()
-	var tree ID
-	err := r.call("merge candidate", func(repo *C.git_repository) error {
+	return r.call("merge candidate", func(repo *C.git_repository) error {
 		if err := r.validateRepositoryIndex(repo); err != nil {
 			return err
 		}
@@ -78,7 +77,7 @@ func (r *Repository) MergeCleanIntoIndex(tip ID) (ID, error) {
 			if err := nativeError("refresh merge attributes", C.git_attr_cache_flush(repo)); err != nil {
 				return err
 			}
-			if err := withSparseMergePlan(repo, tip, driver, func(planned *C.git_index, plan sparsePlan) error {
+			return withSparseMergePlan(repo, tip, driver, func(planned *C.git_index, plan sparsePlan) error {
 				var baseline *C.git_tree
 				if err := nativeError("read merge checkout baseline", C.task_merge_head_tree(&baseline, repo)); err != nil {
 					return err
@@ -104,23 +103,9 @@ func (r *Repository) MergeCleanIntoIndex(tip ID) (ID, error) {
 				}
 				defer C.git_index_free(result)
 				return applySparseIndex(repo, baseline, result, current, plan)
-			}); err != nil {
-				return err
-			}
-			var index *C.git_index
-			if err := nativeError("read merged index", C.git_repository_index(&index, repo)); err != nil {
-				return err
-			}
-			defer C.git_index_free(index)
-			var result C.git_oid
-			if err := nativeError("write merged tree", C.git_index_write_tree(&result, index)); err != nil {
-				return err
-			}
-			tree = objectID(&result)
-			return nil
+			})
 		})
 	})
-	return tree, err
 }
 
 // IndexTree snapshots the fresh real index after configured merge hooks.

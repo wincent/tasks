@@ -73,7 +73,7 @@ func assertNativeMergeNeverInterferesWithRerere(t *testing.T, mode string) {
 	testutil.WriteFile(t, filepath.Join(paths.GitDir, "MERGE_RR"), []byte("existing manual rerere state\x00"))
 	before, config := testutil.SnapshotTree(t, cache), testutil.ReadFile(t, filepath.Join(paths.CommonDir, "config"))
 	beforeIndex := testutil.ReadFile(t, filepath.Join(paths.GitDir, "index"))
-	_, err = repo.MergeCleanIntoIndex(right)
+	err = repo.MergeCleanIntoIndex(right)
 	if !errors.Is(err, ErrMergeConflict) || strings.Contains(err.Error(), "preimage") {
 		t.Fatalf("%v", err)
 	}
@@ -105,7 +105,7 @@ func TestNativeConflictDoesNotCreateRerereCache(t *testing.T) {
 	if err := repo.SetLocalConfig("rerere.enabled", "true"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := repo.MergeCleanIntoIndex(right); !errors.Is(err, ErrMergeConflict) {
+	if err := repo.MergeCleanIntoIndex(right); !errors.Is(err, ErrMergeConflict) {
 		t.Fatalf("expected conflict, got %v", err)
 	}
 	paths, _ := repo.Paths()

@@ -94,7 +94,7 @@ func TestSparseMergeRefusesConflictsOutsideSelection(t *testing.T) {
 	}
 	publish(t, r, "refs/heads/main", ours, base)
 	before := testutil.ReadFile(t, index)
-	if _, err := r.MergeCleanIntoIndex(theirs); !errors.Is(err, ErrMergeConflict) {
+	if err := r.MergeCleanIntoIndex(theirs); !errors.Is(err, ErrMergeConflict) {
 		t.Fatalf("conflict: %v", err)
 	}
 	if _, err := os.Lstat(filepath.Join(root, "omit/file")); !os.IsNotExist(err) {
@@ -114,7 +114,7 @@ func TestSparseMergeDirtyPreflightDoesNotMutate(t *testing.T) {
 	tip := commitFiles(t, r, base, map[string]string{"omit/file": "theirs"})
 	testutil.WriteFile(t, filepath.Join(root, "omit/file"), []byte("precious"))
 	before := testutil.ReadFile(t, index)
-	if _, err := r.MergeCleanIntoIndex(tip); err == nil {
+	if err := r.MergeCleanIntoIndex(tip); err == nil {
 		t.Fatal("overwrote hidden dirty file")
 	}
 	if !bytes.Equal(before, testutil.ReadFile(t, index)) {
@@ -248,9 +248,12 @@ func TestSparseMergeWalkCaseSensitivityAndStagedChecks(t *testing.T) {
 					t.Fatal(err)
 				}
 				publish(t, r, "refs/heads/main", ours, base)
-				tree, err := r.MergeCleanIntoIndex(theirs)
+				if err := r.MergeCleanIntoIndex(theirs); err != nil {
+					t.Fatalf("MergeCleanIntoIndex: %v", err)
+				}
+				tree, err := r.IndexTree()
 				if err != nil || tree == (ID{}) {
-					t.Fatalf("MergeCleanIntoIndex: tree=%s err=%v", tree, err)
+					t.Fatalf("IndexTree: tree=%s err=%v", tree, err)
 				}
 				if got := string(testutil.ReadFile(t, filepath.Join(root, "a.txt"))); got != "theirs\n" {
 					t.Fatalf("a.txt = %q", got)
@@ -285,7 +288,7 @@ func TestSparseMergeWalkCaseSensitivityAndStagedChecks(t *testing.T) {
 				}
 				sparseIndexFixture(t, r, entries)
 				before := testutil.ReadFile(t, index)
-				_, err = r.MergeCleanIntoIndex(tip)
+				err = r.MergeCleanIntoIndex(tip)
 				if err == nil || !strings.Contains(err.Error(), `merge would overwrite staged changes at "README.md"`) {
 					t.Fatalf("got err=%v, want staged changes error for README.md", err)
 				}
@@ -315,7 +318,7 @@ func TestSparseMergeWalkCaseSensitivityAndStagedChecks(t *testing.T) {
 				entries = append(entries, IndexEntry{Path: "StagedOnly.txt", ID: stagedID, Mode: 0100644})
 				sparseIndexFixture(t, r, entries)
 				before := testutil.ReadFile(t, index)
-				_, err = r.MergeCleanIntoIndex(tip)
+				err = r.MergeCleanIntoIndex(tip)
 				if err == nil || !strings.Contains(err.Error(), `merge would overwrite staged changes at "StagedOnly.txt"`) {
 					t.Fatalf("got err=%v, want staged changes error for StagedOnly.txt", err)
 				}
@@ -346,9 +349,12 @@ func TestSparseMergeWalkCaseSensitivityAndStagedChecks(t *testing.T) {
 				}
 				sparseIndexFixture(t, r, entries)
 				testutil.WriteFile(t, filepath.Join(root, "a.txt"), []byte("theirs\n"))
-				tree, err := r.MergeCleanIntoIndex(tip)
+				if err := r.MergeCleanIntoIndex(tip); err != nil {
+					t.Fatalf("expected clean merge with matching staged change, got err=%v", err)
+				}
+				tree, err := r.IndexTree()
 				if err != nil || tree == (ID{}) {
-					t.Fatalf("expected clean merge with matching staged change, got tree=%s err=%v", tree, err)
+					t.Fatalf("IndexTree: tree=%s err=%v", tree, err)
 				}
 			})
 
@@ -372,7 +378,7 @@ func TestSparseMergeWalkCaseSensitivityAndStagedChecks(t *testing.T) {
 				entries = append(entries, IndexEntry{Path: "StagedOnly.txt", ID: stagedID, Mode: 0100644})
 				sparseIndexFixture(t, r, entries)
 				before := testutil.ReadFile(t, index)
-				_, err = r.MergeCleanIntoIndex(theirs)
+				err = r.MergeCleanIntoIndex(theirs)
 				if err == nil || !strings.Contains(err.Error(), `merge would overwrite staged changes at "StagedOnly.txt"`) {
 					t.Fatalf("got err=%v, want staged changes error before merge conflict", err)
 				}
@@ -399,7 +405,7 @@ func TestSparseMergeWalkCaseSensitivityAndStagedChecks(t *testing.T) {
 				)
 				sparseIndexFixture(t, r, entries)
 				before := testutil.ReadFile(t, index)
-				_, err = r.MergeCleanIntoIndex(tip)
+				err = r.MergeCleanIntoIndex(tip)
 				if err == nil || !strings.Contains(err.Error(), "checkout requires an index without conflicts") {
 					t.Fatalf("got err=%v, want conflict index error", err)
 				}
@@ -415,7 +421,7 @@ func TestSparseMergeWalkCaseSensitivityAndStagedChecks(t *testing.T) {
 				tip := commitFiles(t, r, base, map[string]string{"unrelated": "theirs"})
 				// Flip sparse patterns before merge: omit/file expands, keep/file contracts.
 				testutil.WriteFile(t, filepath.Join(filepath.Dir(index), "info/sparse-checkout"), []byte("/*\n!/*/\n/omit/\n"))
-				if _, err := r.MergeCleanIntoIndex(tip); err != nil {
+				if err := r.MergeCleanIntoIndex(tip); err != nil {
 					t.Fatalf("MergeCleanIntoIndex: %v", err)
 				}
 				if got := string(testutil.ReadFile(t, filepath.Join(root, "omit/file"))); got != "base" {
@@ -518,7 +524,7 @@ func TestSparseMergeFlagsPreservesExistingAssumeValidOnSkipped(t *testing.T) {
 	testutil.WriteFile(t, filepath.Join(filepath.Dir(index), "info", "sparse-checkout"), []byte("/*\n!/*/\n/keep/\n"))
 
 	tip := commitFiles(t, r, base, map[string]string{"keep/file": "theirs"})
-	if _, err := r.MergeCleanIntoIndex(tip); err != nil {
+	if err := r.MergeCleanIntoIndex(tip); err != nil {
 		t.Fatalf("MergeCleanIntoIndex: %v", err)
 	}
 	after, err := r.IndexEntries()
@@ -623,7 +629,7 @@ func BenchmarkMergeCleanIntoIndexNonSparse(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				if _, err := repo.MergeCleanIntoIndex(theirs); err != nil {
+				if err := repo.MergeCleanIntoIndex(theirs); err != nil {
 					b.Fatal(err)
 				}
 				b.StopTimer()

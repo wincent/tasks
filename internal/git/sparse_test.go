@@ -418,9 +418,12 @@ func TestSparseMergePreservesOmissions(t *testing.T) {
 	t.Parallel()
 	r, root, base, index := setupSparse(t, "/*\n!/*/\n/keep/\n")
 	tip := commitFiles(t, r, base, map[string]string{"omit/file": "theirs"})
-	merged, err := r.MergeCleanIntoIndex(tip)
+	if err := r.MergeCleanIntoIndex(tip); err != nil {
+		t.Fatalf("sparse merge: %v", err)
+	}
+	merged, err := r.IndexTree()
 	if err != nil || merged == (ID{}) {
-		t.Fatalf("sparse merge: %s %v", merged, err)
+		t.Fatalf("IndexTree: %s %v", merged, err)
 	}
 	after, err := r.IndexEntries()
 	if err != nil {
@@ -881,7 +884,7 @@ func TestSparseCheckCleanMultiFileMergeAndValidation(t *testing.T) {
 			t.Fatalf("utf16.txt = %x, want UTF-16LE", got)
 		}
 
-		if _, err := repo.MergeCleanIntoIndex(theirs); err != nil {
+		if err := repo.MergeCleanIntoIndex(theirs); err != nil {
 			t.Fatalf("MergeCleanIntoIndex: %v", err)
 		}
 		if got := testutil.ReadFile(t, filepath.Join(root, "crlf.txt")); !bytes.Equal(got, []byte("line1\r\nline2-theirs\r\n")) {
@@ -1000,7 +1003,7 @@ func TestSparseCheckCleanMultiFileMergeAndValidation(t *testing.T) {
 				checkoutInitial(t, repo, ours)
 
 				tc.mutate(t, repo, root)
-				_, err := repo.MergeCleanIntoIndex(theirs)
+				err := repo.MergeCleanIntoIndex(theirs)
 				if tc.wantErr == "" {
 					if err != nil {
 						t.Fatalf("unexpected error: %v", err)
@@ -1131,9 +1134,12 @@ func TestSparseCaseOnlyRenameIgnoreCase(t *testing.T) {
 			}
 			publish(t, r, "refs/heads/main", ours, base)
 
-			mergedTree, err := r.MergeCleanIntoIndex(theirs)
-			if err != nil {
+			if err := r.MergeCleanIntoIndex(theirs); err != nil {
 				t.Fatalf("MergeCleanIntoIndex: %v", err)
+			}
+			mergedTree, err := r.IndexTree()
+			if err != nil {
+				t.Fatalf("IndexTree: %v", err)
 			}
 			merged, err := r.WriteCommit(mergedTree, []ID{ours, theirs}, testSignature, testSignature, "merge\n")
 			if err != nil {
@@ -1201,7 +1207,7 @@ func TestSparseCaseOnlyRenameIgnoreCase(t *testing.T) {
 			t.Fatal(err)
 		}
 		testutil.WriteFile(t, filepath.Join(root, "omit/Foo.txt"), []byte("precious\n"))
-		if _, err := r.MergeCleanIntoIndex(theirs); err == nil {
+		if err := r.MergeCleanIntoIndex(theirs); err == nil {
 			t.Fatal("expected error protecting untracked file at omitted rename target")
 		}
 		if !bytes.Equal(beforeIndex, testutil.ReadFile(t, indexPath)) {
@@ -1238,9 +1244,12 @@ func TestSparseCaseOnlyRenameIgnoreCase(t *testing.T) {
 		}
 		sparseIndexFixture(t, r, entries)
 
-		mergedTree, err := r.MergeCleanIntoIndex(theirs)
-		if err != nil {
+		if err := r.MergeCleanIntoIndex(theirs); err != nil {
 			t.Fatalf("MergeCleanIntoIndex: %v", err)
+		}
+		mergedTree, err := r.IndexTree()
+		if err != nil {
+			t.Fatalf("IndexTree: %v", err)
 		}
 		merged, err := r.WriteCommit(mergedTree, []ID{ours, theirs}, testSignature, testSignature, "merge\n")
 		if err != nil {

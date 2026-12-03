@@ -420,7 +420,7 @@ func buildMerge(ctx context.Context, repo, destinationRepo *git.Repository, sour
 		return id, err
 	}
 	defer merge.Close()
-	if _, err := merge.MergeCleanIntoIndex(source.Head.ID); err != nil {
+	if err := merge.MergeCleanIntoIndex(source.Head.ID); err != nil {
 		if errors.Is(err, git.ErrMergeConflict) {
 			where := "the task branch"
 			if source.Paths.WorkDir != "" {
