@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1170,5 +1171,77 @@ func TestEditorRejectsNonRegularDraftFiles(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestEditTaskRejectsConcurrentExternalCommitAfterStat(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		rename bool
+	}{
+		{name: "edit", rename: false},
+		{name: "rename", rename: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ef := editorFixture(t)
+			ticket := strings.TrimSpace(run(t, ef.root, "create", "Original title", "--body", "Original body."))
+			metadata := filepath.Dir(ticket)
+			initial := string(testutil.ReadFile(t, ticket))
+			edited := strings.Replace(initial, "Original body.", "Draft body.", 1)
+			if tc.rename {
+				edited = strings.Replace(edited, "# EXAMPLE-1: Original title", "# EXAMPLE-1: Renamed title", 1)
+			}
+			external := strings.Replace(initial, "Original body.", "External commit body.", 1)
+			ef.setEnv("TASK_TEST_CONTENT=" + edited)
+
+			a, err := parse([]string{"edit", "1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.prefix = "EXAMPLE"
+			a.defaultTarget = "main"
+
+			slave, readTTY := testutil.CapturePTY(t, 0)
+			var out bytes.Buffer
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			var externalTip git.ID
+			err = editTaskWithAfterStat(ctx, ef.root, ef.repo, a, IO{In: slave, Out: &out, Err: slave, Env: ef.env}, func() error {
+				testutil.WriteFile(t, ticket, []byte(external))
+				externalTip = commitFixtureFiles(t, metadata, "external commit after stat", filepath.Base(ticket))
+				return nil
+			})
+			diagnostic := readTTY()
+
+			if out.Len() != 0 {
+				t.Fatalf("unexpected stdout: %q", out.String())
+			}
+			if err == nil || !strings.Contains(err.Error(), "tasks ref differs from caller expectation") {
+				t.Fatalf("editTask error = %v; want stale ref rejection", err)
+			}
+
+			draft := captured(t, ef.capture)["draft"].(string)
+			t.Cleanup(func() { os.RemoveAll(filepath.Dir(draft)) })
+			if got := string(testutil.ReadFile(t, draft)); got != edited {
+				t.Fatalf("retained draft = %q, want %q", got, edited)
+			}
+			wantNotice := "Task edit was not completed; draft retained at " + draft
+			if !strings.Contains(diagnostic, wantNotice) {
+				t.Fatalf("diagnostic %q missing %q", diagnostic, wantNotice)
+			}
+
+			if got := fixtureRevision(t, ef.repo, store.Branch); got != externalTip {
+				t.Fatalf("tasks ref = %s; want external tip %s", got, externalTip)
+			}
+			if got := string(testutil.ReadFile(t, ticket)); got != external {
+				t.Fatalf("ticket overwritten: got %q, want %q", got, external)
+			}
+			if tc.rename {
+				uiAbsent(t, filepath.Join(metadata, "EXAMPLE-1 Renamed title.md"))
+			}
+		})
 	}
 }

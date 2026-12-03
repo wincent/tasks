@@ -1,6 +1,9 @@
 package cli
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -356,4 +359,94 @@ func TestStoreArtifactsOnProspectiveCheckout(t *testing.T) {
 			t.Fatalf("task branch moved on rejection: %v, %v", ref, err)
 		}
 	})
+}
+
+func TestSaveArtifactsRejectsConcurrentExternalTaskArchiveOrDelete(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		archive bool
+	}{
+		{name: "archived", archive: true},
+		{name: "deleted", archive: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo, root := fixture(t)
+			ticket := strings.TrimSpace(run(t, root, "create", "Evidence target", "--body", "Initial"))
+			input := filepath.Join(root, "report.txt")
+			testutil.WriteFile(t, input, []byte("benchmark output\n"))
+
+			metadata := filepath.Dir(ticket)
+			ticketBase := filepath.Base(ticket)
+			ticketBytes := testutil.ReadFile(t, ticket)
+
+			a, err := parse([]string{"store", "1", input})
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.prefix = "EXAMPLE"
+			a.defaultTarget = "main"
+
+			session, err := store.Begin(context.Background(), repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Close()
+
+			var externalTip git.ID
+			var stdout, stderr bytes.Buffer
+			err = saveArtifactsWithBeforeCommit(root, a, IO{Out: &stdout, Err: &stderr}, storeInvocation{session: session}, func() error {
+				tasksRepo := openFixtureRepo(t, metadata)
+				head := fixtureHead(t, tasksRepo)
+				edits := []git.TreeEdit{{Path: ticketBase}}
+				if tc.archive {
+					blob, err := tasksRepo.WriteBlob(ticketBytes)
+					if err != nil {
+						return err
+					}
+					archivePath := filepath.Join(metadata, "archive", "0", ticketBase)
+					if err := os.MkdirAll(filepath.Dir(archivePath), 0755); err != nil {
+						return err
+					}
+					testutil.WriteFile(t, archivePath, ticketBytes)
+					edits = append(edits, git.TreeEdit{Path: "archive/0/" + ticketBase, ID: blob, Mode: 0100644})
+				}
+				if err := os.Remove(ticket); err != nil {
+					return err
+				}
+				gittest.EditIndex(t, tasksRepo, edits...)
+				tree, err := tasksRepo.IndexTree()
+				if err != nil {
+					return err
+				}
+				who, err := tasksRepo.Signatures()
+				if err != nil {
+					return err
+				}
+				externalTip, err = tasksRepo.WriteCommit(tree, []git.ID{head.ID}, who.Author, who.Committer, "external "+tc.name+"\n")
+				if err != nil {
+					return err
+				}
+				gittest.PublishRef(t, tasksRepo, store.Branch, externalTip, head.ID)
+				return nil
+			})
+			if err == nil || !strings.Contains(err.Error(), "tasks ref differs from caller expectation") {
+				t.Fatalf("saveArtifacts error = %v; want stale ref rejection", err)
+			}
+			if stdout.Len() != 0 {
+				t.Fatalf("unexpected stdout on failure: %q", stdout.String())
+			}
+			ref, err := repo.Reference(store.Branch)
+			if err != nil || ref.ID != externalTip {
+				t.Fatalf("tasks ref = %+v (%v); want external tip %s", ref, err, externalTip)
+			}
+			if _, err := repo.Entry(externalTip, "storage/EXAMPLE-1/report.txt"); !git.HasCode(err, git.NotFound) {
+				t.Fatalf("artifact unexpectedly committed: %v", err)
+			}
+			if _, err := os.Lstat(filepath.Join(metadata, "storage")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("storage directory unexpectedly exists: %v", err)
+			}
+		})
+	}
 }

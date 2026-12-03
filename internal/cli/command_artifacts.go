@@ -75,11 +75,19 @@ func printArtifacts(out io.Writer, cwd string, tasks *store.Store, task store.Ta
 }
 
 func saveArtifacts(_ context.Context, cwd string, a arguments, streams IO, invocation storeInvocation) error {
+	return saveArtifactsWithBeforeCommit(cwd, a, streams, invocation, nil)
+}
+
+func saveArtifactsWithBeforeCommit(cwd string, a arguments, streams IO, invocation storeInvocation, beforeCommit func() error) error {
 	tasks, err := invocation.session.Preview(a.prefix)
 	if err != nil {
 		return err
 	}
 	defer tasks.Close()
+	head, err := tasks.Head()
+	if err != nil {
+		return err
+	}
 	task, err := tasks.ReadWorking(a.number())
 	if err != nil {
 		return err
@@ -126,7 +134,12 @@ func saveArtifacts(_ context.Context, cwd string, a arguments, streams IO, invoc
 		}
 		files[names[i]] = data
 	}
-	if err := invocation.session.CommitArtifacts(tasks, task, files); err != nil {
+	if beforeCommit != nil {
+		if err := beforeCommit(); err != nil {
+			return err
+		}
+	}
+	if err := invocation.session.CommitArtifacts(tasks, head.ID, task, files); err != nil {
 		return err
 	}
 	return printArtifacts(streams.Out, cwd, tasks, task, names)

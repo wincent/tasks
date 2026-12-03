@@ -153,6 +153,10 @@ func TestCommitArtifactsProspectiveStore(t *testing.T) {
 			t.Fatalf("tasks/ already exists before CommitArtifacts: %v", err)
 		}
 
+		head, err := preview.Head()
+		if err != nil {
+			t.Fatal(err)
+		}
 		task, err := preview.ReadWorking(1)
 		if err != nil {
 			t.Fatal(err)
@@ -161,7 +165,7 @@ func TestCommitArtifactsProspectiveStore(t *testing.T) {
 			"result.json": []byte("{}\n"),
 			"raw.bin":     {0, 0xff, 1},
 		}
-		if err := session.CommitArtifacts(preview, task, wantFiles); err != nil {
+		if err := session.CommitArtifacts(preview, head.ID, task, wantFiles); err != nil {
 			t.Fatalf("CommitArtifacts on prospective store: %v", err)
 		}
 
@@ -243,11 +247,15 @@ func TestCommitArtifactsProspectiveStore(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer preview.Close()
+				head, err := preview.Head()
+				if err != nil {
+					t.Fatal(err)
+				}
 				task, err := preview.ReadWorking(1)
 				if err != nil {
 					t.Fatal(err)
 				}
-				err = session.CommitArtifacts(preview, task, map[string][]byte{"result.txt": tc.payload})
+				err = session.CommitArtifacts(preview, head.ID, task, map[string][]byte{"result.txt": tc.payload})
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("expected %q error, got %v", tc.wantErr, err)
 				}

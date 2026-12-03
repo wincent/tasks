@@ -85,7 +85,7 @@ func (store *Store) ArtifactPresent(task Task, name string, existing []string) (
 	return false, nil
 }
 
-func (s *Session) CommitArtifacts(preview *Store, task Task, files map[string][]byte) error {
+func (s *Session) CommitArtifacts(preview *Store, expected git.ID, task Task, files map[string][]byte) error {
 	if err := s.check(); err != nil {
 		return err
 	}
@@ -97,10 +97,6 @@ func (s *Session) CommitArtifacts(preview *Store, task Task, files map[string][]
 		}
 		changes[directory+"/"+name] = content
 	}
-	head, err := preview.Head()
-	if err != nil {
-		return err
-	}
 	if preview.Prospective() {
 		if err := preview.ValidateContents(changes); err != nil {
 			return err
@@ -111,9 +107,9 @@ func (s *Session) CommitArtifacts(preview *Store, task Task, files map[string][]
 		}
 		opened.Close()
 	}
-	_, err = s.CommitFiles(changes, CommitOptions{
+	_, err := s.CommitFiles(changes, CommitOptions{
 		FromEnvironment: true, Message: "chore: store artifacts for " + task.ID(),
-		ExpectedRefs: map[string]git.ID{Branch: head.ID}, artifactDirectory: directory,
+		ExpectedRefs: map[string]git.ID{Branch: expected}, artifactDirectory: directory,
 	})
 	return err
 }

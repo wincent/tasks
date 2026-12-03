@@ -647,3 +647,100 @@ func TestCommitArtifactsSyncsCreatedParentDirectories(t *testing.T) {
 		})
 	}
 }
+
+func TestCommitArtifactsRejectsStaleExpectedHead(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		archive bool
+	}{
+		{name: "archived", archive: true},
+		{name: "deleted", archive: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo, tasks, _ := fixture(t)
+			for key, value := range map[string]string{
+				"user.name":      signature.Name,
+				"user.email":     signature.Email,
+				"commit.gpgsign": "false",
+			} {
+				if err := repo.SetLocalConfig(key, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const ticketName = "EXAMPLE-1 Artifact target.md"
+			const ticketBody = "# EXAMPLE-1: Artifact target\n\nStatus: open\n"
+			if _, err := commitTestFiles(context.Background(), repo, map[string][]byte{
+				ticketName: []byte(ticketBody),
+			}, options()); err != nil {
+				t.Fatal(err)
+			}
+
+			session, err := Begin(context.Background(), repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Close()
+			preview, err := session.Preview("EXAMPLE")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer preview.Close()
+			head, err := preview.Head()
+			if err != nil {
+				t.Fatal(err)
+			}
+			task, err := preview.ReadWorking(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Simulate a direct external git commit that archives or deletes
+			// the task on refs/heads/tasks after head and task were read.
+			edits := []git.TreeEdit{{Path: ticketName}}
+			if tc.archive {
+				blob, err := tasks.Repository.WriteBlob([]byte(ticketBody))
+				if err != nil {
+					t.Fatal(err)
+				}
+				archivePath := filepath.Join(tasks.Path, "archive", "0", ticketName)
+				if err := os.MkdirAll(filepath.Dir(archivePath), 0755); err != nil {
+					t.Fatal(err)
+				}
+				testutil.WriteFile(t, archivePath, []byte(ticketBody))
+				edits = append(edits, git.TreeEdit{Path: "archive/0/" + ticketName, ID: blob, Mode: 0100644})
+			}
+			if err := os.Remove(filepath.Join(tasks.Path, ticketName)); err != nil {
+				t.Fatal(err)
+			}
+			gittest.EditIndex(t, tasks.Repository, edits...)
+			tree, err := tasks.Repository.IndexTree()
+			if err != nil {
+				t.Fatal(err)
+			}
+			externalTip, err := tasks.Repository.WriteCommit(tree, []git.ID{head.ID}, signature, signature, "external "+tc.name+"\n")
+			if err != nil {
+				t.Fatal(err)
+			}
+			gittest.PublishRef(t, tasks.Repository, Branch, externalTip, head.ID)
+
+			err = session.CommitArtifacts(preview, head.ID, task, map[string][]byte{
+				"report.txt": []byte("evidence\n"),
+			})
+			if err == nil || !strings.Contains(err.Error(), "tasks ref differs from caller expectation") {
+				t.Fatalf("CommitArtifacts error = %v; want stale ref rejection", err)
+			}
+			ref, err := repo.Reference(Branch)
+			if err != nil || ref.ID != externalTip {
+				t.Fatalf("tasks ref = %+v (%v); want external tip %s", ref, err, externalTip)
+			}
+			if _, err := repo.Entry(externalTip, "storage/EXAMPLE-1/report.txt"); !git.HasCode(err, git.NotFound) {
+				t.Fatalf("artifact unexpectedly committed: %v", err)
+			}
+			if _, err := os.Lstat(filepath.Join(tasks.Path, "storage")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("storage directory unexpectedly exists: %v", err)
+			}
+		})
+	}
+}
