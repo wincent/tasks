@@ -1,6 +1,6 @@
 # TASKS-260: Remove test-only openForEditor wrapper and eager preview reservation scan in internal/cli
 
-Status: active
+Status: merged
 
 ## Description
 
