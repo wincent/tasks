@@ -1,6 +1,6 @@
 # TASKS-279: Emit OSC 7501 program status from `tasks status --watch`
 
-Status: open
+Status: active
 
 ## Description
 
