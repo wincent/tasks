@@ -1,6 +1,6 @@
 # TASKS-262: Avoid caching unvalidated raw trees on limit-exceeded TreeChanges exits and clarify corruption boundary
 
-Status: active
+Status: merged
 
 ## Description
 
