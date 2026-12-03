@@ -21,15 +21,7 @@ import (
 // interoperability rather than routine in-process repository setup.
 func RunGit(t testing.TB, dir string, args ...string) string {
 	t.Helper()
-	return RunGitEnv(t, dir, nil, args...)
-}
-
-// RunGitEnv invokes the system Git CLI in dir with the given environment
-// (inheriting the current environment when env is nil), returning trimmed
-// combined output and failing t on error.
-func RunGitEnv(t testing.TB, dir string, env []string, args ...string) string {
-	t.Helper()
-	out, err := TryGit(dir, env, args...)
+	out, err := TryGit(dir, nil, args...)
 	if err != nil {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}

@@ -19,8 +19,8 @@ import (
 const (
 	// MainBranch is the default implementation branch reference used in fixtures.
 	MainBranch = "refs/heads/main"
-	// TasksBranch is the local tasks branch reference.
-	TasksBranch = "refs/heads/tasks"
+	// tasksBranch is the local tasks branch reference.
+	tasksBranch = "refs/heads/tasks"
 )
 
 // Signature is the deterministic Git signature used by repository fixtures.
@@ -96,7 +96,7 @@ func SeedLocalTasks(t testing.TB, repo *git.Repository, config string) git.ID {
 	if err != nil {
 		t.Fatal(err)
 	}
-	PublishRef(t, repo, TasksBranch, id, git.ID{})
+	PublishRef(t, repo, tasksBranch, id, git.ID{})
 	return id
 }
 
@@ -216,9 +216,9 @@ func DetachHead(t testing.TB, repo *git.Repository) {
 	testutil.WriteFile(t, filepath.Join(paths.GitDir, "HEAD"), []byte(head.ID.String()+"\n"))
 }
 
-// WriteIndex atomically writes entries to repo's Git v3 index file without
+// writeIndex atomically writes entries to repo's Git v3 index file without
 // invoking the Git CLI.
-func WriteIndex(t testing.TB, repo *git.Repository, entries []git.IndexEntry) {
+func writeIndex(t testing.TB, repo *git.Repository, entries []git.IndexEntry) {
 	t.Helper()
 	raw := make([]testutil.GitIndexEntry, len(entries))
 	for i, entry := range entries {
@@ -266,7 +266,7 @@ func UpdateIndexFlags(t testing.TB, repo *git.Repository, name string, mutate fu
 	if !found {
 		t.Fatalf("index entry not found: %q", gitPath)
 	}
-	WriteIndex(t, repo, entries)
+	writeIndex(t, repo, entries)
 }
 
 // SetAssumeValid sets or clears the assume-unchanged (valid) index flag on name

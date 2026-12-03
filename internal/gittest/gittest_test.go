@@ -31,7 +31,7 @@ func TestSeedAndIndexHelpers(t *testing.T) {
 	}
 
 	tasksID := SeedLocalTasks(t, repo, "prefix: DEMO\n")
-	ref, err := repo.Reference(TasksBranch)
+	ref, err := repo.Reference(tasksBranch)
 	if err != nil || ref.ID != tasksID {
 		t.Fatalf("tasks ref = %+v, %v; want %s", ref, err, tasksID)
 	}
