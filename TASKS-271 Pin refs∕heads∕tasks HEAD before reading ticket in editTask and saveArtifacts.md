@@ -1,6 +1,6 @@
 # TASKS-271: Pin refs/heads/tasks HEAD before reading ticket in editTask and saveArtifacts
 
-Status: open
+Status: active
 
 ## Description
 
