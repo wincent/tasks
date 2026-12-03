@@ -20,11 +20,12 @@ import (
 )
 
 type IO struct {
-	In       io.Reader
-	Out, Err io.Writer
-	Runner   process.Runner
-	Env      []string
-	now      func() time.Time
+	In             io.Reader
+	Out, Err       io.Writer
+	Runner         process.Runner
+	Env            []string
+	now            func() time.Time
+	launchDetached detachedLauncher
 }
 
 func (streams IO) currentTime() time.Time {
@@ -129,6 +130,9 @@ func parse(args []string) (arguments, error) {
 		if (key == "--help" || key == "-h" || spec.options[key] == flagOption) && !hasValue {
 			a.flags[key] = true
 			continue
+		}
+		if message, rejected := spec.rejectedFlags[key]; rejected && !hasValue {
+			return a, errors.New(message)
 		}
 		if spec.options[key] != valueOption {
 			return a, fmt.Errorf("unrecognized argument: %s", arg)
@@ -283,22 +287,31 @@ func Run(ctx context.Context, cwd string, args []string, streams IO) (err error)
 		}
 	}
 	run := commands[a.action].run
-	if a.action == "help" || a.action == "version" || a.action == "config" {
+	if a.action == "help" || a.action == "version" || a.action == "config" || a.action == detachedCommandName {
 		return run(ctx, cwd, nil, a, streams)
 	}
-	repo, summary, err := git.OpenCheckout(cwd)
+	repo, err := openRepositoryArguments(cwd, &a, a.action == "init")
 	if err != nil {
 		return err
 	}
 	defer repo.Close()
+	return run(ctx, cwd, repo, a, streams)
+}
+
+func openRepositoryArguments(cwd string, a *arguments, initAction bool) (*git.Repository, error) {
+	repo, summary, err := git.OpenCheckout(cwd)
+	if err != nil {
+		return nil, err
+	}
 	a.paths = summary.Paths
 	a.hasPaths = true
-	if a.action == "init" {
-		return run(ctx, cwd, repo, a, streams)
+	if initAction {
+		return repo, nil
 	}
 	cfg, err := store.LoadConfig(repo)
 	if err != nil {
-		return err
+		repo.Close()
+		return nil, err
 	}
 	a.localHistoryVerified = true
 	a.prefix = cfg.Prefix
@@ -307,12 +320,14 @@ func Run(ctx context.Context, cwd string, args []string, streams IO) (err error)
 	for _, task := range a.tasks {
 		id := a.prefix.ID(task.number)
 		if task.prefix != "" && task.prefix != a.prefix {
-			return &usageError{fmt.Errorf("unexpected task prefix %s; use %s or %d", task.prefix, id, task.number)}
+			repo.Close()
+			return nil, &usageError{fmt.Errorf("unexpected task prefix %s; use %s or %d", task.prefix, id, task.number)}
 		}
 		if seen[task.number] {
-			return &usageError{fmt.Errorf("duplicate task number: %s", id)}
+			repo.Close()
+			return nil, &usageError{fmt.Errorf("duplicate task number: %s", id)}
 		}
 		seen[task.number] = true
 	}
-	return run(ctx, cwd, repo, a, streams)
+	return repo, nil
 }

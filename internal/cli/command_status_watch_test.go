@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -1454,12 +1455,13 @@ func TestWatchStatusCumulativeExecutionTimeAndCrashCapping(t *testing.T) {
 		t.Fatalf("got %d rendered frames, want 3:\n%q", len(rendered), rendered)
 	}
 
+	pid := os.Getpid()
 	frameChecks := []struct {
 		index    int
 		contains []string
 	}{
 		{0, []string{
-			"EXAMPLE-1  active (118s)  Ticking active task",
+			fmt.Sprintf("EXAMPLE-1  active (118s, pid %d)  Ticking active task", pid),
 			"EXAMPLE-2  blocked (4m12s)  Frozen blocked task",
 			"  Last activity (0.4s): Finished bash.",
 			"EXAMPLE-3  blocked (105s)  Crashed with activity",
@@ -1467,7 +1469,7 @@ func TestWatchStatusCumulativeExecutionTimeAndCrashCapping(t *testing.T) {
 			"EXAMPLE-5  active  Legacy active task",
 		}},
 		{1, []string{
-			"EXAMPLE-1  active (119s)  Ticking active task",
+			fmt.Sprintf("EXAMPLE-1  active (119s, pid %d)  Ticking active task", pid),
 			"EXAMPLE-2  blocked (4m12s)  Frozen blocked task",
 			"  Last activity (0.5s): Finished bash.",
 			"EXAMPLE-3  blocked (105s)  Crashed with activity",
@@ -1475,7 +1477,7 @@ func TestWatchStatusCumulativeExecutionTimeAndCrashCapping(t *testing.T) {
 			"EXAMPLE-5  active  Legacy active task",
 		}},
 		{2, []string{
-			"EXAMPLE-1  active (2m0s)  Ticking active task",
+			fmt.Sprintf("EXAMPLE-1  active (2m0s, pid %d)  Ticking active task", pid),
 			"EXAMPLE-2  blocked (4m12s)  Frozen blocked task",
 			"  Last activity (1.5s): Finished bash.",
 			"EXAMPLE-3  blocked (105s)  Crashed with activity",

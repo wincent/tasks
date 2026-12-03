@@ -35,7 +35,35 @@ func TestMain(m *testing.M) {
 				os.Exit(78)
 			}
 		}
+		if filepath.Base(os.Args[0]) == "post-checkout" {
+			signals := make(chan os.Signal, 1)
+			signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+			if readyPath := os.Getenv("TASK_TEST_HOOK_READY"); readyPath != "" {
+				if err := os.WriteFile(readyPath, []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+					panic(err)
+				}
+			}
+			if gate := os.Getenv("TASK_TEST_HOOK_GATE_FIFO"); gate != "" {
+				done := make(chan struct{})
+				go func() {
+					if f, err := os.Open(gate); err == nil {
+						_ = f.Close()
+					}
+					close(done)
+				}()
+				select {
+				case <-done:
+				case <-signals:
+					os.Exit(1)
+				}
+			}
+			os.Exit(0)
+		}
 		if filepath.Base(os.Args[0]) == "pi" {
+			if os.Getenv("TASK_TEST_PI_MODE") == "background" {
+				runBackgroundPiHelper()
+				os.Exit(0)
+			}
 			signals := make(chan os.Signal, 1)
 			signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 			if err := os.WriteFile(os.Getenv("TASK_TEST_MAIN_PID"), []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {

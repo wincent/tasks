@@ -29,13 +29,24 @@ func validateGo(a arguments) error {
 func init() {
 	commands.register(commandSpec{
 		name: "go", min: 1, max: 1,
-		options: map[string]optionKind{"--topic": valueOption, "--model": valueOption, "--prompt": valueOption},
-		usage:   "TITLE [--model MODEL] [--prompt TEXT] " + topicUsage,
+		options: map[string]optionKind{
+			"--background": flagOption,
+			"--topic":      valueOption,
+			"--model":      valueOption,
+			"--prompt":     valueOption,
+		},
+		rejectedFlags: map[string]string{
+			"--parallel": "--parallel cannot be used with `tasks go`",
+		},
+		usage: "TITLE [--background] [--model MODEL] [--prompt TEXT]\n" +
+			"                " + topicUsage,
 		summary: "Create and run a task from its title alone.",
 		details: "Quote a title that contains spaces. Create a task with \"None provided.\" as its\n" +
 			"description, then run Pi non-interactively and merge successful work into the\n" +
 			"recorded topic (default_target_branch, or main by default).\n" +
-			"To run an existing task, use `tasks run NUMBER`.\n\nOptions:\n" + modelHelp + promptHelp + topicHelp,
+			"To run an existing task, use `tasks run NUMBER`.\n\nOptions:\n" +
+			"  --background     Detach from the terminal and run in the background.\n" +
+			modelHelp + promptHelp + topicHelp,
 		validate: func(a arguments) error {
 			if err := validateGo(a); err != nil {
 				return err
@@ -61,8 +72,17 @@ func init() {
 				hasPaths:             a.hasPaths,
 				localHistoryVerified: true,
 			}
-			if prompt := a.values["--prompt"]; len(prompt) > 0 {
-				launchArgs.values = map[string][]string{"--prompt": prompt}
+			if a.flags["--background"] {
+				launchArgs.flags = map[string]bool{"--background": true}
+			}
+			if len(a.values["--prompt"]) > 0 || len(a.values["--model"]) > 0 {
+				launchArgs.values = map[string][]string{}
+				if prompt := a.values["--prompt"]; len(prompt) > 0 {
+					launchArgs.values["--prompt"] = prompt
+				}
+				if model := a.values["--model"]; len(model) > 0 {
+					launchArgs.values["--model"] = model
+				}
 			}
 			return launchTaskWithOptions(ctx, cwd, repo, launchArgs, opts, streams)
 		},

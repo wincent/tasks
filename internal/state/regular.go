@@ -57,6 +57,34 @@ func OpenRegular(path string) (*os.File, error) {
 	return file, err
 }
 
+// OpenRegularTruncate opens or creates path for writing with perm without
+// following a final symlink or blocking on FIFOs/devices, verifies via fstat
+// that the opened descriptor refers to a regular file, and truncates it to
+// zero length only after regular-file verification succeeds.
+func OpenRegularTruncate(path string, perm os.FileMode) (*os.File, error) {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, perm)
+	if err != nil {
+		if IsNonRegularOpenError(err) {
+			return nil, fmt.Errorf("%w: %s", ErrNotRegularFile, path)
+		}
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		file.Close()
+		return nil, fmt.Errorf("%w: %s", ErrNotRegularFile, path)
+	}
+	if err := file.Truncate(0); err != nil {
+		file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
 // ReadPreallocated reads all bytes from r, preallocating a buffer sized for
 // sizeHint+1 bytes when sizeHint is a valid non-negative int below math.MaxInt.
 func ReadPreallocated(r io.Reader, sizeHint int64) ([]byte, error) {

@@ -15,6 +15,7 @@ type taskActivity struct {
 	Number   int    `json:"number"`
 	Title    string `json:"title"`
 	Status   string `json:"status"`
+	PID      int    `json:"pid,omitempty"`
 	Worktree string `json:"worktree,omitempty"`
 	Session  string `json:"session,omitempty"`
 	Reason   string `json:"reason,omitempty"`
@@ -94,6 +95,9 @@ func describeActivity(state *activityState, prefix store.Prefix, task store.Task
 	switch {
 	case live:
 		result.Status = "active"
+		if record != nil && record.PID > 0 && lockPath == runLockPath(state.directory, task.Number) {
+			result.PID = record.PID
+		}
 	case result.Status == "active":
 		result.Status, result.Reason = "blocked", "previous run stopped; run this task again to continue"
 	}
@@ -124,7 +128,11 @@ func statusTask(directory string, tasks *store.Store, a arguments, streams IO) e
 		fmt.Fprintln(streams.Out, p.label("A local merge operation is in progress.", "🔄", "1;36"))
 	}
 	for _, task := range result.Tasks {
-		fmt.Fprintf(streams.Out, "%s  %s  %s\n", p.paint(tasks.Prefix.ID(task.Number), "4"), p.status(task.Status), p.paint(task.Title, "3"))
+		status := p.status(task.Status)
+		if task.PID > 0 {
+			status = fmt.Sprintf("%s (pid %d)", status, task.PID)
+		}
+		fmt.Fprintf(streams.Out, "%s  %s  %s\n", p.paint(tasks.Prefix.ID(task.Number), "4"), status, p.paint(task.Title, "3"))
 		if task.Worktree != "" {
 			fmt.Fprintln(streams.Out, "  Checkout:", p.inline(task.Worktree))
 		}

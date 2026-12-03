@@ -9,6 +9,7 @@ package testutil
 #include <pty.h>
 #endif
 #include <errno.h>
+#include <unistd.h>
 static int task_openpty(int *master, int *slave, unsigned short columns) {
  struct winsize size = {.ws_col = columns};
  if (openpty(master, slave, NULL, NULL, columns ? &size : NULL) < 0) return errno;
@@ -30,6 +31,15 @@ import (
 
 func OpenPTY() (*os.File, *os.File, error) {
 	return OpenPTYWithWidth(0)
+}
+
+// ProcessSessionID returns the POSIX session ID of pid via getsid(2).
+func ProcessSessionID(pid int) (int, error) {
+	sid, err := C.getsid(C.pid_t(pid))
+	if sid < 0 {
+		return -1, err
+	}
+	return int(sid), nil
 }
 
 func OpenPTYWithWidth(columns uint16) (*os.File, *os.File, error) {
