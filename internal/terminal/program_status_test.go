@@ -75,8 +75,88 @@ func TestProgramStatusHelpers(t *testing.T) {
 		t.Parallel()
 		var s *ProgramStatus
 		s.Working()
+		s.Done()
+		s.Error()
+		s.Clear()
 		s.Finish(context.Background(), nil)
 		s.ClearIfActive()
+	})
+
+	t.Run("Clear is a no-op before any status is emitted", func(t *testing.T) {
+		t.Parallel()
+		var buf bytes.Buffer
+		s := &ProgramStatus{out: &buf, id: "tasks/0123456789abcdef0123456789abcdef", enabled: true}
+		s.Clear()
+		testutil.AssertOSC7501States(t, buf.String())
+	})
+
+	t.Run("repeated watch cycles reuse a single ID and deduplicate", func(t *testing.T) {
+		t.Parallel()
+		var buf bytes.Buffer
+		const id = "tasks/0123456789abcdef0123456789abcdef"
+		s := &ProgramStatus{out: &buf, id: id, enabled: true}
+
+		s.Working()
+		s.Working()
+		s.Done()
+		s.Done()
+		s.Working()
+		s.Working()
+		s.Error()
+		s.Error()
+		s.Working()
+		s.Clear()
+		s.Clear()
+
+		raw := buf.String()
+		testutil.AssertOSC7501States(t, raw, "working", "done", "working", "error", "working", "clear")
+		records := testutil.ParseTmuxOSC7501(t, raw)
+		for i, rec := range records {
+			if rec.ID != id {
+				t.Fatalf("record[%d].ID = %q, want %q", i, rec.ID, id)
+			}
+		}
+	})
+
+	t.Run("Clear after Done or Error removes the record", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name   string
+			finish func(*ProgramStatus)
+			want   []string
+		}{
+			{
+				name:   "after done",
+				finish: func(s *ProgramStatus) { s.Done() },
+				want:   []string{"working", "done", "clear"},
+			},
+			{
+				name:   "after error",
+				finish: func(s *ProgramStatus) { s.Error() },
+				want:   []string{"working", "error", "clear"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var buf bytes.Buffer
+				s := &ProgramStatus{out: &buf, id: "tasks/0123456789abcdef0123456789abcdef", enabled: true}
+				s.Working()
+				tc.finish(s)
+				s.Clear()
+				s.Clear()
+				testutil.AssertOSC7501States(t, buf.String(), tc.want...)
+			})
+		}
+	})
+
+	t.Run("Clear after failed write leaves last empty", func(t *testing.T) {
+		t.Parallel()
+		s := &ProgramStatus{out: failingWriter{}, id: "tasks/0123456789abcdef0123456789abcdef", enabled: true}
+		s.Working()
+		s.Clear()
+		if s.active || s.last != "" {
+			t.Fatalf("after failed write + Clear: active=%v last=%q, want false/empty", s.active, s.last)
+		}
 	})
 }
 

@@ -52,6 +52,37 @@ func (s *ProgramStatus) Working() {
 	s.write(programStatusWorking)
 }
 
+// Done marks the operation as completed successfully.
+func (s *ProgramStatus) Done() {
+	if s == nil || !s.enabled {
+		return
+	}
+	s.active = false
+	s.write(programStatusDone)
+}
+
+// Error marks the operation as failed.
+func (s *ProgramStatus) Error() {
+	if s == nil || !s.enabled {
+		return
+	}
+	s.active = false
+	s.write(programStatusError)
+}
+
+// Clear removes any previously emitted status record. It is a no-op if no
+// status has been emitted yet or if the record is already cleared.
+func (s *ProgramStatus) Clear() {
+	if s == nil || !s.enabled {
+		return
+	}
+	s.active = false
+	if s.last == "" {
+		return
+	}
+	s.write(programStatusClear)
+}
+
 // Finish transitions an active status to done, clear (when ctx is cancelled),
 // or error depending on err and ctx.
 func (s *ProgramStatus) Finish(ctx context.Context, err error) {

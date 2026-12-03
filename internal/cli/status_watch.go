@@ -511,7 +511,66 @@ type statusInspector interface {
 	Inspect(store.Prefix) (*store.Store, error)
 }
 
-func watchStatus(ctx context.Context, directory string, inspector statusInspector, prefix store.Prefix, streams IO, clock watchClock) error {
+type watchProgramStatus struct {
+	emitter     *terminal.ProgramStatus
+	busy        bool
+	activeTasks map[int]struct{}
+}
+
+func newWatchProgramStatus(emitter *terminal.ProgramStatus) *watchProgramStatus {
+	return &watchProgramStatus{
+		emitter:     emitter,
+		activeTasks: make(map[int]struct{}),
+	}
+}
+
+func (w *watchProgramStatus) observe(snapshot watchSnapshot) {
+	if w == nil || w.emitter == nil {
+		return
+	}
+	hasActive := false
+	for _, task := range snapshot.tasks {
+		if task.info.Status == "active" {
+			hasActive = true
+			w.activeTasks[task.info.Number] = struct{}{}
+		}
+	}
+	if hasActive || snapshot.merging {
+		w.busy = true
+		w.emitter.Working()
+		return
+	}
+	if !w.busy {
+		return
+	}
+	w.busy = false
+	failed := snapshot.err != nil
+	if !failed {
+		for _, task := range snapshot.tasks {
+			if task.info.Status == "blocked" {
+				if _, ok := w.activeTasks[task.info.Number]; ok {
+					failed = true
+					break
+				}
+			}
+		}
+	}
+	clear(w.activeTasks)
+	if failed {
+		w.emitter.Error()
+		return
+	}
+	w.emitter.Done()
+}
+
+func (w *watchProgramStatus) close() {
+	if w == nil || w.emitter == nil {
+		return
+	}
+	w.emitter.Clear()
+}
+
+func watchStatus(ctx context.Context, directory string, inspector statusInspector, prefix store.Prefix, streams IO, clock watchClock, programStatus *terminal.ProgramStatus) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -532,6 +591,9 @@ func watchStatus(ctx context.Context, directory string, inspector statusInspecto
 	}
 	defer io.WriteString(streams.Out, watchLeave)
 
+	statusTracker := newWatchProgramStatus(programStatus)
+	defer statusTracker.close()
+
 	stateCache := newWatchStateCache(directory)
 	defer stateCache.close()
 
@@ -546,6 +608,7 @@ func watchStatus(ctx context.Context, directory string, inspector statusInspecto
 			return err
 		}
 		now := clock.now()
+		polled := false
 		if first || pollDue || now.Sub(lastPoll) >= watchStateInterval(snapshot) {
 			var tasks *store.Store
 			var inspectErr error
@@ -561,6 +624,7 @@ func watchStatus(ctx context.Context, directory string, inspector statusInspecto
 				tasks.Close()
 			}
 			lastPoll = now
+			polled = true
 		}
 		frame := formatWatchFrame(renderWatchLines(p, prefix, terminal.Columns(streams.Out), snapshot, now))
 		if frame != lastFrame {
@@ -571,6 +635,9 @@ func watchStatus(ctx context.Context, directory string, inspector statusInspecto
 				return err
 			}
 			lastFrame = frame
+		}
+		if polled {
+			statusTracker.observe(snapshot)
 		}
 		wait, wakeForPoll := nextWatchWait(snapshot, now)
 		pollDue = wakeForPoll

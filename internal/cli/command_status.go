@@ -41,6 +41,10 @@ func statusCommand(ctx context.Context, cwd string, repo *git.Repository, a argu
 		if !terminal.IsTerminal(streams.In) || !terminal.IsTerminal(streams.Out) || streams.getenv("TERM") == "dumb" {
 			return errors.New("`tasks status --watch` requires an interactive terminal")
 		}
+		terminalStatus, err := resolveTerminalStatus(streams)
+		if err != nil {
+			return err
+		}
 		if err := a.requireLocalHistory(repo); err != nil {
 			return err
 		}
@@ -50,7 +54,11 @@ func statusCommand(ctx context.Context, cwd string, repo *git.Repository, a argu
 		}
 		inspector := store.NewInspector(repo)
 		defer inspector.Close()
-		return watchStatus(ctx, stateDirectory(paths), inspector, a.prefix, streams, systemWatchClock())
+		var programStatus *terminal.ProgramStatus
+		if terminalStatus {
+			programStatus = terminal.NewProgramStatus(streams.Out, streams.getenv("TMUX"), streams.getenv("TERM"))
+		}
+		return watchStatus(ctx, stateDirectory(paths), inspector, a.prefix, streams, systemWatchClock(), programStatus)
 	}
 	return withTasks(func(ctx context.Context, cwd string, a arguments, streams IO, invocation storeInvocation, tasks *store.Store) error {
 		return statusTask(invocation.directory, tasks, a, streams)

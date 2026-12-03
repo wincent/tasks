@@ -24,7 +24,7 @@ Run `tasks config` to display the parsed user configuration. It prints nothing i
 
 ### Terminal status
 
-When running non-interactively (`tasks run` and `tasks go`, not `tasks pi`), `tasks` emits OSC 7501 program status updates wrapped in tmux DCS passthrough if stdout is a terminal, `TMUX` is nonempty, and `TERM` is not `dumb`.
+When running non-interactively (`tasks run` and `tasks go`, not `tasks pi`) or watching status (`tasks status --watch`), `tasks` emits OSC 7501 program status updates wrapped in tmux DCS passthrough if stdout is a terminal, `TMUX` is nonempty, and `TERM` is not `dumb`.
 
 To disable (or explicitly enable) OSC 7501 status emission in `config.yml`, set `terminal.status`:
 
@@ -37,4 +37,4 @@ terminal:
 - When omitted, `terminal.status` defaults to `true`. `tasks config` renders `terminal.status` (normalized to `true` or `false`) only when explicitly set in `config.yml`.
 - Override per session or per invocation with the `TASKS_TERMINAL_STATUS` environment variable, which accepts the same case-insensitive values (`true`/`1`/`on` and `false`/`0`/`off`). An unset or empty `TASKS_TERMINAL_STATUS` falls back to `config.yml`; an invalid nonempty value fails with an error.
 - Precedence: `TASKS_TERMINAL_STATUS` (when nonempty) > `terminal.status` in `config.yml` > default (`true`). `TASKS_TERMINAL_STATUS` overrides `config.yml` in both directions (for example, `TASKS_TERMINAL_STATUS=1` re-enables status emission when `config.yml` sets `terminal.status: false`, and `TASKS_TERMINAL_STATUS=0` disables it when `config.yml` sets `true` or omits it).
-- Enabling terminal status does not bypass terminal gating: sequences are still only emitted for `tasks run` and `tasks go` when stdout is a terminal, `TMUX` is nonempty, and `TERM` is not `dumb`.
+- Enabling terminal status does not bypass terminal gating: sequences are still only emitted for `tasks run`, `tasks go`, and `tasks status --watch` when stdout is a terminal, `TMUX` is nonempty, and `TERM` is not `dumb`.

@@ -24,14 +24,30 @@ func loadUserConfig(streams IO) (config.Config, error) {
 	return config.Load(xdg, home)
 }
 
+func resolveTerminalStatusConfig(cfg config.Config, streams IO) (bool, error) {
+	terminalStatus, err := cfg.ResolveTerminalStatus(streams.getenv("TASKS_TERMINAL_STATUS"))
+	if err != nil {
+		return false, fmt.Errorf("TASKS_TERMINAL_STATUS: %w", err)
+	}
+	return terminalStatus, nil
+}
+
+func resolveTerminalStatus(streams IO) (bool, error) {
+	cfg, err := loadUserConfig(streams)
+	if err != nil {
+		return false, err
+	}
+	return resolveTerminalStatusConfig(cfg, streams)
+}
+
 func resolveLaunchOptions(a arguments, streams IO) (launchOptions, error) {
 	cfg, err := loadUserConfig(streams)
 	if err != nil {
 		return launchOptions{}, err
 	}
-	terminalStatus, err := cfg.ResolveTerminalStatus(streams.getenv("TASKS_TERMINAL_STATUS"))
+	terminalStatus, err := resolveTerminalStatusConfig(cfg, streams)
 	if err != nil {
-		return launchOptions{}, fmt.Errorf("TASKS_TERMINAL_STATUS: %w", err)
+		return launchOptions{}, err
 	}
 	opts := launchOptions{terminalStatus: terminalStatus}
 	if len(a.values["--model"]) > 0 {
