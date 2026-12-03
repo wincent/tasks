@@ -1,6 +1,6 @@
 # TASKS-264: Teach `tasks go` and `tasks run` `--background` (and `tasks run` `--parallel`)
 
-Status: active
+Status: merged
 
 ## Description
 
