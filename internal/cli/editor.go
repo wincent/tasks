@@ -166,7 +166,11 @@ func editorBody(ctx context.Context, cwd string, repo *git.Repository, a argumen
 	return body, draft, nil
 }
 
-func editTask(ctx context.Context, cwd string, repo *git.Repository, a arguments, streams IO) (err error) {
+func editTask(ctx context.Context, cwd string, repo *git.Repository, a arguments, streams IO) error {
+	return editTaskWithAfterStat(ctx, cwd, repo, a, streams, nil)
+}
+
+func editTaskWithAfterStat(ctx context.Context, cwd string, repo *git.Repository, a arguments, streams IO, afterStat func() error) (err error) {
 	prefix, defaultTarget, n := a.prefix, a.defaultTarget, a.number()
 	session, tasks, err := openForEditorWithArguments(ctx, repo, a)
 	if err != nil {
@@ -266,6 +270,10 @@ func editTask(ctx context.Context, cwd string, repo *git.Repository, a arguments
 		return err
 	}
 	defer tasks.Close()
+	head, err := tasks.Head()
+	if err != nil {
+		return err
+	}
 	current, err := tasks.ReadWorking(n)
 	if err != nil {
 		return err
@@ -284,9 +292,10 @@ func editTask(ctx context.Context, cwd string, repo *git.Repository, a arguments
 			return err
 		}
 	}
-	head, err := tasks.Head()
-	if err != nil {
-		return err
+	if afterStat != nil {
+		if err := afterStat(); err != nil {
+			return err
+		}
 	}
 	if original != nil && !state.SameVersion(original, actual) {
 		return conflictErr

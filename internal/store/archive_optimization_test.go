@@ -328,7 +328,11 @@ func TestBatchArchiveUnarchiveArtifactsAndPlanSafety(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer preview.Close()
-		err = s.CommitArtifacts(preview, task1, map[string][]byte{
+		head, err := preview.Head()
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = s.CommitArtifacts(preview, head.ID, task1, map[string][]byte{
 			"a.txt":      []byte("a\n"),
 			"report.txt": []byte("report\n"),
 			"z.txt":      []byte("z\n"),
@@ -344,7 +348,11 @@ func TestBatchArchiveUnarchiveArtifactsAndPlanSafety(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer preview.Close()
-		if err := s.CommitArtifacts(preview, task1, map[string][]byte{
+		head, err := preview.Head()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CommitArtifacts(preview, head.ID, task1, map[string][]byte{
 			"a.txt":      []byte("a\n"),
 			"report.txt": []byte("report\n"),
 			"z.txt":      []byte("z\n"),
