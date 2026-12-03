@@ -61,10 +61,22 @@ func (store *Store) CommittedTopics(revision git.ID) (map[string]string, error) 
 		}
 		for _, match := range scan.Matches {
 			candidate := candidates[match.Index]
-			if !utf8.Valid(match.Data) {
+			if match.Flags&git.TopicBlobInvalidUTF8 != 0 {
 				return nil, fmt.Errorf("read topic in %s: task must be UTF-8", candidate.name)
 			}
-			topic, err := TopicBytes(match.Data)
+			var topic string
+			var err error
+			switch match.Flags {
+			case git.TopicBlobTopicHeader:
+				topic, err = parseTopicHeaderBytes(match.Data)
+			case git.TopicBlobConflictMarker, git.TopicBlobConflictMarker | git.TopicBlobTopicHeader:
+				topic, err = TopicBytes(match.Data)
+			default:
+				if !utf8.Valid(match.Data) {
+					return nil, fmt.Errorf("read topic in %s: task must be UTF-8", candidate.name)
+				}
+				topic, err = TopicBytes(match.Data)
+			}
 			if err != nil {
 				return nil, fmt.Errorf("read topic in %s: %w", candidate.name, err)
 			}
