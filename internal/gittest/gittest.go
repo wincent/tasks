@@ -384,7 +384,9 @@ func PackRefs(t testing.TB, repo *git.Repository) {
 	slices.Sort(names)
 
 	var buf strings.Builder
-	buf.WriteString("# pack-refs with: peeled fully-peeled sorted\n")
+	// Preserve existing peeled lines without claiming refs without one are
+	// already peeled: a loose ref outside refs/tags/ can also point to a tag.
+	buf.WriteString("# pack-refs with: sorted\n")
 	for _, name := range names {
 		entry := entries[name]
 		buf.WriteString(entry.id)

@@ -172,6 +172,9 @@ func TestPackRefs(t *testing.T) {
 	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "refs", "remotes", "origin", "main"), []byte(secondID.String()+"\n"))
 	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "refs", "heads", "alias"), []byte("ref: refs/heads/main\n"))
 	testutil.WriteFile(t, filepath.Join(paths.CommonDir, "refs", "remotes", "origin", "HEAD"), []byte("ref: refs/remotes/origin/main\n"))
+	tagID := git.ID(testutil.WriteLooseTag(t, paths.CommonDir, mainID, "commit", "v1"))
+	const remoteTag = "refs/remotes/origin/tagged"
+	testutil.WriteLooseRef(t, paths.CommonDir, remoteTag, tagID.String())
 
 	// Seed pre-existing packed-refs entries: one preserved tag with a peeled
 	// line, one preserved packed-only branch, and one stale branch overridden
@@ -180,19 +183,26 @@ func TestPackRefs(t *testing.T) {
 		"# pack-refs with: peeled fully-peeled sorted\n"+
 			mainID.String()+" refs/heads/existing-packed\n"+
 			mainID.String()+" refs/heads/topic/sub\n"+
-			secondID.String()+" refs/tags/v1\n"+
+			tagID.String()+" refs/tags/v1\n"+
 			"^"+mainID.String()+"\n",
 	))
 
 	PackRefs(t, repo)
 
-	wantPacked := "# pack-refs with: peeled fully-peeled sorted\n" +
+	// Git must peel the packed remote ref even though it has no ^ line.
+	wantDeref := tagID.String() + " " + remoteTag + "\n" + mainID.String() + " " + remoteTag + "^{}"
+	if got := testutil.RunGit(t, root, "show-ref", "--dereference", remoteTag); got != wantDeref {
+		t.Fatalf("git show-ref --dereference = %q, want %q", got, wantDeref)
+	}
+
+	wantPacked := "# pack-refs with: sorted\n" +
 		mainID.String() + " refs/heads/existing-packed\n" +
 		mainID.String() + " refs/heads/main\n" +
 		tasksID.String() + " refs/heads/tasks\n" +
 		secondID.String() + " refs/heads/topic/sub\n" +
 		secondID.String() + " refs/remotes/origin/main\n" +
-		secondID.String() + " refs/tags/v1\n" +
+		tagID.String() + " " + remoteTag + "\n" +
+		tagID.String() + " refs/tags/v1\n" +
 		"^" + mainID.String() + "\n"
 	if got := string(testutil.ReadFile(t, filepath.Join(paths.CommonDir, "packed-refs"))); got != wantPacked {
 		t.Fatalf("packed-refs =\n%s\nwant:\n%s", got, wantPacked)
@@ -206,6 +216,7 @@ func TestPackRefs(t *testing.T) {
 		"refs/heads/topic/sub",
 		"refs/heads/topic",
 		"refs/remotes/origin/main",
+		remoteTag,
 	} {
 		if _, err := os.Lstat(filepath.Join(paths.CommonDir, filepath.FromSlash(rel))); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected %s to be removed, stat err = %v", rel, err)
@@ -237,7 +248,8 @@ func TestPackRefs(t *testing.T) {
 		{name: "refs/heads/alias", want: git.Reference{Symbolic: "refs/heads/main"}},
 		{name: "refs/remotes/origin/main", want: git.Reference{ID: secondID}},
 		{name: "refs/remotes/origin/HEAD", want: git.Reference{Symbolic: "refs/remotes/origin/main"}},
-		{name: "refs/tags/v1", want: git.Reference{ID: secondID}},
+		{name: remoteTag, want: git.Reference{ID: tagID}},
+		{name: "refs/tags/v1", want: git.Reference{ID: tagID}},
 	} {
 		got, err := repo.Reference(tc.name)
 		if err != nil || got != tc.want {
