@@ -18,7 +18,7 @@ Keep Git operations in-process via libgit2, isolate tight per-entry loops in sin
 
 - Use shared libgit2 1.9.x as the core Git engine ([ADR-0005](0005-minimize-dependency-footprint.md)), keeping command orchestration, policy checks, and error semantics in Go.
 - When profiling shows an O(N) per-entry cgo loop is a material bottleneck, move the tight loop into a focused C helper that crosses cgo once and returns or accepts contiguous packed byte/struct slabs (for example, `task_write_tree` for tree construction, `task_history_paths` for raw-ODB tree diffing and subtree deduplication, `HistoryRecords` for batched tree lookups, and `task_sparse_walk` / `task_copy_index` for sparse-aware merge scans).
-- Avoid speculative C rewrites: keep low-frequency and complex policy code in Go unless measurement shows clear cgo or allocation wins, and preserve exact libgit2 error codes, merge precedence, and validation behavior.
+- Avoid speculative C rewrites: keep low-frequency and complex policy code in Go unless profiling shows a material, user-visible bottleneck (see also [ADR-0006](0006-periodic-technical-debt-sweeps.md)), and preserve exact libgit2 error codes, merge precedence, and validation behavior. Do not add new C hot paths or custom binary parsers for single-digit millisecond wins, minor allocation reductions, or cold/fallback paths.
 
 ### Witness-validated configuration caching and pure-ODB fast paths
 
