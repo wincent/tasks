@@ -1,6 +1,6 @@
 # TASKS-275: Unexport package-private symbols across internal/process, internal/tail, internal/store, internal/state, and internal/config
 
-Status: open
+Status: active
 
 ## Description
 
