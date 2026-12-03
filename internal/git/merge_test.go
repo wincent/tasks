@@ -477,3 +477,78 @@ func assertExactDiskPath(t *testing.T, root, slashPath string) {
 		dir = filepath.Join(dir, part)
 	}
 }
+
+func TestCheckoutFromTreeRestoresStagedMerge(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t, false)
+	base := commitFiles(t, repo, ID{}, map[string]string{
+		"keep.txt":   "base\n",
+		"modify.txt": "before\n",
+		"remove.txt": "to-delete\n",
+	})
+	ours := commitFiles(t, repo, base, map[string]string{
+		"ours.txt": "ours\n",
+	})
+	theirs := commitFiles(t, repo, base, map[string]string{
+		"modify.txt":       "after\n",
+		"nested/added.txt": "added\n",
+	}, "remove.txt")
+	publish(t, repo, "refs/heads/main", ours, ID{})
+	checkoutInitial(t, repo, ours)
+
+	if err := repo.MergeCleanIntoIndex(theirs); err != nil {
+		t.Fatalf("MergeCleanIntoIndex: %v", err)
+	}
+	mergedTree, err := repo.IndexTree()
+	if err != nil {
+		t.Fatalf("IndexTree: %v", err)
+	}
+	if err := repo.RequireMergeOnly(); err != nil {
+		t.Fatalf("RequireMergeOnly during merge: %v", err)
+	}
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cherryPickHead := filepath.Join(paths.GitDir, "CHERRY_PICK_HEAD")
+	testutil.WriteFile(t, cherryPickHead, []byte(theirs.String()+"\n"))
+	if err := repo.RequireMergeOnly(); err == nil || !strings.Contains(err.Error(), "CHERRY_PICK_HEAD") {
+		t.Fatalf("RequireMergeOnly with CHERRY_PICK_HEAD = %v, want CHERRY_PICK_HEAD error", err)
+	}
+	if err := os.Remove(cherryPickHead); err != nil {
+		t.Fatal(err)
+	}
+
+	// Refuse to overwrite dirty worktree modifications.
+	testutil.WriteFile(t, filepath.Join(root, "modify.txt"), []byte("hook edit\n"))
+	if err := repo.CheckoutFromTree(mergedTree, ours); err == nil {
+		t.Fatal("CheckoutFromTree overwrote dirty worktree file")
+	}
+	if got := string(testutil.ReadFile(t, filepath.Join(root, "modify.txt"))); got != "hook edit\n" {
+		t.Fatalf("dirty file changed to %q", got)
+	}
+
+	// Restore the clean merged content so CheckoutFromTree succeeds.
+	testutil.WriteFile(t, filepath.Join(root, "modify.txt"), []byte("after\n"))
+	if err := repo.CheckoutFromTree(mergedTree, ours); err != nil {
+		t.Fatalf("CheckoutFromTree: %v", err)
+	}
+	if err := repo.CleanupOperation(); err != nil {
+		t.Fatalf("CleanupOperation: %v", err)
+	}
+	if err := repo.RequireClean(); err != nil {
+		t.Fatalf("RequireClean after restore: %v", err)
+	}
+	if got := string(testutil.ReadFile(t, filepath.Join(root, "modify.txt"))); got != "before\n" {
+		t.Fatalf("modify.txt = %q, want %q", got, "before\n")
+	}
+	if got := string(testutil.ReadFile(t, filepath.Join(root, "remove.txt"))); got != "to-delete\n" {
+		t.Fatalf("remove.txt = %q, want %q", got, "to-delete\n")
+	}
+	if got := string(testutil.ReadFile(t, filepath.Join(root, "ours.txt"))); got != "ours\n" {
+		t.Fatalf("ours.txt = %q, want %q", got, "ours\n")
+	}
+	if _, err := os.Lstat(filepath.Join(root, "nested", "added.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("nested/added.txt still exists: %v", err)
+	}
+}
