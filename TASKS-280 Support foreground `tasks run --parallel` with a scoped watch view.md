@@ -1,6 +1,6 @@
 # TASKS-280: Support foreground `tasks run --parallel` with a scoped watch view
 
-Status: open
+Status: active
 
 ## Description
 
