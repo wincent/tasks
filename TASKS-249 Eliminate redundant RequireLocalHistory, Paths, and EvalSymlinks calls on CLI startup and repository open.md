@@ -1,6 +1,6 @@
 # TASKS-249: Eliminate redundant RequireLocalHistory, Paths, and EvalSymlinks calls on CLI startup and repository open
 
-Status: open
+Status: active
 
 ## Description
 
