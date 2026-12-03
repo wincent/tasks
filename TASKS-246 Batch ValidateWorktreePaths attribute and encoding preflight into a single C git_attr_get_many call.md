@@ -1,6 +1,6 @@
 # TASKS-246: Batch ValidateWorktreePaths attribute and encoding preflight into a single C git_attr_get_many call
 
-Status: open
+Status: active
 
 ## Description
 
