@@ -1,6 +1,6 @@
 # TASKS-258: Clear GIT_INDEX_CAPABILITY_IGNORE_CASE during applySparseIndex mutations for case-colliding entries
 
-Status: open
+Status: active
 
 ## Description
 
