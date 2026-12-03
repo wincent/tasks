@@ -71,12 +71,18 @@ static const char *task_topic_memmem(const char *haystack, size_t haystack_len,
 	return NULL;
 }
 
-static int task_topic_preamble_has_header(const char *data, size_t size) {
+static int task_topic_preamble_has_header(const char *data, size_t size, size_t *preamble_len) {
 	if (size < 6) {
+		if (preamble_len) {
+			*preamble_len = size;
+		}
 		return 0;
 	}
 	const char *body = task_topic_memmem(data, size, "\n## ", 4);
 	size_t header_len = body ? (size_t)(body - data) : size;
+	if (preamble_len) {
+		*preamble_len = header_len;
+	}
 	if (header_len < 6) {
 		return 0;
 	}
@@ -203,6 +209,7 @@ static void task_scan_topic_blobs(git_repository *repo, const git_oid *oids,
 			break;
 		}
 		uint8_t flags = 0;
+		size_t copy_len = size;
 		if (size > 0) {
 			if (!task_encoding_valid_utf8(data, size)) {
 				flags |= TASK_TOPIC_BLOB_INVALID_UTF8;
@@ -210,12 +217,16 @@ static void task_scan_topic_blobs(git_repository *repo, const git_oid *oids,
 			if (task_topic_memmem(data, size, "<<<<<<<", 7) != NULL) {
 				flags |= TASK_TOPIC_BLOB_CONFLICT_MARKER;
 			}
-			if (task_topic_preamble_has_header(data, size)) {
+			size_t preamble_len = size;
+			if (task_topic_preamble_has_header(data, size, &preamble_len)) {
 				flags |= TASK_TOPIC_BLOB_TOPIC_HEADER;
+				if (flags == TASK_TOPIC_BLOB_TOPIC_HEADER) {
+					copy_len = preamble_len;
+				}
 			}
 		}
 		if (flags != 0) {
-			if (task_topic_scan_append(out, i, flags, data, size) < 0) {
+			if (task_topic_scan_append(out, i, flags, data, copy_len) < 0) {
 				git_odb_object_free(obj);
 				out->failed_code = 1;
 				out->failed_op = "scan topic blobs";
@@ -245,7 +256,9 @@ const (
 )
 
 // TopicBlobMatch holds the copied raw bytes for one flagged blob in a
-// ScanTopicBlobs batch.
+// ScanTopicBlobs batch. When Flags == TopicBlobTopicHeader, Data contains only
+// the preamble up to "\n## " (or EOF if absent); otherwise Data contains the
+// full blob bytes.
 type TopicBlobMatch struct {
 	Index int
 	Flags TopicBlobFlag
@@ -265,7 +278,8 @@ type TopicBlobScan struct {
 // single cgo crossing, validating UTF-8, scanning for merge conflict markers
 // ("<<<<<<<"), and checking the preamble before "\n## " for a "Topic:" line.
 // Raw bytes are copied back to Go only for blobs that trigger at least one of
-// those conditions.
+// those conditions; clean TopicBlobTopicHeader matches copy only the preamble
+// bytes up to "\n## " (or EOF if no delimiter exists).
 func (r *Repository) ScanTopicBlobs(ids []ID) (TopicBlobScan, error) {
 	if len(ids) == 0 {
 		return TopicBlobScan{FailedIndex: -1}, nil

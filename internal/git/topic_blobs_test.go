@@ -42,15 +42,17 @@ func TestScanTopicBlobs(t *testing.T) {
 	}
 
 	type flaggedCase struct {
-		name  string
-		data  []byte
-		flags TopicBlobFlag
+		name     string
+		data     []byte
+		wantData []byte
+		flags    TopicBlobFlag
 	}
 	flaggedCases := []flaggedCase{
 		{
-			name:  "standard-topic",
-			data:  []byte("# EXAMPLE-10: With topic\n\nStatus: open\nTopic: feature/one\n\n## Description\n\nBody.\n"),
-			flags: TopicBlobTopicHeader,
+			name:     "standard-topic",
+			data:     []byte("# EXAMPLE-10: With topic\n\nStatus: open\nTopic: feature/one\n\n## Description\n\nBody.\n"),
+			wantData: []byte("# EXAMPLE-10: With topic\n\nStatus: open\nTopic: feature/one\n"),
+			flags:    TopicBlobTopicHeader,
 		},
 		{
 			name:  "topic-at-offset-zero",
@@ -58,9 +60,22 @@ func TestScanTopicBlobs(t *testing.T) {
 			flags: TopicBlobTopicHeader,
 		},
 		{
-			name:  "topic-crlf",
-			data:  []byte("# EXAMPLE-11: CRLF\r\n\r\nStatus: open\r\nTopic: feature/crlf\r\n\r\n## Description\r\n\r\nBody.\r\n"),
-			flags: TopicBlobTopicHeader,
+			name:     "topic-lf-adjacent-body",
+			data:     []byte("# EXAMPLE-10b: LF adjacent\nStatus: open\nTopic: feature/lf-adj\n## Description\n\nBody.\n"),
+			wantData: []byte("# EXAMPLE-10b: LF adjacent\nStatus: open\nTopic: feature/lf-adj"),
+			flags:    TopicBlobTopicHeader,
+		},
+		{
+			name:     "topic-crlf",
+			data:     []byte("# EXAMPLE-11: CRLF\r\n\r\nStatus: open\r\nTopic: feature/crlf\r\n\r\n## Description\r\n\r\nBody.\r\n"),
+			wantData: []byte("# EXAMPLE-11: CRLF\r\n\r\nStatus: open\r\nTopic: feature/crlf\r\n\r"),
+			flags:    TopicBlobTopicHeader,
+		},
+		{
+			name:     "topic-crlf-adjacent-body",
+			data:     []byte("# EXAMPLE-11b: CRLF adjacent\r\nStatus: open\r\nTopic: feature/crlf-adj\r\n## Description\r\n\r\nBody.\r\n"),
+			wantData: []byte("# EXAMPLE-11b: CRLF adjacent\r\nStatus: open\r\nTopic: feature/crlf-adj\r"),
+			flags:    TopicBlobTopicHeader,
 		},
 		{
 			name:  "topic-no-space-at-eof",
@@ -68,14 +83,27 @@ func TestScanTopicBlobs(t *testing.T) {
 			flags: TopicBlobTopicHeader,
 		},
 		{
-			name:  "topic-after-nul",
-			data:  []byte("# EXAMPLE-13: Nul\n\x00\nTopic: after-nul\n\n## Description\n\nBody.\n"),
-			flags: TopicBlobTopicHeader,
+			name:     "topic-after-nul",
+			data:     []byte("# EXAMPLE-13: Nul\n\x00\nTopic: after-nul\n\n## Description\n\nBody.\n"),
+			wantData: []byte("# EXAMPLE-13: Nul\n\x00\nTopic: after-nul\n"),
+			flags:    TopicBlobTopicHeader,
 		},
 		{
 			name:  "heading-at-offset-zero-is-preamble",
 			data:  []byte("## Description\n\nTopic: still-preamble\n"),
 			flags: TopicBlobTopicHeader,
+		},
+		{
+			name:     "heading-at-offset-zero-with-later-section",
+			data:     []byte("## Description\n\nTopic: still-preamble\n\n## Second\n\nBody.\n"),
+			wantData: []byte("## Description\n\nTopic: still-preamble\n"),
+			flags:    TopicBlobTopicHeader,
+		},
+		{
+			name:     "topic-with-large-body-truncated",
+			data:     []byte("# EXAMPLE-13b: Large\n\nStatus: open\nTopic: feature/large\n\n## Description\n\n" + strings.Repeat("Large body line.\n", 512)),
+			wantData: []byte("# EXAMPLE-13b: Large\n\nStatus: open\nTopic: feature/large\n"),
+			flags:    TopicBlobTopicHeader,
 		},
 		{
 			name:  "conflict-in-body",
@@ -122,6 +150,28 @@ func TestScanTopicBlobs(t *testing.T) {
 			data:  []byte("# EXAMPLE-22: All\nTopic: combo\n\n## Description\n\n<<<<<<< HEAD\n\xff\n"),
 			flags: TopicBlobInvalidUTF8 | TopicBlobConflictMarker | TopicBlobTopicHeader,
 		},
+		{
+			name:  "topic-with-invalid-utf8-in-body",
+			data:  []byte("# EXAMPLE-23: Topic then bad UTF-8\n\nStatus: open\nTopic: feature/bad-utf8\n\n## Description\n\n\xff\n"),
+			flags: TopicBlobInvalidUTF8 | TopicBlobTopicHeader,
+		},
+		{
+			name:  "topic-with-conflict-in-body",
+			data:  []byte("# EXAMPLE-24: Topic then conflict\n\nStatus: open\nTopic: feature/conflict\n\n## Description\n\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n"),
+			flags: TopicBlobConflictMarker | TopicBlobTopicHeader,
+		},
+		{
+			name:  "topic-with-fenced-conflict-in-body",
+			data:  []byte("# EXAMPLE-25: Topic then fenced conflict\n\nStatus: open\nTopic: feature/fenced\n\n## Description\n\n```text\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n```\n"),
+			flags: TopicBlobConflictMarker | TopicBlobTopicHeader,
+		},
+	}
+
+	expectedData := func(fc flaggedCase) []byte {
+		if fc.wantData != nil {
+			return fc.wantData
+		}
+		return fc.data
 	}
 
 	var ids []ID
@@ -138,18 +188,18 @@ func TestScanTopicBlobs(t *testing.T) {
 		ids = append(ids, write(c))
 		if i < len(flaggedCases) {
 			fc := flaggedCases[i]
-			want = append(want, expected{index: len(ids), flags: fc.flags, data: fc.data, name: fc.name})
+			want = append(want, expected{index: len(ids), flags: fc.flags, data: expectedData(fc), name: fc.name})
 			ids = append(ids, write(fc.data))
 		}
 	}
 	for i := len(cleanCases); i < len(flaggedCases); i++ {
 		fc := flaggedCases[i]
-		want = append(want, expected{index: len(ids), flags: fc.flags, data: fc.data, name: fc.name})
+		want = append(want, expected{index: len(ids), flags: fc.flags, data: expectedData(fc), name: fc.name})
 		ids = append(ids, write(fc.data))
 	}
 	// Duplicate OID of the first flagged case at the end.
 	dupID := write(flaggedCases[0].data)
-	want = append(want, expected{index: len(ids), flags: flaggedCases[0].flags, data: flaggedCases[0].data, name: "duplicate-oid"})
+	want = append(want, expected{index: len(ids), flags: flaggedCases[0].flags, data: expectedData(flaggedCases[0]), name: "duplicate-oid"})
 	ids = append(ids, dupID)
 
 	scan, err := r.ScanTopicBlobs(ids)
@@ -183,7 +233,7 @@ func TestScanTopicBlobs(t *testing.T) {
 	if partial.FailedIndex != 2 || !HasCode(partial.FailedErr, NotFound) {
 		t.Fatalf("missing OID failure = (idx=%d, err=%v), want idx=2 NotFound", partial.FailedIndex, partial.FailedErr)
 	}
-	if len(partial.Matches) != 1 || partial.Matches[0].Index != 0 || !bytes.Equal(partial.Matches[0].Data, flaggedCases[0].data) {
+	if len(partial.Matches) != 1 || partial.Matches[0].Index != 0 || !bytes.Equal(partial.Matches[0].Data, expectedData(flaggedCases[0])) {
 		t.Fatalf("missing OID partial matches = %+v, want only index 0", partial.Matches)
 	}
 

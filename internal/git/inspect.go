@@ -893,7 +893,10 @@ func trackedDirectories(index *C.git_index) (map[string]struct{}, error) {
 	if err != nil {
 		return nil, err
 	}
-	slab := string(raw)
+	var slab string
+	if len(raw) > 0 {
+		slab = unsafe.String(unsafe.SliceData(raw), len(raw))
+	}
 	tracked := make(map[string]struct{}, int(dirs.count))
 	for start := 0; start < len(slab); {
 		end := strings.IndexByte(slab[start:], 0)

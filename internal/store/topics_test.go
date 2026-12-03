@@ -1008,6 +1008,11 @@ func TestCommittedTopicsParityAndEdgeCases(t *testing.T) {
 			"EXAMPLE-2 No topic.md":                {body: []byte("# EXAMPLE-2: No topic\n\nStatus: done\n\n## Description\n\nTopic: ignored-in-body\n")},
 			"EXAMPLE-3 Executable.md":              {body: []byte("# EXAMPLE-3: Executable\n\nStatus: open\nTopic: feature/exec\n\n## Description\n\nBody.\n"), mode: 0100755},
 			"EXAMPLE-4 Fenced conflict.md":         {body: []byte("# EXAMPLE-4: Fenced\n\nStatus: open\nTopic: feature/fenced\n\n## Description\n\n```text\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n```\n")},
+			"EXAMPLE-7 LF adjacent.md":             {body: []byte("# EXAMPLE-7: LF adjacent\nStatus: open\nTopic: feature/lf-adj\n## Description\n\nBody.\n")},
+			"EXAMPLE-8 CRLF adjacent.md":           {body: []byte("# EXAMPLE-8: CRLF adjacent\r\nStatus: open\r\nTopic: feature/crlf-adj\r\n## Description\r\n\r\nBody.\r\n")},
+			"EXAMPLE-9 No heading.md":              {body: []byte("# EXAMPLE-9: No heading\n\nStatus: open\nTopic: feature/no-heading\n")},
+			"EXAMPLE-10 Heading zero.md":           {body: []byte("## Description\n\nTopic: feature/heading-zero\n")},
+			"EXAMPLE-11 Large body.md":             {body: []byte("# EXAMPLE-11: Large\n\nStatus: open\nTopic: feature/large\n\n## Description\n\n" + strings.Repeat("Large body line.\n", 200))},
 			"archive/0/EXAMPLE-5 Archived.md":      {body: []byte("# EXAMPLE-5: Archived\n\nStatus: merged\nTopic: feature/archived-0\n\n## Description\n\nBody.\n")},
 			"archive/0/EXAMPLE-6 Archived bare.md": {body: []byte("# EXAMPLE-6: Archived bare\n\nStatus: closed\n\n## Description\n\nNo topic.\n")},
 			"archive/1000/OLD-1001 Bucket.md":      {body: []byte("# OLD-1001: Bucket\r\n\r\nStatus: merged\r\nTopic: feature/bucket-1000\r\n\r\n## Description\r\n\r\nBody.\r\n")},
@@ -1018,11 +1023,16 @@ func TestCommittedTopicsParityAndEdgeCases(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		want := map[string]string{
-			"feature/active":      "EXAMPLE-1",
-			"feature/exec":        "EXAMPLE-3",
-			"feature/fenced":      "EXAMPLE-4",
-			"feature/archived-0":  "EXAMPLE-5",
-			"feature/bucket-1000": "OLD-1001",
+			"feature/active":       "EXAMPLE-1",
+			"feature/exec":         "EXAMPLE-3",
+			"feature/fenced":       "EXAMPLE-4",
+			"feature/lf-adj":       "EXAMPLE-7",
+			"feature/crlf-adj":     "EXAMPLE-8",
+			"feature/no-heading":   "EXAMPLE-9",
+			"feature/heading-zero": "EXAMPLE-10",
+			"feature/large":        "EXAMPLE-11",
+			"feature/archived-0":   "EXAMPLE-5",
+			"feature/bucket-1000":  "OLD-1001",
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("CommittedTopics = %v, want %v", got, want)
@@ -1118,6 +1128,66 @@ func TestCommittedTopicsParityAndEdgeCases(t *testing.T) {
 				"EXAMPLE-2 Link.md": {body: []byte("target"), mode: 0120000},
 			},
 			wantSubstr: "read topic in EXAMPLE-1 Bad.md: task must be UTF-8",
+		},
+		{
+			name: "invalid-utf8-in-body-after-topic",
+			files: map[string]struct {
+				body []byte
+				mode uint32
+			}{
+				"EXAMPLE-1 BadBody.md": {body: []byte("# EXAMPLE-1: BadBody\n\nStatus: open\nTopic: feature/ok\n\n## Description\n\n\xff\n")},
+			},
+			wantSubstr: "task must be UTF-8",
+		},
+		{
+			name: "conflict-marker-in-body-after-topic",
+			files: map[string]struct {
+				body []byte
+				mode uint32
+			}{
+				"EXAMPLE-1 ConflictBody.md": {body: []byte("# EXAMPLE-1: ConflictBody\n\nStatus: open\nTopic: feature/ok\n\n## Description\n\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n")},
+			},
+			wantSubstr: "unresolved merge conflict markers",
+		},
+		{
+			name: "invalid-utf8-and-conflict-in-body-after-topic",
+			files: map[string]struct {
+				body []byte
+				mode uint32
+			}{
+				"EXAMPLE-1 BothBody.md": {body: []byte("# EXAMPLE-1: BothBody\n\nStatus: open\nTopic: feature/ok\n\n## Description\n\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n\xff\n")},
+			},
+			wantSubstr: "task must be UTF-8",
+		},
+		{
+			name: "duplicate-topic-with-body",
+			files: map[string]struct {
+				body []byte
+				mode uint32
+			}{
+				"EXAMPLE-1 DupBody.md": {body: []byte("# EXAMPLE-1: DupBody\n\nStatus: open\nTopic: first\nTopic: second\n\n## Description\n\nBody.\n")},
+			},
+			wantSubstr: "expected at most one Topic: BRANCH",
+		},
+		{
+			name: "malformed-topic-with-body",
+			files: map[string]struct {
+				body []byte
+				mode uint32
+			}{
+				"EXAMPLE-1 MalformedBody.md": {body: []byte("# EXAMPLE-1: MalformedBody\n\nStatus: open\nTopic:\n\n## Description\n\nBody.\n")},
+			},
+			wantSubstr: "expected at most one Topic: BRANCH",
+		},
+		{
+			name: "invalid-topic-value-with-body",
+			files: map[string]struct {
+				body []byte
+				mode uint32
+			}{
+				"EXAMPLE-1 InvalidValueBody.md": {body: []byte("# EXAMPLE-1: InvalidValueBody\n\nStatus: open\nTopic: bad..branch\n\n## Description\n\nBody.\n")},
+			},
+			wantSubstr: "expected at most one Topic: BRANCH",
 		},
 		{
 			name: "earlier-topic-error-beats-later-symlink",
