@@ -1,6 +1,6 @@
 # TASKS-273: Report actively merging tasks run tasks as active instead of blocked
 
-Status: active
+Status: merged
 
 ## Description
 
