@@ -275,8 +275,11 @@ func validateCheckoutOperation(repo *C.git_repository, base, target *C.git_tree,
 }
 
 // Validate the entire regular-file selection before any object or file writes.
-// Lstat deliberately excludes symlinks without opening unattributed files; when
-// encoding validation reads a file, validateEncodingWorktree opens it once with
+// Preflight checks literal paths, external clean/process drivers, and
+// working-tree-encoding attributes in a single batched C crossing so Go only
+// calls Lstat on attributed files. Lstat deliberately excludes symlinks,
+// FIFOs, and directories without opening unattributed files; when encoding
+// validation reads a file, validateEncodingWorktree opens it once with
 // O_NOFOLLOW|O_NONBLOCK and verifies fstat reports a regular file.
 func validateWorktreeContent(repo *C.git_repository, paths []string) error {
 	return validateWorktreeContentWithOptions(repo, paths, true, true)
@@ -286,25 +289,21 @@ func validateWorktreeContentNoFlush(repo *C.git_repository, paths []string) erro
 	return validateWorktreeContentWithOptions(repo, paths, true, false)
 }
 
-func validateWorktreeContentWithValidation(repo *C.git_repository, paths []string, validatePaths bool) error {
-	return validateWorktreeContentWithOptions(repo, paths, validatePaths, true)
-}
-
-func validateWorktreeContentWithOptions(repo *C.git_repository, paths []string, validatePaths, flushAttrs bool) error {
+func validateWorktreeContentWithOptions(repo *C.git_repository, paths []string, filterRegularOnly, flushAttrs bool) error {
+	flagged, err := preflightWorktreePaths(repo, paths, flushAttrs, filterRegularOnly)
+	if err != nil || len(flagged) == 0 {
+		return err
+	}
 	workdir := C.GoString(C.git_repository_workdir(repo))
-	var regular []string
-	seen := make(map[string]struct{}, len(paths))
-	for _, path := range paths {
-		if validatePaths {
-			if err := literalPath(path); err != nil {
-				return err
-			}
-		}
-		if _, ok := seen[path]; ok {
-			continue
-		}
-		seen[path] = struct{}{}
-		full := filepath.Join(workdir, filepath.FromSlash(path))
+	type regularEntry struct {
+		path  string
+		full  string
+		flags uint8
+	}
+	regular := make([]regularEntry, 0, len(flagged))
+	hasFilter := false
+	for _, item := range flagged {
+		full := filepath.Join(workdir, filepath.FromSlash(item.path))
 		info, err := os.Lstat(full)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -315,21 +314,25 @@ func validateWorktreeContentWithOptions(repo *C.git_repository, paths []string, 
 		if !info.Mode().IsRegular() {
 			continue
 		}
-		regular = append(regular, path)
+		if item.flags&worktreeAttrFilter != 0 {
+			hasFilter = true
+		}
+		regular = append(regular, regularEntry{path: item.path, full: full, flags: item.flags})
 	}
-	if validatePaths {
-		if flushAttrs {
-			if err := validateOperationPaths(repo, regular, "clean", false); err != nil {
-				return err
+	if hasFilter {
+		for _, entry := range regular {
+			if entry.flags&worktreeAttrFilter != 0 {
+				if err := validateOperationPathNoFlush(repo, entry.path, cleanFilterKeys, false); err != nil {
+					return err
+				}
 			}
-		} else if err := validateOperationPathsNoFlush(repo, regular, "clean", false); err != nil {
-			return err
 		}
 	}
-	for _, path := range regular {
-		full := filepath.Join(workdir, filepath.FromSlash(path))
-		if err := validateEncodingWorktree(repo, path, full); err != nil {
-			return err
+	for _, entry := range regular {
+		if entry.flags&worktreeAttrEncoding != 0 {
+			if err := validateEncodingWorktree(repo, entry.path, entry.full); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -369,10 +372,7 @@ func (r *Repository) ValidateWorktreePaths(paths []string) error {
 		}
 		// Proposed metadata files can be absent. They still require clean
 		// driver validation before reservation or object creation.
-		if err := validateOperationPaths(repo, paths, "clean", false); err != nil {
-			return err
-		}
-		return validateWorktreeContentWithValidation(repo, paths, false)
+		return validateWorktreeContentWithOptions(repo, paths, false, true)
 	})
 }
 

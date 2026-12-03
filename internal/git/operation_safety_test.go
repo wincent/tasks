@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/wincent/tasks/internal/testutil"
@@ -567,5 +568,130 @@ func TestWorktreeCleanBatchEncodingFiltersAndEdgeCases(t *testing.T) {
 	// Reject embedded NUL in path.
 	if _, err := repo.WorktreeBlobIDs([]WorktreeBlobInput{{Path: "bad\x00path", Data: []byte("x\n")}}); err == nil {
 		t.Fatal("accepted NUL byte in path")
+	}
+}
+
+func TestValidateWorktreePathsBatchEdgeCases(t *testing.T) {
+	t.Parallel()
+	repo, root := fixture(t, false)
+	longDriver := strings.Repeat("d", 140)
+	attrs := strings.Join([]string{
+		"absent-clean.txt filter=cleanonly",
+		"absent-process.txt filter=processonly",
+		"smudge-only.txt filter=smudgeonly",
+		"long-driver.txt filter=" + longDriver,
+		"utf16.txt working-tree-encoding=UTF-16BE-BOM -text",
+		"bool-absent.txt working-tree-encoding",
+		"bool-link.txt -working-tree-encoding",
+		"bool-dir.txt working-tree-encoding=",
+		"bool-fifo.txt working-tree-encoding",
+	}, "\n") + "\n"
+	base := commitFiles(t, repo, ID{}, map[string]string{
+		".gitattributes": attrs,
+		"plain-a.txt":    "a\n",
+		"plain-b.txt":    "b\n",
+	})
+	publish(t, repo, "refs/heads/main", base, ID{})
+	checkoutInitial(t, repo, base)
+
+	if err := repo.SetLocalConfig("filter.cleanonly.clean", "never-execute"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetLocalConfig("filter.processonly.process", "never-execute"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetLocalConfig("filter.smudgeonly.smudge", "never-execute"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetLocalConfig("filter."+longDriver+".clean", "never-execute"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetLocalConfig("core.checkRoundtripEncoding", "UTF-16BE-BOM"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty and nil slices succeed.
+	if err := repo.ValidateWorktreePaths(nil); err != nil {
+		t.Fatalf("ValidateWorktreePaths(nil): %v", err)
+	}
+	if err := repo.ValidateWorktreePaths([]string{}); err != nil {
+		t.Fatalf("ValidateWorktreePaths(empty): %v", err)
+	}
+
+	// Sorted unique, unsorted, duplicate, smudge-only, and valid UTF-16 paths pass.
+	testutil.WriteFile(t, filepath.Join(root, "utf16.txt"), []byte("\xfe\xff\x00A\x00\n"))
+	testutil.WriteFile(t, filepath.Join(root, "smudge-only.txt"), []byte("ok\n"))
+	if err := repo.ValidateWorktreePaths([]string{"plain-a.txt", "plain-b.txt", "smudge-only.txt", "utf16.txt"}); err != nil {
+		t.Fatalf("ValidateWorktreePaths(sorted unique): %v", err)
+	}
+	if err := repo.ValidateWorktreePaths([]string{"utf16.txt", "plain-b.txt", "plain-a.txt", "utf16.txt", "plain-a.txt"}); err != nil {
+		t.Fatalf("ValidateWorktreePaths(unsorted duplicates): %v", err)
+	}
+
+	// Absent files with external clean/process/long drivers must still be rejected.
+	for _, name := range []string{"absent-clean.txt", "absent-process.txt", "long-driver.txt"} {
+		if err := repo.ValidateWorktreePaths([]string{"plain-a.txt", name}); err == nil || !strings.Contains(err.Error(), "external filter") || !strings.Contains(err.Error(), name) {
+			t.Fatalf("ValidateWorktreePaths(%q) = %v, want external filter error", name, err)
+		}
+	}
+
+	// Absent and non-regular entries with boolean/empty working-tree-encoding are skipped.
+	if err := os.Symlink("plain-a.txt", filepath.Join(root, "bool-link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "bool-dir.txt"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(root, "bool-fifo.txt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ValidateWorktreePaths([]string{"bool-absent.txt", "bool-link.txt", "bool-dir.txt", "bool-fifo.txt"}); err != nil {
+		t.Fatalf("ValidateWorktreePaths with non-regular/absent boolean encoding: %v", err)
+	}
+
+	// Roundtrip encoding failure on regular file is rejected.
+	testutil.WriteFile(t, filepath.Join(root, "utf16.txt"), []byte("\xff\xfeA\x00"))
+	if err := repo.ValidateWorktreePaths([]string{"plain-a.txt", "utf16.txt"}); err == nil || !strings.Contains(err.Error(), "roundtrip") {
+		t.Fatalf("ValidateWorktreePaths roundtrip failure = %v, want roundtrip error", err)
+	}
+	testutil.WriteFile(t, filepath.Join(root, "utf16.txt"), []byte("\xfe\xff\x00A\x00\n"))
+
+	// Invalid and unsafe paths are rejected with exact literal/unsafe errors.
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"", "expected a literal repository-relative path"},
+		{"/abs.txt", "expected a literal repository-relative path"},
+		{"a/b\x00c", "expected a literal repository-relative path"},
+		{"../escape.txt", "unsafe repository-relative path"},
+		{"a/../b.txt", "unsafe repository-relative path"},
+		{"a/./b.txt", "unsafe repository-relative path"},
+		{"a//b.txt", "unsafe repository-relative path"},
+		{"a/", "unsafe repository-relative path"},
+		{".git", "unsafe repository-relative path"},
+		{"a/.git/config", "unsafe repository-relative path"},
+		{"a/.GIT/hook", "unsafe repository-relative path"},
+	} {
+		err := repo.ValidateWorktreePaths([]string{"plain-a.txt", tc.path})
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("ValidateWorktreePaths(%q) = %v, want substring %q", tc.path, err, tc.want)
+		}
+	}
+
+	// Checkout (validateWorktreeContent with filterRegularOnly=true) allows an
+	// absent newly-added file whose filter only configures a clean driver, but
+	// rejects once that file exists as a regular file in the worktree.
+	target := commitFiles(t, repo, base, map[string]string{
+		"absent-clean.txt": "new content\n",
+	})
+	publish(t, repo, "refs/heads/target", target, ID{})
+	if err := repo.Checkout(base, target); err != nil {
+		t.Fatalf("Checkout adding absent clean-only filtered file failed: %v", err)
+	}
+	// Now absent-clean.txt exists as a regular file; checking out back to base
+	// must reject because clean filter would be required on the existing file.
+	if err := repo.Checkout(target, base); err == nil || !strings.Contains(err.Error(), "external filter") || !strings.Contains(err.Error(), "absent-clean.txt") {
+		t.Fatalf("Checkout deleting existing clean-only filtered file = %v, want external filter error", err)
 	}
 }

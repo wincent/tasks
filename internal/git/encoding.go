@@ -957,11 +957,156 @@ cleanup:
     free(used_filter);
     git_config_free(config);
 }
+
+enum {
+    TASK_WORKTREE_ATTR_NONE = 0,
+    TASK_WORKTREE_ATTR_ENCODING = 1 << 0,
+    TASK_WORKTREE_ATTR_FILTER = 1 << 1
+};
+
+typedef struct {
+    size_t index;
+    uint8_t flags;
+} task_worktree_flagged;
+
+static int task_encoding_attr_is_passthrough(const char *attribute) {
+    if (GIT_ATTR_IS_UNSPECIFIED(attribute)) return 1;
+    if (GIT_ATTR_HAS_VALUE(attribute) && attribute[0] != '\0' &&
+        task_encoding_utf(attribute, "8")) {
+        return 1;
+    }
+    return 0;
+}
+
+// Single-crossing worktree attribute preflight over packed unique paths:
+// optionally flushes attributes once, validates literal paths, queries
+// {"filter", "working-tree-encoding"} with git_attr_get_many once per path,
+// validates external clean/process drivers in C, and returns only indices
+// requiring Go-side Lstat and validation.
+static void task_preflight_worktree_paths(task_preflight_result *out,
+                                          git_repository *repo,
+                                          const size_t *path_offsets,
+                                          size_t count,
+                                          const char *paths_buf,
+                                          size_t paths_len,
+                                          int flush_attrs,
+                                          int filter_regular_only,
+                                          task_worktree_flagged *out_flagged,
+                                          size_t *out_flagged_count) {
+    git_config *config = NULL;
+    memset(out, 0, sizeof(*out));
+    if (out_flagged_count) {
+        *out_flagged_count = 0;
+    }
+
+    if (flush_attrs) {
+        int error = git_attr_cache_flush(repo);
+        if (error) {
+            out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+            out->native_code = error;
+            out->failed_op = "refresh attributes";
+            return;
+        }
+    }
+
+    if (count == 0) {
+        return;
+    }
+
+    if (!path_offsets || !paths_buf || paths_len == 0 || paths_buf[paths_len - 1] != '\0' ||
+        !out_flagged || !out_flagged_count) {
+        git_error_set(GIT_ERROR_INVALID, "invalid worktree preflight arguments");
+        out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+        out->native_code = -1;
+        out->failed_op = "validate worktree paths";
+        return;
+    }
+
+    const char *attr_names[2] = {"filter", "working-tree-encoding"};
+    static const char *const clean_keys[2] = {"clean", "process"};
+    size_t flagged = 0;
+
+    for (size_t i = 0; i < count; i++) {
+        size_t path_off = path_offsets[i];
+        if (path_off >= paths_len) {
+            git_error_set(GIT_ERROR_INVALID, "worktree preflight path offset out of bounds");
+            out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+            out->native_code = -1;
+            out->failed_op = "validate worktree paths";
+            goto cleanup;
+        }
+        const char *path = paths_buf + path_off;
+
+        int path_status = task_preflight_check_literal_path(path);
+        if (path_status != 0) {
+            out->path = strdup(path);
+            if (!out->path) {
+                git_error_set_oom();
+                out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+                out->native_code = -1;
+                out->failed_op = "validate worktree path";
+            } else {
+                out->kind = path_status == 1 ? TASK_PREFLIGHT_ERR_INVALID_PATH
+                                             : TASK_PREFLIGHT_ERR_UNSAFE_PATH;
+            }
+            goto cleanup;
+        }
+
+        const char *values[2] = {NULL, NULL};
+        int error = git_attr_get_many(values, repo, GIT_ATTR_CHECK_FILE_THEN_INDEX,
+                                      path, 2, attr_names);
+        if (error) {
+            out->kind = TASK_PREFLIGHT_ERR_NATIVE;
+            out->native_code = error;
+            out->failed_op = "read worktree attributes";
+            goto cleanup;
+        }
+
+        uint8_t flags = TASK_WORKTREE_ATTR_NONE;
+        if (git_attr_value(values[0]) == GIT_ATTR_VALUE_STRING && values[0][0] != '\0') {
+            if (!filter_regular_only) {
+                if (task_check_external_filter(out, repo, &config, path,
+                                               values[0], clean_keys, 2) < 0) {
+                    goto cleanup;
+                }
+            } else {
+                task_preflight_result filter_res;
+                memset(&filter_res, 0, sizeof(filter_res));
+                if (task_check_external_filter(&filter_res, repo, &config, path,
+                                               values[0], clean_keys, 2) < 0) {
+                    if (filter_res.kind == TASK_PREFLIGHT_ERR_EXTERNAL_FILTER) {
+                        task_preflight_result_free(&filter_res);
+                        flags |= TASK_WORKTREE_ATTR_FILTER;
+                    } else {
+                        *out = filter_res;
+                        goto cleanup;
+                    }
+                }
+            }
+        }
+
+        if (!task_encoding_attr_is_passthrough(values[1])) {
+            flags |= TASK_WORKTREE_ATTR_ENCODING;
+        }
+
+        if (flags != TASK_WORKTREE_ATTR_NONE) {
+            out_flagged[flagged].index = i;
+            out_flagged[flagged].flags = flags;
+            flagged++;
+        }
+    }
+
+    *out_flagged_count = flagged;
+
+cleanup:
+    git_config_free(config);
+}
 */
 import "C"
 
 import (
 	"fmt"
+	"strings"
 	"unsafe"
 )
 
@@ -1196,6 +1341,108 @@ func hashWorktreeBlobsBatch(repo *C.git_repository, inputs []WorktreeBlobInput) 
 
 func writeWorktreeBlobsBatch(repo *C.git_repository, inputs []WorktreeBlobInput) ([]ID, error) {
 	return cleanWorktreeBatch(repo, inputs, C.TASK_CLEAN_MODE_WRITE)
+}
+
+const (
+	worktreeAttrEncoding uint8 = C.TASK_WORKTREE_ATTR_ENCODING
+	worktreeAttrFilter   uint8 = C.TASK_WORKTREE_ATTR_FILTER
+)
+
+type flaggedWorktreePath struct {
+	path  string
+	flags uint8
+}
+
+func preflightWorktreePaths(repo *C.git_repository, paths []string, flushAttrs, filterRegularOnly bool) ([]flaggedWorktreePath, error) {
+	if len(paths) == 0 {
+		if flushAttrs {
+			if err := nativeError("refresh attributes", C.git_attr_cache_flush(repo)); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	}
+
+	sortedUnique := true
+	for i := 1; i < len(paths); i++ {
+		if paths[i] <= paths[i-1] {
+			sortedUnique = false
+			break
+		}
+	}
+
+	var unique []string
+	pathsTotal := 0
+	if sortedUnique {
+		unique = paths
+		for _, path := range paths {
+			if strings.IndexByte(path, 0) >= 0 {
+				return nil, fmt.Errorf("expected a literal repository-relative path: %q", path)
+			}
+			pathsTotal += len(path) + 1
+		}
+	} else {
+		seen := make(map[string]struct{}, len(paths))
+		unique = make([]string, 0, len(paths))
+		for _, path := range paths {
+			if _, ok := seen[path]; ok {
+				continue
+			}
+			if strings.IndexByte(path, 0) >= 0 {
+				return nil, fmt.Errorf("expected a literal repository-relative path: %q", path)
+			}
+			seen[path] = struct{}{}
+			unique = append(unique, path)
+			pathsTotal += len(path) + 1
+		}
+	}
+
+	offsets := make([]C.size_t, len(unique))
+	pathsBuf := make([]byte, 0, pathsTotal)
+	for i, path := range unique {
+		offsets[i] = C.size_t(len(pathsBuf))
+		pathsBuf = append(pathsBuf, path...)
+		pathsBuf = append(pathsBuf, 0)
+	}
+
+	outFlagged := make([]C.task_worktree_flagged, len(unique))
+	var flushFlag, regularOnlyFlag C.int
+	if flushAttrs {
+		flushFlag = 1
+	}
+	if filterRegularOnly {
+		regularOnlyFlag = 1
+	}
+
+	var result C.task_preflight_result
+	var flaggedCount C.size_t
+	C.task_preflight_worktree_paths(
+		&result,
+		repo,
+		&offsets[0],
+		C.size_t(len(unique)),
+		(*C.char)(unsafe.Pointer(&pathsBuf[0])),
+		C.size_t(len(pathsBuf)),
+		flushFlag,
+		regularOnlyFlag,
+		&outFlagged[0],
+		&flaggedCount,
+	)
+	if err := preflightResultError(&result, "preflight worktree paths"); err != nil {
+		return nil, err
+	}
+	if flaggedCount == 0 {
+		return nil, nil
+	}
+	flagged := make([]flaggedWorktreePath, int(flaggedCount))
+	for i := range flagged {
+		entry := outFlagged[i]
+		flagged[i] = flaggedWorktreePath{
+			path:  unique[int(entry.index)],
+			flags: uint8(entry.flags),
+		}
+	}
+	return flagged, nil
 }
 
 func checkPreflightLiteralPathForTesting(path string) error {
