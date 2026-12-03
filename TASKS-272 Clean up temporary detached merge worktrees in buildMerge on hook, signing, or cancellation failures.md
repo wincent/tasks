@@ -1,6 +1,6 @@
 # TASKS-272: Clean up temporary detached merge worktrees in buildMerge on hook, signing, or cancellation failures
 
-Status: open
+Status: active
 
 ## Description
 
