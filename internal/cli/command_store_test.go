@@ -109,7 +109,6 @@ func TestCRLFTaskFilesCLIWorkflows(t *testing.T) {
 		t.Parallel()
 		wf := taskWorkflowFixture(t)
 		repo, root := wf.repo, wf.root
-		who := git.Signature{Name: "Task Test", Email: "task@example.invalid", When: time.Unix(1700000100, 0)}
 		base, err := repo.ResolveCommit(store.Branch)
 		if err != nil {
 			t.Fatal(err)
@@ -131,7 +130,7 @@ func TestCRLFTaskFilesCLIWorkflows(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		tip, err := repo.WriteCommit(tree, []git.ID{base}, who, who, "seed crlf tasks\n")
+		tip, err := repo.WriteCommit(tree, []git.ID{base}, gittest.Signature, gittest.Signature, "seed crlf tasks\n")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -182,7 +181,6 @@ func TestCRLFTaskFilesCLIWorkflows(t *testing.T) {
 	t.Run("gitattributes-eol-crlf", func(t *testing.T) {
 		t.Parallel()
 		repo, root := fixture(t)
-		who := git.Signature{Name: "Task Test", Email: "task@example.invalid", When: time.Unix(1700000100, 0)}
 		base, err := repo.ResolveCommit(store.Branch)
 		if err != nil {
 			t.Fatal(err)
@@ -202,7 +200,7 @@ func TestCRLFTaskFilesCLIWorkflows(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		tip, err := repo.WriteCommit(tree, []git.ID{base}, who, who, "seed crlf attributes\n")
+		tip, err := repo.WriteCommit(tree, []git.ID{base}, gittest.Signature, gittest.Signature, "seed crlf attributes\n")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -470,8 +468,18 @@ func TestOpenCLIStartupPropagatesPathsAndVerifiedHistory(t *testing.T) {
 			t.Fatal("init must not mark localHistoryVerified before RequireLocalHistory")
 		}
 	})
+}
+
+func TestOpenCLIStartupHelpersAndRepositoryStates(t *testing.T) {
+	t.Parallel()
 
 	t.Run("helpers-skip-repo-calls-when-propagated-and-fallback-otherwise", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t)
+		wantPaths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
 		closed, err := git.Open(root)
 		if err != nil {
 			t.Fatal(err)
@@ -500,6 +508,7 @@ func TestOpenCLIStartupPropagatesPathsAndVerifiedHistory(t *testing.T) {
 	})
 
 	t.Run("withTasks-direct-call-checks-missing-history", func(t *testing.T) {
+		t.Parallel()
 		missingRepo, missingRoot := fixture(t)
 		ref, err := missingRepo.Reference(store.Branch)
 		if err != nil {
@@ -518,6 +527,7 @@ func TestOpenCLIStartupPropagatesPathsAndVerifiedHistory(t *testing.T) {
 	})
 
 	t.Run("bare-and-missing-history-and-corrupt-head-behavior-unchanged", func(t *testing.T) {
+		t.Parallel()
 		// Missing history still fails for init and read commands.
 		noHistRepo, noHistRoot := fixture(t)
 		ref, err := noHistRepo.Reference(store.Branch)
@@ -538,7 +548,6 @@ func TestOpenCLIStartupPropagatesPathsAndVerifiedHistory(t *testing.T) {
 		defer bareRepo.Close()
 		fails(t, bareDir, "run task commands from an implementation worktree", "init")
 
-		who := git.Signature{Name: "Task Test", Email: "task@example.invalid", When: time.Unix(1700000100, 0)}
 		cfgBlob, err := bareRepo.WriteBlob([]byte("prefix: EXAMPLE\n"))
 		if err != nil {
 			t.Fatal(err)
@@ -554,7 +563,7 @@ func TestOpenCLIStartupPropagatesPathsAndVerifiedHistory(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		tip, err := bareRepo.WriteCommit(tree, nil, who, who, "seed bare tasks\n")
+		tip, err := bareRepo.WriteCommit(tree, nil, gittest.Signature, gittest.Signature, "seed bare tasks\n")
 		if err != nil {
 			t.Fatal(err)
 		}

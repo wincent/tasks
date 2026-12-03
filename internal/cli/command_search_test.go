@@ -18,12 +18,15 @@ func TestSearchTitleSubstringsAndFilters(t *testing.T) {
 	repo, root := fixture(t)
 	run(t, root, "init")
 	statuses := []string{"open", "active", "blocked", "done", "merged", "closed"}
+	files := map[string]string{
+		"EXAMPLE-7 Other title.md":                 "# EXAMPLE-7: Other title\n\nStatus: open\n\nfoobar only in the description\n",
+		"EXAMPLE-8 Literal [x].* -dash 雪 ÄPFEL.md": "# EXAMPLE-8: Literal [x].* -dash 雪 ÄPFEL\n\nStatus: open\n",
+	}
 	for i, status := range statuses {
 		title := fmt.Sprintf("A FooBAR title %d", i+1)
-		commitTaskText(t, repo, filepath.Join(root, "tasks", fmt.Sprintf("EXAMPLE-%d %s.md", i+1, title)), fmt.Sprintf("# EXAMPLE-%d: %s\n\nStatus: %s\n", i+1, title, status))
+		files[fmt.Sprintf("EXAMPLE-%d %s.md", i+1, title)] = fmt.Sprintf("# EXAMPLE-%d: %s\n\nStatus: %s\n", i+1, title, status)
 	}
-	commitTaskText(t, repo, filepath.Join(root, "tasks", "EXAMPLE-7 Other title.md"), "# EXAMPLE-7: Other title\n\nStatus: open\n\nfoobar only in the description\n")
-	commitTaskText(t, repo, filepath.Join(root, "tasks", "EXAMPLE-8 Literal [x].* -dash 雪 ÄPFEL.md"), "# EXAMPLE-8: Literal [x].* -dash 雪 ÄPFEL\n\nStatus: open\n")
+	commitTaskTexts(t, repo, files)
 	runLock, err := state.TryLock(runLockPath(filepath.Join(root, ".git", "tasks"), 2))
 	if err != nil {
 		t.Fatal(err)

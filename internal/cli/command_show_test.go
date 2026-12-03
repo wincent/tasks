@@ -67,9 +67,11 @@ func TestShowLatestTask(t *testing.T) {
 		t.Parallel()
 		repo, root := fixture(t)
 		run(t, root, "init")
+		files := make(map[string]string, 3)
 		for _, n := range []int{10, 2, 9} {
-			commitTaskText(t, repo, filepath.Join(root, "tasks", fmt.Sprintf("EXAMPLE-%d Task.md", n)), fmt.Sprintf("# EXAMPLE-%d\n\nStatus: open\n", n))
+			files[fmt.Sprintf("EXAMPLE-%d Task.md", n)] = fmt.Sprintf("# EXAMPLE-%d\n\nStatus: open\n", n)
 		}
+		commitTaskTexts(t, repo, files)
 		head, err := repo.Head()
 		if err != nil {
 			t.Fatal(err)

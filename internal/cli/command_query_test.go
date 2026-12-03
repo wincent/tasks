@@ -21,12 +21,12 @@ import (
 func TestQueryPreservesCommandFilters(t *testing.T) {
 	t.Parallel()
 	repo, root := fixture(t)
+	seedTaskTexts(t, repo, map[string]string{
+		"archive/0/EXAMPLE-1 Export Report.md": "# EXAMPLE-1: Export Report\n\nStatus: merged\n",
+		"EXAMPLE-2 Export draft.md":            "# EXAMPLE-2: Export draft\n\nStatus: open\n",
+		"EXAMPLE-3 Literal STATUS:MERGED.md":   "# EXAMPLE-3: Literal STATUS:MERGED\n\nStatus: open\n",
+	})
 	run(t, root, "init")
-	metadata := filepath.Join(root, "tasks")
-	commitTaskText(t, repo, filepath.Join(metadata, "EXAMPLE-1 Export Report.md"), "# EXAMPLE-1: Export Report\n\nStatus: merged\n")
-	commitTaskText(t, repo, filepath.Join(metadata, "EXAMPLE-2 Export draft.md"), "# EXAMPLE-2: Export draft\n\nStatus: open\n")
-	commitTaskText(t, repo, filepath.Join(metadata, "EXAMPLE-3 Literal STATUS:MERGED.md"), "# EXAMPLE-3: Literal STATUS:MERGED\n\nStatus: open\n")
-	run(t, root, "archive", "1")
 	for _, tc := range []struct {
 		args []string
 		want string
@@ -174,8 +174,10 @@ func TestQueryArchivePreviewMatchesList(t *testing.T) {
 	run(t, root, "init")
 	metadata := filepath.Join(root, "tasks")
 	first := filepath.Join(metadata, "EXAMPLE-1 First task.md")
-	commitTaskText(t, repo, first, "# EXAMPLE-1: First task\n\nStatus: active\n")
-	commitTaskText(t, repo, filepath.Join(metadata, "EXAMPLE-10 Second task.md"), "# EXAMPLE-10: Second task\n\nStatus: done\n")
+	commitTaskTexts(t, repo, map[string]string{
+		"EXAMPLE-1 First task.md":   "# EXAMPLE-1: First task\n\nStatus: active\n",
+		"EXAMPLE-10 Second task.md": "# EXAMPLE-10: Second task\n\nStatus: done\n",
+	})
 	testutil.WriteFile(t, first, []byte("# EXAMPLE-1: First task\n\nStatus: active\n\nLocal edit\n"))
 
 	// The recorded status matches the query even though the stopped task
@@ -208,14 +210,16 @@ func TestQueryArchivePreviewAndApply(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			repo, root := fixture(t)
-			run(t, root, "init")
 			metadata := filepath.Join(root, "tasks")
-			names := []string{"EXAMPLE-1 First.md", "EXAMPLE-2 Second.md", "EXAMPLE-3 Already archived.md"}
-			headings := []string{"# EXAMPLE-1: First", "# EXAMPLE-2: Second", "# EXAMPLE-3: Already archived"}
-			for i, name := range names {
-				commitTaskText(t, repo, filepath.Join(metadata, name), headings[i]+"\n\nStatus: merged\n")
+			const secondName = "EXAMPLE-2 Second.md"
+			seedTaskTexts(t, repo, map[string]string{
+				"EXAMPLE-1 First.md": "# EXAMPLE-1: First\n\nStatus: merged\n",
+				secondName:           "# EXAMPLE-2: Second\n\nStatus: merged\n",
+				"archive/0/EXAMPLE-3 Already archived.md": "# EXAMPLE-3: Already archived\n\nStatus: merged\n",
+			})
+			if mode != "noninteractive" && mode != "new match" {
+				run(t, root, "init")
 			}
-			run(t, root, "archive", "3")
 			readHead := func() git.ID { return fixtureRevision(t, repo, store.Branch) }
 			before := readHead()
 			var out string
@@ -223,7 +227,6 @@ func TestQueryArchivePreviewAndApply(t *testing.T) {
 			checkPreview := true
 			switch mode {
 			case "noninteractive":
-				fixtureRemoveWorktree(t, repo, metadata)
 				out, _, err = invoke(root, "yes\n", "archive", "--query", "status:merged")
 				if _, err := os.Stat(metadata); !os.IsNotExist(err) {
 					t.Fatalf("preview bootstrapped checkout: %v", err)
@@ -236,7 +239,7 @@ func TestQueryArchivePreviewAndApply(t *testing.T) {
 				}
 			case "incomplete", "missing":
 				checkPreview = false
-				path := filepath.Join(metadata, names[1])
+				path := filepath.Join(metadata, secondName)
 				if mode == "incomplete" {
 					testutil.WriteFile(t, path, []byte("Status: invalid\n"))
 				} else if err := os.Remove(path); err != nil {
@@ -248,9 +251,6 @@ func TestQueryArchivePreviewAndApply(t *testing.T) {
 				}
 				err = nil
 			default:
-				if mode == "new match" {
-					fixtureRemoveWorktree(t, repo, metadata)
-				}
 				out, err = archiveAtPromptEnv(t, root, noColorEnv, func(cancel context.CancelFunc, input io.Writer) {
 					answer := "yes\n"
 					switch mode {
@@ -263,9 +263,9 @@ func TestQueryArchivePreviewAndApply(t *testing.T) {
 						run(t, root, "init")
 						commitTaskText(t, repo, filepath.Join(metadata, "EXAMPLE-4 New match.md"), "# EXAMPLE-4: New match\n\nStatus: merged\n")
 					case "changed":
-						commitTaskText(t, repo, filepath.Join(metadata, names[1]), "# EXAMPLE-2: Second\n\nStatus: merged\n\nChanged\n")
+						commitTaskText(t, repo, filepath.Join(metadata, secondName), "# EXAMPLE-2: Second\n\nStatus: merged\n\nChanged\n")
 					case "dirty":
-						testutil.WriteFile(t, filepath.Join(metadata, names[1]), []byte("# EXAMPLE-2: Second\n\nStatus: merged\n\nDirty\n"))
+						testutil.WriteFile(t, filepath.Join(metadata, secondName), []byte("# EXAMPLE-2: Second\n\nStatus: merged\n\nDirty\n"))
 					case "busy":
 						directory, err := operationState(repo)
 						if err != nil {
