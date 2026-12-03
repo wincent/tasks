@@ -1,6 +1,6 @@
 # TASKS-265: Add cost-benefit guardrails to the performance dimension in ADR-0006 and ADR-0012
 
-Status: open
+Status: active
 
 ## Description
 
