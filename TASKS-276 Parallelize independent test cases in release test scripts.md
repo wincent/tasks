@@ -1,6 +1,6 @@
 # TASKS-276: Parallelize independent test cases in release test scripts
 
-Status: active
+Status: merged
 
 ## Description
 
