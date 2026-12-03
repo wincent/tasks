@@ -1,6 +1,6 @@
 # TASKS-277: Speed up internal/cli tests by batching fixture commits, trimming redundant resume cycles, and parallelizing startup subtests
 
-Status: active
+Status: merged
 
 ## Description
 
