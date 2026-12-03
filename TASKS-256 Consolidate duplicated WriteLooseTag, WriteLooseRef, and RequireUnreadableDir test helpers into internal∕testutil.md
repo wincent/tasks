@@ -1,6 +1,6 @@
 # TASKS-256: Consolidate duplicated WriteLooseTag, WriteLooseRef, and RequireUnreadableDir test helpers into internal/testutil
 
-Status: active
+Status: merged
 
 ## Description
 
