@@ -1,6 +1,6 @@
 # TASKS-248: Deduplicate sparse Checkout preflight and optimize sparsePatterns.includes with reverse scan and directory memoization
 
-Status: blocked
+Status: active
 
 ## Description
 
