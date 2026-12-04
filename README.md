@@ -43,7 +43,7 @@ A command-line task tracker that stores tickets on a separate branch in your Git
 
 - Go 1.24 or later, a C compiler, and `pkg-config` (macOS or Linux, arm64 or amd64).
 - Shared libgit2 1.9.x with headers. Make sure `pkg-config --modversion libgit2` reports 1.9.x and the shared library is available at runtime.
-- Git for repository setup, and Pi (`pi` on your `PATH`) for `tasks run` and `tasks pi`.
+- Git for repository setup, and Pi (`pi` on your `PATH`) for `tasks run`, `tasks pi`, and `tasks go`.
 
 ## Install
 

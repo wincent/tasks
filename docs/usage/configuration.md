@@ -24,7 +24,7 @@ Run `tasks config` to display the parsed user configuration. It prints nothing i
 
 ### Terminal status
 
-When running non-interactively (`tasks run` and `tasks go`, not `tasks pi`) or watching status (`tasks status --watch`), `tasks` emits OSC 7501 program status updates wrapped in tmux DCS passthrough if stdout is a terminal, `TMUX` is nonempty, and `TERM` is not `dumb`.
+For foreground non-interactive runs (`tasks run` and `tasks go` without `--background`, not `tasks pi`) and status watching (`tasks status --watch`), `tasks` emits OSC 7501 program status updates wrapped in tmux DCS passthrough when stdout is a terminal, `TMUX` is nonempty, and `TERM` is not `dumb`.
 
 To disable (or explicitly enable) OSC 7501 status emission in `config.yml`, set `terminal.status`:
 
@@ -33,8 +33,7 @@ terminal:
   status: false
 ```
 
-- Accepted values (case-insensitive): `true`, `1`, `on` (enable) and `false`, `0`, `off` (disable). Empty or unrecognized values fail with a parse error.
-- When omitted, `terminal.status` defaults to `true`. `tasks config` renders `terminal.status` (normalized to `true` or `false`) only when explicitly set in `config.yml`.
-- Override per session or per invocation with the `TASKS_TERMINAL_STATUS` environment variable, which accepts the same case-insensitive values (`true`/`1`/`on` and `false`/`0`/`off`). An unset or empty `TASKS_TERMINAL_STATUS` falls back to `config.yml`; an invalid nonempty value fails with an error.
-- Precedence: `TASKS_TERMINAL_STATUS` (when nonempty) > `terminal.status` in `config.yml` > default (`true`). `TASKS_TERMINAL_STATUS` overrides `config.yml` in both directions (for example, `TASKS_TERMINAL_STATUS=1` re-enables status emission when `config.yml` sets `terminal.status: false`, and `TASKS_TERMINAL_STATUS=0` disables it when `config.yml` sets `true` or omits it).
-- Enabling terminal status does not bypass terminal gating: sequences are still only emitted for `tasks run`, `tasks go`, and `tasks status --watch` when stdout is a terminal, `TMUX` is nonempty, and `TERM` is not `dumb`.
+- Accepted values (case-insensitive): `true`, `1`, `on` (enable) and `false`, `0`, `off` (disable). Empty or unrecognized values in `config.yml` fail with a parse error.
+- Precedence: nonempty `TASKS_TERMINAL_STATUS` > `terminal.status` in `config.yml` > default (`true`). `TASKS_TERMINAL_STATUS` accepts the same boolean values (empty or unset falls back to `config.yml`; an invalid nonempty value fails with an error).
+- `tasks config` renders `terminal.status` (normalized to `true` or `false`) only when explicitly set in `config.yml`.
+- Enabling terminal status never bypasses the command and terminal gating above.
