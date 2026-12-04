@@ -497,15 +497,58 @@ func TestWorkingTopicsSkipsStorageAndInspectsArchiveAndFlags(t *testing.T) {
 func TestWorkingTopicsWideStoreFallbackPreservesStorageExclusionAndFlags(t *testing.T) {
 	t.Parallel()
 	repo := emptyRepository(t)
-	if err := repo.SetLocalConfig("user.name", signature.Name); err != nil {
-		t.Fatal(err)
-	}
-	if err := repo.SetLocalConfig("user.email", signature.Email); err != nil {
-		t.Fatal(err)
-	}
-	gittest.SeedLocalTasks(t, repo, "")
 
-	const ticketCount = 80
+	const (
+		rootTicketCount = 66
+		archivedTicket  = rootTicketCount + 1
+	)
+	archivedBlob, err := repo.WriteBlob([]byte(fmt.Sprintf("# EXAMPLE-%d: Ticket %d\n\nStatus: open\nTopic: topic-%d\n", archivedTicket, archivedTicket, archivedTicket)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bucketTree, err := repo.WriteTree([]git.TreeEntry{{
+		Name: fmt.Sprintf("EXAMPLE-%d Ticket %d.md", archivedTicket, archivedTicket),
+		ID:   archivedBlob,
+		Mode: 0100644,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	archiveTree, err := repo.WriteTree([]git.TreeEntry{{
+		Name: "0",
+		ID:   bucketTree,
+		Mode: 0040000,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootEntries := make([]git.TreeEntry, 0, rootTicketCount+1)
+	for i := 1; i <= rootTicketCount; i++ {
+		blob, err := repo.WriteBlob([]byte(fmt.Sprintf("# EXAMPLE-%d: Ticket %d\n\nStatus: open\nTopic: topic-%d\n", i, i, i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rootEntries = append(rootEntries, git.TreeEntry{
+			Name: fmt.Sprintf("EXAMPLE-%d Ticket %d.md", i, i),
+			ID:   blob,
+			Mode: 0100644,
+		})
+	}
+	rootEntries = append(rootEntries, git.TreeEntry{
+		Name: "archive",
+		ID:   archiveTree,
+		Mode: 0040000,
+	})
+	rootTree, err := repo.WriteTree(rootEntries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit, err := repo.WriteCommit(rootTree, nil, signature, signature, "seed wide tickets\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gittest.PublishRef(t, repo, Branch, commit, git.ID{})
+
 	var tasksPath string
 	withSession(t, repo, func(session *Session) {
 		opened, err := session.Ensure()
@@ -514,18 +557,6 @@ func TestWorkingTopicsWideStoreFallbackPreservesStorageExclusionAndFlags(t *test
 		}
 		tasksPath = opened.Path
 		opened.Close()
-
-		files := make(map[string][]byte, ticketCount)
-		for i := 1; i <= ticketCount; i++ {
-			name := fmt.Sprintf("EXAMPLE-%d Ticket %d.md", i, i)
-			files[name] = []byte(fmt.Sprintf("# EXAMPLE-%d: Ticket %d\n\nStatus: open\nTopic: topic-%d\n", i, i, i))
-		}
-		if _, err := session.CommitFiles(files, CommitOptions{Signature: signature, Message: "seed wide tickets"}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := session.MoveTasks("EXAMPLE", []int{ticketCount}, true); err != nil {
-			t.Fatal(err)
-		}
 	})
 
 	tasks, err := Inspect(repo, "EXAMPLE")
@@ -558,10 +589,10 @@ func TestWorkingTopicsWideStoreFallbackPreservesStorageExclusionAndFlags(t *test
 	testutil.WriteFile(t, dirtyPath, []byte("# EXAMPLE-5: Ticket 5\n\nStatus: open\nTopic: topic-5-dirty\n"))
 	untrackedPath := filepath.Join(tasksPath, "EXAMPLE-200 Untracked.md")
 	testutil.WriteFile(t, untrackedPath, []byte("# EXAMPLE-200: Untracked\n\nStatus: open\nTopic: topic-200\n"))
-	archivedRel := fmt.Sprintf("archive/0/EXAMPLE-%d Ticket %d.md", ticketCount, ticketCount)
+	archivedRel := fmt.Sprintf("archive/0/EXAMPLE-%d Ticket %d.md", archivedTicket, archivedTicket)
 	archivedPath := filepath.Join(tasksPath, filepath.FromSlash(archivedRel))
 	gittest.SetAssumeValid(t, tasks.Repository, archivedRel, true)
-	testutil.WriteFile(t, archivedPath, []byte(fmt.Sprintf("# EXAMPLE-%d: Ticket %d\n\nStatus: open\nTopic: topic-archived-assume\n", ticketCount, ticketCount)))
+	testutil.WriteFile(t, archivedPath, []byte(fmt.Sprintf("# EXAMPLE-%d: Ticket %d\n\nStatus: open\nTopic: topic-archived-assume\n", archivedTicket, archivedTicket)))
 
 	working, reads, err = tasks.workingTopics()
 	if err != nil {
@@ -570,7 +601,7 @@ func TestWorkingTopicsWideStoreFallbackPreservesStorageExclusionAndFlags(t *test
 	want := map[string]string{
 		"topic-5-dirty":         "EXAMPLE-5",
 		"topic-200":             "EXAMPLE-200",
-		"topic-archived-assume": fmt.Sprintf("EXAMPLE-%d", ticketCount),
+		"topic-archived-assume": fmt.Sprintf("EXAMPLE-%d", archivedTicket),
 	}
 	if reads != 3 || !reflect.DeepEqual(working, want) {
 		t.Fatalf("dirty wide workingTopics = %v (reads=%d), want %v (reads=3)", working, reads, want)
