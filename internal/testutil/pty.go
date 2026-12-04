@@ -9,10 +9,16 @@ package testutil
 #include <pty.h>
 #endif
 #include <errno.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 static int task_openpty(int *master, int *slave, unsigned short columns) {
  struct winsize size = {.ws_col = columns};
  if (openpty(master, slave, NULL, NULL, columns ? &size : NULL) < 0) return errno;
+ return 0;
+}
+static int task_setptycolumns(int fd, unsigned short columns) {
+ struct winsize size = {.ws_col = columns};
+ if (ioctl(fd, TIOCSWINSZ, &size) < 0) return errno;
  return 0;
 }
 */
@@ -58,6 +64,24 @@ func OpenPTYWithWidth(columns uint16) (*os.File, *os.File, error) {
 		return nil, nil, err
 	}
 	return os.NewFile(uintptr(master), "pty master"), os.NewFile(uintptr(slave), "pty slave"), nil
+}
+
+// SetPTYColumns updates a PTY descriptor's column width via TIOCSWINSZ without
+// disturbing non-blocking mode on the Go file descriptor.
+func SetPTYColumns(file *os.File, columns uint16) error {
+	raw, err := file.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var ioctlErr error
+	if err := raw.Control(func(fd uintptr) {
+		if code := C.task_setptycolumns(C.int(fd), C.ushort(columns)); code != 0 {
+			ioctlErr = syscall.Errno(code)
+		}
+	}); err != nil {
+		return err
+	}
+	return ioctlErr
 }
 
 // ClosePTY closes the master before the slave. On Darwin, closing the slave

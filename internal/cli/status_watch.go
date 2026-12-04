@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -468,7 +469,15 @@ func renderWatchLines(p presentation, prefix store.Prefix, columns int, snapshot
 		if len(meta) > 0 {
 			status = fmt.Sprintf("%s (%s)", status, strings.Join(meta, ", "))
 		}
-		lines = append(lines, fmt.Sprintf("%s  %s  %s", p.paint(prefix.ID(task.info.Number), "4"), status, p.paint(task.info.Title, "3")))
+		headline := fmt.Sprintf("%s  %s", p.paint(prefix.ID(task.info.Number), "4"), status)
+		title := p.inline(task.info.Title)
+		if columns > 0 {
+			title = ellipsize(title, columns-uniseg.StringWidth(terminal.Plain(headline))-len("  "))
+		}
+		if title != "" {
+			headline += "  " + p.paint(title, "3")
+		}
+		lines = append(lines, headline)
 		if task.info.Worktree != "" {
 			lines = append(lines, "  Checkout: "+p.inline(task.info.Worktree))
 		}
@@ -586,8 +595,9 @@ func (w *watchProgramStatus) close() {
 }
 
 type watchOptions struct {
-	scope map[int]struct{}
-	done  <-chan struct{}
+	scope   map[int]struct{}
+	done    <-chan struct{}
+	resized <-chan os.Signal
 }
 
 func watchStatus(ctx context.Context, directory string, inspector statusInspector, prefix store.Prefix, streams IO, clock watchClock, programStatus *terminal.ProgramStatus) error {
@@ -626,12 +636,21 @@ func watchStatusWithOptions(ctx context.Context, directory string, inspector sta
 	stateCache := newWatchStateCacheWithScope(directory, opts.scope)
 	defer stateCache.close()
 
+	resized := opts.resized
+	if resized == nil && terminal.IsTerminal(streams.Out) {
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGWINCH)
+		defer signal.Stop(ch)
+		resized = ch
+	}
+
 	p := streams.presentation(streams.Out)
 	var lastFrame string
 	var snapshot watchSnapshot
 	var lastPoll time.Time
 	first := true
 	pollDue := true
+	forceRedraw := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -661,7 +680,7 @@ func watchStatusWithOptions(ctx context.Context, directory string, inspector sta
 			polled = true
 		}
 		frame := formatWatchFrame(renderWatchLines(p, prefix, terminal.Columns(streams.Out), snapshot, now))
-		if frame != lastFrame {
+		if forceRedraw || frame != lastFrame {
 			if _, err := io.WriteString(streams.Out, frame); err != nil {
 				if errors.Is(err, syscall.EPIPE) {
 					return nil
@@ -669,6 +688,7 @@ func watchStatusWithOptions(ctx context.Context, directory string, inspector sta
 				return err
 			}
 			lastFrame = frame
+			forceRedraw = false
 		}
 		if polled {
 			statusTracker.observe(snapshot)
@@ -686,6 +706,10 @@ func watchStatusWithOptions(ctx context.Context, directory string, inspector sta
 				return err
 			}
 			return nil
+		case <-resized:
+			stop()
+			pollDue = false
+			forceRedraw = true
 		case <-ch:
 			stop()
 		}

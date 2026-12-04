@@ -152,3 +152,29 @@ func TestCapturePTYReportsPrematureSlaveClose(t *testing.T) {
 		t.Fatalf("CapturePTY fatal = %q, want capture PTY error", stub.fatalMsg)
 	}
 }
+
+func TestSetPTYColumns(t *testing.T) {
+	t.Parallel()
+	master, slave, err := OpenPTYWithWidth(80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ClosePTY(master, slave)
+
+	if err := SetPTYColumns(master, 42); err != nil {
+		t.Fatalf("SetPTYColumns(master, 42): %v", err)
+	}
+	if err := SetPTYColumns(slave, 100); err != nil {
+		t.Fatalf("SetPTYColumns(slave, 100): %v", err)
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	if err := SetPTYColumns(w, 80); err == nil {
+		t.Fatal("SetPTYColumns on pipe unexpectedly succeeded")
+	}
+}

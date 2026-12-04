@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rivo/uniseg"
+
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/store"
@@ -2793,5 +2795,336 @@ func TestStatusWatchProgramStatusGating(t *testing.T) {
 				}
 			}
 		})
+	})
+}
+
+func TestRenderWatchLinesTitleEllipsis(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 4, 1, 10, 5, 0, 0, time.UTC)
+
+	t.Run("widths-boundaries-styling-and-unicode", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name    string
+			styled  bool
+			columns int
+			task    watchedTask
+			want    string
+		}{
+			{
+				name:    "unknown-width-does-not-ellipsize",
+				styled:  false,
+				columns: 0,
+				task: watchedTask{
+					info: taskActivity{Number: 1, Title: "A very long task title that should not be truncated when width is unknown", Status: "active"},
+				},
+				want: "EX-1  active  A very long task title that should not be truncated when width is unknown",
+			},
+			{
+				name:    "exact-fit-not-ellipsized",
+				styled:  false,
+				columns: 25,
+				task: watchedTask{
+					// "EX-1  active  Active task" is 25 columns.
+					info: taskActivity{Number: 1, Title: "Active task", Status: "active"},
+				},
+				want: "EX-1  active  Active task",
+			},
+			{
+				name:    "overflow-by-one-ellipsized-plain",
+				styled:  false,
+				columns: 24,
+				task: watchedTask{
+					info: taskActivity{Number: 1, Title: "Active task", Status: "active"},
+				},
+				want: "EX-1  active  Active ta…",
+			},
+			{
+				name:    "overflow-styled-ignores-ansi-width",
+				styled:  true,
+				columns: 24,
+				task: watchedTask{
+					info: taskActivity{Number: 1, Title: "Active task", Status: "active"},
+				},
+				want: "\x1b[4mEX-1\x1b[0m  \x1b[36mactive\x1b[0m  \x1b[3mActive ta…\x1b[0m",
+			},
+			{
+				name:    "accounts-for-elapsed-and-pid-metadata",
+				styled:  true,
+				columns: 45,
+				task: watchedTask{
+					// Plain prefix: "EX-12  active (2m5s, pid 12345)  " = 33 cols -> 12 cols left.
+					info:       taskActivity{Number: 12, Title: "Ellipsize long task titles cleanly", Status: "active", PID: 12345},
+					elapsed:    2*time.Minute + 5*time.Second,
+					hasElapsed: true,
+				},
+				want: "\x1b[4mEX-12\x1b[0m  \x1b[36mactive\x1b[0m (2m5s, pid 12345)  \x1b[3mEllipsize l…\x1b[0m",
+			},
+			{
+				name:    "sanitizes-controls-before-measuring-and-ellipsizing",
+				styled:  false,
+				columns: 26,
+				task: watchedTask{
+					// Plain prefix: "EX-1  active  " = 14 cols -> 12 cols left.
+					// Sanitized title: "Long red title here" -> "Long red ti…" (12 cols).
+					info: taskActivity{Number: 1, Title: "Long \x1b[31mred\x1b[0m title\r\n here", Status: "active"},
+				},
+				want: "EX-1  active  Long red ti…",
+			},
+			{
+				name:    "wide-cjk-characters-respect-display-columns",
+				styled:  false,
+				columns: 19,
+				task: watchedTask{
+					// Plain prefix: "EX-1  active  " = 14 cols -> 5 cols left -> "界界…" (2+2+1 = 5 cols).
+					info: taskActivity{Number: 1, Title: "界界界 Review the feature", Status: "active"},
+				},
+				want: "EX-1  active  界界…",
+			},
+			{
+				name:    "emoji-zwj-grapheme-not-split",
+				styled:  false,
+				columns: 17,
+				task: watchedTask{
+					// Plain prefix: "EX-1  active  " = 14 cols -> 3 cols left -> "👩‍💻…" (2+1 = 3 cols).
+					info: taskActivity{Number: 1, Title: "👩‍💻 Implement watch resize", Status: "active"},
+				},
+				want: "EX-1  active  👩‍💻…",
+			},
+			{
+				name:    "emoji-zwj-too-narrow-falls-back-to-ellipsis",
+				styled:  false,
+				columns: 16,
+				task: watchedTask{
+					// Plain prefix: "EX-1  active  " = 14 cols -> 2 cols left; emoji is 2 cols leaving no room for ellipsis -> "…".
+					info: taskActivity{Number: 1, Title: "👩‍💻 Implement watch resize", Status: "active"},
+				},
+				want: "EX-1  active  …",
+			},
+			{
+				name:    "combining-mark-cluster-not-split",
+				styled:  false,
+				columns: 16,
+				task: watchedTask{
+					// Plain prefix: "EX-1  active  " = 14 cols -> 2 cols left -> "e\u0301…" (1+1 = 2 cols).
+					info: taskActivity{Number: 1, Title: "e\u0301 test long title", Status: "active"},
+				},
+				want: "EX-1  active  e\u0301…",
+			},
+			{
+				name:    "one-column-left-for-title-renders-ellipsis",
+				styled:  true,
+				columns: 15,
+				task: watchedTask{
+					// Plain prefix: "EX-1  active  " = 14 cols -> 1 col left.
+					info: taskActivity{Number: 1, Title: "Long title", Status: "active"},
+				},
+				want: "\x1b[4mEX-1\x1b[0m  \x1b[36mactive\x1b[0m  \x1b[3m…\x1b[0m",
+			},
+			{
+				name:    "zero-columns-left-omits-separator-and-title",
+				styled:  false,
+				columns: 14,
+				task: watchedTask{
+					// Plain prefix: "EX-1  active  " = 14 cols -> 0 cols left.
+					info: taskActivity{Number: 1, Title: "Long title", Status: "active"},
+				},
+				want: "EX-1  active",
+			},
+			{
+				name:    "negative-columns-left-omits-separator-and-title",
+				styled:  true,
+				columns: 10,
+				task: watchedTask{
+					info: taskActivity{Number: 1, Title: "Long title", Status: "active"},
+				},
+				want: "\x1b[4mEX-1\x1b[0m  \x1b[36mactive\x1b[0m",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				p := presentation{interactive: true, styled: tc.styled}
+				lines := renderWatchLines(p, store.Prefix("EX"), tc.columns, watchSnapshot{tasks: []watchedTask{tc.task}}, now)
+				if len(lines) != 1 {
+					t.Fatalf("got %d lines %q, want 1", len(lines), lines)
+				}
+				if lines[0] != tc.want {
+					t.Fatalf("headline = %q, want %q", lines[0], tc.want)
+				}
+				if tc.columns > 0 && tc.columns >= len("EX-1  active") {
+					if width := uniseg.StringWidth(terminal.Plain(lines[0])); width > tc.columns {
+						t.Fatalf("visible width = %d > columns %d for %q", width, tc.columns, lines[0])
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestWatchStatusLiveTerminalResize(t *testing.T) {
+	t.Parallel()
+	const longTitle = "Ellipsize long task titles dynamically based on live terminal width"
+	repo, root := fixture(t)
+	run(t, root, "create", longTitle, "--body", "requirements")
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := stateDirectory(paths)
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := state.TryLock(runLockPath(directory, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lock.Close() })
+
+	// Non-watch `tasks status` on a narrow PTY must NOT ellipsize long titles.
+	t.Run("non-watch-status-preserves-full-title-on-narrow-pty", func(t *testing.T) {
+		t.Parallel()
+		slave, readTTY := testutil.CapturePTY(t, 45)
+		var diag bytes.Buffer
+		err := Run(context.Background(), root, []string{"status"}, IO{
+			In:  slave,
+			Out: slave,
+			Err: &diag,
+			Env: testutil.EnvWithOverrides(nil, "TERM=xterm", "NO_COLOR=1"),
+		})
+		got := readTTY()
+		if err != nil || diag.Len() != 0 {
+			t.Fatalf("status err=%v diag=%q", err, diag.String())
+		}
+		if !strings.Contains(got, "EXAMPLE-1  active  "+longTitle) {
+			t.Fatalf("non-watch status unexpectedly ellipsized title:\n%q", got)
+		}
+	})
+
+	// Watch mode wakes immediately on resize signals without polling state,
+	// re-reads terminal.Columns live, and forces a redraw even if the frame is
+	// unchanged.
+	t.Run("watch-redraws-immediately-on-resize-signal", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		framesSeen := make(chan int, 16)
+		var lastCount int
+		slave, readTTY := testutil.CapturePTYWithObserver(t, 45, func(output string) {
+			if c := strings.Count(output, "\x1b[?2026h\x1b[H"); c > lastCount {
+				lastCount = c
+				select {
+				case framesSeen <- c:
+				default:
+				}
+			}
+		})
+
+		var inspectCalls int
+		inspector := funcStatusInspector(func(prefix store.Prefix) (*store.Store, error) {
+			inspectCalls++
+			return store.Inspect(repo, prefix)
+		})
+
+		resized := make(chan os.Signal, 1)
+		// Block timer ticks forever so every subsequent frame proves resize-driven wakeup.
+		now := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+		clock := watchClock{
+			now: func() time.Time { return now },
+			after: func(time.Duration) (<-chan time.Time, func()) {
+				return make(chan time.Time), func() {}
+			},
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- watchStatusWithOptions(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{
+				In:  slave,
+				Out: slave,
+				Env: testutil.EnvWithOverrides(nil, "TERM=xterm", "NO_COLOR="),
+			}, clock, nil, watchOptions{resized: resized})
+		}()
+
+		waitForFrame := func(want int) {
+			t.Helper()
+			for {
+				select {
+				case n := <-framesSeen:
+					if n >= want {
+						return
+					}
+				case <-ctx.Done():
+					t.Fatalf("timed out waiting for watch frame %d", want)
+				}
+			}
+		}
+
+		// Frame 1 at 45 columns (narrow).
+		waitForFrame(1)
+
+		// Widen to 120 columns and signal resize -> Frame 2 (full title).
+		if err := testutil.SetPTYColumns(slave, 120); err != nil {
+			t.Fatal(err)
+		}
+		resized <- syscall.SIGWINCH
+		waitForFrame(2)
+
+		// Narrow to 35 columns and signal resize -> Frame 3 (tighter ellipsis).
+		if err := testutil.SetPTYColumns(slave, 35); err != nil {
+			t.Fatal(err)
+		}
+		resized <- syscall.SIGWINCH
+		waitForFrame(3)
+
+		// Same width (35 columns) + resize signal -> Frame 4 (forced redraw).
+		resized <- syscall.SIGWINCH
+		waitForFrame(4)
+
+		cancel()
+		err := <-done
+		got := readTTY()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("watchStatusWithOptions err = %v, want context.Canceled", err)
+		}
+		if inspectCalls != 1 {
+			t.Fatalf("inspectCalls = %d, want 1 (resize should not force extra state polls)", inspectCalls)
+		}
+
+		parts := strings.Split(got, "\x1b[?2026h\x1b[H")
+		if len(parts)-1 != 4 {
+			t.Fatalf("got %d frames, want 4:\n%q", len(parts)-1, got)
+		}
+		firstLine := func(frame string) string {
+			line := strings.SplitN(frame, "\x1b[K", 2)[0]
+			return terminal.Plain(line)
+		}
+
+		line1 := firstLine(parts[1])
+		if !strings.HasSuffix(line1, "…") || uniseg.StringWidth(line1) > 45 {
+			t.Errorf("frame 1 (45 cols) = %q (width %d)", line1, uniseg.StringWidth(line1))
+		}
+		if !strings.Contains(parts[1], "\x1b[3mEllipsize") || !strings.Contains(parts[1], "…\x1b[0m") {
+			t.Errorf("frame 1 missing styled ellipsized title:\n%q", parts[1])
+		}
+
+		line2 := firstLine(parts[2])
+		if line2 != "EXAMPLE-1  active  "+longTitle {
+			t.Errorf("frame 2 (120 cols) = %q, want full title", line2)
+		}
+
+		line3 := firstLine(parts[3])
+		if !strings.HasSuffix(line3, "…") || uniseg.StringWidth(line3) > 35 {
+			t.Errorf("frame 3 (35 cols) = %q (width %d)", line3, uniseg.StringWidth(line3))
+		}
+		if uniseg.StringWidth(line3) >= uniseg.StringWidth(line1) {
+			t.Errorf("frame 3 (%q) was not narrower than frame 1 (%q)", line3, line1)
+		}
+
+		line4 := firstLine(parts[4])
+		if line4 != line3 {
+			t.Errorf("frame 4 (same width redraw) = %q, want %q", line4, line3)
+		}
 	})
 }
