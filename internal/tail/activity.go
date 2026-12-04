@@ -140,14 +140,6 @@ func (t *ActivityTracker) Poll(now time.Time) (Activity, bool, error) {
 	return t.activity, t.hasActivity, nil
 }
 
-// Activity returns the latest tracked activity without reading from disk.
-func (t *ActivityTracker) Activity() (Activity, bool) {
-	if t == nil {
-		return Activity{}, false
-	}
-	return t.activity, t.hasActivity
-}
-
 // apply updates the tracked activity from a single decoded session record.
 func (t *ActivityTracker) apply(raw any, fallback time.Time) {
 	entry, ok := raw.(map[string]any)

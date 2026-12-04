@@ -34,7 +34,7 @@ func TestActivityTrackerEntries(t *testing.T) {
 
 	assertActivity := func(t *testing.T, tracker *ActivityTracker, wantDesc string, wantAt time.Time) {
 		t.Helper()
-		got, ok := tracker.Activity()
+		got, ok := tracker.activity, tracker.hasActivity
 		if !ok {
 			t.Fatalf("expected activity %q, got none", wantDesc)
 		}
@@ -419,7 +419,7 @@ func TestActivityTrackerPollMatchesApply(t *testing.T) {
 		if raw, decErr := decode([]byte(line + "\n")); decErr == nil {
 			applyTracker.apply(raw, fallback)
 		}
-		wantAct, wantOK := applyTracker.Activity()
+		wantAct, wantOK := applyTracker.activity, applyTracker.hasActivity
 
 		if gotOK != wantOK || gotAct.Description != wantAct.Description || !gotAct.At.Equal(wantAct.At) {
 			preview := line
@@ -441,9 +441,9 @@ func TestActivityTrackerPollMatchesApply(t *testing.T) {
 		t.Fatalf("idle pending buffer retained %d bytes (> %d)", cap(pollTracker.pending), scanBufferSize)
 	}
 
-	final, ok := pollTracker.Activity()
-	if !ok || final.Description != "survived" || !final.At.Equal(t0.Add(60*time.Second)) {
-		t.Fatalf("final activity = (%+v, %v)", final, ok)
+	final, ok, err := pollTracker.Poll(t0)
+	if err != nil || !ok || final.Description != "survived" || !final.At.Equal(t0.Add(60*time.Second)) {
+		t.Fatalf("final activity = (%+v, %v, %v)", final, ok, err)
 	}
 }
 
@@ -815,7 +815,7 @@ func BenchmarkActivityTrackerPollLargeSession(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
-			act, ok := tracker.Activity()
+			act, ok := tracker.activity, tracker.hasActivity
 			if !ok || act.Description != "All checks passed." {
 				file.Close()
 				b.Fatalf("apply = (%+v, %v)", act, ok)
