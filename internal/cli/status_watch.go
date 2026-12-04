@@ -215,10 +215,6 @@ type watchStateCache struct {
 	now        func() time.Time
 }
 
-func newWatchStateCache(directory string) *watchStateCache {
-	return newWatchStateCacheWithScope(directory, nil)
-}
-
 func newWatchStateCacheWithScope(directory string, scope map[int]struct{}) *watchStateCache {
 	return &watchStateCache{
 		directory: directory,
