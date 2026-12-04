@@ -163,7 +163,7 @@ func TestTicketSnapshotScansEachTouchedDirectoryOnce(t *testing.T) {
 	// Read 20 tickets spanning root, archive/0, and archive/1000 (not archive/2000).
 	targets := []int{1, 2, 3, 4, 5, 11, 12, 13, 14, 15, 1001, 1002, 1003, 1006, 1007, 1008}
 	for _, n := range targets {
-		got, err := snap.read("EXAMPLE", n, true, false)
+		got, err := snap.read("EXAMPLE", n)
 		if err != nil {
 			t.Fatalf("snap.read(%d): %v", n, err)
 		}
@@ -198,7 +198,7 @@ func TestTicketSnapshotScansEachTouchedDirectoryOnce(t *testing.T) {
 		t.Fatalf("readWorking on archived ticket = %v", err)
 	}
 	// Missing ticket returns ErrTaskNotFound without extra scans for bucket 0.
-	if _, err := snap.read("EXAMPLE", 999, true, false); !errors.Is(err, ErrTaskNotFound) {
+	if _, err := snap.read("EXAMPLE", 999); !errors.Is(err, ErrTaskNotFound) {
 		t.Fatalf("read missing ticket = %v, want ErrTaskNotFound", err)
 	}
 	if snap.workingScans != 3 || snap.committedScans != 3 {
@@ -211,7 +211,7 @@ func TestTicketSnapshotScansEachTouchedDirectoryOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	freshSnap := tasks.TicketSnapshot(head.ID)
-	if _, err := freshSnap.read("EXAMPLE", 1, true, false); err == nil || !strings.Contains(err.Error(), "missing from the shared checkout") {
+	if _, err := freshSnap.read("EXAMPLE", 1); err == nil || !strings.Contains(err.Error(), "missing from the shared checkout") {
 		t.Fatalf("expected missing-checkout error, got %v", err)
 	}
 }
@@ -500,7 +500,7 @@ func TestArchiveMovesTreeEditsReusesSnapshotAndFallback(t *testing.T) {
 	}
 	snap := tasks.TicketSnapshot(head.ID)
 	for _, n := range []int{1, 2, 1001} {
-		if _, err := snap.read("EXAMPLE", n, true, false); err != nil {
+		if _, err := snap.read("EXAMPLE", n); err != nil {
 			t.Fatalf("snap.read(%d): %v", n, err)
 		}
 	}

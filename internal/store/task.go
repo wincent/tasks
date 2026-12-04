@@ -840,26 +840,11 @@ func (s *TicketSnapshot) dir(dir string, committed bool) (*dirIndex, error) {
 // Read locates an explicit task number using the cached directory and tree
 // indexes, preserving Store.Read's missing-committed-record checks and errors.
 func (s *TicketSnapshot) Read(number int) (Task, error) {
-	return s.read(s.store.Prefix, number, true, false)
+	return s.read(s.store.Prefix, number)
 }
 
-// ReadForDisplay locates an explicit task number for display using the cached
-// directory and tree indexes.
-func (s *TicketSnapshot) ReadForDisplay(number int) (Task, error) {
-	return s.read(s.store.Prefix, number, true, true)
-}
-
-// ReadWorking resolves an unarchived task using the cached directory and tree
-// indexes.
-func (s *TicketSnapshot) ReadWorking(number int) (Task, error) {
-	return s.readWorking(s.store.Prefix, number)
-}
-
-func (s *TicketSnapshot) read(prefix Prefix, number int, includeArchived, forDisplay bool) (Task, error) {
-	dirs := []string{""}
-	if includeArchived {
-		dirs = append(dirs, archiveBucket(number))
-	}
+func (s *TicketSnapshot) read(prefix Prefix, number int) (Task, error) {
+	dirs := []string{"", archiveBucket(number)}
 	key := ticketKey{prefix: prefix, number: number}
 	var selected []taskEntry
 	for _, dir := range dirs {
@@ -870,7 +855,7 @@ func (s *TicketSnapshot) read(prefix Prefix, number int, includeArchived, forDis
 		selected = append(selected, idx.byTicket[key]...)
 	}
 	missing := ""
-	if !s.store.prospective && (!forDisplay || len(selected) == 0) {
+	if !s.store.prospective {
 		for _, dir := range dirs {
 			idx, err := s.dir(dir, true)
 			if err != nil {
@@ -887,7 +872,7 @@ func (s *TicketSnapshot) read(prefix Prefix, number int, includeArchived, forDis
 }
 
 func (s *TicketSnapshot) readWorking(prefix Prefix, number int) (Task, error) {
-	task, err := s.read(prefix, number, true, false)
+	task, err := s.read(prefix, number)
 	if err == nil && task.Archived {
 		return Task{}, fmt.Errorf("%s is archived; run 'tasks unarchive %s' first", task.ID(), task.ID())
 	}

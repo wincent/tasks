@@ -1205,16 +1205,10 @@ func TestReadAndSnapshotErrorParity(t *testing.T) {
 				t.Fatalf("Read(%d) mismatch:\n direct = (%+v, %v)\n snap   = (%+v, %v)", n, gotDirect, errDirect, gotSnap, errSnap)
 			}
 
-			gotDispDirect, errDispDirect := tasks.ReadForDisplay(n)
-			gotDispSnap, errDispSnap := snap.ReadForDisplay(n)
-			if !reflect.DeepEqual(gotDispDirect, gotDispSnap) || (errDispDirect == nil) != (errDispSnap == nil) || (errDispDirect != nil && errDispDirect.Error() != errDispSnap.Error()) {
-				t.Fatalf("ReadForDisplay(%d) mismatch:\n direct = (%+v, %v)\n snap   = (%+v, %v)", n, gotDispDirect, errDispDirect, gotDispSnap, errDispSnap)
-			}
-
 			gotWorkDirect, errWorkDirect := tasks.ReadWorking(n)
-			gotWorkSnap, errWorkSnap := snap.ReadWorking(n)
+			gotWorkSnap, errWorkSnap := snap.readWorking(tasks.Prefix, n)
 			if !reflect.DeepEqual(gotWorkDirect, gotWorkSnap) || (errWorkDirect == nil) != (errWorkSnap == nil) || (errWorkDirect != nil && errWorkDirect.Error() != errWorkSnap.Error()) {
-				t.Fatalf("ReadWorking(%d) mismatch:\n direct = (%+v, %v)\n snap   = (%+v, %v)", n, gotWorkDirect, errWorkDirect, gotWorkSnap, errWorkSnap)
+				t.Fatalf("readWorking(%d) mismatch:\n direct = (%+v, %v)\n snap   = (%+v, %v)", n, gotWorkDirect, errWorkDirect, gotWorkSnap, errWorkSnap)
 			}
 		}
 
