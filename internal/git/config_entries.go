@@ -83,6 +83,9 @@ func (r *Repository) BranchConfigurationEntries(branch string) ([]ConfigurationE
 
 // ConfigurationBool parses one copied entry without reopening configuration.
 func ConfigurationBool(entry ConfigurationEntry) (bool, error) {
+	if err := initialize(); err != nil {
+		return false, err
+	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	var value *C.char
