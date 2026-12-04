@@ -1,6 +1,6 @@
 # TASKS-290: Resolve default_target_branch at pinned refs/heads/tasks commits
 
-Status: open
+Status: active
 
 ## Description
 
