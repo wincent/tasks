@@ -119,6 +119,20 @@ func expectRef(t *testing.T, r *Repository, name string, want ID) {
 	}
 }
 
+func assertCleanRepo(t *testing.T, r *Repository) {
+	t.Helper()
+	changes, err := r.Status(false)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if len(changes) != 0 {
+		t.Fatalf("worktree is dirty: %+v", changes)
+	}
+	if err := r.RequireIdle(); err != nil {
+		t.Fatalf("RequireIdle: %v", err)
+	}
+}
+
 func parseTestID(t *testing.T, value string) ID {
 	t.Helper()
 	var id ID
