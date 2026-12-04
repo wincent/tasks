@@ -1,5 +1,10 @@
 # Changes
 
+## v0.10.0 — 2026-12-04
+
+- feat: ellipsize long task titles to fit the terminal width in `tasks status --watch` (and the foreground `tasks run --parallel` live view), leaving non-watch `tasks status` output unwrapped.
+- feat: abbreviate home directory paths to `~` for `Checkout:` and `Session:` lines in `tasks status`, `tasks status --watch`, and the foreground `tasks run --parallel` live view (leaving `tasks status --json` paths unchanged).
+
 ## v0.9.0 — 2026-12-04
 
 - feat: add `--parallel` to `tasks run` to run multiple tasks concurrently (eg. `tasks run 12 13 --parallel`). In the foreground, it shows a live view of just those tasks on interactive terminals and prints a per-task summary when they finish. Combine with `--no-merge` to keep the work for review.
