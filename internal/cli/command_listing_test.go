@@ -501,47 +501,25 @@ func TestListingScopesStatusAndSkipsStatusWhenEmpty(t *testing.T) {
 func TestListWideSelectionPreservesMarkersAndStorageExclusion(t *testing.T) {
 	t.Parallel()
 	repo, root := fixture(t)
-	run(t, root, "create", "Seed", "--body", "seed")
-
-	tasks, err := store.Open(repo)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tasks.Close()
 
 	// Seed > 64 root tasks and > 64 archived tasks so both root-only and
 	// archived listings exercise the wide StatusPaths fallback.
 	const wideCount = 70
-	files := make(map[string][]byte, wideCount*2)
-	archiveNumbers := make([]int, 0, wideCount)
+	files := make(map[string]string, wideCount*2+1)
+	files["EXAMPLE-1 Seed.md"] = "# EXAMPLE-1: Seed\n\nStatus: open\n\n## Description\n\nseed\n"
 	for i := 2; i <= wideCount+1; i++ {
 		name := fmt.Sprintf("EXAMPLE-%d Open %d.md", i, i)
-		files[name] = []byte(fmt.Sprintf("# EXAMPLE-%d: Open %d\n\nStatus: open\n", i, i))
+		files[name] = fmt.Sprintf("# EXAMPLE-%d: Open %d\n\nStatus: open\n", i, i)
 	}
 	for i := 100; i < 100+wideCount; i++ {
-		name := fmt.Sprintf("EXAMPLE-%d Archived %d.md", i, i)
-		files[name] = []byte(fmt.Sprintf("# EXAMPLE-%d: Archived %d\n\nStatus: closed\n", i, i))
-		archiveNumbers = append(archiveNumbers, i)
+		name := fmt.Sprintf("archive/0/EXAMPLE-%d Archived %d.md", i, i)
+		files[name] = fmt.Sprintf("# EXAMPLE-%d: Archived %d\n\nStatus: closed\n", i, i)
 	}
-	session, err := store.Begin(context.Background(), repo)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := session.CommitFiles(files, store.CommitOptions{
-		Signature: git.Signature{Name: "Test User", Email: "test@example.com"},
-		Message:   "seed wide listing tasks",
-	}); err != nil {
-		session.Close()
-		t.Fatal(err)
-	}
-	if _, err := session.MoveTasks("EXAMPLE", archiveNumbers, true); err != nil {
-		session.Close()
-		t.Fatal(err)
-	}
-	session.Close()
+	seedTaskTexts(t, repo, files)
+	tasksDir := strings.TrimSpace(run(t, root, "init"))
 
-	storageSecret := filepath.Join(tasks.Path, "storage", "EXAMPLE-1", "secret")
-	archiveSecret := filepath.Join(tasks.Path, "archive", "1000")
+	storageSecret := filepath.Join(tasksDir, "storage", "EXAMPLE-1", "secret")
+	archiveSecret := filepath.Join(tasksDir, "archive", "1000")
 	for _, dir := range []string{storageSecret, archiveSecret} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
@@ -550,11 +528,11 @@ func TestListWideSelectionPreservesMarkersAndStorageExclusion(t *testing.T) {
 	}
 	testutil.RequireUnreadableDir(t, storageSecret, archiveSecret)
 
-	dirtyRoot := filepath.Join(tasks.Path, "EXAMPLE-5 Open 5.md")
+	dirtyRoot := filepath.Join(tasksDir, "EXAMPLE-5 Open 5.md")
 	testutil.WriteFile(t, dirtyRoot, []byte(string(testutil.ReadFile(t, dirtyRoot))+"\nlocal edit\n"))
-	untrackedRoot := filepath.Join(tasks.Path, "EXAMPLE-500 Untracked.md")
+	untrackedRoot := filepath.Join(tasksDir, "EXAMPLE-500 Untracked.md")
 	testutil.WriteFile(t, untrackedRoot, []byte("# EXAMPLE-500: Untracked\n\nStatus: open\n"))
-	dirtyArchived := filepath.Join(tasks.Path, "archive", "0", "EXAMPLE-105 Archived 105.md")
+	dirtyArchived := filepath.Join(tasksDir, "archive", "0", "EXAMPLE-105 Archived 105.md")
 	testutil.WriteFile(t, dirtyArchived, []byte(string(testutil.ReadFile(t, dirtyArchived))+"\narchived edit\n"))
 
 	// Wide root listing (> 64 root tasks) skips unreadable storage/ and archive/1000.
