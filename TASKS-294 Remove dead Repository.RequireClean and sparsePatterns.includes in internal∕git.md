@@ -1,6 +1,6 @@
 # TASKS-294: Remove dead Repository.RequireClean and sparsePatterns.includes in internal/git
 
-Status: active
+Status: merged
 
 ## Description
 
