@@ -1,6 +1,6 @@
 # TASKS-292: Avoid mutating unrelated saved sessions on branch-only merge failure
 
-Status: open
+Status: active
 
 ## Description
 
