@@ -633,7 +633,7 @@ func TestStatusPIDVisibilityAndCrashGating(t *testing.T) {
 	}
 
 	// Check renderWatchLines with PID only vs elapsed+PID vs no PID.
-	lines := renderWatchLines(presentation{}, store.Prefix("EXAMPLE"), 120, watchSnapshot{
+	lines := renderWatchLines(presentation{}, homeAbbreviator{}, store.Prefix("EXAMPLE"), 120, watchSnapshot{
 		tasks: []watchedTask{
 			{info: taskActivity{Number: 1, Title: "Elapsed and PID", Status: "active", PID: 12345}, elapsed: 12 * time.Second, hasElapsed: true},
 			{info: taskActivity{Number: 2, Title: "PID only", Status: "active", PID: 67890}},

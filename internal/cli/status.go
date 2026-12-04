@@ -5,11 +5,64 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/store"
 )
+
+type homeAbbreviator struct {
+	prefixes []string
+}
+
+func newHomeAbbreviator(streams IO) homeAbbreviator {
+	home, err := streams.userHomeDir()
+	if err != nil {
+		return homeAbbreviator{}
+	}
+	return newHomeAbbreviatorForDir(home)
+}
+
+func newHomeAbbreviatorForDir(home string) homeAbbreviator {
+	var prefixes []string
+	add := func(dir string) {
+		if dir == "" || !filepath.IsAbs(dir) {
+			return
+		}
+		clean := filepath.Clean(dir)
+		if clean == string(filepath.Separator) {
+			return
+		}
+		if !slices.Contains(prefixes, clean) {
+			prefixes = append(prefixes, clean)
+		}
+	}
+	add(home)
+	if len(prefixes) > 0 {
+		if resolved, err := filepath.EvalSymlinks(prefixes[0]); err == nil {
+			add(resolved)
+		}
+	}
+	return homeAbbreviator{prefixes: prefixes}
+}
+
+func (a homeAbbreviator) abbreviate(path string) string {
+	const sep = string(filepath.Separator)
+	for _, home := range a.prefixes {
+		if path == home {
+			return "~"
+		}
+		if strings.HasPrefix(path, home+sep) {
+			rest := strings.TrimLeft(path[len(home):], sep)
+			if rest == "" {
+				return "~"
+			}
+			return "~" + sep + rest
+		}
+	}
+	return path
+}
 
 type taskActivity struct {
 	Number   int    `json:"number"`
@@ -135,6 +188,10 @@ func statusTask(directory string, tasks *store.Store, a arguments, streams IO) e
 		return errors.Join(err, encode(streams.Out, result))
 	}
 	p := streams.presentation(streams.Out)
+	var home homeAbbreviator
+	if len(result.Tasks) > 0 {
+		home = newHomeAbbreviator(streams)
+	}
 	if result.Merging {
 		fmt.Fprintln(streams.Out, p.label("A local merge operation is in progress.", "🔄", "1;36"))
 	}
@@ -145,10 +202,10 @@ func statusTask(directory string, tasks *store.Store, a arguments, streams IO) e
 		}
 		fmt.Fprintf(streams.Out, "%s  %s  %s\n", p.paint(tasks.Prefix.ID(task.Number), "4"), status, p.paint(task.Title, "3"))
 		if task.Worktree != "" {
-			fmt.Fprintln(streams.Out, "  Checkout:", p.inline(task.Worktree))
+			fmt.Fprintln(streams.Out, "  Checkout:", p.inline(home.abbreviate(task.Worktree)))
 		}
 		if task.Session != "" {
-			fmt.Fprintln(streams.Out, "  Session:", p.inline(task.Session))
+			fmt.Fprintln(streams.Out, "  Session:", p.inline(home.abbreviate(task.Session)))
 		}
 		if task.Reason != "" {
 			fmt.Fprintln(streams.Out, "  "+p.text(task.Reason))

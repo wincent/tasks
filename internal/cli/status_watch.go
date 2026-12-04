@@ -452,7 +452,7 @@ func nextWatchWait(snapshot watchSnapshot, now time.Time) (wait time.Duration, p
 	return wait, pollOnWake
 }
 
-func renderWatchLines(p presentation, prefix store.Prefix, columns int, snapshot watchSnapshot, now time.Time) []string {
+func renderWatchLines(p presentation, home homeAbbreviator, prefix store.Prefix, columns int, snapshot watchSnapshot, now time.Time) []string {
 	var lines []string
 	if snapshot.merging {
 		lines = append(lines, p.label("A local merge operation is in progress.", "🔄", "1;36"))
@@ -479,10 +479,10 @@ func renderWatchLines(p presentation, prefix store.Prefix, columns int, snapshot
 		}
 		lines = append(lines, headline)
 		if task.info.Worktree != "" {
-			lines = append(lines, "  Checkout: "+p.inline(task.info.Worktree))
+			lines = append(lines, "  Checkout: "+p.inline(home.abbreviate(task.info.Worktree)))
 		}
 		if task.info.Session != "" {
-			lines = append(lines, "  Session: "+p.inline(task.info.Session))
+			lines = append(lines, "  Session: "+p.inline(home.abbreviate(task.info.Session)))
 		}
 		if task.hasActivity {
 			linePrefix := fmt.Sprintf("  Last activity (%s): ", formatActivityDuration(now.Sub(task.activity.At)))
@@ -645,6 +645,7 @@ func watchStatusWithOptions(ctx context.Context, directory string, inspector sta
 	}
 
 	p := streams.presentation(streams.Out)
+	home := newHomeAbbreviator(streams)
 	var lastFrame string
 	var snapshot watchSnapshot
 	var lastPoll time.Time
@@ -679,7 +680,7 @@ func watchStatusWithOptions(ctx context.Context, directory string, inspector sta
 			lastPoll = now
 			polled = true
 		}
-		frame := formatWatchFrame(renderWatchLines(p, prefix, terminal.Columns(streams.Out), snapshot, now))
+		frame := formatWatchFrame(renderWatchLines(p, home, prefix, terminal.Columns(streams.Out), snapshot, now))
 		if forceRedraw || frame != lastFrame {
 			if _, err := io.WriteString(streams.Out, frame); err != nil {
 				if errors.Is(err, syscall.EPIPE) {
