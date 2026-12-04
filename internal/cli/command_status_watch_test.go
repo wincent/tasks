@@ -535,7 +535,7 @@ func TestRenderWatchLinesWidthAndSanitization(t *testing.T) {
 		},
 	}
 	p := presentation{interactive: true, styled: false}
-	lines := renderWatchLines(p, store.Prefix("EX"), 60, snapshot, now)
+	lines := renderWatchLines(p, homeAbbreviator{}, store.Prefix("EX"), 60, snapshot, now)
 	if len(lines) != 4 {
 		t.Fatalf("lines = %q", lines)
 	}
@@ -1273,7 +1273,7 @@ func TestRenderWatchLinesCumulativeDurationStyling(t *testing.T) {
 		},
 	}
 
-	plain := renderWatchLines(presentation{interactive: true, styled: false}, store.Prefix("EXAMPLE"), 80, snapshot, now)
+	plain := renderWatchLines(presentation{interactive: true, styled: false}, homeAbbreviator{}, store.Prefix("EXAMPLE"), 80, snapshot, now)
 	wantPlain := []string{
 		"EXAMPLE-1  active (4m12s)  Active task",
 		"EXAMPLE-2  blocked (4m12s)  Blocked task",
@@ -1288,7 +1288,7 @@ func TestRenderWatchLinesCumulativeDurationStyling(t *testing.T) {
 		}
 	}
 
-	styled := renderWatchLines(presentation{interactive: true, styled: true}, store.Prefix("EXAMPLE"), 80, snapshot, now)
+	styled := renderWatchLines(presentation{interactive: true, styled: true}, homeAbbreviator{}, store.Prefix("EXAMPLE"), 80, snapshot, now)
 	if !strings.Contains(styled[0], "\x1b[36mactive\x1b[0m (4m12s)") {
 		t.Errorf("styled active line = %q", styled[0])
 	}
@@ -2044,7 +2044,7 @@ func TestWatchStateCacheMergingActiveTask(t *testing.T) {
 		t.Fatalf("crashed task 2 = %+v", got2)
 	}
 
-	rendered := strings.Join(renderWatchLines(presentation{interactive: true, styled: false}, store.Prefix("EXAMPLE"), 80, snap, t0.Add(10*time.Second)), "\n")
+	rendered := strings.Join(renderWatchLines(presentation{interactive: true, styled: false}, homeAbbreviator{}, store.Prefix("EXAMPLE"), 80, snap, t0.Add(10*time.Second)), "\n")
 	if !strings.Contains(rendered, "EXAMPLE-1  active (90s)  Merging active task") {
 		t.Fatalf("rendered missing merging active task:\n%s", rendered)
 	}
@@ -2946,7 +2946,7 @@ func TestRenderWatchLinesTitleEllipsis(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 				p := presentation{interactive: true, styled: tc.styled}
-				lines := renderWatchLines(p, store.Prefix("EX"), tc.columns, watchSnapshot{tasks: []watchedTask{tc.task}}, now)
+				lines := renderWatchLines(p, homeAbbreviator{}, store.Prefix("EX"), tc.columns, watchSnapshot{tasks: []watchedTask{tc.task}}, now)
 				if len(lines) != 1 {
 					t.Fatalf("got %d lines %q, want 1", len(lines), lines)
 				}
