@@ -1,6 +1,6 @@
 # TASKS-303: Streamline watch status test harnesses and setup in internal/cli
 
-Status: open
+Status: active
 
 ## Description
 
