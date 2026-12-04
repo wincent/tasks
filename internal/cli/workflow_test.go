@@ -736,6 +736,104 @@ func TestRunWithoutChangesClosesWithExplanation(t *testing.T) {
 	}
 }
 
+func TestRunWithoutChangesFencesConflictMarkersInSummary(t *testing.T) {
+	t.Parallel()
+	const (
+		unfencedSummary = "No changes needed; verified handling of:\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> incoming"
+		backtickSummary = "Checked snippet:\n\x60\x60\x60diff\n-old\n+new\n\x60\x60\x60\nAnd raw conflict:\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> incoming"
+		fencedSummary   = "Already fenced:\n\x60\x60\x60diff\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> incoming\n\x60\x60\x60"
+	)
+
+	for _, tc := range []struct {
+		name      string
+		summary   string
+		wantFence string
+	}{
+		{
+			name:      "unfenced-conflict-markers",
+			summary:   unfencedSummary,
+			wantFence: "\x60\x60\x60text\n" + unfencedSummary + "\n\x60\x60\x60",
+		},
+		{
+			name:      "unfenced-with-embedded-triple-backticks",
+			summary:   backtickSummary,
+			wantFence: "\x60\x60\x60\x60text\n" + backtickSummary + "\n\x60\x60\x60\x60",
+		},
+		{
+			name:      "already-fenced-not-double-fenced",
+			summary:   fencedSummary,
+			wantFence: fencedSummary,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			wf := taskWorkflowFixture(t)
+			repo, root := wf.repo, wf.root
+			run(t, root, "create", "Summary "+tc.name, "--body", "requirements")
+			base := fixtureRevision(t, repo, mainRef)
+
+			event, err := json.Marshal(map[string]any{
+				"type": "message_end",
+				"message": map[string]any{
+					"role": "assistant",
+					"content": []map[string]string{
+						{"type": "text", "text": tc.summary},
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := wf.invokePi(context.Background(), root, func(_ context.Context, child process.Command) process.Result {
+				fmt.Fprintln(child.Out, string(event))
+				return process.Result{}
+			}, "run", "1")
+			if err != nil || !strings.Contains(out, "EXAMPLE-1 (Summary "+tc.name+") closed without changes.\n") {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			assertTaskStatus(t, root, 1, "closed")
+			raw := run(t, root, "show", "1", "--raw")
+			if !strings.Contains(raw, tc.wantFence) {
+				t.Fatalf("raw task missing expected closing note:\nwant substring:\n%s\ngot:\n%s", tc.wantFence, raw)
+			}
+			if tc.name == "already-fenced-not-double-fenced" && strings.Contains(raw, "\x60\x60\x60text") {
+				t.Fatalf("already-fenced summary was unexpectedly re-fenced:\n%s", raw)
+			}
+			if checked := run(t, root, "check"); !strings.Contains(checked, "Checked 1 task(s): OK") {
+				t.Fatalf("check failed after closing run: %q", checked)
+			}
+			if listed := run(t, root, "list", "all"); !strings.Contains(listed, "EXAMPLE-1\tclosed\t") {
+				t.Fatalf("list failed after closing run: %q", listed)
+			}
+			run(t, root, "status")
+			run(t, root, "cleanup")
+			if got := fixtureRevision(t, repo, mainRef); got != base {
+				t.Fatal("no-change run touched main")
+			}
+		})
+	}
+
+	t.Run("cross-boundary-conflict-fails-cleanly-without-corrupting-store", func(t *testing.T) {
+		t.Parallel()
+		wf := taskWorkflowFixture(t)
+		root := wf.root
+		run(t, root, "create", "Partial ticket", "--body", "<<<<<<< HEAD\nours\n=======")
+
+		out, err := wf.invokePi(context.Background(), root, func(_ context.Context, child process.Command) process.Result {
+			fmt.Fprintln(child.Out, `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":">>>>>>> incoming"}]}}`)
+			return process.Result{}
+		}, "run", "1")
+		if err == nil || !strings.Contains(err.Error(), "unresolved merge conflict") {
+			t.Fatalf("cross-boundary closing summary = (%q, %v); want unresolved merge conflict error", out, err)
+		}
+		assertTaskStatus(t, root, 1, "active")
+		if checked := run(t, root, "check"); !strings.Contains(checked, "Checked 1 task(s): OK") {
+			t.Fatalf("check failed after rejected cross-boundary closing note: %q", checked)
+		}
+		run(t, root, "cleanup")
+	})
+}
+
 func TestCreateNumbersSharedAcrossWorktrees(t *testing.T) {
 	t.Parallel()
 	repo, root := fixture(t)

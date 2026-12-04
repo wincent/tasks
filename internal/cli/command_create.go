@@ -69,6 +69,15 @@ func createTask(ctx context.Context, cwd string, repo *git.Repository, a argumen
 			topicLine = "\nTopic: " + topic
 		}
 		content := fmt.Sprintf("# %s: %s\n\nStatus: open%s\n\n## Description\n\n%s\n", id, title, topicLine, description)
+		if _, err := store.Title(content, id); err != nil {
+			return err
+		}
+		if _, err := store.Status(content); err != nil {
+			return err
+		}
+		if _, err := store.Topic(content); err != nil {
+			return err
+		}
 		path, err := writeTask(session, tasks, head.ID, name, content, "create "+id)
 		if err != nil {
 			return err

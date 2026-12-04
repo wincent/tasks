@@ -115,6 +115,7 @@ func TestListingPartialResultsAndStatusWarnings(t *testing.T) {
 		t.Fatalf("diagnostic read unavailable: %q", got)
 	}
 	fails(t, root, "unresolved merge conflict", "check")
+	fails(t, root, "unresolved merge conflict", "comment", "3", "--body", "never")
 	fails(t, root, "unresolved merge conflict", "close", "3", "--body", "never")
 	fails(t, root, "unresolved merge conflict", "close", "3", "--body", "must not change status")
 	after, _ := tasks.Repository.Head()
