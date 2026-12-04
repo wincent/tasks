@@ -1,6 +1,6 @@
 # TASKS-289: Validate commondir ASCII trimming and post-open identity in internal/git
 
-Status: open
+Status: active
 
 ## Description
 
