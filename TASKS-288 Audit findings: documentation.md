@@ -1,6 +1,6 @@
 # TASKS-288: Audit findings: documentation
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -37,3 +37,11 @@ Documentation and in-app `--help` text are generally accurate, consistent, and c
 ## Scope Inspected
 
 Verified all 18 in-scope Markdown files (`README.md`, `docs/usage/*.md`, `CONTRIBUTING.md`, `AGENTS.md`, `docs/adrs/0001-*.md`..`0012-*.md`), all 25 visible commands in `internal/cli/help.go`, `internal/cli/commands.go`, `internal/cli/command_*.go`, and `internal/cli/merge.go`, all 16 `bin/` scripts, and `.github/workflows/`.
+
+## Closed (2026-12-04T13:01:05Z)
+
+Reviewed and split all 4 approved findings into one focused documentation task:
+
+- `TASKS-305`: Fix ADR-0006 help paths, README tasks go prerequisite, and terminal status docs (Findings 1, 2, 3, and 4)
+
+No findings rejected or deferred.
