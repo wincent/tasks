@@ -1303,11 +1303,13 @@ func TestRenderWatchLinesCumulativeDurationStyling(t *testing.T) {
 func TestWatchStatusCumulativeExecutionTimeAndCrashCapping(t *testing.T) {
 	t.Parallel()
 	repo, root := fixture(t)
-	run(t, root, "create", "Ticking active task", "--body", "requirements")
-	run(t, root, "create", "Frozen blocked task", "--body", "requirements")
-	run(t, root, "create", "Crashed with activity", "--body", "requirements")
-	run(t, root, "create", "Crashed without activity", "--body", "requirements")
-	run(t, root, "create", "Legacy active task", "--body", "requirements")
+	seedTaskTexts(t, repo, map[string]string{
+		"EXAMPLE-1 Ticking active task.md":      "# EXAMPLE-1: Ticking active task\n\nStatus: open\n",
+		"EXAMPLE-2 Frozen blocked task.md":      "# EXAMPLE-2: Frozen blocked task\n\nStatus: blocked\n",
+		"EXAMPLE-3 Crashed with activity.md":    "# EXAMPLE-3: Crashed with activity\n\nStatus: active\n",
+		"EXAMPLE-4 Crashed without activity.md": "# EXAMPLE-4: Crashed without activity\n\nStatus: active\n",
+		"EXAMPLE-5 Legacy active task.md":       "# EXAMPLE-5: Legacy active task\n\nStatus: open\n",
+	})
 
 	paths, err := repo.Paths()
 	if err != nil {
@@ -1337,9 +1339,6 @@ func TestWatchStatusCumulativeExecutionTimeAndCrashCapping(t *testing.T) {
 	defer lock1.Close()
 
 	// Task 2: blocked with frozen 4m12s elapsed and fresh activity at t0.
-	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 2, "blocked", ""); err != nil {
-		t.Fatal(err)
-	}
 	writeSessionFixture(t, directory, 2, root, "refs/heads/task/example-2-b", t0,
 		`{"type":"message","timestamp":"`+t0.Format(time.RFC3339Nano)+`","message":{"role":"toolResult","toolCallId":"c2","toolName":"bash","content":"ok"}}`,
 	)
@@ -1355,9 +1354,6 @@ func TestWatchStatusCumulativeExecutionTimeAndCrashCapping(t *testing.T) {
 
 	// Task 3: hard-crashed (status=active in git, no run lock, started_at left set).
 	// Prior elapsed 60s, crashed run started 10m ago, last activity 45s after start -> capped at 105s.
-	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 3, "active", ""); err != nil {
-		t.Fatal(err)
-	}
 	crashStart3 := t0.Add(-10 * time.Minute)
 	writeSessionFixture(t, directory, 3, root, "refs/heads/task/example-3-c", crashStart3,
 		`{"type":"message","timestamp":"`+crashStart3.Add(45*time.Second).Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"toolCall","id":"c3","name":"read"}]}}`,
@@ -1374,9 +1370,6 @@ func TestWatchStatusCumulativeExecutionTimeAndCrashCapping(t *testing.T) {
 
 	// Task 4: hard-crashed without activity after started_at (activity precedes started_at).
 	// Prior elapsed 30s -> capped at 30s (0s added).
-	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 4, "active", ""); err != nil {
-		t.Fatal(err)
-	}
 	crashStart4 := t0.Add(-5 * time.Minute)
 	writeSessionFixture(t, directory, 4, root, "refs/heads/task/example-4-d", crashStart4.Add(-2*time.Minute),
 		`{"type":"message","timestamp":"`+crashStart4.Add(-time.Minute).Format(time.RFC3339Nano)+`","message":{"role":"assistant","content":[{"type":"text","text":"Old run output."}]}}`,
@@ -2069,316 +2062,189 @@ func TestWatchStateCacheMergingActiveTask(t *testing.T) {
 	}
 }
 
+type watchProgramStatusRunner struct {
+	t             *testing.T
+	repo          *git.Repository
+	directory     string
+	locks         map[string]*state.Lock
+	wrapInspector func(statusInspector) statusInspector
+}
+
+func newWatchProgramStatusRunner(t *testing.T, tasks map[string]string) *watchProgramStatusRunner {
+	t.Helper()
+	repo, _ := fixture(t)
+	if len(tasks) > 0 {
+		seedTaskTexts(t, repo, tasks)
+	}
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := stateDirectory(paths)
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	r := &watchProgramStatusRunner{
+		t:         t,
+		repo:      repo,
+		directory: directory,
+		locks:     make(map[string]*state.Lock),
+	}
+	t.Cleanup(func() {
+		for path, lock := range r.locks {
+			lock.Close()
+			delete(r.locks, path)
+		}
+	})
+	return r
+}
+
+func (r *watchProgramStatusRunner) lock(path string) {
+	r.t.Helper()
+	lock, err := state.TryLock(path)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.locks[path] = lock
+}
+
+func (r *watchProgramStatusRunner) unlock(path string) {
+	r.t.Helper()
+	if lock, ok := r.locks[path]; ok {
+		lock.Close()
+		delete(r.locks, path)
+	}
+}
+
+func (r *watchProgramStatusRunner) lockTask(number int) {
+	r.t.Helper()
+	r.lock(runLockPath(r.directory, number))
+}
+
+func (r *watchProgramStatusRunner) unlockTask(number int) {
+	r.t.Helper()
+	r.unlock(runLockPath(r.directory, number))
+}
+
+func (r *watchProgramStatusRunner) run(steps ...func()) string {
+	r.t.Helper()
+	const tmuxEnv = "/tmp/tmux-1000/default,123,0"
+	out, readOut := testutil.CapturePTY(r.t, 120)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	now := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+	step := 0
+	clock := watchClock{
+		now: func() time.Time { return now },
+		after: func(d time.Duration) (<-chan time.Time, func()) {
+			ch := make(chan time.Time, 1)
+			if step >= len(steps) {
+				cancel()
+				return ch, func() {}
+			}
+			if fn := steps[step]; fn != nil {
+				fn()
+			}
+			step++
+			now = now.Add(d)
+			ch <- now
+			return ch, func() {}
+		},
+	}
+
+	realInspector := store.NewInspector(r.repo)
+	defer realInspector.Close()
+	var inspector statusInspector = realInspector
+	if r.wrapInspector != nil {
+		inspector = r.wrapInspector(realInspector)
+	}
+	ps := terminal.NewProgramStatus(out, tmuxEnv, "tmux-256color")
+	err := watchStatus(ctx, r.directory, inspector, store.Prefix("EXAMPLE"), IO{
+		Out: out,
+		Env: testutil.EnvWithOverrides(nil, "TMUX="+tmuxEnv, "TERM=tmux-256color", "NO_COLOR=1"),
+	}, clock, ps)
+	got := readOut()
+	if !errors.Is(err, context.Canceled) {
+		r.t.Fatalf("watchStatus err = %v, want context.Canceled", err)
+	}
+	if !strings.HasPrefix(got, watchEnter) || !strings.HasSuffix(got, watchLeave) {
+		r.t.Fatalf("missing alt-screen framing: %q", got)
+	}
+	return got
+}
+
 func TestWatchStatusProgramStatusTransitions(t *testing.T) {
 	t.Parallel()
-	const tmuxEnv = "/tmp/tmux-1000/default,123,0"
 
 	t.Run("idle startup emits nothing including with pre-existing blocked tasks", func(t *testing.T) {
 		t.Parallel()
-		repo, root := fixture(t)
-		run(t, root, "create", "Pre-existing blocked task", "--body", "requirements")
-		if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 1, "blocked", "needs attention"); err != nil {
-			t.Fatal(err)
-		}
-		paths, err := repo.Paths()
-		if err != nil {
-			t.Fatal(err)
-		}
-		directory := stateDirectory(paths)
-
-		out, readOut := testutil.CapturePTY(t, 120)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		now := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
-		step := 0
-		clock := watchClock{
-			now: func() time.Time { return now },
-			after: func(d time.Duration) (<-chan time.Time, func()) {
-				step++
-				if step == 1 {
-					now = now.Add(d)
-				} else {
-					cancel()
-				}
-				ch := make(chan time.Time, 1)
-				ch <- now
-				return ch, func() {}
-			},
-		}
-
-		inspector := store.NewInspector(repo)
-		defer inspector.Close()
-		ps := terminal.NewProgramStatus(out, tmuxEnv, "tmux-256color")
-		err = watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{
-			Out: out,
-			Env: testutil.EnvWithOverrides(nil, "TMUX="+tmuxEnv, "TERM=tmux-256color", "NO_COLOR=1"),
-		}, clock, ps)
-		got := readOut()
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("watchStatus err = %v, want context.Canceled", err)
-		}
-		if !strings.HasPrefix(got, watchEnter) || !strings.HasSuffix(got, watchLeave) {
-			t.Fatalf("missing alt-screen framing: %q", got)
-		}
+		h := newWatchProgramStatusRunner(t, map[string]string{
+			"EXAMPLE-1 Pre-existing blocked task.md": "# EXAMPLE-1: Pre-existing blocked task\n\nStatus: blocked\n",
+		})
+		got := h.run(nil)
 		testutil.AssertOSC7501States(t, got)
 	})
 
 	t.Run("active run finishes cleanly emits working done clear", func(t *testing.T) {
 		t.Parallel()
-		repo, root := fixture(t)
-		run(t, root, "create", "Clean task", "--body", "requirements")
-		run(t, root, "create", "Pre-existing blocked task", "--body", "requirements")
-		if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 2, "blocked", "already blocked"); err != nil {
-			t.Fatal(err)
-		}
-		paths, err := repo.Paths()
-		if err != nil {
-			t.Fatal(err)
-		}
-		directory := stateDirectory(paths)
-		if err := os.MkdirAll(directory, 0700); err != nil {
-			t.Fatal(err)
-		}
-		lock1, err := state.TryLock(runLockPath(directory, 1))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() {
-			if lock1 != nil {
-				lock1.Close()
-			}
-		}()
-
-		out, readOut := testutil.CapturePTY(t, 120)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		now := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
-		step := 0
-		clock := watchClock{
-			now: func() time.Time { return now },
-			after: func(d time.Duration) (<-chan time.Time, func()) {
-				step++
-				switch step {
-				case 1:
-					// Steady-state busy poll should not emit duplicate working.
-					now = now.Add(d)
-				case 2:
-					lock1.Close()
-					lock1 = nil
-					now = now.Add(d)
-				case 3:
-					// Steady-state idle poll should not emit duplicate done.
-					now = now.Add(d)
-				case 4:
-					cancel()
-				}
-				ch := make(chan time.Time, 1)
-				ch <- now
-				return ch, func() {}
-			},
-		}
-
-		inspector := store.NewInspector(repo)
-		defer inspector.Close()
-		ps := terminal.NewProgramStatus(out, tmuxEnv, "tmux-256color")
-		err = watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{
-			Out: out,
-			Env: testutil.EnvWithOverrides(nil, "TMUX="+tmuxEnv, "TERM=tmux-256color", "NO_COLOR=1"),
-		}, clock, ps)
-		got := readOut()
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("watchStatus err = %v, want context.Canceled", err)
-		}
-		if !strings.HasPrefix(got, watchEnter) || !strings.HasSuffix(got, watchLeave) {
-			t.Fatalf("missing alt-screen framing: %q", got)
-		}
+		h := newWatchProgramStatusRunner(t, map[string]string{
+			"EXAMPLE-1 Clean task.md":                "# EXAMPLE-1: Clean task\n\nStatus: open\n",
+			"EXAMPLE-2 Pre-existing blocked task.md": "# EXAMPLE-2: Pre-existing blocked task\n\nStatus: blocked\n",
+		})
+		h.lockTask(1)
+		got := h.run(
+			nil,                        // Steady-state busy poll should not emit duplicate working.
+			func() { h.unlockTask(1) }, // Active run finishes cleanly.
+			nil,                        // Steady-state idle poll should not emit duplicate done.
+		)
 		testutil.AssertOSC7501States(t, got, "working", "done", "clear")
 	})
 
 	t.Run("active merge finishes cleanly emits working done clear", func(t *testing.T) {
 		t.Parallel()
-		repo, _ := fixture(t)
-		paths, err := repo.Paths()
-		if err != nil {
-			t.Fatal(err)
-		}
-		directory := stateDirectory(paths)
-		if err := os.MkdirAll(directory, 0700); err != nil {
-			t.Fatal(err)
-		}
-		mergeLock, err := state.TryLock(filepath.Join(directory, "merge.lock"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() {
-			if mergeLock != nil {
-				mergeLock.Close()
-			}
-		}()
-
-		out, readOut := testutil.CapturePTY(t, 120)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		now := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
-		step := 0
-		clock := watchClock{
-			now: func() time.Time { return now },
-			after: func(d time.Duration) (<-chan time.Time, func()) {
-				step++
-				switch step {
-				case 1:
-					mergeLock.Close()
-					mergeLock = nil
-					now = now.Add(d)
-				case 2:
-					cancel()
-				}
-				ch := make(chan time.Time, 1)
-				ch <- now
-				return ch, func() {}
-			},
-		}
-
-		inspector := store.NewInspector(repo)
-		defer inspector.Close()
-		ps := terminal.NewProgramStatus(out, tmuxEnv, "tmux-256color")
-		err = watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{
-			Out: out,
-			Env: testutil.EnvWithOverrides(nil, "TMUX="+tmuxEnv, "TERM=tmux-256color", "NO_COLOR=1"),
-		}, clock, ps)
-		got := readOut()
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("watchStatus err = %v, want context.Canceled", err)
-		}
+		h := newWatchProgramStatusRunner(t, nil)
+		mergeLock := filepath.Join(h.directory, "merge.lock")
+		h.lock(mergeLock)
+		got := h.run(func() { h.unlock(mergeLock) })
 		testutil.AssertOSC7501States(t, got, "working", "done", "clear")
 	})
 
 	t.Run("active run transitions to blocked emits working error clear", func(t *testing.T) {
 		t.Parallel()
-		repo, root := fixture(t)
-		run(t, root, "create", "Failing task", "--body", "requirements")
-		if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 1, "active", ""); err != nil {
-			t.Fatal(err)
-		}
-		paths, err := repo.Paths()
-		if err != nil {
-			t.Fatal(err)
-		}
-		directory := stateDirectory(paths)
-		if err := os.MkdirAll(directory, 0700); err != nil {
-			t.Fatal(err)
-		}
-		lock1, err := state.TryLock(runLockPath(directory, 1))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() {
-			if lock1 != nil {
-				lock1.Close()
-			}
-		}()
-
-		out, readOut := testutil.CapturePTY(t, 120)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		now := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
-		step := 0
-		clock := watchClock{
-			now: func() time.Time { return now },
-			after: func(d time.Duration) (<-chan time.Time, func()) {
-				step++
-				switch step {
-				case 1:
-					lock1.Close()
-					lock1 = nil
-					if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 1, "blocked", "needs attention"); err != nil {
-						t.Fatal(err)
-					}
-					now = now.Add(d)
-				case 2:
-					now = now.Add(d)
-				case 3:
-					cancel()
-				}
-				ch := make(chan time.Time, 1)
-				ch <- now
-				return ch, func() {}
+		h := newWatchProgramStatusRunner(t, map[string]string{
+			"EXAMPLE-1 Failing task.md": "# EXAMPLE-1: Failing task\n\nStatus: active\n",
+		})
+		h.lockTask(1)
+		got := h.run(
+			func() {
+				h.unlockTask(1)
+				seedTaskTexts(t, h.repo, map[string]string{
+					"EXAMPLE-1 Failing task.md": "# EXAMPLE-1: Failing task\n\nStatus: blocked\n",
+				})
 			},
-		}
-
-		inspector := store.NewInspector(repo)
-		defer inspector.Close()
-		ps := terminal.NewProgramStatus(out, tmuxEnv, "tmux-256color")
-		err = watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{
-			Out: out,
-			Env: testutil.EnvWithOverrides(nil, "TMUX="+tmuxEnv, "TERM=tmux-256color", "NO_COLOR=1"),
-		}, clock, ps)
-		got := readOut()
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("watchStatus err = %v, want context.Canceled", err)
-		}
+			nil,
+		)
 		testutil.AssertOSC7501States(t, got, "working", "error", "clear")
 	})
 
 	t.Run("polling error while busy emits working error clear", func(t *testing.T) {
 		t.Parallel()
-		repo, root := fixture(t)
-		run(t, root, "create", "Inspect error task", "--body", "requirements")
-		paths, err := repo.Paths()
-		if err != nil {
-			t.Fatal(err)
-		}
-		directory := stateDirectory(paths)
-		if err := os.MkdirAll(directory, 0700); err != nil {
-			t.Fatal(err)
-		}
-		lock1, err := state.TryLock(runLockPath(directory, 1))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer lock1.Close()
-
-		realInspector := store.NewInspector(repo)
-		defer realInspector.Close()
-		calls := 0
-		inspector := funcStatusInspector(func(prefix store.Prefix) (*store.Store, error) {
-			calls++
-			if calls >= 2 {
-				return nil, errors.New("poll failed")
-			}
-			return realInspector.Inspect(prefix)
+		h := newWatchProgramStatusRunner(t, map[string]string{
+			"EXAMPLE-1 Inspect error task.md": "# EXAMPLE-1: Inspect error task\n\nStatus: open\n",
 		})
-
-		out, readOut := testutil.CapturePTY(t, 120)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		now := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
-		step := 0
-		clock := watchClock{
-			now: func() time.Time { return now },
-			after: func(d time.Duration) (<-chan time.Time, func()) {
-				step++
-				switch step {
-				case 1, 2:
-					now = now.Add(d)
-				case 3:
-					cancel()
+		h.lockTask(1)
+		calls := 0
+		h.wrapInspector = func(base statusInspector) statusInspector {
+			return funcStatusInspector(func(prefix store.Prefix) (*store.Store, error) {
+				calls++
+				if calls >= 2 {
+					return nil, errors.New("poll failed")
 				}
-				ch := make(chan time.Time, 1)
-				ch <- now
-				return ch, func() {}
-			},
+				return base.Inspect(prefix)
+			})
 		}
-
-		ps := terminal.NewProgramStatus(out, tmuxEnv, "tmux-256color")
-		err = watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{
-			Out: out,
-			Env: testutil.EnvWithOverrides(nil, "TMUX="+tmuxEnv, "TERM=tmux-256color", "NO_COLOR=1"),
-		}, clock, ps)
-		got := readOut()
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("watchStatus err = %v, want context.Canceled", err)
-		}
+		got := h.run(nil, nil)
 		testutil.AssertOSC7501States(t, got, "working", "error", "clear")
 	})
 
@@ -2402,81 +2268,27 @@ func TestWatchStatusProgramStatusTransitions(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				repo, root := fixture(t)
-				run(t, root, "create", "Parallel task 1", "--body", "requirements")
-				run(t, root, "create", "Parallel task 2", "--body", "requirements")
-				paths, err := repo.Paths()
-				if err != nil {
-					t.Fatal(err)
-				}
-				directory := stateDirectory(paths)
-				if err := os.MkdirAll(directory, 0700); err != nil {
-					t.Fatal(err)
-				}
-				lock1, err := state.TryLock(runLockPath(directory, 1))
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer func() {
-					if lock1 != nil {
-						lock1.Close()
-					}
-				}()
-				lock2, err := state.TryLock(runLockPath(directory, 2))
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer func() {
-					if lock2 != nil {
-						lock2.Close()
-					}
-				}()
-
-				out, readOut := testutil.CapturePTY(t, 120)
-				ctx, cancel := context.WithCancel(context.Background())
-				defer cancel()
-				now := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
-				step := 0
-				clock := watchClock{
-					now: func() time.Time { return now },
-					after: func(d time.Duration) (<-chan time.Time, func()) {
-						step++
-						switch step {
-						case 1:
-							// Task 1 stops while task 2 is still running: must stay working.
-							lock1.Close()
-							lock1 = nil
-							if tc.blockFirst {
-								if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 1, "blocked", "task 1 failed"); err != nil {
-									t.Fatal(err)
-								}
-							}
-							now = now.Add(d)
-						case 2:
-							// Task 2 finishes: busy -> idle transition occurs now.
-							lock2.Close()
-							lock2 = nil
-							now = now.Add(d)
-						case 3:
-							cancel()
+				h := newWatchProgramStatusRunner(t, map[string]string{
+					"EXAMPLE-1 Parallel task 1.md": "# EXAMPLE-1: Parallel task 1\n\nStatus: open\n",
+					"EXAMPLE-2 Parallel task 2.md": "# EXAMPLE-2: Parallel task 2\n\nStatus: open\n",
+				})
+				h.lockTask(1)
+				h.lockTask(2)
+				got := h.run(
+					func() {
+						// Task 1 stops while task 2 is still running: must stay working.
+						h.unlockTask(1)
+						if tc.blockFirst {
+							seedTaskTexts(t, h.repo, map[string]string{
+								"EXAMPLE-1 Parallel task 1.md": "# EXAMPLE-1: Parallel task 1\n\nStatus: blocked\n",
+							})
 						}
-						ch := make(chan time.Time, 1)
-						ch <- now
-						return ch, func() {}
 					},
-				}
-
-				inspector := store.NewInspector(repo)
-				defer inspector.Close()
-				ps := terminal.NewProgramStatus(out, tmuxEnv, "tmux-256color")
-				err = watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{
-					Out: out,
-					Env: testutil.EnvWithOverrides(nil, "TMUX="+tmuxEnv, "TERM=tmux-256color", "NO_COLOR=1"),
-				}, clock, ps)
-				got := readOut()
-				if !errors.Is(err, context.Canceled) {
-					t.Fatalf("watchStatus err = %v, want context.Canceled", err)
-				}
+					func() {
+						// Task 2 finishes: busy -> idle transition occurs now.
+						h.unlockTask(2)
+					},
+				)
 				testutil.AssertOSC7501States(t, got, tc.wantStates...)
 			})
 		}
@@ -2484,93 +2296,22 @@ func TestWatchStatusProgramStatusTransitions(t *testing.T) {
 
 	t.Run("repeated busy cycles emit working done working error clear on one id", func(t *testing.T) {
 		t.Parallel()
-		repo, root := fixture(t)
-		run(t, root, "create", "Cycle 1 task", "--body", "requirements")
-		run(t, root, "create", "Cycle 2 task", "--body", "requirements")
-		paths, err := repo.Paths()
-		if err != nil {
-			t.Fatal(err)
-		}
-		directory := stateDirectory(paths)
-		if err := os.MkdirAll(directory, 0700); err != nil {
-			t.Fatal(err)
-		}
-
-		var lock1, lock2 *state.Lock
-		defer func() {
-			if lock1 != nil {
-				lock1.Close()
-			}
-			if lock2 != nil {
-				lock2.Close()
-			}
-		}()
-
-		out, readOut := testutil.CapturePTY(t, 120)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		now := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
-		step := 0
-		clock := watchClock{
-			now: func() time.Time { return now },
-			after: func(d time.Duration) (<-chan time.Time, func()) {
-				step++
-				switch step {
-				case 1:
-					// Cycle 1 starts (after idle startup).
-					var err error
-					lock1, err = state.TryLock(runLockPath(directory, 1))
-					if err != nil {
-						t.Fatal(err)
-					}
-					now = now.Add(d)
-				case 2:
-					// Cycle 1 still active (steady-state poll).
-					now = now.Add(d)
-				case 3:
-					// Cycle 1 finishes cleanly -> done.
-					lock1.Close()
-					lock1 = nil
-					now = now.Add(d)
-				case 4:
-					// Cycle 2 starts -> working with same ID.
-					var err error
-					lock2, err = state.TryLock(runLockPath(directory, 2))
-					if err != nil {
-						t.Fatal(err)
-					}
-					now = now.Add(d)
-				case 5:
-					// Cycle 2 transitions to blocked -> error.
-					lock2.Close()
-					lock2 = nil
-					if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 2, "blocked", "cycle 2 failed"); err != nil {
-						t.Fatal(err)
-					}
-					now = now.Add(d)
-				case 6:
-					cancel()
-				}
-				ch := make(chan time.Time, 1)
-				ch <- now
-				return ch, func() {}
+		h := newWatchProgramStatusRunner(t, map[string]string{
+			"EXAMPLE-1 Cycle 1 task.md": "# EXAMPLE-1: Cycle 1 task\n\nStatus: open\n",
+			"EXAMPLE-2 Cycle 2 task.md": "# EXAMPLE-2: Cycle 2 task\n\nStatus: open\n",
+		})
+		got := h.run(
+			func() { h.lockTask(1) },   // Cycle 1 starts (after idle startup).
+			nil,                        // Cycle 1 still active (steady-state poll).
+			func() { h.unlockTask(1) }, // Cycle 1 finishes cleanly -> done.
+			func() { h.lockTask(2) },   // Cycle 2 starts -> working with same ID.
+			func() { // Cycle 2 transitions to blocked -> error.
+				h.unlockTask(2)
+				seedTaskTexts(t, h.repo, map[string]string{
+					"EXAMPLE-2 Cycle 2 task.md": "# EXAMPLE-2: Cycle 2 task\n\nStatus: blocked\n",
+				})
 			},
-		}
-
-		inspector := store.NewInspector(repo)
-		defer inspector.Close()
-		ps := terminal.NewProgramStatus(out, tmuxEnv, "tmux-256color")
-		err = watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{
-			Out: out,
-			Env: testutil.EnvWithOverrides(nil, "TMUX="+tmuxEnv, "TERM=tmux-256color", "NO_COLOR=1"),
-		}, clock, ps)
-		got := readOut()
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("watchStatus err = %v, want context.Canceled", err)
-		}
-		if !strings.HasPrefix(got, watchEnter) || !strings.HasSuffix(got, watchLeave) {
-			t.Fatalf("missing alt-screen framing: %q", got)
-		}
+		)
 		testutil.AssertOSC7501States(t, got, "working", "done", "working", "error", "clear")
 		records := testutil.ParseTmuxOSC7501(t, got)
 		if len(records) != 5 {
@@ -2580,49 +2321,11 @@ func TestWatchStatusProgramStatusTransitions(t *testing.T) {
 
 	t.Run("working to clear on context cancellation", func(t *testing.T) {
 		t.Parallel()
-		repo, root := fixture(t)
-		run(t, root, "create", "Cancelled watch task", "--body", "requirements")
-		paths, err := repo.Paths()
-		if err != nil {
-			t.Fatal(err)
-		}
-		directory := stateDirectory(paths)
-		if err := os.MkdirAll(directory, 0700); err != nil {
-			t.Fatal(err)
-		}
-		lock1, err := state.TryLock(runLockPath(directory, 1))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer lock1.Close()
-
-		out, readOut := testutil.CapturePTY(t, 120)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		now := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
-		clock := watchClock{
-			now: func() time.Time { return now },
-			after: func(d time.Duration) (<-chan time.Time, func()) {
-				cancel()
-				ch := make(chan time.Time, 1)
-				return ch, func() {}
-			},
-		}
-
-		inspector := store.NewInspector(repo)
-		defer inspector.Close()
-		ps := terminal.NewProgramStatus(out, tmuxEnv, "tmux-256color")
-		err = watchStatus(ctx, directory, inspector, store.Prefix("EXAMPLE"), IO{
-			Out: out,
-			Env: testutil.EnvWithOverrides(nil, "TMUX="+tmuxEnv, "TERM=tmux-256color", "NO_COLOR=1"),
-		}, clock, ps)
-		got := readOut()
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("watchStatus err = %v, want context.Canceled", err)
-		}
-		if !strings.HasPrefix(got, watchEnter) || !strings.HasSuffix(got, watchLeave) {
-			t.Fatalf("missing alt-screen framing: %q", got)
-		}
+		h := newWatchProgramStatusRunner(t, map[string]string{
+			"EXAMPLE-1 Cancelled watch task.md": "# EXAMPLE-1: Cancelled watch task\n\nStatus: open\n",
+		})
+		h.lockTask(1)
+		got := h.run()
 		testutil.AssertOSC7501States(t, got, "working", "clear")
 	})
 }
@@ -2631,25 +2334,23 @@ func TestStatusWatchProgramStatusGating(t *testing.T) {
 	t.Parallel()
 	const tmuxEnv = "/tmp/tmux-1000/default,123,0"
 
-	setupActiveFixture := func(t *testing.T) string {
-		t.Helper()
-		repo, root := fixture(t)
-		run(t, root, "create", "Gated watch task", "--body", "requirements")
-		paths, err := repo.Paths()
-		if err != nil {
-			t.Fatal(err)
-		}
-		directory := stateDirectory(paths)
-		if err := os.MkdirAll(directory, 0700); err != nil {
-			t.Fatal(err)
-		}
-		lock1, err := state.TryLock(runLockPath(directory, 1))
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { lock1.Close() })
-		return root
+	repo, root := fixture(t)
+	seedTaskTexts(t, repo, map[string]string{
+		"EXAMPLE-1 Gated watch task.md": "# EXAMPLE-1: Gated watch task\n\nStatus: open\n",
+	})
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
 	}
+	directory := stateDirectory(paths)
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	lock1, err := state.TryLock(runLockPath(directory, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lock1.Close() })
 
 	writeConfig := func(t *testing.T, content string) string {
 		t.Helper()
@@ -2700,7 +2401,6 @@ func TestStatusWatchProgramStatusGating(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			root := setupActiveFixture(t)
 			xdg := t.TempDir()
 			if tc.configYAML != "" {
 				xdg = writeConfig(t, tc.configYAML)
@@ -2737,7 +2437,6 @@ func TestStatusWatchProgramStatusGating(t *testing.T) {
 
 	t.Run("invalid env and config fail fast before alt-screen while plain status stays unaffected", func(t *testing.T) {
 		t.Parallel()
-		_, root := fixture(t)
 
 		t.Run("invalid TASKS_TERMINAL_STATUS", func(t *testing.T) {
 			t.Parallel()
