@@ -1150,3 +1150,199 @@ func TestCleanupTopicIndexCaseInsensitiveAndDeterministic(t *testing.T) {
 		t.Fatalf("committedTopicScans after reload = %d, want 2", applyPass.committedTopicScans)
 	}
 }
+
+func TestCleanupPassMemoizesIntegratedInPreviewOnly(t *testing.T) {
+	t.Parallel()
+
+	setup := func(t *testing.T) (repo *git.Repository, root string, base, mainTip, unmergedTip, squashedTip git.ID, wt1, wt2 string, target cleanupTarget) {
+		t.Helper()
+		repo, root = fixture(t)
+		base = fixtureRevision(t, repo, mainRef)
+
+		dir := testutil.TempDir(t)
+		wt1 = filepath.Join(dir, "example-1")
+		fixtureAddBranchWorktree(t, repo, "task/example-1", wt1, "main")
+		unmergedTip = commitImplementation(t, wt1, "unmerged.txt", "pending work\n")
+
+		wt2 = filepath.Join(dir, "example-2")
+		fixtureAddBranchWorktree(t, repo, "task/example-2", wt2, "main")
+		squashedTip = commitImplementation(t, wt2, "squashed.txt", "landed content\n")
+		// Dirty wt2 so cleanMergedWithPreview keeps it even after cleanupIntegrated returns true.
+		testutil.WriteFile(t, filepath.Join(wt2, "dirty.txt"), []byte("uncommitted\n"))
+
+		// Land the same file independently on main with a distinct commit message
+		// so squashedTip is effectively merged via 3-way merge without being an
+		// ancestor of mainTip.
+		testutil.WriteFile(t, filepath.Join(root, "squashed.txt"), []byte("landed content\n"))
+		mainTip = commitFixtureFiles(t, root, "squash task/example-2 onto main", "squashed.txt")
+		if reachable, err := repo.IsAncestor(squashedTip, mainTip); err != nil || reachable {
+			t.Fatalf("expected squashedTip not to be an ancestor of mainTip: reachable=%v, err=%v", reachable, err)
+		}
+
+		meta := fixtureRevision(t, repo, store.Branch)
+		target = cleanupTarget{destination: "main", defaultTarget: "main", metadata: meta}
+		return repo, root, base, mainTip, unmergedTip, squashedTip, wt1, wt2, target
+	}
+
+	findEntry := func(t *testing.T, entries []checkout, branch string) checkout {
+		t.Helper()
+		for _, entry := range entries {
+			if entry.Head.Branch == branch {
+				return entry
+			}
+		}
+		t.Fatalf("missing checkout entry for %s", branch)
+		return checkout{}
+	}
+
+	t.Run("preview", func(t *testing.T) {
+		t.Parallel()
+		repo, root, base, mainTip, unmergedTip, squashedTip, wt1, wt2, target := setup(t)
+		gittest.PublishRef(t, repo, "refs/heads/other", mainTip, git.ID{})
+
+		pass := &cleanupPass{repo: repo, prefix: "EXAMPLE"}
+		defer pass.close()
+		entries, err := pass.checkouts()
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry1 := findEntry(t, entries, "refs/heads/task/example-1")
+		entry2 := findEntry(t, entries, "refs/heads/task/example-2")
+
+		// Kept unmerged worktree: worktree check computes false and memoizes it;
+		// branch check reuses the cached false result.
+		if err := cleanMergedWithPreview(repo, entry1, root, "EXAMPLE", target, false, pass); err == nil || !strings.Contains(err.Error(), "branch is not merged into local main") {
+			t.Fatalf("preview unmerged worktree %s = %v, want unmerged error", wt1, err)
+		}
+		if pass.integratedChecks != 1 {
+			t.Fatalf("integratedChecks after unmerged worktree = %d, want 1", pass.integratedChecks)
+		}
+		if err := cleanMergedBranch(repo, "refs/heads/task/example-1", git.Reference{ID: unmergedTip}, entries, "EXAMPLE", target, false, pass); err == nil || !strings.Contains(err.Error(), "branch is not merged into local main") {
+			t.Fatalf("preview unmerged branch = %v, want unmerged error", err)
+		}
+		if pass.integratedChecks != 1 {
+			t.Fatalf("integratedChecks after unmerged branch = %d, want 1", pass.integratedChecks)
+		}
+
+		// Kept dirty effectively-merged worktree: worktree check computes true via 3-way
+		// merge and memoizes it; branch check reuses the cached true result and hits
+		// the checkout reservation error.
+		if err := cleanMergedWithPreview(repo, entry2, root, "EXAMPLE", target, false, pass); err == nil || strings.Contains(err.Error(), "branch is not merged") {
+			t.Fatalf("preview dirty merged worktree %s = %v, want dirty checkout error", wt2, err)
+		}
+		if pass.integratedChecks != 2 {
+			t.Fatalf("integratedChecks after dirty merged worktree = %d, want 2", pass.integratedChecks)
+		}
+		if err := cleanMergedBranch(repo, "refs/heads/task/example-2", git.Reference{ID: squashedTip}, entries, "EXAMPLE", target, false, pass); err == nil || !strings.Contains(err.Error(), "still checked out at") {
+			t.Fatalf("preview dirty merged branch = %v, want still checked out error", err)
+		}
+		if pass.integratedChecks != 2 {
+			t.Fatalf("integratedChecks after dirty merged branch = %d, want 2", pass.integratedChecks)
+		}
+
+		// Different destination with the same (source, tip) must miss the cache.
+		ok, err := cleanupIntegrated(repo, squashedTip, mainTip, "other", pass)
+		if err != nil || !ok {
+			t.Fatalf("cleanupIntegrated(other) = (%v, %v), want (true, nil)", ok, err)
+		}
+		if pass.integratedChecks != 3 {
+			t.Fatalf("integratedChecks after different dest = %d, want 3", pass.integratedChecks)
+		}
+
+		// Errors must not be cached: passing a stale tip for checked-out main fails
+		// and re-evaluates on retry, then succeeds once main matches that tip.
+		if _, err := cleanupIntegrated(repo, unmergedTip, base, "main", pass); err == nil || !strings.Contains(err.Error(), "local main changed during cleanup") {
+			t.Fatalf("first stale-tip check = %v, want changed error", err)
+		}
+		if _, err := cleanupIntegrated(repo, unmergedTip, base, "main", pass); err == nil || !strings.Contains(err.Error(), "local main changed during cleanup") {
+			t.Fatalf("second stale-tip check = %v, want changed error", err)
+		}
+		if pass.integratedChecks != 5 {
+			t.Fatalf("integratedChecks after two error checks = %d, want 5", pass.integratedChecks)
+		}
+		if _, cached := pass.integrated[integratedCacheKey{source: unmergedTip, tip: base, dest: "main"}]; cached {
+			t.Fatal("error result was unexpectedly cached")
+		}
+
+		// Separate preview passes must not share cached state.
+		otherPass := &cleanupPass{repo: repo, prefix: "EXAMPLE"}
+		defer otherPass.close()
+		ok, err = cleanupIntegrated(repo, unmergedTip, mainTip, "main", otherPass)
+		if err != nil || ok {
+			t.Fatalf("separate preview pass = (%v, %v), want (false, nil)", ok, err)
+		}
+		if otherPass.integratedChecks != 1 {
+			t.Fatalf("separate preview pass integratedChecks = %d, want 1", otherPass.integratedChecks)
+		}
+
+		// Once main matches base, retrying the previously-errored key succeeds and caches.
+		gittest.PublishRef(t, repo, mainRef, base, mainTip)
+		ok, err = cleanupIntegrated(repo, unmergedTip, base, "main", pass)
+		if err != nil || ok {
+			t.Fatalf("retry after main matches base = (%v, %v), want (false, nil)", ok, err)
+		}
+		if pass.integratedChecks != 6 {
+			t.Fatalf("integratedChecks after successful retry = %d, want 6", pass.integratedChecks)
+		}
+		ok, err = cleanupIntegrated(repo, unmergedTip, base, "main", pass)
+		if err != nil || ok {
+			t.Fatalf("cached retry = (%v, %v), want (false, nil)", ok, err)
+		}
+		if pass.integratedChecks != 6 {
+			t.Fatalf("integratedChecks after cached retry = %d, want 6", pass.integratedChecks)
+		}
+	})
+
+	t.Run("apply", func(t *testing.T) {
+		t.Parallel()
+		repo, root, base, mainTip, unmergedTip, squashedTip, wt1, wt2, target := setup(t)
+
+		applyPass := &cleanupPass{repo: repo, prefix: "EXAMPLE", apply: true}
+		defer applyPass.close()
+		entries, err := applyPass.checkouts()
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry1 := findEntry(t, entries, "refs/heads/task/example-1")
+		entry2 := findEntry(t, entries, "refs/heads/task/example-2")
+
+		// Apply must not reuse results between worktree and branch checks.
+		if err := cleanMergedWithPreview(repo, entry1, root, "EXAMPLE", target, true, applyPass); err == nil || !strings.Contains(err.Error(), "branch is not merged into local main") {
+			t.Fatalf("apply unmerged worktree %s = %v, want unmerged error", wt1, err)
+		}
+		if err := cleanMergedBranch(repo, "refs/heads/task/example-1", git.Reference{ID: unmergedTip}, nil, "EXAMPLE", target, true, applyPass); err == nil || !strings.Contains(err.Error(), "branch is not merged into local main") {
+			t.Fatalf("apply unmerged branch = %v, want unmerged error", err)
+		}
+		if applyPass.integratedChecks != 2 {
+			t.Fatalf("apply integratedChecks after unmerged worktree+branch = %d, want 2", applyPass.integratedChecks)
+		}
+		if len(applyPass.integrated) != 0 {
+			t.Fatalf("apply pass unexpectedly populated cache: %d entries", len(applyPass.integrated))
+		}
+
+		// Worktree check for dirty effectively-merged task/example-2 evaluates true,
+		// then keeps the dirty checkout without caching the result.
+		if err := cleanMergedWithPreview(repo, entry2, root, "EXAMPLE", target, true, applyPass); err == nil || strings.Contains(err.Error(), "branch is not merged") {
+			t.Fatalf("apply dirty merged worktree %s = %v, want dirty checkout error", wt2, err)
+		}
+		if applyPass.integratedChecks != 3 || len(applyPass.integrated) != 0 {
+			t.Fatalf("after apply worktree check: integratedChecks=%d cache=%d, want 3/0", applyPass.integratedChecks, len(applyPass.integrated))
+		}
+
+		// Rewind main mid-pass: apply must re-check fresh state even for the exact
+		// same (source, tip, dest) triple and must reject deleting task/example-2.
+		gittest.PublishRef(t, repo, mainRef, base, mainTip)
+		if _, err := cleanupIntegrated(repo, squashedTip, mainTip, "main", applyPass); err == nil || !strings.Contains(err.Error(), "local main changed during cleanup") {
+			t.Fatalf("apply direct re-check after main rewind = %v, want changed error", err)
+		}
+		if err := cleanMergedBranch(repo, "refs/heads/task/example-2", git.Reference{ID: squashedTip}, nil, "EXAMPLE", target, true, applyPass); err == nil || !strings.Contains(err.Error(), "branch is not merged into local main") {
+			t.Fatalf("apply branch check after main rewind = %v, want unmerged error", err)
+		}
+		if applyPass.integratedChecks != 5 || len(applyPass.integrated) != 0 {
+			t.Fatalf("after apply rewind checks: integratedChecks=%d cache=%d, want 5/0", applyPass.integratedChecks, len(applyPass.integrated))
+		}
+		if !fixtureHasBranch(t, repo, "task/example-2") {
+			t.Fatal("task/example-2 should be preserved after main rewind")
+		}
+	})
+}
