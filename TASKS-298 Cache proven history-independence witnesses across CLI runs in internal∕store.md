@@ -1,6 +1,6 @@
 # TASKS-298: Cache proven history-independence witnesses across CLI runs in internal/store
 
-Status: active
+Status: merged
 
 ## Description
 
