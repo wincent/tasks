@@ -1,6 +1,6 @@
 # TASKS-304: Speed up wide-store working-topics test setup in internal/store
 
-Status: open
+Status: active
 
 ## Description
 
