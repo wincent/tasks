@@ -591,6 +591,11 @@ func (s *Session) commitFiles(changes map[string][]byte, options CommitOptions) 
 	if err := state.SyncDirectory(filepath.Dir(indexPath)); err != nil {
 		return revision, err
 	}
+	if common, commonErr := canonical(store.Paths.CommonDir); commonErr == nil {
+		if targetBranch, targetErr := targetBranchAt(store.Repository, revision); targetErr == nil {
+			_ = checkHistoryIndependence(store.Repository, common, revision, targetBranch)
+		}
+	}
 	return revision, nil
 }
 
