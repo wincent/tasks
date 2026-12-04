@@ -1,6 +1,6 @@
 # TASKS-297: Remove dead newWatchStateCache and stubParallelWorker.termGrace in internal/cli
 
-Status: active
+Status: merged
 
 ## Description
 
