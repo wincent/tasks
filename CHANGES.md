@@ -1,5 +1,11 @@
 # Changes
 
+## v0.9.0 — 2026-12-04
+
+- feat: add `--parallel` to `tasks run` to run multiple tasks concurrently (eg. `tasks run 12 13 --parallel`). In the foreground, it shows a live view of just those tasks on interactive terminals and prints a per-task summary when they finish. Combine with `--no-merge` to keep the work for review.
+- feat: add `--background` to `tasks run` and `tasks go` to detach from the terminal. Use `tasks run` with both `--parallel` and `--background` to run a batch concurrently in the background. Monitor progress with `tasks status --watch` or `tasks tail`; if you ned to kill background runs, `tasks status` reports live worker PIDs, including in JSON output.
+- feat: emit [OSC 7501 terminal program status](https://mitchellh.com/writing/program-status-osc7501) for the foreground parallel batch and from `tasks status --watch`, so tmux users can also see when watched background work finishes or needs attention. Both honor the existing [terminal status settings](https://github.com/wincent/tasks/blob/v0.9.0/docs/usage/configuration.md#terminal-status).
+
 ## v0.8.0 — 2026-12-02
 
 - feat: allow forward slashes (`/`) in task titles by substituting `/` with `U+2215` (division slash) in task filenames; interactive `tasks edit` now also renames the task file when the heading title changes.
