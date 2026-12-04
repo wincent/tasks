@@ -1,6 +1,6 @@
 # TASKS-283: Audit findings: performance improvements
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -46,3 +46,15 @@ Found 4 verified, measured performance issues (3 scaling cliffs and 1 duplicate 
 ## Scope Inspected
 
 Inspected hot-path source files across `internal/store/`, `internal/cli/`, `internal/git/`, `internal/query/`, `internal/tail/`, `internal/state/`, `internal/config/`, and `internal/terminal/`.
+
+## Closed (2026-12-04T13:01:04Z)
+
+Reviewed and split approved findings into focused tasks:
+
+- `TASKS-298`: Cache proven history-independence witnesses across CLI runs in internal/store (Finding 1)
+- `TASKS-299`: Memoize cleanupIntegrated results during tasks cleanup preview (Finding 4)
+
+Deferred / rejected:
+
+- **Finding 2 (`tasks cleanup --apply` O(B * N) per-branch working-tree topic rechecks)**: Deferred. Re-verifying mutable working-tree state at every destructive mutation boundary is an explicit, tested ADR-0009 safety invariant (`TestCleanupApplyCachesCommittedTopicsAndRechecksDirtyAndNewCommits`), and weakening it to chunked batching for rare 200+ accumulated branch backlogs trades away concurrency safety (matching `TASKS-266`).
+- **Finding 3 (`Session.NextTaskNumber` full `refs/heads/tasks` history walk)**: Deferred. Already isolated in a single-crossing C raw-ODB prefix/suffix tree-diffing helper per ADR-0012; realistic repos (500-2,000 task commits) run in 66-87 ms (mostly durable fsync, dwarfed by editor/Pi startup), and optimizing it would add both C/cgo `git_revwalk_hide` plumbing and a new durable on-disk witness cache with prefix-scoped overflow invalidation (matching `TASKS-266`).
