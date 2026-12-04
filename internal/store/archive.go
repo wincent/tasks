@@ -89,7 +89,7 @@ func (s *Session) MoveTasks(prefix Prefix, numbers []int, archive bool) ([]Task,
 	snap := tasks.TicketSnapshot(head.ID)
 	selected := make([]Task, 0, len(numbers))
 	for _, number := range numbers {
-		task, err := snap.read(tasks.Prefix, number, true, false)
+		task, err := snap.read(tasks.Prefix, number)
 		if err != nil {
 			return nil, err
 		}
@@ -174,7 +174,7 @@ func (move *archiveMove) check(store *Store, head git.ID, paths *newPathState, i
 	if err := store.requireNewPaths(move.directory(), "archive move destination", []string{move.destination}, head, paths); err != nil {
 		return err
 	}
-	task, err := paths.snapshot.read(move.prefix, move.number, true, false)
+	task, err := paths.snapshot.read(move.prefix, move.number)
 	if err != nil {
 		return err
 	}
