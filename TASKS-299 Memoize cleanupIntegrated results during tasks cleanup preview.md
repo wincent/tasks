@@ -1,6 +1,6 @@
 # TASKS-299: Memoize cleanupIntegrated results during tasks cleanup preview
 
-Status: active
+Status: merged
 
 ## Description
 
