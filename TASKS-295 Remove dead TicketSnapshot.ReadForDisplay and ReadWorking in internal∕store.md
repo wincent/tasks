@@ -1,6 +1,6 @@
 # TASKS-295: Remove dead TicketSnapshot.ReadForDisplay and ReadWorking in internal/store
 
-Status: active
+Status: merged
 
 ## Description
 
