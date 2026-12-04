@@ -1,6 +1,6 @@
 # TASKS-300: Speed up internal/cli listing and cleanup test setup with seedTaskTexts
 
-Status: active
+Status: merged
 
 ## Description
 
