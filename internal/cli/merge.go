@@ -128,7 +128,7 @@ func mergeWork(ctx context.Context, repo *git.Repository, directory, cwd string,
 		p := streams.presentation(streams.Err)
 		p.printTaskHeadline(task, "🔄", p.paint("Merging", "1;36")+" ", fmt.Sprintf(" into local %s...", p.inline(string(target))))
 		if err := publishMerge(ctx, repo, source, task, prefix, target, base, streams); err != nil {
-			if saved == nil || (source.Paths.WorkDir != "" && source.Paths.WorkDir != saved.Worktree) {
+			if saved == nil || source.Paths.WorkDir == "" || source.Paths.WorkDir != saved.Worktree || (saved.Branch != "" && saved.Branch != source.Head.Branch) {
 				saved = &taskSession{Worktree: source.Paths.WorkDir, Branch: source.Head.Branch}
 			}
 			var conflict *mergeConflictError

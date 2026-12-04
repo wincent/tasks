@@ -829,6 +829,110 @@ func TestMergeFFEmptyAndValuelessSettings(t *testing.T) {
 	}
 }
 
+func TestMergeFailureDoesNotMutateUnrelatedSavedSession(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		removeWorktree bool
+		savedBranch    string
+	}{
+		{
+			name:           "branch-only-different-branch",
+			removeWorktree: true,
+			savedBranch:    "refs/heads/task/example-1-old",
+		},
+		{
+			name:           "branch-only-same-branch",
+			removeWorktree: true,
+			savedBranch:    "refs/heads/task/example-1-retained",
+		},
+		{
+			name:           "active-checkout-different-branch",
+			removeWorktree: false,
+			savedBranch:    "refs/heads/task/example-1-old",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo, root := fixture(t)
+			run(t, root, "create", "Merge failure session isolation", "--body", "requirements")
+			worktree := filepath.Join(filepath.Dir(root), "task-worktree")
+			const branch = "task/example-1-retained"
+			fixtureAddBranchWorktree(t, repo, branch, worktree, "main")
+			resolvedWorktree, err := resolvePath(worktree)
+			if err != nil {
+				t.Fatal(err)
+			}
+			commitImplementation(t, worktree, "delivered.txt", "task\n")
+			if tc.removeWorktree {
+				fixtureRemoveWorktree(t, repo, worktree)
+			}
+			base := commitImplementation(t, root, "other.txt", "main\n")
+			setFixtureConfig(t, repo, "merge.ff", "only")
+
+			directory := filepath.Join(fixturePaths(t, repo).CommonDir, "tasks")
+			if err := os.MkdirAll(directory, 0700); err != nil {
+				t.Fatal(err)
+			}
+			savedWorktree := resolvedWorktree
+			if tc.removeWorktree {
+				savedWorktree = filepath.Join(filepath.Dir(root), "deleted-checkout")
+			}
+			id := "35efceb4-a9ae-4ebb-ac22-711c23b7aa01"
+			staleSession := filepath.Join(directory, "sessions", id+".jsonl")
+			stale := taskSession{
+				Worktree:    savedWorktree,
+				Branch:      tc.savedBranch,
+				SessionID:   &id,
+				SessionFile: staleSession,
+				Reason:      "previous failure",
+			}
+			if err := writeTaskSession(directory, 1, stale); err != nil {
+				t.Fatal(err)
+			}
+			claimPath := taskSessionPath(directory, 1)
+			checkoutPath := checkoutSessionPath(directory, stale.Worktree, stale.Branch)
+			beforeClaim := testutil.ReadFile(t, claimPath)
+			beforeCheckout := testutil.ReadFile(t, checkoutPath)
+
+			out, diagnostic, err := invoke(root, "", "merge", "1")
+			if err == nil || !strings.Contains(err.Error(), "merge.ff=only") {
+				t.Fatalf("merge = (%q, %q, %v), want merge.ff=only error", out, diagnostic, err)
+			}
+			assertTaskStatus(t, root, 1, "blocked")
+			if got := fixtureRevision(t, repo, mainRef); got != base {
+				t.Fatalf("main moved to %s on failed merge", got)
+			}
+
+			combined := out + diagnostic + err.Error()
+			if strings.Contains(combined, staleSession) {
+				t.Fatalf("merge failure output leaked unrelated session path %q:\n%s", staleSession, combined)
+			}
+			if afterCheckout := testutil.ReadFile(t, checkoutPath); !bytes.Equal(afterCheckout, beforeCheckout) {
+				t.Fatalf("unrelated checkout session mutated:\nbefore: %s\nafter:  %s", beforeCheckout, afterCheckout)
+			}
+
+			if tc.removeWorktree {
+				if strings.Contains(combined, savedWorktree) || strings.Contains(combined, "Checkout:") {
+					t.Fatalf("branch-only merge failure printed stale checkout %q:\n%s", savedWorktree, combined)
+				}
+				if afterClaim := testutil.ReadFile(t, claimPath); !bytes.Equal(afterClaim, beforeClaim) {
+					t.Fatalf("branch-only merge failure mutated claim file:\nbefore: %s\nafter:  %s", beforeClaim, afterClaim)
+				}
+				return
+			}
+
+			record, err := readTaskSession(directory, 1)
+			if err != nil || record == nil {
+				t.Fatalf("readTaskSession = (%+v, %v)", record, err)
+			}
+			if record.Worktree != resolvedWorktree || record.Branch != "refs/heads/"+branch || record.SessionFile != "" || record.SessionID != nil || !strings.Contains(record.Reason, "merge.ff=only") {
+				t.Fatalf("unexpected updated claim record: %+v", record)
+			}
+		})
+	}
+}
+
 func TestRemovedCommandsAndFlagsAreNotAliases(t *testing.T) {
 	t.Parallel()
 	for _, args := range [][]string{{"queue"}, {"admission"}, {"start", "1"}, {"stop", "1"}, {"complete", "1"}, {"block", "1"}, {"unblock", "1"}, {"reopen", "1"}, {"handoff", "1"}, {"integrate", "1"}, {"submit", "1"}, {"mark-merged", "1"}, {"reservations"}, {"reserve-ticket-number"}, {"release-ticket-number", "1"}, {"validation-plan"}, {"run", "1", "--reuse"}, {"run", "1", "--queue-bound"}, {"pi", "1", "--in-place"}, {"pi", "1", "--resume"}, {"tail", "1", "--no-follow"}, {"tail", "1", "--all"}, {"tail", "1", "--full"}, {"merge", "1", "--no-test"}, {"create", "Title", "--number", "1"}, {"close", "1", "--commit", "HEAD"}} {
