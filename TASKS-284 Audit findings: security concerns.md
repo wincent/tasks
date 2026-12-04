@@ -1,6 +1,6 @@
 # TASKS-284: Audit findings: security concerns
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -35,3 +35,11 @@ Found 1 High and 1 Medium issue in repository-open `commondir` validation (a Uni
 - **C/cgo memory safety** (`internal/git/`, `internal/git/raw_tree.h`, `internal/git/utf8.h`): Zero `C.GoBytes`/`C.GoStringN` narrowing casts; checked copies, `SIZE_MAX` overflow guards, null/bounds checks, and NUL-byte rejections across all C helpers.
 - **External processes, hooks, signing, and terminal sanitization** (`internal/cli/`, `internal/process/`, `internal/adapters/signing/`, `internal/terminal/`, `internal/tail/`): No shell evaluation, `--` separators, proper `core.hooksPath` empty-disable and `~` expansion, interactive TTY control/escape stripping, and strict title/artifact/YAML control-rune validation.
 - **CI and release provenance** (`.github/workflows/`, `bin/`): Least-privilege permissions, `persist-credentials: false`, `gh actions-lock --verify`, SHA-256 verification on `dprint`, out-of-band GPG tag verification (`GOODSIG` + tag name), attestation verification with `--deny-self-hosted-runners`, and draft asset digest checks.
+
+## Closed (2026-12-04T13:01:04Z)
+
+Reviewed and split both approved findings into one focused task:
+
+- `TASKS-289`: Validate commondir ASCII trimming and post-open identity in internal/git (Findings 1 and 2)
+
+No findings rejected or deferred.
