@@ -1,16 +1,20 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/wincent/tasks/internal/git"
 	"github.com/wincent/tasks/internal/gittest"
+	"github.com/wincent/tasks/internal/state"
 	"github.com/wincent/tasks/internal/testutil"
 )
 
@@ -44,6 +48,7 @@ func TestHistoryIndependenceCacheHitsMissesAndRejections(t *testing.T) {
 	}
 	orphan1 := commitEmpty(t, repo, nil, "orphan 1")
 	orphan2 := commitEmpty(t, repo, []git.ID{orphan1}, "orphan 2")
+	orphanOther := commitEmpty(t, repo, nil, "unrelated orphan")
 	main2 := commitEmpty(t, repo, []git.ID{mainRef.ID}, "main 2")
 	merged := commitEmpty(t, repo, []git.ID{orphan1, mainRef.ID}, "merged main into tasks")
 
@@ -73,41 +78,55 @@ func TestHistoryIndependenceCacheHitsMissesAndRejections(t *testing.T) {
 		t.Fatalf("walks after missing target = %d, want 1", got)
 	}
 
-	// Changed tasks OID misses cache, walks once, then hits.
+	// Forward advance on tasks is proven incrementally without MergeBases, then hits.
 	if err := cache.check(repo, commonDir, orphan2, "main"); err != nil {
 		t.Fatalf("changed tasks OID: %v", err)
 	}
-	if got := cache.walkCount(); got != 2 {
-		t.Fatalf("walks after changed tasks OID = %d, want 2", got)
+	if got := cache.walkCount(); got != 1 {
+		t.Fatalf("walks after tasks forward advance = %d, want 1", got)
+	}
+	if got := cache.incrementalCount(); got != 1 {
+		t.Fatalf("incremental proofs after tasks forward advance = %d, want 1", got)
 	}
 	if err := cache.check(repo, commonDir, orphan2, "main"); err != nil {
 		t.Fatalf("cached changed tasks OID: %v", err)
 	}
-	if got := cache.walkCount(); got != 2 {
-		t.Fatalf("walks after second hit = %d, want 2", got)
+	if got := cache.walkCount(); got != 1 || cache.incrementalCount() != 1 {
+		t.Fatalf("after second hit: walks=%d incremental=%d, want 1/1", got, cache.incrementalCount())
 	}
 
-	// Changed target branch ref OID misses cache, walks once, then hits.
+	// Forward advance on target branch is proven incrementally without MergeBases, then hits.
 	gittest.PublishRef(t, repo, "refs/heads/main", main2, mainRef.ID)
 	if err := cache.check(repo, commonDir, orphan2, "main"); err != nil {
 		t.Fatalf("changed target OID: %v", err)
 	}
-	if got := cache.walkCount(); got != 3 {
-		t.Fatalf("walks after changed target OID = %d, want 3", got)
+	if got := cache.walkCount(); got != 1 {
+		t.Fatalf("walks after target forward advance = %d, want 1", got)
+	}
+	if got := cache.incrementalCount(); got != 2 {
+		t.Fatalf("incremental proofs after target forward advance = %d, want 2", got)
 	}
 	if err := cache.check(repo, commonDir, orphan2, "main"); err != nil {
 		t.Fatalf("cached changed target OID: %v", err)
 	}
-	if got := cache.walkCount(); got != 3 {
-		t.Fatalf("walks after third hit = %d, want 3", got)
+	if got := cache.walkCount(); got != 1 || cache.incrementalCount() != 2 {
+		t.Fatalf("after third hit: walks=%d incremental=%d, want 1/2", got, cache.incrementalCount())
+	}
+
+	// Unrelated root commit misses incremental walk and falls back to MergeBases.
+	if err := cache.check(repo, commonDir, orphanOther, "main"); err != nil {
+		t.Fatalf("unrelated orphan root: %v", err)
+	}
+	if got := cache.walkCount(); got != 2 {
+		t.Fatalf("walks after unrelated orphan root = %d, want 2", got)
 	}
 
 	// Different commonDir does not collide with the cached entry.
 	if err := cache.check(repo, commonDir+"-other", orphan2, "main"); err != nil {
 		t.Fatalf("different commonDir: %v", err)
 	}
-	if got := cache.walkCount(); got != 4 {
-		t.Fatalf("walks after different commonDir = %d, want 4", got)
+	if got := cache.walkCount(); got != 3 {
+		t.Fatalf("walks after different commonDir = %d, want 3", got)
 	}
 
 	// Non-independent histories (same commit or merged history) are rejected
@@ -594,6 +613,723 @@ func TestSessionStoreReuseRevalidatesExternalChanges(t *testing.T) {
 		}
 		if session.opens != 1 {
 			t.Fatalf("opens after CommitFiles = %d, want 1", session.opens)
+		}
+	})
+}
+
+func prepareWitnessRepo(t *testing.T) (*git.Repository, string, git.ID, git.ID) {
+	t.Helper()
+	repo := emptyRepository(t)
+	paths, err := repo.Paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	commonDir, err := canonical(paths.CommonDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(commonDir, "tasks"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	mainRef, err := repo.Reference("refs/heads/main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasksRoot := commitEmpty(t, repo, nil, "tasks root")
+	return repo, commonDir, tasksRoot, mainRef.ID
+}
+
+func TestHistoryIndependencePersistedExactAndIncrementalCrossProcess(t *testing.T) {
+	t.Parallel()
+	repo, commonDir, t0, m0 := prepareWitnessRepo(t)
+	witnessPath := historyWitnessPath(commonDir)
+
+	// Process 1: cold cache proves (t0, m0) via MergeBases and writes witness file.
+	var proc1 historyIndependenceCache
+	if err := proc1.check(repo, commonDir, t0, "main"); err != nil {
+		t.Fatalf("proc1 check: %v", err)
+	}
+	if proc1.walkCount() != 1 || proc1.incrementalCount() != 0 {
+		t.Fatalf("proc1 counts: walks=%d incremental=%d, want 1/0", proc1.walkCount(), proc1.incrementalCount())
+	}
+	infoBefore, err := os.Lstat(witnessPath)
+	if err != nil || !infoBefore.Mode().IsRegular() {
+		t.Fatalf("witness file after proc1: info=%v err=%v", infoBefore, err)
+	}
+
+	// Process 2: fresh cache gets an exact persisted hit with 0 MergeBases,
+	// 0 incremental walks, and does not rewrite the witness file.
+	var proc2 historyIndependenceCache
+	if err := proc2.check(repo, commonDir, t0, "main"); err != nil {
+		t.Fatalf("proc2 exact hit: %v", err)
+	}
+	if proc2.walkCount() != 0 || proc2.incrementalCount() != 0 {
+		t.Fatalf("proc2 counts: walks=%d incremental=%d, want 0/0", proc2.walkCount(), proc2.incrementalCount())
+	}
+	infoAfter, err := os.Lstat(witnessPath)
+	if err != nil || !state.SameVersion(infoBefore, infoAfter) {
+		t.Fatalf("exact persisted hit modified witness file: before=%+v after=%+v err=%v", infoBefore, infoAfter, err)
+	}
+
+	// Linear advance on main (m0 -> m1 -> m2): fresh process proves incrementally.
+	m1 := commitEmpty(t, repo, []git.ID{m0}, "main 1")
+	m2 := commitEmpty(t, repo, []git.ID{m1}, "main 2")
+	gittest.PublishRef(t, repo, "refs/heads/main", m2, m0)
+
+	var proc3 historyIndependenceCache
+	if err := proc3.check(repo, commonDir, t0, "main"); err != nil {
+		t.Fatalf("proc3 linear main advance: %v", err)
+	}
+	if proc3.walkCount() != 0 || proc3.incrementalCount() != 1 {
+		t.Fatalf("proc3 counts: walks=%d incremental=%d, want 0/1", proc3.walkCount(), proc3.incrementalCount())
+	}
+
+	// Fresh process gets exact hit on newly persisted (t0, m2).
+	var proc4 historyIndependenceCache
+	if err := proc4.check(repo, commonDir, t0, "main"); err != nil {
+		t.Fatalf("proc4 exact hit on (t0, m2): %v", err)
+	}
+	if proc4.walkCount() != 0 || proc4.incrementalCount() != 0 {
+		t.Fatalf("proc4 counts: walks=%d incremental=%d, want 0/0", proc4.walkCount(), proc4.incrementalCount())
+	}
+
+	// Linear advance on tasks (t0 -> t1 -> t2): fresh process proves incrementally.
+	t1 := commitEmpty(t, repo, []git.ID{t0}, "tasks 1")
+	t2 := commitEmpty(t, repo, []git.ID{t1}, "tasks 2")
+
+	var proc5 historyIndependenceCache
+	if err := proc5.check(repo, commonDir, t2, "main"); err != nil {
+		t.Fatalf("proc5 linear tasks advance: %v", err)
+	}
+	if proc5.walkCount() != 0 || proc5.incrementalCount() != 1 {
+		t.Fatalf("proc5 counts: walks=%d incremental=%d, want 0/1", proc5.walkCount(), proc5.incrementalCount())
+	}
+
+	// Merge commits (diamond merges) on BOTH main and tasks simultaneously.
+	ta := commitEmpty(t, repo, []git.ID{t2}, "tasks branch a")
+	tb := commitEmpty(t, repo, []git.ID{t2}, "tasks branch b")
+	tMerge := commitEmpty(t, repo, []git.ID{ta, tb}, "tasks merge")
+	tTip := commitEmpty(t, repo, []git.ID{tMerge}, "tasks tip")
+
+	ma := commitEmpty(t, repo, []git.ID{m2}, "main branch a")
+	mb := commitEmpty(t, repo, []git.ID{m2}, "main branch b")
+	mMerge := commitEmpty(t, repo, []git.ID{ma, mb}, "main merge")
+	mTip := commitEmpty(t, repo, []git.ID{mMerge}, "main tip")
+	gittest.PublishRef(t, repo, "refs/heads/main", mTip, m2)
+
+	var proc6 historyIndependenceCache
+	if err := proc6.check(repo, commonDir, tTip, "main"); err != nil {
+		t.Fatalf("proc6 dual merge advance: %v", err)
+	}
+	if proc6.walkCount() != 0 || proc6.incrementalCount() != 1 {
+		t.Fatalf("proc6 counts: walks=%d incremental=%d, want 0/1", proc6.walkCount(), proc6.incrementalCount())
+	}
+
+	// Fresh process gets exact hit on (tTip, mTip).
+	var proc7 historyIndependenceCache
+	if err := proc7.check(repo, commonDir, tTip, "main"); err != nil {
+		t.Fatalf("proc7 exact hit on (tTip, mTip): %v", err)
+	}
+	if proc7.walkCount() != 0 || proc7.incrementalCount() != 0 {
+		t.Fatalf("proc7 counts: walks=%d incremental=%d, want 0/0", proc7.walkCount(), proc7.incrementalCount())
+	}
+}
+
+func TestHistoryIndependenceIncrementalFailClosedCases(t *testing.T) {
+	t.Parallel()
+
+	seed := func(t *testing.T) (*git.Repository, string, git.ID, git.ID, git.ID, git.ID) {
+		t.Helper()
+		repo, commonDir, t0, m0 := prepareWitnessRepo(t)
+		t1 := commitEmpty(t, repo, []git.ID{t0}, "tasks 1")
+		m1 := commitEmpty(t, repo, []git.ID{m0}, "main 1")
+		gittest.PublishRef(t, repo, "refs/heads/main", m1, m0)
+		var initCache historyIndependenceCache
+		if err := initCache.check(repo, commonDir, t1, "main"); err != nil {
+			t.Fatalf("seed check: %v", err)
+		}
+		if initCache.walkCount() != 1 {
+			t.Fatalf("seed walks = %d, want 1", initCache.walkCount())
+		}
+		return repo, commonDir, t0, t1, m0, m1
+	}
+
+	t.Run("rebase-tasks-onto-new-root", func(t *testing.T) {
+		t.Parallel()
+		repo, commonDir, _, _, _, _ := seed(t)
+		rebasedTasksRoot := commitEmpty(t, repo, nil, "rebased tasks root")
+		rebasedTasksTip := commitEmpty(t, repo, []git.ID{rebasedTasksRoot}, "rebased tasks tip")
+
+		var fresh historyIndependenceCache
+		if err := fresh.check(repo, commonDir, rebasedTasksTip, "main"); err != nil {
+			t.Fatalf("rebased tasks check: %v", err)
+		}
+		if fresh.walkCount() != 1 || fresh.incrementalCount() != 0 {
+			t.Fatalf("rebased tasks counts: walks=%d incremental=%d, want 1/0", fresh.walkCount(), fresh.incrementalCount())
+		}
+	})
+
+	t.Run("rebase-main-onto-new-root", func(t *testing.T) {
+		t.Parallel()
+		repo, commonDir, _, t1, _, m1 := seed(t)
+		rebasedRoot := commitEmpty(t, repo, nil, "rebased root")
+		rebasedTip := commitEmpty(t, repo, []git.ID{rebasedRoot}, "rebased tip")
+		gittest.PublishRef(t, repo, "refs/heads/main", rebasedTip, m1)
+
+		var fresh historyIndependenceCache
+		if err := fresh.check(repo, commonDir, t1, "main"); err != nil {
+			t.Fatalf("rebased main check: %v", err)
+		}
+		if fresh.walkCount() != 1 || fresh.incrementalCount() != 0 {
+			t.Fatalf("rebased main counts: walks=%d incremental=%d, want 1/0", fresh.walkCount(), fresh.incrementalCount())
+		}
+	})
+
+	t.Run("reset-main-backward", func(t *testing.T) {
+		t.Parallel()
+		repo, commonDir, _, t1, m0, m1 := seed(t)
+		gittest.PublishRef(t, repo, "refs/heads/main", m0, m1)
+
+		var fresh historyIndependenceCache
+		if err := fresh.check(repo, commonDir, t1, "main"); err != nil {
+			t.Fatalf("reset main check: %v", err)
+		}
+		if fresh.walkCount() != 1 || fresh.incrementalCount() != 0 {
+			t.Fatalf("reset main counts: walks=%d incremental=%d, want 1/0", fresh.walkCount(), fresh.incrementalCount())
+		}
+	})
+
+	t.Run("merge-branch-forked-before-cached-tip", func(t *testing.T) {
+		t.Parallel()
+		repo, commonDir, _, t1, m0, m1 := seed(t)
+		// Side branch forked from m0 (before cached witness m1) bypasses m1 on
+		// backward walk and hits main's root commit, so it must fail closed.
+		side := commitEmpty(t, repo, []git.ID{m0}, "side from m0")
+		merged := commitEmpty(t, repo, []git.ID{m1, side}, "merge side into m1")
+		gittest.PublishRef(t, repo, "refs/heads/main", merged, m1)
+
+		var fresh historyIndependenceCache
+		if err := fresh.check(repo, commonDir, t1, "main"); err != nil {
+			t.Fatalf("side-branch merge check: %v", err)
+		}
+		if fresh.walkCount() != 1 || fresh.incrementalCount() != 0 {
+			t.Fatalf("side-branch merge counts: walks=%d incremental=%d, want 1/0", fresh.walkCount(), fresh.incrementalCount())
+		}
+	})
+
+	t.Run("merge-unrelated-orphan-root-into-main", func(t *testing.T) {
+		t.Parallel()
+		repo, commonDir, _, t1, _, m1 := seed(t)
+		extraRoot := commitEmpty(t, repo, nil, "extra unrelated root")
+		merged := commitEmpty(t, repo, []git.ID{m1, extraRoot}, "merge unrelated root")
+		gittest.PublishRef(t, repo, "refs/heads/main", merged, m1)
+
+		var fresh historyIndependenceCache
+		if err := fresh.check(repo, commonDir, t1, "main"); err != nil {
+			t.Fatalf("unrelated root merge check: %v", err)
+		}
+		if fresh.walkCount() != 1 || fresh.incrementalCount() != 0 {
+			t.Fatalf("unrelated root merge counts: walks=%d incremental=%d, want 1/0", fresh.walkCount(), fresh.incrementalCount())
+		}
+	})
+
+	t.Run("step-budget-boundary-and-overflow", func(t *testing.T) {
+		t.Parallel()
+		repo, commonDir, _, t1, _, m1 := seed(t)
+		witnessBytes := testutil.ReadFile(t, historyWitnessPath(commonDir))
+
+		// Build a 257-commit linear chain from m1.
+		cur := m1
+		var atBudget git.ID
+		for i := 1; i <= maxHistoryDeltaCommits+1; i++ {
+			cur = commitEmpty(t, repo, []git.ID{cur}, fmt.Sprintf("step %d", i))
+			if i == maxHistoryDeltaCommits {
+				atBudget = cur
+			}
+		}
+		overBudget := cur
+
+		// Exactly maxHistoryDeltaCommits (256) commits succeeds incrementally.
+		gittest.PublishRef(t, repo, "refs/heads/main", atBudget, m1)
+		var atLimitCache historyIndependenceCache
+		if err := atLimitCache.check(repo, commonDir, t1, "main"); err != nil {
+			t.Fatalf("at-budget check: %v", err)
+		}
+		if atLimitCache.walkCount() != 0 || atLimitCache.incrementalCount() != 1 {
+			t.Fatalf("at-budget counts: walks=%d incremental=%d, want 0/1", atLimitCache.walkCount(), atLimitCache.incrementalCount())
+		}
+
+		// Restore witness file to only (t1, m1) so overBudget is 257 commits ahead.
+		testutil.WriteFile(t, historyWitnessPath(commonDir), witnessBytes)
+		gittest.PublishRef(t, repo, "refs/heads/main", overBudget, atBudget)
+		var overLimitCache historyIndependenceCache
+		if err := overLimitCache.check(repo, commonDir, t1, "main"); err != nil {
+			t.Fatalf("over-budget check: %v", err)
+		}
+		if overLimitCache.walkCount() != 1 || overLimitCache.incrementalCount() != 0 {
+			t.Fatalf("over-budget counts: walks=%d incremental=%d, want 1/0", overLimitCache.walkCount(), overLimitCache.incrementalCount())
+		}
+
+		// Also verify tasks-side budget overflow (256 passes, 257 fails closed).
+		gittest.PublishRef(t, repo, "refs/heads/main", m1, overBudget)
+		testutil.WriteFile(t, historyWitnessPath(commonDir), witnessBytes)
+		tCur := t1
+		var tAtBudget git.ID
+		for i := 1; i <= maxHistoryDeltaCommits+1; i++ {
+			tCur = commitEmpty(t, repo, []git.ID{tCur}, fmt.Sprintf("tasks step %d", i))
+			if i == maxHistoryDeltaCommits {
+				tAtBudget = tCur
+			}
+		}
+		var tasksAtLimit historyIndependenceCache
+		if err := tasksAtLimit.check(repo, commonDir, tAtBudget, "main"); err != nil {
+			t.Fatalf("tasks at-budget check: %v", err)
+		}
+		if tasksAtLimit.walkCount() != 0 || tasksAtLimit.incrementalCount() != 1 {
+			t.Fatalf("tasks at-budget counts: walks=%d incremental=%d, want 0/1", tasksAtLimit.walkCount(), tasksAtLimit.incrementalCount())
+		}
+		testutil.WriteFile(t, historyWitnessPath(commonDir), witnessBytes)
+		var tasksOverLimit historyIndependenceCache
+		if err := tasksOverLimit.check(repo, commonDir, tCur, "main"); err != nil {
+			t.Fatalf("tasks over-budget check: %v", err)
+		}
+		if tasksOverLimit.walkCount() != 1 || tasksOverLimit.incrementalCount() != 0 {
+			t.Fatalf("tasks over-budget counts: walks=%d incremental=%d, want 1/0", tasksOverLimit.walkCount(), tasksOverLimit.incrementalCount())
+		}
+	})
+
+	t.Run("shared-history-detection-remains-fail-closed", func(t *testing.T) {
+		t.Parallel()
+		repo, commonDir, _, t1, _, m1 := seed(t)
+
+		// 1. Merge tasks into main.
+		mainMergedTasks := commitEmpty(t, repo, []git.ID{m1, t1}, "merge tasks into main")
+		gittest.PublishRef(t, repo, "refs/heads/main", mainMergedTasks, m1)
+		var c1 historyIndependenceCache
+		if err := c1.check(repo, commonDir, t1, "main"); err == nil || !strings.Contains(err.Error(), "shares implementation history") {
+			t.Fatalf("merge tasks into main: got %v, want shared-history error", err)
+		}
+		if c1.walkCount() != 1 || c1.incrementalCount() != 0 {
+			t.Fatalf("merge tasks into main counts: walks=%d incremental=%d, want 1/0", c1.walkCount(), c1.incrementalCount())
+		}
+
+		// 2. Merge main into tasks.
+		gittest.PublishRef(t, repo, "refs/heads/main", m1, mainMergedTasks)
+		tasksMergedMain := commitEmpty(t, repo, []git.ID{t1, m1}, "merge main into tasks")
+		var c2 historyIndependenceCache
+		if err := c2.check(repo, commonDir, tasksMergedMain, "main"); err == nil || !strings.Contains(err.Error(), "shares implementation history") {
+			t.Fatalf("merge main into tasks: got %v, want shared-history error", err)
+		}
+		if c2.walkCount() != 1 || c2.incrementalCount() != 0 {
+			t.Fatalf("merge main into tasks counts: walks=%d incremental=%d, want 1/0", c2.walkCount(), c2.incrementalCount())
+		}
+
+		// 3. Point main directly at tasks tip (identical OIDs).
+		gittest.PublishRef(t, repo, "refs/heads/main", t1, m1)
+		var c3 historyIndependenceCache
+		if err := c3.check(repo, commonDir, t1, "main"); err == nil || !strings.Contains(err.Error(), "shares implementation history") {
+			t.Fatalf("identical tips: got %v, want shared-history error", err)
+		}
+		if c3.walkCount() != 1 || c3.incrementalCount() != 0 {
+			t.Fatalf("identical tips counts: walks=%d incremental=%d, want 1/0", c3.walkCount(), c3.incrementalCount())
+		}
+
+		// 4. Both branches merge a shared third commit.
+		sharedThird := commitEmpty(t, repo, nil, "shared third root")
+		tBoth := commitEmpty(t, repo, []git.ID{t1, sharedThird}, "tasks merges shared")
+		mBoth := commitEmpty(t, repo, []git.ID{m1, sharedThird}, "main merges shared")
+		gittest.PublishRef(t, repo, "refs/heads/main", mBoth, t1)
+		var c4 historyIndependenceCache
+		if err := c4.check(repo, commonDir, tBoth, "main"); err == nil || !strings.Contains(err.Error(), "shares implementation history") {
+			t.Fatalf("shared third merge: got %v, want shared-history error", err)
+		}
+		if c4.walkCount() != 1 || c4.incrementalCount() != 0 {
+			t.Fatalf("shared third merge counts: walks=%d incremental=%d, want 1/0", c4.walkCount(), c4.incrementalCount())
+		}
+
+		// None of the rejected pairs were persisted.
+		persisted, ok := readPersistedWitnesses(commonDir)
+		if !ok || len(persisted) != 1 || persisted[0] != (historyWitness{tasksID: t1, targetID: m1}) {
+			t.Fatalf("witness file mutated by rejected checks: ok=%v persisted=%+v", ok, persisted)
+		}
+	})
+
+	t.Run("missing-oid-fails-closed", func(t *testing.T) {
+		t.Parallel()
+		repo, commonDir, _, t1, _, m1 := seed(t)
+		missingID := git.ID{9, 8, 7, 6}
+		var fresh historyIndependenceCache
+		if err := fresh.check(repo, commonDir, missingID, "main"); err == nil || !strings.Contains(err.Error(), "cannot verify task history independence") {
+			t.Fatalf("missing OID: got %v", err)
+		}
+		if fresh.walkCount() != 1 || fresh.incrementalCount() != 0 {
+			t.Fatalf("missing OID counts: walks=%d incremental=%d, want 1/0", fresh.walkCount(), fresh.incrementalCount())
+		}
+		persisted, ok := readPersistedWitnesses(commonDir)
+		if !ok || len(persisted) != 1 || persisted[0] != (historyWitness{tasksID: t1, targetID: m1}) {
+			t.Fatalf("missing OID mutated witness file: ok=%v persisted=%+v", ok, persisted)
+		}
+	})
+}
+
+func TestHistoryIndependenceWitnessFileSecurityAndCorruption(t *testing.T) {
+	t.Parallel()
+
+	t.Run("corrupt-regular-files-fail-closed-and-heal", func(t *testing.T) {
+		t.Parallel()
+		repo, commonDir, t0, m0 := prepareWitnessRepo(t)
+		witnessPath := historyWitnessPath(commonDir)
+		validLine := t0.String() + " " + m0.String() + "\n"
+		oversized := append([]byte(historyWitnessHeader), bytes.Repeat([]byte(validLine), maxPersistedHistoryWitnesses+2)...)
+
+		cases := []struct {
+			name    string
+			payload []byte
+		}{
+			{"empty", []byte{}},
+			{"wrong-version", []byte("v2\n" + validLine)},
+			{"garbage", []byte("corrupt witness bytes\n")},
+			{"truncated-line", []byte(historyWitnessHeader + t0.String() + " " + m0.String()[:12] + "\n")},
+			{"missing-newline", []byte(historyWitnessHeader + t0.String() + " " + m0.String())},
+			{"uppercase-hex", []byte(historyWitnessHeader + strings.ToUpper(t0.String()) + " " + m0.String() + "\n")},
+			{"zero-oid", []byte(historyWitnessHeader + strings.Repeat("0", 40) + " " + m0.String() + "\n")},
+			{"identical-oids", []byte(historyWitnessHeader + t0.String() + " " + t0.String() + "\n")},
+			{"duplicate-lines", []byte(historyWitnessHeader + validLine + validLine)},
+			{"crlf", []byte(historyWitnessHeader + t0.String() + " " + m0.String() + "\r\n")},
+			{"oversized", oversized},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				testutil.WriteFile(t, witnessPath, tc.payload)
+
+				// Shared history with corrupt file must still reject without writing.
+				var badCache historyIndependenceCache
+				if err := badCache.check(repo, commonDir, m0, "main"); err == nil || !strings.Contains(err.Error(), "shares implementation history") {
+					t.Fatalf("shared history under corrupt file: %v", err)
+				}
+				if badCache.walkCount() != 1 {
+					t.Fatalf("shared history walks = %d, want 1", badCache.walkCount())
+				}
+
+				// Independent pair falls back to MergeBases and heals the file.
+				var fresh historyIndependenceCache
+				if err := fresh.check(repo, commonDir, t0, "main"); err != nil {
+					t.Fatalf("independent check under corrupt file: %v", err)
+				}
+				if fresh.walkCount() != 1 || fresh.incrementalCount() != 0 {
+					t.Fatalf("corrupt file counts: walks=%d incremental=%d, want 1/0", fresh.walkCount(), fresh.incrementalCount())
+				}
+
+				// Healed file now produces an exact hit in a fresh process.
+				var healed historyIndependenceCache
+				if err := healed.check(repo, commonDir, t0, "main"); err != nil {
+					t.Fatalf("healed check: %v", err)
+				}
+				if healed.walkCount() != 0 || healed.incrementalCount() != 0 {
+					t.Fatalf("healed counts: walks=%d incremental=%d, want 0/0", healed.walkCount(), healed.incrementalCount())
+				}
+			})
+		}
+	})
+
+	t.Run("symlink-witness-file-fails-closed-and-unmodified", func(t *testing.T) {
+		t.Parallel()
+		repo, commonDir, t0, m0 := prepareWitnessRepo(t)
+		witnessPath := historyWitnessPath(commonDir)
+
+		outside := filepath.Join(t.TempDir(), "outside-witness")
+		outsidePayload := []byte(historyWitnessHeader + t0.String() + " " + m0.String() + "\n")
+		testutil.WriteFile(t, outside, outsidePayload)
+		if err := os.Symlink(outside, witnessPath); err != nil {
+			t.Fatal(err)
+		}
+
+		for range 2 {
+			var fresh historyIndependenceCache
+			if err := fresh.check(repo, commonDir, t0, "main"); err != nil {
+				t.Fatalf("symlink witness check: %v", err)
+			}
+			if fresh.walkCount() != 1 || fresh.incrementalCount() != 0 {
+				t.Fatalf("symlink witness counts: walks=%d incremental=%d, want 1/0", fresh.walkCount(), fresh.incrementalCount())
+			}
+		}
+		info, err := os.Lstat(witnessPath)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("symlink was replaced: info=%v err=%v", info, err)
+		}
+		if got := testutil.ReadFile(t, outside); !bytes.Equal(got, outsidePayload) {
+			t.Fatalf("symlink target modified: %q", got)
+		}
+	})
+
+	t.Run("dangling-symlink-witness-file-fails-closed", func(t *testing.T) {
+		t.Parallel()
+		repo, commonDir, t0, _ := prepareWitnessRepo(t)
+		witnessPath := historyWitnessPath(commonDir)
+		target := filepath.Join(t.TempDir(), "missing-target")
+		if err := os.Symlink(target, witnessPath); err != nil {
+			t.Fatal(err)
+		}
+
+		var fresh historyIndependenceCache
+		if err := fresh.check(repo, commonDir, t0, "main"); err != nil {
+			t.Fatalf("dangling symlink check: %v", err)
+		}
+		if fresh.walkCount() != 1 || fresh.incrementalCount() != 0 {
+			t.Fatalf("dangling symlink counts: walks=%d incremental=%d, want 1/0", fresh.walkCount(), fresh.incrementalCount())
+		}
+		if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("dangling symlink target was created: %v", err)
+		}
+	})
+
+	t.Run("directory-and-fifo-at-witness-path-fail-closed", func(t *testing.T) {
+		t.Parallel()
+		repo, commonDir, t0, _ := prepareWitnessRepo(t)
+		witnessPath := historyWitnessPath(commonDir)
+
+		if err := os.Mkdir(witnessPath, 0700); err != nil {
+			t.Fatal(err)
+		}
+		var dirCache historyIndependenceCache
+		if err := dirCache.check(repo, commonDir, t0, "main"); err != nil {
+			t.Fatalf("directory witness check: %v", err)
+		}
+		if dirCache.walkCount() != 1 {
+			t.Fatalf("directory witness walks = %d, want 1", dirCache.walkCount())
+		}
+		if err := os.Remove(witnessPath); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := syscall.Mkfifo(witnessPath, 0600); err != nil {
+			t.Fatal(err)
+		}
+		var fifoCache historyIndependenceCache
+		if err := fifoCache.check(repo, commonDir, t0, "main"); err != nil {
+			t.Fatalf("fifo witness check: %v", err)
+		}
+		if fifoCache.walkCount() != 1 {
+			t.Fatalf("fifo witness walks = %d, want 1", fifoCache.walkCount())
+		}
+		if info, err := os.Lstat(witnessPath); err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+			t.Fatalf("fifo was modified: info=%v err=%v", info, err)
+		}
+	})
+
+	t.Run("symlink-tasks-state-directory-fails-closed-and-unmodified", func(t *testing.T) {
+		t.Parallel()
+		repo := emptyRepository(t)
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		commonDir, err := canonical(paths.CommonDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mainRef, err := repo.Reference("refs/heads/main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t0 := commitEmpty(t, repo, nil, "tasks root")
+
+		foreign := t.TempDir()
+		foreignPayload := []byte(historyWitnessHeader + t0.String() + " " + mainRef.ID.String() + "\n")
+		testutil.WriteFile(t, filepath.Join(foreign, historyWitnessFileName), foreignPayload)
+		if err := os.Symlink(foreign, filepath.Join(commonDir, "tasks")); err != nil {
+			t.Fatal(err)
+		}
+
+		var fresh historyIndependenceCache
+		if err := fresh.check(repo, commonDir, t0, "main"); err != nil {
+			t.Fatalf("symlink state dir check: %v", err)
+		}
+		if fresh.walkCount() != 1 || fresh.incrementalCount() != 0 {
+			t.Fatalf("symlink state dir counts: walks=%d incremental=%d, want 1/0", fresh.walkCount(), fresh.incrementalCount())
+		}
+
+		// Advancing main must not write into the symlinked foreign directory.
+		m1 := commitEmpty(t, repo, []git.ID{mainRef.ID}, "main 1")
+		gittest.PublishRef(t, repo, "refs/heads/main", m1, mainRef.ID)
+		var fresh2 historyIndependenceCache
+		if err := fresh2.check(repo, commonDir, t0, "main"); err != nil {
+			t.Fatalf("symlink state dir second check: %v", err)
+		}
+		if got := testutil.ReadFile(t, filepath.Join(foreign, historyWitnessFileName)); !bytes.Equal(got, foreignPayload) {
+			t.Fatalf("foreign directory witness file modified: %q", got)
+		}
+	})
+}
+
+func TestHistoryIndependencePersistedWitnessBounds(t *testing.T) {
+	t.Parallel()
+	repo, commonDir, _, m0 := prepareWitnessRepo(t)
+	total := maxPersistedHistoryWitnesses + 10
+	roots := make([]git.ID, total)
+	for i := range total {
+		roots[i] = commitEmpty(t, repo, nil, fmt.Sprintf("root-%d", i))
+		var fresh historyIndependenceCache
+		if err := fresh.check(repo, commonDir, roots[i], "main"); err != nil {
+			t.Fatalf("check root %d: %v", i, err)
+		}
+	}
+
+	data := testutil.ReadFile(t, historyWitnessPath(commonDir))
+	if len(data) > maxHistoryWitnessFileBytes {
+		t.Fatalf("witness file size = %d, exceeds bound %d", len(data), maxHistoryWitnessFileBytes)
+	}
+	persisted, ok := parseHistoryWitnesses(data)
+	if !ok {
+		t.Fatal("persisted witness file failed strict parse")
+	}
+	if len(persisted) != maxPersistedHistoryWitnesses {
+		t.Fatalf("persisted entries = %d, want %d", len(persisted), maxPersistedHistoryWitnesses)
+	}
+	if persisted[0] != (historyWitness{tasksID: roots[total-1], targetID: m0}) {
+		t.Fatalf("newest witness = %+v, want root %d", persisted[0], total-1)
+	}
+	if persisted[len(persisted)-1] != (historyWitness{tasksID: roots[10], targetID: m0}) {
+		t.Fatalf("oldest retained witness = %+v, want root 10", persisted[len(persisted)-1])
+	}
+}
+
+func TestHistoryIndependencePersistedConcurrentProcesses(t *testing.T) {
+	t.Parallel()
+	repo, commonDir, t0, m0 := prepareWitnessRepo(t)
+	related := commitEmpty(t, repo, []git.ID{m0}, "related")
+
+	chain := make([]git.ID, 12)
+	prev := t0
+	for i := range chain {
+		chain[i] = commitEmpty(t, repo, []git.ID{prev}, fmt.Sprintf("chain-%d", i))
+		prev = chain[i]
+	}
+
+	const workers = 4
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for g := range workers {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := range len(chain) {
+				var proc historyIndependenceCache
+				if err := proc.check(repo, commonDir, chain[(i+g)%len(chain)], "main"); err != nil {
+					errs <- err
+					return
+				}
+				if (i+g)%3 == 0 {
+					var badProc historyIndependenceCache
+					if err := badProc.check(repo, commonDir, related, "main"); err == nil {
+						errs <- errors.New("accepted related commit concurrently")
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	data := testutil.ReadFile(t, historyWitnessPath(commonDir))
+	persisted, ok := parseHistoryWitnesses(data)
+	if !ok || len(persisted) == 0 || len(persisted) > maxPersistedHistoryWitnesses {
+		t.Fatalf("persisted file invalid after concurrent writes: ok=%v len=%d", ok, len(persisted))
+	}
+	for _, w := range persisted {
+		if w.tasksID == related {
+			t.Fatal("related commit persisted under concurrency")
+		}
+	}
+}
+
+func TestHistoryIndependenceReadOnlyDoesNotCreateStateDir(t *testing.T) {
+	t.Parallel()
+
+	t.Run("prospective-inspect-without-checkout", func(t *testing.T) {
+		t.Parallel()
+		repo := emptyRepository(t)
+		gittest.SeedLocalTasks(t, repo, "")
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stateDir := filepath.Join(paths.CommonDir, "tasks")
+
+		inspected, err := Inspect(repo, "EXAMPLE")
+		if err != nil {
+			t.Fatal(err)
+		}
+		inspected.Close()
+		if _, err := os.Lstat(stateDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Inspect created %s: %v", stateDir, err)
+		}
+	})
+
+	t.Run("open-inspect-and-signatures-without-session", func(t *testing.T) {
+		t.Parallel()
+		repo, tasks, initial := fixture(t)
+		for key, value := range map[string]string{"user.name": signature.Name, "user.email": signature.Email} {
+			if err := repo.SetLocalConfig(key, value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stateDir := filepath.Join(tasks.Paths.CommonDir, "tasks")
+		if _, err := os.Lstat(stateDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("fixture created %s: %v", stateDir, err)
+		}
+
+		// Even a fresh cache checking directly must not create .git/tasks/.
+		commonDir, err := canonical(tasks.Paths.CommonDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fresh historyIndependenceCache
+		if err := fresh.check(repo, commonDir, initial, "main"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(stateDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("cache.check created %s: %v", stateDir, err)
+		}
+
+		opened, err := Open(repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opened.Close()
+		inspector := NewInspector(repo)
+		view, err := inspector.Inspect("EXAMPLE")
+		if err != nil {
+			t.Fatal(err)
+		}
+		view.Close()
+		inspector.Close()
+		if _, err := MetadataSignatures(repo); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(stateDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("read-only store APIs created %s: %v", stateDir, err)
+		}
+
+		// Once a session creates .git/tasks/ and commits, the witness file is
+		// populated and a fresh cache gets an exact hit with 0 MergeBases walks.
+		rev, err := commitTestFiles(context.Background(), repo, map[string][]byte{
+			"EXAMPLE-1 Persisted.md": []byte("# EXAMPLE-1: Persisted\n\nStatus: open\n"),
+		}, options())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var afterCommit historyIndependenceCache
+		if err := afterCommit.check(repo, commonDir, rev, "main"); err != nil {
+			t.Fatal(err)
+		}
+		if afterCommit.walkCount() != 0 || afterCommit.incrementalCount() != 0 {
+			t.Fatalf("post-commit fresh cache counts: walks=%d incremental=%d, want 0/0", afterCommit.walkCount(), afterCommit.incrementalCount())
 		}
 	})
 }
