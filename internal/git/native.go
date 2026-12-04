@@ -535,7 +535,8 @@ func openValidatedNativeRepository(
 	if err := validateBareDiscoveryPolicy(gitdir, viaDotGit, configuration, preOpen); err != nil {
 		return nil, err
 	}
-	if err := validateRepositoryFormatAndConfig(gitdir, context, configuration, preOpen); err != nil {
+	validatedCommonDir, validatedCommonDirInfo, err := validateRepositoryFormatAndConfig(gitdir, validatedGitDirInfo, context, configuration, preOpen)
+	if err != nil {
 		return nil, err
 	}
 	if hook := beforeOpenRepositoryHook; hook != nil {
@@ -552,6 +553,19 @@ func openValidatedNativeRepository(
 		openedGitDir = C.GoString(rawGitDir)
 	}
 	if err := verifyOpenedRepositoryGitDir(validatedGitDir, validatedGitDirInfo, openedGitDir); err != nil {
+		C.git_repository_free(repo)
+		return nil, err
+	}
+	var openedCommonDir string
+	if rawCommonDir := C.git_repository_commondir(repo); rawCommonDir != nil {
+		openedCommonDir = C.GoString(rawCommonDir)
+	}
+	if openedCommonDir == openedGitDir {
+		if validatedCommonDir != validatedGitDir || !os.SameFile(validatedCommonDirInfo, validatedGitDirInfo) {
+			C.git_repository_free(repo)
+			return nil, errors.New("opened repository changed during discovery")
+		}
+	} else if err := verifyOpenedRepositoryGitDir(validatedCommonDir, validatedCommonDirInfo, openedCommonDir); err != nil {
 		C.git_repository_free(repo)
 		return nil, err
 	}

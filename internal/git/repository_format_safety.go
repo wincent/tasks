@@ -279,70 +279,78 @@ func validateRepositoryOwnership(configuration *environmentConfiguration, resolv
 	return ownershipRejectedError()
 }
 
-func validateCommonDirOwnership(configuration *environmentConfiguration, commonDir string, preOpen *preOpenConfiguration) (string, error) {
+func validateCommonDirOwnership(configuration *environmentConfiguration, commonDir string, preOpen *preOpenConfiguration) (string, os.FileInfo, error) {
 	resolved, err := evalRepositorySymlinks(commonDir)
 	if err != nil {
-		return "", errors.New("cannot validate repository common directory ownership")
+		return "", nil, errors.New("cannot validate repository common directory ownership")
 	}
 	resolved = filepath.Clean(resolved)
-	info, err := os.Stat(resolved)
+	info, err := os.Lstat(resolved)
 	if err != nil || !info.IsDir() {
-		return "", errors.New("cannot validate repository common directory ownership")
+		return "", nil, errors.New("cannot validate repository common directory ownership")
 	}
 	owned, err := repositoryPathOwnedByCurrentUser(resolved)
 	if err != nil {
-		return "", errors.New("cannot validate repository common directory ownership")
+		return "", nil, errors.New("cannot validate repository common directory ownership")
 	}
 	if owned {
-		return resolved, nil
+		return resolved, info, nil
 	}
 	candidates := gitDirectorySafeCandidates(resolved)
 	values, err := configuration.protectedValuesFrom(preOpen, "safe.directory")
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if safeDirectoryAllows(values, candidates...) {
-		return resolved, nil
+		return resolved, info, nil
 	}
-	return "", ownershipRejectedError()
+	return "", nil, ownershipRejectedError()
 }
 
 // Inspect native config before opening the repository: the stable libgit2 ABI
 // cannot represent SHA-256 OIDs and must never attempt format conversion.
-func inspectResolvedRepositoryFormat(resolvedGitDir string, configuration *environmentConfiguration, preOpen *preOpenConfiguration) ([]hasconfigRecord, error) {
+func inspectResolvedRepositoryFormat(resolvedGitDir string, resolvedGitDirInfo os.FileInfo, configuration *environmentConfiguration, preOpen *preOpenConfiguration) ([]hasconfigRecord, string, os.FileInfo, error) {
 	dir := filepath.Clean(resolvedGitDir)
+	commonDirInfo := resolvedGitDirInfo
 	common, _, err := readBoundedRegularFile(filepath.Join(dir, "commondir"), maxCommondirBytes)
 	if err == nil {
-		name := strings.TrimSpace(string(common))
+		name := strings.TrimRight(string(common), " \t\r\n\v\f")
 		if name == "" || strings.ContainsRune(name, 0) {
-			return nil, errors.New("cannot read repository common directory")
+			return nil, "", nil, errors.New("cannot read repository common directory")
 		}
 		if filepath.IsAbs(name) {
 			dir = filepath.Clean(name)
 		} else {
 			dir = filepath.Clean(filepath.Join(dir, name))
 		}
-		resolved, err := validateCommonDirOwnership(configuration, dir, preOpen)
+		resolved, info, err := validateCommonDirOwnership(configuration, dir, preOpen)
 		if err != nil {
-			return nil, err
+			return nil, "", nil, err
 		}
 		dir = resolved
+		commonDirInfo = info
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, errors.New("cannot read repository common directory")
+		return nil, "", nil, errors.New("cannot read repository common directory")
+	} else if commonDirInfo == nil {
+		info, err := os.Lstat(dir)
+		if err != nil || !info.IsDir() {
+			return nil, "", nil, errors.New("cannot validate repository identity")
+		}
+		commonDirInfo = info
 	}
 	configPath := filepath.Join(dir, "config")
 	data, info, err := readBoundedRegularFile(configPath, maxRepositoryConfigBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		configuration.parsedFiles.forget(configPath)
-		return nil, nil
+		return nil, dir, commonDirInfo, nil
 	}
 	if err != nil {
 		configuration.parsedFiles.forget(configPath)
-		return nil, errors.New("cannot read repository format configuration")
+		return nil, "", nil, errors.New("cannot read repository format configuration")
 	}
 	parsed, _, err := configuration.parsedFiles.borrowFile(configPath, configPath, configurationFileContents{info: info, data: data})
 	if err != nil {
-		return nil, errors.New("cannot parse repository format configuration")
+		return nil, "", nil, errors.New("cannot parse repository format configuration")
 	}
 	values := make(map[string]*string, 2)
 	for _, record := range parsed.records {
@@ -359,24 +367,24 @@ func inspectResolvedRepositoryFormat(resolvedGitDir string, configuration *envir
 			continue
 		}
 		if value == nil {
-			return nil, fmt.Errorf("unsupported repository %s (%s); tasktool requires SHA-1 with files-based refs and leaves this repository unchanged; use a compatible checkout or your normal Git workflow", setting.description, setting.key)
+			return nil, "", nil, fmt.Errorf("unsupported repository %s (%s); tasktool requires SHA-1 with files-based refs and leaves this repository unchanged; use a compatible checkout or your normal Git workflow", setting.description, setting.key)
 		}
 		format := *value
 		if !strings.EqualFold(format, setting.supported) {
-			return nil, fmt.Errorf("unsupported repository %s (%s=%q); tasktool requires SHA-1 with files-based refs and leaves this repository unchanged; use a compatible checkout or your normal Git workflow", setting.description, setting.key, format)
+			return nil, "", nil, fmt.Errorf("unsupported repository %s (%s=%q); tasktool requires SHA-1 with files-based refs and leaves this repository unchanged; use a compatible checkout or your normal Git workflow", setting.description, setting.key, format)
 		}
 	}
-	return parsed.records, nil
+	return parsed.records, dir, commonDirInfo, nil
 }
 
 // Preflight local includes referenced by <commondir>/config and
 // <gitdir>/config.worktree before calling C.git_repository_open_ext so
 // libgit2's git_config_add_file_ondisk cannot block on a FIFO or read
 // unbounded special devices during repository open.
-func validateRepositoryFormatAndConfig(rawGitDir string, context configurationContext, configuration *environmentConfiguration, preOpen *preOpenConfiguration) error {
-	localRecords, err := inspectResolvedRepositoryFormat(context.gitdir, configuration, preOpen)
+func validateRepositoryFormatAndConfig(rawGitDir string, validatedGitDirInfo os.FileInfo, context configurationContext, configuration *environmentConfiguration, preOpen *preOpenConfiguration) (string, os.FileInfo, error) {
+	localRecords, resolvedCommonDir, commonDirInfo, err := inspectResolvedRepositoryFormat(context.gitdir, validatedGitDirInfo, configuration, preOpen)
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 	preflightMatches := func(condition, origin string) (bool, error) {
 		matched, err := context.matchesOwnership(condition, origin)
@@ -402,7 +410,7 @@ func validateRepositoryFormatAndConfig(rawGitDir string, context configurationCo
 		files.work = configuration.work
 		baseSources, err = configuration.sources(files)
 		if err != nil {
-			return err
+			return "", nil, err
 		}
 	}
 	// Drop command-scope records: libgit2 does not read them during open and
@@ -435,33 +443,36 @@ func validateRepositoryFormatAndConfig(rawGitDir string, context configurationCo
 		return nil
 	})
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 	if conversionErr != nil {
-		return conversionErr
+		return "", nil, conversionErr
 	}
 	worktreePath := filepath.Join(context.gitdir, "config.worktree")
 	if worktreeEnabled || nativeWorktreeEnabled {
 		worktreeRecords, err := files.borrowRegularRecords(worktreePath)
 		if err != nil {
-			return err
+			return "", nil, err
 		}
-		return (&hasconfigEvaluation{matches: preflightMatches, work: configuration.work}).evaluateEach([]hasconfigSource{{
+		if err := (&hasconfigEvaluation{matches: preflightMatches, work: configuration.work}).evaluateEach([]hasconfigSource{{
 			records: worktreeRecords,
 			load:    files.borrowRecords,
 			level:   int(C.GIT_CONFIG_LEVEL_WORKTREE),
-		}}, nil)
+		}}, nil); err != nil {
+			return "", nil, err
+		}
+		return resolvedCommonDir, commonDirInfo, nil
 	}
 	file, info, err := openConfigurationFile(worktreePath, true)
 	if os.IsNotExist(err) {
-		return nil
+		return resolvedCommonDir, commonDirInfo, nil
 	}
 	if err != nil {
-		return errors.New("cannot read ordinary Git configuration")
+		return "", nil, errors.New("cannot read ordinary Git configuration")
 	}
 	oversized := info.Size() > maxRepositoryConfigBytes
 	if err := file.Close(); err != nil || oversized {
-		return errors.New("cannot read ordinary Git configuration")
+		return "", nil, errors.New("cannot read ordinary Git configuration")
 	}
-	return nil
+	return resolvedCommonDir, commonDirInfo, nil
 }
