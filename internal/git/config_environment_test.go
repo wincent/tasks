@@ -3,6 +3,7 @@ package git
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -380,5 +381,61 @@ func TestInjectedConfigurationGitOracle(t *testing.T) {
 		if err != nil || string(output) != strconv.FormatBool(value)+"\n" {
 			t.Fatalf("Git boolean oracle %s: %q %v; native %v", key, output, err, value)
 		}
+	}
+}
+
+func TestConfigurationBool(t *testing.T) {
+	valid := []struct {
+		name  string
+		entry ConfigurationEntry
+		want  bool
+	}{
+		{name: "valueless", entry: ConfigurationEntry{Name: "tasktool.flag"}, want: true},
+		{name: "true", entry: ConfigurationEntry{Name: "tasktool.flag", Value: "true", HasValue: true}, want: true},
+		{name: "uppercase-true", entry: ConfigurationEntry{Name: "tasktool.flag", Value: "TRUE", HasValue: true}, want: true},
+		{name: "yes", entry: ConfigurationEntry{Name: "tasktool.flag", Value: "yes", HasValue: true}, want: true},
+		{name: "on", entry: ConfigurationEntry{Name: "tasktool.flag", Value: "on", HasValue: true}, want: true},
+		{name: "numeric-nonzero", entry: ConfigurationEntry{Name: "tasktool.flag", Value: "2", HasValue: true}, want: true},
+		{name: "false", entry: ConfigurationEntry{Name: "tasktool.flag", Value: "false", HasValue: true}, want: false},
+		{name: "no", entry: ConfigurationEntry{Name: "tasktool.flag", Value: "no", HasValue: true}, want: false},
+		{name: "off", entry: ConfigurationEntry{Name: "tasktool.flag", Value: "off", HasValue: true}, want: false},
+		{name: "zero", entry: ConfigurationEntry{Name: "tasktool.flag", Value: "0", HasValue: true}, want: false},
+		{name: "empty", entry: ConfigurationEntry{Name: "tasktool.flag", Value: "", HasValue: true}, want: false},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ConfigurationBool(tc.entry)
+			if err != nil {
+				t.Fatalf("ConfigurationBool(%+v) returned unexpected error: %v", tc.entry, err)
+			}
+			if got != tc.want {
+				t.Fatalf("ConfigurationBool(%+v) = %v, want %v", tc.entry, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("invalid", func(t *testing.T) {
+		got, err := ConfigurationBool(ConfigurationEntry{Name: "tasktool.flag", Value: "maybe", HasValue: true})
+		if err == nil {
+			t.Fatalf("ConfigurationBool(\"maybe\") = %v, nil; want error", got)
+		}
+		var native *Error
+		if !errors.As(err, &native) {
+			t.Fatalf("expected *git.Error, got %T: %v", err, err)
+		}
+		if native.Message == "" || native.Message == "native operation failed" {
+			t.Fatalf("expected native libgit2 error detail, got %q", native.Message)
+		}
+	})
+
+	t.Run("nul-byte", func(t *testing.T) {
+		got, err := ConfigurationBool(ConfigurationEntry{Name: "tasktool.flag", Value: "true\x00", HasValue: true})
+		if err == nil {
+			t.Fatalf("ConfigurationBool with NUL = %v, nil; want error", got)
+		}
+	})
+
+	if library.home == "" {
+		t.Fatal("ConfigurationBool did not initialize libgit2")
 	}
 }
