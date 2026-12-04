@@ -1,6 +1,6 @@
 # TASKS-296: Remove dead ActivityTracker.Activity in internal/tail
 
-Status: active
+Status: merged
 
 ## Description
 
