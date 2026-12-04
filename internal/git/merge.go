@@ -229,21 +229,6 @@ func checkoutTrees(repo *C.git_repository, old, next *C.git_tree) error {
 	})
 }
 
-func (r *Repository) RequireClean() error {
-	changes, err := r.Status(false)
-	if err != nil {
-		return err
-	}
-	if len(changes) != 0 {
-		paths, err := r.Paths()
-		if err != nil {
-			return err
-		}
-		return fmt.Errorf("worktree is dirty: %s; commit or move changes before merging", paths.WorkDir)
-	}
-	return r.RequireIdle()
-}
-
 var operationMarkers = []string{"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_START", "index.lock", "HEAD.lock"}
 
 func (r *Repository) RequireIdle() error {

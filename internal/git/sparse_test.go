@@ -88,14 +88,15 @@ func TestSparsePatterns(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			matcher := newSparseMatcher(rules)
 			for _, path := range tc.included {
-				if !rules.includes(path) {
-					t.Errorf("omitted %q", path)
+				if got, ref := matcher.includes(path), referenceSparseIncludes(rules, path); !got || got != ref {
+					t.Errorf("path %q: matcher=%v reference=%v, want true", path, got, ref)
 				}
 			}
 			for _, path := range tc.omitted {
-				if rules.includes(path) {
-					t.Errorf("included %q", path)
+				if got, ref := matcher.includes(path), referenceSparseIncludes(rules, path); got || got != ref {
+					t.Errorf("path %q: matcher=%v reference=%v, want false", path, got, ref)
 				}
 			}
 		})
@@ -105,13 +106,15 @@ func TestSparsePatterns(t *testing.T) {
 		{"[[:upper:]]", "A", "9"}, {"[[:space:]]", "\t", "x"}, {"[a-c]", "B", "z"},
 	} {
 		rules, err := parseSparsePatterns(tc.pattern, true)
-		if err != nil || !rules.includes(tc.yes) || rules.includes(tc.no) {
+		matcher := newSparseMatcher(rules)
+		if err != nil || !matcher.includes(tc.yes) || matcher.includes(tc.no) || !referenceSparseIncludes(rules, tc.yes) || referenceSparseIncludes(rules, tc.no) {
 			t.Fatalf("bracket %+v: %v", tc, err)
 		}
 	}
 	for _, pattern := range []string{"[", "[[:unknown:]]", "[abc"} {
 		rules, err := parseSparsePatterns(pattern, false)
-		if err != nil || rules.includes("a") {
+		matcher := newSparseMatcher(rules)
+		if err != nil || matcher.includes("a") || referenceSparseIncludes(rules, "a") {
 			t.Fatalf("malformed bracket %q: %v", pattern, err)
 		}
 	}
@@ -159,14 +162,15 @@ func TestSparsePatterns(t *testing.T) {
 		if err != nil {
 			t.Fatalf("bracket %q (ignoreCase=%v): %v", tc.pattern, tc.ignoreCase, err)
 		}
+		matcher := newSparseMatcher(rules)
 		for _, path := range tc.included {
-			if !rules.includes(path) {
-				t.Errorf("pattern %q (ignoreCase=%v): omitted %q", tc.pattern, tc.ignoreCase, path)
+			if got, ref := matcher.includes(path), referenceSparseIncludes(rules, path); !got || got != ref {
+				t.Errorf("pattern %q (ignoreCase=%v) path %q: matcher=%v reference=%v, want true", tc.pattern, tc.ignoreCase, path, got, ref)
 			}
 		}
 		for _, path := range tc.omitted {
-			if rules.includes(path) {
-				t.Errorf("pattern %q (ignoreCase=%v): included %q", tc.pattern, tc.ignoreCase, path)
+			if got, ref := matcher.includes(path), referenceSparseIncludes(rules, path); got || got != ref {
+				t.Errorf("pattern %q (ignoreCase=%v) path %q: matcher=%v reference=%v, want false", tc.pattern, tc.ignoreCase, path, got, ref)
 			}
 		}
 	}
@@ -207,14 +211,15 @@ func TestSparsePatterns(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			matcher := newSparseMatcher(rules)
 			for _, path := range tc.included {
-				if !rules.includes(path) {
-					t.Errorf("omitted %q", path)
+				if got, ref := matcher.includes(path), referenceSparseIncludes(rules, path); !got || got != ref {
+					t.Errorf("path %q: matcher=%v reference=%v, want true", path, got, ref)
 				}
 			}
 			for _, path := range tc.omitted {
-				if rules.includes(path) {
-					t.Errorf("included %q", path)
+				if got, ref := matcher.includes(path), referenceSparseIncludes(rules, path); got || got != ref {
+					t.Errorf("path %q: matcher=%v reference=%v, want false", path, got, ref)
 				}
 			}
 		})
@@ -240,10 +245,11 @@ func BenchmarkSparsePatternsIncludes(b *testing.B) {
 			b.Fatal(err)
 		}
 		b.Run(name, func(b *testing.B) {
+			matcher := newSparseMatcher(rules)
 			b.ResetTimer()
 			for b.Loop() {
 				for _, path := range paths {
-					_ = rules.includes(path)
+					_ = matcher.includes(path)
 				}
 			}
 		})
@@ -1120,9 +1126,7 @@ func TestSparseCaseOnlyRenameIgnoreCase(t *testing.T) {
 			}
 			assertExactDiskPath(t, root, to)
 		}
-		if err := r.RequireClean(); err != nil {
-			t.Fatalf("RequireClean: %v", err)
-		}
+		assertCleanRepo(t, r)
 	}
 
 	for _, tc := range cases {
@@ -1536,9 +1540,6 @@ func TestSparseMatcherParityAndReverseScan(t *testing.T) {
 					matcher := newSparseMatcher(rules)
 					for _, path := range order.paths {
 						want := referenceSparseIncludes(rules, path)
-						if got := rules.includes(path); got != want {
-							t.Errorf("%s: rules.includes(%q) = %v, want %v", order.label, path, got, want)
-						}
 						if got := matcher.includes(path); got != want {
 							t.Errorf("%s: matcher.includes(%q) = %v, want %v", order.label, path, got, want)
 						}

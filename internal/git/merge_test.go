@@ -57,9 +57,7 @@ func TestNativeMergePreservesBothParents(t *testing.T) {
 	if err := repo.CleanupOperation(); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.RequireClean(); err != nil {
-		t.Fatal(err)
-	}
+	assertCleanRepo(t, repo)
 	for _, parent := range []ID{base, tip} {
 		ancestor, err := repo.IsAncestor(parent, merged)
 		if err != nil || !ancestor {
@@ -114,9 +112,7 @@ func TestNativeMergeRefusesConflictedCandidate(t *testing.T) {
 	if err != nil || head.ID != left {
 		t.Fatal(head, err)
 	}
-	if err := repo.RequireClean(); err != nil {
-		t.Fatalf("conflicted merge left dirty state: %v", err)
-	}
+	assertCleanRepo(t, repo)
 }
 
 func TestRemoveWorktreeProtectsIgnoredAndChangedResources(t *testing.T) {
@@ -252,9 +248,7 @@ func TestMergeCaseOnlyRenameIgnoreCase(t *testing.T) {
 			if err := repo.CleanupOperation(); err != nil {
 				t.Fatal(err)
 			}
-			if err := repo.RequireClean(); err != nil {
-				t.Fatalf("RequireClean after merge: %v", err)
-			}
+			assertCleanRepo(t, repo)
 
 			entries, err := repo.IndexEntries()
 			if err != nil {
@@ -520,9 +514,7 @@ func TestCheckoutFromTreeRestoresStagedMerge(t *testing.T) {
 	if err := repo.CleanupOperation(); err != nil {
 		t.Fatalf("CleanupOperation: %v", err)
 	}
-	if err := repo.RequireClean(); err != nil {
-		t.Fatalf("RequireClean after restore: %v", err)
-	}
+	assertCleanRepo(t, repo)
 	if got := string(testutil.ReadFile(t, filepath.Join(root, "modify.txt"))); got != "before\n" {
 		t.Fatalf("modify.txt = %q, want %q", got, "before\n")
 	}

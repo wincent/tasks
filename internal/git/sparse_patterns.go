@@ -162,30 +162,6 @@ func (p sparsePatterns) matchLevel(candidate string, directory, included bool) b
 	return included
 }
 
-func (p sparsePatterns) includes(path string) bool {
-	if len(p.rules) == 0 {
-		return false
-	}
-	// Bytes >= 0x80 encode to multi-byte UTF-8 sequences with high bits set, so
-	// '/' boundaries and ASCII uppercase letters are unchanged by encoding once.
-	encoded := sparsePrepare(path, p.ignoreCase)
-	included := false
-	for start := 0; ; {
-		slash := strings.IndexByte(encoded[start:], '/')
-		directory := slash >= 0
-		end := len(encoded)
-		if directory {
-			end = start + slash
-		}
-		included = p.matchLevel(encoded[:end], directory, included)
-		if !directory {
-			break
-		}
-		start = end + 1
-	}
-	return included
-}
-
 type sparseDirFrame struct {
 	end      int
 	included bool
@@ -208,6 +184,8 @@ func (m *sparseMatcher) includes(path string) bool {
 	if len(m.patterns.rules) == 0 {
 		return false
 	}
+	// Bytes >= 0x80 encode to multi-byte UTF-8 sequences with high bits set, so
+	// '/' boundaries and ASCII uppercase letters are unchanged by encoding once.
 	encoded := sparsePrepare(path, m.patterns.ignoreCase)
 
 	dirLen := len(m.dirBuf)
