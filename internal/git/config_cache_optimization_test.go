@@ -15,8 +15,7 @@ import (
 )
 
 func TestConfigurationEffectiveCacheInvalidation(t *testing.T) {
-	injectConfiguration(t)
-	t.Setenv("GIT_CONFIG_PARAMETERS", "")
+	t.Parallel()
 	repo, _ := fixture(t, false)
 	paths, err := repo.Paths()
 	if err != nil {
@@ -282,8 +281,7 @@ func TestConfigurationEffectiveOperationWork(t *testing.T) {
 }
 
 func TestConfigurationEffectiveReuseFreshnessAndRecords(t *testing.T) {
-	injectConfiguration(t)
-	t.Setenv("GIT_CONFIG_PARAMETERS", "")
+	t.Parallel()
 	repo, _ := fixture(t, false)
 	paths, err := repo.Paths()
 	if err != nil {
