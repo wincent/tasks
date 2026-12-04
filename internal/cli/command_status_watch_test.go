@@ -733,7 +733,7 @@ func TestWatchStateCacheReuseAndInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cache := newWatchStateCache(directory)
+	cache := newWatchStateCacheWithScope(directory, nil)
 	cache.now = func() time.Time { return testutil.SettledAfter(nil, state.RacyStatMargin) }
 	defer cache.close()
 
@@ -849,7 +849,7 @@ func TestWatchStateCacheRacyStatGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := dirInfo.ModTime()
-	cache := newWatchStateCache(directory)
+	cache := newWatchStateCacheWithScope(directory, nil)
 	cache.now = func() time.Time { return now }
 	defer cache.close()
 
@@ -978,7 +978,7 @@ func TestWatchStateCacheRacyStatGuard(t *testing.T) {
 	if err := os.Symlink(directory, symlinkDir); err != nil {
 		t.Fatal(err)
 	}
-	symlinkCache := newWatchStateCache(symlinkDir)
+	symlinkCache := newWatchStateCacheWithScope(symlinkDir, nil)
 	symlinkCache.now = func() time.Time { return time.Now().Add(state.RacyStatMargin + time.Hour) }
 	defer symlinkCache.close()
 	_ = symlinkCache.readActivity()
@@ -1028,7 +1028,7 @@ func TestWatchStateCacheClaimRacyStatGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := claimInfo.ModTime()
-	cache := newWatchStateCache(directory)
+	cache := newWatchStateCacheWithScope(directory, nil)
 	cache.now = func() time.Time { return now }
 	defer cache.close()
 
@@ -1408,7 +1408,7 @@ func TestWatchStatusCumulativeExecutionTimeAndCrashCapping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cache := newWatchStateCache(directory)
+	cache := newWatchStateCacheWithScope(directory, nil)
 	cache.now = func() time.Time { return testutil.SettledAfter(nil, state.RacyStatMargin) }
 	defer cache.close()
 	snap := cache.collect(tasks, nil, t0.Add(400*time.Millisecond))
@@ -2000,7 +2000,7 @@ func TestWatchStateCacheMergingActiveTask(t *testing.T) {
 	}
 	defer taskLock3.Close()
 
-	cache := newWatchStateCache(directory)
+	cache := newWatchStateCacheWithScope(directory, nil)
 	cache.now = func() time.Time { return testutil.SettledAfter(nil, state.RacyStatMargin) }
 	defer cache.close()
 

@@ -27,7 +27,6 @@ type stubParallelWorker struct {
 	mu         sync.Mutex
 	waitErr    error
 	terminated bool
-	termGrace  time.Duration
 	onTerm     func()
 }
 
@@ -64,10 +63,9 @@ func (w *stubParallelWorker) Wait() error {
 	return w.waitErr
 }
 
-func (w *stubParallelWorker) Terminate(grace time.Duration) error {
+func (w *stubParallelWorker) Terminate(time.Duration) error {
 	w.mu.Lock()
 	w.terminated = true
-	w.termGrace = grace
 	onTerm := w.onTerm
 	w.mu.Unlock()
 	if onTerm != nil {
