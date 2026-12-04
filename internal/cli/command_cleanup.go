@@ -165,6 +165,12 @@ type tipCacheKey struct {
 	defaultTarget destination
 }
 
+type integratedCacheKey struct {
+	source git.ID
+	tip    git.ID
+	dest   destination
+}
+
 type cachedWorktree struct {
 	entry    checkout
 	rawPath  string
@@ -174,15 +180,18 @@ type cachedWorktree struct {
 // cleanupPass caches per-pass state across a cleanupTask run. Indexed
 // committed topic maps (keyed by immutable store.Branch OID) and validated
 // worktree/store handles are reused across both preview and apply passes;
-// destination tips, full checkout snapshots, and retained branch reservations
-// are cached only in preview mode while apply mode re-resolves destination
-// tips and re-verifies mutable working-tree topics, registrations, and branch
-// reservations at every mutation boundary.
+// destination tips, integration check results, full checkout snapshots, and
+// retained branch reservations are cached only in preview mode while apply
+// mode re-resolves destination tips, re-checks integration, and re-verifies
+// mutable working-tree topics, registrations, and branch reservations at every
+// mutation boundary.
 type cleanupPass struct {
 	repo                      *git.Repository
 	prefix                    store.Prefix
 	apply                     bool
 	tips                      map[tipCacheKey]cachedDestinationTip
+	integrated                map[integratedCacheKey]bool
+	integratedChecks          int
 	storeLoaded               bool
 	tasks                     *store.Store
 	storeErr                  error
@@ -931,6 +940,26 @@ func cleanMergedWithPreview(repo *git.Repository, entry checkout, cwd string, pr
 }
 
 func cleanupIntegrated(repo *git.Repository, source, tip git.ID, dest destination, pass *cleanupPass) (bool, error) {
+	key := integratedCacheKey{source: source, tip: tip, dest: dest}
+	if pass != nil && !pass.apply {
+		if cached, ok := pass.integrated[key]; ok {
+			return cached, nil
+		}
+	}
+	if pass != nil {
+		pass.integratedChecks++
+	}
+	ok, err := checkCleanupIntegrated(repo, source, tip, dest, pass)
+	if err == nil && pass != nil && !pass.apply {
+		if pass.integrated == nil {
+			pass.integrated = make(map[integratedCacheKey]bool)
+		}
+		pass.integrated[key] = ok
+	}
+	return ok, err
+}
+
+func checkCleanupIntegrated(repo *git.Repository, source, tip git.ID, dest destination, pass *cleanupPass) (bool, error) {
 	if reachable, err := repo.IsAncestor(source, tip); err != nil || reachable {
 		return reachable, err
 	}
