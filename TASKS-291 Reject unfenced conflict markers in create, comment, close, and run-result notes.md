@@ -1,6 +1,6 @@
 # TASKS-291: Reject unfenced conflict markers in create, comment, close, and run-result notes
 
-Status: open
+Status: active
 
 ## Description
 
