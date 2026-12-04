@@ -1,6 +1,6 @@
 # TASKS-306: In `tasks status` output abbreviate home path to `~`
 
-Status: open
+Status: active
 
 ## Description
 
