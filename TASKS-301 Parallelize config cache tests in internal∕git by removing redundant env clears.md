@@ -1,6 +1,6 @@
 # TASKS-301: Parallelize config cache tests in internal/git by removing redundant env clears
 
-Status: active
+Status: merged
 
 ## Description
 
