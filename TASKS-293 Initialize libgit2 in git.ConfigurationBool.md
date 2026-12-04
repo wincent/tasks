@@ -1,6 +1,6 @@
 # TASKS-293: Initialize libgit2 in git.ConfigurationBool
 
-Status: merged
+Status: active
 
 ## Description
 
