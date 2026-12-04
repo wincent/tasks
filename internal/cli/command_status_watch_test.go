@@ -1337,7 +1337,7 @@ func TestWatchStatusCumulativeExecutionTimeAndCrashCapping(t *testing.T) {
 	defer lock1.Close()
 
 	// Task 2: blocked with frozen 4m12s elapsed and fresh activity at t0.
-	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 2, "blocked", ""); err != nil {
+	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 2, "blocked", ""); err != nil {
 		t.Fatal(err)
 	}
 	writeSessionFixture(t, directory, 2, root, "refs/heads/task/example-2-b", t0,
@@ -1355,7 +1355,7 @@ func TestWatchStatusCumulativeExecutionTimeAndCrashCapping(t *testing.T) {
 
 	// Task 3: hard-crashed (status=active in git, no run lock, started_at left set).
 	// Prior elapsed 60s, crashed run started 10m ago, last activity 45s after start -> capped at 105s.
-	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 3, "active", ""); err != nil {
+	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 3, "active", ""); err != nil {
 		t.Fatal(err)
 	}
 	crashStart3 := t0.Add(-10 * time.Minute)
@@ -1374,7 +1374,7 @@ func TestWatchStatusCumulativeExecutionTimeAndCrashCapping(t *testing.T) {
 
 	// Task 4: hard-crashed without activity after started_at (activity precedes started_at).
 	// Prior elapsed 30s -> capped at 30s (0s added).
-	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 4, "active", ""); err != nil {
+	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 4, "active", ""); err != nil {
 		t.Fatal(err)
 	}
 	crashStart4 := t0.Add(-5 * time.Minute)
@@ -1919,13 +1919,13 @@ func TestWatchStateCacheMergingActiveTask(t *testing.T) {
 	run(t, root, "create", "Crashed active task", "--body", "requirements")
 	run(t, root, "create", "Merging done task", "--body", "requirements")
 
-	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 1, "active", ""); err != nil {
+	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 1, "active", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 2, "active", ""); err != nil {
+	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 2, "active", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 3, "done", ""); err != nil {
+	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 3, "done", ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2077,7 +2077,7 @@ func TestWatchStatusProgramStatusTransitions(t *testing.T) {
 		t.Parallel()
 		repo, root := fixture(t)
 		run(t, root, "create", "Pre-existing blocked task", "--body", "requirements")
-		if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 1, "blocked", "needs attention"); err != nil {
+		if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 1, "blocked", "needs attention"); err != nil {
 			t.Fatal(err)
 		}
 		paths, err := repo.Paths()
@@ -2128,7 +2128,7 @@ func TestWatchStatusProgramStatusTransitions(t *testing.T) {
 		repo, root := fixture(t)
 		run(t, root, "create", "Clean task", "--body", "requirements")
 		run(t, root, "create", "Pre-existing blocked task", "--body", "requirements")
-		if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 2, "blocked", "already blocked"); err != nil {
+		if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 2, "blocked", "already blocked"); err != nil {
 			t.Fatal(err)
 		}
 		paths, err := repo.Paths()
@@ -2257,7 +2257,7 @@ func TestWatchStatusProgramStatusTransitions(t *testing.T) {
 		t.Parallel()
 		repo, root := fixture(t)
 		run(t, root, "create", "Failing task", "--body", "requirements")
-		if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 1, "active", ""); err != nil {
+		if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 1, "active", ""); err != nil {
 			t.Fatal(err)
 		}
 		paths, err := repo.Paths()
@@ -2291,7 +2291,7 @@ func TestWatchStatusProgramStatusTransitions(t *testing.T) {
 				case 1:
 					lock1.Close()
 					lock1 = nil
-					if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 1, "blocked", "needs attention"); err != nil {
+					if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 1, "blocked", "needs attention"); err != nil {
 						t.Fatal(err)
 					}
 					now = now.Add(d)
@@ -2447,7 +2447,7 @@ func TestWatchStatusProgramStatusTransitions(t *testing.T) {
 							lock1.Close()
 							lock1 = nil
 							if tc.blockFirst {
-								if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 1, "blocked", "task 1 failed"); err != nil {
+								if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 1, "blocked", "task 1 failed"); err != nil {
 									t.Fatal(err)
 								}
 							}
@@ -2544,7 +2544,7 @@ func TestWatchStatusProgramStatusTransitions(t *testing.T) {
 					// Cycle 2 transitions to blocked -> error.
 					lock2.Close()
 					lock2 = nil
-					if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 2, "blocked", "cycle 2 failed"); err != nil {
+					if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 2, "blocked", "cycle 2 failed"); err != nil {
 						t.Fatal(err)
 					}
 					now = now.Add(d)

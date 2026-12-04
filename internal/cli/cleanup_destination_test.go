@@ -88,7 +88,7 @@ func TestCleanupRejectsRetargetAfterDestinationSelection(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer lock.Close()
-			target, err := cleanupDestination(repo, "EXAMPLE", "main", 1)
+			target, err := cleanupDestination(repo, "EXAMPLE", 1)
 			if err != nil || target.destination != "before" {
 				t.Fatalf("expected old topic, got %q: %v", target.destination, err)
 			}
@@ -97,9 +97,9 @@ func TestCleanupRejectsRetargetAfterDestinationSelection(t *testing.T) {
 			testutil.WriteFile(t, ticket, []byte(strings.Replace(string(testutil.ReadFile(t, ticket)), "Topic: before\n", "Topic: after\n", 1)))
 			commitFixtureFiles(t, filepath.Dir(ticket), "retarget task", filepath.Base(ticket))
 			if removal == "worktree" {
-				err = cleanMergedWithPreview(repo, entry, root, "EXAMPLE", "main", target, true, nil)
+				err = cleanMergedWithPreview(repo, entry, root, "EXAMPLE", target, true, nil)
 			} else {
-				err = cleanMergedBranch(repo, refName, ref, nil, "EXAMPLE", "main", target, true, nil)
+				err = cleanMergedBranch(repo, refName, ref, nil, "EXAMPLE", target, true, nil)
 			}
 			var changed *git.ChangedError
 			if !errors.As(err, &changed) || changed.Name != store.Branch || changed.Expected != target.metadata {
@@ -181,10 +181,10 @@ func TestCleanupPassCachesDestinationTips(t *testing.T) {
 		initial := fixtureRevision(t, repo, mainRef)
 		gittest.PublishRef(t, repo, "refs/heads/topic", initial, git.ID{})
 
-		pass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main"}
+		pass := &cleanupPass{repo: repo, prefix: "EXAMPLE"}
 		defer pass.close()
 
-		gotMain, err := pass.tip("main")
+		gotMain, err := pass.tip("main", "main")
 		if err != nil || gotMain != initial {
 			t.Fatalf("initial main tip = %s, %v; want %s", gotMain, err, initial)
 		}
@@ -194,17 +194,17 @@ func TestCleanupPassCachesDestinationTips(t *testing.T) {
 		if next == initial {
 			t.Fatal("commit did not advance main")
 		}
-		if cached, err := pass.tip("main"); err != nil || cached != initial {
+		if cached, err := pass.tip("main", "main"); err != nil || cached != initial {
 			t.Fatalf("cached main tip = %s, %v; want %s", cached, err, initial)
 		}
-		if gotTopic, err := pass.tip("topic"); err != nil || gotTopic != initial {
+		if gotTopic, err := pass.tip("topic", "main"); err != nil || gotTopic != initial {
 			t.Fatalf("topic tip = %s, %v; want %s", gotTopic, err, initial)
 		}
-		if _, err := pass.tip("missing"); err == nil {
+		if _, err := pass.tip("missing", "main"); err == nil {
 			t.Fatal("expected error for missing destination")
 		}
 		gittest.PublishRef(t, repo, "refs/heads/missing", next, git.ID{})
-		if _, err := pass.tip("missing"); err == nil {
+		if _, err := pass.tip("missing", "main"); err == nil {
 			t.Fatal("expected cached error for missing destination")
 		}
 	})
@@ -215,10 +215,10 @@ func TestCleanupPassCachesDestinationTips(t *testing.T) {
 		initial := fixtureRevision(t, repo, mainRef)
 		gittest.PublishRef(t, repo, "refs/heads/topic", initial, git.ID{})
 
-		pass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main", apply: true}
+		pass := &cleanupPass{repo: repo, prefix: "EXAMPLE", apply: true}
 		defer pass.close()
 
-		gotMain, err := pass.tip("main")
+		gotMain, err := pass.tip("main", "main")
 		if err != nil || gotMain != initial {
 			t.Fatalf("initial main tip = %s, %v; want %s", gotMain, err, initial)
 		}
@@ -228,14 +228,14 @@ func TestCleanupPassCachesDestinationTips(t *testing.T) {
 		if next == initial {
 			t.Fatal("commit did not advance main")
 		}
-		if fresh, err := pass.tip("main"); err != nil || fresh != next {
+		if fresh, err := pass.tip("main", "main"); err != nil || fresh != next {
 			t.Fatalf("fresh main tip after advance = %s, %v; want %s", fresh, err, next)
 		}
-		if _, err := pass.tip("missing"); err == nil {
+		if _, err := pass.tip("missing", "main"); err == nil {
 			t.Fatal("expected error for missing destination")
 		}
 		gittest.PublishRef(t, repo, "refs/heads/missing", next, git.ID{})
-		if fresh, err := pass.tip("missing"); err != nil || fresh != next {
+		if fresh, err := pass.tip("missing", "main"); err != nil || fresh != next {
 			t.Fatalf("fresh missing tip after creation = %s, %v; want %s", fresh, err, next)
 		}
 
@@ -244,16 +244,16 @@ func TestCleanupPassCachesDestinationTips(t *testing.T) {
 		gittest.PublishRef(t, repo, "refs/heads/task/example-1", next, git.ID{})
 		gittest.PublishRef(t, repo, "refs/heads/task/example-2", next, git.ID{})
 		meta := fixtureRevision(t, repo, store.Branch)
-		target := cleanupTarget{destination: "topic", metadata: meta}
+		target := cleanupTarget{destination: "topic", defaultTarget: "main", metadata: meta}
 
-		if err := cleanMergedBranch(repo, "refs/heads/task/example-1", git.Reference{ID: next}, nil, "EXAMPLE", "main", target, true, pass); err != nil {
+		if err := cleanMergedBranch(repo, "refs/heads/task/example-1", git.Reference{ID: next}, nil, "EXAMPLE", target, true, pass); err != nil {
 			t.Fatalf("clean first merged branch: %v", err)
 		}
 		gittest.PublishRef(t, repo, "refs/heads/topic", initial, next)
-		if fresh, err := pass.tip("topic"); err != nil || fresh != initial {
+		if fresh, err := pass.tip("topic", "main"); err != nil || fresh != initial {
 			t.Fatalf("fresh topic tip after rewind = %s, %v; want %s", fresh, err, initial)
 		}
-		err = cleanMergedBranch(repo, "refs/heads/task/example-2", git.Reference{ID: next}, nil, "EXAMPLE", "main", target, true, pass)
+		err = cleanMergedBranch(repo, "refs/heads/task/example-2", git.Reference{ID: next}, nil, "EXAMPLE", target, true, pass)
 		if err == nil || !strings.Contains(err.Error(), "branch is not merged into local topic") {
 			t.Fatalf("expected unmerged rejection after destination rewind, got %v", err)
 		}
@@ -324,7 +324,7 @@ func TestCleanupApplyCachesCommittedTopicsAndRechecksDirtyAndNewCommits(t *testi
 		gittest.PublishRef(t, repo, "refs/heads/"+branch, base, git.ID{})
 	}
 
-	pass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main", apply: true}
+	pass := &cleanupPass{repo: repo, prefix: "EXAMPLE", apply: true}
 	defer pass.close()
 
 	meta1 := fixtureRevision(t, repo, store.Branch)
@@ -380,11 +380,10 @@ func TestCleanupApplyFreshCheckoutsReusesUnchangedAndDetectsMutations(t *testing
 	fixtureAddWorktree(t, repo, wt1, "task/example-1")
 
 	pass := &cleanupPass{
-		repo:          repo,
-		prefix:        "EXAMPLE",
-		defaultTarget: "main",
-		apply:         true,
-		now:           func() time.Time { return testutil.SettledAfter(nil, state.RacyStatMargin) },
+		repo:   repo,
+		prefix: "EXAMPLE",
+		apply:  true,
+		now:    func() time.Time { return testutil.SettledAfter(nil, state.RacyStatMargin) },
 	}
 	defer pass.close()
 
@@ -484,11 +483,10 @@ func TestCleanupApplyFreshCheckoutsRacyStatGuard(t *testing.T) {
 
 	now := earliest
 	pass := &cleanupPass{
-		repo:          repo,
-		prefix:        "EXAMPLE",
-		defaultTarget: "main",
-		apply:         true,
-		now:           func() time.Time { return now },
+		repo:   repo,
+		prefix: "EXAMPLE",
+		apply:  true,
+		now:    func() time.Time { return now },
 	}
 	defer pass.close()
 
@@ -919,7 +917,7 @@ func TestCleanupPreviewBatchesCleanlinessAndMatchesApply(t *testing.T) {
 
 	// Verify cleanupPass preview mode resolves all candidates with a single
 	// batched cleanliness check and exact parity against destinationForApply.
-	pass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main"}
+	pass := &cleanupPass{repo: repo, prefix: "EXAMPLE"}
 	defer pass.close()
 	entries, err := pass.checkouts()
 	if err != nil {
@@ -927,7 +925,7 @@ func TestCleanupPreviewBatchesCleanlinessAndMatchesApply(t *testing.T) {
 	}
 	pass.setPreviewCandidates(entries, candidateBranches, func(n int) bool { return n != 0 })
 
-	applyPass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main", apply: true}
+	applyPass := &cleanupPass{repo: repo, prefix: "EXAMPLE", apply: true}
 	defer applyPass.close()
 
 	for _, n := range candidateNums {
@@ -1114,7 +1112,7 @@ func TestCleanupTopicIndexCaseInsensitiveAndDeterministic(t *testing.T) {
 	commitFixtureFiles(t, tasksDir, "record case-colliding topics", filepath.Base(ticket1), filepath.Base(ticket2))
 	meta1 := fixtureRevision(t, repo, store.Branch)
 
-	previewPass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main"}
+	previewPass := &cleanupPass{repo: repo, prefix: "EXAMPLE"}
 	defer previewPass.close()
 	wantTicket1 := "branch is the recorded destination for EXAMPLE-1; retarget that task first"
 	for _, ref := range []string{"refs/heads/task/example-10", "refs/heads/task/EXAMPLE-10"} {
@@ -1126,7 +1124,7 @@ func TestCleanupTopicIndexCaseInsensitiveAndDeterministic(t *testing.T) {
 		t.Fatalf("preview unrecorded branch = %v, want nil", err)
 	}
 
-	applyPass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main", apply: true}
+	applyPass := &cleanupPass{repo: repo, prefix: "EXAMPLE", apply: true}
 	defer applyPass.close()
 	for _, ref := range []string{"refs/heads/task/example-10", "refs/heads/task/EXAMPLE-10"} {
 		if err := applyPass.requireUnrecordedDestinationForApply(meta1, ref); err == nil || err.Error() != wantTicket1 {

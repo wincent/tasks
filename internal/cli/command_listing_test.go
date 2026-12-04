@@ -589,13 +589,13 @@ func TestDescribeActivityMergingRunTaskStaysActive(t *testing.T) {
 	run(t, root, "create", "Merging done task", "--body", "requirements")
 	run(t, root, "create", "Merging blocked task", "--body", "requirements")
 
-	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 1, "active", ""); err != nil {
+	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 1, "active", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 2, "done", ""); err != nil {
+	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 2, "done", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 3, "blocked", ""); err != nil {
+	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 3, "blocked", ""); err != nil {
 		t.Fatal(err)
 	}
 

@@ -43,26 +43,34 @@ func ExitCode(err error) int {
 	return 1
 }
 
-func readTask(ctx context.Context, repo *git.Repository, prefix store.Prefix, n int) (task store.Task, err error) {
+func readTask(ctx context.Context, repo *git.Repository, prefix store.Prefix, n int) (task store.Task, defaultTarget destination, err error) {
 	err = withMetadata(ctx, repo, func(session *store.Session) error {
 		tasks, err := session.Preview(prefix)
 		if err != nil {
 			return err
 		}
 		defer tasks.Close()
+		head, err := tasks.Head()
+		if err != nil {
+			return err
+		}
+		defaultTarget, err = defaultTargetAt(tasks, head.ID)
+		if err != nil {
+			return err
+		}
 		task, err = tasks.ReadWorking(n)
 		return err
 	})
-	return task, err
+	return task, defaultTarget, err
 }
 
-func setResult(ctx context.Context, repo *git.Repository, prefix store.Prefix, defaultTarget destination, n int, status, note string) error {
-	return setResultForTopic(ctx, repo, prefix, defaultTarget, n, status, note, "")
+func setResult(ctx context.Context, repo *git.Repository, prefix store.Prefix, n int, status, note string) error {
+	return setResultForTopic(ctx, repo, prefix, n, status, note, "")
 }
 
-func setResultForTopic(ctx context.Context, repo *git.Repository, prefix store.Prefix, defaultTarget destination, n int, status, note string, topic destination) error {
+func setResultForTopic(ctx context.Context, repo *git.Repository, prefix store.Prefix, n int, status, note string, topic destination) error {
 	return withMetadata(ctx, repo, func(session *store.Session) error {
-		_, err := updateTask(session, prefix, defaultTarget, n, status, "Run result", note, "record "+status+" for", topic)
+		_, err := updateTask(session, prefix, n, status, "Run result", note, "record "+status+" for", topic)
 		return err
 	})
 }
@@ -117,7 +125,7 @@ func launchTaskWithOptionsDetached(ctx context.Context, cwd string, repo *git.Re
 }
 
 func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a arguments, n int, model string, hasModel bool, streams IO, status *terminal.ProgramStatus, detached *detachedRuntime) error {
-	prefix, defaultTarget := a.prefix, a.defaultTarget
+	prefix := a.prefix
 	interactive := a.action == "pi"
 	if err := a.requireLocalHistory(repo); err != nil {
 		return err
@@ -141,7 +149,7 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 	defer func() {
 		finishLock(lock, releaseLocks)
 	}()
-	task, err := readTask(ctx, repo, prefix, n)
+	task, defaultTarget, err := readTask(ctx, repo, prefix, n)
 	if err != nil {
 		return err
 	}
@@ -218,7 +226,7 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 			return err
 		}
 		if err := checkoutHook(ctx, source, base, streams); err != nil {
-			return launchBlocked(repo, directory, prefix, defaultTarget, n, taskSession{Worktree: source.Paths.WorkDir, Branch: source.Head.Branch}, err)
+			return launchBlocked(repo, directory, prefix, n, taskSession{Worktree: source.Paths.WorkDir, Branch: source.Head.Branch}, err)
 		}
 	}
 	root := source.Paths.WorkDir
@@ -259,7 +267,7 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 		return err
 	}
 	defer live.Close()
-	if err := setResult(ctx, repo, prefix, defaultTarget, n, "active", ""); err != nil {
+	if err := setResult(ctx, repo, prefix, n, "active", ""); err != nil {
 		return err
 	}
 
@@ -286,7 +294,7 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 	if err := writeTaskSession(directory, n, record); err != nil {
 		record.StartedAt = ""
 		record.PID = 0
-		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, err)
+		return launchBlocked(repo, directory, prefix, n, record, err)
 	}
 	fmt.Fprintf(streams.Err, "%s\nTopic: %s\nCheckout: %s\nSession: %s\n",
 		diagnostics.task(task.ID(), task.Title, ": "),
@@ -305,7 +313,7 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 		}); err != nil {
 			record.finishRun(streams.currentTime())
 			_ = writeTaskSession(directory, n, record)
-			return launchBlocked(repo, directory, prefix, defaultTarget, n, record, fmt.Errorf("handoff to launcher failed: %w", err))
+			return launchBlocked(repo, directory, prefix, n, record, fmt.Errorf("handoff to launcher failed: %w", err))
 		}
 	}
 	status.Working()
@@ -320,50 +328,50 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 	finishLock(runLock, releaseLocks)
 	switch {
 	case ctx.Err() != nil:
-		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, fmt.Errorf("Pi interrupted: %w", ctx.Err()))
+		return launchBlocked(repo, directory, prefix, n, record, fmt.Errorf("Pi interrupted: %w", ctx.Err()))
 	case result.Code != 0 || result.Err != nil:
-		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, &exitError{Code: result.Code, Err: result.Err})
+		return launchBlocked(repo, directory, prefix, n, record, &exitError{Code: result.Code, Err: result.Err})
 	case progress.failure != "":
-		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, errors.New(progress.failure))
+		return launchBlocked(repo, directory, prefix, n, record, errors.New(progress.failure))
 	case needsAttention(progress.summary):
-		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, errors.New(progress.summary))
+		return launchBlocked(repo, directory, prefix, n, record, errors.New(progress.summary))
 	}
 
 	opened, summary, err := openCheckout(source)
 	if err != nil {
-		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, err)
+		return launchBlocked(repo, directory, prefix, n, record, err)
 	}
 	defer opened.Close()
 	if summary.HeadErr != nil {
-		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, summary.HeadErr)
+		return launchBlocked(repo, directory, prefix, n, record, summary.HeadErr)
 	}
 	head := summary.Head
 	if head.Branch != source.Head.Branch {
-		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, errors.New("Pi changed the task branch; switch back to the task branch and inspect the checkout"))
+		return launchBlocked(repo, directory, prefix, n, record, errors.New("Pi changed the task branch; switch back to the task branch and inspect the checkout"))
 	}
 	record.Summary = shortResult(progress.summary)
 	if err := requireClean(opened); err != nil {
-		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, err)
+		return launchBlocked(repo, directory, prefix, n, record, err)
 	}
 	if err := writeTaskSession(directory, n, record); err != nil {
-		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, err)
+		return launchBlocked(repo, directory, prefix, n, record, err)
 	}
 	base, err = target.tip(repo, defaultTarget)
 	if err != nil {
-		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, err)
+		return launchBlocked(repo, directory, prefix, n, record, err)
 	}
 	included, err := repo.IsAncestor(head.ID, base)
 	if err != nil {
-		return launchBlocked(repo, directory, prefix, defaultTarget, n, record, err)
+		return launchBlocked(repo, directory, prefix, n, record, err)
 	}
 	p := streams.presentation(streams.Out)
 	if included && head.ID == source.Head.ID {
 		if interactive {
 			switch task.Status {
 			case "open", "blocked", "active":
-				return launchBlocked(repo, directory, prefix, defaultTarget, n, record, errors.New("Pi exited without implementation commits; run again to continue, or close if no changes are needed"))
+				return launchBlocked(repo, directory, prefix, n, record, errors.New("Pi exited without implementation commits; run again to continue, or close if no changes are needed"))
 			case "merged", "done":
-				if err := setResult(ctx, repo, prefix, defaultTarget, n, task.Status, ""); err != nil {
+				if err := setResult(ctx, repo, prefix, n, task.Status, ""); err != nil {
 					return err
 				}
 				p.printTaskHeadline(task, "ℹ️", "", " "+p.paint("remains "+task.Status+" without new changes", "1;36")+".")
@@ -375,7 +383,7 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 		if note == "" {
 			note = "Pi exited successfully without new implementation changes."
 		}
-		if err := setResult(ctx, repo, prefix, defaultTarget, n, "closed", note); err != nil {
+		if err := setResult(ctx, repo, prefix, n, "closed", note); err != nil {
 			return err
 		}
 		p.printTaskHeadline(task, "✅", "", " "+p.paint("closed without changes", "1;32")+".")
@@ -383,14 +391,14 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 		return nil
 	}
 	if interactive || a.flags["--no-merge"] {
-		if err := setResult(ctx, repo, prefix, defaultTarget, n, "done", ""); err != nil {
+		if err := setResult(ctx, repo, prefix, n, "done", ""); err != nil {
 			return err
 		}
 		p.printTaskHeadline(task, "✅", "", " "+p.paint("ready for review", "1;32")+".")
 		fmt.Fprintf(streams.Out, "Checkout: %s; session: %s\n", p.inline(root), p.inline(record.SessionFile))
 		return nil
 	}
-	return mergeWork(ctx, repo, directory, cwd, prefix, defaultTarget, n, root, target, streams)
+	return mergeWork(ctx, repo, directory, cwd, prefix, n, root, target, streams)
 }
 
 func finishLock(lock *state.Lock, release bool) {
@@ -414,12 +422,12 @@ func launchPrompt(task store.Task, interactive bool, hint string) string {
 	return prompt
 }
 
-func launchBlocked(repo *git.Repository, directory string, prefix store.Prefix, defaultTarget destination, n int, record taskSession, cause error) error {
+func launchBlocked(repo *git.Repository, directory string, prefix store.Prefix, n int, record taskSession, cause error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	record.Reason = shortResult(cause.Error())
 	return errors.Join(fmt.Errorf("%s needs attention: %w\nCheckout: %s; session: %s\nContinue with `tasks run %d`", prefix.ID(n), cause, record.Worktree, record.SessionFile, n),
-		writeTaskSession(directory, n, record), setResult(ctx, repo, prefix, defaultTarget, n, "blocked", ""))
+		writeTaskSession(directory, n, record), setResult(ctx, repo, prefix, n, "blocked", ""))
 }
 
 func checkoutHook(ctx context.Context, source checkout, base git.ID, streams IO) error {

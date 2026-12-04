@@ -533,7 +533,7 @@ func TestMergeRechecksTopicAfterPreMergeHook(t *testing.T) {
 	if got := fixtureRevision(t, repo, "after"); got != fixtureRevision(t, repo, mainRef) {
 		t.Fatalf("new destination moved: %s", got)
 	}
-	if err := setResultForTopic(context.Background(), repo, "EXAMPLE", "main", 1, "merged", "", "before"); err == nil || !strings.Contains(err.Error(), "topic changed") {
+	if err := setResultForTopic(context.Background(), repo, "EXAMPLE", 1, "merged", "", "before"); err == nil || !strings.Contains(err.Error(), "topic changed") {
 		t.Fatalf("could record merged on a different topic: %v", err)
 	}
 	assertTaskStatus(t, root, 1, "open")
@@ -563,7 +563,7 @@ func TestMergePublicationRejectsRawCommitAfterConfirmation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	metadata, err := confirmMergeDestination(ctx, repo, "EXAMPLE", "main", 1, "before")
+	metadata, err := confirmMergeDestination(ctx, repo, "EXAMPLE", 1, "before")
 	if err != nil {
 		t.Fatal(err)
 	}

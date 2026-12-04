@@ -70,13 +70,13 @@ func mergeTask(ctx context.Context, cwd string, repo *git.Repository, a argument
 		return err
 	}
 	defer lock.Close()
-	return mergeWork(ctx, repo, directory, cwd, prefix, a.defaultTarget, n, a.value("--worktree"), "", streams)
+	return mergeWork(ctx, repo, directory, cwd, prefix, n, a.value("--worktree"), "", streams)
 }
 
 // The caller holds the task lock. Only the local merge (not the agent or
 // development checks) needs serialization against other branch updates.
-func mergeWork(ctx context.Context, repo *git.Repository, directory, cwd string, prefix store.Prefix, defaultTarget destination, n int, selected string, launchedTarget destination, streams IO) error {
-	task, err := readTask(ctx, repo, prefix, n)
+func mergeWork(ctx context.Context, repo *git.Repository, directory, cwd string, prefix store.Prefix, n int, selected string, launchedTarget destination, streams IO) error {
+	task, defaultTarget, err := readTask(ctx, repo, prefix, n)
 	if err != nil {
 		return err
 	}
@@ -107,7 +107,7 @@ func mergeWork(ctx context.Context, repo *git.Repository, directory, cwd string,
 			return fmt.Errorf("no implementation branch for %s; use `tasks run %d`", task.ID(), n)
 		}
 	}
-	if _, err := confirmMergeDestination(ctx, repo, prefix, defaultTarget, n, target); err != nil {
+	if _, err := confirmMergeDestination(ctx, repo, prefix, n, target); err != nil {
 		return err
 	}
 
@@ -127,7 +127,7 @@ func mergeWork(ctx context.Context, repo *git.Repository, directory, cwd string,
 	if !already {
 		p := streams.presentation(streams.Err)
 		p.printTaskHeadline(task, "🔄", p.paint("Merging", "1;36")+" ", fmt.Sprintf(" into local %s...", p.inline(string(target))))
-		if err := publishMerge(ctx, repo, source, task, prefix, defaultTarget, target, base, streams); err != nil {
+		if err := publishMerge(ctx, repo, source, task, prefix, target, base, streams); err != nil {
 			if saved == nil || (source.Paths.WorkDir != "" && source.Paths.WorkDir != saved.Worktree) {
 				saved = &taskSession{Worktree: source.Paths.WorkDir, Branch: source.Head.Branch}
 			}
@@ -147,7 +147,7 @@ func mergeWork(ctx context.Context, repo *git.Repository, directory, cwd string,
 				resume = errors.Join(resume, writeTaskSession(directory, n, *saved))
 			}
 			if ctx.Err() == nil {
-				resume = errors.Join(resume, setResultForTopic(ctx, repo, prefix, defaultTarget, n, "blocked", "", target))
+				resume = errors.Join(resume, setResultForTopic(ctx, repo, prefix, n, "blocked", "", target))
 			}
 			return resume
 		}
@@ -156,7 +156,7 @@ func mergeWork(ctx context.Context, repo *git.Repository, directory, cwd string,
 
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := setResultForTopic(finish, repo, prefix, defaultTarget, n, "merged", "", target); err != nil {
+	if err := setResultForTopic(finish, repo, prefix, n, "merged", "", target); err != nil {
 		return fmt.Errorf("%s is in local %s, but recording the result failed; rerun `tasks merge %d`: %w", task.ID(), target, n, err)
 	}
 	errP := streams.presentation(streams.Err)
@@ -169,12 +169,12 @@ func mergeWork(ctx context.Context, repo *git.Repository, directory, cwd string,
 	p := streams.presentation(streams.Out)
 	p.printTaskHeadline(task, "✅", "", " "+p.paint(fmt.Sprintf("merged into local %s.", target), "1;32"))
 	if source.Paths.WorkDir != "" {
-		cleanup, err := cleanupDestination(repo, prefix, defaultTarget, n)
+		cleanup, err := cleanupDestination(repo, prefix, n)
 		if err == nil {
 			if cleanup.destination != target {
 				err = fmt.Errorf("topic changed from %q to %q; review and retry", target, cleanup.destination)
 			} else {
-				err = cleanMergedWithPreview(repo, source, cwd, prefix, defaultTarget, cleanup, true, nil)
+				err = cleanMergedWithPreview(repo, source, cwd, prefix, cleanup, true, nil)
 			}
 		}
 		if err != nil {
@@ -184,7 +184,7 @@ func mergeWork(ctx context.Context, repo *git.Repository, directory, cwd string,
 	return nil
 }
 
-func confirmMergeDestination(ctx context.Context, repo *git.Repository, prefix store.Prefix, defaultTarget destination, n int, target destination) (git.ID, error) {
+func confirmMergeDestination(ctx context.Context, repo *git.Repository, prefix store.Prefix, n int, target destination) (git.ID, error) {
 	var confirmed git.ID
 	err := withMetadata(ctx, repo, func(session *store.Session) error {
 		tasks, err := session.Preview(prefix)
@@ -193,6 +193,10 @@ func confirmMergeDestination(ctx context.Context, repo *git.Repository, prefix s
 		}
 		defer tasks.Close()
 		head, err := tasks.Head()
+		if err != nil {
+			return err
+		}
+		defaultTarget, err := defaultTargetAt(tasks, head.ID)
 		if err != nil {
 			return err
 		}
@@ -225,7 +229,7 @@ func prepareMergePublication(repo *git.Repository, target destination, merged, b
 	}, actor, "task merge")
 }
 
-func publishMerge(ctx context.Context, repo *git.Repository, source checkout, task store.Task, prefix store.Prefix, defaultTarget, target destination, base git.ID, streams IO) error {
+func publishMerge(ctx context.Context, repo *git.Repository, source checkout, task store.Task, prefix store.Prefix, target destination, base git.ID, streams IO) error {
 	if err := unchangedSource(source); err != nil {
 		return err
 	}
@@ -324,7 +328,7 @@ func publishMerge(ctx context.Context, repo *git.Repository, source checkout, ta
 	}
 	// Hooks and validators can take time or use Git directly. Check the
 	// record again before publishing, even though tasks edit takes our lock.
-	metadata, err := confirmMergeDestination(ctx, repo, prefix, defaultTarget, task.Number, target)
+	metadata, err := confirmMergeDestination(ctx, repo, prefix, task.Number, target)
 	if err != nil {
 		return err
 	}

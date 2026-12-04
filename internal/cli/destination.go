@@ -26,6 +26,18 @@ func validateTopicOption(a arguments) error {
 	return nil
 }
 
+func defaultTargetAt(tasks *store.Store, commit git.ID) (destination, error) {
+	branch, err := tasks.DefaultTargetBranch(commit)
+	if err != nil {
+		return "", err
+	}
+	d := destination(branch)
+	if err := d.validate(); err != nil {
+		return "", err
+	}
+	return d, nil
+}
+
 func taskDestination(content string, defaultTarget destination) (destination, error) {
 	topic, err := store.Topic(content)
 	if err != nil {

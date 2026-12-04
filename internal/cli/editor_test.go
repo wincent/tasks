@@ -1200,7 +1200,6 @@ func TestEditTaskRejectsConcurrentExternalCommitAfterStat(t *testing.T) {
 				t.Fatal(err)
 			}
 			a.prefix = "EXAMPLE"
-			a.defaultTarget = "main"
 
 			slave, readTTY := testutil.CapturePTY(t, 0)
 			var out bytes.Buffer

@@ -354,4 +354,20 @@ func targetBranchAt(repo *git.Repository, commit git.ID) (string, error) {
 	return cfg.DefaultTargetBranch, nil
 }
 
+// DefaultTargetBranch resolves the configured default_target_branch from
+// .tasks.yml at commit.
+func (store *Store) DefaultTargetBranch(commit git.ID) (string, error) {
+	if commit == (git.ID{}) {
+		return "", fmt.Errorf("read .tasks.yml on %s: missing commit revision", Branch)
+	}
+	cfg, found, err := readConfigAt(store.Repository, commit)
+	if err != nil {
+		return "", err
+	}
+	if !found {
+		return "", fmt.Errorf(".tasks.yml is missing from %s; %s", Branch, configSetup)
+	}
+	return cfg.DefaultTargetBranch, nil
+}
+
 func (p Prefix) ID(number int) string { return string(p) + "-" + strconv.Itoa(number) }
