@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -49,20 +48,7 @@ func runBackgroundPiHelper() {
 		}
 	}
 	if gate := os.Getenv("TASK_TEST_PI_GATE_FIFO"); gate != "" {
-		signals := make(chan os.Signal, 1)
-		signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
-		done := make(chan struct{})
-		go func() {
-			if f, err := os.Open(gate); err == nil {
-				_ = f.Close()
-			}
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-signals:
-			os.Exit(1)
-		}
+		waitGateOrSignal(gate)
 	}
 	fmt.Fprintln(os.Stderr, "survived-pty-close")
 	fmt.Println(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Background task complete."}]}}`)
@@ -128,9 +114,6 @@ func waitForLockRelease(t *testing.T, path string, timeout time.Duration) {
 func TestExecutableBackgroundDetachmentSurvivalLoggingAndVisibility(t *testing.T) {
 	t.Parallel()
 	root, paths := seedRepo(t)
-	if err := os.WriteFile(filepath.Join(paths.CommonDir, "info", "exclude"), []byte("/tasks/\n/.agent-worktrees/\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
 	var createOut bytes.Buffer
 	if err := cli.Run(context.Background(), root, []string{"create", "Background task", "--body", "fixture"}, cli.IO{In: strings.NewReader(""), Out: &createOut, Err: &createOut}); err != nil {
 		t.Fatal(err)
@@ -146,39 +129,12 @@ func TestExecutableBackgroundDetachmentSurvivalLoggingAndVisibility(t *testing.T
 		t.Fatal(err)
 	}
 
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	tools := t.TempDir()
-	if err := os.Symlink(executable, filepath.Join(tools, "pi")); err != nil {
-		t.Fatal(err)
-	}
+	tools := piToolDir(t)
 	gateFIFO := filepath.Join(tools, "pi-gate.fifo")
 	if err := syscall.Mkfifo(gateFIFO, 0600); err != nil {
 		t.Fatal(err)
 	}
 	startedPath := filepath.Join(tools, "pi-started")
-
-	master, slave, err := testutil.OpenPTYWithWidth(120)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ptyBuf bytes.Buffer
-	drainDone := make(chan struct{})
-	go func() {
-		defer close(drainDone)
-		tmp := make([]byte, 4096)
-		for {
-			n, readErr := master.Read(tmp)
-			if n > 0 {
-				ptyBuf.Write(tmp[:n])
-			}
-			if readErr != nil {
-				return
-			}
-		}
-	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -193,48 +149,26 @@ func TestExecutableBackgroundDetachmentSurvivalLoggingAndVisibility(t *testing.T
 		"TMUX=/tmp/tmux-1000/default,123,0",
 		"TERM=tmux-256color",
 	)
-	cmd := exec.CommandContext(ctx, executable, "run", "--background", "1")
-	cmd.Dir = root
-	cmd.Env = env
-	cmd.Stdin = slave
-	cmd.Stdout = slave
-	cmd.Stderr = slave
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
-
-	if err := cmd.Start(); err != nil {
-		testutil.ClosePTY(master, slave)
-		t.Fatal(err)
-	}
-	parentPID := cmd.Process.Pid
-	// Close parent's copy of the slave so master reaches EOF/EIO as soon as the
-	// foreground launcher exits, proving the detached worker kept no PTY fd.
-	_ = slave.Close()
+	pty := startPTYCommand(t, ctx, root, env, 120, "run", "--background", "1")
+	parentPID := pty.cmd.Process.Pid
 
 	var workerPID int
 	defer func() {
 		if workerPID > 0 {
 			_ = syscall.Kill(-workerPID, syscall.SIGKILL)
 		}
-		_ = master.Close()
-		<-drainDone
 	}()
 
-	if err := cmd.Wait(); err != nil {
-		_ = master.Close()
-		<-drainDone
-		t.Fatalf("tasks run --background 1 failed: %v\npty output:\n%s", err, ptyBuf.String())
+	if err := pty.cmd.Wait(); err != nil {
+		t.Fatalf("tasks run --background 1 failed: %v\npty output:\n%s", err, pty.buf.String())
 	}
 
 	// Wait for the PTY master reader to observe EOF/EIO without us closing master:
 	// this verifies the detached worker and Pi do not hold the parent PTY open.
-	select {
-	case <-drainDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("parent PTY remained open after foreground launcher exited")
-	}
-	_ = master.Close()
+	pty.waitDrain(t, 5*time.Second, "parent PTY remained open after foreground launcher exited")
+	_ = pty.master.Close()
 
-	ptyOut := strings.ReplaceAll(ptyBuf.String(), "\r\n", "\n")
+	ptyOut := pty.output()
 	testutil.AssertOSC7501States(t, ptyOut)
 	if strings.Contains(ptyOut, "pi-background-stderr") || strings.Contains(ptyOut, "bg-tool") {
 		t.Fatalf("detached output leaked onto parent PTY:\n%q", ptyOut)
@@ -252,6 +186,7 @@ func TestExecutableBackgroundDetachmentSurvivalLoggingAndVisibility(t *testing.T
 		}
 	}
 	pidText := parseFieldValue(ptyOut, "PID")
+	var err error
 	workerPID, err = strconv.Atoi(pidText)
 	if err != nil || workerPID <= 0 {
 		t.Fatalf("invalid PID %q in output:\n%s", pidText, ptyOut)
@@ -307,7 +242,7 @@ func TestExecutableBackgroundDetachmentSurvivalLoggingAndVisibility(t *testing.T
 	// Immediately verify `tasks tail` (inferring the single active task) reads the live session.
 	tailCtx, tailCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer tailCancel()
-	tailCmd := exec.CommandContext(tailCtx, executable, "tail")
+	tailCmd := exec.CommandContext(tailCtx, testExecutable(t), "tail")
 	tailCmd.Dir = root
 	tailCmd.Env = env
 	tailStdout, err := tailCmd.StdoutPipe()
@@ -379,9 +314,6 @@ func TestExecutableBackgroundStartupFailureAndInterruption(t *testing.T) {
 	t.Run("startup failure before handoff writes to stderr and preserves log on ErrBusy", func(t *testing.T) {
 		t.Parallel()
 		root, paths := seedRepo(t)
-		if err := os.WriteFile(filepath.Join(paths.CommonDir, "info", "exclude"), []byte("/tasks/\n/.agent-worktrees/\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
 		var out bytes.Buffer
 		if err := cli.Run(context.Background(), root, []string{"create", "Busy task", "--body", "fixture"}, cli.IO{In: strings.NewReader(""), Out: &out, Err: &out}); err != nil {
 			t.Fatal(err)
@@ -401,13 +333,9 @@ func TestExecutableBackgroundStartupFailureAndInterruption(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		executable, err := os.Executable()
-		if err != nil {
-			t.Fatal(err)
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, executable, "run", "--background", "1")
+		cmd := exec.CommandContext(ctx, testExecutable(t), "run", "--background", "1")
 		cmd.Dir = root
 		cmd.Env = testutil.EnvWithOverrides(nil, "TASK_TEST_MAIN_HELPER=1")
 		var stdout, stderr bytes.Buffer
@@ -435,22 +363,13 @@ func TestExecutableBackgroundStartupFailureAndInterruption(t *testing.T) {
 	t.Run("interrupt during startup handshake sends SIGTERM to child and leaves no orphan", func(t *testing.T) {
 		t.Parallel()
 		root, paths := seedRepo(t)
-		if err := os.WriteFile(filepath.Join(paths.CommonDir, "info", "exclude"), []byte("/tasks/\n/.agent-worktrees/\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
 		var out bytes.Buffer
 		if err := cli.Run(context.Background(), root, []string{"create", "Interrupted startup", "--body", "fixture"}, cli.IO{In: strings.NewReader(""), Out: &out, Err: &out}); err != nil {
 			t.Fatal(err)
 		}
 
-		executable, err := os.Executable()
-		if err != nil {
-			t.Fatal(err)
-		}
-		tools := t.TempDir()
-		if err := os.Symlink(executable, filepath.Join(tools, "pi")); err != nil {
-			t.Fatal(err)
-		}
+		executable := testExecutable(t)
+		tools := piToolDir(t)
 		hooksDir := filepath.Join(paths.CommonDir, "hooks")
 		if err := os.MkdirAll(hooksDir, 0700); err != nil {
 			t.Fatal(err)
@@ -492,7 +411,7 @@ func TestExecutableBackgroundStartupFailureAndInterruption(t *testing.T) {
 		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 			t.Fatal(err)
 		}
-		err = cmd.Wait()
+		err := cmd.Wait()
 		if err == nil {
 			t.Fatalf("expected signal exit; stdout=%q stderr=%q", stdout.String(), stderr.String())
 		}
@@ -525,20 +444,10 @@ func TestExecutableGoBackgroundAndParallelPartialFailure(t *testing.T) {
 	t.Run("go --background", func(t *testing.T) {
 		t.Parallel()
 		root, paths := seedRepo(t)
-		if err := os.WriteFile(filepath.Join(paths.CommonDir, "info", "exclude"), []byte("/tasks/\n/.agent-worktrees/\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		executable, err := os.Executable()
-		if err != nil {
-			t.Fatal(err)
-		}
-		tools := t.TempDir()
-		if err := os.Symlink(executable, filepath.Join(tools, "pi")); err != nil {
-			t.Fatal(err)
-		}
+		tools := piToolDir(t)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, executable, "go", "--background", "Created in background")
+		cmd := exec.CommandContext(ctx, testExecutable(t), "go", "--background", "Created in background")
 		cmd.Dir = root
 		cmd.Env = testutil.EnvWithOverrides(nil, "TASK_TEST_MAIN_HELPER=1", "TASK_TEST_PI_MODE=background", "PATH="+tools)
 		var stdout, stderr bytes.Buffer
@@ -565,9 +474,6 @@ func TestExecutableGoBackgroundAndParallelPartialFailure(t *testing.T) {
 	t.Run("parallel partial failure keeps healthy worker running", func(t *testing.T) {
 		t.Parallel()
 		root, paths := seedRepo(t)
-		if err := os.WriteFile(filepath.Join(paths.CommonDir, "info", "exclude"), []byte("/tasks/\n/.agent-worktrees/\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
 		var out bytes.Buffer
 		if err := cli.Run(context.Background(), root, []string{"create", "Healthy", "--body", "1"}, cli.IO{In: strings.NewReader(""), Out: &out, Err: &out}); err != nil {
 			t.Fatal(err)
@@ -585,21 +491,14 @@ func TestExecutableGoBackgroundAndParallelPartialFailure(t *testing.T) {
 		}
 		defer lock2.Close()
 
-		executable, err := os.Executable()
-		if err != nil {
-			t.Fatal(err)
-		}
-		tools := t.TempDir()
-		if err := os.Symlink(executable, filepath.Join(tools, "pi")); err != nil {
-			t.Fatal(err)
-		}
+		tools := piToolDir(t)
 		gateFIFO := filepath.Join(tools, "gate.fifo")
 		if err := syscall.Mkfifo(gateFIFO, 0600); err != nil {
 			t.Fatal(err)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, executable, "run", "--background", "--parallel", "1", "2")
+		cmd := exec.CommandContext(ctx, testExecutable(t), "run", "--background", "--parallel", "1", "2")
 		cmd.Dir = root
 		cmd.Env = testutil.EnvWithOverrides(nil, "TASK_TEST_MAIN_HELPER=1", "TASK_TEST_PI_MODE=background", "TASK_TEST_PI_GATE_FIFO="+gateFIFO, "PATH="+tools)
 		var stdout, stderr bytes.Buffer

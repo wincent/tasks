@@ -36,26 +36,13 @@ func TestMain(m *testing.M) {
 			}
 		}
 		if filepath.Base(os.Args[0]) == "post-checkout" {
-			signals := make(chan os.Signal, 1)
-			signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 			if readyPath := os.Getenv("TASK_TEST_HOOK_READY"); readyPath != "" {
 				if err := os.WriteFile(readyPath, []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
 					panic(err)
 				}
 			}
 			if gate := os.Getenv("TASK_TEST_HOOK_GATE_FIFO"); gate != "" {
-				done := make(chan struct{})
-				go func() {
-					if f, err := os.Open(gate); err == nil {
-						_ = f.Close()
-					}
-					close(done)
-				}()
-				select {
-				case <-done:
-				case <-signals:
-					os.Exit(1)
-				}
+				waitGateOrSignal(gate)
 			}
 			os.Exit(0)
 		}
@@ -122,25 +109,15 @@ func TestExecutableForwardsAndPreservesSignalsAfterChildCleanup(t *testing.T) {
 		t.Run(value.String(), func(t *testing.T) {
 			t.Parallel()
 			root, paths := seedRepo(t)
-			if err := os.WriteFile(filepath.Join(paths.CommonDir, "info", "exclude"), []byte("/tasks/\n/.agent-worktrees/\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
 			var output bytes.Buffer
 			if err := cli.Run(context.Background(), root, []string{"create", "Signal fixture", "--body", "fixture"}, cli.IO{In: strings.NewReader(""), Out: &output, Err: &output}); err != nil {
 				t.Fatal(err)
 			}
-			executable, err := os.Executable()
-			if err != nil {
-				t.Fatal(err)
-			}
-			tools := t.TempDir()
-			if err := os.Symlink(executable, filepath.Join(tools, "pi")); err != nil {
-				t.Fatal(err)
-			}
+			tools := piToolDir(t)
 			pidPath, signalPath := filepath.Join(tools, "pid"), filepath.Join(tools, "signal")
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			command := exec.CommandContext(ctx, executable, "run", "1")
+			command := exec.CommandContext(ctx, testExecutable(t), "run", "1")
 			command.Dir = root
 			command.Env = testutil.EnvWithOverrides(
 				nil,

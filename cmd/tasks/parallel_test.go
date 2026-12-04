@@ -6,12 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -48,61 +45,15 @@ func runParallelPiHelper() {
 	}
 
 	if gateDir := os.Getenv("TASK_TEST_PI_GATE_DIR"); gateDir != "" && taskID != "" {
-		gate := filepath.Join(gateDir, taskID+".fifo")
-		signals := make(chan os.Signal, 1)
-		signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
-		done := make(chan struct{})
-		go func() {
-			if f, err := os.Open(gate); err == nil {
-				_ = f.Close()
-			}
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-signals:
-			os.Exit(1)
-		}
+		waitGateOrSignal(filepath.Join(gateDir, taskID+".fifo"))
 	}
 	fmt.Fprintf(os.Stderr, "pi-parallel-done-%s\n", taskID)
 	fmt.Println(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Parallel task complete."}]}}`)
 }
 
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-func waitForBufferContains(t *testing.T, buf *syncBuffer, substr string, timeout time.Duration) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if strings.Contains(buf.String(), substr) {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for buffer to contain %q\ngot: %q", substr, buf.String())
-}
-
 func TestExecutableParallelForegroundConcurrentLogsAndOSC7501(t *testing.T) {
 	t.Parallel()
 	root, paths := seedRepo(t)
-	if err := os.WriteFile(filepath.Join(paths.CommonDir, "info", "exclude"), []byte("/tasks/\n/.agent-worktrees/\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
 	var createOut bytes.Buffer
 	for _, title := range []string{"Parallel one", "Parallel two", "Unrelated blocked"} {
 		if err := cli.Run(context.Background(), root, []string{"create", title, "--body", "fixture"}, cli.IO{In: strings.NewReader(""), Out: &createOut, Err: &createOut}); err != nil {
@@ -121,14 +72,7 @@ func TestExecutableParallelForegroundConcurrentLogsAndOSC7501(t *testing.T) {
 	}
 	defer lock3.Close()
 
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	tools := t.TempDir()
-	if err := os.Symlink(executable, filepath.Join(tools, "pi")); err != nil {
-		t.Fatal(err)
-	}
+	tools := piToolDir(t)
 	startedDir := filepath.Join(tools, "started")
 	if err := os.MkdirAll(startedDir, 0700); err != nil {
 		t.Fatal(err)
@@ -143,26 +87,6 @@ func TestExecutableParallelForegroundConcurrentLogsAndOSC7501(t *testing.T) {
 		}
 	}
 
-	master, slave, err := testutil.OpenPTYWithWidth(120)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ptyBuf := &syncBuffer{}
-	drainDone := make(chan struct{})
-	go func() {
-		defer close(drainDone)
-		tmp := make([]byte, 4096)
-		for {
-			n, readErr := master.Read(tmp)
-			if n > 0 {
-				_, _ = ptyBuf.Write(tmp[:n])
-			}
-			if readErr != nil {
-				return
-			}
-		}
-	}()
-
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	env := testutil.EnvWithOverrides(
@@ -176,26 +100,7 @@ func TestExecutableParallelForegroundConcurrentLogsAndOSC7501(t *testing.T) {
 		"TMUX=/tmp/tmux-1000/default,123,0",
 		"TERM=tmux-256color",
 	)
-	cmd := exec.CommandContext(ctx, executable, "run", "--parallel", "1", "2")
-	cmd.Dir = root
-	cmd.Env = env
-	cmd.Stdin = slave
-	cmd.Stdout = slave
-	cmd.Stderr = slave
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
-
-	if err := cmd.Start(); err != nil {
-		testutil.ClosePTY(master, slave)
-		t.Fatal(err)
-	}
-	_ = slave.Close()
-	defer func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = master.Close()
-		<-drainDone
-	}()
+	pty := startPTYCommand(t, ctx, root, env, 120, "run", "--parallel", "1", "2")
 
 	// Wait for both real concurrent Pi helpers to reach their gates simultaneously.
 	waitForFile(t, filepath.Join(startedDir, "EXAMPLE-1"), 10*time.Second)
@@ -213,24 +118,20 @@ func TestExecutableParallelForegroundConcurrentLogsAndOSC7501(t *testing.T) {
 	}
 
 	// Wait until the scoped watch view has entered alt-screen and rendered both tasks.
-	waitForBufferContains(t, ptyBuf, "\x1b[?1049h\x1b[?25l", 5*time.Second)
-	waitForBufferContains(t, ptyBuf, "EXAMPLE-1", 5*time.Second)
-	waitForBufferContains(t, ptyBuf, "EXAMPLE-2", 5*time.Second)
+	waitForBufferContains(t, pty.buf, "\x1b[?1049h\x1b[?25l", 5*time.Second)
+	waitForBufferContains(t, pty.buf, "EXAMPLE-1", 5*time.Second)
+	waitForBufferContains(t, pty.buf, "EXAMPLE-2", 5*time.Second)
 
 	// Release both workers and wait for the foreground command to exit cleanly.
 	releaseFIFO(t, filepath.Join(gateDir, "EXAMPLE-1.fifo"))
 	releaseFIFO(t, filepath.Join(gateDir, "EXAMPLE-2.fifo"))
 
-	if err := cmd.Wait(); err != nil {
-		t.Fatalf("tasks run --parallel 1 2 failed: %v\npty:\n%q", err, ptyBuf.String())
+	if err := pty.cmd.Wait(); err != nil {
+		t.Fatalf("tasks run --parallel 1 2 failed: %v\npty:\n%q", err, pty.buf.String())
 	}
-	select {
-	case <-drainDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("PTY remained open after foreground parallel command exited")
-	}
+	pty.waitDrain(t, 5*time.Second, "PTY remained open after foreground parallel command exited")
 
-	ptyOut := strings.ReplaceAll(ptyBuf.String(), "\r\n", "\n")
+	ptyOut := pty.output()
 	enterSeq := "\x1b[?1049h\x1b[?25l"
 	leaveSeq := "\x1b[?25h\x1b[?1049l"
 	enterIdx := strings.Index(ptyOut, enterSeq)
@@ -280,9 +181,6 @@ func TestExecutableParallelForegroundConcurrentLogsAndOSC7501(t *testing.T) {
 func TestExecutableParallelForegroundInterruptNoOrphansAndClear(t *testing.T) {
 	t.Parallel()
 	root, paths := seedRepo(t)
-	if err := os.WriteFile(filepath.Join(paths.CommonDir, "info", "exclude"), []byte("/tasks/\n/.agent-worktrees/\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
 	var createOut bytes.Buffer
 	for _, title := range []string{"Interrupt one", "Interrupt two"} {
 		if err := cli.Run(context.Background(), root, []string{"create", title, "--body", "fixture"}, cli.IO{In: strings.NewReader(""), Out: &createOut, Err: &createOut}); err != nil {
@@ -290,14 +188,7 @@ func TestExecutableParallelForegroundInterruptNoOrphansAndClear(t *testing.T) {
 		}
 	}
 
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	tools := t.TempDir()
-	if err := os.Symlink(executable, filepath.Join(tools, "pi")); err != nil {
-		t.Fatal(err)
-	}
+	tools := piToolDir(t)
 	startedDir := filepath.Join(tools, "started")
 	if err := os.MkdirAll(startedDir, 0700); err != nil {
 		t.Fatal(err)
@@ -312,26 +203,6 @@ func TestExecutableParallelForegroundInterruptNoOrphansAndClear(t *testing.T) {
 		}
 	}
 
-	master, slave, err := testutil.OpenPTYWithWidth(120)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ptyBuf := &syncBuffer{}
-	drainDone := make(chan struct{})
-	go func() {
-		defer close(drainDone)
-		tmp := make([]byte, 4096)
-		for {
-			n, readErr := master.Read(tmp)
-			if n > 0 {
-				_, _ = ptyBuf.Write(tmp[:n])
-			}
-			if readErr != nil {
-				return
-			}
-		}
-	}()
-
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	env := testutil.EnvWithOverrides(
@@ -345,19 +216,7 @@ func TestExecutableParallelForegroundInterruptNoOrphansAndClear(t *testing.T) {
 		"TMUX=/tmp/tmux-1000/default,123,0",
 		"TERM=tmux-256color",
 	)
-	cmd := exec.CommandContext(ctx, executable, "run", "--parallel", "1", "2")
-	cmd.Dir = root
-	cmd.Env = env
-	cmd.Stdin = slave
-	cmd.Stdout = slave
-	cmd.Stderr = slave
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
-
-	if err := cmd.Start(); err != nil {
-		testutil.ClosePTY(master, slave)
-		t.Fatal(err)
-	}
-	_ = slave.Close()
+	pty := startPTYCommand(t, ctx, root, env, 120, "run", "--parallel", "1", "2")
 
 	var piPIDs []int
 	defer func() {
@@ -366,11 +225,6 @@ func TestExecutableParallelForegroundInterruptNoOrphansAndClear(t *testing.T) {
 				_ = syscall.Kill(-pid, syscall.SIGKILL)
 			}
 		}
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = master.Close()
-		<-drainDone
 	}()
 
 	for _, id := range []string{"EXAMPLE-1", "EXAMPLE-2"} {
@@ -381,27 +235,23 @@ func TestExecutableParallelForegroundInterruptNoOrphansAndClear(t *testing.T) {
 		}
 		piPIDs = append(piPIDs, pid)
 	}
-	waitForBufferContains(t, ptyBuf, "\x1b[?1049h\x1b[?25l", 5*time.Second)
+	waitForBufferContains(t, pty.buf, "\x1b[?1049h\x1b[?25l", 5*time.Second)
 
 	// Send SIGINT (Ctrl-C) to the foreground tasks process.
-	if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
+	if err := pty.cmd.Process.Signal(syscall.SIGINT); err != nil {
 		t.Fatal(err)
 	}
-	waitErr := cmd.Wait()
+	waitErr := pty.cmd.Wait()
 	if waitErr == nil {
-		t.Fatalf("expected SIGINT exit; pty:\n%q", ptyBuf.String())
+		t.Fatalf("expected SIGINT exit; pty:\n%q", pty.buf.String())
 	}
-	status := cmd.ProcessState.Sys().(syscall.WaitStatus)
+	status := pty.cmd.ProcessState.Sys().(syscall.WaitStatus)
 	if !status.Signaled() || status.Signal() != syscall.SIGINT {
-		t.Fatalf("status = %v, want SIGINT; pty:\n%q", status, ptyBuf.String())
+		t.Fatalf("status = %v, want SIGINT; pty:\n%q", status, pty.buf.String())
 	}
-	select {
-	case <-drainDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("PTY remained open after SIGINT exit")
-	}
+	pty.waitDrain(t, 5*time.Second, "PTY remained open after SIGINT exit")
 
-	ptyOut := strings.ReplaceAll(ptyBuf.String(), "\r\n", "\n")
+	ptyOut := pty.output()
 	enterIdx := strings.Index(ptyOut, "\x1b[?1049h\x1b[?25l")
 	leaveIdx := strings.Index(ptyOut, "\x1b[?25h\x1b[?1049l")
 	if enterIdx < 0 || leaveIdx < 0 || enterIdx >= leaveIdx {
