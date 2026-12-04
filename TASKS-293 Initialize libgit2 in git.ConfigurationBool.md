@@ -1,6 +1,6 @@
 # TASKS-293: Initialize libgit2 in git.ConfigurationBool
 
-Status: open
+Status: active
 
 ## Description
 
