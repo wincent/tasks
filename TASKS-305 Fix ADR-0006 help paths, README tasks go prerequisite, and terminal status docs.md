@@ -1,6 +1,6 @@
 # TASKS-305: Fix ADR-0006 help paths, README tasks go prerequisite, and terminal status docs
 
-Status: open
+Status: active
 
 ## Description
 
