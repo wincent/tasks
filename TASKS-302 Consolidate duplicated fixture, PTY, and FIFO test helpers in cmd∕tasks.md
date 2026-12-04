@@ -1,6 +1,6 @@
 # TASKS-302: Consolidate duplicated fixture, PTY, and FIFO test helpers in cmd/tasks
 
-Status: active
+Status: merged
 
 ## Description
 
