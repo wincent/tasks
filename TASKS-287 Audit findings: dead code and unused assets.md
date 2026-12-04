@@ -1,6 +1,6 @@
 # TASKS-287: Audit findings: dead code and unused assets
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -52,3 +52,14 @@ Found 6 concrete dead-code items: 5 production helpers/methods kept alive only b
 - Zero completely unreferenced package-level Go symbols.
 - `internal/testutil/` and `internal/gittest/` helpers all actively used.
 - All 29 registered CLI options, all user/repo config keys, all 16 `bin/` scripts, `.github/workflows/` (`ci.yml`, `release.yml`, `actions.lock`), `licenses/`, and `go.mod` (`github.com/rivo/uniseg v0.4.7`) verified active and clean.
+
+## Closed (2026-12-04T13:01:05Z)
+
+Reviewed and split all 6 approved findings into focused per-package dead-code removal tasks:
+
+- `TASKS-294`: Remove dead Repository.RequireClean and sparsePatterns.includes in internal/git (Findings 1 and 2)
+- `TASKS-295`: Remove dead TicketSnapshot.ReadForDisplay and ReadWorking in internal/store (Finding 3)
+- `TASKS-296`: Remove dead ActivityTracker.Activity in internal/tail (Finding 4)
+- `TASKS-297`: Remove dead newWatchStateCache and stubParallelWorker.termGrace in internal/cli (Findings 5 and 6)
+
+No findings rejected or deferred.
