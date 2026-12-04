@@ -1,6 +1,6 @@
 # TASKS-286: Audit findings: test suite quality
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -54,3 +54,19 @@ The test suite is well-aligned with ADR-0011 and ADR-0005 (full `go test -count=
 ### Informational Observation (Unreproduced)
 
 - During the first full-suite run (`go test -count=1 -json ./...`), `internal/cli` stalled with 16 parallel leaf tests active until hitting the 180s timeout, whereas 5 subsequent runs (including `go test -count=3 ./internal/cli` and full `./...`) passed cleanly in `11.6s-19.5s`. No goroutine dump was captured and the stall did not reproduce; noted for awareness if CI or local runs ever hit a timeout in `internal/cli`.
+
+## Closed (2026-12-04T13:01:04Z)
+
+Reviewed and split approved findings into focused tasks:
+
+- `TASKS-300`: Speed up internal/cli listing and cleanup test setup with seedTaskTexts (Finding 1 non-watch files and Finding 7 redundant `DisableSyncForTesting`)
+- `TASKS-301`: Parallelize config cache tests in internal/git by removing redundant env clears (Finding 2 Part A: `TestConfigurationEffectiveCacheInvalidation` and `TestConfigurationEffectiveReuseFreshnessAndRecords`)
+- `TASKS-302`: Consolidate duplicated fixture, PTY, and FIFO test helpers in cmd/tasks (Finding 3)
+- `TASKS-303`: Streamline watch status test harnesses and setup in internal/cli (Finding 1 watch tests and Finding 4)
+- `TASKS-304`: Speed up wide-store working-topics test setup in internal/store (Finding 5)
+
+Deferred / rejected:
+
+- **Finding 2 Part B (new package-internal env-lookup seam in `internal/git` to parallelize the remaining 58 `t.Setenv` tests)**: Deferred. Threading a custom env-lookup seam through security-critical repository-open and config-admission paths adds permanent production/test plumbing for a package (`5.53s`) that is already well off the `go test ./...` critical path (`internal/cli` at `11.64s`).
+- **Finding 6 (extract shared bash helper for the 3 `bin/test-*-release*` scripts)**: Rejected. `bin/test-release` already completes in `2.33s`, and introducing a sourced library breaks single-file script self-containment for ~40 lines of boilerplate across 3 release test scripts.
+- **Informational observation (unreproduced 180s stall in `internal/cli`)**: Deferred as non-actionable without a goroutine dump or reproduction (5 subsequent runs passed in `11.6s-19.5s`).
