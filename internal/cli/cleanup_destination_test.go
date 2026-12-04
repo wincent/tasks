@@ -139,13 +139,13 @@ func TestCleanupPreviewReusesDestinationsAcrossMultipleBranches(t *testing.T) {
 	const removableB = "task/example-2-second"
 	const unmerged = "task/example-4-unmerged"
 
-	run(t, root, "create", "Parent", "--body", "Protected by child topic")
-	run(t, root, "create", "Removable", "--body", "Merged into main")
-	childPath := strings.TrimSpace(run(t, root, "create", "Child", "--body", "Uses protected branch"))
-	run(t, root, "create", "Pending", "--body", "Has unmerged commits")
-	content := string(testutil.ReadFile(t, childPath))
-	testutil.WriteFile(t, childPath, []byte(strings.Replace(content, "Status: open\n", "Status: open\nTopic: "+protected+"\n", 1)))
-	commitFixtureFiles(t, filepath.Dir(childPath), "record protected destination", filepath.Base(childPath))
+	seedTaskTexts(t, repo, map[string]string{
+		"EXAMPLE-1 Parent.md":    "# EXAMPLE-1: Parent\n\nStatus: open\n\n## Description\n\nProtected by child topic\n",
+		"EXAMPLE-2 Removable.md": "# EXAMPLE-2: Removable\n\nStatus: open\n\n## Description\n\nMerged into main\n",
+		"EXAMPLE-3 Child.md":     "# EXAMPLE-3: Child\n\nStatus: open\nTopic: " + protected + "\n\n## Description\n\nUses protected branch\n",
+		"EXAMPLE-4 Pending.md":   "# EXAMPLE-4: Pending\n\nStatus: open\n\n## Description\n\nHas unmerged commits\n",
+	})
+	run(t, root, "init")
 
 	base := fixtureRevision(t, repo, mainRef)
 	for _, branch := range []string{protected, removableA, removableB} {
@@ -853,29 +853,25 @@ func TestCleanupPreviewBatchesCleanlinessAndMatchesApply(t *testing.T) {
 	repo, root := fixture(t)
 	base := fixtureRevision(t, repo, mainRef)
 
-	// Create tasks 1..9 in the shared tasks checkout.
-	paths := make(map[int]string)
+	// Seed tasks 1..9 (with task 2 archived in archive/0 and task 3 targeting
+	// release/topic) plus a committed ticket in archive/1000 so cleanup spans
+	// multiple archive buckets.
+	files := map[string]string{
+		"archive/0/EXAMPLE-2 Task 2.md":       "# EXAMPLE-2: Task 2\n\nStatus: merged\n\n## Description\n\nBody 2\n",
+		"archive/1000/EXAMPLE-1001 Bucket.md": "# EXAMPLE-1001: Bucket\n\nStatus: merged\n\n## Description\n\nArchived in 1000.\n",
+	}
 	for i := 1; i <= 9; i++ {
-		args := []string{"create", fmt.Sprintf("Task %d", i), "--body", fmt.Sprintf("Body %d", i)}
-		if i == 3 {
-			args = append(args, "--topic", "release/topic")
+		if i == 2 {
+			continue
 		}
-		paths[i] = strings.TrimSpace(run(t, root, args...))
+		topicLine := ""
+		if i == 3 {
+			topicLine = "Topic: release/topic\n"
+		}
+		files[fmt.Sprintf("EXAMPLE-%d Task %d.md", i, i)] = fmt.Sprintf("# EXAMPLE-%d: Task %d\n\nStatus: open\n%s\n## Description\n\nBody %d\n", i, i, topicLine, i)
 	}
-	tasksDir := filepath.Dir(paths[1])
-
-	// Also add a committed ticket in archive/1000 so cleanup spans multiple archive buckets.
-	bucket1000 := filepath.Join(tasksDir, "archive", "1000")
-	if err := os.MkdirAll(bucket1000, 0755); err != nil {
-		t.Fatal(err)
-	}
-	testutil.WriteFile(t, filepath.Join(bucket1000, "EXAMPLE-1001 Bucket.md"), []byte("# EXAMPLE-1001: Bucket\n\nStatus: merged\n\n## Description\n\nArchived in 1000.\n"))
-	commitFixtureFiles(t, tasksDir, "add archived bucket 1000 ticket", "archive/1000/EXAMPLE-1001 Bucket.md")
-
-	// Archive task 2 into archive/0 (mark merged first).
-	testutil.WriteFile(t, paths[2], []byte(strings.Replace(string(testutil.ReadFile(t, paths[2])), "Status: open\n", "Status: merged\n", 1)))
-	commitFixtureFiles(t, tasksDir, "mark task 2 merged", filepath.Base(paths[2]))
-	run(t, root, "archive", "2")
+	seedTaskTexts(t, repo, files)
+	tasksDir := strings.TrimSpace(run(t, root, "init"))
 
 	// Topic branch for task 3 (same tip as main so task 3 is merged into release/topic).
 	gittest.PublishRef(t, repo, "refs/heads/release/topic", base, git.ID{})
@@ -885,14 +881,15 @@ func TestCleanupPreviewBatchesCleanlinessAndMatchesApply(t *testing.T) {
 	// 2: clean archived in archive/0
 	// 3: clean root with Topic: release/topic
 	// 4: dirty working-tree edit
-	testutil.WriteFile(t, paths[4], []byte(string(testutil.ReadFile(t, paths[4]))+"\nLocal edit.\n"))
+	path4 := filepath.Join(tasksDir, "EXAMPLE-4 Task 4.md")
+	testutil.WriteFile(t, path4, []byte(string(testutil.ReadFile(t, path4))+"\nLocal edit.\n"))
 	tasksRepo := openFixtureRepo(t, tasksDir)
 	// 5: assume-unchanged index flag
-	gittest.SetAssumeValid(t, tasksRepo, filepath.Base(paths[5]), true)
+	gittest.SetAssumeValid(t, tasksRepo, "EXAMPLE-5 Task 5.md", true)
 	// 6: skip-worktree index flag
-	gittest.SetSkipWorktree(t, tasksRepo, filepath.Base(paths[6]), true)
+	gittest.SetSkipWorktree(t, tasksRepo, "EXAMPLE-6 Task 6.md", true)
 	// 7: committed ticket deleted locally
-	if err := os.Remove(paths[7]); err != nil {
+	if err := os.Remove(filepath.Join(tasksDir, "EXAMPLE-7 Task 7.md")); err != nil {
 		t.Fatal(err)
 	}
 	// 8: duplicate ticket file locally

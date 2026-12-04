@@ -17,9 +17,6 @@ import (
 
 func TestPrepareSessionCreatesDurableHeaderAtomically(t *testing.T) {
 	t.Parallel()
-	// Confirm DisableSyncForTesting (already enabled in TestMain) is idempotent
-	// and respected by prepareSession's state.Batch durability path.
-	state.DisableSyncForTesting()
 
 	base := t.TempDir()
 	stateDir := filepath.Join(base, "state")
