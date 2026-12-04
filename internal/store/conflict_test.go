@@ -27,6 +27,9 @@ func TestStatusConflictDiagnostics(t *testing.T) {
 		{"incomplete", "Status: open\n<<<<<<< HEAD\nleft\n=======\nright\n", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			if got := HasMergeConflict(test.content); got != test.conflict {
+				t.Fatalf("HasMergeConflict() = %v, want %v", got, test.conflict)
+			}
 			status, err := Status(test.content)
 			if test.conflict {
 				if err == nil || status != "" || !strings.Contains(err.Error(), "unresolved merge conflict") {

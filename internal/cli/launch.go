@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/wincent/tasks/internal/git"
@@ -382,6 +383,8 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 		note := record.Summary
 		if note == "" {
 			note = "Pi exited successfully without new implementation changes."
+		} else {
+			note = safeRunResultNote(note)
 		}
 		if err := setResult(ctx, repo, prefix, n, "closed", note); err != nil {
 			return err
@@ -399,6 +402,30 @@ func runLaunchTask(ctx context.Context, cwd string, repo *git.Repository, a argu
 		return nil
 	}
 	return mergeWork(ctx, repo, directory, cwd, prefix, n, root, target, streams)
+}
+
+func safeRunResultNote(note string) string {
+	if !store.HasMergeConflict(note) {
+		return note
+	}
+	return fenceMarkdownBlock(note)
+}
+
+func fenceMarkdownBlock(text string) string {
+	width := 3
+	run := 0
+	for i := 0; i < len(text); i++ {
+		if text[i] == '`' {
+			run++
+			if run >= width {
+				width = run + 1
+			}
+		} else {
+			run = 0
+		}
+	}
+	fence := strings.Repeat("`", width)
+	return fence + "text\n" + text + "\n" + fence
 }
 
 func finishLock(lock *state.Lock, release bool) {

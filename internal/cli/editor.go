@@ -111,6 +111,12 @@ func editorBody(ctx context.Context, cwd string, repo *git.Repository, a argumen
 	draftLabel := "Task creation"
 	if a.action != "create" {
 		task, err := tasks.ReadWorking(a.number())
+		if err == nil {
+			_, err = store.Status(task.Content)
+		}
+		if err == nil {
+			_, err = store.Topic(task.Content)
+		}
 		if err != nil {
 			tasks.Close()
 			session.Close()

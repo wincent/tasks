@@ -52,6 +52,13 @@ func updateTask(session *store.Session, prefix store.Prefix, n int, status, head
 		}
 	}
 	content := task.Content
+	currentStatus, err := store.Status(content)
+	if err != nil {
+		return store.Task{}, err
+	}
+	if _, err := store.Topic(content); err != nil {
+		return store.Task{}, err
+	}
 	if status != "" {
 		content, err = store.WithStatus(content, status)
 		if err != nil {
@@ -62,9 +69,18 @@ func updateTask(session *store.Session, prefix store.Prefix, n int, status, head
 		content = strings.TrimSpace(content) + "\n\n## " + heading + " (" + time.Now().UTC().Format(time.RFC3339) + ")\n\n" + strings.TrimSpace(note) + "\n"
 	}
 	if content != task.Content {
+		if _, err := store.Status(content); err != nil {
+			return store.Task{}, err
+		}
+		if _, err := store.Topic(content); err != nil {
+			return store.Task{}, err
+		}
 		path, err := writeTask(session, tasks, head.ID, filepath.Base(task.Path), content, action+" "+task.ID())
 		if err != nil {
 			return store.Task{}, err
+		}
+		if status == "" {
+			status = currentStatus
 		}
 		task.Path, task.Content, task.Status = path, content, status
 	}

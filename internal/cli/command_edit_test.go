@@ -613,3 +613,97 @@ func TestEditNonInteractiveSlashTitleAndMismatchRepair(t *testing.T) {
 		t.Fatalf("check failed after self-heal heading fix: %q", checked)
 	}
 }
+
+func TestRejectUnfencedConflictMarkersInCreateCommentClose(t *testing.T) {
+	t.Parallel()
+	const (
+		unfenced = "Before\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> incoming\nAfter"
+		fenced   = "Example:\n\x60\x60\x60diff\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> incoming\n\x60\x60\x60"
+	)
+
+	for _, prospective := range []bool{false, true} {
+		mode := "materialized"
+		if prospective {
+			mode = "prospective"
+		}
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			repo, root := fixture(t)
+			metadata := filepath.Join(root, "tasks")
+			first := strings.TrimSpace(run(t, root, "create", "Clean task", "--body", "Initial body."))
+			original := string(testutil.ReadFile(t, first))
+			if prospective {
+				fixtureRemoveWorktree(t, repo, metadata)
+			}
+			before := fixtureRevision(t, repo, store.Branch)
+
+			for _, args := range [][]string{
+				{"create", "Conflict body", "--body", unfenced},
+				{"comment", "1", "--body", unfenced},
+				{"close", "1", "--body", unfenced},
+			} {
+				fails(t, root, "unresolved merge conflict", args...)
+			}
+			if got := fixtureRevision(t, repo, store.Branch); got != before {
+				t.Fatalf("rejected conflict write moved tasks ref from %s to %s", before, got)
+			}
+			if prospective {
+				if _, err := os.Lstat(metadata); !os.IsNotExist(err) {
+					t.Fatalf("rejected prospective conflict write materialized tasks/: %v", err)
+				}
+			} else if got := string(testutil.ReadFile(t, first)); got != original {
+				t.Fatalf("rejected conflict write modified task file: %q", got)
+			}
+
+			// Fenced conflict marker examples remain valid in create, comment, and close.
+			run(t, root, "create", "Fenced create", "--body", fenced)
+			run(t, root, "comment", "1", "--body", fenced)
+			run(t, root, "close", "1", "--body", fenced)
+			if checked := run(t, root, "check"); !strings.Contains(checked, "Checked 2 task(s): OK") {
+				t.Fatalf("check failed after fenced examples: %q", checked)
+			}
+			assertFixtureClean(t, metadata)
+		})
+	}
+
+	t.Run("cross-boundary-and-corrupted-existing-tickets", func(t *testing.T) {
+		t.Parallel()
+		repo, root := fixture(t)
+		metadata := filepath.Join(root, "tasks")
+
+		// A comment or close note that completes a partial conflict marker in the
+		// existing ticket must be rejected before committing.
+		partial := strings.TrimSpace(run(t, root, "create", "Partial marker", "--body", "<<<<<<< HEAD\nours\n======="))
+		beforePartial := fixtureRevision(t, repo, store.Branch)
+		fails(t, root, "unresolved merge conflict", "comment", "1", "--body", ">>>>>>> incoming")
+		fails(t, root, "unresolved merge conflict", "close", "1", "--body", ">>>>>>> incoming")
+		if got := fixtureRevision(t, repo, store.Branch); got != beforePartial {
+			t.Fatalf("cross-boundary conflict committed %s (was %s)", got, beforePartial)
+		}
+		if checked := run(t, root, "check"); !strings.Contains(checked, "Checked 1 task(s): OK") {
+			t.Fatalf("check failed on valid partial ticket: %q", checked)
+		}
+		_ = partial
+
+		// Commenting on or closing an already-conflicted ticket or one with invalid
+		// Status/Topic headers must be rejected without modifying the store.
+		conflicted := strings.TrimSpace(run(t, root, "create", "Already conflicted", "--body", "body"))
+		badStatus := strings.TrimSpace(run(t, root, "create", "Bad status", "--body", "body"))
+		badTopic := strings.TrimSpace(run(t, root, "create", "Bad topic", "--body", "body"))
+		commitTaskText(t, repo, conflicted, "# EXAMPLE-2: Already conflicted\n\nStatus: open\n\n## Description\n\n"+unfenced+"\n")
+		commitTaskText(t, repo, badStatus, "# EXAMPLE-3: Bad status\n\nStatus: bogus\n\n## Description\n\nBody.\n")
+		commitTaskText(t, repo, badTopic, "# EXAMPLE-4: Bad topic\n\nStatus: open\nTopic: refs/heads/bad\n\n## Description\n\nBody.\n")
+		beforeCorrupt := fixtureRevision(t, repo, store.Branch)
+
+		fails(t, root, "unresolved merge conflict", "comment", "2", "--body", "Normal comment.")
+		fails(t, root, "unresolved merge conflict", "close", "2", "--body", "Normal close.")
+		fails(t, root, "expected exactly one Status:", "comment", "3", "--body", "Normal comment.")
+		fails(t, root, "expected exactly one Status:", "close", "3", "--body", "Normal close.")
+		fails(t, root, "expected at most one Topic:", "comment", "4", "--body", "Normal comment.")
+		fails(t, root, "expected at most one Topic:", "close", "4", "--body", "Normal close.")
+		if got := fixtureRevision(t, repo, store.Branch); got != beforeCorrupt {
+			t.Fatalf("rejected mutations on broken tickets committed %s (was %s)", got, beforeCorrupt)
+		}
+		assertFixtureClean(t, metadata)
+	})
+}

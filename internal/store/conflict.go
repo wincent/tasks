@@ -32,6 +32,12 @@ func (f *markdownFence) step(line string) bool {
 	return f.char != 0
 }
 
+// HasMergeConflict reports whether content contains an unfenced Git conflict
+// marker group. Fenced Markdown examples are treated as literal text.
+func HasMergeConflict(content string) bool {
+	return hasMergeConflict(content)
+}
+
 // Recognize complete Git conflict groups, including diff3 and custom marker
 // widths. Fenced Markdown examples are literal text, not unresolved metadata.
 func hasMergeConflict(content string) bool {

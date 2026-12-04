@@ -1243,3 +1243,62 @@ func TestEditTaskRejectsConcurrentExternalCommitAfterStat(t *testing.T) {
 		})
 	}
 }
+
+func TestInteractiveCreateCommentCloseConflictValidation(t *testing.T) {
+	t.Parallel()
+	const unfenced = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> incoming\n"
+
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		wantLabel string
+	}{
+		{name: "create", args: []string{"create", "Conflict draft"}, wantLabel: "Task creation"},
+		{name: "comment", args: []string{"comment", "1"}, wantLabel: "Task comment"},
+		{name: "close", args: []string{"close", "1"}, wantLabel: "Task close"},
+	} {
+		t.Run("draft-with-conflict/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			ef := editorFixture(t)
+			run(t, ef.root, "create", "Seeded", "--body", "Original body.")
+			before := fixtureRevision(t, ef.repo, store.Branch)
+			ef.setEnv("TASK_TEST_CONTENT=" + unfenced)
+
+			out, diagnostic, err := uiTerminalEnv(t, ef.root, ef.env, tc.args...)
+			if out != "" || err == nil || !strings.Contains(err.Error(), "unresolved merge conflict") {
+				t.Fatalf("%v: out=%q err=%v; want unresolved merge conflict error", tc.args, out, err)
+			}
+			draft := captured(t, ef.capture)["draft"].(string)
+			t.Cleanup(func() { os.RemoveAll(filepath.Dir(draft)) })
+			if got := string(testutil.ReadFile(t, draft)); got != unfenced {
+				t.Fatalf("retained draft = %q, want %q", got, unfenced)
+			}
+			wantNotice := tc.wantLabel + " was not completed; draft retained at " + draft
+			if !strings.Contains(diagnostic, wantNotice) {
+				t.Fatalf("diagnostic %q missing %q", diagnostic, wantNotice)
+			}
+			if got := fixtureRevision(t, ef.repo, store.Branch); got != before {
+				t.Fatalf("%v committed %s (was %s)", tc.args, got, before)
+			}
+		})
+	}
+
+	for _, action := range []string{"comment", "close"} {
+		t.Run("conflicted-ticket-rejected-before-editor/"+action, func(t *testing.T) {
+			t.Parallel()
+			ef := editorFixture(t)
+			ticket := strings.TrimSpace(run(t, ef.root, "create", "Conflicted", "--body", "Original."))
+			commitTaskText(t, ef.repo, ticket, "# EXAMPLE-1: Conflicted\n\nStatus: open\n\n## Description\n\n"+unfenced)
+			before := fixtureRevision(t, ef.repo, store.Branch)
+
+			out, _, err := uiTerminalEnv(t, ef.root, ef.env, action, "1")
+			if out != "" || err == nil || !strings.Contains(err.Error(), "unresolved merge conflict") {
+				t.Fatalf("%s 1: out=%q err=%v; want unresolved merge conflict error", action, out, err)
+			}
+			uiAbsent(t, ef.capture)
+			if got := fixtureRevision(t, ef.repo, store.Branch); got != before {
+				t.Fatalf("%s 1 committed %s (was %s)", action, got, before)
+			}
+		})
+	}
+}
