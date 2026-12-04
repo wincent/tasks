@@ -21,7 +21,7 @@ func validateRepositoryFormat(gitdir string, configuration *environmentConfigura
 	if resolved, err := evalRepositorySymlinks(dir); err == nil {
 		dir = resolved
 	}
-	_, err := inspectResolvedRepositoryFormat(dir, configuration, nil)
+	_, _, _, err := inspectResolvedRepositoryFormat(dir, nil, configuration, nil)
 	return err
 }
 
@@ -738,6 +738,210 @@ func TestCommondirEscapeToForeignOwnedDirectoryRejected(t *testing.T) {
 			}
 		})
 	}
+
+	// Non-ASCII whitespace (e.g. U+00A0, U+3000) is preserved by libgit2's
+	// git_str_rtrim when reading <gitdir>/commondir. Preflight must not strip
+	// it onto a benign decoy path.
+	for _, tc := range []struct {
+		name      string
+		entryName string
+		payload   string
+	}{
+		{"nbsp-trailing", "safe\u00a0", "./safe\u00a0\n"},
+		{"ideographic-space-trailing", "safe\u3000", "./safe\u3000\n"},
+	} {
+		t.Run("commondir-whitespace-foreign-"+tc.name, func(t *testing.T) {
+			foreignRepo, foreignRoot := fixture(t, false)
+			foreignPaths, err := foreignRepo.Paths()
+			if err != nil {
+				t.Fatal(err)
+			}
+			foreignRepo.Close()
+
+			fifo := filepath.Join(t.TempDir(), "trap.fifo")
+			if err := syscall.Mkfifo(fifo, 0600); err != nil {
+				t.Fatal(err)
+			}
+			testutil.WriteFile(t, filepath.Join(foreignPaths.CommonDir, "config"), []byte("[include]\n\tpath = "+fifo+"\n"))
+
+			repo, root := fixture(t, false)
+			paths, err := repo.Paths()
+			if err != nil {
+				t.Fatal(err)
+			}
+			repo.Close()
+
+			decoy := filepath.Join(paths.GitDir, "safe")
+			if err := os.MkdirAll(decoy, 0700); err != nil {
+				t.Fatal(err)
+			}
+			testutil.WriteFile(t, filepath.Join(decoy, "config"), []byte("[core]\n\trepositoryformatversion = 0\n"))
+
+			link := filepath.Join(paths.GitDir, tc.entryName)
+			if err := os.Symlink(foreignPaths.CommonDir, link); err != nil {
+				t.Fatal(err)
+			}
+			testutil.WriteFile(t, filepath.Join(paths.GitDir, "commondir"), []byte(tc.payload))
+
+			writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+filepath.Dir(root)+"/*\n")
+			withUnownedPaths(t, foreignRoot)
+			opened, err := Open(root)
+			if opened != nil {
+				opened.Close()
+			}
+			if !HasCode(err, errOwnerCode) {
+				t.Fatalf("commondir whitespace escape (%s): expected GIT_EOWNER, got %v", tc.name, err)
+			}
+		})
+	}
+
+	t.Run("commondir-leading-ascii-space-not-trimmed-onto-decoy", func(t *testing.T) {
+		foreignRepo, foreignRoot := fixture(t, false)
+		foreignPaths, err := foreignRepo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		foreignRepo.Close()
+
+		repo, root := fixture(t, false)
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		repo.Close()
+
+		decoy := filepath.Join(paths.GitDir, "safe")
+		if err := os.MkdirAll(decoy, 0700); err != nil {
+			t.Fatal(err)
+		}
+		testutil.WriteFile(t, filepath.Join(decoy, "config"), []byte("[core]\n\trepositoryformatversion = 0\n"))
+
+		link := filepath.Join(paths.GitDir, " safe")
+		if err := os.Symlink(foreignPaths.CommonDir, link); err != nil {
+			t.Fatal(err)
+		}
+		testutil.WriteFile(t, filepath.Join(paths.GitDir, "commondir"), []byte(" safe\n"))
+
+		writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+filepath.Dir(root)+"/*\n")
+		cfg, err := prepareEnvironmentConfiguration()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cfg.close()
+
+		withUnownedPaths(t, foreignRoot)
+		if err := validateRepositoryFormat(paths.GitDir, cfg); !HasCode(err, errOwnerCode) {
+			t.Fatalf("leading ASCII space in commondir: expected GIT_EOWNER, got %v", err)
+		}
+	})
+
+	t.Run("commondir-nbsp-invalid-target-with-decoy", func(t *testing.T) {
+		repo, root := fixture(t, false)
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		repo.Close()
+
+		decoy := filepath.Join(paths.GitDir, "safe")
+		if err := os.MkdirAll(decoy, 0700); err != nil {
+			t.Fatal(err)
+		}
+		testutil.WriteFile(t, filepath.Join(decoy, "config"), []byte("[core]\n\trepositoryformatversion = 0\n"))
+		testutil.WriteFile(t, filepath.Join(paths.GitDir, "commondir"), []byte("./safe\u00a0\n"))
+
+		writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+filepath.Dir(root)+"/*\n")
+		cfg, err := prepareEnvironmentConfiguration()
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = validateRepositoryFormat(paths.GitDir, cfg)
+		cfg.close()
+		if err == nil || err.Error() != "cannot validate repository common directory ownership" {
+			t.Fatalf("validateRepositoryFormat NBSP missing target with decoy: got %v, want common directory ownership error", err)
+		}
+
+		opened, err := Open(root)
+		if opened != nil {
+			opened.Close()
+		}
+		if err == nil {
+			t.Fatal("Open with NBSP missing commondir target unexpectedly succeeded")
+		}
+	})
+
+	t.Run("commondir-nbsp-sha256-target-with-decoy", func(t *testing.T) {
+		repo, root := fixture(t, false)
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		repo.Close()
+
+		decoy := filepath.Join(paths.GitDir, "safe")
+		if err := os.MkdirAll(decoy, 0700); err != nil {
+			t.Fatal(err)
+		}
+		testutil.WriteFile(t, filepath.Join(decoy, "config"), []byte("[core]\n\trepositoryformatversion = 0\n"))
+
+		realTarget := filepath.Join(paths.GitDir, "safe\u00a0")
+		targetRepo, err := Init(realTarget, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		targetRepo.Close()
+		testutil.WriteFile(t, filepath.Join(realTarget, "config"), []byte("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n"))
+		testutil.WriteFile(t, filepath.Join(paths.GitDir, "commondir"), []byte("./safe\u00a0\n"))
+
+		writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+filepath.Dir(root)+"/*\n")
+		opened, err := Open(root)
+		if opened != nil {
+			opened.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "unsupported repository SHA-256 object format") {
+			t.Fatalf("commondir NBSP sha256 target with decoy: got (%v, %v), want SHA-256 format rejection", opened, err)
+		}
+	})
+
+	t.Run("commondir-nbsp-owned-target-with-trailing-ascii-whitespace", func(t *testing.T) {
+		repo, root := fixture(t, false)
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		repo.Close()
+
+		targetDir := filepath.Join(paths.GitDir, "safe\u00a0")
+		commonRepo, err := Init(targetDir, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commonRepo.Close()
+
+		testutil.WriteFile(t, filepath.Join(paths.GitDir, "commondir"), []byte("./safe\u00a0 \t\r\n\v\f"))
+		writeCommandInclude(t, globalConfig, "[safe]\n\tdirectory =\n\tdirectory = "+filepath.Dir(root)+"/*\n")
+		opened, err := Open(root)
+		if err != nil {
+			t.Fatalf("valid owned NBSP commondir with trailing ASCII whitespace rejected: %v", err)
+		}
+		defer opened.Close()
+
+		openedPaths, err := opened.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantCommon, err := filepath.EvalSymlinks(targetDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotCommon, err := filepath.EvalSymlinks(openedPaths.CommonDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if filepath.Clean(gotCommon) != filepath.Clean(wantCommon) {
+			t.Fatalf("opened CommonDir = %q, want %q", gotCommon, wantCommon)
+		}
+	})
 }
 
 func TestGitfileOwnershipValidatedIndependently(t *testing.T) {
@@ -2085,6 +2289,219 @@ func TestOpenRejectsPostOpenGitDirMismatch(t *testing.T) {
 		}
 		if err == nil || !strings.Contains(err.Error(), "opened repository changed during discovery") {
 			t.Fatalf("Open after moving gitdir path: got (%v, %v), want mismatch error", opened, err)
+		}
+	})
+
+	t.Run("commondir-created-before-open", func(t *testing.T) {
+		repo, root := fixture(t, false)
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		repo.Close()
+
+		otherCommon := filepath.Join(t.TempDir(), "other-common")
+		otherRepo, err := Init(otherCommon, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherRepo.Close()
+
+		commondirFile := filepath.Join(paths.GitDir, "commondir")
+		original := beforeOpenRepositoryHook
+		t.Cleanup(func() { beforeOpenRepositoryHook = original })
+		beforeOpenRepositoryHook = func(string, string) error {
+			return os.WriteFile(commondirFile, []byte(otherCommon+"\n"), 0600)
+		}
+
+		opened, err := Open(root)
+		if opened != nil {
+			opened.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "opened repository changed during discovery") {
+			t.Fatalf("Open after commondir creation: got (%v, %v), want mismatch error", opened, err)
+		}
+
+		if err := os.Remove(commondirFile); err != nil {
+			t.Fatal(err)
+		}
+		opened, _, err = OpenCheckout(root)
+		if opened != nil {
+			opened.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "opened repository changed during discovery") {
+			t.Fatalf("OpenCheckout after commondir creation: got (%v, %v), want mismatch error", opened, err)
+		}
+
+		if err := os.Remove(commondirFile); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := InspectCheckout(root); err == nil || !strings.Contains(err.Error(), "opened repository changed during discovery") {
+			t.Fatalf("InspectCheckout after commondir creation: got %v, want mismatch error", err)
+		}
+	})
+
+	t.Run("commondir-rewritten-before-open", func(t *testing.T) {
+		repo, root := fixture(t, false)
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		repo.Close()
+
+		commonA := filepath.Join(t.TempDir(), "common-a")
+		repoA, err := Init(commonA, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		repoA.Close()
+
+		commonB := filepath.Join(t.TempDir(), "common-b")
+		repoB, err := Init(commonB, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		repoB.Close()
+
+		commondirFile := filepath.Join(paths.GitDir, "commondir")
+		testutil.WriteFile(t, commondirFile, []byte(commonA+"\n"))
+
+		original := beforeOpenRepositoryHook
+		t.Cleanup(func() { beforeOpenRepositoryHook = original })
+		beforeOpenRepositoryHook = func(string, string) error {
+			return os.WriteFile(commondirFile, []byte(commonB+"\n"), 0600)
+		}
+
+		opened, err := Open(root)
+		if opened != nil {
+			opened.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "opened repository changed during discovery") {
+			t.Fatalf("Open after commondir rewrite: got (%v, %v), want mismatch error", opened, err)
+		}
+	})
+
+	t.Run("commondir-symlink-swapped-before-open", func(t *testing.T) {
+		repo, root := fixture(t, false)
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		repo.Close()
+
+		commonA := filepath.Join(t.TempDir(), "common-a")
+		repoA, err := Init(commonA, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		repoA.Close()
+
+		commonB := filepath.Join(t.TempDir(), "common-b")
+		repoB, err := Init(commonB, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		repoB.Close()
+
+		link := filepath.Join(paths.GitDir, "common-link")
+		if err := os.Symlink(commonA, link); err != nil {
+			t.Fatal(err)
+		}
+		testutil.WriteFile(t, filepath.Join(paths.GitDir, "commondir"), []byte("./common-link\n"))
+
+		original := beforeOpenRepositoryHook
+		t.Cleanup(func() { beforeOpenRepositoryHook = original })
+		beforeOpenRepositoryHook = func(string, string) error {
+			replacement := filepath.Join(paths.GitDir, "common-link.swap")
+			if err := os.Symlink(commonB, replacement); err != nil {
+				return err
+			}
+			return os.Rename(replacement, link)
+		}
+
+		opened, err := Open(root)
+		if opened != nil {
+			opened.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "opened repository changed during discovery") {
+			t.Fatalf("Open after commondir symlink swap: got (%v, %v), want mismatch error", opened, err)
+		}
+	})
+
+	t.Run("commondir-removed-before-open", func(t *testing.T) {
+		repo, root := fixture(t, false)
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		repo.Close()
+
+		commonA := filepath.Join(t.TempDir(), "common-a")
+		repoA, err := Init(commonA, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		repoA.Close()
+
+		commondirFile := filepath.Join(paths.GitDir, "commondir")
+		testutil.WriteFile(t, commondirFile, []byte(commonA+"\n"))
+
+		original := beforeOpenRepositoryHook
+		t.Cleanup(func() { beforeOpenRepositoryHook = original })
+		beforeOpenRepositoryHook = func(string, string) error {
+			return os.Remove(commondirFile)
+		}
+
+		opened, err := Open(root)
+		if opened != nil {
+			opened.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "opened repository changed during discovery") {
+			t.Fatalf("Open after commondir removal: got (%v, %v), want mismatch error", opened, err)
+		}
+	})
+
+	t.Run("commondir-same-path-inode-replaced-before-open", func(t *testing.T) {
+		repo, root := fixture(t, false)
+		paths, err := repo.Paths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		repo.Close()
+
+		base := t.TempDir()
+		commonA := filepath.Join(base, "common-a")
+		repoA, err := Init(commonA, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		repoA.Close()
+
+		commonB := filepath.Join(base, "common-b")
+		repoB, err := Init(commonB, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		repoB.Close()
+
+		backup := filepath.Join(base, "common-a.orig")
+		testutil.WriteFile(t, filepath.Join(paths.GitDir, "commondir"), []byte(commonA+"\n"))
+
+		original := beforeOpenRepositoryHook
+		t.Cleanup(func() { beforeOpenRepositoryHook = original })
+		beforeOpenRepositoryHook = func(string, string) error {
+			if err := os.Rename(commonA, backup); err != nil {
+				return err
+			}
+			return os.Rename(commonB, commonA)
+		}
+
+		opened, err := Open(root)
+		if opened != nil {
+			opened.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "opened repository changed during discovery") {
+			t.Fatalf("Open after commondir inode swap: got (%v, %v), want mismatch error", opened, err)
 		}
 	})
 

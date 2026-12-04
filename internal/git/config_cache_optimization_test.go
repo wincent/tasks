@@ -989,6 +989,9 @@ func TestOpenRepositoryEvaluatesGitDirSymlinksOncePreOpen(t *testing.T) {
 					if got := preOpen[tc.wantCommon]; got != 1 {
 						t.Fatalf("%s pre-open EvalSymlinks on commondir (%s) = %d, want 1 (all=%v)", op, tc.wantCommon, got, preOpen)
 					}
+					if got := postOpen[tc.wantCommon]; got != 1 {
+						t.Fatalf("%s post-open TOCTOU EvalSymlinks on commondir (%s) = %d, want 1 (all=%v)", op, tc.wantCommon, got, postOpen)
+					}
 				}
 			}
 
@@ -1046,9 +1049,9 @@ func TestOpenRepositoryEvaluatesGitDirSymlinksOncePreOpen(t *testing.T) {
 		if len(summaries) != 2 {
 			t.Fatalf("len(summaries) = %d, want 2", len(summaries))
 		}
-		// root gitdir: 1 pre-open + 1 post-open (plus 1 commondir check when inspecting wtDir) = 3.
-		if got := total[resolvedGitDir]; got != 3 {
-			t.Fatalf("InspectCheckouts total EvalSymlinks on root gitdir/commondir = %d, want 3 (all=%v)", got, total)
+		// root gitdir: 1 pre-open + 1 post-open (plus 1 pre-open and 1 post-open commondir check when inspecting wtDir) = 4.
+		if got := total[resolvedGitDir]; got != 4 {
+			t.Fatalf("InspectCheckouts total EvalSymlinks on root gitdir/commondir = %d, want 4 (all=%v)", got, total)
 		}
 		// wtDir gitdir: 1 pre-open + 1 post-open = 2.
 		if got := total[resolvedWtGitDir]; got != 2 {
