@@ -1,6 +1,6 @@
 # TASKS-282: Ellpsize long task names in `tasks status --watch` output
 
-Status: open
+Status: active
 
 ## Description
 
