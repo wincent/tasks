@@ -386,7 +386,6 @@ func TestSaveArtifactsRejectsConcurrentExternalTaskArchiveOrDelete(t *testing.T)
 				t.Fatal(err)
 			}
 			a.prefix = "EXAMPLE"
-			a.defaultTarget = "main"
 
 			session, err := store.Begin(context.Background(), repo)
 			if err != nil {

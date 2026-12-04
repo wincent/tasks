@@ -219,6 +219,14 @@ func prevalidateParallelLaunch(ctx context.Context, repo *git.Repository, a argu
 			return err
 		}
 		defer tasks.Close()
+		head, err := tasks.Head()
+		if err != nil {
+			return err
+		}
+		defaultTarget, err := defaultTargetAt(tasks, head.ID)
+		if err != nil {
+			return err
+		}
 		for _, n := range numbers {
 			task, err := tasks.ReadWorking(n)
 			if err != nil {
@@ -227,7 +235,7 @@ func prevalidateParallelLaunch(ctx context.Context, repo *git.Repository, a argu
 			if _, err := store.Status(task.Content); err != nil {
 				return err
 			}
-			if _, err := taskDestination(task.Content, a.defaultTarget); err != nil {
+			if _, err := taskDestination(task.Content, defaultTarget); err != nil {
 				return fmt.Errorf("%s: %w", task.ID(), err)
 			}
 			titles[n] = task.Title

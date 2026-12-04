@@ -66,7 +66,6 @@ func init() {
 			launchArgs := arguments{
 				action:               "run",
 				prefix:               a.prefix,
-				defaultTarget:        a.defaultTarget,
 				tasks:                []taskArgument{{number: n}},
 				paths:                a.paths,
 				hasPaths:             a.hasPaths,

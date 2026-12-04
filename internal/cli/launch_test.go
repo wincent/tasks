@@ -836,7 +836,7 @@ func TestPiWithoutNewCommitsPreservesMergedAndDoneStatus(t *testing.T) {
 			repo, root := wf.repo, wf.root
 			run(t, root, "create", "Incomplete "+initial, "--body", "requirements")
 			if initial != "open" {
-				if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 1, initial, ""); err != nil {
+				if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 1, initial, ""); err != nil {
 					t.Fatal(err)
 				}
 			}

@@ -171,11 +171,12 @@ func editTask(ctx context.Context, cwd string, repo *git.Repository, a arguments
 }
 
 func editTaskWithAfterStat(ctx context.Context, cwd string, repo *git.Repository, a arguments, streams IO, afterStat func() error) (err error) {
-	prefix, defaultTarget, n := a.prefix, a.defaultTarget, a.number()
+	prefix, n := a.prefix, a.number()
 	session, tasks, err := openForEditorWithArguments(ctx, repo, a)
 	if err != nil {
 		return err
 	}
+	stateDir := session.Directory
 	task, err := tasks.ReadWorking(n)
 	if err == nil && (!terminal.IsTerminal(streams.In) || !terminal.IsTerminal(streams.Err)) {
 		err = errors.New("`tasks edit` requires an interactive terminal")
@@ -237,43 +238,86 @@ func editTaskWithAfterStat(ctx context.Context, cwd string, repo *git.Repository
 	if _, err := store.Status(editedContent); err != nil {
 		return err
 	}
-	target, err := taskDestination(editedContent, defaultTarget)
-	if err != nil {
+	if editedTopic, err := store.Topic(editedContent); err != nil {
 		return err
+	} else if editedTopic != "" {
+		if err := destination(editedTopic).validate(); err != nil {
+			return err
+		}
 	}
 	newName := store.TaskFilename(task.ID(), editedTitle)
 	renaming := newName != filepath.Base(task.Path)
-	previous, err := store.Topic(task.Content)
-	if previous == "" && err == nil {
-		previous = string(defaultTarget)
-	}
-	changingTopic := err != nil || destination(previous) != target
-	if renaming || changingTopic {
+	hasTaskLock := false
+	if renaming {
 		// Do not hold the lock while the editor runs. Take it before the
 		// metadata lock and recheck the original record below.
-		lock, err := taskLock(session.Directory, prefix, n)
+		lock, err := taskLock(stateDir, prefix, n)
 		if err != nil {
-			if renaming {
-				return fmt.Errorf("rename %s: %w", task.ID(), err)
-			}
+			return fmt.Errorf("rename %s: %w", task.ID(), err)
+		}
+		defer lock.Close()
+		hasTaskLock = true
+	}
+	openPinned := func() (*store.Session, *store.Store, git.Head, destination, error) {
+		s, err := store.Begin(ctx, repo)
+		if err != nil {
+			return nil, nil, git.Head{}, "", err
+		}
+		t, err := s.Preview(prefix)
+		if err != nil {
+			s.Close()
+			return nil, nil, git.Head{}, "", err
+		}
+		h, err := t.Head()
+		if err != nil {
+			t.Close()
+			s.Close()
+			return nil, nil, git.Head{}, "", err
+		}
+		dt, err := defaultTargetAt(t, h.ID)
+		if err != nil {
+			t.Close()
+			s.Close()
+			return nil, nil, git.Head{}, "", err
+		}
+		return s, t, h, dt, nil
+	}
+	session, tasks, head, defaultTarget, err := openPinned()
+	if err != nil {
+		return err
+	}
+	target, err := taskDestination(editedContent, defaultTarget)
+	if err != nil {
+		tasks.Close()
+		session.Close()
+		return err
+	}
+	previous, prevErr := store.Topic(task.Content)
+	if previous == "" && prevErr == nil {
+		previous = string(defaultTarget)
+	}
+	changingTopic := prevErr != nil || destination(previous) != target
+	if changingTopic && !hasTaskLock {
+		// Do not acquire the task lock while holding the metadata lock.
+		tasks.Close()
+		session.Close()
+		lock, err := taskLock(stateDir, prefix, n)
+		if err != nil {
 			return fmt.Errorf("change topic: %w", err)
 		}
 		defer lock.Close()
-	}
-	session, err = store.Begin(ctx, repo)
-	if err != nil {
-		return err
+		session, tasks, head, defaultTarget, err = openPinned()
+		if err != nil {
+			return err
+		}
+		if _, err := taskDestination(editedContent, defaultTarget); err != nil {
+			tasks.Close()
+			session.Close()
+			return err
+		}
 	}
 	defer session.Close()
-	tasks, err = session.Preview(prefix)
-	if err != nil {
-		return err
-	}
 	defer tasks.Close()
-	head, err := tasks.Head()
-	if err != nil {
-		return err
-	}
 	current, err := tasks.ReadWorking(n)
 	if err != nil {
 		return err

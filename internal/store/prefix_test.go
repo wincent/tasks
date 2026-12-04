@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -310,4 +311,101 @@ func TestOrphanHistoryCheckUsesDefaultTargetBranch(t *testing.T) {
 		t.Fatalf("Open independent from master: %v", err)
 	}
 	opened.Close()
+}
+
+func TestStoreDefaultTargetBranchAtCommit(t *testing.T) {
+	t.Parallel()
+	repo, err := git.Init(filepath.Join(t.TempDir(), "repo"), "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+
+	commitConfig := func(parent git.ID, entries []git.TreeEntry, message string) git.ID {
+		t.Helper()
+		tree, err := repo.WriteTree(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parents []git.ID
+		if parent != (git.ID{}) {
+			parents = []git.ID{parent}
+		}
+		id, err := repo.WriteCommit(tree, parents, signature, signature, message+"\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	blobEntry := func(data string, mode uint32) []git.TreeEntry {
+		t.Helper()
+		blob, err := repo.WriteBlob([]byte(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []git.TreeEntry{{Name: ".tasks.yml", ID: blob, Mode: mode}}
+	}
+
+	missingCommit := commitConfig(git.ID{}, nil, "missing config")
+	defaultMainCommit := commitConfig(missingCommit, blobEntry("prefix: DEMO\n", 0100644), "default main")
+	masterCommit := commitConfig(defaultMainCommit, blobEntry("prefix: DEMO\ndefault_target_branch: master\n", 0100644), "master target")
+	releaseCommit := commitConfig(masterCommit, blobEntry("prefix: DEMO\ndefault_target_branch: release/v2\n", 0100644), "release target")
+	symlinkCommit := commitConfig(releaseCommit, blobEntry("other.yml", 0120000), "symlink config")
+	invalidCommit := commitConfig(symlinkCommit, blobEntry("prefix: DEMO\ndefault_target_branch: task/bad\n", 0100644), "invalid target")
+
+	// Point refs/heads/tasks at releaseCommit so both prospective and checked-out
+	// stores can inspect historical and non-HEAD commits.
+	gittest.PublishRef(t, repo, Branch, releaseCommit, git.ID{})
+
+	verify := func(label string, st *Store) {
+		t.Helper()
+		for _, tc := range []struct {
+			name   string
+			commit git.ID
+			want   string
+		}{
+			{"omitted defaults to main", defaultMainCommit, "main"},
+			{"explicit master", masterCommit, "master"},
+			{"explicit release/v2", releaseCommit, "release/v2"},
+		} {
+			got, err := st.DefaultTargetBranch(tc.commit)
+			if err != nil || got != tc.want {
+				t.Fatalf("%s %s: DefaultTargetBranch(%s) = %q, %v; want %q", label, tc.name, tc.commit, got, err, tc.want)
+			}
+		}
+		for _, tc := range []struct {
+			name   string
+			commit git.ID
+			want   string
+		}{
+			{"zero commit", git.ID{}, "missing commit revision"},
+			{"missing config", missingCommit, ".tasks.yml is missing from refs/heads/tasks"},
+			{"symlink config", symlinkCommit, ".tasks.yml on refs/heads/tasks must be a regular file"},
+			{"invalid target", invalidCommit, "invalid default_target_branch"},
+		} {
+			if got, err := st.DefaultTargetBranch(tc.commit); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s %s: DefaultTargetBranch(%s) = %q, %v; want error containing %q", label, tc.name, tc.commit, got, err, tc.want)
+			}
+		}
+	}
+
+	prospective, err := Inspect(repo, "DEMO")
+	if err != nil {
+		t.Fatalf("Inspect prospective: %v", err)
+	}
+	verify("prospective", prospective)
+	prospective.Close()
+
+	withSession(t, repo, func(session *Session) {
+		checkedOut, err := session.Ensure()
+		if err != nil {
+			t.Fatalf("Ensure: %v", err)
+		}
+		defer checkedOut.Close()
+		// An uncommitted worktree edit to .tasks.yml must not affect commit-pinned lookups.
+		if err := os.WriteFile(filepath.Join(checkedOut.Path, ".tasks.yml"), []byte("prefix: DEMO\ndefault_target_branch: dirty\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		verify("checked-out", checkedOut)
+	})
 }

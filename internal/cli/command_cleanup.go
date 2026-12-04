@@ -42,7 +42,7 @@ func cleanupTask(ctx context.Context, cwd string, repo *git.Repository, a argume
 		return err
 	}
 	apply := a.flags["--apply"]
-	pass := &cleanupPass{repo: repo, prefix: a.prefix, defaultTarget: a.defaultTarget, apply: apply}
+	pass := &cleanupPass{repo: repo, prefix: a.prefix, apply: apply}
 	defer pass.close()
 	selectDestination := func(n int) (cleanupTarget, error) {
 		if !apply {
@@ -122,7 +122,7 @@ func cleanupTask(ctx context.Context, cwd string, repo *git.Repository, a argume
 			if err != nil {
 				return err
 			}
-			return cleanMergedWithPreview(repo, entry, cwd, a.prefix, a.defaultTarget, target, apply, pass)
+			return cleanMergedWithPreview(repo, entry, cwd, a.prefix, target, apply, pass)
 		}) {
 			retained = append(retained, entry)
 		}
@@ -137,7 +137,7 @@ func cleanupTask(ctx context.Context, cwd string, repo *git.Repository, a argume
 			if err != nil {
 				return err
 			}
-			return cleanMergedBranch(repo, name, refs[name], retained, a.prefix, a.defaultTarget, target, apply, pass)
+			return cleanMergedBranch(repo, name, refs[name], retained, a.prefix, target, apply, pass)
 		})
 	}
 	if previewRemovals > 0 && terminal.IsTerminal(streams.Err) {
@@ -160,6 +160,11 @@ type cachedDestinationTip struct {
 	err error
 }
 
+type tipCacheKey struct {
+	dest          destination
+	defaultTarget destination
+}
+
 type cachedWorktree struct {
 	entry    checkout
 	rawPath  string
@@ -176,9 +181,8 @@ type cachedWorktree struct {
 type cleanupPass struct {
 	repo                      *git.Repository
 	prefix                    store.Prefix
-	defaultTarget             destination
 	apply                     bool
-	tips                      map[destination]cachedDestinationTip
+	tips                      map[tipCacheKey]cachedDestinationTip
 	storeLoaded               bool
 	tasks                     *store.Store
 	storeErr                  error
@@ -241,7 +245,7 @@ func (p *cleanupPass) destinationForApply(n int) (cleanupTarget, error) {
 		return cleanupTarget{}, err
 	}
 	defer tasks.Close()
-	return cleanupDestinationWithStore(tasks, p.defaultTarget, n)
+	return cleanupDestinationWithStore(tasks, n)
 }
 
 func statRegularHead(gitDir string) os.FileInfo {
@@ -444,24 +448,25 @@ func (p *cleanupPass) requireUnrecordedDestinationForApply(expectedMetadata git.
 	return checkUnrecordedDestination(working, ref)
 }
 
-func (p *cleanupPass) tip(dest destination) (git.ID, error) {
+func (p *cleanupPass) tip(dest, defaultTarget destination) (git.ID, error) {
 	if p.apply {
-		return dest.tip(p.repo, p.defaultTarget)
+		return dest.tip(p.repo, defaultTarget)
 	}
-	if cached, ok := p.tips[dest]; ok {
+	key := tipCacheKey{dest: dest, defaultTarget: defaultTarget}
+	if cached, ok := p.tips[key]; ok {
 		return cached.id, cached.err
 	}
-	id, err := dest.tip(p.repo, p.defaultTarget)
+	id, err := dest.tip(p.repo, defaultTarget)
 	if p.tips == nil {
-		p.tips = make(map[destination]cachedDestinationTip)
+		p.tips = make(map[tipCacheKey]cachedDestinationTip)
 	}
-	p.tips[dest] = cachedDestinationTip{id: id, err: err}
+	p.tips[key] = cachedDestinationTip{id: id, err: err}
 	return id, err
 }
 
 func resolveDestinationTip(repo *git.Repository, defaultTarget, dest destination, pass *cleanupPass) (git.ID, error) {
 	if pass != nil {
-		return pass.tip(dest)
+		return pass.tip(dest, defaultTarget)
 	}
 	return dest.tip(repo, defaultTarget)
 }
@@ -538,7 +543,7 @@ func (p *cleanupPass) resolvePreviewDestinations(numbers []int) {
 		return
 	}
 	if len(pending) == 1 && p.snapshot == nil && len(p.targets) == 0 {
-		target, err := cleanupDestinationWithStore(tasks, p.defaultTarget, pending[0])
+		target, err := cleanupDestinationWithStore(tasks, pending[0])
 		p.targets[pending[0]] = cachedCleanupTarget{target: target, err: err}
 		p.cleanChecks++
 		return
@@ -552,6 +557,13 @@ func (p *cleanupPass) resolvePreviewDestinations(numbers []int) {
 	}
 	if head.Branch != store.Branch || head.ID == (git.ID{}) {
 		err := errors.New("task checkout is not on the committed tasks branch")
+		for _, n := range pending {
+			p.targets[n] = cachedCleanupTarget{err: err}
+		}
+		return
+	}
+	defaultTarget, err := defaultTargetAt(tasks, head.ID)
+	if err != nil {
 		for _, n := range pending {
 			p.targets[n] = cachedCleanupTarget{err: err}
 		}
@@ -572,7 +584,7 @@ func (p *cleanupPass) resolvePreviewDestinations(numbers []int) {
 	for _, n := range pending {
 		task, err := p.snapshot.Read(n)
 		if errors.Is(err, store.ErrTaskNotFound) {
-			results[n] = cachedCleanupTarget{target: cleanupTarget{destination: p.defaultTarget, metadata: head.ID}}
+			results[n] = cachedCleanupTarget{target: cleanupTarget{destination: defaultTarget, defaultTarget: defaultTarget, metadata: head.ID}}
 			continue
 		}
 		if err != nil {
@@ -591,12 +603,12 @@ func (p *cleanupPass) resolvePreviewDestinations(numbers []int) {
 				results[item.number] = cachedCleanupTarget{err: cleanErr}
 				continue
 			}
-			dest, err := taskDestination(item.task.Content, p.defaultTarget)
+			dest, err := taskDestination(item.task.Content, defaultTarget)
 			if err != nil {
 				results[item.number] = cachedCleanupTarget{err: err}
 				continue
 			}
-			results[item.number] = cachedCleanupTarget{target: cleanupTarget{destination: dest, metadata: head.ID}}
+			results[item.number] = cachedCleanupTarget{target: cleanupTarget{destination: dest, defaultTarget: defaultTarget, metadata: head.ID}}
 		}
 	}
 	anySucceeded := false
@@ -733,21 +745,21 @@ func requireUnrecordedDestination(repo *git.Repository, prefix store.Prefix, ref
 }
 
 type cleanupTarget struct {
-	destination destination
-	metadata    git.ID
+	destination   destination
+	defaultTarget destination
+	metadata      git.ID
 }
 
-func cleanupDestination(repo *git.Repository, prefix store.Prefix, defaultTarget destination, n int) (cleanupTarget, error) {
+func cleanupDestination(repo *git.Repository, prefix store.Prefix, n int) (cleanupTarget, error) {
 	tasks, err := store.Inspect(repo, prefix)
 	if err != nil {
 		return cleanupTarget{}, err
 	}
 	defer tasks.Close()
-	return cleanupDestinationWithStore(tasks, defaultTarget, n)
+	return cleanupDestinationWithStore(tasks, n)
 }
 
-func cleanupDestinationWithStore(tasks *store.Store, defaultTarget destination, n int) (cleanupTarget, error) {
-	target := cleanupTarget{destination: defaultTarget}
+func cleanupDestinationWithStore(tasks *store.Store, n int) (cleanupTarget, error) {
 	head, err := tasks.Head()
 	if err != nil {
 		return cleanupTarget{}, err
@@ -755,7 +767,11 @@ func cleanupDestinationWithStore(tasks *store.Store, defaultTarget destination, 
 	if head.Branch != store.Branch || head.ID == (git.ID{}) {
 		return cleanupTarget{}, errors.New("task checkout is not on the committed tasks branch")
 	}
-	target.metadata = head.ID
+	defaultTarget, err := defaultTargetAt(tasks, head.ID)
+	if err != nil {
+		return cleanupTarget{}, err
+	}
+	target := cleanupTarget{destination: defaultTarget, defaultTarget: defaultTarget, metadata: head.ID}
 
 	task, err := tasks.Read(n)
 	if !errors.Is(err, store.ErrTaskNotFound) {
@@ -783,7 +799,7 @@ func cleanupDestinationWithStore(tasks *store.Store, defaultTarget destination, 
 
 // Eligibility uses actual Git history, not the status written in Markdown.
 // The caller holds the task lock whenever it requests removal.
-func cleanMergedWithPreview(repo *git.Repository, entry checkout, cwd string, prefix store.Prefix, defaultTarget destination, selected cleanupTarget, apply bool, pass *cleanupPass) error {
+func cleanMergedWithPreview(repo *git.Repository, entry checkout, cwd string, prefix store.Prefix, selected cleanupTarget, apply bool, pass *cleanupPass) error {
 	dest := selected.destination
 	n := taskBranchNumber(prefix, entry.Head.Branch)
 	if entry.Name == "" || entry.Locked || entry.Invalid != "" || n == 0 {
@@ -800,7 +816,7 @@ func cleanMergedWithPreview(repo *git.Repository, entry checkout, cwd string, pr
 	if inside(caller, target) {
 		return errors.New("current directory is inside this checkout; run `tasks cleanup` elsewhere")
 	}
-	base, err := resolveDestinationTip(repo, defaultTarget, dest, pass)
+	base, err := resolveDestinationTip(repo, selected.defaultTarget, dest, pass)
 	if err != nil {
 		return err
 	}

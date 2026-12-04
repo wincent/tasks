@@ -82,13 +82,13 @@ func editTaskNonInteractive(ctx context.Context, cwd string, repo *git.Repositor
 	}
 
 	n := a.number()
-	applyEdits := func(task store.Task) (title, content string, renaming bool, err error) {
+	applyEdits := func(task store.Task, defaultTarget destination) (title, content string, renaming bool, err error) {
 		title = task.Title
 		content = task.Content
 		if _, err := store.Status(content); err != nil {
 			return "", "", false, err
 		}
-		if _, err := taskDestination(content, a.defaultTarget); err != nil {
+		if _, err := taskDestination(content, defaultTarget); err != nil {
 			return "", "", false, err
 		}
 		if hasTitle {
@@ -145,13 +145,19 @@ func editTaskNonInteractive(ctx context.Context, cwd string, repo *git.Repositor
 		session.Close()
 		return err
 	}
+	defaultTarget, err := defaultTargetAt(tasks, head.ID)
+	if err != nil {
+		tasks.Close()
+		session.Close()
+		return err
+	}
 	task, err := tasks.ReadWorking(n)
 	if err != nil {
 		tasks.Close()
 		session.Close()
 		return err
 	}
-	title, content, renaming, err := applyEdits(task)
+	title, content, renaming, err := applyEdits(task, defaultTarget)
 	if err != nil {
 		if cleanErr := tasks.RequireClean(filepath.Base(task.Path)); cleanErr != nil {
 			err = cleanErr
@@ -197,11 +203,15 @@ func editTaskNonInteractive(ctx context.Context, cwd string, repo *git.Repositor
 	if err != nil {
 		return err
 	}
+	defaultTarget, err = defaultTargetAt(tasks, head.ID)
+	if err != nil {
+		return err
+	}
 	task, err = tasks.ReadWorking(n)
 	if err != nil {
 		return err
 	}
-	title, content, renaming, err = applyEdits(task)
+	title, content, renaming, err = applyEdits(task, defaultTarget)
 	if err != nil {
 		if cleanErr := tasks.RequireClean(filepath.Base(task.Path)); cleanErr != nil {
 			err = cleanErr

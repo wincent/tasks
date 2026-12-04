@@ -223,11 +223,10 @@ func TestWorktreeCheckoutsAndFreshCheckoutsPrimaryLayouts(t *testing.T) {
 		// freshCheckouts invoked from a linked worktree must also reuse cached
 		// primary and detect primary branch switches.
 		pass := &cleanupPass{
-			repo:          linked,
-			prefix:        "EXAMPLE",
-			defaultTarget: "main",
-			apply:         true,
-			now:           func() time.Time { return testutil.SettledAfter(nil, state.RacyStatMargin) },
+			repo:   linked,
+			prefix: "EXAMPLE",
+			apply:  true,
+			now:    func() time.Time { return testutil.SettledAfter(nil, state.RacyStatMargin) },
 		}
 		defer pass.close()
 		initial, err := pass.freshCheckouts()
@@ -311,11 +310,10 @@ func TestWorktreeCheckoutsAndFreshCheckoutsPrimaryLayouts(t *testing.T) {
 		}
 
 		pass := &cleanupPass{
-			repo:          linked,
-			prefix:        "EXAMPLE",
-			defaultTarget: "main",
-			apply:         true,
-			now:           func() time.Time { return testutil.SettledAfter(nil, state.RacyStatMargin) },
+			repo:   linked,
+			prefix: "EXAMPLE",
+			apply:  true,
+			now:    func() time.Time { return testutil.SettledAfter(nil, state.RacyStatMargin) },
 		}
 		defer pass.close()
 		fresh, err := pass.freshCheckouts()

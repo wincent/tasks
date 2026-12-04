@@ -49,6 +49,10 @@ func createTask(ctx context.Context, cwd string, repo *git.Repository, a argumen
 		if err != nil {
 			return err
 		}
+		defaultTarget, err := defaultTargetAt(tasks, head.ID)
+		if err != nil {
+			return err
+		}
 		n, err := session.NextTaskNumber(a.prefix)
 		if err != nil {
 			return err
@@ -61,7 +65,7 @@ func createTask(ctx context.Context, cwd string, repo *git.Repository, a argumen
 			description = "None provided."
 		}
 		var topicLine string
-		if topic := a.value("--topic"); topic != "" && destination(topic) != a.defaultTarget {
+		if topic := a.value("--topic"); topic != "" && destination(topic) != defaultTarget {
 			topicLine = "\nTopic: " + topic
 		}
 		content := fmt.Sprintf("# %s: %s\n\nStatus: open%s\n\n## Description\n\n%s\n", id, title, topicLine, description)

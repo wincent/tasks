@@ -578,7 +578,7 @@ func TestStatusPIDVisibilityAndCrashGating(t *testing.T) {
 
 	// Task 2: crashed (status=active on branch, stale PID in claim-2.json, NO run-2.lock).
 	repo := openFixtureRepo(t, root)
-	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), "main", 2, "active", ""); err != nil {
+	if err := setResult(context.Background(), repo, store.Prefix("EXAMPLE"), 2, "active", ""); err != nil {
 		t.Fatal(err)
 	}
 	rec2 := taskSession{Worktree: filepath.Join(root, "wt-2"), Branch: "refs/heads/task/example-2-b", SessionFile: filepath.Join(root, "s2.jsonl"), PID: 99999}

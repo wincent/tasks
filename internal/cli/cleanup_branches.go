@@ -13,12 +13,12 @@ import (
 )
 
 // The caller holds the task lock in apply mode.
-func cleanMergedBranch(repo *git.Repository, name string, ref git.Reference, retained []checkout, prefix store.Prefix, defaultTarget destination, selected cleanupTarget, apply bool, pass *cleanupPass) error {
+func cleanMergedBranch(repo *git.Repository, name string, ref git.Reference, retained []checkout, prefix store.Prefix, selected cleanupTarget, apply bool, pass *cleanupPass) error {
 	dest := selected.destination
 	if ref.Symbolic != "" {
 		return errors.New("symbolic branch refs are protected")
 	}
-	tip, err := resolveDestinationTip(repo, defaultTarget, dest, pass)
+	tip, err := resolveDestinationTip(repo, selected.defaultTarget, dest, pass)
 	if err != nil {
 		return err
 	}

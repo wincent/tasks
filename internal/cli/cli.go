@@ -49,7 +49,6 @@ type arguments struct {
 	values               map[string][]string
 	flags                map[string]bool
 	prefix               store.Prefix
-	defaultTarget        destination
 	tasks                []taskArgument
 	query                *query.Expression
 	paths                git.Paths
@@ -317,7 +316,6 @@ func openRepositoryArguments(cwd string, a *arguments, initAction bool) (*git.Re
 	}
 	a.localHistoryVerified = true
 	a.prefix = cfg.Prefix
-	a.defaultTarget = destination(cfg.DefaultTargetBranch)
 	seen := make(map[int]bool, len(a.tasks))
 	for _, task := range a.tasks {
 		id := a.prefix.ID(task.number)

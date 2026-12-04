@@ -264,12 +264,12 @@ func TestCleanupBranchRechecksRefAndCheckout(t *testing.T) {
 	}
 	tip := commitImplementation(t, root, "main.txt", "another merged commit\n")
 	gittest.PublishRef(t, repo, name, tip, ref.ID)
-	target, err := cleanupDestination(repo, "EXAMPLE", "main", 7)
+	target, err := cleanupDestination(repo, "EXAMPLE", 7)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var changed *git.ChangedError
-	if err := cleanMergedBranch(repo, name, ref, nil, "EXAMPLE", "main", target, true, nil); !errors.As(err, &changed) {
+	if err := cleanMergedBranch(repo, name, ref, nil, "EXAMPLE", target, true, nil); !errors.As(err, &changed) {
 		t.Fatalf("expected changed ref error, got %v", err)
 	}
 	ref, err = repo.Reference(name)
@@ -277,7 +277,7 @@ func TestCleanupBranchRechecksRefAndCheckout(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixtureAddWorktree(t, repo, filepath.Join(t.TempDir(), "new"), "task/example-7")
-	if err := cleanMergedBranch(repo, name, ref, nil, "EXAMPLE", "main", target, true, nil); err == nil || !strings.Contains(err.Error(), "still checked out") {
+	if err := cleanMergedBranch(repo, name, ref, nil, "EXAMPLE", target, true, nil); err == nil || !strings.Contains(err.Error(), "still checked out") {
 		t.Fatalf("expected refusal with new checkout, got %v", err)
 	}
 	if actual, err := repo.Reference(name); err != nil || actual != ref {
@@ -601,28 +601,28 @@ func TestCleanupPreviewBranchReservationsParityAndCaching(t *testing.T) {
 		testutil.WriteFile(t, filepath.Join(wtGitDir, "BISECT_START"), []byte("task/example-1\n"))
 
 		meta := fixtureRevision(t, repo, store.Branch)
-		target := cleanupTarget{destination: "main", metadata: meta}
+		target := cleanupTarget{destination: "main", defaultTarget: "main", metadata: meta}
 
-		previewPass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main"}
+		previewPass := &cleanupPass{repo: repo, prefix: "EXAMPLE"}
 		defer previewPass.close()
 		retained, err := previewPass.checkouts()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := cleanMergedBranch(repo, "refs/heads/task/example-4", git.Reference{ID: unmerged}, retained, "EXAMPLE", "main", target, false, previewPass); err == nil || !strings.Contains(err.Error(), "branch is not merged") {
+		if err := cleanMergedBranch(repo, "refs/heads/task/example-4", git.Reference{ID: unmerged}, retained, "EXAMPLE", target, false, previewPass); err == nil || !strings.Contains(err.Error(), "branch is not merged") {
 			t.Fatalf("preview unmerged branch = %v, want merge error", err)
 		}
 		if previewPass.previewReservationScans != 0 {
 			t.Fatalf("previewReservationScans = %d after unmerged branch, want 0", previewPass.previewReservationScans)
 		}
 
-		if err := cleanMergedBranch(repo, "refs/heads/task/example-1", git.Reference{ID: base}, retained, "EXAMPLE", "main", target, false, previewPass); err == nil || !strings.Contains(err.Error(), "bisect at") {
+		if err := cleanMergedBranch(repo, "refs/heads/task/example-1", git.Reference{ID: base}, retained, "EXAMPLE", target, false, previewPass); err == nil || !strings.Contains(err.Error(), "bisect at") {
 			t.Fatalf("preview reserved branch = %v, want bisect error", err)
 		}
-		if err := cleanMergedBranch(repo, "refs/heads/task/example-2", git.Reference{ID: base}, retained, "EXAMPLE", "main", target, false, previewPass); err != nil {
+		if err := cleanMergedBranch(repo, "refs/heads/task/example-2", git.Reference{ID: base}, retained, "EXAMPLE", target, false, previewPass); err != nil {
 			t.Fatalf("preview unreserved branch = %v, want nil", err)
 		}
-		if err := cleanMergedBranch(repo, "refs/heads/task/example-3", git.Reference{ID: base}, retained, "EXAMPLE", "main", target, false, previewPass); err != nil {
+		if err := cleanMergedBranch(repo, "refs/heads/task/example-3", git.Reference{ID: base}, retained, "EXAMPLE", target, false, previewPass); err != nil {
 			t.Fatalf("preview third branch = %v, want nil", err)
 		}
 		if previewPass.previewReservationScans != 1 {
@@ -632,13 +632,13 @@ func TestCleanupPreviewBranchReservationsParityAndCaching(t *testing.T) {
 		// Under --apply, reservations must be rechecked fresh per branch (ADR-0009):
 		// deleting example-2 succeeds, then a new BISECT_START reserving example-3
 		// blocks example-3 on the same apply pass.
-		applyPass := &cleanupPass{repo: repo, prefix: "EXAMPLE", defaultTarget: "main", apply: true}
+		applyPass := &cleanupPass{repo: repo, prefix: "EXAMPLE", apply: true}
 		defer applyPass.close()
-		if err := cleanMergedBranch(repo, "refs/heads/task/example-2", git.Reference{ID: base}, nil, "EXAMPLE", "main", target, true, applyPass); err != nil {
+		if err := cleanMergedBranch(repo, "refs/heads/task/example-2", git.Reference{ID: base}, nil, "EXAMPLE", target, true, applyPass); err != nil {
 			t.Fatalf("apply example-2 = %v, want nil", err)
 		}
 		testutil.WriteFile(t, filepath.Join(wtGitDir, "BISECT_START"), []byte("task/example-3\n"))
-		if err := cleanMergedBranch(repo, "refs/heads/task/example-3", git.Reference{ID: base}, nil, "EXAMPLE", "main", target, true, applyPass); err == nil || !strings.Contains(err.Error(), "bisect at") {
+		if err := cleanMergedBranch(repo, "refs/heads/task/example-3", git.Reference{ID: base}, nil, "EXAMPLE", target, true, applyPass); err == nil || !strings.Contains(err.Error(), "bisect at") {
 			t.Fatalf("apply example-3 after mid-pass bisect = %v, want bisect error", err)
 		}
 		if applyPass.previewReservationScans != 0 {

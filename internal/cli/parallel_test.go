@@ -117,7 +117,7 @@ func TestParallelForegroundSuccessAndNoMerge(t *testing.T) {
 				if n == 2 {
 					status = "closed"
 				}
-				if setErr := setResult(ctx, wf.repo, store.Prefix("EXAMPLE"), "main", n, status, ""); setErr != nil {
+				if setErr := setResult(ctx, wf.repo, store.Prefix("EXAMPLE"), n, status, ""); setErr != nil {
 					return nil, setErr
 				}
 				return newImmediateParallelWorker(detachedLaunch{
@@ -161,7 +161,7 @@ func TestParallelForegroundSuccessAndNoMerge(t *testing.T) {
 				seenArgs = append(seenArgs, req.Args)
 				mu.Unlock()
 				n, _ := strconv.Atoi(req.Args[len(req.Args)-1])
-				if setErr := setResult(ctx, wf.repo, store.Prefix("EXAMPLE"), "main", n, "done", ""); setErr != nil {
+				if setErr := setResult(ctx, wf.repo, store.Prefix("EXAMPLE"), n, "done", ""); setErr != nil {
 					return nil, setErr
 				}
 				return newImmediateParallelWorker(detachedLaunch{
@@ -210,10 +210,10 @@ func TestParallelForegroundPartialAndAllStartupFailure(t *testing.T) {
 
 		go func() {
 			// Complete healthy workers asynchronously after startup.
-			_ = setResult(context.Background(), wf.repo, store.Prefix("EXAMPLE"), "main", 1, "merged", "")
+			_ = setResult(context.Background(), wf.repo, store.Prefix("EXAMPLE"), 1, "merged", "")
 			waited.Add(1)
 			w1.finish(nil)
-			_ = setResult(context.Background(), wf.repo, store.Prefix("EXAMPLE"), "main", 3, "merged", "")
+			_ = setResult(context.Background(), wf.repo, store.Prefix("EXAMPLE"), 3, "merged", "")
 			waited.Add(1)
 			w3.finish(nil)
 		}()
@@ -321,14 +321,14 @@ func TestParallelForegroundWorkerFailureAndBlockedExitCodes(t *testing.T) {
 			launchParallel: func(ctx context.Context, req detachedRequest) (parallelWorker, error) {
 				n := req.Args[len(req.Args)-1]
 				if n == "1" {
-					_ = setResult(ctx, wf.repo, store.Prefix("EXAMPLE"), "main", 1, "merged", "")
+					_ = setResult(ctx, wf.repo, store.Prefix("EXAMPLE"), 1, "merged", "")
 					return newImmediateParallelWorker(detachedLaunch{
 						TaskID: "EXAMPLE-1",
 						Title:  "Healthy",
 						Log:    runLogPath(directory, 1),
 					}, nil), nil
 				}
-				_ = setResult(ctx, wf.repo, store.Prefix("EXAMPLE"), "main", 2, "blocked", "")
+				_ = setResult(ctx, wf.repo, store.Prefix("EXAMPLE"), 2, "blocked", "")
 				_ = writeTaskSession(directory, 2, taskSession{
 					Worktree: "/wt/2",
 					Reason:   "Needs attention: tests failed",
@@ -375,10 +375,10 @@ func TestParallelForegroundWorkerFailureAndBlockedExitCodes(t *testing.T) {
 			launchParallel: func(ctx context.Context, req detachedRequest) (parallelWorker, error) {
 				n := req.Args[len(req.Args)-1]
 				if n == "1" {
-					_ = setResult(ctx, wf.repo, store.Prefix("EXAMPLE"), "main", 1, "merged", "")
+					_ = setResult(ctx, wf.repo, store.Prefix("EXAMPLE"), 1, "merged", "")
 					return newImmediateParallelWorker(detachedLaunch{TaskID: "EXAMPLE-1", Title: "Healthy", Log: "/log/run-1.log"}, nil), nil
 				}
-				_ = setResult(ctx, wf.repo, store.Prefix("EXAMPLE"), "main", 2, "blocked", "")
+				_ = setResult(ctx, wf.repo, store.Prefix("EXAMPLE"), 2, "blocked", "")
 				return newImmediateParallelWorker(detachedLaunch{TaskID: "EXAMPLE-2", Title: "Silently blocked", Log: "/log/run-2.log"}, nil), nil
 			},
 		})
@@ -405,7 +405,7 @@ func TestParallelForegroundWorkerFailureAndBlockedExitCodes(t *testing.T) {
 			launchParallel: func(ctx context.Context, req detachedRequest) (parallelWorker, error) {
 				n := req.Args[len(req.Args)-1]
 				if n == "1" {
-					_ = setResult(ctx, wf.repo, store.Prefix("EXAMPLE"), "main", 1, "merged", "")
+					_ = setResult(ctx, wf.repo, store.Prefix("EXAMPLE"), 1, "merged", "")
 					return newImmediateParallelWorker(detachedLaunch{TaskID: "EXAMPLE-1", Title: "Healthy", Log: "/log/run-1.log"}, nil), nil
 				}
 				return newImmediateParallelWorker(detachedLaunch{TaskID: "EXAMPLE-2", Title: "Crashed", Log: "/log/run-2.log"}, &exitError{Code: 137, Err: errors.New("signal: killed")}), nil
@@ -504,7 +504,7 @@ func TestParallelForegroundScopedWatchView(t *testing.T) {
 				_ = writeTaskSession(directory, 1, rec1)
 				lock1.Close()
 				lock1 = nil
-				_ = setResult(context.Background(), wf.repo, store.Prefix("EXAMPLE"), "main", 1, "merged", "")
+				_ = setResult(context.Background(), wf.repo, store.Prefix("EXAMPLE"), 1, "merged", "")
 				w1.finish(nil)
 				now = now.Add(watchPollInterval)
 				ch <- now
@@ -514,7 +514,7 @@ func TestParallelForegroundScopedWatchView(t *testing.T) {
 				_ = writeTaskSession(directory, 2, rec2)
 				lock2.Close()
 				lock2 = nil
-				_ = setResult(context.Background(), wf.repo, store.Prefix("EXAMPLE"), "main", 2, "merged", "")
+				_ = setResult(context.Background(), wf.repo, store.Prefix("EXAMPLE"), 2, "merged", "")
 				w2.finish(nil)
 				// Leave ch pending so exit MUST happen via workersDone channel!
 			}
@@ -596,7 +596,7 @@ func TestParallelForegroundNonTTYAndDumbTermFallback(t *testing.T) {
 			Env: env,
 			launchParallel: func(ctx context.Context, req detachedRequest) (parallelWorker, error) {
 				n, _ := strconv.Atoi(req.Args[len(req.Args)-1])
-				_ = setResult(ctx, wf.repo, store.Prefix("EXAMPLE"), "main", n, "merged", "")
+				_ = setResult(ctx, wf.repo, store.Prefix("EXAMPLE"), n, "merged", "")
 				return newImmediateParallelWorker(detachedLaunch{TaskID: fmt.Sprintf("EXAMPLE-%d", n)}, nil), nil
 			},
 		})
@@ -630,7 +630,7 @@ func TestParallelForegroundNonTTYAndDumbTermFallback(t *testing.T) {
 			Env: env,
 			launchParallel: func(ctx context.Context, req detachedRequest) (parallelWorker, error) {
 				n, _ := strconv.Atoi(req.Args[len(req.Args)-1])
-				_ = setResult(ctx, wf.repo, store.Prefix("EXAMPLE"), "main", n, "merged", "")
+				_ = setResult(ctx, wf.repo, store.Prefix("EXAMPLE"), n, "merged", "")
 				return newImmediateParallelWorker(detachedLaunch{TaskID: fmt.Sprintf("EXAMPLE-%d", n)}, nil), nil
 			},
 		})
@@ -768,7 +768,7 @@ func TestParallelForegroundProgramStatusGatingAndPreflight(t *testing.T) {
 			Env: env,
 			launchParallel: func(ctx context.Context, req detachedRequest) (parallelWorker, error) {
 				n, _ := strconv.Atoi(req.Args[len(req.Args)-1])
-				_ = setResult(ctx, wf.repo, store.Prefix("EXAMPLE"), "main", n, "merged", "")
+				_ = setResult(ctx, wf.repo, store.Prefix("EXAMPLE"), n, "merged", "")
 				return newImmediateParallelWorker(detachedLaunch{TaskID: fmt.Sprintf("EXAMPLE-%d", n)}, nil), nil
 			},
 		})
