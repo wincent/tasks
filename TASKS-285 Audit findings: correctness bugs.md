@@ -1,6 +1,6 @@
 # TASKS-285: Audit findings: correctness bugs
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -44,3 +44,14 @@ Found 1 High (stale startup `default_target_branch` across `refs/heads/tasks` mu
 - **ADR-0010 durability & crash safety**: `internal/state/files.go`, `internal/state/lock.go`, `internal/store/commit.go`, `internal/store/archive.go`, and `internal/store/rename.go`.
 - **ADR-0009 cleanup & unchecked-out target config**: `cleanupPass` preview caching, `BranchConfigurationEntries`/`BranchSignatures`/`BranchMergeWouldKeepTree`, and branch reservation checks.
 - **Native cgo, ODB/index/sparse/query layers**: C helper cleanup, raw tree diffing, topic blob scanning, index format validation, sparse checkout/merge planning, witness-validated config caching, and query parsing/evaluation.
+
+## Closed (2026-12-04T13:01:04Z)
+
+Reviewed and split all 4 approved findings into focused tasks:
+
+- `TASKS-290`: Resolve default_target_branch at pinned refs/heads/tasks commits (Finding 1)
+- `TASKS-291`: Reject unfenced conflict markers in create, comment, close, and run-result notes (Finding 2)
+- `TASKS-292`: Avoid mutating unrelated saved sessions on branch-only merge failure (Finding 3)
+- `TASKS-293`: Initialize libgit2 in git.ConfigurationBool (Finding 4)
+
+No findings rejected or deferred.
