@@ -47,17 +47,24 @@ A command-line task tracker that stores tickets on a separate branch in your Git
 
 ## Install
 
-When a prebuilt archive is available on [GitHub Releases](https://github.com/wincent/tasks/releases), [verify it before extracting](docs/adrs/0002-provenance-based-releases.md#verify-a-download). The binary still needs shared libgit2 1.9.x at runtime.
+## From release archives
+
+Prebuilt archives are available on [GitHub Releases](https://github.com/wincent/tasks/releases), [verify it before extracting](docs/adrs/0002-provenance-based-releases.md#verify-a-download). The binary still needs shared libgit2 1.9.x at runtime.
+
+## From a repository clone
 
 From the root of this source repository:
 
 ```sh
-bin/install
+bin/install # or:
+bin/install -a # To force a rebuild even if up-to-date.
 ```
 
 This installs `tasks` into `~/.local/bin`. Make sure that directory is on your `PATH`.
 
-Or install from GitHub without cloning:
+## From GitHub with `go install`
+
+To install from GitHub without cloning:
 
 ```sh
 go install github.com/wincent/tasks/cmd/tasks@latest
