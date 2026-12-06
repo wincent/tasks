@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -16,14 +16,16 @@ use crate::inspect::{
 };
 use crate::process::{format_failure, run_captured, run_interactive, split_words};
 use crate::query::format_utc_rfc3339;
-use crate::safe_fs::{create_private_temp_dir, read_bounded_regular_file, write_private_new_file};
+use crate::safe_fs::{
+    create_private_temp_dir, open_regular_file, read_bounded_regular_file, write_private_new_file,
+};
 use crate::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
 use crate::sparse_merge::merge_clean_into_index;
 use crate::state::{StateLock, atomic_write, repo_state_dir};
 use crate::store::{
     Task, TaskStore, append_note, format_id, parse_number, parse_topic, with_status,
 };
-use crate::tail::{ActivityTracker, now_unix_secs};
+use crate::tail::{ActivityTracker, now_unix_secs, validate_header};
 use crate::transactions::{
     RefTransaction, SignatureEnv, commit_buffer, evaluate_branch_config, extract_commit_signature,
     merge_would_keep_tree, resolve_signatures_from_records, write_signed_commit,
@@ -927,7 +929,6 @@ pub fn pi_sessions_dir(scope: &Path, home: Option<&Path>) -> Result<PathBuf, Str
 fn generate_uuid_v4() -> Result<String, String> {
     let mut bytes = [0u8; 16];
     let mut f = fs::File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {e}"))?;
-    use std::io::Read;
     f.read_exact(&mut bytes)
         .map_err(|e| format!("read /dev/urandom: {e}"))?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -1322,6 +1323,33 @@ pub struct StatusTaskEntry {
     pub activity: Option<String>,
 }
 
+const MAX_SESSION_HEADER_BYTES: u64 = 64 << 10;
+
+fn read_session_activity(
+    session_path: &Path,
+    expected_worktree: &Path,
+    expected_session_id: Option<&str>,
+) -> Option<String> {
+    let (file, _) = open_regular_file(session_path, true).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut header_line = Vec::new();
+    let n = reader
+        .by_ref()
+        .take(MAX_SESSION_HEADER_BYTES)
+        .read_until(b'\n', &mut header_line)
+        .ok()?;
+    if n == 0 {
+        return None;
+    }
+    validate_header(&header_line, expected_worktree, expected_session_id).ok()?;
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    let file = reader.into_inner();
+    ActivityTracker::new(file, session_path.to_path_buf())
+        .ok()
+        .and_then(|mut tr| tr.poll(now_unix_secs()).ok().flatten())
+        .map(|a| a.description)
+}
+
 pub fn build_status_report(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
@@ -1342,22 +1370,28 @@ pub fn build_status_report(
             continue;
         }
         let id = t.id();
-        let wt = find_task_worktree(opened, env, &id)?
-            .map(|(_, p)| abbreviate_home(&p, env.home.as_deref()));
-        let session_path = read_task_session(&state_dir, t.number)
-            .ok()
-            .flatten()
-            .filter(|rec| !rec.session_file.is_empty())
-            .map(|rec| PathBuf::from(rec.session_file))
-            .unwrap_or_else(|| sessions_dir.join(format!("{}.jsonl", id.to_ascii_lowercase())));
-        let activity = if let Ok(f) = fs::File::open(&session_path) {
-            ActivityTracker::new(f, session_path)
-                .ok()
-                .and_then(|mut tr| tr.poll(now_unix_secs()).ok().flatten())
-                .map(|a| a.description)
-        } else {
-            None
+        let wt_path = find_task_worktree(opened, env, &id)?.map(|(_, p)| p);
+        let wt = wt_path
+            .as_deref()
+            .map(|p| abbreviate_home(p, env.home.as_deref()));
+        let saved = read_task_session(&state_dir, t.number).ok().flatten();
+        let (session_path, expected_id, expected_wt) = match saved {
+            Some(rec) if !rec.session_file.is_empty() => {
+                let expected_wt = wt_path
+                    .clone()
+                    .or_else(|| (!rec.worktree.is_empty()).then(|| PathBuf::from(rec.worktree)))
+                    .unwrap_or_else(|| default_task_worktree_dir(opened, &id));
+                (PathBuf::from(rec.session_file), rec.session_id, expected_wt)
+            }
+            _ => (
+                sessions_dir.join(format!("{}.jsonl", id.to_ascii_lowercase())),
+                None,
+                wt_path
+                    .clone()
+                    .unwrap_or_else(|| default_task_worktree_dir(opened, &id)),
+            ),
         };
+        let activity = read_session_activity(&session_path, &expected_wt, expected_id.as_deref());
         items.push(StatusTaskEntry {
             id,
             number: t.number,
