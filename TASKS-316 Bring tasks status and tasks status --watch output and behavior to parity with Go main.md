@@ -1,6 +1,6 @@
 # TASKS-316: Bring tasks status and tasks status --watch output and behavior to parity with Go main
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -27,3 +27,7 @@ Match Go main's tasks status and tasks status --watch implementation (internal/c
 ## Comment (2026-12-06T14:32:29Z)
 
 Note: in `tasks status --watch`, ellipsize both the task title and the `Last activity (<age>): <desc>` line to `terminal::columns_fd` (matching `renderWatchLines` in Go `main:internal/cli/status_watch.go`), and abbreviate the runtime `$HOME` directory (not a hardcoded path).
+
+## Merged (2026-12-06T21:08:34Z)
+
+Merged into `rust` at `1d64c2205090d8b8c827edfbe45a73da4bbddda1`.
