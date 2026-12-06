@@ -1,6 +1,6 @@
 # TASKS-318: Place task worktrees under .agent-worktrees with symlink safety matching Go main
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
