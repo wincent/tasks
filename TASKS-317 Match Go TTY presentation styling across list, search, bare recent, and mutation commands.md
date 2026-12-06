@@ -1,6 +1,6 @@
 # TASKS-317: Match Go TTY presentation styling across list, search, bare recent, and mutation commands
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
