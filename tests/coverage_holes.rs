@@ -241,6 +241,25 @@ fn test_config_yaml_edge_cases_and_roundtrip() {
             "should reject: {bad:?}"
         );
     }
+
+    // Reject malformed non-ASCII UTF-8 hex escapes without panicking on UTF-8 char boundaries.
+    for bad_hex in [
+        "models:\n  aliases:\n    fast: \"\\x€\"\n",
+        "models:\n  aliases:\n    fast: \"\\xaé\"\n",
+        "models:\n  aliases:\n    fast: \"\\u€€\"\n",
+        "models:\n  aliases:\n    fast: \"\\u12éa\"\n",
+        "models:\n  aliases:\n    fast: \"\\U€€€\"\n",
+        "models:\n  aliases:\n    fast: \"\\x+1\"\n",
+    ] {
+        let err = parse_user_config(bad_hex.as_bytes()).unwrap_err();
+        assert!(
+            err.contains("invalid hex escape sequence"),
+            "unexpected error for {bad_hex:?}: {err}"
+        );
+    }
+    let hex_ok =
+        parse_user_config(b"models:\n  aliases:\n    fast: \"\\x41\\u0042\\U00000043\"\n").unwrap();
+    assert_eq!(hex_ok.model_aliases["fast"], "ABC");
 }
 
 #[test]

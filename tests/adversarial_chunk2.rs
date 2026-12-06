@@ -20,7 +20,8 @@ use tasks::store::TaskStore;
 use tasks::transactions::{
     RefTransaction, RefTxError, SignatureEnv, TreeEdit, branch_signatures, commit_buffer,
     edit_tree, extract_commit_signature, local_offset_minutes, merge_would_keep_tree,
-    resolve_signatures_from_records, validate_index_format_bytes, write_signed_commit,
+    resolve_signatures_from_records, validate_index_format_bytes, validate_index_format_file,
+    write_signed_commit,
 };
 use tasks::worktrees::{ActorSignature, add_attached_worktree};
 use tempfile::TempDir;
@@ -1469,5 +1470,190 @@ fn test_fallback_signature_uses_local_timezone_offset() {
     assert!(
         ov_committer.ends_with(" +0530"),
         "expected +0530 local committer offset, got: {ov_committer}"
+    );
+}
+
+#[test]
+fn test_raw_extract_commit_signature_roundtrip_with_negative_zero_encoding_and_mergetag() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_repo(&repo_dir);
+    let c1 = commit_files(&repo_dir, &[("a.txt", "1\n")], "base");
+    run_git(&repo_dir, &["checkout", "-b", "side"]);
+    let c2 = commit_files(&repo_dir, &[("b.txt", "2\n")], "side");
+    run_git(&repo_dir, &["checkout", "main"]);
+    let opened = open_default(&repo_dir);
+    let tree_id = opened
+        .repo
+        .find_commit(c2)
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+
+    // Realistic signed merge commit payload containing `-0000` timestamps,
+    // `encoding`, and a multi-line `mergetag` header (with a nested PGP
+    // signature block inside the tag object).
+    let raw_payload = format!(
+        concat!(
+            "tree {tree_id}\n",
+            "parent {c1}\n",
+            "parent {c2}\n",
+            "author Merge Author <author@example.invalid> 1700000100 -0000\n",
+            "committer Merge Committer <committer@example.invalid> 1700000200 -0000\n",
+            "encoding ISO-8859-1\n",
+            "mergetag object {c2}\n",
+            " type commit\n",
+            " tag v1.2.3\n",
+            " tagger Tagger <tagger@example.invalid> 1700000150 -0000\n",
+            " \n",
+            " Signed release tag\n",
+            " -----BEGIN PGP SIGNATURE-----\n",
+            " \n",
+            " VEFHU0lH\n",
+            " -----END PGP SIGNATURE-----\n",
+            "\n",
+            "Merge tag 'v1.2.3' into main\n",
+        ),
+        tree_id = tree_id,
+        c1 = c1,
+        c2 = c2,
+    )
+    .into_bytes();
+
+    let commit_sig =
+        b"-----BEGIN PGP SIGNATURE-----\n\nQ09NTUlUU0lH\n-----END PGP SIGNATURE-----\n";
+    let signed_id = write_signed_commit(&opened, &raw_payload, commit_sig).unwrap();
+
+    // Roundtrip extracts the commit's `gpgsig` (NOT the nested signature inside `mergetag`)
+    // and reproduces the exact unsigned payload byte-for-byte.
+    let (got_sig, got_payload) = extract_commit_signature(&opened, signed_id).unwrap();
+    assert_eq!(got_sig, commit_sig);
+    assert_eq!(got_payload, raw_payload);
+
+    // Real `git fsck --strict` accepts our commit with `encoding`, `mergetag`, `-0000`, and `gpgsig`.
+    run_git(
+        &repo_dir,
+        &[
+            "update-ref",
+            "refs/heads/mergetag-signed",
+            &signed_id.to_string(),
+        ],
+    );
+    run_git(&repo_dir, &["fsck", "--strict"]);
+
+    // Also test a commit where `gpgsig` precedes `mergetag`: stripping `gpgsig`
+    // leaves `encoding`, `mergetag`, and `-0000` untouched.
+    let gpgsig_before_mergetag = format!(
+        concat!(
+            "tree {tree_id}\n",
+            "parent {c1}\n",
+            "parent {c2}\n",
+            "author Merge Author <author@example.invalid> 1700000100 -0000\n",
+            "committer Merge Committer <committer@example.invalid> 1700000200 -0000\n",
+            "encoding ISO-8859-1\n",
+            "gpgsig -----BEGIN SSH SIGNATURE-----\n",
+            " U1NIU0lH\n",
+            " -----END SSH SIGNATURE-----\n",
+            "mergetag object {c2}\n",
+            " type commit\n",
+            " tag v1.2.3\n",
+            " tagger Tagger <tagger@example.invalid> 1700000150 -0000\n",
+            " \n",
+            " Signed release tag\n",
+            " -----BEGIN PGP SIGNATURE-----\n",
+            " \n",
+            " VEFHU0lH\n",
+            " -----END PGP SIGNATURE-----\n",
+            "\n",
+            "Merge tag 'v1.2.3' into main\n",
+        ),
+        tree_id = tree_id,
+        c1 = c1,
+        c2 = c2,
+    )
+    .into_bytes();
+    let ordered_id = ObjWrite::write_buf(
+        &opened.repo,
+        gix::objs::Kind::Commit,
+        &gpgsig_before_mergetag,
+    )
+    .unwrap();
+    let (got_ssh_sig, got_stripped) = extract_commit_signature(&opened, ordered_id).unwrap();
+    assert_eq!(
+        got_ssh_sig,
+        b"-----BEGIN SSH SIGNATURE-----\nU1NIU0lH\n-----END SSH SIGNATURE-----\n"
+    );
+    assert_eq!(got_stripped, raw_payload);
+}
+
+#[test]
+fn test_validate_index_format_file_live_split_and_sparse_indexes() {
+    // 1. Live split index created by `git update-index --split-index`.
+    let tmp_split = TempDir::new().unwrap();
+    let split_repo = tmp_split.path().join("split-repo");
+    init_repo(&split_repo);
+    commit_files(
+        &split_repo,
+        &[("a.txt", "1\n"), ("dir/b.txt", "2\n")],
+        "init",
+    );
+
+    let opened_split = open_default(&split_repo);
+    validate_index_format_file(&opened_split.repo.index_path()).unwrap();
+
+    run_git(&split_repo, &["update-index", "--split-index"]);
+    let split_err = validate_index_format_file(&opened_split.repo.index_path()).unwrap_err();
+    assert!(
+        split_err.contains("split Git index"),
+        "expected split Git index rejection, got: {split_err}"
+    );
+
+    // 2. Live sparse index created by `git sparse-checkout init --cone --sparse-index`.
+    let tmp_sparse = TempDir::new().unwrap();
+    let sparse_repo = tmp_sparse.path().join("sparse-repo");
+    init_repo(&sparse_repo);
+    commit_files(
+        &sparse_repo,
+        &[
+            ("root.txt", "root\n"),
+            ("keep/file.txt", "keep\n"),
+            ("skip/nested/file.txt", "skip\n"),
+        ],
+        "base",
+    );
+    run_git(&sparse_repo, &["checkout", "-b", "topic"]);
+    let topic_tip = commit_files(&sparse_repo, &[("keep/topic.txt", "topic\n")], "topic");
+    run_git(&sparse_repo, &["checkout", "main"]);
+
+    let sparse_init = Command::new("git")
+        .current_dir(&sparse_repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["sparse-checkout", "init", "--cone", "--sparse-index"])
+        .output()
+        .expect("git sparse-checkout init");
+    assert!(
+        sparse_init.status.success(),
+        "git sparse-checkout init --cone --sparse-index failed: {}",
+        String::from_utf8_lossy(&sparse_init.stderr)
+    );
+    run_git(&sparse_repo, &["sparse-checkout", "set", "keep"]);
+
+    let opened_sparse = open_default(&sparse_repo);
+    let sparse_err = validate_index_format_file(&opened_sparse.repo.index_path()).unwrap_err();
+    assert!(
+        sparse_err.contains("sparse Git index"),
+        "expected live sparse Git index rejection from validate_index_format_file, got: {sparse_err}"
+    );
+    let status_err = status_and_index_audit(&opened_sparse, false, None).unwrap_err();
+    assert!(
+        status_err.contains("sparse Git index"),
+        "expected status_and_index_audit rejection on live sparse index, got: {status_err}"
+    );
+    let merge_err = merge_clean_into_index(&opened_sparse, topic_tip).unwrap_err();
+    assert!(
+        merge_err.to_string().contains("sparse Git index"),
+        "expected merge_clean_into_index rejection on live sparse index, got: {merge_err}"
     );
 }
