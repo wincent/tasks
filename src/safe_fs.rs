@@ -87,6 +87,54 @@ pub fn open_regular_file(path: &Path, no_follow: bool) -> Result<(File, Metadata
     Ok((file, meta))
 }
 
+/// Open or create `path` for writing with `mode` without following a final
+/// symlink or blocking on FIFOs/devices, verify via `fstat` that the opened
+/// descriptor refers to a regular file, clear `O_NONBLOCK`, and truncate it to
+/// zero length only after regular-file verification succeeds (matching Go
+/// `state.OpenRegularTruncate`).
+pub fn open_regular_truncate(path: &Path, mode: u32) -> Result<File, SafeFsError> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.contains(&0) {
+        return Err(SafeFsError::NotRegularFile);
+    }
+    let mut c_path = Vec::with_capacity(bytes.len() + 1);
+    c_path.extend_from_slice(bytes);
+    c_path.push(0);
+
+    let flags =
+        libc::O_CREAT | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: `c_path` is NUL-terminated and lives across the syscall.
+    let fd = unsafe { libc::open(c_path.as_ptr().cast(), flags, mode as libc::c_uint) };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        let raw = err.raw_os_error().unwrap_or(0);
+        if raw == libc::ELOOP
+            || raw == libc::EISDIR
+            || raw == libc::ENXIO
+            || raw == libc::EOPNOTSUPP
+        {
+            return Err(SafeFsError::NotRegularFile);
+        }
+        return Err(SafeFsError::Io(err));
+    }
+
+    // SAFETY: `fd` is a valid, freshly opened file descriptor owned by us.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let meta = file.metadata().map_err(SafeFsError::Io)?;
+    if !meta.file_type().is_file() {
+        return Err(SafeFsError::NotRegularFile);
+    }
+    // Clear O_NONBLOCK now that regular-file verification succeeded.
+    unsafe {
+        let cur = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
+        if cur >= 0 && (cur & libc::O_NONBLOCK) != 0 {
+            libc::fcntl(file.as_raw_fd(), libc::F_SETFL, cur & !libc::O_NONBLOCK);
+        }
+    }
+    file.set_len(0).map_err(SafeFsError::Io)?;
+    Ok(file)
+}
+
 /// Reads at most `max_bytes` from a verified regular file.
 pub fn read_bounded_regular_file(
     path: &Path,
@@ -636,5 +684,55 @@ mod tests {
         let dotgit_err =
             write_worktree_file(&root, b".git/hooks/post-checkout", b"x", true, None).unwrap_err();
         assert!(dotgit_err.contains("unsafe worktree path"), "{dotgit_err}");
+    }
+
+    #[test]
+    fn open_regular_truncate_truncates_regular_and_refuses_symlinks_dirs_and_fifos() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // 1. Creates new regular file with mode <= 0o600 and writes cleanly.
+        let regular = tmp.path().join("run-1.log");
+        {
+            let mut f = open_regular_truncate(&regular, 0o600).unwrap();
+            f.write_all(b"old-content-longer\n").unwrap();
+        }
+        let meta = fs::symlink_metadata(&regular).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o077, 0);
+
+        // 2. Truncates existing regular file cleanly.
+        {
+            let mut f = open_regular_truncate(&regular, 0o600).unwrap();
+            f.write_all(b"new\n").unwrap();
+        }
+        assert_eq!(fs::read_to_string(&regular).unwrap(), "new\n");
+
+        // 3. Refuses symlink without modifying target.
+        let target = tmp.path().join("target.txt");
+        fs::write(&target, b"keep-me").unwrap();
+        let link = tmp.path().join("run-2.log");
+        symlink(&target, &link).unwrap();
+        assert!(matches!(
+            open_regular_truncate(&link, 0o600),
+            Err(SafeFsError::NotRegularFile)
+        ));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep-me");
+
+        // 4. Refuses directory.
+        let dir = tmp.path().join("dir.log");
+        fs::create_dir(&dir).unwrap();
+        assert!(matches!(
+            open_regular_truncate(&dir, 0o600),
+            Err(SafeFsError::NotRegularFile)
+        ));
+
+        // 5. Refuses FIFO without blocking.
+        let fifo = tmp.path().join("fifo.log");
+        let c_fifo = to_c_path_bytes(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr().cast(), 0o600) }, 0);
+        assert!(matches!(
+            open_regular_truncate(&fifo, 0o600),
+            Err(SafeFsError::NotRegularFile)
+        ));
     }
 }

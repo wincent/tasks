@@ -2,10 +2,8 @@ pub mod args;
 pub mod workflow;
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -33,8 +31,9 @@ use args::{
     parse_command_args,
 };
 use workflow::{
-    HomeAbbreviator, WatchError, WorkflowError, apply_cleanup, build_status_report,
-    checkout_use_lock_path, describe_task_activity, edit_in_editor, find_cleanup_candidates,
+    HomeAbbreviator, PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions, WatchError,
+    WorkflowError, apply_cleanup, build_status_report, checkout_use_lock_path,
+    describe_task_activity, edit_in_editor, find_cleanup_candidates, find_executable_in_path,
     find_task_worktree, launch_background_run, launch_parallel_runs, launch_pi,
     merge_task_with_presentation, remove_editor_draft, render_status_report, task_branch_number,
     watch_status_interactive,
@@ -658,26 +657,6 @@ fn cmd_list(
         }
     }
     Ok(())
-}
-
-fn find_executable_in_path(name: &str, path_env: Option<&OsStr>, cwd: &Path) -> Option<PathBuf> {
-    let path_env = path_env?;
-    for dir in std::env::split_paths(path_env) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let candidate = if dir.is_absolute() {
-            dir.join(name)
-        } else {
-            cwd.join(dir).join(name)
-        };
-        if let Ok(meta) = fs::metadata(&candidate) {
-            if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
 }
 
 fn render_markdown(content: &str, raw: bool, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
@@ -1404,52 +1383,69 @@ fn cmd_pi_or_run(
     let out_pres = ctx.stdout_presentation();
     let err_pres = ctx.stderr_presentation();
     let mut prog_status = make_program_status(!interactive && terminal_status, ctx);
+    if !interactive && parallel && numbers.len() > 1 {
+        let interactive_watch =
+            ctx.stdin_is_tty && ctx.stdout_is_tty && ctx.term.as_deref() != Some("dumb");
+        return launch_parallel_runs(
+            &ctx.cwd,
+            &ctx.env,
+            &opened,
+            &store,
+            &numbers,
+            &ctx.sig_env,
+            ParallelRunOptions {
+                model: args.value("--model"),
+                prompt: args.value("--prompt"),
+                no_merge,
+                interactive_watch,
+                presentation: out_pres,
+                terminate_grace: PARALLEL_TERMINATE_GRACE,
+                install_signals: true,
+                build_worker_cmd: None,
+                check_pi_on_path: true,
+            },
+            ctx.stdout,
+            Some((&mut prog_status, ctx.stderr)),
+        )
+        .map_err(|e| match e {
+            ParallelError::Interrupted(sig) => CommandError::Interrupted(sig),
+            ParallelError::Exit { code, message } => CommandError::Exit { code, message },
+        });
+    }
     if !interactive {
         prog_status.working(ctx.stderr);
     }
-    let res: Result<(), CommandError> = if !interactive && parallel && numbers.len() > 1 {
-        launch_parallel_runs(
-            &ctx.cwd,
+    let mut run_res: Result<(), CommandError> = Ok(());
+    for n in numbers {
+        if let Err(e) = launch_pi(
+            &opened,
             &ctx.env,
+            &mut store,
             &user_cfg,
-            &numbers,
+            n,
+            interactive,
             args.value("--model"),
             args.value("--prompt"),
+            custom_wt,
             no_merge,
             &ctx.sig_env,
             ctx.stdout,
-        )
-        .map_err(CommandError::Message)
-    } else {
-        let mut run_res: Result<(), CommandError> = Ok(());
-        for n in numbers {
-            if let Err(e) = launch_pi(
-                &opened,
-                &ctx.env,
-                &mut store,
-                &user_cfg,
-                n,
-                interactive,
-                args.value("--model"),
-                args.value("--prompt"),
-                custom_wt,
-                no_merge,
-                &ctx.sig_env,
-                ctx.stdout,
-                ctx.stderr,
-                out_pres,
-                err_pres,
-            ) {
-                run_res = Err(e.into());
-                break;
-            }
+            ctx.stderr,
+            out_pres,
+            err_pres,
+        ) {
+            run_res = Err(e.into());
+            break;
         }
-        run_res
-    };
-    if !interactive {
-        prog_status.finish(ctx.stderr, res.is_ok(), false);
     }
-    res
+    if !interactive {
+        prog_status.finish(
+            ctx.stderr,
+            run_res.is_ok(),
+            matches!(run_res, Err(CommandError::Interrupted(_))),
+        );
+    }
+    run_res
 }
 
 fn reject_go_task_reference(title: &str) -> Result<(), String> {

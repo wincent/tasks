@@ -1,8 +1,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -19,7 +25,8 @@ use crate::inspect::{
 use crate::process::{format_failure, run_captured, run_interactive, split_words};
 use crate::query::{format_utc_rfc3339, format_utc_rfc3339_nano, parse_rfc3339_system_time};
 use crate::safe_fs::{
-    create_private_temp_dir, open_regular_file, read_bounded_regular_file, write_private_new_file,
+    create_private_temp_dir, open_regular_file, open_regular_truncate, read_bounded_regular_file,
+    write_private_new_file,
 };
 use crate::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
 use crate::sparse_merge::{SparseMergeError, merge_clean_into_index};
@@ -452,7 +459,6 @@ pub fn ensure_task_worktree(
                             resolve_signatures_from_records(&opened.effective_records, sig_env)?;
                         let mut expected = BTreeMap::new();
                         expected.insert(candidate.clone(), None);
-                        expected.insert(dest_ref.clone(), Some(base_id));
                         let tx = RefTransaction::prepare(
                             opened,
                             Some(&candidate),
@@ -508,7 +514,6 @@ pub fn ensure_task_worktree(
                             )?;
                             let mut expected = BTreeMap::new();
                             expected.insert(fresh_branch.clone(), None);
-                            expected.insert(dest_ref.clone(), Some(base_id));
                             let tx = RefTransaction::prepare(
                                 opened,
                                 Some(&fresh_branch),
@@ -543,7 +548,6 @@ pub fn ensure_task_worktree(
         let sigs = resolve_signatures_from_records(&opened.effective_records, sig_env)?;
         let mut expected = BTreeMap::new();
         expected.insert(branch.clone(), None);
-        expected.insert(dest_ref, Some(base_id));
         let tx = RefTransaction::prepare(
             opened,
             Some(&branch),
@@ -1335,112 +1339,777 @@ pub fn launch_background_run(
     Ok(child.id())
 }
 
-/// Run multiple task numbers concurrently by spawning one isolated `tasks run <N>`
-/// child process per task (matching Go `main:internal/cli/parallel.go` — avoids
-/// multi-threaded `fork()` + `setsid()` deadlocks and streams output live).
+pub const PARALLEL_TERMINATE_GRACE: Duration = Duration::from_secs(5);
+
+pub fn run_log_path(state_dir: &Path, number: usize) -> PathBuf {
+    state_dir.join(format!("run-{number}.log"))
+}
+
+pub fn find_executable_in_path(
+    name: &str,
+    path_env: Option<&OsStr>,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    let path_env = path_env?;
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = if dir.is_absolute() {
+            dir.join(name)
+        } else {
+            cwd.join(dir).join(name)
+        };
+        if let Ok(meta) = fs::metadata(&candidate) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParallelError {
+    Interrupted(i32),
+    Exit { code: i32, message: String },
+}
+
+pub type ParallelWorkerCmdBuilder<'a> = &'a dyn Fn(usize, &Path) -> Result<Command, String>;
+
+/// Configuration for `launch_parallel_runs`.
+pub struct ParallelRunOptions<'a> {
+    pub model: Option<&'a str>,
+    pub prompt: Option<&'a str>,
+    pub no_merge: bool,
+    /// Interactive terminal watch view enabled (stdin & stdout are TTY and TERM != "dumb").
+    pub interactive_watch: bool,
+    /// Output presentation (based on stdout TTY / NO_COLOR / TERM / columns).
+    pub presentation: Presentation,
+    /// Grace period after forwarding SIGINT/SIGTERM to worker process groups before SIGKILL.
+    pub terminate_grace: Duration,
+    /// Install process-wide SIGINT/SIGTERM/SIGWINCH handlers (true in production CLI).
+    pub install_signals: bool,
+    /// Optional override building each worker's `Command` (before stdio redirection to
+    /// `run-<N>.log` and `setsid()`). When `None`, spawns `<current_exe> run <N> ...`.
+    pub build_worker_cmd: Option<ParallelWorkerCmdBuilder<'a>>,
+    /// Check that `pi` is present on `PATH` before spawning workers.
+    pub check_pi_on_path: bool,
+}
+
+impl Default for ParallelRunOptions<'_> {
+    fn default() -> Self {
+        Self {
+            model: None,
+            prompt: None,
+            no_merge: false,
+            interactive_watch: false,
+            presentation: Presentation::default(),
+            terminate_grace: PARALLEL_TERMINATE_GRACE,
+            install_signals: true,
+            build_worker_cmd: None,
+            check_pi_on_path: true,
+        }
+    }
+}
+
+struct WorkerState {
+    reaped: bool,
+    exit_result: Option<Result<(), (i32, String)>>,
+}
+
+struct ManagedWorker {
+    pid: u32,
+    log_path: PathBuf,
+    state: Mutex<WorkerState>,
+    cvar: Condvar,
+}
+
+impl ManagedWorker {
+    fn new(pid: u32, log_path: PathBuf) -> Self {
+        Self {
+            pid,
+            log_path,
+            state: Mutex::new(WorkerState {
+                reaped: false,
+                exit_result: None,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn terminate(&self, sig: i32, grace: Duration) {
+        let forward_sig = if sig == libc::SIGINT || sig == libc::SIGTERM {
+            sig
+        } else {
+            libc::SIGTERM
+        };
+        let mut guard = self.state.lock().unwrap();
+        if guard.reaped {
+            return;
+        }
+        let pgid = -(self.pid as libc::pid_t);
+        // SAFETY: `setsid()` placed the worker in its own process group `pgid == pid`,
+        // and the monitor thread has not reaped `pid` yet.
+        unsafe {
+            libc::kill(pgid, forward_sig);
+        }
+        let deadline = Instant::now() + grace;
+        while !guard.reaped {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (g, _) = self.cvar.wait_timeout(guard, deadline - now).unwrap();
+            guard = g;
+        }
+        if !guard.reaped {
+            // SAFETY: still un-reaped; escalate to SIGKILL on the worker process group.
+            unsafe {
+                libc::kill(pgid, libc::SIGKILL);
+            }
+            while !guard.reaped {
+                guard = self.cvar.wait(guard).unwrap();
+            }
+        }
+    }
+
+    fn take_result(&self) -> Result<(), (i32, String)> {
+        let guard = self.state.lock().unwrap();
+        guard
+            .exit_result
+            .clone()
+            .unwrap_or_else(|| Err((1, "worker did not report exit status".to_string())))
+    }
+}
+
+fn terminate_all_workers(workers: &[Arc<ManagedWorker>], sig: i32, grace: Duration) {
+    std::thread::scope(|s| {
+        for worker in workers {
+            s.spawn(move || {
+                worker.terminate(sig, grace);
+            });
+        }
+    });
+}
+
+fn spawn_worker_monitor(
+    mut child: Child,
+    worker: Arc<ManagedWorker>,
+    remaining: Option<Arc<AtomicUsize>>,
+    done_writer: Option<Arc<Mutex<Option<OwnedFd>>>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let res = match child.wait() {
+            Ok(st) if st.success() => Ok(()),
+            Ok(st) => {
+                let (code, msg) = if let Some(sig) = st.signal() {
+                    (128 + sig, format!("terminated by signal {sig}"))
+                } else {
+                    let c = st.code().unwrap_or(1);
+                    (c, format!("exit status {c}"))
+                };
+                Err((code, msg))
+            }
+            Err(e) => Err((1, format!("wait failed: {e}"))),
+        };
+        {
+            let mut guard = worker.state.lock().unwrap();
+            guard.exit_result = Some(res);
+            guard.reaped = true;
+            worker.cvar.notify_all();
+        }
+        if let Some(rem) = remaining {
+            if rem.fetch_sub(1, Ordering::AcqRel) == 1 {
+                if let Some(writer) = done_writer {
+                    let _ = writer.lock().unwrap().take();
+                }
+            }
+        }
+    })
+}
+
+fn create_done_pipe() -> Result<(OwnedFd, OwnedFd), String> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(format!(
+            "create parallel completion pipe: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    for fd in fds {
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+            if fd_flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+    // SAFETY: `fds` are valid newly created descriptors owned by us.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+fn poll_done_fd(done_fd: i32, dur: Option<Duration>) -> WatchWaitEvent {
+    let deadline = dur.map(|d| Instant::now() + d);
+    loop {
+        let timeout_ms = match deadline {
+            Some(dl) => {
+                let remaining = dl.saturating_duration_since(Instant::now());
+                remaining.as_millis().min(i32::MAX as u128) as libc::c_int
+            }
+            None => -1,
+        };
+        let mut pfd = libc::pollfd {
+            fd: done_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc > 0 && pfd.revents != 0 {
+            return WatchWaitEvent::Done;
+        }
+        if rc == 0 || deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return WatchWaitEvent::Timeout;
+        }
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return WatchWaitEvent::Timeout;
+        }
+    }
+}
+
+fn apply_worker_env(cmd: &mut Command, env: &DiscoveryEnv, sig_env: &SignatureEnv) {
+    if let Some(ref home) = env.home {
+        cmd.env("HOME", home);
+    }
+    if let Some(ref xdg) = env.xdg_config_home {
+        cmd.env("XDG_CONFIG_HOME", xdg);
+    }
+    if env.git_config_nosystem {
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    }
+    if let Some(ref global) = env.git_config_global {
+        cmd.env("GIT_CONFIG_GLOBAL", global);
+    }
+    if let Some(ref system) = env.git_config_system {
+        cmd.env("GIT_CONFIG_SYSTEM", system);
+    }
+    if let Some(ref v) = sig_env.author_name {
+        cmd.env("GIT_AUTHOR_NAME", v);
+    }
+    if let Some(ref v) = sig_env.author_email {
+        cmd.env("GIT_AUTHOR_EMAIL", v);
+    }
+    if let Some(ref v) = sig_env.author_date {
+        cmd.env("GIT_AUTHOR_DATE", v);
+    }
+    if let Some(ref v) = sig_env.committer_name {
+        cmd.env("GIT_COMMITTER_NAME", v);
+    }
+    if let Some(ref v) = sig_env.committer_email {
+        cmd.env("GIT_COMMITTER_EMAIL", v);
+    }
+    if let Some(ref v) = sig_env.committer_date {
+        cmd.env("GIT_COMMITTER_DATE", v);
+    }
+}
+
+fn prefix_task_error(id: &str, msg: &str) -> String {
+    if msg.starts_with(id) {
+        msg.to_owned()
+    } else {
+        format!("{id}: {msg}")
+    }
+}
+
+#[derive(Debug, Default)]
+struct FinalParallelTask {
+    title: String,
+    status: String,
+    reason: String,
+}
+
+fn inspect_final_parallel_tasks(
+    cwd: &Path,
+    env: &DiscoveryEnv,
+    state_dir: &Path,
+    numbers: &[usize],
+) -> HashMap<usize, FinalParallelTask> {
+    let mut results: HashMap<usize, FinalParallelTask> = HashMap::with_capacity(numbers.len());
+    if let Ok(opened) = open_fail_closed(cwd, env, &OpenHooks::default()) {
+        if let Ok(store) = TaskStore::open(&opened, env) {
+            for &n in numbers {
+                if let Ok(task) = store.read(n) {
+                    results.insert(
+                        n,
+                        FinalParallelTask {
+                            title: task.title,
+                            status: task.status,
+                            reason: String::new(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    for &n in numbers {
+        if let Ok(Some(record)) = read_task_session(state_dir, n) {
+            if !record.reason.is_empty() {
+                results.entry(n).or_default().reason = record.reason;
+            }
+        }
+    }
+    results
+}
+
+fn prevalidate_parallel_launch(
+    cwd: &Path,
+    opened: &OpenedRepository,
+    store: &TaskStore<'_>,
+    numbers: &[usize],
+    check_pi_on_path: bool,
+) -> Result<(String, PathBuf, HashMap<usize, String>), String> {
+    if check_pi_on_path
+        && find_executable_in_path("pi", std::env::var_os("PATH").as_deref(), cwd).is_none()
+    {
+        return Err("pi executable not found on PATH".to_string());
+    }
+    let mut titles = HashMap::with_capacity(numbers.len());
+    for &n in numbers {
+        let task = store.read(n)?;
+        parse_topic(&task.content).map_err(|e| format!("{}: {e}", task.id()))?;
+        titles.insert(n, task.title);
+    }
+    let state_dir = repo_state_dir(&opened.common_dir);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&state_dir)
+        .map_err(|e| format!("create state directory {}: {e}", state_dir.display()))?;
+    Ok((store.config.prefix.clone(), state_dir, titles))
+}
+
+/// Run multiple task numbers concurrently in isolated worker processes with
+/// stdout/stderr redirected to per-task `run-<N>.log` files under
+/// `<common_dir>/tasks-state/`, matching Go `main:internal/cli/parallel.go`.
+///
+/// Waits directly on `child.wait()` (never blocking on pipe EOF if a detached
+/// grandchild inherits stdout/stderr), presents a scoped live watch view on an
+/// interactive terminal, forwards `SIGINT`/`SIGTERM` to worker process groups
+/// with a grace period before `SIGKILL`, and prints a concise per-task summary.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_parallel_runs(
     cwd: &Path,
-    _env: &DiscoveryEnv,
-    _user_cfg: &UserConfig,
+    env: &DiscoveryEnv,
+    opened: &OpenedRepository,
+    store: &TaskStore<'_>,
     numbers: &[usize],
-    model_opt: Option<&str>,
-    prompt_opt: Option<&str>,
-    no_merge: bool,
-    _sig_env: &SignatureEnv,
+    sig_env: &SignatureEnv,
+    opts: ParallelRunOptions<'_>,
     out: &mut dyn Write,
-) -> Result<(), String> {
-    use std::io::{BufRead, BufReader};
-    use std::os::unix::process::ExitStatusExt;
-    use std::process::{Command, Stdio};
-    use std::sync::{Arc, Mutex};
+    mut status_sink: Option<(&mut ProgramStatus, &mut dyn Write)>,
+) -> Result<(), ParallelError> {
+    let (prefix, state_dir, titles) =
+        prevalidate_parallel_launch(cwd, opened, store, numbers, opts.check_pi_on_path)
+            .map_err(|message| ParallelError::Exit { code: 1, message })?;
 
-    let exe = std::env::current_exe().map_err(|e| format!("locate tasks executable: {e}"))?;
-    let mut children = Vec::with_capacity(numbers.len());
+    let signals = if opts.install_signals {
+        Some(
+            WatchSignalGuard::install()
+                .map_err(|message| ParallelError::Exit { code: 1, message })?,
+        )
+    } else {
+        None
+    };
+
+    if let Some((ref mut ps, ref mut ps_out)) = status_sink {
+        ps.working(*ps_out);
+    }
+
+    let default_exe = if opts.build_worker_cmd.is_none() {
+        match std::env::current_exe() {
+            Ok(p) => Some(p),
+            Err(e) => {
+                if let Some((ref mut ps, ref mut ps_out)) = status_sink {
+                    ps.finish(*ps_out, false, false);
+                }
+                return Err(ParallelError::Exit {
+                    code: 1,
+                    message: format!("locate tasks executable: {e}"),
+                });
+            }
+        }
+    } else {
+        None
+    };
+
+    enum SpawnOutcome {
+        Started(Child, PathBuf),
+        Failed(String),
+    }
+
+    let mut spawn_outcomes: Vec<SpawnOutcome> = Vec::with_capacity(numbers.len());
+    let mut interrupted_sig: Option<i32> = None;
 
     for &n in numbers {
-        let mut cmd = Command::new(&exe);
-        cmd.current_dir(cwd).arg("run").arg(n.to_string());
-        if let Some(m) = model_opt {
-            cmd.arg("--model").arg(m);
+        if let Some(sig) = signals
+            .as_ref()
+            .and_then(WatchSignalGuard::pending_stop_signal)
+        {
+            interrupted_sig = Some(sig);
+            break;
         }
-        if let Some(p) = prompt_opt {
-            cmd.arg("--prompt").arg(p);
+        let log_path = run_log_path(&state_dir, n);
+        let outcome = (|| -> Result<(Child, PathBuf), String> {
+            let log_out = open_regular_truncate(&log_path, 0o600)
+                .map_err(|e| format!("open run log {}: {e}", log_path.display()))?;
+            let log_err = log_out
+                .try_clone()
+                .map_err(|e| format!("clone run log {}: {e}", log_path.display()))?;
+            let mut cmd = if let Some(builder) = opts.build_worker_cmd {
+                builder(n, &log_path)?
+            } else {
+                let mut c = Command::new(default_exe.as_ref().unwrap());
+                c.current_dir(cwd).arg("run").arg(n.to_string());
+                if let Some(m) = opts.model {
+                    c.arg("--model").arg(m);
+                }
+                if let Some(p) = opts.prompt {
+                    c.arg("--prompt").arg(p);
+                }
+                if opts.no_merge {
+                    c.arg("--no-merge");
+                }
+                apply_worker_env(&mut c, env, sig_env);
+                c
+            };
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::from(log_out))
+                .stderr(Stdio::from(log_err));
+            // SAFETY: `setsid()` is async-signal-safe and places each worker in
+            // its own session & process group (`pgid == child.id()`).
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child = cmd
+                .spawn()
+                .map_err(|e| format!("spawn parallel worker for task {n}: {e}"))?;
+            Ok((child, log_path))
+        })();
+        match outcome {
+            Ok((child, lp)) => spawn_outcomes.push(SpawnOutcome::Started(child, lp)),
+            Err(e) => spawn_outcomes.push(SpawnOutcome::Failed(e)),
         }
-        if no_merge {
-            cmd.arg("--no-merge");
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("spawn parallel worker for task {n}: {e}"))?;
-        let _ = writeln!(out, "Started task {n} (pid {})", child.id());
-        children.push((n, child));
     }
-    let _ = out.flush();
 
-    let out_lock = Arc::new(Mutex::new(()));
-    let results: Vec<(usize, Result<(), String>)> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(children.len());
-        for (n, mut child) in children {
-            let out_lock = Arc::clone(&out_lock);
-            handles.push((
-                n,
-                s.spawn(move || -> Result<(), String> {
-                    if let Some(stdout) = child.stdout.take() {
-                        let mut reader = BufReader::new(stdout);
-                        let mut line = String::new();
-                        loop {
-                            line.clear();
-                            match reader.read_line(&mut line) {
-                                Ok(0) => break,
-                                Ok(_) => {
-                                    let _guard = out_lock.lock();
-                                    let trimmed = line.trim_end_matches(['\r', '\n']);
-                                    println!("[{n}] {trimmed}");
-                                }
-                                Err(_) => break,
+    if interrupted_sig.is_none() {
+        interrupted_sig = signals
+            .as_ref()
+            .and_then(WatchSignalGuard::pending_stop_signal);
+    }
+
+    // If cancelled during startup, terminate any already-started workers and exit cleanly.
+    if let Some(sig) = interrupted_sig {
+        let mut started_workers = Vec::new();
+        let mut handles = Vec::new();
+        for outcome in spawn_outcomes {
+            if let SpawnOutcome::Started(child, lp) = outcome {
+                let worker = Arc::new(ManagedWorker::new(child.id(), lp));
+                handles.push(spawn_worker_monitor(child, Arc::clone(&worker), None, None));
+                started_workers.push(worker);
+            }
+        }
+        terminate_all_workers(&started_workers, sig, opts.terminate_grace);
+        for h in handles {
+            let _ = h.join();
+        }
+        if let Some((ref mut ps, ref mut ps_out)) = status_sink {
+            ps.finish(*ps_out, false, true);
+        }
+        return Err(ParallelError::Interrupted(sig));
+    }
+
+    let started_count = spawn_outcomes
+        .iter()
+        .filter(|o| matches!(o, SpawnOutcome::Started(_, _)))
+        .count();
+
+    if started_count == 0 {
+        let mut errs = Vec::new();
+        for (i, outcome) in spawn_outcomes.into_iter().enumerate() {
+            if let SpawnOutcome::Failed(msg) = outcome {
+                errs.push(prefix_task_error(&format_id(&prefix, numbers[i]), &msg));
+            }
+        }
+        if let Some((ref mut ps, ref mut ps_out)) = status_sink {
+            ps.finish(*ps_out, false, false);
+        }
+        return Err(ParallelError::Exit {
+            code: 1,
+            message: errs.join("\n"),
+        });
+    }
+
+    let (done_read_fd, done_write_fd) = match create_done_pipe() {
+        Ok(pair) => pair,
+        Err(msg) => {
+            let mut started_workers = Vec::new();
+            let mut handles = Vec::new();
+            for outcome in spawn_outcomes {
+                if let SpawnOutcome::Started(child, lp) = outcome {
+                    let worker = Arc::new(ManagedWorker::new(child.id(), lp));
+                    handles.push(spawn_worker_monitor(child, Arc::clone(&worker), None, None));
+                    started_workers.push(worker);
+                }
+            }
+            terminate_all_workers(&started_workers, libc::SIGTERM, opts.terminate_grace);
+            for h in handles {
+                let _ = h.join();
+            }
+            if let Some((ref mut ps, ref mut ps_out)) = status_sink {
+                ps.finish(*ps_out, false, false);
+            }
+            return Err(ParallelError::Exit {
+                code: 1,
+                message: msg,
+            });
+        }
+    };
+
+    enum WorkerSlot {
+        Started(Arc<ManagedWorker>),
+        StartFailed(String),
+    }
+
+    let remaining = Arc::new(AtomicUsize::new(started_count));
+    let done_writer = Arc::new(Mutex::new(Some(done_write_fd)));
+    let mut slots: Vec<WorkerSlot> = Vec::with_capacity(numbers.len());
+    let mut started_workers: Vec<Arc<ManagedWorker>> = Vec::with_capacity(started_count);
+    let mut monitor_handles: Vec<std::thread::JoinHandle<()>> = Vec::with_capacity(started_count);
+    let mut launched_scope: HashSet<usize> = HashSet::with_capacity(started_count);
+
+    for (i, outcome) in spawn_outcomes.into_iter().enumerate() {
+        match outcome {
+            SpawnOutcome::Started(child, lp) => {
+                let worker = Arc::new(ManagedWorker::new(child.id(), lp));
+                monitor_handles.push(spawn_worker_monitor(
+                    child,
+                    Arc::clone(&worker),
+                    Some(Arc::clone(&remaining)),
+                    Some(Arc::clone(&done_writer)),
+                ));
+                started_workers.push(Arc::clone(&worker));
+                launched_scope.insert(numbers[i]);
+                slots.push(WorkerSlot::Started(worker));
+            }
+            SpawnOutcome::Failed(msg) => {
+                slots.push(WorkerSlot::StartFailed(msg));
+            }
+        }
+    }
+    drop(done_writer);
+
+    let mut watch_err: Option<String> = None;
+
+    if opts.interactive_watch && remaining.load(Ordering::Acquire) > 0 {
+        let cols_fallback = opts.presentation.columns;
+        let done_fd = done_read_fd.as_raw_fd();
+        match run_watch_engine(
+            cwd,
+            env,
+            out,
+            opts.presentation,
+            StatusWriter::None,
+            Some(launched_scope),
+            SystemTime::now,
+            || {
+                let cols = terminal::columns_fd(libc::STDOUT_FILENO);
+                if cols > 0 { cols } else { cols_fallback }
+            },
+            |dur| match signals {
+                Some(ref guard) => guard.wait_with_done(Some(dur), Some(done_fd)),
+                None => poll_done_fd(done_fd, Some(dur)),
+            },
+        ) {
+            Ok(()) => {}
+            Err(WatchError::Interrupted(sig)) => {
+                interrupted_sig = Some(sig);
+            }
+            Err(WatchError::Message(e)) => {
+                watch_err = Some(e);
+            }
+        }
+    }
+
+    // Always wait until every worker exits or a stop signal arrives, even if
+    // non-interactive or if watch exited early due to BrokenPipe / error.
+    if interrupted_sig.is_none() && remaining.load(Ordering::Acquire) > 0 {
+        let done_fd = done_read_fd.as_raw_fd();
+        loop {
+            let ev = match signals {
+                Some(ref guard) => guard.wait_with_done(None, Some(done_fd)),
+                None => poll_done_fd(done_fd, None),
+            };
+            match ev {
+                WatchWaitEvent::Done => break,
+                WatchWaitEvent::Interrupted(sig) => {
+                    interrupted_sig = Some(sig);
+                    break;
+                }
+                WatchWaitEvent::Resized | WatchWaitEvent::Timeout => {
+                    if remaining.load(Ordering::Acquire) == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if interrupted_sig.is_none() {
+        interrupted_sig = signals
+            .as_ref()
+            .and_then(WatchSignalGuard::pending_stop_signal);
+    }
+
+    if let Some(sig) = interrupted_sig {
+        terminate_all_workers(&started_workers, sig, opts.terminate_grace);
+        for h in monitor_handles {
+            let _ = h.join();
+        }
+        if let Some((ref mut ps, ref mut ps_out)) = status_sink {
+            ps.finish(*ps_out, false, true);
+        }
+        return Err(ParallelError::Interrupted(sig));
+    }
+
+    for h in monitor_handles {
+        let _ = h.join();
+    }
+
+    let final_states = inspect_final_parallel_tasks(cwd, env, &state_dir, numbers);
+    let p = opts.presentation;
+    let mut batch_errs: Vec<String> = Vec::new();
+    let mut first_exit_code: Option<i32> = None;
+
+    if let Some(e) = watch_err {
+        batch_errs.push(e);
+    }
+
+    for (i, &n) in numbers.iter().enumerate() {
+        let id = format_id(&prefix, n);
+        let final_entry = final_states.get(&n);
+        let title = final_entry
+            .filter(|f| !f.title.is_empty())
+            .map(|f| f.title.as_str())
+            .or_else(|| titles.get(&n).map(String::as_str))
+            .unwrap_or("");
+        let final_status = final_entry.map(|f| f.status.as_str()).unwrap_or("");
+        let final_reason = final_entry.map(|f| f.reason.as_str()).unwrap_or("");
+
+        match &slots[i] {
+            WorkerSlot::StartFailed(err_msg) => {
+                let _ = writeln!(
+                    out,
+                    "{}  {}  {}",
+                    p.paint(&id, "4"),
+                    p.paint("failed", "31"),
+                    p.paint(title, "3"),
+                );
+                let _ = writeln!(out, "  {}", p.text(err_msg));
+                batch_errs.push(prefix_task_error(&id, err_msg));
+            }
+            WorkerSlot::Started(worker) => {
+                let wait_res = worker.take_result();
+                let log_str = worker.log_path.to_string_lossy();
+                if wait_res.is_err() || final_status == "blocked" {
+                    let (display_status, outcome_word) = if final_status == "blocked" {
+                        (p.status("blocked"), "blocked")
+                    } else {
+                        (p.paint("failed", "31"), "failed")
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{}  {}  {}",
+                        p.paint(&id, "4"),
+                        display_status,
+                        p.paint(title, "3"),
+                    );
+                    if !log_str.is_empty() {
+                        let _ = writeln!(out, "  Log: {}", p.inline(&log_str));
+                    }
+                    if !final_reason.is_empty() {
+                        for (idx, line) in p.text(final_reason).split('\n').enumerate() {
+                            if idx == 0 {
+                                let _ = writeln!(out, "  {line}");
+                            } else {
+                                let _ = writeln!(out, "{line}");
                             }
                         }
                     }
-                    let status = child
-                        .wait()
-                        .map_err(|e| format!("wait for task {n}: {e}"))?;
-                    if status.success() {
-                        Ok(())
-                    } else {
-                        let code = status
-                            .code()
-                            .or_else(|| status.signal().map(|sig| 128 + sig))
-                            .unwrap_or(1);
-                        Err(format!("exited with status {code}"))
+                    match wait_res {
+                        Err((code, msg)) => {
+                            if first_exit_code.is_none() && code != 0 {
+                                first_exit_code = Some(code);
+                            }
+                            if !log_str.is_empty() {
+                                batch_errs
+                                    .push(format!("{id} {outcome_word} (log: {log_str}): {msg}"));
+                            } else {
+                                batch_errs.push(format!("{id} {outcome_word}: {msg}"));
+                            }
+                        }
+                        Ok(()) => {
+                            if !log_str.is_empty() {
+                                batch_errs.push(format!("{id} needs attention (log: {log_str})"));
+                            } else {
+                                batch_errs.push(format!("{id} needs attention"));
+                            }
+                        }
                     }
-                }),
-            ));
+                } else {
+                    let display_status = match final_status {
+                        "merged" | "done" | "closed" => final_status,
+                        _ => "done",
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{}  {}  {}",
+                        p.paint(&id, "4"),
+                        p.status(display_status),
+                        p.paint(title, "3"),
+                    );
+                }
+            }
         }
-        handles
-            .into_iter()
-            .map(|(n, h)| {
-                let res = h
-                    .join()
-                    .unwrap_or_else(|_| Err(format!("worker monitor panicked for task {n}")));
-                (n, res)
-            })
-            .collect()
-    });
+    }
+    let _ = out.flush();
 
-    let mut failures = Vec::new();
-    for (n, res) in results {
-        if let Err(e) = res {
-            failures.push(format!("task {n}: {e}"));
+    if batch_errs.is_empty() {
+        if let Some((ref mut ps, ref mut ps_out)) = status_sink {
+            ps.finish(*ps_out, true, false);
         }
+        Ok(())
+    } else {
+        if let Some((ref mut ps, ref mut ps_out)) = status_sink {
+            ps.finish(*ps_out, false, false);
+        }
+        Err(ParallelError::Exit {
+            code: first_exit_code.unwrap_or(1),
+            message: batch_errs.join("\n"),
+        })
     }
-    if !failures.is_empty() {
-        return Err(failures.join("; "));
-    }
-    Ok(())
 }
 
 pub const WATCH_FAST_THRESHOLD: Duration = Duration::from_secs(30);
@@ -1794,17 +2463,25 @@ impl WatchProgramStatus {
 }
 
 /// Cached state collector for `tasks status --watch` (lock probes + session
-/// activity trackers).
+/// activity trackers). When `scope` is `Some`, includes only tasks in `scope`
+/// and keeps completed tasks visible until the watch ends (used by
+/// `tasks run --parallel`).
 pub struct WatchStateCollector {
     state_dir: PathBuf,
+    scope: Option<HashSet<usize>>,
     locks: LockProbeCache,
     sessions: SessionActivityCache,
 }
 
 impl WatchStateCollector {
     pub fn new(state_dir: PathBuf) -> Self {
+        Self::with_scope(state_dir, None)
+    }
+
+    pub fn with_scope(state_dir: PathBuf, scope: Option<HashSet<usize>>) -> Self {
         Self {
             state_dir,
+            scope,
             locks: LockProbeCache::new(),
             sessions: SessionActivityCache::new(),
         }
@@ -1851,6 +2528,11 @@ impl WatchStateCollector {
         let mut seen_sessions = HashSet::new();
         let mut tasks = Vec::new();
         for task in scanned {
+            if let Some(ref scope) = self.scope {
+                if !scope.contains(&task.number) {
+                    continue;
+                }
+            }
             let described =
                 match describe_task_activity_with_probe(&activity_state, &task, false, |p| {
                     seen_locks.insert(p.to_path_buf());
@@ -1862,13 +2544,16 @@ impl WatchStateCollector {
                         continue;
                     }
                 };
-            if !matches!(described.status.as_str(), "active" | "blocked") {
+            if self.scope.is_none() && !matches!(described.status.as_str(), "active" | "blocked") {
                 continue;
             }
-            seen_sessions.insert(task.number);
-            let act = self
-                .sessions
-                .poll(task.number, described.record.as_ref(), now);
+            let act = if matches!(described.status.as_str(), "active" | "blocked") {
+                seen_sessions.insert(task.number);
+                self.sessions
+                    .poll(task.number, described.record.as_ref(), now)
+            } else {
+                None
+            };
             let mut watched = WatchedTask {
                 info: StatusTaskEntry {
                     number: task.number,
@@ -2049,9 +2734,13 @@ impl WatchSignalGuard {
         }
     }
 
-    fn check_pending(&self) -> Option<WatchWaitEvent> {
+    fn pending_stop_signal(&self) -> Option<i32> {
         let sig = WATCH_STOP_SIG.load(Ordering::SeqCst);
-        if sig != 0 {
+        (sig != 0).then_some(sig)
+    }
+
+    fn check_pending(&self) -> Option<WatchWaitEvent> {
+        if let Some(sig) = self.pending_stop_signal() {
             return Some(WatchWaitEvent::Interrupted(sig));
         }
         if WATCH_WINCH_FLAG.swap(false, Ordering::AcqRel) {
@@ -2061,25 +2750,45 @@ impl WatchSignalGuard {
     }
 
     fn wait(&self, dur: Duration) -> WatchWaitEvent {
+        self.wait_with_done(Some(dur), None)
+    }
+
+    fn wait_with_done(&self, dur: Option<Duration>, done_fd: Option<i32>) -> WatchWaitEvent {
         if let Some(ev) = self.check_pending() {
             self.drain_pipe();
             return ev;
         }
-        let deadline = Instant::now() + dur;
+        let deadline = dur.map(|d| Instant::now() + d);
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as libc::c_int;
-            let mut pfd = libc::pollfd {
-                fd: self.read_fd,
-                events: libc::POLLIN,
-                revents: 0,
+            let timeout_ms = match deadline {
+                Some(dl) => {
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    remaining.as_millis().min(i32::MAX as u128) as libc::c_int
+                }
+                None => -1,
             };
-            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            let mut pfds = [
+                libc::pollfd {
+                    fd: self.read_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: done_fd.unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let nfds: libc::nfds_t = if done_fd.is_some() { 2 } else { 1 };
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
             self.drain_pipe();
             if let Some(ev) = self.check_pending() {
                 return ev;
             }
-            if rc == 0 || Instant::now() >= deadline {
+            if done_fd.is_some() && pfds[1].revents != 0 {
+                return WatchWaitEvent::Done;
+            }
+            if rc == 0 || deadline.is_some_and(|dl| Instant::now() >= dl) {
                 return WatchWaitEvent::Timeout;
             }
             if rc < 0 {
@@ -2129,6 +2838,7 @@ fn run_watch_engine<FNow, FCols, FWait>(
     out: &mut dyn Write,
     presentation: Presentation,
     mut status_writer: StatusWriter<'_>,
+    scope: Option<HashSet<usize>>,
     mut now_fn: FNow,
     mut columns_fn: FCols,
     mut wait_fn: FWait,
@@ -2150,7 +2860,7 @@ where
 
     let home = HomeAbbreviator::new(env.home.as_deref());
     let mut status_tracker = WatchProgramStatus::new();
-    let mut collector = WatchStateCollector::new(state_dir);
+    let mut collector = WatchStateCollector::with_scope(state_dir, scope);
 
     let mut initial_opened = Some(initial_opened);
     let mut last_frame = String::new();
@@ -2280,6 +2990,7 @@ pub fn watch_status_interactive(
         out,
         presentation,
         status_writer,
+        None,
         SystemTime::now,
         || {
             let cols = terminal::columns_fd(libc::STDOUT_FILENO);
@@ -2306,6 +3017,37 @@ where
     FNow: FnMut() -> SystemTime,
     FWait: FnMut(Duration) -> WatchWaitEvent,
 {
+    watch_status_scoped_with_clock(
+        cwd,
+        env,
+        out,
+        presentation,
+        columns,
+        program_status,
+        None,
+        now_fn,
+        wait_fn,
+    )
+}
+
+/// Deterministic scoped watch driver for testing `tasks run --parallel` watch
+/// rendering with an injectable clock and wait hook.
+#[allow(clippy::too_many_arguments)]
+pub fn watch_status_scoped_with_clock<FNow, FWait>(
+    cwd: &Path,
+    env: &DiscoveryEnv,
+    out: &mut dyn Write,
+    presentation: Presentation,
+    columns: usize,
+    program_status: Option<&mut ProgramStatus>,
+    scope: Option<HashSet<usize>>,
+    now_fn: FNow,
+    wait_fn: FWait,
+) -> Result<(), WatchError>
+where
+    FNow: FnMut() -> SystemTime,
+    FWait: FnMut(Duration) -> WatchWaitEvent,
+{
     let status_writer = match program_status {
         Some(ps) => StatusWriter::SameAsOut(ps),
         None => StatusWriter::None,
@@ -2316,6 +3058,7 @@ where
         out,
         presentation,
         status_writer,
+        scope,
         now_fn,
         || columns,
         wait_fn,
@@ -2359,6 +3102,7 @@ pub fn watch_status_loop_with_status(
             columns: 80,
         },
         status_writer,
+        None,
         SystemTime::now,
         || 80,
         |_| {
@@ -3871,5 +4615,129 @@ mod tests {
         fs::write(&regular, b"not a dir").unwrap();
         let err = ensure_worktree_parent(&regular).unwrap_err();
         assert!(err.contains("must be a directory"), "got: {err}");
+    }
+
+    #[test]
+    fn managed_worker_terminate_forwards_signal_and_escalates_to_sigkill_on_pgroup() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Graceful exit on SIGTERM without waiting for the full grace period.
+        let ready1 = tmp.path().join("ready1");
+        let got_term = tmp.path().join("got-term");
+        let mut cmd1 = Command::new("/bin/sh");
+        cmd1.args([
+            "-c",
+            &format!(
+                "trap 'echo term > {:?}; exit 0' TERM; echo ready > {:?}; while :; do sleep 0.05; done",
+                got_term, ready1
+            ),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        unsafe {
+            cmd1.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child1 = cmd1.spawn().unwrap();
+        let w1 = Arc::new(ManagedWorker::new(
+            child1.id(),
+            tmp.path().join("run-1.log"),
+        ));
+        let h1 = spawn_worker_monitor(child1, Arc::clone(&w1), None, None);
+        let wait_ready = Instant::now();
+        while !ready1.exists() {
+            assert!(
+                wait_ready.elapsed() < Duration::from_secs(5),
+                "worker 1 never signaled ready"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let start = Instant::now();
+        w1.terminate(libc::SIGTERM, Duration::from_secs(5));
+        let elapsed = start.elapsed();
+        h1.join().unwrap();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "graceful worker took too long to terminate: {elapsed:?}"
+        );
+        assert!(
+            got_term.exists(),
+            "worker 1 should have received forwarded SIGTERM"
+        );
+
+        // 2. Worker trapping/ignoring SIGTERM with a child in its process group:
+        // must escalate to SIGKILL after grace period and kill the whole process group.
+        let ready2 = tmp.path().join("ready2");
+        let child_pid_file = tmp.path().join("child.pid");
+        let mut cmd2 = Command::new("/bin/sh");
+        cmd2.args([
+            "-c",
+            &format!(
+                "trap '' TERM; sleep 60 & echo $! > {:?}; echo ready > {:?}; wait",
+                child_pid_file, ready2
+            ),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        unsafe {
+            cmd2.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child2 = cmd2.spawn().unwrap();
+        let w2 = Arc::new(ManagedWorker::new(
+            child2.id(),
+            tmp.path().join("run-2.log"),
+        ));
+        let h2 = spawn_worker_monitor(child2, Arc::clone(&w2), None, None);
+        let wait_ready2 = Instant::now();
+        while !ready2.exists() {
+            assert!(
+                wait_ready2.elapsed() < Duration::from_secs(5),
+                "worker 2 never signaled ready"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let grandchild_pid: libc::pid_t = fs::read_to_string(&child_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let grace = Duration::from_millis(200);
+        let start2 = Instant::now();
+        w2.terminate(libc::SIGTERM, grace);
+        let elapsed2 = start2.elapsed();
+        h2.join().unwrap();
+        assert!(
+            elapsed2 >= Duration::from_millis(150) && elapsed2 < Duration::from_secs(3),
+            "expected escalation around grace period ({grace:?}), took {elapsed2:?}"
+        );
+        assert_eq!(
+            w2.take_result().unwrap_err().0,
+            128 + libc::SIGKILL,
+            "worker ignoring SIGTERM should be killed with SIGKILL"
+        );
+        // Verify grandchild in the worker process group is also dead.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let alive = unsafe { libc::kill(grandchild_pid, 0) == 0 };
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "grandchild pid {grandchild_pid} survived process-group SIGKILL"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
