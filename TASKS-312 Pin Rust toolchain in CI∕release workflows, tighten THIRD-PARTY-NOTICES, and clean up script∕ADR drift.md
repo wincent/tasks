@@ -1,6 +1,6 @@
 # TASKS-312: Pin Rust toolchain in CI/release workflows, tighten THIRD-PARTY-NOTICES, and clean up script/ADR drift
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
