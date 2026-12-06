@@ -35,10 +35,25 @@ use workflow::{
     remove_editor_draft, task_branch_name, watch_status_loop,
 };
 
-pub const VERSION: &str = match option_env!("TASKS_RELEASE_VERSION") {
-    Some(v) => v,
-    None => concat!("v", env!("CARGO_PKG_VERSION")),
-};
+pub const fn resolve_version<'a>(
+    release_version: Option<&'a str>,
+    build_version: Option<&'a str>,
+    fallback: &'a str,
+) -> &'a str {
+    match release_version {
+        Some(v) if !v.is_empty() => v,
+        _ => match build_version {
+            Some(v) if !v.is_empty() => v,
+            _ => fallback,
+        },
+    }
+}
+
+pub const VERSION: &str = resolve_version(
+    option_env!("TASKS_RELEASE_VERSION"),
+    option_env!("TASKS_BUILD_VERSION"),
+    concat!("v", env!("CARGO_PKG_VERSION")),
+);
 
 pub struct CliContext<'a> {
     pub cwd: PathBuf,
