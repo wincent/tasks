@@ -20,3 +20,10 @@ Verify with bin/check-format, bin/vet, bin/test, and side-by-side TTY visual com
 ## Comment (2026-12-06T14:35:47Z)
 
 Maintainer preference: keep `open` styled green (`32`) in `tasks list` / `tasks search` (do not revert `open` to Go's uncolored default white).
+
+## Comment (2026-12-06T14:38:16Z)
+
+Also update `merge_task` and `launch_pi` completion headlines in `src/cli/workflow.rs` to use `printTaskHeadline` matching Go `main:internal/cli/merge.go` (lines 129, 170) and `main:internal/cli/launch.go`:
+- Merging start (stderr): `🔄 Merging <underlined ID> (<italic ellipsized title>) into local <topic>...` (`Merging` bold cyan `1;36`).
+- Merge complete (stdout): `✅ <underlined ID> (<italic ellipsized title>) merged into local <topic>.` (`merged into local <topic>.` bold green `1;32`) — replacing the current plain `Merged <ID> into <topic> (<sha>)`.
+- Run/pi outcomes: `✅ ... ready for review.`, `✅ ... closed without changes.`, `ℹ️ ... remains <status> without new changes.`.
