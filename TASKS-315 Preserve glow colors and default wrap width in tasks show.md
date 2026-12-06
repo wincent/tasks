@@ -1,6 +1,6 @@
 # TASKS-315: Preserve glow colors and default wrap width in tasks show
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
