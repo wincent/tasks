@@ -20,7 +20,7 @@ use crate::signing::{parse_signing_policy, sign_payload};
 use crate::state::{StateLock, atomic_write, repo_state_dir};
 use crate::transactions::{
     RefTransaction, SignatureEnv, TreeEdit, branch_signatures, commit_buffer, edit_tree,
-    evaluate_branch_config, write_signed_commit,
+    evaluate_branch_config, validate_index_format_file, write_signed_commit,
 };
 use crate::worktrees::{ActorSignature, add_attached_worktree};
 
@@ -683,6 +683,7 @@ impl<'a> TaskStore<'a> {
         upserts: &[(&str, &[u8])],
         deletes: &[&str],
     ) -> Result<(), String> {
+        validate_index_format_file(&wt_opened.repo.index_path())?;
         for &del in deletes {
             let full = self.worktree_path.join(del);
             if fs::symlink_metadata(&full).is_ok() {

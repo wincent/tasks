@@ -15,6 +15,7 @@ use crate::discovery::{
 };
 use crate::history::TreeEntry;
 use crate::safe_fs::FileIdentity;
+use crate::transactions::validate_index_format_file;
 use crate::worktrees::{configured_external_filters, list_worktrees};
 
 // ---------------------------------------------------------------------------
@@ -148,7 +149,7 @@ pub fn reference_exact(opened: &OpenedRepository, name: &str) -> Result<RefTarge
 }
 
 /// Verify each path component exists with exact byte spelling in its parent directory.
-fn verify_exact_path_components(base: &Path, parts: &[&str]) -> Result<bool, String> {
+pub(crate) fn verify_exact_path_components(base: &Path, parts: &[&str]) -> Result<bool, String> {
     let mut dir = base.to_path_buf();
     for &part in parts {
         let mut found = false;
@@ -482,6 +483,7 @@ pub fn status_and_index_audit(
             validate_literal_path(p)?;
         }
     }
+    validate_index_format_file(&opened.repo.index_path())?;
     let index = opened
         .repo
         .open_index()

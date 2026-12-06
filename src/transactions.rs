@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Once;
 
 use gix::bstr::{BString, ByteSlice};
 use gix::merge::blob::builtin_driver::text::Labels;
 use gix::merge::plumbing as gix_merge;
-use gix::objs::{Commit, CommitRef, WriteTo, tree::EntryKind};
+use gix::objs::{Commit, WriteTo, tree::EntryKind};
 use gix::prelude::Write as ObjWrite;
 use gix::refs::file::transaction::PackedRefs;
+use gix::refs::file::transaction::prepare::{MustNotExist, ReferenceOutOfDate};
 use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
 use gix::refs::{FullName, Target};
 use gix::worktree::stack::state::attributes::Source as AttrSource;
@@ -16,7 +18,7 @@ use crate::discovery::{
     evaluate_records_with_includes, load_system_and_global_records, parse_config_bytes_safe,
     parse_git_config_count, parse_git_config_parameters,
 };
-use crate::inspect::validate_literal_path;
+use crate::inspect::{validate_literal_path, verify_exact_path_components};
 use crate::safe_fs::{MAX_CONFIG_BYTES, SafeFsError, read_bounded_regular_file};
 use crate::worktrees::{ActorSignature, safe_filter_options_from_records};
 
@@ -224,35 +226,163 @@ impl std::error::Error for RefTxError {}
 
 /// CAS reference transaction holding native `.lock` files on ALL expected refs
 /// across worktree/workflow operations until `commit()` or drop.
-/// Unlike libgit2 (which needed one `git_transaction` per ref to prevent early
-/// lock release), `gix-lock` + `gix-ref` lets us hold explicit sorted locks on
-/// guard refs and publish the single target ref atomically!
-pub struct RefTransaction {
-    repo: Option<gix::Repository>,
+/// Holds `gix-ref`'s prepared transaction for `target_ref` continuously from
+/// `prepare()` through `commit()` alongside sorted `gix::lock::Marker` guard
+/// locks so there is never an unlock-relock window on the publication target.
+pub struct RefTransaction<'a> {
     /// Lock handles held on non-target verification refs until commit/drop.
     _guard_locks: Vec<gix::lock::Marker>,
-    /// Lock handle held on the target ref (released/committed atomically).
-    target_lock: Option<gix::lock::Marker>,
-    target_edit: Option<RefEdit>,
+    /// Prepared `gix-ref` transaction holding the target ref lock (and
+    /// `packed-refs` lock if needed) continuously from `prepare()` through
+    /// `commit()` or rollback on drop.
+    prepared: Option<gix::refs::file::Transaction<'a, 'a>>,
+    /// Whether this transaction has a publication target (including no-op updates
+    /// where `expected[target] == next`).
+    has_target: bool,
     committer: Option<ActorSignature>,
+    closed: bool,
 }
 
-impl RefTransaction {
+#[derive(Debug)]
+enum ExactRefState {
+    Absent,
+    Object(gix::ObjectId),
+    Symbolic(String),
+    CaseMismatch,
+}
+
+fn format_ref_target(target: &Target) -> String {
+    match target {
+        Target::Object(id) => id.to_string(),
+        Target::Symbolic(sym) => format!("symbolic ({})", sym.as_bstr()),
+    }
+}
+
+fn map_prepare_error(name: &str, expected: Option<gix::ObjectId>, err: gix::Error) -> RefTxError {
+    if let Some(out_of_date) = err.downcast_any_ref::<ReferenceOutOfDate>() {
+        return RefTxError::Changed {
+            name: name.to_owned(),
+            expected,
+            actual: format_ref_target(&out_of_date.actual),
+        };
+    }
+    if let Some(exists) = err.downcast_any_ref::<MustNotExist>() {
+        return RefTxError::Changed {
+            name: name.to_owned(),
+            expected,
+            actual: format_ref_target(&exists.actual),
+        };
+    }
+    if expected.is_some()
+        && err.is_not_found()
+        && err.downcast_any_ref::<std::io::Error>().is_none()
+    {
+        return RefTxError::Changed {
+            name: name.to_owned(),
+            expected,
+            actual: "absent".to_string(),
+        };
+    }
+    RefTxError::Other(format!("lock {name}: {err}"))
+}
+
+/// Read the exact-case state of a locked reference (loose first with exact
+/// component casing on case-insensitive filesystems like APFS, then fresh
+/// byte-exact `packed-refs`).
+fn read_locked_ref_exact(
+    opened: &OpenedRepository,
+    name: &str,
+) -> Result<ExactRefState, RefTxError> {
+    let base_dir = if name == "HEAD" {
+        &opened.git_dir
+    } else {
+        &opened.common_dir
+    };
+    let parts: Vec<&str> = name.split('/').collect();
+    let loose_path = base_dir.join(name);
+    match std::fs::symlink_metadata(&loose_path) {
+        Ok(meta) if !meta.is_dir() => {
+            let exact = verify_exact_path_components(base_dir, &parts)
+                .map_err(|e| RefTxError::Other(format!("verify ref casing {name}: {e}")))?;
+            if !exact {
+                return Ok(ExactRefState::CaseMismatch);
+            }
+            let full_name = FullName::try_from(name)
+                .map_err(|e| RefTxError::Other(format!("invalid reference name {name:?}: {e}")))?;
+            let loose = opened
+                .repo
+                .refs
+                .try_find_loose(full_name.as_ref())
+                .map_err(|e| RefTxError::Other(format!("read locked ref {name}: {e}")))?;
+            let Some(parsed) = loose else {
+                return Ok(ExactRefState::Absent);
+            };
+            return Ok(match parsed.target {
+                Target::Object(id) => ExactRefState::Object(id),
+                Target::Symbolic(sym) => {
+                    ExactRefState::Symbolic(sym.as_bstr().to_str_lossy().into_owned())
+                }
+            });
+        }
+        Ok(_) => {
+            // Directory exists at `loose_path` (D/F conflict); ref does not exist loosely.
+        }
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ENOTDIR) => {}
+        Err(e) => {
+            return Err(RefTxError::Other(format!("inspect locked ref {name}: {e}")));
+        }
+    }
+
+    if name == "HEAD" {
+        return Ok(ExactRefState::Absent);
+    }
+
+    let packed = opened
+        .repo
+        .refs
+        .open_packed_buffer()
+        .map_err(|e| RefTxError::Other(format!("read packed-refs for {name}: {e}")))?;
+    if let Some(packed) = packed {
+        if let Some(pref) = packed
+            .try_find(name)
+            .map_err(|e| RefTxError::Other(format!("lookup packed ref {name}: {e}")))?
+        {
+            return Ok(ExactRefState::Object(pref.object()));
+        }
+    }
+    Ok(ExactRefState::Absent)
+}
+
+impl<'a> RefTransaction<'a> {
     /// Lock all `expected` refs in sorted order and verify their exact direct
-    /// targets (rejecting symbolic refs). `next = None` deletes `target_ref`.
+    /// targets (rejecting symbolic refs and APFS case-folded mismatches).
+    /// `next = None` deletes `target_ref`.
     pub fn prepare(
-        opened: &OpenedRepository,
+        opened: &'a OpenedRepository,
         target_ref: Option<&str>,
         next: Option<gix::ObjectId>,
         expected: &BTreeMap<String, Option<gix::ObjectId>>,
         committer: Option<ActorSignature>,
         message: &str,
     ) -> Result<Self, RefTxError> {
+        // 1. Validate all inputs BEFORE acquiring locks or touching the filesystem.
         if let Some(t) = target_ref {
             if !expected.contains_key(t) {
                 return Err(RefTxError::Other(
                     "publication target requires an explicit expected value".to_string(),
                 ));
+            }
+            if next.is_none() {
+                if t == "HEAD" {
+                    return Err(RefTxError::Other("cannot delete HEAD".to_string()));
+                }
+                if expected[t].is_none() {
+                    return Err(RefTxError::Other(
+                        "cannot delete an absent reference".to_string(),
+                    ));
+                }
             }
         }
         for name in expected.keys() {
@@ -265,7 +395,6 @@ impl RefTransaction {
                 .map_err(|e| RefTxError::Other(format!("invalid reference name {name:?}: {e}")))?;
         }
 
-        // Validate target commit existence BEFORE acquiring locks.
         if let (Some(_), Some(next_id)) = (target_ref, next) {
             opened
                 .repo
@@ -276,161 +405,181 @@ impl RefTransaction {
             who.validate().map_err(RefTxError::Other)?;
         }
 
-        // Acquire sorted `.lock` markers on every expected ref (non-blocking fail-fast).
-        let mut guard_locks = Vec::new();
-        let mut target_lock = None;
-        for name in expected.keys() {
-            let ref_path = if name == "HEAD" {
-                opened.git_dir.join("HEAD")
+        // Build target RefEdit unless this is a guard-only transaction or a no-op
+        // update (`expected[target] == next`, where gix-ref would drop the lock).
+        let mut target_edit = if let Some(t_name) = target_ref {
+            let exp_opt = expected[t_name];
+            if next.is_some() && next == exp_opt {
+                None
             } else {
-                opened.common_dir.join(name)
-            };
-            if let Some(parent) = ref_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| RefTxError::Other(format!("prepare ref dir: {e}")))?;
+                let full_name = FullName::try_from(t_name).unwrap();
+                let exp_val = match exp_opt {
+                    None => PreviousValue::MustNotExist,
+                    Some(id) => PreviousValue::MustExistAndMatch(Target::Object(id)),
+                };
+                let change = match next {
+                    None => Change::Delete {
+                        expected: exp_val,
+                        log: RefLog::AndReference,
+                    },
+                    Some(next_id) => Change::Update {
+                        log: LogChange {
+                            mode: RefLog::AndReference,
+                            force_create_reflog: false,
+                            message: BString::from(message),
+                        },
+                        expected: exp_val,
+                        new: Target::Object(next_id),
+                    },
+                };
+                Some(RefEdit {
+                    change,
+                    name: full_name,
+                    deref: false,
+                })
             }
+        } else {
+            None
+        };
+
+        // 2. Acquire locks in sorted order over `expected.keys()`.
+        //    For `target_ref`, prepare `gix-ref`'s transaction directly so its
+        //    lock stays held continuously until `commit()` or drop.
+        //    For guard refs, `gix::lock::Marker` creates parent directories only
+        //    on demand and removes empty created parent directories on drop.
+        let mut guard_locks = Vec::new();
+        let mut prepared = None;
+        for name in expected.keys() {
+            if target_ref == Some(name.as_str()) {
+                if let Some(edit) = target_edit.take() {
+                    let tx = opened
+                        .repo
+                        .refs
+                        .transaction()
+                        .packed_refs(PackedRefs::DeletionsOnly)
+                        .prepare(
+                            [edit],
+                            gix::lock::acquire::Fail::Immediately,
+                            gix::lock::acquire::Fail::Immediately,
+                        )
+                        .map_err(|e| map_prepare_error(name, expected[name], e))?;
+                    prepared = Some(tx);
+                    continue;
+                }
+            }
+            let (ref_path, lock_boundary) = if name == "HEAD" {
+                (opened.git_dir.join("HEAD"), opened.git_dir.clone())
+            } else {
+                let heads_dir = opened.common_dir.join("refs").join("heads");
+                let boundary = if heads_dir.is_dir() {
+                    heads_dir
+                } else {
+                    opened.common_dir.join("refs")
+                };
+                (opened.common_dir.join(name), boundary)
+            };
             let marker = gix::lock::Marker::acquire_to_hold_resource(
                 &ref_path,
                 gix::lock::acquire::Fail::Immediately,
-                Some(opened.common_dir.clone()),
+                Some(lock_boundary),
                 Default::default(),
             )
             .map_err(|e| RefTxError::Other(format!("lock {name}: {e}")))?;
-            if target_ref == Some(name.as_str()) {
-                target_lock = Some(marker);
-            } else {
-                guard_locks.push(marker);
-            }
+            guard_locks.push(marker);
         }
 
-        // Re-read fresh refs under lock and verify every expected direct target!
-        let fresh_repo = opened.repo.clone();
+        // 3. Re-read fresh refs under lock with exact-case verification on APFS!
+        //    Also catches `gix-ref`'s `MustNotExist` no-op when `existing == new`.
         for (name, exp) in expected {
-            let actual = fresh_repo
-                .try_find_reference(name.as_str())
-                .map_err(|e| RefTxError::Other(format!("read locked ref {name}: {e}")))?;
-            match (actual, exp) {
-                (None, None) => {}
-                (Some(r), Some(exp_id)) => match r.target() {
-                    gix::refs::TargetRef::Symbolic(sym) => {
-                        return Err(RefTxError::Changed {
-                            name: name.clone(),
-                            expected: *exp,
-                            actual: format!("symbolic ({sym})"),
-                        });
-                    }
-                    gix::refs::TargetRef::Object(got) if got == *exp_id => {}
-                    gix::refs::TargetRef::Object(got) => {
-                        return Err(RefTxError::Changed {
-                            name: name.clone(),
-                            expected: *exp,
-                            actual: got.to_string(),
-                        });
-                    }
-                },
-                (None, Some(_)) => {
+            let state = read_locked_ref_exact(opened, name)?;
+            match (state, exp) {
+                (ExactRefState::Absent, None) => {}
+                (ExactRefState::Object(got), Some(exp_id)) if got == *exp_id => {}
+                (ExactRefState::Object(got), _) => {
+                    return Err(RefTxError::Changed {
+                        name: name.clone(),
+                        expected: *exp,
+                        actual: got.to_string(),
+                    });
+                }
+                (ExactRefState::Symbolic(sym), _) => {
+                    return Err(RefTxError::Changed {
+                        name: name.clone(),
+                        expected: *exp,
+                        actual: format!("symbolic ({sym})"),
+                    });
+                }
+                (ExactRefState::Absent, Some(_)) => {
                     return Err(RefTxError::Changed {
                         name: name.clone(),
                         expected: *exp,
                         actual: "absent".to_string(),
                     });
                 }
-                (Some(r), None) => {
-                    let desc = match r.target() {
-                        gix::refs::TargetRef::Symbolic(s) => format!("symbolic ({s})"),
-                        gix::refs::TargetRef::Object(id) => id.to_string(),
-                    };
+                (ExactRefState::CaseMismatch, _) => {
                     return Err(RefTxError::Changed {
                         name: name.clone(),
-                        expected: None,
-                        actual: desc,
+                        expected: *exp,
+                        actual: "casing mismatch".to_string(),
                     });
+                }
+            }
+
+            // When creating/updating `target_ref`, verify parent directory casing
+            // on disk so APFS cannot place a new ref under a differently-cased dir.
+            if target_ref == Some(name.as_str()) && next.is_some() {
+                let base_dir = if name == "HEAD" {
+                    &opened.git_dir
+                } else {
+                    &opened.common_dir
+                };
+                let parts: Vec<&str> = name.split('/').collect();
+                if parts.len() > 1 {
+                    let exact_parent =
+                        verify_exact_path_components(base_dir, &parts[..parts.len() - 1]).map_err(
+                            |e| RefTxError::Other(format!("verify ref dir casing {name}: {e}")),
+                        )?;
+                    if !exact_parent {
+                        return Err(RefTxError::Changed {
+                            name: name.clone(),
+                            expected: *exp,
+                            actual: "casing mismatch".to_string(),
+                        });
+                    }
                 }
             }
         }
 
-        let target_edit = if let Some(t_name) = target_ref {
-            let full_name = FullName::try_from(t_name).unwrap();
-            let exp_val = match expected[t_name] {
-                None => PreviousValue::MustNotExist,
-                Some(id) => PreviousValue::MustExistAndMatch(Target::Object(id)),
-            };
-            let change = match next {
-                None => {
-                    if t_name == "HEAD" {
-                        return Err(RefTxError::Other("cannot delete HEAD".to_string()));
-                    }
-                    if expected[t_name].is_none() {
-                        return Err(RefTxError::Other(
-                            "cannot delete an absent reference".to_string(),
-                        ));
-                    }
-                    Change::Delete {
-                        expected: exp_val,
-                        log: RefLog::AndReference,
-                    }
-                }
-                Some(next_id) => Change::Update {
-                    log: LogChange {
-                        mode: RefLog::AndReference,
-                        force_create_reflog: false,
-                        message: BString::from(message),
-                    },
-                    expected: exp_val,
-                    new: Target::Object(next_id),
-                },
-            };
-            Some(RefEdit {
-                change,
-                name: full_name,
-                deref: false,
-            })
-        } else {
-            None
-        };
-
         Ok(Self {
-            repo: Some(fresh_repo),
             _guard_locks: guard_locks,
-            target_lock,
-            target_edit,
+            prepared,
+            has_target: target_ref.is_some(),
             committer,
+            closed: false,
         })
     }
 
     pub fn lock_refs(
-        opened: &OpenedRepository,
+        opened: &'a OpenedRepository,
         expected: &BTreeMap<String, Option<gix::ObjectId>>,
     ) -> Result<Self, RefTxError> {
         Self::prepare(opened, None, None, expected, None, "")
     }
 
     pub fn commit(mut self) -> Result<(), RefTxError> {
-        let Some(repo) = self.repo.take() else {
+        if self.closed {
             return Err(RefTxError::Closed);
-        };
-        let Some(edit) = self.target_edit.take() else {
+        }
+        self.closed = true;
+        if !self.has_target {
             return Err(RefTxError::Other(
                 "reference guard has no update to publish".to_string(),
             ));
+        }
+        let Some(prepared) = self.prepared.take() else {
+            // No-op target update (`expected[target] == next`); guard lock held until return.
+            return Ok(());
         };
-        // Release our marker on the target ref immediately before `gix-ref`'s
-        // transaction acquires its own write lock (guard locks remain held!).
-        drop(self.target_lock.take());
-
-        let prepared = repo
-            .refs
-            .transaction()
-            .packed_refs(PackedRefs::DeletionsAndNonSymbolicUpdates(Box::new(
-                repo.clone(),
-            )))
-            .prepare(
-                [edit],
-                gix::lock::acquire::Fail::Immediately,
-                gix::lock::acquire::Fail::Immediately,
-            )
-            .map_err(|e| RefTxError::Publication(e.to_string()))?;
-
         let actor_owned = self.committer.take().map(|c| gix::actor::Signature {
             name: c.name.into(),
             email: c.email.into(),
@@ -445,10 +594,9 @@ impl RefTransaction {
     }
 
     pub fn close(&mut self) {
-        self.target_lock.take();
+        self.closed = true;
+        self.prepared.take();
         self._guard_locks.clear();
-        self.target_edit.take();
-        self.repo.take();
     }
 }
 
@@ -471,6 +619,30 @@ pub struct SignatureEnv {
     pub committer_email: Option<String>,
     pub committer_date: Option<String>,
     pub fallback_unix_secs: i64,
+}
+
+/// Compute the local timezone offset in minutes at `unix_secs` using
+/// `libc::localtime_r` (`tm_gmtoff`), falling back to UTC (0) on failure.
+pub fn local_offset_minutes(unix_secs: i64) -> i32 {
+    unsafe extern "C" {
+        fn tzset();
+    }
+    static TZ_INIT: Once = Once::new();
+    TZ_INIT.call_once(|| unsafe {
+        tzset();
+    });
+    #[allow(clippy::unnecessary_cast)]
+    let t = unix_secs as libc::time_t;
+    #[allow(clippy::unnecessary_cast)]
+    if t as i64 != unix_secs {
+        return 0;
+    }
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let res = unsafe { libc::localtime_r(&t, &mut tm) };
+    if res.is_null() {
+        return 0;
+    }
+    (tm.tm_gmtoff / 60) as i32
 }
 
 pub fn resolve_signatures_from_records(
@@ -503,7 +675,10 @@ pub fn resolve_signatures_from_records(
                     .map_err(|e| format!("invalid Git date {s:?}: {e}"))?;
                 Ok((parsed.seconds, parsed.offset / 60))
             }
-            _ => Ok((sig_env.fallback_unix_secs, 0)),
+            _ => Ok((
+                sig_env.fallback_unix_secs,
+                local_offset_minutes(sig_env.fallback_unix_secs),
+            )),
         }
     };
 
@@ -659,7 +834,100 @@ pub fn commit_buffer(
     Ok(buf)
 }
 
-/// Write precisely the supplied unsigned commit payload with a `gpgsig` header.
+struct RawCommitHeader<'a> {
+    name: &'a [u8],
+    start: usize,
+    end: usize,
+}
+
+/// Parse raw commit headers up to the blank-line body separator without
+/// normalizing timestamps (`-0000`), header ordering, or extra headers.
+/// Returns `(headers, header_end)` where `raw[header_end] == b'\n'` is the
+/// blank-line separator immediately preceding the commit message body.
+fn parse_raw_commit_headers(raw: &[u8]) -> Result<(Vec<RawCommitHeader<'_>>, usize), String> {
+    let mut headers = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        if raw[pos] == b'\n' {
+            if headers.is_empty() {
+                return Err("malformed commit: missing headers".to_string());
+            }
+            return Ok((headers, pos));
+        }
+        if raw[pos] == b' ' {
+            return Err("malformed commit: unexpected continuation line".to_string());
+        }
+        let start = pos;
+        let line_len = raw[pos..]
+            .find_byte(b'\n')
+            .ok_or_else(|| "malformed commit: unterminated header line".to_string())?;
+        let first_line = &raw[pos..pos + line_len];
+        let space = first_line
+            .find_byte(b' ')
+            .filter(|&i| i > 0)
+            .ok_or_else(|| "malformed commit: invalid header line".to_string())?;
+        let name = &first_line[..space];
+        pos += line_len + 1;
+        while pos < raw.len() && raw[pos] == b' ' {
+            let cont_len = raw[pos..]
+                .find_byte(b'\n')
+                .ok_or_else(|| "malformed commit: unterminated continuation line".to_string())?;
+            pos += cont_len + 1;
+        }
+        headers.push(RawCommitHeader {
+            name,
+            start,
+            end: pos,
+        });
+    }
+    Err("malformed commit: missing header/body separator".to_string())
+}
+
+fn format_gpgsig_header(signature: &[u8], out: &mut Vec<u8>) {
+    let mut lines = signature.as_bstr().lines_with_terminator();
+    out.extend_from_slice(b"gpgsig ");
+    if let Some(first) = lines.next() {
+        out.extend_from_slice(first);
+    }
+    for line in lines {
+        out.push(b' ');
+        out.extend_from_slice(line);
+    }
+    if !signature.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+}
+
+fn unfold_gpgsig_header(header_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let value = header_bytes
+        .strip_prefix(b"gpgsig ")
+        .ok_or_else(|| "malformed gpgsig header".to_string())?;
+    let mut lines = value.as_bstr().lines_with_terminator();
+    let first = lines
+        .next()
+        .ok_or_else(|| "empty gpgsig header".to_string())?;
+    let mut rest = lines.peekable();
+    let out = if rest.peek().is_none() {
+        first.strip_suffix(b"\n").unwrap_or(first).to_vec()
+    } else {
+        let mut out = Vec::with_capacity(value.len());
+        out.extend_from_slice(first);
+        for line in rest {
+            let stripped = line
+                .strip_prefix(b" ")
+                .ok_or_else(|| "malformed gpgsig continuation line".to_string())?;
+            out.extend_from_slice(stripped);
+        }
+        out
+    };
+    if out.is_empty() {
+        return Err("empty gpgsig header".to_string());
+    }
+    Ok(out)
+}
+
+/// Write precisely the supplied unsigned commit payload with a `gpgsig` header
+/// spliced directly onto the raw commit bytes before the blank-line body separator.
 pub fn write_signed_commit(
     opened: &OpenedRepository,
     payload: &[u8],
@@ -668,22 +936,34 @@ pub fn write_signed_commit(
     if signature.is_empty() {
         return Err("empty commit signature".to_string());
     }
-    let parsed = CommitRef::from_bytes(payload, opened.repo.object_hash())
-        .map_err(|e| format!("parse commit payload: {e}"))?;
-    let mut owned = Commit::try_from(parsed).map_err(|e| format!("decode commit payload: {e}"))?;
-    owned.extra_headers.push((
-        BString::from(gix::objs::commit::SIGNATURE_FIELD_NAME),
-        BString::from(signature),
-    ));
-    let id = opened
-        .repo
-        .write_object(owned)
-        .map_err(|e| format!("write signed commit: {e}"))?
-        .detach();
-    Ok(id)
+    if signature.contains(&0) {
+        return Err("commit signature contains NUL byte".to_string());
+    }
+    let (headers, header_end) =
+        parse_raw_commit_headers(payload).map_err(|e| format!("parse commit payload: {e}"))?;
+    let has_tree = headers.iter().any(|h| h.name == b"tree");
+    let has_author = headers.iter().any(|h| h.name == b"author");
+    let has_committer = headers.iter().any(|h| h.name == b"committer");
+    if !has_tree || !has_author || !has_committer {
+        return Err(
+            "parse commit payload: missing required tree/author/committer headers".to_string(),
+        );
+    }
+    if headers.iter().any(|h| h.name == b"gpgsig") {
+        return Err("commit payload already contains a gpgsig header".to_string());
+    }
+
+    let mut signed = Vec::with_capacity(payload.len() + signature.len() + 32);
+    signed.extend_from_slice(&payload[..header_end]);
+    format_gpgsig_header(signature, &mut signed);
+    signed.extend_from_slice(&payload[header_end..]);
+
+    ObjWrite::write_buf(&opened.repo, gix::objs::Kind::Commit, &signed)
+        .map_err(|e| format!("write signed commit: {e}"))
 }
 
-/// Extract the `gpgsig` signature and exact signed payload bytes from a commit.
+/// Extract the single `gpgsig` signature and exact signed payload bytes directly
+/// from the raw commit bytes without re-serializing headers or timestamps.
 pub fn extract_commit_signature(
     opened: &OpenedRepository,
     commit_id: gix::ObjectId,
@@ -692,25 +972,24 @@ pub fn extract_commit_signature(
         .repo
         .find_object(commit_id)
         .map_err(|e| format!("read commit {commit_id}: {e}"))?;
-    let parsed = CommitRef::from_bytes(&obj.data, opened.repo.object_hash())
-        .map_err(|e| format!("parse commit {commit_id}: {e}"))?;
-    let sig = parsed
-        .extra_headers()
-        .pgp_signature()
-        .ok_or_else(|| "commit is not signed".to_string())?
-        .as_bytes()
-        .to_vec();
+    if obj.kind != gix::objs::Kind::Commit {
+        return Err(format!("object {commit_id} is not a commit"));
+    }
+    let raw = &obj.data;
+    let (headers, _header_end) =
+        parse_raw_commit_headers(raw).map_err(|e| format!("parse commit {commit_id}: {e}"))?;
+    let mut gpgsig_headers = headers.iter().filter(|h| h.name == b"gpgsig");
+    let Some(sig_hdr) = gpgsig_headers.next() else {
+        return Err("commit is not signed".to_string());
+    };
+    if gpgsig_headers.next().is_some() {
+        return Err("commit contains multiple gpgsig headers".to_string());
+    }
 
-    // Reconstruct exact signed payload by stripping `gpgsig` header from raw commit.
-    let mut unsigned =
-        Commit::try_from(parsed).map_err(|e| format!("decode commit {commit_id}: {e}"))?;
-    unsigned
-        .extra_headers
-        .retain(|(k, _)| k.as_bstr() != gix::objs::commit::SIGNATURE_FIELD_NAME);
-    let mut payload = Vec::new();
-    unsigned
-        .write_to(&mut payload)
-        .map_err(|e| format!("reconstruct signed payload: {e}"))?;
+    let sig = unfold_gpgsig_header(&raw[sig_hdr.start..sig_hdr.end])?;
+    let mut payload = Vec::with_capacity(raw.len() - (sig_hdr.end - sig_hdr.start));
+    payload.extend_from_slice(&raw[..sig_hdr.start]);
+    payload.extend_from_slice(&raw[sig_hdr.end..]);
     Ok((sig, payload))
 }
 
