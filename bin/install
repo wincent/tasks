@@ -3,4 +3,4 @@
 set -e
 
 cd "$(dirname "$0")/.."
-exec cargo install --path . --root "$HOME/.local" --force "$@"
+exec cargo install --path . --root "$HOME/.local" --locked --force "$@"
