@@ -6,9 +6,9 @@ Accepted.
 
 ## Context
 
-`tasks` operates on local Git repositories and task files that may come from untrusted sources or be modified concurrently by other local processes. Unlike a pure CLI wrapper around `git`, `tasks` reads Git repository metadata and configuration directly via libgit2 and Go file I/O, invokes repository hooks and external signing tools, copies native buffers across cgo, and renders repository- and task-controlled strings to interactive terminals.
+`tasks` operates on local Git repositories and task files that may come from untrusted sources or be modified concurrently by other local processes. Unlike a pure CLI wrapper around `git`, `tasks` reads Git repository metadata and configuration directly via `gix` ([ADR-0013](0013-rust-and-gitoxide-port.md)) and POSIX file I/O, invokes repository hooks and external signing tools, and renders repository- and task-controlled strings to interactive terminals.
 
-A single unguarded path—parsing `.git/config` before checking ownership, following a symlink swapped between `Lstat` and `Open`, passing raw escape sequences to a TTY, or truncating a 64-bit C length to a 32-bit `C.int`—can turn an untrusted checkout or ticket into arbitrary file reads, unintended command execution, terminal injection, or memory corruption.
+A single unguarded path—parsing `.git/config` before checking ownership, following a symlink swapped between `lstat` and `open`, allowing `gix-config` to follow an unbounded or FIFO include, letting `gix-filter` ignore an unknown `working-tree-encoding`, or passing raw escape sequences to a TTY—can turn an untrusted checkout or ticket into arbitrary file reads, unintended command execution, or terminal injection.
 
 ## Decision
 
@@ -16,33 +16,35 @@ Enforce explicit, fail-closed trust boundaries across repository discovery, conf
 
 ### Validate repository ownership before untrusted reads
 
-Before reading `<commondir>/config`, `HEAD`, or `commondir` during repository open, validate ownership of the discovered Git directory, working tree, `.git` marker, and resolved `commondir` target against the current user and the protected `safe.directory` policy. Do not rely solely on libgit2 running ownership checks later in the open path.
+Before reading `<commondir>/config`, `HEAD`, or `commondir` during repository open, validate ownership of the discovered Git directory, working tree, `.git` marker (both link via `lstat` and resolved target), and resolved `commondir` target against the current user and the protected `safe.directory` and `safe.bareRepository` policies (`src/discovery.rs`). Do not rely on `gix::open` running `safe.directory` checks after parsing repository config, and verify post-open `(dev, ino)` identity against the pre-open validated directories.
 
 ### Parse Git configuration fail-closed
 
 When parsing repository or included Git configuration files:
 
-- Mask all `[include]` and `[includeIf]` headers—including consecutive headers on the same line outside quotes and comments—before handing bytes to libgit2's config parser, and reject any resulting entry whose `include_depth != 0`.
-- Enforce regular-file checks and explicit size bounds on configuration inputs, and redact parser diagnostics so untrusted repositories cannot surface contents of arbitrary files through error messages.
-- Match Git's `core.hooksPath` semantics: treat an explicitly configured empty value as disabling hooks rather than resolving against the worktree root, and expand `~` paths through `git.ConfigurationPath` respecting the command environment's `HOME`.
+- Parse configuration bytes in memory using `gix_config::parse::Events::from_bytes` without letting `gix-config` touch disk or follow includes directly, reject NUL bytes, and walk `[include]` / `[includeIf]` through bounded regular-file reads with explicit depth and record-count caps.
+- Enforce regular-file checks and explicit size bounds (8 MiB for configs, 64 KiB for `commondir`/`HEAD`) on configuration inputs, and redact parser diagnostics so untrusted repositories cannot surface contents of arbitrary files through error messages.
+- Refuse configured external merge drivers (`merge.<name>.driver`, `merge.default`, and builtin-name shadowing) and external clean/smudge/process filters before running merge, checkout, or status, passing `drivers: Vec::new()` to `gix-merge` and `gix-filter` as defense-in-depth, and set `UnknownEncoding::Fail` on `gix-filter`.
+- Match Git's `core.hooksPath` semantics: treat an explicitly configured empty value as disabling hooks rather than resolving against the worktree root, and expand `~` paths respecting the command environment's `HOME`.
 
-### Eliminate `Lstat`-to-`Open` symlink and FIFO TOCTOU windows
+### Eliminate `lstat`-to-`open` symlink and FIFO TOCTOU windows
 
-Do not check `os.Lstat` and then open a path with a separate `os.ReadFile` or `os.OpenFile`. Use single-open regular-file helpers (`state.OpenRegular`, `state.ReadRegular`, `openRegularAppend`, and `git.openRegularFile`) that open with `O_NOFOLLOW | O_NONBLOCK` and verify `f.Stat().Mode().IsRegular()` on the opened descriptor before reading or appending. Symlinks, dangling symlinks, FIFOs, devices, and directories must be rejected without following links, modifying targets, or blocking.
+Do not check `symlink_metadata` and then open a path with a separate `fs::read` or `File::open`. Use single-open regular-file helpers (`safe_fs::open_regular_file` and `safe_fs::read_bounded_regular_file`) that open with `O_RDONLY | O_NONBLOCK | O_CLOEXEC` (plus `O_NOFOLLOW` where required) and verify `metadata().file_type().is_file()` on the opened descriptor before reading. Symlinks, dangling symlinks, FIFOs, devices, and directories must be rejected without following links, modifying targets, or blocking.
 
 ### Sanitize interactive TTY output and reject control characters in metadata
 
 Repository-controlled fields (paths, branch names, commit or session diagnostics, Markdown fallback text, error messages) must not inject terminal control sequences when stdout or stderr is an interactive TTY:
 
-- Strip C0 and C1 control and escape sequences through `terminal.Plain` (handling `ESC ESC \`, BEL, C1 ST, and 8-bit C1 sequences) on interactive TTY output paths, while preserving raw or machine-readable bytes when output is piped or when `--raw` or `--json` is requested.
-- Reject C0 and C1 control runes (`unicode.IsControl`) in task titles, stored artifact names, and parsed user configuration, and escape them when formatting normalized YAML output.
+- Strip C0 and C1 control and escape sequences through `terminal::plain` (handling `ESC ESC \`, BEL, C1 ST, and 8-bit C1 sequences) on interactive TTY output paths, while preserving raw or machine-readable bytes when output is piped or when `--raw` or `--json` is requested.
+- Reject C0 and C1 control characters (`char::is_control`) in task titles, stored artifact names, `.tasks.yml`, and parsed user configuration, and escape them when formatting normalized YAML output.
 
-### Bounds-check all native-to-Go byte copies
+### Enforce fail-closed directory and reference checks
 
-Never pass 64-bit libgit2 lengths directly to `C.GoBytes` via a narrowing cast to 32-bit `C.int`. Route native buffer copies through bounds-checked helpers (`copyNativeBytes`) that check against `math.MaxInt` and copy via `unsafe.Slice`.
+- Pre-walk worktree directories (`inspect::check_readable_directories`) with `O_DIRECTORY | O_NONBLOCK` (+ `O_NOFOLLOW`) so unreadable (`chmod 000`) directories never masquerade as clean checkouts.
+- Verify exact-case loose and packed reference names (`inspect::reference_exact`) so case-insensitive filesystems (macOS APFS) cannot produce false ref matches.
 
 ## Consequences
 
-Hardening these boundaries closes entire classes of local privilege, symlink-race, config-include bypass, and terminal-injection bugs consistently across packages instead of patching individual callers.
+Hardening these boundaries closes entire classes of local privilege, symlink-race, config-include bypass, external-driver execution, and terminal-injection bugs consistently across modules instead of patching individual callers.
 
-The trade-offs are stricter input rejection on malformed or control-character-bearing metadata, extra care when adding new file readers or CLI output paths, and maintaining dedicated regular-file and config-masking primitives in `internal/state` and `internal/git`.
+The trade-offs are stricter input rejection on malformed or control-character-bearing metadata, extra care when adding new file readers or CLI output paths, and maintaining dedicated fail-closed wrappers in `src/safe_fs.rs`, `src/discovery.rs`, `src/inspect.rs`, and `src/sparse_merge.rs`.

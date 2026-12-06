@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Superseded by [ADR-0013](0013-rust-and-gitoxide-port.md). Kept for historical context on the former Go + cgo + libgit2 architecture.
 
 ## Context
 

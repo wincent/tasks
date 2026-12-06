@@ -52,8 +52,7 @@ jobs:
           - target: darwin-arm64
             runner: macos-15
     runs-on: ${{ matrix.runner }}
-    # Homebrew may need to build libgit2 and its dependencies from source on Intel.
-    timeout-minutes: 60
+    timeout-minutes: 30
     permissions:
       contents: read
       id-token: write
@@ -64,22 +63,10 @@ jobs:
           ref: ${{ needs.verify-tag.outputs.commit }}
           persist-credentials: false
 
-      - uses: actions/setup-go@v7.1.0
-        with:
-          go-version: '1.27.x'
-          cache: false
-
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
+      - name: Verify Rust toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc libgit2-dev pkg-config
-
-      - name: Install macOS build dependencies
-        if: runner.os == 'macOS'
-        run: |
-          brew install libgit2 pkgconf
-          echo "PKG_CONFIG_PATH=$(brew --prefix libgit2)/lib/pkgconfig" >> "$GITHUB_ENV"
+          rustc --version
+          cargo --version
 
       - name: Package binary
         env:

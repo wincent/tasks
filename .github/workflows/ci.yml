@@ -25,15 +25,11 @@ jobs:
           gh extension install github/gh-actions-lock --pin v0.5.0
           gh actions-lock --verify
 
-      - uses: actions/setup-go@v7.1.0
-        with:
-          go-version: '1.27.x'
-          cache: false
-
-      - name: Install build dependencies
+      - name: Configure Rust toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc libgit2-dev pkg-config
+          rustup component add clippy rustfmt
+          rustc --version
+          cargo --version
 
       - run: bin/test
       - run: bin/vet

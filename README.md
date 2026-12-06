@@ -41,36 +41,34 @@ A command-line task tracker that stores tickets on a separate branch in your Git
 
 ## Prerequisites
 
-- Go 1.24 or later, a C compiler, and `pkg-config` (macOS or Linux, arm64 or amd64).
-- Shared libgit2 1.9.x with headers. Make sure `pkg-config --modversion libgit2` reports 1.9.x and the shared library is available at runtime.
+- Rust 1.95 or later with `cargo` (macOS or Linux, arm64 or amd64) to build from source. Prebuilt binaries are self-contained and require no external Git library at runtime.
 - Git for repository setup, and Pi (`pi` on your `PATH`) for `tasks run`, `tasks pi`, and `tasks go`.
 
 ## Install
 
-## From release archives
+### From release archives
 
-Prebuilt archives are available on [GitHub Releases](https://github.com/wincent/tasks/releases), [verify it before extracting](docs/adrs/0002-provenance-based-releases.md#verify-a-download). The binary still needs shared libgit2 1.9.x at runtime.
+Prebuilt archives are available on [GitHub Releases](https://github.com/wincent/tasks/releases); [verify an archive before extracting](docs/adrs/0002-provenance-based-releases.md#verify-a-download). The binary is self-contained and requires only standard OS system libraries.
 
-## From a repository clone
+### From a repository clone
 
 From the root of this source repository:
 
 ```sh
-bin/install # or:
-bin/install -a # To force a rebuild even if up-to-date.
+bin/install
 ```
 
-This installs `tasks` into `~/.local/bin`. Make sure that directory is on your `PATH`.
+This builds and installs `tasks` into `~/.local/bin`. Make sure that directory is on your `PATH`.
 
-## From GitHub with `go install`
+### From GitHub with `cargo install`
 
 To install from GitHub without cloning:
 
 ```sh
-go install github.com/wincent/tasks/cmd/tasks@latest
+cargo install --git https://github.com/wincent/tasks --locked
 ```
 
-For the GitHub install, put your Go binary directory (`go env GOBIN`, or `$(go env GOPATH)/bin` if unset) on your `PATH`.
+For the Cargo install, make sure `~/.cargo/bin` is on your `PATH`.
 
 ## Documentation
 

@@ -31,7 +31,10 @@ use workflow::{
     task_branch_name, watch_status_loop,
 };
 
-pub const VERSION: &str = "0.10.1-rust-gix-spike";
+pub const VERSION: &str = match option_env!("TASKS_RELEASE_VERSION") {
+    Some(v) => v,
+    None => concat!("v", env!("CARGO_PKG_VERSION")),
+};
 
 pub struct CliContext<'a> {
     pub cwd: PathBuf,

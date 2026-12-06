@@ -2,7 +2,7 @@
 
 Install the [build prerequisites](README.md#prerequisites) and make sure `dprint` is on your `PATH`.
 
-From the repository root, run `bin/test`, `bin/vet`, or `bin/check-format` to run checks individually. Run `bin/format` to format Go and Markdown files.
+From the repository root, run `bin/test`, `bin/vet`, or `bin/check-format` to run checks individually. Run `bin/format` to format Rust and Markdown files (`cargo fmt` and `dprint`). Make sure the `clippy` and `rustfmt` components are installed via `rustup`.
 
 Before pushing, run `bin/ci` to run the same checks as GitHub Actions, including workflow lockfile verification and the release script tests. The release tests (`bin/test-release-tag` and `bin/test-publish-release`) also require `jq`, and the tag tests require GnuPG. For the lockfile check, authenticate the [GitHub CLI](https://cli.github.com/) with `gh auth login` and install the extension:
 

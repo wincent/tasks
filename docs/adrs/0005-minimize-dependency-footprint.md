@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Accepted; amended by [ADR-0013](0013-rust-and-gitoxide-port.md) to redefine minimization around a practical minimum of direct Cargo dependencies (`gix`, `libc`, `serde`, `serde_json`) after porting from Go + libgit2 to Rust + `gitoxide`.
 
 ## Context
 

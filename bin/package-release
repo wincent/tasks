@@ -11,60 +11,45 @@ output=$4
 [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail 'Expected a release tag (vMAJOR.MINOR.PATCH)'
 [[ "$(git rev-parse HEAD)" == "$commit" && -z "$(git status --porcelain --untracked-files=all)" ]] || fail 'Expected a clean checkout of the verified release commit'
 
-export CGO_ENABLED=1 GOTOOLCHAIN=local
-[[ "$(go env GOOS)-$(go env GOARCH)" == "$target" ]] || fail "This runner cannot build $target natively"
-libgit2=$(pkg-config --modversion libgit2)
-[[ "$libgit2" == 1.9.* ]] || fail "Expected libgit2 1.9.x; found $libgit2"
+host_os=$(uname -s)
+host_arch=$(uname -m)
+case "$host_os-$host_arch" in
+  Linux-x86_64) host_target='linux-amd64' ;;
+  Linux-aarch64|Linux-arm64) host_target='linux-arm64' ;;
+  Darwin-x86_64) host_target='darwin-amd64' ;;
+  Darwin-arm64) host_target='darwin-arm64' ;;
+  *) fail "Unsupported host platform: $host_os-$host_arch" ;;
+esac
+[[ "$host_target" == "$target" ]] || fail "This runner ($host_target) cannot build $target natively"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$output"
-go mod download
-go mod verify
-modules=$(go list -mod=readonly -deps -f '{{if and .Module (not .Module.Main)}}{{.Module.Path}} {{.Module.Version}}{{end}}' ./cmd/tasks)
-[[ $(printf '%s\n' "$modules" | awk 'NF' | LC_ALL=C sort -u) == 'github.com/rivo/uniseg v0.4.7' ]] ||
-  fail 'Review third-party notices for the linked Go modules'
-uniseg=$(go list -mod=readonly -m -f '{{.Dir}}' github.com/rivo/uniseg)
-goroot=$(go env GOROOT)
-go_license="$goroot/LICENSE"
-# Homebrew installs LICENSE at the versioned formula root.
-if [[ ! -s "$go_license" && $(basename "$goroot") == libexec ]]; then
-  go_license="$goroot/../LICENSE"
+
+TASKS_RELEASE_VERSION="$tag" cargo build --release --locked --target-dir "$work/target"
+cp "$work/target/release/tasks" "$work/tasks"
+if command -v strip >/dev/null 2>&1; then
+  strip "$work/tasks"
 fi
-for notice in "$uniseg/LICENSE.txt" "$go_license" "$goroot/PATENTS" \
-  licenses/Go-math-notices.txt licenses/Unicode-DFS-2016.txt licenses/Unicode-3.0.txt; do
-  [[ -s "$notice" ]] || fail "Missing release notice: $notice"
-done
+
 {
-  printf '%s\n\n' 'Third-party notices for code and data included in tasks.'
-  printf '%s\n\n' 'github.com/rivo/uniseg v0.4.7 (MIT)'
-  cat "$uniseg/LICENSE.txt"
-  printf '\nGo runtime and standard library (%s)\n\n' "$(go env GOVERSION)"
-  cat "$go_license"
-  printf '\nGo patent grant\n\n'
-  cat "$goroot/PATENTS"
-  printf '\n'
-  cat licenses/Go-math-notices.txt
-  printf '\nUnicode Character Database and Emoji data used by uniseg and Go\n'
-  printf 'Unicode 15.0.0 data: Copyright © 2022 Unicode, Inc.\n\n'
-  cat licenses/Unicode-DFS-2016.txt
-  printf '\n'
-  cat licenses/Unicode-3.0.txt
-  printf '\n%s\n' 'External runtime dependency (not included): shared libgit2 1.9.x.'
-  printf '%s\n' 'libgit2: GPL-2.0-only with linking exception; see https://github.com/libgit2/libgit2/blob/main/COPYING.'
+  printf '%s\n\n' 'Third-party crate notices for code statically linked into tasks.'
+  cargo metadata --locked --format-version 1 | jq -r '
+    .packages
+    | map(select(.source != null))
+    | sort_by(.name, .version)
+    | .[]
+    | "\(.name) \(.version) — \(.license // "see repository") (\(.repository // "crates.io"))"
+  '
 } > "$work/THIRD-PARTY-NOTICES.txt"
-go build -mod=readonly -trimpath \
-  -ldflags "-X github.com/wincent/tasks/internal/cli.releaseVersion=$tag" \
-  -o "$work/tasks" ./cmd/tasks
+[[ -s "$work/THIRD-PARTY-NOTICES.txt" ]] || fail 'Failed to generate THIRD-PARTY-NOTICES.txt'
+
 {
-  printf 'Commit: %s\nTarget: %s\nlibgit2 (pkg-config): %s\n' "$commit" "$target" "$libgit2"
-  go version
-  "$(go env CC)" --version
-  pkg-config --version | awk '{print "pkg-config: " $0}'
-  go version -m "$work/tasks"
+  printf 'Commit: %s\nTarget: %s\n' "$commit" "$target"
+  rustc --version
+  cargo --version
   case "$target" in
     linux-*)
-      dpkg-query -W gcc libc6 libgit2-1.9
       ldd "$work/tasks"
       ;;
     darwin-*)
@@ -74,6 +59,7 @@ go build -mod=readonly -trimpath \
     *) fail "Unsupported release target: $target" ;;
   esac
 } > "$work/BUILD-INFO.txt"
+
 cp UNLICENSE.md "$work/"
 archive="$work/tasks-$target.tar.gz"
 COPYFILE_DISABLE=1 tar -C "$work" -czf "$archive" tasks BUILD-INFO.txt UNLICENSE.md THIRD-PARTY-NOTICES.txt
