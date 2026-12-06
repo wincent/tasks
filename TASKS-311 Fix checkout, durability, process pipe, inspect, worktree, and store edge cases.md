@@ -1,6 +1,6 @@
 # TASKS-311: Fix checkout, durability, process pipe, inspect, worktree, and store edge cases
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -15,3 +15,7 @@ Address Medium and Low edge-case findings across src/sparse_merge.rs, src/worktr
 6. **Store validation (src/store/mod.rs):** Filter TaskStore::committed_topics by self.config.prefix and reject duplicate filenames within a single store_artifacts batch.
 
 Verify with bin/check-format, bin/vet, and bin/test.
+
+## Merged (2026-12-06T19:46:55Z)
+
+Merged into `rust` at `033d5c322f6b520d31dbb37e714579cad833333f`.
