@@ -1,6 +1,6 @@
 # TASKS-313: Expand integration test coverage for run, pi, go, parallel/background, and signing/security edge cases
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
