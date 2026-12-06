@@ -302,7 +302,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: true,
             usage: "[--json|--watch]",
             summary: "Alias for `tasks status`.",
-            details: "",
+            details: "Options:\n  --json   Print the status report as JSON.\n  --watch  Watch status continuously in an interactive terminal.\n\nPress Ctrl-C to stop watching.",
             min_pos: 0,
             max_pos: 0,
             pass_args_after: None,
@@ -314,7 +314,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             usage: "[--json|--watch]",
             summary: "Show running agents, merges and tasks that need attention.",
-            details: "Options:\n  --json   Print the status report as JSON.\n  --watch  Watch status continuously in an interactive terminal.",
+            details: "Options:\n  --json   Print the status report as JSON.\n  --watch  Watch status continuously in an interactive terminal.\n\nPress Ctrl-C to stop watching.",
             min_pos: 0,
             max_pos: 0,
             pass_args_after: None,
@@ -514,6 +514,9 @@ pub fn parse_command_args(spec: &CommandSpec, argv: &[String]) -> Result<ParsedA
         && parsed.values.contains_key("--status")
     {
         return Err("positional status and --status are mutually exclusive".to_string());
+    }
+    if matches!(spec.name, "status" | "st") && parsed.flag("--json") && parsed.flag("--watch") {
+        return Err("--json and --watch are mutually exclusive".to_string());
     }
     Ok(parsed)
 }

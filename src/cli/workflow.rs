@@ -1,7 +1,9 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -15,19 +17,22 @@ use crate::inspect::{
     require_idle, status_and_index_audit,
 };
 use crate::process::{format_failure, run_captured, run_interactive, split_words};
-use crate::query::format_utc_rfc3339;
+use crate::query::{format_utc_rfc3339, format_utc_rfc3339_nano, parse_rfc3339_system_time};
 use crate::safe_fs::{
     create_private_temp_dir, open_regular_file, read_bounded_regular_file, write_private_new_file,
 };
 use crate::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
 use crate::sparse_merge::{SparseMergeError, merge_clean_into_index};
-use crate::state::{LockError, StateLock, atomic_write, probe_lock_held, repo_state_dir};
+use crate::state::{
+    DurableBatch, LockError, LockProbeCache, StateLock, atomic_write, probe_lock_held,
+    repo_state_dir,
+};
 use crate::store::{
     Task, TaskStore, append_note, format_id, has_merge_conflict, parse_number, parse_topic,
     with_status,
 };
-use crate::tail::{ActivityTracker, now_unix_secs, validate_header};
-use crate::terminal::{Presentation, ProgramStatus};
+use crate::tail::{ActivityTracker, SessionActivity, now_unix_secs, validate_header};
+use crate::terminal::{self, Presentation, ProgramStatus};
 use crate::transactions::{
     RefTransaction, SignatureEnv, commit_buffer, evaluate_branch_config, extract_commit_signature,
     merge_would_keep_tree, resolve_signatures_from_records, write_signed_commit,
@@ -1438,139 +1443,944 @@ pub fn launch_parallel_runs(
     Ok(())
 }
 
-/// Interactive `tasks status --watch` loop: clears and redraws status with
-/// cumulative elapsed time. `max_ticks` allows deterministic unit/integration testing.
-pub fn watch_status_loop(
-    cwd: &Path,
-    env: &DiscoveryEnv,
-    out: &mut dyn Write,
-    poll_interval: std::time::Duration,
-    max_ticks: Option<usize>,
-) -> Result<(), String> {
-    watch_status_loop_with_status(cwd, env, out, poll_interval, max_ticks, None)
+pub const WATCH_FAST_THRESHOLD: Duration = Duration::from_secs(30);
+pub const WATCH_COMPACT_THRESHOLD: Duration = Duration::from_secs(120);
+pub const WATCH_FAST_STEP: Duration = Duration::from_millis(100);
+pub const WATCH_SLOW_STEP: Duration = Duration::from_secs(1);
+pub const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
+pub const WATCH_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+pub const WATCH_ENTER: &str = "\x1b[?1049h\x1b[?25l";
+pub const WATCH_LEAVE: &str = "\x1b[?25h\x1b[?1049l";
+
+pub fn format_elapsed_duration(d: Duration) -> String {
+    let total_secs = d.as_secs();
+    if total_secs < WATCH_COMPACT_THRESHOLD.as_secs() {
+        return format!("{total_secs}s");
+    }
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}h{mins}m{secs}s")
+    } else {
+        format!("{mins}m{secs}s")
+    }
 }
 
-struct WatchProgramStatusTracker {
+pub fn format_activity_duration(d: Duration) -> String {
+    if d < WATCH_FAST_THRESHOLD {
+        let tenths = d.as_millis() / 100;
+        return format!("{}.{}s", tenths / 10, tenths % 10);
+    }
+    format_elapsed_duration(d)
+}
+
+pub fn next_activity_step(age: Duration) -> Duration {
+    if age < WATCH_FAST_THRESHOLD {
+        let step_ns = WATCH_FAST_STEP.as_nanos();
+        let rem = age.as_nanos() % step_ns;
+        Duration::from_nanos((step_ns - rem) as u64)
+    } else {
+        let step_ns = WATCH_SLOW_STEP.as_nanos();
+        let rem = age.as_nanos() % step_ns;
+        Duration::from_nanos((step_ns - rem) as u64)
+    }
+}
+
+pub fn next_elapsed_step(elapsed: Duration) -> Duration {
+    let step_ns = WATCH_SLOW_STEP.as_nanos();
+    let rem = elapsed.as_nanos() % step_ns;
+    Duration::from_nanos((step_ns - rem) as u64)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionKey {
+    worktree: String,
+    session_file: String,
+    session_id: String,
+}
+
+struct TrackedSession {
+    key: SessionKey,
+    tracker: ActivityTracker,
+}
+
+/// Incremental per-task Pi session activity cache matching Go `sessionActivityCache`.
+#[derive(Default)]
+pub struct SessionActivityCache {
+    sessions: HashMap<usize, TrackedSession>,
+}
+
+impl SessionActivityCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn poll(
+        &mut self,
+        number: usize,
+        record: Option<&TaskSessionRecord>,
+        now: SystemTime,
+    ) -> Option<SessionActivity> {
+        let Some(rec) = record else {
+            self.sessions.remove(&number);
+            return None;
+        };
+        if rec.session_file.is_empty() {
+            self.sessions.remove(&number);
+            return None;
+        }
+        let key = SessionKey {
+            worktree: rec.worktree.clone(),
+            session_file: rec.session_file.clone(),
+            session_id: rec.session_id.clone().unwrap_or_default(),
+        };
+        if let Some(existing) = self.sessions.get_mut(&number) {
+            if existing.key == key {
+                if let Ok(act) = existing.tracker.poll_at(now) {
+                    return act;
+                }
+            }
+            self.sessions.remove(&number);
+        }
+        let file = open_validated_session(rec)?;
+        let mut tracker = ActivityTracker::new(file, PathBuf::from(&rec.session_file)).ok()?;
+        let act = tracker.poll_at(now).ok()?;
+        self.sessions
+            .insert(number, TrackedSession { key, tracker });
+        act
+    }
+
+    pub fn prune(&mut self, seen: &HashSet<usize>) {
+        self.sessions.retain(|n, _| seen.contains(n));
+    }
+
+    pub fn close(&mut self) {
+        self.sessions.clear();
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchedTask {
+    pub info: StatusTaskEntry,
+    pub activity: Option<SessionActivity>,
+    pub elapsed: Duration,
+    pub started_at: Option<SystemTime>,
+    pub has_elapsed: bool,
+    pub ticking: bool,
+}
+
+impl WatchedTask {
+    pub fn elapsed_at(&self, now: SystemTime) -> Duration {
+        let mut d = self.elapsed;
+        if self.ticking {
+            if let Some(started) = self.started_at {
+                if let Ok(delta) = now.duration_since(started) {
+                    d = d.saturating_add(delta);
+                }
+            }
+        }
+        d
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WatchSnapshot {
+    pub tasks: Vec<WatchedTask>,
+    pub merging: bool,
+    pub err: Option<String>,
+}
+
+pub fn watch_snapshot_idle(snapshot: &WatchSnapshot) -> bool {
+    snapshot.err.is_none() && !snapshot.merging && snapshot.tasks.is_empty()
+}
+
+pub fn watch_state_interval(snapshot: &WatchSnapshot) -> Duration {
+    if watch_snapshot_idle(snapshot) {
+        WATCH_IDLE_POLL_INTERVAL
+    } else {
+        WATCH_POLL_INTERVAL
+    }
+}
+
+pub fn next_watch_wait(snapshot: &WatchSnapshot, now: SystemTime) -> (Duration, bool) {
+    let mut wait = watch_state_interval(snapshot);
+    let mut poll_on_wake = true;
+    for task in &snapshot.tasks {
+        if let Some(ref act) = task.activity {
+            let age = now.duration_since(act.at).unwrap_or(Duration::ZERO);
+            let step = next_activity_step(age);
+            if step < wait {
+                wait = step;
+                poll_on_wake = false;
+            }
+        }
+        if task.ticking {
+            let step = next_elapsed_step(task.elapsed_at(now));
+            if step < wait {
+                wait = step;
+                poll_on_wake = false;
+            }
+        }
+    }
+    (wait, poll_on_wake)
+}
+
+pub fn render_watch_lines(
+    p: Presentation,
+    home: &HomeAbbreviator,
+    prefix: &str,
+    columns: usize,
+    snapshot: &WatchSnapshot,
+    now: SystemTime,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if snapshot.merging {
+        lines.push(p.label("A local merge operation is in progress.", "🔄", "1;36"));
+    }
+    for task in &snapshot.tasks {
+        let mut status = p.status(&task.info.status);
+        let mut meta = Vec::new();
+        if task.has_elapsed {
+            meta.push(format_elapsed_duration(task.elapsed_at(now)));
+        }
+        if let Some(pid) = task.info.pid.filter(|&pid| pid > 0) {
+            meta.push(format!("pid {pid}"));
+        }
+        if !meta.is_empty() {
+            status = format!("{status} ({})", meta.join(", "));
+        }
+        let mut headline = format!(
+            "{}  {}",
+            p.paint(&format_id(prefix, task.info.number), "4"),
+            status
+        );
+        let mut title = p.inline(&task.info.title);
+        if columns > 0 {
+            let avail = columns as isize
+                - terminal::display_width(&terminal::plain(&headline)) as isize
+                - 2;
+            title = terminal::ellipsize(&title, avail);
+        }
+        if !title.is_empty() {
+            headline.push_str("  ");
+            headline.push_str(&p.paint(&title, "3"));
+        }
+        lines.push(headline);
+        if let Some(ref wt) = task.info.worktree {
+            if !wt.is_empty() {
+                lines.push(format!("  Checkout: {}", p.inline(&home.abbreviate(wt))));
+            }
+        }
+        if let Some(ref sess) = task.info.session {
+            if !sess.is_empty() {
+                lines.push(format!("  Session: {}", p.inline(&home.abbreviate(sess))));
+            }
+        }
+        if let Some(ref act) = task.activity {
+            let age = now.duration_since(act.at).unwrap_or(Duration::ZERO);
+            let line_prefix = format!("  Last activity ({}): ", format_activity_duration(age));
+            let mut desc = p.inline(&act.description);
+            if columns > 0 {
+                let avail = columns as isize - terminal::display_width(&line_prefix) as isize;
+                desc = terminal::ellipsize(&desc, avail);
+            }
+            lines.push(format!("{line_prefix}{desc}"));
+        }
+        if let Some(ref reason) = task.info.reason {
+            if !reason.is_empty() {
+                for (i, line) in p.text(reason).split('\n').enumerate() {
+                    if i == 0 {
+                        lines.push(format!("  {line}"));
+                    } else {
+                        lines.push(line.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    if snapshot.err.is_none() && !snapshot.merging && snapshot.tasks.is_empty() {
+        lines.push("No active runs, merges or blocked tasks.".to_string());
+    }
+    if let Some(ref err) = snapshot.err {
+        for (i, line) in p.text(err).split('\n').enumerate() {
+            if i == 0 {
+                lines.push(format!("{} {line}", p.paint("Error:", "1;31")));
+            } else {
+                lines.push(line.to_owned());
+            }
+        }
+    }
+    lines
+}
+
+pub fn format_watch_frame(lines: &[String]) -> String {
+    let mut out = String::from("\x1b[?2026h\x1b[H");
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+        out.push_str("\x1b[K");
+    }
+    out.push_str("\x1b[J\x1b[?2026l");
+    out
+}
+
+/// Tracks OSC 7501 `ProgramStatus` transitions for `tasks status --watch`,
+/// matching Go `watchProgramStatus` in `internal/cli/status_watch.go`.
+pub struct WatchProgramStatus {
     busy: bool,
     active_tasks: HashSet<usize>,
 }
 
-impl WatchProgramStatusTracker {
-    fn new() -> Self {
+impl Default for WatchProgramStatus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WatchProgramStatus {
+    pub fn new() -> Self {
         Self {
             busy: false,
             active_tasks: HashSet::new(),
         }
     }
 
-    fn observe(
+    pub fn observe(
         &mut self,
-        report: &StatusReport,
+        snapshot: &WatchSnapshot,
         status: &mut ProgramStatus,
-        status_out: &mut dyn Write,
+        out: &mut dyn Write,
     ) {
         let mut has_active = false;
-        for t in &report.tasks {
-            if t.status == "active" {
+        for t in &snapshot.tasks {
+            if t.info.status == "active" {
                 has_active = true;
-                self.active_tasks.insert(t.number);
+                self.active_tasks.insert(t.info.number);
             }
         }
-        if has_active || report.merging {
+        if has_active || snapshot.merging {
             self.busy = true;
-            status.working(status_out);
+            status.working(out);
             return;
         }
         if !self.busy {
             return;
         }
         self.busy = false;
-        let mut failed = false;
-        for t in &report.tasks {
-            if t.status == "blocked" && self.active_tasks.contains(&t.number) {
-                failed = true;
-                break;
+        let mut failed = snapshot.err.is_some();
+        if !failed {
+            for t in &snapshot.tasks {
+                if t.info.status == "blocked" && self.active_tasks.contains(&t.info.number) {
+                    failed = true;
+                    break;
+                }
             }
         }
         self.active_tasks.clear();
         if failed {
-            status.error(status_out);
+            status.error(out);
         } else {
-            status.done(status_out);
+            status.done(out);
+        }
+    }
+
+    pub fn close(&mut self, status: &mut ProgramStatus, out: &mut dyn Write) {
+        status.clear(out);
+    }
+}
+
+/// Cached state collector for `tasks status --watch` (lock probes + session
+/// activity trackers).
+pub struct WatchStateCollector {
+    state_dir: PathBuf,
+    locks: LockProbeCache,
+    sessions: SessionActivityCache,
+}
+
+impl WatchStateCollector {
+    pub fn new(state_dir: PathBuf) -> Self {
+        Self {
+            state_dir,
+            locks: LockProbeCache::new(),
+            sessions: SessionActivityCache::new(),
+        }
+    }
+
+    pub fn collect(
+        &mut self,
+        store: Option<&TaskStore<'_>>,
+        inspect_err: Option<String>,
+        now: SystemTime,
+    ) -> WatchSnapshot {
+        let activity_state = ActivityState::read(&self.state_dir);
+        let mut seen_locks = HashSet::new();
+        let mut errors: Vec<String> = inspect_err.into_iter().collect();
+        let mut merging = false;
+
+        if activity_state.has("merge.lock") {
+            let merge_lock = self.state_dir.join("merge.lock");
+            seen_locks.insert(merge_lock.clone());
+            match self.locks.held(&merge_lock) {
+                Ok(held) => merging = held,
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
+
+        let Some(store) = store else {
+            self.locks.prune(&seen_locks);
+            self.sessions.prune(&HashSet::new());
+            return WatchSnapshot {
+                tasks: Vec::new(),
+                merging,
+                err: join_errors(errors),
+            };
+        };
+
+        let scanned = match store.scan(false, false) {
+            Ok(list) => list,
+            Err(e) => {
+                errors.push(e);
+                Vec::new()
+            }
+        };
+
+        let mut seen_sessions = HashSet::new();
+        let mut tasks = Vec::new();
+        for task in scanned {
+            let described =
+                match describe_task_activity_with_probe(&activity_state, &task, false, |p| {
+                    seen_locks.insert(p.to_path_buf());
+                    self.locks.held(p).map_err(|e| e.to_string())
+                }) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        errors.push(e);
+                        continue;
+                    }
+                };
+            if !matches!(described.status.as_str(), "active" | "blocked") {
+                continue;
+            }
+            seen_sessions.insert(task.number);
+            let act = self
+                .sessions
+                .poll(task.number, described.record.as_ref(), now);
+            let mut watched = WatchedTask {
+                info: StatusTaskEntry {
+                    number: task.number,
+                    title: task.title,
+                    status: described.status,
+                    pid: described.pid,
+                    worktree: described.worktree,
+                    session: described.session,
+                    reason: described.reason,
+                },
+                activity: act,
+                elapsed: Duration::ZERO,
+                started_at: None,
+                has_elapsed: false,
+                ticking: false,
+            };
+            if let Some(ref record) = described.record {
+                let started_at = parse_rfc3339_system_time(&record.started_at);
+                match (described.live, started_at) {
+                    (true, Some(started)) => {
+                        watched.elapsed = record.elapsed_duration();
+                        watched.started_at = Some(started);
+                        watched.has_elapsed = true;
+                        watched.ticking = true;
+                    }
+                    (false, Some(started)) => {
+                        let mut elapsed = record.elapsed_duration();
+                        if let Some(ref a) = watched.activity {
+                            if let Ok(delta) = a.at.duration_since(started) {
+                                elapsed = elapsed.saturating_add(delta);
+                            }
+                        }
+                        watched.elapsed = elapsed;
+                        watched.has_elapsed = true;
+                    }
+                    (_, None) if record.elapsed_ms.is_some() => {
+                        watched.elapsed = record.elapsed_duration();
+                        watched.has_elapsed = true;
+                    }
+                    _ => {}
+                }
+            }
+            tasks.push(watched);
+        }
+
+        self.locks.prune(&seen_locks);
+        self.sessions.prune(&seen_sessions);
+        WatchSnapshot {
+            tasks,
+            merging,
+            err: join_errors(errors),
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.locks.close();
+        self.sessions.close();
+    }
+}
+
+fn join_errors(errors: Vec<String>) -> Option<String> {
+    if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("\n"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchError {
+    Interrupted(i32),
+    Message(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchWaitEvent {
+    Timeout,
+    Resized,
+    Interrupted(i32),
+    Done,
+}
+
+static WATCH_STOP_SIG: AtomicI32 = AtomicI32::new(0);
+static WATCH_WINCH_FLAG: AtomicBool = AtomicBool::new(false);
+static WATCH_WAKE_WR_FD: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn watch_stop_handler(sig: libc::c_int) {
+    let _ = WATCH_STOP_SIG.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
+    let fd = WATCH_WAKE_WR_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte = 1u8;
+        unsafe {
+            libc::write(fd, (&byte as *const u8).cast(), 1);
         }
     }
 }
 
-/// Interactive `tasks status --watch` loop with optional OSC 7501 `ProgramStatus`
-/// reporting written to a separate status sink (such as stderr gated on stderr TTY).
+extern "C" fn watch_winch_handler(_sig: libc::c_int) {
+    WATCH_WINCH_FLAG.store(true, Ordering::Release);
+    let fd = WATCH_WAKE_WR_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte = 2u8;
+        unsafe {
+            libc::write(fd, (&byte as *const u8).cast(), 1);
+        }
+    }
+}
+
+struct WatchSignalGuard {
+    read_fd: i32,
+    write_fd: i32,
+    old_int: libc::sigaction,
+    old_term: libc::sigaction,
+    old_winch: libc::sigaction,
+}
+
+impl WatchSignalGuard {
+    fn install() -> Result<Self, String> {
+        let mut fds = [0i32; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(format!(
+                "create watch signal pipe: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        for fd in [read_fd, write_fd] {
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+                let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+                if fd_flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                }
+            }
+        }
+        WATCH_STOP_SIG.store(0, Ordering::SeqCst);
+        WATCH_WINCH_FLAG.store(false, Ordering::SeqCst);
+        WATCH_WAKE_WR_FD.store(write_fd, Ordering::Release);
+
+        let mut old_int: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut old_term: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut old_winch: libc::sigaction = unsafe { std::mem::zeroed() };
+
+        let mut sa_stop: libc::sigaction = unsafe { std::mem::zeroed() };
+        sa_stop.sa_sigaction = watch_stop_handler as *const () as usize;
+        unsafe {
+            libc::sigemptyset(&mut sa_stop.sa_mask);
+            libc::sigaction(libc::SIGINT, &sa_stop, &mut old_int);
+            libc::sigaction(libc::SIGTERM, &sa_stop, &mut old_term);
+        }
+
+        let mut sa_winch: libc::sigaction = unsafe { std::mem::zeroed() };
+        sa_winch.sa_sigaction = watch_winch_handler as *const () as usize;
+        unsafe {
+            libc::sigemptyset(&mut sa_winch.sa_mask);
+            libc::sigaction(libc::SIGWINCH, &sa_winch, &mut old_winch);
+        }
+
+        Ok(Self {
+            read_fd,
+            write_fd,
+            old_int,
+            old_term,
+            old_winch,
+        })
+    }
+
+    fn drain_pipe(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+
+    fn check_pending(&self) -> Option<WatchWaitEvent> {
+        let sig = WATCH_STOP_SIG.load(Ordering::SeqCst);
+        if sig != 0 {
+            return Some(WatchWaitEvent::Interrupted(sig));
+        }
+        if WATCH_WINCH_FLAG.swap(false, Ordering::AcqRel) {
+            return Some(WatchWaitEvent::Resized);
+        }
+        None
+    }
+
+    fn wait(&self, dur: Duration) -> WatchWaitEvent {
+        if let Some(ev) = self.check_pending() {
+            self.drain_pipe();
+            return ev;
+        }
+        let deadline = Instant::now() + dur;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd: self.read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            self.drain_pipe();
+            if let Some(ev) = self.check_pending() {
+                return ev;
+            }
+            if rc == 0 || Instant::now() >= deadline {
+                return WatchWaitEvent::Timeout;
+            }
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return WatchWaitEvent::Timeout;
+            }
+        }
+    }
+}
+
+impl Drop for WatchSignalGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::sigaction(libc::SIGINT, &self.old_int, std::ptr::null_mut());
+            libc::sigaction(libc::SIGTERM, &self.old_term, std::ptr::null_mut());
+            libc::sigaction(libc::SIGWINCH, &self.old_winch, std::ptr::null_mut());
+        }
+        WATCH_WAKE_WR_FD.store(-1, Ordering::Release);
+        unsafe {
+            libc::close(self.read_fd);
+            libc::close(self.write_fd);
+        }
+    }
+}
+
+enum StatusWriter<'a> {
+    None,
+    SameAsOut(&'a mut ProgramStatus),
+    Separate(&'a mut ProgramStatus, &'a mut dyn Write),
+}
+
+fn write_watch_bytes(out: &mut dyn Write, data: &str) -> Result<bool, WatchError> {
+    match out.write_all(data.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(WatchError::Message(e.to_string())),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_watch_engine<FNow, FCols, FWait>(
+    cwd: &Path,
+    env: &DiscoveryEnv,
+    out: &mut dyn Write,
+    presentation: Presentation,
+    mut status_writer: StatusWriter<'_>,
+    mut now_fn: FNow,
+    mut columns_fn: FCols,
+    mut wait_fn: FWait,
+) -> Result<(), WatchError>
+where
+    FNow: FnMut() -> SystemTime,
+    FCols: FnMut() -> usize,
+    FWait: FnMut(Duration) -> WatchWaitEvent,
+{
+    let initial_opened =
+        open_fail_closed(cwd, env, &OpenHooks::default()).map_err(WatchError::Message)?;
+    let initial_store = TaskStore::open(&initial_opened, env).map_err(WatchError::Message)?;
+    let prefix = initial_store.config.prefix.clone();
+    let state_dir = repo_state_dir(&initial_opened.common_dir);
+
+    if !write_watch_bytes(out, WATCH_ENTER)? {
+        return Ok(());
+    }
+
+    let home = HomeAbbreviator::new(env.home.as_deref());
+    let mut status_tracker = WatchProgramStatus::new();
+    let mut collector = WatchStateCollector::new(state_dir);
+
+    let mut initial_opened = Some(initial_opened);
+    let mut last_frame = String::new();
+    let mut snapshot = WatchSnapshot::default();
+    let mut last_poll = UNIX_EPOCH_FALLBACK;
+    let mut first = true;
+    let mut poll_due = true;
+    let mut force_redraw = false;
+
+    let loop_res = (|| -> Result<(), WatchError> {
+        loop {
+            let now = now_fn();
+            let elapsed_since_poll = now.duration_since(last_poll).unwrap_or(Duration::ZERO);
+            let mut polled = false;
+            if first || poll_due || elapsed_since_poll >= watch_state_interval(&snapshot) {
+                if first {
+                    first = false;
+                    let opened = initial_opened.take().unwrap();
+                    match TaskStore::open(&opened, env) {
+                        Ok(store) => {
+                            snapshot = collector.collect(Some(&store), None, now);
+                        }
+                        Err(e) => {
+                            snapshot = collector.collect(None, Some(e), now);
+                        }
+                    }
+                } else {
+                    match open_fail_closed(cwd, env, &OpenHooks::default()) {
+                        Ok(opened) => match TaskStore::open(&opened, env) {
+                            Ok(store) => {
+                                snapshot = collector.collect(Some(&store), None, now);
+                            }
+                            Err(e) => {
+                                snapshot = collector.collect(None, Some(e), now);
+                            }
+                        },
+                        Err(e) => {
+                            snapshot = collector.collect(None, Some(e), now);
+                        }
+                    }
+                }
+                last_poll = now;
+                polled = true;
+            }
+
+            let columns = columns_fn();
+            let frame = format_watch_frame(&render_watch_lines(
+                presentation,
+                &home,
+                &prefix,
+                columns,
+                &snapshot,
+                now,
+            ));
+            if force_redraw || frame != last_frame {
+                if !write_watch_bytes(out, &frame)? {
+                    return Ok(());
+                }
+                last_frame = frame;
+                force_redraw = false;
+            }
+
+            if polled {
+                match status_writer {
+                    StatusWriter::None => {}
+                    StatusWriter::SameAsOut(ref mut ps) => {
+                        status_tracker.observe(&snapshot, ps, out);
+                    }
+                    StatusWriter::Separate(ref mut ps, ref mut ps_out) => {
+                        status_tracker.observe(&snapshot, ps, *ps_out);
+                    }
+                }
+            }
+
+            let (wait, wake_for_poll) = next_watch_wait(&snapshot, now);
+            poll_due = wake_for_poll;
+            match wait_fn(wait) {
+                WatchWaitEvent::Timeout => {}
+                WatchWaitEvent::Resized => {
+                    poll_due = false;
+                    force_redraw = true;
+                }
+                WatchWaitEvent::Interrupted(sig) => {
+                    return Err(WatchError::Interrupted(sig));
+                }
+                WatchWaitEvent::Done => {
+                    return Ok(());
+                }
+            }
+        }
+    })();
+
+    collector.close();
+    // Match Go's defer LIFO order: clear OSC 7501 status first, then leave alt-screen.
+    match status_writer {
+        StatusWriter::None => {}
+        StatusWriter::SameAsOut(ps) => {
+            status_tracker.close(ps, out);
+        }
+        StatusWriter::Separate(ps, ps_out) => {
+            status_tracker.close(ps, ps_out);
+        }
+    }
+    let _ = write_watch_bytes(out, WATCH_LEAVE);
+    loop_res
+}
+
+const UNIX_EPOCH_FALLBACK: SystemTime = SystemTime::UNIX_EPOCH;
+
+/// Interactive `tasks status --watch` entrypoint installing SIGINT/SIGTERM/SIGWINCH
+/// handlers, using dynamic terminal width and OSC 7501 status on `out`.
+pub fn watch_status_interactive(
+    cwd: &Path,
+    env: &DiscoveryEnv,
+    out: &mut dyn Write,
+    presentation: Presentation,
+    program_status: Option<&mut ProgramStatus>,
+) -> Result<(), WatchError> {
+    let signals = WatchSignalGuard::install().map_err(WatchError::Message)?;
+    let status_writer = match program_status {
+        Some(ps) => StatusWriter::SameAsOut(ps),
+        None => StatusWriter::None,
+    };
+    run_watch_engine(
+        cwd,
+        env,
+        out,
+        presentation,
+        status_writer,
+        SystemTime::now,
+        || {
+            let cols = terminal::columns_fd(libc::STDOUT_FILENO);
+            if cols > 0 { cols } else { presentation.columns }
+        },
+        |wait| signals.wait(wait),
+    )
+}
+
+/// Deterministic `tasks status --watch` driver for testing with injectable clock,
+/// columns, presentation, and wait hook (no process-wide signal handlers).
+#[allow(clippy::too_many_arguments)]
+pub fn watch_status_with_clock<FNow, FWait>(
+    cwd: &Path,
+    env: &DiscoveryEnv,
+    out: &mut dyn Write,
+    presentation: Presentation,
+    columns: usize,
+    program_status: Option<&mut ProgramStatus>,
+    now_fn: FNow,
+    wait_fn: FWait,
+) -> Result<(), WatchError>
+where
+    FNow: FnMut() -> SystemTime,
+    FWait: FnMut(Duration) -> WatchWaitEvent,
+{
+    let status_writer = match program_status {
+        Some(ps) => StatusWriter::SameAsOut(ps),
+        None => StatusWriter::None,
+    };
+    run_watch_engine(
+        cwd,
+        env,
+        out,
+        presentation,
+        status_writer,
+        now_fn,
+        || columns,
+        wait_fn,
+    )
+}
+
+/// Bounded `tasks status --watch` helper (for tests) rendering synchronized
+/// Go-parity watch frames.
+pub fn watch_status_loop(
+    cwd: &Path,
+    env: &DiscoveryEnv,
+    out: &mut dyn Write,
+    poll_interval: Duration,
+    max_ticks: Option<usize>,
+) -> Result<(), String> {
+    watch_status_loop_with_status(cwd, env, out, poll_interval, max_ticks, None)
+}
+
+/// Bounded `tasks status --watch` helper with optional separate OSC 7501 status
+/// sink.
 pub fn watch_status_loop_with_status(
     cwd: &Path,
     env: &DiscoveryEnv,
     out: &mut dyn Write,
-    poll_interval: std::time::Duration,
+    poll_interval: Duration,
     max_ticks: Option<usize>,
-    mut status_sink: Option<(&mut ProgramStatus, &mut dyn Write)>,
+    status_sink: Option<(&mut ProgramStatus, &mut dyn Write)>,
 ) -> Result<(), String> {
-    let started = std::time::Instant::now();
     let mut ticks = 0usize;
-    let mut tracker = WatchProgramStatusTracker::new();
-    let res = (|| -> Result<(), String> {
-        loop {
-            let opened = open_fail_closed(cwd, env, &OpenHooks::default())?;
-            let store = TaskStore::open(&opened, env)?;
-            let report = build_status_report(&opened, env, &store)?;
-            let elapsed = started.elapsed().as_secs();
-            let mins = elapsed / 60;
-            let secs = elapsed % 60;
-
-            let _ = write!(out, "\x1b[H\x1b[2J");
-            let _ = writeln!(out, "tasks status (watching {mins}m{secs:02}s)");
-            if report.merging {
-                let _ = writeln!(out, "Merge in progress.");
-            }
-            if report.tasks.is_empty() {
-                let _ = writeln!(out, "No active or blocked tasks.");
-            } else {
-                for t in &report.tasks {
-                    let mut line = format!(
-                        "{}\t{}\t{}",
-                        t.id,
-                        t.status,
-                        crate::terminal::plain(&t.title)
-                    );
-                    if let Some(ref wt) = t.worktree {
-                        let disp = abbreviate_home(Path::new(wt), env.home.as_deref());
-                        line.push_str(&format!("\t{}", crate::terminal::plain(&disp)));
-                    }
-                    if let Some(ref act) = t.activity {
-                        line.push_str(&format!("\t{}", crate::terminal::plain(act)));
-                    }
-                    let _ = writeln!(out, "{line}");
-                }
-            }
-            let _ = out.flush();
-
-            if let Some((ref mut ps, ref mut ps_out)) = status_sink {
-                tracker.observe(&report, ps, *ps_out);
-            }
-
+    let status_writer = match status_sink {
+        Some((ps, ps_out)) => StatusWriter::Separate(ps, ps_out),
+        None => StatusWriter::None,
+    };
+    let res = run_watch_engine(
+        cwd,
+        env,
+        out,
+        Presentation {
+            interactive: true,
+            styled: false,
+            columns: 80,
+        },
+        status_writer,
+        SystemTime::now,
+        || 80,
+        |_| {
             ticks += 1;
             if let Some(limit) = max_ticks {
                 if ticks >= limit {
-                    break;
+                    return WatchWaitEvent::Done;
                 }
             }
-            std::thread::sleep(poll_interval);
-        }
-        Ok(())
-    })();
-    if let Some((ps, ps_out)) = status_sink {
-        ps.clear(ps_out);
+            if !poll_interval.is_zero() {
+                std::thread::sleep(poll_interval);
+            }
+            WatchWaitEvent::Timeout
+        },
+    );
+    match res {
+        Ok(()) | Err(WatchError::Interrupted(_)) => Ok(()),
+        Err(WatchError::Message(e)) => Err(e),
     }
-    res
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskSessionRecord {
     pub worktree: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1591,14 +2401,64 @@ pub struct TaskSessionRecord {
     pub pid: Option<u32>,
 }
 
-fn write_task_session(
+impl TaskSessionRecord {
+    pub fn elapsed_duration(&self) -> Duration {
+        match self.elapsed_ms {
+            Some(ms) if ms > 0 => Duration::from_millis(ms as u64),
+            _ => Duration::ZERO,
+        }
+    }
+
+    pub fn set_elapsed_duration(&mut self, d: Duration) {
+        let ms = d.as_millis().min(i64::MAX as u128) as i64;
+        self.elapsed_ms = Some(ms);
+    }
+
+    pub fn start_run(&mut self, at: SystemTime) {
+        self.started_at = format_utc_rfc3339_nano(at);
+        self.pid = Some(std::process::id());
+    }
+
+    pub fn finish_run(&mut self, at: SystemTime) {
+        let started = parse_rfc3339_system_time(&self.started_at);
+        self.started_at.clear();
+        self.pid = None;
+        if let Some(started_at) = started {
+            let delta = at.duration_since(started_at).unwrap_or(Duration::ZERO);
+            let total = self.elapsed_duration().saturating_add(delta);
+            self.set_elapsed_duration(total);
+        }
+    }
+}
+
+pub fn run_lock_path(state_dir: &Path, number: usize) -> PathBuf {
+    state_dir.join(format!("run-{number}.lock"))
+}
+
+pub fn task_lock_path(state_dir: &Path, number: usize) -> PathBuf {
+    state_dir.join(format!("task-{number}.lock"))
+}
+
+fn active_lock_path(state_dir: &Path, number: usize, saved: Option<&TaskSessionRecord>) -> PathBuf {
+    if let Some(rec) = saved {
+        if rec.branch.is_empty() {
+            // Older launchers only held the task-wide lifetime lock.
+            return task_lock_path(state_dir, number);
+        }
+    }
+    run_lock_path(state_dir, number)
+}
+
+pub fn write_task_session(
     state_dir: &Path,
     number: usize,
     record: &TaskSessionRecord,
 ) -> Result<(), String> {
     let mut rec_bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
     rec_bytes.push(b'\n');
-    atomic_write(&claim_path(state_dir, number), &rec_bytes)
+    let mut batch = DurableBatch::default();
+    batch.atomic_write(&claim_path(state_dir, number), &rec_bytes)?;
+    batch.sync_directories()
 }
 
 fn claim_path(state_dir: &Path, number: usize) -> PathBuf {
@@ -1614,6 +2474,13 @@ pub fn read_task_session(
         Ok((bytes, _)) => {
             let rec: TaskSessionRecord = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("parse {}: {e}", p.display()))?;
+            if !Path::new(&rec.worktree).is_absolute()
+                || (!rec.session_file.is_empty() && !Path::new(&rec.session_file).is_absolute())
+            {
+                return Err(format!(
+                    "invalid saved checkout or session in claim-{number}.json"
+                ));
+            }
             Ok(Some(rec))
         }
         Err(crate::safe_fs::SafeFsError::NotFound) => Ok(None),
@@ -1674,13 +2541,47 @@ pub fn prepare_pi_session(
     let canonical_wt = fs::canonicalize(wt_path).unwrap_or_else(|_| wt_path.to_path_buf());
     let wt_str = canonical_wt.to_string_lossy().into_owned();
 
+    let mut record = TaskSessionRecord {
+        worktree: wt_str.clone(),
+        branch: branch.to_owned(),
+        ..Default::default()
+    };
+
+    let mut crashed_start = None;
     if let Some(saved) = read_task_session(state_dir, number)? {
-        if saved.worktree == wt_str && !saved.session_file.is_empty() {
-            let sp = Path::new(&saved.session_file);
-            if sp.is_file() {
-                return Ok(saved);
+        if saved.worktree == wt_str && (saved.branch.is_empty() || saved.branch == branch) {
+            record.session_file = saved.session_file.clone();
+            record.session_id = saved.session_id.clone();
+            if saved.elapsed_ms.is_some() {
+                record.set_elapsed_duration(saved.elapsed_duration());
             }
+            crashed_start = parse_rfc3339_system_time(&saved.started_at);
         }
+    }
+
+    if !record.session_file.is_empty() {
+        if let Some(file) = open_validated_session(&record) {
+            if let Some(started) = crashed_start {
+                let mut segment = Duration::ZERO;
+                if let Ok(mut tracker) =
+                    ActivityTracker::new(file, PathBuf::from(&record.session_file))
+                {
+                    if let Ok(Some(act)) = tracker.poll_at(SystemTime::UNIX_EPOCH) {
+                        if let Ok(delta) = act.at.duration_since(started) {
+                            segment = delta;
+                        }
+                    }
+                }
+                let total = record.elapsed_duration().saturating_add(segment);
+                record.set_elapsed_duration(total);
+            }
+            return Ok(record);
+        }
+    }
+
+    if crashed_start.is_some() {
+        let d = record.elapsed_duration();
+        record.set_elapsed_duration(d);
     }
 
     let sessions_dir = pi_sessions_dir(scope, home)?;
@@ -1693,19 +2594,14 @@ pub fn prepare_pi_session(
         "version": 3,
         "id": id,
         "cwd": wt_str,
-        "timestamp": format_utc_rfc3339(now_unix_secs()),
+        "timestamp": format_utc_rfc3339_nano(SystemTime::now()),
     });
     let mut line = serde_json::to_string(&header).map_err(|e| e.to_string())?;
     line.push('\n');
     atomic_write(&session_file, line.as_bytes())?;
 
-    let record = TaskSessionRecord {
-        worktree: wt_str,
-        branch: branch.to_owned(),
-        session_id: Some(id),
-        session_file: session_file.to_string_lossy().into_owned(),
-        ..Default::default()
-    };
+    record.session_id = Some(id);
+    record.session_file = session_file.to_string_lossy().into_owned();
     write_task_session(state_dir, number, &record)?;
     Ok(record)
 }
@@ -1926,10 +2822,8 @@ pub fn launch_pi(
         number,
         env.home.as_deref(),
     )?;
-    session.started_at = format_utc_rfc3339(now_unix_secs());
-    session.pid = Some(std::process::id());
-    session.reason.clear();
-    let _ = write_task_session(&state_dir, number, &session);
+    let run_lock = StateLock::try_exclusive(&run_lock_path(&state_dir, number))
+        .map_err(|e| WorkflowError::Message(format!("task {number} run is locked: {e}")))?;
 
     // Mark active while running.
     if task.status != "active" {
@@ -1941,6 +2835,24 @@ pub fn launch_pi(
             &format!("chore: activate {id}"),
             sig_env,
         )?;
+    }
+
+    session.start_run(SystemTime::now());
+    session.reason.clear();
+    if let Err(e) = write_task_session(&state_dir, number, &session) {
+        session.started_at.clear();
+        session.pid = None;
+        drop(run_lock);
+        return Err(record_launch_blocked(
+            store,
+            &state_dir,
+            number,
+            &id,
+            &wt_path,
+            &mut session,
+            e,
+            sig_env,
+        ));
     }
 
     let mut args = vec![
@@ -1976,9 +2888,11 @@ pub fn launch_pi(
     );
 
     if interactive {
-        let code = run_interactive(&args, Some(&scope), &extra_env)?;
-        session.started_at.clear();
-        session.pid = None;
+        let run_res = run_interactive(&args, Some(&scope), &extra_env);
+        session.finish_run(SystemTime::now());
+        let _ = write_task_session(&state_dir, number, &session);
+        drop(run_lock);
+        let code = run_res?;
         if code != 0 {
             return Err(record_launch_blocked(
                 store,
@@ -1991,7 +2905,6 @@ pub fn launch_pi(
                 sig_env,
             ));
         }
-        let _ = write_task_session(&state_dir, number, &session);
     } else {
         // Non-interactive `tasks run`: match Go `main` (`stdin = /dev/null`,
         // `stdout = pipe` parsed as JSON events, `stderr = inherit`, `setsid = true`).
@@ -2016,9 +2929,15 @@ pub fn launch_pi(
                 Ok(())
             });
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| WorkflowError::Message(format!("spawn pi for {id}: {e}")))?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                session.finish_run(SystemTime::now());
+                let _ = write_task_session(&state_dir, number, &session);
+                drop(run_lock);
+                return Err(WorkflowError::Message(format!("spawn pi for {id}: {e}")));
+            }
+        };
         let mut progress = PiJsonProgress {
             summary: String::new(),
             failure: String::new(),
@@ -2035,9 +2954,12 @@ pub fn launch_pi(
                 }
             }
         }
-        let status = child
-            .wait()
-            .map_err(|e| WorkflowError::Message(format!("wait for pi on {id}: {e}")))?;
+        let wait_res = child.wait();
+        session.finish_run(SystemTime::now());
+        let _ = write_task_session(&state_dir, number, &session);
+        drop(run_lock);
+        let status =
+            wait_res.map_err(|e| WorkflowError::Message(format!("wait for pi on {id}: {e}")))?;
         let code = status
             .code()
             .or_else(|| status.signal().map(|s| 128 + s))
@@ -2047,8 +2969,6 @@ pub fn launch_pi(
             .get(..16)
             .is_some_and(|p| p.eq_ignore_ascii_case("Needs attention:"));
 
-        session.started_at.clear();
-        session.pid = None;
         if code != 0 || !progress.failure.is_empty() || needs_attn {
             let reason = if !progress.failure.is_empty() {
                 progress.failure
@@ -2293,18 +3213,76 @@ pub fn launch_pi(
 // Status report & Cleanup preview/apply
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
+/// Abbreviates runtime `$HOME` (and its symlink-resolved canonical target) to
+/// `~` for human-readable output, matching Go `homeAbbreviator` in
+/// `internal/cli/status.go`.
+#[derive(Debug, Clone, Default)]
+pub struct HomeAbbreviator {
+    prefixes: Vec<String>,
+}
+
+impl HomeAbbreviator {
+    pub fn new(home: Option<&Path>) -> Self {
+        let mut prefixes = Vec::new();
+        let add = |prefixes: &mut Vec<String>, dir: &Path| {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                return;
+            }
+            let clean = lexically_clean(dir);
+            if clean == Path::new("/") {
+                return;
+            }
+            let s = clean.to_string_lossy().into_owned();
+            if !prefixes.contains(&s) {
+                prefixes.push(s);
+            }
+        };
+        if let Some(h) = home {
+            add(&mut prefixes, h);
+            if let Some(first) = prefixes.first().cloned() {
+                if let Ok(resolved) = fs::canonicalize(&first) {
+                    add(&mut prefixes, &resolved);
+                }
+            }
+        }
+        Self { prefixes }
+    }
+
+    pub fn abbreviate(&self, path: &str) -> String {
+        for home in &self.prefixes {
+            if path == home {
+                return "~".to_string();
+            }
+            if let Some(after) = path.strip_prefix(home.as_str()) {
+                if after.starts_with('/') {
+                    let rest = after.trim_start_matches('/');
+                    if rest.is_empty() {
+                        return "~".to_string();
+                    }
+                    return format!("~/{rest}");
+                }
+            }
+        }
+        path.to_owned()
+    }
+}
+
+pub fn abbreviate_home(path: &Path, home: Option<&Path>) -> String {
+    HomeAbbreviator::new(home).abbreviate(&path.to_string_lossy())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StatusReport {
     pub tasks: Vec<StatusTaskEntry>,
     pub merging: bool,
 }
 
-#[derive(Debug, Serialize)]
+/// JSON schema matching Go `taskActivity` in `internal/cli/status.go`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StatusTaskEntry {
-    pub id: String,
     pub number: usize,
-    pub status: String,
     pub title: String,
+    pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2313,12 +3291,65 @@ pub struct StatusTaskEntry {
     pub session: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub activity: Option<String>,
+}
+
+/// Cached directory listing of `claim-*.json` and `*.lock` files in the local
+/// state directory so per-task checks skip absent files without ENOENT syscalls
+/// and never create files or directories on read-only status calls.
+struct ActivityState {
+    directory: PathBuf,
+    present: Option<HashSet<String>>,
+}
+
+impl ActivityState {
+    fn read(directory: &Path) -> Self {
+        let entries = match fs::read_dir(directory) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Self {
+                    directory: directory.to_path_buf(),
+                    present: Some(HashSet::new()),
+                };
+            }
+            Err(_) => {
+                return Self {
+                    directory: directory.to_path_buf(),
+                    present: None,
+                };
+            }
+        };
+        let mut present = HashSet::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return Self {
+                    directory: directory.to_path_buf(),
+                    present: None,
+                };
+            };
+            if let Some(name) = entry.file_name().to_str() {
+                if (name.starts_with("claim-") && name.ends_with(".json"))
+                    || name.ends_with(".lock")
+                {
+                    present.insert(name.to_owned());
+                }
+            }
+        }
+        Self {
+            directory: directory.to_path_buf(),
+            present: Some(present),
+        }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        match self.present {
+            Some(ref set) => set.contains(name),
+            None => true,
+        }
+    }
 }
 
 /// Effective task status and saved session metadata derived strictly read-only
-/// (never creates state directories or lock files).
+/// (never creates state directories or lock files), matching Go `describeActivity`.
 #[derive(Debug, Clone)]
 pub struct DescribedTaskActivity {
     pub status: String,
@@ -2327,13 +3358,18 @@ pub struct DescribedTaskActivity {
     pub session: Option<String>,
     pub reason: Option<String>,
     pub record: Option<TaskSessionRecord>,
+    pub live: bool,
 }
 
-pub fn describe_task_activity(
-    state_dir: &Path,
+fn describe_task_activity_with_probe<FProbe>(
+    state: &ActivityState,
     task: &Task,
     include_archived_session: bool,
-) -> Result<DescribedTaskActivity, String> {
+    mut probe_lock: FProbe,
+) -> Result<DescribedTaskActivity, String>
+where
+    FProbe: FnMut(&Path) -> Result<bool, String>,
+{
     let mut status = task.status.clone();
     let mut pid = None;
     let mut worktree = None;
@@ -2348,10 +3384,17 @@ pub fn describe_task_activity(
             session,
             reason,
             record: None,
+            live: false,
         });
     }
 
-    let record = read_task_session(state_dir, task.number)?;
+    let claim_name = format!("claim-{}.json", task.number);
+    let record = if state.has(&claim_name) {
+        read_task_session(&state.directory, task.number)?
+    } else {
+        None
+    };
+
     if let Some(ref rec) = record {
         if !rec.worktree.is_empty() {
             worktree = Some(rec.worktree.clone());
@@ -2372,21 +3415,33 @@ pub fn describe_task_activity(
             session,
             reason,
             record,
+            live: false,
         });
     }
 
-    let run_held = probe_lock_held(&state_dir.join(format!("run-{}.lock", task.number)))
-        .map_err(|e| e.to_string())?;
-    let task_held = probe_lock_held(&state_dir.join(format!("task-{}.lock", task.number)))
-        .map_err(|e| e.to_string())?;
-    let live = run_held || task_held;
+    let mut live = false;
+    let lock_path = active_lock_path(&state.directory, task.number, record.as_ref());
+    let lock_name = lock_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if state.has(lock_name) {
+        live = probe_lock(&lock_path)?;
+    }
 
     if live {
         status = "active".to_string();
-        pid = record.as_ref().and_then(|r| r.pid).filter(|&p| p > 0);
+        if lock_path == run_lock_path(&state.directory, task.number) {
+            pid = record.as_ref().and_then(|r| r.pid).filter(|&p| p > 0);
+        }
     } else if status == "active" {
-        status = "blocked".to_string();
-        if reason.is_none() {
+        let task_lock = task_lock_path(&state.directory, task.number);
+        let mut held = false;
+        if lock_path != task_lock {
+            let task_lock_name = task_lock.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if state.has(task_lock_name) {
+                held = probe_lock(&task_lock)?;
+            }
+        }
+        if !held {
+            status = "blocked".to_string();
             reason = Some("previous run stopped; run this task again to continue".to_string());
         }
     }
@@ -2398,16 +3453,25 @@ pub fn describe_task_activity(
         session,
         reason,
         record,
+        live,
+    })
+}
+
+pub fn describe_task_activity(
+    state_dir: &Path,
+    task: &Task,
+    include_archived_session: bool,
+) -> Result<DescribedTaskActivity, String> {
+    let state = ActivityState::read(state_dir);
+    describe_task_activity_with_probe(&state, task, include_archived_session, |p| {
+        probe_lock_held(p).map_err(|e| e.to_string())
     })
 }
 
 const MAX_SESSION_HEADER_BYTES: u64 = 64 << 10;
 
-fn read_session_activity(
-    session_path: &Path,
-    expected_worktree: &Path,
-    expected_session_id: Option<&str>,
-) -> Option<String> {
+fn open_validated_session(record: &TaskSessionRecord) -> Option<fs::File> {
+    let session_path = Path::new(&record.session_file);
     let (file, _) = open_regular_file(session_path, true).ok()?;
     let mut reader = BufReader::new(file);
     let mut header_line = Vec::new();
@@ -2419,65 +3483,46 @@ fn read_session_activity(
     if n == 0 {
         return None;
     }
-    validate_header(&header_line, expected_worktree, expected_session_id).ok()?;
+    validate_header(
+        &header_line,
+        Path::new(&record.worktree),
+        record.session_id.as_deref(),
+    )
+    .ok()?;
     reader.seek(SeekFrom::Start(0)).ok()?;
-    let file = reader.into_inner();
-    ActivityTracker::new(file, session_path.to_path_buf())
-        .ok()
-        .and_then(|mut tr| tr.poll(now_unix_secs()).ok().flatten())
-        .map(|a| a.description)
+    Some(reader.into_inner())
 }
 
 pub fn build_status_report(
     opened: &OpenedRepository,
-    env: &DiscoveryEnv,
+    _env: &DiscoveryEnv,
     store: &TaskStore<'_>,
 ) -> Result<StatusReport, String> {
     let tasks = store.scan(false, false)?;
     let state_dir = repo_state_dir(&opened.common_dir);
-    let sessions_dir = state_dir.join("sessions");
-    let merge_lock_path = state_dir.join("merge.lock");
-    let merging = probe_lock_held(&merge_lock_path).map_err(|e| e.to_string())?;
+    let activity = ActivityState::read(&state_dir);
+    let merging = if activity.has("merge.lock") {
+        probe_lock_held(&state_dir.join("merge.lock")).map_err(|e| e.to_string())?
+    } else {
+        false
+    };
 
     let mut items = Vec::new();
     for t in tasks {
-        let described = describe_task_activity(&state_dir, &t, false)?;
+        let described = describe_task_activity_with_probe(&activity, &t, false, |p| {
+            probe_lock_held(p).map_err(|e| e.to_string())
+        })?;
         if !matches!(described.status.as_str(), "active" | "blocked") {
             continue;
         }
-        let id = t.id();
-        let wt_path = find_task_worktree(opened, env, &id)?.map(|(_, p)| p);
-        let full_worktree = described
-            .worktree
-            .clone()
-            .or_else(|| wt_path.as_ref().map(|p| p.display().to_string()));
-        let (session_path, expected_id, expected_wt) = match described.record {
-            Some(rec) if !rec.session_file.is_empty() => {
-                let expected_wt = wt_path
-                    .clone()
-                    .or_else(|| (!rec.worktree.is_empty()).then(|| PathBuf::from(rec.worktree)))
-                    .unwrap_or_else(|| default_task_worktree_dir(opened, &id));
-                (PathBuf::from(rec.session_file), rec.session_id, expected_wt)
-            }
-            _ => (
-                sessions_dir.join(format!("{}.jsonl", id.to_ascii_lowercase())),
-                None,
-                wt_path
-                    .clone()
-                    .unwrap_or_else(|| default_task_worktree_dir(opened, &id)),
-            ),
-        };
-        let activity = read_session_activity(&session_path, &expected_wt, expected_id.as_deref());
         items.push(StatusTaskEntry {
-            id,
             number: t.number,
-            status: described.status,
             title: t.title,
+            status: described.status,
             pid: described.pid,
-            worktree: full_worktree,
+            worktree: described.worktree,
             session: described.session,
             reason: described.reason,
-            activity,
         });
     }
     Ok(StatusReport {
@@ -2486,26 +3531,53 @@ pub fn build_status_report(
     })
 }
 
-pub fn abbreviate_home(path: &Path, home: Option<&Path>) -> String {
-    if let Some(h) = home {
-        if !h.as_os_str().is_empty() && h.is_absolute() && h != Path::new("/") {
-            let mut candidates = vec![h.to_path_buf()];
-            if let Ok(canon) = fs::canonicalize(h) {
-                if canon != h && canon != Path::new("/") {
-                    candidates.push(canon);
-                }
+/// Render human-readable `tasks status` output matching Go `statusTask` in
+/// `internal/cli/status.go`.
+pub fn render_status_report(
+    out: &mut dyn Write,
+    report: &StatusReport,
+    prefix: &str,
+    p: Presentation,
+    home: &HomeAbbreviator,
+) {
+    if report.merging {
+        let _ = writeln!(
+            out,
+            "{}",
+            p.label("A local merge operation is in progress.", "🔄", "1;36")
+        );
+    }
+    for task in &report.tasks {
+        let mut status = p.status(&task.status);
+        if let Some(pid) = task.pid.filter(|&pid| pid > 0) {
+            status = format!("{status} (pid {pid})");
+        }
+        let _ = writeln!(
+            out,
+            "{}  {}  {}",
+            p.paint(&format_id(prefix, task.number), "4"),
+            status,
+            p.paint(&task.title, "3"),
+        );
+        if let Some(ref wt) = task.worktree {
+            if !wt.is_empty() {
+                let _ = writeln!(out, "  Checkout: {}", p.inline(&home.abbreviate(wt)));
             }
-            for prefix in candidates {
-                if let Ok(rel) = path.strip_prefix(&prefix) {
-                    if rel.as_os_str().is_empty() {
-                        return "~".to_string();
-                    }
-                    return format!("~/{}", rel.display());
-                }
+        }
+        if let Some(ref sess) = task.session {
+            if !sess.is_empty() {
+                let _ = writeln!(out, "  Session: {}", p.inline(&home.abbreviate(sess)));
+            }
+        }
+        if let Some(ref reason) = task.reason {
+            if !reason.is_empty() {
+                let _ = writeln!(out, "  {}", p.text(reason));
             }
         }
     }
-    path.display().to_string()
+    if !report.merging && report.tasks.is_empty() {
+        let _ = writeln!(out, "No active runs, merges or blocked tasks.");
+    }
 }
 
 #[derive(Debug)]

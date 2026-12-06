@@ -412,7 +412,7 @@ fn test_merge_ff_only_verify_signatures_watch_and_cleanup_cwd_guard() {
     assert!(err.contains("merge.ff=only"), "got: {err}");
     run_git(&repo_dir, &["config", "merge.ff", "true"]);
 
-    // 3. `status --watch` bounded loop renders ANSI clear + elapsed time!
+    // 3. `status --watch` bounded loop renders synchronized alt-screen frames without artificial header!
     let mut watch_out = Vec::new();
     let env = clean_env(&repo_dir);
     watch_status_loop(
@@ -424,12 +424,20 @@ fn test_merge_ff_only_verify_signatures_watch_and_cleanup_cwd_guard() {
     )
     .unwrap();
     let w_str = String::from_utf8_lossy(&watch_out);
-    assert!(w_str.contains("\x1b[H\x1b[2J") && w_str.contains("tasks status (watching"));
+    assert!(
+        w_str.starts_with("\x1b[?1049h\x1b[?25l")
+            && w_str.contains("\x1b[?2026h\x1b[H")
+            && w_str.contains("\x1b[K\x1b[J\x1b[?2026l")
+            && w_str.ends_with("\x1b[?25h\x1b[?1049l")
+            && w_str.contains("No active runs, merges or blocked tasks.")
+            && !w_str.contains("tasks status (watching"),
+        "unexpected watch output: {w_str:?}"
+    );
 
-    // Rejects `--json --watch` and non-TTY `--watch`!
+    // Rejects `--json --watch` (usage error exit code 2) and non-TTY `--watch`!
     let (code, _, err) = invoke_cli(&repo_dir, &["status", "--json", "--watch"], true);
-    assert_eq!(code, 1);
-    assert!(err.contains("cannot combine"));
+    assert_eq!(code, 2);
+    assert!(err.contains("mutually exclusive"), "got: {err}");
     let (code, _, err) = invoke_cli(&repo_dir, &["status", "--watch"], false);
     assert_eq!(code, 1);
     assert!(err.contains("interactive terminal"));

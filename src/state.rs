@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
@@ -254,6 +254,140 @@ pub fn probe_lock_held(path: &Path) -> Result<bool, LockError> {
 /// without creating the lock file or parent directory.
 pub fn probe_any_lock_held(path: &Path) -> Result<bool, LockError> {
     probe_lock_mode(path, libc::LOCK_EX)
+}
+
+const MAX_CACHED_LOCK_PROBES: usize = 128;
+
+struct CachedLockProbe {
+    file: File,
+    identity: FileIdentity,
+}
+
+/// Reuses read-only descriptors for repeated non-blocking shared lock probes
+/// against permanent lock inodes without creating files or holding locks
+/// between calls (matching Go `internal/state/probe.go`).
+#[derive(Default)]
+pub struct LockProbeCache {
+    entries: HashMap<PathBuf, CachedLockProbe>,
+}
+
+fn flock_nonblock(file: &File, mode: libc::c_int) -> Result<bool, LockError> {
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(false);
+        }
+        let err = std::io::Error::last_os_error();
+        let raw = err.raw_os_error().unwrap_or(0);
+        if raw == libc::EINTR {
+            continue;
+        }
+        if raw == libc::EWOULDBLOCK || raw == libc::EAGAIN {
+            return Ok(true);
+        }
+        return Err(LockError::Io(err.to_string()));
+    }
+}
+
+impl LockProbeCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn held(&mut self, path: &Path) -> Result<bool, LockError> {
+        if let Some(entry) = self.entries.get(path) {
+            let held = match flock_nonblock(&entry.file, libc::LOCK_SH) {
+                Ok(h) => h,
+                Err(e) => {
+                    self.entries.remove(path);
+                    return Err(e);
+                }
+            };
+            let actual = fs::symlink_metadata(path);
+            if !held {
+                unlock_flock(&entry.file);
+            }
+            match actual {
+                Ok(meta)
+                    if meta.file_type().is_file()
+                        && FileIdentity::from_metadata(&meta) == entry.identity =>
+                {
+                    return Ok(held);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.entries.remove(path);
+                    return Ok(false);
+                }
+                Err(e) => {
+                    self.entries.remove(path);
+                    return Err(LockError::Io(e.to_string()));
+                }
+                Ok(_) => {
+                    self.entries.remove(path);
+                }
+            }
+        }
+
+        let bytes = path.as_os_str().as_bytes();
+        let mut c_path = Vec::with_capacity(bytes.len() + 1);
+        c_path.extend_from_slice(bytes);
+        c_path.push(0);
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let fd = unsafe { libc::open(c_path.as_ptr().cast(), flags) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound
+                || err.raw_os_error() == Some(libc::ENOTDIR)
+            {
+                return Ok(false);
+            }
+            return Err(LockError::Io(format!(
+                "probe lock {}: {err}",
+                path.display()
+            )));
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        let meta = file.metadata().map_err(|e| LockError::Io(e.to_string()))?;
+        if !meta.file_type().is_file() {
+            return Err(LockError::Io(format!(
+                "lock probe requires a regular file: {}",
+                path.display()
+            )));
+        }
+        let identity = FileIdentity::from_metadata(&meta);
+        let held = flock_nonblock(&file, libc::LOCK_SH)?;
+        let actual = fs::symlink_metadata(path);
+        if !held {
+            unlock_flock(&file);
+        }
+        match actual {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(LockError::Io(e.to_string())),
+            Ok(actual_meta) => {
+                if !actual_meta.file_type().is_file()
+                    || FileIdentity::from_metadata(&actual_meta) != identity
+                {
+                    return Err(LockError::Io(format!(
+                        "lock identity changed during probe: {}",
+                        path.display()
+                    )));
+                }
+                if self.entries.len() < MAX_CACHED_LOCK_PROBES {
+                    self.entries
+                        .insert(path.to_path_buf(), CachedLockProbe { file, identity });
+                }
+                Ok(held)
+            }
+        }
+    }
+
+    pub fn prune(&mut self, keep: &HashSet<PathBuf>) {
+        self.entries.retain(|path, _| keep.contains(path));
+    }
+
+    pub fn close(&mut self) {
+        self.entries.clear();
+    }
 }
 
 /// Durable atomic write: writes temp file in target dir, `fsync`s file, renames,

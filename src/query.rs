@@ -541,3 +541,150 @@ pub fn format_utc_rfc3339(unix_secs: i64) -> String {
     let s = rem % 60;
     format!("{date}T{h:02}:{m:02}:{s:02}Z")
 }
+
+/// Format a `SystemTime` as UTC RFC3339Nano (matching Go's `time.RFC3339Nano`,
+/// omitting trailing fractional zeros and the decimal point when nanos == 0).
+pub fn format_utc_rfc3339_nano(t: std::time::SystemTime) -> String {
+    let (secs, nanos) = match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            let s = d.as_secs() as i64;
+            let ns = d.subsec_nanos();
+            if ns == 0 {
+                (-s, 0)
+            } else {
+                (-s - 1, 1_000_000_000 - ns)
+            }
+        }
+    };
+    let base = format_utc_rfc3339(secs);
+    if nanos == 0 {
+        return base;
+    }
+    let frac = format!("{nanos:09}");
+    let trimmed = frac.trim_end_matches('0');
+    format!("{}.{trimmed}Z", &base[..base.len() - 1])
+}
+
+/// Parse an RFC3339 / RFC3339Nano timestamp into a `SystemTime`.
+pub fn parse_rfc3339_system_time(s: &str) -> Option<std::time::SystemTime> {
+    let b = s.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let parse_u32 = |slice: &[u8]| -> Option<u32> {
+        if slice.is_empty() || !slice.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse::<u32>().ok()
+    };
+    let year = parse_u32(&b[0..4])? as i32;
+    let month = parse_u32(&b[5..7])?;
+    let day = parse_u32(&b[8..10])?;
+    let hour = parse_u32(&b[11..13])?;
+    let min = parse_u32(&b[14..16])?;
+    let sec = parse_u32(&b[17..19])?;
+    if hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let day_secs = ymd_to_unix(year, month, day)?;
+
+    let mut idx = 19;
+    let mut nanos: u32 = 0;
+    if idx < b.len() && b[idx] == b'.' {
+        idx += 1;
+        let frac_start = idx;
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        let frac_len = idx - frac_start;
+        if frac_len == 0 || frac_len > 9 {
+            return None;
+        }
+        let mut scaled = parse_u32(&b[frac_start..idx])?;
+        for _ in frac_len..9 {
+            scaled *= 10;
+        }
+        nanos = scaled;
+    }
+
+    let tz = &b[idx..];
+    let offset_secs: i64 = match tz {
+        [b'Z'] | [b'z'] => 0,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let tz_h = parse_u32(&[*h1, *h2])?;
+            let tz_m = parse_u32(&[*m1, *m2])?;
+            if tz_h > 23 || tz_m > 59 {
+                return None;
+            }
+            let mag = (tz_h as i64) * 3600 + (tz_m as i64) * 60;
+            if *sign == b'-' { -mag } else { mag }
+        }
+        _ => return None,
+    };
+
+    let unix_secs = day_secs
+        .checked_add((hour as i64) * 3600 + (min as i64) * 60 + (sec as i64))?
+        .checked_sub(offset_secs)?;
+    if unix_secs >= 0 {
+        std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(unix_secs as u64, nanos))
+    } else if nanos == 0 {
+        std::time::UNIX_EPOCH.checked_sub(std::time::Duration::new(unix_secs.unsigned_abs(), 0))
+    } else {
+        std::time::UNIX_EPOCH.checked_sub(std::time::Duration::new(
+            (unix_secs + 1).unsigned_abs(),
+            1_000_000_000 - nanos,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn rfc3339_nano_round_trips_and_handles_offsets() {
+        let t0 = parse_rfc3339_system_time("2026-04-01T10:00:00Z").unwrap();
+        assert_eq!(format_utc_rfc3339_nano(t0), "2026-04-01T10:00:00Z");
+
+        let t1 = parse_rfc3339_system_time("2026-04-01T10:00:00.5Z").unwrap();
+        assert_eq!(t1.duration_since(t0).unwrap(), Duration::from_millis(500));
+        assert_eq!(format_utc_rfc3339_nano(t1), "2026-04-01T10:00:00.5Z");
+
+        let t2 = parse_rfc3339_system_time("2026-04-01T10:00:00.123456789Z").unwrap();
+        assert_eq!(
+            t2.duration_since(t0).unwrap(),
+            Duration::from_nanos(123_456_789)
+        );
+        assert_eq!(
+            format_utc_rfc3339_nano(t2),
+            "2026-04-01T10:00:00.123456789Z"
+        );
+
+        let t_off = parse_rfc3339_system_time("2026-04-01T12:00:00+02:00").unwrap();
+        assert_eq!(t_off, t0);
+
+        let t_neg_off = parse_rfc3339_system_time("2026-04-01T05:30:00.25-04:30").unwrap();
+        assert_eq!(
+            t_neg_off.duration_since(t0).unwrap(),
+            Duration::from_millis(250)
+        );
+
+        let epoch = parse_rfc3339_system_time("1970-01-01T00:00:00Z").unwrap();
+        assert_eq!(epoch, UNIX_EPOCH);
+
+        assert!(parse_rfc3339_system_time("").is_none());
+        assert!(parse_rfc3339_system_time("2026-04-01").is_none());
+        assert!(parse_rfc3339_system_time("2026-04-01T10:00:00.Z").is_none());
+        assert!(parse_rfc3339_system_time("2026-04-01T10:00:00.1234567890Z").is_none());
+        assert!(parse_rfc3339_system_time("2026-04-01T24:00:00Z").is_none());
+    }
+}

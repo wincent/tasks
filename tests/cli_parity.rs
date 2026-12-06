@@ -353,6 +353,10 @@ fn test_program_status_config_gating_and_command_selection() {
     assert_eq!(code, 1);
     assert!(err.contains("TASKS_TERMINAL_STATUS"), "got: {err}");
 
+    // Hold run-1.lock to simulate a live running agent for watch status.
+    let run_lock_path = repo_state_dir(&opened.common_dir).join("run-1.lock");
+    let _live_run = StateLock::try_exclusive(&run_lock_path).unwrap();
+
     let mut watch_out = Vec::new();
     let mut status_err = Vec::new();
     let mut ps = ProgramStatus::new(true, "/tmp/tmux-1", "xterm-256color");
@@ -366,7 +370,7 @@ fn test_program_status_config_gating_and_command_selection() {
     )
     .unwrap();
     let status_text = String::from_utf8_lossy(&status_err);
-    // Task 1 has `_busy` lock held so it is active -> watch emits working then clear on exit!
+    // Task 1 has `_live_run` lock held so it is active -> watch emits working then clear on exit!
     assert!(
         status_text.contains("7501;state=working:") && status_text.contains("7501;state=clear:"),
         "watch_status_loop_with_status should emit working+clear; got: {status_text:?}"
@@ -952,8 +956,8 @@ fn test_status_read_only_merge_probe_full_json_paths_and_metadata() {
     )
     .unwrap();
 
-    // Hold `task-1.lock` to simulate live active run.
-    let live_lock = StateLock::try_exclusive(&state_dir.join("task-1.lock")).unwrap();
+    // Hold `run-1.lock` to simulate live active run.
+    let live_lock = StateLock::try_exclusive(&state_dir.join("run-1.lock")).unwrap();
     let (code, json_out, err) = invoke(
         &repo_dir,
         &["status", "--json"],
@@ -962,12 +966,17 @@ fn test_status_read_only_merge_probe_full_json_paths_and_metadata() {
     assert_eq!(code, 0, "{err}");
     let v: serde_json::Value = serde_json::from_str(&json_out).unwrap();
     let t0 = &v["tasks"][0];
-    assert_eq!(t0["id"], "ST-1");
+    assert_eq!(t0["number"], 1);
+    assert_eq!(t0["title"], "Status check");
     assert_eq!(t0["status"], "active");
     assert_eq!(t0["pid"], 42424);
     assert_eq!(t0["worktree"], wt1_canon.to_string_lossy().as_ref());
     assert_eq!(t0["session"], rec.session_file.as_str());
     assert_eq!(t0["reason"], "waiting on review");
+    assert!(
+        t0.get("id").is_none() && t0.get("activity").is_none(),
+        "status --json must match Go taskActivity schema without extra id/activity fields: {json_out}"
+    );
     assert!(
         !t0["worktree"].as_str().unwrap().starts_with("~/"),
         "status --json must not abbreviate ~ in worktree: {json_out}"
@@ -977,16 +986,23 @@ fn test_status_read_only_merge_probe_full_json_paths_and_metadata() {
         "status --json must not abbreviate ~ in session: {json_out}"
     );
 
-    // Human text output DOES abbreviate `$HOME` to `~/` and displays pid!
+    // Human text output DOES abbreviate `$HOME` to `~/` and uses Go multi-line layout!
     let (code, text_out, err) = invoke(&repo_dir, &["status"], CliOpts::non_tty(&fake_home));
     assert_eq!(code, 0, "{err}");
-    assert!(text_out.contains("active (pid 42424)"), "got: {text_out}");
     assert!(
-        text_out.contains("~/repo/.agent-worktrees/"),
+        text_out.contains("ST-1  active (pid 42424)  Status check\n"),
         "got: {text_out}"
     );
     assert!(
-        text_out.contains("~/.pi/agent/sessions/"),
+        text_out.contains("  Checkout: ~/repo/.agent-worktrees/"),
+        "got: {text_out}"
+    );
+    assert!(
+        text_out.contains("  Session: ~/.pi/agent/sessions/"),
+        "got: {text_out}"
+    );
+    assert!(
+        text_out.contains("  waiting on review\n"),
         "got: {text_out}"
     );
     drop(live_lock);

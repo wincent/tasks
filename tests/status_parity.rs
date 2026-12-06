@@ -1,0 +1,1243 @@
+use std::cell::Cell;
+use std::fs;
+use std::io::{Cursor, Read};
+use std::os::unix::fs::symlink;
+use std::os::unix::io::FromRawFd;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tasks::cli::workflow::{
+    HomeAbbreviator, StatusTaskEntry, TaskSessionRecord, WATCH_ENTER, WATCH_IDLE_POLL_INTERVAL,
+    WATCH_LEAVE, WATCH_POLL_INTERVAL, WatchError, WatchProgramStatus, WatchSnapshot,
+    WatchStateCollector, WatchWaitEvent, WatchedTask, build_status_report, describe_task_activity,
+    format_activity_duration, format_elapsed_duration, format_watch_frame, next_activity_step,
+    next_elapsed_step, next_watch_wait, prepare_pi_session, read_task_session, render_watch_lines,
+    run_lock_path, task_lock_path, watch_status_with_clock, write_task_session,
+};
+use tasks::cli::{CliContext, run_cli};
+use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+use tasks::query::format_utc_rfc3339_nano;
+use tasks::state::{StateLock, repo_state_dir};
+use tasks::store::{TaskStore, with_status};
+use tasks::tail::SessionActivity;
+use tasks::terminal::{Presentation, ProgramStatus, display_width, plain};
+use tasks::transactions::SignatureEnv;
+use tempfile::TempDir;
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("git invocation");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn clean_env(home: &Path) -> DiscoveryEnv {
+    DiscoveryEnv {
+        home: Some(home.to_path_buf()),
+        git_config_nosystem: true,
+        git_config_global: Some(home.join(".nonexistent-gitconfig")),
+        ..Default::default()
+    }
+}
+
+fn test_sig_env() -> SignatureEnv {
+    SignatureEnv {
+        author_name: Some("Tester".to_string()),
+        author_email: Some("tester@example.com".to_string()),
+        committer_name: Some("Tester".to_string()),
+        committer_email: Some("tester@example.com".to_string()),
+        fallback_unix_secs: 1_700_000_000,
+        ..Default::default()
+    }
+}
+
+fn init_tasks_repo(tmp: &TempDir, prefix: &str) -> PathBuf {
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("README.md"), "# Demo\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "initial"]);
+
+    let (code, _, err) = invoke(
+        &repo_dir,
+        &["init", "--prefix", prefix],
+        CliOpts::piped(tmp.path()),
+    );
+    assert_eq!(code, 0, "init failed: {err}");
+    fs::canonicalize(&repo_dir).unwrap()
+}
+
+struct CliOpts<'a> {
+    home: Option<&'a Path>,
+    xdg: Option<&'a Path>,
+    stdin_is_tty: bool,
+    stdout_is_tty: bool,
+    stderr_is_tty: bool,
+    stdout_columns: usize,
+    term: Option<&'a str>,
+    no_color: Option<&'a str>,
+    tmux: Option<&'a str>,
+    terminal_status_env: Option<&'a str>,
+}
+
+impl<'a> CliOpts<'a> {
+    fn piped(home: &'a Path) -> Self {
+        Self {
+            home: Some(home),
+            xdg: None,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stderr_is_tty: false,
+            stdout_columns: 0,
+            term: Some("xterm-256color"),
+            no_color: None,
+            tmux: None,
+            terminal_status_env: None,
+        }
+    }
+
+    fn styled_tty(home: &'a Path, cols: usize) -> Self {
+        Self {
+            home: Some(home),
+            xdg: None,
+            stdin_is_tty: true,
+            stdout_is_tty: true,
+            stderr_is_tty: true,
+            stdout_columns: cols,
+            term: Some("xterm-256color"),
+            no_color: None,
+            tmux: None,
+            terminal_status_env: None,
+        }
+    }
+}
+
+fn invoke(cwd: &Path, argv: &[&str], opts: CliOpts<'_>) -> (i32, String, String) {
+    let args: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+    let mut stdin = Cursor::new(Vec::<u8>::new());
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let env = DiscoveryEnv {
+        home: opts.home.map(Path::to_path_buf),
+        git_config_nosystem: true,
+        git_config_global: Some(opts.home.unwrap_or(cwd).join(".nonexistent-gitconfig")),
+        ..Default::default()
+    };
+    let mut ctx = CliContext {
+        cwd: cwd.to_path_buf(),
+        env,
+        sig_env: test_sig_env(),
+        xdg_config_home: opts.xdg.map(Path::to_path_buf),
+        stdin_is_tty: opts.stdin_is_tty,
+        stdout_is_tty: opts.stdout_is_tty,
+        stderr_is_tty: opts.stderr_is_tty,
+        stdout_columns: opts.stdout_columns,
+        stderr_columns: opts.stdout_columns,
+        tmux: opts.tmux.map(str::to_owned),
+        term: opts.term.map(str::to_owned),
+        no_color: opts.no_color.map(str::to_owned),
+        terminal_status_env: opts.terminal_status_env.map(str::to_owned),
+        stdin: Some(&mut stdin),
+        stdout: &mut stdout,
+        stderr: &mut stderr,
+    };
+    let code = run_cli(&args, &mut ctx);
+    (
+        code,
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    )
+}
+
+fn set_task_status(repo_dir: &Path, home: &Path, number: usize, status: &str) {
+    let env = clean_env(home);
+    let opened = open_fail_closed(repo_dir, &env, &OpenHooks::default()).unwrap();
+    let mut store = TaskStore::open(&opened, &env).unwrap();
+    let task = store.read(number).unwrap();
+    let updated = with_status(&task.content, status).unwrap();
+    let rel = store.relative_path(&task);
+    store
+        .commit_changes(
+            &[(&rel, updated.as_bytes())],
+            &[],
+            &format!("chore: set status {status}"),
+            &test_sig_env(),
+        )
+        .unwrap();
+}
+
+fn write_session_fixture(
+    state_dir: &Path,
+    number: usize,
+    worktree: &Path,
+    branch: &str,
+    started: SystemTime,
+    entries: &[String],
+) -> PathBuf {
+    let sessions_dir = state_dir.join("sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let id = format!("00000000-0000-4000-a000-{number:012}");
+    let session_file = sessions_dir.join(format!("{id}.jsonl"));
+    let header = serde_json::json!({
+        "type": "session",
+        "version": 3,
+        "id": id,
+        "cwd": worktree.to_string_lossy(),
+        "timestamp": format_utc_rfc3339_nano(started),
+    });
+    let mut content = format!("{}\n", serde_json::to_string(&header).unwrap());
+    for entry in entries {
+        content.push_str(entry);
+        content.push('\n');
+    }
+    fs::write(&session_file, content).unwrap();
+    let record = TaskSessionRecord {
+        worktree: worktree.to_string_lossy().into_owned(),
+        branch: branch.to_owned(),
+        session_id: Some(id),
+        session_file: session_file.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    write_task_session(state_dir, number, &record).unwrap();
+    session_file
+}
+
+fn open_pty_pair(cols: u16, rows: u16) -> (fs::File, fs::File) {
+    let mut master: libc::c_int = -1;
+    let mut slave: libc::c_int = -1;
+    let ws = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &ws as *const libc::winsize as *mut libc::winsize,
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
+    unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) }
+}
+
+#[test]
+fn test_home_abbreviator_matches_go_cases() {
+    for (home, path, want) in [
+        (
+            "/Users/alice",
+            "/Users/alice/code/tasks/.agent-worktrees/tasks-306",
+            "~/code/tasks/.agent-worktrees/tasks-306",
+        ),
+        (
+            "/Users/alice",
+            "/Users/alice/.pi/agent/sessions/dev.wincent.tasks/session.jsonl",
+            "~/.pi/agent/sessions/dev.wincent.tasks/session.jsonl",
+        ),
+        ("/Users/alice", "/Users/alice", "~"),
+        ("/Users/alice", "/Users/alice/", "~"),
+        ("/Users/alice/", "/Users/alice/checkout", "~/checkout"),
+        ("/Users/alice", "/Users/alice//checkout", "~/checkout"),
+        (
+            "/Users/alice",
+            "/Users/alice2/checkout",
+            "/Users/alice2/checkout",
+        ),
+        ("/Users/alice", "/tmp/checkout", "/tmp/checkout"),
+        ("", "/Users/alice/checkout", "/Users/alice/checkout"),
+        ("/", "/tmp/checkout", "/tmp/checkout"),
+        ("///", "/", "/"),
+        (
+            "relative/home",
+            "relative/home/checkout",
+            "relative/home/checkout",
+        ),
+    ] {
+        let abbr = HomeAbbreviator::new(Some(Path::new(home)));
+        assert_eq!(
+            abbr.abbreviate(path),
+            want,
+            "abbreviate({path:?}) with home {home:?}"
+        );
+    }
+
+    // Unset HOME leaves paths untouched.
+    assert_eq!(
+        HomeAbbreviator::new(None).abbreviate("/Users/alice/checkout"),
+        "/Users/alice/checkout"
+    );
+
+    // Symlinked home abbreviates both literal and resolved prefixes.
+    let tmp = TempDir::new().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let real_home = base.join("real-home");
+    fs::create_dir(&real_home).unwrap();
+    let link_home = base.join("link-home");
+    symlink(&real_home, &link_home).unwrap();
+
+    let abbr = HomeAbbreviator::new(Some(&link_home));
+    assert_eq!(
+        abbr.abbreviate(&link_home.join(".pi/session.jsonl").to_string_lossy()),
+        "~/.pi/session.jsonl"
+    );
+    assert_eq!(
+        abbr.abbreviate(&real_home.join("code/wt").to_string_lossy()),
+        "~/code/wt"
+    );
+    assert_eq!(abbr.abbreviate(&link_home.to_string_lossy()), "~");
+    assert_eq!(abbr.abbreviate(&real_home.to_string_lossy()), "~");
+    let sibling = base.join("real-home-other/wt");
+    assert_eq!(
+        abbr.abbreviate(&sibling.to_string_lossy()),
+        sibling.to_string_lossy()
+    );
+
+    // Symlinked home pointing to "/" is ignored.
+    let root_link = tmp.path().join("root-link");
+    symlink(Path::new("/"), &root_link).unwrap();
+    assert_eq!(
+        HomeAbbreviator::new(Some(&root_link)).abbreviate("/tmp/checkout"),
+        "/tmp/checkout"
+    );
+}
+
+#[test]
+fn test_task_session_record_start_finish_and_crashed_recovery() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let scope = tmp.path().join("repo");
+    let wt = tmp.path().join("wt-1");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&scope).unwrap();
+    fs::create_dir_all(&wt).unwrap();
+    fs::create_dir_all(&home).unwrap();
+
+    let t0 = UNIX_EPOCH + Duration::from_secs(1_775_037_600);
+    let mut rec = prepare_pi_session(
+        &state_dir,
+        &scope,
+        &wt,
+        "refs/heads/task/demo-1-a",
+        1,
+        Some(&home),
+    )
+    .unwrap();
+    assert!(rec.started_at.is_empty());
+    assert_eq!(rec.pid, None);
+    assert_eq!(rec.elapsed_ms, None);
+
+    // Run 1: 12.5 seconds.
+    rec.start_run(t0);
+    assert_eq!(rec.pid, Some(std::process::id()));
+    assert_eq!(rec.started_at, format_utc_rfc3339_nano(t0));
+    write_task_session(&state_dir, 1, &rec).unwrap();
+
+    let loaded = read_task_session(&state_dir, 1).unwrap().unwrap();
+    assert_eq!(loaded.pid, Some(std::process::id()));
+    assert_eq!(loaded.started_at, rec.started_at);
+
+    rec.finish_run(t0 + Duration::from_millis(12_500));
+    assert!(rec.started_at.is_empty());
+    assert_eq!(rec.pid, None);
+    assert_eq!(rec.elapsed_ms, Some(12_500));
+
+    // Run 2: 7.25 seconds -> accumulates to 19.75s.
+    rec.start_run(t0 + Duration::from_secs(20));
+    rec.finish_run(t0 + Duration::from_millis(27_250));
+    assert_eq!(rec.elapsed_ms, Some(19_750));
+    write_task_session(&state_dir, 1, &rec).unwrap();
+
+    // Run 3 crashes: started_at remains set, session has last activity 4.5s after start.
+    let crash_start = t0 + Duration::from_secs(30);
+    rec.start_run(crash_start);
+    write_task_session(&state_dir, 1, &rec).unwrap();
+    let act_ts = format_utc_rfc3339_nano(crash_start + Duration::from_millis(4_500));
+    let mut sess = fs::read_to_string(&rec.session_file).unwrap();
+    sess.push_str(&format!(
+        "{{\"type\":\"message\",\"timestamp\":\"{act_ts}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Working\"}}]}}}}\n"
+    ));
+    fs::write(&rec.session_file, sess).unwrap();
+
+    // Preparing session for rerun recovers crashed segment: 19_750 + 4_500 = 24_250ms.
+    let resumed = prepare_pi_session(
+        &state_dir,
+        &scope,
+        &wt,
+        "refs/heads/task/demo-1-a",
+        1,
+        Some(&home),
+    )
+    .unwrap();
+    assert_eq!(resumed.elapsed_ms, Some(24_250));
+    assert_eq!(resumed.session_file, rec.session_file);
+    assert_eq!(resumed.session_id, rec.session_id);
+}
+
+#[test]
+fn test_describe_activity_semantics_and_json_schema() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+
+    for title in [
+        "Live running task",
+        "Merging active task",
+        "Crashed active task",
+        "Done task merging",
+        "Legacy lock task",
+    ] {
+        let (code, _, err) = invoke(
+            &repo_dir,
+            &["create", title, "--body", "details"],
+            CliOpts::piped(tmp.path()),
+        );
+        assert_eq!(code, 0, "{err}");
+    }
+
+    set_task_status(&repo_dir, tmp.path(), 1, "active");
+    set_task_status(&repo_dir, tmp.path(), 2, "active");
+    set_task_status(&repo_dir, tmp.path(), 3, "active");
+    set_task_status(&repo_dir, tmp.path(), 4, "done");
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let _ = fs::remove_dir_all(&state_dir);
+
+    // Read-only probe when state_dir doesn't exist must not create it.
+    let store = TaskStore::open(&opened, &env).unwrap();
+    let initial = build_status_report(&opened, &env, &store).unwrap();
+    assert!(!state_dir.exists(), "status must not create state dir");
+    // Tasks 1, 2, 3 are `active` in git without locks -> reported as blocked!
+    assert_eq!(initial.tasks.len(), 3);
+    assert!(initial.tasks.iter().all(|t| t.status == "blocked"));
+
+    let t0 = UNIX_EPOCH + Duration::from_secs(1_775_037_600);
+    // Task 1: live run with run-1.lock held, PID & started_at set.
+    let sess1 = write_session_fixture(
+        &state_dir,
+        1,
+        &repo_dir,
+        "refs/heads/task/example-1-a",
+        t0,
+        &[],
+    );
+    let mut rec1 = read_task_session(&state_dir, 1).unwrap().unwrap();
+    rec1.started_at = format_utc_rfc3339_nano(t0);
+    rec1.pid = Some(98765);
+    write_task_session(&state_dir, 1, &rec1).unwrap();
+    let _run_lock1 = StateLock::try_exclusive(&run_lock_path(&state_dir, 1)).unwrap();
+
+    // Task 2: active in git, run-2.lock released, task-2.lock held (post-Pi merge), elapsed_ms=90s.
+    write_session_fixture(
+        &state_dir,
+        2,
+        &repo_dir,
+        "refs/heads/task/example-2-b",
+        t0,
+        &[],
+    );
+    let mut rec2 = read_task_session(&state_dir, 2).unwrap().unwrap();
+    rec2.set_elapsed_duration(Duration::from_secs(90));
+    write_task_session(&state_dir, 2, &rec2).unwrap();
+    let run_lock2 = StateLock::try_exclusive(&run_lock_path(&state_dir, 2)).unwrap();
+    drop(run_lock2);
+    let _task_lock2 = StateLock::try_exclusive(&task_lock_path(&state_dir, 2)).unwrap();
+
+    // Task 3: active in git, both locks released -> crashed -> blocked with stopped reason.
+    write_session_fixture(
+        &state_dir,
+        3,
+        &repo_dir,
+        "refs/heads/task/example-3-c",
+        t0,
+        &[],
+    );
+    let mut rec3 = read_task_session(&state_dir, 3).unwrap().unwrap();
+    rec3.set_elapsed_duration(Duration::from_secs(45));
+    write_task_session(&state_dir, 3, &rec3).unwrap();
+
+    // Task 4: done in git with task-4.lock held (e.g. `tasks merge 4`) -> stays done, excluded!
+    write_session_fixture(
+        &state_dir,
+        4,
+        &repo_dir,
+        "refs/heads/task/example-4-d",
+        t0,
+        &[],
+    );
+    let _task_lock4 = StateLock::try_exclusive(&task_lock_path(&state_dir, 4)).unwrap();
+
+    // Task 5: legacy claim with empty branch + task-5.lock held -> active without PID.
+    write_task_session(
+        &state_dir,
+        5,
+        &TaskSessionRecord {
+            worktree: repo_dir.to_string_lossy().into_owned(),
+            branch: String::new(),
+            pid: Some(55555),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _task_lock5 = StateLock::try_exclusive(&task_lock_path(&state_dir, 5)).unwrap();
+
+    // Direct describe_task_activity checks.
+    let d1 = describe_task_activity(&state_dir, &store.read(1).unwrap(), false).unwrap();
+    assert!(d1.live && d1.status == "active" && d1.pid == Some(98765));
+
+    let d2 = describe_task_activity(&state_dir, &store.read(2).unwrap(), false).unwrap();
+    assert!(!d2.live && d2.status == "active" && d2.pid.is_none() && d2.reason.is_none());
+
+    let d3 = describe_task_activity(&state_dir, &store.read(3).unwrap(), false).unwrap();
+    assert!(
+        !d3.live
+            && d3.status == "blocked"
+            && d3.reason.as_deref()
+                == Some("previous run stopped; run this task again to continue")
+    );
+
+    let d4 = describe_task_activity(&state_dir, &store.read(4).unwrap(), false).unwrap();
+    assert!(!d4.live && d4.status == "done");
+
+    let d5 = describe_task_activity(&state_dir, &store.read(5).unwrap(), false).unwrap();
+    assert!(d5.live && d5.status == "active" && d5.pid.is_none());
+
+    // `status --json` output matches Go taskActivity schema exactly.
+    let (code, json_out, err) =
+        invoke(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
+    assert_eq!(code, 0, "{err}");
+    let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(parsed["merging"], false);
+    let tasks = parsed["tasks"].as_array().unwrap();
+    let numbers: Vec<u64> = tasks
+        .iter()
+        .map(|t| t["number"].as_u64().unwrap())
+        .collect();
+    assert_eq!(numbers, vec![1, 2, 3, 5]);
+
+    // Verify exact field set for task 1 (no extra `id` or `activity` fields, unabbreviated paths).
+    let obj1 = tasks[0].as_object().unwrap();
+    assert_eq!(obj1.get("number").unwrap(), 1);
+    assert_eq!(obj1.get("title").unwrap(), "Live running task");
+    assert_eq!(obj1.get("status").unwrap(), "active");
+    assert_eq!(obj1.get("pid").unwrap(), 98765);
+    assert_eq!(
+        obj1.get("worktree").unwrap(),
+        repo_dir.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        obj1.get("session").unwrap(),
+        sess1.to_string_lossy().as_ref()
+    );
+    assert!(!obj1.contains_key("reason"));
+    assert!(!obj1.contains_key("id"));
+    assert!(!obj1.contains_key("activity"));
+
+    // Watch collector tracks ticking vs frozen elapsed properly.
+    let mut collector = WatchStateCollector::new(state_dir.clone());
+    let snap = collector.collect(Some(&store), None, t0 + Duration::from_secs(10));
+    assert_eq!(snap.tasks.len(), 4);
+    assert!(
+        snap.tasks[0].ticking
+            && snap.tasks[0].elapsed_at(t0 + Duration::from_secs(10)) == Duration::from_secs(10)
+    );
+    assert!(
+        !snap.tasks[1].ticking
+            && snap.tasks[1].has_elapsed
+            && snap.tasks[1].elapsed == Duration::from_secs(90)
+    );
+    assert!(
+        !snap.tasks[2].ticking
+            && snap.tasks[2].has_elapsed
+            && snap.tasks[2].elapsed == Duration::from_secs(45)
+    );
+    collector.close();
+}
+
+#[test]
+fn test_status_human_formatting_styled_piped_and_home_abbreviation() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+
+    // Idle state.
+    for cmd in ["status", "st"] {
+        let (code, out, err) = invoke(&repo_dir, &[cmd], CliOpts::piped(tmp.path()));
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, "No active runs, merges or blocked tasks.\n");
+    }
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+
+    // Merging-only state: piped vs styled TTY.
+    let merge_lock = StateLock::try_exclusive(&state_dir.join("merge.lock")).unwrap();
+    let (code, piped_merge, err) = invoke(&repo_dir, &["status"], CliOpts::piped(tmp.path()));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(piped_merge, "A local merge operation is in progress.\n");
+
+    let (code, styled_merge, err) =
+        invoke(&repo_dir, &["status"], CliOpts::styled_tty(tmp.path(), 80));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        styled_merge,
+        "🔄 \x1b[1;36mA local merge operation is in progress.\x1b[0m\n"
+    );
+    drop(merge_lock);
+
+    // Symlinked HOME + dirty control characters + sibling prefix.
+    let home_base = TempDir::new().unwrap();
+    let base = fs::canonicalize(home_base.path()).unwrap();
+    let real_home = base.join("home/alice");
+    fs::create_dir_all(&real_home).unwrap();
+    let link_home = base.join("home-link");
+    symlink(&real_home, &link_home).unwrap();
+
+    for title in ["Home paths", "Outside home"] {
+        let (code, _, err) = invoke(
+            &repo_dir,
+            &["create", title, "--body", "details"],
+            CliOpts::piped(tmp.path()),
+        );
+        assert_eq!(code, 0, "{err}");
+    }
+    set_task_status(&repo_dir, tmp.path(), 1, "blocked");
+    set_task_status(&repo_dir, tmp.path(), 2, "blocked");
+
+    let wt1 = real_home.join("code/tasks/.agent-worktrees/wt-1");
+    let sess1 = link_home.join(".pi/agent/sessions/s1.jsonl");
+    write_task_session(
+        &state_dir,
+        1,
+        &TaskSessionRecord {
+            worktree: wt1.to_string_lossy().into_owned(),
+            branch: "refs/heads/task/example-1".to_string(),
+            session_file: sess1.to_string_lossy().into_owned(),
+            reason: format!("kept {}", wt1.display()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let wt2 = base.join("home/alice2/wt-2");
+    let sess2 = base.join("other/s2.jsonl");
+    write_task_session(
+        &state_dir,
+        2,
+        &TaskSessionRecord {
+            worktree: wt2.to_string_lossy().into_owned(),
+            branch: "refs/heads/task/example-2".to_string(),
+            session_file: sess2.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let want_plain = format!(
+        "EXAMPLE-1  blocked  Home paths\n  Checkout: ~/code/tasks/.agent-worktrees/wt-1\n  Session: ~/.pi/agent/sessions/s1.jsonl\n  kept {}\nEXAMPLE-2  blocked  Outside home\n  Checkout: {}\n  Session: {}\n",
+        wt1.display(),
+        wt2.display(),
+        sess2.display()
+    );
+
+    for cmd in ["status", "st"] {
+        let (code, out, err) = invoke(&repo_dir, &[cmd], CliOpts::piped(&link_home));
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, want_plain);
+    }
+
+    // Styled TTY output has underline ID, yellow blocked, italic title.
+    let (code, styled_out, err) =
+        invoke(&repo_dir, &["status"], CliOpts::styled_tty(&link_home, 100));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        styled_out.contains(
+            "\x1b[4mEXAMPLE-1\x1b[0m  \x1b[33mblocked\x1b[0m  \x1b[3mHome paths\x1b[0m\n"
+        ),
+        "got: {styled_out:?}"
+    );
+    assert!(styled_out.contains("  Checkout: ~/code/tasks/.agent-worktrees/wt-1\n"));
+    assert!(styled_out.contains("  Session: ~/.pi/agent/sessions/s1.jsonl\n"));
+
+    // Unset HOME prints full paths.
+    let mut no_home = CliOpts::piped(&link_home);
+    no_home.home = None;
+    let (code, full_out, err) = invoke(&repo_dir, &["status"], no_home);
+    assert_eq!(code, 0, "{err}");
+    assert!(full_out.contains(&format!("  Checkout: {}\n", wt1.display())));
+    assert!(full_out.contains(&format!("  Session: {}\n", sess1.display())));
+
+    // Interactive TTY sanitizes control characters after home abbreviation.
+    write_task_session(
+        &state_dir,
+        1,
+        &TaskSessionRecord {
+            worktree: format!(
+                "{}/wt-\x1b]52;c;ZGF0YQ==\x07\u{9b}31m1\x1b[0m",
+                real_home.display()
+            ),
+            branch: "refs/heads/task/example-1".to_string(),
+            session_file: format!("{}/sess-\x1b]0;title\x1b\x1b\\.jsonl", link_home.display()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut dumb_tty = CliOpts::styled_tty(&link_home, 100);
+    dumb_tty.term = Some("dumb");
+    let (code, clean_tty, err) = invoke(&repo_dir, &["status"], dumb_tty);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        clean_tty.contains("  Checkout: ~/wt-1\n  Session: ~/sess-.jsonl\n"),
+        "got: {clean_tty:?}"
+    );
+}
+
+#[test]
+fn test_watch_duration_formatting_and_next_wait_alignment() {
+    for (ms, want_act, want_act_step_ms, want_elapsed, want_elapsed_step_ms) in [
+        (0u64, "0.0s", 100u64, "0s", 1000u64),
+        (50, "0.0s", 50, "0s", 950),
+        (99, "0.0s", 1, "0s", 901),
+        (100, "0.1s", 100, "0s", 900),
+        (1_400, "1.4s", 100, "1s", 600),
+        (1_500, "1.5s", 100, "1s", 500),
+        (1_540, "1.5s", 60, "1s", 460),
+        (29_900, "29.9s", 100, "29s", 100),
+        (29_999, "29.9s", 1, "29s", 1),
+        (30_000, "30s", 1000, "30s", 1000),
+        (30_250, "30s", 750, "30s", 750),
+        (30_999, "30s", 1, "30s", 1),
+        (31_000, "31s", 1000, "31s", 1000),
+        (119_000, "119s", 1000, "119s", 1000),
+        (119_999, "119s", 1, "119s", 1),
+        (120_000, "2m0s", 1000, "2m0s", 1000),
+        (125_400, "2m5s", 600, "2m5s", 600),
+        (59 * 60 * 1000 + 30_000, "59m30s", 1000, "59m30s", 1000),
+        (3600 * 1000, "1h0m0s", 1000, "1h0m0s", 1000),
+        (
+            3600 * 1000 + 5 * 60 * 1000 + 15_000,
+            "1h5m15s",
+            1000,
+            "1h5m15s",
+            1000,
+        ),
+    ] {
+        let d = Duration::from_millis(ms);
+        assert_eq!(format_activity_duration(d), want_act, "ms={ms}");
+        assert_eq!(
+            next_activity_step(d),
+            Duration::from_millis(want_act_step_ms),
+            "ms={ms}"
+        );
+        assert_eq!(format_elapsed_duration(d), want_elapsed, "ms={ms}");
+        assert_eq!(
+            next_elapsed_step(d),
+            Duration::from_millis(want_elapsed_step_ms),
+            "ms={ms}"
+        );
+    }
+
+    let now = UNIX_EPOCH + Duration::from_secs(1_775_037_900);
+
+    // Idle snapshot polls at 1s.
+    assert_eq!(
+        next_watch_wait(&WatchSnapshot::default(), now),
+        (WATCH_IDLE_POLL_INTERVAL, true)
+    );
+
+    // Active ticking task 100ms before next 1s boundary aligns to 100ms without re-polling.
+    let snap = WatchSnapshot {
+        tasks: vec![WatchedTask {
+            info: StatusTaskEntry {
+                number: 1,
+                title: "T".to_string(),
+                status: "active".to_string(),
+                pid: None,
+                worktree: None,
+                session: None,
+                reason: None,
+            },
+            activity: None,
+            elapsed: Duration::ZERO,
+            started_at: Some(now - Duration::from_millis(1_900)),
+            has_elapsed: true,
+            ticking: true,
+        }],
+        merging: false,
+        err: None,
+    };
+    assert_eq!(
+        next_watch_wait(&snap, now),
+        (Duration::from_millis(100), false)
+    );
+
+    // Active ticking task 500ms before next 1s boundary polls at 250ms.
+    let mut snap2 = snap.clone();
+    snap2.tasks[0].started_at = Some(now - Duration::from_millis(1_500));
+    assert_eq!(next_watch_wait(&snap2, now), (WATCH_POLL_INTERVAL, true));
+
+    // Frozen blocked task ignores elapsed boundary and polls at 250ms.
+    let mut snap3 = snap.clone();
+    snap3.tasks[0].info.status = "blocked".to_string();
+    snap3.tasks[0].elapsed = Duration::from_millis(1_900);
+    snap3.tasks[0].ticking = false;
+    assert_eq!(next_watch_wait(&snap3, now), (WATCH_POLL_INTERVAL, true));
+}
+
+#[test]
+fn test_render_watch_lines_ellipsization_styling_and_frame_format() {
+    let now = UNIX_EPOCH + Duration::from_secs(1_775_037_610);
+    let tmp = TempDir::new().unwrap();
+    let home = fs::canonicalize(tmp.path()).unwrap();
+
+    let snapshot = WatchSnapshot {
+        tasks: vec![WatchedTask {
+            info: StatusTaskEntry {
+                number: 100,
+                title: "A very long task title with \x1b[31mansi\x1b[0m and extra trailing words"
+                    .to_string(),
+                status: "active".to_string(),
+                pid: Some(4242),
+                worktree: Some(format!("{}/wt-\x1b]52;c;abc\x071", home.display())),
+                session: Some(format!("{}/.pi/sess.jsonl", home.display())),
+                reason: Some("line one\nline two".to_string()),
+            },
+            activity: Some(SessionActivity {
+                description: "Implemented EX-100 on branch `task/ex-100-492215883` in commit `deadbeef` with extra trailing words.".to_string(),
+                at_unix_secs: 1_775_037_608,
+                at: now - Duration::from_millis(1_500),
+            }),
+            elapsed: Duration::from_secs(60),
+            started_at: Some(now - Duration::from_secs(65)),
+            has_elapsed: true,
+            ticking: true,
+        }],
+        merging: true,
+        err: None,
+    };
+
+    let p = Presentation::new(true, None, Some("xterm-256color"), 60);
+    let abbr = HomeAbbreviator::new(Some(&home));
+    let lines = render_watch_lines(p, &abbr, "EX", 60, &snapshot, now);
+    assert_eq!(
+        lines[0],
+        "🔄 \x1b[1;36mA local merge operation is in progress.\x1b[0m"
+    );
+    assert!(
+        lines[1]
+            .starts_with("\x1b[4mEX-100\x1b[0m  \x1b[36mactive\x1b[0m (2m5s, pid 4242)  \x1b[3m")
+    );
+    assert!(
+        display_width(&plain(&lines[1])) <= 60,
+        "headline exceeded 60 cols: {:?}",
+        plain(&lines[1])
+    );
+    assert!(
+        plain(&lines[1]).ends_with('…'),
+        "expected ellipsized title: {:?}",
+        plain(&lines[1])
+    );
+    assert_eq!(lines[2], "  Checkout: ~/wt-1");
+    assert_eq!(lines[3], "  Session: ~/.pi/sess.jsonl");
+    assert!(lines[4].starts_with("  Last activity (1.5s): Implemented EX-100"));
+    assert!(lines[4].ends_with('…'));
+    assert!(
+        display_width(&lines[4]) <= 60,
+        "activity line exceeded 60 cols: {:?}",
+        lines[4]
+    );
+    assert_eq!(lines[5], "  line one");
+    assert_eq!(lines[6], "line two");
+
+    let frame = format_watch_frame(&lines);
+    assert!(frame.starts_with("\x1b[?2026h\x1b[H"));
+    assert!(frame.ends_with("\x1b[K\x1b[J\x1b[?2026l"));
+    assert!(!frame.contains("tasks status (watching"));
+}
+
+#[test]
+fn test_watch_status_with_clock_cadence_and_osc7501_transitions() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+    let (code, _, err) = invoke(
+        &repo_dir,
+        &["create", "Watched task", "--body", "details"],
+        CliOpts::piped(tmp.path()),
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+
+    let t0 = UNIX_EPOCH + Duration::from_secs(1_775_037_600);
+    let sess1 = write_session_fixture(
+        &state_dir,
+        1,
+        &repo_dir,
+        "refs/heads/task/example-1-a",
+        t0,
+        &[format!(
+            "{{\"type\":\"message\",\"timestamp\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"bash\",\"arguments\":{{\"command\":\"cargo test\"}}}}]}}}}",
+            format_utc_rfc3339_nano(t0)
+        )],
+    );
+    let mut rec = read_task_session(&state_dir, 1).unwrap().unwrap();
+    rec.started_at = format_utc_rfc3339_nano(t0);
+    rec.pid = Some(11111);
+    write_task_session(&state_dir, 1, &rec).unwrap();
+
+    let mut lock1 = Some(StateLock::try_exclusive(&run_lock_path(&state_dir, 1)).unwrap());
+
+    let now = Cell::new(t0 + Duration::from_millis(1_400));
+    let mut step = 0usize;
+    let mut waits = Vec::new();
+    let mut out = Vec::new();
+    let mut ps = ProgramStatus::new(true, "/tmp/tmux-1", "xterm-256color");
+
+    let pres = Presentation::new(true, Some("1"), Some("xterm-256color"), 100);
+    let res = watch_status_with_clock(
+        &repo_dir,
+        &env,
+        &mut out,
+        pres,
+        100,
+        Some(&mut ps),
+        || now.get(),
+        |d| {
+            waits.push(d);
+            step += 1;
+            match step {
+                1 => {
+                    // 1.4s -> 1.5s (100ms step).
+                    now.set(now.get() + d);
+                    WatchWaitEvent::Timeout
+                }
+                2 => {
+                    // Jump to 29.9s.
+                    now.set(t0 + Duration::from_millis(29_900));
+                    WatchWaitEvent::Timeout
+                }
+                3 => {
+                    // 29.9s -> 30.0s (100ms step).
+                    now.set(now.get() + d);
+                    WatchWaitEvent::Timeout
+                }
+                4..=6 => {
+                    // 30.25s, 30.50s, 30.75s: unchanged "30s" frame -> deduplicated!
+                    now.set(now.get() + d);
+                    WatchWaitEvent::Timeout
+                }
+                7 => {
+                    // Resize event forces redraw without polling.
+                    WatchWaitEvent::Resized
+                }
+                8 => {
+                    // Append finished tool result, then release run lock so task goes idle -> OSC 7501 done!
+                    let mut body = fs::read_to_string(&sess1).unwrap();
+                    body.push_str(&format!(
+                        "{{\"type\":\"message\",\"timestamp\":\"{}\",\"message\":{{\"role\":\"toolResult\",\"toolCallId\":\"c1\",\"toolName\":\"bash\",\"content\":\"ok\"}}}}\n",
+                        format_utc_rfc3339_nano(now.get())
+                    ));
+                    fs::write(&sess1, body).unwrap();
+                    lock1.take();
+                    now.set(now.get() + Duration::from_millis(300));
+                    WatchWaitEvent::Timeout
+                }
+                _ => WatchWaitEvent::Interrupted(libc::SIGINT),
+            }
+        },
+    );
+    assert_eq!(res, Err(WatchError::Interrupted(libc::SIGINT)));
+
+    // Verify adaptive waits: first three 100ms, next three 250ms, final idle 1000ms.
+    assert_eq!(waits[0], Duration::from_millis(100));
+    assert_eq!(waits[1], Duration::from_millis(100));
+    assert_eq!(waits[2], Duration::from_millis(100));
+    assert_eq!(waits[3], WATCH_POLL_INTERVAL);
+    assert_eq!(waits[4], WATCH_POLL_INTERVAL);
+    assert_eq!(waits[5], WATCH_POLL_INTERVAL);
+    assert_eq!(*waits.last().unwrap(), WATCH_IDLE_POLL_INTERVAL);
+
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.starts_with(WATCH_ENTER));
+    assert!(text.ends_with(WATCH_LEAVE));
+    assert!(text.contains("EXAMPLE-1  active (1s, pid 11111)  Watched task"));
+    assert!(text.contains("  Last activity (1.4s): running bash"));
+    assert!(text.contains("  Last activity (1.5s): running bash"));
+    assert!(text.contains("  Last activity (29.9s): running bash"));
+    assert!(text.contains("  Last activity (30s): running bash"));
+    assert!(text.contains("No active runs, merges or blocked tasks."));
+
+    // Verify OSC 7501 lifecycle: working -> done -> clear (and clear comes BEFORE WATCH_LEAVE).
+    let idx_working = text.find("7501;state=working:").expect("missing working");
+    let idx_done = text.find("7501;state=done:").expect("missing done");
+    let idx_clear = text.find("7501;state=clear:").expect("missing clear");
+    let idx_leave = text.rfind(WATCH_LEAVE).expect("missing leave");
+    assert!(idx_working < idx_done && idx_done < idx_clear && idx_clear < idx_leave);
+
+    // Direct WatchProgramStatus check: active -> blocked emits error.
+    let mut tracker = WatchProgramStatus::new();
+    let mut ps2 = ProgramStatus::new(true, "/tmp/tmux-1", "xterm-256color");
+    let mut osc_buf = Vec::new();
+    tracker.observe(
+        &WatchSnapshot {
+            tasks: vec![WatchedTask {
+                info: StatusTaskEntry {
+                    number: 7,
+                    title: "T7".to_string(),
+                    status: "active".to_string(),
+                    pid: None,
+                    worktree: None,
+                    session: None,
+                    reason: None,
+                },
+                activity: None,
+                elapsed: Duration::ZERO,
+                started_at: None,
+                has_elapsed: false,
+                ticking: false,
+            }],
+            merging: false,
+            err: None,
+        },
+        &mut ps2,
+        &mut osc_buf,
+    );
+    tracker.observe(
+        &WatchSnapshot {
+            tasks: vec![WatchedTask {
+                info: StatusTaskEntry {
+                    number: 7,
+                    title: "T7".to_string(),
+                    status: "blocked".to_string(),
+                    pid: None,
+                    worktree: None,
+                    session: None,
+                    reason: Some("failed".to_string()),
+                },
+                activity: None,
+                elapsed: Duration::ZERO,
+                started_at: None,
+                has_elapsed: false,
+                ticking: false,
+            }],
+            merging: false,
+            err: None,
+        },
+        &mut ps2,
+        &mut osc_buf,
+    );
+    tracker.close(&mut ps2, &mut osc_buf);
+    let osc_text = String::from_utf8(osc_buf).unwrap();
+    assert!(
+        osc_text.contains("7501;state=working:")
+            && osc_text.contains("7501;state=error:")
+            && osc_text.contains("7501;state=clear:"),
+        "expected working->error->clear, got: {osc_text:?}"
+    );
+}
+
+#[test]
+fn test_status_watch_validation_and_real_pty_sigint_clean_exit() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+
+    // Validation matrix for both `status` and `st`.
+    for cmd in ["status", "st"] {
+        let (code, _, err) = invoke(
+            &repo_dir,
+            &[cmd, "--json", "--watch"],
+            CliOpts::styled_tty(tmp.path(), 80),
+        );
+        assert_eq!(code, 2, "{cmd} --json --watch");
+        assert!(
+            err.contains("--json and --watch are mutually exclusive"),
+            "{err}"
+        );
+
+        // Piped.
+        let (code, _, err) = invoke(&repo_dir, &[cmd, "--watch"], CliOpts::piped(tmp.path()));
+        assert_eq!(code, 1);
+        assert!(err.contains("requires an interactive terminal"), "{err}");
+
+        // stdin not TTY.
+        let mut no_stdin_tty = CliOpts::styled_tty(tmp.path(), 80);
+        no_stdin_tty.stdin_is_tty = false;
+        let (code, _, err) = invoke(&repo_dir, &[cmd, "--watch"], no_stdin_tty);
+        assert_eq!(code, 1);
+        assert!(err.contains("requires an interactive terminal"), "{err}");
+
+        // stdout not TTY.
+        let mut no_stdout_tty = CliOpts::styled_tty(tmp.path(), 80);
+        no_stdout_tty.stdout_is_tty = false;
+        let (code, _, err) = invoke(&repo_dir, &[cmd, "--watch"], no_stdout_tty);
+        assert_eq!(code, 1);
+        assert!(err.contains("requires an interactive terminal"), "{err}");
+
+        // TERM=dumb.
+        let mut dumb = CliOpts::styled_tty(tmp.path(), 80);
+        dumb.term = Some("dumb");
+        let (code, _, err) = invoke(&repo_dir, &[cmd, "--watch"], dumb);
+        assert_eq!(code, 1);
+        assert!(err.contains("requires an interactive terminal"), "{err}");
+
+        // Help output mentions --watch and Ctrl-C.
+        let (code, help, err) = invoke(&repo_dir, &[cmd, "--help"], CliOpts::piped(tmp.path()));
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            help.contains("--watch") && help.contains("Ctrl-C"),
+            "{help}"
+        );
+    }
+
+    // Real PTY subprocess test: run compiled `tasks status --watch`, wait for first
+    // synchronized frame, send SIGINT, verify clean terminal restoration & exit 130.
+    let (code, _, err) = invoke(
+        &repo_dir,
+        &["create", "Live PTY task", "--body", "details"],
+        CliOpts::piped(tmp.path()),
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let fake_home = fs::canonicalize(tmp.path()).unwrap();
+    let env = clean_env(&fake_home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let now = SystemTime::now();
+    write_session_fixture(
+        &state_dir,
+        1,
+        &repo_dir,
+        "refs/heads/task/example-1-a",
+        now - Duration::from_secs(2),
+        &[format!(
+            "{{\"type\":\"message\",\"timestamp\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"read\"}}]}}}}",
+            format_utc_rfc3339_nano(now - Duration::from_secs(1))
+        )],
+    );
+    let mut rec = read_task_session(&state_dir, 1).unwrap().unwrap();
+    rec.started_at = format_utc_rfc3339_nano(now - Duration::from_secs(2));
+    rec.pid = Some(22222);
+    write_task_session(&state_dir, 1, &rec).unwrap();
+    let _live = StateLock::try_exclusive(&run_lock_path(&state_dir, 1)).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_tasks");
+    let xdg = tmp.path().join("xdg");
+    fs::create_dir_all(&xdg).unwrap();
+
+    let run_pty_watch = |extra_env: &[(&str, &str)]| -> (i32, String, String) {
+        let (mut master, slave) = open_pty_pair(100, 24);
+        let slave_out = slave.try_clone().unwrap();
+        let mut cmd = Command::new(bin);
+        cmd.args(["status", "--watch"])
+            .current_dir(&repo_dir)
+            .env("HOME", &fake_home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("TERM", "xterm-256color")
+            .env("TMUX", "/tmp/tmux-1,1,0")
+            .env_remove("NO_COLOR")
+            .env_remove("TASKS_TERMINAL_STATUS")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                fake_home.join(".nonexistent-gitconfig"),
+            )
+            .stdin(Stdio::from(slave))
+            .stdout(Stdio::from(slave_out))
+            .stderr(Stdio::piped());
+        for &(k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn tasks status --watch");
+        drop(cmd);
+
+        let child_pid = child.id() as libc::pid_t;
+        let reader = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut sent_sigint = false;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match master.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        captured.extend_from_slice(&buf[..n]);
+                        if !sent_sigint {
+                            let s = String::from_utf8_lossy(&captured);
+                            if s.contains("\x1b[?2026l") {
+                                sent_sigint = true;
+                                unsafe {
+                                    libc::kill(child_pid, libc::SIGINT);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+                if Instant::now() > deadline {
+                    unsafe {
+                        libc::kill(child_pid, libc::SIGKILL);
+                    }
+                    break;
+                }
+            }
+            String::from_utf8_lossy(&captured).into_owned()
+        });
+
+        let mut stderr_text = String::new();
+        if let Some(mut se) = child.stderr.take() {
+            let _ = se.read_to_string(&mut stderr_text);
+        }
+        let status = child.wait().expect("wait child");
+        let pty_out = reader.join().expect("join pty reader");
+        (status.code().unwrap_or(-1), pty_out, stderr_text)
+    };
+
+    // With TMUX + default terminal.status=true -> emits working + clear, restores alt-screen, exits 130.
+    let (code, pty_out, pty_err) = run_pty_watch(&[]);
+    assert_eq!(code, 128 + libc::SIGINT, "stderr={pty_err:?}");
+    assert!(pty_err.is_empty(), "unexpected stderr: {pty_err:?}");
+    assert!(
+        pty_out.starts_with(WATCH_ENTER),
+        "missing enter: {pty_out:?}"
+    );
+    assert!(pty_out.ends_with(WATCH_LEAVE), "missing leave: {pty_out:?}");
+    assert!(pty_out.contains("\x1b[?2026h\x1b[H"));
+    assert!(pty_out.contains("Live PTY task"));
+    assert!(pty_out.contains("  Checkout: ~/repo"));
+    assert!(pty_out.contains("  Last activity ("));
+    assert!(pty_out.contains("running read"));
+    assert!(
+        pty_out.contains("7501;state=working:") && pty_out.contains("7501;state=clear:"),
+        "expected OSC 7501 working+clear in PTY output: {pty_out:?}"
+    );
+
+    // With TASKS_TERMINAL_STATUS=off -> suppresses OSC 7501.
+    let (code, pty_off, pty_err) = run_pty_watch(&[("TASKS_TERMINAL_STATUS", "off")]);
+    assert_eq!(code, 128 + libc::SIGINT, "stderr={pty_err:?}");
+    assert!(
+        !pty_off.contains("7501"),
+        "expected no OSC 7501: {pty_off:?}"
+    );
+}

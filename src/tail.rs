@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::discovery::lexically_clean;
+use crate::query::parse_rfc3339_system_time;
 use crate::safe_fs::{FileIdentity, open_regular_file};
 use crate::terminal;
 
@@ -15,13 +16,14 @@ const HISTORY_LINES: usize = 40;
 pub struct SessionActivity {
     pub description: String,
     pub at_unix_secs: i64,
+    pub at: SystemTime,
 }
 
 #[derive(Debug, Clone)]
 struct PendingToolCall {
     id: String,
     name: String,
-    at: i64,
+    at: SystemTime,
 }
 
 pub fn validate_header(
@@ -93,6 +95,17 @@ impl ActivityTracker {
     }
 
     pub fn poll(&mut self, now_unix: i64) -> Result<Option<SessionActivity>, String> {
+        let now = if now_unix >= 0 {
+            UNIX_EPOCH + Duration::from_secs(now_unix as u64)
+        } else {
+            UNIX_EPOCH
+                .checked_sub(Duration::from_secs(now_unix.unsigned_abs()))
+                .unwrap_or(UNIX_EPOCH)
+        };
+        self.poll_at(now)
+    }
+
+    pub fn poll_at(&mut self, now: SystemTime) -> Result<Option<SessionActivity>, String> {
         let cur_meta = fs::symlink_metadata(&self.path).map_err(|e| e.to_string())?;
         if FileIdentity::from_metadata(&cur_meta) != self.identity {
             return Err("saved Pi session was replaced".to_string());
@@ -105,12 +118,7 @@ impl ActivityTracker {
         if open_meta.len() < self.offset {
             return Err("saved Pi session was truncated".to_string());
         }
-        let fallback = open_meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(now_unix);
+        let fallback = open_meta.modified().ok().unwrap_or(now);
 
         let mut buf = String::new();
         loop {
@@ -135,16 +143,26 @@ impl ActivityTracker {
         Ok(self.latest.clone())
     }
 
-    fn apply_line(&mut self, line: &str, fallback_ts: i64) {
+    fn apply_line(&mut self, line: &str, fallback_ts: SystemTime) {
         let Ok(val) = serde_json::from_str::<Value>(line) else {
             return;
         };
         let Some(obj) = val.as_object() else { return };
-        let at = parse_timestamp(obj.get("timestamp")).unwrap_or(fallback_ts);
+        let at = parse_timestamp(obj.get("timestamp"))
+            .or_else(|| {
+                obj.get("message")
+                    .and_then(Value::as_object)
+                    .and_then(|m| parse_timestamp(m.get("timestamp")))
+            })
+            .unwrap_or(fallback_ts);
         let entry_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
 
         match entry_type {
-            "session" => self.set("session started", at),
+            "session" => {
+                if self.latest.is_none() {
+                    self.set("session started", at);
+                }
+            }
             "model_change" => {
                 let model = obj
                     .get("modelId")
@@ -155,7 +173,47 @@ impl ActivityTracker {
                     at,
                 );
             }
-            "compaction" => self.set("compacted context", at),
+            "thinking_level_change" => {
+                let level = obj
+                    .get("thinkingLevel")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?");
+                self.set(
+                    &format!("Set thinking level to {}.", single_line_plain(level)),
+                    at,
+                );
+            }
+            "compaction" => {
+                self.calls.clear();
+                self.set("compacted context", at);
+            }
+            "branch_summary" => {
+                self.calls.clear();
+                let summary = obj
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(single_line_plain)
+                    .unwrap_or_default();
+                if !summary.is_empty() {
+                    self.set(&format!("Branch summary: {summary}"), at);
+                } else {
+                    self.set("Summarized branch.", at);
+                }
+            }
+            "custom_message" => {
+                if !is_displayed(obj.get("display")) {
+                    return;
+                }
+                let line = content_first_line(obj.get("content"));
+                if !line.is_empty() {
+                    self.set(&line, at);
+                } else if let Some(name) = obj.get("customType").and_then(Value::as_str) {
+                    let clean = single_line_plain(name);
+                    if !clean.is_empty() {
+                        self.set(&format!("Extension {clean}"), at);
+                    }
+                }
+            }
             "message" => {
                 let Some(msg) = obj.get("message").and_then(Value::as_object) else {
                     return;
@@ -172,13 +230,35 @@ impl ActivityTracker {
                         }
                     }
                     "assistant" => {
+                        self.calls.clear();
+                        if let Some(err_msg) = msg.get("errorMessage").and_then(Value::as_str) {
+                            let line = single_line_plain(err_msg);
+                            if !line.is_empty() {
+                                self.set(&format!("Error: {line}"), at);
+                                return;
+                            }
+                        }
+                        if let Some(stop) = msg.get("stopReason").and_then(Value::as_str) {
+                            if matches!(stop, "error" | "aborted" | "length") {
+                                self.set(&format!("Pi stopped: {stop}"), at);
+                                return;
+                            }
+                        }
                         self.apply_assistant_content(msg.get("content"), at);
                     }
                     "toolResult" => {
                         let call_id = msg.get("toolCallId").and_then(Value::as_str).unwrap_or("");
                         let name = msg.get("toolName").and_then(Value::as_str).unwrap_or("");
                         self.complete_tool_call(call_id, name);
-                        if self.calls.is_empty() {
+                        let is_err = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                        if is_err {
+                            let clean = single_line_plain(name);
+                            let label = if clean.is_empty() { "?" } else { &clean };
+                            self.set(
+                                &format!("{label} reported an error (see `tasks tail`)."),
+                                at,
+                            );
+                        } else if self.calls.is_empty() {
                             if !name.is_empty() {
                                 self.set(&format!("finished {}", single_line_plain(name)), at);
                             } else {
@@ -190,6 +270,43 @@ impl ActivityTracker {
                             self.set(&desc, earliest);
                         }
                     }
+                    "bashExecution" => {
+                        self.calls.clear();
+                        let exit_nonzero = msg
+                            .get("exitCode")
+                            .and_then(Value::as_i64)
+                            .is_some_and(|c| c != 0);
+                        let cancelled = msg
+                            .get("cancelled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if exit_nonzero || cancelled {
+                            self.set("bash reported an error (see `tasks tail`).", at);
+                        } else if let Some(cmd) = msg.get("command").and_then(Value::as_str) {
+                            let clean = single_line_plain(cmd);
+                            if !clean.is_empty() {
+                                self.set(&format!("Ran bash: {clean}"), at);
+                            } else {
+                                self.set("Finished bash.", at);
+                            }
+                        } else {
+                            self.set("Finished bash.", at);
+                        }
+                    }
+                    "custom" => {
+                        if !is_displayed(msg.get("display")) {
+                            return;
+                        }
+                        let line = content_first_line(msg.get("content"));
+                        if !line.is_empty() {
+                            self.set(&line, at);
+                        } else if let Some(name) = msg.get("customType").and_then(Value::as_str) {
+                            let clean = single_line_plain(name);
+                            if !clean.is_empty() {
+                                self.set(&format!("Extension {clean}"), at);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -197,7 +314,7 @@ impl ActivityTracker {
         }
     }
 
-    fn apply_assistant_content(&mut self, content: Option<&Value>, at: i64) {
+    fn apply_assistant_content(&mut self, content: Option<&Value>, at: SystemTime) {
         let Some(val) = content else { return };
         if let Some(s) = val.as_str() {
             let line = single_line_plain(s);
@@ -208,8 +325,9 @@ impl ActivityTracker {
         }
         let Some(blocks) = val.as_array() else { return };
         let mut saw_tool = false;
-        let mut last_text = String::new();
+        let mut first_text = String::new();
         let mut saw_thinking = false;
+        let mut saw_image = false;
 
         for block in blocks {
             let Some(b) = block.as_object() else { continue };
@@ -225,14 +343,17 @@ impl ActivityTracker {
                     saw_tool = true;
                 }
                 "text" => {
-                    if let Some(t) = b.get("text").and_then(Value::as_str) {
-                        let line = single_line_plain(t);
-                        if !line.is_empty() {
-                            last_text = line;
+                    if first_text.is_empty() {
+                        if let Some(t) = b.get("text").and_then(Value::as_str) {
+                            let line = single_line_plain(t);
+                            if !line.is_empty() {
+                                first_text = line;
+                            }
                         }
                     }
                 }
                 "thinking" => saw_thinking = true,
+                "image" => saw_image = true,
                 _ => {}
             }
         }
@@ -240,14 +361,19 @@ impl ActivityTracker {
             let desc = running_tools_desc(&self.calls);
             let earliest = self.calls[0].at;
             self.set(&desc, earliest);
-        } else if !last_text.is_empty() {
-            self.set(&last_text, at);
+        } else if !first_text.is_empty() {
+            self.set(&first_text, at);
         } else if saw_thinking {
             self.set("thinking", at);
+        } else if saw_image {
+            self.set("[image]", at);
         }
     }
 
     fn complete_tool_call(&mut self, call_id: &str, tool_name: &str) {
+        if self.calls.is_empty() {
+            return;
+        }
         if !call_id.is_empty() {
             if let Some(pos) = self.calls.iter().position(|c| c.id == call_id) {
                 self.calls.remove(pos);
@@ -257,25 +383,54 @@ impl ActivityTracker {
         if !tool_name.is_empty() {
             if let Some(pos) = self.calls.iter().position(|c| c.name == tool_name) {
                 self.calls.remove(pos);
+                return;
             }
         }
+        self.calls.remove(0);
     }
 
-    fn set(&mut self, description: &str, at: i64) {
+    fn set(&mut self, description: &str, at: SystemTime) {
+        if description.is_empty() {
+            return;
+        }
+        let at_unix_secs = match at.duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as i64,
+            Err(e) => -(e.duration().as_secs() as i64),
+        };
         self.latest = Some(SessionActivity {
             description: description.to_owned(),
-            at_unix_secs: at,
+            at_unix_secs,
+            at,
         });
     }
 }
 
-fn running_tools_desc(calls: &[PendingToolCall]) -> String {
-    let names: Vec<String> = calls.iter().map(|c| single_line_plain(&c.name)).collect();
-    if names.len() == 1 {
-        format!("running {}", names[0])
-    } else {
-        format!("running {}", names.join(", "))
+fn is_displayed(val: Option<&Value>) -> bool {
+    match val {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
     }
+}
+
+fn running_tools_desc(calls: &[PendingToolCall]) -> String {
+    let mut names: Vec<String> = Vec::with_capacity(calls.len());
+    for call in calls {
+        let name = single_line_plain(&call.name);
+        let label = if name.is_empty() {
+            "?".to_string()
+        } else {
+            name
+        };
+        if !names.contains(&label) {
+            names.push(label);
+        }
+    }
+    format!("running {}", names.join(", "))
 }
 
 fn content_first_line(content: Option<&Value>) -> String {
@@ -309,14 +464,36 @@ pub fn single_line_plain(s: &str) -> String {
     String::new()
 }
 
-fn parse_timestamp(val: Option<&Value>) -> Option<i64> {
+fn parse_timestamp(val: Option<&Value>) -> Option<SystemTime> {
     let v = val?;
     if let Some(n) = v.as_i64() {
-        return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+        if n <= 0 {
+            return None;
+        }
+        return if n > 10_000_000_000 {
+            UNIX_EPOCH.checked_add(Duration::from_millis(n as u64))
+        } else {
+            UNIX_EPOCH.checked_add(Duration::from_secs(n as u64))
+        };
+    }
+    if let Some(f) = v.as_f64() {
+        if f.is_finite() && f > 0.0 {
+            let n = f as u64;
+            return if n > 10_000_000_000 {
+                UNIX_EPOCH.checked_add(Duration::from_millis(n))
+            } else {
+                UNIX_EPOCH.checked_add(Duration::from_secs(n))
+            };
+        }
     }
     if let Some(s) = v.as_str() {
+        if let Some(t) = parse_rfc3339_system_time(s) {
+            return Some(t);
+        }
         if let Ok(parsed) = gix::date::parse(s, None) {
-            return Some(parsed.seconds);
+            if parsed.seconds >= 0 {
+                return UNIX_EPOCH.checked_add(Duration::from_secs(parsed.seconds as u64));
+            }
         }
     }
     None

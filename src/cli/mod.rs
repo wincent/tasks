@@ -33,10 +33,11 @@ use args::{
     parse_command_args,
 };
 use workflow::{
-    WorkflowError, abbreviate_home, apply_cleanup, build_status_report, checkout_use_lock_path,
-    describe_task_activity, edit_in_editor, find_cleanup_candidates, find_task_worktree,
-    launch_background_run, launch_parallel_runs, launch_pi, merge_task_with_presentation,
-    remove_editor_draft, task_branch_number, watch_status_loop_with_status,
+    HomeAbbreviator, WatchError, WorkflowError, apply_cleanup, build_status_report,
+    checkout_use_lock_path, describe_task_activity, edit_in_editor, find_cleanup_candidates,
+    find_task_worktree, launch_background_run, launch_parallel_runs, launch_pi,
+    merge_task_with_presentation, remove_editor_draft, render_status_report, task_branch_number,
+    watch_status_interactive,
 };
 
 pub const fn resolve_version<'a>(
@@ -276,6 +277,7 @@ fn dispatch(name: &str, args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(
         "show" => cmd_show(args, ctx),
         "sh" => cmd_sh(args, ctx),
         "merge" => cmd_merge(args, ctx),
+        "status" | "st" => cmd_status(args, ctx),
         "pi" => cmd_pi_or_run(args, ctx, true),
         "run" => cmd_pi_or_run(args, ctx, false),
         "go" => cmd_go(args, ctx),
@@ -321,7 +323,6 @@ fn dispatch_command(name: &str, args: &ParsedArgs, ctx: &mut CliContext<'_>) -> 
         "unarchive" => cmd_archive(args, ctx, false),
         "store" => cmd_store(args, ctx),
         "worktree" => cmd_worktree(args, ctx),
-        "status" | "st" => cmd_status(args, ctx),
         "tail" => cmd_tail(args, ctx),
         "cleanup" => cmd_cleanup(args, ctx),
         _ => Err(format!("unknown command: {name}")),
@@ -1239,25 +1240,36 @@ fn cmd_sh(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
     }
 }
 
-fn cmd_status(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
-    if args.flag("--json") && args.flag("--watch") {
-        return Err("cannot combine --json and --watch".to_string());
-    }
+fn cmd_status(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
     if args.flag("--watch") {
         if !ctx.stdin_is_tty || !ctx.stdout_is_tty || ctx.term.as_deref() == Some("dumb") {
-            return Err("tasks status --watch requires an interactive terminal".to_string());
+            return Err(CommandError::Message(
+                "`tasks status --watch` requires an interactive terminal".to_string(),
+            ));
         }
         let user_cfg = load_user_config(ctx.xdg_config_home.as_deref(), ctx.env.home.as_deref())?;
         let terminal_status = resolve_terminal_status(&user_cfg, ctx)?;
-        let mut prog_status = make_program_status(terminal_status, ctx);
-        return watch_status_loop_with_status(
+        let mut prog_status = if terminal_status {
+            Some(ProgramStatus::new(
+                ctx.stdout_is_tty,
+                ctx.tmux.as_deref().unwrap_or(""),
+                ctx.term.as_deref().unwrap_or(""),
+            ))
+        } else {
+            None
+        };
+        let pres = ctx.stdout_presentation();
+        return watch_status_interactive(
             &ctx.cwd,
             &ctx.env,
             ctx.stdout,
-            std::time::Duration::from_millis(500),
-            None,
-            Some((&mut prog_status, ctx.stderr)),
-        );
+            pres,
+            prog_status.as_mut(),
+        )
+        .map_err(|e| match e {
+            WatchError::Interrupted(sig) => CommandError::Interrupted(sig),
+            WatchError::Message(msg) => CommandError::Message(msg),
+        });
     }
     let opened = open_repo(ctx)?;
     let store = TaskStore::open(&opened, &ctx.env)?;
@@ -1267,35 +1279,13 @@ fn cmd_status(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String>
         let _ = writeln!(ctx.stdout, "{json}");
         return Ok(());
     }
-    if report.merging {
-        let _ = writeln!(ctx.stdout, "Merge in progress.");
-    }
-    if report.tasks.is_empty() {
-        let _ = writeln!(ctx.stdout, "No active or blocked tasks.");
-        return Ok(());
-    }
-    for t in &report.tasks {
-        let status_disp = match t.pid {
-            Some(pid) => format!("{} (pid {pid})", t.status),
-            None => t.status.clone(),
-        };
-        let mut line = format!("{}\t{}\t{}", t.id, status_disp, ctx.sanitize(&t.title));
-        if let Some(ref wt) = t.worktree {
-            let abbr = abbreviate_home(Path::new(wt), ctx.env.home.as_deref());
-            line.push_str(&format!("\t{}", ctx.sanitize(&abbr)));
-        }
-        if let Some(ref sess) = t.session {
-            let abbr = abbreviate_home(Path::new(sess), ctx.env.home.as_deref());
-            line.push_str(&format!("\t{}", ctx.sanitize(&abbr)));
-        }
-        if let Some(ref act) = t.activity {
-            line.push_str(&format!("\t{}", ctx.sanitize(act)));
-        }
-        if let Some(ref reason) = t.reason {
-            line.push_str(&format!("\t{}", ctx.sanitize(reason)));
-        }
-        let _ = writeln!(ctx.stdout, "{line}");
-    }
+    let pres = ctx.stdout_presentation();
+    let home = if report.tasks.is_empty() {
+        HomeAbbreviator::default()
+    } else {
+        HomeAbbreviator::new(ctx.env.home.as_deref())
+    };
+    render_status_report(ctx.stdout, &report, &store.config.prefix, pres, &home);
     Ok(())
 }
 

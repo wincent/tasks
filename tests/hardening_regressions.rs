@@ -10,7 +10,7 @@ use std::thread;
 use gix::objs::tree::{Entry as TreeEntryObj, EntryKind};
 use gix::prelude::Write as ObjWrite;
 use tasks::cli::workflow::{
-    TaskSessionRecord, apply_cleanup, build_status_report, default_task_worktree_dir,
+    TaskSessionRecord, WatchStateCollector, apply_cleanup, default_task_worktree_dir,
     ensure_task_worktree, find_cleanup_candidates, find_task_worktree, merge_task,
     planned_worktree_parent, prepare_pi_session,
 };
@@ -1659,18 +1659,27 @@ fn build_status_report_rejects_symlink_fifo_and_invalid_session_headers() {
         fs::write(state_dir.join("claim-1.json"), bytes).unwrap();
     };
 
+    let mut collector = WatchStateCollector::new(state_dir.clone());
+    let now = std::time::SystemTime::now();
+
     // 1. Positive control: valid regular session file with matching header reports activity.
-    let report = build_status_report(&opened, &env, &store).unwrap();
-    assert_eq!(report.tasks.len(), 1);
-    assert_eq!(report.tasks[0].activity.as_deref(), Some("running bash"));
+    let snap = collector.collect(Some(&store), None, now);
+    assert_eq!(snap.tasks.len(), 1);
+    assert_eq!(
+        snap.tasks[0]
+            .activity
+            .as_ref()
+            .map(|a| a.description.as_str()),
+        Some("running bash")
+    );
 
     // 2. Symlinked session file is rejected (O_NOFOLLOW).
     let link_session = tmp.path().join("link-session.jsonl");
     symlink(&valid_session, &link_session).unwrap();
     write_claim(&link_session, Some(&session_id));
-    let report = build_status_report(&opened, &env, &store).unwrap();
+    let snap = collector.collect(Some(&store), None, now);
     assert_eq!(
-        report.tasks[0].activity, None,
+        snap.tasks[0].activity, None,
         "symlinked session file must not be followed"
     );
 
@@ -1681,9 +1690,9 @@ fn build_status_report_rejects_symlink_fifo_and_invalid_session_headers() {
     let rc = unsafe { libc::mkfifo(c_fifo.as_ptr().cast(), 0o600) };
     assert_eq!(rc, 0, "mkfifo failed");
     write_claim(&fifo_session, Some(&session_id));
-    let report = build_status_report(&opened, &env, &store).unwrap();
+    let snap = collector.collect(Some(&store), None, now);
     assert_eq!(
-        report.tasks[0].activity, None,
+        snap.tasks[0].activity, None,
         "FIFO session file must be rejected without blocking"
     );
 
@@ -1698,9 +1707,9 @@ fn build_status_report_rejects_symlink_fifo_and_invalid_session_headers() {
     )
     .unwrap();
     write_claim(&wrong_wt_session, Some(&session_id));
-    let report = build_status_report(&opened, &env, &store).unwrap();
+    let snap = collector.collect(Some(&store), None, now);
     assert_eq!(
-        report.tasks[0].activity, None,
+        snap.tasks[0].activity, None,
         "session for another worktree must be rejected"
     );
 
@@ -1715,9 +1724,9 @@ fn build_status_report_rejects_symlink_fifo_and_invalid_session_headers() {
     )
     .unwrap();
     write_claim(&wrong_id_session, Some(&session_id));
-    let report = build_status_report(&opened, &env, &store).unwrap();
+    let snap = collector.collect(Some(&store), None, now);
     assert_eq!(
-        report.tasks[0].activity, None,
+        snap.tasks[0].activity, None,
         "session with mismatched session_id must be rejected"
     );
 
@@ -1725,11 +1734,12 @@ fn build_status_report_rejects_symlink_fifo_and_invalid_session_headers() {
     let no_header_session = tmp.path().join("no-header.jsonl");
     fs::write(&no_header_session, activity_line).unwrap();
     write_claim(&no_header_session, Some(&session_id));
-    let report = build_status_report(&opened, &env, &store).unwrap();
+    let snap = collector.collect(Some(&store), None, now);
     assert_eq!(
-        report.tasks[0].activity, None,
+        snap.tasks[0].activity, None,
         "session file missing valid header must be rejected"
     );
+    collector.close();
 }
 
 #[test]
