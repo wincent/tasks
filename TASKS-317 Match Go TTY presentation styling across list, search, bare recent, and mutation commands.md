@@ -1,0 +1,18 @@
+# TASKS-317: Match Go TTY presentation styling across list, search, bare recent, and mutation commands
+
+Status: open
+Topic: rust
+
+## Description
+
+Bring interactive TTY output styling in src/cli/mod.rs and src/cli/workflow.rs to parity with Go main (internal/cli/render.go, internal/cli/command_listing.go, internal/cli/command_recent.go):
+
+1. **Task ID, status, and title styling:**
+   - Render task IDs underlined (`\x1b[4m`) and task titles in italics (`\x1b[3m`) on styled TTYs (respecting `NO_COLOR` and `TERM=dumb`, keeping exact tab-separated plain output when stdout is piped).
+   - Match Go's status color palette: `active` = cyan (`36`), `blocked` = yellow (`33`), `done`/`merged` = green (`32`), `closed` = dim (`2`), `open` = default.
+2. **Listing, search, and bare recent output:**
+   - Match Go's aligned TTY formatting for `tasks list`, `tasks search`, and bare `tasks` recent tasks (including dim `(archived)` suffix, empty-state hints when no open tasks exist, and `--verbose` checkout/session lines).
+3. **Mutation, run, and merge headlines:**
+   - Match Go's `taskResult` (`✅ Created: <underlined ID> <italic title>`, `ℹ️ Unchanged: ...`), `printTaskHeadline` (width-aware ellipsizing with `…` that never splits grapheme clusters), and `printMergeConflict` (`🚫 ...`).
+
+Verify with bin/check-format, bin/vet, bin/test, and side-by-side TTY visual comparisons against ./go/tasks-go.
