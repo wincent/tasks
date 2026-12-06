@@ -1,6 +1,6 @@
 # TASKS-317: Match Go TTY presentation styling across list, search, bare recent, and mutation commands
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -27,3 +27,7 @@ Also update `merge_task` and `launch_pi` completion headlines in `src/cli/workfl
 - Merging start (stderr): `🔄 Merging <underlined ID> (<italic ellipsized title>) into local <topic>...` (`Merging` bold cyan `1;36`).
 - Merge complete (stdout): `✅ <underlined ID> (<italic ellipsized title>) merged into local <topic>.` (`merged into local <topic>.` bold green `1;32`) — replacing the current plain `Merged <ID> into <topic> (<sha>)`.
 - Run/pi outcomes: `✅ ... ready for review.`, `✅ ... closed without changes.`, `ℹ️ ... remains <status> without new changes.`.
+
+## Merged (2026-12-06T20:47:05Z)
+
+Merged into `rust` at `d1adc0557da047fd051f1e9d843d9282fad1635d`.
