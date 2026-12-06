@@ -1,6 +1,6 @@
 # TASKS-315: Preserve glow colors and default wrap width in tasks show
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -12,3 +12,7 @@ Fix TTY glow invocation in cmd_show (src/cli/mod.rs:483-498) to match Go main's 
 3. **Preserve failure diagnostics and fallback:** If glow is not on PATH, print sanitized Markdown directly; if glow runs and exits non-zero, emit a sanitized warning to stderr (`tasks: glow failed (...); showing raw Markdown`) and fall back to printing the sanitized Markdown (preserving cancellation behavior if interrupted).
 
 Verify with bin/check-format, bin/vet, bin/test, and a test verifying glow receives stdin without -w and inherits stdout (or falls back cleanly when glow fails/is missing).
+
+## Merged (2026-12-06T14:34:58Z)
+
+Merged into `rust` at `5d78e0ff4fc2e7af4820651e0fa335f6da93d3a7`.
