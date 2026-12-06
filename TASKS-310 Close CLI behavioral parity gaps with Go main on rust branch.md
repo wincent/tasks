@@ -1,6 +1,6 @@
 # TASKS-310: Close CLI behavioral parity gaps with Go main on rust branch
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
