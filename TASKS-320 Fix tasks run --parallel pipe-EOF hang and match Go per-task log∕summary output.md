@@ -1,6 +1,6 @@
 # TASKS-320: Fix tasks run --parallel pipe-EOF hang and match Go per-task log/summary output
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
