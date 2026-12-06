@@ -1,6 +1,6 @@
 # TASKS-316: Bring tasks status and tasks status --watch output and behavior to parity with Go main
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
