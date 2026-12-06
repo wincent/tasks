@@ -1,9 +1,11 @@
-use std::fs::{File, Metadata};
-use std::io::{self, Read};
+use std::fmt::Write as _;
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::FromRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAX_CONFIG_BYTES: u64 = 8 << 20; // 8 MiB (matches configurationParseCacheBytes)
 pub const MAX_COMMONDIR_BYTES: u64 = 64 << 10; // 64 KiB
@@ -124,4 +126,53 @@ pub fn path_owned_by_current_user(path: &Path) -> io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+fn random_temp_suffix() -> io::Result<String> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut bytes = [0u8; 16];
+    let mut f = File::open("/dev/urandom")?;
+    f.read_exact(&mut bytes)?;
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut suffix = String::with_capacity(32 + 1 + 20);
+    for b in bytes {
+        let _ = write!(&mut suffix, "{b:02x}");
+    }
+    let _ = write!(&mut suffix, "-{seq}");
+    Ok(suffix)
+}
+
+/// Create a private (`0o700`) temporary directory under `parent` with a
+/// collision-safe random + monotonic counter suffix, retrying on `AlreadyExists`.
+pub fn create_private_temp_dir(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let suffix = random_temp_suffix()?;
+        let dir = parent.join(format!("{prefix}{pid}-{suffix}"));
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to create unique temporary directory",
+    ))
+}
+
+/// Create a new private (`0o600`) file using `O_CREAT | O_EXCL` (`create_new`)
+/// and write `data` into it.
+pub fn write_private_new_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    if let Err(err) = file.write_all(data) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
 }
