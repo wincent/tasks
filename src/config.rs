@@ -626,8 +626,61 @@ fn parse_hex_escape(s: &str, width: usize) -> Result<char, String> {
     if s.len() < width {
         return Err("incomplete hex escape sequence in double-quoted scalar".to_string());
     }
+    if !s.as_bytes()[..width].iter().all(u8::is_ascii_hexdigit) {
+        return Err("invalid hex escape sequence in double-quoted scalar".to_string());
+    }
     let v = u32::from_str_radix(&s[..width], 16)
         .map_err(|_| "invalid hex escape sequence in double-quoted scalar".to_string())?;
     char::from_u32(v)
         .ok_or_else(|| "invalid Unicode code point in double-quoted scalar".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hex_escape_rejects_non_ascii_utf8_without_panicking() {
+        for (input, width) in [
+            ("€", 2),    // 3-byte UTF-8: byte index 2 is mid-char
+            ("é", 2),    // 2-byte UTF-8
+            ("aé", 2),   // ASCII hex digit followed by multibyte char
+            ("€€", 4),   // 4-byte boundary inside second '€'
+            ("12éa", 4), // non-ASCII in \u escape
+            ("€€€", 8),  // 8-byte boundary inside third '€'
+            ("+1", 2),   // sign accepted by from_str_radix but not a hex digit
+        ] {
+            let err = parse_hex_escape(input, width).unwrap_err();
+            assert!(
+                err.contains("invalid hex escape sequence"),
+                "unexpected error for ({input:?}, {width}): {err}"
+            );
+        }
+
+        // Valid hex escapes still succeed.
+        assert_eq!(parse_hex_escape("41zz", 2).unwrap(), 'A');
+        assert_eq!(parse_hex_escape("0042zz", 4).unwrap(), 'B');
+        assert_eq!(parse_hex_escape("00000043", 8).unwrap(), 'C');
+    }
+
+    #[test]
+    fn parse_user_config_rejects_malformed_non_ascii_hex_escapes() {
+        for bad in [
+            "models:\n  aliases:\n    fast: \"\\x€\"\n",
+            "models:\n  aliases:\n    fast: \"\\xaé\"\n",
+            "models:\n  aliases:\n    fast: \"\\u€€\"\n",
+            "models:\n  aliases:\n    fast: \"\\U€€€\"\n",
+            "models:\n  aliases:\n    fast: \"\\x+1\"\n",
+        ] {
+            let err = parse_user_config(bad.as_bytes()).unwrap_err();
+            assert!(
+                err.contains("invalid hex escape sequence"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+
+        let ok = parse_user_config(b"models:\n  aliases:\n    fast: \"\\x41\\u0042\\U00000043\"\n")
+            .unwrap();
+        assert_eq!(ok.model_aliases["fast"], "ABC");
+    }
 }

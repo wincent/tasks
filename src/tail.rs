@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::discovery::lexically_clean;
-use crate::safe_fs::FileIdentity;
+use crate::safe_fs::{FileIdentity, open_regular_file};
 use crate::terminal;
 
 const HISTORY_LINES: usize = 40;
@@ -360,17 +360,18 @@ pub fn render_entry(val: &Value, color: bool) -> Option<String> {
                 "user" => paint("[user]", "1;34"),
                 "assistant" => paint("[assistant]", "1;32"),
                 "toolResult" => {
-                    let name = msg
-                        .get("toolName")
-                        .and_then(Value::as_str)
-                        .unwrap_or("tool");
+                    let name = terminal::plain(
+                        msg.get("toolName")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool"),
+                    );
                     let is_err = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
                     paint(
                         &format!("[tool:{name}]"),
                         if is_err { "1;31" } else { "33" },
                     )
                 }
-                other => paint(&format!("[{other}]"), "2"),
+                other => paint(&format!("[{}]", terminal::plain(other)), "2"),
             };
             let body = render_content(msg.get("content"), color);
             if body.is_empty() {
@@ -406,7 +407,7 @@ fn render_content(content: Option<&Value>, color: bool) -> String {
                 }
             }
             "toolCall" => {
-                let name = b.get("name").and_then(Value::as_str).unwrap_or("?");
+                let name = terminal::plain(b.get("name").and_then(Value::as_str).unwrap_or("?"));
                 let detail = b
                     .get("arguments")
                     .and_then(Value::as_object)
@@ -475,8 +476,8 @@ pub fn tail_session_file(
     follow: bool,
     max_polls: Option<usize>,
 ) -> Result<(), String> {
-    let file = File::open(path).map_err(|e| format!("open session {}: {e}", path.display()))?;
-    let meta = file.metadata().map_err(|e| e.to_string())?;
+    let (file, meta) = open_regular_file(path, true)
+        .map_err(|e| format!("open session {}: {e}", path.display()))?;
     let identity = FileIdentity::from_metadata(&meta);
     let mut reader = BufReader::with_capacity(64 * 1024, file);
 
@@ -571,4 +572,147 @@ pub fn now_unix_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn make_fifo(path: &Path) {
+        let mut c = path.as_os_str().as_bytes().to_vec();
+        c.push(0);
+        let rc = unsafe { libc::mkfifo(c.as_ptr().cast(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed for {}", path.display());
+    }
+
+    #[test]
+    fn render_entry_sanitizes_tool_name_unknown_role_and_tool_call_name() {
+        // 1. toolResult toolName with CSI, OSC, and 8-bit C1 sequences
+        let tool_result = json!({
+            "type": "message",
+            "message": {
+                "role": "toolResult",
+                "toolName": "\x1b]0;pwned\x07\x1b[31mba\u{9b}2Jsh\x1b[0m",
+                "content": "ok"
+            }
+        });
+        assert_eq!(
+            render_entry(&tool_result, false).as_deref(),
+            Some("[tool:bash] ok")
+        );
+        assert_eq!(
+            render_entry(&tool_result, true).as_deref(),
+            Some("\x1b[33m[tool:bash]\x1b[0m ok")
+        );
+
+        // 2. Unknown role name with OSC ST and CSI sequences
+        let unknown_role = json!({
+            "type": "message",
+            "message": {
+                "role": "\x1b]52;c;evil\x1b\\sys\x1b[2Jtem",
+                "content": "hello"
+            }
+        });
+        assert_eq!(
+            render_entry(&unknown_role, false).as_deref(),
+            Some("[system] hello")
+        );
+        assert_eq!(
+            render_entry(&unknown_role, true).as_deref(),
+            Some("\x1b[2m[system]\x1b[0m hello")
+        );
+
+        // 3. toolCall name with CSI, OSC, and C1 sequences (with and without arguments)
+        let tool_call_with_arg = json!({
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [{
+                    "type": "toolCall",
+                    "name": "\x1b]0;title\x07\x1b[1mread\u{9b}K",
+                    "arguments": { "path": "\x1b[31mCargo.toml\x1b[0m" }
+                }]
+            }
+        });
+        assert_eq!(
+            render_entry(&tool_call_with_arg, false).as_deref(),
+            Some("[assistant] call read: Cargo.toml")
+        );
+
+        let tool_call_no_arg = json!({
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [{
+                    "type": "toolCall",
+                    "name": "\x1b[31mba\x1b]8;;https://evil\x07sh"
+                }]
+            }
+        });
+        assert_eq!(
+            render_entry(&tool_call_no_arg, false).as_deref(),
+            Some("[assistant] call bash")
+        );
+    }
+
+    #[test]
+    fn tail_session_file_rejects_symlink_and_fifo() {
+        let tmp = TempDir::new().unwrap();
+        let wt = tmp.path().join("wt");
+        fs::create_dir(&wt).unwrap();
+
+        let real_session = tmp.path().join("real.jsonl");
+        let header = format!(
+            "{{\"type\":\"session\",\"id\":\"s-1\",\"cwd\":\"{}\"}}\n",
+            wt.display()
+        );
+        let msg = "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n";
+        fs::write(&real_session, format!("{header}{msg}")).unwrap();
+
+        // Symlink to a valid session file must be rejected (O_NOFOLLOW).
+        let link_session = tmp.path().join("link.jsonl");
+        symlink(&real_session, &link_session).unwrap();
+        let mut out = Vec::new();
+        let err = tail_session_file(
+            &link_session,
+            &wt,
+            Some("s-1"),
+            &mut out,
+            false,
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("not a regular file"),
+            "expected symlink rejection, got: {err}"
+        );
+        assert!(out.is_empty());
+
+        // FIFO must be rejected immediately without blocking (O_NONBLOCK + fstat).
+        let fifo_session = tmp.path().join("pipe.jsonl");
+        make_fifo(&fifo_session);
+        let mut out = Vec::new();
+        let err = tail_session_file(
+            &fifo_session,
+            &wt,
+            Some("s-1"),
+            &mut out,
+            false,
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("not a regular file"),
+            "expected FIFO rejection, got: {err}"
+        );
+        assert!(out.is_empty());
+    }
 }
