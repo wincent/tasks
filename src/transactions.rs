@@ -426,8 +426,12 @@ impl RefTransaction {
             )))
             .prepare(
                 [edit],
-                gix::lock::acquire::Fail::Immediately,
-                gix::lock::acquire::Fail::Immediately,
+                gix::lock::acquire::Fail::AfterDurationWithBackoff(std::time::Duration::from_secs(
+                    5,
+                )),
+                gix::lock::acquire::Fail::AfterDurationWithBackoff(std::time::Duration::from_secs(
+                    5,
+                )),
             )
             .map_err(|e| RefTxError::Publication(e.to_string()))?;
 

@@ -523,34 +523,88 @@ pub fn launch_background_run(
     Ok(child.id())
 }
 
-/// Run multiple task numbers concurrently in separate worker threads, each with
-/// its own worktree and session, while merges serialize on `merge.lock`.
+/// Run multiple task numbers concurrently by spawning one isolated `tasks run <N>`
+/// child process per task (matching Go `main:internal/cli/parallel.go` — avoids
+/// multi-threaded `fork()` + `setsid()` deadlocks and streams output live).
 #[allow(clippy::too_many_arguments)]
 pub fn launch_parallel_runs(
     cwd: &Path,
-    env: &DiscoveryEnv,
-    user_cfg: &UserConfig,
+    _env: &DiscoveryEnv,
+    _user_cfg: &UserConfig,
     numbers: &[usize],
     model_opt: Option<&str>,
     prompt_opt: Option<&str>,
     no_merge: bool,
-    sig_env: &SignatureEnv,
+    _sig_env: &SignatureEnv,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let results: Vec<(usize, Result<String, String>)> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(numbers.len());
-        for &n in numbers {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+
+    let exe = std::env::current_exe().map_err(|e| format!("locate tasks executable: {e}"))?;
+    let mut children = Vec::with_capacity(numbers.len());
+
+    for &n in numbers {
+        let mut cmd = Command::new(&exe);
+        cmd.current_dir(cwd).arg("run").arg(n.to_string());
+        if let Some(m) = model_opt {
+            cmd.arg("--model").arg(m);
+        }
+        if let Some(p) = prompt_opt {
+            cmd.arg("--prompt").arg(p);
+        }
+        if no_merge {
+            cmd.arg("--no-merge");
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("spawn parallel worker for task {n}: {e}"))?;
+        let _ = writeln!(out, "Started task {n} (pid {})", child.id());
+        children.push((n, child));
+    }
+    let _ = out.flush();
+
+    let out_lock = Arc::new(Mutex::new(()));
+    let results: Vec<(usize, Result<(), String>)> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(children.len());
+        for (n, mut child) in children {
+            let out_lock = Arc::clone(&out_lock);
             handles.push((
                 n,
-                s.spawn(move || -> Result<String, String> {
-                    let opened = open_fail_closed(cwd, env, &OpenHooks::default())?;
-                    let mut store = TaskStore::open(&opened, env)?;
-                    let mut buf = Vec::new();
-                    launch_pi(
-                        &opened, env, &mut store, user_cfg, n, false, model_opt, prompt_opt, None,
-                        no_merge, sig_env, &mut buf,
-                    )?;
-                    Ok(String::from_utf8_lossy(&buf).into_owned())
+                s.spawn(move || -> Result<(), String> {
+                    if let Some(stdout) = child.stdout.take() {
+                        let mut reader = BufReader::new(stdout);
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) => break,
+                                Ok(_) => {
+                                    let _guard = out_lock.lock();
+                                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                                    println!("[{n}] {trimmed}");
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    let status = child
+                        .wait()
+                        .map_err(|e| format!("wait for task {n}: {e}"))?;
+                    if status.success() {
+                        Ok(())
+                    } else {
+                        let code = status
+                            .code()
+                            .or_else(|| status.signal().map(|sig| 128 + sig))
+                            .unwrap_or(1);
+                        Err(format!("exited with status {code}"))
+                    }
                 }),
             ));
         }
@@ -559,7 +613,7 @@ pub fn launch_parallel_runs(
             .map(|(n, h)| {
                 let res = h
                     .join()
-                    .unwrap_or_else(|_| Err(format!("worker thread panicked for task {n}")));
+                    .unwrap_or_else(|_| Err(format!("worker monitor panicked for task {n}")));
                 (n, res)
             })
             .collect()
@@ -567,13 +621,8 @@ pub fn launch_parallel_runs(
 
     let mut failures = Vec::new();
     for (n, res) in results {
-        match res {
-            Ok(msg) => {
-                if !msg.is_empty() {
-                    let _ = write!(out, "{msg}");
-                }
-            }
-            Err(e) => failures.push(format!("task {n}: {e}")),
+        if let Err(e) = res {
+            failures.push(format!("task {n}: {e}"));
         }
     }
     if !failures.is_empty() {
