@@ -1,6 +1,6 @@
 # TASKS-309: Sanitize Pi session JSONL output, harden session opens, and fix non-ASCII hex escapes in config.rs
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
