@@ -23,3 +23,7 @@ Match Go main's tasks status and tasks status --watch implementation (internal/c
    - Integrate OSC 7501 `watchProgramStatus` transitions (working while tasks/merge active, done/clear when idle, respecting `terminal.status` and `TASKS_TERMINAL_STATUS`).
 
 4. **Tests:** Add tests covering `status --json` schema (unabbreviated paths, PID/session/reason fields), human-readable formatting with `~` abbreviation, and `status --watch` frame rendering, adaptive elapsed/activity formatting, and OSC 7501 transitions. Verify with bin/check-format, bin/vet, and bin/test.
+
+## Comment (2026-12-06T14:32:29Z)
+
+Note: in `tasks status --watch`, ellipsize both the task title and the `Last activity (<age>): <desc>` line to `terminal::columns_fd` (matching `renderWatchLines` in Go `main:internal/cli/status_watch.go`), and abbreviate the runtime `$HOME` directory (not a hardcoded path).
