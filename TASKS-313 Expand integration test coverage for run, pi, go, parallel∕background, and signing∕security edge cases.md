@@ -1,6 +1,6 @@
 # TASKS-313: Expand integration test coverage for run, pi, go, parallel/background, and signing/security edge cases
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -12,3 +12,7 @@ Close the remaining high-risk test coverage gaps identified in the Rust port rev
 3. **Signing & security edge cases:** Test SSH -Overify-time under a non-UTC TZ, EACCES on gpg.ssh.revocationFile, raw extract_commit_signature roundtrips with -0000 timestamps and extra headers (encoding/mergetag), live validate_index_format_file rejection on split/sparse indexes, and parse_user_config rejection of non-ASCII hex escapes without panicking.
 
 Verify with bin/check-format, bin/vet, and bin/test.
+
+## Merged (2026-12-06T21:48:24Z)
+
+Merged into `rust` at `f0f39247115964496a401c828c50dad4f5a61e18`.
