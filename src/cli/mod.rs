@@ -1,9 +1,13 @@
 pub mod args;
 pub mod workflow;
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use crate::config::load_user_config;
 use crate::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed};
@@ -161,19 +165,39 @@ pub fn run_cli(argv: &[String], ctx: &mut CliContext<'_>) -> i32 {
 
     let result = dispatch(spec.name, &parsed, ctx);
     if track_status {
-        prog_status.finish(ctx.stderr, result.is_ok(), false);
+        let cancelled = matches!(result, Err(CommandError::Interrupted(_)));
+        prog_status.finish(ctx.stderr, result.is_ok(), cancelled);
     }
 
     match result {
         Ok(()) => 0,
-        Err(e) => {
+        Err(CommandError::Message(e)) => {
             let _ = writeln!(ctx.stderr, "tasks: {}", terminal::plain(&e));
             1
         }
+        Err(CommandError::Interrupted(sig)) => 128 + sig,
     }
 }
 
-fn dispatch(name: &str, args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
+enum CommandError {
+    Message(String),
+    Interrupted(i32),
+}
+
+impl From<String> for CommandError {
+    fn from(msg: String) -> Self {
+        Self::Message(msg)
+    }
+}
+
+fn dispatch(name: &str, args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
+    if name == "show" {
+        return cmd_show(args, ctx);
+    }
+    dispatch_command(name, args, ctx).map_err(CommandError::Message)
+}
+
+fn dispatch_command(name: &str, args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
     match name {
         "version" => {
             let _ = writeln!(ctx.stdout, "{VERSION}");
@@ -202,7 +226,6 @@ fn dispatch(name: &str, args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(
             let pattern = args.positional[0].clone();
             cmd_list(args, ctx, Some(&pattern))
         }
-        "show" => cmd_show(args, ctx),
         "check" => cmd_check(ctx),
         "create" => cmd_create(args, ctx),
         "comment" => cmd_note(args, ctx, false),
@@ -464,7 +487,106 @@ fn cmd_list(
     Ok(())
 }
 
-fn cmd_show(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
+fn find_executable_in_path(name: &str, path_env: Option<&OsStr>, cwd: &Path) -> Option<PathBuf> {
+    let path_env = path_env?;
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = if dir.is_absolute() {
+            dir.join(name)
+        } else {
+            cwd.join(dir).join(name)
+        };
+        if let Ok(meta) = fs::metadata(&candidate) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn render_markdown(content: &str, raw: bool, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
+    if raw || !ctx.stdout_is_tty {
+        let _ = write!(ctx.stdout, "{content}");
+        return Ok(());
+    }
+
+    let sanitized = terminal::plain(content);
+    if let Some(glow) =
+        find_executable_in_path("glow", std::env::var_os("PATH").as_deref(), &ctx.cwd)
+    {
+        let _ = ctx.stdout.flush();
+        let _ = ctx.stderr.flush();
+        let mut cmd = Command::new(&glow);
+        cmd.arg("-")
+            .current_dir(&ctx.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let write_err = child
+                    .stdin
+                    .take()
+                    .and_then(|mut stdin| stdin.write_all(sanitized.as_bytes()).err())
+                    .filter(|e| e.kind() != io::ErrorKind::BrokenPipe);
+
+                match child.wait() {
+                    Ok(status) => {
+                        if status.success() && write_err.is_none() {
+                            return Ok(());
+                        }
+                        if let Some(sig) = status.signal() {
+                            if sig == libc::SIGINT || sig == libc::SIGTERM {
+                                return Err(CommandError::Interrupted(sig));
+                            }
+                        }
+                        let detail = if !status.success() {
+                            if let Some(code) = status.code() {
+                                format!("exit status {code}")
+                            } else if let Some(sig) = status.signal() {
+                                format!("signal {sig}")
+                            } else {
+                                "unknown error".to_string()
+                            }
+                        } else if let Some(err) = write_err {
+                            err.to_string()
+                        } else {
+                            "unknown error".to_string()
+                        };
+                        let _ = writeln!(
+                            ctx.stderr,
+                            "tasks: glow failed ({}); showing raw Markdown",
+                            terminal::plain(&detail)
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(
+                            ctx.stderr,
+                            "tasks: glow failed ({}); showing raw Markdown",
+                            terminal::plain(&e.to_string())
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    ctx.stderr,
+                    "tasks: glow failed ({}); showing raw Markdown",
+                    terminal::plain(&e.to_string())
+                );
+            }
+        }
+    }
+
+    let _ = write!(ctx.stdout, "{sanitized}");
+    Ok(())
+}
+
+fn cmd_show(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
     let opened = open_repo(ctx)?;
     let store = TaskStore::open(&opened, &ctx.env)?;
     let task = if let Some(raw) = args.positional.first() {
@@ -478,26 +600,7 @@ fn cmd_show(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
             .ok_or_else(|| "no active tasks found".to_string())?
     };
 
-    if args.flag("--raw") || !ctx.stdout_is_tty {
-        let _ = write!(ctx.stdout, "{}", task.content);
-        return Ok(());
-    }
-    let sanitized = terminal::plain(&task.content);
-    let cols = terminal::columns_fd(libc::STDOUT_FILENO);
-    let mut glow_args = vec!["glow".to_string()];
-    if cols > 0 {
-        glow_args.push("-w".to_string());
-        glow_args.push(cols.to_string());
-    }
-    glow_args.push("-".to_string());
-    let glow_res =
-        crate::process::run_captured(&glow_args, None, None, Some(sanitized.as_bytes()), false);
-    if glow_res.code == 0 && glow_res.err.is_none() && !glow_res.stdout.is_empty() {
-        let _ = ctx.stdout.write_all(&glow_res.stdout);
-    } else {
-        let _ = write!(ctx.stdout, "{sanitized}");
-    }
-    Ok(())
+    render_markdown(&task.content, args.flag("--raw"), ctx)
 }
 
 fn cmd_check(ctx: &mut CliContext<'_>) -> Result<(), String> {
