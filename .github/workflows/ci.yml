@@ -25,11 +25,17 @@ jobs:
           gh extension install github/gh-actions-lock --pin v0.5.0
           gh actions-lock --verify
 
-      - name: Configure Rust toolchain
+      - name: Install Rust toolchain
+        env:
+          RUST_TOOLCHAIN: '1.100.1'
         run: |
-          rustup component add clippy rustfmt
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --component rustfmt --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
           rustc --version
           cargo --version
+          cargo clippy --version
+          cargo fmt --version
 
       - run: bin/test
       - run: bin/vet

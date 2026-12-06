@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::discovery::{ConfigRecord, expand_config_path, parse_git_bool};
 use crate::process::{format_failure, run_captured};
-use crate::safe_fs::read_bounded_regular_file;
+use crate::safe_fs::{create_private_temp_dir, read_bounded_regular_file, write_private_new_file};
 use crate::worktrees::ActorSignature;
 
 const MAX_SSH_SIG_BYTES: u64 = 64 << 10;
@@ -136,15 +136,23 @@ pub fn parse_signing_policy(
 }
 
 fn split_git_cmdline(value: &str) -> Result<Vec<String>, String> {
+    fn push_word(args: &mut Vec<String>, word: &mut Vec<u8>) -> Result<(), String> {
+        let raw = std::mem::take(word);
+        let decoded = String::from_utf8(raw)
+            .map_err(|_| "defaultKeyCommand produced invalid UTF-8 argument".to_string())?;
+        args.push(decoded);
+        Ok(())
+    }
+
     let mut args = Vec::new();
-    let mut word = String::new();
+    let mut word: Vec<u8> = Vec::new();
     let mut quote: Option<u8> = None;
     let bytes = value.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i];
         if quote.is_none() && matches!(c, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c) {
-            args.push(std::mem::take(&mut word));
+            push_word(&mut args, &mut word)?;
             while i + 1 < bytes.len()
                 && matches!(bytes[i + 1], b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
             {
@@ -163,14 +171,14 @@ fn split_git_cmdline(value: &str) -> Result<Vec<String>, String> {
                 }
                 ch = bytes[i];
             }
-            word.push(ch as char);
+            word.push(ch);
         }
         i += 1;
     }
     if quote.is_some() {
         return Err("defaultKeyCommand has unclosed quote".to_string());
     }
-    args.push(word);
+    push_word(&mut args, &mut word)?;
     if args[0].is_empty() {
         return Err("defaultKeyCommand has empty executable".to_string());
     }
@@ -230,13 +238,13 @@ pub fn sign_payload(
             let (lit, is_lit) = literal_ssh_key(&key);
             let key_path = if is_lit {
                 let p = tmp_dir.join("key");
-                fs::write(&p, lit).map_err(|e| e.to_string())?;
+                write_private_new_file(&p, lit.as_bytes()).map_err(|e| e.to_string())?;
                 p
             } else {
                 expand_config_path(&key, home)?
             };
             let payload_path = tmp_dir.join("payload");
-            fs::write(&payload_path, payload).map_err(|e| e.to_string())?;
+            write_private_new_file(&payload_path, payload).map_err(|e| e.to_string())?;
             let mut args = vec![
                 program,
                 "-Y".into(),
@@ -300,7 +308,7 @@ pub fn verify_merge_signature(
     let tmp_dir = make_temp_sig_dir()?;
     let res = (|| -> Result<(), String> {
         let sig_path = tmp_dir.join("signature");
-        fs::write(&sig_path, signature).map_err(|e| e.to_string())?;
+        write_private_new_file(&sig_path, signature).map_err(|e| e.to_string())?;
         if format == "ssh" {
             return verify_ssh_signature(policy, payload, &sig_path, dir, diag_out);
         }
@@ -404,7 +412,7 @@ fn commit_verify_time_arg(payload: &[u8]) -> Result<Option<String>, String> {
         let h = rem / 3600;
         let m = (rem % 3600) / 60;
         let s = rem % 60;
-        return Ok(Some(format!("-Overify-time={date}{h:02}{m:02}{s:02}")));
+        return Ok(Some(format!("-Overify-time={date}{h:02}{m:02}{s:02}Z")));
     }
     Err("signed commit has invalid committer timestamp".to_string())
 }
@@ -453,7 +461,13 @@ fn verify_ssh_signature(
         } else {
             dir.join(&revocation)
         };
-        if fs::metadata(&rev_path).is_err() {
+        if let Err(err) = fs::metadata(&rev_path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!(
+                    "stat ssh signing revocation file {}: {err}",
+                    rev_path.display()
+                ));
+            }
             if let Some(w) = diag_out {
                 let _ = writeln!(
                     w,
@@ -565,13 +579,56 @@ fn is_valid_base64(s: &str) -> bool {
 }
 
 fn make_temp_sig_dir() -> Result<PathBuf, String> {
-    let base = std::env::temp_dir();
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = base.join(format!("task-signature-{pid}-{nanos}"));
-    fs::create_dir(&dir).map_err(|e| format!("create signature tempdir: {e}"))?;
-    Ok(dir)
+    create_private_temp_dir(&std::env::temp_dir(), "task-signature-")
+        .map_err(|e| format!("create signature tempdir: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn commit_verify_time_arg_formats_utc_with_z_suffix() {
+        let payload = b"tree 0000000000000000000000000000000000000000\n\
+committer Alice <alice@example.invalid> 1717245000 -0700\n\nmsg\n";
+        // 1717245000 == 2024-06-01T12:30:00Z
+        assert_eq!(
+            commit_verify_time_arg(payload).unwrap(),
+            Some("-Overify-time=20240601123000Z".to_string())
+        );
+
+        let epoch0 = b"tree 0000000000000000000000000000000000000000\n\
+committer Alice <alice@example.invalid> 0 +0000\n\nmsg\n";
+        assert_eq!(commit_verify_time_arg(epoch0).unwrap(), None);
+    }
+
+    #[test]
+    fn split_git_cmdline_preserves_multibyte_utf8() {
+        let args =
+            split_git_cmdline("/Users/josé/bin/key-cmd --label \"日本語 café\" 'π/2' \\é").unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "/Users/josé/bin/key-cmd",
+                "--label",
+                "日本語 café",
+                "π/2",
+                "é",
+            ]
+        );
+    }
+
+    #[test]
+    fn make_temp_sig_dir_creates_0700_unique_dirs() {
+        let d1 = make_temp_sig_dir().unwrap();
+        let d2 = make_temp_sig_dir().unwrap();
+        assert_ne!(d1, d2);
+        let m1 = fs::symlink_metadata(&d1).unwrap().permissions().mode() & 0o777;
+        let m2 = fs::symlink_metadata(&d2).unwrap().permissions().mode() & 0o777;
+        assert_eq!(m1, 0o700);
+        assert_eq!(m2, 0o700);
+        let _ = fs::remove_dir_all(&d1);
+        let _ = fs::remove_dir_all(&d2);
+    }
 }

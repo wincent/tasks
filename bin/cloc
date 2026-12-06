@@ -19,7 +19,7 @@ header() {
   printf '%s%s%s\n' "$header_start" "$1" "$header_end"
 }
 
-test_re='(^tests/|_test\.go$|^internal/(testutil|gittest)/|^bin/test-)'
+test_re='(^tests/|^bin/test-)'
 
 git ls-files | grep -Ev "$test_re" | cloc --list-file=- --quiet --hide-rate --report-file="$tmp/non-test" "$@"
 git ls-files | grep -E "$test_re" | cloc --list-file=- --quiet --hide-rate --report-file="$tmp/test" "$@"

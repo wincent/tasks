@@ -460,7 +460,9 @@ impl<'a> RefTransaction<'a> {
                         .prepare(
                             [edit],
                             gix::lock::acquire::Fail::Immediately,
-                            gix::lock::acquire::Fail::Immediately,
+                            gix::lock::acquire::Fail::AfterDurationWithBackoff(
+                                std::time::Duration::from_secs(5),
+                            ),
                         )
                         .map_err(|e| map_prepare_error(name, expected[name], e))?;
                     prepared = Some(tx);

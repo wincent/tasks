@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::UserConfig;
 use crate::discovery::{
-    DiscoveryEnv, OpenHooks, OpenedRepository, expand_config_path, open_fail_closed,
+    ConfigScope, DiscoveryEnv, OpenHooks, OpenedRepository, expand_config_path, open_fail_closed,
+    parse_git_bool,
 };
 use crate::inspect::{
     ExpectedWorktreePaths, read_head, reference_exact, references_with_prefix, remove_worktree,
@@ -15,7 +16,7 @@ use crate::inspect::{
 };
 use crate::process::{format_failure, run_captured, run_interactive, split_words};
 use crate::query::format_utc_rfc3339;
-use crate::safe_fs::read_bounded_regular_file;
+use crate::safe_fs::{create_private_temp_dir, read_bounded_regular_file, write_private_new_file};
 use crate::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
 use crate::sparse_merge::merge_clean_into_index;
 use crate::state::{StateLock, atomic_write, repo_state_dir};
@@ -194,10 +195,28 @@ pub fn edit_in_editor(initial: &str, prefix: &str) -> Result<(String, PathBuf), 
         .unwrap_or_else(|| "vi".to_string());
     let mut cmd = split_words(&editor_raw)?;
 
-    let pid = std::process::id();
-    let nanos = now_unix_secs();
-    let draft = std::env::temp_dir().join(format!("tasks-{prefix}-{pid}-{nanos}.md"));
-    fs::write(&draft, initial).map_err(|e| format!("write draft: {e}"))?;
+    let safe_prefix: String = prefix
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let safe_prefix = if safe_prefix.is_empty() {
+        "draft".to_string()
+    } else {
+        safe_prefix
+    };
+    let dir = create_private_temp_dir(&std::env::temp_dir(), &format!("tasks-{safe_prefix}-"))
+        .map_err(|e| format!("create draft tempdir: {e}"))?;
+    let draft = dir.join(format!("{safe_prefix}.md"));
+    if let Err(e) = write_private_new_file(&draft, initial.as_bytes()) {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(format!("write draft: {e}"));
+    }
     cmd.push(draft.to_string_lossy().into_owned());
 
     let code = run_interactive(&cmd, None, &[])?;
@@ -216,6 +235,132 @@ pub fn edit_in_editor(initial: &str, prefix: &str) -> Result<(String, PathBuf), 
         )
     })?;
     Ok((text, draft))
+}
+
+/// Remove a temporary draft file created by `edit_in_editor` and its enclosing
+/// private temp directory if empty.
+pub fn remove_editor_draft(draft: &Path) {
+    let _ = fs::remove_file(draft);
+    if let Some(parent) = draft.parent() {
+        let _ = fs::remove_dir(parent);
+    }
+}
+
+fn primary_worktree_path(opened: &OpenedRepository) -> Option<PathBuf> {
+    if opened.git_dir == opened.common_dir {
+        if opened.repo.is_bare() {
+            return None;
+        }
+        return opened.work_dir.clone();
+    }
+    // Caller is in a linked worktree; inspect shared (non-worktree) config to
+    // determine whether the primary repository is bare or has a worktree.
+    let mut is_bare = false;
+    let mut core_worktree: Option<String> = None;
+    for rec in &opened.effective_records {
+        if rec.scope == ConfigScope::Worktree {
+            continue;
+        }
+        if rec.key == "core.bare" {
+            if let Ok(b) = parse_git_bool(rec.value.as_deref()) {
+                is_bare = b;
+            }
+        } else if rec.key == "core.worktree" {
+            core_worktree = rec.value.clone();
+        }
+    }
+    if is_bare {
+        return None;
+    }
+    if let Some(wt) = core_worktree.filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(wt);
+        return Some(if p.is_absolute() {
+            p
+        } else {
+            opened.common_dir.join(p)
+        });
+    }
+    if opened.common_dir.file_name().and_then(|n| n.to_str()) == Some(".git") {
+        return opened.common_dir.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
+/// Locate any primary or linked worktree currently checked out to `dest_ref`.
+/// Fails closed if any linked worktree registration is invalid or if `dest_ref`
+/// is checked out in multiple worktrees.
+fn find_destination_checkout(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    dest_ref: &str,
+    topic: &str,
+) -> Result<Option<OpenedRepository>, String> {
+    let mut matched: Option<OpenedRepository> = None;
+
+    if let Some(primary_wd) = primary_worktree_path(opened) {
+        let primary_open = open_fail_closed(&primary_wd, env, &OpenHooks::default())
+            .map_err(|e| format!("inspect primary checkout {}: {e}", primary_wd.display()))?;
+        if primary_open.git_dir == opened.common_dir
+            && primary_open.common_dir == opened.common_dir
+            && !primary_open.repo.is_bare()
+            && primary_open.work_dir.is_some()
+        {
+            let head = read_head(&primary_open)?;
+            if head.branch.as_deref() == Some(dest_ref) {
+                matched = Some(primary_open);
+            }
+        }
+    }
+
+    for wt in list_worktrees(opened)? {
+        if let Some(ref reason) = wt.invalid_reason {
+            return Err(format!(
+                "cannot locate {topic} with invalid checkout {} ({reason}); inspect `git worktree list`",
+                wt.path.display()
+            ));
+        }
+        let wt_open = open_fail_closed(&wt.path, env, &OpenHooks::default())
+            .map_err(|e| format!("inspect linked checkout {}: {e}", wt.path.display()))?;
+        if wt_open.common_dir != opened.common_dir {
+            continue;
+        }
+        let head = read_head(&wt_open)?;
+        if head.branch.as_deref() == Some(dest_ref) {
+            if matched.is_some() {
+                return Err(format!(
+                    "{topic} is checked out in multiple worktrees; resolve this before merging"
+                ));
+            }
+            matched = Some(wt_open);
+        }
+    }
+
+    Ok(matched)
+}
+
+fn preflight_destination_checkout(dest_open: &OpenedRepository, topic: &str) -> Result<(), String> {
+    let dest_wd = dest_open.work_dir.as_deref().unwrap_or(&dest_open.git_dir);
+    require_idle(dest_open, None)?;
+    let (changes, audit) = status_and_index_audit(dest_open, false, None)?;
+    if audit.has_conflicts {
+        return Err(format!(
+            "destination checkout {} has unresolved conflicts; resolve before merging",
+            dest_wd.display()
+        ));
+    }
+    if audit.has_assume_valid {
+        return Err(format!(
+            "cannot verify destination worktree {} with assume-unchanged index entries",
+            dest_wd.display()
+        ));
+    }
+    if !changes.is_empty() {
+        return Err(format!(
+            "worktree is dirty: {topic} ({}); commit or move changes before merging",
+            dest_wd.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Merge a task branch cleanly into its recorded destination topic (using either
@@ -286,16 +431,28 @@ fn merge_task_locked(
         .id
         .ok_or_else(|| format!("destination branch {topic:?} must not be symbolic"))?;
 
-    // Evaluate destination branch config for `merge.verifySignatures` and `merge.ff`!
-    let dest_records = evaluate_branch_config(opened, env, &dest_ref)?;
+    // Locate any primary or linked worktree checked out to `dest_ref`.
+    let dest_checkout = find_destination_checkout(opened, env, &dest_ref, &topic)?;
+
+    // Evaluate destination branch config for `merge.verifySignatures` and `merge.ff`.
+    // Per ADR-0009, when `dest_ref` is not checked out in any worktree, resolve shared
+    // config in `dest_ref`'s branch context and resolve relative verifier/signer paths
+    // against `opened.common_dir` rather than the caller's checkout.
+    let dest_records = match dest_checkout {
+        Some(ref dest_open) => dest_open.effective_records.clone(),
+        None => evaluate_branch_config(opened, env, &dest_ref)?,
+    };
+    let crypto_dir = dest_checkout
+        .as_ref()
+        .and_then(|d| d.work_dir.as_deref())
+        .unwrap_or(opened.common_dir.as_path());
     let sig_policy = parse_signing_policy(&dest_records, env.home.as_deref())?;
     if sig_policy.verify {
         let (sig_bytes, payload_bytes) =
             extract_commit_signature(opened, task_tip).map_err(|_| {
                 format!("merge.verifySignatures is enabled, but {id} ({task_tip}) is not signed")
             })?;
-        let dir = opened.work_dir.as_deref().unwrap_or(&opened.common_dir);
-        verify_merge_signature(&sig_policy, &payload_bytes, &sig_bytes, dir, None)?;
+        verify_merge_signature(&sig_policy, &payload_bytes, &sig_bytes, crypto_dir, None)?;
     }
 
     let mut merge_ff = "true".to_string();
@@ -321,6 +478,13 @@ fn merge_task_locked(
     let already_ancestor = merge_base_id == Some(task_tip);
     let can_ff = merge_base_id == Some(dest_tip);
 
+    // Preflight the destination checkout before preparing a merge or publishing `dest_ref`.
+    if !already_ancestor {
+        if let Some(ref dest_open) = dest_checkout {
+            preflight_destination_checkout(dest_open, &topic)?;
+        }
+    }
+
     let new_dest_commit = if already_ancestor {
         dest_tip
     } else if merge_ff == "only" && !can_ff {
@@ -331,14 +495,16 @@ fn merge_task_locked(
         task_tip
     } else {
         // Perform clean 3-way merge inside a detached integration worktree so we
-        // never disturb the user's primary checkout unless it's checked out to dest_ref!
-        let int_name = format!(
-            "integrate-{}-{}",
-            id.to_ascii_lowercase(),
-            std::process::id()
-        );
-        let int_dir = std::env::temp_dir().join(&int_name);
-        add_detached_worktree_with_committer(
+        // never disturb any user checkout until publication preflight succeeds.
+        let int_parent = create_private_temp_dir(&std::env::temp_dir(), "tasks-integrate-")
+            .map_err(|e| format!("create integration tempdir: {e}"))?;
+        let int_name = int_parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("tasks-integrate")
+            .to_owned();
+        let int_dir = int_parent.join("worktree");
+        if let Err(e) = add_detached_worktree_with_committer(
             opened,
             env,
             &int_name,
@@ -346,7 +512,11 @@ fn merge_task_locked(
             dest_tip,
             &sigs.committer,
             None,
-        )?;
+        ) {
+            let _ = fs::remove_dir_all(&int_parent);
+            let _ = fs::remove_dir_all(opened.common_dir.join("worktrees").join(&int_name));
+            return Err(e);
+        }
         let merge_res = (|| -> Result<gix::ObjectId, String> {
             let int_open = open_fail_closed(&int_dir, env, &OpenHooks::default())?;
             let merged_tree = merge_clean_into_index(&int_open, task_tip)
@@ -367,12 +537,11 @@ fn merge_task_locked(
                 &msg,
             )?;
             let commit_id = if sig_policy.sign {
-                let signer_dir = opened.work_dir.as_deref().unwrap_or(&opened.common_dir);
                 let sig = sign_payload(
                     &sig_policy,
                     &payload,
                     &sigs.committer,
-                    signer_dir,
+                    crypto_dir,
                     env.home.as_deref(),
                 )?;
                 write_signed_commit(opened, &payload, &sig)?
@@ -389,19 +558,12 @@ fn merge_task_locked(
             Ok(commit_id)
         })();
         // Clean up temporary integration worktree.
-        let _ = fs::remove_dir_all(&int_dir);
+        let _ = fs::remove_dir_all(&int_parent);
         let _ = fs::remove_dir_all(opened.common_dir.join("worktrees").join(&int_name));
         merge_res?
     };
 
     if new_dest_commit != dest_tip {
-        let on_dest_and_clean = read_head(opened)
-            .ok()
-            .is_some_and(|h| h.branch.as_deref() == Some(dest_ref.as_str()))
-            && status_and_index_audit(opened, false, None)
-                .ok()
-                .is_some_and(|(ch, _)| ch.is_empty());
-
         let mut expected = BTreeMap::new();
         expected.insert(dest_ref.clone(), Some(dest_tip));
         expected.insert(task_branch.clone(), Some(task_tip));
@@ -414,27 +576,45 @@ fn merge_task_locked(
             &format!("merge {id} into {topic}"),
         )
         .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
 
-        // Sync primary checkout if it was on `dest_ref` and clean before publication.
-        if on_dest_and_clean {
-            let old_tree = opened
+        // Re-locate and preflight the destination checkout under the ref transaction
+        // lock, updating its worktree/index BEFORE committing `dest_ref` so any
+        // checkout failure leaves `dest_ref` unpublished.
+        let current_dest = find_destination_checkout(opened, env, &dest_ref, &topic)?;
+        let dest_changed = match (&dest_checkout, &current_dest) {
+            (None, None) => false,
+            (Some(orig), Some(cur)) => {
+                orig.git_dir != cur.git_dir
+                    || orig.work_dir != cur.work_dir
+                    || read_head(cur).ok().and_then(|h| h.id) != Some(dest_tip)
+            }
+            _ => true,
+        };
+        if dest_changed {
+            return Err(format!("{topic} checkout changed during merge; retry"));
+        }
+
+        if let Some(ref dest_open) = current_dest {
+            preflight_destination_checkout(dest_open, &topic)?;
+            let old_tree = dest_open
                 .repo
                 .find_commit(dest_tip)
                 .map_err(|e| e.to_string())?
                 .tree_id()
                 .map_err(|e| e.to_string())?
                 .detach();
-            let new_tree = opened
+            let new_tree = dest_open
                 .repo
                 .find_commit(new_dest_commit)
                 .map_err(|e| e.to_string())?
                 .tree_id()
                 .map_err(|e| e.to_string())?
                 .detach();
-            crate::sparse_merge::sparse_checkout_trees(opened, old_tree, new_tree)
+            crate::sparse_merge::sparse_checkout_trees(dest_open, old_tree, new_tree)
                 .map_err(|e| format!("checkout merged destination: {e}"))?;
         }
+
+        tx.commit().map_err(|e| e.to_string())?;
     }
 
     // Mark task status as `merged` on `refs/heads/tasks`.
@@ -470,7 +650,12 @@ fn merge_task_locked(
 
     // Release merge.lock before running external post-merge hook (ADR-0009).
     drop(merge_lock);
-    run_hook_if_present(opened, env, "post-merge", &["0"])?;
+    run_hook_if_present(
+        dest_checkout.as_ref().unwrap_or(opened),
+        env,
+        "post-merge",
+        &["0"],
+    )?;
 
     let _ = writeln!(out, "Merged {id} into {topic} ({new_dest_commit})");
     Ok(())
@@ -523,34 +708,88 @@ pub fn launch_background_run(
     Ok(child.id())
 }
 
-/// Run multiple task numbers concurrently in separate worker threads, each with
-/// its own worktree and session, while merges serialize on `merge.lock`.
+/// Run multiple task numbers concurrently by spawning one isolated `tasks run <N>`
+/// child process per task (matching Go `main:internal/cli/parallel.go` — avoids
+/// multi-threaded `fork()` + `setsid()` deadlocks and streams output live).
 #[allow(clippy::too_many_arguments)]
 pub fn launch_parallel_runs(
     cwd: &Path,
-    env: &DiscoveryEnv,
-    user_cfg: &UserConfig,
+    _env: &DiscoveryEnv,
+    _user_cfg: &UserConfig,
     numbers: &[usize],
     model_opt: Option<&str>,
     prompt_opt: Option<&str>,
     no_merge: bool,
-    sig_env: &SignatureEnv,
+    _sig_env: &SignatureEnv,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let results: Vec<(usize, Result<String, String>)> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(numbers.len());
-        for &n in numbers {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+
+    let exe = std::env::current_exe().map_err(|e| format!("locate tasks executable: {e}"))?;
+    let mut children = Vec::with_capacity(numbers.len());
+
+    for &n in numbers {
+        let mut cmd = Command::new(&exe);
+        cmd.current_dir(cwd).arg("run").arg(n.to_string());
+        if let Some(m) = model_opt {
+            cmd.arg("--model").arg(m);
+        }
+        if let Some(p) = prompt_opt {
+            cmd.arg("--prompt").arg(p);
+        }
+        if no_merge {
+            cmd.arg("--no-merge");
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("spawn parallel worker for task {n}: {e}"))?;
+        let _ = writeln!(out, "Started task {n} (pid {})", child.id());
+        children.push((n, child));
+    }
+    let _ = out.flush();
+
+    let out_lock = Arc::new(Mutex::new(()));
+    let results: Vec<(usize, Result<(), String>)> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(children.len());
+        for (n, mut child) in children {
+            let out_lock = Arc::clone(&out_lock);
             handles.push((
                 n,
-                s.spawn(move || -> Result<String, String> {
-                    let opened = open_fail_closed(cwd, env, &OpenHooks::default())?;
-                    let mut store = TaskStore::open(&opened, env)?;
-                    let mut buf = Vec::new();
-                    launch_pi(
-                        &opened, env, &mut store, user_cfg, n, false, model_opt, prompt_opt, None,
-                        no_merge, sig_env, &mut buf,
-                    )?;
-                    Ok(String::from_utf8_lossy(&buf).into_owned())
+                s.spawn(move || -> Result<(), String> {
+                    if let Some(stdout) = child.stdout.take() {
+                        let mut reader = BufReader::new(stdout);
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) => break,
+                                Ok(_) => {
+                                    let _guard = out_lock.lock();
+                                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                                    println!("[{n}] {trimmed}");
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    let status = child
+                        .wait()
+                        .map_err(|e| format!("wait for task {n}: {e}"))?;
+                    if status.success() {
+                        Ok(())
+                    } else {
+                        let code = status
+                            .code()
+                            .or_else(|| status.signal().map(|sig| 128 + sig))
+                            .unwrap_or(1);
+                        Err(format!("exited with status {code}"))
+                    }
                 }),
             ));
         }
@@ -559,7 +798,7 @@ pub fn launch_parallel_runs(
             .map(|(n, h)| {
                 let res = h
                     .join()
-                    .unwrap_or_else(|_| Err(format!("worker thread panicked for task {n}")));
+                    .unwrap_or_else(|_| Err(format!("worker monitor panicked for task {n}")));
                 (n, res)
             })
             .collect()
@@ -567,13 +806,8 @@ pub fn launch_parallel_runs(
 
     let mut failures = Vec::new();
     for (n, res) in results {
-        match res {
-            Ok(msg) => {
-                if !msg.is_empty() {
-                    let _ = write!(out, "{msg}");
-                }
-            }
-            Err(e) => failures.push(format!("task {n}: {e}")),
+        if let Err(e) = res {
+            failures.push(format!("task {n}: {e}"));
         }
     }
     if !failures.is_empty() {
