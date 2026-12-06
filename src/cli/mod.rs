@@ -32,7 +32,7 @@ use args::{
 use workflow::{
     apply_cleanup, build_status_report, edit_in_editor, find_cleanup_candidates,
     find_task_worktree, launch_background_run, launch_parallel_runs, launch_pi, merge_task,
-    task_branch_name, watch_status_loop,
+    remove_editor_draft, task_branch_name, watch_status_loop,
 };
 
 pub const VERSION: &str = match option_env!("TASKS_RELEASE_VERSION") {
@@ -632,7 +632,7 @@ fn cmd_create(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String>
         None => {
             if ctx.stdout_is_tty {
                 let (edited, draft) = edit_in_editor("", "create")?;
-                let _ = fs::remove_file(draft);
+                remove_editor_draft(&draft);
                 if edited.trim().is_empty() {
                     return Err("cancelled: empty task description".to_string());
                 }
@@ -687,7 +687,7 @@ fn cmd_note(args: &ParsedArgs, ctx: &mut CliContext<'_>, is_close: bool) -> Resu
             if ctx.stdout_is_tty {
                 let (edited, draft) =
                     edit_in_editor("", if is_close { "close" } else { "comment" })?;
-                let _ = fs::remove_file(draft);
+                remove_editor_draft(&draft);
                 if edited.trim().is_empty() && !is_close {
                     return Err("cancelled: empty comment".to_string());
                 }
@@ -766,7 +766,7 @@ fn cmd_edit(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
         }
         let (edited, draft) = edit_in_editor(&task.content, &id.to_ascii_lowercase())?;
         if edited == task.content {
-            let _ = fs::remove_file(draft);
+            remove_editor_draft(&draft);
             return Ok(());
         }
         let parsed_title = parse_title_header(&edited, &id)
@@ -775,7 +775,7 @@ fn cmd_edit(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
         if let Err(e) = parse_task_record(&edited, &id, &new_base) {
             return Err(format!("{e}; draft preserved at {}", draft.display()));
         }
-        let _ = fs::remove_file(draft);
+        remove_editor_draft(&draft);
         (edited, parsed_title)
     };
 
