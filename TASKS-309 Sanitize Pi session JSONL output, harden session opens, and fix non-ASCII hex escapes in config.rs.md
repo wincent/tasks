@@ -1,6 +1,6 @@
 # TASKS-309: Sanitize Pi session JSONL output, harden session opens, and fix non-ASCII hex escapes in config.rs
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -12,3 +12,7 @@ Address Medium review findings in src/tail.rs, src/cli/workflow.rs, and src/conf
 3. **Prevent UTF-8 slice panic on malformed hex escapes (src/config.rs):** In parse_hex_escape, verify s.as_bytes()[..width].iter().all(u8::is_ascii_hexdigit) before slicing &s[..width] so non-ASCII sequences like \x followed by multibyte UTF-8 return an error instead of panicking.
 
 Verify with bin/check-format, bin/vet, and bin/test, adding unit tests for escape injection, symlinked/FIFO session files, and non-ASCII hex escapes.
+
+## Merged (2026-12-06T19:17:50Z)
+
+Merged into `rust` at `e31d5030da3a268354260d552b8acbfd43bba386`.
