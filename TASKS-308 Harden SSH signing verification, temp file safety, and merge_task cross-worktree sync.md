@@ -1,6 +1,6 @@
 # TASKS-308: Harden SSH signing verification, temp file safety, and merge_task cross-worktree sync
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
