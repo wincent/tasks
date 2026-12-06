@@ -16,3 +16,7 @@ Bring interactive TTY output styling in src/cli/mod.rs and src/cli/workflow.rs t
    - Match Go's `taskResult` (`✅ Created: <underlined ID> <italic title>`, `ℹ️ Unchanged: ...`), `printTaskHeadline` (width-aware ellipsizing with `…` that never splits grapheme clusters), and `printMergeConflict` (`🚫 ...`).
 
 Verify with bin/check-format, bin/vet, bin/test, and side-by-side TTY visual comparisons against ./go/tasks-go.
+
+## Comment (2026-12-06T14:35:47Z)
+
+Maintainer preference: keep `open` styled green (`32`) in `tasks list` / `tasks search` (do not revert `open` to Go's uncolored default white).
