@@ -505,37 +505,39 @@ pub fn status_and_index_audit(
         check_readable_directories(opened, &index, include_ignored)?;
     }
 
-    // ADR-0008: `gix::Repository::status` runs `gix-filter`'s clean pipeline when
-    // re-hashing racy/modified files; refuse if any active clean/process filter is configured!
+    // ADR-0008: `gix::Repository::status` checks worktree `.gitattributes` and runs
+    // `gix-filter`'s clean pipeline; preflight with WorktreeThenIdMappingIfNotSkipped
+    // and fail closed on any attribute error so uncommitted `.gitattributes` cannot bypass!
     let ext_filters = configured_external_filters(&opened.effective_records);
     if !ext_filters.is_empty() {
         let mut attr_stack = opened
             .repo
             .attributes_only(
                 &index,
-                gix::worktree::stack::state::attributes::Source::IdMapping,
+                gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
             )
             .map_err(|e| format!("load status attributes: {e}"))?
             .detach();
         let mut attr_out = attr_stack.selected_attribute_matches(["filter"]);
         for entry in index.entries() {
             let p = entry.path(&index);
-            if let Ok(plat) = attr_stack.at_entry(
-                p,
-                Some(gix::objs::tree::EntryKind::Blob.into()),
-                &opened.repo.objects,
-            ) {
-                plat.matching_attributes(&mut attr_out);
-                if let Some(m) = attr_out.iter_selected().next() {
-                    if let gix::attrs::StateRef::Value(v) = m.assignment.state {
-                        let name = v.as_bstr().to_str_lossy();
-                        if let Some(ops) = ext_filters.get(name.as_ref()) {
-                            if ops.contains("clean") || ops.contains("process") {
-                                return Err(format!(
-                                    "path '{}' requires external filter '{}'; tasktool does not execute external filters",
-                                    p, name
-                                ));
-                            }
+            let plat = attr_stack
+                .at_entry(
+                    p,
+                    Some(gix::objs::tree::EntryKind::Blob.into()),
+                    &opened.repo.objects,
+                )
+                .map_err(|e| format!("read status attributes for '{}': {e}", p))?;
+            plat.matching_attributes(&mut attr_out);
+            if let Some(m) = attr_out.iter_selected().next() {
+                if let gix::attrs::StateRef::Value(v) = m.assignment.state {
+                    let name = v.as_bstr().to_str_lossy();
+                    if let Some(ops) = ext_filters.get(name.as_ref()) {
+                        if ops.contains("clean") || ops.contains("process") {
+                            return Err(format!(
+                                "path '{}' requires external filter '{}'; tasktool does not execute external filters",
+                                p, name
+                            ));
                         }
                     }
                 }

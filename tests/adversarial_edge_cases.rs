@@ -21,15 +21,8 @@ use tempfile::TempDir;
 
 fn clean_env() -> DiscoveryEnv {
     DiscoveryEnv {
-        home: None,
-        git_config_global: None,
-        git_config_system: None,
         git_config_nosystem: true,
-        git_config_parameters: None,
-        git_config_count: None,
-        git_config_entries: Vec::new(),
-        git_ceiling_directories: None,
-        git_discovery_across_filesystem: None,
+        ..Default::default()
     }
 }
 

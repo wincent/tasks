@@ -48,14 +48,8 @@ fn invoke_cli(cwd: &Path, xdg: Option<&Path>, args: &[&str]) -> (i32, String, St
         cwd: cwd.to_path_buf(),
         env: DiscoveryEnv {
             home: Some(cwd.to_path_buf()),
-            git_config_global: None,
-            git_config_system: None,
             git_config_nosystem: true,
-            git_config_parameters: None,
-            git_config_count: None,
-            git_config_entries: Vec::new(),
-            git_ceiling_directories: None,
-            git_discovery_across_filesystem: None,
+            ..Default::default()
         },
         sig_env: SignatureEnv {
             author_name: Some("Tester".into()),

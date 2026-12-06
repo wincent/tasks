@@ -16,7 +16,7 @@ use crate::inspect::{
 use crate::process::{format_failure, run_captured, run_interactive, split_words};
 use crate::query::format_utc_rfc3339;
 use crate::safe_fs::read_bounded_regular_file;
-use crate::signing::{parse_signing_policy, verify_merge_signature};
+use crate::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
 use crate::sparse_merge::merge_clean_into_index;
 use crate::state::{StateLock, repo_state_dir};
 use crate::store::{
@@ -25,7 +25,7 @@ use crate::store::{
 use crate::tail::{ActivityTracker, now_unix_secs};
 use crate::transactions::{
     RefTransaction, SignatureEnv, commit_buffer, evaluate_branch_config, extract_commit_signature,
-    merge_would_keep_tree, resolve_signatures_from_records,
+    merge_would_keep_tree, resolve_signatures_from_records, write_signed_commit,
 };
 use crate::worktrees::{
     ActorSignature, add_attached_worktree, add_detached_worktree_with_committer, list_worktrees,
@@ -231,12 +231,29 @@ pub fn merge_task(
     sig_env: &SignatureEnv,
     out: &mut dyn Write,
 ) -> Result<(), String> {
+    let task_lock_path = repo_state_dir(&opened.common_dir).join(format!("task-{number}.lock"));
+    let _task_lock = StateLock::try_exclusive(&task_lock_path)
+        .map_err(|e| format!("task {number} is locked: {e}"))?;
+    merge_task_locked(opened, env, store, number, custom_worktree, sig_env, out)
+}
+
+fn merge_task_locked(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    store: &mut TaskStore<'_>,
+    number: usize,
+    custom_worktree: Option<&Path>,
+    sig_env: &SignatureEnv,
+    out: &mut dyn Write,
+) -> Result<(), String> {
     let task = store.read(number)?;
     let id = task.id();
     let task_branch = task_branch_name(&id);
 
     let merge_lock_path = repo_state_dir(&opened.common_dir).join("merge.lock");
-    let _merge_lock = StateLock::try_exclusive(&merge_lock_path).map_err(|e| e.to_string())?;
+    let merge_lock =
+        StateLock::acquire_with_timeout(&merge_lock_path, std::time::Duration::from_secs(30))
+            .map_err(|e| e.to_string())?;
 
     let task_ref = reference_exact(opened, &task_branch)
         .map_err(|_| format!("task branch {task_branch} does not exist"))?;
@@ -349,14 +366,26 @@ pub fn merge_task(
                 &sigs.committer,
                 &msg,
             )?;
-            let parsed = gix::objs::CommitRef::from_bytes(&payload, opened.repo.object_hash())
-                .map_err(|e| e.to_string())?;
-            let owned = gix::objs::Commit::try_from(parsed).map_err(|e| e.to_string())?;
-            let commit_id = opened
-                .repo
-                .write_object(owned)
-                .map_err(|e| format!("write merge commit: {e}"))?
-                .detach();
+            let commit_id = if sig_policy.sign {
+                let signer_dir = opened.work_dir.as_deref().unwrap_or(&opened.common_dir);
+                let sig = sign_payload(
+                    &sig_policy,
+                    &payload,
+                    &sigs.committer,
+                    signer_dir,
+                    env.home.as_deref(),
+                )?;
+                write_signed_commit(opened, &payload, &sig)?
+            } else {
+                let parsed = gix::objs::CommitRef::from_bytes(&payload, opened.repo.object_hash())
+                    .map_err(|e| e.to_string())?;
+                let owned = gix::objs::Commit::try_from(parsed).map_err(|e| e.to_string())?;
+                opened
+                    .repo
+                    .write_object(owned)
+                    .map_err(|e| format!("write merge commit: {e}"))?
+                    .detach()
+            };
             Ok(commit_id)
         })();
         // Clean up temporary integration worktree.
@@ -439,8 +468,9 @@ pub fn merge_task(
         }
     }
 
-    // Run optional post-merge hook if present and hooks are enabled.
-    let _ = run_hook_if_present(opened, env, "post-merge", &["0"]);
+    // Release merge.lock before running external post-merge hook (ADR-0009).
+    drop(merge_lock);
+    run_hook_if_present(opened, env, "post-merge", &["0"])?;
 
     let _ = writeln!(out, "Merged {id} into {topic} ({new_dest_commit})");
     Ok(())
@@ -624,6 +654,9 @@ pub fn launch_pi(
     sig_env: &SignatureEnv,
     out: &mut dyn Write,
 ) -> Result<(), String> {
+    let task_lock_path = repo_state_dir(&opened.common_dir).join(format!("task-{number}.lock"));
+    let _task_lock = StateLock::try_exclusive(&task_lock_path)
+        .map_err(|e| format!("task {number} is locked: {e}"))?;
     let task = store.read(number)?;
     let id = task.id();
     let wt_path = ensure_task_worktree(opened, env, store, &task, custom_worktree, sig_env)?;
@@ -671,7 +704,7 @@ pub fn launch_pi(
     }
 
     if !interactive && !no_merge {
-        merge_task(opened, env, store, number, Some(&wt_path), sig_env, out)?;
+        merge_task_locked(opened, env, store, number, Some(&wt_path), sig_env, out)?;
     }
     Ok(())
 }
@@ -755,9 +788,32 @@ pub fn abbreviate_home(path: &Path, home: Option<&Path>) -> String {
 #[derive(Debug)]
 pub struct CleanupCandidate {
     pub id: String,
+    pub number: usize,
     pub branch: String,
+    pub tip: gix::ObjectId,
     pub worktree: Option<(String, PathBuf)>,
     pub topic: String,
+    pub dest_ref: String,
+    pub dest_tip: gix::ObjectId,
+}
+
+fn is_tip_integrated(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    tip: gix::ObjectId,
+    dest_tip: gix::ObjectId,
+    dest_ref: &str,
+) -> Result<bool, String> {
+    if dest_tip == tip {
+        return Ok(true);
+    }
+    match opened.repo.merge_base(dest_tip, tip) {
+        Ok(Some(mb)) if mb.detach() == tip => return Ok(true),
+        Ok(Some(_)) => {}
+        Ok(None) => return Ok(false),
+        Err(e) => return Err(format!("check merge base for {dest_ref}: {e}")),
+    }
+    merge_would_keep_tree(opened, env, tip, dest_tip, dest_ref, false)
 }
 
 pub fn find_cleanup_candidates(
@@ -766,11 +822,17 @@ pub fn find_cleanup_candidates(
     store: &TaskStore<'_>,
     filter_number: Option<usize>,
 ) -> Result<Vec<CleanupCandidate>, String> {
+    let protected_topics = store.committed_topics()?;
     let refs = references_with_prefix(opened, "refs/heads/task/")?;
     let mut out = Vec::new();
 
     for (ref_name, target) in refs {
         let Some(tip) = target.id else { continue };
+        let branch_short = ref_name.strip_prefix("refs/heads/").unwrap_or(&ref_name);
+        // ADR-0009: Never delete a task branch recorded as another task's `Topic:` destination!
+        if protected_topics.contains_key(branch_short) {
+            continue;
+        }
         let short = ref_name
             .strip_prefix("refs/heads/task/")
             .unwrap_or(&ref_name);
@@ -799,22 +861,17 @@ pub fn find_cleanup_candidates(
         };
         let Some(dest_tip) = dest.id else { continue };
 
-        let integrated = dest_tip == tip
-            || opened
-                .repo
-                .merge_base(dest_tip, tip)
-                .ok()
-                .flatten()
-                .is_some_and(|mb| mb.detach() == tip)
-            || merge_would_keep_tree(opened, env, tip, dest_tip, &dest_ref, false).unwrap_or(false);
-
-        if integrated {
+        if is_tip_integrated(opened, env, tip, dest_tip, &dest_ref)? {
             let wt = find_task_worktree(opened, env, &id)?;
             out.push(CleanupCandidate {
                 id,
+                number: num,
                 branch: ref_name,
+                tip,
                 worktree: wt,
                 topic,
+                dest_ref,
+                dest_tip,
             });
         }
     }
@@ -841,8 +898,48 @@ pub fn apply_cleanup(
             }
         }
     }
+    let merge_lock_path = repo_state_dir(&opened.common_dir).join("merge.lock");
+    let _merge_lock =
+        StateLock::acquire_with_timeout(&merge_lock_path, std::time::Duration::from_secs(30))
+            .map_err(|e| e.to_string())?;
     let sigs = resolve_signatures_from_records(&opened.effective_records, sig_env)?;
+
     for c in candidates {
+        let task_lock_path =
+            repo_state_dir(&opened.common_dir).join(format!("task-{}.lock", c.number));
+        let _task_lock = StateLock::try_exclusive(&task_lock_path)
+            .map_err(|e| format!("task {} is locked: {e}", c.id))?;
+
+        // Re-read BOTH branch and destination fresh under lock and re-verify integration
+        // so commits pushed between preview and `--apply` are NEVER deleted!
+        let Ok(cur_ref) = reference_exact(opened, &c.branch) else {
+            continue;
+        };
+        let Some(cur_id) = cur_ref.id else {
+            return Err(format!(
+                "branch {} became symbolic; refusing cleanup",
+                c.branch
+            ));
+        };
+        let dest = reference_exact(opened, &c.dest_ref).map_err(|_| {
+            format!(
+                "destination branch {} disappeared before cleanup",
+                c.dest_ref
+            )
+        })?;
+        let Some(cur_dest_tip) = dest.id else {
+            return Err(format!(
+                "destination branch {} became symbolic; refusing cleanup",
+                c.dest_ref
+            ));
+        };
+        if !is_tip_integrated(opened, env, cur_id, cur_dest_tip, &c.dest_ref)? {
+            return Err(format!(
+                "branch {} changed ({cur_id}) and is no longer integrated into {}; refusing cleanup",
+                c.branch, c.dest_ref
+            ));
+        }
+
         if let Some((ref wt_name, ref wt_path)) = c.worktree {
             let wt_open = open_fail_closed(wt_path, env, &OpenHooks::default())?;
             let wt_head = read_head(&wt_open)?;
@@ -854,23 +951,22 @@ pub fn apply_cleanup(
             remove_worktree(opened, env, wt_name, &exp_paths, &wt_head, true)?;
             let _ = writeln!(out, "Removed worktree {}", wt_path.display());
         }
-        if let Ok(r) = reference_exact(opened, &c.branch) {
-            if let Some(cur_id) = r.id {
-                let mut expected = BTreeMap::new();
-                expected.insert(c.branch.clone(), Some(cur_id));
-                let tx = RefTransaction::prepare(
-                    opened,
-                    Some(&c.branch),
-                    None,
-                    &expected,
-                    Some(sigs.committer.clone()),
-                    &format!("cleanup merged branch {}", c.id),
-                )
-                .map_err(|e| e.to_string())?;
-                tx.commit().map_err(|e| e.to_string())?;
-                let _ = writeln!(out, "Removed branch {}", c.branch);
-            }
-        }
+
+        // Pin BOTH `c.branch` and `c.dest_ref` in `RefTransaction` so neither can move during delete!
+        let mut expected = BTreeMap::new();
+        expected.insert(c.branch.clone(), Some(cur_id));
+        expected.insert(c.dest_ref.clone(), Some(cur_dest_tip));
+        let tx = RefTransaction::prepare(
+            opened,
+            Some(&c.branch),
+            None,
+            &expected,
+            Some(sigs.committer.clone()),
+            &format!("cleanup merged branch {}", c.id),
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        let _ = writeln!(out, "Removed branch {}", c.branch);
     }
     Ok(())
 }

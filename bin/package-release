@@ -28,9 +28,6 @@ mkdir -p "$output"
 
 TASKS_RELEASE_VERSION="$tag" cargo build --release --locked --target-dir "$work/target"
 cp "$work/target/release/tasks" "$work/tasks"
-if command -v strip >/dev/null 2>&1; then
-  strip "$work/tasks"
-fi
 
 {
   printf '%s\n\n' 'Third-party crate notices for code statically linked into tasks.'

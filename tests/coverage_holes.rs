@@ -48,14 +48,8 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
 fn clean_env(home: &Path) -> DiscoveryEnv {
     DiscoveryEnv {
         home: Some(home.to_path_buf()),
-        git_config_global: None,
-        git_config_system: None,
         git_config_nosystem: true,
-        git_config_parameters: None,
-        git_config_count: None,
-        git_config_entries: Vec::new(),
-        git_ceiling_directories: None,
-        git_discovery_across_filesystem: None,
+        ..Default::default()
     }
 }
 
@@ -462,4 +456,196 @@ fn test_merge_ff_only_verify_signatures_watch_and_cleanup_cwd_guard() {
         err.contains("--apply"),
         "expected --apply hint on stderr, got: {err}"
     );
+}
+
+#[test]
+fn test_critical_fixes_diverged_signed_merge_uncommitted_filter_cleanup_toctou_xdg_and_concurrency()
+{
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("base.txt"), "base\n").unwrap();
+    run_git(&repo_dir, &["add", "base.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "base"]);
+
+    let (code, _, err) = invoke_cli(&repo_dir, &["init", "--prefix", "FIX"], false);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &["create", "Diverged merge", "--body", "Body"],
+        false,
+    );
+    assert_eq!(code, 0, "{err}");
+
+    // 1. Critical #1 + #3: Diverged 3-way `tasks merge` with `commit.gpgsign = true` + `git fsck --strict`!
+    run_git(&repo_dir, &["branch", "task/fix-1", "main"]);
+    let wt1 = tmp.path().join("wt-fix-1");
+    run_git(
+        &repo_dir,
+        &["worktree", "add", wt1.to_str().unwrap(), "task/fix-1"],
+    );
+    fs::write(wt1.join("side.txt"), "from-task\n").unwrap();
+    run_git(&wt1, &["add", "side.txt"]);
+    run_git(&wt1, &["commit", "-m", "task side"]);
+
+    // Advance main so merge MUST create a brand-new 3-way tree & 2-parent merge commit!
+    fs::write(repo_dir.join("main-only.txt"), "from-main\n").unwrap();
+    run_git(&repo_dir, &["add", "main-only.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "main side"]);
+
+    // Configure fake GPG signer so we prove `merge_task` actually signs 3-way merge commits!
+    let fake_gpg = tmp.path().join("fake-gpg-sign.sh");
+    fs::write(
+        &fake_gpg,
+        "#!/bin/sh\ncat >/dev/null\nprintf '[GNUPG:] SIG_CREATED D 1 8 00 1700000000 AAAA\\n' >&2\nprintf -- '-----BEGIN PGP SIGNATURE-----\\n\\nQUJDRA==\\n-----END PGP SIGNATURE-----\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_gpg, fs::Permissions::from_mode(0o755)).unwrap();
+    run_git(&repo_dir, &["config", "commit.gpgsign", "true"]);
+    run_git(
+        &repo_dir,
+        &["config", "gpg.program", fake_gpg.to_str().unwrap()],
+    );
+
+    let (code, out, err) = invoke_cli(&repo_dir, &["merge", "1"], false);
+    assert_eq!(code, 0, "diverged signed 3-way merge failed: {err}");
+    assert!(out.contains("Merged FIX-1 into main"), "got: {out}");
+    assert!(repo_dir.join("side.txt").exists());
+    assert!(repo_dir.join("main-only.txt").exists());
+    let head_obj = run_git(&repo_dir, &["cat-file", "-p", "HEAD"]);
+    assert!(
+        head_obj.contains("gpgsig "),
+        "merge commit was not signed:\n{head_obj}"
+    );
+    run_git(&repo_dir, &["fsck", "--strict"]);
+    run_git(&repo_dir, &["config", "--unset", "commit.gpgsign"]);
+
+    // 2. Critical #2: Uncommitted worktree `.gitattributes` clean filter MUST be refused in `status`!
+    let marker = tmp.path().join("filter-ran");
+    run_git(
+        &repo_dir,
+        &[
+            "config",
+            "filter.trap.clean",
+            &format!("touch {}", marker.display()),
+        ],
+    );
+    fs::write(repo_dir.join(".gitattributes"), "base.txt filter=trap\n").unwrap();
+    fs::write(repo_dir.join("base.txt"), "dirty-content\n").unwrap();
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let status_err = tasks::inspect::status_and_index_audit(&opened, false, None).unwrap_err();
+    assert!(
+        status_err.contains("external filter"),
+        "expected external filter refusal for uncommitted .gitattributes, got: {status_err}"
+    );
+    assert!(!marker.exists(), "external clean filter executed!");
+    fs::remove_file(repo_dir.join(".gitattributes")).unwrap();
+    fs::write(repo_dir.join("base.txt"), "base\n").unwrap();
+    run_git(&repo_dir, &["config", "--unset", "filter.trap.clean"]);
+
+    // 3. Critical #4: Cleanup protects `Topic: task/<id>` AND refuses TOCTOU new commit between preview & apply!
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &[
+            "create",
+            "Child on task/fix-1",
+            "--topic",
+            "task/fix-1",
+            "--body",
+            "Body",
+        ],
+        false,
+    );
+    assert_eq!(code, 0, "{err}");
+    let opened2 = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store2 = TaskStore::open(&opened2, &env).unwrap();
+    let cands_protected = find_cleanup_candidates(&opened2, &env, &store2, Some(1)).unwrap();
+    assert!(
+        cands_protected.is_empty(),
+        "branch referenced as Topic: must not be eligible for cleanup!"
+    );
+
+    // Create task 3 with an integrated branch, preview it, then advance task/fix-3 BEFORE apply -> MUST refuse!
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &["create", "TOCTOU branch", "--body", "Body"],
+        false,
+    );
+    assert_eq!(code, 0, "{err}");
+    run_git(&repo_dir, &["branch", "task/fix-3", "main"]);
+    let opened3 = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store3 = TaskStore::open(&opened3, &env).unwrap();
+    let cands3 = find_cleanup_candidates(&opened3, &env, &store3, Some(3)).unwrap();
+    assert_eq!(cands3.len(), 1);
+    // Advance `task/fix-3` with unmerged work between preview and apply!
+    let wt3 = tmp.path().join("wt-fix-3");
+    run_git(
+        &repo_dir,
+        &["worktree", "add", wt3.to_str().unwrap(), "task/fix-3"],
+    );
+    fs::write(wt3.join("unmerged.txt"), "precious\n").unwrap();
+    run_git(&wt3, &["add", "unmerged.txt"]);
+    run_git(&wt3, &["commit", "-m", "new work after preview"]);
+    let mut out_buf = Vec::new();
+    let toctou_err = apply_cleanup(
+        &repo_dir,
+        &opened3,
+        &env,
+        &cands3,
+        &test_sig_env(),
+        &mut out_buf,
+    )
+    .unwrap_err();
+    assert!(
+        toctou_err.contains("no longer integrated"),
+        "expected TOCTOU refusal, got: {toctou_err}"
+    );
+    assert!(
+        tasks::inspect::reference_exact(&opened3, "refs/heads/task/fix-3").is_ok(),
+        "branch with unmerged work was deleted!"
+    );
+
+    // 4. High #7 & #8: XDG Git config (`~/.config/git/config`) supplies user identity & commit.gpgsign!
+    let xdg_home = tmp.path().join("fake-home");
+    fs::create_dir_all(xdg_home.join(".config/git")).unwrap();
+    fs::write(
+        xdg_home.join(".config/git/config"),
+        "[user]\n\tname = XDG User\n\temail = xdg@example.invalid\n",
+    )
+    .unwrap();
+    let xdg_env = tasks::discovery::DiscoveryEnv {
+        home: Some(xdg_home),
+        git_config_nosystem: true,
+        ..Default::default()
+    };
+    let xdg_open = open_fail_closed(&repo_dir, &xdg_env, &OpenHooks::default()).unwrap();
+    let resolved = tasks::transactions::branch_signatures(
+        &xdg_open,
+        &xdg_env,
+        "refs/heads/tasks",
+        &SignatureEnv {
+            fallback_unix_secs: 1700000000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(resolved.author.name, "XDG User");
+    assert_eq!(resolved.author.email, "xdg@example.invalid");
+
+    // 5. High #10: Manual uncommitted edit in `tasks/` worktree refuses clobbering that task!
+    let tasks_wt = repo_dir.join("tasks");
+    let t3_file = tasks_wt.join("FIX-3 TOCTOU branch.md");
+    fs::write(
+        &t3_file,
+        "# FIX-3: TOCTOU branch\n\nStatus: open\n\n## Description\n\nManual edit\n",
+    )
+    .unwrap();
+    let (code, _, err) = invoke_cli(&repo_dir, &["comment", "3", "--body", "auto"], false);
+    assert_eq!(
+        code, 1,
+        "expected refusal on dirty task file in tasks/ worktree"
+    );
+    assert!(err.contains("uncommitted changes"), "got: {err}");
 }

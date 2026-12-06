@@ -13,8 +13,8 @@ use gix::worktree::stack::state::attributes::Source as AttrSource;
 
 use crate::discovery::{
     ConfigRecord, ConfigScope, DiscoveryEnv, IncludeContext, OpenedRepository,
-    evaluate_records_with_includes, parse_config_bytes_safe, parse_git_config_count,
-    parse_git_config_parameters,
+    evaluate_records_with_includes, load_system_and_global_records, parse_config_bytes_safe,
+    parse_git_config_count, parse_git_config_parameters,
 };
 use crate::inspect::validate_literal_path;
 use crate::safe_fs::{MAX_CONFIG_BYTES, SafeFsError, read_bounded_regular_file};
@@ -578,19 +578,16 @@ pub fn evaluate_branch_config(
         home: env.home.as_deref(),
         protected_only: false,
     };
-    let mut base: Vec<ConfigRecord> = opened
-        .effective_records
-        .iter()
-        .filter(|r| matches!(r.scope, ConfigScope::System | ConfigScope::Global))
-        .cloned()
-        .collect();
+    let mut base = load_system_and_global_records(env)?;
     let local_cfg = opened.common_dir.join("config");
-    if let Ok((bytes, _)) = read_bounded_regular_file(&local_cfg, true, MAX_CONFIG_BYTES) {
-        base.extend(parse_config_bytes_safe(
+    match read_bounded_regular_file(&local_cfg, true, MAX_CONFIG_BYTES) {
+        Ok((bytes, _)) => base.extend(parse_config_bytes_safe(
             &bytes,
             Some(local_cfg),
             ConfigScope::Local,
-        )?);
+        )?),
+        Err(SafeFsError::NotFound) => {}
+        Err(_) => return Err("cannot read repository configuration".to_string()),
     }
     let mut out = evaluate_records_with_includes(&base, &ctx, true, false)?;
     let mut cmd = parse_git_config_count(env)?;

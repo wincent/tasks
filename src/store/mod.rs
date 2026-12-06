@@ -3,6 +3,7 @@ pub mod task;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gix::bstr::ByteSlice;
 use gix::objs::tree::EntryKind;
@@ -13,7 +14,7 @@ use crate::history::{
     TOPIC_BLOB_INVALID_UTF8, TOPIC_BLOB_TOPIC_HEADER, history_paths_unsorted, scan_topic_blobs,
     tree_ticket_entries,
 };
-use crate::inspect::{reference_exact, tree_at};
+use crate::inspect::{read_head, reference_exact, require_idle, status_and_index_audit, tree_at};
 use crate::safe_fs::{MAX_CONFIG_BYTES, SafeFsError, read_bounded_regular_file};
 use crate::signing::{parse_signing_policy, sign_payload};
 use crate::state::{StateLock, atomic_write, repo_state_dir};
@@ -521,7 +522,7 @@ impl<'a> TaskStore<'a> {
 
     /// Commit file upserts & deletions atomically to `refs/heads/tasks` under
     /// `metadata.lock` + CAS `RefTransaction` + optional GPG/SSH commit signing,
-    /// and mirror changes to the checked-out `tasks` worktree if present.
+    /// and safely mirror changes to the verified checked-out `tasks` worktree if present.
     pub fn commit_changes(
         &mut self,
         upserts: &[(&str, &[u8])],
@@ -530,15 +531,80 @@ impl<'a> TaskStore<'a> {
         sig_env: &SignatureEnv,
     ) -> Result<gix::ObjectId, String> {
         let lock_path = repo_state_dir(&self.opened.common_dir).join("metadata.lock");
-        let _lock = StateLock::try_exclusive(&lock_path).map_err(|e| e.to_string())?;
+        let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
+            .map_err(|e| e.to_string())?;
 
-        // Re-read fresh head under lock.
+        // Re-read fresh head under lock. If `refs/heads/tasks` moved concurrently
+        // (e.g., parallel workers updating disjoint tasks), allow advancing only
+        // if none of our touched paths changed between `self.head_id` and `cur_head`.
         let cur_head = reference_exact(self.opened, BRANCH)?
             .id
             .ok_or_else(|| "refs/heads/tasks is symbolic".to_string())?;
         if cur_head != self.head_id {
-            return Err("refs/heads/tasks changed concurrently; retry".to_string());
+            let old_tree = self
+                .opened
+                .repo
+                .find_commit(self.head_id)
+                .map_err(|e| format!("read previous tasks head: {e}"))?
+                .tree_id()
+                .map_err(|e| format!("read previous tasks tree: {e}"))?
+                .detach();
+            let cur_tree = self
+                .opened
+                .repo
+                .find_commit(cur_head)
+                .map_err(|e| format!("read current tasks head: {e}"))?
+                .tree_id()
+                .map_err(|e| format!("read current tasks tree: {e}"))?
+                .detach();
+            for rel in upserts
+                .iter()
+                .map(|(p, _)| *p)
+                .chain(deletes.iter().copied())
+            {
+                let prev_oid = lookup_blob_oid_in_tree(self.opened, old_tree, rel)?;
+                let cur_oid = lookup_blob_oid_in_tree(self.opened, cur_tree, rel)?;
+                if prev_oid != cur_oid {
+                    return Err(format!(
+                        "refs/heads/tasks modified {rel:?} concurrently; retry"
+                    ));
+                }
+            }
+            self.head_id = cur_head;
         }
+
+        // Preflight checked-out `tasks` worktree before mutating refs so we never
+        // overwrite manual uncommitted edits in `tasks/`.
+        let wt_opened = if self.checked_out {
+            let wt = open_fail_closed(&self.worktree_path, self.env, &OpenHooks::default())
+                .map_err(|e| {
+                    format!("open tasks worktree {}: {e}", self.worktree_path.display())
+                })?;
+            let wt_head = read_head(&wt)?;
+            if wt_head.branch.as_deref() != Some(BRANCH) {
+                return Err(format!(
+                    "tasks worktree {} is not checked out to {BRANCH}",
+                    self.worktree_path.display()
+                ));
+            }
+            require_idle(&wt, None)?;
+            let selected: Vec<&str> = upserts
+                .iter()
+                .map(|(p, _)| *p)
+                .chain(deletes.iter().copied())
+                .collect();
+            let (changes, audit) = status_and_index_audit(&wt, false, Some(&selected))?;
+            if audit.has_conflicts || !changes.is_empty() {
+                return Err(format!(
+                    "tasks worktree {} has uncommitted changes on selected paths; commit or clean them first",
+                    self.worktree_path.display()
+                ));
+            }
+            Some(wt)
+        } else {
+            None
+        };
+
         let base_tree = self
             .opened
             .repo
@@ -602,15 +668,17 @@ impl<'a> TaskStore<'a> {
         tx.commit().map_err(|e| e.to_string())?;
         self.head_id = commit_id;
 
-        // If the linked `tasks` worktree is checked out on disk, sync worktree files & index!
-        if self.checked_out {
-            self.sync_checked_out_worktree(new_tree, upserts, deletes)?;
+        // Mirror changes to the verified checked-out `tasks` worktree (updating only
+        // touched entries in the index so unrelated staged/unstaged edits stay intact!).
+        if let Some(wt) = wt_opened {
+            self.sync_checked_out_worktree(&wt, new_tree, upserts, deletes)?;
         }
         Ok(commit_id)
     }
 
     fn sync_checked_out_worktree(
         &self,
+        wt_opened: &OpenedRepository,
         new_tree: gix::ObjectId,
         upserts: &[(&str, &[u8])],
         deletes: &[&str],
@@ -625,19 +693,35 @@ impl<'a> TaskStore<'a> {
             let full = self.worktree_path.join(rel);
             atomic_write(&full, bytes)?;
         }
-        if let Ok(wt_opened) =
-            open_fail_closed(&self.worktree_path, self.env, &OpenHooks::default())
-        {
-            let index_state = wt_opened
-                .repo
-                .index_from_tree(&new_tree)
-                .map_err(|e| format!("rebuild tasks index: {e}"))?;
-            let index_path = wt_opened.git_dir.join("index");
-            let mut idx_file = gix::index::File::from_state(index_state.into(), index_path);
-            idx_file
-                .write(Default::default(), Default::default())
-                .map_err(|e| format!("write tasks index: {e}"))?;
+        let target_index = wt_opened
+            .repo
+            .index_from_tree(&new_tree)
+            .map_err(|e| format!("read updated tasks tree: {e}"))?;
+        let mut current = wt_opened
+            .repo
+            .open_index()
+            .map_err(|e| format!("open tasks index: {e}"))?;
+        let touched: std::collections::HashSet<&[u8]> = upserts
+            .iter()
+            .map(|(p, _)| p.as_bytes())
+            .chain(deletes.iter().map(|p| p.as_bytes()))
+            .collect();
+        current.remove_entries(|_, path, _| touched.contains(&path.as_bytes()));
+        for &(rel, _) in upserts {
+            if let Some(entry) = target_index.entry_by_path(rel.into()) {
+                current.dangerously_push_entry(
+                    gix::index::entry::Stat::default(),
+                    entry.id,
+                    gix::index::entry::Flags::empty(),
+                    entry.mode,
+                    rel.into(),
+                );
+            }
         }
+        current.sort_entries();
+        current
+            .write(Default::default(), Default::default())
+            .map_err(|e| format!("write tasks index: {e}"))?;
         Ok(())
     }
 
@@ -847,11 +931,19 @@ pub fn verify_history_independence(
             }
         }
     }
-    if let Ok(Some(_)) = opened.repo.merge_base(tasks_id, target_id) {
-        return Err(
-            "refs/heads/tasks shares commit history with the target branch; keep tasks as an orphan branch"
-                .to_string(),
-        );
+    match opened.repo.merge_base(tasks_id, target_id) {
+        Ok(Some(_)) => {
+            return Err(
+                "refs/heads/tasks shares commit history with the target branch; keep tasks as an orphan branch"
+                    .to_string(),
+            );
+        }
+        Ok(None) => {}
+        Err(e) => {
+            return Err(format!(
+                "cannot verify refs/heads/tasks history independence: {e}"
+            ));
+        }
     }
     // Best-effort witness persistence when state dir exists.
     if witness_path.parent().is_some_and(std::path::Path::is_dir) {

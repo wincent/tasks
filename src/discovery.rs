@@ -36,9 +36,10 @@ pub enum ConfigScope {
     Command,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DiscoveryEnv {
     pub home: Option<PathBuf>,
+    pub xdg_config_home: Option<PathBuf>,
     pub git_config_global: Option<PathBuf>,
     pub git_config_system: Option<PathBuf>,
     pub git_config_nosystem: bool,
@@ -56,15 +57,19 @@ impl DiscoveryEnv {
         if let Some(ref raw) = count_raw {
             if let Ok(n) = raw.parse::<usize>() {
                 for i in 0..n {
-                    entries.push((
-                        std::env::var(format!("GIT_CONFIG_KEY_{i}")).ok(),
-                        std::env::var(format!("GIT_CONFIG_VALUE_{i}")).ok(),
-                    ));
+                    let k = std::env::var(format!("GIT_CONFIG_KEY_{i}")).ok();
+                    let v = std::env::var(format!("GIT_CONFIG_VALUE_{i}")).ok();
+                    let missing = k.is_none() || v.is_none();
+                    entries.push((k, v));
+                    if missing {
+                        break;
+                    }
                 }
             }
         }
         Self {
             home: std::env::var_os("HOME").map(PathBuf::from),
+            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
             git_config_global: std::env::var_os("GIT_CONFIG_GLOBAL").map(PathBuf::from),
             git_config_system: std::env::var_os("GIT_CONFIG_SYSTEM").map(PathBuf::from),
             git_config_nosystem: matches!(
@@ -368,7 +373,7 @@ pub fn parse_git_config_count(env: &DiscoveryEnv) -> Result<Vec<ConfigRecord>, S
     let count: usize = raw_count
         .parse()
         .map_err(|_| "GIT_CONFIG_COUNT must be a non-negative integer".to_string())?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::new();
     for i in 0..count {
         let (k, v) = env
             .git_config_entries
@@ -788,33 +793,63 @@ fn is_implicit_git_directory(path: &Path) -> bool {
         || s.contains("/.git/modules/")
 }
 
+/// Load raw system, XDG, and global Git config records (without expanding includes)
+/// following Git's exact precedence:
+/// 1. System config (`GIT_CONFIG_SYSTEM`, or `/etc/gitconfig` when unset and `!GIT_CONFIG_NOSYSTEM`)
+/// 2. Global config: if `GIT_CONFIG_GLOBAL` is set, read only that file (or none if empty);
+///    otherwise read XDG (`$XDG_CONFIG_HOME/git/config` or `$HOME/.config/git/config`)
+///    followed by `$HOME/.gitconfig`.
+pub fn load_system_and_global_records(env: &DiscoveryEnv) -> Result<Vec<ConfigRecord>, String> {
+    let mut file_records = Vec::new();
+    // 1. System config
+    if !env.git_config_nosystem {
+        let sys_path = match &env.git_config_system {
+            Some(p) if p.as_os_str().is_empty() => None,
+            Some(p) => Some(p.clone()),
+            None => Some(PathBuf::from("/etc/gitconfig")),
+        };
+        if let Some(sys) = sys_path {
+            file_records.extend(load_included_file(&sys, ConfigScope::System, true)?);
+        }
+    }
+    // 2. Global config (GIT_CONFIG_GLOBAL overrides both XDG and ~/.gitconfig)
+    if let Some(ref g) = env.git_config_global {
+        if !g.as_os_str().is_empty() {
+            file_records.extend(load_included_file(g, ConfigScope::Global, true)?);
+        }
+    } else {
+        let xdg_path = match &env.xdg_config_home {
+            Some(xdg) if !xdg.as_os_str().is_empty() && xdg.is_absolute() => {
+                Some(xdg.join("git").join("config"))
+            }
+            _ => env
+                .home
+                .as_ref()
+                .filter(|h| !h.as_os_str().is_empty())
+                .map(|h| h.join(".config").join("git").join("config")),
+        };
+        if let Some(xp) = xdg_path {
+            file_records.extend(load_included_file(&xp, ConfigScope::Global, true)?);
+        }
+        if let Some(ref home) = env.home {
+            if !home.as_os_str().is_empty() {
+                file_records.extend(load_included_file(
+                    &home.join(".gitconfig"),
+                    ConfigScope::Global,
+                    true,
+                )?);
+            }
+        }
+    }
+    Ok(file_records)
+}
+
 /// Load system, global, and command-scope protected configuration records BEFORE
 /// touching any repository path. Rejects command-scope `safe.directory` up front.
 pub fn load_protected_config(
     env: &DiscoveryEnv,
 ) -> Result<(Vec<ConfigRecord>, Vec<ConfigRecord>), String> {
-    let mut file_records = Vec::new();
-    // System config
-    if !env.git_config_nosystem {
-        if let Some(ref sys) = env.git_config_system {
-            if !sys.as_os_str().is_empty() {
-                file_records.extend(load_included_file(sys, ConfigScope::System, true)?);
-            }
-        }
-    }
-    // Global config
-    let global_path = if let Some(ref g) = env.git_config_global {
-        if g.as_os_str().is_empty() {
-            None
-        } else {
-            Some(g.clone())
-        }
-    } else {
-        env.home.as_ref().map(|h| h.join(".gitconfig"))
-    };
-    if let Some(gp) = global_path {
-        file_records.extend(load_included_file(&gp, ConfigScope::Global, true)?);
-    }
+    let file_records = load_system_and_global_records(env)?;
 
     // Command scope: GIT_CONFIG_COUNT first, then GIT_CONFIG_PARAMETERS (matching Git precedence).
     let mut cmd_records = parse_git_config_count(env)?;
@@ -1113,10 +1148,25 @@ pub fn open_fail_closed(
         hook(&abs_start, &raw_git_dir)?;
     }
 
-    // 10. Open with gix, injecting validated command-scope overrides (including GIT_CONFIG_PARAMETERS!).
+    // 10. Open with gix, injecting validated command-scope overrides (excluding
+    //     already-expanded `include.*`/`includeif.*` directives) AND neutralizing
+    //     any configured external `filter.*.{clean,smudge,process}` drivers as
+    //     defense-in-depth so `gix-status`/`gix-filter` can never spawn external filters!
     let mut cli_overrides = Vec::new();
+    let mut filter_drivers_to_neutralize = std::collections::HashSet::new();
     for rec in &effective_records {
+        if let Some(rest) = rec.key.strip_prefix("filter.") {
+            if let Some(dot) = rest.rfind('.') {
+                let op = &rest[dot + 1..];
+                if matches!(op, "clean" | "smudge" | "process") {
+                    filter_drivers_to_neutralize.insert(rec.key.clone());
+                }
+            }
+        }
         if rec.scope == ConfigScope::Command {
+            if rec.key == "include.path" || rec.key.starts_with("includeif.") {
+                continue;
+            }
             if let Some(ref v) = rec.value {
                 cli_overrides.push(BString::from(format!("{}={}", rec.key, v)));
             } else {
@@ -1124,15 +1174,25 @@ pub fn open_fail_closed(
             }
         }
     }
+    for key in filter_drivers_to_neutralize {
+        cli_overrides.push(BString::from(format!("{key}=")));
+    }
     let mut open_opts = gix::open::Options::isolated()
         .with_enforced_trust(gix::sec::Trust::Full)
         .open_path_as_is(false)
         .config_overrides(cli_overrides);
     // Re-enable local + worktree + includes now that every target has been preflighted.
     let mut perms = gix::open::Permissions::all();
-    perms.config.system = !env.git_config_nosystem && env.git_config_system.is_some();
+    perms.config.system = !env.git_config_nosystem
+        && env
+            .git_config_system
+            .as_deref()
+            .is_none_or(|p| !p.as_os_str().is_empty());
     perms.config.git = false;
-    perms.config.user = env.git_config_global.is_some() || env.home.is_some();
+    perms.config.user = match &env.git_config_global {
+        Some(g) => !g.as_os_str().is_empty(),
+        None => env.home.is_some() || env.xdg_config_home.is_some(),
+    };
     perms.config.env = false; // We already evaluated and injected env config safely above!
     open_opts = open_opts.permissions(perms);
     if let Some(ref sys) = env.git_config_system {
@@ -1248,34 +1308,17 @@ pub fn prospective_worktree_config(
         protected_only: false,
     };
 
-    // Re-evaluate system/global + local + command under the FUTURE gitdir & branch context!
-    let mut base = Vec::new();
-    if !env.git_config_nosystem {
-        if let Some(ref sys) = env.git_config_system {
-            if !sys.as_os_str().is_empty() {
-                base.extend(load_included_file(sys, ConfigScope::System, true)?);
-            }
-        }
-    }
-    let global_path = if let Some(ref g) = env.git_config_global {
-        if g.as_os_str().is_empty() {
-            None
-        } else {
-            Some(g.clone())
-        }
-    } else {
-        env.home.as_ref().map(|h| h.join(".gitconfig"))
-    };
-    if let Some(gp) = global_path {
-        base.extend(load_included_file(&gp, ConfigScope::Global, true)?);
-    }
+    // Re-evaluate system/XDG/global + local + command under the FUTURE gitdir & branch context!
+    let mut base = load_system_and_global_records(env)?;
     let local_cfg = opened.common_dir.join("config");
-    if let Ok((bytes, _)) = read_bounded_regular_file(&local_cfg, true, MAX_CONFIG_BYTES) {
-        base.extend(parse_config_bytes_safe(
+    match read_bounded_regular_file(&local_cfg, true, MAX_CONFIG_BYTES) {
+        Ok((bytes, _)) => base.extend(parse_config_bytes_safe(
             &bytes,
             Some(local_cfg),
             ConfigScope::Local,
-        )?);
+        )?),
+        Err(SafeFsError::NotFound) => {}
+        Err(_) => return Err("cannot read repository configuration".to_string()),
     }
     let mut out = evaluate_records_with_includes(&base, &ctx, true, false)?;
 

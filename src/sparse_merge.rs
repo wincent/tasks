@@ -271,7 +271,10 @@ pub fn merge_clean_into_index(
             .tree_id()
             .map_err(|e| SparseMergeError::Other(format!("read merge base tree: {e}")))?
             .detach(),
-        Ok(None) | Err(_) => gix::ObjectId::empty_tree(mem_repo.object_hash()),
+        Ok(None) => gix::ObjectId::empty_tree(mem_repo.object_hash()),
+        Err(e) => {
+            return Err(SparseMergeError::Other(format!("resolve merge base: {e}")));
+        }
     };
 
     // 1. Preflight external merge drivers on every 3-way touched path (including
@@ -360,8 +363,17 @@ pub fn merge_clean_into_index(
     }
 
     let mut editor = outcome.tree;
+    let mut newly_written_trees: Vec<(gix::ObjectId, Vec<u8>)> = Vec::new();
     let merged_tree_id = editor
-        .write(|tree| mem_repo.write_object(tree).map(|id| id.detach()))
+        .write(|tree| -> Result<gix::ObjectId, String> {
+            use gix::objs::WriteTo;
+            let mut raw = Vec::new();
+            tree.write_to(&mut raw).map_err(|e| e.to_string())?;
+            let id = ObjWrite::write_buf(&mem_repo, gix::objs::Kind::Tree, &raw)
+                .map_err(|e| e.to_string())?;
+            newly_written_trees.push((id, raw));
+            Ok(id)
+        })
         .map_err(|e| SparseMergeError::Other(format!("write in-memory merged tree: {e}")))?;
     let after_index = mem_repo
         .index_from_tree(&merged_tree_id)
@@ -380,7 +392,7 @@ pub fn merge_clean_into_index(
     )?;
 
     // 4. COMMIT PHASE: All preflight checks succeeded!
-    //    a) Persist newly merged blobs from RAM into the real ODB.
+    //    a) Persist newly merged blobs AND newly created trees from RAM into the real ODB.
     for (expected_id, data) in &newly_written_blobs {
         if opened
             .repo
@@ -393,6 +405,18 @@ pub fn merge_clean_into_index(
                 .write_blob(data)
                 .map_err(|e| SparseMergeError::Other(format!("persist merged blob: {e}")))?
                 .detach();
+            debug_assert_eq!(written, *expected_id);
+        }
+    }
+    for (expected_id, raw_tree) in &newly_written_trees {
+        if opened
+            .repo
+            .try_find_object(*expected_id)
+            .map_err(|e| SparseMergeError::Other(e.to_string()))?
+            .is_none()
+        {
+            let written = ObjWrite::write_buf(&opened.repo, gix::objs::Kind::Tree, raw_tree)
+                .map_err(|e| SparseMergeError::Other(format!("persist merged tree: {e}")))?;
             debug_assert_eq!(written, *expected_id);
         }
     }
