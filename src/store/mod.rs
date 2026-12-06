@@ -1,0 +1,898 @@
+pub mod task;
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::PathBuf;
+
+use gix::bstr::ByteSlice;
+use gix::objs::tree::EntryKind;
+use gix::objs::{Commit, CommitRef, TreeRefIter};
+
+use crate::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed};
+use crate::history::{
+    TOPIC_BLOB_INVALID_UTF8, TOPIC_BLOB_TOPIC_HEADER, history_paths_unsorted, scan_topic_blobs,
+    tree_ticket_entries,
+};
+use crate::inspect::{reference_exact, tree_at};
+use crate::safe_fs::{MAX_CONFIG_BYTES, SafeFsError, read_bounded_regular_file};
+use crate::signing::{parse_signing_policy, sign_payload};
+use crate::state::{StateLock, atomic_write, repo_state_dir};
+use crate::transactions::{
+    RefTransaction, SignatureEnv, TreeEdit, branch_signatures, commit_buffer, edit_tree,
+    evaluate_branch_config, write_signed_commit,
+};
+use crate::worktrees::{ActorSignature, add_attached_worktree};
+
+pub use task::*;
+
+/// Metadata store anchored at `refs/heads/tasks` and its optional linked worktree
+/// at `<parent(common_dir)>/tasks`.
+pub struct TaskStore<'a> {
+    pub opened: &'a OpenedRepository,
+    pub env: &'a DiscoveryEnv,
+    pub config: RepoConfig,
+    /// Path where the `tasks` worktree lives (or would live if checked out).
+    pub worktree_path: PathBuf,
+    /// `true` if `worktree_path` is checked out and backed by `refs/heads/tasks`.
+    pub checked_out: bool,
+    pub head_id: gix::ObjectId,
+}
+
+impl<'a> TaskStore<'a> {
+    /// Expected linked worktree directory for the `tasks` branch.
+    pub fn location(opened: &OpenedRepository) -> PathBuf {
+        let parent = opened
+            .common_dir
+            .parent()
+            .unwrap_or(opened.common_dir.as_path());
+        parent.join("tasks")
+    }
+
+    /// Open an existing `tasks` store from `refs/heads/tasks` (never creates a
+    /// worktree on read-only commands!).
+    pub fn open(opened: &'a OpenedRepository, env: &'a DiscoveryEnv) -> Result<Self, String> {
+        let tasks_ref = reference_exact(opened, BRANCH).map_err(|_| {
+            "tasks branch is not initialized; run `tasks init --prefix YOURPREFIX` first"
+                .to_string()
+        })?;
+        let head_id = tasks_ref
+            .id
+            .ok_or_else(|| "refs/heads/tasks must not be symbolic".to_string())?;
+
+        // Read `.tasks.yml` from committed tree (or checked-out worktree if present).
+        let worktree_path = Self::location(opened);
+        let checked_out = worktree_path.join(".git").exists();
+
+        let cfg_bytes = read_tree_blob_at(opened, head_id, ".tasks.yml")?
+            .ok_or_else(|| "missing .tasks.yml on refs/heads/tasks".to_string())?;
+        let config = parse_repo_config(&cfg_bytes)?;
+
+        // Enforce orphan history independence against default_target_branch (if it exists).
+        let target_ref = format!("refs/heads/{}", config.default_target_branch);
+        if let Ok(target) = reference_exact(opened, &target_ref) {
+            if let Some(target_id) = target.id {
+                verify_history_independence(opened, head_id, target_id)?;
+            }
+        }
+
+        Ok(Self {
+            opened,
+            env,
+            config,
+            worktree_path,
+            checked_out,
+            head_id,
+        })
+    }
+
+    /// Single-pass validation of all active + archived tasks (filenames, headings,
+    /// statuses, topics, UTF-8, merge conflict markers, duplicate ticket numbers).
+    pub fn check_all_tasks(&self) -> Result<usize, String> {
+        let mut seen_numbers = std::collections::HashSet::new();
+        let mut count = 0usize;
+
+        let mut check_entry =
+            |rel: &str, base: &str, mode: u32, blob_id: gix::ObjectId| -> Result<(), String> {
+                let Some((prefix, number, _)) = parse_ticket_base(base) else {
+                    return Ok(());
+                };
+                if prefix != self.config.prefix {
+                    return Ok(());
+                }
+                if mode != 0o100644 && mode != 0o100755 {
+                    return Err(format!("{rel}: task must be a regular file"));
+                }
+                if !seen_numbers.insert(number) {
+                    return Err(format!(
+                        "duplicate task record for {}",
+                        format_id(&prefix, number)
+                    ));
+                }
+                let raw = self
+                    .opened
+                    .repo
+                    .find_blob(blob_id)
+                    .map_err(|e| format!("read {rel}: {e}"))?;
+                let text = std::str::from_utf8(&raw.data)
+                    .map_err(|_| format!("{rel}: task must be UTF-8"))?;
+                let id = format_id(&prefix, number);
+                let _ = parse_task_record(text, &id, base).map_err(|e| format!("{rel}: {e}"))?;
+                count += 1;
+                Ok(())
+            };
+
+        for e in tree_at(self.opened, self.head_id, None)? {
+            check_entry(&e.name, &e.name, e.mode, e.id)?;
+        }
+        if let Ok(buckets) = tree_at(self.opened, self.head_id, Some(ARCHIVE_DIR)) {
+            for b in buckets {
+                if b.name.starts_with('.') {
+                    continue;
+                }
+                let dir = format!("{ARCHIVE_DIR}/{}", b.name);
+                if b.mode != 0o040000 || !valid_archive_bucket(&dir) {
+                    return Err(format!("{dir}: expected an archive bucket directory"));
+                }
+                for e in tree_at(self.opened, self.head_id, Some(&dir))? {
+                    let rel = format!("{dir}/{}", e.name);
+                    check_entry(&rel, &e.name, e.mode, e.id)?;
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    /// Initialize orphan `refs/heads/tasks` branch with `.tasks.yml` (CAS create,
+    /// optional commit signing, and linked worktree checkout).
+    pub fn init(
+        opened: &'a OpenedRepository,
+        env: &'a DiscoveryEnv,
+        prefix: &str,
+        default_target_branch: Option<&str>,
+        sig_env: &SignatureEnv,
+        checkout_worktree: bool,
+    ) -> Result<Self, String> {
+        let upper = prefix.to_ascii_uppercase();
+        if !valid_prefix(&upper) {
+            return Err(format!(
+                "invalid prefix {prefix:?}: must start with an uppercase ASCII letter followed by uppercase letters or digits"
+            ));
+        }
+        let target_branch = default_target_branch.unwrap_or(DEFAULT_TARGET_BRANCH);
+        if !valid_topic(target_branch) || target_branch.to_ascii_lowercase().starts_with("task/") {
+            return Err(format!("invalid default_target_branch {target_branch:?}"));
+        }
+
+        let lock_path = repo_state_dir(&opened.common_dir).join("metadata.lock");
+        let _lock = StateLock::try_exclusive(&lock_path).map_err(|e| e.to_string())?;
+
+        if reference_exact(opened, BRANCH).is_ok() {
+            return Err("tasks branch already exists".to_string());
+        }
+
+        let cfg = RepoConfig {
+            prefix: upper,
+            default_target_branch: target_branch.to_owned(),
+        };
+        let cfg_text = format_repo_config(&cfg);
+        let cfg_blob = opened
+            .repo
+            .write_blob(cfg_text.as_bytes())
+            .map_err(|e| format!("write .tasks.yml blob: {e}"))?
+            .detach();
+        let tree_id = edit_tree(
+            opened,
+            None,
+            &[TreeEdit {
+                path: ".tasks.yml".to_string(),
+                entry: Some((cfg_blob, 0o100644)),
+            }],
+        )?;
+
+        let sigs = branch_signatures(opened, env, BRANCH, sig_env)?;
+        let commit_id = create_tasks_commit(
+            opened,
+            env,
+            tree_id,
+            &[],
+            &sigs.author,
+            &sigs.committer,
+            "chore: initialize tasks branch\n",
+        )?;
+
+        let mut expected = BTreeMap::new();
+        expected.insert(BRANCH.to_string(), None);
+        let tx = RefTransaction::prepare(
+            opened,
+            Some(BRANCH),
+            Some(commit_id),
+            &expected,
+            Some(sigs.committer),
+            "initialize tasks",
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+
+        let worktree_path = Self::location(opened);
+        let mut checked_out = false;
+        if checkout_worktree && !worktree_path.exists() {
+            ensure_tasks_excluded(&opened.common_dir)?;
+            add_attached_worktree(opened, env, "tasks", &worktree_path, BRANCH)?;
+            checked_out = true;
+        }
+
+        Ok(Self {
+            opened,
+            env,
+            config: cfg,
+            worktree_path,
+            checked_out,
+            head_id: commit_id,
+        })
+    }
+
+    /// Scan active (and optionally archived) tasks directly from `refs/heads/tasks`
+    /// (zero worktree required!). Returns tasks sorted by ascending ticket number.
+    pub fn scan(&self, include_archived: bool, include_content: bool) -> Result<Vec<Task>, String> {
+        let mut tasks = Vec::new();
+        let root_entries = tree_at(self.opened, self.head_id, None)?;
+        for e in root_entries {
+            if e.mode != 0o100644 && e.mode != 0o100755 {
+                continue;
+            }
+            if let Some((prefix, number, _decoded)) = parse_ticket_base(&e.name) {
+                if prefix != self.config.prefix {
+                    continue;
+                }
+                let raw = self
+                    .opened
+                    .repo
+                    .find_blob(e.id)
+                    .map_err(|err| format!("read {}: {err}", e.name))?;
+                let text = std::str::from_utf8(&raw.data)
+                    .map_err(|_| format!("{}: task must be UTF-8", e.name))?;
+                let id = format_id(&prefix, number);
+                let (title, status) = parse_task_record(text, &id, &e.name)
+                    .map_err(|err| format!("{}: {err}", e.name))?;
+                tasks.push(Task {
+                    number,
+                    title,
+                    status,
+                    path: self
+                        .worktree_path
+                        .join(&e.name)
+                        .to_string_lossy()
+                        .into_owned(),
+                    archived: false,
+                    content: if include_content {
+                        text.to_owned()
+                    } else {
+                        String::new()
+                    },
+                    activity: Vec::new(),
+                });
+            }
+        }
+
+        if include_archived {
+            if let Ok(buckets) = tree_at(self.opened, self.head_id, Some(ARCHIVE_DIR)) {
+                for bucket in buckets {
+                    if bucket.mode != 0o040000 {
+                        continue;
+                    }
+                    let bucket_dir = format!("{ARCHIVE_DIR}/{}", bucket.name);
+                    if !valid_archive_bucket(&bucket_dir) {
+                        continue;
+                    }
+                    let entries = tree_at(self.opened, self.head_id, Some(&bucket_dir))?;
+                    for e in entries {
+                        if e.mode != 0o100644 && e.mode != 0o100755 {
+                            continue;
+                        }
+                        if let Some((prefix, number, _)) = parse_ticket_base(&e.name) {
+                            if prefix != self.config.prefix {
+                                continue;
+                            }
+                            let rel = format!("{bucket_dir}/{}", e.name);
+                            let raw = self
+                                .opened
+                                .repo
+                                .find_blob(e.id)
+                                .map_err(|err| format!("read {rel}: {err}"))?;
+                            let text = std::str::from_utf8(&raw.data)
+                                .map_err(|_| format!("{rel}: task must be UTF-8"))?;
+                            let id = format_id(&prefix, number);
+                            let (title, status) = parse_task_record(text, &id, &e.name)
+                                .map_err(|err| format!("{rel}: {err}"))?;
+                            tasks.push(Task {
+                                number,
+                                title,
+                                status,
+                                path: self.worktree_path.join(&rel).to_string_lossy().into_owned(),
+                                archived: true,
+                                content: if include_content {
+                                    text.to_owned()
+                                } else {
+                                    String::new()
+                                },
+                                activity: Vec::new(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        tasks.sort_by_key(|t| t.number);
+        Ok(tasks)
+    }
+
+    /// Read a single ticket by number (searches active root + canonical archive bucket).
+    pub fn read(&self, number: usize) -> Result<Task, String> {
+        let id = format_id(&self.config.prefix, number);
+        let prefix = format!("{id} ");
+        let bucket = archive_bucket(number);
+        let entries = tree_ticket_entries(self.opened, self.head_id, &bucket, &prefix)?;
+        let matching: Vec<_> = entries
+            .into_iter()
+            .filter(|e| {
+                let base = e.name.rsplit('/').next().unwrap_or(&e.name);
+                matches!(parse_ticket_base(base), Some((p, n, _)) if p == self.config.prefix && n == number)
+            })
+            .collect();
+        if matching.is_empty() {
+            return Err(format!("task {id} not found"));
+        }
+        if matching.len() > 1 {
+            return Err(format!("ambiguous task records for {id}"));
+        }
+        let e = &matching[0];
+        if e.mode != 0o100644 && e.mode != 0o100755 {
+            return Err(format!("{}: task must be a regular file", e.name));
+        }
+        let raw = self
+            .opened
+            .repo
+            .find_blob(e.id)
+            .map_err(|err| format!("read {}: {err}", e.name))?;
+        let text = std::str::from_utf8(&raw.data)
+            .map_err(|_| format!("{}: task must be UTF-8", e.name))?;
+        let base = e.name.rsplit('/').next().unwrap_or(&e.name);
+        let (title, status) = parse_task_record(text, &id, base)?;
+        Ok(Task {
+            number,
+            title,
+            status,
+            path: self
+                .worktree_path
+                .join(&e.name)
+                .to_string_lossy()
+                .into_owned(),
+            archived: e.name.contains('/'),
+            content: text.to_owned(),
+            activity: Vec::new(),
+        })
+    }
+
+    /// Return the task's repository-relative path on `refs/heads/tasks`.
+    pub fn relative_path(&self, task: &Task) -> String {
+        let base = task.path.rsplit('/').next().unwrap_or(&task.path);
+        if task.archived {
+            format!("{}/{base}", archive_bucket(task.number))
+        } else {
+            base.to_owned()
+        }
+    }
+
+    /// Allocate the next strictly monotonically increasing task number by
+    /// scanning legacy `ledger.json` + all historical paths on `refs/heads/tasks`
+    /// so deleted task numbers are never reused.
+    pub fn next_task_number(&self) -> Result<usize, String> {
+        let mut max_num = 0usize;
+        let ledger_path = repo_state_dir(&self.opened.common_dir).join("ledger.json");
+        if let Ok((bytes, _)) = read_bounded_regular_file(&ledger_path, true, MAX_CONFIG_BYTES) {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if let Some(hw) = v.get("high_water").and_then(|x| x.as_u64()) {
+                    max_num = max_num.max(hw as usize);
+                }
+            }
+        }
+        // Scan entire commit history of refs/heads/tasks (depth 2 covers root + archive/<bucket>/)
+        let hist_paths = history_paths_unsorted(self.opened, &[self.head_id], "", 2)?;
+        for p in hist_paths {
+            let base = p.rsplit('/').next().unwrap_or(&p);
+            if let Some((pref, n, _)) = parse_ticket_base(base) {
+                if pref == self.config.prefix && in_ticket_location(&p, n) && n > max_num {
+                    max_num = n;
+                }
+            }
+        }
+        Ok(max_num + 1)
+    }
+
+    /// List committed artifact filenames under `storage/<ID>/`.
+    pub fn artifacts(&self, task: &Task) -> Result<Vec<String>, String> {
+        let dir = task.artifact_directory();
+        match tree_at(self.opened, self.head_id, Some(&dir)) {
+            Ok(entries) => {
+                let mut names: Vec<String> = entries.into_iter().map(|e| e.name).collect();
+                names.sort();
+                Ok(names)
+            }
+            Err(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// Fast ODB scan of all committed `Topic:` values across active + archived tickets.
+    pub fn committed_topics(&self) -> Result<HashMap<String, String>, String> {
+        let mut candidates: Vec<(String, String, gix::ObjectId)> = Vec::new();
+        for e in tree_at(self.opened, self.head_id, None)? {
+            if let Some((pref, n, _)) = parse_ticket_base(&e.name) {
+                if e.mode == 0o100644 || e.mode == 0o100755 {
+                    candidates.push((e.name, format_id(&pref, n), e.id));
+                }
+            }
+        }
+        if let Ok(buckets) = tree_at(self.opened, self.head_id, Some(ARCHIVE_DIR)) {
+            for b in buckets {
+                if b.mode != 0o040000 {
+                    continue;
+                }
+                let dir = format!("{ARCHIVE_DIR}/{}", b.name);
+                if !valid_archive_bucket(&dir) {
+                    continue;
+                }
+                for e in tree_at(self.opened, self.head_id, Some(&dir))? {
+                    if let Some((pref, n, _)) = parse_ticket_base(&e.name) {
+                        if e.mode == 0o100644 || e.mode == 0o100755 {
+                            candidates.push((
+                                format!("{dir}/{}", e.name),
+                                format_id(&pref, n),
+                                e.id,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let oids: Vec<gix::ObjectId> = candidates.iter().map(|c| c.2).collect();
+        let scan = scan_topic_blobs(self.opened, &oids);
+        let mut topics = HashMap::new();
+        for m in scan.matches {
+            let (ref name, ref id, _) = candidates[m.index];
+            if m.flags & TOPIC_BLOB_INVALID_UTF8 != 0 {
+                return Err(format!("read topic in {name}: task must be UTF-8"));
+            }
+            let text = std::str::from_utf8(&m.data)
+                .map_err(|_| format!("read topic in {name}: task must be UTF-8"))?;
+            let topic = if m.flags == TOPIC_BLOB_TOPIC_HEADER {
+                parse_topic_header(text)?
+            } else {
+                parse_topic(text)?
+            };
+            if let Some(t) = topic {
+                topics.insert(t, id.clone());
+            }
+        }
+        if let Some(err) = scan.failed_err {
+            return Err(err);
+        }
+        Ok(topics)
+    }
+
+    /// Resolve last-modified UTC commit timestamp (seconds) for a task on `refs/heads/tasks`.
+    pub fn task_updated_unix(&self, task: &Task) -> Result<i64, String> {
+        let rel = self.relative_path(task);
+        let hash_kind = self.opened.repo.object_hash();
+        let mut cur = Some(self.head_id);
+        let mut last_blob: Option<gix::ObjectId> = None;
+        let mut last_time: i64 = 0;
+
+        while let Some(cid) = cur {
+            let obj = self
+                .opened
+                .repo
+                .find_object(cid)
+                .map_err(|e| format!("walk history {cid}: {e}"))?;
+            let commit = CommitRef::from_bytes(&obj.data, hash_kind)
+                .map_err(|e| format!("parse commit {cid}: {e}"))?;
+            let tree_id = commit.tree();
+            let committer_secs = commit
+                .committer()
+                .map_err(|e| format!("parse committer: {e}"))?
+                .seconds();
+            let blob_at = lookup_blob_oid_in_tree(self.opened, tree_id, &rel)?;
+            match last_blob {
+                None => {
+                    last_blob = blob_at;
+                    last_time = committer_secs;
+                }
+                Some(prev_id) => {
+                    if blob_at != Some(prev_id) {
+                        return Ok(last_time);
+                    }
+                    last_time = committer_secs;
+                }
+            }
+            cur = commit.parents().next();
+        }
+        Ok(last_time)
+    }
+
+    /// Commit file upserts & deletions atomically to `refs/heads/tasks` under
+    /// `metadata.lock` + CAS `RefTransaction` + optional GPG/SSH commit signing,
+    /// and mirror changes to the checked-out `tasks` worktree if present.
+    pub fn commit_changes(
+        &mut self,
+        upserts: &[(&str, &[u8])],
+        deletes: &[&str],
+        message: &str,
+        sig_env: &SignatureEnv,
+    ) -> Result<gix::ObjectId, String> {
+        let lock_path = repo_state_dir(&self.opened.common_dir).join("metadata.lock");
+        let _lock = StateLock::try_exclusive(&lock_path).map_err(|e| e.to_string())?;
+
+        // Re-read fresh head under lock.
+        let cur_head = reference_exact(self.opened, BRANCH)?
+            .id
+            .ok_or_else(|| "refs/heads/tasks is symbolic".to_string())?;
+        if cur_head != self.head_id {
+            return Err("refs/heads/tasks changed concurrently; retry".to_string());
+        }
+        let base_tree = self
+            .opened
+            .repo
+            .find_commit(cur_head)
+            .map_err(|e| format!("read tasks head: {e}"))?
+            .tree_id()
+            .map_err(|e| format!("read tasks tree: {e}"))?
+            .detach();
+
+        let mut edits = Vec::with_capacity(upserts.len() + deletes.len());
+        for &del in deletes {
+            edits.push(TreeEdit {
+                path: del.to_owned(),
+                entry: None,
+            });
+        }
+        for &(rel, bytes) in upserts {
+            let blob_id = self
+                .opened
+                .repo
+                .write_blob(bytes)
+                .map_err(|e| format!("write blob for {rel}: {e}"))?
+                .detach();
+            edits.push(TreeEdit {
+                path: rel.to_owned(),
+                entry: Some((blob_id, 0o100644)),
+            });
+        }
+        let new_tree = edit_tree(self.opened, Some(base_tree), &edits)?;
+        if new_tree == base_tree {
+            return Ok(cur_head);
+        }
+
+        let sigs = branch_signatures(self.opened, self.env, BRANCH, sig_env)?;
+        let commit_msg = if message.ends_with('\n') {
+            message.to_owned()
+        } else {
+            format!("{message}\n")
+        };
+        let commit_id = create_tasks_commit(
+            self.opened,
+            self.env,
+            new_tree,
+            &[cur_head],
+            &sigs.author,
+            &sigs.committer,
+            &commit_msg,
+        )?;
+
+        let mut expected = BTreeMap::new();
+        expected.insert(BRANCH.to_string(), Some(cur_head));
+        let tx = RefTransaction::prepare(
+            self.opened,
+            Some(BRANCH),
+            Some(commit_id),
+            &expected,
+            Some(sigs.committer),
+            message,
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        self.head_id = commit_id;
+
+        // If the linked `tasks` worktree is checked out on disk, sync worktree files & index!
+        if self.checked_out {
+            self.sync_checked_out_worktree(new_tree, upserts, deletes)?;
+        }
+        Ok(commit_id)
+    }
+
+    fn sync_checked_out_worktree(
+        &self,
+        new_tree: gix::ObjectId,
+        upserts: &[(&str, &[u8])],
+        deletes: &[&str],
+    ) -> Result<(), String> {
+        for &del in deletes {
+            let full = self.worktree_path.join(del);
+            if fs::symlink_metadata(&full).is_ok() {
+                fs::remove_file(&full).map_err(|e| format!("remove {del}: {e}"))?;
+            }
+        }
+        for &(rel, bytes) in upserts {
+            let full = self.worktree_path.join(rel);
+            atomic_write(&full, bytes)?;
+        }
+        if let Ok(wt_opened) =
+            open_fail_closed(&self.worktree_path, self.env, &OpenHooks::default())
+        {
+            let index_state = wt_opened
+                .repo
+                .index_from_tree(&new_tree)
+                .map_err(|e| format!("rebuild tasks index: {e}"))?;
+            let index_path = wt_opened.git_dir.join("index");
+            let mut idx_file = gix::index::File::from_state(index_state.into(), index_path);
+            idx_file
+                .write(Default::default(), Default::default())
+                .map_err(|e| format!("write tasks index: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Archive or unarchive one or more task numbers in a single atomic commit.
+    pub fn move_tasks(
+        &mut self,
+        numbers: &[usize],
+        archive: bool,
+        sig_env: &SignatureEnv,
+    ) -> Result<Vec<Task>, String> {
+        let mut upserts: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut deletes: Vec<String> = Vec::new();
+        let mut moved: Vec<Task> = Vec::new();
+
+        for &n in numbers {
+            let mut t = self.read(n)?;
+            if archive && t.archived {
+                return Err(format!("{} is already archived", t.id()));
+            }
+            if !archive && !t.archived {
+                return Err(format!("{} is not archived", t.id()));
+            }
+            let src = self.relative_path(&t);
+            let base = src.rsplit('/').next().unwrap_or(&src).to_owned();
+            let dst = if archive {
+                format!("{}/{base}", archive_bucket(n))
+            } else {
+                base
+            };
+            deletes.push(src);
+            upserts.push((dst.clone(), t.content.as_bytes().to_vec()));
+            t.archived = archive;
+            t.path = self.worktree_path.join(&dst).to_string_lossy().into_owned();
+            moved.push(t);
+        }
+
+        let action = if archive { "archive" } else { "unarchive" };
+        let ids: Vec<String> = moved.iter().map(Task::id).collect();
+        let msg = format!("chore: {action} {}", ids.join(", "));
+        let up_refs: Vec<(&str, &[u8])> = upserts
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        let del_refs: Vec<&str> = deletes.iter().map(String::as_str).collect();
+        self.commit_changes(&up_refs, &del_refs, &msg, sig_env)?;
+        Ok(moved)
+    }
+
+    /// Store one or more files as artifacts under `storage/<ID>/`.
+    pub fn store_artifacts(
+        &mut self,
+        task: &Task,
+        files: &[(String, Vec<u8>)],
+        sig_env: &SignatureEnv,
+    ) -> Result<Vec<String>, String> {
+        let existing = self.artifacts(task)?;
+        let dir = task.artifact_directory();
+        let mut upserts: Vec<(String, &[u8])> = Vec::new();
+        let mut stored_paths = Vec::new();
+
+        for (name, data) in files {
+            if !valid_artifact_name(name) {
+                return Err(format!("invalid artifact name {name:?}"));
+            }
+            if existing.iter().any(|e| e == name) {
+                return Err(format!(
+                    "artifact {name:?} already exists for {}",
+                    task.id()
+                ));
+            }
+            let rel = format!("{dir}/{name}");
+            stored_paths.push(rel.clone());
+            upserts.push((rel, data.as_slice()));
+        }
+        let up_refs: Vec<(&str, &[u8])> = upserts.iter().map(|(p, b)| (p.as_str(), *b)).collect();
+        let msg = format!("chore: store artifacts for {}", task.id());
+        self.commit_changes(&up_refs, &[], &msg, sig_env)?;
+        Ok(stored_paths)
+    }
+}
+
+fn create_tasks_commit(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    tree_id: gix::ObjectId,
+    parents: &[gix::ObjectId],
+    author: &ActorSignature,
+    committer: &ActorSignature,
+    message: &str,
+) -> Result<gix::ObjectId, String> {
+    let records = evaluate_branch_config(opened, env, BRANCH)?;
+    let policy = parse_signing_policy(&records, env.home.as_deref())?;
+    if policy.sign {
+        let payload = commit_buffer(opened, tree_id, parents, author, committer, message)?;
+        let dir = opened.work_dir.as_deref().unwrap_or(&opened.common_dir);
+        let sig = sign_payload(&policy, &payload, committer, dir, env.home.as_deref())?;
+        return write_signed_commit(opened, &payload, &sig);
+    }
+    let commit = Commit {
+        tree: tree_id,
+        parents: parents.iter().copied().collect(),
+        author: gix::actor::Signature {
+            name: author.name.clone().into(),
+            email: author.email.clone().into(),
+            time: gix::date::Time::new(author.unix_seconds, author.offset_minutes * 60),
+        },
+        committer: gix::actor::Signature {
+            name: committer.name.clone().into(),
+            email: committer.email.clone().into(),
+            time: gix::date::Time::new(committer.unix_seconds, committer.offset_minutes * 60),
+        },
+        encoding: None,
+        message: message.into(),
+        extra_headers: Vec::new(),
+    };
+    opened
+        .repo
+        .write_object(commit)
+        .map_err(|e| format!("write tasks commit: {e}"))
+        .map(|id| id.detach())
+}
+
+fn read_tree_blob_at(
+    opened: &OpenedRepository,
+    commit_id: gix::ObjectId,
+    rel_path: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let tree_id = opened
+        .repo
+        .find_commit(commit_id)
+        .map_err(|e| format!("read commit {commit_id}: {e}"))?
+        .tree_id()
+        .map_err(|e| format!("read commit tree: {e}"))?
+        .detach();
+    let Some(blob_id) = lookup_blob_oid_in_tree(opened, tree_id, rel_path)? else {
+        return Ok(None);
+    };
+    let blob = opened
+        .repo
+        .find_blob(blob_id)
+        .map_err(|e| format!("read blob {rel_path}: {e}"))?;
+    Ok(Some(blob.detach().data))
+}
+
+fn lookup_blob_oid_in_tree(
+    opened: &OpenedRepository,
+    mut tree_id: gix::ObjectId,
+    rel_path: &str,
+) -> Result<Option<gix::ObjectId>, String> {
+    let hash_kind = opened.repo.object_hash();
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    for (idx, &part) in parts.iter().enumerate() {
+        let is_last = idx + 1 == parts.len();
+        let obj = opened
+            .repo
+            .find_object(tree_id)
+            .map_err(|e| format!("read tree {tree_id}: {e}"))?;
+        let mut found = None;
+        for e in TreeRefIter::from_bytes(&obj.data, hash_kind) {
+            let e = e.map_err(|err| format!("parse tree: {err}"))?;
+            if e.filename == part.as_bytes().as_bstr() {
+                if is_last {
+                    if e.mode.kind() == EntryKind::Blob
+                        || e.mode.kind() == EntryKind::BlobExecutable
+                    {
+                        return Ok(Some(e.oid.to_owned()));
+                    }
+                    return Ok(None);
+                } else if e.mode.is_tree() {
+                    found = Some(e.oid.to_owned());
+                    break;
+                } else {
+                    return Ok(None);
+                }
+            }
+        }
+        match found {
+            Some(next) => tree_id = next,
+            None => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+#[allow(dead_code)]
+fn _keep_safe_fs(_: SafeFsError) {}
+
+/// Verify `refs/heads/tasks` shares no commit ancestry with `target_id`
+/// (with best-effort persisted witness cache under `<common_dir>/tasks-state/history-independence`).
+pub fn verify_history_independence(
+    opened: &OpenedRepository,
+    tasks_id: gix::ObjectId,
+    target_id: gix::ObjectId,
+) -> Result<(), String> {
+    if tasks_id == target_id {
+        return Err(
+            "refs/heads/tasks must be an orphan branch independent of implementation history"
+                .to_string(),
+        );
+    }
+    let witness_path = repo_state_dir(&opened.common_dir).join("history-independence");
+    let needle = format!("{tasks_id} {target_id}");
+    if let Ok((bytes, _)) = read_bounded_regular_file(&witness_path, true, 16 << 10) {
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if text.lines().any(|l| l == needle) {
+                return Ok(());
+            }
+        }
+    }
+    if let Ok(Some(_)) = opened.repo.merge_base(tasks_id, target_id) {
+        return Err(
+            "refs/heads/tasks shares commit history with the target branch; keep tasks as an orphan branch"
+                .to_string(),
+        );
+    }
+    // Best-effort witness persistence when state dir exists.
+    if witness_path.parent().is_some_and(std::path::Path::is_dir) {
+        let existing = fs::read_to_string(&witness_path).unwrap_or_else(|_| "v1\n".to_string());
+        let mut lines: Vec<&str> = existing
+            .lines()
+            .filter(|l| *l != "v1" && !l.is_empty())
+            .collect();
+        if !lines.contains(&needle.as_str()) {
+            lines.push(&needle);
+            if lines.len() > 64 {
+                lines.drain(..lines.len() - 64);
+            }
+            let mut out = String::from("v1\n");
+            for l in lines {
+                out.push_str(l);
+                out.push('\n');
+            }
+            let _ = atomic_write(&witness_path, out.as_bytes());
+        }
+    }
+    Ok(())
+}
+
+/// Add `/tasks/` to `<common_dir>/info/exclude` when the tasks worktree sits
+/// inside the primary worktree, matching `bootstrap.go:ignoreCheckoutAt`.
+pub fn ensure_tasks_excluded(common_dir: &std::path::Path) -> Result<(), String> {
+    let info_dir = common_dir.join("info");
+    fs::create_dir_all(&info_dir).map_err(|e| format!("create info dir: {e}"))?;
+    let exclude = info_dir.join("exclude");
+    let existing = fs::read_to_string(&exclude).unwrap_or_default();
+    if existing
+        .lines()
+        .any(|l| l.trim() == "/tasks/" || l.trim() == "/tasks" || l.trim() == "tasks/")
+    {
+        return Ok(());
+    }
+    let mut next = existing;
+    if !next.is_empty() && !next.ends_with('\n') {
+        next.push('\n');
+    }
+    next.push_str("/tasks/\n");
+    atomic_write(&exclude, next.as_bytes())
+}

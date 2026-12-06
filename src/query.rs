@@ -1,0 +1,543 @@
+//! Shared task query language (ADR-0004): `status:`, `title:`, `updated:`,
+//! boolean `AND`, `OR`, `NOT`, and parenthesized grouping.
+
+#[derive(Debug, Clone)]
+pub struct QueryRecord<'a> {
+    pub status: &'a str,
+    pub title: &'a str,
+    pub updated_unix_secs: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueryExpr {
+    root: Node,
+}
+
+impl QueryExpr {
+    pub fn evaluate<F>(&self, r: &QueryRecord<'_>, mut lookup_updated: F) -> Result<bool, String>
+    where
+        F: FnMut() -> Result<i64, String>,
+    {
+        self.root.matches(r, &mut lookup_updated)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Node {
+    StatusIs(String),
+    TitleContains(String),
+    Updated {
+        comparator: String,
+        start: i64,
+        end: i64,
+        instant: bool,
+    },
+    Not(Box<Node>),
+    All(Vec<Node>),
+    Any(Vec<Node>),
+}
+
+impl Node {
+    fn matches<F>(&self, r: &QueryRecord<'_>, lookup: &mut F) -> Result<bool, String>
+    where
+        F: FnMut() -> Result<i64, String>,
+    {
+        match self {
+            Node::StatusIs(s) => Ok(r.status == s),
+            Node::TitleContains(sub) => Ok(r.title.to_lowercase().contains(sub.as_str())),
+            Node::Updated {
+                comparator,
+                start,
+                end,
+                instant,
+            } => {
+                let t = lookup()?;
+                Ok(match comparator.as_str() {
+                    "<" => t < *start,
+                    ">=" => t >= *start,
+                    "<=" => t < *end || (*instant && t == *end),
+                    ">" => {
+                        if *instant {
+                            t > *end
+                        } else {
+                            t >= *end
+                        }
+                    }
+                    _ => t >= *start && t < *end,
+                })
+            }
+            Node::Not(inner) => Ok(!inner.matches(r, lookup)?),
+            Node::All(children) => {
+                for c in children {
+                    if !c.matches(r, lookup)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Node::Any(children) => {
+                for c in children {
+                    if c.matches(r, lookup)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Token {
+    kind: u8, // b'w', b'"', b'!', b':', b'(', b')', 0 (EOF)
+    text: String,
+    pos: usize,
+}
+
+#[derive(Clone)]
+struct Lexer<'a> {
+    source: &'a str,
+    pos: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LexMode {
+    QuerySyntax,
+    PredicateValue,
+    UpdatedValue,
+}
+
+impl<'a> Lexer<'a> {
+    fn next_token(&mut self, mode: LexMode) -> Token {
+        while self.pos < self.source.len() {
+            let ch = self.source[self.pos..].chars().next().unwrap();
+            if !ch.is_whitespace() {
+                break;
+            }
+            self.pos += ch.len_utf8();
+        }
+        let start = self.pos;
+        if start == self.source.len() {
+            return Token {
+                kind: 0,
+                text: String::new(),
+                pos: start,
+            };
+        }
+        let b = self.source.as_bytes()[self.pos];
+        if (b == b':' && mode == LexMode::QuerySyntax) || b == b'(' || b == b')' {
+            self.pos += 1;
+            return Token {
+                kind: b,
+                text: String::new(),
+                pos: start,
+            };
+        }
+        if b == b'"' || (b == b'\'' && mode == LexMode::UpdatedValue) {
+            return self.quoted(b);
+        }
+        while self.pos < self.source.len() {
+            let ch = self.source[self.pos..].chars().next().unwrap();
+            if ch.is_whitespace()
+                || matches!(ch, '(' | ')' | '"')
+                || (mode == LexMode::QuerySyntax && ch == ':')
+                || (mode == LexMode::UpdatedValue && ch == '\'')
+            {
+                break;
+            }
+            self.pos += ch.len_utf8();
+        }
+        Token {
+            kind: b'w',
+            text: self.source[start..self.pos].to_owned(),
+            pos: start,
+        }
+    }
+
+    fn quoted(&mut self, quote: u8) -> Token {
+        let start = self.pos;
+        self.pos += 1;
+        let bytes = self.source.as_bytes();
+        let mut out = Vec::new();
+        while self.pos < bytes.len() {
+            let mut ch = bytes[self.pos];
+            self.pos += 1;
+            if ch == quote {
+                return Token {
+                    kind: b'"',
+                    text: String::from_utf8_lossy(&out).into_owned(),
+                    pos: start,
+                };
+            }
+            if ch == b'\\'
+                && self.pos < bytes.len()
+                && (bytes[self.pos] == quote || bytes[self.pos] == b'\\')
+            {
+                ch = bytes[self.pos];
+                self.pos += 1;
+            }
+            out.push(ch);
+        }
+        Token {
+            kind: b'!',
+            text: "unterminated quoted value".to_string(),
+            pos: start,
+        }
+    }
+
+    fn date_word(&mut self) -> Option<String> {
+        let mut lookahead = self.clone();
+        let tok = lookahead.next_token(LexMode::PredicateValue);
+        if tok.kind != b'w' || matches!(tok.text.as_str(), "AND" | "OR" | "NOT") {
+            return None;
+        }
+        *self = lookahead;
+        Some(tok.text)
+    }
+}
+
+struct Parser<'a, V> {
+    lexer: Lexer<'a>,
+    current: Token,
+    now_utc: i64,
+    valid_status: V,
+}
+
+pub fn parse_query<V: Fn(&str) -> bool>(
+    source: &str,
+    now_utc_secs: i64,
+    valid_status: V,
+) -> Result<QueryExpr, String> {
+    let mut p = Parser {
+        lexer: Lexer { source, pos: 0 },
+        current: Token {
+            kind: 0,
+            text: String::new(),
+            pos: 0,
+        },
+        now_utc: now_utc_secs,
+        valid_status,
+    };
+    p.advance();
+    let root = p.disjunction(0)?;
+    if p.current.kind != 0 {
+        return Err(p.err("expected AND, OR, or end of query"));
+    }
+    Ok(QueryExpr { root })
+}
+
+impl<'a, V: Fn(&str) -> bool> Parser<'a, V> {
+    fn advance(&mut self) {
+        self.current = self.lexer.next_token(LexMode::QuerySyntax);
+    }
+
+    fn keyword(&self, word: &str) -> bool {
+        self.current.kind == b'w' && self.current.text == word
+    }
+
+    fn err(&self, msg: &str) -> String {
+        let m = if self.current.kind == b'!' {
+            self.current.text.as_str()
+        } else {
+            msg
+        };
+        format!("query at byte {}: {m}", self.current.pos + 1)
+    }
+
+    fn disjunction(&mut self, depth: usize) -> Result<Node, String> {
+        let first = self.conjunction(depth)?;
+        if !self.keyword("OR") {
+            return Ok(first);
+        }
+        let mut nodes = vec![first];
+        while self.keyword("OR") {
+            self.advance();
+            nodes.push(self.conjunction(depth)?);
+        }
+        Ok(Node::Any(nodes))
+    }
+
+    fn conjunction(&mut self, depth: usize) -> Result<Node, String> {
+        let first = self.unary(depth)?;
+        if !self.keyword("AND") {
+            return Ok(first);
+        }
+        let mut nodes = vec![first];
+        while self.keyword("AND") {
+            self.advance();
+            nodes.push(self.unary(depth)?);
+        }
+        Ok(Node::All(nodes))
+    }
+
+    fn unary(&mut self, depth: usize) -> Result<Node, String> {
+        if depth > 256 {
+            return Err(self.err("query nesting is too deep"));
+        }
+        if self.keyword("NOT") {
+            self.advance();
+            return Ok(Node::Not(Box::new(self.unary(depth + 1)?)));
+        }
+        if self.current.kind == b'(' {
+            self.advance();
+            let inner = self.disjunction(depth + 1)?;
+            if self.current.kind != b')' {
+                return Err(self.err("expected AND, OR, or closing parenthesis"));
+            }
+            self.advance();
+            return Ok(inner);
+        }
+        self.predicate()
+    }
+
+    fn predicate(&mut self) -> Result<Node, String> {
+        let field = self.current.clone();
+        if field.kind != b'w' {
+            return Err(self.err("expected a key:value predicate, NOT, or opening parenthesis"));
+        }
+        if !matches!(field.text.as_str(), "status" | "title" | "updated") {
+            return Err(format!(
+                "query at byte {}: unknown field {:?}",
+                field.pos + 1,
+                field.text
+            ));
+        }
+        self.advance();
+        if self.current.kind != b':' || self.current.pos != field.pos + field.text.len() {
+            return Err(self.err("expected ':' immediately after field name"));
+        }
+        if field.text == "updated" {
+            return self.updated_predicate();
+        }
+        let colon = self.current.pos;
+        self.current = self.lexer.next_token(LexMode::PredicateValue);
+        let val = self.current.clone();
+        if (val.kind != b'w' && val.kind != b'"') || val.pos != colon + 1 || val.text.is_empty() {
+            return Err(self.err("expected a nonempty value immediately after ':'"));
+        }
+        let node = match field.text.as_str() {
+            "status" => {
+                if !(self.valid_status)(&val.text) {
+                    return Err(self.err(&format!("invalid status {:?}", val.text)));
+                }
+                Node::StatusIs(val.text)
+            }
+            "title" => Node::TitleContains(val.text.to_lowercase()),
+            _ => unreachable!(),
+        };
+        self.advance();
+        Ok(node)
+    }
+
+    fn updated_predicate(&mut self) -> Result<Node, String> {
+        self.current = self.lexer.next_token(LexMode::UpdatedValue);
+        if (self.current.kind != b'w' && self.current.kind != b'"') || self.current.text.is_empty()
+        {
+            return Err(self.err("expected a nonempty date after 'updated:'"));
+        }
+        let (op, mut date) = split_updated_comparator(self.current.text.trim());
+        if self.current.kind == b'w' && date.is_empty() {
+            let mut lookahead = self.lexer.clone();
+            let next_tok = lookahead.next_token(LexMode::UpdatedValue);
+            match next_tok.kind {
+                b'!' => {
+                    return Err(format!(
+                        "query at byte {}: {}",
+                        next_tok.pos + 1,
+                        next_tok.text
+                    ));
+                }
+                b'"' => {
+                    self.lexer = lookahead;
+                    self.current = next_tok;
+                    date = self.current.text.trim().to_owned();
+                }
+                _ => {
+                    if let Some(w) = self.lexer.date_word() {
+                        date = w;
+                    }
+                }
+            }
+        }
+        if self.current.kind == b'w' && !date.is_empty() && date.bytes().all(|b| b.is_ascii_digit())
+        {
+            let mut lookahead = self.lexer.clone();
+            if let Some(unit) = lookahead.date_word() {
+                if lookahead.date_word().as_deref() == Some("ago") {
+                    date = format!("{date} {unit} ago");
+                    self.lexer = lookahead;
+                }
+            }
+        }
+        if !op.is_empty() && date.is_empty() {
+            return Err(self.err(&format!("expected a date after '{op}'")));
+        }
+        let node = parse_updated(op, &date, self.now_utc).map_err(|e| self.err(&e))?;
+        self.advance();
+        Ok(node)
+    }
+}
+
+fn split_updated_comparator(value: &str) -> (&'static str, String) {
+    for op in ["<=", ">=", "<", ">"] {
+        if let Some(rest) = value.strip_prefix(op) {
+            return (op, rest.trim().to_owned());
+        }
+    }
+    ("", value.to_owned())
+}
+
+fn parse_updated(comparator: &str, value: &str, now_utc: i64) -> Result<Node, String> {
+    let day = 86_400i64;
+    if value == "today" || value == "yesterday" {
+        let mut start = now_utc.div_euclid(day) * day;
+        if value == "yesterday" {
+            start -= day;
+        }
+        return Ok(Node::Updated {
+            comparator: comparator.to_owned(),
+            start,
+            end: start + day,
+            instant: false,
+        });
+    }
+
+    if let Some((start, end)) = parse_calendar_period(value) {
+        return Ok(Node::Updated {
+            comparator: comparator.to_owned(),
+            start,
+            end,
+            instant: false,
+        });
+    }
+
+    let words: Vec<&str> = if value.contains('.') {
+        value.split('.').collect()
+    } else {
+        value.split_whitespace().collect()
+    };
+    if words.len() != 3 || words[2] != "ago" {
+        return Err(format!(
+            "invalid updated value {value:?}: expected YYYY, YYYY-MM, YYYY-MM-DD, today, yesterday, or a relative time such as 30.days.ago"
+        ));
+    }
+    let unit_str = words[1].strip_suffix('s').unwrap_or(words[1]);
+    let (unit, bucket) = match unit_str {
+        "minute" => (60i64, 60i64),
+        "hour" => (3_600i64, 3_600i64),
+        "day" => (day, day),
+        "week" => (7 * day, day),
+        "month" => (30 * day, day),
+        _ => return Err(format!("invalid relative updated unit {:?}", words[1])),
+    };
+    let count: u64 = words[0].parse().map_err(|_| {
+        format!(
+            "invalid or overflowing relative updated count {:?}",
+            words[0]
+        )
+    })?;
+    let delta = i64::try_from(count)
+        .ok()
+        .and_then(|c| c.checked_mul(unit))
+        .ok_or_else(|| {
+            format!(
+                "invalid or overflowing relative updated count {:?}",
+                words[0]
+            )
+        })?;
+    let cutoff = now_utc - delta;
+    if comparator.is_empty() {
+        let start = cutoff.div_euclid(bucket) * bucket;
+        Ok(Node::Updated {
+            comparator: String::new(),
+            start,
+            end: start + bucket,
+            instant: false,
+        })
+    } else {
+        Ok(Node::Updated {
+            comparator: comparator.to_owned(),
+            start: cutoff,
+            end: cutoff,
+            instant: true,
+        })
+    }
+}
+
+/// Pure UTC calendar parser for `YYYY`, `YYYY-MM`, `YYYY-MM-DD` (Howard Hinnant's civil algorithm).
+fn parse_calendar_period(s: &str) -> Option<(i64, i64)> {
+    let parts: Vec<&str> = s.split('-').collect();
+    match parts.as_slice() {
+        [y] if y.len() == 4 => {
+            let y: i32 = y.parse().ok()?;
+            Some((ymd_to_unix(y, 1, 1)?, ymd_to_unix(y + 1, 1, 1)?))
+        }
+        [y, m] if y.len() == 4 && m.len() == 2 => {
+            let y: i32 = y.parse().ok()?;
+            let m: u32 = m.parse().ok()?;
+            let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+            Some((ymd_to_unix(y, m, 1)?, ymd_to_unix(ny, nm, 1)?))
+        }
+        [y, m, d] if y.len() == 4 && m.len() == 2 && d.len() == 2 => {
+            let y: i32 = y.parse().ok()?;
+            let m: u32 = m.parse().ok()?;
+            let d: u32 = d.parse().ok()?;
+            let start = ymd_to_unix(y, m, d)?;
+            Some((start, start + 86_400))
+        }
+        _ => None,
+    }
+}
+
+pub fn ymd_to_unix(year: i32, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
+        return None;
+    }
+    let y = year as i64 - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = month as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400)
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+pub fn format_utc_date(unix_secs: i64) -> String {
+    let days = unix_secs.div_euclid(86_400) + 719_468;
+    let era = days.div_euclid(146_097);
+    let doe = days.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+pub fn format_utc_rfc3339(unix_secs: i64) -> String {
+    let date = format_utc_date(unix_secs);
+    let rem = unix_secs.rem_euclid(86_400);
+    let h = rem / 3600;
+    let m = (rem % 3600) / 60;
+    let s = rem % 60;
+    format!("{date}T{h:02}:{m:02}:{s:02}Z")
+}

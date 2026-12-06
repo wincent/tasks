@@ -3,5 +3,4 @@
 set -e
 
 cd "$(dirname "$0")/.."
-export GOBIN="$HOME/.local/bin"
-exec go install "$@" ./cmd/tasks
+exec cargo install --path . --root "$HOME/.local" --force "$@"

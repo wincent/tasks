@@ -1,0 +1,744 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+use gix::attrs;
+use gix::bstr::{BStr, BString, ByteSlice};
+use gix::filter::plumbing as gix_filter;
+use gix::objs::tree::EntryKind;
+use gix::worktree::stack::state::attributes::Source as AttrSource;
+
+use crate::discovery::{
+    ConfigRecord, DiscoveryEnv, OpenedRepository, lexically_clean, parse_git_bool,
+    prospective_worktree_config,
+};
+use crate::safe_fs::{MAX_COMMONDIR_BYTES, SafeFsError, read_bounded_regular_file};
+
+/// Linked worktree registration metadata, mirroring `git.Worktree` in Go.
+/// Invalid registrations remain visible with `invalid_reason` populated and are
+/// never treated as safe to delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeInfo {
+    pub name: String,
+    pub path: PathBuf,
+    pub locked: bool,
+    pub invalid_reason: Option<String>,
+}
+
+/// Explicit actor signature for reflog / commit operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActorSignature {
+    pub name: String,
+    pub email: String,
+    pub unix_seconds: i64,
+    pub offset_minutes: i32,
+}
+
+impl ActorSignature {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty()
+            || self.name.contains('\n')
+            || self.name.contains('<')
+            || self.name.contains('>')
+            || self.name.contains('\0')
+        {
+            return Err("create signature: invalid actor name".to_string());
+        }
+        if self.email.trim().is_empty()
+            || self.email.contains('\n')
+            || self.email.contains('<')
+            || self.email.contains('>')
+            || self.email.contains('\0')
+        {
+            return Err("create signature: invalid actor email".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn format_reflog_actor(&self) -> String {
+        let sign = if self.offset_minutes < 0 { '-' } else { '+' };
+        let abs = self.offset_minutes.unsigned_abs();
+        let hours = abs / 60;
+        let mins = abs % 60;
+        format!(
+            "{} <{}> {} {}{:02}{:02}",
+            self.name, self.email, self.unix_seconds, sign, hours, mins
+        )
+    }
+}
+
+/// List all linked worktree registrations sorted by cleaned checkout path.
+/// Invalid or missing-target registrations remain visible with `invalid_reason`.
+pub fn list_worktrees(opened: &OpenedRepository) -> Result<Vec<WorktreeInfo>, String> {
+    let worktrees_dir = opened.common_dir.join("worktrees");
+    let entries = match fs::read_dir(&worktrees_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("list linked worktrees: {e}")),
+    };
+
+    let mut result = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("list linked worktrees: {e}"))?;
+        let wt_admin = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let locked = fs::symlink_metadata(wt_admin.join("locked")).is_ok();
+
+        let (path, invalid_reason) = inspect_worktree_registration(&wt_admin);
+        result.push(WorktreeInfo {
+            name,
+            path,
+            locked,
+            invalid_reason,
+        });
+    }
+    result.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(result)
+}
+
+fn inspect_worktree_registration(wt_admin: &Path) -> (PathBuf, Option<String>) {
+    let gitdir_file = wt_admin.join("gitdir");
+    let raw_bytes = match read_bounded_regular_file(&gitdir_file, false, MAX_COMMONDIR_BYTES) {
+        Ok((b, _)) => b,
+        Err(e) => {
+            return (
+                wt_admin.to_path_buf(),
+                Some(format!("unreadable gitdir file: {e}")),
+            );
+        }
+    };
+    let raw_str = match std::str::from_utf8(&raw_bytes) {
+        Ok(s) => s.trim_end_matches(&['\r', '\n'][..]),
+        Err(_) => {
+            return (
+                wt_admin.to_path_buf(),
+                Some("gitdir file is not valid UTF-8".to_string()),
+            );
+        }
+    };
+    if raw_str.is_empty() {
+        return (
+            wt_admin.to_path_buf(),
+            Some("gitdir file is empty".to_string()),
+        );
+    }
+    let dot_git = if Path::new(raw_str).is_absolute() {
+        lexically_clean(Path::new(raw_str))
+    } else {
+        lexically_clean(&wt_admin.join(raw_str))
+    };
+    let checkout_path = if dot_git.file_name().and_then(|n| n.to_str()) == Some(".git") {
+        dot_git.parent().unwrap_or(&dot_git).to_path_buf()
+    } else {
+        dot_git.clone()
+    };
+
+    // Validate existence of checkout directory and back-link `.git` file.
+    if !checkout_path.exists() {
+        return (
+            checkout_path,
+            Some("worktree checkout directory is missing".to_string()),
+        );
+    }
+    if !wt_admin.join("HEAD").exists() {
+        return (checkout_path, Some("worktree HEAD is missing".to_string()));
+    }
+    if !dot_git.is_file() {
+        return (
+            checkout_path,
+            Some("worktree .git link file is missing".to_string()),
+        );
+    }
+    (checkout_path, None)
+}
+
+/// Extract configured external filter commands (`filter.<name>.{clean,smudge,process}`)
+/// from a frozen config record slice.
+pub fn configured_external_filters(records: &[ConfigRecord]) -> HashMap<String, HashSet<String>> {
+    let mut map: HashMap<String, HashSet<String>> = HashMap::new();
+    for rec in records {
+        let Some(rest) = rec.key.strip_prefix("filter.") else {
+            continue;
+        };
+        let Some(dot) = rest.rfind('.') else {
+            continue;
+        };
+        let driver = &rest[..dot];
+        let op = &rest[dot + 1..];
+        if !matches!(op, "clean" | "smudge" | "process") {
+            continue;
+        }
+        let non_empty = rec.value.as_deref().is_some_and(|v| !v.trim().is_empty());
+        if non_empty {
+            map.entry(driver.to_owned())
+                .or_default()
+                .insert(op.to_owned());
+        } else if let Some(ops) = map.get_mut(driver) {
+            ops.remove(op);
+        }
+    }
+    map.retain(|_, ops| !ops.is_empty());
+    map
+}
+
+/// Build `gix_filter::pipeline::Options` strictly from frozen `ConfigRecord`s,
+/// NEVER attaching external filter drivers (so no subprocess can ever be spawned).
+pub fn safe_filter_options_from_records(
+    records: &[ConfigRecord],
+) -> Result<gix_filter::pipeline::Options, String> {
+    let mut autocrlf = gix_filter::eol::AutoCrlf::Disabled;
+    let mut eol = None;
+    let mut safecrlf = gix_filter::pipeline::CrlfRoundTripCheck::Skip;
+
+    for rec in records {
+        match rec.key.as_str() {
+            "core.autocrlf" => {
+                autocrlf = match rec
+                    .value
+                    .as_deref()
+                    .map(|v| v.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("true" | "yes" | "on" | "1") | None => gix_filter::eol::AutoCrlf::Enabled,
+                    Some("input") => gix_filter::eol::AutoCrlf::Input,
+                    Some("false" | "no" | "off" | "0" | "") => gix_filter::eol::AutoCrlf::Disabled,
+                    _ => return Err("invalid core.autocrlf configuration".to_string()),
+                };
+            }
+            "core.eol" => {
+                eol = match rec
+                    .value
+                    .as_deref()
+                    .map(|v| v.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("lf") => Some(gix_filter::eol::Mode::Lf),
+                    Some("crlf") => Some(gix_filter::eol::Mode::CrLf),
+                    Some("native") | Some("") => None,
+                    _ => return Err("invalid core.eol configuration".to_string()),
+                };
+            }
+            "core.safecrlf" => {
+                safecrlf = match rec
+                    .value
+                    .as_deref()
+                    .map(|v| v.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("true" | "yes" | "on" | "1") | None => {
+                        gix_filter::pipeline::CrlfRoundTripCheck::Fail
+                    }
+                    Some("warn") => gix_filter::pipeline::CrlfRoundTripCheck::Warn,
+                    Some("false" | "no" | "off" | "0" | "") => {
+                        gix_filter::pipeline::CrlfRoundTripCheck::Skip
+                    }
+                    _ => return Err("invalid core.safecrlf configuration".to_string()),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    Ok(gix_filter::pipeline::Options {
+        drivers: Vec::new(), // ADR-0008: never execute external clean/smudge/process filters!
+        eol_config: gix_filter::eol::Configuration {
+            auto_crlf: autocrlf,
+            eol,
+        },
+        encodings_with_roundtrip_check: vec!["SHIFT-JIS".into()],
+        crlf_roundtrip_check: safecrlf,
+    })
+}
+
+/// Preflight every regular blob in `tree_id` against the target tree's own
+/// `.gitattributes` (never the source workdir!) and the frozen prospective
+/// config: refuses any external smudge/process filter and validates
+/// `working-tree-encoding` roundtrip/convertibility BEFORE touching disk!
+pub fn preflight_worktree_tree(
+    repo: &gix::Repository,
+    frozen_config: &[ConfigRecord],
+    tree_id: gix::ObjectId,
+) -> Result<(), String> {
+    let external_filters = configured_external_filters(frozen_config);
+    let filter_opts = safe_filter_options_from_records(frozen_config)?;
+    let index = repo
+        .index_from_tree(&tree_id)
+        .map_err(|e| format!("preflight worktree index: {e}"))?;
+    let mut attr_stack = repo
+        .attributes_only(&index, AttrSource::IdMapping)
+        .map_err(|e| format!("preflight worktree attributes: {e}"))?
+        .detach();
+
+    let mut pipeline =
+        gix_filter::Pipeline::new(Default::default(), repo.object_hash(), filter_opts);
+    let mut attr_outcome = attr_stack.selected_attribute_matches([
+        "filter",
+        "working-tree-encoding",
+        "text",
+        "eol",
+        "ident",
+    ]);
+
+    let objects = &repo.objects;
+    for entry in index.entries() {
+        let mode = entry.mode;
+        if mode != gix::index::entry::Mode::FILE && mode != gix::index::entry::Mode::FILE_EXECUTABLE
+        {
+            continue;
+        }
+        let rela_path = entry.path(&index);
+        let platform = attr_stack
+            .at_entry(rela_path, Some(EntryKind::Blob.into()), objects)
+            .map_err(|e| format!("preflight attributes for '{}': {e}", rela_path))?;
+        platform.matching_attributes(&mut attr_outcome);
+
+        // 1. Refuse configured external smudge/process filters on this path.
+        if let Some(filter_match) = attr_outcome.iter_selected().next() {
+            if let attrs::StateRef::Value(val) = filter_match.assignment.state {
+                let driver_name = val.as_bstr().to_str_lossy();
+                if let Some(ops) = external_filters.get(driver_name.as_ref()) {
+                    if ops.contains("smudge") || ops.contains("process") {
+                        return Err(format!(
+                            "path '{}' requires external filter '{}'; tasktool does not execute external filters",
+                            rela_path, driver_name
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 2. Validate working-tree-encoding and smudge conversion in memory!
+        let blob = repo
+            .find_blob(entry.id)
+            .map_err(|e| format!("read blob for '{}': {e}", rela_path))?;
+        let converted = pipeline
+            .convert_to_worktree(
+                &blob.data,
+                rela_path,
+                &mut |p, out| {
+                    if let Ok(entry) = attr_stack.at_entry(p, Some(EntryKind::Blob.into()), objects)
+                    {
+                        entry.matching_attributes(out);
+                    }
+                },
+                gix_filter::pipeline::convert::to_worktree::Options {
+                    can_delay: gix_filter::driver::apply::Delay::Forbid,
+                    unknown_encoding:
+                        gix_filter::pipeline::convert::to_worktree::UnknownEncoding::Fail,
+                },
+            )
+            .map_err(|e| format!("encoding/filter preflight failed for '{}': {e}", rela_path))?;
+        if let gix_filter::pipeline::convert::ToWorktreeOutcome::Process(
+            gix_filter::driver::apply::MaybeDelayed::Immediate(mut stream),
+        ) = converted
+        {
+            let mut sink = Vec::new();
+            std::io::Read::read_to_end(&mut stream, &mut sink)
+                .map_err(|e| format!("encoding preflight failed for '{}': {e}", rela_path))?;
+        }
+    }
+    Ok(())
+}
+
+/// Add a linked detached worktree with explicit committer, matching `tasks`'s
+/// `AddDetachedWorktreeWithCommitter` contract:
+/// 1. Evaluates prospective configuration for `<commondir>/worktrees/<name>`
+///    with NO branch (detached) — `includeIf.onbranch:task/<name>` does NOT fire,
+///    `includeIf.gitdir:<commondir>/worktrees/<name>` DOES fire and is frozen!
+/// 2. Validates committer signature, target tree filters & encodings BEFORE
+///    calling `prepare_parent` or touching disk!
+/// 3. Checks destination & registration collisions without ever removing
+///    existing colliding paths!
+/// 4. Directly registers detached `HEAD` (no transient `refs/heads/task/<name>`
+///    branch needed in `gix`!), records reflog with the explicit admitted committer,
+///    and materializes using the FROZEN prospective configuration!
+/// 5. Retains evidence on post-write failure (never auto-deletes like `gix::add_worktree`).
+pub fn add_detached_worktree_with_committer(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    name: &str,
+    destination: &Path,
+    revision: gix::ObjectId,
+    committer: &ActorSignature,
+    prepare_parent: Option<&mut dyn FnMut() -> Result<(), String>>,
+) -> Result<PathBuf, String> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        return Err("invalid worktree name".to_string());
+    }
+    committer.validate()?;
+
+    let abs_dest = if destination.is_absolute() {
+        lexically_clean(destination)
+    } else {
+        lexically_clean(
+            &std::env::current_dir()
+                .map_err(|e| e.to_string())?
+                .join(destination),
+        )
+    };
+
+    // 1. Validate revision is a commit and obtain its target tree.
+    let commit = opened
+        .repo
+        .find_commit(revision)
+        .map_err(|e| format!("lookup detached target commit: {e}"))?;
+    let tree_id = commit
+        .tree_id()
+        .map_err(|e| format!("read target tree: {e}"))?
+        .detach();
+
+    // 2. Evaluate and FREEZE prospective configuration for detached worktree `name`.
+    let frozen_config = prospective_worktree_config(opened, env, name, None)?;
+
+    // 3. Preflight filters & encodings against target tree BEFORE any mutation!
+    preflight_worktree_tree(&opened.repo, &frozen_config, tree_id)?;
+
+    // 4. Detect collisions BEFORE creating parent or admin directory.
+    if fs::symlink_metadata(&abs_dest).is_ok() {
+        return Err(format!(
+            "worktree destination already exists: {}",
+            abs_dest.display()
+        ));
+    }
+    let wt_admin = opened.common_dir.join("worktrees").join(name);
+    if fs::symlink_metadata(&wt_admin).is_ok() {
+        return Err(format!(
+            "worktree registration already exists: {}",
+            wt_admin.display()
+        ));
+    }
+
+    // 5. Only now invoke prepare_parent (admission succeeded!).
+    if let Some(prep) = prepare_parent {
+        prep()?;
+    }
+
+    // 6. Exclusively create destination and admin directories (prevents races without deleting collisions).
+    fs::create_dir(&abs_dest).map_err(|e| {
+        format!(
+            "worktree destination creation failed (retained {}): {e}",
+            abs_dest.display()
+        )
+    })?;
+    let worktrees_parent = opened.common_dir.join("worktrees");
+    fs::create_dir_all(&worktrees_parent).map_err(|e| {
+        format!(
+            "detached worktree setup failed; inspect retained path {}: {e}",
+            abs_dest.display()
+        )
+    })?;
+    fs::create_dir(&wt_admin).map_err(|e| {
+        format!(
+            "detached worktree setup failed; inspect retained path {}: {e}",
+            abs_dest.display()
+        )
+    })?;
+
+    // 7. Write administrative files (`commondir`, `gitdir`, `HEAD`, `<dest>/.git`, reflog).
+    let retain = |err: String| {
+        format!(
+            "detached worktree setup failed; inspect retained admin {} and path {}: {err}",
+            wt_admin.display(),
+            abs_dest.display()
+        )
+    };
+
+    write_new_file(&wt_admin.join("commondir"), b"../..\n").map_err(retain)?;
+    let dot_git = abs_dest.join(".git");
+    write_new_file(
+        &wt_admin.join("gitdir"),
+        format!("{}\n", dot_git.display()).as_bytes(),
+    )
+    .map_err(retain)?;
+    write_new_file(
+        &dot_git,
+        format!("gitdir: {}\n", wt_admin.display()).as_bytes(),
+    )
+    .map_err(retain)?;
+    write_new_file(&wt_admin.join("HEAD"), format!("{revision}\n").as_bytes()).map_err(retain)?;
+
+    // Write HEAD reflog using the EXPLICIT admitted committer if logAllRefUpdates permits.
+    let log_ref_updates = last_bool_config(&frozen_config, "core.logallrefupdates").unwrap_or(true);
+    if log_ref_updates {
+        let logs_dir = wt_admin.join("logs");
+        fs::create_dir_all(&logs_dir).map_err(|e| retain(e.to_string()))?;
+        let zero = opened.repo.object_hash().null();
+        let line = format!(
+            "{zero} {revision} {}\tdetach integration candidate\n",
+            committer.format_reflog_actor()
+        );
+        write_new_file(&logs_dir.join("HEAD"), line.as_bytes()).map_err(retain)?;
+    }
+
+    // 8. Materialize worktree and write index using the FROZEN prospective configuration!
+    materialize_worktree_with_frozen_config(
+        &opened.repo,
+        &wt_admin,
+        &abs_dest,
+        tree_id,
+        &frozen_config,
+    )
+    .map_err(retain)?;
+
+    Ok(abs_dest)
+}
+
+/// Add a linked worktree attached to an existing local branch `refs/heads/...`.
+pub fn add_attached_worktree(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    name: &str,
+    destination: &Path,
+    branch: &str,
+) -> Result<PathBuf, String> {
+    if !branch.starts_with("refs/heads/") {
+        return Err("worktree requires a fully qualified branch reference".to_string());
+    }
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        return Err("invalid worktree name".to_string());
+    }
+    let abs_dest = if destination.is_absolute() {
+        lexically_clean(destination)
+    } else {
+        lexically_clean(
+            &std::env::current_dir()
+                .map_err(|e| e.to_string())?
+                .join(destination),
+        )
+    };
+    let reference = opened
+        .repo
+        .find_reference(branch)
+        .map_err(|e| format!("lookup worktree branch: {e}"))?;
+    let commit_id = match reference.target() {
+        gix::refs::TargetRef::Object(id) => id.to_owned(),
+        gix::refs::TargetRef::Symbolic(_) => {
+            return Err("worktree branch must not be symbolic".to_string());
+        }
+    };
+    let tree_id = opened
+        .repo
+        .find_commit(commit_id)
+        .map_err(|e| format!("lookup branch commit: {e}"))?
+        .tree_id()
+        .map_err(|e| format!("read branch tree: {e}"))?
+        .detach();
+
+    let frozen_config = prospective_worktree_config(opened, env, name, Some(branch))?;
+    preflight_worktree_tree(&opened.repo, &frozen_config, tree_id)?;
+
+    if fs::symlink_metadata(&abs_dest).is_ok() {
+        return Err(format!(
+            "worktree destination already exists: {}",
+            abs_dest.display()
+        ));
+    }
+    let wt_admin = opened.common_dir.join("worktrees").join(name);
+    if fs::symlink_metadata(&wt_admin).is_ok() {
+        return Err(format!(
+            "worktree registration already exists: {}",
+            wt_admin.display()
+        ));
+    }
+
+    fs::create_dir(&abs_dest).map_err(|e| format!("create worktree dir: {e}"))?;
+    fs::create_dir_all(opened.common_dir.join("worktrees"))
+        .map_err(|e| format!("create worktrees dir: {e}"))?;
+    fs::create_dir(&wt_admin).map_err(|e| format!("create worktree admin dir: {e}"))?;
+
+    write_new_file(&wt_admin.join("commondir"), b"../..\n")?;
+    let dot_git = abs_dest.join(".git");
+    write_new_file(
+        &wt_admin.join("gitdir"),
+        format!("{}\n", dot_git.display()).as_bytes(),
+    )?;
+    write_new_file(
+        &dot_git,
+        format!("gitdir: {}\n", wt_admin.display()).as_bytes(),
+    )?;
+    write_new_file(
+        &wt_admin.join("HEAD"),
+        format!("ref: {branch}\n").as_bytes(),
+    )?;
+
+    materialize_worktree_with_frozen_config(
+        &opened.repo,
+        &wt_admin,
+        &abs_dest,
+        tree_id,
+        &frozen_config,
+    )?;
+    Ok(abs_dest)
+}
+
+fn materialize_worktree_with_frozen_config(
+    source_repo: &gix::Repository,
+    wt_admin: &Path,
+    dest: &Path,
+    tree_id: gix::ObjectId,
+    frozen_config: &[ConfigRecord],
+) -> Result<(), String> {
+    let mut index = source_repo
+        .index_from_tree(&tree_id)
+        .map_err(|e| format!("build new worktree index: {e}"))?;
+
+    let filter_opts = safe_filter_options_from_records(frozen_config)?;
+    let mut attr_stack = source_repo
+        .attributes_only(&index, AttrSource::IdMapping)
+        .map_err(|e| format!("build checkout attribute stack: {e}"))?
+        .detach();
+    let mut pipeline =
+        gix_filter::Pipeline::new(Default::default(), source_repo.object_hash(), filter_opts);
+
+    let filemode = last_bool_config(frozen_config, "core.filemode").unwrap_or(true);
+    let symlinks = last_bool_config(frozen_config, "core.symlinks").unwrap_or(true);
+    let ignore_case = last_bool_config(frozen_config, "core.ignorecase").unwrap_or(false);
+
+    // Apply per-worktree sparse patterns if enabled on the new worktree.
+    let sparse_enabled = last_bool_config(frozen_config, "core.sparsecheckout").unwrap_or(false);
+    if sparse_enabled {
+        let sparse_path = wt_admin.join("info").join("sparse-checkout");
+        match read_bounded_regular_file(&sparse_path, true, 8 << 20) {
+            Ok((patterns, _)) => {
+                let cone =
+                    last_bool_config(frozen_config, "core.sparsecheckoutcone").unwrap_or(false);
+                let case = if ignore_case {
+                    gix::glob::pattern::Case::Fold
+                } else {
+                    gix::glob::pattern::Case::Sensitive
+                };
+                gix::worktree::sparse::apply_patterns(
+                    &mut index,
+                    &patterns,
+                    &sparse_path,
+                    cone,
+                    case,
+                )
+                .map_err(|e| format!("apply sparse patterns: {e}"))?;
+            }
+            Err(SafeFsError::NotFound) => {}
+            Err(e) => return Err(format!("read sparse-checkout patterns: {e}")),
+        }
+    }
+
+    let objects = &source_repo.objects;
+    let should_interrupt = AtomicBool::new(false);
+    let mut buf = Vec::new();
+    let _ = &should_interrupt;
+
+    // Materialize every non-SKIP_WORKTREE entry using our frozen filter pipeline
+    // (guarantees the frozen config snapshot controls CRLF/encodings even if an
+    // included file was overwritten after admission!).
+    for idx in 0..index.entries().len() {
+        let entry = &index.entries()[idx];
+        if entry
+            .flags
+            .contains(gix::index::entry::Flags::SKIP_WORKTREE)
+        {
+            continue;
+        }
+        let mode = entry.mode;
+        let id = entry.id;
+        let rela_path: BString = entry.path(&index).to_owned();
+        let rel_os = gix::path::from_bstr(rela_path.as_bstr())
+            .map_err(|e| format!("invalid path '{}': {e}", rela_path))?;
+        let target_path = dest.join(rel_os.as_ref());
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create parent dir: {e}"))?;
+        }
+        let blob = source_repo
+            .find_blob(id)
+            .map_err(|e| format!("read blob '{}': {e}", rela_path))?;
+
+        if mode == gix::index::entry::Mode::SYMLINK && symlinks {
+            let link_target = gix::path::from_bstr(blob.data.as_bstr())
+                .map_err(|e| format!("invalid symlink target '{}': {e}", rela_path))?;
+            std::os::unix::fs::symlink(link_target.as_ref(), &target_path)
+                .map_err(|e| format!("create symlink '{}': {e}", rela_path))?;
+        } else {
+            buf.clear();
+            let converted = pipeline
+                .convert_to_worktree(
+                    &blob.data,
+                    rela_path.as_bstr(),
+                    &mut |p: &BStr, out| {
+                        if let Ok(e) = attr_stack.at_entry(p, Some(EntryKind::Blob.into()), objects)
+                        {
+                            e.matching_attributes(out);
+                        }
+                    },
+                    gix_filter::pipeline::convert::to_worktree::Options {
+                        can_delay: gix_filter::driver::apply::Delay::Forbid,
+                        unknown_encoding:
+                            gix_filter::pipeline::convert::to_worktree::UnknownEncoding::Fail,
+                    },
+                )
+                .map_err(|e| format!("filter '{}': {e}", rela_path))?;
+            match converted {
+                gix_filter::pipeline::convert::ToWorktreeOutcome::Unchanged(data) => {
+                    buf.extend_from_slice(data);
+                }
+                gix_filter::pipeline::convert::ToWorktreeOutcome::Buffer(data) => {
+                    buf.extend_from_slice(data);
+                }
+                gix_filter::pipeline::convert::ToWorktreeOutcome::Process(
+                    gix_filter::driver::apply::MaybeDelayed::Immediate(mut stream),
+                ) => {
+                    std::io::Read::read_to_end(&mut stream, &mut buf)
+                        .map_err(|e| format!("read filtered '{}': {e}", rela_path))?;
+                }
+                gix_filter::pipeline::convert::ToWorktreeOutcome::Process(
+                    gix_filter::driver::apply::MaybeDelayed::Delayed(_),
+                ) => {
+                    return Err(format!("unexpected delayed filter for '{}'", rela_path));
+                }
+            }
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target_path)
+                .map_err(|e| format!("create '{}': {e}", rela_path))?;
+            file.write_all(&buf)
+                .map_err(|e| format!("write '{}': {e}", rela_path))?;
+            if filemode && mode == gix::index::entry::Mode::FILE_EXECUTABLE {
+                use std::os::unix::fs::PermissionsExt;
+                let perms = fs::Permissions::from_mode(0o755);
+                file.set_permissions(perms)
+                    .map_err(|e| format!("chmod '{}': {e}", rela_path))?;
+            }
+        }
+    }
+
+    // Write the index file to `<wt_admin>/index`.
+    let index_path = wt_admin.join("index");
+    let mut index_file = gix::index::File::from_state(index.into(), index_path);
+    index_file
+        .write(Default::default(), Default::default())
+        .map_err(|e| format!("write worktree index: {e}"))?;
+    Ok(())
+}
+
+fn write_new_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("create {}: {e}", path.display()))?;
+    f.write_all(data)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn last_bool_config(records: &[ConfigRecord], key: &str) -> Option<bool> {
+    let mut result = None;
+    for rec in records {
+        if rec.key == key {
+            if let Ok(b) = parse_git_bool(rec.value.as_deref()) {
+                result = Some(b);
+            }
+        }
+    }
+    result
+}

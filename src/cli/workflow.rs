@@ -1,0 +1,880 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::config::UserConfig;
+use crate::discovery::{
+    DiscoveryEnv, OpenHooks, OpenedRepository, expand_config_path, open_fail_closed,
+};
+use crate::inspect::{
+    ExpectedWorktreePaths, read_head, reference_exact, references_with_prefix, remove_worktree,
+    require_idle, status_and_index_audit,
+};
+use crate::process::{format_failure, run_captured, run_interactive, split_words};
+use crate::query::format_utc_rfc3339;
+use crate::safe_fs::read_bounded_regular_file;
+use crate::signing::{parse_signing_policy, verify_merge_signature};
+use crate::sparse_merge::merge_clean_into_index;
+use crate::state::{StateLock, repo_state_dir};
+use crate::store::{
+    Task, TaskStore, append_note, format_id, parse_number, parse_topic, with_status,
+};
+use crate::tail::{ActivityTracker, now_unix_secs};
+use crate::transactions::{
+    RefTransaction, SignatureEnv, commit_buffer, evaluate_branch_config, extract_commit_signature,
+    merge_would_keep_tree, resolve_signatures_from_records,
+};
+use crate::worktrees::{
+    ActorSignature, add_attached_worktree, add_detached_worktree_with_committer, list_worktrees,
+};
+
+pub fn task_branch_name(id: &str) -> String {
+    format!("refs/heads/task/{}", id.to_ascii_lowercase())
+}
+
+pub fn task_worktree_name(id: &str) -> String {
+    id.to_ascii_lowercase()
+}
+
+pub fn default_task_worktree_dir(opened: &OpenedRepository, id: &str) -> PathBuf {
+    let parent = opened
+        .common_dir
+        .parent()
+        .unwrap_or(opened.common_dir.as_path());
+    parent.join("agent-worktrees").join(id.to_ascii_lowercase())
+}
+
+/// Find an existing linked worktree checked out to `refs/heads/task/<id>`, if any.
+pub fn find_task_worktree(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    id: &str,
+) -> Result<Option<(String, PathBuf)>, String> {
+    let want_branch = task_branch_name(id);
+    for wt in list_worktrees(opened)? {
+        if wt.invalid_reason.is_some() {
+            continue;
+        }
+        if let Ok(wt_open) = open_fail_closed(&wt.path, env, &OpenHooks::default()) {
+            if let Ok(head) = read_head(&wt_open) {
+                if head.branch.as_deref() == Some(want_branch.as_str()) {
+                    return Ok(Some((wt.name, wt.path)));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Ensure the task branch and linked worktree exist, starting from `topic` (or
+/// `default_target_branch`) if newly created.
+pub fn ensure_task_worktree(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    store: &TaskStore<'_>,
+    task: &Task,
+    custom_worktree: Option<&Path>,
+    sig_env: &SignatureEnv,
+) -> Result<PathBuf, String> {
+    let id = task.id();
+    if let Some(custom) = custom_worktree {
+        if custom.exists() {
+            return Ok(custom.to_path_buf());
+        }
+    } else if let Some((_, existing)) = find_task_worktree(opened, env, &id)? {
+        return Ok(existing);
+    }
+
+    let branch = task_branch_name(&id);
+    let dest_topic =
+        parse_topic(&task.content)?.unwrap_or_else(|| store.config.default_target_branch.clone());
+    let dest_ref = format!("refs/heads/{dest_topic}");
+
+    // Ensure task branch exists (creating it from dest_ref if absent).
+    if reference_exact(opened, &branch).is_err() {
+        let base_id = reference_exact(opened, &dest_ref)
+            .map_err(|_| format!("target branch {dest_topic:?} does not exist"))?
+            .id
+            .ok_or_else(|| format!("target branch {dest_topic:?} must not be symbolic"))?;
+        let sigs = resolve_signatures_from_records(&opened.effective_records, sig_env)?;
+        let mut expected = BTreeMap::new();
+        expected.insert(branch.clone(), None);
+        let tx = RefTransaction::prepare(
+            opened,
+            Some(&branch),
+            Some(base_id),
+            &expected,
+            Some(sigs.committer),
+            &format!("create task branch {id}"),
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+
+    let wt_path = custom_worktree
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_task_worktree_dir(opened, &id));
+    if let Some(parent) = wt_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create worktree parent: {e}"))?;
+    }
+    add_attached_worktree(opened, env, &task_worktree_name(&id), &wt_path, &branch)?;
+    Ok(wt_path)
+}
+
+/// Resolve hooks directory matching Git's `core.hooksPath` (ADR-0008):
+/// an explicitly empty `core.hooksPath` disables hooks; `~` expands via `HOME`.
+pub fn resolve_hooks_dir(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+) -> Result<Option<PathBuf>, String> {
+    let mut configured: Option<Option<String>> = None;
+    for rec in &opened.effective_records {
+        if rec.key == "core.hookspath" {
+            configured = Some(rec.value.clone());
+        }
+    }
+    match configured {
+        Some(Some(v)) if v.is_empty() => Ok(None), // Empty disables hooks!
+        Some(Some(v)) => {
+            let expanded = expand_config_path(&v, env.home.as_deref())?;
+            if expanded.is_absolute() {
+                Ok(Some(expanded))
+            } else {
+                let base = opened.work_dir.as_deref().unwrap_or(&opened.common_dir);
+                Ok(Some(base.join(expanded)))
+            }
+        }
+        Some(None) => Ok(None),
+        None => Ok(Some(opened.common_dir.join("hooks"))),
+    }
+}
+
+/// Run a Git hook if present and executable.
+pub fn run_hook_if_present(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    hook_name: &str,
+    args: &[&str],
+) -> Result<(), String> {
+    let Some(hooks_dir) = resolve_hooks_dir(opened, env)? else {
+        return Ok(());
+    };
+    let hook = hooks_dir.join(hook_name);
+    let Ok(meta) = fs::symlink_metadata(&hook) else {
+        return Ok(());
+    };
+    use std::os::unix::fs::PermissionsExt;
+    if !meta.file_type().is_file() || (meta.permissions().mode() & 0o111 == 0) {
+        return Ok(());
+    }
+    let mut cmd_args = vec![hook.to_string_lossy().into_owned()];
+    cmd_args.extend(args.iter().map(|s| (*s).to_owned()));
+    let workdir = opened.work_dir.as_deref().unwrap_or(&opened.common_dir);
+    let res = run_captured(&cmd_args, Some(workdir), None, None, true);
+    if res.code != 0 || res.err.is_some() {
+        return Err(format_failure(&cmd_args, &res));
+    }
+    Ok(())
+}
+
+/// Launch the configured interactive editor (`$VISUAL`, `$EDITOR`, or `vi`) on a
+/// draft file and return the edited content.
+pub fn edit_in_editor(initial: &str, prefix: &str) -> Result<(String, PathBuf), String> {
+    let editor_raw = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| "vi".to_string());
+    let mut cmd = split_words(&editor_raw)?;
+
+    let pid = std::process::id();
+    let nanos = now_unix_secs();
+    let draft = std::env::temp_dir().join(format!("tasks-{prefix}-{pid}-{nanos}.md"));
+    fs::write(&draft, initial).map_err(|e| format!("write draft: {e}"))?;
+    cmd.push(draft.to_string_lossy().into_owned());
+
+    let code = run_interactive(&cmd, None, &[])?;
+    if code != 0 {
+        return Err(format!(
+            "editor exited with status {code}; draft preserved at {}",
+            draft.display()
+        ));
+    }
+    let (bytes, _) = read_bounded_regular_file(&draft, true, 8 << 20)
+        .map_err(|e| format!("read edited draft: {e}"))?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        format!(
+            "edited draft is not UTF-8; preserved at {}",
+            draft.display()
+        )
+    })?;
+    Ok((text, draft))
+}
+
+/// Merge a task branch cleanly into its recorded destination topic (using either
+/// the checked-out destination worktree or a detached integration worktree when
+/// the destination branch isn't checked out!), publish via CAS `RefTransaction`,
+/// mark the task `merged`, and remove the task checkout if safe.
+pub fn merge_task(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    store: &mut TaskStore<'_>,
+    number: usize,
+    custom_worktree: Option<&Path>,
+    sig_env: &SignatureEnv,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let task = store.read(number)?;
+    let id = task.id();
+    let task_branch = task_branch_name(&id);
+
+    let merge_lock_path = repo_state_dir(&opened.common_dir).join("merge.lock");
+    let _merge_lock = StateLock::try_exclusive(&merge_lock_path).map_err(|e| e.to_string())?;
+
+    let task_ref = reference_exact(opened, &task_branch)
+        .map_err(|_| format!("task branch {task_branch} does not exist"))?;
+    let task_tip = task_ref
+        .id
+        .ok_or_else(|| format!("task branch {task_branch} must not be symbolic"))?;
+
+    // Check task worktree is clean & idle if present.
+    let wt_found = match custom_worktree {
+        Some(p) => Some((task_worktree_name(&id), p.to_path_buf())),
+        None => find_task_worktree(opened, env, &id)?,
+    };
+    if let Some((_, ref wt_path)) = wt_found {
+        let wt_open = open_fail_closed(wt_path, env, &OpenHooks::default())?;
+        require_idle(&wt_open, None)?;
+        let (changes, audit) = status_and_index_audit(&wt_open, false, None)?;
+        if audit.has_conflicts || !changes.is_empty() {
+            return Err(format!(
+                "task checkout {} has uncommitted changes; commit or clean before merging",
+                wt_path.display()
+            ));
+        }
+    }
+
+    let topic =
+        parse_topic(&task.content)?.unwrap_or_else(|| store.config.default_target_branch.clone());
+    let dest_ref = format!("refs/heads/{topic}");
+    let dest_tip = reference_exact(opened, &dest_ref)
+        .map_err(|_| format!("destination branch {topic:?} does not exist"))?
+        .id
+        .ok_or_else(|| format!("destination branch {topic:?} must not be symbolic"))?;
+
+    // Evaluate destination branch config for `merge.verifySignatures` and `merge.ff`!
+    let dest_records = evaluate_branch_config(opened, env, &dest_ref)?;
+    let sig_policy = parse_signing_policy(&dest_records, env.home.as_deref())?;
+    if sig_policy.verify {
+        let (sig_bytes, payload_bytes) =
+            extract_commit_signature(opened, task_tip).map_err(|_| {
+                format!("merge.verifySignatures is enabled, but {id} ({task_tip}) is not signed")
+            })?;
+        let dir = opened.work_dir.as_deref().unwrap_or(&opened.common_dir);
+        verify_merge_signature(&sig_policy, &payload_bytes, &sig_bytes, dir, None)?;
+    }
+
+    let mut merge_ff = "true".to_string();
+    for rec in &dest_records {
+        if rec.key == "merge.ff" {
+            if let Some(ref v) = rec.value {
+                merge_ff = v.to_ascii_lowercase();
+            } else {
+                merge_ff = "true".to_string();
+            }
+        }
+    }
+
+    let sigs = resolve_signatures_from_records(&dest_records, sig_env)?;
+
+    // Check if already merged (task_tip == dest_tip or ancestor of dest_tip).
+    let merge_base_id = opened
+        .repo
+        .merge_base(dest_tip, task_tip)
+        .ok()
+        .flatten()
+        .map(|mb| mb.detach());
+    let already_ancestor = merge_base_id == Some(task_tip);
+    let can_ff = merge_base_id == Some(dest_tip);
+
+    let new_dest_commit = if already_ancestor {
+        dest_tip
+    } else if merge_ff == "only" && !can_ff {
+        return Err(format!(
+            "cannot fast-forward {topic} to {id} with merge.ff=only; rebase or merge {topic} into {id} first"
+        ));
+    } else if can_ff && merge_ff != "false" && merge_ff != "no" && merge_ff != "0" {
+        task_tip
+    } else {
+        // Perform clean 3-way merge inside a detached integration worktree so we
+        // never disturb the user's primary checkout unless it's checked out to dest_ref!
+        let int_name = format!(
+            "integrate-{}-{}",
+            id.to_ascii_lowercase(),
+            std::process::id()
+        );
+        let int_dir = std::env::temp_dir().join(&int_name);
+        add_detached_worktree_with_committer(
+            opened,
+            env,
+            &int_name,
+            &int_dir,
+            dest_tip,
+            &sigs.committer,
+            None,
+        )?;
+        let merge_res = (|| -> Result<gix::ObjectId, String> {
+            let int_open = open_fail_closed(&int_dir, env, &OpenHooks::default())?;
+            let merged_tree = merge_clean_into_index(&int_open, task_tip)
+                .map_err(|e| format!("merge {id} into {topic}: {e}"))?;
+            let msg = format!(
+                "Merge branch '{}' ({id}: {})\n",
+                task_branch
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(&task_branch),
+                task.title
+            );
+            let payload = commit_buffer(
+                opened,
+                merged_tree,
+                &[dest_tip, task_tip],
+                &sigs.author,
+                &sigs.committer,
+                &msg,
+            )?;
+            let parsed = gix::objs::CommitRef::from_bytes(&payload, opened.repo.object_hash())
+                .map_err(|e| e.to_string())?;
+            let owned = gix::objs::Commit::try_from(parsed).map_err(|e| e.to_string())?;
+            let commit_id = opened
+                .repo
+                .write_object(owned)
+                .map_err(|e| format!("write merge commit: {e}"))?
+                .detach();
+            Ok(commit_id)
+        })();
+        // Clean up temporary integration worktree.
+        let _ = fs::remove_dir_all(&int_dir);
+        let _ = fs::remove_dir_all(opened.common_dir.join("worktrees").join(&int_name));
+        merge_res?
+    };
+
+    if new_dest_commit != dest_tip {
+        let on_dest_and_clean = read_head(opened)
+            .ok()
+            .is_some_and(|h| h.branch.as_deref() == Some(dest_ref.as_str()))
+            && status_and_index_audit(opened, false, None)
+                .ok()
+                .is_some_and(|(ch, _)| ch.is_empty());
+
+        let mut expected = BTreeMap::new();
+        expected.insert(dest_ref.clone(), Some(dest_tip));
+        expected.insert(task_branch.clone(), Some(task_tip));
+        let tx = RefTransaction::prepare(
+            opened,
+            Some(&dest_ref),
+            Some(new_dest_commit),
+            &expected,
+            Some(sigs.committer.clone()),
+            &format!("merge {id} into {topic}"),
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+
+        // Sync primary checkout if it was on `dest_ref` and clean before publication.
+        if on_dest_and_clean {
+            let old_tree = opened
+                .repo
+                .find_commit(dest_tip)
+                .map_err(|e| e.to_string())?
+                .tree_id()
+                .map_err(|e| e.to_string())?
+                .detach();
+            let new_tree = opened
+                .repo
+                .find_commit(new_dest_commit)
+                .map_err(|e| e.to_string())?
+                .tree_id()
+                .map_err(|e| e.to_string())?
+                .detach();
+            crate::sparse_merge::sparse_checkout_trees(opened, old_tree, new_tree)
+                .map_err(|e| format!("checkout merged destination: {e}"))?;
+        }
+    }
+
+    // Mark task status as `merged` on `refs/heads/tasks`.
+    let updated_content = with_status(&task.content, "merged")?;
+    let note = format!("Merged into `{topic}` at `{new_dest_commit}`.");
+    let final_content = append_note(
+        &updated_content,
+        "Merged",
+        &note,
+        &format_utc_rfc3339(now_unix_secs()),
+    );
+    let rel = store.relative_path(&task);
+    store.commit_changes(
+        &[(&rel, final_content.as_bytes())],
+        &[],
+        &format!("chore: merge {id}"),
+        sig_env,
+    )?;
+
+    // Safely remove task checkout if clean & unlocked.
+    if let Some((wt_name, wt_path)) = wt_found {
+        if let Ok(wt_open) = open_fail_closed(&wt_path, env, &OpenHooks::default()) {
+            if let Ok(wt_head) = read_head(&wt_open) {
+                let exp_paths = ExpectedWorktreePaths {
+                    git_dir: wt_open.git_dir.clone(),
+                    common_dir: wt_open.common_dir.clone(),
+                    work_dir: wt_path.clone(),
+                };
+                let _ = remove_worktree(opened, env, &wt_name, &exp_paths, &wt_head, false);
+            }
+        }
+    }
+
+    // Run optional post-merge hook if present and hooks are enabled.
+    let _ = run_hook_if_present(opened, env, "post-merge", &["0"]);
+
+    let _ = writeln!(out, "Merged {id} into {topic} ({new_dest_commit})");
+    Ok(())
+}
+
+/// Spawn a detached background child running `tasks run <numbers...> [opts]`
+/// without `--background`, returning the child PID immediately.
+pub fn launch_background_run(
+    cwd: &Path,
+    numbers: &[usize],
+    model: Option<&str>,
+    prompt: Option<&str>,
+    no_merge: bool,
+    parallel: bool,
+) -> Result<u32, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("locate tasks executable: {e}"))?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.current_dir(cwd);
+    cmd.arg("run");
+    for n in numbers {
+        cmd.arg(n.to_string());
+    }
+    if let Some(m) = model {
+        cmd.arg("--model").arg(m);
+    }
+    if let Some(p) = prompt {
+        cmd.arg("--prompt").arg(p);
+    }
+    if no_merge {
+        cmd.arg("--no-merge");
+    }
+    if parallel {
+        cmd.arg("--parallel");
+    }
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::null());
+    cmd.stderr(std::process::Stdio::null());
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn background task runner: {e}"))?;
+    Ok(child.id())
+}
+
+/// Run multiple task numbers concurrently in separate worker threads, each with
+/// its own worktree and session, while merges serialize on `merge.lock`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_parallel_runs(
+    cwd: &Path,
+    env: &DiscoveryEnv,
+    user_cfg: &UserConfig,
+    numbers: &[usize],
+    model_opt: Option<&str>,
+    prompt_opt: Option<&str>,
+    no_merge: bool,
+    sig_env: &SignatureEnv,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let results: Vec<(usize, Result<String, String>)> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(numbers.len());
+        for &n in numbers {
+            handles.push((
+                n,
+                s.spawn(move || -> Result<String, String> {
+                    let opened = open_fail_closed(cwd, env, &OpenHooks::default())?;
+                    let mut store = TaskStore::open(&opened, env)?;
+                    let mut buf = Vec::new();
+                    launch_pi(
+                        &opened, env, &mut store, user_cfg, n, false, model_opt, prompt_opt, None,
+                        no_merge, sig_env, &mut buf,
+                    )?;
+                    Ok(String::from_utf8_lossy(&buf).into_owned())
+                }),
+            ));
+        }
+        handles
+            .into_iter()
+            .map(|(n, h)| {
+                let res = h
+                    .join()
+                    .unwrap_or_else(|_| Err(format!("worker thread panicked for task {n}")));
+                (n, res)
+            })
+            .collect()
+    });
+
+    let mut failures = Vec::new();
+    for (n, res) in results {
+        match res {
+            Ok(msg) => {
+                if !msg.is_empty() {
+                    let _ = write!(out, "{msg}");
+                }
+            }
+            Err(e) => failures.push(format!("task {n}: {e}")),
+        }
+    }
+    if !failures.is_empty() {
+        return Err(failures.join("; "));
+    }
+    Ok(())
+}
+
+/// Interactive `tasks status --watch` loop: clears and redraws status with
+/// cumulative elapsed time. `max_ticks` allows deterministic unit/integration testing.
+pub fn watch_status_loop(
+    cwd: &Path,
+    env: &DiscoveryEnv,
+    out: &mut dyn Write,
+    poll_interval: std::time::Duration,
+    max_ticks: Option<usize>,
+) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    let mut ticks = 0usize;
+    loop {
+        let opened = open_fail_closed(cwd, env, &OpenHooks::default())?;
+        let store = TaskStore::open(&opened, env)?;
+        let report = build_status_report(&opened, env, &store)?;
+        let elapsed = started.elapsed().as_secs();
+        let mins = elapsed / 60;
+        let secs = elapsed % 60;
+
+        let _ = write!(out, "\x1b[H\x1b[2J");
+        let _ = writeln!(out, "tasks status (watching {mins}m{secs:02}s)");
+        if report.merging {
+            let _ = writeln!(out, "Merge in progress.");
+        }
+        if report.tasks.is_empty() {
+            let _ = writeln!(out, "No active or blocked tasks.");
+        } else {
+            for t in &report.tasks {
+                let mut line = format!(
+                    "{}\t{}\t{}",
+                    t.id,
+                    t.status,
+                    crate::terminal::plain(&t.title)
+                );
+                if let Some(ref wt) = t.worktree {
+                    line.push_str(&format!("\t{}", crate::terminal::plain(wt)));
+                }
+                if let Some(ref act) = t.activity {
+                    line.push_str(&format!("\t{}", crate::terminal::plain(act)));
+                }
+                let _ = writeln!(out, "{line}");
+            }
+        }
+        let _ = out.flush();
+
+        ticks += 1;
+        if let Some(limit) = max_ticks {
+            if ticks >= limit {
+                break;
+            }
+        }
+        std::thread::sleep(poll_interval);
+    }
+    Ok(())
+}
+
+/// Launch Pi (interactive or non-interactive) for a task checkout.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_pi(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    store: &mut TaskStore<'_>,
+    user_cfg: &UserConfig,
+    number: usize,
+    interactive: bool,
+    model_opt: Option<&str>,
+    prompt_opt: Option<&str>,
+    custom_worktree: Option<&Path>,
+    no_merge: bool,
+    sig_env: &SignatureEnv,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let task = store.read(number)?;
+    let id = task.id();
+    let wt_path = ensure_task_worktree(opened, env, store, &task, custom_worktree, sig_env)?;
+
+    // Mark active if open.
+    if task.status == "open" {
+        let updated = with_status(&task.content, "active")?;
+        let rel = store.relative_path(&task);
+        store.commit_changes(
+            &[(&rel, updated.as_bytes())],
+            &[],
+            &format!("chore: activate {id}"),
+            sig_env,
+        )?;
+    }
+
+    let sessions_dir = repo_state_dir(&opened.common_dir).join("sessions");
+    fs::create_dir_all(&sessions_dir).map_err(|e| format!("create sessions dir: {e}"))?;
+    let session_file = sessions_dir.join(format!("{}.jsonl", id.to_ascii_lowercase()));
+
+    let mut args = vec!["pi".to_string()];
+    if !interactive {
+        args.push("-p".to_string());
+    }
+    args.push("--session".to_string());
+    args.push(session_file.to_string_lossy().into_owned());
+
+    if let Some(m) = model_opt {
+        args.push("--model".to_string());
+        args.push(user_cfg.resolve_model(m));
+    }
+
+    let prompt = prompt_opt
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("Work on {id}: {}\n\n{}", task.title, task.content));
+    args.push(prompt);
+
+    let extra_env = vec![
+        ("TASKS_ID".to_string(), id.clone()),
+        ("TASKS_NUMBER".to_string(), number.to_string()),
+    ];
+    let code = run_interactive(&args, Some(&wt_path), &extra_env)?;
+    if code != 0 {
+        return Err(format!("pi exited with status {code} for {id}"));
+    }
+
+    if !interactive && !no_merge {
+        merge_task(opened, env, store, number, Some(&wt_path), sig_env, out)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Status report & Cleanup preview/apply
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct StatusReport {
+    pub tasks: Vec<StatusTaskEntry>,
+    pub merging: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StatusTaskEntry {
+    pub id: String,
+    pub number: usize,
+    pub status: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
+}
+
+pub fn build_status_report(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    store: &TaskStore<'_>,
+) -> Result<StatusReport, String> {
+    let tasks = store.scan(false, false)?;
+    let sessions_dir = repo_state_dir(&opened.common_dir).join("sessions");
+    let merge_lock_path = repo_state_dir(&opened.common_dir).join("merge.lock");
+    let merging = matches!(
+        StateLock::try_exclusive(&merge_lock_path),
+        Err(crate::state::LockError::Busy)
+    );
+
+    let mut items = Vec::new();
+    for t in tasks {
+        if !matches!(t.status.as_str(), "active" | "blocked" | "done") {
+            continue;
+        }
+        let id = t.id();
+        let wt = find_task_worktree(opened, env, &id)?
+            .map(|(_, p)| abbreviate_home(&p, env.home.as_deref()));
+        let session_path = sessions_dir.join(format!("{}.jsonl", id.to_ascii_lowercase()));
+        let activity = if let Ok(f) = fs::File::open(&session_path) {
+            ActivityTracker::new(f, session_path)
+                .ok()
+                .and_then(|mut tr| tr.poll(now_unix_secs()).ok().flatten())
+                .map(|a| a.description)
+        } else {
+            None
+        };
+        items.push(StatusTaskEntry {
+            id,
+            number: t.number,
+            status: t.status,
+            title: t.title,
+            worktree: wt,
+            activity,
+        });
+    }
+    Ok(StatusReport {
+        tasks: items,
+        merging,
+    })
+}
+
+pub fn abbreviate_home(path: &Path, home: Option<&Path>) -> String {
+    if let Some(h) = home {
+        if let Ok(rel) = path.strip_prefix(h) {
+            return format!("~/{}", rel.display());
+        }
+    }
+    path.display().to_string()
+}
+
+#[derive(Debug)]
+pub struct CleanupCandidate {
+    pub id: String,
+    pub branch: String,
+    pub worktree: Option<(String, PathBuf)>,
+    pub topic: String,
+}
+
+pub fn find_cleanup_candidates(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    store: &TaskStore<'_>,
+    filter_number: Option<usize>,
+) -> Result<Vec<CleanupCandidate>, String> {
+    let refs = references_with_prefix(opened, "refs/heads/task/")?;
+    let mut out = Vec::new();
+
+    for (ref_name, target) in refs {
+        let Some(tip) = target.id else { continue };
+        let short = ref_name
+            .strip_prefix("refs/heads/task/")
+            .unwrap_or(&ref_name);
+        let Ok((pref_opt, num)) = parse_number(short) else {
+            continue;
+        };
+        if let Some(pref) = pref_opt {
+            if pref != store.config.prefix {
+                continue;
+            }
+        }
+        if let Some(want) = filter_number {
+            if num != want {
+                continue;
+            }
+        }
+        let id = format_id(&store.config.prefix, num);
+        let topic = match store.read(num) {
+            Ok(t) => parse_topic(&t.content)?
+                .unwrap_or_else(|| store.config.default_target_branch.clone()),
+            Err(_) => store.config.default_target_branch.clone(),
+        };
+        let dest_ref = format!("refs/heads/{topic}");
+        let Ok(dest) = reference_exact(opened, &dest_ref) else {
+            continue;
+        };
+        let Some(dest_tip) = dest.id else { continue };
+
+        let integrated = dest_tip == tip
+            || opened
+                .repo
+                .merge_base(dest_tip, tip)
+                .ok()
+                .flatten()
+                .is_some_and(|mb| mb.detach() == tip)
+            || merge_would_keep_tree(opened, env, tip, dest_tip, &dest_ref, false).unwrap_or(false);
+
+        if integrated {
+            let wt = find_task_worktree(opened, env, &id)?;
+            out.push(CleanupCandidate {
+                id,
+                branch: ref_name,
+                worktree: wt,
+                topic,
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub fn apply_cleanup(
+    cwd: &Path,
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    candidates: &[CleanupCandidate],
+    sig_env: &SignatureEnv,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let cwd_canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    for c in candidates {
+        if let Some((_, ref wt_path)) = c.worktree {
+            let wt_canon = fs::canonicalize(wt_path).unwrap_or_else(|_| wt_path.clone());
+            if cwd_canon.starts_with(&wt_canon) {
+                return Err(format!(
+                    "cannot remove worktree {} while running from inside it",
+                    wt_path.display()
+                ));
+            }
+        }
+    }
+    let sigs = resolve_signatures_from_records(&opened.effective_records, sig_env)?;
+    for c in candidates {
+        if let Some((ref wt_name, ref wt_path)) = c.worktree {
+            let wt_open = open_fail_closed(wt_path, env, &OpenHooks::default())?;
+            let wt_head = read_head(&wt_open)?;
+            let exp_paths = ExpectedWorktreePaths {
+                git_dir: wt_open.git_dir.clone(),
+                common_dir: wt_open.common_dir.clone(),
+                work_dir: wt_path.clone(),
+            };
+            remove_worktree(opened, env, wt_name, &exp_paths, &wt_head, true)?;
+            let _ = writeln!(out, "Removed worktree {}", wt_path.display());
+        }
+        if let Ok(r) = reference_exact(opened, &c.branch) {
+            if let Some(cur_id) = r.id {
+                let mut expected = BTreeMap::new();
+                expected.insert(c.branch.clone(), Some(cur_id));
+                let tx = RefTransaction::prepare(
+                    opened,
+                    Some(&c.branch),
+                    None,
+                    &expected,
+                    Some(sigs.committer.clone()),
+                    &format!("cleanup merged branch {}", c.id),
+                )
+                .map_err(|e| e.to_string())?;
+                tx.commit().map_err(|e| e.to_string())?;
+                let _ = writeln!(out, "Removed branch {}", c.branch);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Suppress unused warnings for ActorSignature if not referenced directly.
+#[allow(dead_code)]
+fn _keep_sig(_: &ActorSignature) {}

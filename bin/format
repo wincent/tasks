@@ -3,5 +3,5 @@
 set -e
 
 cd "$(dirname "$0")/.."
-gofmt -w cmd internal
+cargo fmt
 exec dprint fmt "$@"

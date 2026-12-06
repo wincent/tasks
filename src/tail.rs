@@ -1,0 +1,574 @@
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+
+use crate::discovery::lexically_clean;
+use crate::safe_fs::FileIdentity;
+use crate::terminal;
+
+const HISTORY_LINES: usize = 40;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionActivity {
+    pub description: String,
+    pub at_unix_secs: i64,
+}
+
+#[derive(Debug, Clone)]
+struct PendingToolCall {
+    id: String,
+    name: String,
+    at: i64,
+}
+
+pub fn validate_header(
+    line: &[u8],
+    worktree: &Path,
+    expected_session_id: Option<&str>,
+) -> Result<(), String> {
+    let text =
+        std::str::from_utf8(line).map_err(|_| "invalid saved Pi session header".to_string())?;
+    let val: Value =
+        serde_json::from_str(text).map_err(|_| "invalid saved Pi session header".to_string())?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "invalid saved Pi session header".to_string())?;
+    if obj.get("type").and_then(Value::as_str) != Some("session") {
+        return Err("invalid saved Pi session header".to_string());
+    }
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "invalid saved Pi session header".to_string())?;
+    let cwd = obj
+        .get("cwd")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "invalid saved Pi session header".to_string())?;
+    let cwd_path = Path::new(cwd);
+    if !cwd_path.is_absolute() {
+        return Err("invalid saved Pi session header".to_string());
+    }
+    if lexically_clean(cwd_path) != lexically_clean(worktree) {
+        let actual = fs::canonicalize(cwd_path).map_err(|e| e.to_string())?;
+        let expected = fs::canonicalize(worktree).map_err(|e| e.to_string())?;
+        if actual != expected {
+            return Err("saved Pi session belongs to another worktree".to_string());
+        }
+    }
+    if let Some(exp) = expected_session_id {
+        if !exp.is_empty() && id != exp {
+            return Err("saved Pi session does not match the active Pi session ID".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Incremental Pi JSONL session activity tracker (detects replacement & truncation).
+pub struct ActivityTracker {
+    path: PathBuf,
+    identity: FileIdentity,
+    reader: BufReader<File>,
+    offset: u64,
+    pending_line: String,
+    calls: Vec<PendingToolCall>,
+    latest: Option<SessionActivity>,
+}
+
+impl ActivityTracker {
+    pub fn new(file: File, path: PathBuf) -> Result<Self, String> {
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        Ok(Self {
+            path,
+            identity: FileIdentity::from_metadata(&meta),
+            reader: BufReader::with_capacity(64 * 1024, file),
+            offset: 0,
+            pending_line: String::new(),
+            calls: Vec::new(),
+            latest: None,
+        })
+    }
+
+    pub fn poll(&mut self, now_unix: i64) -> Result<Option<SessionActivity>, String> {
+        let cur_meta = fs::symlink_metadata(&self.path).map_err(|e| e.to_string())?;
+        if FileIdentity::from_metadata(&cur_meta) != self.identity {
+            return Err("saved Pi session was replaced".to_string());
+        }
+        let open_meta = self
+            .reader
+            .get_ref()
+            .metadata()
+            .map_err(|e| e.to_string())?;
+        if open_meta.len() < self.offset {
+            return Err("saved Pi session was truncated".to_string());
+        }
+        let fallback = open_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(now_unix);
+
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            let n = self.reader.read_line(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            self.offset += n as u64;
+            if buf.ends_with('\n') {
+                if self.pending_line.is_empty() {
+                    self.apply_line(&buf, fallback);
+                } else {
+                    self.pending_line.push_str(&buf);
+                    let full = std::mem::take(&mut self.pending_line);
+                    self.apply_line(&full, fallback);
+                }
+            } else {
+                self.pending_line.push_str(&buf);
+            }
+        }
+        Ok(self.latest.clone())
+    }
+
+    fn apply_line(&mut self, line: &str, fallback_ts: i64) {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let Some(obj) = val.as_object() else { return };
+        let at = parse_timestamp(obj.get("timestamp")).unwrap_or(fallback_ts);
+        let entry_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+
+        match entry_type {
+            "session" => self.set("session started", at),
+            "model_change" => {
+                let model = obj
+                    .get("modelId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("model");
+                self.set(
+                    &format!("switched model to {}", single_line_plain(model)),
+                    at,
+                );
+            }
+            "compaction" => self.set("compacted context", at),
+            "message" => {
+                let Some(msg) = obj.get("message").and_then(Value::as_object) else {
+                    return;
+                };
+                let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+                match role {
+                    "user" => {
+                        self.calls.clear();
+                        let line = content_first_line(msg.get("content"));
+                        if line.is_empty() {
+                            self.set("waiting for response", at);
+                        } else {
+                            self.set(&format!("prompt: {line}"), at);
+                        }
+                    }
+                    "assistant" => {
+                        self.apply_assistant_content(msg.get("content"), at);
+                    }
+                    "toolResult" => {
+                        let call_id = msg.get("toolCallId").and_then(Value::as_str).unwrap_or("");
+                        let name = msg.get("toolName").and_then(Value::as_str).unwrap_or("");
+                        self.complete_tool_call(call_id, name);
+                        if self.calls.is_empty() {
+                            if !name.is_empty() {
+                                self.set(&format!("finished {}", single_line_plain(name)), at);
+                            } else {
+                                self.set("processing tool result", at);
+                            }
+                        } else {
+                            let desc = running_tools_desc(&self.calls);
+                            let earliest = self.calls[0].at;
+                            self.set(&desc, earliest);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_assistant_content(&mut self, content: Option<&Value>, at: i64) {
+        let Some(val) = content else { return };
+        if let Some(s) = val.as_str() {
+            let line = single_line_plain(s);
+            if !line.is_empty() {
+                self.set(&line, at);
+            }
+            return;
+        }
+        let Some(blocks) = val.as_array() else { return };
+        let mut saw_tool = false;
+        let mut last_text = String::new();
+        let mut saw_thinking = false;
+
+        for block in blocks {
+            let Some(b) = block.as_object() else { continue };
+            match b.get("type").and_then(Value::as_str).unwrap_or("") {
+                "toolCall" => {
+                    let id = b.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+                    let name = b
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_owned();
+                    self.calls.push(PendingToolCall { id, name, at });
+                    saw_tool = true;
+                }
+                "text" => {
+                    if let Some(t) = b.get("text").and_then(Value::as_str) {
+                        let line = single_line_plain(t);
+                        if !line.is_empty() {
+                            last_text = line;
+                        }
+                    }
+                }
+                "thinking" => saw_thinking = true,
+                _ => {}
+            }
+        }
+        if saw_tool {
+            let desc = running_tools_desc(&self.calls);
+            let earliest = self.calls[0].at;
+            self.set(&desc, earliest);
+        } else if !last_text.is_empty() {
+            self.set(&last_text, at);
+        } else if saw_thinking {
+            self.set("thinking", at);
+        }
+    }
+
+    fn complete_tool_call(&mut self, call_id: &str, tool_name: &str) {
+        if !call_id.is_empty() {
+            if let Some(pos) = self.calls.iter().position(|c| c.id == call_id) {
+                self.calls.remove(pos);
+                return;
+            }
+        }
+        if !tool_name.is_empty() {
+            if let Some(pos) = self.calls.iter().position(|c| c.name == tool_name) {
+                self.calls.remove(pos);
+            }
+        }
+    }
+
+    fn set(&mut self, description: &str, at: i64) {
+        self.latest = Some(SessionActivity {
+            description: description.to_owned(),
+            at_unix_secs: at,
+        });
+    }
+}
+
+fn running_tools_desc(calls: &[PendingToolCall]) -> String {
+    let names: Vec<String> = calls.iter().map(|c| single_line_plain(&c.name)).collect();
+    if names.len() == 1 {
+        format!("running {}", names[0])
+    } else {
+        format!("running {}", names.join(", "))
+    }
+}
+
+fn content_first_line(content: Option<&Value>) -> String {
+    let Some(val) = content else {
+        return String::new();
+    };
+    if let Some(s) = val.as_str() {
+        return single_line_plain(s);
+    }
+    if let Some(arr) = val.as_array() {
+        for block in arr {
+            if let Some(t) = block.get("text").and_then(Value::as_str) {
+                let line = single_line_plain(t);
+                if !line.is_empty() {
+                    return line;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn single_line_plain(s: &str) -> String {
+    let clean = terminal::plain(s);
+    for line in clean.lines() {
+        let collapsed: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !collapsed.is_empty() {
+            return collapsed;
+        }
+    }
+    String::new()
+}
+
+fn parse_timestamp(val: Option<&Value>) -> Option<i64> {
+    let v = val?;
+    if let Some(n) = v.as_i64() {
+        return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+    }
+    if let Some(s) = v.as_str() {
+        if let Ok(parsed) = gix::date::parse(s, None) {
+            return Some(parsed.seconds);
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Entry rendering & follow
+// ---------------------------------------------------------------------------
+
+pub fn render_entry(val: &Value, color: bool) -> Option<String> {
+    let obj = val.as_object()?;
+    if obj.get("display").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let paint = |text: &str, code: &str| -> String {
+        if color {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_owned()
+        }
+    };
+    let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "session" => {
+            let id = obj.get("id").and_then(Value::as_str).unwrap_or("?");
+            Some(format!(
+                "{} {}",
+                paint("[session]", "1;35"),
+                terminal::plain(id)
+            ))
+        }
+        "model_change" => {
+            let m = obj.get("modelId").and_then(Value::as_str).unwrap_or("?");
+            Some(format!("{} {}", paint("[model]", "35"), terminal::plain(m)))
+        }
+        "compaction" => Some(paint("[compaction]", "2")),
+        "message" => {
+            let msg = obj.get("message")?.as_object()?;
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or("message");
+            let label = match role {
+                "user" => paint("[user]", "1;34"),
+                "assistant" => paint("[assistant]", "1;32"),
+                "toolResult" => {
+                    let name = msg
+                        .get("toolName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool");
+                    let is_err = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                    paint(
+                        &format!("[tool:{name}]"),
+                        if is_err { "1;31" } else { "33" },
+                    )
+                }
+                other => paint(&format!("[{other}]"), "2"),
+            };
+            let body = render_content(msg.get("content"), color);
+            if body.is_empty() {
+                None
+            } else {
+                Some(format!("{label} {body}"))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn render_content(content: Option<&Value>, color: bool) -> String {
+    let Some(val) = content else {
+        return String::new();
+    };
+    if let Some(s) = val.as_str() {
+        return preview_text(s, color);
+    }
+    let Some(arr) = val.as_array() else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for block in arr {
+        let Some(b) = block.as_object() else { continue };
+        match b.get("type").and_then(Value::as_str).unwrap_or("") {
+            "text" => {
+                if let Some(t) = b.get("text").and_then(Value::as_str) {
+                    let p = preview_text(t, color);
+                    if !p.is_empty() {
+                        parts.push(p);
+                    }
+                }
+            }
+            "toolCall" => {
+                let name = b.get("name").and_then(Value::as_str).unwrap_or("?");
+                let detail = b
+                    .get("arguments")
+                    .and_then(Value::as_object)
+                    .and_then(|a| {
+                        a.get("command")
+                            .or_else(|| a.get("path"))
+                            .or_else(|| a.get("query"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(single_line_plain)
+                    .unwrap_or_default();
+                if detail.is_empty() {
+                    parts.push(format!("call {name}"));
+                } else {
+                    parts.push(format!("call {name}: {detail}"));
+                }
+            }
+            "thinking" => parts.push("(thinking)".to_string()),
+            _ => {}
+        }
+    }
+    parts.join("\n")
+}
+
+fn preview_text(raw: &str, color: bool) -> String {
+    let clean = terminal::plain(raw);
+    let lines: Vec<&str> = clean.lines().take(4).collect();
+    let mut truncated = lines.len() > 3;
+    let joined = lines.into_iter().take(3).collect::<Vec<_>>().join("\n");
+    let mut chars_count = 0usize;
+    let mut end_byte = joined.len();
+    for (idx, _) in joined.char_indices() {
+        if chars_count == 300 {
+            end_byte = idx;
+            truncated = true;
+            break;
+        }
+        chars_count += 1;
+    }
+    let preview = &joined[..end_byte];
+    if !truncated {
+        return preview.to_owned();
+    }
+    let total_chars = clean.chars().count();
+    let omitted = total_chars.saturating_sub(chars_count);
+    if omitted > 0 {
+        let note = format!("\n[… {omitted} characters omitted]");
+        if color {
+            format!("{preview}\x1b[2m{note}\x1b[0m")
+        } else {
+            format!("{preview}{note}")
+        }
+    } else {
+        preview.to_owned()
+    }
+}
+
+/// Tail a validated Pi session file, showing the last `HISTORY_LINES` entries
+/// and optionally following new appends until `max_polls` (or forever if `None`).
+pub fn tail_session_file(
+    path: &Path,
+    worktree: &Path,
+    expected_session_id: Option<&str>,
+    out: &mut dyn Write,
+    color: bool,
+    follow: bool,
+    max_polls: Option<usize>,
+) -> Result<(), String> {
+    let file = File::open(path).map_err(|e| format!("open session {}: {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    let identity = FileIdentity::from_metadata(&meta);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+
+    let mut header_line = String::new();
+    let n = reader
+        .read_line(&mut header_line)
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err("empty Pi session file".to_string());
+    }
+    validate_header(header_line.as_bytes(), worktree, expected_session_id)?;
+
+    // Scan existing lines and emit last HISTORY_LINES entries.
+    let mut lines = Vec::new();
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        let read = reader.read_line(&mut buf).map_err(|e| e.to_string())?;
+        if read == 0 {
+            break;
+        }
+        if buf.ends_with('\n') {
+            lines.push(buf.clone());
+        }
+    }
+    let skip = lines.len().saturating_sub(HISTORY_LINES);
+    if skip > 0 {
+        let _ = writeln!(out, "[… skipped {skip} earlier entries]");
+    }
+    for line in &lines[skip..] {
+        if let Ok(val) = serde_json::from_str::<Value>(line) {
+            if let Some(rendered) = render_entry(&val, color) {
+                let _ = writeln!(out, "{rendered}");
+            }
+        }
+    }
+    let _ = out.flush();
+
+    if !follow {
+        return Ok(());
+    }
+
+    let mut offset = reader.stream_position().unwrap_or(0);
+    let mut wait = Duration::from_millis(100);
+    let mut polls = 0usize;
+    loop {
+        if let Some(limit) = max_polls {
+            if polls >= limit {
+                break;
+            }
+        }
+        polls += 1;
+        std::thread::sleep(wait);
+        let cur = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        if FileIdentity::from_metadata(&cur) != identity {
+            return Err("saved Pi session was replaced".to_string());
+        }
+        let open_len = reader
+            .get_ref()
+            .metadata()
+            .map_err(|e| e.to_string())?
+            .len();
+        if open_len < offset {
+            return Err("saved Pi session was truncated".to_string());
+        }
+        if open_len > offset {
+            wait = Duration::from_millis(100);
+            let _ = reader.seek(SeekFrom::Start(offset));
+            loop {
+                buf.clear();
+                let r = reader.read_line(&mut buf).map_err(|e| e.to_string())?;
+                if r == 0 {
+                    break;
+                }
+                offset += r as u64;
+                if let Ok(val) = serde_json::from_str::<Value>(&buf) {
+                    if let Some(rendered) = render_entry(&val, color) {
+                        let _ = writeln!(out, "{rendered}");
+                    }
+                }
+            }
+            let _ = out.flush();
+        } else {
+            wait = (wait * 2).min(Duration::from_secs(1));
+        }
+    }
+    Ok(())
+}
+
+pub fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}

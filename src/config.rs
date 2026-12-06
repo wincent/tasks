@@ -1,0 +1,633 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use crate::safe_fs::{SafeFsError, read_bounded_regular_file};
+
+const MAX_USER_CONFIG_BYTES: u64 = 1 << 20; // 1 MiB
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserConfig {
+    pub model_aliases: BTreeMap<String, String>,
+    pub terminal_status: Option<bool>,
+}
+
+pub fn config_path(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_config_home {
+        if !xdg.as_os_str().is_empty() && xdg.is_absolute() {
+            return Some(xdg.join("tasks").join("config.yml"));
+        }
+    }
+    home.filter(|h| !h.as_os_str().is_empty())
+        .map(|h| h.join(".config").join("tasks").join("config.yml"))
+}
+
+pub fn load_user_config(
+    xdg_config_home: Option<&Path>,
+    home: Option<&Path>,
+) -> Result<UserConfig, String> {
+    let Some(path) = config_path(xdg_config_home, home) else {
+        return Ok(UserConfig::default());
+    };
+    let bytes = match read_bounded_regular_file(&path, false, MAX_USER_CONFIG_BYTES) {
+        Ok((b, _)) => b,
+        Err(SafeFsError::NotFound) => return Ok(UserConfig::default()),
+        Err(e) => return Err(format!("read config {}: {e}", path.display())),
+    };
+    parse_user_config(&bytes).map_err(|e| format!("invalid config {}: {e}", path.display()))
+}
+
+impl UserConfig {
+    pub fn format_yaml(&self) -> String {
+        let mut out = String::new();
+        if !self.model_aliases.is_empty() {
+            out.push_str("models:\n  aliases:\n");
+            for (k, v) in &self.model_aliases {
+                out.push_str("    ");
+                out.push_str(&format_yaml_scalar(k));
+                out.push_str(": ");
+                out.push_str(&format_yaml_scalar(v));
+                out.push('\n');
+            }
+        }
+        if let Some(status) = self.terminal_status {
+            out.push_str("terminal:\n  status: ");
+            out.push_str(if status { "true" } else { "false" });
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn resolve_terminal_status(&self, override_val: Option<&str>) -> Result<bool, String> {
+        if let Some(v) = override_val {
+            if !v.is_empty() {
+                return parse_bool_setting(v);
+            }
+        }
+        Ok(self.terminal_status.unwrap_or(true))
+    }
+
+    pub fn resolve_model(&self, model: &str) -> String {
+        if self.model_aliases.is_empty() {
+            return model.to_owned();
+        }
+        if let Some(target) = self.model_aliases.get(model) {
+            return target.clone();
+        }
+        if let Some(i) = model.rfind(':') {
+            if i > 0 && i < model.len() - 1 {
+                let (base, thinking) = (&model[..i], &model[i + 1..]);
+                if let Some(target) = self.model_aliases.get(base) {
+                    if let Some(j) = target.rfind(':') {
+                        if j > 0 && is_thinking_level(&target[j + 1..]) {
+                            return format!("{}{}", &target[..=j], thinking);
+                        }
+                    }
+                    return format!("{target}:{thinking}");
+                }
+            }
+        }
+        model.to_owned()
+    }
+}
+
+fn is_thinking_level(s: &str) -> bool {
+    matches!(
+        s,
+        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    )
+}
+
+pub fn parse_bool_setting(s: &str) -> Result<bool, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "true" | "1" | "on" => Ok(true),
+        "false" | "0" | "off" => Ok(false),
+        _ => Err(format!(
+            "invalid boolean value {s:?} (expected true, 1, on, false, 0, or off)"
+        )),
+    }
+}
+
+fn format_yaml_scalar(s: &str) -> String {
+    if !needs_yaml_quoting(s) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for r in s.chars() {
+        match r {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\0' => out.push_str("\\0"),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\x0b' => out.push_str("\\v"),
+            '\x0c' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            '\x1b' => out.push_str("\\e"),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn needs_yaml_quoting(s: &str) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    if matches!(bytes[0], b' ' | b'\t') || matches!(bytes[bytes.len() - 1], b' ' | b'\t') {
+        return true;
+    }
+    if matches!(
+        bytes[0],
+        b'#' | b'\'' | b'"' | b'|' | b'>' | b'{' | b'[' | b'&' | b'*' | b'!' | b'@' | b'`' | b'%'
+    ) {
+        return true;
+    }
+    for prefix in ["-", "?", ":", "---", "..."] {
+        if s == prefix
+            || s.starts_with(&format!("{prefix} "))
+            || s.starts_with(&format!("{prefix}\t"))
+        {
+            return true;
+        }
+    }
+    for (i, r) in s.char_indices() {
+        if r.is_control() {
+            return true;
+        }
+        if r == '#' && i > 0 && matches!(bytes[i - 1], b' ' | b'\t') {
+            return true;
+        }
+        if r == ':' && (i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t')) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Root,
+    Models,
+    Aliases,
+    Terminal,
+}
+
+pub fn parse_user_config(data: &[u8]) -> Result<UserConfig, String> {
+    let text = std::str::from_utf8(data).map_err(|e| {
+        let line = data[..e.valid_up_to()]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count()
+            + 1;
+        format!("line {line}: invalid UTF-8")
+    })?;
+
+    let mut section = Section::Root;
+    let mut seen_models = false;
+    let mut seen_aliases = false;
+    let mut seen_terminal = false;
+    let mut seen_terminal_status = false;
+    let mut models_indent: Option<usize> = None;
+    let mut aliases_indent: Option<usize> = None;
+    let mut terminal_indent: Option<usize> = None;
+    let mut cfg = UserConfig::default();
+
+    for (idx, raw_line) in text.split('\n').enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        for r in line.chars() {
+            if r != '\t' && r.is_control() {
+                return Err(format!(
+                    "line {line_no}: unsupported control character 0x{:02x}",
+                    r as u32
+                ));
+            }
+        }
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        if line[..indent].contains('\t') {
+            return Err(format!(
+                "line {line_no}: tabs are not allowed for indentation"
+            ));
+        }
+        let (key, value, has_value) =
+            parse_mapping_line(trimmed).map_err(|e| format!("line {line_no}: {e}"))?;
+
+        match section {
+            Section::Root => {
+                if indent != 0 {
+                    return Err(format!("line {line_no}: unexpected indentation"));
+                }
+            }
+            Section::Models => {
+                if indent == 0 {
+                    section = Section::Root;
+                } else if models_indent.is_none() {
+                    models_indent = Some(indent);
+                } else if Some(indent) != models_indent {
+                    return Err(format!("line {line_no}: inconsistent indentation"));
+                }
+            }
+            Section::Aliases => {
+                let mi = models_indent.unwrap_or(0);
+                if indent == 0 {
+                    section = Section::Root;
+                } else if indent == mi {
+                    section = Section::Models;
+                } else if indent < mi {
+                    return Err(format!("line {line_no}: inconsistent indentation"));
+                } else if aliases_indent.is_none() {
+                    aliases_indent = Some(indent);
+                } else if Some(indent) != aliases_indent {
+                    return Err(format!("line {line_no}: inconsistent indentation"));
+                }
+            }
+            Section::Terminal => {
+                if indent == 0 {
+                    section = Section::Root;
+                } else if terminal_indent.is_none() {
+                    terminal_indent = Some(indent);
+                } else if Some(indent) != terminal_indent {
+                    return Err(format!("line {line_no}: inconsistent indentation"));
+                }
+            }
+        }
+
+        match section {
+            Section::Root => match key.as_str() {
+                "models" => {
+                    if seen_models {
+                        return Err(format!("line {line_no}: duplicate key {key:?}"));
+                    }
+                    if has_value {
+                        return Err(format!("line {line_no}: {key:?} must be a mapping"));
+                    }
+                    seen_models = true;
+                    section = Section::Models;
+                }
+                "terminal" => {
+                    if seen_terminal {
+                        return Err(format!("line {line_no}: duplicate key {key:?}"));
+                    }
+                    if has_value {
+                        return Err(format!("line {line_no}: {key:?} must be a mapping"));
+                    }
+                    seen_terminal = true;
+                    section = Section::Terminal;
+                }
+                _ => return Err(format!("line {line_no}: unknown top-level key {key:?}")),
+            },
+            Section::Models => {
+                if key != "aliases" {
+                    return Err(format!("line {line_no}: unknown key {key:?} under models"));
+                }
+                if seen_aliases {
+                    return Err(format!(
+                        "line {line_no}: duplicate key {key:?} under models"
+                    ));
+                }
+                if has_value {
+                    return Err(format!("line {line_no}: {key:?} must be a mapping"));
+                }
+                seen_aliases = true;
+                section = Section::Aliases;
+            }
+            Section::Aliases => {
+                validate_alias_name(&key).map_err(|e| format!("line {line_no}: {e}"))?;
+                if !has_value || value.trim().is_empty() {
+                    return Err(format!(
+                        "line {line_no}: model alias {key:?} requires a nonempty value"
+                    ));
+                }
+                if value.contains('\n') || value.contains('\r') {
+                    return Err(format!(
+                        "line {line_no}: model alias {key:?} value must be a single line"
+                    ));
+                }
+                for r in value.chars() {
+                    if r.is_control() {
+                        return Err(format!(
+                            "line {line_no}: model alias {key:?} value contains unsupported control character 0x{:02x}",
+                            r as u32
+                        ));
+                    }
+                }
+                if cfg.model_aliases.contains_key(&key) {
+                    return Err(format!("line {line_no}: duplicate model alias {key:?}"));
+                }
+                cfg.model_aliases.insert(key, value);
+            }
+            Section::Terminal => {
+                if key != "status" {
+                    return Err(format!(
+                        "line {line_no}: unknown key {key:?} under terminal"
+                    ));
+                }
+                if seen_terminal_status {
+                    return Err(format!(
+                        "line {line_no}: duplicate key {key:?} under terminal"
+                    ));
+                }
+                if !has_value || value.trim().is_empty() {
+                    return Err(format!(
+                        "line {line_no}: terminal.status requires a boolean value (true, 1, on, false, 0, or off)"
+                    ));
+                }
+                let enabled = parse_bool_setting(&value)
+                    .map_err(|e| format!("line {line_no}: terminal.status: {e}"))?;
+                seen_terminal_status = true;
+                cfg.terminal_status = Some(enabled);
+            }
+        }
+    }
+
+    Ok(cfg)
+}
+
+fn validate_alias_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("model alias name must not be empty or whitespace".to_string());
+    }
+    for r in name.chars() {
+        if r.is_whitespace() {
+            return Err(format!(
+                "invalid model alias {name:?}: must not contain whitespace"
+            ));
+        }
+        if r == ':' {
+            return Err(format!(
+                "invalid model alias {name:?}: must not contain ':'"
+            ));
+        }
+        if r.is_control() {
+            return Err(format!(
+                "invalid model alias {name:?}: unsupported control character 0x{:02x}",
+                r as u32
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_mapping_line(s: &str) -> Result<(String, String, bool), String> {
+    let b0 = s.as_bytes()[0];
+    if s == "---"
+        || s.starts_with("--- ")
+        || s.starts_with("---\t")
+        || s == "..."
+        || s.starts_with("... ")
+        || s.starts_with("...\t")
+    {
+        return Err("document markers are not supported".to_string());
+    }
+    match b0 {
+        b'%' => return Err("YAML directives are not supported".to_string()),
+        b'{' | b'[' => return Err("flow collections are not supported".to_string()),
+        b'&' | b'*' => return Err("anchors and aliases are not supported".to_string()),
+        b'!' => return Err("tags are not supported".to_string()),
+        b'|' | b'>' => return Err("multiline scalars are not supported".to_string()),
+        b'@' | b'`' => return Err("unsupported YAML syntax".to_string()),
+        _ => {}
+    }
+    if s == "-" || s.starts_with("- ") || s.starts_with("-\t") {
+        return Err("sequences are not supported".to_string());
+    }
+    if s == "?" || s.starts_with("? ") || s.starts_with("?\t") {
+        return Err("explicit mapping keys are not supported".to_string());
+    }
+
+    let (key, rest) = match b0 {
+        b'\'' => {
+            let (k, r) = parse_single_quoted(s)?;
+            let r = r.trim_start_matches([' ', '\t']);
+            let Some(after) = r.strip_prefix(':') else {
+                return Err("expected ':' mapping separator after key".to_string());
+            };
+            if !after.is_empty() && !after.starts_with(' ') && !after.starts_with('\t') {
+                return Err("expected ':' mapping separator after key".to_string());
+            }
+            (k, after)
+        }
+        b'"' => {
+            let (k, r) = parse_double_quoted(s)?;
+            let r = r.trim_start_matches([' ', '\t']);
+            let Some(after) = r.strip_prefix(':') else {
+                return Err("expected ':' mapping separator after key".to_string());
+            };
+            if !after.is_empty() && !after.starts_with(' ') && !after.starts_with('\t') {
+                return Err("expected ':' mapping separator after key".to_string());
+            }
+            (k, after)
+        }
+        _ => {
+            let sep = find_mapping_separator(s)
+                .ok_or_else(|| "expected mapping entry (key: value)".to_string())?;
+            (
+                s[..sep].trim_end_matches([' ', '\t']).to_owned(),
+                &s[sep + 1..],
+            )
+        }
+    };
+
+    let val_rest = rest.trim_start_matches([' ', '\t']);
+    if val_rest.is_empty() || val_rest.starts_with('#') {
+        return Ok((key, String::new(), false));
+    }
+    match val_rest.as_bytes()[0] {
+        b'\'' => {
+            let (v, tail) = parse_single_quoted(val_rest)?;
+            check_trailing_comment(tail)?;
+            return Ok((key, v, true));
+        }
+        b'"' => {
+            let (v, tail) = parse_double_quoted(val_rest)?;
+            check_trailing_comment(tail)?;
+            return Ok((key, v, true));
+        }
+        b'|' | b'>' => return Err("multiline scalars are not supported".to_string()),
+        b'{' | b'[' => return Err("flow collections are not supported".to_string()),
+        b'&' | b'*' => return Err("anchors and aliases are not supported".to_string()),
+        b'!' => return Err("tags are not supported".to_string()),
+        b'@' | b'`' => return Err("unsupported YAML syntax".to_string()),
+        _ => {}
+    }
+    if val_rest == "-" || val_rest.starts_with("- ") || val_rest.starts_with("-\t") {
+        return Err("sequences are not supported".to_string());
+    }
+    if val_rest == "?"
+        || val_rest.starts_with("? ")
+        || val_rest.starts_with("?\t")
+        || val_rest == ":"
+        || val_rest.starts_with(": ")
+        || val_rest.starts_with(":\t")
+    {
+        return Err("unsupported YAML syntax".to_string());
+    }
+    let val = parse_plain_value(val_rest)?;
+    Ok((key, val, true))
+}
+
+fn find_mapping_separator(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    for i in 0..b.len() {
+        if b[i] == b'#' && i > 0 && matches!(b[i - 1], b' ' | b'\t') {
+            return None;
+        }
+        if b[i] == b':' && (i + 1 == b.len() || matches!(b[i + 1], b' ' | b'\t')) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn check_trailing_comment(tail: &str) -> Result<(), String> {
+    if tail.is_empty() {
+        return Ok(());
+    }
+    let trimmed = tail.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() || (trimmed.len() < tail.len() && trimmed.starts_with('#')) {
+        return Ok(());
+    }
+    Err("unexpected trailing characters after quoted scalar".to_string())
+}
+
+fn parse_plain_value(s: &str) -> Result<String, String> {
+    let b = s.as_bytes();
+    let mut end = b.len();
+    for i in 0..b.len() {
+        if b[i] == b'#' && i > 0 && matches!(b[i - 1], b' ' | b'\t') {
+            end = i;
+            break;
+        }
+    }
+    let val = s[..end].trim_end_matches([' ', '\t']);
+    let vb = val.as_bytes();
+    for i in 0..vb.len() {
+        if vb[i] == b':' && (i + 1 == vb.len() || matches!(vb[i + 1], b' ' | b'\t')) {
+            return Err("unexpected ':' in unquoted value; quote the value if literal".to_string());
+        }
+    }
+    Ok(val.to_owned())
+}
+
+fn parse_single_quoted(s: &str) -> Result<(String, &str), String> {
+    let mut out = String::new();
+    let bytes = s.as_bytes();
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                out.push('\'');
+                i += 2;
+                continue;
+            }
+            return Ok((out, &s[i + 1..]));
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Err("unterminated single-quoted scalar".to_string())
+}
+
+fn parse_double_quoted(s: &str) -> Result<(String, &str), String> {
+    let mut out = String::new();
+    let bytes = s.as_bytes();
+    let mut i = 1;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch == b'"' {
+            return Ok((out, &s[i + 1..]));
+        }
+        if ch != b'\\' {
+            let r = s[i..].chars().next().unwrap();
+            out.push(r);
+            i += r.len_utf8();
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            return Err("unterminated escape sequence in double-quoted scalar".to_string());
+        }
+        match bytes[i] {
+            b'"' | b'\\' | b'/' | b' ' => {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            b'0' => {
+                out.push('\0');
+                i += 1;
+            }
+            b'a' => {
+                out.push('\x07');
+                i += 1;
+            }
+            b'b' => {
+                out.push('\x08');
+                i += 1;
+            }
+            b't' | b'\t' => {
+                out.push('\t');
+                i += 1;
+            }
+            b'n' => {
+                out.push('\n');
+                i += 1;
+            }
+            b'v' => {
+                out.push('\x0b');
+                i += 1;
+            }
+            b'f' => {
+                out.push('\x0c');
+                i += 1;
+            }
+            b'r' => {
+                out.push('\r');
+                i += 1;
+            }
+            b'e' => {
+                out.push('\x1b');
+                i += 1;
+            }
+            b'x' => {
+                out.push(parse_hex_escape(&s[i + 1..], 2)?);
+                i += 3;
+            }
+            b'u' => {
+                out.push(parse_hex_escape(&s[i + 1..], 4)?);
+                i += 5;
+            }
+            b'U' => {
+                out.push(parse_hex_escape(&s[i + 1..], 8)?);
+                i += 9;
+            }
+            other => {
+                return Err(format!(
+                    "unsupported escape sequence '\\{}' in double-quoted scalar",
+                    other as char
+                ));
+            }
+        }
+    }
+    Err("unterminated double-quoted scalar".to_string())
+}
+
+fn parse_hex_escape(s: &str, width: usize) -> Result<char, String> {
+    if s.len() < width {
+        return Err("incomplete hex escape sequence in double-quoted scalar".to_string());
+    }
+    let v = u32::from_str_radix(&s[..width], 16)
+        .map_err(|_| "invalid hex escape sequence in double-quoted scalar".to_string())?;
+    char::from_u32(v)
+        .ok_or_else(|| "invalid Unicode code point in double-quoted scalar".to_string())
+}

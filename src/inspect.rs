@@ -1,0 +1,800 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use gix::bstr::{BString, ByteSlice};
+use gix::dir::walk::EmissionMode;
+use gix::index::entry::Flags;
+use gix::objs::TreeRefIter;
+use gix::status::index_worktree::Item as IwItem;
+
+use crate::discovery::{
+    DiscoveryEnv, OpenHooks, OpenedRepository, lexically_clean, open_fail_closed,
+};
+use crate::history::TreeEntry;
+use crate::safe_fs::FileIdentity;
+use crate::worktrees::{configured_external_filters, list_worktrees};
+
+// ---------------------------------------------------------------------------
+// Head, commits, exact-case references, and tree inspection
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadInfo {
+    pub branch: Option<String>,
+    pub id: Option<gix::ObjectId>,
+    pub unborn: bool,
+}
+
+pub fn read_head(opened: &OpenedRepository) -> Result<HeadInfo, String> {
+    let head = opened.repo.head().map_err(|e| format!("read HEAD: {e}"))?;
+    let branch = head
+        .referent_name()
+        .map(|n| n.as_bstr().to_str_lossy().into_owned());
+    let unborn = head.is_unborn();
+    let id = head.id().map(|id| id.detach());
+    Ok(HeadInfo { branch, id, unborn })
+}
+
+pub fn resolve_commit(opened: &OpenedRepository, rev: &str) -> Result<gix::ObjectId, String> {
+    if rev.contains('\0') {
+        return Err("revision contains NUL".to_string());
+    }
+    let spec = opened
+        .repo
+        .rev_parse_single(rev)
+        .map_err(|e| format!("resolve commit {rev:?}: {e}"))?;
+    peel_commit(opened, spec.detach())
+}
+
+pub fn peel_commit(opened: &OpenedRepository, id: gix::ObjectId) -> Result<gix::ObjectId, String> {
+    let obj = opened
+        .repo
+        .find_object(id)
+        .map_err(|e| format!("peel commit {id}: {e}"))?;
+    let commit = obj
+        .peel_to_commit()
+        .map_err(|e| format!("peel commit {id}: {e}"))?;
+    Ok(commit.id)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefTarget {
+    pub name: String,
+    pub id: Option<gix::ObjectId>,
+    pub symbolic: Option<String>,
+}
+
+fn is_per_worktree_ref(name: &str) -> bool {
+    !name.starts_with("refs/")
+        || name.starts_with("refs/bisect/")
+        || name.starts_with("refs/worktree/")
+        || name.starts_with("refs/rewritten/")
+}
+
+/// Exact-case reference lookup: rejects case-folded APFS/HFS+ false matches
+/// (e.g. looking up `refs/heads/Main` when only `refs/heads/main` exists on disk).
+pub fn reference_exact(opened: &OpenedRepository, name: &str) -> Result<RefTarget, String> {
+    let parts: Vec<&str> = name.split('/').collect();
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == "..")
+    {
+        return Err(format!("invalid reference name {name:?}"));
+    }
+    let reference = opened
+        .repo
+        .find_reference(name)
+        .map_err(|e| format!("lookup reference {name:?}: {e}"))?;
+    let target = match reference.target() {
+        gix::refs::TargetRef::Object(oid) => RefTarget {
+            name: name.to_owned(),
+            id: Some(oid.to_owned()),
+            symbolic: None,
+        },
+        gix::refs::TargetRef::Symbolic(sym) => RefTarget {
+            name: name.to_owned(),
+            id: None,
+            symbolic: Some(sym.as_bstr().to_str_lossy().into_owned()),
+        },
+    };
+
+    let per_wt = is_per_worktree_ref(name);
+    let base_dir = if per_wt {
+        &opened.git_dir
+    } else {
+        &opened.common_dir
+    };
+    let loose_path = base_dir.join(name);
+    match fs::symlink_metadata(&loose_path) {
+        Ok(meta) if !meta.is_dir() => {
+            if !verify_exact_path_components(base_dir, &parts)? {
+                return Err(format!("reference casing mismatch for {name:?}"));
+            }
+            return Ok(target);
+        }
+        Ok(_) => return Err(format!("reference {name:?} is a directory")),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ENOTDIR) => {}
+        Err(e) => return Err(format!("inspect loose ref {name:?}: {e}")),
+    }
+
+    // No loose ref file: symbolic and per-worktree refs are never packed.
+    if target.symbolic.is_some() || per_wt {
+        return Err(format!("reference {name:?} vanished or mismatched"));
+    }
+
+    // Verify exact byte match in packed-refs (gix compares packed-ref names byte-exact).
+    let packed = opened
+        .repo
+        .refs
+        .cached_packed_buffer()
+        .map_err(|e| format!("read packed-refs: {e}"))?;
+    let Some(packed) = packed else {
+        return Err(format!("reference {name:?} missing from packed-refs"));
+    };
+    if packed
+        .try_find(name)
+        .map_err(|e| format!("lookup packed ref {name:?}: {e}"))?
+        .is_none()
+    {
+        return Err(format!("reference casing mismatch for {name:?}"));
+    }
+    Ok(target)
+}
+
+/// Verify each path component exists with exact byte spelling in its parent directory.
+fn verify_exact_path_components(base: &Path, parts: &[&str]) -> Result<bool, String> {
+    let mut dir = base.to_path_buf();
+    for &part in parts {
+        let mut found = false;
+        let rd = fs::read_dir(&dir).map_err(|e| format!("read dir {}: {e}", dir.display()))?;
+        for entry in rd {
+            let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
+            if entry.file_name().as_bytes() == part.as_bytes() {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Ok(false);
+        }
+        dir.push(part);
+    }
+    Ok(true)
+}
+
+pub fn references_with_prefix(
+    opened: &OpenedRepository,
+    prefix: &str,
+) -> Result<BTreeMap<String, RefTarget>, String> {
+    let platform = opened
+        .repo
+        .references()
+        .map_err(|e| format!("list references: {e}"))?;
+    let iter = platform
+        .prefixed(prefix)
+        .map_err(|e| format!("list references with prefix {prefix:?}: {e}"))?;
+    let mut out = BTreeMap::new();
+    for item in iter {
+        let reference = item.map_err(|e| format!("iterate reference: {e}"))?;
+        let name = reference.name().as_bstr().to_str_lossy().into_owned();
+        let target = match reference.target() {
+            gix::refs::TargetRef::Object(oid) => RefTarget {
+                name: name.clone(),
+                id: Some(oid.to_owned()),
+                symbolic: None,
+            },
+            gix::refs::TargetRef::Symbolic(sym) => RefTarget {
+                name: name.clone(),
+                id: None,
+                symbolic: Some(sym.as_bstr().to_str_lossy().into_owned()),
+            },
+        };
+        out.insert(name, target);
+    }
+    Ok(out)
+}
+
+pub fn validate_literal_path(path: &str) -> Result<(), String> {
+    if path.is_empty()
+        || path.contains('\0')
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains("//")
+    {
+        return Err(format!("invalid literal repository path: {path:?}"));
+    }
+    for comp in path.split('/') {
+        if comp.is_empty() || comp == "." || comp == ".." || comp == ".git" {
+            return Err(format!("invalid literal repository path: {path:?}"));
+        }
+    }
+    Ok(())
+}
+
+pub fn tree_at(
+    opened: &OpenedRepository,
+    revision: gix::ObjectId,
+    dir_path: Option<&str>,
+) -> Result<Vec<TreeEntry>, String> {
+    let mut tree_id = opened
+        .repo
+        .find_commit(revision)
+        .map_err(|e| format!("read commit {revision}: {e}"))?
+        .tree_id()
+        .map_err(|e| format!("read commit tree: {e}"))?
+        .detach();
+    let hash_kind = opened.repo.object_hash();
+    if let Some(p) = dir_path {
+        validate_literal_path(p)?;
+        for part in p.split('/') {
+            let obj = opened
+                .repo
+                .find_object(tree_id)
+                .map_err(|e| format!("read tree {tree_id}: {e}"))?;
+            let mut next = None;
+            for e in TreeRefIter::from_bytes(&obj.data, hash_kind) {
+                let e = e.map_err(|err| format!("parse tree: {err}"))?;
+                if e.filename == part.as_bytes().as_bstr() {
+                    if !e.mode.is_tree() {
+                        return Err(format!("path {p:?} is not a tree"));
+                    }
+                    next = Some(e.oid.to_owned());
+                    break;
+                }
+            }
+            tree_id = next.ok_or_else(|| format!("tree path not found: {p:?}"))?;
+        }
+    }
+    let obj = opened
+        .repo
+        .find_object(tree_id)
+        .map_err(|e| format!("read tree {tree_id}: {e}"))?;
+    let mut out = Vec::new();
+    for e in TreeRefIter::from_bytes(&obj.data, hash_kind) {
+        let e = e.map_err(|err| format!("parse tree: {err}"))?;
+        out.push(TreeEntry {
+            name: e.filename.to_str_lossy().into_owned(),
+            id: e.oid.to_owned(),
+            mode: e.mode.value() as u32,
+        });
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Worktree status, fail-closed unreadable directory checks, & IndexAudit
+// ---------------------------------------------------------------------------
+
+pub const STATUS_INDEX_NEW: u32 = 1 << 0;
+pub const STATUS_INDEX_MODIFIED: u32 = 1 << 1;
+pub const STATUS_INDEX_DELETED: u32 = 1 << 2;
+pub const STATUS_INDEX_TYPECHANGE: u32 = 1 << 3;
+pub const STATUS_WT_NEW: u32 = 1 << 7;
+pub const STATUS_WT_MODIFIED: u32 = 1 << 8;
+pub const STATUS_WT_DELETED: u32 = 1 << 9;
+pub const STATUS_WT_TYPECHANGE: u32 = 1 << 10;
+pub const STATUS_WT_UNREADABLE: u32 = 1 << 12;
+pub const STATUS_IGNORED: u32 = 1 << 14;
+pub const STATUS_CONFLICTED: u32 = 1 << 15;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusChange {
+    pub path: String,
+    pub status: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexAudit {
+    pub has_assume_valid: bool,
+    pub has_skip_worktree: bool,
+    pub has_conflicts: bool,
+}
+
+pub fn describe_changes(changes: &[StatusChange]) -> String {
+    let groups: &[(&str, u32)] = &[
+        ("conflicted", STATUS_CONFLICTED),
+        (
+            "staged",
+            STATUS_INDEX_NEW
+                | STATUS_INDEX_MODIFIED
+                | STATUS_INDEX_DELETED
+                | STATUS_INDEX_TYPECHANGE,
+        ),
+        (
+            "unstaged",
+            STATUS_WT_MODIFIED | STATUS_WT_DELETED | STATUS_WT_TYPECHANGE,
+        ),
+        ("untracked", STATUS_WT_NEW),
+        ("unreadable", STATUS_WT_UNREADABLE),
+        ("ignored", STATUS_IGNORED),
+    ];
+    let mut parts = Vec::new();
+    for &(name, mask) in groups {
+        let mut count = 0usize;
+        let mut samples = Vec::new();
+        for ch in changes {
+            if ch.status & mask != 0 {
+                count += 1;
+                if samples.len() < 3 {
+                    samples.push(format!("{:?}", ch.path));
+                }
+            }
+        }
+        if count > 0 {
+            if count > samples.len() {
+                samples.push(format!("and {} more", count - samples.len()));
+            }
+            parts.push(format!("{count} {name} ({})", samples.join(", ")));
+        }
+    }
+    if parts.is_empty() && !changes.is_empty() {
+        return format!("{} changes with unknown status", changes.len());
+    }
+    parts.join("; ")
+}
+
+/// Fail-closed check that every relevant directory in the worktree is readable
+/// and traversable (never silently skipping `chmod 000` directories like `gix-dir`
+/// or `libgit2` status can do!). Ignored untracked directories are skipped unless
+/// `include_ignored` is true; tracked directories are NEVER skipped.
+pub fn check_readable_directories(
+    opened: &OpenedRepository,
+    index: &gix::index::State,
+    include_ignored: bool,
+) -> Result<(), String> {
+    let workdir = opened
+        .work_dir
+        .as_deref()
+        .ok_or_else(|| "inspect worktree directories: bare repository".to_string())?;
+    let mut tracked_dirs: HashSet<PathBuf> = HashSet::new();
+    if !include_ignored {
+        for entry in index.entries() {
+            let p = entry.path(index);
+            if let Ok(rel) = gix::path::from_bstr(p) {
+                let mut cur = rel.parent();
+                while let Some(parent) = cur {
+                    if parent.as_os_str().is_empty() {
+                        break;
+                    }
+                    if !tracked_dirs.insert(parent.to_path_buf()) {
+                        break;
+                    }
+                    cur = parent.parent();
+                }
+            }
+        }
+    }
+    let mut excludes = opened
+        .repo
+        .excludes(
+            index,
+            None,
+            gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+        )
+        .map_err(|e| format!("load ignore rules: {e}"))?
+        .detach();
+
+    visit_readable_dir(
+        workdir,
+        Path::new(""),
+        &tracked_dirs,
+        &mut excludes,
+        &opened.repo.objects,
+        include_ignored,
+    )
+}
+
+fn open_dir_checked(path: &Path, no_follow: bool) -> Result<(), String> {
+    let bytes = path.as_os_str().as_bytes();
+    let mut c_path = Vec::with_capacity(bytes.len() + 1);
+    c_path.extend_from_slice(bytes);
+    c_path.push(0);
+    let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    if no_follow {
+        flags |= libc::O_NOFOLLOW;
+    }
+    let fd = unsafe { libc::open(c_path.as_ptr().cast(), flags) };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!(
+            "inspect worktree directories: {}: {err}",
+            path.display()
+        ));
+    }
+    unsafe { libc::close(fd) };
+    // Check execute (+x) permission by statting `<dir>/.`.
+    fs::symlink_metadata(path.join("."))
+        .map_err(|e| format!("inspect worktree directories: {}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn visit_readable_dir(
+    root: &Path,
+    rel: &Path,
+    tracked_dirs: &HashSet<PathBuf>,
+    excludes: &mut gix::worktree::Stack,
+    objects: &impl gix::objs::Find,
+    include_ignored: bool,
+) -> Result<(), String> {
+    let full = if rel.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
+    open_dir_checked(&full, !rel.as_os_str().is_empty())?;
+    let rd = fs::read_dir(&full)
+        .map_err(|e| format!("inspect worktree directories: {}: {e}", full.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("inspect worktree directories: {e}"))?;
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("inspect worktree directories: {e}"))?;
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        let child_rel = if rel.as_os_str().is_empty() {
+            PathBuf::from(entry.file_name())
+        } else {
+            rel.join(entry.file_name())
+        };
+        if !include_ignored && !tracked_dirs.contains(&child_rel) {
+            let bpath = gix::path::os_str_into_bstr(child_rel.as_os_str())
+                .map_err(|e| format!("inspect worktree directories: {e}"))?;
+            let platform = excludes
+                .at_path(bpath, Some(gix::index::entry::Mode::DIR), objects)
+                .map_err(|e| format!("check directory ignore rules: {e}"))?;
+            if platform.is_excluded() {
+                continue;
+            }
+        }
+        visit_readable_dir(
+            root,
+            &child_rel,
+            tracked_dirs,
+            excludes,
+            objects,
+            include_ignored,
+        )?;
+    }
+    Ok(())
+}
+
+/// Inspect worktree status (staged, unstaged, conflicted, untracked, and
+/// optionally ignored) + index flag audit in one pass using `gix::Repository::status`.
+/// Enforces fail-closed unreadable directory checks and refuses external clean
+/// filters before `gix-status` can execute them.
+pub fn status_and_index_audit(
+    opened: &OpenedRepository,
+    include_ignored: bool,
+    literal_paths: Option<&[&str]>,
+) -> Result<(Vec<StatusChange>, IndexAudit), String> {
+    if let Some(paths) = literal_paths {
+        for p in paths {
+            validate_literal_path(p)?;
+        }
+    }
+    let index = opened
+        .repo
+        .open_index()
+        .map_err(|e| format!("open index: {e}"))?;
+
+    let mut audit = IndexAudit::default();
+    for entry in index.entries() {
+        if entry.flags.contains(Flags::ASSUME_VALID) {
+            audit.has_assume_valid = true;
+        }
+        if entry.flags.contains(Flags::SKIP_WORKTREE) {
+            audit.has_skip_worktree = true;
+        }
+        if entry.stage() != gix::index::entry::Stage::Unconflicted {
+            audit.has_conflicts = true;
+        }
+    }
+
+    // ADR-0008: Fail closed on unreadable worktree directories before status scan.
+    if literal_paths.is_none() {
+        check_readable_directories(opened, &index, include_ignored)?;
+    }
+
+    // ADR-0008: `gix::Repository::status` runs `gix-filter`'s clean pipeline when
+    // re-hashing racy/modified files; refuse if any active clean/process filter is configured!
+    let ext_filters = configured_external_filters(&opened.effective_records);
+    if !ext_filters.is_empty() {
+        let mut attr_stack = opened
+            .repo
+            .attributes_only(
+                &index,
+                gix::worktree::stack::state::attributes::Source::IdMapping,
+            )
+            .map_err(|e| format!("load status attributes: {e}"))?
+            .detach();
+        let mut attr_out = attr_stack.selected_attribute_matches(["filter"]);
+        for entry in index.entries() {
+            let p = entry.path(&index);
+            if let Ok(plat) = attr_stack.at_entry(
+                p,
+                Some(gix::objs::tree::EntryKind::Blob.into()),
+                &opened.repo.objects,
+            ) {
+                plat.matching_attributes(&mut attr_out);
+                if let Some(m) = attr_out.iter_selected().next() {
+                    if let gix::attrs::StateRef::Value(v) = m.assignment.state {
+                        let name = v.as_bstr().to_str_lossy();
+                        if let Some(ops) = ext_filters.get(name.as_ref()) {
+                            if ops.contains("clean") || ops.contains("process") {
+                                return Err(format!(
+                                    "path '{}' requires external filter '{}'; tasktool does not execute external filters",
+                                    p, name
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let platform = opened
+        .repo
+        .status(gix::progress::Discard)
+        .map_err(|e| format!("init status: {e}"))?
+        .dirwalk_options(|opts| {
+            let opts = opts.emit_untracked(EmissionMode::Matching);
+            if include_ignored {
+                opts.emit_ignored(Some(EmissionMode::Matching))
+            } else {
+                opts.emit_ignored(None)
+            }
+        })
+        .index_worktree_rewrites(None);
+
+    let patterns: Vec<BString> = match literal_paths {
+        Some(paths) => paths
+            .iter()
+            .map(|p| BString::from(format!(":(literal){p}")))
+            .collect(),
+        None => Vec::new(),
+    };
+
+    let iter = platform
+        .into_iter(patterns)
+        .map_err(|e| format!("run status: {e}"))?;
+
+    let mut by_path: BTreeMap<String, u32> = BTreeMap::new();
+    for item in iter {
+        let item = item.map_err(|e| format!("iterate status: {e}"))?;
+        match item {
+            gix::status::Item::TreeIndex(change) => {
+                use gix::diff::index::Change;
+                match change {
+                    Change::Addition { location, .. } => {
+                        *by_path
+                            .entry(location.to_str_lossy().into_owned())
+                            .or_default() |= STATUS_INDEX_NEW;
+                    }
+                    Change::Deletion { location, .. } => {
+                        *by_path
+                            .entry(location.to_str_lossy().into_owned())
+                            .or_default() |= STATUS_INDEX_DELETED;
+                    }
+                    Change::Modification {
+                        location,
+                        previous_entry_mode,
+                        entry_mode,
+                        ..
+                    } => {
+                        let prev_kind = previous_entry_mode.to_tree_entry_mode().map(|m| m.kind());
+                        let next_kind = entry_mode.to_tree_entry_mode().map(|m| m.kind());
+                        let bit = if prev_kind != next_kind {
+                            STATUS_INDEX_TYPECHANGE
+                        } else {
+                            STATUS_INDEX_MODIFIED
+                        };
+                        *by_path
+                            .entry(location.to_str_lossy().into_owned())
+                            .or_default() |= bit;
+                    }
+                    Change::Rewrite { location, .. } => {
+                        *by_path
+                            .entry(location.to_str_lossy().into_owned())
+                            .or_default() |= STATUS_INDEX_MODIFIED;
+                    }
+                }
+            }
+            gix::status::Item::IndexWorktree(iw) => match iw {
+                IwItem::Modification {
+                    rela_path, status, ..
+                } => {
+                    use gix::status::plumbing::index_as_worktree::{Change, EntryStatus};
+                    let bit = match status {
+                        EntryStatus::Conflict { .. } => STATUS_CONFLICTED,
+                        EntryStatus::Change(Change::Removed) => STATUS_WT_DELETED,
+                        EntryStatus::Change(Change::Type { .. }) => STATUS_WT_TYPECHANGE,
+                        EntryStatus::Change(Change::Modification { .. })
+                        | EntryStatus::Change(Change::SubmoduleModification(_)) => {
+                            STATUS_WT_MODIFIED
+                        }
+                        EntryStatus::NeedsUpdate(_) | EntryStatus::IntentToAdd => 0,
+                    };
+                    if bit != 0 {
+                        *by_path
+                            .entry(rela_path.to_str_lossy().into_owned())
+                            .or_default() |= bit;
+                    }
+                }
+                IwItem::DirectoryContents { entry, .. } => {
+                    use gix::dir::entry::Status as DirStatus;
+                    let bit = match entry.status {
+                        DirStatus::Untracked => STATUS_WT_NEW,
+                        DirStatus::Ignored(_) => {
+                            if include_ignored {
+                                STATUS_IGNORED
+                            } else {
+                                0
+                            }
+                        }
+                        DirStatus::Tracked | DirStatus::Pruned => 0,
+                    };
+                    if bit != 0 {
+                        *by_path
+                            .entry(entry.rela_path.to_str_lossy().into_owned())
+                            .or_default() |= bit;
+                    }
+                }
+                IwItem::Rewrite { dirwalk_entry, .. } => {
+                    *by_path
+                        .entry(dirwalk_entry.rela_path.to_str_lossy().into_owned())
+                        .or_default() |= STATUS_WT_MODIFIED;
+                }
+            },
+        }
+    }
+
+    // Filter to exact literal paths when requested (matching `filterChangesByLiteralPaths`).
+    let mut changes: Vec<StatusChange> = by_path
+        .into_iter()
+        .filter(|(p, _)| match literal_paths {
+            Some(exact) => exact
+                .iter()
+                .any(|&w| w == p || p.starts_with(&format!("{w}/"))),
+            None => true,
+        })
+        .map(|(path, status)| StatusChange { path, status })
+        .collect();
+    changes.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((changes, audit))
+}
+
+const OPERATION_MARKERS: &[&str] = &[
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+    "BISECT_START",
+    "index.lock",
+    "HEAD.lock",
+];
+
+pub fn require_idle(opened: &OpenedRepository, allow_marker: Option<&str>) -> Result<(), String> {
+    for &marker in OPERATION_MARKERS {
+        if allow_marker == Some(marker) {
+            continue;
+        }
+        let p = opened.git_dir.join(marker);
+        match fs::symlink_metadata(&p) {
+            Ok(_) => {
+                let loc = opened.work_dir.as_deref().unwrap_or(&opened.git_dir);
+                return Err(format!(
+                    "Git operation in progress at {}: {marker}",
+                    loc.display()
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("check operation marker {marker}: {e}")),
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Safe worktree removal (replaces `remove.go`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedWorktreePaths {
+    pub git_dir: PathBuf,
+    pub common_dir: PathBuf,
+    pub work_dir: PathBuf,
+}
+
+/// Fail-closed linked worktree removal matching `Repository.RemoveWorktree`:
+/// refuses locked, invalid, symlinked, dirty, ignored (unless `discard_ignored`),
+/// flagged (`ASSUME_VALID`/`SKIP_WORKTREE`), mid-operation, or moved checkouts.
+pub fn remove_worktree(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    name: &str,
+    expected: &ExpectedWorktreePaths,
+    expected_head: &HeadInfo,
+    discard_ignored: bool,
+) -> Result<(), String> {
+    let trees = list_worktrees(opened)?;
+    let wt = trees
+        .iter()
+        .find(|t| t.name == name)
+        .ok_or_else(|| "worktree registration disappeared".to_string())?;
+    if wt.locked || wt.invalid_reason.is_some() {
+        return Err(format!(
+            "worktree is locked or invalid: {}",
+            wt.path.display()
+        ));
+    }
+    let actual_path = fs::canonicalize(&wt.path).map_err(|e| e.to_string())?;
+    let want_path = fs::canonicalize(&expected.work_dir).map_err(|e| e.to_string())?;
+    if actual_path != want_path {
+        return Err("worktree registration path changed".to_string());
+    }
+
+    let dir_meta = fs::symlink_metadata(&expected.work_dir).map_err(|e| e.to_string())?;
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+        return Err("worktree path is not a real directory".to_string());
+    }
+    let dir_id = FileIdentity::from_metadata(&dir_meta);
+
+    let wt_opened = open_fail_closed(&expected.work_dir, env, &OpenHooks::default())?;
+    let got_git = fs::canonicalize(&wt_opened.git_dir).map_err(|e| e.to_string())?;
+    let exp_git = fs::canonicalize(&expected.git_dir).map_err(|e| e.to_string())?;
+    let got_common = fs::canonicalize(&wt_opened.common_dir).map_err(|e| e.to_string())?;
+    let exp_common = fs::canonicalize(&expected.common_dir).map_err(|e| e.to_string())?;
+    if got_git != exp_git || got_common != exp_common {
+        return Err("worktree Git-directory identity changed".to_string());
+    }
+    let head = read_head(&wt_opened)?;
+    if &head != expected_head {
+        return Err("worktree HEAD changed".to_string());
+    }
+
+    let (changes, audit) = status_and_index_audit(&wt_opened, !discard_ignored, None)?;
+    if audit.has_assume_valid || audit.has_skip_worktree {
+        return Err("worktree has assume-unchanged or skip-worktree index entries".to_string());
+    }
+    if !changes.is_empty() {
+        return Err(format!(
+            "worktree has {}; preserve local changes before cleanup",
+            describe_changes(&changes)
+        ));
+    }
+    require_idle(&wt_opened, None)?;
+
+    let recheck_meta = fs::symlink_metadata(&expected.work_dir).map_err(|e| e.to_string())?;
+    if FileIdentity::from_metadata(&recheck_meta) != dir_id {
+        return Err("worktree directory identity changed".to_string());
+    }
+
+    let wt_admin = opened.common_dir.join("worktrees").join(name);
+    if fs::symlink_metadata(wt_admin.join("locked")).is_ok() {
+        return Err("worktree became locked".to_string());
+    }
+    let _ = lexically_clean(&wt_admin);
+    fs::remove_dir_all(&expected.work_dir)
+        .map_err(|e| format!("remove worktree directory: {e}"))?;
+    fs::remove_dir_all(&wt_admin).map_err(|e| format!("remove worktree admin directory: {e}"))?;
+    Ok(())
+}
+
+/// Suppress unused warnings for MetadataExt if needed.
+#[allow(dead_code)]
+fn _keep_meta_ext(m: &fs::Metadata) -> u64 {
+    m.ino()
+}

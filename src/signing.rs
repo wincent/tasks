@@ -1,0 +1,577 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::discovery::{ConfigRecord, expand_config_path, parse_git_bool};
+use crate::process::{format_failure, run_captured};
+use crate::safe_fs::read_bounded_regular_file;
+use crate::worktrees::ActorSignature;
+
+const MAX_SSH_SIG_BYTES: u64 = 64 << 10;
+const TRUST_NAMES: &[&str] = &["undefined", "never", "marginal", "fully", "ultimate"];
+
+#[derive(Debug, Clone)]
+pub struct SigningPolicy {
+    pub sign: bool,
+    pub verify: bool,
+    pub format: String,
+    pub programs: HashMap<String, String>,
+    pub key: String,
+    pub has_key: bool,
+    pub default_key_command: String,
+    pub allowed_signers: String,
+    pub revocation: String,
+    pub minimum_trust: usize,
+}
+
+impl Default for SigningPolicy {
+    fn default() -> Self {
+        let mut programs = HashMap::new();
+        programs.insert("openpgp".into(), "gpg".into());
+        programs.insert("x509".into(), "gpgsm".into());
+        programs.insert("ssh".into(), "ssh-keygen".into());
+        Self {
+            sign: false,
+            verify: false,
+            format: "openpgp".into(),
+            programs,
+            key: String::new(),
+            has_key: false,
+            default_key_command: String::new(),
+            allowed_signers: String::new(),
+            revocation: String::new(),
+            minimum_trust: 2,
+        }
+    }
+}
+
+fn parse_trust(value: &str) -> Result<usize, String> {
+    for (i, &name) in TRUST_NAMES.iter().enumerate() {
+        if value.eq_ignore_ascii_case(name) {
+            return Ok(i);
+        }
+    }
+    Err(format!("invalid signature trust level {value:?}"))
+}
+
+pub fn parse_signing_policy(
+    records: &[ConfigRecord],
+    home: Option<&Path>,
+) -> Result<SigningPolicy, String> {
+    let mut p = SigningPolicy::default();
+    for rec in records {
+        if rec.key == "commit.gpgsign" || rec.key == "merge.verifysignatures" {
+            let b =
+                parse_git_bool(rec.value.as_deref()).map_err(|e| format!("{}: {e}", rec.key))?;
+            if rec.key == "commit.gpgsign" {
+                p.sign = b;
+            } else {
+                p.verify = b;
+            }
+        }
+    }
+    if !p.sign && !p.verify {
+        return Ok(p);
+    }
+    for rec in records {
+        let key = rec.key.as_str();
+        if !matches!(
+            key,
+            "user.signingkey"
+                | "gpg.format"
+                | "gpg.mintrustlevel"
+                | "gpg.ssh.defaultkeycommand"
+                | "gpg.ssh.allowedsignersfile"
+                | "gpg.ssh.revocationfile"
+                | "gpg.program"
+                | "gpg.openpgp.program"
+                | "gpg.x509.program"
+                | "gpg.ssh.program"
+        ) {
+            continue;
+        }
+        let val = rec
+            .value
+            .as_deref()
+            .ok_or_else(|| format!("{key} requires a value"))?;
+        match key {
+            "user.signingkey" => {
+                p.key = val.to_owned();
+                p.has_key = true;
+            }
+            "gpg.format" => {
+                if !p.programs.contains_key(val) {
+                    return Err(format!("invalid gpg.format {val:?}"));
+                }
+                p.format = val.to_owned();
+            }
+            "gpg.mintrustlevel" => p.minimum_trust = parse_trust(val)?,
+            "gpg.ssh.defaultkeycommand" => p.default_key_command = val.to_owned(),
+            "gpg.ssh.allowedsignersfile" => {
+                p.allowed_signers = expand_config_path(val, home)?
+                    .to_string_lossy()
+                    .into_owned();
+            }
+            "gpg.ssh.revocationfile" => {
+                p.revocation = expand_config_path(val, home)?
+                    .to_string_lossy()
+                    .into_owned();
+            }
+            _ => {
+                let fmt = if key == "gpg.program" {
+                    "openpgp"
+                } else {
+                    key.strip_prefix("gpg.")
+                        .and_then(|r| r.strip_suffix(".program"))
+                        .unwrap_or("openpgp")
+                };
+                let expanded = expand_config_path(val, home)?
+                    .to_string_lossy()
+                    .into_owned();
+                p.programs.insert(fmt.to_owned(), expanded);
+            }
+        }
+    }
+    Ok(p)
+}
+
+fn split_git_cmdline(value: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<u8> = None;
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if quote.is_none() && matches!(c, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c) {
+            args.push(std::mem::take(&mut word));
+            while i + 1 < bytes.len()
+                && matches!(bytes[i + 1], b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
+            {
+                i += 1;
+            }
+        } else if quote.is_none() && (c == b'\'' || c == b'"') {
+            quote = Some(c);
+        } else if quote == Some(c) {
+            quote = None;
+        } else {
+            let mut ch = c;
+            if ch == b'\\' && quote != Some(b'\'') {
+                i += 1;
+                if i == bytes.len() {
+                    return Err("defaultKeyCommand ends with backslash".to_string());
+                }
+                ch = bytes[i];
+            }
+            word.push(ch as char);
+        }
+        i += 1;
+    }
+    if quote.is_some() {
+        return Err("defaultKeyCommand has unclosed quote".to_string());
+    }
+    args.push(word);
+    if args[0].is_empty() {
+        return Err("defaultKeyCommand has empty executable".to_string());
+    }
+    Ok(args)
+}
+
+fn literal_ssh_key(key: &str) -> (&str, bool) {
+    if let Some(rest) = key.strip_prefix("key::") {
+        (rest, true)
+    } else {
+        (key, key.starts_with("ssh-"))
+    }
+}
+
+pub fn sign_payload(
+    policy: &SigningPolicy,
+    payload: &[u8],
+    committer: &ActorSignature,
+    dir: &Path,
+    home: Option<&Path>,
+) -> Result<Vec<u8>, String> {
+    let mut key = policy.key.clone();
+    if !policy.has_key {
+        if policy.format == "ssh" {
+            if policy.default_key_command.is_empty() {
+                return Err(
+                    "either user.signingKey or gpg.ssh.defaultKeyCommand is required".to_string(),
+                );
+            }
+            let args = split_git_cmdline(&policy.default_key_command)?;
+            let res = run_captured(&args, Some(dir), None, None, true);
+            if res.code != 0 || res.err.is_some() {
+                return Err(format_failure(&args, &res));
+            }
+            let out = String::from_utf8_lossy(&res.stdout);
+            key = out.split('\n').next().unwrap_or("").to_owned();
+            if !literal_ssh_key(&key).1 {
+                return Err("gpg.ssh.defaultKeyCommand returned no public key".to_string());
+            }
+        } else {
+            key = format!("{} <{}>", committer.name, committer.email);
+        }
+    }
+
+    let program = policy
+        .programs
+        .get(&policy.format)
+        .cloned()
+        .unwrap_or_else(|| "gpg".to_string());
+
+    let output = if policy.format == "ssh" {
+        if key.is_empty() {
+            return Err("user.signingKey needs to be set for ssh signing".to_string());
+        }
+        let tmp_dir = make_temp_sig_dir()?;
+        let res = (|| -> Result<String, String> {
+            let (lit, is_lit) = literal_ssh_key(&key);
+            let key_path = if is_lit {
+                let p = tmp_dir.join("key");
+                fs::write(&p, lit).map_err(|e| e.to_string())?;
+                p
+            } else {
+                expand_config_path(&key, home)?
+            };
+            let payload_path = tmp_dir.join("payload");
+            fs::write(&payload_path, payload).map_err(|e| e.to_string())?;
+            let mut args = vec![
+                program,
+                "-Y".into(),
+                "sign".into(),
+                "-n".into(),
+                "git".into(),
+                "-f".into(),
+                key_path.to_string_lossy().into_owned(),
+            ];
+            if is_lit {
+                args.push("-U".into());
+            }
+            args.push("--".into());
+            args.push(payload_path.to_string_lossy().into_owned());
+            let run = run_captured(&args, Some(dir), None, None, true);
+            if run.code != 0 || run.err.is_some() {
+                return Err(format_failure(&args, &run));
+            }
+            let sig_path = tmp_dir.join("payload.sig");
+            let (sig_bytes, _) = read_bounded_regular_file(&sig_path, true, MAX_SSH_SIG_BYTES)
+                .map_err(|e| format!("read ssh signature: {e}"))?;
+            String::from_utf8(sig_bytes).map_err(|_| "non-UTF-8 ssh signature".to_string())
+        })();
+        let _ = fs::remove_dir_all(&tmp_dir);
+        res?
+    } else {
+        let args = vec![program, "--status-fd=2".into(), "-bsau".into(), key];
+        let run = run_captured(&args, Some(dir), None, Some(payload), true);
+        if run.code != 0 || run.err.is_some() {
+            return Err(format_failure(&args, &run));
+        }
+        let diag = String::from_utf8_lossy(&run.stderr);
+        if !diag.lines().any(|l| l.starts_with("[GNUPG:] SIG_CREATED ")) {
+            return Err(format!("signer did not report SIG_CREATED: {diag}"));
+        }
+        String::from_utf8(run.stdout).map_err(|_| "non-UTF-8 gpg signature".to_string())?
+    };
+
+    let normalized = output.replace("\r\n", "\n");
+    validate_armor(&normalized, &policy.format)?;
+    Ok(normalized.into_bytes())
+}
+
+/// Strict merge signature verification matching `internal/adapters/signing`:
+/// - For OpenPGP/X.509: requires exact single `GOODSIG`, exact single `VALIDSIG`,
+///   no duplicate `TRUST_*`, and trust >= `policy.minimum_trust` (rejects expired/revoked).
+/// - For SSH: runs `ssh-keygen -Y find-principals` then `-Y verify`, honoring
+///   `allowedSignersFile`, `revocationFile` (warning if missing), and commit timestamp
+///   (skipping `-Overify-time` when timestamp == 0).
+pub fn verify_merge_signature(
+    policy: &SigningPolicy,
+    payload: &[u8],
+    signature: &[u8],
+    dir: &Path,
+    diag_out: Option<&mut dyn std::io::Write>,
+) -> Result<(), String> {
+    let sig_str =
+        std::str::from_utf8(signature).map_err(|_| "commit has non-UTF-8 signature".to_string())?;
+    let format = signature_format(sig_str)
+        .ok_or_else(|| "commit has no recognized signature".to_string())?;
+    let tmp_dir = make_temp_sig_dir()?;
+    let res = (|| -> Result<(), String> {
+        let sig_path = tmp_dir.join("signature");
+        fs::write(&sig_path, signature).map_err(|e| e.to_string())?;
+        if format == "ssh" {
+            return verify_ssh_signature(policy, payload, &sig_path, dir, diag_out);
+        }
+        let program = policy
+            .programs
+            .get(format)
+            .cloned()
+            .unwrap_or_else(|| "gpg".to_string());
+        let mut args = vec![program];
+        if format == "openpgp" {
+            args.push("--keyid-format=long".into());
+        }
+        args.extend([
+            "--status-fd=1".into(),
+            "--verify".into(),
+            "--".into(),
+            sig_path.to_string_lossy().into_owned(),
+            "-".into(),
+        ]);
+        let run = run_captured(&args, Some(dir), None, Some(payload), true);
+        if run.code != 0 || run.err.is_some() {
+            return Err(format_failure(&args, &run));
+        }
+        let output = String::from_utf8_lossy(&run.stdout);
+        let mut good = false;
+        let mut exclusive = 0usize;
+        let mut valid = 0usize;
+        let mut trusts = 0usize;
+        let mut level = 0usize;
+
+        for line in output.lines() {
+            let Some(status) = line.strip_prefix("[GNUPG:] ") else {
+                continue;
+            };
+            for tag in [
+                "GOODSIG ",
+                "BADSIG ",
+                "ERRSIG ",
+                "EXPSIG ",
+                "EXPKEYSIG ",
+                "REVKEYSIG ",
+            ] {
+                if status.starts_with(tag) {
+                    exclusive += 1;
+                    good = tag == "GOODSIG ";
+                }
+            }
+            if status.starts_with("VALIDSIG ") {
+                valid += 1;
+            }
+            if let Some(rest) = status.strip_prefix("TRUST_") {
+                trusts += 1;
+                if trusts > 1 {
+                    return Err("commit has duplicate signature trust status".to_string());
+                }
+                let word = rest
+                    .split_whitespace()
+                    .next()
+                    .ok_or_else(|| "invalid signer trust status".to_string())?;
+                level = parse_trust(word)?;
+            }
+        }
+        if !good || exclusive != 1 || valid != 1 {
+            return Err(
+                "commit has a bad, absent, expired, revoked or ambiguous signature".to_string(),
+            );
+        }
+        if level < policy.minimum_trust {
+            return Err(format!(
+                "commit signature trust {} is below {}",
+                TRUST_NAMES[level], TRUST_NAMES[policy.minimum_trust]
+            ));
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&tmp_dir);
+    res
+}
+
+fn commit_verify_time_arg(payload: &[u8]) -> Result<Option<String>, String> {
+    let text = std::str::from_utf8(payload)
+        .map_err(|_| "signed commit has non-UTF-8 payload".to_string())?;
+    let header = text.split("\n\n").next().unwrap_or(text);
+    for line in header.lines() {
+        if !line.starts_with("committer ") {
+            continue;
+        }
+        let Some(end) = line.rfind("> ") else { break };
+        let fields: Vec<&str> = line[end + 2..].split_whitespace().collect();
+        if fields.len() != 2 {
+            break;
+        }
+        let ts: i64 = fields[0]
+            .parse()
+            .map_err(|_| "signed commit has invalid committer timestamp".to_string())?;
+        if ts == 0 {
+            return Ok(None);
+        }
+        let date = crate::query::format_utc_date(ts).replace('-', "");
+        let rem = ts.rem_euclid(86_400);
+        let h = rem / 3600;
+        let m = (rem % 3600) / 60;
+        let s = rem % 60;
+        return Ok(Some(format!("-Overify-time={date}{h:02}{m:02}{s:02}")));
+    }
+    Err("signed commit has invalid committer timestamp".to_string())
+}
+
+fn verify_ssh_signature(
+    policy: &SigningPolicy,
+    payload: &[u8],
+    sig_path: &Path,
+    dir: &Path,
+    diag_out: Option<&mut dyn std::io::Write>,
+) -> Result<(), String> {
+    if policy.allowed_signers.is_empty() {
+        return Err(
+            "gpg.ssh.allowedSignersFile needs to be configured and exist for ssh signature verification"
+                .to_string(),
+        );
+    }
+    let when = commit_verify_time_arg(payload)?;
+    let program = policy
+        .programs
+        .get("ssh")
+        .cloned()
+        .unwrap_or_else(|| "ssh-keygen".to_string());
+    let mut find_args = vec![
+        program.clone(),
+        "-Y".into(),
+        "find-principals".into(),
+        "-f".into(),
+        policy.allowed_signers.clone(),
+        "-s".into(),
+        sig_path.to_string_lossy().into_owned(),
+    ];
+    if let Some(ref w) = when {
+        find_args.push(w.clone());
+    }
+    let find_run = run_captured(&find_args, Some(dir), None, None, true);
+    let principals_str = String::from_utf8_lossy(&find_run.stdout);
+    if find_run.code != 0 || find_run.err.is_some() || principals_str.trim().is_empty() {
+        return Err("SSH signature has no allowed principal".to_string());
+    }
+
+    let mut revocation = policy.revocation.clone();
+    if !revocation.is_empty() {
+        let rev_path = if Path::new(&revocation).is_absolute() {
+            PathBuf::from(&revocation)
+        } else {
+            dir.join(&revocation)
+        };
+        if fs::metadata(&rev_path).is_err() {
+            if let Some(w) = diag_out {
+                let _ = writeln!(
+                    w,
+                    "warning: ssh signing revocation file configured but not found: {}",
+                    crate::terminal::plain(&revocation)
+                );
+            }
+            revocation.clear();
+        }
+    }
+
+    let mut last_err = "SSH signature verification failed".to_string();
+    for raw_principal in principals_str.lines() {
+        let principal = raw_principal.trim_end_matches('\r');
+        if principal.is_empty() {
+            continue;
+        }
+        let mut verify_args = vec![
+            program.clone(),
+            "-Y".into(),
+            "verify".into(),
+            "-n".into(),
+            "git".into(),
+            "-f".into(),
+            policy.allowed_signers.clone(),
+            "-I".into(),
+            principal.to_owned(),
+            "-s".into(),
+            sig_path.to_string_lossy().into_owned(),
+        ];
+        if let Some(ref w) = when {
+            verify_args.push(w.clone());
+        }
+        if !revocation.is_empty() {
+            verify_args.push("-r".into());
+            verify_args.push(revocation.clone());
+        }
+        let run = run_captured(&verify_args, Some(dir), None, Some(payload), true);
+        if run.code != 0 || run.err.is_some() {
+            last_err = format_failure(&verify_args, &run);
+            continue;
+        }
+        let out = String::from_utf8_lossy(&run.stdout);
+        let first_line = out.lines().next().unwrap_or("");
+        let prefix = "Good \"git\" signature for ";
+        let valid_fmt = first_line.starts_with(prefix)
+            && first_line
+                .rfind(" with ")
+                .is_some_and(|i| i >= prefix.len() && first_line[i..].contains("key "));
+        if !valid_fmt {
+            last_err = "malformed SSH verification output".to_string();
+            continue;
+        }
+        if policy.minimum_trust > 3 {
+            return Err("SSH signature trust fully is below ultimate".to_string());
+        }
+        return Ok(());
+    }
+    Err(last_err)
+}
+
+pub fn signature_format(sig: &str) -> Option<&'static str> {
+    if sig.starts_with("-----BEGIN PGP SIGNATURE-----")
+        || sig.starts_with("-----BEGIN PGP MESSAGE-----")
+    {
+        Some("openpgp")
+    } else if sig.starts_with("-----BEGIN SIGNED MESSAGE-----") {
+        Some("x509")
+    } else if sig.starts_with("-----BEGIN SSH SIGNATURE-----") {
+        Some("ssh")
+    } else {
+        None
+    }
+}
+
+pub fn validate_armor(sig: &str, expected_format: &str) -> Result<(), String> {
+    if sig.contains('\0') || signature_format(sig) != Some(expected_format) {
+        return Err("signer returned an empty or incompatible signature".to_string());
+    }
+    let lines: Vec<&str> = sig.trim_end_matches('\n').split('\n').collect();
+    if lines.len() < 3 || lines[lines.len() - 1] != lines[0].replacen("BEGIN", "END", 1) {
+        return Err("signer returned malformed signature armor".to_string());
+    }
+    let mut b64 = String::new();
+    for &line in &lines[1..lines.len() - 1] {
+        if line.is_empty() || line.contains(':') || line.starts_with('=') {
+            continue;
+        }
+        b64.push_str(line);
+    }
+    if b64.is_empty() || !is_valid_base64(&b64) {
+        return Err("signer returned malformed signature data".to_string());
+    }
+    Ok(())
+}
+
+fn is_valid_base64(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return false;
+    }
+    let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad > 2 {
+        return false;
+    }
+    bytes[..bytes.len() - pad]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
+}
+
+fn make_temp_sig_dir() -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = base.join(format!("task-signature-{pid}-{nanos}"));
+    fs::create_dir(&dir).map_err(|e| format!("create signature tempdir: {e}"))?;
+    Ok(dir)
+}

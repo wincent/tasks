@@ -1,0 +1,1110 @@
+pub mod args;
+pub mod workflow;
+
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use crate::config::load_user_config;
+use crate::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed};
+use crate::inspect::read_head;
+use crate::process::run_interactive;
+use crate::query::{QueryRecord, format_utc_rfc3339, parse_query};
+use crate::safe_fs::read_bounded_regular_file;
+use crate::state::repo_state_dir;
+use crate::store::{
+    Task, TaskStore, append_note, format_id, format_new_task, parse_number, parse_task_record,
+    parse_title_header, task_filename, valid_status, valid_title, valid_topic, with_description,
+    with_status, with_title,
+};
+use crate::tail::{now_unix_secs, tail_session_file};
+use crate::terminal::{self, ProgramStatus};
+use crate::transactions::SignatureEnv;
+
+use args::{
+    ParsedArgs, closest_command, find_command, format_command_help, format_general_help,
+    parse_command_args,
+};
+use workflow::{
+    apply_cleanup, build_status_report, edit_in_editor, find_cleanup_candidates,
+    find_task_worktree, launch_background_run, launch_parallel_runs, launch_pi, merge_task,
+    task_branch_name, watch_status_loop,
+};
+
+pub const VERSION: &str = "0.10.1-rust-gix-spike";
+
+pub struct CliContext<'a> {
+    pub cwd: PathBuf,
+    pub env: DiscoveryEnv,
+    pub sig_env: SignatureEnv,
+    pub xdg_config_home: Option<PathBuf>,
+    pub stdout_is_tty: bool,
+    pub stdout: &'a mut dyn Write,
+    pub stderr: &'a mut dyn Write,
+}
+
+impl<'a> CliContext<'a> {
+    pub fn from_process(
+        stdout: &'a mut dyn Write,
+        stderr: &'a mut dyn Write,
+        stdout_is_tty: bool,
+    ) -> Self {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let env = DiscoveryEnv::from_process_env();
+        let sig_env = SignatureEnv {
+            author_name: std::env::var("GIT_AUTHOR_NAME").ok(),
+            author_email: std::env::var("GIT_AUTHOR_EMAIL").ok(),
+            author_date: std::env::var("GIT_AUTHOR_DATE").ok(),
+            committer_name: std::env::var("GIT_COMMITTER_NAME").ok(),
+            committer_email: std::env::var("GIT_COMMITTER_EMAIL").ok(),
+            committer_date: std::env::var("GIT_COMMITTER_DATE").ok(),
+            fallback_unix_secs: now_unix_secs(),
+        };
+        let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        Self {
+            cwd,
+            env,
+            sig_env,
+            xdg_config_home,
+            stdout_is_tty,
+            stdout,
+            stderr,
+        }
+    }
+
+    fn sanitize(&self, s: &str) -> String {
+        if self.stdout_is_tty {
+            terminal::plain(s)
+        } else {
+            s.to_owned()
+        }
+    }
+}
+
+pub fn run_cli(argv: &[String], ctx: &mut CliContext<'_>) -> i32 {
+    if argv.is_empty() {
+        return match cmd_bare_recent(ctx) {
+            Ok(()) => 0,
+            Err(e) => {
+                let _ = writeln!(ctx.stderr, "tasks: {}", terminal::plain(&e));
+                1
+            }
+        };
+    }
+
+    let first = argv[0].as_str();
+    if first == "-h" || first == "--help" {
+        let _ = write!(ctx.stdout, "{}", format_general_help());
+        return 0;
+    }
+    if first == "--version" {
+        let _ = writeln!(ctx.stdout, "{VERSION}");
+        return 0;
+    }
+
+    let Some(spec) = find_command(first) else {
+        if let Some(closest) = closest_command(first) {
+            let _ = writeln!(
+                ctx.stderr,
+                "tasks: subcommand `{}` does not exist; did you mean `{}`?",
+                terminal::plain(first),
+                closest.name
+            );
+        } else {
+            let _ = writeln!(
+                ctx.stderr,
+                "tasks: unknown command: {}",
+                terminal::plain(first)
+            );
+        }
+        return 2;
+    };
+
+    let parsed = match parse_command_args(spec, &argv[1..]) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(ctx.stderr, "tasks: {}", terminal::plain(&e));
+            return 2;
+        }
+    };
+
+    if parsed.help {
+        let _ = write!(ctx.stdout, "{}", format_command_help(spec));
+        return 0;
+    }
+
+    let mut prog_status = ProgramStatus::new(
+        ctx.stdout_is_tty,
+        &std::env::var("TMUX").unwrap_or_default(),
+        &std::env::var("TERM").unwrap_or_default(),
+    );
+    let track_status = matches!(
+        spec.name,
+        "create"
+            | "edit"
+            | "comment"
+            | "close"
+            | "archive"
+            | "unarchive"
+            | "store"
+            | "merge"
+            | "run"
+            | "go"
+            | "cleanup"
+    );
+    if track_status {
+        prog_status.working(ctx.stderr);
+    }
+
+    let result = dispatch(spec.name, &parsed, ctx);
+    if track_status {
+        prog_status.finish(ctx.stderr, result.is_ok(), false);
+    }
+
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            let _ = writeln!(ctx.stderr, "tasks: {}", terminal::plain(&e));
+            1
+        }
+    }
+}
+
+fn dispatch(name: &str, args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
+    match name {
+        "version" => {
+            let _ = writeln!(ctx.stdout, "{VERSION}");
+            Ok(())
+        }
+        "help" => {
+            if let Some(cmd) = args.positional.first() {
+                let spec = find_command(cmd).ok_or_else(|| format!("unknown command: {cmd}"))?;
+                let _ = write!(ctx.stdout, "{}", format_command_help(spec));
+            } else {
+                let _ = write!(ctx.stdout, "{}", format_general_help());
+            }
+            Ok(())
+        }
+        "config" => {
+            let cfg = load_user_config(ctx.xdg_config_home.as_deref(), ctx.env.home.as_deref())?;
+            let formatted = cfg.format_yaml();
+            if !formatted.is_empty() {
+                let _ = write!(ctx.stdout, "{formatted}");
+            }
+            Ok(())
+        }
+        "init" => cmd_init(args, ctx),
+        "list" => cmd_list(args, ctx, None),
+        "search" => {
+            let pattern = args.positional[0].clone();
+            cmd_list(args, ctx, Some(&pattern))
+        }
+        "show" => cmd_show(args, ctx),
+        "check" => cmd_check(ctx),
+        "create" => cmd_create(args, ctx),
+        "comment" => cmd_note(args, ctx, false),
+        "close" => cmd_note(args, ctx, true),
+        "edit" => cmd_edit(args, ctx),
+        "archive" => cmd_archive(args, ctx, true),
+        "unarchive" => cmd_archive(args, ctx, false),
+        "store" => cmd_store(args, ctx),
+        "worktree" => cmd_worktree(args, ctx),
+        "sh" => cmd_sh(args, ctx),
+        "status" | "st" => cmd_status(args, ctx),
+        "tail" => cmd_tail(args, ctx),
+        "merge" => cmd_merge(args, ctx),
+        "pi" => cmd_pi_or_run(args, ctx, true),
+        "run" => cmd_pi_or_run(args, ctx, false),
+        "go" => cmd_go(args, ctx),
+        "cleanup" => cmd_cleanup(args, ctx),
+        _ => Err(format!("unknown command: {name}")),
+    }
+}
+
+fn open_repo(ctx: &CliContext<'_>) -> Result<OpenedRepository, String> {
+    open_fail_closed(&ctx.cwd, &ctx.env, &OpenHooks::default())
+}
+
+fn parse_task_arg(raw: &str, expected_prefix: &str) -> Result<usize, String> {
+    let (pref_opt, num) = parse_number(raw)?;
+    if let Some(pref) = pref_opt {
+        if pref != expected_prefix {
+            return Err(format!(
+                "prefix {pref:?} does not match repository prefix {expected_prefix:?}"
+            ));
+        }
+    }
+    Ok(num)
+}
+
+fn read_body_input(args: &ParsedArgs) -> Result<Option<String>, String> {
+    let body = args.value("--body");
+    let body_file = args.value("--body-file");
+    if body.is_some() && body_file.is_some() {
+        return Err("cannot pass both --body and --body-file".to_string());
+    }
+    if let Some(b) = body {
+        return Ok(Some(b.to_owned()));
+    }
+    if let Some(bf) = body_file {
+        if bf == "-" {
+            let mut buf = String::new();
+            io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| format!("read stdin: {e}"))?;
+            return Ok(Some(buf));
+        }
+        let (bytes, _) = read_bounded_regular_file(Path::new(bf), false, 8 << 20)
+            .map_err(|e| format!("read --body-file {bf:?}: {e}"))?;
+        let text =
+            String::from_utf8(bytes).map_err(|_| format!("--body-file {bf:?} must be UTF-8"))?;
+        return Ok(Some(text));
+    }
+    Ok(None)
+}
+
+fn cmd_bare_recent(ctx: &mut CliContext<'_>) -> Result<(), String> {
+    if let Ok(opened) = open_repo(ctx) {
+        if let Ok(store) = TaskStore::open(&opened, &ctx.env) {
+            if let Ok(mut tasks) = store.scan(true, false) {
+                tasks.sort_by_key(|t| std::cmp::Reverse(t.number));
+                if !tasks.is_empty() {
+                    let _ = writeln!(ctx.stdout, "Recent tasks:");
+                    for t in tasks.iter().take(10) {
+                        let line = format!(
+                            "{}\t{}\t{}",
+                            ctx.sanitize(&t.id()),
+                            t.status,
+                            ctx.sanitize(&t.title)
+                        );
+                        let _ = writeln!(ctx.stdout, "{line}");
+                    }
+                    let _ = writeln!(ctx.stdout);
+                }
+            }
+        }
+    }
+    let _ = write!(ctx.stdout, "{}", format_general_help());
+    Ok(())
+}
+
+fn cmd_init(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
+    let opened = open_repo(ctx)?;
+    if let Ok(store) = TaskStore::open(&opened, &ctx.env) {
+        if !store.checked_out {
+            crate::worktrees::add_attached_worktree(
+                &opened,
+                &ctx.env,
+                "tasks",
+                &store.worktree_path,
+                crate::store::BRANCH,
+            )?;
+        }
+        let _ = writeln!(
+            ctx.stdout,
+            "Initialized tasks at {}",
+            store.worktree_path.display()
+        );
+        return Ok(());
+    }
+    let prefix = args.value("--prefix").ok_or_else(|| {
+        "tasks branch is missing; pass --prefix YOURPREFIX (or commit .tasks.yml on orphan refs/heads/tasks)".to_string()
+    })?;
+    let store = TaskStore::init(
+        &opened,
+        &ctx.env,
+        prefix,
+        args.value("--default-target-branch"),
+        &ctx.sig_env,
+        true,
+    )?;
+    let _ = writeln!(
+        ctx.stdout,
+        "Initialized tasks ({}) at {}",
+        store.config.prefix,
+        store.worktree_path.display()
+    );
+    Ok(())
+}
+
+fn cmd_list(
+    args: &ParsedArgs,
+    ctx: &mut CliContext<'_>,
+    title_filter: Option<&str>,
+) -> Result<(), String> {
+    let opened = open_repo(ctx)?;
+    let store = TaskStore::open(&opened, &ctx.env)?;
+    let include_archived = args.flag("--include-archived");
+
+    let status_arg = args.value("--status").or_else(|| {
+        if title_filter.is_none() {
+            args.positional.first().map(String::as_str)
+        } else {
+            None
+        }
+    });
+
+    if let Some(s) = status_arg {
+        if s != "all" && !valid_status(s) {
+            return Err(format!("invalid status {s:?}"));
+        }
+    }
+
+    let query_expr = match args.value("--query") {
+        Some(q) => Some(parse_query(q, now_unix_secs(), valid_status)?),
+        None => None,
+    };
+
+    let mut tasks = store.scan(include_archived, false)?;
+    let pattern_lower = title_filter.map(|p| p.to_lowercase());
+
+    let mut filtered = Vec::new();
+    for t in tasks.drain(..) {
+        let status_ok = match status_arg {
+            None => {
+                if title_filter.is_some() {
+                    true
+                } else {
+                    matches!(t.status.as_str(), "open" | "active" | "blocked")
+                }
+            }
+            Some("all") => true,
+            Some(exact) => t.status == exact,
+        };
+        if !status_ok {
+            continue;
+        }
+        if let Some(ref pat) = pattern_lower {
+            if !t.title.to_lowercase().contains(pat) {
+                continue;
+            }
+        }
+        if let Some(ref expr) = query_expr {
+            let rec = QueryRecord {
+                status: &t.status,
+                title: &t.title,
+                updated_unix_secs: 0,
+            };
+            let matched = expr.evaluate(&rec, || store.task_updated_unix(&t))?;
+            if !matched {
+                continue;
+            }
+        }
+        filtered.push(t);
+    }
+
+    if args.flag("--json") {
+        let json = serde_json::to_string_pretty(&filtered).map_err(|e| e.to_string())?;
+        let _ = writeln!(ctx.stdout, "{json}");
+        return Ok(());
+    }
+
+    let verbose = args.flag("--verbose");
+    let use_color = ctx.stdout_is_tty
+        && std::env::var_os("NO_COLOR").is_none()
+        && std::env::var("TERM").ok().as_deref() != Some("dumb");
+    let id_width = if use_color {
+        filtered.iter().map(|t| t.id().len()).max().unwrap_or(0)
+    } else {
+        0
+    };
+    for t in &filtered {
+        let mut display_title = ctx.sanitize(&t.title);
+        if t.archived {
+            display_title.push_str(" (archived)");
+        }
+        if use_color {
+            let status_color = match t.status.as_str() {
+                "open" => "32",
+                "active" => "1;36",
+                "blocked" => "1;31",
+                "done" => "33",
+                "merged" => "35",
+                _ => "2",
+            };
+            let id = ctx.sanitize(&t.id());
+            if verbose {
+                let _ = writeln!(
+                    ctx.stdout,
+                    "{:<id_width$}  \x1b[{status_color}m{:<7}\x1b[0m  {}  \x1b[2m{}\x1b[0m",
+                    id,
+                    t.status,
+                    display_title,
+                    ctx.sanitize(&t.path)
+                );
+            } else {
+                let _ = writeln!(
+                    ctx.stdout,
+                    "{:<id_width$}  \x1b[{status_color}m{:<7}\x1b[0m  {}",
+                    id, t.status, display_title
+                );
+            }
+        } else if verbose {
+            let _ = writeln!(
+                ctx.stdout,
+                "{}\t{}\t{}\t{}",
+                ctx.sanitize(&t.id()),
+                t.status,
+                display_title,
+                ctx.sanitize(&t.path)
+            );
+        } else {
+            let _ = writeln!(
+                ctx.stdout,
+                "{}\t{}\t{}",
+                ctx.sanitize(&t.id()),
+                t.status,
+                display_title
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_show(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
+    let opened = open_repo(ctx)?;
+    let store = TaskStore::open(&opened, &ctx.env)?;
+    let task = if let Some(raw) = args.positional.first() {
+        let n = parse_task_arg(raw, &store.config.prefix)?;
+        store.read(n)?
+    } else {
+        let tasks = store.scan(false, true)?;
+        tasks
+            .into_iter()
+            .last()
+            .ok_or_else(|| "no active tasks found".to_string())?
+    };
+
+    if args.flag("--raw") || !ctx.stdout_is_tty {
+        let _ = write!(ctx.stdout, "{}", task.content);
+        return Ok(());
+    }
+    let sanitized = terminal::plain(&task.content);
+    let cols = terminal::columns_fd(libc::STDOUT_FILENO);
+    let mut glow_args = vec!["glow".to_string()];
+    if cols > 0 {
+        glow_args.push("-w".to_string());
+        glow_args.push(cols.to_string());
+    }
+    glow_args.push("-".to_string());
+    let glow_res =
+        crate::process::run_captured(&glow_args, None, None, Some(sanitized.as_bytes()), false);
+    if glow_res.code == 0 && glow_res.err.is_none() && !glow_res.stdout.is_empty() {
+        let _ = ctx.stdout.write_all(&glow_res.stdout);
+    } else {
+        let _ = write!(ctx.stdout, "{sanitized}");
+    }
+    Ok(())
+}
+
+fn cmd_check(ctx: &mut CliContext<'_>) -> Result<(), String> {
+    let opened = open_repo(ctx)?;
+    let store = TaskStore::open(&opened, &ctx.env)?;
+    let count = store.check_all_tasks()?;
+    let _ = writeln!(ctx.stdout, "Checked {count} task(s): OK");
+    Ok(())
+}
+
+fn cmd_create(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
+    let title = args.positional[0].trim();
+    if !valid_title(title) {
+        return Err(
+            "title must be nonempty, single-line text without backslashes or U+2215 (∕)"
+                .to_string(),
+        );
+    }
+    if let Some(topic) = args.value("--topic") {
+        if !valid_topic(topic) {
+            return Err(format!("invalid topic branch name {topic:?}"));
+        }
+    }
+
+    let opened = open_repo(ctx)?;
+    let mut store = TaskStore::open(&opened, &ctx.env)?;
+    let body = match read_body_input(args)? {
+        Some(b) => b,
+        None => {
+            if ctx.stdout_is_tty {
+                let (edited, draft) = edit_in_editor("", "create")?;
+                let _ = fs::remove_file(draft);
+                if edited.trim().is_empty() {
+                    return Err("cancelled: empty task description".to_string());
+                }
+                edited
+            } else {
+                "None provided.".to_string()
+            }
+        }
+    };
+
+    let n = store.next_task_number()?;
+    let id = format_id(&store.config.prefix, n);
+    let filename = task_filename(&id, title);
+    let content = format_new_task(
+        &id,
+        title,
+        args.value("--topic"),
+        &store.config.default_target_branch,
+        &body,
+    );
+    let _ = parse_task_record(&content, &id, &filename)?;
+
+    store.commit_changes(
+        &[(&filename, content.as_bytes())],
+        &[],
+        &format!("chore: create {id}"),
+        &ctx.sig_env,
+    )?;
+
+    let full_path = store.worktree_path.join(&filename);
+    if ctx.stdout_is_tty {
+        let _ = writeln!(ctx.stdout, "Created {id}: {}", ctx.sanitize(title));
+    } else {
+        let _ = writeln!(ctx.stdout, "{}", full_path.display());
+    }
+    Ok(())
+}
+
+fn cmd_note(args: &ParsedArgs, ctx: &mut CliContext<'_>, is_close: bool) -> Result<(), String> {
+    let opened = open_repo(ctx)?;
+    let mut store = TaskStore::open(&opened, &ctx.env)?;
+    let n = parse_task_arg(&args.positional[0], &store.config.prefix)?;
+    let task_lock_path = repo_state_dir(&opened.common_dir).join(format!("task-{n}.lock"));
+    let _task_lock = crate::state::StateLock::try_exclusive(&task_lock_path)
+        .map_err(|e| format!("task {n} is locked: {e}"))?;
+    let task = store.read(n)?;
+    let id = task.id();
+
+    let note = match read_body_input(args)? {
+        Some(b) => b,
+        None => {
+            if ctx.stdout_is_tty {
+                let (edited, draft) =
+                    edit_in_editor("", if is_close { "close" } else { "comment" })?;
+                let _ = fs::remove_file(draft);
+                if edited.trim().is_empty() && !is_close {
+                    return Err("cancelled: empty comment".to_string());
+                }
+                edited
+            } else {
+                String::new()
+            }
+        }
+    };
+
+    let mut content = task.content.clone();
+    if is_close {
+        content = with_status(&content, "closed")?;
+    }
+    if !note.trim().is_empty() {
+        let heading = if is_close { "Closed" } else { "Comment" };
+        content = append_note(
+            &content,
+            heading,
+            &note,
+            &format_utc_rfc3339(now_unix_secs()),
+        );
+    }
+
+    if content != task.content {
+        let rel = store.relative_path(&task);
+        let action = if is_close { "close" } else { "comment" };
+        store.commit_changes(
+            &[(&rel, content.as_bytes())],
+            &[],
+            &format!("chore: {action} {id}"),
+            &ctx.sig_env,
+        )?;
+    }
+
+    let verb = if is_close { "Closed" } else { "Commented on" };
+    if ctx.stdout_is_tty {
+        let _ = writeln!(ctx.stdout, "{verb} {id}: {}", ctx.sanitize(&task.title));
+    } else {
+        let _ = writeln!(ctx.stdout, "{}", task.path);
+    }
+    Ok(())
+}
+
+fn cmd_edit(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
+    let opened = open_repo(ctx)?;
+    let mut store = TaskStore::open(&opened, &ctx.env)?;
+    let n = parse_task_arg(&args.positional[0], &store.config.prefix)?;
+    let task_lock_path = repo_state_dir(&opened.common_dir).join(format!("task-{n}.lock"));
+    let _task_lock = crate::state::StateLock::try_exclusive(&task_lock_path)
+        .map_err(|e| format!("task {n} is locked: {e}"))?;
+    let task = store.read(n)?;
+    let id = task.id();
+    let old_rel = store.relative_path(&task);
+
+    let title_opt = args.value("--title").map(str::trim);
+    let body_opt = read_body_input(args)?;
+
+    let (new_content, new_title) = if title_opt.is_some() || body_opt.is_some() {
+        let mut content = task.content.clone();
+        let mut final_title = task.title.clone();
+        if let Some(t) = title_opt {
+            content = with_title(&content, &id, t)?;
+            final_title = t.to_owned();
+        }
+        if let Some(b) = body_opt {
+            content = with_description(&content, &b)?;
+        }
+        (content, final_title)
+    } else {
+        if !ctx.stdout_is_tty {
+            return Err(
+                "interactive edit requires a terminal; pass --title, --body, or --body-file"
+                    .to_string(),
+            );
+        }
+        let (edited, draft) = edit_in_editor(&task.content, &id.to_ascii_lowercase())?;
+        if edited == task.content {
+            let _ = fs::remove_file(draft);
+            return Ok(());
+        }
+        let parsed_title = parse_title_header(&edited, &id)
+            .map_err(|e| format!("{e}; draft preserved at {}", draft.display()))?;
+        let new_base = task_filename(&id, &parsed_title);
+        if let Err(e) = parse_task_record(&edited, &id, &new_base) {
+            return Err(format!("{e}; draft preserved at {}", draft.display()));
+        }
+        let _ = fs::remove_file(draft);
+        (edited, parsed_title)
+    };
+
+    let new_base = task_filename(&id, &new_title);
+    let new_rel = if task.archived {
+        format!("{}/{new_base}", crate::store::archive_bucket(task.number))
+    } else {
+        new_base
+    };
+    let deletes: Vec<&str> = if new_rel != old_rel {
+        vec![old_rel.as_str()]
+    } else {
+        Vec::new()
+    };
+
+    store.commit_changes(
+        &[(&new_rel, new_content.as_bytes())],
+        &deletes,
+        &format!("chore: edit {id}"),
+        &ctx.sig_env,
+    )?;
+
+    let new_path = store.worktree_path.join(&new_rel);
+    if ctx.stdout_is_tty {
+        let _ = writeln!(ctx.stdout, "Edited {id}: {}", ctx.sanitize(&new_title));
+    } else {
+        let _ = writeln!(ctx.stdout, "{}", new_path.display());
+    }
+    Ok(())
+}
+
+fn cmd_archive(args: &ParsedArgs, ctx: &mut CliContext<'_>, archive: bool) -> Result<(), String> {
+    let opened = open_repo(ctx)?;
+    let mut store = TaskStore::open(&opened, &ctx.env)?;
+
+    if archive && args.value("--query").is_some() {
+        if !args.positional.is_empty() {
+            return Err("cannot pass both task numbers and --query to archive".to_string());
+        }
+        let q = args.value("--query").unwrap();
+        let expr = parse_query(q, now_unix_secs(), valid_status)?;
+        let tasks = store.scan(false, false)?;
+        for t in tasks {
+            let rec = QueryRecord {
+                status: &t.status,
+                title: &t.title,
+                updated_unix_secs: 0,
+            };
+            if expr.evaluate(&rec, || store.task_updated_unix(&t))? {
+                let _ = writeln!(
+                    ctx.stdout,
+                    "{}\t{}\t{}",
+                    ctx.sanitize(&t.id()),
+                    t.status,
+                    ctx.sanitize(&t.title)
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    if args.positional.is_empty() {
+        return Err(format!(
+            "usage: tasks {} NUMBER [NUMBER ...]",
+            if archive { "archive" } else { "unarchive" }
+        ));
+    }
+
+    let mut nums = Vec::new();
+    for raw in &args.positional {
+        nums.push(parse_task_arg(raw, &store.config.prefix)?);
+    }
+    let moved = store.move_tasks(&nums, archive, &ctx.sig_env)?;
+    let verb = if archive { "Archived" } else { "Unarchived" };
+    for t in &moved {
+        if ctx.stdout_is_tty {
+            let _ = writeln!(ctx.stdout, "{verb} {}: {}", t.id(), ctx.sanitize(&t.title));
+        } else {
+            let _ = writeln!(ctx.stdout, "{}", t.path);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_store(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
+    let opened = open_repo(ctx)?;
+    let mut store = TaskStore::open(&opened, &ctx.env)?;
+    let n = parse_task_arg(&args.positional[0], &store.config.prefix)?;
+    let task = store.read(n)?;
+
+    if args.positional.len() == 1 {
+        for name in store.artifacts(&task)? {
+            let full = store
+                .worktree_path
+                .join(task.artifact_directory())
+                .join(&name);
+            let rel = path_relative_to(&full, &ctx.cwd);
+            let _ = writeln!(ctx.stdout, "{}", ctx.sanitize(&rel.display().to_string()));
+        }
+        return Ok(());
+    }
+
+    let mut files = Vec::new();
+    for raw_path in &args.positional[1..] {
+        let p = Path::new(raw_path);
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("invalid artifact path {raw_path:?}"))?
+            .to_owned();
+        let (bytes, _) = read_bounded_regular_file(p, false, 16 << 20)
+            .map_err(|e| format!("read artifact {raw_path:?}: {e}"))?;
+        files.push((name, bytes));
+    }
+
+    let stored = store.store_artifacts(&task, &files, &ctx.sig_env)?;
+    for rel in stored {
+        let full = store.worktree_path.join(&rel);
+        let disp = path_relative_to(&full, &ctx.cwd);
+        let _ = writeln!(ctx.stdout, "{}", disp.display());
+    }
+    Ok(())
+}
+
+fn cmd_worktree(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
+    let opened = open_repo(ctx)?;
+    let store = TaskStore::open(&opened, &ctx.env)?;
+    let n = parse_task_arg(&args.positional[0], &store.config.prefix)?;
+    let id = format_id(&store.config.prefix, n);
+    if let Some((_, wt_path)) = find_task_worktree(&opened, &ctx.env, &id)? {
+        let rel = path_relative_to(&wt_path, &ctx.cwd);
+        let _ = writeln!(ctx.stdout, "{}", rel.display());
+    }
+    Ok(())
+}
+
+fn cmd_sh(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
+    if args.passthrough.is_empty() {
+        return Err("usage: tasks sh [--worktree PATH] NUMBER [--] COMMAND [ARG ...]".to_string());
+    }
+    let opened = open_repo(ctx)?;
+    let store = TaskStore::open(&opened, &ctx.env)?;
+    let n = parse_task_arg(&args.positional[0], &store.config.prefix)?;
+    let id = format_id(&store.config.prefix, n);
+    let wt_path = if let Some(custom) = args.value("--worktree") {
+        PathBuf::from(custom)
+    } else {
+        find_task_worktree(&opened, &ctx.env, &id)?
+            .map(|(_, p)| p)
+            .ok_or_else(|| format!("no existing checkout found for {id}"))?
+    };
+    let code = run_interactive(&args.passthrough, Some(&wt_path), &[])?;
+    if code != 0 {
+        return Err(format!("command exited with status {code}"));
+    }
+    Ok(())
+}
+
+fn cmd_status(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
+    if args.flag("--json") && args.flag("--watch") {
+        return Err("cannot combine --json and --watch".to_string());
+    }
+    if args.flag("--watch") {
+        if !ctx.stdout_is_tty {
+            return Err("tasks status --watch requires an interactive terminal".to_string());
+        }
+        return watch_status_loop(
+            &ctx.cwd,
+            &ctx.env,
+            ctx.stdout,
+            std::time::Duration::from_millis(500),
+            None,
+        );
+    }
+    let opened = open_repo(ctx)?;
+    let store = TaskStore::open(&opened, &ctx.env)?;
+    let report = build_status_report(&opened, &ctx.env, &store)?;
+    if args.flag("--json") {
+        let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        let _ = writeln!(ctx.stdout, "{json}");
+        return Ok(());
+    }
+    if report.merging {
+        let _ = writeln!(ctx.stdout, "Merge in progress.");
+    }
+    if report.tasks.is_empty() {
+        let _ = writeln!(ctx.stdout, "No active or blocked tasks.");
+        return Ok(());
+    }
+    for t in &report.tasks {
+        let mut line = format!("{}\t{}\t{}", t.id, t.status, ctx.sanitize(&t.title));
+        if let Some(ref wt) = t.worktree {
+            line.push_str(&format!("\t{}", ctx.sanitize(wt)));
+        }
+        if let Some(ref act) = t.activity {
+            line.push_str(&format!("\t{}", ctx.sanitize(act)));
+        }
+        let _ = writeln!(ctx.stdout, "{line}");
+    }
+    Ok(())
+}
+
+fn cmd_tail(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
+    let opened = open_repo(ctx)?;
+    let store = TaskStore::open(&opened, &ctx.env)?;
+    let n = if let Some(raw) = args.positional.first() {
+        parse_task_arg(raw, &store.config.prefix)?
+    } else {
+        let active: Vec<Task> = store
+            .scan(false, false)?
+            .into_iter()
+            .filter(|t| t.status == "active")
+            .collect();
+        if active.len() != 1 {
+            return Err("pass NUMBER to tail (no single active task found)".to_string());
+        }
+        active[0].number
+    };
+    let id = format_id(&store.config.prefix, n);
+    let session_path = repo_state_dir(&opened.common_dir)
+        .join("sessions")
+        .join(format!("{}.jsonl", id.to_ascii_lowercase()));
+    let wt_path = find_task_worktree(&opened, &ctx.env, &id)?
+        .map(|(_, p)| p)
+        .unwrap_or_else(|| workflow::default_task_worktree_dir(&opened, &id));
+    let follow = !args.flag("--no-follow");
+    tail_session_file(
+        &session_path,
+        &wt_path,
+        None,
+        ctx.stdout,
+        ctx.stdout_is_tty,
+        follow,
+        None,
+    )
+}
+
+fn cmd_merge(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
+    let opened = open_repo(ctx)?;
+    let mut store = TaskStore::open(&opened, &ctx.env)?;
+    let n = if let Some(raw) = args.positional.first() {
+        parse_task_arg(raw, &store.config.prefix)?
+    } else {
+        let head = read_head(&opened)?;
+        let br = head
+            .branch
+            .as_deref()
+            .and_then(|b| b.strip_prefix("refs/heads/task/"))
+            .ok_or_else(|| "pass NUMBER when not on a task branch".to_string())?;
+        parse_task_arg(br, &store.config.prefix)?
+    };
+    let custom_wt = args.value("--worktree").map(Path::new);
+    let _ = task_branch_name(&format_id(&store.config.prefix, n));
+    merge_task(
+        &opened,
+        &ctx.env,
+        &mut store,
+        n,
+        custom_wt,
+        &ctx.sig_env,
+        ctx.stdout,
+    )
+}
+
+fn cmd_pi_or_run(
+    args: &ParsedArgs,
+    ctx: &mut CliContext<'_>,
+    interactive: bool,
+) -> Result<(), String> {
+    let parallel = args.flag("--parallel");
+    let background = args.flag("--background");
+    let custom_wt = args.value("--worktree").map(Path::new);
+    if parallel && custom_wt.is_some() {
+        return Err("cannot combine --parallel with --worktree".to_string());
+    }
+    let user_cfg = load_user_config(ctx.xdg_config_home.as_deref(), ctx.env.home.as_deref())?;
+    let opened = open_repo(ctx)?;
+    let mut store = TaskStore::open(&opened, &ctx.env)?;
+    let no_merge = args.flag("--no-merge");
+    let mut numbers = Vec::with_capacity(args.positional.len());
+    for raw in &args.positional {
+        numbers.push(parse_task_arg(raw, &store.config.prefix)?);
+    }
+    if !interactive && background {
+        let pid = launch_background_run(
+            &ctx.cwd,
+            &numbers,
+            args.value("--model"),
+            args.value("--prompt"),
+            no_merge,
+            parallel,
+        )?;
+        let _ = writeln!(ctx.stdout, "Started background run (pid {pid})");
+        return Ok(());
+    }
+    if !interactive && parallel && numbers.len() > 1 {
+        return launch_parallel_runs(
+            &ctx.cwd,
+            &ctx.env,
+            &user_cfg,
+            &numbers,
+            args.value("--model"),
+            args.value("--prompt"),
+            no_merge,
+            &ctx.sig_env,
+            ctx.stdout,
+        );
+    }
+    for n in numbers {
+        launch_pi(
+            &opened,
+            &ctx.env,
+            &mut store,
+            &user_cfg,
+            n,
+            interactive,
+            args.value("--model"),
+            args.value("--prompt"),
+            custom_wt,
+            no_merge,
+            &ctx.sig_env,
+            ctx.stdout,
+        )?;
+    }
+    Ok(())
+}
+
+fn cmd_go(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
+    let user_cfg = load_user_config(ctx.xdg_config_home.as_deref(), ctx.env.home.as_deref())?;
+    let title = args.positional[0].trim();
+    if !valid_title(title) {
+        return Err(
+            "title must be nonempty, single-line text without backslashes or U+2215 (∕)"
+                .to_string(),
+        );
+    }
+    let opened = open_repo(ctx)?;
+    let mut store = TaskStore::open(&opened, &ctx.env)?;
+    let n = store.next_task_number()?;
+    let id = format_id(&store.config.prefix, n);
+    let filename = task_filename(&id, title);
+    let content = format_new_task(
+        &id,
+        title,
+        args.value("--topic"),
+        &store.config.default_target_branch,
+        "None provided.",
+    );
+    store.commit_changes(
+        &[(&filename, content.as_bytes())],
+        &[],
+        &format!("chore: create {id}"),
+        &ctx.sig_env,
+    )?;
+    if args.flag("--background") {
+        let pid = launch_background_run(
+            &ctx.cwd,
+            &[n],
+            args.value("--model"),
+            args.value("--prompt"),
+            false,
+            false,
+        )?;
+        let _ = writeln!(
+            ctx.stdout,
+            "Created {id} and started background run (pid {pid})"
+        );
+        return Ok(());
+    }
+    launch_pi(
+        &opened,
+        &ctx.env,
+        &mut store,
+        &user_cfg,
+        n,
+        false,
+        args.value("--model"),
+        args.value("--prompt"),
+        None,
+        false,
+        &ctx.sig_env,
+        ctx.stdout,
+    )
+}
+
+fn cmd_cleanup(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
+    let opened = open_repo(ctx)?;
+    let store = TaskStore::open(&opened, &ctx.env)?;
+    let filter = match args.positional.first() {
+        Some(raw) => Some(parse_task_arg(raw, &store.config.prefix)?),
+        None => None,
+    };
+    let candidates = find_cleanup_candidates(&opened, &ctx.env, &store, filter)?;
+    if args.flag("--apply") {
+        return apply_cleanup(
+            &ctx.cwd,
+            &opened,
+            &ctx.env,
+            &candidates,
+            &ctx.sig_env,
+            ctx.stdout,
+        );
+    }
+    for c in &candidates {
+        if let Some((_, ref wt)) = c.worktree {
+            let _ = writeln!(ctx.stdout, "{}\t{}\t{}", c.id, c.branch, wt.display());
+        } else {
+            let _ = writeln!(ctx.stdout, "{}\t{}", c.id, c.branch);
+        }
+    }
+    if !candidates.is_empty() {
+        let _ = writeln!(ctx.stderr, "Run `tasks cleanup --apply` to remove these.");
+    }
+    Ok(())
+}
+
+fn path_relative_to(path: &Path, base: &Path) -> PathBuf {
+    let p_abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let b_abs = fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+    let p_comps: Vec<_> = p_abs.components().collect();
+    let b_comps: Vec<_> = b_abs.components().collect();
+    let mut common = 0;
+    while common < p_comps.len() && common < b_comps.len() && p_comps[common] == b_comps[common] {
+        common += 1;
+    }
+    let mut rel = PathBuf::new();
+    for _ in common..b_comps.len() {
+        rel.push("..");
+    }
+    for comp in &p_comps[common..] {
+        rel.push(comp.as_os_str());
+    }
+    if rel.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        rel
+    }
+}
