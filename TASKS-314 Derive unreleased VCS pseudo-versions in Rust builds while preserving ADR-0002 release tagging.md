@@ -1,6 +1,6 @@
 # TASKS-314: Derive unreleased VCS pseudo-versions in Rust builds while preserving ADR-0002 release tagging
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -22,3 +22,7 @@ Per docs/adrs/0002-provenance-based-releases.md, a maintainer first commits and 
    - Falls back cleanly to Cargo.toml's CARGO_PKG_VERSION (or (devel)) when building outside a Git checkout (such as a source tarball or cargo install without .git).
 2. Update VERSION in src/cli/mod.rs to prefer TASKS_RELEASE_VERSION, then TASKS_BUILD_VERSION, then fallback.
 3. Add tests verifying release-version override, tagged vs untagged commit version formatting, dirty-tree handling, and non-Git fallback. Verify with bin/check-format, bin/vet, bin/test, and bin/package-release.
+
+## Merged (2026-12-06T19:20:43Z)
+
+Merged into `rust` at `243afb814623772711c36c9fa85d7526ab8d33b1`.
