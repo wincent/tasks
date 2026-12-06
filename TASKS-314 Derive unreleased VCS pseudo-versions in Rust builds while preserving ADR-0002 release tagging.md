@@ -1,6 +1,6 @@
 # TASKS-314: Derive unreleased VCS pseudo-versions in Rust builds while preserving ADR-0002 release tagging
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
