@@ -26,6 +26,6 @@ Standardize the test suite (`tests/*.rs`) around strict environment and config i
 
 ## Consequences
 
-The full integration suite (`bin/test`) executes in ~3 seconds across all 29 test suites with zero process-global env mutation, zero reliance on host Git configuration, and full compatibility with restricted sandboxes and CI.
+The full integration suite (`bin/test`) executes in seconds across all `tests/*.rs` suites with zero process-global env mutation, zero reliance on host Git configuration, and full compatibility with restricted sandboxes and CI.
 
 The trade-offs are plumbing explicit `DiscoveryEnv`, `SignatureEnv`, and `CliContext` structs through entrypoints and maintaining injectable hooks for ownership and swap-race testing.
