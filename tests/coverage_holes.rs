@@ -648,4 +648,37 @@ fn test_critical_fixes_diverged_signed_merge_uncommitted_filter_cleanup_toctou_x
         "expected refusal on dirty task file in tasks/ worktree"
     );
     assert!(err.contains("uncommitted changes"), "got: {err}");
+
+    // 6. Pi session preparation places sessions under `$HOME/.pi/agent/sessions/dev.wincent.tasks`
+    //    with a valid v3 header (`cwd` = canonical worktree) and reuses it on resume!
+    let sess_home = tmp.path().join("pi-home");
+    fs::create_dir_all(&sess_home).unwrap();
+    let state_dir = tmp.path().join("state");
+    let rec1 = tasks::cli::workflow::prepare_pi_session(
+        &state_dir,
+        &repo_dir,
+        &wt3,
+        "refs/heads/task/fix-3",
+        3,
+        Some(&sess_home),
+    )
+    .unwrap();
+    assert!(
+        rec1.session_file.contains("sessions/dev.wincent.tasks/"),
+        "expected Pi session dir, got: {}",
+        rec1.session_file
+    );
+    let header_line = fs::read_to_string(&rec1.session_file).unwrap();
+    tasks::tail::validate_header(header_line.as_bytes(), &wt3, rec1.session_id.as_deref()).unwrap();
+    let rec2 = tasks::cli::workflow::prepare_pi_session(
+        &state_dir,
+        &repo_dir,
+        &wt3,
+        "refs/heads/task/fix-3",
+        3,
+        Some(&sess_home),
+    )
+    .unwrap();
+    assert_eq!(rec1.session_file, rec2.session_file);
+    assert_eq!(rec1.session_id, rec2.session_id);
 }

@@ -892,17 +892,30 @@ fn cmd_tail(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
         active[0].number
     };
     let id = format_id(&store.config.prefix, n);
-    let session_path = repo_state_dir(&opened.common_dir)
-        .join("sessions")
-        .join(format!("{}.jsonl", id.to_ascii_lowercase()));
-    let wt_path = find_task_worktree(&opened, &ctx.env, &id)?
-        .map(|(_, p)| p)
-        .unwrap_or_else(|| workflow::default_task_worktree_dir(&opened, &id));
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let saved = workflow::read_task_session(&state_dir, n)?;
+    let (session_path, expected_id, wt_path) = if let Some(rec) = saved {
+        (
+            PathBuf::from(rec.session_file),
+            rec.session_id,
+            PathBuf::from(rec.worktree),
+        )
+    } else {
+        (
+            state_dir
+                .join("sessions")
+                .join(format!("{}.jsonl", id.to_ascii_lowercase())),
+            None,
+            find_task_worktree(&opened, &ctx.env, &id)?
+                .map(|(_, p)| p)
+                .unwrap_or_else(|| workflow::default_task_worktree_dir(&opened, &id)),
+        )
+    };
     let follow = !args.flag("--no-follow");
     tail_session_file(
         &session_path,
         &wt_path,
-        None,
+        expected_id.as_deref(),
         ctx.stdout,
         ctx.stdout_is_tty,
         follow,

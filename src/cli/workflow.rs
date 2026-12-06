@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::UserConfig;
 use crate::discovery::{
@@ -18,7 +18,7 @@ use crate::query::format_utc_rfc3339;
 use crate::safe_fs::read_bounded_regular_file;
 use crate::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
 use crate::sparse_merge::merge_clean_into_index;
-use crate::state::{StateLock, repo_state_dir};
+use crate::state::{StateLock, atomic_write, repo_state_dir};
 use crate::store::{
     Task, TaskStore, append_note, format_id, parse_number, parse_topic, with_status,
 };
@@ -638,6 +638,128 @@ pub fn watch_status_loop(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskSessionRecord {
+    pub worktree: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_file: String,
+}
+
+fn claim_path(state_dir: &Path, number: usize) -> PathBuf {
+    state_dir.join(format!("claim-{number}.json"))
+}
+
+pub fn read_task_session(
+    state_dir: &Path,
+    number: usize,
+) -> Result<Option<TaskSessionRecord>, String> {
+    let p = claim_path(state_dir, number);
+    match read_bounded_regular_file(&p, true, 64 << 10) {
+        Ok((bytes, _)) => {
+            let rec: TaskSessionRecord = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("parse {}: {e}", p.display()))?;
+            Ok(Some(rec))
+        }
+        Err(crate::safe_fs::SafeFsError::NotFound) => Ok(None),
+        Err(e) => Err(format!("read {}: {e}", p.display())),
+    }
+}
+
+/// Resolve Pi's session storage directory matching Go `newSessionDirectory`:
+/// `$PI_CODING_AGENT_DIR/sessions/dev.wincent.tasks` (defaulting to
+/// `$HOME/.pi/agent/sessions/dev.wincent.tasks`), which `nono`'s Pi sandbox allows.
+pub fn pi_sessions_dir(scope: &Path, home: Option<&Path>) -> Result<PathBuf, String> {
+    let raw = std::env::var("PI_CODING_AGENT_DIR").unwrap_or_default();
+    let agent_dir = if raw.is_empty() || raw == "~" || raw.starts_with("~/") {
+        let h = home.ok_or_else(|| "locate Pi session store: HOME is unset".to_string())?;
+        if raw.is_empty() {
+            h.join(".pi").join("agent")
+        } else if raw == "~" {
+            h.to_path_buf()
+        } else {
+            h.join(&raw[2..])
+        }
+    } else {
+        let p = PathBuf::from(&raw);
+        if p.is_absolute() { p } else { scope.join(p) }
+    };
+    Ok(agent_dir.join("sessions").join("dev.wincent.tasks"))
+}
+
+fn generate_uuid_v4() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    let mut f = fs::File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {e}"))?;
+    use std::io::Read;
+    f.read_exact(&mut bytes)
+        .map_err(|e| format!("read /dev/urandom: {e}"))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}
+
+/// Reuse an existing valid Pi session from `claim-<N>.json`, or initialize a new
+/// Pi v3 JSONL session file under `~/.pi/agent/sessions/dev.wincent.tasks/` with
+/// `"cwd"` pointing at the canonical task checkout.
+pub fn prepare_pi_session(
+    state_dir: &Path,
+    scope: &Path,
+    wt_path: &Path,
+    branch: &str,
+    number: usize,
+    home: Option<&Path>,
+) -> Result<TaskSessionRecord, String> {
+    let canonical_wt = fs::canonicalize(wt_path).unwrap_or_else(|_| wt_path.to_path_buf());
+    let wt_str = canonical_wt.to_string_lossy().into_owned();
+
+    if let Some(saved) = read_task_session(state_dir, number)? {
+        if saved.worktree == wt_str && !saved.session_file.is_empty() {
+            let sp = Path::new(&saved.session_file);
+            if sp.is_file() {
+                return Ok(saved);
+            }
+        }
+    }
+
+    let sessions_dir = pi_sessions_dir(scope, home)?;
+    fs::create_dir_all(&sessions_dir)
+        .map_err(|e| format!("create Pi sessions dir {}: {e}", sessions_dir.display()))?;
+    let id = generate_uuid_v4()?;
+    let session_file = sessions_dir.join(format!("{id}.jsonl"));
+    let header = serde_json::json!({
+        "type": "session",
+        "version": 3,
+        "id": id,
+        "cwd": wt_str,
+        "timestamp": format_utc_rfc3339(now_unix_secs()),
+    });
+    let mut line = serde_json::to_string(&header).map_err(|e| e.to_string())?;
+    line.push('\n');
+    atomic_write(&session_file, line.as_bytes())?;
+
+    let record = TaskSessionRecord {
+        worktree: wt_str,
+        branch: branch.to_owned(),
+        session_id: Some(id),
+        session_file: session_file.to_string_lossy().into_owned(),
+    };
+    let mut rec_bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
+    rec_bytes.push(b'\n');
+    atomic_write(&claim_path(state_dir, number), &rec_bytes)?;
+    Ok(record)
+}
+
 /// Launch Pi (interactive or non-interactive) for a task checkout.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_pi(
@@ -654,12 +776,31 @@ pub fn launch_pi(
     sig_env: &SignatureEnv,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let task_lock_path = repo_state_dir(&opened.common_dir).join(format!("task-{number}.lock"));
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let task_lock_path = state_dir.join(format!("task-{number}.lock"));
     let _task_lock = StateLock::try_exclusive(&task_lock_path)
         .map_err(|e| format!("task {number} is locked: {e}"))?;
     let task = store.read(number)?;
     let id = task.id();
     let wt_path = ensure_task_worktree(opened, env, store, &task, custom_worktree, sig_env)?;
+    let branch = task_branch_name(&id);
+
+    // Launch Pi from the repository container (`parent(common_dir)`) so sandboxes
+    // like `nono` grant access to `.git/`, `AGENTS.md`, and the task worktree,
+    // while the Pi session header sets Pi's working directory to `wt_path`!
+    let repo_container = opened
+        .common_dir
+        .parent()
+        .unwrap_or(opened.common_dir.as_path());
+    let scope = fs::canonicalize(repo_container).unwrap_or_else(|_| repo_container.to_path_buf());
+    let session = prepare_pi_session(
+        &state_dir,
+        &scope,
+        &wt_path,
+        &branch,
+        number,
+        env.home.as_deref(),
+    )?;
 
     // Mark active if open.
     if task.status == "open" {
@@ -673,16 +814,12 @@ pub fn launch_pi(
         )?;
     }
 
-    let sessions_dir = repo_state_dir(&opened.common_dir).join("sessions");
-    fs::create_dir_all(&sessions_dir).map_err(|e| format!("create sessions dir: {e}"))?;
-    let session_file = sessions_dir.join(format!("{}.jsonl", id.to_ascii_lowercase()));
-
     let mut args = vec!["pi".to_string()];
     if !interactive {
         args.push("-p".to_string());
     }
     args.push("--session".to_string());
-    args.push(session_file.to_string_lossy().into_owned());
+    args.push(session.session_file.clone());
 
     if let Some(m) = model_opt {
         args.push("--model".to_string());
@@ -692,13 +829,14 @@ pub fn launch_pi(
     let prompt = prompt_opt
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("Work on {id}: {}\n\n{}", task.title, task.content));
+    args.push("--".to_string());
     args.push(prompt);
 
     let extra_env = vec![
         ("TASKS_ID".to_string(), id.clone()),
         ("TASKS_NUMBER".to_string(), number.to_string()),
     ];
-    let code = run_interactive(&args, Some(&wt_path), &extra_env)?;
+    let code = run_interactive(&args, Some(&scope), &extra_env)?;
     if code != 0 {
         return Err(format!("pi exited with status {code} for {id}"));
     }
@@ -737,8 +875,9 @@ pub fn build_status_report(
     store: &TaskStore<'_>,
 ) -> Result<StatusReport, String> {
     let tasks = store.scan(false, false)?;
-    let sessions_dir = repo_state_dir(&opened.common_dir).join("sessions");
-    let merge_lock_path = repo_state_dir(&opened.common_dir).join("merge.lock");
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let sessions_dir = state_dir.join("sessions");
+    let merge_lock_path = state_dir.join("merge.lock");
     let merging = matches!(
         StateLock::try_exclusive(&merge_lock_path),
         Err(crate::state::LockError::Busy)
@@ -752,7 +891,12 @@ pub fn build_status_report(
         let id = t.id();
         let wt = find_task_worktree(opened, env, &id)?
             .map(|(_, p)| abbreviate_home(&p, env.home.as_deref()));
-        let session_path = sessions_dir.join(format!("{}.jsonl", id.to_ascii_lowercase()));
+        let session_path = read_task_session(&state_dir, t.number)
+            .ok()
+            .flatten()
+            .filter(|rec| !rec.session_file.is_empty())
+            .map(|rec| PathBuf::from(rec.session_file))
+            .unwrap_or_else(|| sessions_dir.join(format!("{}.jsonl", id.to_ascii_lowercase())));
         let activity = if let Ok(f) = fs::File::open(&session_path) {
             ActivityTracker::new(f, session_path)
                 .ok()
