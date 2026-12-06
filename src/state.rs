@@ -5,6 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::safe_fs::FileIdentity;
@@ -94,11 +95,16 @@ fn try_flock(file: &File, path: &Path, mode: libc::c_int) -> Result<(), LockErro
     }
 }
 
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
 impl StateLock {
     pub fn try_exclusive(path: &Path) -> Result<Self, LockError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| LockError::Io(e.to_string()))?;
-        }
+        fs::create_dir_all(parent_dir(path)).map_err(|e| LockError::Io(e.to_string()))?;
         let file = open_lock_file(path)?;
         try_flock(&file, path, libc::LOCK_EX)?;
         Ok(Self {
@@ -108,9 +114,7 @@ impl StateLock {
     }
 
     pub fn try_shared(path: &Path) -> Result<Self, LockError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| LockError::Io(e.to_string()))?;
-        }
+        fs::create_dir_all(parent_dir(path)).map_err(|e| LockError::Io(e.to_string()))?;
         let file = open_lock_file(path)?;
         try_flock(&file, path, libc::LOCK_SH)?;
         Ok(Self {
@@ -120,9 +124,7 @@ impl StateLock {
     }
 
     pub fn acquire_with_timeout(path: &Path, timeout: Duration) -> Result<Self, LockError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| LockError::Io(e.to_string()))?;
-        }
+        fs::create_dir_all(parent_dir(path)).map_err(|e| LockError::Io(e.to_string()))?;
         let file = open_lock_file(path)?;
         let deadline = Instant::now() + timeout;
         loop {
@@ -165,19 +167,35 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
 }
 
 fn atomic_write_inner(path: &Path, data: &[u8], sync_dir: bool) -> Result<(), String> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let dir = parent_dir(path);
     fs::create_dir_all(dir).map_err(|e| format!("create state dir {}: {e}", dir.display()))?;
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = dir.join(format!(".task-{pid}-{nanos}"));
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(|e| format!("create temp state: {e}"))?;
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".task-{pid}-{nanos}-{seq}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                opened = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temp state: {e}")),
+        }
+    }
+    let (tmp, mut f) = opened.ok_or_else(|| {
+        "create temp state: failed to allocate unique temporary filename".to_string()
+    })?;
     let write_res = (|| -> Result<(), String> {
         f.write_all(data)
             .map_err(|e| format!("write temp state: {e}"))?;
@@ -229,11 +247,9 @@ pub struct DurableBatch {
 impl DurableBatch {
     pub fn atomic_write(&mut self, path: &Path, data: &[u8]) -> Result<(), String> {
         atomic_write_inner(path, data, false)?;
-        if let Some(dir) = path.parent() {
-            let clean = dir.to_path_buf();
-            if self.seen.insert(clean.clone()) {
-                self.dirs.push(clean);
-            }
+        let clean = parent_dir(path).to_path_buf();
+        if self.seen.insert(clean.clone()) {
+            self.dirs.push(clean);
         }
         Ok(())
     }
@@ -257,4 +273,69 @@ pub fn repo_state_dir(common_dir: &Path) -> PathBuf {
 #[allow(dead_code)]
 fn _keep_meta_ext(m: &fs::Metadata) -> u64 {
     m.ino()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn parent_dir_normalizes_empty_parent_to_dot() {
+        assert_eq!(parent_dir(Path::new("bare.txt")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("./bare.txt")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("sub/file.txt")), Path::new("sub"));
+        assert_eq!(parent_dir(Path::new("/")), Path::new("."));
+    }
+
+    #[test]
+    fn atomic_write_and_batch_succeed_for_bare_relative_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let orig = std::env::current_dir().unwrap();
+        std::env::set_current_dir(tmp.path()).unwrap();
+        let res = (|| -> Result<(), String> {
+            atomic_write(Path::new("bare.txt"), b"hello-bare\n")?;
+            let mut batch = DurableBatch::default();
+            batch.atomic_write(Path::new("batch-bare.txt"), b"hello-batch\n")?;
+            batch.sync_directories()?;
+            Ok(())
+        })();
+        std::env::set_current_dir(&orig).unwrap();
+        res.unwrap();
+        assert_eq!(
+            fs::read(tmp.path().join("bare.txt")).unwrap(),
+            b"hello-bare\n"
+        );
+        assert_eq!(
+            fs::read(tmp.path().join("batch-bare.txt")).unwrap(),
+            b"hello-batch\n"
+        );
+    }
+
+    #[test]
+    fn atomic_write_handles_concurrent_same_dir_writes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let threads = 8;
+        let iters = 25;
+        let barrier = Arc::new(Barrier::new(threads));
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let dir = tmp.path();
+                let b = Arc::clone(&barrier);
+                s.spawn(move || {
+                    b.wait();
+                    for i in 0..iters {
+                        let p = dir.join(format!("out-{t}-{i}.txt"));
+                        atomic_write(&p, format!("v-{t}-{i}").as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+        for t in 0..threads {
+            for i in 0..iters {
+                let p = tmp.path().join(format!("out-{t}-{i}.txt"));
+                assert_eq!(fs::read(&p).unwrap(), format!("v-{t}-{i}").as_bytes());
+            }
+        }
+    }
 }

@@ -1,9 +1,9 @@
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::io::FromRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -175,4 +175,466 @@ pub fn write_private_new_file(path: &Path, data: &[u8]) -> io::Result<()> {
         return Err(err);
     }
     Ok(())
+}
+
+fn to_c_path_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if bytes.contains(&0) {
+        return Err("path contains NUL byte".to_string());
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 1);
+    out.extend_from_slice(bytes);
+    out.push(0);
+    Ok(out)
+}
+
+/// Validate a slash-separated repository-relative worktree path.
+/// Rejects empty paths, NUL bytes, leading/trailing slashes, empty segments,
+/// `.`, `..`, and any `.git` component (ASCII case-insensitive).
+pub fn validate_worktree_rel_path(rela_path: &[u8]) -> Result<Vec<&[u8]>, String> {
+    if rela_path.is_empty()
+        || rela_path.contains(&0)
+        || rela_path.starts_with(b"/")
+        || rela_path.ends_with(b"/")
+    {
+        return Err(format!(
+            "refusing unsafe worktree path '{}'",
+            String::from_utf8_lossy(rela_path)
+        ));
+    }
+    let mut parts = Vec::new();
+    for seg in rela_path.split(|&b| b == b'/') {
+        if seg.is_empty() || seg == b"." || seg == b".." || seg.eq_ignore_ascii_case(b".git") {
+            return Err(format!(
+                "refusing unsafe worktree path '{}'",
+                String::from_utf8_lossy(rela_path)
+            ));
+        }
+        parts.push(seg);
+    }
+    Ok(parts)
+}
+
+fn open_worktree_root_dir(root: &Path) -> Result<OwnedFd, String> {
+    let c_root = to_c_path_bytes(root.as_os_str().as_bytes())?;
+    // SAFETY: `c_root` is NUL-terminated and lives across the syscall.
+    let fd = unsafe {
+        libc::open(
+            c_root.as_ptr().cast(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "open worktree root {}: {}",
+            root.display(),
+            io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `fd` is a valid, freshly opened directory descriptor owned by us.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn open_or_create_parent_dir(
+    root: &Path,
+    parents: &[&[u8]],
+    create_missing: bool,
+    full_label: &[u8],
+) -> Result<Option<OwnedFd>, String> {
+    let mut dir = open_worktree_root_dir(root)?;
+    for &comp in parents {
+        let c_comp = to_c_path_bytes(comp)?;
+        // SAFETY: `dir` is a valid directory fd and `c_comp` is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                c_comp.as_ptr().cast(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: `fd` is a valid directory descriptor owned by us.
+            dir = unsafe { OwnedFd::from_raw_fd(fd) };
+            continue;
+        }
+        let err = io::Error::last_os_error();
+        let raw = err.raw_os_error().unwrap_or(0);
+        if err.kind() == io::ErrorKind::NotFound {
+            if !create_missing {
+                return Ok(None);
+            }
+            // SAFETY: `dir` is a valid directory fd and `c_comp` is NUL-terminated.
+            let mk = unsafe { libc::mkdirat(dir.as_raw_fd(), c_comp.as_ptr().cast(), 0o777) };
+            if mk < 0 {
+                let mk_err = io::Error::last_os_error();
+                if mk_err.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(format!(
+                        "create parent directory for '{}': {mk_err}",
+                        String::from_utf8_lossy(full_label)
+                    ));
+                }
+            }
+            // SAFETY: `dir` is a valid directory fd and `c_comp` is NUL-terminated.
+            let fd2 = unsafe {
+                libc::openat(
+                    dir.as_raw_fd(),
+                    c_comp.as_ptr().cast(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd2 < 0 {
+                let retry_err = io::Error::last_os_error();
+                return Err(format!(
+                    "refusing symlinked or non-directory parent for '{}': {retry_err}",
+                    String::from_utf8_lossy(full_label)
+                ));
+            }
+            // SAFETY: `fd2` is a valid directory descriptor owned by us.
+            dir = unsafe { OwnedFd::from_raw_fd(fd2) };
+            continue;
+        }
+        if raw == libc::ELOOP || raw == libc::ENOTDIR {
+            return Err(format!(
+                "refusing symlinked or non-directory parent for '{}': {err}",
+                String::from_utf8_lossy(full_label)
+            ));
+        }
+        return Err(format!(
+            "open parent directory for '{}': {err}",
+            String::from_utf8_lossy(full_label)
+        ));
+    }
+    Ok(Some(dir))
+}
+
+fn fstatat_nofollow(parent_fd: &OwnedFd, c_leaf: &[u8]) -> io::Result<Option<libc::stat>> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `parent_fd` is a valid directory fd and `c_leaf` is NUL-terminated.
+    let rc = unsafe {
+        libc::fstatat(
+            parent_fd.as_raw_fd(),
+            c_leaf.as_ptr().cast(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        return Ok(Some(st));
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() == io::ErrorKind::NotFound {
+        Ok(None)
+    } else {
+        Err(err)
+    }
+}
+
+fn remove_entry_at(parent_fd: &OwnedFd, c_leaf: &[u8]) -> io::Result<bool> {
+    let Some(st) = fstatat_nofollow(parent_fd, c_leaf)? else {
+        return Ok(false);
+    };
+    let flags = if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+        libc::AT_REMOVEDIR
+    } else {
+        0
+    };
+    // SAFETY: `parent_fd` is a valid directory fd and `c_leaf` is NUL-terminated.
+    let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c_leaf.as_ptr().cast(), flags) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    Ok(true)
+}
+
+/// Preflight that no existing parent directory component of `rela_path` is a
+/// symlink (unless that exact prefix is explicitly scheduled for deletion
+/// before writes happen).
+pub fn check_no_symlinked_parents(
+    root: &Path,
+    rela_path: &[u8],
+    scheduled_deletes: &std::collections::HashSet<&[u8]>,
+) -> Result<(), String> {
+    let parts = validate_worktree_rel_path(rela_path)?;
+    let parents = &parts[..parts.len() - 1];
+    if parents.is_empty() {
+        return Ok(());
+    }
+    let mut dir = open_worktree_root_dir(root)?;
+    let mut prefix = Vec::new();
+    for &comp in parents {
+        if !prefix.is_empty() {
+            prefix.push(b'/');
+        }
+        prefix.extend_from_slice(comp);
+        let c_comp = to_c_path_bytes(comp)?;
+        let st = fstatat_nofollow(&dir, &c_comp).map_err(|e| {
+            format!(
+                "inspect parent directory for '{}': {e}",
+                String::from_utf8_lossy(rela_path)
+            )
+        })?;
+        let Some(st) = st else {
+            return Ok(());
+        };
+        let kind = st.st_mode & libc::S_IFMT;
+        if kind == libc::S_IFLNK {
+            if scheduled_deletes.contains(prefix.as_slice()) {
+                return Ok(());
+            }
+            return Err(format!(
+                "refusing symlinked parent directory '{}' for '{}'",
+                String::from_utf8_lossy(&prefix),
+                String::from_utf8_lossy(rela_path)
+            ));
+        }
+        if kind != libc::S_IFDIR {
+            if scheduled_deletes.contains(prefix.as_slice()) {
+                return Ok(());
+            }
+            return Err(format!(
+                "refusing non-directory parent '{}' for '{}'",
+                String::from_utf8_lossy(&prefix),
+                String::from_utf8_lossy(rela_path)
+            ));
+        }
+        // SAFETY: `dir` is a valid directory fd and `c_comp` is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                c_comp.as_ptr().cast(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            return Err(format!(
+                "refusing symlinked or non-directory parent '{}' for '{}': {err}",
+                String::from_utf8_lossy(&prefix),
+                String::from_utf8_lossy(rela_path)
+            ));
+        }
+        // SAFETY: `fd` is a valid directory descriptor owned by us.
+        dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+    Ok(())
+}
+
+/// Write a regular file under `root` at slash-separated `rela_path` without
+/// ever traversing symlinked parent directories or `.git` components.
+pub fn write_worktree_file(
+    root: &Path,
+    rela_path: &[u8],
+    data: &[u8],
+    replace: bool,
+    perm_mode: Option<u32>,
+) -> Result<(), String> {
+    let parts = validate_worktree_rel_path(rela_path)?;
+    let (&leaf, parents) = parts.split_last().unwrap();
+    let parent_fd = open_or_create_parent_dir(root, parents, true, rela_path)?
+        .ok_or_else(|| "missing parent directory".to_string())?;
+    let c_leaf = to_c_path_bytes(leaf)?;
+    if replace {
+        remove_entry_at(&parent_fd, &c_leaf)
+            .map_err(|e| format!("replace '{}': {e}", String::from_utf8_lossy(rela_path)))?;
+    }
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `parent_fd` is a valid directory fd and `c_leaf` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            c_leaf.as_ptr().cast(),
+            flags,
+            0o666 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "create '{}': {}",
+            String::from_utf8_lossy(rela_path),
+            io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `fd` is a valid, freshly created file descriptor owned by us.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    file.write_all(data)
+        .map_err(|e| format!("write '{}': {e}", String::from_utf8_lossy(rela_path)))?;
+    if let Some(mode) = perm_mode {
+        file.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("chmod '{}': {e}", String::from_utf8_lossy(rela_path)))?;
+    }
+    Ok(())
+}
+
+/// Create a symlink under `root` at slash-separated `rela_path` without ever
+/// traversing symlinked parent directories or `.git` components.
+pub fn write_worktree_symlink(
+    root: &Path,
+    rela_path: &[u8],
+    target: &[u8],
+    replace: bool,
+) -> Result<(), String> {
+    let parts = validate_worktree_rel_path(rela_path)?;
+    let (&leaf, parents) = parts.split_last().unwrap();
+    let parent_fd = open_or_create_parent_dir(root, parents, true, rela_path)?
+        .ok_or_else(|| "missing parent directory".to_string())?;
+    let c_leaf = to_c_path_bytes(leaf)?;
+    let c_target = to_c_path_bytes(target).map_err(|e| {
+        format!(
+            "invalid symlink target '{}': {e}",
+            String::from_utf8_lossy(rela_path)
+        )
+    })?;
+    if replace {
+        remove_entry_at(&parent_fd, &c_leaf)
+            .map_err(|e| format!("replace '{}': {e}", String::from_utf8_lossy(rela_path)))?;
+    }
+    // SAFETY: `parent_fd` is a valid directory fd and `c_target`/`c_leaf` are NUL-terminated.
+    let rc = unsafe {
+        libc::symlinkat(
+            c_target.as_ptr().cast(),
+            parent_fd.as_raw_fd(),
+            c_leaf.as_ptr().cast(),
+        )
+    };
+    if rc < 0 {
+        return Err(format!(
+            "create symlink '{}': {}",
+            String::from_utf8_lossy(rela_path),
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Ensure a real (non-symlink) directory exists at `rela_path` under `root`
+/// (used to materialize `Mode::COMMIT` submodule entries as empty directories)
+/// without ever traversing symlinked parent directories or `.git` components.
+pub fn ensure_worktree_empty_dir(
+    root: &Path,
+    rela_path: &[u8],
+    replace_non_dir: bool,
+) -> Result<(), String> {
+    let parts = validate_worktree_rel_path(rela_path)?;
+    let (&leaf, parents) = parts.split_last().unwrap();
+    let parent_fd = open_or_create_parent_dir(root, parents, true, rela_path)?
+        .ok_or_else(|| "missing parent directory".to_string())?;
+    let c_leaf = to_c_path_bytes(leaf)?;
+    if let Some(st) = fstatat_nofollow(&parent_fd, &c_leaf).map_err(|e| {
+        format!(
+            "inspect submodule dir '{}': {e}",
+            String::from_utf8_lossy(rela_path)
+        )
+    })? {
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+            return Ok(());
+        }
+        if !replace_non_dir {
+            return Err(format!(
+                "create submodule dir '{}': non-directory already exists",
+                String::from_utf8_lossy(rela_path)
+            ));
+        }
+        // SAFETY: `parent_fd` is a valid directory fd and `c_leaf` is NUL-terminated.
+        let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c_leaf.as_ptr().cast(), 0) };
+        if rc < 0 {
+            return Err(format!(
+                "replace '{}' with submodule dir: {}",
+                String::from_utf8_lossy(rela_path),
+                io::Error::last_os_error()
+            ));
+        }
+    }
+    // SAFETY: `parent_fd` is a valid directory fd and `c_leaf` is NUL-terminated.
+    let mk = unsafe { libc::mkdirat(parent_fd.as_raw_fd(), c_leaf.as_ptr().cast(), 0o777) };
+    if mk < 0 {
+        return Err(format!(
+            "create submodule dir '{}': {}",
+            String::from_utf8_lossy(rela_path),
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Remove a file, symlink, or empty directory at `rela_path` under `root`
+/// without ever traversing symlinked parent directories or `.git` components.
+pub fn remove_worktree_entry(root: &Path, rela_path: &[u8]) -> Result<bool, String> {
+    let parts = validate_worktree_rel_path(rela_path)?;
+    let (&leaf, parents) = parts.split_last().unwrap();
+    let Some(parent_fd) = open_or_create_parent_dir(root, parents, false, rela_path)? else {
+        return Ok(false);
+    };
+    let c_leaf = to_c_path_bytes(leaf)?;
+    remove_entry_at(&parent_fd, &c_leaf)
+        .map_err(|e| format!("remove '{}': {e}", String::from_utf8_lossy(rela_path)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn validate_worktree_rel_path_rejects_dot_git_and_traversal() {
+        for bad in [
+            &b""[..],
+            b".",
+            b"..",
+            b".git",
+            b".GIT",
+            b".git/config",
+            b"sub/.git/hooks/post-checkout",
+            b"sub/.GiT/evil",
+            b"a/../b",
+            b"/abs/path",
+            b"trailing/",
+            b"a//b",
+            b"nul\0byte",
+        ] {
+            assert!(
+                validate_worktree_rel_path(bad).is_err(),
+                "expected {:?} to be rejected",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        assert_eq!(
+            validate_worktree_rel_path(b"dir/sub/file.txt").unwrap(),
+            vec![&b"dir"[..], &b"sub"[..], &b"file.txt"[..]]
+        );
+    }
+
+    #[test]
+    fn worktree_writes_refuse_symlinked_parent_directories() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, root.join("link")).unwrap();
+
+        let err = write_worktree_file(&root, b"link/pwned.txt", b"x", true, None).unwrap_err();
+        assert!(err.contains("symlinked or non-directory parent"), "{err}");
+        assert!(!outside.join("pwned.txt").exists());
+
+        let sym_err = write_worktree_symlink(&root, b"link/s", b"target", true).unwrap_err();
+        assert!(
+            sym_err.contains("symlinked or non-directory parent"),
+            "{sym_err}"
+        );
+        assert!(!outside.join("s").exists());
+
+        let dir_err = ensure_worktree_empty_dir(&root, b"link/submod", true).unwrap_err();
+        assert!(
+            dir_err.contains("symlinked or non-directory parent"),
+            "{dir_err}"
+        );
+        assert!(!outside.join("submod").exists());
+
+        let dotgit_err =
+            write_worktree_file(&root, b".git/hooks/post-checkout", b"x", true, None).unwrap_err();
+        assert!(dotgit_err.contains("unsafe worktree path"), "{dotgit_err}");
+    }
 }

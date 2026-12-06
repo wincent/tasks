@@ -142,14 +142,22 @@ pub fn run_captured(
         }
     };
 
-    if let Some(input) = stdin_data {
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            let _ = stdin.write_all(input);
+    let stdin_job = stdin_data.and_then(|input| child.stdin.take().map(|stdin| (stdin, input)));
+    let wait_res = std::thread::scope(|scope| {
+        let writer = stdin_job.map(|(mut stdin, input)| {
+            scope.spawn(move || {
+                use std::io::Write;
+                let _ = stdin.write_all(input);
+            })
+        });
+        let output = child.wait_with_output();
+        if let Some(handle) = writer {
+            let _ = handle.join();
         }
-    }
+        output
+    });
 
-    match child.wait_with_output() {
+    match wait_res {
         Ok(out) => {
             let code = if let Some(c) = out.status.code() {
                 c

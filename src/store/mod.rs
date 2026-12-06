@@ -429,7 +429,7 @@ impl<'a> TaskStore<'a> {
         let mut candidates: Vec<(String, String, gix::ObjectId)> = Vec::new();
         for e in tree_at(self.opened, self.head_id, None)? {
             if let Some((pref, n, _)) = parse_ticket_base(&e.name) {
-                if e.mode == 0o100644 || e.mode == 0o100755 {
+                if pref == self.config.prefix && (e.mode == 0o100644 || e.mode == 0o100755) {
                     candidates.push((e.name, format_id(&pref, n), e.id));
                 }
             }
@@ -445,7 +445,8 @@ impl<'a> TaskStore<'a> {
                 }
                 for e in tree_at(self.opened, self.head_id, Some(&dir))? {
                     if let Some((pref, n, _)) = parse_ticket_base(&e.name) {
-                        if e.mode == 0o100644 || e.mode == 0o100755 {
+                        if pref == self.config.prefix && (e.mode == 0o100644 || e.mode == 0o100755)
+                        {
                             candidates.push((
                                 format!("{dir}/{}", e.name),
                                 format_id(&pref, n),
@@ -782,10 +783,17 @@ impl<'a> TaskStore<'a> {
         let dir = task.artifact_directory();
         let mut upserts: Vec<(String, &[u8])> = Vec::new();
         let mut stored_paths = Vec::new();
+        let mut seen = std::collections::HashSet::with_capacity(files.len());
 
         for (name, data) in files {
             if !valid_artifact_name(name) {
                 return Err(format!("invalid artifact name {name:?}"));
+            }
+            if !seen.insert(name.as_str()) {
+                return Err(format!(
+                    "duplicate artifact name {name:?} in batch for {}",
+                    task.id()
+                ));
             }
             if existing.iter().any(|e| e == name) {
                 return Err(format!(

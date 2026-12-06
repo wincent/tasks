@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -6,14 +7,23 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 
+use gix::objs::tree::{Entry as TreeEntryObj, EntryKind};
+use gix::prelude::Write as ObjWrite;
 use tasks::cli::workflow::merge_task;
 use tasks::discovery::{ConfigRecord, ConfigScope, DiscoveryEnv, OpenHooks, open_fail_closed};
-use tasks::inspect::reference_exact;
+use tasks::inspect::{
+    STATUS_INDEX_MODIFIED, STATUS_WT_MODIFIED, STATUS_WT_NEW, STATUS_WT_UNREADABLE,
+    describe_changes, reference_exact, status_and_index_audit,
+};
+use tasks::process::run_captured;
 use tasks::safe_fs::{create_private_temp_dir, write_private_new_file};
 use tasks::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
+use tasks::sparse_merge::{merge_clean_into_index, sparse_checkout_trees};
 use tasks::store::TaskStore;
 use tasks::transactions::{SignatureEnv, commit_buffer, write_signed_commit};
-use tasks::worktrees::ActorSignature;
+use tasks::worktrees::{
+    ActorSignature, add_attached_worktree, add_detached_worktree_with_committer,
+};
 use tempfile::TempDir;
 
 const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
@@ -1056,4 +1066,536 @@ fn merge_task_bare_in_dot_git_layout_syncs_linked_dest_worktree() {
             .trim()
             .is_empty()
     );
+}
+
+#[test]
+fn checkout_and_worktree_handle_submodules_guard_symlinks_and_dot_git_and_preserve_stat() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.name", "Tester"]);
+    run_git(
+        &repo_dir,
+        &["config", "user.email", "tester@example.invalid"],
+    );
+    fs::write(repo_dir.join("untouched.txt"), "keep-me\n").unwrap();
+    fs::write(repo_dir.join("changed.txt"), "v1\n").unwrap();
+    run_git(&repo_dir, &["add", "untouched.txt", "changed.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "base"]);
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let base_commit = opened.repo.head_commit().unwrap();
+    let base_tree = base_commit.tree_id().unwrap().detach();
+
+    // Capture the real on-disk Stat for untouched.txt before checkout/merge.
+    let before_index = opened.repo.open_index().unwrap();
+    let before_stat = before_index
+        .entry_by_path("untouched.txt".into())
+        .expect("untouched entry")
+        .stat;
+    assert_ne!(before_stat, gix::index::entry::Stat::default());
+
+    // Build a target tree containing:
+    // - untouched.txt (unchanged)
+    // - changed.txt (updated)
+    // - submod (Mode::COMMIT pointing to an OID NOT in this ODB!)
+    let fake_submod_oid =
+        gix::ObjectId::from_hex(b"1111111111111111111111111111111111111111").unwrap();
+    let v2_blob = opened.repo.write_blob(b"v2\n").unwrap().detach();
+    let mut editor = opened.repo.edit_tree(base_tree).unwrap();
+    editor
+        .upsert("changed.txt", EntryKind::Blob, v2_blob)
+        .unwrap();
+    editor
+        .upsert("libs/submod", EntryKind::Commit, fake_submod_oid)
+        .unwrap();
+    let submod_tree = editor.write().unwrap().detach();
+
+    // Create a branch pointing at a commit with submod_tree.
+    let submod_commit_id = opened
+        .repo
+        .write_object(gix::objs::Commit {
+            tree: submod_tree,
+            parents: vec![base_commit.id].into(),
+            author: gix::actor::Signature {
+                name: "Tester".into(),
+                email: "tester@example.invalid".into(),
+                time: gix::date::Time::new(1700000100, 0),
+            },
+            committer: gix::actor::Signature {
+                name: "Tester".into(),
+                email: "tester@example.invalid".into(),
+                time: gix::date::Time::new(1700000100, 0),
+            },
+            encoding: None,
+            message: "add submodule\n".into(),
+            extra_headers: Vec::new(),
+        })
+        .unwrap()
+        .detach();
+    run_git(
+        &repo_dir,
+        &[
+            "update-ref",
+            "refs/heads/with-submod",
+            &submod_commit_id.to_string(),
+        ],
+    );
+
+    // 1. add_attached_worktree materializes Mode::COMMIT as an empty dir (never calling find_blob).
+    let wt_attached = tmp.path().join("wt-attached");
+    add_attached_worktree(
+        &opened,
+        &env,
+        "wt-attached",
+        &wt_attached,
+        "refs/heads/with-submod",
+    )
+    .unwrap();
+    assert!(wt_attached.join("libs/submod").is_dir());
+    assert!(
+        fs::read_dir(wt_attached.join("libs/submod"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+
+    // 2. add_detached_worktree_with_committer also materializes Mode::COMMIT as an empty dir.
+    let wt_detached = tmp.path().join("wt-detached");
+    let committer = ActorSignature {
+        name: "Tester".to_string(),
+        email: "tester@example.invalid".to_string(),
+        unix_seconds: 1700000200,
+        offset_minutes: 0,
+    };
+    add_detached_worktree_with_committer(
+        &opened,
+        &env,
+        "wt-detached",
+        &wt_detached,
+        submod_commit_id,
+        &committer,
+        None,
+    )
+    .unwrap();
+    assert!(wt_detached.join("libs/submod").is_dir());
+
+    // 3. sparse_checkout_trees materializes Mode::COMMIT as an empty dir AND preserves
+    //    untouched.txt's original Stat metadata in the index!
+    sparse_checkout_trees(&opened, base_tree, submod_tree).unwrap();
+    assert!(repo_dir.join("libs/submod").is_dir());
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("changed.txt")).unwrap(),
+        "v2\n"
+    );
+    let after_index = opened.repo.open_index().unwrap();
+    let after_stat = after_index
+        .entry_by_path("untouched.txt".into())
+        .expect("untouched entry")
+        .stat;
+    assert_eq!(
+        after_stat, before_stat,
+        "untouched entry Stat metadata must be preserved across apply_sparse_plan"
+    );
+
+    // 4. Non-empty submodule directory blocks removal; empty submodule directory removes cleanly.
+    fs::write(repo_dir.join("libs/submod/local.txt"), "dirty\n").unwrap();
+    let dirty_err = sparse_checkout_trees(&opened, submod_tree, base_tree).unwrap_err();
+    assert!(
+        dirty_err.to_string().contains("non-empty submodule"),
+        "expected non-empty submodule refusal, got: {dirty_err}"
+    );
+    fs::remove_file(repo_dir.join("libs/submod/local.txt")).unwrap();
+    sparse_checkout_trees(&opened, submod_tree, base_tree).unwrap();
+    assert!(!repo_dir.join("libs/submod").exists());
+
+    // 5. Guard against symlinked parent directories during sparse_checkout_trees & merge_clean_into_index.
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, repo_dir.join("escape")).unwrap();
+    let pwn_blob = opened.repo.write_blob(b"pwned\n").unwrap().detach();
+    let mut escape_ed = opened.repo.edit_tree(base_tree).unwrap();
+    escape_ed
+        .upsert("escape/pwned.txt", EntryKind::Blob, pwn_blob)
+        .unwrap();
+    let escape_tree = escape_ed.write().unwrap().detach();
+    let escape_commit = opened
+        .repo
+        .write_object(gix::objs::Commit {
+            tree: escape_tree,
+            parents: vec![base_commit.id].into(),
+            author: gix::actor::Signature {
+                name: "Tester".into(),
+                email: "tester@example.invalid".into(),
+                time: gix::date::Time::new(1700000300, 0),
+            },
+            committer: gix::actor::Signature {
+                name: "Tester".into(),
+                email: "tester@example.invalid".into(),
+                time: gix::date::Time::new(1700000300, 0),
+            },
+            encoding: None,
+            message: "escape\n".into(),
+            extra_headers: Vec::new(),
+        })
+        .unwrap()
+        .detach();
+    let sym_err = sparse_checkout_trees(&opened, base_tree, escape_tree).unwrap_err();
+    assert!(
+        sym_err.to_string().contains("symlinked parent"),
+        "expected symlinked parent refusal, got: {sym_err}"
+    );
+    assert!(!outside.join("pwned.txt").exists());
+    let merge_sym_err = merge_clean_into_index(&opened, escape_commit).unwrap_err();
+    assert!(
+        merge_sym_err.to_string().contains("symlinked parent"),
+        "expected symlinked parent refusal in merge, got: {merge_sym_err}"
+    );
+    assert!(!outside.join("pwned.txt").exists());
+    assert!(!opened.git_dir.join("MERGE_HEAD").exists());
+    fs::remove_file(repo_dir.join("escape")).unwrap();
+
+    // 6. Guard against `.git` (and case-variant `.GIT`) path components in raw Git trees!
+    let evil_blob = opened.repo.write_blob(b"evil\n").unwrap().detach();
+    let inner_tree = gix::objs::Tree {
+        entries: vec![TreeEntryObj {
+            mode: EntryKind::Blob.into(),
+            filename: "config".into(),
+            oid: evil_blob,
+        }],
+    };
+    let mut raw_inner = Vec::new();
+    gix::objs::WriteTo::write_to(&inner_tree, &mut raw_inner).unwrap();
+    let inner_tree_id =
+        ObjWrite::write_buf(&opened.repo, gix::objs::Kind::Tree, &raw_inner).unwrap();
+    let dotgit_tree = gix::objs::Tree {
+        entries: vec![TreeEntryObj {
+            mode: EntryKind::Tree.into(),
+            filename: ".GIT".into(),
+            oid: inner_tree_id,
+        }],
+    };
+    let mut raw_dotgit = Vec::new();
+    gix::objs::WriteTo::write_to(&dotgit_tree, &mut raw_dotgit).unwrap();
+    let dotgit_tree_id =
+        ObjWrite::write_buf(&opened.repo, gix::objs::Kind::Tree, &raw_dotgit).unwrap();
+    let dotgit_commit = opened
+        .repo
+        .write_object(gix::objs::Commit {
+            tree: dotgit_tree_id,
+            parents: vec![base_commit.id].into(),
+            author: gix::actor::Signature {
+                name: "Tester".into(),
+                email: "tester@example.invalid".into(),
+                time: gix::date::Time::new(1700000400, 0),
+            },
+            committer: gix::actor::Signature {
+                name: "Tester".into(),
+                email: "tester@example.invalid".into(),
+                time: gix::date::Time::new(1700000400, 0),
+            },
+            encoding: None,
+            message: "dotgit\n".into(),
+            extra_headers: Vec::new(),
+        })
+        .unwrap()
+        .detach();
+
+    let checkout_dotgit_err =
+        sparse_checkout_trees(&opened, base_tree, dotgit_tree_id).unwrap_err();
+    assert!(
+        !checkout_dotgit_err.to_string().is_empty(),
+        "expected .GIT/config checkout to fail closed"
+    );
+    let wt_dotgit = tmp.path().join("wt-dotgit");
+    let wt_dotgit_err = add_detached_worktree_with_committer(
+        &opened,
+        &env,
+        "wt-dotgit",
+        &wt_dotgit,
+        dotgit_commit,
+        &committer,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        !wt_dotgit_err.is_empty(),
+        "expected .GIT/config worktree add to fail closed"
+    );
+    assert!(!wt_dotgit.exists());
+}
+
+#[test]
+fn run_captured_streams_large_stdin_and_stdout_without_pipe_deadlock() {
+    // 512 KiB comfortably exceeds the OS pipe buffer (64 KiB on Linux/macOS).
+    let payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+    let cat_args = vec!["/bin/cat".to_string()];
+    let res = run_captured(&cat_args, None, None, Some(&payload), false);
+    assert_eq!(res.code, 0, "cat failed: {:?}", res.err);
+    assert_eq!(res.stdout, payload);
+    assert!(res.stderr.is_empty());
+
+    // Early-exiting child that ignores large stdin must not hang or fail.
+    let early_args = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "exit 0".to_string(),
+    ];
+    let early = run_captured(&early_args, None, None, Some(&payload), false);
+    assert_eq!(early.code, 0, "early exit failed: {:?}", early.err);
+}
+
+#[test]
+fn inspect_validates_literal_path_readability_and_emits_wt_unreadable() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.name", "Tester"]);
+    run_git(
+        &repo_dir,
+        &["config", "user.email", "tester@example.invalid"],
+    );
+    fs::create_dir_all(repo_dir.join("deep/sub")).unwrap();
+    fs::write(repo_dir.join("content.txt"), "hello\n").unwrap();
+    fs::write(repo_dir.join("other.txt"), "other\n").unwrap();
+    fs::write(repo_dir.join("deep/sub/one.txt"), "tracked\n").unwrap();
+    run_git(
+        &repo_dir,
+        &["add", "content.txt", "other.txt", "deep/sub/one.txt"],
+    );
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+    // 1. Unrelated unreadable directory must not break scoped literal_paths.
+    let unrelated = repo_dir.join("storage/secret");
+    fs::create_dir_all(&unrelated).unwrap();
+    fs::write(unrelated.join("blob"), "hidden\n").unwrap();
+    fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o000)).unwrap();
+    let (clean, _) = status_and_index_audit(&opened, true, Some(&["content.txt"])).unwrap();
+    assert!(clean.is_empty(), "got unexpected changes: {clean:?}");
+
+    // 2. Unreadable parent directory and mode-0444 parent of a requested literal path MUST fail.
+    let hidden = repo_dir.join("hidden");
+    fs::create_dir(&hidden).unwrap();
+    fs::write(hidden.join("precious"), "local\n").unwrap();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+    let err_parent =
+        status_and_index_audit(&opened, false, Some(&["hidden/precious"])).unwrap_err();
+    assert!(
+        err_parent.contains("inspect worktree directories"),
+        "got: {err_parent}"
+    );
+    let err_prefix = status_and_index_audit(&opened, true, Some(&["hidden"])).unwrap_err();
+    assert!(
+        err_prefix.contains("inspect worktree directories"),
+        "got: {err_prefix}"
+    );
+
+    let noexec = repo_dir.join("noexec");
+    fs::create_dir(&noexec).unwrap();
+    fs::write(noexec.join("file.txt"), "data\n").unwrap();
+    fs::set_permissions(&noexec, fs::Permissions::from_mode(0o444)).unwrap();
+    let err_noexec = status_and_index_audit(&opened, true, Some(&["noexec/file.txt"])).unwrap_err();
+    assert!(
+        err_noexec.contains("inspect worktree directories"),
+        "got: {err_noexec}"
+    );
+    fs::set_permissions(&noexec, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir_all(&noexec).unwrap();
+
+    // 3. Ignored unreadable parent is skipped only when include_ignored=false & untracked.
+    fs::create_dir_all(opened.common_dir.join("info")).unwrap();
+    fs::write(opened.common_dir.join("info/exclude"), "hidden/\ndeep/\n").unwrap();
+    let (ign_skip, _) = status_and_index_audit(&opened, false, Some(&["hidden/precious"])).unwrap();
+    assert!(ign_skip.is_empty());
+    let err_ign_inc =
+        status_and_index_audit(&opened, true, Some(&["hidden/precious"])).unwrap_err();
+    assert!(
+        err_ign_inc.contains("inspect worktree directories"),
+        "got: {err_ign_inc}"
+    );
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir_all(&hidden).unwrap();
+
+    // 4. Tracked nested unreadable directory under ignored ancestor MUST fail even when include_ignored=false!
+    let deep_sub = repo_dir.join("deep/sub");
+    fs::set_permissions(&deep_sub, fs::Permissions::from_mode(0o000)).unwrap();
+    let err_deep_file =
+        status_and_index_audit(&opened, false, Some(&["deep/sub/one.txt"])).unwrap_err();
+    assert!(
+        err_deep_file.contains("inspect worktree directories"),
+        "got: {err_deep_file}"
+    );
+    let err_deep_dir = status_and_index_audit(&opened, false, Some(&["deep"])).unwrap_err();
+    assert!(
+        err_deep_dir.contains("inspect worktree directories"),
+        "got: {err_deep_dir}"
+    );
+    fs::set_permissions(&deep_sub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Restore unrelated dir so we can also test full-worktree status with unreadable files.
+    fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir_all(repo_dir.join("storage")).unwrap();
+
+    // 5. Unreadable tracked regular file emits STATUS_WT_UNREADABLE cleanly (both scoped & full)
+    //    alongside other modified, staged, and unreadable untracked files!
+    let content_path = repo_dir.join("content.txt");
+    fs::write(&content_path, "world\n").unwrap(); // same size as "hello\n"
+    run_git(&repo_dir, &["add", "content.txt"]); // staged modification too!
+    fs::set_permissions(&content_path, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::write(repo_dir.join("other.txt"), "dirty-other\n").unwrap();
+    let untracked_secret = repo_dir.join("untracked-secret.txt");
+    fs::write(&untracked_secret, "nope\n").unwrap();
+    fs::set_permissions(&untracked_secret, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let (scoped, _) = status_and_index_audit(&opened, false, Some(&["content.txt"])).unwrap();
+    assert_eq!(scoped.len(), 1, "got: {scoped:?}");
+    assert_eq!(scoped[0].path, "content.txt");
+    assert_ne!(scoped[0].status & STATUS_WT_UNREADABLE, 0);
+    assert_ne!(scoped[0].status & STATUS_INDEX_MODIFIED, 0);
+    assert!(describe_changes(&scoped).contains("unreadable"));
+
+    let (full, _) = status_and_index_audit(&opened, false, None).unwrap();
+    let by_path: BTreeMap<_, _> = full.iter().map(|c| (c.path.as_str(), c.status)).collect();
+    assert_ne!(by_path["content.txt"] & STATUS_WT_UNREADABLE, 0);
+    assert_ne!(by_path["content.txt"] & STATUS_INDEX_MODIFIED, 0);
+    assert_ne!(by_path["other.txt"] & STATUS_WT_MODIFIED, 0);
+    assert_ne!(by_path["untracked-secret.txt"] & STATUS_WT_NEW, 0);
+    assert_ne!(by_path["untracked-secret.txt"] & STATUS_WT_UNREADABLE, 0);
+
+    // Cleanup permissions so TempDir removes cleanly.
+    fs::set_permissions(&content_path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&untracked_secret, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[test]
+fn add_attached_worktree_writes_initial_head_reflog_respecting_log_all_ref_updates() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.name", "Reflog Tester"]);
+    run_git(
+        &repo_dir,
+        &["config", "user.email", "reflog@example.invalid"],
+    );
+    fs::write(repo_dir.join("a.txt"), "hello\n").unwrap();
+    run_git(&repo_dir, &["add", "a.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+    run_git(&repo_dir, &["branch", "b1"]);
+    run_git(&repo_dir, &["branch", "b2"]);
+    let tip = run_git(&repo_dir, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    let env = clean_env(tmp.path());
+
+    // 1. Default (core.logAllRefUpdates unset -> enabled for non-bare worktree): logs/HEAD written.
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let wt1 = tmp.path().join("wt1");
+    add_attached_worktree(&opened, &env, "wt1", &wt1, "refs/heads/b1").unwrap();
+    let head_log1 = opened.common_dir.join("worktrees/wt1/logs/HEAD");
+    assert!(head_log1.is_file(), "expected initial logs/HEAD reflog");
+    let log_text = fs::read_to_string(&head_log1).unwrap();
+    assert!(log_text.contains(&tip), "log missing tip: {log_text}");
+    assert!(
+        log_text.contains("Reflog Tester <reflog@example.invalid>"),
+        "log missing actor: {log_text}"
+    );
+    let git_reflog = run_git(&wt1, &["reflog", "show", "HEAD"]);
+    assert!(
+        git_reflog.contains("HEAD@{0}"),
+        "git reflog could not parse initial HEAD reflog: {git_reflog}"
+    );
+
+    // 2. core.logAllRefUpdates = false -> logs/HEAD MUST NOT be created.
+    run_git(&repo_dir, &["config", "core.logAllRefUpdates", "false"]);
+    let opened_no_log = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let wt2 = tmp.path().join("wt2");
+    add_attached_worktree(&opened_no_log, &env, "wt2", &wt2, "refs/heads/b2").unwrap();
+    assert!(
+        !opened_no_log
+            .common_dir
+            .join("worktrees/wt2/logs/HEAD")
+            .exists(),
+        "logs/HEAD must not be created when core.logAllRefUpdates=false"
+    );
+}
+
+#[test]
+fn store_committed_topics_filters_prefix_and_store_artifacts_rejects_batch_duplicates() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.name", "Tester"]);
+    run_git(
+        &repo_dir,
+        &["config", "user.email", "tester@example.invalid"],
+    );
+    fs::write(repo_dir.join("README.md"), "hi\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let mut store =
+        TaskStore::init(&opened, &env, "TASKS", Some("main"), &test_sig_env(), false).unwrap();
+
+    // Commit a real TASKS-1 ticket plus foreign-prefix files (including invalid UTF-8!).
+    store
+        .commit_changes(
+            &[
+                (
+                    "TASKS-1 Real.md",
+                    b"# TASKS-1: Real\n\nStatus: active\nTopic: real-topic\n\n## Description\n\nBody.\n",
+                ),
+                (
+                    "OTHER-1 Foreign.md",
+                    b"# OTHER-1: Foreign\n\nStatus: active\nTopic: foreign-topic\n\n## Description\n\nBody.\n",
+                ),
+                ("OTHER-2 InvalidUtf8.md", b"\xff\xfeTopic: bad\n"),
+                (
+                    "archive/0/OTHER-3 Archived.md",
+                    b"# OTHER-3: Archived\n\nStatus: done\nTopic: foreign-archived\n",
+                ),
+            ],
+            &[],
+            "add mixed prefix files",
+            &test_sig_env(),
+        )
+        .unwrap();
+
+    // 1. committed_topics must filter strictly by self.config.prefix ("TASKS").
+    let topics = store.committed_topics().unwrap();
+    assert_eq!(topics.len(), 1, "unexpected topics: {topics:?}");
+    assert_eq!(
+        topics.get("real-topic").map(String::as_str),
+        Some("TASKS-1")
+    );
+
+    // 2. store_artifacts must reject duplicate filenames within a single batch before committing.
+    let task = store.read(1).unwrap();
+    let head_before = store.head_id;
+    let dup_err = store
+        .store_artifacts(
+            &task,
+            &[
+                ("report.txt".to_string(), b"first".to_vec()),
+                ("report.txt".to_string(), b"second".to_vec()),
+            ],
+            &test_sig_env(),
+        )
+        .unwrap_err();
+    assert!(
+        dup_err.contains("duplicate artifact name"),
+        "expected duplicate artifact error, got: {dup_err}"
+    );
+    assert_eq!(store.head_id, head_before);
+    assert!(store.artifacts(&task).unwrap().is_empty());
 }

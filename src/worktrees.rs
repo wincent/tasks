@@ -1,8 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gix::attrs;
 use gix::bstr::{BStr, BString, ByteSlice};
@@ -14,7 +17,11 @@ use crate::discovery::{
     ConfigRecord, DiscoveryEnv, OpenedRepository, lexically_clean, parse_git_bool,
     prospective_worktree_config,
 };
-use crate::safe_fs::{MAX_COMMONDIR_BYTES, SafeFsError, read_bounded_regular_file};
+use crate::safe_fs::{
+    MAX_COMMONDIR_BYTES, SafeFsError, ensure_worktree_empty_dir, read_bounded_regular_file,
+    validate_worktree_rel_path, write_worktree_file, write_worktree_symlink,
+};
+use crate::transactions::local_offset_minutes;
 
 /// Linked worktree registration metadata, mirroring `git.Worktree` in Go.
 /// Invalid registrations remain visible with `invalid_reason` populated and are
@@ -109,27 +116,33 @@ fn inspect_worktree_registration(wt_admin: &Path) -> (PathBuf, Option<String>) {
             );
         }
     };
-    let raw_str = match std::str::from_utf8(&raw_bytes) {
-        Ok(s) => s.trim_end_matches(&['\r', '\n'][..]),
-        Err(_) => {
-            return (
-                wt_admin.to_path_buf(),
-                Some("gitdir file is not valid UTF-8".to_string()),
-            );
+    let mut trimmed = raw_bytes.as_slice();
+    while let Some((&last, rest)) = trimmed.split_last() {
+        if last == b'\r' || last == b'\n' {
+            trimmed = rest;
+        } else {
+            break;
         }
-    };
-    if raw_str.is_empty() {
+    }
+    if trimmed.is_empty() {
         return (
             wt_admin.to_path_buf(),
             Some("gitdir file is empty".to_string()),
         );
     }
-    let dot_git = if Path::new(raw_str).is_absolute() {
-        lexically_clean(Path::new(raw_str))
+    if trimmed.contains(&0) {
+        return (
+            wt_admin.to_path_buf(),
+            Some("gitdir file contains NUL byte".to_string()),
+        );
+    }
+    let raw_path = Path::new(OsStr::from_bytes(trimmed));
+    let dot_git = if raw_path.is_absolute() {
+        lexically_clean(raw_path)
     } else {
-        lexically_clean(&wt_admin.join(raw_str))
+        lexically_clean(&wt_admin.join(raw_path))
     };
-    let checkout_path = if dot_git.file_name().and_then(|n| n.to_str()) == Some(".git") {
+    let checkout_path = if dot_git.file_name() == Some(OsStr::new(".git")) {
         dot_git.parent().unwrap_or(&dot_git).to_path_buf()
     } else {
         dot_git.clone()
@@ -283,12 +296,13 @@ pub fn preflight_worktree_tree(
 
     let objects = &repo.objects;
     for entry in index.entries() {
+        let rela_path = entry.path(&index);
+        validate_worktree_rel_path(rela_path.as_bytes())?;
         let mode = entry.mode;
         if mode != gix::index::entry::Mode::FILE && mode != gix::index::entry::Mode::FILE_EXECUTABLE
         {
             continue;
         }
-        let rela_path = entry.path(&index);
         let platform = attr_stack
             .at_entry(rela_path, Some(EntryKind::Blob.into()), objects)
             .map_err(|e| format!("preflight attributes for '{}': {e}", rela_path))?;
@@ -447,21 +461,12 @@ pub fn add_detached_worktree_with_committer(
 
     write_new_file(&wt_admin.join("commondir"), b"../..\n").map_err(retain)?;
     let dot_git = abs_dest.join(".git");
-    write_new_file(
-        &wt_admin.join("gitdir"),
-        format!("{}\n", dot_git.display()).as_bytes(),
-    )
-    .map_err(retain)?;
-    write_new_file(
-        &dot_git,
-        format!("gitdir: {}\n", wt_admin.display()).as_bytes(),
-    )
-    .map_err(retain)?;
+    write_new_file(&wt_admin.join("gitdir"), &format_path_line(b"", &dot_git)).map_err(retain)?;
+    write_new_file(&dot_git, &format_path_line(b"gitdir: ", &wt_admin)).map_err(retain)?;
     write_new_file(&wt_admin.join("HEAD"), format!("{revision}\n").as_bytes()).map_err(retain)?;
 
     // Write HEAD reflog using the EXPLICIT admitted committer if logAllRefUpdates permits.
-    let log_ref_updates = last_bool_config(&frozen_config, "core.logallrefupdates").unwrap_or(true);
-    if log_ref_updates {
+    if log_all_ref_updates_enabled(&frozen_config) {
         let logs_dir = wt_admin.join("logs");
         fs::create_dir_all(&logs_dir).map_err(|e| retain(e.to_string()))?;
         let zero = opened.repo.object_hash().null();
@@ -550,18 +555,25 @@ pub fn add_attached_worktree(
 
     write_new_file(&wt_admin.join("commondir"), b"../..\n")?;
     let dot_git = abs_dest.join(".git");
-    write_new_file(
-        &wt_admin.join("gitdir"),
-        format!("{}\n", dot_git.display()).as_bytes(),
-    )?;
-    write_new_file(
-        &dot_git,
-        format!("gitdir: {}\n", wt_admin.display()).as_bytes(),
-    )?;
+    write_new_file(&wt_admin.join("gitdir"), &format_path_line(b"", &dot_git))?;
+    write_new_file(&dot_git, &format_path_line(b"gitdir: ", &wt_admin))?;
     write_new_file(
         &wt_admin.join("HEAD"),
         format!("ref: {branch}\n").as_bytes(),
     )?;
+
+    if log_all_ref_updates_enabled(&frozen_config) {
+        let logs_dir = wt_admin.join("logs");
+        fs::create_dir_all(&logs_dir).map_err(|e| format!("create worktree logs dir: {e}"))?;
+        let zero = opened.repo.object_hash().null();
+        let actor = reflog_actor_from_records(&frozen_config);
+        let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+        let line = format!(
+            "{zero} {commit_id} {}\tcheckout: moving from {short_branch} to {short_branch}\n",
+            actor.format_reflog_actor()
+        );
+        write_new_file(&logs_dir.join("HEAD"), line.as_bytes())?;
+    }
 
     materialize_worktree_with_frozen_config(
         &opened.repo,
@@ -642,21 +654,16 @@ fn materialize_worktree_with_frozen_config(
         let mode = entry.mode;
         let id = entry.id;
         let rela_path: BString = entry.path(&index).to_owned();
-        let rel_os = gix::path::from_bstr(rela_path.as_bstr())
-            .map_err(|e| format!("invalid path '{}': {e}", rela_path))?;
-        let target_path = dest.join(rel_os.as_ref());
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create parent dir: {e}"))?;
+        if mode == gix::index::entry::Mode::COMMIT {
+            ensure_worktree_empty_dir(dest, rela_path.as_bytes(), false)?;
+            continue;
         }
         let blob = source_repo
             .find_blob(id)
             .map_err(|e| format!("read blob '{}': {e}", rela_path))?;
 
         if mode == gix::index::entry::Mode::SYMLINK && symlinks {
-            let link_target = gix::path::from_bstr(blob.data.as_bstr())
-                .map_err(|e| format!("invalid symlink target '{}': {e}", rela_path))?;
-            std::os::unix::fs::symlink(link_target.as_ref(), &target_path)
-                .map_err(|e| format!("create symlink '{}': {e}", rela_path))?;
+            write_worktree_symlink(dest, rela_path.as_bytes(), &blob.data, false)?;
         } else {
             buf.clear();
             let converted = pipeline
@@ -695,19 +702,12 @@ fn materialize_worktree_with_frozen_config(
                     return Err(format!("unexpected delayed filter for '{}'", rela_path));
                 }
             }
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target_path)
-                .map_err(|e| format!("create '{}': {e}", rela_path))?;
-            file.write_all(&buf)
-                .map_err(|e| format!("write '{}': {e}", rela_path))?;
-            if filemode && mode == gix::index::entry::Mode::FILE_EXECUTABLE {
-                use std::os::unix::fs::PermissionsExt;
-                let perms = fs::Permissions::from_mode(0o755);
-                file.set_permissions(perms)
-                    .map_err(|e| format!("chmod '{}': {e}", rela_path))?;
-            }
+            let perm = if filemode && mode == gix::index::entry::Mode::FILE_EXECUTABLE {
+                Some(0o755)
+            } else {
+                None
+            };
+            write_worktree_file(dest, rela_path.as_bytes(), &buf, false, perm)?;
         }
     }
 
@@ -718,6 +718,15 @@ fn materialize_worktree_with_frozen_config(
         .write(Default::default(), Default::default())
         .map_err(|e| format!("write worktree index: {e}"))?;
     Ok(())
+}
+
+fn format_path_line(prefix: &[u8], path: &Path) -> Vec<u8> {
+    let raw = path.as_os_str().as_bytes();
+    let mut out = Vec::with_capacity(prefix.len() + raw.len() + 1);
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(raw);
+    out.push(b'\n');
+    out
 }
 
 fn write_new_file(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -731,6 +740,69 @@ fn write_new_file(path: &Path, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn log_all_ref_updates_enabled(records: &[ConfigRecord]) -> bool {
+    let mut result = true;
+    for rec in records {
+        if rec.key == "core.logallrefupdates" {
+            match rec
+                .value
+                .as_deref()
+                .map(|v| v.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("always" | "normal") => result = true,
+                _ => {
+                    if let Ok(b) = parse_git_bool(rec.value.as_deref()) {
+                        result = b;
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+fn reflog_actor_from_records(records: &[ConfigRecord]) -> ActorSignature {
+    let mut user_name: Option<String> = None;
+    let mut user_email: Option<String> = None;
+    let mut committer_name: Option<String> = None;
+    let mut committer_email: Option<String> = None;
+    for rec in records {
+        match rec.key.as_str() {
+            "user.name" => user_name = rec.value.clone(),
+            "user.email" => user_email = rec.value.clone(),
+            "committer.name" => committer_name = rec.value.clone(),
+            "committer.email" => committer_email = rec.value.clone(),
+            _ => {}
+        }
+    }
+    let unix_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let offset_minutes = local_offset_minutes(unix_seconds);
+    let candidate = ActorSignature {
+        name: committer_name
+            .or(user_name)
+            .unwrap_or_else(|| "tasks".to_string()),
+        email: committer_email
+            .or(user_email)
+            .unwrap_or_else(|| "tasks@localhost".to_string()),
+        unix_seconds,
+        offset_minutes,
+    };
+    if candidate.validate().is_ok() {
+        candidate
+    } else {
+        ActorSignature {
+            name: "tasks".to_string(),
+            email: "tasks@localhost".to_string(),
+            unix_seconds,
+            offset_minutes,
+        }
+    }
+}
+
 fn last_bool_config(records: &[ConfigRecord], key: &str) -> Option<bool> {
     let mut result = None;
     for rec in records {
@@ -741,4 +813,50 @@ fn last_bool_config(records: &[ConfigRecord], key: &str) -> Option<bool> {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery::ConfigScope;
+
+    #[test]
+    fn format_path_line_preserves_raw_non_utf8_bytes() {
+        let raw_bytes = b"/tmp/wt-\xff-\xfe/checkout/.git";
+        let path = Path::new(OsStr::from_bytes(raw_bytes));
+        let gitdir_line = format_path_line(b"", path);
+        assert_eq!(gitdir_line, b"/tmp/wt-\xff-\xfe/checkout/.git\n");
+        let dot_git_line = format_path_line(b"gitdir: ", path);
+        assert_eq!(dot_git_line, b"gitdir: /tmp/wt-\xff-\xfe/checkout/.git\n");
+    }
+
+    #[test]
+    fn inspect_worktree_registration_preserves_non_utf8_gitdir_bytes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let wt_admin = tmp.path().join("wt");
+        fs::create_dir(&wt_admin).unwrap();
+        let raw_target = b"/nonexistent/wt-\xff-\xfe/.git\n";
+        fs::write(wt_admin.join("gitdir"), raw_target).unwrap();
+        let (path, reason) = inspect_worktree_registration(&wt_admin);
+        assert_eq!(path.as_os_str().as_bytes(), b"/nonexistent/wt-\xff-\xfe");
+        assert_eq!(
+            reason.as_deref(),
+            Some("worktree checkout directory is missing")
+        );
+    }
+
+    #[test]
+    fn log_all_ref_updates_parses_git_values() {
+        let rec = |v: &str| ConfigRecord {
+            key: "core.logallrefupdates".to_string(),
+            value: Some(v.to_string()),
+            origin: None,
+            scope: ConfigScope::Local,
+        };
+        assert!(log_all_ref_updates_enabled(&[]));
+        assert!(!log_all_ref_updates_enabled(&[rec("false")]));
+        assert!(log_all_ref_updates_enabled(&[rec("false"), rec("always")]));
+        assert!(log_all_ref_updates_enabled(&[rec("false"), rec("normal")]));
+        assert!(!log_all_ref_updates_enabled(&[rec("always"), rec("0")]));
+    }
 }

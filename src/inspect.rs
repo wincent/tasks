@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -14,7 +14,7 @@ use crate::discovery::{
     DiscoveryEnv, OpenHooks, OpenedRepository, lexically_clean, open_fail_closed,
 };
 use crate::history::TreeEntry;
-use crate::safe_fs::FileIdentity;
+use crate::safe_fs::{FileIdentity, SafeFsError, open_regular_file};
 use crate::transactions::validate_index_format_file;
 use crate::worktrees::{configured_external_filters, list_worktrees};
 
@@ -340,6 +340,26 @@ pub fn describe_changes(changes: &[StatusChange]) -> String {
     parts.join("; ")
 }
 
+fn collect_tracked_dirs(index: &gix::index::State) -> HashSet<PathBuf> {
+    let mut tracked_dirs: HashSet<PathBuf> = HashSet::new();
+    for entry in index.entries() {
+        let p = entry.path(index);
+        if let Ok(rel) = gix::path::from_bstr(p) {
+            let mut cur = rel.parent();
+            while let Some(parent) = cur {
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                if !tracked_dirs.insert(parent.to_path_buf()) {
+                    break;
+                }
+                cur = parent.parent();
+            }
+        }
+    }
+    tracked_dirs
+}
+
 /// Fail-closed check that every relevant directory in the worktree is readable
 /// and traversable (never silently skipping `chmod 000` directories like `gix-dir`
 /// or `libgit2` status can do!). Ignored untracked directories are skipped unless
@@ -353,24 +373,11 @@ pub fn check_readable_directories(
         .work_dir
         .as_deref()
         .ok_or_else(|| "inspect worktree directories: bare repository".to_string())?;
-    let mut tracked_dirs: HashSet<PathBuf> = HashSet::new();
-    if !include_ignored {
-        for entry in index.entries() {
-            let p = entry.path(index);
-            if let Ok(rel) = gix::path::from_bstr(p) {
-                let mut cur = rel.parent();
-                while let Some(parent) = cur {
-                    if parent.as_os_str().is_empty() {
-                        break;
-                    }
-                    if !tracked_dirs.insert(parent.to_path_buf()) {
-                        break;
-                    }
-                    cur = parent.parent();
-                }
-            }
-        }
-    }
+    let tracked_dirs = if include_ignored {
+        HashSet::new()
+    } else {
+        collect_tracked_dirs(index)
+    };
     let mut excludes = opened
         .repo
         .excludes(
@@ -381,6 +388,7 @@ pub fn check_readable_directories(
         .map_err(|e| format!("load ignore rules: {e}"))?
         .detach();
 
+    let mut visited = HashSet::new();
     visit_readable_dir(
         workdir,
         Path::new(""),
@@ -388,7 +396,145 @@ pub fn check_readable_directories(
         &mut excludes,
         &opened.repo.objects,
         include_ignored,
+        &mut visited,
     )
+}
+
+/// Fail-closed readability check scoped to `literal_paths`: validates the worktree
+/// root, every existing ancestor directory of each requested literal path, and the
+/// subtree under any requested literal path that is itself a directory. Unrelated
+/// directories outside `literal_paths` are not touched. Ignored untracked directories
+/// are skipped only when `include_ignored` is false and nothing under them is tracked.
+pub fn check_readable_path_directories(
+    opened: &OpenedRepository,
+    index: &gix::index::State,
+    literal_paths: &[&str],
+    include_ignored: bool,
+) -> Result<(), String> {
+    let workdir = opened
+        .work_dir
+        .as_deref()
+        .ok_or_else(|| "inspect worktree directories: bare repository".to_string())?;
+    open_dir_checked(workdir, false)?;
+
+    let tracked_dirs = if include_ignored {
+        HashSet::new()
+    } else {
+        collect_tracked_dirs(index)
+    };
+    let mut excludes = opened
+        .repo
+        .excludes(
+            index,
+            None,
+            gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+        )
+        .map_err(|e| format!("load ignore rules: {e}"))?
+        .detach();
+
+    let mut checked_ancestors: HashMap<PathBuf, bool> = HashMap::new();
+    let mut visited_subtrees: HashSet<PathBuf> = HashSet::new();
+
+    for &p in literal_paths {
+        let mut skipped = false;
+        let bytes = p.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'/' {
+                let dir_rel = PathBuf::from(&p[..i]);
+                if let Some(&ok) = checked_ancestors.get(&dir_rel) {
+                    if !ok {
+                        skipped = true;
+                        break;
+                    }
+                } else {
+                    let full = workdir.join(&dir_rel);
+                    let meta = match fs::symlink_metadata(&full) {
+                        Ok(m) => m,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            checked_ancestors.insert(dir_rel, false);
+                            skipped = true;
+                            break;
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "inspect worktree directories: {}: {e}",
+                                full.display()
+                            ));
+                        }
+                    };
+                    if !meta.file_type().is_dir() {
+                        checked_ancestors.insert(dir_rel, false);
+                        skipped = true;
+                        break;
+                    }
+                    if !include_ignored && !tracked_dirs.contains(&dir_rel) {
+                        let bpath = gix::path::os_str_into_bstr(dir_rel.as_os_str())
+                            .map_err(|e| format!("inspect worktree directories: {e}"))?;
+                        let platform = excludes
+                            .at_path(
+                                bpath,
+                                Some(gix::index::entry::Mode::DIR),
+                                &opened.repo.objects,
+                            )
+                            .map_err(|e| format!("check directory ignore rules: {e}"))?;
+                        if platform.is_excluded() {
+                            checked_ancestors.insert(dir_rel, false);
+                            skipped = true;
+                            break;
+                        }
+                    }
+                    open_dir_checked(&full, true)?;
+                    checked_ancestors.insert(dir_rel, true);
+                }
+            }
+            i += 1;
+        }
+        if skipped {
+            continue;
+        }
+
+        let target_rel = PathBuf::from(p);
+        let full = workdir.join(&target_rel);
+        let meta = match fs::symlink_metadata(&full) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "inspect worktree directories: {}: {e}",
+                    full.display()
+                ));
+            }
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        if !include_ignored && !tracked_dirs.contains(&target_rel) {
+            let bpath = gix::path::os_str_into_bstr(target_rel.as_os_str())
+                .map_err(|e| format!("inspect worktree directories: {e}"))?;
+            let platform = excludes
+                .at_path(
+                    bpath,
+                    Some(gix::index::entry::Mode::DIR),
+                    &opened.repo.objects,
+                )
+                .map_err(|e| format!("check directory ignore rules: {e}"))?;
+            if platform.is_excluded() {
+                continue;
+            }
+        }
+        visit_readable_dir(
+            workdir,
+            &target_rel,
+            &tracked_dirs,
+            &mut excludes,
+            &opened.repo.objects,
+            include_ignored,
+            &mut visited_subtrees,
+        )?;
+    }
+
+    Ok(())
 }
 
 fn open_dir_checked(path: &Path, no_follow: bool) -> Result<(), String> {
@@ -422,7 +568,11 @@ fn visit_readable_dir(
     excludes: &mut gix::worktree::Stack,
     objects: &impl gix::objs::Find,
     include_ignored: bool,
+    visited: &mut HashSet<PathBuf>,
 ) -> Result<(), String> {
+    if !visited.insert(rel.to_path_buf()) {
+        return Ok(());
+    }
     let full = if rel.as_os_str().is_empty() {
         root.to_path_buf()
     } else {
@@ -464,13 +614,23 @@ fn visit_readable_dir(
             excludes,
             objects,
             include_ignored,
+            visited,
         )?;
     }
     Ok(())
 }
 
-/// Inspect worktree status (staged, unstaged, conflicted, untracked, and
-/// optionally ignored) + index flag audit in one pass using `gix::Repository::status`.
+fn matches_literal_paths(path: &str, literal_paths: Option<&[&str]>) -> bool {
+    match literal_paths {
+        Some(exact) => exact.iter().any(|&w| {
+            w == path || (path.starts_with(w) && path.as_bytes().get(w.len()) == Some(&b'/'))
+        }),
+        None => true,
+    }
+}
+
+/// Inspect worktree status (staged, unstaged, conflicted, untracked, unreadable,
+/// and optionally ignored) + index flag audit in one pass using `gix::Repository::status`.
 /// Enforces fail-closed unreadable directory checks and refuses external clean
 /// filters before `gix-status` can execute them.
 pub fn status_and_index_audit(
@@ -484,7 +644,7 @@ pub fn status_and_index_audit(
         }
     }
     validate_index_format_file(&opened.repo.index_path())?;
-    let index = opened
+    let mut index = opened
         .repo
         .open_index()
         .map_err(|e| format!("open index: {e}"))?;
@@ -502,13 +662,23 @@ pub fn status_and_index_audit(
         }
     }
 
-    // ADR-0008: Fail closed on unreadable worktree directories before status scan.
-    if literal_paths.is_none() {
-        check_readable_directories(opened, &index, include_ignored)?;
+    // ADR-0008: Fail closed on unreadable worktree directories before status scan
+    // (both for full scans and for `literal_paths` prefixes).
+    match literal_paths {
+        None => check_readable_directories(opened, &index, include_ignored)?,
+        Some(paths) => check_readable_path_directories(opened, &index, paths, include_ignored)?,
+    }
+    if literal_paths.is_some_and(<[&str]>::is_empty) {
+        return Ok((Vec::new(), audit));
     }
 
+    let workdir = opened
+        .work_dir
+        .as_deref()
+        .ok_or_else(|| "inspect worktree directories: bare repository".to_string())?;
+
     // ADR-0008: `gix::Repository::status` checks worktree `.gitattributes` and runs
-    // `gix-filter`'s clean pipeline; preflight with WorktreeThenIdMappingIfNotSkipped
+    // `gix-filter`'s clean pipeline; preflight with WorktreeThenIdMapping
     // and fail closed on any attribute error so uncommitted `.gitattributes` cannot bypass!
     let ext_filters = configured_external_filters(&opened.effective_records);
     if !ext_filters.is_empty() {
@@ -547,7 +717,48 @@ pub fn status_and_index_audit(
         }
     }
 
-    let platform = opened
+    // Detect unreadable tracked regular files in scope so we emit STATUS_WT_UNREADABLE
+    // cleanly rather than letting `gix-status` abort on PermissionDenied or skip them
+    // when `core.trustctime=false`.
+    let mut by_path: BTreeMap<String, u32> = BTreeMap::new();
+    let mut unreadable_indices: Vec<usize> = Vec::new();
+    for (idx, entry) in index.entries().iter().enumerate() {
+        if entry.stage() != gix::index::entry::Stage::Unconflicted {
+            continue;
+        }
+        if entry
+            .flags
+            .intersects(Flags::SKIP_WORKTREE | Flags::ASSUME_VALID)
+        {
+            continue;
+        }
+        if entry.mode != gix::index::entry::Mode::FILE
+            && entry.mode != gix::index::entry::Mode::FILE_EXECUTABLE
+        {
+            continue;
+        }
+        let raw_path = entry.path(&index);
+        let path_str = raw_path.to_str_lossy();
+        if !matches_literal_paths(&path_str, literal_paths) {
+            continue;
+        }
+        let Ok(rel) = gix::path::from_bstr(raw_path) else {
+            continue;
+        };
+        let full = workdir.join(rel.as_ref());
+        match open_regular_file(&full, true) {
+            Ok(_) | Err(SafeFsError::NotFound) | Err(SafeFsError::NotRegularFile) => {}
+            Err(SafeFsError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                *by_path.entry(path_str.into_owned()).or_default() |= STATUS_WT_UNREADABLE;
+                unreadable_indices.push(idx);
+            }
+            Err(e) => {
+                return Err(format!("inspect worktree file {}: {e}", full.display()));
+            }
+        }
+    }
+
+    let mut platform = opened
         .repo
         .status(gix::progress::Discard)
         .map_err(|e| format!("init status: {e}"))?
@@ -561,6 +772,14 @@ pub fn status_and_index_audit(
         })
         .index_worktree_rewrites(None);
 
+    if !unreadable_indices.is_empty() {
+        let entries = index.entries_mut();
+        for idx in unreadable_indices {
+            entries[idx].flags |= Flags::ASSUME_VALID;
+        }
+        platform = platform.index(gix::worktree::IndexPersistedOrInMemory::InMemory(index));
+    }
+
     let patterns: Vec<BString> = match literal_paths {
         Some(paths) => paths
             .iter()
@@ -573,7 +792,6 @@ pub fn status_and_index_audit(
         .into_iter(patterns)
         .map_err(|e| format!("run status: {e}"))?;
 
-    let mut by_path: BTreeMap<String, u32> = BTreeMap::new();
     for item in iter {
         let item = item.map_err(|e| format!("iterate status: {e}"))?;
         match item {
@@ -637,7 +855,7 @@ pub fn status_and_index_audit(
                 }
                 IwItem::DirectoryContents { entry, .. } => {
                     use gix::dir::entry::Status as DirStatus;
-                    let bit = match entry.status {
+                    let mut bit = match entry.status {
                         DirStatus::Untracked => STATUS_WT_NEW,
                         DirStatus::Ignored(_) => {
                             if include_ignored {
@@ -649,6 +867,14 @@ pub fn status_and_index_audit(
                         DirStatus::Tracked | DirStatus::Pruned => 0,
                     };
                     if bit != 0 {
+                        if let Ok(rel) = gix::path::from_bstr(entry.rela_path.as_bstr()) {
+                            let full = workdir.join(rel.as_ref());
+                            if let Err(SafeFsError::Io(e)) = open_regular_file(&full, true) {
+                                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                                    bit |= STATUS_WT_UNREADABLE;
+                                }
+                            }
+                        }
                         *by_path
                             .entry(entry.rela_path.to_str_lossy().into_owned())
                             .or_default() |= bit;
@@ -666,12 +892,7 @@ pub fn status_and_index_audit(
     // Filter to exact literal paths when requested (matching `filterChangesByLiteralPaths`).
     let mut changes: Vec<StatusChange> = by_path
         .into_iter()
-        .filter(|(p, _)| match literal_paths {
-            Some(exact) => exact
-                .iter()
-                .any(|&w| w == p || p.starts_with(&format!("{w}/"))),
-            None => true,
-        })
+        .filter(|(p, _)| matches_literal_paths(p, literal_paths))
         .map(|(path, status)| StatusChange { path, status })
         .collect();
     changes.sort_by(|a, b| a.path.cmp(&b.path));

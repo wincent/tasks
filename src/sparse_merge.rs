@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -15,7 +15,11 @@ use gix::prelude::Write as ObjWrite;
 use gix::worktree::stack::state::attributes::Source as AttrSource;
 
 use crate::discovery::{ConfigRecord, OpenedRepository, parse_git_bool};
-use crate::safe_fs::{MAX_CONFIG_BYTES, SafeFsError, open_regular_file, read_bounded_regular_file};
+use crate::safe_fs::{
+    MAX_CONFIG_BYTES, SafeFsError, check_no_symlinked_parents, ensure_worktree_empty_dir,
+    open_regular_file, read_bounded_regular_file, remove_worktree_entry,
+    validate_worktree_rel_path, write_worktree_file, write_worktree_symlink,
+};
 use crate::transactions::validate_index_format_file;
 use crate::worktrees::{configured_external_filters, safe_filter_options_from_records};
 
@@ -54,6 +58,7 @@ impl std::error::Error for SparseMergeError {}
 
 #[derive(Debug, Clone)]
 struct EntrySnap {
+    stat: Stat,
     id: gix::ObjectId,
     mode: Mode,
     flags: Flags,
@@ -157,6 +162,7 @@ fn index_to_map(index: &gix::index::State) -> BTreeMap<BString, EntrySnap> {
         map.insert(
             path,
             EntrySnap {
+                stat: entry.stat,
                 id: entry.id,
                 mode: entry.mode,
                 flags: entry.flags,
@@ -749,6 +755,7 @@ fn plan_sparse_transition(
         if !changed && !transition {
             continue;
         }
+        validate_worktree_rel_path(path.as_bytes()).map_err(SparseMergeError::Other)?;
 
         // Check staged conflict on changed/transitioning paths for checkout too.
         let staged_conflict = match (b, c) {
@@ -860,6 +867,20 @@ fn plan_sparse_transition(
         }
     }
 
+    // Refuse symlinked (or non-directory) parent components for any planned
+    // filesystem operation unless that exact prefix is scheduled for deletion
+    // in step 1.
+    let scheduled_deletes: HashSet<&[u8]> = plan
+        .updates
+        .iter()
+        .filter(|u| u.omitted || !u.has_next)
+        .map(|u| u.path.as_bytes())
+        .collect();
+    for u in &plan.updates {
+        check_no_symlinked_parents(workdir, u.path.as_bytes(), &scheduled_deletes)
+            .map_err(SparseMergeError::Other)?;
+    }
+
     Ok(plan)
 }
 
@@ -920,6 +941,17 @@ fn check_worktree_path_clean(
             path
         )));
     };
+
+    if entry.mode == Mode::COMMIT && meta.file_type().is_dir() {
+        let mut rd = fs::read_dir(&full).map_err(|e| SparseMergeError::Other(e.to_string()))?;
+        if rd.next().is_some() {
+            return Err(SparseMergeError::DirtyWorktree(format!(
+                "checkout would overwrite non-empty submodule directory \"{}\"",
+                path
+            )));
+        }
+        return Ok(true);
+    }
 
     if entry.mode == Mode::SYMLINK && meta.file_type().is_symlink() {
         let target = fs::read_link(&full).map_err(|e| SparseMergeError::Other(e.to_string()))?;
@@ -1061,12 +1093,12 @@ fn apply_sparse_plan(
         .collect();
     for path in &plan.selected {
         if omitted_set.contains(path.as_bstr()) {
-            let rel = gix::path::from_bstr(path.as_bstr())
-                .map_err(|e| SparseMergeError::Other(e.to_string()))?;
-            let full = workdir.join(rel.as_ref());
-            if fs::symlink_metadata(&full).is_ok() {
-                fs::remove_file(&full).map_err(|e| SparseMergeError::Other(e.to_string()))?;
-                prune_empty_parents(workdir, full.parent());
+            let removed =
+                remove_worktree_entry(workdir, path.as_bytes()).map_err(SparseMergeError::Other)?;
+            if removed {
+                let rel = gix::path::from_bstr(path.as_bstr())
+                    .map_err(|e| SparseMergeError::Other(e.to_string()))?;
+                prune_empty_parents(workdir, workdir.join(rel.as_ref()).parent());
             }
         }
     }
@@ -1080,22 +1112,18 @@ fn apply_sparse_plan(
         let Some(target) = after_map.get(path) else {
             continue;
         };
-        let rel = gix::path::from_bstr(path.as_bstr())
-            .map_err(|e| SparseMergeError::Other(e.to_string()))?;
-        let full = workdir.join(rel.as_ref());
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).map_err(|e| SparseMergeError::Other(e.to_string()))?;
+        if target.mode == Mode::COMMIT {
+            ensure_worktree_empty_dir(workdir, path.as_bytes(), true)
+                .map_err(SparseMergeError::Other)?;
+            continue;
         }
         let blob = opened
             .repo
             .find_blob(target.id)
             .map_err(|e| SparseMergeError::Other(e.to_string()))?;
         if target.mode == Mode::SYMLINK && symlinks {
-            let _ = fs::remove_file(&full);
-            let link_target = gix::path::from_bstr(blob.data.as_bstr())
-                .map_err(|e| SparseMergeError::Other(e.to_string()))?;
-            std::os::unix::fs::symlink(link_target.as_ref(), &full)
-                .map_err(|e| SparseMergeError::Other(e.to_string()))?;
+            write_worktree_symlink(workdir, path.as_bytes(), &blob.data, true)
+                .map_err(SparseMergeError::Other)?;
         } else {
             buf.clear();
             let converted = pipeline
@@ -1140,28 +1168,22 @@ fn apply_sparse_plan(
                     )));
                 }
             }
-            let _ = fs::remove_file(&full);
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&full)
-                .map_err(|e| SparseMergeError::Other(e.to_string()))?;
-            f.write_all(&buf)
-                .map_err(|e| SparseMergeError::Other(e.to_string()))?;
-            if filemode {
-                use std::os::unix::fs::PermissionsExt;
-                let perm_mode = if target.mode == Mode::FILE_EXECUTABLE {
+            let perm = if filemode {
+                Some(if target.mode == Mode::FILE_EXECUTABLE {
                     0o755
                 } else {
                     0o644
-                };
-                f.set_permissions(fs::Permissions::from_mode(perm_mode))
-                    .map_err(|e| SparseMergeError::Other(e.to_string()))?;
-            }
+                })
+            } else {
+                None
+            };
+            write_worktree_file(workdir, path.as_bytes(), &buf, true, perm)
+                .map_err(SparseMergeError::Other)?;
         }
     }
 
-    // 3. Build and write updated exact-case index preserving ASSUME_VALID and SKIP_WORKTREE!
+    // 3. Build and write updated exact-case index preserving ASSUME_VALID, SKIP_WORKTREE,
+    //    and untouched EntrySnap Stat metadata!
     let mut updated_map = index_to_map(current_index);
     for u in &plan.updates {
         if !u.has_next {
@@ -1177,6 +1199,7 @@ fn apply_sparse_plan(
             updated_map.insert(
                 u.path.clone(),
                 EntrySnap {
+                    stat: Stat::default(),
                     id: next_entry.id,
                     mode: next_entry.mode,
                     flags,
@@ -1188,7 +1211,7 @@ fn apply_sparse_plan(
     let mut next_state = gix::index::State::new(opened.repo.object_hash());
     for (path, snap) in updated_map {
         next_state.dangerously_push_entry(
-            Stat::default(),
+            snap.stat,
             snap.id,
             snap.flags,
             snap.mode,
