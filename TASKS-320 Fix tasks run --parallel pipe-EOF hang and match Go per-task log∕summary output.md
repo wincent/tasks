@@ -1,6 +1,6 @@
 # TASKS-320: Fix tasks run --parallel pipe-EOF hang and match Go per-task log/summary output
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -14,3 +14,7 @@ Fix two bugs in `launch_parallel_runs` (`src/cli/workflow.rs`) compared to Go `m
    - Forward `SIGINT`/`SIGTERM` cleanly to worker process groups with a grace period before `SIGKILL`.
 
 Verify with `bin/check-format`, `bin/vet`, and `bin/test`, including a regression test where a mock worker spawns a detached sleep grandchild holding stdout open and `launch_parallel_runs` still returns promptly once the worker exits.
+
+## Merged (2026-12-06T21:36:04Z)
+
+Merged into `rust` at `5792113f734fad7b8341ec112bb40ba36e4e7d17`.
