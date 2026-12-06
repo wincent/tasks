@@ -1,6 +1,6 @@
 # TASKS-310: Close CLI behavioral parity gaps with Go main on rust branch
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -19,3 +19,7 @@ Address Medium CLI parity gaps in src/cli/mod.rs and src/cli/workflow.rs compare
    - Reject passing both positional status and --status in cmd_list, and include checkout/session info in --verbose.
 
 Verify with bin/check-format, bin/vet, and bin/test.
+
+## Merged (2026-12-06T20:22:50Z)
+
+Merged into `rust` at `8065630321986fa714079575d526c493395bb04a`.
