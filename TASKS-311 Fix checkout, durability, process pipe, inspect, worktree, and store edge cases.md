@@ -1,6 +1,6 @@
 # TASKS-311: Fix checkout, durability, process pipe, inspect, worktree, and store edge cases
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
