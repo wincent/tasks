@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::UserConfig;
 use crate::discovery::{
-    ConfigScope, DiscoveryEnv, OpenHooks, OpenedRepository, expand_config_path, open_fail_closed,
-    parse_git_bool,
+    ConfigScope, DiscoveryEnv, OpenHooks, OpenedRepository, expand_config_path, lexically_clean,
+    open_fail_closed, parse_git_bool,
 };
 use crate::inspect::{
     ExpectedWorktreePaths, read_head, reference_exact, references_with_prefix, remove_worktree,
@@ -38,38 +38,221 @@ pub fn task_branch_name(id: &str) -> String {
     format!("refs/heads/task/{}", id.to_ascii_lowercase())
 }
 
+/// Parse the task number from a task branch ref such as
+/// `refs/heads/task/demo-1` or `refs/heads/task/demo-1-123456`, matching Go's
+/// `taskBranchNumber`.
+pub fn task_branch_number(prefix: &str, branch: &str) -> Option<usize> {
+    let want_prefix = format!("refs/heads/task/{}-", prefix.to_ascii_lowercase());
+    let rest = branch.strip_prefix(&want_prefix)?;
+    let number_part = rest.split('-').next()?;
+    let (pref_opt, num) = parse_number(number_part).ok()?;
+    if pref_opt.is_some() {
+        return None;
+    }
+    Some(num)
+}
+
+/// Check whether `branch` belongs to task `id` (either exact
+/// `refs/heads/task/<id>` or collision-free `refs/heads/task/<id>-<suffix>`).
+pub fn is_task_branch_for_id(branch: &str, id: &str) -> bool {
+    let want = task_branch_name(id);
+    branch == want
+        || branch
+            .strip_prefix(&want)
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
 pub fn task_worktree_name(id: &str) -> String {
     id.to_ascii_lowercase()
 }
 
-pub fn default_task_worktree_dir(opened: &OpenedRepository, id: &str) -> PathBuf {
+/// Return `<parent(common_dir)>/.agent-worktrees`, matching Go's
+/// `plannedWorktreeParent`.
+pub fn planned_worktree_parent(opened: &OpenedRepository) -> PathBuf {
     let parent = opened
         .common_dir
         .parent()
         .unwrap_or(opened.common_dir.as_path());
-    parent.join("agent-worktrees").join(id.to_ascii_lowercase())
+    parent.join(".agent-worktrees")
 }
 
-/// Find an existing linked worktree checked out to `refs/heads/task/<id>`, if any.
-pub fn find_task_worktree(
+/// Create `.agent-worktrees` with mode `0o755` if absent and verify via
+/// `symlink_metadata` that it is a real directory and not a symlink, matching
+/// Go's `ensureWorktreeParent`.
+pub fn ensure_worktree_parent(parent: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let clean: PathBuf = parent.components().collect();
+    match fs::DirBuilder::new().mode(0o755).create(&clean) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("create worktree parent: {e}")),
+    }
+    let meta = fs::symlink_metadata(&clean)
+        .map_err(|e| format!("inspect worktree parent {}: {e}", clean.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(".agent-worktrees must not be a symlink".to_string());
+    }
+    if !meta.file_type().is_dir() {
+        return Err(".agent-worktrees must be a directory".to_string());
+    }
+    Ok(clean)
+}
+
+pub fn default_task_worktree_dir(opened: &OpenedRepository, id: &str) -> PathBuf {
+    planned_worktree_parent(opened).join(id.to_ascii_lowercase())
+}
+
+fn random_u32_suffix() -> Result<u32, String> {
+    let mut bytes = [0u8; 4];
+    let mut f = fs::File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {e}"))?;
+    f.read_exact(&mut bytes)
+        .map_err(|e| format!("read /dev/urandom: {e}"))?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn retained_task_branch(
+    opened: &OpenedRepository,
+    id: &str,
+    saved_branch: Option<&str>,
+) -> Result<Option<(String, gix::ObjectId)>, String> {
+    let refs = references_with_prefix(opened, "refs/heads/task/")?;
+    let mut matches = Vec::new();
+    for (branch, target) in refs {
+        if !is_task_branch_for_id(&branch, id) {
+            continue;
+        }
+        let Some(oid) = target.id else {
+            continue;
+        };
+        if saved_branch == Some(branch.as_str()) {
+            return Ok(Some((branch, oid)));
+        }
+        matches.push((branch, oid));
+    }
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(matches.into_iter().next()),
+        _ => Err(format!(
+            "multiple {id} branches without a checkout; check out the intended branch and pass `--worktree PATH`"
+        )),
+    }
+}
+
+fn reserve_unique_checkout(
+    opened: &OpenedRepository,
+    parent: &Path,
+    stem: &str,
+    existing_branch: Option<&str>,
+) -> Result<(String, PathBuf, String), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let worktrees_dir = opened.common_dir.join("worktrees");
+    for _ in 0..64 {
+        let suffix = random_u32_suffix()?;
+        let name = format!("{stem}-{suffix}");
+        let wt_path = parent.join(&name);
+        match fs::DirBuilder::new().mode(0o700).create(&wt_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("reserve worktree directory: {e}")),
+        }
+        let wt_admin = worktrees_dir.join(&name);
+        let admin_collision = match fs::symlink_metadata(&wt_admin) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                let _ = fs::remove_dir(&wt_path);
+                return Err(format!(
+                    "inspect worktree registration {}: {e}",
+                    wt_admin.display()
+                ));
+            }
+        };
+        if admin_collision {
+            let _ = fs::remove_dir(&wt_path);
+            continue;
+        }
+        let branch = match existing_branch {
+            Some(b) => b.to_owned(),
+            None => {
+                let candidate = format!("refs/heads/task/{name}");
+                if reference_exact(opened, &candidate).is_ok() {
+                    let _ = fs::remove_dir(&wt_path);
+                    continue;
+                }
+                candidate
+            }
+        };
+        // `add_attached_worktree` requires a nonexistent checkout destination.
+        // Removing our own freshly-created empty reservation cannot discard
+        // anyone else's content.
+        fs::remove_dir(&wt_path)
+            .map_err(|e| format!("release worktree reservation {}: {e}", wt_path.display()))?;
+        return Ok((name, wt_path, branch));
+    }
+    Err(format!(
+        "failed to allocate unique worktree directory under {}",
+        parent.display()
+    ))
+}
+
+fn find_worktree_for_branch(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
-    id: &str,
+    branch: &str,
 ) -> Result<Option<(String, PathBuf)>, String> {
-    let want_branch = task_branch_name(id);
     for wt in list_worktrees(opened)? {
         if wt.invalid_reason.is_some() {
             continue;
         }
         if let Ok(wt_open) = open_fail_closed(&wt.path, env, &OpenHooks::default()) {
             if let Ok(head) = read_head(&wt_open) {
-                if head.branch.as_deref() == Some(want_branch.as_str()) {
+                if head.branch.as_deref() == Some(branch) {
                     return Ok(Some((wt.name, wt.path)));
                 }
             }
         }
     }
     Ok(None)
+}
+
+/// Find an existing linked worktree checked out to a task branch for `id`
+/// (`refs/heads/task/<id>` or `refs/heads/task/<id>-<suffix>`), if any.
+pub fn find_task_worktree(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    id: &str,
+) -> Result<Option<(String, PathBuf)>, String> {
+    let caller_wd = opened
+        .work_dir
+        .as_deref()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    let mut first_match: Option<(String, PathBuf)> = None;
+    for wt in list_worktrees(opened)? {
+        if wt.invalid_reason.is_some() {
+            continue;
+        }
+        if let Ok(wt_open) = open_fail_closed(&wt.path, env, &OpenHooks::default()) {
+            if let Ok(head) = read_head(&wt_open) {
+                if head
+                    .branch
+                    .as_deref()
+                    .is_some_and(|b| is_task_branch_for_id(b, id))
+                {
+                    if let Some(ref caller) = caller_wd {
+                        let wt_canon =
+                            fs::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
+                        if &wt_canon == caller {
+                            return Ok(Some((wt.name, wt.path)));
+                        }
+                    }
+                    if first_match.is_none() {
+                        first_match = Some((wt.name, wt.path));
+                    }
+                }
+            }
+        }
+    }
+    Ok(first_match)
 }
 
 /// Ensure the task branch and linked worktree exist, starting from `topic` (or
@@ -91,17 +274,81 @@ pub fn ensure_task_worktree(
         return Ok(existing);
     }
 
-    let branch = task_branch_name(&id);
     let dest_topic =
         parse_topic(&task.content)?.unwrap_or_else(|| store.config.default_target_branch.clone());
     let dest_ref = format!("refs/heads/{dest_topic}");
+    let base_id = reference_exact(opened, &dest_ref)
+        .map_err(|_| format!("target branch {dest_topic:?} does not exist"))?
+        .id
+        .ok_or_else(|| format!("target branch {dest_topic:?} must not be symbolic"))?;
 
-    // Ensure task branch exists (creating it from dest_ref if absent).
-    if reference_exact(opened, &branch).is_err() {
-        let base_id = reference_exact(opened, &dest_ref)
-            .map_err(|_| format!("target branch {dest_topic:?} does not exist"))?
-            .id
-            .ok_or_else(|| format!("target branch {dest_topic:?} must not be symbolic"))?;
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let saved_branch = read_task_session(&state_dir, task.number)
+        .ok()
+        .flatten()
+        .and_then(|s| (!s.branch.is_empty()).then_some(s.branch));
+
+    let mut existing_branch = None;
+    if let Some((ret_branch, ret_id)) = retained_task_branch(opened, &id, saved_branch.as_deref())?
+    {
+        // Resume a retained branch only if it has commits not yet in `dest_ref`.
+        let merged = ret_id == base_id
+            || matches!(
+                opened.repo.merge_base(base_id, ret_id),
+                Ok(Some(mb)) if mb.detach() == ret_id
+            );
+        if !merged {
+            existing_branch = Some(ret_branch);
+        }
+    }
+
+    if let Some(custom) = custom_worktree {
+        let planned_parent = planned_worktree_parent(opened);
+        if let Some(parent) = custom.parent() {
+            if lexically_clean(parent) == lexically_clean(&planned_parent) {
+                ensure_worktree_parent(&planned_parent)?;
+            } else {
+                fs::create_dir_all(parent).map_err(|e| format!("create worktree parent: {e}"))?;
+            }
+        }
+        let branch = match existing_branch {
+            Some(b) => b,
+            None => {
+                let candidate = task_branch_name(&id);
+                if reference_exact(opened, &candidate).is_err() {
+                    let sigs = resolve_signatures_from_records(&opened.effective_records, sig_env)?;
+                    let mut expected = BTreeMap::new();
+                    expected.insert(candidate.clone(), None);
+                    let tx = RefTransaction::prepare(
+                        opened,
+                        Some(&candidate),
+                        Some(base_id),
+                        &expected,
+                        Some(sigs.committer),
+                        &format!("prepare task worktree {id}"),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    tx.commit().map_err(|e| e.to_string())?;
+                }
+                candidate
+            }
+        };
+        let stem = task_worktree_name(&id);
+        let wt_name =
+            if fs::symlink_metadata(opened.common_dir.join("worktrees").join(&stem)).is_err() {
+                stem
+            } else {
+                format!("{stem}-{}", random_u32_suffix()?)
+            };
+        add_attached_worktree(opened, env, &wt_name, custom, &branch)?;
+        return Ok(custom.to_path_buf());
+    }
+
+    let parent = ensure_worktree_parent(&planned_worktree_parent(opened))?;
+    let stem = task_worktree_name(&id);
+    let (name, wt_path, branch) =
+        reserve_unique_checkout(opened, &parent, &stem, existing_branch.as_deref())?;
+    if existing_branch.is_none() {
         let sigs = resolve_signatures_from_records(&opened.effective_records, sig_env)?;
         let mut expected = BTreeMap::new();
         expected.insert(branch.clone(), None);
@@ -111,19 +358,17 @@ pub fn ensure_task_worktree(
             Some(base_id),
             &expected,
             Some(sigs.committer),
-            &format!("create task branch {id}"),
+            &format!("prepare task worktree {id}"),
         )
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
     }
-
-    let wt_path = custom_worktree
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| default_task_worktree_dir(opened, &id));
-    if let Some(parent) = wt_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create worktree parent: {e}"))?;
-    }
-    add_attached_worktree(opened, env, &task_worktree_name(&id), &wt_path, &branch)?;
+    add_attached_worktree(opened, env, &name, &wt_path, &branch).map_err(|e| {
+        format!(
+            "worktree setup failed; inspect retained branch {branch} and path {}: {e}",
+            wt_path.display()
+        )
+    })?;
     Ok(wt_path)
 }
 
@@ -395,24 +640,29 @@ fn merge_task_locked(
 ) -> Result<(), String> {
     let task = store.read(number)?;
     let id = task.id();
-    let task_branch = task_branch_name(&id);
 
     let merge_lock_path = repo_state_dir(&opened.common_dir).join("merge.lock");
     let merge_lock =
         StateLock::acquire_with_timeout(&merge_lock_path, std::time::Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
 
-    let task_ref = reference_exact(opened, &task_branch)
-        .map_err(|_| format!("task branch {task_branch} does not exist"))?;
-    let task_tip = task_ref
-        .id
-        .ok_or_else(|| format!("task branch {task_branch} must not be symbolic"))?;
-
-    // Check task worktree is clean & idle if present.
-    let wt_found = match custom_worktree {
-        Some(p) => Some((task_worktree_name(&id), p.to_path_buf())),
-        None => find_task_worktree(opened, env, &id)?,
+    // Check task worktree is clean & idle if present, resolving the real
+    // registered worktree name and checked-out task branch.
+    let wt_found: Option<(Option<String>, PathBuf)> = match custom_worktree {
+        Some(p) => {
+            let p_canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let reg_name = list_worktrees(opened)?
+                .into_iter()
+                .filter(|wt| wt.invalid_reason.is_none())
+                .find(|wt| {
+                    fs::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone()) == p_canon
+                })
+                .map(|wt| wt.name);
+            Some((reg_name, p.to_path_buf()))
+        }
+        None => find_task_worktree(opened, env, &id)?.map(|(name, path)| (Some(name), path)),
     };
+    let mut resolved_branch: Option<String> = None;
     if let Some((_, ref wt_path)) = wt_found {
         let wt_open = open_fail_closed(wt_path, env, &OpenHooks::default())?;
         require_idle(&wt_open, None)?;
@@ -423,7 +673,40 @@ fn merge_task_locked(
                 wt_path.display()
             ));
         }
+        let wt_head = read_head(&wt_open)?;
+        match wt_head.branch {
+            Some(ref b) if is_task_branch_for_id(b, &id) => {
+                resolved_branch = Some(b.clone());
+            }
+            _ => {
+                return Err(format!(
+                    "task checkout {} is not on a {id} task branch",
+                    wt_path.display()
+                ));
+            }
+        }
     }
+
+    let task_branch = match resolved_branch {
+        Some(b) => b,
+        None => {
+            let state_dir = repo_state_dir(&opened.common_dir);
+            let saved_branch = read_task_session(&state_dir, number)
+                .ok()
+                .flatten()
+                .and_then(|s| (!s.branch.is_empty()).then_some(s.branch));
+            match retained_task_branch(opened, &id, saved_branch.as_deref())? {
+                Some((b, _)) => b,
+                None => task_branch_name(&id),
+            }
+        }
+    };
+
+    let task_ref = reference_exact(opened, &task_branch)
+        .map_err(|_| format!("task branch {task_branch} does not exist"))?;
+    let task_tip = task_ref
+        .id
+        .ok_or_else(|| format!("task branch {task_branch} must not be symbolic"))?;
 
     let topic =
         parse_topic(&task.content)?.unwrap_or_else(|| store.config.default_target_branch.clone());
@@ -637,7 +920,7 @@ fn merge_task_locked(
     )?;
 
     // Safely remove task checkout if clean & unlocked.
-    if let Some((wt_name, wt_path)) = wt_found {
+    if let Some((Some(wt_name), wt_path)) = wt_found {
         if let Ok(wt_open) = open_fail_closed(&wt_path, env, &OpenHooks::default()) {
             if let Ok(wt_head) = read_head(&wt_open) {
                 let exp_paths = ExpectedWorktreePaths {
@@ -1132,7 +1415,11 @@ pub fn launch_pi(
     let topic =
         parse_topic(&task.content)?.unwrap_or_else(|| store.config.default_target_branch.clone());
     let wt_path = ensure_task_worktree(opened, env, store, &task, custom_worktree, sig_env)?;
-    let branch = task_branch_name(&id);
+    let branch = open_fail_closed(&wt_path, env, &OpenHooks::default())
+        .ok()
+        .and_then(|wt_open| read_head(&wt_open).ok())
+        .and_then(|h| h.branch)
+        .unwrap_or_else(|| task_branch_name(&id));
 
     // Launch Pi from the repository container (`parent(common_dir)`) so sandboxes
     // like `nono` grant access to `.git/`, `AGENTS.md`, and the task worktree,
@@ -1464,17 +1751,9 @@ pub fn find_cleanup_candidates(
         if protected_topics.contains_key(branch_short) {
             continue;
         }
-        let short = ref_name
-            .strip_prefix("refs/heads/task/")
-            .unwrap_or(&ref_name);
-        let Ok((pref_opt, num)) = parse_number(short) else {
+        let Some(num) = task_branch_number(&store.config.prefix, &ref_name) else {
             continue;
         };
-        if let Some(pref) = pref_opt {
-            if pref != store.config.prefix {
-                continue;
-            }
-        }
         if let Some(want) = filter_number {
             if num != want {
                 continue;
@@ -1493,7 +1772,7 @@ pub fn find_cleanup_candidates(
         let Some(dest_tip) = dest.id else { continue };
 
         if is_tip_integrated(opened, env, tip, dest_tip, &dest_ref)? {
-            let wt = find_task_worktree(opened, env, &id)?;
+            let wt = find_worktree_for_branch(opened, env, &ref_name)?;
             out.push(CleanupCandidate {
                 id,
                 number: num,
@@ -1605,3 +1884,108 @@ pub fn apply_cleanup(
 /// Suppress unused warnings for ActorSignature if not referenced directly.
 #[allow(dead_code)]
 fn _keep_sig(_: &ActorSignature) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use tempfile::TempDir;
+
+    #[test]
+    fn task_branch_number_and_id_matching_cover_exact_and_suffixed_branches() {
+        assert_eq!(
+            task_branch_number("TASKS", "refs/heads/task/tasks-318"),
+            Some(318)
+        );
+        assert_eq!(
+            task_branch_number("TASKS", "refs/heads/task/tasks-318-2051813783"),
+            Some(318)
+        );
+        assert_eq!(
+            task_branch_number("TASKS", "refs/heads/task/tasks-318-alt-2"),
+            Some(318)
+        );
+        assert_eq!(
+            task_branch_number("TASKS", "refs/heads/task/tasks-0318"),
+            None
+        );
+        assert_eq!(
+            task_branch_number("TASKS", "refs/heads/task/tasks-318a"),
+            None
+        );
+        assert_eq!(
+            task_branch_number("TASKS", "refs/heads/task/tasks-318/sub"),
+            None
+        );
+        assert_eq!(
+            task_branch_number("TASKS", "refs/heads/task/other-318"),
+            None
+        );
+        assert_eq!(task_branch_number("TASKS", "refs/heads/main"), None);
+
+        assert!(is_task_branch_for_id(
+            "refs/heads/task/tasks-318",
+            "TASKS-318"
+        ));
+        assert!(is_task_branch_for_id(
+            "refs/heads/task/tasks-318-2051813783",
+            "TASKS-318"
+        ));
+        assert!(!is_task_branch_for_id(
+            "refs/heads/task/tasks-3180",
+            "TASKS-318"
+        ));
+        assert!(!is_task_branch_for_id(
+            "refs/heads/task/tasks-318/sub",
+            "TASKS-318"
+        ));
+        assert!(!is_task_branch_for_id(
+            "refs/heads/task/other-318",
+            "TASKS-318"
+        ));
+    }
+
+    #[test]
+    fn ensure_worktree_parent_creates_real_dir_and_refuses_symlinks_and_files() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Creates missing directory with mode 0o755 (masked by process umask).
+        let fresh = tmp.path().join(".agent-worktrees");
+        let created = ensure_worktree_parent(&fresh).unwrap();
+        assert_eq!(created, fresh);
+        let meta = fs::symlink_metadata(&fresh).unwrap();
+        assert!(meta.file_type().is_dir());
+        assert!(!meta.file_type().is_symlink());
+        let mode = meta.permissions().mode() & 0o777;
+        assert_eq!(mode & 0o700, 0o700, "owner rwx expected, got {mode:o}");
+        assert_eq!(mode & !0o755, 0, "mode must not exceed 0o755, got {mode:o}");
+
+        // 2. Idempotent when real directory already exists.
+        assert_eq!(ensure_worktree_parent(&fresh).unwrap(), fresh);
+
+        // 3. Refuses symlink to existing directory (even with trailing slash).
+        let target = tmp.path().join("real-target");
+        fs::create_dir(&target).unwrap();
+        let sym_dir = tmp.path().join("sym-dir");
+        symlink(&target, &sym_dir).unwrap();
+        let err = ensure_worktree_parent(&sym_dir).unwrap_err();
+        assert!(err.contains("must not be a symlink"), "got: {err}");
+        let err_slash = ensure_worktree_parent(&sym_dir.join("")).unwrap_err();
+        assert!(
+            err_slash.contains("must not be a symlink"),
+            "trailing-slash symlink must also be refused, got: {err_slash}"
+        );
+
+        // 4. Refuses dangling symlink.
+        let dangling = tmp.path().join("dangling");
+        symlink(tmp.path().join("nonexistent"), &dangling).unwrap();
+        let err = ensure_worktree_parent(&dangling).unwrap_err();
+        assert!(err.contains("must not be a symlink"), "got: {err}");
+
+        // 5. Refuses regular file.
+        let regular = tmp.path().join("regular-file");
+        fs::write(&regular, b"not a dir").unwrap();
+        let err = ensure_worktree_parent(&regular).unwrap_err();
+        assert!(err.contains("must be a directory"), "got: {err}");
+    }
+}

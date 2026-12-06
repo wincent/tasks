@@ -32,7 +32,7 @@ use args::{
 use workflow::{
     apply_cleanup, build_status_report, edit_in_editor, find_cleanup_candidates,
     find_task_worktree, launch_background_run, launch_parallel_runs, launch_pi, merge_task,
-    remove_editor_draft, task_branch_name, watch_status_loop,
+    remove_editor_draft, task_branch_number, watch_status_loop,
 };
 
 pub const fn resolve_version<'a>(
@@ -1048,15 +1048,12 @@ fn cmd_merge(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> 
         parse_task_arg(raw, &store.config.prefix)?
     } else {
         let head = read_head(&opened)?;
-        let br = head
-            .branch
+        head.branch
             .as_deref()
-            .and_then(|b| b.strip_prefix("refs/heads/task/"))
-            .ok_or_else(|| "pass NUMBER when not on a task branch".to_string())?;
-        parse_task_arg(br, &store.config.prefix)?
+            .and_then(|b| task_branch_number(&store.config.prefix, b))
+            .ok_or_else(|| "pass NUMBER when not on a task branch".to_string())?
     };
     let custom_wt = args.value("--worktree").map(Path::new);
-    let _ = task_branch_name(&format_id(&store.config.prefix, n));
     merge_task(
         &opened,
         &ctx.env,

@@ -10,12 +10,15 @@ use std::thread;
 use gix::objs::tree::{Entry as TreeEntryObj, EntryKind};
 use gix::prelude::Write as ObjWrite;
 use tasks::cli::workflow::{
-    TaskSessionRecord, build_status_report, merge_task, prepare_pi_session,
+    TaskSessionRecord, apply_cleanup, build_status_report, default_task_worktree_dir,
+    ensure_task_worktree, find_cleanup_candidates, find_task_worktree, merge_task,
+    planned_worktree_parent, prepare_pi_session,
 };
+use tasks::cli::{CliContext, run_cli};
 use tasks::discovery::{ConfigRecord, ConfigScope, DiscoveryEnv, OpenHooks, open_fail_closed};
 use tasks::inspect::{
     STATUS_INDEX_MODIFIED, STATUS_WT_MODIFIED, STATUS_WT_NEW, STATUS_WT_UNREADABLE,
-    describe_changes, reference_exact, status_and_index_audit,
+    describe_changes, read_head, reference_exact, references_with_prefix, status_and_index_audit,
 };
 use tasks::process::run_captured;
 use tasks::safe_fs::{create_private_temp_dir, write_private_new_file};
@@ -1725,5 +1728,273 @@ fn build_status_report_rejects_symlink_fifo_and_invalid_session_headers() {
     assert_eq!(
         report.tasks[0].activity, None,
         "session file missing valid header must be rejected"
+    );
+}
+
+#[test]
+fn ensure_task_worktree_creates_dot_agent_worktrees_unique_dir_and_keeps_primary_clean() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = fs::canonicalize(init_tasks_repo(&tmp)).unwrap();
+    let env = clean_env(tmp.path());
+
+    // Mirror global Git ignore / Go workflow_test.go convention for `.agent-worktrees/`
+    // (intentionally NOT ignoring `agent-worktrees/` without a leading dot).
+    let info_dir = repo_dir.join(".git/info");
+    fs::create_dir_all(&info_dir).unwrap();
+    fs::write(info_dir.join("exclude"), "/tasks/\n/.agent-worktrees/\n").unwrap();
+
+    create_task_record(&repo_dir, &env, "T", 1, "Worktree placement", None);
+    create_task_record(&repo_dir, &env, "T", 2, "Collision avoidance", None);
+    create_task_record(&repo_dir, &env, "T", 3, "Legacy linked checkout", None);
+    create_task_record(&repo_dir, &env, "T", 4, "Retained unmerged branch", None);
+
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+
+    let expected_parent = repo_dir.join(".agent-worktrees");
+    assert_eq!(planned_worktree_parent(&opened), expected_parent);
+    assert_eq!(
+        default_task_worktree_dir(&opened, "T-1"),
+        expected_parent.join("t-1")
+    );
+
+    // 1. Auto-created worktree lives under `.agent-worktrees/t-1-<suffix>` with matching branch.
+    let task1 = store.read(1).unwrap();
+    let wt1 = ensure_task_worktree(&opened, &env, &store, &task1, None, &test_sig_env()).unwrap();
+    assert!(
+        !repo_dir.join("agent-worktrees").exists(),
+        "must not create un-dotted agent-worktrees/ in primary checkout"
+    );
+    let parent_meta = fs::symlink_metadata(&expected_parent).unwrap();
+    assert!(parent_meta.file_type().is_dir());
+    assert!(!parent_meta.file_type().is_symlink());
+    let parent_mode = parent_meta.permissions().mode() & 0o777;
+    assert_eq!(parent_mode & 0o700, 0o700);
+    assert_eq!(parent_mode & !0o755, 0);
+
+    assert_eq!(wt1.parent(), Some(expected_parent.as_path()));
+    let wt1_name = wt1.file_name().unwrap().to_str().unwrap().to_owned();
+    assert!(
+        wt1_name.starts_with("t-1-") && wt1_name.len() > "t-1-".len(),
+        "expected unique t-1-<suffix> dir name, got {wt1_name:?}"
+    );
+    let wt1_open = open_fail_closed(&wt1, &env, &OpenHooks::default()).unwrap();
+    let wt1_head = read_head(&wt1_open).unwrap();
+    let expected_branch1 = format!("refs/heads/task/{wt1_name}");
+    assert_eq!(wt1_head.branch.as_deref(), Some(expected_branch1.as_str()));
+
+    // Primary checkout remains clean in both `git status` and internal status audit.
+    let git_status = run_git(&repo_dir, &["status", "--porcelain"]);
+    assert!(
+        git_status.trim().is_empty(),
+        "primary git status should be clean, got: {git_status:?}"
+    );
+    let (changes, audit) = status_and_index_audit(&opened, false, None).unwrap();
+    assert!(
+        changes.is_empty() && !audit.has_conflicts,
+        "internal status audit should be clean, got: {changes:?}"
+    );
+
+    // 2. Subsequent ensure_task_worktree and find_task_worktree reuse the existing checkout.
+    let found1 = find_task_worktree(&opened, &env, "T-1").unwrap().unwrap();
+    assert_eq!(found1.0, wt1_name);
+    assert_eq!(
+        fs::canonicalize(&found1.1).unwrap(),
+        fs::canonicalize(&wt1).unwrap()
+    );
+    let wt1_again =
+        ensure_task_worktree(&opened, &env, &store, &task1, None, &test_sig_env()).unwrap();
+    assert_eq!(
+        fs::canonicalize(&wt1_again).unwrap(),
+        fs::canonicalize(&wt1).unwrap()
+    );
+
+    // 3. Collision-free naming coexists safely with a pre-existing directory under `.agent-worktrees/`.
+    let pre_existing = expected_parent.join("t-2");
+    fs::create_dir(&pre_existing).unwrap();
+    fs::write(pre_existing.join("sentinel.txt"), b"keep me").unwrap();
+    let task2 = store.read(2).unwrap();
+    let wt2 = ensure_task_worktree(&opened, &env, &store, &task2, None, &test_sig_env()).unwrap();
+    assert_ne!(wt2, pre_existing);
+    assert_eq!(wt2.parent(), Some(expected_parent.as_path()));
+    assert!(pre_existing.join("sentinel.txt").is_file());
+
+    // 4. Existing linked checkout on legacy unsuffixed branch (`refs/heads/task/t-3`) is preserved & reused.
+    run_git(&repo_dir, &["branch", "task/t-3", "main"]);
+    let legacy_wt = tmp.path().join("legacy-t-3");
+    run_git(
+        &repo_dir,
+        &["worktree", "add", legacy_wt.to_str().unwrap(), "task/t-3"],
+    );
+    let task3 = store.read(3).unwrap();
+    let found3 = find_task_worktree(&opened, &env, "T-3").unwrap().unwrap();
+    assert_eq!(
+        fs::canonicalize(&found3.1).unwrap(),
+        fs::canonicalize(&legacy_wt).unwrap()
+    );
+    let wt3 = ensure_task_worktree(&opened, &env, &store, &task3, None, &test_sig_env()).unwrap();
+    assert_eq!(
+        fs::canonicalize(&wt3).unwrap(),
+        fs::canonicalize(&legacy_wt).unwrap()
+    );
+
+    // 5. Merging from inside the suffixed worktree (without NUMBER) and cleaning up works end-to-end.
+    fs::write(wt1.join("feature.txt"), b"hello from suffixed wt\n").unwrap();
+    run_git(&wt1, &["add", "feature.txt"]);
+    run_git(&wt1, &["commit", "-m", "add feature"]);
+    {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut ctx = CliContext {
+            cwd: wt1.clone(),
+            env: env.clone(),
+            sig_env: test_sig_env(),
+            xdg_config_home: None,
+            stdout_is_tty: false,
+            stdout: &mut out,
+            stderr: &mut err,
+        };
+        let code = run_cli(&["merge".to_string()], &mut ctx);
+        assert_eq!(
+            code,
+            0,
+            "merge from suffixed worktree failed: {}",
+            String::from_utf8_lossy(&err)
+        );
+    }
+    assert!(
+        !wt1.exists(),
+        "suffixed task worktree should be removed after clean merge"
+    );
+    assert!(
+        !opened.common_dir.join("worktrees").join(&wt1_name).exists(),
+        "suffixed worktree admin dir should be removed after clean merge"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("feature.txt")).unwrap(),
+        "hello from suffixed wt\n"
+    );
+
+    let opened_after = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store_after = TaskStore::open(&opened_after, &env).unwrap();
+    let cands = find_cleanup_candidates(&opened_after, &env, &store_after, Some(1)).unwrap();
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0].branch, expected_branch1);
+    let mut cleanup_out = Vec::new();
+    apply_cleanup(
+        &repo_dir,
+        &opened_after,
+        &env,
+        &cands,
+        &test_sig_env(),
+        &mut cleanup_out,
+    )
+    .unwrap();
+    assert!(reference_exact(&opened_after, &expected_branch1).is_err());
+
+    // 6. Resuming a retained unmerged branch allocates a new collision-free checkout on that branch.
+    let task4 = store_after.read(4).unwrap();
+    let wt4_first = ensure_task_worktree(
+        &opened_after,
+        &env,
+        &store_after,
+        &task4,
+        None,
+        &test_sig_env(),
+    )
+    .unwrap();
+    let wt4_first_open = open_fail_closed(&wt4_first, &env, &OpenHooks::default()).unwrap();
+    let retained_branch = read_head(&wt4_first_open).unwrap().branch.unwrap();
+    fs::write(wt4_first.join("wip.txt"), b"unmerged wip\n").unwrap();
+    run_git(&wt4_first, &["add", "wip.txt"]);
+    run_git(&wt4_first, &["commit", "-m", "wip"]);
+    run_git(
+        &repo_dir,
+        &["worktree", "remove", wt4_first.to_str().unwrap()],
+    );
+    assert!(!wt4_first.exists());
+
+    let wt4_second = ensure_task_worktree(
+        &opened_after,
+        &env,
+        &store_after,
+        &task4,
+        None,
+        &test_sig_env(),
+    )
+    .unwrap();
+    assert_eq!(wt4_second.parent(), Some(expected_parent.as_path()));
+    let wt4_second_open = open_fail_closed(&wt4_second, &env, &OpenHooks::default()).unwrap();
+    assert_eq!(
+        read_head(&wt4_second_open).unwrap().branch.as_deref(),
+        Some(retained_branch.as_str())
+    );
+    assert_eq!(
+        fs::read_to_string(wt4_second.join("wip.txt")).unwrap(),
+        "unmerged wip\n"
+    );
+}
+
+#[test]
+fn ensure_task_worktree_refuses_symlink_and_non_directory_parent() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = fs::canonicalize(init_tasks_repo(&tmp)).unwrap();
+    let env = clean_env(tmp.path());
+    create_task_record(&repo_dir, &env, "T", 1, "Symlink refusal", None);
+
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+    let task = store.read(1).unwrap();
+    let dot_parent = repo_dir.join(".agent-worktrees");
+
+    // 1. Symlink pointing to an existing outside directory must be refused before branch creation.
+    let outside = tmp.path().join("outside-target");
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, &dot_parent).unwrap();
+    let err =
+        ensure_task_worktree(&opened, &env, &store, &task, None, &test_sig_env()).unwrap_err();
+    assert!(
+        err.contains("must not be a symlink"),
+        "expected symlink refusal, got: {err}"
+    );
+    assert!(
+        fs::read_dir(&outside).unwrap().next().is_none(),
+        "outside symlink target must remain untouched"
+    );
+    assert!(
+        references_with_prefix(&opened, "refs/heads/task/")
+            .unwrap()
+            .is_empty(),
+        "no task branch may be created when .agent-worktrees validation fails"
+    );
+    fs::remove_file(&dot_parent).unwrap();
+
+    // 2. Dangling symlink must also be refused.
+    symlink(tmp.path().join("missing-target"), &dot_parent).unwrap();
+    let err =
+        ensure_task_worktree(&opened, &env, &store, &task, None, &test_sig_env()).unwrap_err();
+    assert!(
+        err.contains("must not be a symlink"),
+        "expected dangling symlink refusal, got: {err}"
+    );
+    assert!(
+        references_with_prefix(&opened, "refs/heads/task/")
+            .unwrap()
+            .is_empty()
+    );
+    fs::remove_file(&dot_parent).unwrap();
+
+    // 3. Regular file at `.agent-worktrees` must be refused.
+    fs::write(&dot_parent, b"not a directory").unwrap();
+    let err =
+        ensure_task_worktree(&opened, &env, &store, &task, None, &test_sig_env()).unwrap_err();
+    assert!(
+        err.contains("must be a directory"),
+        "expected non-directory refusal, got: {err}"
+    );
+    assert!(
+        references_with_prefix(&opened, "refs/heads/task/")
+            .unwrap()
+            .is_empty()
     );
 }
