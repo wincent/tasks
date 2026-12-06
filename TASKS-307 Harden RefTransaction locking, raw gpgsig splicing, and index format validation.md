@@ -1,6 +1,6 @@
 # TASKS-307: Harden RefTransaction locking, raw gpgsig splicing, and index format validation
 
-Status: active
+Status: blocked
 Topic: rust
 
 ## Description
