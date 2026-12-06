@@ -76,8 +76,11 @@ fn invoke_cli(cwd: &Path, args: &[&str], tty: bool) -> (i32, String, String) {
         stdin_is_tty: tty,
         stdout_is_tty: tty,
         stderr_is_tty: tty,
+        stdout_columns: 0,
+        stderr_columns: 0,
         tmux: None,
         term: None,
+        no_color: None,
         terminal_status_env: None,
         stdin: None,
         stdout: &mut out,
@@ -516,7 +519,10 @@ fn test_critical_fixes_diverged_signed_merge_uncommitted_filter_cleanup_toctou_x
 
     let (code, out, err) = invoke_cli(&repo_dir, &["merge", "1"], false);
     assert_eq!(code, 0, "diverged signed 3-way merge failed: {err}");
-    assert!(out.contains("Merged FIX-1 into main"), "got: {out}");
+    assert!(
+        out.contains("FIX-1 (Diverged merge) merged into local main."),
+        "got: {out}"
+    );
     assert!(repo_dir.join("side.txt").exists());
     assert!(repo_dir.join("main-only.txt").exists());
     let head_obj = run_git(&repo_dir, &["cat-file", "-p", "HEAD"]);

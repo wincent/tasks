@@ -63,8 +63,11 @@ fn invoke_cli(cwd: &Path, xdg: Option<&Path>, args: &[&str]) -> (i32, String, St
         stdin_is_tty: false,
         stdout_is_tty: false,
         stderr_is_tty: false,
+        stdout_columns: 0,
+        stderr_columns: 0,
         tmux: None,
         term: None,
+        no_color: None,
         terminal_status_env: None,
         stdin: None,
         stdout: &mut out,
@@ -296,7 +299,10 @@ fn test_end_to_end_cli_full_lifecycle() {
 
     let (code, out, err) = invoke_cli(&repo_dir, None, &["merge", "1"]);
     assert_eq!(code, 0, "merge failed: {err}");
-    assert!(out.contains("Merged DEMO-1 into main"), "got: {out}");
+    assert!(
+        out.contains("DEMO-1 (Port to Rust) merged into local main."),
+        "got: {out}"
+    );
     assert!(
         repo_dir.join("feature.rs").exists(),
         "main checkout should have merged feature.rs"

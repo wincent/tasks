@@ -20,13 +20,14 @@ use crate::safe_fs::{
     create_private_temp_dir, open_regular_file, read_bounded_regular_file, write_private_new_file,
 };
 use crate::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
-use crate::sparse_merge::merge_clean_into_index;
+use crate::sparse_merge::{SparseMergeError, merge_clean_into_index};
 use crate::state::{LockError, StateLock, atomic_write, probe_lock_held, repo_state_dir};
 use crate::store::{
-    Task, TaskStore, append_note, format_id, parse_number, parse_topic, with_status,
+    Task, TaskStore, append_note, format_id, has_merge_conflict, parse_number, parse_topic,
+    with_status,
 };
 use crate::tail::{ActivityTracker, now_unix_secs, validate_header};
-use crate::terminal::ProgramStatus;
+use crate::terminal::{Presentation, ProgramStatus};
 use crate::transactions::{
     RefTransaction, SignatureEnv, commit_buffer, evaluate_branch_config, extract_commit_signature,
     merge_would_keep_tree, resolve_signatures_from_records, write_signed_commit,
@@ -811,6 +812,21 @@ fn preflight_destination_checkout(dest_open: &OpenedRepository, topic: &str) -> 
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkflowError {
+    Message(String),
+    /// Error has already been presented directly to stderr (for example a
+    /// formatted merge conflict headline) and should exit non-zero without a
+    /// duplicate `tasks: ...` diagnostic.
+    Reported,
+}
+
+impl From<String> for WorkflowError {
+    fn from(msg: String) -> Self {
+        Self::Message(msg)
+    }
+}
+
 /// Merge a task branch cleanly into its recorded destination topic (using either
 /// the checked-out destination worktree or a detached integration worktree when
 /// the destination branch isn't checked out!), publish via CAS `RefTransaction`,
@@ -824,12 +840,56 @@ pub fn merge_task(
     sig_env: &SignatureEnv,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let task_lock_path = repo_state_dir(&opened.common_dir).join(format!("task-{number}.lock"));
-    let _task_lock = StateLock::try_exclusive(&task_lock_path)
-        .map_err(|e| format!("task {number} is locked: {e}"))?;
-    merge_task_locked(opened, env, store, number, custom_worktree, sig_env, out)
+    let mut sink = std::io::sink();
+    merge_task_with_presentation(
+        opened,
+        env,
+        store,
+        number,
+        custom_worktree,
+        sig_env,
+        out,
+        &mut sink,
+        Presentation::default(),
+        Presentation::default(),
+    )
+    .map_err(|e| match e {
+        WorkflowError::Message(m) => m,
+        WorkflowError::Reported => format!("merge conflict for task {number}"),
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn merge_task_with_presentation(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    store: &mut TaskStore<'_>,
+    number: usize,
+    custom_worktree: Option<&Path>,
+    sig_env: &SignatureEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    out_pres: Presentation,
+    err_pres: Presentation,
+) -> Result<(), WorkflowError> {
+    let task_lock_path = repo_state_dir(&opened.common_dir).join(format!("task-{number}.lock"));
+    let _task_lock = StateLock::try_exclusive(&task_lock_path)
+        .map_err(|e| WorkflowError::Message(format!("task {number} is locked: {e}")))?;
+    merge_task_locked(
+        opened,
+        env,
+        store,
+        number,
+        custom_worktree,
+        sig_env,
+        out,
+        err,
+        out_pres,
+        err_pres,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn merge_task_locked(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
@@ -838,14 +898,17 @@ fn merge_task_locked(
     custom_worktree: Option<&Path>,
     sig_env: &SignatureEnv,
     out: &mut dyn Write,
-) -> Result<(), String> {
+    err: &mut dyn Write,
+    out_pres: Presentation,
+    err_pres: Presentation,
+) -> Result<(), WorkflowError> {
     let task = store.read(number)?;
     let id = task.id();
 
     let merge_lock_path = repo_state_dir(&opened.common_dir).join("merge.lock");
     let merge_lock =
         StateLock::acquire_with_timeout(&merge_lock_path, std::time::Duration::from_secs(30))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| WorkflowError::Message(e.to_string()))?;
 
     // Check task worktree is clean & idle if present, resolving the real
     // registered worktree name and checked-out task branch.
@@ -869,10 +932,10 @@ fn merge_task_locked(
         require_idle(&wt_open, None)?;
         let (changes, audit) = status_and_index_audit(&wt_open, false, None)?;
         if audit.has_conflicts || !changes.is_empty() {
-            return Err(format!(
+            return Err(WorkflowError::Message(format!(
                 "task checkout {} has uncommitted changes; commit or clean before merging",
                 wt_path.display()
-            ));
+            )));
         }
         let wt_head = read_head(&wt_open)?;
         match wt_head.branch {
@@ -880,10 +943,10 @@ fn merge_task_locked(
                 resolved_branch = Some(b.clone());
             }
             _ => {
-                return Err(format!(
+                return Err(WorkflowError::Message(format!(
                     "task checkout {} is not on a {id} task branch",
                     wt_path.display()
-                ));
+                )));
             }
         }
     }
@@ -964,8 +1027,17 @@ fn merge_task_locked(
     let already_ancestor = merge_base_id == Some(task_tip);
     let can_ff = merge_base_id == Some(dest_tip);
 
-    // Preflight the destination checkout before preparing a merge or publishing `dest_ref`.
+    // Print merge progress headline and preflight the destination checkout
+    // before preparing a merge or publishing `dest_ref`.
     if !already_ancestor {
+        err_pres.print_task_headline(
+            err,
+            &id,
+            &task.title,
+            "🔄",
+            &format!("{} ", err_pres.paint("Merging", "1;36")),
+            &format!(" into local {}...", err_pres.inline(&topic)),
+        );
         if let Some(ref dest_open) = dest_checkout {
             preflight_destination_checkout(dest_open, &topic)?;
         }
@@ -974,16 +1046,16 @@ fn merge_task_locked(
     let new_dest_commit = if already_ancestor {
         dest_tip
     } else if merge_ff == "only" && !can_ff {
-        return Err(format!(
+        return Err(WorkflowError::Message(format!(
             "cannot fast-forward {topic} to {id} with merge.ff=only; rebase or merge {topic} into {id} first"
-        ));
+        )));
     } else if can_ff && merge_ff != "false" && merge_ff != "no" && merge_ff != "0" {
         task_tip
     } else {
         // Perform clean 3-way merge inside a detached integration worktree so we
         // never disturb any user checkout until publication preflight succeeds.
         let int_parent = create_private_temp_dir(&std::env::temp_dir(), "tasks-integrate-")
-            .map_err(|e| format!("create integration tempdir: {e}"))?;
+            .map_err(|e| WorkflowError::Message(format!("create integration tempdir: {e}")))?;
         let int_name = int_parent
             .file_name()
             .and_then(|n| n.to_str())
@@ -1001,12 +1073,12 @@ fn merge_task_locked(
         ) {
             let _ = fs::remove_dir_all(&int_parent);
             let _ = fs::remove_dir_all(opened.common_dir.join("worktrees").join(&int_name));
-            return Err(e);
+            return Err(WorkflowError::Message(e));
         }
-        let merge_res = (|| -> Result<gix::ObjectId, String> {
-            let int_open = open_fail_closed(&int_dir, env, &OpenHooks::default())?;
-            let merged_tree = merge_clean_into_index(&int_open, task_tip)
-                .map_err(|e| format!("merge {id} into {topic}: {e}"))?;
+        let merge_res = (|| -> Result<gix::ObjectId, SparseMergeError> {
+            let int_open = open_fail_closed(&int_dir, env, &OpenHooks::default())
+                .map_err(SparseMergeError::Other)?;
+            let merged_tree = merge_clean_into_index(&int_open, task_tip)?;
             let msg = format!(
                 "Merge branch '{}' ({id}: {})\n",
                 task_branch
@@ -1021,7 +1093,8 @@ fn merge_task_locked(
                 &sigs.author,
                 &sigs.committer,
                 &msg,
-            )?;
+            )
+            .map_err(SparseMergeError::Other)?;
             let commit_id = if sig_policy.sign {
                 let sig = sign_payload(
                     &sig_policy,
@@ -1029,16 +1102,18 @@ fn merge_task_locked(
                     &sigs.committer,
                     crypto_dir,
                     env.home.as_deref(),
-                )?;
-                write_signed_commit(opened, &payload, &sig)?
+                )
+                .map_err(SparseMergeError::Other)?;
+                write_signed_commit(opened, &payload, &sig).map_err(SparseMergeError::Other)?
             } else {
                 let parsed = gix::objs::CommitRef::from_bytes(&payload, opened.repo.object_hash())
-                    .map_err(|e| e.to_string())?;
-                let owned = gix::objs::Commit::try_from(parsed).map_err(|e| e.to_string())?;
+                    .map_err(|e| SparseMergeError::Other(e.to_string()))?;
+                let owned = gix::objs::Commit::try_from(parsed)
+                    .map_err(|e| SparseMergeError::Other(e.to_string()))?;
                 opened
                     .repo
                     .write_object(owned)
-                    .map_err(|e| format!("write merge commit: {e}"))?
+                    .map_err(|e| SparseMergeError::Other(format!("write merge commit: {e}")))?
                     .detach()
             };
             Ok(commit_id)
@@ -1046,7 +1121,53 @@ fn merge_task_locked(
         // Clean up temporary integration worktree.
         let _ = fs::remove_dir_all(&int_parent);
         let _ = fs::remove_dir_all(opened.common_dir.join("worktrees").join(&int_name));
-        merge_res?
+        match merge_res {
+            Ok(commit_id) => commit_id,
+            Err(SparseMergeError::Conflict) => {
+                let where_str = wt_found
+                    .as_ref()
+                    .map(|(_, p)| p.display().to_string())
+                    .unwrap_or_else(|| "the task branch".to_string());
+                err_pres.print_merge_conflict(err, &id, number, &topic, &where_str);
+                let state_dir = repo_state_dir(&opened.common_dir);
+                let reason = format!(
+                    "merge conflict; {topic} is unchanged. In {where_str}, merge {topic}, resolve and commit, then retry with `tasks merge {number}`."
+                );
+                if let Some((_, ref wt_path)) = wt_found {
+                    let wt_str = wt_path.display().to_string();
+                    let mut saved = read_task_session(&state_dir, number)
+                        .ok()
+                        .flatten()
+                        .filter(|s| {
+                            s.worktree == wt_str && (s.branch.is_empty() || s.branch == task_branch)
+                        })
+                        .unwrap_or_else(|| TaskSessionRecord {
+                            worktree: wt_str,
+                            branch: task_branch.clone(),
+                            ..Default::default()
+                        });
+                    saved.reason = reason;
+                    let _ = write_task_session(&state_dir, number, &saved);
+                }
+                if let Ok(fresh) = store.read(number) {
+                    if let Ok(blocked) = with_status(&fresh.content, "blocked") {
+                        let rel = store.relative_path(&fresh);
+                        let _ = store.commit_changes(
+                            &[(&rel, blocked.as_bytes())],
+                            &[],
+                            &format!("chore: record blocked for {id}"),
+                            sig_env,
+                        );
+                    }
+                }
+                return Err(WorkflowError::Reported);
+            }
+            Err(other) => {
+                return Err(WorkflowError::Message(format!(
+                    "merge {id} into {topic}: {other}"
+                )));
+            }
+        }
     };
 
     if new_dest_commit != dest_tip {
@@ -1077,7 +1198,9 @@ fn merge_task_locked(
             _ => true,
         };
         if dest_changed {
-            return Err(format!("{topic} checkout changed during merge; retry"));
+            return Err(WorkflowError::Message(format!(
+                "{topic} checkout changed during merge; retry"
+            )));
         }
 
         if let Some(ref dest_open) = current_dest {
@@ -1146,7 +1269,17 @@ fn merge_task_locked(
         &["0"],
     )?;
 
-    let _ = writeln!(out, "Merged {id} into {topic} ({new_dest_commit})");
+    out_pres.print_task_headline(
+        out,
+        &id,
+        &task.title,
+        "✅",
+        "",
+        &format!(
+            " {}",
+            out_pres.paint(&format!("merged into local {topic}."), "1;32")
+        ),
+    );
     Ok(())
 }
 
@@ -1689,6 +1822,57 @@ impl PiJsonProgress {
     }
 }
 
+fn safe_run_result_note(note: &str) -> String {
+    if !has_merge_conflict(note) {
+        return note.to_owned();
+    }
+    let mut width = 3usize;
+    let mut run = 0usize;
+    for b in note.bytes() {
+        if b == b'`' {
+            run += 1;
+            if run >= width {
+                width = run + 1;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(width);
+    format!("{fence}text\n{note}\n{fence}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_launch_blocked(
+    store: &mut TaskStore<'_>,
+    state_dir: &Path,
+    number: usize,
+    id: &str,
+    wt_path: &Path,
+    session: &mut TaskSessionRecord,
+    reason: String,
+    sig_env: &SignatureEnv,
+) -> WorkflowError {
+    session.reason = reason.clone();
+    let _ = write_task_session(state_dir, number, session);
+    if let Ok(fresh) = store.read(number) {
+        if let Ok(blocked) = with_status(&fresh.content, "blocked") {
+            let rel = store.relative_path(&fresh);
+            let _ = store.commit_changes(
+                &[(&rel, blocked.as_bytes())],
+                &[],
+                &format!("chore: record blocked for {id}"),
+                sig_env,
+            );
+        }
+    }
+    WorkflowError::Message(format!(
+        "{id} needs attention: {reason}\nCheckout: {}; session: {}\nContinue with `tasks run {number}`",
+        wt_path.display(),
+        session.session_file
+    ))
+}
+
 /// Launch Pi (interactive or non-interactive) for a task checkout.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_pi(
@@ -1704,21 +1888,27 @@ pub fn launch_pi(
     no_merge: bool,
     sig_env: &SignatureEnv,
     out: &mut dyn Write,
-) -> Result<(), String> {
+    err: &mut dyn Write,
+    out_pres: Presentation,
+    err_pres: Presentation,
+) -> Result<(), WorkflowError> {
     let state_dir = repo_state_dir(&opened.common_dir);
     let task_lock_path = state_dir.join(format!("task-{number}.lock"));
     let _task_lock = StateLock::try_exclusive(&task_lock_path)
-        .map_err(|e| format!("task {number} is locked: {e}"))?;
+        .map_err(|e| WorkflowError::Message(format!("task {number} is locked: {e}")))?;
     let task = store.read(number)?;
+    let original_status = task.status.clone();
     let id = task.id();
     let topic =
         parse_topic(&task.content)?.unwrap_or_else(|| store.config.default_target_branch.clone());
+    let dest_ref = format!("refs/heads/{topic}");
     let wt_path = ensure_task_worktree(opened, env, store, &task, custom_worktree, sig_env)?;
-    let branch = open_fail_closed(&wt_path, env, &OpenHooks::default())
-        .ok()
-        .and_then(|wt_open| read_head(&wt_open).ok())
-        .and_then(|h| h.branch)
-        .unwrap_or_else(|| task_branch_name(&id));
+    let (source_head_id, branch) = match open_fail_closed(&wt_path, env, &OpenHooks::default())
+        .and_then(|wt_open| read_head(&wt_open))
+    {
+        Ok(h) => (h.id, h.branch.unwrap_or_else(|| task_branch_name(&id))),
+        Err(_) => (None, task_branch_name(&id)),
+    };
 
     // Launch Pi from the repository container (`parent(common_dir)`) so sandboxes
     // like `nono` grant access to `.git/`, `AGENTS.md`, and the task worktree,
@@ -1741,8 +1931,8 @@ pub fn launch_pi(
     session.reason.clear();
     let _ = write_task_session(&state_dir, number, &session);
 
-    // Mark active if open or blocked.
-    if matches!(task.status.as_str(), "open" | "blocked") {
+    // Mark active while running.
+    if task.status != "active" {
         let updated = with_status(&task.content, "active")?;
         let rel = store.relative_path(&task);
         store.commit_changes(
@@ -1775,11 +1965,14 @@ pub fn launch_pi(
         ("TASKS_NUMBER".to_string(), number.to_string()),
     ];
 
-    eprintln!(
-        "{id}: {}\nTopic: {topic}\nCheckout: {}\nSession: {}",
-        crate::terminal::plain(&task.title),
-        wt_path.display(),
-        session.session_file
+    let wt_disp = wt_path.display().to_string();
+    let _ = writeln!(
+        err,
+        "{}\nTopic: {}\nCheckout: {}\nSession: {}",
+        err_pres.task(&id, &task.title, ": "),
+        err_pres.inline(&topic),
+        err_pres.inline(&wt_disp),
+        err_pres.inline(&session.session_file),
     );
 
     if interactive {
@@ -1787,99 +1980,274 @@ pub fn launch_pi(
         session.started_at.clear();
         session.pid = None;
         if code != 0 {
-            session.reason = format!("pi exited with status {code} for {id}");
-            let _ = write_task_session(&state_dir, number, &session);
-            return Err(format!("pi exited with status {code} for {id}"));
+            return Err(record_launch_blocked(
+                store,
+                &state_dir,
+                number,
+                &id,
+                &wt_path,
+                &mut session,
+                format!("pi exited with status {code} for {id}"),
+                sig_env,
+            ));
         }
         let _ = write_task_session(&state_dir, number, &session);
+    } else {
+        // Non-interactive `tasks run`: match Go `main` (`stdin = /dev/null`,
+        // `stdout = pipe` parsed as JSON events, `stderr = inherit`, `setsid = true`).
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        use std::process::{Command, Stdio};
+
+        let mut cmd = Command::new(&args[0]);
+        cmd.args(&args[1..])
+            .current_dir(&scope)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        for (k, v) in &extra_env {
+            cmd.env(k, v);
+        }
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| WorkflowError::Message(format!("spawn pi for {id}: {e}")))?;
+        let mut progress = PiJsonProgress {
+            summary: String::new(),
+            failure: String::new(),
+        };
+        if let Some(stdout) = child.stdout.take() {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => progress.handle_line(line.trim_end_matches(['\r', '\n']), out),
+                    Err(_) => break,
+                }
+            }
+        }
+        let status = child
+            .wait()
+            .map_err(|e| WorkflowError::Message(format!("wait for pi on {id}: {e}")))?;
+        let code = status
+            .code()
+            .or_else(|| status.signal().map(|s| 128 + s))
+            .unwrap_or(1);
+        let needs_attn = progress
+            .summary
+            .get(..16)
+            .is_some_and(|p| p.eq_ignore_ascii_case("Needs attention:"));
+
+        session.started_at.clear();
+        session.pid = None;
+        if code != 0 || !progress.failure.is_empty() || needs_attn {
+            let reason = if !progress.failure.is_empty() {
+                progress.failure
+            } else if needs_attn {
+                progress.summary
+            } else {
+                format!("pi exited with status {code} for {id}")
+            };
+            return Err(record_launch_blocked(
+                store,
+                &state_dir,
+                number,
+                &id,
+                &wt_path,
+                &mut session,
+                reason,
+                sig_env,
+            ));
+        }
+        session.summary = progress.summary;
+        let _ = write_task_session(&state_dir, number, &session);
+    }
+
+    // Inspect task checkout state after Pi exits cleanly, matching Go `launch.go`.
+    let wt_open = match open_fail_closed(&wt_path, env, &OpenHooks::default()) {
+        Ok(o) => o,
+        Err(e) => {
+            return Err(record_launch_blocked(
+                store,
+                &state_dir,
+                number,
+                &id,
+                &wt_path,
+                &mut session,
+                e,
+                sig_env,
+            ));
+        }
+    };
+    let head = match read_head(&wt_open) {
+        Ok(h) => h,
+        Err(e) => {
+            return Err(record_launch_blocked(
+                store,
+                &state_dir,
+                number,
+                &id,
+                &wt_path,
+                &mut session,
+                e,
+                sig_env,
+            ));
+        }
+    };
+    if head.branch.as_deref() != Some(branch.as_str()) {
+        return Err(record_launch_blocked(
+            store,
+            &state_dir,
+            number,
+            &id,
+            &wt_path,
+            &mut session,
+            "Pi changed the task branch; switch back to the task branch and inspect the checkout"
+                .to_string(),
+            sig_env,
+        ));
+    }
+    if let Err(e) = require_idle(&wt_open, None).and_then(|()| {
+        let (changes, audit) = status_and_index_audit(&wt_open, false, None)?;
+        if audit.has_conflicts || !changes.is_empty() {
+            return Err(format!(
+                "task checkout {} has uncommitted changes; commit or clean before continuing",
+                wt_path.display()
+            ));
+        }
+        Ok(())
+    }) {
+        return Err(record_launch_blocked(
+            store,
+            &state_dir,
+            number,
+            &id,
+            &wt_path,
+            &mut session,
+            e,
+            sig_env,
+        ));
+    }
+
+    let head_id = head.id.ok_or_else(|| {
+        record_launch_blocked(
+            store,
+            &state_dir,
+            number,
+            &id,
+            &wt_path,
+            &mut session,
+            format!("task branch {branch} has no commit"),
+            sig_env,
+        )
+    })?;
+    let base = reference_exact(opened, &dest_ref)
+        .map_err(|_| {
+            WorkflowError::Message(format!("destination branch {topic:?} does not exist"))
+        })?
+        .id
+        .ok_or_else(|| {
+            WorkflowError::Message(format!("destination branch {topic:?} must not be symbolic"))
+        })?;
+    let included = is_ancestor(opened, head_id, base)?;
+
+    if included && Some(head_id) == source_head_id {
+        if interactive {
+            match original_status.as_str() {
+                "open" | "blocked" | "active" => {
+                    return Err(record_launch_blocked(
+                        store,
+                        &state_dir,
+                        number,
+                        &id,
+                        &wt_path,
+                        &mut session,
+                        "Pi exited without implementation commits; run again to continue, or close if no changes are needed".to_string(),
+                        sig_env,
+                    ));
+                }
+                "merged" | "done" => {
+                    let fresh = store.read(number)?;
+                    let restored = with_status(&fresh.content, &original_status)?;
+                    let rel = store.relative_path(&fresh);
+                    store.commit_changes(
+                        &[(&rel, restored.as_bytes())],
+                        &[],
+                        &format!("chore: restore {original_status} for {id}"),
+                        sig_env,
+                    )?;
+                    out_pres.print_task_headline(
+                        out,
+                        &id,
+                        &task.title,
+                        "ℹ️",
+                        "",
+                        &format!(
+                            " {}.",
+                            out_pres.paint(
+                                &format!("remains {original_status} without new changes"),
+                                "1;36"
+                            )
+                        ),
+                    );
+                    let _ = writeln!(
+                        out,
+                        "Checkout: {}; session: {}",
+                        out_pres.inline(&wt_disp),
+                        out_pres.inline(&session.session_file),
+                    );
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        let note = if session.summary.is_empty() {
+            "Pi exited successfully without new implementation changes.".to_string()
+        } else {
+            safe_run_result_note(&session.summary)
+        };
+        let fresh = store.read(number)?;
+        let closed = with_status(&fresh.content, "closed")?;
+        let final_content = append_note(
+            &closed,
+            "Closed",
+            &note,
+            &format_utc_rfc3339(now_unix_secs()),
+        );
+        let rel = store.relative_path(&fresh);
+        store.commit_changes(
+            &[(&rel, final_content.as_bytes())],
+            &[],
+            &format!("chore: close {id}"),
+            sig_env,
+        )?;
+        out_pres.print_task_headline(
+            out,
+            &id,
+            &task.title,
+            "✅",
+            "",
+            &format!(" {}.", out_pres.paint("closed without changes", "1;32")),
+        );
+        let _ = writeln!(
+            out,
+            "Checkout: {}; session: {}",
+            out_pres.inline(&wt_disp),
+            out_pres.inline(&session.session_file),
+        );
         return Ok(());
     }
 
-    // Non-interactive `tasks run`: match Go `main` (`stdin = /dev/null`,
-    // `stdout = pipe` parsed as JSON events, `stderr = inherit`, `setsid = true`).
-    use std::io::{BufRead, BufReader};
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
-    use std::process::{Command, Stdio};
-
-    let mut cmd = Command::new(&args[0]);
-    cmd.args(&args[1..])
-        .current_dir(&scope)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-    for (k, v) in &extra_env {
-        cmd.env(k, v);
-    }
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = cmd.spawn().map_err(|e| format!("spawn pi for {id}: {e}"))?;
-    let mut progress = PiJsonProgress {
-        summary: String::new(),
-        failure: String::new(),
-    };
-    if let Some(stdout) = child.stdout.take() {
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => progress.handle_line(line.trim_end_matches(['\r', '\n']), out),
-                Err(_) => break,
-            }
-        }
-    }
-    let status = child
-        .wait()
-        .map_err(|e| format!("wait for pi on {id}: {e}"))?;
-    let code = status
-        .code()
-        .or_else(|| status.signal().map(|s| 128 + s))
-        .unwrap_or(1);
-    let needs_attn = progress
-        .summary
-        .get(..16)
-        .is_some_and(|p| p.eq_ignore_ascii_case("Needs attention:"));
-
-    session.started_at.clear();
-    session.pid = None;
-    if code != 0 || !progress.failure.is_empty() || needs_attn {
-        let reason = if !progress.failure.is_empty() {
-            progress.failure
-        } else if needs_attn {
-            progress.summary
-        } else {
-            format!("pi exited with status {code} for {id}")
-        };
-        session.reason = reason.clone();
-        let _ = write_task_session(&state_dir, number, &session);
-        if let Ok(fresh) = store.read(number) {
-            if let Ok(blocked) = with_status(&fresh.content, "blocked") {
-                let rel = store.relative_path(&fresh);
-                let _ = store.commit_changes(
-                    &[(&rel, blocked.as_bytes())],
-                    &[],
-                    &format!("chore: record blocked for {id}"),
-                    sig_env,
-                );
-            }
-        }
-        return Err(format!(
-            "{id} needs attention: {reason}\nCheckout: {}; session: {}\nContinue with `tasks run {number}`",
-            wt_path.display(),
-            session.session_file
-        ));
-    }
-    session.summary = progress.summary;
-    let _ = write_task_session(&state_dir, number, &session);
-
-    if no_merge {
+    if interactive || no_merge {
         let fresh = store.read(number)?;
         let done = with_status(&fresh.content, "done")?;
         let rel = store.relative_path(&fresh);
@@ -1889,16 +2257,35 @@ pub fn launch_pi(
             &format!("chore: record done for {id}"),
             sig_env,
         )?;
+        out_pres.print_task_headline(
+            out,
+            &id,
+            &task.title,
+            "✅",
+            "",
+            &format!(" {}.", out_pres.paint("ready for review", "1;32")),
+        );
         let _ = writeln!(
             out,
-            "{id} ready for review\nCheckout: {}; session: {}",
-            wt_path.display(),
-            session.session_file
+            "Checkout: {}; session: {}",
+            out_pres.inline(&wt_disp),
+            out_pres.inline(&session.session_file),
         );
         return Ok(());
     }
 
-    merge_task_locked(opened, env, store, number, Some(&wt_path), sig_env, out)?;
+    merge_task_locked(
+        opened,
+        env,
+        store,
+        number,
+        Some(&wt_path),
+        sig_env,
+        out,
+        err,
+        out_pres,
+        err_pres,
+    )?;
     Ok(())
 }
 
