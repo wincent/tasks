@@ -1,6 +1,6 @@
 # TASKS-319: Compare Go and Rust output across every command and align discrepancies
 
-Status: active
+Status: blocked
 Topic: rust
 
 ## Description
