@@ -82,6 +82,7 @@ pub struct RunResult {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub err: Option<String>,
+    pub raw_os_error: Option<i32>,
 }
 
 /// Run an external non-Git command capturing stdout/stderr, optionally in its
@@ -99,6 +100,7 @@ pub fn run_captured(
             stdout: Vec::new(),
             stderr: Vec::new(),
             err: Some("empty external command".to_string()),
+            raw_os_error: None,
         };
     }
     let mut cmd = Command::new(&args[0]);
@@ -138,6 +140,7 @@ pub fn run_captured(
                 stdout: Vec::new(),
                 stderr: Vec::new(),
                 err: Some(e.to_string()),
+                raw_os_error: e.raw_os_error(),
             };
         }
     };
@@ -171,6 +174,7 @@ pub fn run_captured(
                 stdout: out.stdout,
                 stderr: out.stderr,
                 err: None,
+                raw_os_error: None,
             }
         }
         Err(e) => RunResult {
@@ -178,7 +182,60 @@ pub fn run_captured(
             stdout: Vec::new(),
             stderr: Vec::new(),
             err: Some(e.to_string()),
+            raw_os_error: e.raw_os_error(),
         },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InteractiveOutcome {
+    Exited(i32),
+    Signaled(i32),
+    SpawnError { code: i32, message: String },
+}
+
+/// Run an interactive external command inheriting stdio and distinguish normal
+/// exit codes, signal termination, and spawn failures (127 for ENOENT, 126 for EACCES).
+pub fn run_interactive_detailed(
+    args: &[String],
+    dir: Option<&Path>,
+    extra_env: &[(String, String)],
+) -> InteractiveOutcome {
+    if args.is_empty() {
+        return InteractiveOutcome::SpawnError {
+            code: 127,
+            message: "empty external command".to_string(),
+        };
+    }
+    let mut cmd = Command::new(&args[0]);
+    cmd.args(&args[1..]);
+    if let Some(d) = dir {
+        cmd.current_dir(d);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    match cmd.status() {
+        Ok(status) => {
+            if let Some(code) = status.code() {
+                InteractiveOutcome::Exited(code)
+            } else if let Some(sig) = status.signal() {
+                InteractiveOutcome::Signaled(sig)
+            } else {
+                InteractiveOutcome::Exited(1)
+            }
+        }
+        Err(e) => {
+            let code = match e.kind() {
+                std::io::ErrorKind::NotFound => 127,
+                std::io::ErrorKind::PermissionDenied => 126,
+                _ => 1,
+            };
+            InteractiveOutcome::SpawnError {
+                code,
+                message: format!("run {:?}: {e}", args[0]),
+            }
+        }
     }
 }
 

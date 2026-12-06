@@ -73,7 +73,13 @@ fn invoke_cli(cwd: &Path, args: &[&str], tty: bool) -> (i32, String, String) {
         env: clean_env(cwd),
         sig_env: test_sig_env(),
         xdg_config_home: None,
+        stdin_is_tty: tty,
         stdout_is_tty: tty,
+        stderr_is_tty: tty,
+        tmux: None,
+        term: None,
+        terminal_status_env: None,
+        stdin: None,
         stdout: &mut out,
         stderr: &mut err,
     };

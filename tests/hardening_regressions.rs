@@ -1653,6 +1653,7 @@ fn build_status_report_rejects_symlink_fifo_and_invalid_session_headers() {
             branch: "refs/heads/task/t-1".to_string(),
             session_id: expected_id.map(str::to_owned),
             session_file: session_file.to_string_lossy().into_owned(),
+            ..Default::default()
         };
         let bytes = serde_json::to_vec(&claim).unwrap();
         fs::write(state_dir.join("claim-1.json"), bytes).unwrap();
@@ -1850,7 +1851,13 @@ fn ensure_task_worktree_creates_dot_agent_worktrees_unique_dir_and_keeps_primary
             env: env.clone(),
             sig_env: test_sig_env(),
             xdg_config_home: None,
+            stdin_is_tty: false,
             stdout_is_tty: false,
+            stderr_is_tty: false,
+            tmux: None,
+            term: None,
+            terminal_status_env: None,
+            stdin: None,
             stdout: &mut out,
             stderr: &mut err,
         };

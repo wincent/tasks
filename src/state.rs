@@ -160,6 +160,102 @@ impl Drop for StateLock {
     }
 }
 
+fn unlock_flock(file: &File) {
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        if rc == 0 {
+            break;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            break;
+        }
+    }
+}
+
+fn probe_lock_mode(path: &Path, mode: libc::c_int) -> Result<bool, LockError> {
+    let bytes = path.as_os_str().as_bytes();
+    let mut c_path = Vec::with_capacity(bytes.len() + 1);
+    c_path.extend_from_slice(bytes);
+    c_path.push(0);
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let fd = unsafe { libc::open(c_path.as_ptr().cast(), flags) };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ENOTDIR) {
+            return Ok(false);
+        }
+        return Err(LockError::Io(format!(
+            "probe lock {}: {err}",
+            path.display()
+        )));
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let meta = file.metadata().map_err(|e| LockError::Io(e.to_string()))?;
+    if !meta.file_type().is_file() {
+        return Err(LockError::Io(format!(
+            "lock probe requires a regular file: {}",
+            path.display()
+        )));
+    }
+    let held = loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) };
+        if rc == 0 {
+            break false;
+        }
+        let err = std::io::Error::last_os_error();
+        let raw = err.raw_os_error().unwrap_or(0);
+        if raw == libc::EINTR {
+            continue;
+        }
+        if raw == libc::EWOULDBLOCK || raw == libc::EAGAIN {
+            break true;
+        }
+        return Err(LockError::Io(err.to_string()));
+    };
+    let actual = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !held {
+                unlock_flock(&file);
+            }
+            return Ok(false);
+        }
+        Err(e) => {
+            if !held {
+                unlock_flock(&file);
+            }
+            return Err(LockError::Io(e.to_string()));
+        }
+    };
+    if !actual.file_type().is_file()
+        || FileIdentity::from_metadata(&actual) != FileIdentity::from_metadata(&meta)
+    {
+        if !held {
+            unlock_flock(&file);
+        }
+        return Err(LockError::Io(format!(
+            "lock identity changed during probe: {}",
+            path.display()
+        )));
+    }
+    if !held {
+        unlock_flock(&file);
+    }
+    Ok(held)
+}
+
+/// Probe read-only whether an exclusive lock is held on `path` without creating
+/// the lock file or parent directory.
+pub fn probe_lock_held(path: &Path) -> Result<bool, LockError> {
+    probe_lock_mode(path, libc::LOCK_SH)
+}
+
+/// Probe read-only whether any shared or exclusive lock is held on `path`
+/// without creating the lock file or parent directory.
+pub fn probe_any_lock_held(path: &Path) -> Result<bool, LockError> {
+    probe_lock_mode(path, libc::LOCK_EX)
+}
+
 /// Durable atomic write: writes temp file in target dir, `fsync`s file, renames,
 /// and `fsync`s containing directory (ADR-0010).
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {

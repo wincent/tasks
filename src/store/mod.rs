@@ -22,7 +22,7 @@ use crate::transactions::{
     RefTransaction, SignatureEnv, TreeEdit, branch_signatures, commit_buffer, edit_tree,
     evaluate_branch_config, validate_index_format_file, write_signed_commit,
 };
-use crate::worktrees::{ActorSignature, add_attached_worktree};
+use crate::worktrees::{ActorSignature, add_attached_worktree, list_worktrees};
 
 pub use task::*;
 
@@ -84,6 +84,107 @@ impl<'a> TaskStore<'a> {
             checked_out,
             head_id,
         })
+    }
+
+    /// Ensure an existing local `refs/heads/tasks` branch is checked out at
+    /// `<parent(common_dir)>/tasks`, even when `.tasks.yml` has not yet been
+    /// committed (matching `docs/usage/getting-started.md`).
+    pub fn ensure_checkout(
+        opened: &OpenedRepository,
+        env: &DiscoveryEnv,
+    ) -> Result<PathBuf, String> {
+        let tasks_ref = reference_exact(opened, BRANCH).map_err(|_| {
+            "tasks branch is missing; pass --prefix YOURPREFIX (or commit .tasks.yml on orphan refs/heads/tasks)".to_string()
+        })?;
+        let head_id = tasks_ref
+            .id
+            .ok_or_else(|| "refs/heads/tasks must not be symbolic".to_string())?;
+
+        let target_branch = match read_tree_blob_at(opened, head_id, ".tasks.yml")? {
+            Some(cfg_bytes) => parse_repo_config(&cfg_bytes)?.default_target_branch,
+            None => DEFAULT_TARGET_BRANCH.to_owned(),
+        };
+
+        let target_ref = format!("refs/heads/{target_branch}");
+        if let Ok(target) = reference_exact(opened, &target_ref) {
+            let Some(target_id) = target.id else {
+                return Err(format!(
+                    "{target_branch} must be a direct branch to verify task history independence"
+                ));
+            };
+            verify_history_independence(opened, head_id, target_id)?;
+        }
+
+        let worktree_path = Self::location(opened);
+        let worktrees = list_worktrees(opened)?;
+        match fs::symlink_metadata(&worktree_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "task checkout must be a real directory at {}; preserve obstructions and run `tasks init`",
+                        worktree_path.display()
+                    ));
+                }
+                let expected_canon =
+                    fs::canonicalize(&worktree_path).unwrap_or_else(|_| worktree_path.clone());
+                let registered = worktrees.iter().any(|wt| {
+                    wt.invalid_reason.is_none()
+                        && fs::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone())
+                            == expected_canon
+                });
+                if !registered {
+                    return Err(format!(
+                        "expected a registered tasks worktree at {}; restore its tasks branch without resetting it",
+                        worktree_path.display()
+                    ));
+                }
+                let wt = open_fail_closed(&worktree_path, env, &OpenHooks::default())?;
+                let wt_common = fs::canonicalize(&wt.common_dir).unwrap_or(wt.common_dir.clone());
+                let orig_common =
+                    fs::canonicalize(&opened.common_dir).unwrap_or(opened.common_dir.clone());
+                if wt_common != orig_common {
+                    return Err(format!(
+                        "task checkout belongs to another repository: {}",
+                        worktree_path.display()
+                    ));
+                }
+                let wt_head = read_head(&wt)?;
+                if wt_head.branch.as_deref() != Some(BRANCH) || wt_head.id.is_none() {
+                    return Err(format!(
+                        "{} must have the committed tasks branch checked out; preserve its edits before switching branches",
+                        worktree_path.display()
+                    ));
+                }
+                ensure_tasks_excluded(&opened.common_dir)?;
+                Ok(worktree_path)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                for wt in &worktrees {
+                    if let Some(ref reason) = wt.invalid_reason {
+                        return Err(format!(
+                            "inspect invalid worktree {} before bootstrapping tasks: {reason}",
+                            wt.path.display()
+                        ));
+                    }
+                    let wt_open = open_fail_closed(&wt.path, env, &OpenHooks::default())?;
+                    let wt_head = read_head(&wt_open)?;
+                    if wt_head.branch.as_deref() == Some(BRANCH) {
+                        return Err(format!(
+                            "tasks is checked out at {}; relocate it to {} without resetting it",
+                            wt.path.display(),
+                            worktree_path.display()
+                        ));
+                    }
+                }
+                ensure_tasks_excluded(&opened.common_dir)?;
+                add_attached_worktree(opened, env, "tasks", &worktree_path, BRANCH)?;
+                Ok(worktree_path)
+            }
+            Err(e) => Err(format!(
+                "inspect tasks checkout {}: {e}",
+                worktree_path.display()
+            )),
+        }
     }
 
     /// Single-pass validation of all active + archived tasks (filenames, headings,

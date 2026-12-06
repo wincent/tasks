@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -21,11 +21,12 @@ use crate::safe_fs::{
 };
 use crate::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
 use crate::sparse_merge::merge_clean_into_index;
-use crate::state::{StateLock, atomic_write, repo_state_dir};
+use crate::state::{LockError, StateLock, atomic_write, probe_lock_held, repo_state_dir};
 use crate::store::{
     Task, TaskStore, append_note, format_id, parse_number, parse_topic, with_status,
 };
 use crate::tail::{ActivityTracker, now_unix_secs, validate_header};
+use crate::terminal::ProgramStatus;
 use crate::transactions::{
     RefTransaction, SignatureEnv, commit_buffer, evaluate_branch_config, extract_commit_signature,
     merge_would_keep_tree, resolve_signatures_from_records, write_signed_commit,
@@ -33,6 +34,10 @@ use crate::transactions::{
 use crate::worktrees::{
     ActorSignature, add_attached_worktree, add_detached_worktree_with_committer, list_worktrees,
 };
+
+pub fn checkout_use_lock_path(state_dir: &Path, id: &str) -> PathBuf {
+    state_dir.join(format!("checkout-use-{}.lock", id.to_ascii_lowercase()))
+}
 
 pub fn task_branch_name(id: &str) -> String {
     format!("refs/heads/task/{}", id.to_ascii_lowercase())
@@ -110,11 +115,25 @@ fn random_u32_suffix() -> Result<u32, String> {
     Ok(u32::from_le_bytes(bytes))
 }
 
-fn retained_task_branch(
+fn is_ancestor(
+    opened: &OpenedRepository,
+    candidate: gix::ObjectId,
+    target: gix::ObjectId,
+) -> Result<bool, String> {
+    if candidate == target {
+        return Ok(true);
+    }
+    match opened.repo.merge_base(target, candidate) {
+        Ok(Some(mb)) => Ok(mb.detach() == candidate),
+        Ok(None) => Ok(false),
+        Err(e) => Err(format!("check branch ancestry: {e}")),
+    }
+}
+
+fn retained_task_branches(
     opened: &OpenedRepository,
     id: &str,
-    saved_branch: Option<&str>,
-) -> Result<Option<(String, gix::ObjectId)>, String> {
+) -> Result<Vec<(String, gix::ObjectId)>, String> {
     let refs = references_with_prefix(opened, "refs/heads/task/")?;
     let mut matches = Vec::new();
     for (branch, target) in refs {
@@ -124,10 +143,21 @@ fn retained_task_branch(
         let Some(oid) = target.id else {
             continue;
         };
-        if saved_branch == Some(branch.as_str()) {
-            return Ok(Some((branch, oid)));
-        }
         matches.push((branch, oid));
+    }
+    Ok(matches)
+}
+
+fn retained_task_branch(
+    opened: &OpenedRepository,
+    id: &str,
+    saved_branch: Option<&str>,
+) -> Result<Option<(String, gix::ObjectId)>, String> {
+    let matches = retained_task_branches(opened, id)?;
+    if let Some(saved) = saved_branch {
+        if let Some(found) = matches.iter().find(|(b, _)| b == saved) {
+            return Ok(Some(found.clone()));
+        }
     }
     match matches.len() {
         0 => Ok(None),
@@ -136,6 +166,78 @@ fn retained_task_branch(
             "multiple {id} branches without a checkout; check out the intended branch and pass `--worktree PATH`"
         )),
     }
+}
+
+fn resolve_or_create_destination(
+    opened: &OpenedRepository,
+    state_dir: &Path,
+    dest_topic: &str,
+    default_target: &str,
+    fresh: bool,
+    sig_env: &SignatureEnv,
+) -> Result<gix::ObjectId, String> {
+    let dest_ref = format!("refs/heads/{dest_topic}");
+    if let Ok(found) = reference_exact(opened, &dest_ref) {
+        return found
+            .id
+            .ok_or_else(|| format!("target branch {dest_topic:?} must not be symbolic"));
+    }
+
+    if dest_topic == default_target {
+        return Err(format!("target branch {dest_topic:?} does not exist"));
+    }
+    if !fresh {
+        return Err(format!(
+            "recorded topic {dest_topic:?} is missing; restore it before continuing"
+        ));
+    }
+
+    // ADR-0009: Serialize deferred creation of a missing custom Topic: branch
+    // under merge.lock, basing it on default_target_branch with both refs pinned.
+    let merge_lock_path = state_dir.join("merge.lock");
+    let _merge_lock =
+        StateLock::acquire_with_timeout(&merge_lock_path, std::time::Duration::from_secs(30))
+            .map_err(|e| e.to_string())?;
+
+    if let Ok(found) = reference_exact(opened, &dest_ref) {
+        return found
+            .id
+            .ok_or_else(|| format!("target branch {dest_topic:?} must not be symbolic"));
+    }
+
+    let default_ref = format!("refs/heads/{default_target}");
+    let default_id = reference_exact(opened, &default_ref)
+        .map_err(|_| format!("target branch {default_target:?} does not exist"))?
+        .id
+        .ok_or_else(|| format!("target branch {default_target:?} must not be symbolic"))?;
+
+    let sigs = resolve_signatures_from_records(&opened.effective_records, sig_env)?;
+    let mut expected = BTreeMap::new();
+    expected.insert(default_ref, Some(default_id));
+    expected.insert(dest_ref.clone(), None);
+    let tx = RefTransaction::prepare(
+        opened,
+        Some(&dest_ref),
+        Some(default_id),
+        &expected,
+        Some(sigs.committer),
+        "create task topic",
+    )
+    .map_err(|e| format!("prepare local topic {dest_topic:?}: {e}"))?;
+    tx.commit()
+        .map_err(|e| format!("create local topic {dest_topic:?}: {e}"))?;
+    Ok(default_id)
+}
+
+fn allocate_unique_task_branch(opened: &OpenedRepository, stem: &str) -> Result<String, String> {
+    for _ in 0..64 {
+        let suffix = random_u32_suffix()?;
+        let candidate = format!("refs/heads/task/{stem}-{suffix}");
+        if reference_exact(opened, &candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!("failed to allocate unique task branch for {stem}"))
 }
 
 fn reserve_unique_checkout(
@@ -256,7 +358,9 @@ pub fn find_task_worktree(
 }
 
 /// Ensure the task branch and linked worktree exist, starting from `topic` (or
-/// `default_target_branch`) if newly created.
+/// `default_target_branch`) if newly created. Creates a missing custom `Topic:`
+/// branch on demand from `default_target_branch` on first launch and starts
+/// reruns after merge at the current destination tip (ADR-0009).
 pub fn ensure_task_worktree(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
@@ -274,31 +378,51 @@ pub fn ensure_task_worktree(
         return Ok(existing);
     }
 
-    let dest_topic =
-        parse_topic(&task.content)?.unwrap_or_else(|| store.config.default_target_branch.clone());
+    let default_target = &store.config.default_target_branch;
+    let dest_topic = parse_topic(&task.content)?.unwrap_or_else(|| default_target.clone());
     let dest_ref = format!("refs/heads/{dest_topic}");
-    let base_id = reference_exact(opened, &dest_ref)
-        .map_err(|_| format!("target branch {dest_topic:?} does not exist"))?
-        .id
-        .ok_or_else(|| format!("target branch {dest_topic:?} must not be symbolic"))?;
 
     let state_dir = repo_state_dir(&opened.common_dir);
-    let saved_branch = read_task_session(&state_dir, task.number)
-        .ok()
-        .flatten()
-        .and_then(|s| (!s.branch.is_empty()).then_some(s.branch));
+    let saved = read_task_session(&state_dir, task.number)?;
+    let saved_branch = saved
+        .as_ref()
+        .and_then(|s| (!s.branch.is_empty()).then_some(s.branch.as_str()));
+    let retained_list = retained_task_branches(opened, &id)?;
+    let fresh = retained_list.is_empty() && saved.is_none();
+
+    let base_id = resolve_or_create_destination(
+        opened,
+        &state_dir,
+        &dest_topic,
+        default_target,
+        fresh,
+        sig_env,
+    )?;
 
     let mut existing_branch = None;
-    if let Some((ret_branch, ret_id)) = retained_task_branch(opened, &id, saved_branch.as_deref())?
-    {
-        // Resume a retained branch only if it has commits not yet in `dest_ref`.
-        let merged = ret_id == base_id
-            || matches!(
-                opened.repo.merge_base(base_id, ret_id),
-                Ok(Some(mb)) if mb.detach() == ret_id
-            );
-        if !merged {
-            existing_branch = Some(ret_branch);
+    if let Some(sb) = saved_branch {
+        if let Some((ret_branch, ret_id)) = retained_list.iter().find(|(b, _)| b == sb) {
+            if !is_ancestor(opened, *ret_id, base_id)? {
+                existing_branch = Some(ret_branch.clone());
+            }
+        }
+    } else if retained_list.len() == 1 {
+        let (ret_branch, ret_id) = &retained_list[0];
+        if !is_ancestor(opened, *ret_id, base_id)? {
+            existing_branch = Some(ret_branch.clone());
+        }
+    } else if retained_list.len() > 1 {
+        let mut any_unmerged = false;
+        for (_, ret_id) in &retained_list {
+            if !is_ancestor(opened, *ret_id, base_id)? {
+                any_unmerged = true;
+                break;
+            }
+        }
+        if any_unmerged {
+            return Err(format!(
+                "multiple {id} branches without a checkout; check out the intended branch and pass `--worktree PATH`"
+            ));
         }
     }
 
@@ -311,29 +435,90 @@ pub fn ensure_task_worktree(
                 fs::create_dir_all(parent).map_err(|e| format!("create worktree parent: {e}"))?;
             }
         }
+        let stem = task_worktree_name(&id);
         let branch = match existing_branch {
             Some(b) => b,
             None => {
                 let candidate = task_branch_name(&id);
-                if reference_exact(opened, &candidate).is_err() {
-                    let sigs = resolve_signatures_from_records(&opened.effective_records, sig_env)?;
-                    let mut expected = BTreeMap::new();
-                    expected.insert(candidate.clone(), None);
-                    let tx = RefTransaction::prepare(
-                        opened,
-                        Some(&candidate),
-                        Some(base_id),
-                        &expected,
-                        Some(sigs.committer),
-                        &format!("prepare task worktree {id}"),
-                    )
-                    .map_err(|e| e.to_string())?;
-                    tx.commit().map_err(|e| e.to_string())?;
+                match reference_exact(opened, &candidate) {
+                    Err(_) => {
+                        let sigs =
+                            resolve_signatures_from_records(&opened.effective_records, sig_env)?;
+                        let mut expected = BTreeMap::new();
+                        expected.insert(candidate.clone(), None);
+                        expected.insert(dest_ref.clone(), Some(base_id));
+                        let tx = RefTransaction::prepare(
+                            opened,
+                            Some(&candidate),
+                            Some(base_id),
+                            &expected,
+                            Some(sigs.committer),
+                            &format!("prepare task worktree {id}"),
+                        )
+                        .map_err(|e| e.to_string())?;
+                        tx.commit().map_err(|e| e.to_string())?;
+                        candidate
+                    }
+                    Ok(existing_ref) => {
+                        let checked_out_elsewhere =
+                            find_worktree_for_branch(opened, env, &candidate)?.is_some();
+                        if !checked_out_elsewhere
+                            && existing_ref.id.is_some_and(|old_tip| old_tip == base_id)
+                        {
+                            candidate
+                        } else if !checked_out_elsewhere
+                            && existing_ref
+                                .id
+                                .map(|old_tip| is_ancestor(opened, old_tip, base_id))
+                                .transpose()?
+                                .unwrap_or(false)
+                        {
+                            // Rerun-after-merge branch reset (ADR-0009): advance the merged
+                            // task branch to the current destination tip.
+                            let old_tip = existing_ref.id.unwrap();
+                            let sigs = resolve_signatures_from_records(
+                                &opened.effective_records,
+                                sig_env,
+                            )?;
+                            let mut expected = BTreeMap::new();
+                            expected.insert(candidate.clone(), Some(old_tip));
+                            expected.insert(dest_ref.clone(), Some(base_id));
+                            let tx = RefTransaction::prepare(
+                                opened,
+                                Some(&candidate),
+                                Some(base_id),
+                                &expected,
+                                Some(sigs.committer),
+                                &format!("reset merged task branch {id}"),
+                            )
+                            .map_err(|e| e.to_string())?;
+                            tx.commit().map_err(|e| e.to_string())?;
+                            candidate
+                        } else {
+                            let fresh_branch = allocate_unique_task_branch(opened, &stem)?;
+                            let sigs = resolve_signatures_from_records(
+                                &opened.effective_records,
+                                sig_env,
+                            )?;
+                            let mut expected = BTreeMap::new();
+                            expected.insert(fresh_branch.clone(), None);
+                            expected.insert(dest_ref.clone(), Some(base_id));
+                            let tx = RefTransaction::prepare(
+                                opened,
+                                Some(&fresh_branch),
+                                Some(base_id),
+                                &expected,
+                                Some(sigs.committer),
+                                &format!("prepare task worktree {id}"),
+                            )
+                            .map_err(|e| e.to_string())?;
+                            tx.commit().map_err(|e| e.to_string())?;
+                            fresh_branch
+                        }
+                    }
                 }
-                candidate
             }
         };
-        let stem = task_worktree_name(&id);
         let wt_name =
             if fs::symlink_metadata(opened.common_dir.join("worktrees").join(&stem)).is_err() {
                 stem
@@ -352,6 +537,7 @@ pub fn ensure_task_worktree(
         let sigs = resolve_signatures_from_records(&opened.effective_records, sig_env)?;
         let mut expected = BTreeMap::new();
         expected.insert(branch.clone(), None);
+        expected.insert(dest_ref, Some(base_id));
         let tx = RefTransaction::prepare(
             opened,
             Some(&branch),
@@ -400,7 +586,8 @@ pub fn resolve_hooks_dir(
     }
 }
 
-/// Run a Git hook if present and executable.
+/// Run a Git hook if present and executable, following symlinks and falling
+/// back to `/bin/sh` on `ENOEXEC` (matching Git and Go `internal/cli/hooks.go`).
 pub fn run_hook_if_present(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
@@ -411,8 +598,15 @@ pub fn run_hook_if_present(
         return Ok(());
     };
     let hook = hooks_dir.join(hook_name);
-    let Ok(meta) = fs::symlink_metadata(&hook) else {
-        return Ok(());
+    let meta = match fs::metadata(&hook) {
+        Ok(m) => m,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ENOTDIR) =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(format!("inspect hook {}: {e}", hook.display())),
     };
     use std::os::unix::fs::PermissionsExt;
     if !meta.file_type().is_file() || (meta.permissions().mode() & 0o111 == 0) {
@@ -421,7 +615,14 @@ pub fn run_hook_if_present(
     let mut cmd_args = vec![hook.to_string_lossy().into_owned()];
     cmd_args.extend(args.iter().map(|s| (*s).to_owned()));
     let workdir = opened.work_dir.as_deref().unwrap_or(&opened.common_dir);
-    let res = run_captured(&cmd_args, Some(workdir), None, None, true);
+    let mut res = run_captured(&cmd_args, Some(workdir), None, None, true);
+    if res.raw_os_error == Some(libc::ENOEXEC) {
+        let mut sh_args = Vec::with_capacity(cmd_args.len() + 1);
+        sh_args.push("/bin/sh".to_string());
+        sh_args.extend(cmd_args);
+        cmd_args = sh_args;
+        res = run_captured(&cmd_args, Some(workdir), None, None, true);
+    }
     if res.code != 0 || res.err.is_some() {
         return Err(format_failure(&cmd_args, &res));
     }
@@ -919,16 +1120,19 @@ fn merge_task_locked(
         sig_env,
     )?;
 
-    // Safely remove task checkout if clean & unlocked.
+    // Safely remove task checkout if clean, unlocked, and not in use by `tasks sh`.
     if let Some((Some(wt_name), wt_path)) = wt_found {
-        if let Ok(wt_open) = open_fail_closed(&wt_path, env, &OpenHooks::default()) {
-            if let Ok(wt_head) = read_head(&wt_open) {
-                let exp_paths = ExpectedWorktreePaths {
-                    git_dir: wt_open.git_dir.clone(),
-                    common_dir: wt_open.common_dir.clone(),
-                    work_dir: wt_path.clone(),
-                };
-                let _ = remove_worktree(opened, env, &wt_name, &exp_paths, &wt_head, false);
+        let lease_path = checkout_use_lock_path(&repo_state_dir(&opened.common_dir), &id);
+        if let Ok(_lease) = StateLock::try_exclusive(&lease_path) {
+            if let Ok(wt_open) = open_fail_closed(&wt_path, env, &OpenHooks::default()) {
+                if let Ok(wt_head) = read_head(&wt_open) {
+                    let exp_paths = ExpectedWorktreePaths {
+                        git_dir: wt_open.git_dir.clone(),
+                        common_dir: wt_open.common_dir.clone(),
+                        work_dir: wt_path.clone(),
+                    };
+                    let _ = remove_worktree(opened, env, &wt_name, &exp_paths, &wt_head, false);
+                }
             }
         }
     }
@@ -1110,54 +1314,130 @@ pub fn watch_status_loop(
     poll_interval: std::time::Duration,
     max_ticks: Option<usize>,
 ) -> Result<(), String> {
-    let started = std::time::Instant::now();
-    let mut ticks = 0usize;
-    loop {
-        let opened = open_fail_closed(cwd, env, &OpenHooks::default())?;
-        let store = TaskStore::open(&opened, env)?;
-        let report = build_status_report(&opened, env, &store)?;
-        let elapsed = started.elapsed().as_secs();
-        let mins = elapsed / 60;
-        let secs = elapsed % 60;
+    watch_status_loop_with_status(cwd, env, out, poll_interval, max_ticks, None)
+}
 
-        let _ = write!(out, "\x1b[H\x1b[2J");
-        let _ = writeln!(out, "tasks status (watching {mins}m{secs:02}s)");
-        if report.merging {
-            let _ = writeln!(out, "Merge in progress.");
+struct WatchProgramStatusTracker {
+    busy: bool,
+    active_tasks: HashSet<usize>,
+}
+
+impl WatchProgramStatusTracker {
+    fn new() -> Self {
+        Self {
+            busy: false,
+            active_tasks: HashSet::new(),
         }
-        if report.tasks.is_empty() {
-            let _ = writeln!(out, "No active or blocked tasks.");
-        } else {
-            for t in &report.tasks {
-                let mut line = format!(
-                    "{}\t{}\t{}",
-                    t.id,
-                    t.status,
-                    crate::terminal::plain(&t.title)
-                );
-                if let Some(ref wt) = t.worktree {
-                    line.push_str(&format!("\t{}", crate::terminal::plain(wt)));
-                }
-                if let Some(ref act) = t.activity {
-                    line.push_str(&format!("\t{}", crate::terminal::plain(act)));
-                }
-                let _ = writeln!(out, "{line}");
+    }
+
+    fn observe(
+        &mut self,
+        report: &StatusReport,
+        status: &mut ProgramStatus,
+        status_out: &mut dyn Write,
+    ) {
+        let mut has_active = false;
+        for t in &report.tasks {
+            if t.status == "active" {
+                has_active = true;
+                self.active_tasks.insert(t.number);
             }
         }
-        let _ = out.flush();
-
-        ticks += 1;
-        if let Some(limit) = max_ticks {
-            if ticks >= limit {
+        if has_active || report.merging {
+            self.busy = true;
+            status.working(status_out);
+            return;
+        }
+        if !self.busy {
+            return;
+        }
+        self.busy = false;
+        let mut failed = false;
+        for t in &report.tasks {
+            if t.status == "blocked" && self.active_tasks.contains(&t.number) {
+                failed = true;
                 break;
             }
         }
-        std::thread::sleep(poll_interval);
+        self.active_tasks.clear();
+        if failed {
+            status.error(status_out);
+        } else {
+            status.done(status_out);
+        }
     }
-    Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Interactive `tasks status --watch` loop with optional OSC 7501 `ProgramStatus`
+/// reporting written to a separate status sink (such as stderr gated on stderr TTY).
+pub fn watch_status_loop_with_status(
+    cwd: &Path,
+    env: &DiscoveryEnv,
+    out: &mut dyn Write,
+    poll_interval: std::time::Duration,
+    max_ticks: Option<usize>,
+    mut status_sink: Option<(&mut ProgramStatus, &mut dyn Write)>,
+) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    let mut ticks = 0usize;
+    let mut tracker = WatchProgramStatusTracker::new();
+    let res = (|| -> Result<(), String> {
+        loop {
+            let opened = open_fail_closed(cwd, env, &OpenHooks::default())?;
+            let store = TaskStore::open(&opened, env)?;
+            let report = build_status_report(&opened, env, &store)?;
+            let elapsed = started.elapsed().as_secs();
+            let mins = elapsed / 60;
+            let secs = elapsed % 60;
+
+            let _ = write!(out, "\x1b[H\x1b[2J");
+            let _ = writeln!(out, "tasks status (watching {mins}m{secs:02}s)");
+            if report.merging {
+                let _ = writeln!(out, "Merge in progress.");
+            }
+            if report.tasks.is_empty() {
+                let _ = writeln!(out, "No active or blocked tasks.");
+            } else {
+                for t in &report.tasks {
+                    let mut line = format!(
+                        "{}\t{}\t{}",
+                        t.id,
+                        t.status,
+                        crate::terminal::plain(&t.title)
+                    );
+                    if let Some(ref wt) = t.worktree {
+                        let disp = abbreviate_home(Path::new(wt), env.home.as_deref());
+                        line.push_str(&format!("\t{}", crate::terminal::plain(&disp)));
+                    }
+                    if let Some(ref act) = t.activity {
+                        line.push_str(&format!("\t{}", crate::terminal::plain(act)));
+                    }
+                    let _ = writeln!(out, "{line}");
+                }
+            }
+            let _ = out.flush();
+
+            if let Some((ref mut ps, ref mut ps_out)) = status_sink {
+                tracker.observe(&report, ps, *ps_out);
+            }
+
+            ticks += 1;
+            if let Some(limit) = max_ticks {
+                if ticks >= limit {
+                    break;
+                }
+            }
+            std::thread::sleep(poll_interval);
+        }
+        Ok(())
+    })();
+    if let Some((ps, ps_out)) = status_sink {
+        ps.clear(ps_out);
+    }
+    res
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TaskSessionRecord {
     pub worktree: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1166,6 +1446,26 @@ pub struct TaskSessionRecord {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session_file: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+}
+
+fn write_task_session(
+    state_dir: &Path,
+    number: usize,
+    record: &TaskSessionRecord,
+) -> Result<(), String> {
+    let mut rec_bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+    rec_bytes.push(b'\n');
+    atomic_write(&claim_path(state_dir, number), &rec_bytes)
 }
 
 fn claim_path(state_dir: &Path, number: usize) -> PathBuf {
@@ -1271,10 +1571,9 @@ pub fn prepare_pi_session(
         branch: branch.to_owned(),
         session_id: Some(id),
         session_file: session_file.to_string_lossy().into_owned(),
+        ..Default::default()
     };
-    let mut rec_bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
-    rec_bytes.push(b'\n');
-    atomic_write(&claim_path(state_dir, number), &rec_bytes)?;
+    write_task_session(state_dir, number, &record)?;
     Ok(record)
 }
 
@@ -1429,7 +1728,7 @@ pub fn launch_pi(
         .parent()
         .unwrap_or(opened.common_dir.as_path());
     let scope = fs::canonicalize(repo_container).unwrap_or_else(|_| repo_container.to_path_buf());
-    let session = prepare_pi_session(
+    let mut session = prepare_pi_session(
         &state_dir,
         &scope,
         &wt_path,
@@ -1437,6 +1736,10 @@ pub fn launch_pi(
         number,
         env.home.as_deref(),
     )?;
+    session.started_at = format_utc_rfc3339(now_unix_secs());
+    session.pid = Some(std::process::id());
+    session.reason.clear();
+    let _ = write_task_session(&state_dir, number, &session);
 
     // Mark active if open or blocked.
     if matches!(task.status.as_str(), "open" | "blocked") {
@@ -1481,9 +1784,14 @@ pub fn launch_pi(
 
     if interactive {
         let code = run_interactive(&args, Some(&scope), &extra_env)?;
+        session.started_at.clear();
+        session.pid = None;
         if code != 0 {
+            session.reason = format!("pi exited with status {code} for {id}");
+            let _ = write_task_session(&state_dir, number, &session);
             return Err(format!("pi exited with status {code} for {id}"));
         }
+        let _ = write_task_session(&state_dir, number, &session);
         return Ok(());
     }
 
@@ -1539,7 +1847,18 @@ pub fn launch_pi(
         .get(..16)
         .is_some_and(|p| p.eq_ignore_ascii_case("Needs attention:"));
 
+    session.started_at.clear();
+    session.pid = None;
     if code != 0 || !progress.failure.is_empty() || needs_attn {
+        let reason = if !progress.failure.is_empty() {
+            progress.failure
+        } else if needs_attn {
+            progress.summary
+        } else {
+            format!("pi exited with status {code} for {id}")
+        };
+        session.reason = reason.clone();
+        let _ = write_task_session(&state_dir, number, &session);
         if let Ok(fresh) = store.read(number) {
             if let Ok(blocked) = with_status(&fresh.content, "blocked") {
                 let rel = store.relative_path(&fresh);
@@ -1551,19 +1870,14 @@ pub fn launch_pi(
                 );
             }
         }
-        let reason = if !progress.failure.is_empty() {
-            progress.failure
-        } else if needs_attn {
-            progress.summary
-        } else {
-            format!("pi exited with status {code} for {id}")
-        };
         return Err(format!(
             "{id} needs attention: {reason}\nCheckout: {}; session: {}\nContinue with `tasks run {number}`",
             wt_path.display(),
             session.session_file
         ));
     }
+    session.summary = progress.summary;
+    let _ = write_task_session(&state_dir, number, &session);
 
     if no_merge {
         let fresh = store.read(number)?;
@@ -1605,9 +1919,99 @@ pub struct StatusTaskEntry {
     pub status: String,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<String>,
+}
+
+/// Effective task status and saved session metadata derived strictly read-only
+/// (never creates state directories or lock files).
+#[derive(Debug, Clone)]
+pub struct DescribedTaskActivity {
+    pub status: String,
+    pub pid: Option<u32>,
+    pub worktree: Option<String>,
+    pub session: Option<String>,
+    pub reason: Option<String>,
+    pub record: Option<TaskSessionRecord>,
+}
+
+pub fn describe_task_activity(
+    state_dir: &Path,
+    task: &Task,
+    include_archived_session: bool,
+) -> Result<DescribedTaskActivity, String> {
+    let mut status = task.status.clone();
+    let mut pid = None;
+    let mut worktree = None;
+    let mut session = None;
+    let mut reason = None;
+
+    if task.archived && !include_archived_session {
+        return Ok(DescribedTaskActivity {
+            status,
+            pid,
+            worktree,
+            session,
+            reason,
+            record: None,
+        });
+    }
+
+    let record = read_task_session(state_dir, task.number)?;
+    if let Some(ref rec) = record {
+        if !rec.worktree.is_empty() {
+            worktree = Some(rec.worktree.clone());
+        }
+        if !rec.session_file.is_empty() {
+            session = Some(rec.session_file.clone());
+        }
+        if !rec.reason.is_empty() {
+            reason = Some(rec.reason.clone());
+        }
+    }
+
+    if task.archived {
+        return Ok(DescribedTaskActivity {
+            status,
+            pid,
+            worktree,
+            session,
+            reason,
+            record,
+        });
+    }
+
+    let run_held = probe_lock_held(&state_dir.join(format!("run-{}.lock", task.number)))
+        .map_err(|e| e.to_string())?;
+    let task_held = probe_lock_held(&state_dir.join(format!("task-{}.lock", task.number)))
+        .map_err(|e| e.to_string())?;
+    let live = run_held || task_held;
+
+    if live {
+        status = "active".to_string();
+        pid = record.as_ref().and_then(|r| r.pid).filter(|&p| p > 0);
+    } else if status == "active" {
+        status = "blocked".to_string();
+        if reason.is_none() {
+            reason = Some("previous run stopped; run this task again to continue".to_string());
+        }
+    }
+
+    Ok(DescribedTaskActivity {
+        status,
+        pid,
+        worktree,
+        session,
+        reason,
+        record,
+    })
 }
 
 const MAX_SESSION_HEADER_BYTES: u64 = 64 << 10;
@@ -1646,23 +2050,21 @@ pub fn build_status_report(
     let state_dir = repo_state_dir(&opened.common_dir);
     let sessions_dir = state_dir.join("sessions");
     let merge_lock_path = state_dir.join("merge.lock");
-    let merging = matches!(
-        StateLock::try_exclusive(&merge_lock_path),
-        Err(crate::state::LockError::Busy)
-    );
+    let merging = probe_lock_held(&merge_lock_path).map_err(|e| e.to_string())?;
 
     let mut items = Vec::new();
     for t in tasks {
-        if !matches!(t.status.as_str(), "active" | "blocked" | "done") {
+        let described = describe_task_activity(&state_dir, &t, false)?;
+        if !matches!(described.status.as_str(), "active" | "blocked") {
             continue;
         }
         let id = t.id();
         let wt_path = find_task_worktree(opened, env, &id)?.map(|(_, p)| p);
-        let wt = wt_path
-            .as_deref()
-            .map(|p| abbreviate_home(p, env.home.as_deref()));
-        let saved = read_task_session(&state_dir, t.number).ok().flatten();
-        let (session_path, expected_id, expected_wt) = match saved {
+        let full_worktree = described
+            .worktree
+            .clone()
+            .or_else(|| wt_path.as_ref().map(|p| p.display().to_string()));
+        let (session_path, expected_id, expected_wt) = match described.record {
             Some(rec) if !rec.session_file.is_empty() => {
                 let expected_wt = wt_path
                     .clone()
@@ -1682,9 +2084,12 @@ pub fn build_status_report(
         items.push(StatusTaskEntry {
             id,
             number: t.number,
-            status: t.status,
+            status: described.status,
             title: t.title,
-            worktree: wt,
+            pid: described.pid,
+            worktree: full_worktree,
+            session: described.session,
+            reason: described.reason,
             activity,
         });
     }
@@ -1696,8 +2101,21 @@ pub fn build_status_report(
 
 pub fn abbreviate_home(path: &Path, home: Option<&Path>) -> String {
     if let Some(h) = home {
-        if let Ok(rel) = path.strip_prefix(h) {
-            return format!("~/{}", rel.display());
+        if !h.as_os_str().is_empty() && h.is_absolute() && h != Path::new("/") {
+            let mut candidates = vec![h.to_path_buf()];
+            if let Ok(canon) = fs::canonicalize(h) {
+                if canon != h && canon != Path::new("/") {
+                    candidates.push(canon);
+                }
+            }
+            for prefix in candidates {
+                if let Ok(rel) = path.strip_prefix(&prefix) {
+                    if rel.as_os_str().is_empty() {
+                        return "~".to_string();
+                    }
+                    return format!("~/{}", rel.display());
+                }
+            }
         }
     }
     path.display().to_string()
@@ -1851,6 +2269,13 @@ pub fn apply_cleanup(
         }
 
         if let Some((ref wt_name, ref wt_path)) = c.worktree {
+            let lease_path = checkout_use_lock_path(&repo_state_dir(&opened.common_dir), &c.id);
+            let _checkout_lease = StateLock::try_exclusive(&lease_path).map_err(|e| match e {
+                LockError::Busy => {
+                    format!("checkout is in use by tasks sh for {}; retry", c.id)
+                }
+                other => other.to_string(),
+            })?;
             let wt_open = open_fail_closed(wt_path, env, &OpenHooks::default())?;
             let wt_head = read_head(&wt_open)?;
             let exp_paths = ExpectedWorktreePaths {

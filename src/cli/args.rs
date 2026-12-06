@@ -509,6 +509,12 @@ pub fn parse_command_args(spec: &CommandSpec, argv: &[String]) -> Result<ParsedA
             spec.name, spec.name, spec.usage
         ));
     }
+    if spec.name == "list"
+        && !parsed.positional.is_empty()
+        && parsed.values.contains_key("--status")
+    {
+        return Err("positional status and --status are mutually exclusive".to_string());
+    }
     Ok(parsed)
 }
 

@@ -60,7 +60,13 @@ fn invoke_cli(cwd: &Path, xdg: Option<&Path>, args: &[&str]) -> (i32, String, St
             ..Default::default()
         },
         xdg_config_home: xdg.map(Path::to_path_buf),
+        stdin_is_tty: false,
         stdout_is_tty: false,
+        stderr_is_tty: false,
+        tmux: None,
+        term: None,
+        terminal_status_env: None,
+        stdin: None,
         stdout: &mut out,
         stderr: &mut err,
     };
