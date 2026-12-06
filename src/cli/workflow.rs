@@ -760,6 +760,118 @@ pub fn prepare_pi_session(
     Ok(record)
 }
 
+fn launch_prompt(task: &Task, interactive: bool, hint: Option<&str>) -> String {
+    let id = task.id();
+    let mut prompt = if interactive {
+        format!(
+            "Read {id} at {:?}. Work only in this checkout on the current task branch, and do not edit the task file directly. Ask if anything is unclear or needs a decision; otherwise implement the task, run proportionate checks, and commit your changes before exiting. Do not merge; `tasks` handles task status and merging.",
+            task.path
+        )
+    } else {
+        format!(
+            "Read {id} at {:?}. Work only in this checkout on the current task branch, and do not edit the task file directly. Implement the task, run proportionate checks, commit your changes, and summarize what changed and which checks ran. If no changes are needed, explain why. If you cannot finish, start your final response with 'Needs attention:' and explain what remains. Do not merge; `tasks` handles task status and merging.",
+            task.path
+        )
+    };
+    if let Some(h) = hint {
+        if !h.is_empty() {
+            prompt.push_str("\n\nAdditional instructions for this run:\n");
+            prompt.push_str(h);
+        }
+    }
+    prompt
+}
+
+struct PiJsonProgress {
+    summary: String,
+    failure: String,
+}
+
+impl PiJsonProgress {
+    fn handle_line(&mut self, line: &str, out: &mut dyn Write) {
+        if !line.contains("\"tool_execution_start\"")
+            && !line.contains("\"tool_execution_end\"")
+            && !line.contains("\"message_end\"")
+        {
+            return;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            return;
+        };
+        let Some(kind) = val.get("type").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let msg = match kind {
+            "tool_execution_start" => {
+                let name = val
+                    .get("toolName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("tool");
+                Some(format!("Running {}...", crate::terminal::plain(name)))
+            }
+            "tool_execution_end" => {
+                if val
+                    .get("isError")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    let name = val
+                        .get("toolName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("tool");
+                    Some(format!(
+                        "{} reported an error (see `tasks tail`).",
+                        crate::terminal::plain(name)
+                    ))
+                } else {
+                    None
+                }
+            }
+            "message_end" => {
+                let Some(m) = val.get("message").and_then(|v| v.as_object()) else {
+                    return;
+                };
+                if m.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+                    return;
+                }
+                self.failure.clear();
+                if let Some(sr) = m.get("stopReason").and_then(|v| v.as_str()) {
+                    if matches!(sr, "error" | "aborted" | "length") {
+                        let em = m.get("errorMessage").and_then(|v| v.as_str()).unwrap_or("");
+                        self.failure = if em.is_empty() {
+                            format!("Pi stopped: {sr}")
+                        } else {
+                            em.to_owned()
+                        };
+                    }
+                }
+                let mut parts = Vec::new();
+                if let Some(arr) = m.get("content").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if item.get("type").and_then(|v| v.as_str()) == Some("text") {
+                            if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                                parts.push(t);
+                            }
+                        }
+                    }
+                }
+                let text = parts.join("\n").trim().to_owned();
+                self.summary = text.clone();
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(crate::terminal::plain(&text))
+                }
+            }
+            _ => None,
+        };
+        if let Some(text) = msg {
+            let _ = writeln!(out, "{text}");
+            let _ = out.flush();
+        }
+    }
+}
+
 /// Launch Pi (interactive or non-interactive) for a task checkout.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_pi(
@@ -782,6 +894,8 @@ pub fn launch_pi(
         .map_err(|e| format!("task {number} is locked: {e}"))?;
     let task = store.read(number)?;
     let id = task.id();
+    let topic =
+        parse_topic(&task.content)?.unwrap_or_else(|| store.config.default_target_branch.clone());
     let wt_path = ensure_task_worktree(opened, env, store, &task, custom_worktree, sig_env)?;
     let branch = task_branch_name(&id);
 
@@ -802,8 +916,8 @@ pub fn launch_pi(
         env.home.as_deref(),
     )?;
 
-    // Mark active if open.
-    if task.status == "open" {
+    // Mark active if open or blocked.
+    if matches!(task.status.as_str(), "open" | "blocked") {
         let updated = with_status(&task.content, "active")?;
         let rel = store.relative_path(&task);
         store.commit_changes(
@@ -814,21 +928,20 @@ pub fn launch_pi(
         )?;
     }
 
-    let mut args = vec!["pi".to_string()];
+    let mut args = vec![
+        "pi".to_string(),
+        "--session".to_string(),
+        session.session_file.clone(),
+    ];
     if !interactive {
-        args.push("-p".to_string());
+        args.push("--mode".to_string());
+        args.push("json".to_string());
     }
-    args.push("--session".to_string());
-    args.push(session.session_file.clone());
-
     if let Some(m) = model_opt {
         args.push("--model".to_string());
         args.push(user_cfg.resolve_model(m));
     }
-
-    let prompt = prompt_opt
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("Work on {id}: {}\n\n{}", task.title, task.content));
+    let prompt = launch_prompt(&task, interactive, prompt_opt);
     args.push("--".to_string());
     args.push(prompt);
 
@@ -836,14 +949,120 @@ pub fn launch_pi(
         ("TASKS_ID".to_string(), id.clone()),
         ("TASKS_NUMBER".to_string(), number.to_string()),
     ];
-    let code = run_interactive(&args, Some(&scope), &extra_env)?;
-    if code != 0 {
-        return Err(format!("pi exited with status {code} for {id}"));
+
+    eprintln!(
+        "{id}: {}\nTopic: {topic}\nCheckout: {}\nSession: {}",
+        crate::terminal::plain(&task.title),
+        wt_path.display(),
+        session.session_file
+    );
+
+    if interactive {
+        let code = run_interactive(&args, Some(&scope), &extra_env)?;
+        if code != 0 {
+            return Err(format!("pi exited with status {code} for {id}"));
+        }
+        return Ok(());
     }
 
-    if !interactive && !no_merge {
-        merge_task_locked(opened, env, store, number, Some(&wt_path), sig_env, out)?;
+    // Non-interactive `tasks run`: match Go `main` (`stdin = /dev/null`,
+    // `stdout = pipe` parsed as JSON events, `stderr = inherit`, `setsid = true`).
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(&args[0]);
+    cmd.args(&args[1..])
+        .current_dir(&scope)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    for (k, v) in &extra_env {
+        cmd.env(k, v);
     }
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("spawn pi for {id}: {e}"))?;
+    let mut progress = PiJsonProgress {
+        summary: String::new(),
+        failure: String::new(),
+    };
+    if let Some(stdout) = child.stdout.take() {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => progress.handle_line(line.trim_end_matches(['\r', '\n']), out),
+                Err(_) => break,
+            }
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("wait for pi on {id}: {e}"))?;
+    let code = status
+        .code()
+        .or_else(|| status.signal().map(|s| 128 + s))
+        .unwrap_or(1);
+    let needs_attn = progress
+        .summary
+        .get(..16)
+        .is_some_and(|p| p.eq_ignore_ascii_case("Needs attention:"));
+
+    if code != 0 || !progress.failure.is_empty() || needs_attn {
+        if let Ok(fresh) = store.read(number) {
+            if let Ok(blocked) = with_status(&fresh.content, "blocked") {
+                let rel = store.relative_path(&fresh);
+                let _ = store.commit_changes(
+                    &[(&rel, blocked.as_bytes())],
+                    &[],
+                    &format!("chore: record blocked for {id}"),
+                    sig_env,
+                );
+            }
+        }
+        let reason = if !progress.failure.is_empty() {
+            progress.failure
+        } else if needs_attn {
+            progress.summary
+        } else {
+            format!("pi exited with status {code} for {id}")
+        };
+        return Err(format!(
+            "{id} needs attention: {reason}\nCheckout: {}; session: {}\nContinue with `tasks run {number}`",
+            wt_path.display(),
+            session.session_file
+        ));
+    }
+
+    if no_merge {
+        let fresh = store.read(number)?;
+        let done = with_status(&fresh.content, "done")?;
+        let rel = store.relative_path(&fresh);
+        store.commit_changes(
+            &[(&rel, done.as_bytes())],
+            &[],
+            &format!("chore: record done for {id}"),
+            sig_env,
+        )?;
+        let _ = writeln!(
+            out,
+            "{id} ready for review\nCheckout: {}; session: {}",
+            wt_path.display(),
+            session.session_file
+        );
+        return Ok(());
+    }
+
+    merge_task_locked(opened, env, store, number, Some(&wt_path), sig_env, out)?;
     Ok(())
 }
 
