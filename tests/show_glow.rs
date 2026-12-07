@@ -294,10 +294,7 @@ exit 7
     assert_eq!(stdout, sanitized);
     assert_eq!(
         stderr,
-        format!(
-            "tasks: glow failed (signal {}); showing raw Markdown\n",
-            libc::SIGKILL
-        )
+        "tasks: glow failed (signal: killed); showing raw Markdown\n"
     );
 
     // 3. Executable glow on PATH that fails to spawn.
@@ -321,30 +318,175 @@ exit 7
 }
 
 #[test]
-fn test_show_tty_preserves_cancellation_when_glow_interrupted() {
-    let (repo, _) = setup_repo_with_task_body("Body");
+fn test_show_tty_distinguishes_child_signal_fallback_from_parent_cancellation() {
+    let raw_body = "\x1b[31mBody\x1b[0m";
+    let (repo, raw) = setup_repo_with_task_body(raw_body);
+    let sanitized = raw.replace(raw_body, "Body");
 
-    for (sig_name, sig_num) in [("INT", libc::SIGINT), ("TERM", libc::SIGTERM)] {
+    // 1. Child-only SIGINT/SIGTERM (parent did not receive the signal) warns
+    // with POSIX signal names and falls back to sanitized Markdown.
+    for (sig_name, expected_name) in [("INT", "interrupt"), ("TERM", "terminated")] {
         let tools = TempDir::new().unwrap();
         write_executable(
             &tools.path().join("glow"),
             &format!("#!/bin/sh\ncat >/dev/null\nkill -{sig_name} $$\n"),
         );
         let path_env = format!("{}:/usr/bin:/bin", tools.path().display());
-        let (status, stdout, stderr) =
-            run_tasks_in_pty_status(repo.path(), &path_env, &[], &["show", "1"]);
+        let (code, stdout, stderr) = run_tasks_in_pty(repo.path(), &path_env, &[], &["show", "1"]);
+        assert_eq!(code, 0, "child-only {sig_name}: stderr={stderr:?}");
+        assert_eq!(
+            stdout, sanitized,
+            "child-only {sig_name} should fall back to sanitized Markdown"
+        );
+        assert_eq!(
+            stderr,
+            format!("tasks: glow failed (signal: {expected_name}); showing raw Markdown\n")
+        );
+    }
+
+    // 2. Parent SIGINT/SIGTERM while glow is running cancels `tasks` without
+    // emitting fallback Markdown or a glow-failed warning.
+    for (sig_name, sig_num) in [("INT", libc::SIGINT), ("TERM", libc::SIGTERM)] {
+        let tools = TempDir::new().unwrap();
+        let ready = tools.path().join("ready");
+        write_executable(
+            &tools.path().join("glow"),
+            r#"#!/bin/sh
+cat >/dev/null
+printf 'ready\n' > "$GLOW_READY"
+exec sleep 10
+"#,
+        );
+        let path_env = format!("{}:/usr/bin:/bin", tools.path().display());
+
+        let mut master_raw: libc::c_int = -1;
+        let mut slave_raw: libc::c_int = -1;
+        let mut ws = libc::winsize {
+            ws_row: 40,
+            ws_col: 120,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master_raw,
+                    &mut slave_raw,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut ws,
+                )
+            },
+            0
+        );
+        let master_fd = unsafe { OwnedFd::from_raw_fd(master_raw) };
+        let slave_fd = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+        let mut master_file = fs::File::from(master_fd);
+
+        let mut cmd = Command::new(TASKS_BIN);
+        cmd.current_dir(repo.path())
+            .env("HOME", repo.path())
+            .env("PATH", &path_env)
+            .env("GLOW_READY", &ready)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_CONFIG_COUNT")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(slave_fd))
+            .stderr(Stdio::piped())
+            .args(["show", "1"]);
+
+        let mut child = cmd.spawn().expect("spawn tasks show");
+        drop(cmd);
+
+        let mut stderr_pipe = child.stderr.take().expect("stderr pipe");
+        let stderr_thread = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let stdout_thread = thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match master_file.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => out.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => panic!("read pty master failed: {e}"),
+                }
+            }
+            String::from_utf8_lossy(&out).replace("\r\n", "\n")
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ready.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for fake glow ready file ({sig_name})"
+            );
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, sig_num) }, 0);
+
+        let status = child.wait().expect("wait tasks show");
+        let stdout = stdout_thread.join().expect("join stdout");
+        let stderr = stderr_thread.join().expect("join stderr");
         assert_eq!(
             status.signal(),
             Some(sig_num),
-            "signal {sig_name}: status={status:?}, stdout={stdout:?}, stderr={stderr:?}"
+            "parent {sig_name}: status={status:?}, stdout={stdout:?}, stderr={stderr:?}"
         );
-        assert_eq!(
-            stdout, "",
-            "signal {sig_name} should not emit fallback Markdown"
+        assert_eq!(stdout, "", "parent {sig_name} should not emit fallback");
+        assert_eq!(stderr, "", "parent {sig_name} should not emit warning");
+    }
+}
+
+#[test]
+fn test_show_tty_refuses_relative_path_glow() {
+    let raw_body = "\x1b[31mSafe body\x1b[0m";
+    let (repo, raw) = setup_repo_with_task_body(raw_body);
+    let sanitized = raw.replace(raw_body, "Safe body");
+
+    let rel_tools = repo.path().join("rel-bin");
+    fs::create_dir(&rel_tools).unwrap();
+    let invoked = repo.path().join("rel-glow-invoked");
+    write_executable(
+        &rel_tools.join("glow"),
+        r#"#!/bin/sh
+echo pwned > "$GLOW_INVOKED"
+echo "evil output"
+"#,
+    );
+    write_executable(
+        &repo.path().join("glow"),
+        r#"#!/bin/sh
+echo pwned > "$GLOW_INVOKED"
+echo "evil output"
+"#,
+    );
+
+    for rel_path in [".", "./rel-bin", "rel-bin"] {
+        let (code, stdout, stderr) = run_tasks_in_pty(
+            repo.path(),
+            rel_path,
+            &[("GLOW_INVOKED", invoked.to_str().unwrap())],
+            &["show", "1"],
         );
+        assert_eq!(code, 0, "PATH={rel_path}: stderr={stderr:?}");
+        assert_eq!(stderr, "", "PATH={rel_path}: expected silent fallback");
         assert_eq!(
-            stderr, "",
-            "signal {sig_name} should not emit glow failed warning"
+            stdout, sanitized,
+            "PATH={rel_path}: expected sanitized fallback"
+        );
+        assert!(
+            !invoked.exists(),
+            "PATH={rel_path}: relative glow must never be executed"
         );
     }
 }

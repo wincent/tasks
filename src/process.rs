@@ -281,13 +281,21 @@ unsafe fn reset_child_signals() {
     }
 }
 
-fn attach_direct_execve(cmd: &mut Command, prepared: &PreparedExec, new_session: bool) {
+fn attach_direct_execve(
+    cmd: &mut Command,
+    prepared: &PreparedExec,
+    new_session: bool,
+    stdout_to_stderr: bool,
+) {
     let prog_addr = prepared.exec_path.as_ptr() as usize;
     let argv_addr = prepared.argv_ptrs.as_ptr() as usize;
     let env_addr = prepared.env_ptrs.as_ptr() as usize;
     unsafe {
         cmd.pre_exec(move || {
             if new_session && libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            if stdout_to_stderr && libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) == -1 {
                 return Err(io::Error::last_os_error());
             }
             reset_child_signals();
@@ -353,7 +361,7 @@ pub fn run_captured(
     }
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-    attach_direct_execve(&mut cmd, &prepared, new_session);
+    attach_direct_execve(&mut cmd, &prepared, new_session, false);
 
     let spawn_res = cmd.spawn();
     drop(prepared);
@@ -583,6 +591,27 @@ pub fn run_interactive_detailed_with_files(
     extra_env: &[(String, String)],
     inherited_files: Vec<File>,
 ) -> InteractiveOutcome {
+    run_interactive_inner(args, dir, extra_env, inherited_files, false)
+}
+
+/// Run an interactive external command with child stdout redirected to stderr
+/// (dup of fd 2), so command substitutions (`path=$(tasks ...)`) never capture
+/// interactive editor TUI output.
+pub fn run_interactive_stdout_to_stderr(
+    args: &[String],
+    dir: Option<&Path>,
+    extra_env: &[(String, String)],
+) -> InteractiveOutcome {
+    run_interactive_inner(args, dir, extra_env, Vec::new(), true)
+}
+
+fn run_interactive_inner(
+    args: &[String],
+    dir: Option<&Path>,
+    extra_env: &[(String, String)],
+    inherited_files: Vec<File>,
+    stdout_to_stderr: bool,
+) -> InteractiveOutcome {
     if args.is_empty() || args[0].is_empty() {
         drop(inherited_files);
         return InteractiveOutcome::SpawnError {
@@ -626,7 +655,7 @@ pub fn run_interactive_detailed_with_files(
     if let Some(d) = dir {
         cmd.current_dir(d);
     }
-    attach_direct_execve(&mut cmd, &prepared, false);
+    attach_direct_execve(&mut cmd, &prepared, false, stdout_to_stderr);
 
     let spawn_res = cmd.spawn();
     drop(prepared);
@@ -770,6 +799,204 @@ pub fn run_interactive_detailed_with_files(
             message: format!("wait {:?}: {e}", args[0]),
         },
     }
+}
+
+/// Run an external command with piped stdin and inherited stdout/stderr while
+/// tracking parent `SIGINT`/`SIGTERM` separately from child-only signals.
+pub fn run_piped_stdin_interactive(
+    program: &Path,
+    args: &[&str],
+    dir: &Path,
+    stdin_data: &[u8],
+) -> (InteractiveOutcome, Option<io::Error>) {
+    let signal_guard = match InteractiveSignalGuard::install() {
+        Ok(g) => g,
+        Err(e) => {
+            return (
+                InteractiveOutcome::SpawnError {
+                    code: 127,
+                    message: e.to_string(),
+                },
+                None,
+            );
+        }
+    };
+
+    let early_sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
+    if early_sig != 0 {
+        drop(signal_guard);
+        return (InteractiveOutcome::Interrupted(early_sig), None);
+    }
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    unsafe {
+        cmd.pre_exec(|| {
+            reset_child_signals();
+            Ok(())
+        });
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let early = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
+            drop(signal_guard);
+            if early != 0 {
+                return (InteractiveOutcome::Interrupted(early), None);
+            }
+            return (
+                InteractiveOutcome::SpawnError {
+                    code: 127,
+                    message: e.to_string(),
+                },
+                None,
+            );
+        }
+    };
+
+    let child_pid = child.id() as libc::pid_t;
+    let stdin_pipe = child.stdin.take();
+    let done_pipe = create_nonblocking_cloexec_pipe();
+
+    let (wait_res, forwarded_sig, write_err) = match done_pipe {
+        Ok((done_r, done_w)) => {
+            let sig_r = signal_guard.read_fd;
+            let (forwarded, write_err) = std::thread::scope(|scope| {
+                let writer = scope.spawn(move || {
+                    stdin_pipe
+                        .and_then(|mut stdin| {
+                            use std::io::Write;
+                            stdin.write_all(stdin_data).err()
+                        })
+                        .filter(|e| e.kind() != io::ErrorKind::BrokenPipe)
+                });
+                let watcher = scope.spawn(move || {
+                    let mut sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
+                    if sig == 0 {
+                        loop {
+                            let mut pfds = [
+                                libc::pollfd {
+                                    fd: sig_r,
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                },
+                                libc::pollfd {
+                                    fd: done_r,
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                },
+                            ];
+                            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                            if rc < 0 {
+                                if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                                    sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
+                                    if sig != 0 {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                return None;
+                            }
+                            if pfds[1].revents != 0 {
+                                return None;
+                            }
+                            sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
+                            if sig != 0 {
+                                break;
+                            }
+                            if pfds[0].revents != 0 {
+                                let mut buf = [0u8; 32];
+                                unsafe {
+                                    libc::read(sig_r, buf.as_mut_ptr().cast(), buf.len());
+                                }
+                                sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
+                                if sig != 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    unsafe {
+                        libc::kill(child_pid, sig);
+                    }
+                    if !poll_done_or_timeout(done_r, Duration::from_secs(1)) {
+                        unsafe {
+                            libc::kill(child_pid, libc::SIGKILL);
+                        }
+                    }
+                    Some(sig)
+                });
+
+                loop {
+                    let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                    let rc = unsafe {
+                        libc::waitid(
+                            libc::P_PID,
+                            child_pid as libc::id_t,
+                            &mut siginfo,
+                            libc::WEXITED | libc::WNOWAIT,
+                        )
+                    };
+                    if rc == 0 {
+                        break;
+                    }
+                    if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                        break;
+                    }
+                }
+                unsafe {
+                    libc::close(done_w);
+                }
+                let forwarded = watcher.join().unwrap_or(None);
+                let write_err = writer.join().unwrap_or(None);
+                (forwarded, write_err)
+            });
+            unsafe {
+                libc::close(done_r);
+            }
+            (child.wait(), forwarded, write_err)
+        }
+        Err(_) => {
+            let write_err = stdin_pipe
+                .and_then(|mut stdin| {
+                    use std::io::Write;
+                    stdin.write_all(stdin_data).err()
+                })
+                .filter(|e| e.kind() != io::ErrorKind::BrokenPipe);
+            (child.wait(), None, write_err)
+        }
+    };
+
+    let final_sig = forwarded_sig.or_else(|| {
+        let s = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
+        (s != 0).then_some(s)
+    });
+    drop(signal_guard);
+
+    if let Some(sig) = final_sig {
+        return (InteractiveOutcome::Interrupted(sig), None);
+    }
+
+    let outcome = match wait_res {
+        Ok(status) => {
+            if let Some(code) = status.code() {
+                InteractiveOutcome::Exited(code)
+            } else if let Some(sig) = status.signal() {
+                InteractiveOutcome::Signaled(sig)
+            } else {
+                InteractiveOutcome::Exited(1)
+            }
+        }
+        Err(e) => InteractiveOutcome::WaitError {
+            message: e.to_string(),
+        },
+    };
+    (outcome, write_err)
 }
 
 /// Run an interactive external command inheriting stdio and distinguish normal

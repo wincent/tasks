@@ -4,37 +4,40 @@ pub mod workflow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use crate::config::{UserConfig, load_user_config};
 use crate::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed};
 use crate::inspect::{STATUS_IGNORED, STATUS_WT_NEW, read_head, status_and_index_audit};
-use crate::process::{InteractiveOutcome, run_interactive_detailed_with_files, signal_name};
+use crate::process::{
+    InteractiveOutcome, run_interactive_detailed_with_files, run_piped_stdin_interactive,
+    signal_name,
+};
 use crate::query::{QueryExpr, QueryRecord, format_utc_rfc3339};
-use crate::safe_fs::{read_bounded_regular_file, read_bounded_stream};
+use crate::safe_fs::{SafeFsError, read_bounded_stream, read_regular_file};
 use crate::state::{LockError, StateLock, repo_state_dir};
 use crate::store::{
-    Activity, Task, TaskHistory, TaskStore, append_note, format_id, parse_task_record,
-    parse_title_header, task_filename, valid_status, valid_title, valid_topic, with_description,
-    with_status, with_title,
+    Activity, BRANCH, Task, TaskHistory, TaskStore, append_note, format_id, parse_status,
+    parse_title_header, parse_topic, task_filename, valid_status, valid_title, valid_topic,
+    with_description, with_status, with_title,
 };
 use crate::tail::{now_unix_secs, open_validated_tail_session, tail_session_file};
 use crate::terminal::{self, Presentation, ProgramStatus};
-use crate::transactions::SignatureEnv;
+use crate::transactions::{SignatureEnv, branch_signatures};
 
 use args::{
     AutoCorrect, DETACHED_COMMAND_NAME, ParsedArgs, closest_command, find_command,
     format_command_help, format_general_help, parse_command_args_with_correction,
 };
 use workflow::{
-    ActivityState, HomeAbbreviator, PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions,
-    WatchError, WorkflowError, acquire_task_lock, apply_cleanup, build_status_report,
-    checkout_use_lock_path, describe_task_activity, describe_task_activity_in_state,
-    edit_in_editor, find_checkout, find_cleanup_candidates, find_executable_in_path,
-    launch_detached_background, launch_parallel_runs, launch_pi, merge_task_with_presentation,
-    remove_editor_draft, render_status_report, run_detached_command, task_branch_number,
+    ActivityState, EditorDraft, EditorRunError, HomeAbbreviator, PARALLEL_TERMINATE_GRACE,
+    ParallelError, ParallelRunOptions, WatchError, WorkflowError, acquire_task_lock, apply_cleanup,
+    build_status_report, check_task_unlocked, checkout_use_lock_path, create_editor_draft,
+    describe_task_activity, describe_task_activity_in_state, find_checkout,
+    find_cleanup_candidates, find_executable_in_path, launch_detached_background,
+    launch_parallel_runs, launch_pi, merge_task_with_presentation, render_status_report,
+    resolve_editor_command, run_detached_command, run_editor_command, task_branch_number,
     watch_status_interactive,
 };
 
@@ -477,36 +480,41 @@ fn read_body_input<'r>(
     if body.is_some() && body_file.is_some() {
         return Err("cannot pass both --body and --body-file".to_string());
     }
-    if let Some(b) = body {
-        return Ok(Some(b.to_owned()));
-    }
-    if let Some(bf) = body_file {
-        if bf == "-" {
-            let mut buf = String::new();
+    let raw_text = if let Some(b) = body {
+        b.to_owned()
+    } else if let Some(bf) = body_file {
+        let bytes = if bf == "-" {
+            let mut buf = Vec::new();
             if let Some(reader) = stdin {
                 reader
-                    .read_to_string(&mut buf)
+                    .read_to_end(&mut buf)
                     .map_err(|e| format!("read stdin: {e}"))?;
             } else {
                 io::stdin()
-                    .read_to_string(&mut buf)
+                    .read_to_end(&mut buf)
                     .map_err(|e| format!("read stdin: {e}"))?;
             }
-            return Ok(Some(buf));
-        }
-        let raw_path = Path::new(bf);
-        let path = if raw_path.is_absolute() {
-            raw_path.to_path_buf()
+            buf
         } else {
-            cwd.join(raw_path)
+            let raw_path = Path::new(bf);
+            let path = if raw_path.is_absolute() {
+                raw_path.to_path_buf()
+            } else {
+                cwd.join(raw_path)
+            };
+            read_bounded_stream(&path, 8 << 20)
+                .map_err(|e| format!("read --body-file {bf:?}: {e}"))?
         };
-        let bytes = read_bounded_stream(&path, 8 << 20)
-            .map_err(|e| format!("read --body-file {bf:?}: {e}"))?;
-        let text =
-            String::from_utf8(bytes).map_err(|_| format!("--body-file {bf:?} must be UTF-8"))?;
-        return Ok(Some(text));
+        String::from_utf8(bytes).map_err(|_| "task text must be UTF-8".to_string())?
+    } else {
+        return Ok(None);
+    };
+
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return Err("task text must not be empty".to_string());
     }
-    Ok(None)
+    Ok(Some(trimmed.to_owned()))
 }
 
 const NEEDS_UPDATED_SENTINEL: &str = "\0__TASKS_NEEDS_UPDATED__";
@@ -932,61 +940,23 @@ fn render_markdown(content: &str, raw: bool, ctx: &mut CliContext<'_>) -> Result
     {
         let _ = ctx.stdout.flush();
         let _ = ctx.stderr.flush();
-        let mut cmd = Command::new(&glow);
-        cmd.arg("-")
-            .current_dir(&ctx.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-
-        match cmd.spawn() {
-            Ok(mut child) => {
-                let write_err = child
-                    .stdin
-                    .take()
-                    .and_then(|mut stdin| stdin.write_all(sanitized.as_bytes()).err())
-                    .filter(|e| e.kind() != io::ErrorKind::BrokenPipe);
-
-                match child.wait() {
-                    Ok(status) => {
-                        if status.success() && write_err.is_none() {
-                            return Ok(());
-                        }
-                        if let Some(sig) = status.signal() {
-                            if sig == libc::SIGINT || sig == libc::SIGTERM {
-                                return Err(CommandError::Interrupted(sig));
-                            }
-                        }
-                        let detail = if !status.success() {
-                            if let Some(code) = status.code() {
-                                format!("exit status {code}")
-                            } else if let Some(sig) = status.signal() {
-                                format!("signal {sig}")
-                            } else {
-                                "unknown error".to_string()
-                            }
-                        } else if let Some(err) = write_err {
-                            err.to_string()
-                        } else {
-                            "unknown error".to_string()
-                        };
-                        let err_text = ctx.stderr_text(&detail);
-                        let _ = writeln!(
-                            ctx.stderr,
-                            "tasks: glow failed ({err_text}); showing raw Markdown"
-                        );
-                    }
-                    Err(e) => {
-                        let err_text = ctx.stderr_text(&e.to_string());
-                        let _ = writeln!(
-                            ctx.stderr,
-                            "tasks: glow failed ({err_text}); showing raw Markdown"
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                let err_text = ctx.stderr_text(&e.to_string());
+        let (outcome, write_err) =
+            run_piped_stdin_interactive(&glow, &["-"], &ctx.cwd, sanitized.as_bytes());
+        match outcome {
+            InteractiveOutcome::Exited(0) if write_err.is_none() => return Ok(()),
+            InteractiveOutcome::Interrupted(sig) => return Err(CommandError::Interrupted(sig)),
+            other => {
+                let detail = match other {
+                    InteractiveOutcome::Exited(0) => write_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "unknown error".to_string()),
+                    InteractiveOutcome::Exited(code) => format!("exit status {code}"),
+                    InteractiveOutcome::Signaled(sig) => format!("signal: {}", signal_name(sig)),
+                    InteractiveOutcome::SpawnError { message, .. }
+                    | InteractiveOutcome::WaitError { message } => message,
+                    InteractiveOutcome::Interrupted(_) => unreachable!(),
+                };
+                let err_text = ctx.stderr_text(&detail);
                 let _ = writeln!(
                     ctx.stderr,
                     "tasks: glow failed ({err_text}); showing raw Markdown"
@@ -1032,6 +1002,101 @@ fn cmd_check(ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
     Ok(())
 }
 
+fn validate_task_destination(content: &str, default_target: &str) -> Result<String, String> {
+    let dest = match parse_topic(content)? {
+        Some(t) => t,
+        None => default_target.to_owned(),
+    };
+    if dest.to_ascii_lowercase().starts_with("task/") {
+        return Err(format!(
+            "topic {dest:?} is in the reserved task/ branch namespace"
+        ));
+    }
+    Ok(dest)
+}
+
+fn same_file_version(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.size() == b.size()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+}
+
+fn finish_draft_result<T>(
+    draft: Option<EditorDraft>,
+    result: Result<T, CommandError>,
+    stderr: &mut dyn Write,
+    stderr_is_tty: bool,
+) -> Result<T, CommandError> {
+    if let Some(d) = draft {
+        if result.is_ok() {
+            d.remove();
+        } else {
+            d.retain_notice(stderr, stderr_is_tty);
+        }
+    }
+    result
+}
+
+struct BodyEditorSpec<'a> {
+    prompt: Option<String>,
+    kind: &'a str,
+    operation: &'a str,
+    draft_label: &'a str,
+}
+
+fn run_body_editor(
+    state_dir: &Path,
+    cwd: &Path,
+    stderr: &mut dyn Write,
+    stderr_is_tty: bool,
+    spec: BodyEditorSpec<'_>,
+) -> Result<(String, EditorDraft), CommandError> {
+    let editor_cmd = resolve_editor_command()?;
+    let draft = create_editor_draft(state_dir, "task-", "body.md", b"", spec.draft_label)?;
+    if let Some(banner) = spec.prompt {
+        let _ = writeln!(stderr, "{banner}");
+        let _ = stderr.flush();
+    }
+    if let Err(err) = run_editor_command(&editor_cmd, cwd, &draft.path) {
+        draft.remove();
+        return Err(match err {
+            EditorRunError::SpawnFailed(msg) | EditorRunError::NonZeroExit(msg) => {
+                CommandError::Message(format!("{} cancelled: {msg}", spec.operation))
+            }
+            EditorRunError::Interrupted(sig) => CommandError::Interrupted(sig),
+        });
+    }
+    let bytes = match read_regular_file(&draft.path, true) {
+        Ok((data, _)) => data,
+        Err(e) => {
+            draft.remove();
+            return Err(CommandError::Message(format!("read edited draft: {e}")));
+        }
+    };
+    let text = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            draft.retain_notice(stderr, stderr_is_tty);
+            return Err(CommandError::Message(
+                "editor body must be UTF-8".to_string(),
+            ));
+        }
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        draft.remove();
+        return Err(CommandError::Message(format!(
+            "empty {}; {} cancelled",
+            spec.kind, spec.operation
+        )));
+    }
+    Ok((trimmed.to_owned(), draft))
+}
+
 fn cmd_create(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
     let title = args.positional[0].trim();
     if !valid_title(title) {
@@ -1046,13 +1111,21 @@ fn cmd_create(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), Command
                 "invalid topic branch name {topic:?}"
             )));
         }
+        if topic.to_ascii_lowercase().starts_with("task/") {
+            return Err(CommandError::Message(format!(
+                "topic {topic:?} is in the reserved task/ branch namespace"
+            )));
+        }
     }
 
+    let body_input = read_body_input(&ctx.cwd, args, ctx.stdin.as_deref_mut())?;
     let opened = open_repo(ctx)?;
     require_implementation_worktree(&opened)?;
-    let mut store = TaskStore::open(&opened, &ctx.env)?;
-    let body = match read_body_input(&ctx.cwd, args, ctx.stdin.as_deref_mut())? {
-        Some(b) => b,
+    let _ = branch_signatures(&opened, &ctx.env, BRANCH, &ctx.sig_env)?;
+    let state_dir = repo_state_dir(&opened.common_dir);
+
+    let (body, draft) = match body_input {
+        Some(b) => (b, None),
         None => {
             if !ctx.stdin_is_tty || !ctx.stderr_is_tty {
                 return Err(CommandError::Message(
@@ -1060,28 +1133,44 @@ fn cmd_create(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), Command
                         .to_string(),
                 ));
             }
-            if !ctx.stdout_is_tty {
+            {
+                let store = TaskStore::open(&opened, &ctx.env)?;
+                store.require_clean(&[])?;
+            }
+            let prompt = if !ctx.stdout_is_tty {
                 let p = ctx.stderr_presentation();
-                let _ = writeln!(
-                    ctx.stderr,
+                Some(format!(
                     "{} {}\nWrite the description, then save and quit. Leave it empty to cancel.",
                     p.paint("Creating task:", "1"),
                     p.paint(title, "3"),
-                );
-            }
-            let (edited, draft) = edit_in_editor("", "create")?;
-            remove_editor_draft(&draft);
-            if edited.trim().is_empty() {
-                return Err(CommandError::Message(
-                    "empty description; task creation cancelled".to_string(),
-                ));
-            }
-            edited
+                ))
+            } else {
+                None
+            };
+            let cwd = ctx.cwd.clone();
+            let (edited, d) = run_body_editor(
+                &state_dir,
+                &cwd,
+                ctx.stderr,
+                ctx.stderr_is_tty,
+                BodyEditorSpec {
+                    prompt,
+                    kind: "description",
+                    operation: "task creation",
+                    draft_label: "Task creation",
+                },
+            )?;
+            (edited, Some(d))
         }
     };
 
+    let commit_res = (|| {
+        let mut store = TaskStore::open(&opened, &ctx.env)?;
+        store.create_task(title, args.value("--topic"), &body, &ctx.sig_env, true)
+    })()
+    .map_err(CommandError::Message);
     let (_n, id, full_path) =
-        store.create_task(title, args.value("--topic"), &body, &ctx.sig_env, true)?;
+        finish_draft_result(draft, commit_res, ctx.stderr, ctx.stderr_is_tty)?;
     ctx.stdout_presentation()
         .write_task_result(
             ctx.stdout,
@@ -1099,174 +1188,433 @@ fn cmd_note(
     ctx: &mut CliContext<'_>,
     is_close: bool,
 ) -> Result<(), CommandError> {
+    let body_input = read_body_input(&ctx.cwd, args, ctx.stdin.as_deref_mut())?;
     let opened = open_repo(ctx)?;
     require_implementation_worktree(&opened)?;
-    let mut store = TaskStore::open(&opened, &ctx.env)?;
-    let nums = resolve_task_numbers(args, &store.config.prefix)?;
-    let n = nums[0];
-
-    let body_input = read_body_input(&ctx.cwd, args, ctx.stdin.as_deref_mut())?;
-    if body_input.is_none() && (!ctx.stdin_is_tty || !ctx.stderr_is_tty) {
-        return Err(CommandError::Message(
-            "--body or --body-file is required outside an interactive terminal (use `--body-file -` for stdin)"
-                .to_string(),
-        ));
-    }
-
+    let _ = branch_signatures(&opened, &ctx.env, BRANCH, &ctx.sig_env)?;
     let state_dir = repo_state_dir(&opened.common_dir);
-    let _task_lock = acquire_task_lock(&state_dir, &store.config.prefix, n)?;
-    let task = store.read(n)?;
-    let id = task.id();
 
-    let note = match body_input {
-        Some(b) => b,
-        None => {
+    let (n, prefix, pre_task_prompt) = {
+        let store = TaskStore::open(&opened, &ctx.env)?;
+        let nums = resolve_task_numbers(args, &store.config.prefix)?;
+        let n = nums[0];
+        let prefix = store.config.prefix.clone();
+        let prompt = if body_input.is_none() {
+            if !ctx.stdin_is_tty || !ctx.stderr_is_tty {
+                return Err(CommandError::Message(
+                    "--body or --body-file is required outside an interactive terminal (use `--body-file -` for stdin)"
+                        .to_string(),
+                ));
+            }
+            if is_close {
+                // Probe without holding the lock across the editor session.
+                check_task_unlocked(&state_dir, &prefix, n)?;
+            }
+            let task = store.read_working(n)?;
+            let _ = parse_status(&task.content)?;
+            let _ = parse_topic(&task.content)?;
+            let rel = store.relative_path(&task);
+            store.require_clean(&[&rel])?;
+            let id = task.id();
             let p = ctx.stderr_presentation();
-            let _ = writeln!(
-                ctx.stderr,
+            Some(format!(
                 "{}\nWrite the comment, then save and quit. Leave it empty to cancel.",
                 p.task(&id, &task.title, ": "),
-            );
+            ))
+        } else {
+            None
+        };
+        (n, prefix, prompt)
+    };
+
+    let (note, draft) = match body_input {
+        Some(b) => (b, None),
+        None => {
             let action_word = if is_close { "close" } else { "comment" };
-            let (edited, draft) = edit_in_editor("", action_word)?;
-            remove_editor_draft(&draft);
-            if edited.trim().is_empty() {
-                return Err(CommandError::Message(format!(
-                    "empty comment; task {action_word} cancelled"
-                )));
-            }
-            edited
+            let operation = format!("task {action_word}");
+            let draft_label = format!("Task {action_word}");
+            let cwd = ctx.cwd.clone();
+            let (edited, d) = run_body_editor(
+                &state_dir,
+                &cwd,
+                ctx.stderr,
+                ctx.stderr_is_tty,
+                BodyEditorSpec {
+                    prompt: pre_task_prompt,
+                    kind: "comment",
+                    operation: &operation,
+                    draft_label: &draft_label,
+                },
+            )?;
+            (edited, Some(d))
         }
     };
 
-    let mut content = task.content.clone();
-    if is_close {
-        content = with_status(&content, "closed")?;
-    }
-    if !note.trim().is_empty() {
-        let heading = if is_close { "Closed" } else { "Comment" };
-        content = append_note(
-            &content,
-            heading,
-            &note,
-            &format_utc_rfc3339(now_unix_secs()),
-        );
-    }
+    let commit_res: Result<Task, CommandError> = (|| {
+        // `comment` must never acquire a task lock; `close` acquires it only
+        // after the editor exits.
+        let _task_lock = if is_close {
+            Some(acquire_task_lock(&state_dir, &prefix, n)?)
+        } else {
+            None
+        };
+        // Open and read latest task content after the editor exits so
+        // concurrent edits on `refs/heads/tasks` merge/append cleanly.
+        let mut store = TaskStore::open(&opened, &ctx.env)?;
+        let task = store.read_working(n)?;
+        let id = task.id();
+        let _ = parse_status(&task.content)?;
+        let _ = parse_topic(&task.content)?;
 
-    if content != task.content {
-        let rel = store.relative_path(&task);
-        let action = if is_close { "close" } else { "comment" };
-        store.commit_task_update(
-            &rel,
-            content.as_bytes(),
-            &format!("chore: {action} {id}"),
-            &ctx.sig_env,
-        )?;
-    }
+        let mut content = task.content.clone();
+        if is_close {
+            content = with_status(&content, "closed")?;
+        }
+        if !note.trim().is_empty() {
+            let heading = if is_close { "Closed" } else { "Comment" };
+            content = append_note(
+                &content,
+                heading,
+                &note,
+                &format_utc_rfc3339(now_unix_secs()),
+            );
+        }
 
+        if content != task.content {
+            let _ = parse_status(&content)?;
+            let _ = parse_topic(&content)?;
+            let rel = store.relative_path(&task);
+            let action = if is_close { "close" } else { "comment" };
+            store.commit_task_update(
+                &rel,
+                content.as_bytes(),
+                &format!("chore: {action} {id}"),
+                &ctx.sig_env,
+            )?;
+        }
+        Ok(task)
+    })();
+
+    let task = finish_draft_result(draft, commit_res, ctx.stderr, ctx.stderr_is_tty)?;
     let verb = if is_close { "Closed" } else { "Commented on" };
     ctx.stdout_presentation()
-        .write_task_result(ctx.stdout, verb, &id, &task.title, &task.path)
+        .write_task_result(ctx.stdout, verb, &task.id(), &task.title, &task.path)
         .map_err(io_err)?;
     Ok(())
 }
 
 fn cmd_edit(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
+    let title_opt = args.value("--title").map(str::trim);
+    let body_opt = read_body_input(&ctx.cwd, args, ctx.stdin.as_deref_mut())?;
+    if title_opt.is_some() || body_opt.is_some() {
+        return cmd_edit_non_interactive(args, ctx, title_opt, body_opt);
+    }
+    cmd_edit_interactive(args, ctx)
+}
+
+fn apply_non_interactive_edits(
+    task: &Task,
+    default_target: &str,
+    title_opt: Option<&str>,
+    body_opt: Option<&str>,
+) -> Result<(String, String, bool), String> {
+    let id = task.id();
+    let old_base = task.path.rsplit('/').next().unwrap_or(&task.path);
+    let mut title = task.title.clone();
+    let mut content = task.content.clone();
+    let _ = parse_status(&content)?;
+    let _ = validate_task_destination(&content, default_target)?;
+    let mut renaming = false;
+    if let Some(new_title) = title_opt {
+        content = with_title(&content, &id, new_title)?;
+        title = new_title.to_owned();
+        renaming = task_filename(&id, new_title) != old_base;
+    }
+    if let Some(new_body) = body_opt {
+        content = with_description(&content, new_body)?;
+    }
+    Ok((title, content, renaming))
+}
+
+fn cmd_edit_non_interactive(
+    args: &ParsedArgs,
+    ctx: &mut CliContext<'_>,
+    title_opt: Option<&str>,
+    body_opt: Option<String>,
+) -> Result<(), CommandError> {
+    if let Some(t) = title_opt {
+        if !valid_title(t) {
+            return Err(CommandError::Message(
+                "title must be nonempty, single-line text without backslashes or U+2215 (∕)"
+                    .to_string(),
+            ));
+        }
+    }
+
     let opened = open_repo(ctx)?;
     require_implementation_worktree(&opened)?;
+    let _ = branch_signatures(&opened, &ctx.env, BRANCH, &ctx.sig_env)?;
     let mut store = TaskStore::open(&opened, &ctx.env)?;
     let nums = resolve_task_numbers(args, &store.config.prefix)?;
     let n = nums[0];
     let state_dir = repo_state_dir(&opened.common_dir);
-    let _task_lock = acquire_task_lock(&state_dir, &store.config.prefix, n)?;
-    let task = store.read(n)?;
-    let id = task.id();
+
+    let task = store.read_working(n)?;
     let old_rel = store.relative_path(&task);
-
-    let title_opt = args.value("--title").map(str::trim);
-    let body_opt = read_body_input(&ctx.cwd, args, ctx.stdin.as_deref_mut())?;
-
-    let (new_content, new_title) = if title_opt.is_some() || body_opt.is_some() {
-        let mut content = task.content.clone();
-        let mut final_title = task.title.clone();
-        if let Some(t) = title_opt {
-            content = with_title(&content, &id, t)?;
-            final_title = t.to_owned();
+    let (mut title, mut content, mut renaming) = match apply_non_interactive_edits(
+        &task,
+        &store.config.default_target_branch,
+        title_opt,
+        body_opt.as_deref(),
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            if let Err(clean_err) = store.require_clean(&[&old_rel]) {
+                return Err(CommandError::Message(clean_err));
+            }
+            return Err(CommandError::Message(err));
         }
-        if let Some(b) = body_opt {
-            content = with_description(&content, &b)?;
-        }
-        (content, final_title)
-    } else {
-        if !ctx.stdin_is_tty || !ctx.stderr_is_tty {
-            return Err(CommandError::Message(
-                "`tasks edit` requires an interactive terminal".to_string(),
-            ));
-        }
-        let p = ctx.stderr_presentation();
-        let _ = writeln!(
-            ctx.stderr,
-            "{} {}. Save and quit to commit; leave unchanged to cancel.",
-            p.paint("Editing", "1"),
-            p.task(&id, &task.title, " "),
-        );
-        let (edited, draft) = edit_in_editor(&task.content, &id.to_ascii_lowercase())?;
-        if edited == task.content {
-            remove_editor_draft(&draft);
-            ctx.stdout_presentation()
-                .write_task_result(ctx.stdout, "Unchanged", &id, &task.title, &task.path)
-                .map_err(io_err)?;
-            return Ok(());
-        }
-        let parsed_title = parse_title_header(&edited, &id)
-            .map_err(|e| format!("{e}; draft preserved at {}", draft.display()))?;
-        let new_base = task_filename(&id, &parsed_title);
-        if let Err(e) = parse_task_record(&edited, &id, &new_base) {
-            return Err(CommandError::Message(format!(
-                "{e}; draft preserved at {}",
-                draft.display()
-            )));
-        }
-        remove_editor_draft(&draft);
-        (edited, parsed_title)
     };
 
-    let new_base = task_filename(&id, &new_title);
-    let new_rel = if task.archived {
-        format!("{}/{new_base}", crate::store::archive_bucket(task.number))
+    let mut active_task = task;
+    let mut active_rel = old_rel;
+    let _task_lock = if renaming {
+        store.require_clean(&[&active_rel])?;
+        let id = active_task.id();
+        let lock = acquire_task_lock(&state_dir, &store.config.prefix, n)
+            .map_err(|e| format!("rename {id}: {e}"))?;
+        store = TaskStore::open(&opened, &ctx.env)?;
+        active_task = store.read_working(n)?;
+        active_rel = store.relative_path(&active_task);
+        let applied = match apply_non_interactive_edits(
+            &active_task,
+            &store.config.default_target_branch,
+            title_opt,
+            body_opt.as_deref(),
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                if let Err(clean_err) = store.require_clean(&[&active_rel]) {
+                    return Err(CommandError::Message(clean_err));
+                }
+                return Err(CommandError::Message(err));
+            }
+        };
+        title = applied.0;
+        content = applied.1;
+        renaming = applied.2;
+        Some(lock)
     } else {
-        new_base
+        None
     };
-    if new_rel == old_rel && new_content == task.content {
+
+    let id = active_task.id();
+    if !renaming && content == active_task.content {
+        store.require_clean(&[&active_rel])?;
         ctx.stdout_presentation()
-            .write_task_result(ctx.stdout, "Unchanged", &id, &task.title, &task.path)
+            .write_task_result(
+                ctx.stdout,
+                "Unchanged",
+                &id,
+                &active_task.title,
+                &active_task.path,
+            )
             .map_err(io_err)?;
         return Ok(());
     }
-    let new_path = if new_rel != old_rel {
+
+    let new_path = if renaming {
+        let new_base = task_filename(&id, &title);
         store.rename_task(
-            &task,
-            &new_rel,
-            new_content.as_bytes(),
+            &active_task,
+            &new_base,
+            content.as_bytes(),
             &format!("chore: edit {id}"),
             &ctx.sig_env,
         )?
     } else {
         store.commit_task_update(
-            &new_rel,
-            new_content.as_bytes(),
+            &active_rel,
+            content.as_bytes(),
             &format!("chore: edit {id}"),
             &ctx.sig_env,
         )?;
-        store.worktree_path.join(&new_rel)
+        store.worktree_path.join(&active_rel)
     };
     ctx.stdout_presentation()
         .write_task_result(
             ctx.stdout,
             "Edited",
             &id,
-            &new_title,
+            &title,
             &new_path.display().to_string(),
+        )
+        .map_err(io_err)?;
+    Ok(())
+}
+
+fn cmd_edit_interactive(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
+    let opened = open_repo(ctx)?;
+    require_implementation_worktree(&opened)?;
+    let _ = branch_signatures(&opened, &ctx.env, BRANCH, &ctx.sig_env)?;
+    let store = TaskStore::open(&opened, &ctx.env)?;
+    let nums = resolve_task_numbers(args, &store.config.prefix)?;
+    let n = nums[0];
+    let state_dir = repo_state_dir(&opened.common_dir);
+
+    let task = store.read_working(n)?;
+    if !ctx.stdin_is_tty || !ctx.stderr_is_tty {
+        return Err(CommandError::Message(
+            "`tasks edit` requires an interactive terminal".to_string(),
+        ));
+    }
+    let old_rel = store.relative_path(&task);
+    store.require_clean(&[&old_rel])?;
+    let original_stat = if store.checked_out {
+        Some(fs::symlink_metadata(&task.path).map_err(|e| format!("inspect {}: {e}", task.path))?)
+    } else {
+        None
+    };
+
+    let editor_cmd = resolve_editor_command()?;
+    let id = task.id();
+    let old_base = task
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&task.path)
+        .to_owned();
+    let draft = create_editor_draft(
+        &state_dir,
+        "edit-",
+        &old_base,
+        task.content.as_bytes(),
+        "Task edit",
+    )?;
+
+    let p = ctx.stderr_presentation();
+    let _ = writeln!(
+        ctx.stderr,
+        "{} {}. Save and quit to commit; leave unchanged to cancel.",
+        p.paint("Editing", "1"),
+        p.task(&id, &task.title, " "),
+    );
+    let _ = ctx.stderr.flush();
+
+    if let Err(err) = run_editor_command(&editor_cmd, &ctx.cwd, &draft.path) {
+        return match err {
+            EditorRunError::SpawnFailed(msg) => {
+                draft.remove();
+                Err(CommandError::Message(msg))
+            }
+            EditorRunError::NonZeroExit(msg) => {
+                draft.retain_notice(ctx.stderr, ctx.stderr_is_tty);
+                Err(CommandError::Message(msg))
+            }
+            EditorRunError::Interrupted(sig) => {
+                draft.remove();
+                Err(CommandError::Interrupted(sig))
+            }
+        };
+    }
+
+    let raw_bytes = match read_regular_file(&draft.path, true) {
+        Ok((data, _)) => data,
+        Err(e) => {
+            draft.retain_notice(ctx.stderr, ctx.stderr_is_tty);
+            return Err(CommandError::Message(format!("read edited draft: {e}")));
+        }
+    };
+    if raw_bytes == task.content.as_bytes() {
+        draft.remove();
+        ctx.stdout_presentation()
+            .write_task_result(ctx.stdout, "Unchanged", &id, &task.title, &task.path)
+            .map_err(io_err)?;
+        return Ok(());
+    }
+
+    let commit_res: Result<(String, PathBuf), CommandError> = (|| {
+        let edited = String::from_utf8(raw_bytes)
+            .map_err(|_| CommandError::Message("edited task must be UTF-8".to_string()))?;
+        let edited_title = parse_title_header(&edited, &id)?;
+        let _ = parse_status(&edited)?;
+        let target = validate_task_destination(&edited, &store.config.default_target_branch)?;
+
+        let new_base = task_filename(&id, &edited_title);
+        let renaming = new_base != old_base;
+        let previous_topic = match parse_topic(&task.content) {
+            Ok(Some(t)) => Ok(t),
+            Ok(None) => Ok(store.config.default_target_branch.clone()),
+            Err(e) => Err(e),
+        };
+        let changing_topic = previous_topic.as_deref() != Ok(target.as_str());
+
+        let _task_lock = if renaming {
+            Some(
+                acquire_task_lock(&state_dir, &store.config.prefix, n)
+                    .map_err(|e| format!("rename {id}: {e}"))?,
+            )
+        } else if changing_topic {
+            Some(
+                acquire_task_lock(&state_dir, &store.config.prefix, n)
+                    .map_err(|e| format!("change topic: {e}"))?,
+            )
+        } else {
+            None
+        };
+
+        let mut fresh_store = TaskStore::open(&opened, &ctx.env)?;
+        let _ = validate_task_destination(&edited, &fresh_store.config.default_target_branch)?;
+        let current = fresh_store.read_working(n)?;
+        const CONFLICT_ERR: &str =
+            "task changed while the editor was open; reconcile the draft and retry";
+        if current.path != task.path || current.content != task.content {
+            return Err(CommandError::Message(CONFLICT_ERR.to_string()));
+        }
+        if fresh_store.checked_out {
+            let actual_meta = match fs::symlink_metadata(&task.path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(CommandError::Message(CONFLICT_ERR.to_string()));
+                }
+                Err(e) => return Err(CommandError::Message(e.to_string())),
+            };
+            if let Some(ref orig) = original_stat {
+                if !same_file_version(orig, &actual_meta) {
+                    return Err(CommandError::Message(CONFLICT_ERR.to_string()));
+                }
+            }
+        }
+
+        let result_path = if renaming {
+            fresh_store.rename_task(
+                &current,
+                &new_base,
+                edited.as_bytes(),
+                &format!("chore: edit {id}"),
+                &ctx.sig_env,
+            )?
+        } else {
+            fresh_store.commit_task_update(
+                &old_rel,
+                edited.as_bytes(),
+                &format!("chore: edit {id}"),
+                &ctx.sig_env,
+            )?;
+            fresh_store.worktree_path.join(&old_rel)
+        };
+        Ok((edited_title, result_path))
+    })();
+
+    let (edited_title, result_path) =
+        finish_draft_result(Some(draft), commit_res, ctx.stderr, ctx.stderr_is_tty)?;
+    ctx.stdout_presentation()
+        .write_task_result(
+            ctx.stdout,
+            "Edited",
+            &id,
+            &edited_title,
+            &result_path.display().to_string(),
         )
         .map_err(io_err)?;
     Ok(())
@@ -1440,52 +1788,130 @@ fn cmd_archive(
     Ok(())
 }
 
+fn artifact_basename(raw_path: &str) -> String {
+    let trimmed = raw_path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return if raw_path.is_empty() {
+            ".".to_string()
+        } else {
+            "/".to_string()
+        };
+    }
+    trimmed.rsplit('/').next().unwrap_or(trimmed).to_owned()
+}
+
+fn print_artifact_paths(
+    out: &mut dyn Write,
+    is_tty: bool,
+    cwd: &Path,
+    store: &TaskStore<'_>,
+    task: &Task,
+    names: &[String],
+) -> Result<(), CommandError> {
+    let dir = store.worktree_path.join(task.artifact_directory());
+    for name in names {
+        let full = dir.join(name);
+        let rel = path_relative_to(&full, cwd).display().to_string();
+        let rendered = if is_tty {
+            terminal::without_controls(&terminal::plain(&rel))
+        } else {
+            rel
+        };
+        writeln!(out, "{rendered}").map_err(io_err)?;
+    }
+    Ok(())
+}
+
 fn cmd_store(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
     let opened = open_repo(ctx)?;
     let mut store = TaskStore::open(&opened, &ctx.env)?;
     let nums = resolve_task_numbers(args, &store.config.prefix)?;
     let n = nums[0];
-    let task = store.read(n)?;
-    let p = ctx.stdout_presentation();
 
     if args.positional.len() == 1 {
-        for name in store.artifacts(&task)? {
-            let full = store
-                .worktree_path
-                .join(task.artifact_directory())
-                .join(&name);
-            let rel = path_relative_to(&full, &ctx.cwd);
-            writeln!(ctx.stdout, "{}", p.inline(&rel.display().to_string())).map_err(io_err)?;
-        }
-        return Ok(());
+        let task = store.read_any(n)?;
+        let names = store.artifacts(&task)?;
+        return print_artifact_paths(
+            ctx.stdout,
+            ctx.stdout_is_tty,
+            &ctx.cwd,
+            &store,
+            &task,
+            &names,
+        );
     }
 
     require_implementation_worktree(&opened)?;
-    let mut files = Vec::new();
-    for raw_path in &args.positional[1..] {
+    let _ = branch_signatures(&opened, &ctx.env, BRANCH, &ctx.sig_env)?;
+    let task = store.read_working(n)?;
+    let existing = store.artifacts(&task)?;
+
+    let inputs = &args.positional[1..];
+    let mut names = Vec::with_capacity(inputs.len());
+    let mut counts: HashMap<String, usize> = HashMap::with_capacity(inputs.len());
+    for raw_path in inputs {
+        let base = artifact_basename(raw_path);
+        *counts.entry(base.clone()).or_insert(0) += 1;
+        names.push(base);
+    }
+
+    let mut conflict = false;
+    for (raw_path, name) in inputs.iter().zip(names.iter()) {
+        let present = store.artifact_present(&task, name, &existing)?;
+        if present || counts[name] > 1 {
+            conflict = true;
+            let _ = writeln!(ctx.stderr, "Colliding input: {raw_path:?}");
+        }
+    }
+    if conflict {
+        let _ = writeln!(ctx.stderr, "Stored artifacts for {}:", task.id());
+        let _ = print_artifact_paths(
+            ctx.stderr,
+            ctx.stderr_is_tty,
+            &ctx.cwd,
+            &store,
+            &task,
+            &existing,
+        );
+        return Err(CommandError::Message(
+            "artifact filenames collide; rename conflicting files and retry the whole batch"
+                .to_string(),
+        ));
+    }
+
+    let mut files = Vec::with_capacity(inputs.len());
+    for (raw_path, name) in inputs.iter().zip(names.iter()) {
         let raw = Path::new(raw_path);
         let full_in = if raw.is_absolute() {
             raw.to_path_buf()
         } else {
             ctx.cwd.join(raw)
         };
-        let name = raw
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| format!("invalid artifact path {raw_path:?}"))?
-            .to_owned();
-        let (bytes, _) = read_bounded_regular_file(&full_in, false, 16 << 20)
-            .map_err(|e| format!("read artifact {raw_path:?}: {e}"))?;
-        files.push((name, bytes));
+        let (bytes, _) = match read_regular_file(&full_in, true) {
+            Ok(v) => v,
+            Err(SafeFsError::NotRegularFile) => {
+                return Err(CommandError::Message(format!(
+                    "artifact must be a regular file: {raw_path:?}"
+                )));
+            }
+            Err(e) => {
+                return Err(CommandError::Message(format!(
+                    "read artifact {raw_path:?}: {e}"
+                )));
+            }
+        };
+        files.push((name.clone(), bytes));
     }
 
-    let stored = store.store_artifacts(&task, &files, &ctx.sig_env)?;
-    for rel in stored {
-        let full = store.worktree_path.join(&rel);
-        let disp = path_relative_to(&full, &ctx.cwd);
-        writeln!(ctx.stdout, "{}", p.inline(&disp.display().to_string())).map_err(io_err)?;
-    }
-    Ok(())
+    let _ = store.store_artifacts(&task, &files, &ctx.sig_env)?;
+    print_artifact_paths(
+        ctx.stdout,
+        ctx.stdout_is_tty,
+        &ctx.cwd,
+        &store,
+        &task,
+        &names,
+    )
 }
 
 fn resolve_worktree_arg(args: &ParsedArgs, cwd: &Path) -> Option<PathBuf> {
@@ -2030,9 +2456,31 @@ fn cmd_cleanup(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), Comman
     Ok(())
 }
 
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(path) {
+        return c;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+        if let Ok(mut canon) = fs::canonicalize(cur) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+    }
+    path.to_path_buf()
+}
+
 fn path_relative_to(path: &Path, base: &Path) -> PathBuf {
-    let p_abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let b_abs = fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+    let p_abs = canonicalize_best_effort(path);
+    let b_abs = canonicalize_best_effort(base);
     let p_comps: Vec<_> = p_abs.components().collect();
     let b_comps: Vec<_> = b_abs.components().collect();
     let mut common = 0;

@@ -26,7 +26,8 @@ use crate::inspect::{
     status_and_index_audit,
 };
 use crate::process::{
-    format_failure, run_captured, run_interactive, run_interactive_with_files, split_words,
+    InteractiveOutcome, format_failure, run_captured, run_interactive_stdout_to_stderr,
+    run_interactive_with_files, signal_name, split_words,
 };
 use crate::query::{format_utc_rfc3339, format_utc_rfc3339_nano, parse_rfc3339_system_time};
 use crate::safe_fs::{
@@ -37,7 +38,7 @@ use crate::signing::{parse_signing_policy, sign_payload, verify_merge_signature}
 use crate::sparse_merge::{SparseMergeError, merge_clean_into_index};
 use crate::state::{
     DurableBatch, LockError, LockProbeCache, StateLock, atomic_write, ensure_state_dir,
-    probe_lock_held, repo_state_dir,
+    probe_lock_held, repo_state_dir, validate_existing_state_dir,
 };
 use crate::store::{
     Task, TaskStore, append_note, format_id, has_merge_conflict, parse_number, parse_topic,
@@ -997,68 +998,101 @@ pub fn run_hook_if_present(
     Ok(())
 }
 
-/// Launch the configured interactive editor (`$VISUAL`, `$EDITOR`, or `vi`) on a
-/// draft file and return the edited content.
-pub fn edit_in_editor(initial: &str, prefix: &str) -> Result<(String, PathBuf), String> {
-    let editor_raw = std::env::var("VISUAL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("EDITOR")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or_else(|| "vi".to_string());
-    let mut cmd = split_words(&editor_raw)?;
+pub struct EditorDraft {
+    pub directory: PathBuf,
+    pub path: PathBuf,
+    pub label: String,
+}
 
-    let safe_prefix: String = prefix
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
+impl EditorDraft {
+    pub fn remove(&self) {
+        let _ = fs::remove_dir_all(&self.directory);
+    }
+
+    pub fn retain_notice(&self, stderr: &mut dyn Write, stderr_is_tty: bool) {
+        let raw_path = self.path.display().to_string();
+        let display_path = if stderr_is_tty {
+            terminal::without_controls(&terminal::plain(&raw_path))
+        } else {
+            raw_path
+        };
+        let _ = writeln!(
+            stderr,
+            "{} was not completed; draft retained at {display_path}",
+            self.label
+        );
+    }
+}
+
+pub enum EditorRunError {
+    SpawnFailed(String),
+    NonZeroExit(String),
+    Interrupted(i32),
+}
+
+/// Resolve and validate `$VISUAL`, `$EDITOR`, or default `vi` BEFORE printing
+/// any stderr prompt or creating draft directories.
+pub fn resolve_editor_command() -> Result<Vec<String>, String> {
+    for key in ["VISUAL", "EDITOR"] {
+        if let Ok(val) = std::env::var(key) {
+            if !val.trim().is_empty() {
+                return split_words(&val);
             }
-        })
-        .collect();
-    let safe_prefix = if safe_prefix.is_empty() {
-        "draft".to_string()
-    } else {
-        safe_prefix
-    };
-    let dir = create_private_temp_dir(&std::env::temp_dir(), &format!("tasks-{safe_prefix}-"))
+        }
+    }
+    Ok(vec!["vi".to_string()])
+}
+
+/// Create a private `0o700` draft directory under `state_dir` (`task-*` or
+/// `edit-*`) and write a `0o600` draft file inside it.
+pub fn create_editor_draft(
+    state_dir: &Path,
+    dir_prefix: &str,
+    filename: &str,
+    initial: &[u8],
+    label: &str,
+) -> Result<EditorDraft, String> {
+    let state_dir = ensure_state_dir(state_dir)?;
+    let dir = create_private_temp_dir(&state_dir, dir_prefix)
         .map_err(|e| format!("create draft tempdir: {e}"))?;
-    let draft = dir.join(format!("{safe_prefix}.md"));
-    if let Err(e) = write_private_new_file(&draft, initial.as_bytes()) {
+    let draft = dir.join(filename);
+    if let Err(e) = write_private_new_file(&draft, initial) {
         let _ = fs::remove_dir_all(&dir);
         return Err(format!("write draft: {e}"));
     }
-    cmd.push(draft.to_string_lossy().into_owned());
-
-    let code = run_interactive(&cmd, None, &[])?;
-    if code != 0 {
-        return Err(format!(
-            "editor exited with status {code}; draft preserved at {}",
-            draft.display()
-        ));
-    }
-    let (bytes, _) = read_bounded_regular_file(&draft, true, 8 << 20)
-        .map_err(|e| format!("read edited draft: {e}"))?;
-    let text = String::from_utf8(bytes).map_err(|_| {
-        format!(
-            "edited draft is not UTF-8; preserved at {}",
-            draft.display()
-        )
-    })?;
-    Ok((text, draft))
+    Ok(EditorDraft {
+        directory: dir,
+        path: draft,
+        label: label.to_owned(),
+    })
 }
 
-/// Remove a temporary draft file created by `edit_in_editor` and its enclosing
-/// private temp directory if empty.
-pub fn remove_editor_draft(draft: &Path) {
-    let _ = fs::remove_file(draft);
-    if let Some(parent) = draft.parent() {
-        let _ = fs::remove_dir(parent);
+/// Execute the resolved editor command on `draft_path` with `cwd` as working
+/// directory and child stdout redirected to stderr (dup of fd 2).
+pub fn run_editor_command(
+    command: &[String],
+    cwd: &Path,
+    draft_path: &Path,
+) -> Result<(), EditorRunError> {
+    let mut cmd = Vec::with_capacity(command.len() + 1);
+    cmd.extend_from_slice(command);
+    cmd.push(draft_path.to_string_lossy().into_owned());
+    match run_interactive_stdout_to_stderr(&cmd, Some(cwd), &[]) {
+        InteractiveOutcome::Exited(0) => Ok(()),
+        InteractiveOutcome::Exited(code) => Err(EditorRunError::NonZeroExit(format!(
+            "editor failed (exit status {code}); task edit cancelled"
+        ))),
+        InteractiveOutcome::Signaled(sig) => Err(EditorRunError::NonZeroExit(format!(
+            "editor failed (signal: {}); task edit cancelled",
+            signal_name(sig)
+        ))),
+        InteractiveOutcome::Interrupted(sig) => Err(EditorRunError::Interrupted(sig)),
+        InteractiveOutcome::SpawnError { message, .. } => Err(EditorRunError::SpawnFailed(
+            format!("editor failed ({message}); task edit cancelled"),
+        )),
+        InteractiveOutcome::WaitError { message } => Err(EditorRunError::NonZeroExit(format!(
+            "editor failed ({message}); task edit cancelled"
+        ))),
     }
 }
 
@@ -2147,18 +2181,14 @@ pub fn run_log_path(state_dir: &Path, number: usize) -> PathBuf {
 pub fn find_executable_in_path(
     name: &str,
     path_env: Option<&OsStr>,
-    cwd: &Path,
+    _cwd: &Path,
 ) -> Option<PathBuf> {
     let path_env = path_env?;
     for dir in std::env::split_paths(path_env) {
-        if dir.as_os_str().is_empty() {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
             continue;
         }
-        let candidate = if dir.is_absolute() {
-            dir.join(name)
-        } else {
-            cwd.join(dir).join(name)
-        };
+        let candidate = dir.join(name);
         if let Ok(meta) = fs::metadata(&candidate) {
             if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
                 return Some(candidate);
@@ -4000,6 +4030,20 @@ pub fn task_lock_busy_error(state_dir: &Path, prefix: &str, number: usize) -> St
         }
     }
     format!("{id} already has a running agent or task operation")
+}
+
+/// Probe whether the task lock for `(prefix, number)` is currently held
+/// without acquiring or creating the lock file (matching Go `checkTasksUnlocked`).
+pub fn check_task_unlocked(state_dir: &Path, prefix: &str, number: usize) -> Result<(), String> {
+    if !validate_existing_state_dir(state_dir)? {
+        return Ok(());
+    }
+    let path = task_lock_path(state_dir, prefix, number);
+    let held = probe_lock_held(&path).map_err(|e| e.to_string())?;
+    if held {
+        return Err(task_lock_busy_error(state_dir, prefix, number));
+    }
+    Ok(())
 }
 
 /// Acquire the exclusive task operation lock for `(prefix, number)`, formatting

@@ -192,6 +192,18 @@ pub fn open_regular_append(path: &Path, mode: u32) -> Result<File, SafeFsError> 
     Ok(file)
 }
 
+/// Reads all bytes from a verified regular file without a size cap (matching Go
+/// `state.ReadRegular`). Uses `open_regular_file` (`O_NONBLOCK` and optional
+/// `O_NOFOLLOW`) so symlinks (when `no_follow` is true), FIFOs, directories,
+/// and device nodes are rejected without blocking.
+pub fn read_regular_file(path: &Path, no_follow: bool) -> Result<(Vec<u8>, Metadata), SafeFsError> {
+    let (mut file, meta) = open_regular_file(path, no_follow)?;
+    let cap = (meta.len() as usize).min(1 << 20);
+    let mut buf = Vec::with_capacity(cap);
+    file.read_to_end(&mut buf).map_err(SafeFsError::Io)?;
+    Ok((buf, meta))
+}
+
 /// Reads at most `max_bytes` from a verified regular file.
 pub fn read_bounded_regular_file(
     path: &Path,

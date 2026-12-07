@@ -589,7 +589,7 @@ fn apfs_rename_and_artifact_case_collisions_and_literal_case_preservation() {
         let (code, _, err) = invoke_cli(&repo, &home, &["store", "1", src2.to_str().unwrap()]);
         assert_eq!(code, 1, "APFS artifact case collision must fail");
         assert!(
-            err.contains("already exists"),
+            err.contains("artifact filenames collide") && err.contains("Colliding input:"),
             "expected artifact collision error, got: {err}"
         );
         assert_eq!(run_git(&repo, &["rev-parse", BRANCH]), head_before);

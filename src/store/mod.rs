@@ -1028,6 +1028,28 @@ impl<'a> TaskStore<'a> {
         self.read_inner(number, true, false, true)
     }
 
+    /// Read a single ticket by number (including archived) without rejecting
+    /// heading/filename mismatches (matching Go `Store.Read`). Still enforces
+    /// uniqueness, missing-committed checks, regular-file, and UTF-8 rules.
+    pub fn read_any(&self, number: usize) -> Result<Task, String> {
+        self.read_inner(number, true, false, false)
+    }
+
+    /// Read a single unarchived ticket by number without rejecting
+    /// heading/filename mismatches (matching Go `Store.ReadWorking`).
+    /// Rejects archived tasks with `{id} is archived; run 'tasks unarchive {id}' first`.
+    pub fn read_working(&self, number: usize) -> Result<Task, String> {
+        let task = self.read_any(number)?;
+        if task.archived {
+            return Err(format!(
+                "{} is archived; run 'tasks unarchive {}' first",
+                task.id(),
+                task.id()
+            ));
+        }
+        Ok(task)
+    }
+
     /// Read a single ticket for display (regular-file + UTF-8 + uniqueness checks only,
     /// without `parse_task_record` status/heading/conflict rejection).
     pub fn read_for_display(&self, number: usize) -> Result<Task, String> {
@@ -1280,6 +1302,92 @@ impl<'a> TaskStore<'a> {
             sig_env,
         )?;
         Ok((n, id, self.worktree_path.join(&filename)))
+    }
+
+    /// Verify the checked-out `tasks/` worktree (if present) is idle and has no
+    /// uncommitted/staged changes or safety-hiding index flags on `selected` paths.
+    pub fn require_clean(&self, selected: &[&str]) -> Result<(), String> {
+        for &rel in selected {
+            validate_worktree_rel_path(rel.as_bytes())?;
+        }
+        if !self.checked_out {
+            return Ok(());
+        }
+        let wt = open_fail_closed(&self.worktree_path, self.env, &OpenHooks::default())
+            .map_err(|e| format!("open tasks worktree {}: {e}", self.worktree_path.display()))?;
+        let wt_head = read_head(&wt)?;
+        if wt_head.branch.as_deref() != Some(BRANCH) {
+            return Err(format!(
+                "tasks worktree {} is not checked out to {BRANCH}",
+                self.worktree_path.display()
+            ));
+        }
+        require_idle(&wt, None)?;
+        if selected.is_empty() {
+            return Ok(());
+        }
+        validate_index_format_file(&wt.repo.index_path())?;
+        let index = wt
+            .repo
+            .open_index()
+            .map_err(|e| format!("open tasks index: {e}"))?;
+        for &rel in selected {
+            if let Some(entry) = index.entry_by_path(rel.into()) {
+                if entry.stage() != gix::index::entry::Stage::Unconflicted
+                    || entry.flags.intersects(
+                        IndexFlags::ASSUME_VALID
+                            | IndexFlags::SKIP_WORKTREE
+                            | IndexFlags::INTENT_TO_ADD,
+                    )
+                {
+                    return Err(format!(
+                        "task index flags or conflict hide local state: {rel}"
+                    ));
+                }
+            }
+        }
+        let (changes, audit) = status_and_index_audit(&wt, false, Some(selected))?;
+        if audit.has_conflicts || !changes.is_empty() {
+            return Err(format!(
+                "tasks worktree {} has uncommitted changes on selected paths; commit or clean them first",
+                self.worktree_path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check whether an artifact filename collides with an existing committed
+    /// artifact for `task` (including case-insensitive filesystem aliases in a
+    /// checked-out `tasks/` worktree, matching Go `Store.ArtifactPresent`).
+    pub fn artifact_present(
+        &self,
+        task: &Task,
+        name: &str,
+        existing: &[String],
+    ) -> Result<bool, String> {
+        if existing.iter().any(|e| e == name) {
+            return Ok(true);
+        }
+        if !self.checked_out || !valid_artifact_name(name) {
+            return Ok(false);
+        }
+        let dir = task.artifact_directory();
+        preflight_worktree_parents(&self.worktree_path, &format!("{dir}/_"))?;
+        let candidate = self.worktree_path.join(&dir).join(name);
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("inspect {}: {e}", candidate.display())),
+        };
+        let cand_id = FileIdentity::from_metadata(&meta);
+        for stored in existing {
+            if let Ok(other) = fs::symlink_metadata(self.worktree_path.join(&dir).join(stored)) {
+                if FileIdentity::from_metadata(&other) == cand_id {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// List committed artifact filenames under `storage/<ID>/`, propagating
@@ -1698,7 +1806,7 @@ impl<'a> TaskStore<'a> {
 
             // Rename preflight: index duplicates + APFS case-insensitive collision check.
             if let Some(ref ren) = spec.rename {
-                let fresh = self.read(ren.number)?;
+                let fresh = self.read_working(ren.number)?;
                 if self.relative_path(&fresh) != ren.source {
                     return Err(format!("{} moved during edit planning; retry", fresh.id()));
                 }
@@ -2249,7 +2357,7 @@ impl<'a> TaskStore<'a> {
         let mut stored_paths = Vec::with_capacity(files.len());
         for (name, _) in files {
             if !valid_artifact_name(name) {
-                return Err(format!("invalid artifact name {name:?}"));
+                return Err(format!("invalid artifact filename: {name:?}"));
             }
             if !seen.insert(name.as_str()) {
                 return Err(format!(
@@ -2272,14 +2380,7 @@ impl<'a> TaskStore<'a> {
         if cur_head != self.head_id {
             return Err("tasks ref differs from caller expectation".to_string());
         }
-        let fresh = self.read(task.number)?;
-        if fresh.archived {
-            return Err(format!(
-                "{} is archived; run 'tasks unarchive {}' first",
-                fresh.id(),
-                fresh.id()
-            ));
-        }
+        let fresh = self.read_working(task.number)?;
 
         let existing = self.artifacts(&fresh)?;
         for (name, _) in files {
