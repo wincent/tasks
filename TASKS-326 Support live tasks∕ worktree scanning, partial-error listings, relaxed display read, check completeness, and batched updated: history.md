@@ -1,6 +1,6 @@
 # TASKS-326: Support live tasks/ worktree scanning, partial-error listings, relaxed display read, check completeness, and batched updated: history
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -30,3 +30,7 @@ Bring `TaskStore` read/scan/check/history semantics (`src/store/mod.rs`, `src/in
 
 - Run `bin/test`, `bin/vet`, and `bin/check-format`.
 - Add integration tests covering live worktree edits/untracked `(?)`/local deletes, partial-error `bare`/`list`/`search` (text + `--json`), `check` structural errors/misbucketed archives/non-UTF-8 committed filenames/symbolic `default_target_branch`/symlink `.tasks.yml`, `show` on malformed/duplicate/symlink tasks, and `updated:` across archive moves & 2nd-parent merges plus benchmark on a multi-hundred-task store.
+
+## Merged (2026-12-07T10:45:22Z)
+
+Merged into `rust` at `c75a39f4c62c5c64f894f8537e22e67fdbabf85b`.
