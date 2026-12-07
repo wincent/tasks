@@ -1,6 +1,6 @@
 # TASKS-355: Update ADR-0006 periodic technical debt sweep docs and prompts for Rust and ADR-0014
 
-Status: open
+Status: active
 
 ## Description
 
