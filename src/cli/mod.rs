@@ -22,7 +22,7 @@ use crate::store::{
     parse_task_record, parse_title_header, task_filename, valid_status, valid_title, valid_topic,
     with_description, with_status, with_title,
 };
-use crate::tail::{now_unix_secs, tail_session_file};
+use crate::tail::{now_unix_secs, open_validated_tail_session, tail_session_file};
 use crate::terminal::{self, Presentation, ProgramStatus};
 use crate::transactions::SignatureEnv;
 
@@ -101,7 +101,7 @@ impl<'a> CliContext<'a> {
         let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
         let tmux = std::env::var("TMUX").ok();
         let term = std::env::var("TERM").ok();
-        let no_color = std::env::var("NO_COLOR").ok();
+        let no_color = std::env::var_os("NO_COLOR").map(|v| v.to_string_lossy().into_owned());
         let terminal_status_env = std::env::var("TASKS_TERMINAL_STATUS").ok();
         let stdout_columns = if stdout_is_tty {
             terminal::columns_fd(libc::STDOUT_FILENO)
@@ -149,6 +149,12 @@ impl<'a> CliContext<'a> {
             self.term.as_deref(),
             self.stderr_columns,
         )
+    }
+
+    /// Compute tail ANSI coloring using `NO_COLOR` presence (`ctx.no_color.is_none()`),
+    /// matching Go `streams.color(streams.Out)` and `terminal::color_enabled`.
+    pub fn stdout_color(&self) -> bool {
+        self.stdout_is_tty && self.no_color.is_none() && self.term.as_deref() != Some("dumb")
     }
 
     fn sanitize(&self, s: &str) -> String {
@@ -1356,9 +1362,14 @@ fn cmd_tail(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
     let n = if let Some(raw) = args.positional.first() {
         parse_task_arg(raw, &store.config.prefix)?
     } else {
+        let scanned = store
+            .scan(false, false)
+            .map_err(|e| format!("cannot infer active task; use `tasks tail NUMBER`: {e}"))?;
         let mut active: Vec<Task> = Vec::new();
-        for t in store.scan(false, false)? {
-            if describe_task_activity(&state_dir, &t, false)?.status == "active" {
+        for t in scanned {
+            let desc = describe_task_activity(&state_dir, &t, false)
+                .map_err(|e| format!("cannot infer active task; use `tasks tail NUMBER`: {e}"))?;
+            if desc.status == "active" {
                 active.push(t);
             }
         }
@@ -1376,28 +1387,30 @@ fn cmd_tail(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
     };
     let task = store.read(n)?;
     let id = task.id();
-    let saved = workflow::read_task_session(&state_dir, n)?;
-    let Some(rec) = saved.filter(|r| !r.session_file.is_empty()) else {
+    let mut rec = workflow::read_task_session(&state_dir, n)?;
+    if rec.is_none() {
+        if let Some((_, wt)) = find_task_worktree(&opened, &ctx.env, &id)? {
+            let wt_canon = fs::canonicalize(&wt).unwrap_or(wt);
+            rec = Some(workflow::TaskSessionRecord {
+                worktree: wt_canon.to_string_lossy().into_owned(),
+                ..Default::default()
+            });
+        }
+    }
+    if let Some(ref mut r) = rec {
+        if r.session_file.is_empty() && !r.worktree.is_empty() {
+            if let Some(legacy_path) = workflow::legacy_session(&state_dir, &r.worktree, n)? {
+                r.session_file = legacy_path;
+            }
+        }
+    }
+    let Some(rec) = rec.filter(|r| !r.session_file.is_empty()) else {
         return Err(format!("no saved Pi session for {id}"));
     };
     let session_path = PathBuf::from(&rec.session_file);
-    let wt_path = if !rec.worktree.is_empty() {
-        PathBuf::from(&rec.worktree)
-    } else {
-        find_task_worktree(&opened, &ctx.env, &id)?
-            .map(|(_, p)| p)
-            .unwrap_or_else(|| workflow::default_task_worktree_dir(&opened, &id))
-    };
-    // Verify the session file can be opened before printing the header, or match Go's header-after-open order.
-    let _ = crate::safe_fs::open_regular_file(&session_path, true).map_err(|e| {
-        format!(
-            "open saved Pi session {}: {e}",
-            session_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-        )
-    })?;
+    let wt_path = PathBuf::from(&rec.worktree);
+    let (file, identity) =
+        open_validated_tail_session(&session_path, &wt_path, rec.session_id.as_deref())?;
     let header = format!(
         "{id}: {}\nFollowing {} (Ctrl-C stops the viewer)",
         task.title,
@@ -1405,15 +1418,17 @@ fn cmd_tail(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
     );
     let _ = writeln!(ctx.stderr, "{}", terminal::plain(&header));
     let _ = ctx.stderr.flush();
-    let follow = !args.flag("--no-follow");
-    let styled = ctx.stdout_presentation().styled;
+    let color = ctx.stdout_color();
     tail_session_file(
+        file,
+        identity,
         &session_path,
         &wt_path,
         rec.session_id.as_deref(),
         ctx.stdout,
-        styled,
-        follow,
+        ctx.stderr,
+        color,
+        true,
         None,
     )
 }

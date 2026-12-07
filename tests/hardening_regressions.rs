@@ -1670,7 +1670,7 @@ fn build_status_report_rejects_symlink_fifo_and_invalid_session_headers() {
             .activity
             .as_ref()
             .map(|a| a.description.as_str()),
-        Some("running bash")
+        Some("Running bash...")
     );
 
     // 2. Symlinked session file is rejected (O_NOFOLLOW).

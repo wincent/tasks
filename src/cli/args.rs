@@ -716,7 +716,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             min_pos: 0,
             max_pos: 1,
             pass_args_after: None,
-            options: &[("--no-follow", OptKind::Flag)],
+            options: &[],
             short_aliases: &[],
             rejected_flags: &[],
         },

@@ -10,7 +10,9 @@ use tasks::query::{QueryRecord, parse_query};
 use tasks::signing::{parse_signing_policy, validate_armor};
 use tasks::state::{LockError, StateLock, atomic_write};
 use tasks::store::valid_status;
-use tasks::tail::{ActivityTracker, render_entry, tail_session_file, validate_header};
+use tasks::tail::{
+    ActivityTracker, open_validated_tail_session, render_entry, tail_session_file, validate_header,
+};
 use tasks::terminal::{ProgramStatus, plain};
 use tasks::transactions::SignatureEnv;
 use tempfile::TempDir;
@@ -179,7 +181,7 @@ fn test_tail_activity_tracker_and_renderer() {
     let f = fs::File::open(&sess).unwrap();
     let mut tracker = ActivityTracker::new(f, sess.clone()).unwrap();
     let act = tracker.poll(1700000030).unwrap().unwrap();
-    assert_eq!(act.description, "finished bash");
+    assert_eq!(act.description, "Finished bash.");
 
     let val: serde_json::Value = serde_json::from_str(line1).unwrap();
     let rendered = render_entry(&val, false).unwrap();
@@ -188,8 +190,23 @@ fn test_tail_activity_tracker_and_renderer() {
         "got: {rendered}"
     );
 
+    let (file, identity) = open_validated_tail_session(&sess, &wt, Some("s-1")).unwrap();
     let mut out = Vec::new();
-    tail_session_file(&sess, &wt, Some("s-1"), &mut out, false, false, None).unwrap();
+    let mut diag = Vec::new();
+    tail_session_file(
+        file,
+        identity,
+        &sess,
+        &wt,
+        Some("s-1"),
+        &mut out,
+        &mut diag,
+        false,
+        false,
+        None,
+    )
+    .unwrap();
+    assert!(diag.is_empty());
     let text = String::from_utf8(out).unwrap();
     assert!(
         text.contains("[assistant] 1700000010\n[tool bash → cargo test]"),

@@ -982,10 +982,10 @@ fn test_watch_status_with_clock_cadence_and_osc7501_transitions() {
     assert!(text.starts_with(WATCH_ENTER));
     assert!(text.ends_with(WATCH_LEAVE));
     assert!(text.contains("EXAMPLE-1  active (1s, pid 11111)  Watched task"));
-    assert!(text.contains("  Last activity (1.4s): running bash"));
-    assert!(text.contains("  Last activity (1.5s): running bash"));
-    assert!(text.contains("  Last activity (29.9s): running bash"));
-    assert!(text.contains("  Last activity (30s): running bash"));
+    assert!(text.contains("  Last activity (1.4s): Running bash..."));
+    assert!(text.contains("  Last activity (1.5s): Running bash..."));
+    assert!(text.contains("  Last activity (29.9s): Running bash..."));
+    assert!(text.contains("  Last activity (30s): Running bash..."));
     assert!(text.contains("No active runs, merges or blocked tasks."));
 
     // Verify OSC 7501 lifecycle: working -> done -> clear (and clear comes BEFORE WATCH_LEAVE).
@@ -1227,7 +1227,7 @@ fn test_status_watch_validation_and_real_pty_sigint_clean_exit() {
     assert!(pty_out.contains("Live PTY task"));
     assert!(pty_out.contains("  Checkout: ~/repo"));
     assert!(pty_out.contains("  Last activity ("));
-    assert!(pty_out.contains("running read"));
+    assert!(pty_out.contains("Running read..."));
     assert!(
         pty_out.contains("7501;state=working:") && pty_out.contains("7501;state=clear:"),
         "expected OSC 7501 working+clear in PTY output: {pty_out:?}"

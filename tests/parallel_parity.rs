@@ -723,7 +723,7 @@ fn test_parallel_scoped_watch_view_hides_unrelated_and_keeps_completed() {
     for want in [
         "EXAMPLE-1  active (6s, pid 4101)  Launched one",
         "EXAMPLE-2  active (6s, pid 4102)  Launched two",
-        "Last activity (1.0s): running bash",
+        "Last activity (1.0s): Running bash...",
         "EXAMPLE-1  merged (6s)  Launched one",
     ] {
         assert!(body.contains(want), "watch body missing {want:?}:\n{body}");
