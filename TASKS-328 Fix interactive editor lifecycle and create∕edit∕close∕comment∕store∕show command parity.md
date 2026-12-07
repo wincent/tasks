@@ -1,6 +1,6 @@
 # TASKS-328: Fix interactive editor lifecycle and create/edit/close/comment/store/show command parity
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
