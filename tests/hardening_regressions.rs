@@ -1,3 +1,6 @@
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)]
 mod common;
 
 use std::collections::BTreeMap;
@@ -8,7 +11,7 @@ use std::path::Path;
 use std::process::Command;
 use std::thread;
 
-use common::{PtyOptions, make_fifo, open_pty, pty_stdio_all};
+use common::{PtyOptions, is_root, make_fifo, open_pty, pty_stdio_all};
 
 use gix::objs::tree::{Entry as TreeEntryObj, EntryKind};
 use gix::prelude::Write as ObjWrite;
@@ -285,8 +288,7 @@ echo 'Good "git" signature for alice@example.invalid with ED25519 key SHA256:abc
     );
 
     // 5. EACCES on revocationFile parent directory MUST fail closed (when non-root).
-    // SAFETY: `geteuid` has no preconditions and cannot fail.
-    if unsafe { libc::geteuid() } != 0 {
+    if !is_root() {
         let locked_dir = tmp.path().join("locked-rev-dir");
         fs::create_dir(&locked_dir).unwrap();
         let locked_rev = locked_dir.join("revocations");

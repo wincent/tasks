@@ -1,3 +1,6 @@
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)]
 mod common;
 
 use std::cell::Cell;
@@ -10,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use common::{PtyOptions, PtySize, open_pty};
+use common::{PidGuard, PtyOptions, PtySize, open_pty, pid_alive, send_signal};
 
 use tasks::cli::workflow::{
     PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions, TaskSessionRecord, WATCH_ENTER,
@@ -25,22 +28,6 @@ use tasks::store::{TaskStore, with_status};
 use tasks::terminal::{Presentation, ProgramStatus};
 use tasks::transactions::SignatureEnv;
 use tempfile::TempDir;
-
-struct PidGuard(Vec<libc::pid_t>);
-
-impl Drop for PidGuard {
-    fn drop(&mut self) {
-        for &pid in &self.0 {
-            if pid > 0 {
-                // SAFETY: `pid > 0` was recorded from a background helper
-                // spawned by this test, and `kill` takes no pointer arguments.
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                }
-            }
-        }
-    }
-}
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -236,11 +223,11 @@ fn test_parallel_detached_grandchild_holding_stdout_does_not_hang() {
     let elapsed = start.elapsed();
 
     // Collect and guard grandchild PIDs so they are always killed on test exit.
-    let mut guard = PidGuard(Vec::new());
+    let mut guard = PidGuard::new();
     for n in [1usize, 2] {
         let pid_str = fs::read_to_string(pid_dir.join(format!("grandchild-{n}.pid"))).unwrap();
         let pid: libc::pid_t = pid_str.trim().parse().unwrap();
-        guard.0.push(pid);
+        guard.push(pid);
     }
 
     assert!(res.is_ok(), "launch_parallel_runs failed: {res:?}");
@@ -252,11 +239,7 @@ fn test_parallel_detached_grandchild_holding_stdout_does_not_hang() {
     // Confirm at least one grandchild is STILL alive holding run-<N>.log open,
     // proving we returned without waiting for pipe/FD EOF.
     assert!(
-        guard.0.iter().any(|&pid| {
-            // SAFETY: Signal `0` probes process existence without delivering a
-            // signal.
-            unsafe { libc::kill(pid, 0) == 0 }
-        }),
+        guard.pids().iter().any(|&pid| pid_alive(pid)),
         "expected detached sleep grandchildren to still be alive after worker exit"
     );
 
@@ -929,21 +912,18 @@ fn test_parallel_real_pty_watch_and_sigint_clean_termination() {
     std::thread::sleep(Duration::from_millis(350));
 
     // Record mock pi PIDs for cleanup (since `launch_pi` starts pi in its own session).
-    let mut guard = PidGuard(Vec::new());
+    let mut guard = PidGuard::new();
     for n in [1usize, 2] {
         if let Ok(s) = fs::read_to_string(pid_dir.join(format!("pi-{n}.pid"))) {
             if let Ok(pid) = s.trim().parse::<libc::pid_t>() {
-                guard.0.push(pid);
+                guard.push(pid);
             }
         }
     }
 
     // Send SIGINT to `tasks run --parallel`.
-    // SAFETY: `child` is our direct unreaped child (`child.wait()` runs on the
-    // next line), so its PID cannot have been reused.
-    unsafe {
-        libc::kill(child.id() as libc::pid_t, libc::SIGINT);
-    }
+    send_signal(child.id() as libc::pid_t, libc::SIGINT)
+        .expect("send SIGINT to tasks run --parallel");
 
     let status = child.wait().unwrap();
     let pty_out = reader.join().unwrap();
@@ -1082,21 +1062,18 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
         assert!(Instant::now() < deadline, "mock pi workers did not start");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let mut guard = PidGuard(Vec::new());
+    let mut guard = PidGuard::new();
     for n in [3usize, 4] {
         if let Ok(s) = fs::read_to_string(pid_dir.join(format!("pi-{n}.pid"))) {
             if let Ok(pid) = s.trim().parse::<libc::pid_t>() {
-                guard.0.push(pid);
+                guard.push(pid);
             }
         }
     }
 
     let start = Instant::now();
-    // SAFETY: `term_child` is our direct unreaped child (`term_child.wait()`
-    // runs on the next line), so its PID cannot have been reused.
-    unsafe {
-        libc::kill(term_child.id() as libc::pid_t, libc::SIGTERM);
-    }
+    send_signal(term_child.id() as libc::pid_t, libc::SIGTERM)
+        .expect("send SIGTERM to tasks run --parallel");
     let term_status = term_child.wait().unwrap();
     assert_eq!(
         term_status.signal(),

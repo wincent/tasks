@@ -1,3 +1,6 @@
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)]
 mod common;
 
 use std::fs;
@@ -7,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{PtyOptions, PtySize, open_pty, pty_stdio_all};
+use common::{
+    ProcessGroupGuard, PtyOptions, PtySize, open_pty, pid_alive, pty_stdio_all, send_signal,
+};
 
 use tasks::cli::workflow::{
     TaskSessionRecord, checkout_use_lock_path, run_lock_path, task_lock_path, write_task_session,
@@ -18,25 +23,6 @@ use tasks::store::TaskStore;
 use tempfile::TempDir;
 
 const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
-
-struct PidGuard(Vec<libc::pid_t>);
-
-impl Drop for PidGuard {
-    fn drop(&mut self) {
-        for &pid in &self.0 {
-            if pid > 1 {
-                // SAFETY: `pid > 1` was recorded from a process spawned by
-                // this test, and `kill` takes no pointer arguments; cleaning up
-                // both `-pid` and `pid` prevents leaked background helpers on
-                // test failure.
-                unsafe {
-                    let _ = libc::kill(-pid, libc::SIGKILL);
-                    let _ = libc::kill(pid, libc::SIGKILL);
-                }
-            }
-        }
-    }
-}
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -104,19 +90,6 @@ fn read_pid_file(path: &Path) -> libc::pid_t {
         .trim()
         .parse::<libc::pid_t>()
         .unwrap()
-}
-
-fn pid_alive(pid: libc::pid_t) -> bool {
-    if pid <= 1 {
-        return false;
-    }
-    // SAFETY: `pid > 1` and signal `0` probes process existence without
-    // delivering a signal.
-    let rc = unsafe { libc::kill(pid, 0) };
-    if rc == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 struct TestRepo {
@@ -476,7 +449,7 @@ fn test_lock_lending_across_sigkill_and_background_grandchildren() {
     repo.create_task("Shell lending", "requirements");
 
     let state_dir = repo.state_dir();
-    let mut guard = PidGuard(Vec::new());
+    let mut guard = ProcessGroupGuard::new();
 
     // Case 1: `tasks run 1` launcher killed with SIGKILL while mock `pi` is running.
     let pi1_pid_file = repo.tmp.path().join("pi1.pid");
@@ -494,10 +467,10 @@ fn test_lock_lending_across_sigkill_and_background_grandchildren() {
         .spawn()
         .expect("spawn tasks run 1");
     let launcher_pid = launcher.id() as libc::pid_t;
-    guard.0.push(launcher_pid);
+    guard.push(launcher_pid);
 
     let pi1_pid = read_pid_file(&pi1_pid_file);
-    guard.0.push(pi1_pid);
+    guard.push(pi1_pid);
 
     let tlock1 = task_lock_path(&state_dir, "LEND", 1);
     let rlock1 = run_lock_path(&state_dir, 1);
@@ -505,11 +478,7 @@ fn test_lock_lending_across_sigkill_and_background_grandchildren() {
     assert!(probe_lock_held(&rlock1).unwrap());
 
     // Kill launcher with SIGKILL and reap it.
-    // SAFETY: `launcher` is our direct unreaped child (`launcher.wait()` runs
-    // on the next line), so `launcher_pid` cannot have been reused.
-    unsafe {
-        let _ = libc::kill(launcher_pid, libc::SIGKILL);
-    }
+    let _ = send_signal(launcher_pid, libc::SIGKILL);
     let _ = launcher.wait();
 
     // Both exclusive locks MUST remain held by the surviving mock `pi`!
@@ -543,7 +512,7 @@ fn test_lock_lending_across_sigkill_and_background_grandchildren() {
         "expected process-group diagnostic, got: {err2:?}"
     );
     let bg2_pid = read_pid_file(&bg2_pid_file);
-    guard.0.push(bg2_pid);
+    guard.push(bg2_pid);
 
     let tlock2 = task_lock_path(&state_dir, "LEND", 2);
     let rlock2 = run_lock_path(&state_dir, 2);
@@ -555,11 +524,7 @@ fn test_lock_lending_across_sigkill_and_background_grandchildren() {
         matches!(StateLock::try_exclusive(&rlock2), Err(LockError::Busy)),
         "run lock must stay held by surviving run grandchild"
     );
-    // SAFETY: `bg2_pid` was just recorded by this test's `sleep 60` grandchild
-    // and is confirmed alive holding `tlock2`/`rlock2`.
-    unsafe {
-        let _ = libc::kill(bg2_pid, libc::SIGKILL);
-    }
+    let _ = send_signal(bg2_pid, libc::SIGKILL);
     wait_until(Duration::from_secs(5), "bg2 locks to release", || {
         !probe_lock_held(&tlock2).unwrap() && !probe_lock_held(&rlock2).unwrap()
     });
@@ -576,7 +541,7 @@ fn test_lock_lending_across_sigkill_and_background_grandchildren() {
         "tasks pi 3 without commits should exit 1: {pty_out3}"
     );
     let bg3_pid = read_pid_file(&bg3_pid_file);
-    guard.0.push(bg3_pid);
+    guard.push(bg3_pid);
 
     let tlock3 = task_lock_path(&state_dir, "LEND", 3);
     let rlock3 = run_lock_path(&state_dir, 3);
@@ -588,11 +553,7 @@ fn test_lock_lending_across_sigkill_and_background_grandchildren() {
         matches!(StateLock::try_exclusive(&rlock3), Err(LockError::Busy)),
         "run lock must stay held by surviving interactive pi grandchild"
     );
-    // SAFETY: `bg3_pid` was just recorded by this test's `sleep 60` grandchild
-    // and is confirmed alive holding `tlock3`/`rlock3`.
-    unsafe {
-        let _ = libc::kill(bg3_pid, libc::SIGKILL);
-    }
+    let _ = send_signal(bg3_pid, libc::SIGKILL);
     wait_until(Duration::from_secs(5), "bg3 locks to release", || {
         !probe_lock_held(&tlock3).unwrap() && !probe_lock_held(&rlock3).unwrap()
     });
@@ -636,17 +597,13 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
         .spawn()
         .expect("spawn tasks sh 4");
     let sh_launcher_pid = sh_launcher.id() as libc::pid_t;
-    guard.0.push(sh_launcher_pid);
+    guard.push(sh_launcher_pid);
 
     let sh_child_pid = read_pid_file(&sh_pid_file);
-    guard.0.push(sh_child_pid);
+    guard.push(sh_child_pid);
 
     // SIGKILL the `tasks sh` launcher and reap it.
-    // SAFETY: `sh_launcher` is our direct unreaped child (`sh_launcher.wait()`
-    // runs on the next line), so `sh_launcher_pid` cannot have been reused.
-    unsafe {
-        let _ = libc::kill(sh_launcher_pid, libc::SIGKILL);
-    }
+    let _ = send_signal(sh_launcher_pid, libc::SIGKILL);
     let _ = sh_launcher.wait();
 
     // Shared checkout-use lock stays held (exclusive fails Busy, concurrent shared succeeds).
@@ -676,17 +633,13 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
         repo.run_tasks(&["sh", "4", "--", "/bin/sh", "-c", &sh_bg_script], &[]);
     assert_eq!(sh_bg_code, 0, "tasks sh 4 bg failed: {sh_bg_err}");
     let sh_bg_pid = read_pid_file(&sh_bg_pid_file);
-    guard.0.push(sh_bg_pid);
+    guard.push(sh_bg_pid);
 
     assert!(
         matches!(StateLock::try_exclusive(&lease4), Err(LockError::Busy)),
         "checkout-use lease must remain held by surviving tasks sh grandchild"
     );
-    // SAFETY: `sh_bg_pid` was just recorded by this test's `sleep 60`
-    // grandchild and is confirmed alive holding `lease4`.
-    unsafe {
-        let _ = libc::kill(sh_bg_pid, libc::SIGKILL);
-    }
+    let _ = send_signal(sh_bg_pid, libc::SIGKILL);
     wait_until(
         Duration::from_secs(5),
         "lease4 to release after grandchild kill",

@@ -22,10 +22,14 @@ pub(crate) mod test_common;
 #[cfg(test)]
 mod test_common_tests {
     use std::fs;
+    use std::io;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::FileTypeExt;
 
-    use crate::test_common::{PtyOptions, PtySize, make_fifo, open_pty};
+    use crate::test_common::{
+        PtyOptions, PtySize, fd_has_cloexec, is_root, kill_process_group, make_fifo, open_pty,
+        pgid_alive, pid_alive, send_signal,
+    };
 
     #[test]
     fn open_pty_sets_cloexec_winsize_and_optional_onlcr() {
@@ -34,11 +38,7 @@ mod test_common_tests {
             disable_onlcr: true,
         });
         for file in [&master, &slave] {
-            // SAFETY: `file` is a live owned PTY descriptor and `F_GETFD`
-            // takes no pointer arguments.
-            let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
-            assert!(flags >= 0);
-            assert_ne!(flags & libc::FD_CLOEXEC, 0, "expected FD_CLOEXEC");
+            assert!(fd_has_cloexec(file), "expected FD_CLOEXEC");
         }
 
         // SAFETY: `libc::winsize` is a plain C struct of integers where an
@@ -66,5 +66,28 @@ mod test_common_tests {
         let fifo = tmp.path().join("pipe.fifo");
         make_fifo(&fifo);
         assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+    }
+
+    #[test]
+    fn process_helpers_validate_ids_and_probe_self() {
+        for invalid in [0, -1, -42] {
+            assert_eq!(
+                send_signal(invalid, 0).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert!(!pid_alive(invalid));
+        }
+        for invalid in [1, 0, -1, -42] {
+            assert_eq!(
+                kill_process_group(invalid, 0).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert!(!pgid_alive(invalid));
+        }
+
+        let self_pid = std::process::id() as libc::pid_t;
+        assert!(pid_alive(self_pid));
+        assert!(send_signal(self_pid, 0).is_ok());
+        let _ = is_root();
     }
 }

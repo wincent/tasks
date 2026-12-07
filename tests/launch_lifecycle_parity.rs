@@ -1,15 +1,21 @@
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)]
 mod common;
 
 use std::fs;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{PtyOptions, PtySize, open_pty as open_pty_with};
+use common::{
+    ProcessGroupGuard, PtyOptions, PtySize, fd_has_cloexec, open_pty as open_pty_with, pgid_alive,
+    pid_alive, send_signal, spawn_with_inherited_fd,
+};
 
 use tasks::cli::workflow::{DetachedReady, checkout_session_path, read_task_session, run_log_path};
 use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
@@ -18,25 +24,6 @@ use tasks::store::{TaskStore, with_status};
 use tempfile::TempDir;
 
 const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
-
-struct ProcessGroupGuard(Vec<libc::pid_t>);
-
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        for &pid in &self.0 {
-            if pid > 0 {
-                // SAFETY: `pid > 0` was recorded from a process spawned by
-                // this test (in its own session via `setsid()`), and `kill`
-                // takes no pointer arguments; cleaning up both `-pid` and `pid`
-                // prevents leaked helpers on test failure.
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                    libc::kill(pid, libc::SIGKILL);
-                }
-            }
-        }
-    }
-}
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -88,26 +75,6 @@ fn write_executable(path: &Path, script: &str) {
     let mut perms = fs::metadata(path).unwrap().permissions();
     perms.set_mode(0o755);
     fs::set_permissions(path, perms).unwrap();
-}
-
-fn pid_alive(pid: libc::pid_t) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    // SAFETY: `pid > 0` and signal `0` probes process existence without
-    // delivering a signal.
-    let rc = unsafe { libc::kill(pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-fn pgroup_alive(pid: libc::pid_t) -> bool {
-    if pid <= 1 {
-        return false;
-    }
-    // SAFETY: `pid > 1` and signal `0` probes process-group existence without
-    // delivering a signal.
-    let rc = unsafe { libc::kill(-pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 fn wait_until(timeout: Duration, desc: &str, mut cond: impl FnMut() -> bool) {
@@ -476,15 +443,11 @@ wait
         .trim()
         .parse()
         .unwrap();
-    let _guard = ProcessGroupGuard(vec![pi_pid, grandchild_pid]);
+    let _guard = ProcessGroupGuard::with_pids([pi_pid, grandchild_pid]);
 
     // Give `tasks run` a moment to settle into wait loop, then send SIGINT.
     std::thread::sleep(Duration::from_millis(100));
-    // SAFETY: `child` is our direct unreaped child (`child.wait()` runs on the
-    // next line), so its PID cannot have been reused.
-    unsafe {
-        libc::kill(child.id() as libc::pid_t, libc::SIGINT);
-    }
+    send_signal(child.id() as libc::pid_t, libc::SIGINT).expect("send SIGINT to tasks run");
 
     let status = child.wait().unwrap();
     let stdout = out_reader.join().unwrap();
@@ -499,7 +462,7 @@ wait
     wait_until(
         Duration::from_secs(5),
         "mock pi process group to exit",
-        || !pid_alive(pi_pid) && !pid_alive(grandchild_pid) && !pgroup_alive(pi_pid),
+        || !pid_alive(pi_pid) && !pid_alive(grandchild_pid) && !pgid_alive(pi_pid),
     );
 
     // Task must be marked `blocked`, session finished (started_at cleared, pid cleared).
@@ -565,13 +528,9 @@ wait
         .trim()
         .parse()
         .unwrap();
-    let _guard2 = ProcessGroupGuard(vec![pi_pid2]);
+    let _guard2 = ProcessGroupGuard::with_pids([pi_pid2]);
     std::thread::sleep(Duration::from_millis(100));
-    // SAFETY: `child2` is our direct unreaped child (`child2.wait()` runs on
-    // the next line), so its PID cannot have been reused.
-    unsafe {
-        libc::kill(child2.id() as libc::pid_t, libc::SIGINT);
-    }
+    send_signal(child2.id() as libc::pid_t, libc::SIGINT).expect("send SIGINT to tasks go");
     let status2 = child2.wait().unwrap();
     let stdout2 = out_reader2.join().unwrap();
     let stderr2 = err_reader2.join().unwrap();
@@ -874,7 +833,7 @@ esac
         gate = gate
     ));
 
-    let mut guard = ProcessGroupGuard(Vec::new());
+    let mut guard = ProcessGroupGuard::new();
 
     // 7 & 9a. Fresh-repo `--background` with `--prompt=-leading-dash-bg`.
     let (code, out, err) = env.run_tasks(
@@ -886,7 +845,7 @@ esac
         "fresh-repo --background failed:\nout={out}\nerr={err}"
     );
     let pid1 = parse_bg_pid(&out);
-    guard.0.push(pid1);
+    guard.push(pid1);
 
     let state_meta = fs::symlink_metadata(&state_dir).unwrap();
     assert!(state_meta.file_type().is_dir());
@@ -962,7 +921,7 @@ esac
     let (code, out4, err4) = env.run_tasks(&["run", "4", "--background"], &[]);
     assert_eq!(code, 0, "run 4 --background start failed: {err4}");
     let pid4 = parse_bg_pid(&out4);
-    guard.0.push(pid4);
+    guard.push(pid4);
     wait_until(Duration::from_secs(15), "background task 4 to exit", || {
         env.task_status(4) == "blocked" && !pid_alive(pid4)
     });
@@ -1186,6 +1145,7 @@ exit 0
     //    `__run-detached` adopts the FD first and delivers the `open_repo`
     //    failure as structured JSON on the readiness pipe.
     let (mut pipe_r, pipe_w) = io::pipe().expect("readiness pipe");
+    assert!(fd_has_cloexec(&pipe_w), "std::io::pipe must set FD_CLOEXEC");
     let write_raw = pipe_w.as_raw_fd();
     let mut cmd = env.base_cmd(
         &["__run-detached", &format!("--ready-fd={write_raw}"), "1"],
@@ -1195,23 +1155,7 @@ exit 0
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // SAFETY: Runs in the forked child before `execve` and only invokes
-    // async-signal-safe `fcntl(F_GETFD)`/`fcntl(F_SETFD)` on `write_raw`,
-    // which belongs to `pipe_w` (kept open in the parent until after `spawn`).
-    unsafe {
-        cmd.pre_exec(move || {
-            let flags = libc::fcntl(write_raw, libc::F_GETFD);
-            if flags == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::fcntl(write_raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let child = cmd.spawn().expect("spawn __run-detached with valid pipe");
-    drop(pipe_w);
+    let child = spawn_with_inherited_fd(cmd, pipe_w).expect("spawn __run-detached with valid pipe");
     let mut ready_buf = String::new();
     pipe_r
         .read_to_string(&mut ready_buf)
@@ -1228,7 +1172,7 @@ exit 0
     );
 
     // 5. Normal `tasks run 1 --background` still reports readiness cleanly.
-    let mut guard = ProcessGroupGuard(Vec::new());
+    let mut guard = ProcessGroupGuard::new();
     let (code, out, err) = env.run_tasks(&["run", "1", "--background"], &[]);
     assert_eq!(code, 0, "run 1 --background failed:\nout={out}\nerr={err}");
     assert!(out.contains("RFD-1: Ready FD test\n"), "out={out:?}");
@@ -1237,7 +1181,7 @@ exit 0
     assert!(out.contains("Session: "), "out={out:?}");
     assert!(out.contains("Log: "), "out={out:?}");
     let pid = parse_bg_pid(&out);
-    guard.0.push(pid);
+    guard.push(pid);
     wait_until(
         Duration::from_secs(15),
         "background task 1 to finish",

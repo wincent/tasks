@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 use std::collections::HashSet;
 use std::fs;
 use std::io::Cursor;

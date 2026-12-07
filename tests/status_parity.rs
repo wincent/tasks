@@ -1,3 +1,6 @@
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)]
 mod common;
 
 use std::cell::Cell;
@@ -9,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::{PtyOptions, PtySize, open_pty};
+use common::{PtyOptions, PtySize, open_pty, send_signal};
 
 use tasks::cli::workflow::{
     HomeAbbreviator, StatusTaskEntry, TaskSessionRecord, WATCH_ENTER, WATCH_IDLE_POLL_INTERVAL,
@@ -1176,12 +1179,7 @@ fn test_status_watch_validation_and_real_pty_sigint_clean_exit() {
                             let s = String::from_utf8_lossy(&captured);
                             if s.contains("\x1b[?2026l") {
                                 sent_sigint = true;
-                                // SAFETY: `child_pid` is our direct child,
-                                // still running until `child.wait()` after
-                                // this thread's signal terminates it.
-                                unsafe {
-                                    libc::kill(child_pid, libc::SIGINT);
-                                }
+                                let _ = send_signal(child_pid, libc::SIGINT);
                             }
                         }
                     }
@@ -1189,11 +1187,7 @@ fn test_status_watch_validation_and_real_pty_sigint_clean_exit() {
                     Err(_) => break,
                 }
                 if Instant::now() > deadline {
-                    // SAFETY: `child_pid` is our direct child, still running
-                    // on timeout and terminated before `child.wait()`.
-                    unsafe {
-                        libc::kill(child_pid, libc::SIGKILL);
-                    }
+                    let _ = send_signal(child_pid, libc::SIGKILL);
                     break;
                 }
             }

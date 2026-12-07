@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 #[path = "../src/build_version.rs"]
 mod build_version;
 

@@ -2,10 +2,12 @@
 
 use std::ffi::CString;
 use std::fs::File;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Child, Command, Stdio};
 
 /// Window dimensions passed to `openpty`.
 #[derive(Debug, Clone, Copy)]
@@ -164,6 +166,196 @@ pub fn make_fifo(path: &Path) {
         0,
         "mkfifo failed for {}: {}",
         path.display(),
-        std::io::Error::last_os_error()
+        io::Error::last_os_error()
     );
+}
+
+/// Send `sig` to a single positive `pid` (`pid > 0`).
+///
+/// Rejects `pid <= 0` with [`io::ErrorKind::InvalidInput`] so callers cannot
+/// accidentally broadcast to the current process group (`0`), all processes
+/// (`-1`), or a negative process group; use [`kill_process_group`] for
+/// process-group signaling.
+pub fn send_signal(pid: libc::pid_t, sig: libc::c_int) -> io::Result<()> {
+    if pid <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("send_signal requires pid > 0, got {pid}"),
+        ));
+    }
+    // SAFETY: `pid > 0` targets a single process ID and `libc::kill` takes no
+    // pointer arguments.
+    let rc = unsafe { libc::kill(pid, sig) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Send `sig` to the process group identified by `pgid` (`pgid > 1`).
+///
+/// Rejects `pgid <= 1` with [`io::ErrorKind::InvalidInput`] so callers can
+/// never pass `0` or `-1` to `kill(2)`.
+pub fn kill_process_group(pgid: libc::pid_t, sig: libc::c_int) -> io::Result<()> {
+    if pgid <= 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("kill_process_group requires pgid > 1, got {pgid}"),
+        ));
+    }
+    // SAFETY: `pgid > 1`, so `-pgid < -1` targets only that specific process
+    // group and `libc::kill` takes no pointer arguments.
+    let rc = unsafe { libc::kill(-pgid, sig) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Return `true` if a process with `pid > 0` currently exists (either
+/// `kill(pid, 0)` succeeds or fails with `EPERM`).
+pub fn pid_alive(pid: libc::pid_t) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    match send_signal(pid, 0) {
+        Ok(()) => true,
+        Err(err) => err.raw_os_error() == Some(libc::EPERM),
+    }
+}
+
+/// Return `true` if any process in process group `pgid > 1` currently exists
+/// (either `kill(-pgid, 0)` succeeds or fails with `EPERM`).
+pub fn pgid_alive(pgid: libc::pid_t) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    match kill_process_group(pgid, 0) {
+        Ok(()) => true,
+        Err(err) => err.raw_os_error() == Some(libc::EPERM),
+    }
+}
+
+/// Return `true` if the current effective user ID is `0` (`root`).
+pub fn is_root() -> bool {
+    // SAFETY: `libc::geteuid` has no preconditions and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Return `true` if `FD_CLOEXEC` is set on `fd`.
+///
+/// Panics if `fcntl(F_GETFD)` fails (for example, if `fd` is not open).
+pub fn fd_has_cloexec(fd: &impl AsRawFd) -> bool {
+    let raw = fd.as_raw_fd();
+    // SAFETY: `libc::fcntl(F_GETFD)` takes no pointer arguments and safely
+    // returns `-1` (`EBADF`) if `raw` is not an open descriptor.
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+    assert!(
+        flags >= 0,
+        "fcntl(F_GETFD) failed for fd {raw}: {}",
+        io::Error::last_os_error()
+    );
+    (flags & libc::FD_CLOEXEC) != 0
+}
+
+/// Spawn `cmd` with `FD_CLOEXEC` cleared on `inherited_fd` in the forked child
+/// right before `execve`, then close the caller's handle once `spawn` returns.
+///
+/// Taking both `cmd` and `inherited_fd` by value guarantees `inherited_fd`
+/// remains open across `fork`/`exec`, cannot be observed by a later reuse of
+/// `cmd`, and is closed in the parent immediately after spawning.
+pub fn spawn_with_inherited_fd<T: AsFd>(mut cmd: Command, inherited_fd: T) -> io::Result<Child> {
+    let raw_fd = inherited_fd.as_fd().as_raw_fd();
+    // SAFETY: Runs in the forked child before `execve` and only invokes
+    // async-signal-safe `fcntl(F_GETFD)`/`fcntl(F_SETFD)` on `raw_fd`, which
+    // belongs to `inherited_fd` (kept open in the parent until after `spawn`).
+    unsafe {
+        cmd.pre_exec(move || {
+            let flags = libc::fcntl(raw_fd, libc::F_GETFD);
+            if flags == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::fcntl(raw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let res = cmd.spawn();
+    drop(inherited_fd);
+    res
+}
+
+/// RAII guard that sends `SIGKILL` to each tracked PID (`pid > 0`) on drop so
+/// test failures never leak helper processes.
+#[derive(Debug, Default)]
+pub struct PidGuard(Vec<libc::pid_t>);
+
+impl PidGuard {
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn with_pids(pids: impl IntoIterator<Item = libc::pid_t>) -> Self {
+        Self(pids.into_iter().collect())
+    }
+
+    pub fn push(&mut self, pid: libc::pid_t) {
+        self.0.push(pid);
+    }
+
+    pub fn extend(&mut self, pids: impl IntoIterator<Item = libc::pid_t>) {
+        self.0.extend(pids);
+    }
+
+    pub fn pids(&self) -> &[libc::pid_t] {
+        &self.0
+    }
+}
+
+impl Drop for PidGuard {
+    fn drop(&mut self) {
+        for &pid in &self.0 {
+            let _ = send_signal(pid, libc::SIGKILL);
+        }
+    }
+}
+
+/// RAII guard that sends `SIGKILL` to each tracked process group (`pgid > 1`)
+/// and individual PID (`pid > 0`) on drop so test failures never leak
+/// `setsid()` workers or their grandchildren.
+#[derive(Debug, Default)]
+pub struct ProcessGroupGuard(Vec<libc::pid_t>);
+
+impl ProcessGroupGuard {
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn with_pids(pids: impl IntoIterator<Item = libc::pid_t>) -> Self {
+        Self(pids.into_iter().collect())
+    }
+
+    pub fn push(&mut self, pid: libc::pid_t) {
+        self.0.push(pid);
+    }
+
+    pub fn extend(&mut self, pids: impl IntoIterator<Item = libc::pid_t>) {
+        self.0.extend(pids);
+    }
+
+    pub fn pids(&self) -> &[libc::pid_t] {
+        &self.0
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        for &pid in &self.0 {
+            let _ = kill_process_group(pid, libc::SIGKILL);
+            let _ = send_signal(pid, libc::SIGKILL);
+        }
+    }
 }

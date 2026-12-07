@@ -1,3 +1,6 @@
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)]
 mod common;
 
 use std::fs;
@@ -7,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
-use common::{PtyOptions, PtySize, open_pty, pty_stdio_all, set_nonblocking};
+use common::{PtyOptions, PtySize, open_pty, pty_stdio_all, send_signal, set_nonblocking};
 use tempfile::TempDir;
 
 const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
@@ -240,23 +243,13 @@ fn run_in_pty_until(
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
                     if String::from_utf8_lossy(&buf).contains(&sentinel) {
-                        // SAFETY: `child_pid` is our direct unreaped child
-                        // (`child.wait()` does not run until after the
-                        // sentinel or deadline triggers), and `kill` takes no
-                        // pointer arguments.
-                        unsafe {
-                            libc::kill(child_pid, libc::SIGINT);
-                        }
+                        let _ = send_signal(child_pid, libc::SIGINT);
                         break;
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if std::time::Instant::now() >= deadline {
-                        // SAFETY: `child_pid` is our direct child, still
-                        // blocked waiting to be terminated on timeout.
-                        unsafe {
-                            libc::kill(child_pid, libc::SIGKILL);
-                        }
+                        let _ = send_signal(child_pid, libc::SIGKILL);
                         break;
                     }
                     thread::sleep(std::time::Duration::from_millis(20));
