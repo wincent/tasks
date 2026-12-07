@@ -1,6 +1,6 @@
 # TASKS-353: Backfill Rust test coverage gaps in store/history, tail, config, and safe_fs
 
-Status: active
+Status: merged
 
 ## Description
 
