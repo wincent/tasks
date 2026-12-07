@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Once;
 
 use gix::bstr::{BString, ByteSlice};
 use gix::merge::blob::builtin_driver::text::Labels;
@@ -626,36 +625,7 @@ pub struct SignatureEnv {
 /// Compute the local timezone offset in minutes at `unix_secs` using
 /// `libc::localtime_r` (`tm_gmtoff`), falling back to UTC (0) on failure.
 pub fn local_offset_minutes(unix_secs: i64) -> i32 {
-    // `libc` 0.2 only binds `tzset` on Windows, not Unix, and POSIX does not
-    // require `localtime_r` to call `tzset` implicitly.
-    unsafe extern "C" {
-        fn tzset();
-    }
-    static TZ_INIT: Once = Once::new();
-    // SAFETY: `tzset()` initializes process timezone globals from `TZ` once
-    // via `Once`. This program never mutates `TZ` or other process environment
-    // variables after startup, so no thread races on the environment during
-    // `tzset()` or subsequent `localtime_r()` calls.
-    TZ_INIT.call_once(|| unsafe {
-        tzset();
-    });
-    #[allow(clippy::unnecessary_cast)]
-    let t = unix_secs as libc::time_t;
-    #[allow(clippy::unnecessary_cast)]
-    if t as i64 != unix_secs {
-        return 0;
-    }
-    // SAFETY: `libc::tm` is a plain C POD struct where all-zero bits are valid
-    // prior to initialization by `localtime_r`.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: `TZ_INIT` ensures `tzset()` has already completed, `TZ` is never
-    // mutated concurrently in-process, and `&t` / `&mut tm` are valid
-    // non-aliasing stack pointers.
-    let res = unsafe { libc::localtime_r(&t, &mut tm) };
-    if res.is_null() {
-        return 0;
-    }
-    (tm.tm_gmtoff / 60) as i32
+    crate::sys::local_offset_minutes(unix_secs)
 }
 
 pub fn resolve_signatures_from_records(

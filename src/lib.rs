@@ -10,6 +10,7 @@ pub mod signing;
 pub mod sparse_merge;
 pub mod state;
 pub mod store;
+pub(crate) mod sys;
 pub mod tail;
 pub mod terminal;
 pub mod transactions;
