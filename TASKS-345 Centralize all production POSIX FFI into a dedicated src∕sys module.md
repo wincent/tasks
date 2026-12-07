@@ -1,6 +1,6 @@
 # TASKS-345: Centralize all production POSIX FFI into a dedicated src/sys module
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
