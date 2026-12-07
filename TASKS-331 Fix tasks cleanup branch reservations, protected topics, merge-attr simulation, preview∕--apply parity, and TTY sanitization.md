@@ -1,6 +1,6 @@
 # TASKS-331: Fix tasks cleanup branch reservations, protected topics, merge-attr simulation, preview/--apply parity, and TTY sanitization
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
