@@ -10,6 +10,7 @@ pub struct TreeEntry {
     pub name: String,
     pub id: gix::ObjectId,
     pub mode: u32,
+    pub invalid_utf8: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,10 +210,15 @@ fn load_raw_tree(opened: &OpenedRepository, id: gix::ObjectId) -> Result<Vec<u8>
 }
 
 fn raw_to_entry(e: gix::objs::tree::EntryRef<'_>) -> TreeEntry {
+    let (name, invalid_utf8) = match std::str::from_utf8(e.filename.as_bytes()) {
+        Ok(s) => (s.to_owned(), false),
+        Err(_) => (e.filename.to_str_lossy().into_owned(), true),
+    };
     TreeEntry {
-        name: e.filename.to_str_lossy().into_owned(),
+        name,
         id: e.oid.to_owned(),
         mode: e.mode.value() as u32,
+        invalid_utf8,
     }
 }
 
@@ -480,14 +486,10 @@ fn collect_matching_ticket_entries(
             && raw_name.starts_with(prefix_bytes)
             && raw_name.ends_with(b".md")
         {
-            let name = std::str::from_utf8(raw_name)
-                .map_err(|_| {
-                    format!(
-                        "invalid UTF-8 filename in committed tree: {}",
-                        e.filename.to_str_lossy()
-                    )
-                })?
-                .to_owned();
+            let (name, invalid_utf8) = match std::str::from_utf8(raw_name) {
+                Ok(s) => (s.to_owned(), false),
+                Err(_) => (e.filename.to_str_lossy().into_owned(), true),
+            };
             let full_name = match bucket_prefix {
                 Some(b) => format!("{b}/{name}"),
                 None => name,
@@ -496,6 +498,7 @@ fn collect_matching_ticket_entries(
                 name: full_name,
                 id: e.oid.to_owned(),
                 mode: e.mode.value() as u32,
+                invalid_utf8,
             });
         }
     }

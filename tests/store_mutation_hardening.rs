@@ -300,7 +300,7 @@ fn double_checkout_prevented_when_tasks_branch_checked_out_in_main_worktree() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Concurrent `tasks create` race (atomic metadata.lock across numbering + commit)
+// 3. Concurrent `tasks create` race (atomic tasks/lock across numbering + commit)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1183,4 +1183,140 @@ fn prospective_mutating_commands_bootstrap_tasks_checkout_so_piped_paths_exist()
         );
         assert_eq!(run_git(&repo, &["rev-parse", BRANCH]), head_before);
     }
+}
+
+#[test]
+fn bare_in_dot_git_root_rejects_all_store_mutating_commands() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    // Set up a bare-in-.git container layout:
+    //   <container>/.git      (bare repo, core.bare = true)
+    //   <container>/main      (linked implementation worktree)
+    let container = tmp.path().join("bare-container");
+    fs::create_dir_all(&container).unwrap();
+    let bare_git = container.join(".git");
+    run_git(&container, &["init", "--bare", bare_git.to_str().unwrap()]);
+
+    let seed = tmp.path().join("seed");
+    fs::create_dir_all(&seed).unwrap();
+    run_git(&seed, &["init", "-b", "main"]);
+    run_git(&seed, &["config", "user.name", "Test User"]);
+    run_git(&seed, &["config", "user.email", "test@example.invalid"]);
+    fs::write(seed.join("README.md"), b"bare\n").unwrap();
+    run_git(&seed, &["add", "README.md"]);
+    run_git(&seed, &["commit", "-m", "init"]);
+    run_git(
+        &seed,
+        &[
+            "push",
+            bare_git.to_str().unwrap(),
+            "refs/heads/main:refs/heads/main",
+        ],
+    );
+
+    let main_wt = container.join("main");
+    run_git(
+        &bare_git,
+        &["worktree", "add", main_wt.to_str().unwrap(), "main"],
+    );
+    run_git(&bare_git, &["config", "user.name", "Test User"]);
+    run_git(&bare_git, &["config", "user.email", "test@example.invalid"]);
+    let env = clean_env(&home);
+    let main_opened = open_fail_closed(&main_wt, &env, &OpenHooks::default()).unwrap();
+    TaskStore::init(
+        &main_opened,
+        &env,
+        "BARE",
+        None,
+        &sig_env(1_700_000_000),
+        false,
+    )
+    .unwrap();
+
+    // `init` from the bare-in-.git container root must fail closed with exit 1.
+    let (code, _, err) = invoke_cli(&container, &home, &["init"]);
+    assert_eq!(code, 1, "init from bare-in-.git root must fail");
+    assert!(
+        err.contains("run task commands from an implementation worktree"),
+        "got: {err}"
+    );
+
+    // Linked implementation worktree `main` succeeds for `init` and `create`.
+    let (code, _, err) = invoke_cli(&main_wt, &home, &["init"]);
+    assert_eq!(code, 0, "init from linked worktree failed: {err}");
+    let (code, _, err) = invoke_cli(&main_wt, &home, &["create", "Task one", "--body", "Body 1"]);
+    assert_eq!(code, 0, "create from linked worktree failed: {err}");
+    let (code, _, err) = invoke_cli(&main_wt, &home, &["create", "Task two", "--body", "Body 2"]);
+    assert_eq!(code, 0, "create 2 from linked worktree failed: {err}");
+    let (code, _, err) = invoke_cli(&main_wt, &home, &["archive", "2"]);
+    assert_eq!(code, 0, "archive 2 from linked worktree failed: {err}");
+
+    let artifact = tmp.path().join("evidence.txt");
+    fs::write(&artifact, b"data\n").unwrap();
+    let artifact_arg = artifact.to_str().unwrap();
+
+    let head_before = run_git(&main_wt, &["rev-parse", BRANCH]);
+
+    // Every store-mutating command from the bare-in-.git container root must fail with exit 1
+    // and leave refs/heads/tasks untouched.
+    let mutating_invocations: &[&[&str]] = &[
+        &["init"],
+        &["create", "Should fail", "--body", "Body"],
+        &["edit", "1", "--title", "Should fail"],
+        &["close", "1", "--body", "Should fail"],
+        &["comment", "1", "--body", "Should fail"],
+        &["archive", "1"],
+        &["unarchive", "2"],
+        &["store", "1", artifact_arg],
+    ];
+    for args in mutating_invocations {
+        let (code, _, err) = invoke_cli(&container, &home, args);
+        assert_eq!(
+            code, 1,
+            "mutating command {args:?} from bare-in-.git root must exit 1, stderr: {err}"
+        );
+        assert!(
+            err.contains("run task commands from an implementation worktree"),
+            "mutating command {args:?} expected worktree guard error, got: {err}"
+        );
+    }
+    assert_eq!(run_git(&main_wt, &["rev-parse", BRANCH]), head_before);
+
+    // Read-only commands (`list`, read-only `store 1`) from the bare-in-.git container root still work.
+    let (code, out, err) = invoke_cli(&container, &home, &["list"]);
+    assert_eq!(code, 0, "list from bare-in-.git root failed: {err}");
+    assert!(out.contains("BARE-1"), "{out}");
+    let (code, _, err) = invoke_cli(&container, &home, &["store", "1"]);
+    assert_eq!(
+        code, 0,
+        "read-only store from bare-in-.git root failed: {err}"
+    );
+}
+
+#[test]
+fn metadata_lock_uses_git_tasks_lock_filename() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_repo(&tmp, "LCK", true);
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Lock test", "--body", "Body"]);
+    assert_eq!(code, 0, "create failed: {err}");
+
+    let opened = open_fail_closed(&repo, &clean_env(&home), &OpenHooks::default()).unwrap();
+    let lock_path = tasks::store::metadata_lock_path(&opened.common_dir);
+    assert_eq!(lock_path, opened.common_dir.join("tasks").join("lock"));
+    assert!(
+        lock_path.is_file(),
+        "expected metadata lock at {}",
+        lock_path.display()
+    );
+    assert!(
+        !opened
+            .common_dir
+            .join("tasks")
+            .join("metadata.lock")
+            .exists(),
+        "legacy metadata.lock filename must not be created"
+    );
 }

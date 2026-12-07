@@ -679,13 +679,13 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
 }
 
 /// Verifies `tasks run --parallel` serializes concurrent `merge.lock` and
-/// `metadata.lock` acquisitions without dropping commits, losing status
+/// metadata `lock` acquisitions without dropping commits, losing status
 /// transitions, or corrupting refs:
 /// 1. 4 concurrent workers synchronize on a barrier right before exiting so all
-///    4 race simultaneously into `merge.lock` and `metadata.lock`.
+///    4 race simultaneously into `merge.lock` and `lock`.
 /// 2. Explicit `merge.lock` contention: holding `merge.lock` while 3 parallel
 ///    workers are ready to merge causes them to wait cleanly and succeed once released.
-/// 3. Explicit `metadata.lock` contention: holding `metadata.lock` while 2 parallel
+/// 3. Explicit metadata `lock` contention: holding `lock` while 2 parallel
 ///    workers start causes them to wait cleanly and succeed once released.
 #[test]
 fn test_tasks_run_parallel_serializes_concurrent_merge_lock_and_metadata_lock() {
@@ -818,8 +818,8 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
         );
     }
 
-    // 3. Explicit `metadata.lock` contention while 2 parallel workers start & update status.
-    let metadata_lock_path = state_dir.join("metadata.lock");
+    // 3. Explicit metadata `lock` contention while 2 parallel workers start & update status.
+    let metadata_lock_path = state_dir.join("lock");
     let held_meta_lock = StateLock::try_exclusive(&metadata_lock_path).unwrap();
     let child2 = env
         .base_cmd(&["run", "--parallel", "8", "9"], &[])
@@ -829,17 +829,17 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
         .spawn()
         .expect("spawn parallel metadata-lock test");
 
-    // Hold metadata.lock briefly while workers attempt to mark tasks active.
+    // Hold metadata lock briefly while workers attempt to mark tasks active.
     std::thread::sleep(Duration::from_millis(250));
     assert_eq!(
         env.task_status(8),
         "open",
-        "task 8 must not transition while metadata.lock is held"
+        "task 8 must not transition while metadata lock is held"
     );
     assert_eq!(
         env.task_status(9),
         "open",
-        "task 9 must not transition while metadata.lock is held"
+        "task 9 must not transition while metadata lock is held"
     );
     drop(held_meta_lock);
 
@@ -848,7 +848,7 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
     let stderr2 = String::from_utf8_lossy(&out2.stderr);
     assert!(
         out2.status.success(),
-        "metadata.lock contention run failed:\nstdout={stdout2}\nstderr={stderr2}"
+        "metadata lock contention run failed:\nstdout={stdout2}\nstderr={stderr2}"
     );
     for n in 8..=9 {
         assert_eq!(env.task_status(n), "merged");

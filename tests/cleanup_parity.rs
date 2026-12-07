@@ -565,6 +565,71 @@ fn test_cleanup_protected_topics_case_insensitive_uncommitted_and_invalid_bucket
 }
 
 #[test]
+fn test_cleanup_protects_legacy_prefix_topics_committed_and_uncommitted() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_repo(&tmp, "NEW");
+    let tasks_wt = repo_dir.join("tasks");
+
+    // Create candidate task branches under the current prefix (`NEW`) that are still
+    // referenced as `Topic:` destinations by legacy-prefix (`OLD`) tickets:
+    // - committed active legacy-prefix ticket (`OLD-1`)
+    // - committed archived legacy-prefix ticket (`archive/0/OLD-2`)
+    // - uncommitted working-tree legacy-prefix ticket (`OLD-3`)
+    run_git(&repo_dir, &["branch", "task/new-10", "main"]);
+    run_git(&repo_dir, &["branch", "task/new-11", "main"]);
+    run_git(&repo_dir, &["branch", "task/new-12", "main"]);
+    fs::create_dir_all(tasks_wt.join("archive/0")).unwrap();
+    fs::write(
+        tasks_wt.join("OLD-1 Legacy active.md"),
+        "# OLD-1: Legacy active\n\nStatus: open\nTopic: task/new-10\n\n## Description\n\nLegacy.\n",
+    )
+    .unwrap();
+    fs::write(
+        tasks_wt.join("archive/0/OLD-2 Legacy archived.md"),
+        "# OLD-2: Legacy archived\n\nStatus: done\nTopic: task/new-11\n\n## Description\n\nArchived legacy.\n",
+    )
+    .unwrap();
+    run_git(
+        &tasks_wt,
+        &[
+            "add",
+            "OLD-1 Legacy active.md",
+            "archive/0/OLD-2 Legacy archived.md",
+        ],
+    );
+    run_git(&tasks_wt, &["commit", "-m", "record legacy prefix topics"]);
+
+    // Uncommitted working-tree legacy-prefix ticket.
+    fs::write(
+        tasks_wt.join("OLD-3 Legacy working.md"),
+        "# OLD-3: Legacy working\n\nStatus: open\nTopic: task/new-12\n\n## Description\n\nWorking legacy.\n",
+    )
+    .unwrap();
+
+    // Preview must keep all three branches and cite their legacy-prefix task IDs.
+    let (code, prev, err) = invoke_cli(&repo_dir, &home, false, false, &["cleanup"]);
+    assert_eq!(code, 0, "cleanup preview failed: {err}");
+    for want in [
+        "Keep branch task/new-10: branch is the recorded destination for OLD-1; retarget that task first\n",
+        "Keep branch task/new-11: branch is the recorded destination for OLD-2; retarget that task first\n",
+        "Keep branch task/new-12: branch is the recorded destination for OLD-3; retarget that task first\n",
+    ] {
+        assert!(prev.contains(want), "missing {want:?} in preview:\n{prev}");
+    }
+
+    // `--apply` must keep all three branches intact.
+    let (code, apply, err) = invoke_cli(&repo_dir, &home, false, false, &["cleanup", "--apply"]);
+    assert_eq!(code, 0, "cleanup --apply failed: {err}");
+    assert_eq!(apply, prev);
+    for n in [10, 11, 12] {
+        assert!(
+            branch_exists(&repo_dir, &home, &format!("refs/heads/task/new-{n}")),
+            "legacy-prefix Topic: must protect task/new-{n} from cleanup --apply"
+        );
+    }
+}
+
+#[test]
 fn test_cleanup_destination_selection_malformed_dirty_and_detached_tasks_worktree() {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_repo(&tmp, "DST");

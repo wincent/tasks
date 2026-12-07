@@ -517,7 +517,7 @@ fn test_ambiguous_checkouts_claim_disambiguation_switched_invalid_and_corrupt_he
         "relative session_file error: {err}"
     );
 
-    // 4. Invalid saved checkout (deleted `.git` link file) fails closed.
+    // 4. Invalid saved checkout (missing `<wt_admin>/commondir`) fails closed.
     write_task_session(
         &state_dir,
         1,
@@ -528,9 +528,10 @@ fn test_ambiguous_checkouts_claim_disambiguation_switched_invalid_and_corrupt_he
         },
     )
     .unwrap();
-    let dot_git_b = wt_b.join(".git");
-    let saved_dot_git_b = fs::read(&dot_git_b).unwrap();
-    fs::remove_file(&dot_git_b).unwrap();
+    let wt_b_open = open_fail_closed(&wt_b, &env, &OpenHooks::default()).unwrap();
+    let wt_b_commondir = wt_b_open.git_dir.join("commondir");
+    let saved_wt_b_commondir = fs::read(&wt_b_commondir).unwrap();
+    fs::remove_file(&wt_b_commondir).unwrap();
     let (code, _, err) = invoke_in_process(&repo_dir, &home, false, &["worktree", "1"]);
     assert_eq!(code, 1);
     assert!(
@@ -539,8 +540,23 @@ fn test_ambiguous_checkouts_claim_disambiguation_switched_invalid_and_corrupt_he
             && err.contains("switch back or use `--worktree PATH`"),
         "expected invalid saved checkout error, got: {err}"
     );
-    // Restore `.git`, then test corrupt `.git` file content (triggers open_fail_closed error).
+    // Restore `<wt_admin>/commondir`, remove `claim-1.json`, and verify deleted `<checkout>/.git`
+    // without `claim-<N>.json` flows into `open_fail_closed` and fails closed with exit 1.
+    fs::write(&wt_b_commondir, &saved_wt_b_commondir).unwrap();
     fs::remove_file(&claim1_path).unwrap();
+    let dot_git_b = wt_b.join(".git");
+    let saved_dot_git_b = fs::read(&dot_git_b).unwrap();
+    fs::remove_file(&dot_git_b).unwrap();
+    let (code, _, err) = invoke_in_process(&repo_dir, &home, false, &["worktree", "2"]);
+    assert_eq!(
+        code, 1,
+        "deleted .git file without claim-<N>.json must fail closed, not be swallowed"
+    );
+    assert!(
+        !err.is_empty(),
+        "expected error diagnostic for deleted .git without claim"
+    );
+    // Test corrupt `.git` file content (also triggers open_fail_closed error).
     fs::write(&dot_git_b, b"not a valid gitdir pointer\n").unwrap();
     let (code, _, err) = invoke_in_process(&repo_dir, &home, false, &["worktree", "2"]);
     assert_eq!(

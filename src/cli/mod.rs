@@ -424,7 +424,7 @@ fn open_repo(ctx: &CliContext<'_>) -> Result<OpenedRepository, String> {
 }
 
 fn require_implementation_worktree(opened: &OpenedRepository) -> Result<(), CommandError> {
-    if opened.work_dir.is_none() {
+    if opened.work_dir.is_none() || (opened.git_dir == opened.common_dir && opened.repo.is_bare()) {
         return Err(CommandError::Message(
             "run task commands from an implementation worktree".to_string(),
         ));
@@ -2097,9 +2097,10 @@ fn cmd_tail(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandEr
         let scanned = store
             .scan(false, false)
             .map_err(|e| format!("cannot infer active task; use `tasks tail NUMBER`: {e}"))?;
+        let activity_state = ActivityState::read(&state_dir);
         let mut active: Vec<Task> = Vec::new();
         for t in scanned {
-            let desc = describe_task_activity(&state_dir, &t, false)
+            let desc = describe_task_activity_in_state(&activity_state, &t, false)
                 .map_err(|e| format!("cannot infer active task; use `tasks tail NUMBER`: {e}"))?;
             if desc.status == "active" {
                 active.push(t);
