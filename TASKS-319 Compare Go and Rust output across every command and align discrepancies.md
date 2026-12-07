@@ -1,6 +1,6 @@
 # TASKS-319: Compare Go and Rust output across every command and align discrepancies
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -29,3 +29,7 @@ Systematically compare the exact output (stdout, stderr, exit codes, `--json`, `
 - Document any remaining intentional differences clearly in the task summary for maintainer review, and align all unintended discrepancies with regression tests.
 
 Verify with `bin/check-format`, `bin/vet`, and `bin/test`.
+
+## Merged (2026-12-07T08:25:20Z)
+
+Merged into `rust` at `ed65387d9b6f2151b1cbd647bea6a5082ab08179`.
