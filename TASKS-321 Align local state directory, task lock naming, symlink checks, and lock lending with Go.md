@@ -1,6 +1,6 @@
 # TASKS-321: Align local state directory, task lock naming, symlink checks, and lock lending with Go
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
