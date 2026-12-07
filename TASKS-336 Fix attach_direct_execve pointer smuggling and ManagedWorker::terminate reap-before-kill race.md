@@ -1,6 +1,6 @@
 # TASKS-336: Fix attach_direct_execve pointer smuggling and ManagedWorker::terminate reap-before-kill race
 
-Status: active
+Status: blocked
 Topic: rust
 
 ## Description
