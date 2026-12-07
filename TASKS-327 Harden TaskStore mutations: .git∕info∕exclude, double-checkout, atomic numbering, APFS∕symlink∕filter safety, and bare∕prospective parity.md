@@ -1,6 +1,6 @@
 # TASKS-327: Harden TaskStore mutations: .git/info/exclude, double-checkout, atomic numbering, APFS/symlink/filter safety, and bare/prospective parity
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
