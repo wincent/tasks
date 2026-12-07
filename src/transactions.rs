@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use gix::bstr::{BString, ByteSlice};
+use gix::bstr::{BStr, BString, ByteSlice};
 use gix::merge::blob::builtin_driver::text::Labels;
 use gix::merge::plumbing as gix_merge;
 use gix::objs::{Commit, WriteTo, tree::EntryKind};
@@ -14,8 +15,8 @@ use gix::worktree::stack::state::attributes::Source as AttrSource;
 
 use crate::discovery::{
     ConfigRecord, ConfigScope, DiscoveryEnv, IncludeContext, OpenedRepository,
-    evaluate_records_with_includes, load_system_and_global_records, parse_config_bytes_safe,
-    parse_git_config_count, parse_git_config_parameters,
+    evaluate_records_with_includes, expand_config_path, load_system_and_global_records,
+    parse_config_bytes_safe, parse_git_config_count, parse_git_config_parameters,
 };
 use crate::inspect::{validate_literal_path, verify_exact_path_components};
 use crate::safe_fs::{MAX_CONFIG_BYTES, SafeFsError, read_bounded_regular_file};
@@ -1279,6 +1280,55 @@ fn check_cleanup_merge_attrs(
     check_stack_cleanup_merge_attrs(mem_repo, &mut committed_stack, &changed_paths)
 }
 
+fn build_gix_config_from_records(
+    records: &[ConfigRecord],
+    env: &DiscoveryEnv,
+) -> Result<gix::config::File, String> {
+    let mut cfg = gix::config::File::new(gix::config::file::Metadata::from(
+        gix::config::Source::Local,
+    ));
+    for rec in records {
+        let Some((sec_name, rest)) = rec.key.split_once('.') else {
+            continue;
+        };
+        let (subsection, var_name) = match rest.rsplit_once('.') {
+            Some((sub, var)) => (Some(BString::from(sub.as_bytes())), var),
+            None => (None, rest),
+        };
+        let source = match rec.scope {
+            ConfigScope::System => gix::config::Source::System,
+            ConfigScope::Global => gix::config::Source::User,
+            ConfigScope::Local => gix::config::Source::Local,
+            ConfigScope::Worktree => gix::config::Source::Worktree,
+            ConfigScope::Command => gix::config::Source::Cli,
+        };
+        let mut meta = gix::config::file::Metadata::from(source);
+        if let Some(ref origin) = rec.origin {
+            meta = meta.at(origin.clone());
+        }
+        let mut section = cfg
+            .new_section_with_meta(sec_name, subsection, meta)
+            .map_err(|e| format!("build branch config section '{}': {e}", rec.key))?;
+        let expanded_value: Option<BString> = if rec.key == "core.attributesfile" {
+            match rec.value.as_deref() {
+                Some(v) if v == "~" || v.starts_with("~/") => {
+                    let expanded = expand_config_path(v, env.home.as_deref())?;
+                    Some(BString::from(expanded.as_os_str().as_bytes()))
+                }
+                Some(v) => Some(BString::from(v.as_bytes())),
+                None => None,
+            }
+        } else {
+            rec.value.as_deref().map(|v| BString::from(v.as_bytes()))
+        };
+        let val_ref: Option<&BStr> = expanded_value.as_deref().map(BStr::new);
+        section
+            .push(var_name, val_ref)
+            .map_err(|e| format!("build branch config entry '{}': {e}", rec.key))?;
+    }
+    Ok(cfg)
+}
+
 /// Simulate a three-way merge between `destination` (ours) and `source` (theirs)
 /// completely in memory (`enable_object_memory()`) and return `true` iff the merge
 /// succeeds cleanly and produces the EXACT same tree as `destination` without
@@ -1316,6 +1366,17 @@ pub fn merge_would_keep_tree(
     // Zero-disk-touch in-memory quarantine!
     let mut mem_repo = opened.repo.clone();
     mem_repo.objects.enable_object_memory();
+    if !checked_out {
+        // Replace the caller-worktree config snapshot strictly with the
+        // branch-context `records` so `[includeIf "onbranch:<dest>"]`
+        // `core.attributesFile` / merge options take effect and caller
+        // `--worktree` settings never leak into unchecked-out targets.
+        let branch_cfg = build_gix_config_from_records(&records, env)?;
+        let mut snap = mem_repo.config_snapshot_mut();
+        *snap = branch_cfg;
+        snap.commit()
+            .map_err(|e| format!("apply branch cleanup merge configuration: {e}"))?;
+    }
 
     let dst_tree = mem_repo
         .find_commit(destination)
@@ -1351,6 +1412,10 @@ pub fn merge_would_keep_tree(
         .attributes_only(&attr_index, AttrSource::IdMapping)
         .map_err(|e| format!("load cleanup merge attributes: {e}"))?
         .detach();
+    let diff_attrs = mem_repo
+        .attributes_only(&attr_index, AttrSource::IdMapping)
+        .map_err(|e| format!("load cleanup diff attributes: {e}"))?
+        .detach();
     let filter_opts = safe_filter_options_from_records(&records)?;
     let filter_pipe = gix::filter::plumbing::Pipeline::new(
         Default::default(),
@@ -1366,9 +1431,13 @@ pub fn merge_would_keep_tree(
         Vec::new(),
         Default::default(),
     );
-    let mut diff_cache = mem_repo
-        .diff_resource_cache_for_tree_diff()
-        .map_err(|e| format!("init cleanup diff cache: {e}"))?;
+    let mut diff_cache = gix::diff::resource_cache(
+        &mem_repo,
+        gix::diff::blob::pipeline::Mode::ToGit,
+        diff_attrs,
+        Default::default(),
+    )
+    .map_err(|e| format!("init cleanup diff cache: {e}"))?;
     let mut tree_opts: gix_merge::tree::Options = mem_repo
         .tree_merge_options()
         .map_err(|e| format!("read cleanup merge options: {e}"))?

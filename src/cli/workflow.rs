@@ -21,7 +21,7 @@ use crate::discovery::{
 use crate::inspect::{
     ExpectedWorktreePaths, HeadInfo, IndexAudit, STATUS_INDEX_DELETED, STATUS_INDEX_MODIFIED,
     STATUS_INDEX_NEW, STATUS_INDEX_TYPECHANGE, check_no_nested_git_repos, describe_changes,
-    index_matches_commit, read_head, reference_exact, references_with_prefix,
+    index_matches_commit, read_head, reference_exact, references_with_prefix, remove_worktree,
     remove_worktree_with_cwd, require_idle, status_and_index_audit, write_index_tree,
 };
 use crate::process::{
@@ -35,7 +35,7 @@ use crate::safe_fs::{
     read_bounded_regular_file, write_private_new_file,
 };
 use crate::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
-use crate::sparse_merge::{SparseMergeError, merge_clean_into_index};
+use crate::sparse_merge::{SparseMergeError, merge_clean_into_index, sparse_checkout_trees};
 use crate::state::{
     DurableBatch, LockError, LockProbeCache, StateLock, atomic_write, ensure_state_dir,
     probe_any_lock_held, probe_lock_held, repo_state_dir, validate_existing_state_dir,
@@ -1395,6 +1395,78 @@ impl From<String> for PublishMergeError {
     }
 }
 
+fn cleanup_merge_operation_files(opened: &OpenedRepository) -> Result<(), String> {
+    for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"] {
+        let path = opened.git_dir.join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("remove {name}: {e}")),
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_aborted_merge(
+    int_open: &OpenedRepository,
+    expected_head: &HeadInfo,
+    source_tip: gix::ObjectId,
+    merged_tree: gix::ObjectId,
+    base_commit: gix::ObjectId,
+) {
+    let Ok(head) = read_head(int_open) else {
+        return;
+    };
+    if &head != expected_head {
+        return;
+    }
+    if require_idle(int_open, Some("MERGE_HEAD")).is_err() {
+        return;
+    }
+    let merge_head_path = int_open.git_dir.join("MERGE_HEAD");
+    match read_bounded_regular_file(&merge_head_path, true, 1024) {
+        Ok((bytes, _)) => {
+            if gix::ObjectId::from_hex(bytes.trim_ascii()).ok() != Some(source_tip) {
+                return;
+            }
+        }
+        Err(SafeFsError::NotFound) => {}
+        Err(_) => return,
+    }
+    let Ok((changes, audit)) = status_and_index_audit(int_open, true, None) else {
+        return;
+    };
+    if audit.has_assume_valid || audit.has_skip_worktree || audit.has_gitlink || audit.has_conflicts
+    {
+        return;
+    }
+    for change in &changes {
+        if change.status & !STAGED_ONLY_MASK != 0 {
+            return;
+        }
+    }
+    let Ok(current_tree) = write_index_tree(int_open) else {
+        return;
+    };
+    if current_tree != merged_tree {
+        return;
+    }
+    let Ok(base_tree) = int_open
+        .repo
+        .find_commit(base_commit)
+        .ok()
+        .and_then(|c| c.tree_id().ok())
+        .map(|id| id.detach())
+        .ok_or(())
+    else {
+        return;
+    };
+    if sparse_checkout_trees(int_open, merged_tree, base_tree).is_err() {
+        return;
+    }
+    let _ = cleanup_merge_operation_files(int_open);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_merge_commit(
     opened: &OpenedRepository,
@@ -1409,6 +1481,7 @@ fn build_merge_commit(
     task_title: &str,
     sig_env: &SignatureEnv,
     err: &mut dyn Write,
+    err_pres: Presentation,
 ) -> Result<gix::ObjectId, PublishMergeError> {
     let initial_sigs = resolve_signatures_from_records(dest_records, sig_env)?;
     let int_parent = create_private_temp_dir(&std::env::temp_dir(), "tasks-integrate-")
@@ -1433,9 +1506,26 @@ fn build_merge_commit(
         return Err(PublishMergeError::Other(e));
     }
 
+    let expected_paths = ExpectedWorktreePaths {
+        git_dir: opened.common_dir.join("worktrees").join(&int_name),
+        common_dir: opened.common_dir.clone(),
+        work_dir: int_dir.clone(),
+    };
+    let mut expected_head = HeadInfo {
+        branch: None,
+        id: Some(dest_tip),
+        unborn: false,
+    };
+    let mut merged_tree: Option<gix::ObjectId> = None;
+    let mut committed = false;
+    let mut opened_int: Option<OpenedRepository> = None;
+
     let merge_res = (|| -> Result<gix::ObjectId, PublishMergeError> {
         let int_open = open_fail_closed(&int_dir, env, &OpenHooks::default())?;
-        if let Err(e) = merge_clean_into_index(&int_open, source_tip) {
+        opened_int = Some(int_open);
+        let int_open = opened_int.as_ref().unwrap();
+
+        if let Err(e) = merge_clean_into_index(int_open, source_tip) {
             return match e {
                 SparseMergeError::Conflict => Err(PublishMergeError::Conflict {
                     where_str: source_where.to_owned(),
@@ -1443,9 +1533,10 @@ fn build_merge_commit(
                 other => Err(PublishMergeError::Other(other.to_string())),
             };
         }
+        merged_tree = Some(write_index_tree(int_open)?);
 
         // Run `pre-merge-commit` hook before writing `MERGE_MSG`.
-        run_hook_if_present_streaming(&int_open, env, "pre-merge-commit", &[], err)?;
+        run_hook_if_present_streaming(int_open, env, "pre-merge-commit", &[], err)?;
 
         // Write `MERGE_MSG` with `Merge <ID>: <title>\n` (Go `internal/cli/merge.go:353`).
         let msg_path = int_open.git_dir.join("MERGE_MSG");
@@ -1455,13 +1546,13 @@ fn build_merge_commit(
 
         // Run `prepare-commit-msg <MERGE_MSG> merge` and `commit-msg <MERGE_MSG>`.
         run_hook_if_present_streaming(
-            &int_open,
+            int_open,
             env,
             "prepare-commit-msg",
             &[&msg_path_str, "merge"],
             err,
         )?;
-        run_hook_if_present_streaming(&int_open, env, "commit-msg", &[&msg_path_str], err)?;
+        run_hook_if_present_streaming(int_open, env, "commit-msg", &[&msg_path_str], err)?;
 
         // Re-read `MERGE_MSG` fail-closed (regular file, no symlinks/FIFOs) and
         // re-read the on-disk index tree in case hooks edited either.
@@ -1469,7 +1560,7 @@ fn build_merge_commit(
             .map_err(|e| PublishMergeError::Other(format!("read MERGE_MSG: {e}")))?;
         let msg = String::from_utf8(msg_bytes)
             .map_err(|_| PublishMergeError::Other("MERGE_MSG must be valid UTF-8".to_string()))?;
-        let tree_id = write_index_tree(&int_open)?;
+        let tree_id = write_index_tree(int_open)?;
         let sigs = resolve_signatures_from_records(dest_records, sig_env)?;
         let payload = commit_buffer(
             opened,
@@ -1499,12 +1590,57 @@ fn build_merge_commit(
                 .map_err(|e| PublishMergeError::Other(format!("write merge commit: {e}")))?
                 .detach()
         };
+
+        // Update detached `HEAD` of the temporary integration worktree to the new
+        // merge commit, clean up merge state, and verify cleanliness before
+        // publishing so hook-created untracked/unstaged files block publication.
+        let mut head_expected = BTreeMap::new();
+        head_expected.insert("HEAD".to_string(), Some(dest_tip));
+        let tx = RefTransaction::prepare(
+            int_open,
+            Some("HEAD"),
+            Some(commit_id),
+            &head_expected,
+            Some(sigs.committer.clone()),
+            "prepare task merge",
+        )
+        .map_err(|e| PublishMergeError::Other(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| PublishMergeError::Other(e.to_string()))?;
+        expected_head.id = Some(commit_id);
+        committed = true;
+
+        cleanup_merge_operation_files(int_open)?;
+        require_clean_worktree(int_open)?;
         Ok(commit_id)
     })();
 
-    // Clean up temporary integration worktree.
-    let _ = fs::remove_dir_all(&int_parent);
-    let _ = fs::remove_dir_all(opened.common_dir.join("worktrees").join(&int_name));
+    if let (Some(int_open), Some(mt)) = (opened_int.as_ref(), merged_tree) {
+        if !committed {
+            cleanup_aborted_merge(int_open, &expected_head, source_tip, mt, dest_tip);
+        }
+    }
+    drop(opened_int);
+
+    // Safely remove temporary integration worktree; keep it if hooks left
+    // untracked/unstaged/ignored files or unexpected state.
+    if let Err(e) = remove_worktree(
+        opened,
+        env,
+        &int_name,
+        &expected_paths,
+        &expected_head,
+        false,
+    ) {
+        let _ = writeln!(
+            err,
+            "Kept temporary merge checkout {}: {}",
+            err_pres.inline(&int_dir.display().to_string()),
+            err_pres.text(&e),
+        );
+    } else {
+        let _ = fs::remove_dir(&int_parent);
+    }
     merge_res
 }
 
@@ -1605,6 +1741,7 @@ fn publish_merge(
             &task.title,
             sig_env,
             err,
+            err_pres,
         )?
     };
 
@@ -1939,6 +2076,7 @@ fn merge_task_locked(
     store.checked_out = fresh_store.checked_out;
 
     let task = store.read_working(number)?;
+    let _ = crate::store::parse_status(&task.content)?;
     let id = task.id();
     let default_target = store.config.default_target_branch.clone();
     let topic = resolve_task_destination(&task, &default_target)?;
@@ -2062,11 +2200,30 @@ fn merge_task_locked(
                 }
             };
 
+            let mut secondary_errors = Vec::new();
             if !claim.worktree.is_empty() {
                 claim.reason = short_result(&reason_text);
-                let _ = write_task_session(&state_dir, number, &claim);
+                if let Err(e) = write_task_session(&state_dir, number, &claim) {
+                    secondary_errors.push(e);
+                }
             }
-            let _ = store.commit_status_for_topic(number, "blocked", None, Some(&topic), sig_env);
+            if let Err(e) =
+                store.commit_status_for_topic(number, "blocked", None, Some(&topic), sig_env)
+            {
+                secondary_errors.push(e);
+            }
+            if !secondary_errors.is_empty() {
+                let extra = secondary_errors.join("\n");
+                return Err(match ret_err {
+                    WorkflowError::Reported(_) => WorkflowError::Message(extra),
+                    WorkflowError::Message(mut msg) => {
+                        msg.push('\n');
+                        msg.push_str(&extra);
+                        WorkflowError::Message(msg)
+                    }
+                    other => other,
+                });
+            }
             return Err(ret_err);
         }
     }
@@ -7016,13 +7173,6 @@ fn check_cleanup_integrated(
         if mb.detach() == source {
             return Ok(true);
         }
-    }
-    if opened
-        .repo
-        .is_shallow()
-        .map_err(|e| format!("check shallow history: {e}"))?
-    {
-        return Err("cannot simulate cleanup merge with shallow history".to_string());
     }
     if let Some(entry) = destination_checkout_from_entries(entries, dest)? {
         let dest_open = open_fail_closed(&entry.work_dir, env, &OpenHooks::default())?;

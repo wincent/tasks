@@ -1122,3 +1122,219 @@ fn test_cleanup_apply_real_pty_sanitizes_ansi_escapes_in_labels_and_reasons() {
     assert!(evil_dirty_wt.exists());
     assert!(!evil_clean_wt.exists());
 }
+
+#[test]
+fn test_cleanup_unchecked_out_destination_honors_onbranch_attributes_file_and_ignores_caller_worktree_config()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_repo(&tmp, "ATT");
+
+    // Create task 1 targeting an unchecked-out branch `feat`.
+    run_git(&repo_dir, &["branch", "feat", "main"]);
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        false,
+        false,
+        &[
+            "create",
+            "Unchecked-out attrs",
+            "--topic",
+            "feat",
+            "--body",
+            "b",
+        ],
+    );
+    assert_eq!(code, 0, "create failed: {err}");
+
+    // Create squashed commits on unchecked-out `feat` and `task/att-1` modifying `notes.txt`
+    // identically (non-ancestor so cleanup must run `merge_would_keep_tree(..., false)`).
+    run_git(&repo_dir, &["checkout", "-b", "task/att-1", "feat"]);
+    fs::write(repo_dir.join("notes.txt"), "squashed\n").unwrap();
+    run_git(&repo_dir, &["add", "notes.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "task change"]);
+
+    run_git(&repo_dir, &["checkout", "feat"]);
+    fs::write(repo_dir.join("notes.txt"), "squashed\n").unwrap();
+    run_git(&repo_dir, &["add", "notes.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "squash into feat"]);
+
+    // Switch primary checkout back to `main` so `feat` is NOT checked out anywhere!
+    run_git(&repo_dir, &["checkout", "main"]);
+
+    // Enable worktreeConfig and configure caller `--worktree core.attributesFile` +
+    // `[includeIf "onbranch:main"]` `core.attributesFile` with `*.txt merge=union`.
+    // Neither may leak into the unchecked-out `feat` target!
+    run_git(&repo_dir, &["config", "extensions.worktreeConfig", "true"]);
+    let caller_attrs = repo_dir.join(".git/caller-attrs");
+    fs::write(&caller_attrs, "*.txt merge=union\n").unwrap();
+    run_git(
+        &repo_dir,
+        &[
+            "config",
+            "--worktree",
+            "core.attributesFile",
+            caller_attrs.to_str().unwrap(),
+        ],
+    );
+    let main_attrs = repo_dir.join(".git/main-attrs");
+    fs::write(&main_attrs, "*.txt merge=union\n").unwrap();
+    fs::write(
+        repo_dir.join(".git/main-policy"),
+        format!("[core]\n\tattributesFile = {}\n", main_attrs.display()),
+    )
+    .unwrap();
+    run_git(
+        &repo_dir,
+        &["config", "includeIf.onbranch:main.path", "main-policy"],
+    );
+
+    let (code, prev_isolated, prev_err) =
+        invoke_cli(&repo_dir, &home, false, false, &["cleanup", "1"]);
+    assert_eq!(code, 0, "err={prev_err}");
+    assert!(
+        prev_isolated.contains("Would remove branch task/att-1\n"),
+        "caller --worktree and onbranch:main core.attributesFile must NOT leak into unchecked-out feat; got:\n{prev_isolated}"
+    );
+
+    // Now add `[includeIf "onbranch:feat"]` `core.attributesFile` with `*.txt merge=union`
+    // and verify unchecked-out cleanup honors it fail-closed!
+    let feat_attrs = repo_dir.join(".git/feat-attrs");
+    fs::write(&feat_attrs, "*.txt merge=union\n").unwrap();
+    fs::write(
+        repo_dir.join(".git/feat-policy"),
+        format!("[core]\n\tattributesFile = {}\n", feat_attrs.display()),
+    )
+    .unwrap();
+    run_git(
+        &repo_dir,
+        &["config", "includeIf.onbranch:feat.path", "feat-policy"],
+    );
+
+    let (code, prev_blocked, prev_err) =
+        invoke_cli(&repo_dir, &home, false, false, &["cleanup", "1"]);
+    assert_eq!(code, 0, "err={prev_err}");
+    assert!(
+        prev_blocked.contains(
+            "Keep branch task/att-1: unsupported cleanup merge attribute at 'notes.txt'\n"
+        ),
+        "expected onbranch:feat core.attributesFile to fail closed, got:\n{prev_blocked}"
+    );
+
+    let (code, apply_blocked, apply_err) =
+        invoke_cli(&repo_dir, &home, false, false, &["cleanup", "1", "--apply"]);
+    assert_eq!(code, 0, "err={apply_err}");
+    assert_eq!(apply_blocked, prev_blocked);
+    assert!(branch_exists(&repo_dir, &home, "refs/heads/task/att-1"));
+
+    // Clear `feat-policy` while keeping caller `--worktree core.attributesFile`:
+    // cleanup --apply must now remove `task/att-1` cleanly!
+    fs::write(repo_dir.join(".git/feat-policy"), "").unwrap();
+    let (code, apply_ok, apply_err) =
+        invoke_cli(&repo_dir, &home, false, false, &["cleanup", "1", "--apply"]);
+    assert_eq!(code, 0, "err={apply_err}");
+    assert!(
+        apply_ok.contains("Removed branch task/att-1\n"),
+        "expected branch removal once feat-policy cleared, got:\n{apply_ok}"
+    );
+    assert!(!branch_exists(&repo_dir, &home, "refs/heads/task/att-1"));
+}
+
+#[test]
+fn test_cleanup_shallow_repo_with_invalid_worktree_prefers_invalid_worktree_reason() {
+    let tmp = TempDir::new().unwrap();
+    let origin = tmp.path().join("origin");
+    fs::create_dir(&origin).unwrap();
+    run_git(&origin, &["init", "-b", "main"]);
+    run_git(&origin, &["config", "user.name", "Test User"]);
+    run_git(&origin, &["config", "user.email", "test@example.invalid"]);
+    fs::write(origin.join("f.txt"), "v1\n").unwrap();
+    run_git(&origin, &["add", "f.txt"]);
+    run_git(&origin, &["commit", "-m", "c1"]);
+    run_git(&origin, &["checkout", "-b", "task/shl-1", "main"]);
+    fs::write(origin.join("f.txt"), "v2\n").unwrap();
+    run_git(&origin, &["add", "f.txt"]);
+    run_git(&origin, &["commit", "-m", "task"]);
+    run_git(&origin, &["checkout", "main"]);
+    fs::write(origin.join("f.txt"), "v2\n").unwrap();
+    run_git(&origin, &["add", "f.txt"]);
+    run_git(&origin, &["commit", "-m", "squash"]);
+
+    let shallow = tmp.path().join("shallow");
+    let origin_url = format!("file://{}", origin.display());
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "--depth=1",
+            "--no-single-branch",
+            &origin_url,
+            shallow.to_str().unwrap(),
+        ],
+    );
+    run_git(&shallow, &["branch", "task/shl-1", "origin/task/shl-1"]);
+
+    let shl_home = tmp.path().join("home");
+    fs::create_dir(&shl_home).unwrap();
+    let shl_env = clean_env(&shl_home);
+    let shl_opened = open_fail_closed(&shallow, &shl_env, &OpenHooks::default()).unwrap();
+    TaskStore::init(
+        &shl_opened,
+        &shl_env,
+        "SHL",
+        Some("main"),
+        &test_sig_env(),
+        true,
+    )
+    .unwrap();
+    drop(shl_opened);
+
+    // Register a linked worktree and delete its directory so it becomes an invalid missing worktree.
+    let missing_wt = tmp.path().join("wt-missing");
+    run_git(
+        &shallow,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            missing_wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::remove_dir_all(&missing_wt).unwrap();
+
+    // In a shallow repo with an invalid missing worktree, cleanup must report the
+    // invalid-worktree reason first (matching Go), NOT the shallow-history reason.
+    let (code, prev, prev_err) = invoke_cli(&shallow, &shl_home, false, false, &["cleanup", "1"]);
+    assert_eq!(code, 0, "err={prev_err}");
+    assert!(
+        prev.contains("Keep branch task/shl-1: cannot locate main with invalid checkout "),
+        "expected invalid-worktree reason before shallow-history reason, got:\n{prev}"
+    );
+    assert!(
+        !prev.contains("cannot simulate cleanup merge with shallow history"),
+        "must not report shallow-history reason ahead of invalid worktree:\n{prev}"
+    );
+
+    let (code, apply, apply_err) = invoke_cli(
+        &shallow,
+        &shl_home,
+        false,
+        false,
+        &["cleanup", "1", "--apply"],
+    );
+    assert_eq!(code, 0, "err={apply_err}");
+    assert_eq!(apply, prev);
+    assert!(branch_exists(&shallow, &shl_home, "refs/heads/task/shl-1"));
+
+    // Once the invalid worktree registration is removed, shallow-history is reported.
+    fs::remove_dir_all(shallow.join(".git/worktrees/wt-missing")).unwrap();
+    let (code, after_prune, err_after) =
+        invoke_cli(&shallow, &shl_home, false, false, &["cleanup", "1"]);
+    assert_eq!(code, 0, "err={err_after}");
+    assert!(
+        after_prune
+            .contains("Keep branch task/shl-1: cannot simulate cleanup merge with shallow history"),
+        "expected shallow-history reason once invalid worktree is gone, got:\n{after_prune}"
+    );
+}

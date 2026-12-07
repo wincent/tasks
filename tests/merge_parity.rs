@@ -1019,3 +1019,176 @@ fn test_primary_checkout_and_foreign_worktree_merge_handling() {
     );
     assert!(repo.exists());
 }
+
+#[test]
+fn test_merge_preflight_invalid_status_rejects_before_mutating_main() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_repo_with_tasks(&tmp);
+    let (code, _, err) = invoke(&repo, &home, &["create", "Bad status", "--body", "b"]);
+    assert_eq!(code, 0, "{err}");
+
+    let wt = add_task_worktree(&repo, &tmp, "wt-bad-status", "task/mrg-1", "main");
+    fs::write(wt.join("work.txt"), "work\n").unwrap();
+    run_git(&wt, &["add", "work.txt"]);
+    run_git(&wt, &["commit", "-m", "task work"]);
+
+    // Corrupt `Status:` on `refs/heads/tasks` cleanly (so `tasks/` worktree is clean,
+    // `read_working` succeeds, and only `parse_status` rejects).
+    let tasks_wt = repo.join("tasks");
+    let ticket = tasks_wt.join("MRG-1 Bad status.md");
+    let orig = fs::read_to_string(&ticket).unwrap();
+    let bad = orig.replacen("Status: open", "Status: bogus", 1);
+    assert_ne!(orig, bad);
+    fs::write(&ticket, bad).unwrap();
+    run_git(&tasks_wt, &["add", "."]);
+    run_git(&tasks_wt, &["commit", "-m", "corrupt status"]);
+
+    let before_main = run_git(&repo, &["rev-parse", "main"]).trim().to_owned();
+    let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 1, "merge must fail on invalid Status:; err={err}");
+    assert!(
+        err.contains(
+            "expected exactly one Status: open, active, blocked, done, merged, or closed line"
+        ),
+        "expected parse_status diagnostic, got: {err}"
+    );
+    assert_eq!(
+        run_git(&repo, &["rev-parse", "main"]).trim(),
+        before_main,
+        "main must remain untouched when preflight Status: validation fails"
+    );
+}
+
+#[test]
+fn test_three_way_merge_hook_untracked_file_blocks_publication_and_keeps_scratch_checkout() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_repo_with_tasks(&tmp);
+    let (code, _, err) = invoke(&repo, &home, &["create", "Stray hook file", "--body", "b"]);
+    assert_eq!(code, 0, "{err}");
+
+    let wt = add_task_worktree(&repo, &tmp, "wt-stray", "task/mrg-1", "main");
+    fs::write(wt.join("task.txt"), "task\n").unwrap();
+    run_git(&wt, &["add", "task.txt"]);
+    run_git(&wt, &["commit", "-m", "task commit"]);
+
+    // Diverge `main` so a 3-way merge runs in a scratch checkout.
+    fs::write(repo.join("main.txt"), "main\n").unwrap();
+    run_git(&repo, &["add", "main.txt"]);
+    run_git(&repo, &["commit", "-m", "main commit"]);
+
+    let before_main = run_git(&repo, &["rev-parse", "main"]).trim().to_owned();
+    let hooks_dir = home.join("hooks");
+    run_git(
+        &repo,
+        &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
+    );
+    write_hook(
+        &hooks_dir,
+        "pre-merge-commit",
+        "#!/bin/sh\nprintf 'hook-stray\\n' > stray.txt\nexit 0\n",
+    );
+
+    let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
+    assert_eq!(
+        code, 1,
+        "hook-created untracked file must block merge: {err}"
+    );
+    assert_eq!(
+        run_git(&repo, &["rev-parse", "main"]).trim(),
+        before_main,
+        "main must remain untouched when scratch worktree is dirty"
+    );
+    assert!(
+        err.contains("worktree is dirty:"),
+        "expected dirty worktree error on stderr, got:\n{err}"
+    );
+    let kept_prefix = "Kept temporary merge checkout ";
+    let kept_line = err
+        .lines()
+        .find(|l| l.starts_with(kept_prefix))
+        .unwrap_or_else(|| panic!("expected `{kept_prefix}...` notice on stderr, got:\n{err}"));
+    let rest = &kept_line[kept_prefix.len()..];
+    let kept_path_str = rest
+        .split_once(": ")
+        .map(|(p, _)| p)
+        .unwrap_or_else(|| panic!("malformed kept line: {kept_line}"));
+    let kept_path = std::path::Path::new(kept_path_str);
+    assert!(
+        kept_path.exists(),
+        "temporary merge checkout must be preserved at {}",
+        kept_path.display()
+    );
+    assert_eq!(
+        fs::read_to_string(kept_path.join("stray.txt")).unwrap(),
+        "hook-stray\n"
+    );
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+    assert_eq!(store.read(1).unwrap().status, "blocked");
+
+    // Clean up preserved temporary integration checkout so test leaves no debris in temp_dir.
+    if let Some(parent) = kept_path.parent() {
+        let _ = fs::remove_dir_all(parent);
+    }
+}
+
+#[test]
+fn test_merge_failure_surfaces_secondary_session_and_blocked_status_errors() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_repo_with_tasks(&tmp);
+    let (code, _, err) = invoke(
+        &repo,
+        &home,
+        &["create", "Secondary blocked", "--body", "b"],
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let wt = add_task_worktree(&repo, &tmp, "wt-sec", "task/mrg-1", "main");
+    fs::write(wt.join("t1.txt"), "t1\n").unwrap();
+    run_git(&wt, &["add", "t1.txt"]);
+    run_git(&wt, &["commit", "-m", "t1"]);
+    fs::write(repo.join("m1.txt"), "m1\n").unwrap();
+    run_git(&repo, &["add", "m1.txt"]);
+    run_git(&repo, &["commit", "-m", "m1"]);
+
+    // Have `pre-merge-commit` obstruct `write_task_session` (by creating a directory at
+    // `<state_dir>/claim-1.json`) AND dirty the task file in `repo/tasks/` (causing
+    // `commit_status_for_topic(..., "blocked", ...)` to fail), then exit 1.
+    // Both secondary errors must be surfaced rather than silently discarded!
+    let state_dir = tasks::state::repo_state_dir(&repo.join(".git"));
+    let claim_path = state_dir.join("claim-1.json");
+    let tasks_wt = repo.join("tasks");
+    let hooks_dir = home.join("hooks-sec");
+    run_git(
+        &repo,
+        &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
+    );
+    write_hook(
+        &hooks_dir,
+        "pre-merge-commit",
+        &format!(
+            "#!/bin/sh\nmkdir -p '{}'\nprintf 'dirty\\n' >> '{}/MRG-1 Secondary blocked.md'\nexit 1\n",
+            claim_path.display(),
+            tasks_wt.display()
+        ),
+    );
+
+    let before_main = run_git(&repo, &["rev-parse", "main"]).trim().to_owned();
+    let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 1);
+    assert_eq!(run_git(&repo, &["rev-parse", "main"]).trim(), before_main);
+    assert!(
+        err.contains("MRG-1 needs attention:"),
+        "expected primary merge error, got:\n{err}"
+    );
+    assert!(
+        err.contains("claim-1.json") || err.contains("directory") || err.contains("Directory"),
+        "expected surfaced secondary write_task_session error, got:\n{err}"
+    );
+    assert!(
+        err.contains("uncommitted changes") || err.contains("dirty"),
+        "expected surfaced secondary commit_status_for_topic error, got:\n{err}"
+    );
+}
