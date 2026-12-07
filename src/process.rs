@@ -715,12 +715,32 @@ where
         }
     };
 
+    let (stdout_read, stdout_write) = match io::pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            drop(inherited_files);
+            drop(signal_guard);
+            return GroupPipedOutcome::SpawnError {
+                code: 127,
+                message: format!("run {:?}: create stdout pipe: {e}", args[0]),
+            };
+        }
+    };
+    if let Err(e) = sys::set_nonblocking(&stdout_read, true) {
+        drop(inherited_files);
+        drop(signal_guard);
+        return GroupPipedOutcome::SpawnError {
+            code: 127,
+            message: format!("run {:?}: configure stdout pipe: {e}", args[0]),
+        };
+    }
+
     let spawn_res = sys::spawn_direct_execve(
         prepared,
         DirectExecConfig {
             dir,
             stdin: Stdio::null(),
-            stdout: Stdio::piped(),
+            stdout: Stdio::from(stdout_write),
             stderr: Stdio::inherit(),
             new_session: true,
             stdout_to_stderr: false,
@@ -745,10 +765,7 @@ where
     };
 
     let child_pid = child.id();
-    let stdout = child.stdout.take();
-    if let Some(ref s) = stdout {
-        let _ = sys::set_nonblocking(s, true);
-    }
+    let mut stdout_file = stdout_read;
 
     let done_pipe = io::pipe();
     let (wait_res, forwarded_sig, timed_out_wait_delay) = match done_pipe {
@@ -782,59 +799,57 @@ where
 
                 // Main thread: stream child stdout with 2s WaitDelay after child exit.
                 let mut wait_delay_hit = false;
-                if let Some(mut stdout_file) = stdout {
-                    let mut buf = [0u8; 8192];
-                    let mut exit_deadline: Option<Instant> = None;
+                let mut buf = [0u8; 8192];
+                let mut exit_deadline: Option<Instant> = None;
+                loop {
+                    let mut eof = false;
                     loop {
-                        let mut eof = false;
-                        loop {
-                            match stdout_file.read(&mut buf) {
-                                Ok(0) => {
-                                    eof = true;
-                                    break;
-                                }
-                                Ok(n) => {
-                                    on_stdout(&buf[..n]);
-                                    continue;
-                                }
-                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                                Err(_) => {
-                                    eof = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if eof {
-                            break;
-                        }
-                        let poll_res = if let Some(dl) = exit_deadline {
-                            let rem = dl.saturating_duration_since(Instant::now());
-                            if rem.is_zero() {
-                                wait_delay_hit = true;
+                        match stdout_file.read(&mut buf) {
+                            Ok(0) => {
+                                eof = true;
                                 break;
                             }
-                            sys::poll_readable([stdout_file.as_fd()], Some(rem))
-                                .map(|opt| opt.map(|[s]| [s, false]))
-                        } else {
-                            sys::poll_readable([stdout_file.as_fd(), done_fd], None)
-                        };
-                        match poll_res {
-                            Ok(Some([_, done_ready])) => {
-                                if done_ready && exit_deadline.is_none() {
-                                    exit_deadline = Some(Instant::now() + Duration::from_secs(2));
-                                }
-                            }
-                            Ok(None) => {
-                                wait_delay_hit = true;
-                                break;
+                            Ok(n) => {
+                                on_stdout(&buf[..n]);
+                                continue;
                             }
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                            Err(_) => break,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(_) => {
+                                eof = true;
+                                break;
+                            }
                         }
                     }
-                    drop(stdout_file);
+                    if eof {
+                        break;
+                    }
+                    let poll_res = if let Some(dl) = exit_deadline {
+                        let rem = dl.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            wait_delay_hit = true;
+                            break;
+                        }
+                        sys::poll_readable([stdout_file.as_fd()], Some(rem))
+                            .map(|opt| opt.map(|[s]| [s, false]))
+                    } else {
+                        sys::poll_readable([stdout_file.as_fd(), done_fd], None)
+                    };
+                    match poll_res {
+                        Ok(Some([_, done_ready])) => {
+                            if done_ready && exit_deadline.is_none() {
+                                exit_deadline = Some(Instant::now() + Duration::from_secs(2));
+                            }
+                        }
+                        Ok(None) => {
+                            wait_delay_hit = true;
+                            break;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
                 }
+                drop(stdout_file);
 
                 let _ = reaper_waiter.join();
                 let forwarded = watcher.join().unwrap_or(None);
@@ -844,15 +859,23 @@ where
             (child.wait(), forwarded, wait_delay_hit)
         }
         Err(_) => {
-            if let Some(mut stdout_file) = stdout {
-                let mut buf = [0u8; 8192];
-                while let Ok(n) = stdout_file.read(&mut buf) {
-                    if n == 0 {
-                        break;
+            let mut buf = [0u8; 8192];
+            loop {
+                match stdout_file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => on_stdout(&buf[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        match sys::poll_readable([stdout_file.as_fd()], None) {
+                            Ok(_) => continue,
+                            Err(pe) if pe.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
                     }
-                    on_stdout(&buf[..n]);
+                    Err(_) => break,
                 }
             }
+            drop(stdout_file);
             (child.wait(), None, false)
         }
     };

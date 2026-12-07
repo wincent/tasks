@@ -124,7 +124,7 @@ pub fn open_regular_truncate(path: &Path, mode: u32) -> Result<File, SafeFsError
         return Err(SafeFsError::NotRegularFile);
     }
     // Clear O_NONBLOCK now that regular-file verification succeeded.
-    let _ = sys::set_nonblocking(&file, false);
+    sys::set_nonblocking(&file, false).map_err(SafeFsError::Io)?;
     file.set_len(0).map_err(SafeFsError::Io)?;
     Ok(file)
 }
@@ -162,7 +162,7 @@ pub fn open_regular_append(path: &Path, mode: u32) -> Result<File, SafeFsError> 
         return Err(SafeFsError::NotRegularFile);
     }
     // Clear O_NONBLOCK now that regular-file verification succeeded.
-    let _ = sys::set_nonblocking(&file, false);
+    sys::set_nonblocking(&file, false).map_err(SafeFsError::Io)?;
     Ok(file)
 }
 

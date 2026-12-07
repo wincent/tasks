@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use gix::bstr::{BStr, BString, ByteSlice};
+use gix::bstr::{BStr, ByteSlice};
 use gix::objs::{CommitRef, TreeRefIter, tree::EntryKind};
 
 use crate::discovery::OpenedRepository;
@@ -687,7 +687,3 @@ pub fn read_blob(opened: &OpenedRepository, id: gix::ObjectId) -> Result<Vec<u8>
         .map_err(|e| format!("read blob {id}: {e}"))?;
     Ok(blob.detach().data)
 }
-
-/// Suppress unused import warnings if `BString` isn't needed directly.
-#[allow(dead_code)]
-fn _keep_bstring(_: &BString) {}

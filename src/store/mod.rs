@@ -3528,9 +3528,6 @@ fn lookup_entry_in_tree(
     Ok(None)
 }
 
-#[allow(dead_code)]
-fn _keep_safe_fs(_: SafeFsError) {}
-
 /// Verify `refs/heads/tasks` shares no commit ancestry with `target_id`
 /// (with best-effort persisted witness cache under `<common_dir>/tasks/history-independence`).
 pub fn verify_history_independence(

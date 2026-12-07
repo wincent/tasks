@@ -80,6 +80,28 @@ impl PreparedExec {
     }
 }
 
+/// Invoke `libc::dup2(oldfd, newfd)`, retrying on `EINTR` per POSIX.
+///
+/// Async-signal-safe: invokes only `dup2` and reads `errno`.
+///
+/// # Safety
+/// `oldfd` must be a valid open file descriptor, and overwriting `newfd` must
+/// be safe with respect to descriptor ownership in the current process (for
+/// example redirecting `STDOUT_FILENO`/`STDERR_FILENO`).
+unsafe fn dup2_retry_eintr(oldfd: RawFd, newfd: RawFd) -> io::Result<()> {
+    loop {
+        // SAFETY: Caller upholds `# Safety` on `oldfd` and `newfd`; `dup2`
+        // takes no pointer arguments and is async-signal-safe.
+        if unsafe { libc::dup2(oldfd, newfd) } != -1 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINTR) {
+            return Err(err);
+        }
+    }
+}
+
 pub(crate) struct DirectExecConfig<'a> {
     pub(crate) dir: Option<&'a Path>,
     pub(crate) stdin: Stdio,
@@ -134,8 +156,8 @@ pub(crate) fn spawn_direct_execve(
             if new_session && libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
             }
-            if stdout_to_stderr && libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) == -1 {
-                return Err(io::Error::last_os_error());
+            if stdout_to_stderr {
+                dup2_retry_eintr(libc::STDERR_FILENO, libc::STDOUT_FILENO)?;
             }
             for &fd in &inherit_fds {
                 if fd >= 0 {
@@ -358,16 +380,12 @@ pub(crate) fn process_group_alive(pgid: u32) -> bool {
     rc == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
-/// Redirect `STDERR_FILENO` (fd 2) to `file` via `dup2`.
+/// Redirect `STDERR_FILENO` (fd 2) to `file` via `dup2`, retrying on `EINTR`.
 pub(crate) fn redirect_stderr_to(file: &impl AsFd) -> io::Result<()> {
     // SAFETY: `file` is a live borrowed descriptor from `AsFd` and
     // `STDERR_FILENO` is the standard error descriptor slot; `dup2` takes no
     // pointers and leaves `file` valid and owned by the caller.
-    let rc = unsafe { libc::dup2(file.as_fd().as_raw_fd(), libc::STDERR_FILENO) };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    unsafe { dup2_retry_eintr(file.as_fd().as_raw_fd(), libc::STDERR_FILENO) }
 }
 
 /// Validate an inherited file descriptor (`fd >= 3`), mark it `FD_CLOEXEC` so
