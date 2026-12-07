@@ -1,6 +1,6 @@
 # TASKS-330: Fix tasks merge hooks, preflight checks, merge.ff parsing, auto-removal safety, and failure lifecycle
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -35,3 +35,7 @@ Fix all behavioral, hook, safety, and lifecycle discrepancies in `tasks merge` (
 
 - Run `bin/test`, `bin/vet`, and `bin/check-format`.
 - Add integration tests covering cwd-inside-worktree & submodule auto-removal refusal, `Kept checkout` stderr output + `discard_ignored`, all 4 merge hooks (`pre-merge-commit`, `prepare-commit-msg`, `commit-msg`, `post-merge` warning-only & streaming), `assume-unchanged` refusal, `merge.ff=off` & `merge.ff=bogus`, reserved `Topic: task/...`, dirty `tasks/` preflight before `main` publication, mid-run `Topic:` change abort, `already_ancestor` with dirty checkout, and clearing stale `claim-<N>.json` `reason`.
+
+## Merged (2026-12-07T13:01:05Z)
+
+Merged into `rust` at `33780d2fc674cbf06c94973a68698114a6b12bce`.
