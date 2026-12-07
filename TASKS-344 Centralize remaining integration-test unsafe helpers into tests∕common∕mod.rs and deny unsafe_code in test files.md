@@ -1,6 +1,6 @@
 # TASKS-344: Centralize remaining integration-test unsafe helpers into tests/common/mod.rs and deny unsafe_code in test files
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
