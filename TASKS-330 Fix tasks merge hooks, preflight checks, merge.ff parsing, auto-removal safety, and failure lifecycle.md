@@ -1,6 +1,6 @@
 # TASKS-330: Fix tasks merge hooks, preflight checks, merge.ff parsing, auto-removal safety, and failure lifecycle
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
