@@ -1,6 +1,6 @@
 # TASKS-347: Update ADR-0014 for centralized src/sys boundary, deny(unsafe_code), and PreparedExec Send/Sync carve-out
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
