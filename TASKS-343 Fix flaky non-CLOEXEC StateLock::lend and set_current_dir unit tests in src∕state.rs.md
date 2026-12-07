@@ -1,6 +1,6 @@
 # TASKS-343: Fix flaky non-CLOEXEC StateLock::lend and set_current_dir unit tests in src/state.rs
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
