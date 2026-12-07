@@ -223,6 +223,22 @@ pub fn tree_at(
     revision: gix::ObjectId,
     dir_path: Option<&str>,
 ) -> Result<Vec<TreeEntry>, String> {
+    match tree_at_optional(opened, revision, dir_path)? {
+        Some(entries) => Ok(entries),
+        None => Err(format!("tree path not found: {:?}", dir_path.unwrap_or(""))),
+    }
+}
+
+/// Read immediate entries of the root tree (`dir_path == None`) or a literal
+/// directory path (`dir_path == Some(p)`) in `revision`.
+/// Returns `Ok(None)` when `dir_path` does not exist in `revision`, `Err` when
+/// an intermediate or final path component is not a tree (directory), and `Err`
+/// if any entry in the target tree has a non-UTF-8 filename.
+pub fn tree_at_optional(
+    opened: &OpenedRepository,
+    revision: gix::ObjectId,
+    dir_path: Option<&str>,
+) -> Result<Option<Vec<TreeEntry>>, String> {
     let mut tree_id = opened
         .repo
         .find_commit(revision)
@@ -233,7 +249,14 @@ pub fn tree_at(
     let hash_kind = opened.repo.object_hash();
     if let Some(p) = dir_path {
         validate_literal_path(p)?;
-        for part in p.split('/') {
+        let parts: Vec<&str> = p.split('/').collect();
+        let mut walked = String::new();
+        for (idx, &part) in parts.iter().enumerate() {
+            let is_last = idx + 1 == parts.len();
+            if !walked.is_empty() {
+                walked.push('/');
+            }
+            walked.push_str(part);
             let obj = opened
                 .repo
                 .find_object(tree_id)
@@ -243,13 +266,23 @@ pub fn tree_at(
                 let e = e.map_err(|err| format!("parse tree: {err}"))?;
                 if e.filename == part.as_bytes().as_bstr() {
                     if !e.mode.is_tree() {
-                        return Err(format!("path {p:?} is not a tree"));
+                        if !is_last && walked == "archive" {
+                            return Err(format!(
+                                "archive directory is obstructed in tasks: {walked}"
+                            ));
+                        }
+                        return Err(format!(
+                            "expected a directory in the committed tree: {walked:?}"
+                        ));
                     }
                     next = Some(e.oid.to_owned());
                     break;
                 }
             }
-            tree_id = next.ok_or_else(|| format!("tree path not found: {p:?}"))?;
+            match next {
+                Some(id) => tree_id = id,
+                None => return Ok(None),
+            }
         }
     }
     let obj = opened
@@ -259,13 +292,21 @@ pub fn tree_at(
     let mut out = Vec::new();
     for e in TreeRefIter::from_bytes(&obj.data, hash_kind) {
         let e = e.map_err(|err| format!("parse tree: {err}"))?;
+        let name = std::str::from_utf8(e.filename.as_bytes())
+            .map_err(|_| {
+                format!(
+                    "invalid UTF-8 filename in committed tree: {}",
+                    e.filename.to_str_lossy()
+                )
+            })?
+            .to_owned();
         out.push(TreeEntry {
-            name: e.filename.to_str_lossy().into_owned(),
+            name,
             id: e.oid.to_owned(),
             mode: e.mode.value() as u32,
         });
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 // ---------------------------------------------------------------------------

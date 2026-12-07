@@ -1136,8 +1136,8 @@ fn test_list_rejects_dual_status_and_verbose_includes_checkout_and_session() {
     );
     let wt2_name = wt2.file_name().unwrap().to_str().unwrap();
     assert!(
-        out.contains(&format!("  Worktree: .agent-worktrees/{wt2_name}")),
-        "expected worktree fallback for task 2 in verbose output, got:\n{out}"
+        !out.contains(wt2_name),
+        "task 2 without saved claim file must not fall back to worktree scanning in verbose output:\n{out}"
     );
 
     let (code, json_out, err) = invoke(

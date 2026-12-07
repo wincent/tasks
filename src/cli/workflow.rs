@@ -4865,13 +4865,13 @@ pub struct StatusTaskEntry {
 /// Cached directory listing of `claim-*.json` and `*.lock` files in the local
 /// state directory so per-task checks skip absent files without ENOENT syscalls
 /// and never create files or directories on read-only status calls.
-struct ActivityState {
+pub struct ActivityState {
     directory: PathBuf,
     present: Option<HashSet<String>>,
 }
 
 impl ActivityState {
-    fn read(directory: &Path) -> Self {
+    pub fn read(directory: &Path) -> Self {
         let entries = match fs::read_dir(directory) {
             Ok(rd) => rd,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -5027,15 +5027,23 @@ where
     })
 }
 
+pub fn describe_task_activity_in_state(
+    state: &ActivityState,
+    task: &Task,
+    include_archived_session: bool,
+) -> Result<DescribedTaskActivity, String> {
+    describe_task_activity_with_probe(state, task, include_archived_session, |p| {
+        probe_lock_held(p).map_err(|e| e.to_string())
+    })
+}
+
 pub fn describe_task_activity(
     state_dir: &Path,
     task: &Task,
     include_archived_session: bool,
 ) -> Result<DescribedTaskActivity, String> {
     let state = ActivityState::read(state_dir);
-    describe_task_activity_with_probe(&state, task, include_archived_session, |p| {
-        probe_lock_held(p).map_err(|e| e.to_string())
-    })
+    describe_task_activity_in_state(&state, task, include_archived_session)
 }
 
 const MAX_SESSION_HEADER_BYTES: u64 = 64 << 10;

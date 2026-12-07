@@ -107,6 +107,16 @@ pub fn parse_number(value: &str) -> Result<(Option<String>, usize), String> {
     Ok((prefix, n as usize))
 }
 
+pub fn parse_decimal_number(digits: &str) -> Result<usize, String> {
+    let n: isize = digits
+        .parse()
+        .map_err(|_| "ticket number exceeds supported integer range".to_string())?;
+    if n <= 0 {
+        return Err("expected a positive ticket number (for example, 1 or PREFIX-1)".to_string());
+    }
+    Ok(n as usize)
+}
+
 pub fn valid_title(title: &str) -> bool {
     if title.is_empty() || title.trim() != title {
         return false;
@@ -114,6 +124,15 @@ pub fn valid_title(title: &str) -> bool {
     !title
         .chars()
         .any(|c| c.is_control() || c == '\\' || c == FILENAME_SLASH)
+}
+
+pub fn valid_filename_title(title: &str) -> bool {
+    if title.is_empty() || title.trim() != title {
+        return false;
+    }
+    !title
+        .chars()
+        .any(|c| c.is_control() || c == '/' || c == '\\')
 }
 
 pub fn encode_filename_title(title: &str) -> String {
@@ -215,28 +234,41 @@ pub fn valid_artifact_name(name: &str) -> bool {
         .any(|c| c == '/' || c == '\\' || c.is_control())
 }
 
+/// Parse `<PREFIX>-<DIGITS> <RAW_TITLE>.md` matching Go `parseTicketBaseRaw`,
+/// without checking integer overflow or `valid_filename_title` yet so callers
+/// (`build_scan_skeleton`, `finish_read`) can emit exact Go diagnostics.
+pub fn parse_ticket_base_raw(base: &str) -> Option<(&str, &str, &str)> {
+    let stem = base.strip_suffix(".md")?;
+    let space = stem.find(' ')?;
+    if space == 0 {
+        return None;
+    }
+    let id = &stem[..space];
+    let raw_title = &stem[space + 1..];
+    if raw_title.is_empty() || raw_title.contains('\n') {
+        return None;
+    }
+    let dash = id.find('-')?;
+    if dash == 0 || dash + 1 == id.len() {
+        return None;
+    }
+    let prefix = &id[..dash];
+    if !valid_prefix(prefix) {
+        return None;
+    }
+    let digits = &id[dash + 1..];
+    let db = digits.as_bytes();
+    if db.is_empty() || !(b'1'..=b'9').contains(&db[0]) || !db[1..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some((prefix, digits, raw_title))
+}
+
 /// Parse `<PREFIX>-<NUM> <Title>.md` basename into `(prefix, number, decoded_title)`.
 pub fn parse_ticket_base(base: &str) -> Option<(String, usize, String)> {
-    let stem = base.strip_suffix(".md")?;
-    let (id, raw_title) = stem.split_once(' ')?;
-    let (prefix_opt, number) = parse_number(id).ok()?;
-    let prefix = prefix_opt?;
-    if !valid_prefix(&prefix) {
-        return None;
-    }
-    // Original ID must be uppercase prefix + "-" + digits
-    if id != format!("{prefix}-{number}") {
-        return None;
-    }
-    if raw_title.is_empty()
-        || raw_title.trim() != raw_title
-        || raw_title
-            .chars()
-            .any(|c| c.is_control() || c == '/' || c == '\\')
-    {
-        return None;
-    }
-    Some((prefix, number, decode_filename_title(raw_title)))
+    let (prefix, digits, raw_title) = parse_ticket_base_raw(base)?;
+    let number = parse_decimal_number(digits).ok()?;
+    Some((prefix.to_owned(), number, decode_filename_title(raw_title)))
 }
 
 pub fn parse_repo_config(data: &[u8]) -> Result<RepoConfig, String> {

@@ -12,13 +12,13 @@ use crate::config::{UserConfig, load_user_config};
 use crate::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed};
 use crate::inspect::{STATUS_IGNORED, STATUS_WT_NEW, read_head, status_and_index_audit};
 use crate::process::{InteractiveOutcome, run_interactive_detailed_with_files};
-use crate::query::{QueryRecord, format_utc_rfc3339};
+use crate::query::{QueryExpr, QueryRecord, format_utc_rfc3339};
 use crate::safe_fs::{read_bounded_regular_file, read_bounded_stream};
 use crate::state::{LockError, StateLock, repo_state_dir};
 use crate::store::{
-    Activity, Task, TaskStore, append_note, format_id, format_new_task, parse_task_record,
-    parse_title_header, task_filename, valid_status, valid_title, valid_topic, with_description,
-    with_status, with_title,
+    Activity, Task, TaskHistory, TaskStore, append_note, format_id, format_new_task,
+    parse_task_record, parse_title_header, task_filename, valid_status, valid_title, valid_topic,
+    with_description, with_status, with_title,
 };
 use crate::tail::{now_unix_secs, open_validated_tail_session, tail_session_file};
 use crate::terminal::{self, Presentation, ProgramStatus};
@@ -29,12 +29,13 @@ use args::{
     format_command_help, format_general_help, parse_command_args_with_correction,
 };
 use workflow::{
-    HomeAbbreviator, PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions, WatchError,
-    WorkflowError, acquire_task_lock, apply_cleanup, build_status_report, checkout_use_lock_path,
-    describe_task_activity, edit_in_editor, find_cleanup_candidates, find_executable_in_path,
-    find_task_worktree, launch_detached_background, launch_parallel_runs, launch_pi,
-    merge_task_with_presentation, remove_editor_draft, render_status_report, run_detached_command,
-    task_branch_number, watch_status_interactive,
+    ActivityState, HomeAbbreviator, PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions,
+    WatchError, WorkflowError, acquire_task_lock, apply_cleanup, build_status_report,
+    checkout_use_lock_path, describe_task_activity, describe_task_activity_in_state,
+    edit_in_editor, find_cleanup_candidates, find_executable_in_path, find_task_worktree,
+    launch_detached_background, launch_parallel_runs, launch_pi, merge_task_with_presentation,
+    remove_editor_draft, render_status_report, run_detached_command, task_branch_number,
+    watch_status_interactive,
 };
 
 pub const fn resolve_version<'a>(
@@ -196,13 +197,28 @@ fn make_program_status(enabled: bool, ctx: &CliContext<'_>) -> ProgramStatus {
 
 pub fn run_cli(argv: &[String], ctx: &mut CliContext<'_>) -> i32 {
     if argv.is_empty() {
-        return match cmd_bare_recent(ctx)
-            .and_then(|()| ctx.stdout.flush().map_err(|e| e.to_string()))
-        {
-            Ok(()) => 0,
-            Err(e) => {
+        return match cmd_bare_recent(ctx) {
+            Ok(()) => {
+                if let Err(e) = ctx.stdout.flush() {
+                    ctx.write_error(&e.to_string());
+                    return 1;
+                }
+                0
+            }
+            Err(CommandError::Usage(msg)) => {
+                ctx.write_error(&msg);
+                2
+            }
+            Err(CommandError::Message(e)) => {
                 ctx.write_error(&e);
                 1
+            }
+            Err(CommandError::Interrupted(sig)) => 128 + sig,
+            Err(CommandError::Exit { code, message }) => {
+                if !message.is_empty() {
+                    ctx.write_error(&message);
+                }
+                code
             }
         };
     }
@@ -459,6 +475,78 @@ fn read_body_input<'r>(
     Ok(None)
 }
 
+const NEEDS_UPDATED_SENTINEL: &str = "\0__TASKS_NEEDS_UPDATED__";
+
+struct QueryMatcher<'a> {
+    expr: Option<&'a QueryExpr>,
+    store: &'a TaskStore<'a>,
+    history: Option<TaskHistory<'a>>,
+}
+
+impl<'a> QueryMatcher<'a> {
+    fn new(expr: Option<&'a QueryExpr>, store: &'a TaskStore<'a>) -> Self {
+        Self {
+            expr,
+            store,
+            history: None,
+        }
+    }
+
+    fn ensure_history(&mut self) -> &mut TaskHistory<'a> {
+        let store = self.store;
+        self.history
+            .get_or_insert_with(|| store.task_history(store.head_id))
+    }
+
+    fn prefetch(&mut self, tasks: &[Task]) -> Result<(), String> {
+        let Some(expr) = self.expr else {
+            return Ok(());
+        };
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        let mut needed = Vec::new();
+        for task in tasks {
+            let rec = QueryRecord {
+                status: &task.status,
+                title: &task.title,
+                updated_unix_secs: 0,
+            };
+            match expr.evaluate(&rec, || Err(NEEDS_UPDATED_SENTINEL.to_string())) {
+                Err(ref e) if e == NEEDS_UPDATED_SENTINEL => needed.push(task.number),
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
+        }
+        if needed.is_empty() {
+            return Ok(());
+        }
+        let _ = self.ensure_history().last_updates(&needed)?;
+        Ok(())
+    }
+
+    fn matches(&mut self, task: &Task) -> Result<bool, String> {
+        let Some(expr) = self.expr else {
+            return Ok(true);
+        };
+        let rec = QueryRecord {
+            status: &task.status,
+            title: &task.title,
+            updated_unix_secs: 0,
+        };
+        let mut cached: Option<i64> = None;
+        let num = task.number;
+        expr.evaluate(&rec, || {
+            if let Some(ts) = cached {
+                return Ok(ts);
+            }
+            let ts = self.ensure_history().last_update(num)?.unix_secs;
+            cached = Some(ts);
+            Ok(ts)
+        })
+    }
+}
+
 fn print_task_listing(
     p: Presentation,
     out: &mut dyn Write,
@@ -469,19 +557,17 @@ fn print_task_listing(
 ) -> Result<(), String> {
     let mut markers: HashMap<String, &'static str> = HashMap::new();
     if store.checked_out && !selected.is_empty() {
-        if let Ok(wt) = open_fail_closed(&store.worktree_path, env, &OpenHooks::default()) {
-            let rel_paths: Vec<String> = selected.iter().map(|t| store.relative_path(t)).collect();
-            let path_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
-            if let Ok((changes, _)) = status_and_index_audit(&wt, true, Some(&path_refs)) {
-                for change in changes {
-                    let marker = if change.status & (STATUS_WT_NEW | STATUS_IGNORED) != 0 {
-                        "?"
-                    } else {
-                        "M"
-                    };
-                    markers.insert(change.path, marker);
-                }
-            }
+        let wt = open_fail_closed(&store.worktree_path, env, &OpenHooks::default())?;
+        let rel_paths: Vec<String> = selected.iter().map(|t| store.relative_path(t)).collect();
+        let path_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
+        let (changes, _) = status_and_index_audit(&wt, true, Some(&path_refs))?;
+        for change in changes {
+            let marker = if change.status & (STATUS_WT_NEW | STATUS_IGNORED) != 0 {
+                "?"
+            } else {
+                "M"
+            };
+            markers.insert(change.path, marker);
         }
     }
 
@@ -511,8 +597,7 @@ fn print_task_listing(
         };
         let mut suffix = String::new();
         if t.archived {
-            suffix.push(' ');
-            suffix.push_str(&p.paint("(archived)", "2"));
+            suffix.push_str(" (archived)");
         }
         let rel = store.relative_path(t);
         if let Some(marker) = markers.get(&rel) {
@@ -542,34 +627,213 @@ fn print_task_listing(
     Ok(())
 }
 
-fn cmd_bare_recent(ctx: &mut CliContext<'_>) -> Result<(), String> {
-    if let Ok(opened) = open_repo(ctx) {
-        if let Ok(store) = TaskStore::open(&opened, &ctx.env) {
-            let state_dir = repo_state_dir(&opened.common_dir);
-            if let Ok(mut tasks) = store.scan(false, false) {
-                for t in &mut tasks {
-                    if let Ok(described) = describe_task_activity(&state_dir, t, false) {
-                        t.status = described.status;
-                    }
-                }
-                tasks.sort_by_key(|t| std::cmp::Reverse(t.number));
-                tasks.truncate(10);
-                let p = ctx.stdout_presentation();
-                let heading = p.paint("Recent tasks:", "1");
-                print_task_listing(p, ctx.stdout, &store, &ctx.env, &tasks, Some(&heading))?;
-                if tasks.is_empty() {
-                    writeln!(
-                        ctx.stdout,
-                        "No tasks yet. Create one with: `tasks create \"Task title\"`"
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                writeln!(ctx.stdout).map_err(|e| e.to_string())?;
+struct ListingOptions<'a> {
+    status: Option<&'a str>,
+    pattern: Option<&'a str>,
+    recent: bool,
+    include_archived: bool,
+    verbose: bool,
+    json: bool,
+    query: Option<&'a QueryExpr>,
+}
+
+fn join_scan_error(
+    res: Result<(), CommandError>,
+    scan_err: Option<String>,
+    stdout: &mut dyn Write,
+) -> Result<(), CommandError> {
+    let Some(se) = scan_err else {
+        return res;
+    };
+    let flush_err = stdout.flush().err().map(|e| e.to_string());
+    let incomplete = format!("incomplete task results: {se}");
+    match res {
+        Ok(()) => {
+            if let Some(fe) = flush_err {
+                Err(CommandError::Message(format!("{fe}\n{incomplete}")))
+            } else {
+                Err(CommandError::Message(incomplete))
             }
         }
+        Err(CommandError::Message(m)) => Err(CommandError::Message(format!("{m}\n{incomplete}"))),
+        Err(other) => Err(other),
     }
-    write!(ctx.stdout, "{}", format_general_help()).map_err(|e| e.to_string())?;
-    Ok(())
+}
+
+fn list_tasks(ctx: &mut CliContext<'_>, opts: ListingOptions<'_>) -> Result<(), CommandError> {
+    if let Some(s) = opts.status {
+        if s != "all" && !valid_status(s) {
+            return Err(CommandError::Usage(format!("invalid status: {s}")));
+        }
+    }
+
+    let opened = open_repo(ctx)?;
+    let p = ctx.stdout_presentation();
+    let cwd = ctx.cwd.clone();
+    let store = TaskStore::open(&opened, &ctx.env)?;
+    let scan_result = store.scan_with_errors(opts.include_archived, false)?;
+    let scan_err = scan_result.joined_error();
+    let stdout = &mut *ctx.stdout;
+    let stderr = &mut *ctx.stderr;
+    let env = &ctx.env;
+
+    let body_res: Result<(), CommandError> = (|| {
+        let pattern_lower = opts.pattern.map(|p| p.to_lowercase());
+        let state_dir = repo_state_dir(&opened.common_dir);
+        let activity_state = ActivityState::read(&state_dir);
+        let rel_base = opened.work_dir.as_deref().unwrap_or(cwd.as_path());
+
+        let mut has_active = false;
+        let mut has_blocked = false;
+        struct ListedCandidate {
+            task: Task,
+            effective_status: String,
+            record: Option<workflow::TaskSessionRecord>,
+        }
+        let mut candidates = Vec::with_capacity(scan_result.tasks.len());
+        let mut candidate_tasks = Vec::with_capacity(scan_result.tasks.len());
+
+        for t in scan_result.tasks {
+            if let Some(ref pat) = pattern_lower {
+                if !t.title.to_lowercase().contains(pat) {
+                    continue;
+                }
+            }
+            let described = describe_task_activity_in_state(&activity_state, &t, opts.verbose)?;
+            let effective_status = described.status;
+            has_active = has_active || effective_status == "active";
+            has_blocked = has_blocked || effective_status == "blocked";
+            let status_ok = if opts.recent {
+                true
+            } else {
+                match opts.status {
+                    None => {
+                        if opts.pattern.is_some() {
+                            true
+                        } else {
+                            matches!(effective_status.as_str(), "open" | "active" | "blocked")
+                        }
+                    }
+                    Some("all") => true,
+                    Some(exact) => effective_status == exact,
+                }
+            };
+            if !status_ok {
+                continue;
+            }
+            candidate_tasks.push(t.clone());
+            candidates.push(ListedCandidate {
+                task: t,
+                effective_status,
+                record: described.record,
+            });
+        }
+
+        let mut matcher = QueryMatcher::new(opts.query, &store);
+        matcher.prefetch(&candidate_tasks)?;
+
+        let mut selected = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            if !matcher.matches(&cand.task)? {
+                continue;
+            }
+            let mut t = cand.task;
+            t.status = cand.effective_status;
+            if opts.verbose {
+                if let Some(rec) = cand.record {
+                    let wt = if rec.worktree.is_empty() {
+                        String::new()
+                    } else {
+                        path_relative_to(Path::new(&rec.worktree), rel_base)
+                            .display()
+                            .to_string()
+                    };
+                    if !wt.is_empty() || !rec.session_file.is_empty() || rec.session_id.is_some() {
+                        t.activity.push(Activity {
+                            worktree: wt,
+                            session_id: rec.session_id,
+                            session: rec.session_file,
+                        });
+                    }
+                }
+            }
+            selected.push(t);
+        }
+
+        if opts.json {
+            let json = serde_json::to_string_pretty(&selected).map_err(|e| e.to_string())?;
+            writeln!(stdout, "{json}").map_err(io_err)?;
+            return Ok(());
+        }
+
+        let heading = if opts.recent {
+            if selected.len() > 10 {
+                selected.drain(..selected.len() - 10);
+            }
+            selected.reverse();
+            Some(p.paint("Recent tasks:", "1"))
+        } else {
+            None
+        };
+
+        print_task_listing(p, stdout, &store, env, &selected, heading.as_deref())?;
+
+        if selected.is_empty() && scan_err.is_none() {
+            if opts.query.is_some() || opts.pattern.is_some() {
+                let _ = writeln!(stderr, "No tasks match the specified filters.");
+            } else if opts.recent {
+                writeln!(
+                    stdout,
+                    "No tasks yet. Create one with: `tasks create \"Task title\"`"
+                )
+                .map_err(io_err)?;
+            } else if opts.status.is_none() || opts.status == Some("open") {
+                if has_active || has_blocked {
+                    let _ = writeln!(stderr, "There are no available open tasks.");
+                    if has_active {
+                        let _ = writeln!(
+                            stderr,
+                            "Run `tasks list active --verbose` to see active work."
+                        );
+                    }
+                    if has_blocked {
+                        let _ = writeln!(
+                            stderr,
+                            "Run `tasks list blocked` to see tasks waiting for a decision or other input."
+                        );
+                    }
+                } else {
+                    let _ = writeln!(
+                        stderr,
+                        "There are no uncompleted tasks.\nRun `tasks list done` or `tasks list merged` to see completed tasks."
+                    );
+                }
+            }
+        }
+
+        if opts.recent {
+            writeln!(stdout).map_err(io_err)?;
+            write!(stdout, "{}", format_general_help()).map_err(io_err)?;
+        }
+        Ok(())
+    })();
+
+    join_scan_error(body_res, scan_err, stdout)
+}
+
+fn cmd_bare_recent(ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
+    list_tasks(
+        ctx,
+        ListingOptions {
+            status: None,
+            pattern: None,
+            recent: true,
+            include_archived: false,
+            verbose: false,
+            json: false,
+            query: None,
+        },
+    )
 }
 
 fn cmd_init(ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
@@ -591,11 +855,6 @@ fn cmd_list(
         ));
     }
 
-    let opened = open_repo(ctx)?;
-    let store = TaskStore::open(&opened, &ctx.env)?;
-    let include_archived = args.flag("--include-archived");
-    let verbose = args.flag("--verbose");
-
     let status_arg = args
         .value("--status")
         .or_else(|| {
@@ -607,122 +866,18 @@ fn cmd_list(
         })
         .filter(|s| !s.is_empty());
 
-    if let Some(s) = status_arg {
-        if s != "all" && !valid_status(s) {
-            return Err(CommandError::Usage(format!("invalid status: {s}")));
-        }
-    }
-
-    let query_expr = args.query.as_ref();
-
-    let mut tasks = store.scan(include_archived, false)?;
-    let pattern_lower = title_filter.map(|p| p.to_lowercase());
-    let state_dir = repo_state_dir(&opened.common_dir);
-    let rel_base = opened.work_dir.as_deref().unwrap_or(ctx.cwd.as_path());
-
-    let mut has_active = false;
-    let mut has_blocked = false;
-    let mut filtered = Vec::new();
-    for mut t in tasks.drain(..) {
-        if let Some(ref pat) = pattern_lower {
-            if !t.title.to_lowercase().contains(pat) {
-                continue;
-            }
-        }
-        let described = describe_task_activity(&state_dir, &t, verbose)?;
-        let effective_status = described.status;
-        has_active = has_active || effective_status == "active";
-        has_blocked = has_blocked || effective_status == "blocked";
-        let status_ok = match status_arg {
-            None => {
-                if title_filter.is_some() {
-                    true
-                } else {
-                    matches!(effective_status.as_str(), "open" | "active" | "blocked")
-                }
-            }
-            Some("all") => true,
-            Some(exact) => effective_status == exact,
-        };
-        if !status_ok {
-            continue;
-        }
-        if let Some(expr) = query_expr {
-            let rec = QueryRecord {
-                status: &t.status,
-                title: &t.title,
-                updated_unix_secs: 0,
-            };
-            let matched = expr.evaluate(&rec, || store.task_updated_unix(&t))?;
-            if !matched {
-                continue;
-            }
-        }
-        t.status = effective_status;
-        if verbose {
-            if let Some(rec) = described.record {
-                let wt = if rec.worktree.is_empty() {
-                    String::new()
-                } else {
-                    path_relative_to(Path::new(&rec.worktree), rel_base)
-                        .display()
-                        .to_string()
-                };
-                if !wt.is_empty() || !rec.session_file.is_empty() || rec.session_id.is_some() {
-                    t.activity.push(Activity {
-                        worktree: wt,
-                        session_id: rec.session_id,
-                        session: rec.session_file,
-                    });
-                }
-            } else if let Some((_, wt_path)) = find_task_worktree(&opened, &ctx.env, &t.id())? {
-                let wt = path_relative_to(&wt_path, rel_base).display().to_string();
-                t.activity.push(Activity {
-                    worktree: wt,
-                    session_id: None,
-                    session: String::new(),
-                });
-            }
-        }
-        filtered.push(t);
-    }
-
-    if args.flag("--json") {
-        let json = serde_json::to_string_pretty(&filtered).map_err(|e| e.to_string())?;
-        writeln!(ctx.stdout, "{json}").map_err(io_err)?;
-        return Ok(());
-    }
-
-    let p = ctx.stdout_presentation();
-    print_task_listing(p, ctx.stdout, &store, &ctx.env, &filtered, None)?;
-
-    if filtered.is_empty() {
-        if query_expr.is_some() || title_filter.is_some() {
-            let _ = writeln!(ctx.stderr, "No tasks match the specified filters.");
-        } else if status_arg.is_none() || status_arg == Some("open") {
-            if has_active || has_blocked {
-                let _ = writeln!(ctx.stderr, "There are no available open tasks.");
-                if has_active {
-                    let _ = writeln!(
-                        ctx.stderr,
-                        "Run `tasks list active --verbose` to see active work."
-                    );
-                }
-                if has_blocked {
-                    let _ = writeln!(
-                        ctx.stderr,
-                        "Run `tasks list blocked` to see tasks waiting for a decision or other input."
-                    );
-                }
-            } else {
-                let _ = writeln!(
-                    ctx.stderr,
-                    "There are no uncompleted tasks.\nRun `tasks list done` or `tasks list merged` to see completed tasks."
-                );
-            }
-        }
-    }
-    Ok(())
+    list_tasks(
+        ctx,
+        ListingOptions {
+            status: status_arg,
+            pattern: title_filter,
+            recent: false,
+            include_archived: args.flag("--include-archived"),
+            verbose: args.flag("--verbose"),
+            json: args.flag("--json"),
+            query: args.query.as_ref(),
+        },
+    )
 }
 
 fn render_markdown(content: &str, raw: bool, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
@@ -809,13 +964,9 @@ fn cmd_show(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandEr
     let store = TaskStore::open(&opened, &ctx.env)?;
     let nums = resolve_task_numbers(args, &store.config.prefix)?;
     let task = if let Some(&n) = nums.first() {
-        store.read(n)?
+        store.read_for_display(n)?
     } else {
-        let tasks = store.scan(false, true)?;
-        tasks
-            .into_iter()
-            .last()
-            .ok_or_else(|| "no tasks in the shared store".to_string())?
+        store.read_latest()?
     };
 
     let raw_mode = args.flag("--raw");
@@ -1168,14 +1319,13 @@ fn cmd_archive(
             }
             let tasks = store.scan(false, false)?;
             let mut selected = Vec::new();
-            for t in tasks {
-                let rec = QueryRecord {
-                    status: &t.status,
-                    title: &t.title,
-                    updated_unix_secs: 0,
-                };
-                if expr.evaluate(&rec, || store.task_updated_unix(&t))? {
-                    selected.push(t);
+            {
+                let mut matcher = QueryMatcher::new(Some(expr), &store);
+                matcher.prefetch(&tasks)?;
+                for t in tasks {
+                    if matcher.matches(&t)? {
+                        selected.push(t);
+                    }
                 }
             }
             if selected.is_empty() {
@@ -1299,7 +1449,7 @@ fn cmd_worktree(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), Comma
     let store = TaskStore::open(&opened, &ctx.env)?;
     let nums = resolve_task_numbers(args, &store.config.prefix)?;
     let n = nums[0];
-    let task = store.read(n)?;
+    let task = store.read_for_display(n)?;
     let id = task.id();
     if let Some((_, wt_path)) = find_task_worktree(&opened, &ctx.env, &id)? {
         let rel = path_relative_to(&wt_path, &ctx.cwd);

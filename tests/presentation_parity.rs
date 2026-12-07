@@ -251,7 +251,7 @@ fn test_listing_search_and_bare_recent_tty_and_piped_presentation() {
         "\x1b[4mEXAMPLE-3\x1b[0m  \x1b[33mblocked\x1b[0m  \x1b[3mBlocked task\x1b[0m\n",
         "\x1b[4mEXAMPLE-4\x1b[0m  \x1b[32mdone\x1b[0m     \x1b[3mDone task\x1b[0m\n",
         "\x1b[4mEXAMPLE-5\x1b[0m  \x1b[32mmerged\x1b[0m   \x1b[3mMerged task\x1b[0m\n",
-        "\x1b[4mEXAMPLE-6\x1b[0m  \x1b[2mclosed\x1b[0m   \x1b[3mClosed task\x1b[0m \x1b[2m(archived)\x1b[0m\n",
+        "\x1b[4mEXAMPLE-6\x1b[0m  \x1b[2mclosed\x1b[0m   \x1b[3mClosed task\x1b[0m (archived)\n",
     );
     assert_eq!(out, want_styled);
 

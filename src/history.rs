@@ -464,6 +464,44 @@ pub fn history_records(
     Ok(results)
 }
 
+fn collect_matching_ticket_entries(
+    opened: &OpenedRepository,
+    tree_id: gix::ObjectId,
+    bucket_prefix: Option<&str>,
+    prefix: &str,
+    out: &mut Vec<TreeEntry>,
+) -> Result<(), String> {
+    let raw = load_raw_tree(opened, tree_id)?;
+    let prefix_bytes = prefix.as_bytes();
+    for e in TreeRefIter::from_bytes(&raw, opened.repo.object_hash()) {
+        let e = e.map_err(|err| format!("parse tree: {err}"))?;
+        let raw_name = e.filename.as_bytes();
+        if raw_name.len() > prefix_bytes.len() + 3
+            && raw_name.starts_with(prefix_bytes)
+            && raw_name.ends_with(b".md")
+        {
+            let name = std::str::from_utf8(raw_name)
+                .map_err(|_| {
+                    format!(
+                        "invalid UTF-8 filename in committed tree: {}",
+                        e.filename.to_str_lossy()
+                    )
+                })?
+                .to_owned();
+            let full_name = match bucket_prefix {
+                Some(b) => format!("{b}/{name}"),
+                None => name,
+            };
+            out.push(TreeEntry {
+                name: full_name,
+                id: e.oid.to_owned(),
+                mode: e.mode.value() as u32,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Return all matching entries (including duplicates and non-regular modes)
 /// across root and `bucket` with bucket-prefixed paths.
 pub fn tree_ticket_entries(
@@ -481,19 +519,16 @@ pub fn tree_ticket_entries(
         .map_err(|e| format!("read commit tree: {e}"))?
         .detach();
     let mut out = Vec::new();
-    for e in decode_tree_entries(opened, root_tree_id)? {
-        if matches_ticket_filename(&e.name, prefix) {
-            out.push(e);
-        }
-    }
+    collect_matching_ticket_entries(opened, root_tree_id, None, prefix, &mut out)?;
     if !bucket.is_empty() {
-        if let Some(bucket_entries) = resolve_bucket_tree(opened, root_tree_id, bucket)? {
-            for mut e in bucket_entries {
-                if matches_ticket_filename(&e.name, prefix) {
-                    e.name = format!("{bucket}/{}", e.name);
-                    out.push(e);
-                }
-            }
+        if let Some(bucket_tree_id) = resolve_bucket_tree_id(opened, root_tree_id, bucket)? {
+            collect_matching_ticket_entries(
+                opened,
+                bucket_tree_id,
+                Some(bucket),
+                prefix,
+                &mut out,
+            )?;
         }
     }
     Ok(out)
@@ -512,11 +547,11 @@ fn decode_tree_entries(
     Ok(entries)
 }
 
-fn resolve_bucket_tree(
+fn resolve_bucket_tree_id(
     opened: &OpenedRepository,
     mut tree_id: gix::ObjectId,
     bucket: &str,
-) -> Result<Option<Vec<TreeEntry>>, String> {
+) -> Result<Option<gix::ObjectId>, String> {
     let hash_kind = opened.repo.object_hash();
     let mut walked = String::new();
     for part in bucket.split('/').filter(|p| !p.is_empty()) {
@@ -548,7 +583,18 @@ fn resolve_bucket_tree(
             None => return Ok(None),
         }
     }
-    Ok(Some(decode_tree_entries(opened, tree_id)?))
+    Ok(Some(tree_id))
+}
+
+fn resolve_bucket_tree(
+    opened: &OpenedRepository,
+    root_tree_id: gix::ObjectId,
+    bucket: &str,
+) -> Result<Option<Vec<TreeEntry>>, String> {
+    match resolve_bucket_tree_id(opened, root_tree_id, bucket)? {
+        Some(id) => Ok(Some(decode_tree_entries(opened, id)?)),
+        None => Ok(None),
+    }
 }
 
 // ---------------------------------------------------------------------------
