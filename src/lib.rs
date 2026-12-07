@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 pub mod cli;
 pub mod config;
 pub mod discovery;
@@ -10,6 +12,7 @@ pub mod signing;
 pub mod sparse_merge;
 pub mod state;
 pub mod store;
+#[allow(unsafe_code)]
 pub(crate) mod sys;
 pub mod tail;
 pub mod terminal;
@@ -17,6 +20,7 @@ pub mod transactions;
 pub mod worktrees;
 
 #[cfg(test)]
+#[allow(unsafe_code)]
 #[path = "../tests/common/mod.rs"]
 pub(crate) mod test_common;
 
@@ -24,12 +28,11 @@ pub(crate) mod test_common;
 mod test_common_tests {
     use std::fs;
     use std::io;
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::FileTypeExt;
 
     use crate::test_common::{
         PtyOptions, PtySize, fd_has_cloexec, is_root, kill_process_group, make_fifo, open_pty,
-        pgid_alive, pid_alive, send_signal,
+        pgid_alive, pid_alive, pty_onlcr_enabled, pty_size, raise_signal, send_signal,
     };
 
     #[test]
@@ -42,23 +45,10 @@ mod test_common_tests {
             assert!(fd_has_cloexec(file), "expected FD_CLOEXEC");
         }
 
-        // SAFETY: `libc::winsize` is a plain C struct of integers where an
-        // all-zero bit pattern is valid prior to `TIOCGWINSZ`.
-        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-        // SAFETY: `slave` is a live owned PTY descriptor and `&mut ws` is a
-        // valid, aligned writable `libc::winsize` buffer.
-        let rc = unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) };
-        assert_eq!(rc, 0);
-        assert_eq!(ws.ws_row, 31);
-        assert_eq!(ws.ws_col, 97);
-
-        // SAFETY: `libc::termios` is a plain C POD struct where all-zero bits
-        // are valid prior to initialization by `tcgetattr`.
-        let mut tio: libc::termios = unsafe { std::mem::zeroed() };
-        // SAFETY: `slave` is a live owned PTY descriptor and `&mut tio` is a
-        // valid, aligned writable `libc::termios` buffer.
-        assert_eq!(unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut tio) }, 0);
-        assert_eq!(tio.c_oflag & libc::ONLCR, 0, "expected ONLCR disabled");
+        let size = pty_size(&slave);
+        assert_eq!(size.rows, 31);
+        assert_eq!(size.cols, 97);
+        assert!(!pty_onlcr_enabled(&slave), "expected ONLCR disabled");
     }
 
     #[test]
@@ -74,6 +64,10 @@ mod test_common_tests {
         for invalid in [0, -1, -42] {
             assert_eq!(
                 send_signal(invalid, 0).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                raise_signal(invalid).unwrap_err().kind(),
                 io::ErrorKind::InvalidInput
             );
             assert!(!pid_alive(invalid));

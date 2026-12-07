@@ -154,6 +154,38 @@ fn disable_onlcr(slave: &File) {
     );
 }
 
+/// Query the terminal window dimensions of a PTY descriptor via `TIOCGWINSZ`.
+pub fn pty_size(file: &File) -> PtySize {
+    // SAFETY: `libc::winsize` is a plain C struct of integers where an
+    // all-zero bit pattern is valid prior to `TIOCGWINSZ`.
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is a live owned PTY descriptor and `&mut ws` is a valid,
+    // aligned writable `libc::winsize` buffer.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) };
+    assert_eq!(
+        rc,
+        0,
+        "ioctl(TIOCGWINSZ) failed: {}",
+        io::Error::last_os_error()
+    );
+    PtySize {
+        rows: ws.ws_row,
+        cols: ws.ws_col,
+    }
+}
+
+/// Return `true` if `ONLCR` is enabled on a PTY descriptor.
+pub fn pty_onlcr_enabled(file: &File) -> bool {
+    // SAFETY: `libc::termios` is a plain C POD struct where all-zero bits are
+    // valid prior to initialization by `tcgetattr`.
+    let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is a live owned PTY descriptor and `&mut tio` is a valid,
+    // aligned writable `libc::termios` buffer.
+    let rc = unsafe { libc::tcgetattr(file.as_raw_fd(), &mut tio) };
+    assert_eq!(rc, 0, "tcgetattr failed: {}", io::Error::last_os_error());
+    (tio.c_oflag & libc::ONLCR) != 0
+}
+
 /// Create a named pipe (FIFO) at `path` with mode `0o600`.
 pub fn make_fifo(path: &Path) {
     let c_path = CString::new(path.as_os_str().as_bytes())
@@ -207,6 +239,24 @@ pub fn kill_process_group(pgid: libc::pid_t, sig: libc::c_int) -> io::Result<()>
     // SAFETY: `pgid > 1`, so `-pgid < -1` targets only that specific process
     // group and `libc::kill` takes no pointer arguments.
     let rc = unsafe { libc::kill(-pgid, sig) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Deliver `sig` (`sig > 0`) synchronously to the calling thread via `raise(3)`.
+pub fn raise_signal(sig: libc::c_int) -> io::Result<()> {
+    if sig <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("raise_signal requires sig > 0, got {sig}"),
+        ));
+    }
+    // SAFETY: `sig > 0` is a positive signal number and `libc::raise` takes no
+    // pointer arguments.
+    let rc = unsafe { libc::raise(sig) };
     if rc == 0 {
         Ok(())
     } else {

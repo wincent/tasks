@@ -2173,28 +2173,6 @@ impl DetachedReadyReporter {
         }
     }
 
-    /// Validate an inherited readiness pipe file descriptor (`fd >= 3`), mark
-    /// it `FD_CLOEXEC` so child processes never inherit it, verify it via
-    /// `fstat`, and take exclusive ownership of it in a reporter (matching Go
-    /// `runDetachedCommand`).
-    ///
-    /// # Safety
-    ///
-    /// If `fd >= 3` refers to an open file descriptor in this process, the
-    /// caller must guarantee exclusive ownership of `fd` (for example, a
-    /// descriptor inherited across `exec` specifically for this worker) and
-    /// that no other `OwnedFd`, `File`, or handle in the process owns, borrows,
-    /// or will independently close `fd`. Passing a `< 3` or closed descriptor
-    /// fails closed with `Err` without adopting it; passing an open descriptor
-    /// owned elsewhere violates I/O safety (double-close or closing an
-    /// unrelated descriptor).
-    pub unsafe fn from_raw_fd_validated(fd: i32) -> Result<Self, String> {
-        // SAFETY: Caller upholds the `# Safety` contract of
-        // `from_raw_fd_validated`, which matches `sys::adopt_inherited_fd`.
-        let file = unsafe { sys::adopt_inherited_fd(fd) }?;
-        Ok(Self::from_file(file, String::new()))
-    }
-
     pub fn is_sent(&self) -> bool {
         self.sent
     }
@@ -7586,7 +7564,6 @@ fn _keep_sig(_: &ActorSignature) {}
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::os::unix::process::CommandExt;
     use tempfile::TempDir;
 
     #[test]
@@ -7826,10 +7803,7 @@ mod tests {
         // Verify grandchild in the worker process group is also dead.
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            // SAFETY: Signal `0` performs an existence check on
-            // `grandchild_pid` without delivering a signal.
-            let alive = unsafe { libc::kill(grandchild_pid, 0) == 0 };
-            if !alive {
+            if !crate::test_common::pid_alive(grandchild_pid) {
                 break;
             }
             assert!(
@@ -7926,17 +7900,13 @@ mod tests {
         let g2 = WatchSignalGuard::install().expect("install g2");
 
         // Both active guards observe SIGWINCH independently.
-        // SAFETY: `SIGNAL_TEST_LOCK` is held and `g1`/`g2` have installed
-        // `winch_signal_handler` for `SIGWINCH`.
-        assert_eq!(unsafe { libc::raise(libc::SIGWINCH) }, 0);
+        crate::test_common::raise_signal(libc::SIGWINCH).unwrap();
         assert_eq!(g1.wait(Duration::from_millis(50)), WatchWaitEvent::Resized);
         assert_eq!(g2.wait(Duration::from_millis(50)), WatchWaitEvent::Resized);
 
         // Dropping g1 must not uninstall SIGWINCH or SIGINT/SIGTERM while g2 is active.
         drop(g1);
-        // SAFETY: `SIGNAL_TEST_LOCK` is held and `g2` still keeps
-        // `winch_signal_handler` installed for `SIGWINCH`.
-        assert_eq!(unsafe { libc::raise(libc::SIGWINCH) }, 0);
+        crate::test_common::raise_signal(libc::SIGWINCH).unwrap();
         assert_eq!(g2.wait(Duration::from_millis(50)), WatchWaitEvent::Resized);
 
         // wait_with_done wakes promptly when done_fd closes.
@@ -7948,9 +7918,7 @@ mod tests {
         );
 
         // Stop signal wakes g2 with Interrupted(SIGTERM).
-        // SAFETY: `SIGNAL_TEST_LOCK` is held and `g2` keeps
-        // `stop_signal_handler` installed for `SIGTERM`.
-        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        crate::test_common::raise_signal(libc::SIGTERM).unwrap();
         assert_eq!(
             g2.wait(Duration::from_millis(50)),
             WatchWaitEvent::Interrupted(libc::SIGTERM)
@@ -7972,24 +7940,7 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // SAFETY: Runs in the forked child before `execve` and only invokes
-        // async-signal-safe `setsid`, `fcntl(F_GETFD)`, and `close`.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                // Close any unexpected non-CLOEXEC descriptors immediately in
-                // the child without touching `Command`'s FD_CLOEXEC error pipe.
-                for fd in 3..128 {
-                    let flags = libc::fcntl(fd, libc::F_GETFD);
-                    if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
-                        let _ = libc::close(fd);
-                    }
-                }
-                Ok(())
-            });
-        }
+        sys::configure_new_session(&mut cmd);
         let mut child = cmd.spawn().unwrap();
         let pid = child.id() as libc::pid_t;
         let worker = Arc::new(ManagedWorker::new(child.id(), tmp.path().join("run.log")));
@@ -8020,21 +7971,14 @@ mod tests {
             elapsed >= Duration::from_millis(25),
             "terminate should wait until reaped == true, returned after {elapsed:?}"
         );
-        // SAFETY: `child` has not been reaped yet, and signal `0` checks
-        // process existence without delivering a signal.
-        let still_alive = unsafe { libc::kill(pid, 0) == 0 };
+        let still_alive = crate::test_common::pid_alive(pid);
         assert!(
             child.try_wait().unwrap().is_none() && still_alive,
             "terminate must not signal process group once exited is true"
         );
 
         // Clean up the live test child.
-        // SAFETY: `child` was spawned with `setsid()` (`pgid == pid`) and has
-        // not been reaped yet, so `pid` cannot have been reused before
-        // `child.wait()`.
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
+        let _ = crate::test_common::kill_process_group(pid, libc::SIGKILL);
         let _ = child.wait();
     }
 
@@ -8047,23 +7991,7 @@ mod tests {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            // SAFETY: Runs in the forked child before `execve` and only
-            // invokes async-signal-safe `setsid`, `fcntl(F_GETFD)`, and
-            // `close`.
-            unsafe {
-                cmd.pre_exec(|| {
-                    if libc::setsid() == -1 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    for fd in 3..128 {
-                        let flags = libc::fcntl(fd, libc::F_GETFD);
-                        if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
-                            let _ = libc::close(fd);
-                        }
-                    }
-                    Ok(())
-                });
-            }
+            sys::configure_new_session(&mut cmd);
             let child = cmd.spawn().unwrap();
             let worker = Arc::new(ManagedWorker::new(
                 child.id(),
@@ -8089,8 +8017,8 @@ mod tests {
     }
 
     #[test]
-    fn detached_ready_reporter_from_file_and_validated_raw_fd() {
-        use std::os::fd::{IntoRawFd, OwnedFd};
+    fn detached_ready_reporter_from_file_emits_once_for_file_and_owned_fd() {
+        use std::os::fd::OwnedFd;
 
         // 1. Safe `from_file` works with both `fs::File` and `OwnedFd`, emits one
         //    JSON line, closes the write end, and ignores subsequent reports.
@@ -8128,57 +8056,5 @@ mod tests {
         assert!(!decoded2.ok);
         assert_eq!(decoded2.exit_code, 1);
         assert_eq!(decoded2.error, "early failure");
-
-        // 2. `from_raw_fd_validated` rejects invalid fd numbers (< 3) before touching syscalls.
-        for bad_fd in [-1, 0, 1, 2] {
-            // SAFETY: `bad_fd < 3` is rejected immediately before any syscall
-            // or ownership adoption (see `# Safety`).
-            let err = match unsafe { DetachedReadyReporter::from_raw_fd_validated(bad_fd) } {
-                Ok(_) => panic!("expected fd {bad_fd} to be rejected"),
-                Err(e) => e,
-            };
-            assert!(
-                err.contains("invalid --ready-fd value"),
-                "fd={bad_fd} err={err:?}"
-            );
-        }
-
-        // 3. `from_raw_fd_validated` adopts an exclusively owned raw FD >= 3,
-        //    sets `FD_CLOEXEC`, and delivers readiness cleanly.
-        let (mut r3, w3) = io::pipe().expect("pipe 3");
-        let raw_w3 = OwnedFd::from(w3).into_raw_fd();
-        assert!(raw_w3 >= 3);
-        // SAFETY: `raw_w3` is an exclusively owned live pipe write descriptor
-        // just released from `OwnedFd::into_raw_fd()`, and `F_GETFD`/`F_SETFD`
-        // take no pointer arguments.
-        unsafe {
-            let flags = libc::fcntl(raw_w3, libc::F_GETFD);
-            assert!(flags >= 0);
-            assert_eq!(
-                libc::fcntl(raw_w3, libc::F_SETFD, flags & !libc::FD_CLOEXEC),
-                0
-            );
-        }
-        // SAFETY: `raw_w3 >= 3` is an open pipe descriptor owned exclusively
-        // by this test after `into_raw_fd()`, transferring sole ownership to
-        // `rep3`.
-        let mut rep3 = unsafe { DetachedReadyReporter::from_raw_fd_validated(raw_w3) }
-            .expect("adopt valid raw fd");
-        // SAFETY: `rep3` is still live and owns `raw_w3`; `F_GETFD` takes no
-        // pointer arguments.
-        let cloexec_flags = unsafe { libc::fcntl(raw_w3, libc::F_GETFD) };
-        assert!(cloexec_flags >= 0);
-        assert_ne!(
-            cloexec_flags & libc::FD_CLOEXEC,
-            0,
-            "adopted readiness fd must have FD_CLOEXEC set"
-        );
-        rep3.report_error(7, "adopted pipe error");
-        let mut buf3 = String::new();
-        r3.read_to_string(&mut buf3).expect("read adopted payload");
-        let decoded3: DetachedReady = serde_json::from_str(buf3.trim()).expect("decode adopted");
-        assert!(!decoded3.ok);
-        assert_eq!(decoded3.exit_code, 7);
-        assert_eq!(decoded3.error, "adopted pipe error");
     }
 }

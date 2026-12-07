@@ -2422,12 +2422,18 @@ fn cmd_run_detached(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), C
             "invalid --ready-fd value: {ready_fd}"
         )));
     }
-    // SAFETY: `cmd_run_detached` is the internal `__run-detached` entrypoint
-    // invoked before opening the repository or any other files; `ready_fd`
-    // (`>= 3`) is exclusively inherited across `exec` from the parent launcher,
-    // and `from_raw_fd_validated` fails closed via `fcntl(F_GETFD)` if the
-    // descriptor is closed or invalid.
-    let mut reporter = unsafe { DetachedReadyReporter::from_raw_fd_validated(ready_fd) }?;
+    // Sole `unsafe` call boundary outside `src/sys`: adopt the inherited
+    // numeric `--ready-fd` passed across `exec` from the parent launcher.
+    #[allow(unsafe_code)]
+    let ready_file = {
+        // SAFETY: `cmd_run_detached` is the internal `__run-detached` entrypoint
+        // invoked before opening the repository or any other files; `ready_fd`
+        // (`>= 3`) is exclusively inherited across `exec` from the parent
+        // launcher, and `adopt_inherited_fd` fails closed via `fcntl(F_GETFD)`
+        // if the descriptor is closed or invalid.
+        unsafe { crate::sys::adopt_inherited_fd(ready_fd) }
+    }?;
+    let mut reporter = DetachedReadyReporter::from_file(ready_file, String::new());
 
     let report_early = |reporter: &mut DetachedReadyReporter, err: CommandError| -> CommandError {
         let (code, msg) = match err {

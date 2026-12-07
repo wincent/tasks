@@ -567,8 +567,6 @@ fn _keep_meta_ext(m: &fs::Metadata) -> u64 {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::os::unix::io::AsRawFd;
-    use std::os::unix::process::CommandExt;
     use std::process::Command;
     use std::sync::{Arc, Barrier};
 
@@ -690,13 +688,8 @@ mod tests {
         fs::write(&excl_path, b"keep").unwrap();
         let mut excl = StateLock::try_exclusive(&excl_path).unwrap();
         let mut lent_excl = excl.lend_cloexec().unwrap();
-        // SAFETY: `lent_excl` is a live owned `File` and `F_GETFD` takes no
-        // pointer arguments.
-        let flags = unsafe { libc::fcntl(lent_excl.as_raw_fd(), libc::F_GETFD) };
-        assert!(flags >= 0, "F_GETFD failed");
-        assert_ne!(
-            flags & libc::FD_CLOEXEC,
-            0,
+        assert!(
+            crate::test_common::fd_has_cloexec(&lent_excl),
             "lent descriptor must have FD_CLOEXEC set in parent"
         );
         drop(excl);
@@ -726,13 +719,8 @@ mod tests {
         let shared_path = tmp.path().join("shared.lock");
         let mut shared = StateLock::try_shared(&shared_path).unwrap();
         let lent_shared = shared.lend_cloexec().unwrap();
-        // SAFETY: `lent_shared` is a live owned `File` and `F_GETFD` takes no
-        // pointer arguments.
-        let sflags = unsafe { libc::fcntl(lent_shared.as_raw_fd(), libc::F_GETFD) };
-        assert!(sflags >= 0, "F_GETFD failed");
-        assert_ne!(
-            sflags & libc::FD_CLOEXEC,
-            0,
+        assert!(
+            crate::test_common::fd_has_cloexec(&lent_shared),
             "lent shared descriptor must have FD_CLOEXEC set in parent"
         );
         drop(shared);
@@ -771,7 +759,6 @@ mod tests {
 
         let mut lock = StateLock::try_exclusive(&lock_path).unwrap();
         let lent = lock.lend_cloexec().unwrap();
-        let lent_fd = lent.as_raw_fd();
         let mut cmd = Command::new("/bin/sh");
         cmd.current_dir(tmp.path()).args([
             "-c",
@@ -780,26 +767,10 @@ mod tests {
             ready.to_str().unwrap(),
             gate.to_str().unwrap(),
         ]);
-        // SAFETY: Runs in the forked child before `execve` while `lent` is
-        // still open in the parent and only invokes async-signal-safe
-        // `fcntl(F_GETFD)` / `fcntl(F_SETFD)` on `lent_fd`.
-        unsafe {
-            cmd.pre_exec(move || {
-                let flags = libc::fcntl(lent_fd, libc::F_GETFD);
-                if flags < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if (flags & libc::FD_CLOEXEC) != 0
-                    && libc::fcntl(lent_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut child = cmd.spawn().unwrap();
-        // Drop BOTH the parent StateLock and parent's lent duplicate immediately.
-        drop(lent);
+        // Spawns child with `FD_CLOEXEC` cleared on `lent` and drops parent's
+        // lent duplicate immediately.
+        let mut child = crate::test_common::spawn_with_inherited_fd(cmd, lent).unwrap();
+        // Drop parent's StateLock immediately as well.
         drop(lock);
 
         for _ in 0..200 {

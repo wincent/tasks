@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 //! Dedicated single-test integration binary for bare-relative-path state
 //! writes. Kept out of the multi-threaded unit test runner so mutating the
 //! process working directory via `std::env::set_current_dir` can never race

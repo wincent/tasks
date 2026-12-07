@@ -466,4 +466,52 @@ mod tests {
         assert_eq!(argv, vec!["/bin/echo", "hello", "world"]);
         assert_eq!(envp, vec!["PATH=/usr/bin:/bin", "FOO=new", "BAR=baz"]);
     }
+
+    #[test]
+    fn adopt_inherited_fd_rejects_invalid_and_sets_cloexec_on_adopted_fd() {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::{IntoRawFd, OwnedFd};
+
+        // 1. Rejects invalid fd numbers (< 3) before touching syscalls.
+        for bad_fd in [-1, 0, 1, 2] {
+            // SAFETY: `bad_fd < 3` is rejected immediately before any syscall
+            // or ownership adoption (see `# Safety`).
+            let err = unsafe { adopt_inherited_fd(bad_fd) }.unwrap_err();
+            assert!(
+                err.contains("invalid --ready-fd value"),
+                "fd={bad_fd} err={err:?}"
+            );
+        }
+
+        // 2. Adopts an exclusively owned raw FD >= 3, restores `FD_CLOEXEC`,
+        //    and transfers ownership to the returned `File`.
+        let (mut r, w) = io::pipe().expect("pipe");
+        let raw_w = OwnedFd::from(w).into_raw_fd();
+        assert!(raw_w >= 3);
+        // SAFETY: `raw_w` is an exclusively owned live pipe write descriptor
+        // just released from `OwnedFd::into_raw_fd()`, and `F_GETFD`/`F_SETFD`
+        // take no pointer arguments.
+        unsafe {
+            let flags = libc::fcntl(raw_w, libc::F_GETFD);
+            assert!(flags >= 0);
+            assert_eq!(
+                libc::fcntl(raw_w, libc::F_SETFD, flags & !libc::FD_CLOEXEC),
+                0
+            );
+        }
+        // SAFETY: `raw_w >= 3` is an open pipe descriptor owned exclusively by
+        // this test after `into_raw_fd()`, transferring sole ownership to
+        // `adopted`.
+        let mut adopted = unsafe { adopt_inherited_fd(raw_w) }.expect("adopt valid raw fd");
+        assert!(
+            crate::test_common::fd_has_cloexec(&adopted),
+            "adopted readiness fd must have FD_CLOEXEC set"
+        );
+        adopted.write_all(b"ready\n").expect("write adopted pipe");
+        drop(adopted);
+
+        let mut buf = String::new();
+        r.read_to_string(&mut buf).expect("read adopted payload");
+        assert_eq!(buf, "ready\n");
+    }
 }

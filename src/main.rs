@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::io::{self, IsTerminal as _, Write as _};
 
 use tasks::cli::{CliContext, run_cli};
