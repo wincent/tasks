@@ -220,7 +220,7 @@ pub fn run_cli(argv: &[String], ctx: &mut CliContext<'_>) -> i32 {
             Err(CommandError::Interrupted(sig)) => {
                 let _ = ctx.stdout.flush();
                 let _ = ctx.stderr.flush();
-                reraise_signal(sig)
+                crate::sys::reraise_signal(sig)
             }
             Err(CommandError::Exit { code, message }) => {
                 if !message.is_empty() {
@@ -322,7 +322,7 @@ pub fn run_cli(argv: &[String], ctx: &mut CliContext<'_>) -> i32 {
         Err(CommandError::Interrupted(sig)) => {
             let _ = ctx.stdout.flush();
             let _ = ctx.stderr.flush();
-            reraise_signal(sig)
+            crate::sys::reraise_signal(sig)
         }
         Err(CommandError::Exit { code, message }) => {
             if !message.is_empty() {
@@ -331,29 +331,6 @@ pub fn run_cli(argv: &[String], ctx: &mut CliContext<'_>) -> i32 {
             code
         }
     }
-}
-
-fn reraise_signal(sig: i32) -> i32 {
-    if sig > 0 {
-        // SAFETY: `sig > 0` is the interrupting signal number. Both
-        // `libc::sigaction` and `libc::sigset_t` are plain C POD structs where
-        // all-zero bits are valid prior to `sigemptyset`/`sigaddset`, all
-        // pointer arguments point to live stack locals or NULL, and restoring
-        // `SIG_DFL`, unblocking `sig`, and calling `raise(sig)` intentionally
-        // terminates the process with the original signal.
-        unsafe {
-            let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = libc::SIG_DFL;
-            libc::sigemptyset(&mut sa.sa_mask);
-            libc::sigaction(sig, &sa, std::ptr::null_mut());
-            let mut set: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut set);
-            libc::sigaddset(&mut set, sig);
-            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-            libc::raise(sig);
-        }
-    }
-    128 + sig
 }
 
 enum CommandError {

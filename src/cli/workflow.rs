@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -25,9 +25,9 @@ use crate::inspect::{
     remove_worktree_with_cwd, require_idle, status_and_index_audit, write_index_tree,
 };
 use crate::process::{
-    GroupPipedOutcome, InteractiveOutcome, RunResult, WatchSignals, format_failure, run_captured,
+    GroupPipedOutcome, InteractiveOutcome, RunResult, format_failure, run_captured,
     run_group_piped_stdout, run_interactive_detailed_with_files, run_interactive_stdout_to_stderr,
-    signal_name, split_words, wait_child_nowait,
+    signal_name, split_words,
 };
 use crate::query::{format_utc_rfc3339_nano, parse_rfc3339_system_time};
 use crate::safe_fs::{
@@ -44,6 +44,7 @@ use crate::store::{
     BRANCH as STORE_BRANCH, Task, TaskStore, format_id, has_merge_conflict, parse_number,
     parse_topic, resolve_task_destination, validate_destination_name,
 };
+use crate::sys::{self, WatchSignals};
 use crate::tail::{ActivityTracker, SessionActivity, validate_header};
 use crate::terminal::{self, Presentation, ProgramStatus};
 use crate::transactions::{
@@ -2188,34 +2189,9 @@ impl DetachedReadyReporter {
     /// owned elsewhere violates I/O safety (double-close or closing an
     /// unrelated descriptor).
     pub unsafe fn from_raw_fd_validated(fd: i32) -> Result<Self, String> {
-        if fd < 3 {
-            return Err(format!("invalid --ready-fd value: {fd}"));
-        }
-        // SAFETY: `fd >= 3`, and `F_GETFD`/`F_SETFD` take no pointer
-        // arguments. If `fd` is not open, `F_GETFD` fails closed (`EBADF`); if
-        // open, the caller guarantees exclusive ownership under `# Safety`.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags < 0 {
-                return Err(format!(
-                    "invalid readiness descriptor: {}",
-                    io::Error::last_os_error()
-                ));
-            }
-            if libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
-                return Err(format!(
-                    "invalid readiness descriptor: {}",
-                    io::Error::last_os_error()
-                ));
-            }
-        }
-        // SAFETY: `fcntl(F_GETFD)` confirmed `fd >= 3` is an open descriptor,
-        // and the caller guarantees exclusive ownership under `# Safety`,
-        // transferring sole ownership to `file`.
-        let file = unsafe { fs::File::from_raw_fd(fd) };
-        if let Err(e) = file.metadata() {
-            return Err(format!("invalid readiness descriptor: {e}"));
-        }
+        // SAFETY: Caller upholds the `# Safety` contract of
+        // `from_raw_fd_validated`, which matches `sys::adopt_inherited_fd`.
+        let file = unsafe { sys::adopt_inherited_fd(fd) }?;
         Ok(Self::from_file(file, String::new()))
     }
 
@@ -2276,17 +2252,8 @@ impl DetachedRuntime {
         let file = open_regular_truncate(path, 0o600)
             .map_err(|e| format!("open run log {}: {e}", path.display()))?;
         if self.redirect_fd2 {
-            // SAFETY: `file` is a live owned log descriptor and `STDERR_FILENO`
-            // is the standard error descriptor slot; `dup2` takes no pointers
-            // and leaves `file` valid and owned by `self`.
-            let rc = unsafe { libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO) };
-            if rc < 0 {
-                return Err(format!(
-                    "redirect stderr to {}: {}",
-                    path.display(),
-                    io::Error::last_os_error()
-                ));
-            }
+            sys::redirect_stderr_to(&file)
+                .map_err(|e| format!("redirect stderr to {}: {e}", path.display()))?;
         }
         self.log_path = path.to_path_buf();
         self.ready.log_path = path.display().to_string();
@@ -2418,12 +2385,8 @@ fn wait_child_exit_code(child: &mut Child) -> (i32, Option<String>) {
 }
 
 fn terminate_startup_child(child: &mut Child) {
-    let pgid = -(child.id() as libc::pid_t);
-    // SAFETY: `child` was spawned with `setsid()` (`pgid == child.id()`) and
-    // has not yet been reaped, so its PID/PGID cannot have been reused.
-    unsafe {
-        libc::kill(pgid, libc::SIGTERM);
-    }
+    let pgid = child.id();
+    sys::signal_process_group(pgid, libc::SIGTERM);
     let deadline = Instant::now() + STARTUP_CANCEL_GRACE;
     loop {
         match child.try_wait() {
@@ -2436,11 +2399,7 @@ fn terminate_startup_child(child: &mut Child) {
             }
         }
     }
-    // SAFETY: `try_wait()` only returned `Ok(None)` above, so `child` is still
-    // unreaped and its PID/PGID cannot have been reused before `child.wait()`.
-    unsafe {
-        libc::kill(pgid, libc::SIGKILL);
-    }
+    sys::signal_process_group(pgid, libc::SIGKILL);
     let _ = child.wait();
 }
 
@@ -2501,38 +2460,7 @@ fn start_detached_worker(
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::null());
 
-    // SAFETY: Runs in the forked child before `execve` and only invokes
-    // async-signal-safe libc calls (`setsid`, `fcntl`, `sigemptyset`,
-    // `sigaddset`, `sigaction`, `sigprocmask`). `write_raw` is the live write
-    // end of `write_pipe` (kept open in the parent until after `spawn()`), and
-    // `sa`/`set` are stack C POD structs where zeroing before `sigemptyset` is
-    // valid.
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let flags = libc::fcntl(write_raw, libc::F_GETFD);
-            if flags == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::fcntl(write_raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = libc::SIG_DFL;
-            libc::sigemptyset(&mut sa.sa_mask);
-            libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
-            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-            libc::sigaction(libc::SIGPIPE, &sa, std::ptr::null_mut());
-            let mut set: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut set);
-            libc::sigaddset(&mut set, libc::SIGINT);
-            libc::sigaddset(&mut set, libc::SIGTERM);
-            libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-            Ok(())
-        });
-    }
+    sys::configure_detached_child(&mut cmd, &write_pipe);
 
     let mut child = cmd.spawn().map_err(|e| DetachedStartError::Failed {
         code: 1,
@@ -2544,16 +2472,8 @@ fn start_detached_worker(
     const MAX_READY_BYTES: usize = 64 * 1024;
     let mut data = Vec::new();
     if let Some(guard) = signals {
-        let read_raw = read_pipe.as_raw_fd();
         let sig_r = guard.stop_read_fd();
-        // SAFETY: `read_raw` belongs to the live owned `read_pipe` and
-        // `F_GETFL`/`F_SETFL` take no pointer arguments.
-        unsafe {
-            let flags = libc::fcntl(read_raw, libc::F_GETFL);
-            if flags >= 0 {
-                libc::fcntl(read_raw, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
-        }
+        let _ = sys::set_nonblocking(&read_pipe, true);
         let mut buf = [0u8; 4096];
         loop {
             if let Some(sig) = guard.pending_stop_signal() {
@@ -2561,48 +2481,32 @@ fn start_detached_worker(
                 terminate_startup_child(&mut child);
                 return Err(DetachedStartError::Interrupted(sig));
             }
-            let mut pfds = [
-                libc::pollfd {
-                    fd: read_raw,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: sig_r,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            // SAFETY: `pfds` is a valid 2-element `libc::pollfd` array
-            // matching `nfds = 2`; `read_raw` is owned by `read_pipe` and
-            // `sig_r` is a process-lifetime self-pipe descriptor.
-            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
-            if rc < 0 {
-                if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                    continue;
+            let [read_ready, sig_ready] = match sys::poll_readable([read_pipe.as_fd(), sig_r], None)
+            {
+                Ok(Some(ready)) => ready,
+                Ok(None) => continue,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    let (code, _) = wait_child_exit_code(&mut child);
+                    return Err(DetachedStartError::Failed {
+                        code: if code != 0 { code } else { 1 },
+                        message: format!("read background worker readiness: {err}"),
+                    });
                 }
-                let (code, _) = wait_child_exit_code(&mut child);
-                return Err(DetachedStartError::Failed {
-                    code: if code != 0 { code } else { 1 },
-                    message: format!(
-                        "read background worker readiness: {}",
-                        io::Error::last_os_error()
-                    ),
-                });
-            }
+            };
             if let Some(sig) = guard.pending_stop_signal() {
                 drop(read_pipe);
                 terminate_startup_child(&mut child);
                 return Err(DetachedStartError::Interrupted(sig));
             }
-            if pfds[1].revents != 0 {
+            if sig_ready {
                 if let Some(sig) = guard.drain_stale_stop_wake() {
                     drop(read_pipe);
                     terminate_startup_child(&mut child);
                     return Err(DetachedStartError::Interrupted(sig));
                 }
             }
-            if pfds[0].revents != 0 {
+            if read_ready {
                 match read_pipe.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
@@ -2842,17 +2746,7 @@ pub fn launch_background_run(
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::null());
-    // SAFETY: Runs in the forked child before `execve` and only calls
-    // `setsid()`, which is async-signal-safe and detaches the worker into its
-    // own session and process group.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    sys::configure_new_session(&mut cmd);
     let child = cmd
         .spawn()
         .map_err(|e| format!("spawn background task runner: {e}"))?;
@@ -2967,18 +2861,10 @@ impl ManagedWorker {
         } else {
             libc::SIGTERM
         };
-        let pid = self.pid as libc::pid_t;
+        let pid = self.pid;
         let mut guard = self.state.lock().unwrap();
         if !guard.exited && pid > 1 {
-            let pgid = -pid;
-            // SAFETY: `setsid()` placed the worker in its own process group
-            // `pgid == pid`. `guard.exited` is `false` while holding
-            // `self.state`, and `spawn_worker_monitor` sets `guard.exited = true`
-            // under `self.state` strictly before calling `child.wait()`, so `pid`
-            // has not been reaped and cannot have been reused.
-            unsafe {
-                libc::kill(pgid, forward_sig);
-            }
+            sys::signal_process_group(pid, forward_sig);
             let deadline = Instant::now() + grace;
             while !guard.exited {
                 let now = Instant::now();
@@ -2989,13 +2875,7 @@ impl ManagedWorker {
                 guard = g;
             }
             if !guard.exited {
-                // SAFETY: `guard.exited` is still `false` under `self.state`,
-                // so `child.wait()` has not started and `pid` cannot have been
-                // reaped or reused; escalate to SIGKILL on the worker process
-                // group.
-                unsafe {
-                    libc::kill(pgid, libc::SIGKILL);
-                }
+                sys::signal_process_group(pid, libc::SIGKILL);
             }
         }
         while !guard.reaped {
@@ -3029,11 +2909,11 @@ fn spawn_worker_monitor(
     done_writer: Option<Arc<Mutex<Option<io::PipeWriter>>>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let pid = child.id() as libc::pid_t;
+        let pid = child.id();
         // Wait for the worker to exit WITHOUT reaping it (`WNOWAIT`) so its
         // PID cannot be recycled while `ManagedWorker::terminate` may still
         // signal `-pgid`.
-        wait_child_nowait(pid);
+        sys::wait_child_nowait(pid);
         {
             let mut guard = worker.state.lock().unwrap();
             guard.exited = true;
@@ -3068,37 +2948,11 @@ fn spawn_worker_monitor(
     })
 }
 
-fn poll_done_fd(done_fd: i32, dur: Option<Duration>) -> WatchWaitEvent {
-    let deadline = dur.map(|d| Instant::now() + d);
-    loop {
-        let timeout_ms = match deadline {
-            Some(dl) => {
-                let remaining = dl.saturating_duration_since(Instant::now());
-                remaining.as_millis().min(i32::MAX as u128) as libc::c_int
-            }
-            None => -1,
-        };
-        let mut pfd = libc::pollfd {
-            fd: done_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `&mut pfd` points to a single initialized `libc::pollfd`
-        // matching `nfds = 1`, and `done_fd` stays open across the wait.
-        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if rc > 0 && pfd.revents != 0 {
-            return WatchWaitEvent::Done;
-        }
-        if rc == 0 || deadline.is_some_and(|dl| Instant::now() >= dl) {
-            return WatchWaitEvent::Timeout;
-        }
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return WatchWaitEvent::Timeout;
-        }
+fn poll_done_fd(done_fd: BorrowedFd<'_>, dur: Option<Duration>) -> WatchWaitEvent {
+    if sys::poll_fd_ready(done_fd, dur) {
+        WatchWaitEvent::Done
+    } else {
+        WatchWaitEvent::Timeout
     }
 }
 
@@ -3344,16 +3198,7 @@ fn launch_parallel_runs_inner(
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::from(log_out))
                     .stderr(Stdio::from(log_err));
-                // SAFETY: `setsid()` is async-signal-safe and places each worker in
-                // its own session & process group (`pgid == child.id()`).
-                unsafe {
-                    cmd.pre_exec(|| {
-                        if libc::setsid() == -1 {
-                            return Err(io::Error::last_os_error());
-                        }
-                        Ok(())
-                    });
-                }
+                sys::configure_new_session(&mut cmd);
                 let child = cmd
                     .spawn()
                     .map_err(|e| format!("spawn parallel worker for task {n}: {e}"))?;
@@ -3542,7 +3387,7 @@ fn launch_parallel_runs_inner(
 
     if opts.interactive_watch && remaining.load(Ordering::Acquire) > 0 {
         let cols_fallback = opts.presentation.columns;
-        let done_fd = done_read_fd.as_raw_fd();
+        let done_fd = done_read_fd.as_fd();
         match run_watch_engine(
             cwd,
             env,
@@ -3573,7 +3418,7 @@ fn launch_parallel_runs_inner(
     // Always wait until every worker exits or a stop signal arrives, even if
     // non-interactive or if watch exited early due to BrokenPipe / error.
     if interrupted_sig.is_none() && remaining.load(Ordering::Acquire) > 0 {
-        let done_fd = done_read_fd.as_raw_fd();
+        let done_fd = done_read_fd.as_fd();
         loop {
             let ev = match signals {
                 Some(ref guard) => guard.wait_with_done(None, Some(done_fd)),
@@ -4271,7 +4116,7 @@ impl WatchSignalGuard {
         Ok(Self { inner })
     }
 
-    fn stop_read_fd(&self) -> i32 {
+    fn stop_read_fd(&self) -> BorrowedFd<'static> {
         self.inner.stop_read_fd()
     }
 
@@ -4297,7 +4142,11 @@ impl WatchSignalGuard {
         self.wait_with_done(Some(dur), None)
     }
 
-    fn wait_with_done(&self, dur: Option<Duration>, done_fd: Option<i32>) -> WatchWaitEvent {
+    fn wait_with_done(
+        &self,
+        dur: Option<Duration>,
+        done_fd: Option<BorrowedFd<'_>>,
+    ) -> WatchWaitEvent {
         if let Some(ev) = self.check_pending() {
             if matches!(ev, WatchWaitEvent::Resized) {
                 self.inner.drain_winch();
@@ -4306,56 +4155,38 @@ impl WatchSignalGuard {
         }
         let deadline = dur.map(|d| Instant::now() + d);
         loop {
-            let timeout_ms = match deadline {
-                Some(dl) => {
-                    let remaining = dl.saturating_duration_since(Instant::now());
-                    remaining.as_millis().min(i32::MAX as u128) as libc::c_int
-                }
-                None => -1,
+            let timeout = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
+            let stop_fd = self.inner.stop_read_fd();
+            let winch_fd = self.inner.winch_read_fd();
+            let poll_res = match done_fd {
+                Some(dfd) => sys::poll_readable([stop_fd, winch_fd, dfd], timeout),
+                None => sys::poll_readable([stop_fd, winch_fd], timeout)
+                    .map(|opt| opt.map(|[s, w]| [s, w, false])),
             };
-            let mut pfds = [
-                libc::pollfd {
-                    fd: self.inner.stop_read_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: self.inner.winch_read_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: done_fd.unwrap_or(-1),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            let nfds: libc::nfds_t = if done_fd.is_some() { 3 } else { 2 };
-            // SAFETY: `pfds` is a valid 3-element `libc::pollfd` array and
-            // `nfds` is `2` or `3` (`<= pfds.len()`); the signal pipe FDs are
-            // process-lifetime open descriptors and `done_fd` (when present)
-            // stays open across the call.
-            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
-            if pfds[1].revents != 0 {
+            let (timed_out, poll_err, [stop_ready, winch_ready, done_ready]) = match poll_res {
+                Ok(Some(ready)) => (false, None, ready),
+                Ok(None) => (true, None, [false; 3]),
+                Err(err) => (false, Some(err), [false; 3]),
+            };
+            if winch_ready {
                 self.inner.drain_winch();
             }
             if let Some(ev) = self.check_pending() {
                 return ev;
             }
-            if pfds[0].revents != 0 {
+            if stop_ready {
                 if let Some(sig) = self.drain_stale_stop_wake() {
                     return WatchWaitEvent::Interrupted(sig);
                 }
             }
-            if done_fd.is_some() && pfds[2].revents != 0 {
+            if done_ready {
                 return WatchWaitEvent::Done;
             }
-            if rc == 0 || deadline.is_some_and(|dl| Instant::now() >= dl) {
+            if timed_out || deadline.is_some_and(|dl| Instant::now() >= dl) {
                 return WatchWaitEvent::Timeout;
             }
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EINTR) {
+            if let Some(err) = poll_err {
+                if err.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
                 return WatchWaitEvent::Timeout;
@@ -7755,6 +7586,7 @@ fn _keep_sig(_: &ActorSignature) {}
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::process::CommandExt;
     use tempfile::TempDir;
 
     #[test]
@@ -7914,16 +7746,7 @@ mod tests {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-        // SAFETY: Runs in the forked child before `execve` and only calls
-        // async-signal-safe `setsid()`.
-        unsafe {
-            cmd1.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        sys::configure_new_session(&mut cmd1);
         let child1 = cmd1.spawn().unwrap();
         let w1 = Arc::new(ManagedWorker::new(
             child1.id(),
@@ -7966,16 +7789,7 @@ mod tests {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-        // SAFETY: Runs in the forked child before `execve` and only calls
-        // async-signal-safe `setsid()`.
-        unsafe {
-            cmd2.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        sys::configure_new_session(&mut cmd2);
         let child2 = cmd2.spawn().unwrap();
         let w2 = Arc::new(ManagedWorker::new(
             child2.id(),
@@ -8104,7 +7918,7 @@ mod tests {
 
     #[test]
     fn watch_signal_guard_handles_overlapping_installs_winch_and_stop_signals() {
-        let _lock = crate::process::SIGNAL_TEST_LOCK
+        let _lock = crate::sys::SIGNAL_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
 
@@ -8129,7 +7943,7 @@ mod tests {
         let (done_r, done_w) = io::pipe().expect("done pipe");
         drop(done_w);
         assert_eq!(
-            g2.wait_with_done(Some(Duration::from_secs(1)), Some(done_r.as_raw_fd())),
+            g2.wait_with_done(Some(Duration::from_secs(1)), Some(done_r.as_fd())),
             WatchWaitEvent::Done
         );
 

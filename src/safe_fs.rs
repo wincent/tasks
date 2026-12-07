@@ -1,11 +1,14 @@
+use std::ffi::{CStr, CString};
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::sys::{self, EntryKind};
 
 pub const MAX_CONFIG_BYTES: u64 = 8 << 20; // 8 MiB (matches configurationParseCacheBytes)
 pub const MAX_COMMONDIR_BYTES: u64 = 64 << 10; // 64 KiB
@@ -121,14 +124,7 @@ pub fn open_regular_truncate(path: &Path, mode: u32) -> Result<File, SafeFsError
         return Err(SafeFsError::NotRegularFile);
     }
     // Clear O_NONBLOCK now that regular-file verification succeeded.
-    // SAFETY: `file` is a live owned descriptor just opened and verified as a
-    // regular file; `F_GETFL`/`F_SETFL` take no pointer arguments.
-    unsafe {
-        let cur = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
-        if cur >= 0 && (cur & libc::O_NONBLOCK) != 0 {
-            libc::fcntl(file.as_raw_fd(), libc::F_SETFL, cur & !libc::O_NONBLOCK);
-        }
-    }
+    let _ = sys::set_nonblocking(&file, false);
     file.set_len(0).map_err(SafeFsError::Io)?;
     Ok(file)
 }
@@ -166,14 +162,7 @@ pub fn open_regular_append(path: &Path, mode: u32) -> Result<File, SafeFsError> 
         return Err(SafeFsError::NotRegularFile);
     }
     // Clear O_NONBLOCK now that regular-file verification succeeded.
-    // SAFETY: `file` is a live owned descriptor just opened and verified as a
-    // regular file; `F_GETFL`/`F_SETFL` take no pointer arguments.
-    unsafe {
-        let cur = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
-        if cur >= 0 && (cur & libc::O_NONBLOCK) != 0 {
-            libc::fcntl(file.as_raw_fd(), libc::F_SETFL, cur & !libc::O_NONBLOCK);
-        }
-    }
+    let _ = sys::set_nonblocking(&file, false);
     Ok(file)
 }
 
@@ -245,8 +234,7 @@ pub fn read_bounded_stream(path: &Path, max_bytes: u64) -> Result<Vec<u8>, SafeF
 /// symlink) is owned by the effective UID (or `SUDO_UID` when running as root).
 pub fn path_owned_by_current_user(path: &Path) -> io::Result<bool> {
     let meta = std::fs::symlink_metadata(path)?;
-    // SAFETY: `geteuid` has no preconditions and cannot fail.
-    let euid = unsafe { libc::geteuid() };
+    let euid = sys::geteuid();
     if meta.uid() == euid {
         return Ok(true);
     }
@@ -311,14 +299,8 @@ pub fn write_private_new_file(path: &Path, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn to_c_path_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    if bytes.contains(&0) {
-        return Err("path contains NUL byte".to_string());
-    }
-    let mut out = Vec::with_capacity(bytes.len() + 1);
-    out.extend_from_slice(bytes);
-    out.push(0);
-    Ok(out)
+fn to_c_path(bytes: &[u8]) -> Result<CString, String> {
+    CString::new(bytes).map_err(|_| "path contains NUL byte".to_string())
 }
 
 /// Validate a slash-separated repository-relative worktree path.
@@ -365,107 +347,56 @@ fn open_or_create_parent_dir(
 ) -> Result<Option<OwnedFd>, String> {
     let mut dir = open_worktree_root_dir(root)?;
     for &comp in parents {
-        let c_comp = to_c_path_bytes(comp)?;
-        // SAFETY: `dir` is a valid directory fd and `c_comp` is NUL-terminated.
-        let fd = unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                c_comp.as_ptr().cast(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd >= 0 {
-            // SAFETY: `fd` is a valid directory descriptor owned by us.
-            dir = unsafe { OwnedFd::from_raw_fd(fd) };
-            continue;
-        }
-        let err = io::Error::last_os_error();
-        let raw = err.raw_os_error().unwrap_or(0);
-        if err.kind() == io::ErrorKind::NotFound {
-            if !create_missing {
-                return Ok(None);
+        let c_comp = to_c_path(comp)?;
+        match sys::openat_dir_nofollow(&dir, &c_comp) {
+            Ok(next) => {
+                dir = next;
+                continue;
             }
-            // SAFETY: `dir` is a valid directory fd and `c_comp` is NUL-terminated.
-            let mk = unsafe { libc::mkdirat(dir.as_raw_fd(), c_comp.as_ptr().cast(), 0o777) };
-            if mk < 0 {
-                let mk_err = io::Error::last_os_error();
-                if mk_err.kind() != io::ErrorKind::AlreadyExists {
+            Err(err) => {
+                let raw = err.raw_os_error().unwrap_or(0);
+                if err.kind() == io::ErrorKind::NotFound {
+                    if !create_missing {
+                        return Ok(None);
+                    }
+                    if let Err(mk_err) = sys::mkdirat(&dir, &c_comp, 0o777) {
+                        if mk_err.kind() != io::ErrorKind::AlreadyExists {
+                            return Err(format!(
+                                "create parent directory for '{}': {mk_err}",
+                                String::from_utf8_lossy(full_label)
+                            ));
+                        }
+                    }
+                    dir = sys::openat_dir_nofollow(&dir, &c_comp).map_err(|retry_err| {
+                        format!(
+                            "refusing symlinked or non-directory parent for '{}': {retry_err}",
+                            String::from_utf8_lossy(full_label)
+                        )
+                    })?;
+                    continue;
+                }
+                if raw == libc::ELOOP || raw == libc::ENOTDIR {
                     return Err(format!(
-                        "create parent directory for '{}': {mk_err}",
+                        "refusing symlinked or non-directory parent for '{}': {err}",
                         String::from_utf8_lossy(full_label)
                     ));
                 }
-            }
-            // SAFETY: `dir` is a valid directory fd and `c_comp` is NUL-terminated.
-            let fd2 = unsafe {
-                libc::openat(
-                    dir.as_raw_fd(),
-                    c_comp.as_ptr().cast(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            if fd2 < 0 {
-                let retry_err = io::Error::last_os_error();
                 return Err(format!(
-                    "refusing symlinked or non-directory parent for '{}': {retry_err}",
+                    "open parent directory for '{}': {err}",
                     String::from_utf8_lossy(full_label)
                 ));
             }
-            // SAFETY: `fd2` is a valid directory descriptor owned by us.
-            dir = unsafe { OwnedFd::from_raw_fd(fd2) };
-            continue;
         }
-        if raw == libc::ELOOP || raw == libc::ENOTDIR {
-            return Err(format!(
-                "refusing symlinked or non-directory parent for '{}': {err}",
-                String::from_utf8_lossy(full_label)
-            ));
-        }
-        return Err(format!(
-            "open parent directory for '{}': {err}",
-            String::from_utf8_lossy(full_label)
-        ));
     }
     Ok(Some(dir))
 }
 
-fn fstatat_nofollow(parent_fd: &OwnedFd, c_leaf: &[u8]) -> io::Result<Option<libc::stat>> {
-    // SAFETY: `libc::stat` is a plain C POD struct where all-zero bits are
-    // valid prior to initialization by `fstatat`.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `parent_fd` is a valid directory fd and `c_leaf` is NUL-terminated.
-    let rc = unsafe {
-        libc::fstatat(
-            parent_fd.as_raw_fd(),
-            c_leaf.as_ptr().cast(),
-            &mut st,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if rc == 0 {
-        return Ok(Some(st));
-    }
-    let err = io::Error::last_os_error();
-    if err.kind() == io::ErrorKind::NotFound {
-        Ok(None)
-    } else {
-        Err(err)
-    }
-}
-
-fn remove_entry_at(parent_fd: &OwnedFd, c_leaf: &[u8]) -> io::Result<bool> {
-    let Some(st) = fstatat_nofollow(parent_fd, c_leaf)? else {
+fn remove_entry_at(parent_fd: &OwnedFd, c_leaf: &CStr) -> io::Result<bool> {
+    let Some(kind) = sys::fstatat_nofollow(parent_fd, c_leaf)? else {
         return Ok(false);
     };
-    let flags = if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
-        libc::AT_REMOVEDIR
-    } else {
-        0
-    };
-    // SAFETY: `parent_fd` is a valid directory fd and `c_leaf` is NUL-terminated.
-    let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c_leaf.as_ptr().cast(), flags) };
-    if rc < 0 {
-        let err = io::Error::last_os_error();
+    let remove_dir = kind == EntryKind::Dir;
+    if let Err(err) = sys::unlinkat(parent_fd, c_leaf, remove_dir) {
         if err.kind() == io::ErrorKind::NotFound {
             return Ok(false);
         }
@@ -494,18 +425,17 @@ pub fn check_no_symlinked_parents(
             prefix.push(b'/');
         }
         prefix.extend_from_slice(comp);
-        let c_comp = to_c_path_bytes(comp)?;
-        let st = fstatat_nofollow(&dir, &c_comp).map_err(|e| {
+        let c_comp = to_c_path(comp)?;
+        let kind = sys::fstatat_nofollow(&dir, &c_comp).map_err(|e| {
             format!(
                 "inspect parent directory for '{}': {e}",
                 String::from_utf8_lossy(rela_path)
             )
         })?;
-        let Some(st) = st else {
+        let Some(kind) = kind else {
             return Ok(());
         };
-        let kind = st.st_mode & libc::S_IFMT;
-        if kind == libc::S_IFLNK {
+        if kind == EntryKind::Symlink {
             if scheduled_deletes.contains(prefix.as_slice()) {
                 return Ok(());
             }
@@ -515,7 +445,7 @@ pub fn check_no_symlinked_parents(
                 String::from_utf8_lossy(rela_path)
             ));
         }
-        if kind != libc::S_IFDIR {
+        if kind != EntryKind::Dir {
             if scheduled_deletes.contains(prefix.as_slice()) {
                 return Ok(());
             }
@@ -525,24 +455,13 @@ pub fn check_no_symlinked_parents(
                 String::from_utf8_lossy(rela_path)
             ));
         }
-        // SAFETY: `dir` is a valid directory fd and `c_comp` is NUL-terminated.
-        let fd = unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                c_comp.as_ptr().cast(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            let err = io::Error::last_os_error();
-            return Err(format!(
+        dir = sys::openat_dir_nofollow(&dir, &c_comp).map_err(|err| {
+            format!(
                 "refusing symlinked or non-directory parent '{}' for '{}': {err}",
                 String::from_utf8_lossy(&prefix),
                 String::from_utf8_lossy(rela_path)
-            ));
-        }
-        // SAFETY: `fd` is a valid directory descriptor owned by us.
-        dir = unsafe { OwnedFd::from_raw_fd(fd) };
+            )
+        })?;
     }
     Ok(())
 }
@@ -560,30 +479,13 @@ pub fn write_worktree_file(
     let (&leaf, parents) = parts.split_last().unwrap();
     let parent_fd = open_or_create_parent_dir(root, parents, true, rela_path)?
         .ok_or_else(|| "missing parent directory".to_string())?;
-    let c_leaf = to_c_path_bytes(leaf)?;
+    let c_leaf = to_c_path(leaf)?;
     if replace {
         remove_entry_at(&parent_fd, &c_leaf)
             .map_err(|e| format!("replace '{}': {e}", String::from_utf8_lossy(rela_path)))?;
     }
-    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    // SAFETY: `parent_fd` is a valid directory fd and `c_leaf` is NUL-terminated.
-    let fd = unsafe {
-        libc::openat(
-            parent_fd.as_raw_fd(),
-            c_leaf.as_ptr().cast(),
-            flags,
-            0o666 as libc::c_uint,
-        )
-    };
-    if fd < 0 {
-        return Err(format!(
-            "create '{}': {}",
-            String::from_utf8_lossy(rela_path),
-            io::Error::last_os_error()
-        ));
-    }
-    // SAFETY: `fd` is a valid, freshly created file descriptor owned by us.
-    let mut file = unsafe { File::from_raw_fd(fd) };
+    let mut file = sys::openat_create_excl_nofollow(&parent_fd, &c_leaf, 0o666)
+        .map_err(|e| format!("create '{}': {e}", String::from_utf8_lossy(rela_path)))?;
     file.write_all(data)
         .map_err(|e| format!("write '{}': {e}", String::from_utf8_lossy(rela_path)))?;
     if let Some(mode) = perm_mode {
@@ -605,8 +507,8 @@ pub fn write_worktree_symlink(
     let (&leaf, parents) = parts.split_last().unwrap();
     let parent_fd = open_or_create_parent_dir(root, parents, true, rela_path)?
         .ok_or_else(|| "missing parent directory".to_string())?;
-    let c_leaf = to_c_path_bytes(leaf)?;
-    let c_target = to_c_path_bytes(target).map_err(|e| {
+    let c_leaf = to_c_path(leaf)?;
+    let c_target = to_c_path(target).map_err(|e| {
         format!(
             "invalid symlink target '{}': {e}",
             String::from_utf8_lossy(rela_path)
@@ -616,21 +518,12 @@ pub fn write_worktree_symlink(
         remove_entry_at(&parent_fd, &c_leaf)
             .map_err(|e| format!("replace '{}': {e}", String::from_utf8_lossy(rela_path)))?;
     }
-    // SAFETY: `parent_fd` is a valid directory fd and `c_target`/`c_leaf` are NUL-terminated.
-    let rc = unsafe {
-        libc::symlinkat(
-            c_target.as_ptr().cast(),
-            parent_fd.as_raw_fd(),
-            c_leaf.as_ptr().cast(),
+    sys::symlinkat(&c_target, &parent_fd, &c_leaf).map_err(|e| {
+        format!(
+            "create symlink '{}': {e}",
+            String::from_utf8_lossy(rela_path)
         )
-    };
-    if rc < 0 {
-        return Err(format!(
-            "create symlink '{}': {}",
-            String::from_utf8_lossy(rela_path),
-            io::Error::last_os_error()
-        ));
-    }
+    })?;
     Ok(())
 }
 
@@ -646,14 +539,14 @@ pub fn ensure_worktree_empty_dir(
     let (&leaf, parents) = parts.split_last().unwrap();
     let parent_fd = open_or_create_parent_dir(root, parents, true, rela_path)?
         .ok_or_else(|| "missing parent directory".to_string())?;
-    let c_leaf = to_c_path_bytes(leaf)?;
-    if let Some(st) = fstatat_nofollow(&parent_fd, &c_leaf).map_err(|e| {
+    let c_leaf = to_c_path(leaf)?;
+    if let Some(kind) = sys::fstatat_nofollow(&parent_fd, &c_leaf).map_err(|e| {
         format!(
             "inspect submodule dir '{}': {e}",
             String::from_utf8_lossy(rela_path)
         )
     })? {
-        if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+        if kind == EntryKind::Dir {
             return Ok(());
         }
         if !replace_non_dir {
@@ -662,25 +555,19 @@ pub fn ensure_worktree_empty_dir(
                 String::from_utf8_lossy(rela_path)
             ));
         }
-        // SAFETY: `parent_fd` is a valid directory fd and `c_leaf` is NUL-terminated.
-        let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c_leaf.as_ptr().cast(), 0) };
-        if rc < 0 {
-            return Err(format!(
-                "replace '{}' with submodule dir: {}",
-                String::from_utf8_lossy(rela_path),
-                io::Error::last_os_error()
-            ));
-        }
+        sys::unlinkat(&parent_fd, &c_leaf, false).map_err(|e| {
+            format!(
+                "replace '{}' with submodule dir: {e}",
+                String::from_utf8_lossy(rela_path)
+            )
+        })?;
     }
-    // SAFETY: `parent_fd` is a valid directory fd and `c_leaf` is NUL-terminated.
-    let mk = unsafe { libc::mkdirat(parent_fd.as_raw_fd(), c_leaf.as_ptr().cast(), 0o777) };
-    if mk < 0 {
-        return Err(format!(
-            "create submodule dir '{}': {}",
-            String::from_utf8_lossy(rela_path),
-            io::Error::last_os_error()
-        ));
-    }
+    sys::mkdirat(&parent_fd, &c_leaf, 0o777).map_err(|e| {
+        format!(
+            "create submodule dir '{}': {e}",
+            String::from_utf8_lossy(rela_path)
+        )
+    })?;
     Ok(())
 }
 
@@ -692,7 +579,7 @@ pub fn remove_worktree_entry(root: &Path, rela_path: &[u8]) -> Result<bool, Stri
     let Some(parent_fd) = open_or_create_parent_dir(root, parents, false, rela_path)? else {
         return Ok(false);
     };
-    let c_leaf = to_c_path_bytes(leaf)?;
+    let c_leaf = to_c_path(leaf)?;
     remove_entry_at(&parent_fd, &c_leaf)
         .map_err(|e| format!("remove '{}': {e}", String::from_utf8_lossy(rela_path)))
 }

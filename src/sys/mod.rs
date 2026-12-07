@@ -1,0 +1,74 @@
+//! Centralized internal POSIX/`libc` FFI boundary.
+//!
+//! All production POSIX syscalls without safe `std` equivalents (filesystem
+//! `*at` calls, non-blocking FD flags, direct `execve`, session/process-group
+//! control, signal handlers, `poll`, `TIOCGWINSZ`, and `localtime_r`/`tzset`)
+//! are isolated in this module behind small, safe, RAII-backed wrappers.
+
+pub(crate) mod fs;
+pub(crate) mod process;
+pub(crate) mod signal;
+
+use std::sync::Once;
+
+pub(crate) use fs::{
+    EntryKind, fstatat_nofollow, geteuid, mkdirat, openat_create_excl_nofollow,
+    openat_dir_nofollow, set_nonblocking, symlinkat, unlinkat,
+};
+pub(crate) use process::{
+    DirectExecConfig, PreparedExec, adopt_inherited_fd, configure_detached_child,
+    configure_new_session, configure_reset_child_signals, is_executable_access, poll_fd_ready,
+    poll_readable, process_group_alive, redirect_stderr_to, signal_pid, signal_process_group,
+    spawn_direct_execve, wait_child_nowait,
+};
+#[cfg(test)]
+pub(crate) use signal::SIGNAL_TEST_LOCK;
+pub(crate) use signal::{InteractiveSignalGuard, WatchSignals, reraise_signal};
+
+/// Query the terminal column width of `fd` via `ioctl(TIOCGWINSZ)`.
+/// Returns `0` if `fd` is not a TTY or the query fails.
+pub(crate) fn terminal_columns_fd(fd: i32) -> usize {
+    // SAFETY: `libc::winsize` is a plain C struct of integers where an
+    // all-zero bit pattern is valid.
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: `&mut ws` is a valid, aligned writable `libc::winsize` buffer
+    // for `TIOCGWINSZ`; if `fd` is closed or not a TTY, `ioctl` returns `-1`
+    // without modifying the result and `terminal_columns_fd` returns `0`.
+    let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
+    if rc == 0 { ws.ws_col as usize } else { 0 }
+}
+
+/// Compute the local timezone offset in minutes at `unix_secs` using
+/// `libc::localtime_r` (`tm_gmtoff`), falling back to UTC (0) on failure.
+pub(crate) fn local_offset_minutes(unix_secs: i64) -> i32 {
+    // `libc` 0.2 only binds `tzset` on Windows, not Unix, and POSIX does not
+    // require `localtime_r` to call `tzset` implicitly.
+    unsafe extern "C" {
+        fn tzset();
+    }
+    static TZ_INIT: Once = Once::new();
+    // SAFETY: `tzset()` initializes process timezone globals from `TZ` once
+    // via `Once`. This program never mutates `TZ` or other process environment
+    // variables after startup, so no thread races on the environment during
+    // `tzset()` or subsequent `localtime_r()` calls.
+    TZ_INIT.call_once(|| unsafe {
+        tzset();
+    });
+    #[allow(clippy::unnecessary_cast)]
+    let t = unix_secs as libc::time_t;
+    #[allow(clippy::unnecessary_cast)]
+    if t as i64 != unix_secs {
+        return 0;
+    }
+    // SAFETY: `libc::tm` is a plain C POD struct where all-zero bits are valid
+    // prior to initialization by `localtime_r`.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `TZ_INIT` ensures `tzset()` has already completed, `TZ` is never
+    // mutated concurrently in-process, and `&t` / `&mut tm` are valid
+    // non-aliasing stack pointers.
+    let res = unsafe { libc::localtime_r(&t, &mut tm) };
+    if res.is_null() {
+        return 0;
+    }
+    (tm.tm_gmtoff / 60) as i32
+}
