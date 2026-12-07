@@ -17,3 +17,7 @@ The Rust + `gitoxide` port (`8ec8531`, merged into `main`) currently enables onl
 
 - Run `bin/check-format`, `bin/vet`, and `bin/test`.
 - Add integration tests exercising core workflows (`init`, `create`, `list`, `show`, `edit`, `comment`, `close`, `archive`, `unarchive`, `merge`, `cleanup`, `status`, `check`) against SHA-256 and reftable repositories initialized with real `git`.
+
+## Comment (2026-12-07T22:45:29Z)
+
+Reviewed commit  (SHA-256 object format support, hash-aware index validation,  commit signing/verification, fail-closed repository format/extension validation, ADR-0013 update, and end-to-end integration tests). Accepting and merging the SHA-256 implementation now; reftable reference storage support (, blocked on upstream  adding a reftable backend) has been split out into TASKS-356.
