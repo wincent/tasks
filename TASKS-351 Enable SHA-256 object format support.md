@@ -1,6 +1,6 @@
 # TASKS-351: Enable SHA-256 object format support
 
-Status: blocked
+Status: merged
 
 ## Description
 
