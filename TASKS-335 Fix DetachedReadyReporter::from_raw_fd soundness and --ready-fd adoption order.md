@@ -1,6 +1,6 @@
 # TASKS-335: Fix DetachedReadyReporter::from_raw_fd soundness and --ready-fd adoption order
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
