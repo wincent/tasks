@@ -394,8 +394,13 @@ fn test_merge_ff_only_verify_signatures_watch_and_cleanup_cwd_guard() {
     run_git(&repo_dir, &["add", "base.txt"]);
     run_git(&repo_dir, &["commit", "-m", "base"]);
 
-    let (code, _, err) = invoke_cli(&repo_dir, &["init", "--prefix", "TST"], false);
-    assert_eq!(code, 0, "{err}");
+    let env = DiscoveryEnv {
+        home: Some(tmp.path().to_path_buf()),
+        ..DiscoveryEnv::default()
+    };
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    TaskStore::init(&opened, &env, "TST", None, &test_sig_env(), true).unwrap();
+    drop(opened);
     let (code, _, err) = invoke_cli(
         &repo_dir,
         &["create", "Task One", "--body", "Details"],
@@ -516,8 +521,13 @@ fn test_critical_fixes_diverged_signed_merge_uncommitted_filter_cleanup_toctou_x
     run_git(&repo_dir, &["add", "base.txt"]);
     run_git(&repo_dir, &["commit", "-m", "base"]);
 
-    let (code, _, err) = invoke_cli(&repo_dir, &["init", "--prefix", "FIX"], false);
-    assert_eq!(code, 0, "{err}");
+    let env = DiscoveryEnv {
+        home: Some(tmp.path().to_path_buf()),
+        ..DiscoveryEnv::default()
+    };
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    TaskStore::init(&opened, &env, "FIX", None, &test_sig_env(), true).unwrap();
+    drop(opened);
     let (code, _, err) = invoke_cli(
         &repo_dir,
         &["create", "Diverged merge", "--body", "Body"],

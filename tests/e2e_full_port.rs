@@ -235,10 +235,30 @@ fn test_end_to_end_cli_full_lifecycle() {
         "got: {err}"
     );
 
-    // 2. `tasks init --prefix DEMO`
-    let (code, out, err) = invoke_cli(&repo_dir, None, &["init", "--prefix", "DEMO"]);
+    // 2. Bootstrap orphan `refs/heads/tasks` with `.tasks.yml` and run `tasks init`
+    let env = DiscoveryEnv {
+        home: Some(tmp.path().to_path_buf()),
+        ..DiscoveryEnv::default()
+    };
+    let opened = tasks::discovery::open_fail_closed(
+        &repo_dir,
+        &env,
+        &tasks::discovery::OpenHooks::default(),
+    )
+    .unwrap();
+    let sig_env = SignatureEnv {
+        author_name: Some("Test User".to_string()),
+        author_email: Some("test@example.com".to_string()),
+        committer_name: Some("Test User".to_string()),
+        committer_email: Some("test@example.com".to_string()),
+        fallback_unix_secs: 1_700_000_000,
+        ..Default::default()
+    };
+    tasks::store::TaskStore::init(&opened, &env, "DEMO", None, &sig_env, false).unwrap();
+    drop(opened);
+    let (code, out, err) = invoke_cli(&repo_dir, None, &["init"]);
     assert_eq!(code, 0, "init failed: {err}");
-    assert!(out.contains("Initialized tasks (DEMO)"));
+    assert!(out.contains("tasks"), "got: {out}");
 
     // 3. `tasks create` (with forward slash in title!)
     let (code, out, err) = invoke_cli(

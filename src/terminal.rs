@@ -876,10 +876,9 @@ impl Presentation {
         id: &str,
         title: &str,
         path: &str,
-    ) {
+    ) -> std::io::Result<()> {
         if !self.interactive {
-            let _ = writeln!(out, "{path}");
-            return;
+            return writeln!(out, "{path}");
         }
         let (icon, color) = if action == "Unchanged" {
             ("ℹ️", "36")
@@ -889,13 +888,13 @@ impl Presentation {
         let label_code = format!("1;{color}");
         let id_code = format!("4;{color}");
         let title_code = format!("3;{color}");
-        let _ = writeln!(
+        writeln!(
             out,
             "{} {} {}",
             self.label(&format!("{action}:"), icon, &label_code),
             self.paint(id, &id_code),
             self.paint(title, &title_code),
-        );
+        )
     }
 }
 
@@ -1203,34 +1202,42 @@ mod tests {
 
         // taskResult styling.
         let mut res = Vec::new();
-        styled.write_task_result(&mut res, "Created", "EXAMPLE-1", "Task title", "/abs/path");
+        styled
+            .write_task_result(&mut res, "Created", "EXAMPLE-1", "Task title", "/abs/path")
+            .unwrap();
         assert_eq!(
             String::from_utf8(res).unwrap(),
             "✅ \x1b[1;32mCreated:\x1b[0m \x1b[4;32mEXAMPLE-1\x1b[0m \x1b[3;32mTask title\x1b[0m\n"
         );
 
         let mut res = Vec::new();
-        styled.write_task_result(
-            &mut res,
-            "Unchanged",
-            "EXAMPLE-1",
-            "Task title",
-            "/abs/path",
-        );
+        styled
+            .write_task_result(
+                &mut res,
+                "Unchanged",
+                "EXAMPLE-1",
+                "Task title",
+                "/abs/path",
+            )
+            .unwrap();
         assert_eq!(
             String::from_utf8(res).unwrap(),
             "ℹ️ \x1b[1;36mUnchanged:\x1b[0m \x1b[4;36mEXAMPLE-1\x1b[0m \x1b[3;36mTask title\x1b[0m\n"
         );
 
         let mut res = Vec::new();
-        no_color.write_task_result(&mut res, "Created", "EXAMPLE-1", "Task title", "/abs/path");
+        no_color
+            .write_task_result(&mut res, "Created", "EXAMPLE-1", "Task title", "/abs/path")
+            .unwrap();
         assert_eq!(
             String::from_utf8(res).unwrap(),
             "Created: EXAMPLE-1 Task title\n"
         );
 
         let mut res = Vec::new();
-        piped.write_task_result(&mut res, "Created", "EXAMPLE-1", "Task title", "/abs/path");
+        piped
+            .write_task_result(&mut res, "Created", "EXAMPLE-1", "Task title", "/abs/path")
+            .unwrap();
         assert_eq!(String::from_utf8(res).unwrap(), "/abs/path\n");
     }
 }

@@ -1411,7 +1411,62 @@ fn test_fallback_signature_uses_local_timezone_offset() {
         );
     };
 
-    run_tasks("Asia/Kolkata", None, &["init", "--prefix", "TZTEST"]);
+    // Bootstrap orphan refs/heads/tasks with `.tasks.yml` (local-only contract).
+    let cfg_blob = {
+        let mut child = Command::new("git")
+            .current_dir(&repo_dir)
+            .args(["hash-object", "-w", "--stdin"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &empty_global_cfg)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"prefix: TZTEST\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let cfg_tree = {
+        let mut child = Command::new("git")
+            .current_dir(&repo_dir)
+            .args(["mktree"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &empty_global_cfg)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        writeln!(
+            child.stdin.as_mut().unwrap(),
+            "100644 blob {cfg_blob}\t.tasks.yml"
+        )
+        .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let orphan_commit = run_git(
+        &repo_dir,
+        &["commit-tree", &cfg_tree, "-m", "chore: initialize tasks"],
+    );
+    run_git(
+        &repo_dir,
+        &["update-ref", "refs/heads/tasks", orphan_commit.trim(), ""],
+    );
+
+    run_tasks(
+        "Asia/Kolkata",
+        None,
+        &["create", "Positive TZ", "--body", "body"],
+    );
     let init_commit = run_git(&repo_dir, &["cat-file", "-p", "refs/heads/tasks"]);
     let init_author = init_commit
         .lines()

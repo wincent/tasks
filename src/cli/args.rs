@@ -1,11 +1,22 @@
 use std::collections::{BTreeMap, HashMap};
 
-use crate::store::task::{valid_status, valid_topic};
+use crate::query::{QueryExpr, parse_query};
+use crate::store::task::{parse_number, valid_status, valid_topic};
+use crate::tail::now_unix_secs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptKind {
     Flag,
     Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumberedArgs {
+    None,
+    /// First positional argument is a task number, if given.
+    First,
+    /// All positional arguments are task numbers.
+    All,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +60,7 @@ pub struct CommandSpec {
     pub alias: bool,
     pub hidden: bool,
     pub auto_correct: AutoCorrect,
+    pub numbered: NumberedArgs,
     pub usage: &'static str,
     pub summary: &'static str,
     pub details: &'static str,
@@ -61,10 +73,19 @@ pub struct CommandSpec {
     pub rejected_flags: &'static [(&'static str, &'static str)],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskArg {
+    pub prefix: Option<String>,
+    pub number: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ParsedArgs {
     pub command: String,
+    pub corrected_from: Option<String>,
     pub positional: Vec<String>,
+    pub tasks: Vec<TaskArg>,
+    pub query: Option<QueryExpr>,
     pub flags: HashMap<String, bool>,
     pub values: HashMap<String, String>,
     pub passthrough: Vec<String>,
@@ -129,6 +150,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::Always,
+            numbered: NumberedArgs::All,
             usage: "NUMBER [NUMBER ...] | --query EXPR",
             summary: "Hide tasks from the default working set.",
             details: concat!(
@@ -165,6 +187,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::Always,
+            numbered: NumberedArgs::None,
             usage: "",
             summary: "Check task files for errors.",
             details: "Checks filenames, headings, task numbers, file types and statuses, including\nthose of archived tickets. Does not edit task files or run application tests.",
@@ -181,6 +204,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::WithoutApply,
+            numbered: NumberedArgs::First,
             usage: "[NUMBER] [--apply]",
             summary: "Preview removal of merged task checkouts and branches.",
             details: concat!(
@@ -205,6 +229,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::BodyEditor,
+            numbered: NumberedArgs::First,
             usage: "NUMBER [--body TEXT | --body-file FILE]",
             summary: "Close a task with a note, without merging or discarding work.",
             details: BODY_HELP,
@@ -221,6 +246,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::BodyEditor,
+            numbered: NumberedArgs::First,
             usage: "NUMBER [--body TEXT | --body-file FILE]",
             summary: "Add a Markdown comment to a task.",
             details: BODY_HELP,
@@ -237,6 +263,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::Always,
+            numbered: NumberedArgs::None,
             usage: "",
             summary: "Show parsed user configuration.",
             details: concat!(
@@ -258,6 +285,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::BodyEditor,
+            numbered: NumberedArgs::None,
             usage: "TITLE [--topic BRANCH] [--body TEXT | --body-file FILE]",
             summary: "Create a task.",
             details: concat!(
@@ -291,6 +319,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::EditEditor,
+            numbered: NumberedArgs::First,
             usage: "NUMBER [--title TEXT] [--body TEXT | --body-file FILE]",
             summary: "Edit a task's title, description, or Markdown.",
             details: concat!(
@@ -324,6 +353,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::Never,
+            numbered: NumberedArgs::None,
             usage: "TITLE [--background] [--model MODEL] [--prompt TEXT]\n                [--topic BRANCH]",
             summary: "Create and run a task from its title alone.",
             details: concat!(
@@ -364,6 +394,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::Always,
+            numbered: NumberedArgs::None,
             usage: "[COMMAND]",
             summary: "Show help for tasks or a specific command.",
             details: "",
@@ -380,6 +411,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::Never,
+            numbered: NumberedArgs::None,
             usage: "",
             summary: "Set up the local tasks checkout.",
             details: concat!(
@@ -392,10 +424,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             min_pos: 0,
             max_pos: 0,
             pass_args_after: None,
-            options: &[
-                ("--prefix", OptKind::Value),
-                ("--default-target-branch", OptKind::Value),
-            ],
+            options: &[],
             short_aliases: &[],
             rejected_flags: &[],
         },
@@ -404,6 +433,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::Always,
+            numbered: NumberedArgs::None,
             usage: "[S|--status S] [--query Q --include-archived --json --verbose]",
             summary: "List tasks by status.",
             details: concat!(
@@ -450,6 +480,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::Never,
+            numbered: NumberedArgs::First,
             usage: "[NUMBER] [--worktree PATH]",
             summary: "Merge into the recorded topic without pushing.",
             details: concat!(
@@ -475,6 +506,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::Never,
+            numbered: NumberedArgs::First,
             usage: "NUMBER [--model MODEL] [--prompt TEXT] [--worktree PATH]",
             summary: "Open a task in interactive Pi without merging.",
             details: concat!(
@@ -510,6 +542,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::Never,
+            numbered: NumberedArgs::All,
             usage: "NUMBER [NUMBER ...] [--background] [--parallel] [--no-merge]\n                 [--model MODEL] [--prompt TEXT] [--worktree PATH]",
             summary: "Run Pi non-interactively and merge into the recorded topic.",
             details: concat!(
@@ -560,6 +593,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::Always,
+            numbered: NumberedArgs::None,
             usage: "PATTERN [--status S] [--query EXPR] [--include-archived]\n                    [--json] [--verbose]",
             summary: "Search task titles.",
             details: concat!(
@@ -609,6 +643,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::Never,
+            numbered: NumberedArgs::First,
             usage: "[--worktree PATH] NUMBER [--] COMMAND [ARG ...]",
             summary: "Run a command in a task's existing checkout.",
             details: concat!(
@@ -633,6 +668,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::Always,
+            numbered: NumberedArgs::First,
             usage: "[NUMBER] [--raw]",
             summary: "Show the Markdown for a task.",
             details: concat!(
@@ -655,6 +691,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: true,
             hidden: false,
             auto_correct: AutoCorrect::Never,
+            numbered: NumberedArgs::None,
             usage: "[--json|--watch]",
             summary: "Alias for `tasks status`.",
             details: "Options:\n  --json   Print the status report as JSON.\n  --watch  Watch status continuously in an interactive terminal.\n\nPress Ctrl-C to stop watching.",
@@ -671,6 +708,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::Always,
+            numbered: NumberedArgs::None,
             usage: "[--json|--watch]",
             summary: "Show running agents, merges and tasks that need attention.",
             details: "Options:\n  --json   Print the status report as JSON.\n  --watch  Watch status continuously in an interactive terminal.\n\nPress Ctrl-C to stop watching.",
@@ -687,6 +725,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::SinglePositional,
+            numbered: NumberedArgs::First,
             usage: "NUMBER [PATH ...]",
             summary: "Save or list retained task artifacts.",
             details: concat!(
@@ -709,6 +748,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::Always,
+            numbered: NumberedArgs::First,
             usage: "[NUMBER]",
             summary: "Follow a task's saved Pi session.",
             details: "Omit NUMBER to follow the only active task. Works after the task finishes.\nPress Ctrl-C to stop viewing without interrupting the task.",
@@ -725,6 +765,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::Never,
+            numbered: NumberedArgs::All,
             usage: "NUMBER [NUMBER ...]",
             summary: "Restore archived tasks to the working set.",
             details: concat!(
@@ -745,6 +786,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::Always,
+            numbered: NumberedArgs::None,
             usage: "",
             summary: "Print the version and exit.",
             details: "",
@@ -761,6 +803,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: false,
             auto_correct: AutoCorrect::Always,
+            numbered: NumberedArgs::First,
             usage: "NUMBER",
             summary: "Print the path to a task's checkout.",
             details: "The path is relative to the current directory. If no checkout exists,\nnothing is printed. This command does not create or switch checkouts.",
@@ -777,6 +820,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             alias: false,
             hidden: true,
             auto_correct: AutoCorrect::Never,
+            numbered: NumberedArgs::All,
             usage: "",
             summary: "",
             details: "",
@@ -892,6 +936,35 @@ fn looks_like_option(arg: &str) -> bool {
     !rest.is_empty() && !rest.starts_with(char::is_whitespace) && !is_negative_number(arg)
 }
 
+fn reject_go_task_reference(raw_title: &str) -> Result<(), String> {
+    let title = raw_title.trim();
+    let digits = match title.split_once('-') {
+        Some((prefix, rest)) => {
+            let pb = prefix.as_bytes();
+            if pb.is_empty()
+                || !pb[0].is_ascii_alphabetic()
+                || !pb.iter().all(|b| b.is_ascii_alphanumeric())
+            {
+                return Ok(());
+            }
+            rest
+        }
+        None => title,
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(());
+    }
+    match digits.parse::<isize>() {
+        Ok(n) if n > 0 => Err(format!(
+            "`tasks go` expects a title, not a task reference; use `tasks run {n}` instead"
+        )),
+        _ => Err(
+            "`tasks go` expects a title, not a task reference; use `tasks run NUMBER` with a valid positive task number"
+                .to_string(),
+        ),
+    }
+}
+
 pub fn parse_command_args(spec: &CommandSpec, argv: &[String]) -> Result<ParsedArgs, String> {
     parse_command_args_with_correction(spec, argv, None)
 }
@@ -903,6 +976,7 @@ pub fn parse_command_args_with_correction(
 ) -> Result<ParsedArgs, String> {
     let mut parsed = ParsedArgs {
         command: spec.name.to_owned(),
+        corrected_from: corrected_from.map(str::to_owned),
         ..Default::default()
     };
     let opt_map: BTreeMap<&str, OptKind> = spec.options.iter().copied().collect();
@@ -935,7 +1009,8 @@ pub fn parse_command_args_with_correction(
                 };
                 if (raw_name == "-h" || raw_name == "--help") && inline_val.is_none() {
                     parsed.help = true;
-                    return Ok(parsed);
+                    i += 1;
+                    continue;
                 }
                 let canon = short_map.get(raw_name).copied().unwrap_or(raw_name);
                 if inline_val.is_none() {
@@ -976,6 +1051,10 @@ pub fn parse_command_args_with_correction(
         }
         parsed.positional.push(arg.clone());
         i += 1;
+    }
+
+    if parsed.help {
+        return Ok(parsed);
     }
 
     if let Some(from) = corrected_from {
@@ -1030,16 +1109,22 @@ pub fn parse_command_args_with_correction(
                 .value("--status")
                 .or_else(|| parsed.positional.first().map(String::as_str))
             {
-                if s != "all" && !valid_status(s) {
+                if !s.is_empty() && s != "all" && !valid_status(s) {
                     return Err(format!("invalid status: {s}"));
                 }
             }
         }
         "search" => {
             if let Some(s) = parsed.value("--status") {
-                if s != "all" && !valid_status(s) {
+                if !s.is_empty() && s != "all" && !valid_status(s) {
                     return Err(format!("invalid status: {s}"));
                 }
+            }
+            if parsed.positional[0].is_empty() {
+                return Err(
+                    "`tasks search` requires a nonempty literal title pattern (PATTERN)"
+                        .to_string(),
+                );
             }
         }
         "archive" => {
@@ -1055,6 +1140,9 @@ pub fn parse_command_args_with_correction(
             }
         }
         "create" | "go" => {
+            if spec.name == "go" {
+                reject_go_task_reference(&parsed.positional[0])?;
+            }
             if let Some(topic) = parsed.value("--topic") {
                 if !valid_topic(topic) {
                     return Err(format!(
@@ -1068,10 +1156,78 @@ pub fn parse_command_args_with_correction(
                 }
             }
         }
+        "sh" => {
+            if parsed.passthrough[0].is_empty() {
+                return Err("command must not be empty".to_string());
+            }
+            if parsed.value("--worktree").is_some_and(str::is_empty) {
+                return Err("--worktree requires a nonempty path".to_string());
+            }
+        }
+        "merge" | "pi" => {
+            if parsed.value("--worktree").is_some_and(str::is_empty) {
+                return Err("--worktree requires a nonempty path".to_string());
+            }
+        }
+        "run" => {
+            if parsed.positional.len() > 1 {
+                if parsed.flag("--no-merge") && !parsed.flag("--parallel") {
+                    return Err(
+                        "--no-merge cannot be used with multiple task numbers; use `--topic BRANCH` on the tasks for serial work on a branch"
+                            .to_string(),
+                    );
+                }
+                if parsed.values.contains_key("--worktree") {
+                    return Err("--worktree cannot be used with multiple task numbers".to_string());
+                }
+            }
+            if parsed.value("--worktree").is_some_and(str::is_empty) {
+                return Err("--worktree requires a nonempty path".to_string());
+            }
+        }
+        DETACHED_COMMAND_NAME => {
+            let raw = parsed.value("--ready-fd").unwrap_or("");
+            if raw.is_empty() {
+                return Err("--ready-fd is required".to_string());
+            }
+            match raw.parse::<i32>() {
+                Ok(fd) if fd >= 3 => {}
+                _ => return Err(format!("invalid --ready-fd value: {raw}")),
+            }
+            if parsed.positional.len() > 1 {
+                if parsed.flag("--no-merge") {
+                    return Err(
+                        "--no-merge cannot be used with multiple task numbers; use `--topic BRANCH` on the tasks for serial work on a branch"
+                            .to_string(),
+                    );
+                }
+                if parsed.values.contains_key("--worktree") {
+                    return Err("--worktree cannot be used with multiple task numbers".to_string());
+                }
+            }
+            if parsed.value("--worktree").is_some_and(str::is_empty) {
+                return Err("--worktree requires a nonempty path".to_string());
+            }
+        }
         "status" | "st" if parsed.flag("--json") && parsed.flag("--watch") => {
             return Err("--json and --watch are mutually exclusive".to_string());
         }
         _ => {}
+    }
+
+    let task_args: &[String] = match spec.numbered {
+        NumberedArgs::All => &parsed.positional,
+        NumberedArgs::First if !parsed.positional.is_empty() => &parsed.positional[..1],
+        _ => &[],
+    };
+    for raw in task_args {
+        let (prefix, number) = parse_number(raw)?;
+        parsed.tasks.push(TaskArg { prefix, number });
+    }
+
+    if let Some(q) = parsed.value("--query") {
+        let expr = parse_query(q, now_unix_secs(), valid_status)?;
+        parsed.query = Some(expr);
     }
 
     Ok(parsed)

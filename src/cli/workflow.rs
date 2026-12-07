@@ -5109,45 +5109,46 @@ pub fn render_status_report(
     prefix: &str,
     p: Presentation,
     home: &HomeAbbreviator,
-) {
+) -> std::io::Result<()> {
     if report.merging {
-        let _ = writeln!(
+        writeln!(
             out,
             "{}",
             p.label("A local merge operation is in progress.", "🔄", "1;36")
-        );
+        )?;
     }
     for task in &report.tasks {
         let mut status = p.status(&task.status);
         if let Some(pid) = task.pid.filter(|&pid| pid > 0) {
             status = format!("{status} (pid {pid})");
         }
-        let _ = writeln!(
+        writeln!(
             out,
             "{}  {}  {}",
             p.paint(&format_id(prefix, task.number), "4"),
             status,
             p.paint(&task.title, "3"),
-        );
+        )?;
         if let Some(ref wt) = task.worktree {
             if !wt.is_empty() {
-                let _ = writeln!(out, "  Checkout: {}", p.inline(&home.abbreviate(wt)));
+                writeln!(out, "  Checkout: {}", p.inline(&home.abbreviate(wt)))?;
             }
         }
         if let Some(ref sess) = task.session {
             if !sess.is_empty() {
-                let _ = writeln!(out, "  Session: {}", p.inline(&home.abbreviate(sess)));
+                writeln!(out, "  Session: {}", p.inline(&home.abbreviate(sess)))?;
             }
         }
         if let Some(ref reason) = task.reason {
             if !reason.is_empty() {
-                let _ = writeln!(out, "  {}", p.text(reason));
+                writeln!(out, "  {}", p.text(reason))?;
             }
         }
     }
     if !report.merging && report.tasks.is_empty() {
-        let _ = writeln!(out, "No active runs, merges or blocked tasks.");
+        writeln!(out, "No active runs, merges or blocked tasks.")?;
     }
+    Ok(())
 }
 
 #[derive(Debug)]

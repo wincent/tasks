@@ -42,28 +42,23 @@ fn setup_repo_with_task_body(body: &str) -> (TempDir, String) {
     run_git(root, &["add", "README.md"]);
     run_git(root, &["commit", "-m", "initial"]);
 
-    let init = Command::new(TASKS_BIN)
-        .current_dir(root)
-        .env("HOME", root)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_CONFIG_GLOBAL")
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
-        .args(["init", "--prefix", "EXAMPLE"])
-        .output()
-        .expect("run tasks init");
-    assert!(
-        init.status.success(),
-        "tasks init failed: {}",
-        String::from_utf8_lossy(&init.stderr)
-    );
+    let d_env = tasks::discovery::DiscoveryEnv {
+        home: Some(root.to_path_buf()),
+        ..tasks::discovery::DiscoveryEnv::default()
+    };
+    let opened =
+        tasks::discovery::open_fail_closed(root, &d_env, &tasks::discovery::OpenHooks::default())
+            .unwrap();
+    let sig_env = tasks::transactions::SignatureEnv {
+        author_name: Some("Tester".to_string()),
+        author_email: Some("tester@example.invalid".to_string()),
+        committer_name: Some("Tester".to_string()),
+        committer_email: Some("tester@example.invalid".to_string()),
+        fallback_unix_secs: 1_700_000_000,
+        ..Default::default()
+    };
+    tasks::store::TaskStore::init(&opened, &d_env, "EXAMPLE", None, &sig_env, true).unwrap();
+    drop(opened);
 
     let create = Command::new(TASKS_BIN)
         .current_dir(root)

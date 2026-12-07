@@ -104,8 +104,26 @@ impl TestEnv {
             no_gitconfig,
         };
 
-        let (code, _, err) = env.run_tasks(&["init", "--prefix", prefix], &[]);
-        assert_eq!(code, 0, "tasks init failed: {err}");
+        let d_env = tasks::discovery::DiscoveryEnv {
+            home: Some(env.tmp.path().to_path_buf()),
+            ..tasks::discovery::DiscoveryEnv::default()
+        };
+        let opened = tasks::discovery::open_fail_closed(
+            &env.repo_dir,
+            &d_env,
+            &tasks::discovery::OpenHooks::default(),
+        )
+        .unwrap();
+        let sig_env = tasks::transactions::SignatureEnv {
+            author_name: Some("Tester".to_string()),
+            author_email: Some("tester@example.invalid".to_string()),
+            committer_name: Some("Tester".to_string()),
+            committer_email: Some("tester@example.invalid".to_string()),
+            fallback_unix_secs: 1_700_000_000,
+            ..Default::default()
+        };
+        tasks::store::TaskStore::init(&opened, &d_env, prefix, None, &sig_env, true).unwrap();
+        drop(opened);
         let info_dir = env.repo_dir.join(".git/info");
         fs::create_dir_all(&info_dir).unwrap();
         fs::write(info_dir.join("exclude"), "/tasks/\n/.agent-worktrees/\n").unwrap();

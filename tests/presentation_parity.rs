@@ -66,12 +66,26 @@ fn init_repo_with_tasks(tmp: &TempDir, prefix: &str) -> PathBuf {
     run_git(&repo_dir, &["commit", "-m", "initial"]);
 
     let repo_dir = fs::canonicalize(&repo_dir).unwrap();
-    let (code, _, err) = invoke(
+    let d_env = tasks::discovery::DiscoveryEnv {
+        home: Some(tmp.path().to_path_buf()),
+        ..tasks::discovery::DiscoveryEnv::default()
+    };
+    let opened = tasks::discovery::open_fail_closed(
         &repo_dir,
-        &["init", "--prefix", prefix],
-        Opts::piped(tmp.path()),
-    );
-    assert_eq!(code, 0, "init failed: {err}");
+        &d_env,
+        &tasks::discovery::OpenHooks::default(),
+    )
+    .unwrap();
+    let sig_env = tasks::transactions::SignatureEnv {
+        author_name: Some("Tester".to_string()),
+        author_email: Some("tester@example.invalid".to_string()),
+        committer_name: Some("Tester".to_string()),
+        committer_email: Some("tester@example.invalid".to_string()),
+        fallback_unix_secs: 1_700_000_000,
+        ..Default::default()
+    };
+    tasks::store::TaskStore::init(&opened, &d_env, prefix, None, &sig_env, true).unwrap();
+    drop(opened);
     repo_dir
 }
 

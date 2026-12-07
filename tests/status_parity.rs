@@ -74,12 +74,13 @@ fn init_tasks_repo(tmp: &TempDir, prefix: &str) -> PathBuf {
     run_git(&repo_dir, &["add", "README.md"]);
     run_git(&repo_dir, &["commit", "-m", "initial"]);
 
-    let (code, _, err) = invoke(
-        &repo_dir,
-        &["init", "--prefix", prefix],
-        CliOpts::piped(tmp.path()),
-    );
-    assert_eq!(code, 0, "init failed: {err}");
+    let env = DiscoveryEnv {
+        home: Some(tmp.path().to_path_buf()),
+        ..DiscoveryEnv::default()
+    };
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    TaskStore::init(&opened, &env, prefix, None, &test_sig_env(), true).unwrap();
+    drop(opened);
     fs::canonicalize(&repo_dir).unwrap()
 }
 

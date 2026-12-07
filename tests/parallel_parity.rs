@@ -116,8 +116,10 @@ fn init_tasks_repo(tmp: &TempDir, prefix: &str) -> PathBuf {
     run_git(&repo_dir, &["add", "README.md"]);
     run_git(&repo_dir, &["commit", "-m", "initial"]);
 
-    let (code, _, err) = invoke_piped(&repo_dir, tmp.path(), &["init", "--prefix", prefix]);
-    assert_eq!(code, 0, "init failed: {err}");
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    TaskStore::init(&opened, &env, prefix, None, &test_sig_env(), true).unwrap();
+    drop(opened);
     let info_dir = repo_dir.join(".git/info");
     fs::create_dir_all(&info_dir).unwrap();
     fs::write(info_dir.join("exclude"), "/tasks/\n/.agent-worktrees/\n").unwrap();

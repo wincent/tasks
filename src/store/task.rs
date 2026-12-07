@@ -7,6 +7,17 @@ pub const ARTIFACT_STORAGE: &str = "storage";
 pub const DEFAULT_TARGET_BRANCH: &str = "main";
 pub const FILENAME_SLASH: char = '\u{2215}'; // DIVISION SLASH (∕)
 pub const CONFIG_SETUP: &str = "commit a root .tasks.yml to refs/heads/tasks with 'prefix: YOURPREFIX' (uppercase ASCII letters, optionally followed by digits or more letters) and optional 'default_target_branch: BRANCH'";
+pub const LOCAL_HISTORY_SETUP: &str = concat!(
+    "local refs/heads/tasks is missing; task initialization never probes or fetches remotes and never creates independent history automatically.\n",
+    "For existing shared history, use your normal Git/OpenSSH configuration from this repository (replace REMOTE with your chosen remote):\n\n",
+    "    git fetch REMOTE refs/heads/tasks:refs/heads/tasks\n\n",
+    "Then run `tasks init`. Do not create independent history when shared tasks already exist.\n",
+    "Only for an intentionally new independent task history, explicitly create an empty orphan commit without changing your checkout or index:\n\n",
+    "    tree=$(git hash-object -w -t tree --stdin </dev/null) &&\n",
+    "    commit=$(git commit-tree \"$tree\" -m \"chore: initialize task store\") &&\n",
+    "    git update-ref refs/heads/tasks \"$commit\" \"\"\n\n",
+    "Then run `tasks init`. The empty expected old value prevents replacing an existing local branch."
+);
 pub const INVALID_TITLE_ERR: &str =
     "title must be nonempty, single-line text without backslashes or U+2215 (∕)";
 const MERGE_CONFLICT_ERR: &str =
@@ -90,10 +101,10 @@ pub fn parse_number(value: &str) -> Result<(Option<String>, usize), String> {
     if db.is_empty() || db[0] == b'0' || !db.iter().all(|b| b.is_ascii_digit()) {
         return Err(err());
     }
-    let n: usize = digits
+    let n: isize = digits
         .parse()
         .map_err(|_| "ticket number exceeds supported integer range".to_string())?;
-    Ok((prefix, n))
+    Ok((prefix, n as usize))
 }
 
 pub fn valid_title(title: &str) -> bool {

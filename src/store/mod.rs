@@ -52,10 +52,8 @@ impl<'a> TaskStore<'a> {
     /// Open an existing `tasks` store from `refs/heads/tasks` (never creates a
     /// worktree on read-only commands!).
     pub fn open(opened: &'a OpenedRepository, env: &'a DiscoveryEnv) -> Result<Self, String> {
-        let tasks_ref = reference_exact(opened, BRANCH).map_err(|_| {
-            "tasks branch is not initialized; run `tasks init --prefix YOURPREFIX` first"
-                .to_string()
-        })?;
+        let tasks_ref =
+            reference_exact(opened, BRANCH).map_err(|_| LOCAL_HISTORY_SETUP.to_string())?;
         let head_id = tasks_ref.id.ok_or_else(|| {
             format!("{BRANCH} must be a direct branch for task configuration; {CONFIG_SETUP}")
         })?;
@@ -92,12 +90,11 @@ impl<'a> TaskStore<'a> {
         opened: &OpenedRepository,
         env: &DiscoveryEnv,
     ) -> Result<PathBuf, String> {
-        let tasks_ref = reference_exact(opened, BRANCH).map_err(|_| {
-            "tasks branch is missing; pass --prefix YOURPREFIX (or commit .tasks.yml on orphan refs/heads/tasks)".to_string()
-        })?;
-        let head_id = tasks_ref.id.ok_or_else(|| {
-            format!("{BRANCH} must be a direct branch for task configuration; {CONFIG_SETUP}")
-        })?;
+        let tasks_ref =
+            reference_exact(opened, BRANCH).map_err(|_| LOCAL_HISTORY_SETUP.to_string())?;
+        let head_id = tasks_ref
+            .id
+            .ok_or_else(|| format!("{BRANCH} must be a direct branch"))?;
 
         let target_branch = match read_config_at(opened, head_id)? {
             Some(cfg) => cfg.default_target_branch,

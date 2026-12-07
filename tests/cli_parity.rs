@@ -52,6 +52,12 @@ fn clean_env(home: &Path) -> DiscoveryEnv {
     }
 }
 
+fn init_store(repo_dir: &Path, home: &Path, prefix: &str) {
+    let env = clean_env(home);
+    let opened = open_fail_closed(repo_dir, &env, &OpenHooks::default()).unwrap();
+    TaskStore::init(&opened, &env, prefix, None, &test_sig_env(), true).unwrap();
+}
+
 fn test_sig_env() -> SignatureEnv {
     SignatureEnv {
         author_name: Some("Tester".into()),
@@ -228,12 +234,7 @@ fn test_program_status_config_gating_and_command_selection() {
     let xdg = tmp.path().join("xdg");
     fs::create_dir_all(xdg.join("tasks")).unwrap();
 
-    let (code, _, err) = invoke(
-        &repo_dir,
-        &["init", "--prefix", "PS"],
-        CliOpts::non_tty(tmp.path()),
-    );
-    assert_eq!(code, 0, "{err}");
+    init_store(&repo_dir, tmp.path(), "PS");
 
     let tty_tmux = || CliOpts {
         home: tmp.path(),
@@ -390,12 +391,7 @@ fn test_ensure_task_worktree_deferred_topic_creation_and_rerun_after_merge() {
     let repo_dir = fs::canonicalize(init_basic_repo(&tmp)).unwrap();
     let env = clean_env(tmp.path());
 
-    let (code, _, err) = invoke(
-        &repo_dir,
-        &["init", "--prefix", "TOP"],
-        CliOpts::non_tty(tmp.path()),
-    );
-    assert_eq!(code, 0, "{err}");
+    init_store(&repo_dir, tmp.path(), "TOP");
 
     // 1. Create a task targeting a not-yet-existing custom topic `feature/export`.
     let (code, _, err) = invoke(
@@ -578,12 +574,7 @@ fn test_archive_query_tty_prompt_and_numbered_task_locking() {
     let repo_dir = init_basic_repo(&tmp);
     let env = clean_env(tmp.path());
 
-    let (code, _, err) = invoke(
-        &repo_dir,
-        &["init", "--prefix", "ARC"],
-        CliOpts::non_tty(tmp.path()),
-    );
-    assert_eq!(code, 0, "{err}");
+    init_store(&repo_dir, tmp.path(), "ARC");
     for title in ["Task One", "Task Two", "Task Three"] {
         let (code, _, err) = invoke(
             &repo_dir,
@@ -656,13 +647,13 @@ fn test_archive_query_tty_prompt_and_numbered_task_locking() {
     );
     drop(lock2);
 
-    // 5. Duplicate task numbers rejected cleanly without self-deadlock.
+    // 5. Duplicate task numbers rejected cleanly without self-deadlock (usage exit code 2).
     let (code, _, err) = invoke(
         &repo_dir,
         &["archive", "1", "1"],
         CliOpts::non_tty(tmp.path()),
     );
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
     assert!(err.contains("duplicate task number"), "got: {err}");
 
     // 6. TTY `archive --query` with "yes\n" archives all matching tasks in a single commit.
@@ -698,12 +689,7 @@ fn test_sh_propagates_exit_codes_verbatim_and_holds_shared_checkout_use_lock() {
     let repo_dir = fs::canonicalize(init_basic_repo(&tmp)).unwrap();
     let env = clean_env(tmp.path());
 
-    let (code, _, err) = invoke(
-        &repo_dir,
-        &["init", "--prefix", "SH"],
-        CliOpts::non_tty(tmp.path()),
-    );
-    assert_eq!(code, 0, "{err}");
+    init_store(&repo_dir, tmp.path(), "SH");
     let (code, _, err) = invoke(
         &repo_dir,
         &["create", "Shell task", "--body", "Body"],
@@ -880,12 +866,7 @@ fn test_status_read_only_merge_probe_full_json_paths_and_metadata() {
     run_git(&repo_dir, &["commit", "-m", "initial"]);
 
     let env = clean_env(&fake_home);
-    let (code, _, err) = invoke(
-        &repo_dir,
-        &["init", "--prefix", "ST"],
-        CliOpts::non_tty(&fake_home),
-    );
-    assert_eq!(code, 0, "{err}");
+    init_store(&repo_dir, &fake_home, "ST");
     let (code, _, err) = invoke(
         &repo_dir,
         &["create", "Status check", "--body", "Body"],
@@ -1026,12 +1007,7 @@ fn test_go_validates_topic_and_reference_title_before_commit() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = init_basic_repo(&tmp);
 
-    let (code, _, err) = invoke(
-        &repo_dir,
-        &["init", "--prefix", "GO"],
-        CliOpts::non_tty(tmp.path()),
-    );
-    assert_eq!(code, 0, "{err}");
+    init_store(&repo_dir, tmp.path(), "GO");
 
     for (args, expected_code, expected_err) in [
         (
@@ -1049,8 +1025,8 @@ fn test_go_validates_topic_and_reference_title_before_commit() {
             2,
             "reserved task/",
         ),
-        (&["go", "42"][..], 1, "use `tasks run 42`"),
-        (&["go", "GO-42"][..], 1, "use `tasks run 42`"),
+        (&["go", "42"][..], 2, "use `tasks run 42`"),
+        (&["go", "GO-42"][..], 2, "use `tasks run 42`"),
     ] {
         let (code, _, err) = invoke(&repo_dir, args, CliOpts::non_tty(tmp.path()));
         assert_eq!(code, expected_code, "expected failure for {args:?}");
@@ -1075,12 +1051,7 @@ fn test_list_rejects_dual_status_and_verbose_includes_checkout_and_session() {
     let repo_dir = fs::canonicalize(init_basic_repo(&tmp)).unwrap();
     let env = clean_env(tmp.path());
 
-    let (code, _, err) = invoke(
-        &repo_dir,
-        &["init", "--prefix", "LS"],
-        CliOpts::non_tty(tmp.path()),
-    );
-    assert_eq!(code, 0, "{err}");
+    init_store(&repo_dir, tmp.path(), "LS");
     let (code, _, err) = invoke(
         &repo_dir,
         &["create", "First", "--body", "Body"],
@@ -1235,12 +1206,7 @@ fn test_body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_ove
 
     let tmp = TempDir::new().unwrap();
     let repo_dir = init_basic_repo(&tmp);
-    let (init_code, _, init_err) = invoke(
-        &repo_dir,
-        &["init", "--prefix", "DEMO"],
-        CliOpts::non_tty(tmp.path()),
-    );
-    assert_eq!(init_code, 0, "{init_err}");
+    init_store(&repo_dir, tmp.path(), "DEMO");
     let bin = env!("CARGO_BIN_EXE_tasks");
 
     // 1. Named pipe (FIFO) passed via --body-file succeeds.
@@ -1378,12 +1344,7 @@ fn test_git_config_global_dev_null_isolates_global_config() {
 
     let tmp = TempDir::new().unwrap();
     let repo_dir = init_basic_repo(&tmp);
-    let (init_code, _, init_err) = invoke(
-        &repo_dir,
-        &["init", "--prefix", "DEMO"],
-        CliOpts::non_tty(tmp.path()),
-    );
-    assert_eq!(init_code, 0, "{init_err}");
+    init_store(&repo_dir, tmp.path(), "DEMO");
 
     // Place a real ~/.gitconfig in HOME so we verify /dev/null isolates it rather than falling back.
     fs::write(
@@ -1454,4 +1415,755 @@ fn test_git_config_global_dev_null_isolates_global_config() {
         err.contains("non-regular"),
         "expected repo [include] /dev/null to remain rejected, got: {err}"
     );
+}
+
+#[test]
+fn test_help_trailing_option_validation_version_guard_and_hidden_help() {
+    let tmp = TempDir::new().unwrap();
+    let non_repo = tmp.path();
+
+    // 1. Every command (all 25) rejects `--help --bogus` and `-h --bogus` with exit 2.
+    for spec in tasks::cli::args::all_commands() {
+        for help_flag in ["--help", "-h"] {
+            let (code, out, err) = invoke(
+                non_repo,
+                &[spec.name, help_flag, "--bogus"],
+                CliOpts::non_tty(tmp.path()),
+            );
+            assert_eq!(
+                code, 2,
+                "{} {help_flag} --bogus should exit 2 (out={out:?}, err={err:?})",
+                spec.name
+            );
+            assert!(
+                err.contains("unrecognized argument: --bogus"),
+                "{} {help_flag} --bogus err={err:?}",
+                spec.name
+            );
+            assert!(
+                out.is_empty(),
+                "{} {help_flag} --bogus should not print help to stdout: {out:?}",
+                spec.name
+            );
+        }
+    }
+
+    // 2. Typo-corrected `lsti --help --bogus` fails with exit 2 and emits NO correction warning.
+    let (code, out, err) = invoke(
+        non_repo,
+        &["lsti", "--help", "--bogus"],
+        CliOpts::non_tty(tmp.path()),
+    );
+    assert_eq!(code, 2);
+    assert!(out.is_empty(), "got stdout: {out:?}");
+    assert!(err.contains("unrecognized argument: --bogus"), "got: {err}");
+    assert!(
+        !err.contains("warning: subcommand"),
+        "must not emit autocorrect warning on parse failure: {err}"
+    );
+
+    // 3. Valid typo-corrected `lsti --help` warns and prints `list` help (exit 0).
+    let (code, out, err) = invoke(non_repo, &["lsti", "--help"], CliOpts::non_tty(tmp.path()));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("warning: subcommand `lsti` does not exist; using `list` instead."),
+        "got: {err}"
+    );
+    assert!(out.starts_with("Usage: tasks list "), "got: {out}");
+
+    // 4. `clenaup --apply --help` prints help before auto-correct restriction check (matches Go).
+    let (code, out, err) = invoke(
+        non_repo,
+        &["clenaup", "--apply", "--help"],
+        CliOpts::non_tty(tmp.path()),
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("Usage: tasks cleanup "), "got: {out}");
+
+    // 5. Top-level `--version` only dispatches when it is the sole argument.
+    let (code, out, err) = invoke(non_repo, &["--version"], CliOpts::non_tty(tmp.path()));
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.trim().is_empty());
+
+    for bad_ver in [&["--version", "extra"][..], &["--version", "--help"][..]] {
+        let (code, out, err) = invoke(non_repo, bad_ver, CliOpts::non_tty(tmp.path()));
+        assert_eq!(code, 2, "for {bad_ver:?}, got out={out:?}, err={err:?}");
+        assert_eq!(err.trim(), "tasks: unknown command: --version");
+        assert!(out.is_empty());
+    }
+
+    // 6. Hidden command `--help` / `-h` falls back to general help; `help __run-detached` exits 2.
+    for help_flag in ["--help", "-h"] {
+        let (code, out, err) = invoke(
+            non_repo,
+            &["__run-detached", help_flag],
+            CliOpts::non_tty(tmp.path()),
+        );
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.starts_with("Usage: tasks [COMMAND]\n"),
+            "expected general help for __run-detached {help_flag}, got: {out}"
+        );
+        assert!(!out.contains("__run-detached"));
+    }
+    let (code, _, err) = invoke(
+        non_repo,
+        &["help", "__run-detached"],
+        CliOpts::non_tty(tmp.path()),
+    );
+    assert_eq!(code, 2);
+    assert_eq!(err.trim(), "tasks: unknown command: __run-detached");
+}
+
+#[test]
+fn test_parse_time_validation_exit_code_2_before_repo_discovery_and_prefix_duplicates() {
+    let tmp = TempDir::new().unwrap();
+    let non_repo = tmp.path();
+
+    // 1. Invalid ticket numbers exit 2 BEFORE repo discovery across all 14 numbered commands.
+    let bad_numbers = [
+        "0",
+        "-1",
+        "abc",
+        "01",
+        "+1",
+        "9223372036854775808",
+        "99999999999999999999",
+    ];
+    let numbered_cmds = [
+        "archive",
+        "unarchive",
+        "close",
+        "comment",
+        "edit",
+        "merge",
+        "pi",
+        "run",
+        "sh",
+        "show",
+        "store",
+        "tail",
+        "worktree",
+        "cleanup",
+    ];
+    for cmd in numbered_cmds {
+        for bad in bad_numbers {
+            let argv: Vec<&str> = if cmd == "sh" {
+                vec![cmd, bad, "/bin/true"]
+            } else {
+                vec![cmd, bad]
+            };
+            let (code, _, err) = invoke(non_repo, &argv, CliOpts::non_tty(tmp.path()));
+            assert_eq!(
+                code, 2,
+                "{argv:?} outside repo must exit 2 before open_repo, got err={err:?}"
+            );
+            assert!(
+                err.contains("positive ticket number")
+                    || err.contains("exceeds supported integer range"),
+                "unexpected error for {argv:?}: {err}"
+            );
+        }
+    }
+
+    // Typo-corrected invalid number emits NO autocorrect warning.
+    for argv in [
+        &["sohw", "0"][..],
+        &["arcihve", "-1"][..],
+        &["taill", "abc"][..],
+    ] {
+        let (code, _, err) = invoke(non_repo, argv, CliOpts::non_tty(tmp.path()));
+        assert_eq!(code, 2, "{argv:?}: {err}");
+        assert!(
+            !err.contains("warning: subcommand"),
+            "must not warn before validation for {argv:?}: {err}"
+        );
+    }
+
+    // 2. `--query` syntax & validation exit 2 BEFORE repo discovery for list, search, archive.
+    for argv in [
+        &["list", "--query", ""][..],
+        &["list", "--query", "status:bogus"][..],
+        &["search", "foo", "-q", "((("][..],
+        &["archive", "--query", "updated:notadate"][..],
+        &["lsti", "--query", "status:bogus"][..],
+    ] {
+        let (code, _, err) = invoke(non_repo, argv, CliOpts::non_tty(tmp.path()));
+        assert_eq!(code, 2, "{argv:?}: {err}");
+        assert!(
+            !err.contains("warning: subcommand"),
+            "must not warn before query validation for {argv:?}: {err}"
+        );
+    }
+
+    // 3. Empty literal pattern `tasks search ""` exits 2 before repo discovery.
+    let (code, _, err) = invoke(non_repo, &["search", ""], CliOpts::non_tty(tmp.path()));
+    assert_eq!(code, 2);
+    assert_eq!(
+        err.trim(),
+        "tasks: `tasks search` requires a nonempty literal title pattern (PATTERN)"
+    );
+
+    // 4. Task-reference titles in `tasks go` exit 2 before repo discovery.
+    for (title, expected_substr) in [
+        ("13", "use `tasks run 13` instead"),
+        ("TASK-13", "use `tasks run 13` instead"),
+        ("013", "use `tasks run 13` instead"),
+        ("  13  ", "use `tasks run 13` instead"),
+        (
+            "0",
+            "use `tasks run NUMBER` with a valid positive task number",
+        ),
+        (
+            "TASK-0",
+            "use `tasks run NUMBER` with a valid positive task number",
+        ),
+        (
+            "99999999999999999999",
+            "use `tasks run NUMBER` with a valid positive task number",
+        ),
+    ] {
+        let (code, _, err) = invoke(non_repo, &["go", title], CliOpts::non_tty(tmp.path()));
+        assert_eq!(code, 2, "go {title:?}: {err}");
+        assert!(
+            err.contains(expected_substr),
+            "go {title:?} expected {expected_substr:?}, got: {err}"
+        );
+    }
+
+    // 5. Empty command for `sh` and empty `--worktree` across sh/merge/pi/run exit 2 before repo discovery.
+    for argv in [&["sh", "1", ""][..], &["sh", "1", "--", ""][..]] {
+        let (code, _, err) = invoke(non_repo, argv, CliOpts::non_tty(tmp.path()));
+        assert_eq!(code, 2, "{argv:?}: {err}");
+        assert_eq!(err.trim(), "tasks: command must not be empty");
+    }
+    for argv in [
+        &["sh", "--worktree=", "1", "/bin/pwd"][..],
+        &["merge", "--worktree="][..],
+        &["pi", "1", "--worktree="][..],
+        &["run", "1", "--worktree="][..],
+    ] {
+        let (code, _, err) = invoke(non_repo, argv, CliOpts::non_tty(tmp.path()));
+        assert_eq!(code, 2, "{argv:?}: {err}");
+        assert_eq!(err.trim(), "tasks: --worktree requires a nonempty path");
+    }
+
+    // 6. `run` multi-task validation exits 2 before repo discovery.
+    let (code, _, err) = invoke(
+        non_repo,
+        &["run", "1", "2", "--no-merge"],
+        CliOpts::non_tty(tmp.path()),
+    );
+    assert_eq!(code, 2);
+    assert!(
+        err.contains("--no-merge cannot be used with multiple task numbers"),
+        "got: {err}"
+    );
+    for argv in [
+        &["run", "1", "2", "--worktree", "/tmp/wt"][..],
+        &["run", "1", "2", "--parallel", "--worktree", "/tmp/wt"][..],
+    ] {
+        let (code, _, err) = invoke(non_repo, argv, CliOpts::non_tty(tmp.path()));
+        assert_eq!(code, 2, "{argv:?}: {err}");
+        assert_eq!(
+            err.trim(),
+            "tasks: --worktree cannot be used with multiple task numbers"
+        );
+    }
+
+    // 7. Inside an initialized repo: wrong prefix and duplicate numbers exit 2 across all numbered commands.
+    let repo_dir = init_basic_repo(&tmp);
+    init_store(&repo_dir, tmp.path(), "DEMO");
+    let (code, _, err) = invoke(
+        &repo_dir,
+        &["create", "First open task", "--body", "Body"],
+        CliOpts::non_tty(tmp.path()),
+    );
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = invoke(
+        &repo_dir,
+        &["create", "Second closed task", "--body", "Body"],
+        CliOpts::non_tty(tmp.path()),
+    );
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = invoke(
+        &repo_dir,
+        &["close", "2", "--body", "Done"],
+        CliOpts::non_tty(tmp.path()),
+    );
+    assert_eq!(code, 0, "{err}");
+
+    for cmd in numbered_cmds {
+        let argv: Vec<&str> = if cmd == "sh" {
+            vec![cmd, "OTHER-1", "/bin/true"]
+        } else {
+            vec![cmd, "OTHER-1"]
+        };
+        let (code, _, err) = invoke(&repo_dir, &argv, CliOpts::non_tty(tmp.path()));
+        assert_eq!(code, 2, "{argv:?}: {err}");
+        assert_eq!(
+            err.trim(),
+            "tasks: unexpected task prefix OTHER; use DEMO-1 or 1",
+            "wrong prefix wording for {argv:?}"
+        );
+    }
+
+    for argv in [
+        &["archive", "1", "1"][..],
+        &["archive", "DEMO-1", "1"][..],
+        &["unarchive", "1", "1"][..],
+        &["run", "1", "1"][..],
+        &["run", "1", "1", "--parallel"][..],
+        &["run", "1", "1", "--background"][..],
+        &["run", "1", "1", "--parallel", "--background"][..],
+        &["run", "DEMO-1", "1"][..],
+    ] {
+        let (code, _, err) = invoke(&repo_dir, argv, CliOpts::non_tty(tmp.path()));
+        assert_eq!(code, 2, "{argv:?}: {err}");
+        assert_eq!(err.trim(), "tasks: duplicate task number: DEMO-1");
+    }
+
+    // 8. Single-task `run 1 --parallel --worktree <p>` is allowed (does NOT fail with cannot-combine).
+    let (code, _, err) = invoke(
+        &repo_dir,
+        &["run", "1", "--parallel", "--worktree", "/nonexistent/wt"],
+        CliOpts::non_tty(tmp.path()),
+    );
+    assert_ne!(
+        code, 2,
+        "single-task run --parallel --worktree must not be a usage error: {err}"
+    );
+    assert!(
+        !err.contains("cannot combine --parallel with --worktree"),
+        "got: {err}"
+    );
+
+    // 9. Empty `--status ""` and `list ""` normalize to omitted/default.
+    let (code, out_pos, err) = invoke(&repo_dir, &["list", ""], CliOpts::non_tty(tmp.path()));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out_pos.contains("DEMO-1\topen\tFirst open task"),
+        "{out_pos}"
+    );
+    assert!(
+        !out_pos.contains("DEMO-2"),
+        "default list hides closed: {out_pos}"
+    );
+
+    let (code, out_opt, err) = invoke(
+        &repo_dir,
+        &["list", "--status", ""],
+        CliOpts::non_tty(tmp.path()),
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out_opt, out_pos);
+
+    let (code, out_search, err) = invoke(
+        &repo_dir,
+        &["search", "task", "--status", ""],
+        CliOpts::non_tty(tmp.path()),
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out_search.contains("DEMO-1"), "{out_search}");
+    assert!(
+        out_search.contains("DEMO-2\tclosed\tSecond closed task"),
+        "search --status '' should default to all statuses: {out_search}"
+    );
+
+    let (code, _, err) = invoke(
+        &repo_dir,
+        &["list", "", "--status", ""],
+        CliOpts::non_tty(tmp.path()),
+    );
+    assert_eq!(code, 2);
+    assert!(
+        err.contains("positional status and --status are mutually exclusive"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn test_autocorrected_archive_confirmation_guard_piped_and_pty() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_basic_repo(&tmp);
+    init_store(&repo_dir, tmp.path(), "ARC");
+
+    for title in ["Task One", "Task Two", "Task Three"] {
+        let (code, _, err) = invoke(
+            &repo_dir,
+            &["create", title, "--body", "Body"],
+            CliOpts::non_tty(tmp.path()),
+        );
+        assert_eq!(code, 0, "{err}");
+    }
+
+    // 1. Piped `tasks arcihve 1` refuses without a terminal and leaves task 1 unarchived.
+    let (code, out, err) = invoke(&repo_dir, &["arcihve", "1"], CliOpts::non_tty(tmp.path()));
+    assert_eq!(code, 1);
+    assert!(out.is_empty(), "got stdout: {out:?}");
+    assert!(
+        err.contains("warning: subcommand `arcihve` does not exist; using `archive` instead."),
+        "got: {err}"
+    );
+    assert!(
+        err.contains("tasks: confirmation requires a terminal; use `tasks archive` explicitly"),
+        "got: {err}"
+    );
+    let (_, list_out, _) = invoke(&repo_dir, &["list"], CliOpts::non_tty(tmp.path()));
+    assert!(list_out.contains("ARC-1"), "ARC-1 must remain unarchived");
+
+    // 2. Wrong prefix on autocorrected `arcihve OTHER-1` exits 2 before terminal check.
+    let (code, _, err) = invoke(
+        &repo_dir,
+        &["arcihve", "OTHER-1"],
+        CliOpts::non_tty(tmp.path()),
+    );
+    assert_eq!(code, 2);
+    assert!(
+        err.contains("tasks: unexpected task prefix OTHER; use ARC-1 or 1"),
+        "got: {err}"
+    );
+
+    // 3. TTY `tasks arcihve 1` cancelled with "no\n" prints prompt & cancel, leaves ARC-1 unarchived.
+    let mut tty_no = CliOpts::non_tty(tmp.path());
+    tty_no.stdin_is_tty = true;
+    tty_no.stdout_is_tty = true;
+    tty_no.stdin_data = Some(b"no\n");
+    let (code, out, err) = invoke(&repo_dir, &["arcihve", "1"], tty_no);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("Archive ARC-1? Type yes to confirm: "),
+        "got: {out}"
+    );
+    assert!(
+        out.contains("Archive cancelled; no changes made."),
+        "got: {out}"
+    );
+    let (_, list_out, _) = invoke(&repo_dir, &["list"], CliOpts::non_tty(tmp.path()));
+    assert!(list_out.contains("ARC-1"), "ARC-1 must remain unarchived");
+
+    // 4. Real PTY test of `tasks arcihve 1` with "yes\n" archives ARC-1.
+    let (pty_code, pty_out) = run_in_pty(&repo_dir, tmp.path(), &["arcihve", "1"], b"yes\n");
+    assert_eq!(pty_code, 0, "real PTY arcihve 1 failed:\n{pty_out}");
+    assert!(
+        pty_out.contains("Archive ARC-1? Type yes to confirm:"),
+        "got: {pty_out}"
+    );
+    let (_, list_out, _) = invoke(&repo_dir, &["list"], CliOpts::non_tty(tmp.path()));
+    assert!(
+        !list_out.contains("ARC-1"),
+        "ARC-1 should now be archived: {list_out}"
+    );
+
+    // 5. TTY `tasks arcihve 2 3` lists both IDs in the confirmation prompt.
+    let mut tty_yes = CliOpts::non_tty(tmp.path());
+    tty_yes.stdin_is_tty = true;
+    tty_yes.stdout_is_tty = true;
+    tty_yes.stdin_data = Some(b"yes\n");
+    let (code, out, err) = invoke(&repo_dir, &["arcihve", "2", "3"], tty_yes);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("Archive ARC-2, ARC-3? Type yes to confirm: "),
+        "got: {out}"
+    );
+    let (_, list_out, _) = invoke(&repo_dir, &["list"], CliOpts::non_tty(tmp.path()));
+    assert!(
+        list_out.trim().is_empty(),
+        "all 3 tasks should be archived: {list_out}"
+    );
+}
+
+#[test]
+fn test_init_rejects_undocumented_flags_and_uninitialized_repo_guidance() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_basic_repo(&tmp);
+
+    // 1. Undocumented `--prefix` and `--default-target-branch` rejected with exit 2.
+    for (flag, val) in [("--prefix", "FOO"), ("--default-target-branch", "develop")] {
+        let (code, _, err) = invoke(
+            &repo_dir,
+            &["init", flag, val],
+            CliOpts::non_tty(tmp.path()),
+        );
+        assert_eq!(code, 2, "init {flag} {val}: {err}");
+        assert_eq!(err.trim(), format!("tasks: unrecognized argument: {flag}"));
+    }
+
+    // 2. Uninitialized repo emits Go's full manual fetch/orphan-branch guidance on init, list, show, check.
+    for argv in [&["init"][..], &["list"][..], &["show"][..], &["check"][..]] {
+        let (code, _, err) = invoke(&repo_dir, argv, CliOpts::non_tty(tmp.path()));
+        assert_eq!(code, 1, "{argv:?}: {err}");
+        assert!(
+            err.contains("local refs/heads/tasks is missing; task initialization never probes or fetches remotes"),
+            "{argv:?} got: {err}"
+        );
+        assert!(
+            err.contains("git fetch REMOTE refs/heads/tasks:refs/heads/tasks"),
+            "{argv:?} got: {err}"
+        );
+        assert!(
+            err.contains("git update-ref refs/heads/tasks \"$commit\" \"\""),
+            "{argv:?} got: {err}"
+        );
+        assert!(
+            !err.contains("--prefix"),
+            "{argv:?} must not contain stale --prefix hint: {err}"
+        );
+    }
+}
+
+#[test]
+fn test_piped_vs_pty_stderr_sanitization_and_stdout_write_error_propagation() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_basic_repo(&tmp);
+    init_store(&repo_dir, tmp.path(), "IO");
+    let (code, _, err) = invoke(
+        &repo_dir,
+        &["create", "Sample task", "--body", "Body"],
+        CliOpts::non_tty(tmp.path()),
+    );
+    assert_eq!(code, 0, "{err}");
+
+    // 1. Piped stderr preserves raw escape sequences; PTY stderr strips them.
+    let ansi_cmd = "\x1b[31mbadcmd\x1b[0m";
+    let ansi_flag = "--\x1b[31mbogus\x1b[0m";
+
+    let (code, _, piped_err) = invoke(&repo_dir, &[ansi_cmd], CliOpts::non_tty(tmp.path()));
+    assert_eq!(code, 2);
+    assert_eq!(
+        piped_err,
+        format!("tasks: unknown command: {ansi_cmd}\n"),
+        "piped stderr must preserve raw bytes"
+    );
+
+    let tty_stderr_opts = || {
+        let mut o = CliOpts::non_tty(tmp.path());
+        o.stderr_is_tty = true;
+        o
+    };
+    let (code, _, tty_err) = invoke(&repo_dir, &[ansi_cmd], tty_stderr_opts());
+    assert_eq!(code, 2);
+    assert_eq!(
+        tty_err, "tasks: unknown command: badcmd\n",
+        "TTY stderr must strip escape sequences"
+    );
+
+    let (code, _, piped_flag_err) = invoke(
+        &repo_dir,
+        &["list", ansi_flag],
+        CliOpts::non_tty(tmp.path()),
+    );
+    assert_eq!(code, 2);
+    assert_eq!(
+        piped_flag_err,
+        format!("tasks: unrecognized argument: {ansi_flag}\n")
+    );
+
+    let (code, _, tty_flag_err) = invoke(&repo_dir, &["list", ansi_flag], tty_stderr_opts());
+    assert_eq!(code, 2);
+    assert_eq!(tty_flag_err, "tasks: unrecognized argument: --bogus\n");
+
+    // Verify real binary piped vs real PTY stderr sanitization as well.
+    let bin = env!("CARGO_BIN_EXE_tasks");
+    let piped_out = Command::new(bin)
+        .current_dir(&repo_dir)
+        .env("HOME", tmp.path())
+        .arg(ansi_cmd)
+        .output()
+        .expect("spawn tasks");
+    assert_eq!(piped_out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&piped_out.stderr),
+        format!("tasks: unknown command: {ansi_cmd}\n")
+    );
+    let (pty_code, pty_output) = run_in_pty(&repo_dir, tmp.path(), &[ansi_cmd], b"");
+    assert_eq!(pty_code, 2);
+    assert!(
+        pty_output.contains("tasks: unknown command: badcmd"),
+        "PTY output should strip ANSI from command name: {pty_output:?}"
+    );
+    assert!(
+        !pty_output.contains("\x1b[31m"),
+        "PTY output must not contain raw red SGR escape: {pty_output:?}"
+    );
+
+    // 2. Stdout write error propagation (BrokenPipe & ENOSPC) across version, help, config, show, list, etc.
+    struct FailingWriter(std::io::ErrorKind);
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(self.0, "simulated stdout failure"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                self.0,
+                "simulated stdout flush failure",
+            ))
+        }
+    }
+
+    let xdg = tmp.path().join("xdg");
+    fs::create_dir_all(xdg.join("tasks")).unwrap();
+    fs::write(
+        xdg.join("tasks/config.yml"),
+        "models:\n  aliases:\n    fast: openai/gpt-4o\n",
+    )
+    .unwrap();
+
+    for argv in [
+        &["--version"][..],
+        &["version"][..],
+        &["--help"][..],
+        &["help"][..],
+        &["list", "--help"][..],
+        &["__run-detached", "--help"][..],
+        &["config"][..],
+        &["show", "1"][..],
+        &["list"][..],
+        &["search", "Sample"][..],
+        &["check"][..],
+        &["status"][..],
+        &["init"][..],
+        &[][..],
+    ] {
+        for kind in [
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::WriteZero,
+        ] {
+            let mut stdin = Cursor::new(Vec::<u8>::new());
+            let mut stdout = FailingWriter(kind);
+            let mut stderr = Vec::<u8>::new();
+            let mut ctx = CliContext {
+                cwd: repo_dir.clone(),
+                env: clean_env(tmp.path()),
+                sig_env: test_sig_env(),
+                xdg_config_home: Some(xdg.clone()),
+                stdin_is_tty: false,
+                stdout_is_tty: false,
+                stderr_is_tty: false,
+                stdout_columns: 0,
+                stderr_columns: 0,
+                tmux: None,
+                term: Some("xterm-256color".to_string()),
+                no_color: None,
+                terminal_status_env: None,
+                stdin: Some(&mut stdin),
+                stdout: &mut stdout,
+                stderr: &mut stderr,
+            };
+            let args: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+            let code = run_cli(&args, &mut ctx);
+            let err_str = String::from_utf8_lossy(&stderr);
+            assert_eq!(
+                code, 1,
+                "{argv:?} ({kind:?}) must propagate stdout write error as exit 1, got err={err_str:?}"
+            );
+            assert!(
+                err_str.contains("tasks:") && err_str.contains("simulated stdout"),
+                "{argv:?} ({kind:?}) expected stdout error on stderr, got: {err_str:?}"
+            );
+        }
+    }
+
+    // 3. Real compiled binary with closed stdout pipe returns exit 1 with broken pipe on stderr.
+    for argv in [&["--version"][..], &["--help"][..], &["show", "1"][..]] {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // Close read end immediately so any write to the write end fails with EPIPE.
+        unsafe { libc::close(fds[0]) };
+        let write_file = unsafe {
+            use std::os::fd::FromRawFd;
+            std::fs::File::from_raw_fd(fds[1])
+        };
+        let out = Command::new(bin)
+            .current_dir(&repo_dir)
+            .env("HOME", tmp.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(argv)
+            .stdout(std::process::Stdio::from(write_file))
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .expect("spawn tasks with closed stdout pipe");
+        let err_str = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "binary {argv:?} with closed stdout pipe should exit 1, stderr={err_str:?}"
+        );
+        assert!(
+            err_str.to_ascii_lowercase().contains("broken pipe"),
+            "binary {argv:?} expected broken pipe on stderr, got: {err_str:?}"
+        );
+    }
+}
+
+fn run_in_pty(cwd: &Path, home: &Path, args: &[&str], stdin_bytes: &[u8]) -> (i32, String) {
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::process::Stdio;
+
+    let mut master: libc::c_int = -1;
+    let mut slave: libc::c_int = -1;
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed");
+
+    let mut master_file = unsafe { fs::File::from_raw_fd(master) };
+    let slave_file = unsafe { fs::File::from_raw_fd(slave) };
+    let slave_in = slave_file.try_clone().unwrap();
+    let slave_out = slave_file.try_clone().unwrap();
+    let slave_err = slave_file;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tasks"))
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("TERM", "xterm-256color")
+        .env("NO_COLOR", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+        .args(args)
+        .stdin(Stdio::from(slave_in))
+        .stdout(Stdio::from(slave_out))
+        .stderr(Stdio::from(slave_err))
+        .spawn()
+        .expect("spawn tasks in PTY");
+
+    if !stdin_bytes.is_empty() {
+        let mut writer = master_file.try_clone().unwrap();
+        let data = stdin_bytes.to_vec();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            let _ = writer.write_all(&data);
+            let _ = writer.flush();
+        });
+    }
+
+    // Set nonblocking on master or read until EOF once child closes slave.
+    let mut output = Vec::new();
+    let mut buf = [0u8; 4096];
+    let _ = master_file.as_raw_fd();
+    loop {
+        match master_file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => output.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let status = child.wait().expect("wait PTY child");
+    (
+        status.code().unwrap_or(1),
+        String::from_utf8_lossy(&output).into_owned(),
+    )
 }
