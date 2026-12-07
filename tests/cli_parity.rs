@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use common::{PtyOptions, PtySize, make_fifo, open_pty, pty_stdio_all};
+use common::{PtyOptions, PtySize, make_fifo, open_pty, pty_stdio_all, spawn_fifo_writer};
 
 use tasks::cli::workflow::{
     TaskSessionRecord, apply_cleanup, build_status_report, checkout_use_lock_path,
@@ -1332,8 +1332,6 @@ fn test_non_utf8_argv_returns_clean_exit_1_without_panic() {
 
 #[test]
 fn test_body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_oversized() {
-    use std::io::Write as _;
-
     let tmp = TempDir::new().unwrap();
     let repo_dir = init_basic_repo(&tmp);
     init_store(&repo_dir, tmp.path(), "DEMO");
@@ -1342,14 +1340,7 @@ fn test_body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_ove
     // 1. Named pipe (FIFO) passed via --body-file succeeds.
     let fifo = tmp.path().join("task-body.fifo");
     make_fifo(&fifo);
-    let fifo_writer = fifo.clone();
-    let writer = std::thread::spawn(move || {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .open(&fifo_writer)
-            .unwrap();
-        f.write_all(b"Description delivered via FIFO\n").unwrap();
-    });
+    let writer = spawn_fifo_writer(&fifo, b"Description delivered via FIFO\n");
     let out = Command::new(bin)
         .current_dir(&repo_dir)
         .env("HOME", tmp.path())
@@ -1363,7 +1354,7 @@ fn test_body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_ove
         .arg(&fifo)
         .output()
         .expect("run tasks create --body-file fifo");
-    writer.join().unwrap();
+    writer.finish().unwrap();
     assert_eq!(
         out.status.code(),
         Some(0),

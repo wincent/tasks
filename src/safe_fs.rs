@@ -587,7 +587,7 @@ pub fn remove_worktree_entry(root: &Path, rela_path: &[u8]) -> Result<bool, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_common::make_fifo;
+    use crate::test_common::{make_fifo, spawn_fifo_writer};
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -785,26 +785,17 @@ mod tests {
         // 3. FIFO within cap succeeds.
         let fifo = tmp.path().join("body.fifo");
         make_fifo(&fifo);
-        let fifo_writer = fifo.clone();
-        let handle = std::thread::spawn(move || {
-            let mut f = OpenOptions::new().write(true).open(&fifo_writer).unwrap();
-            f.write_all(b"from named pipe\n").unwrap();
-        });
+        let writer = spawn_fifo_writer(&fifo, b"from named pipe\n");
         let data = read_bounded_stream(&fifo, 64).unwrap();
-        handle.join().unwrap();
+        writer.finish().unwrap();
         assert_eq!(data, b"from named pipe\n");
 
         // 4. FIFO exceeding cap returns TooLarge(cap).
         let fifo2 = tmp.path().join("big.fifo");
         make_fifo(&fifo2);
-        let fifo2_writer = fifo2.clone();
-        let handle2 = std::thread::spawn(move || {
-            if let Ok(mut f) = OpenOptions::new().write(true).open(&fifo2_writer) {
-                let _ = f.write_all(b"0123456789");
-            }
-        });
+        let writer2 = spawn_fifo_writer(&fifo2, b"0123456789");
         let err = read_bounded_stream(&fifo2, 5).unwrap_err();
-        let _ = handle2.join();
+        writer2.finish().unwrap();
         assert!(matches!(err, SafeFsError::TooLarge(5)));
         assert_eq!(err.to_string(), "file exceeds maximum size of 5 bytes");
 

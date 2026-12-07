@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
-use common::{PtyOptions, PtySize, make_fifo, open_pty};
+use common::{PtyOptions, PtySize, make_fifo, open_pty, spawn_fifo_writer};
 use tempfile::TempDir;
 
 const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
@@ -314,15 +314,7 @@ fn test_empty_body_rejection_and_fifo_body_file_across_commands() {
     for (idx, op) in ["comment", "close"].iter().enumerate() {
         let fifo = home.join(format!("note-{idx}.fifo"));
         make_fifo(&fifo);
-        let fifo_writer = fifo.clone();
-        let payload = format!("FIFO {op} note\n");
-        let writer = thread::spawn(move || {
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .open(&fifo_writer)
-                .unwrap();
-            f.write_all(payload.as_bytes()).unwrap();
-        });
+        let writer = spawn_fifo_writer(&fifo, format!("FIFO {op} note\n"));
         let (code, _, err) = run_tasks_piped(
             &root,
             home,
@@ -330,7 +322,7 @@ fn test_empty_body_rejection_and_fifo_body_file_across_commands() {
             &[],
             None,
         );
-        writer.join().unwrap();
+        writer.finish().unwrap();
         assert_eq!(code, 0, "fifo {op} failed: {err}");
     }
     let (code, shown, _) = run_tasks_piped(&root, home, &["show", "1", "--raw"], &[], None);

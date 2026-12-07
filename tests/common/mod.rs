@@ -1,13 +1,15 @@
 #![allow(dead_code)]
 
 use std::ffi::CString;
-use std::fs::File;
-use std::io;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::thread;
 
 /// Window dimensions passed to `openpty`.
 #[derive(Debug, Clone, Copy)]
@@ -200,6 +202,208 @@ pub fn make_fifo(path: &Path) {
         path.display(),
         io::Error::last_os_error()
     );
+}
+
+/// RAII handle for a background FIFO writer thread spawned by
+/// [`spawn_fifo_writer`].
+///
+/// Opens the FIFO with `O_RDWR | O_NONBLOCK` synchronously before spawning the
+/// writer thread, writes the non-empty payload without blocking, and keeps the
+/// descriptor open until the reader drains the buffered bytes (observed via
+/// `POLLIN` clearing on the `O_RDWR` descriptor) before closing it to deliver
+/// EOF. Keeping the descriptor open until the reader drains eliminates the
+/// macOS XNU `fifo_open`/`fifo_close` lost-EOF race where a writer closing
+/// during the reader's `open(O_RDONLY)` handshake can clear `SBS_CANTRCVMORE`
+/// and leave the reader blocked forever in `read()`.
+///
+/// Calling [`FifoWriter::finish`] or dropping the handle closes an internal
+/// wake pipe so the writer thread exits promptly without deadlocking even if
+/// the reader stops early (e.g., byte-cap rejection) or exits before opening
+/// the FIFO.
+#[derive(Debug)]
+pub struct FifoWriter {
+    cancel_tx: Option<io::PipeWriter>,
+    handle: Option<thread::JoinHandle<io::Result<()>>>,
+}
+
+impl FifoWriter {
+    /// Signal the writer thread to stop waiting (if it has not already
+    /// finished draining) and join it, returning any I/O error from writing.
+    pub fn finish(mut self) -> io::Result<()> {
+        drop(self.cancel_tx.take());
+        match self.handle.take() {
+            Some(handle) => handle
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for FifoWriter {
+    fn drop(&mut self) {
+        drop(self.cancel_tx.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn poll_fds<const N: usize>(
+    entries: [(BorrowedFd<'_>, libc::c_short); N],
+    timeout_ms: libc::c_int,
+) -> io::Result<[libc::c_short; N]> {
+    let mut pfds = [libc::pollfd {
+        fd: -1,
+        events: 0,
+        revents: 0,
+    }; N];
+    for (slot, (fd, events)) in pfds.iter_mut().zip(entries) {
+        slot.fd = fd.as_raw_fd();
+        slot.events = events;
+    }
+    loop {
+        // SAFETY: `pfds` is a valid `N`-element initialized `libc::pollfd`
+        // array matching `nfds = N`, and every descriptor is a live
+        // `BorrowedFd<'_>` valid for the duration of this call.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), N as libc::nfds_t, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        let mut revents = [0; N];
+        for (out, pfd) in revents.iter_mut().zip(pfds) {
+            *out = pfd.revents;
+        }
+        return Ok(revents);
+    }
+}
+
+fn write_nonblocking_progress(
+    file: &mut File,
+    payload: &[u8],
+    written: &mut usize,
+) -> io::Result<bool> {
+    while *written < payload.len() {
+        match file.write(&payload[*written..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "zero-length FIFO write",
+                ));
+            }
+            Ok(n) => *written += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(true)
+}
+
+/// Spawn a background writer for an existing FIFO at `path`.
+///
+/// Requires a non-empty `payload` so buffer drain (`POLLIN` clearing on the
+/// `O_RDWR` descriptor) reliably proves the reader completed `open(O_RDONLY)`
+/// and consumed the bytes before the write end closes to deliver EOF.
+pub fn spawn_fifo_writer(path: &Path, payload: impl AsRef<[u8]>) -> FifoWriter {
+    let payload = payload.as_ref().to_vec();
+    assert!(
+        !payload.is_empty(),
+        "spawn_fifo_writer requires a non-empty payload for {}",
+        path.display()
+    );
+
+    let mut rw_fd = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .unwrap_or_else(|e| {
+            panic!(
+                "open FIFO {} with O_RDWR|O_NONBLOCK failed: {e}",
+                path.display()
+            )
+        });
+    let meta = rw_fd
+        .metadata()
+        .unwrap_or_else(|e| panic!("fstat FIFO {} failed: {e}", path.display()));
+    assert!(
+        meta.file_type().is_fifo(),
+        "spawn_fifo_writer expected a FIFO at {}",
+        path.display()
+    );
+
+    let mut written = 0;
+    let initial_done = write_nonblocking_progress(&mut rw_fd, &payload, &mut written)
+        .unwrap_or_else(|e| {
+            panic!(
+                "initial non-blocking FIFO write to {} failed: {e}",
+                path.display()
+            )
+        });
+
+    let (cancel_rx, cancel_tx) = io::pipe().expect("create FIFO writer cancel pipe");
+    let handle = thread::spawn(move || -> io::Result<()> {
+        if !initial_done {
+            while written < payload.len() {
+                let [rw_revents, cancel_revents] = poll_fds(
+                    [
+                        (rw_fd.as_fd(), libc::POLLOUT),
+                        (cancel_rx.as_fd(), libc::POLLIN),
+                    ],
+                    -1,
+                )?;
+                if cancel_revents != 0 {
+                    return Ok(());
+                }
+                if (rw_revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    return Err(io::Error::other(format!(
+                        "unexpected FIFO write poll revents={rw_revents:#x}"
+                    )));
+                }
+                if write_nonblocking_progress(&mut rw_fd, &payload, &mut written)? {
+                    break;
+                }
+            }
+        }
+
+        // Wait for the reader to drain the buffered payload (`POLLIN` clears),
+        // proving `open(O_RDONLY)` completed before we close `rw_fd` for EOF,
+        // or exit immediately if the handle is cancelled/dropped.
+        let mut spins = 0u32;
+        loop {
+            let [rw_revents] = poll_fds([(rw_fd.as_fd(), libc::POLLIN)], 0)?;
+            if (rw_revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                return Err(io::Error::other(format!(
+                    "unexpected FIFO drain poll revents={rw_revents:#x}"
+                )));
+            }
+            if (rw_revents & libc::POLLIN) == 0 {
+                break;
+            }
+            let timeout_ms = if spins < 32 { 0 } else { 1 };
+            let [cancel_revents] = poll_fds([(cancel_rx.as_fd(), libc::POLLIN)], timeout_ms)?;
+            if cancel_revents != 0 {
+                break;
+            }
+            if spins < 32 {
+                spins += 1;
+                thread::yield_now();
+            }
+        }
+
+        drop(rw_fd);
+        Ok(())
+    });
+
+    FifoWriter {
+        cancel_tx: Some(cancel_tx),
+        handle: Some(handle),
+    }
 }
 
 /// Send `sig` to a single positive `pid` (`pid > 0`).

@@ -27,12 +27,13 @@ pub(crate) mod test_common;
 #[cfg(test)]
 mod test_common_tests {
     use std::fs;
-    use std::io;
+    use std::io::{self, Read};
     use std::os::unix::fs::FileTypeExt;
 
     use crate::test_common::{
         PtyOptions, PtySize, fd_has_cloexec, is_root, kill_process_group, make_fifo, open_pty,
         pgid_alive, pid_alive, pty_onlcr_enabled, pty_size, raise_signal, send_signal,
+        spawn_fifo_writer,
     };
 
     #[test]
@@ -57,6 +58,60 @@ mod test_common_tests {
         let fifo = tmp.path().join("pipe.fifo");
         make_fifo(&fifo);
         assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+    }
+
+    #[test]
+    fn spawn_fifo_writer_handles_small_large_partial_and_unopened_reads() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // 1. Small payload read to EOF.
+        let small = tmp.path().join("small.fifo");
+        make_fifo(&small);
+        let writer = spawn_fifo_writer(&small, b"hello fifo\n");
+        let mut buf = Vec::new();
+        fs::File::open(&small)
+            .unwrap()
+            .read_to_end(&mut buf)
+            .unwrap();
+        writer.finish().unwrap();
+        assert_eq!(buf, b"hello fifo\n");
+
+        // 2. Large payload (> pipe buffer) streamed across WouldBlock/POLLOUT.
+        let large = tmp.path().join("large.fifo");
+        make_fifo(&large);
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        let writer = spawn_fifo_writer(&large, &payload);
+        let mut got = Vec::new();
+        fs::File::open(&large)
+            .unwrap()
+            .read_to_end(&mut got)
+            .unwrap();
+        writer.finish().unwrap();
+        assert_eq!(got, payload);
+
+        // 3. Partial read exits cleanly on finish without deadlocking.
+        let partial = tmp.path().join("partial.fifo");
+        make_fifo(&partial);
+        let writer = spawn_fifo_writer(&partial, b"0123456789");
+        let mut head = [0u8; 4];
+        fs::File::open(&partial)
+            .unwrap()
+            .read_exact(&mut head)
+            .unwrap();
+        writer.finish().unwrap();
+        assert_eq!(&head, b"0123");
+
+        // 4. Unopened FIFO cancels cleanly on finish and drop for both small and large payloads.
+        let unopened_small = tmp.path().join("unopened-small.fifo");
+        make_fifo(&unopened_small);
+        spawn_fifo_writer(&unopened_small, b"never read")
+            .finish()
+            .unwrap();
+
+        let unopened_large = tmp.path().join("unopened-large.fifo");
+        make_fifo(&unopened_large);
+        let guard = spawn_fifo_writer(&unopened_large, vec![b'x'; 256 * 1024]);
+        drop(guard);
     }
 
     #[test]
