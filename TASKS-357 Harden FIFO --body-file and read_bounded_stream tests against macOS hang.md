@@ -1,6 +1,6 @@
 # TASKS-357: Harden FIFO --body-file and read_bounded_stream tests against macOS hang
 
-Status: active
+Status: merged
 
 ## Description
 
