@@ -1,6 +1,6 @@
 # TASKS-327: Harden TaskStore mutations: .git/info/exclude, double-checkout, atomic numbering, APFS/symlink/filter safety, and bare/prospective parity
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -30,3 +30,7 @@ Fix all `TaskStore` mutation, bootstrap, numbering, and filesystem safety regres
 
 - Run `bin/test`, `bin/vet`, and `bin/check-format`.
 - Add integration tests for symlinked/unreadable/mode-preserving `.git/info/exclude`, `tasks` checked out in main worktree, concurrent `tasks create` race, prefix-change/untracked/remote/`ledger.json` numbering, APFS rename & artifact case collisions, symlinked/obstructed `tasks/archive/0` and `tasks/storage`, `100755` archive/unarchive mode preservation, `storage/** filter=custom` rejection, concurrent archive-during-store rejection, and bare-repo/prospective-bootstrap checks.
+
+## Merged (2026-12-07T11:34:53Z)
+
+Merged into `rust` at `256014c253784ba14cf3a4df26d1451ded3236bd`.
