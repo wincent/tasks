@@ -1,6 +1,6 @@
 # TASKS-329: Implement full findCheckout/findSelectedCheckout parity, tasks worktree TTY sanitization, and tasks sh lock lending & signal forwarding
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
