@@ -1,6 +1,6 @@
 # TASKS-324: Fix tasks tail EPIPE hang, partial lines, UTF-8/malformed records, header TOCTOU, NO_COLOR, C1 stripping, and ActivityTracker phrasing
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -24,3 +24,7 @@ Bring `src/tail.rs` and `cmd_tail` (`src/cli/mod.rs:1340-1405`) into full behavi
 
 - Run `bin/test`, `bin/vet`, and `bin/check-format`.
 - Add tests covering broken-pipe early exit, split/partial startup & live writes, invalid UTF-8 & malformed JSONL line numbering/warnings, invalid header without premature banner, `NO_COLOR=""` PTY output, C1 DCS/OSC stripping, legacy `.launch` fallback, `--no-follow` rejection, and all 8 `ActivityTracker` event types.
+
+## Merged (2026-12-07T09:57:02Z)
+
+Merged into `rust` at `432e9bbe5da3fdee9300e9fe872f787932b9c950`.
