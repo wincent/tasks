@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -25,9 +25,9 @@ use crate::inspect::{
     remove_worktree_with_cwd, require_idle, status_and_index_audit, write_index_tree,
 };
 use crate::process::{
-    GroupPipedOutcome, InteractiveOutcome, RunResult, WatchSignals, drain_fd, format_failure,
-    run_captured, run_group_piped_stdout, run_interactive_detailed_with_files,
-    run_interactive_stdout_to_stderr, signal_name, split_words, wait_child_nowait,
+    GroupPipedOutcome, InteractiveOutcome, RunResult, WatchSignals, format_failure, run_captured,
+    run_group_piped_stdout, run_interactive_detailed_with_files, run_interactive_stdout_to_stderr,
+    signal_name, split_words, wait_child_nowait,
 };
 use crate::query::{format_utc_rfc3339_nano, parse_rfc3339_system_time};
 use crate::safe_fs::{
@@ -961,20 +961,18 @@ fn spawn_hook_streaming(
     workdir: &Path,
     err: &mut dyn Write,
 ) -> Result<Result<i32, i32>, (Option<i32>, String)> {
-    let (read_fd, write_fd) =
-        create_pipe_cloexec().map_err(|e| (None, format!("create hook pipe: {e}")))?;
-    let write_file = fs::File::from(write_fd);
-    let write_file2 = write_file
+    let (mut read_pipe, write_pipe) =
+        io::pipe().map_err(|e| (None, format!("create hook pipe: {e}")))?;
+    let write_pipe2 = write_pipe
         .try_clone()
         .map_err(|e| (None, format!("clone hook pipe: {e}")))?;
-    let mut read_file = fs::File::from(read_fd);
 
     let mut cmd = Command::new(&cmd_args[0]);
     cmd.args(&cmd_args[1..])
         .current_dir(workdir)
         .stdin(Stdio::null())
-        .stdout(Stdio::from(write_file))
-        .stderr(Stdio::from(write_file2));
+        .stdout(Stdio::from(write_pipe))
+        .stderr(Stdio::from(write_pipe2));
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -984,7 +982,7 @@ fn spawn_hook_streaming(
 
     let mut buf = [0u8; 4096];
     loop {
-        match read_file.read(&mut buf) {
+        match read_pipe.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 let _ = err.write_all(&buf[..n]);
@@ -2301,25 +2299,6 @@ pub fn print_detached_launch(out: &mut dyn Write, p: Presentation, info: &Detach
     );
 }
 
-fn create_pipe_cloexec() -> Result<(OwnedFd, OwnedFd), String> {
-    let mut fds = [0i32; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(format!(
-            "create detached readiness pipe: {}",
-            io::Error::last_os_error()
-        ));
-    }
-    for fd in fds {
-        unsafe {
-            let fd_flags = libc::fcntl(fd, libc::F_GETFD);
-            if fd_flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
-            }
-        }
-    }
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn run_detached_command(
     opened: &OpenedRepository,
@@ -2472,9 +2451,11 @@ fn start_detached_worker(
         code: 1,
         message: format!("locate tasks executable: {e}"),
     })?;
-    let (read_fd, write_fd) =
-        create_pipe_cloexec().map_err(|message| DetachedStartError::Failed { code: 1, message })?;
-    let write_raw = write_fd.as_raw_fd();
+    let (mut read_pipe, write_pipe) = io::pipe().map_err(|e| DetachedStartError::Failed {
+        code: 1,
+        message: format!("create detached readiness pipe: {e}"),
+    })?;
+    let write_raw = write_pipe.as_raw_fd();
 
     let mut cmd = std::process::Command::new(exe);
     cmd.current_dir(cwd);
@@ -2539,12 +2520,12 @@ fn start_detached_worker(
         message: format!("spawn background task runner: {e}"),
     })?;
     // Close parent's write end so EOF is observed if the child exits early.
-    drop(write_fd);
+    drop(write_pipe);
 
     const MAX_READY_BYTES: usize = 64 * 1024;
     let mut data = Vec::new();
-    let read_raw = read_fd.as_raw_fd();
     if let Some(guard) = signals {
+        let read_raw = read_pipe.as_raw_fd();
         let sig_r = guard.stop_read_fd();
         unsafe {
             let flags = libc::fcntl(read_raw, libc::F_GETFL);
@@ -2555,7 +2536,7 @@ fn start_detached_worker(
         let mut buf = [0u8; 4096];
         loop {
             if let Some(sig) = guard.pending_stop_signal() {
-                drop(read_fd);
+                drop(read_pipe);
                 terminate_startup_child(&mut child);
                 return Err(DetachedStartError::Interrupted(sig));
             }
@@ -2586,56 +2567,56 @@ fn start_detached_worker(
                 });
             }
             if let Some(sig) = guard.pending_stop_signal() {
-                drop(read_fd);
+                drop(read_pipe);
                 terminate_startup_child(&mut child);
                 return Err(DetachedStartError::Interrupted(sig));
             }
             if pfds[1].revents != 0 {
                 if let Some(sig) = guard.drain_stale_stop_wake() {
-                    drop(read_fd);
+                    drop(read_pipe);
                     terminate_startup_child(&mut child);
                     return Err(DetachedStartError::Interrupted(sig));
                 }
             }
             if pfds[0].revents != 0 {
-                let n = unsafe { libc::read(read_raw, buf.as_mut_ptr().cast(), buf.len()) };
-                if n > 0 {
-                    if data.len() + n as usize > MAX_READY_BYTES {
-                        drop(read_fd);
-                        terminate_startup_child(&mut child);
-                        return Err(DetachedStartError::Failed {
-                            code: 1,
-                            message: "background worker readiness message too large".to_string(),
-                        });
+                match read_pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if data.len() + n > MAX_READY_BYTES {
+                            drop(read_pipe);
+                            terminate_startup_child(&mut child);
+                            return Err(DetachedStartError::Failed {
+                                code: 1,
+                                message: "background worker readiness message too large"
+                                    .to_string(),
+                            });
+                        }
+                        data.extend_from_slice(&buf[..n]);
+                        if data.contains(&b'\n') {
+                            break;
+                        }
                     }
-                    data.extend_from_slice(&buf[..n as usize]);
-                    if data.contains(&b'\n') {
-                        break;
-                    }
-                } else if n == 0 {
-                    break;
-                } else {
-                    let raw = io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                    if raw == libc::EINTR || raw == libc::EAGAIN || raw == libc::EWOULDBLOCK {
+                    Err(e)
+                        if e.kind() == io::ErrorKind::Interrupted
+                            || e.kind() == io::ErrorKind::WouldBlock =>
+                    {
                         continue;
                     }
-                    let (code, _) = wait_child_exit_code(&mut child);
-                    return Err(DetachedStartError::Failed {
-                        code: if code != 0 { code } else { 1 },
-                        message: format!(
-                            "read background worker readiness: {}",
-                            io::Error::last_os_error()
-                        ),
-                    });
+                    Err(e) => {
+                        let (code, _) = wait_child_exit_code(&mut child);
+                        return Err(DetachedStartError::Failed {
+                            code: if code != 0 { code } else { 1 },
+                            message: format!("read background worker readiness: {e}"),
+                        });
+                    }
                 }
             }
         }
-        drop(read_fd);
+        drop(read_pipe);
     } else {
-        let mut reader = BufReader::new(fs::File::from(read_fd));
         let mut buf = [0u8; 4096];
         loop {
-            match reader.read(&mut buf) {
+            match read_pipe.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     if data.len() + n > MAX_READY_BYTES {
@@ -2660,7 +2641,7 @@ fn start_detached_worker(
                 }
             }
         }
-        drop(reader);
+        drop(read_pipe);
     }
 
     let line = String::from_utf8_lossy(&data);
@@ -3018,7 +2999,7 @@ fn spawn_worker_monitor(
     mut child: Child,
     worker: Arc<ManagedWorker>,
     remaining: Option<Arc<AtomicUsize>>,
-    done_writer: Option<Arc<Mutex<Option<OwnedFd>>>>,
+    done_writer: Option<Arc<Mutex<Option<io::PipeWriter>>>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let pid = child.id() as libc::pid_t;
@@ -3058,30 +3039,6 @@ fn spawn_worker_monitor(
             }
         }
     })
-}
-
-fn create_done_pipe() -> Result<(OwnedFd, OwnedFd), String> {
-    let mut fds = [0i32; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(format!(
-            "create parallel completion pipe: {}",
-            io::Error::last_os_error()
-        ));
-    }
-    for fd in fds {
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
-            let fd_flags = libc::fcntl(fd, libc::F_GETFD);
-            if fd_flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
-            }
-        }
-    }
-    // SAFETY: `fds` are valid newly created descriptors owned by us.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
 fn poll_done_fd(done_fd: i32, dur: Option<Duration>) -> WatchWaitEvent {
@@ -3489,9 +3446,9 @@ fn launch_parallel_runs_inner(
         });
     }
 
-    let (done_read_fd, done_write_fd) = match create_done_pipe() {
+    let (done_read_fd, done_write_fd) = match io::pipe() {
         Ok(pair) => pair,
-        Err(msg) => {
+        Err(e) => {
             let mut started_workers = Vec::new();
             let mut handles = Vec::new();
             for outcome in spawn_outcomes {
@@ -3508,7 +3465,7 @@ fn launch_parallel_runs_inner(
             status_writer.finish(out, false, false);
             return Err(ParallelError::Exit {
                 code: 1,
-                message: msg,
+                message: format!("create parallel completion pipe: {e}"),
             });
         }
     };
@@ -4314,7 +4271,7 @@ impl WatchSignalGuard {
     fn wait_with_done(&self, dur: Option<Duration>, done_fd: Option<i32>) -> WatchWaitEvent {
         if let Some(ev) = self.check_pending() {
             if matches!(ev, WatchWaitEvent::Resized) {
-                drain_fd(self.inner.winch_read_fd());
+                self.inner.drain_winch();
             }
             return ev;
         }
@@ -4347,7 +4304,7 @@ impl WatchSignalGuard {
             let nfds: libc::nfds_t = if done_fd.is_some() { 3 } else { 2 };
             let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
             if pfds[1].revents != 0 {
-                drain_fd(self.inner.winch_read_fd());
+                self.inner.drain_winch();
             }
             if let Some(ev) = self.check_pending() {
                 return ev;
@@ -8264,7 +8221,7 @@ mod tests {
 
     #[test]
     fn detached_ready_reporter_from_file_and_validated_raw_fd() {
-        use std::os::fd::IntoRawFd;
+        use std::os::fd::{IntoRawFd, OwnedFd};
 
         // 1. Safe `from_file` works with both `fs::File` and `OwnedFd`, emits one
         //    JSON line, closes the write end, and ignores subsequent reports.

@@ -1,8 +1,6 @@
-use std::io::{self, Write as _};
-use std::os::unix::io::AsRawFd;
+use std::io::{self, IsTerminal as _, Write as _};
 
 use tasks::cli::{CliContext, run_cli};
-use tasks::terminal::is_terminal_fd;
 
 fn main() {
     let mut argv = Vec::new();
@@ -19,9 +17,9 @@ fn main() {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let stderr = io::stderr();
-    let stdin_is_tty = is_terminal_fd(stdin.as_raw_fd());
-    let stdout_is_tty = is_terminal_fd(stdout.as_raw_fd());
-    let stderr_is_tty = is_terminal_fd(stderr.as_raw_fd());
+    let stdin_is_tty = stdin.is_terminal();
+    let stdout_is_tty = stdout.is_terminal();
+    let stderr_is_tty = stderr.is_terminal();
     let mut in_lock = stdin.lock();
     let mut out_lock = stdout.lock();
     let mut err_lock = stderr.lock();

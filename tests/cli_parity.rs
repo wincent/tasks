@@ -2191,21 +2191,16 @@ fn test_piped_vs_pty_stderr_sanitization_and_stdout_write_error_propagation() {
 
     // 3. Real compiled binary with closed stdout pipe returns exit 1 with broken pipe on stderr.
     for argv in [&["--version"][..], &["--help"][..], &["show", "1"][..]] {
-        let mut fds = [0i32; 2];
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (read_pipe, write_pipe) = std::io::pipe().expect("create stdout pipe");
         // Close read end immediately so any write to the write end fails with EPIPE.
-        unsafe { libc::close(fds[0]) };
-        let write_file = unsafe {
-            use std::os::fd::FromRawFd;
-            std::fs::File::from_raw_fd(fds[1])
-        };
+        drop(read_pipe);
         let out = Command::new(bin)
             .current_dir(&repo_dir)
             .env("HOME", tmp.path())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .args(argv)
-            .stdout(std::process::Stdio::from(write_file))
+            .stdout(std::process::Stdio::from(write_pipe))
             .stderr(std::process::Stdio::piped())
             .output()
             .expect("spawn tasks with closed stdout pipe");

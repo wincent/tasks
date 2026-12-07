@@ -1,15 +1,15 @@
 use std::borrow::Cow;
 use std::ffi::{CString, OsString};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read as _, Write as _};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Shell-like word splitting (no shell evaluation, expansion, or pipelines).
@@ -582,7 +582,7 @@ fn create_nonblocking_pipe() -> io::Result<(io::PipeReader, io::PipeWriter)> {
     Ok((reader, writer))
 }
 
-/// Process-lifetime non-blocking self-pipe. Stored inside `SIGNAL_STATE` and
+/// Process-lifetime non-blocking self-pipe. Stored in `OnceLock` statics and
 /// never closed once created so an in-flight signal handler on another thread
 /// can never race with `close()` and write into a reused file descriptor.
 struct SelfPipe {
@@ -597,14 +597,14 @@ impl SelfPipe {
     }
 }
 
+static STOP_PIPE: OnceLock<SelfPipe> = OnceLock::new();
+static WINCH_PIPE: OnceLock<SelfPipe> = OnceLock::new();
 static STOP_SIG: AtomicI32 = AtomicI32::new(0);
 static STOP_WAKE_WR_FD: AtomicI32 = AtomicI32::new(-1);
 static WINCH_GEN: AtomicUsize = AtomicUsize::new(0);
 static WINCH_WAKE_WR_FD: AtomicI32 = AtomicI32::new(-1);
 
 struct SignalHandlerState {
-    stop_pipe: Option<SelfPipe>,
-    winch_pipe: Option<SelfPipe>,
     stop_active: usize,
     winch_active: usize,
     old_int: libc::sigaction,
@@ -638,58 +638,53 @@ extern "C" fn winch_signal_handler(_sig: libc::c_int) {
     }
 }
 
-pub(crate) fn drain_fd(fd: i32) {
+fn drain_pipe(mut reader: &io::PipeReader) {
     let mut buf = [0u8; 64];
     loop {
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n > 0 {
-            continue;
+        match reader.read(&mut buf) {
+            Ok(n) if n > 0 => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            _ => break,
         }
-        if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        break;
     }
 }
 
-fn rearm_pipe(fd: i32) {
-    let byte = 1u8;
+fn rearm_pipe(mut writer: &io::PipeWriter) {
+    let byte = [1u8];
     loop {
-        let n = unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
-        if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
+        match writer.write(&byte) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            _ => break,
         }
-        break;
     }
 }
 
-fn ensure_stop_pipe(state: &mut SignalHandlerState) -> io::Result<(i32, i32)> {
-    if let Some(ref pipe) = state.stop_pipe {
-        return Ok((pipe.read.as_raw_fd(), pipe.write.as_raw_fd()));
-    }
-    let pipe = SelfPipe::new()?;
-    let read_fd = pipe.read.as_raw_fd();
-    let write_fd = pipe.write.as_raw_fd();
-    STOP_WAKE_WR_FD.store(write_fd, Ordering::Release);
-    state.stop_pipe = Some(pipe);
-    Ok((read_fd, write_fd))
-}
-
-fn ensure_winch_pipe(state: &mut SignalHandlerState) -> io::Result<(i32, i32)> {
-    if let Some(ref pipe) = state.winch_pipe {
-        return Ok((pipe.read.as_raw_fd(), pipe.write.as_raw_fd()));
+fn ensure_stop_pipe() -> io::Result<&'static SelfPipe> {
+    if let Some(pipe) = STOP_PIPE.get() {
+        return Ok(pipe);
     }
     let pipe = SelfPipe::new()?;
-    let read_fd = pipe.read.as_raw_fd();
-    let write_fd = pipe.write.as_raw_fd();
-    WINCH_WAKE_WR_FD.store(write_fd, Ordering::Release);
-    state.winch_pipe = Some(pipe);
-    Ok((read_fd, write_fd))
+    let pipe = STOP_PIPE.get_or_init(|| pipe);
+    STOP_WAKE_WR_FD.store(pipe.write.as_raw_fd(), Ordering::Release);
+    Ok(pipe)
 }
 
-fn install_stop_handlers(state: &mut SignalHandlerState, stop_read_fd: i32) -> io::Result<()> {
+fn ensure_winch_pipe() -> io::Result<&'static SelfPipe> {
+    if let Some(pipe) = WINCH_PIPE.get() {
+        return Ok(pipe);
+    }
+    let pipe = SelfPipe::new()?;
+    let pipe = WINCH_PIPE.get_or_init(|| pipe);
+    WINCH_WAKE_WR_FD.store(pipe.write.as_raw_fd(), Ordering::Release);
+    Ok(pipe)
+}
+
+fn install_stop_handlers(
+    state: &mut SignalHandlerState,
+    stop_pipe: &'static SelfPipe,
+) -> io::Result<()> {
     STOP_SIG.store(0, Ordering::SeqCst);
-    drain_fd(stop_read_fd);
+    drain_pipe(&stop_pipe.read);
     let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
     sa.sa_sigaction = stop_signal_handler as *const () as usize;
     unsafe {
@@ -706,17 +701,20 @@ fn install_stop_handlers(state: &mut SignalHandlerState, stop_read_fd: i32) -> i
     Ok(())
 }
 
-fn restore_stop_handlers(state: &SignalHandlerState, stop_read_fd: i32) {
+fn restore_stop_handlers(state: &SignalHandlerState, stop_pipe: &'static SelfPipe) {
     unsafe {
         libc::sigaction(libc::SIGINT, &state.old_int, std::ptr::null_mut());
         libc::sigaction(libc::SIGTERM, &state.old_term, std::ptr::null_mut());
     }
     STOP_SIG.store(0, Ordering::SeqCst);
-    drain_fd(stop_read_fd);
+    drain_pipe(&stop_pipe.read);
 }
 
-fn install_winch_handler(state: &mut SignalHandlerState, winch_read_fd: i32) -> io::Result<()> {
-    drain_fd(winch_read_fd);
+fn install_winch_handler(
+    state: &mut SignalHandlerState,
+    winch_pipe: &'static SelfPipe,
+) -> io::Result<()> {
+    drain_pipe(&winch_pipe.read);
     let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
     sa.sa_sigaction = winch_signal_handler as *const () as usize;
     unsafe {
@@ -728,11 +726,11 @@ fn install_winch_handler(state: &mut SignalHandlerState, winch_read_fd: i32) -> 
     Ok(())
 }
 
-fn restore_winch_handler(state: &SignalHandlerState, winch_read_fd: i32) {
+fn restore_winch_handler(state: &SignalHandlerState, winch_pipe: &'static SelfPipe) {
     unsafe {
         libc::sigaction(libc::SIGWINCH, &state.old_winch, std::ptr::null_mut());
     }
-    drain_fd(winch_read_fd);
+    drain_pipe(&winch_pipe.read);
 }
 
 fn lock_signal_state() -> std::sync::MutexGuard<'static, Option<SignalHandlerState>> {
@@ -743,8 +741,6 @@ fn lock_signal_state() -> std::sync::MutexGuard<'static, Option<SignalHandlerSta
 
 fn init_signal_state(slot: &mut Option<SignalHandlerState>) -> &mut SignalHandlerState {
     slot.get_or_insert_with(|| SignalHandlerState {
-        stop_pipe: None,
-        winch_pipe: None,
         stop_active: 0,
         winch_active: 0,
         old_int: unsafe { std::mem::zeroed() },
@@ -754,23 +750,19 @@ fn init_signal_state(slot: &mut Option<SignalHandlerState>) -> &mut SignalHandle
 }
 
 pub(crate) struct InteractiveSignalGuard {
-    stop_read_fd: i32,
-    stop_write_fd: i32,
+    stop_pipe: &'static SelfPipe,
 }
 
 impl InteractiveSignalGuard {
     pub(crate) fn install() -> io::Result<Self> {
         let mut guard = lock_signal_state();
         let state = init_signal_state(&mut guard);
-        let (stop_read_fd, stop_write_fd) = ensure_stop_pipe(state)?;
+        let stop_pipe = ensure_stop_pipe()?;
         if state.stop_active == 0 {
-            install_stop_handlers(state, stop_read_fd)?;
+            install_stop_handlers(state, stop_pipe)?;
         }
         state.stop_active += 1;
-        Ok(Self {
-            stop_read_fd,
-            stop_write_fd,
-        })
+        Ok(Self { stop_pipe })
     }
 
     pub(crate) fn pending_stop_signal(&self) -> Option<i32> {
@@ -778,14 +770,14 @@ impl InteractiveSignalGuard {
         (sig != 0).then_some(sig)
     }
 
-    /// Drain a stale wakeup byte observed on `stop_read_fd` while `STOP_SIG == 0`.
+    /// Drain a stale wakeup byte observed on `stop_pipe.read` while `STOP_SIG == 0`.
     /// If a real stop signal raced with the drain, re-arm the level-triggered
     /// pipe so any other concurrent waiters still wake up.
     fn drain_stale_stop_wake(&self) -> Option<i32> {
-        drain_fd(self.stop_read_fd);
+        drain_pipe(&self.stop_pipe.read);
         let sig = STOP_SIG.load(Ordering::SeqCst);
         if sig != 0 {
-            rearm_pipe(self.stop_write_fd);
+            rearm_pipe(&self.stop_pipe.write);
             Some(sig)
         } else {
             None
@@ -799,7 +791,7 @@ impl InteractiveSignalGuard {
         loop {
             let mut pfds = [
                 libc::pollfd {
-                    fd: self.stop_read_fd,
+                    fd: self.stop_pipe.read.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 },
@@ -840,7 +832,7 @@ impl Drop for InteractiveSignalGuard {
         if let Some(state) = guard.as_mut() {
             state.stop_active = state.stop_active.saturating_sub(1);
             if state.stop_active == 0 {
-                restore_stop_handlers(state, self.stop_read_fd);
+                restore_stop_handlers(state, self.stop_pipe);
             }
         }
     }
@@ -850,9 +842,8 @@ impl Drop for InteractiveSignalGuard {
 /// `SIGWINCH` backed by the same process-lifetime self-pipes and mutex as
 /// `InteractiveSignalGuard`.
 pub(crate) struct WatchSignals {
-    stop_read_fd: i32,
-    stop_write_fd: i32,
-    winch_read_fd: i32,
+    stop_pipe: &'static SelfPipe,
+    winch_pipe: &'static SelfPipe,
     last_winch_gen: AtomicUsize,
 }
 
@@ -860,19 +851,19 @@ impl WatchSignals {
     pub(crate) fn install() -> io::Result<Self> {
         let mut guard = lock_signal_state();
         let state = init_signal_state(&mut guard);
-        let (stop_read_fd, stop_write_fd) = ensure_stop_pipe(state)?;
-        let (winch_read_fd, _winch_write_fd) = ensure_winch_pipe(state)?;
+        let stop_pipe = ensure_stop_pipe()?;
+        let winch_pipe = ensure_winch_pipe()?;
         let installed_stop = if state.stop_active == 0 {
-            install_stop_handlers(state, stop_read_fd)?;
+            install_stop_handlers(state, stop_pipe)?;
             true
         } else {
             false
         };
         let initial_winch_gen = WINCH_GEN.load(Ordering::Acquire);
         if state.winch_active == 0 {
-            if let Err(err) = install_winch_handler(state, winch_read_fd) {
+            if let Err(err) = install_winch_handler(state, winch_pipe) {
                 if installed_stop {
-                    restore_stop_handlers(state, stop_read_fd);
+                    restore_stop_handlers(state, stop_pipe);
                 }
                 return Err(err);
             }
@@ -880,19 +871,22 @@ impl WatchSignals {
         state.stop_active += 1;
         state.winch_active += 1;
         Ok(Self {
-            stop_read_fd,
-            stop_write_fd,
-            winch_read_fd,
+            stop_pipe,
+            winch_pipe,
             last_winch_gen: AtomicUsize::new(initial_winch_gen),
         })
     }
 
     pub(crate) fn stop_read_fd(&self) -> i32 {
-        self.stop_read_fd
+        self.stop_pipe.read.as_raw_fd()
     }
 
     pub(crate) fn winch_read_fd(&self) -> i32 {
-        self.winch_read_fd
+        self.winch_pipe.read.as_raw_fd()
+    }
+
+    pub(crate) fn drain_winch(&self) {
+        drain_pipe(&self.winch_pipe.read);
     }
 
     pub(crate) fn pending_stop_signal(&self) -> Option<i32> {
@@ -906,10 +900,10 @@ impl WatchSignals {
     }
 
     pub(crate) fn drain_stale_stop_wake(&self) -> Option<i32> {
-        drain_fd(self.stop_read_fd);
+        drain_pipe(&self.stop_pipe.read);
         let sig = STOP_SIG.load(Ordering::SeqCst);
         if sig != 0 {
-            rearm_pipe(self.stop_write_fd);
+            rearm_pipe(&self.stop_pipe.write);
             Some(sig)
         } else {
             None
@@ -923,11 +917,11 @@ impl Drop for WatchSignals {
         if let Some(state) = guard.as_mut() {
             state.stop_active = state.stop_active.saturating_sub(1);
             if state.stop_active == 0 {
-                restore_stop_handlers(state, self.stop_read_fd);
+                restore_stop_handlers(state, self.stop_pipe);
             }
             state.winch_active = state.winch_active.saturating_sub(1);
             if state.winch_active == 0 {
-                restore_winch_handler(state, self.winch_read_fd);
+                restore_winch_handler(state, self.winch_pipe);
             }
         }
     }
@@ -1097,7 +1091,7 @@ fn run_interactive_inner(
     };
 
     let child_pid = child.id() as libc::pid_t;
-    let done_pipe = create_nonblocking_pipe();
+    let done_pipe = io::pipe();
 
     let (wait_res, forwarded_sig) = match done_pipe {
         Ok((done_r, done_w)) => {
@@ -1214,7 +1208,7 @@ pub fn run_piped_stdin_interactive(
 
     let child_pid = child.id() as libc::pid_t;
     let stdin_pipe = child.stdin.take();
-    let done_pipe = create_nonblocking_pipe();
+    let done_pipe = io::pipe();
 
     let (wait_res, forwarded_sig, write_err) = match done_pipe {
         Ok((done_r, done_w)) => {
@@ -1223,10 +1217,7 @@ pub fn run_piped_stdin_interactive(
             let (forwarded, write_err) = std::thread::scope(|scope| {
                 let writer = scope.spawn(move || {
                     stdin_pipe
-                        .and_then(|mut stdin| {
-                            use std::io::Write;
-                            stdin.write_all(stdin_data).err()
-                        })
+                        .and_then(|mut stdin| stdin.write_all(stdin_data).err())
                         .filter(|e| e.kind() != io::ErrorKind::BrokenPipe)
                 });
                 let watcher = scope.spawn(move || {
@@ -1253,10 +1244,7 @@ pub fn run_piped_stdin_interactive(
         }
         Err(_) => {
             let write_err = stdin_pipe
-                .and_then(|mut stdin| {
-                    use std::io::Write;
-                    stdin.write_all(stdin_data).err()
-                })
+                .and_then(|mut stdin| stdin.write_all(stdin_data).err())
                 .filter(|e| e.kind() != io::ErrorKind::BrokenPipe);
             (child.wait(), None, write_err)
         }
@@ -1400,7 +1388,7 @@ where
         }
     }
 
-    let done_pipe = create_nonblocking_pipe();
+    let done_pipe = io::pipe();
     let (wait_res, forwarded_sig, timed_out_wait_delay) = match done_pipe {
         Ok((done_r, done_w)) => {
             let done_r_fd = done_r.as_raw_fd();
@@ -1431,33 +1419,29 @@ where
 
                 // Main thread: stream child stdout with 2s WaitDelay after child exit.
                 let mut wait_delay_hit = false;
-                if let Some(stdout_file) = stdout {
+                if let Some(mut stdout_file) = stdout {
                     let stdout_fd = stdout_file.as_raw_fd();
                     let mut buf = [0u8; 8192];
                     let mut exit_deadline: Option<Instant> = None;
                     loop {
                         let mut eof = false;
                         loop {
-                            let n = unsafe {
-                                libc::read(stdout_fd, buf.as_mut_ptr().cast(), buf.len())
-                            };
-                            if n > 0 {
-                                on_stdout(&buf[..n as usize]);
-                                continue;
+                            match stdout_file.read(&mut buf) {
+                                Ok(0) => {
+                                    eof = true;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    on_stdout(&buf[..n]);
+                                    continue;
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                Err(_) => {
+                                    eof = true;
+                                    break;
+                                }
                             }
-                            if n == 0 {
-                                eof = true;
-                                break;
-                            }
-                            let raw = io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                            if raw == libc::EINTR {
-                                continue;
-                            }
-                            if raw == libc::EAGAIN || raw == libc::EWOULDBLOCK {
-                                break;
-                            }
-                            eof = true;
-                            break;
                         }
                         if eof {
                             break;
@@ -1512,7 +1496,6 @@ where
         }
         Err(_) => {
             if let Some(mut stdout_file) = stdout {
-                use std::io::Read;
                 let mut buf = [0u8; 8192];
                 while let Ok(n) = stdout_file.read(&mut buf) {
                     if n == 0 {
@@ -1648,20 +1631,14 @@ mod tests {
         sa.sa_sigaction
     }
 
-    fn fill_nonblocking_pipe(fd: i32) {
+    fn fill_nonblocking_pipe(mut writer: &io::PipeWriter) {
         let chunk = [b'x'; 4096];
         loop {
-            let n = unsafe { libc::write(fd, chunk.as_ptr().cast(), chunk.len()) };
-            if n < 0 {
-                let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                if err == libc::EINTR {
-                    continue;
-                }
-                assert!(
-                    err == libc::EAGAIN || err == libc::EWOULDBLOCK,
-                    "unexpected write error filling pipe: {err}"
-                );
-                break;
+            match writer.write(&chunk) {
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected write error filling pipe: {e}"),
             }
         }
     }
@@ -1673,14 +1650,15 @@ mod tests {
             .unwrap_or_else(|poison| poison.into_inner());
 
         let guard = WatchSignals::install().expect("install watch signals");
-        let stop_wr = STOP_WAKE_WR_FD.load(Ordering::Acquire);
-        let winch_wr = WINCH_WAKE_WR_FD.load(Ordering::Acquire);
-        assert!(stop_wr >= 0 && winch_wr >= 0);
+        assert!(
+            STOP_WAKE_WR_FD.load(Ordering::Acquire) >= 0
+                && WINCH_WAKE_WR_FD.load(Ordering::Acquire) >= 0
+        );
 
         // Fill the stop wake pipe so `libc::write` inside `stop_signal_handler`
         // fails with EAGAIN/EWOULDBLOCK, then verify thread-local `errno` is
         // restored to our sentinel value.
-        fill_nonblocking_pipe(stop_wr);
+        fill_nonblocking_pipe(&guard.stop_pipe.write);
         unsafe {
             *errno_ptr() = libc::EXDEV;
         }
@@ -1694,7 +1672,7 @@ mod tests {
         assert_eq!(guard.pending_stop_signal(), Some(libc::SIGINT));
 
         // Same check for `winch_signal_handler` with a distinct sentinel errno.
-        fill_nonblocking_pipe(winch_wr);
+        fill_nonblocking_pipe(&guard.winch_pipe.write);
         unsafe {
             *errno_ptr() = libc::ENOENT;
         }
@@ -1753,7 +1731,7 @@ mod tests {
         for _ in 0..200 {
             let g_int = InteractiveSignalGuard::install().expect("install interactive");
             let g_watch = WatchSignals::install().expect("install nested watch");
-            assert_eq!(g_int.stop_read_fd, stop_r);
+            assert_eq!(g_int.stop_pipe.read.as_raw_fd(), stop_r);
             assert_eq!(g_watch.stop_read_fd(), stop_r);
             assert_eq!(g_watch.winch_read_fd(), winch_r);
             assert_eq!(query_sigaction(libc::SIGINT), stop_handler_addr);
@@ -1812,8 +1790,8 @@ mod tests {
         // must BOTH wake up when a single SIGTERM is delivered.
         let g1 = InteractiveSignalGuard::install().expect("install g1");
         let g2 = InteractiveSignalGuard::install().expect("install g2");
-        let (done_r1, _done_w1) = create_nonblocking_pipe().expect("pipe 1");
-        let (done_r2, _done_w2) = create_nonblocking_pipe().expect("pipe 2");
+        let (done_r1, _done_w1) = io::pipe().expect("pipe 1");
+        let (done_r2, _done_w2) = io::pipe().expect("pipe 2");
         let ready = Barrier::new(3);
 
         let (r1, r2) = std::thread::scope(|scope| {
@@ -1845,8 +1823,6 @@ mod tests {
 
     #[test]
     fn nonblocking_pipe_raii_closes_descriptors_on_drop_and_panic_unwind() {
-        use std::io::Read;
-
         let poll_ready = |fd: i32, events: libc::c_short| -> libc::c_short {
             let deadline = Instant::now() + Duration::from_secs(1);
             loop {

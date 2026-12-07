@@ -155,7 +155,7 @@ impl<'a> CliContext<'a> {
     }
 
     /// Compute tail ANSI coloring using `NO_COLOR` presence (`ctx.no_color.is_none()`),
-    /// matching Go `streams.color(streams.Out)` and `terminal::color_enabled`.
+    /// matching Go `streams.color(streams.Out)`.
     pub fn stdout_color(&self) -> bool {
         self.stdout_is_tty && self.no_color.is_none() && self.term.as_deref() != Some("dumb")
     }

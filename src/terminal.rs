@@ -1,24 +1,9 @@
 use std::io::Write;
-use std::os::unix::io::AsRawFd;
-
-pub fn is_terminal_fd(fd: i32) -> bool {
-    unsafe { libc::isatty(fd) == 1 }
-}
-
-pub fn is_terminal<T: AsRawFd>(stream: &T) -> bool {
-    is_terminal_fd(stream.as_raw_fd())
-}
 
 pub fn columns_fd(fd: i32) -> usize {
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
     if rc == 0 { ws.ws_col as usize } else { 0 }
-}
-
-pub fn color_enabled(fd: i32) -> bool {
-    let no_color = std::env::var_os("NO_COLOR").is_some();
-    let term_dumb = std::env::var("TERM").ok().as_deref() == Some("dumb");
-    is_terminal_fd(fd) && !no_color && !term_dumb
 }
 
 /// Strip all Unicode control characters (including `\n`, `\t`, `\r`).
