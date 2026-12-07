@@ -1,12 +1,13 @@
+mod common;
+
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
+use common::{PtyOptions, PtySize, make_fifo, open_pty};
 use tempfile::TempDir;
 
 const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
@@ -117,28 +118,13 @@ fn run_tasks_ui_pty(
     extra_env: &[(&str, &str)],
     remove_identity: bool,
 ) -> (i32, String, String) {
-    let mut master_raw: libc::c_int = -1;
-    let mut slave_raw: libc::c_int = -1;
-    let mut ws = libc::winsize {
-        ws_row: 40,
-        ws_col: 120,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master_raw,
-                &mut slave_raw,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut ws,
-            )
-        },
-        0
-    );
-    let mut master_file = fs::File::from(unsafe { OwnedFd::from_raw_fd(master_raw) });
-    let slave_in = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+    let (mut master_file, slave_in) = open_pty(PtyOptions {
+        size: Some(PtySize {
+            rows: 40,
+            cols: 120,
+        }),
+        disable_onlcr: false,
+    });
     let slave_err = slave_in.try_clone().unwrap();
 
     let mut cmd = Command::new(TASKS_BIN);
@@ -210,28 +196,13 @@ fn run_tasks_stdout_pty(
     args: &[&str],
     extra_env: &[(&str, &str)],
 ) -> (i32, String, String) {
-    let mut master_raw: libc::c_int = -1;
-    let mut slave_raw: libc::c_int = -1;
-    let mut ws = libc::winsize {
-        ws_row: 40,
-        ws_col: 120,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master_raw,
-                &mut slave_raw,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut ws,
-            )
-        },
-        0
-    );
-    let mut master_file = fs::File::from(unsafe { OwnedFd::from_raw_fd(master_raw) });
-    let slave_out = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+    let (mut master_file, slave_out) = open_pty(PtyOptions {
+        size: Some(PtySize {
+            rows: 40,
+            cols: 120,
+        }),
+        disable_onlcr: false,
+    });
 
     let mut cmd = Command::new(TASKS_BIN);
     cmd.current_dir(cwd)
@@ -339,9 +310,7 @@ fn test_empty_body_rejection_and_fifo_body_file_across_commands() {
     // FIFO --body-file succeeds on comment and close as well as create.
     for (idx, op) in ["comment", "close"].iter().enumerate() {
         let fifo = home.join(format!("note-{idx}.fifo"));
-        let mut c_fifo = fifo.as_os_str().as_bytes().to_vec();
-        c_fifo.push(0);
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr().cast(), 0o600) }, 0);
+        make_fifo(&fifo);
         let fifo_writer = fifo.clone();
         let payload = format!("FIFO {op} note\n");
         let writer = thread::spawn(move || {
@@ -1448,9 +1417,7 @@ fn test_store_symlinks_large_file_preopen_collision_and_tty_sanitization() {
     let dir = home.join("subdir");
     fs::create_dir(&dir).unwrap();
     let fifo = home.join("art.fifo");
-    let mut c_fifo = fifo.as_os_str().as_bytes().to_vec();
-    c_fifo.push(0);
-    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr().cast(), 0o600) }, 0);
+    make_fifo(&fifo);
 
     for bad in [&symlink, &dangling, &dir, &fifo] {
         let raw = bad.to_str().unwrap();

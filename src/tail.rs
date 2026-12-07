@@ -1095,20 +1095,13 @@ pub fn now_unix_secs() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::symlink;
 
     use serde_json::json;
     use tempfile::TempDir;
 
     use super::*;
-
-    fn make_fifo(path: &Path) {
-        let mut c = path.as_os_str().as_bytes().to_vec();
-        c.push(0);
-        let rc = unsafe { libc::mkfifo(c.as_ptr().cast(), 0o600) };
-        assert_eq!(rc, 0, "mkfifo failed for {}", path.display());
-    }
+    use crate::test_common::make_fifo;
 
     #[test]
     fn render_entry_sanitizes_tool_name_unknown_role_and_tool_call_name() {

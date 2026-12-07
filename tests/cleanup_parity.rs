@@ -1,9 +1,12 @@
+mod common;
+
 use std::fs;
 use std::io::{Cursor, Read};
-use std::os::unix::io::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
+
+use common::{PtyOptions, PtySize, open_pty};
 
 use gix::objs::tree::EntryKind;
 use tasks::cli::workflow::{checkout_use_lock_path, task_lock_path};
@@ -1050,26 +1053,13 @@ fn test_cleanup_apply_real_pty_sanitizes_ansi_escapes_in_labels_and_reasons() {
         ],
     );
 
-    let mut master_raw: libc::c_int = -1;
-    let mut slave_raw: libc::c_int = -1;
-    let mut ws = libc::winsize {
-        ws_row: 24,
-        ws_col: 120,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let rc = unsafe {
-        libc::openpty(
-            &mut master_raw,
-            &mut slave_raw,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut ws,
-        )
-    };
-    assert_eq!(rc, 0);
-    let mut master = fs::File::from(unsafe { OwnedFd::from_raw_fd(master_raw) });
-    let slave = fs::File::from(unsafe { OwnedFd::from_raw_fd(slave_raw) });
+    let (mut master, slave) = open_pty(PtyOptions {
+        size: Some(PtySize {
+            rows: 24,
+            cols: 120,
+        }),
+        disable_onlcr: false,
+    });
 
     let mut child = Command::new(TASKS_BIN)
         .current_dir(&repo_dir)

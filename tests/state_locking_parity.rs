@@ -1,10 +1,13 @@
+mod common;
+
 use std::fs;
 use std::io::Read;
-use std::os::fd::FromRawFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+use common::{PtyOptions, PtySize, open_pty, pty_stdio_all};
 
 use tasks::cli::workflow::{
     TaskSessionRecord, checkout_use_lock_path, run_lock_path, task_lock_path, write_task_session,
@@ -216,43 +219,20 @@ impl TestRepo {
     }
 
     fn run_tasks_in_pty(&self, args: &[&str], extra_env: &[(&str, &str)]) -> (i32, String) {
-        let mut master_fd: libc::c_int = -1;
-        let mut slave_fd: libc::c_int = -1;
-        let mut ws = libc::winsize {
-            ws_row: 24,
-            ws_col: 120,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        let rc = unsafe {
-            libc::openpty(
-                &mut master_fd,
-                &mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut ws,
-            )
-        };
-        assert_eq!(rc, 0, "openpty failed");
-        unsafe {
-            assert_eq!(libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
-            assert_eq!(libc::fcntl(slave_fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
-            let mut tio: libc::termios = std::mem::zeroed();
-            if libc::tcgetattr(slave_fd, &mut tio) == 0 {
-                tio.c_oflag &= !libc::ONLCR;
-                let _ = libc::tcsetattr(slave_fd, libc::TCSANOW, &tio);
-            }
-        }
-        let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
-        let slave_in = unsafe { fs::File::from_raw_fd(slave_fd) };
-        let slave_out = slave_in.try_clone().unwrap();
-        let slave_err = slave_in.try_clone().unwrap();
+        let (mut master, slave) = open_pty(PtyOptions {
+            size: Some(PtySize {
+                rows: 24,
+                cols: 120,
+            }),
+            disable_onlcr: true,
+        });
+        let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
 
         let mut cmd = self.base_cmd(args, extra_env);
         cmd.env("TERM", "xterm-256color")
-            .stdin(Stdio::from(slave_in))
-            .stdout(Stdio::from(slave_out))
-            .stderr(Stdio::from(slave_err));
+            .stdin(slave_in)
+            .stdout(slave_out)
+            .stderr(slave_err);
         let mut child = cmd.spawn().expect("spawn tasks in pty");
         drop(cmd);
 

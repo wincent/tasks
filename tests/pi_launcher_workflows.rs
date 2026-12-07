@@ -1,10 +1,13 @@
+mod common;
+
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+use common::{PtyOptions, PtySize, open_pty, pty_stdio_all};
 
 use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
 use tasks::state::{StateLock, repo_state_dir};
@@ -182,34 +185,14 @@ impl TestEnv {
     }
 
     fn run_tasks_in_pty(&self, args: &[&str], extra_env: &[(&str, &str)]) -> (i32, String) {
-        let mut master_fd: libc::c_int = -1;
-        let mut slave_fd: libc::c_int = -1;
-        let mut ws = libc::winsize {
-            ws_row: 24,
-            ws_col: 120,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        let rc = unsafe {
-            libc::openpty(
-                &mut master_fd,
-                &mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut ws,
-            )
-        };
-        assert_eq!(rc, 0, "openpty failed");
-        unsafe {
-            let mut tio: libc::termios = std::mem::zeroed();
-            if libc::tcgetattr(slave_fd, &mut tio) == 0 {
-                tio.c_oflag &= !libc::ONLCR;
-                let _ = libc::tcsetattr(slave_fd, libc::TCSANOW, &tio);
-            }
-        }
-        let slave_in = unsafe { Stdio::from_raw_fd(libc::dup(slave_fd)) };
-        let slave_out = unsafe { Stdio::from_raw_fd(libc::dup(slave_fd)) };
-        let slave_err = unsafe { Stdio::from_raw_fd(slave_fd) };
+        let (mut master, slave) = open_pty(PtyOptions {
+            size: Some(PtySize {
+                rows: 24,
+                cols: 120,
+            }),
+            disable_onlcr: true,
+        });
+        let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
 
         let mut cmd = self.base_cmd(args, extra_env);
         cmd.stdin(slave_in)
@@ -221,7 +204,6 @@ impl TestEnv {
         let mut child = cmd.spawn().expect("spawn tasks in pty");
         drop(cmd);
 
-        let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
         let reader = std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = master.read_to_end(&mut buf);

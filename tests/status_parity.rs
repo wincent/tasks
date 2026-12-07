@@ -1,12 +1,15 @@
+mod common;
+
 use std::cell::Cell;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::os::unix::fs::symlink;
-use std::os::unix::io::FromRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use common::{PtyOptions, PtySize, open_pty};
 
 use tasks::cli::workflow::{
     HomeAbbreviator, StatusTaskEntry, TaskSessionRecord, WATCH_ENTER, WATCH_IDLE_POLL_INTERVAL,
@@ -221,25 +224,10 @@ fn write_session_fixture(
 }
 
 fn open_pty_pair(cols: u16, rows: u16) -> (fs::File, fs::File) {
-    let mut master: libc::c_int = -1;
-    let mut slave: libc::c_int = -1;
-    let ws = libc::winsize {
-        ws_row: rows,
-        ws_col: cols,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let rc = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &ws as *const libc::winsize as *mut libc::winsize,
-        )
-    };
-    assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
-    unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) }
+    open_pty(PtyOptions {
+        size: Some(PtySize { rows, cols }),
+        disable_onlcr: false,
+    })
 }
 
 #[test]

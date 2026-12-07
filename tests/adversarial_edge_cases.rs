@@ -1,8 +1,12 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use common::make_fifo;
 
 use gix::bstr::ByteSlice;
 use gix::index::entry::Flags;
@@ -188,14 +192,6 @@ fn walk_snapshot(root: &Path, cur: &Path, map: &mut BTreeMap<PathBuf, EntryMeta>
             );
         }
     }
-}
-
-fn make_fifo(path: &Path) {
-    use std::os::unix::ffi::OsStrExt;
-    let mut c = path.as_os_str().as_bytes().to_vec();
-    c.push(0);
-    let rc = unsafe { libc::mkfifo(c.as_ptr().cast(), 0o600) };
-    assert_eq!(rc, 0, "mkfifo failed for {}", path.display());
 }
 
 fn open_default(path: &Path) -> OpenedRepository {

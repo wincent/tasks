@@ -1,13 +1,16 @@
+mod common;
+
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::os::unix::io::FromRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use common::{PtyOptions, PtySize, open_pty};
 
 use tasks::cli::workflow::{
     PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions, TaskSessionRecord, WATCH_ENTER,
@@ -150,33 +153,10 @@ fn set_task_status(repo_dir: &Path, home: &Path, number: usize, status: &str) {
 }
 
 fn open_pty_pair(cols: u16, rows: u16) -> (fs::File, fs::File) {
-    let mut master: libc::c_int = -1;
-    let mut slave: libc::c_int = -1;
-    let ws = libc::winsize {
-        ws_row: rows,
-        ws_col: cols,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let rc = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &ws as *const libc::winsize as *mut libc::winsize,
-        )
-    };
-    assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
-    for fd in [master, slave] {
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-            }
-        }
-    }
-    unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) }
+    open_pty(PtyOptions {
+        size: Some(PtySize { rows, cols }),
+        disable_onlcr: false,
+    })
 }
 
 fn write_executable(path: &Path, script: &str) {

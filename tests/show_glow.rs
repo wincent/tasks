@@ -1,12 +1,14 @@
+mod common;
+
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::{FromRawFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 
+use common::{PtyOptions, PtySize, open_pty};
 use tempfile::TempDir;
 
 const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
@@ -100,28 +102,13 @@ fn run_tasks_in_pty_status(
     extra_env: &[(&str, &str)],
     args: &[&str],
 ) -> (std::process::ExitStatus, String, String) {
-    let mut master_raw: libc::c_int = -1;
-    let mut slave_raw: libc::c_int = -1;
-    let mut ws = libc::winsize {
-        ws_row: 40,
-        ws_col: 120,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let rc = unsafe {
-        libc::openpty(
-            &mut master_raw,
-            &mut slave_raw,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut ws,
-        )
-    };
-    assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
-
-    let master_fd = unsafe { OwnedFd::from_raw_fd(master_raw) };
-    let slave_fd = unsafe { OwnedFd::from_raw_fd(slave_raw) };
-    let mut master_file = fs::File::from(master_fd);
+    let (mut master_file, slave_file) = open_pty(PtyOptions {
+        size: Some(PtySize {
+            rows: 40,
+            cols: 120,
+        }),
+        disable_onlcr: false,
+    });
 
     let mut cmd = Command::new(TASKS_BIN);
     cmd.current_dir(cwd)
@@ -135,7 +122,7 @@ fn run_tasks_in_pty_status(
         .env_remove("GIT_CONFIG_PARAMETERS")
         .env_remove("GIT_CONFIG_COUNT")
         .stdin(Stdio::null())
-        .stdout(Stdio::from(slave_fd))
+        .stdout(Stdio::from(slave_file))
         .stderr(Stdio::piped())
         .args(args);
     for (k, v) in extra_env {
@@ -359,29 +346,13 @@ exec sleep 10
         );
         let path_env = format!("{}:/usr/bin:/bin", tools.path().display());
 
-        let mut master_raw: libc::c_int = -1;
-        let mut slave_raw: libc::c_int = -1;
-        let mut ws = libc::winsize {
-            ws_row: 40,
-            ws_col: 120,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master_raw,
-                    &mut slave_raw,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    &mut ws,
-                )
-            },
-            0
-        );
-        let master_fd = unsafe { OwnedFd::from_raw_fd(master_raw) };
-        let slave_fd = unsafe { OwnedFd::from_raw_fd(slave_raw) };
-        let mut master_file = fs::File::from(master_fd);
+        let (mut master_file, slave_file) = open_pty(PtyOptions {
+            size: Some(PtySize {
+                rows: 40,
+                cols: 120,
+            }),
+            disable_onlcr: false,
+        });
 
         let mut cmd = Command::new(TASKS_BIN);
         cmd.current_dir(repo.path())
@@ -396,7 +367,7 @@ exec sleep 10
             .env_remove("GIT_CONFIG_PARAMETERS")
             .env_remove("GIT_CONFIG_COUNT")
             .stdin(Stdio::null())
-            .stdout(Stdio::from(slave_fd))
+            .stdout(Stdio::from(slave_file))
             .stderr(Stdio::piped())
             .args(["show", "1"]);
 
