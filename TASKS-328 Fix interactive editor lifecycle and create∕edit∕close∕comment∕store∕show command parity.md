@@ -1,6 +1,6 @@
 # TASKS-328: Fix interactive editor lifecycle and create/edit/close/comment/store/show command parity
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -39,3 +39,7 @@ Fix all command-level workflow and interactive editor regressions across `create
 
 - Run `bin/test`, `bin/vet`, and `bin/check-format`.
 - Add integration tests covering empty bodies, FIFO `--body-file`, editor stdout-to-stderr redirection, draft retention on commit failure, identity/dirty preflight before editor, concurrent edit while `comment`/`close` editor is open, `comment` succeeding while task lock is held, archived rejection across `edit`/`close`/`comment`/`store`, conflict-marker rejection in `close`/`comment`, `edit` self-heal & reserved `Topic: task/` & no-op dirty check, `store` symlink rejection / >16 MiB file / pre-open collision report / TTY control sanitization, and relative-`PATH` `glow` refusal.
+
+## Merged (2026-12-07T12:34:59Z)
+
+Merged into `rust` at `ca93c1f2369244ab3c98016707f2038531c0bbbc`.
