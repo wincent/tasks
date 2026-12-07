@@ -335,6 +335,12 @@ pub fn run_cli(argv: &[String], ctx: &mut CliContext<'_>) -> i32 {
 
 fn reraise_signal(sig: i32) -> i32 {
     if sig > 0 {
+        // SAFETY: `sig > 0` is the interrupting signal number. Both
+        // `libc::sigaction` and `libc::sigset_t` are plain C POD structs where
+        // all-zero bits are valid prior to `sigemptyset`/`sigaddset`, all
+        // pointer arguments point to live stack locals or NULL, and restoring
+        // `SIG_DFL`, unblocking `sig`, and calling `raise(sig)` intentionally
+        // terminates the process with the original signal.
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = libc::SIG_DFL;

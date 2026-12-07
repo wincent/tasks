@@ -127,9 +127,12 @@ struct PreparedExec {
 // SAFETY: `PreparedExec` owns all backing `CString` heap allocations
 // (`_argv_cs`, `_env_cs`) and never mutates or reallocates them after
 // construction. `argv_ptrs` and `env_ptrs` contain only pointers into those
-// immutable heap allocations plus trailing NULL terminators, so moving or
-// sharing `PreparedExec` across threads preserves validity of every pointer.
+// immutable heap allocations plus trailing NULL terminators, so moving
+// `PreparedExec` across threads preserves validity of every pointer.
 unsafe impl Send for PreparedExec {}
+// SAFETY: `PreparedExec` provides only shared read-only access to its
+// immutable `CString` heap buffers and pointer tables, with no interior
+// mutability, so sharing `&PreparedExec` across threads is sound.
 unsafe impl Sync for PreparedExec {}
 
 impl PreparedExec {
@@ -152,6 +155,10 @@ impl PreparedExec {
     /// `Command::pre_exec`), as `execve` replaces the current process image.
     /// Async-signal-safe: performs only pointer reads and the `execve` syscall.
     unsafe fn execve(&self) -> io::Error {
+        // SAFETY: `self` owns live NUL-terminated `CString`s for `exec_path`,
+        // `_argv_cs`, and `_env_cs`, and `argv_ptrs`/`env_ptrs` are valid
+        // NULL-terminated arrays of pointers into those buffers. Caller upholds
+        // the `# Safety` contract that this runs only in a forked child.
         unsafe {
             libc::execve(self.exec_path_ptr(), self.argv_ptr(), self.env_ptr());
         }
@@ -170,6 +177,8 @@ fn is_executable_regular_file(path: &Path) -> Result<bool, bool> {
         return Ok(false);
     };
     if meta.permissions().mode() & 0o111 != 0
+        // SAFETY: `c_path` is a live, NUL-terminated `CString` valid for the
+        // duration of `access`.
         && unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } == 0
     {
         Ok(true)
@@ -303,9 +312,21 @@ fn prepare_exec(
 
 /// Reset SIGINT, SIGTERM, and SIGPIPE to default dispositions and unblock
 /// SIGINT/SIGTERM in the child before `execve`. Async-signal-safe.
+///
+/// # Safety
+/// Must only be called in a forked child process prior to `execve` (such as
+/// inside `Command::pre_exec`), where resetting process signal dispositions
+/// and unblocking signals will not disturb the parent's signal handlers or
+/// other threads.
 unsafe fn reset_child_signals() {
+    // SAFETY: `libc::sigaction` is a plain C POD struct where all-zero bits
+    // are valid prior to initialization with `sigemptyset`.
     let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
     sa.sa_sigaction = libc::SIG_DFL;
+    // SAFETY: Caller guarantees this runs in a forked child before `execve`.
+    // Every call here is async-signal-safe, `sa` and `set` are valid stack
+    // POD structs initialized via `zeroed`/`sigemptyset`, and old-action /
+    // old-mask out-pointers are NULL.
     unsafe {
         libc::sigemptyset(&mut sa.sa_mask);
         libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
@@ -505,6 +526,11 @@ pub fn run_captured(
     }
 }
 
+/// Return a pointer to the calling thread's thread-local `errno`.
+///
+/// # Safety
+/// Callers must only dereference the returned pointer on the same thread that
+/// called `errno_ptr`, without creating overlapping Rust references to `errno`.
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
@@ -515,15 +541,29 @@ pub fn run_captured(
 ))]
 #[inline]
 unsafe fn errno_ptr() -> *mut libc::c_int {
+    // SAFETY: `libc::__error` is async-signal-safe and always returns a valid,
+    // aligned pointer to the calling thread's thread-local `errno`.
     unsafe { libc::__error() }
 }
 
+/// Return a pointer to the calling thread's thread-local `errno`.
+///
+/// # Safety
+/// Callers must only dereference the returned pointer on the same thread that
+/// called `errno_ptr`, without creating overlapping Rust references to `errno`.
 #[cfg(any(target_os = "linux", target_os = "hurd", target_os = "redox"))]
 #[inline]
 unsafe fn errno_ptr() -> *mut libc::c_int {
+    // SAFETY: `libc::__errno_location` is async-signal-safe and always returns
+    // a valid, aligned pointer to the calling thread's thread-local `errno`.
     unsafe { libc::__errno_location() }
 }
 
+/// Return a pointer to the calling thread's thread-local `errno`.
+///
+/// # Safety
+/// Callers must only dereference the returned pointer on the same thread that
+/// called `errno_ptr`, without creating overlapping Rust references to `errno`.
 #[cfg(any(
     target_os = "android",
     target_os = "netbsd",
@@ -532,12 +572,21 @@ unsafe fn errno_ptr() -> *mut libc::c_int {
 ))]
 #[inline]
 unsafe fn errno_ptr() -> *mut libc::c_int {
+    // SAFETY: `libc::__errno` is async-signal-safe and always returns a valid,
+    // aligned pointer to the calling thread's thread-local `errno`.
     unsafe { libc::__errno() }
 }
 
+/// Return a pointer to the calling thread's thread-local `errno`.
+///
+/// # Safety
+/// Callers must only dereference the returned pointer on the same thread that
+/// called `errno_ptr`, without creating overlapping Rust references to `errno`.
 #[cfg(any(target_os = "solaris", target_os = "illumos"))]
 #[inline]
 unsafe fn errno_ptr() -> *mut libc::c_int {
+    // SAFETY: `libc::___errno` is async-signal-safe and always returns a
+    // valid, aligned pointer to the calling thread's thread-local `errno`.
     unsafe { libc::___errno() }
 }
 
@@ -549,9 +598,17 @@ struct ErrnoGuard {
 }
 
 impl ErrnoGuard {
+    /// Capture the calling thread's current `errno` to restore it on drop.
+    ///
+    /// # Safety
+    /// Must be called and dropped on the same thread (enforced by `!Send` on
+    /// `ErrnoGuard`), with no overlapping Rust references aliasing `errno`.
     #[inline]
     unsafe fn save() -> Self {
+        // SAFETY: `ErrnoGuard` is `!Send`, so `ptr` is only dereferenced on
+        // this same thread without aliasing Rust references.
         let ptr = unsafe { errno_ptr() };
+        // SAFETY: `ptr` points to this thread's live, aligned `errno` slot.
         let saved = unsafe { *ptr };
         Self { ptr, saved }
     }
@@ -560,6 +617,9 @@ impl ErrnoGuard {
 impl Drop for ErrnoGuard {
     #[inline]
     fn drop(&mut self) {
+        // SAFETY: `self.ptr` is the live, aligned thread-local `errno` pointer
+        // captured on this same thread (`ErrnoGuard` is `!Send`), with no
+        // aliasing Rust references.
         unsafe {
             *self.ptr = self.saved;
         }
@@ -569,6 +629,9 @@ impl Drop for ErrnoGuard {
 fn create_nonblocking_pipe() -> io::Result<(io::PipeReader, io::PipeWriter)> {
     let (reader, writer) = io::pipe()?;
     for fd in [reader.as_raw_fd(), writer.as_raw_fd()] {
+        // SAFETY: `fd` belongs to the freshly created live `PipeReader` or
+        // `PipeWriter` owned by this function, and `F_GETFL`/`F_SETFL` take no
+        // pointer arguments.
         unsafe {
             let flags = libc::fcntl(fd, libc::F_GETFL);
             if flags < 0 {
@@ -615,11 +678,17 @@ struct SignalHandlerState {
 static SIGNAL_STATE: Mutex<Option<SignalHandlerState>> = Mutex::new(None);
 
 extern "C" fn stop_signal_handler(sig: libc::c_int) {
+    // SAFETY: Runs on the interrupted thread and drops before returning;
+    // `ErrnoGuard` is `!Send` and uses only async-signal-safe operations.
     let _errno = unsafe { ErrnoGuard::save() };
     let _ = STOP_SIG.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
     let fd = STOP_WAKE_WR_FD.load(Ordering::Acquire);
     if fd >= 0 {
         let byte = 1u8;
+        // SAFETY: `fd >= 0` was published via `Release` from the
+        // process-lifetime `STOP_PIPE` whose write end is never closed (so
+        // `fd` cannot be closed or reused concurrently), `&byte` points to 1
+        // initialized stack byte, and `write` is async-signal-safe.
         unsafe {
             let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
         }
@@ -627,11 +696,17 @@ extern "C" fn stop_signal_handler(sig: libc::c_int) {
 }
 
 extern "C" fn winch_signal_handler(_sig: libc::c_int) {
+    // SAFETY: Runs on the interrupted thread and drops before returning;
+    // `ErrnoGuard` is `!Send` and uses only async-signal-safe operations.
     let _errno = unsafe { ErrnoGuard::save() };
     WINCH_GEN.fetch_add(1, Ordering::AcqRel);
     let fd = WINCH_WAKE_WR_FD.load(Ordering::Acquire);
     if fd >= 0 {
         let byte = 2u8;
+        // SAFETY: `fd >= 0` was published via `Release` from the
+        // process-lifetime `WINCH_PIPE` whose write end is never closed (so
+        // `fd` cannot be closed or reused concurrently), `&byte` points to 1
+        // initialized stack byte, and `write` is async-signal-safe.
         unsafe {
             let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
         }
@@ -685,8 +760,14 @@ fn install_stop_handlers(
 ) -> io::Result<()> {
     STOP_SIG.store(0, Ordering::SeqCst);
     drain_pipe(&stop_pipe.read);
+    // SAFETY: `libc::sigaction` is a plain C POD struct where all-zero bits
+    // are valid prior to initialization with `sigemptyset`.
     let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
     sa.sa_sigaction = stop_signal_handler as *const () as usize;
+    // SAFETY: Caller holds `SIGNAL_STATE`, `stop_signal_handler` is an
+    // async-signal-safe `extern "C"` function matching POSIX `sa_handler`, and
+    // `&sa`, `&mut state.old_int`, and `&mut state.old_term` are valid,
+    // aligned, non-aliasing references.
     unsafe {
         libc::sigemptyset(&mut sa.sa_mask);
         if libc::sigaction(libc::SIGINT, &sa, &mut state.old_int) != 0 {
@@ -702,6 +783,8 @@ fn install_stop_handlers(
 }
 
 fn restore_stop_handlers(state: &SignalHandlerState, stop_pipe: &'static SelfPipe) {
+    // SAFETY: Caller holds `SIGNAL_STATE`, and `state.old_int` / `state.old_term`
+    // hold valid dispositions previously populated by `sigaction`.
     unsafe {
         libc::sigaction(libc::SIGINT, &state.old_int, std::ptr::null_mut());
         libc::sigaction(libc::SIGTERM, &state.old_term, std::ptr::null_mut());
@@ -715,8 +798,14 @@ fn install_winch_handler(
     winch_pipe: &'static SelfPipe,
 ) -> io::Result<()> {
     drain_pipe(&winch_pipe.read);
+    // SAFETY: `libc::sigaction` is a plain C POD struct where all-zero bits
+    // are valid prior to initialization with `sigemptyset`.
     let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
     sa.sa_sigaction = winch_signal_handler as *const () as usize;
+    // SAFETY: Caller holds `SIGNAL_STATE`, `winch_signal_handler` is an
+    // async-signal-safe `extern "C"` function matching POSIX `sa_handler`, and
+    // `&sa` / `&mut state.old_winch` are valid, aligned, non-aliasing
+    // references.
     unsafe {
         libc::sigemptyset(&mut sa.sa_mask);
         if libc::sigaction(libc::SIGWINCH, &sa, &mut state.old_winch) != 0 {
@@ -727,6 +816,8 @@ fn install_winch_handler(
 }
 
 fn restore_winch_handler(state: &SignalHandlerState, winch_pipe: &'static SelfPipe) {
+    // SAFETY: Caller holds `SIGNAL_STATE` and `state.old_winch` holds a valid
+    // disposition previously populated by `sigaction`.
     unsafe {
         libc::sigaction(libc::SIGWINCH, &state.old_winch, std::ptr::null_mut());
     }
@@ -743,8 +834,14 @@ fn init_signal_state(slot: &mut Option<SignalHandlerState>) -> &mut SignalHandle
     slot.get_or_insert_with(|| SignalHandlerState {
         stop_active: 0,
         winch_active: 0,
+        // SAFETY: `libc::sigaction` is a plain C POD struct where all-zero
+        // bits are valid as an initial placeholder before `sigaction` writes it.
         old_int: unsafe { std::mem::zeroed() },
+        // SAFETY: `libc::sigaction` is a plain C POD struct where all-zero
+        // bits are valid as an initial placeholder before `sigaction` writes it.
         old_term: unsafe { std::mem::zeroed() },
+        // SAFETY: `libc::sigaction` is a plain C POD struct where all-zero
+        // bits are valid as an initial placeholder before `sigaction` writes it.
         old_winch: unsafe { std::mem::zeroed() },
     })
 }
@@ -801,6 +898,10 @@ impl InteractiveSignalGuard {
                     revents: 0,
                 },
             ];
+            // SAFETY: `pfds` is a valid 2-element `libc::pollfd` array
+            // matching `nfds = 2`; `stop_pipe.read` is a process-lifetime open
+            // descriptor and `done_fd` stays open across the caller's scoped
+            // wait.
             let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
             if rc < 0 {
                 if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
@@ -929,7 +1030,12 @@ impl Drop for WatchSignals {
 
 pub(crate) fn wait_child_nowait(child_pid: libc::pid_t) {
     loop {
+        // SAFETY: `libc::siginfo_t` is a plain C POD struct where all-zero
+        // bits are valid prior to initialization by `waitid`.
         let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `&mut siginfo` is a valid, aligned writable `libc::siginfo_t`
+        // buffer, and `WNOWAIT` leaves `child_pid` unreaped so the caller can
+        // later reap it with `child.wait()`.
         let rc = unsafe {
             libc::waitid(
                 libc::P_PID,
@@ -976,6 +1082,9 @@ fn poll_done_or_timeout(done_fd: i32, grace: Duration) -> bool {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: `&mut pfd` points to a single initialized `libc::pollfd`
+        // matching `nfds = 1`, and `done_fd` remains open across the caller's
+        // scoped wait.
         let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
         if rc > 0 {
             return true;
@@ -1102,10 +1211,17 @@ fn run_interactive_inner(
                     let sig = signal_guard_ref.wait_for_stop_or_done(done_r_fd)?;
                     // Forward the received signal to the child and escalate to
                     // SIGKILL after 1s if it has not exited.
+                    // SAFETY: `child_pid` is our direct child; the outer thread
+                    // waits via `wait_child_nowait` (`WNOWAIT`) and only calls
+                    // `child.wait()` after `watcher` joins, so `child_pid`
+                    // cannot be reaped or reused while `watcher` signals it.
                     unsafe {
                         libc::kill(child_pid, sig);
                     }
                     if !poll_done_or_timeout(done_r_fd, Duration::from_secs(1)) {
+                        // SAFETY: Same non-reaped PID guarantee as above;
+                        // `child.wait()` does not run until after `watcher`
+                        // joins.
                         unsafe {
                             libc::kill(child_pid, libc::SIGKILL);
                         }
@@ -1181,6 +1297,9 @@ pub fn run_piped_stdin_interactive(
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    // SAFETY: Runs in the forked child before `execve` and only calls
+    // `reset_child_signals()`, which performs async-signal-safe `sigaction`
+    // and `sigprocmask` calls.
     unsafe {
         cmd.pre_exec(|| {
             reset_child_signals();
@@ -1222,10 +1341,17 @@ pub fn run_piped_stdin_interactive(
                 });
                 let watcher = scope.spawn(move || {
                     let sig = signal_guard_ref.wait_for_stop_or_done(done_r_fd)?;
+                    // SAFETY: `child_pid` is our direct child; the outer thread
+                    // waits via `wait_child_nowait` (`WNOWAIT`) and only calls
+                    // `child.wait()` after `watcher` joins, so `child_pid`
+                    // cannot be reaped or reused while `watcher` signals it.
                     unsafe {
                         libc::kill(child_pid, sig);
                     }
                     if !poll_done_or_timeout(done_r_fd, Duration::from_secs(1)) {
+                        // SAFETY: Same non-reaped PID guarantee as above;
+                        // `child.wait()` does not run until after `watcher`
+                        // joins.
                         unsafe {
                             libc::kill(child_pid, libc::SIGKILL);
                         }
@@ -1380,6 +1506,8 @@ where
     let child_pid = child.id() as libc::pid_t;
     let stdout = child.stdout.take();
     if let Some(ref s) = stdout {
+        // SAFETY: `s` is the live owned `ChildStdout` descriptor and
+        // `F_GETFL`/`F_SETFL` take no pointer arguments.
         unsafe {
             let flags = libc::fcntl(s.as_raw_fd(), libc::F_GETFL);
             if flags >= 0 {
@@ -1405,12 +1533,20 @@ where
                 // `-child_pid` with 1s grace period before SIGKILL.
                 let watcher = scope.spawn(move || {
                     let sig = signal_guard_ref.wait_for_stop_or_done(done_r_fd)?;
+                    // SAFETY: The child was spawned with `new_session: true`
+                    // (`setsid()`), placing it in its own process group
+                    // `pgid == child_pid`. `reaper_waiter` uses
+                    // `wait_child_nowait` (`WNOWAIT`) and `child.wait()` only
+                    // runs after `watcher` joins, so `child_pid` cannot be
+                    // reaped or reused during signaling.
                     unsafe {
                         libc::kill(-child_pid, sig);
                     }
                     let _ = poll_done_or_timeout(done_r_fd, Duration::from_secs(1));
                     // Always follow up with SIGKILL on the process group so no
                     // orphaned tools survive cancellation (matching Go process.go).
+                    // SAFETY: Same non-reaped process-group leader guarantee
+                    // as above; `child.wait()` only runs after `watcher` joins.
                     unsafe {
                         libc::kill(-child_pid, libc::SIGKILL);
                     }
@@ -1469,6 +1605,8 @@ where
                             },
                         ];
                         let nfds = if exit_deadline.is_some() { 1 } else { 2 };
+                        // SAFETY: `pfds` is a valid 2-element `libc::pollfd`
+                        // array and `nfds` is `1` or `2` (`<= pfds.len()`).
                         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
                         if rc < 0 {
                             if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
@@ -1516,6 +1654,9 @@ where
     }
 
     if child_pid > 1 {
+        // SAFETY: `child_pid > 1` was spawned in its own session (`pgid ==
+        // child_pid`), and signal `0` only checks whether any process remains
+        // in that group without delivering a signal.
         let rc = unsafe { libc::kill(-child_pid, 0) };
         if rc == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
             return GroupPipedOutcome::GroupStillRunning;
@@ -1623,11 +1764,13 @@ mod tests {
     use std::sync::{Arc, Barrier};
 
     fn query_sigaction(sig: i32) -> usize {
+        // SAFETY: `libc::sigaction` is a plain C POD struct where all-zero
+        // bits are valid prior to initialization by `sigaction`.
         let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
-        assert_eq!(
-            unsafe { libc::sigaction(sig, std::ptr::null(), &mut sa) },
-            0
-        );
+        // SAFETY: Passing NULL for `act` only queries the current disposition
+        // into the live, aligned stack struct `&mut sa`.
+        let rc = unsafe { libc::sigaction(sig, std::ptr::null(), &mut sa) };
+        assert_eq!(rc, 0);
         sa.sa_sigaction
     }
 
@@ -1659,10 +1802,16 @@ mod tests {
         // fails with EAGAIN/EWOULDBLOCK, then verify thread-local `errno` is
         // restored to our sentinel value.
         fill_nonblocking_pipe(&guard.stop_pipe.write);
+        // SAFETY: `errno_ptr()` returns this thread's live, aligned `errno`
+        // slot, accessed exclusively on the current thread.
         unsafe {
             *errno_ptr() = libc::EXDEV;
         }
+        // SAFETY: `SIGNAL_TEST_LOCK` is held and `guard` has installed
+        // `stop_signal_handler` for `SIGINT`.
         assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        // SAFETY: `errno_ptr()` returns this thread's live, aligned `errno`
+        // slot, accessed exclusively on the current thread.
         let after_stop = unsafe { *errno_ptr() };
         assert_eq!(
             after_stop,
@@ -1673,10 +1822,16 @@ mod tests {
 
         // Same check for `winch_signal_handler` with a distinct sentinel errno.
         fill_nonblocking_pipe(&guard.winch_pipe.write);
+        // SAFETY: `errno_ptr()` returns this thread's live, aligned `errno`
+        // slot, accessed exclusively on the current thread.
         unsafe {
             *errno_ptr() = libc::ENOENT;
         }
+        // SAFETY: `SIGNAL_TEST_LOCK` is held and `guard` has installed
+        // `winch_signal_handler` for `SIGWINCH`.
         assert_eq!(unsafe { libc::raise(libc::SIGWINCH) }, 0);
+        // SAFETY: `errno_ptr()` returns this thread's live, aligned `errno`
+        // slot, accessed exclusively on the current thread.
         let after_winch = unsafe { *errno_ptr() };
         assert_eq!(
             after_winch,
@@ -1705,8 +1860,11 @@ mod tests {
         let winch_w = WINCH_WAKE_WR_FD.load(Ordering::Acquire);
 
         for fd in [stop_r, stop_w, winch_r, winch_w] {
+            // SAFETY: Each `fd` belongs to a process-lifetime `SelfPipe` that
+            // is never closed, and `F_GETFD`/`F_GETFL` take no pointer args.
             let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
             assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0);
+            // SAFETY: Same live process-lifetime pipe descriptor as above.
             let fl_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
             assert!(fl_flags >= 0 && (fl_flags & libc::O_NONBLOCK) != 0);
         }
@@ -1720,6 +1878,8 @@ mod tests {
         // in-flight signal handler can never race into a reused FD.
         for fd in [stop_r, stop_w, winch_r, winch_w] {
             assert!(
+                // SAFETY: `F_GETFD` takes no pointer arguments and probes
+                // whether the process-lifetime self-pipe descriptor stays open.
                 unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0,
                 "self-pipe fd {fd} was closed on Drop"
             );
@@ -1806,6 +1966,8 @@ mod tests {
 
             ready.wait();
             std::thread::sleep(Duration::from_millis(20));
+            // SAFETY: `SIGNAL_TEST_LOCK` is held and `g1`/`g2` have installed
+            // `stop_signal_handler` for `SIGTERM`.
             assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
 
             (h1.join().unwrap(), h2.join().unwrap())
@@ -1835,6 +1997,8 @@ mod tests {
                     events,
                     revents: 0,
                 };
+                // SAFETY: `&mut pfd` points to a single initialized
+                // `libc::pollfd` matching `nfds = 1` for a live test pipe fd.
                 let rc = unsafe { libc::poll(&mut pfd, 1, rem) };
                 if rc > 0 {
                     return pfd.revents;
@@ -1901,23 +2065,29 @@ mod tests {
             prepare_exec(&args, None, Some(&base_env), &extra_env).expect("prepare_exec");
 
         type ExecSnapshotFn = Box<dyn FnMut() -> (String, Vec<String>, Vec<String>) + Send + Sync>;
-        let closure: ExecSnapshotFn = Box::new(move || unsafe {
-            let exec_path = CStr::from_ptr(prepared.exec_path_ptr())
-                .to_string_lossy()
-                .into_owned();
-            let mut argv = Vec::new();
-            let mut p = prepared.argv_ptr();
-            while !(*p).is_null() {
-                argv.push(CStr::from_ptr(*p).to_string_lossy().into_owned());
-                p = p.add(1);
+        let closure: ExecSnapshotFn = Box::new(move || {
+            // SAFETY: `prepared` is owned by this closure and keeps all backing
+            // NUL-terminated `CString` buffers alive; `argv_ptr()` and
+            // `env_ptr()` are NULL-terminated arrays of valid pointers into
+            // those buffers.
+            unsafe {
+                let exec_path = CStr::from_ptr(prepared.exec_path_ptr())
+                    .to_string_lossy()
+                    .into_owned();
+                let mut argv = Vec::new();
+                let mut p = prepared.argv_ptr();
+                while !(*p).is_null() {
+                    argv.push(CStr::from_ptr(*p).to_string_lossy().into_owned());
+                    p = p.add(1);
+                }
+                let mut envp = Vec::new();
+                let mut e = prepared.env_ptr();
+                while !(*e).is_null() {
+                    envp.push(CStr::from_ptr(*e).to_string_lossy().into_owned());
+                    e = e.add(1);
+                }
+                (exec_path, argv, envp)
             }
-            let mut envp = Vec::new();
-            let mut e = prepared.env_ptr();
-            while !(*e).is_null() {
-                envp.push(CStr::from_ptr(*e).to_string_lossy().into_owned());
-                e = e.add(1);
-            }
-            (exec_path, argv, envp)
         });
 
         let (exec_path, argv, envp) = std::thread::spawn(closure).join().unwrap();

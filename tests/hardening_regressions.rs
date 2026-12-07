@@ -285,6 +285,7 @@ echo 'Good "git" signature for alice@example.invalid with ED25519 key SHA256:abc
     );
 
     // 5. EACCES on revocationFile parent directory MUST fail closed (when non-root).
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
     if unsafe { libc::geteuid() } != 0 {
         let locked_dir = tmp.path().join("locked-rev-dir");
         fs::create_dir(&locked_dir).unwrap();

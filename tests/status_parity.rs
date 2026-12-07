@@ -1176,6 +1176,9 @@ fn test_status_watch_validation_and_real_pty_sigint_clean_exit() {
                             let s = String::from_utf8_lossy(&captured);
                             if s.contains("\x1b[?2026l") {
                                 sent_sigint = true;
+                                // SAFETY: `child_pid` is our direct child,
+                                // still running until `child.wait()` after
+                                // this thread's signal terminates it.
                                 unsafe {
                                     libc::kill(child_pid, libc::SIGINT);
                                 }
@@ -1186,6 +1189,8 @@ fn test_status_watch_validation_and_real_pty_sigint_clean_exit() {
                     Err(_) => break,
                 }
                 if Instant::now() > deadline {
+                    // SAFETY: `child_pid` is our direct child, still running
+                    // on timeout and terminated before `child.wait()`.
                     unsafe {
                         libc::kill(child_pid, libc::SIGKILL);
                     }

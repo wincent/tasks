@@ -33,3 +33,4 @@ strip = "symbols"
 
 [lints.clippy]
 collapsible_if = "allow"
+undocumented_unsafe_blocks = "warn"

@@ -2191,6 +2191,9 @@ impl DetachedReadyReporter {
         if fd < 3 {
             return Err(format!("invalid --ready-fd value: {fd}"));
         }
+        // SAFETY: `fd >= 3`, and `F_GETFD`/`F_SETFD` take no pointer
+        // arguments. If `fd` is not open, `F_GETFD` fails closed (`EBADF`); if
+        // open, the caller guarantees exclusive ownership under `# Safety`.
         unsafe {
             let flags = libc::fcntl(fd, libc::F_GETFD);
             if flags < 0 {
@@ -2206,6 +2209,9 @@ impl DetachedReadyReporter {
                 ));
             }
         }
+        // SAFETY: `fcntl(F_GETFD)` confirmed `fd >= 3` is an open descriptor,
+        // and the caller guarantees exclusive ownership under `# Safety`,
+        // transferring sole ownership to `file`.
         let file = unsafe { fs::File::from_raw_fd(fd) };
         if let Err(e) = file.metadata() {
             return Err(format!("invalid readiness descriptor: {e}"));
@@ -2270,6 +2276,9 @@ impl DetachedRuntime {
         let file = open_regular_truncate(path, 0o600)
             .map_err(|e| format!("open run log {}: {e}", path.display()))?;
         if self.redirect_fd2 {
+            // SAFETY: `file` is a live owned log descriptor and `STDERR_FILENO`
+            // is the standard error descriptor slot; `dup2` takes no pointers
+            // and leaves `file` valid and owned by `self`.
             let rc = unsafe { libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO) };
             if rc < 0 {
                 return Err(format!(
@@ -2410,6 +2419,8 @@ fn wait_child_exit_code(child: &mut Child) -> (i32, Option<String>) {
 
 fn terminate_startup_child(child: &mut Child) {
     let pgid = -(child.id() as libc::pid_t);
+    // SAFETY: `child` was spawned with `setsid()` (`pgid == child.id()`) and
+    // has not yet been reaped, so its PID/PGID cannot have been reused.
     unsafe {
         libc::kill(pgid, libc::SIGTERM);
     }
@@ -2425,6 +2436,8 @@ fn terminate_startup_child(child: &mut Child) {
             }
         }
     }
+    // SAFETY: `try_wait()` only returned `Ok(None)` above, so `child` is still
+    // unreaped and its PID/PGID cannot have been reused before `child.wait()`.
     unsafe {
         libc::kill(pgid, libc::SIGKILL);
     }
@@ -2488,6 +2501,12 @@ fn start_detached_worker(
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::null());
 
+    // SAFETY: Runs in the forked child before `execve` and only invokes
+    // async-signal-safe libc calls (`setsid`, `fcntl`, `sigemptyset`,
+    // `sigaddset`, `sigaction`, `sigprocmask`). `write_raw` is the live write
+    // end of `write_pipe` (kept open in the parent until after `spawn()`), and
+    // `sa`/`set` are stack C POD structs where zeroing before `sigemptyset` is
+    // valid.
     unsafe {
         cmd.pre_exec(move || {
             if libc::setsid() == -1 {
@@ -2527,6 +2546,8 @@ fn start_detached_worker(
     if let Some(guard) = signals {
         let read_raw = read_pipe.as_raw_fd();
         let sig_r = guard.stop_read_fd();
+        // SAFETY: `read_raw` belongs to the live owned `read_pipe` and
+        // `F_GETFL`/`F_SETFL` take no pointer arguments.
         unsafe {
             let flags = libc::fcntl(read_raw, libc::F_GETFL);
             if flags >= 0 {
@@ -2552,6 +2573,9 @@ fn start_detached_worker(
                     revents: 0,
                 },
             ];
+            // SAFETY: `pfds` is a valid 2-element `libc::pollfd` array
+            // matching `nfds = 2`; `read_raw` is owned by `read_pipe` and
+            // `sig_r` is a process-lifetime self-pipe descriptor.
             let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
             if rc < 0 {
                 if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
@@ -2818,6 +2842,9 @@ pub fn launch_background_run(
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::null());
+    // SAFETY: Runs in the forked child before `execve` and only calls
+    // `setsid()`, which is async-signal-safe and detaches the worker into its
+    // own session and process group.
     unsafe {
         cmd.pre_exec(|| {
             if libc::setsid() == -1 {
@@ -3056,6 +3083,8 @@ fn poll_done_fd(done_fd: i32, dur: Option<Duration>) -> WatchWaitEvent {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: `&mut pfd` points to a single initialized `libc::pollfd`
+        // matching `nfds = 1`, and `done_fd` stays open across the wait.
         let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
         if rc > 0 && pfd.revents != 0 {
             return WatchWaitEvent::Done;
@@ -4302,6 +4331,10 @@ impl WatchSignalGuard {
                 },
             ];
             let nfds: libc::nfds_t = if done_fd.is_some() { 3 } else { 2 };
+            // SAFETY: `pfds` is a valid 3-element `libc::pollfd` array and
+            // `nfds` is `2` or `3` (`<= pfds.len()`); the signal pipe FDs are
+            // process-lifetime open descriptors and `done_fd` (when present)
+            // stays open across the call.
             let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
             if pfds[1].revents != 0 {
                 self.inner.drain_winch();
@@ -7881,6 +7914,8 @@ mod tests {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+        // SAFETY: Runs in the forked child before `execve` and only calls
+        // async-signal-safe `setsid()`.
         unsafe {
             cmd1.pre_exec(|| {
                 if libc::setsid() == -1 {
@@ -7931,6 +7966,8 @@ mod tests {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+        // SAFETY: Runs in the forked child before `execve` and only calls
+        // async-signal-safe `setsid()`.
         unsafe {
             cmd2.pre_exec(|| {
                 if libc::setsid() == -1 {
@@ -7975,6 +8012,8 @@ mod tests {
         // Verify grandchild in the worker process group is also dead.
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
+            // SAFETY: Signal `0` performs an existence check on
+            // `grandchild_pid` without delivering a signal.
             let alive = unsafe { libc::kill(grandchild_pid, 0) == 0 };
             if !alive {
                 break;
@@ -8073,12 +8112,16 @@ mod tests {
         let g2 = WatchSignalGuard::install().expect("install g2");
 
         // Both active guards observe SIGWINCH independently.
+        // SAFETY: `SIGNAL_TEST_LOCK` is held and `g1`/`g2` have installed
+        // `winch_signal_handler` for `SIGWINCH`.
         assert_eq!(unsafe { libc::raise(libc::SIGWINCH) }, 0);
         assert_eq!(g1.wait(Duration::from_millis(50)), WatchWaitEvent::Resized);
         assert_eq!(g2.wait(Duration::from_millis(50)), WatchWaitEvent::Resized);
 
         // Dropping g1 must not uninstall SIGWINCH or SIGINT/SIGTERM while g2 is active.
         drop(g1);
+        // SAFETY: `SIGNAL_TEST_LOCK` is held and `g2` still keeps
+        // `winch_signal_handler` installed for `SIGWINCH`.
         assert_eq!(unsafe { libc::raise(libc::SIGWINCH) }, 0);
         assert_eq!(g2.wait(Duration::from_millis(50)), WatchWaitEvent::Resized);
 
@@ -8091,6 +8134,8 @@ mod tests {
         );
 
         // Stop signal wakes g2 with Interrupted(SIGTERM).
+        // SAFETY: `SIGNAL_TEST_LOCK` is held and `g2` keeps
+        // `stop_signal_handler` installed for `SIGTERM`.
         assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
         assert_eq!(
             g2.wait(Duration::from_millis(50)),
@@ -8113,6 +8158,8 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        // SAFETY: Runs in the forked child before `execve` and only invokes
+        // async-signal-safe `setsid`, `fcntl(F_GETFD)`, and `close`.
         unsafe {
             cmd.pre_exec(|| {
                 if libc::setsid() == -1 {
@@ -8160,12 +8207,18 @@ mod tests {
             elapsed >= Duration::from_millis(25),
             "terminate should wait until reaped == true, returned after {elapsed:?}"
         );
+        // SAFETY: `child` has not been reaped yet, and signal `0` checks
+        // process existence without delivering a signal.
+        let still_alive = unsafe { libc::kill(pid, 0) == 0 };
         assert!(
-            child.try_wait().unwrap().is_none() && unsafe { libc::kill(pid, 0) == 0 },
+            child.try_wait().unwrap().is_none() && still_alive,
             "terminate must not signal process group once exited is true"
         );
 
         // Clean up the live test child.
+        // SAFETY: `child` was spawned with `setsid()` (`pgid == pid`) and has
+        // not been reaped yet, so `pid` cannot have been reused before
+        // `child.wait()`.
         unsafe {
             libc::kill(-pid, libc::SIGKILL);
         }
@@ -8181,6 +8234,9 @@ mod tests {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
+            // SAFETY: Runs in the forked child before `execve` and only
+            // invokes async-signal-safe `setsid`, `fcntl(F_GETFD)`, and
+            // `close`.
             unsafe {
                 cmd.pre_exec(|| {
                     if libc::setsid() == -1 {
@@ -8262,6 +8318,8 @@ mod tests {
 
         // 2. `from_raw_fd_validated` rejects invalid fd numbers (< 3) before touching syscalls.
         for bad_fd in [-1, 0, 1, 2] {
+            // SAFETY: `bad_fd < 3` is rejected immediately before any syscall
+            // or ownership adoption (see `# Safety`).
             let err = match unsafe { DetachedReadyReporter::from_raw_fd_validated(bad_fd) } {
                 Ok(_) => panic!("expected fd {bad_fd} to be rejected"),
                 Err(e) => e,
@@ -8277,6 +8335,9 @@ mod tests {
         let (mut r3, w3) = io::pipe().expect("pipe 3");
         let raw_w3 = OwnedFd::from(w3).into_raw_fd();
         assert!(raw_w3 >= 3);
+        // SAFETY: `raw_w3` is an exclusively owned live pipe write descriptor
+        // just released from `OwnedFd::into_raw_fd()`, and `F_GETFD`/`F_SETFD`
+        // take no pointer arguments.
         unsafe {
             let flags = libc::fcntl(raw_w3, libc::F_GETFD);
             assert!(flags >= 0);
@@ -8285,8 +8346,13 @@ mod tests {
                 0
             );
         }
+        // SAFETY: `raw_w3 >= 3` is an open pipe descriptor owned exclusively
+        // by this test after `into_raw_fd()`, transferring sole ownership to
+        // `rep3`.
         let mut rep3 = unsafe { DetachedReadyReporter::from_raw_fd_validated(raw_w3) }
             .expect("adopt valid raw fd");
+        // SAFETY: `rep3` is still live and owns `raw_w3`; `F_GETFD` takes no
+        // pointer arguments.
         let cloexec_flags = unsafe { libc::fcntl(raw_w3, libc::F_GETFD) };
         assert!(cloexec_flags >= 0);
         assert_ne!(

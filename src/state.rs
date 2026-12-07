@@ -203,11 +203,15 @@ impl StateLock {
         let Some(ref file) = self.file else {
             return Err(LockError::Io("task operation lock is closed".to_string()));
         };
+        // SAFETY: `file` is an owned, live `File` held by `self`, so its raw
+        // descriptor is valid for the duration of `dup`.
         let dup_fd = unsafe { libc::dup(file.as_raw_fd()) };
         if dup_fd < 0 {
             return Err(LockError::Io(std::io::Error::last_os_error().to_string()));
         }
         self.lent = true;
+        // SAFETY: `dup_fd >= 0` was just returned by `libc::dup`, transferring
+        // sole ownership of the new descriptor to the returned `File`.
         Ok(unsafe { File::from_raw_fd(dup_fd) })
     }
 
@@ -219,11 +223,16 @@ impl StateLock {
         let Some(ref file) = self.file else {
             return Err(LockError::Io("task operation lock is closed".to_string()));
         };
+        // SAFETY: `file` is an owned, live `File` held by `self`, and
+        // `F_DUPFD_CLOEXEC` takes only an integer minimum descriptor argument.
         let dup_fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if dup_fd < 0 {
             return Err(LockError::Io(std::io::Error::last_os_error().to_string()));
         }
         self.lent = true;
+        // SAFETY: `dup_fd >= 0` was just returned by `fcntl(F_DUPFD_CLOEXEC)`,
+        // transferring sole ownership of the new descriptor to the returned
+        // `File`.
         Ok(unsafe { File::from_raw_fd(dup_fd) })
     }
 
@@ -689,6 +698,8 @@ mod tests {
         fs::write(&excl_path, b"keep").unwrap();
         let mut excl = StateLock::try_exclusive(&excl_path).unwrap();
         let mut lent_excl = excl.lend().unwrap();
+        // SAFETY: `lent_excl` is a live owned `File` and `F_GETFD` takes no
+        // pointer arguments.
         let flags = unsafe { libc::fcntl(lent_excl.as_raw_fd(), libc::F_GETFD) };
         assert!(flags >= 0, "F_GETFD failed");
         assert_eq!(
@@ -720,6 +731,8 @@ mod tests {
         let shared_path = tmp.path().join("shared.lock");
         let mut shared = StateLock::try_shared(&shared_path).unwrap();
         let lent_shared = shared.lend().unwrap();
+        // SAFETY: `lent_shared` is a live owned `File` and `F_GETFD` takes no
+        // pointer arguments.
         let sflags = unsafe { libc::fcntl(lent_shared.as_raw_fd(), libc::F_GETFD) };
         assert_eq!(sflags & libc::FD_CLOEXEC, 0);
         drop(shared);

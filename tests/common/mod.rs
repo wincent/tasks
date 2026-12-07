@@ -39,6 +39,9 @@ pub fn open_pty(opts: PtyOptions) -> (File, File) {
         .as_mut()
         .map_or(std::ptr::null_mut(), |ws| ws as *mut libc::winsize);
 
+    // SAFETY: `&mut master_fd` and `&mut slave_fd` are valid, aligned writable
+    // stack pointers, `name` and `termp` are NULL, and `ws_ptr` is either NULL
+    // or points to the live stack-allocated `ws`.
     let rc = unsafe {
         libc::openpty(
             &mut master_fd,
@@ -55,7 +58,10 @@ pub fn open_pty(opts: PtyOptions) -> (File, File) {
     );
 
     // Wrap both descriptors immediately so any later assertion closes them.
+    // SAFETY: `openpty` succeeded and returned distinct, open descriptors
+    // (`>= 0`) whose sole ownership is transferred to `master` and `slave`.
     let master = unsafe { File::from_raw_fd(master_fd) };
+    // SAFETY: Sole ownership of `slave_fd >= 0` from `openpty` transfers to `slave`.
     let slave = unsafe { File::from_raw_fd(slave_fd) };
 
     set_cloexec(&master);
@@ -80,12 +86,16 @@ pub fn pty_stdio_all(slave: File) -> (Stdio, Stdio, Stdio) {
 /// Set `O_NONBLOCK` on a file descriptor (e.g. a PTY master).
 pub fn set_nonblocking(file: &File) {
     let fd = file.as_raw_fd();
+    // SAFETY: `file` is a live owned `File` and `F_GETFL` takes no pointer
+    // arguments.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     assert!(
         flags >= 0,
         "fcntl(F_GETFL) failed: {}",
         std::io::Error::last_os_error()
     );
+    // SAFETY: `file` is a live owned `File` and `F_SETFL` takes only an
+    // integer flags mask.
     let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
     assert_eq!(
         rc,
@@ -97,12 +107,16 @@ pub fn set_nonblocking(file: &File) {
 
 fn set_cloexec(file: &File) {
     let fd = file.as_raw_fd();
+    // SAFETY: `file` is a live owned `File` and `F_GETFD` takes no pointer
+    // arguments.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     assert!(
         flags >= 0,
         "fcntl(F_GETFD) failed: {}",
         std::io::Error::last_os_error()
     );
+    // SAFETY: `file` is a live owned `File` and `F_SETFD` takes only an
+    // integer descriptor flags mask.
     let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
     assert_eq!(
         rc,
@@ -114,7 +128,11 @@ fn set_cloexec(file: &File) {
 
 fn disable_onlcr(slave: &File) {
     let fd = slave.as_raw_fd();
+    // SAFETY: `libc::termios` is a plain C POD struct where all-zero bits are
+    // valid prior to initialization by `tcgetattr`.
     let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `slave` is a live owned PTY descriptor and `&mut tio` is a
+    // valid, aligned writable `libc::termios` buffer.
     let rc = unsafe { libc::tcgetattr(fd, &mut tio) };
     assert_eq!(
         rc,
@@ -123,6 +141,8 @@ fn disable_onlcr(slave: &File) {
         std::io::Error::last_os_error()
     );
     tio.c_oflag &= !libc::ONLCR;
+    // SAFETY: `slave` is a live owned PTY descriptor and `&tio` is an
+    // initialized `libc::termios` struct populated by `tcgetattr`.
     let rc = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &tio) };
     assert_eq!(
         rc,
@@ -136,6 +156,8 @@ fn disable_onlcr(slave: &File) {
 pub fn make_fifo(path: &Path) {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .unwrap_or_else(|e| panic!("invalid FIFO path {}: {e}", path.display()));
+    // SAFETY: `c_path` is a live, NUL-terminated `CString` valid for the
+    // duration of `mkfifo`.
     let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
     assert_eq!(
         rc,

@@ -645,6 +645,8 @@ pub fn local_offset_minutes(unix_secs: i64) -> i32 {
     if t as i64 != unix_secs {
         return 0;
     }
+    // SAFETY: `libc::tm` is a plain C POD struct where all-zero bits are valid
+    // prior to initialization by `localtime_r`.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: `TZ_INIT` ensures `tzset()` has already completed, `TZ` is never
     // mutated concurrently in-process, and `&t` / `&mut tm` are valid
