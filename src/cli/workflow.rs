@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -25,9 +25,9 @@ use crate::inspect::{
     remove_worktree_with_cwd, require_idle, status_and_index_audit, write_index_tree,
 };
 use crate::process::{
-    GroupPipedOutcome, InteractiveOutcome, RunResult, format_failure, run_captured,
-    run_group_piped_stdout, run_interactive_detailed_with_files, run_interactive_stdout_to_stderr,
-    signal_name, split_words,
+    GroupPipedOutcome, InteractiveOutcome, RunResult, WatchSignals, drain_fd, format_failure,
+    run_captured, run_group_piped_stdout, run_interactive_detailed_with_files,
+    run_interactive_stdout_to_stderr, signal_name, split_words,
 };
 use crate::query::{format_utc_rfc3339_nano, parse_rfc3339_system_time};
 use crate::safe_fs::{
@@ -2455,13 +2455,10 @@ fn start_detached_worker(
     worktree: Option<&Path>,
     no_merge: bool,
     detach: bool,
-    stop_watch_fd: Option<i32>,
+    signals: Option<&WatchSignalGuard>,
 ) -> Result<(DetachedLaunch, Option<Child>), DetachedStartError> {
-    if stop_watch_fd.is_some() {
-        let sig = WATCH_STOP_SIG.load(Ordering::SeqCst);
-        if sig != 0 {
-            return Err(DetachedStartError::Interrupted(sig));
-        }
+    if let Some(sig) = signals.and_then(WatchSignalGuard::pending_stop_signal) {
+        return Err(DetachedStartError::Interrupted(sig));
     }
     let exe = std::env::current_exe().map_err(|e| DetachedStartError::Failed {
         code: 1,
@@ -2539,7 +2536,8 @@ fn start_detached_worker(
     const MAX_READY_BYTES: usize = 64 * 1024;
     let mut data = Vec::new();
     let read_raw = read_fd.as_raw_fd();
-    if let Some(sig_r) = stop_watch_fd {
+    if let Some(guard) = signals {
+        let sig_r = guard.stop_read_fd();
         unsafe {
             let flags = libc::fcntl(read_raw, libc::F_GETFL);
             if flags >= 0 {
@@ -2548,8 +2546,7 @@ fn start_detached_worker(
         }
         let mut buf = [0u8; 4096];
         loop {
-            let sig = WATCH_STOP_SIG.load(Ordering::SeqCst);
-            if sig != 0 {
+            if let Some(sig) = guard.pending_stop_signal() {
                 drop(read_fd);
                 terminate_startup_child(&mut child);
                 return Err(DetachedStartError::Interrupted(sig));
@@ -2580,11 +2577,17 @@ fn start_detached_worker(
                     ),
                 });
             }
-            let sig = WATCH_STOP_SIG.load(Ordering::SeqCst);
-            if sig != 0 {
+            if let Some(sig) = guard.pending_stop_signal() {
                 drop(read_fd);
                 terminate_startup_child(&mut child);
                 return Err(DetachedStartError::Interrupted(sig));
+            }
+            if pfds[1].revents != 0 {
+                if let Some(sig) = guard.drain_stale_stop_wake() {
+                    drop(read_fd);
+                    terminate_startup_child(&mut child);
+                    return Err(DetachedStartError::Interrupted(sig));
+                }
             }
             if pfds[0].revents != 0 {
                 let n = unsafe { libc::read(read_raw, buf.as_mut_ptr().cast(), buf.len()) };
@@ -3348,7 +3351,7 @@ fn launch_parallel_runs_inner(
         // Production path: spawn each worker concurrently via `__run-detached`
         // with readiness-pipe handoff (matching Go `internal/cli/parallel.go:99`),
         // so `run-<N>.log` is never opened/truncated before task lock acquisition.
-        let stop_watch_fd = signals.as_ref().map(|s| s.read_fd);
+        let signals_ref = signals.as_ref();
         let model = opts.model;
         let prompt = opts.prompt;
         let no_merge = opts.no_merge;
@@ -3368,7 +3371,7 @@ fn launch_parallel_runs_inner(
                             None,
                             no_merge,
                             false,
-                            stop_watch_fd,
+                            signals_ref,
                         ) {
                             Ok((launch, Some(child))) => {
                                 let lp = if launch.log.is_empty() {
@@ -4240,114 +4243,34 @@ pub enum WatchWaitEvent {
     Done,
 }
 
-static WATCH_STOP_SIG: AtomicI32 = AtomicI32::new(0);
-static WATCH_WINCH_FLAG: AtomicBool = AtomicBool::new(false);
-static WATCH_WAKE_WR_FD: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn watch_stop_handler(sig: libc::c_int) {
-    let _ = WATCH_STOP_SIG.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
-    let fd = WATCH_WAKE_WR_FD.load(Ordering::Acquire);
-    if fd >= 0 {
-        let byte = 1u8;
-        unsafe {
-            libc::write(fd, (&byte as *const u8).cast(), 1);
-        }
-    }
-}
-
-extern "C" fn watch_winch_handler(_sig: libc::c_int) {
-    WATCH_WINCH_FLAG.store(true, Ordering::Release);
-    let fd = WATCH_WAKE_WR_FD.load(Ordering::Acquire);
-    if fd >= 0 {
-        let byte = 2u8;
-        unsafe {
-            libc::write(fd, (&byte as *const u8).cast(), 1);
-        }
-    }
-}
-
 struct WatchSignalGuard {
-    read_fd: i32,
-    write_fd: i32,
-    old_int: libc::sigaction,
-    old_term: libc::sigaction,
-    old_winch: libc::sigaction,
+    inner: WatchSignals,
 }
 
 impl WatchSignalGuard {
     fn install() -> Result<Self, String> {
-        let mut fds = [0i32; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(format!(
-                "create watch signal pipe: {}",
-                io::Error::last_os_error()
-            ));
-        }
-        let (read_fd, write_fd) = (fds[0], fds[1]);
-        for fd in [read_fd, write_fd] {
-            unsafe {
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                if flags >= 0 {
-                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                }
-                let fd_flags = libc::fcntl(fd, libc::F_GETFD);
-                if fd_flags >= 0 {
-                    libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
-                }
-            }
-        }
-        WATCH_STOP_SIG.store(0, Ordering::SeqCst);
-        WATCH_WINCH_FLAG.store(false, Ordering::SeqCst);
-        WATCH_WAKE_WR_FD.store(write_fd, Ordering::Release);
-
-        let mut old_int: libc::sigaction = unsafe { std::mem::zeroed() };
-        let mut old_term: libc::sigaction = unsafe { std::mem::zeroed() };
-        let mut old_winch: libc::sigaction = unsafe { std::mem::zeroed() };
-
-        let mut sa_stop: libc::sigaction = unsafe { std::mem::zeroed() };
-        sa_stop.sa_sigaction = watch_stop_handler as *const () as usize;
-        unsafe {
-            libc::sigemptyset(&mut sa_stop.sa_mask);
-            libc::sigaction(libc::SIGINT, &sa_stop, &mut old_int);
-            libc::sigaction(libc::SIGTERM, &sa_stop, &mut old_term);
-        }
-
-        let mut sa_winch: libc::sigaction = unsafe { std::mem::zeroed() };
-        sa_winch.sa_sigaction = watch_winch_handler as *const () as usize;
-        unsafe {
-            libc::sigemptyset(&mut sa_winch.sa_mask);
-            libc::sigaction(libc::SIGWINCH, &sa_winch, &mut old_winch);
-        }
-
-        Ok(Self {
-            read_fd,
-            write_fd,
-            old_int,
-            old_term,
-            old_winch,
-        })
+        let inner =
+            WatchSignals::install().map_err(|e| format!("install watch signal handlers: {e}"))?;
+        Ok(Self { inner })
     }
 
-    fn drain_pipe(&self) {
-        let mut buf = [0u8; 64];
-        loop {
-            let n = unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
-                break;
-            }
-        }
+    fn stop_read_fd(&self) -> i32 {
+        self.inner.stop_read_fd()
     }
 
     fn pending_stop_signal(&self) -> Option<i32> {
-        let sig = WATCH_STOP_SIG.load(Ordering::SeqCst);
-        (sig != 0).then_some(sig)
+        self.inner.pending_stop_signal()
+    }
+
+    fn drain_stale_stop_wake(&self) -> Option<i32> {
+        self.inner.drain_stale_stop_wake()
     }
 
     fn check_pending(&self) -> Option<WatchWaitEvent> {
         if let Some(sig) = self.pending_stop_signal() {
             return Some(WatchWaitEvent::Interrupted(sig));
         }
-        if WATCH_WINCH_FLAG.swap(false, Ordering::AcqRel) {
+        if self.inner.take_pending_winch() {
             return Some(WatchWaitEvent::Resized);
         }
         None
@@ -4359,7 +4282,9 @@ impl WatchSignalGuard {
 
     fn wait_with_done(&self, dur: Option<Duration>, done_fd: Option<i32>) -> WatchWaitEvent {
         if let Some(ev) = self.check_pending() {
-            self.drain_pipe();
+            if matches!(ev, WatchWaitEvent::Resized) {
+                drain_fd(self.inner.winch_read_fd());
+            }
             return ev;
         }
         let deadline = dur.map(|d| Instant::now() + d);
@@ -4373,7 +4298,12 @@ impl WatchSignalGuard {
             };
             let mut pfds = [
                 libc::pollfd {
-                    fd: self.read_fd,
+                    fd: self.inner.stop_read_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.inner.winch_read_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 },
@@ -4383,13 +4313,20 @@ impl WatchSignalGuard {
                     revents: 0,
                 },
             ];
-            let nfds: libc::nfds_t = if done_fd.is_some() { 2 } else { 1 };
+            let nfds: libc::nfds_t = if done_fd.is_some() { 3 } else { 2 };
             let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
-            self.drain_pipe();
+            if pfds[1].revents != 0 {
+                drain_fd(self.inner.winch_read_fd());
+            }
             if let Some(ev) = self.check_pending() {
                 return ev;
             }
-            if done_fd.is_some() && pfds[1].revents != 0 {
+            if pfds[0].revents != 0 {
+                if let Some(sig) = self.drain_stale_stop_wake() {
+                    return WatchWaitEvent::Interrupted(sig);
+                }
+            }
+            if done_fd.is_some() && pfds[2].revents != 0 {
                 return WatchWaitEvent::Done;
             }
             if rc == 0 || deadline.is_some_and(|dl| Instant::now() >= dl) {
@@ -4402,21 +4339,6 @@ impl WatchSignalGuard {
                 }
                 return WatchWaitEvent::Timeout;
             }
-        }
-    }
-}
-
-impl Drop for WatchSignalGuard {
-    fn drop(&mut self) {
-        unsafe {
-            libc::sigaction(libc::SIGINT, &self.old_int, std::ptr::null_mut());
-            libc::sigaction(libc::SIGTERM, &self.old_term, std::ptr::null_mut());
-            libc::sigaction(libc::SIGWINCH, &self.old_winch, std::ptr::null_mut());
-        }
-        WATCH_WAKE_WR_FD.store(-1, Ordering::Release);
-        unsafe {
-            libc::close(self.read_fd);
-            libc::close(self.write_fd);
         }
     }
 }
@@ -8151,5 +8073,47 @@ mod tests {
             let err = legacy_session(&state_dir, "/tmp/wt", 1).unwrap_err();
             assert_eq!(err, "invalid saved task session path", "bad={bad:?}");
         }
+    }
+
+    #[test]
+    fn watch_signal_guard_handles_overlapping_installs_winch_and_stop_signals() {
+        let _lock = crate::process::SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        let g1 = WatchSignalGuard::install().expect("install g1");
+        let g2 = WatchSignalGuard::install().expect("install g2");
+
+        // Both active guards observe SIGWINCH independently.
+        assert_eq!(unsafe { libc::raise(libc::SIGWINCH) }, 0);
+        assert_eq!(g1.wait(Duration::from_millis(50)), WatchWaitEvent::Resized);
+        assert_eq!(g2.wait(Duration::from_millis(50)), WatchWaitEvent::Resized);
+
+        // Dropping g1 must not uninstall SIGWINCH or SIGINT/SIGTERM while g2 is active.
+        drop(g1);
+        assert_eq!(unsafe { libc::raise(libc::SIGWINCH) }, 0);
+        assert_eq!(g2.wait(Duration::from_millis(50)), WatchWaitEvent::Resized);
+
+        // wait_with_done wakes promptly when done_fd closes.
+        let (done_r, done_w) = io::pipe().expect("done pipe");
+        drop(done_w);
+        assert_eq!(
+            g2.wait_with_done(Some(Duration::from_secs(1)), Some(done_r.as_raw_fd())),
+            WatchWaitEvent::Done
+        );
+
+        // Stop signal wakes g2 with Interrupted(SIGTERM).
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        assert_eq!(
+            g2.wait(Duration::from_millis(50)),
+            WatchWaitEvent::Interrupted(libc::SIGTERM)
+        );
+        drop(g2);
+
+        // Subsequent install starts clean with no leftover pending signal.
+        let g3 = WatchSignalGuard::install().expect("install g3");
+        assert_eq!(g3.pending_stop_signal(), None);
+        assert_eq!(g3.wait(Duration::from_millis(5)), WatchWaitEvent::Timeout);
+        drop(g3);
     }
 }
