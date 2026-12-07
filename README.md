@@ -41,7 +41,7 @@ A command-line task tracker that stores tickets on a separate branch in your Git
 
 ## Prerequisites
 
-- Rust 1.95 or later with `cargo` (macOS or Linux, arm64 or amd64) to build from source. Prebuilt binaries are self-contained and require no external Git library at runtime.
+- Rust 1.100.1 or later with `cargo` (macOS or Linux, arm64 or amd64) to build from source. Prebuilt binaries are self-contained and require no external Git library at runtime.
 - Git for repository setup, and Pi (`pi` on your `PATH`) for `tasks run`, `tasks pi`, and `tasks go`.
 
 ## Install
