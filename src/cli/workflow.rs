@@ -19,7 +19,7 @@ use crate::discovery::{
     open_fail_closed,
 };
 use crate::inspect::{
-    ExpectedWorktreePaths, STATUS_CONFLICTED, STATUS_IGNORED, STATUS_INDEX_DELETED,
+    ExpectedWorktreePaths, HeadInfo, STATUS_CONFLICTED, STATUS_IGNORED, STATUS_INDEX_DELETED,
     STATUS_INDEX_MODIFIED, STATUS_INDEX_NEW, STATUS_INDEX_TYPECHANGE, STATUS_WT_DELETED,
     STATUS_WT_MODIFIED, STATUS_WT_NEW, STATUS_WT_TYPECHANGE, STATUS_WT_UNREADABLE, StatusChange,
     read_head, reference_exact, references_with_prefix, remove_worktree, require_idle,
@@ -316,64 +316,404 @@ fn reserve_unique_checkout(
     ))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskCheckout {
+    /// Linked worktree registration name, or `None` for the primary checkout.
+    pub name: Option<String>,
+    /// Canonical working directory path.
+    pub work_dir: PathBuf,
+    pub git_dir: PathBuf,
+    pub common_dir: PathBuf,
+    pub head: HeadInfo,
+    pub locked: bool,
+    pub invalid_reason: Option<String>,
+}
+
+fn resolve_canonical_path(path: &Path) -> Result<PathBuf, String> {
+    fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    let clean = lexically_clean(path);
+    if let Ok(canon) = fs::canonicalize(&clean) {
+        return canon;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = clean.as_path();
+    while let Some(name) = cur.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(mut canon) = fs::canonicalize(parent) {
+            for comp in suffix.into_iter().rev() {
+                canon.push(comp);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    clean
+}
+
+fn list_all_checkouts(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+) -> Result<Vec<TaskCheckout>, String> {
+    let trees = list_worktrees(opened)?;
+    let mut result = Vec::with_capacity(trees.len() + 1);
+
+    if opened.git_dir == opened.common_dir {
+        if !opened.repo.is_bare() {
+            if let Some(ref wd) = opened.work_dir {
+                let head = read_head(opened)?;
+                result.push(TaskCheckout {
+                    name: None,
+                    work_dir: wd.clone(),
+                    git_dir: opened.git_dir.clone(),
+                    common_dir: opened.common_dir.clone(),
+                    head,
+                    locked: false,
+                    invalid_reason: None,
+                });
+            }
+        }
+    } else if let Some(primary_wd) = primary_worktree_path(opened) {
+        let primary_open = open_fail_closed(&primary_wd, env, &OpenHooks::default())?;
+        if !primary_open.repo.is_bare()
+            && primary_open.common_dir == opened.common_dir
+            && primary_open.git_dir == opened.common_dir
+        {
+            if let Some(ref wd) = primary_open.work_dir {
+                let head = read_head(&primary_open)?;
+                result.push(TaskCheckout {
+                    name: None,
+                    work_dir: wd.clone(),
+                    git_dir: primary_open.git_dir,
+                    common_dir: primary_open.common_dir,
+                    head,
+                    locked: false,
+                    invalid_reason: None,
+                });
+            }
+        }
+    }
+
+    for wt in trees {
+        if let Some(reason) = wt.invalid_reason {
+            result.push(TaskCheckout {
+                name: Some(wt.name),
+                work_dir: wt.path,
+                git_dir: PathBuf::new(),
+                common_dir: opened.common_dir.clone(),
+                head: HeadInfo {
+                    branch: None,
+                    id: None,
+                    unborn: false,
+                },
+                locked: wt.locked,
+                invalid_reason: Some(reason),
+            });
+            continue;
+        }
+        let expected_git_dir =
+            resolve_canonical_path(&opened.common_dir.join("worktrees").join(&wt.name))?;
+        let wt_open = open_fail_closed(&wt.path, env, &OpenHooks::default())?;
+        if wt_open.common_dir != opened.common_dir || wt_open.git_dir != expected_git_dir {
+            return Err(format!(
+                "worktree {} has invalid .git link (expected gitdir {})",
+                wt.path.display(),
+                expected_git_dir.display()
+            ));
+        }
+        let head = read_head(&wt_open)?;
+        let work_dir = wt_open.work_dir.unwrap_or(wt.path);
+        result.push(TaskCheckout {
+            name: Some(wt.name),
+            work_dir,
+            git_dir: wt_open.git_dir,
+            common_dir: wt_open.common_dir,
+            head,
+            locked: wt.locked,
+            invalid_reason: None,
+        });
+    }
+
+    Ok(result)
+}
+
+/// Strictly resolve an explicitly passed `--worktree PATH` to a registered
+/// linked worktree or primary checkout belonging to `opened.common_dir` that
+/// is checked out to a branch for task `number`, matching Go's
+/// `findSelectedCheckout`.
+pub fn find_selected_checkout(
+    opened: &OpenedRepository,
+    cwd: &Path,
+    env: &DiscoveryEnv,
+    prefix: &str,
+    number: usize,
+    selected: &Path,
+) -> Result<TaskCheckout, String> {
+    if selected.as_os_str().is_empty() {
+        return Err("--worktree requires a nonempty path".to_string());
+    }
+    let abs_selected = if selected.is_absolute() {
+        selected.to_path_buf()
+    } else {
+        cwd.join(selected)
+    };
+    let selected_canon = resolve_canonical_path(&abs_selected)?;
+    let id = format_id(prefix, number);
+
+    for wt in list_worktrees(opened)? {
+        if wt.invalid_reason.is_some() {
+            continue;
+        }
+        let wt_canon = resolve_canonical_path(&wt.path)?;
+        if wt_canon != selected_canon {
+            continue;
+        }
+        let expected_git_dir =
+            resolve_canonical_path(&opened.common_dir.join("worktrees").join(&wt.name))?;
+        let wt_open = open_fail_closed(&wt.path, env, &OpenHooks::default())?;
+        if wt_open.common_dir != opened.common_dir || wt_open.git_dir != expected_git_dir {
+            return Err(format!(
+                "worktree {} has invalid .git link (expected gitdir {})",
+                wt.path.display(),
+                expected_git_dir.display()
+            ));
+        }
+        let head = read_head(&wt_open)?;
+        let Some(ref open_wd) = wt_open.work_dir else {
+            return Err(format!(
+                "{} is not a registered {id} checkout",
+                selected_canon.display()
+            ));
+        };
+        let resolved = resolve_canonical_path(open_wd)?;
+        if resolved != selected_canon {
+            continue;
+        }
+        if head
+            .branch
+            .as_deref()
+            .and_then(|b| task_branch_number(prefix, b))
+            == Some(number)
+        {
+            return Ok(TaskCheckout {
+                name: Some(wt.name),
+                work_dir: resolved,
+                git_dir: wt_open.git_dir,
+                common_dir: wt_open.common_dir,
+                head,
+                locked: wt.locked,
+                invalid_reason: None,
+            });
+        }
+        return Err(format!(
+            "{} is not a registered {id} checkout",
+            selected_canon.display()
+        ));
+    }
+
+    if opened.git_dir == opened.common_dir {
+        if !opened.repo.is_bare() {
+            if let Some(ref wd) = opened.work_dir {
+                let primary_path = resolve_canonical_path(wd)?;
+                if primary_path == selected_canon {
+                    let head = read_head(opened)?;
+                    if head
+                        .branch
+                        .as_deref()
+                        .and_then(|b| task_branch_number(prefix, b))
+                        == Some(number)
+                    {
+                        return Ok(TaskCheckout {
+                            name: None,
+                            work_dir: primary_path,
+                            git_dir: opened.git_dir.clone(),
+                            common_dir: opened.common_dir.clone(),
+                            head,
+                            locked: false,
+                            invalid_reason: None,
+                        });
+                    }
+                }
+            }
+        }
+    } else if let Some(primary_wd) = primary_worktree_path(opened) {
+        let primary_path = resolve_canonical_path(&primary_wd)?;
+        if primary_path == selected_canon {
+            let primary_open = open_fail_closed(&primary_wd, env, &OpenHooks::default())?;
+            if !primary_open.repo.is_bare()
+                && primary_open.common_dir == opened.common_dir
+                && primary_open.git_dir == opened.common_dir
+            {
+                let head = read_head(&primary_open)?;
+                if head
+                    .branch
+                    .as_deref()
+                    .and_then(|b| task_branch_number(prefix, b))
+                    == Some(number)
+                {
+                    return Ok(TaskCheckout {
+                        name: None,
+                        work_dir: primary_path,
+                        git_dir: primary_open.git_dir,
+                        common_dir: primary_open.common_dir,
+                        head,
+                        locked: false,
+                        invalid_reason: None,
+                    });
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "{} is not a registered {id} checkout",
+        selected_canon.display()
+    ))
+}
+
+/// Resolve the checkout for task `number` (matching Go's `findCheckout`):
+/// - When `selected` is `Some`, delegates to `find_selected_checkout`.
+/// - Otherwise inspects primary + linked checkouts (propagating errors),
+///   prefers the caller's checkout, fails closed when a saved checkout in
+///   `claim-<N>.json` became invalid or switched off the task branch, uses
+///   `saved` to disambiguate multiple checkouts, and errors if >1 remain.
+pub fn find_checkout(
+    opened: &OpenedRepository,
+    cwd: &Path,
+    env: &DiscoveryEnv,
+    prefix: &str,
+    number: usize,
+    selected: Option<&Path>,
+    saved: Option<&TaskSessionRecord>,
+) -> Result<Option<TaskCheckout>, String> {
+    if let Some(sel) = selected {
+        return find_selected_checkout(opened, cwd, env, prefix, number, sel).map(Some);
+    }
+    let entries = list_all_checkouts(opened, env)?;
+    let caller_wd = opened
+        .work_dir
+        .as_deref()
+        .map(resolve_canonical_path)
+        .transpose()?;
+    let id = format_id(prefix, number);
+
+    let mut matches: Vec<TaskCheckout> = Vec::new();
+    let mut mismatched: Option<String> = None;
+
+    for mut entry in entries {
+        if let Some(ref reason) = entry.invalid_reason {
+            if let Some(s) = saved {
+                let wt_clean = lexically_clean(&entry.work_dir);
+                let saved_clean = lexically_clean(Path::new(&s.worktree));
+                let same = wt_clean == saved_clean
+                    || resolve_existing_prefix(&entry.work_dir)
+                        == resolve_existing_prefix(Path::new(&s.worktree));
+                if same {
+                    mismatched = Some(format!(
+                        "saved checkout {} is invalid: {reason}",
+                        entry.work_dir.display()
+                    ));
+                }
+            }
+            continue;
+        }
+        let path = resolve_canonical_path(&entry.work_dir)?;
+        if entry
+            .head
+            .branch
+            .as_deref()
+            .and_then(|b| task_branch_number(prefix, b))
+            != Some(number)
+        {
+            if let Some(s) = saved {
+                if path == Path::new(&s.worktree)
+                    && entry.head.id.is_some()
+                    && (!s.branch.is_empty() || entry.head.branch.is_none())
+                {
+                    mismatched = Some(format!(
+                        "saved checkout {} is no longer on a {id} branch",
+                        path.display()
+                    ));
+                }
+            }
+            continue;
+        }
+        entry.work_dir = path;
+        if caller_wd.as_deref() == Some(entry.work_dir.as_path()) {
+            return Ok(Some(entry));
+        }
+        matches.push(entry);
+    }
+
+    if let Some(msg) = mismatched {
+        return Err(format!("{msg}; switch back or use `--worktree PATH`"));
+    }
+
+    if let Some(s) = saved {
+        for entry in &matches {
+            if entry.work_dir == Path::new(&s.worktree)
+                && (s.branch.is_empty() || entry.head.branch.as_deref() == Some(s.branch.as_str()))
+            {
+                return Ok(Some(entry.clone()));
+            }
+        }
+    }
+
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(matches.into_iter().next()),
+        _ => Err(format!(
+            "multiple checkouts for {id}; use `--worktree PATH` or run from the intended checkout"
+        )),
+    }
+}
+
 fn find_worktree_for_branch(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
     branch: &str,
 ) -> Result<Option<(String, PathBuf)>, String> {
-    for wt in list_worktrees(opened)? {
-        if wt.invalid_reason.is_some() {
+    for entry in list_all_checkouts(opened, env)? {
+        if entry.invalid_reason.is_some() {
             continue;
         }
-        if let Ok(wt_open) = open_fail_closed(&wt.path, env, &OpenHooks::default()) {
-            if let Ok(head) = read_head(&wt_open) {
-                if head.branch.as_deref() == Some(branch) {
-                    return Ok(Some((wt.name, wt.path)));
-                }
-            }
+        if entry.head.branch.as_deref() == Some(branch) {
+            return Ok(Some((entry.name.unwrap_or_default(), entry.work_dir)));
         }
     }
     Ok(None)
 }
 
-/// Find an existing linked worktree checked out to a task branch for `id`
-/// (`refs/heads/task/<id>` or `refs/heads/task/<id>-<suffix>`), if any.
+/// Find an existing checkout (primary or linked worktree) checked out to a task
+/// branch for `id` (`refs/heads/task/<id>` or `refs/heads/task/<id>-<suffix>`),
+/// if any. Returns `("", path)` for the primary checkout or `(name, path)` for
+/// a linked worktree.
 pub fn find_task_worktree(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
     id: &str,
 ) -> Result<Option<(String, PathBuf)>, String> {
-    let caller_wd = opened
+    let (prefix, num_str) = id
+        .rsplit_once('-')
+        .ok_or_else(|| format!("invalid task id: {id}"))?;
+    let number: usize = num_str
+        .parse()
+        .map_err(|_| format!("invalid task id: {id}"))?;
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let saved = read_task_session(&state_dir, number)?;
+    let cwd = opened
         .work_dir
         .as_deref()
-        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
-    let mut first_match: Option<(String, PathBuf)> = None;
-    for wt in list_worktrees(opened)? {
-        if wt.invalid_reason.is_some() {
-            continue;
-        }
-        if let Ok(wt_open) = open_fail_closed(&wt.path, env, &OpenHooks::default()) {
-            if let Ok(head) = read_head(&wt_open) {
-                if head
-                    .branch
-                    .as_deref()
-                    .is_some_and(|b| is_task_branch_for_id(b, id))
-                {
-                    if let Some(ref caller) = caller_wd {
-                        let wt_canon =
-                            fs::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
-                        if &wt_canon == caller {
-                            return Ok(Some((wt.name, wt.path)));
-                        }
-                    }
-                    if first_match.is_none() {
-                        first_match = Some((wt.name, wt.path));
-                    }
-                }
-            }
-        }
-    }
-    Ok(first_match)
+        .unwrap_or(opened.common_dir.as_path());
+    Ok(
+        find_checkout(opened, cwd, env, prefix, number, None, saved.as_ref())?
+            .map(|c| (c.name.unwrap_or_default(), c.work_dir)),
+    )
 }
 
 /// Ensure the task branch and linked worktree exist, starting from `topic` (or
@@ -389,20 +729,32 @@ pub fn ensure_task_worktree(
     sig_env: &SignatureEnv,
 ) -> Result<PathBuf, String> {
     let id = task.id();
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let saved = read_task_session(&state_dir, task.number)?;
+    let cwd = opened
+        .work_dir
+        .as_deref()
+        .unwrap_or(opened.common_dir.as_path());
     if let Some(custom) = custom_worktree {
         if custom.exists() {
             return Ok(custom.to_path_buf());
         }
-    } else if let Some((_, existing)) = find_task_worktree(opened, env, &id)? {
-        return Ok(existing);
+    } else if let Some(existing) = find_checkout(
+        opened,
+        cwd,
+        env,
+        &store.config.prefix,
+        task.number,
+        None,
+        saved.as_ref(),
+    )? {
+        return Ok(existing.work_dir);
     }
 
     let default_target = &store.config.default_target_branch;
     let dest_topic = parse_topic(&task.content)?.unwrap_or_else(|| default_target.clone());
     let dest_ref = format!("refs/heads/{dest_topic}");
 
-    let state_dir = repo_state_dir(&opened.common_dir);
-    let saved = read_task_session(&state_dir, task.number)?;
     let saved_branch = saved
         .as_ref()
         .and_then(|s| (!s.branch.is_empty()).then_some(s.branch.as_str()));
@@ -961,28 +1313,32 @@ fn merge_task_locked(
 ) -> Result<(), WorkflowError> {
     let task = store.read(number)?;
     let id = task.id();
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let saved = read_task_session(&state_dir, number)?;
+    let cwd = opened
+        .work_dir
+        .as_deref()
+        .unwrap_or(opened.common_dir.as_path());
+    let source = find_checkout(
+        opened,
+        cwd,
+        env,
+        &store.config.prefix,
+        number,
+        custom_worktree,
+        saved.as_ref(),
+    )?;
 
-    let merge_lock_path = repo_state_dir(&opened.common_dir).join("merge.lock");
+    let merge_lock_path = state_dir.join("merge.lock");
     let merge_lock =
         StateLock::acquire_with_timeout(&merge_lock_path, std::time::Duration::from_secs(30))
             .map_err(|e| WorkflowError::Message(e.to_string()))?;
 
     // Check task worktree is clean & idle if present, resolving the real
     // registered worktree name and checked-out task branch.
-    let wt_found: Option<(Option<String>, PathBuf)> = match custom_worktree {
-        Some(p) => {
-            let p_canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-            let reg_name = list_worktrees(opened)?
-                .into_iter()
-                .filter(|wt| wt.invalid_reason.is_none())
-                .find(|wt| {
-                    fs::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone()) == p_canon
-                })
-                .map(|wt| wt.name);
-            Some((reg_name, p.to_path_buf()))
-        }
-        None => find_task_worktree(opened, env, &id)?.map(|(name, path)| (Some(name), path)),
-    };
+    let wt_found: Option<(Option<String>, PathBuf)> = source
+        .as_ref()
+        .map(|c| (c.name.clone(), c.work_dir.clone()));
     let mut resolved_branch: Option<String> = None;
     if let Some((_, ref wt_path)) = wt_found {
         let wt_open = open_fail_closed(wt_path, env, &OpenHooks::default())?;
@@ -1011,12 +1367,10 @@ fn merge_task_locked(
     let task_branch = match resolved_branch {
         Some(b) => b,
         None => {
-            let state_dir = repo_state_dir(&opened.common_dir);
-            let saved_branch = read_task_session(&state_dir, number)
-                .ok()
-                .flatten()
-                .and_then(|s| (!s.branch.is_empty()).then_some(s.branch));
-            match retained_task_branch(opened, &id, saved_branch.as_deref())? {
+            let saved_branch = saved
+                .as_ref()
+                .and_then(|s| (!s.branch.is_empty()).then_some(s.branch.as_str()));
+            match retained_task_branch(opened, &id, saved_branch)? {
                 Some((b, _)) => b,
                 None => task_branch_name(&id),
             }
@@ -4260,12 +4614,52 @@ pub fn launch_pi_with_detached(
     let topic =
         parse_topic(&task.content)?.unwrap_or_else(|| store.config.default_target_branch.clone());
     let dest_ref = format!("refs/heads/{topic}");
-    let wt_path = ensure_task_worktree(opened, env, store, &task, custom_worktree, sig_env)?;
-    let (source_head_id, branch) = match open_fail_closed(&wt_path, env, &OpenHooks::default())
-        .and_then(|wt_open| read_head(&wt_open))
-    {
-        Ok(h) => (h.id, h.branch.unwrap_or_else(|| task_branch_name(&id))),
-        Err(_) => (None, task_branch_name(&id)),
+    let saved = read_task_session(&state_dir, number)?;
+    let cwd = opened
+        .work_dir
+        .as_deref()
+        .unwrap_or(opened.common_dir.as_path());
+    let (wt_path, source_head_id, branch) = match find_checkout(
+        opened,
+        cwd,
+        env,
+        &store.config.prefix,
+        number,
+        custom_worktree,
+        saved.as_ref(),
+    )? {
+        Some(source) => {
+            if source.name.is_none() {
+                return Err(WorkflowError::Message(format!(
+                    "{} is the primary checkout; put the task branch in a linked worktree to run Pi",
+                    source.work_dir.display()
+                )));
+            }
+            if !source.work_dir.starts_with(&scope) {
+                return Err(WorkflowError::Message(format!(
+                    "task checkout {} is outside repository container {}; move the checkout into the container before launching Pi",
+                    source.work_dir.display(),
+                    scope.display()
+                )));
+            }
+            let branch = source.head.branch.unwrap_or_else(|| task_branch_name(&id));
+            (source.work_dir, source.head.id, branch)
+        }
+        None => {
+            let created = ensure_task_worktree(opened, env, store, &task, None, sig_env)?;
+            let wt_open = open_fail_closed(&created, env, &OpenHooks::default())?;
+            let head = read_head(&wt_open)?;
+            let canonical = resolve_canonical_path(&created)?;
+            if !canonical.starts_with(&scope) {
+                return Err(WorkflowError::Message(format!(
+                    "task checkout {} is outside repository container {}; move the checkout into the container before launching Pi",
+                    canonical.display(),
+                    scope.display()
+                )));
+            }
+            let branch = head.branch.unwrap_or_else(|| task_branch_name(&id));
+            (canonical, head.id, branch)
+        }
     };
 
     // Launch Pi from the repository container (`parent(common_dir)`) so sandboxes

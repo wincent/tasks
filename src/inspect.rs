@@ -30,13 +30,56 @@ pub struct HeadInfo {
 }
 
 pub fn read_head(opened: &OpenedRepository) -> Result<HeadInfo, String> {
-    let head = opened.repo.head().map_err(|e| format!("read HEAD: {e}"))?;
-    let branch = head
-        .referent_name()
-        .map(|n| n.as_bstr().to_str_lossy().into_owned());
-    let unborn = head.is_unborn();
-    let id = head.id().map(|id| id.detach());
-    Ok(HeadInfo { branch, id, unborn })
+    let head = opened
+        .repo
+        .find_reference("HEAD")
+        .map_err(|e| format!("read HEAD: {e}"))?;
+    match head.target() {
+        gix::refs::TargetRef::Object(oid) => {
+            opened
+                .repo
+                .find_commit(oid)
+                .map_err(|e| format!("resolve HEAD commit: {e}"))?;
+            Ok(HeadInfo {
+                branch: None,
+                id: Some(oid.to_owned()),
+                unborn: false,
+            })
+        }
+        gix::refs::TargetRef::Symbolic(sym) => {
+            let branch = sym.as_bstr().to_str_lossy().into_owned();
+            if !branch.starts_with("refs/heads/") {
+                return Err(format!("HEAD refers to a non-branch reference: {branch}"));
+            }
+            let Some(target) = opened
+                .repo
+                .try_find_reference(branch.as_str())
+                .map_err(|e| format!("read HEAD target {branch}: {e}"))?
+            else {
+                return Ok(HeadInfo {
+                    branch: Some(branch),
+                    id: None,
+                    unborn: true,
+                });
+            };
+            match target.target() {
+                gix::refs::TargetRef::Symbolic(_) => {
+                    Err(format!("HEAD branch is symbolic: {branch}"))
+                }
+                gix::refs::TargetRef::Object(oid) => {
+                    opened
+                        .repo
+                        .find_commit(oid)
+                        .map_err(|e| format!("resolve HEAD commit: {e}"))?;
+                    Ok(HeadInfo {
+                        branch: Some(branch),
+                        id: Some(oid.to_owned()),
+                        unborn: false,
+                    })
+                }
+            }
+        }
+    }
 }
 
 pub fn resolve_commit(opened: &OpenedRepository, rev: &str) -> Result<gix::ObjectId, String> {

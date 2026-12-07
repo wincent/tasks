@@ -219,11 +219,7 @@ impl<'a> TaskStore<'a> {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(primary_wd) = primary_worktree_path(opened) {
-                    let primary_branch = if opened.git_dir == opened.common_dir {
-                        read_head(opened)?.branch
-                    } else {
-                        read_symbolic_head_branch(&opened.common_dir)?
-                    };
+                    let primary_branch = read_symbolic_head_branch(&opened.common_dir)?;
                     if primary_branch.as_deref() == Some(BRANCH) {
                         return Err(format!(
                             "tasks is checked out at {}; relocate it to {} without resetting it",
@@ -370,11 +366,7 @@ impl<'a> TaskStore<'a> {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(primary_wd) = primary_worktree_path(opened) {
-                    let primary_branch = if opened.git_dir == opened.common_dir {
-                        read_head(opened)?.branch
-                    } else {
-                        read_symbolic_head_branch(&opened.common_dir)?
-                    };
+                    let primary_branch = read_symbolic_head_branch(&opened.common_dir)?;
                     if primary_branch.as_deref() == Some(BRANCH) {
                         return Err(format!(
                             "tasks is checked out at {}; relocate it to {} without resetting it",

@@ -2,6 +2,7 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{FromRawFd, OwnedFd};
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -93,12 +94,12 @@ fn write_executable(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn run_tasks_in_pty(
+fn run_tasks_in_pty_status(
     cwd: &Path,
     path_env: &str,
     extra_env: &[(&str, &str)],
     args: &[&str],
-) -> (i32, String, String) {
+) -> (std::process::ExitStatus, String, String) {
     let mut master_raw: libc::c_int = -1;
     let mut slave_raw: libc::c_int = -1;
     let mut ws = libc::winsize {
@@ -170,6 +171,16 @@ fn run_tasks_in_pty(
     let status = child.wait().expect("wait tasks");
     let stdout = stdout_thread.join().expect("join stdout thread");
     let stderr = stderr_thread.join().expect("join stderr thread");
+    (status, stdout, stderr)
+}
+
+fn run_tasks_in_pty(
+    cwd: &Path,
+    path_env: &str,
+    extra_env: &[(&str, &str)],
+    args: &[&str],
+) -> (i32, String, String) {
+    let (status, stdout, stderr) = run_tasks_in_pty_status(cwd, path_env, extra_env, args);
     (status.code().unwrap_or(-1), stdout, stderr)
 }
 
@@ -320,11 +331,12 @@ fn test_show_tty_preserves_cancellation_when_glow_interrupted() {
             &format!("#!/bin/sh\ncat >/dev/null\nkill -{sig_name} $$\n"),
         );
         let path_env = format!("{}:/usr/bin:/bin", tools.path().display());
-        let (code, stdout, stderr) = run_tasks_in_pty(repo.path(), &path_env, &[], &["show", "1"]);
+        let (status, stdout, stderr) =
+            run_tasks_in_pty_status(repo.path(), &path_env, &[], &["show", "1"]);
         assert_eq!(
-            code,
-            128 + sig_num,
-            "signal {sig_name}: stdout={stdout:?}, stderr={stderr:?}"
+            status.signal(),
+            Some(sig_num),
+            "signal {sig_name}: status={status:?}, stdout={stdout:?}, stderr={stderr:?}"
         );
         assert_eq!(
             stdout, "",

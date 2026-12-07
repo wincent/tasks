@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{Cursor, Read};
 use std::os::unix::fs::symlink;
 use std::os::unix::io::FromRawFd;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1146,7 +1147,7 @@ fn test_status_watch_validation_and_real_pty_sigint_clean_exit() {
     let xdg = tmp.path().join("xdg");
     fs::create_dir_all(&xdg).unwrap();
 
-    let run_pty_watch = |extra_env: &[(&str, &str)]| -> (i32, String, String) {
+    let run_pty_watch = |extra_env: &[(&str, &str)]| -> (Option<i32>, String, String) {
         let (mut master, slave) = open_pty_pair(100, 24);
         let slave_out = slave.try_clone().unwrap();
         let mut cmd = Command::new(bin);
@@ -1212,12 +1213,12 @@ fn test_status_watch_validation_and_real_pty_sigint_clean_exit() {
         }
         let status = child.wait().expect("wait child");
         let pty_out = reader.join().expect("join pty reader");
-        (status.code().unwrap_or(-1), pty_out, stderr_text)
+        (status.signal(), pty_out, stderr_text)
     };
 
-    // With TMUX + default terminal.status=true -> emits working + clear, restores alt-screen, exits 130.
-    let (code, pty_out, pty_err) = run_pty_watch(&[]);
-    assert_eq!(code, 128 + libc::SIGINT, "stderr={pty_err:?}");
+    // With TMUX + default terminal.status=true -> emits working + clear, restores alt-screen, dies via SIGINT (WIFSIGNALED).
+    let (sig, pty_out, pty_err) = run_pty_watch(&[]);
+    assert_eq!(sig, Some(libc::SIGINT), "stderr={pty_err:?}");
     assert!(pty_err.is_empty(), "unexpected stderr: {pty_err:?}");
     assert!(
         pty_out.starts_with(WATCH_ENTER),
@@ -1235,8 +1236,8 @@ fn test_status_watch_validation_and_real_pty_sigint_clean_exit() {
     );
 
     // With TASKS_TERMINAL_STATUS=off -> suppresses OSC 7501.
-    let (code, pty_off, pty_err) = run_pty_watch(&[("TASKS_TERMINAL_STATUS", "off")]);
-    assert_eq!(code, 128 + libc::SIGINT, "stderr={pty_err:?}");
+    let (sig, pty_off, pty_err) = run_pty_watch(&[("TASKS_TERMINAL_STATUS", "off")]);
+    assert_eq!(sig, Some(libc::SIGINT), "stderr={pty_err:?}");
     assert!(
         !pty_off.contains("7501"),
         "expected no OSC 7501: {pty_off:?}"

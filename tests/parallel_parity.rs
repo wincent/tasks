@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{Cursor, Read};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::io::FromRawFd;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -958,9 +959,9 @@ fn test_parallel_real_pty_watch_and_sigint_clean_termination() {
     let pty_out = reader.join().unwrap();
 
     assert_eq!(
-        status.code(),
-        Some(128 + libc::SIGINT),
-        "expected exit 130 on SIGINT, got {status:?}\npty_out={pty_out:?}"
+        status.signal(),
+        Some(libc::SIGINT),
+        "expected SIGINT termination (WIFSIGNALED), got {status:?}\npty_out={pty_out:?}"
     );
     let enter_idx = pty_out
         .find(WATCH_ENTER)
@@ -1105,7 +1106,11 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
         libc::kill(term_child.id() as libc::pid_t, libc::SIGTERM);
     }
     let term_status = term_child.wait().unwrap();
-    assert_eq!(term_status.code(), Some(128 + libc::SIGTERM));
+    assert_eq!(
+        term_status.signal(),
+        Some(libc::SIGTERM),
+        "expected SIGTERM termination (WIFSIGNALED), got {term_status:?}"
+    );
     assert!(
         start.elapsed() < Duration::from_secs(5),
         "SIGTERM termination took too long: {:?}",

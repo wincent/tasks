@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use crate::config::{UserConfig, load_user_config};
 use crate::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed};
 use crate::inspect::{STATUS_IGNORED, STATUS_WT_NEW, read_head, status_and_index_audit};
-use crate::process::{InteractiveOutcome, run_interactive_detailed_with_files};
+use crate::process::{InteractiveOutcome, run_interactive_detailed_with_files, signal_name};
 use crate::query::{QueryExpr, QueryRecord, format_utc_rfc3339};
 use crate::safe_fs::{read_bounded_regular_file, read_bounded_stream};
 use crate::state::{LockError, StateLock, repo_state_dir};
@@ -32,7 +32,7 @@ use workflow::{
     ActivityState, HomeAbbreviator, PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions,
     WatchError, WorkflowError, acquire_task_lock, apply_cleanup, build_status_report,
     checkout_use_lock_path, describe_task_activity, describe_task_activity_in_state,
-    edit_in_editor, find_cleanup_candidates, find_executable_in_path, find_task_worktree,
+    edit_in_editor, find_checkout, find_cleanup_candidates, find_executable_in_path,
     launch_detached_background, launch_parallel_runs, launch_pi, merge_task_with_presentation,
     remove_editor_draft, render_status_report, run_detached_command, task_branch_number,
     watch_status_interactive,
@@ -213,7 +213,11 @@ pub fn run_cli(argv: &[String], ctx: &mut CliContext<'_>) -> i32 {
                 ctx.write_error(&e);
                 1
             }
-            Err(CommandError::Interrupted(sig)) => 128 + sig,
+            Err(CommandError::Interrupted(sig)) => {
+                let _ = ctx.stdout.flush();
+                let _ = ctx.stderr.flush();
+                reraise_signal(sig)
+            }
             Err(CommandError::Exit { code, message }) => {
                 if !message.is_empty() {
                     ctx.write_error(&message);
@@ -311,7 +315,11 @@ pub fn run_cli(argv: &[String], ctx: &mut CliContext<'_>) -> i32 {
             ctx.write_error(&e);
             1
         }
-        Err(CommandError::Interrupted(sig)) => 128 + sig,
+        Err(CommandError::Interrupted(sig)) => {
+            let _ = ctx.stdout.flush();
+            let _ = ctx.stderr.flush();
+            reraise_signal(sig)
+        }
         Err(CommandError::Exit { code, message }) => {
             if !message.is_empty() {
                 ctx.write_error(&message);
@@ -319,6 +327,23 @@ pub fn run_cli(argv: &[String], ctx: &mut CliContext<'_>) -> i32 {
             code
         }
     }
+}
+
+fn reraise_signal(sig: i32) -> i32 {
+    if sig > 0 {
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, sig);
+            libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+            libc::raise(sig);
+        }
+    }
+    128 + sig
 }
 
 enum CommandError {
@@ -1463,16 +1488,42 @@ fn cmd_store(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandE
     Ok(())
 }
 
+fn resolve_worktree_arg(args: &ParsedArgs, cwd: &Path) -> Option<PathBuf> {
+    args.value("--worktree").map(|raw| {
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        }
+    })
+}
+
 fn cmd_worktree(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
     let opened = open_repo(ctx)?;
     let store = TaskStore::open(&opened, &ctx.env)?;
     let nums = resolve_task_numbers(args, &store.config.prefix)?;
     let n = nums[0];
-    let task = store.read_for_display(n)?;
-    let id = task.id();
-    if let Some((_, wt_path)) = find_task_worktree(&opened, &ctx.env, &id)? {
-        let rel = path_relative_to(&wt_path, &ctx.cwd);
-        writeln!(ctx.stdout, "{}", rel.display()).map_err(io_err)?;
+    let _task = store.read_for_display(n)?;
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let saved = workflow::read_task_session(&state_dir, n)?;
+    if let Some(checkout) = find_checkout(
+        &opened,
+        &ctx.cwd,
+        &ctx.env,
+        &store.config.prefix,
+        n,
+        None,
+        saved.as_ref(),
+    )? {
+        let rel = path_relative_to(&checkout.work_dir, &ctx.cwd);
+        let rel_str = rel.display().to_string();
+        let rendered = if ctx.stdout_is_tty {
+            terminal::without_controls(&terminal::plain(&rel_str))
+        } else {
+            rel_str
+        };
+        writeln!(ctx.stdout, "{rendered}").map_err(io_err)?;
     }
     Ok(())
 }
@@ -1497,10 +1548,11 @@ fn cmd_sh(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
     let store = TaskStore::open(&opened, &ctx.env)?;
     let nums = resolve_task_numbers(args, &store.config.prefix)?;
     let n = nums[0];
-    let task = store.read(n)?;
+    let task = store.read_for_display(n)?;
     let id = task.id();
 
-    let lease_path = checkout_use_lock_path(&repo_state_dir(&opened.common_dir), &id);
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let lease_path = checkout_use_lock_path(&state_dir, &id);
     let mut checkout_lease = StateLock::try_shared(&lease_path).map_err(|e| match e {
         LockError::Busy => {
             CommandError::Message(format!("checkout cleanup in progress for {id}; retry"))
@@ -1508,14 +1560,18 @@ fn cmd_sh(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
         other => CommandError::Message(other.to_string()),
     })?;
 
-    let wt_path = if let Some(custom) = args.value("--worktree") {
-        let p = PathBuf::from(custom);
-        if p.is_absolute() { p } else { ctx.cwd.join(p) }
-    } else {
-        find_task_worktree(&opened, &ctx.env, &id)?
-            .map(|(_, p)| p)
-            .ok_or_else(|| format!("no checkout for {id}"))?
-    };
+    let saved = workflow::read_task_session(&state_dir, n)?;
+    let source = find_checkout(
+        &opened,
+        &ctx.cwd,
+        &ctx.env,
+        &store.config.prefix,
+        n,
+        args.value("--worktree").map(Path::new),
+        saved.as_ref(),
+    )?
+    .ok_or_else(|| format!("no checkout for {id}"))?;
+    let wt_path = source.work_dir;
 
     // Keep the shared flock alive in the child process even if the launcher
     // dies before waiting or if the command leaves background grandchildren.
@@ -1531,8 +1587,9 @@ fn cmd_sh(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
         }),
         InteractiveOutcome::Signaled(sig) => Err(CommandError::Exit {
             code: 128 + sig,
-            message: format!("{:?}: terminated by signal {sig}", args.passthrough[0]),
+            message: format!("{:?}: {}", args.passthrough[0], signal_name(sig)),
         }),
+        InteractiveOutcome::Interrupted(sig) => Err(CommandError::Interrupted(sig)),
         InteractiveOutcome::SpawnError { code, message } => {
             checkout_lease.release();
             Err(CommandError::Exit { code, message })
@@ -1629,10 +1686,17 @@ fn cmd_tail(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandEr
     let id = task.id();
     let mut rec = workflow::read_task_session(&state_dir, n)?;
     if rec.is_none() {
-        if let Some((_, wt)) = find_task_worktree(&opened, &ctx.env, &id)? {
-            let wt_canon = fs::canonicalize(&wt).unwrap_or(wt);
+        if let Some(checkout) = find_checkout(
+            &opened,
+            &ctx.cwd,
+            &ctx.env,
+            &store.config.prefix,
+            n,
+            None,
+            None,
+        )? {
             rec = Some(workflow::TaskSessionRecord {
-                worktree: wt_canon.to_string_lossy().into_owned(),
+                worktree: checkout.work_dir.to_string_lossy().into_owned(),
                 ..Default::default()
             });
         }
@@ -1689,7 +1753,7 @@ fn cmd_merge(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandE
             .and_then(|b| task_branch_number(&store.config.prefix, b))
             .ok_or_else(|| "pass NUMBER when not on a task branch".to_string())?
     };
-    let custom_wt = args.value("--worktree").map(Path::new);
+    let custom_wt = resolve_worktree_arg(args, &ctx.cwd);
     let out_pres = ctx.stdout_presentation();
     let err_pres = ctx.stderr_presentation();
     merge_task_with_presentation(
@@ -1697,7 +1761,7 @@ fn cmd_merge(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandE
         &ctx.env,
         &mut store,
         n,
-        custom_wt,
+        custom_wt.as_deref(),
         &ctx.sig_env,
         ctx.stdout,
         ctx.stderr,
@@ -1714,7 +1778,7 @@ fn cmd_pi_or_run(
 ) -> Result<(), CommandError> {
     let parallel = args.flag("--parallel");
     let background = args.flag("--background");
-    let custom_wt = args.value("--worktree").map(Path::new);
+    let custom_wt = resolve_worktree_arg(args, &ctx.cwd);
     let opened = open_repo(ctx)?;
     let mut store = TaskStore::open(&opened, &ctx.env)?;
     let numbers = resolve_task_numbers(args, &store.config.prefix)?;
@@ -1731,7 +1795,7 @@ fn cmd_pi_or_run(
             &numbers,
             args.value("--model"),
             args.value("--prompt"),
-            custom_wt,
+            custom_wt.as_deref(),
             no_merge,
             parallel,
             ctx.stdout,
@@ -1783,7 +1847,7 @@ fn cmd_pi_or_run(
             interactive,
             args.value("--model"),
             args.value("--prompt"),
-            custom_wt,
+            custom_wt.as_deref(),
             no_merge,
             &ctx.sig_env,
             ctx.stdout,
@@ -1903,6 +1967,7 @@ fn cmd_run_detached(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), C
     let mut store = TaskStore::open(&opened, &ctx.env)?;
     let numbers = resolve_task_numbers(args, &store.config.prefix)?;
     let user_cfg = load_user_config(ctx.xdg_config_home.as_deref(), ctx.env.home.as_deref())?;
+    let custom_wt = resolve_worktree_arg(args, &ctx.cwd);
     run_detached_command(
         &opened,
         &ctx.env,
@@ -1912,7 +1977,7 @@ fn cmd_run_detached(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), C
         &numbers,
         args.value("--model"),
         args.value("--prompt"),
-        args.value("--worktree").map(Path::new),
+        custom_wt.as_deref(),
         args.flag("--no-merge"),
         &ctx.sig_env,
     )

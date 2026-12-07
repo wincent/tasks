@@ -254,6 +254,12 @@ fn inspect_worktree_registration(wt_admin: &Path) -> (PathBuf, Option<String>) {
     if !wt_admin.join("HEAD").exists() {
         return (checkout_path, Some("worktree HEAD is missing".to_string()));
     }
+    if !wt_admin.join("commondir").exists() {
+        return (
+            checkout_path,
+            Some("worktree commondir is missing".to_string()),
+        );
+    }
     if !dot_git.is_file() {
         return (
             checkout_path,
