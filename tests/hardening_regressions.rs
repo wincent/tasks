@@ -1849,7 +1849,8 @@ fn ensure_task_worktree_creates_dot_agent_worktrees_unique_dir_and_keeps_primary
         fs::canonicalize(&legacy_wt).unwrap()
     );
 
-    // 5. Merging from inside the suffixed worktree (without NUMBER) and cleaning up works end-to-end.
+    // 5. Merging from inside the suffixed worktree (without NUMBER) merges cleanly,
+    //    keeps the checkout while cwd is inside it, and `apply_cleanup` from `repo_dir` removes it.
     fs::write(wt1.join("feature.txt"), b"hello from suffixed wt\n").unwrap();
     run_git(&wt1, &["add", "feature.txt"]);
     run_git(&wt1, &["commit", "-m", "add feature"]);
@@ -1875,20 +1876,16 @@ fn ensure_task_worktree_creates_dot_agent_worktrees_unique_dir_and_keeps_primary
             stderr: &mut err,
         };
         let code = run_cli(&["merge".to_string()], &mut ctx);
-        assert_eq!(
-            code,
-            0,
-            "merge from suffixed worktree failed: {}",
-            String::from_utf8_lossy(&err)
+        let err_str = String::from_utf8_lossy(&err);
+        assert_eq!(code, 0, "merge from suffixed worktree failed: {err_str}");
+        assert!(
+            err_str.contains("Kept checkout") && err_str.contains("current directory is inside"),
+            "expected Kept checkout notice when merging from inside worktree, got: {err_str}"
         );
     }
     assert!(
-        !wt1.exists(),
-        "suffixed task worktree should be removed after clean merge"
-    );
-    assert!(
-        !opened.common_dir.join("worktrees").join(&wt1_name).exists(),
-        "suffixed worktree admin dir should be removed after clean merge"
+        wt1.exists(),
+        "suffixed task worktree must be kept when cwd is inside it"
     );
     assert_eq!(
         fs::read_to_string(repo_dir.join("feature.txt")).unwrap(),
@@ -1910,6 +1907,14 @@ fn ensure_task_worktree_creates_dot_agent_worktrees_unique_dir_and_keeps_primary
         &mut cleanup_out,
     )
     .unwrap();
+    assert!(
+        !wt1.exists(),
+        "suffixed task worktree should be removed by apply_cleanup from repo_dir"
+    );
+    assert!(
+        !opened.common_dir.join("worktrees").join(&wt1_name).exists(),
+        "suffixed worktree admin dir should be removed by apply_cleanup"
+    );
     assert!(reference_exact(&opened_after, &expected_branch1).is_err());
 
     // 6. Resuming a retained unmerged branch allocates a new collision-free checkout on that branch.

@@ -132,6 +132,29 @@ struct CommitSpec<'a> {
     moves: Vec<(usize, String, String, bool)>,
 }
 
+/// Validate that a destination branch name is not in the reserved `task/`
+/// namespace (case-insensitively), matching Go `destination.validate`.
+pub fn validate_destination_name(topic: &str) -> Result<(), String> {
+    if topic.to_ascii_lowercase().starts_with("task/") {
+        return Err(format!(
+            "topic {topic:?} is in the reserved task/ branch namespace"
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve the destination branch for `task`, validating both `default_target`
+/// and any `Topic:` header against the reserved `task/` namespace.
+pub fn resolve_task_destination(task: &Task, default_target: &str) -> Result<String, String> {
+    validate_destination_name(default_target)?;
+    let dest = match parse_topic(&task.content)? {
+        Some(topic) => topic,
+        None => default_target.to_owned(),
+    };
+    validate_destination_name(&dest).map_err(|e| format!("{}: {e}", task.id()))?;
+    Ok(dest)
+}
+
 /// Metadata store anchored at `refs/heads/tasks` and its optional linked worktree
 /// at `<parent(common_dir)>/tasks`.
 pub struct TaskStore<'a> {
@@ -1509,6 +1532,115 @@ impl<'a> TaskStore<'a> {
             },
             sig_env,
         )
+    }
+
+    /// Confirm under `metadata.lock` that task `number` still targets
+    /// `expected_topic`, that its metadata file is clean in any `tasks/`
+    /// worktree, and that `refs/heads/tasks` did not move during confirmation
+    /// (matching Go `confirmMergeDestination`). Returns the pinned `refs/heads/tasks` OID.
+    pub fn confirm_merge_destination(
+        &mut self,
+        number: usize,
+        expected_topic: &str,
+    ) -> Result<gix::ObjectId, String> {
+        let lock_path = repo_state_dir(&self.opened.common_dir).join("metadata.lock");
+        let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
+            .map_err(|e| e.to_string())?;
+        let fresh = Self::open(self.opened, self.env)?;
+        self.head_id = fresh.head_id;
+        self.config = fresh.config;
+        self.checked_out = fresh.checked_out;
+        let head_id = self.head_id;
+        let task = self.read_working(number)?;
+        let actual = resolve_task_destination(&task, &self.config.default_target_branch)?;
+        if actual != expected_topic {
+            return Err(format!(
+                "{}: topic changed from {expected_topic:?} to {actual:?}; review and retry",
+                task.id()
+            ));
+        }
+        let rel = self.relative_path(&task);
+        self.require_clean(&[&rel])?;
+        let current = reference_exact(self.opened, BRANCH)?
+            .id
+            .ok_or_else(|| "refs/heads/tasks is symbolic".to_string())?;
+        if current != head_id {
+            return Err("task metadata changed during destination confirmation; retry".to_string());
+        }
+        Ok(head_id)
+    }
+
+    /// Atomically record a task lifecycle status (and optional `## Run result`
+    /// note) under `metadata.lock`, verifying `expected_topic` when provided
+    /// and using commit subject `chore: record <status> for <ID>` (matching Go
+    /// `setResultForTopic` / `updateTask`).
+    pub fn commit_status_for_topic(
+        &mut self,
+        number: usize,
+        status: &str,
+        note: Option<&str>,
+        expected_topic: Option<&str>,
+        sig_env: &SignatureEnv,
+    ) -> Result<Task, String> {
+        let lock_path = repo_state_dir(&self.opened.common_dir).join("metadata.lock");
+        let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
+            .map_err(|e| e.to_string())?;
+        let fresh = Self::open(self.opened, self.env)?;
+        self.head_id = fresh.head_id;
+        self.config = fresh.config;
+        self.checked_out = fresh.checked_out;
+
+        let mut task = self.read_working(number)?;
+        if let Some(expected) = expected_topic {
+            let actual = resolve_task_destination(&task, &self.config.default_target_branch)?;
+            if actual != expected {
+                return Err(format!(
+                    "{}: topic changed from {expected:?} to {actual:?}; review and retry",
+                    task.id()
+                ));
+            }
+        }
+        let _ = parse_status(&task.content)?;
+        let _ = parse_topic(&task.content)?;
+
+        let mut content = with_status(&task.content, status)?;
+        if let Some(n) = note {
+            if !n.trim().is_empty() {
+                content = append_note(
+                    &content,
+                    "Run result",
+                    n,
+                    &crate::query::format_utc_rfc3339(crate::tail::now_unix_secs()),
+                );
+            }
+        }
+        if content != task.content {
+            let _ = parse_status(&content)?;
+            let _ = parse_topic(&content)?;
+            let rel = self.relative_path(&task);
+            let msg = format!("chore: record {status} for {}", task.id());
+            self.commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![UpsertItem {
+                        path: &rel,
+                        bytes: content.as_bytes(),
+                        mode: 0o100644,
+                        blob_id: None,
+                        create_only: false,
+                    }],
+                    deletes: Vec::new(),
+                    message: &msg,
+                    require_exact_head: true,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                sig_env,
+            )?;
+            task.content = content;
+            task.status = status.to_owned();
+        }
+        Ok(task)
     }
 
     /// Commit an in-place task file update, bootstrapping the `tasks/` checkout

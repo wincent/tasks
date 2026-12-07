@@ -436,7 +436,8 @@ fn test_merge_ff_only_verify_signatures_watch_and_cleanup_cwd_guard() {
     assert!(err.contains("merge.ff=only"), "got: {err}");
     run_git(&repo_dir, &["config", "merge.ff", "true"]);
 
-    // 3. `status --watch` bounded loop renders synchronized alt-screen frames without artificial header!
+    // 3. `status --watch` bounded loop renders synchronized alt-screen frames without artificial header
+    //    and displays the blocked task created by the failed `merge.ff=only` attempt!
     let mut watch_out = Vec::new();
     let env = clean_env(&repo_dir);
     watch_status_loop(
@@ -453,7 +454,8 @@ fn test_merge_ff_only_verify_signatures_watch_and_cleanup_cwd_guard() {
             && w_str.contains("\x1b[?2026h\x1b[H")
             && w_str.contains("\x1b[K\x1b[J\x1b[?2026l")
             && w_str.ends_with("\x1b[?25h\x1b[?1049l")
-            && w_str.contains("No active runs, merges or blocked tasks.")
+            && w_str.contains("TST-1  blocked  Task One")
+            && w_str.contains("merge.ff=only: merge local main into the task branch, then retry")
             && !w_str.contains("tasks status (watching"),
         "unexpected watch output: {w_str:?}"
     );

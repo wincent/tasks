@@ -374,10 +374,12 @@ pub struct StatusChange {
     pub status: u32,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IndexAudit {
     pub has_assume_valid: bool,
+    pub assume_valid_path: Option<String>,
     pub has_skip_worktree: bool,
+    pub has_gitlink: bool,
     pub has_conflicts: bool,
 }
 
@@ -736,10 +738,16 @@ pub fn status_and_index_audit(
     let mut audit = IndexAudit::default();
     for entry in index.entries() {
         if entry.flags.contains(Flags::ASSUME_VALID) {
-            audit.has_assume_valid = true;
+            if !audit.has_assume_valid {
+                audit.has_assume_valid = true;
+                audit.assume_valid_path = Some(entry.path(&index).to_str_lossy().into_owned());
+            }
         }
         if entry.flags.contains(Flags::SKIP_WORKTREE) {
             audit.has_skip_worktree = true;
+        }
+        if entry.mode == gix::index::entry::Mode::COMMIT {
+            audit.has_gitlink = true;
         }
         if entry.stage() != gix::index::entry::Stage::Unconflicted {
             audit.has_conflicts = true;
@@ -847,9 +855,14 @@ pub fn status_and_index_audit(
         .status(gix::progress::Discard)
         .map_err(|e| format!("init status: {e}"))?
         .dirwalk_options(|opts| {
-            let opts = opts.emit_untracked(EmissionMode::Matching);
+            let mode = if literal_paths.is_some() {
+                EmissionMode::Matching
+            } else {
+                EmissionMode::CollapseDirectory
+            };
+            let opts = opts.emit_untracked(mode);
             if include_ignored {
-                opts.emit_ignored(Some(EmissionMode::Matching))
+                opts.emit_ignored(Some(mode))
             } else {
                 opts.emit_ignored(None)
             }
@@ -951,17 +964,33 @@ pub fn status_and_index_audit(
                         DirStatus::Tracked | DirStatus::Pruned => 0,
                     };
                     if bit != 0 {
+                        let mut is_dir = matches!(
+                            entry.disk_kind,
+                            Some(
+                                gix::dir::entry::Kind::Directory
+                                    | gix::dir::entry::Kind::Repository
+                            )
+                        );
                         if let Ok(rel) = gix::path::from_bstr(entry.rela_path.as_bstr()) {
                             let full = workdir.join(rel.as_ref());
-                            if let Err(SafeFsError::Io(e)) = open_regular_file(&full, true) {
-                                if e.kind() == std::io::ErrorKind::PermissionDenied {
-                                    bit |= STATUS_WT_UNREADABLE;
+                            if !is_dir && entry.disk_kind.is_none() {
+                                if let Ok(meta) = fs::symlink_metadata(&full) {
+                                    is_dir = meta.file_type().is_dir();
+                                }
+                            }
+                            if !is_dir {
+                                if let Err(SafeFsError::Io(e)) = open_regular_file(&full, true) {
+                                    if e.kind() == std::io::ErrorKind::PermissionDenied {
+                                        bit |= STATUS_WT_UNREADABLE;
+                                    }
                                 }
                             }
                         }
-                        *by_path
-                            .entry(entry.rela_path.to_str_lossy().into_owned())
-                            .or_default() |= bit;
+                        let mut path = entry.rela_path.to_str_lossy().into_owned();
+                        if is_dir && !path.ends_with('/') {
+                            path.push('/');
+                        }
+                        *by_path.entry(path).or_default() |= bit;
                     }
                 }
                 IwItem::Rewrite { dirwalk_entry, .. } => {
@@ -1016,6 +1045,88 @@ pub fn require_idle(opened: &OpenedRepository, allow_marker: Option<&str>) -> Re
     Ok(())
 }
 
+/// Write a tree object representing the current on-disk index of `opened`,
+/// refusing unresolved conflict stages (matching Go `Repository.IndexTree`).
+pub fn write_index_tree(opened: &OpenedRepository) -> Result<gix::ObjectId, String> {
+    validate_index_format_file(&opened.repo.index_path())?;
+    let index = opened
+        .repo
+        .open_index()
+        .map_err(|e| format!("open index: {e}"))?;
+    if index
+        .entries()
+        .iter()
+        .any(|e| e.stage() != gix::index::entry::Stage::Unconflicted)
+    {
+        return Err("index has unresolved conflicts".to_string());
+    }
+    let mut editor = opened
+        .repo
+        .empty_tree()
+        .edit()
+        .map_err(|e| format!("create tree editor: {e}"))?;
+    for entry in index.entries() {
+        let path = entry.path(&index);
+        let kind = entry
+            .mode
+            .to_tree_entry_mode()
+            .ok_or_else(|| format!("unsupported index entry mode for {path}"))?
+            .kind();
+        editor
+            .upsert(path, kind, entry.id)
+            .map_err(|e| format!("insert index entry {path}: {e}"))?;
+    }
+    let tree_id = editor
+        .write()
+        .map_err(|e| format!("write index tree: {e}"))?
+        .detach();
+    Ok(tree_id)
+}
+
+/// Compare the on-disk index tree of `opened` against `commit_id`'s root tree
+/// (matching Go `Repository.IndexMatches`).
+pub fn index_matches_commit(
+    opened: &OpenedRepository,
+    commit_id: gix::ObjectId,
+) -> Result<bool, String> {
+    let idx_tree = write_index_tree(opened)?;
+    let commit_tree = opened
+        .repo
+        .find_commit(commit_id)
+        .map_err(|e| format!("lookup commit {commit_id}: {e}"))?
+        .tree_id()
+        .map_err(|e| format!("read commit tree: {e}"))?
+        .detach();
+    Ok(idx_tree == commit_tree)
+}
+
+fn check_no_nested_git_repos(root: &Path) -> Result<(), String> {
+    fn walk(root: &Path, dir: &Path) -> Result<(), String> {
+        let rd = fs::read_dir(dir)
+            .map_err(|e| format!("inspect worktree directory {}: {e}", dir.display()))?;
+        for entry in rd {
+            let entry =
+                entry.map_err(|e| format!("inspect worktree directory {}: {e}", dir.display()))?;
+            let name = entry.file_name();
+            let path = entry.path();
+            let ft = entry
+                .file_type()
+                .map_err(|e| format!("inspect worktree entry {}: {e}", path.display()))?;
+            if name == ".git" {
+                if dir != root {
+                    return Err(format!("nested Git repository at {}", dir.display()));
+                }
+                continue;
+            }
+            if ft.is_dir() && !ft.is_symlink() {
+                walk(root, &path)?;
+            }
+        }
+        Ok(())
+    }
+    walk(root, root)
+}
+
 // ---------------------------------------------------------------------------
 // Safe worktree removal (replaces `remove.go`)
 // ---------------------------------------------------------------------------
@@ -1027,9 +1138,11 @@ pub struct ExpectedWorktreePaths {
     pub work_dir: PathBuf,
 }
 
-/// Fail-closed linked worktree removal matching `Repository.RemoveWorktree`:
-/// refuses locked, invalid, symlinked, dirty, ignored (unless `discard_ignored`),
-/// flagged (`ASSUME_VALID`/`SKIP_WORKTREE`), mid-operation, or moved checkouts.
+/// Fail-closed linked worktree removal matching `Repository.RemoveWorktree`
+/// plus pre-delete safety checks: refuses locked, invalid, symlinked, dirty,
+/// ignored (unless `discard_ignored`), flagged (`ASSUME_VALID`/`SKIP_WORKTREE`),
+/// gitlink/submodule, nested `.git` repository, nested registered worktree,
+/// cwd-inside-checkout, mid-operation, or moved checkouts.
 pub fn remove_worktree(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
@@ -1037,6 +1150,27 @@ pub fn remove_worktree(
     expected: &ExpectedWorktreePaths,
     expected_head: &HeadInfo,
     discard_ignored: bool,
+) -> Result<(), String> {
+    let cwd = std::env::current_dir().ok();
+    remove_worktree_with_cwd(
+        opened,
+        env,
+        name,
+        expected,
+        expected_head,
+        discard_ignored,
+        cwd.as_deref(),
+    )
+}
+
+pub fn remove_worktree_with_cwd(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    name: &str,
+    expected: &ExpectedWorktreePaths,
+    expected_head: &HeadInfo,
+    discard_ignored: bool,
+    cwd: Option<&Path>,
 ) -> Result<(), String> {
     let trees = list_worktrees(opened)?;
     let wt = trees
@@ -1053,6 +1187,23 @@ pub fn remove_worktree(
     let want_path = fs::canonicalize(&expected.work_dir).map_err(|e| e.to_string())?;
     if actual_path != want_path {
         return Err("worktree registration path changed".to_string());
+    }
+
+    let exp_clean = lexically_clean(&expected.work_dir);
+    let fallback_cwd = if cwd.is_none() {
+        std::env::current_dir().ok()
+    } else {
+        None
+    };
+    if let Some(caller_cwd) = cwd.or(fallback_cwd.as_deref()) {
+        let caller_clean = lexically_clean(caller_cwd);
+        let caller_canon = fs::canonicalize(caller_cwd).unwrap_or_else(|_| caller_clean.clone());
+        if caller_canon.starts_with(&want_path) || caller_clean.starts_with(&exp_clean) {
+            return Err(
+                "current directory is inside this checkout; run `tasks cleanup` elsewhere"
+                    .to_string(),
+            );
+        }
     }
 
     let dir_meta = fs::symlink_metadata(&expected.work_dir).map_err(|e| e.to_string())?;
@@ -1078,6 +1229,9 @@ pub fn remove_worktree(
     if audit.has_assume_valid || audit.has_skip_worktree {
         return Err("worktree has assume-unchanged or skip-worktree index entries".to_string());
     }
+    if audit.has_gitlink {
+        return Err("checkout contains a submodule".to_string());
+    }
     if !changes.is_empty() {
         return Err(format!(
             "worktree has {}; preserve local changes before cleanup",
@@ -1085,6 +1239,27 @@ pub fn remove_worktree(
         ));
     }
     require_idle(&wt_opened, None)?;
+
+    for tree in &trees {
+        if tree.name == name {
+            continue;
+        }
+        let tree_clean = lexically_clean(&tree.path);
+        let tree_canon = fs::canonicalize(&tree.path).unwrap_or_else(|_| tree_clean.clone());
+        if tree_canon.starts_with(&want_path) || tree_clean.starts_with(&exp_clean) {
+            return Err("checkout contains another registered worktree".to_string());
+        }
+    }
+    if let Some(primary_wd) = crate::worktrees::primary_worktree_path(opened) {
+        let primary_clean = lexically_clean(&primary_wd);
+        let primary_canon = fs::canonicalize(&primary_wd).unwrap_or_else(|_| primary_clean.clone());
+        if primary_canon != want_path
+            && (primary_canon.starts_with(&want_path) || primary_clean.starts_with(&exp_clean))
+        {
+            return Err("checkout contains another registered worktree".to_string());
+        }
+    }
+    check_no_nested_git_repos(&want_path)?;
 
     let recheck_meta = fs::symlink_metadata(&expected.work_dir).map_err(|e| e.to_string())?;
     if FileIdentity::from_metadata(&recheck_meta) != dir_id {

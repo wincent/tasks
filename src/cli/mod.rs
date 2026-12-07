@@ -36,7 +36,7 @@ use workflow::{
     build_status_report, check_task_unlocked, checkout_use_lock_path, create_editor_draft,
     describe_task_activity, describe_task_activity_in_state, find_checkout,
     find_cleanup_candidates, find_executable_in_path, launch_detached_background,
-    launch_parallel_runs, launch_pi, merge_task_with_presentation, render_status_report,
+    launch_parallel_runs, launch_pi, merge_task_with_presentation_and_cwd, render_status_report,
     resolve_editor_command, run_detached_command, run_editor_command, task_branch_number,
     watch_status_interactive,
 };
@@ -2177,17 +2177,20 @@ fn cmd_merge(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandE
         head.branch
             .as_deref()
             .and_then(|b| task_branch_number(&store.config.prefix, b))
-            .ok_or_else(|| "pass NUMBER when not on a task branch".to_string())?
+            .ok_or_else(|| {
+                "cannot infer task from current branch; use `tasks merge NUMBER`".to_string()
+            })?
     };
-    let custom_wt = resolve_worktree_arg(args, &ctx.cwd);
+    let _ = branch_signatures(&opened, &ctx.env, BRANCH, &ctx.sig_env)?;
     let out_pres = ctx.stdout_presentation();
     let err_pres = ctx.stderr_presentation();
-    merge_task_with_presentation(
+    merge_task_with_presentation_and_cwd(
         &opened,
         &ctx.env,
         &mut store,
+        &ctx.cwd,
         n,
-        custom_wt.as_deref(),
+        args.value("--worktree").map(Path::new),
         &ctx.sig_env,
         ctx.stdout,
         ctx.stderr,
