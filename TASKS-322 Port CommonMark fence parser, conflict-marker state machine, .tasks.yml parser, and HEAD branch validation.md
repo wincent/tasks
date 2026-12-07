@@ -1,6 +1,6 @@
 # TASKS-322: Port CommonMark fence parser, conflict-marker state machine, .tasks.yml parser, and HEAD branch validation
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
