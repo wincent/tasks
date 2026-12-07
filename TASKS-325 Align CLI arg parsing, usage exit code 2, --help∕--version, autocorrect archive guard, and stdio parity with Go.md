@@ -1,6 +1,6 @@
 # TASKS-325: Align CLI arg parsing, usage exit code 2, --help/--version, autocorrect archive guard, and stdio parity with Go
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
