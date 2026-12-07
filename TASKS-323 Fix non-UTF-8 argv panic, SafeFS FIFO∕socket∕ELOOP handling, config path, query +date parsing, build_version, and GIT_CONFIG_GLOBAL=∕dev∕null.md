@@ -1,6 +1,6 @@
 # TASKS-323: Fix non-UTF-8 argv panic, SafeFS FIFO/socket/ELOOP handling, config path, query +date parsing, build_version, and GIT_CONFIG_GLOBAL=/dev/null
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
