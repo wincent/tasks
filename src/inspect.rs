@@ -275,8 +275,8 @@ pub fn tree_at(
 /// Read immediate entries of the root tree (`dir_path == None`) or a literal
 /// directory path (`dir_path == Some(p)`) in `revision`.
 /// Returns `Ok(None)` when `dir_path` does not exist in `revision`, `Err` when
-/// an intermediate or final path component is not a tree (directory), and `Err`
-/// if any entry in the target tree has a non-UTF-8 filename.
+/// an intermediate or final path component is not a tree (directory), and
+/// preserves non-UTF-8 entry filenames as lossy strings with `invalid_utf8: true`.
 pub fn tree_at_optional(
     opened: &OpenedRepository,
     revision: gix::ObjectId,
@@ -335,18 +335,15 @@ pub fn tree_at_optional(
     let mut out = Vec::new();
     for e in TreeRefIter::from_bytes(&obj.data, hash_kind) {
         let e = e.map_err(|err| format!("parse tree: {err}"))?;
-        let name = std::str::from_utf8(e.filename.as_bytes())
-            .map_err(|_| {
-                format!(
-                    "invalid UTF-8 filename in committed tree: {}",
-                    e.filename.to_str_lossy()
-                )
-            })?
-            .to_owned();
+        let (name, invalid_utf8) = match std::str::from_utf8(e.filename.as_bytes()) {
+            Ok(s) => (s.to_owned(), false),
+            Err(_) => (e.filename.to_str_lossy().into_owned(), true),
+        };
         out.push(TreeEntry {
             name,
             id: e.oid.to_owned(),
             mode: e.mode.value() as u32,
+            invalid_utf8,
         });
     }
     Ok(Some(out))

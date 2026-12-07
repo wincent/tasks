@@ -102,11 +102,17 @@ pub struct PlannedArchiveTicket {
 }
 
 /// Verified in-memory snapshot produced during `tasks archive --query` preview
-/// and revalidated under `metadata.lock` before committing.
+/// and revalidated under the metadata lock (`<common_dir>/tasks/lock`) before committing.
 #[derive(Debug, Clone)]
 pub struct ArchivePlan {
     pub head_id: gix::ObjectId,
     pub tickets: Vec<PlannedArchiveTicket>,
+}
+
+/// Path to the shared metadata lock file (`<common_dir>/tasks/lock`),
+/// matching Go `internal/store/session.go`.
+pub fn metadata_lock_path(common_dir: &Path) -> PathBuf {
+    repo_state_dir(common_dir).join("lock")
 }
 
 struct UpsertItem<'a> {
@@ -133,10 +139,10 @@ struct CommitSpec<'a> {
     moves: Vec<(usize, String, String, bool)>,
 }
 
-fn parse_ticket_topic_path(name: &str, expected_prefix: &str) -> Option<String> {
+fn parse_ticket_topic_path(name: &str) -> Option<String> {
     let base = name.rsplit('/').next().unwrap_or(name);
     let (prefix, number, _) = parse_ticket_base(base)?;
-    if prefix != expected_prefix || !in_ticket_location(name, number) {
+    if !in_ticket_location(name, number) {
         return None;
     }
     Some(format_id(&prefix, number))
@@ -336,7 +342,7 @@ impl<'a> TaskStore<'a> {
         opened: &OpenedRepository,
         env: &DiscoveryEnv,
     ) -> Result<PathBuf, String> {
-        let lock_path = repo_state_dir(&opened.common_dir).join("metadata.lock");
+        let lock_path = metadata_lock_path(&opened.common_dir);
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
         Self::ensure_checkout_locked(opened, env)
@@ -483,11 +489,12 @@ impl<'a> TaskStore<'a> {
                         format!("{dir}/{}", entry.name)
                     };
                     let directory = entry.mode == 0o040000;
+                    let invalid_utf8 = entry.invalid_utf8;
                     TaskEntry {
                         name,
                         tree: Some(entry),
                         directory,
-                        invalid_utf8: false,
+                        invalid_utf8,
                     }
                 })
                 .collect())
@@ -630,13 +637,24 @@ impl<'a> TaskStore<'a> {
         let mut result = Vec::with_capacity(entries.len());
         for entry in entries {
             let base = entry.name.rsplit('/').next().unwrap_or(&entry.name);
+            let directory = entry.mode == 0o040000;
+            if entry.invalid_utf8 {
+                let mut te = entry.clone();
+                te.name = base.to_owned();
+                result.push(TaskEntry {
+                    name: entry.name,
+                    tree: Some(te),
+                    directory,
+                    invalid_utf8: true,
+                });
+                continue;
+            }
             let Some((p, digits, _)) = parse_ticket_base_raw(base) else {
                 continue;
             };
             if p != self.config.prefix || parse_decimal_number(digits).ok() != Some(number) {
                 continue;
             }
-            let directory = entry.mode == 0o040000;
             let mut te = entry.clone();
             te.name = base.to_owned();
             result.push(TaskEntry {
@@ -838,7 +856,7 @@ impl<'a> TaskStore<'a> {
             return Err(format!("invalid default_target_branch {target_branch:?}"));
         }
 
-        let lock_path = repo_state_dir(&opened.common_dir).join("metadata.lock");
+        let lock_path = metadata_lock_path(&opened.common_dir);
         let _lock = StateLock::try_exclusive(&lock_path).map_err(|e| e.to_string())?;
 
         if reference_exact(opened, BRANCH).is_ok() {
@@ -1154,9 +1172,6 @@ impl<'a> TaskStore<'a> {
         let entries = self.entries("", self.committed_rev())?;
         let mut latest = 0usize;
         for entry in &entries {
-            if entry.invalid_utf8 {
-                continue;
-            }
             if let Some((prefix, digits, _)) = parse_ticket_base_raw(&entry.name) {
                 if prefix != self.config.prefix {
                     continue;
@@ -1343,7 +1358,7 @@ impl<'a> TaskStore<'a> {
 
     /// Atomically allocate the next task number, format the task file, ensure
     /// the `tasks/` checkout exists (when `bootstrap_checkout` is true), and
-    /// commit under a single `metadata.lock` acquisition.
+    /// commit under a single metadata lock acquisition.
     pub fn create_task(
         &mut self,
         title: &str,
@@ -1352,11 +1367,11 @@ impl<'a> TaskStore<'a> {
         sig_env: &SignatureEnv,
         bootstrap_checkout: bool,
     ) -> Result<(usize, String, PathBuf), String> {
-        let lock_path = repo_state_dir(&self.opened.common_dir).join("metadata.lock");
+        let lock_path = metadata_lock_path(&self.opened.common_dir);
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
 
-        // Refresh head and checkout state under metadata.lock so concurrent
+        // Refresh head and checkout state under the metadata lock so concurrent
         // creators see the latest committed tasks and never allocate duplicates.
         let cur_head = reference_exact(self.opened, BRANCH)?
             .id
@@ -1539,6 +1554,12 @@ impl<'a> TaskStore<'a> {
         let dir = task.artifact_directory();
         match tree_at_optional(self.opened, self.head_id, Some(&dir))? {
             Some(entries) => {
+                if let Some(bad) = entries.iter().find(|e| e.invalid_utf8) {
+                    return Err(format!(
+                        "invalid UTF-8 filename in committed tree: {}",
+                        bad.name
+                    ));
+                }
                 let mut names: Vec<String> = entries.into_iter().map(|e| e.name).collect();
                 names.sort();
                 Ok(names)
@@ -1570,7 +1591,7 @@ impl<'a> TaskStore<'a> {
         let mut candidates: Vec<(String, String, gix::ObjectId)> = Vec::new();
         let mut non_regular_name: Option<String> = None;
         for entry in all_entries {
-            let Some(id) = parse_ticket_topic_path(&entry.name, &self.config.prefix) else {
+            let Some(id) = parse_ticket_topic_path(&entry.name) else {
                 continue;
             };
             let Some(ref tree) = entry.tree else {
@@ -1641,8 +1662,7 @@ impl<'a> TaskStore<'a> {
             let Some(name) = item.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if name == ARCHIVE_DIR || parse_ticket_topic_path(&name, &self.config.prefix).is_some()
-            {
+            if name == ARCHIVE_DIR || parse_ticket_topic_path(&name).is_some() {
                 scope_paths.push(name);
             }
         }
@@ -1664,7 +1684,7 @@ impl<'a> TaskStore<'a> {
         }
         let mut candidates: BTreeMap<String, WorkingCandidate> = BTreeMap::new();
         for change in changes {
-            let Some(id) = parse_ticket_topic_path(&change.path, &self.config.prefix) else {
+            let Some(id) = parse_ticket_topic_path(&change.path) else {
                 continue;
             };
             let allow_missing = (change.status
@@ -1683,7 +1703,7 @@ impl<'a> TaskStore<'a> {
                 continue;
             }
             let path = entry.path(&index).to_str_lossy().into_owned();
-            let Some(id) = parse_ticket_topic_path(&path, &self.config.prefix) else {
+            let Some(id) = parse_ticket_topic_path(&path) else {
                 continue;
             };
             let allow_missing = entry
@@ -1778,7 +1798,7 @@ impl<'a> TaskStore<'a> {
     }
 
     /// Commit file upserts & deletions atomically to `refs/heads/tasks` under
-    /// `metadata.lock` + CAS `RefTransaction` + optional GPG/SSH commit signing,
+    /// the metadata lock + CAS `RefTransaction` + optional GPG/SSH commit signing,
     /// and safely mirror changes to the verified checked-out `tasks` worktree if present.
     pub fn commit_changes(
         &mut self,
@@ -1787,7 +1807,7 @@ impl<'a> TaskStore<'a> {
         message: &str,
         sig_env: &SignatureEnv,
     ) -> Result<gix::ObjectId, String> {
-        let lock_path = repo_state_dir(&self.opened.common_dir).join("metadata.lock");
+        let lock_path = metadata_lock_path(&self.opened.common_dir);
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
         let items = upserts
@@ -1814,7 +1834,7 @@ impl<'a> TaskStore<'a> {
         )
     }
 
-    /// Confirm under `metadata.lock` that task `number` still targets
+    /// Confirm under the metadata lock that task `number` still targets
     /// `expected_topic`, that its metadata file is clean in any `tasks/`
     /// worktree, and that `refs/heads/tasks` did not move during confirmation
     /// (matching Go `confirmMergeDestination`). Returns the pinned `refs/heads/tasks` OID.
@@ -1823,7 +1843,7 @@ impl<'a> TaskStore<'a> {
         number: usize,
         expected_topic: &str,
     ) -> Result<gix::ObjectId, String> {
-        let lock_path = repo_state_dir(&self.opened.common_dir).join("metadata.lock");
+        let lock_path = metadata_lock_path(&self.opened.common_dir);
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
         let fresh = Self::open(self.opened, self.env)?;
@@ -1851,7 +1871,7 @@ impl<'a> TaskStore<'a> {
     }
 
     /// Atomically record a task lifecycle status (and optional `## Run result`
-    /// note) under `metadata.lock`, verifying `expected_topic` when provided
+    /// note) under the metadata lock, verifying `expected_topic` when provided
     /// and using commit subject `chore: record <status> for <ID>` (matching Go
     /// `setResultForTopic` / `updateTask`).
     pub fn commit_status_for_topic(
@@ -1862,7 +1882,7 @@ impl<'a> TaskStore<'a> {
         expected_topic: Option<&str>,
         sig_env: &SignatureEnv,
     ) -> Result<Task, String> {
-        let lock_path = repo_state_dir(&self.opened.common_dir).join("metadata.lock");
+        let lock_path = metadata_lock_path(&self.opened.common_dir);
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
         let fresh = Self::open(self.opened, self.env)?;
@@ -1935,7 +1955,7 @@ impl<'a> TaskStore<'a> {
         message: &str,
         sig_env: &SignatureEnv,
     ) -> Result<gix::ObjectId, String> {
-        let lock_path = repo_state_dir(&self.opened.common_dir).join("metadata.lock");
+        let lock_path = metadata_lock_path(&self.opened.common_dir);
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
         self.commit_spec_locked(
@@ -1973,7 +1993,7 @@ impl<'a> TaskStore<'a> {
         if old_rel == new_rel {
             return Err(format!("invalid task rename: {old_rel:?} -> {new_rel:?}"));
         }
-        let lock_path = repo_state_dir(&self.opened.common_dir).join("metadata.lock");
+        let lock_path = metadata_lock_path(&self.opened.common_dir);
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
         self.commit_spec_locked(
@@ -2014,7 +2034,7 @@ impl<'a> TaskStore<'a> {
             validate_worktree_rel_path(del.as_bytes())?;
         }
 
-        // 2. Re-read fresh head under metadata.lock.
+        // 2. Re-read fresh head under the metadata lock.
         let cur_head = reference_exact(self.opened, BRANCH)?
             .id
             .ok_or_else(|| "refs/heads/tasks is symbolic".to_string())?;
@@ -2589,7 +2609,7 @@ impl<'a> TaskStore<'a> {
         })
     }
 
-    /// Revalidate a confirmed `ArchivePlan` under `metadata.lock` and archive
+    /// Revalidate a confirmed `ArchivePlan` under the metadata lock and archive
     /// all planned tasks in a single atomic commit (`chore: archive <N> selected tasks`).
     pub fn archive_planned_tasks(
         &mut self,
@@ -2599,7 +2619,7 @@ impl<'a> TaskStore<'a> {
         if plan.tickets.is_empty() {
             return Ok(Vec::new());
         }
-        let lock_path = repo_state_dir(&self.opened.common_dir).join("metadata.lock");
+        let lock_path = metadata_lock_path(&self.opened.common_dir);
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
 
@@ -2670,7 +2690,7 @@ impl<'a> TaskStore<'a> {
         if numbers.is_empty() {
             return Ok(Vec::new());
         }
-        let lock_path = repo_state_dir(&self.opened.common_dir).join("metadata.lock");
+        let lock_path = metadata_lock_path(&self.opened.common_dir);
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
 
@@ -2783,11 +2803,11 @@ impl<'a> TaskStore<'a> {
             stored_paths.push(format!("{dir}/{name}"));
         }
 
-        let lock_path = repo_state_dir(&self.opened.common_dir).join("metadata.lock");
+        let lock_path = metadata_lock_path(&self.opened.common_dir);
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
 
-        // Enforce exact head + re-verify unarchived task existence under metadata.lock
+        // Enforce exact head + re-verify unarchived task existence under the metadata lock
         // so a concurrent archive or deletion cannot be bypassed by storing artifacts.
         let cur_head = reference_exact(self.opened, BRANCH)?
             .id
@@ -3526,11 +3546,12 @@ pub fn verify_history_independence(
     }
     let witness_path = repo_state_dir(&opened.common_dir).join("history-independence");
     let needle = format!("{tasks_id} {target_id}");
-    if let Ok((bytes, _)) = read_bounded_regular_file(&witness_path, true, 16 << 10) {
-        if let Ok(text) = std::str::from_utf8(&bytes) {
-            if text.lines().any(|l| l == needle) {
-                return Ok(());
-            }
+    let existing_witness = read_bounded_regular_file(&witness_path, true, 16 << 10)
+        .ok()
+        .and_then(|(bytes, _)| String::from_utf8(bytes).ok());
+    if let Some(ref text) = existing_witness {
+        if text.lines().any(|l| l == needle) {
+            return Ok(());
         }
     }
     match opened.repo.merge_base(tasks_id, target_id) {
@@ -3552,7 +3573,7 @@ pub fn verify_history_independence(
         .parent()
         .is_some_and(|dir| validate_existing_state_dir(dir).unwrap_or(false))
     {
-        let existing = fs::read_to_string(&witness_path).unwrap_or_else(|_| "v1\n".to_string());
+        let existing = existing_witness.as_deref().unwrap_or("v1\n");
         let mut lines: Vec<&str> = existing
             .lines()
             .filter(|l| *l != "v1" && !l.is_empty())

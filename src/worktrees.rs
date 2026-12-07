@@ -244,7 +244,9 @@ fn inspect_worktree_registration(wt_admin: &Path) -> (PathBuf, Option<String>) {
         dot_git.clone()
     };
 
-    // Validate existence of checkout directory and back-link `.git` file.
+    // Validate existence of checkout directory and worktree admin metadata.
+    // Missing `<checkout>/.git` intentionally flows into `open_fail_closed`
+    // so broken linked worktrees fail closed (matching Go `git_worktree_validate`).
     if !checkout_path.exists() {
         return (
             checkout_path,
@@ -258,12 +260,6 @@ fn inspect_worktree_registration(wt_admin: &Path) -> (PathBuf, Option<String>) {
         return (
             checkout_path,
             Some("worktree commondir is missing".to_string()),
-        );
-    }
-    if !dot_git.is_file() {
-        return (
-            checkout_path,
-            Some("worktree .git link file is missing".to_string()),
         );
     }
     (checkout_path, None)

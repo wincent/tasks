@@ -1527,7 +1527,7 @@ fn add_attached_worktree_writes_initial_head_reflog_respecting_log_all_ref_updat
 }
 
 #[test]
-fn store_committed_topics_filters_prefix_and_store_artifacts_rejects_batch_duplicates() {
+fn store_committed_topics_includes_legacy_prefixes_and_store_artifacts_rejects_batch_duplicates() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     fs::create_dir(&repo_dir).unwrap();
@@ -1546,7 +1546,7 @@ fn store_committed_topics_filters_prefix_and_store_artifacts_rejects_batch_dupli
     let mut store =
         TaskStore::init(&opened, &env, "TASKS", Some("main"), &test_sig_env(), false).unwrap();
 
-    // Commit a real TASKS-1 ticket plus foreign-prefix files (including invalid UTF-8!).
+    // Commit a TASKS-1 ticket, legacy-prefix tickets (active + archived), and non-ticket files.
     store
         .commit_changes(
             &[
@@ -1555,14 +1555,14 @@ fn store_committed_topics_filters_prefix_and_store_artifacts_rejects_batch_dupli
                     b"# TASKS-1: Real\n\nStatus: active\nTopic: real-topic\n\n## Description\n\nBody.\n",
                 ),
                 (
-                    "OTHER-1 Foreign.md",
-                    b"# OTHER-1: Foreign\n\nStatus: active\nTopic: foreign-topic\n\n## Description\n\nBody.\n",
+                    "OTHER-1 Legacy.md",
+                    b"# OTHER-1: Legacy\n\nStatus: active\nTopic: legacy-topic\n\n## Description\n\nBody.\n",
                 ),
-                ("OTHER-2 InvalidUtf8.md", b"\xff\xfeTopic: bad\n"),
                 (
                     "archive/0/OTHER-3 Archived.md",
-                    b"# OTHER-3: Archived\n\nStatus: done\nTopic: foreign-archived\n",
+                    b"# OTHER-3: Archived\n\nStatus: done\nTopic: legacy-archived\n",
                 ),
+                ("notes.md", b"\xff\xfeTopic: ignored-non-ticket\n"),
             ],
             &[],
             "add mixed prefix files",
@@ -1570,13 +1570,45 @@ fn store_committed_topics_filters_prefix_and_store_artifacts_rejects_batch_dupli
         )
         .unwrap();
 
-    // 1. committed_topics must filter strictly by self.config.prefix ("TASKS").
+    // 1. committed_topics must protect all valid ticket prefixes (including legacy prefixes)
+    //    while ignoring non-ticket files.
     let topics = store.committed_topics().unwrap();
-    assert_eq!(topics.len(), 1, "unexpected topics: {topics:?}");
+    assert_eq!(topics.len(), 3, "unexpected topics: {topics:?}");
     assert_eq!(
         topics.get("real-topic").map(String::as_str),
         Some("TASKS-1")
     );
+    assert_eq!(
+        topics.get("legacy-topic").map(String::as_str),
+        Some("OTHER-1")
+    );
+    assert_eq!(
+        topics.get("legacy-archived").map(String::as_str),
+        Some("OTHER-3")
+    );
+
+    // A legacy-prefix ticket with invalid UTF-8 content must fail closed in committed_topics.
+    store
+        .commit_changes(
+            &[("OTHER-2 InvalidUtf8.md", b"\xff\xfeTopic: bad\n")],
+            &[],
+            "add invalid utf8 legacy ticket",
+            &test_sig_env(),
+        )
+        .unwrap();
+    let utf8_err = store.committed_topics().unwrap_err();
+    assert!(
+        utf8_err.contains("OTHER-2 InvalidUtf8.md") && utf8_err.contains("task must be UTF-8"),
+        "expected fail-closed UTF-8 error for legacy-prefix ticket, got: {utf8_err}"
+    );
+    store
+        .commit_changes(
+            &[],
+            &["OTHER-2 InvalidUtf8.md"],
+            "remove invalid utf8 legacy ticket",
+            &test_sig_env(),
+        )
+        .unwrap();
 
     // 2. store_artifacts must reject duplicate filenames within a single batch before committing.
     let task = store.read(1).unwrap();

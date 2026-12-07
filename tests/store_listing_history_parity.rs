@@ -644,16 +644,23 @@ fn test_check_completeness_structural_duplicates_ordering_and_non_utf8() {
         "{err}"
     );
 
-    // Non-UTF-8 committed filename in prospective mode rejected by `tree_at` and `check`
+    // Non-UTF-8 committed filename in prospective mode preserves lossy entry with
+    // `invalid_utf8: true` so `list`/`check` report per-entry errors alongside valid tasks,
+    // unrelated `show` succeeds, and highest-numbered non-UTF-8 `show` (latest) fails closed.
     let tmp3 = TempDir::new().unwrap();
     let (repo3, home3) = init_repo(&tmp3, "CHK", false);
     let cfg_blob = hash_blob(&repo3, b"prefix: CHK\n");
-    let task_blob = hash_blob(&repo3, b"# CHK-1: Bad\n\nStatus: open\n");
+    let good_blob = hash_blob(&repo3, b"# CHK-1: Good\n\nStatus: open\n");
+    let bad_blob = hash_blob(&repo3, b"# CHK-2: Bad\n\nStatus: open\n");
+    let broken_blob = hash_blob(&repo3, b"# CHK-3: Broken\n\nStatus: bogus\n");
     let mut tree_input = Vec::new();
     tree_input.extend_from_slice(format!("100644 blob {cfg_blob}\t.tasks.yml\n").as_bytes());
-    tree_input.extend_from_slice(format!("100644 blob {task_blob}\tCHK-1 Bad").as_bytes());
+    tree_input.extend_from_slice(format!("100644 blob {good_blob}\tCHK-1 Good.md\n").as_bytes());
+    tree_input.extend_from_slice(format!("100644 blob {bad_blob}\tCHK-2 Bad").as_bytes());
     tree_input.push(0xff);
     tree_input.extend_from_slice(b".md\n");
+    tree_input
+        .extend_from_slice(format!("100644 blob {broken_blob}\tCHK-3 Broken.md\n").as_bytes());
     let bad_tree = mktree_bytes(&repo3, &tree_input);
     let bad_commit = run_git(
         &repo3,
@@ -666,12 +673,62 @@ fn test_check_completeness_structural_duplicates_ordering_and_non_utf8() {
     let env3 = clean_env(&home3);
     let opened3 = open_fail_closed(&repo3, &env3, &OpenHooks::default()).unwrap();
     let commit_oid = gix::ObjectId::from_hex(bad_commit.as_bytes()).unwrap();
-    let tree_err = tree_at(&opened3, commit_oid, None).unwrap_err();
-    assert!(tree_err.contains("invalid UTF-8"), "{tree_err}");
+    let tree_entries = tree_at(&opened3, commit_oid, None).unwrap();
+    let bad_entry = tree_entries
+        .iter()
+        .find(|e| e.invalid_utf8)
+        .expect("expected invalid_utf8 entry in tree_at");
+    assert!(bad_entry.name.starts_with("CHK-2 Bad"), "{bad_entry:?}");
 
+    // `check` reports both the non-UTF-8 filename AND other per-entry errors.
     let (code, _, err) = invoke_cli(&repo3, &home3, &["check"]);
     assert_eq!(code, 1);
-    assert!(err.contains("invalid UTF-8"), "{err}");
+    assert!(err.contains("invalid task title"), "{err}");
+    assert!(err.contains("expected exactly one Status:"), "{err}");
+
+    // `list` renders valid partial results (CHK-1) while reporting per-entry errors on stderr.
+    let (code, out, err) = invoke_cli(&repo3, &home3, &["list"]);
+    assert_eq!(code, 1);
+    assert!(out.contains("CHK-1"), "expected partial list output: {out}");
+    assert!(err.contains("invalid task title"), "{err}");
+
+    // `show 1` succeeds despite unrelated non-UTF-8 committed CHK-2.
+    let (code, out, err) = invoke_cli(&repo3, &home3, &["show", "1"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("# CHK-1: Good"), "{out}");
+
+    // `show 2` fails with per-entry invalid task title error.
+    let (code, _, err) = invoke_cli(&repo3, &home3, &["show", "2"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("invalid task title"), "{err}");
+
+    // Highest-numbered non-UTF-8 committed ticket must NOT be silently skipped by `show` (read_latest).
+    let high_blob = hash_blob(&repo3, b"# CHK-10: High\n\nStatus: open\n");
+    let mut latest_tree_input = Vec::new();
+    latest_tree_input.extend_from_slice(format!("100644 blob {cfg_blob}\t.tasks.yml\n").as_bytes());
+    latest_tree_input
+        .extend_from_slice(format!("100644 blob {good_blob}\tCHK-1 Good.md\n").as_bytes());
+    latest_tree_input.extend_from_slice(format!("100644 blob {high_blob}\tCHK-10 High").as_bytes());
+    latest_tree_input.push(0xff);
+    latest_tree_input.extend_from_slice(b".md\n");
+    let latest_bad_tree = mktree_bytes(&repo3, &latest_tree_input);
+    let latest_bad_commit = run_git(
+        &repo3,
+        &[
+            "commit-tree",
+            &latest_bad_tree,
+            "-m",
+            "highest non-utf8 filename",
+        ],
+    )
+    .trim()
+    .to_owned();
+    run_git(&repo3, &["update-ref", BRANCH, &latest_bad_commit]);
+
+    let (code, out, err) = invoke_cli(&repo3, &home3, &["show"]);
+    assert_eq!(code, 1, "read_latest must not silently skip CHK-10: {out}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("invalid task title"), "{err}");
 }
 
 #[test]
