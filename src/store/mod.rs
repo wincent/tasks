@@ -26,8 +26,9 @@ use crate::history::{
     scan_topic_blobs, tree_ticket_entries,
 };
 use crate::inspect::{
-    peel_commit, read_head, reference_exact, references_with_prefix, require_idle, resolve_commit,
-    status_and_index_audit, tree_at, tree_at_optional,
+    STATUS_CONFLICTED, STATUS_INDEX_DELETED, STATUS_WT_DELETED, peel_commit, read_head,
+    reference_exact, references_with_prefix, require_idle, resolve_commit, status_and_index_audit,
+    tree_at, tree_at_optional,
 };
 use crate::safe_fs::{
     FileIdentity, MAX_CONFIG_BYTES, SafeFsError, create_private_temp_dir, open_regular_append,
@@ -130,6 +131,15 @@ struct CommitSpec<'a> {
     bootstrap_checkout: bool,
     rename: Option<RenameCheck<'a>>,
     moves: Vec<(usize, String, String, bool)>,
+}
+
+fn parse_ticket_topic_path(name: &str, expected_prefix: &str) -> Option<String> {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    let (prefix, number, _) = parse_ticket_base(base)?;
+    if prefix != expected_prefix || !in_ticket_location(name, number) {
+        return None;
+    }
+    Some(format_id(&prefix, number))
 }
 
 /// Validate that a destination branch name is not in the reserved `task/`
@@ -966,13 +976,13 @@ impl<'a> TaskStore<'a> {
         Ok(result.tasks)
     }
 
-    fn read_inner(
+    fn read_inner_opt(
         &self,
         number: usize,
         include_archived: bool,
         for_display: bool,
         strict_parse: bool,
-    ) -> Result<Task, String> {
+    ) -> Result<Option<Task>, String> {
         let id = format_id(&self.config.prefix, number);
         let selected = if !self.checked_out {
             self.committed_ticket_entries(self.head_id, number, include_archived)?
@@ -1013,9 +1023,7 @@ impl<'a> TaskStore<'a> {
                 "{miss} is missing from the shared checkout; restore it before retrying"
             ));
         } else {
-            return Err(format!(
-                "expected one {id} task in the shared store; found 0: task not found"
-            ));
+            return Ok(None);
         }
 
         let entry = &selected[0];
@@ -1047,7 +1055,7 @@ impl<'a> TaskStore<'a> {
             (title, status)
         };
 
-        Ok(Task {
+        Ok(Some(Task {
             number,
             title,
             status,
@@ -1055,7 +1063,54 @@ impl<'a> TaskStore<'a> {
             archived: entry.name.contains('/'),
             content: text,
             activity: Vec::new(),
-        })
+        }))
+    }
+
+    fn read_inner(
+        &self,
+        number: usize,
+        include_archived: bool,
+        for_display: bool,
+        strict_parse: bool,
+    ) -> Result<Task, String> {
+        match self.read_inner_opt(number, include_archived, for_display, strict_parse)? {
+            Some(task) => Ok(task),
+            None => {
+                let id = format_id(&self.config.prefix, number);
+                Err(format!(
+                    "expected one {id} task in the shared store; found 0: task not found"
+                ))
+            }
+        }
+    }
+
+    /// Read a single ticket by number (searches active root + canonical archive bucket),
+    /// returning `Ok(None)` ONLY when no ticket exists (`TaskNotFound`). Malformed,
+    /// unreadable, duplicate, or missing-committed tickets return `Err`.
+    pub fn read_optional(&self, number: usize) -> Result<Option<Task>, String> {
+        self.read_inner_opt(number, true, false, false)
+    }
+
+    /// Re-read the current committed `refs/heads/tasks` head revision, verifying
+    /// that a checked-out `tasks/` worktree is still on `refs/heads/tasks`.
+    pub fn current_head_id(&self) -> Result<gix::ObjectId, String> {
+        if self.checked_out {
+            let wt = open_fail_closed(&self.worktree_path, self.env, &OpenHooks::default())
+                .map_err(|e| {
+                    format!("open tasks worktree {}: {e}", self.worktree_path.display())
+                })?;
+            let wt_head = read_head(&wt)?;
+            if wt_head.branch.as_deref() != Some(BRANCH) {
+                return Err("task checkout is not on the committed tasks branch".to_string());
+            }
+            wt_head
+                .id
+                .ok_or_else(|| "task checkout is not on the committed tasks branch".to_string())
+        } else {
+            let r =
+                reference_exact(self.opened, BRANCH).map_err(|e| format!("read {BRANCH}: {e}"))?;
+            r.id.ok_or_else(|| "task checkout is not on the committed tasks branch".to_string())
+        }
     }
 
     /// Read a single ticket by number (searches active root + canonical archive bucket),
@@ -1342,11 +1397,63 @@ impl<'a> TaskStore<'a> {
 
     /// Verify the checked-out `tasks/` worktree (if present) is idle and has no
     /// uncommitted/staged changes or safety-hiding index flags on `selected` paths.
+    /// For prospective stores, verifies no external clean filters apply to `selected`.
     pub fn require_clean(&self, selected: &[&str]) -> Result<(), String> {
         for &rel in selected {
             validate_worktree_rel_path(rel.as_bytes())?;
         }
         if !self.checked_out {
+            if selected.is_empty() {
+                return Ok(());
+            }
+            let records =
+                prospective_worktree_config(self.opened, self.env, "tasks", Some(BRANCH))?;
+            let ext_filters = configured_external_filters(&records);
+            if ext_filters.is_empty() {
+                return Ok(());
+            }
+            let tree_id = self
+                .opened
+                .repo
+                .find_commit(self.head_id)
+                .map_err(|e| format!("read tasks commit: {e}"))?
+                .tree_id()
+                .map_err(|e| format!("read tasks tree: {e}"))?
+                .detach();
+            let index = self
+                .opened
+                .repo
+                .index_from_tree(&tree_id)
+                .map_err(|e| format!("build prospective tasks index: {e}"))?;
+            let mut attr_stack = self
+                .opened
+                .repo
+                .attributes_only(&index, AttrSource::IdMapping)
+                .map_err(|e| format!("load prospective tasks attributes: {e}"))?
+                .detach();
+            let mut attr_out = attr_stack.selected_attribute_matches(["filter"]);
+            for &rel in selected {
+                let plat = attr_stack
+                    .at_entry(
+                        rel.as_bytes().as_bstr(),
+                        Some(EntryKind::Blob.into()),
+                        &self.opened.repo.objects,
+                    )
+                    .map_err(|e| format!("read attributes for '{rel}': {e}"))?;
+                plat.matching_attributes(&mut attr_out);
+                if let Some(m) = attr_out.iter_selected().next() {
+                    if let attrs::StateRef::Value(v) = m.assignment.state {
+                        let driver = v.as_bstr().to_str_lossy();
+                        if let Some(ops) = ext_filters.get(driver.as_ref()) {
+                            if ops.contains("clean") || ops.contains("process") {
+                                return Err(format!(
+                                    "path '{rel}' requires external filter '{driver}'; tasktool does not execute external filters"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             return Ok(());
         }
         let wt = open_fail_closed(&self.worktree_path, self.env, &OpenHooks::default())
@@ -1440,60 +1547,220 @@ impl<'a> TaskStore<'a> {
         }
     }
 
-    /// Fast ODB scan of all committed `Topic:` values across active + archived tickets.
+    /// Fast ODB scan of all committed `Topic:` values across active + archived
+    /// tickets at `self.head_id`, failing closed on invalid archive bucket
+    /// directories, non-regular ticket entries, invalid UTF-8, or malformed topics.
     pub fn committed_topics(&self) -> Result<HashMap<String, String>, String> {
-        let mut candidates: Vec<(String, String, gix::ObjectId)> = Vec::new();
-        for e in tree_at(self.opened, self.head_id, None)? {
-            if let Some((pref, n, _)) = parse_ticket_base(&e.name) {
-                if pref == self.config.prefix && (e.mode == 0o100644 || e.mode == 0o100755) {
-                    candidates.push((e.name, format_id(&pref, n), e.id));
-                }
-            }
+        self.committed_topics_at(self.head_id)
+    }
+
+    /// Fast ODB scan of all committed `Topic:` values across active + archived
+    /// tickets (including legacy prefixes) at `revision`.
+    pub fn committed_topics_at(
+        &self,
+        revision: gix::ObjectId,
+    ) -> Result<HashMap<String, String>, String> {
+        let mut all_entries = self.entries("", Some(revision))?;
+        let (archived, arch_failures) = self.archive_entries(Some(revision));
+        if !arch_failures.is_empty() {
+            return Err(arch_failures.join("\n"));
         }
-        if let Ok(buckets) = tree_at(self.opened, self.head_id, Some(ARCHIVE_DIR)) {
-            for b in buckets {
-                if b.mode != 0o040000 {
-                    continue;
+        all_entries.extend(archived);
+
+        let mut candidates: Vec<(String, String, gix::ObjectId)> = Vec::new();
+        let mut non_regular_name: Option<String> = None;
+        for entry in all_entries {
+            let Some(id) = parse_ticket_topic_path(&entry.name, &self.config.prefix) else {
+                continue;
+            };
+            let Some(ref tree) = entry.tree else {
+                continue;
+            };
+            if tree.mode != 0o100644 && tree.mode != 0o100755 {
+                non_regular_name = Some(entry.name);
+                break;
+            }
+            candidates.push((entry.name, id, tree.id));
+        }
+
+        let oids: Vec<gix::ObjectId> = candidates.iter().map(|c| c.2).collect();
+        let mut topics: HashMap<String, String> = HashMap::new();
+        if !oids.is_empty() {
+            let scan = scan_topic_blobs(self.opened, &oids);
+            for m in scan.matches {
+                let (ref name, ref id, _) = candidates[m.index];
+                if m.flags & TOPIC_BLOB_INVALID_UTF8 != 0 {
+                    return Err(format!("read topic in {name}: task must be UTF-8"));
                 }
-                let dir = format!("{ARCHIVE_DIR}/{}", b.name);
-                if !valid_archive_bucket(&dir) {
-                    continue;
+                let text = std::str::from_utf8(&m.data)
+                    .map_err(|_| format!("read topic in {name}: task must be UTF-8"))?;
+                let topic = if m.flags == TOPIC_BLOB_TOPIC_HEADER {
+                    parse_topic_header(text)
+                } else {
+                    parse_topic(text)
                 }
-                for e in tree_at(self.opened, self.head_id, Some(&dir))? {
-                    if let Some((pref, n, _)) = parse_ticket_base(&e.name) {
-                        if pref == self.config.prefix && (e.mode == 0o100644 || e.mode == 0o100755)
-                        {
-                            candidates.push((
-                                format!("{dir}/{}", e.name),
-                                format_id(&pref, n),
-                                e.id,
-                            ));
+                .map_err(|e| format!("read topic in {name}: {e}"))?;
+                if let Some(t) = topic {
+                    match topics.get(&t) {
+                        Some(existing) if existing.as_str() <= id.as_str() => {}
+                        _ => {
+                            topics.insert(t, id.clone());
                         }
                     }
                 }
             }
-        }
-        let oids: Vec<gix::ObjectId> = candidates.iter().map(|c| c.2).collect();
-        let scan = scan_topic_blobs(self.opened, &oids);
-        let mut topics = HashMap::new();
-        for m in scan.matches {
-            let (ref name, ref id, _) = candidates[m.index];
-            if m.flags & TOPIC_BLOB_INVALID_UTF8 != 0 {
-                return Err(format!("read topic in {name}: task must be UTF-8"));
+            if let Some(err) = scan.failed_err {
+                if let Some(idx) = scan.failed_index {
+                    if let Some((name, _, _)) = candidates.get(idx) {
+                        return Err(format!("read topic in {name}: {err}"));
+                    }
+                }
+                return Err(err);
             }
-            let text = std::str::from_utf8(&m.data)
-                .map_err(|_| format!("read topic in {name}: task must be UTF-8"))?;
-            let topic = if m.flags == TOPIC_BLOB_TOPIC_HEADER {
-                parse_topic_header(text)?
-            } else {
-                parse_topic(text)?
+        }
+        if let Some(name) = non_regular_name {
+            return Err(format!("read topic in {name}: task must be a regular file"));
+        }
+        Ok(topics)
+    }
+
+    /// Read recorded `Topic:` values from dirty, untracked, ignored, or
+    /// index-flagged ticket files in the checked-out `tasks/` working tree
+    /// without re-reading clean committed tickets (matching Go `Store.WorkingTopics`).
+    pub fn working_topics(&self) -> Result<HashMap<String, String>, String> {
+        if !self.checked_out {
+            return Ok(HashMap::new());
+        }
+        let rd = fs::read_dir(&self.worktree_path)
+            .map_err(|e| format!("read tasks worktree {}: {e}", self.worktree_path.display()))?;
+        let mut scope_paths: Vec<String> = Vec::new();
+        for item in rd {
+            let item = item.map_err(|e| {
+                format!("read tasks worktree {}: {e}", self.worktree_path.display())
+            })?;
+            let Some(name) = item.file_name().to_str().map(str::to_owned) else {
+                continue;
             };
-            if let Some(t) = topic {
-                topics.insert(t, id.clone());
+            if name == ARCHIVE_DIR || parse_ticket_topic_path(&name, &self.config.prefix).is_some()
+            {
+                scope_paths.push(name);
             }
         }
-        if let Some(err) = scan.failed_err {
-            return Err(err);
+
+        let wt = open_fail_closed(&self.worktree_path, self.env, &OpenHooks::default())
+            .map_err(|e| format!("open tasks worktree {}: {e}", self.worktree_path.display()))?;
+        let scope_refs: Vec<&str> = scope_paths.iter().map(String::as_str).collect();
+        let (changes, _) = status_and_index_audit(&wt, true, Some(&scope_refs))?;
+
+        validate_index_format_file(&wt.repo.index_path())?;
+        let index = wt
+            .repo
+            .open_index()
+            .map_err(|e| format!("open tasks index: {e}"))?;
+
+        struct WorkingCandidate {
+            id: String,
+            allow_missing: bool,
+        }
+        let mut candidates: BTreeMap<String, WorkingCandidate> = BTreeMap::new();
+        for change in changes {
+            let Some(id) = parse_ticket_topic_path(&change.path, &self.config.prefix) else {
+                continue;
+            };
+            let allow_missing = (change.status
+                & (STATUS_WT_DELETED | STATUS_INDEX_DELETED | STATUS_CONFLICTED))
+                != 0;
+            candidates
+                .entry(change.path)
+                .and_modify(|c| c.allow_missing = c.allow_missing || allow_missing)
+                .or_insert(WorkingCandidate { id, allow_missing });
+        }
+        for entry in index.entries() {
+            let flagged = entry.flags.intersects(
+                IndexFlags::ASSUME_VALID | IndexFlags::SKIP_WORKTREE | IndexFlags::INTENT_TO_ADD,
+            ) || entry.stage() != gix::index::entry::Stage::Unconflicted;
+            if !flagged {
+                continue;
+            }
+            let path = entry.path(&index).to_str_lossy().into_owned();
+            let Some(id) = parse_ticket_topic_path(&path, &self.config.prefix) else {
+                continue;
+            };
+            let allow_missing = entry
+                .flags
+                .intersects(IndexFlags::SKIP_WORKTREE | IndexFlags::ASSUME_VALID)
+                || entry.stage() != gix::index::entry::Stage::Unconflicted;
+            candidates
+                .entry(path)
+                .and_modify(|c| c.allow_missing = c.allow_missing || allow_missing)
+                .or_insert(WorkingCandidate { id, allow_missing });
+        }
+
+        if candidates.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut topics: HashMap<String, String> = HashMap::new();
+        let mut checked_dirs: HashSet<String> = HashSet::new();
+        for (name, candidate) in candidates {
+            if let Some((dir, _)) = name.rsplit_once('/') {
+                if !dir.is_empty() && checked_dirs.insert(dir.to_owned()) {
+                    metadata_parents(&self.worktree_path, dir, ARCHIVE_DIR)?;
+                }
+            }
+            let full = self.worktree_path.join(&name);
+            let mut file = match open_regular_file(&full, true) {
+                Ok((f, _)) => f,
+                Err(SafeFsError::NotFound) => {
+                    if candidate.allow_missing {
+                        continue;
+                    }
+                    return Err(format!(
+                        "read topic in {name}: task disappeared while reading"
+                    ));
+                }
+                Err(SafeFsError::NotRegularFile) => {
+                    return Err(format!("read topic in {name}: task must be a regular file"));
+                }
+                Err(SafeFsError::TooLarge(limit)) => {
+                    return Err(format!(
+                        "read topic in {name}: file exceeds maximum size of {limit} bytes"
+                    ));
+                }
+                Err(SafeFsError::Io(e)) => {
+                    return Err(format!("read topic in {name}: {e}"));
+                }
+            };
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)
+                .map_err(|e| format!("read topic in {name}: {e}"))?;
+            let text = std::str::from_utf8(&buf)
+                .map_err(|_| format!("read topic in {name}: task must be UTF-8"))?;
+            let topic = parse_topic(text).map_err(|e| format!("read topic in {name}: {e}"))?;
+            if let Some(t) = topic {
+                match topics.get(&t) {
+                    Some(existing) if existing.as_str() <= candidate.id.as_str() => {}
+                    _ => {
+                        topics.insert(t, candidate.id);
+                    }
+                }
+            }
+        }
+        Ok(topics)
+    }
+
+    /// Check both committed and working-tree recorded `Topic:` values so local
+    /// edits cannot hide a destination already recorded in shared history and
+    /// uncommitted local tickets also protect their target branch.
+    pub fn recorded_topics(&self) -> Result<HashMap<String, String>, String> {
+        let mut topics = self.committed_topics_at(self.head_id)?;
+        for (topic, id) in self.working_topics()? {
+            match topics.get(&topic) {
+                Some(existing) if existing.as_str() <= id.as_str() => {}
+                _ => {
+                    topics.insert(topic, id);
+                }
+            }
         }
         Ok(topics)
     }

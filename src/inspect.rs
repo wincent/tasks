@@ -1100,7 +1100,7 @@ pub fn index_matches_commit(
     Ok(idx_tree == commit_tree)
 }
 
-fn check_no_nested_git_repos(root: &Path) -> Result<(), String> {
+pub(crate) fn check_no_nested_git_repos(root: &Path) -> Result<(), String> {
     fn walk(root: &Path, dir: &Path) -> Result<(), String> {
         let rd = fs::read_dir(dir)
             .map_err(|e| format!("inspect worktree directory {}: {e}", dir.display()))?;

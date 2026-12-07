@@ -26,6 +26,7 @@ use tasks::signing::{parse_signing_policy, sign_payload, verify_merge_signature}
 use tasks::sparse_merge::{merge_clean_into_index, sparse_checkout_trees};
 use tasks::state::repo_state_dir;
 use tasks::store::TaskStore;
+use tasks::terminal::Presentation;
 use tasks::transactions::{SignatureEnv, commit_buffer, write_signed_commit};
 use tasks::worktrees::{
     ActorSignature, add_attached_worktree, add_detached_worktree_with_committer,
@@ -1902,9 +1903,11 @@ fn ensure_task_worktree_creates_dot_agent_worktrees_unique_dir_and_keeps_primary
         &repo_dir,
         &opened_after,
         &env,
-        &cands,
+        &store_after.config.prefix,
+        Some(1),
         &test_sig_env(),
         &mut cleanup_out,
+        Presentation::new(false, None, None, 0),
     )
     .unwrap();
     assert!(

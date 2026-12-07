@@ -32,12 +32,12 @@ use args::{
 };
 use workflow::{
     ActivityState, EditorDraft, EditorRunError, HomeAbbreviator, PARALLEL_TERMINATE_GRACE,
-    ParallelError, ParallelRunOptions, WatchError, WorkflowError, acquire_task_lock, apply_cleanup,
+    ParallelError, ParallelRunOptions, WatchError, WorkflowError, acquire_task_lock,
     build_status_report_with_errors, check_task_unlocked, checkout_use_lock_path,
     create_editor_draft, describe_task_activity, describe_task_activity_in_state, find_checkout,
-    find_cleanup_candidates, find_executable_in_path, launch_detached_background,
-    launch_parallel_runs, launch_pi, merge_task_with_presentation_and_cwd, render_status_report,
-    resolve_editor_command, run_detached_command, run_editor_command, task_branch_number,
+    find_executable_in_path, launch_detached_background, launch_parallel_runs, launch_pi,
+    merge_task_with_presentation_and_cwd, render_status_report, resolve_editor_command,
+    run_cleanup, run_detached_command, run_editor_command, task_branch_number,
     watch_status_interactive,
 };
 
@@ -2442,37 +2442,24 @@ fn cmd_run_detached(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), C
 
 fn cmd_cleanup(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
     let opened = open_repo(ctx)?;
-    let store = TaskStore::open(&opened, &ctx.env)?;
-    let nums = resolve_task_numbers(args, &store.config.prefix)?;
+    let config = TaskStore::load_config(&opened).map_err(CommandError::Message)?;
+    let nums = resolve_task_numbers(args, &config.prefix)?;
     let filter = nums.first().copied();
-    let candidates = find_cleanup_candidates(&opened, &ctx.env, &store, filter)?;
-    if args.flag("--apply") {
-        return apply_cleanup(
-            &ctx.cwd,
-            &opened,
-            &ctx.env,
-            &candidates,
-            &ctx.sig_env,
-            ctx.stdout,
-        )
-        .map_err(CommandError::Message);
-    }
+    let apply = args.flag("--apply");
     let p = ctx.stdout_presentation();
-    let mut preview_removals = 0usize;
-    for c in &candidates {
-        if let Some((_, ref wt)) = c.worktree {
-            let disp = wt.display().to_string();
-            writeln!(ctx.stdout, "Would remove {}", p.inline(&disp)).map_err(io_err)?;
-            preview_removals += 1;
-        }
-    }
-    for c in &candidates {
-        let short = c.branch.strip_prefix("refs/heads/").unwrap_or(&c.branch);
-        let label = format!("branch {short}");
-        writeln!(ctx.stdout, "Would remove {}", p.inline(&label)).map_err(io_err)?;
-        preview_removals += 1;
-    }
-    if preview_removals > 0 && ctx.stderr_is_tty {
+    let preview_removals = run_cleanup(
+        &ctx.cwd,
+        &opened,
+        &ctx.env,
+        &config.prefix,
+        filter,
+        apply,
+        &ctx.sig_env,
+        ctx.stdout,
+        p,
+    )
+    .map_err(CommandError::Message)?;
+    if !apply && preview_removals > 0 && ctx.stderr_is_tty {
         let removal = if preview_removals > 1 {
             "removals"
         } else {

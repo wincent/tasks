@@ -1033,9 +1033,275 @@ fn check_cleanup_merge_config(
     Ok(())
 }
 
+const MAX_CLEANUP_MERGE_ATTR_TREE_DEPTH: usize = 2048;
+
+fn read_tree_entries(
+    repo: &gix::Repository,
+    tree_id: gix::ObjectId,
+) -> Result<Vec<gix::objs::tree::Entry>, String> {
+    let tree = repo
+        .find_tree(tree_id)
+        .map_err(|e| format!("read cleanup attribute tree {tree_id}: {e}"))?;
+    let mut entries = Vec::new();
+    for entry in tree.iter() {
+        let entry = entry.map_err(|e| format!("decode cleanup attribute tree {tree_id}: {e}"))?;
+        entries.push(gix::objs::tree::Entry {
+            mode: entry.mode(),
+            filename: entry.filename().to_owned(),
+            oid: entry.oid().to_owned(),
+        });
+    }
+    Ok(entries)
+}
+
+fn cmp_tree_entry(a: &gix::objs::tree::Entry, b: &gix::objs::tree::Entry) -> std::cmp::Ordering {
+    let na = a.filename.as_slice();
+    let nb = b.filename.as_slice();
+    let min_len = na.len().min(nb.len());
+    match na[..min_len].cmp(&nb[..min_len]) {
+        std::cmp::Ordering::Equal => {
+            let ca = if na.len() > min_len {
+                na[min_len]
+            } else if a.mode.is_tree() {
+                b'/'
+            } else {
+                0
+            };
+            let cb = if nb.len() > min_len {
+                nb[min_len]
+            } else if b.mode.is_tree() {
+                b'/'
+            } else {
+                0
+            };
+            ca.cmp(&cb)
+        }
+        other => other,
+    }
+}
+
+fn same_tree_entry(a: Option<&gix::objs::tree::Entry>, b: Option<&gix::objs::tree::Entry>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.mode == b.mode && a.oid == b.oid,
+        _ => false,
+    }
+}
+
+struct MergeAttrFrame {
+    base: Vec<gix::objs::tree::Entry>,
+    ours: Vec<gix::objs::tree::Entry>,
+    theirs: Vec<gix::objs::tree::Entry>,
+    bi: usize,
+    oi: usize,
+    ti: usize,
+    prefix: BString,
+}
+
+/// Collect all non-tree paths changed from `base` in `ours` or `theirs`
+/// (matching Go `task_walk_changed_merge_attrs` in `internal/git/merge_integration.go`).
+fn walk_changed_tree_paths(
+    repo: &gix::Repository,
+    base: gix::ObjectId,
+    ours: gix::ObjectId,
+    theirs: gix::ObjectId,
+    max_depth: usize,
+) -> Result<Vec<BString>, String> {
+    if base == ours && base == theirs {
+        return Ok(Vec::new());
+    }
+
+    let mut stack = vec![MergeAttrFrame {
+        base: read_tree_entries(repo, base)?,
+        ours: read_tree_entries(repo, ours)?,
+        theirs: read_tree_entries(repo, theirs)?,
+        bi: 0,
+        oi: 0,
+        ti: 0,
+        prefix: BString::default(),
+    }];
+    let mut changed = Vec::new();
+
+    while !stack.is_empty() {
+        let depth = stack.len();
+        let frame = stack.last_mut().unwrap();
+        if frame.oi >= frame.ours.len() && frame.ti >= frame.theirs.len() {
+            stack.pop();
+            continue;
+        }
+
+        let be = frame.base.get(frame.bi);
+        let oe = frame.ours.get(frame.oi);
+        let te = frame.theirs.get(frame.ti);
+
+        let mut min = be;
+        if let Some(o) = oe {
+            if min.is_none_or(|m| cmp_tree_entry(o, m) == std::cmp::Ordering::Less) {
+                min = Some(o);
+            }
+        }
+        if let Some(t) = te {
+            if min.is_none_or(|m| cmp_tree_entry(t, m) == std::cmp::Ordering::Less) {
+                min = Some(t);
+            }
+        }
+        let Some(min_entry) = min else {
+            stack.pop();
+            continue;
+        };
+        let min_mode = min_entry.mode;
+        let min_name = min_entry.filename.clone();
+
+        let b = if be.is_some_and(|e| cmp_tree_entry(e, min_entry) == std::cmp::Ordering::Equal) {
+            let e = &frame.base[frame.bi];
+            frame.bi += 1;
+            Some(e)
+        } else {
+            None
+        };
+        let o = if oe.is_some_and(|e| cmp_tree_entry(e, min_entry) == std::cmp::Ordering::Equal) {
+            let e = &frame.ours[frame.oi];
+            frame.oi += 1;
+            Some(e)
+        } else {
+            None
+        };
+        let t = if te.is_some_and(|e| cmp_tree_entry(e, min_entry) == std::cmp::Ordering::Equal) {
+            let e = &frame.theirs[frame.ti];
+            frame.ti += 1;
+            Some(e)
+        } else {
+            None
+        };
+
+        if o.is_none() && t.is_none() {
+            continue;
+        }
+        if same_tree_entry(b, o) && same_tree_entry(b, t) {
+            continue;
+        }
+
+        let mut full_path = frame.prefix.clone();
+        full_path.extend_from_slice(min_name.as_slice());
+
+        if min_mode.is_tree() {
+            let b_oid = b.map(|e| e.oid);
+            let o_oid = o.map(|e| e.oid);
+            let t_oid = t.map(|e| e.oid);
+            if depth > max_depth {
+                return Err(format!(
+                    "cleanup merge tree exceeds maximum depth ({max_depth})"
+                ));
+            }
+            if b_oid.is_some() && b_oid == o_oid && b_oid == t_oid {
+                continue;
+            }
+            full_path.push(b'/');
+            let b_entries = match b_oid {
+                Some(id) => read_tree_entries(repo, id)?,
+                None => Vec::new(),
+            };
+            let o_entries = match o_oid {
+                Some(id) => read_tree_entries(repo, id)?,
+                None => Vec::new(),
+            };
+            let t_entries = match t_oid {
+                Some(id) => read_tree_entries(repo, id)?,
+                None => Vec::new(),
+            };
+            stack.push(MergeAttrFrame {
+                base: b_entries,
+                ours: o_entries,
+                theirs: t_entries,
+                bi: 0,
+                oi: 0,
+                ti: 0,
+                prefix: full_path,
+            });
+        } else {
+            changed.push(full_path);
+        }
+    }
+
+    Ok(changed)
+}
+
+fn check_stack_cleanup_merge_attrs(
+    repo: &gix::Repository,
+    attr_stack: &mut gix::worktree::Stack,
+    changed_paths: &[BString],
+) -> Result<(), String> {
+    let mut attr_out = attr_stack.selected_attribute_matches(["merge"]);
+    for path in changed_paths {
+        let plat = attr_stack
+            .at_entry(
+                path.as_bstr(),
+                Some(gix::index::entry::Mode::FILE),
+                &repo.objects,
+            )
+            .map_err(|e| {
+                format!(
+                    "verify cleanup merge attributes for '{}': {e}",
+                    path.to_str_lossy()
+                )
+            })?;
+        plat.matching_attributes(&mut attr_out);
+        if let Some(m) = attr_out.iter_selected().next() {
+            if matches!(m.assignment.state, gix::attrs::StateRef::Value(_)) {
+                return Err(format!(
+                    "unsupported cleanup merge attribute at '{}'",
+                    path.to_str_lossy()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_cleanup_merge_attrs(
+    opened_repo: &gix::Repository,
+    mem_repo: &gix::Repository,
+    base_tree: gix::ObjectId,
+    dst_tree: gix::ObjectId,
+    src_tree: gix::ObjectId,
+    dst_attr_index: &gix::index::State,
+    checked_out: bool,
+) -> Result<(), String> {
+    let changed_paths = walk_changed_tree_paths(
+        mem_repo,
+        base_tree,
+        dst_tree,
+        src_tree,
+        MAX_CLEANUP_MERGE_ATTR_TREE_DEPTH,
+    )?;
+    if changed_paths.is_empty() {
+        return Ok(());
+    }
+
+    if checked_out {
+        let wt_index = opened_repo
+            .open_index()
+            .map_err(|e| format!("open destination index for cleanup merge attributes: {e}"))?;
+        let mut wt_stack = opened_repo
+            .attributes_only(&wt_index, AttrSource::WorktreeThenIdMapping)
+            .map_err(|e| format!("load destination worktree merge attributes: {e}"))?
+            .detach();
+        check_stack_cleanup_merge_attrs(opened_repo, &mut wt_stack, &changed_paths)?;
+    }
+
+    // Always verify committed destination attributes in isolation from any
+    // working checkout using the disposable destination tree index.
+    let mut committed_stack = mem_repo
+        .attributes_only(dst_attr_index, AttrSource::IdMapping)
+        .map_err(|e| format!("load cleanup merge attributes: {e}"))?
+        .detach();
+    check_stack_cleanup_merge_attrs(mem_repo, &mut committed_stack, &changed_paths)
+}
+
 /// Simulate a three-way merge between `destination` (ours) and `source` (theirs)
 /// completely in memory (`enable_object_memory()`) and return `true` iff the merge
-/// succeeds cleanly and produces the EXACT same tree as `destination`.
+/// succeeds cleanly and produces the EXACT same tree as `destination` without
+/// relying on unsupported `merge` attributes.
 /// When `checked_out == false`, evaluates branch-context config and uses strictly
 /// the destination tree's `.gitattributes` (isolated from any worktree index).
 pub fn merge_would_keep_tree(
@@ -1093,7 +1359,10 @@ pub fn merge_would_keep_tree(
         Ok(None) | Err(_) => return Err("cannot find cleanup merge base".to_string()),
     };
 
-    // Always seed attribute stack from destination tree (IdMapping) when unchecked out!
+    // Always seed attribute stack from destination tree (IdMapping) for the
+    // in-memory 3-way merge, then explicitly verify changed-path merge
+    // attributes (both worktree + committed when checked_out, or committed-only
+    // when unchecked out).
     let attr_index = mem_repo
         .index_from_tree(&dst_tree)
         .map_err(|e| format!("build cleanup attribute index: {e}"))?;
@@ -1151,5 +1420,17 @@ pub fn merge_would_keep_tree(
     let merged_tree = editor
         .write(|tree| mem_repo.write_object(tree).map(|id| id.detach()))
         .map_err(|e| format!("write simulated tree: {e}"))?;
-    Ok(merged_tree == dst_tree)
+    if merged_tree != dst_tree {
+        return Ok(false);
+    }
+    check_cleanup_merge_attrs(
+        &opened.repo,
+        &mem_repo,
+        base_tree,
+        dst_tree,
+        src_tree,
+        &attr_index,
+        checked_out,
+    )?;
+    Ok(true)
 }

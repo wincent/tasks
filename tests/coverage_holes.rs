@@ -17,6 +17,7 @@ use tasks::state::{DurableBatch, StateLock};
 use tasks::store::{
     TaskStore, parse_repo_config, valid_status, with_description, with_status, with_title,
 };
+use tasks::terminal::Presentation;
 use tasks::transactions::SignatureEnv;
 use tempfile::TempDir;
 
@@ -487,9 +488,27 @@ fn test_merge_ff_only_verify_signatures_watch_and_cleanup_cwd_guard() {
     let cands = find_cleanup_candidates(&opened, &env, &store, Some(2)).unwrap();
     assert_eq!(cands.len(), 1);
     let mut out_buf = Vec::new();
-    let err =
-        apply_cleanup(&wt2, &opened, &env, &cands, &test_sig_env(), &mut out_buf).unwrap_err();
-    assert!(err.contains("while running from inside it"), "got: {err}");
+    apply_cleanup(
+        &wt2,
+        &opened,
+        &env,
+        &store.config.prefix,
+        Some(2),
+        &test_sig_env(),
+        &mut out_buf,
+        Presentation::new(false, None, None, 0),
+    )
+    .unwrap();
+    let out_str = String::from_utf8(out_buf).unwrap();
+    assert!(
+        out_str.contains("current directory is inside this checkout"),
+        "got: {out_str}"
+    );
+    assert!(
+        out_str.contains("Keep branch task/tst-2: still checked out at"),
+        "got: {out_str}"
+    );
+    assert!(wt2.exists(), "worktree must be kept when cwd is inside it");
 
     // Running cleanup preview prints Go-format `Would remove` lines (and prints the
     // `--apply` hint to stderr only on a TTY).
@@ -665,18 +684,21 @@ fn test_critical_fixes_diverged_signed_merge_uncommitted_filter_cleanup_toctou_x
     run_git(&wt3, &["add", "unmerged.txt"]);
     run_git(&wt3, &["commit", "-m", "new work after preview"]);
     let mut out_buf = Vec::new();
-    let toctou_err = apply_cleanup(
+    apply_cleanup(
         &repo_dir,
         &opened3,
         &env,
-        &cands3,
+        &store3.config.prefix,
+        Some(3),
         &test_sig_env(),
         &mut out_buf,
+        Presentation::new(false, None, None, 0),
     )
-    .unwrap_err();
+    .unwrap();
+    let toctou_out = String::from_utf8(out_buf).unwrap();
     assert!(
-        toctou_err.contains("no longer integrated"),
-        "expected TOCTOU refusal, got: {toctou_err}"
+        toctou_out.contains("Keep branch task/fix-3: branch is not merged into local main"),
+        "expected TOCTOU Keep refusal, got: {toctou_out}"
     );
     assert!(
         tasks::inspect::reference_exact(&opened3, "refs/heads/task/fix-3").is_ok(),

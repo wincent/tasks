@@ -1,0 +1,1131 @@
+use std::fs;
+use std::io::{Cursor, Read};
+use std::os::unix::io::{FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+
+use gix::objs::tree::EntryKind;
+use tasks::cli::workflow::{checkout_use_lock_path, task_lock_path};
+use tasks::cli::{CliContext, run_cli};
+use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+use tasks::inspect::reference_exact;
+use tasks::state::{StateLock, repo_state_dir};
+use tasks::store::TaskStore;
+use tasks::transactions::SignatureEnv;
+use tempfile::TempDir;
+
+const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
+
+fn test_sig_env() -> SignatureEnv {
+    SignatureEnv {
+        author_name: Some("Test User".to_string()),
+        author_email: Some("test@example.invalid".to_string()),
+        author_date: None,
+        committer_name: Some("Test User".to_string()),
+        committer_email: Some("test@example.invalid".to_string()),
+        committer_date: None,
+        fallback_unix_secs: 1_700_000_000,
+    }
+}
+
+fn clean_env(home: &Path) -> DiscoveryEnv {
+    DiscoveryEnv {
+        home: Some(home.to_path_buf()),
+        xdg_config_home: Some(home.join(".config")),
+        git_config_nosystem: true,
+        git_config_global: Some(PathBuf::from("/dev/null")),
+        ..Default::default()
+    }
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env("GIT_AUTHOR_NAME", "Test User")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test User")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?} in {} failed:\nstdout: {}\nstderr: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn invoke_cli(
+    cwd: &Path,
+    home: &Path,
+    stdout_is_tty: bool,
+    stderr_is_tty: bool,
+    args: &[&str],
+) -> (i32, String, String) {
+    let argv: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let mut stdin_buf = Cursor::new(Vec::<u8>::new());
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let mut ctx = CliContext {
+        cwd: cwd.to_path_buf(),
+        env: clean_env(home),
+        sig_env: test_sig_env(),
+        xdg_config_home: Some(home.join(".config")),
+        stdin_is_tty: false,
+        stdout_is_tty,
+        stderr_is_tty,
+        stdout_columns: if stdout_is_tty { 100 } else { 0 },
+        stderr_columns: if stderr_is_tty { 100 } else { 0 },
+        tmux: None,
+        term: Some("xterm-256color".to_string()),
+        no_color: None,
+        terminal_status_env: Some("off".to_string()),
+        stdin: Some(&mut stdin_buf),
+        stdout: &mut stdout_buf,
+        stderr: &mut stderr_buf,
+    };
+    let code = run_cli(&argv, &mut ctx);
+    (
+        code,
+        String::from_utf8_lossy(&stdout_buf).into_owned(),
+        String::from_utf8_lossy(&stderr_buf).into_owned(),
+    )
+}
+
+fn init_repo(tmp: &TempDir, prefix: &str) -> (PathBuf, PathBuf) {
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.name", "Test User"]);
+    run_git(&repo_dir, &["config", "user.email", "test@example.invalid"]);
+    fs::write(repo_dir.join("base.txt"), "base\n").unwrap();
+    run_git(&repo_dir, &["add", "base.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "initial"]);
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    TaskStore::init(&opened, &env, prefix, Some("main"), &test_sig_env(), true).unwrap();
+    (fs::canonicalize(&repo_dir).unwrap(), home)
+}
+
+fn branch_exists(repo_dir: &Path, home: &Path, full_ref: &str) -> bool {
+    let env = clean_env(home);
+    let opened = open_fail_closed(repo_dir, &env, &OpenHooks::default()).unwrap();
+    reference_exact(&opened, full_ref).is_ok()
+}
+
+#[test]
+fn test_cleanup_branch_reservations_primary_rebase_bisect_and_invalid_worktree() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_repo(&tmp, "RES");
+    let wt_base = fs::canonicalize(tmp.path()).unwrap();
+
+    // 1. Primary checkout checked out to `task/res-1` reserves the branch in both preview and --apply.
+    run_git(&repo_dir, &["checkout", "-b", "task/res-1", "main"]);
+    let (code, prev, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup", "1"]);
+    assert_eq!(code, 0);
+    assert!(
+        prev.contains(&format!(
+            "Keep branch task/res-1: still checked out at {}\n",
+            repo_dir.display()
+        )),
+        "expected primary checkout reservation in preview, got:\n{prev}"
+    );
+    let (code, apply, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup", "1", "--apply"]);
+    assert_eq!(code, 0);
+    assert_eq!(apply, prev);
+    assert!(branch_exists(&repo_dir, &home, "refs/heads/task/res-1"));
+    run_git(&repo_dir, &["checkout", "main"]);
+
+    // 2. Active rebase (`rebase-merge` head-name + update-refs, and `rebase-apply` head-name)
+    //    and active bisect (`BISECT_START` short name + full ref) reserve branches even when detached.
+    for n in 2..=6 {
+        run_git(&repo_dir, &["branch", &format!("task/res-{n}"), "main"]);
+    }
+    let wt_rebase_merge = wt_base.join("wt-rebase-merge");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_rebase_merge.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let rm_gitdir = repo_dir.join(".git/worktrees/wt-rebase-merge");
+    fs::create_dir_all(rm_gitdir.join("rebase-merge")).unwrap();
+    fs::write(
+        rm_gitdir.join("rebase-merge/head-name"),
+        "refs/heads/task/res-2\n",
+    )
+    .unwrap();
+    let main_oid = run_git(&repo_dir, &["rev-parse", "main"])
+        .trim()
+        .to_string();
+    fs::write(
+        rm_gitdir.join("rebase-merge/update-refs"),
+        format!("refs/heads/task/res-3\n{main_oid}\n{main_oid}\n"),
+    )
+    .unwrap();
+
+    let wt_rebase_apply = wt_base.join("wt-rebase-apply");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_rebase_apply.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let ra_gitdir = repo_dir.join(".git/worktrees/wt-rebase-apply");
+    fs::create_dir_all(ra_gitdir.join("rebase-apply")).unwrap();
+    fs::write(
+        ra_gitdir.join("rebase-apply/head-name"),
+        "refs/heads/task/res-4\n",
+    )
+    .unwrap();
+
+    let wt_bisect_short = wt_base.join("wt-bisect-short");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_bisect_short.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::write(
+        repo_dir.join(".git/worktrees/wt-bisect-short/BISECT_START"),
+        "task/res-5\n",
+    )
+    .unwrap();
+
+    let wt_bisect_full = wt_base.join("wt-bisect-full");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_bisect_full.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::write(
+        repo_dir.join(".git/worktrees/wt-bisect-full/BISECT_START"),
+        "refs/heads/task/res-6\n",
+    )
+    .unwrap();
+
+    let (code, prev, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup"]);
+    assert_eq!(code, 0);
+    for want in [
+        "Would remove branch task/res-1\n",
+        &format!(
+            "Keep branch task/res-2: rebase at {} still uses the branch\n",
+            wt_rebase_merge.display()
+        ),
+        &format!(
+            "Keep branch task/res-3: rebase at {} will update the branch\n",
+            rm_gitdir.join("rebase-merge").display()
+        ),
+        &format!(
+            "Keep branch task/res-4: rebase at {} still uses the branch\n",
+            wt_rebase_apply.display()
+        ),
+        &format!(
+            "Keep branch task/res-5: bisect at {} still uses the branch\n",
+            wt_bisect_short.display()
+        ),
+        &format!(
+            "Keep branch task/res-6: bisect at {} still uses the branch\n",
+            wt_bisect_full.display()
+        ),
+    ] {
+        assert!(prev.contains(want), "missing {want:?} in preview:\n{prev}");
+    }
+
+    let (code, apply, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup", "--apply"]);
+    assert_eq!(code, 0);
+    assert_eq!(apply, prev.replace("Would remove ", "Removed "));
+    assert!(!branch_exists(&repo_dir, &home, "refs/heads/task/res-1"));
+    for n in 2..=6 {
+        assert!(
+            branch_exists(&repo_dir, &home, &format!("refs/heads/task/res-{n}")),
+            "reserved branch task/res-{n} was deleted!"
+        );
+    }
+
+    // 3. Invalid worktree keeps all branches with `cannot check branch use in invalid worktree ...; inspect \`git worktree list\``.
+    run_git(&repo_dir, &["branch", "task/res-7", "main"]);
+    let wt_broken = wt_base.join("wt-broken");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_broken.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::remove_dir_all(&wt_broken).unwrap();
+
+    let want_invalid = format!(
+        "Keep branch task/res-7: cannot check branch use in invalid worktree {}; inspect `git worktree list`\n",
+        wt_broken.display()
+    );
+    let (code, prev, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup", "7"]);
+    assert_eq!(code, 0);
+    assert!(
+        prev.contains(&want_invalid),
+        "expected invalid worktree reason in preview, got:\n{prev}"
+    );
+    let (code, apply, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup", "7", "--apply"]);
+    assert_eq!(code, 0);
+    assert_eq!(apply, prev);
+    assert!(branch_exists(&repo_dir, &home, "refs/heads/task/res-7"));
+}
+
+#[test]
+fn test_cleanup_refuses_submodule_nested_git_and_nested_worktree_in_preview_and_apply() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_repo(&tmp, "SUB");
+    let wt_base = fs::canonicalize(tmp.path()).unwrap();
+
+    // Create a commit containing a gitlink (`Mode::COMMIT`) and merge it into main so
+    // `task/sub-1` is integrated into `main` while its checkout contains a submodule.
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let (base_commit_id, base_tree) = {
+        let base_commit = opened.repo.head_commit().unwrap();
+        (base_commit.id, base_commit.tree_id().unwrap().detach())
+    };
+    let fake_submod_oid =
+        gix::ObjectId::from_hex(b"2222222222222222222222222222222222222222").unwrap();
+    let mut editor = opened.repo.edit_tree(base_tree).unwrap();
+    editor
+        .upsert("vendor/sub", EntryKind::Commit, fake_submod_oid)
+        .unwrap();
+    let sub_tree = editor.write().unwrap().detach();
+    let sub_commit = opened
+        .repo
+        .write_object(gix::objs::Commit {
+            tree: sub_tree,
+            parents: vec![base_commit_id].into(),
+            author: gix::actor::Signature {
+                name: "Test User".into(),
+                email: "test@example.invalid".into(),
+                time: gix::date::Time::new(1_700_000_100, 0),
+            },
+            committer: gix::actor::Signature {
+                name: "Test User".into(),
+                email: "test@example.invalid".into(),
+                time: gix::date::Time::new(1_700_000_100, 0),
+            },
+            encoding: None,
+            message: "add gitlink\n".into(),
+            extra_headers: Vec::new(),
+        })
+        .unwrap()
+        .detach();
+    drop(opened);
+
+    run_git(
+        &repo_dir,
+        &["branch", "task/sub-1", &sub_commit.to_string()],
+    );
+    // Use a separate topic `with-sub` at `sub_commit` so main itself stays clean for tasks 2 and 3.
+    run_git(&repo_dir, &["branch", "with-sub", &sub_commit.to_string()]);
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        false,
+        false,
+        &[
+            "create",
+            "Submodule task",
+            "--topic",
+            "with-sub",
+            "--body",
+            "Has gitlink",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let wt1 = wt_base.join("wt-sub-1");
+    run_git(
+        &repo_dir,
+        &["worktree", "add", wt1.to_str().unwrap(), "task/sub-1"],
+    );
+
+    // Task 2: nested `.git` repository inside an ignored directory so `status` is clean.
+    run_git(&repo_dir, &["branch", "task/sub-2", "main"]);
+    let wt2 = wt_base.join("wt-sub-2");
+    run_git(
+        &repo_dir,
+        &["worktree", "add", wt2.to_str().unwrap(), "task/sub-2"],
+    );
+    fs::write(
+        repo_dir.join(".git/info/exclude"),
+        "nested-repo/\nnested-wt/\n",
+    )
+    .unwrap();
+    let nested_repo = wt2.join("nested-repo");
+    fs::create_dir(&nested_repo).unwrap();
+    run_git(&nested_repo, &["init", "-b", "main"]);
+
+    // Task 3: nested registered worktree inside an ignored directory.
+    run_git(&repo_dir, &["branch", "task/sub-3", "main"]);
+    let wt3 = wt_base.join("wt-sub-3");
+    run_git(
+        &repo_dir,
+        &["worktree", "add", wt3.to_str().unwrap(), "task/sub-3"],
+    );
+    let nested_wt = wt3.join("nested-wt");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            nested_wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+
+    let (code, prev, prev_err) = invoke_cli(&repo_dir, &home, false, true, &["cleanup"]);
+    assert_eq!(code, 0);
+    // 0 removals -> TTY hint must be suppressed!
+    assert!(
+        prev_err.is_empty(),
+        "expected suppressed TTY hint when 0 items would be removed, got: {prev_err:?}"
+    );
+    for want in [
+        format!("Keep {}: checkout contains a submodule\n", wt1.display()),
+        format!(
+            "Keep {}: nested Git repository at {}\n",
+            wt2.display(),
+            nested_repo.display()
+        ),
+        format!(
+            "Keep {}: checkout contains another registered worktree\n",
+            wt3.display()
+        ),
+        format!(
+            "Keep branch task/sub-1: still checked out at {}\n",
+            wt1.display()
+        ),
+        format!(
+            "Keep branch task/sub-2: still checked out at {}\n",
+            wt2.display()
+        ),
+        format!(
+            "Keep branch task/sub-3: still checked out at {}\n",
+            wt3.display()
+        ),
+    ] {
+        assert!(prev.contains(&want), "missing {want:?} in preview:\n{prev}");
+    }
+
+    let (code, apply, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup", "--apply"]);
+    assert_eq!(code, 0);
+    assert_eq!(apply, prev);
+    assert!(wt1.exists() && wt2.exists() && wt3.exists());
+    for n in 1..=3 {
+        assert!(branch_exists(
+            &repo_dir,
+            &home,
+            &format!("refs/heads/task/sub-{n}")
+        ));
+    }
+}
+
+#[test]
+fn test_cleanup_protected_topics_case_insensitive_uncommitted_and_invalid_bucket() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_repo(&tmp, "TOP");
+    let tasks_wt = repo_dir.join("tasks");
+
+    // 1. Committed mixed-case colliding topics: must normalize case-insensitively and
+    //    deterministically cite the lexicographically smallest task ID (TOP-1 over TOP-2).
+    run_git(&repo_dir, &["branch", "task/top-10", "main"]);
+    fs::write(
+        tasks_wt.join("TOP-1 First.md"),
+        "# TOP-1: First\n\nStatus: open\nTopic: task/TOP-10\n\n## Description\n\nFirst.\n",
+    )
+    .unwrap();
+    fs::write(
+        tasks_wt.join("TOP-2 Second.md"),
+        "# TOP-2: Second\n\nStatus: open\nTopic: TASK/Top-10\n\n## Description\n\nSecond.\n",
+    )
+    .unwrap();
+    run_git(&tasks_wt, &["add", "TOP-1 First.md", "TOP-2 Second.md"]);
+    run_git(&tasks_wt, &["commit", "-m", "record mixed-case topics"]);
+
+    // 2. Uncommitted working-tree topics (both root untracked and archive untracked)
+    //    must ALSO protect their target branches in both preview and --apply!
+    run_git(&repo_dir, &["branch", "task/top-11", "main"]);
+    run_git(&repo_dir, &["branch", "task/top-12", "main"]);
+    fs::write(
+        tasks_wt.join("TOP-3 Uncommitted root.md"),
+        "# TOP-3: Uncommitted root\n\nStatus: open\nTopic: TASK/top-11\n\n## Description\n\nRoot.\n",
+    )
+    .unwrap();
+    fs::create_dir_all(tasks_wt.join("archive/0")).unwrap();
+    fs::write(
+        tasks_wt.join("archive/0/TOP-4 Uncommitted archive.md"),
+        "# TOP-4: Uncommitted archive\n\nStatus: done\nTopic: task/TOP-12\n\n## Description\n\nArchived.\n",
+    )
+    .unwrap();
+
+    // 3. Local deletion/edit of TOP-1 & TOP-2 must NOT hide their committed Topic:!
+    fs::remove_file(tasks_wt.join("TOP-1 First.md")).unwrap();
+    fs::write(
+        tasks_wt.join("TOP-2 Second.md"),
+        "# TOP-2: Second\n\nStatus: open\n\n## Description\n\nRemoved topic locally.\n",
+    )
+    .unwrap();
+
+    let (code, prev, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup"]);
+    assert_eq!(code, 0);
+    for want in [
+        "Keep branch task/top-10: branch is the recorded destination for TOP-1; retarget that task first\n",
+        "Keep branch task/top-11: branch is the recorded destination for TOP-3; retarget that task first\n",
+        "Keep branch task/top-12: branch is the recorded destination for TOP-4; retarget that task first\n",
+    ] {
+        assert!(prev.contains(want), "missing {want:?} in preview:\n{prev}");
+    }
+    let (code, apply, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup", "--apply"]);
+    assert_eq!(code, 0);
+    assert_eq!(apply, prev);
+    for n in [10, 11, 12] {
+        assert!(branch_exists(
+            &repo_dir,
+            &home,
+            &format!("refs/heads/task/top-{n}")
+        ));
+    }
+
+    // 4. Invalid archive bucket directory committed on `refs/heads/tasks` must fail closed
+    //    with `cannot verify task destinations: ...` and keep all branches!
+    run_git(
+        &tasks_wt,
+        &["checkout", "--", "TOP-1 First.md", "TOP-2 Second.md"],
+    );
+    fs::remove_file(tasks_wt.join("TOP-3 Uncommitted root.md")).unwrap();
+    fs::remove_file(tasks_wt.join("archive/0/TOP-4 Uncommitted archive.md")).unwrap();
+    fs::create_dir_all(tasks_wt.join("archive/bogus")).unwrap();
+    fs::write(tasks_wt.join("archive/bogus/placeholder.txt"), "bad\n").unwrap();
+    run_git(&tasks_wt, &["add", "archive/bogus/placeholder.txt"]);
+    run_git(&tasks_wt, &["commit", "-m", "add invalid archive bucket"]);
+
+    run_git(&repo_dir, &["branch", "task/top-20", "main"]);
+    let (code, prev, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup", "20"]);
+    assert_eq!(code, 0);
+    assert!(
+        prev.contains("Keep branch task/top-20: cannot verify task destinations:")
+            && prev.contains("expected an archive bucket directory"),
+        "expected fail-closed invalid archive bucket reason, got:\n{prev}"
+    );
+    let (code, apply, _) = invoke_cli(
+        &repo_dir,
+        &home,
+        false,
+        false,
+        &["cleanup", "20", "--apply"],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(apply, prev);
+    assert!(branch_exists(&repo_dir, &home, "refs/heads/task/top-20"));
+}
+
+#[test]
+fn test_cleanup_destination_selection_malformed_dirty_and_detached_tasks_worktree() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_repo(&tmp, "DST");
+    let tasks_wt = repo_dir.join("tasks");
+
+    // 1. Task 1: malformed ticket with conflict markers -> MUST NOT fall back to main!
+    run_git(&repo_dir, &["branch", "task/dst-1", "main"]);
+    fs::write(
+        tasks_wt.join("DST-1 Conflicted.md"),
+        "# DST-1: Conflicted\n\n<<<<<<< HEAD\nTopic: feature\n=======\nTopic: other\n>>>>>>> branch\n",
+    )
+    .unwrap();
+    run_git(&tasks_wt, &["add", "DST-1 Conflicted.md"]);
+    run_git(&tasks_wt, &["commit", "-m", "commit conflicted ticket"]);
+
+    // 2. Task 2: invalid UTF-8 ticket -> MUST NOT fall back to main!
+    run_git(&repo_dir, &["branch", "task/dst-2", "main"]);
+    fs::write(tasks_wt.join("DST-2 BadUtf8.md"), b"\xff\xfeTopic: x\n").unwrap();
+    run_git(&tasks_wt, &["add", "DST-2 BadUtf8.md"]);
+    run_git(&tasks_wt, &["commit", "-m", "commit invalid utf8 ticket"]);
+
+    // 3. Task 3: valid committed ticket with uncommitted manual edit in `tasks/` -> kept!
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        false,
+        false,
+        &["create", "Dirty ticket", "--body", "Body"],
+    );
+    assert_eq!(code, 0, "{err}");
+    run_git(&repo_dir, &["branch", "task/dst-3", "main"]);
+    fs::write(
+        tasks_wt.join("DST-3 Dirty ticket.md"),
+        "# DST-3: Dirty ticket\n\nStatus: open\nTopic: feature-dirty\n\n## Description\n\nEdited.\n",
+    )
+    .unwrap();
+
+    // 4. Task 99: genuinely absent ticket (`TaskNotFound`) -> falls back to `main` and is eligible!
+    run_git(&repo_dir, &["branch", "task/dst-99", "main"]);
+
+    // Test preview + apply on tasks 1, 2, 3, and 99 (note: invalid UTF-8 in DST-2 is skipped
+    // when checking DST-99 only after DST-2 is fixed, so test 1, 2, 3 first while DST-2 is bad,
+    // then test 99 cleanly!).
+    let (code, prev1, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup", "1"]);
+    assert_eq!(code, 0);
+    assert!(
+        prev1.contains("Keep branch task/dst-1: ") && prev1.contains("conflict"),
+        "malformed conflicted ticket must not fall back to main, got:\n{prev1}"
+    );
+    let (code, prev2, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup", "2"]);
+    assert_eq!(code, 0);
+    assert!(
+        prev2.contains("Keep branch task/dst-2: ") && prev2.contains("UTF-8"),
+        "invalid UTF-8 ticket must not fall back to main, got:\n{prev2}"
+    );
+    let (code, prev3, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup", "3"]);
+    assert_eq!(code, 0);
+    assert!(
+        prev3.contains("Keep branch task/dst-3: ") && prev3.contains("uncommitted changes"),
+        "dirty ticket must be kept, got:\n{prev3}"
+    );
+    let (code, apply1, _) =
+        invoke_cli(&repo_dir, &home, false, false, &["cleanup", "1", "--apply"]);
+    assert_eq!(code, 0);
+    assert_eq!(apply1, prev1);
+    assert!(branch_exists(&repo_dir, &home, "refs/heads/task/dst-1"));
+    assert!(branch_exists(&repo_dir, &home, "refs/heads/task/dst-2"));
+    assert!(branch_exists(&repo_dir, &home, "refs/heads/task/dst-3"));
+
+    // Clean up malformed tickets so committed_topics succeeds, then verify TaskNotFound (99) removes!
+    run_git(
+        &tasks_wt,
+        &["rm", "-f", "DST-1 Conflicted.md", "DST-2 BadUtf8.md"],
+    );
+    run_git(&tasks_wt, &["commit", "-m", "remove malformed tickets"]);
+    run_git(&tasks_wt, &["checkout", "--", "DST-3 Dirty ticket.md"]);
+
+    let (code, prev99, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup", "99"]);
+    assert_eq!(code, 0);
+    assert_eq!(prev99, "Would remove branch task/dst-99\n");
+    let (code, apply99, _) = invoke_cli(
+        &repo_dir,
+        &home,
+        false,
+        false,
+        &["cleanup", "99", "--apply"],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(apply99, "Removed branch task/dst-99\n");
+    assert!(!branch_exists(&repo_dir, &home, "refs/heads/task/dst-99"));
+
+    // 5. Detached `tasks/` worktree: cleanup must keep candidates and exit 0 (not abort)!
+    run_git(&tasks_wt, &["checkout", "--detach", "HEAD"]);
+    let (code, prev_det, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup", "3"]);
+    assert_eq!(code, 0);
+    assert!(
+        prev_det.contains("Keep branch task/dst-3: ")
+            && prev_det.contains("committed tasks branch"),
+        "detached tasks worktree should emit Keep line, got:\n{prev_det}"
+    );
+    let (code, apply_det, _) =
+        invoke_cli(&repo_dir, &home, false, false, &["cleanup", "3", "--apply"]);
+    assert_eq!(code, 0);
+    assert_eq!(apply_det, prev_det);
+    assert!(branch_exists(&repo_dir, &home, "refs/heads/task/dst-3"));
+}
+
+#[test]
+fn test_cleanup_merge_attrs_committed_uncommitted_shallow_and_per_branch_mergeoptions() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_repo(&tmp, "MRG");
+
+    // Create a squashed branch `task/mrg-1` whose file content is already on `main`
+    // (NOT a literal ancestor of `main`, so cleanup must run 3-way merge simulation!).
+    run_git(&repo_dir, &["checkout", "-b", "task/mrg-1", "main"]);
+    fs::write(repo_dir.join("notes.txt"), "squashed content\n").unwrap();
+    run_git(&repo_dir, &["add", "notes.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "task work"]);
+
+    run_git(&repo_dir, &["checkout", "main"]);
+    fs::write(repo_dir.join("notes.txt"), "squashed content\n").unwrap();
+    run_git(&repo_dir, &["add", "notes.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "squash task/mrg-1 into main"]);
+
+    // Baseline: without `.gitattributes` or `mergeoptions`, `task/mrg-1` is eligible.
+    let (code, prev, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup", "1"]);
+    assert_eq!(code, 0);
+    assert_eq!(prev, "Would remove branch task/mrg-1\n");
+
+    // 1. Uncommitted `*.txt merge=union` in checked-out destination (`main`) working tree MUST refuse!
+    fs::write(repo_dir.join(".gitattributes"), "*.txt merge=union\n").unwrap();
+    let (code, prev_uncommitted, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup", "1"]);
+    assert_eq!(code, 0);
+    assert!(
+        prev_uncommitted
+            .contains("Keep branch task/mrg-1: unsupported cleanup merge attribute at 'notes.txt'"),
+        "expected uncommitted .gitattributes merge=union refusal, got:\n{prev_uncommitted}"
+    );
+    let (code, apply_uncommitted, _) =
+        invoke_cli(&repo_dir, &home, false, false, &["cleanup", "1", "--apply"]);
+    assert_eq!(code, 0);
+    assert_eq!(apply_uncommitted, prev_uncommitted);
+    assert!(branch_exists(&repo_dir, &home, "refs/heads/task/mrg-1"));
+
+    // 2. Committed `*.txt merge=union` on `main` MUST refuse even if working tree clears `.gitattributes`
+    //    AND when `main` is unchecked out!
+    run_git(&repo_dir, &["add", ".gitattributes"]);
+    run_git(&repo_dir, &["commit", "-m", "commit union merge attr"]);
+    fs::write(repo_dir.join(".gitattributes"), "").unwrap();
+    let (code, prev_committed, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup", "1"]);
+    assert_eq!(code, 0);
+    assert!(
+        prev_committed
+            .contains("Keep branch task/mrg-1: unsupported cleanup merge attribute at 'notes.txt'"),
+        "expected committed .gitattributes merge=union refusal even when cleared in WT, got:\n{prev_committed}"
+    );
+    run_git(&repo_dir, &["checkout", "--", ".gitattributes"]);
+
+    // Switch primary checkout away from `main` so `main` is unchecked out (`checked_out = false`):
+    // committed `.gitattributes` on `main` STILL refuses!
+    run_git(&repo_dir, &["checkout", "--detach", "HEAD"]);
+    let (code, prev_unchecked, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup", "1"]);
+    assert_eq!(code, 0);
+    assert!(
+        prev_unchecked
+            .contains("Keep branch task/mrg-1: unsupported cleanup merge attribute at 'notes.txt'"),
+        "expected committed .gitattributes refusal when destination unchecked out, got:\n{prev_unchecked}"
+    );
+    run_git(&repo_dir, &["checkout", "main"]);
+    run_git(&repo_dir, &["rm", "-f", ".gitattributes"]);
+    run_git(&repo_dir, &["commit", "-m", "remove merge attr"]);
+
+    // 3. Per-branch merge config error (`branch.main.mergeoptions`) keeps `task/mrg-1` without
+    //    aborting cleanup of another eligible branch `task/mrg-2` (fast-forward ancestor of `other`).
+    run_git(&repo_dir, &["branch", "other", "main"]);
+    run_git(&repo_dir, &["branch", "task/mrg-2", "other"]);
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        false,
+        false,
+        &["create", "On main", "--body", "One"],
+    );
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        false,
+        false,
+        &["create", "On other", "--topic", "other", "--body", "Two"],
+    );
+    assert_eq!(code, 0, "{err}");
+    run_git(
+        &repo_dir,
+        &["config", "branch.main.mergeoptions", "--no-ff"],
+    );
+
+    let (code, prev_opts, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup"]);
+    assert_eq!(code, 0);
+    assert!(
+        prev_opts.contains(
+            "Keep branch task/mrg-1: unsupported cleanup merge policy: branch.main.mergeoptions\n"
+        ),
+        "expected per-item Keep for branch.main.mergeoptions, got:\n{prev_opts}"
+    );
+    assert!(
+        prev_opts.contains("Would remove branch task/mrg-2\n"),
+        "expected eligible task/mrg-2 to continue, got:\n{prev_opts}"
+    );
+    let (code, apply_opts, _) = invoke_cli(&repo_dir, &home, false, false, &["cleanup", "--apply"]);
+    assert_eq!(code, 0);
+    assert_eq!(apply_opts, prev_opts.replace("Would remove ", "Removed "));
+    assert!(branch_exists(&repo_dir, &home, "refs/heads/task/mrg-1"));
+    assert!(!branch_exists(&repo_dir, &home, "refs/heads/task/mrg-2"));
+
+    // 4. Shallow clone reports `cannot simulate cleanup merge with shallow history` on missing
+    //    merge-base / non-ancestor squash check (instead of returning `branch is not merged`).
+    let shallow_tmp = TempDir::new().unwrap();
+    let origin = shallow_tmp.path().join("origin");
+    fs::create_dir(&origin).unwrap();
+    run_git(&origin, &["init", "-b", "main"]);
+    run_git(&origin, &["config", "user.name", "Test User"]);
+    run_git(&origin, &["config", "user.email", "test@example.invalid"]);
+    fs::write(origin.join("f.txt"), "v1\n").unwrap();
+    run_git(&origin, &["add", "f.txt"]);
+    run_git(&origin, &["commit", "-m", "c1"]);
+    run_git(&origin, &["checkout", "-b", "task/shl-1", "main"]);
+    fs::write(origin.join("f.txt"), "v2\n").unwrap();
+    run_git(&origin, &["add", "f.txt"]);
+    run_git(&origin, &["commit", "-m", "task"]);
+    run_git(&origin, &["checkout", "main"]);
+    fs::write(origin.join("f.txt"), "v2\n").unwrap();
+    run_git(&origin, &["add", "f.txt"]);
+    run_git(&origin, &["commit", "-m", "squash"]);
+
+    let shallow = shallow_tmp.path().join("shallow");
+    let origin_url = format!("file://{}", origin.display());
+    run_git(
+        shallow_tmp.path(),
+        &[
+            "clone",
+            "--depth=1",
+            "--no-single-branch",
+            &origin_url,
+            shallow.to_str().unwrap(),
+        ],
+    );
+    run_git(&shallow, &["branch", "task/shl-1", "origin/task/shl-1"]);
+    let shl_home = shallow_tmp.path().join("home");
+    fs::create_dir(&shl_home).unwrap();
+    let shl_env = clean_env(&shl_home);
+    let shl_opened = open_fail_closed(&shallow, &shl_env, &OpenHooks::default()).unwrap();
+    TaskStore::init(
+        &shl_opened,
+        &shl_env,
+        "SHL",
+        Some("main"),
+        &test_sig_env(),
+        false,
+    )
+    .unwrap();
+    drop(shl_opened);
+
+    let (code, prev_shl, _) = invoke_cli(&shallow, &shl_home, false, false, &["cleanup", "1"]);
+    assert_eq!(code, 0);
+    assert!(
+        prev_shl
+            .contains("Keep branch task/shl-1: cannot simulate cleanup merge with shallow history"),
+        "expected shallow clone reason, got:\n{prev_shl}"
+    );
+    let (code, apply_shl, _) = invoke_cli(
+        &shallow,
+        &shl_home,
+        false,
+        false,
+        &["cleanup", "1", "--apply"],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(apply_shl, prev_shl);
+    assert!(branch_exists(&shallow, &shl_home, "refs/heads/task/shl-1"));
+}
+
+#[test]
+fn test_cleanup_mixed_batch_ordering_locks_and_preview_apply_parity() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_repo(&tmp, "MIX");
+    let wt_base = fs::canonicalize(tmp.path()).unwrap();
+
+    // Create worktrees in deliberately unsorted order to verify Pass 1 sorting by cleaned path
+    // and Pass 2 sorting by ref name, while mixing eligible and ineligible items:
+    // - 1: clean eligible (`wt-z-ok`)
+    // - 2: clean eligible (`wt-a-ok`)
+    // - 3: dirty worktree (`wt-b-dirty`)
+    // - 4: locked worktree (`wt-c-locked`)
+    // - 5: mid-merge `MERGE_HEAD` (`wt-d-merge`)
+    // - 6: `skip-worktree` index flag (`wt-e-skip`)
+    // - 7: `assume-unchanged` index flag (`wt-f-assume`)
+    // - 8: cwd-inside-worktree (`wt-g-cwd`) -> we run from inside `wt-g-cwd`!
+    // - 9: busy task lock (`wt-h-tasklock`)
+    // - 10: busy shared `checkout-use` lock (`wt-i-shlock`)
+    let specs: &[(usize, &str)] = &[
+        (1, "wt-z-ok"),
+        (2, "wt-a-ok"),
+        (3, "wt-b-dirty"),
+        (4, "wt-c-locked"),
+        (5, "wt-d-merge"),
+        (6, "wt-e-skip"),
+        (7, "wt-f-assume"),
+        (8, "wt-g-cwd"),
+        (9, "wt-h-tasklock"),
+        (10, "wt-i-shlock"),
+    ];
+    let mut wts = Vec::new();
+    for &(n, dir_name) in specs {
+        let branch = format!("task/mix-{n}");
+        run_git(&repo_dir, &["branch", &branch, "main"]);
+        let wt_path = wt_base.join(dir_name);
+        run_git(
+            &repo_dir,
+            &["worktree", "add", wt_path.to_str().unwrap(), &branch],
+        );
+        wts.push((n, wt_path));
+    }
+
+    // 3: dirty
+    fs::write(wts[2].1.join("dirty.txt"), "uncommitted\n").unwrap();
+    // 4: locked
+    run_git(&repo_dir, &["worktree", "lock", wts[3].1.to_str().unwrap()]);
+    // 5: MERGE_HEAD
+    let main_oid = run_git(&repo_dir, &["rev-parse", "main"])
+        .trim()
+        .to_string();
+    fs::write(
+        repo_dir.join(".git/worktrees/wt-d-merge/MERGE_HEAD"),
+        format!("{main_oid}\n"),
+    )
+    .unwrap();
+    // 6: skip-worktree
+    run_git(&wts[5].1, &["update-index", "--skip-worktree", "base.txt"]);
+    // 7: assume-unchanged
+    run_git(
+        &wts[6].1,
+        &["update-index", "--assume-unchanged", "base.txt"],
+    );
+    // 9: busy task lock
+    let state_dir = repo_state_dir(&repo_dir.join(".git"));
+    let _task_lock = StateLock::try_exclusive(&task_lock_path(&state_dir, "MIX", 9)).unwrap();
+    // 10: busy shared checkout-use lock (as held by `tasks sh`)
+    let _sh_lock = StateLock::try_shared(&checkout_use_lock_path(&state_dir, "MIX-10")).unwrap();
+
+    // Run cleanup from inside `wt-g-cwd` (task 8)!
+    let run_cwd = &wts[7].1;
+    let (code, prev, prev_err) = invoke_cli(run_cwd, &home, false, true, &["cleanup"]);
+    assert_eq!(code, 0);
+    assert!(
+        prev_err.contains("Run `tasks cleanup --apply` to perform removals."),
+        "expected TTY hint for >1 removals, got: {prev_err:?}"
+    );
+
+    // Check Pass 1 worktree ordering (alphabetical by cleaned path):
+    // wt-a-ok < wt-b-dirty < wt-c-locked < wt-d-merge < wt-e-skip < wt-f-assume < wt-g-cwd < wt-h-tasklock < wt-i-shlock < wt-z-ok
+    let prev_lines: Vec<&str> = prev.lines().collect();
+    assert_eq!(
+        prev_lines.len(),
+        20,
+        "expected 10 worktree lines + 10 branch lines:\n{prev}"
+    );
+    let wt_lines = &prev_lines[..10];
+    let branch_lines = &prev_lines[10..];
+    let expected_wt_order = [
+        "wt-a-ok",
+        "wt-b-dirty",
+        "wt-c-locked",
+        "wt-d-merge",
+        "wt-e-skip",
+        "wt-f-assume",
+        "wt-g-cwd",
+        "wt-h-tasklock",
+        "wt-i-shlock",
+        "wt-z-ok",
+    ];
+    for (line, dir_name) in wt_lines.iter().zip(expected_wt_order.iter()) {
+        assert!(
+            line.contains(dir_name),
+            "expected Pass 1 line to contain {dir_name}, got: {line}\nfull:\n{prev}"
+        );
+    }
+    // Check Pass 2 branch ordering (sorted by ref name: mix-1, mix-10, mix-2, ..., mix-9).
+    let expected_branch_order = [
+        "branch task/mix-1",
+        "branch task/mix-10",
+        "branch task/mix-2",
+        "branch task/mix-3",
+        "branch task/mix-4",
+        "branch task/mix-5",
+        "branch task/mix-6",
+        "branch task/mix-7",
+        "branch task/mix-8",
+        "branch task/mix-9",
+    ];
+    for (line, want_branch) in branch_lines.iter().zip(expected_branch_order.iter()) {
+        assert!(
+            line.contains(want_branch),
+            "expected Pass 2 line to contain {want_branch}, got: {line}\nfull:\n{prev}"
+        );
+    }
+
+    // Verify specific Keep reasons in preview!
+    assert!(wt_lines[0].starts_with("Would remove "));
+    assert!(wt_lines[1].contains("worktree is dirty"));
+    assert!(wt_lines[2].contains("not an unlocked linked task checkout"));
+    assert!(wt_lines[3].contains("MERGE_HEAD"));
+    assert!(wt_lines[4].contains("skip-worktree"));
+    assert!(wt_lines[5].contains("assume-unchanged"));
+    assert!(wt_lines[6].contains("current directory is inside this checkout"));
+    assert!(wt_lines[7].contains("task is running"));
+    assert!(wt_lines[8].contains("checkout is in use by tasks sh or cleanup"));
+    assert!(wt_lines[9].starts_with("Would remove "));
+
+    // Now run `--apply` from inside `wt-g-cwd`: MUST NOT abort on any ineligible item,
+    // must remove tasks 1 and 2 (both worktrees and branches), keep tasks 3..=10, and exit 0!
+    let (code, apply, apply_err) = invoke_cli(run_cwd, &home, false, true, &["cleanup", "--apply"]);
+    assert_eq!(code, 0);
+    assert!(
+        apply_err.is_empty(),
+        "apply must not emit preview hint: {apply_err:?}"
+    );
+
+    assert!(!wts[0].1.exists(), "wt-z-ok (task 1) should be removed");
+    assert!(!wts[1].1.exists(), "wt-a-ok (task 2) should be removed");
+    assert!(!branch_exists(&repo_dir, &home, "refs/heads/task/mix-1"));
+    assert!(!branch_exists(&repo_dir, &home, "refs/heads/task/mix-2"));
+
+    for &(n, ref wt_path) in &wts[2..] {
+        assert!(
+            wt_path.exists(),
+            "ineligible worktree for task {n} ({}) was unexpectedly removed!",
+            wt_path.display()
+        );
+        assert!(
+            branch_exists(&repo_dir, &home, &format!("refs/heads/task/mix-{n}")),
+            "ineligible branch task/mix-{n} was unexpectedly removed!"
+        );
+    }
+
+    // Verify apply output structure matches preview (only task 9's busy lock wording differs
+    // between preview's `task is running` and apply's `MIX-9 already has a running agent or task operation`).
+    let apply_lines: Vec<&str> = apply.lines().collect();
+    assert_eq!(apply_lines.len(), 20, "got:\n{apply}");
+    assert!(apply_lines[0].starts_with("Removed ") && apply_lines[0].contains("wt-a-ok"));
+    assert!(apply_lines[9].starts_with("Removed ") && apply_lines[9].contains("wt-z-ok"));
+    assert!(apply_lines[10] == "Removed branch task/mix-1");
+    assert!(apply_lines[12] == "Removed branch task/mix-2");
+    assert!(apply_lines[7].contains("already has a running agent or task operation"));
+    assert!(apply_lines[8].contains("checkout is in use by tasks sh or cleanup"));
+}
+
+#[test]
+fn test_cleanup_apply_real_pty_sanitizes_ansi_escapes_in_labels_and_reasons() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_repo(&tmp, "PTY");
+    let wt_base = fs::canonicalize(tmp.path()).unwrap();
+
+    // 1. Worktree directory containing ANSI CSI color + OSC title injection, which will be:
+    //    - Kept (dirty) on task 1 -> tests BOTH label and reason sanitization!
+    //    - Removed on task 2 -> tests `Removed <label>` sanitization!
+    run_git(&repo_dir, &["branch", "task/pty-1", "main"]);
+    let evil_dirty_wt = wt_base.join("wt-\x1b[31mred\x1b[0m-\x1b]2;pwned\x07-dirty");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            evil_dirty_wt.to_str().unwrap(),
+            "task/pty-1",
+        ],
+    );
+    fs::write(evil_dirty_wt.join("dirty.txt"), "x\n").unwrap();
+
+    run_git(&repo_dir, &["branch", "task/pty-2", "main"]);
+    let evil_clean_wt = wt_base.join("wt-\x1b[32mgreen\x1b[0m-\x1b]2;title\x07-clean");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            evil_clean_wt.to_str().unwrap(),
+            "task/pty-2",
+        ],
+    );
+
+    let mut master_raw: libc::c_int = -1;
+    let mut slave_raw: libc::c_int = -1;
+    let mut ws = libc::winsize {
+        ws_row: 24,
+        ws_col: 120,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let rc = unsafe {
+        libc::openpty(
+            &mut master_raw,
+            &mut slave_raw,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut ws,
+        )
+    };
+    assert_eq!(rc, 0);
+    let mut master = fs::File::from(unsafe { OwnedFd::from_raw_fd(master_raw) });
+    let slave = fs::File::from(unsafe { OwnedFd::from_raw_fd(slave_raw) });
+
+    let mut child = Command::new(TASKS_BIN)
+        .current_dir(&repo_dir)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("TASKS_TERMINAL_STATUS", "off")
+        .args(["cleanup", "--apply"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(slave))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let reader = thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match master.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&out).replace("\r\n", "\n")
+    });
+
+    let status = child.wait().unwrap();
+    let pty_out = reader.join().unwrap();
+    assert!(status.success(), "status={status:?}, out={pty_out:?}");
+    assert!(
+        !pty_out.contains('\x1b') && !pty_out.contains('\x07'),
+        "PTY output must strip all ANSI escape and BEL bytes:\n{pty_out:?}"
+    );
+    assert!(
+        pty_out.contains("Keep ")
+            && pty_out.contains("wt-red--dirty")
+            && pty_out.contains("worktree is dirty"),
+        "expected sanitized Keep line for dirty worktree, got:\n{pty_out}"
+    );
+    assert!(
+        pty_out.contains("Removed ") && pty_out.contains("wt-green--clean"),
+        "expected sanitized Removed line for clean worktree, got:\n{pty_out}"
+    );
+    assert!(
+        pty_out.contains("Keep branch task/pty-1: still checked out at")
+            && pty_out.contains("wt-red--dirty"),
+        "expected sanitized branch Keep line, got:\n{pty_out}"
+    );
+    assert!(
+        pty_out.contains("Removed branch task/pty-2\n"),
+        "expected Removed branch task/pty-2, got:\n{pty_out}"
+    );
+    assert!(evil_dirty_wt.exists());
+    assert!(!evil_clean_wt.exists());
+}

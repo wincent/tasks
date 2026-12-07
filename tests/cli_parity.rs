@@ -15,6 +15,7 @@ use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
 use tasks::inspect::{read_head, reference_exact};
 use tasks::state::{StateLock, repo_state_dir};
 use tasks::store::TaskStore;
+use tasks::terminal::Presentation;
 use tasks::terminal::ProgramStatus;
 use tasks::transactions::SignatureEnv;
 use tempfile::TempDir;
@@ -781,22 +782,30 @@ fn test_sh_propagates_exit_codes_verbatim_and_holds_shared_checkout_use_lock() {
     );
     assert_eq!(code2, 0, "concurrent tasks sh failed: {err2}");
 
-    // `apply_cleanup` is blocked because `tasks sh` holds the shared checkout-use lock.
+    // `apply_cleanup` keeps the worktree because `tasks sh` holds the shared checkout-use lock.
     let cands = find_cleanup_candidates(&opened, &env, &store, Some(1)).unwrap();
     assert_eq!(cands.len(), 1);
     let mut cleanup_out = Vec::new();
-    let cleanup_err = apply_cleanup(
+    apply_cleanup(
         &repo_dir,
         &opened,
         &env,
-        &cands,
+        &store.config.prefix,
+        Some(1),
         &test_sig_env(),
         &mut cleanup_out,
+        Presentation::new(false, None, None, 0),
     )
-    .unwrap_err();
+    .unwrap();
+    let cleanup_str = String::from_utf8(cleanup_out).unwrap();
     assert!(
-        cleanup_err.contains("checkout is in use by tasks sh"),
-        "expected checkout-use lock refusal, got: {cleanup_err}"
+        cleanup_str.contains("checkout is in use by tasks sh"),
+        "expected checkout-use lock refusal, got: {cleanup_str}"
+    );
+    assert!(
+        cleanup_str.contains("Keep branch task/sh-1")
+            && cleanup_str.contains(": still checked out at"),
+        "expected retained branch Keep line, got: {cleanup_str}"
     );
 
     fs::write(&release_file, b"go").unwrap();

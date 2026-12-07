@@ -20,9 +20,9 @@ use crate::discovery::{
 };
 use crate::inspect::{
     ExpectedWorktreePaths, HeadInfo, IndexAudit, STATUS_INDEX_DELETED, STATUS_INDEX_MODIFIED,
-    STATUS_INDEX_NEW, STATUS_INDEX_TYPECHANGE, describe_changes, index_matches_commit, read_head,
-    reference_exact, references_with_prefix, remove_worktree_with_cwd, require_idle,
-    status_and_index_audit, write_index_tree,
+    STATUS_INDEX_NEW, STATUS_INDEX_TYPECHANGE, check_no_nested_git_repos, describe_changes,
+    index_matches_commit, read_head, reference_exact, references_with_prefix,
+    remove_worktree_with_cwd, require_idle, status_and_index_audit, write_index_tree,
 };
 use crate::process::{
     InteractiveOutcome, RunResult, format_failure, run_captured, run_interactive_stdout_to_stderr,
@@ -30,18 +30,18 @@ use crate::process::{
 };
 use crate::query::{format_utc_rfc3339_nano, parse_rfc3339_system_time};
 use crate::safe_fs::{
-    create_private_temp_dir, open_regular_file, open_regular_truncate, read_bounded_regular_file,
-    write_private_new_file,
+    SafeFsError, create_private_temp_dir, open_regular_file, open_regular_truncate,
+    read_bounded_regular_file, write_private_new_file,
 };
 use crate::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
 use crate::sparse_merge::{SparseMergeError, merge_clean_into_index};
 use crate::state::{
     DurableBatch, LockError, LockProbeCache, StateLock, atomic_write, ensure_state_dir,
-    probe_lock_held, repo_state_dir, validate_existing_state_dir,
+    probe_any_lock_held, probe_lock_held, repo_state_dir, validate_existing_state_dir,
 };
 use crate::store::{
     BRANCH as STORE_BRANCH, Task, TaskStore, format_id, has_merge_conflict, parse_number,
-    parse_topic, resolve_task_destination,
+    parse_topic, resolve_task_destination, validate_destination_name,
 };
 use crate::tail::{ActivityTracker, SessionActivity, validate_header};
 use crate::terminal::{self, Presentation, ProgramStatus};
@@ -5944,23 +5944,978 @@ pub struct CleanupCandidate {
     pub dest_tip: gix::ObjectId,
 }
 
-fn is_tip_integrated(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReservationKind {
+    CheckedOut,
+    RebaseHead,
+    RebaseUpdate,
+    Bisect,
+}
+
+impl ReservationKind {
+    fn err(self, path: &Path) -> String {
+        match self {
+            ReservationKind::CheckedOut => format!("still checked out at {}", path.display()),
+            ReservationKind::RebaseHead => {
+                format!("rebase at {} still uses the branch", path.display())
+            }
+            ReservationKind::RebaseUpdate => {
+                format!("rebase at {} will update the branch", path.display())
+            }
+            ReservationKind::Bisect => {
+                format!("bisect at {} still uses the branch", path.display())
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct BranchReservations {
+    by_branch: HashMap<String, String>,
+    global: Option<String>,
+}
+
+impl BranchReservations {
+    fn check(&self, name: &str) -> Result<(), String> {
+        if let Some(err) = self.by_branch.get(name) {
+            return Err(err.clone());
+        }
+        if let Some(ref err) = self.global {
+            return Err(err.clone());
+        }
+        Ok(())
+    }
+}
+
+fn collect_branch_reservations(entries: &[TaskCheckout]) -> BranchReservations {
+    let mut res = BranchReservations::default();
+    let global = inspect_branch_reservations(entries, &mut |branch, kind, path| {
+        res.by_branch
+            .entry(branch.to_owned())
+            .or_insert_with(|| kind.err(path));
+        false
+    });
+    res.global = global.err();
+    res
+}
+
+fn check_branch_reservations(entries: &[TaskCheckout], name: &str) -> Result<(), String> {
+    let mut matched: Option<String> = None;
+    let err = inspect_branch_reservations(entries, &mut |branch, kind, path| {
+        if branch == name {
+            matched = Some(kind.err(path));
+            return true;
+        }
+        false
+    });
+    if let Some(m) = matched {
+        return Err(m);
+    }
+    err
+}
+
+const MAX_RESERVATION_BYTES: u64 = 1024 * 1024;
+
+fn read_branch_reservation(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match read_bounded_regular_file(path, true, MAX_RESERVATION_BYTES) {
+        Ok((data, _)) => Ok(Some(data)),
+        Err(SafeFsError::NotFound) => Ok(None),
+        Err(SafeFsError::NotRegularFile) => Err(format!(
+            "cannot inspect branch reservation at {}",
+            path.display()
+        )),
+        Err(e) => Err(format!(
+            "read branch reservation at {}: {e}",
+            path.display()
+        )),
+    }
+}
+
+fn inspect_rebase_updates(
+    dir: &Path,
+    reserve: &mut dyn FnMut(&str, ReservationKind, &Path) -> bool,
+) -> Result<bool, String> {
+    let path = dir.join("update-refs");
+    let Some(data) = read_branch_reservation(&path)? else {
+        return Ok(false);
+    };
+    if data.is_empty() {
+        return Ok(false);
+    }
+    // Git writes triples of ref name, original OID and new OID, one per line.
+    let text = String::from_utf8_lossy(&data);
+    let trimmed = text.strip_suffix('\n').unwrap_or(&text);
+    let lines: Vec<&str> = trimmed.split('\n').collect();
+    if !lines.len().is_multiple_of(3) {
+        return Err(format!(
+            "cannot inspect rebase ref updates at {}",
+            path.display()
+        ));
+    }
+    for i in (0..lines.len()).step_by(3) {
+        if reserve(lines[i], ReservationKind::RebaseUpdate, dir) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Walk `entries` in order, invoking `reserve` for each branch-specific
+/// reservation (checked-out branch, active `rebase-merge`/`rebase-apply`
+/// `head-name` and `update-refs`, and active `BISECT_START`). Returning `true`
+/// from `reserve` stops the scan immediately. Any worktree-wide error (such as
+/// an invalid worktree registration) returns `Err(...)`.
+fn inspect_branch_reservations(
+    entries: &[TaskCheckout],
+    reserve: &mut dyn FnMut(&str, ReservationKind, &Path) -> bool,
+) -> Result<(), String> {
+    for entry in entries {
+        if entry.invalid_reason.is_some() {
+            return Err(format!(
+                "cannot check branch use in invalid worktree {}; inspect `git worktree list`",
+                entry.work_dir.display()
+            ));
+        }
+        if let Some(ref branch) = entry.head.branch {
+            if reserve(branch, ReservationKind::CheckedOut, &entry.work_dir) {
+                return Ok(());
+            }
+        }
+        // Rebase and bisect detach HEAD but can still use the original branch.
+        for rebase in ["rebase-merge", "rebase-apply"] {
+            let dir = entry.git_dir.join(rebase);
+            let meta = match fs::symlink_metadata(&dir) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.to_string()),
+            };
+            if !meta.file_type().is_dir() {
+                return Err(format!("cannot inspect rebase state at {}", dir.display()));
+            }
+            let head_path = dir.join("head-name");
+            let data = read_branch_reservation(&head_path)?.ok_or_else(|| {
+                format!(
+                    "cannot determine the rebase branch at {}",
+                    entry.work_dir.display()
+                )
+            })?;
+            let head_raw = String::from_utf8_lossy(&data);
+            let head = head_raw.trim();
+            if !head.starts_with("refs/heads/") && head != "detached HEAD" {
+                return Err(format!(
+                    "cannot determine the rebase branch at {}",
+                    entry.work_dir.display()
+                ));
+            }
+            if head != "detached HEAD"
+                && reserve(head, ReservationKind::RebaseHead, &entry.work_dir)
+            {
+                return Ok(());
+            }
+            if inspect_rebase_updates(&dir, reserve)? {
+                return Ok(());
+            }
+        }
+        let bisect_path = entry.git_dir.join("BISECT_START");
+        let Some(data) = read_branch_reservation(&bisect_path)? else {
+            continue;
+        };
+        let start_raw = String::from_utf8_lossy(&data);
+        let start = start_raw.trim();
+        if start.is_empty() || start.chars().any(|c| matches!(c, ' ' | '\t' | '\r' | '\n')) {
+            return Err(format!(
+                "cannot determine the bisect branch at {}",
+                entry.work_dir.display()
+            ));
+        }
+        if start.starts_with("refs/heads/") {
+            if reserve(start, ReservationKind::Bisect, &entry.work_dir) {
+                return Ok(());
+            }
+        } else {
+            let full = format!("refs/heads/{start}");
+            if reserve(start, ReservationKind::Bisect, &entry.work_dir)
+                || reserve(&full, ReservationKind::Bisect, &entry.work_dir)
+            {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Case-insensitive map from lowercased full branch ref (`refs/heads/<topic_lower>`)
+/// to the lexicographically smallest task ID recording that destination.
+#[derive(Default)]
+struct TopicIndex {
+    by_ref_lower: HashMap<String, String>,
+}
+
+impl TopicIndex {
+    fn from_topics(topics: &HashMap<String, String>) -> Self {
+        let mut by_ref_lower: HashMap<String, String> = HashMap::with_capacity(topics.len());
+        for (topic, id) in topics {
+            let key = format!("refs/heads/{}", topic.to_lowercase());
+            match by_ref_lower.get(&key) {
+                Some(existing) if existing.as_str() <= id.as_str() => {}
+                _ => {
+                    by_ref_lower.insert(key, id.clone());
+                }
+            }
+        }
+        Self { by_ref_lower }
+    }
+
+    fn check(&self, ref_name: &str) -> Result<(), String> {
+        if let Some(id) = self.by_ref_lower.get(&ref_name.to_lowercase()) {
+            return Err(recorded_destination_error(id));
+        }
+        Ok(())
+    }
+}
+
+fn recorded_destination_error(id: &str) -> String {
+    format!("branch is the recorded destination for {id}; retarget that task first")
+}
+
+fn check_unrecorded_destination(
+    topics: &HashMap<String, String>,
+    ref_name: &str,
+) -> Result<(), String> {
+    if topics.is_empty() {
+        return Ok(());
+    }
+    let lower = ref_name.to_lowercase();
+    let Some(rest) = lower.strip_prefix("refs/heads/") else {
+        return Ok(());
+    };
+    let mut matched: Option<&str> = None;
+    for (topic, id) in topics {
+        if topic.to_lowercase() == rest && matched.is_none_or(|m| id.as_str() < m) {
+            matched = Some(id.as_str());
+        }
+    }
+    if let Some(id) = matched {
+        return Err(recorded_destination_error(id));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CleanupTarget {
+    destination: String,
+    default_target: String,
+    metadata: gix::ObjectId,
+}
+
+fn cleanup_destination_with_store(
+    store: &TaskStore<'_>,
+    number: usize,
+) -> Result<CleanupTarget, String> {
+    let head_id = store.current_head_id()?;
+    let default_target = store.config.default_target_branch.clone();
+    validate_destination_name(&default_target)?;
+    let mut target = CleanupTarget {
+        destination: default_target.clone(),
+        default_target: default_target.clone(),
+        metadata: head_id,
+    };
+
+    if let Some(task) = store.read_optional(number)? {
+        let rel = store.relative_path(&task);
+        store.require_clean(&[&rel])?;
+        target.destination = resolve_task_destination(&task, &default_target)?;
+    }
+
+    // Pin the revision even when no record exists: a commit can add one.
+    let current = store.current_head_id()?;
+    if current != head_id {
+        return Err("task metadata changed during destination selection; retry".to_string());
+    }
+    Ok(target)
+}
+
+fn list_checkouts_for_cleanup(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
-    tip: gix::ObjectId,
+) -> Result<Vec<TaskCheckout>, String> {
+    let trees = list_worktrees(opened)?;
+    let mut primary: Option<TaskCheckout> = None;
+
+    if opened.git_dir == opened.common_dir {
+        if !opened.repo.is_bare() {
+            if let Some(ref wd) = opened.work_dir {
+                let head = read_head(opened)?;
+                primary = Some(TaskCheckout {
+                    name: None,
+                    work_dir: lexically_clean(wd),
+                    git_dir: opened.git_dir.clone(),
+                    common_dir: opened.common_dir.clone(),
+                    head,
+                    locked: false,
+                    invalid_reason: None,
+                });
+            }
+        }
+    } else if let Some(primary_wd) = primary_worktree_path(opened) {
+        let primary_open = open_fail_closed(&primary_wd, env, &OpenHooks::default())?;
+        if !primary_open.repo.is_bare()
+            && primary_open.common_dir == opened.common_dir
+            && primary_open.git_dir == opened.common_dir
+        {
+            if let Some(ref wd) = primary_open.work_dir {
+                let head = read_head(&primary_open)?;
+                primary = Some(TaskCheckout {
+                    name: None,
+                    work_dir: lexically_clean(wd),
+                    git_dir: primary_open.git_dir,
+                    common_dir: primary_open.common_dir,
+                    head,
+                    locked: false,
+                    invalid_reason: None,
+                });
+            }
+        }
+    }
+
+    let mut linked = Vec::with_capacity(trees.len());
+    for wt in trees {
+        let clean_wt_path = lexically_clean(&wt.path);
+        if let Some(reason) = wt.invalid_reason {
+            linked.push(TaskCheckout {
+                name: Some(wt.name),
+                work_dir: clean_wt_path,
+                git_dir: PathBuf::new(),
+                common_dir: opened.common_dir.clone(),
+                head: HeadInfo {
+                    branch: None,
+                    id: None,
+                    unborn: false,
+                },
+                locked: wt.locked,
+                invalid_reason: Some(reason),
+            });
+            continue;
+        }
+        let expected_git_dir =
+            match resolve_canonical_path(&opened.common_dir.join("worktrees").join(&wt.name)) {
+                Ok(p) => p,
+                Err(e) => {
+                    linked.push(TaskCheckout {
+                        name: Some(wt.name),
+                        work_dir: clean_wt_path,
+                        git_dir: PathBuf::new(),
+                        common_dir: opened.common_dir.clone(),
+                        head: HeadInfo {
+                            branch: None,
+                            id: None,
+                            unborn: false,
+                        },
+                        locked: wt.locked,
+                        invalid_reason: Some(e),
+                    });
+                    continue;
+                }
+            };
+        let wt_open = match open_fail_closed(&wt.path, env, &OpenHooks::default()) {
+            Ok(o) => o,
+            Err(e) => {
+                linked.push(TaskCheckout {
+                    name: Some(wt.name),
+                    work_dir: clean_wt_path,
+                    git_dir: PathBuf::new(),
+                    common_dir: opened.common_dir.clone(),
+                    head: HeadInfo {
+                        branch: None,
+                        id: None,
+                        unborn: false,
+                    },
+                    locked: wt.locked,
+                    invalid_reason: Some(e),
+                });
+                continue;
+            }
+        };
+        if wt_open.common_dir != opened.common_dir || wt_open.git_dir != expected_git_dir {
+            linked.push(TaskCheckout {
+                name: Some(wt.name),
+                work_dir: clean_wt_path,
+                git_dir: PathBuf::new(),
+                common_dir: opened.common_dir.clone(),
+                head: HeadInfo {
+                    branch: None,
+                    id: None,
+                    unborn: false,
+                },
+                locked: wt.locked,
+                invalid_reason: Some(format!(
+                    "worktree {} has invalid .git link (expected gitdir {})",
+                    wt.path.display(),
+                    expected_git_dir.display()
+                )),
+            });
+            continue;
+        }
+        let head = read_head(&wt_open)?;
+        let work_dir = lexically_clean(&wt_open.work_dir.unwrap_or(wt.path));
+        linked.push(TaskCheckout {
+            name: Some(wt.name),
+            work_dir,
+            git_dir: wt_open.git_dir,
+            common_dir: wt_open.common_dir,
+            head,
+            locked: wt.locked,
+            invalid_reason: None,
+        });
+    }
+
+    // Sort linked worktrees by cleaned worktree path (matching Go `command_cleanup.go`).
+    linked.sort_by(|a, b| a.work_dir.cmp(&b.work_dir));
+
+    let mut result = Vec::with_capacity(linked.len() + usize::from(primary.is_some()));
+    if let Some(p) = primary {
+        result.push(p);
+    }
+    result.extend(linked);
+    Ok(result)
+}
+
+fn destination_checkout_from_entries<'a>(
+    entries: &'a [TaskCheckout],
+    dest: &str,
+) -> Result<Option<&'a TaskCheckout>, String> {
+    let dest_ref = format!("refs/heads/{dest}");
+    let mut found: Option<&TaskCheckout> = None;
+    for entry in entries {
+        if entry.invalid_reason.is_some() {
+            return Err(format!(
+                "cannot locate {dest} with invalid checkout {}; inspect `git worktree list`",
+                entry.work_dir.display()
+            ));
+        }
+        if entry.head.branch.as_deref() == Some(dest_ref.as_str()) {
+            if found.is_some() {
+                return Err(format!(
+                    "{dest} is checked out in multiple worktrees; resolve this before merging"
+                ));
+            }
+            found = Some(entry);
+        }
+    }
+    Ok(found)
+}
+
+fn resolve_destination_tip_uncached(
+    opened: &OpenedRepository,
+    default_target: &str,
+    dest: &str,
+) -> Result<gix::ObjectId, String> {
+    let dest_ref = format!("refs/heads/{dest}");
+    match reference_exact(opened, &dest_ref) {
+        Ok(target) => {
+            if target.symbolic.is_some() {
+                return Err(format!("local {dest} is a symbolic ref"));
+            }
+            target
+                .id
+                .ok_or_else(|| format!("local {dest} has no direct target"))
+        }
+        Err(e) => {
+            if e.contains("casing mismatch") {
+                return Err(format!(
+                    "local branch {dest:?} changed or does not match the exact branch name"
+                ));
+            }
+            if dest != default_target {
+                return Err(format!(
+                    "recorded topic {dest:?} is missing; restore it before continuing: {e}"
+                ));
+            }
+            Err(format!("read local {dest}: {e}"))
+        }
+    }
+}
+
+fn check_cleanup_integrated(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    source: gix::ObjectId,
     dest_tip: gix::ObjectId,
-    dest_ref: &str,
+    dest: &str,
+    entries: &[TaskCheckout],
 ) -> Result<bool, String> {
-    if dest_tip == tip {
+    if dest_tip == source {
         return Ok(true);
     }
-    match opened.repo.merge_base(dest_tip, tip) {
-        Ok(Some(mb)) if mb.detach() == tip => return Ok(true),
-        Ok(Some(_)) => {}
-        Ok(None) => return Ok(false),
-        Err(e) => return Err(format!("check merge base for {dest_ref}: {e}")),
+    let dest_ref = format!("refs/heads/{dest}");
+    if let Ok(Some(mb)) = opened.repo.merge_base(dest_tip, source) {
+        if mb.detach() == source {
+            return Ok(true);
+        }
     }
-    merge_would_keep_tree(opened, env, tip, dest_tip, dest_ref, false)
+    if opened
+        .repo
+        .is_shallow()
+        .map_err(|e| format!("check shallow history: {e}"))?
+    {
+        return Err("cannot simulate cleanup merge with shallow history".to_string());
+    }
+    if let Some(entry) = destination_checkout_from_entries(entries, dest)? {
+        let dest_open = open_fail_closed(&entry.work_dir, env, &OpenHooks::default())?;
+        let cur_head = read_head(&dest_open)?;
+        if cur_head.branch.as_deref() != Some(dest_ref.as_str()) || cur_head.id != Some(dest_tip) {
+            return Err(format!("local {dest} changed during cleanup"));
+        }
+        return merge_would_keep_tree(&dest_open, env, source, dest_tip, &dest_ref, true);
+    }
+    merge_would_keep_tree(opened, env, source, dest_tip, &dest_ref, false)
+}
+
+struct CleanupPass<'a> {
+    opened: &'a OpenedRepository,
+    env: &'a DiscoveryEnv,
+    apply: bool,
+    preview_entries: Vec<TaskCheckout>,
+    preview_store: Option<Result<TaskStore<'a>, String>>,
+    targets: HashMap<usize, Result<CleanupTarget, String>>,
+    tips: HashMap<(String, String), Result<gix::ObjectId, String>>,
+    integrated: HashMap<(gix::ObjectId, gix::ObjectId, String), bool>,
+    preview_topics: Option<Result<TopicIndex, String>>,
+    committed_topics: HashMap<gix::ObjectId, TopicIndex>,
+    preview_reservations: Option<BranchReservations>,
+}
+
+impl<'a> CleanupPass<'a> {
+    fn new(
+        opened: &'a OpenedRepository,
+        env: &'a DiscoveryEnv,
+        apply: bool,
+        entries: Vec<TaskCheckout>,
+    ) -> Self {
+        Self {
+            opened,
+            env,
+            apply,
+            preview_entries: entries,
+            preview_store: None,
+            targets: HashMap::new(),
+            tips: HashMap::new(),
+            integrated: HashMap::new(),
+            preview_topics: None,
+            committed_topics: HashMap::new(),
+            preview_reservations: None,
+        }
+    }
+
+    fn preview_store(&mut self) -> Result<&TaskStore<'a>, String> {
+        if self.preview_store.is_none() {
+            self.preview_store = Some(TaskStore::open(self.opened, self.env));
+        }
+        match self.preview_store.as_ref().unwrap() {
+            Ok(s) => Ok(s),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
+    fn select_destination(&mut self, number: usize) -> Result<CleanupTarget, String> {
+        if self.apply {
+            let store = TaskStore::open(self.opened, self.env)?;
+            return cleanup_destination_with_store(&store, number);
+        }
+        if let Some(cached) = self.targets.get(&number) {
+            return cached.clone();
+        }
+        let res = match self.preview_store() {
+            Ok(store) => cleanup_destination_with_store(store, number),
+            Err(e) => Err(e),
+        };
+        self.targets.insert(number, res.clone());
+        res
+    }
+
+    fn destination_tip(
+        &mut self,
+        default_target: &str,
+        dest: &str,
+    ) -> Result<gix::ObjectId, String> {
+        if self.apply {
+            return resolve_destination_tip_uncached(self.opened, default_target, dest);
+        }
+        let key = (dest.to_owned(), default_target.to_owned());
+        if let Some(cached) = self.tips.get(&key) {
+            return cached.clone();
+        }
+        let res = resolve_destination_tip_uncached(self.opened, default_target, dest);
+        self.tips.insert(key, res.clone());
+        res
+    }
+
+    fn cleanup_integrated(
+        &mut self,
+        source: gix::ObjectId,
+        dest_tip: gix::ObjectId,
+        dest: &str,
+    ) -> Result<bool, String> {
+        if !self.apply {
+            let key = (source, dest_tip, dest.to_owned());
+            if let Some(&cached) = self.integrated.get(&key) {
+                return Ok(cached);
+            }
+            let ok = check_cleanup_integrated(
+                self.opened,
+                self.env,
+                source,
+                dest_tip,
+                dest,
+                &self.preview_entries,
+            )?;
+            self.integrated.insert(key, ok);
+            return Ok(ok);
+        }
+        let fresh = list_checkouts_for_cleanup(self.opened, self.env)?;
+        check_cleanup_integrated(self.opened, self.env, source, dest_tip, dest, &fresh)
+    }
+
+    fn require_unrecorded_destination_preview(&mut self, ref_name: &str) -> Result<(), String> {
+        if self.preview_topics.is_none() {
+            let res = match self.preview_store() {
+                Ok(store) => store
+                    .recorded_topics()
+                    .map(|topics| TopicIndex::from_topics(&topics))
+                    .map_err(|e| format!("cannot verify task destinations: {e}")),
+                Err(e) => Err(format!("cannot verify task destinations: {e}")),
+            };
+            self.preview_topics = Some(res);
+        }
+        match self.preview_topics.as_ref().unwrap() {
+            Ok(idx) => idx.check(ref_name),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
+    fn require_unrecorded_destination_apply(
+        &mut self,
+        expected_metadata: gix::ObjectId,
+        ref_name: &str,
+    ) -> Result<(), String> {
+        let store = TaskStore::open(self.opened, self.env)
+            .map_err(|e| format!("cannot verify task destinations: {e}"))?;
+        let head_id = store
+            .current_head_id()
+            .map_err(|e| format!("cannot verify task destinations: {e}"))?;
+        if head_id != expected_metadata {
+            return Err(
+                "cannot verify task destinations: task metadata changed during cleanup; retry"
+                    .to_string(),
+            );
+        }
+        if let std::collections::hash_map::Entry::Vacant(e) = self.committed_topics.entry(head_id) {
+            let raw = store
+                .committed_topics_at(head_id)
+                .map_err(|e| format!("cannot verify task destinations: {e}"))?;
+            e.insert(TopicIndex::from_topics(&raw));
+        }
+        let working = store
+            .working_topics()
+            .map_err(|e| format!("cannot verify task destinations: {e}"))?;
+        self.committed_topics[&head_id].check(ref_name)?;
+        check_unrecorded_destination(&working, ref_name)
+    }
+
+    fn check_preview_branch_reservations(
+        &mut self,
+        retained: &[TaskCheckout],
+        ref_name: &str,
+    ) -> Result<(), String> {
+        if self.preview_reservations.is_none() {
+            self.preview_reservations = Some(collect_branch_reservations(retained));
+        }
+        self.preview_reservations.as_ref().unwrap().check(ref_name)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clean_merged_worktree(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    state_dir: &Path,
+    entry: &TaskCheckout,
+    cwd: &Path,
+    prefix: &str,
+    number: usize,
+    selected: &CleanupTarget,
+    apply: bool,
+    pass: &mut CleanupPass<'_>,
+) -> Result<(), String> {
+    let Some(ref wt_name) = entry.name else {
+        return Err("not an unlocked linked task checkout".to_string());
+    };
+    if entry.locked || entry.invalid_reason.is_some() {
+        return Err("not an unlocked linked task checkout".to_string());
+    }
+    let Some(ref branch) = entry.head.branch else {
+        return Err("not an unlocked linked task checkout".to_string());
+    };
+    let Some(head_id) = entry.head.id else {
+        return Err("task checkout has no commit".to_string());
+    };
+
+    let target = resolve_canonical_path(&entry.work_dir)?;
+    let caller = resolve_canonical_path(cwd)?;
+    let exp_clean = lexically_clean(&entry.work_dir);
+    let caller_clean = lexically_clean(cwd);
+    if caller.starts_with(&target) || caller_clean.starts_with(&exp_clean) {
+        return Err(
+            "current directory is inside this checkout; run `tasks cleanup` elsewhere".to_string(),
+        );
+    }
+
+    let base = pass.destination_tip(&selected.default_target, &selected.destination)?;
+    let integrated = pass.cleanup_integrated(head_id, base, &selected.destination)?;
+    if !integrated {
+        return Err(format!(
+            "branch is not merged into local {}",
+            selected.destination
+        ));
+    }
+
+    let wt_open = open_fail_closed(&entry.work_dir, env, &OpenHooks::default())?;
+    let cur_head = read_head(&wt_open)?;
+    if cur_head != entry.head {
+        return Err("task checkout has changed".to_string());
+    }
+
+    let audit = require_clean_worktree(&wt_open)?;
+    if audit.has_skip_worktree {
+        return Err("index has skip-worktree entries".to_string());
+    }
+    if audit.has_gitlink {
+        return Err("checkout contains a submodule".to_string());
+    }
+
+    for tree in list_worktrees(opened)? {
+        if tree.name == *wt_name {
+            continue;
+        }
+        let tree_clean = lexically_clean(&tree.path);
+        let tree_canon = fs::canonicalize(&tree.path).unwrap_or_else(|_| tree_clean.clone());
+        if tree_canon.starts_with(&target) || tree_clean.starts_with(&exp_clean) {
+            return Err("checkout contains another registered worktree".to_string());
+        }
+    }
+    if let Some(primary_wd) = primary_worktree_path(opened) {
+        let primary_clean = lexically_clean(&primary_wd);
+        let primary_canon = fs::canonicalize(&primary_wd).unwrap_or_else(|_| primary_clean.clone());
+        if primary_canon != target
+            && (primary_canon.starts_with(&target) || primary_clean.starts_with(&exp_clean))
+        {
+            return Err("checkout contains another registered worktree".to_string());
+        }
+    }
+    check_no_nested_git_repos(&target)?;
+
+    let id = format_id(prefix, number);
+    let lease_path = checkout_use_lock_path(state_dir, &id);
+    if !apply {
+        pass.require_unrecorded_destination_preview(branch)?;
+        let held = probe_any_lock_held(&lease_path).map_err(|e| e.to_string())?;
+        if held {
+            return Err("checkout is in use by tasks sh or cleanup".to_string());
+        }
+        return Ok(());
+    }
+
+    // Serialize removal with tasks merges and keep out new shell commands
+    // until remove_worktree_with_cwd has rechecked and pruned the registration.
+    let _lease = StateLock::try_exclusive(&lease_path).map_err(|e| match e {
+        LockError::Busy => "checkout is in use by tasks sh or cleanup".to_string(),
+        LockError::Io(m) => m,
+    })?;
+    let _merge_lock =
+        StateLock::try_exclusive(&state_dir.join("merge.lock")).map_err(|e| e.to_string())?;
+    let dest_ref = format!("refs/heads/{}", selected.destination);
+    let mut expected = BTreeMap::new();
+    expected.insert(branch.clone(), Some(head_id));
+    expected.insert(dest_ref, Some(base));
+    expected.insert(STORE_BRANCH.to_string(), Some(selected.metadata));
+    let _refs = RefTransaction::lock_refs(opened, &expected).map_err(|e| e.to_string())?;
+    pass.require_unrecorded_destination_apply(selected.metadata, branch)?;
+
+    let exp_paths = ExpectedWorktreePaths {
+        git_dir: wt_open.git_dir.clone(),
+        common_dir: wt_open.common_dir.clone(),
+        work_dir: entry.work_dir.clone(),
+    };
+    remove_worktree_with_cwd(
+        opened,
+        env,
+        wt_name,
+        &exp_paths,
+        &entry.head,
+        true,
+        Some(cwd),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clean_merged_branch(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    name: &str,
+    target: &crate::inspect::RefTarget,
+    retained: &[TaskCheckout],
+    selected: &CleanupTarget,
+    apply: bool,
+    pass: &mut CleanupPass<'_>,
+) -> Result<(), String> {
+    if target.symbolic.is_some() {
+        return Err("symbolic branch refs are protected".to_string());
+    }
+    let Some(ref_id) = target.id else {
+        return Err("symbolic branch refs are protected".to_string());
+    };
+    let tip = pass.destination_tip(&selected.default_target, &selected.destination)?;
+    let integrated = pass.cleanup_integrated(ref_id, tip, &selected.destination)?;
+    if !integrated {
+        return Err(format!(
+            "branch is not merged into local {}",
+            selected.destination
+        ));
+    }
+    if !apply {
+        pass.require_unrecorded_destination_preview(name)?;
+        return pass.check_preview_branch_reservations(retained, name);
+    }
+
+    // Keep the merge check and the metadata that selected its destination
+    // valid through deletion (ADR-0009).
+    let dest_ref = format!("refs/heads/{}", selected.destination);
+    let mut expected = BTreeMap::new();
+    expected.insert(name.to_owned(), Some(ref_id));
+    expected.insert(dest_ref, Some(tip));
+    expected.insert(STORE_BRANCH.to_string(), Some(selected.metadata));
+    let tx = RefTransaction::prepare(opened, Some(name), None, &expected, None, "")
+        .map_err(|e| e.to_string())?;
+    pass.require_unrecorded_destination_apply(selected.metadata, name)?;
+    let fresh = list_checkouts_for_cleanup(opened, env)?;
+    check_branch_reservations(&fresh, name)?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+/// Preview or apply cleanup of merged task worktrees (Pass 1, sorted by cleaned
+/// worktree path) and branches (Pass 2, sorted by ref name), matching Go
+/// `internal/cli/command_cleanup.go`. Returns the number of preview removals
+/// (`0` in `--apply` mode).
+#[allow(clippy::too_many_arguments)]
+pub fn run_cleanup(
+    cwd: &Path,
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    prefix: &str,
+    filter_number: Option<usize>,
+    apply: bool,
+    _sig_env: &SignatureEnv,
+    out: &mut dyn Write,
+    out_pres: Presentation,
+) -> Result<usize, String> {
+    let state_dir = repo_state_dir(&opened.common_dir);
+    if apply {
+        ensure_state_dir(&state_dir)?;
+    } else {
+        validate_existing_state_dir(&state_dir)?;
+    }
+
+    let entries = list_checkouts_for_cleanup(opened, env)?;
+    let branch_prefix = format!("refs/heads/task/{}-", prefix.to_ascii_lowercase());
+    let refs = references_with_prefix(opened, &branch_prefix)?;
+    let matches = |n: usize| n != 0 && filter_number.is_none_or(|want| want == n);
+    let branches: Vec<(String, crate::inspect::RefTarget)> = refs
+        .into_iter()
+        .filter(|(name, _)| task_branch_number(prefix, name).is_some_and(matches))
+        .collect();
+
+    let mut pass = CleanupPass::new(opened, env, apply, entries.clone());
+    let mut preview_removals = 0usize;
+
+    let mut attempt = |n: usize,
+                       label: &str,
+                       pass: &mut CleanupPass<'_>,
+                       clean: &mut dyn FnMut(&mut CleanupPass<'_>) -> Result<(), String>|
+     -> bool {
+        let res = (|| -> Result<(), String> {
+            let _task_lock = if apply {
+                Some(acquire_task_lock(&state_dir, prefix, n)?)
+            } else {
+                let lock_path = task_lock_path(&state_dir, prefix, n);
+                let held = probe_lock_held(&lock_path).map_err(|e| e.to_string())?;
+                if held {
+                    return Err("task is running".to_string());
+                }
+                None
+            };
+            clean(pass)
+        })();
+        let display = out_pres.inline(label);
+        match res {
+            Err(reason) => {
+                let _ = writeln!(out, "Keep {display}: {}", out_pres.text(&reason));
+                false
+            }
+            Ok(()) if apply => {
+                let _ = writeln!(out, "Removed {display}");
+                true
+            }
+            Ok(()) => {
+                let _ = writeln!(out, "Would remove {display}");
+                preview_removals += 1;
+                true
+            }
+        }
+    };
+
+    // Pass 1: worktrees sorted by cleaned worktree path.
+    // In preview, simulate removal only for checkouts that passed all checks.
+    // Apply inspects fresh registrations under lock before deleting a ref.
+    let mut retained: Vec<TaskCheckout> = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let n = entry
+            .head
+            .branch
+            .as_deref()
+            .and_then(|b| task_branch_number(prefix, b))
+            .unwrap_or(0);
+        if !matches(n) || entry.name.is_none() {
+            retained.push(entry.clone());
+            continue;
+        }
+        let label = entry.work_dir.display().to_string();
+        let removed = attempt(n, &label, &mut pass, &mut |pass| {
+            let target = pass.select_destination(n)?;
+            clean_merged_worktree(
+                opened, env, &state_dir, entry, cwd, prefix, n, &target, apply, pass,
+            )
+        });
+        if !removed {
+            retained.push(entry.clone());
+        }
+    }
+
+    // Pass 2: branches sorted by full ref name (`BTreeMap` iteration order).
+    for (name, target_ref) in &branches {
+        let Some(n) = task_branch_number(prefix, name) else {
+            continue;
+        };
+        let short = name.strip_prefix("refs/heads/").unwrap_or(name);
+        let label = format!("branch {short}");
+        attempt(n, &label, &mut pass, &mut |pass| {
+            let selected = pass.select_destination(n)?;
+            clean_merged_branch(
+                opened, env, name, target_ref, &retained, &selected, apply, pass,
+            )
+        });
+    }
+
+    Ok(preview_removals)
 }
 
 pub fn find_cleanup_candidates(
@@ -5969,17 +6924,21 @@ pub fn find_cleanup_candidates(
     store: &TaskStore<'_>,
     filter_number: Option<usize>,
 ) -> Result<Vec<CleanupCandidate>, String> {
-    let protected_topics = store.committed_topics()?;
-    let refs = references_with_prefix(opened, "refs/heads/task/")?;
+    let entries = list_checkouts_for_cleanup(opened, env)?;
+    let recorded = store.recorded_topics()?;
+    let topic_index = TopicIndex::from_topics(&recorded);
+    let branch_prefix = format!(
+        "refs/heads/task/{}-",
+        store.config.prefix.to_ascii_lowercase()
+    );
+    let refs = references_with_prefix(opened, &branch_prefix)?;
     let mut out = Vec::new();
 
     for (ref_name, target) in refs {
-        let Some(tip) = target.id else { continue };
-        let branch_short = ref_name.strip_prefix("refs/heads/").unwrap_or(&ref_name);
-        // ADR-0009: Never delete a task branch recorded as another task's `Topic:` destination!
-        if protected_topics.contains_key(branch_short) {
+        if target.symbolic.is_some() {
             continue;
         }
+        let Some(tip) = target.id else { continue };
         let Some(num) = task_branch_number(&store.config.prefix, &ref_name) else {
             continue;
         };
@@ -5988,146 +6947,70 @@ pub fn find_cleanup_candidates(
                 continue;
             }
         }
-        let id = format_id(&store.config.prefix, num);
-        let topic = match store.read(num) {
-            Ok(t) => parse_topic(&t.content)?
-                .unwrap_or_else(|| store.config.default_target_branch.clone()),
-            Err(_) => store.config.default_target_branch.clone(),
-        };
-        let dest_ref = format!("refs/heads/{topic}");
-        let Ok(dest) = reference_exact(opened, &dest_ref) else {
+        // ADR-0009: Never delete a task branch recorded as another task's `Topic:` destination!
+        if topic_index.check(&ref_name).is_err() {
+            continue;
+        }
+        let Ok(selected) = cleanup_destination_with_store(store, num) else {
             continue;
         };
-        let Some(dest_tip) = dest.id else { continue };
-
-        if is_tip_integrated(opened, env, tip, dest_tip, &dest_ref)? {
-            let wt = find_worktree_for_branch(opened, env, &ref_name)?;
-            out.push(CleanupCandidate {
-                id,
-                number: num,
-                branch: ref_name,
-                tip,
-                worktree: wt,
-                topic,
-                dest_ref,
-                dest_tip,
-            });
-        }
+        let Ok(dest_tip) = resolve_destination_tip_uncached(
+            opened,
+            &selected.default_target,
+            &selected.destination,
+        ) else {
+            continue;
+        };
+        let dest_ref = format!("refs/heads/{}", selected.destination);
+        let Ok(true) =
+            check_cleanup_integrated(opened, env, tip, dest_tip, &selected.destination, &entries)
+        else {
+            continue;
+        };
+        let wt = entries
+            .iter()
+            .find(|e| {
+                e.name.is_some()
+                    && e.invalid_reason.is_none()
+                    && e.head.branch.as_deref() == Some(ref_name.as_str())
+            })
+            .and_then(|e| e.name.clone().map(|name| (name, e.work_dir.clone())));
+        out.push(CleanupCandidate {
+            id: format_id(&store.config.prefix, num),
+            number: num,
+            branch: ref_name,
+            tip,
+            worktree: wt,
+            topic: selected.destination,
+            dest_ref,
+            dest_tip,
+        });
     }
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn apply_cleanup(
     cwd: &Path,
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
-    candidates: &[CleanupCandidate],
+    prefix: &str,
+    filter_number: Option<usize>,
     sig_env: &SignatureEnv,
     out: &mut dyn Write,
+    out_pres: Presentation,
 ) -> Result<(), String> {
-    let cwd_canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    for c in candidates {
-        if let Some((_, ref wt_path)) = c.worktree {
-            let wt_canon = fs::canonicalize(wt_path).unwrap_or_else(|_| wt_path.clone());
-            if cwd_canon.starts_with(&wt_canon) {
-                return Err(format!(
-                    "cannot remove worktree {} while running from inside it",
-                    wt_path.display()
-                ));
-            }
-        }
-    }
-    let state_dir = repo_state_dir(&opened.common_dir);
-    let merge_lock_path = state_dir.join("merge.lock");
-    let _merge_lock =
-        StateLock::acquire_with_timeout(&merge_lock_path, std::time::Duration::from_secs(30))
-            .map_err(|e| e.to_string())?;
-    let sigs = resolve_signatures_from_records(&opened.effective_records, sig_env)?;
-
-    // Pass 1: remove worktrees (matching Go `command_cleanup.go` ordering and output).
-    let mut verified: Vec<(&CleanupCandidate, gix::ObjectId, gix::ObjectId)> =
-        Vec::with_capacity(candidates.len());
-    for c in candidates {
-        let prefix =
-            c.id.strip_suffix(&format!("-{}", c.number))
-                .unwrap_or(&c.id);
-        let _task_lock = acquire_task_lock(&state_dir, prefix, c.number)?;
-
-        // Re-read BOTH branch and destination fresh under lock and re-verify integration
-        // so commits pushed between preview and `--apply` are NEVER deleted!
-        let Ok(cur_ref) = reference_exact(opened, &c.branch) else {
-            continue;
-        };
-        let Some(cur_id) = cur_ref.id else {
-            return Err(format!(
-                "branch {} became symbolic; refusing cleanup",
-                c.branch
-            ));
-        };
-        let dest = reference_exact(opened, &c.dest_ref).map_err(|_| {
-            format!(
-                "destination branch {} disappeared before cleanup",
-                c.dest_ref
-            )
-        })?;
-        let Some(cur_dest_tip) = dest.id else {
-            return Err(format!(
-                "destination branch {} became symbolic; refusing cleanup",
-                c.dest_ref
-            ));
-        };
-        if !is_tip_integrated(opened, env, cur_id, cur_dest_tip, &c.dest_ref)? {
-            return Err(format!(
-                "branch {} changed ({cur_id}) and is no longer integrated into {}; refusing cleanup",
-                c.branch, c.dest_ref
-            ));
-        }
-
-        if let Some((ref wt_name, ref wt_path)) = c.worktree {
-            let lease_path = checkout_use_lock_path(&repo_state_dir(&opened.common_dir), &c.id);
-            let _checkout_lease = StateLock::try_exclusive(&lease_path).map_err(|e| match e {
-                LockError::Busy => {
-                    format!("checkout is in use by tasks sh for {}; retry", c.id)
-                }
-                other => other.to_string(),
-            })?;
-            let wt_open = open_fail_closed(wt_path, env, &OpenHooks::default())?;
-            let wt_head = read_head(&wt_open)?;
-            let exp_paths = ExpectedWorktreePaths {
-                git_dir: wt_open.git_dir.clone(),
-                common_dir: wt_open.common_dir.clone(),
-                work_dir: wt_path.clone(),
-            };
-            remove_worktree_with_cwd(opened, env, wt_name, &exp_paths, &wt_head, true, Some(cwd))?;
-            let _ = writeln!(out, "Removed {}", wt_path.display());
-        }
-        verified.push((c, cur_id, cur_dest_tip));
-    }
-
-    // Pass 2: delete branches (matching Go `command_cleanup.go`).
-    for (c, cur_id, cur_dest_tip) in verified {
-        let prefix =
-            c.id.strip_suffix(&format!("-{}", c.number))
-                .unwrap_or(&c.id);
-        let _task_lock = acquire_task_lock(&state_dir, prefix, c.number)?;
-
-        // Pin BOTH `c.branch` and `c.dest_ref` in `RefTransaction` so neither can move during delete!
-        let mut expected = BTreeMap::new();
-        expected.insert(c.branch.clone(), Some(cur_id));
-        expected.insert(c.dest_ref.clone(), Some(cur_dest_tip));
-        let tx = RefTransaction::prepare(
-            opened,
-            Some(&c.branch),
-            None,
-            &expected,
-            Some(sigs.committer.clone()),
-            &format!("cleanup merged branch {}", c.id),
-        )
-        .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
-        let short_branch = c.branch.strip_prefix("refs/heads/").unwrap_or(&c.branch);
-        let _ = writeln!(out, "Removed branch {short_branch}");
-    }
+    run_cleanup(
+        cwd,
+        opened,
+        env,
+        prefix,
+        filter_number,
+        true,
+        sig_env,
+        out,
+        out_pres,
+    )?;
     Ok(())
 }
 
