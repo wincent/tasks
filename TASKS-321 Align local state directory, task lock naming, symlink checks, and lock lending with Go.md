@@ -1,6 +1,6 @@
 # TASKS-321: Align local state directory, task lock naming, symlink checks, and lock lending with Go
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -19,3 +19,7 @@ Bring Rust's local runtime state directory and locking primitives into full pari
 
 - Run `bin/test`, `bin/vet`, and `bin/check-format`.
 - Add unit/integration tests covering `<common_dir>/tasks` layout, symlinked state-dir rejection, `<prefix_lower>-<N>.lock` and `RUN` collision guard (`task-run-<N>.lock`), busy error formatting, and `StateLock::lend()` persistence across parent exit/drop.
+
+## Merged (2026-12-07T09:14:46Z)
+
+Merged into `rust` at `8fbec8355a0884daf493618cc019122fbea99c9c`.
