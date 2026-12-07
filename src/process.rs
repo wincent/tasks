@@ -9,7 +9,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Shell-like word splitting (no shell evaluation, expansion, or pipelines).
@@ -438,118 +438,450 @@ pub fn run_captured(
     }
 }
 
-const MAX_WAKE_SLOTS: usize = 64;
-static INTERACTIVE_SIGNAL: AtomicI32 = AtomicI32::new(0);
-static WAKE_FDS: [AtomicI32; MAX_WAKE_SLOTS] = [const { AtomicI32::new(-1) }; MAX_WAKE_SLOTS];
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+))]
+#[inline]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    unsafe { libc::__error() }
+}
+
+#[cfg(any(target_os = "linux", target_os = "hurd", target_os = "redox"))]
+#[inline]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    unsafe { libc::__errno_location() }
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "cygwin",
+))]
+#[inline]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    unsafe { libc::__errno() }
+}
+
+#[cfg(any(target_os = "solaris", target_os = "illumos"))]
+#[inline]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    unsafe { libc::___errno() }
+}
+
+/// Async-signal-safe RAII guard that preserves the calling thread's `errno`
+/// across signal handler execution.
+struct ErrnoGuard {
+    ptr: *mut libc::c_int,
+    saved: libc::c_int,
+}
+
+impl ErrnoGuard {
+    #[inline]
+    unsafe fn save() -> Self {
+        let ptr = unsafe { errno_ptr() };
+        let saved = unsafe { *ptr };
+        Self { ptr, saved }
+    }
+}
+
+impl Drop for ErrnoGuard {
+    #[inline]
+    fn drop(&mut self) {
+        unsafe {
+            *self.ptr = self.saved;
+        }
+    }
+}
+
+fn create_nonblocking_pipe() -> io::Result<(io::PipeReader, io::PipeWriter)> {
+    let (reader, writer) = io::pipe()?;
+    for fd in [reader.as_raw_fd(), writer.as_raw_fd()] {
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok((reader, writer))
+}
+
+/// Process-lifetime non-blocking self-pipe. Stored inside `SIGNAL_STATE` and
+/// never closed once created so an in-flight signal handler on another thread
+/// can never race with `close()` and write into a reused file descriptor.
+struct SelfPipe {
+    read: io::PipeReader,
+    write: io::PipeWriter,
+}
+
+impl SelfPipe {
+    fn new() -> io::Result<Self> {
+        let (read, write) = create_nonblocking_pipe()?;
+        Ok(Self { read, write })
+    }
+}
+
+static STOP_SIG: AtomicI32 = AtomicI32::new(0);
+static STOP_WAKE_WR_FD: AtomicI32 = AtomicI32::new(-1);
+static WINCH_GEN: AtomicUsize = AtomicUsize::new(0);
+static WINCH_WAKE_WR_FD: AtomicI32 = AtomicI32::new(-1);
 
 struct SignalHandlerState {
-    active: usize,
+    stop_pipe: Option<SelfPipe>,
+    winch_pipe: Option<SelfPipe>,
+    stop_active: usize,
+    winch_active: usize,
     old_int: libc::sigaction,
     old_term: libc::sigaction,
+    old_winch: libc::sigaction,
 }
 
 static SIGNAL_STATE: Mutex<Option<SignalHandlerState>> = Mutex::new(None);
 
-extern "C" fn interactive_signal_handler(sig: libc::c_int) {
-    let _ = INTERACTIVE_SIGNAL.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
-    let byte = 1u8;
-    for slot in &WAKE_FDS {
-        let fd = slot.load(Ordering::Acquire);
-        if fd >= 0 {
-            unsafe {
-                libc::write(fd, (&byte as *const u8).cast(), 1);
-            }
-        }
-    }
-}
-
-fn create_nonblocking_cloexec_pipe() -> Result<(i32, i32), io::Error> {
-    let mut fds = [0i32; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    for fd in fds {
+extern "C" fn stop_signal_handler(sig: libc::c_int) {
+    let _errno = unsafe { ErrnoGuard::save() };
+    let _ = STOP_SIG.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
+    let fd = STOP_WAKE_WR_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte = 1u8;
         unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
-            let fd_flags = libc::fcntl(fd, libc::F_GETFD);
-            if fd_flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
-            }
+            let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
         }
     }
-    Ok((fds[0], fds[1]))
 }
 
-struct InteractiveSignalGuard {
-    read_fd: i32,
-    write_fd: i32,
-    slot: Option<usize>,
+extern "C" fn winch_signal_handler(_sig: libc::c_int) {
+    let _errno = unsafe { ErrnoGuard::save() };
+    WINCH_GEN.fetch_add(1, Ordering::AcqRel);
+    let fd = WINCH_WAKE_WR_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte = 2u8;
+        unsafe {
+            let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
+        }
+    }
+}
+
+pub(crate) fn drain_fd(fd: i32) {
+    let mut buf = [0u8; 64];
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            continue;
+        }
+        if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break;
+    }
+}
+
+fn rearm_pipe(fd: i32) {
+    let byte = 1u8;
+    loop {
+        let n = unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
+        if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break;
+    }
+}
+
+fn ensure_stop_pipe(state: &mut SignalHandlerState) -> io::Result<(i32, i32)> {
+    if let Some(ref pipe) = state.stop_pipe {
+        return Ok((pipe.read.as_raw_fd(), pipe.write.as_raw_fd()));
+    }
+    let pipe = SelfPipe::new()?;
+    let read_fd = pipe.read.as_raw_fd();
+    let write_fd = pipe.write.as_raw_fd();
+    STOP_WAKE_WR_FD.store(write_fd, Ordering::Release);
+    state.stop_pipe = Some(pipe);
+    Ok((read_fd, write_fd))
+}
+
+fn ensure_winch_pipe(state: &mut SignalHandlerState) -> io::Result<(i32, i32)> {
+    if let Some(ref pipe) = state.winch_pipe {
+        return Ok((pipe.read.as_raw_fd(), pipe.write.as_raw_fd()));
+    }
+    let pipe = SelfPipe::new()?;
+    let read_fd = pipe.read.as_raw_fd();
+    let write_fd = pipe.write.as_raw_fd();
+    WINCH_WAKE_WR_FD.store(write_fd, Ordering::Release);
+    state.winch_pipe = Some(pipe);
+    Ok((read_fd, write_fd))
+}
+
+fn install_stop_handlers(state: &mut SignalHandlerState, stop_read_fd: i32) -> io::Result<()> {
+    STOP_SIG.store(0, Ordering::SeqCst);
+    drain_fd(stop_read_fd);
+    let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+    sa.sa_sigaction = stop_signal_handler as *const () as usize;
+    unsafe {
+        libc::sigemptyset(&mut sa.sa_mask);
+        if libc::sigaction(libc::SIGINT, &sa, &mut state.old_int) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::sigaction(libc::SIGTERM, &sa, &mut state.old_term) != 0 {
+            let err = io::Error::last_os_error();
+            libc::sigaction(libc::SIGINT, &state.old_int, std::ptr::null_mut());
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn restore_stop_handlers(state: &SignalHandlerState, stop_read_fd: i32) {
+    unsafe {
+        libc::sigaction(libc::SIGINT, &state.old_int, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &state.old_term, std::ptr::null_mut());
+    }
+    STOP_SIG.store(0, Ordering::SeqCst);
+    drain_fd(stop_read_fd);
+}
+
+fn install_winch_handler(state: &mut SignalHandlerState, winch_read_fd: i32) -> io::Result<()> {
+    drain_fd(winch_read_fd);
+    let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+    sa.sa_sigaction = winch_signal_handler as *const () as usize;
+    unsafe {
+        libc::sigemptyset(&mut sa.sa_mask);
+        if libc::sigaction(libc::SIGWINCH, &sa, &mut state.old_winch) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn restore_winch_handler(state: &SignalHandlerState, winch_read_fd: i32) {
+    unsafe {
+        libc::sigaction(libc::SIGWINCH, &state.old_winch, std::ptr::null_mut());
+    }
+    drain_fd(winch_read_fd);
+}
+
+fn lock_signal_state() -> std::sync::MutexGuard<'static, Option<SignalHandlerState>> {
+    SIGNAL_STATE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn init_signal_state(slot: &mut Option<SignalHandlerState>) -> &mut SignalHandlerState {
+    slot.get_or_insert_with(|| SignalHandlerState {
+        stop_pipe: None,
+        winch_pipe: None,
+        stop_active: 0,
+        winch_active: 0,
+        old_int: unsafe { std::mem::zeroed() },
+        old_term: unsafe { std::mem::zeroed() },
+        old_winch: unsafe { std::mem::zeroed() },
+    })
+}
+
+pub(crate) struct InteractiveSignalGuard {
+    stop_read_fd: i32,
+    stop_write_fd: i32,
 }
 
 impl InteractiveSignalGuard {
-    fn install() -> Result<Self, io::Error> {
-        let (read_fd, write_fd) = create_nonblocking_cloexec_pipe()?;
-        let mut guard = SIGNAL_STATE
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let state = guard.get_or_insert_with(|| SignalHandlerState {
-            active: 0,
-            old_int: unsafe { std::mem::zeroed() },
-            old_term: unsafe { std::mem::zeroed() },
-        });
-        let mut slot = None;
-        for (idx, cell) in WAKE_FDS.iter().enumerate() {
-            if cell
-                .compare_exchange(-1, write_fd, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                slot = Some(idx);
-                break;
-            }
+    pub(crate) fn install() -> io::Result<Self> {
+        let mut guard = lock_signal_state();
+        let state = init_signal_state(&mut guard);
+        let (stop_read_fd, stop_write_fd) = ensure_stop_pipe(state)?;
+        if state.stop_active == 0 {
+            install_stop_handlers(state, stop_read_fd)?;
         }
-        if state.active == 0 {
-            INTERACTIVE_SIGNAL.store(0, Ordering::SeqCst);
-            let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
-            sa.sa_sigaction = interactive_signal_handler as *const () as usize;
-            unsafe {
-                libc::sigemptyset(&mut sa.sa_mask);
-                libc::sigaction(libc::SIGINT, &sa, &mut state.old_int);
-                libc::sigaction(libc::SIGTERM, &sa, &mut state.old_term);
-            }
-        }
-        state.active += 1;
+        state.stop_active += 1;
         Ok(Self {
-            read_fd,
-            write_fd,
-            slot,
+            stop_read_fd,
+            stop_write_fd,
         })
+    }
+
+    pub(crate) fn pending_stop_signal(&self) -> Option<i32> {
+        let sig = STOP_SIG.load(Ordering::SeqCst);
+        (sig != 0).then_some(sig)
+    }
+
+    /// Drain a stale wakeup byte observed on `stop_read_fd` while `STOP_SIG == 0`.
+    /// If a real stop signal raced with the drain, re-arm the level-triggered
+    /// pipe so any other concurrent waiters still wake up.
+    fn drain_stale_stop_wake(&self) -> Option<i32> {
+        drain_fd(self.stop_read_fd);
+        let sig = STOP_SIG.load(Ordering::SeqCst);
+        if sig != 0 {
+            rearm_pipe(self.stop_write_fd);
+            Some(sig)
+        } else {
+            None
+        }
+    }
+
+    fn wait_for_stop_or_done(&self, done_fd: i32) -> Option<i32> {
+        if let Some(sig) = self.pending_stop_signal() {
+            return Some(sig);
+        }
+        loop {
+            let mut pfds = [
+                libc::pollfd {
+                    fd: self.stop_read_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: done_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+            if rc < 0 {
+                if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    if let Some(sig) = self.pending_stop_signal() {
+                        return Some(sig);
+                    }
+                    continue;
+                }
+                return None;
+            }
+            if pfds[1].revents != 0 {
+                return None;
+            }
+            if let Some(sig) = self.pending_stop_signal() {
+                return Some(sig);
+            }
+            if pfds[0].revents != 0 {
+                if let Some(sig) = self.drain_stale_stop_wake() {
+                    return Some(sig);
+                }
+            }
+        }
     }
 }
 
 impl Drop for InteractiveSignalGuard {
     fn drop(&mut self) {
-        let mut guard = SIGNAL_STATE
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(idx) = self.slot {
-            WAKE_FDS[idx].store(-1, Ordering::Release);
-        }
+        let mut guard = lock_signal_state();
         if let Some(state) = guard.as_mut() {
-            state.active = state.active.saturating_sub(1);
-            if state.active == 0 {
-                unsafe {
-                    libc::sigaction(libc::SIGINT, &state.old_int, std::ptr::null_mut());
-                    libc::sigaction(libc::SIGTERM, &state.old_term, std::ptr::null_mut());
-                }
-                INTERACTIVE_SIGNAL.store(0, Ordering::SeqCst);
+            state.stop_active = state.stop_active.saturating_sub(1);
+            if state.stop_active == 0 {
+                restore_stop_handlers(state, self.stop_read_fd);
             }
         }
-        unsafe {
-            libc::close(self.read_fd);
-            libc::close(self.write_fd);
+    }
+}
+
+/// Refcounted, synchronized process signal guard for `SIGINT`/`SIGTERM` and
+/// `SIGWINCH` backed by the same process-lifetime self-pipes and mutex as
+/// `InteractiveSignalGuard`.
+pub(crate) struct WatchSignals {
+    stop_read_fd: i32,
+    stop_write_fd: i32,
+    winch_read_fd: i32,
+    last_winch_gen: AtomicUsize,
+}
+
+impl WatchSignals {
+    pub(crate) fn install() -> io::Result<Self> {
+        let mut guard = lock_signal_state();
+        let state = init_signal_state(&mut guard);
+        let (stop_read_fd, stop_write_fd) = ensure_stop_pipe(state)?;
+        let (winch_read_fd, _winch_write_fd) = ensure_winch_pipe(state)?;
+        let installed_stop = if state.stop_active == 0 {
+            install_stop_handlers(state, stop_read_fd)?;
+            true
+        } else {
+            false
+        };
+        let initial_winch_gen = WINCH_GEN.load(Ordering::Acquire);
+        if state.winch_active == 0 {
+            if let Err(err) = install_winch_handler(state, winch_read_fd) {
+                if installed_stop {
+                    restore_stop_handlers(state, stop_read_fd);
+                }
+                return Err(err);
+            }
+        }
+        state.stop_active += 1;
+        state.winch_active += 1;
+        Ok(Self {
+            stop_read_fd,
+            stop_write_fd,
+            winch_read_fd,
+            last_winch_gen: AtomicUsize::new(initial_winch_gen),
+        })
+    }
+
+    pub(crate) fn stop_read_fd(&self) -> i32 {
+        self.stop_read_fd
+    }
+
+    pub(crate) fn winch_read_fd(&self) -> i32 {
+        self.winch_read_fd
+    }
+
+    pub(crate) fn pending_stop_signal(&self) -> Option<i32> {
+        let sig = STOP_SIG.load(Ordering::SeqCst);
+        (sig != 0).then_some(sig)
+    }
+
+    pub(crate) fn take_pending_winch(&self) -> bool {
+        let current = WINCH_GEN.load(Ordering::Acquire);
+        self.last_winch_gen.swap(current, Ordering::AcqRel) != current
+    }
+
+    pub(crate) fn drain_stale_stop_wake(&self) -> Option<i32> {
+        drain_fd(self.stop_read_fd);
+        let sig = STOP_SIG.load(Ordering::SeqCst);
+        if sig != 0 {
+            rearm_pipe(self.stop_write_fd);
+            Some(sig)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for WatchSignals {
+    fn drop(&mut self) {
+        let mut guard = lock_signal_state();
+        if let Some(state) = guard.as_mut() {
+            state.stop_active = state.stop_active.saturating_sub(1);
+            if state.stop_active == 0 {
+                restore_stop_handlers(state, self.stop_read_fd);
+            }
+            state.winch_active = state.winch_active.saturating_sub(1);
+            if state.winch_active == 0 {
+                restore_winch_handler(state, self.winch_read_fd);
+            }
+        }
+    }
+}
+
+fn wait_child_nowait(child_pid: libc::pid_t) {
+    loop {
+        let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child_pid as libc::id_t,
+                &mut siginfo,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            break;
         }
     }
 }
@@ -649,8 +981,7 @@ fn run_interactive_inner(
         }
     };
 
-    let early_sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
-    if early_sig != 0 {
+    if let Some(early_sig) = signal_guard.pending_stop_signal() {
         drop(inherited_files);
         drop(signal_guard);
         return InteractiveOutcome::Interrupted(early_sig);
@@ -696,64 +1027,21 @@ fn run_interactive_inner(
     };
 
     let child_pid = child.id() as libc::pid_t;
-    let done_pipe = create_nonblocking_cloexec_pipe();
+    let done_pipe = create_nonblocking_pipe();
 
     let (wait_res, forwarded_sig) = match done_pipe {
         Ok((done_r, done_w)) => {
-            let sig_r = signal_guard.read_fd;
+            let done_r_fd = done_r.as_raw_fd();
+            let signal_guard_ref = &signal_guard;
             let forwarded = std::thread::scope(|scope| {
                 let watcher = scope.spawn(move || {
-                    let mut sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
-                    if sig == 0 {
-                        loop {
-                            let mut pfds = [
-                                libc::pollfd {
-                                    fd: sig_r,
-                                    events: libc::POLLIN,
-                                    revents: 0,
-                                },
-                                libc::pollfd {
-                                    fd: done_r,
-                                    events: libc::POLLIN,
-                                    revents: 0,
-                                },
-                            ];
-                            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
-                            if rc < 0 {
-                                if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                                    sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
-                                    if sig != 0 {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                return None;
-                            }
-                            if pfds[1].revents != 0 {
-                                return None;
-                            }
-                            sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
-                            if sig != 0 {
-                                break;
-                            }
-                            if pfds[0].revents != 0 {
-                                let mut buf = [0u8; 32];
-                                unsafe {
-                                    libc::read(sig_r, buf.as_mut_ptr().cast(), buf.len());
-                                }
-                                sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
-                                if sig != 0 {
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    let sig = signal_guard_ref.wait_for_stop_or_done(done_r_fd)?;
                     // Forward the received signal to the child and escalate to
                     // SIGKILL after 1s if it has not exited.
                     unsafe {
                         libc::kill(child_pid, sig);
                     }
-                    if !poll_done_or_timeout(done_r, Duration::from_secs(1)) {
+                    if !poll_done_or_timeout(done_r_fd, Duration::from_secs(1)) {
                         unsafe {
                             libc::kill(child_pid, libc::SIGKILL);
                         }
@@ -763,41 +1051,18 @@ fn run_interactive_inner(
 
                 // Wait for the child to exit WITHOUT reaping it (`WNOWAIT`) so
                 // its PID cannot be reused while `watcher` may still call kill().
-                loop {
-                    let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                    let rc = unsafe {
-                        libc::waitid(
-                            libc::P_PID,
-                            child_pid as libc::id_t,
-                            &mut siginfo,
-                            libc::WEXITED | libc::WNOWAIT,
-                        )
-                    };
-                    if rc == 0 {
-                        break;
-                    }
-                    if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                        break;
-                    }
-                }
-                unsafe {
-                    libc::close(done_w);
-                }
+                wait_child_nowait(child_pid);
+                drop(done_w);
                 watcher.join().unwrap_or(None)
             });
-            unsafe {
-                libc::close(done_r);
-            }
+            drop(done_r);
             let status = child.wait();
             (status, forwarded)
         }
         Err(_) => (child.wait(), None),
     };
 
-    let final_sig = forwarded_sig.or_else(|| {
-        let s = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
-        (s != 0).then_some(s)
-    });
+    let final_sig = forwarded_sig.or_else(|| signal_guard.pending_stop_signal());
     drop(signal_guard);
 
     if let Some(sig) = final_sig {
@@ -841,8 +1106,7 @@ pub fn run_piped_stdin_interactive(
         }
     };
 
-    let early_sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
-    if early_sig != 0 {
+    if let Some(early_sig) = signal_guard.pending_stop_signal() {
         drop(signal_guard);
         return (InteractiveOutcome::Interrupted(early_sig), None);
     }
@@ -863,10 +1127,10 @@ pub fn run_piped_stdin_interactive(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            let early = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
+            let early = signal_guard.pending_stop_signal();
             drop(signal_guard);
-            if early != 0 {
-                return (InteractiveOutcome::Interrupted(early), None);
+            if let Some(sig) = early {
+                return (InteractiveOutcome::Interrupted(sig), None);
             }
             return (
                 InteractiveOutcome::SpawnError {
@@ -880,11 +1144,12 @@ pub fn run_piped_stdin_interactive(
 
     let child_pid = child.id() as libc::pid_t;
     let stdin_pipe = child.stdin.take();
-    let done_pipe = create_nonblocking_cloexec_pipe();
+    let done_pipe = create_nonblocking_pipe();
 
     let (wait_res, forwarded_sig, write_err) = match done_pipe {
         Ok((done_r, done_w)) => {
-            let sig_r = signal_guard.read_fd;
+            let done_r_fd = done_r.as_raw_fd();
+            let signal_guard_ref = &signal_guard;
             let (forwarded, write_err) = std::thread::scope(|scope| {
                 let writer = scope.spawn(move || {
                     stdin_pipe
@@ -895,55 +1160,11 @@ pub fn run_piped_stdin_interactive(
                         .filter(|e| e.kind() != io::ErrorKind::BrokenPipe)
                 });
                 let watcher = scope.spawn(move || {
-                    let mut sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
-                    if sig == 0 {
-                        loop {
-                            let mut pfds = [
-                                libc::pollfd {
-                                    fd: sig_r,
-                                    events: libc::POLLIN,
-                                    revents: 0,
-                                },
-                                libc::pollfd {
-                                    fd: done_r,
-                                    events: libc::POLLIN,
-                                    revents: 0,
-                                },
-                            ];
-                            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
-                            if rc < 0 {
-                                if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                                    sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
-                                    if sig != 0 {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                return None;
-                            }
-                            if pfds[1].revents != 0 {
-                                return None;
-                            }
-                            sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
-                            if sig != 0 {
-                                break;
-                            }
-                            if pfds[0].revents != 0 {
-                                let mut buf = [0u8; 32];
-                                unsafe {
-                                    libc::read(sig_r, buf.as_mut_ptr().cast(), buf.len());
-                                }
-                                sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
-                                if sig != 0 {
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    let sig = signal_guard_ref.wait_for_stop_or_done(done_r_fd)?;
                     unsafe {
                         libc::kill(child_pid, sig);
                     }
-                    if !poll_done_or_timeout(done_r, Duration::from_secs(1)) {
+                    if !poll_done_or_timeout(done_r_fd, Duration::from_secs(1)) {
                         unsafe {
                             libc::kill(child_pid, libc::SIGKILL);
                         }
@@ -951,33 +1172,13 @@ pub fn run_piped_stdin_interactive(
                     Some(sig)
                 });
 
-                loop {
-                    let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                    let rc = unsafe {
-                        libc::waitid(
-                            libc::P_PID,
-                            child_pid as libc::id_t,
-                            &mut siginfo,
-                            libc::WEXITED | libc::WNOWAIT,
-                        )
-                    };
-                    if rc == 0 {
-                        break;
-                    }
-                    if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                        break;
-                    }
-                }
-                unsafe {
-                    libc::close(done_w);
-                }
+                wait_child_nowait(child_pid);
+                drop(done_w);
                 let forwarded = watcher.join().unwrap_or(None);
                 let write_err = writer.join().unwrap_or(None);
                 (forwarded, write_err)
             });
-            unsafe {
-                libc::close(done_r);
-            }
+            drop(done_r);
             (child.wait(), forwarded, write_err)
         }
         Err(_) => {
@@ -991,10 +1192,7 @@ pub fn run_piped_stdin_interactive(
         }
     };
 
-    let final_sig = forwarded_sig.or_else(|| {
-        let s = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
-        (s != 0).then_some(s)
-    });
+    let final_sig = forwarded_sig.or_else(|| signal_guard.pending_stop_signal());
     drop(signal_guard);
 
     if let Some(sig) = final_sig {
@@ -1073,8 +1271,7 @@ where
         }
     };
 
-    let early_sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
-    if early_sig != 0 {
+    if let Some(early_sig) = signal_guard.pending_stop_signal() {
         drop(inherited_files);
         drop(signal_guard);
         return GroupPipedOutcome::Interrupted(early_sig);
@@ -1133,88 +1330,27 @@ where
         }
     }
 
-    let done_pipe = create_nonblocking_cloexec_pipe();
+    let done_pipe = create_nonblocking_pipe();
     let (wait_res, forwarded_sig, timed_out_wait_delay) = match done_pipe {
         Ok((done_r, done_w)) => {
-            let sig_r = signal_guard.read_fd;
+            let done_r_fd = done_r.as_raw_fd();
+            let signal_guard_ref = &signal_guard;
             let (forwarded, wait_delay_hit) = std::thread::scope(|scope| {
                 // Thread 1: wait for `child_pid` without reaping (`WNOWAIT`),
-                // then close `done_w` so both `watcher` and stdout drain see EOF.
+                // then drop `done_w` so both `watcher` and stdout drain see EOF.
                 let reaper_waiter = scope.spawn(move || {
-                    loop {
-                        let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                        let rc = unsafe {
-                            libc::waitid(
-                                libc::P_PID,
-                                child_pid as libc::id_t,
-                                &mut siginfo,
-                                libc::WEXITED | libc::WNOWAIT,
-                            )
-                        };
-                        if rc == 0 {
-                            break;
-                        }
-                        if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                            break;
-                        }
-                    }
-                    unsafe {
-                        libc::close(done_w);
-                    }
+                    wait_child_nowait(child_pid);
+                    drop(done_w);
                 });
 
                 // Thread 2: watch for parent SIGINT/SIGTERM and forward to
                 // `-child_pid` with 1s grace period before SIGKILL.
                 let watcher = scope.spawn(move || {
-                    let mut sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
-                    if sig == 0 {
-                        loop {
-                            let mut pfds = [
-                                libc::pollfd {
-                                    fd: sig_r,
-                                    events: libc::POLLIN,
-                                    revents: 0,
-                                },
-                                libc::pollfd {
-                                    fd: done_r,
-                                    events: libc::POLLIN,
-                                    revents: 0,
-                                },
-                            ];
-                            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
-                            if rc < 0 {
-                                if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                                    sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
-                                    if sig != 0 {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                return None;
-                            }
-                            if pfds[1].revents != 0 {
-                                return None;
-                            }
-                            sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
-                            if sig != 0 {
-                                break;
-                            }
-                            if pfds[0].revents != 0 {
-                                let mut buf = [0u8; 32];
-                                unsafe {
-                                    libc::read(sig_r, buf.as_mut_ptr().cast(), buf.len());
-                                }
-                                sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
-                                if sig != 0 {
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    let sig = signal_guard_ref.wait_for_stop_or_done(done_r_fd)?;
                     unsafe {
                         libc::kill(-child_pid, sig);
                     }
-                    let _ = poll_done_or_timeout(done_r, Duration::from_secs(1));
+                    let _ = poll_done_or_timeout(done_r_fd, Duration::from_secs(1));
                     // Always follow up with SIGKILL on the process group so no
                     // orphaned tools survive cancellation (matching Go process.go).
                     unsafe {
@@ -1273,7 +1409,7 @@ where
                                 revents: 0,
                             },
                             libc::pollfd {
-                                fd: done_r,
+                                fd: done_r_fd,
                                 events: libc::POLLIN,
                                 revents: 0,
                             },
@@ -1301,9 +1437,7 @@ where
                 let forwarded = watcher.join().unwrap_or(None);
                 (forwarded, wait_delay_hit)
             });
-            unsafe {
-                libc::close(done_r);
-            }
+            drop(done_r);
             (child.wait(), forwarded, wait_delay_hit)
         }
         Err(_) => {
@@ -1321,10 +1455,7 @@ where
         }
     };
 
-    let final_sig = forwarded_sig.or_else(|| {
-        let s = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
-        (s != 0).then_some(s)
-    });
+    let final_sig = forwarded_sig.or_else(|| signal_guard.pending_stop_signal());
     drop(signal_guard);
 
     if let Some(sig) = final_sig {
@@ -1428,4 +1559,278 @@ pub fn format_failure(args: &[String], result: &RunResult) -> String {
         }
     }
     parts.join("\n")
+}
+
+#[cfg(test)]
+pub(crate) static SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    fn query_sigaction(sig: i32) -> usize {
+        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::sigaction(sig, std::ptr::null(), &mut sa) },
+            0
+        );
+        sa.sa_sigaction
+    }
+
+    fn fill_nonblocking_pipe(fd: i32) {
+        let chunk = [b'x'; 4096];
+        loop {
+            let n = unsafe { libc::write(fd, chunk.as_ptr().cast(), chunk.len()) };
+            if n < 0 {
+                let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == libc::EINTR {
+                    continue;
+                }
+                assert!(
+                    err == libc::EAGAIN || err == libc::EWOULDBLOCK,
+                    "unexpected write error filling pipe: {err}"
+                );
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn signal_handlers_preserve_errno_when_wake_pipe_is_full() {
+        let _lock = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        let guard = WatchSignals::install().expect("install watch signals");
+        let stop_wr = STOP_WAKE_WR_FD.load(Ordering::Acquire);
+        let winch_wr = WINCH_WAKE_WR_FD.load(Ordering::Acquire);
+        assert!(stop_wr >= 0 && winch_wr >= 0);
+
+        // Fill the stop wake pipe so `libc::write` inside `stop_signal_handler`
+        // fails with EAGAIN/EWOULDBLOCK, then verify thread-local `errno` is
+        // restored to our sentinel value.
+        fill_nonblocking_pipe(stop_wr);
+        unsafe {
+            *errno_ptr() = libc::EXDEV;
+        }
+        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        let after_stop = unsafe { *errno_ptr() };
+        assert_eq!(
+            after_stop,
+            libc::EXDEV,
+            "stop_signal_handler clobbered errno"
+        );
+        assert_eq!(guard.pending_stop_signal(), Some(libc::SIGINT));
+
+        // Same check for `winch_signal_handler` with a distinct sentinel errno.
+        fill_nonblocking_pipe(winch_wr);
+        unsafe {
+            *errno_ptr() = libc::ENOENT;
+        }
+        assert_eq!(unsafe { libc::raise(libc::SIGWINCH) }, 0);
+        let after_winch = unsafe { *errno_ptr() };
+        assert_eq!(
+            after_winch,
+            libc::ENOENT,
+            "winch_signal_handler clobbered errno"
+        );
+        assert!(guard.take_pending_winch());
+
+        drop(guard);
+    }
+
+    #[test]
+    fn repeated_and_nested_signal_guards_reuse_process_pipes_and_restore_dispositions() {
+        let _lock = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        let orig_int = query_sigaction(libc::SIGINT);
+        let orig_term = query_sigaction(libc::SIGTERM);
+        let orig_winch = query_sigaction(libc::SIGWINCH);
+
+        let first = WatchSignals::install().expect("first install");
+        let stop_r = first.stop_read_fd();
+        let stop_w = STOP_WAKE_WR_FD.load(Ordering::Acquire);
+        let winch_r = first.winch_read_fd();
+        let winch_w = WINCH_WAKE_WR_FD.load(Ordering::Acquire);
+
+        for fd in [stop_r, stop_w, winch_r, winch_w] {
+            let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0);
+            let fl_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert!(fl_flags >= 0 && (fl_flags & libc::O_NONBLOCK) != 0);
+        }
+        drop(first);
+
+        assert_eq!(query_sigaction(libc::SIGINT), orig_int);
+        assert_eq!(query_sigaction(libc::SIGTERM), orig_term);
+        assert_eq!(query_sigaction(libc::SIGWINCH), orig_winch);
+
+        // Process-lifetime self-pipe FDs must stay open across drop so an
+        // in-flight signal handler can never race into a reused FD.
+        for fd in [stop_r, stop_w, winch_r, winch_w] {
+            assert!(
+                unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0,
+                "self-pipe fd {fd} was closed on Drop"
+            );
+        }
+
+        let stop_handler_addr = stop_signal_handler as *const () as usize;
+        let winch_handler_addr = winch_signal_handler as *const () as usize;
+
+        for _ in 0..200 {
+            let g_int = InteractiveSignalGuard::install().expect("install interactive");
+            let g_watch = WatchSignals::install().expect("install nested watch");
+            assert_eq!(g_int.stop_read_fd, stop_r);
+            assert_eq!(g_watch.stop_read_fd(), stop_r);
+            assert_eq!(g_watch.winch_read_fd(), winch_r);
+            assert_eq!(query_sigaction(libc::SIGINT), stop_handler_addr);
+            assert_eq!(query_sigaction(libc::SIGTERM), stop_handler_addr);
+            assert_eq!(query_sigaction(libc::SIGWINCH), winch_handler_addr);
+
+            // Drop outer interactive guard first: nested watch guard must keep
+            // SIGINT/SIGTERM installed.
+            drop(g_int);
+            assert_eq!(query_sigaction(libc::SIGINT), stop_handler_addr);
+            assert_eq!(query_sigaction(libc::SIGTERM), stop_handler_addr);
+            assert_eq!(query_sigaction(libc::SIGWINCH), winch_handler_addr);
+
+            drop(g_watch);
+            assert_eq!(query_sigaction(libc::SIGINT), orig_int);
+            assert_eq!(query_sigaction(libc::SIGTERM), orig_term);
+            assert_eq!(query_sigaction(libc::SIGWINCH), orig_winch);
+        }
+    }
+
+    #[test]
+    fn concurrent_signal_guards_install_drop_and_deliver_stop_to_all_waiters() {
+        let _lock = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        let orig_int = query_sigaction(libc::SIGINT);
+        let orig_term = query_sigaction(libc::SIGTERM);
+        let orig_winch = query_sigaction(libc::SIGWINCH);
+
+        // Hammer concurrent install/drop cycles across 8 threads.
+        let barrier = Arc::new(Barrier::new(8));
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let b = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    b.wait();
+                    for i in 0..50 {
+                        if (t + i) % 2 == 0 {
+                            let _g = InteractiveSignalGuard::install().expect("install");
+                            std::thread::yield_now();
+                        } else {
+                            let _g = WatchSignals::install().expect("install");
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_eq!(query_sigaction(libc::SIGINT), orig_int);
+        assert_eq!(query_sigaction(libc::SIGTERM), orig_term);
+        assert_eq!(query_sigaction(libc::SIGWINCH), orig_winch);
+
+        // Two concurrent waiters polling the shared process-lifetime stop pipe
+        // must BOTH wake up when a single SIGTERM is delivered.
+        let g1 = InteractiveSignalGuard::install().expect("install g1");
+        let g2 = InteractiveSignalGuard::install().expect("install g2");
+        let (done_r1, _done_w1) = create_nonblocking_pipe().expect("pipe 1");
+        let (done_r2, _done_w2) = create_nonblocking_pipe().expect("pipe 2");
+        let ready = Barrier::new(3);
+
+        let (r1, r2) = std::thread::scope(|scope| {
+            let h1 = scope.spawn(|| {
+                ready.wait();
+                g1.wait_for_stop_or_done(done_r1.as_raw_fd())
+            });
+            let h2 = scope.spawn(|| {
+                ready.wait();
+                g2.wait_for_stop_or_done(done_r2.as_raw_fd())
+            });
+
+            ready.wait();
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+
+        assert_eq!(r1, Some(libc::SIGTERM));
+        assert_eq!(r2, Some(libc::SIGTERM));
+
+        drop(g1);
+        drop(g2);
+        assert_eq!(query_sigaction(libc::SIGINT), orig_int);
+        assert_eq!(query_sigaction(libc::SIGTERM), orig_term);
+        assert_eq!(query_sigaction(libc::SIGWINCH), orig_winch);
+    }
+
+    #[test]
+    fn nonblocking_pipe_raii_closes_descriptors_on_drop_and_panic_unwind() {
+        use std::io::Read;
+
+        let poll_ready = |fd: i32, events: libc::c_short| -> libc::c_short {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                let rem = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(i32::MAX as u128) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, rem) };
+                if rc > 0 {
+                    return pfd.revents;
+                }
+                if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                panic!("poll timed out or failed on fd {fd}: rc={rc}");
+            }
+        };
+
+        // Dropping the write end during a panic unwind must close it (reader observes EOF).
+        // Use a short poll timeout so any concurrent test's fork->exec window
+        // (before FD_CLOEXEC closes the inherited duplicate) cannot race with the check.
+        let (mut reader, writer) = create_nonblocking_pipe().expect("create pipe");
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _keep = writer;
+            panic!("simulated panic holding write end");
+        }));
+        assert!(unwind.is_err());
+        let _ = poll_ready(reader.as_raw_fd(), libc::POLLIN);
+        let mut buf = [0u8; 1];
+        assert_eq!(reader.read(&mut buf).expect("read after writer unwind"), 0);
+
+        // Dropping the read end during a panic unwind must close it (writer observes POLLERR/POLLHUP).
+        let (reader, writer) = create_nonblocking_pipe().expect("create pipe");
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _keep = reader;
+            panic!("simulated panic holding read end");
+        }));
+        assert!(unwind.is_err());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let revents = poll_ready(writer.as_raw_fd(), libc::POLLOUT);
+            if (revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for POLLERR/POLLHUP after read end closed, revents={revents:#x}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
