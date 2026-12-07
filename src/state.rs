@@ -1,14 +1,19 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::safe_fs::FileIdentity;
+
+#[derive(Clone, Copy)]
+enum LockMode {
+    Exclusive,
+    Shared,
+}
 
 /// Permanent-inode `flock` lock matching `internal/state/lock.go`.
 /// Closing releases the flock without ever unlinking the lock file.
@@ -38,21 +43,12 @@ impl std::fmt::Display for LockError {
 impl std::error::Error for LockError {}
 
 fn open_lock_file(path: &Path) -> Result<File, LockError> {
-    let bytes = path.as_os_str().as_bytes();
-    let mut c_path = Vec::with_capacity(bytes.len() + 1);
-    c_path.extend_from_slice(bytes);
-    c_path.push(0);
-    let flags =
-        libc::O_CREAT | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-    let fd = unsafe { libc::open(c_path.as_ptr().cast(), flags, 0o600 as libc::c_uint) };
-    if fd < 0 {
-        return Err(LockError::Io(format!(
-            "open lock {}: {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        )));
-    }
-    let file = unsafe { File::from_raw_fd(fd) };
+    let file = OpenOptions::new()
+        .read(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|err| LockError::Io(format!("open lock {}: {err}", path.display())))?;
     let meta = file.metadata().map_err(|e| LockError::Io(e.to_string()))?;
     if !meta.file_type().is_file() {
         return Err(LockError::Io(format!(
@@ -63,39 +59,28 @@ fn open_lock_file(path: &Path) -> Result<File, LockError> {
     Ok(file)
 }
 
-fn try_flock(file: &File, path: &Path, mode: libc::c_int) -> Result<(), LockError> {
-    loop {
-        let rc = unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) };
-        if rc == 0 {
-            let actual = fs::symlink_metadata(path).map_err(|e| {
-                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-                LockError::Io(e.to_string())
-            })?;
-            let opened = file.metadata().map_err(|e| {
-                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-                LockError::Io(e.to_string())
-            })?;
-            if !actual.file_type().is_file()
-                || FileIdentity::from_metadata(&actual) != FileIdentity::from_metadata(&opened)
-            {
-                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-                return Err(LockError::Io(format!(
-                    "task lock inode changed while waiting: {}",
-                    path.display()
-                )));
-            }
-            return Ok(());
-        }
-        let err = std::io::Error::last_os_error();
-        let raw = err.raw_os_error().unwrap_or(0);
-        if raw == libc::EINTR {
-            continue;
-        }
-        if raw == libc::EWOULDBLOCK || raw == libc::EAGAIN {
-            return Err(LockError::Busy);
-        }
-        return Err(LockError::Io(err.to_string()));
+fn try_flock(file: &File, path: &Path, mode: LockMode) -> Result<(), LockError> {
+    if flock_nonblock(file, mode)? {
+        return Err(LockError::Busy);
     }
+    let actual = fs::symlink_metadata(path).map_err(|e| {
+        unlock_flock(file);
+        LockError::Io(e.to_string())
+    })?;
+    let opened = file.metadata().map_err(|e| {
+        unlock_flock(file);
+        LockError::Io(e.to_string())
+    })?;
+    if !actual.file_type().is_file()
+        || FileIdentity::from_metadata(&actual) != FileIdentity::from_metadata(&opened)
+    {
+        unlock_flock(file);
+        return Err(LockError::Io(format!(
+            "task lock inode changed while waiting: {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn parent_dir(path: &Path) -> &Path {
@@ -165,7 +150,7 @@ impl StateLock {
     pub fn try_exclusive(path: &Path) -> Result<Self, LockError> {
         ensure_state_dir(parent_dir(path)).map_err(LockError::Io)?;
         let file = open_lock_file(path)?;
-        try_flock(&file, path, libc::LOCK_EX)?;
+        try_flock(&file, path, LockMode::Exclusive)?;
         Ok(Self {
             file: Some(file),
             path: path.to_path_buf(),
@@ -176,7 +161,7 @@ impl StateLock {
     pub fn try_shared(path: &Path) -> Result<Self, LockError> {
         ensure_state_dir(parent_dir(path)).map_err(LockError::Io)?;
         let file = open_lock_file(path)?;
-        try_flock(&file, path, libc::LOCK_SH)?;
+        try_flock(&file, path, LockMode::Shared)?;
         Ok(Self {
             file: Some(file),
             path: path.to_path_buf(),
@@ -189,7 +174,7 @@ impl StateLock {
         let file = open_lock_file(path)?;
         let deadline = Instant::now() + timeout;
         loop {
-            match try_flock(&file, path, libc::LOCK_EX) {
+            match try_flock(&file, path, LockMode::Exclusive) {
                 Ok(()) => {
                     return Ok(Self {
                         file: Some(file),
@@ -273,34 +258,34 @@ impl Drop for StateLock {
 
 fn unlock_flock(file: &File) {
     loop {
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-        if rc == 0 {
-            break;
-        }
-        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            break;
+        match file.unlock() {
+            Ok(()) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
 }
 
-fn probe_lock_mode(path: &Path, mode: libc::c_int) -> Result<bool, LockError> {
-    let bytes = path.as_os_str().as_bytes();
-    let mut c_path = Vec::with_capacity(bytes.len() + 1);
-    c_path.extend_from_slice(bytes);
-    c_path.push(0);
-    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-    let fd = unsafe { libc::open(c_path.as_ptr().cast(), flags) };
-    if fd < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ENOTDIR) {
+fn probe_lock_mode(path: &Path, mode: LockMode) -> Result<bool, LockError> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                || err.raw_os_error() == Some(libc::ENOTDIR) =>
+        {
             return Ok(false);
         }
-        return Err(LockError::Io(format!(
-            "probe lock {}: {err}",
-            path.display()
-        )));
-    }
-    let file = unsafe { File::from_raw_fd(fd) };
+        Err(err) => {
+            return Err(LockError::Io(format!(
+                "probe lock {}: {err}",
+                path.display()
+            )));
+        }
+    };
     let meta = file.metadata().map_err(|e| LockError::Io(e.to_string()))?;
     if !meta.file_type().is_file() {
         return Err(LockError::Io(format!(
@@ -308,21 +293,7 @@ fn probe_lock_mode(path: &Path, mode: libc::c_int) -> Result<bool, LockError> {
             path.display()
         )));
     }
-    let held = loop {
-        let rc = unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) };
-        if rc == 0 {
-            break false;
-        }
-        let err = std::io::Error::last_os_error();
-        let raw = err.raw_os_error().unwrap_or(0);
-        if raw == libc::EINTR {
-            continue;
-        }
-        if raw == libc::EWOULDBLOCK || raw == libc::EAGAIN {
-            break true;
-        }
-        return Err(LockError::Io(err.to_string()));
-    };
+    let held = flock_nonblock(&file, mode)?;
     let actual = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -358,13 +329,13 @@ fn probe_lock_mode(path: &Path, mode: libc::c_int) -> Result<bool, LockError> {
 /// Probe read-only whether an exclusive lock is held on `path` without creating
 /// the lock file or parent directory.
 pub fn probe_lock_held(path: &Path) -> Result<bool, LockError> {
-    probe_lock_mode(path, libc::LOCK_SH)
+    probe_lock_mode(path, LockMode::Shared)
 }
 
 /// Probe read-only whether any shared or exclusive lock is held on `path`
 /// without creating the lock file or parent directory.
 pub fn probe_any_lock_held(path: &Path) -> Result<bool, LockError> {
-    probe_lock_mode(path, libc::LOCK_EX)
+    probe_lock_mode(path, LockMode::Exclusive)
 }
 
 const MAX_CACHED_LOCK_PROBES: usize = 128;
@@ -382,21 +353,20 @@ pub struct LockProbeCache {
     entries: HashMap<PathBuf, CachedLockProbe>,
 }
 
-fn flock_nonblock(file: &File, mode: libc::c_int) -> Result<bool, LockError> {
+fn flock_nonblock(file: &File, mode: LockMode) -> Result<bool, LockError> {
     loop {
-        let rc = unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) };
-        if rc == 0 {
-            return Ok(false);
+        let res = match mode {
+            LockMode::Exclusive => file.try_lock(),
+            LockMode::Shared => file.try_lock_shared(),
+        };
+        match res {
+            Ok(()) => return Ok(false),
+            Err(TryLockError::WouldBlock) => return Ok(true),
+            Err(TryLockError::Error(err)) if err.kind() == std::io::ErrorKind::Interrupted => {
+                continue;
+            }
+            Err(TryLockError::Error(err)) => return Err(LockError::Io(err.to_string())),
         }
-        let err = std::io::Error::last_os_error();
-        let raw = err.raw_os_error().unwrap_or(0);
-        if raw == libc::EINTR {
-            continue;
-        }
-        if raw == libc::EWOULDBLOCK || raw == libc::EAGAIN {
-            return Ok(true);
-        }
-        return Err(LockError::Io(err.to_string()));
     }
 }
 
@@ -407,7 +377,7 @@ impl LockProbeCache {
 
     pub fn held(&mut self, path: &Path) -> Result<bool, LockError> {
         if let Some(entry) = self.entries.get(path) {
-            let held = match flock_nonblock(&entry.file, libc::LOCK_SH) {
+            let held = match flock_nonblock(&entry.file, LockMode::Shared) {
                 Ok(h) => h,
                 Err(e) => {
                     self.entries.remove(path);
@@ -439,25 +409,25 @@ impl LockProbeCache {
             }
         }
 
-        let bytes = path.as_os_str().as_bytes();
-        let mut c_path = Vec::with_capacity(bytes.len() + 1);
-        c_path.extend_from_slice(bytes);
-        c_path.push(0);
-        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-        let fd = unsafe { libc::open(c_path.as_ptr().cast(), flags) };
-        if fd < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::NotFound
-                || err.raw_os_error() == Some(libc::ENOTDIR)
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    || err.raw_os_error() == Some(libc::ENOTDIR) =>
             {
                 return Ok(false);
             }
-            return Err(LockError::Io(format!(
-                "probe lock {}: {err}",
-                path.display()
-            )));
-        }
-        let file = unsafe { File::from_raw_fd(fd) };
+            Err(err) => {
+                return Err(LockError::Io(format!(
+                    "probe lock {}: {err}",
+                    path.display()
+                )));
+            }
+        };
         let meta = file.metadata().map_err(|e| LockError::Io(e.to_string()))?;
         if !meta.file_type().is_file() {
             return Err(LockError::Io(format!(
@@ -466,7 +436,7 @@ impl LockProbeCache {
             )));
         }
         let identity = FileIdentity::from_metadata(&meta);
-        let held = flock_nonblock(&file, libc::LOCK_SH)?;
+        let held = flock_nonblock(&file, LockMode::Shared)?;
         let actual = fs::symlink_metadata(path);
         if !held {
             unlock_flock(&file);
@@ -559,20 +529,11 @@ fn atomic_write_inner(path: &Path, data: &[u8], sync_dir: bool) -> Result<(), St
 }
 
 pub fn sync_directory(dir: &Path) -> Result<(), String> {
-    let bytes = dir.as_os_str().as_bytes();
-    let mut c_path = Vec::with_capacity(bytes.len() + 1);
-    c_path.extend_from_slice(bytes);
-    c_path.push(0);
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_CLOEXEC;
-    let fd = unsafe { libc::open(c_path.as_ptr().cast(), flags) };
-    if fd < 0 {
-        return Err(format!(
-            "open dir for sync {}: {}",
-            dir.display(),
-            std::io::Error::last_os_error()
-        ));
-    }
-    let file = unsafe { File::from_raw_fd(fd) };
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(dir)
+        .map_err(|err| format!("open dir for sync {}: {err}", dir.display()))?;
     file.sync_all()
         .map_err(|e| format!("sync dir {}: {e}", dir.display()))
 }
@@ -890,5 +851,35 @@ mod tests {
                 assert_eq!(fs::read(&p).unwrap(), format!("v-{t}-{i}").as_bytes());
             }
         }
+    }
+
+    #[test]
+    fn lock_and_sync_helpers_reject_interior_nul_paths_and_preserve_lock_mode() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lock_path = tmp.path().join("op.lock");
+
+        // Fresh lock file is created with mode <= 0o600 and observed by LockProbeCache.
+        let lock = StateLock::try_exclusive(&lock_path).unwrap();
+        let meta = fs::symlink_metadata(&lock_path).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o077, 0);
+
+        let mut cache = LockProbeCache::new();
+        assert!(cache.held(&lock_path).unwrap());
+        drop(lock);
+        assert!(!cache.held(&lock_path).unwrap());
+
+        // Interior-NUL paths must fail instead of truncating at NUL.
+        let nul_lock = PathBuf::from(format!("{}\0ignored", lock_path.display()));
+        assert!(matches!(open_lock_file(&nul_lock), Err(LockError::Io(_))));
+        assert!(matches!(probe_lock_held(&nul_lock), Err(LockError::Io(_))));
+        assert!(matches!(
+            probe_any_lock_held(&nul_lock),
+            Err(LockError::Io(_))
+        ));
+        assert!(matches!(cache.held(&nul_lock), Err(LockError::Io(_))));
+
+        let nul_dir = PathBuf::from(format!("{}\0ignored", tmp.path().display()));
+        assert!(sync_directory(&nul_dir).is_err());
     }
 }
