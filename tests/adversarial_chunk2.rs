@@ -453,10 +453,10 @@ fn test_validate_index_format_bytes_and_edit_tree() {
 
     // Valid real Git v2 index passes; v4 index passes!
     let v2_bytes = fs::read(repo_dir.join(".git/index")).unwrap();
-    validate_index_format_bytes(&v2_bytes).unwrap();
+    validate_index_format_bytes(&v2_bytes, gix::hash::Kind::Sha1).unwrap();
     run_git(&repo_dir, &["update-index", "--index-version", "4"]);
     let v4_bytes = fs::read(repo_dir.join(".git/index")).unwrap();
-    validate_index_format_bytes(&v4_bytes).unwrap();
+    validate_index_format_bytes(&v4_bytes, gix::hash::Kind::Sha1).unwrap();
 
     // Synthesize split (`link`), sparse (`sdir`), and unknown (`XXXX`) extensions -> MUST reject!
     let make_empty_index_with_ext = |sig: &[u8; 4]| {
@@ -470,21 +470,24 @@ fn test_validate_index_format_bytes_and_edit_tree() {
         buf
     };
     assert!(
-        validate_index_format_bytes(&make_empty_index_with_ext(b"link"))
+        validate_index_format_bytes(&make_empty_index_with_ext(b"link"), gix::hash::Kind::Sha1)
             .unwrap_err()
             .contains("split")
     );
     assert!(
-        validate_index_format_bytes(&make_empty_index_with_ext(b"sdir"))
+        validate_index_format_bytes(&make_empty_index_with_ext(b"sdir"), gix::hash::Kind::Sha1)
             .unwrap_err()
             .contains("sparse")
     );
     assert!(
-        validate_index_format_bytes(&make_empty_index_with_ext(b"XXXX"))
+        validate_index_format_bytes(&make_empty_index_with_ext(b"XXXX"), gix::hash::Kind::Sha1)
             .unwrap_err()
             .contains("unsupported Git index extension")
     );
-    assert!(validate_index_format_bytes(&make_empty_index_with_ext(b"TREE")).is_ok());
+    assert!(
+        validate_index_format_bytes(&make_empty_index_with_ext(b"TREE"), gix::hash::Kind::Sha1)
+            .is_ok()
+    );
 
     // EditTree: nested upsert + delete pruning empty subdir!
     let opened = open_default(&repo_dir);
@@ -1657,10 +1660,18 @@ fn test_validate_index_format_file_live_split_and_sparse_indexes() {
     );
 
     let opened_split = open_default(&split_repo);
-    validate_index_format_file(&opened_split.repo.index_path()).unwrap();
+    validate_index_format_file(
+        &opened_split.repo.index_path(),
+        opened_split.repo.object_hash(),
+    )
+    .unwrap();
 
     run_git(&split_repo, &["update-index", "--split-index"]);
-    let split_err = validate_index_format_file(&opened_split.repo.index_path()).unwrap_err();
+    let split_err = validate_index_format_file(
+        &opened_split.repo.index_path(),
+        opened_split.repo.object_hash(),
+    )
+    .unwrap_err();
     assert!(
         split_err.contains("split Git index"),
         "expected split Git index rejection, got: {split_err}"
@@ -1698,7 +1709,11 @@ fn test_validate_index_format_file_live_split_and_sparse_indexes() {
     run_git(&sparse_repo, &["sparse-checkout", "set", "keep"]);
 
     let opened_sparse = open_default(&sparse_repo);
-    let sparse_err = validate_index_format_file(&opened_sparse.repo.index_path()).unwrap_err();
+    let sparse_err = validate_index_format_file(
+        &opened_sparse.repo.index_path(),
+        opened_sparse.repo.object_hash(),
+    )
+    .unwrap_err();
     assert!(
         sparse_err.contains("sparse Git index"),
         "expected live sparse Git index rejection from validate_index_format_file, got: {sparse_err}"

@@ -719,7 +719,7 @@ pub fn status_and_index_audit(
             validate_literal_path(p)?;
         }
     }
-    validate_index_format_file(&opened.repo.index_path())?;
+    validate_index_format_file(&opened.repo.index_path(), opened.repo.object_hash())?;
     let mut index = opened
         .repo
         .open_index()
@@ -1038,7 +1038,7 @@ pub fn require_idle(opened: &OpenedRepository, allow_marker: Option<&str>) -> Re
 /// Write a tree object representing the current on-disk index of `opened`,
 /// refusing unresolved conflict stages (matching Go `Repository.IndexTree`).
 pub fn write_index_tree(opened: &OpenedRepository) -> Result<gix::ObjectId, String> {
-    validate_index_format_file(&opened.repo.index_path())?;
+    validate_index_format_file(&opened.repo.index_path(), opened.repo.object_hash())?;
     let index = opened
         .repo
         .open_index()

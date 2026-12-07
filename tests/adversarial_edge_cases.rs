@@ -594,17 +594,23 @@ fn test_config_safety_fifo_symlink_nul_oversized_depth_hasconfig_and_redaction()
 fn test_repository_format_safety_and_post_open_swap_race() {
     let tmp = TempDir::new().unwrap();
 
-    // 1. SHA-256 and reftable rejected fail-closed!
-    for (key, val) in [
-        ("extensions.objectFormat", "sha256"),
-        ("extensions.refStorage", "reftable"),
+    // 1. Reftable, unsupported objectFormat values, unknown v1 extensions, and
+    //    v1-only extensions in v0 are rejected fail-closed; SHA-256 is accepted!
+    for (version, key, val) in [
+        (1, "extensions.refStorage", "reftable"),
+        (1, "extensions.objectFormat", "blake3"),
+        (1, "extensions.compatObjectFormat", "sha1"),
+        (1, "extensions.unknownExtension", "true"),
+        (0, "extensions.objectFormat", "sha256"),
+        (0, "extensions.refStorage", "files"),
+        (0, "extensions.relativeWorktrees", "true"),
     ] {
-        let r = tmp.path().join(format!("fmt-{val}"));
+        let r = tmp.path().join(format!("fmt-v{version}-{key}-{val}"));
         init_repo(&r, false);
         fs::write(
             r.join(".git/config"),
             format!(
-                "[core]\nrepositoryformatversion = 1\n[extensions]\n{} = {}\n",
+                "[core]\nrepositoryformatversion = {version}\n[extensions]\n{} = {}\n",
                 key.split('.').nth(1).unwrap(),
                 val
             ),
@@ -613,9 +619,21 @@ fn test_repository_format_safety_and_post_open_swap_race() {
         let err = open_fail_closed(&r, &clean_env(), &OpenHooks::default()).unwrap_err();
         assert!(
             err.contains("unsupported repository"),
-            "expected format refusal for {val}: {err}"
+            "expected format refusal for v{version} {key}={val}: {err}"
         );
     }
+
+    // Real SHA-256 repository opens cleanly!
+    let sha256_repo = tmp.path().join("fmt-sha256");
+    let st = std::process::Command::new("git")
+        .args(["init", "-q", "--object-format=sha256"])
+        .arg(&sha256_repo)
+        .status()
+        .unwrap();
+    assert!(st.success(), "git init --object-format=sha256 failed");
+    let opened_sha256 =
+        open_fail_closed(&sha256_repo, &clean_env(), &OpenHooks::default()).unwrap();
+    assert_eq!(opened_sha256.repo.object_hash(), gix::hash::Kind::Sha256);
 
     // 2. Discovery-to-open swap race caught by post-open (dev, ino) verification!
     let r_orig = tmp.path().join("r-race");

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use gix::bstr::{BStr, BString, ByteSlice};
@@ -1245,33 +1245,100 @@ fn read_bounded_head_branch(git_dir: &Path) -> Result<Option<String>, String> {
 }
 
 fn validate_repository_format(records: &[ConfigRecord]) -> Result<(), String> {
-    let mut vals: HashMap<&str, &Option<String>> = HashMap::new();
+    let mut format_version_raw: Option<&Option<String>> = None;
+    let mut extensions: BTreeMap<&str, &Option<String>> = BTreeMap::new();
     for rec in records {
-        if rec.key == "extensions.objectformat" || rec.key == "extensions.refstorage" {
-            vals.insert(rec.key.as_str(), &rec.value);
+        if rec.key == "core.repositoryformatversion" {
+            format_version_raw = Some(&rec.value);
+        } else if rec.key.starts_with("extensions.") {
+            extensions.insert(rec.key.as_str(), &rec.value);
         }
     }
-    for (key, supported, desc) in [
-        ("extensions.objectformat", "sha1", "SHA-256 object format"),
-        (
-            "extensions.refstorage",
-            "files",
-            "reftable reference storage",
-        ),
-    ] {
-        if let Some(val) = vals.get(key) {
-            match val.as_deref() {
-                None => {
-                    return Err(format!(
-                        "unsupported repository {desc} ({key}); tasktool requires SHA-1 with files-based refs"
-                    ));
+    let format_version = match format_version_raw {
+        None => 0,
+        Some(raw) => match raw.as_deref().and_then(|v| v.trim().parse::<i64>().ok()) {
+            Some(v @ (0 | 1)) => v,
+            _ => {
+                return Err(
+                    "unsupported repository format version (core.repositoryFormatVersion)"
+                        .to_string(),
+                );
+            }
+        },
+    };
+
+    for (key, val) in extensions {
+        match key {
+            "extensions.objectformat" => {
+                if format_version == 0 {
+                    return Err(
+                        "unsupported repository object format (extensions.objectformat requires core.repositoryFormatVersion=1)"
+                            .to_string(),
+                    );
                 }
-                Some(fmt) if !fmt.eq_ignore_ascii_case(supported) => {
-                    return Err(format!(
-                        "unsupported repository {desc} ({key}={fmt:?}); tasktool requires SHA-1 with files-based refs"
-                    ));
+                match val.as_deref() {
+                    Some(fmt)
+                        if fmt.eq_ignore_ascii_case("sha1")
+                            || fmt.eq_ignore_ascii_case("sha256") => {}
+                    None => {
+                        return Err(
+                            "unsupported repository object format (extensions.objectformat); tasktool requires SHA-1 or SHA-256"
+                                .to_string(),
+                        );
+                    }
+                    Some(fmt) => {
+                        return Err(format!(
+                            "unsupported repository object format (extensions.objectformat={fmt:?}); tasktool requires SHA-1 or SHA-256"
+                        ));
+                    }
                 }
-                _ => {}
+            }
+            "extensions.refstorage" => {
+                if format_version == 0 {
+                    return Err(
+                        "unsupported repository reference storage (extensions.refstorage requires core.repositoryFormatVersion=1)"
+                            .to_string(),
+                    );
+                }
+                match val.as_deref() {
+                    Some(fmt) if fmt.eq_ignore_ascii_case("files") => {}
+                    None => {
+                        return Err(
+                            "unsupported repository reference storage (extensions.refstorage); tasktool requires files-based refs"
+                                .to_string(),
+                        );
+                    }
+                    Some(fmt) => {
+                        return Err(format!(
+                            "unsupported repository reference storage (extensions.refstorage={fmt:?}); tasktool requires files-based refs"
+                        ));
+                    }
+                }
+            }
+            "extensions.relativeworktrees" => {
+                if format_version == 0 {
+                    return Err(
+                        "unsupported repository extension (extensions.relativeworktrees requires core.repositoryFormatVersion=1)"
+                            .to_string(),
+                    );
+                }
+                parse_git_bool(val.as_deref())
+                    .map_err(|_| "invalid extensions.relativeWorktrees".to_string())?;
+            }
+            "extensions.worktreeconfig" => {
+                parse_git_bool(val.as_deref())
+                    .map_err(|_| "invalid extensions.worktreeConfig".to_string())?;
+            }
+            "extensions.preciousobjects" => {
+                parse_git_bool(val.as_deref())
+                    .map_err(|_| "invalid extensions.preciousObjects".to_string())?;
+            }
+            "extensions.noop" | "extensions.partialclone" => {}
+            _ if format_version == 1 => {
+                return Err(format!("unsupported repository extension ({key})"));
+            }
+            _ => {
+                // Repository format version 0 ignores unknown extensions.
             }
         }
     }
