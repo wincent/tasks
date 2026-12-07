@@ -1,6 +1,6 @@
 # TASKS-352: Teach bin/cloc to separate inline Rust #[cfg(test)] modules from production LOC
 
-Status: open
+Status: active
 
 ## Description
 
