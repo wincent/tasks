@@ -116,10 +116,47 @@ pub fn signal_name(sig: i32) -> Cow<'static, str> {
 
 struct PreparedExec {
     exec_path: CString,
-    _argv_cs: Vec<CString>,
+    // Declare pointer tables before their backing `CString` vectors so fields
+    // drop in safe order (pointer tables before the buffers they reference).
     argv_ptrs: Vec<*const libc::c_char>,
-    _env_cs: Vec<CString>,
+    _argv_cs: Vec<CString>,
     env_ptrs: Vec<*const libc::c_char>,
+    _env_cs: Vec<CString>,
+}
+
+// SAFETY: `PreparedExec` owns all backing `CString` heap allocations
+// (`_argv_cs`, `_env_cs`) and never mutates or reallocates them after
+// construction. `argv_ptrs` and `env_ptrs` contain only pointers into those
+// immutable heap allocations plus trailing NULL terminators, so moving or
+// sharing `PreparedExec` across threads preserves validity of every pointer.
+unsafe impl Send for PreparedExec {}
+unsafe impl Sync for PreparedExec {}
+
+impl PreparedExec {
+    fn exec_path_ptr(&self) -> *const libc::c_char {
+        self.exec_path.as_ptr()
+    }
+
+    fn argv_ptr(&self) -> *const *const libc::c_char {
+        self.argv_ptrs.as_ptr()
+    }
+
+    fn env_ptr(&self) -> *const *const libc::c_char {
+        self.env_ptrs.as_ptr()
+    }
+
+    /// Invoke `libc::execve` directly with the prepared path, argv, and envp.
+    ///
+    /// # Safety
+    /// Must only be called in a forked child process (e.g. inside
+    /// `Command::pre_exec`), as `execve` replaces the current process image.
+    /// Async-signal-safe: performs only pointer reads and the `execve` syscall.
+    unsafe fn execve(&self) -> io::Error {
+        unsafe {
+            libc::execve(self.exec_path_ptr(), self.argv_ptr(), self.env_ptr());
+        }
+        io::Error::last_os_error()
+    }
 }
 
 fn is_executable_regular_file(path: &Path) -> Result<bool, bool> {
@@ -257,10 +294,10 @@ fn prepare_exec(
 
     Ok(PreparedExec {
         exec_path,
-        _argv_cs: argv_cs,
         argv_ptrs,
-        _env_cs: env_cs,
+        _argv_cs: argv_cs,
         env_ptrs,
+        _env_cs: env_cs,
     })
 }
 
@@ -282,19 +319,52 @@ unsafe fn reset_child_signals() {
     }
 }
 
-fn attach_direct_execve(
-    cmd: &mut Command,
-    prepared: &PreparedExec,
+struct DirectExecConfig<'a> {
+    dir: Option<&'a Path>,
+    stdin: Stdio,
+    stdout: Stdio,
+    stderr: Stdio,
     new_session: bool,
     stdout_to_stderr: bool,
-    inherit_fds: &[i32],
-) {
-    let prog_addr = prepared.exec_path.as_ptr() as usize;
-    let argv_addr = prepared.argv_ptrs.as_ptr() as usize;
-    let env_addr = prepared.env_ptrs.as_ptr() as usize;
-    let mut keep_fds = [-1i32; 8];
-    let keep_len = inherit_fds.len().min(keep_fds.len());
-    keep_fds[..keep_len].copy_from_slice(&inherit_fds[..keep_len]);
+    inherit_fds: Vec<i32>,
+}
+
+/// Spawn `prepared` via `Command::spawn` with direct `libc::execve` inside
+/// `pre_exec`.
+///
+/// Rust's `std::process::Command::spawn` delegates to `execvp` on Unix, which
+/// silently falls back to `/bin/sh` on `ENOEXEC`. Invoking `libc::execve`
+/// directly in `pre_exec` preserves `ENOEXEC` failures (exit 127 without shell
+/// fallback) while reusing `Command::spawn`'s stdio setup, `chdir`, `fork`,
+/// and error-pipe propagation (all of which run before `pre_exec`).
+///
+/// Owning `prepared` inside the `pre_exec` closure enforces structurally that
+/// every `execve` buffer stays alive across `fork`/`execve` with intact
+/// pointer provenance (no pointer-to-`usize` round-trip), and constructing the
+/// `Command` internally guarantees no post-`pre_exec` `Command` configuration
+/// (such as `Command::env`) can be silently bypassed.
+fn spawn_direct_execve(
+    prepared: PreparedExec,
+    config: DirectExecConfig<'_>,
+) -> io::Result<std::process::Child> {
+    let mut cmd = Command::new(std::ffi::OsStr::from_bytes(prepared.exec_path.as_bytes()));
+    if let Some(d) = config.dir {
+        cmd.current_dir(d);
+    }
+    cmd.stdin(config.stdin)
+        .stdout(config.stdout)
+        .stderr(config.stderr);
+    let DirectExecConfig {
+        new_session,
+        stdout_to_stderr,
+        inherit_fds,
+        ..
+    } = config;
+    // SAFETY: Runs in the forked child before `execve` and only invokes
+    // async-signal-safe libc calls (`setsid`, `dup2`, `fcntl`, `sigemptyset`,
+    // `sigaddset`, `sigaction`, `sigprocmask`, `execve`) and raw pointer reads
+    // into `prepared` and `inherit_fds`, both owned by the closure and never
+    // mutated or dropped in the child.
     unsafe {
         cmd.pre_exec(move || {
             if new_session && libc::setsid() == -1 {
@@ -303,7 +373,7 @@ fn attach_direct_execve(
             if stdout_to_stderr && libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) == -1 {
                 return Err(io::Error::last_os_error());
             }
-            for &fd in &keep_fds[..keep_len] {
+            for &fd in &inherit_fds {
                 if fd >= 0 {
                     let flags = libc::fcntl(fd, libc::F_GETFD);
                     if flags < 0 {
@@ -317,14 +387,10 @@ fn attach_direct_execve(
                 }
             }
             reset_child_signals();
-            libc::execve(
-                prog_addr as *const libc::c_char,
-                argv_addr as *const *const libc::c_char,
-                env_addr as *const *const libc::c_char,
-            );
-            Err(io::Error::last_os_error())
+            Err(prepared.execve())
         });
     }
+    cmd.spawn()
 }
 
 #[derive(Debug, Clone)]
@@ -367,22 +433,23 @@ pub fn run_captured(
             };
         }
     };
-    let mut cmd = Command::new(&args[0]);
-    cmd.args(&args[1..]);
-    if let Some(d) = dir {
-        cmd.current_dir(d);
-    }
-    if stdin_data.is_some() {
-        cmd.stdin(Stdio::piped());
+    let stdin = if stdin_data.is_some() {
+        Stdio::piped()
     } else {
-        cmd.stdin(Stdio::null());
-    }
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    attach_direct_execve(&mut cmd, &prepared, new_session, false, &[]);
-
-    let spawn_res = cmd.spawn();
-    drop(prepared);
+        Stdio::null()
+    };
+    let spawn_res = spawn_direct_execve(
+        prepared,
+        DirectExecConfig {
+            dir,
+            stdin,
+            stdout: Stdio::piped(),
+            stderr: Stdio::piped(),
+            new_session,
+            stdout_to_stderr: false,
+            inherit_fds: Vec::new(),
+        },
+    );
     let mut child = match spawn_res {
         Ok(c) => c,
         Err(e) => {
@@ -866,7 +933,7 @@ impl Drop for WatchSignals {
     }
 }
 
-fn wait_child_nowait(child_pid: libc::pid_t) {
+pub(crate) fn wait_child_nowait(child_pid: libc::pid_t) {
     loop {
         let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let rc = unsafe {
@@ -999,16 +1066,19 @@ fn run_interactive_inner(
         }
     };
 
-    let mut cmd = Command::new(&args[0]);
-    cmd.args(&args[1..]);
-    if let Some(d) = dir {
-        cmd.current_dir(d);
-    }
     let inherit_fds: Vec<i32> = inherited_files.iter().map(|f| f.as_raw_fd()).collect();
-    attach_direct_execve(&mut cmd, &prepared, false, stdout_to_stderr, &inherit_fds);
-
-    let spawn_res = cmd.spawn();
-    drop(prepared);
+    let spawn_res = spawn_direct_execve(
+        prepared,
+        DirectExecConfig {
+            dir,
+            stdin: Stdio::inherit(),
+            stdout: Stdio::inherit(),
+            stderr: Stdio::inherit(),
+            new_session: false,
+            stdout_to_stderr,
+            inherit_fds,
+        },
+    );
     let mut child = match spawn_res {
         Ok(c) => {
             // Child has inherited the non-CLOEXEC descriptors; close parent's
@@ -1289,19 +1359,19 @@ where
         }
     };
 
-    let mut cmd = Command::new(&args[0]);
-    cmd.args(&args[1..]);
-    if let Some(d) = dir {
-        cmd.current_dir(d);
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
     let inherit_fds: Vec<i32> = inherited_files.iter().map(|f| f.as_raw_fd()).collect();
-    attach_direct_execve(&mut cmd, &prepared, true, false, &inherit_fds);
-
-    let spawn_res = cmd.spawn();
-    drop(prepared);
+    let spawn_res = spawn_direct_execve(
+        prepared,
+        DirectExecConfig {
+            dir,
+            stdin: Stdio::null(),
+            stdout: Stdio::piped(),
+            stderr: Stdio::inherit(),
+            new_session: true,
+            stdout_to_stderr: false,
+            inherit_fds,
+        },
+    );
     let mut child = match spawn_res {
         Ok(c) => {
             // Child inherited the non-CLOEXEC descriptors; close parent copies
@@ -1832,5 +1902,95 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn prepared_exec_preserves_pointers_when_moved_into_send_sync_closure() {
+        use std::ffi::CStr;
+
+        let args = vec![
+            "/bin/echo".to_string(),
+            "hello".to_string(),
+            "world".to_string(),
+        ];
+        let base_env = vec![
+            ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+            ("FOO".to_string(), "old".to_string()),
+        ];
+        let extra_env = vec![
+            ("FOO".to_string(), "new".to_string()),
+            ("BAR".to_string(), "baz".to_string()),
+        ];
+        let prepared =
+            prepare_exec(&args, None, Some(&base_env), &extra_env).expect("prepare_exec");
+
+        type ExecSnapshotFn = Box<dyn FnMut() -> (String, Vec<String>, Vec<String>) + Send + Sync>;
+        let closure: ExecSnapshotFn = Box::new(move || unsafe {
+            let exec_path = CStr::from_ptr(prepared.exec_path_ptr())
+                .to_string_lossy()
+                .into_owned();
+            let mut argv = Vec::new();
+            let mut p = prepared.argv_ptr();
+            while !(*p).is_null() {
+                argv.push(CStr::from_ptr(*p).to_string_lossy().into_owned());
+                p = p.add(1);
+            }
+            let mut envp = Vec::new();
+            let mut e = prepared.env_ptr();
+            while !(*e).is_null() {
+                envp.push(CStr::from_ptr(*e).to_string_lossy().into_owned());
+                e = e.add(1);
+            }
+            (exec_path, argv, envp)
+        });
+
+        let (exec_path, argv, envp) = std::thread::spawn(closure).join().unwrap();
+        assert_eq!(exec_path, "/bin/echo");
+        assert_eq!(argv, vec!["/bin/echo", "hello", "world"]);
+        assert_eq!(envp, vec!["PATH=/usr/bin:/bin", "FOO=new", "BAR=baz"]);
+    }
+
+    #[test]
+    fn run_captured_direct_execve_rejects_enoexec_and_honors_custom_env() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let bad_script = tmp.path().join("no-shebang");
+        fs::write(&bad_script, "echo SHOULD_NOT_RUN\n").expect("write script");
+        fs::set_permissions(&bad_script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let res = run_captured(
+            &[bad_script.to_string_lossy().into_owned()],
+            Some(tmp.path()),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(res.code, 127);
+        assert_eq!(res.raw_os_error, Some(libc::ENOEXEC));
+        assert!(
+            res.stdout.is_empty(),
+            "ENOEXEC must not fall back to /bin/sh"
+        );
+
+        let custom_env = vec![
+            ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+            ("TASKS_TEST_VAR".to_string(), "direct_execve_ok".to_string()),
+        ];
+        let ok = run_captured(
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                "printf '%s:%s' \"$TASKS_TEST_VAR\" \"$(pwd -P)\"".to_string(),
+            ],
+            Some(tmp.path()),
+            Some(&custom_env),
+            None,
+            true,
+        );
+        assert_eq!(ok.code, 0, "err={:?}", ok.err);
+        let canonical = fs::canonicalize(tmp.path()).expect("canonicalize");
+        assert_eq!(
+            String::from_utf8_lossy(&ok.stdout),
+            format!("direct_execve_ok:{}", canonical.display())
+        );
     }
 }

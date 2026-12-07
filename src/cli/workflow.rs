@@ -27,7 +27,7 @@ use crate::inspect::{
 use crate::process::{
     GroupPipedOutcome, InteractiveOutcome, RunResult, WatchSignals, drain_fd, format_failure,
     run_captured, run_group_piped_stdout, run_interactive_detailed_with_files,
-    run_interactive_stdout_to_stderr, signal_name, split_words,
+    run_interactive_stdout_to_stderr, signal_name, split_words, wait_child_nowait,
 };
 use crate::query::{format_utc_rfc3339_nano, parse_rfc3339_system_time};
 use crate::safe_fs::{
@@ -2914,6 +2914,12 @@ impl Default for ParallelRunOptions<'_> {
 }
 
 struct WorkerState {
+    /// Set under `state` after `waitid(P_PID, pid, ..., WEXITED | WNOWAIT)`
+    /// returns and strictly before `child.wait()` reaps `pid`. Once `true`,
+    /// `terminate` must never signal `-pgid`.
+    exited: bool,
+    /// Set under `state` once `child.wait()` has reaped `pid` and populated
+    /// `exit_result`.
     reaped: bool,
     exit_result: Option<Result<(), (i32, String)>>,
 }
@@ -2931,6 +2937,7 @@ impl ManagedWorker {
             pid,
             log_path,
             state: Mutex::new(WorkerState {
+                exited: false,
                 reaped: false,
                 exit_result: None,
             }),
@@ -2944,33 +2951,39 @@ impl ManagedWorker {
         } else {
             libc::SIGTERM
         };
+        let pid = self.pid as libc::pid_t;
         let mut guard = self.state.lock().unwrap();
-        if guard.reaped {
-            return;
-        }
-        let pgid = -(self.pid as libc::pid_t);
-        // SAFETY: `setsid()` placed the worker in its own process group `pgid == pid`,
-        // and the monitor thread has not reaped `pid` yet.
-        unsafe {
-            libc::kill(pgid, forward_sig);
-        }
-        let deadline = Instant::now() + grace;
-        while !guard.reaped {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let (g, _) = self.cvar.wait_timeout(guard, deadline - now).unwrap();
-            guard = g;
-        }
-        if !guard.reaped {
-            // SAFETY: still un-reaped; escalate to SIGKILL on the worker process group.
+        if !guard.exited && pid > 1 {
+            let pgid = -pid;
+            // SAFETY: `setsid()` placed the worker in its own process group
+            // `pgid == pid`. `guard.exited` is `false` while holding
+            // `self.state`, and `spawn_worker_monitor` sets `guard.exited = true`
+            // under `self.state` strictly before calling `child.wait()`, so `pid`
+            // has not been reaped and cannot have been reused.
             unsafe {
-                libc::kill(pgid, libc::SIGKILL);
+                libc::kill(pgid, forward_sig);
             }
-            while !guard.reaped {
-                guard = self.cvar.wait(guard).unwrap();
+            let deadline = Instant::now() + grace;
+            while !guard.exited {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (g, _) = self.cvar.wait_timeout(guard, deadline - now).unwrap();
+                guard = g;
             }
+            if !guard.exited {
+                // SAFETY: `guard.exited` is still `false` under `self.state`,
+                // so `child.wait()` has not started and `pid` cannot have been
+                // reaped or reused; escalate to SIGKILL on the worker process
+                // group.
+                unsafe {
+                    libc::kill(pgid, libc::SIGKILL);
+                }
+            }
+        }
+        while !guard.reaped {
+            guard = self.cvar.wait(guard).unwrap();
         }
     }
 
@@ -3000,6 +3013,16 @@ fn spawn_worker_monitor(
     done_writer: Option<Arc<Mutex<Option<OwnedFd>>>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
+        let pid = child.id() as libc::pid_t;
+        // Wait for the worker to exit WITHOUT reaping it (`WNOWAIT`) so its
+        // PID cannot be recycled while `ManagedWorker::terminate` may still
+        // signal `-pgid`.
+        wait_child_nowait(pid);
+        {
+            let mut guard = worker.state.lock().unwrap();
+            guard.exited = true;
+            worker.cvar.notify_all();
+        }
         let res = match child.wait() {
             Ok(st) if st.success() => Ok(()),
             Ok(st) => {
@@ -8115,5 +8138,119 @@ mod tests {
         assert_eq!(g3.pending_stop_signal(), None);
         assert_eq!(g3.wait(Duration::from_millis(5)), WatchWaitEvent::Timeout);
         drop(g3);
+    }
+
+    #[test]
+    fn managed_worker_terminate_never_signals_after_exited_before_reaped() {
+        let tmp = TempDir::new().unwrap();
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                // Close any unrelated concurrent unit test's non-CLOEXEC
+                // descriptors (such as `StateLock::lend`) immediately in the
+                // child without touching `Command`'s FD_CLOEXEC error pipe.
+                for fd in 3..128 {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+                        let _ = libc::close(fd);
+                    }
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let worker = Arc::new(ManagedWorker::new(child.id(), tmp.path().join("run.log")));
+
+        // Simulate the window after `wait_child_nowait` sets `exited = true`
+        // and before `child.wait()` completes and sets `reaped = true`.
+        {
+            let mut guard = worker.state.lock().unwrap();
+            guard.exited = true;
+        }
+        let w_reaper = Arc::clone(&worker);
+        let reaper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            let mut guard = w_reaper.state.lock().unwrap();
+            guard.reaped = true;
+            w_reaper.cvar.notify_all();
+        });
+
+        // Grace period (10ms) is shorter than the reap delay (40ms): if
+        // `terminate` did not respect `exited`, it would send SIGTERM and
+        // escalate to SIGKILL.
+        let start = Instant::now();
+        worker.terminate(libc::SIGTERM, Duration::from_millis(10));
+        let elapsed = start.elapsed();
+        reaper.join().unwrap();
+
+        assert!(
+            elapsed >= Duration::from_millis(25),
+            "terminate should wait until reaped == true, returned after {elapsed:?}"
+        );
+        assert!(
+            child.try_wait().unwrap().is_none() && unsafe { libc::kill(pid, 0) == 0 },
+            "terminate must not signal process group once exited is true"
+        );
+
+        // Clean up the live test child.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn managed_worker_terminate_races_cleanly_with_fast_exiting_workers() {
+        let tmp = TempDir::new().unwrap();
+        for i in 0..8 {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "exit 0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    for fd in 3..128 {
+                        let flags = libc::fcntl(fd, libc::F_GETFD);
+                        if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+                            let _ = libc::close(fd);
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            let child = cmd.spawn().unwrap();
+            let worker = Arc::new(ManagedWorker::new(
+                child.id(),
+                tmp.path().join(format!("run-{i}.log")),
+            ));
+            let handle = spawn_worker_monitor(child, Arc::clone(&worker), None, None);
+            worker.terminate(libc::SIGTERM, Duration::from_millis(50));
+            handle.join().unwrap();
+            {
+                let guard = worker.state.lock().unwrap();
+                assert!(guard.exited && guard.reaped);
+            }
+            match worker.take_result() {
+                Ok(()) => {}
+                Err((code, _)) => {
+                    assert!(
+                        code == 128 + libc::SIGTERM || code == 128 + libc::SIGKILL,
+                        "unexpected worker exit code {code} on iteration {i}"
+                    );
+                }
+            }
+        }
     }
 }
