@@ -1,6 +1,6 @@
 # TASKS-351: Enable SHA-256 object format and reftable reference storage support
 
-Status: open
+Status: active
 
 ## Description
 
