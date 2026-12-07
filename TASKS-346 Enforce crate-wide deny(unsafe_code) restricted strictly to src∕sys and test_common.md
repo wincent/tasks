@@ -1,6 +1,6 @@
 # TASKS-346: Enforce crate-wide deny(unsafe_code) restricted strictly to src/sys and test_common
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
