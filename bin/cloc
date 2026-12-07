@@ -21,8 +21,581 @@ header() {
 
 test_re='(^tests/|^bin/test-)'
 
-git ls-files | grep -Ev "$test_re" | cloc --list-file=- --quiet --hide-rate --report-file="$tmp/non-test" "$@"
-git ls-files | grep -E "$test_re" | cloc --list-file=- --quiet --hide-rate --report-file="$tmp/test" "$@"
+git ls-files -z > "$tmp/files.z"
+
+perl - "$PWD" "$tmp" "$test_re" "$tmp/files.z" <<'EOF'
+use strict;
+use warnings;
+use File::Basename qw(dirname);
+use File::Path qw(make_path);
+
+my ($repo, $tmp, $test_re, $files_list) = @ARGV;
+my $test_rx = qr/$test_re/;
+my $non_test_dir = "$tmp/stage/non-test";
+my $test_dir = "$tmp/stage/test";
+make_path($non_test_dir, $test_dir);
+
+open my $in, '<:raw', $files_list or die "open $files_list: $!\n";
+open my $non_test_fh, '>:raw', "$tmp/non-test.list" or die "open non-test.list: $!\n";
+open my $test_fh, '>:raw', "$tmp/test.list" or die "open test.list: $!\n";
+
+sub stage_symlink {
+  my ($base, $rel) = @_;
+  my $dst = "$base/$rel";
+  make_path(dirname($dst));
+  symlink("$repo/$rel", $dst) or die "symlink $dst -> $repo/$rel: $!\n";
+}
+
+sub stage_content {
+  my ($base, $rel, $content) = @_;
+  my $dst = "$base/$rel";
+  make_path(dirname($dst));
+  open my $fh, '>:raw', $dst or die "write $dst: $!\n";
+  print {$fh} $content or die "write $dst: $!\n";
+  close $fh or die "close $dst: $!\n";
+}
+
+sub lex_rust {
+  my ($src) = @_;
+  my $len = length($src);
+  my $pos = 0;
+  my $line = 1;
+  my @toks;
+  my %ml_comment_ends;
+
+  # Skip leading shebang (e.g. #!/usr/bin/env ...), but not inner attribute #![...].
+  if ($src =~ /\A#!(?!\[)[^\n]*/) {
+    $pos = $+[0];
+  }
+
+  while ($pos < $len) {
+    pos($src) = $pos;
+
+    # Whitespace
+    if ($src =~ /\G([ \t\r\n]+)/gc) {
+      my $ws = $1;
+      $line += ($ws =~ tr/\n//);
+      $pos = pos($src);
+      next;
+    }
+
+    # Line comments: //, /// (outer doc), //! (inner doc)
+    if ($src =~ /\G(\/\/[^\n]*)/gc) {
+      my $c = $1;
+      if ($c =~ m{\A///(?!/)}) {
+        push @toks, ['OUTER_DOC', $c, $line, $line];
+      } elsif ($c =~ m{\A//!}) {
+        push @toks, ['INNER_DOC', $c, $line, $line];
+      }
+      $pos = pos($src);
+      next;
+    }
+
+    # Nested block comments: /* ... */, /** ... */ (outer doc), /*! ... */ (inner doc)
+    if (substr($src, $pos, 2) eq '/*') {
+      my $start_pos = $pos;
+      my $start_line = $line;
+      $pos += 2;
+      my $depth = 1;
+      while ($pos < $len && $depth > 0) {
+        my $two = substr($src, $pos, 2);
+        if ($two eq '/*') {
+          $depth++;
+          $pos += 2;
+        } elsif ($two eq '*/') {
+          $depth--;
+          $pos += 2;
+        } else {
+          $line++ if substr($src, $pos, 1) eq "\n";
+          $pos++;
+        }
+      }
+      my $c = substr($src, $start_pos, $pos - $start_pos);
+      if (length($c) >= 5 && $c =~ m{\A/\*\*(?!\*)}) {
+        push @toks, ['OUTER_DOC', $c, $start_line, $line];
+      } elsif ($c =~ m{\A/\*!}) {
+        push @toks, ['INNER_DOC', $c, $start_line, $line];
+      } elsif ($line > $start_line) {
+        $ml_comment_ends{$line} = 1;
+      }
+      next;
+    }
+
+    # Raw strings, raw byte strings, raw C strings: r"...", r#"..."#, br#"..."#, cr#"..."#
+    if ($src =~ /\G(?:b|c)?r(#*)"/gc) {
+      my $close = '"' . $1;
+      my $start_line = $line;
+      my $after_open = pos($src);
+      my $end_idx = index($src, $close, $after_open);
+      $pos = ($end_idx >= 0) ? $end_idx + length($close) : $len;
+      my $body = substr($src, $after_open, $pos - $after_open);
+      $line += ($body =~ tr/\n//);
+      push @toks, ['OTHER', 'raw_str', $start_line, $line];
+      next;
+    }
+
+    # Normal strings, byte strings, C strings: "...", b"...", c"..."
+    if ($src =~ /\G(?:b|c)?"/gc) {
+      my $start_line = $line;
+      $pos = pos($src);
+      while ($pos < $len) {
+        my $ch = substr($src, $pos, 1);
+        if ($ch eq '\\') {
+          $pos++;
+          if ($pos < $len) {
+            $line++ if substr($src, $pos, 1) eq "\n";
+            $pos++;
+          }
+        } elsif ($ch eq '"') {
+          $pos++;
+          last;
+        } else {
+          $line++ if $ch eq "\n";
+          $pos++;
+        }
+      }
+      push @toks, ['OTHER', 'str', $start_line, $line];
+      next;
+    }
+
+    # Byte character literal: b'x', b'\'', b'\x7f'
+    if ($src =~ /\Gb'(?:\\(?:x[0-9a-fA-F]{2}|.)|[^'\\\r\n])'/gc) {
+      push @toks, ['OTHER', 'bchar', $line, $line];
+      $pos = pos($src);
+      next;
+    }
+
+    # Character literal: 'x', '\'', '\u{...}', or single UTF-8 code point
+    if ($src =~ /\G'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\r\n\x80-\xFF]|[\xC2-\xDF][\x80-\xBF]|[\xE0-\xEF][\x80-\xBF]{2}|[\xF0-\xF7][\x80-\xBF]{3})'/gc) {
+      push @toks, ['OTHER', 'char', $line, $line];
+      $pos = pos($src);
+      next;
+    }
+
+    # Lifetime or loop label: 'a, 'static, '_, 'r#async
+    if ($src =~ /\G'(?:r#[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*)/gc) {
+      push @toks, ['OTHER', 'lifetime', $line, $line];
+      $pos = pos($src);
+      next;
+    }
+
+    # Numeric literal
+    if ($src =~ /\G[0-9][0-9A-Za-z_]*/gc) {
+      push @toks, ['OTHER', 'num', $line, $line];
+      $pos = pos($src);
+      next;
+    }
+
+    # Raw identifier: r#match, r#type, ...
+    if ($src =~ /\G(r#[A-Za-z_][A-Za-z0-9_]*)/gc) {
+      push @toks, ['IDENT', $1, $line, $line];
+      $pos = pos($src);
+      next;
+    }
+
+    # Identifier
+    if ($src =~ /\G([A-Za-z_][A-Za-z0-9_]*)/gc) {
+      push @toks, ['IDENT', $1, $line, $line];
+      $pos = pos($src);
+      next;
+    }
+
+    # Inner attribute start: #![
+    if ($src =~ /\G#!\[/gc) {
+      push @toks, ['HASH_BANG_BRACKET', '#![', $line, $line];
+      $pos = pos($src);
+      next;
+    }
+
+    # Outer attribute start: #[
+    if ($src =~ /\G#\[/gc) {
+      push @toks, ['HASH_BRACKET', '#[', $line, $line];
+      $pos = pos($src);
+      next;
+    }
+
+    my $ch = substr($src, $pos, 1);
+    $pos++;
+    if    ($ch eq '{') { push @toks, ['LBRACE', $ch, $line, $line]; }
+    elsif ($ch eq '}') { push @toks, ['RBRACE', $ch, $line, $line]; }
+    elsif ($ch eq '(') { push @toks, ['LPAREN', $ch, $line, $line]; }
+    elsif ($ch eq ')') { push @toks, ['RPAREN', $ch, $line, $line]; }
+    elsif ($ch eq '[') { push @toks, ['LBRACK', $ch, $line, $line]; }
+    elsif ($ch eq ']') { push @toks, ['RBRACK', $ch, $line, $line]; }
+    elsif ($ch eq ';') { push @toks, ['SEMI',   $ch, $line, $line]; }
+    elsif ($ch eq ',') { push @toks, ['COMMA',  $ch, $line, $line]; }
+    elsif ($ch eq '>') { push @toks, ['GT',     $ch, $line, $line]; }
+    else               { push @toks, ['OTHER',  $ch, $line, $line]; }
+  }
+
+  return (\@toks, \%ml_comment_ends);
+}
+
+sub matching_close {
+  my ($toks, $open_idx, $max_idx) = @_;
+  my $depth = 0;
+  for (my $j = $open_idx; $j <= $max_idx; $j++) {
+    my $ty = $toks->[$j][0];
+    if ($ty eq 'LBRACE' || $ty eq 'LPAREN' || $ty eq 'LBRACK'
+        || $ty eq 'HASH_BRACKET' || $ty eq 'HASH_BANG_BRACKET') {
+      $depth++;
+    } elsif ($ty eq 'RBRACE' || $ty eq 'RPAREN' || $ty eq 'RBRACK') {
+      $depth--;
+      return $j if $depth == 0;
+    }
+  }
+  return -1;
+}
+
+sub cfg_pred_implies_test {
+  my ($toks, $lo, $hi) = @_;
+  while ($hi >= $lo && $toks->[$hi][0] eq 'COMMA') {
+    $hi--;
+  }
+  return 0 if $lo > $hi;
+
+  if ($lo == $hi && $toks->[$lo][0] eq 'IDENT' && $toks->[$lo][1] eq 'test') {
+    return 1;
+  }
+
+  if ($hi >= $lo + 2
+      && $toks->[$lo][0] eq 'IDENT' && $toks->[$lo][1] eq 'all'
+      && $toks->[$lo + 1][0] eq 'LPAREN'
+      && $toks->[$hi][0] eq 'RPAREN'
+      && matching_close($toks, $lo + 1, $hi) == $hi) {
+    my $depth = 0;
+    my $seg_start = $lo + 2;
+    for (my $k = $lo + 2; $k <= $hi - 1; $k++) {
+      my $ty = $toks->[$k][0];
+      if ($ty eq 'LPAREN' || $ty eq 'LBRACK' || $ty eq 'LBRACE') {
+        $depth++;
+      } elsif ($ty eq 'RPAREN' || $ty eq 'RBRACK' || $ty eq 'RBRACE') {
+        $depth-- if $depth > 0;
+      } elsif ($ty eq 'COMMA' && $depth == 0) {
+        return 1 if cfg_pred_implies_test($toks, $seg_start, $k - 1);
+        $seg_start = $k + 1;
+      }
+    }
+    return 1 if cfg_pred_implies_test($toks, $seg_start, $hi - 1);
+  }
+
+  return 0;
+}
+
+sub parse_attr {
+  my ($toks, $i, $is_inner) = @_;
+  my $n = scalar(@$toks);
+  my $close = matching_close($toks, $i, $n - 1);
+  $close = $n - 1 if $close < 0;
+  my @inner = @$toks[$i + 1 .. $close - 1];
+
+  if (!$is_inner && @inner == 1 && $inner[0][0] eq 'IDENT' && $inner[0][1] eq 'test') {
+    return ($close, 1);
+  }
+
+  if (@inner >= 3
+      && $inner[0][0] eq 'IDENT' && $inner[0][1] eq 'cfg'
+      && $inner[1][0] eq 'LPAREN'
+      && $inner[-1][0] eq 'RPAREN'
+      && matching_close(\@inner, 1, $#inner) == $#inner) {
+    return ($close, cfg_pred_implies_test(\@inner, 2, $#inner - 1));
+  }
+
+  return ($close, 0);
+}
+
+sub scan_item {
+  my ($toks, $i) = @_;
+  my $n = scalar(@$toks);
+
+  my $k = $i;
+  if ($k < $n && $toks->[$k][0] eq 'IDENT' && $toks->[$k][1] eq 'pub') {
+    $k++;
+    if ($k < $n && $toks->[$k][0] eq 'LPAREN') {
+      my $close = matching_close($toks, $k, $n - 1);
+      $k = ($close >= 0) ? $close + 1 : $n;
+    }
+  }
+
+  my $saw_const = 0;
+  my $saw_extern = 0;
+  my $item_kw = '';
+  while ($k < $n && $toks->[$k][0] eq 'IDENT') {
+    my $w = $toks->[$k][1];
+    if ($w eq 'default' || $w eq 'unsafe' || $w eq 'async') {
+      $k++;
+    } elsif ($w eq 'const') {
+      $saw_const = 1;
+      $k++;
+    } elsif ($w eq 'extern') {
+      $saw_extern = 1;
+      $k++;
+      if ($k < $n && $toks->[$k][0] eq 'OTHER' && ($toks->[$k][1] eq 'str' || $toks->[$k][1] eq 'raw_str')) {
+        $k++;
+      }
+    } else {
+      $item_kw = $w;
+      last;
+    }
+  }
+
+  my $mode = 'GENERAL';
+  if ($item_kw eq 'use' || $item_kw eq 'static' || $item_kw eq 'type' || $item_kw eq 'let') {
+    $mode = 'SEMI_ONLY';
+  } elsif ($saw_extern && $item_kw eq 'crate') {
+    $mode = 'SEMI_ONLY';
+  } elsif ($saw_const && $item_kw ne 'fn') {
+    $mode = 'SEMI_ONLY';
+  } elsif ($item_kw eq 'mod' || $item_kw eq 'fn' || $item_kw eq 'struct'
+           || $item_kw eq 'enum' || $item_kw eq 'union' || $item_kw eq 'trait'
+           || $item_kw eq 'impl' || $item_kw eq 'macro_rules' || $saw_extern) {
+    $mode = 'BRACE_OR_SEMI';
+  }
+
+  if ($mode eq 'SEMI_ONLY') {
+    my $depth = 0;
+    for (my $j = $i; $j < $n; $j++) {
+      my $ty = $toks->[$j][0];
+      if ($ty eq 'LBRACE' || $ty eq 'LPAREN' || $ty eq 'LBRACK'
+          || $ty eq 'HASH_BRACKET' || $ty eq 'HASH_BANG_BRACKET') {
+        $depth++;
+      } elsif ($ty eq 'RBRACE' || $ty eq 'RPAREN' || $ty eq 'RBRACK') {
+        if ($depth == 0) {
+          return ($j - 1, $j > $i ? $toks->[$j - 1][3] : $toks->[$i][3]);
+        }
+        $depth--;
+      } elsif ($ty eq 'SEMI' && $depth == 0) {
+        return ($j, $toks->[$j][3]);
+      }
+    }
+    return ($n - 1, $toks->[$n - 1][3]);
+  }
+
+  if ($mode eq 'BRACE_OR_SEMI') {
+    my $pb_depth = 0;
+    for (my $j = $i; $j < $n; $j++) {
+      my $ty = $toks->[$j][0];
+      if ($ty eq 'LPAREN' || $ty eq 'LBRACK'
+          || $ty eq 'HASH_BRACKET' || $ty eq 'HASH_BANG_BRACKET') {
+        $pb_depth++;
+      } elsif ($ty eq 'RPAREN' || $ty eq 'RBRACK') {
+        $pb_depth-- if $pb_depth > 0;
+      } elsif ($ty eq 'SEMI' && $pb_depth == 0) {
+        return ($j, $toks->[$j][3]);
+      } elsif ($ty eq 'LBRACE' && $pb_depth == 0) {
+        my $close = matching_close($toks, $j, $n - 1);
+        $close = $n - 1 if $close < 0;
+        if ($close + 1 < $n && $toks->[$close + 1][0] eq 'GT') {
+          $j = $close;
+          next;
+        }
+        return ($close, $toks->[$close][3]);
+      } elsif ($ty eq 'RBRACE' && $pb_depth == 0) {
+        return ($j - 1, $j > $i ? $toks->[$j - 1][3] : $toks->[$i][3]);
+      }
+    }
+    return ($n - 1, $toks->[$n - 1][3]);
+  }
+
+  my $is_if = ($item_kw eq 'if') ? 1 : 0;
+  my $depth = 0;
+  for (my $j = $i; $j < $n; $j++) {
+    my $ty = $toks->[$j][0];
+    if ($ty eq 'LPAREN' || $ty eq 'LBRACK'
+        || $ty eq 'HASH_BRACKET' || $ty eq 'HASH_BANG_BRACKET') {
+      $depth++;
+    } elsif ($ty eq 'RPAREN' || $ty eq 'RBRACK') {
+      $depth-- if $depth > 0;
+    } elsif ($ty eq 'LBRACE' && $depth == 0) {
+      my $close = matching_close($toks, $j, $n - 1);
+      $close = $n - 1 if $close < 0;
+      if ($is_if && $close + 1 < $n && $toks->[$close + 1][0] eq 'IDENT' && $toks->[$close + 1][1] eq 'else') {
+        $j = $close + 1;
+        next;
+      }
+      if ($close + 1 < $n && ($toks->[$close + 1][0] eq 'COMMA' || $toks->[$close + 1][0] eq 'SEMI')) {
+        return ($close + 1, $toks->[$close + 1][3]);
+      }
+      return ($close, $toks->[$close][3]);
+    } elsif ($ty eq 'RBRACE' && $depth == 0) {
+      return ($j - 1, $j > $i ? $toks->[$j - 1][3] : $toks->[$i][3]);
+    } elsif (($ty eq 'SEMI' || $ty eq 'COMMA') && $depth == 0) {
+      return ($j, $toks->[$j][3]);
+    }
+  }
+  return ($n - 1, $toks->[$n - 1][3]);
+}
+
+sub split_rust_source {
+  my ($src) = @_;
+  return (undef, undef) if $src !~ /\btest\b/;
+
+  my @lines = ($src =~ /[^\n]*\n|[^\n]+/g);
+  return (undef, undef) if !@lines;
+
+  my ($toks, $ml_comment_ends) = lex_rust($src);
+  my $n = scalar(@$toks);
+  my $brace_depth = 0;
+  my $group_start_line;
+  my $group_is_test = 0;
+  my @spans;
+
+  for (my $i = 0; $i < $n; ) {
+    my $ty = $toks->[$i][0];
+
+    if ($ty eq 'HASH_BANG_BRACKET') {
+      my ($end_i, $is_test) = parse_attr($toks, $i, 1);
+      if ($is_test && $brace_depth == 0) {
+        return (undef, $src);
+      }
+      $group_start_line = undef;
+      $group_is_test = 0;
+      $i = $end_i + 1;
+      next;
+    }
+
+    if ($ty eq 'INNER_DOC') {
+      $group_start_line = undef;
+      $group_is_test = 0;
+      $i++;
+      next;
+    }
+
+    if ($ty eq 'OUTER_DOC') {
+      $group_start_line = $toks->[$i][2] if !defined $group_start_line;
+      $i++;
+      next;
+    }
+
+    if ($ty eq 'HASH_BRACKET') {
+      my ($end_i, $is_test) = parse_attr($toks, $i, 0);
+      $group_start_line = $toks->[$i][2] if !defined $group_start_line;
+      $group_is_test = 1 if $is_test;
+      $i = $end_i + 1;
+      next;
+    }
+
+    if ($group_is_test) {
+      my ($item_end_i, $item_end_line) = scan_item($toks, $i);
+      my $start_line = $group_start_line;
+      if ($ml_comment_ends->{$start_line}) {
+        $start_line++;
+      }
+      push @spans, [$start_line, $item_end_line] if $start_line <= $item_end_line;
+      $group_start_line = undef;
+      $group_is_test = 0;
+      $i = $item_end_i + 1;
+      next;
+    }
+
+    $group_start_line = undef;
+    $group_is_test = 0;
+    if ($ty eq 'LBRACE') {
+      $brace_depth++;
+    } elsif ($ty eq 'RBRACE') {
+      $brace_depth-- if $brace_depth > 0;
+    }
+    $i++;
+  }
+
+  return (undef, undef) if !@spans;
+
+  my @is_test;
+  for my $span (@spans) {
+    my ($s, $e) = @$span;
+    $s = 1 if $s < 1;
+    $e = scalar(@lines) if $e > scalar(@lines);
+    for (my $l = $s; $l <= $e; $l++) {
+      $is_test[$l] = 1;
+    }
+  }
+
+  # Keep blank lines separating adjacent test items with the test portion.
+  for (my $idx = 0; $idx + 1 < scalar(@spans); $idx++) {
+    my $gap_start = $spans[$idx][1] + 1;
+    my $gap_end = $spans[$idx + 1][0] - 1;
+    next if $gap_start > $gap_end;
+    my $all_blank = 1;
+    for (my $l = $gap_start; $l <= $gap_end; $l++) {
+      if ($lines[$l - 1] =~ /\S/) {
+        $all_blank = 0;
+        last;
+      }
+    }
+    if ($all_blank) {
+      for (my $l = $gap_start; $l <= $gap_end; $l++) {
+        $is_test[$l] = 1;
+      }
+    }
+  }
+
+  my ($non_test, $test) = ('', '');
+  my ($has_non_test, $has_test) = (0, 0);
+  for (my $l = 1; $l <= scalar(@lines); $l++) {
+    my $line_text = $lines[$l - 1];
+    if ($is_test[$l]) {
+      $test .= $line_text;
+      $has_test = 1 if $line_text =~ /\S/;
+    } else {
+      $non_test .= $line_text;
+      $has_non_test = 1 if $line_text =~ /\S/;
+    }
+  }
+
+  return (undef, undef) if !$has_test;
+  return (undef, $src)  if !$has_non_test;
+  return ($non_test, $test);
+}
+
+local $/ = "\0";
+while (my $rel = <$in>) {
+  chomp $rel;
+  next if $rel eq '';
+
+  if ($rel =~ $test_rx) {
+    stage_symlink($test_dir, $rel);
+    print {$test_fh} "$rel\n";
+    next;
+  }
+
+  if ($rel =~ /\.rs\z/ && -f "$repo/$rel" && !-l "$repo/$rel") {
+    open my $rfh, '<:raw', "$repo/$rel" or die "open $repo/$rel: $!\n";
+    local $/ = undef;
+    my $src = <$rfh>;
+    close $rfh;
+    $src = '' if !defined $src;
+
+    my ($non_test, $test) = split_rust_source($src);
+    if (!defined $test) {
+      stage_symlink($non_test_dir, $rel);
+      print {$non_test_fh} "$rel\n";
+    } elsif (!defined $non_test) {
+      stage_symlink($test_dir, $rel);
+      print {$test_fh} "$rel\n";
+    } else {
+      stage_content($non_test_dir, $rel, $non_test);
+      print {$non_test_fh} "$rel\n";
+      stage_content($test_dir, $rel, $test);
+      print {$test_fh} "$rel\n";
+    }
+    next;
+  }
+
+  stage_symlink($non_test_dir, $rel);
+  print {$non_test_fh} "$rel\n";
+}
+
+close $in;
+close $non_test_fh or die "close non-test.list: $!\n";
+close $test_fh or die "close test.list: $!\n";
+EOF
+
+if [ -s "$tmp/non-test.list" ]; then
+  (cd "$tmp/stage/non-test" && cloc --list-file="$tmp/non-test.list" --skip-uniqueness --quiet --hide-rate --report-file="$tmp/non-test" "$@")
+fi
+if [ -s "$tmp/test.list" ]; then
+  (cd "$tmp/stage/test" && cloc --list-file="$tmp/test.list" --skip-uniqueness --quiet --hide-rate --report-file="$tmp/test" "$@")
+fi
 
 reports=''
 if [ -f "$tmp/non-test" ]; then
