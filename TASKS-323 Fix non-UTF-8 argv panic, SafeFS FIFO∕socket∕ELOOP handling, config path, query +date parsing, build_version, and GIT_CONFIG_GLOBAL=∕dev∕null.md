@@ -1,6 +1,6 @@
 # TASKS-323: Fix non-UTF-8 argv panic, SafeFS FIFO/socket/ELOOP handling, config path, query +date parsing, build_version, and GIT_CONFIG_GLOBAL=/dev/null
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -20,3 +20,7 @@ Resolve cross-cutting low-level parity issues across `src/main.rs`, `src/safe_fs
 
 - Run `bin/test`, `bin/vet`, and `bin/check-format`.
 - Add targeted unit/integration tests for non-UTF-8 argv, symlink-to-socket and symlink-loop config files, FIFO `--body-file`, uncleaned `XDG_CONFIG_HOME`, `updated: +202` / `+5.days.ago` / overflow, `+dirty` & `(devel)` build versions, and `GIT_CONFIG_GLOBAL=/dev/null`.
+
+## Merged (2026-12-07T09:38:33Z)
+
+Merged into `rust` at `08ddfcd9bb13718b223fccd082998bcdc1ec1fbb`.
