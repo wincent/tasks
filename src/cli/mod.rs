@@ -33,8 +33,8 @@ use args::{
 use workflow::{
     ActivityState, EditorDraft, EditorRunError, HomeAbbreviator, PARALLEL_TERMINATE_GRACE,
     ParallelError, ParallelRunOptions, WatchError, WorkflowError, acquire_task_lock, apply_cleanup,
-    build_status_report, check_task_unlocked, checkout_use_lock_path, create_editor_draft,
-    describe_task_activity, describe_task_activity_in_state, find_checkout,
+    build_status_report_with_errors, check_task_unlocked, checkout_use_lock_path,
+    create_editor_draft, describe_task_activity, describe_task_activity_in_state, find_checkout,
     find_cleanup_candidates, find_executable_in_path, launch_detached_background,
     launch_parallel_runs, launch_pi, merge_task_with_presentation_and_cwd, render_status_report,
     resolve_editor_command, run_detached_command, run_editor_command, task_branch_number,
@@ -2025,7 +2025,9 @@ fn cmd_sh(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
 }
 
 fn cmd_status(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
+    let opened = open_repo(ctx)?;
     if args.flag("--watch") {
+        let _ = TaskStore::load_config(&opened)?;
         if !ctx.stdin_is_tty || !ctx.stdout_is_tty || ctx.term.as_deref() == Some("dumb") {
             return Err(CommandError::Message(
                 "`tasks status --watch` requires an interactive terminal".to_string(),
@@ -2055,22 +2057,47 @@ fn cmd_status(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), Command
             WatchError::Message(msg) => CommandError::Message(msg),
         });
     }
-    let opened = open_repo(ctx)?;
     let store = TaskStore::open(&opened, &ctx.env)?;
-    let report = build_status_report(&opened, &ctx.env, &store)?;
+    let outcome = build_status_report_with_errors(&opened, &ctx.env, &store);
+    let mut errors = outcome.errors;
     if args.flag("--json") {
-        let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
-        writeln!(ctx.stdout, "{json}").map_err(io_err)?;
-        return Ok(());
+        let write_res: Result<(), String> = serde_json::to_string_pretty(&outcome.report)
+            .map_err(|e| e.to_string())
+            .and_then(|json| writeln!(ctx.stdout, "{json}").map_err(|e| e.to_string()))
+            .and_then(|()| ctx.stdout.flush().map_err(|e| e.to_string()));
+        if let Err(e) = write_res {
+            errors.push(e);
+        }
+        return if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(CommandError::Message(errors.join("\n")))
+        };
     }
     let pres = ctx.stdout_presentation();
-    let home = if report.tasks.is_empty() {
+    let home = if outcome.report.tasks.is_empty() {
         HomeAbbreviator::default()
     } else {
         HomeAbbreviator::new(ctx.env.home.as_deref())
     };
-    render_status_report(ctx.stdout, &report, &store.config.prefix, pres, &home).map_err(io_err)?;
-    Ok(())
+    let has_errors = !errors.is_empty();
+    let write_res = render_status_report(
+        ctx.stdout,
+        &outcome.report,
+        &store.config.prefix,
+        pres,
+        &home,
+        has_errors,
+    )
+    .and_then(|()| ctx.stdout.flush());
+    if let Err(e) = write_res {
+        errors.push(e.to_string());
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(CommandError::Message(errors.join("\n")))
+    }
 }
 
 fn cmd_tail(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {

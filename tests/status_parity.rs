@@ -1243,3 +1243,350 @@ fn test_status_watch_validation_and_real_pty_sigint_clean_exit() {
         "expected no OSC 7501: {pty_off:?}"
     );
 }
+
+#[test]
+fn test_status_partial_errors_corrupt_claim_and_locks() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+
+    for title in [
+        "Valid active task",
+        "Corrupt claim task",
+        "Valid blocked task",
+        "Corrupt lock task",
+    ] {
+        let (code, _, err) = invoke(
+            &repo_dir,
+            &["create", title, "--body", "details"],
+            CliOpts::piped(tmp.path()),
+        );
+        assert_eq!(code, 0, "{err}");
+    }
+
+    set_task_status(&repo_dir, tmp.path(), 1, "active");
+    set_task_status(&repo_dir, tmp.path(), 3, "blocked");
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+    fs::create_dir_all(&state_dir).unwrap();
+
+    // Task 1: valid active task with live run-1.lock and PID.
+    let t0 = UNIX_EPOCH + Duration::from_secs(1_775_037_600);
+    write_session_fixture(
+        &state_dir,
+        1,
+        &repo_dir,
+        "refs/heads/task/example-1-a",
+        t0,
+        &[],
+    );
+    let mut rec1 = read_task_session(&state_dir, 1).unwrap().unwrap();
+    rec1.pid = Some(12345);
+    write_task_session(&state_dir, 1, &rec1).unwrap();
+    let _run_lock1 = StateLock::try_exclusive(&run_lock_path(&state_dir, 1)).unwrap();
+
+    // Task 2: corrupt claim-2.json (invalid JSON).
+    fs::write(state_dir.join("claim-2.json"), b"{not valid json").unwrap();
+
+    // Task 3: valid blocked task with reason.
+    write_task_session(
+        &state_dir,
+        3,
+        &TaskSessionRecord {
+            worktree: repo_dir.to_string_lossy().into_owned(),
+            branch: "refs/heads/task/example-3-c".to_string(),
+            reason: "waiting for input".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Task 4: corrupt lock (directory at run-4.lock triggers probe error).
+    fs::create_dir(run_lock_path(&state_dir, 4)).unwrap();
+
+    // Held merge.lock.
+    let merge_lock = StateLock::try_exclusive(&state_dir.join("merge.lock")).unwrap();
+
+    // Text `status` and `st`: emit merge banner + tasks 1 and 3 on stdout, both errors on stderr, exit 1.
+    for cmd in ["status", "st"] {
+        let (code, out, err) = invoke(&repo_dir, &[cmd], CliOpts::piped(tmp.path()));
+        assert_eq!(
+            code, 1,
+            "{cmd} expected exit 1; stdout={out:?} stderr={err:?}"
+        );
+        assert!(
+            out.contains("A local merge operation is in progress.\n"),
+            "missing merge banner: {out:?}"
+        );
+        assert!(
+            out.contains("EXAMPLE-1  active (pid 12345)  Valid active task\n"),
+            "missing valid active task: {out:?}"
+        );
+        assert!(
+            out.contains("EXAMPLE-3  blocked  Valid blocked task\n"),
+            "missing valid blocked task: {out:?}"
+        );
+        assert!(
+            out.contains("  waiting for input\n"),
+            "missing blocked reason: {out:?}"
+        );
+        assert!(
+            !out.contains("No active runs, merges or blocked tasks."),
+            "must not print idle line: {out:?}"
+        );
+        assert!(err.starts_with("tasks: "), "stderr={err:?}");
+        assert!(
+            err.contains("claim-2.json"),
+            "expected corrupt claim error in stderr: {err:?}"
+        );
+        assert!(
+            err.contains("run-4.lock") || err.contains("not a regular file"),
+            "expected lock error in stderr: {err:?}"
+        );
+    }
+
+    // `status --json`: emit valid JSON with merging=true and tasks [1, 3], both errors on stderr, exit 1.
+    let (code, json_out, err) =
+        invoke(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
+    assert_eq!(
+        code, 1,
+        "expected exit 1; stdout={json_out:?} stderr={err:?}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&json_out)
+        .unwrap_or_else(|e| panic!("expected valid JSON on stdout: {e}\n{json_out}"));
+    assert_eq!(parsed["merging"], true);
+    let tasks = parsed["tasks"].as_array().unwrap();
+    let nums: Vec<u64> = tasks
+        .iter()
+        .map(|t| t["number"].as_u64().unwrap())
+        .collect();
+    assert_eq!(nums, vec![1, 3]);
+    assert_eq!(tasks[0]["status"], "active");
+    assert_eq!(tasks[0]["pid"], 12345);
+    assert_eq!(tasks[1]["status"], "blocked");
+    assert_eq!(tasks[1]["reason"], "waiting for input");
+    assert!(err.starts_with("tasks: "), "stderr={err:?}");
+    assert!(err.contains("claim-2.json"), "stderr={err:?}");
+    assert!(
+        err.contains("run-4.lock") || err.contains("not a regular file"),
+        "stderr={err:?}"
+    );
+
+    // Now remove all valid active/blocked tasks and merge lock; replace merge.lock with a directory.
+    // Idle line MUST be suppressed when errors exist, while `--json` still prints valid empty JSON.
+    drop(merge_lock);
+    drop(_run_lock1);
+    set_task_status(&repo_dir, tmp.path(), 1, "open");
+    set_task_status(&repo_dir, tmp.path(), 3, "open");
+    fs::remove_file(state_dir.join("merge.lock")).unwrap();
+    fs::create_dir(state_dir.join("merge.lock")).unwrap();
+
+    let (code, out, err) = invoke(&repo_dir, &["status"], CliOpts::piped(tmp.path()));
+    assert_eq!(code, 1, "expected exit 1; stdout={out:?} stderr={err:?}");
+    assert!(
+        out.is_empty(),
+        "expected empty stdout (idle line suppressed on error), got: {out:?}"
+    );
+    assert!(err.starts_with("tasks: "), "stderr={err:?}");
+    assert!(err.contains("claim-2.json"), "stderr={err:?}");
+    assert!(
+        err.contains("merge.lock") || err.contains("not a regular file"),
+        "stderr={err:?}"
+    );
+
+    let (code, json_out, err) =
+        invoke(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
+    assert_eq!(
+        code, 1,
+        "expected exit 1; stdout={json_out:?} stderr={err:?}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&json_out)
+        .unwrap_or_else(|e| panic!("expected valid JSON on stdout: {e}\n{json_out}"));
+    assert_eq!(parsed["merging"], false);
+    assert_eq!(parsed["tasks"].as_array().unwrap().len(), 0);
+    assert!(err.contains("claim-2.json"), "stderr={err:?}");
+}
+
+#[test]
+fn test_status_partial_errors_unrecognized_task_filenames() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+
+    let (code, _, err) = invoke(
+        &repo_dir,
+        &["create", "Valid blocked task", "--body", "details"],
+        CliOpts::piped(tmp.path()),
+    );
+    assert_eq!(code, 0, "{err}");
+    set_task_status(&repo_dir, tmp.path(), 1, "blocked");
+
+    let tasks_wt = repo_dir.join("tasks");
+    // Add an unrecognized .md file in the live tasks worktree.
+    fs::write(tasks_wt.join("notes.md"), "# Not a ticket\n").unwrap();
+
+    // Live worktree: valid blocked task rendered alongside scan error (text + --json).
+    let (code, out, err) = invoke(&repo_dir, &["status"], CliOpts::piped(tmp.path()));
+    assert_eq!(code, 1, "stdout={out:?} stderr={err:?}");
+    assert!(
+        out.contains("EXAMPLE-1  blocked  Valid blocked task\n"),
+        "expected valid blocked task on stdout: {out:?}"
+    );
+    assert!(
+        !out.contains("No active runs, merges or blocked tasks."),
+        "must not print idle line: {out:?}"
+    );
+    assert!(
+        err.contains("notes.md") && err.contains("expected 'EXAMPLE-<positive number> <title>.md'"),
+        "expected unrecognized filename error in stderr: {err:?}"
+    );
+
+    let (code, json_out, err) =
+        invoke(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
+    assert_eq!(code, 1, "stdout={json_out:?} stderr={err:?}");
+    let parsed: serde_json::Value = serde_json::from_str(&json_out)
+        .unwrap_or_else(|e| panic!("expected valid JSON: {e}\n{json_out}"));
+    assert_eq!(parsed["merging"], false);
+    let tasks = parsed["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["number"], 1);
+    assert_eq!(tasks[0]["status"], "blocked");
+    assert!(
+        err.contains("notes.md") && err.contains("expected 'EXAMPLE-<positive number> <title>.md'"),
+        "stderr={err:?}"
+    );
+
+    // Commit notes.md onto refs/heads/tasks and remove the linked worktree to test
+    // prospective (committed refs/heads/tasks) scan partial errors too.
+    run_git(&tasks_wt, &["add", "notes.md"]);
+    run_git(&tasks_wt, &["commit", "-m", "add stray note"]);
+    run_git(&repo_dir, &["worktree", "remove", "--force", "tasks"]);
+    assert!(!tasks_wt.exists());
+
+    let (code, out, err) = invoke(&repo_dir, &["status"], CliOpts::piped(tmp.path()));
+    assert_eq!(code, 1, "prospective stdout={out:?} stderr={err:?}");
+    assert!(
+        out.contains("EXAMPLE-1  blocked  Valid blocked task\n"),
+        "expected valid blocked task on stdout in prospective mode: {out:?}"
+    );
+    assert!(
+        err.contains("notes.md") && err.contains("expected 'EXAMPLE-<positive number> <title>.md'"),
+        "expected unrecognized filename error in prospective stderr: {err:?}"
+    );
+
+    let (code, json_out, err) =
+        invoke(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
+    assert_eq!(
+        code, 1,
+        "prospective json stdout={json_out:?} stderr={err:?}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(parsed["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["tasks"][0]["number"], 1);
+    assert!(
+        err.contains("notes.md") && err.contains("expected 'EXAMPLE-<positive number> <title>.md'"),
+        "stderr={err:?}"
+    );
+
+    // WatchStateCollector also preserves valid tasks alongside scan errors.
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+    let mut collector = WatchStateCollector::new(repo_state_dir(&opened.common_dir));
+    let snap = collector.collect(Some(&store), None, SystemTime::now());
+    assert_eq!(snap.tasks.len(), 1);
+    assert_eq!(snap.tasks[0].info.number, 1);
+    assert!(
+        snap.err
+            .as_deref()
+            .is_some_and(|e| e.contains("notes.md") && e.contains("EXAMPLE-<positive number>")),
+        "expected watch snapshot error: {:?}",
+        snap.err
+    );
+    collector.close();
+
+    // With no active/blocked tasks and only an unrecognized .md file, text status suppresses the idle line.
+    let tmp2 = TempDir::new().unwrap();
+    let repo_dir2 = init_tasks_repo(&tmp2, "EXAMPLE");
+    fs::write(repo_dir2.join("tasks/stray.md"), "# stray\n").unwrap();
+
+    let (code, out, err) = invoke(&repo_dir2, &["status"], CliOpts::piped(tmp2.path()));
+    assert_eq!(code, 1, "stdout={out:?} stderr={err:?}");
+    assert!(
+        out.is_empty(),
+        "expected empty stdout when only scan error exists: {out:?}"
+    );
+    assert!(
+        err.contains("stray.md") && err.contains("expected 'EXAMPLE-<positive number> <title>.md'"),
+        "stderr={err:?}"
+    );
+
+    let (code, json_out, err) = invoke(
+        &repo_dir2,
+        &["status", "--json"],
+        CliOpts::piped(tmp2.path()),
+    );
+    assert_eq!(code, 1, "stdout={json_out:?} stderr={err:?}");
+    let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(parsed["merging"], false);
+    assert!(parsed["tasks"].as_array().unwrap().is_empty());
+    assert!(err.contains("stray.md"), "stderr={err:?}");
+}
+
+#[test]
+fn test_status_watch_preflight_order_outside_repo_and_uninitialized() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Outside a Git repository: piped `status --watch` and `st --watch` report the
+    //    Git repository error BEFORE checking TTY.
+    let non_repo = tmp.path().join("not-a-repo");
+    fs::create_dir(&non_repo).unwrap();
+    for cmd in ["status", "st"] {
+        let (code, out, err) = invoke(&non_repo, &[cmd, "--watch"], CliOpts::piped(tmp.path()));
+        assert_eq!(code, 1, "{cmd} outside repo: out={out:?} err={err:?}");
+        assert!(out.is_empty(), "{cmd} unexpected stdout: {out:?}");
+        assert!(
+            !err.contains("requires an interactive terminal"),
+            "{cmd} outside repo must fail repo open before TTY check; got: {err:?}"
+        );
+        assert!(
+            err.to_lowercase().contains("git repository"),
+            "{cmd} outside repo expected git repository error; got: {err:?}"
+        );
+    }
+
+    // 2. Inside a Git repository without `refs/heads/tasks`: piped `status --watch` and
+    //    `st --watch` report the missing tasks branch error BEFORE checking TTY.
+    let uninit_repo = tmp.path().join("uninit-repo");
+    fs::create_dir(&uninit_repo).unwrap();
+    run_git(&uninit_repo, &["init", "-b", "main"]);
+    fs::write(uninit_repo.join("README.md"), "# Uninitialized\n").unwrap();
+    run_git(&uninit_repo, &["add", "README.md"]);
+    run_git(&uninit_repo, &["commit", "-m", "initial"]);
+
+    for cmd in ["status", "st"] {
+        let (code, out, err) = invoke(&uninit_repo, &[cmd, "--watch"], CliOpts::piped(tmp.path()));
+        assert_eq!(code, 1, "{cmd} uninitialized: out={out:?} err={err:?}");
+        assert!(out.is_empty(), "{cmd} unexpected stdout: {out:?}");
+        assert!(
+            !err.contains("requires an interactive terminal"),
+            "{cmd} uninitialized repo must verify refs/heads/tasks before TTY check; got: {err:?}"
+        );
+        assert!(
+            err.contains("local refs/heads/tasks is missing") && err.contains("tasks init"),
+            "{cmd} uninitialized repo expected missing tasks branch error; got: {err:?}"
+        );
+    }
+
+    // 3. Once initialized, piped `status --watch` reaches the interactive terminal check.
+    let init_repo = init_tasks_repo(&tmp, "EXAMPLE");
+    for cmd in ["status", "st"] {
+        let (code, out, err) = invoke(&init_repo, &[cmd, "--watch"], CliOpts::piped(tmp.path()));
+        assert_eq!(code, 1, "{cmd} initialized piped: out={out:?} err={err:?}");
+        assert!(out.is_empty(), "{cmd} unexpected stdout: {out:?}");
+        assert!(
+            err.contains("`tasks status --watch` requires an interactive terminal"),
+            "{cmd} initialized piped expected TTY error; got: {err:?}"
+        );
+    }
+}

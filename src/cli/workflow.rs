@@ -3706,8 +3706,11 @@ impl WatchStateCollector {
             };
         };
 
-        let scanned = match store.scan(false, false) {
-            Ok(list) => list,
+        let scanned = match store.scan_with_errors(false, false) {
+            Ok(res) => {
+                errors.extend(res.errors);
+                res.tasks
+            }
             Err(e) => {
                 errors.push(e);
                 Vec::new()
@@ -5559,6 +5562,25 @@ pub struct StatusReport {
     pub merging: bool,
 }
 
+/// Result of collecting a `tasks status` report while accumulating scan,
+/// claim-file, and lock errors alongside all valid active/blocked tasks and
+/// merge state (matching Go `statusTask`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusReportResult {
+    pub report: StatusReport,
+    pub errors: Vec<String>,
+}
+
+impl StatusReportResult {
+    pub fn joined_error(&self) -> Option<String> {
+        if self.errors.is_empty() {
+            None
+        } else {
+            Some(self.errors.join("\n"))
+        }
+    }
+}
+
 /// JSON schema matching Go `taskActivity` in `internal/cli/status.go`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StatusTaskEntry {
@@ -5784,25 +5806,47 @@ fn open_validated_session(record: &TaskSessionRecord) -> Option<fs::File> {
     Some(reader.into_inner())
 }
 
-pub fn build_status_report(
+pub fn build_status_report_with_errors(
     opened: &OpenedRepository,
     _env: &DiscoveryEnv,
     store: &TaskStore<'_>,
-) -> Result<StatusReport, String> {
-    let tasks = store.scan(false, false)?;
+) -> StatusReportResult {
+    let mut errors = Vec::new();
+    let tasks = match store.scan_with_errors(false, false) {
+        Ok(res) => {
+            errors.extend(res.errors);
+            res.tasks
+        }
+        Err(e) => {
+            errors.push(e);
+            Vec::new()
+        }
+    };
     let state_dir = repo_state_dir(&opened.common_dir);
     let activity = ActivityState::read(&state_dir);
     let merging = if activity.has("merge.lock") {
-        probe_lock_held(&state_dir.join("merge.lock")).map_err(|e| e.to_string())?
+        match probe_lock_held(&state_dir.join("merge.lock")) {
+            Ok(held) => held,
+            Err(e) => {
+                errors.push(e.to_string());
+                false
+            }
+        }
     } else {
         false
     };
 
     let mut items = Vec::new();
     for t in tasks {
-        let described = describe_task_activity_with_probe(&activity, &t, false, |p| {
+        let described = match describe_task_activity_with_probe(&activity, &t, false, |p| {
             probe_lock_held(p).map_err(|e| e.to_string())
-        })?;
+        }) {
+            Ok(d) => d,
+            Err(e) => {
+                errors.push(e);
+                continue;
+            }
+        };
         if !matches!(described.status.as_str(), "active" | "blocked") {
             continue;
         }
@@ -5816,10 +5860,25 @@ pub fn build_status_report(
             reason: described.reason,
         });
     }
-    Ok(StatusReport {
-        tasks: items,
-        merging,
-    })
+    StatusReportResult {
+        report: StatusReport {
+            tasks: items,
+            merging,
+        },
+        errors,
+    }
+}
+
+pub fn build_status_report(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    store: &TaskStore<'_>,
+) -> Result<StatusReport, String> {
+    let outcome = build_status_report_with_errors(opened, env, store);
+    if let Some(err) = outcome.joined_error() {
+        return Err(err);
+    }
+    Ok(outcome.report)
 }
 
 /// Render human-readable `tasks status` output matching Go `statusTask` in
@@ -5830,6 +5889,7 @@ pub fn render_status_report(
     prefix: &str,
     p: Presentation,
     home: &HomeAbbreviator,
+    has_errors: bool,
 ) -> std::io::Result<()> {
     if report.merging {
         writeln!(
@@ -5866,7 +5926,7 @@ pub fn render_status_report(
             }
         }
     }
-    if !report.merging && report.tasks.is_empty() {
+    if !has_errors && !report.merging && report.tasks.is_empty() {
         writeln!(out, "No active runs, merges or blocked tasks.")?;
     }
     Ok(())

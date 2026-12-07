@@ -178,18 +178,31 @@ impl<'a> TaskStore<'a> {
         parent.join("tasks")
     }
 
-    /// Open an existing `tasks` store from `refs/heads/tasks` (never creates a
-    /// worktree on read-only commands!). Validates any existing `tasks/`
-    /// checkout or prospective worktree registrations matching Go `store.Inspect`.
-    pub fn open(opened: &'a OpenedRepository, env: &'a DiscoveryEnv) -> Result<Self, String> {
+    /// Load repository configuration from committed `.tasks.yml` on `refs/heads/tasks`,
+    /// verifying that the branch exists and is a direct branch (matching Go `store.LoadConfig`).
+    pub fn load_config(opened: &OpenedRepository) -> Result<RepoConfig, String> {
+        Self::load_config_with_head(opened).map(|(config, _)| config)
+    }
+
+    fn load_config_with_head(
+        opened: &OpenedRepository,
+    ) -> Result<(RepoConfig, gix::ObjectId), String> {
         let tasks_ref =
             reference_exact(opened, BRANCH).map_err(|_| LOCAL_HISTORY_SETUP.to_string())?;
-        let mut head_id = tasks_ref.id.ok_or_else(|| {
+        let head_id = tasks_ref.id.ok_or_else(|| {
             format!("{BRANCH} must be a direct branch for task configuration; {CONFIG_SETUP}")
         })?;
 
         let config = read_config_at(opened, head_id)?
             .ok_or_else(|| format!(".tasks.yml is missing from {BRANCH}; {CONFIG_SETUP}"))?;
+        Ok((config, head_id))
+    }
+
+    /// Open an existing `tasks` store from `refs/heads/tasks` (never creates a
+    /// worktree on read-only commands!). Validates any existing `tasks/`
+    /// checkout or prospective worktree registrations matching Go `store.Inspect`.
+    pub fn open(opened: &'a OpenedRepository, env: &'a DiscoveryEnv) -> Result<Self, String> {
+        let (config, mut head_id) = Self::load_config_with_head(opened)?;
 
         let worktree_path = Self::location(opened);
         let worktrees = list_worktrees(opened)?;
