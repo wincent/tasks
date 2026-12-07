@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::UserConfig;
 use crate::discovery::{
-    ConfigScope, DiscoveryEnv, OpenHooks, OpenedRepository, expand_config_path, lexically_clean,
-    open_fail_closed, parse_git_bool,
+    DiscoveryEnv, OpenHooks, OpenedRepository, expand_config_path, lexically_clean,
+    open_fail_closed,
 };
 use crate::inspect::{
     ExpectedWorktreePaths, STATUS_CONFLICTED, STATUS_IGNORED, STATUS_INDEX_DELETED,
@@ -51,6 +51,7 @@ use crate::transactions::{
 };
 use crate::worktrees::{
     ActorSignature, add_attached_worktree, add_detached_worktree_with_committer, list_worktrees,
+    primary_worktree_path,
 };
 
 pub fn checkout_use_lock_path(state_dir: &Path, id: &str) -> PathBuf {
@@ -707,46 +708,6 @@ pub fn remove_editor_draft(draft: &Path) {
     if let Some(parent) = draft.parent() {
         let _ = fs::remove_dir(parent);
     }
-}
-
-fn primary_worktree_path(opened: &OpenedRepository) -> Option<PathBuf> {
-    if opened.git_dir == opened.common_dir {
-        if opened.repo.is_bare() {
-            return None;
-        }
-        return opened.work_dir.clone();
-    }
-    // Caller is in a linked worktree; inspect shared (non-worktree) config to
-    // determine whether the primary repository is bare or has a worktree.
-    let mut is_bare = false;
-    let mut core_worktree: Option<String> = None;
-    for rec in &opened.effective_records {
-        if rec.scope == ConfigScope::Worktree {
-            continue;
-        }
-        if rec.key == "core.bare" {
-            if let Ok(b) = parse_git_bool(rec.value.as_deref()) {
-                is_bare = b;
-            }
-        } else if rec.key == "core.worktree" {
-            core_worktree = rec.value.clone();
-        }
-    }
-    if is_bare {
-        return None;
-    }
-    if let Some(wt) = core_worktree.filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(wt);
-        return Some(if p.is_absolute() {
-            p
-        } else {
-            opened.common_dir.join(p)
-        });
-    }
-    if opened.common_dir.file_name().and_then(|n| n.to_str()) == Some(".git") {
-        return opened.common_dir.parent().map(Path::to_path_buf);
-    }
-    None
 }
 
 /// Locate any primary or linked worktree currently checked out to `dest_ref`.

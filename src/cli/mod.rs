@@ -16,9 +16,9 @@ use crate::query::{QueryExpr, QueryRecord, format_utc_rfc3339};
 use crate::safe_fs::{read_bounded_regular_file, read_bounded_stream};
 use crate::state::{LockError, StateLock, repo_state_dir};
 use crate::store::{
-    Activity, Task, TaskHistory, TaskStore, append_note, format_id, format_new_task,
-    parse_task_record, parse_title_header, task_filename, valid_status, valid_title, valid_topic,
-    with_description, with_status, with_title,
+    Activity, Task, TaskHistory, TaskStore, append_note, format_id, parse_task_record,
+    parse_title_header, task_filename, valid_status, valid_title, valid_topic, with_description,
+    with_status, with_title,
 };
 use crate::tail::{now_unix_secs, open_validated_tail_session, tail_session_file};
 use crate::terminal::{self, Presentation, ProgramStatus};
@@ -409,6 +409,15 @@ fn open_repo(ctx: &CliContext<'_>) -> Result<OpenedRepository, String> {
     open_fail_closed(&ctx.cwd, &ctx.env, &OpenHooks::default())
 }
 
+fn require_implementation_worktree(opened: &OpenedRepository) -> Result<(), CommandError> {
+    if opened.work_dir.is_none() {
+        return Err(CommandError::Message(
+            "run task commands from an implementation worktree".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_task_numbers(
     args: &ParsedArgs,
     expected_prefix: &str,
@@ -526,8 +535,12 @@ impl<'a> QueryMatcher<'a> {
     }
 
     fn matches(&mut self, task: &Task) -> Result<bool, String> {
+        self.matches_with_updated(task).map(|(matched, _)| matched)
+    }
+
+    fn matches_with_updated(&mut self, task: &Task) -> Result<(bool, Option<i64>), String> {
         let Some(expr) = self.expr else {
-            return Ok(true);
+            return Ok((true, None));
         };
         let rec = QueryRecord {
             status: &task.status,
@@ -536,14 +549,15 @@ impl<'a> QueryMatcher<'a> {
         };
         let mut cached: Option<i64> = None;
         let num = task.number;
-        expr.evaluate(&rec, || {
+        let matched = expr.evaluate(&rec, || {
             if let Some(ts) = cached {
                 return Ok(ts);
             }
             let ts = self.ensure_history().last_update(num)?.unix_secs;
             cached = Some(ts);
             Ok(ts)
-        })
+        })?;
+        Ok((matched, cached))
     }
 }
 
@@ -838,6 +852,7 @@ fn cmd_bare_recent(ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
 
 fn cmd_init(ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
     let opened = open_repo(ctx)?;
+    require_implementation_worktree(&opened)?;
     let wt_path = TaskStore::ensure_checkout(&opened, &ctx.env)?;
     let disp = wt_path.display().to_string();
     writeln!(ctx.stdout, "{}", ctx.stdout_presentation().inline(&disp)).map_err(io_err)?;
@@ -1009,6 +1024,7 @@ fn cmd_create(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), Command
     }
 
     let opened = open_repo(ctx)?;
+    require_implementation_worktree(&opened)?;
     let mut store = TaskStore::open(&opened, &ctx.env)?;
     let body = match read_body_input(&ctx.cwd, args, ctx.stdin.as_deref_mut())? {
         Some(b) => b,
@@ -1039,26 +1055,8 @@ fn cmd_create(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), Command
         }
     };
 
-    let n = store.next_task_number()?;
-    let id = format_id(&store.config.prefix, n);
-    let filename = task_filename(&id, title);
-    let content = format_new_task(
-        &id,
-        title,
-        args.value("--topic"),
-        &store.config.default_target_branch,
-        &body,
-    );
-    let _ = parse_task_record(&content, &id, &filename)?;
-
-    store.commit_changes(
-        &[(&filename, content.as_bytes())],
-        &[],
-        &format!("chore: create {id}"),
-        &ctx.sig_env,
-    )?;
-
-    let full_path = store.worktree_path.join(&filename);
+    let (_n, id, full_path) =
+        store.create_task(title, args.value("--topic"), &body, &ctx.sig_env, true)?;
     ctx.stdout_presentation()
         .write_task_result(
             ctx.stdout,
@@ -1077,6 +1075,7 @@ fn cmd_note(
     is_close: bool,
 ) -> Result<(), CommandError> {
     let opened = open_repo(ctx)?;
+    require_implementation_worktree(&opened)?;
     let mut store = TaskStore::open(&opened, &ctx.env)?;
     let nums = resolve_task_numbers(args, &store.config.prefix)?;
     let n = nums[0];
@@ -1132,9 +1131,9 @@ fn cmd_note(
     if content != task.content {
         let rel = store.relative_path(&task);
         let action = if is_close { "close" } else { "comment" };
-        store.commit_changes(
-            &[(&rel, content.as_bytes())],
-            &[],
+        store.commit_task_update(
+            &rel,
+            content.as_bytes(),
             &format!("chore: {action} {id}"),
             &ctx.sig_env,
         )?;
@@ -1149,6 +1148,7 @@ fn cmd_note(
 
 fn cmd_edit(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
     let opened = open_repo(ctx)?;
+    require_implementation_worktree(&opened)?;
     let mut store = TaskStore::open(&opened, &ctx.env)?;
     let nums = resolve_task_numbers(args, &store.config.prefix)?;
     let n = nums[0];
@@ -1218,20 +1218,23 @@ fn cmd_edit(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandEr
             .map_err(io_err)?;
         return Ok(());
     }
-    let deletes: Vec<&str> = if new_rel != old_rel {
-        vec![old_rel.as_str()]
+    let new_path = if new_rel != old_rel {
+        store.rename_task(
+            &task,
+            &new_rel,
+            new_content.as_bytes(),
+            &format!("chore: edit {id}"),
+            &ctx.sig_env,
+        )?
     } else {
-        Vec::new()
+        store.commit_task_update(
+            &new_rel,
+            new_content.as_bytes(),
+            &format!("chore: edit {id}"),
+            &ctx.sig_env,
+        )?;
+        store.worktree_path.join(&new_rel)
     };
-
-    store.commit_changes(
-        &[(&new_rel, new_content.as_bytes())],
-        &deletes,
-        &format!("chore: edit {id}"),
-        &ctx.sig_env,
-    )?;
-
-    let new_path = store.worktree_path.join(&new_rel);
     ctx.stdout_presentation()
         .write_task_result(
             ctx.stdout,
@@ -1317,17 +1320,25 @@ fn cmd_archive(
                     "NUMBER and --query are mutually exclusive".to_string(),
                 ));
             }
-            let tasks = store.scan(false, false)?;
+            let tasks = store
+                .scan_archive_candidates()
+                .map_err(|e| format!("incomplete archive selection: {e}"))?;
             let mut selected = Vec::new();
+            let mut updates: HashMap<usize, i64> = HashMap::new();
             {
                 let mut matcher = QueryMatcher::new(Some(expr), &store);
                 matcher.prefetch(&tasks)?;
                 for t in tasks {
-                    if matcher.matches(&t)? {
+                    let (matched, updated_ts) = matcher.matches_with_updated(&t)?;
+                    if matched {
+                        if let Some(ts) = updated_ts {
+                            updates.insert(t.number, ts);
+                        }
                         selected.push(t);
                     }
                 }
             }
+            let plan = store.plan_archive(&selected, &updates)?;
             if selected.is_empty() {
                 writeln!(ctx.stdout, "No unarchived tasks match the query.").map_err(io_err)?;
                 return Ok(());
@@ -1355,9 +1366,10 @@ fn cmd_archive(
             if !confirm_archive(ctx.stdout, ctx.stdin.as_deref_mut(), "these tasks")? {
                 return Ok(());
             }
+            require_implementation_worktree(&opened)?;
             let query_nums: Vec<usize> = selected.iter().map(|t| t.number).collect();
             let _locks = acquire_task_locks(&state_dir, &store.config.prefix, &query_nums)?;
-            let moved = store.move_tasks(&query_nums, true, &ctx.sig_env)?;
+            let moved = store.archive_planned_tasks(&plan, &ctx.sig_env)?;
             writeln!(ctx.stdout, "Archived {} task(s).", moved.len()).map_err(io_err)?;
             return Ok(());
         }
@@ -1369,6 +1381,7 @@ fn cmd_archive(
             if archive { "archive" } else { "unarchive" }
         )));
     }
+    require_implementation_worktree(&opened)?;
 
     // Explicit numbers normally skip confirmation. Do not let a typo-corrected
     // spelling take that shortcut (matches Go `internal/cli/command_archive.go`).
@@ -1422,15 +1435,21 @@ fn cmd_store(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandE
         return Ok(());
     }
 
+    require_implementation_worktree(&opened)?;
     let mut files = Vec::new();
     for raw_path in &args.positional[1..] {
-        let p = Path::new(raw_path);
-        let name = p
+        let raw = Path::new(raw_path);
+        let full_in = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            ctx.cwd.join(raw)
+        };
+        let name = raw
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| format!("invalid artifact path {raw_path:?}"))?
             .to_owned();
-        let (bytes, _) = read_bounded_regular_file(p, false, 16 << 20)
+        let (bytes, _) = read_bounded_regular_file(&full_in, false, 16 << 20)
             .map_err(|e| format!("read artifact {raw_path:?}: {e}"))?;
         files.push((name, bytes));
     }
@@ -1809,25 +1828,15 @@ fn cmd_go(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
     let user_cfg = load_user_config(ctx.xdg_config_home.as_deref(), ctx.env.home.as_deref())?;
     let terminal_status = resolve_terminal_status(&user_cfg, ctx)?;
     let opened = open_repo(ctx)?;
+    require_implementation_worktree(&opened)?;
     let mut store = TaskStore::open(&opened, &ctx.env)?;
-    let n = store.next_task_number()?;
-    let id = format_id(&store.config.prefix, n);
-    let filename = task_filename(&id, title);
-    let content = format_new_task(
-        &id,
+    let (n, id, full_path) = store.create_task(
         title,
         args.value("--topic"),
-        &store.config.default_target_branch,
         "None provided.",
-    );
-    let _ = parse_task_record(&content, &id, &filename)?;
-    store.commit_changes(
-        &[(&filename, content.as_bytes())],
-        &[],
-        &format!("chore: create {id}"),
         &ctx.sig_env,
+        true,
     )?;
-    let full_path = store.worktree_path.join(&filename);
     let out_pres = ctx.stdout_presentation();
     let err_pres = ctx.stderr_presentation();
     out_pres

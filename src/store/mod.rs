@@ -2,32 +2,48 @@ pub mod history;
 pub mod task;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use gix::attrs;
 use gix::bstr::ByteSlice;
+use gix::filter::plumbing as gix_filter;
+use gix::index::entry::Flags as IndexFlags;
 use gix::objs::tree::EntryKind;
 use gix::objs::{Commit, TreeRefIter};
+use gix::worktree::stack::state::attributes::Source as AttrSource;
 
-use crate::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed};
+use crate::discovery::{
+    ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed,
+    prospective_worktree_config,
+};
 use crate::history::{
     TOPIC_BLOB_INVALID_UTF8, TOPIC_BLOB_TOPIC_HEADER, TreeEntry, history_paths_unsorted,
     scan_topic_blobs, tree_ticket_entries,
 };
 use crate::inspect::{
-    read_head, reference_exact, require_idle, status_and_index_audit, tree_at, tree_at_optional,
+    peel_commit, read_head, reference_exact, references_with_prefix, require_idle, resolve_commit,
+    status_and_index_audit, tree_at, tree_at_optional,
 };
-use crate::safe_fs::{MAX_CONFIG_BYTES, SafeFsError, open_regular_file, read_bounded_regular_file};
+use crate::safe_fs::{
+    FileIdentity, MAX_CONFIG_BYTES, SafeFsError, create_private_temp_dir, open_regular_append,
+    open_regular_file, read_bounded_regular_file, remove_worktree_entry,
+    validate_worktree_rel_path, write_worktree_file,
+};
 use crate::signing::{parse_signing_policy, sign_payload};
 use crate::state::{StateLock, atomic_write, repo_state_dir, validate_existing_state_dir};
 use crate::transactions::{
     RefTransaction, SignatureEnv, TreeEdit, branch_signatures, commit_buffer, edit_tree,
     evaluate_branch_config, validate_index_format_file, write_signed_commit,
 };
-use crate::worktrees::{ActorSignature, add_attached_worktree, list_worktrees};
+use crate::worktrees::{
+    ActorSignature, add_attached_worktree, configured_external_filters, list_worktrees,
+    primary_worktree_path, read_symbolic_head_branch, safe_filter_options_from_records,
+};
 
 pub use history::*;
 pub use task::*;
@@ -74,6 +90,46 @@ struct ScanSlot {
 struct ScanSkeleton {
     slots: Vec<ScanSlot>,
     failures: Vec<String>,
+}
+
+/// Snapshot of one task planned for `tasks archive --query` confirmation.
+#[derive(Debug, Clone)]
+pub struct PlannedArchiveTicket {
+    pub task: Task,
+    pub entry: (u32, gix::ObjectId),
+    pub updated_unix: Option<i64>,
+}
+
+/// Verified in-memory snapshot produced during `tasks archive --query` preview
+/// and revalidated under `metadata.lock` before committing.
+#[derive(Debug, Clone)]
+pub struct ArchivePlan {
+    pub head_id: gix::ObjectId,
+    pub tickets: Vec<PlannedArchiveTicket>,
+}
+
+struct UpsertItem<'a> {
+    path: &'a str,
+    bytes: &'a [u8],
+    mode: u32,
+    blob_id: Option<gix::ObjectId>,
+    create_only: bool,
+}
+
+struct RenameCheck<'a> {
+    number: usize,
+    source: &'a str,
+    destination: &'a str,
+}
+
+struct CommitSpec<'a> {
+    upserts: Vec<UpsertItem<'a>>,
+    deletes: Vec<&'a str>,
+    message: &'a str,
+    require_exact_head: bool,
+    bootstrap_checkout: bool,
+    rename: Option<RenameCheck<'a>>,
+    moves: Vec<(usize, String, String, bool)>,
 }
 
 /// Metadata store anchored at `refs/heads/tasks` and its optional linked worktree
@@ -162,6 +218,20 @@ impl<'a> TaskStore<'a> {
                 true
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(primary_wd) = primary_worktree_path(opened) {
+                    let primary_branch = if opened.git_dir == opened.common_dir {
+                        read_head(opened)?.branch
+                    } else {
+                        read_symbolic_head_branch(&opened.common_dir)?
+                    };
+                    if primary_branch.as_deref() == Some(BRANCH) {
+                        return Err(format!(
+                            "tasks is checked out at {}; relocate it to {} without resetting it",
+                            primary_wd.display(),
+                            worktree_path.display()
+                        ));
+                    }
+                }
                 let mut invalid_wt: Option<&crate::worktrees::WorktreeInfo> = None;
                 for wt in &worktrees {
                     if wt.invalid_reason.is_some() {
@@ -221,6 +291,16 @@ impl<'a> TaskStore<'a> {
     /// `<parent(common_dir)>/tasks`, even when `.tasks.yml` has not yet been
     /// committed (matching `docs/usage/getting-started.md`).
     pub fn ensure_checkout(
+        opened: &OpenedRepository,
+        env: &DiscoveryEnv,
+    ) -> Result<PathBuf, String> {
+        let lock_path = repo_state_dir(&opened.common_dir).join("metadata.lock");
+        let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
+            .map_err(|e| e.to_string())?;
+        Self::ensure_checkout_locked(opened, env)
+    }
+
+    fn ensure_checkout_locked(
         opened: &OpenedRepository,
         env: &DiscoveryEnv,
     ) -> Result<PathBuf, String> {
@@ -289,6 +369,20 @@ impl<'a> TaskStore<'a> {
                 Ok(worktree_path)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(primary_wd) = primary_worktree_path(opened) {
+                    let primary_branch = if opened.git_dir == opened.common_dir {
+                        read_head(opened)?.branch
+                    } else {
+                        read_symbolic_head_branch(&opened.common_dir)?
+                    };
+                    if primary_branch.as_deref() == Some(BRANCH) {
+                        return Err(format!(
+                            "tasks is checked out at {}; relocate it to {} without resetting it",
+                            primary_wd.display(),
+                            worktree_path.display()
+                        ));
+                    }
+                }
                 for wt in &worktrees {
                     if let Some(ref reason) = wt.invalid_reason {
                         return Err(format!(
@@ -985,41 +1079,228 @@ impl<'a> TaskStore<'a> {
     }
 
     /// Allocate the next strictly monotonically increasing task number by
-    /// scanning legacy `ledger.json` + all historical paths on `refs/heads/tasks`
-    /// so deleted task numbers are never reused.
+    /// scanning legacy `ledger.json`, untracked/staged files in `tasks/`, and
+    /// all historical paths reachable from `refs/heads/tasks` and
+    /// `refs/remotes/*/tasks` (across prefix changes) so retired numbers are
+    /// never reused.
     pub fn next_task_number(&self) -> Result<usize, String> {
-        let mut max_num = 0usize;
-        let ledger_path = repo_state_dir(&self.opened.common_dir).join("ledger.json");
-        if let Ok((bytes, _)) = read_bounded_regular_file(&ledger_path, true, MAX_CONFIG_BYTES) {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                if let Some(hw) = v.get("high_water").and_then(|x| x.as_u64()) {
-                    max_num = max_num.max(hw as usize);
-                }
-            }
-        }
-        // Scan entire commit history of refs/heads/tasks (depth 2 covers root + archive/<bucket>/)
-        let hist_paths = history_paths_unsorted(self.opened, &[self.head_id], "", 2)?;
-        for p in hist_paths {
-            let base = p.rsplit('/').next().unwrap_or(&p);
-            if let Some((pref, n, _)) = parse_ticket_base(base) {
-                if pref == self.config.prefix && in_ticket_location(&p, n) && n > max_num {
-                    max_num = n;
-                }
-            }
-        }
-        Ok(max_num + 1)
+        self.next_task_number_at(self.head_id)
     }
 
-    /// List committed artifact filenames under `storage/<ID>/`.
+    fn next_task_number_at(&self, current_head: gix::ObjectId) -> Result<usize, String> {
+        let state_dir = repo_state_dir(&self.opened.common_dir);
+        validate_existing_state_dir(&state_dir)?;
+        let ledger_path = state_dir.join("ledger.json");
+        let mut max_num = 0usize;
+        match read_bounded_regular_file(&ledger_path, true, MAX_CONFIG_BYTES) {
+            Ok((bytes, _)) => {
+                #[derive(serde::Deserialize)]
+                struct LegacyLedger {
+                    high_water: Option<i64>,
+                }
+                let ledger: LegacyLedger = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("read historical ticket numbers: {e}"))?;
+                let Some(hw) = ledger.high_water else {
+                    return Err("invalid historical ticket number high-water mark".to_string());
+                };
+                if hw < 0 {
+                    return Err("invalid historical ticket number high-water mark".to_string());
+                }
+                max_num = usize::try_from(hw)
+                    .map_err(|_| "invalid historical ticket number high-water mark".to_string())?;
+            }
+            Err(SafeFsError::NotFound) => {}
+            Err(SafeFsError::NotRegularFile) => {
+                return Err(format!(
+                    "task must be a regular file: {}",
+                    ledger_path.display()
+                ));
+            }
+            Err(e) => {
+                return Err(format!("read historical ticket numbers: {e}"));
+            }
+        }
+
+        // Collect local untracked + staged entries when `tasks/` is checked out.
+        let mut names: Vec<String> = Vec::new();
+        if self.checked_out {
+            for e in self.entries("", None)? {
+                names.push(e.name);
+            }
+            let (archived, arch_failures) = self.archive_entries(None);
+            if !arch_failures.is_empty() {
+                return Err(arch_failures.join("\n"));
+            }
+            for e in archived {
+                names.push(e.name);
+            }
+            let wt = open_fail_closed(&self.worktree_path, self.env, &OpenHooks::default())
+                .map_err(|e| {
+                    format!("open tasks worktree {}: {e}", self.worktree_path.display())
+                })?;
+            validate_index_format_file(&wt.repo.index_path())?;
+            let index = wt
+                .repo
+                .open_index()
+                .map_err(|e| format!("open tasks index: {e}"))?;
+            for entry in index.entries() {
+                names.push(entry.path(&index).to_str_lossy().into_owned());
+            }
+        }
+        let local_count = names.len();
+
+        // Collect commit tips from `refs/heads/tasks` and `refs/remotes/*/tasks`.
+        let mut tips: Vec<gix::ObjectId> = Vec::new();
+        let mut seen_tips: HashSet<gix::ObjectId> = HashSet::new();
+        let current_commit = peel_commit(self.opened, current_head)?;
+        if seen_tips.insert(current_commit) {
+            tips.push(current_commit);
+        }
+
+        let mut remote_ref_names: Vec<String> = Vec::new();
+        let mut seen_ref_names: HashSet<String> = HashSet::new();
+        let mut configured_remotes: HashSet<String> = HashSet::new();
+        for remote in self.opened.repo.remote_names() {
+            let remote_str = remote.to_str_lossy().into_owned();
+            configured_remotes.insert(remote_str.clone());
+            let rname = format!("refs/remotes/{remote_str}/tasks");
+            if seen_ref_names.insert(rname.clone()) {
+                remote_ref_names.push(rname);
+            }
+        }
+        for rname in references_with_prefix(self.opened, "refs/remotes/")?.into_keys() {
+            if let Some(rest) = rname.strip_prefix("refs/remotes/") {
+                if let Some(remote_part) = rest.strip_suffix("/tasks") {
+                    if !remote_part.is_empty()
+                        && (!remote_part.contains('/') || configured_remotes.contains(remote_part))
+                        && seen_ref_names.insert(rname.clone())
+                    {
+                        remote_ref_names.push(rname);
+                    }
+                }
+            }
+        }
+        for rname in remote_ref_names {
+            let target = match reference_exact(self.opened, &rname) {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            let tip = if let Some(oid) = target.id {
+                peel_commit(self.opened, oid)?
+            } else {
+                resolve_commit(self.opened, &rname)?
+            };
+            if seen_tips.insert(tip) {
+                tips.push(tip);
+            }
+        }
+
+        // Scan entire commit history of all tips (depth 2 covers root + archive/<bucket>/).
+        let hist_paths = history_paths_unsorted(self.opened, &tips, "", 2)?;
+        names.extend(hist_paths);
+
+        // Reserve issued numbers from history even after a prefix change, while
+        // ignoring unrelated non-current-prefix files in the local worktree/index.
+        for (idx, name) in names.iter().enumerate() {
+            let dir = match name.rfind('/') {
+                Some(pos) => &name[..pos],
+                None => "",
+            };
+            if !dir.is_empty() && !valid_archive_bucket(dir) {
+                continue;
+            }
+            let base = name.rsplit('/').next().unwrap_or(name.as_str());
+            let Some((ticket_prefix, digits, _)) = parse_ticket_base_raw(base) else {
+                continue;
+            };
+            let is_current = ticket_prefix == self.config.prefix;
+            if !is_current && idx < local_count {
+                continue;
+            }
+            let n = match parse_decimal_number(digits) {
+                Ok(n) => n,
+                Err(e) => {
+                    if !is_current {
+                        continue;
+                    }
+                    return Err(format!("{name}: {e}"));
+                }
+            };
+            if in_ticket_location(name, n) && n > max_num {
+                max_num = n;
+            }
+        }
+
+        max_num
+            .checked_add(1)
+            .ok_or_else(|| "no more task numbers are available".to_string())
+    }
+
+    /// Atomically allocate the next task number, format the task file, ensure
+    /// the `tasks/` checkout exists (when `bootstrap_checkout` is true), and
+    /// commit under a single `metadata.lock` acquisition.
+    pub fn create_task(
+        &mut self,
+        title: &str,
+        topic: Option<&str>,
+        body: &str,
+        sig_env: &SignatureEnv,
+        bootstrap_checkout: bool,
+    ) -> Result<(usize, String, PathBuf), String> {
+        let lock_path = repo_state_dir(&self.opened.common_dir).join("metadata.lock");
+        let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
+            .map_err(|e| e.to_string())?;
+
+        // Refresh head and checkout state under metadata.lock so concurrent
+        // creators see the latest committed tasks and never allocate duplicates.
+        let cur_head = reference_exact(self.opened, BRANCH)?
+            .id
+            .ok_or_else(|| "refs/heads/tasks is symbolic".to_string())?;
+        self.head_id = cur_head;
+        if !self.checked_out && fs::symlink_metadata(&self.worktree_path).is_ok() {
+            Self::ensure_checkout_locked(self.opened, self.env)?;
+            self.checked_out = true;
+        }
+
+        let n = self.next_task_number_at(cur_head)?;
+        let id = format_id(&self.config.prefix, n);
+        let filename = task_filename(&id, title);
+        let content = format_new_task(&id, title, topic, &self.config.default_target_branch, body);
+        let _ = parse_task_record(&content, &id, &filename)?;
+        let msg = format!("chore: create {id}");
+
+        self.commit_spec_locked(
+            CommitSpec {
+                upserts: vec![UpsertItem {
+                    path: &filename,
+                    bytes: content.as_bytes(),
+                    mode: 0o100644,
+                    blob_id: None,
+                    create_only: true,
+                }],
+                deletes: Vec::new(),
+                message: &msg,
+                require_exact_head: true,
+                bootstrap_checkout,
+                rename: None,
+                moves: Vec::new(),
+            },
+            sig_env,
+        )?;
+        Ok((n, id, self.worktree_path.join(&filename)))
+    }
+
+    /// List committed artifact filenames under `storage/<ID>/`, propagating
+    /// non-NotFound tree errors (such as file obstructions or invalid UTF-8).
     pub fn artifacts(&self, task: &Task) -> Result<Vec<String>, String> {
         let dir = task.artifact_directory();
-        match tree_at(self.opened, self.head_id, Some(&dir)) {
-            Ok(entries) => {
+        match tree_at_optional(self.opened, self.head_id, Some(&dir))? {
+            Some(entries) => {
                 let mut names: Vec<String> = entries.into_iter().map(|e| e.name).collect();
                 names.sort();
                 Ok(names)
             }
-            Err(_) => Ok(Vec::new()),
+            None => Ok(Vec::new()),
         }
     }
 
@@ -1106,14 +1387,126 @@ impl<'a> TaskStore<'a> {
         let lock_path = repo_state_dir(&self.opened.common_dir).join("metadata.lock");
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
+        let items = upserts
+            .iter()
+            .map(|&(path, bytes)| UpsertItem {
+                path,
+                bytes,
+                mode: 0o100644,
+                blob_id: None,
+                create_only: false,
+            })
+            .collect();
+        self.commit_spec_locked(
+            CommitSpec {
+                upserts: items,
+                deletes: deletes.to_vec(),
+                message,
+                require_exact_head: false,
+                bootstrap_checkout: false,
+                rename: None,
+                moves: Vec::new(),
+            },
+            sig_env,
+        )
+    }
 
-        // Re-read fresh head under lock. If `refs/heads/tasks` moved concurrently
-        // (e.g., parallel workers updating disjoint tasks), allow advancing only
-        // if none of our touched paths changed between `self.head_id` and `cur_head`.
+    /// Commit an in-place task file update, bootstrapping the `tasks/` checkout
+    /// first if the store is prospective.
+    pub fn commit_task_update(
+        &mut self,
+        rel: &str,
+        bytes: &[u8],
+        message: &str,
+        sig_env: &SignatureEnv,
+    ) -> Result<gix::ObjectId, String> {
+        let lock_path = repo_state_dir(&self.opened.common_dir).join("metadata.lock");
+        let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
+            .map_err(|e| e.to_string())?;
+        self.commit_spec_locked(
+            CommitSpec {
+                upserts: vec![UpsertItem {
+                    path: rel,
+                    bytes,
+                    mode: 0o100644,
+                    blob_id: None,
+                    create_only: false,
+                }],
+                deletes: Vec::new(),
+                message,
+                require_exact_head: false,
+                bootstrap_checkout: true,
+                rename: None,
+                moves: Vec::new(),
+            },
+            sig_env,
+        )
+    }
+
+    /// Atomically rename a task file and update its contents in a single
+    /// metadata commit, checking for APFS case-insensitive collisions, hard
+    /// links, index duplicates, and filter safety before committing.
+    pub fn rename_task(
+        &mut self,
+        task: &Task,
+        new_rel: &str,
+        new_content: &[u8],
+        message: &str,
+        sig_env: &SignatureEnv,
+    ) -> Result<PathBuf, String> {
+        let old_rel = self.relative_path(task);
+        if old_rel == new_rel {
+            return Err(format!("invalid task rename: {old_rel:?} -> {new_rel:?}"));
+        }
+        let lock_path = repo_state_dir(&self.opened.common_dir).join("metadata.lock");
+        let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
+            .map_err(|e| e.to_string())?;
+        self.commit_spec_locked(
+            CommitSpec {
+                upserts: vec![UpsertItem {
+                    path: new_rel,
+                    bytes: new_content,
+                    mode: 0o100644,
+                    blob_id: None,
+                    create_only: false,
+                }],
+                deletes: vec![&old_rel],
+                message,
+                require_exact_head: false,
+                bootstrap_checkout: true,
+                rename: Some(RenameCheck {
+                    number: task.number,
+                    source: &old_rel,
+                    destination: new_rel,
+                }),
+                moves: Vec::new(),
+            },
+            sig_env,
+        )?;
+        Ok(self.worktree_path.join(new_rel))
+    }
+
+    fn commit_spec_locked(
+        &mut self,
+        mut spec: CommitSpec<'_>,
+        sig_env: &SignatureEnv,
+    ) -> Result<gix::ObjectId, String> {
+        // 1. Validate all literal paths before touching anything.
+        for u in &spec.upserts {
+            validate_worktree_rel_path(u.path.as_bytes())?;
+        }
+        for &del in &spec.deletes {
+            validate_worktree_rel_path(del.as_bytes())?;
+        }
+
+        // 2. Re-read fresh head under metadata.lock.
         let cur_head = reference_exact(self.opened, BRANCH)?
             .id
             .ok_or_else(|| "refs/heads/tasks is symbolic".to_string())?;
         if cur_head != self.head_id {
+            if spec.require_exact_head {
+                return Err("tasks ref differs from caller expectation".to_string());
+            }
             let old_tree = self
                 .opened
                 .repo
@@ -1130,10 +1523,11 @@ impl<'a> TaskStore<'a> {
                 .tree_id()
                 .map_err(|e| format!("read current tasks tree: {e}"))?
                 .detach();
-            for rel in upserts
+            for rel in spec
+                .upserts
                 .iter()
-                .map(|(p, _)| *p)
-                .chain(deletes.iter().copied())
+                .map(|u| u.path)
+                .chain(spec.deletes.iter().copied())
             {
                 let prev_entry = lookup_entry_in_tree(self.opened, old_tree, rel)?;
                 let cur_entry = lookup_entry_in_tree(self.opened, cur_tree, rel)?;
@@ -1146,9 +1540,82 @@ impl<'a> TaskStore<'a> {
             self.head_id = cur_head;
         }
 
-        // Preflight checked-out `tasks` worktree before mutating refs so we never
-        // overwrite manual uncommitted edits in `tasks/`.
-        let wt_opened = if self.checked_out {
+        let base_tree = self
+            .opened
+            .repo
+            .find_commit(cur_head)
+            .map_err(|e| format!("read tasks head: {e}"))?
+            .tree_id()
+            .map_err(|e| format!("read tasks tree: {e}"))?
+            .detach();
+
+        // 3. Populate preserved committed blob OID + mode for archive/unarchive moves.
+        if !spec.moves.is_empty() {
+            for (idx, (_, src, dst, _)) in spec.moves.iter().enumerate() {
+                if lookup_entry_in_tree(self.opened, base_tree, dst)?.is_some() {
+                    return Err(format!(
+                        "archive move destination path already committed: {dst}"
+                    ));
+                }
+                let Some((src_mode, src_oid)) = lookup_entry_in_tree(self.opened, base_tree, src)?
+                else {
+                    return Err(format!("archive source is not committed: {src}"));
+                };
+                if src_mode != 0o100644 && src_mode != 0o100755 {
+                    return Err(format!("task must be a regular file: {src}"));
+                }
+                if let Some(u) = spec.upserts.get_mut(idx) {
+                    u.mode = src_mode;
+                    u.blob_id = Some(src_oid);
+                }
+            }
+        }
+
+        // 4. Preflight committed tree parent obstructions and create_only collisions.
+        for u in &spec.upserts {
+            preflight_tree_parents(self.opened, base_tree, u.path)?;
+            if u.create_only && lookup_entry_in_tree(self.opened, base_tree, u.path)?.is_some() {
+                return Err(format!("path already committed: {}", u.path));
+            }
+        }
+        if let Some(ref ren) = spec.rename {
+            if lookup_entry_in_tree(self.opened, base_tree, ren.destination)?.is_some() {
+                return Err(format!(
+                    "destination path already committed: {}",
+                    ren.destination
+                ));
+            }
+        }
+
+        // 5. If prospective, validate prospective filter attributes BEFORE bootstrapping
+        //    `tasks/` (so a filter refusal never materializes `tasks/`).
+        if !self.checked_out {
+            let prospective_records =
+                prospective_worktree_config(self.opened, self.env, "tasks", Some(BRANCH))?;
+            let prospective_index = self
+                .opened
+                .repo
+                .index_from_tree(&base_tree)
+                .map_err(|e| format!("read prospective tasks tree index: {e}"))?;
+            let _ = validate_mutation_filters(
+                &self.opened.repo,
+                &prospective_records,
+                &prospective_index,
+                AttrSource::IdMapping,
+                &spec.upserts,
+                &spec.deletes,
+                &spec.moves,
+            )?;
+            if spec.bootstrap_checkout {
+                Self::ensure_checkout_locked(self.opened, self.env)?;
+                self.checked_out = true;
+            }
+        }
+
+        // 6. Preflight checked-out `tasks/` worktree (filters, cleanliness, index
+        //    obstructions, parent symlinks, APFS rename collisions, move duplicates).
+        let mut rename_alias: Option<FileIdentity> = None;
+        let (wt_opened, cleaned_blobs) = if self.checked_out {
             let wt = open_fail_closed(&self.worktree_path, self.env, &OpenHooks::default())
                 .map_err(|e| {
                     format!("open tasks worktree {}: {e}", self.worktree_path.display())
@@ -1161,10 +1628,200 @@ impl<'a> TaskStore<'a> {
                 ));
             }
             require_idle(&wt, None)?;
-            let selected: Vec<&str> = upserts
+            validate_index_format_file(&wt.repo.index_path())?;
+            let index = wt
+                .repo
+                .open_index()
+                .map_err(|e| format!("open tasks index: {e}"))?;
+
+            // Evaluate `.gitattributes` filter/encoding rules for ALL touched paths
+            // (including newly added upserts not yet in the index!).
+            let cleaned = validate_mutation_filters(
+                &wt.repo,
+                &wt.effective_records,
+                &index,
+                AttrSource::WorktreeThenIdMapping,
+                &spec.upserts,
+                &spec.deletes,
+                &spec.moves,
+            )?;
+
+            // Refuse safety-hiding index flags on any touched path.
+            for rel in spec
+                .upserts
                 .iter()
-                .map(|(p, _)| *p)
-                .chain(deletes.iter().copied())
+                .map(|u| u.path)
+                .chain(spec.deletes.iter().copied())
+            {
+                if let Some(entry) = index.entry_by_path(rel.into()) {
+                    if entry.stage() != gix::index::entry::Stage::Unconflicted
+                        || entry.flags.intersects(
+                            IndexFlags::ASSUME_VALID
+                                | IndexFlags::SKIP_WORKTREE
+                                | IndexFlags::INTENT_TO_ADD,
+                        )
+                    {
+                        return Err(format!(
+                            "task index flags or conflict hide local state: {rel}"
+                        ));
+                    }
+                }
+            }
+
+            // Preflight parent directories on disk (symlink_metadata) + index obstructions
+            // BEFORE status scan and BEFORE committing `refs/heads/tasks`.
+            for u in &spec.upserts {
+                preflight_worktree_parents(&self.worktree_path, u.path)?;
+                if let Some(obs) = find_index_obstruction(&index, u.path, u.create_only) {
+                    return Err(format!("path is obstructed in the task index: {obs}"));
+                }
+                if u.create_only {
+                    let full = self.worktree_path.join(u.path);
+                    match fs::symlink_metadata(&full) {
+                        Ok(_) => {
+                            return Err(format!(
+                                "path already exists; preserve it before retrying: {}",
+                                u.path
+                            ));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(format!("inspect {}: {e}", full.display())),
+                    }
+                } else if spec.rename.as_ref().is_none_or(|r| r.destination != u.path) {
+                    let full = self.worktree_path.join(u.path);
+                    match fs::symlink_metadata(&full) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                                return Err(format!(
+                                    "path must be a regular file: {}",
+                                    full.display()
+                                ));
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(format!("inspect {}: {e}", full.display())),
+                    }
+                }
+            }
+
+            // Rename preflight: index duplicates + APFS case-insensitive collision check.
+            if let Some(ref ren) = spec.rename {
+                let fresh = self.read(ren.number)?;
+                if self.relative_path(&fresh) != ren.source {
+                    return Err(format!("{} moved during edit planning; retry", fresh.id()));
+                }
+                check_index_ticket_duplicates(&index, &self.config.prefix, ren.number, ren.source)?;
+                if let Some(obs) = find_index_obstruction(&index, ren.destination, true) {
+                    return Err(format!(
+                        "destination path is obstructed in the task index: {obs}"
+                    ));
+                }
+                let src_full = self.worktree_path.join(ren.source);
+                let src_meta = fs::symlink_metadata(&src_full)
+                    .map_err(|e| format!("inspect {}: {e}", src_full.display()))?;
+                if src_meta.file_type().is_symlink() || !src_meta.file_type().is_file() {
+                    return Err(format!(
+                        "task must be a regular file: {}",
+                        src_full.display()
+                    ));
+                }
+                let src_id = FileIdentity::from_metadata(&src_meta);
+                let dst_full = self.worktree_path.join(ren.destination);
+                match fs::symlink_metadata(&dst_full) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("inspect {}: {e}", dst_full.display())),
+                    Ok(dst_meta) => {
+                        if FileIdentity::from_metadata(&dst_meta) != src_id {
+                            return Err(format!(
+                                "destination path already exists; preserve it before retrying: {}",
+                                ren.destination
+                            ));
+                        }
+                        // Same (dev, ino): distinguish a true filesystem alias (e.g. APFS
+                        // case-only rename) from a distinct literal hard link via read_dir.
+                        let parent_dir = dst_full.parent().unwrap_or(self.worktree_path.as_path());
+                        let src_base = ren.source.rsplit('/').next().unwrap_or(ren.source);
+                        let dst_base = ren
+                            .destination
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(ren.destination);
+                        let mut found_src = false;
+                        let rd = fs::read_dir(parent_dir)
+                            .map_err(|e| format!("read directory {}: {e}", parent_dir.display()))?;
+                        for item in rd {
+                            let item = item.map_err(|e| {
+                                format!("read directory {}: {e}", parent_dir.display())
+                            })?;
+                            let fname = item.file_name();
+                            if fname.as_bytes() == dst_base.as_bytes() {
+                                return Err(format!(
+                                    "destination path already exists; preserve it before retrying: {}",
+                                    ren.destination
+                                ));
+                            }
+                            if fname.as_bytes() == src_base.as_bytes() {
+                                found_src = true;
+                            }
+                        }
+                        if !found_src {
+                            return Err(format!(
+                                "{} changed during edit planning; retry",
+                                ren.source
+                            ));
+                        }
+                        // If source has multiple hard links (nlink > 1), dst_full could
+                        // have resolved via case/Unicode folding to a DIFFERENT hard link
+                        // in parent_dir (e.g. `apfs-1 gamma.md`) rather than `src_base`.
+                        // Probe whether `src_base` and `dst_base` genuinely alias on this FS.
+                        if src_meta.nlink() > 1 {
+                            let probe_parent = match (
+                                fs::symlink_metadata(parent_dir),
+                                fs::symlink_metadata(&wt.git_dir),
+                            ) {
+                                (Ok(p), Ok(g))
+                                    if FileIdentity::from_metadata(&p).dev
+                                        == FileIdentity::from_metadata(&g).dev =>
+                                {
+                                    wt.git_dir.as_path()
+                                }
+                                _ => parent_dir,
+                            };
+                            if !filenames_alias_on_fs(probe_parent, src_base, dst_base)? {
+                                return Err(format!(
+                                    "destination path already exists; preserve it before retrying: {}",
+                                    ren.destination
+                                ));
+                            }
+                        }
+                        rename_alias = Some(src_id);
+                    }
+                }
+            }
+
+            // Archive/unarchive move preflight: worktree & index duplicate-ticket checks.
+            for &(number, ref src, _, archive) in &spec.moves {
+                let fresh = self.read(number)?;
+                if self.relative_path(&fresh) != *src {
+                    return Err(format!(
+                        "{} moved during archive planning; retry",
+                        fresh.id()
+                    ));
+                }
+                if fresh.archived == archive {
+                    if archive {
+                        return Err(format!("{} is already archived", fresh.id()));
+                    }
+                    return Err(format!("{} is not archived", fresh.id()));
+                }
+                check_index_ticket_duplicates(&index, &self.config.prefix, number, src)?;
+            }
+
+            let selected: Vec<&str> = spec
+                .upserts
+                .iter()
+                .map(|u| u.path)
+                .chain(spec.deletes.iter().copied())
                 .collect();
             let (changes, audit) = status_and_index_audit(&wt, false, Some(&selected))?;
             if audit.has_conflicts || !changes.is_empty() {
@@ -1173,37 +1830,48 @@ impl<'a> TaskStore<'a> {
                     self.worktree_path.display()
                 ));
             }
-            Some(wt)
+            (Some(wt), cleaned)
         } else {
-            None
+            let prospective_records =
+                prospective_worktree_config(self.opened, self.env, "tasks", Some(BRANCH))?;
+            let prospective_index = self
+                .opened
+                .repo
+                .index_from_tree(&base_tree)
+                .map_err(|e| format!("read prospective tasks tree index: {e}"))?;
+            let cleaned = validate_mutation_filters(
+                &self.opened.repo,
+                &prospective_records,
+                &prospective_index,
+                AttrSource::IdMapping,
+                &spec.upserts,
+                &spec.deletes,
+                &spec.moves,
+            )?;
+            (None, cleaned)
         };
 
-        let base_tree = self
-            .opened
-            .repo
-            .find_commit(cur_head)
-            .map_err(|e| format!("read tasks head: {e}"))?
-            .tree_id()
-            .map_err(|e| format!("read tasks tree: {e}"))?
-            .detach();
-
-        let mut edits = Vec::with_capacity(upserts.len() + deletes.len());
-        for &del in deletes {
+        // 7. Build tree edits (writing blobs only after all preflight checks pass).
+        let mut edits = Vec::with_capacity(spec.upserts.len() + spec.deletes.len());
+        for &del in &spec.deletes {
             edits.push(TreeEdit {
                 path: del.to_owned(),
                 entry: None,
             });
         }
-        for &(rel, bytes) in upserts {
-            let blob_id = self
-                .opened
-                .repo
-                .write_blob(bytes)
-                .map_err(|e| format!("write blob for {rel}: {e}"))?
-                .detach();
+        for (u, cleaned) in spec.upserts.iter().zip(cleaned_blobs.iter()) {
+            let blob_id = match u.blob_id {
+                Some(id) => id,
+                None => self
+                    .opened
+                    .repo
+                    .write_blob(cleaned)
+                    .map_err(|e| format!("write blob for {}: {e}", u.path))?
+                    .detach(),
+            };
             edits.push(TreeEdit {
-                path: rel.to_owned(),
-                entry: Some((blob_id, 0o100644)),
+                path: u.path.to_owned(),
+                entry: Some((blob_id, u.mode)),
             });
         }
         let new_tree = edit_tree(self.opened, Some(base_tree), &edits)?;
@@ -1212,10 +1880,10 @@ impl<'a> TaskStore<'a> {
         }
 
         let sigs = branch_signatures(self.opened, self.env, BRANCH, sig_env)?;
-        let commit_msg = if message.ends_with('\n') {
-            message.to_owned()
+        let commit_msg = if spec.message.ends_with('\n') {
+            spec.message.to_owned()
         } else {
-            format!("{message}\n")
+            format!("{}\n", spec.message)
         };
         let commit_id = create_tasks_commit(
             self.opened,
@@ -1235,41 +1903,73 @@ impl<'a> TaskStore<'a> {
             Some(commit_id),
             &expected,
             Some(sigs.committer),
-            message,
+            spec.message,
         )
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         self.head_id = commit_id;
 
-        // Mirror changes to the verified checked-out `tasks` worktree (updating only
-        // touched entries in the index so unrelated staged/unstaged edits stay intact!).
+        // 8. Mirror changes to the verified checked-out `tasks` worktree (updating
+        //    only touched entries in the index so unrelated edits stay intact!).
         if let Some(wt) = wt_opened {
-            self.sync_checked_out_worktree(&wt, new_tree, upserts, deletes)?;
+            self.sync_checked_out_worktree_spec(
+                &wt,
+                new_tree,
+                &spec.upserts,
+                &spec.deletes,
+                spec.rename.as_ref().zip(rename_alias),
+            )?;
         }
         Ok(commit_id)
     }
 
-    fn sync_checked_out_worktree(
+    fn sync_checked_out_worktree_spec(
         &self,
         wt_opened: &OpenedRepository,
         new_tree: gix::ObjectId,
-        upserts: &[(&str, &[u8])],
+        upserts: &[UpsertItem<'_>],
         deletes: &[&str],
+        alias_rename: Option<(&RenameCheck<'_>, FileIdentity)>,
     ) -> Result<(), String> {
         validate_index_format_file(&wt_opened.repo.index_path())?;
-        for &del in deletes {
-            let full = self.worktree_path.join(del);
-            if fs::symlink_metadata(&full).is_ok() {
-                fs::remove_file(&full).map_err(|e| format!("remove {del}: {e}"))?;
+        if let Some((ren, expected_src_id)) = alias_rename {
+            let u = &upserts[0];
+            install_alias_rename(
+                &self.worktree_path,
+                ren.source,
+                ren.destination,
+                u.bytes,
+                u.mode,
+                expected_src_id,
+            )?;
+        } else {
+            for &del in deletes {
+                let _ = remove_worktree_entry(&self.worktree_path, del.as_bytes())?;
             }
-        }
-        for &(rel, bytes) in upserts {
-            let full = self.worktree_path.join(rel);
-            if let Some(parent) = full.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("create task worktree dir {}: {e}", parent.display()))?;
+            for u in upserts {
+                let perm = if u.mode == 0o100755 {
+                    Some(0o755)
+                } else {
+                    None
+                };
+                if u.create_only {
+                    write_worktree_file(
+                        &self.worktree_path,
+                        u.path.as_bytes(),
+                        u.bytes,
+                        false,
+                        perm,
+                    )?;
+                } else {
+                    ensure_worktree_parent_dirs(&self.worktree_path, u.path)?;
+                    let full = self.worktree_path.join(u.path);
+                    atomic_write(&full, u.bytes)?;
+                    if let Some(mode) = perm {
+                        fs::set_permissions(&full, fs::Permissions::from_mode(mode))
+                            .map_err(|e| format!("chmod {}: {e}", u.path))?;
+                    }
+                }
             }
-            atomic_write(&full, bytes)?;
         }
         let target_index = wt_opened
             .repo
@@ -1279,20 +1979,20 @@ impl<'a> TaskStore<'a> {
             .repo
             .open_index()
             .map_err(|e| format!("open tasks index: {e}"))?;
-        let touched: std::collections::HashSet<&[u8]> = upserts
+        let touched: HashSet<&[u8]> = upserts
             .iter()
-            .map(|(p, _)| p.as_bytes())
+            .map(|u| u.path.as_bytes())
             .chain(deletes.iter().map(|p| p.as_bytes()))
             .collect();
         current.remove_entries(|_, path, _| touched.contains(&path.as_bytes()));
-        for &(rel, _) in upserts {
-            if let Some(entry) = target_index.entry_by_path(rel.into()) {
+        for u in upserts {
+            if let Some(entry) = target_index.entry_by_path(u.path.into()) {
                 current.dangerously_push_entry(
                     gix::index::entry::Stat::default(),
                     entry.id,
                     gix::index::entry::Flags::empty(),
                     entry.mode,
-                    rel.into(),
+                    u.path.into(),
                 );
             }
         }
@@ -1303,6 +2003,148 @@ impl<'a> TaskStore<'a> {
         Ok(())
     }
 
+    /// Scan unarchived candidates for `tasks archive --query`, ensuring that no
+    /// committed root task is missing from the checked-out `tasks/` worktree.
+    pub fn scan_archive_candidates(&self) -> Result<Vec<Task>, String> {
+        let tasks = self.scan(false, false)?;
+        if !self.checked_out {
+            return Ok(tasks);
+        }
+        let present: HashSet<String> = tasks.iter().map(|t| self.relative_path(t)).collect();
+        for entry in tree_at(self.opened, self.head_id, None)? {
+            if let Some((pref, _, _)) = parse_ticket_base(&entry.name) {
+                if pref == self.config.prefix && !present.contains(&entry.name) {
+                    return Err(format!(
+                        "{} is missing from the shared checkout; restore it before retrying",
+                        entry.name
+                    ));
+                }
+            }
+        }
+        Ok(tasks)
+    }
+
+    /// Verify all query-selected archive candidates are committed and unchanged
+    /// before prompting the user for confirmation.
+    pub fn plan_archive(
+        &self,
+        selected: &[Task],
+        updates: &HashMap<usize, i64>,
+    ) -> Result<ArchivePlan, String> {
+        let head_tree = self
+            .opened
+            .repo
+            .find_commit(self.head_id)
+            .map_err(|e| format!("read tasks head: {e}"))?
+            .tree_id()
+            .map_err(|e| format!("read tasks tree: {e}"))?
+            .detach();
+        let mut tickets = Vec::with_capacity(selected.len());
+        for task in selected {
+            let rel = self.relative_path(task);
+            let Some(entry) = lookup_entry_in_tree(self.opened, head_tree, &rel)? else {
+                return Err(format!(
+                    "{}: cannot preview an uncommitted or missing archive source",
+                    task.id()
+                ));
+            };
+            let current = self.read(task.number)?;
+            if current.archived {
+                return Err(format!("{} is already archived", task.id()));
+            }
+            if current.path != task.path {
+                return Err(format!(
+                    "{} changed since archive selection; retry",
+                    task.id()
+                ));
+            }
+            tickets.push(PlannedArchiveTicket {
+                task: current,
+                entry,
+                updated_unix: updates.get(&task.number).copied(),
+            });
+        }
+        let cur_head = reference_exact(self.opened, BRANCH)?.id;
+        if cur_head != Some(self.head_id) {
+            return Err("tasks changed during archive preview; retry".to_string());
+        }
+        Ok(ArchivePlan {
+            head_id: self.head_id,
+            tickets,
+        })
+    }
+
+    /// Revalidate a confirmed `ArchivePlan` under `metadata.lock` and archive
+    /// all planned tasks in a single atomic commit (`chore: archive <N> selected tasks`).
+    pub fn archive_planned_tasks(
+        &mut self,
+        plan: &ArchivePlan,
+        sig_env: &SignatureEnv,
+    ) -> Result<Vec<Task>, String> {
+        if plan.tickets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lock_path = repo_state_dir(&self.opened.common_dir).join("metadata.lock");
+        let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
+            .map_err(|e| e.to_string())?;
+
+        let cur_head = reference_exact(self.opened, BRANCH)?
+            .id
+            .ok_or_else(|| "refs/heads/tasks is symbolic".to_string())?;
+        self.head_id = cur_head;
+        let cur_tree = self
+            .opened
+            .repo
+            .find_commit(cur_head)
+            .map_err(|e| format!("read tasks head: {e}"))?
+            .tree_id()
+            .map_err(|e| format!("read tasks tree: {e}"))?
+            .detach();
+
+        let mut selected = Vec::with_capacity(plan.tickets.len());
+        let mut need_history = Vec::new();
+        for planned in &plan.tickets {
+            let current = self.read(planned.task.number)?;
+            if current.archived
+                || current.path != planned.task.path
+                || current.content != planned.task.content
+            {
+                return Err(format!(
+                    "{} changed since archive selection; retry",
+                    planned.task.id()
+                ));
+            }
+            let rel = self.relative_path(&current);
+            let entry = lookup_entry_in_tree(self.opened, cur_tree, &rel)?;
+            if entry != Some(planned.entry) {
+                return Err(format!(
+                    "{} changed since archive selection; retry",
+                    planned.task.id()
+                ));
+            }
+            if planned.updated_unix.is_some() {
+                need_history.push(current.number);
+            }
+            selected.push(current);
+        }
+        if !need_history.is_empty() {
+            let latest = self.task_history(cur_head).last_updates(&need_history)?;
+            for planned in &plan.tickets {
+                if let Some(want_ts) = planned.updated_unix {
+                    let got_ts = latest.get(&planned.task.number).map(|u| u.unix_secs);
+                    if got_ts != Some(want_ts) {
+                        return Err(format!(
+                            "{} changed since archive selection; retry",
+                            planned.task.id()
+                        ));
+                    }
+                }
+            }
+        }
+        let msg = format!("chore: archive {} selected tasks", selected.len());
+        self.move_selected_locked(selected, true, &msg, sig_env)
+    }
+
     /// Archive or unarchive one or more task numbers in a single atomic commit.
     pub fn move_tasks(
         &mut self,
@@ -1310,41 +2152,89 @@ impl<'a> TaskStore<'a> {
         archive: bool,
         sig_env: &SignatureEnv,
     ) -> Result<Vec<Task>, String> {
-        let mut upserts: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut deletes: Vec<String> = Vec::new();
-        let mut moved: Vec<Task> = Vec::new();
+        if numbers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lock_path = repo_state_dir(&self.opened.common_dir).join("metadata.lock");
+        let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
+            .map_err(|e| e.to_string())?;
 
+        let cur_head = reference_exact(self.opened, BRANCH)?
+            .id
+            .ok_or_else(|| "refs/heads/tasks is symbolic".to_string())?;
+        self.head_id = cur_head;
+
+        let mut selected = Vec::with_capacity(numbers.len());
         for &n in numbers {
-            let mut t = self.read(n)?;
+            let t = self.read(n)?;
             if archive && t.archived {
                 return Err(format!("{} is already archived", t.id()));
             }
             if !archive && !t.archived {
                 return Err(format!("{} is not archived", t.id()));
             }
+            selected.push(t);
+        }
+        let action = if archive { "archive" } else { "unarchive" };
+        let msg = if selected.len() == 1 {
+            format!("chore: {action} {}", selected[0].id())
+        } else {
+            format!("chore: {action} {} selected tasks", selected.len())
+        };
+        self.move_selected_locked(selected, archive, &msg, sig_env)
+    }
+
+    fn move_selected_locked(
+        &mut self,
+        selected: Vec<Task>,
+        archive: bool,
+        message: &str,
+        sig_env: &SignatureEnv,
+    ) -> Result<Vec<Task>, String> {
+        let mut upserts_owned: Vec<(String, Vec<u8>)> = Vec::with_capacity(selected.len());
+        let mut deletes_owned: Vec<String> = Vec::with_capacity(selected.len());
+        let mut moves: Vec<(usize, String, String, bool)> = Vec::with_capacity(selected.len());
+        let mut moved: Vec<Task> = Vec::with_capacity(selected.len());
+
+        for mut t in selected {
             let src = self.relative_path(&t);
             let base = src.rsplit('/').next().unwrap_or(&src).to_owned();
             let dst = if archive {
-                format!("{}/{base}", archive_bucket(n))
+                format!("{}/{base}", archive_bucket(t.number))
             } else {
                 base
             };
-            deletes.push(src);
-            upserts.push((dst.clone(), t.content.as_bytes().to_vec()));
+            deletes_owned.push(src.clone());
+            upserts_owned.push((dst.clone(), t.content.as_bytes().to_vec()));
+            moves.push((t.number, src, dst.clone(), archive));
             t.archived = archive;
             t.path = self.worktree_path.join(&dst).to_string_lossy().into_owned();
             moved.push(t);
         }
 
-        let action = if archive { "archive" } else { "unarchive" };
-        let ids: Vec<String> = moved.iter().map(Task::id).collect();
-        let msg = format!("chore: {action} {}", ids.join(", "));
-        let up_refs: Vec<(&str, &[u8])> = upserts
+        let upsert_items: Vec<UpsertItem<'_>> = upserts_owned
             .iter()
-            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .map(|(p, b)| UpsertItem {
+                path: p.as_str(),
+                bytes: b.as_slice(),
+                mode: 0o100644,
+                blob_id: None,
+                create_only: true,
+            })
             .collect();
-        let del_refs: Vec<&str> = deletes.iter().map(String::as_str).collect();
-        self.commit_changes(&up_refs, &del_refs, &msg, sig_env)?;
+        let del_refs: Vec<&str> = deletes_owned.iter().map(String::as_str).collect();
+        self.commit_spec_locked(
+            CommitSpec {
+                upserts: upsert_items,
+                deletes: del_refs,
+                message,
+                require_exact_head: true,
+                bootstrap_checkout: true,
+                rename: None,
+                moves,
+            },
+            sig_env,
+        )?;
         Ok(moved)
     }
 
@@ -1355,13 +2245,17 @@ impl<'a> TaskStore<'a> {
         files: &[(String, Vec<u8>)],
         sig_env: &SignatureEnv,
     ) -> Result<Vec<String>, String> {
-        let existing = self.artifacts(task)?;
+        if task.archived {
+            return Err(format!(
+                "{} is archived; run 'tasks unarchive {}' first",
+                task.id(),
+                task.id()
+            ));
+        }
         let dir = task.artifact_directory();
-        let mut upserts: Vec<(String, &[u8])> = Vec::new();
-        let mut stored_paths = Vec::new();
-        let mut seen = std::collections::HashSet::with_capacity(files.len());
-
-        for (name, data) in files {
+        let mut seen = HashSet::with_capacity(files.len());
+        let mut stored_paths = Vec::with_capacity(files.len());
+        for (name, _) in files {
             if !valid_artifact_name(name) {
                 return Err(format!("invalid artifact name {name:?}"));
             }
@@ -1371,21 +2265,606 @@ impl<'a> TaskStore<'a> {
                     task.id()
                 ));
             }
+            stored_paths.push(format!("{dir}/{name}"));
+        }
+
+        let lock_path = repo_state_dir(&self.opened.common_dir).join("metadata.lock");
+        let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
+            .map_err(|e| e.to_string())?;
+
+        // Enforce exact head + re-verify unarchived task existence under metadata.lock
+        // so a concurrent archive or deletion cannot be bypassed by storing artifacts.
+        let cur_head = reference_exact(self.opened, BRANCH)?
+            .id
+            .ok_or_else(|| "refs/heads/tasks is symbolic".to_string())?;
+        if cur_head != self.head_id {
+            return Err("tasks ref differs from caller expectation".to_string());
+        }
+        let fresh = self.read(task.number)?;
+        if fresh.archived {
+            return Err(format!(
+                "{} is archived; run 'tasks unarchive {}' first",
+                fresh.id(),
+                fresh.id()
+            ));
+        }
+
+        let existing = self.artifacts(&fresh)?;
+        for (name, _) in files {
             if existing.iter().any(|e| e == name) {
                 return Err(format!(
                     "artifact {name:?} already exists for {}",
                     task.id()
                 ));
             }
-            let rel = format!("{dir}/{name}");
-            stored_paths.push(rel.clone());
-            upserts.push((rel, data.as_slice()));
         }
-        let up_refs: Vec<(&str, &[u8])> = upserts.iter().map(|(p, b)| (p.as_str(), *b)).collect();
+
+        // Preflight committed tree & prospective filters BEFORE bootstrapping `tasks/`.
+        let base_tree = self
+            .opened
+            .repo
+            .find_commit(cur_head)
+            .map_err(|e| format!("read tasks head: {e}"))?
+            .tree_id()
+            .map_err(|e| format!("read tasks tree: {e}"))?
+            .detach();
+        for rel in &stored_paths {
+            preflight_tree_parents(self.opened, base_tree, rel)?;
+        }
+        let upsert_items: Vec<UpsertItem<'_>> = stored_paths
+            .iter()
+            .zip(files.iter())
+            .map(|(rel, (_, data))| UpsertItem {
+                path: rel.as_str(),
+                bytes: data.as_slice(),
+                mode: 0o100644,
+                blob_id: None,
+                create_only: true,
+            })
+            .collect();
+        if !self.checked_out {
+            let prospective_records =
+                prospective_worktree_config(self.opened, self.env, "tasks", Some(BRANCH))?;
+            let prospective_index = self
+                .opened
+                .repo
+                .index_from_tree(&base_tree)
+                .map_err(|e| format!("read prospective tasks tree index: {e}"))?;
+            let _ = validate_mutation_filters(
+                &self.opened.repo,
+                &prospective_records,
+                &prospective_index,
+                AttrSource::IdMapping,
+                &upsert_items,
+                &[],
+                &[],
+            )?;
+            Self::ensure_checkout_locked(self.opened, self.env)?;
+            self.checked_out = true;
+        }
+
+        // Preflight `storage/` and `storage/<ID>/` on disk and detect APFS
+        // case-insensitive collisions (both against existing files and intra-batch!).
+        preflight_worktree_parents(&self.worktree_path, &format!("{dir}/_"))?;
+        let artifact_dir_full = self.worktree_path.join(&dir);
+        if fs::symlink_metadata(&artifact_dir_full).is_ok() {
+            let mut existing_ids: Vec<(&str, FileIdentity)> = Vec::new();
+            for stored in &existing {
+                if let Ok(meta) = fs::symlink_metadata(artifact_dir_full.join(stored)) {
+                    existing_ids.push((stored.as_str(), FileIdentity::from_metadata(&meta)));
+                }
+            }
+            for (name, _) in files {
+                let target = artifact_dir_full.join(name);
+                match fs::symlink_metadata(&target) {
+                    Ok(meta) => {
+                        let id = FileIdentity::from_metadata(&meta);
+                        if let Some((stored, _)) = existing_ids.iter().find(|(_, eid)| *eid == id) {
+                            return Err(format!(
+                                "artifact {name:?} already exists for {} (collides with {stored:?})",
+                                task.id()
+                            ));
+                        }
+                        return Err(format!(
+                            "artifact path already exists; preserve it before retrying: {dir}/{name}"
+                        ));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("inspect {}: {e}", target.display())),
+                }
+            }
+        }
+        if files.len() > 1 {
+            let wt = open_fail_closed(&self.worktree_path, self.env, &OpenHooks::default())
+                .map_err(|e| {
+                    format!("open tasks worktree {}: {e}", self.worktree_path.display())
+                })?;
+            let probe_anchor = deepest_existing_real_dir(&self.worktree_path, &dir);
+            let probe_parent = match (
+                fs::symlink_metadata(&probe_anchor),
+                fs::symlink_metadata(&wt.git_dir),
+            ) {
+                (Ok(a), Ok(g))
+                    if FileIdentity::from_metadata(&a).dev
+                        == FileIdentity::from_metadata(&g).dev =>
+                {
+                    wt.git_dir.as_path()
+                }
+                _ => probe_anchor.as_path(),
+            };
+            check_intra_batch_filesystem_aliases(probe_parent, files, &task.id())?;
+        }
+
         let msg = format!("chore: store artifacts for {}", task.id());
-        self.commit_changes(&up_refs, &[], &msg, sig_env)?;
+        self.commit_spec_locked(
+            CommitSpec {
+                upserts: upsert_items,
+                deletes: Vec::new(),
+                message: &msg,
+                require_exact_head: true,
+                bootstrap_checkout: false,
+                rename: None,
+                moves: Vec::new(),
+            },
+            sig_env,
+        )?;
         Ok(stored_paths)
     }
+}
+
+fn preflight_tree_parents(
+    opened: &OpenedRepository,
+    base_tree: gix::ObjectId,
+    rel: &str,
+) -> Result<(), String> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() <= 1 {
+        return Ok(());
+    }
+    let mut prefix = String::new();
+    for &part in &parts[..parts.len() - 1] {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+        if let Some((mode, _)) = lookup_entry_in_tree(opened, base_tree, &prefix)? {
+            if mode != 0o040000 {
+                return Err(format!("directory is obstructed in tasks: {prefix}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn preflight_worktree_parents(root: &Path, rel: &str) -> Result<(), String> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() <= 1 {
+        return Ok(());
+    }
+    let mut cur = root.to_path_buf();
+    for &part in &parts[..parts.len() - 1] {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(format!("directory is obstructed: {}", cur.display()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(format!("inspect {}: {e}", cur.display())),
+        }
+    }
+    Ok(())
+}
+
+fn ensure_worktree_parent_dirs(root: &Path, rel: &str) -> Result<(), String> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() <= 1 {
+        return Ok(());
+    }
+    let mut cur = root.to_path_buf();
+    for &part in &parts[..parts.len() - 1] {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(format!("directory is obstructed: {}", cur.display()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)
+                    .map_err(|e| format!("create task worktree dir {}: {e}", cur.display()))?;
+            }
+            Err(e) => return Err(format!("inspect {}: {e}", cur.display())),
+        }
+    }
+    Ok(())
+}
+
+fn find_index_obstruction(
+    index: &gix::index::State,
+    rel: &str,
+    reject_exact: bool,
+) -> Option<String> {
+    let mut ancestors: Vec<String> = Vec::new();
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() > 1 {
+        let mut prefix = String::new();
+        for &part in &parts[..parts.len() - 1] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            ancestors.push(prefix.clone());
+        }
+    }
+    let child_prefix = format!("{rel}/");
+    for entry in index.entries() {
+        let p = entry.path(index).to_str_lossy();
+        if reject_exact && p == rel {
+            return Some(p.into_owned());
+        }
+        if p.starts_with(&child_prefix) {
+            return Some(p.into_owned());
+        }
+        if ancestors.iter().any(|a| a == p.as_ref()) {
+            return Some(p.into_owned());
+        }
+    }
+    None
+}
+
+fn check_index_ticket_duplicates(
+    index: &gix::index::State,
+    prefix: &str,
+    number: usize,
+    expected_source: &str,
+) -> Result<(), String> {
+    for entry in index.entries() {
+        let p = entry.path(index).to_str_lossy();
+        let base = p.rsplit('/').next().unwrap_or(&p);
+        if let Some((pref, n, _)) = parse_ticket_base(base) {
+            if pref == prefix
+                && n == number
+                && in_ticket_location(&p, n)
+                && p.as_ref() != expected_source
+            {
+                return Err(format!(
+                    "ambiguous {}: duplicate path in the task index: {p}",
+                    format_id(prefix, number)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_mutation_filters(
+    repo: &gix::Repository,
+    records: &[ConfigRecord],
+    index: &gix::index::State,
+    attr_source: AttrSource,
+    upserts: &[UpsertItem<'_>],
+    deletes: &[&str],
+    moves: &[(usize, String, String, bool)],
+) -> Result<Vec<Vec<u8>>, String> {
+    let ext_filters = configured_external_filters(records);
+    let filter_opts = safe_filter_options_from_records(records)?;
+    let mut attr_stack = repo
+        .attributes_only(index, attr_source)
+        .map_err(|e| format!("load attributes: {e}"))?
+        .detach();
+    let mut attr_outcome = attr_stack.selected_attribute_matches([
+        "filter",
+        "working-tree-encoding",
+        "text",
+        "eol",
+        "ident",
+    ]);
+    let mut pipeline =
+        gix_filter::Pipeline::new(Default::default(), repo.object_hash(), filter_opts);
+    let objects = &repo.objects;
+
+    let check_filter = |attr_stack: &mut gix::worktree::Stack,
+                        attr_outcome: &mut attrs::search::Outcome,
+                        rel: &str|
+     -> Result<(), String> {
+        let platform = attr_stack
+            .at_entry(
+                rel.as_bytes().as_bstr(),
+                Some(EntryKind::Blob.into()),
+                objects,
+            )
+            .map_err(|e| format!("read attributes for '{rel}': {e}"))?;
+        platform.matching_attributes(attr_outcome);
+        if let Some(m) = attr_outcome.iter_selected().next() {
+            if let attrs::StateRef::Value(v) = m.assignment.state {
+                let driver = v.as_bstr().to_str_lossy();
+                if let Some(ops) = ext_filters.get(driver.as_ref()) {
+                    if ops.contains("clean") || ops.contains("process") {
+                        return Err(format!(
+                            "path '{rel}' requires external filter '{driver}'; tasktool does not execute external filters"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    for &del in deletes {
+        check_filter(&mut attr_stack, &mut attr_outcome, del)?;
+    }
+
+    let mut cleaned_all = Vec::with_capacity(upserts.len());
+    for u in upserts {
+        check_filter(&mut attr_stack, &mut attr_outcome, u.path)?;
+        let cleaned =
+            clean_bytes_for_path(&mut pipeline, &mut attr_stack, objects, u.path, u.bytes)?;
+        if let Some(expected_oid) = u.blob_id {
+            let actual_oid =
+                gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, &cleaned)
+                    .map_err(|e| format!("hash cleaned blob for '{}': {e}", u.path))?;
+            if actual_oid != expected_oid {
+                return Err(format!(
+                    "{} would not preserve the committed task contents; check for local edits or conflicting Git attributes",
+                    u.path
+                ));
+            }
+        }
+        cleaned_all.push(cleaned);
+    }
+
+    for (idx, (_, src, _, _)) in moves.iter().enumerate() {
+        if let Some(u) = upserts.get(idx) {
+            if let Some(expected_oid) = u.blob_id {
+                let cleaned_src =
+                    clean_bytes_for_path(&mut pipeline, &mut attr_stack, objects, src, u.bytes)?;
+                let actual_oid = gix::objs::compute_hash(
+                    repo.object_hash(),
+                    gix::objs::Kind::Blob,
+                    &cleaned_src,
+                )
+                .map_err(|e| format!("hash cleaned blob for '{src}': {e}"))?;
+                if actual_oid != expected_oid {
+                    return Err(format!(
+                        "{src} would not preserve the committed task contents; check for local edits or conflicting Git attributes"
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(cleaned_all)
+}
+
+fn clean_bytes_for_path(
+    pipeline: &mut gix_filter::Pipeline,
+    attr_stack: &mut gix::worktree::Stack,
+    objects: &gix::OdbHandle,
+    rel: &str,
+    raw: &[u8],
+) -> Result<Vec<u8>, String> {
+    let outcome = pipeline
+        .convert_to_git(
+            std::io::Cursor::new(raw),
+            Path::new(rel),
+            &mut |p, out| {
+                if let Ok(e) = attr_stack.at_entry(p, Some(EntryKind::Blob.into()), objects) {
+                    e.matching_attributes(out);
+                }
+            },
+            &mut |_buf| Ok(None),
+        )
+        .map_err(|e| format!("clean filter/encoding preflight failed for '{rel}': {e}"))?;
+    match outcome {
+        gix_filter::pipeline::convert::ToGitOutcome::Unchanged(_) => Ok(raw.to_vec()),
+        gix_filter::pipeline::convert::ToGitOutcome::Buffer(b) => Ok(b.to_vec()),
+        gix_filter::pipeline::convert::ToGitOutcome::Process(mut stream) => {
+            let mut out = Vec::new();
+            stream
+                .read_to_end(&mut out)
+                .map_err(|e| format!("clean filter/encoding preflight failed for '{rel}': {e}"))?;
+            Ok(out)
+        }
+    }
+}
+
+fn literal_dir_entry_exists(dir: &Path, target: &str) -> Result<bool, String> {
+    let rd = fs::read_dir(dir).map_err(|e| format!("read directory {}: {e}", dir.display()))?;
+    for item in rd {
+        let item = item.map_err(|e| format!("read directory {}: {e}", dir.display()))?;
+        if item.file_name().as_bytes() == target.as_bytes() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn install_alias_rename(
+    root: &Path,
+    source: &str,
+    destination: &str,
+    content: &[u8],
+    mode: u32,
+    expected_src_id: FileIdentity,
+) -> Result<(), String> {
+    let src_full = root.join(source);
+    let dst_full = root.join(destination);
+    let parent_dir = dst_full.parent().unwrap_or(root);
+    let dst_base = destination.rsplit('/').next().unwrap_or(destination);
+
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    // 1. Write new contents to a unique temporary file in parent_dir and fsync.
+    let mut temp_path = None;
+    for attempt in 0u64..64 {
+        let candidate = parent_dir.join(format!(".task-rename-{pid}-{nanos}-{attempt}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(content).and_then(|()| f.sync_all()) {
+                    drop(f);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(format!("write rename temp {}: {e}", candidate.display()));
+                }
+                if mode == 0o100755 {
+                    let _ = f.set_permissions(fs::Permissions::from_mode(0o755));
+                }
+                temp_path = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create rename temp: {e}")),
+        }
+    }
+    let temp_path = temp_path
+        .ok_or_else(|| "create rename temp: failed to allocate unique filename".to_string())?;
+
+    // 2. Link a durable backup of source before vacating the aliased slot.
+    let mut backup_path = None;
+    for attempt in 0u64..64 {
+        let candidate = parent_dir.join(format!(".task-backup-{pid}-{nanos}-{attempt}"));
+        match fs::hard_link(&src_full, &candidate) {
+            Ok(()) => {
+                backup_path = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                let _ = fs::remove_file(&temp_path);
+                return Err(format!("create rename backup link: {e}"));
+            }
+        }
+    }
+    let backup_path = match backup_path {
+        Some(p) => p,
+        None => {
+            let _ = fs::remove_file(&temp_path);
+            return Err("could not reserve backup name for task rename".to_string());
+        }
+    };
+
+    // 3. Verify source inode, vacate source, install destination with exact casing.
+    let cur_src = fs::symlink_metadata(&src_full).map_err(|e| {
+        let _ = fs::remove_file(&temp_path);
+        let _ = fs::remove_file(&backup_path);
+        format!("inspect rename source {source}: {e}")
+    })?;
+    if FileIdentity::from_metadata(&cur_src) != expected_src_id {
+        let _ = fs::remove_file(&temp_path);
+        let _ = fs::remove_file(&backup_path);
+        return Err(format!("task rename source changed: {source}"));
+    }
+    if let Err(e) = fs::remove_file(&src_full) {
+        let _ = fs::remove_file(&temp_path);
+        let _ = fs::remove_file(&backup_path);
+        return Err(format!("remove rename source {source}: {e}"));
+    }
+    if let Err(e) = fs::hard_link(&temp_path, &dst_full) {
+        let _ = fs::hard_link(&backup_path, &src_full);
+        let _ = fs::remove_file(&temp_path);
+        let _ = fs::remove_file(&backup_path);
+        return Err(format!("install rename destination {destination}: {e}"));
+    }
+    let _ = fs::remove_file(&temp_path);
+
+    // 4. Verify literal destination casing on disk.
+    match literal_dir_entry_exists(parent_dir, dst_base) {
+        Ok(true) => {
+            let _ = fs::remove_file(&backup_path);
+            Ok(())
+        }
+        Ok(false) => {
+            let _ = fs::remove_file(&dst_full);
+            let _ = fs::hard_link(&backup_path, &src_full);
+            let _ = fs::remove_file(&backup_path);
+            Err(format!(
+                "filesystem did not preserve renamed filename case: {destination}"
+            ))
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&backup_path);
+            Err(e)
+        }
+    }
+}
+
+fn deepest_existing_real_dir(root: &Path, rel_dir: &str) -> PathBuf {
+    let mut cur = root.to_path_buf();
+    for part in rel_dir.split('/').filter(|p| !p.is_empty()) {
+        let next = cur.join(part);
+        match fs::symlink_metadata(&next) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => cur = next,
+            _ => break,
+        }
+    }
+    cur
+}
+
+fn filenames_alias_on_fs(probe_parent: &Path, a: &str, b: &str) -> Result<bool, String> {
+    struct ProbeDirGuard(PathBuf);
+    impl Drop for ProbeDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let probe_dir = create_private_temp_dir(probe_parent, ".tasks-alias-probe-")
+        .map_err(|e| format!("create filename alias probe dir: {e}"))?;
+    let _guard = ProbeDirGuard(probe_dir.clone());
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(probe_dir.join(a))
+        .map_err(|e| format!("probe filename {a:?}: {e}"))?;
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(probe_dir.join(b))
+    {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(true),
+        Err(e) => Err(format!("probe filename {b:?}: {e}")),
+    }
+}
+
+fn check_intra_batch_filesystem_aliases(
+    probe_parent: &Path,
+    files: &[(String, Vec<u8>)],
+    task_id: &str,
+) -> Result<(), String> {
+    struct ProbeDirGuard(PathBuf);
+    impl Drop for ProbeDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let probe_dir = create_private_temp_dir(probe_parent, ".tasks-alias-probe-")
+        .map_err(|e| format!("create artifact alias probe dir: {e}"))?;
+    let _guard = ProbeDirGuard(probe_dir.clone());
+    for (name, _) in files {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(probe_dir.join(name))
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(format!(
+                    "duplicate artifact name {name:?} in batch (filesystem alias) for {task_id}"
+                ));
+            }
+            Err(e) => return Err(format!("probe artifact filename {name:?}: {e}")),
+        }
+    }
+    Ok(())
 }
 
 fn create_tasks_commit(
@@ -1588,23 +3067,73 @@ pub fn verify_history_independence(
 
 /// Add `/tasks/` to `<common_dir>/info/exclude` when the tasks worktree sits
 /// inside the primary worktree, matching `bootstrap.go:ignoreCheckoutAt`.
+/// Validates `.git/info` via `symlink_metadata`, reads `exclude` via
+/// `O_NOFOLLOW | O_NONBLOCK` + regular-file check (propagating non-NotFound
+/// errors), matches exact `line == "/tasks/"` (stripping at most trailing `\r`),
+/// and appends via `O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK`
+/// + `fstat` regular check + `sync_all` to preserve existing mode and inode.
 pub fn ensure_tasks_excluded(common_dir: &std::path::Path) -> Result<(), String> {
     let info_dir = common_dir.join("info");
-    fs::create_dir_all(&info_dir).map_err(|e| format!("create info dir: {e}"))?;
+    if let Err(e) = fs::create_dir(&info_dir) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(format!("create info dir: {e}"));
+        }
+    }
+    let info_meta =
+        fs::symlink_metadata(&info_dir).map_err(|e| format!("inspect info dir: {e}"))?;
+    if info_meta.file_type().is_symlink() || !info_meta.file_type().is_dir() {
+        return Err("Git info directory must be a real directory".to_string());
+    }
+
     let exclude = info_dir.join("exclude");
-    let existing = fs::read_to_string(&exclude).unwrap_or_default();
-    if existing
-        .lines()
-        .any(|l| l.trim() == "/tasks/" || l.trim() == "/tasks" || l.trim() == "tasks/")
-    {
-        return Ok(());
+    let data = match open_regular_file(&exclude, true) {
+        Ok((mut file, _)) => {
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)
+                .map_err(|e| format!("read Git exclude {}: {e}", exclude.display()))?;
+            buf
+        }
+        Err(SafeFsError::NotFound) => Vec::new(),
+        Err(SafeFsError::NotRegularFile) => {
+            return Err(format!(
+                "Git exclude must be a regular file: {}",
+                exclude.display()
+            ));
+        }
+        Err(SafeFsError::TooLarge(limit)) => {
+            return Err(format!(
+                "read Git exclude {}: file exceeds maximum size of {limit} bytes",
+                exclude.display()
+            ));
+        }
+        Err(SafeFsError::Io(e)) => {
+            return Err(format!("read Git exclude {}: {e}", exclude.display()));
+        }
+    };
+
+    for line in data.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line == b"/tasks/" {
+            return Ok(());
+        }
     }
-    let mut next = existing;
-    if !next.is_empty() && !next.ends_with('\n') {
-        next.push('\n');
-    }
-    next.push_str("/tasks/\n");
-    atomic_write(&exclude, next.as_bytes())
+
+    let suffix = if !data.is_empty() && !data.ends_with(b"\n") {
+        "\n/tasks/\n"
+    } else {
+        "/tasks/\n"
+    };
+    let mut file = open_regular_append(&exclude, 0o644).map_err(|e| match e {
+        SafeFsError::NotRegularFile => {
+            format!("Git exclude must be a regular file: {}", exclude.display())
+        }
+        other => format!("open Git exclude {}: {other}", exclude.display()),
+    })?;
+    file.write_all(suffix.as_bytes())
+        .map_err(|e| format!("write Git exclude {}: {e}", exclude.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("sync Git exclude {}: {e}", exclude.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]

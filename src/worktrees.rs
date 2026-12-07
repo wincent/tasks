@@ -14,12 +14,13 @@ use gix::objs::tree::EntryKind;
 use gix::worktree::stack::state::attributes::Source as AttrSource;
 
 use crate::discovery::{
-    ConfigRecord, DiscoveryEnv, OpenedRepository, lexically_clean, parse_git_bool,
+    ConfigRecord, ConfigScope, DiscoveryEnv, OpenedRepository, lexically_clean, parse_git_bool,
     prospective_worktree_config,
 };
 use crate::safe_fs::{
-    MAX_COMMONDIR_BYTES, SafeFsError, ensure_worktree_empty_dir, read_bounded_regular_file,
-    validate_worktree_rel_path, write_worktree_file, write_worktree_symlink,
+    MAX_COMMONDIR_BYTES, MAX_HEAD_BYTES, SafeFsError, ensure_worktree_empty_dir,
+    read_bounded_regular_file, validate_worktree_rel_path, write_worktree_file,
+    write_worktree_symlink,
 };
 use crate::transactions::local_offset_minutes;
 
@@ -103,6 +104,101 @@ pub fn list_worktrees(opened: &OpenedRepository) -> Result<Vec<WorktreeInfo>, St
     }
     result.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(result)
+}
+
+/// Resolve the primary (main) worktree directory for `opened`, or `None` if
+/// the primary repository is bare.
+pub fn primary_worktree_path(opened: &OpenedRepository) -> Option<PathBuf> {
+    if opened.git_dir == opened.common_dir {
+        if opened.repo.is_bare() {
+            return None;
+        }
+        return opened.work_dir.clone();
+    }
+    // Caller is in a linked worktree; inspect shared (non-worktree) config to
+    // determine whether the primary repository is bare or has a worktree.
+    let mut is_bare = false;
+    let mut core_worktree: Option<String> = None;
+    for rec in &opened.effective_records {
+        if rec.scope == ConfigScope::Worktree {
+            continue;
+        }
+        if rec.key == "core.bare" {
+            if let Ok(b) = parse_git_bool(rec.value.as_deref()) {
+                is_bare = b;
+            }
+        } else if rec.key == "core.worktree" {
+            core_worktree = rec.value.clone();
+        }
+    }
+    if is_bare {
+        return None;
+    }
+    if let Some(wt) = core_worktree.filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(wt);
+        return Some(if p.is_absolute() {
+            p
+        } else {
+            opened.common_dir.join(p)
+        });
+    }
+    if opened.common_dir.file_name().and_then(|n| n.to_str()) == Some(".git") {
+        return opened.common_dir.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
+/// Read `<git_dir>/HEAD` and return the symbolic branch target (e.g.
+/// `Some("refs/heads/tasks")`) when HEAD is a symbolic ref, or `Ok(None)` when
+/// detached or absent.
+pub(crate) fn read_symbolic_head_branch(git_dir: &Path) -> Result<Option<String>, String> {
+    let head_path = git_dir.join("HEAD");
+    let bytes = match read_bounded_regular_file(&head_path, false, MAX_HEAD_BYTES) {
+        Ok((b, _)) => b,
+        Err(SafeFsError::NotFound) => return Ok(None),
+        Err(e) => return Err(format!("read {}: {e}", head_path.display())),
+    };
+    let mut trimmed = bytes.as_slice();
+    while let Some((&last, rest)) = trimmed.split_last() {
+        if last == b'\r' || last == b'\n' {
+            trimmed = rest;
+        } else {
+            break;
+        }
+    }
+    let Some(rest) = trimmed.strip_prefix(b"ref:") else {
+        return Ok(None);
+    };
+    let target = rest.trim_ascii();
+    if target.is_empty() {
+        return Ok(None);
+    }
+    let s = std::str::from_utf8(target)
+        .map_err(|_| format!("invalid UTF-8 symbolic HEAD at {}", head_path.display()))?;
+    Ok(Some(s.to_owned()))
+}
+
+/// Check whether `branch` (a fully qualified `refs/heads/...` name) is already
+/// checked out in either the main worktree or any valid linked worktree.
+pub(crate) fn find_branch_checkout(
+    opened: &OpenedRepository,
+    branch: &str,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(primary_wd) = primary_worktree_path(opened) {
+        if read_symbolic_head_branch(&opened.common_dir)?.as_deref() == Some(branch) {
+            return Ok(Some(primary_wd));
+        }
+    }
+    for wt in list_worktrees(opened)? {
+        if wt.invalid_reason.is_some() {
+            continue;
+        }
+        let wt_admin = opened.common_dir.join("worktrees").join(&wt.name);
+        if read_symbolic_head_branch(&wt_admin)?.as_deref() == Some(branch) {
+            return Ok(Some(wt.path));
+        }
+    }
+    Ok(None)
 }
 
 fn inspect_worktree_registration(wt_admin: &Path) -> (PathBuf, Option<String>) {
@@ -533,6 +629,13 @@ pub fn add_attached_worktree(
 
     let frozen_config = prospective_worktree_config(opened, env, name, Some(branch))?;
     preflight_worktree_tree(&opened.repo, &frozen_config, tree_id)?;
+
+    if let Some(existing) = find_branch_checkout(opened, branch)? {
+        return Err(format!(
+            "branch {branch} is already checked out at {}",
+            existing.display()
+        ));
+    }
 
     if fs::symlink_metadata(&abs_dest).is_ok() {
         return Err(format!(

@@ -141,6 +141,57 @@ pub fn open_regular_truncate(path: &Path, mode: u32) -> Result<File, SafeFsError
     Ok(file)
 }
 
+/// Open or create `path` for appending with `mode` using
+/// `O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`,
+/// verify via `fstat` that the opened descriptor refers to a regular file, and
+/// clear `O_NONBLOCK` (matching Go `openRegularAppend`). Preserves existing
+/// file permissions and inode.
+pub fn open_regular_append(path: &Path, mode: u32) -> Result<File, SafeFsError> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.contains(&0) {
+        return Err(SafeFsError::NotRegularFile);
+    }
+    let mut c_path = Vec::with_capacity(bytes.len() + 1);
+    c_path.extend_from_slice(bytes);
+    c_path.push(0);
+
+    let flags = libc::O_CREAT
+        | libc::O_WRONLY
+        | libc::O_APPEND
+        | libc::O_NOFOLLOW
+        | libc::O_NONBLOCK
+        | libc::O_CLOEXEC;
+    // SAFETY: `c_path` is NUL-terminated and lives across the syscall.
+    let fd = unsafe { libc::open(c_path.as_ptr().cast(), flags, mode as libc::c_uint) };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        let raw = err.raw_os_error().unwrap_or(0);
+        if raw == libc::ELOOP
+            || raw == libc::EISDIR
+            || raw == libc::ENXIO
+            || raw == libc::EOPNOTSUPP
+        {
+            return Err(SafeFsError::NotRegularFile);
+        }
+        return Err(SafeFsError::Io(err));
+    }
+
+    // SAFETY: `fd` is a valid, freshly opened file descriptor owned by us.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let meta = file.metadata().map_err(SafeFsError::Io)?;
+    if !meta.file_type().is_file() {
+        return Err(SafeFsError::NotRegularFile);
+    }
+    // Clear O_NONBLOCK now that regular-file verification succeeded.
+    unsafe {
+        let cur = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
+        if cur >= 0 && (cur & libc::O_NONBLOCK) != 0 {
+            libc::fcntl(file.as_raw_fd(), libc::F_SETFL, cur & !libc::O_NONBLOCK);
+        }
+    }
+    Ok(file)
+}
+
 /// Reads at most `max_bytes` from a verified regular file.
 pub fn read_bounded_regular_file(
     path: &Path,
@@ -888,6 +939,72 @@ mod tests {
         assert!(matches!(
             read_bounded_stream(&tmp.path().join("missing"), 64),
             Err(SafeFsError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn open_regular_append_preserves_mode_and_inode_and_rejects_symlinks_fifos_and_dirs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // 1. Regular file preserves mode and inode.
+        let regular = tmp.path().join("exclude");
+        fs::write(&regular, b"existing\n").unwrap();
+        fs::set_permissions(&regular, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = fs::symlink_metadata(&regular).unwrap();
+        let mut f = open_regular_append(&regular, 0o644).unwrap();
+        f.write_all(b"/tasks/\n").unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        let after = fs::symlink_metadata(&regular).unwrap();
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(after.mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&regular).unwrap(), b"existing\n/tasks/\n");
+
+        // 2. Symlink to existing file refused without modifying target.
+        let outside = tmp.path().join("outside");
+        fs::write(&outside, b"precious\n").unwrap();
+        let link = tmp.path().join("link");
+        symlink(&outside, &link).unwrap();
+        assert!(matches!(
+            open_regular_append(&link, 0o644),
+            Err(SafeFsError::NotRegularFile)
+        ));
+        assert_eq!(fs::read(&outside).unwrap(), b"precious\n");
+
+        // 3. Dangling symlink refused without creating target.
+        let absent = tmp.path().join("absent");
+        let dangling = tmp.path().join("dangling");
+        symlink(&absent, &dangling).unwrap();
+        assert!(matches!(
+            open_regular_append(&dangling, 0o644),
+            Err(SafeFsError::NotRegularFile)
+        ));
+        assert!(fs::symlink_metadata(&absent).is_err());
+
+        // 4. FIFO without reader and with reader refused without blocking.
+        let fifo = tmp.path().join("trap.fifo");
+        let c_fifo = to_c_path_bytes(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr().cast(), 0o600) }, 0);
+        assert!(matches!(
+            open_regular_append(&fifo, 0o644),
+            Err(SafeFsError::NotRegularFile)
+        ));
+        let _reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        assert!(matches!(
+            open_regular_append(&fifo, 0o644),
+            Err(SafeFsError::NotRegularFile)
+        ));
+
+        // 5. Directory refused.
+        let subdir = tmp.path().join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        assert!(matches!(
+            open_regular_append(&subdir, 0o644),
+            Err(SafeFsError::NotRegularFile)
         ));
     }
 }
