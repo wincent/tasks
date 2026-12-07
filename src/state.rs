@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -258,10 +258,7 @@ fn probe_lock_mode(path: &Path, mode: LockMode) -> Result<bool, LockError> {
         .open(path)
     {
         Ok(file) => file,
-        Err(err)
-            if err.kind() == std::io::ErrorKind::NotFound
-                || err.raw_os_error() == Some(libc::ENOTDIR) =>
-        {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(false);
         }
         Err(err) => {
@@ -400,10 +397,7 @@ impl LockProbeCache {
             .open(path)
         {
             Ok(file) => file,
-            Err(err)
-                if err.kind() == std::io::ErrorKind::NotFound
-                    || err.raw_os_error() == Some(libc::ENOTDIR) =>
-            {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(false);
             }
             Err(err) => {
@@ -556,11 +550,6 @@ impl DurableBatch {
 /// `internal/cli/worktrees.go:stateDirectory`).
 pub fn repo_state_dir(common_dir: &Path) -> PathBuf {
     common_dir.join("tasks")
-}
-
-#[allow(dead_code)]
-fn _keep_meta_ext(m: &fs::Metadata) -> u64 {
-    m.ino()
 }
 
 #[cfg(test)]
@@ -860,5 +849,34 @@ mod tests {
 
         let nul_dir = PathBuf::from(format!("{}\0ignored", tmp.path().display()));
         assert!(sync_directory(&nul_dir).is_err());
+    }
+
+    #[test]
+    fn lock_probes_fail_closed_on_enotdir_and_return_false_on_enoent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // Missing parent directory is ENOENT -> Ok(false).
+        let missing_lock = tmp.path().join("missing-dir").join("merge.lock");
+        assert!(!probe_lock_held(&missing_lock).unwrap());
+        assert!(!probe_any_lock_held(&missing_lock).unwrap());
+        let mut cache = LockProbeCache::new();
+        assert!(!cache.held(&missing_lock).unwrap());
+
+        // Regular file in place of parent directory is ENOTDIR -> fail closed.
+        let file_as_dir = tmp.path().join("tasks");
+        fs::write(&file_as_dir, b"not a directory\n").unwrap();
+        let blocked_lock = file_as_dir.join("merge.lock");
+
+        for err in [
+            probe_lock_held(&blocked_lock).unwrap_err(),
+            probe_any_lock_held(&blocked_lock).unwrap_err(),
+            cache.held(&blocked_lock).unwrap_err(),
+        ] {
+            let msg = err.to_string().to_ascii_lowercase();
+            assert!(
+                msg.contains("not a directory"),
+                "expected ENOTDIR fail-closed error, got: {err}"
+            );
+        }
     }
 }

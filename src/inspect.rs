@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use gix::bstr::{BString, ByteSlice};
@@ -1265,12 +1265,6 @@ pub fn remove_worktree_with_cwd(
         .map_err(|e| format!("remove worktree directory: {e}"))?;
     fs::remove_dir_all(&wt_admin).map_err(|e| format!("remove worktree admin directory: {e}"))?;
     Ok(())
-}
-
-/// Suppress unused warnings for MetadataExt if needed.
-#[allow(dead_code)]
-fn _keep_meta_ext(m: &fs::Metadata) -> u64 {
-    m.ino()
 }
 
 #[cfg(test)]

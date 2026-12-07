@@ -53,7 +53,7 @@ use crate::transactions::{
     write_signed_commit,
 };
 use crate::worktrees::{
-    ActorSignature, add_attached_worktree, add_detached_worktree_with_committer, list_worktrees,
+    add_attached_worktree, add_detached_worktree_with_committer, list_worktrees,
     primary_worktree_path,
 };
 
@@ -2558,10 +2558,38 @@ fn start_detached_worker(
         code: 1,
         message: format!("locate tasks executable: {e}"),
     })?;
+    start_detached_worker_with_exe(
+        &exe, cwd, env, sig_env, numbers, model, prompt, worktree, no_merge, detach, signals,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_detached_worker_with_exe(
+    exe: &Path,
+    cwd: &Path,
+    env: &DiscoveryEnv,
+    sig_env: &SignatureEnv,
+    numbers: &[usize],
+    model: Option<&str>,
+    prompt: Option<&str>,
+    worktree: Option<&Path>,
+    no_merge: bool,
+    detach: bool,
+    signals: Option<&WatchSignalGuard>,
+) -> Result<(DetachedLaunch, Option<Child>), DetachedStartError> {
+    if let Some(sig) = signals.and_then(WatchSignalGuard::pending_stop_signal) {
+        return Err(DetachedStartError::Interrupted(sig));
+    }
     let (mut read_pipe, write_pipe) = io::pipe().map_err(|e| DetachedStartError::Failed {
         code: 1,
         message: format!("create detached readiness pipe: {e}"),
     })?;
+    if signals.is_some() {
+        sys::set_nonblocking(&read_pipe, true).map_err(|e| DetachedStartError::Failed {
+            code: 1,
+            message: format!("configure detached readiness pipe: {e}"),
+        })?;
+    }
     let write_raw = write_pipe.as_raw_fd();
 
     let mut cmd = std::process::Command::new(exe);
@@ -2608,7 +2636,6 @@ fn start_detached_worker(
     let mut data = Vec::new();
     if let Some(guard) = signals {
         let sig_r = guard.stop_read_fd();
-        let _ = sys::set_nonblocking(&read_pipe, true);
         let mut buf = [0u8; 4096];
         loop {
             if let Some(sig) = guard.pending_stop_signal() {
@@ -2622,9 +2649,10 @@ fn start_detached_worker(
                 Ok(None) => continue,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => {
-                    let (code, _) = wait_child_exit_code(&mut child);
+                    drop(read_pipe);
+                    terminate_startup_child(&mut child);
                     return Err(DetachedStartError::Failed {
-                        code: if code != 0 { code } else { 1 },
+                        code: 1,
                         message: format!("read background worker readiness: {err}"),
                     });
                 }
@@ -2666,9 +2694,10 @@ fn start_detached_worker(
                         continue;
                     }
                     Err(e) => {
-                        let (code, _) = wait_child_exit_code(&mut child);
+                        drop(read_pipe);
+                        terminate_startup_child(&mut child);
                         return Err(DetachedStartError::Failed {
-                            code: if code != 0 { code } else { 1 },
+                            code: 1,
                             message: format!("read background worker readiness: {e}"),
                         });
                     }
@@ -2683,7 +2712,8 @@ fn start_detached_worker(
                 Ok(0) => break,
                 Ok(n) => {
                     if data.len() + n > MAX_READY_BYTES {
-                        let _ = child.wait();
+                        drop(read_pipe);
+                        terminate_startup_child(&mut child);
                         return Err(DetachedStartError::Failed {
                             code: 1,
                             message: "background worker readiness message too large".to_string(),
@@ -2696,9 +2726,10 @@ fn start_detached_worker(
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    let (code, _) = wait_child_exit_code(&mut child);
+                    drop(read_pipe);
+                    terminate_startup_child(&mut child);
                     return Err(DetachedStartError::Failed {
-                        code: if code != 0 { code } else { 1 },
+                        code: 1,
                         message: format!("read background worker readiness: {e}"),
                     });
                 }
@@ -2847,45 +2878,6 @@ pub fn launch_detached_background(
     })?;
     print_detached_launch(out, out_pres, &info);
     Ok(())
-}
-
-/// Spawn a detached background child running `tasks run <numbers...> [opts]`
-/// without `--background`, returning the child PID immediately.
-pub fn launch_background_run(
-    cwd: &Path,
-    numbers: &[usize],
-    model: Option<&str>,
-    prompt: Option<&str>,
-    no_merge: bool,
-    parallel: bool,
-) -> Result<u32, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("locate tasks executable: {e}"))?;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.current_dir(cwd);
-    cmd.arg("run");
-    for n in numbers {
-        cmd.arg(n.to_string());
-    }
-    if let Some(m) = model {
-        cmd.arg(format!("--model={m}"));
-    }
-    if let Some(p) = prompt {
-        cmd.arg(format!("--prompt={p}"));
-    }
-    if no_merge {
-        cmd.arg("--no-merge");
-    }
-    if parallel {
-        cmd.arg("--parallel");
-    }
-    cmd.stdin(std::process::Stdio::null());
-    cmd.stdout(std::process::Stdio::null());
-    cmd.stderr(std::process::Stdio::null());
-    sys::configure_new_session(&mut cmd);
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("spawn background task runner: {e}"))?;
-    Ok(child.id())
 }
 
 pub const PARALLEL_TERMINATE_GRACE: Duration = Duration::from_secs(5);
@@ -7706,10 +7698,6 @@ pub fn apply_cleanup(
     Ok(())
 }
 
-/// Suppress unused warnings for ActorSignature if not referenced directly.
-#[allow(dead_code)]
-fn _keep_sig(_: &ActorSignature) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8206,5 +8194,93 @@ mod tests {
         assert!(!decoded2.ok);
         assert_eq!(decoded2.exit_code, 1);
         assert_eq!(decoded2.error, "early failure");
+    }
+
+    #[test]
+    fn start_detached_worker_terminates_oversized_ready_payload_without_deadlock() {
+        let _lock = crate::sys::SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let env = DiscoveryEnv::default();
+        let sig_env = SignatureEnv::default();
+
+        for use_signals in [false, true] {
+            let pid_file = tmp.path().join(format!("worker-{use_signals}.pid"));
+            let script_path = tmp.path().join(format!("noisy-worker-{use_signals}.sh"));
+            // Ignore SIGPIPE so the worker stays alive after the parent closes
+            // `read_pipe` and writes >64 KiB (1 MiB) without a newline so it
+            // blocks on the OS pipe buffer unless `read_pipe` is closed and the
+            // child process group is terminated before waiting.
+            let script = format!(
+                "#!/bin/sh\n\
+                 trap '' PIPE\n\
+                 fd=\"\"\n\
+                 for arg in \"$@\"; do\n\
+                     case \"$arg\" in\n\
+                         --ready-fd=*) fd=\"${{arg#--ready-fd=}}\" ;;\n\
+                     esac\n\
+                 done\n\
+                 printf '%s\\n' \"$$\" > '{}'\n\
+                 eval \"dd if=/dev/zero bs=4096 count=256 >&$fd 2>/dev/null\"\n\
+                 sleep 30\n",
+                pid_file.display()
+            );
+            fs::write(&script_path, script).unwrap();
+            let mut perms = fs::metadata(&script_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script_path, perms).unwrap();
+
+            let guard = if use_signals {
+                Some(WatchSignalGuard::install().expect("install signal guard"))
+            } else {
+                None
+            };
+            let start = Instant::now();
+            let res = start_detached_worker_with_exe(
+                &script_path,
+                tmp.path(),
+                &env,
+                &sig_env,
+                &[1],
+                None,
+                None,
+                None,
+                false,
+                true,
+                guard.as_ref(),
+            );
+            let elapsed = start.elapsed();
+            drop(guard);
+
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "use_signals={use_signals}: start_detached_worker took too long ({elapsed:?})"
+            );
+            match res {
+                Err(DetachedStartError::Failed { code, message }) => {
+                    assert_eq!(code, 1, "use_signals={use_signals}: message={message}");
+                    assert!(
+                        message.contains("readiness message too large"),
+                        "use_signals={use_signals}: unexpected message {message:?}"
+                    );
+                }
+                Err(DetachedStartError::Interrupted(sig)) => {
+                    panic!("use_signals={use_signals}: unexpected interruption {sig}");
+                }
+                Ok(_) => {
+                    panic!(
+                        "use_signals={use_signals}: expected error for oversized readiness payload"
+                    );
+                }
+            }
+
+            let pid_text = fs::read_to_string(&pid_file).expect("worker pid file written");
+            let pid: libc::pid_t = pid_text.trim().parse().expect("valid worker pid");
+            assert!(
+                !crate::test_common::pid_alive(pid),
+                "use_signals={use_signals}: worker pid {pid} should be terminated and reaped"
+            );
+        }
     }
 }

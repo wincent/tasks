@@ -1577,3 +1577,56 @@ fn test_status_watch_preflight_order_outside_repo_and_uninitialized() {
         );
     }
 }
+
+#[test]
+fn test_status_fails_closed_when_state_dir_is_regular_file_with_zero_tasks() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+    if state_dir.exists() {
+        fs::remove_dir_all(&state_dir).unwrap();
+    }
+    fs::write(&state_dir, b"not a directory\n").unwrap();
+
+    // 1. `tasks status` fails closed with exit 1 and `not a directory` even with 0 unarchived tasks.
+    let (code, out, err) = invoke(&repo_dir, &["status"], CliOpts::piped(tmp.path()));
+    assert_eq!(code, 1, "status stdout={out:?} stderr={err:?}");
+    assert!(
+        out.is_empty(),
+        "status should not print idle message on state dir error: {out:?}"
+    );
+    assert!(
+        err.to_ascii_lowercase().contains("not a directory"),
+        "status expected ENOTDIR error, got: {err:?}"
+    );
+
+    // 2. `tasks status --json` fails closed with exit 1 and `not a directory`.
+    let (code, json_out, err) =
+        invoke(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
+    assert_eq!(code, 1, "status --json stdout={json_out:?} stderr={err:?}");
+    let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(parsed["merging"], false);
+    assert!(parsed["tasks"].as_array().unwrap().is_empty());
+    assert!(
+        err.to_ascii_lowercase().contains("not a directory"),
+        "status --json expected ENOTDIR error, got: {err:?}"
+    );
+
+    // 3. `WatchStateCollector` (used by `tasks status --watch`) also fails closed on ENOTDIR.
+    let store = TaskStore::open(&opened, &env).unwrap();
+    let mut collector = WatchStateCollector::new(state_dir);
+    let snap = collector.collect(Some(&store), None, SystemTime::now());
+    assert!(!snap.merging);
+    assert!(snap.tasks.is_empty());
+    assert!(
+        snap.err
+            .as_deref()
+            .is_some_and(|e| e.to_ascii_lowercase().contains("not a directory")),
+        "expected watch snapshot ENOTDIR error, got: {:?}",
+        snap.err
+    );
+    collector.close();
+}
