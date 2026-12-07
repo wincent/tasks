@@ -1,6 +1,6 @@
 # TASKS-340: Enable unsafe Clippy lints and add SAFETY comments to all remaining unsafe blocks
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
