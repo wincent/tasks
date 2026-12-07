@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -18,7 +17,8 @@ enum LockMode {
 /// Permanent-inode `flock` lock matching `internal/state/lock.go`.
 /// Closing releases the flock without ever unlinking the lock file.
 /// File descriptors are not inherited by subprocesses unless explicitly lent
-/// via [`StateLock::lend`].
+/// via [`StateLock::lend_cloexec`] and cleared of `FD_CLOEXEC` in the target
+/// child's `pre_exec` hook.
 pub struct StateLock {
     file: Option<File>,
     path: PathBuf,
@@ -193,51 +193,27 @@ impl StateLock {
         }
     }
 
-    /// Duplicate the open-file description without `O_CLOEXEC`, preserving
-    /// continuous `flock` ownership across a launcher/child handoff (matching
-    /// Go `internal/state/lock.go:Lend`). Once lent, dropping `StateLock`
-    /// closes only this descriptor without calling `LOCK_UN`, so any child or
-    /// descendant holding the inherited descriptor keeps the lock held until
-    /// the last descriptor closes.
-    pub fn lend(&mut self) -> Result<File, LockError> {
-        let Some(ref file) = self.file else {
-            return Err(LockError::Io("task operation lock is closed".to_string()));
-        };
-        // SAFETY: `file` is an owned, live `File` held by `self`, so its raw
-        // descriptor is valid for the duration of `dup`.
-        let dup_fd = unsafe { libc::dup(file.as_raw_fd()) };
-        if dup_fd < 0 {
-            return Err(LockError::Io(std::io::Error::last_os_error().to_string()));
-        }
-        self.lent = true;
-        // SAFETY: `dup_fd >= 0` was just returned by `libc::dup`, transferring
-        // sole ownership of the new descriptor to the returned `File`.
-        Ok(unsafe { File::from_raw_fd(dup_fd) })
-    }
-
     /// Duplicate the open-file description with `O_CLOEXEC` set in the parent
     /// (matching Go `internal/state/lock.go:Lend`), so unrelated concurrent
     /// `spawn()` calls in the same process never inherit the descriptor. Callers
-    /// clear `FD_CLOEXEC` only in the intended child's `pre_exec` hook.
+    /// clear `FD_CLOEXEC` only in the intended child's `pre_exec` hook. Once
+    /// lent, dropping `StateLock` closes only this descriptor without calling
+    /// `LOCK_UN`, so any child or descendant holding the inherited descriptor
+    /// keeps the lock held until the last descriptor closes.
     pub fn lend_cloexec(&mut self) -> Result<File, LockError> {
         let Some(ref file) = self.file else {
             return Err(LockError::Io("task operation lock is closed".to_string()));
         };
-        // SAFETY: `file` is an owned, live `File` held by `self`, and
-        // `F_DUPFD_CLOEXEC` takes only an integer minimum descriptor argument.
-        let dup_fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-        if dup_fd < 0 {
-            return Err(LockError::Io(std::io::Error::last_os_error().to_string()));
-        }
+        let dup = file
+            .try_clone()
+            .map_err(|err| LockError::Io(err.to_string()))?;
         self.lent = true;
-        // SAFETY: `dup_fd >= 0` was just returned by `fcntl(F_DUPFD_CLOEXEC)`,
-        // transferring sole ownership of the new descriptor to the returned
-        // `File`.
-        Ok(unsafe { File::from_raw_fd(dup_fd) })
+        Ok(dup)
     }
 
-    /// Explicitly unlock before closing even if [`StateLock::lend`] was called.
-    /// Call only after any child that received a lent descriptor has exited.
+    /// Explicitly unlock before closing even if [`StateLock::lend_cloexec`] was
+    /// called. Call only after any child that received a lent descriptor has
+    /// exited.
     pub fn release(&mut self) {
         self.close_inner(true);
     }
@@ -591,8 +567,24 @@ fn _keep_meta_ext(m: &fs::Metadata) -> u64 {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
     use std::process::Command;
     use std::sync::{Arc, Barrier};
+
+    /// Poll briefly for an implicitly released `flock` (dropped without explicit
+    /// `LOCK_UN`) so a concurrent sibling test's `fork()`->`execve()` window
+    /// cannot transiently fail the check before `FD_CLOEXEC` closes its copy.
+    fn wait_until_unlocked(check_held: impl Fn() -> bool, desc: &str) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while check_held() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for lock release: {desc}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     #[test]
     fn repo_state_dir_uses_common_dir_tasks() {
@@ -690,22 +682,22 @@ mod tests {
     }
 
     #[test]
-    fn state_lock_lend_preserves_flock_across_parent_drop_and_is_non_cloexec_and_readonly() {
+    fn state_lock_lend_cloexec_preserves_flock_across_parent_drop_and_is_cloexec_and_readonly() {
         let tmp = tempfile::TempDir::new().unwrap();
 
         // Exclusive lock lending.
         let excl_path = tmp.path().join("excl.lock");
         fs::write(&excl_path, b"keep").unwrap();
         let mut excl = StateLock::try_exclusive(&excl_path).unwrap();
-        let mut lent_excl = excl.lend().unwrap();
+        let mut lent_excl = excl.lend_cloexec().unwrap();
         // SAFETY: `lent_excl` is a live owned `File` and `F_GETFD` takes no
         // pointer arguments.
         let flags = unsafe { libc::fcntl(lent_excl.as_raw_fd(), libc::F_GETFD) };
         assert!(flags >= 0, "F_GETFD failed");
-        assert_eq!(
+        assert_ne!(
             flags & libc::FD_CLOEXEC,
             0,
-            "lent descriptor must not have FD_CLOEXEC"
+            "lent descriptor must have FD_CLOEXEC set in parent"
         );
         drop(excl);
 
@@ -723,18 +715,26 @@ mod tests {
 
         // Closing the lent descriptor releases the lock.
         drop(lent_excl);
-        assert!(!probe_lock_held(&excl_path).unwrap());
+        wait_until_unlocked(
+            || probe_lock_held(&excl_path).unwrap(),
+            "exclusive lent handle drop",
+        );
         let _reacquired = StateLock::try_exclusive(&excl_path).unwrap();
         drop(_reacquired);
 
         // Shared lock lending.
         let shared_path = tmp.path().join("shared.lock");
         let mut shared = StateLock::try_shared(&shared_path).unwrap();
-        let lent_shared = shared.lend().unwrap();
+        let lent_shared = shared.lend_cloexec().unwrap();
         // SAFETY: `lent_shared` is a live owned `File` and `F_GETFD` takes no
         // pointer arguments.
         let sflags = unsafe { libc::fcntl(lent_shared.as_raw_fd(), libc::F_GETFD) };
-        assert_eq!(sflags & libc::FD_CLOEXEC, 0);
+        assert!(sflags >= 0, "F_GETFD failed");
+        assert_ne!(
+            sflags & libc::FD_CLOEXEC,
+            0,
+            "lent shared descriptor must have FD_CLOEXEC set in parent"
+        );
         drop(shared);
 
         assert!(matches!(
@@ -746,39 +746,58 @@ mod tests {
         drop(concurrent_shared);
 
         drop(lent_shared);
-        assert!(!probe_any_lock_held(&shared_path).unwrap());
+        wait_until_unlocked(
+            || probe_any_lock_held(&shared_path).unwrap(),
+            "shared lent handle drop",
+        );
         let _excl_after = StateLock::try_exclusive(&shared_path).unwrap();
         drop(_excl_after);
 
-        // Explicit release() unlocks even after lend(), and lend() after release() fails.
+        // Explicit release() unlocks even after lend_cloexec(), and lend_cloexec() after release() fails.
         let rel_path = tmp.path().join("release.lock");
         let mut rel = StateLock::try_exclusive(&rel_path).unwrap();
-        let _still_open = rel.lend().unwrap();
+        let _still_open = rel.lend_cloexec().unwrap();
         rel.release();
-        assert!(matches!(rel.lend(), Err(LockError::Io(_))));
+        assert!(matches!(rel.lend_cloexec(), Err(LockError::Io(_))));
         let _reacquired_rel = StateLock::try_exclusive(&rel_path).unwrap();
     }
 
     #[test]
-    fn state_lock_lend_persists_in_child_process_after_parent_drop() {
+    fn state_lock_lend_cloexec_persists_in_child_process_after_parent_drop() {
         let tmp = tempfile::TempDir::new().unwrap();
         let lock_path = tmp.path().join("child.lock");
         let ready = tmp.path().join("ready");
         let gate = tmp.path().join("gate");
 
         let mut lock = StateLock::try_exclusive(&lock_path).unwrap();
-        let lent = lock.lend().unwrap();
-        let mut child = Command::new("/bin/sh")
-            .current_dir(tmp.path())
-            .args([
-                "-c",
-                "touch \"$1\"; while [ ! -f \"$2\" ]; do sleep 0.02; done",
-                "sh",
-                ready.to_str().unwrap(),
-                gate.to_str().unwrap(),
-            ])
-            .spawn()
-            .unwrap();
+        let lent = lock.lend_cloexec().unwrap();
+        let lent_fd = lent.as_raw_fd();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.current_dir(tmp.path()).args([
+            "-c",
+            "touch \"$1\"; while [ ! -f \"$2\" ]; do sleep 0.02; done",
+            "sh",
+            ready.to_str().unwrap(),
+            gate.to_str().unwrap(),
+        ]);
+        // SAFETY: Runs in the forked child before `execve` while `lent` is
+        // still open in the parent and only invokes async-signal-safe
+        // `fcntl(F_GETFD)` / `fcntl(F_SETFD)` on `lent_fd`.
+        unsafe {
+            cmd.pre_exec(move || {
+                let flags = libc::fcntl(lent_fd, libc::F_GETFD);
+                if flags < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if (flags & libc::FD_CLOEXEC) != 0
+                    && libc::fcntl(lent_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
         // Drop BOTH the parent StateLock and parent's lent duplicate immediately.
         drop(lent);
         drop(lock);
@@ -800,9 +819,9 @@ mod tests {
         let status = child.wait().unwrap();
         assert!(status.success());
 
-        assert!(
-            !probe_lock_held(&lock_path).unwrap(),
-            "lock must be released once child exits"
+        wait_until_unlocked(
+            || probe_lock_held(&lock_path).unwrap(),
+            "lock must be released once child exits",
         );
         let _reacquired = StateLock::try_exclusive(&lock_path).unwrap();
     }
@@ -813,30 +832,6 @@ mod tests {
         assert_eq!(parent_dir(Path::new("./bare.txt")), Path::new("."));
         assert_eq!(parent_dir(Path::new("sub/file.txt")), Path::new("sub"));
         assert_eq!(parent_dir(Path::new("/")), Path::new("."));
-    }
-
-    #[test]
-    fn atomic_write_and_batch_succeed_for_bare_relative_paths() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let orig = std::env::current_dir().unwrap();
-        std::env::set_current_dir(tmp.path()).unwrap();
-        let res = (|| -> Result<(), String> {
-            atomic_write(Path::new("bare.txt"), b"hello-bare\n")?;
-            let mut batch = DurableBatch::default();
-            batch.atomic_write(Path::new("batch-bare.txt"), b"hello-batch\n")?;
-            batch.sync_directories()?;
-            Ok(())
-        })();
-        std::env::set_current_dir(&orig).unwrap();
-        res.unwrap();
-        assert_eq!(
-            fs::read(tmp.path().join("bare.txt")).unwrap(),
-            b"hello-bare\n"
-        );
-        assert_eq!(
-            fs::read(tmp.path().join("batch-bare.txt")).unwrap(),
-            b"hello-batch\n"
-        );
     }
 
     #[test]

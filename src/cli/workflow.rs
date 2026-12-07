@@ -8165,9 +8165,8 @@ mod tests {
                 if libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
                 }
-                // Close any unrelated concurrent unit test's non-CLOEXEC
-                // descriptors (such as `StateLock::lend`) immediately in the
-                // child without touching `Command`'s FD_CLOEXEC error pipe.
+                // Close any unexpected non-CLOEXEC descriptors immediately in
+                // the child without touching `Command`'s FD_CLOEXEC error pipe.
                 for fd in 3..128 {
                     let flags = libc::fcntl(fd, libc::F_GETFD);
                     if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
