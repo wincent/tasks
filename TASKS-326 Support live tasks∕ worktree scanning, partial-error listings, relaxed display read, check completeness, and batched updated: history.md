@@ -1,6 +1,6 @@
 # TASKS-326: Support live tasks/ worktree scanning, partial-error listings, relaxed display read, check completeness, and batched updated: history
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
