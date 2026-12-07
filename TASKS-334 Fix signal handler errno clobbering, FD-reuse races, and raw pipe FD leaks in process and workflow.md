@@ -1,6 +1,6 @@
 # TASKS-334: Fix signal handler errno clobbering, FD-reuse races, and raw pipe FD leaks in process and workflow
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
