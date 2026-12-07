@@ -1,6 +1,6 @@
 # TASKS-324: Fix tasks tail EPIPE hang, partial lines, UTF-8/malformed records, header TOCTOU, NO_COLOR, C1 stripping, and ActivityTracker phrasing
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
