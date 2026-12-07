@@ -6,6 +6,11 @@ pub const ARCHIVE_BUCKET_SIZE: usize = 1000;
 pub const ARTIFACT_STORAGE: &str = "storage";
 pub const DEFAULT_TARGET_BRANCH: &str = "main";
 pub const FILENAME_SLASH: char = '\u{2215}'; // DIVISION SLASH (∕)
+pub const CONFIG_SETUP: &str = "commit a root .tasks.yml to refs/heads/tasks with 'prefix: YOURPREFIX' (uppercase ASCII letters, optionally followed by digits or more letters) and optional 'default_target_branch: BRANCH'";
+pub const INVALID_TITLE_ERR: &str =
+    "title must be nonempty, single-line text without backslashes or U+2215 (∕)";
+const MERGE_CONFLICT_ERR: &str =
+    "unresolved merge conflict markers; resolve the task record before editing it";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoConfig {
@@ -152,6 +157,7 @@ pub fn valid_status(status: &str) -> bool {
 pub fn valid_branch_name(name: &str) -> bool {
     if name.is_empty()
         || name == "@"
+        || name == "HEAD"
         || name.starts_with('/')
         || name.ends_with('/')
         || name.ends_with('.')
@@ -224,7 +230,7 @@ pub fn parse_ticket_base(base: &str) -> Option<(String, usize, String)> {
 
 pub fn parse_repo_config(data: &[u8]) -> Result<RepoConfig, String> {
     let text = std::str::from_utf8(data)
-        .map_err(|_| "invalid .tasks.yml: file must be UTF-8".to_string())?;
+        .map_err(|_| format!("invalid .tasks.yml: file must be UTF-8; {CONFIG_SETUP}"))?;
     let mut prefix: Option<String> = None;
     let mut default_target = DEFAULT_TARGET_BRANCH.to_string();
     let mut seen_target = false;
@@ -232,31 +238,47 @@ pub fn parse_repo_config(data: &[u8]) -> Result<RepoConfig, String> {
     for (idx, raw_line) in text.split('\n').enumerate() {
         let line_no = idx + 1;
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line.chars().any(|c| c != '\t' && c.is_control()) {
-            return Err(format!(
-                "invalid .tasks.yml at line {line_no}: control character"
-            ));
+        for ch in line.chars() {
+            if ch != '\t' && ch.is_control() {
+                return Err(format!(
+                    "invalid .tasks.yml at line {line_no}: unsupported control character 0x{:02x}; {CONFIG_SETUP}",
+                    ch as u32
+                ));
+            }
         }
-        let trimmed = line.trim();
+        let trimmed = line.trim_start_matches([' ', '\t']);
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let (k, v) = trimmed
-            .split_once(':')
-            .ok_or_else(|| format!("invalid .tasks.yml at line {line_no}: expected key: value"))?;
-        let key = unquote_simple(k.trim());
-        let val_part = strip_inline_comment(v.trim());
-        let val = unquote_simple(val_part.trim());
+        let (key, val) = parse_config_line(line).map_err(|err| {
+            format!("invalid .tasks.yml at line {line_no}: {err}; {CONFIG_SETUP}")
+        })?;
+        for ch in key.chars() {
+            if ch.is_control() {
+                return Err(format!(
+                    "invalid .tasks.yml at line {line_no}: unsupported control character 0x{:02x}; {CONFIG_SETUP}",
+                    ch as u32
+                ));
+            }
+        }
+        for ch in val.chars() {
+            if ch.is_control() {
+                return Err(format!(
+                    "invalid .tasks.yml at line {line_no}: unsupported control character 0x{:02x}; {CONFIG_SETUP}",
+                    ch as u32
+                ));
+            }
+        }
         match key.as_str() {
             "prefix" => {
                 if prefix.is_some() {
                     return Err(format!(
-                        "invalid .tasks.yml at line {line_no}: duplicate key prefix"
+                        "invalid .tasks.yml at line {line_no}: duplicate key {key:?}; {CONFIG_SETUP}"
                     ));
                 }
                 if !valid_prefix(&val) {
                     return Err(format!(
-                        "invalid .tasks.yml at line {line_no}: invalid prefix {val:?}"
+                        "invalid .tasks.yml at line {line_no}: invalid prefix {val:?}; {CONFIG_SETUP}"
                     ));
                 }
                 prefix = Some(val);
@@ -264,12 +286,12 @@ pub fn parse_repo_config(data: &[u8]) -> Result<RepoConfig, String> {
             "default_target_branch" => {
                 if seen_target {
                     return Err(format!(
-                        "invalid .tasks.yml at line {line_no}: duplicate key default_target_branch"
+                        "invalid .tasks.yml at line {line_no}: duplicate key {key:?}; {CONFIG_SETUP}"
                     ));
                 }
                 if !valid_topic(&val) || val.to_ascii_lowercase().starts_with("task/") {
                     return Err(format!(
-                        "invalid .tasks.yml at line {line_no}: invalid default_target_branch {val:?}"
+                        "invalid .tasks.yml at line {line_no}: invalid default_target_branch {val:?}; {CONFIG_SETUP}"
                     ));
                 }
                 default_target = val;
@@ -277,13 +299,12 @@ pub fn parse_repo_config(data: &[u8]) -> Result<RepoConfig, String> {
             }
             _ => {
                 return Err(format!(
-                    "invalid .tasks.yml at line {line_no}: unknown key {key:?}"
+                    "invalid .tasks.yml at line {line_no}: unknown key {key:?}; {CONFIG_SETUP}"
                 ));
             }
         }
     }
-    let prefix =
-        prefix.ok_or_else(|| "invalid .tasks.yml: missing required 'prefix' key".to_string())?;
+    let prefix = prefix.ok_or_else(|| format!("missing prefix in .tasks.yml; {CONFIG_SETUP}"))?;
     Ok(RepoConfig {
         prefix,
         default_target_branch: default_target,
@@ -301,36 +322,260 @@ pub fn format_repo_config(cfg: &RepoConfig) -> String {
     }
 }
 
-fn strip_inline_comment(s: &str) -> &str {
-    if s.starts_with('"') || s.starts_with('\'') {
-        return s;
+fn parse_config_line(line: &str) -> Result<(String, String), String> {
+    let bytes = line.as_bytes();
+    if bytes[0] == b' ' || bytes[0] == b'\t' {
+        return Err("unexpected indentation".to_string());
     }
-    let b = s.as_bytes();
-    for i in 1..b.len() {
-        if b[i] == b'#' && matches!(b[i - 1], b' ' | b'\t') {
-            return &s[..i];
+    let (key, rest) = match bytes[0] {
+        b'\'' => parse_config_single_quoted(line)?,
+        b'"' => parse_config_double_quoted(line)?,
+        _ => {
+            let Some(colon) = line.find(':') else {
+                return Err("expected 'key: value'".to_string());
+            };
+            if colon == 0 {
+                return Err("expected 'key: value'".to_string());
+            }
+            let (k, r) = line.split_at(colon);
+            if k.contains([' ', '\t']) {
+                return Err("invalid unquoted key".to_string());
+            }
+            (k.to_owned(), r)
         }
+    };
+    let Some(rest) = rest.strip_prefix(':') else {
+        return Err("expected ':' after key".to_string());
+    };
+    if rest.is_empty() || !matches!(rest.as_bytes()[0], b' ' | b'\t') {
+        return Err("expected whitespace after ':'".to_string());
     }
-    s
+    let val_part = rest.trim_start_matches([' ', '\t']);
+    if val_part.is_empty() || val_part.starts_with('#') {
+        return Err("missing value".to_string());
+    }
+    let value = parse_config_value(val_part)?;
+    Ok((key, value))
 }
 
-fn unquote_simple(s: &str) -> String {
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        s[1..s.len() - 1]
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
-    } else if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
-        s[1..s.len() - 1].replace("''", "'")
-    } else {
-        s.to_owned()
+fn parse_config_value(s: &str) -> Result<String, String> {
+    match s.as_bytes()[0] {
+        b'\'' => {
+            let (val, tail) = parse_config_single_quoted(s)?;
+            check_config_trailing_comment(tail)?;
+            Ok(val)
+        }
+        b'"' => {
+            let (val, tail) = parse_config_double_quoted(s)?;
+            check_config_trailing_comment(tail)?;
+            Ok(val)
+        }
+        b'[' | b'{' | b'|' | b'>' | b'&' | b'*' | b'!' | b'%' | b'@' | b'`' | b',' | b']'
+        | b'}' | b'?' | b':' => Err("unsupported YAML value syntax".to_string()),
+        _ => {
+            let bytes = s.as_bytes();
+            let mut end = bytes.len();
+            for i in 1..bytes.len() {
+                if bytes[i] == b'#' && matches!(bytes[i - 1], b' ' | b'\t') {
+                    end = i;
+                    break;
+                }
+            }
+            let val = s[..end].trim_end_matches([' ', '\t']);
+            if val.is_empty() {
+                return Err("missing value".to_string());
+            }
+            let vbytes = val.as_bytes();
+            for i in 0..vbytes.len() {
+                if vbytes[i] == b':'
+                    && (i + 1 == vbytes.len() || matches!(vbytes[i + 1], b' ' | b'\t'))
+                {
+                    return Err("unexpected ':' in unquoted value".to_string());
+                }
+            }
+            Ok(val.to_owned())
+        }
     }
+}
+
+fn check_config_trailing_comment(tail: &str) -> Result<(), String> {
+    if tail.is_empty() {
+        return Ok(());
+    }
+    let trimmed = tail.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.len() < tail.len() && trimmed.starts_with('#') {
+        return Ok(());
+    }
+    Err("unexpected trailing characters after quoted scalar".to_string())
+}
+
+fn parse_config_single_quoted(s: &str) -> Result<(String, &str), String> {
+    let body = &s[1..];
+    let mut out = String::new();
+    let mut chars = body.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\'' {
+            if matches!(chars.peek(), Some(&(_, '\''))) {
+                chars.next();
+                out.push('\'');
+                continue;
+            }
+            return Ok((out, &body[idx + 1..]));
+        }
+        out.push(ch);
+    }
+    Err("unterminated single-quoted scalar".to_string())
+}
+
+fn parse_config_double_quoted(s: &str) -> Result<(String, &str), String> {
+    let body = &s[1..];
+    let mut out = String::new();
+    let mut chars = body.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '"' {
+            return Ok((out, &body[idx + 1..]));
+        }
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some((esc_idx, esc)) = chars.next() else {
+            return Err("unterminated escape sequence in double-quoted scalar".to_string());
+        };
+        match esc {
+            '"' | '\\' | '/' | ' ' => out.push(esc),
+            '0' => out.push('\0'),
+            'a' => out.push('\x07'),
+            'b' => out.push('\x08'),
+            't' | '\t' => out.push('\t'),
+            'n' => out.push('\n'),
+            'v' => out.push('\x0b'),
+            'f' => out.push('\x0c'),
+            'r' => out.push('\r'),
+            'e' => out.push('\x1b'),
+            'x' | 'u' | 'U' => {
+                let width = match esc {
+                    'x' => 2,
+                    'u' => 4,
+                    'U' => 8,
+                    _ => unreachable!(),
+                };
+                let r = parse_config_hex_escape(&body[esc_idx + 1..], width)?;
+                out.push(r);
+                for _ in 0..width {
+                    chars.next();
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported escape sequence '\\{esc}' in double-quoted scalar"
+                ));
+            }
+        }
+    }
+    Err("unterminated double-quoted scalar".to_string())
+}
+
+fn parse_config_hex_escape(s: &str, width: usize) -> Result<char, String> {
+    if s.len() < width {
+        return Err("incomplete hex escape sequence in double-quoted scalar".to_string());
+    }
+    let Some(slice) = s.get(..width) else {
+        return Err("invalid hex escape sequence in double-quoted scalar".to_string());
+    };
+    if !slice.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid hex escape sequence in double-quoted scalar".to_string());
+    }
+    let v = u32::from_str_radix(slice, 16)
+        .map_err(|_| "invalid hex escape sequence in double-quoted scalar".to_string())?;
+    char::from_u32(v)
+        .ok_or_else(|| "invalid Unicode code point in double-quoted scalar".to_string())
+}
+
+#[derive(Default)]
+struct MarkdownFence {
+    ch: u8,
+    width: usize,
+}
+
+impl MarkdownFence {
+    /// Update fence state for `line` (without trailing CR/LF) and report
+    /// whether `line` is inside or delimiting a fenced code block.
+    fn step(&mut self, line: &str) -> bool {
+        let trimmed = line.trim_start_matches(' ');
+        let leading_spaces = line.len() - trimmed.len();
+        let bytes = trimmed.as_bytes();
+        if leading_spaces <= 3 && !bytes.is_empty() && matches!(bytes[0], b'`' | b'~') {
+            let width = marker_run(trimmed);
+            if self.ch != 0 {
+                if bytes[0] == self.ch && width >= self.width && trimmed[width..].trim().is_empty()
+                {
+                    self.ch = 0;
+                    self.width = 0;
+                }
+                return true;
+            }
+            if width >= 3 && (bytes[0] != b'`' || !trimmed[width..].contains('`')) {
+                self.ch = bytes[0];
+                self.width = width;
+                return true;
+            }
+        }
+        self.ch != 0
+    }
+}
+
+fn marker_run(line: &str) -> usize {
+    let bytes = line.as_bytes();
+    if bytes.is_empty() {
+        return 0;
+    }
+    let first = bytes[0];
+    let mut width = 1;
+    while width < bytes.len() && bytes[width] == first {
+        width += 1;
+    }
+    width
 }
 
 pub fn has_merge_conflict(content: &str) -> bool {
-    content.lines().any(|line| {
-        let l = line.strip_suffix('\r').unwrap_or(line);
-        l.starts_with("<<<<<<<") || l.starts_with("=======") || l.starts_with(">>>>>>>")
-    })
+    if !content.contains("<<<<<<<") {
+        return false;
+    }
+    let mut fence = MarkdownFence::default();
+    let mut marker_width = 0usize;
+    let mut state = 0u8;
+    for raw_line in content.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if state == 0 && fence.step(line) {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        if bytes.len() < 7 {
+            continue;
+        }
+        let width = marker_run(line);
+        if width < 7 || (width < bytes.len() && bytes[width] != b' ') {
+            continue;
+        }
+        match state {
+            0 if bytes[0] == b'<' => {
+                marker_width = width;
+                state = 1;
+            }
+            1 if bytes[0] == b'=' && width == marker_width && width == bytes.len() => {
+                state = 2;
+            }
+            2 if bytes[0] == b'>' && width == marker_width => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 pub fn task_header(content: &str) -> (&str, &str) {
@@ -343,7 +588,7 @@ pub fn task_header(content: &str) -> (&str, &str) {
 
 pub fn parse_status(content: &str) -> Result<String, String> {
     if has_merge_conflict(content) {
-        return Err("unresolved merge conflict markers; resolve the task record first".to_string());
+        return Err(MERGE_CONFLICT_ERR.to_string());
     }
     let (header, _) = task_header(content);
     let mut found: Option<&'static str> = None;
@@ -370,7 +615,7 @@ pub fn parse_status(content: &str) -> Result<String, String> {
 
 pub fn parse_topic(content: &str) -> Result<Option<String>, String> {
     if has_merge_conflict(content) {
-        return Err("unresolved merge conflict markers; resolve the task record first".to_string());
+        return Err(MERGE_CONFLICT_ERR.to_string());
     }
     let (header, _) = task_header(content);
     parse_topic_header(header)
@@ -401,7 +646,7 @@ pub fn parse_topic_header(header: &str) -> Result<Option<String>, String> {
 
 pub fn parse_title_header(content: &str, id: &str) -> Result<String, String> {
     if has_merge_conflict(content) {
-        return Err("unresolved merge conflict markers; resolve the task record first".to_string());
+        return Err(MERGE_CONFLICT_ERR.to_string());
     }
     let (header, _) = task_header(content);
     let mut found: Option<String> = None;
@@ -420,7 +665,9 @@ pub fn parse_title_header(content: &str, id: &str) -> Result<String, String> {
             return Err(format!("expected '# {id}: <title>' heading"));
         };
         if !valid_title(title) {
-            return Err(format!("invalid task title in '# {id}: <title>' heading"));
+            return Err(format!(
+                "invalid task title in '# {id}: <title>' heading: {INVALID_TITLE_ERR}"
+            ));
         }
         found = Some(title.to_owned());
     }
@@ -464,10 +711,7 @@ pub fn with_status(content: &str, new_status: &str) -> Result<String, String> {
 
 pub fn with_title(content: &str, id: &str, new_title: &str) -> Result<String, String> {
     if !valid_title(new_title) {
-        return Err(
-            "title must be nonempty, single-line text without backslashes or U+2215 (∕)"
-                .to_string(),
-        );
+        return Err(INVALID_TITLE_ERR.to_string());
     }
     let _ = parse_status(content)?;
     let _ = parse_topic(content)?;
@@ -508,22 +752,15 @@ pub fn with_description(content: &str, body: &str) -> Result<String, String> {
     let _ = parse_status(content)?;
     let _ = parse_topic(content)?;
 
-    let eol = if content.contains("\r\n") {
+    let mut desc_start: Option<usize> = None;
+    let mut desc_end: usize = 0;
+    let mut next_section_start: usize = content.len();
+    let mut desc_eol = if content.contains("\r\n") {
         "\r\n"
     } else {
         "\n"
     };
-    let normalized = trimmed.replace("\r\n", "\n");
-    let formatted = if eol == "\r\n" {
-        normalized.replace('\n', "\r\n")
-    } else {
-        normalized.clone()
-    };
-
-    let mut desc_start: Option<usize> = None;
-    let mut desc_end: usize = 0;
-    let mut next_section_start: usize = content.len();
-    let mut in_fence: Option<(char, usize)> = None;
+    let mut fence = MarkdownFence::default();
 
     let mut offset = 0;
     while offset < content.len() {
@@ -533,28 +770,20 @@ pub fn with_description(content: &str, body: &str) -> Result<String, String> {
             None => (content.len(), content.len()),
         };
         let raw_line = &content[offset..line_end];
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let trimmed_lead = line.trim_start_matches(' ');
-        let stepped_fence = if let Some((fc, flen)) = in_fence {
-            let count = trimmed_lead.chars().take_while(|&c| c == fc).count();
-            if count >= flen && trimmed_lead[count..].trim().is_empty() {
-                in_fence = None;
-            }
-            true
-        } else if trimmed_lead.starts_with("```") || trimmed_lead.starts_with("~~~") {
-            let fc = trimmed_lead.chars().next().unwrap();
-            let count = trimmed_lead.chars().take_while(|&c| c == fc).count();
-            in_fence = Some((fc, count));
-            true
-        } else {
-            false
+        let (line, has_cr) = match raw_line.strip_suffix('\r') {
+            Some(stripped) => (stripped, true),
+            None => (raw_line, false),
         };
-
-        if !stepped_fence {
+        if !fence.step(line) {
             if desc_start.is_none() {
                 if line.trim_end_matches([' ', '\t']) == "## Description" {
                     desc_start = Some(offset);
                     desc_end = next_offset;
+                    if has_cr {
+                        desc_eol = "\r\n";
+                    } else if nl.is_some() {
+                        desc_eol = "\n";
+                    }
                 }
             } else if line.starts_with("## ") {
                 next_section_start = offset;
@@ -564,6 +793,13 @@ pub fn with_description(content: &str, body: &str) -> Result<String, String> {
         offset = next_offset;
     }
 
+    let normalized = trimmed.replace("\r\n", "\n");
+    let formatted = if desc_eol == "\r\n" {
+        normalized.replace('\n', "\r\n")
+    } else {
+        normalized.clone()
+    };
+
     let updated = if let Some(ds) = desc_start {
         let existing = &content[desc_end..next_section_start];
         if existing.replace("\r\n", "\n").trim() == normalized {
@@ -571,23 +807,26 @@ pub fn with_description(content: &str, body: &str) -> Result<String, String> {
         }
         if next_section_start < content.len() {
             format!(
-                "{}## Description{eol}{eol}{formatted}{eol}{eol}{}",
+                "{}## Description{desc_eol}{desc_eol}{formatted}{desc_eol}{desc_eol}{}",
                 &content[..ds],
                 &content[next_section_start..]
             )
         } else {
-            format!("{}## Description{eol}{eol}{formatted}{eol}", &content[..ds])
+            format!(
+                "{}## Description{desc_eol}{desc_eol}{formatted}{desc_eol}",
+                &content[..ds]
+            )
         }
     } else {
         let (header, rest) = task_header(content);
         if rest.is_empty() {
             format!(
-                "{}{eol}{eol}## Description{eol}{eol}{formatted}{eol}",
+                "{}{desc_eol}{desc_eol}## Description{desc_eol}{desc_eol}{formatted}{desc_eol}",
                 content.trim_end_matches(['\r', '\n'])
             )
         } else {
             format!(
-                "{}{eol}{eol}## Description{eol}{eol}{formatted}{eol}{eol}{}",
+                "{}{desc_eol}{desc_eol}## Description{desc_eol}{desc_eol}{formatted}{desc_eol}{desc_eol}{}",
                 header.trim_end_matches(['\r', '\n']),
                 rest.trim_start_matches(['\r', '\n'])
             )
@@ -626,4 +865,478 @@ pub fn append_note(content: &str, heading: &str, note: &str, rfc3339_utc: &str) 
         "{}\n\n## {heading} ({rfc3339_utc})\n\n{trimmed}\n",
         content.trim()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markdown_fence_rules_and_with_description_preserve_sections() {
+        // 4-space indented code fence must NOT open a fence; subsequent sections are preserved.
+        let indented_fence_doc = "\
+# DEMO-1: Indented fence
+
+Status: open
+
+## Description
+
+    ```
+    not a CommonMark fence
+    ## Not a real section because indented
+
+## Comment (2026-01-01T00:00:00Z)
+
+Keep comment.
+
+## Run result (2026-01-02T00:00:00Z)
+
+Keep result.
+";
+        let updated = with_description(indented_fence_doc, "Replacement body.").unwrap();
+        assert_eq!(
+            updated,
+            "\
+# DEMO-1: Indented fence
+
+Status: open
+
+## Description
+
+Replacement body.
+
+## Comment (2026-01-01T00:00:00Z)
+
+Keep comment.
+
+## Run result (2026-01-02T00:00:00Z)
+
+Keep result.
+"
+        );
+
+        // Inline triple-backtick span (info string contains backtick) must NOT open a fence.
+        let inline_span_doc = "\
+# DEMO-1: Inline span
+
+Status: open
+
+## Description
+
+```inline```
+
+## Comment (2026-01-01T00:00:00Z)
+
+Keep comment.
+
+## Run result (2026-01-02T00:00:00Z)
+
+Keep result.
+";
+        let updated = with_description(inline_span_doc, "Fresh body.").unwrap();
+        assert_eq!(
+            updated,
+            "\
+# DEMO-1: Inline span
+
+Status: open
+
+## Description
+
+Fresh body.
+
+## Comment (2026-01-01T00:00:00Z)
+
+Keep comment.
+
+## Run result (2026-01-02T00:00:00Z)
+
+Keep result.
+"
+        );
+
+        // Closing fence requires matching char, length >= opening, <= 3 leading spaces, and blank tail.
+        let complex_fence_doc = "\
+# DEMO-1: Complex fences
+
+Status: open
+
+## Description
+
+   ````markdown
+```
+~~~
+    ````
+```` not-a-close
+## Still inside 4-backtick fence
+   `````
+
+~~~info`with`backticks
+## Inside tilde fence
+```
+~~~
+
+## Comment (2026-01-01T00:00:00Z)
+
+Keep comment.
+";
+        let updated = with_description(complex_fence_doc, "Clean.").unwrap();
+        assert_eq!(
+            updated,
+            "\
+# DEMO-1: Complex fences
+
+Status: open
+
+## Description
+
+Clean.
+
+## Comment (2026-01-01T00:00:00Z)
+
+Keep comment.
+"
+        );
+    }
+
+    #[test]
+    fn has_merge_conflict_state_machine_and_error_wording() {
+        let cases = [
+            (
+                "status",
+                "<<<<<<< HEAD\nStatus: open\n=======\nStatus: blocked\n>>>>>>> incoming\n",
+                true,
+            ),
+            (
+                "body",
+                "Status: open\n<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> incoming\n",
+                true,
+            ),
+            (
+                "diff3",
+                "Status: open\n<<<<<<< HEAD\nleft\n||||||| base\nbase\n=======\nright\n>>>>>>> incoming",
+                true,
+            ),
+            (
+                "custom-width-crlf",
+                "Status: open\n<<<<<<<<<< ours\r\nleft\r\n==========\r\nright\r\n>>>>>>>>>> theirs\r\n",
+                true,
+            ),
+            (
+                "bare-markers",
+                "Status: open\n<<<<<<<\nleft\n=======\nright\n>>>>>>>\n",
+                true,
+            ),
+            (
+                "fenced-backtick-example",
+                "Status: open\n```diff\n<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> incoming\n```\n",
+                false,
+            ),
+            (
+                "fenced-tilde-example",
+                "Status: open\n   ~~~~text\n<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> incoming\n   ~~~~\n",
+                false,
+            ),
+            (
+                "4-space-indented-not-a-fence",
+                "Status: open\n    ```\n<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> incoming\n    ```\n",
+                true,
+            ),
+            (
+                "inline-backticks-not-a-fence",
+                "Status: open\n```inline```\n<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> incoming\n",
+                true,
+            ),
+            (
+                "after-fenced-example",
+                "Status: open\n```\nexample\n```\n<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> incoming\n",
+                true,
+            ),
+            (
+                "conflict-body-opens-fence",
+                "Status: open\n<<<<<<< HEAD\n```\nleft\n=======\nright\n>>>>>>> incoming\n",
+                true,
+            ),
+            (
+                "quoted-example",
+                "Status: open\n> <<<<<<< HEAD\n> left\n> =======\n> right\n> >>>>>>> incoming\n",
+                false,
+            ),
+            (
+                "prose",
+                "Status: open\nUse <<<<<<< and >>>>>>> in examples.\n=======\n",
+                false,
+            ),
+            (
+                "setext-h1-heading",
+                "Status: open\nHeading\n=======\n",
+                false,
+            ),
+            (
+                "mismatched-width",
+                "Status: open\n<<<<<<< HEAD\nleft\n========\nright\n>>>>>>> incoming\n",
+                false,
+            ),
+            (
+                "incomplete",
+                "Status: open\n<<<<<<< HEAD\nleft\n=======\nright\n",
+                false,
+            ),
+            (
+                "short-markers",
+                "Status: open\n<<<<<< HEAD\nleft\n======\nright\n>>>>>> incoming\n",
+                false,
+            ),
+            (
+                "trailing-text-on-separator",
+                "Status: open\n<<<<<<< HEAD\nleft\n======= extra\nright\n>>>>>>> incoming\n",
+                false,
+            ),
+            (
+                "no-space-after-open-marker",
+                "Status: open\n<<<<<<<HEAD\nleft\n=======\nright\n>>>>>>> incoming\n",
+                false,
+            ),
+        ];
+
+        for (name, content, want_conflict) in cases {
+            assert_eq!(
+                has_merge_conflict(content),
+                want_conflict,
+                "case {name}: has_merge_conflict mismatch"
+            );
+            let status_res = parse_status(content);
+            if want_conflict {
+                let err = status_res.unwrap_err();
+                assert_eq!(
+                    err,
+                    "unresolved merge conflict markers; resolve the task record before editing it",
+                    "case {name}: parse_status error wording"
+                );
+                assert_eq!(
+                    parse_topic(content).unwrap_err(),
+                    "unresolved merge conflict markers; resolve the task record before editing it",
+                    "case {name}: parse_topic error wording"
+                );
+                assert_eq!(
+                    parse_title_header(content, "DEMO-1").unwrap_err(),
+                    "unresolved merge conflict markers; resolve the task record before editing it",
+                    "case {name}: parse_title_header error wording"
+                );
+                assert!(with_status(content, "active").is_err(), "case {name}");
+            } else {
+                assert_eq!(status_res.unwrap(), "open", "case {name}");
+            }
+        }
+
+        // Fenced conflict example in description is allowed by with_description; unfenced is rejected.
+        let clean = "# DEMO-1: Clean\n\nStatus: open\n\n## Description\n\nOld.\n";
+        let fenced_body = "```diff\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n```";
+        assert!(with_description(clean, fenced_body).is_ok());
+        let unfenced_body = "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other";
+        let err = with_description(clean, unfenced_body).unwrap_err();
+        assert_eq!(
+            err,
+            "unresolved merge conflict markers; resolve the task record before editing it"
+        );
+    }
+
+    #[test]
+    fn parse_repo_config_valid_cases() {
+        let cases: &[(&str, &str, &str, &str)] = &[
+            ("prefix only", "prefix: DEMO\n", "DEMO", "main"),
+            (
+                "double-quoted value with inline comment",
+                "prefix: \"TEST\" # comment\n",
+                "TEST",
+                "main",
+            ),
+            (
+                "quoted keys values comments blank lines and CRLF",
+                "\r\n# Repository configuration\r\n'prefix': 'RUN' # ticket prefix\r\n\"default_target_branch\": \"trunk\" # primary branch\r\n",
+                "RUN",
+                "trunk",
+            ),
+            (
+                "single-quote escape",
+                "prefix: \"DEMO\"\ndefault_target_branch: 'feat''s/branch'\n",
+                "DEMO",
+                "feat's/branch",
+            ),
+            (
+                "tabs and CRLF",
+                " \t \r\n\t# comment\twith\ttabs\r\nprefix:\tDEMO\t# inline\tcomment\r\ndefault_target_branch:\t\"main\"\t# quoted\tinline\r\n\t\r\n",
+                "DEMO",
+                "main",
+            ),
+            (
+                "double-quoted hex escapes",
+                "prefix: \"\\x41\\u0042\\U00000043\"\n",
+                "ABC",
+                "main",
+            ),
+        ];
+
+        for &(name, data, want_prefix, want_target) in cases {
+            let cfg = parse_repo_config(data.as_bytes())
+                .unwrap_or_else(|e| panic!("case {name}: unexpected error: {e}"));
+            assert_eq!(cfg.prefix, want_prefix, "case {name}");
+            assert_eq!(cfg.default_target_branch, want_target, "case {name}");
+        }
+    }
+
+    #[test]
+    fn parse_repo_config_invalid_cases_and_guidance_suffix() {
+        let cases: &[(&str, &[u8], &str)] = &[
+            ("empty", b"", "missing prefix in .tasks.yml"),
+            (
+                "comments only",
+                b"# comment\n\n",
+                "missing prefix in .tasks.yml",
+            ),
+            (
+                "indented key spaces",
+                b"  prefix: TEST\n",
+                "unexpected indentation",
+            ),
+            (
+                "indented key tab",
+                b"\tprefix: TEST\n",
+                "unexpected indentation",
+            ),
+            (
+                "missing space after colon",
+                b"prefix:TEST\n",
+                "expected whitespace after ':'",
+            ),
+            (
+                "quoted key missing space after colon",
+                b"\"prefix\":TEST\n",
+                "expected whitespace after ':'",
+            ),
+            (
+                "trailing text after quoted scalar",
+                b"prefix: \"TEST\" extra\n",
+                "unexpected trailing characters after quoted scalar",
+            ),
+            (
+                "hash without space after quoted scalar",
+                b"prefix: \"TEST\"#comment\n",
+                "unexpected trailing characters after quoted scalar",
+            ),
+            (
+                "list syntax",
+                b"prefix: [A, B]\n",
+                "unsupported YAML value syntax",
+            ),
+            (
+                "unterminated single quote",
+                b"prefix: 'TEST\n",
+                "unterminated single-quoted scalar",
+            ),
+            (
+                "unterminated double quote",
+                b"prefix: \"TEST\n",
+                "unterminated double-quoted scalar",
+            ),
+            (
+                "HEAD default_target_branch",
+                b"prefix: A\ndefault_target_branch: HEAD\n",
+                "invalid default_target_branch",
+            ),
+            (
+                "reserved task/ target",
+                b"prefix: A\ndefault_target_branch: task/demo-1\n",
+                "invalid default_target_branch",
+            ),
+            ("invalid utf8", b"prefix: A\n# \xff\n", "file must be UTF-8"),
+            (
+                "raw C0 ESC",
+                b"prefix: DEMO\n# \x1b[31mred\n",
+                "at line 2: unsupported control character 0x1b",
+            ),
+            (
+                "escaped ESC",
+                b"prefix: \"DEMO\\e\"\n",
+                "at line 1: unsupported control character 0x1b",
+            ),
+            (
+                "escaped hex C1 CSI",
+                b"prefix: DEMO\ndefault_target_branch: \"main\\u009b31m\"\n",
+                "at line 2: unsupported control character 0x9b",
+            ),
+            (
+                "raw tab in single quotes",
+                b"prefix: DEMO\ndefault_target_branch: 'main\t'\n",
+                "at line 2: unsupported control character 0x09",
+            ),
+            (
+                "non-ascii hex escape does not panic",
+                "prefix: \"\\x\u{00e9}\"\n".as_bytes(),
+                "invalid hex escape sequence",
+            ),
+            (
+                "plus sign rejected in hex escape",
+                b"prefix: \"\\x+1\"\n",
+                "invalid hex escape sequence",
+            ),
+            (
+                "duplicate prefix",
+                b"prefix: A\nprefix: B\n",
+                "duplicate key \"prefix\"",
+            ),
+            (
+                "unknown key",
+                b"prefix: A\nother: value\n",
+                "unknown key \"other\"",
+            ),
+        ];
+
+        for &(name, data, want_substr) in cases {
+            let err = parse_repo_config(data).unwrap_err();
+            assert!(
+                err.contains(want_substr),
+                "case {name}: error {err:?} missing substring {want_substr:?}"
+            );
+            assert!(
+                err.contains(CONFIG_SETUP),
+                "case {name}: error {err:?} missing guidance suffix {CONFIG_SETUP:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_branch_name_and_topic_reject_head_and_at() {
+        assert!(!valid_branch_name("HEAD"));
+        assert!(!valid_branch_name("@"));
+        assert!(valid_branch_name("head"));
+        assert!(valid_branch_name("HEAD/sub"));
+        assert!(valid_branch_name("sub/HEAD"));
+        assert!(!valid_topic("HEAD"));
+        assert!(!valid_topic("@"));
+
+        let doc = "# DEMO-1: Title\n\nStatus: open\nTopic: HEAD\n\n## Description\n\nBody.\n";
+        let err = parse_topic(doc).unwrap_err();
+        assert!(
+            err.contains("expected at most one Topic: BRANCH"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_title_header_includes_validation_detail_suffix() {
+        let want = "invalid task title in '# DEMO-1: <title>' heading: title must be nonempty, single-line text without backslashes or U+2215 (∕)";
+        for bad_doc in [
+            "# DEMO-1: \n\nStatus: open\n",
+            "# DEMO-1:  Leading space\n\nStatus: open\n",
+            "# DEMO-1: Trailing space \n\nStatus: open\n",
+            "# DEMO-1: Bad\\slash\n\nStatus: open\n",
+            "# DEMO-1: Bad\u{2215}slash\n\nStatus: open\n",
+            "# DEMO-1: Bad\x1bctrl\n\nStatus: open\n",
+            "# DEMO-1: Double\r\r\n\r\nStatus: open\r\n",
+        ] {
+            let err = parse_title_header(bad_doc, "DEMO-1").unwrap_err();
+            assert_eq!(err, want, "doc = {bad_doc:?}");
+        }
+    }
 }

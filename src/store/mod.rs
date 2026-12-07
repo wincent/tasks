@@ -56,17 +56,16 @@ impl<'a> TaskStore<'a> {
             "tasks branch is not initialized; run `tasks init --prefix YOURPREFIX` first"
                 .to_string()
         })?;
-        let head_id = tasks_ref
-            .id
-            .ok_or_else(|| "refs/heads/tasks must not be symbolic".to_string())?;
+        let head_id = tasks_ref.id.ok_or_else(|| {
+            format!("{BRANCH} must be a direct branch for task configuration; {CONFIG_SETUP}")
+        })?;
 
         // Read `.tasks.yml` from committed tree (or checked-out worktree if present).
         let worktree_path = Self::location(opened);
         let checked_out = worktree_path.join(".git").exists();
 
-        let cfg_bytes = read_tree_blob_at(opened, head_id, ".tasks.yml")?
-            .ok_or_else(|| "missing .tasks.yml on refs/heads/tasks".to_string())?;
-        let config = parse_repo_config(&cfg_bytes)?;
+        let config = read_config_at(opened, head_id)?
+            .ok_or_else(|| format!(".tasks.yml is missing from {BRANCH}; {CONFIG_SETUP}"))?;
 
         // Enforce orphan history independence against default_target_branch (if it exists).
         let target_ref = format!("refs/heads/{}", config.default_target_branch);
@@ -96,12 +95,12 @@ impl<'a> TaskStore<'a> {
         let tasks_ref = reference_exact(opened, BRANCH).map_err(|_| {
             "tasks branch is missing; pass --prefix YOURPREFIX (or commit .tasks.yml on orphan refs/heads/tasks)".to_string()
         })?;
-        let head_id = tasks_ref
-            .id
-            .ok_or_else(|| "refs/heads/tasks must not be symbolic".to_string())?;
+        let head_id = tasks_ref.id.ok_or_else(|| {
+            format!("{BRANCH} must be a direct branch for task configuration; {CONFIG_SETUP}")
+        })?;
 
-        let target_branch = match read_tree_blob_at(opened, head_id, ".tasks.yml")? {
-            Some(cfg_bytes) => parse_repo_config(&cfg_bytes)?.default_target_branch,
+        let target_branch = match read_config_at(opened, head_id)? {
+            Some(cfg) => cfg.default_target_branch,
             None => DEFAULT_TARGET_BRANCH.to_owned(),
         };
 
@@ -977,26 +976,38 @@ fn create_tasks_commit(
         .map(|id| id.detach())
 }
 
-fn read_tree_blob_at(
+fn read_config_at(
     opened: &OpenedRepository,
     commit_id: gix::ObjectId,
-    rel_path: &str,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<RepoConfig>, String> {
     let tree_id = opened
         .repo
         .find_commit(commit_id)
-        .map_err(|e| format!("read commit {commit_id}: {e}"))?
+        .map_err(|e| format!("read .tasks.yml on {BRANCH}: {e}"))?
         .tree_id()
-        .map_err(|e| format!("read commit tree: {e}"))?
+        .map_err(|e| format!("read .tasks.yml on {BRANCH}: {e}"))?
         .detach();
-    let Some(blob_id) = lookup_blob_oid_in_tree(opened, tree_id, rel_path)? else {
-        return Ok(None);
-    };
-    let blob = opened
+    let hash_kind = opened.repo.object_hash();
+    let obj = opened
         .repo
-        .find_blob(blob_id)
-        .map_err(|e| format!("read blob {rel_path}: {e}"))?;
-    Ok(Some(blob.detach().data))
+        .find_object(tree_id)
+        .map_err(|e| format!("read .tasks.yml on {BRANCH}: {e}"))?;
+    for e in TreeRefIter::from_bytes(&obj.data, hash_kind) {
+        let e = e.map_err(|err| format!("read .tasks.yml on {BRANCH}: {err}"))?;
+        if e.filename == b".tasks.yml".as_bstr() {
+            if !matches!(e.mode.kind(), EntryKind::Blob | EntryKind::BlobExecutable) {
+                return Err(format!(
+                    ".tasks.yml on {BRANCH} must be a regular file; {CONFIG_SETUP}"
+                ));
+            }
+            let blob = opened
+                .repo
+                .find_blob(e.oid.to_owned())
+                .map_err(|err| format!("read .tasks.yml on {BRANCH}: {err}"))?;
+            return parse_repo_config(&blob.detach().data).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 fn lookup_blob_oid_in_tree(
@@ -1123,4 +1134,106 @@ pub fn ensure_tasks_excluded(common_dir: &std::path::Path) -> Result<(), String>
     }
     next.push_str("/tasks/\n");
     atomic_write(&exclude, next.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("utf8 stdout")
+    }
+
+    #[test]
+    fn open_reports_go_guidance_for_missing_and_symlink_tasks_yml() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]);
+
+        // Empty orphan refs/heads/tasks without .tasks.yml
+        let empty_tree = run_git(&repo_dir, &["hash-object", "-t", "tree", "/dev/null"]);
+        let empty_commit = run_git(
+            &repo_dir,
+            &["commit-tree", empty_tree.trim(), "-m", "empty tasks"],
+        );
+        run_git(&repo_dir, &["update-ref", BRANCH, empty_commit.trim(), ""]);
+
+        let env = DiscoveryEnv {
+            home: Some(tmp.path().to_path_buf()),
+            ..DiscoveryEnv::default()
+        };
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let err = TaskStore::open(&opened, &env).err().unwrap();
+        assert_eq!(
+            err,
+            format!(".tasks.yml is missing from {BRANCH}; {CONFIG_SETUP}")
+        );
+
+        // Symlink .tasks.yml on refs/heads/tasks
+        let blob = run_git(&repo_dir, &["hash-object", "-w", "--stdin"]);
+        let mut mktree = Command::new("git")
+            .current_dir(&repo_dir)
+            .args(["mktree"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        writeln!(
+            mktree.stdin.as_mut().unwrap(),
+            "120000 blob {}\t.tasks.yml",
+            blob.trim()
+        )
+        .unwrap();
+        let mktree_out = mktree.wait_with_output().unwrap();
+        assert!(mktree_out.status.success());
+        let symlink_tree = String::from_utf8(mktree_out.stdout).unwrap();
+        let symlink_commit = run_git(
+            &repo_dir,
+            &[
+                "commit-tree",
+                symlink_tree.trim(),
+                "-p",
+                empty_commit.trim(),
+                "-m",
+                "symlink config",
+            ],
+        );
+        run_git(
+            &repo_dir,
+            &[
+                "update-ref",
+                BRANCH,
+                symlink_commit.trim(),
+                empty_commit.trim(),
+            ],
+        );
+
+        let opened2 = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let err = TaskStore::open(&opened2, &env).err().unwrap();
+        assert_eq!(
+            err,
+            format!(".tasks.yml on {BRANCH} must be a regular file; {CONFIG_SETUP}")
+        );
+    }
 }
