@@ -403,6 +403,8 @@ exec sleep 10
             );
             thread::sleep(std::time::Duration::from_millis(10));
         }
+        // SAFETY: `child` is our direct unreaped child (`child.wait()` runs on
+        // the next line), so its PID cannot have been reused.
         assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, sig_num) }, 0);
 
         let status = child.wait().expect("wait tasks show");

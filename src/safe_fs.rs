@@ -121,6 +121,8 @@ pub fn open_regular_truncate(path: &Path, mode: u32) -> Result<File, SafeFsError
         return Err(SafeFsError::NotRegularFile);
     }
     // Clear O_NONBLOCK now that regular-file verification succeeded.
+    // SAFETY: `file` is a live owned descriptor just opened and verified as a
+    // regular file; `F_GETFL`/`F_SETFL` take no pointer arguments.
     unsafe {
         let cur = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
         if cur >= 0 && (cur & libc::O_NONBLOCK) != 0 {
@@ -164,6 +166,8 @@ pub fn open_regular_append(path: &Path, mode: u32) -> Result<File, SafeFsError> 
         return Err(SafeFsError::NotRegularFile);
     }
     // Clear O_NONBLOCK now that regular-file verification succeeded.
+    // SAFETY: `file` is a live owned descriptor just opened and verified as a
+    // regular file; `F_GETFL`/`F_SETFL` take no pointer arguments.
     unsafe {
         let cur = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
         if cur >= 0 && (cur & libc::O_NONBLOCK) != 0 {
@@ -426,6 +430,8 @@ fn open_or_create_parent_dir(
 }
 
 fn fstatat_nofollow(parent_fd: &OwnedFd, c_leaf: &[u8]) -> io::Result<Option<libc::stat>> {
+    // SAFETY: `libc::stat` is a plain C POD struct where all-zero bits are
+    // valid prior to initialization by `fstatat`.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `parent_fd` is a valid directory fd and `c_leaf` is NUL-terminated.
     let rc = unsafe {

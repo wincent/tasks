@@ -25,6 +25,10 @@ impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         for &pid in &self.0 {
             if pid > 0 {
+                // SAFETY: `pid > 0` was recorded from a process spawned by
+                // this test (in its own session via `setsid()`), and `kill`
+                // takes no pointer arguments; cleaning up both `-pid` and `pid`
+                // prevents leaked helpers on test failure.
                 unsafe {
                     libc::kill(-pid, libc::SIGKILL);
                     libc::kill(pid, libc::SIGKILL);
@@ -90,6 +94,8 @@ fn pid_alive(pid: libc::pid_t) -> bool {
     if pid <= 0 {
         return false;
     }
+    // SAFETY: `pid > 0` and signal `0` probes process existence without
+    // delivering a signal.
     let rc = unsafe { libc::kill(pid, 0) };
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
@@ -98,6 +104,8 @@ fn pgroup_alive(pid: libc::pid_t) -> bool {
     if pid <= 1 {
         return false;
     }
+    // SAFETY: `pid > 1` and signal `0` probes process-group existence without
+    // delivering a signal.
     let rc = unsafe { libc::kill(-pid, 0) };
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
@@ -472,6 +480,8 @@ wait
 
     // Give `tasks run` a moment to settle into wait loop, then send SIGINT.
     std::thread::sleep(Duration::from_millis(100));
+    // SAFETY: `child` is our direct unreaped child (`child.wait()` runs on the
+    // next line), so its PID cannot have been reused.
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGINT);
     }
@@ -557,6 +567,8 @@ wait
         .unwrap();
     let _guard2 = ProcessGroupGuard(vec![pi_pid2]);
     std::thread::sleep(Duration::from_millis(100));
+    // SAFETY: `child2` is our direct unreaped child (`child2.wait()` runs on
+    // the next line), so its PID cannot have been reused.
     unsafe {
         libc::kill(child2.id() as libc::pid_t, libc::SIGINT);
     }
@@ -1183,6 +1195,9 @@ exit 0
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // SAFETY: Runs in the forked child before `execve` and only invokes
+    // async-signal-safe `fcntl(F_GETFD)`/`fcntl(F_SETFD)` on `write_raw`,
+    // which belongs to `pipe_w` (kept open in the parent until after `spawn`).
     unsafe {
         cmd.pre_exec(move || {
             let flags = libc::fcntl(write_raw, libc::F_GETFD);

@@ -1,7 +1,12 @@
 use std::io::Write;
 
 pub fn columns_fd(fd: i32) -> usize {
+    // SAFETY: `libc::winsize` is a plain C struct of integers where an
+    // all-zero bit pattern is valid.
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: `&mut ws` is a valid, aligned writable `libc::winsize` buffer
+    // for `TIOCGWINSZ`; if `fd` is closed or not a TTY, `ioctl` returns `-1`
+    // without modifying the result and `columns_fd` returns `0`.
     let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
     if rc == 0 { ws.ws_col as usize } else { 0 }
 }

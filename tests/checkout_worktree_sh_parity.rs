@@ -845,6 +845,8 @@ fn test_sh_shared_lock_survives_sigkill_and_background_child() {
     assert_eq!(ready, "ready\n");
 
     // Kill `tasks sh` itself with SIGKILL.
+    // SAFETY: `child` is our direct unreaped child process (`child.wait()`
+    // runs on the next line), so its PID cannot have been reused.
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGKILL);
     }
@@ -919,6 +921,8 @@ fn test_sh_shared_lock_survives_sigkill_and_background_child() {
     assert!(wt1_canon.exists());
 
     // Kill the background grandchild; cleanup should now remove the worktree.
+    // SAFETY: `bg_pid > 0` was just recorded by this test's `sleep 60`
+    // grandchild and is currently alive holding the checkout-use lock.
     unsafe {
         libc::kill(bg_pid, libc::SIGKILL);
     }
@@ -978,6 +982,8 @@ fn test_sh_sigterm_forwarding_escalation_and_parent_wifsignaled() {
     assert_eq!(ready, "ready\n");
 
     let start = Instant::now();
+    // SAFETY: `child` is our direct unreaped child process (`child.wait()`
+    // runs on the next line), so its PID cannot have been reused.
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
     }
@@ -1025,6 +1031,8 @@ fn test_sh_sigterm_forwarding_escalation_and_parent_wifsignaled() {
     assert_eq!(ready2, "ready\n");
 
     let start2 = Instant::now();
+    // SAFETY: `child2` is our direct unreaped child process (`child2.wait()`
+    // runs on the next line), so its PID cannot have been reused.
     unsafe {
         libc::kill(child2.id() as libc::pid_t, libc::SIGTERM);
     }
@@ -1044,6 +1052,8 @@ fn test_sh_sigterm_forwarding_escalation_and_parent_wifsignaled() {
         .trim()
         .parse()
         .unwrap();
+    // SAFETY: Signal `0` performs an existence check on `stubborn_pid` without
+    // delivering a signal.
     let alive = unsafe { libc::kill(stubborn_pid, 0) == 0 };
     assert!(
         !alive,

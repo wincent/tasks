@@ -25,6 +25,10 @@ impl Drop for PidGuard {
     fn drop(&mut self) {
         for &pid in &self.0 {
             if pid > 1 {
+                // SAFETY: `pid > 1` was recorded from a process spawned by
+                // this test, and `kill` takes no pointer arguments; cleaning up
+                // both `-pid` and `pid` prevents leaked background helpers on
+                // test failure.
                 unsafe {
                     let _ = libc::kill(-pid, libc::SIGKILL);
                     let _ = libc::kill(pid, libc::SIGKILL);
@@ -106,6 +110,8 @@ fn pid_alive(pid: libc::pid_t) -> bool {
     if pid <= 1 {
         return false;
     }
+    // SAFETY: `pid > 1` and signal `0` probes process existence without
+    // delivering a signal.
     let rc = unsafe { libc::kill(pid, 0) };
     if rc == 0 {
         return true;
@@ -499,6 +505,8 @@ fn test_lock_lending_across_sigkill_and_background_grandchildren() {
     assert!(probe_lock_held(&rlock1).unwrap());
 
     // Kill launcher with SIGKILL and reap it.
+    // SAFETY: `launcher` is our direct unreaped child (`launcher.wait()` runs
+    // on the next line), so `launcher_pid` cannot have been reused.
     unsafe {
         let _ = libc::kill(launcher_pid, libc::SIGKILL);
     }
@@ -547,6 +555,8 @@ fn test_lock_lending_across_sigkill_and_background_grandchildren() {
         matches!(StateLock::try_exclusive(&rlock2), Err(LockError::Busy)),
         "run lock must stay held by surviving run grandchild"
     );
+    // SAFETY: `bg2_pid` was just recorded by this test's `sleep 60` grandchild
+    // and is confirmed alive holding `tlock2`/`rlock2`.
     unsafe {
         let _ = libc::kill(bg2_pid, libc::SIGKILL);
     }
@@ -578,6 +588,8 @@ fn test_lock_lending_across_sigkill_and_background_grandchildren() {
         matches!(StateLock::try_exclusive(&rlock3), Err(LockError::Busy)),
         "run lock must stay held by surviving interactive pi grandchild"
     );
+    // SAFETY: `bg3_pid` was just recorded by this test's `sleep 60` grandchild
+    // and is confirmed alive holding `tlock3`/`rlock3`.
     unsafe {
         let _ = libc::kill(bg3_pid, libc::SIGKILL);
     }
@@ -630,6 +642,8 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
     guard.0.push(sh_child_pid);
 
     // SIGKILL the `tasks sh` launcher and reap it.
+    // SAFETY: `sh_launcher` is our direct unreaped child (`sh_launcher.wait()`
+    // runs on the next line), so `sh_launcher_pid` cannot have been reused.
     unsafe {
         let _ = libc::kill(sh_launcher_pid, libc::SIGKILL);
     }
@@ -668,6 +682,8 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
         matches!(StateLock::try_exclusive(&lease4), Err(LockError::Busy)),
         "checkout-use lease must remain held by surviving tasks sh grandchild"
     );
+    // SAFETY: `sh_bg_pid` was just recorded by this test's `sleep 60`
+    // grandchild and is confirmed alive holding `lease4`.
     unsafe {
         let _ = libc::kill(sh_bg_pid, libc::SIGKILL);
     }

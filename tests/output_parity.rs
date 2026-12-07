@@ -240,6 +240,10 @@ fn run_in_pty_until(
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
                     if String::from_utf8_lossy(&buf).contains(&sentinel) {
+                        // SAFETY: `child_pid` is our direct unreaped child
+                        // (`child.wait()` does not run until after the
+                        // sentinel or deadline triggers), and `kill` takes no
+                        // pointer arguments.
                         unsafe {
                             libc::kill(child_pid, libc::SIGINT);
                         }
@@ -248,6 +252,8 @@ fn run_in_pty_until(
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if std::time::Instant::now() >= deadline {
+                        // SAFETY: `child_pid` is our direct child, still
+                        // blocked waiting to be terminated on timeout.
                         unsafe {
                             libc::kill(child_pid, libc::SIGKILL);
                         }

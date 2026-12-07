@@ -25,6 +25,10 @@ impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         for &pid in &self.0 {
             if pid > 0 {
+                // SAFETY: `pid > 0` was recorded from a process spawned by
+                // this test (in its own session via `setsid()`), and `kill`
+                // takes no pointer arguments; cleaning up both `-pid` and `pid`
+                // tears down any test process that survived a failed assertion.
                 unsafe {
                     libc::kill(-pid, libc::SIGKILL);
                     libc::kill(pid, libc::SIGKILL);
@@ -266,6 +270,7 @@ fn wait_until<F: FnMut() -> bool>(timeout: Duration, desc: &str, mut pred: F) {
 }
 
 fn pid_alive(pid: libc::pid_t) -> bool {
+    // SAFETY: Signal `0` probes process existence without delivering a signal.
     unsafe { libc::kill(pid, 0) == 0 }
 }
 

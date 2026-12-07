@@ -32,6 +32,8 @@ impl Drop for PidGuard {
     fn drop(&mut self) {
         for &pid in &self.0 {
             if pid > 0 {
+                // SAFETY: `pid > 0` was recorded from a background helper
+                // spawned by this test, and `kill` takes no pointer arguments.
                 unsafe {
                     libc::kill(pid, libc::SIGKILL);
                 }
@@ -250,10 +252,11 @@ fn test_parallel_detached_grandchild_holding_stdout_does_not_hang() {
     // Confirm at least one grandchild is STILL alive holding run-<N>.log open,
     // proving we returned without waiting for pipe/FD EOF.
     assert!(
-        guard
-            .0
-            .iter()
-            .any(|&pid| unsafe { libc::kill(pid, 0) == 0 }),
+        guard.0.iter().any(|&pid| {
+            // SAFETY: Signal `0` probes process existence without delivering a
+            // signal.
+            unsafe { libc::kill(pid, 0) == 0 }
+        }),
         "expected detached sleep grandchildren to still be alive after worker exit"
     );
 
@@ -936,6 +939,8 @@ fn test_parallel_real_pty_watch_and_sigint_clean_termination() {
     }
 
     // Send SIGINT to `tasks run --parallel`.
+    // SAFETY: `child` is our direct unreaped child (`child.wait()` runs on the
+    // next line), so its PID cannot have been reused.
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGINT);
     }
@@ -1087,6 +1092,8 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
     }
 
     let start = Instant::now();
+    // SAFETY: `term_child` is our direct unreaped child (`term_child.wait()`
+    // runs on the next line), so its PID cannot have been reused.
     unsafe {
         libc::kill(term_child.id() as libc::pid_t, libc::SIGTERM);
     }
