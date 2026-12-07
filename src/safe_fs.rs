@@ -53,39 +53,34 @@ impl std::error::Error for SafeFsError {}
 /// `O_NOFOLLOW` when `no_follow` is true), verified with `fstat`.
 /// Never blocks on FIFOs or device nodes and eliminates Lstat-to-Open TOCTOU.
 pub fn open_regular_file(path: &Path, no_follow: bool) -> Result<(File, Metadata), SafeFsError> {
-    let bytes = path.as_os_str().as_bytes();
-    if bytes.contains(&0) {
+    if path.as_os_str().as_bytes().contains(&0) {
         return Err(SafeFsError::NotRegularFile);
     }
-    let mut c_path = Vec::with_capacity(bytes.len() + 1);
-    c_path.extend_from_slice(bytes);
-    c_path.push(0);
 
-    let mut flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let mut flags = libc::O_NONBLOCK;
     if no_follow {
         flags |= libc::O_NOFOLLOW;
     }
 
-    // SAFETY: `c_path` is NUL-terminated and lives across the syscall.
-    let fd = unsafe { libc::open(c_path.as_ptr().cast(), flags) };
-    if fd < 0 {
-        let err = io::Error::last_os_error();
-        let raw = err.raw_os_error().unwrap_or(0);
-        if err.kind() == io::ErrorKind::NotFound {
-            return Err(SafeFsError::NotFound);
-        }
-        if (no_follow && raw == libc::ELOOP)
-            || raw == libc::EISDIR
-            || raw == libc::ENXIO
-            || raw == libc::EOPNOTSUPP
-        {
-            return Err(SafeFsError::NotRegularFile);
-        }
-        return Err(SafeFsError::Io(err));
-    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(|err| {
+            let raw = err.raw_os_error().unwrap_or(0);
+            if err.kind() == io::ErrorKind::NotFound {
+                return SafeFsError::NotFound;
+            }
+            if (no_follow && raw == libc::ELOOP)
+                || raw == libc::EISDIR
+                || raw == libc::ENXIO
+                || raw == libc::EOPNOTSUPP
+            {
+                return SafeFsError::NotRegularFile;
+            }
+            SafeFsError::Io(err)
+        })?;
 
-    // SAFETY: `fd` is a valid, freshly opened file descriptor owned by us.
-    let file = unsafe { File::from_raw_fd(fd) };
     let meta = file.metadata().map_err(SafeFsError::Io)?;
     if !meta.file_type().is_file() {
         return Err(SafeFsError::NotRegularFile);
@@ -99,33 +94,28 @@ pub fn open_regular_file(path: &Path, no_follow: bool) -> Result<(File, Metadata
 /// zero length only after regular-file verification succeeds (matching Go
 /// `state.OpenRegularTruncate`).
 pub fn open_regular_truncate(path: &Path, mode: u32) -> Result<File, SafeFsError> {
-    let bytes = path.as_os_str().as_bytes();
-    if bytes.contains(&0) {
+    if path.as_os_str().as_bytes().contains(&0) {
         return Err(SafeFsError::NotRegularFile);
     }
-    let mut c_path = Vec::with_capacity(bytes.len() + 1);
-    c_path.extend_from_slice(bytes);
-    c_path.push(0);
 
-    let flags =
-        libc::O_CREAT | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-    // SAFETY: `c_path` is NUL-terminated and lives across the syscall.
-    let fd = unsafe { libc::open(c_path.as_ptr().cast(), flags, mode as libc::c_uint) };
-    if fd < 0 {
-        let err = io::Error::last_os_error();
-        let raw = err.raw_os_error().unwrap_or(0);
-        if raw == libc::ELOOP
-            || raw == libc::EISDIR
-            || raw == libc::ENXIO
-            || raw == libc::EOPNOTSUPP
-        {
-            return Err(SafeFsError::NotRegularFile);
-        }
-        return Err(SafeFsError::Io(err));
-    }
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|err| {
+            let raw = err.raw_os_error().unwrap_or(0);
+            if raw == libc::ELOOP
+                || raw == libc::EISDIR
+                || raw == libc::ENXIO
+                || raw == libc::EOPNOTSUPP
+            {
+                return SafeFsError::NotRegularFile;
+            }
+            SafeFsError::Io(err)
+        })?;
 
-    // SAFETY: `fd` is a valid, freshly opened file descriptor owned by us.
-    let file = unsafe { File::from_raw_fd(fd) };
     let meta = file.metadata().map_err(SafeFsError::Io)?;
     if !meta.file_type().is_file() {
         return Err(SafeFsError::NotRegularFile);
@@ -147,37 +137,28 @@ pub fn open_regular_truncate(path: &Path, mode: u32) -> Result<File, SafeFsError
 /// clear `O_NONBLOCK` (matching Go `openRegularAppend`). Preserves existing
 /// file permissions and inode.
 pub fn open_regular_append(path: &Path, mode: u32) -> Result<File, SafeFsError> {
-    let bytes = path.as_os_str().as_bytes();
-    if bytes.contains(&0) {
+    if path.as_os_str().as_bytes().contains(&0) {
         return Err(SafeFsError::NotRegularFile);
     }
-    let mut c_path = Vec::with_capacity(bytes.len() + 1);
-    c_path.extend_from_slice(bytes);
-    c_path.push(0);
 
-    let flags = libc::O_CREAT
-        | libc::O_WRONLY
-        | libc::O_APPEND
-        | libc::O_NOFOLLOW
-        | libc::O_NONBLOCK
-        | libc::O_CLOEXEC;
-    // SAFETY: `c_path` is NUL-terminated and lives across the syscall.
-    let fd = unsafe { libc::open(c_path.as_ptr().cast(), flags, mode as libc::c_uint) };
-    if fd < 0 {
-        let err = io::Error::last_os_error();
-        let raw = err.raw_os_error().unwrap_or(0);
-        if raw == libc::ELOOP
-            || raw == libc::EISDIR
-            || raw == libc::ENXIO
-            || raw == libc::EOPNOTSUPP
-        {
-            return Err(SafeFsError::NotRegularFile);
-        }
-        return Err(SafeFsError::Io(err));
-    }
+    let file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|err| {
+            let raw = err.raw_os_error().unwrap_or(0);
+            if raw == libc::ELOOP
+                || raw == libc::EISDIR
+                || raw == libc::ENXIO
+                || raw == libc::EOPNOTSUPP
+            {
+                return SafeFsError::NotRegularFile;
+            }
+            SafeFsError::Io(err)
+        })?;
 
-    // SAFETY: `fd` is a valid, freshly opened file descriptor owned by us.
-    let file = unsafe { File::from_raw_fd(fd) };
     let meta = file.metadata().map_err(SafeFsError::Io)?;
     if !meta.file_type().is_file() {
         return Err(SafeFsError::NotRegularFile);
@@ -364,23 +345,12 @@ pub fn validate_worktree_rel_path(rela_path: &[u8]) -> Result<Vec<&[u8]>, String
 }
 
 fn open_worktree_root_dir(root: &Path) -> Result<OwnedFd, String> {
-    let c_root = to_c_path_bytes(root.as_os_str().as_bytes())?;
-    // SAFETY: `c_root` is NUL-terminated and lives across the syscall.
-    let fd = unsafe {
-        libc::open(
-            c_root.as_ptr().cast(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(format!(
-            "open worktree root {}: {}",
-            root.display(),
-            io::Error::last_os_error()
-        ));
-    }
-    // SAFETY: `fd` is a valid, freshly opened directory descriptor owned by us.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(root)
+        .map_err(|e| format!("open worktree root {}: {e}", root.display()))?;
+    Ok(OwnedFd::from(file))
 }
 
 fn open_or_create_parent_dir(
@@ -1018,5 +988,34 @@ mod tests {
             open_regular_append(&subdir, 0o644),
             Err(SafeFsError::NotRegularFile)
         ));
+    }
+
+    #[test]
+    fn open_helpers_reject_interior_nul_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real_file = tmp.path().join("real.txt");
+        fs::write(&real_file, b"keep").unwrap();
+
+        let nul_file = PathBuf::from(format!("{}\0ignored", real_file.display()));
+        assert!(matches!(
+            open_regular_file(&nul_file, true),
+            Err(SafeFsError::NotRegularFile)
+        ));
+        assert!(matches!(
+            open_regular_file(&nul_file, false),
+            Err(SafeFsError::NotRegularFile)
+        ));
+        assert!(matches!(
+            open_regular_truncate(&nul_file, 0o600),
+            Err(SafeFsError::NotRegularFile)
+        ));
+        assert!(matches!(
+            open_regular_append(&nul_file, 0o600),
+            Err(SafeFsError::NotRegularFile)
+        ));
+        assert_eq!(fs::read(&real_file).unwrap(), b"keep");
+
+        let nul_dir = PathBuf::from(format!("{}\0ignored", tmp.path().display()));
+        assert!(open_worktree_root_dir(&nul_dir).is_err());
     }
 }

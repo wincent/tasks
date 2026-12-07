@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use gix::bstr::{BString, ByteSlice};
@@ -624,23 +624,16 @@ pub fn check_readable_path_directories(
 }
 
 fn open_dir_checked(path: &Path, no_follow: bool) -> Result<(), String> {
-    let bytes = path.as_os_str().as_bytes();
-    let mut c_path = Vec::with_capacity(bytes.len() + 1);
-    c_path.extend_from_slice(bytes);
-    c_path.push(0);
-    let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let mut flags = libc::O_DIRECTORY | libc::O_NONBLOCK;
     if no_follow {
         flags |= libc::O_NOFOLLOW;
     }
-    let fd = unsafe { libc::open(c_path.as_ptr().cast(), flags) };
-    if fd < 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(format!(
-            "inspect worktree directories: {}: {err}",
-            path.display()
-        ));
-    }
-    unsafe { libc::close(fd) };
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(|err| format!("inspect worktree directories: {}: {err}", path.display()))?;
+    drop(dir);
     // Check execute (+x) permission by statting `<dir>/.`.
     fs::symlink_metadata(path.join("."))
         .map_err(|e| format!("inspect worktree directories: {}: {e}", path.display()))?;
@@ -1281,4 +1274,30 @@ pub fn remove_worktree_with_cwd(
 #[allow(dead_code)]
 fn _keep_meta_ext(m: &fs::Metadata) -> u64 {
     m.ino()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn open_dir_checked_enforces_dir_nofollow_and_rejects_interior_nul() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real_dir = tmp.path().join("real");
+        fs::create_dir(&real_dir).unwrap();
+        let link_dir = tmp.path().join("link");
+        symlink(&real_dir, &link_dir).unwrap();
+        let file = tmp.path().join("file.txt");
+        fs::write(&file, b"hi").unwrap();
+
+        open_dir_checked(&real_dir, true).unwrap();
+        open_dir_checked(&link_dir, false).unwrap();
+        assert!(open_dir_checked(&link_dir, true).is_err());
+        assert!(open_dir_checked(&file, false).is_err());
+
+        let nul_dir = PathBuf::from(format!("{}\0ignored", real_dir.display()));
+        assert!(open_dir_checked(&nul_dir, false).is_err());
+        assert!(open_dir_checked(&nul_dir, true).is_err());
+    }
 }
