@@ -1,6 +1,6 @@
 # TASKS-333: Fix tasks status partial-error reporting and status --watch preflight order
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
