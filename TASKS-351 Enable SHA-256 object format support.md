@@ -1,4 +1,4 @@
-# TASKS-351: Enable SHA-256 object format and reftable reference storage support
+# TASKS-351: Enable SHA-256 object format support
 
 Status: blocked
 
@@ -20,4 +20,4 @@ The Rust + `gitoxide` port (`8ec8531`, merged into `main`) currently enables onl
 
 ## Comment (2026-12-07T22:45:29Z)
 
-Reviewed commit  (SHA-256 object format support, hash-aware index validation,  commit signing/verification, fail-closed repository format/extension validation, ADR-0013 update, and end-to-end integration tests). Accepting and merging the SHA-256 implementation now; reftable reference storage support (, blocked on upstream  adding a reftable backend) has been split out into TASKS-356.
+Reviewed commit `d03b7df` (SHA-256 object format support, hash-aware index validation, `gpgsig-sha256` commit signing/verification, fail-closed repository format/extension validation, ADR-0013 update, and end-to-end integration tests). Accepting and merging the SHA-256 implementation now; reftable reference storage support (`extensions.refStorage = reftable`, blocked on upstream `gix` adding a reftable backend) has been split out into TASKS-356.
