@@ -1,6 +1,6 @@
 # TASKS-325: Align CLI arg parsing, usage exit code 2, --help/--version, autocorrect archive guard, and stdio parity with Go
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -29,3 +29,7 @@ Fix all cross-cutting CLI argument parsing, exit code, help/version dispatch, au
 
 - Run `bin/test`, `bin/vet`, and `bin/check-format`.
 - Add integration tests covering `--help --bogus`, `--version extra`, `__run-detached --help`, exit code 2 before repo discovery for invalid numbers/`--query`/`search ""`/`go 13`/`sh 1 ""`/prefix mismatches/duplicates, `arcihve 1` piped refusal & PTY confirmation, `init --prefix` rejection, piped vs PTY stderr sanitization, and stdout write error propagation.
+
+## Merged (2026-12-07T10:21:54Z)
+
+Merged into `rust` at `978ed3ad819533bf0ad471c621ad825716a5c1b0`.
