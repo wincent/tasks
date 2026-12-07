@@ -1,16 +1,17 @@
 mod common;
 
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use common::{PtyOptions, PtySize, open_pty as open_pty_with};
 
-use tasks::cli::workflow::{checkout_session_path, read_task_session, run_log_path};
+use tasks::cli::workflow::{DetachedReady, checkout_session_path, read_task_session, run_log_path};
 use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
 use tasks::state::repo_state_dir;
 use tasks::store::{TaskStore, with_status};
@@ -1055,4 +1056,177 @@ esac
     assert!(out3.contains("Needs attention: blocked after ANSI"));
     assert!(err3.contains("Needs attention: blocked after ANSI"));
     assert_eq!(env.task_status(3), "blocked");
+}
+
+// TASKS-335: `__run-detached` must validate and adopt `--ready-fd` before
+// repository discovery (`open_repo` / `TaskStore::open`) so a closed/uninherited
+// descriptor fails closed instead of stealing an FD opened during discovery,
+// while valid inherited descriptors and `tasks run --background` continue to
+// report readiness cleanly.
+#[test]
+fn test_detached_ready_fd_adoption_rejects_uninherited_before_repo_discovery() {
+    let env = TestEnv::new("RFD");
+    env.create_task("Ready FD test", "body 1");
+
+    let pi_marker = env.tmp.path().join("pi-ran");
+    env.install_mock_pi(&format!(
+        r#"#!/bin/sh
+echo "ran" > {marker:?}
+echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"No changes needed."}}]}}}}'
+exit 0
+"#,
+        marker = pi_marker
+    ));
+
+    // 1. Inside a valid repository with closed FDs 3 and 4 (explicitly closed via
+    //    `sh` before `exec`ing `tasks`), `--ready-fd=3` / `--ready-fd=4` must fail
+    //    closed BEFORE `open_repo` / `TaskStore::open` can allocate those FDs.
+    for fd in ["3", "4"] {
+        let out = Command::new("sh")
+            .args([
+                "-c",
+                "exec 3>&- 4>&-; exec \"$1\" __run-detached \"--ready-fd=$2\" 1",
+                "_",
+                TASKS_BIN,
+                fd,
+            ])
+            .current_dir(&env.repo_dir)
+            .env("HOME", env.tmp.path())
+            .env("XDG_CONFIG_HOME", &env.xdg_dir)
+            .env("PATH", env.path_env())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &env.no_gitconfig)
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn sh for closed ready-fd");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "closed --ready-fd={fd} must exit 1; stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(stdout.is_empty(), "expected empty stdout, got {stdout:?}");
+        assert!(
+            stderr.contains("invalid readiness descriptor"),
+            "closed --ready-fd={fd} expected readiness descriptor error, got {stderr:?}"
+        );
+    }
+
+    // Also verify a higher uninherited FD directly without `sh`.
+    let (code99, out99, err99) = env.run_tasks(&["__run-detached", "--ready-fd=99", "1"], &[]);
+    assert_eq!(code99, 1, "out={out99:?} err={err99:?}");
+    assert!(out99.is_empty());
+    assert!(
+        err99.contains("invalid readiness descriptor"),
+        "got {err99:?}"
+    );
+    assert!(
+        !pi_marker.exists(),
+        "mock pi must not run when --ready-fd is closed"
+    );
+    assert!(
+        !run_log_path(&env.state_dir(), 1).exists(),
+        "run log must not be created when --ready-fd is closed"
+    );
+    assert_eq!(env.task_status(1), "open");
+
+    // 2. Outside any git repository, closed `--ready-fd=3` still fails with
+    //    `invalid readiness descriptor` (NOT `not a git repository`), proving
+    //    FD adoption runs before `open_repo`.
+    let non_repo = TempDir::new().unwrap();
+    let out_non_repo = Command::new("sh")
+        .args([
+            "-c",
+            "exec 3>&-; exec \"$1\" __run-detached --ready-fd=3 1",
+            "_",
+            TASKS_BIN,
+        ])
+        .current_dir(non_repo.path())
+        .env("HOME", env.tmp.path())
+        .env("XDG_CONFIG_HOME", &env.xdg_dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", &env.no_gitconfig)
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn sh in non-repo");
+    let non_repo_err = String::from_utf8_lossy(&out_non_repo.stderr);
+    assert_eq!(out_non_repo.status.code(), Some(1), "err={non_repo_err:?}");
+    assert!(
+        non_repo_err.contains("invalid readiness descriptor"),
+        "expected readiness error before repo discovery, got {non_repo_err:?}"
+    );
+
+    // 3. Invalid `--ready-fd` values fail with exit code 2.
+    for args in [
+        &["__run-detached", "1"][..],
+        &["__run-detached", "--ready-fd=-1", "1"][..],
+        &["__run-detached", "--ready-fd=0", "1"][..],
+        &["__run-detached", "--ready-fd=1", "1"][..],
+        &["__run-detached", "--ready-fd=2", "1"][..],
+        &["__run-detached", "--ready-fd=abc", "1"][..],
+    ] {
+        let (code, _, err) = env.run_tasks(args, &[]);
+        assert_eq!(code, 2, "args={args:?} err={err:?}");
+    }
+
+    // 4. With a legitimately inherited readiness pipe in a non-repo directory,
+    //    `__run-detached` adopts the FD first and delivers the `open_repo`
+    //    failure as structured JSON on the readiness pipe.
+    let (mut pipe_r, pipe_w) = io::pipe().expect("readiness pipe");
+    let write_raw = pipe_w.as_raw_fd();
+    let mut cmd = env.base_cmd(
+        &["__run-detached", &format!("--ready-fd={write_raw}"), "1"],
+        &[],
+    );
+    cmd.current_dir(non_repo.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(move || {
+            let flags = libc::fcntl(write_raw, libc::F_GETFD);
+            if flags == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::fcntl(write_raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().expect("spawn __run-detached with valid pipe");
+    drop(pipe_w);
+    let mut ready_buf = String::new();
+    pipe_r
+        .read_to_string(&mut ready_buf)
+        .expect("read early error json");
+    let out_early = child.wait_with_output().expect("wait early child");
+    assert_eq!(out_early.status.code(), Some(1));
+    let decoded: DetachedReady =
+        serde_json::from_str(ready_buf.trim()).expect("decode early DetachedReady json");
+    assert!(!decoded.ok);
+    assert_eq!(decoded.exit_code, 1);
+    assert!(
+        !decoded.error.is_empty(),
+        "expected non-empty repo discovery error in readiness payload: {decoded:?}"
+    );
+
+    // 5. Normal `tasks run 1 --background` still reports readiness cleanly.
+    let mut guard = ProcessGroupGuard(Vec::new());
+    let (code, out, err) = env.run_tasks(&["run", "1", "--background"], &[]);
+    assert_eq!(code, 0, "run 1 --background failed:\nout={out}\nerr={err}");
+    assert!(out.contains("RFD-1: Ready FD test\n"), "out={out:?}");
+    assert!(out.contains("Topic: main\n"), "out={out:?}");
+    assert!(out.contains("Checkout: "), "out={out:?}");
+    assert!(out.contains("Session: "), "out={out:?}");
+    assert!(out.contains("Log: "), "out={out:?}");
+    let pid = parse_bg_pid(&out);
+    guard.0.push(pid);
+    wait_until(
+        Duration::from_secs(15),
+        "background task 1 to finish",
+        || env.task_status(1) == "closed" && !pid_alive(pid),
+    );
+    assert!(pi_marker.exists(), "expected mock pi to have executed");
 }

@@ -2439,7 +2439,12 @@ fn cmd_run_detached(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), C
             "invalid --ready-fd value: {ready_fd}"
         )));
     }
-    let mut reporter = DetachedReadyReporter::from_raw_fd_validated(ready_fd)?;
+    // SAFETY: `cmd_run_detached` is the internal `__run-detached` entrypoint
+    // invoked before opening the repository or any other files; `ready_fd`
+    // (`>= 3`) is exclusively inherited across `exec` from the parent launcher,
+    // and `from_raw_fd_validated` fails closed via `fcntl(F_GETFD)` if the
+    // descriptor is closed or invalid.
+    let mut reporter = unsafe { DetachedReadyReporter::from_raw_fd_validated(ready_fd) }?;
 
     let report_early = |reporter: &mut DetachedReadyReporter, err: CommandError| -> CommandError {
         let (code, msg) = match err {

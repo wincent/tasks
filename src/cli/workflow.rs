@@ -2165,10 +2165,31 @@ pub struct DetachedReadyReporter {
 }
 
 impl DetachedReadyReporter {
-    /// Validate a readiness pipe file descriptor (`fd >= 3`), mark it
-    /// `FD_CLOEXEC` so child processes never inherit it, verify it via `fstat`,
-    /// and wrap it in a reporter (matching Go `runDetachedCommand`).
-    pub fn from_raw_fd_validated(fd: i32) -> Result<Self, String> {
+    /// Construct a readiness reporter from an already-owned file or descriptor.
+    pub fn from_file(file: impl Into<fs::File>, log_path: String) -> Self {
+        Self {
+            file: Some(file.into()),
+            sent: false,
+            log_path,
+        }
+    }
+
+    /// Validate an inherited readiness pipe file descriptor (`fd >= 3`), mark
+    /// it `FD_CLOEXEC` so child processes never inherit it, verify it via
+    /// `fstat`, and take exclusive ownership of it in a reporter (matching Go
+    /// `runDetachedCommand`).
+    ///
+    /// # Safety
+    ///
+    /// If `fd >= 3` refers to an open file descriptor in this process, the
+    /// caller must guarantee exclusive ownership of `fd` (for example, a
+    /// descriptor inherited across `exec` specifically for this worker) and
+    /// that no other `OwnedFd`, `File`, or handle in the process owns, borrows,
+    /// or will independently close `fd`. Passing a `< 3` or closed descriptor
+    /// fails closed with `Err` without adopting it; passing an open descriptor
+    /// owned elsewhere violates I/O safety (double-close or closing an
+    /// unrelated descriptor).
+    pub unsafe fn from_raw_fd_validated(fd: i32) -> Result<Self, String> {
         if fd < 3 {
             return Err(format!("invalid --ready-fd value: {fd}"));
         }
@@ -2191,20 +2212,7 @@ impl DetachedReadyReporter {
         if let Err(e) = file.metadata() {
             return Err(format!("invalid readiness descriptor: {e}"));
         }
-        Ok(Self {
-            file: Some(file),
-            sent: false,
-            log_path: String::new(),
-        })
-    }
-
-    pub fn from_raw_fd(fd: i32, log_path: String) -> Self {
-        let file = unsafe { fs::File::from_raw_fd(fd) };
-        Self {
-            file: Some(file),
-            sent: false,
-            log_path,
-        }
+        Ok(Self::from_file(file, String::new()))
     }
 
     pub fn is_sent(&self) -> bool {
@@ -8115,5 +8123,89 @@ mod tests {
         assert_eq!(g3.pending_stop_signal(), None);
         assert_eq!(g3.wait(Duration::from_millis(5)), WatchWaitEvent::Timeout);
         drop(g3);
+    }
+
+    #[test]
+    fn detached_ready_reporter_from_file_and_validated_raw_fd() {
+        use std::os::fd::IntoRawFd;
+
+        // 1. Safe `from_file` works with both `fs::File` and `OwnedFd`, emits one
+        //    JSON line, closes the write end, and ignores subsequent reports.
+        let (mut r1, w1) = io::pipe().expect("pipe 1");
+        let w1_file = fs::File::from(OwnedFd::from(w1));
+        let mut rep1 = DetachedReadyReporter::from_file(w1_file, "/tmp/run-1.log".to_string());
+        assert!(!rep1.is_sent());
+        rep1.report_success(DetachedLaunch {
+            task_id: "TST-1".to_string(),
+            title: "Safe file reporter".to_string(),
+            topic: "main".to_string(),
+            checkout: "/tmp/wt".to_string(),
+            session: "/tmp/session.jsonl".to_string(),
+            log: rep1.log_path.clone(),
+            pid: 42,
+        })
+        .expect("report_success");
+        assert!(rep1.is_sent());
+        rep1.report_error(1, "should be ignored");
+        let mut buf1 = String::new();
+        r1.read_to_string(&mut buf1).expect("read success payload");
+        let decoded1: DetachedReady = serde_json::from_str(buf1.trim()).expect("decode success");
+        assert!(decoded1.ok);
+        assert_eq!(decoded1.launch.as_ref().unwrap().task_id, "TST-1");
+        assert_eq!(decoded1.launch.as_ref().unwrap().log, "/tmp/run-1.log");
+
+        // `OwnedFd` also converts directly via `impl Into<fs::File>`.
+        let (mut r2, w2) = io::pipe().expect("pipe 2");
+        let mut rep2 = DetachedReadyReporter::from_file(OwnedFd::from(w2), String::new());
+        rep2.report_error(0, "early failure");
+        assert!(rep2.is_sent());
+        let mut buf2 = String::new();
+        r2.read_to_string(&mut buf2).expect("read error payload");
+        let decoded2: DetachedReady = serde_json::from_str(buf2.trim()).expect("decode error");
+        assert!(!decoded2.ok);
+        assert_eq!(decoded2.exit_code, 1);
+        assert_eq!(decoded2.error, "early failure");
+
+        // 2. `from_raw_fd_validated` rejects invalid fd numbers (< 3) before touching syscalls.
+        for bad_fd in [-1, 0, 1, 2] {
+            let err = match unsafe { DetachedReadyReporter::from_raw_fd_validated(bad_fd) } {
+                Ok(_) => panic!("expected fd {bad_fd} to be rejected"),
+                Err(e) => e,
+            };
+            assert!(
+                err.contains("invalid --ready-fd value"),
+                "fd={bad_fd} err={err:?}"
+            );
+        }
+
+        // 3. `from_raw_fd_validated` adopts an exclusively owned raw FD >= 3,
+        //    sets `FD_CLOEXEC`, and delivers readiness cleanly.
+        let (mut r3, w3) = io::pipe().expect("pipe 3");
+        let raw_w3 = OwnedFd::from(w3).into_raw_fd();
+        assert!(raw_w3 >= 3);
+        unsafe {
+            let flags = libc::fcntl(raw_w3, libc::F_GETFD);
+            assert!(flags >= 0);
+            assert_eq!(
+                libc::fcntl(raw_w3, libc::F_SETFD, flags & !libc::FD_CLOEXEC),
+                0
+            );
+        }
+        let mut rep3 = unsafe { DetachedReadyReporter::from_raw_fd_validated(raw_w3) }
+            .expect("adopt valid raw fd");
+        let cloexec_flags = unsafe { libc::fcntl(raw_w3, libc::F_GETFD) };
+        assert!(cloexec_flags >= 0);
+        assert_ne!(
+            cloexec_flags & libc::FD_CLOEXEC,
+            0,
+            "adopted readiness fd must have FD_CLOEXEC set"
+        );
+        rep3.report_error(7, "adopted pipe error");
+        let mut buf3 = String::new();
+        r3.read_to_string(&mut buf3).expect("read adopted payload");
+        let decoded3: DetachedReady = serde_json::from_str(buf3.trim()).expect("decode adopted");
+        assert!(!decoded3.ok);
+        assert_eq!(decoded3.exit_code, 7);
+        assert_eq!(decoded3.error, "adopted pipe error");
     }
 }
