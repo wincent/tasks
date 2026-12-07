@@ -1,6 +1,6 @@
 # TASKS-322: Port CommonMark fence parser, conflict-marker state machine, .tasks.yml parser, and HEAD branch validation
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -19,3 +19,7 @@ Fix Markdown parsing, merge-conflict detection, `.tasks.yml` parsing, and branch
 
 - Run `bin/test`, `bin/vet`, and `bin/check-format`.
 - Add unit tests for 4-space indented fences, inline backtick spans, Setext H1 headings, fenced conflict blocks, real conflict groups, `.tasks.yml` quoted inline comments / leading spaces / missing space after `:`, `Topic: HEAD`, and `parse_title_header` wording.
+
+## Merged (2026-12-07T09:24:42Z)
+
+Merged into `rust` at `91027a03d9136d6d7aca4aeb0250f2379ce4e772`.
