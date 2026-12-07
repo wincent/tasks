@@ -594,6 +594,10 @@ fn test_parallel_preflight_missing_task_and_missing_pi_emit_no_osc7501() {
         .current_dir(&repo_dir)
         .env("HOME", tmp.path())
         .env("PATH", &empty_bin)
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", tmp.path().join(".no-gitconfig"))
         .env("TMUX", "/tmp/tmux-1,1,0")
@@ -601,12 +605,13 @@ fn test_parallel_preflight_missing_task_and_missing_pi_emit_no_osc7501() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("pi executable not found on PATH"),
         "stderr = {stderr:?}"
     );
-    assert!(!stderr.contains("7501;"));
+    assert!(!stdout.contains("7501;") && !stderr.contains("7501;"));
 }
 
 /// Scoped watch view shows only launched tasks, hides unrelated active tasks,

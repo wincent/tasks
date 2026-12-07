@@ -31,11 +31,12 @@ use args::{
     format_command_help, format_general_help, parse_command_args_with_correction,
 };
 use workflow::{
-    ActivityState, EditorDraft, EditorRunError, HomeAbbreviator, PARALLEL_TERMINATE_GRACE,
-    ParallelError, ParallelRunOptions, WatchError, WorkflowError, acquire_task_lock,
-    build_status_report_with_errors, check_task_unlocked, checkout_use_lock_path,
-    create_editor_draft, describe_task_activity, describe_task_activity_in_state, find_checkout,
-    find_executable_in_path, launch_detached_background, launch_parallel_runs, launch_pi,
+    ActivityState, DetachedReadyReporter, EditorDraft, EditorRunError, HomeAbbreviator,
+    PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions, WatchError, WorkflowError,
+    acquire_task_lock, build_status_report_with_errors, check_task_unlocked,
+    checkout_use_lock_path, create_editor_draft, describe_task_activity,
+    describe_task_activity_in_state, find_checkout, find_executable_in_path,
+    launch_detached_background, launch_parallel_runs_with_stdout_status, launch_pi_with_status,
     merge_task_with_presentation_and_cwd, render_status_report, resolve_editor_command,
     run_cleanup, run_detached_command, run_editor_command, task_branch_number,
     watch_status_interactive,
@@ -192,7 +193,7 @@ fn make_program_status(enabled: bool, ctx: &CliContext<'_>) -> ProgramStatus {
         return ProgramStatus::new(false, "", "");
     }
     ProgramStatus::new(
-        ctx.stderr_is_tty,
+        ctx.stdout_is_tty,
         ctx.tmux.as_deref().unwrap_or(""),
         ctx.term.as_deref().unwrap_or(""),
     )
@@ -370,8 +371,10 @@ impl From<WorkflowError> for CommandError {
     fn from(err: WorkflowError) -> Self {
         match err {
             WorkflowError::Message(msg) => Self::Message(msg),
-            WorkflowError::Reported => Self::Exit {
-                code: 1,
+            WorkflowError::Exit { code, message } => Self::Exit { code, message },
+            WorkflowError::Interrupted(sig) => Self::Interrupted(sig),
+            WorkflowError::Reported(code) => Self::Exit {
+                code: if code != 0 { code } else { 1 },
                 message: String::new(),
             },
         }
@@ -2002,7 +2005,7 @@ fn cmd_sh(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
     // Keep the shared flock alive in the child process even if the launcher
     // dies before waiting or if the command leaves background grandchildren.
     let loan = checkout_lease
-        .lend()
+        .lend_cloexec()
         .map_err(|e| CommandError::Message(e.to_string()))?;
 
     match run_interactive_detailed_with_files(&args.passthrough, Some(&wt_path), &[], vec![loan]) {
@@ -2238,6 +2241,11 @@ fn cmd_pi_or_run(
     let opened = open_repo(ctx)?;
     let mut store = TaskStore::open(&opened, &ctx.env)?;
     let numbers = resolve_task_numbers(args, &store.config.prefix)?;
+    if interactive && (!ctx.stdin_is_tty || !ctx.stdout_is_tty) {
+        return Err(CommandError::Message(
+            "`tasks pi` requires a terminal; use `tasks run` for headless work".to_string(),
+        ));
+    }
     let user_cfg = load_user_config(ctx.xdg_config_home.as_deref(), ctx.env.home.as_deref())?;
     let terminal_status = resolve_terminal_status(&user_cfg, ctx)?;
     let no_merge = args.flag("--no-merge");
@@ -2246,9 +2254,11 @@ fn cmd_pi_or_run(
     if !interactive && background {
         launch_detached_background(
             &ctx.cwd,
+            &ctx.env,
             &opened,
             &store,
             &numbers,
+            &ctx.sig_env,
             args.value("--model"),
             args.value("--prompt"),
             custom_wt.as_deref(),
@@ -2263,7 +2273,7 @@ fn cmd_pi_or_run(
     if !interactive && parallel && numbers.len() > 1 {
         let interactive_watch =
             ctx.stdin_is_tty && ctx.stdout_is_tty && ctx.term.as_deref() != Some("dumb");
-        return launch_parallel_runs(
+        return launch_parallel_runs_with_stdout_status(
             &ctx.cwd,
             &ctx.env,
             &opened,
@@ -2282,19 +2292,21 @@ fn cmd_pi_or_run(
                 check_pi_on_path: true,
             },
             ctx.stdout,
-            Some((&mut prog_status, ctx.stderr)),
+            Some(&mut prog_status),
         )
         .map_err(|e| match e {
             ParallelError::Interrupted(sig) => CommandError::Interrupted(sig),
             ParallelError::Exit { code, message } => CommandError::Exit { code, message },
         });
     }
-    if !interactive {
-        prog_status.working(ctx.stderr);
-    }
     let mut run_res: Result<(), CommandError> = Ok(());
     for n in numbers {
-        if let Err(e) = launch_pi(
+        let status_opt = if interactive {
+            None
+        } else {
+            Some(&mut prog_status)
+        };
+        if let Err(e) = launch_pi_with_status(
             &opened,
             &ctx.env,
             &mut store,
@@ -2310,6 +2322,7 @@ fn cmd_pi_or_run(
             ctx.stderr,
             out_pres,
             err_pres,
+            status_opt,
         ) {
             run_res = Err(e.into());
             break;
@@ -2317,7 +2330,7 @@ fn cmd_pi_or_run(
     }
     if !interactive {
         prog_status.finish(
-            ctx.stderr,
+            ctx.stdout,
             run_res.is_ok(),
             matches!(run_res, Err(CommandError::Interrupted(_))),
         );
@@ -2371,9 +2384,11 @@ fn cmd_go(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
     if args.flag("--background") {
         launch_detached_background(
             &ctx.cwd,
+            &ctx.env,
             &opened,
             &store,
             &[n],
+            &ctx.sig_env,
             args.value("--model"),
             args.value("--prompt"),
             None,
@@ -2385,8 +2400,7 @@ fn cmd_go(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
         return Ok(());
     }
     let mut prog_status = make_program_status(terminal_status, ctx);
-    prog_status.working(ctx.stderr);
-    let res = launch_pi(
+    let res = launch_pi_with_status(
         &opened,
         &ctx.env,
         &mut store,
@@ -2402,34 +2416,70 @@ fn cmd_go(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
         ctx.stderr,
         out_pres,
         err_pres,
+        Some(&mut prog_status),
     )
     .map_err(CommandError::from);
-    prog_status.finish(ctx.stderr, res.is_ok(), false);
+    prog_status.finish(
+        ctx.stdout,
+        res.is_ok(),
+        matches!(res, Err(CommandError::Interrupted(_))),
+    );
     res
 }
 
 fn cmd_run_detached(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
-    let ready_fd: i32 = args
+    let raw_fd = args
         .value("--ready-fd")
-        .ok_or_else(|| CommandError::Usage("--ready-fd is required".to_string()))?
+        .ok_or_else(|| CommandError::Usage("--ready-fd is required".to_string()))?;
+    let ready_fd: i32 = raw_fd
         .parse()
-        .map_err(|_| CommandError::Usage("invalid --ready-fd value".to_string()))?;
+        .map_err(|_| CommandError::Usage(format!("invalid --ready-fd value: {raw_fd}")))?;
     if ready_fd < 3 {
         return Err(CommandError::Usage(format!(
             "invalid --ready-fd value: {ready_fd}"
         )));
     }
-    let opened = open_repo(ctx)?;
-    let mut store = TaskStore::open(&opened, &ctx.env)?;
-    let numbers = resolve_task_numbers(args, &store.config.prefix)?;
-    let user_cfg = load_user_config(ctx.xdg_config_home.as_deref(), ctx.env.home.as_deref())?;
+    let mut reporter = DetachedReadyReporter::from_raw_fd_validated(ready_fd)?;
+
+    let report_early = |reporter: &mut DetachedReadyReporter, err: CommandError| -> CommandError {
+        let (code, msg) = match err {
+            CommandError::Usage(m) => (2, m),
+            CommandError::Message(m) => (1, m),
+            CommandError::Interrupted(sig) => {
+                (128 + sig, format!("interrupted by {}", signal_name(sig)))
+            }
+            CommandError::Exit { code, message } => (if code != 0 { code } else { 1 }, message),
+        };
+        reporter.report_error(code, &msg);
+        CommandError::Exit {
+            code,
+            message: String::new(),
+        }
+    };
+
+    let opened = match open_repo(ctx) {
+        Ok(o) => o,
+        Err(e) => return Err(report_early(&mut reporter, CommandError::Message(e))),
+    };
+    let mut store = match TaskStore::open(&opened, &ctx.env) {
+        Ok(s) => s,
+        Err(e) => return Err(report_early(&mut reporter, CommandError::Message(e))),
+    };
+    let numbers = match resolve_task_numbers(args, &store.config.prefix) {
+        Ok(n) => n,
+        Err(e) => return Err(report_early(&mut reporter, e)),
+    };
+    let user_cfg = match load_user_config(ctx.xdg_config_home.as_deref(), ctx.env.home.as_deref()) {
+        Ok(c) => c,
+        Err(e) => return Err(report_early(&mut reporter, CommandError::Message(e))),
+    };
     let custom_wt = resolve_worktree_arg(args, &ctx.cwd);
     run_detached_command(
         &opened,
         &ctx.env,
         &mut store,
         &user_cfg,
-        ready_fd,
+        reporter,
         &numbers,
         args.value("--model"),
         args.value("--prompt"),

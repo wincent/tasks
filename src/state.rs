@@ -226,6 +226,22 @@ impl StateLock {
         Ok(unsafe { File::from_raw_fd(dup_fd) })
     }
 
+    /// Duplicate the open-file description with `O_CLOEXEC` set in the parent
+    /// (matching Go `internal/state/lock.go:Lend`), so unrelated concurrent
+    /// `spawn()` calls in the same process never inherit the descriptor. Callers
+    /// clear `FD_CLOEXEC` only in the intended child's `pre_exec` hook.
+    pub fn lend_cloexec(&mut self) -> Result<File, LockError> {
+        let Some(ref file) = self.file else {
+            return Err(LockError::Io("task operation lock is closed".to_string()));
+        };
+        let dup_fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            return Err(LockError::Io(std::io::Error::last_os_error().to_string()));
+        }
+        self.lent = true;
+        Ok(unsafe { File::from_raw_fd(dup_fd) })
+    }
+
     /// Explicitly unlock before closing even if [`StateLock::lend`] was called.
     /// Call only after any child that received a lent descriptor has exited.
     pub fn release(&mut self) {

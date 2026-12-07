@@ -1919,6 +1919,9 @@ impl<'a> TaskStore<'a> {
             )?;
             task.content = content;
             task.status = status.to_owned();
+        } else {
+            let rel = self.relative_path(&task);
+            self.require_clean(&[&rel])?;
         }
         Ok(task)
     }

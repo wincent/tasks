@@ -449,17 +449,20 @@ esac
     );
 
     let cases = [
-        (1usize, "exited with status 9"),
-        (2, "upstream rate limit"),
-        (3, "Needs attention: missing fixture data"),
-        (4, "worktree is dirty:"),
-        (5, "changed the task branch"),
+        (1usize, 9i32, "exited with status 9"),
+        (2, 1, "upstream rate limit"),
+        (3, 1, "Needs attention: missing fixture data"),
+        (4, 1, "worktree is dirty:"),
+        (5, 1, "changed the task branch"),
     ];
 
-    for (num, expected_reason) in cases {
+    for (num, expected_code, expected_reason) in cases {
         let num_str = num.to_string();
         let (code, _, err) = env.run_tasks(&["run", &num_str], &[]);
-        assert_eq!(code, 1, "task {num} should fail");
+        assert_eq!(
+            code, expected_code,
+            "task {num} should exit {expected_code}"
+        );
         assert!(
             err.contains(expected_reason),
             "task {num} stderr missing {expected_reason:?}: {err:?}"
@@ -477,7 +480,7 @@ esac
     let v: serde_json::Value = serde_json::from_str(&status_json).unwrap();
     let tasks = v["tasks"].as_array().unwrap();
     assert_eq!(tasks.len(), 5);
-    for (num, expected_reason) in cases {
+    for (num, _, expected_reason) in cases {
         let entry = tasks
             .iter()
             .find(|t| t["number"].as_u64() == Some(num as u64))
@@ -609,18 +612,21 @@ esac
     assert_eq!(session_2, session_1, "resume must reuse session file");
 
     // 3. `tasks pi 2` exiting cleanly without commits on an `open` task marks it `blocked`.
-    let (code, _, err) = env.run_tasks(&["pi", "2"], &[]);
-    assert_eq!(code, 1);
+    let (code, pty_out3) = env.run_tasks_in_pty(&["pi", "2"], &[]);
+    assert_eq!(code, 1, "pty_out3={pty_out3:?}");
     assert!(
-        err.contains("without implementation commits"),
-        "expected no-commits blocked error, got: {err}"
+        pty_out3.contains("without implementation commits"),
+        "expected no-commits blocked error, got: {pty_out3:?}"
     );
     assert_eq!(env.task_status(2), "blocked");
 
-    // 4. `tasks pi 3` non-zero exit marks it `blocked`.
-    let (code, _, err) = env.run_tasks(&["pi", "3"], &[]);
-    assert_eq!(code, 1);
-    assert!(err.contains("exited with status 4"), "got: {err}");
+    // 4. `tasks pi 3` non-zero exit propagates exit code 4 and marks it `blocked`.
+    let (code, pty_out4) = env.run_tasks_in_pty(&["pi", "3"], &[]);
+    assert_eq!(code, 4, "pty_out4={pty_out4:?}");
+    assert!(
+        pty_out4.contains("exited with status 4"),
+        "got: {pty_out4:?}"
+    );
     assert_eq!(env.task_status(3), "blocked");
 }
 

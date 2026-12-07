@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -286,10 +287,14 @@ fn attach_direct_execve(
     prepared: &PreparedExec,
     new_session: bool,
     stdout_to_stderr: bool,
+    inherit_fds: &[i32],
 ) {
     let prog_addr = prepared.exec_path.as_ptr() as usize;
     let argv_addr = prepared.argv_ptrs.as_ptr() as usize;
     let env_addr = prepared.env_ptrs.as_ptr() as usize;
+    let mut keep_fds = [-1i32; 8];
+    let keep_len = inherit_fds.len().min(keep_fds.len());
+    keep_fds[..keep_len].copy_from_slice(&inherit_fds[..keep_len]);
     unsafe {
         cmd.pre_exec(move || {
             if new_session && libc::setsid() == -1 {
@@ -297,6 +302,19 @@ fn attach_direct_execve(
             }
             if stdout_to_stderr && libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) == -1 {
                 return Err(io::Error::last_os_error());
+            }
+            for &fd in &keep_fds[..keep_len] {
+                if fd >= 0 {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if (flags & libc::FD_CLOEXEC) != 0
+                        && libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
             }
             reset_child_signals();
             libc::execve(
@@ -361,7 +379,7 @@ pub fn run_captured(
     }
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-    attach_direct_execve(&mut cmd, &prepared, new_session, false);
+    attach_direct_execve(&mut cmd, &prepared, new_session, false, &[]);
 
     let spawn_res = cmd.spawn();
     drop(prepared);
@@ -655,7 +673,8 @@ fn run_interactive_inner(
     if let Some(d) = dir {
         cmd.current_dir(d);
     }
-    attach_direct_execve(&mut cmd, &prepared, false, stdout_to_stderr);
+    let inherit_fds: Vec<i32> = inherited_files.iter().map(|f| f.as_raw_fd()).collect();
+    attach_direct_execve(&mut cmd, &prepared, false, stdout_to_stderr, &inherit_fds);
 
     let spawn_res = cmd.spawn();
     drop(prepared);
@@ -997,6 +1016,345 @@ pub fn run_piped_stdin_interactive(
         },
     };
     (outcome, write_err)
+}
+
+/// Outcome of running a process-group command with piped stdout (`setsid` +
+/// signal forwarding to `-child_pid` + process-group exit verification).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupPipedOutcome {
+    Exited(i32),
+    Signaled(i32),
+    /// Parent received `SIGINT`/`SIGTERM`, forwarded it to `-child_pid` (with
+    /// 1s grace period + `SIGKILL`), and waited for the child to exit.
+    Interrupted(i32),
+    /// Child exited, but its process group still has running processes.
+    GroupStillRunning,
+    SpawnError {
+        code: i32,
+        message: String,
+    },
+    WaitError {
+        message: String,
+    },
+}
+
+/// Run an external command in its own session/process group (`setsid`) with
+/// `/dev/null` stdin, inherited stderr, piped stdout streamed to `on_stdout`,
+/// optional non-`O_CLOEXEC` inherited files (dropped in parent right after
+/// `spawn`), `SIGINT`/`SIGTERM` forwarding to `-child_pid` (1s grace then
+/// `SIGKILL`), 2s post-exit stdout drain (`WaitDelay`), and `kill(-pid, 0)`
+/// process-group exit verification (matching Go `internal/process/process.go`).
+pub fn run_group_piped_stdout<F>(
+    args: &[String],
+    dir: Option<&Path>,
+    extra_env: &[(String, String)],
+    inherited_files: Vec<File>,
+    mut on_stdout: F,
+) -> GroupPipedOutcome
+where
+    F: FnMut(&[u8]),
+{
+    if args.is_empty() || args[0].is_empty() {
+        drop(inherited_files);
+        return GroupPipedOutcome::SpawnError {
+            code: 127,
+            message: "empty external command".to_string(),
+        };
+    }
+
+    let signal_guard = match InteractiveSignalGuard::install() {
+        Ok(g) => g,
+        Err(e) => {
+            drop(inherited_files);
+            return GroupPipedOutcome::SpawnError {
+                code: 127,
+                message: format!("run {:?}: {e}", args[0]),
+            };
+        }
+    };
+
+    let early_sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
+    if early_sig != 0 {
+        drop(inherited_files);
+        drop(signal_guard);
+        return GroupPipedOutcome::Interrupted(early_sig);
+    }
+
+    let prepared = match prepare_exec(args, dir, None, extra_env) {
+        Ok(p) => p,
+        Err(e) => {
+            drop(inherited_files);
+            drop(signal_guard);
+            return GroupPipedOutcome::SpawnError {
+                code: 127,
+                message: format!("run {:?}: {e}", args[0]),
+            };
+        }
+    };
+
+    let mut cmd = Command::new(&args[0]);
+    cmd.args(&args[1..]);
+    if let Some(d) = dir {
+        cmd.current_dir(d);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let inherit_fds: Vec<i32> = inherited_files.iter().map(|f| f.as_raw_fd()).collect();
+    attach_direct_execve(&mut cmd, &prepared, true, false, &inherit_fds);
+
+    let spawn_res = cmd.spawn();
+    drop(prepared);
+    let mut child = match spawn_res {
+        Ok(c) => {
+            // Child inherited the non-CLOEXEC descriptors; close parent copies
+            // immediately so unrelated threads cannot inherit them.
+            drop(inherited_files);
+            c
+        }
+        Err(e) => {
+            drop(inherited_files);
+            drop(signal_guard);
+            return GroupPipedOutcome::SpawnError {
+                code: 127,
+                message: format!("run {:?}: {e}", args[0]),
+            };
+        }
+    };
+
+    let child_pid = child.id() as libc::pid_t;
+    let stdout = child.stdout.take();
+    if let Some(ref s) = stdout {
+        unsafe {
+            let flags = libc::fcntl(s.as_raw_fd(), libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(s.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+    }
+
+    let done_pipe = create_nonblocking_cloexec_pipe();
+    let (wait_res, forwarded_sig, timed_out_wait_delay) = match done_pipe {
+        Ok((done_r, done_w)) => {
+            let sig_r = signal_guard.read_fd;
+            let (forwarded, wait_delay_hit) = std::thread::scope(|scope| {
+                // Thread 1: wait for `child_pid` without reaping (`WNOWAIT`),
+                // then close `done_w` so both `watcher` and stdout drain see EOF.
+                let reaper_waiter = scope.spawn(move || {
+                    loop {
+                        let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                        let rc = unsafe {
+                            libc::waitid(
+                                libc::P_PID,
+                                child_pid as libc::id_t,
+                                &mut siginfo,
+                                libc::WEXITED | libc::WNOWAIT,
+                            )
+                        };
+                        if rc == 0 {
+                            break;
+                        }
+                        if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                            break;
+                        }
+                    }
+                    unsafe {
+                        libc::close(done_w);
+                    }
+                });
+
+                // Thread 2: watch for parent SIGINT/SIGTERM and forward to
+                // `-child_pid` with 1s grace period before SIGKILL.
+                let watcher = scope.spawn(move || {
+                    let mut sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
+                    if sig == 0 {
+                        loop {
+                            let mut pfds = [
+                                libc::pollfd {
+                                    fd: sig_r,
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                },
+                                libc::pollfd {
+                                    fd: done_r,
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                },
+                            ];
+                            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                            if rc < 0 {
+                                if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                                    sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
+                                    if sig != 0 {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                return None;
+                            }
+                            if pfds[1].revents != 0 {
+                                return None;
+                            }
+                            sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
+                            if sig != 0 {
+                                break;
+                            }
+                            if pfds[0].revents != 0 {
+                                let mut buf = [0u8; 32];
+                                unsafe {
+                                    libc::read(sig_r, buf.as_mut_ptr().cast(), buf.len());
+                                }
+                                sig = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
+                                if sig != 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    unsafe {
+                        libc::kill(-child_pid, sig);
+                    }
+                    let _ = poll_done_or_timeout(done_r, Duration::from_secs(1));
+                    // Always follow up with SIGKILL on the process group so no
+                    // orphaned tools survive cancellation (matching Go process.go).
+                    unsafe {
+                        libc::kill(-child_pid, libc::SIGKILL);
+                    }
+                    Some(sig)
+                });
+
+                // Main thread: stream child stdout with 2s WaitDelay after child exit.
+                let mut wait_delay_hit = false;
+                if let Some(stdout_file) = stdout {
+                    let stdout_fd = stdout_file.as_raw_fd();
+                    let mut buf = [0u8; 8192];
+                    let mut exit_deadline: Option<Instant> = None;
+                    loop {
+                        let mut eof = false;
+                        loop {
+                            let n = unsafe {
+                                libc::read(stdout_fd, buf.as_mut_ptr().cast(), buf.len())
+                            };
+                            if n > 0 {
+                                on_stdout(&buf[..n as usize]);
+                                continue;
+                            }
+                            if n == 0 {
+                                eof = true;
+                                break;
+                            }
+                            let raw = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                            if raw == libc::EINTR {
+                                continue;
+                            }
+                            if raw == libc::EAGAIN || raw == libc::EWOULDBLOCK {
+                                break;
+                            }
+                            eof = true;
+                            break;
+                        }
+                        if eof {
+                            break;
+                        }
+                        let timeout_ms = if let Some(dl) = exit_deadline {
+                            let rem = dl.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                wait_delay_hit = true;
+                                break;
+                            }
+                            rem.as_millis().min(i32::MAX as u128) as libc::c_int
+                        } else {
+                            -1
+                        };
+                        let mut pfds = [
+                            libc::pollfd {
+                                fd: stdout_fd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                            libc::pollfd {
+                                fd: done_r,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                        ];
+                        let nfds = if exit_deadline.is_some() { 1 } else { 2 };
+                        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+                        if rc < 0 {
+                            if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                                continue;
+                            }
+                            break;
+                        }
+                        if rc == 0 {
+                            wait_delay_hit = true;
+                            break;
+                        }
+                        if nfds == 2 && pfds[1].revents != 0 && exit_deadline.is_none() {
+                            exit_deadline = Some(Instant::now() + Duration::from_secs(2));
+                        }
+                    }
+                    drop(stdout_file);
+                }
+
+                let _ = reaper_waiter.join();
+                let forwarded = watcher.join().unwrap_or(None);
+                (forwarded, wait_delay_hit)
+            });
+            unsafe {
+                libc::close(done_r);
+            }
+            (child.wait(), forwarded, wait_delay_hit)
+        }
+        Err(_) => {
+            if let Some(mut stdout_file) = stdout {
+                use std::io::Read;
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = stdout_file.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    on_stdout(&buf[..n]);
+                }
+            }
+            (child.wait(), None, false)
+        }
+    };
+
+    let final_sig = forwarded_sig.or_else(|| {
+        let s = INTERACTIVE_SIGNAL.load(Ordering::SeqCst);
+        (s != 0).then_some(s)
+    });
+    drop(signal_guard);
+
+    if let Some(sig) = final_sig {
+        return GroupPipedOutcome::Interrupted(sig);
+    }
+
+    if child_pid > 1 {
+        let rc = unsafe { libc::kill(-child_pid, 0) };
+        if rc == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+            return GroupPipedOutcome::GroupStillRunning;
+        }
+    }
+    if timed_out_wait_delay {
+        return GroupPipedOutcome::GroupStillRunning;
+    }
+
+    match wait_res {
+        Ok(status) => {
+            if let Some(code) = status.code() {
+                GroupPipedOutcome::Exited(code)
+            } else if let Some(sig) = status.signal() {
+                GroupPipedOutcome::Signaled(sig)
+            } else {
+                GroupPipedOutcome::Exited(1)
+            }
+        }
+        Err(e) => GroupPipedOutcome::WaitError {
+            message: format!("wait {:?}: {e}", args[0]),
+        },
+    }
 }
 
 /// Run an interactive external command inheriting stdio and distinguish normal

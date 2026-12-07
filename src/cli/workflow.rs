@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -25,8 +25,9 @@ use crate::inspect::{
     remove_worktree_with_cwd, require_idle, status_and_index_audit, write_index_tree,
 };
 use crate::process::{
-    InteractiveOutcome, RunResult, format_failure, run_captured, run_interactive_stdout_to_stderr,
-    run_interactive_with_files, signal_name, split_words,
+    GroupPipedOutcome, InteractiveOutcome, RunResult, format_failure, run_captured,
+    run_group_piped_stdout, run_interactive_detailed_with_files, run_interactive_stdout_to_stderr,
+    signal_name, split_words,
 };
 use crate::query::{format_utc_rfc3339_nano, parse_rfc3339_system_time};
 use crate::safe_fs::{
@@ -46,8 +47,9 @@ use crate::store::{
 use crate::tail::{ActivityTracker, SessionActivity, validate_header};
 use crate::terminal::{self, Presentation, ProgramStatus};
 use crate::transactions::{
-    RefTransaction, SignatureEnv, commit_buffer, evaluate_branch_config, extract_commit_signature,
-    merge_would_keep_tree, resolve_signatures_from_records, write_signed_commit,
+    RefTransaction, SignatureEnv, branch_signatures, commit_buffer, evaluate_branch_config,
+    extract_commit_signature, merge_would_keep_tree, resolve_signatures_from_records,
+    write_signed_commit,
 };
 use crate::worktrees::{
     ActorSignature, add_attached_worktree, add_detached_worktree_with_committer, list_worktrees,
@@ -1785,10 +1787,30 @@ fn auto_remove_merged_checkout(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkflowError {
     Message(String),
-    /// Error has already been presented directly to stderr (for example a
-    /// formatted merge conflict headline) and should exit non-zero without a
-    /// duplicate `tasks: ...` diagnostic.
-    Reported,
+    Exit {
+        code: i32,
+        message: String,
+    },
+    Interrupted(i32),
+    /// Error has already been presented directly to stderr or a background log
+    /// file and should exit with `code` without a duplicate `tasks: ...` diagnostic.
+    Reported(i32),
+}
+
+impl WorkflowError {
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::Message(_) => 1,
+            Self::Exit { code, .. } | Self::Reported(code) => {
+                if *code != 0 {
+                    *code
+                } else {
+                    1
+                }
+            }
+            Self::Interrupted(sig) => 128 + sig,
+        }
+    }
 }
 
 impl From<String> for WorkflowError {
@@ -1824,8 +1846,9 @@ pub fn merge_task(
         Presentation::default(),
     )
     .map_err(|e| match e {
-        WorkflowError::Message(m) => m,
-        WorkflowError::Reported => format!("merge conflict for task {number}"),
+        WorkflowError::Message(m) | WorkflowError::Exit { message: m, .. } => m,
+        WorkflowError::Interrupted(sig) => format!("interrupted by {}", signal_name(sig)),
+        WorkflowError::Reported(_) => format!("merge conflict for task {number}"),
     })
 }
 
@@ -2025,7 +2048,7 @@ fn merge_task_locked(
                     let reason = format!(
                         "merge conflict; {topic} is unchanged. In {where_str}, merge {topic}, resolve and commit, then retry with `tasks merge {number}`."
                     );
-                    (reason, WorkflowError::Reported)
+                    (reason, WorkflowError::Reported(1))
                 }
                 PublishMergeError::Other(cause) => {
                     let mut msg =
@@ -2142,6 +2165,39 @@ pub struct DetachedReadyReporter {
 }
 
 impl DetachedReadyReporter {
+    /// Validate a readiness pipe file descriptor (`fd >= 3`), mark it
+    /// `FD_CLOEXEC` so child processes never inherit it, verify it via `fstat`,
+    /// and wrap it in a reporter (matching Go `runDetachedCommand`).
+    pub fn from_raw_fd_validated(fd: i32) -> Result<Self, String> {
+        if fd < 3 {
+            return Err(format!("invalid --ready-fd value: {fd}"));
+        }
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags < 0 {
+                return Err(format!(
+                    "invalid readiness descriptor: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            if libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
+                return Err(format!(
+                    "invalid readiness descriptor: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+        }
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        if let Err(e) = file.metadata() {
+            return Err(format!("invalid readiness descriptor: {e}"));
+        }
+        Ok(Self {
+            file: Some(file),
+            sent: false,
+            log_path: String::new(),
+        })
+    }
+
     pub fn from_raw_fd(fd: i32, log_path: String) -> Self {
         let file = unsafe { fs::File::from_raw_fd(fd) };
         Self {
@@ -2149,6 +2205,10 @@ impl DetachedReadyReporter {
             sent: false,
             log_path,
         }
+    }
+
+    pub fn is_sent(&self) -> bool {
+        self.sent
     }
 
     pub fn report_success(&mut self, info: DetachedLaunch) -> Result<(), String> {
@@ -2181,7 +2241,7 @@ impl DetachedReadyReporter {
                 ok: false,
                 launch: None,
                 error: error.to_owned(),
-                exit_code: code,
+                exit_code: if code != 0 { code } else { 1 },
             };
             if let Ok(mut line) = serde_json::to_string(&msg) {
                 line.push('\n');
@@ -2189,6 +2249,34 @@ impl DetachedReadyReporter {
                 let _ = f.flush();
             }
         }
+    }
+}
+
+pub struct DetachedRuntime {
+    pub ready: DetachedReadyReporter,
+    pub log_file: Option<fs::File>,
+    pub log_path: PathBuf,
+    pub redirect_fd2: bool,
+}
+
+impl DetachedRuntime {
+    pub fn switch_log(&mut self, path: &Path) -> Result<(), String> {
+        let file = open_regular_truncate(path, 0o600)
+            .map_err(|e| format!("open run log {}: {e}", path.display()))?;
+        if self.redirect_fd2 {
+            let rc = unsafe { libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO) };
+            if rc < 0 {
+                return Err(format!(
+                    "redirect stderr to {}: {}",
+                    path.display(),
+                    io::Error::last_os_error()
+                ));
+            }
+        }
+        self.log_path = path.to_path_buf();
+        self.ready.log_path = path.display().to_string();
+        self.log_file = Some(file);
+        Ok(())
     }
 }
 
@@ -2230,7 +2318,7 @@ pub fn run_detached_command(
     env: &DiscoveryEnv,
     store: &mut TaskStore<'_>,
     user_cfg: &UserConfig,
-    ready_fd: i32,
+    reporter: DetachedReadyReporter,
     numbers: &[usize],
     model: Option<&str>,
     prompt: Option<&str>,
@@ -2238,39 +2326,21 @@ pub fn run_detached_command(
     no_merge: bool,
     sig_env: &SignatureEnv,
 ) -> Result<(), WorkflowError> {
+    let mut detached = DetachedRuntime {
+        ready: reporter,
+        log_file: None,
+        log_path: PathBuf::new(),
+        redirect_fd2: true,
+    };
     let state_dir = repo_state_dir(&opened.common_dir);
-    let first_log = run_log_path(&state_dir, numbers[0]);
-    let mut reporter =
-        DetachedReadyReporter::from_raw_fd(ready_fd, first_log.display().to_string());
     if let Err(e) = ensure_state_dir(&state_dir) {
-        reporter.report_error(1, &e);
-        return Err(WorkflowError::Message(e));
+        detached.ready.report_error(1, &e);
+        return Err(WorkflowError::Reported(1));
     }
 
     for &n in numbers {
-        let log_path = run_log_path(&state_dir, n);
-        let mut log_file = match open_regular_truncate(&log_path, 0o600) {
-            Ok(f) => f,
-            Err(e) => {
-                let msg = format!("open run log {}: {e}", log_path.display());
-                reporter.report_error(1, &msg);
-                return Err(WorkflowError::Message(msg));
-            }
-        };
-        let mut err_file = match log_file.try_clone() {
-            Ok(f) => f,
-            Err(e) => {
-                let msg = format!("clone run log {}: {e}", log_path.display());
-                reporter.report_error(1, &msg);
-                return Err(WorkflowError::Message(msg));
-            }
-        };
-        // Redirect process stderr (fd 2) so child `pi` stderr goes to `run-<N>.log`.
-        unsafe {
-            let _ = libc::dup2(log_file.as_raw_fd(), libc::STDERR_FILENO);
-        }
-        reporter.log_path = log_path.display().to_string();
-
+        let mut sink_out = io::sink();
+        let mut sink_err = io::sink();
         let res = launch_pi_with_detached(
             opened,
             env,
@@ -2283,52 +2353,136 @@ pub fn run_detached_command(
             custom_worktree,
             no_merge,
             sig_env,
-            &mut log_file,
-            &mut err_file,
+            &mut sink_out,
+            &mut sink_err,
             Presentation::default(),
             Presentation::default(),
-            Some(&mut reporter),
+            None,
+            Some(&mut detached),
         );
         if let Err(e) = res {
-            match &e {
-                WorkflowError::Message(m) => {
-                    reporter.report_error(1, m);
-                    let _ = writeln!(err_file, "tasks: {m}");
+            let code = e.exit_code();
+            return match e {
+                WorkflowError::Interrupted(sig) => {
+                    if !detached.ready.is_sent() {
+                        detached.ready.report_error(
+                            128 + sig,
+                            &format!("Pi interrupted: {}", signal_name(sig)),
+                        );
+                    }
+                    Err(WorkflowError::Interrupted(sig))
                 }
-                WorkflowError::Reported => {
-                    reporter.report_error(1, "background run failed");
+                WorkflowError::Reported(c) => {
+                    if !detached.ready.is_sent() {
+                        detached.ready.report_error(c, "background run failed");
+                    }
+                    Err(WorkflowError::Reported(c))
                 }
-            }
-            return Err(e);
+                WorkflowError::Message(m) | WorkflowError::Exit { message: m, .. } => {
+                    if !detached.ready.is_sent() {
+                        detached.ready.report_error(code, &m);
+                        Err(WorkflowError::Reported(code))
+                    } else if let Some(ref mut log_file) = detached.log_file {
+                        let _ = writeln!(log_file, "tasks: {m}");
+                        let _ = log_file.flush();
+                        Err(WorkflowError::Reported(code))
+                    } else {
+                        Err(WorkflowError::Exit { code, message: m })
+                    }
+                }
+            };
         }
     }
     Ok(())
 }
 
-fn spawn_detached_worker(
+const STARTUP_CANCEL_GRACE: Duration = Duration::from_secs(2);
+
+enum DetachedStartError {
+    Interrupted(i32),
+    Failed { code: i32, message: String },
+}
+
+fn wait_child_exit_code(child: &mut Child) -> (i32, Option<String>) {
+    match child.wait() {
+        Ok(st) if st.success() => (0, None),
+        Ok(st) => {
+            if let Some(sig) = st.signal() {
+                (128 + sig, Some(format!("signal: {}", signal_name(sig))))
+            } else {
+                let code = st.code().unwrap_or(1);
+                (
+                    if code != 0 { code } else { 1 },
+                    Some(format!("exit status {code}")),
+                )
+            }
+        }
+        Err(e) => (1, Some(e.to_string())),
+    }
+}
+
+fn terminate_startup_child(child: &mut Child) {
+    let pgid = -(child.id() as libc::pid_t);
+    unsafe {
+        libc::kill(pgid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + STARTUP_CANCEL_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    unsafe {
+        libc::kill(pgid, libc::SIGKILL);
+    }
+    let _ = child.wait();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_detached_worker(
     cwd: &Path,
+    env: &DiscoveryEnv,
+    sig_env: &SignatureEnv,
     numbers: &[usize],
     model: Option<&str>,
     prompt: Option<&str>,
     worktree: Option<&Path>,
     no_merge: bool,
-) -> Result<DetachedLaunch, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("locate tasks executable: {e}"))?;
-    let (read_fd, write_fd) = create_pipe_cloexec()?;
+    detach: bool,
+    stop_watch_fd: Option<i32>,
+) -> Result<(DetachedLaunch, Option<Child>), DetachedStartError> {
+    if stop_watch_fd.is_some() {
+        let sig = WATCH_STOP_SIG.load(Ordering::SeqCst);
+        if sig != 0 {
+            return Err(DetachedStartError::Interrupted(sig));
+        }
+    }
+    let exe = std::env::current_exe().map_err(|e| DetachedStartError::Failed {
+        code: 1,
+        message: format!("locate tasks executable: {e}"),
+    })?;
+    let (read_fd, write_fd) =
+        create_pipe_cloexec().map_err(|message| DetachedStartError::Failed { code: 1, message })?;
     let write_raw = write_fd.as_raw_fd();
 
     let mut cmd = std::process::Command::new(exe);
     cmd.current_dir(cwd);
     cmd.arg(crate::cli::args::DETACHED_COMMAND_NAME);
-    cmd.arg("--ready-fd").arg(write_raw.to_string());
+    cmd.arg(format!("--ready-fd={write_raw}"));
     if no_merge {
         cmd.arg("--no-merge");
     }
     if let Some(m) = model {
-        cmd.arg("--model").arg(m);
+        cmd.arg(format!("--model={m}"));
     }
     if let Some(p) = prompt {
-        cmd.arg("--prompt").arg(p);
+        cmd.arg(format!("--prompt={p}"));
     }
     if let Some(wt) = worktree {
         let abs = if wt.is_absolute() {
@@ -2336,11 +2490,14 @@ fn spawn_detached_worker(
         } else {
             cwd.join(wt)
         };
-        cmd.arg("--worktree").arg(abs);
+        let mut arg = OsString::from("--worktree=");
+        arg.push(abs.as_os_str());
+        cmd.arg(arg);
     }
     for n in numbers {
         cmd.arg(n.to_string());
     }
+    apply_worker_env(&mut cmd, env, sig_env);
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::null());
@@ -2357,57 +2514,187 @@ fn spawn_detached_worker(
             if libc::fcntl(write_raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+            libc::sigaction(libc::SIGPIPE, &sa, std::ptr::null_mut());
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGINT);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
             Ok(())
         });
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("spawn background task runner: {e}"))?;
-    // Close our copy of the write end so EOF is observed if the child exits early.
+    let mut child = cmd.spawn().map_err(|e| DetachedStartError::Failed {
+        code: 1,
+        message: format!("spawn background task runner: {e}"),
+    })?;
+    // Close parent's write end so EOF is observed if the child exits early.
     drop(write_fd);
 
-    let mut reader = BufReader::new(fs::File::from(read_fd));
-    let mut line = String::new();
-    let mut buf = [0u8; 4096];
     const MAX_READY_BYTES: usize = 64 * 1024;
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if line.len() + n > MAX_READY_BYTES {
-                    return Err("background worker readiness message too large".to_string());
+    let mut data = Vec::new();
+    let read_raw = read_fd.as_raw_fd();
+    if let Some(sig_r) = stop_watch_fd {
+        unsafe {
+            let flags = libc::fcntl(read_raw, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(read_raw, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+        let mut buf = [0u8; 4096];
+        loop {
+            let sig = WATCH_STOP_SIG.load(Ordering::SeqCst);
+            if sig != 0 {
+                drop(read_fd);
+                terminate_startup_child(&mut child);
+                return Err(DetachedStartError::Interrupted(sig));
+            }
+            let mut pfds = [
+                libc::pollfd {
+                    fd: read_raw,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: sig_r,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+            if rc < 0 {
+                if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
                 }
-                line.push_str(&String::from_utf8_lossy(&buf[..n]));
-                if line.contains('\n') {
+                let (code, _) = wait_child_exit_code(&mut child);
+                return Err(DetachedStartError::Failed {
+                    code: if code != 0 { code } else { 1 },
+                    message: format!(
+                        "read background worker readiness: {}",
+                        io::Error::last_os_error()
+                    ),
+                });
+            }
+            let sig = WATCH_STOP_SIG.load(Ordering::SeqCst);
+            if sig != 0 {
+                drop(read_fd);
+                terminate_startup_child(&mut child);
+                return Err(DetachedStartError::Interrupted(sig));
+            }
+            if pfds[0].revents != 0 {
+                let n = unsafe { libc::read(read_raw, buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    if data.len() + n as usize > MAX_READY_BYTES {
+                        drop(read_fd);
+                        terminate_startup_child(&mut child);
+                        return Err(DetachedStartError::Failed {
+                            code: 1,
+                            message: "background worker readiness message too large".to_string(),
+                        });
+                    }
+                    data.extend_from_slice(&buf[..n as usize]);
+                    if data.contains(&b'\n') {
+                        break;
+                    }
+                } else if n == 0 {
                     break;
+                } else {
+                    let raw = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if raw == libc::EINTR || raw == libc::EAGAIN || raw == libc::EWOULDBLOCK {
+                        continue;
+                    }
+                    let (code, _) = wait_child_exit_code(&mut child);
+                    return Err(DetachedStartError::Failed {
+                        code: if code != 0 { code } else { 1 },
+                        message: format!(
+                            "read background worker readiness: {}",
+                            io::Error::last_os_error()
+                        ),
+                    });
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("read background worker readiness: {e}")),
+        }
+        drop(read_fd);
+    } else {
+        let mut reader = BufReader::new(fs::File::from(read_fd));
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if data.len() + n > MAX_READY_BYTES {
+                        let _ = child.wait();
+                        return Err(DetachedStartError::Failed {
+                            code: 1,
+                            message: "background worker readiness message too large".to_string(),
+                        });
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                    if data.contains(&b'\n') {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let (code, _) = wait_child_exit_code(&mut child);
+                    return Err(DetachedStartError::Failed {
+                        code: if code != 0 { code } else { 1 },
+                        message: format!("read background worker readiness: {e}"),
+                    });
+                }
+            }
+        }
+        drop(reader);
+    }
+
+    let line = String::from_utf8_lossy(&data);
+    let trimmed = line.trim();
+    if !trimmed.is_empty() {
+        if let Ok(ready) = serde_json::from_str::<DetachedReady>(trimmed) {
+            if ready.ok {
+                let launch = ready.launch.ok_or_else(|| {
+                    let _ = child.wait();
+                    DetachedStartError::Failed {
+                        code: 1,
+                        message: "background worker reported readiness without launch details"
+                            .to_string(),
+                    }
+                })?;
+                if detach {
+                    return Ok((launch, None));
+                }
+                return Ok((launch, Some(child)));
+            }
+            let _ = child.wait();
+            let msg = if ready.error.is_empty() {
+                "background worker failed to start".to_string()
+            } else {
+                ready.error
+            };
+            let code = if ready.exit_code != 0 {
+                ready.exit_code
+            } else {
+                1
+            };
+            return Err(DetachedStartError::Failed { code, message: msg });
         }
     }
-    drop(reader);
 
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        let _ = child.wait();
-        return Err("background worker exited before reporting readiness".to_string());
-    }
-    let ready: DetachedReady = serde_json::from_str(trimmed)
-        .map_err(|e| format!("decode background worker readiness: {e}"))?;
-    if !ready.ok {
-        let _ = child.wait();
-        let msg = if ready.error.is_empty() {
-            "background worker failed to start".to_string()
-        } else {
-            ready.error
-        };
-        return Err(msg);
-    }
-    ready
-        .launch
-        .ok_or_else(|| "background worker reported readiness without launch details".to_string())
+    let (code, wait_desc) = wait_child_exit_code(&mut child);
+    let exit_code = if code != 0 { code } else { 1 };
+    let message = match wait_desc {
+        Some(desc) => format!("background worker exited before ready: {desc}"),
+        None => "background worker exited before ready".to_string(),
+    };
+    Err(DetachedStartError::Failed {
+        code: exit_code,
+        message,
+    })
 }
 
 /// Spawn detached background worker(s) running `tasks __run-detached` with a
@@ -2415,9 +2702,11 @@ fn spawn_detached_worker(
 #[allow(clippy::too_many_arguments)]
 pub fn launch_detached_background(
     cwd: &Path,
+    env: &DiscoveryEnv,
     opened: &OpenedRepository,
     store: &TaskStore<'_>,
     numbers: &[usize],
+    sig_env: &SignatureEnv,
     model: Option<&str>,
     prompt: Option<&str>,
     worktree: Option<&Path>,
@@ -2425,41 +2714,45 @@ pub fn launch_detached_background(
     parallel: bool,
     out: &mut dyn Write,
     out_pres: Presentation,
-) -> Result<(), String> {
-    if find_executable_in_path("pi", std::env::var_os("PATH").as_deref(), cwd).is_none() {
-        return Err("pi executable not found on PATH".to_string());
-    }
+) -> Result<(), WorkflowError> {
     if parallel && numbers.len() > 1 {
-        let mut seen = HashSet::new();
-        for &n in numbers {
-            if !seen.insert(n) {
-                return Err(format!(
-                    "duplicate task number: {}",
-                    format_id(&store.config.prefix, n)
-                ));
-            }
-            let _ = store.read(n)?;
-        }
-        let mut results: Vec<Result<DetachedLaunch, String>> = Vec::with_capacity(numbers.len());
+        let _ = prevalidate_parallel_launch(cwd, opened, env, store, numbers, sig_env, true)
+            .map_err(WorkflowError::Message)?;
+        let mut results: Vec<Result<DetachedLaunch, DetachedStartError>> =
+            Vec::with_capacity(numbers.len());
         std::thread::scope(|scope| {
             let handles: Vec<_> = numbers
                 .iter()
                 .map(|&n| {
                     scope.spawn(move || {
-                        spawn_detached_worker(cwd, &[n], model, prompt, None, no_merge)
+                        start_detached_worker(
+                            cwd,
+                            env,
+                            sig_env,
+                            &[n],
+                            model,
+                            prompt,
+                            None,
+                            no_merge,
+                            true,
+                            None,
+                        )
+                        .map(|(launch, _)| launch)
                     })
                 })
                 .collect();
             for h in handles {
-                results.push(
-                    h.join()
-                        .unwrap_or_else(|_| Err("background worker thread panicked".to_string())),
-                );
+                results.push(h.join().unwrap_or_else(|_| {
+                    Err(DetachedStartError::Failed {
+                        code: 1,
+                        message: "background worker thread panicked".to_string(),
+                    })
+                }));
             }
         });
-        let _ = opened;
         let mut printed = 0usize;
         let mut errs = Vec::new();
+        let mut first_code: Option<i32> = None;
         for (i, res) in results.into_iter().enumerate() {
             match res {
                 Ok(info) => {
@@ -2469,23 +2762,34 @@ pub fn launch_detached_background(
                     print_detached_launch(out, out_pres, &info);
                     printed += 1;
                 }
-                Err(e) => {
-                    let id = format_id(&store.config.prefix, numbers[i]);
-                    if e.starts_with(&id) {
-                        errs.push(e);
-                    } else {
-                        errs.push(format!("{id}: {e}"));
+                Err(DetachedStartError::Failed { code, message }) => {
+                    if first_code.is_none() && code != 0 {
+                        first_code = Some(code);
                     }
+                    let id = format_id(&store.config.prefix, numbers[i]);
+                    errs.push(prefix_task_error(&id, &message));
+                }
+                Err(DetachedStartError::Interrupted(sig)) => {
+                    return Err(WorkflowError::Interrupted(sig));
                 }
             }
         }
         if !errs.is_empty() {
-            return Err(errs.join("\n"));
+            return Err(WorkflowError::Exit {
+                code: first_code.unwrap_or(1),
+                message: errs.join("\n"),
+            });
         }
         return Ok(());
     }
 
-    let info = spawn_detached_worker(cwd, numbers, model, prompt, worktree, no_merge)?;
+    let (info, _) = start_detached_worker(
+        cwd, env, sig_env, numbers, model, prompt, worktree, no_merge, true, None,
+    )
+    .map_err(|e| match e {
+        DetachedStartError::Interrupted(sig) => WorkflowError::Interrupted(sig),
+        DetachedStartError::Failed { code, message } => WorkflowError::Exit { code, message },
+    })?;
     print_detached_launch(out, out_pres, &info);
     Ok(())
 }
@@ -2508,10 +2812,10 @@ pub fn launch_background_run(
         cmd.arg(n.to_string());
     }
     if let Some(m) = model {
-        cmd.arg("--model").arg(m);
+        cmd.arg(format!("--model={m}"));
     }
     if let Some(p) = prompt {
-        cmd.arg("--prompt").arg(p);
+        cmd.arg(format!("--prompt={p}"));
     }
     if no_merge {
         cmd.arg("--no-merge");
@@ -2865,20 +3169,24 @@ fn inspect_final_parallel_tasks(
 fn prevalidate_parallel_launch(
     cwd: &Path,
     opened: &OpenedRepository,
+    env: &DiscoveryEnv,
     store: &TaskStore<'_>,
     numbers: &[usize],
+    sig_env: &SignatureEnv,
     check_pi_on_path: bool,
 ) -> Result<(String, PathBuf, HashMap<usize, String>), String> {
+    let _ = branch_signatures(opened, env, STORE_BRANCH, sig_env)?;
+    let default_target = &store.config.default_target_branch;
+    let mut titles = HashMap::with_capacity(numbers.len());
+    for &n in numbers {
+        let task = store.read_working(n)?;
+        let _ = resolve_task_destination(&task, default_target)?;
+        titles.insert(n, task.title);
+    }
     if check_pi_on_path
         && find_executable_in_path("pi", std::env::var_os("PATH").as_deref(), cwd).is_none()
     {
         return Err("pi executable not found on PATH".to_string());
-    }
-    let mut titles = HashMap::with_capacity(numbers.len());
-    for &n in numbers {
-        let task = store.read(n)?;
-        parse_topic(&task.content).map_err(|e| format!("{}: {e}", task.id()))?;
-        titles.insert(n, task.title);
     }
     let state_dir = repo_state_dir(&opened.common_dir);
     ensure_state_dir(&state_dir)?;
@@ -2903,11 +3211,78 @@ pub fn launch_parallel_runs(
     sig_env: &SignatureEnv,
     opts: ParallelRunOptions<'_>,
     out: &mut dyn Write,
-    mut status_sink: Option<(&mut ProgramStatus, &mut dyn Write)>,
+    status_sink: Option<(&mut ProgramStatus, &mut dyn Write)>,
 ) -> Result<(), ParallelError> {
-    let (prefix, state_dir, titles) =
-        prevalidate_parallel_launch(cwd, opened, store, numbers, opts.check_pi_on_path)
-            .map_err(|message| ParallelError::Exit { code: 1, message })?;
+    let status_writer = match status_sink {
+        Some((ps, sink)) => StatusWriter::Separate(ps, sink),
+        None => StatusWriter::None,
+    };
+    launch_parallel_runs_inner(
+        cwd,
+        env,
+        opened,
+        store,
+        numbers,
+        sig_env,
+        opts,
+        out,
+        status_writer,
+    )
+}
+
+/// Variant of `launch_parallel_runs` that emits OSC 7501 status updates
+/// directly to `out` (`ctx.stdout`), matching Go `internal/cli/parallel.go`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_parallel_runs_with_stdout_status(
+    cwd: &Path,
+    env: &DiscoveryEnv,
+    opened: &OpenedRepository,
+    store: &TaskStore<'_>,
+    numbers: &[usize],
+    sig_env: &SignatureEnv,
+    opts: ParallelRunOptions<'_>,
+    out: &mut dyn Write,
+    prog_status: Option<&mut ProgramStatus>,
+) -> Result<(), ParallelError> {
+    let status_writer = match prog_status {
+        Some(ps) => StatusWriter::SameAsOut(ps),
+        None => StatusWriter::None,
+    };
+    launch_parallel_runs_inner(
+        cwd,
+        env,
+        opened,
+        store,
+        numbers,
+        sig_env,
+        opts,
+        out,
+        status_writer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_parallel_runs_inner(
+    cwd: &Path,
+    env: &DiscoveryEnv,
+    opened: &OpenedRepository,
+    store: &TaskStore<'_>,
+    numbers: &[usize],
+    sig_env: &SignatureEnv,
+    opts: ParallelRunOptions<'_>,
+    out: &mut dyn Write,
+    mut status_writer: StatusWriter<'_>,
+) -> Result<(), ParallelError> {
+    let (prefix, state_dir, titles) = prevalidate_parallel_launch(
+        cwd,
+        opened,
+        env,
+        store,
+        numbers,
+        sig_env,
+        opts.check_pi_on_path,
+    )
+    .map_err(|message| ParallelError::Exit { code: 1, message })?;
 
     let signals = if opts.install_signals {
         Some(
@@ -2918,88 +3293,117 @@ pub fn launch_parallel_runs(
         None
     };
 
-    if let Some((ref mut ps, ref mut ps_out)) = status_sink {
-        ps.working(*ps_out);
-    }
-
-    let default_exe = if opts.build_worker_cmd.is_none() {
-        match std::env::current_exe() {
-            Ok(p) => Some(p),
-            Err(e) => {
-                if let Some((ref mut ps, ref mut ps_out)) = status_sink {
-                    ps.finish(*ps_out, false, false);
-                }
-                return Err(ParallelError::Exit {
-                    code: 1,
-                    message: format!("locate tasks executable: {e}"),
-                });
-            }
-        }
-    } else {
-        None
-    };
+    status_writer.working(out);
 
     enum SpawnOutcome {
-        Started(Child, PathBuf),
-        Failed(String),
+        Started(Child, PathBuf, Option<String>),
+        Failed(i32, String),
+        Interrupted(i32),
     }
 
     let mut spawn_outcomes: Vec<SpawnOutcome> = Vec::with_capacity(numbers.len());
     let mut interrupted_sig: Option<i32> = None;
 
-    for &n in numbers {
-        if let Some(sig) = signals
-            .as_ref()
-            .and_then(WatchSignalGuard::pending_stop_signal)
-        {
-            interrupted_sig = Some(sig);
-            break;
-        }
-        let log_path = run_log_path(&state_dir, n);
-        let outcome = (|| -> Result<(Child, PathBuf), String> {
-            let log_out = open_regular_truncate(&log_path, 0o600)
-                .map_err(|e| format!("open run log {}: {e}", log_path.display()))?;
-            let log_err = log_out
-                .try_clone()
-                .map_err(|e| format!("clone run log {}: {e}", log_path.display()))?;
-            let mut cmd = if let Some(builder) = opts.build_worker_cmd {
-                builder(n, &log_path)?
-            } else {
-                let mut c = Command::new(default_exe.as_ref().unwrap());
-                c.current_dir(cwd).arg("run").arg(n.to_string());
-                if let Some(m) = opts.model {
-                    c.arg("--model").arg(m);
-                }
-                if let Some(p) = opts.prompt {
-                    c.arg("--prompt").arg(p);
-                }
-                if opts.no_merge {
-                    c.arg("--no-merge");
-                }
-                apply_worker_env(&mut c, env, sig_env);
-                c
-            };
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::from(log_out))
-                .stderr(Stdio::from(log_err));
-            // SAFETY: `setsid()` is async-signal-safe and places each worker in
-            // its own session & process group (`pgid == child.id()`).
-            unsafe {
-                cmd.pre_exec(|| {
-                    if libc::setsid() == -1 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
+    if let Some(builder) = opts.build_worker_cmd {
+        for &n in numbers {
+            if let Some(sig) = signals
+                .as_ref()
+                .and_then(WatchSignalGuard::pending_stop_signal)
+            {
+                interrupted_sig = Some(sig);
+                break;
             }
-            let child = cmd
-                .spawn()
-                .map_err(|e| format!("spawn parallel worker for task {n}: {e}"))?;
-            Ok((child, log_path))
-        })();
-        match outcome {
-            Ok((child, lp)) => spawn_outcomes.push(SpawnOutcome::Started(child, lp)),
-            Err(e) => spawn_outcomes.push(SpawnOutcome::Failed(e)),
+            let log_path = run_log_path(&state_dir, n);
+            let outcome = (|| -> Result<(Child, PathBuf), String> {
+                let log_out = open_regular_truncate(&log_path, 0o600)
+                    .map_err(|e| format!("open run log {}: {e}", log_path.display()))?;
+                let log_err = log_out
+                    .try_clone()
+                    .map_err(|e| format!("clone run log {}: {e}", log_path.display()))?;
+                let mut cmd = builder(n, &log_path)?;
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::from(log_out))
+                    .stderr(Stdio::from(log_err));
+                // SAFETY: `setsid()` is async-signal-safe and places each worker in
+                // its own session & process group (`pgid == child.id()`).
+                unsafe {
+                    cmd.pre_exec(|| {
+                        if libc::setsid() == -1 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                let child = cmd
+                    .spawn()
+                    .map_err(|e| format!("spawn parallel worker for task {n}: {e}"))?;
+                Ok((child, log_path))
+            })();
+            match outcome {
+                Ok((child, lp)) => spawn_outcomes.push(SpawnOutcome::Started(child, lp, None)),
+                Err(e) => spawn_outcomes.push(SpawnOutcome::Failed(1, e)),
+            }
+        }
+    } else {
+        // Production path: spawn each worker concurrently via `__run-detached`
+        // with readiness-pipe handoff (matching Go `internal/cli/parallel.go:99`),
+        // so `run-<N>.log` is never opened/truncated before task lock acquisition.
+        let stop_watch_fd = signals.as_ref().map(|s| s.read_fd);
+        let model = opts.model;
+        let prompt = opts.prompt;
+        let no_merge = opts.no_merge;
+        let state_dir_ref = state_dir.as_path();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = numbers
+                .iter()
+                .map(|&n| {
+                    scope.spawn(move || {
+                        match start_detached_worker(
+                            cwd,
+                            env,
+                            sig_env,
+                            &[n],
+                            model,
+                            prompt,
+                            None,
+                            no_merge,
+                            false,
+                            stop_watch_fd,
+                        ) {
+                            Ok((launch, Some(child))) => {
+                                let lp = if launch.log.is_empty() {
+                                    run_log_path(state_dir_ref, n)
+                                } else {
+                                    PathBuf::from(&launch.log)
+                                };
+                                let title = (!launch.title.is_empty()).then_some(launch.title);
+                                SpawnOutcome::Started(child, lp, title)
+                            }
+                            Ok((_, None)) => SpawnOutcome::Failed(
+                                1,
+                                format!("parallel worker for task {n} detached unexpectedly"),
+                            ),
+                            Err(DetachedStartError::Interrupted(sig)) => {
+                                SpawnOutcome::Interrupted(sig)
+                            }
+                            Err(DetachedStartError::Failed { code, message }) => {
+                                SpawnOutcome::Failed(code, message)
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                spawn_outcomes.push(h.join().unwrap_or_else(|_| {
+                    SpawnOutcome::Failed(1, "parallel worker startup thread panicked".to_string())
+                }));
+            }
+        });
+        for outcome in &spawn_outcomes {
+            if let SpawnOutcome::Interrupted(sig) = outcome {
+                interrupted_sig = Some(*sig);
+                break;
+            }
         }
     }
 
@@ -3014,7 +3418,7 @@ pub fn launch_parallel_runs(
         let mut started_workers = Vec::new();
         let mut handles = Vec::new();
         for outcome in spawn_outcomes {
-            if let SpawnOutcome::Started(child, lp) = outcome {
+            if let SpawnOutcome::Started(child, lp, _) = outcome {
                 let worker = Arc::new(ManagedWorker::new(child.id(), lp));
                 handles.push(spawn_worker_monitor(child, Arc::clone(&worker), None, None));
                 started_workers.push(worker);
@@ -3024,29 +3428,29 @@ pub fn launch_parallel_runs(
         for h in handles {
             let _ = h.join();
         }
-        if let Some((ref mut ps, ref mut ps_out)) = status_sink {
-            ps.finish(*ps_out, false, true);
-        }
+        status_writer.finish(out, false, true);
         return Err(ParallelError::Interrupted(sig));
     }
 
     let started_count = spawn_outcomes
         .iter()
-        .filter(|o| matches!(o, SpawnOutcome::Started(_, _)))
+        .filter(|o| matches!(o, SpawnOutcome::Started(_, _, _)))
         .count();
 
     if started_count == 0 {
         let mut errs = Vec::new();
+        let mut first_code: Option<i32> = None;
         for (i, outcome) in spawn_outcomes.into_iter().enumerate() {
-            if let SpawnOutcome::Failed(msg) = outcome {
+            if let SpawnOutcome::Failed(code, msg) = outcome {
+                if first_code.is_none() && code != 0 {
+                    first_code = Some(code);
+                }
                 errs.push(prefix_task_error(&format_id(&prefix, numbers[i]), &msg));
             }
         }
-        if let Some((ref mut ps, ref mut ps_out)) = status_sink {
-            ps.finish(*ps_out, false, false);
-        }
+        status_writer.finish(out, false, false);
         return Err(ParallelError::Exit {
-            code: 1,
+            code: first_code.unwrap_or(1),
             message: errs.join("\n"),
         });
     }
@@ -3057,7 +3461,7 @@ pub fn launch_parallel_runs(
             let mut started_workers = Vec::new();
             let mut handles = Vec::new();
             for outcome in spawn_outcomes {
-                if let SpawnOutcome::Started(child, lp) = outcome {
+                if let SpawnOutcome::Started(child, lp, _) = outcome {
                     let worker = Arc::new(ManagedWorker::new(child.id(), lp));
                     handles.push(spawn_worker_monitor(child, Arc::clone(&worker), None, None));
                     started_workers.push(worker);
@@ -3067,9 +3471,7 @@ pub fn launch_parallel_runs(
             for h in handles {
                 let _ = h.join();
             }
-            if let Some((ref mut ps, ref mut ps_out)) = status_sink {
-                ps.finish(*ps_out, false, false);
-            }
+            status_writer.finish(out, false, false);
             return Err(ParallelError::Exit {
                 code: 1,
                 message: msg,
@@ -3078,8 +3480,8 @@ pub fn launch_parallel_runs(
     };
 
     enum WorkerSlot {
-        Started(Arc<ManagedWorker>),
-        StartFailed(String),
+        Started(Arc<ManagedWorker>, Option<String>),
+        StartFailed(i32, String),
     }
 
     let remaining = Arc::new(AtomicUsize::new(started_count));
@@ -3091,7 +3493,7 @@ pub fn launch_parallel_runs(
 
     for (i, outcome) in spawn_outcomes.into_iter().enumerate() {
         match outcome {
-            SpawnOutcome::Started(child, lp) => {
+            SpawnOutcome::Started(child, lp, launch_title) => {
                 let worker = Arc::new(ManagedWorker::new(child.id(), lp));
                 monitor_handles.push(spawn_worker_monitor(
                     child,
@@ -3101,10 +3503,16 @@ pub fn launch_parallel_runs(
                 ));
                 started_workers.push(Arc::clone(&worker));
                 launched_scope.insert(numbers[i]);
-                slots.push(WorkerSlot::Started(worker));
+                slots.push(WorkerSlot::Started(worker, launch_title));
             }
-            SpawnOutcome::Failed(msg) => {
-                slots.push(WorkerSlot::StartFailed(msg));
+            SpawnOutcome::Failed(code, msg) => {
+                slots.push(WorkerSlot::StartFailed(code, msg));
+            }
+            SpawnOutcome::Interrupted(sig) => {
+                slots.push(WorkerSlot::StartFailed(
+                    128 + sig,
+                    format!("interrupted by {}", signal_name(sig)),
+                ));
             }
         }
     }
@@ -3177,9 +3585,7 @@ pub fn launch_parallel_runs(
         for h in monitor_handles {
             let _ = h.join();
         }
-        if let Some((ref mut ps, ref mut ps_out)) = status_sink {
-            ps.finish(*ps_out, false, true);
-        }
+        status_writer.finish(out, false, true);
         return Err(ParallelError::Interrupted(sig));
     }
 
@@ -3199,16 +3605,26 @@ pub fn launch_parallel_runs(
     for (i, &n) in numbers.iter().enumerate() {
         let id = format_id(&prefix, n);
         let final_entry = final_states.get(&n);
-        let title = final_entry
-            .filter(|f| !f.title.is_empty())
-            .map(|f| f.title.as_str())
+        let launch_title = match &slots[i] {
+            WorkerSlot::Started(_, t) => t.as_deref(),
+            WorkerSlot::StartFailed(_, _) => None,
+        };
+        let title = launch_title
+            .or_else(|| {
+                final_entry
+                    .filter(|f| !f.title.is_empty())
+                    .map(|f| f.title.as_str())
+            })
             .or_else(|| titles.get(&n).map(String::as_str))
             .unwrap_or("");
         let final_status = final_entry.map(|f| f.status.as_str()).unwrap_or("");
         let final_reason = final_entry.map(|f| f.reason.as_str()).unwrap_or("");
 
         match &slots[i] {
-            WorkerSlot::StartFailed(err_msg) => {
+            WorkerSlot::StartFailed(code, err_msg) => {
+                if first_exit_code.is_none() && *code != 0 {
+                    first_exit_code = Some(*code);
+                }
                 let _ = writeln!(
                     out,
                     "{}  {}  {}",
@@ -3219,7 +3635,7 @@ pub fn launch_parallel_runs(
                 let _ = writeln!(out, "  {}", p.text(err_msg));
                 batch_errs.push(prefix_task_error(&id, err_msg));
             }
-            WorkerSlot::Started(worker) => {
+            WorkerSlot::Started(worker, _) => {
                 let wait_res = worker.take_result();
                 let log_str = worker.log_path.to_string_lossy();
                 if wait_res.is_err() || final_status == "blocked" {
@@ -3286,14 +3702,10 @@ pub fn launch_parallel_runs(
     let _ = out.flush();
 
     if batch_errs.is_empty() {
-        if let Some((ref mut ps, ref mut ps_out)) = status_sink {
-            ps.finish(*ps_out, true, false);
-        }
+        status_writer.finish(out, true, false);
         Ok(())
     } else {
-        if let Some((ref mut ps, ref mut ps_out)) = status_sink {
-            ps.finish(*ps_out, false, false);
-        }
+        status_writer.finish(out, false, false);
         Err(ParallelError::Exit {
             code: first_exit_code.unwrap_or(1),
             message: batch_errs.join("\n"),
@@ -3402,7 +3814,7 @@ impl SessionActivityCache {
             }
             self.sessions.remove(&number);
         }
-        let file = open_validated_session(rec)?;
+        let file = open_validated_session(rec).ok().flatten()?;
         let mut tracker = ActivityTracker::new(file, PathBuf::from(&rec.session_file)).ok()?;
         let act = tracker.poll_at(now).ok()?;
         self.sessions
@@ -4015,6 +4427,24 @@ enum StatusWriter<'a> {
     Separate(&'a mut ProgramStatus, &'a mut dyn Write),
 }
 
+impl StatusWriter<'_> {
+    fn working(&mut self, out: &mut dyn Write) {
+        match self {
+            StatusWriter::None => {}
+            StatusWriter::SameAsOut(ps) => ps.working(out),
+            StatusWriter::Separate(ps, sink) => ps.working(*sink),
+        }
+    }
+
+    fn finish(&mut self, out: &mut dyn Write, ok: bool, cancelled: bool) {
+        match self {
+            StatusWriter::None => {}
+            StatusWriter::SameAsOut(ps) => ps.finish(out, ok, cancelled),
+            StatusWriter::Separate(ps, sink) => ps.finish(*sink, ok, cancelled),
+        }
+    }
+}
+
 fn write_watch_bytes(out: &mut dyn Write, data: &str) -> Result<bool, WatchError> {
     match out.write_all(data.as_bytes()).and_then(|()| out.flush()) {
         Ok(()) => Ok(true),
@@ -4442,6 +4872,20 @@ fn active_lock_path(
     run_lock_path(state_dir, number)
 }
 
+pub fn checkout_session_path(state_dir: &Path, worktree: &str, branch: &str) -> PathBuf {
+    use std::fmt::Write as _;
+    let mut payload = Vec::with_capacity(worktree.len() + 1 + branch.len());
+    payload.extend_from_slice(worktree.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(branch.as_bytes());
+    let digest = sha256(&payload);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(hex, "{b:02x}");
+    }
+    state_dir.join(format!("checkout-{hex}.json"))
+}
+
 pub fn write_task_session(
     state_dir: &Path,
     number: usize,
@@ -4450,6 +4894,12 @@ pub fn write_task_session(
     let mut rec_bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
     rec_bytes.push(b'\n');
     let mut batch = DurableBatch::default();
+    if !record.session_file.is_empty() && !record.branch.is_empty() {
+        batch.atomic_write(
+            &checkout_session_path(state_dir, &record.worktree, &record.branch),
+            &rec_bytes,
+        )?;
+    }
     batch.atomic_write(&claim_path(state_dir, number), &rec_bytes)?;
     batch.sync_directories()
 }
@@ -4675,7 +5125,8 @@ fn generate_uuid_v4() -> Result<String, String> {
     ))
 }
 
-/// Reuse an existing valid Pi session from `claim-<N>.json`, or initialize a new
+/// Reuse an existing valid Pi session from `claim-<N>.json` (or the
+/// `checkout-<sha256(worktree\0branch)>.json` fallback), or initialize a new
 /// Pi v3 JSONL session file under `~/.pi/agent/sessions/dev.wincent.tasks/` with
 /// `"cwd"` pointing at the canonical task checkout.
 pub fn prepare_pi_session(
@@ -4695,16 +5146,42 @@ pub fn prepare_pi_session(
         ..Default::default()
     };
 
-    let mut crashed_start = None;
-    if let Some(saved) = read_task_session(state_dir, number)? {
-        if saved.worktree == wt_str && (saved.branch.is_empty() || saved.branch == branch) {
-            record.session_file = saved.session_file.clone();
-            record.session_id = saved.session_id.clone();
-            if saved.elapsed_ms.is_some() {
-                record.set_elapsed_duration(saved.elapsed_duration());
-            }
-            crashed_start = parse_rfc3339_system_time(&saved.started_at);
+    let prior = match read_task_session(state_dir, number)? {
+        Some(saved)
+            if saved.worktree == wt_str && (saved.branch.is_empty() || saved.branch == branch) =>
+        {
+            Some(saved)
         }
+        _ => {
+            let fallback_path = checkout_session_path(state_dir, &wt_str, branch);
+            match read_bounded_regular_file(&fallback_path, true, 64 << 10) {
+                Ok((bytes, _)) => {
+                    let previous: TaskSessionRecord = serde_json::from_slice(&bytes)
+                        .map_err(|e| format!("parse {}: {e}", fallback_path.display()))?;
+                    if previous.worktree != wt_str
+                        || previous.branch != branch
+                        || !Path::new(&previous.session_file).is_absolute()
+                    {
+                        return Err(
+                            "saved session identifies a different task checkout".to_string()
+                        );
+                    }
+                    Some(previous)
+                }
+                Err(crate::safe_fs::SafeFsError::NotFound) => None,
+                Err(e) => return Err(format!("read {}: {e}", fallback_path.display())),
+            }
+        }
+    };
+
+    let mut crashed_start = None;
+    if let Some(prior) = prior {
+        if prior.elapsed_ms.is_some() {
+            record.set_elapsed_duration(prior.elapsed_duration());
+        }
+        crashed_start = parse_rfc3339_system_time(&prior.started_at);
+        record.session_file = prior.session_file;
+        record.session_id = prior.session_id;
     }
 
     if record.session_file.is_empty() {
@@ -4714,22 +5191,26 @@ pub fn prepare_pi_session(
     }
 
     if !record.session_file.is_empty() {
-        if let Some(file) = open_validated_session(&record) {
-            if let Some(started) = crashed_start {
-                let mut segment = Duration::ZERO;
-                if let Ok(mut tracker) =
-                    ActivityTracker::new(file, PathBuf::from(&record.session_file))
-                {
-                    if let Ok(Some(act)) = tracker.poll_at(SystemTime::UNIX_EPOCH) {
-                        if let Ok(delta) = act.at.duration_since(started) {
-                            segment = delta;
+        match open_validated_session(&record) {
+            Ok(Some(file)) => {
+                if let Some(started) = crashed_start {
+                    let mut segment = Duration::ZERO;
+                    if let Ok(mut tracker) =
+                        ActivityTracker::new(file, PathBuf::from(&record.session_file))
+                    {
+                        if let Ok(Some(act)) = tracker.poll_at(SystemTime::UNIX_EPOCH) {
+                            if let Ok(delta) = act.at.duration_since(started) {
+                                segment = delta;
+                            }
                         }
                     }
+                    let total = record.elapsed_duration().saturating_add(segment);
+                    record.set_elapsed_duration(total);
                 }
-                let total = record.elapsed_duration().saturating_add(segment);
-                record.set_elapsed_duration(total);
+                return Ok(record);
             }
-            return Ok(record);
+            Ok(None) => {}
+            Err(e) => return Err(format!("open saved Pi session: {e}")),
         }
     }
 
@@ -4741,6 +5222,14 @@ pub fn prepare_pi_session(
     let sessions_dir = pi_sessions_dir(scope, home)?;
     fs::create_dir_all(&sessions_dir)
         .map_err(|e| format!("create Pi sessions dir {}: {e}", sessions_dir.display()))?;
+    let dir_meta = fs::symlink_metadata(&sessions_dir)
+        .map_err(|e| format!("inspect Pi sessions dir {}: {e}", sessions_dir.display()))?;
+    if !dir_meta.file_type().is_dir() {
+        return Err(format!(
+            "session directory is not a real directory: {}",
+            sessions_dir.display()
+        ));
+    }
     let id = generate_uuid_v4()?;
     let session_file = sessions_dir.join(format!("{id}.jsonl"));
     let header = serde_json::json!({
@@ -4782,12 +5271,80 @@ fn launch_prompt(task: &Task, interactive: bool, hint: Option<&str>) -> String {
     prompt
 }
 
+const ATTENTION_LABEL: &str = "Needs attention:";
+const PI_PROGRESS_MAX_LINE: usize = 1024 * 1024;
+const PI_PROGRESS_RETAIN_CAP: usize = 64 * 1024;
+
+fn needs_attention(summary: &str) -> bool {
+    summary
+        .get(..ATTENTION_LABEL.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(ATTENTION_LABEL))
+}
+
+#[derive(Default)]
 struct PiJsonProgress {
     summary: String,
     failure: String,
+    pending: Vec<u8>,
+    skip: bool,
 }
 
 impl PiJsonProgress {
+    fn push_bytes(&mut self, mut data: &[u8], out: &mut dyn Write, out_pres: Presentation) {
+        while !data.is_empty() {
+            let (line, rest, end) = match data.iter().position(|&b| b == b'\n') {
+                Some(idx) => (&data[..idx], &data[idx + 1..], true),
+                None => (data, &[][..], false),
+            };
+            if self.pending.len() + line.len() > PI_PROGRESS_MAX_LINE {
+                self.skip = true;
+                self.pending = Vec::new();
+            }
+            if !self.skip {
+                if end && self.pending.is_empty() {
+                    self.handle_bytes(line, out, out_pres);
+                    data = rest;
+                    continue;
+                }
+                self.pending.extend_from_slice(line);
+            }
+            if end {
+                if !self.skip {
+                    let buffered = std::mem::take(&mut self.pending);
+                    self.handle_bytes(&buffered, out, out_pres);
+                    if buffered.capacity() <= PI_PROGRESS_RETAIN_CAP {
+                        let mut reused = buffered;
+                        reused.clear();
+                        self.pending = reused;
+                    }
+                } else if self.pending.capacity() > PI_PROGRESS_RETAIN_CAP {
+                    self.pending = Vec::new();
+                } else {
+                    self.pending.clear();
+                }
+                self.skip = false;
+            }
+            data = rest;
+        }
+    }
+
+    fn finish(&mut self, out: &mut dyn Write, out_pres: Presentation) {
+        if !self.skip && !self.pending.is_empty() {
+            let buffered = std::mem::take(&mut self.pending);
+            self.handle_bytes(&buffered, out, out_pres);
+        }
+        self.pending = Vec::new();
+        self.skip = false;
+    }
+
+    fn handle_bytes(&mut self, raw: &[u8], out: &mut dyn Write, out_pres: Presentation) {
+        let trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let Ok(line) = std::str::from_utf8(trimmed) else {
+            return;
+        };
+        self.handle_line(line, out, out_pres);
+    }
+
     fn handle_line(&mut self, line: &str, out: &mut dyn Write, out_pres: Presentation) {
         if !line.contains("\"tool_execution_start\"")
             && !line.contains("\"tool_execution_end\"")
@@ -4804,10 +5361,7 @@ impl PiJsonProgress {
         let mut attention = false;
         let msg = match kind {
             "tool_execution_start" => {
-                let name = val
-                    .get("toolName")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("tool");
+                let name = val.get("toolName").and_then(|v| v.as_str()).unwrap_or("");
                 Some(format!("Running {}...", crate::terminal::plain(name)))
             }
             "tool_execution_end" => {
@@ -4816,10 +5370,7 @@ impl PiJsonProgress {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
                 {
-                    let name = val
-                        .get("toolName")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("tool");
+                    let name = val.get("toolName").and_then(|v| v.as_str()).unwrap_or("");
                     Some(format!(
                         "{} reported an error (see `tasks tail`).",
                         crate::terminal::plain(name)
@@ -4856,24 +5407,26 @@ impl PiJsonProgress {
                         }
                     }
                 }
-                let text = parts.join("\n").trim().to_owned();
-                self.summary = text.clone();
-                if text.is_empty() {
+                let raw_text = parts.join("\n");
+                let clean = crate::terminal::plain(raw_text.trim());
+                self.summary = clean.clone();
+                if clean.is_empty() {
                     None
                 } else {
-                    let clean = crate::terminal::plain(&text);
-                    attention = clean
-                        .get(..16)
-                        .is_some_and(|p| p.eq_ignore_ascii_case("Needs attention:"));
+                    attention = needs_attention(&clean);
                     Some(clean)
                 }
             }
             _ => None,
         };
         if let Some(mut text) = msg {
-            if attention && text.len() >= 16 {
-                let label = &text[..16];
-                text = format!("{}{}", out_pres.paint(label, "1;4"), &text[16..]);
+            if attention && text.len() >= ATTENTION_LABEL.len() {
+                let label = &text[..ATTENTION_LABEL.len()];
+                text = format!(
+                    "{}{}",
+                    out_pres.paint(label, "1;4"),
+                    &text[ATTENTION_LABEL.len()..]
+                );
             }
             let _ = writeln!(out, "{text}");
             let _ = out.flush();
@@ -4912,14 +5465,36 @@ fn record_launch_blocked(
     reason: String,
     sig_env: &SignatureEnv,
 ) -> WorkflowError {
+    record_launch_blocked_with_code(
+        store, state_dir, number, id, wt_path, session, 1, reason, sig_env,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_launch_blocked_with_code(
+    store: &mut TaskStore<'_>,
+    state_dir: &Path,
+    number: usize,
+    id: &str,
+    wt_path: &Path,
+    session: &mut TaskSessionRecord,
+    code: i32,
+    reason: String,
+    sig_env: &SignatureEnv,
+) -> WorkflowError {
     session.reason = short_result(&reason);
     let _ = write_task_session(state_dir, number, session);
     let _ = store.commit_status_for_topic(number, "blocked", None, None, sig_env);
-    WorkflowError::Message(format!(
+    let message = format!(
         "{id} needs attention: {reason}\nCheckout: {}; session: {}\nContinue with `tasks run {number}`",
         wt_path.display(),
         session.session_file
-    ))
+    );
+    if code == 1 || code == 0 {
+        WorkflowError::Message(message)
+    } else {
+        WorkflowError::Exit { code, message }
+    }
 }
 
 /// Launch Pi (interactive or non-interactive) for a task checkout.
@@ -4958,6 +5533,49 @@ pub fn launch_pi(
         out_pres,
         err_pres,
         None,
+        None,
+    )
+}
+
+/// Launch Pi with optional OSC 7501 `ProgramStatus` emitted to `out` only
+/// after preflight checks pass.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_pi_with_status(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    store: &mut TaskStore<'_>,
+    user_cfg: &UserConfig,
+    number: usize,
+    interactive: bool,
+    model_opt: Option<&str>,
+    prompt_opt: Option<&str>,
+    custom_worktree: Option<&Path>,
+    no_merge: bool,
+    sig_env: &SignatureEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    out_pres: Presentation,
+    err_pres: Presentation,
+    prog_status: Option<&mut ProgramStatus>,
+) -> Result<(), WorkflowError> {
+    launch_pi_with_detached(
+        opened,
+        env,
+        store,
+        user_cfg,
+        number,
+        interactive,
+        model_opt,
+        prompt_opt,
+        custom_worktree,
+        no_merge,
+        sig_env,
+        out,
+        err,
+        out_pres,
+        err_pres,
+        prog_status,
+        None,
     )
 }
 
@@ -4978,18 +5596,15 @@ pub fn launch_pi_with_detached(
     err: &mut dyn Write,
     out_pres: Presentation,
     err_pres: Presentation,
-    detached_ready: Option<&mut DetachedReadyReporter>,
+    mut prog_status: Option<&mut ProgramStatus>,
+    mut detached: Option<&mut DetachedRuntime>,
 ) -> Result<(), WorkflowError> {
+    let _ = branch_signatures(opened, env, STORE_BRANCH, sig_env)?;
     let repo_container = opened
         .common_dir
         .parent()
         .unwrap_or(opened.common_dir.as_path());
     let scope = fs::canonicalize(repo_container).unwrap_or_else(|_| repo_container.to_path_buf());
-    if find_executable_in_path("pi", std::env::var_os("PATH").as_deref(), &scope).is_none() {
-        return Err(WorkflowError::Message(
-            "pi executable not found on PATH".to_string(),
-        ));
-    }
 
     struct TaskLockGuard {
         lock: StateLock,
@@ -5004,21 +5619,36 @@ pub fn launch_pi_with_detached(
     }
 
     let state_dir = repo_state_dir(&opened.common_dir);
+    ensure_state_dir(&state_dir).map_err(WorkflowError::Message)?;
     let mut task_lock = TaskLockGuard {
         lock: acquire_task_lock(&state_dir, &store.config.prefix, number)
             .map_err(WorkflowError::Message)?,
         release_on_drop: true,
     };
+
+    // Read and validate the task BEFORE checking `pi` on PATH (matching Go launch.go).
     let task = store.read_working(number)?;
     let original_status = task.status.clone();
     let id = task.id();
     let default_target = store.config.default_target_branch.clone();
     let topic = resolve_task_destination(&task, &default_target)?;
+    // Validate `tasks/` worktree cleanliness on the ticket path even when
+    // `task.status == "active"`.
+    let ticket_rel = store.relative_path(&task);
+    store.require_clean(&[&ticket_rel])?;
+
+    let pi_exe = find_executable_in_path("pi", std::env::var_os("PATH").as_deref(), &scope)
+        .ok_or_else(|| WorkflowError::Message("pi executable not found on PATH".to_string()))?;
+
     let saved = read_task_session(&state_dir, number)?;
     let cwd = opened
         .work_dir
         .as_deref()
         .unwrap_or(opened.common_dir.as_path());
+
+    let mut opened_log = false;
+    let log_path = run_log_path(&state_dir, number);
+
     let (wt_path, source_head_id, branch) = match find_checkout(
         opened,
         cwd,
@@ -5046,10 +5676,58 @@ pub fn launch_pi_with_detached(
             (source.work_dir, source.head.id, branch)
         }
         None => {
+            if !interactive {
+                if let Some(ps) = prog_status.as_deref_mut() {
+                    ps.working(out);
+                }
+            }
             let created = ensure_task_worktree(opened, env, store, &task, None, sig_env)?;
             let wt_open = open_fail_closed(&created, env, &OpenHooks::default())?;
             let head = read_head(&wt_open)?;
             let canonical = resolve_canonical_path(&created)?;
+            let branch = head.branch.clone().unwrap_or_else(|| task_branch_name(&id));
+            if let Some(det) = detached.as_deref_mut() {
+                if !opened_log {
+                    det.switch_log(&log_path).map_err(WorkflowError::Message)?;
+                    opened_log = true;
+                }
+            }
+            let zero_oid = gix::ObjectId::null(wt_open.repo.object_hash()).to_string();
+            let base_oid = head
+                .id
+                .map(|oid| oid.to_string())
+                .unwrap_or_else(|| zero_oid.clone());
+            let hook_res = {
+                let err_target: &mut dyn Write =
+                    match detached.as_deref_mut().and_then(|d| d.log_file.as_mut()) {
+                        Some(f) => f,
+                        None => err,
+                    };
+                run_hook_if_present_streaming(
+                    &wt_open,
+                    env,
+                    "post-checkout",
+                    &[&zero_oid, &base_oid, "1"],
+                    err_target,
+                )
+            };
+            if let Err(hook_err) = hook_res {
+                let mut blocked_session = TaskSessionRecord {
+                    worktree: canonical.to_string_lossy().into_owned(),
+                    branch: branch.clone(),
+                    ..Default::default()
+                };
+                return Err(record_launch_blocked(
+                    store,
+                    &state_dir,
+                    number,
+                    &id,
+                    &canonical,
+                    &mut blocked_session,
+                    hook_err,
+                    sig_env,
+                ));
+            }
             if !canonical.starts_with(&scope) {
                 return Err(WorkflowError::Message(format!(
                     "task checkout {} is outside repository container {}; move the checkout into the container before launching Pi",
@@ -5057,7 +5735,6 @@ pub fn launch_pi_with_detached(
                     scope.display()
                 )));
             }
-            let branch = head.branch.unwrap_or_else(|| task_branch_name(&id));
             (canonical, head.id, branch)
         }
     };
@@ -5075,6 +5752,12 @@ pub fn launch_pi_with_detached(
     )?;
     let mut run_lock = StateLock::try_exclusive(&run_lock_path(&state_dir, number))
         .map_err(|e| WorkflowError::Message(e.to_string()))?;
+
+    if let Some(det) = detached.as_deref_mut() {
+        if !opened_log {
+            det.switch_log(&log_path).map_err(WorkflowError::Message)?;
+        }
+    }
 
     // Mark active while running.
     store.commit_status_for_topic(number, "active", None, None, sig_env)?;
@@ -5098,7 +5781,7 @@ pub fn launch_pi_with_detached(
     }
 
     let mut args = vec![
-        "pi".to_string(),
+        pi_exe.to_string_lossy().into_owned(),
         "--session".to_string(),
         session.session_file.clone(),
     ];
@@ -5120,138 +5803,165 @@ pub fn launch_pi_with_detached(
     ];
 
     let wt_disp = wt_path.display().to_string();
-    let _ = writeln!(
-        err,
-        "{}\nTopic: {}\nCheckout: {}\nSession: {}",
-        err_pres.task(&id, &task.title, ": "),
-        err_pres.inline(&topic),
-        err_pres.inline(&wt_disp),
-        err_pres.inline(&session.session_file),
-    );
-    let _ = err.flush();
+    {
+        let err_target: &mut dyn Write =
+            match detached.as_deref_mut().and_then(|d| d.log_file.as_mut()) {
+                Some(f) => f,
+                None => err,
+            };
+        let _ = writeln!(
+            err_target,
+            "{}\nTopic: {}\nCheckout: {}\nSession: {}",
+            err_pres.task(&id, &task.title, ": "),
+            err_pres.inline(&topic),
+            err_pres.inline(&wt_disp),
+            err_pres.inline(&session.session_file),
+        );
+        let _ = err_target.flush();
+    }
 
-    if let Some(reporter) = detached_ready {
-        let info = DetachedLaunch {
-            task_id: id.clone(),
-            title: task.title.clone(),
-            topic: topic.clone(),
-            checkout: wt_disp.clone(),
-            session: session.session_file.clone(),
-            log: reporter.log_path.clone(),
-            pid: std::process::id(),
-        };
-        if let Err(e) = reporter.report_success(info) {
-            session.finish_run(SystemTime::now());
-            let _ = write_task_session(&state_dir, number, &session);
-            drop(run_lock);
-            return Err(record_launch_blocked(
-                store,
-                &state_dir,
-                number,
-                &id,
-                &wt_path,
-                &mut session,
-                format!("handoff to launcher failed: {e}"),
-                sig_env,
-            ));
+    if let Some(det) = detached.as_deref_mut() {
+        if !det.ready.is_sent() {
+            let info = DetachedLaunch {
+                task_id: id.clone(),
+                title: task.title.clone(),
+                topic: topic.clone(),
+                checkout: wt_disp.clone(),
+                session: session.session_file.clone(),
+                log: det.ready.log_path.clone(),
+                pid: std::process::id(),
+            };
+            if let Err(e) = det.ready.report_success(info) {
+                session.finish_run(SystemTime::now());
+                let _ = write_task_session(&state_dir, number, &session);
+                drop(run_lock);
+                return Err(record_launch_blocked(
+                    store,
+                    &state_dir,
+                    number,
+                    &id,
+                    &wt_path,
+                    &mut session,
+                    format!("handoff to launcher failed: {e}"),
+                    sig_env,
+                ));
+            }
+        }
+    }
+
+    if !interactive {
+        if let Some(ps) = prog_status {
+            ps.working(out);
         }
     }
 
     let loan = task_lock
         .lock
-        .lend()
+        .lend_cloexec()
         .map_err(|e| WorkflowError::Message(e.to_string()))?;
     let live = run_lock
-        .lend()
+        .lend_cloexec()
         .map_err(|e| WorkflowError::Message(e.to_string()))?;
     task_lock.release_on_drop = false;
 
     if interactive {
-        let run_res = run_interactive_with_files(&args, Some(&scope), &extra_env, vec![loan, live]);
+        let outcome =
+            run_interactive_detailed_with_files(&args, Some(&scope), &extra_env, vec![loan, live]);
         session.finish_run(SystemTime::now());
         let _ = write_task_session(&state_dir, number, &session);
-        drop(run_lock);
-        let code = run_res?;
-        if code != 0 {
-            return Err(record_launch_blocked(
-                store,
-                &state_dir,
-                number,
-                &id,
-                &wt_path,
-                &mut session,
-                format!("Pi exited with status {code}"),
-                sig_env,
-            ));
+        match outcome {
+            InteractiveOutcome::Exited(0) => {
+                drop(run_lock);
+            }
+            InteractiveOutcome::Exited(code) => {
+                drop(run_lock);
+                return Err(record_launch_blocked_with_code(
+                    store,
+                    &state_dir,
+                    number,
+                    &id,
+                    &wt_path,
+                    &mut session,
+                    code,
+                    format!("Pi exited with status {code}"),
+                    sig_env,
+                ));
+            }
+            InteractiveOutcome::Signaled(sig) => {
+                drop(run_lock);
+                return Err(record_launch_blocked_with_code(
+                    store,
+                    &state_dir,
+                    number,
+                    &id,
+                    &wt_path,
+                    &mut session,
+                    128 + sig,
+                    format!("Pi exited with status {}", -sig),
+                    sig_env,
+                ));
+            }
+            InteractiveOutcome::Interrupted(sig) => {
+                drop(run_lock);
+                let _ = record_launch_blocked(
+                    store,
+                    &state_dir,
+                    number,
+                    &id,
+                    &wt_path,
+                    &mut session,
+                    format!("Pi interrupted: {}", signal_name(sig)),
+                    sig_env,
+                );
+                return Err(WorkflowError::Interrupted(sig));
+            }
+            InteractiveOutcome::SpawnError { code, message } => {
+                run_lock.release();
+                task_lock.release_on_drop = true;
+                return Err(record_launch_blocked_with_code(
+                    store,
+                    &state_dir,
+                    number,
+                    &id,
+                    &wt_path,
+                    &mut session,
+                    code,
+                    message,
+                    sig_env,
+                ));
+            }
+            InteractiveOutcome::WaitError { message } => {
+                drop(run_lock);
+                return Err(record_launch_blocked(
+                    store,
+                    &state_dir,
+                    number,
+                    &id,
+                    &wt_path,
+                    &mut session,
+                    message,
+                    sig_env,
+                ));
+            }
         }
     } else {
         // Non-interactive `tasks run`: match Go `main` (`stdin = /dev/null`,
-        // `stdout = pipe` parsed as JSON events, `stderr = inherit`, `setsid = true`).
-        let mut cmd = Command::new(&args[0]);
-        cmd.args(&args[1..])
-            .current_dir(&scope)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-        for (k, v) in &extra_env {
-            cmd.env(k, v);
-        }
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
+        // `stdout = pipe` parsed as JSON events with 1 MiB line cap,
+        // `stderr = inherit`, `setsid = true`, SIGINT/SIGTERM forwarding to
+        // `-child_pid` with 1s grace + SIGKILL, and RequireGroupExit).
+        let mut progress = PiJsonProgress::default();
+        let outcome =
+            run_group_piped_stdout(&args, Some(&scope), &extra_env, vec![loan, live], |chunk| {
+                progress.push_bytes(chunk, out, out_pres)
             });
-        }
-        let mut child = match cmd.spawn() {
-            Ok(c) => {
-                // Child inherited the non-CLOEXEC lock descriptors; close
-                // parent duplicates immediately.
-                drop(loan);
-                drop(live);
-                c
-            }
-            Err(e) => {
-                drop(loan);
-                drop(live);
-                session.finish_run(SystemTime::now());
-                let _ = write_task_session(&state_dir, number, &session);
-                run_lock.release();
-                task_lock.release_on_drop = true;
-                return Err(WorkflowError::Message(format!("spawn pi for {id}: {e}")));
-            }
-        };
-        let child_pid = child.id();
-        let mut progress = PiJsonProgress {
-            summary: String::new(),
-            failure: String::new(),
-        };
-        if let Some(stdout) = child.stdout.take() {
-            let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        progress.handle_line(line.trim_end_matches(['\r', '\n']), out, out_pres)
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-        let wait_res = child.wait();
-        let pgid = child_pid as libc::pid_t;
-        let group_still_running = if pgid > 1 {
-            let rc = unsafe { libc::kill(-pgid, 0) };
-            rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-        } else {
-            false
-        };
-        // Only force-unlock after launch when RequireGroupExit confirmed the
-        // entire process group exited cleanly (matching Go `launch.go:323-329`).
-        let release_locks = wait_res.is_ok() && !group_still_running;
+        progress.finish(out, out_pres);
+
+        let release_locks = matches!(
+            outcome,
+            GroupPipedOutcome::Exited(_)
+                | GroupPipedOutcome::Signaled(_)
+                | GroupPipedOutcome::SpawnError { .. }
+        );
         task_lock.release_on_drop = release_locks;
         session.finish_run(SystemTime::now());
         let _ = write_task_session(&state_dir, number, &session);
@@ -5260,38 +5970,94 @@ pub fn launch_pi_with_detached(
         } else {
             drop(run_lock);
         }
-        let status =
-            wait_res.map_err(|e| WorkflowError::Message(format!("wait for pi on {id}: {e}")))?;
-        if group_still_running {
-            return Err(record_launch_blocked(
-                store,
-                &state_dir,
-                number,
-                &id,
-                &wt_path,
-                &mut session,
-                "external command exited but its process group still has running tools; stop them before continuing"
-                    .to_string(),
-                sig_env,
-            ));
-        }
-        let code = status
-            .code()
-            .or_else(|| status.signal().map(|s| 128 + s))
-            .unwrap_or(1);
-        let needs_attn = progress
-            .summary
-            .get(..16)
-            .is_some_and(|p| p.eq_ignore_ascii_case("Needs attention:"));
 
-        if code != 0 || !progress.failure.is_empty() || needs_attn {
-            let reason = if !progress.failure.is_empty() {
-                progress.failure
-            } else if needs_attn {
-                progress.summary
-            } else {
-                format!("Pi exited with status {code}")
-            };
+        // Failure-reason precedence matches Go `internal/cli/launch.go:328-338`:
+        // 1. Signal interruption (`ctx.Err() != nil`)
+        // 2. Process group still running / spawn or wait error / non-zero exit code
+        // 3. `progress.failure` (`stopReason: error/aborted/length`)
+        // 4. `needs_attention(progress.summary)`
+        match outcome {
+            GroupPipedOutcome::Interrupted(sig) => {
+                let _ = record_launch_blocked(
+                    store,
+                    &state_dir,
+                    number,
+                    &id,
+                    &wt_path,
+                    &mut session,
+                    format!("Pi interrupted: {}", signal_name(sig)),
+                    sig_env,
+                );
+                return Err(WorkflowError::Interrupted(sig));
+            }
+            GroupPipedOutcome::GroupStillRunning => {
+                return Err(record_launch_blocked(
+                    store,
+                    &state_dir,
+                    number,
+                    &id,
+                    &wt_path,
+                    &mut session,
+                    "external command exited but its process group still has running tools; stop them before continuing"
+                        .to_string(),
+                    sig_env,
+                ));
+            }
+            GroupPipedOutcome::SpawnError { code, message } => {
+                return Err(record_launch_blocked_with_code(
+                    store,
+                    &state_dir,
+                    number,
+                    &id,
+                    &wt_path,
+                    &mut session,
+                    code,
+                    message,
+                    sig_env,
+                ));
+            }
+            GroupPipedOutcome::WaitError { message } => {
+                return Err(record_launch_blocked(
+                    store,
+                    &state_dir,
+                    number,
+                    &id,
+                    &wt_path,
+                    &mut session,
+                    message,
+                    sig_env,
+                ));
+            }
+            GroupPipedOutcome::Exited(code) if code != 0 => {
+                return Err(record_launch_blocked_with_code(
+                    store,
+                    &state_dir,
+                    number,
+                    &id,
+                    &wt_path,
+                    &mut session,
+                    code,
+                    format!("Pi exited with status {code}"),
+                    sig_env,
+                ));
+            }
+            GroupPipedOutcome::Signaled(sig) => {
+                return Err(record_launch_blocked_with_code(
+                    store,
+                    &state_dir,
+                    number,
+                    &id,
+                    &wt_path,
+                    &mut session,
+                    128 + sig,
+                    format!("Pi exited with status {}", -sig),
+                    sig_env,
+                ));
+            }
+            GroupPipedOutcome::Exited(_) => {}
+        }
+
+        if !progress.failure.is_empty() {
             return Err(record_launch_blocked(
                 store,
                 &state_dir,
@@ -5299,11 +6065,23 @@ pub fn launch_pi_with_detached(
                 &id,
                 &wt_path,
                 &mut session,
-                reason,
+                progress.failure,
                 sig_env,
             ));
         }
-        session.summary = progress.summary;
+        if needs_attention(&progress.summary) {
+            return Err(record_launch_blocked(
+                store,
+                &state_dir,
+                number,
+                &id,
+                &wt_path,
+                &mut session,
+                progress.summary,
+                sig_env,
+            ));
+        }
+        session.summary = short_result(&progress.summary);
         let _ = write_task_session(&state_dir, number, &session);
     }
 
@@ -5477,6 +6255,10 @@ pub fn launch_pi_with_detached(
         return Ok(());
     }
 
+    let err_target: &mut dyn Write = match detached.and_then(|d| d.log_file.as_mut()) {
+        Some(f) => f,
+        None => err,
+    };
     merge_task_locked(
         opened,
         env,
@@ -5487,7 +6269,7 @@ pub fn launch_pi_with_detached(
         Some(&topic),
         sig_env,
         out,
-        err,
+        err_target,
         out_pres,
         err_pres,
     )?;
@@ -5783,27 +6565,35 @@ pub fn describe_task_activity(
 
 const MAX_SESSION_HEADER_BYTES: u64 = 64 << 10;
 
-fn open_validated_session(record: &TaskSessionRecord) -> Option<fs::File> {
+fn open_validated_session(record: &TaskSessionRecord) -> Result<Option<fs::File>, String> {
     let session_path = Path::new(&record.session_file);
-    let (file, _) = open_regular_file(session_path, true).ok()?;
+    let (file, _) = match open_regular_file(session_path, true) {
+        Ok(v) => v,
+        Err(SafeFsError::NotFound) => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", session_path.display())),
+    };
     let mut reader = BufReader::new(file);
     let mut header_line = Vec::new();
     let n = reader
         .by_ref()
         .take(MAX_SESSION_HEADER_BYTES)
         .read_until(b'\n', &mut header_line)
-        .ok()?;
+        .map_err(|e| format!("read session header {}: {e}", session_path.display()))?;
     if n == 0 || header_line.last() != Some(&b'\n') {
-        return None;
+        return Err(format!(
+            "invalid Pi session header in {}",
+            session_path.display()
+        ));
     }
     validate_header(
         &header_line,
         Path::new(&record.worktree),
         record.session_id.as_deref(),
-    )
-    .ok()?;
-    reader.seek(SeekFrom::Start(0)).ok()?;
-    Some(reader.into_inner())
+    )?;
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("seek session {}: {e}", session_path.display()))?;
+    Ok(Some(reader.into_inner()))
 }
 
 pub fn build_status_report_with_errors(
