@@ -1,6 +1,6 @@
 # TASKS-350: Fix ENOTDIR lock-probe swallowing, start_detached_worker error cleanup, unchecked set_nonblocking/dup2 EINTR, and dead code
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
