@@ -1,6 +1,6 @@
 # TASKS-339: Replace libc::pipe and libc::isatty with safe std::io APIs and use libc::tzset
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
