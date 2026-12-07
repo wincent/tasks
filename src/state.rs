@@ -879,4 +879,107 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn state_dir_lock_timeout_non_regular_and_readonly_atomic_write_errors() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // Empty paths normalize to ".".
+        assert_eq!(ensure_state_dir(Path::new("")).unwrap(), Path::new("."));
+        assert!(validate_existing_state_dir(Path::new("")).unwrap());
+
+        // Missing ancestor causes ensure_state_dir creation error.
+        assert!(ensure_state_dir(&tmp.path().join("no-parent").join("state")).is_err());
+
+        // Regular file parent causes ENOTDIR on both ensure_state_dir and validate_existing_state_dir.
+        let reg_parent = tmp.path().join("reg-parent");
+        fs::write(&reg_parent, b"file").unwrap();
+        assert!(ensure_state_dir(&reg_parent.join("sub")).is_err());
+        assert!(validate_existing_state_dir(&reg_parent.join("sub")).is_err());
+
+        // open_lock_file rejects a FIFO and a directory as non-regular.
+        let fifo = tmp.path().join("lock.fifo");
+        crate::test_common::make_fifo(&fifo);
+        let fifo_err = open_lock_file(&fifo).unwrap_err().to_string();
+        assert!(fifo_err.contains("not a regular file"), "{fifo_err}");
+        let dir_lock = tmp.path().join("lock.dir");
+        fs::create_dir(&dir_lock).unwrap();
+        let dir_err = open_lock_file(&dir_lock).unwrap_err().to_string();
+        assert!(dir_err.contains("not a regular file"), "{dir_err}");
+
+        // StateLock::path() and acquire_with_timeout expiring with LockError::Busy.
+        let lock_path = tmp.path().join("busy.lock");
+        let held = StateLock::try_exclusive(&lock_path).unwrap();
+        assert_eq!(held.path(), lock_path.as_path());
+        assert!(matches!(
+            StateLock::acquire_with_timeout(&lock_path, Duration::from_millis(25)),
+            Err(LockError::Busy)
+        ));
+        drop(held);
+
+        // atomic_write under read-only directory reports temp file creation failure.
+        if !crate::test_common::is_root() {
+            let ro_dir = tmp.path().join("ro");
+            fs::create_dir(&ro_dir).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let err = atomic_write(&ro_dir.join("out.json"), b"{}").unwrap_err();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(err.contains("create temp state:"), "{err}");
+        }
+    }
+
+    #[test]
+    fn lock_probe_cache_handles_deletion_replacement_non_regular_and_cap() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cache = LockProbeCache::new();
+
+        // 1. Non-regular file (FIFO / dir) rejected on cache miss.
+        let fifo = tmp.path().join("probe.fifo");
+        crate::test_common::make_fifo(&fifo);
+        let err = cache.held(&fifo).unwrap_err().to_string();
+        assert!(err.contains("lock probe requires a regular file"), "{err}");
+
+        let dir = tmp.path().join("probe.dir");
+        fs::create_dir(&dir).unwrap();
+        let err = cache.held(&dir).unwrap_err().to_string();
+        assert!(err.contains("lock probe requires a regular file"), "{err}");
+
+        // 2. Cached entry whose file is deleted returns Ok(false) and evicts entry.
+        let p = tmp.path().join("evict.lock");
+        fs::write(&p, b"").unwrap();
+        assert!(!cache.held(&p).unwrap());
+        assert!(cache.entries.contains_key(&p));
+        fs::remove_file(&p).unwrap();
+        assert!(!cache.held(&p).unwrap());
+        assert!(!cache.entries.contains_key(&p));
+
+        // 3. Cached entry replaced with a new inode evicts stale fd and probes the new inode.
+        fs::write(&p, b"").unwrap();
+        assert!(!cache.held(&p).unwrap());
+        fs::remove_file(&p).unwrap();
+        let new_lock = StateLock::try_exclusive(&p).unwrap();
+        assert!(cache.held(&p).unwrap());
+        drop(new_lock);
+        assert!(!cache.held(&p).unwrap());
+
+        // 4. Cached entry whose parent turns into a regular file returns ENOTDIR and evicts entry.
+        let sub = tmp.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let sub_lock = sub.join("x.lock");
+        fs::write(&sub_lock, b"").unwrap();
+        assert!(!cache.held(&sub_lock).unwrap());
+        fs::remove_dir_all(&sub).unwrap();
+        fs::write(&sub, b"now a file").unwrap();
+        assert!(matches!(cache.held(&sub_lock), Err(LockError::Io(_))));
+        assert!(!cache.entries.contains_key(&sub_lock));
+
+        // 5. Cache size is bounded by MAX_CACHED_LOCK_PROBES.
+        cache.close();
+        for i in 0..(MAX_CACHED_LOCK_PROBES + 4) {
+            let lp = tmp.path().join(format!("cap-{i}.lock"));
+            fs::write(&lp, b"").unwrap();
+            assert!(!cache.held(&lp).unwrap());
+        }
+        assert_eq!(cache.entries.len(), MAX_CACHED_LOCK_PROBES);
+    }
 }

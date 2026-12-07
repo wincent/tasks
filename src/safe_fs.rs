@@ -908,4 +908,193 @@ mod tests {
         let nul_dir = PathBuf::from(format!("{}\0ignored", tmp.path().display()));
         assert!(open_worktree_root_dir(&nul_dir).is_err());
     }
+
+    #[test]
+    fn write_worktree_symlink_creates_replaces_and_validates_targets() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        fs::create_dir(&root).unwrap();
+
+        // 1. Creates nested parents and symlink cleanly.
+        write_worktree_symlink(&root, b"a/b/link", b"../target.txt", false).unwrap();
+        let link_path = root.join("a/b/link");
+        assert!(
+            fs::symlink_metadata(&link_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_link(&link_path).unwrap(),
+            Path::new("../target.txt")
+        );
+
+        // 2. replace=false fails when entry already exists.
+        let exists_err = write_worktree_symlink(&root, b"a/b/link", b"other", false).unwrap_err();
+        assert!(
+            exists_err.contains("create symlink 'a/b/link'"),
+            "{exists_err}"
+        );
+
+        // 3. replace=true replaces an existing symlink or regular file.
+        write_worktree_symlink(&root, b"a/b/link", b"../updated.txt", true).unwrap();
+        assert_eq!(
+            fs::read_link(&link_path).unwrap(),
+            Path::new("../updated.txt")
+        );
+
+        write_worktree_file(&root, b"a/b/reg", b"data", false, None).unwrap();
+        write_worktree_symlink(&root, b"a/b/reg", b"link", true).unwrap();
+        assert!(
+            fs::symlink_metadata(root.join("a/b/reg"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // 4. Rejects NUL byte in symlink target.
+        let nul_err = write_worktree_symlink(&root, b"a/b/bad", b"foo\0bar", false).unwrap_err();
+        assert!(
+            nul_err.contains("invalid symlink target 'a/b/bad'"),
+            "{nul_err}"
+        );
+
+        // 5. replace=true fails when target path is a non-empty directory.
+        write_worktree_file(&root, b"nonempty/child.txt", b"x", false, None).unwrap();
+        let dir_err = write_worktree_symlink(&root, b"nonempty", b"target", true).unwrap_err();
+        assert!(dir_err.contains("replace 'nonempty'"), "{dir_err}");
+    }
+
+    #[test]
+    fn worktree_dir_file_remove_and_parent_check_edge_cases() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        fs::create_dir(&root).unwrap();
+
+        // ensure_worktree_empty_dir: create, idempotent on existing dir, reject or replace non-dir.
+        ensure_worktree_empty_dir(&root, b"sub/mod", false).unwrap();
+        assert!(
+            fs::symlink_metadata(root.join("sub/mod"))
+                .unwrap()
+                .file_type()
+                .is_dir()
+        );
+        ensure_worktree_empty_dir(&root, b"sub/mod", false).unwrap();
+
+        write_worktree_file(&root, b"sub/file", b"hi", false, None).unwrap();
+        let non_dir_err = ensure_worktree_empty_dir(&root, b"sub/file", false).unwrap_err();
+        assert!(
+            non_dir_err.contains("non-directory already exists"),
+            "{non_dir_err}"
+        );
+        ensure_worktree_empty_dir(&root, b"sub/file", true).unwrap();
+        assert!(
+            fs::symlink_metadata(root.join("sub/file"))
+                .unwrap()
+                .file_type()
+                .is_dir()
+        );
+
+        // write_worktree_file: replace=false on existing file & replace=true on non-empty dir.
+        write_worktree_file(&root, b"sub/a.txt", b"1", false, None).unwrap();
+        let dup_err = write_worktree_file(&root, b"sub/a.txt", b"2", false, None).unwrap_err();
+        assert!(dup_err.contains("create 'sub/a.txt'"), "{dup_err}");
+        let rep_dir_err = write_worktree_file(&root, b"sub", b"2", true, None).unwrap_err();
+        assert!(rep_dir_err.contains("replace 'sub'"), "{rep_dir_err}");
+
+        // remove_worktree_entry: missing parent returns Ok(false); non-empty dir returns Err.
+        assert!(!remove_worktree_entry(&root, b"no/such/dir/file").unwrap());
+        let rem_err = remove_worktree_entry(&root, b"sub").unwrap_err();
+        assert!(rem_err.contains("remove 'sub'"), "{rem_err}");
+
+        // check_no_symlinked_parents: multi-level real dirs, scheduled_deletes for symlink & non-dir.
+        let mut scheduled = std::collections::HashSet::new();
+        check_no_symlinked_parents(&root, b"sub/mod/leaf.txt", &scheduled).unwrap();
+
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, root.join("sub/link")).unwrap();
+        let sym_err =
+            check_no_symlinked_parents(&root, b"sub/link/leaf.txt", &scheduled).unwrap_err();
+        assert!(
+            sym_err.contains("refusing symlinked parent directory 'sub/link'"),
+            "{sym_err}"
+        );
+        scheduled.insert(b"sub/link".as_slice());
+        check_no_symlinked_parents(&root, b"sub/link/leaf.txt", &scheduled).unwrap();
+
+        let reg_err =
+            check_no_symlinked_parents(&root, b"sub/a.txt/leaf.txt", &scheduled).unwrap_err();
+        assert!(
+            reg_err.contains("refusing non-directory parent 'sub/a.txt'"),
+            "{reg_err}"
+        );
+        scheduled.insert(b"sub/a.txt".as_slice());
+        check_no_symlinked_parents(&root, b"sub/a.txt/leaf.txt", &scheduled).unwrap();
+    }
+
+    #[test]
+    fn defensive_io_device_ownership_and_permission_branches() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // /dev/null opens with O_NOFOLLOW|O_NONBLOCK then fails fstat regular-file check.
+        assert!(matches!(
+            open_regular_truncate(Path::new("/dev/null"), 0o600),
+            Err(SafeFsError::NotRegularFile)
+        ));
+
+        // Missing parent directory maps to SafeFsError::Io / io::ErrorKind::NotFound.
+        let missing_child = tmp.path().join("missing-parent").join("file.txt");
+        assert!(matches!(
+            open_regular_truncate(&missing_child, 0o600),
+            Err(SafeFsError::Io(_))
+        ));
+        assert!(matches!(
+            open_regular_append(&missing_child, 0o600),
+            Err(SafeFsError::Io(_))
+        ));
+        assert_eq!(
+            create_private_temp_dir(&tmp.path().join("missing-parent"), "p-")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+
+        // path_owned_by_current_user: own file is true; root-owned '/' is false for non-root.
+        let own_file = tmp.path().join("mine.txt");
+        fs::write(&own_file, b"hi").unwrap();
+        assert!(path_owned_by_current_user(&own_file).unwrap());
+
+        if !crate::test_common::is_root() {
+            assert!(!path_owned_by_current_user(Path::new("/")).unwrap());
+
+            // Unreadable file -> read_bounded_stream returns SafeFsError::Io.
+            let secret = tmp.path().join("unreadable.txt");
+            fs::write(&secret, b"nope").unwrap();
+            fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+            let stream_err = read_bounded_stream(&secret, 64);
+            fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(matches!(stream_err, Err(SafeFsError::Io(_))));
+
+            // Read-only parent dir -> mkdirat fails; non-searchable parent -> openat fails.
+            let ro_root = tmp.path().join("ro-wt");
+            fs::create_dir(&ro_root).unwrap();
+            let ro_sub = ro_root.join("ro");
+            fs::create_dir(&ro_sub).unwrap();
+            fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o500)).unwrap();
+            let mk_err =
+                write_worktree_file(&ro_root, b"ro/newdir/f.txt", b"x", false, None).unwrap_err();
+            assert!(mk_err.contains("create parent directory"), "{mk_err}");
+
+            let nox_sub = ro_root.join("nox");
+            fs::create_dir(&nox_sub).unwrap();
+            fs::set_permissions(&nox_sub, fs::Permissions::from_mode(0o000)).unwrap();
+            let open_err =
+                write_worktree_file(&ro_root, b"nox/f.txt", b"x", false, None).unwrap_err();
+            assert!(open_err.contains("open parent directory"), "{open_err}");
+
+            fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&nox_sub, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
 }

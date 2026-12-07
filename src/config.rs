@@ -810,4 +810,302 @@ mod tests {
             "expected size limit in oversized config error, got: {big_err}"
         );
     }
+
+    #[test]
+    fn format_yaml_and_scalar_quoting_cover_all_special_cases() {
+        // Plain scalars that do not need quoting.
+        for plain in [
+            "openai/gpt-5",
+            "anthropic/claude:high",
+            "a#b",
+            "-foo",
+            "--bar",
+        ] {
+            assert!(!needs_yaml_quoting(plain), "should not quote {plain:?}");
+            assert_eq!(format_yaml_scalar(plain), plain);
+        }
+
+        // Scalars that require quoting.
+        for quoted in [
+            "",
+            " leading",
+            "trailing ",
+            "\tleading-tab",
+            "trailing-tab\t",
+            "#comment",
+            "'single",
+            "\"double",
+            "|pipe",
+            ">fold",
+            "{flow",
+            "[seq",
+            "&anchor",
+            "*alias",
+            "!tag",
+            "@at",
+            "`tick",
+            "%dir",
+            "-",
+            "- item",
+            "-\titem",
+            "?",
+            "? key",
+            "?\tkey",
+            ":",
+            ": val",
+            ":\tval",
+            "---",
+            "--- doc",
+            "---\tdoc",
+            "...",
+            "... end",
+            "...\tend",
+            "a # comment",
+            "a\t# comment",
+            "trailing:",
+            "mid: space",
+            "mid:\ttab",
+            "ctrl\x01char",
+        ] {
+            assert!(needs_yaml_quoting(quoted), "should quote {quoted:?}");
+            let formatted = format_yaml_scalar(quoted);
+            assert!(
+                formatted.starts_with('"') && formatted.ends_with('"'),
+                "expected quoted output for {quoted:?}, got {formatted:?}"
+            );
+        }
+
+        // Every control & escape sequence in format_yaml_scalar.
+        let all_escapes = "\"\\\0\x07\x08\t\n\x0b\x0c\r\x1b\x01ok";
+        let formatted = format_yaml_scalar(all_escapes);
+        assert_eq!(formatted, "\"\\\"\\\\\\0\\a\\b\\t\\n\\v\\f\\r\\e\\x01ok\"");
+        let (decoded, rest) = parse_double_quoted(&formatted).unwrap();
+        assert_eq!(decoded, all_escapes);
+        assert_eq!(rest, "");
+
+        // format_yaml empty, aliases-with-quoting, and terminal_status true/false round-trip.
+        assert_eq!(UserConfig::default().format_yaml(), "");
+
+        let mut cfg = UserConfig::default();
+        cfg.model_aliases
+            .insert("fast".to_string(), "openai/gpt-5".to_string());
+        cfg.model_aliases
+            .insert("quoted".to_string(), "provider/model # tag".to_string());
+        cfg.terminal_status = Some(false);
+        let yaml = cfg.format_yaml();
+        assert!(
+            yaml.contains("quoted: \"provider/model # tag\"\n"),
+            "{yaml}"
+        );
+        assert!(yaml.contains("terminal:\n  status: false\n"), "{yaml}");
+        assert_eq!(parse_user_config(yaml.as_bytes()).unwrap(), cfg);
+
+        cfg.terminal_status = Some(true);
+        let yaml_true = cfg.format_yaml();
+        assert!(
+            yaml_true.contains("terminal:\n  status: true\n"),
+            "{yaml_true}"
+        );
+        assert_eq!(parse_user_config(yaml_true.as_bytes()).unwrap(), cfg);
+    }
+
+    #[test]
+    fn resolve_model_clean_path_and_default_load_cover_edge_cases() {
+        assert_eq!(clean_path(Path::new("")), PathBuf::from("."));
+        assert_eq!(clean_path(Path::new(".")), PathBuf::from("."));
+
+        assert_eq!(load_user_config(None, None).unwrap(), UserConfig::default());
+        assert_eq!(
+            load_user_config(Some(Path::new("")), Some(Path::new(""))).unwrap(),
+            UserConfig::default()
+        );
+
+        let empty = UserConfig::default();
+        assert_eq!(empty.resolve_model("openai/gpt-5"), "openai/gpt-5");
+        assert!(empty.resolve_terminal_status(Some("")).unwrap());
+
+        let mut cfg = UserConfig::default();
+        cfg.model_aliases
+            .insert("fast".to_string(), "openai/gpt-5".to_string());
+        cfg.model_aliases
+            .insert("smart".to_string(), "anthropic/claude:medium".to_string());
+        cfg.model_aliases
+            .insert("local".to_string(), "http://host:8080".to_string());
+
+        assert_eq!(cfg.resolve_model("fast"), "openai/gpt-5");
+        assert_eq!(cfg.resolve_model("fast:high"), "openai/gpt-5:high");
+        assert_eq!(cfg.resolve_model("smart:xhigh"), "anthropic/claude:xhigh");
+        assert_eq!(cfg.resolve_model("local:low"), "http://host:8080:low");
+        assert_eq!(cfg.resolve_model("unknown:high"), "unknown:high");
+        assert_eq!(cfg.resolve_model("unknown"), "unknown");
+    }
+
+    #[test]
+    fn parse_user_config_covers_section_indentation_and_validation_errors() {
+        // Invalid UTF-8 line numbering.
+        assert_eq!(
+            parse_user_config(b"\xff\n").unwrap_err(),
+            "line 1: invalid UTF-8"
+        );
+        assert_eq!(
+            parse_user_config(b"models:\n  \xff\n").unwrap_err(),
+            "line 2: invalid UTF-8"
+        );
+
+        // Section transitions returning to Root at indent 0.
+        let both = parse_user_config(b"models:\nterminal:\n  status: false\n").unwrap();
+        assert_eq!(both.terminal_status, Some(false));
+        let rev = parse_user_config(
+            b"terminal:\n  status: true\nmodels:\n  aliases:\n    \"fast\": 'openai/gpt-5' # ok\n",
+        )
+        .unwrap();
+        assert_eq!(rev.terminal_status, Some(true));
+        assert_eq!(rev.model_aliases["fast"], "openai/gpt-5");
+
+        // Error matrix for sections, indentation, duplicates, and validation.
+        for (input, want) in [
+            ("  models:\n", "unexpected indentation"),
+            (
+                "models:\n  aliases:\n    a: b\n  other:\n",
+                "unknown key \"other\" under models",
+            ),
+            (
+                "models:\n  aliases:\n    a: b\n  aliases:\n",
+                "duplicate key \"aliases\" under models",
+            ),
+            (
+                "models:\n  aliases:\n    a: b\n c: d\n",
+                "inconsistent indentation",
+            ),
+            (
+                "models:\n  aliases:\n    a: b\n     c: d\n",
+                "inconsistent indentation",
+            ),
+            ("models:\n  a:\n   b:\n", "unknown key \"a\" under models"),
+            (
+                "terminal:\n  status: true\n   other: false\n",
+                "inconsistent indentation",
+            ),
+            ("models:\nmodels:\n", "duplicate key \"models\""),
+            ("models: scalar\n", "\"models\" must be a mapping"),
+            ("terminal:\nterminal:\n", "duplicate key \"terminal\""),
+            ("terminal: scalar\n", "\"terminal\" must be a mapping"),
+            (
+                "models:\n  aliases: scalar\n",
+                "\"aliases\" must be a mapping",
+            ),
+            (
+                "terminal:\n  other: true\n",
+                "unknown key \"other\" under terminal",
+            ),
+            (
+                "terminal:\n  status: true\n  status: false\n",
+                "duplicate key \"status\" under terminal",
+            ),
+            ("terminal:\n  status:\n", "requires a boolean value"),
+            ("models:\n  aliases:\n    a:\n", "requires a nonempty value"),
+            (
+                "models:\n  aliases:\n    a: \"   \"\n",
+                "requires a nonempty value",
+            ),
+            (
+                "models:\n  aliases:\n    a: \"line1\\nline2\"\n",
+                "must be a single line",
+            ),
+            (
+                "models:\n  aliases:\n    a: \"line1\\rline2\"\n",
+                "must be a single line",
+            ),
+            (
+                "models:\n  aliases:\n    a: \"bad\\x01ctrl\"\n",
+                "unsupported control character",
+            ),
+            (
+                "models:\n  aliases:\n    \"\": val\n",
+                "must not be empty or whitespace",
+            ),
+            (
+                "models:\n  aliases:\n    \"a b\": val\n",
+                "must not contain whitespace",
+            ),
+            (
+                "models:\n  aliases:\n    \"a\\x01b\": val\n",
+                "unsupported control character",
+            ),
+        ] {
+            let err = parse_user_config(input.as_bytes()).unwrap_err();
+            assert!(
+                err.contains(want),
+                "input={input:?}: expected {want:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_mapping_line_and_scalar_parsers_cover_escapes_and_errors() {
+        // Unsupported key-leading YAML constructs.
+        for (line, want) in [
+            ("%YAML 1.2", "YAML directives are not supported"),
+            ("{a: 1}", "flow collections are not supported"),
+            ("[1, 2]", "flow collections are not supported"),
+            ("&anchor key: val", "anchors and aliases are not supported"),
+            ("*alias: val", "anchors and aliases are not supported"),
+            ("!tag key: val", "tags are not supported"),
+            ("| block", "multiline scalars are not supported"),
+            ("> folded", "multiline scalars are not supported"),
+            ("@reserved: val", "unsupported YAML syntax"),
+            ("`reserved: val", "unsupported YAML syntax"),
+            ("? explicit", "explicit mapping keys are not supported"),
+            ("no_colon_here", "expected mapping entry"),
+            ("key # : hidden", "expected mapping entry"),
+            ("'k' missing", "expected ':' mapping separator"),
+            ("'k':nospace", "expected ':' mapping separator"),
+            ("\"k\" missing", "expected ':' mapping separator"),
+            ("\"k\":nospace", "expected ':' mapping separator"),
+            // Value-position rejections.
+            ("k: |", "multiline scalars are not supported"),
+            ("k: >", "multiline scalars are not supported"),
+            ("k: &anc", "anchors and aliases are not supported"),
+            ("k: *ali", "anchors and aliases are not supported"),
+            ("k: !tag", "tags are not supported"),
+            ("k: @foo", "unsupported YAML syntax"),
+            ("k: `foo", "unsupported YAML syntax"),
+            ("k: - item", "sequences are not supported"),
+            ("k: ? what", "unsupported YAML syntax"),
+            ("k: : what", "unsupported YAML syntax"),
+            ("k: a: b", "unexpected ':' in unquoted value"),
+            ("k: trailing:", "unexpected ':' in unquoted value"),
+            ("k: \"val\"extra", "unexpected trailing characters"),
+            ("k: 'val' extra", "unexpected trailing characters"),
+            ("k: 'unterminated", "unterminated single-quoted scalar"),
+            ("k: \"unterminated", "unterminated double-quoted scalar"),
+            ("k: \"trailing-slash\\", "unterminated escape sequence"),
+            ("k: \"\\q\"", "unsupported escape sequence"),
+            ("k: \"\\x1", "incomplete hex escape sequence"),
+            ("k: \"\\u12", "incomplete hex escape sequence"),
+            ("k: \"\\U1234", "incomplete hex escape sequence"),
+            ("k: \"\\uD800\"", "invalid Unicode code point"),
+            ("k: \"\\U00110000\"", "invalid Unicode code point"),
+        ] {
+            let err = parse_mapping_line(line).unwrap_err();
+            assert!(
+                err.contains(want),
+                "line={line:?}: expected {want:?}, got {err:?}"
+            );
+        }
+
+        // Single-quoted doubled apostrophe & trailing comment; plain inline comment.
+        assert_eq!(
+            parse_mapping_line("k: 'it''s fine' # comment").unwrap(),
+            ("k".to_string(), "it's fine".to_string(), true)
+        );
+        assert_eq!(
+            parse_mapping_line("k: plain-val # inline comment").unwrap(),
+            ("k".to_string(), "plain-val".to_string(), true)
+        );
+        // Double-quoted space, slash, and tab-after-backslash escapes.
+        let (decoded, tail) = parse_double_quoted("\"\\/\\ \\\t\"").unwrap();
+        assert_eq!(decoded, "/ \t");
+        assert_eq!(tail, "");
+    }
 }

@@ -5398,46 +5398,6 @@ fn record_launch_blocked_with_code(
     }
 }
 
-/// Launch Pi (interactive or non-interactive) for a task checkout.
-#[allow(clippy::too_many_arguments)]
-pub fn launch_pi(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
-    store: &mut TaskStore<'_>,
-    user_cfg: &UserConfig,
-    number: usize,
-    interactive: bool,
-    model_opt: Option<&str>,
-    prompt_opt: Option<&str>,
-    custom_worktree: Option<&Path>,
-    no_merge: bool,
-    sig_env: &SignatureEnv,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-    out_pres: Presentation,
-    err_pres: Presentation,
-) -> Result<(), WorkflowError> {
-    launch_pi_with_detached(
-        opened,
-        env,
-        store,
-        user_cfg,
-        number,
-        interactive,
-        model_opt,
-        prompt_opt,
-        custom_worktree,
-        no_merge,
-        sig_env,
-        out,
-        err,
-        out_pres,
-        err_pres,
-        None,
-        None,
-    )
-}
-
 /// Launch Pi with optional OSC 7501 `ProgramStatus` emitted to `out` only
 /// after preflight checks pass.
 #[allow(clippy::too_many_arguments)]
@@ -8281,6 +8241,147 @@ mod tests {
                 !crate::test_common::pid_alive(pid),
                 "use_signals={use_signals}: worker pid {pid} should be terminated and reaped"
             );
+        }
+    }
+
+    #[test]
+    fn resolve_existing_prefix_canonicalizes_existing_and_missing_suffixes() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let real_dir = tmp.path().join("real");
+        fs::create_dir(&real_dir).unwrap();
+        let real_canon = fs::canonicalize(&real_dir).unwrap();
+        let link_dir = tmp.path().join("link");
+        symlink(&real_dir, &link_dir).unwrap();
+
+        // Existing path through symlink resolves canonically.
+        assert_eq!(resolve_existing_prefix(&link_dir), real_canon);
+
+        // Missing nested suffix under symlinked existing parent resolves the parent canonically.
+        let missing = link_dir.join("gone").join("leaf");
+        assert_eq!(
+            resolve_existing_prefix(&missing),
+            real_canon.join("gone").join("leaf")
+        );
+
+        // Relative nonexistent path falls back to lexical cleaning.
+        assert_eq!(
+            resolve_existing_prefix(Path::new("nonexistent_root_xyz/./a/../b")),
+            PathBuf::from("nonexistent_root_xyz/b")
+        );
+    }
+
+    #[test]
+    fn allocate_unique_task_branch_generates_non_colliding_branch_ref() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-b", "main"]);
+        fs::write(repo.join("README.md"), "hi\n").unwrap();
+        run(&["add", "README.md"]);
+        run(&["commit", "-m", "init"]);
+        run(&["branch", "task/tasks-1"]);
+
+        let env = DiscoveryEnv {
+            git_config_global: Some(PathBuf::from("/dev/null")),
+            git_config_nosystem: true,
+            ..DiscoveryEnv::default()
+        };
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+
+        let branch = allocate_unique_task_branch(&opened, "tasks-1").unwrap();
+        assert!(
+            branch.starts_with("refs/heads/task/tasks-1-"),
+            "unexpected branch name: {branch}"
+        );
+        assert!(reference_exact(&opened, &branch).is_err());
+    }
+
+    #[test]
+    fn wait_child_exit_code_handles_success_exit_status_and_signal_and_early_worker_exit() {
+        let mut ok_child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert_eq!(wait_child_exit_code(&mut ok_child), (0, None));
+
+        let mut fail_child = Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert_eq!(
+            wait_child_exit_code(&mut fail_child),
+            (7, Some("exit status 7".to_string()))
+        );
+
+        let mut sig_child = Command::new("/bin/sh")
+            .args(["-c", "kill -9 $$"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (code, desc) = wait_child_exit_code(&mut sig_child);
+        assert_eq!(code, 128 + libc::SIGKILL);
+        assert!(
+            desc.as_deref().is_some_and(|d| d.starts_with("signal: ")),
+            "desc={desc:?}"
+        );
+
+        // Also exercise the live caller path in start_detached_worker_with_exe when the
+        // worker exits before writing anything to --ready-fd.
+        let tmp = TempDir::new().unwrap();
+        let script = tmp.path().join("early-exit.sh");
+        fs::write(&script, "#!/bin/sh\nexit 42\n").unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        let res = start_detached_worker_with_exe(
+            &script,
+            tmp.path(),
+            &DiscoveryEnv::default(),
+            &SignatureEnv::default(),
+            &[1],
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+        );
+        match res {
+            Err(DetachedStartError::Failed { code, message }) => {
+                assert_eq!(code, 42);
+                assert!(
+                    message.contains("background worker exited before ready: exit status 42"),
+                    "{message}"
+                );
+            }
+            Err(DetachedStartError::Interrupted(sig)) => {
+                panic!("unexpected interruption {sig}");
+            }
+            Ok(_) => panic!("expected early-exit failure"),
         }
     }
 }

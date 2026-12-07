@@ -1291,4 +1291,70 @@ mod tests {
         assert!(open_dir_checked(&nul_dir, false).is_err());
         assert!(open_dir_checked(&nul_dir, true).is_err());
     }
+
+    #[test]
+    fn resolve_commit_peels_tags_and_rejects_nul_missing_and_non_commits() {
+        use crate::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+        use std::process::Command;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let run = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        run(&["init", "-b", "main"]);
+        fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run(&["add", "README.md"]);
+        run(&["commit", "-m", "initial"]);
+        let head_hex = run(&["rev-parse", "HEAD"]);
+        let tree_hex = run(&["rev-parse", "HEAD^{tree}"]);
+        run(&["tag", "-a", "v1", "-m", "release v1"]);
+
+        let env = DiscoveryEnv {
+            git_config_global: Some(PathBuf::from("/dev/null")),
+            git_config_nosystem: true,
+            ..DiscoveryEnv::default()
+        };
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let head_oid = gix::ObjectId::from_hex(head_hex.as_bytes()).unwrap();
+
+        assert_eq!(resolve_commit(&opened, "HEAD").unwrap(), head_oid);
+        assert_eq!(
+            resolve_commit(&opened, "refs/heads/main").unwrap(),
+            head_oid
+        );
+        assert_eq!(resolve_commit(&opened, "refs/tags/v1").unwrap(), head_oid);
+
+        assert_eq!(
+            resolve_commit(&opened, "HEAD\0bad").unwrap_err(),
+            "revision contains NUL"
+        );
+        assert!(
+            resolve_commit(&opened, "refs/heads/no-such-branch")
+                .unwrap_err()
+                .contains("resolve commit")
+        );
+        assert!(
+            resolve_commit(&opened, &tree_hex)
+                .unwrap_err()
+                .contains("peel commit")
+        );
+    }
 }

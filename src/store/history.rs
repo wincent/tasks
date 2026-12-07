@@ -678,3 +678,680 @@ fn directory_or_absent(entry: Option<&TreeEntry>) -> bool {
 fn regular_record(entry: &TreeEntry) -> bool {
     entry.mode == 0o100644 || entry.mode == 0o100755
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+    use crate::transactions::SignatureEnv;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use tempfile::TempDir;
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed:\nstdout: {}\nstderr: {}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> String {
+        let mut child = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn git");
+        child.stdin.as_mut().unwrap().write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn hash_blob(repo: &Path, content: &str) -> String {
+        git_stdin(repo, &["hash-object", "-w", "--stdin"], content.as_bytes())
+    }
+
+    fn mktree(repo: &Path, entries: &[(&str, &str, &str, &str)]) -> String {
+        let mut buf = String::new();
+        for (mode, kind, oid, name) in entries {
+            buf.push_str(&format!("{mode} {kind} {oid}\t{name}\n"));
+        }
+        git_stdin(repo, &["mktree"], buf.as_bytes())
+    }
+
+    fn commit_tree(repo: &Path, tree: &str, parents: &[&str], ts: i64, msg: &str) -> gix::ObjectId {
+        let mut args = vec!["commit-tree", tree];
+        for p in parents {
+            args.push("-p");
+            args.push(p);
+        }
+        args.push("-m");
+        args.push(msg);
+        let ts_str = format!("{ts} +0000");
+        let out = Command::new("git")
+            .current_dir(repo)
+            .args(&args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_AUTHOR_DATE", &ts_str)
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_DATE", &ts_str)
+            .output()
+            .expect("commit-tree");
+        assert!(
+            out.status.success(),
+            "commit-tree failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let hex = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        gix::ObjectId::from_hex(hex.as_bytes()).unwrap()
+    }
+
+    fn clean_env(home: &Path) -> DiscoveryEnv {
+        DiscoveryEnv {
+            home: Some(home.to_path_buf()),
+            xdg_config_home: Some(home.join(".config")),
+            git_config_global: Some(PathBuf::from("/dev/null")),
+            git_config_nosystem: true,
+            ..DiscoveryEnv::default()
+        }
+    }
+
+    fn init_store_repo(tmp: &TempDir) -> (PathBuf, PathBuf, String) {
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        run_git(&repo, &["add", "README.md"]);
+        run_git(&repo, &["commit", "-m", "init"]);
+
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let sig_env = SignatureEnv {
+            author_name: Some("Test".into()),
+            author_email: Some("test@example.com".into()),
+            author_date: Some("1700000000 +0000".into()),
+            committer_name: Some("Test".into()),
+            committer_email: Some("test@example.com".into()),
+            committer_date: Some("1700000000 +0000".into()),
+            fallback_unix_secs: 1_700_000_000,
+        };
+        TaskStore::init(&opened, &env, "TASKS", None, &sig_env, false).unwrap();
+        let cfg_blob = hash_blob(&repo, "prefix: TASKS\n");
+        (repo, home, cfg_blob)
+    }
+
+    fn set_tasks_ref(repo: &Path, oid: gix::ObjectId) {
+        run_git(repo, &["update-ref", "refs/heads/tasks", &oid.to_string()]);
+    }
+
+    #[test]
+    fn first_number_and_frontier_node_ordering_and_equality() {
+        let dummy = TreeEntry {
+            mode: 0o100644,
+            id: gix::ObjectId::empty_tree(gix::hash::Kind::Sha1),
+            name: "TASKS-1 a.md".into(),
+            invalid_utf8: false,
+        };
+        let empty: HashMap<usize, TreeEntry> = HashMap::new();
+        let order: HashMap<usize, usize> = [(30, 0), (10, 1), (20, 2)].into_iter().collect();
+        assert_eq!(first_number(&empty, &order), 0);
+
+        let mut group = HashMap::new();
+        group.insert(20, dummy.clone());
+        group.insert(99, dummy.clone()); // absent from order -> usize::MAX
+        group.insert(10, dummy.clone());
+        assert_eq!(first_number(&group, &order), 10);
+
+        group.insert(30, dummy);
+        assert_eq!(first_number(&group, &order), 30);
+
+        let info_a = CommitInfo {
+            tree: gix::ObjectId::empty_tree(gix::hash::Kind::Sha1),
+            parents: Vec::new(),
+            committer_unix_secs: 1_700_000_100,
+        };
+        let n1 = FrontierNode {
+            rev: info_a.tree,
+            info: info_a.clone(),
+            seq: 1,
+        };
+        let n1_dup = n1.clone();
+        let n2 = FrontierNode {
+            rev: info_a.tree,
+            info: info_a,
+            seq: 2,
+        };
+        assert_eq!(n1, n1_dup);
+        assert_ne!(n1, n2);
+        // Tie-break on equal timestamp: smaller seq compares greater (popped first from max-heap).
+        assert_eq!(n1.cmp(&n2), Ordering::Greater);
+        assert_eq!(n2.cmp(&n1), Ordering::Less);
+    }
+
+    #[test]
+    fn last_update_handles_archive_move_mode_change_merges_and_cache() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home, cfg) = init_store_repo(&tmp);
+
+        let b1_v1 = hash_blob(&repo, "# TASKS-1: First\n\nStatus: open\n");
+        let b1_v2 = hash_blob(&repo, "# TASKS-1: First\n\nStatus: done\n");
+        let b2_v1 = hash_blob(&repo, "# TASKS-2: Second\n\nStatus: open\n");
+        let b3_v1 = hash_blob(&repo, "# TASKS-3: Side\n\nStatus: open\n");
+        let b4_v1 = hash_blob(&repo, "# TASKS-4: Merge edit\n\nStatus: open\n");
+        let b4_v2 = hash_blob(&repo, "# TASKS-4: Merge edit\n\nStatus: done\n");
+        let other_prefix = hash_blob(&repo, "# OTHER-1: Ignored\n\nStatus: open\n");
+
+        // C1: TASKS-1 (v1), TASKS-2 (v1), TASKS-4 (v1), plus unrelated prefix file.
+        let t1 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg, ".tasks.yml"),
+                ("100644", "blob", &b1_v1, "TASKS-1 First.md"),
+                ("100644", "blob", &b2_v1, "TASKS-2 Second.md"),
+                ("100644", "blob", &b4_v1, "TASKS-4 Merge edit.md"),
+                ("100644", "blob", &other_prefix, "OTHER-1 Ignored.md"),
+            ],
+        );
+        let c1 = commit_tree(&repo, &t1, &[], 1_700_000_010, "c1");
+
+        // C2 (on main): archive TASKS-1 (move to canonical bucket, unchanged blob) + mode-only change on TASKS-2.
+        let b1_dir = archive_bucket(1);
+        let b1_name = b1_dir.strip_prefix("archive/").unwrap();
+        let bucket = mktree(&repo, &[("100644", "blob", &b1_v1, "TASKS-1 First.md")]);
+        let archive = mktree(&repo, &[("040000", "tree", &bucket, b1_name)]);
+        let t2 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg, ".tasks.yml"),
+                ("040000", "tree", &archive, "archive"),
+                ("100755", "blob", &b2_v1, "TASKS-2 Second.md"),
+                ("100644", "blob", &b4_v1, "TASKS-4 Merge edit.md"),
+                ("100644", "blob", &other_prefix, "OTHER-1 Ignored.md"),
+            ],
+        );
+        let c2 = commit_tree(&repo, &t2, &[&c1.to_string()], 1_700_000_020, "c2");
+
+        // C3 (side branch from C1): introduces TASKS-3 and edits TASKS-1 to v2.
+        let t3 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg, ".tasks.yml"),
+                ("100644", "blob", &b1_v2, "TASKS-1 First.md"),
+                ("100644", "blob", &b2_v1, "TASKS-2 Second.md"),
+                ("100644", "blob", &b3_v1, "TASKS-3 Side.md"),
+                ("100644", "blob", &b4_v1, "TASKS-4 Merge edit.md"),
+            ],
+        );
+        let c3 = commit_tree(&repo, &t3, &[&c1.to_string()], 1_700_000_030, "c3");
+
+        // M (merge of C2 and C3): keeps TASKS-1 v2 in archive, TASKS-2 unchanged, TASKS-3 from C3,
+        // and edits TASKS-4 to v2 in the merge commit itself.
+        let m_bucket = mktree(&repo, &[("100644", "blob", &b1_v2, "TASKS-1 First.md")]);
+        let m_archive = mktree(&repo, &[("040000", "tree", &m_bucket, b1_name)]);
+        let tm = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg, ".tasks.yml"),
+                ("040000", "tree", &m_archive, "archive"),
+                ("100755", "blob", &b2_v1, "TASKS-2 Second.md"),
+                ("100644", "blob", &b3_v1, "TASKS-3 Side.md"),
+                ("100644", "blob", &b4_v2, "TASKS-4 Merge edit.md"),
+            ],
+        );
+        let cm = commit_tree(
+            &repo,
+            &tm,
+            &[&c2.to_string(), &c3.to_string()],
+            1_700_000_040,
+            "merge",
+        );
+        set_tasks_ref(&repo, cm);
+
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        let mut hist = TaskHistory::new(&store, cm);
+
+        // Single-task last_update exercises last_update_inner + parent_record.
+        assert_eq!(
+            hist.last_update(1).unwrap(),
+            TaskUpdate {
+                commit: c3,
+                unix_secs: 1_700_000_030
+            }
+        );
+        // Second call hits cache.
+        assert_eq!(hist.last_update(1).unwrap().commit, c3);
+
+        // Mode-only change at C2 is ignored; resolves back to C1.
+        assert_eq!(
+            hist.last_update(2).unwrap(),
+            TaskUpdate {
+                commit: c1,
+                unix_secs: 1_700_000_010
+            }
+        );
+        // Side-branch ticket follows second parent to C3.
+        assert_eq!(
+            hist.last_update(3).unwrap(),
+            TaskUpdate {
+                commit: c3,
+                unix_secs: 1_700_000_030
+            }
+        );
+        // Ticket edited in merge commit resolves to merge commit M.
+        assert_eq!(
+            hist.last_update(4).unwrap(),
+            TaskUpdate {
+                commit: cm,
+                unix_secs: 1_700_000_040
+            }
+        );
+        // Missing ticket fails with wrapped error.
+        let err = hist.last_update(999).unwrap_err();
+        assert!(
+            err.contains("TASKS-999: updated history unavailable: no committed task record"),
+            "{err}"
+        );
+
+        // last_updates handles empty input, duplicates, and all-cached pending.
+        assert!(hist.last_updates(&[]).unwrap().is_empty());
+        let cached = hist.last_updates(&[1, 1, 2]).unwrap();
+        assert_eq!(cached[&1].commit, c3);
+        assert_eq!(cached[&2].commit, c1);
+    }
+
+    #[test]
+    fn fallback_parent_batch_and_delta_fallback_paths() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home, cfg) = init_store_repo(&tmp);
+
+        // C1: 135 tasks (exceeds HISTORY_DELTA_LIMIT = 128 when all change or are added at once).
+        let base_blob = hash_blob(&repo, "# v1\n");
+        let edit_blob = hash_blob(&repo, "# v2\n");
+        let mut c1_names: Vec<(String, String)> = Vec::new();
+        for n in 1..=135 {
+            c1_names.push((format!("TASKS-{n} Task {n}.md"), base_blob.clone()));
+        }
+        let mut c1_entries: Vec<(&str, &str, &str, &str)> =
+            vec![("100644", "blob", &cfg, ".tasks.yml")];
+        for (name, oid) in &c1_names {
+            c1_entries.push(("100644", "blob", oid, name));
+        }
+        let t1 = mktree(&repo, &c1_entries);
+        let c1 = commit_tree(&repo, &t1, &[], 1_700_001_000, "c1");
+
+        // C2: modifies tasks 1..=132 (>128 changes -> delta.fallback = true), leaves 133..=135 unchanged,
+        // and adds 136.
+        let mut c2_names: Vec<(String, String)> = Vec::new();
+        for n in 1..=132 {
+            c2_names.push((format!("TASKS-{n} Task {n}.md"), edit_blob.clone()));
+        }
+        for n in 133..=135 {
+            c2_names.push((format!("TASKS-{n} Task {n}.md"), base_blob.clone()));
+        }
+        c2_names.push(("TASKS-136 Task 136.md".to_string(), edit_blob.clone()));
+        let mut c2_entries: Vec<(&str, &str, &str, &str)> =
+            vec![("100644", "blob", &cfg, ".tasks.yml")];
+        for (name, oid) in &c2_names {
+            c2_entries.push(("100644", "blob", oid, name));
+        }
+        let t2 = mktree(&repo, &c2_entries);
+        let c2 = commit_tree(&repo, &t2, &[&c1.to_string()], 1_700_002_000, "c2");
+        set_tasks_ref(&repo, c2);
+
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+
+        // 1. Batch fallback with remaining.len() == 1 (both matching prior and modified in child).
+        let mut h1 = TaskHistory::new(&store, c2);
+        let single_unchanged = h1.last_updates(&[133]).unwrap();
+        assert_eq!(single_unchanged[&133].commit, c1);
+        let single_changed = h1.last_updates(&[1]).unwrap();
+        assert_eq!(single_changed[&1].commit, c2);
+
+        // 2. Batch fallback with remaining.len() > 1 (mix of unchanged, modified, and new).
+        let mut h2 = TaskHistory::new(&store, c2);
+        let batch = h2.last_updates(&[133, 134, 2, 136]).unwrap();
+        assert_eq!(batch[&133].commit, c1);
+        assert_eq!(batch[&134].commit, c1);
+        assert_eq!(batch[&2].commit, c2);
+        assert_eq!(batch[&136].commit, c2);
+
+        // 3. Single-task last_update across a fallback edge exercises parent_record's delta.fallback branch.
+        let mut h3 = TaskHistory::new(&store, c2);
+        assert_eq!(h3.last_update(135).unwrap().commit, c1);
+        assert_eq!(h3.last_update(136).unwrap().commit, c2);
+    }
+
+    #[test]
+    fn frontier_convergence_and_non_directory_archive_and_errors() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home, cfg) = init_store_repo(&tmp);
+
+        let b1 = hash_blob(&repo, "# t1\n");
+        let b2 = hash_blob(&repo, "# t2\n");
+        let b3 = hash_blob(&repo, "# t3\n");
+        let b4 = hash_blob(&repo, "# t4\n");
+        let b_alt = hash_blob(&repo, "# alt\n");
+
+        // Diamond DAG with equal-timestamp branches converging on C0 so push_frontier
+        // merges two groups onto C0 (exercising swap + FrontierNode equal-timestamp cmp).
+        let t0 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg, ".tasks.yml"),
+                ("100644", "blob", &b1, "TASKS-1 One.md"),
+                ("100644", "blob", &b2, "TASKS-2 Two.md"),
+                ("100644", "blob", &b3, "TASKS-3 Three.md"),
+                ("100644", "blob", &b4, "TASKS-4 Four.md"),
+            ],
+        );
+        let c0 = commit_tree(&repo, &t0, &[], 1_700_000_100, "c0");
+
+        // Branch A (ts=200): modifies TASKS-2, TASKS-3, TASKS-4; leaves TASKS-1 unchanged.
+        let ta = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg, ".tasks.yml"),
+                ("100644", "blob", &b1, "TASKS-1 One.md"),
+                ("100644", "blob", &b_alt, "TASKS-2 Two.md"),
+                ("100644", "blob", &b_alt, "TASKS-3 Three.md"),
+                ("100644", "blob", &b_alt, "TASKS-4 Four.md"),
+            ],
+        );
+        let ca = commit_tree(&repo, &ta, &[&c0.to_string()], 1_700_000_200, "ca");
+
+        // Branch B (ts=200, same timestamp!): leaves TASKS-2, TASKS-3, TASKS-4 unchanged; modifies TASKS-1.
+        let tb = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg, ".tasks.yml"),
+                ("100644", "blob", &b_alt, "TASKS-1 One.md"),
+                ("100644", "blob", &b2, "TASKS-2 Two.md"),
+                ("100644", "blob", &b3, "TASKS-3 Three.md"),
+                ("100644", "blob", &b4, "TASKS-4 Four.md"),
+            ],
+        );
+        let cb = commit_tree(&repo, &tb, &[&c0.to_string()], 1_700_000_200, "cb");
+
+        // Merge M (parents ca, cb): keeps TASKS-1 from ca (b1), TASKS-2/3/4 from cb (b2/b3/b4).
+        // Thus ca passes {1} to c0, then cb passes {2,3,4} to c0 (group.len() > existing.len() -> swap!).
+        let cm = commit_tree(
+            &repo,
+            &t0,
+            &[&ca.to_string(), &cb.to_string()],
+            1_700_000_300,
+            "cm",
+        );
+        set_tasks_ref(&repo, cm);
+
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        let mut hist = TaskHistory::new(&store, cm);
+        let res = hist.last_updates(&[1, 2, 3, 4]).unwrap();
+        for n in 1..=4 {
+            assert_eq!(res[&n].commit, c0, "task {n} should trace back to c0");
+        }
+
+        // Now test non-directory `archive`, invalid archive bucket, misplaced ticket in wrong bucket,
+        // and non-directory bucket blob in read_delta.
+        let b1_dir = archive_bucket(1);
+        let b1_name = b1_dir.strip_prefix("archive/").unwrap();
+        let other_dir = archive_bucket(10_000);
+        let other_name = other_dir.strip_prefix("archive/").unwrap();
+
+        let bad_archive_blob = hash_blob(&repo, "not a dir\n");
+        let t_blob_arch = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg, ".tasks.yml"),
+                ("100644", "blob", &bad_archive_blob, "archive"),
+                ("100644", "blob", &b1, "TASKS-1 One.md"),
+            ],
+        );
+        let c_ba1 = commit_tree(&repo, &t_blob_arch, &[], 1_700_001_000, "blob-arch-1");
+        let wrong_bucket = mktree(&repo, &[("100644", "blob", &b1, "TASKS-1 One.md")]);
+        let bad_bucket_tree = mktree(
+            &repo,
+            &[
+                ("040000", "tree", &wrong_bucket, "not-a-bucket"),
+                ("040000", "tree", &wrong_bucket, other_name),
+                ("100644", "blob", &bad_archive_blob, b1_name),
+            ],
+        );
+        let t_bad_buckets = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg, ".tasks.yml"),
+                ("040000", "tree", &bad_bucket_tree, "archive"),
+                ("100644", "blob", &b1, "TASKS-1 One.md"),
+            ],
+        );
+        let c_ba2 = commit_tree(
+            &repo,
+            &t_bad_buckets,
+            &[&c_ba1.to_string()],
+            1_700_001_100,
+            "bad-buckets",
+        );
+        let t_clean = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg, ".tasks.yml"),
+                ("100644", "blob", &b1, "TASKS-1 One.md"),
+            ],
+        );
+        let c_ba3 = commit_tree(
+            &repo,
+            &t_clean,
+            &[&c_ba2.to_string()],
+            1_700_001_200,
+            "clean-after-bad-buckets",
+        );
+        set_tasks_ref(&repo, c_ba3);
+        // Non-directory bucket in parent triggers read_delta fallback and fails closed on history_record.
+        let mut h_arch = TaskHistory::new(&store, c_ba3);
+        let err = h_arch.last_update(1).unwrap_err();
+        assert!(
+            err.contains("expected a directory in the committed tree"),
+            "{err}"
+        );
+
+        // Non-directory `archive` entry in parent also triggers read_delta fallback and fails closed.
+        let c_ba_direct = commit_tree(
+            &repo,
+            &t_clean,
+            &[&c_ba1.to_string()],
+            1_700_001_250,
+            "clean-after-blob-archive",
+        );
+        let mut h_blob_arch = TaskHistory::new(&store, c_ba_direct);
+        let err = h_blob_arch.last_update(1).unwrap_err();
+        assert!(err.contains("archive directory is obstructed"), "{err}");
+
+        // Test read_delta ignoring misplaced bucket entry and invalid bucket dir without fallback.
+        let t_misplaced = mktree(
+            &repo,
+            &[
+                ("040000", "tree", &wrong_bucket, "not-a-bucket"),
+                ("040000", "tree", &wrong_bucket, other_name),
+            ],
+        );
+        let t_m1 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg, ".tasks.yml"),
+                ("040000", "tree", &t_misplaced, "archive"),
+                ("100644", "blob", &b1, "TASKS-1 One.md"),
+            ],
+        );
+        let c_m1 = commit_tree(&repo, &t_m1, &[], 1_700_002_000, "m1");
+        let c_m2 = commit_tree(&repo, &t_clean, &[&c_m1.to_string()], 1_700_002_100, "m2");
+        let mut h_mis = TaskHistory::new(&store, c_m2);
+        assert_eq!(h_mis.last_updates(&[1]).unwrap()[&1].commit, c_m1);
+    }
+
+    #[test]
+    fn ambiguous_and_non_regular_records_report_errors_in_order() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home, cfg) = init_store_repo(&tmp);
+        let b1 = hash_blob(&repo, "# t1\n");
+        let b2 = hash_blob(&repo, "# t2\n");
+        let b1_dir = archive_bucket(1);
+        let b1_name = b1_dir.strip_prefix("archive/").unwrap();
+
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+
+        // 1. Duplicate record in root at HEAD.
+        let t_dup_root = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg, ".tasks.yml"),
+                ("100644", "blob", &b1, "TASKS-1 A.md"),
+                ("100644", "blob", &b2, "TASKS-1 B.md"),
+            ],
+        );
+        let c_dup_root = commit_tree(&repo, &t_dup_root, &[], 1_700_000_010, "dup-root");
+        let mut h = TaskHistory::new(&store, c_dup_root);
+        let err = h.last_update(1).unwrap_err();
+        assert!(err.contains("ambiguous committed record"), "{err}");
+
+        // 2. Duplicate record across root and canonical archive bucket at HEAD.
+        let buck = mktree(&repo, &[("100644", "blob", &b1, "TASKS-1 A.md")]);
+        let arch = mktree(&repo, &[("040000", "tree", &buck, b1_name)]);
+        let t_dup_cross = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg, ".tasks.yml"),
+                ("040000", "tree", &arch, "archive"),
+                ("100644", "blob", &b1, "TASKS-1 A.md"),
+            ],
+        );
+        let c_dup_cross = commit_tree(&repo, &t_dup_cross, &[], 1_700_000_020, "dup-cross");
+        let mut h = TaskHistory::new(&store, c_dup_cross);
+        let err = h.last_updates(&[1]).unwrap_err();
+        assert!(err.contains("ambiguous committed record"), "{err}");
+
+        // 3. Non-regular (symlink mode 120000) record at HEAD.
+        let t_sym = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg, ".tasks.yml"),
+                ("120000", "blob", &b1, "TASKS-1 Sym.md"),
+            ],
+        );
+        let c_sym = commit_tree(&repo, &t_sym, &[], 1_700_000_030, "sym-head");
+        let mut h = TaskHistory::new(&store, c_sym);
+        let err = h.last_update(1).unwrap_err();
+        assert!(err.contains("not a regular committed record"), "{err}");
+
+        // 4. Duplicate/non-regular record in parent triggers fast-path fallback to self.record(parent)
+        //    and orders errors by caller's requested slice order (both fast path and fallback_parent_batch).
+        let t_parent_bad = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg, ".tasks.yml"),
+                ("100644", "blob", &b1, "TASKS-1 A.md"),
+                ("100644", "blob", &b2, "TASKS-1 B.md"),
+                ("120000", "blob", &b1, "TASKS-2 Sym.md"),
+            ],
+        );
+        let c_pbad = commit_tree(&repo, &t_parent_bad, &[], 1_700_000_040, "parent-bad");
+        let t_child_ok = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg, ".tasks.yml"),
+                ("100644", "blob", &b1, "TASKS-1 A.md"),
+                ("100644", "blob", &b1, "TASKS-2 Sym.md"),
+            ],
+        );
+        let c_cok = commit_tree(
+            &repo,
+            &t_child_ok,
+            &[&c_pbad.to_string()],
+            1_700_000_050,
+            "child-ok",
+        );
+
+        // Fast path (delta.changes has duplicate for 1 and non-regular prior for 2).
+        let mut h = TaskHistory::new(&store, c_cok);
+        let err = h.last_updates(&[2, 1]).unwrap_err();
+        assert!(err.starts_with("TASKS-2:"), "expected TASKS-2 first: {err}");
+        let mut h = TaskHistory::new(&store, c_cok);
+        let err = h.last_update(1).unwrap_err();
+        assert!(err.starts_with("TASKS-1:"), "{err}");
+        let mut h = TaskHistory::new(&store, c_cok);
+        let err = h.last_update(2).unwrap_err();
+        assert!(err.starts_with("TASKS-2:"), "{err}");
+
+        // Fallback batch path (non-dir archive forces fallback_parent_batch with 2 failing records).
+        let t_child_fallback = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg, ".tasks.yml"),
+                ("100644", "blob", &b1, "archive"),
+                ("100644", "blob", &b1, "TASKS-1 A.md"),
+                ("100644", "blob", &b1, "TASKS-2 Sym.md"),
+            ],
+        );
+        let c_cfallback = commit_tree(
+            &repo,
+            &t_child_fallback,
+            &[&c_pbad.to_string()],
+            1_700_000_060,
+            "child-fallback",
+        );
+        let mut h = TaskHistory::new(&store, c_cfallback);
+        let err = h.last_updates(&[2, 1]).unwrap_err();
+        assert!(err.starts_with("TASKS-2:"), "expected TASKS-2 first: {err}");
+
+        // Missing ticket in last_updates returns wrapped error.
+        let mut h = TaskHistory::new(&store, c_cok);
+        let err = h.last_updates(&[404]).unwrap_err();
+        assert!(err.contains("TASKS-404:"), "{err}");
+
+        // Bogus commit OID exercises root_tree error + read_delta fallback.
+        let bogus = gix::ObjectId::from_hex(b"deadbeefdeadbeefdeadbeefdeadbeefdeadbeef").unwrap();
+        let mut h = TaskHistory::new(&store, bogus);
+        assert!(h.root_tree(bogus).is_err());
+        assert!(h.read_delta((bogus, c_cok)).fallback);
+        assert!(h.read_delta((c_cok, bogus)).fallback);
+    }
+}

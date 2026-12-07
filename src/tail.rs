@@ -1946,4 +1946,532 @@ mod tests {
             "bash reported an error (see `tasks tail`)."
         );
     }
+
+    #[test]
+    fn highlight_markdown_inline_and_colored_markdown_rendering() {
+        // Heading detection.
+        for valid in [
+            "# h1",
+            "## h2",
+            "### h3",
+            "#### h4",
+            "##### h5",
+            "###### h6",
+        ] {
+            assert!(is_markdown_heading(valid), "expected heading: {valid:?}");
+        }
+        for invalid in ["", "plain", "#nospace", "####### too many", " # indented"] {
+            assert!(!is_markdown_heading(invalid), "not heading: {invalid:?}");
+        }
+
+        // highlight_markdown_inline with color=false returns input verbatim.
+        assert_eq!(
+            highlight_markdown_inline("use `code` and **bold**", false),
+            "use `code` and **bold**"
+        );
+
+        // highlight_markdown_inline with color=true highlights inline code & bold,
+        // preserves empty/unclosed/nested-star markers and multibyte UTF-8.
+        assert_eq!(
+            highlight_markdown_inline("café `code` and **bold**", true),
+            "café \x1b[36m`code`\x1b[0m and \x1b[1m**bold**\x1b[0m"
+        );
+        for literal in ["``", "`unclosed", "****", "**a*b**", "**open"] {
+            assert_eq!(
+                highlight_markdown_inline(literal, true),
+                literal,
+                "expected literal passthrough for {literal:?}"
+            );
+        }
+
+        // render_markdown_text with color=true handles ``` and ~~~ fences, headings, and inline spans.
+        let md =
+            json!("# Title\nintro **bold** `cmd`\n```rust\nlet x = 1;\n```\n~~~\nraw\n~~~\nplain");
+        let rendered = render_markdown_text(Some(&md), true);
+        let lines: Vec<&str> = rendered.split('\n').collect();
+        assert_eq!(lines[0], "\x1b[1;36m# Title\x1b[0m");
+        assert_eq!(
+            lines[1],
+            "intro \x1b[1m**bold**\x1b[0m \x1b[36m`cmd`\x1b[0m"
+        );
+        assert_eq!(lines[2], "\x1b[2m```rust\x1b[0m");
+        assert_eq!(lines[3], "\x1b[36mlet x = 1;\x1b[0m");
+        assert_eq!(lines[4], "\x1b[2m```\x1b[0m");
+        assert_eq!(lines[5], "\x1b[2m~~~\x1b[0m");
+        assert_eq!(lines[6], "\x1b[36mraw\x1b[0m");
+        assert_eq!(lines[7], "\x1b[2m~~~\x1b[0m");
+        assert_eq!(lines[8], "plain");
+    }
+
+    #[test]
+    fn render_entry_colored_tools_previews_and_all_entry_kinds() {
+        // 1. render_tool_block variants: edits count, sorted fallback keys, non-object args, >160 char truncation.
+        let edit_tool = json!({
+            "type": "toolCall",
+            "name": "edit",
+            "arguments": {
+                "path": "src/main.rs",
+                "edits": [{"oldText": "a", "newText": "b"}, {"oldText": "c", "newText": "d"}]
+            }
+        });
+        assert_eq!(
+            render_tool_block(edit_tool.as_object().unwrap(), true),
+            "\x1b[1;33m[tool edit → src/main.rs (2 edits)]\x1b[0m"
+        );
+
+        let fallback_keys = json!({
+            "type": "toolCall",
+            "name": "custom",
+            "arguments": {"zeta": 1, "alpha": 2}
+        });
+        assert_eq!(
+            render_tool_block(fallback_keys.as_object().unwrap(), false),
+            "[tool custom → alpha, zeta]"
+        );
+
+        let non_obj_args = json!({
+            "type": "toolCall",
+            "name": "raw",
+            "arguments": "hello   world\nagain"
+        });
+        assert_eq!(
+            render_tool_block(non_obj_args.as_object().unwrap(), false),
+            "[tool raw → hello world again]"
+        );
+
+        let long_cmd = "x".repeat(200);
+        let long_tool = json!({
+            "type": "toolCall",
+            "name": "bash",
+            "arguments": {"command": long_cmd}
+        });
+        let long_rendered = render_tool_block(long_tool.as_object().unwrap(), false);
+        assert!(long_rendered.ends_with("…]"), "got: {long_rendered}");
+        assert!(long_rendered.chars().count() < 185);
+
+        let missing_name = json!({"type": "toolCall", "arguments": null});
+        assert_eq!(
+            render_tool_block(missing_name.as_object().unwrap(), false),
+            "[tool ?]"
+        );
+
+        // 2. render_content edge cases: None, non-string/non-array, thinking/image/unknown blocks.
+        assert_eq!(render_content(None, true, true), "");
+        assert_eq!(render_content(Some(&json!(42)), true, true), "");
+        let rich = json!({
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "timestamp": "2026-04-01T12:00:00Z",
+                "content": [
+                    {"type": "thinking", "thinking": "pondering"},
+                    {"type": "text", "text": "**answer** `ok`"},
+                    {"type": "image"},
+                    {"type": "unknown_kind"}
+                ]
+            }
+        });
+        let rich_out = render_entry(&rich, true).unwrap();
+        assert!(
+            rich_out.contains("\x1b[1;36m[assistant]\x1b[0m \x1b[2m2026-04-01T12:00:00Z\x1b[0m")
+        );
+        assert!(rich_out.contains("\x1b[2;35m[thinking]\x1b[0m\npondering"));
+        assert!(rich_out.contains("\x1b[1m**answer**\x1b[0m \x1b[36m`ok`\x1b[0m"));
+        assert!(rich_out.contains("[image]"));
+
+        // 3. Assistant errorMessage and stopReason (error/aborted).
+        let err_msg = json!({
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": "partial",
+                "errorMessage": "rate limited"
+            }
+        });
+        assert_eq!(
+            render_entry(&err_msg, true).as_deref(),
+            Some("\x1b[1;36m[assistant]\x1b[0m\npartial\n\x1b[1;31m[ERROR]\x1b[0m rate limited")
+        );
+
+        for sr in ["error", "aborted"] {
+            let stopped = json!({
+                "type": "message",
+                "message": {
+                    "role": "assistant",
+                    "content": "cut",
+                    "stopReason": sr
+                }
+            });
+            let got = render_entry(&stopped, true).unwrap();
+            assert!(
+                got.ends_with(&format!("\x1b[1;31m[{}]\x1b[0m", sr.to_ascii_uppercase())),
+                "sr={sr} got={got:?}"
+            );
+        }
+
+        // 4. preview_text: >3 lines, >300 chars, colored vs plain omission note.
+        let five_lines = "l1\nl2\nl3\nl4\nl5";
+        let prev_color = preview_text(five_lines, true);
+        assert!(
+            prev_color.contains("\x1b[2m\n[… 6 characters omitted]\x1b[0m"),
+            "{prev_color:?}"
+        );
+        let prev_plain = preview_text(&"a".repeat(320), false);
+        assert!(
+            prev_plain.ends_with("\n[… 20 characters omitted]"),
+            "{prev_plain:?}"
+        );
+
+        // 5. toolResult error (red, not truncated).
+        let long_err = "line1\nline2\nline3\nline4\nline5";
+        let tr_err = json!({
+            "type": "message",
+            "message": {
+                "role": "toolResult",
+                "toolName": "bash",
+                "isError": true,
+                "content": long_err
+            }
+        });
+        assert_eq!(
+            render_entry(&tr_err, true).as_deref(),
+            Some("\x1b[1;31m[result bash: ERROR]\x1b[0m\nline1\nline2\nline3\nline4\nline5")
+        );
+
+        // 6. bashExecution success (truncated) and failure (full).
+        let bash_ok = json!({
+            "type": "message",
+            "message": {
+                "role": "bashExecution",
+                "command": "echo hi",
+                "exitCode": 0,
+                "output": "a\nb\nc\nd"
+            }
+        });
+        let bash_ok_out = render_entry(&bash_ok, true).unwrap();
+        assert!(bash_ok_out.starts_with("\x1b[32m[bash: exit 0]\x1b[0m echo hi\n"));
+        assert!(bash_ok_out.contains("characters omitted"));
+
+        let bash_fail = json!({
+            "type": "message",
+            "message": {
+                "role": "bashExecution",
+                "command": "false",
+                "exitCode": 2,
+                "cancelled": true,
+                "output": "a\nb\nc\nd"
+            }
+        });
+        let bash_fail_out = render_entry(&bash_fail, true).unwrap();
+        assert_eq!(
+            bash_fail_out,
+            "\x1b[1;31m[bash: ERROR, exit 2]\x1b[0m false\na\nb\nc\nd"
+        );
+
+        // 7. custom message role & top-level compaction, branch_summary, model_change,
+        //    thinking_level_change, custom_message (including single-line timestamp append).
+        let hidden_custom = json!({
+            "type": "message",
+            "message": {"role": "custom", "customType": "ext", "display": false, "content": "nope"}
+        });
+        assert_eq!(render_entry(&hidden_custom, true), None);
+
+        let shown_custom = json!({
+            "type": "message",
+            "message": {"role": "custom", "customType": "ext", "content": "hello"}
+        });
+        assert_eq!(
+            render_entry(&shown_custom, false).as_deref(),
+            Some("[extension ext]\nhello")
+        );
+
+        let compaction = json!({"type": "compaction", "summary": "trimmed"});
+        assert_eq!(
+            render_entry(&compaction, false).as_deref(),
+            Some("[compaction]\ntrimmed")
+        );
+
+        let branch = json!({"type": "branch_summary", "summary": "forked"});
+        assert_eq!(
+            render_entry(&branch, true).as_deref(),
+            Some("\x1b[1;36m[branch_summary]\x1b[0m\nforked")
+        );
+
+        let mc = json!({
+            "type": "model_change",
+            "provider": "anthropic",
+            "modelId": "claude",
+            "timestamp": "2026-04-01T12:00:00Z"
+        });
+        assert_eq!(
+            render_entry(&mc, true).as_deref(),
+            Some("\x1b[2m[model]\x1b[0m anthropic/claude \x1b[2m2026-04-01T12:00:00Z\x1b[0m")
+        );
+
+        let tlc = json!({
+            "type": "thinking_level_change",
+            "thinkingLevel": "high",
+            "timestamp": "2026-04-01T12:00:01Z"
+        });
+        assert_eq!(
+            render_entry(&tlc, false).as_deref(),
+            Some("[thinking level] high 2026-04-01T12:00:01Z")
+        );
+
+        let cm_shown = json!({
+            "type": "custom_message",
+            "customType": "myext",
+            "display": true,
+            "content": "notice"
+        });
+        assert_eq!(
+            render_entry(&cm_shown, false).as_deref(),
+            Some("[extension myext]\nnotice")
+        );
+        let cm_hidden = json!({
+            "type": "custom_message",
+            "customType": "myext",
+            "display": false,
+            "content": "hidden"
+        });
+        assert_eq!(render_entry(&cm_hidden, false), None);
+    }
+
+    #[test]
+    fn validate_header_activity_tracker_and_follow_wait_edge_cases() {
+        let tmp = TempDir::new().unwrap();
+        let wt = tmp.path().join("wt");
+        fs::create_dir(&wt).unwrap();
+
+        // validate_header rejections: non-object, empty id, missing cwd, relative cwd.
+        for bad in [
+            b"[1, 2]\n".as_slice(),
+            br#"{"type":"session","id":"","cwd":"/tmp"}"#,
+            br#"{"type":"session","id":"s1"}"#,
+            br#"{"type":"session","id":"s1","cwd":"relative/dir"}"#,
+        ] {
+            assert_eq!(
+                validate_header(bad, &wt, None).unwrap_err(),
+                "invalid saved Pi session header"
+            );
+        }
+
+        // json_truth arrays & objects, raw_string non-string, single_line_plain whitespace, parse_timestamp variants.
+        assert!(!json_truth(Some(&json!([]))));
+        assert!(json_truth(Some(&json!([1]))));
+        assert!(!json_truth(Some(&json!({}))));
+        assert!(json_truth(Some(&json!({"k": 1}))));
+        assert_eq!(raw_string(None), "");
+        assert_eq!(raw_string(Some(&json!(null))), "");
+        assert_eq!(raw_string(Some(&json!(123))), "123");
+        assert_eq!(single_line_plain("   \n\t  "), "");
+        assert_eq!(content_first_line(None), "");
+        assert_eq!(content_first_line(Some(&json!("hello\nsecond"))), "hello");
+        assert_eq!(content_first_line(Some(&json!(123))), "");
+        assert_eq!(parse_timestamp(Some(&json!(""))), None);
+        assert_eq!(parse_timestamp(Some(&json!(0))), None);
+        assert_eq!(parse_timestamp(Some(&json!(-5))), None);
+        assert!(parse_timestamp(Some(&json!(1_700_000_000_500.5))).is_some());
+        assert_eq!(parse_timestamp(Some(&json!(0.0))), None);
+        assert_eq!(parse_timestamp(Some(&json!(true))), None);
+
+        // ActivityTracker additional event types, fallback tool completion, negative timestamp,
+        // truncation, and replacement.
+        let path = tmp.path().join("act-extra.jsonl");
+        fs::write(
+            &path,
+            "{\"type\":\"session\",\"id\":\"s1\",\"cwd\":\"/tmp\"}\n",
+        )
+        .unwrap();
+        let mut tracker = ActivityTracker::new(File::open(&path).unwrap(), path.clone()).unwrap();
+        // Poll with negative unix time exercises pre-epoch fallback.
+        assert!(tracker.poll(-5).unwrap().is_some());
+        tracker.set("pre-epoch", UNIX_EPOCH - Duration::from_secs(5));
+        assert_eq!(tracker.latest.as_ref().unwrap().at_unix_secs, -5);
+
+        let append = |line: &str| {
+            let mut w = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            w.write_all(line.as_bytes()).unwrap();
+            w.write_all(b"\n").unwrap();
+        };
+
+        append(r#"{"type":"thinking_level_change","thinkingLevel":"xhigh"}"#);
+        assert_eq!(
+            tracker.poll(100).unwrap().unwrap().description,
+            "Set thinking level to xhigh."
+        );
+
+        append(r#"{"type":"branch_summary","summary":"branched here"}"#);
+        assert_eq!(
+            tracker.poll(101).unwrap().unwrap().description,
+            "Branch summary: branched here"
+        );
+        append(r#"{"type":"branch_summary","summary":""}"#);
+        assert_eq!(
+            tracker.poll(102).unwrap().unwrap().description,
+            "Summarized branch."
+        );
+
+        // custom_message hidden vs empty content fallback.
+        append(r#"{"type":"custom_message","display":false,"customType":"x","content":"hide"}"#);
+        assert_eq!(
+            tracker.poll(103).unwrap().unwrap().description,
+            "Summarized branch."
+        );
+        append(r#"{"type":"custom_message","customType":"myext","content":""}"#);
+        assert_eq!(
+            tracker.poll(104).unwrap().unwrap().description,
+            "Extension myext"
+        );
+
+        // message role=custom: hidden, string content, empty fallback.
+        append(
+            r#"{"type":"message","message":{"role":"custom","display":false,"customType":"e","content":"no"}}"#,
+        );
+        assert_eq!(
+            tracker.poll(105).unwrap().unwrap().description,
+            "Extension myext"
+        );
+        append(
+            r#"{"type":"message","message":{"role":"custom","customType":"e","content":"ext line"}}"#,
+        );
+        assert_eq!(tracker.poll(106).unwrap().unwrap().description, "ext line");
+        append(r#"{"type":"message","message":{"role":"custom","customType":"e2","content":[]}}"#);
+        assert_eq!(
+            tracker.poll(107).unwrap().unwrap().description,
+            "Extension e2"
+        );
+
+        // assistant errorMessage, stopReason, image-only content, empty toolCall name.
+        append(r#"{"type":"message","message":{"role":"assistant","errorMessage":"boom"}}"#);
+        assert_eq!(
+            tracker.poll(108).unwrap().unwrap().description,
+            "Error: boom"
+        );
+        append(r#"{"type":"message","message":{"role":"assistant","stopReason":"length"}}"#);
+        assert_eq!(
+            tracker.poll(109).unwrap().unwrap().description,
+            "Pi stopped: length"
+        );
+        append(r#"{"type":"message","message":{"role":"assistant","content":[{"type":"image"}]}}"#);
+        assert_eq!(tracker.poll(110).unwrap().unwrap().description, "[image]");
+
+        // complete_tool_call fallback by toolName and then by FIFO index 0.
+        append(
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"a","name":"read"},{"type":"toolCall","id":"b","name":"write"},{"type":"toolCall","id":"c","name":""}]}}"#,
+        );
+        assert_eq!(
+            tracker.poll(111).unwrap().unwrap().description,
+            "Running read, write, ?..."
+        );
+        // Unmatched toolCallId, matches by toolName="write".
+        append(
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"nope","toolName":"write"}}"#,
+        );
+        assert_eq!(
+            tracker.poll(112).unwrap().unwrap().description,
+            "Running read, ?..."
+        );
+        // Unmatched toolCallId and unmatched toolName -> removes index 0 ("read").
+        append(
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"","toolName":"other"}}"#,
+        );
+        assert_eq!(
+            tracker.poll(113).unwrap().unwrap().description,
+            "Running ?..."
+        );
+        // Empty toolName -> "?" and completes final pending call.
+        append(
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"c","toolName":""}}"#,
+        );
+        assert_eq!(
+            tracker.poll(114).unwrap().unwrap().description,
+            "Finished ?."
+        );
+
+        // bashExecution success with and without command, plus unknown role/type.
+        append(
+            r#"{"type":"message","message":{"role":"bashExecution","command":"cargo test","exitCode":0}}"#,
+        );
+        assert_eq!(
+            tracker.poll(115).unwrap().unwrap().description,
+            "Ran bash: cargo test"
+        );
+        append(
+            r#"{"type":"message","message":{"role":"bashExecution","command":"","exitCode":0}}"#,
+        );
+        assert_eq!(
+            tracker.poll(116).unwrap().unwrap().description,
+            "Finished bash."
+        );
+        append(r#"{"type":"message","message":{"role":"unknownRole"}}"#);
+        append(r#"{"type":"unknownEvent"}"#);
+        assert_eq!(
+            tracker.poll(117).unwrap().unwrap().description,
+            "Finished bash."
+        );
+
+        // Truncation detection.
+        fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        assert_eq!(
+            tracker.poll(118).unwrap_err(),
+            "saved Pi session was truncated"
+        );
+
+        // Replacement detection.
+        let moved = tmp.path().join("act-extra.moved");
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, b"new inode\n").unwrap();
+        assert_eq!(
+            tracker.poll(119).unwrap_err(),
+            "saved Pi session was replaced"
+        );
+
+        // next_follow_wait backoff & cap.
+        assert_eq!(
+            next_follow_wait(Duration::from_millis(10)),
+            FOLLOW_MIN_POLL_INTERVAL
+        );
+        assert_eq!(
+            next_follow_wait(FOLLOW_MIN_POLL_INTERVAL),
+            FOLLOW_MIN_POLL_INTERVAL * 2
+        );
+        assert_eq!(
+            next_follow_wait(FOLLOW_MAX_POLL_INTERVAL),
+            FOLLOW_MAX_POLL_INTERVAL
+        );
+
+        // tail_session_file follow=true with max_polls=Some(1) sleeps once and exits cleanly.
+        let idle_path = write_session_file(
+            &tmp,
+            "idle.jsonl",
+            &wt,
+            record_line("assistant", "# Hi\n**bold**").as_bytes(),
+        );
+        let (file, identity) =
+            open_validated_tail_session(&idle_path, &wt, Some("exact-session")).unwrap();
+        let mut out = Vec::new();
+        let mut diag = Vec::new();
+        tail_session_file(
+            file,
+            identity,
+            &idle_path,
+            &wt,
+            Some("exact-session"),
+            &mut out,
+            &mut diag,
+            true,
+            true,
+            Some(1),
+        )
+        .unwrap();
+        let out_s = String::from_utf8(out).unwrap();
+        assert!(out_s.contains("\x1b[1;36m# Hi\x1b[0m"), "{out_s:?}");
+        assert!(out_s.contains("\x1b[1m**bold**\x1b[0m"), "{out_s:?}");
+        assert!(diag.is_empty());
+    }
 }
