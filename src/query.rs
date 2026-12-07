@@ -430,22 +430,33 @@ fn parse_updated(comparator: &str, value: &str, now_utc: i64) -> Result<Node, St
         "month" => (30 * day, day),
         _ => return Err(format!("invalid relative updated unit {:?}", words[1])),
     };
+    const NANOS_PER_SEC: u64 = 1_000_000_000;
+    if words[0].is_empty() || !words[0].bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid or overflowing relative updated count {:?}",
+            words[0]
+        ));
+    }
     let count: u64 = words[0].parse().map_err(|_| {
         format!(
             "invalid or overflowing relative updated count {:?}",
             words[0]
         )
     })?;
-    let delta = i64::try_from(count)
-        .ok()
-        .and_then(|c| c.checked_mul(unit))
-        .ok_or_else(|| {
-            format!(
-                "invalid or overflowing relative updated count {:?}",
-                words[0]
-            )
-        })?;
-    let cutoff = now_utc - delta;
+    let max_count = (i64::MAX as u64) / ((unit as u64) * NANOS_PER_SEC);
+    if count > max_count {
+        return Err(format!(
+            "invalid or overflowing relative updated count {:?}",
+            words[0]
+        ));
+    }
+    let delta = (count as i64) * unit;
+    let cutoff = now_utc.checked_sub(delta).ok_or_else(|| {
+        format!(
+            "invalid or overflowing relative updated count {:?}",
+            words[0]
+        )
+    })?;
     if comparator.is_empty() {
         let start = cutoff.div_euclid(bucket) * bucket;
         Ok(Node::Updated {
@@ -466,19 +477,27 @@ fn parse_updated(comparator: &str, value: &str, now_utc: i64) -> Result<Node, St
 
 /// Pure UTC calendar parser for `YYYY`, `YYYY-MM`, `YYYY-MM-DD` (Howard Hinnant's civil algorithm).
 fn parse_calendar_period(s: &str) -> Option<(i64, i64)> {
+    let all_digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
     let parts: Vec<&str> = s.split('-').collect();
     match parts.as_slice() {
-        [y] if y.len() == 4 => {
+        [y] if y.len() == 4 && all_digits(y) => {
             let y: i32 = y.parse().ok()?;
             Some((ymd_to_unix(y, 1, 1)?, ymd_to_unix(y + 1, 1, 1)?))
         }
-        [y, m] if y.len() == 4 && m.len() == 2 => {
+        [y, m] if y.len() == 4 && m.len() == 2 && all_digits(y) && all_digits(m) => {
             let y: i32 = y.parse().ok()?;
             let m: u32 = m.parse().ok()?;
             let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
             Some((ymd_to_unix(y, m, 1)?, ymd_to_unix(ny, nm, 1)?))
         }
-        [y, m, d] if y.len() == 4 && m.len() == 2 && d.len() == 2 => {
+        [y, m, d]
+            if y.len() == 4
+                && m.len() == 2
+                && d.len() == 2
+                && all_digits(y)
+                && all_digits(m)
+                && all_digits(d) =>
+        {
             let y: i32 = y.parse().ok()?;
             let m: u32 = m.parse().ok()?;
             let d: u32 = d.parse().ok()?;
@@ -686,5 +705,66 @@ mod tests {
         assert!(parse_rfc3339_system_time("2026-04-01T10:00:00.Z").is_none());
         assert!(parse_rfc3339_system_time("2026-04-01T10:00:00.1234567890Z").is_none());
         assert!(parse_rfc3339_system_time("2026-04-01T24:00:00Z").is_none());
+    }
+
+    #[test]
+    fn updated_rejects_leading_plus_and_matches_go_duration_overflow_bound() {
+        let now = 1_700_000_000i64;
+        let ok_status = |_: &str| true;
+
+        // Calendar periods must reject leading '+' / '-' signs.
+        for bad in [
+            "updated:+202",
+            "updated: +202",
+            "updated:-202",
+            "updated:2024-+1",
+            "updated:2024-01-+1",
+        ] {
+            let err = parse_query(bad, now, ok_status).unwrap_err();
+            assert!(
+                err.contains("invalid updated value"),
+                "expected invalid updated value for {bad:?}, got: {err}"
+            );
+        }
+
+        // Relative counts must reject leading '+' / '-' signs.
+        for bad in [
+            "updated:+5.days.ago",
+            r#"updated:"+5 days ago""#,
+            "updated:-5.days.ago",
+        ] {
+            let err = parse_query(bad, now, ok_status).unwrap_err();
+            assert!(
+                err.contains("invalid or overflowing relative updated count"),
+                "expected invalid count error for {bad:?}, got: {err}"
+            );
+        }
+
+        // Exact Go time.Duration (i64::MAX nanoseconds) boundary per unit.
+        for (max_ok, first_overflow, unit) in [
+            (153_722_867u64, 153_722_868u64, "minutes"),
+            (2_562_047, 2_562_048, "hours"),
+            (106_751, 106_752, "days"),
+            (15_250, 15_251, "weeks"),
+            (3_558, 3_559, "months"),
+        ] {
+            let ok_expr = format!("updated:{max_ok}.{unit}.ago");
+            assert!(
+                parse_query(&ok_expr, now, ok_status).is_ok(),
+                "expected {ok_expr:?} to succeed"
+            );
+            let bad_expr = format!("updated:{first_overflow}.{unit}.ago");
+            let err = parse_query(&bad_expr, now, ok_status).unwrap_err();
+            assert!(
+                err.contains("invalid or overflowing relative updated count"),
+                "expected overflow error for {bad_expr:?}, got: {err}"
+            );
+        }
+
+        let huge_err = parse_query("updated:1000000000000.months.ago", now, ok_status).unwrap_err();
+        assert!(
+            huge_err.contains("invalid or overflowing relative updated count"),
+            "unexpected error for huge months count: {huge_err}"
+        );
     }
 }

@@ -15,7 +15,7 @@ use crate::inspect::{
 };
 use crate::process::{InteractiveOutcome, run_interactive_detailed_with_files};
 use crate::query::{QueryRecord, format_utc_rfc3339, parse_query};
-use crate::safe_fs::read_bounded_regular_file;
+use crate::safe_fs::{read_bounded_regular_file, read_bounded_stream};
 use crate::state::{LockError, StateLock, repo_state_dir};
 use crate::store::{
     Activity, Task, TaskStore, append_note, format_id, format_new_task, parse_number,
@@ -362,6 +362,7 @@ fn parse_task_arg(raw: &str, expected_prefix: &str) -> Result<usize, String> {
 }
 
 fn read_body_input<'r>(
+    cwd: &Path,
     args: &ParsedArgs,
     stdin: Option<&mut (dyn Read + 'r)>,
 ) -> Result<Option<String>, String> {
@@ -387,7 +388,13 @@ fn read_body_input<'r>(
             }
             return Ok(Some(buf));
         }
-        let (bytes, _) = read_bounded_regular_file(Path::new(bf), false, 8 << 20)
+        let raw_path = Path::new(bf);
+        let path = if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            cwd.join(raw_path)
+        };
+        let bytes = read_bounded_stream(&path, 8 << 20)
             .map_err(|e| format!("read --body-file {bf:?}: {e}"))?;
         let text =
             String::from_utf8(bytes).map_err(|_| format!("--body-file {bf:?} must be UTF-8"))?;
@@ -820,7 +827,7 @@ fn cmd_create(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String>
 
     let opened = open_repo(ctx)?;
     let mut store = TaskStore::open(&opened, &ctx.env)?;
-    let body = match read_body_input(args, ctx.stdin.as_deref_mut())? {
+    let body = match read_body_input(&ctx.cwd, args, ctx.stdin.as_deref_mut())? {
         Some(b) => b,
         None => {
             if !ctx.stdin_is_tty || !ctx.stderr_is_tty {
@@ -878,7 +885,7 @@ fn cmd_create(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String>
 }
 
 fn cmd_note(args: &ParsedArgs, ctx: &mut CliContext<'_>, is_close: bool) -> Result<(), String> {
-    let body_input = read_body_input(args, ctx.stdin.as_deref_mut())?;
+    let body_input = read_body_input(&ctx.cwd, args, ctx.stdin.as_deref_mut())?;
     if body_input.is_none() && (!ctx.stdin_is_tty || !ctx.stderr_is_tty) {
         return Err(
             "--body or --body-file is required outside an interactive terminal (use `--body-file -` for stdin)"
@@ -955,7 +962,7 @@ fn cmd_edit(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
     let old_rel = store.relative_path(&task);
 
     let title_opt = args.value("--title").map(str::trim);
-    let body_opt = read_body_input(args, ctx.stdin.as_deref_mut())?;
+    let body_opt = read_body_input(&ctx.cwd, args, ctx.stdin.as_deref_mut())?;
 
     let (new_content, new_title) = if title_opt.is_some() || body_opt.is_some() {
         let mut content = task.content.clone();

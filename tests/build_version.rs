@@ -195,18 +195,18 @@ fn tagged_commit_clean_and_dirty_variants() {
         "v0.10.1"
     );
 
-    // Unstaged tracked modification -> -dirty
+    // Unstaged tracked modification -> +dirty
     fs::write(root.join("README.md"), "edited\n").unwrap();
     assert_eq!(
         build_version::derive_build_version(root, None, "0.10.0").version,
-        "v0.10.1-dirty"
+        "v0.10.1+dirty"
     );
 
-    // Staged modification -> -dirty
+    // Staged modification -> +dirty
     run_git(root, &["add", "README.md"]);
     assert_eq!(
         build_version::derive_build_version(root, None, "0.10.0").version,
-        "v0.10.1-dirty"
+        "v0.10.1+dirty"
     );
 
     // Reset back to clean
@@ -216,11 +216,11 @@ fn tagged_commit_clean_and_dirty_variants() {
         "v0.10.1"
     );
 
-    // Untracked non-ignored file -> -dirty
+    // Untracked non-ignored file -> +dirty
     fs::write(root.join("untracked.txt"), "new\n").unwrap();
     assert_eq!(
         build_version::derive_build_version(root, None, "0.10.0").version,
-        "v0.10.1-dirty"
+        "v0.10.1+dirty"
     );
 }
 
@@ -254,12 +254,12 @@ fn untagged_commit_derives_pseudo_version_from_highest_reachable_tag() {
         format!("v0.10.1-0.20240229235959-{}", &sha[..12])
     );
 
-    // Dirty untagged commit appends -dirty
+    // Dirty untagged commit appends +dirty
     fs::write(root.join("README.md"), "dirty\n").unwrap();
     let dirty = build_version::derive_build_version(root, None, "0.10.0");
     assert_eq!(
         dirty.version,
-        format!("v0.10.1-0.20240229235959-{}-dirty", &sha[..12])
+        format!("v0.10.1-0.20240229235959-{}+dirty", &sha[..12])
     );
 }
 
@@ -279,7 +279,7 @@ fn untagged_commit_without_any_release_tag_uses_v0_0_0_pseudo_version() {
     let dirty = build_version::derive_build_version(root, None, "0.10.0");
     assert_eq!(
         dirty.version,
-        format!("v0.0.0-20240229235959-{}-dirty", &sha[..12])
+        format!("v0.0.0-20240229235959-{}+dirty", &sha[..12])
     );
 }
 
@@ -373,7 +373,7 @@ fn non_git_directory_and_nested_non_git_tarball_fall_back_cleanly() {
     // Plain non-Git directory
     let plain = TempDir::new().unwrap();
     let derived = build_version::derive_build_version(plain.path(), None, "0.10.0");
-    assert_eq!(derived.version, "v0.10.0");
+    assert_eq!(derived.version, "(devel)");
 
     let empty_pkg = build_version::derive_build_version(plain.path(), None, "");
     assert_eq!(empty_pkg.version, "(devel)");
@@ -385,7 +385,7 @@ fn non_git_directory_and_nested_non_git_tarball_fall_back_cleanly() {
     fs::create_dir_all(&nested).unwrap();
 
     let nested_derived = build_version::derive_build_version(&nested, None, "0.10.0");
-    assert_eq!(nested_derived.version, "v0.10.0");
+    assert_eq!(nested_derived.version, "(devel)");
 }
 
 #[test]
@@ -393,7 +393,7 @@ fn unborn_git_repo_falls_back_cleanly() {
     let tmp = TempDir::new().unwrap();
     run_git(tmp.path(), &["init", "-b", "main"]);
     let derived = build_version::derive_build_version(tmp.path(), None, "0.10.0");
-    assert_eq!(derived.version, "v0.10.0");
+    assert_eq!(derived.version, "(devel)");
 }
 
 #[test]

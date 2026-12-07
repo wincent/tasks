@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::safe_fs::{SafeFsError, read_bounded_regular_file};
 
@@ -11,14 +11,47 @@ pub struct UserConfig {
     pub terminal_status: Option<bool>,
 }
 
+fn clean_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut is_abs = false;
+    let mut normal_depth = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => {
+                is_abs = true;
+                out.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else if !is_abs {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(seg) => {
+                out.push(seg);
+                normal_depth += 1;
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
 pub fn config_path(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
     if let Some(xdg) = xdg_config_home {
         if !xdg.as_os_str().is_empty() && xdg.is_absolute() {
-            return Some(xdg.join("tasks").join("config.yml"));
+            return Some(clean_path(&xdg.join("tasks").join("config.yml")));
         }
     }
     home.filter(|h| !h.as_os_str().is_empty())
-        .map(|h| h.join(".config").join("tasks").join("config.yml"))
+        .map(|h| clean_path(&h.join(".config").join("tasks").join("config.yml")))
 }
 
 pub fn load_user_config(
@@ -682,5 +715,99 @@ mod tests {
         let ok = parse_user_config(b"models:\n  aliases:\n    fast: \"\\x41\\u0042\\U00000043\"\n")
             .unwrap();
         assert_eq!(ok.model_aliases["fast"], "ABC");
+    }
+
+    #[test]
+    fn config_path_cleans_redundant_separators_and_dot_segments() {
+        assert_eq!(
+            config_path(Some(Path::new("/tmp//xdg/./sub/../dir/")), None),
+            Some(PathBuf::from("/tmp/xdg/dir/tasks/config.yml"))
+        );
+        assert_eq!(
+            config_path(Some(Path::new("///")), None),
+            Some(PathBuf::from("/tasks/config.yml"))
+        );
+        assert_eq!(
+            config_path(None, Some(Path::new("/tmp//home/./"))),
+            Some(PathBuf::from("/tmp/home/.config/tasks/config.yml"))
+        );
+        assert_eq!(
+            config_path(
+                Some(Path::new("relative/xdg")),
+                Some(Path::new("./home//dir/."))
+            ),
+            Some(PathBuf::from("home/dir/.config/tasks/config.yml"))
+        );
+        assert_eq!(
+            config_path(None, Some(Path::new("../home//dir"))),
+            Some(PathBuf::from("../home/dir/.config/tasks/config.yml"))
+        );
+    }
+
+    #[test]
+    fn load_user_config_handles_uncleaned_xdg_socket_symlink_loop_and_oversized() {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::net::UnixListener;
+
+        // 1. Uncleaned XDG_CONFIG_HOME produces a clean diagnostic path.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg_dir = tmp.path().join("tasks");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("config.yml"), "unknown: true\n").unwrap();
+        let dirty_xdg = PathBuf::from(format!("{}//./", tmp.path().display()));
+        let err = load_user_config(Some(&dirty_xdg), None).unwrap_err();
+        let clean_expected = tmp.path().join("tasks").join("config.yml");
+        assert!(
+            err.contains(&format!("invalid config {}:", clean_expected.display())),
+            "expected cleaned config path in diagnostic, got: {err}"
+        );
+        assert!(
+            !err.contains("//") && !err.contains("/./"),
+            "diagnostic should not contain uncleaned segments: {err}"
+        );
+
+        // 2. Symlink to Unix domain socket reports "not a regular file".
+        let sock_tmp = tempfile::TempDir::new().unwrap();
+        let sock_path = sock_tmp.path().join("s");
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+        let sock_cfg_dir = sock_tmp.path().join("tasks");
+        std::fs::create_dir_all(&sock_cfg_dir).unwrap();
+        symlink(&sock_path, sock_cfg_dir.join("config.yml")).unwrap();
+        let sock_err = load_user_config(Some(sock_tmp.path()), None).unwrap_err();
+        assert!(
+            sock_err.contains("not a regular file"),
+            "expected 'not a regular file' for symlink-to-socket config, got: {sock_err}"
+        );
+
+        // 3. Symlink loop reports ELOOP ("too many levels of symbolic links"), not "not a regular file".
+        let loop_tmp = tempfile::TempDir::new().unwrap();
+        let loop_cfg_dir = loop_tmp.path().join("tasks");
+        std::fs::create_dir_all(&loop_cfg_dir).unwrap();
+        let link_a = loop_cfg_dir.join("config.yml");
+        let link_b = loop_cfg_dir.join("other.yml");
+        symlink(&link_b, &link_a).unwrap();
+        symlink(&link_a, &link_b).unwrap();
+        let loop_err = load_user_config(Some(loop_tmp.path()), None).unwrap_err();
+        assert!(
+            loop_err
+                .to_ascii_lowercase()
+                .contains("too many levels of symbolic links"),
+            "expected symlink loop error, got: {loop_err}"
+        );
+        assert!(
+            !loop_err.contains("not a regular file"),
+            "symlink loop should not be mapped to 'not a regular file': {loop_err}"
+        );
+
+        // 4. Oversized config reports byte limit.
+        let big_tmp = tempfile::TempDir::new().unwrap();
+        let big_cfg_dir = big_tmp.path().join("tasks");
+        std::fs::create_dir_all(&big_cfg_dir).unwrap();
+        std::fs::write(big_cfg_dir.join("config.yml"), vec![b'#'; (1 << 20) + 1]).unwrap();
+        let big_err = load_user_config(Some(big_tmp.path()), None).unwrap_err();
+        assert!(
+            big_err.contains("file exceeds maximum size of 1048576 bytes"),
+            "expected size limit in oversized config error, got: {big_err}"
+        );
     }
 }

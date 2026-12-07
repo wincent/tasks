@@ -1186,3 +1186,272 @@ fn test_list_rejects_dual_status_and_verbose_includes_checkout_and_session() {
     assert_eq!(act0["session"], rec1.session_file.as_str());
     assert_eq!(act0["session_id"], rec1.session_id.as_deref().unwrap());
 }
+
+#[test]
+fn test_non_utf8_argv_returns_clean_exit_1_without_panic() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = TempDir::new().unwrap();
+    let bin = env!("CARGO_BIN_EXE_tasks");
+
+    // Non-UTF-8 value for --body
+    let out = Command::new(bin)
+        .current_dir(tmp.path())
+        .env("HOME", tmp.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg("create")
+        .arg("Valid Title")
+        .arg("--body")
+        .arg(OsStr::from_bytes(b"invalid \xff utf8"))
+        .output()
+        .expect("run tasks");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr, "tasks: task text must be UTF-8\n");
+    assert!(out.stdout.is_empty());
+
+    // Non-UTF-8 positional argument
+    let out2 = Command::new(bin)
+        .current_dir(tmp.path())
+        .env("HOME", tmp.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg(OsStr::from_bytes(b"\xfe\xff"))
+        .output()
+        .expect("run tasks");
+    assert_eq!(out2.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out2.stderr),
+        "tasks: task text must be UTF-8\n"
+    );
+}
+
+#[test]
+fn test_body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_oversized() {
+    use std::io::Write as _;
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_basic_repo(&tmp);
+    let (init_code, _, init_err) = invoke(
+        &repo_dir,
+        &["init", "--prefix", "DEMO"],
+        CliOpts::non_tty(tmp.path()),
+    );
+    assert_eq!(init_code, 0, "{init_err}");
+    let bin = env!("CARGO_BIN_EXE_tasks");
+
+    // 1. Named pipe (FIFO) passed via --body-file succeeds.
+    let fifo = tmp.path().join("task-body.fifo");
+    let mut c_fifo = fifo.as_os_str().as_bytes().to_vec();
+    c_fifo.push(0);
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr().cast(), 0o600) }, 0);
+    let fifo_writer = fifo.clone();
+    let writer = std::thread::spawn(move || {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .open(&fifo_writer)
+            .unwrap();
+        f.write_all(b"Description delivered via FIFO\n").unwrap();
+    });
+    let out = Command::new(bin)
+        .current_dir(&repo_dir)
+        .env("HOME", tmp.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+        .args(["create", "FIFO Task", "--body-file"])
+        .arg(&fifo)
+        .output()
+        .expect("run tasks create --body-file fifo");
+    writer.join().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "FIFO --body-file failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let show = Command::new(bin)
+        .current_dir(&repo_dir)
+        .env("HOME", tmp.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["show", "1", "--raw"])
+        .output()
+        .expect("run tasks show");
+    assert_eq!(show.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&show.stdout).contains("Description delivered via FIFO"),
+        "expected FIFO body in task, got:\n{}",
+        String::from_utf8_lossy(&show.stdout)
+    );
+
+    // 2. Shell process substitution (<(...)) passed via --body-file succeeds.
+    let ps_out = Command::new("bash")
+        .current_dir(&repo_dir)
+        .env("HOME", tmp.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+        .args([
+            "-c",
+            r#""$1" create "Proc Sub Task" --body-file <(printf 'From process substitution\n')"#,
+            "bash",
+            bin,
+        ])
+        .output()
+        .expect("run bash process substitution");
+    assert_eq!(
+        ps_out.status.code(),
+        Some(0),
+        "process substitution --body-file failed: {}",
+        String::from_utf8_lossy(&ps_out.stderr)
+    );
+    let show2 = Command::new(bin)
+        .current_dir(&repo_dir)
+        .env("HOME", tmp.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["show", "2", "--raw"])
+        .output()
+        .expect("run tasks show 2");
+    assert_eq!(show2.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&show2.stdout).contains("From process substitution"),
+        "expected process substitution body in task, got:\n{}",
+        String::from_utf8_lossy(&show2.stdout)
+    );
+
+    // 3. Directory passed to --body-file is rejected.
+    let body_dir = tmp.path().join("body-dir");
+    fs::create_dir(&body_dir).unwrap();
+    let dir_out = Command::new(bin)
+        .current_dir(&repo_dir)
+        .env("HOME", tmp.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["create", "Dir Task", "--body-file"])
+        .arg(&body_dir)
+        .output()
+        .expect("run tasks create --body-file dir");
+    assert_eq!(dir_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&dir_out.stderr)
+            .to_ascii_lowercase()
+            .contains("is a directory"),
+        "expected directory error, got: {}",
+        String::from_utf8_lossy(&dir_out.stderr)
+    );
+
+    // 4. --body-file exceeding 8 MiB is rejected with the byte limit.
+    let huge_body = tmp.path().join("huge-body.txt");
+    fs::write(&huge_body, vec![b'a'; (8 << 20) + 1]).unwrap();
+    let huge_out = Command::new(bin)
+        .current_dir(&repo_dir)
+        .env("HOME", tmp.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["create", "Huge Task", "--body-file"])
+        .arg(&huge_body)
+        .output()
+        .expect("run tasks create --body-file huge");
+    assert_eq!(huge_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&huge_out.stderr)
+            .contains("file exceeds maximum size of 8388608 bytes"),
+        "expected 8 MiB limit error, got: {}",
+        String::from_utf8_lossy(&huge_out.stderr)
+    );
+}
+
+#[test]
+fn test_git_config_global_dev_null_isolates_global_config() {
+    use tasks::discovery::load_system_and_global_records;
+
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_basic_repo(&tmp);
+    let (init_code, _, init_err) = invoke(
+        &repo_dir,
+        &["init", "--prefix", "DEMO"],
+        CliOpts::non_tty(tmp.path()),
+    );
+    assert_eq!(init_code, 0, "{init_err}");
+
+    // Place a real ~/.gitconfig in HOME so we verify /dev/null isolates it rather than falling back.
+    fs::write(
+        tmp.path().join(".gitconfig"),
+        "[tasks-test]\n\tleaked = from-home\n",
+    )
+    .unwrap();
+
+    for dev_null in ["/dev/null", "//dev/./null"] {
+        let env = DiscoveryEnv {
+            home: Some(tmp.path().to_path_buf()),
+            git_config_nosystem: true,
+            git_config_global: Some(PathBuf::from(dev_null)),
+            ..Default::default()
+        };
+        let records = load_system_and_global_records(&env).unwrap();
+        assert!(
+            records.is_empty(),
+            "expected empty global records for GIT_CONFIG_GLOBAL={dev_null}, got: {records:?}"
+        );
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        assert!(
+            !opened
+                .effective_records
+                .iter()
+                .any(|r| r.key == "tasks-test.leaked"),
+            "HOME/.gitconfig leaked despite GIT_CONFIG_GLOBAL={dev_null}"
+        );
+        assert!(
+            opened
+                .repo
+                .config_snapshot()
+                .string("tasks-test.leaked")
+                .is_none(),
+            "gix config snapshot leaked HOME/.gitconfig despite GIT_CONFIG_GLOBAL={dev_null}"
+        );
+    }
+
+    // Real binary succeeds with GIT_CONFIG_GLOBAL=/dev/null.
+    let out = Command::new(env!("CARGO_BIN_EXE_tasks"))
+        .current_dir(&repo_dir)
+        .env("HOME", tmp.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["list"])
+        .output()
+        .expect("run tasks list with GIT_CONFIG_GLOBAL=/dev/null");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "tasks list failed with GIT_CONFIG_GLOBAL=/dev/null: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Explicit [include] path = /dev/null inside repo .git/config is still rejected.
+    let cfg_path = repo_dir.join(".git/config");
+    let mut cfg = fs::read_to_string(&cfg_path).unwrap();
+    cfg.push_str("\n[include]\n\tpath = /dev/null\n");
+    fs::write(&cfg_path, cfg).unwrap();
+    let env = DiscoveryEnv {
+        home: Some(tmp.path().to_path_buf()),
+        git_config_nosystem: true,
+        git_config_global: Some(PathBuf::from("/dev/null")),
+        ..Default::default()
+    };
+    let err = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("non-regular"),
+        "expected repo [include] /dev/null to remain rejected, got: {err}"
+    );
+}

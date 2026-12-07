@@ -30,7 +30,7 @@ impl FileIdentity {
 pub enum SafeFsError {
     NotFound,
     NotRegularFile,
-    TooLarge,
+    TooLarge(u64),
     Io(io::Error),
 }
 
@@ -38,8 +38,10 @@ impl std::fmt::Display for SafeFsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SafeFsError::NotFound => f.write_str("file not found"),
-            SafeFsError::NotRegularFile => f.write_str("path is not a regular file"),
-            SafeFsError::TooLarge => f.write_str("file exceeds maximum allowed size"),
+            SafeFsError::NotRegularFile => f.write_str("not a regular file"),
+            SafeFsError::TooLarge(limit) => {
+                write!(f, "file exceeds maximum size of {limit} bytes")
+            }
             SafeFsError::Io(e) => write!(f, "{e}"),
         }
     }
@@ -72,7 +74,11 @@ pub fn open_regular_file(path: &Path, no_follow: bool) -> Result<(File, Metadata
         if err.kind() == io::ErrorKind::NotFound {
             return Err(SafeFsError::NotFound);
         }
-        if raw == libc::ELOOP || raw == libc::EISDIR || raw == libc::ENXIO {
+        if (no_follow && raw == libc::ELOOP)
+            || raw == libc::EISDIR
+            || raw == libc::ENXIO
+            || raw == libc::EOPNOTSUPP
+        {
             return Err(SafeFsError::NotRegularFile);
         }
         return Err(SafeFsError::Io(err));
@@ -143,16 +149,48 @@ pub fn read_bounded_regular_file(
 ) -> Result<(Vec<u8>, Metadata), SafeFsError> {
     let (file, meta) = open_regular_file(path, no_follow)?;
     if meta.len() > max_bytes {
-        return Err(SafeFsError::TooLarge);
+        return Err(SafeFsError::TooLarge(max_bytes));
     }
     let cap = (meta.len().min(max_bytes) as usize).min(1 << 20);
     let mut buf = Vec::with_capacity(cap);
     let mut limited = file.take(max_bytes.saturating_add(1));
     limited.read_to_end(&mut buf).map_err(SafeFsError::Io)?;
     if (buf.len() as u64) > max_bytes {
-        return Err(SafeFsError::TooLarge);
+        return Err(SafeFsError::TooLarge(max_bytes));
     }
     Ok((buf, meta))
+}
+
+/// Reads at most `max_bytes` from a user-supplied file or stream (such as a
+/// regular file, symlink, FIFO/named pipe, or shell process substitution fd
+/// like `/dev/fd/*`), rejecting directories while enforcing the byte cap.
+pub fn read_bounded_stream(path: &Path, max_bytes: u64) -> Result<Vec<u8>, SafeFsError> {
+    let file = File::open(path).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            SafeFsError::NotFound
+        } else {
+            SafeFsError::Io(err)
+        }
+    })?;
+    let meta = file.metadata().map_err(SafeFsError::Io)?;
+    if meta.file_type().is_dir() {
+        return Err(SafeFsError::Io(io::Error::from_raw_os_error(libc::EISDIR)));
+    }
+    if meta.file_type().is_file() && meta.len() > max_bytes {
+        return Err(SafeFsError::TooLarge(max_bytes));
+    }
+    let cap = if meta.file_type().is_file() {
+        (meta.len().min(max_bytes) as usize).min(1 << 20)
+    } else {
+        4096usize.min(max_bytes.min(usize::MAX as u64) as usize)
+    };
+    let mut buf = Vec::with_capacity(cap);
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut buf).map_err(SafeFsError::Io)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(SafeFsError::TooLarge(max_bytes));
+    }
+    Ok(buf)
 }
 
 /// Checks whether `path` itself (via `lstat`, without following a trailing
@@ -733,6 +771,123 @@ mod tests {
         assert!(matches!(
             open_regular_truncate(&fifo, 0o600),
             Err(SafeFsError::NotRegularFile)
+        ));
+    }
+
+    #[test]
+    fn open_regular_file_handles_sockets_symlink_loops_and_error_wording() {
+        use std::os::unix::net::UnixListener;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // Unix domain socket and symlink-to-socket map to NotRegularFile ("not a regular file").
+        let sock = tmp.path().join("s");
+        let _listener = UnixListener::bind(&sock).unwrap();
+        let sock_err = open_regular_file(&sock, false).unwrap_err();
+        assert!(matches!(sock_err, SafeFsError::NotRegularFile));
+        assert_eq!(sock_err.to_string(), "not a regular file");
+
+        let sock_link = tmp.path().join("sl");
+        symlink(&sock, &sock_link).unwrap();
+        let link_err = open_regular_file(&sock_link, false).unwrap_err();
+        assert!(matches!(link_err, SafeFsError::NotRegularFile));
+        assert_eq!(link_err.to_string(), "not a regular file");
+
+        // Symlink loop: no_follow == true -> NotRegularFile; no_follow == false -> ELOOP Io error.
+        let loop_a = tmp.path().join("a");
+        let loop_b = tmp.path().join("b");
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+
+        assert!(matches!(
+            open_regular_file(&loop_a, true),
+            Err(SafeFsError::NotRegularFile)
+        ));
+        match open_regular_file(&loop_a, false) {
+            Err(SafeFsError::Io(e)) => {
+                assert_eq!(e.raw_os_error(), Some(libc::ELOOP));
+                assert!(
+                    e.to_string()
+                        .to_ascii_lowercase()
+                        .contains("too many levels of symbolic links"),
+                    "unexpected ELOOP message: {e}"
+                );
+            }
+            other => panic!("expected ELOOP Io error, got {other:?}"),
+        }
+
+        // TooLarge carries the byte limit and matches Go diagnostic wording.
+        let big = tmp.path().join("big.txt");
+        fs::write(&big, b"0123456789").unwrap();
+        let too_large = read_bounded_regular_file(&big, false, 4).unwrap_err();
+        assert!(matches!(too_large, SafeFsError::TooLarge(4)));
+        assert_eq!(
+            too_large.to_string(),
+            "file exceeds maximum size of 4 bytes"
+        );
+    }
+
+    #[test]
+    fn read_bounded_stream_supports_regular_and_fifo_rejects_dirs_and_enforces_cap() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // 1. Regular file within cap.
+        let regular = tmp.path().join("body.txt");
+        fs::write(&regular, b"hello stream\n").unwrap();
+        assert_eq!(
+            read_bounded_stream(&regular, 64).unwrap(),
+            b"hello stream\n"
+        );
+        let err = read_bounded_stream(&regular, 4).unwrap_err();
+        assert!(matches!(err, SafeFsError::TooLarge(4)));
+        assert_eq!(err.to_string(), "file exceeds maximum size of 4 bytes");
+
+        // 2. Directory (and symlink to directory) rejected with EISDIR.
+        let dir = tmp.path().join("dir");
+        fs::create_dir(&dir).unwrap();
+        match read_bounded_stream(&dir, 64) {
+            Err(SafeFsError::Io(e)) => assert_eq!(e.raw_os_error(), Some(libc::EISDIR)),
+            other => panic!("expected EISDIR for directory, got {other:?}"),
+        }
+        let dir_link = tmp.path().join("dir-link");
+        symlink(&dir, &dir_link).unwrap();
+        match read_bounded_stream(&dir_link, 64) {
+            Err(SafeFsError::Io(e)) => assert_eq!(e.raw_os_error(), Some(libc::EISDIR)),
+            other => panic!("expected EISDIR for symlinked directory, got {other:?}"),
+        }
+
+        // 3. FIFO within cap succeeds.
+        let fifo = tmp.path().join("body.fifo");
+        let c_fifo = to_c_path_bytes(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr().cast(), 0o600) }, 0);
+        let fifo_writer = fifo.clone();
+        let handle = std::thread::spawn(move || {
+            let mut f = OpenOptions::new().write(true).open(&fifo_writer).unwrap();
+            f.write_all(b"from named pipe\n").unwrap();
+        });
+        let data = read_bounded_stream(&fifo, 64).unwrap();
+        handle.join().unwrap();
+        assert_eq!(data, b"from named pipe\n");
+
+        // 4. FIFO exceeding cap returns TooLarge(cap).
+        let fifo2 = tmp.path().join("big.fifo");
+        let c_fifo2 = to_c_path_bytes(fifo2.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo2.as_ptr().cast(), 0o600) }, 0);
+        let fifo2_writer = fifo2.clone();
+        let handle2 = std::thread::spawn(move || {
+            if let Ok(mut f) = OpenOptions::new().write(true).open(&fifo2_writer) {
+                let _ = f.write_all(b"0123456789");
+            }
+        });
+        let err = read_bounded_stream(&fifo2, 5).unwrap_err();
+        let _ = handle2.join();
+        assert!(matches!(err, SafeFsError::TooLarge(5)));
+        assert_eq!(err.to_string(), "file exceeds maximum size of 5 bytes");
+
+        // 5. Missing path returns NotFound.
+        assert!(matches!(
+            read_bounded_stream(&tmp.path().join("missing"), 64),
+            Err(SafeFsError::NotFound)
         ));
     }
 }

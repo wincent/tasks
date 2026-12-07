@@ -126,15 +126,8 @@ fn parse_semver_component(s: &str) -> Option<u64> {
     s.parse::<u64>().ok()
 }
 
-fn fallback_version(pkg_version: &str) -> String {
-    let trimmed = pkg_version.trim();
-    if trimmed.is_empty() {
-        "(devel)".to_string()
-    } else if trimmed.starts_with('v') {
-        trimmed.to_string()
-    } else {
-        format!("v{trimmed}")
-    }
+fn fallback_version(_pkg_version: &str) -> String {
+    "(devel)".to_string()
 }
 
 fn derive_git_version(repo_dir: &Path) -> Option<String> {
@@ -144,7 +137,7 @@ fn derive_git_version(repo_dir: &Path) -> Option<String> {
     if let Some((major, minor, patch)) = highest_release_tag(&exact_tags) {
         let mut version = format!("v{major}.{minor}.{patch}");
         if dirty {
-            version.push_str("-dirty");
+            version.push_str("+dirty");
         }
         return Some(version);
     }
@@ -162,7 +155,7 @@ fn derive_git_version(repo_dir: &Path) -> Option<String> {
         None => format!("v0.0.0-{timestamp}-{short_sha}"),
     };
     if dirty {
-        version.push_str("-dirty");
+        version.push_str("+dirty");
     }
     Some(version)
 }

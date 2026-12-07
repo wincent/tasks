@@ -577,7 +577,7 @@ fn load_included_file(
         Err(SafeFsError::NotRegularFile) => {
             Err("cannot read non-regular Git configuration include".to_string())
         }
-        Err(SafeFsError::TooLarge) => {
+        Err(SafeFsError::TooLarge(_)) => {
             Err("cannot read oversized Git configuration include".to_string())
         }
         Err(_) => Err("cannot read ordinary Git configuration".to_string()),
@@ -676,6 +676,10 @@ fn gitdir_matches(
 fn slash_path(p: &Path) -> String {
     let cleaned = lexically_clean(p);
     cleaned.to_string_lossy().replace('\\', "/")
+}
+
+fn is_dev_null_path(path: &Path) -> bool {
+    lexically_clean(path) == Path::new("/dev/null")
 }
 
 pub fn lexically_clean(path: &Path) -> PathBuf {
@@ -814,7 +818,7 @@ pub fn load_system_and_global_records(env: &DiscoveryEnv) -> Result<Vec<ConfigRe
     }
     // 2. Global config (GIT_CONFIG_GLOBAL overrides both XDG and ~/.gitconfig)
     if let Some(ref g) = env.git_config_global {
-        if !g.as_os_str().is_empty() {
+        if !g.as_os_str().is_empty() && !is_dev_null_path(g) {
             file_records.extend(load_included_file(g, ConfigScope::Global, true)?);
         }
     } else {
@@ -1190,7 +1194,7 @@ pub fn open_fail_closed(
             .is_none_or(|p| !p.as_os_str().is_empty());
     perms.config.git = false;
     perms.config.user = match &env.git_config_global {
-        Some(g) => !g.as_os_str().is_empty(),
+        Some(g) => !g.as_os_str().is_empty() && !is_dev_null_path(g),
         None => env.home.is_some() || env.xdg_config_home.is_some(),
     };
     perms.config.env = false; // We already evaluated and injected env config safely above!
