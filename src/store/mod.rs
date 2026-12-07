@@ -1258,7 +1258,7 @@ impl<'a> TaskStore<'a> {
                 .map_err(|e| {
                     format!("open tasks worktree {}: {e}", self.worktree_path.display())
                 })?;
-            validate_index_format_file(&wt.repo.index_path())?;
+            validate_index_format_file(&wt.repo.index_path(), wt.repo.object_hash())?;
             let index = wt
                 .repo
                 .open_index()
@@ -1484,7 +1484,7 @@ impl<'a> TaskStore<'a> {
         if selected.is_empty() {
             return Ok(());
         }
-        validate_index_format_file(&wt.repo.index_path())?;
+        validate_index_format_file(&wt.repo.index_path(), wt.repo.object_hash())?;
         let index = wt
             .repo
             .open_index()
@@ -1672,7 +1672,7 @@ impl<'a> TaskStore<'a> {
         let scope_refs: Vec<&str> = scope_paths.iter().map(String::as_str).collect();
         let (changes, _) = status_and_index_audit(&wt, true, Some(&scope_refs))?;
 
-        validate_index_format_file(&wt.repo.index_path())?;
+        validate_index_format_file(&wt.repo.index_path(), wt.repo.object_hash())?;
         let index = wt
             .repo
             .open_index()
@@ -2163,7 +2163,7 @@ impl<'a> TaskStore<'a> {
                 ));
             }
             require_idle(&wt, None)?;
-            validate_index_format_file(&wt.repo.index_path())?;
+            validate_index_format_file(&wt.repo.index_path(), wt.repo.object_hash())?;
             let index = wt
                 .repo
                 .open_index()
@@ -2466,7 +2466,7 @@ impl<'a> TaskStore<'a> {
         deletes: &[&str],
         alias_rename: Option<(&RenameCheck<'_>, FileIdentity)>,
     ) -> Result<(), String> {
-        validate_index_format_file(&wt_opened.repo.index_path())?;
+        validate_index_format_file(&wt_opened.repo.index_path(), wt_opened.repo.object_hash())?;
         if let Some((ren, expected_src_id)) = alias_rename {
             let u = &upserts[0];
             install_alias_rename(

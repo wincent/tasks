@@ -29,8 +29,12 @@ use crate::worktrees::{ActorSignature, safe_filter_options_from_records};
 /// Validate raw Git index bytes: rejects unsupported versions (<2 or >4),
 /// split index (`link`), sparse index (`sdir`), malformed entries, and unknown
 /// extensions rather than silently dropping unknown state.
-pub fn validate_index_format_bytes(data: &[u8]) -> Result<(), String> {
-    if data.len() < 32 || &data[..4] != b"DIRC" {
+pub fn validate_index_format_bytes(
+    data: &[u8],
+    object_hash: gix::hash::Kind,
+) -> Result<(), String> {
+    let hash_len = object_hash.len_in_bytes();
+    if data.len() < 12 + hash_len || &data[..4] != b"DIRC" {
         return Err("invalid Git index header".to_string());
     }
     let version = u32::from_be_bytes(data[4..8].try_into().unwrap());
@@ -40,17 +44,23 @@ pub fn validate_index_format_bytes(data: &[u8]) -> Result<(), String> {
         ));
     }
     let count = u32::from_be_bytes(data[8..12].try_into().unwrap());
-    let end = data.len() - 20;
+    let end = data.len() - hash_len;
+    let flags_offset = 40 + hash_len;
+    let fixed_entry_len = flags_offset + 2;
     let mut offset = 12usize;
     let malformed = || "malformed Git index entries or extensions".to_string();
 
     for _ in 0..count {
         let start = offset;
-        if offset + 62 > end {
+        if offset + fixed_entry_len > end {
             return Err(malformed());
         }
-        let flags = u16::from_be_bytes(data[offset + 60..offset + 62].try_into().unwrap());
-        offset += 62;
+        let flags = u16::from_be_bytes(
+            data[offset + flags_offset..offset + fixed_entry_len]
+                .try_into()
+                .unwrap(),
+        );
+        offset += fixed_entry_len;
         if flags & 0x4000 != 0 {
             if version == 2 || offset + 2 > end {
                 return Err(malformed());
@@ -124,9 +134,9 @@ pub fn validate_index_format_bytes(data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn validate_index_format_file(path: &Path) -> Result<(), String> {
+pub fn validate_index_format_file(path: &Path, object_hash: gix::hash::Kind) -> Result<(), String> {
     match read_bounded_regular_file(path, true, 64 << 20) {
-        Ok((bytes, _)) => validate_index_format_bytes(&bytes),
+        Ok((bytes, _)) => validate_index_format_bytes(&bytes, object_hash),
         Err(SafeFsError::NotFound) => Ok(()),
         Err(e) => Err(format!("read Git index format: {e}")),
     }
@@ -867,9 +877,10 @@ fn parse_raw_commit_headers(raw: &[u8]) -> Result<(Vec<RawCommitHeader<'_>>, usi
     Err("malformed commit: missing header/body separator".to_string())
 }
 
-fn format_gpgsig_header(signature: &[u8], out: &mut Vec<u8>) {
+fn format_gpgsig_header(field_name: &[u8], signature: &[u8], out: &mut Vec<u8>) {
     let mut lines = signature.as_bstr().lines_with_terminator();
-    out.extend_from_slice(b"gpgsig ");
+    out.extend_from_slice(field_name);
+    out.push(b' ');
     if let Some(first) = lines.next() {
         out.extend_from_slice(first);
     }
@@ -882,9 +893,10 @@ fn format_gpgsig_header(signature: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-fn unfold_gpgsig_header(header_bytes: &[u8]) -> Result<Vec<u8>, String> {
+fn unfold_gpgsig_header(field_name: &[u8], header_bytes: &[u8]) -> Result<Vec<u8>, String> {
     let value = header_bytes
-        .strip_prefix(b"gpgsig ")
+        .strip_prefix(field_name)
+        .and_then(|rest| rest.strip_prefix(b" "))
         .ok_or_else(|| "malformed gpgsig header".to_string())?;
     let mut lines = value.as_bstr().lines_with_terminator();
     let first = lines
@@ -910,8 +922,9 @@ fn unfold_gpgsig_header(header_bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Write precisely the supplied unsigned commit payload with a `gpgsig` header
-/// spliced directly onto the raw commit bytes before the blank-line body separator.
+/// Write precisely the supplied unsigned commit payload with the repository's
+/// signature header (`gpgsig` for SHA-1, `gpgsig-sha256` for SHA-256) spliced
+/// directly onto the raw commit bytes before the blank-line body separator.
 pub fn write_signed_commit(
     opened: &OpenedRepository,
     payload: &[u8],
@@ -933,21 +946,26 @@ pub fn write_signed_commit(
             "parse commit payload: missing required tree/author/committer headers".to_string(),
         );
     }
-    if headers.iter().any(|h| h.name == b"gpgsig") {
+    if headers
+        .iter()
+        .any(|h| h.name == b"gpgsig" || h.name == b"gpgsig-sha256")
+    {
         return Err("commit payload already contains a gpgsig header".to_string());
     }
 
-    let mut signed = Vec::with_capacity(payload.len() + signature.len() + 32);
+    let sig_field = gix::objs::commit::signature_field_name(opened.repo.object_hash());
+    let mut signed = Vec::with_capacity(payload.len() + signature.len() + sig_field.len() + 32);
     signed.extend_from_slice(&payload[..header_end]);
-    format_gpgsig_header(signature, &mut signed);
+    format_gpgsig_header(sig_field.as_bytes(), signature, &mut signed);
     signed.extend_from_slice(&payload[header_end..]);
 
     ObjWrite::write_buf(&opened.repo, gix::objs::Kind::Commit, &signed)
         .map_err(|e| format!("write signed commit: {e}"))
 }
 
-/// Extract the single `gpgsig` signature and exact signed payload bytes directly
-/// from the raw commit bytes without re-serializing headers or timestamps.
+/// Extract the single signature header (`gpgsig` for SHA-1, `gpgsig-sha256` for
+/// SHA-256) and exact signed payload bytes directly from the raw commit bytes
+/// without re-serializing headers or timestamps.
 pub fn extract_commit_signature(
     opened: &OpenedRepository,
     commit_id: gix::ObjectId,
@@ -962,15 +980,16 @@ pub fn extract_commit_signature(
     let raw = &obj.data;
     let (headers, _header_end) =
         parse_raw_commit_headers(raw).map_err(|e| format!("parse commit {commit_id}: {e}"))?;
-    let mut gpgsig_headers = headers.iter().filter(|h| h.name == b"gpgsig");
+    let sig_field = gix::objs::commit::signature_field_name(opened.repo.object_hash());
+    let mut gpgsig_headers = headers.iter().filter(|h| h.name == sig_field.as_bytes());
     let Some(sig_hdr) = gpgsig_headers.next() else {
         return Err("commit is not signed".to_string());
     };
     if gpgsig_headers.next().is_some() {
-        return Err("commit contains multiple gpgsig headers".to_string());
+        return Err(format!("commit contains multiple {sig_field} headers"));
     }
 
-    let sig = unfold_gpgsig_header(&raw[sig_hdr.start..sig_hdr.end])?;
+    let sig = unfold_gpgsig_header(sig_field.as_bytes(), &raw[sig_hdr.start..sig_hdr.end])?;
     let mut payload = Vec::with_capacity(raw.len() - (sig_hdr.end - sig_hdr.start));
     payload.extend_from_slice(&raw[..sig_hdr.start]);
     payload.extend_from_slice(&raw[sig_hdr.end..]);

@@ -16,7 +16,7 @@ Implement `tasks` in Rust (edition 2024) backed by `gitoxide` (`gix`), shipping 
 
 ### Replace libgit2 and C hot paths with `gix`
 
-- Use `gix` with `default-features = false` and only the features `tasks` requires (`sha1`, `basic`, `merge`, `worktree-mutation`, `excludes`, `attributes`, `status`, `encoding-western`, `encoding-legacy`, `encoding-asian`).
+- Use `gix` with `default-features = false` and only the features `tasks` requires (`sha1`, `sha256`, `basic`, `merge`, `worktree-mutation`, `excludes`, `attributes`, `status`, `encoding-western`, `encoding-legacy`, `encoding-asian`).
 - Replace the C hot-path layer ([ADR-0012](0012-in-process-libgit2-and-c-hot-paths.md)) with ordinary in-process Rust using `gix` plumbing (`TreeRefIter`, `enable_object_memory()`, `gix::worktree::sparse::apply_patterns`, `gix_filter::Pipeline`, `gix_merge::tree`, `gix_ref` transactions, and `gix_object::Commit`).
 - Replace custom `working-tree-encoding` and macOS `iconv` locking with `gix-filter` and `gix-encoding` (pure-Rust Git/`iconv` mappings), explicitly setting `UnknownEncoding::Fail` so unknown encodings fail closed.
 
@@ -27,11 +27,11 @@ Implement `tasks` in Rust (edition 2024) backed by `gitoxide` (`gix`), shipping 
 
 ### Preserve fail-closed security, crash-safety, and test isolation invariants
 
-- Keep the [ADR-0008](0008-security-trust-boundaries.md) fail-closed boundaries where `gix` defaults differ from `tasks` policy: pre-open ownership and `safe.bareRepository` validation (`src/discovery.rs`), `O_NOFOLLOW | O_NONBLOCK` bounded regular-file primitives (`src/safe_fs.rs`), bounded in-memory config include evaluation with error redaction and `GIT_CONFIG_PARAMETERS` parsing, external merge-driver and clean/smudge-filter refusal (`drivers: Vec::new()` plus attribute preflight), fail-closed unreadable-directory pre-walks (`src/inspect.rs`), exact-case APFS reference verification, and index format validation (`src/transactions.rs`).
+- Keep the [ADR-0008](0008-security-trust-boundaries.md) fail-closed boundaries where `gix` defaults differ from `tasks` policy: pre-open ownership, `safe.bareRepository`, and repository format/extension validation (`src/discovery.rs`, supporting SHA-1 and SHA-256 with `files`-based refs while rejecting `extensions.refStorage = reftable` and unknown v1 extensions fail-closed), `O_NOFOLLOW | O_NONBLOCK` bounded regular-file primitives (`src/safe_fs.rs`), bounded in-memory config include evaluation with error redaction and `GIT_CONFIG_PARAMETERS` parsing, external merge-driver and clean/smudge-filter refusal (`drivers: Vec::new()` plus attribute preflight), fail-closed unreadable-directory pre-walks (`src/inspect.rs`), exact-case APFS reference verification, and hash-aware index format validation (`src/transactions.rs`).
 - Keep [ADR-0010](0010-crash-safety-and-batched-durability.md) permanent-inode `flock` locks (`state::StateLock`), atomic write + `fsync` + directory sync (`state::atomic_write` and `state::DurableBatch`), and [ADR-0011](0011-test-suite-architecture-and-isolation.md) environment/config isolation via explicit `DiscoveryEnv`, `SignatureEnv`, and `CliContext` structs without mutating process-global env vars.
 
 ## Consequences
 
 `tasks` builds and distributes as a self-contained binary (~7 MB stripped) requiring only standard OS system libraries (`libSystem` on macOS, `libc` on Linux), with zero cgo/C code and faster cold-start CLI execution. Release packaging no longer needs `libgit2-dev`, `pkg-config`, or Homebrew `libgit2`.
 
-The trade-offs are accepting a statically linked Cargo crate graph (~118 host crates, dominated by 53 `gix-*` workspace crates), absorbing upstream pre-1.0 `gix` API churn when upgrading for security or bug fixes, and maintaining explicit Rust wrappers where `gix` defaults are more permissive than `tasks`'s ADR-0008 trust boundaries.
+The trade-offs are accepting a statically linked Cargo crate graph (~125 host crates, dominated by 53 `gix-*` workspace crates), absorbing upstream pre-1.0 `gix` API churn when upgrading for security or bug fixes, waiting on upstream `gix` for reftable reference storage (`gix` 0.91.0 hardcodes `gix_ref::file::Store`), and maintaining explicit Rust wrappers where `gix` defaults are more permissive than `tasks`'s ADR-0008 trust boundaries.

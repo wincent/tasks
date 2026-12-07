@@ -255,7 +255,8 @@ pub fn merge_clean_into_index(
         .detach();
 
     // Validate index format before opening so split/sparse/unknown extensions fail closed.
-    validate_index_format_file(&opened.repo.index_path()).map_err(SparseMergeError::Other)?;
+    validate_index_format_file(&opened.repo.index_path(), opened.repo.object_hash())
+        .map_err(SparseMergeError::Other)?;
     // Load fresh on-disk index (exact-case byte-ordered in gix!).
     let current_index = opened
         .repo
@@ -452,7 +453,8 @@ pub fn sparse_checkout_trees(
         .work_dir
         .as_deref()
         .ok_or_else(|| SparseMergeError::Other("checkout requires a worktree".to_string()))?;
-    validate_index_format_file(&opened.repo.index_path()).map_err(SparseMergeError::Other)?;
+    validate_index_format_file(&opened.repo.index_path(), opened.repo.object_hash())
+        .map_err(SparseMergeError::Other)?;
     let current_index = opened
         .repo
         .open_index()
@@ -1068,7 +1070,8 @@ fn apply_sparse_plan(
     current_index: &gix::index::State,
     plan: &SparsePlan,
 ) -> Result<(), SparseMergeError> {
-    validate_index_format_file(&opened.repo.index_path()).map_err(SparseMergeError::Other)?;
+    validate_index_format_file(&opened.repo.index_path(), opened.repo.object_hash())
+        .map_err(SparseMergeError::Other)?;
     let after_map = index_to_map(after_index);
     let filemode = last_bool(&opened.effective_records, "core.filemode", true)
         .map_err(SparseMergeError::Other)?;
