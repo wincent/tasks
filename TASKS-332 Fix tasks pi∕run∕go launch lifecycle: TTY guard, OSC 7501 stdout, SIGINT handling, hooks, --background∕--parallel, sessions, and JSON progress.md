@@ -1,6 +1,6 @@
 # TASKS-332: Fix tasks pi/run/go launch lifecycle: TTY guard, OSC 7501 stdout, SIGINT handling, hooks, --background/--parallel, sessions, and JSON progress
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
