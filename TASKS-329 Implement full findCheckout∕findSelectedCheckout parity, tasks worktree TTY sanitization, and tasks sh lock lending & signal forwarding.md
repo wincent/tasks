@@ -1,6 +1,6 @@
 # TASKS-329: Implement full findCheckout/findSelectedCheckout parity, tasks worktree TTY sanitization, and tasks sh lock lending & signal forwarding
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -28,3 +28,7 @@ Bring shared checkout resolution (`find_task_worktree` / `--worktree` validation
 
 - Run `bin/test`, `bin/vet`, and `bin/check-format`.
 - Add integration tests covering primary checkout detection, ambiguous checkouts with & without `claim-N.json`, switched/invalid saved checkouts, corrupt `HEAD`/missing `.git` fail-closed errors, `worktree` TTY ANSI/BEL stripping, `sh --worktree` rejection of arbitrary/wrong-task/primary/nonexistent paths, `sh` shared lock survival across `SIGKILL` and background child, `sh` `SIGTERM` forwarding to child, and `ENOEXEC` / signal name formatting.
+
+## Merged (2026-12-07T12:03:54Z)
+
+Merged into `rust` at `ae26e04f85354bf504e83544bb451c786838081a`.
