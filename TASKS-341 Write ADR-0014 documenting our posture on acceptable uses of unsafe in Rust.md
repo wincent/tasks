@@ -1,6 +1,6 @@
 # TASKS-341: Write ADR-0014 documenting our posture on acceptable uses of unsafe in Rust
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
