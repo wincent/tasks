@@ -1,6 +1,6 @@
 # TASKS-333: Fix tasks status partial-error reporting and status --watch preflight order
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
@@ -20,3 +20,7 @@ Fix partial-error handling and `--watch` preflight ordering in `tasks status` (`
 
 - Run `bin/test`, `bin/vet`, and `bin/check-format`.
 - Add integration tests covering corrupt `claim-<N>.json` alongside valid active/blocked tasks and `merge.lock` (both text and `--json`), unrecognized task filename partial errors, and piped `status --watch` outside a repo / in an uninitialized repo.
+
+## Merged (2026-12-07T13:10:47Z)
+
+Merged into `rust` at `e38c04c1c7ead7f0d1a21ca70f4c629e3a6fe383`.
