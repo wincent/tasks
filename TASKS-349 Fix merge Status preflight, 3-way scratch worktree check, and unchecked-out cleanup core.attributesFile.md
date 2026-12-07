@@ -1,6 +1,6 @@
 # TASKS-349: Fix merge Status preflight, 3-way scratch worktree check, and unchecked-out cleanup core.attributesFile
 
-Status: open
+Status: active
 Topic: rust
 
 ## Description
