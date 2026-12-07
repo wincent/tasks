@@ -1,6 +1,6 @@
 # TASKS-338: Replace manual libc::open and libc::flock with safe std::fs APIs in safe_fs, state, and inspect
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
