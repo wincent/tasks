@@ -1,3 +1,6 @@
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)]
 mod common;
 
 use std::fs;
@@ -7,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{PtyOptions, PtySize, open_pty, pty_stdio_all};
+use common::{ProcessGroupGuard, PtyOptions, PtySize, open_pty, pid_alive, pty_stdio_all};
 
 use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
 use tasks::state::{StateLock, repo_state_dir};
@@ -15,28 +18,6 @@ use tasks::store::TaskStore;
 use tempfile::TempDir;
 
 const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
-
-/// Kills tracked PIDs (and their process groups, since background runners and
-/// non-interactive `pi` workers call `setsid()`) on drop so test failures
-/// never leak background processes.
-struct ProcessGroupGuard(Vec<libc::pid_t>);
-
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        for &pid in &self.0 {
-            if pid > 0 {
-                // SAFETY: `pid > 0` was recorded from a process spawned by
-                // this test (in its own session via `setsid()`), and `kill`
-                // takes no pointer arguments; cleaning up both `-pid` and `pid`
-                // tears down any test process that survived a failed assertion.
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                    libc::kill(pid, libc::SIGKILL);
-                }
-            }
-        }
-    }
-}
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -267,11 +248,6 @@ fn wait_until<F: FnMut() -> bool>(timeout: Duration, desc: &str, mut pred: F) {
         std::thread::sleep(Duration::from_millis(25));
     }
     panic!("timed out after {timeout:?} waiting for {desc}");
-}
-
-fn pid_alive(pid: libc::pid_t) -> bool {
-    // SAFETY: Signal `0` probes process existence without delivering a signal.
-    unsafe { libc::kill(pid, 0) == 0 }
 }
 
 /// Covers foreground `tasks run`:
@@ -933,7 +909,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
         cap = cap_dir.display()
     ));
 
-    let mut guard = ProcessGroupGuard(Vec::new());
+    let mut guard = ProcessGroupGuard::new();
 
     // 1. `tasks run 1 --background --model fast --prompt "BG custom"` returns immediately
     //    even while mock `pi` is blocked on `gate_file`, and emits no OSC 7501.
@@ -970,7 +946,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
     );
     assert!(!out.contains("7501;") && !err.contains("7501;"));
     let pid1 = parse_bg_pid(&out);
-    guard.0.push(pid1);
+    guard.push(pid1);
 
     // Wait until detached runner reaches mock `pi` (args file created), proving it's running asynchronously.
     wait_until(
@@ -1002,7 +978,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
     let (code, out, err) = env.run_tasks(&["run", "2", "--background", "--no-merge"], &[]);
     assert_eq!(code, 0, "run --background --no-merge failed: {err}");
     let pid2 = parse_bg_pid(&out);
-    guard.0.push(pid2);
+    guard.push(pid2);
     wait_until(
         Duration::from_secs(15),
         "background --no-merge task 2 to finish",
@@ -1015,7 +991,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
     assert_eq!(code, 0, "run --background --parallel failed: {err}");
     let pids34 = parse_bg_pids(&out);
     assert_eq!(pids34.len(), 2, "expected 2 detached PIDs, got: {out:?}");
-    guard.0.extend(&pids34);
+    guard.extend(pids34.iter().copied());
     wait_until(
         Duration::from_secs(15),
         "background parallel tasks 3 & 4 to merge and exit",
@@ -1079,7 +1055,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
         gate = gate_file.display()
     ));
 
-    let mut guard = ProcessGroupGuard(Vec::new());
+    let mut guard = ProcessGroupGuard::new();
     let start = Instant::now();
     let (code, out, err) = env.run_tasks(
         &[
@@ -1116,7 +1092,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
     );
     assert!(!out.contains("7501;") && !err.contains("7501;"));
     let pid = parse_bg_pid(&out);
-    guard.0.push(pid);
+    guard.push(pid);
 
     // Task already exists on `refs/heads/tasks` immediately after `tasks go --background` returns.
     let (list_code, list_out, _) = env.run_tasks(&["list", "all"], &[]);

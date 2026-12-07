@@ -1,3 +1,6 @@
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)]
 mod common;
 
 use std::fs;
@@ -8,7 +11,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 
-use common::{PtyOptions, PtySize, open_pty};
+use common::{PtyOptions, PtySize, open_pty, send_signal};
 use tempfile::TempDir;
 
 const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
@@ -403,9 +406,8 @@ exec sleep 10
             );
             thread::sleep(std::time::Duration::from_millis(10));
         }
-        // SAFETY: `child` is our direct unreaped child (`child.wait()` runs on
-        // the next line), so its PID cannot have been reused.
-        assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, sig_num) }, 0);
+        send_signal(child.id() as libc::pid_t, sig_num)
+            .unwrap_or_else(|err| panic!("send SIG{sig_name} to tasks show failed: {err}"));
 
         let status = child.wait().expect("wait tasks show");
         let stdout = stdout_thread.join().expect("join stdout");

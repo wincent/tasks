@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 use std::fs;
 use std::io::{Cursor, Write};
 use std::os::unix::fs::symlink;

@@ -1,3 +1,6 @@
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)]
 mod common;
 
 use std::fs;
@@ -9,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{PtyOptions, PtySize, open_pty};
+use common::{PtyOptions, PtySize, open_pty, pid_alive, send_signal};
 
 use tasks::cli::workflow::{
     TaskSessionRecord, checkout_use_lock_path, find_checkout, write_task_session,
@@ -845,11 +848,7 @@ fn test_sh_shared_lock_survives_sigkill_and_background_child() {
     assert_eq!(ready, "ready\n");
 
     // Kill `tasks sh` itself with SIGKILL.
-    // SAFETY: `child` is our direct unreaped child process (`child.wait()`
-    // runs on the next line), so its PID cannot have been reused.
-    unsafe {
-        libc::kill(child.id() as libc::pid_t, libc::SIGKILL);
-    }
+    send_signal(child.id() as libc::pid_t, libc::SIGKILL).expect("send SIGKILL to tasks sh");
     let status = child.wait().unwrap();
     assert_eq!(status.signal(), Some(libc::SIGKILL));
 
@@ -921,11 +920,7 @@ fn test_sh_shared_lock_survives_sigkill_and_background_child() {
     assert!(wt1_canon.exists());
 
     // Kill the background grandchild; cleanup should now remove the worktree.
-    // SAFETY: `bg_pid > 0` was just recorded by this test's `sleep 60`
-    // grandchild and is currently alive holding the checkout-use lock.
-    unsafe {
-        libc::kill(bg_pid, libc::SIGKILL);
-    }
+    let _ = send_signal(bg_pid, libc::SIGKILL);
     let lock = StateLock::acquire_with_timeout(&lease_path, Duration::from_secs(5))
         .expect("lease should release once background grandchild dies");
     drop(lock);
@@ -982,11 +977,7 @@ fn test_sh_sigterm_forwarding_escalation_and_parent_wifsignaled() {
     assert_eq!(ready, "ready\n");
 
     let start = Instant::now();
-    // SAFETY: `child` is our direct unreaped child process (`child.wait()`
-    // runs on the next line), so its PID cannot have been reused.
-    unsafe {
-        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
-    }
+    send_signal(child.id() as libc::pid_t, libc::SIGTERM).expect("send SIGTERM to tasks sh");
     let status = child.wait().unwrap();
     assert_eq!(
         status.signal(),
@@ -1031,11 +1022,7 @@ fn test_sh_sigterm_forwarding_escalation_and_parent_wifsignaled() {
     assert_eq!(ready2, "ready\n");
 
     let start2 = Instant::now();
-    // SAFETY: `child2` is our direct unreaped child process (`child2.wait()`
-    // runs on the next line), so its PID cannot have been reused.
-    unsafe {
-        libc::kill(child2.id() as libc::pid_t, libc::SIGTERM);
-    }
+    send_signal(child2.id() as libc::pid_t, libc::SIGTERM).expect("send SIGTERM to tasks sh");
     let status2 = child2.wait().unwrap();
     let elapsed2 = start2.elapsed();
     assert_eq!(
@@ -1052,9 +1039,7 @@ fn test_sh_sigterm_forwarding_escalation_and_parent_wifsignaled() {
         .trim()
         .parse()
         .unwrap();
-    // SAFETY: Signal `0` performs an existence check on `stubborn_pid` without
-    // delivering a signal.
-    let alive = unsafe { libc::kill(stubborn_pid, 0) == 0 };
+    let alive = pid_alive(stubborn_pid);
     assert!(
         !alive,
         "stubborn child {stubborn_pid} should be dead after SIGKILL"
