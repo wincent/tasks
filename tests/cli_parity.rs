@@ -168,7 +168,14 @@ fn test_init_on_empty_orphan_tasks_branch_without_tasks_yml() {
     // 1. `tasks init` succeeds without `--prefix` even though `.tasks.yml` is not yet committed.
     let (code, out, err) = invoke(&repo_dir, &["init"], CliOpts::non_tty(tmp.path()));
     assert_eq!(code, 0, "tasks init on empty orphan failed: {err}");
-    assert!(out.contains("Initialized tasks at"), "got: {out}");
+    assert_eq!(
+        out.trim(),
+        fs::canonicalize(repo_dir.join("tasks"))
+            .unwrap()
+            .display()
+            .to_string(),
+        "got: {out}"
+    );
     assert!(repo_dir.join("tasks").is_dir());
     assert!(repo_dir.join("tasks/.git").is_file());
 
@@ -1020,24 +1027,27 @@ fn test_go_validates_topic_and_reference_title_before_commit() {
     );
     assert_eq!(code, 0, "{err}");
 
-    for (args, expected_err) in [
+    for (args, expected_code, expected_err) in [
         (
             &["go", "Valid title", "--topic", "bad..topic"][..],
-            "invalid topic",
+            2,
+            "--topic requires a local implementation branch name",
         ),
         (
             &["go", "Valid title", "--topic", "refs/heads/main"][..],
-            "invalid topic",
+            2,
+            "--topic requires a local implementation branch name",
         ),
         (
             &["go", "Valid title", "--topic", "task/go-1"][..],
+            2,
             "reserved task/",
         ),
-        (&["go", "42"][..], "use `tasks run 42`"),
-        (&["go", "GO-42"][..], "use `tasks run 42`"),
+        (&["go", "42"][..], 1, "use `tasks run 42`"),
+        (&["go", "GO-42"][..], 1, "use `tasks run 42`"),
     ] {
         let (code, _, err) = invoke(&repo_dir, args, CliOpts::non_tty(tmp.path()));
-        assert_eq!(code, 1, "expected failure for {args:?}");
+        assert_eq!(code, expected_code, "expected failure for {args:?}");
         assert!(
             err.contains(expected_err),
             "for {args:?} expected {expected_err:?}, got: {err:?}"

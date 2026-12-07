@@ -27,16 +27,16 @@ use crate::terminal::{self, Presentation, ProgramStatus};
 use crate::transactions::SignatureEnv;
 
 use args::{
-    ParsedArgs, closest_command, find_command, format_command_help, format_general_help,
-    parse_command_args,
+    AutoCorrect, DETACHED_COMMAND_NAME, ParsedArgs, closest_command, find_command,
+    format_command_help, format_general_help, parse_command_args_with_correction,
 };
 use workflow::{
     HomeAbbreviator, PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions, WatchError,
     WorkflowError, apply_cleanup, build_status_report, checkout_use_lock_path,
     describe_task_activity, edit_in_editor, find_cleanup_candidates, find_executable_in_path,
-    find_task_worktree, launch_background_run, launch_parallel_runs, launch_pi,
-    merge_task_with_presentation, remove_editor_draft, render_status_report, task_branch_number,
-    watch_status_interactive,
+    find_task_worktree, launch_detached_background, launch_parallel_runs, launch_pi,
+    merge_task_with_presentation, remove_editor_draft, render_status_report, run_detached_command,
+    task_branch_number, watch_status_interactive,
 };
 
 pub const fn resolve_version<'a>(
@@ -198,31 +198,47 @@ pub fn run_cli(argv: &[String], ctx: &mut CliContext<'_>) -> i32 {
         return 0;
     }
 
-    let Some(spec) = find_command(first) else {
-        if let Some(closest) = closest_command(first) {
-            let _ = writeln!(
-                ctx.stderr,
-                "tasks: subcommand `{}` does not exist; did you mean `{}`?",
-                terminal::plain(first),
-                closest.name
-            );
-        } else {
-            let _ = writeln!(
-                ctx.stderr,
-                "tasks: unknown command: {}",
-                terminal::plain(first)
-            );
+    let (spec, corrected_from) = match find_command(first) {
+        Some(s) => (s, None),
+        None => {
+            if let Some(closest) = closest_command(first) {
+                if closest.auto_correct == AutoCorrect::Never {
+                    let _ = writeln!(
+                        ctx.stderr,
+                        "tasks: subcommand `{}` does not exist; did you mean `{}`?",
+                        terminal::plain(first),
+                        closest.name
+                    );
+                    return 2;
+                }
+                (closest, Some(first))
+            } else {
+                let _ = writeln!(
+                    ctx.stderr,
+                    "tasks: unknown command: {}",
+                    terminal::plain(first)
+                );
+                return 2;
+            }
         }
-        return 2;
     };
 
-    let parsed = match parse_command_args(spec, &argv[1..]) {
+    let parsed = match parse_command_args_with_correction(spec, &argv[1..], corrected_from) {
         Ok(p) => p,
         Err(e) => {
             let _ = writeln!(ctx.stderr, "tasks: {}", terminal::plain(&e));
             return 2;
         }
     };
+
+    if let Some(from) = corrected_from {
+        let _ = writeln!(
+            ctx.stderr,
+            "warning: subcommand `{}` does not exist; using `{}` instead.",
+            terminal::plain(from),
+            spec.name
+        );
+    }
 
     if parsed.help {
         let _ = write!(ctx.stdout, "{}", format_command_help(spec));
@@ -280,6 +296,7 @@ fn dispatch(name: &str, args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(
         "pi" => cmd_pi_or_run(args, ctx, true),
         "run" => cmd_pi_or_run(args, ctx, false),
         "go" => cmd_go(args, ctx),
+        DETACHED_COMMAND_NAME => cmd_run_detached(args, ctx),
         _ => dispatch_command(name, args, ctx).map_err(CommandError::Message),
     }
 }
@@ -493,12 +510,24 @@ fn cmd_init(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
     let opened = open_repo(ctx)?;
     if reference_exact(&opened, crate::store::BRANCH).is_ok() {
         let wt_path = TaskStore::ensure_checkout(&opened, &ctx.env)?;
-        let _ = writeln!(ctx.stdout, "Initialized tasks at {}", wt_path.display());
+        let disp = wt_path.display().to_string();
+        let _ = writeln!(ctx.stdout, "{}", ctx.stdout_presentation().inline(&disp));
         return Ok(());
     }
-    let prefix = args.value("--prefix").ok_or_else(|| {
-        "tasks branch is missing; pass --prefix YOURPREFIX (or commit .tasks.yml on orphan refs/heads/tasks)".to_string()
-    })?;
+    let Some(prefix) = args.value("--prefix") else {
+        return Err(concat!(
+            "local refs/heads/tasks is missing; task initialization never probes or fetches remotes and never creates independent history automatically.\n",
+            "For existing shared history, use your normal Git/OpenSSH configuration from this repository (replace REMOTE with your chosen remote):\n\n",
+            "    git fetch REMOTE refs/heads/tasks:refs/heads/tasks\n\n",
+            "Then run `tasks init`. Do not create independent history when shared tasks already exist.\n",
+            "Only for an intentionally new independent task history, explicitly create an empty orphan commit without changing your checkout or index:\n\n",
+            "    tree=$(git hash-object -w -t tree --stdin </dev/null) &&\n",
+            "    commit=$(git commit-tree \"$tree\" -m \"chore: initialize task store\") &&\n",
+            "    git update-ref refs/heads/tasks \"$commit\" \"\"\n\n",
+            "Then run `tasks init`. The empty expected old value prevents replacing an existing local branch."
+        )
+        .to_string());
+    };
     let store = TaskStore::init(
         &opened,
         &ctx.env,
@@ -749,10 +778,22 @@ fn cmd_show(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandEr
         tasks
             .into_iter()
             .last()
-            .ok_or_else(|| "no active tasks found".to_string())?
+            .ok_or_else(|| "no tasks in the shared store".to_string())?
     };
 
-    render_markdown(&task.content, args.flag("--raw"), ctx)
+    let raw_mode = args.flag("--raw");
+    let content = if task.archived {
+        let notice = format!("{} is archived.", task.id());
+        if raw_mode {
+            let _ = writeln!(ctx.stderr, "{notice}");
+            task.content
+        } else {
+            format!("> {notice}\n\n{}", task.content)
+        }
+    } else {
+        task.content
+    };
+    render_markdown(&content, raw_mode, ctx)
 }
 
 fn cmd_check(ctx: &mut CliContext<'_>) -> Result<(), String> {
@@ -782,16 +823,27 @@ fn cmd_create(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String>
     let body = match read_body_input(args, ctx.stdin.as_deref_mut())? {
         Some(b) => b,
         None => {
-            if ctx.stdout_is_tty {
-                let (edited, draft) = edit_in_editor("", "create")?;
-                remove_editor_draft(&draft);
-                if edited.trim().is_empty() {
-                    return Err("cancelled: empty task description".to_string());
-                }
-                edited
-            } else {
-                "None provided.".to_string()
+            if !ctx.stdin_is_tty || !ctx.stderr_is_tty {
+                return Err(
+                    "--body or --body-file is required outside an interactive terminal (use `--body-file -` for stdin)"
+                        .to_string(),
+                );
             }
+            if !ctx.stdout_is_tty {
+                let p = ctx.stderr_presentation();
+                let _ = writeln!(
+                    ctx.stderr,
+                    "{} {}\nWrite the description, then save and quit. Leave it empty to cancel.",
+                    p.paint("Creating task:", "1"),
+                    p.paint(title, "3"),
+                );
+            }
+            let (edited, draft) = edit_in_editor("", "create")?;
+            remove_editor_draft(&draft);
+            if edited.trim().is_empty() {
+                return Err("empty description; task creation cancelled".to_string());
+            }
+            edited
         }
     };
 
@@ -826,6 +878,14 @@ fn cmd_create(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String>
 }
 
 fn cmd_note(args: &ParsedArgs, ctx: &mut CliContext<'_>, is_close: bool) -> Result<(), String> {
+    let body_input = read_body_input(args, ctx.stdin.as_deref_mut())?;
+    if body_input.is_none() && (!ctx.stdin_is_tty || !ctx.stderr_is_tty) {
+        return Err(
+            "--body or --body-file is required outside an interactive terminal (use `--body-file -` for stdin)"
+                .to_string(),
+        );
+    }
+
     let opened = open_repo(ctx)?;
     let mut store = TaskStore::open(&opened, &ctx.env)?;
     let n = parse_task_arg(&args.positional[0], &store.config.prefix)?;
@@ -835,20 +895,22 @@ fn cmd_note(args: &ParsedArgs, ctx: &mut CliContext<'_>, is_close: bool) -> Resu
     let task = store.read(n)?;
     let id = task.id();
 
-    let note = match read_body_input(args, ctx.stdin.as_deref_mut())? {
+    let note = match body_input {
         Some(b) => b,
         None => {
-            if ctx.stdout_is_tty {
-                let (edited, draft) =
-                    edit_in_editor("", if is_close { "close" } else { "comment" })?;
-                remove_editor_draft(&draft);
-                if edited.trim().is_empty() && !is_close {
-                    return Err("cancelled: empty comment".to_string());
-                }
-                edited
-            } else {
-                String::new()
+            let p = ctx.stderr_presentation();
+            let _ = writeln!(
+                ctx.stderr,
+                "{}\nWrite the comment, then save and quit. Leave it empty to cancel.",
+                p.task(&id, &task.title, ": "),
+            );
+            let action_word = if is_close { "close" } else { "comment" };
+            let (edited, draft) = edit_in_editor("", action_word)?;
+            remove_editor_draft(&draft);
+            if edited.trim().is_empty() {
+                return Err(format!("empty comment; task {action_word} cancelled"));
             }
+            edited
         }
     };
 
@@ -909,12 +971,16 @@ fn cmd_edit(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
         }
         (content, final_title)
     } else {
-        if !ctx.stdout_is_tty {
-            return Err(
-                "interactive edit requires a terminal; pass --title, --body, or --body-file"
-                    .to_string(),
-            );
+        if !ctx.stdin_is_tty || !ctx.stderr_is_tty {
+            return Err("`tasks edit` requires an interactive terminal".to_string());
         }
+        let p = ctx.stderr_presentation();
+        let _ = writeln!(
+            ctx.stderr,
+            "{} {}. Save and quit to commit; leave unchanged to cancel.",
+            p.paint("Editing", "1"),
+            p.task(&id, &task.title, " "),
+        );
         let (edited, draft) = edit_in_editor(&task.content, &id.to_ascii_lowercase())?;
         if edited == task.content {
             remove_editor_draft(&draft);
@@ -1154,7 +1220,8 @@ fn cmd_worktree(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), Strin
     let opened = open_repo(ctx)?;
     let store = TaskStore::open(&opened, &ctx.env)?;
     let n = parse_task_arg(&args.positional[0], &store.config.prefix)?;
-    let id = format_id(&store.config.prefix, n);
+    let task = store.read(n)?;
+    let id = task.id();
     if let Some((_, wt_path)) = find_task_worktree(&opened, &ctx.env, &id)? {
         let rel = path_relative_to(&wt_path, &ctx.cwd);
         let _ = writeln!(ctx.stdout, "{}", rel.display());
@@ -1200,7 +1267,7 @@ fn cmd_sh(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
     } else {
         find_task_worktree(&opened, &ctx.env, &id)?
             .map(|(_, p)| p)
-            .ok_or_else(|| format!("no existing checkout found for {id}"))?
+            .ok_or_else(|| format!("no checkout for {id}"))?
     };
 
     match run_interactive_detailed(&args.passthrough, Some(&wt_path), &[]) {
@@ -1271,46 +1338,67 @@ fn cmd_status(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), Command
 fn cmd_tail(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
     let opened = open_repo(ctx)?;
     let store = TaskStore::open(&opened, &ctx.env)?;
+    let state_dir = repo_state_dir(&opened.common_dir);
     let n = if let Some(raw) = args.positional.first() {
         parse_task_arg(raw, &store.config.prefix)?
     } else {
-        let active: Vec<Task> = store
-            .scan(false, false)?
-            .into_iter()
-            .filter(|t| t.status == "active")
-            .collect();
-        if active.len() != 1 {
-            return Err("pass NUMBER to tail (no single active task found)".to_string());
+        let mut active: Vec<Task> = Vec::new();
+        for t in store.scan(false, false)? {
+            if describe_task_activity(&state_dir, &t, false)?.status == "active" {
+                active.push(t);
+            }
         }
-        active[0].number
+        match active.len() {
+            0 => return Err("no active tasks; use `tasks tail NUMBER`".to_string()),
+            1 => active[0].number,
+            _ => {
+                let ids: Vec<String> = active.iter().map(Task::id).collect();
+                return Err(format!(
+                    "multiple active tasks ({}); use `tasks tail NUMBER`",
+                    ids.join(", ")
+                ));
+            }
+        }
     };
-    let id = format_id(&store.config.prefix, n);
-    let state_dir = repo_state_dir(&opened.common_dir);
+    let task = store.read(n)?;
+    let id = task.id();
     let saved = workflow::read_task_session(&state_dir, n)?;
-    let (session_path, expected_id, wt_path) = if let Some(rec) = saved {
-        (
-            PathBuf::from(rec.session_file),
-            rec.session_id,
-            PathBuf::from(rec.worktree),
-        )
-    } else {
-        (
-            state_dir
-                .join("sessions")
-                .join(format!("{}.jsonl", id.to_ascii_lowercase())),
-            None,
-            find_task_worktree(&opened, &ctx.env, &id)?
-                .map(|(_, p)| p)
-                .unwrap_or_else(|| workflow::default_task_worktree_dir(&opened, &id)),
-        )
+    let Some(rec) = saved.filter(|r| !r.session_file.is_empty()) else {
+        return Err(format!("no saved Pi session for {id}"));
     };
+    let session_path = PathBuf::from(&rec.session_file);
+    let wt_path = if !rec.worktree.is_empty() {
+        PathBuf::from(&rec.worktree)
+    } else {
+        find_task_worktree(&opened, &ctx.env, &id)?
+            .map(|(_, p)| p)
+            .unwrap_or_else(|| workflow::default_task_worktree_dir(&opened, &id))
+    };
+    // Verify the session file can be opened before printing the header, or match Go's header-after-open order.
+    let _ = crate::safe_fs::open_regular_file(&session_path, true).map_err(|e| {
+        format!(
+            "open saved Pi session {}: {e}",
+            session_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+        )
+    })?;
+    let header = format!(
+        "{id}: {}\nFollowing {} (Ctrl-C stops the viewer)",
+        task.title,
+        session_path.display()
+    );
+    let _ = writeln!(ctx.stderr, "{}", terminal::plain(&header));
+    let _ = ctx.stderr.flush();
     let follow = !args.flag("--no-follow");
+    let styled = ctx.stdout_presentation().styled;
     tail_session_file(
         &session_path,
         &wt_path,
-        expected_id.as_deref(),
+        rec.session_id.as_deref(),
         ctx.stdout,
-        ctx.stdout_is_tty,
+        styled,
         follow,
         None,
     )
@@ -1368,20 +1456,24 @@ fn cmd_pi_or_run(
     for raw in &args.positional {
         numbers.push(parse_task_arg(raw, &store.config.prefix)?);
     }
+    let out_pres = ctx.stdout_presentation();
+    let err_pres = ctx.stderr_presentation();
     if !interactive && background {
-        let pid = launch_background_run(
+        launch_detached_background(
             &ctx.cwd,
+            &opened,
+            &store,
             &numbers,
             args.value("--model"),
             args.value("--prompt"),
+            custom_wt,
             no_merge,
             parallel,
+            ctx.stdout,
+            out_pres,
         )?;
-        let _ = writeln!(ctx.stdout, "Started background run (pid {pid})");
         return Ok(());
     }
-    let out_pres = ctx.stdout_presentation();
-    let err_pres = ctx.stderr_presentation();
     let mut prog_status = make_program_status(!interactive && terminal_status, ctx);
     if !interactive && parallel && numbers.len() > 1 {
         let interactive_watch =
@@ -1518,23 +1610,32 @@ fn cmd_go(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
         &format!("chore: create {id}"),
         &ctx.sig_env,
     )?;
+    let full_path = store.worktree_path.join(&filename);
+    let out_pres = ctx.stdout_presentation();
+    let err_pres = ctx.stderr_presentation();
+    out_pres.write_task_result(
+        ctx.stdout,
+        "Created",
+        &id,
+        title,
+        &full_path.display().to_string(),
+    );
     if args.flag("--background") {
-        let pid = launch_background_run(
+        launch_detached_background(
             &ctx.cwd,
+            &opened,
+            &store,
             &[n],
             args.value("--model"),
             args.value("--prompt"),
+            None,
             false,
             false,
-        )?;
-        let _ = writeln!(
             ctx.stdout,
-            "Created {id} and started background run (pid {pid})"
-        );
+            out_pres,
+        )?;
         return Ok(());
     }
-    let out_pres = ctx.stdout_presentation();
-    let err_pres = ctx.stderr_presentation();
     let mut prog_status = make_program_status(terminal_status, ctx);
     prog_status.working(ctx.stderr);
     let res = launch_pi(
@@ -1559,6 +1660,40 @@ fn cmd_go(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
     res
 }
 
+fn cmd_run_detached(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
+    let ready_fd: i32 = args
+        .value("--ready-fd")
+        .ok_or_else(|| CommandError::Message("--ready-fd is required".to_string()))?
+        .parse()
+        .map_err(|_| CommandError::Message("invalid --ready-fd value".to_string()))?;
+    if ready_fd < 3 {
+        return Err(CommandError::Message(format!(
+            "invalid --ready-fd value: {ready_fd}"
+        )));
+    }
+    let user_cfg = load_user_config(ctx.xdg_config_home.as_deref(), ctx.env.home.as_deref())?;
+    let opened = open_repo(ctx)?;
+    let mut store = TaskStore::open(&opened, &ctx.env)?;
+    let mut numbers = Vec::with_capacity(args.positional.len());
+    for raw in &args.positional {
+        numbers.push(parse_task_arg(raw, &store.config.prefix)?);
+    }
+    run_detached_command(
+        &opened,
+        &ctx.env,
+        &mut store,
+        &user_cfg,
+        ready_fd,
+        &numbers,
+        args.value("--model"),
+        args.value("--prompt"),
+        args.value("--worktree").map(Path::new),
+        args.flag("--no-merge"),
+        &ctx.sig_env,
+    )
+    .map_err(CommandError::from)
+}
+
 fn cmd_cleanup(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
     let opened = open_repo(ctx)?;
     let store = TaskStore::open(&opened, &ctx.env)?;
@@ -1577,15 +1712,31 @@ fn cmd_cleanup(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String
             ctx.stdout,
         );
     }
+    let p = ctx.stdout_presentation();
+    let mut preview_removals = 0usize;
     for c in &candidates {
         if let Some((_, ref wt)) = c.worktree {
-            let _ = writeln!(ctx.stdout, "{}\t{}\t{}", c.id, c.branch, wt.display());
-        } else {
-            let _ = writeln!(ctx.stdout, "{}\t{}", c.id, c.branch);
+            let disp = wt.display().to_string();
+            let _ = writeln!(ctx.stdout, "Would remove {}", p.inline(&disp));
+            preview_removals += 1;
         }
     }
-    if !candidates.is_empty() {
-        let _ = writeln!(ctx.stderr, "Run `tasks cleanup --apply` to remove these.");
+    for c in &candidates {
+        let short = c.branch.strip_prefix("refs/heads/").unwrap_or(&c.branch);
+        let label = format!("branch {short}");
+        let _ = writeln!(ctx.stdout, "Would remove {}", p.inline(&label));
+        preview_removals += 1;
+    }
+    if preview_removals > 0 && ctx.stderr_is_tty {
+        let removal = if preview_removals > 1 {
+            "removals"
+        } else {
+            "removal"
+        };
+        let _ = writeln!(
+            ctx.stderr,
+            "Run `tasks cleanup --apply` to perform {removal}."
+        );
     }
     Ok(())
 }

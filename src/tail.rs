@@ -503,70 +503,191 @@ fn parse_timestamp(val: Option<&Value>) -> Option<SystemTime> {
 // Entry rendering & follow
 // ---------------------------------------------------------------------------
 
-pub fn render_entry(val: &Value, color: bool) -> Option<String> {
-    let obj = val.as_object()?;
-    if obj.get("display").and_then(Value::as_bool) == Some(false) {
-        return None;
-    }
-    let paint = |text: &str, code: &str| -> String {
-        if color {
-            format!("\x1b[{code}m{text}\x1b[0m")
-        } else {
-            text.to_owned()
-        }
+fn safe_text(s: &str) -> String {
+    let cleaned = if s.as_bytes().contains(&0x1b) || s.contains('\u{9b}') {
+        terminal::plain(s)
+    } else {
+        s.to_owned()
     };
-    let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
-    match kind {
-        "session" => {
-            let id = obj.get("id").and_then(Value::as_str).unwrap_or("?");
-            Some(format!(
-                "{} {}",
-                paint("[session]", "1;35"),
-                terminal::plain(id)
-            ))
-        }
-        "model_change" => {
-            let m = obj.get("modelId").and_then(Value::as_str).unwrap_or("?");
-            Some(format!("{} {}", paint("[model]", "35"), terminal::plain(m)))
-        }
-        "compaction" => Some(paint("[compaction]", "2")),
-        "message" => {
-            let msg = obj.get("message")?.as_object()?;
-            let role = msg.get("role").and_then(Value::as_str).unwrap_or("message");
-            let label = match role {
-                "user" => paint("[user]", "1;34"),
-                "assistant" => paint("[assistant]", "1;32"),
-                "toolResult" => {
-                    let name = terminal::plain(
-                        msg.get("toolName")
-                            .and_then(Value::as_str)
-                            .unwrap_or("tool"),
-                    );
-                    let is_err = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
-                    paint(
-                        &format!("[tool:{name}]"),
-                        if is_err { "1;31" } else { "33" },
-                    )
-                }
-                other => paint(&format!("[{}]", terminal::plain(other)), "2"),
-            };
-            let body = render_content(msg.get("content"), color);
-            if body.is_empty() {
-                None
-            } else {
-                Some(format!("{label} {body}"))
-            }
-        }
-        _ => None,
+    cleaned
+        .chars()
+        .filter(|&c| {
+            c == '\n' || c == '\t' || ((c as u32) >= 32 && ((c as u32) < 127 || (c as u32) > 159))
+        })
+        .collect()
+}
+
+fn value_to_safe(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => safe_text(s),
+        Some(other) => safe_text(&other.to_string()),
     }
 }
 
-fn render_content(content: Option<&Value>, color: bool) -> String {
+fn value_or_fallback(obj: &serde_json::Map<String, Value>, key: &str, fallback: &str) -> String {
+    match obj.get(key) {
+        Some(v) if !v.is_null() => value_to_safe(Some(v)),
+        _ => fallback.to_owned(),
+    }
+}
+
+fn json_truth(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Number(n)) => n.as_f64().is_none_or(|f| f != 0.0),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+    }
+}
+
+fn displayed(obj: &serde_json::Map<String, Value>) -> bool {
+    match obj.get("display") {
+        None => true,
+        Some(v) => json_truth(Some(v)),
+    }
+}
+
+fn paint_safe(text: &str, code: &str, color: bool) -> String {
+    if color {
+        format!("\x1b[{code}m{text}\x1b[0m")
+    } else {
+        text.to_owned()
+    }
+}
+
+fn paint_heading(label: &str, code: &str, color: bool) -> String {
+    paint_safe(&format!("[{}]", safe_text(label)), code, color)
+}
+
+fn is_markdown_heading(line: &str) -> bool {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes) && line.as_bytes().get(hashes) == Some(&b' ')
+}
+
+fn highlight_markdown_inline(line: &str, color: bool) -> String {
+    if !color {
+        return line.to_owned();
+    }
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            if let Some(end) = line[i + 1..].find('`') {
+                if end > 0 {
+                    let span = &line[i..=i + 1 + end];
+                    out.push_str(&paint_safe(span, "36", true));
+                    i += 2 + end;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'*') {
+            if let Some(end) = line[i + 2..].find("**") {
+                if end > 0 && !line[i + 2..i + 2 + end].contains('*') {
+                    let span = &line[i..i + 4 + end];
+                    out.push_str(&paint_safe(span, "1", true));
+                    i += 4 + end;
+                    continue;
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn render_markdown_text(v: Option<&Value>, color: bool) -> String {
+    let text = value_to_safe(v);
+    if !color {
+        return text;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut fenced = false;
+    for line in text.split('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+            lines.push(paint_safe(line, "2", true));
+        } else if fenced {
+            lines.push(paint_safe(line, "36", true));
+        } else if is_markdown_heading(line) {
+            lines.push(paint_safe(line, "1;36", true));
+        } else {
+            lines.push(highlight_markdown_inline(line, true));
+        }
+    }
+    lines.join("\n")
+}
+
+fn render_tool_block(block: &serde_json::Map<String, Value>, color: bool) -> String {
+    let name = value_or_fallback(block, "name", "?");
+    let mut detail = String::new();
+    match block.get("arguments") {
+        Some(Value::Object(args)) => {
+            for key in [
+                "command",
+                "path",
+                "file_path",
+                "query",
+                "url",
+                "task",
+                "description",
+                "code",
+            ] {
+                let text = value_to_safe(args.get(key));
+                if !text.is_empty() {
+                    detail = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    break;
+                }
+            }
+            if let Some(Value::Array(edits)) = args.get("edits") {
+                detail.push_str(&format!(" ({} edits)", edits.len()));
+            }
+            if detail.is_empty() && !args.is_empty() {
+                let mut keys: Vec<String> = args.keys().map(|k| safe_text(k)).collect();
+                keys.sort();
+                detail = keys.join(", ");
+            }
+        }
+        Some(Value::Null) | None => {}
+        Some(other) => {
+            detail = value_to_safe(Some(other))
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+    }
+    let chars: Vec<char> = detail.chars().collect();
+    if chars.len() > 160 {
+        detail = chars[..159].iter().collect();
+        detail.push('…');
+    }
+    let label = if detail.is_empty() {
+        format!("tool {name}")
+    } else {
+        format!("tool {name} → {detail}")
+    };
+    paint_heading(&label, "1;33", color)
+}
+
+fn render_content(content: Option<&Value>, markdown: bool, color: bool) -> String {
+    let render_text = |v: Option<&Value>| -> String {
+        if markdown {
+            render_markdown_text(v, color)
+        } else {
+            value_to_safe(v)
+        }
+    };
     let Some(val) = content else {
         return String::new();
     };
-    if let Some(s) = val.as_str() {
-        return preview_text(s, color);
+    if val.is_string() {
+        return render_text(Some(val));
     }
     let Some(arr) = val.as_array() else {
         return String::new();
@@ -575,43 +696,27 @@ fn render_content(content: Option<&Value>, color: bool) -> String {
     for block in arr {
         let Some(b) = block.as_object() else { continue };
         match b.get("type").and_then(Value::as_str).unwrap_or("") {
-            "text" => {
-                if let Some(t) = b.get("text").and_then(Value::as_str) {
-                    let p = preview_text(t, color);
-                    if !p.is_empty() {
-                        parts.push(p);
-                    }
-                }
-            }
-            "toolCall" => {
-                let name = terminal::plain(b.get("name").and_then(Value::as_str).unwrap_or("?"));
-                let detail = b
-                    .get("arguments")
-                    .and_then(Value::as_object)
-                    .and_then(|a| {
-                        a.get("command")
-                            .or_else(|| a.get("path"))
-                            .or_else(|| a.get("query"))
-                            .and_then(Value::as_str)
-                    })
-                    .map(single_line_plain)
-                    .unwrap_or_default();
-                if detail.is_empty() {
-                    parts.push(format!("call {name}"));
-                } else {
-                    parts.push(format!("call {name}: {detail}"));
-                }
-            }
-            "thinking" => parts.push("(thinking)".to_string()),
+            "text" => parts.push(render_text(b.get("text"))),
+            "thinking" => parts.push(format!(
+                "{}\n{}",
+                paint_heading("thinking", "2;35", color),
+                value_to_safe(b.get("thinking"))
+            )),
+            "toolCall" => parts.push(render_tool_block(b, color)),
+            "image" => parts.push("[image]".to_owned()),
             _ => {}
         }
     }
-    parts.join("\n")
+    parts.join("\n\n")
 }
 
 fn preview_text(raw: &str, color: bool) -> String {
-    let clean = terminal::plain(raw);
-    let lines: Vec<&str> = clean.lines().take(4).collect();
+    let clean = if raw.as_bytes().contains(&0x1b) || raw.contains('\u{9b}') {
+        terminal::plain(raw)
+    } else {
+        raw.to_owned()
+    };
+    let lines: Vec<&str> = clean.splitn(4, '\n').collect();
     let mut truncated = lines.len() > 3;
     let joined = lines.into_iter().take(3).collect::<Vec<_>>().join("\n");
     let mut chars_count = 0usize;
@@ -632,14 +737,146 @@ fn preview_text(raw: &str, color: bool) -> String {
     let omitted = total_chars.saturating_sub(chars_count);
     if omitted > 0 {
         let note = format!("\n[… {omitted} characters omitted]");
-        if color {
-            format!("{preview}\x1b[2m{note}\x1b[0m")
-        } else {
-            format!("{preview}{note}")
-        }
+        format!("{preview}{}", paint_safe(&note, "2", color))
     } else {
         preview.to_owned()
     }
+}
+
+fn render_body(obj: &serde_json::Map<String, Value>, color: bool) -> Option<String> {
+    let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "message" => {
+            let msg = obj.get("message")?.as_object()?;
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+            match role {
+                "user" | "assistant" | "toolResult" | "custom" => {
+                    if role == "custom" && !displayed(msg) {
+                        return None;
+                    }
+                    let mut label = role.to_owned();
+                    let mut code = if role == "user" { "1;32" } else { "1;36" };
+                    let mut content =
+                        render_content(msg.get("content"), role == "assistant", color);
+                    if role == "toolResult" {
+                        let failed = json_truth(msg.get("isError"));
+                        let status = if failed {
+                            code = "1;31";
+                            "ERROR"
+                        } else {
+                            code = "32";
+                            "ok"
+                        };
+                        label = format!(
+                            "result {}: {status}",
+                            value_or_fallback(msg, "toolName", "?")
+                        );
+                        if !failed {
+                            content = preview_text(&content, color);
+                        }
+                    } else if role == "custom" {
+                        label = format!("extension {}", value_or_fallback(msg, "customType", "?"));
+                    }
+                    if json_truth(msg.get("errorMessage")) {
+                        content.push_str(&format!(
+                            "\n{} {}",
+                            paint_heading("ERROR", "1;31", color),
+                            value_to_safe(msg.get("errorMessage"))
+                        ));
+                    } else if role == "assistant" {
+                        if let Some(sr) = msg.get("stopReason").and_then(Value::as_str) {
+                            if sr == "error" || sr == "aborted" {
+                                content.push_str(&format!(
+                                    "\n{}",
+                                    paint_heading(&sr.to_ascii_uppercase(), "1;31", color)
+                                ));
+                            }
+                        }
+                    }
+                    Some(format!("{}\n{content}", paint_heading(&label, code, color)))
+                }
+                "bashExecution" => {
+                    let failed =
+                        json_truth(msg.get("exitCode")) || json_truth(msg.get("cancelled"));
+                    let (prefix, code) = if failed {
+                        ("bash: ERROR, ", "1;31")
+                    } else {
+                        ("bash: ", "32")
+                    };
+                    let label = format!("{prefix}exit {}", value_or_fallback(msg, "exitCode", "?"));
+                    let mut output = value_to_safe(msg.get("output"));
+                    if !failed {
+                        output = preview_text(&output, color);
+                    }
+                    Some(format!(
+                        "{} {}\n{output}",
+                        paint_heading(&label, code, color),
+                        value_to_safe(msg.get("command"))
+                    ))
+                }
+                _ => None,
+            }
+        }
+        "compaction" | "branch_summary" => Some(format!(
+            "{}\n{}",
+            paint_heading(kind, "1;36", color),
+            value_to_safe(obj.get("summary"))
+        )),
+        "model_change" => Some(format!(
+            "{} {}/{}",
+            paint_heading("model", "2", color),
+            value_or_fallback(obj, "provider", "?"),
+            value_or_fallback(obj, "modelId", "?")
+        )),
+        "thinking_level_change" => Some(format!(
+            "{} {}",
+            paint_heading("thinking level", "2", color),
+            value_or_fallback(obj, "thinkingLevel", "?")
+        )),
+        "custom_message" => {
+            if displayed(obj) {
+                Some(format!(
+                    "{}\n{}",
+                    paint_heading(
+                        &format!("extension {}", value_or_fallback(obj, "customType", "?")),
+                        "1;36",
+                        color
+                    ),
+                    render_content(obj.get("content"), false, color)
+                ))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn render_entry(val: &Value, color: bool) -> Option<String> {
+    let obj = val.as_object()?;
+    let mut body = render_body(obj, color)?;
+    if body.is_empty() {
+        return None;
+    }
+    let ts = if json_truth(obj.get("timestamp")) {
+        obj.get("timestamp")
+    } else {
+        obj.get("message")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("timestamp"))
+            .filter(|v| json_truth(Some(v)))
+    };
+    if let Some(ts_val) = ts {
+        let rendered = value_to_safe(Some(ts_val));
+        if !rendered.is_empty() {
+            if let Some((heading, rest)) = body.split_once('\n') {
+                body = format!("{heading} {}\n{rest}", paint_safe(&rendered, "2", color));
+            } else {
+                body = format!("{body} {}", paint_safe(&rendered, "2", color));
+            }
+        }
+    }
+    Some(body.trim_end().to_owned())
 }
 
 /// Tail a validated Pi session file, showing the last `HISTORY_LINES` entries
@@ -653,8 +890,12 @@ pub fn tail_session_file(
     follow: bool,
     max_polls: Option<usize>,
 ) -> Result<(), String> {
-    let (file, meta) = open_regular_file(path, true)
-        .map_err(|e| format!("open session {}: {e}", path.display()))?;
+    let (file, meta) = open_regular_file(path, true).map_err(|e| {
+        format!(
+            "open saved Pi session {}: {e}",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("")
+        )
+    })?;
     let identity = FileIdentity::from_metadata(&meta);
     let mut reader = BufReader::with_capacity(64 * 1024, file);
 
@@ -663,7 +904,7 @@ pub fn tail_session_file(
         .read_line(&mut header_line)
         .map_err(|e| e.to_string())?;
     if n == 0 {
-        return Err("empty Pi session file".to_string());
+        return Err("invalid saved Pi session header".to_string());
     }
     validate_header(header_line.as_bytes(), worktree, expected_session_id)?;
 
@@ -682,12 +923,13 @@ pub fn tail_session_file(
     }
     let skip = lines.len().saturating_sub(HISTORY_LINES);
     if skip > 0 {
-        let _ = writeln!(out, "[… skipped {skip} earlier entries]");
+        let msg = format!("[showing recent session activity; skipped {skip} lines]");
+        let _ = writeln!(out, "{}\n", paint_safe(&msg, "2", color));
     }
     for line in &lines[skip..] {
         if let Ok(val) = serde_json::from_str::<Value>(line) {
             if let Some(rendered) = render_entry(&val, color) {
-                let _ = writeln!(out, "{rendered}");
+                let _ = writeln!(out, "{rendered}\n");
             }
         }
     }
@@ -732,7 +974,7 @@ pub fn tail_session_file(
                 offset += r as u64;
                 if let Ok(val) = serde_json::from_str::<Value>(&buf) {
                     if let Some(rendered) = render_entry(&val, color) {
-                        let _ = writeln!(out, "{rendered}");
+                        let _ = writeln!(out, "{rendered}\n");
                     }
                 }
             }
@@ -781,14 +1023,14 @@ mod tests {
         });
         assert_eq!(
             render_entry(&tool_result, false).as_deref(),
-            Some("[tool:bash] ok")
+            Some("[result bash: ok]\nok")
         );
         assert_eq!(
             render_entry(&tool_result, true).as_deref(),
-            Some("\x1b[33m[tool:bash]\x1b[0m ok")
+            Some("\x1b[32m[result bash: ok]\x1b[0m\nok")
         );
 
-        // 2. Unknown role name with OSC ST and CSI sequences
+        // 2. Unknown role is ignored (matching Go `tail.renderer.body`)
         let unknown_role = json!({
             "type": "message",
             "message": {
@@ -796,14 +1038,7 @@ mod tests {
                 "content": "hello"
             }
         });
-        assert_eq!(
-            render_entry(&unknown_role, false).as_deref(),
-            Some("[system] hello")
-        );
-        assert_eq!(
-            render_entry(&unknown_role, true).as_deref(),
-            Some("\x1b[2m[system]\x1b[0m hello")
-        );
+        assert_eq!(render_entry(&unknown_role, false), None);
 
         // 3. toolCall name with CSI, OSC, and C1 sequences (with and without arguments)
         let tool_call_with_arg = json!({
@@ -819,7 +1054,7 @@ mod tests {
         });
         assert_eq!(
             render_entry(&tool_call_with_arg, false).as_deref(),
-            Some("[assistant] call read: Cargo.toml")
+            Some("[assistant]\n[tool read → Cargo.toml]")
         );
 
         let tool_call_no_arg = json!({
@@ -834,7 +1069,7 @@ mod tests {
         });
         assert_eq!(
             render_entry(&tool_call_no_arg, false).as_deref(),
-            Some("[assistant] call bash")
+            Some("[assistant]\n[tool bash]")
         );
     }
 

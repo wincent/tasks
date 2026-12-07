@@ -233,17 +233,25 @@ impl TestEnv {
     }
 }
 
+fn parse_bg_pids(stdout: &str) -> Vec<libc::pid_t> {
+    stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("PID: "))
+        .map(|raw| {
+            raw.trim()
+                .parse::<libc::pid_t>()
+                .unwrap_or_else(|e| panic!("invalid PID line in {stdout:?}: {e}"))
+        })
+        .collect()
+}
+
 fn parse_bg_pid(stdout: &str) -> libc::pid_t {
-    let start = stdout
-        .find("(pid ")
-        .unwrap_or_else(|| panic!("missing '(pid ...)' in stdout: {stdout:?}"));
-    let rest = &stdout[start + 5..];
-    let end = rest
-        .find(')')
-        .unwrap_or_else(|| panic!("missing ')' after pid in stdout: {stdout:?}"));
-    rest[..end]
-        .parse::<libc::pid_t>()
-        .unwrap_or_else(|e| panic!("invalid pid in {stdout:?}: {e}"))
+    let pids = parse_bg_pids(stdout);
+    assert!(
+        !pids.is_empty(),
+        "missing 'PID: <num>' line in stdout: {stdout:?}"
+    );
+    pids[0]
 }
 
 fn wait_until<F: FnMut() -> bool>(timeout: Duration, desc: &str, mut pred: F) {
@@ -426,7 +434,7 @@ esac
         (1usize, "exited with status 9"),
         (2, "upstream rate limit"),
         (3, "Needs attention: missing fixture data"),
-        (4, "uncommitted changes"),
+        (4, "worktree is dirty:"),
         (5, "changed the task branch"),
     ];
 
@@ -941,7 +949,12 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
         start.elapsed()
     );
     assert!(
-        out.starts_with("Started background run (pid "),
+        out.contains("BG-1: Background task 1\n")
+            && out.contains("Topic: main\n")
+            && out.contains("Checkout: ")
+            && out.contains("Session: ")
+            && out.contains("Log: ")
+            && out.contains("PID: "),
         "unexpected stdout: {out:?}"
     );
     assert!(!out.contains("7501;") && !err.contains("7501;"));
@@ -989,12 +1002,17 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
     // 3. `tasks run --background --parallel 3 4` runs both in parallel detached and merges both.
     let (code, out, err) = env.run_tasks(&["run", "--background", "--parallel", "3", "4"], &[]);
     assert_eq!(code, 0, "run --background --parallel failed: {err}");
-    let pid34 = parse_bg_pid(&out);
-    guard.0.push(pid34);
+    let pids34 = parse_bg_pids(&out);
+    assert_eq!(pids34.len(), 2, "expected 2 detached PIDs, got: {out:?}");
+    guard.0.extend(&pids34);
     wait_until(
         Duration::from_secs(15),
         "background parallel tasks 3 & 4 to merge and exit",
-        || env.task_status(3) == "merged" && env.task_status(4) == "merged" && !pid_alive(pid34),
+        || {
+            env.task_status(3) == "merged"
+                && env.task_status(4) == "merged"
+                && pids34.iter().all(|&p| !pid_alive(p))
+        },
     );
     assert_eq!(
         fs::read_to_string(env.repo_dir.join("bg-3.txt")).unwrap(),
@@ -1076,7 +1094,13 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
         start.elapsed()
     );
     assert!(
-        out.starts_with("Created GOBG-1 and started background run (pid "),
+        out.contains("GOBG-1 Async feature.md\n")
+            && out.contains("GOBG-1: Async feature\n")
+            && out.contains("Topic: feature/async-go\n")
+            && out.contains("Checkout: ")
+            && out.contains("Session: ")
+            && out.contains("Log: ")
+            && out.contains("PID: "),
         "unexpected stdout: {out:?}"
     );
     assert!(!out.contains("7501;") && !err.contains("7501;"));
@@ -1131,19 +1155,34 @@ fn test_cmd_go_topic_validation_rejects_reserved_and_invalid_with_background() {
     for (topic, expected) in [
         ("TASK/val-1", "reserved task/"),
         ("Task/Mixed", "reserved task/"),
-        ("tasks", "invalid topic"),
-        ("TASKS", "invalid topic"),
-        ("refs/heads/feature", "invalid topic"),
-        ("bad..name", "invalid topic"),
-        ("has space", "invalid topic"),
-        ("@", "invalid topic"),
-        ("", "invalid topic"),
+        (
+            "tasks",
+            "--topic requires a local implementation branch name",
+        ),
+        (
+            "TASKS",
+            "--topic requires a local implementation branch name",
+        ),
+        (
+            "refs/heads/feature",
+            "--topic requires a local implementation branch name",
+        ),
+        (
+            "bad..name",
+            "--topic requires a local implementation branch name",
+        ),
+        (
+            "has space",
+            "--topic requires a local implementation branch name",
+        ),
+        ("@", "--topic requires a local implementation branch name"),
+        ("", "--topic requires a local implementation branch name"),
     ] {
         let (code, _, err) = env.run_tasks(
             &["go", "Should not launch", "--background", "--topic", topic],
             &[],
         );
-        assert_eq!(code, 1, "expected rejection for --topic {topic:?}");
+        assert_eq!(code, 2, "expected rejection for --topic {topic:?}");
         assert!(
             err.contains(expected),
             "for --topic {topic:?} expected {expected:?}, got: {err:?}"

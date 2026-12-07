@@ -484,13 +484,24 @@ fn test_merge_ff_only_verify_signatures_watch_and_cleanup_cwd_guard() {
         apply_cleanup(&wt2, &opened, &env, &cands, &test_sig_env(), &mut out_buf).unwrap_err();
     assert!(err.contains("while running from inside it"), "got: {err}");
 
-    // Running cleanup preview prints `--apply` hint to stderr!
+    // Running cleanup preview prints Go-format `Would remove` lines (and prints the
+    // `--apply` hint to stderr only on a TTY).
     let (code, out, err) = invoke_cli(&repo_dir, &["cleanup", "2"], false);
     assert_eq!(code, 0);
-    assert!(out.contains("refs/heads/task/tst-2"));
     assert!(
-        err.contains("--apply"),
-        "expected --apply hint on stderr, got: {err}"
+        out.contains("Would remove branch task/tst-2"),
+        "expected Go preview output, got: {out}"
+    );
+    assert!(
+        err.is_empty(),
+        "piped cleanup preview must not emit TTY hint, got: {err}"
+    );
+    let (code_tty, out_tty, err_tty) = invoke_cli(&repo_dir, &["cleanup", "2"], true);
+    assert_eq!(code_tty, 0);
+    assert!(out_tty.contains("Would remove branch task/tst-2"));
+    assert!(
+        err_tty.contains("Run `tasks cleanup --apply` to perform removals."),
+        "expected --apply hint on TTY stderr, got: {err_tty}"
     );
 }
 
@@ -584,7 +595,8 @@ fn test_critical_fixes_diverged_signed_merge_uncommitted_filter_cleanup_toctou_x
     fs::write(repo_dir.join("base.txt"), "base\n").unwrap();
     run_git(&repo_dir, &["config", "--unset", "filter.trap.clean"]);
 
-    // 3. Critical #4: Cleanup protects `Topic: task/<id>` AND refuses TOCTOU new commit between preview & apply!
+    // 3. Critical #4: `create --topic task/...` is rejected, while cleanup still protects
+    // any pre-existing committed ticket with `Topic: task/<id>` AND refuses TOCTOU new commit between preview & apply!
     let (code, _, err) = invoke_cli(
         &repo_dir,
         &[
@@ -597,7 +609,20 @@ fn test_critical_fixes_diverged_signed_merge_uncommitted_filter_cleanup_toctou_x
         ],
         false,
     );
-    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        code, 2,
+        "reserved task/ topic should fail with exit 2: {err}"
+    );
+    assert!(err.contains("reserved task/"), "got: {err}");
+    // Commit a ticket directly to the tasks branch recording `Topic: task/fix-1`.
+    let tasks_wt = repo_dir.join("tasks");
+    fs::write(
+        tasks_wt.join("FIX-2 Child on task\u{2215}fix-1.md"),
+        "# FIX-2: Child on task/fix-1\n\nStatus: open\nTopic: task/fix-1\n\n## Description\n\nBody\n",
+    )
+    .unwrap();
+    run_git(&tasks_wt, &["add", "FIX-2 Child on task\u{2215}fix-1.md"]);
+    run_git(&tasks_wt, &["commit", "-m", "add child topic task"]);
     let opened2 = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
     let store2 = TaskStore::open(&opened2, &env).unwrap();
     let cands_protected = find_cleanup_candidates(&opened2, &env, &store2, Some(1)).unwrap();

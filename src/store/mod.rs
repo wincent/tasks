@@ -189,42 +189,54 @@ impl<'a> TaskStore<'a> {
 
     /// Single-pass validation of all active + archived tasks (filenames, headings,
     /// statuses, topics, UTF-8, merge conflict markers, duplicate ticket numbers).
+    /// Collects all validation errors across the store (matching Go `tasks check`).
     pub fn check_all_tasks(&self) -> Result<usize, String> {
         let mut seen_numbers = std::collections::HashSet::new();
         let mut count = 0usize;
+        let mut errs: Vec<String> = Vec::new();
 
         let mut check_entry =
-            |rel: &str, base: &str, mode: u32, blob_id: gix::ObjectId| -> Result<(), String> {
+            |errs: &mut Vec<String>, rel: &str, base: &str, mode: u32, blob_id: gix::ObjectId| {
                 let Some((prefix, number, _)) = parse_ticket_base(base) else {
-                    return Ok(());
+                    return;
                 };
                 if prefix != self.config.prefix {
-                    return Ok(());
+                    return;
                 }
+                let full = self.worktree_path.join(rel);
+                let full_disp = full.display();
                 if mode != 0o100644 && mode != 0o100755 {
-                    return Err(format!("{rel}: task must be a regular file"));
+                    errs.push(format!("{full_disp}: task must be a regular file"));
+                    return;
                 }
                 if !seen_numbers.insert(number) {
-                    return Err(format!(
-                        "duplicate task record for {}",
+                    errs.push(format!(
+                        "{full_disp}: duplicate task record for {}",
                         format_id(&prefix, number)
                     ));
+                    return;
                 }
-                let raw = self
-                    .opened
-                    .repo
-                    .find_blob(blob_id)
-                    .map_err(|e| format!("read {rel}: {e}"))?;
-                let text = std::str::from_utf8(&raw.data)
-                    .map_err(|_| format!("{rel}: task must be UTF-8"))?;
+                let raw = match self.opened.repo.find_blob(blob_id) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        errs.push(format!("read {full_disp}: {e}"));
+                        return;
+                    }
+                };
+                let Ok(text) = std::str::from_utf8(&raw.data) else {
+                    errs.push(format!("{full_disp}: task must be UTF-8"));
+                    return;
+                };
                 let id = format_id(&prefix, number);
-                let _ = parse_task_record(text, &id, base).map_err(|e| format!("{rel}: {e}"))?;
+                if let Err(e) = parse_task_record(text, &id, base) {
+                    errs.push(format!("{full_disp}: {e}"));
+                    return;
+                }
                 count += 1;
-                Ok(())
             };
 
         for e in tree_at(self.opened, self.head_id, None)? {
-            check_entry(&e.name, &e.name, e.mode, e.id)?;
+            check_entry(&mut errs, &e.name, &e.name, e.mode, e.id);
         }
         if let Ok(buckets) = tree_at(self.opened, self.head_id, Some(ARCHIVE_DIR)) {
             for b in buckets {
@@ -233,13 +245,20 @@ impl<'a> TaskStore<'a> {
                 }
                 let dir = format!("{ARCHIVE_DIR}/{}", b.name);
                 if b.mode != 0o040000 || !valid_archive_bucket(&dir) {
-                    return Err(format!("{dir}: expected an archive bucket directory"));
+                    errs.push(format!(
+                        "{}: expected an archive bucket directory",
+                        self.worktree_path.join(&dir).display()
+                    ));
+                    continue;
                 }
                 for e in tree_at(self.opened, self.head_id, Some(&dir))? {
                     let rel = format!("{dir}/{}", e.name);
-                    check_entry(&rel, &e.name, e.mode, e.id)?;
+                    check_entry(&mut errs, &rel, &e.name, e.mode, e.id);
                 }
             }
+        }
+        if !errs.is_empty() {
+            return Err(errs.join("\n"));
         }
         Ok(count)
     }

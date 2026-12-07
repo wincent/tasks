@@ -183,12 +183,18 @@ fn test_tail_activity_tracker_and_renderer() {
 
     let val: serde_json::Value = serde_json::from_str(line1).unwrap();
     let rendered = render_entry(&val, false).unwrap();
-    assert!(rendered.contains("call bash: cargo test"));
+    assert!(
+        rendered.contains("[tool bash → cargo test]"),
+        "got: {rendered}"
+    );
 
     let mut out = Vec::new();
     tail_session_file(&sess, &wt, Some("s-1"), &mut out, false, false, None).unwrap();
     let text = String::from_utf8(out).unwrap();
-    assert!(text.contains("[assistant] call bash: cargo test"));
+    assert!(
+        text.contains("[assistant] 1700000010\n[tool bash → cargo test]"),
+        "got: {text}"
+    );
 }
 
 #[test]
@@ -201,10 +207,16 @@ fn test_end_to_end_cli_full_lifecycle() {
     run_git(&repo_dir, &["add", "README.md"]);
     run_git(&repo_dir, &["commit", "-m", "initial"]);
 
-    // 1. Typo suggestion
-    let (code, _, err) = invoke_cli(&repo_dir, None, &["lsti"]);
+    // 1. Typo suggestion (mutating command refused with suggestion; read-only autocorrects with warning)
+    let (code, _, err) = invoke_cli(&repo_dir, None, &["mrege"]);
     assert_eq!(code, 2);
-    assert!(err.contains("did you mean `list`?"), "got: {err}");
+    assert!(err.contains("did you mean `merge`?"), "got: {err}");
+    let (code, _, err) = invoke_cli(&repo_dir, None, &["lsti"]);
+    assert_eq!(code, 1); // autocorrected to `list`, which fails because tasks isn't initialized yet
+    assert!(
+        err.contains("warning: subcommand `lsti` does not exist; using `list` instead."),
+        "got: {err}"
+    );
 
     // 2. `tasks init --prefix DEMO`
     let (code, out, err) = invoke_cli(&repo_dir, None, &["init", "--prefix", "DEMO"]);
@@ -312,16 +324,16 @@ fn test_end_to_end_cli_full_lifecycle() {
         "clean task worktree should be removed after merge"
     );
 
-    // Cleanup preview + apply removes the merged `refs/heads/task/demo-1` branch!
+    // Cleanup preview + apply removes the merged `task/demo-1` branch!
     let (code, out, err) = invoke_cli(&repo_dir, None, &["cleanup"]);
     assert_eq!(code, 0, "cleanup preview failed: {err}");
-    assert!(out.contains("refs/heads/task/demo-1"), "got: {out}");
-    let (code, out, err) = invoke_cli(&repo_dir, None, &["cleanup", "--apply"]);
-    assert_eq!(code, 0, "cleanup apply failed: {err}");
     assert!(
-        out.contains("Removed branch refs/heads/task/demo-1"),
+        out.contains("Would remove branch task/demo-1"),
         "got: {out}"
     );
+    let (code, out, err) = invoke_cli(&repo_dir, None, &["cleanup", "--apply"]);
+    assert_eq!(code, 0, "cleanup apply failed: {err}");
+    assert!(out.contains("Removed branch task/demo-1"), "got: {out}");
 
     // 9. `tasks archive 1` & `tasks unarchive 1` & `tasks close` & `tasks check`
     let (code, _, err) = invoke_cli(&repo_dir, None, &["archive", "1"]);

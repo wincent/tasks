@@ -19,8 +19,11 @@ use crate::discovery::{
     open_fail_closed, parse_git_bool,
 };
 use crate::inspect::{
-    ExpectedWorktreePaths, read_head, reference_exact, references_with_prefix, remove_worktree,
-    require_idle, status_and_index_audit,
+    ExpectedWorktreePaths, STATUS_CONFLICTED, STATUS_IGNORED, STATUS_INDEX_DELETED,
+    STATUS_INDEX_MODIFIED, STATUS_INDEX_NEW, STATUS_INDEX_TYPECHANGE, STATUS_WT_DELETED,
+    STATUS_WT_MODIFIED, STATUS_WT_NEW, STATUS_WT_TYPECHANGE, STATUS_WT_UNREADABLE, StatusChange,
+    read_head, reference_exact, references_with_prefix, remove_worktree, require_idle,
+    status_and_index_audit,
 };
 use crate::process::{format_failure, run_captured, run_interactive, split_words};
 use crate::query::{format_utc_rfc3339, format_utc_rfc3339_nano, parse_rfc3339_system_time};
@@ -796,6 +799,88 @@ fn find_destination_checkout(
     Ok(matched)
 }
 
+fn describe_changes(changes: &[StatusChange]) -> String {
+    const GROUPS: [(&str, u32); 6] = [
+        ("conflicted", STATUS_CONFLICTED),
+        (
+            "staged",
+            STATUS_INDEX_NEW
+                | STATUS_INDEX_MODIFIED
+                | STATUS_INDEX_DELETED
+                | STATUS_INDEX_TYPECHANGE,
+        ),
+        (
+            "unstaged",
+            STATUS_WT_MODIFIED | STATUS_WT_DELETED | STATUS_WT_TYPECHANGE,
+        ),
+        ("untracked", STATUS_WT_NEW),
+        ("unreadable", STATUS_WT_UNREADABLE),
+        ("ignored", STATUS_IGNORED),
+    ];
+    let mut parts = Vec::new();
+    for (name, mask) in GROUPS {
+        let mut count = 0usize;
+        let mut paths = Vec::new();
+        for change in changes {
+            if change.status & mask == 0 {
+                continue;
+            }
+            count += 1;
+            if paths.len() < 3 {
+                paths.push(format!("{:?}", change.path));
+            }
+        }
+        if count > 0 {
+            if count > paths.len() {
+                paths.push(format!("and {} more", count - paths.len()));
+            }
+            parts.push(format!("{count} {name} ({})", paths.join(", ")));
+        }
+    }
+    if parts.is_empty() && !changes.is_empty() {
+        return format!("{} changes with unknown status", changes.len());
+    }
+    parts.join("; ")
+}
+
+fn record_merge_blocked(
+    store: &mut TaskStore<'_>,
+    state_dir: &Path,
+    number: usize,
+    id: &str,
+    cause: String,
+    sig_env: &SignatureEnv,
+) -> WorkflowError {
+    let mut saved = read_task_session(state_dir, number).ok().flatten();
+    if let Some(ref mut rec) = saved {
+        if !rec.worktree.is_empty() {
+            rec.reason = cause.clone();
+            let _ = write_task_session(state_dir, number, rec);
+        }
+    }
+    if let Ok(fresh) = store.read(number) {
+        if let Ok(blocked) = with_status(&fresh.content, "blocked") {
+            let rel = store.relative_path(&fresh);
+            let _ = store.commit_changes(
+                &[(&rel, blocked.as_bytes())],
+                &[],
+                &format!("chore: record blocked for {id}"),
+                sig_env,
+            );
+        }
+    }
+    let mut msg = format!("{id} needs attention: {cause}\nRetry with `tasks merge {number}`");
+    if let Some(ref rec) = saved {
+        if !rec.worktree.is_empty() {
+            msg.push_str(&format!(
+                "\nCheckout: {}; session: {}",
+                rec.worktree, rec.session_file
+            ));
+        }
+    }
+    WorkflowError::Message(msg)
+}
+
 fn preflight_destination_checkout(dest_open: &OpenedRepository, topic: &str) -> Result<(), String> {
     let dest_wd = dest_open.work_dir.as_deref().unwrap_or(&dest_open.git_dir);
     require_idle(dest_open, None)?;
@@ -814,8 +899,8 @@ fn preflight_destination_checkout(dest_open: &OpenedRepository, topic: &str) -> 
     }
     if !changes.is_empty() {
         return Err(format!(
-            "worktree is dirty: {topic} ({}); commit or move changes before merging",
-            dest_wd.display()
+            "worktree is dirty: {topic}; commit or move changes before merging ({})",
+            describe_changes(&changes)
         ));
     }
     Ok(())
@@ -942,7 +1027,7 @@ fn merge_task_locked(
         let (changes, audit) = status_and_index_audit(&wt_open, false, None)?;
         if audit.has_conflicts || !changes.is_empty() {
             return Err(WorkflowError::Message(format!(
-                "task checkout {} has uncommitted changes; commit or clean before merging",
+                "worktree is dirty: {}; commit or move changes before merging",
                 wt_path.display()
             )));
         }
@@ -976,7 +1061,7 @@ fn merge_task_locked(
     };
 
     let task_ref = reference_exact(opened, &task_branch)
-        .map_err(|_| format!("task branch {task_branch} does not exist"))?;
+        .map_err(|_| format!("no implementation branch for {id}; use `tasks run {number}`"))?;
     let task_tip = task_ref
         .id
         .ok_or_else(|| format!("task branch {task_branch} must not be symbolic"))?;
@@ -1048,7 +1133,13 @@ fn merge_task_locked(
             &format!(" into local {}...", err_pres.inline(&topic)),
         );
         if let Some(ref dest_open) = dest_checkout {
-            preflight_destination_checkout(dest_open, &topic)?;
+            if let Err(cause) = preflight_destination_checkout(dest_open, &topic) {
+                drop(merge_lock);
+                let state_dir = repo_state_dir(&opened.common_dir);
+                return Err(record_merge_blocked(
+                    store, &state_dir, number, &id, cause, sig_env,
+                ));
+            }
         }
     }
 
@@ -1292,6 +1383,394 @@ fn merge_task_locked(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetachedLaunch {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub topic: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub checkout: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub log: String,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub pid: u32,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetachedReady {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<DetachedLaunch>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub exit_code: i32,
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+pub struct DetachedReadyReporter {
+    file: Option<fs::File>,
+    sent: bool,
+    pub log_path: String,
+}
+
+impl DetachedReadyReporter {
+    pub fn from_raw_fd(fd: i32, log_path: String) -> Self {
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        Self {
+            file: Some(file),
+            sent: false,
+            log_path,
+        }
+    }
+
+    pub fn report_success(&mut self, info: DetachedLaunch) -> Result<(), String> {
+        if self.sent {
+            return Ok(());
+        }
+        self.sent = true;
+        if let Some(mut f) = self.file.take() {
+            let msg = DetachedReady {
+                ok: true,
+                launch: Some(info),
+                error: String::new(),
+                exit_code: 0,
+            };
+            let mut line = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
+            line.push('\n');
+            f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+            let _ = f.flush();
+        }
+        Ok(())
+    }
+
+    pub fn report_error(&mut self, code: i32, error: &str) {
+        if self.sent {
+            return;
+        }
+        self.sent = true;
+        if let Some(mut f) = self.file.take() {
+            let msg = DetachedReady {
+                ok: false,
+                launch: None,
+                error: error.to_owned(),
+                exit_code: code,
+            };
+            if let Ok(mut line) = serde_json::to_string(&msg) {
+                line.push('\n');
+                let _ = f.write_all(line.as_bytes());
+                let _ = f.flush();
+            }
+        }
+    }
+}
+
+pub fn print_detached_launch(out: &mut dyn Write, p: Presentation, info: &DetachedLaunch) {
+    let _ = writeln!(
+        out,
+        "{}\nTopic: {}\nCheckout: {}\nSession: {}\nLog: {}\nPID: {}",
+        p.task(&info.task_id, &info.title, ": "),
+        p.inline(&info.topic),
+        p.inline(&info.checkout),
+        p.inline(&info.session),
+        p.inline(&info.log),
+        info.pid,
+    );
+}
+
+fn create_pipe_cloexec() -> Result<(OwnedFd, OwnedFd), String> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(format!(
+            "create detached readiness pipe: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    for fd in fds {
+        unsafe {
+            let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+            if fd_flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_detached_command(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    store: &mut TaskStore<'_>,
+    user_cfg: &UserConfig,
+    ready_fd: i32,
+    numbers: &[usize],
+    model: Option<&str>,
+    prompt: Option<&str>,
+    custom_worktree: Option<&Path>,
+    no_merge: bool,
+    sig_env: &SignatureEnv,
+) -> Result<(), WorkflowError> {
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let first_log = run_log_path(&state_dir, numbers[0]);
+    let mut reporter =
+        DetachedReadyReporter::from_raw_fd(ready_fd, first_log.display().to_string());
+
+    for &n in numbers {
+        let log_path = run_log_path(&state_dir, n);
+        let mut log_file = match open_regular_truncate(&log_path, 0o600) {
+            Ok(f) => f,
+            Err(e) => {
+                let msg = format!("open run log {}: {e}", log_path.display());
+                reporter.report_error(1, &msg);
+                return Err(WorkflowError::Message(msg));
+            }
+        };
+        let mut err_file = match log_file.try_clone() {
+            Ok(f) => f,
+            Err(e) => {
+                let msg = format!("clone run log {}: {e}", log_path.display());
+                reporter.report_error(1, &msg);
+                return Err(WorkflowError::Message(msg));
+            }
+        };
+        // Redirect process stderr (fd 2) so child `pi` stderr goes to `run-<N>.log`.
+        unsafe {
+            let _ = libc::dup2(log_file.as_raw_fd(), libc::STDERR_FILENO);
+        }
+        reporter.log_path = log_path.display().to_string();
+
+        let res = launch_pi_with_detached(
+            opened,
+            env,
+            store,
+            user_cfg,
+            n,
+            false,
+            model,
+            prompt,
+            custom_worktree,
+            no_merge,
+            sig_env,
+            &mut log_file,
+            &mut err_file,
+            Presentation::default(),
+            Presentation::default(),
+            Some(&mut reporter),
+        );
+        if let Err(e) = res {
+            match &e {
+                WorkflowError::Message(m) => {
+                    reporter.report_error(1, m);
+                    let _ = writeln!(err_file, "tasks: {m}");
+                }
+                WorkflowError::Reported => {
+                    reporter.report_error(1, "background run failed");
+                }
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+fn spawn_detached_worker(
+    cwd: &Path,
+    numbers: &[usize],
+    model: Option<&str>,
+    prompt: Option<&str>,
+    worktree: Option<&Path>,
+    no_merge: bool,
+) -> Result<DetachedLaunch, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("locate tasks executable: {e}"))?;
+    let (read_fd, write_fd) = create_pipe_cloexec()?;
+    let write_raw = write_fd.as_raw_fd();
+
+    let mut cmd = std::process::Command::new(exe);
+    cmd.current_dir(cwd);
+    cmd.arg(crate::cli::args::DETACHED_COMMAND_NAME);
+    cmd.arg("--ready-fd").arg(write_raw.to_string());
+    if no_merge {
+        cmd.arg("--no-merge");
+    }
+    if let Some(m) = model {
+        cmd.arg("--model").arg(m);
+    }
+    if let Some(p) = prompt {
+        cmd.arg("--prompt").arg(p);
+    }
+    if let Some(wt) = worktree {
+        let abs = if wt.is_absolute() {
+            wt.to_path_buf()
+        } else {
+            cwd.join(wt)
+        };
+        cmd.arg("--worktree").arg(abs);
+    }
+    for n in numbers {
+        cmd.arg(n.to_string());
+    }
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
+
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let flags = libc::fcntl(write_raw, libc::F_GETFD);
+            if flags == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fcntl(write_raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn background task runner: {e}"))?;
+    // Close our copy of the write end so EOF is observed if the child exits early.
+    drop(write_fd);
+
+    let mut reader = BufReader::new(fs::File::from(read_fd));
+    let mut line = String::new();
+    let mut buf = [0u8; 4096];
+    const MAX_READY_BYTES: usize = 64 * 1024;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if line.len() + n > MAX_READY_BYTES {
+                    return Err("background worker readiness message too large".to_string());
+                }
+                line.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if line.contains('\n') {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read background worker readiness: {e}")),
+        }
+    }
+    drop(reader);
+
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        let _ = child.wait();
+        return Err("background worker exited before reporting readiness".to_string());
+    }
+    let ready: DetachedReady = serde_json::from_str(trimmed)
+        .map_err(|e| format!("decode background worker readiness: {e}"))?;
+    if !ready.ok {
+        let _ = child.wait();
+        let msg = if ready.error.is_empty() {
+            "background worker failed to start".to_string()
+        } else {
+            ready.error
+        };
+        return Err(msg);
+    }
+    ready
+        .launch
+        .ok_or_else(|| "background worker reported readiness without launch details".to_string())
+}
+
+/// Spawn detached background worker(s) running `tasks __run-detached` with a
+/// readiness pipe, printing Go's 6-line launch block(s) once ready.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_detached_background(
+    cwd: &Path,
+    opened: &OpenedRepository,
+    store: &TaskStore<'_>,
+    numbers: &[usize],
+    model: Option<&str>,
+    prompt: Option<&str>,
+    worktree: Option<&Path>,
+    no_merge: bool,
+    parallel: bool,
+    out: &mut dyn Write,
+    out_pres: Presentation,
+) -> Result<(), String> {
+    if find_executable_in_path("pi", std::env::var_os("PATH").as_deref(), cwd).is_none() {
+        return Err("pi executable not found on PATH".to_string());
+    }
+    if parallel && numbers.len() > 1 {
+        let mut seen = HashSet::new();
+        for &n in numbers {
+            if !seen.insert(n) {
+                return Err(format!(
+                    "duplicate task number: {}",
+                    format_id(&store.config.prefix, n)
+                ));
+            }
+            let _ = store.read(n)?;
+        }
+        let mut results: Vec<Result<DetachedLaunch, String>> = Vec::with_capacity(numbers.len());
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = numbers
+                .iter()
+                .map(|&n| {
+                    scope.spawn(move || {
+                        spawn_detached_worker(cwd, &[n], model, prompt, None, no_merge)
+                    })
+                })
+                .collect();
+            for h in handles {
+                results.push(
+                    h.join()
+                        .unwrap_or_else(|_| Err("background worker thread panicked".to_string())),
+                );
+            }
+        });
+        let _ = opened;
+        let mut printed = 0usize;
+        let mut errs = Vec::new();
+        for (i, res) in results.into_iter().enumerate() {
+            match res {
+                Ok(info) => {
+                    if printed > 0 {
+                        let _ = writeln!(out);
+                    }
+                    print_detached_launch(out, out_pres, &info);
+                    printed += 1;
+                }
+                Err(e) => {
+                    let id = format_id(&store.config.prefix, numbers[i]);
+                    if e.starts_with(&id) {
+                        errs.push(e);
+                    } else {
+                        errs.push(format!("{id}: {e}"));
+                    }
+                }
+            }
+        }
+        if !errs.is_empty() {
+            return Err(errs.join("\n"));
+        }
+        return Ok(());
+    }
+
+    let info = spawn_detached_worker(cwd, numbers, model, prompt, worktree, no_merge)?;
+    print_detached_launch(out, out_pres, &info);
+    Ok(())
+}
+
 /// Spawn a detached background child running `tasks run <numbers...> [opts]`
 /// without `--background`, returning the child PID immediately.
 pub fn launch_background_run(
@@ -1324,7 +1803,6 @@ pub fn launch_background_run(
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::null());
-    use std::os::unix::process::CommandExt;
     unsafe {
         cmd.pre_exec(|| {
             if libc::setsid() == -1 {
@@ -3378,7 +3856,7 @@ struct PiJsonProgress {
 }
 
 impl PiJsonProgress {
-    fn handle_line(&mut self, line: &str, out: &mut dyn Write) {
+    fn handle_line(&mut self, line: &str, out: &mut dyn Write, out_pres: Presentation) {
         if !line.contains("\"tool_execution_start\"")
             && !line.contains("\"tool_execution_end\"")
             && !line.contains("\"message_end\"")
@@ -3391,6 +3869,7 @@ impl PiJsonProgress {
         let Some(kind) = val.get("type").and_then(|v| v.as_str()) else {
             return;
         };
+        let mut attention = false;
         let msg = match kind {
             "tool_execution_start" => {
                 let name = val
@@ -3450,12 +3929,20 @@ impl PiJsonProgress {
                 if text.is_empty() {
                     None
                 } else {
-                    Some(crate::terminal::plain(&text))
+                    let clean = crate::terminal::plain(&text);
+                    attention = clean
+                        .get(..16)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("Needs attention:"));
+                    Some(clean)
                 }
             }
             _ => None,
         };
-        if let Some(text) = msg {
+        if let Some(mut text) = msg {
+            if attention && text.len() >= 16 {
+                let label = &text[..16];
+                text = format!("{}{}", out_pres.paint(label, "1;4"), &text[16..]);
+            }
             let _ = writeln!(out, "{text}");
             let _ = out.flush();
         }
@@ -3532,6 +4019,56 @@ pub fn launch_pi(
     out_pres: Presentation,
     err_pres: Presentation,
 ) -> Result<(), WorkflowError> {
+    launch_pi_with_detached(
+        opened,
+        env,
+        store,
+        user_cfg,
+        number,
+        interactive,
+        model_opt,
+        prompt_opt,
+        custom_worktree,
+        no_merge,
+        sig_env,
+        out,
+        err,
+        out_pres,
+        err_pres,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn launch_pi_with_detached(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    store: &mut TaskStore<'_>,
+    user_cfg: &UserConfig,
+    number: usize,
+    interactive: bool,
+    model_opt: Option<&str>,
+    prompt_opt: Option<&str>,
+    custom_worktree: Option<&Path>,
+    no_merge: bool,
+    sig_env: &SignatureEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    out_pres: Presentation,
+    err_pres: Presentation,
+    detached_ready: Option<&mut DetachedReadyReporter>,
+) -> Result<(), WorkflowError> {
+    let repo_container = opened
+        .common_dir
+        .parent()
+        .unwrap_or(opened.common_dir.as_path());
+    let scope = fs::canonicalize(repo_container).unwrap_or_else(|_| repo_container.to_path_buf());
+    if find_executable_in_path("pi", std::env::var_os("PATH").as_deref(), &scope).is_none() {
+        return Err(WorkflowError::Message(
+            "pi executable not found on PATH".to_string(),
+        ));
+    }
+
     let state_dir = repo_state_dir(&opened.common_dir);
     let task_lock_path = state_dir.join(format!("task-{number}.lock"));
     let _task_lock = StateLock::try_exclusive(&task_lock_path)
@@ -3553,11 +4090,6 @@ pub fn launch_pi(
     // Launch Pi from the repository container (`parent(common_dir)`) so sandboxes
     // like `nono` grant access to `.git/`, `AGENTS.md`, and the task worktree,
     // while the Pi session header sets Pi's working directory to `wt_path`!
-    let repo_container = opened
-        .common_dir
-        .parent()
-        .unwrap_or(opened.common_dir.as_path());
-    let scope = fs::canonicalize(repo_container).unwrap_or_else(|_| repo_container.to_path_buf());
     let mut session = prepare_pi_session(
         &state_dir,
         &scope,
@@ -3630,6 +4162,34 @@ pub fn launch_pi(
         err_pres.inline(&wt_disp),
         err_pres.inline(&session.session_file),
     );
+    let _ = err.flush();
+
+    if let Some(reporter) = detached_ready {
+        let info = DetachedLaunch {
+            task_id: id.clone(),
+            title: task.title.clone(),
+            topic: topic.clone(),
+            checkout: wt_disp.clone(),
+            session: session.session_file.clone(),
+            log: reporter.log_path.clone(),
+            pid: std::process::id(),
+        };
+        if let Err(e) = reporter.report_success(info) {
+            session.finish_run(SystemTime::now());
+            let _ = write_task_session(&state_dir, number, &session);
+            drop(run_lock);
+            return Err(record_launch_blocked(
+                store,
+                &state_dir,
+                number,
+                &id,
+                &wt_path,
+                &mut session,
+                format!("handoff to launcher failed: {e}"),
+                sig_env,
+            ));
+        }
+    }
 
     if interactive {
         let run_res = run_interactive(&args, Some(&scope), &extra_env);
@@ -3645,17 +4205,13 @@ pub fn launch_pi(
                 &id,
                 &wt_path,
                 &mut session,
-                format!("pi exited with status {code} for {id}"),
+                format!("Pi exited with status {code}"),
                 sig_env,
             ));
         }
     } else {
         // Non-interactive `tasks run`: match Go `main` (`stdin = /dev/null`,
         // `stdout = pipe` parsed as JSON events, `stderr = inherit`, `setsid = true`).
-        use std::io::{BufRead, BufReader};
-        use std::os::unix::process::{CommandExt, ExitStatusExt};
-        use std::process::{Command, Stdio};
-
         let mut cmd = Command::new(&args[0]);
         cmd.args(&args[1..])
             .current_dir(&scope)
@@ -3693,7 +4249,9 @@ pub fn launch_pi(
                 line.clear();
                 match reader.read_line(&mut line) {
                     Ok(0) => break,
-                    Ok(_) => progress.handle_line(line.trim_end_matches(['\r', '\n']), out),
+                    Ok(_) => {
+                        progress.handle_line(line.trim_end_matches(['\r', '\n']), out, out_pres)
+                    }
                     Err(_) => break,
                 }
             }
@@ -3719,7 +4277,7 @@ pub fn launch_pi(
             } else if needs_attn {
                 progress.summary
             } else {
-                format!("pi exited with status {code} for {id}")
+                format!("Pi exited with status {code}")
             };
             return Err(record_launch_blocked(
                 store,
@@ -3784,7 +4342,7 @@ pub fn launch_pi(
         let (changes, audit) = status_and_index_audit(&wt_open, false, None)?;
         if audit.has_conflicts || !changes.is_empty() {
             return Err(format!(
-                "task checkout {} has uncommitted changes; commit or clean before continuing",
+                "worktree is dirty: {}; commit or move changes before merging",
                 wt_path.display()
             ));
         }
@@ -4435,6 +4993,9 @@ pub fn apply_cleanup(
             .map_err(|e| e.to_string())?;
     let sigs = resolve_signatures_from_records(&opened.effective_records, sig_env)?;
 
+    // Pass 1: remove worktrees (matching Go `command_cleanup.go` ordering and output).
+    let mut verified: Vec<(&CleanupCandidate, gix::ObjectId, gix::ObjectId)> =
+        Vec::with_capacity(candidates.len());
     for c in candidates {
         let task_lock_path =
             repo_state_dir(&opened.common_dir).join(format!("task-{}.lock", c.number));
@@ -4487,8 +5048,17 @@ pub fn apply_cleanup(
                 work_dir: wt_path.clone(),
             };
             remove_worktree(opened, env, wt_name, &exp_paths, &wt_head, true)?;
-            let _ = writeln!(out, "Removed worktree {}", wt_path.display());
+            let _ = writeln!(out, "Removed {}", wt_path.display());
         }
+        verified.push((c, cur_id, cur_dest_tip));
+    }
+
+    // Pass 2: delete branches (matching Go `command_cleanup.go`).
+    for (c, cur_id, cur_dest_tip) in verified {
+        let task_lock_path =
+            repo_state_dir(&opened.common_dir).join(format!("task-{}.lock", c.number));
+        let _task_lock = StateLock::try_exclusive(&task_lock_path)
+            .map_err(|e| format!("task {} is locked: {e}", c.id))?;
 
         // Pin BOTH `c.branch` and `c.dest_ref` in `RefTransaction` so neither can move during delete!
         let mut expected = BTreeMap::new();
@@ -4504,7 +5074,8 @@ pub fn apply_cleanup(
         )
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
-        let _ = writeln!(out, "Removed branch {}", c.branch);
+        let short_branch = c.branch.strip_prefix("refs/heads/").unwrap_or(&c.branch);
+        let _ = writeln!(out, "Removed branch {short_branch}");
     }
     Ok(())
 }
