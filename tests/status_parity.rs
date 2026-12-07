@@ -446,7 +446,7 @@ fn test_describe_activity_semantics_and_json_schema() {
     write_task_session(&state_dir, 1, &rec1).unwrap();
     let _run_lock1 = StateLock::try_exclusive(&run_lock_path(&state_dir, 1)).unwrap();
 
-    // Task 2: active in git, run-2.lock released, task-2.lock held (post-Pi merge), elapsed_ms=90s.
+    // Task 2: active in git, run-2.lock released, example-2.lock held (post-Pi merge), elapsed_ms=90s.
     write_session_fixture(
         &state_dir,
         2,
@@ -460,7 +460,7 @@ fn test_describe_activity_semantics_and_json_schema() {
     write_task_session(&state_dir, 2, &rec2).unwrap();
     let run_lock2 = StateLock::try_exclusive(&run_lock_path(&state_dir, 2)).unwrap();
     drop(run_lock2);
-    let _task_lock2 = StateLock::try_exclusive(&task_lock_path(&state_dir, 2)).unwrap();
+    let _task_lock2 = StateLock::try_exclusive(&task_lock_path(&state_dir, "EXAMPLE", 2)).unwrap();
 
     // Task 3: active in git, both locks released -> crashed -> blocked with stopped reason.
     write_session_fixture(
@@ -475,7 +475,7 @@ fn test_describe_activity_semantics_and_json_schema() {
     rec3.set_elapsed_duration(Duration::from_secs(45));
     write_task_session(&state_dir, 3, &rec3).unwrap();
 
-    // Task 4: done in git with task-4.lock held (e.g. `tasks merge 4`) -> stays done, excluded!
+    // Task 4: done in git with example-4.lock held (e.g. `tasks merge 4`) -> stays done, excluded!
     write_session_fixture(
         &state_dir,
         4,
@@ -484,9 +484,9 @@ fn test_describe_activity_semantics_and_json_schema() {
         t0,
         &[],
     );
-    let _task_lock4 = StateLock::try_exclusive(&task_lock_path(&state_dir, 4)).unwrap();
+    let _task_lock4 = StateLock::try_exclusive(&task_lock_path(&state_dir, "EXAMPLE", 4)).unwrap();
 
-    // Task 5: legacy claim with empty branch + task-5.lock held -> active without PID.
+    // Task 5: legacy claim with empty branch + example-5.lock held -> active without PID.
     write_task_session(
         &state_dir,
         5,
@@ -498,7 +498,7 @@ fn test_describe_activity_semantics_and_json_schema() {
         },
     )
     .unwrap();
-    let _task_lock5 = StateLock::try_exclusive(&task_lock_path(&state_dir, 5)).unwrap();
+    let _task_lock5 = StateLock::try_exclusive(&task_lock_path(&state_dir, "EXAMPLE", 5)).unwrap();
 
     // Direct describe_task_activity checks.
     let d1 = describe_task_activity(&state_dir, &store.read(1).unwrap(), false).unwrap();

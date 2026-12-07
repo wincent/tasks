@@ -43,6 +43,11 @@ impl Task {
             .to_owned()
     }
 
+    pub fn prefix(&self) -> String {
+        let id = self.id();
+        id.rsplit_once('-').map(|(p, _)| p.to_owned()).unwrap_or(id)
+    }
+
     pub fn artifact_directory(&self) -> String {
         format!("{ARTIFACT_STORAGE}/{}", self.id())
     }

@@ -12,9 +12,12 @@ use crate::safe_fs::FileIdentity;
 
 /// Permanent-inode `flock` lock matching `internal/state/lock.go`.
 /// Closing releases the flock without ever unlinking the lock file.
+/// File descriptors are not inherited by subprocesses unless explicitly lent
+/// via [`StateLock::lend`].
 pub struct StateLock {
     file: Option<File>,
     path: PathBuf,
+    lent: bool,
 }
 
 #[derive(Debug)]
@@ -102,29 +105,87 @@ fn parent_dir(path: &Path) -> &Path {
     }
 }
 
+/// Ensure a local state directory exists with mode `0o700` and is a real
+/// directory (not a symlink or non-directory), matching Go's
+/// `ensureOperationStateDirectory` in `internal/cli/worktrees.go`.
+pub fn ensure_state_dir(dir: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let clean: PathBuf = dir.components().collect();
+    let target = if clean.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        clean
+    };
+    match fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+                return Err("task state must be a real directory".to_string());
+            }
+            return Ok(target);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    match fs::DirBuilder::new().mode(0o700).create(&target) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    let meta = fs::symlink_metadata(&target).map_err(|e| e.to_string())?;
+    if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+        return Err("task state must be a real directory".to_string());
+    }
+    Ok(target)
+}
+
+/// Check an existing state directory without creating it.
+/// Returns `Ok(false)` when absent, `Ok(true)` when it is a real directory,
+/// and `Err("task state must be a real directory")` when it is a symlink or
+/// non-directory.
+pub fn validate_existing_state_dir(dir: &Path) -> Result<bool, String> {
+    let clean: PathBuf = dir.components().collect();
+    let target = if clean.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        clean
+    };
+    match fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+                return Err("task state must be a real directory".to_string());
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 impl StateLock {
     pub fn try_exclusive(path: &Path) -> Result<Self, LockError> {
-        fs::create_dir_all(parent_dir(path)).map_err(|e| LockError::Io(e.to_string()))?;
+        ensure_state_dir(parent_dir(path)).map_err(LockError::Io)?;
         let file = open_lock_file(path)?;
         try_flock(&file, path, libc::LOCK_EX)?;
         Ok(Self {
             file: Some(file),
             path: path.to_path_buf(),
+            lent: false,
         })
     }
 
     pub fn try_shared(path: &Path) -> Result<Self, LockError> {
-        fs::create_dir_all(parent_dir(path)).map_err(|e| LockError::Io(e.to_string()))?;
+        ensure_state_dir(parent_dir(path)).map_err(LockError::Io)?;
         let file = open_lock_file(path)?;
         try_flock(&file, path, libc::LOCK_SH)?;
         Ok(Self {
             file: Some(file),
             path: path.to_path_buf(),
+            lent: false,
         })
     }
 
     pub fn acquire_with_timeout(path: &Path, timeout: Duration) -> Result<Self, LockError> {
-        fs::create_dir_all(parent_dir(path)).map_err(|e| LockError::Io(e.to_string()))?;
+        ensure_state_dir(parent_dir(path)).map_err(LockError::Io)?;
         let file = open_lock_file(path)?;
         let deadline = Instant::now() + timeout;
         loop {
@@ -133,6 +194,7 @@ impl StateLock {
                     return Ok(Self {
                         file: Some(file),
                         path: path.to_path_buf(),
+                        lent: false,
                     });
                 }
                 Err(LockError::Busy) => {
@@ -146,6 +208,42 @@ impl StateLock {
         }
     }
 
+    /// Duplicate the open-file description without `O_CLOEXEC`, preserving
+    /// continuous `flock` ownership across a launcher/child handoff (matching
+    /// Go `internal/state/lock.go:Lend`). Once lent, dropping `StateLock`
+    /// closes only this descriptor without calling `LOCK_UN`, so any child or
+    /// descendant holding the inherited descriptor keeps the lock held until
+    /// the last descriptor closes.
+    pub fn lend(&mut self) -> Result<File, LockError> {
+        let Some(ref file) = self.file else {
+            return Err(LockError::Io("task operation lock is closed".to_string()));
+        };
+        let dup_fd = unsafe { libc::dup(file.as_raw_fd()) };
+        if dup_fd < 0 {
+            return Err(LockError::Io(std::io::Error::last_os_error().to_string()));
+        }
+        self.lent = true;
+        Ok(unsafe { File::from_raw_fd(dup_fd) })
+    }
+
+    /// Explicitly unlock before closing even if [`StateLock::lend`] was called.
+    /// Call only after any child that received a lent descriptor has exited.
+    pub fn release(&mut self) {
+        self.close_inner(true);
+    }
+
+    fn close_inner(&mut self, force_unlock: bool) {
+        if let Some(file) = self.file.take() {
+            if force_unlock || !self.lent {
+                // Explicitly unlock before closing so a concurrent fork() in
+                // another thread cannot keep the flock alive until its execve()
+                // closes the inherited O_CLOEXEC descriptor.
+                unlock_flock(&file);
+            }
+            drop(file);
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -153,10 +251,7 @@ impl StateLock {
 
 impl Drop for StateLock {
     fn drop(&mut self) {
-        if let Some(file) = self.file.take() {
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-            drop(file);
-        }
+        self.close_inner(false);
     }
 }
 
@@ -400,7 +495,7 @@ fn atomic_write_inner(path: &Path, data: &[u8], sync_dir: bool) -> Result<(), St
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     let dir = parent_dir(path);
-    fs::create_dir_all(dir).map_err(|e| format!("create state dir {}: {e}", dir.display()))?;
+    ensure_state_dir(dir)?;
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -495,9 +590,10 @@ impl DurableBatch {
     }
 }
 
-/// Compute local state directory under `<common_dir>/tasks-state` (or custom root).
+/// Compute local state directory under `<common_dir>/tasks` (matching Go
+/// `internal/cli/worktrees.go:stateDirectory`).
 pub fn repo_state_dir(common_dir: &Path) -> PathBuf {
-    common_dir.join("tasks-state")
+    common_dir.join("tasks")
 }
 
 #[allow(dead_code)]
@@ -508,7 +604,218 @@ fn _keep_meta_ext(m: &fs::Metadata) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Command;
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn repo_state_dir_uses_common_dir_tasks() {
+        assert_eq!(
+            repo_state_dir(Path::new("/repo/.git")),
+            Path::new("/repo/.git/tasks")
+        );
+    }
+
+    #[test]
+    fn ensure_state_dir_creates_0700_dir_and_rejects_symlinks_and_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // 1. Creates a new 0700 real directory.
+        let state_dir = tmp.path().join("tasks");
+        assert!(!validate_existing_state_dir(&state_dir).unwrap());
+        let created = ensure_state_dir(&state_dir).unwrap();
+        assert_eq!(created, state_dir);
+        let meta = fs::symlink_metadata(&state_dir).unwrap();
+        assert!(meta.file_type().is_dir() && !meta.file_type().is_symlink());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        assert!(validate_existing_state_dir(&state_dir).unwrap());
+
+        // 2. Existing real directory succeeds.
+        assert_eq!(ensure_state_dir(&state_dir).unwrap(), state_dir);
+
+        // 3. Symlink to a real directory (with and without trailing slash) fails closed.
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let sym_dir = tmp.path().join("sym-tasks");
+        symlink(&outside, &sym_dir).unwrap();
+        assert_eq!(
+            ensure_state_dir(&sym_dir).unwrap_err(),
+            "task state must be a real directory"
+        );
+        let sym_with_slash = PathBuf::from(format!("{}/", sym_dir.display()));
+        assert_eq!(
+            ensure_state_dir(&sym_with_slash).unwrap_err(),
+            "task state must be a real directory"
+        );
+        assert_eq!(
+            validate_existing_state_dir(&sym_dir).unwrap_err(),
+            "task state must be a real directory"
+        );
+
+        // All lock and atomic-write primitives refuse to follow the symlinked state dir.
+        let lock_in_sym = sym_dir.join("op.lock");
+        assert!(matches!(
+            StateLock::try_exclusive(&lock_in_sym),
+            Err(LockError::Io(ref m)) if m == "task state must be a real directory"
+        ));
+        assert!(matches!(
+            StateLock::try_shared(&lock_in_sym),
+            Err(LockError::Io(ref m)) if m == "task state must be a real directory"
+        ));
+        assert!(matches!(
+            StateLock::acquire_with_timeout(&lock_in_sym, Duration::from_millis(10)),
+            Err(LockError::Io(ref m)) if m == "task state must be a real directory"
+        ));
+        assert_eq!(
+            atomic_write(&sym_dir.join("claim-1.json"), b"{}\n").unwrap_err(),
+            "task state must be a real directory"
+        );
+        let mut batch = DurableBatch::default();
+        assert_eq!(
+            batch
+                .atomic_write(&sym_dir.join("claim-2.json"), b"{}\n")
+                .unwrap_err(),
+            "task state must be a real directory"
+        );
+        assert!(
+            fs::read_dir(&outside).unwrap().next().is_none(),
+            "symlink target directory must remain completely untouched"
+        );
+
+        // 4. Dangling symlink fails closed.
+        let dangling = tmp.path().join("dangling-tasks");
+        symlink(tmp.path().join("does-not-exist"), &dangling).unwrap();
+        assert_eq!(
+            ensure_state_dir(&dangling).unwrap_err(),
+            "task state must be a real directory"
+        );
+
+        // 5. Regular file fails closed.
+        let file_path = tmp.path().join("file-tasks");
+        fs::write(&file_path, b"not a dir").unwrap();
+        assert_eq!(
+            ensure_state_dir(&file_path).unwrap_err(),
+            "task state must be a real directory"
+        );
+        assert_eq!(
+            validate_existing_state_dir(&file_path).unwrap_err(),
+            "task state must be a real directory"
+        );
+    }
+
+    #[test]
+    fn state_lock_lend_preserves_flock_across_parent_drop_and_is_non_cloexec_and_readonly() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // Exclusive lock lending.
+        let excl_path = tmp.path().join("excl.lock");
+        fs::write(&excl_path, b"keep").unwrap();
+        let mut excl = StateLock::try_exclusive(&excl_path).unwrap();
+        let mut lent_excl = excl.lend().unwrap();
+        let flags = unsafe { libc::fcntl(lent_excl.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0, "F_GETFD failed");
+        assert_eq!(
+            flags & libc::FD_CLOEXEC,
+            0,
+            "lent descriptor must not have FD_CLOEXEC"
+        );
+        drop(excl);
+
+        // Lent descriptor is read-only (cannot write or truncate lock file).
+        assert!(lent_excl.write_all(b"mutate").is_err());
+        assert!(lent_excl.set_len(0).is_err());
+        assert_eq!(fs::read(&excl_path).unwrap(), b"keep");
+
+        // Lock stays held after parent StateLock dropped.
+        assert!(matches!(
+            StateLock::try_exclusive(&excl_path),
+            Err(LockError::Busy)
+        ));
+        assert!(probe_lock_held(&excl_path).unwrap());
+
+        // Closing the lent descriptor releases the lock.
+        drop(lent_excl);
+        assert!(!probe_lock_held(&excl_path).unwrap());
+        let _reacquired = StateLock::try_exclusive(&excl_path).unwrap();
+        drop(_reacquired);
+
+        // Shared lock lending.
+        let shared_path = tmp.path().join("shared.lock");
+        let mut shared = StateLock::try_shared(&shared_path).unwrap();
+        let lent_shared = shared.lend().unwrap();
+        let sflags = unsafe { libc::fcntl(lent_shared.as_raw_fd(), libc::F_GETFD) };
+        assert_eq!(sflags & libc::FD_CLOEXEC, 0);
+        drop(shared);
+
+        assert!(matches!(
+            StateLock::try_exclusive(&shared_path),
+            Err(LockError::Busy)
+        ));
+        assert!(probe_any_lock_held(&shared_path).unwrap());
+        let concurrent_shared = StateLock::try_shared(&shared_path).unwrap();
+        drop(concurrent_shared);
+
+        drop(lent_shared);
+        assert!(!probe_any_lock_held(&shared_path).unwrap());
+        let _excl_after = StateLock::try_exclusive(&shared_path).unwrap();
+        drop(_excl_after);
+
+        // Explicit release() unlocks even after lend(), and lend() after release() fails.
+        let rel_path = tmp.path().join("release.lock");
+        let mut rel = StateLock::try_exclusive(&rel_path).unwrap();
+        let _still_open = rel.lend().unwrap();
+        rel.release();
+        assert!(matches!(rel.lend(), Err(LockError::Io(_))));
+        let _reacquired_rel = StateLock::try_exclusive(&rel_path).unwrap();
+    }
+
+    #[test]
+    fn state_lock_lend_persists_in_child_process_after_parent_drop() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lock_path = tmp.path().join("child.lock");
+        let ready = tmp.path().join("ready");
+        let gate = tmp.path().join("gate");
+
+        let mut lock = StateLock::try_exclusive(&lock_path).unwrap();
+        let lent = lock.lend().unwrap();
+        let mut child = Command::new("/bin/sh")
+            .current_dir(tmp.path())
+            .args([
+                "-c",
+                "touch \"$1\"; while [ ! -f \"$2\" ]; do sleep 0.02; done",
+                "sh",
+                ready.to_str().unwrap(),
+                gate.to_str().unwrap(),
+            ])
+            .spawn()
+            .unwrap();
+        // Drop BOTH the parent StateLock and parent's lent duplicate immediately.
+        drop(lent);
+        drop(lock);
+
+        for _ in 0..200 {
+            if ready.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "child never started");
+        assert!(
+            matches!(StateLock::try_exclusive(&lock_path), Err(LockError::Busy)),
+            "lock must remain busy in child after parent dropped lock"
+        );
+        assert!(probe_lock_held(&lock_path).unwrap());
+
+        fs::write(&gate, b"go").unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success());
+
+        assert!(
+            !probe_lock_held(&lock_path).unwrap(),
+            "lock must be released once child exits"
+        );
+        let _reacquired = StateLock::try_exclusive(&lock_path).unwrap();
+    }
 
     #[test]
     fn parent_dir_normalizes_empty_parent_to_dot() {

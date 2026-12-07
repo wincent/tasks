@@ -17,7 +17,7 @@ use crate::history::{
 use crate::inspect::{read_head, reference_exact, require_idle, status_and_index_audit, tree_at};
 use crate::safe_fs::{MAX_CONFIG_BYTES, SafeFsError, read_bounded_regular_file};
 use crate::signing::{parse_signing_policy, sign_payload};
-use crate::state::{StateLock, atomic_write, repo_state_dir};
+use crate::state::{StateLock, atomic_write, repo_state_dir, validate_existing_state_dir};
 use crate::transactions::{
     RefTransaction, SignatureEnv, TreeEdit, branch_signatures, commit_buffer, edit_tree,
     evaluate_branch_config, validate_index_format_file, write_signed_commit,
@@ -813,6 +813,10 @@ impl<'a> TaskStore<'a> {
         }
         for &(rel, bytes) in upserts {
             let full = self.worktree_path.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create task worktree dir {}: {e}", parent.display()))?;
+            }
             atomic_write(&full, bytes)?;
         }
         let target_index = wt_opened
@@ -1039,7 +1043,7 @@ fn lookup_blob_oid_in_tree(
 fn _keep_safe_fs(_: SafeFsError) {}
 
 /// Verify `refs/heads/tasks` shares no commit ancestry with `target_id`
-/// (with best-effort persisted witness cache under `<common_dir>/tasks-state/history-independence`).
+/// (with best-effort persisted witness cache under `<common_dir>/tasks/history-independence`).
 pub fn verify_history_independence(
     opened: &OpenedRepository,
     tasks_id: gix::ObjectId,
@@ -1074,8 +1078,11 @@ pub fn verify_history_independence(
             ));
         }
     }
-    // Best-effort witness persistence when state dir exists.
-    if witness_path.parent().is_some_and(std::path::Path::is_dir) {
+    // Best-effort witness persistence when state dir exists as a real directory.
+    if witness_path
+        .parent()
+        .is_some_and(|dir| validate_existing_state_dir(dir).unwrap_or(false))
+    {
         let existing = fs::read_to_string(&witness_path).unwrap_or_else(|_| "v1\n".to_string());
         let mut lines: Vec<&str> = existing
             .lines()

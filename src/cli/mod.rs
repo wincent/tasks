@@ -13,7 +13,7 @@ use crate::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_clos
 use crate::inspect::{
     STATUS_IGNORED, STATUS_WT_NEW, read_head, reference_exact, status_and_index_audit,
 };
-use crate::process::{InteractiveOutcome, run_interactive_detailed};
+use crate::process::{InteractiveOutcome, run_interactive_detailed_with_files};
 use crate::query::{QueryRecord, format_utc_rfc3339, parse_query};
 use crate::safe_fs::read_bounded_regular_file;
 use crate::state::{LockError, StateLock, repo_state_dir};
@@ -32,7 +32,7 @@ use args::{
 };
 use workflow::{
     HomeAbbreviator, PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions, WatchError,
-    WorkflowError, apply_cleanup, build_status_report, checkout_use_lock_path,
+    WorkflowError, acquire_task_lock, apply_cleanup, build_status_report, checkout_use_lock_path,
     describe_task_activity, edit_in_editor, find_cleanup_candidates, find_executable_in_path,
     find_task_worktree, launch_detached_background, launch_parallel_runs, launch_pi,
     merge_task_with_presentation, remove_editor_draft, render_status_report, run_detached_command,
@@ -889,9 +889,8 @@ fn cmd_note(args: &ParsedArgs, ctx: &mut CliContext<'_>, is_close: bool) -> Resu
     let opened = open_repo(ctx)?;
     let mut store = TaskStore::open(&opened, &ctx.env)?;
     let n = parse_task_arg(&args.positional[0], &store.config.prefix)?;
-    let task_lock_path = repo_state_dir(&opened.common_dir).join(format!("task-{n}.lock"));
-    let _task_lock = crate::state::StateLock::try_exclusive(&task_lock_path)
-        .map_err(|e| format!("task {n} is locked: {e}"))?;
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let _task_lock = acquire_task_lock(&state_dir, &store.config.prefix, n)?;
     let task = store.read(n)?;
     let id = task.id();
 
@@ -949,9 +948,8 @@ fn cmd_edit(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
     let opened = open_repo(ctx)?;
     let mut store = TaskStore::open(&opened, &ctx.env)?;
     let n = parse_task_arg(&args.positional[0], &store.config.prefix)?;
-    let task_lock_path = repo_state_dir(&opened.common_dir).join(format!("task-{n}.lock"));
-    let _task_lock = crate::state::StateLock::try_exclusive(&task_lock_path)
-        .map_err(|e| format!("task {n} is locked: {e}"))?;
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let _task_lock = acquire_task_lock(&state_dir, &store.config.prefix, n)?;
     let task = store.read(n)?;
     let id = task.id();
     let old_rel = store.relative_path(&task);
@@ -1043,15 +1041,16 @@ fn cmd_edit(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), String> {
     Ok(())
 }
 
-fn acquire_task_locks(state_dir: &Path, numbers: &[usize]) -> Result<Vec<StateLock>, String> {
+fn acquire_task_locks(
+    state_dir: &Path,
+    prefix: &str,
+    numbers: &[usize],
+) -> Result<Vec<StateLock>, String> {
     let mut sorted: Vec<usize> = numbers.to_vec();
     sorted.sort_unstable();
     let mut locks = Vec::with_capacity(sorted.len());
     for n in sorted {
-        let path = state_dir.join(format!("task-{n}.lock"));
-        let lock =
-            StateLock::try_exclusive(&path).map_err(|e| format!("task {n} is locked: {e}"))?;
-        locks.push(lock);
+        locks.push(acquire_task_lock(state_dir, prefix, n)?);
     }
     Ok(locks)
 }
@@ -1137,7 +1136,7 @@ fn cmd_archive(args: &ParsedArgs, ctx: &mut CliContext<'_>, archive: bool) -> Re
             return Ok(());
         }
         let nums: Vec<usize> = selected.iter().map(|t| t.number).collect();
-        let _locks = acquire_task_locks(&state_dir, &nums)?;
+        let _locks = acquire_task_locks(&state_dir, &store.config.prefix, &nums)?;
         let moved = store.move_tasks(&nums, true, &ctx.sig_env)?;
         let _ = writeln!(ctx.stdout, "Archived {} task(s).", moved.len());
         return Ok(());
@@ -1163,7 +1162,7 @@ fn cmd_archive(args: &ParsedArgs, ctx: &mut CliContext<'_>, archive: bool) -> Re
         nums.push(n);
     }
     let _locks = if archive {
-        Some(acquire_task_locks(&state_dir, &nums)?)
+        Some(acquire_task_locks(&state_dir, &store.config.prefix, &nums)?)
     } else {
         None
     };
@@ -1254,7 +1253,7 @@ fn cmd_sh(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
     let id = task.id();
 
     let lease_path = checkout_use_lock_path(&repo_state_dir(&opened.common_dir), &id);
-    let _checkout_lease = StateLock::try_shared(&lease_path).map_err(|e| match e {
+    let mut checkout_lease = StateLock::try_shared(&lease_path).map_err(|e| match e {
         LockError::Busy => {
             CommandError::Message(format!("checkout cleanup in progress for {id}; retry"))
         }
@@ -1270,7 +1269,13 @@ fn cmd_sh(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
             .ok_or_else(|| format!("no checkout for {id}"))?
     };
 
-    match run_interactive_detailed(&args.passthrough, Some(&wt_path), &[]) {
+    // Keep the shared flock alive in the child process even if the launcher
+    // dies before waiting or if the command leaves background grandchildren.
+    let loan = checkout_lease
+        .lend()
+        .map_err(|e| CommandError::Message(e.to_string()))?;
+
+    match run_interactive_detailed_with_files(&args.passthrough, Some(&wt_path), &[], vec![loan]) {
         InteractiveOutcome::Exited(0) => Ok(()),
         InteractiveOutcome::Exited(code) => Err(CommandError::Exit {
             code,
@@ -1281,8 +1286,10 @@ fn cmd_sh(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
             message: format!("{:?}: terminated by signal {sig}", args.passthrough[0]),
         }),
         InteractiveOutcome::SpawnError { code, message } => {
+            checkout_lease.release();
             Err(CommandError::Exit { code, message })
         }
+        InteractiveOutcome::WaitError { message } => Err(CommandError::Exit { code: 1, message }),
     }
 }
 

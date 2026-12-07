@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -192,14 +193,18 @@ pub enum InteractiveOutcome {
     Exited(i32),
     Signaled(i32),
     SpawnError { code: i32, message: String },
+    WaitError { message: String },
 }
 
-/// Run an interactive external command inheriting stdio and distinguish normal
-/// exit codes, signal termination, and spawn failures (127 for ENOENT, 126 for EACCES).
-pub fn run_interactive_detailed(
+/// Run an interactive external command inheriting stdio and optional
+/// non-`O_CLOEXEC` file descriptors (closing parent duplicates immediately
+/// after `spawn`), distinguishing normal exit codes, signal termination,
+/// spawn failures (127 for ENOENT, 126 for EACCES), and wait failures.
+pub fn run_interactive_detailed_with_files(
     args: &[String],
     dir: Option<&Path>,
     extra_env: &[(String, String)],
+    inherited_files: Vec<File>,
 ) -> InteractiveOutcome {
     if args.is_empty() {
         return InteractiveOutcome::SpawnError {
@@ -215,7 +220,27 @@ pub fn run_interactive_detailed(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    match cmd.status() {
+    let mut child = match cmd.spawn() {
+        Ok(c) => {
+            // Child has inherited the non-CLOEXEC descriptors; close parent's
+            // duplicates immediately so unrelated threads cannot inherit them.
+            drop(inherited_files);
+            c
+        }
+        Err(e) => {
+            drop(inherited_files);
+            let code = match e.kind() {
+                std::io::ErrorKind::NotFound => 127,
+                std::io::ErrorKind::PermissionDenied => 126,
+                _ => 1,
+            };
+            return InteractiveOutcome::SpawnError {
+                code,
+                message: format!("run {:?}: {e}", args[0]),
+            };
+        }
+    };
+    match child.wait() {
         Ok(status) => {
             if let Some(code) = status.code() {
                 InteractiveOutcome::Exited(code)
@@ -225,25 +250,30 @@ pub fn run_interactive_detailed(
                 InteractiveOutcome::Exited(1)
             }
         }
-        Err(e) => {
-            let code = match e.kind() {
-                std::io::ErrorKind::NotFound => 127,
-                std::io::ErrorKind::PermissionDenied => 126,
-                _ => 1,
-            };
-            InteractiveOutcome::SpawnError {
-                code,
-                message: format!("run {:?}: {e}", args[0]),
-            }
-        }
+        Err(e) => InteractiveOutcome::WaitError {
+            message: format!("wait {:?}: {e}", args[0]),
+        },
     }
 }
 
-/// Run an interactive external command inheriting stdio.
-pub fn run_interactive(
+/// Run an interactive external command inheriting stdio and distinguish normal
+/// exit codes, signal termination, and spawn failures (127 for ENOENT, 126 for EACCES).
+pub fn run_interactive_detailed(
     args: &[String],
     dir: Option<&Path>,
     extra_env: &[(String, String)],
+) -> InteractiveOutcome {
+    run_interactive_detailed_with_files(args, dir, extra_env, Vec::new())
+}
+
+/// Run an interactive external command inheriting stdio and optional
+/// non-`O_CLOEXEC` file descriptors (closing parent duplicates immediately
+/// after `spawn`).
+pub fn run_interactive_with_files(
+    args: &[String],
+    dir: Option<&Path>,
+    extra_env: &[(String, String)],
+    inherited_files: Vec<File>,
 ) -> Result<i32, String> {
     if args.is_empty() {
         return Err("empty external command".to_string());
@@ -256,11 +286,30 @@ pub fn run_interactive(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let status = cmd.status().map_err(|e| format!("run {}: {e}", args[0]))?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => {
+            drop(inherited_files);
+            c
+        }
+        Err(e) => {
+            drop(inherited_files);
+            return Err(format!("run {}: {e}", args[0]));
+        }
+    };
+    let status = child.wait().map_err(|e| format!("wait {}: {e}", args[0]))?;
     Ok(status
         .code()
         .or_else(|| status.signal().map(|s| -s))
         .unwrap_or(1))
+}
+
+/// Run an interactive external command inheriting stdio.
+pub fn run_interactive(
+    args: &[String],
+    dir: Option<&Path>,
+    extra_env: &[(String, String)],
+) -> Result<i32, String> {
+    run_interactive_with_files(args, dir, extra_env, Vec::new())
 }
 
 fn quote_arg(value: &str) -> String {

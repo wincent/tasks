@@ -3,6 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use tasks::cli::workflow::task_lock_path;
 use tasks::cli::{CliContext, run_cli};
 use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
 use tasks::state::{StateLock, repo_state_dir};
@@ -209,11 +210,11 @@ fn test_listing_search_and_bare_recent_tty_and_piped_presentation() {
     let (code, _, err) = invoke(&repo_dir, &["archive", "6"], Opts::piped(tmp.path()));
     assert_eq!(code, 0, "{err}");
 
-    // Hold task-2.lock so task 2's effective status is genuinely `active`.
+    // Hold example-2.lock so task 2's effective status is genuinely `active`.
     let opened =
         open_fail_closed(&repo_dir, &clean_env(tmp.path()), &OpenHooks::default()).unwrap();
     let state_dir = repo_state_dir(&opened.common_dir);
-    let _active_lock = StateLock::try_exclusive(&state_dir.join("task-2.lock")).unwrap();
+    let _active_lock = StateLock::try_exclusive(&task_lock_path(&state_dir, "EXAMPLE", 2)).unwrap();
 
     // Dirty task 1 in tasks worktree so `(M)` marker appears.
     let tasks_dir = repo_dir.join("tasks");
@@ -366,7 +367,7 @@ fn test_empty_state_hints_across_list_search_and_bare_recent() {
     let opened =
         open_fail_closed(&repo_dir, &clean_env(tmp.path()), &OpenHooks::default()).unwrap();
     let state_dir = repo_state_dir(&opened.common_dir);
-    let _live = StateLock::try_exclusive(&state_dir.join("task-1.lock")).unwrap();
+    let _live = StateLock::try_exclusive(&task_lock_path(&state_dir, "HINT", 1)).unwrap();
 
     let (code, out, err) = invoke(&repo_dir, &["list", "open"], Opts::piped(tmp.path()));
     assert_eq!(code, 0);

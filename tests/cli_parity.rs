@@ -8,7 +8,7 @@ use std::time::Duration;
 use tasks::cli::workflow::{
     TaskSessionRecord, apply_cleanup, build_status_report, checkout_use_lock_path,
     ensure_task_worktree, find_cleanup_candidates, merge_task, prepare_pi_session,
-    run_hook_if_present, watch_status_loop_with_status,
+    run_hook_if_present, task_lock_path, watch_status_loop_with_status,
 };
 use tasks::cli::{CliContext, run_cli};
 use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
@@ -289,7 +289,7 @@ fn test_program_status_config_gating_and_command_selection() {
     // Point PATH / task lock so foreground `run 1` fails cleanly after starting ProgramStatus.
     let opened =
         open_fail_closed(&repo_dir, &clean_env(tmp.path()), &OpenHooks::default()).unwrap();
-    let lock_path = repo_state_dir(&opened.common_dir).join("task-1.lock");
+    let lock_path = task_lock_path(&repo_state_dir(&opened.common_dir), "PS", 1);
     let _busy = StateLock::try_exclusive(&lock_path).unwrap();
 
     // 2a. stderr_is_tty=true, stdout_is_tty=false -> emits OSC 7501 on stderr!
@@ -619,24 +619,27 @@ fn test_archive_query_tty_prompt_and_numbered_task_locking() {
         "got: {out}"
     );
 
-    // 3. Numbered `tasks archive 1 2` holds task-<n>.lock: if task-2 is locked, NEITHER is archived!
+    // 3. Numbered `tasks archive 1 2` holds `<prefix>-<n>.lock`: if task 2 is locked, NEITHER is archived!
     let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
     let state_dir = repo_state_dir(&opened.common_dir);
-    let lock2 = StateLock::try_exclusive(&state_dir.join("task-2.lock")).unwrap();
+    let lock2 = StateLock::try_exclusive(&task_lock_path(&state_dir, "ARC", 2)).unwrap();
     let (code, _, err) = invoke(
         &repo_dir,
         &["archive", "1", "2"],
         CliOpts::non_tty(tmp.path()),
     );
     assert_eq!(code, 1);
-    assert!(err.contains("task 2 is locked"), "got: {err}");
+    assert!(
+        err.contains("ARC-2 already has a running agent or task operation"),
+        "got: {err}"
+    );
     let (_, list_out, _) = invoke(&repo_dir, &["list"], CliOpts::non_tty(tmp.path()));
     assert!(
         list_out.contains("ARC-1") && list_out.contains("ARC-2"),
         "neither task should be archived when one lock is held: {list_out}"
     );
 
-    // 4. TTY `archive --query` with "yes\n" also respects task-<n>.lock!
+    // 4. TTY `archive --query` with "yes\n" also respects `<prefix>-<n>.lock`!
     let mut tty_yes_locked = CliOpts::non_tty(tmp.path());
     tty_yes_locked.stdin_is_tty = true;
     tty_yes_locked.stdout_is_tty = true;
@@ -647,7 +650,10 @@ fn test_archive_query_tty_prompt_and_numbered_task_locking() {
         tty_yes_locked,
     );
     assert_eq!(code, 1);
-    assert!(err.contains("task 2 is locked"), "got: {err}");
+    assert!(
+        err.contains("ARC-2 already has a running agent or task operation"),
+        "got: {err}"
+    );
     drop(lock2);
 
     // 5. Duplicate task numbers rejected cleanly without self-deadlock.
@@ -733,14 +739,14 @@ fn test_sh_propagates_exit_codes_verbatim_and_holds_shared_checkout_use_lock() {
     );
     assert_eq!(code, 127);
 
-    // 2. `tasks sh` works while `task-1.lock` is held by an agent.
-    let task_lock = StateLock::try_exclusive(&state_dir.join("task-1.lock")).unwrap();
+    // 2. `tasks sh` works while `sh-1.lock` is held by an agent.
+    let task_lock = StateLock::try_exclusive(&task_lock_path(&state_dir, "SH", 1)).unwrap();
     let (code, _, err) = invoke(
         &repo_dir,
         &["sh", "1", "--", "/bin/sh", "-c", "exit 0"],
         CliOpts::non_tty(tmp.path()),
     );
-    assert_eq!(code, 0, "tasks sh should ignore task-1.lock: {err}");
+    assert_eq!(code, 0, "tasks sh should ignore sh-1.lock: {err}");
     drop(task_lock);
 
     // 3. `tasks sh` fails while exclusive `checkout-use-sh-1.lock` is held (cleanup in progress).
@@ -893,7 +899,7 @@ fn test_status_read_only_merge_probe_full_json_paths_and_metadata() {
     let _ = fs::remove_dir_all(&state_dir);
     assert!(!state_dir.exists());
 
-    // 1. `build_status_report` and `tasks status --json` must NOT create `tasks-state/` or `merge.lock`.
+    // 1. `build_status_report` and `tasks status --json` must NOT create `<common_dir>/tasks/` or `merge.lock`.
     let store = TaskStore::open(&opened, &env).unwrap();
     let report = build_status_report(&opened, &env, &store).unwrap();
     assert!(!report.merging);

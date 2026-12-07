@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -25,7 +25,9 @@ use crate::inspect::{
     read_head, reference_exact, references_with_prefix, remove_worktree, require_idle,
     status_and_index_audit,
 };
-use crate::process::{format_failure, run_captured, run_interactive, split_words};
+use crate::process::{
+    format_failure, run_captured, run_interactive, run_interactive_with_files, split_words,
+};
 use crate::query::{format_utc_rfc3339, format_utc_rfc3339_nano, parse_rfc3339_system_time};
 use crate::safe_fs::{
     create_private_temp_dir, open_regular_file, open_regular_truncate, read_bounded_regular_file,
@@ -34,8 +36,8 @@ use crate::safe_fs::{
 use crate::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
 use crate::sparse_merge::{SparseMergeError, merge_clean_into_index};
 use crate::state::{
-    DurableBatch, LockError, LockProbeCache, StateLock, atomic_write, probe_lock_held,
-    repo_state_dir,
+    DurableBatch, LockError, LockProbeCache, StateLock, atomic_write, ensure_state_dir,
+    probe_lock_held, repo_state_dir,
 };
 use crate::store::{
     Task, TaskStore, append_note, format_id, has_merge_conflict, parse_number, parse_topic,
@@ -966,9 +968,9 @@ pub fn merge_task_with_presentation(
     out_pres: Presentation,
     err_pres: Presentation,
 ) -> Result<(), WorkflowError> {
-    let task_lock_path = repo_state_dir(&opened.common_dir).join(format!("task-{number}.lock"));
-    let _task_lock = StateLock::try_exclusive(&task_lock_path)
-        .map_err(|e| WorkflowError::Message(format!("task {number} is locked: {e}")))?;
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let _task_lock = acquire_task_lock(&state_dir, &store.config.prefix, number)
+        .map_err(WorkflowError::Message)?;
     merge_task_locked(
         opened,
         env,
@@ -1527,6 +1529,10 @@ pub fn run_detached_command(
     let first_log = run_log_path(&state_dir, numbers[0]);
     let mut reporter =
         DetachedReadyReporter::from_raw_fd(ready_fd, first_log.display().to_string());
+    if let Err(e) = ensure_state_dir(&state_dir) {
+        reporter.report_error(1, &e);
+        return Err(WorkflowError::Message(e));
+    }
 
     for &n in numbers {
         let log_path = run_log_path(&state_dir, n);
@@ -2166,17 +2172,13 @@ fn prevalidate_parallel_launch(
         titles.insert(n, task.title);
     }
     let state_dir = repo_state_dir(&opened.common_dir);
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&state_dir)
-        .map_err(|e| format!("create state directory {}: {e}", state_dir.display()))?;
+    ensure_state_dir(&state_dir)?;
     Ok((store.config.prefix.clone(), state_dir, titles))
 }
 
 /// Run multiple task numbers concurrently in isolated worker processes with
 /// stdout/stderr redirected to per-task `run-<N>.log` files under
-/// `<common_dir>/tasks-state/`, matching Go `main:internal/cli/parallel.go`.
+/// `<common_dir>/tasks/`, matching Go `main:internal/cli/parallel.go`.
 ///
 /// Waits directly on `child.wait()` (never blocking on pipe EOF if a detached
 /// grandchild inherits stdout/stderr), presents a scoped live watch view on an
@@ -3657,15 +3659,58 @@ pub fn run_lock_path(state_dir: &Path, number: usize) -> PathBuf {
     state_dir.join(format!("run-{number}.lock"))
 }
 
-pub fn task_lock_path(state_dir: &Path, number: usize) -> PathBuf {
-    state_dir.join(format!("task-{number}.lock"))
+/// Return the task-wide operation lock path `<state_dir>/<prefix_lower>-<N>.lock`,
+/// using `task-run-<N>.lock` when the repository prefix is `RUN` so it does not
+/// collide with `run-<N>.lock` (matching Go `internal/cli/worktrees.go:351-360`).
+pub fn task_lock_path(state_dir: &Path, prefix: &str, number: usize) -> PathBuf {
+    let name = format!("{}-{number}.lock", prefix.to_ascii_lowercase());
+    let path = state_dir.join(&name);
+    if path == run_lock_path(state_dir, number) {
+        return state_dir.join(format!("task-{name}"));
+    }
+    path
 }
 
-fn active_lock_path(state_dir: &Path, number: usize, saved: Option<&TaskSessionRecord>) -> PathBuf {
+/// Format a busy task lock error matching Go `internal/cli/worktrees.go:366-372`:
+/// `<ID> already has a running agent or task operation` (appending `: <worktree>`
+/// when a saved checkout is known).
+pub fn task_lock_busy_error(state_dir: &Path, prefix: &str, number: usize) -> String {
+    let id = format_id(prefix, number);
+    if let Ok(Some(saved)) = read_task_session(state_dir, number) {
+        if !saved.worktree.is_empty() {
+            return format!(
+                "{id} already has a running agent or task operation: {}",
+                saved.worktree
+            );
+        }
+    }
+    format!("{id} already has a running agent or task operation")
+}
+
+/// Acquire the exclusive task operation lock for `(prefix, number)`, formatting
+/// contention with [`task_lock_busy_error`] (matching Go `internal/cli/worktrees.go:374-380`).
+pub fn acquire_task_lock(
+    state_dir: &Path,
+    prefix: &str,
+    number: usize,
+) -> Result<StateLock, String> {
+    let path = task_lock_path(state_dir, prefix, number);
+    StateLock::try_exclusive(&path).map_err(|e| match e {
+        LockError::Busy => task_lock_busy_error(state_dir, prefix, number),
+        LockError::Io(msg) => msg,
+    })
+}
+
+fn active_lock_path(
+    state_dir: &Path,
+    prefix: &str,
+    number: usize,
+    saved: Option<&TaskSessionRecord>,
+) -> PathBuf {
     if let Some(rec) = saved {
         if rec.branch.is_empty() {
             // Older launchers only held the task-wide lifetime lock.
-            return task_lock_path(state_dir, number);
+            return task_lock_path(state_dir, prefix, number);
         }
     }
     run_lock_path(state_dir, number)
@@ -4069,10 +4114,24 @@ pub fn launch_pi_with_detached(
         ));
     }
 
+    struct TaskLockGuard {
+        lock: StateLock,
+        release_on_drop: bool,
+    }
+    impl Drop for TaskLockGuard {
+        fn drop(&mut self) {
+            if self.release_on_drop {
+                self.lock.release();
+            }
+        }
+    }
+
     let state_dir = repo_state_dir(&opened.common_dir);
-    let task_lock_path = state_dir.join(format!("task-{number}.lock"));
-    let _task_lock = StateLock::try_exclusive(&task_lock_path)
-        .map_err(|e| WorkflowError::Message(format!("task {number} is locked: {e}")))?;
+    let mut task_lock = TaskLockGuard {
+        lock: acquire_task_lock(&state_dir, &store.config.prefix, number)
+            .map_err(WorkflowError::Message)?,
+        release_on_drop: true,
+    };
     let task = store.read(number)?;
     let original_status = task.status.clone();
     let id = task.id();
@@ -4098,8 +4157,8 @@ pub fn launch_pi_with_detached(
         number,
         env.home.as_deref(),
     )?;
-    let run_lock = StateLock::try_exclusive(&run_lock_path(&state_dir, number))
-        .map_err(|e| WorkflowError::Message(format!("task {number} run is locked: {e}")))?;
+    let mut run_lock = StateLock::try_exclusive(&run_lock_path(&state_dir, number))
+        .map_err(|e| WorkflowError::Message(e.to_string()))?;
 
     // Mark active while running.
     if task.status != "active" {
@@ -4191,8 +4250,17 @@ pub fn launch_pi_with_detached(
         }
     }
 
+    let loan = task_lock
+        .lock
+        .lend()
+        .map_err(|e| WorkflowError::Message(e.to_string()))?;
+    let live = run_lock
+        .lend()
+        .map_err(|e| WorkflowError::Message(e.to_string()))?;
+    task_lock.release_on_drop = false;
+
     if interactive {
-        let run_res = run_interactive(&args, Some(&scope), &extra_env);
+        let run_res = run_interactive_with_files(&args, Some(&scope), &extra_env, vec![loan, live]);
         session.finish_run(SystemTime::now());
         let _ = write_task_session(&state_dir, number, &session);
         drop(run_lock);
@@ -4230,14 +4298,24 @@ pub fn launch_pi_with_detached(
             });
         }
         let mut child = match cmd.spawn() {
-            Ok(c) => c,
+            Ok(c) => {
+                // Child inherited the non-CLOEXEC lock descriptors; close
+                // parent duplicates immediately.
+                drop(loan);
+                drop(live);
+                c
+            }
             Err(e) => {
+                drop(loan);
+                drop(live);
                 session.finish_run(SystemTime::now());
                 let _ = write_task_session(&state_dir, number, &session);
-                drop(run_lock);
+                run_lock.release();
+                task_lock.release_on_drop = true;
                 return Err(WorkflowError::Message(format!("spawn pi for {id}: {e}")));
             }
         };
+        let child_pid = child.id();
         let mut progress = PiJsonProgress {
             summary: String::new(),
             failure: String::new(),
@@ -4257,11 +4335,39 @@ pub fn launch_pi_with_detached(
             }
         }
         let wait_res = child.wait();
+        let pgid = child_pid as libc::pid_t;
+        let group_still_running = if pgid > 1 {
+            let rc = unsafe { libc::kill(-pgid, 0) };
+            rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        } else {
+            false
+        };
+        // Only force-unlock after launch when RequireGroupExit confirmed the
+        // entire process group exited cleanly (matching Go `launch.go:323-329`).
+        let release_locks = wait_res.is_ok() && !group_still_running;
+        task_lock.release_on_drop = release_locks;
         session.finish_run(SystemTime::now());
         let _ = write_task_session(&state_dir, number, &session);
-        drop(run_lock);
+        if release_locks {
+            run_lock.release();
+        } else {
+            drop(run_lock);
+        }
         let status =
             wait_res.map_err(|e| WorkflowError::Message(format!("wait for pi on {id}: {e}")))?;
+        if group_still_running {
+            return Err(record_launch_blocked(
+                store,
+                &state_dir,
+                number,
+                &id,
+                &wt_path,
+                &mut session,
+                "external command exited but its process group still has running tools; stop them before continuing"
+                    .to_string(),
+                sig_env,
+            ));
+        }
         let code = status
             .code()
             .or_else(|| status.signal().map(|s| 128 + s))
@@ -4721,8 +4827,9 @@ where
         });
     }
 
+    let prefix = task.prefix();
     let mut live = false;
-    let lock_path = active_lock_path(&state.directory, task.number, record.as_ref());
+    let lock_path = active_lock_path(&state.directory, &prefix, task.number, record.as_ref());
     let lock_name = lock_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if state.has(lock_name) {
         live = probe_lock(&lock_path)?;
@@ -4734,7 +4841,7 @@ where
             pid = record.as_ref().and_then(|r| r.pid).filter(|&p| p > 0);
         }
     } else if status == "active" {
-        let task_lock = task_lock_path(&state.directory, task.number);
+        let task_lock = task_lock_path(&state.directory, &prefix, task.number);
         let mut held = false;
         if lock_path != task_lock {
             let task_lock_name = task_lock.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -4987,7 +5094,8 @@ pub fn apply_cleanup(
             }
         }
     }
-    let merge_lock_path = repo_state_dir(&opened.common_dir).join("merge.lock");
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let merge_lock_path = state_dir.join("merge.lock");
     let _merge_lock =
         StateLock::acquire_with_timeout(&merge_lock_path, std::time::Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
@@ -4997,10 +5105,10 @@ pub fn apply_cleanup(
     let mut verified: Vec<(&CleanupCandidate, gix::ObjectId, gix::ObjectId)> =
         Vec::with_capacity(candidates.len());
     for c in candidates {
-        let task_lock_path =
-            repo_state_dir(&opened.common_dir).join(format!("task-{}.lock", c.number));
-        let _task_lock = StateLock::try_exclusive(&task_lock_path)
-            .map_err(|e| format!("task {} is locked: {e}", c.id))?;
+        let prefix =
+            c.id.strip_suffix(&format!("-{}", c.number))
+                .unwrap_or(&c.id);
+        let _task_lock = acquire_task_lock(&state_dir, prefix, c.number)?;
 
         // Re-read BOTH branch and destination fresh under lock and re-verify integration
         // so commits pushed between preview and `--apply` are NEVER deleted!
@@ -5055,10 +5163,10 @@ pub fn apply_cleanup(
 
     // Pass 2: delete branches (matching Go `command_cleanup.go`).
     for (c, cur_id, cur_dest_tip) in verified {
-        let task_lock_path =
-            repo_state_dir(&opened.common_dir).join(format!("task-{}.lock", c.number));
-        let _task_lock = StateLock::try_exclusive(&task_lock_path)
-            .map_err(|e| format!("task {} is locked: {e}", c.id))?;
+        let prefix =
+            c.id.strip_suffix(&format!("-{}", c.number))
+                .unwrap_or(&c.id);
+        let _task_lock = acquire_task_lock(&state_dir, prefix, c.number)?;
 
         // Pin BOTH `c.branch` and `c.dest_ref` in `RefTransaction` so neither can move during delete!
         let mut expected = BTreeMap::new();
@@ -5186,6 +5294,47 @@ mod tests {
         fs::write(&regular, b"not a dir").unwrap();
         let err = ensure_worktree_parent(&regular).unwrap_err();
         assert!(err.contains("must be a directory"), "got: {err}");
+    }
+
+    #[test]
+    fn task_lock_path_uses_prefix_and_guards_run_collision() {
+        let dir = Path::new("/repo/.git/tasks");
+        assert_eq!(task_lock_path(dir, "TASKS", 42), dir.join("tasks-42.lock"));
+        assert_eq!(
+            task_lock_path(dir, "EXAMPLE", 1),
+            dir.join("example-1.lock")
+        );
+        assert_eq!(task_lock_path(dir, "RUN", 1), dir.join("task-run-1.lock"));
+        assert_eq!(task_lock_path(dir, "run", 9), dir.join("task-run-9.lock"));
+        assert_ne!(task_lock_path(dir, "RUN", 1), run_lock_path(dir, 1));
+    }
+
+    #[test]
+    fn task_lock_busy_error_formats_with_and_without_saved_checkout() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("tasks");
+        fs::create_dir(&state_dir).unwrap();
+
+        assert_eq!(
+            task_lock_busy_error(&state_dir, "EXAMPLE", 7),
+            "EXAMPLE-7 already has a running agent or task operation"
+        );
+
+        let wt = "/tmp/example-7-worktree";
+        write_task_session(
+            &state_dir,
+            7,
+            &TaskSessionRecord {
+                worktree: wt.to_string(),
+                branch: "refs/heads/task/example-7".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            task_lock_busy_error(&state_dir, "EXAMPLE", 7),
+            format!("EXAMPLE-7 already has a running agent or task operation: {wt}")
+        );
     }
 
     #[test]
