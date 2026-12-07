@@ -1,6 +1,6 @@
 # TASKS-342: Align Rust MSRV and CI/release toolchain on the latest Rust version
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
