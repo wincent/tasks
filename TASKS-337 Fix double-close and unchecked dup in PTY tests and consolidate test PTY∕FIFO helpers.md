@@ -1,6 +1,6 @@
 # TASKS-337: Fix double-close and unchecked dup in PTY tests and consolidate test PTY/FIFO helpers
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
