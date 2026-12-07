@@ -1,11 +1,13 @@
+mod common;
+
 use std::fs;
 use std::io::Read;
-use std::os::fd::FromRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
+use common::{PtyOptions, PtySize, open_pty, pty_stdio_all, set_nonblocking};
 use tempfile::TempDir;
 
 const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
@@ -143,32 +145,14 @@ fn run_in_pty(
     args: &[&str],
     extra_env: &[(&str, &str)],
 ) -> (i32, String) {
-    let mut master_fd: libc::c_int = -1;
-    let mut slave_fd: libc::c_int = -1;
-    let rc = unsafe {
-        libc::openpty(
-            &mut master_fd,
-            &mut slave_fd,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    assert_eq!(rc, 0, "openpty failed");
-    let ws = libc::winsize {
-        ws_row: 24,
-        ws_col: 100,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    unsafe {
-        libc::ioctl(slave_fd, libc::TIOCSWINSZ, &ws);
-    }
-
-    let slave = unsafe { fs::File::from_raw_fd(slave_fd) };
-    let slave_in = slave.try_clone().unwrap();
-    let slave_out = slave.try_clone().unwrap();
-    let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
+    let (mut master, slave) = open_pty(PtyOptions {
+        size: Some(PtySize {
+            rows: 24,
+            cols: 100,
+        }),
+        disable_onlcr: false,
+    });
+    let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
 
     let mut cmd = Command::new(TASKS_BIN);
     cmd.current_dir(repo)
@@ -183,9 +167,9 @@ fn run_in_pty(
         .env_remove("NO_COLOR")
         .env_remove("GIT_CONFIG_GLOBAL")
         .env_remove("GIT_CONFIG_NOSYSTEM")
-        .stdin(Stdio::from(slave_in))
-        .stdout(Stdio::from(slave_out))
-        .stderr(Stdio::from(slave));
+        .stdin(slave_in)
+        .stdout(slave_out)
+        .stderr(slave_err);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -212,32 +196,14 @@ fn run_in_pty_until(
     extra_env: &[(&str, &str)],
     sentinel: &str,
 ) -> String {
-    let mut master_fd: libc::c_int = -1;
-    let mut slave_fd: libc::c_int = -1;
-    let rc = unsafe {
-        libc::openpty(
-            &mut master_fd,
-            &mut slave_fd,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    assert_eq!(rc, 0, "openpty failed");
-    let ws = libc::winsize {
-        ws_row: 24,
-        ws_col: 100,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    unsafe {
-        libc::ioctl(slave_fd, libc::TIOCSWINSZ, &ws);
-    }
-
-    let slave = unsafe { fs::File::from_raw_fd(slave_fd) };
-    let slave_in = slave.try_clone().unwrap();
-    let slave_out = slave.try_clone().unwrap();
-    let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
+    let (mut master, slave) = open_pty(PtyOptions {
+        size: Some(PtySize {
+            rows: 24,
+            cols: 100,
+        }),
+        disable_onlcr: false,
+    });
+    let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
 
     let mut cmd = Command::new(TASKS_BIN);
     cmd.current_dir(repo)
@@ -252,9 +218,9 @@ fn run_in_pty_until(
         .env_remove("NO_COLOR")
         .env_remove("GIT_CONFIG_GLOBAL")
         .env_remove("GIT_CONFIG_NOSYSTEM")
-        .stdin(Stdio::from(slave_in))
-        .stdout(Stdio::from(slave_out))
-        .stderr(Stdio::from(slave));
+        .stdin(slave_in)
+        .stdout(slave_out)
+        .stderr(slave_err);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -267,10 +233,7 @@ fn run_in_pty_until(
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        unsafe {
-            let flags = libc::fcntl(master_fd, libc::F_GETFL);
-            libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
+        set_nonblocking(&master);
         loop {
             match master.read(&mut chunk) {
                 Ok(0) => break,

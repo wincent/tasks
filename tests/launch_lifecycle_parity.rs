@@ -1,11 +1,14 @@
+mod common;
+
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::os::unix::io::FromRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+use common::{PtyOptions, PtySize, open_pty as open_pty_with};
 
 use tasks::cli::workflow::{checkout_session_path, read_task_session, run_log_path};
 use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
@@ -120,32 +123,13 @@ fn parse_bg_pid(stdout: &str) -> libc::pid_t {
 }
 
 fn open_pty() -> (fs::File, fs::File) {
-    let mut master: libc::c_int = -1;
-    let mut slave: libc::c_int = -1;
-    let mut ws = libc::winsize {
-        ws_row: 24,
-        ws_col: 120,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let rc = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut ws,
-        )
-    };
-    assert_eq!(rc, 0, "openpty failed");
-    unsafe {
-        let mut tio: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(slave, &mut tio) == 0 {
-            tio.c_oflag &= !libc::ONLCR;
-            let _ = libc::tcsetattr(slave, libc::TCSANOW, &tio);
-        }
-        (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
-    }
+    open_pty_with(PtyOptions {
+        size: Some(PtySize {
+            rows: 24,
+            cols: 120,
+        }),
+        disable_onlcr: true,
+    })
 }
 
 struct TestEnv {

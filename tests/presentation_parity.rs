@@ -1,7 +1,11 @@
+mod common;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use common::{PtyOptions, PtySize, open_pty, pty_stdio_all};
 
 use tasks::cli::workflow::task_lock_path;
 use tasks::cli::{CliContext, run_cli};
@@ -619,39 +623,13 @@ fn spawn_tasks_in_pty(
     cols: u16,
 ) -> (i32, String) {
     use std::io::Read;
-    use std::os::fd::FromRawFd;
-
-    let mut master: libc::c_int = -1;
-    let mut slave: libc::c_int = -1;
-    let mut ws = libc::winsize {
-        ws_row: 24,
-        ws_col: cols,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let rc = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut ws,
-        )
-    };
-    assert_eq!(rc, 0, "openpty failed");
 
     // Disable ONLCR so we compare raw `\n` instead of `\r\n`.
-    unsafe {
-        let mut tio: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(slave, &mut tio) == 0 {
-            tio.c_oflag &= !libc::ONLCR;
-            let _ = libc::tcsetattr(slave, libc::TCSANOW, &tio);
-        }
-    }
-
-    let slave_in = unsafe { std::process::Stdio::from_raw_fd(libc::dup(slave)) };
-    let slave_out = unsafe { std::process::Stdio::from_raw_fd(libc::dup(slave)) };
-    let slave_err = unsafe { std::process::Stdio::from_raw_fd(slave) };
+    let (mut reader, slave) = open_pty(PtyOptions {
+        size: Some(PtySize { rows: 24, cols }),
+        disable_onlcr: true,
+    });
+    let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
 
     let mut cmd = Command::new(tasks_bin);
     cmd.args(args)
@@ -667,11 +645,7 @@ fn spawn_tasks_in_pty(
 
     let mut child = cmd.spawn().expect("spawn tasks in pty");
     drop(cmd);
-    unsafe {
-        libc::close(slave);
-    }
 
-    let mut reader = unsafe { fs::File::from_raw_fd(master) };
     let mut buf = Vec::new();
     let _ = reader.read_to_end(&mut buf);
     let status = child.wait().expect("wait tasks");

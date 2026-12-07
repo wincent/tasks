@@ -1,12 +1,15 @@
+mod common;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::os::unix::io::{FromRawFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use common::{PtyOptions, PtySize, open_pty};
 
 use tasks::cli::workflow::{
     TaskSessionRecord, checkout_use_lock_path, find_checkout, write_task_session,
@@ -1152,26 +1155,13 @@ fn test_worktree_real_pty_strips_ansi_and_bel() {
         ],
     );
 
-    let mut master_raw: libc::c_int = -1;
-    let mut slave_raw: libc::c_int = -1;
-    let mut ws = libc::winsize {
-        ws_row: 24,
-        ws_col: 100,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let rc = unsafe {
-        libc::openpty(
-            &mut master_raw,
-            &mut slave_raw,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut ws,
-        )
-    };
-    assert_eq!(rc, 0);
-    let mut master = fs::File::from(unsafe { OwnedFd::from_raw_fd(master_raw) });
-    let slave = fs::File::from(unsafe { OwnedFd::from_raw_fd(slave_raw) });
+    let (mut master, slave) = open_pty(PtyOptions {
+        size: Some(PtySize {
+            rows: 24,
+            cols: 100,
+        }),
+        disable_onlcr: false,
+    });
 
     let mut child = Command::new(TASKS_BIN)
         .current_dir(&repo_dir)

@@ -1,9 +1,13 @@
+mod common;
+
 use std::fs;
 use std::io::Cursor;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+
+use common::{PtyOptions, PtySize, make_fifo, open_pty, pty_stdio_all};
 
 use tasks::cli::workflow::{
     TaskSessionRecord, apply_cleanup, build_status_report, checkout_use_lock_path,
@@ -323,28 +327,15 @@ fn test_program_status_config_gating_and_command_selection() {
                          extra_env: &[(&str, &str)]|
      -> (i32, String, String) {
         use std::io::Read as _;
-        use std::os::unix::io::FromRawFd as _;
         use std::process::Stdio;
         let open_pty = || -> (fs::File, fs::File) {
-            let mut master: libc::c_int = -1;
-            let mut slave: libc::c_int = -1;
-            let mut ws = libc::winsize {
-                ws_row: 24,
-                ws_col: 120,
-                ws_xpixel: 0,
-                ws_ypixel: 0,
-            };
-            let rc = unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    &mut ws,
-                )
-            };
-            assert_eq!(rc, 0, "openpty failed");
-            unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) }
+            open_pty(PtyOptions {
+                size: Some(PtySize {
+                    rows: 24,
+                    cols: 120,
+                }),
+                disable_onlcr: false,
+            })
         };
 
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_tasks"));
@@ -1339,7 +1330,6 @@ fn test_non_utf8_argv_returns_clean_exit_1_without_panic() {
 #[test]
 fn test_body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_oversized() {
     use std::io::Write as _;
-    use std::os::unix::ffi::OsStrExt;
 
     let tmp = TempDir::new().unwrap();
     let repo_dir = init_basic_repo(&tmp);
@@ -1348,9 +1338,7 @@ fn test_body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_ove
 
     // 1. Named pipe (FIFO) passed via --body-file succeeds.
     let fifo = tmp.path().join("task-body.fifo");
-    let mut c_fifo = fifo.as_os_str().as_bytes().to_vec();
-    c_fifo.push(0);
-    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr().cast(), 0o600) }, 0);
+    make_fifo(&fifo);
     let fifo_writer = fifo.clone();
     let writer = std::thread::spawn(move || {
         let mut f = fs::OpenOptions::new()
@@ -2236,27 +2224,9 @@ fn test_piped_vs_pty_stderr_sanitization_and_stdout_write_error_propagation() {
 
 fn run_in_pty(cwd: &Path, home: &Path, args: &[&str], stdin_bytes: &[u8]) -> (i32, String) {
     use std::io::{Read as _, Write as _};
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::process::Stdio;
 
-    let mut master: libc::c_int = -1;
-    let mut slave: libc::c_int = -1;
-    let rc = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    assert_eq!(rc, 0, "openpty failed");
-
-    let mut master_file = unsafe { fs::File::from_raw_fd(master) };
-    let slave_file = unsafe { fs::File::from_raw_fd(slave) };
-    let slave_in = slave_file.try_clone().unwrap();
-    let slave_out = slave_file.try_clone().unwrap();
-    let slave_err = slave_file;
+    let (mut master_file, slave_file) = open_pty(PtyOptions::default());
+    let (slave_in, slave_out, slave_err) = pty_stdio_all(slave_file);
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_tasks"))
         .current_dir(cwd)
@@ -2270,9 +2240,9 @@ fn run_in_pty(cwd: &Path, home: &Path, args: &[&str], stdin_bytes: &[u8]) -> (i3
         .env("GIT_COMMITTER_NAME", "Tester")
         .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
         .args(args)
-        .stdin(Stdio::from(slave_in))
-        .stdout(Stdio::from(slave_out))
-        .stderr(Stdio::from(slave_err))
+        .stdin(slave_in)
+        .stdout(slave_out)
+        .stderr(slave_err)
         .spawn()
         .expect("spawn tasks in PTY");
 
@@ -2286,10 +2256,9 @@ fn run_in_pty(cwd: &Path, home: &Path, args: &[&str], stdin_bytes: &[u8]) -> (i3
         });
     }
 
-    // Set nonblocking on master or read until EOF once child closes slave.
+    // Read until EOF once child closes slave.
     let mut output = Vec::new();
     let mut buf = [0u8; 4096];
-    let _ = master_file.as_raw_fd();
     loop {
         match master_file.read(&mut buf) {
             Ok(0) => break,

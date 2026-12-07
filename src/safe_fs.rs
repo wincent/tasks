@@ -724,6 +724,7 @@ pub fn remove_worktree_entry(root: &Path, rela_path: &[u8]) -> Result<bool, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_common::make_fifo;
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -829,8 +830,7 @@ mod tests {
 
         // 5. Refuses FIFO without blocking.
         let fifo = tmp.path().join("fifo.log");
-        let c_fifo = to_c_path_bytes(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr().cast(), 0o600) }, 0);
+        make_fifo(&fifo);
         assert!(matches!(
             open_regular_truncate(&fifo, 0o600),
             Err(SafeFsError::NotRegularFile)
@@ -921,8 +921,7 @@ mod tests {
 
         // 3. FIFO within cap succeeds.
         let fifo = tmp.path().join("body.fifo");
-        let c_fifo = to_c_path_bytes(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr().cast(), 0o600) }, 0);
+        make_fifo(&fifo);
         let fifo_writer = fifo.clone();
         let handle = std::thread::spawn(move || {
             let mut f = OpenOptions::new().write(true).open(&fifo_writer).unwrap();
@@ -934,8 +933,7 @@ mod tests {
 
         // 4. FIFO exceeding cap returns TooLarge(cap).
         let fifo2 = tmp.path().join("big.fifo");
-        let c_fifo2 = to_c_path_bytes(fifo2.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_fifo2.as_ptr().cast(), 0o600) }, 0);
+        make_fifo(&fifo2);
         let fifo2_writer = fifo2.clone();
         let handle2 = std::thread::spawn(move || {
             if let Ok(mut f) = OpenOptions::new().write(true).open(&fifo2_writer) {
@@ -995,8 +993,7 @@ mod tests {
 
         // 4. FIFO without reader and with reader refused without blocking.
         let fifo = tmp.path().join("trap.fifo");
-        let c_fifo = to_c_path_bytes(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr().cast(), 0o600) }, 0);
+        make_fifo(&fifo);
         assert!(matches!(
             open_regular_append(&fifo, 0o644),
             Err(SafeFsError::NotRegularFile)

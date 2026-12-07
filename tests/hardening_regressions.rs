@@ -1,11 +1,14 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::os::unix::io::{FromRawFd, OwnedFd};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::thread;
+
+use common::{PtyOptions, make_fifo, open_pty, pty_stdio_all};
 
 use gix::objs::tree::{Entry as TreeEntryObj, EntryKind};
 use gix::prelude::Write as ObjWrite;
@@ -527,22 +530,8 @@ printf 'Edited body from test\n' > "$draft"
     fs::set_permissions(&fake_editor, fs::Permissions::from_mode(0o755)).unwrap();
 
     // Open a PTY so `tasks create` runs interactive `edit_in_editor`.
-    let mut master_fd: libc::c_int = -1;
-    let mut slave_fd: libc::c_int = -1;
-    let rc = unsafe {
-        libc::openpty(
-            &mut master_fd,
-            &mut slave_fd,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    assert_eq!(rc, 0, "openpty failed");
-    let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
-    let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
-    let slave_in = slave.try_clone().unwrap();
-    let slave_out = slave.try_clone().unwrap();
+    let (mut master, slave) = open_pty(PtyOptions::default());
+    let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
 
     let mut child = Command::new(TASKS_BIN)
         .current_dir(&repo_dir)
@@ -561,9 +550,9 @@ printf 'Edited body from test\n' > "$draft"
         .env("GIT_COMMITTER_NAME", "Tester")
         .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
         .args(["create", "Editor permissions check"])
-        .stdin(Stdio::from(slave_in))
-        .stdout(Stdio::from(slave_out))
-        .stderr(Stdio::from(slave))
+        .stdin(slave_in)
+        .stdout(slave_out)
+        .stderr(slave_err)
         .spawn()
         .expect("spawn tasks create");
 
@@ -1609,8 +1598,6 @@ fn store_committed_topics_filters_prefix_and_store_artifacts_rejects_batch_dupli
 
 #[test]
 fn build_status_report_rejects_symlink_fifo_and_invalid_session_headers() {
-    use std::os::unix::ffi::OsStrExt;
-
     let tmp = TempDir::new().unwrap();
     let repo_dir = init_tasks_repo(&tmp);
     let env = clean_env(tmp.path());
@@ -1686,10 +1673,7 @@ fn build_status_report_rejects_symlink_fifo_and_invalid_session_headers() {
 
     // 3. FIFO session file is rejected immediately without blocking (O_NONBLOCK + fstat).
     let fifo_session = tmp.path().join("fifo-session.jsonl");
-    let mut c_fifo = fifo_session.as_os_str().as_bytes().to_vec();
-    c_fifo.push(0);
-    let rc = unsafe { libc::mkfifo(c_fifo.as_ptr().cast(), 0o600) };
-    assert_eq!(rc, 0, "mkfifo failed");
+    make_fifo(&fifo_session);
     write_claim(&fifo_session, Some(&session_id));
     let snap = collector.collect(Some(&store), None, now);
     assert_eq!(
