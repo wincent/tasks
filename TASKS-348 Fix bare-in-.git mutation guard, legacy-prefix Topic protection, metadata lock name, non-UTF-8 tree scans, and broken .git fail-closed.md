@@ -1,6 +1,6 @@
 # TASKS-348: Fix bare-in-.git mutation guard, legacy-prefix Topic protection, metadata lock name, non-UTF-8 tree scans, and broken .git fail-closed
 
-Status: active
+Status: merged
 Topic: rust
 
 ## Description
