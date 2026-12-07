@@ -1,6 +1,6 @@
 # TASKS-354: Split src/cli/workflow.rs and src/store/mod.rs into focused submodules
 
-Status: active
+Status: merged
 
 ## Description
 
