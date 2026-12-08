@@ -1,6 +1,6 @@
 # TASKS-364: Prevent unsound --ready-fd adoption through safe pub fn run_cli
 
-Status: active
+Status: merged
 
 ## Description
 
