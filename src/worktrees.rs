@@ -767,8 +767,12 @@ fn materialize_worktree_with_frozen_config(
             .find_blob(id)
             .map_err(|e| format!("read blob '{}': {e}", rela_path))?;
 
-        if mode == gix::index::entry::Mode::SYMLINK && symlinks {
-            write_worktree_symlink(dest, rela_path.as_bytes(), &blob.data, false)?;
+        if mode == gix::index::entry::Mode::SYMLINK {
+            if symlinks {
+                write_worktree_symlink(dest, rela_path.as_bytes(), &blob.data, false)?;
+            } else {
+                write_worktree_file(dest, rela_path.as_bytes(), &blob.data, false, None)?;
+            }
         } else {
             buf.clear();
             let converted = pipeline

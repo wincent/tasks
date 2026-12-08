@@ -722,6 +722,8 @@ fn plan_sparse_transition(
     let omitted_in_after = compute_omitted_paths(&policy, after_index)?;
     let filemode = last_bool(&opened.effective_records, "core.filemode", true)
         .map_err(SparseMergeError::Other)?;
+    let symlinks = last_bool(&opened.effective_records, "core.symlinks", true)
+        .map_err(SparseMergeError::Other)?;
     let external_filters = configured_external_filters(&opened.effective_records);
     let filter_opts = safe_filter_options_from_records(&opened.effective_records)
         .map_err(SparseMergeError::Other)?;
@@ -836,6 +838,7 @@ fn plan_sparse_transition(
             c,
             u.has_next,
             filemode,
+            symlinks,
             &scheduled_deletes,
             &removed_by_lower,
             &external_filters,
@@ -934,6 +937,7 @@ fn check_worktree_path_clean(
     current_entry: Option<&EntrySnap>,
     has_next: bool,
     filemode: bool,
+    symlinks: bool,
     scheduled_deletes: &HashSet<&[u8]>,
     removed_by_lower: &HashMap<String, Vec<(BString, EntrySnap)>>,
     external_filters: &HashMap<String, HashSet<String>>,
@@ -985,6 +989,7 @@ fn check_worktree_path_clean(
                                 Some(cand_snap),
                                 false,
                                 filemode,
+                                symlinks,
                                 scheduled_deletes,
                                 removed_by_lower,
                                 external_filters,
@@ -1040,6 +1045,31 @@ fn check_worktree_path_clean(
             &target_bytes,
         )
         .map_err(|e| SparseMergeError::Other(e.to_string()))?;
+        if id != entry.id {
+            return Err(SparseMergeError::DirtyWorktree(format!(
+                "checkout would overwrite dirty path \"{}\"",
+                path
+            )));
+        }
+        return Ok(WorktreePathState::Present);
+    }
+
+    if entry.mode == Mode::SYMLINK && !symlinks && stat.kind == WorktreeEntryKind::File {
+        // When `core.symlinks = false`, Git materializes symlinks as plain
+        // regular files containing raw target bytes without clean filters or
+        // executable-bit checks.
+        let (mut file, opened_meta) = leaf.open_regular_file().map_err(|e| match e {
+            SafeFsError::NotRegularFile => SparseMergeError::DirtyWorktree(format!(
+                "checkout would overwrite changed file type at \"{}\"",
+                path
+            )),
+            other => SparseMergeError::Other(other.to_string()),
+        })?;
+        let mut raw = Vec::with_capacity(opened_meta.len().min(4 << 20) as usize);
+        file.read_to_end(&mut raw)
+            .map_err(|e| SparseMergeError::Other(e.to_string()))?;
+        let id = gix::objs::compute_hash(eval_repo.object_hash(), gix::objs::Kind::Blob, &raw)
+            .map_err(|e| SparseMergeError::Other(e.to_string()))?;
         if id != entry.id {
             return Err(SparseMergeError::DirtyWorktree(format!(
                 "checkout would overwrite dirty path \"{}\"",
@@ -1208,9 +1238,15 @@ fn apply_sparse_plan(
             .repo
             .find_blob(target.id)
             .map_err(|e| SparseMergeError::Other(e.to_string()))?;
-        if target.mode == Mode::SYMLINK && symlinks {
-            write_worktree_symlink(workdir, path.as_bytes(), &blob.data, true)
-                .map_err(SparseMergeError::Other)?;
+        if target.mode == Mode::SYMLINK {
+            if symlinks {
+                write_worktree_symlink(workdir, path.as_bytes(), &blob.data, true)
+                    .map_err(SparseMergeError::Other)?;
+            } else {
+                let perm = if filemode { Some(0o644) } else { None };
+                write_worktree_file(workdir, path.as_bytes(), &blob.data, true, perm)
+                    .map_err(SparseMergeError::Other)?;
+            }
         } else {
             buf.clear();
             let converted = pipeline

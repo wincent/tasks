@@ -2767,3 +2767,274 @@ fn sparse_checkout_and_merge_reject_dirty_file_directory_transitions() {
         "do-not-overwrite\n"
     );
 }
+
+#[test]
+fn core_symlinks_false_worktree_checkout_and_merge_bypass_filters() {
+    let tmp = TempDir::new().unwrap();
+    let env = clean_env(tmp.path());
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "core.autocrlf", "true"]);
+    run_git(&repo_dir, &["config", "core.filemode", "true"]);
+    run_git(&repo_dir, &["config", "filter.ext.clean", "false"]);
+    run_git(&repo_dir, &["config", "filter.ext.smudge", "false"]);
+
+    // Enable CRLF text conversion globally AND attach working-tree-encoding +
+    // external filter attributes specifically to `link*` so that any accidental
+    // clean/smudge filtering of symlink target bytes is immediately caught.
+    fs::write(
+        repo_dir.join(".gitattributes"),
+        "* text\nlink* text eol=crlf working-tree-encoding=UTF-16 filter=ext\n",
+    )
+    .unwrap();
+    fs::write(repo_dir.join("note.txt"), "line1\nline2\nline3\nline4\n").unwrap();
+    symlink("dir/v1\ntarget", repo_dir.join("link_item")).unwrap();
+    run_git(
+        &repo_dir,
+        &["add", ".gitattributes", "note.txt", "link_item"],
+    );
+    run_git(&repo_dir, &["commit", "-m", "base"]);
+
+    // Create a branch `theirs` updating the tracked symlink target (also with `\n`)
+    // and making a non-conflicting edit to `note.txt`.
+    run_git(&repo_dir, &["checkout", "-b", "theirs"]);
+    fs::remove_file(repo_dir.join("link_item")).unwrap();
+    symlink("dir/v2\ntarget-updated", repo_dir.join("link_item")).unwrap();
+    fs::write(
+        repo_dir.join("note.txt"),
+        "line1\nline2\nline3\ntheirs-line4\n",
+    )
+    .unwrap();
+    run_git(&repo_dir, &["add", "link_item", "note.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "theirs update"]);
+    let theirs_commit_id =
+        gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
+            .unwrap();
+    let theirs_tree = open_fail_closed(&repo_dir, &env, &OpenHooks::default())
+        .unwrap()
+        .repo
+        .head_commit()
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+
+    // Advance `main` with a non-conflicting edit to `note.txt`.
+    run_git(&repo_dir, &["checkout", "main"]);
+    fs::write(
+        repo_dir.join("note.txt"),
+        "ours-line1\nline2\nline3\nline4\n",
+    )
+    .unwrap();
+    run_git(&repo_dir, &["add", "note.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "ours update"]);
+
+    // Now disable symlinks and re-checkout `main` via Git so the worktree has
+    // symlink-as-regular-file materialization on disk.
+    run_git(&repo_dir, &["config", "core.symlinks", "false"]);
+    fs::remove_file(repo_dir.join("link_item")).unwrap();
+    fs::remove_file(repo_dir.join("note.txt")).unwrap();
+    run_git(&repo_dir, &["checkout", "--", "link_item", "note.txt"]);
+    let initial_meta = fs::symlink_metadata(repo_dir.join("link_item")).unwrap();
+    assert!(
+        initial_meta.file_type().is_file() && !initial_meta.file_type().is_symlink(),
+        "git checkout under core.symlinks=false should materialize a regular file"
+    );
+    assert_eq!(
+        fs::read(repo_dir.join("link_item")).unwrap(),
+        b"dir/v1\ntarget"
+    );
+    assert_eq!(
+        fs::read(repo_dir.join("note.txt")).unwrap(),
+        b"ours-line1\r\nline2\r\nline3\r\nline4\r\n"
+    );
+
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let ours_tree = opened
+        .repo
+        .head_commit()
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+
+    // 1. `add_attached_worktree` under `core.symlinks = false` materializes the
+    //    symlink as a plain regular file with raw target bytes (no CRLF, no UTF-16,
+    //    no external filter error), while still applying CRLF to regular text files.
+    let wt_attached = tmp.path().join("wt-attached");
+    add_attached_worktree(
+        &opened,
+        &env,
+        "wt-attached",
+        &wt_attached,
+        "refs/heads/theirs",
+    )
+    .unwrap();
+    let wt_attached_link_meta = fs::symlink_metadata(wt_attached.join("link_item")).unwrap();
+    assert!(
+        wt_attached_link_meta.file_type().is_file()
+            && !wt_attached_link_meta.file_type().is_symlink()
+    );
+    assert_eq!(
+        fs::read(wt_attached.join("link_item")).unwrap(),
+        b"dir/v2\ntarget-updated"
+    );
+    assert_eq!(
+        fs::read(wt_attached.join("note.txt")).unwrap(),
+        b"line1\r\nline2\r\nline3\r\ntheirs-line4\r\n"
+    );
+    let wt_attached_opened = open_fail_closed(&wt_attached, &env, &OpenHooks::default()).unwrap();
+    let wt_attached_index = wt_attached_opened.repo.open_index().unwrap();
+    assert_eq!(
+        wt_attached_index
+            .entry_by_path("link_item".into())
+            .expect("link_item index entry")
+            .mode,
+        gix::index::entry::Mode::SYMLINK
+    );
+    assert_eq!(
+        run_git(&wt_attached, &["status", "--porcelain"]).trim(),
+        "",
+        "attached worktree materialized under core.symlinks=false must be clean to git"
+    );
+
+    // 2. `add_detached_worktree_with_committer` behaves identically under `core.symlinks = false`.
+    let wt_detached = tmp.path().join("wt-detached");
+    let committer = ActorSignature {
+        name: "Tester".to_string(),
+        email: "tester@example.invalid".to_string(),
+        unix_seconds: 1700000300,
+        offset_minutes: 0,
+    };
+    add_detached_worktree_with_committer(
+        &opened,
+        &env,
+        "wt-detached",
+        &wt_detached,
+        theirs_commit_id,
+        &committer,
+        None,
+    )
+    .unwrap();
+    let wt_detached_link_meta = fs::symlink_metadata(wt_detached.join("link_item")).unwrap();
+    assert!(
+        wt_detached_link_meta.file_type().is_file()
+            && !wt_detached_link_meta.file_type().is_symlink()
+    );
+    assert_eq!(
+        fs::read(wt_detached.join("link_item")).unwrap(),
+        b"dir/v2\ntarget-updated"
+    );
+    assert_eq!(
+        fs::read(wt_detached.join("note.txt")).unwrap(),
+        b"line1\r\nline2\r\nline3\r\ntheirs-line4\r\n"
+    );
+    assert_eq!(
+        run_git(&wt_detached, &["status", "--porcelain"]).trim(),
+        "",
+        "detached worktree materialized under core.symlinks=false must be clean to git"
+    );
+
+    // 3. `sparse_checkout_trees` accepts a clean symlink-as-file (even if +x is set
+    //    under `core.filemode = true`) and writes the updated target verbatim without
+    //    CRLF/encoding/external filters.
+    fs::set_permissions(
+        repo_dir.join("link_item"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    sparse_checkout_trees(&opened, ours_tree, theirs_tree).unwrap();
+    let checked_out_meta = fs::symlink_metadata(repo_dir.join("link_item")).unwrap();
+    assert!(checked_out_meta.file_type().is_file() && !checked_out_meta.file_type().is_symlink());
+    assert_eq!(
+        fs::read(repo_dir.join("link_item")).unwrap(),
+        b"dir/v2\ntarget-updated"
+    );
+    assert_eq!(
+        fs::read(repo_dir.join("note.txt")).unwrap(),
+        b"line1\r\nline2\r\nline3\r\ntheirs-line4\r\n"
+    );
+
+    // Reverse checkout back to `ours_tree` also succeeds cleanly.
+    sparse_checkout_trees(&opened, theirs_tree, ours_tree).unwrap();
+    assert!(
+        fs::symlink_metadata(repo_dir.join("link_item"))
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+    assert_eq!(
+        fs::read(repo_dir.join("link_item")).unwrap(),
+        b"dir/v1\ntarget"
+    );
+    assert_eq!(
+        run_git(&repo_dir, &["status", "--porcelain"]).trim(),
+        "",
+        "worktree after sparse_checkout_trees under core.symlinks=false must be clean to git"
+    );
+
+    // 4. Dirty symlink-as-file (e.g. LF changed to CRLF) MUST be rejected because
+    //    symlink target bytes are hashed raw without clean filters.
+    fs::write(repo_dir.join("link_item"), b"dir/v1\r\ntarget").unwrap();
+    let dirty_checkout = sparse_checkout_trees(&opened, ours_tree, theirs_tree).unwrap_err();
+    assert!(
+        matches!(dirty_checkout, SparseMergeError::DirtyWorktree(ref msg) if msg.contains("dirty path")),
+        "expected dirty path refusal for CRLF-modified symlink-as-file, got: {dirty_checkout:?}"
+    );
+    let dirty_merge = merge_clean_into_index(&opened, theirs_commit_id).unwrap_err();
+    assert!(
+        matches!(dirty_merge, SparseMergeError::DirtyWorktree(ref msg) if msg.contains("dirty path")),
+        "expected dirty path refusal in merge for CRLF-modified symlink-as-file, got: {dirty_merge:?}"
+    );
+    assert!(!opened.git_dir.join("MERGE_HEAD").exists());
+
+    // Restore exact raw symlink bytes and verify `merge_clean_into_index` succeeds cleanly.
+    fs::write(repo_dir.join("link_item"), b"dir/v1\ntarget").unwrap();
+    merge_clean_into_index(&opened, theirs_commit_id).unwrap();
+    let merged_meta = fs::symlink_metadata(repo_dir.join("link_item")).unwrap();
+    assert!(merged_meta.file_type().is_file() && !merged_meta.file_type().is_symlink());
+    assert_eq!(
+        fs::read(repo_dir.join("link_item")).unwrap(),
+        b"dir/v2\ntarget-updated"
+    );
+    assert_eq!(
+        fs::read(repo_dir.join("note.txt")).unwrap(),
+        b"ours-line1\r\nline2\r\nline3\r\ntheirs-line4\r\n"
+    );
+    let merged_index = opened.repo.open_index().unwrap();
+    assert_eq!(
+        merged_index
+            .entry_by_path("link_item".into())
+            .expect("merged link_item index entry")
+            .mode,
+        gix::index::entry::Mode::SYMLINK
+    );
+    assert_eq!(
+        run_git(&repo_dir, &["status", "--porcelain"]),
+        "M  link_item\nM  note.txt\n",
+        "merged worktree under core.symlinks=false must have only staged merge changes"
+    );
+
+    // 5. Under `core.symlinks = true`, a regular file at a tracked symlink path
+    //    is still rejected as a changed file type even when its bytes match.
+    run_git(&repo_dir, &["merge", "--abort"]);
+    run_git(&repo_dir, &["config", "core.symlinks", "true"]);
+    let opened_symlinks_on = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    // Ensure `link_item` is still a regular file with exact target bytes.
+    assert!(
+        fs::symlink_metadata(repo_dir.join("link_item"))
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+    assert_eq!(
+        fs::read(repo_dir.join("link_item")).unwrap(),
+        b"dir/v1\ntarget"
+    );
+    let type_err = sparse_checkout_trees(&opened_symlinks_on, ours_tree, theirs_tree).unwrap_err();
+    assert!(
+        matches!(type_err, SparseMergeError::DirtyWorktree(ref msg) if msg.contains("changed file type")),
+        "expected changed file type refusal when core.symlinks=true, got: {type_err:?}"
+    );
+}
