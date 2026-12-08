@@ -1,6 +1,6 @@
 # TASKS-376: Remove unused gix worktree-mutation and redundant encoding-western features from Cargo.toml
 
-Status: active
+Status: merged
 
 ## Description
 
