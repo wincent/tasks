@@ -1,6 +1,6 @@
 # TASKS-385: Speed up slow tests and remove verified duplicate test coverage
 
-Status: open
+Status: active
 
 ## Description
 
