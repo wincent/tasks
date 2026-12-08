@@ -2,7 +2,8 @@
 set -euo pipefail
 
 publish=$(cd "$(dirname "$0")" && pwd)/publish-release
-work=$(mktemp -d /tmp/tasks-publish-test.XXXXXX)
+tmp=${TMPDIR:-/tmp}
+work=$(mktemp -d "${tmp%/}/tasks-publish-test.XXXXXX")
 pids=()
 names=()
 logs=()

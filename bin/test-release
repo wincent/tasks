@@ -2,7 +2,8 @@
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
-work=$(mktemp -d /tmp/tasks-release-tests.XXXXXX)
+tmp=${TMPDIR:-/tmp}
+work=$(mktemp -d "${tmp%/}/tasks-release-tests.XXXXXX")
 pids=()
 
 # shellcheck disable=SC2329 # Invoked via EXIT trap.

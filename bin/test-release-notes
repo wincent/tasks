@@ -6,7 +6,8 @@ repo_root=$(cd "$script_dir/.." && pwd)
 render="$script_dir/render-release-notes"
 check_changelog="$script_dir/check-changelog"
 
-work=$(mktemp -d /tmp/tasks-release-notes-test.XXXXXX)
+tmp=${TMPDIR:-/tmp}
+work=$(mktemp -d "${tmp%/}/tasks-release-notes-test.XXXXXX")
 pids=()
 names=()
 logs=()
