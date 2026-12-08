@@ -1,6 +1,6 @@
 # TASKS-370: Pin action commit SHAs or verify actions.lock in .github/workflows/release.yml
 
-Status: open
+Status: active
 
 ## Description
 
