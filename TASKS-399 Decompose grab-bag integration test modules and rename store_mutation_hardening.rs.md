@@ -1,6 +1,6 @@
 # TASKS-399: Decompose grab-bag integration test modules and rename store_mutation_hardening.rs
 
-Status: active
+Status: merged
 
 ## Description
 
