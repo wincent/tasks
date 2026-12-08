@@ -1,6 +1,6 @@
 # TASKS-394: Fix VISUAL/Git env leaks, dead helpers, non-atomic PID writes, and remaining helper duplication in tests
 
-Status: open
+Status: active
 
 ## Description
 
