@@ -1,4 +1,4 @@
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
@@ -227,20 +227,21 @@ fn clear_errno() {
     }
 }
 
+struct DirGuard(*mut libc::DIR);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid `DIR*` returned by `fdopendir` and
+        // closed exactly once here.
+        unsafe {
+            libc::closedir(self.0);
+        }
+    }
+}
+
 /// Return `true` if the open directory `dir_fd` contains no entries other than
 /// `.` and `..`. Takes ownership of `dir_fd`.
 pub(crate) fn dir_fd_is_empty(dir_fd: OwnedFd) -> io::Result<bool> {
-    struct DirGuard(*mut libc::DIR);
-    impl Drop for DirGuard {
-        fn drop(&mut self) {
-            // SAFETY: `self.0` is a valid `DIR*` returned by `fdopendir` and
-            // closed exactly once here.
-            unsafe {
-                libc::closedir(self.0);
-            }
-        }
-    }
-
     let raw_fd = dir_fd.into_raw_fd();
     // SAFETY: `raw_fd` is a valid open directory fd whose ownership transfers
     // to `fdopendir` on success; on failure we reclaim and close it below.
@@ -273,6 +274,55 @@ pub(crate) fn dir_fd_is_empty(dir_fd: OwnedFd) -> io::Result<bool> {
         let bytes = name.to_bytes();
         if bytes != b"." && bytes != b".." {
             return Ok(false);
+        }
+    }
+}
+
+/// List all entry names (excluding `.` and `..`) inside the open directory
+/// `dir`, without consuming or closing `dir`.
+pub(crate) fn read_dir_entry_names(dir: &impl AsFd) -> io::Result<Vec<CString>> {
+    // SAFETY: `dir` is a live borrowed directory fd and `F_DUPFD_CLOEXEC` takes
+    // a minimum fd integer argument (`0`).
+    let dup_fd = unsafe { libc::fcntl(dir.as_fd().as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `dup_fd` is a valid open directory fd whose ownership transfers
+    // to `fdopendir` on success; on failure we reclaim and close it below.
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let err = io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed, so `dup_fd` was not adopted and must be
+        // closed to avoid leaking the descriptor.
+        unsafe {
+            let _ = OwnedFd::from_raw_fd(dup_fd);
+        }
+        return Err(err);
+    }
+    let _guard = DirGuard(dirp);
+    // SAFETY: `dirp` is a valid live `DIR*` owned exclusively by `_guard`.
+    unsafe {
+        libc::rewinddir(dirp);
+    }
+
+    let mut names = Vec::new();
+    loop {
+        clear_errno();
+        // SAFETY: `dirp` is a valid live `DIR*` owned exclusively by `_guard`.
+        let entry = unsafe { libc::readdir(dirp) };
+        if entry.is_null() {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error().unwrap_or(0) != 0 {
+                return Err(err);
+            }
+            return Ok(names);
+        }
+        // SAFETY: `entry` is non-null and valid until the next `readdir` or
+        // `closedir`; `d_name` is a NUL-terminated C string within `dirent`.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let bytes = name.to_bytes();
+        if bytes != b"." && bytes != b".." {
+            names.push(name.to_owned());
         }
     }
 }

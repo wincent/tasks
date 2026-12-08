@@ -29,7 +29,7 @@ use tasks::inspect::{
 use tasks::process::run_captured;
 use tasks::safe_fs::{create_private_temp_dir, write_private_new_file};
 use tasks::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
-use tasks::sparse_merge::{merge_clean_into_index, sparse_checkout_trees};
+use tasks::sparse_merge::{SparseMergeError, merge_clean_into_index, sparse_checkout_trees};
 use tasks::state::repo_state_dir;
 use tasks::store::TaskStore;
 use tasks::terminal::Presentation;
@@ -2329,5 +2329,441 @@ fn merge_clean_into_index_refuses_symlink_fifo_and_dir_merge_head() {
     assert_eq!(
         fs::read_to_string(repo_dir.join("shared.txt")).unwrap(),
         "ours\ntwo\nthree\nfour\ntheirs\n"
+    );
+}
+
+#[test]
+fn sparse_checkout_and_merge_support_file_to_directory_and_directory_to_file_transitions() {
+    let tmp = TempDir::new().unwrap();
+    let env = clean_env(tmp.path());
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), "outside-untouched\n").unwrap();
+
+    // 1. Clean file-to-directory AND directory-to-file transitions in both
+    //    `sparse_checkout_trees` and `merge_clean_into_index`, including nested
+    //    paths, simultaneous swaps, empty subdirs, and tracked symlinks inside
+    //    a replaced directory.
+    let repo_dir = tmp.path().join("transitions");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("shared.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+    fs::write(repo_dir.join("f2d"), "was-a-file\n").unwrap();
+    fs::create_dir_all(repo_dir.join("nested")).unwrap();
+    fs::write(repo_dir.join("nested/item"), "nested-file\n").unwrap();
+    fs::create_dir_all(repo_dir.join("d2f/sub")).unwrap();
+    fs::write(repo_dir.join("d2f/bar"), "dir-bar\n").unwrap();
+    fs::write(repo_dir.join("d2f/sub/baz"), "dir-baz\n").unwrap();
+    symlink(&outside, repo_dir.join("d2f/link")).unwrap();
+    run_git(&repo_dir, &["add", "-A"]);
+    run_git(&repo_dir, &["commit", "-m", "base"]);
+
+    let base_tree = open_fail_closed(&repo_dir, &env, &OpenHooks::default())
+        .unwrap()
+        .repo
+        .head_commit()
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+
+    // Create `theirs` branch replacing file->dir and dir->file while also
+    // making a non-conflicting edit to `shared.txt`.
+    run_git(&repo_dir, &["checkout", "-b", "theirs"]);
+    fs::write(
+        repo_dir.join("shared.txt"),
+        "one\ntwo\nthree\nfour\ntheirs\n",
+    )
+    .unwrap();
+    fs::remove_file(repo_dir.join("f2d")).unwrap();
+    fs::create_dir_all(repo_dir.join("f2d/sub")).unwrap();
+    fs::write(repo_dir.join("f2d/bar"), "now-in-dir\n").unwrap();
+    fs::write(repo_dir.join("f2d/sub/leaf"), "deep-leaf\n").unwrap();
+
+    fs::remove_file(repo_dir.join("nested/item")).unwrap();
+    fs::create_dir_all(repo_dir.join("nested/item/deep")).unwrap();
+    fs::write(repo_dir.join("nested/item/deep/leaf.txt"), "nested-dir\n").unwrap();
+
+    fs::remove_dir_all(repo_dir.join("d2f")).unwrap();
+    fs::write(repo_dir.join("d2f"), "now-a-file\n").unwrap();
+    run_git(&repo_dir, &["add", "-A"]);
+    run_git(&repo_dir, &["commit", "-m", "theirs transitions"]);
+    let theirs_id =
+        gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
+            .unwrap();
+    let theirs_tree = open_fail_closed(&repo_dir, &env, &OpenHooks::default())
+        .unwrap()
+        .repo
+        .head_commit()
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+
+    // Advance `main` with a non-conflicting edit to `shared.txt`.
+    run_git(&repo_dir, &["checkout", "main"]);
+    fs::write(
+        repo_dir.join("shared.txt"),
+        "ours\ntwo\nthree\nfour\nfive\n",
+    )
+    .unwrap();
+    run_git(&repo_dir, &["add", "shared.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "ours"]);
+    let ours_tree = open_fail_closed(&repo_dir, &env, &OpenHooks::default())
+        .unwrap()
+        .repo
+        .head_commit()
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+
+    // 1a. `sparse_checkout_trees`: forward (file->dir & dir->file, with an
+    //     empty subdirectory inside `d2f`) and backward (reversing both!).
+    fs::create_dir_all(repo_dir.join("d2f/empty_sub/deep_empty")).unwrap();
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    sparse_checkout_trees(&opened, ours_tree, theirs_tree).unwrap();
+    assert!(repo_dir.join("f2d").is_dir());
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("f2d/bar")).unwrap(),
+        "now-in-dir\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("f2d/sub/leaf")).unwrap(),
+        "deep-leaf\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("nested/item/deep/leaf.txt")).unwrap(),
+        "nested-dir\n"
+    );
+    assert!(
+        fs::symlink_metadata(repo_dir.join("d2f"))
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("d2f")).unwrap(),
+        "now-a-file\n"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("keep.txt")).unwrap(),
+        "outside-untouched\n"
+    );
+
+    // Reverse checkout back to `ours_tree` (exercises both directions again).
+    sparse_checkout_trees(&opened, theirs_tree, ours_tree).unwrap();
+    assert!(
+        fs::symlink_metadata(repo_dir.join("f2d"))
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("f2d")).unwrap(),
+        "was-a-file\n"
+    );
+    assert!(
+        fs::symlink_metadata(repo_dir.join("nested/item"))
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+    assert!(repo_dir.join("d2f").is_dir());
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("d2f/bar")).unwrap(),
+        "dir-bar\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("d2f/sub/baz")).unwrap(),
+        "dir-baz\n"
+    );
+    assert!(
+        fs::symlink_metadata(repo_dir.join("d2f/link"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(run_git(&repo_dir, &["status", "--porcelain"]).trim(), "");
+
+    // 1b. `merge_clean_into_index` cleanly performs both transitions and merges
+    //     `shared.txt`.
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    merge_clean_into_index(&opened, theirs_id).unwrap();
+    assert!(repo_dir.join("f2d").is_dir());
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("f2d/bar")).unwrap(),
+        "now-in-dir\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("f2d/sub/leaf")).unwrap(),
+        "deep-leaf\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("nested/item/deep/leaf.txt")).unwrap(),
+        "nested-dir\n"
+    );
+    assert!(
+        fs::symlink_metadata(repo_dir.join("d2f"))
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("d2f")).unwrap(),
+        "now-a-file\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("shared.txt")).unwrap(),
+        "ours\ntwo\nthree\nfour\ntheirs\n"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("keep.txt")).unwrap(),
+        "outside-untouched\n"
+    );
+    // Worktree matches merged index cleanly (only staged diffs against HEAD).
+    assert_eq!(run_git(&repo_dir, &["diff"]).trim(), "");
+    assert!(base_tree != theirs_tree);
+
+    // 2. Sparse-checkout enabled: file->dir where target is omitted and dir->file
+    //    where target is omitted.
+    let sparse_dir = tmp.path().join("sparse-transitions");
+    fs::create_dir(&sparse_dir).unwrap();
+    run_git(&sparse_dir, &["init", "-b", "main"]);
+    fs::write(sparse_dir.join("keep.txt"), "keep\n").unwrap();
+    fs::write(sparse_dir.join("f2d"), "file\n").unwrap();
+    fs::create_dir_all(sparse_dir.join("d2f")).unwrap();
+    fs::write(sparse_dir.join("d2f/bar"), "bar\n").unwrap();
+    run_git(&sparse_dir, &["add", "-A"]);
+    run_git(&sparse_dir, &["commit", "-m", "base"]);
+    let sparse_base_tree = open_fail_closed(&sparse_dir, &env, &OpenHooks::default())
+        .unwrap()
+        .repo
+        .head_commit()
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+
+    run_git(&sparse_dir, &["checkout", "-b", "next"]);
+    fs::remove_file(sparse_dir.join("f2d")).unwrap();
+    fs::create_dir_all(sparse_dir.join("f2d")).unwrap();
+    fs::write(sparse_dir.join("f2d/bar"), "new-bar\n").unwrap();
+    fs::remove_dir_all(sparse_dir.join("d2f")).unwrap();
+    fs::write(sparse_dir.join("d2f"), "new-file\n").unwrap();
+    run_git(&sparse_dir, &["add", "-A"]);
+    run_git(&sparse_dir, &["commit", "-m", "next"]);
+    let sparse_next_tree = open_fail_closed(&sparse_dir, &env, &OpenHooks::default())
+        .unwrap()
+        .repo
+        .head_commit()
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+
+    run_git(&sparse_dir, &["checkout", "main"]);
+    run_git(&sparse_dir, &["config", "core.sparseCheckout", "true"]);
+    fs::create_dir_all(sparse_dir.join(".git/info")).unwrap();
+    fs::write(
+        sparse_dir.join(".git/info/sparse-checkout"),
+        "/keep.txt\n!/f2d/\n!/d2f\n",
+    )
+    .unwrap();
+    let sparse_opened = open_fail_closed(&sparse_dir, &env, &OpenHooks::default()).unwrap();
+    sparse_checkout_trees(&sparse_opened, sparse_base_tree, sparse_next_tree).unwrap();
+    assert!(!sparse_dir.join("f2d").exists());
+    assert!(!sparse_dir.join("d2f").exists());
+    assert_eq!(
+        fs::read_to_string(sparse_dir.join("keep.txt")).unwrap(),
+        "keep\n"
+    );
+}
+
+#[test]
+fn sparse_checkout_and_merge_reject_dirty_file_directory_transitions() {
+    let tmp = TempDir::new().unwrap();
+    let env = clean_env(tmp.path());
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), "outside-secret\n").unwrap();
+
+    // --- A. Directory-to-file negative cases ---
+    let d2f_repo = tmp.path().join("d2f-dirty");
+    fs::create_dir(&d2f_repo).unwrap();
+    run_git(&d2f_repo, &["init", "-b", "main"]);
+    fs::write(d2f_repo.join(".gitignore"), "*.ignored\n").unwrap();
+    fs::create_dir_all(d2f_repo.join("foo/sub")).unwrap();
+    fs::write(d2f_repo.join("foo/bar"), "tracked-bar\n").unwrap();
+    fs::write(d2f_repo.join("foo/sub/baz"), "tracked-baz\n").unwrap();
+    run_git(&d2f_repo, &["add", "-A"]);
+    run_git(&d2f_repo, &["commit", "-m", "base dir"]);
+
+    run_git(&d2f_repo, &["checkout", "-b", "to-file"]);
+    fs::remove_dir_all(d2f_repo.join("foo")).unwrap();
+    fs::write(d2f_repo.join("foo"), "replacement-file\n").unwrap();
+    run_git(&d2f_repo, &["add", "-A"]);
+    run_git(&d2f_repo, &["commit", "-m", "replace dir with file"]);
+    let to_file_id =
+        gix::ObjectId::from_hex(run_git(&d2f_repo, &["rev-parse", "HEAD"]).trim().as_bytes())
+            .unwrap();
+    let to_file_tree = open_fail_closed(&d2f_repo, &env, &OpenHooks::default())
+        .unwrap()
+        .repo
+        .head_commit()
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+
+    run_git(&d2f_repo, &["checkout", "main"]);
+    fs::write(d2f_repo.join("unrelated.txt"), "ours\n").unwrap();
+    run_git(&d2f_repo, &["add", "unrelated.txt"]);
+    run_git(&d2f_repo, &["commit", "-m", "ours"]);
+    let d2f_opened = open_fail_closed(&d2f_repo, &env, &OpenHooks::default()).unwrap();
+    let d2f_ours_tree = d2f_opened
+        .repo
+        .head_commit()
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+    let idx_before = fs::read(d2f_opened.git_dir.join("index")).unwrap();
+
+    // 1. Untracked file inside replaced directory -> DirtyWorktree.
+    fs::write(d2f_repo.join("foo/sub/untracked.txt"), "keep-me\n").unwrap();
+    let err = sparse_checkout_trees(&d2f_opened, d2f_ours_tree, to_file_tree).unwrap_err();
+    assert!(
+        matches!(err, SparseMergeError::DirtyWorktree(_)),
+        "expected DirtyWorktree for untracked file inside replaced dir, got: {err:?}"
+    );
+    let merge_err = merge_clean_into_index(&d2f_opened, to_file_id).unwrap_err();
+    assert!(
+        matches!(merge_err, SparseMergeError::DirtyWorktree(_)),
+        "expected DirtyWorktree in merge for untracked file inside replaced dir, got: {merge_err:?}"
+    );
+    assert!(!d2f_opened.git_dir.join("MERGE_HEAD").exists());
+    assert_eq!(
+        idx_before,
+        fs::read(d2f_opened.git_dir.join("index")).unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(d2f_repo.join("foo/sub/untracked.txt")).unwrap(),
+        "keep-me\n"
+    );
+    assert_eq!(
+        fs::read_to_string(d2f_repo.join("foo/bar")).unwrap(),
+        "tracked-bar\n"
+    );
+    fs::remove_file(d2f_repo.join("foo/sub/untracked.txt")).unwrap();
+
+    // 2. Ignored file inside replaced directory -> DirtyWorktree.
+    fs::write(d2f_repo.join("foo/build.ignored"), "ignored-data\n").unwrap();
+    let err = sparse_checkout_trees(&d2f_opened, d2f_ours_tree, to_file_tree).unwrap_err();
+    assert!(
+        matches!(err, SparseMergeError::DirtyWorktree(_)),
+        "expected DirtyWorktree for ignored file inside replaced dir, got: {err:?}"
+    );
+    let merge_err = merge_clean_into_index(&d2f_opened, to_file_id).unwrap_err();
+    assert!(
+        matches!(merge_err, SparseMergeError::DirtyWorktree(_)),
+        "expected DirtyWorktree in merge for ignored file inside replaced dir, got: {merge_err:?}"
+    );
+    fs::remove_file(d2f_repo.join("foo/build.ignored")).unwrap();
+
+    // 3. Untracked symlink inside replaced directory -> DirtyWorktree without
+    //    traversing or modifying outside directory.
+    symlink(&outside, d2f_repo.join("foo/untracked_link")).unwrap();
+    let err = sparse_checkout_trees(&d2f_opened, d2f_ours_tree, to_file_tree).unwrap_err();
+    assert!(
+        matches!(err, SparseMergeError::DirtyWorktree(_)),
+        "expected DirtyWorktree for untracked symlink inside replaced dir, got: {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("secret.txt")).unwrap(),
+        "outside-secret\n"
+    );
+    fs::remove_file(d2f_repo.join("foo/untracked_link")).unwrap();
+
+    // 4. Dirty tracked file inside replaced directory -> DirtyWorktree.
+    fs::write(d2f_repo.join("foo/bar"), "modified-bar\n").unwrap();
+    let err = sparse_checkout_trees(&d2f_opened, d2f_ours_tree, to_file_tree).unwrap_err();
+    assert!(
+        matches!(err, SparseMergeError::DirtyWorktree(_)),
+        "expected DirtyWorktree for dirty tracked file inside replaced dir, got: {err:?}"
+    );
+    let merge_err = merge_clean_into_index(&d2f_opened, to_file_id).unwrap_err();
+    assert!(
+        matches!(merge_err, SparseMergeError::DirtyWorktree(_)),
+        "expected DirtyWorktree in merge for dirty tracked file inside replaced dir, got: {merge_err:?}"
+    );
+
+    // --- B. File-to-directory negative cases ---
+    let f2d_repo = tmp.path().join("f2d-dirty");
+    fs::create_dir(&f2d_repo).unwrap();
+    run_git(&f2d_repo, &["init", "-b", "main"]);
+    fs::write(f2d_repo.join("foo"), "tracked-file\n").unwrap();
+    run_git(&f2d_repo, &["add", "foo"]);
+    run_git(&f2d_repo, &["commit", "-m", "base file"]);
+
+    run_git(&f2d_repo, &["checkout", "-b", "to-dir"]);
+    fs::remove_file(f2d_repo.join("foo")).unwrap();
+    fs::create_dir(f2d_repo.join("foo")).unwrap();
+    fs::write(f2d_repo.join("foo/bar"), "in-dir\n").unwrap();
+    fs::create_dir(f2d_repo.join("untracked_blocker")).unwrap();
+    fs::write(f2d_repo.join("untracked_blocker/child"), "child\n").unwrap();
+    run_git(&f2d_repo, &["add", "-A"]);
+    run_git(&f2d_repo, &["commit", "-m", "replace file with dir"]);
+    let to_dir_id =
+        gix::ObjectId::from_hex(run_git(&f2d_repo, &["rev-parse", "HEAD"]).trim().as_bytes())
+            .unwrap();
+    let to_dir_tree = open_fail_closed(&f2d_repo, &env, &OpenHooks::default())
+        .unwrap()
+        .repo
+        .head_commit()
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+
+    run_git(&f2d_repo, &["checkout", "main"]);
+    fs::write(f2d_repo.join("unrelated.txt"), "ours\n").unwrap();
+    run_git(&f2d_repo, &["add", "unrelated.txt"]);
+    run_git(&f2d_repo, &["commit", "-m", "ours"]);
+    let f2d_opened = open_fail_closed(&f2d_repo, &env, &OpenHooks::default()).unwrap();
+    let f2d_ours_tree = f2d_opened
+        .repo
+        .head_commit()
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+
+    // 1. Dirty tracked file being replaced by a directory -> DirtyWorktree.
+    fs::write(f2d_repo.join("foo"), "dirty-file\n").unwrap();
+    let err = sparse_checkout_trees(&f2d_opened, f2d_ours_tree, to_dir_tree).unwrap_err();
+    assert!(
+        matches!(err, SparseMergeError::DirtyWorktree(_)),
+        "expected DirtyWorktree for dirty tracked file in file->dir transition, got: {err:?}"
+    );
+    let merge_err = merge_clean_into_index(&f2d_opened, to_dir_id).unwrap_err();
+    assert!(
+        matches!(merge_err, SparseMergeError::DirtyWorktree(_)),
+        "expected DirtyWorktree in merge for dirty tracked file in file->dir transition, got: {merge_err:?}"
+    );
+    assert!(!f2d_opened.git_dir.join("MERGE_HEAD").exists());
+    fs::write(f2d_repo.join("foo"), "tracked-file\n").unwrap();
+
+    // 2. Untracked regular file blocking a newly added directory -> rejected without
+    //    overwriting the untracked file.
+    fs::write(f2d_repo.join("untracked_blocker"), "do-not-overwrite\n").unwrap();
+    let err = sparse_checkout_trees(&f2d_opened, f2d_ours_tree, to_dir_tree).unwrap_err();
+    assert!(
+        err.to_string().contains("non-directory parent"),
+        "expected non-directory parent refusal for untracked blocker, got: {err}"
+    );
+    assert_eq!(
+        fs::read_to_string(f2d_repo.join("untracked_blocker")).unwrap(),
+        "do-not-overwrite\n"
     );
 }
