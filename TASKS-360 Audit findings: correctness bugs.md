@@ -1,6 +1,6 @@
 # TASKS-360: Audit findings: correctness bugs
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -60,3 +60,17 @@ The core ADR-0009 (task destinations, metadata pinning, target-branch config iso
 9. **Library/API round-trip and path-cleaning edge cases** (`src/store/task.rs:357-366` `format_repo_config`, `src/discovery.rs:685-701` `lexically_clean`, `src/store/mod.rs:2684-2720` `move_tasks`)
    - **Rationale**: (1) `format_repo_config` emits `default_target_branch: {}` unquoted, so valid Git branch names starting with YAML syntax indicators (such as `@release`, `!main`, `%dev`, `{dev}`, or `'name'`) fail round-trip parsing in `parse_repo_config`; (2) `lexically_clean` calls `out.pop()` on every `Component::ParentDir` even when `out` has no normal components, silently dropping leading `..` on relative paths (unlike `src/config.rs:14-45` `clean_path`), and is public and called on caller-supplied paths in `src/cli/workflow.rs:806` and `src/inspect.rs:1189`; (3) `TaskStore::move_tasks` does not reject duplicate numbers for direct library callers (CLI rejects them in `resolve_task_numbers`), causing post-commit `EEXIST` desync in checked-out `tasks/` when called with `&[1, 1]`.
    - **Recommended fix**: Quote `default_target_branch` in `format_repo_config` when needed (reusing a small local scalar-quoting helper without adding dependencies); update `lexically_clean` to preserve leading `..` on relative paths (matching `src/config.rs:14-45`); and reject duplicate ticket numbers up front in `TaskStore::move_tasks`.
+
+## Closed (2026-12-08T08:15:35Z)
+
+Split all 9 verified findings from this correctness audit into focused implementation tasks:
+
+- `TASKS-365`: Harden Git config filter neutralization, repo include symlinks, and duplicate include expansion in src/discovery.rs (Finding #4, grouped with `TASKS-359` Findings #2 and #3)
+- `TASKS-366`: Fix XDG Git config and excludes environment isolation in open_fail_closed (Finding #1, deduplicated with `TASKS-361` Finding #1)
+- `TASKS-369`: Support file-to-directory and directory-to-file transitions in src/sparse_merge.rs (Finding #2)
+- `TASKS-371`: Handle core.symlinks = false in src/sparse_merge.rs and src/worktrees.rs (Finding #3)
+- `TASKS-372`: Fix split_git_cmdline whitespace handling and gpg.openpgp.program precedence in src/signing.rs (Finding #5)
+- `TASKS-373`: Fix missing SSH revocation warning, stale TaskStore on launch, and PATH access check in src/cli/workflow.rs (Findings #6, #7, and #8)
+- `TASKS-374`: Fix YAML quoting in format_repo_config, relative parent cleaning in lexically_clean, and duplicate checks in move_tasks (Finding #9)
+
+Rejected or deferred: none.
