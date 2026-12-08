@@ -1,6 +1,6 @@
 # TASKS-395: Centralize isolated #[cfg(test)] git helper across src/ unit tests
 
-Status: active
+Status: merged
 
 ## Description
 
