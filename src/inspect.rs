@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use gix::bstr::{BString, ByteSlice};
@@ -692,12 +692,113 @@ fn visit_readable_dir(
     Ok(())
 }
 
-fn matches_literal_paths(path: &str, literal_paths: Option<&[&str]>) -> bool {
-    match literal_paths {
-        Some(exact) => exact.iter().any(|&w| {
-            w == path || (path.starts_with(w) && path.as_bytes().get(w.len()) == Some(&b'/'))
-        }),
-        None => true,
+struct LiteralPathMatcher<'a> {
+    exact: HashSet<&'a str>,
+}
+
+impl<'a> LiteralPathMatcher<'a> {
+    fn new(paths: &'a [&'a str]) -> Self {
+        Self {
+            exact: paths.iter().copied().collect(),
+        }
+    }
+
+    fn has_strict_ancestor(&self, path: &str) -> bool {
+        let bytes = path.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'/' && self.exact.contains(&path[..i]) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        self.exact.contains(path) || self.has_strict_ancestor(path)
+    }
+}
+
+fn stat_matches_index_entry(meta: &fs::Metadata, stat: &gix::index::entry::Stat) -> bool {
+    if meta.mtime() < 0 || meta.ctime() < 0 || meta.mtime_nsec() < 0 || meta.ctime_nsec() < 0 {
+        return false;
+    }
+    (meta.mtime() as u32) == stat.mtime.secs
+        && (meta.mtime_nsec() as u32) == stat.mtime.nsecs
+        && (meta.ctime() as u32) == stat.ctime.secs
+        && (meta.ctime_nsec() as u32) == stat.ctime.nsecs
+        && u32::try_from(meta.len()).ok() == Some(stat.size)
+        && (meta.ino() as u32) == stat.ino
+}
+
+fn inspect_tracked_entry_readability(
+    index: &gix::index::State,
+    idx: usize,
+    workdir: &Path,
+    euid: u32,
+    by_path: &mut BTreeMap<String, u32>,
+    unreadable_indices: &mut Vec<usize>,
+) -> Result<(), String> {
+    let entry = index.entry(idx);
+    if entry.stage() != gix::index::entry::Stage::Unconflicted {
+        return Ok(());
+    }
+    if entry
+        .flags
+        .intersects(Flags::SKIP_WORKTREE | Flags::ASSUME_VALID)
+    {
+        return Ok(());
+    }
+    if entry.mode != gix::index::entry::Mode::FILE
+        && entry.mode != gix::index::entry::Mode::FILE_EXECUTABLE
+    {
+        return Ok(());
+    }
+    let raw_path = entry.path(index);
+    if raw_path.contains(&0) {
+        return Ok(());
+    }
+    let Ok(rel) = gix::path::from_bstr(raw_path) else {
+        return Ok(());
+    };
+    let full = workdir.join(rel.as_ref());
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ELOOP) =>
+        {
+            return Ok(());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            *by_path
+                .entry(raw_path.to_str_lossy().into_owned())
+                .or_default() |= STATUS_WT_UNREADABLE;
+            unreadable_indices.push(idx);
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(format!("inspect worktree file {}: {e}", full.display()));
+        }
+    };
+    if !meta.file_type().is_file() {
+        return Ok(());
+    }
+    let needs_open = meta.uid() != euid
+        || (meta.mode() & 0o400) == 0
+        || !stat_matches_index_entry(&meta, &entry.stat);
+    if !needs_open {
+        return Ok(());
+    }
+    match open_regular_file(&full, true) {
+        Ok(_) | Err(SafeFsError::NotFound) | Err(SafeFsError::NotRegularFile) => Ok(()),
+        Err(SafeFsError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            *by_path
+                .entry(raw_path.to_str_lossy().into_owned())
+                .or_default() |= STATUS_WT_UNREADABLE;
+            unreadable_indices.push(idx);
+            Ok(())
+        }
+        Err(e) => Err(format!("inspect worktree file {}: {e}", full.display())),
     }
 }
 
@@ -795,43 +896,64 @@ pub fn status_and_index_audit(
         }
     }
 
+    let matcher = literal_paths.map(LiteralPathMatcher::new);
+    let euid = crate::sys::geteuid();
+
     // Detect unreadable tracked regular files in scope so we emit STATUS_WT_UNREADABLE
     // cleanly rather than letting `gix-status` abort on PermissionDenied or skip them
     // when `core.trustctime=false`.
     let mut by_path: BTreeMap<String, u32> = BTreeMap::new();
     let mut unreadable_indices: Vec<usize> = Vec::new();
-    for (idx, entry) in index.entries().iter().enumerate() {
-        if entry.stage() != gix::index::entry::Stage::Unconflicted {
-            continue;
-        }
-        if entry
-            .flags
-            .intersects(Flags::SKIP_WORKTREE | Flags::ASSUME_VALID)
-        {
-            continue;
-        }
-        if entry.mode != gix::index::entry::Mode::FILE
-            && entry.mode != gix::index::entry::Mode::FILE_EXECUTABLE
-        {
-            continue;
-        }
-        let raw_path = entry.path(&index);
-        let path_str = raw_path.to_str_lossy();
-        if !matches_literal_paths(&path_str, literal_paths) {
-            continue;
-        }
-        let Ok(rel) = gix::path::from_bstr(raw_path) else {
-            continue;
-        };
-        let full = workdir.join(rel.as_ref());
-        match open_regular_file(&full, true) {
-            Ok(_) | Err(SafeFsError::NotFound) | Err(SafeFsError::NotRegularFile) => {}
-            Err(SafeFsError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                *by_path.entry(path_str.into_owned()).or_default() |= STATUS_WT_UNREADABLE;
-                unreadable_indices.push(idx);
+    match literal_paths {
+        None => {
+            for idx in 0..index.entries().len() {
+                inspect_tracked_entry_readability(
+                    &index,
+                    idx,
+                    workdir,
+                    euid,
+                    &mut by_path,
+                    &mut unreadable_indices,
+                )?;
             }
-            Err(e) => {
-                return Err(format!("inspect worktree file {}: {e}", full.display()));
+        }
+        Some(paths) => {
+            let m = matcher.as_ref().expect("matcher present for literal_paths");
+            let mut seen_paths: HashSet<&str> = HashSet::with_capacity(paths.len());
+            let mut prefix_buf: Vec<u8> = Vec::new();
+            for &p in paths {
+                if !seen_paths.insert(p) || m.has_strict_ancestor(p) {
+                    continue;
+                }
+                if let Some(idx) = index.entry_index_by_path_and_stage(
+                    p.as_bytes().as_bstr(),
+                    gix::index::entry::Stage::Unconflicted,
+                ) {
+                    inspect_tracked_entry_readability(
+                        &index,
+                        idx,
+                        workdir,
+                        euid,
+                        &mut by_path,
+                        &mut unreadable_indices,
+                    )?;
+                } else {
+                    prefix_buf.clear();
+                    prefix_buf.extend_from_slice(p.as_bytes());
+                    prefix_buf.push(b'/');
+                    if let Some(range) = index.prefixed_entries_range(prefix_buf.as_bstr()) {
+                        for idx in range {
+                            inspect_tracked_entry_readability(
+                                &index,
+                                idx,
+                                workdir,
+                                euid,
+                                &mut by_path,
+                                &mut unreadable_indices,
+                            )?;
+                        }
+                    }
+                }
             }
         }
     }
@@ -991,7 +1113,7 @@ pub fn status_and_index_audit(
     // Filter to exact literal paths when requested (matching `filterChangesByLiteralPaths`).
     let mut changes: Vec<StatusChange> = by_path
         .into_iter()
-        .filter(|(p, _)| matches_literal_paths(p, literal_paths))
+        .filter(|(p, _)| matcher.as_ref().is_none_or(|m| m.matches(p)))
         .map(|(path, status)| StatusChange { path, status })
         .collect();
     changes.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1352,5 +1474,88 @@ mod tests {
                 .unwrap_err()
                 .contains("peel commit")
         );
+    }
+
+    #[test]
+    fn literal_path_matcher_matches_exact_and_slash_delimited_ancestors() {
+        let matcher = LiteralPathMatcher::new(&["dir", "a/b", "tasks/TASKS-1\u{2215}x.md"]);
+
+        assert!(matcher.matches("dir"));
+        assert!(matcher.matches("dir/"));
+        assert!(matcher.matches("dir/file.txt"));
+        assert!(matcher.matches("dir/sub/file.txt"));
+        assert!(matcher.matches("a/b"));
+        assert!(matcher.matches("a/b/c.txt"));
+        assert!(matcher.matches("tasks/TASKS-1\u{2215}x.md"));
+
+        assert!(!matcher.matches("dir2"));
+        assert!(!matcher.matches("dir2/file.txt"));
+        assert!(!matcher.matches("dir-extra/file.txt"));
+        assert!(!matcher.matches("a"));
+        assert!(!matcher.matches("a/bc"));
+        assert!(!matcher.matches("a/bc/d.txt"));
+        assert!(!matcher.matches(""));
+
+        assert!(!matcher.has_strict_ancestor("dir"));
+        assert!(matcher.has_strict_ancestor("dir/file.txt"));
+        assert!(matcher.has_strict_ancestor("dir/"));
+        assert!(!matcher.has_strict_ancestor("dir-extra/file.txt"));
+        assert!(!matcher.has_strict_ancestor("a/b"));
+        assert!(matcher.has_strict_ancestor("a/b/c.txt"));
+    }
+
+    #[test]
+    fn stat_matches_index_entry_checks_mtime_ctime_size_and_ino() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("sample.txt");
+        fs::write(&file, b"hello\n").unwrap();
+        let meta = fs::symlink_metadata(&file).unwrap();
+
+        let exact = gix::index::entry::Stat {
+            mtime: gix::index::entry::stat::Time {
+                secs: meta.mtime() as u32,
+                nsecs: meta.mtime_nsec() as u32,
+            },
+            ctime: gix::index::entry::stat::Time {
+                secs: meta.ctime() as u32,
+                nsecs: meta.ctime_nsec() as u32,
+            },
+            dev: meta.dev() as u32,
+            ino: meta.ino() as u32,
+            uid: meta.uid(),
+            gid: meta.gid(),
+            size: meta.len() as u32,
+        };
+        assert!(stat_matches_index_entry(&meta, &exact));
+
+        let mut diff_mtime_s = exact;
+        diff_mtime_s.mtime.secs = diff_mtime_s.mtime.secs.wrapping_add(1);
+        assert!(!stat_matches_index_entry(&meta, &diff_mtime_s));
+
+        let mut diff_mtime_ns = exact;
+        diff_mtime_ns.mtime.nsecs = diff_mtime_ns.mtime.nsecs.wrapping_add(1);
+        assert!(!stat_matches_index_entry(&meta, &diff_mtime_ns));
+
+        let mut diff_ctime_s = exact;
+        diff_ctime_s.ctime.secs = diff_ctime_s.ctime.secs.wrapping_add(1);
+        assert!(!stat_matches_index_entry(&meta, &diff_ctime_s));
+
+        let mut diff_ctime_ns = exact;
+        diff_ctime_ns.ctime.nsecs = diff_ctime_ns.ctime.nsecs.wrapping_add(1);
+        assert!(!stat_matches_index_entry(&meta, &diff_ctime_ns));
+
+        let mut diff_size = exact;
+        diff_size.size = diff_size.size.wrapping_add(1);
+        assert!(!stat_matches_index_entry(&meta, &diff_size));
+
+        let mut diff_ino = exact;
+        diff_ino.ino = diff_ino.ino.wrapping_add(1);
+        assert!(!stat_matches_index_entry(&meta, &diff_ino));
+
+        // Zeroed stat (e.g. written without lstat metadata) never skips open check.
+        assert!(!stat_matches_index_entry(
+            &meta,
+            &gix::index::entry::Stat::default()
+        ));
     }
 }
