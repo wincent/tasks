@@ -10,12 +10,15 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use common::{ProcessGroupGuard, PtyOptions, PtySize, is_root, open_pty, pid_alive, pty_stdio_all};
-use fixtures::{TestEnv, clean_env, run_git, write_executable};
+use fixtures::{TestEnv, clean_env, run_git, wait_until, write_executable};
 
-use tasks::cli::workflow::{WorkflowError, find_executable_in_path, launch_pi_with_detached};
+use tasks::cli::workflow::{
+    WorkflowError, find_executable_in_path, launch_pi_with_detached, read_task_session,
+    run_lock_path, task_lock_path,
+};
 use tasks::config::UserConfig;
 use tasks::discovery::{OpenHooks, open_fail_closed};
-use tasks::state::StateLock;
+use tasks::state::{StateLock, probe_lock_held};
 use tasks::store::TaskStore;
 use tasks::terminal::Presentation;
 use tasks::transactions::SignatureEnv;
@@ -51,17 +54,6 @@ fn parse_bg_pid(stdout: &str) -> libc::pid_t {
         "missing 'PID: <num>' line in stdout: {stdout:?}"
     );
     pids[0]
-}
-
-fn wait_until<F: FnMut() -> bool>(timeout: Duration, desc: &str, mut pred: F) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if pred() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    panic!("timed out after {timeout:?} waiting for {desc}");
 }
 
 /// Covers foreground `tasks run`:
@@ -599,18 +591,25 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
         .spawn()
         .expect("spawn parallel merge-lock test");
 
-    // Wait until all 3 mock pi workers have finished committing and are ready to exit into merge.lock.
+    // Wait until all 3 mock pi workers have passed the barrier, exited,
+    // recorded their summaries, and released their run locks while still
+    // holding their task locks (blocked on `merge.lock`).
     wait_until(
         Duration::from_secs(10),
-        "all 3 workers reaching merge barrier",
+        "all 3 workers entering merge.lock contention",
         || {
-            fs::read_dir(&merge_barrier)
-                .map(|it| it.count() >= 3)
-                .unwrap_or(false)
+            (5..=7).all(|n| {
+                let summary_ready = read_task_session(&state_dir, n)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|rec| !rec.summary.is_empty());
+                let run_released = !probe_lock_held(&run_lock_path(&state_dir, n)).unwrap_or(true);
+                let task_held =
+                    probe_lock_held(&task_lock_path(&state_dir, "PAR", n)).unwrap_or(false);
+                summary_ready && run_released && task_held
+            })
         },
     );
-    // Keep merge.lock held briefly so workers actually contend on it, then release.
-    std::thread::sleep(Duration::from_millis(250));
     assert!(
         !env.repo_dir.join("par-5.txt").exists()
             && !env.repo_dir.join("par-6.txt").exists()
@@ -645,8 +644,16 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
         .spawn()
         .expect("spawn parallel metadata-lock test");
 
-    // Hold metadata lock briefly while workers attempt to mark tasks active.
-    std::thread::sleep(Duration::from_millis(250));
+    // Wait until both workers have acquired their run locks and reached the
+    // `commit_status_for_topic(..., "active")` call blocked on `metadata_lock_path`.
+    wait_until(
+        Duration::from_secs(10),
+        "both workers reaching metadata lock contention",
+        || {
+            probe_lock_held(&run_lock_path(&state_dir, 8)).unwrap_or(false)
+                && probe_lock_held(&run_lock_path(&state_dir, 9)).unwrap_or(false)
+        },
+    );
     assert_eq!(
         env.task_status(8),
         "open",

@@ -344,23 +344,22 @@ pub fn wait_until(timeout: Duration, desc: &str, mut cond: impl FnMut() -> bool)
     panic!("timed out after {timeout:?} waiting for {desc}");
 }
 
-/// Wait for `path` to contain a valid PID (`> 1`) and return it.
+/// Wait for `path` to contain a newline-terminated valid PID (`> 1`) and return it.
 pub fn read_pid_file(path: &Path) -> libc::pid_t {
+    let mut parsed = None;
     wait_until(
         Duration::from_secs(10),
         &format!("pid file {}", path.display()),
         || {
-            fs::read_to_string(path)
+            parsed = fs::read_to_string(path)
                 .ok()
+                .filter(|s| s.ends_with('\n'))
                 .and_then(|s| s.trim().parse::<libc::pid_t>().ok())
-                .is_some_and(|p| p > 1)
+                .filter(|&p| p > 1);
+            parsed.is_some()
         },
     );
-    fs::read_to_string(path)
-        .unwrap()
-        .trim()
-        .parse::<libc::pid_t>()
-        .unwrap()
+    parsed.unwrap()
 }
 
 /// Shared isolated repository + mock `pi` launcher test harness.

@@ -1878,7 +1878,12 @@ fn test_autocorrected_archive_confirmation_guard_piped_and_pty() {
     assert!(list_out.contains("ARC-1"), "ARC-1 must remain unarchived");
 
     // 4. Real PTY test of `tasks arcihve 1` with "yes\n" archives ARC-1.
-    let (pty_code, pty_out) = run_in_pty(&repo_dir, tmp.path(), &["arcihve", "1"], b"yes\n");
+    let (pty_code, pty_out) = run_in_pty(
+        &repo_dir,
+        tmp.path(),
+        &["arcihve", "1"],
+        Some((b"Type yes to confirm: ", b"yes\n")),
+    );
     assert_eq!(pty_code, 0, "real PTY arcihve 1 failed:\n{pty_out}");
     assert!(
         pty_out.contains("Archive ARC-1? Type yes to confirm:"),
@@ -2008,7 +2013,7 @@ fn test_piped_vs_pty_stderr_sanitization_and_stdout_write_error_propagation() {
         String::from_utf8_lossy(&piped_out.stderr),
         format!("tasks: unknown command: {ansi_cmd}\n")
     );
-    let (pty_code, pty_output) = run_in_pty(&repo_dir, tmp.path(), &[ansi_cmd], b"");
+    let (pty_code, pty_output) = run_in_pty(&repo_dir, tmp.path(), &[ansi_cmd], None);
     assert_eq!(pty_code, 2);
     assert!(
         pty_output.contains("tasks: unknown command: badcmd"),
@@ -2121,7 +2126,12 @@ fn test_piped_vs_pty_stderr_sanitization_and_stdout_write_error_propagation() {
     }
 }
 
-fn run_in_pty(cwd: &Path, home: &Path, args: &[&str], stdin_bytes: &[u8]) -> (i32, String) {
+fn run_in_pty(
+    cwd: &Path,
+    home: &Path,
+    args: &[&str],
+    prompt_reply: Option<(&[u8], &[u8])>,
+) -> (i32, String) {
     use std::io::{Read as _, Write as _};
 
     let (mut master_file, slave_file) = open_pty(PtyOptions::default());
@@ -2137,30 +2147,35 @@ fn run_in_pty(cwd: &Path, home: &Path, args: &[&str], stdin_bytes: &[u8]) -> (i3
         .spawn()
         .expect("spawn tasks in PTY");
 
-    if !stdin_bytes.is_empty() {
-        let mut writer = master_file.try_clone().unwrap();
-        let data = stdin_bytes.to_vec();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(80));
-            let _ = writer.write_all(&data);
-            let _ = writer.flush();
-        });
-    }
-
-    // Read until EOF once child closes slave.
+    // Read until EOF once child closes slave, sending any configured reply as
+    // soon as the expected prompt bytes arrive.
     let mut output = Vec::new();
     let mut buf = [0u8; 4096];
+    let mut replied = prompt_reply.is_none();
     loop {
         match master_file.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => output.extend_from_slice(&buf[..n]),
+            Ok(n) => {
+                output.extend_from_slice(&buf[..n]);
+                if !replied {
+                    if let Some((expect, reply)) = prompt_reply {
+                        if output.windows(expect.len()).any(|w| w == expect) {
+                            master_file.write_all(reply).expect("write PTY reply");
+                            master_file.flush().expect("flush PTY reply");
+                            replied = true;
+                        }
+                    }
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
     let status = child.wait().expect("wait PTY child");
-    (
-        status.code().unwrap_or(1),
-        String::from_utf8_lossy(&output).into_owned(),
-    )
+    let out_str = String::from_utf8_lossy(&output).into_owned();
+    assert!(
+        replied,
+        "PTY child exited before emitting expected prompt; output={out_str:?}"
+    );
+    (status.code().unwrap_or(1), out_str)
 }

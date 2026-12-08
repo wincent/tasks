@@ -18,7 +18,7 @@ use common::{
     pid_alive, pty_stdio_all, send_signal, spawn_with_inherited_fd,
 };
 use fixtures::{
-    TASKS_BIN, TestEnv, clean_env, isolated_cmd, run_git, test_sig_env, wait_until,
+    TASKS_BIN, TestEnv, clean_env, isolated_cmd, read_pid_file, run_git, test_sig_env, wait_until,
     write_executable,
 };
 
@@ -195,16 +195,20 @@ fn test_foreground_sigint_kills_mock_pi_marks_blocked_and_emits_osc7501_clear_on
     env.create_task("Long running task", "body 1");
 
     let pid_file = env.tmp.path().join("pi.pid");
+    let pid_tmp = env.tmp.path().join("pi.pid.tmp");
     let child_pid_file = env.tmp.path().join("pi-child.pid");
+    let child_pid_tmp = env.tmp.path().join("pi-child.pid.tmp");
     env.install_mock_pi(&format!(
         r#"#!/bin/sh
-echo $$ > {pid:?}
+printf '%s\n' "$$" > {pid_tmp:?} && mv {pid_tmp:?} {pid:?}
 sleep 60 &
-echo $! > {child_pid:?}
+printf '%s\n' "$!" > {child_pid_tmp:?} && mv {child_pid_tmp:?} {child_pid:?}
 wait
 "#,
         pid = pid_file,
-        child_pid = child_pid_file
+        pid_tmp = pid_tmp,
+        child_pid = child_pid_file,
+        child_pid_tmp = child_pid_tmp,
     ));
 
     // Attach PTY to stdout+stdin ONLY and pipe stderr so we assert OSC 7501 is
@@ -237,25 +241,12 @@ wait
         String::from_utf8_lossy(&buf).into_owned()
     });
 
-    wait_until(
-        Duration::from_secs(10),
-        "mock pi and grandchild to start",
-        || pid_file.exists() && child_pid_file.exists(),
-    );
-    let pi_pid: libc::pid_t = fs::read_to_string(&pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let grandchild_pid: libc::pid_t = fs::read_to_string(&child_pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let _guard = ProcessGroupGuard::with_pids([pi_pid, grandchild_pid]);
+    let mut guard = ProcessGroupGuard::new();
+    let pi_pid = read_pid_file(&pid_file);
+    guard.push(pi_pid);
+    let grandchild_pid = read_pid_file(&child_pid_file);
+    guard.push(grandchild_pid);
 
-    // Give `tasks run` a moment to settle into wait loop, then send SIGINT.
-    std::thread::sleep(Duration::from_millis(100));
     send_signal(child.id() as libc::pid_t, libc::SIGINT).expect("send SIGINT to tasks run");
 
     let status = child.wait().unwrap();
@@ -329,21 +320,21 @@ wait
         let _ = stderr_pipe2.read_to_end(&mut buf);
         String::from_utf8_lossy(&buf).into_owned()
     });
-    wait_until(Duration::from_secs(10), "go mock pi to start", || {
-        pid_file.exists() && child_pid_file.exists()
-    });
-    let pi_pid2: libc::pid_t = fs::read_to_string(&pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let _guard2 = ProcessGroupGuard::with_pids([pi_pid2]);
-    std::thread::sleep(Duration::from_millis(100));
+    let mut guard2 = ProcessGroupGuard::new();
+    let pi_pid2 = read_pid_file(&pid_file);
+    guard2.push(pi_pid2);
+    let grandchild_pid2 = read_pid_file(&child_pid_file);
+    guard2.push(grandchild_pid2);
     send_signal(child2.id() as libc::pid_t, libc::SIGINT).expect("send SIGINT to tasks go");
     let status2 = child2.wait().unwrap();
     let stdout2 = out_reader2.join().unwrap();
     let stderr2 = err_reader2.join().unwrap();
     assert_eq!(status2.signal(), Some(libc::SIGINT));
+    wait_until(
+        Duration::from_secs(5),
+        "go mock pi process group to exit",
+        || !pid_alive(pi_pid2) && !pid_alive(grandchild_pid2) && !pgid_alive(pi_pid2),
+    );
     assert!(!stderr2.contains("7501;"));
     assert!(stdout2.contains("7501;state=working:") && stdout2.contains("7501;state=clear:"));
     assert!(!stdout2.contains("7501;state=done:") && !stdout2.contains("7501;state=error:"));

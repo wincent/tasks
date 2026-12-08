@@ -608,7 +608,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 if [ "${FAKE_PI_COMMIT:-0}" = "1" ]; then
-    wt=$(python3 -c 'import json,sys; print(json.loads(open(sys.argv[1]).readline())["cwd"])' "$session")
+    wt=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$session")
     printf 'impl\n' > "$wt/work.txt"
     git -C "$wt" add work.txt
     git -C "$wt" -c user.name=Tester -c user.email=tester@example.invalid -c commit.gpgsign=false commit -q -m "fake pi work"

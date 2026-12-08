@@ -14,10 +14,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use common::{PidGuard, PtyOptions, PtySize, open_pty, pid_alive, send_signal};
+use common::{
+    PidGuard, ProcessGroupGuard, PtyOptions, PtySize, open_pty, pgid_alive, pid_alive, send_signal,
+};
 use fixtures::{
-    clean_env, init_tasks_repo as init_base_tasks_repo, invoke_cli as invoke_piped, tasks_cmd,
-    test_sig_env, write_executable,
+    clean_env, init_tasks_repo as init_base_tasks_repo, invoke_cli as invoke_piped, read_pid_file,
+    tasks_cmd, test_sig_env, wait_until, write_executable,
 };
 
 use tasks::cli::workflow::{
@@ -95,6 +97,7 @@ fn test_parallel_detached_grandchild_holding_stdout_does_not_hang() {
 
     let builder = move |n: usize, _log: &Path| -> Result<Command, String> {
         let pid_file = pid_dir_ref.join(format!("grandchild-{n}.pid"));
+        let pid_tmp = pid_dir_ref.join(format!("grandchild-{n}.pid.tmp"));
         let mut cmd = Command::new("/bin/sh");
         cmd.args([
             "-c",
@@ -102,9 +105,8 @@ fn test_parallel_detached_grandchild_holding_stdout_does_not_hang() {
                 "echo 'worker-{n}-stdout-line'; \
                  echo 'nono: capability banner for task {n}' >&2; \
                  sleep 30 & \
-                 echo $! > {:?}; \
+                 printf '%s\\n' \"$!\" > {pid_tmp:?} && mv {pid_tmp:?} {pid_file:?}; \
                  exit 0",
-                pid_file
             ),
         ]);
         Ok(cmd)
@@ -139,9 +141,7 @@ fn test_parallel_detached_grandchild_holding_stdout_does_not_hang() {
     // Collect and guard grandchild PIDs so they are always killed on test exit.
     let mut guard = PidGuard::new();
     for n in [1usize, 2] {
-        let pid_str = fs::read_to_string(pid_dir.join(format!("grandchild-{n}.pid"))).unwrap();
-        let pid: libc::pid_t = pid_str.trim().parse().unwrap();
-        guard.push(pid);
+        guard.push(read_pid_file(&pid_dir.join(format!("grandchild-{n}.pid"))));
     }
 
     assert!(res.is_ok(), "launch_parallel_runs failed: {res:?}");
@@ -742,8 +742,8 @@ fn test_parallel_real_pty_watch_and_sigint_clean_termination() {
     write_executable(
         &mock_pi,
         &format!(
-            "#!/bin/sh\necho $$ > {:?}/pi-${{TASKS_NUMBER}}.pid\nsleep 30\n",
-            pid_dir
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > {dir:?}/pi-${{TASKS_NUMBER}}.pid.tmp && mv {dir:?}/pi-${{TASKS_NUMBER}}.pid.tmp {dir:?}/pi-${{TASKS_NUMBER}}.pid\nsleep 30\n",
+            dir = pid_dir
         ),
     );
 
@@ -766,40 +766,46 @@ fn test_parallel_real_pty_watch_and_sigint_clean_termination() {
         .spawn()
         .unwrap();
 
-    // Drain PTY master in background until EOF after child exits.
+    // Drain PTY master in background until EOF after child exits, signaling
+    // once alt-screen watch has entered.
+    let (enter_tx, enter_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
+        let mut saw_enter = false;
         loop {
             match master.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if !saw_enter
+                        && buf
+                            .windows(WATCH_ENTER.len())
+                            .any(|w| w == WATCH_ENTER.as_bytes())
+                    {
+                        saw_enter = true;
+                        let _ = enter_tx.send(());
+                    }
+                }
             }
         }
         String::from_utf8_lossy(&buf).into_owned()
     });
 
-    // Wait until both mock `pi` workers have started (so alt-screen watch is active).
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !pid_dir.join("pi-1.pid").exists() || !pid_dir.join("pi-2.pid").exists() {
-        assert!(
-            Instant::now() < deadline,
-            "mock pi workers did not start in time"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // Give the watch loop one poll interval to render active frames.
-    std::thread::sleep(Duration::from_millis(350));
-
-    // Record mock pi PIDs for cleanup (since `launch_pi` starts pi in its own session).
-    let mut guard = PidGuard::new();
+    // Wait until both mock `pi` workers have started and record their process
+    // groups for cleanup (since `launch_pi` starts pi in its own session).
+    let mut guard = ProcessGroupGuard::new();
+    let mut pi_pids = Vec::new();
     for n in [1usize, 2] {
-        if let Ok(s) = fs::read_to_string(pid_dir.join(format!("pi-{n}.pid"))) {
-            if let Ok(pid) = s.trim().parse::<libc::pid_t>() {
-                guard.push(pid);
-            }
-        }
+        let pid = read_pid_file(&pid_dir.join(format!("pi-{n}.pid")));
+        guard.push(pid);
+        pi_pids.push(pid);
     }
+
+    // Wait until the PTY reader observes `WATCH_ENTER` so alt-screen watch is active.
+    enter_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("timed out waiting for WATCH_ENTER in PTY output");
 
     // Send SIGINT to `tasks run --parallel`.
     send_signal(child.id() as libc::pid_t, libc::SIGINT)
@@ -807,6 +813,15 @@ fn test_parallel_real_pty_watch_and_sigint_clean_termination() {
 
     let status = child.wait().unwrap();
     let pty_out = reader.join().unwrap();
+    wait_until(
+        Duration::from_secs(5),
+        "parallel mock pi process groups to exit on SIGINT",
+        || {
+            pi_pids
+                .iter()
+                .all(|&pid| !pid_alive(pid) && !pgid_alive(pid))
+        },
+    );
 
     assert_eq!(
         status.signal(),
@@ -906,8 +921,8 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
     write_executable(
         &mock_pi,
         &format!(
-            "#!/bin/sh\necho $$ > {:?}/pi-${{TASKS_NUMBER}}.pid\nsleep 30\n",
-            pid_dir
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > {dir:?}/pi-${{TASKS_NUMBER}}.pid.tmp && mv {dir:?}/pi-${{TASKS_NUMBER}}.pid.tmp {dir:?}/pi-${{TASKS_NUMBER}}.pid\nsleep 30\n",
+            dir = pid_dir
         ),
     );
 
@@ -920,24 +935,27 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
         .spawn()
         .unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !pid_dir.join("pi-3.pid").exists() || !pid_dir.join("pi-4.pid").exists() {
-        assert!(Instant::now() < deadline, "mock pi workers did not start");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let mut guard = PidGuard::new();
+    let mut guard = ProcessGroupGuard::new();
+    let mut term_pi_pids = Vec::new();
     for n in [3usize, 4] {
-        if let Ok(s) = fs::read_to_string(pid_dir.join(format!("pi-{n}.pid"))) {
-            if let Ok(pid) = s.trim().parse::<libc::pid_t>() {
-                guard.push(pid);
-            }
-        }
+        let pid = read_pid_file(&pid_dir.join(format!("pi-{n}.pid")));
+        guard.push(pid);
+        term_pi_pids.push(pid);
     }
 
     let start = Instant::now();
     send_signal(term_child.id() as libc::pid_t, libc::SIGTERM)
         .expect("send SIGTERM to tasks run --parallel");
     let term_status = term_child.wait().unwrap();
+    wait_until(
+        Duration::from_secs(5),
+        "parallel mock pi process groups to exit on SIGTERM",
+        || {
+            term_pi_pids
+                .iter()
+                .all(|&pid| !pid_alive(pid) && !pgid_alive(pid))
+        },
+    );
     assert_eq!(
         term_status.signal(),
         Some(libc::SIGTERM),

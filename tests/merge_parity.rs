@@ -777,11 +777,7 @@ printf 'work\n' > "$wt/work.txt"
 git -C "$wt" add work.txt
 git -C "$wt" -c user.name=Pi -c user.email=pi@example.com commit -m "pi work" >/dev/null
 # Mutate Topic: mid-run on refs/heads/tasks
-python3 -c '
-p = "{task_file}"
-s = open(p).read().replace("Status: active\n", "Status: active\nTopic: topic/new\n")
-open(p, "w").write(s)
-'
+awk '{{ print; if ($0 == "Status: active") print "Topic: topic/new" }}' '{task_file}' > '{task_file}.tmp' && mv '{task_file}.tmp' '{task_file}'
 git -C '{tasks_dir}' add .
 git -C '{tasks_dir}' -c user.name=Pi -c user.email=pi@example.com commit -m "retarget topic" >/dev/null
 printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Implemented."}}]}}}}\n'
