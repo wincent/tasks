@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -16,8 +16,9 @@ use gix::worktree::stack::state::attributes::Source as AttrSource;
 
 use crate::discovery::{ConfigRecord, OpenedRepository, parse_git_bool};
 use crate::safe_fs::{
-    MAX_CONFIG_BYTES, SafeFsError, check_no_symlinked_parents, ensure_worktree_empty_dir,
-    open_regular_file, read_bounded_regular_file, remove_worktree_entry,
+    MAX_CONFIG_BYTES, SafeFsError, WorktreeEntryKind, check_no_symlinked_parents,
+    ensure_worktree_empty_dir, inspect_worktree_entry, open_regular_truncate,
+    read_bounded_regular_file, remove_worktree_empty_dir, remove_worktree_entry,
     validate_worktree_rel_path, write_worktree_file, write_worktree_symlink,
 };
 use crate::transactions::validate_index_format_file;
@@ -401,6 +402,20 @@ pub fn merge_clean_into_index(
         true,
     )?;
 
+    // Preflight that MERGE_HEAD is not already a symlink, FIFO, or directory
+    // before persisting merged objects into the real ODB. The actual write in
+    // step 4(b) still uses `open_regular_truncate` (`O_NOFOLLOW | O_NONBLOCK` +
+    // `fstat`) so concurrent swaps cannot bypass regular-file verification.
+    let merge_head_path = opened.git_dir.join("MERGE_HEAD");
+    if let Ok(meta) = fs::symlink_metadata(&merge_head_path) {
+        if !meta.file_type().is_file() {
+            return Err(SparseMergeError::Other(format!(
+                "write MERGE_HEAD: {}",
+                SafeFsError::NotRegularFile
+            )));
+        }
+    }
+
     // 4. COMMIT PHASE: All preflight checks succeeded!
     //    a) Persist newly merged blobs AND newly created trees from RAM into the real ODB.
     for (expected_id, data) in &newly_written_blobs {
@@ -430,12 +445,12 @@ pub fn merge_clean_into_index(
             debug_assert_eq!(written, *expected_id);
         }
     }
-    //    b) Write MERGE_HEAD.
-    fs::write(
-        opened.git_dir.join("MERGE_HEAD"),
-        format!("{their_commit_id}\n"),
-    )
-    .map_err(|e| SparseMergeError::Other(format!("write MERGE_HEAD: {e}")))?;
+    //    b) Write MERGE_HEAD fail-closed (`O_NOFOLLOW | O_NONBLOCK` + `fstat`).
+    let mut merge_head = open_regular_truncate(&merge_head_path, 0o644)
+        .map_err(|e| SparseMergeError::Other(format!("write MERGE_HEAD: {e}")))?;
+    merge_head
+        .write_all(format!("{their_commit_id}\n").as_bytes())
+        .map_err(|e| SparseMergeError::Other(format!("write MERGE_HEAD: {e}")))?;
 
     //    c) Apply worktree updates + write updated index preserving sparse flags!
     apply_sparse_plan(opened, workdir, &after_index, &current_index, &plan)?;
@@ -737,6 +752,8 @@ fn plan_sparse_transition(
     };
     let mut smudge_paths: Vec<(BString, gix::ObjectId)> = Vec::new();
 
+    // Pass 1 (in-memory only): identify all changed/transitioning paths,
+    // validate repository-relative path syntax, and check staged conflicts.
     for path in all_paths {
         let b = before.get(&path);
         let a = after.get(&path);
@@ -775,31 +792,54 @@ fn plan_sparse_transition(
             ));
         }
 
+        plan.updates.push(SparseUpdate {
+            path,
+            omitted,
+            has_next: a.is_some(),
+        });
+    }
+
+    // Refuse symlinked (or non-directory) parent components for any planned
+    // filesystem operation unless that exact prefix is scheduled for deletion
+    // in step 1. Run this BEFORE `check_worktree_path_clean` touches disk so
+    // symlinked parents inside the worktree are never traversed or read.
+    let scheduled_deletes: HashSet<&[u8]> = plan
+        .updates
+        .iter()
+        .filter(|u| u.omitted || !u.has_next)
+        .map(|u| u.path.as_bytes())
+        .collect();
+    for u in &plan.updates {
+        check_no_symlinked_parents(workdir, u.path.as_bytes(), &scheduled_deletes)
+            .map_err(SparseMergeError::Other)?;
+    }
+
+    // Pass 2: inspect worktree paths via directory-FD-anchored `*at` calls
+    // (preventing parent-symlink TOCTOU between preflight and reads).
+    for u in &plan.updates {
+        let a = after.get(&u.path);
+        let c = current.get(&u.path);
         let present = check_worktree_path_clean(
             eval_repo,
             workdir,
-            path.as_bstr(),
+            u.path.as_bstr(),
             c,
-            a.is_some(),
+            u.has_next,
             filemode,
+            &scheduled_deletes,
             &removed_by_lower,
             &external_filters,
             &mut cur_attr_stack,
             &mut pipeline,
         )?;
 
-        plan.updates.push(SparseUpdate {
-            path: path.clone(),
-            omitted,
-            has_next: a.is_some(),
-        });
-        if !omitted || present {
-            plan.selected.push(path.clone());
+        if !u.omitted || present {
+            plan.selected.push(u.path.clone());
         }
-        if !omitted {
+        if !u.omitted {
             if let Some(next_entry) = a {
                 if next_entry.mode == Mode::FILE || next_entry.mode == Mode::FILE_EXECUTABLE {
-                    smudge_paths.push((path, next_entry.id));
+                    smudge_paths.push((u.path.clone(), next_entry.id));
                 }
             }
         }
@@ -869,20 +909,6 @@ fn plan_sparse_transition(
         }
     }
 
-    // Refuse symlinked (or non-directory) parent components for any planned
-    // filesystem operation unless that exact prefix is scheduled for deletion
-    // in step 1.
-    let scheduled_deletes: HashSet<&[u8]> = plan
-        .updates
-        .iter()
-        .filter(|u| u.omitted || !u.has_next)
-        .map(|u| u.path.as_bytes())
-        .collect();
-    for u in &plan.updates {
-        check_no_symlinked_parents(workdir, u.path.as_bytes(), &scheduled_deletes)
-            .map_err(SparseMergeError::Other)?;
-    }
-
     Ok(plan)
 }
 
@@ -894,33 +920,33 @@ fn check_worktree_path_clean(
     current_entry: Option<&EntrySnap>,
     has_next: bool,
     filemode: bool,
+    scheduled_deletes: &HashSet<&[u8]>,
     removed_by_lower: &HashMap<String, Vec<(BString, EntrySnap)>>,
     external_filters: &HashMap<String, HashSet<String>>,
     attr_stack: &mut gix::worktree::Stack,
     pipeline: &mut gix_filter::Pipeline,
 ) -> Result<bool, SparseMergeError> {
-    let rel_os = gix::path::from_bstr(path).map_err(|e| SparseMergeError::Other(e.to_string()))?;
-    let full = workdir.join(rel_os.as_ref());
-    let meta = match fs::symlink_metadata(&full) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(SparseMergeError::Other(e.to_string())),
+    let Some(leaf) = inspect_worktree_entry(workdir, path.as_bytes(), scheduled_deletes)
+        .map_err(SparseMergeError::Other)?
+    else {
+        return Ok(false);
     };
+    let stat = leaf.stat();
 
     let Some(entry) = current_entry else {
         // Untracked path exists on disk! Check for case-only rename alias first.
-        if has_next && !meta.is_dir() {
+        if has_next && stat.kind != WorktreeEntryKind::Dir {
             let lower = path.to_str_lossy().to_ascii_lowercase();
             if let Some(cands) = removed_by_lower.get(&lower) {
                 for (cand_path, cand_snap) in cands {
                     if cand_path.as_bstr() == path {
                         continue;
                     }
-                    let cand_rel = gix::path::from_bstr(cand_path.as_bstr())
-                        .map_err(|e| SparseMergeError::Other(e.to_string()))?;
-                    let cand_full = workdir.join(cand_rel.as_ref());
-                    if let Ok(cand_meta) = fs::symlink_metadata(&cand_full) {
-                        if cand_meta.dev() == meta.dev() && cand_meta.ino() == meta.ino() {
+                    if let Ok(Some(cand_leaf)) =
+                        inspect_worktree_entry(workdir, cand_path.as_bytes(), scheduled_deletes)
+                    {
+                        let cand_stat = cand_leaf.stat();
+                        if cand_stat.dev == stat.dev && cand_stat.ino == stat.ino {
                             return check_worktree_path_clean(
                                 eval_repo,
                                 workdir,
@@ -928,6 +954,7 @@ fn check_worktree_path_clean(
                                 Some(cand_snap),
                                 false,
                                 filemode,
+                                scheduled_deletes,
                                 removed_by_lower,
                                 external_filters,
                                 attr_stack,
@@ -944,9 +971,19 @@ fn check_worktree_path_clean(
         )));
     };
 
-    if entry.mode == Mode::COMMIT && meta.file_type().is_dir() {
-        let mut rd = fs::read_dir(&full).map_err(|e| SparseMergeError::Other(e.to_string()))?;
-        if rd.next().is_some() {
+    if entry.mode == Mode::COMMIT && stat.kind == WorktreeEntryKind::Dir {
+        let is_empty = leaf.is_empty_dir().map_err(|e| {
+            let raw = e.raw_os_error().unwrap_or(0);
+            if raw == libc::ELOOP || raw == libc::ENOTDIR {
+                SparseMergeError::DirtyWorktree(format!(
+                    "checkout would overwrite changed file type at \"{}\"",
+                    path
+                ))
+            } else {
+                SparseMergeError::Other(e.to_string())
+            }
+        })?;
+        if !is_empty {
             return Err(SparseMergeError::DirtyWorktree(format!(
                 "checkout would overwrite non-empty submodule directory \"{}\"",
                 path
@@ -955,14 +992,21 @@ fn check_worktree_path_clean(
         return Ok(true);
     }
 
-    if entry.mode == Mode::SYMLINK && meta.file_type().is_symlink() {
-        let target = fs::read_link(&full).map_err(|e| SparseMergeError::Other(e.to_string()))?;
-        let target_bytes = gix::path::os_str_into_bstr(target.as_os_str())
-            .map_err(|e| SparseMergeError::Other(e.to_string()))?;
+    if entry.mode == Mode::SYMLINK && stat.kind == WorktreeEntryKind::Symlink {
+        let target_bytes = leaf.read_link().map_err(|e| {
+            if e.raw_os_error() == Some(libc::EINVAL) {
+                SparseMergeError::DirtyWorktree(format!(
+                    "checkout would overwrite changed file type at \"{}\"",
+                    path
+                ))
+            } else {
+                SparseMergeError::Other(e.to_string())
+            }
+        })?;
         let id = gix::objs::compute_hash(
             eval_repo.object_hash(),
             gix::objs::Kind::Blob,
-            target_bytes.as_ref(),
+            &target_bytes,
         )
         .map_err(|e| SparseMergeError::Other(e.to_string()))?;
         if id != entry.id {
@@ -975,7 +1019,7 @@ fn check_worktree_path_clean(
     }
 
     if (entry.mode == Mode::FILE || entry.mode == Mode::FILE_EXECUTABLE)
-        && meta.file_type().is_file()
+        && stat.kind == WorktreeEntryKind::File
     {
         // Refuse external clean/process filters on this path.
         let mut attr_out = attr_stack.selected_attribute_matches(["filter"]);
@@ -997,8 +1041,8 @@ fn check_worktree_path_clean(
             }
         }
 
-        // Single-open O_NOFOLLOW | O_NONBLOCK read!
-        let (mut file, opened_meta) = open_regular_file(&full, true).map_err(|e| match e {
+        // Single-open parent-FD-anchored O_NOFOLLOW | O_NONBLOCK read!
+        let (mut file, opened_meta) = leaf.open_regular_file().map_err(|e| match e {
             SafeFsError::NotRegularFile => SparseMergeError::DirtyWorktree(format!(
                 "checkout would overwrite changed file type at \"{}\"",
                 path
@@ -1017,6 +1061,8 @@ fn check_worktree_path_clean(
             .map_err(|e| SparseMergeError::Other(e.to_string()))?;
 
         // Clean through gix-filter (native CRLF + working-tree-encoding) and hash!
+        let rel_os =
+            gix::path::from_bstr(path).map_err(|e| SparseMergeError::Other(e.to_string()))?;
         let mut cleaned = Vec::new();
         let outcome = pipeline
             .convert_to_git(
@@ -1099,9 +1145,7 @@ fn apply_sparse_plan(
             let removed =
                 remove_worktree_entry(workdir, path.as_bytes()).map_err(SparseMergeError::Other)?;
             if removed {
-                let rel = gix::path::from_bstr(path.as_bstr())
-                    .map_err(|e| SparseMergeError::Other(e.to_string()))?;
-                prune_empty_parents(workdir, workdir.join(rel.as_ref()).parent());
+                prune_empty_parents(workdir, path.as_bytes());
             }
         }
     }
@@ -1230,14 +1274,69 @@ fn apply_sparse_plan(
     Ok(())
 }
 
-fn prune_empty_parents(root: &Path, mut dir: Option<&Path>) {
-    while let Some(d) = dir {
-        if d == root || !d.starts_with(root) {
+fn prune_empty_parents(root: &Path, rel_path: &[u8]) {
+    let mut cur = rel_path;
+    while let Some(slash) = cur.iter().rposition(|&b| b == b'/') {
+        cur = &cur[..slash];
+        if cur.is_empty() {
             break;
         }
-        if fs::remove_dir(d).is_err() {
-            break;
+        match remove_worktree_empty_dir(root, cur) {
+            Ok(true) => continue,
+            Ok(false) | Err(_) => break,
         }
-        dir = d.parent();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn prune_empty_parents_prunes_empty_dirs_and_never_traverses_symlinks() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(outside.join("b")).unwrap();
+
+        // 1. Prunes nested empty parent directories up to (but not including) root.
+        fs::create_dir_all(root.join("a/b/c")).unwrap();
+        prune_empty_parents(&root, b"a/b/c/file.txt");
+        assert!(root.is_dir());
+        assert!(!root.join("a").exists());
+
+        // 2. Stops at non-empty ancestor directory.
+        fs::create_dir_all(root.join("keep/sub/deep")).unwrap();
+        fs::write(root.join("keep/stay.txt"), b"stay").unwrap();
+        prune_empty_parents(&root, b"keep/sub/deep/removed.txt");
+        assert!(!root.join("keep/sub").exists());
+        assert!(root.join("keep/stay.txt").is_file());
+
+        // 3. Swapped ancestor symlink: refuses to traverse `a` and leaves outside/b intact.
+        symlink(&outside, root.join("a")).unwrap();
+        prune_empty_parents(&root, b"a/b/removed.txt");
+        assert!(outside.join("b").is_dir());
+        assert!(
+            fs::symlink_metadata(root.join("a"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // 4. Swapped leaf parent symlink: refuses AT_REMOVEDIR on symlink without
+        //    unlinking the symlink or removing the target directory.
+        fs::create_dir_all(root.join("real")).unwrap();
+        symlink(outside.join("b"), root.join("real/sym")).unwrap();
+        prune_empty_parents(&root, b"real/sym/removed.txt");
+        assert!(outside.join("b").is_dir());
+        assert!(
+            fs::symlink_metadata(root.join("real/sym"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(root.join("real").is_dir());
     }
 }

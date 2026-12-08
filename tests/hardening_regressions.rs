@@ -2045,3 +2045,288 @@ fn ensure_task_worktree_refuses_symlink_and_non_directory_parent() {
             .is_empty()
     );
 }
+
+#[test]
+fn sparse_merge_preflight_refuses_symlinked_parents_before_reading_and_handles_symlink_to_dir() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    fs::create_dir_all(repo_dir.join("sub")).unwrap();
+    fs::write(repo_dir.join("sub/file.txt"), "base\n").unwrap();
+    fs::create_dir_all(repo_dir.join("nested/deep")).unwrap();
+    fs::write(repo_dir.join("nested/deep/gone.txt"), "remove me\n").unwrap();
+    fs::write(repo_dir.join("nested/keep.txt"), "keep me\n").unwrap();
+    run_git(&repo_dir, &["add", "."]);
+    run_git(&repo_dir, &["commit", "-m", "base"]);
+
+    // Branch that modifies sub/file.txt, adds escape/pwned.txt, and removes nested/deep/gone.txt.
+    run_git(&repo_dir, &["checkout", "-b", "theirs"]);
+    fs::write(repo_dir.join("sub/file.txt"), "theirs\n").unwrap();
+    fs::create_dir_all(repo_dir.join("escape")).unwrap();
+    fs::write(repo_dir.join("escape/pwned.txt"), "pwned\n").unwrap();
+    fs::remove_file(repo_dir.join("nested/deep/gone.txt")).unwrap();
+    run_git(&repo_dir, &["add", "-A"]);
+    run_git(&repo_dir, &["commit", "-m", "theirs"]);
+    let theirs_id =
+        gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
+            .unwrap();
+
+    run_git(&repo_dir, &["checkout", "main"]);
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let base_tree = opened
+        .repo
+        .head_commit()
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+    let theirs_tree = opened
+        .repo
+        .find_commit(theirs_id)
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+
+    // 1. Replace tracked `sub` directory with a symlink pointing to an external
+    //    directory containing a dirty file (and also a FIFO / unreadable file).
+    //    Preflight MUST reject the symlinked parent BEFORE reading `sub/file.txt`.
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("file.txt"), "outside-secret-dirty\n").unwrap();
+    fs::remove_dir_all(repo_dir.join("sub")).unwrap();
+    symlink(&outside, repo_dir.join("sub")).unwrap();
+
+    let checkout_err = sparse_checkout_trees(&opened, base_tree, theirs_tree).unwrap_err();
+    assert!(
+        checkout_err.to_string().contains("symlinked parent"),
+        "expected symlinked parent refusal before reading sub/file.txt, got: {checkout_err}"
+    );
+    let merge_err = merge_clean_into_index(&opened, theirs_id).unwrap_err();
+    assert!(
+        merge_err.to_string().contains("symlinked parent"),
+        "expected symlinked parent refusal in merge before reading sub/file.txt, got: {merge_err}"
+    );
+    assert!(!opened.git_dir.join("MERGE_HEAD").exists());
+
+    // Even if the external target at sub/file.txt is a FIFO (which would block
+    // or report changed file type if traversed), preflight refuses the symlinked
+    // parent immediately without touching it.
+    fs::remove_file(outside.join("file.txt")).unwrap();
+    make_fifo(&outside.join("file.txt"));
+    let fifo_err = sparse_checkout_trees(&opened, base_tree, theirs_tree).unwrap_err();
+    assert!(
+        fifo_err.to_string().contains("symlinked parent"),
+        "expected symlinked parent refusal for FIFO behind symlinked parent, got: {fifo_err}"
+    );
+    fs::remove_file(outside.join("file.txt")).unwrap();
+
+    // Restore real `sub/file.txt`.
+    fs::remove_file(repo_dir.join("sub")).unwrap();
+    fs::create_dir(repo_dir.join("sub")).unwrap();
+    fs::write(repo_dir.join("sub/file.txt"), "base\n").unwrap();
+
+    // 2. Untracked symlink `escape` pointing to an outside directory that ALREADY
+    //    contains `pwned.txt` MUST still fail with "symlinked parent" rather than
+    //    probing the outside directory and reporting an untracked file collision.
+    fs::write(outside.join("pwned.txt"), "outside-existing\n").unwrap();
+    symlink(&outside, repo_dir.join("escape")).unwrap();
+    let escape_checkout_err = sparse_checkout_trees(&opened, base_tree, theirs_tree).unwrap_err();
+    assert!(
+        escape_checkout_err.to_string().contains("symlinked parent"),
+        "expected symlinked parent refusal without probing outside/pwned.txt, got: {escape_checkout_err}"
+    );
+    let escape_merge_err = merge_clean_into_index(&opened, theirs_id).unwrap_err();
+    assert!(
+        escape_merge_err.to_string().contains("symlinked parent"),
+        "expected merge symlinked parent refusal without probing outside/pwned.txt, got: {escape_merge_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("pwned.txt")).unwrap(),
+        "outside-existing\n"
+    );
+    fs::remove_file(repo_dir.join("escape")).unwrap();
+
+    // 3. Clean checkout succeeds and prunes empty parent dir `nested/deep` while
+    //    preserving non-empty ancestor `nested`.
+    sparse_checkout_trees(&opened, base_tree, theirs_tree).unwrap();
+    assert!(!repo_dir.join("nested/deep").exists());
+    assert!(repo_dir.join("nested/keep.txt").is_file());
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("escape/pwned.txt")).unwrap(),
+        "pwned\n"
+    );
+
+    // 4. Legitimate tracked symlink-to-directory transition (`linkdir` -> `linkdir/new.txt`)
+    //    MUST NOT traverse the symlink into `outside` (even if `outside/new.txt` exists)
+    //    and MUST replace `linkdir` cleanly inside the worktree.
+    let sym_repo = tmp.path().join("sym-to-dir");
+    fs::create_dir(&sym_repo).unwrap();
+    run_git(&sym_repo, &["init", "-b", "main"]);
+    fs::write(outside.join("new.txt"), "outside-untouched\n").unwrap();
+    symlink(&outside, sym_repo.join("linkdir")).unwrap();
+    run_git(&sym_repo, &["add", "linkdir"]);
+    run_git(&sym_repo, &["commit", "-m", "tracked symlink"]);
+    let sym_base_tree = open_fail_closed(&sym_repo, &env, &OpenHooks::default())
+        .unwrap()
+        .repo
+        .head_commit()
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+
+    run_git(&sym_repo, &["checkout", "-b", "replace-with-dir"]);
+    fs::remove_file(sym_repo.join("linkdir")).unwrap();
+    fs::create_dir(sym_repo.join("linkdir")).unwrap();
+    fs::write(sym_repo.join("linkdir/new.txt"), "inside-worktree\n").unwrap();
+    run_git(&sym_repo, &["add", "-A"]);
+    run_git(&sym_repo, &["commit", "-m", "replace symlink with dir"]);
+    let sym_target_tree = open_fail_closed(&sym_repo, &env, &OpenHooks::default())
+        .unwrap()
+        .repo
+        .head_commit()
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+
+    run_git(&sym_repo, &["checkout", "main"]);
+    let sym_opened = open_fail_closed(&sym_repo, &env, &OpenHooks::default()).unwrap();
+    sparse_checkout_trees(&sym_opened, sym_base_tree, sym_target_tree).unwrap();
+    assert!(
+        fs::symlink_metadata(sym_repo.join("linkdir"))
+            .unwrap()
+            .file_type()
+            .is_dir()
+    );
+    assert_eq!(
+        fs::read_to_string(sym_repo.join("linkdir/new.txt")).unwrap(),
+        "inside-worktree\n"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("new.txt")).unwrap(),
+        "outside-untouched\n"
+    );
+}
+
+#[test]
+fn merge_clean_into_index_refuses_symlink_fifo_and_dir_merge_head() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("shared.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+    run_git(&repo_dir, &["add", "shared.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "base"]);
+
+    run_git(&repo_dir, &["checkout", "-b", "theirs"]);
+    fs::write(
+        repo_dir.join("shared.txt"),
+        "one\ntwo\nthree\nfour\ntheirs\n",
+    )
+    .unwrap();
+    run_git(&repo_dir, &["add", "shared.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "theirs"]);
+    let theirs_id =
+        gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
+            .unwrap();
+
+    run_git(&repo_dir, &["checkout", "main"]);
+    fs::write(
+        repo_dir.join("shared.txt"),
+        "ours\ntwo\nthree\nfour\nfive\n",
+    )
+    .unwrap();
+    run_git(&repo_dir, &["add", "shared.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "ours"]);
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let merged_blob_id = gix::objs::compute_hash(
+        opened.repo.object_hash(),
+        gix::objs::Kind::Blob,
+        b"ours\ntwo\nthree\nfour\ntheirs\n",
+    )
+    .unwrap();
+    let idx_before = fs::read(opened.git_dir.join("index")).unwrap();
+    let merge_head_path = opened.git_dir.join("MERGE_HEAD");
+
+    // 1. Symlink pointing to an existing external file must be refused without
+    //    modifying the target, index, worktree, or live ODB.
+    let outside_target = tmp.path().join("outside-target.txt");
+    fs::write(&outside_target, "do-not-overwrite\n").unwrap();
+    symlink(&outside_target, &merge_head_path).unwrap();
+    let sym_err = merge_clean_into_index(&opened, theirs_id).unwrap_err();
+    assert!(
+        sym_err.to_string().contains("MERGE_HEAD")
+            && sym_err.to_string().contains("not a regular file"),
+        "expected MERGE_HEAD regular-file refusal, got: {sym_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&outside_target).unwrap(),
+        "do-not-overwrite\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("shared.txt")).unwrap(),
+        "ours\ntwo\nthree\nfour\nfive\n"
+    );
+    assert_eq!(idx_before, fs::read(opened.git_dir.join("index")).unwrap());
+    assert!(
+        opened
+            .repo
+            .try_find_object(merged_blob_id)
+            .unwrap()
+            .is_none(),
+        "merged blob must not leak into real ODB on MERGE_HEAD refusal"
+    );
+    fs::remove_file(&merge_head_path).unwrap();
+
+    // 2. Dangling symlink must be refused without creating its target.
+    let outside_absent = tmp.path().join("outside-absent.txt");
+    symlink(&outside_absent, &merge_head_path).unwrap();
+    let dangling_err = merge_clean_into_index(&opened, theirs_id).unwrap_err();
+    assert!(
+        dangling_err.to_string().contains("not a regular file"),
+        "expected dangling MERGE_HEAD refusal, got: {dangling_err}"
+    );
+    assert!(fs::symlink_metadata(&outside_absent).is_err());
+    fs::remove_file(&merge_head_path).unwrap();
+
+    // 3. Pre-existing FIFO must be refused immediately without blocking.
+    make_fifo(&merge_head_path);
+    let fifo_err = merge_clean_into_index(&opened, theirs_id).unwrap_err();
+    assert!(
+        fifo_err.to_string().contains("not a regular file"),
+        "expected FIFO MERGE_HEAD refusal, got: {fifo_err}"
+    );
+    fs::remove_file(&merge_head_path).unwrap();
+
+    // 4. Pre-existing directory must be refused.
+    fs::create_dir(&merge_head_path).unwrap();
+    let dir_err = merge_clean_into_index(&opened, theirs_id).unwrap_err();
+    assert!(
+        dir_err.to_string().contains("not a regular file"),
+        "expected directory MERGE_HEAD refusal, got: {dir_err}"
+    );
+    fs::remove_dir(&merge_head_path).unwrap();
+
+    // 5. Once cleared, clean merge writes MERGE_HEAD as a regular file and updates worktree.
+    merge_clean_into_index(&opened, theirs_id).unwrap();
+    assert!(
+        fs::symlink_metadata(&merge_head_path)
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+    assert_eq!(
+        fs::read_to_string(&merge_head_path).unwrap(),
+        format!("{theirs_id}\n")
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("shared.txt")).unwrap(),
+        "ours\ntwo\nthree\nfour\ntheirs\n"
+    );
+}
