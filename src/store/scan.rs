@@ -4,6 +4,9 @@ use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use gix::bstr::ByteSlice;
+use gix::objs::TreeRefIter;
+
 use crate::history::{TreeEntry, tree_ticket_entries};
 use crate::inspect::{tree_at, tree_at_optional};
 use crate::safe_fs::{SafeFsError, open_regular_file};
@@ -510,36 +513,14 @@ impl<'a> TaskStore<'a> {
         Ok(result.tasks)
     }
 
-    fn read_inner_opt(
+    fn finish_read_ticket(
         &self,
         number: usize,
-        include_archived: bool,
-        for_display: bool,
+        selected: &[TaskEntry],
+        missing: Option<String>,
         strict_parse: bool,
     ) -> Result<Option<Task>, String> {
         let id = format_id(&self.config.prefix, number);
-        let selected = if !self.checked_out {
-            self.committed_ticket_entries(self.head_id, number, include_archived)?
-        } else {
-            let mut found = self.read_filesystem_ticket_entries("", number)?;
-            if include_archived {
-                let bucket = archive_bucket(number);
-                found.extend(self.read_filesystem_ticket_entries(&bucket, number)?);
-            }
-            found
-        };
-
-        let mut missing: Option<String> = None;
-        if self.checked_out && (!for_display || selected.is_empty()) {
-            let committed =
-                self.committed_ticket_entries(self.head_id, number, include_archived)?;
-            for entry in committed {
-                if !selected.iter().any(|other| other.name == entry.name) {
-                    missing = Some(entry.name);
-                }
-            }
-        }
-
         if selected.len() > 1 {
             return Err(format!(
                 "expected one {id} task in the shared store; found {}",
@@ -598,6 +579,38 @@ impl<'a> TaskStore<'a> {
             content: text,
             activity: Vec::new(),
         }))
+    }
+
+    fn read_inner_opt(
+        &self,
+        number: usize,
+        include_archived: bool,
+        for_display: bool,
+        strict_parse: bool,
+    ) -> Result<Option<Task>, String> {
+        let selected = if !self.checked_out {
+            self.committed_ticket_entries(self.head_id, number, include_archived)?
+        } else {
+            let mut found = self.read_filesystem_ticket_entries("", number)?;
+            if include_archived {
+                let bucket = archive_bucket(number);
+                found.extend(self.read_filesystem_ticket_entries(&bucket, number)?);
+            }
+            found
+        };
+
+        let mut missing: Option<String> = None;
+        if self.checked_out && (!for_display || selected.is_empty()) {
+            let committed =
+                self.committed_ticket_entries(self.head_id, number, include_archived)?;
+            for entry in committed {
+                if !selected.iter().any(|other| other.name == entry.name) {
+                    missing = Some(entry.name);
+                }
+            }
+        }
+
+        self.finish_read_ticket(number, &selected, missing, strict_parse)
     }
 
     fn read_inner(
@@ -698,6 +711,325 @@ impl<'a> TaskStore<'a> {
     }
 }
 
+pub(super) struct BatchTicketReader<'s, 'a> {
+    store: &'s TaskStore<'a>,
+    targets: HashSet<usize>,
+    fs_dirs: HashMap<String, HashMap<usize, Vec<TaskEntry>>>,
+    committed_root: Option<HashMap<usize, Vec<TaskEntry>>>,
+    committed_archive_entry: Option<(u32, gix::ObjectId)>,
+    committed_archive_dir: Option<HashMap<Vec<u8>, (u32, gix::ObjectId)>>,
+    committed_buckets: HashMap<String, HashMap<usize, Vec<TaskEntry>>>,
+}
+
+impl<'s, 'a> BatchTicketReader<'s, 'a> {
+    pub(super) fn new(store: &'s TaskStore<'a>, numbers: impl IntoIterator<Item = usize>) -> Self {
+        Self {
+            store,
+            targets: numbers.into_iter().collect(),
+            fs_dirs: HashMap::new(),
+            committed_root: None,
+            committed_archive_entry: None,
+            committed_archive_dir: None,
+            committed_buckets: HashMap::new(),
+        }
+    }
+
+    pub(super) fn read(&mut self, number: usize) -> Result<Task, String> {
+        if !self.targets.contains(&number) {
+            return self.store.read(number);
+        }
+        let bucket = archive_bucket(number);
+        let selected = if !self.store.checked_out {
+            self.committed_entries_for(number, &bucket)?
+        } else {
+            self.ensure_fs_dir("")?;
+            self.ensure_fs_dir(&bucket)?;
+            let mut found = Vec::new();
+            if let Some(entries) = self.fs_dirs.get("").and_then(|m| m.get(&number)) {
+                found.extend(entries.iter().cloned());
+            }
+            if let Some(entries) = self.fs_dirs.get(&bucket).and_then(|m| m.get(&number)) {
+                found.extend(entries.iter().cloned());
+            }
+            found
+        };
+
+        let mut missing: Option<String> = None;
+        if self.store.checked_out {
+            let committed = self.committed_entries_for(number, &bucket)?;
+            for entry in committed {
+                if !selected.iter().any(|other| other.name == entry.name) {
+                    missing = Some(entry.name);
+                }
+            }
+        }
+
+        match self
+            .store
+            .finish_read_ticket(number, &selected, missing, true)?
+        {
+            Some(task) => Ok(task),
+            None => {
+                let id = format_id(&self.store.config.prefix, number);
+                Err(format!(
+                    "expected one {id} task in the shared store; found 0: task not found"
+                ))
+            }
+        }
+    }
+
+    fn ensure_fs_dir(&mut self, dir: &str) -> Result<(), String> {
+        if self.fs_dirs.contains_key(dir) {
+            return Ok(());
+        }
+        if !dir.is_empty() && !metadata_parents(&self.store.worktree_path, dir, "archive")? {
+            self.fs_dirs.insert(dir.to_owned(), HashMap::new());
+            return Ok(());
+        }
+        let full = if dir.is_empty() {
+            self.store.worktree_path.clone()
+        } else {
+            self.store.worktree_path.join(dir)
+        };
+        let rd = match fs::read_dir(&full) {
+            Ok(rd) => rd,
+            Err(e) if !dir.is_empty() && e.kind() == std::io::ErrorKind::NotFound => {
+                self.fs_dirs.insert(dir.to_owned(), HashMap::new());
+                return Ok(());
+            }
+            Err(e) => return Err(format!("read directory {}: {e}", full.display())),
+        };
+        let mut by_num: HashMap<usize, Vec<TaskEntry>> = HashMap::new();
+        for item in rd {
+            let item = item.map_err(|e| format!("read directory {}: {e}", full.display()))?;
+            let os_name = item.file_name();
+            let raw_bytes = os_name.as_bytes();
+            let Some((num, invalid_utf8)) =
+                match_ticket_filename_bytes(raw_bytes, &self.store.config.prefix)
+            else {
+                continue;
+            };
+            if !self.targets.contains(&num) {
+                continue;
+            }
+            let base = match os_name.to_str() {
+                Some(s) => s.to_owned(),
+                None => os_name.to_string_lossy().into_owned(),
+            };
+            let name = if dir.is_empty() {
+                base
+            } else {
+                format!("{dir}/{base}")
+            };
+            by_num.entry(num).or_default().push(TaskEntry {
+                name,
+                tree: None,
+                directory: false,
+                invalid_utf8,
+            });
+        }
+        self.fs_dirs.insert(dir.to_owned(), by_num);
+        Ok(())
+    }
+
+    fn ensure_committed_root(&mut self) -> Result<(), String> {
+        if self.committed_root.is_some() {
+            return Ok(());
+        }
+        let root_tree_id = self
+            .store
+            .opened
+            .repo
+            .find_commit(self.store.head_id)
+            .map_err(|e| format!("lookup commit: {e}"))?
+            .tree_id()
+            .map_err(|e| format!("read commit tree: {e}"))?
+            .detach();
+        let obj = self
+            .store
+            .opened
+            .repo
+            .find_object(root_tree_id)
+            .map_err(|e| format!("read tree {root_tree_id}: {e}"))?;
+        let hash_kind = self.store.opened.repo.object_hash();
+        let mut by_num: HashMap<usize, Vec<TaskEntry>> = HashMap::new();
+        let mut archive_entry = None;
+        for e in TreeRefIter::from_bytes(&obj.data, hash_kind) {
+            let e = e.map_err(|err| format!("parse tree: {err}"))?;
+            let raw_name = e.filename.as_bytes();
+            let mode = e.mode.value() as u32;
+            if raw_name == ARCHIVE_DIR.as_bytes() {
+                archive_entry = Some((mode, e.oid.to_owned()));
+            }
+            let Some((num, invalid_utf8)) =
+                match_ticket_filename_bytes(raw_name, &self.store.config.prefix)
+            else {
+                continue;
+            };
+            if !self.targets.contains(&num) {
+                continue;
+            }
+            let base = match std::str::from_utf8(raw_name) {
+                Ok(s) => s.to_owned(),
+                Err(_) => e.filename.to_str_lossy().into_owned(),
+            };
+            let te = TreeEntry {
+                name: base.clone(),
+                id: e.oid.to_owned(),
+                mode,
+                invalid_utf8,
+            };
+            by_num.entry(num).or_default().push(TaskEntry {
+                name: base,
+                tree: Some(te),
+                directory: mode == 0o040000,
+                invalid_utf8,
+            });
+        }
+        self.committed_archive_entry = archive_entry;
+        self.committed_root = Some(by_num);
+        Ok(())
+    }
+
+    fn ensure_committed_bucket(&mut self, bucket: &str) -> Result<(), String> {
+        if self.committed_buckets.contains_key(bucket) {
+            return Ok(());
+        }
+        self.ensure_committed_root()?;
+        let Some((archive_mode, archive_tree_id)) = self.committed_archive_entry else {
+            self.committed_buckets
+                .insert(bucket.to_owned(), HashMap::new());
+            return Ok(());
+        };
+        if archive_mode != 0o040000 {
+            return Err("archive directory is obstructed in tasks: archive".to_string());
+        }
+        if self.committed_archive_dir.is_none() {
+            let obj = self
+                .store
+                .opened
+                .repo
+                .find_object(archive_tree_id)
+                .map_err(|e| format!("read tree {archive_tree_id}: {e}"))?;
+            let hash_kind = self.store.opened.repo.object_hash();
+            let mut entries = HashMap::new();
+            for e in TreeRefIter::from_bytes(&obj.data, hash_kind) {
+                let e = e.map_err(|err| format!("parse tree: {err}"))?;
+                entries.insert(
+                    e.filename.as_bytes().to_vec(),
+                    (e.mode.value() as u32, e.oid.to_owned()),
+                );
+            }
+            self.committed_archive_dir = Some(entries);
+        }
+        let bucket_leaf = bucket.strip_prefix("archive/").unwrap_or(bucket);
+        let bucket_entry = self
+            .committed_archive_dir
+            .as_ref()
+            .and_then(|m| m.get(bucket_leaf.as_bytes()).copied());
+        let Some((bucket_mode, bucket_tree_id)) = bucket_entry else {
+            self.committed_buckets
+                .insert(bucket.to_owned(), HashMap::new());
+            return Ok(());
+        };
+        if bucket_mode != 0o040000 {
+            return Err(format!(
+                "expected a directory in the committed tree: {bucket:?}"
+            ));
+        }
+        let obj = self
+            .store
+            .opened
+            .repo
+            .find_object(bucket_tree_id)
+            .map_err(|e| format!("read tree {bucket_tree_id}: {e}"))?;
+        let hash_kind = self.store.opened.repo.object_hash();
+        let mut by_num: HashMap<usize, Vec<TaskEntry>> = HashMap::new();
+        for e in TreeRefIter::from_bytes(&obj.data, hash_kind) {
+            let e = e.map_err(|err| format!("parse tree: {err}"))?;
+            let raw_name = e.filename.as_bytes();
+            let Some((num, invalid_utf8)) =
+                match_ticket_filename_bytes(raw_name, &self.store.config.prefix)
+            else {
+                continue;
+            };
+            if !self.targets.contains(&num) {
+                continue;
+            }
+            let base = match std::str::from_utf8(raw_name) {
+                Ok(s) => s.to_owned(),
+                Err(_) => e.filename.to_str_lossy().into_owned(),
+            };
+            let mode = e.mode.value() as u32;
+            let full_name = format!("{bucket}/{base}");
+            let te = TreeEntry {
+                name: base,
+                id: e.oid.to_owned(),
+                mode,
+                invalid_utf8,
+            };
+            by_num.entry(num).or_default().push(TaskEntry {
+                name: full_name,
+                tree: Some(te),
+                directory: mode == 0o040000,
+                invalid_utf8,
+            });
+        }
+        self.committed_buckets.insert(bucket.to_owned(), by_num);
+        Ok(())
+    }
+
+    fn committed_entries_for(
+        &mut self,
+        number: usize,
+        bucket: &str,
+    ) -> Result<Vec<TaskEntry>, String> {
+        self.ensure_committed_root()?;
+        self.ensure_committed_bucket(bucket)?;
+        let mut out = Vec::new();
+        if let Some(entries) = self.committed_root.as_ref().and_then(|m| m.get(&number)) {
+            out.extend(entries.iter().cloned());
+        }
+        if let Some(entries) = self
+            .committed_buckets
+            .get(bucket)
+            .and_then(|m| m.get(&number))
+        {
+            out.extend(entries.iter().cloned());
+        }
+        Ok(out)
+    }
+}
+
+fn match_ticket_filename_bytes(raw_bytes: &[u8], expected_prefix: &str) -> Option<(usize, bool)> {
+    let stem = raw_bytes.strip_suffix(b".md")?;
+    let after_prefix = stem.strip_prefix(expected_prefix.as_bytes())?;
+    let after_dash = after_prefix.strip_prefix(b"-")?;
+    let space = after_dash.iter().position(|&b| b == b' ')?;
+    let digits = &after_dash[..space];
+    let raw_title = &after_dash[space + 1..];
+    if digits.is_empty()
+        || !(b'1'..=b'9').contains(&digits[0])
+        || !digits[1..].iter().all(u8::is_ascii_digit)
+        || raw_title.is_empty()
+    {
+        return None;
+    }
+    let digits_str = std::str::from_utf8(digits).ok()?;
+    let number = parse_decimal_number(digits_str).ok()?;
+    match std::str::from_utf8(raw_bytes) {
+        Ok(s) => {
+            let (p, _, _) = parse_ticket_base_raw(s)?;
+            if p == expected_prefix {
+                Some((number, false))
+            } else {
+                None
+            }
+        }
+        Err(_) => Some((number, true)),
+    }
+}
+
 pub(super) fn metadata_parents(root: &Path, directory: &str, kind: &str) -> Result<bool, String> {
     if directory.is_empty() {
         return Ok(true);
@@ -719,4 +1051,189 @@ pub(super) fn metadata_parents(root: &Path, directory: &str, kind: &str) -> Resu
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    use crate::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+    use crate::store::commit::{CommitSpec, UpsertItem};
+    use crate::transactions::SignatureEnv;
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn match_ticket_filename_bytes_handles_valid_invalid_utf8_and_rejects_malformed() {
+        assert_eq!(
+            match_ticket_filename_bytes(b"TASKS-42 Hello world.md", "TASKS"),
+            Some((42, false))
+        );
+        assert_eq!(
+            match_ticket_filename_bytes(b"TASKS-42 bad\xfftitle.md", "TASKS"),
+            Some((42, true))
+        );
+        assert_eq!(
+            match_ticket_filename_bytes(b"TASKS-042 Leading zero.md", "TASKS"),
+            None
+        );
+        assert_eq!(match_ticket_filename_bytes(b"TASKS-42 .md", "TASKS"), None);
+        assert_eq!(
+            match_ticket_filename_bytes(b"TASKS-42 line\nbreak.md", "TASKS"),
+            None
+        );
+        assert_eq!(
+            match_ticket_filename_bytes(b"OTHER-42 Wrong prefix.md", "TASKS"),
+            None
+        );
+        assert_eq!(
+            match_ticket_filename_bytes(b"TASKS-42 NoExt.txt", "TASKS"),
+            None
+        );
+    }
+
+    #[test]
+    fn batch_ticket_reader_handles_prospective_checked_out_missing_and_obstructed() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        fs::write(repo_dir.join("README.md"), b"hi\n").unwrap();
+        run_git(&repo_dir, &["add", "README.md"]);
+        run_git(&repo_dir, &["commit", "-m", "init"]);
+
+        let env = DiscoveryEnv {
+            home: Some(tmp.path().to_path_buf()),
+            ..DiscoveryEnv::default()
+        };
+        let sig_env = SignatureEnv {
+            author_name: Some("Test".to_string()),
+            author_email: Some("test@example.com".to_string()),
+            committer_name: Some("Test".to_string()),
+            committer_email: Some("test@example.com".to_string()),
+            ..SignatureEnv::default()
+        };
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "BATCH", None, &sig_env, false).unwrap();
+
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![
+                        UpsertItem {
+                            path: "BATCH-1 Active.md",
+                            bytes: b"# BATCH-1: Active\n\nStatus: open\n",
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                        UpsertItem {
+                            path: "archive/1000/BATCH-1001 Archived.md",
+                            bytes: b"# BATCH-1001: Archived\n\nStatus: done\n",
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                    ],
+                    deletes: Vec::new(),
+                    message: "seed batch tasks",
+                    require_exact_head: false,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+
+        // Prospective mode (`!checked_out`).
+        {
+            let mut reader = BatchTicketReader::new(&store, [1, 1001, 999]);
+            let t1 = reader.read(1).unwrap();
+            assert!(!t1.archived);
+            assert_eq!(t1.title, "Active");
+            let t1001 = reader.read(1001).unwrap();
+            assert!(t1001.archived);
+            assert_eq!(t1001.title, "Archived");
+            let missing_err = reader.read(999).unwrap_err();
+            assert!(missing_err.contains("task not found"), "{missing_err}");
+        }
+
+        // Checked-out mode: bootstrap checkout by creating one more task.
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![UpsertItem {
+                        path: "BATCH-2 Second.md",
+                        bytes: b"# BATCH-2: Second\n\nStatus: open\n",
+                        mode: 0o100644,
+                        blob_id: None,
+                        create_only: true,
+                    }],
+                    deletes: Vec::new(),
+                    message: "bootstrap checkout",
+                    require_exact_head: false,
+                    bootstrap_checkout: true,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+        assert!(store.checked_out);
+
+        // Delete committed file locally -> BatchTicketReader reports missing-from-checkout.
+        fs::remove_file(store.worktree_path.join("BATCH-1 Active.md")).unwrap();
+        {
+            let mut reader = BatchTicketReader::new(&store, [1, 2, 1001]);
+            let t2 = reader.read(2).unwrap();
+            assert_eq!(t2.title, "Second");
+            let t1001 = reader.read(1001).unwrap();
+            assert!(t1001.archived);
+            let miss_err = reader.read(1).unwrap_err();
+            assert_eq!(
+                miss_err,
+                "BATCH-1 Active.md is missing from the shared checkout; restore it before retrying"
+            );
+        }
+
+        // Create a different local file for BATCH-1 -> reports ambiguous committed+checkout.
+        fs::write(
+            store.worktree_path.join("BATCH-1 Renamed.md"),
+            b"# BATCH-1: Renamed\n\nStatus: open\n",
+        )
+        .unwrap();
+        {
+            let mut reader = BatchTicketReader::new(&store, [1]);
+            let ambig_err = reader.read(1).unwrap_err();
+            assert_eq!(
+                ambig_err,
+                "ambiguous BATCH-1: BATCH-1 Active.md is committed but missing from the shared checkout"
+            );
+        }
+    }
 }
