@@ -1,17 +1,18 @@
 #![deny(unsafe_code)]
 
+mod fixtures;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 
+use fixtures::{CliOpts, clean_env, invoke_cli_with, run_git, test_sig_env};
 use tasks::cli::workflow::{
     apply_cleanup, resolve_hooks_dir, run_cleanup, run_hook_if_present_streaming, watch_status_loop,
 };
-use tasks::cli::{CliContext, run_cli};
 use tasks::config::{UserConfig, parse_user_config};
-use tasks::discovery::{ConfigRecord, ConfigScope, DiscoveryEnv, OpenHooks, open_fail_closed};
+use tasks::discovery::{ConfigRecord, ConfigScope, OpenHooks, open_fail_closed};
 use tasks::query::{QueryRecord, parse_query};
 use tasks::signing::{parse_signing_policy, verify_merge_signature};
 use tasks::state::{DurableBatch, StateLock};
@@ -22,78 +23,17 @@ use tasks::terminal::Presentation;
 use tasks::transactions::SignatureEnv;
 use tempfile::TempDir;
 
-fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
-        .args(args)
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
-}
-
-fn clean_env(home: &Path) -> DiscoveryEnv {
-    DiscoveryEnv {
-        home: Some(home.to_path_buf()),
-        git_config_nosystem: true,
-        ..Default::default()
-    }
-}
-
-fn test_sig_env() -> SignatureEnv {
-    SignatureEnv {
-        author_name: Some("Tester".into()),
-        author_email: Some("tester@example.invalid".into()),
-        committer_name: Some("Tester".into()),
-        committer_email: Some("tester@example.invalid".into()),
-        fallback_unix_secs: 1700000000,
-        ..Default::default()
-    }
-}
-
 fn invoke_cli(cwd: &Path, args: &[&str], tty: bool) -> (i32, String, String) {
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let argv: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-    let mut ctx = CliContext {
-        cwd: cwd.to_path_buf(),
-        env: clean_env(cwd),
-        sig_env: test_sig_env(),
-        xdg_config_home: None,
-        stdin_is_tty: tty,
-        stdout_is_tty: tty,
-        stderr_is_tty: tty,
-        stdout_columns: 0,
-        stderr_columns: 0,
-        tmux: None,
-        term: None,
-        no_color: None,
-        terminal_status_env: None,
-        stdin: None,
-        stdout: &mut out,
-        stderr: &mut err,
-        detached_ready_file: None,
-    };
-    let code = run_cli(&argv, &mut ctx);
-    (
-        code,
-        String::from_utf8_lossy(&out).into_owned(),
-        String::from_utf8_lossy(&err).into_owned(),
+    invoke_cli_with(
+        cwd,
+        args,
+        CliOpts {
+            stdin_is_tty: tty,
+            stdout_is_tty: tty,
+            stderr_is_tty: tty,
+            term: None,
+            ..CliOpts::piped(cwd)
+        },
     )
 }
 
@@ -397,10 +337,7 @@ fn test_merge_ff_only_verify_signatures_watch_and_cleanup_cwd_guard() {
     run_git(&repo_dir, &["add", "base.txt"]);
     run_git(&repo_dir, &["commit", "-m", "base"]);
 
-    let env = DiscoveryEnv {
-        home: Some(tmp.path().to_path_buf()),
-        ..DiscoveryEnv::default()
-    };
+    let env = clean_env(tmp.path());
     let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
     TaskStore::init(&opened, &env, "TST", None, &test_sig_env(), true).unwrap();
     drop(opened);
@@ -561,10 +498,7 @@ fn test_critical_fixes_diverged_signed_merge_uncommitted_filter_cleanup_toctou_x
     run_git(&repo_dir, &["add", "base.txt"]);
     run_git(&repo_dir, &["commit", "-m", "base"]);
 
-    let env = DiscoveryEnv {
-        home: Some(tmp.path().to_path_buf()),
-        ..DiscoveryEnv::default()
-    };
+    let env = clean_env(tmp.path());
     let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
     TaskStore::init(&opened, &env, "FIX", None, &test_sig_env(), true).unwrap();
     drop(opened);

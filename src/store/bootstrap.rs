@@ -588,6 +588,13 @@ mod tests {
             .args(args)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_SYSTEM")
             .env("GIT_AUTHOR_NAME", "Test")
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_COMMITTER_NAME", "Test")
@@ -620,6 +627,9 @@ mod tests {
 
         let env = DiscoveryEnv {
             home: Some(tmp.path().to_path_buf()),
+            xdg_config_home: Some(tmp.path().join(".config")),
+            git_config_global: Some(PathBuf::from("/dev/null")),
+            git_config_nosystem: true,
             ..DiscoveryEnv::default()
         };
         let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
@@ -634,6 +644,15 @@ mod tests {
         let mut mktree = Command::new("git")
             .current_dir(&repo_dir)
             .args(["mktree"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_SYSTEM")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()

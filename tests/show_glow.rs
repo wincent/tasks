@@ -2,43 +2,18 @@
 
 #[allow(unsafe_code)]
 mod common;
+mod fixtures;
 
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 
 use common::{PtyOptions, PtySize, open_pty, send_signal};
+use fixtures::{clean_env, run_git, tasks_cmd, test_sig_env, write_executable};
 use tempfile::TempDir;
-
-const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
-
-fn run_git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
-        .args(args)
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
 
 fn setup_repo_with_task_body(body: &str) -> (TempDir, String) {
     let tmp = TempDir::new().unwrap();
@@ -48,38 +23,15 @@ fn setup_repo_with_task_body(body: &str) -> (TempDir, String) {
     run_git(root, &["add", "README.md"]);
     run_git(root, &["commit", "-m", "initial"]);
 
-    let d_env = tasks::discovery::DiscoveryEnv {
-        home: Some(root.to_path_buf()),
-        ..tasks::discovery::DiscoveryEnv::default()
-    };
+    let d_env = clean_env(root);
     let opened =
         tasks::discovery::open_fail_closed(root, &d_env, &tasks::discovery::OpenHooks::default())
             .unwrap();
-    let sig_env = tasks::transactions::SignatureEnv {
-        author_name: Some("Tester".to_string()),
-        author_email: Some("tester@example.invalid".to_string()),
-        committer_name: Some("Tester".to_string()),
-        committer_email: Some("tester@example.invalid".to_string()),
-        fallback_unix_secs: 1_700_000_000,
-        ..Default::default()
-    };
+    let sig_env = test_sig_env();
     tasks::store::TaskStore::init(&opened, &d_env, "EXAMPLE", None, &sig_env, true).unwrap();
     drop(opened);
 
-    let create = Command::new(TASKS_BIN)
-        .current_dir(root)
-        .env("HOME", root)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_CONFIG_GLOBAL")
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+    let create = tasks_cmd(root, root)
         .args(["create", "Glow test", "--body", body])
         .output()
         .expect("run tasks create");
@@ -92,11 +44,6 @@ fn setup_repo_with_task_body(body: &str) -> (TempDir, String) {
     let task_path = String::from_utf8(create.stdout).unwrap();
     let content = fs::read_to_string(task_path.trim()).unwrap();
     (tmp, content)
-}
-
-fn write_executable(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 fn run_tasks_in_pty_status(
@@ -113,17 +60,8 @@ fn run_tasks_in_pty_status(
         disable_onlcr: false,
     });
 
-    let mut cmd = Command::new(TASKS_BIN);
-    cmd.current_dir(cwd)
-        .env("HOME", cwd)
-        .env("PATH", path_env)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_CONFIG_GLOBAL")
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
+    let mut cmd = tasks_cmd(cwd, cwd);
+    cmd.env("PATH", path_env)
         .stdin(Stdio::null())
         .stdout(Stdio::from(slave_file))
         .stderr(Stdio::piped())
@@ -357,18 +295,9 @@ exec sleep 10
             disable_onlcr: false,
         });
 
-        let mut cmd = Command::new(TASKS_BIN);
-        cmd.current_dir(repo.path())
-            .env("HOME", repo.path())
-            .env("PATH", &path_env)
+        let mut cmd = tasks_cmd(repo.path(), repo.path());
+        cmd.env("PATH", &path_env)
             .env("GLOW_READY", &ready)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("GIT_CONFIG_GLOBAL")
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_CONFIG_COUNT")
             .stdin(Stdio::null())
             .stdout(Stdio::from(slave_file))
             .stderr(Stdio::piped())
@@ -494,18 +423,9 @@ echo invoked > "$GLOW_INVOKED"
     assert!(!invoked_file.exists(), "glow should not run with --raw");
 
     // 2. Piped stdout (non-TTY) skips glow and preserves exact bytes.
-    let piped = Command::new(TASKS_BIN)
-        .current_dir(repo.path())
-        .env("HOME", repo.path())
+    let piped = tasks_cmd(repo.path(), repo.path())
         .env("PATH", &path_env)
         .env("GLOW_INVOKED", &invoked_file)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_CONFIG_GLOBAL")
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
         .args(["show", "1"])
         .output()
         .expect("run piped tasks show");

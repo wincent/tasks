@@ -2,15 +2,19 @@
 
 #[allow(unsafe_code)]
 mod common;
+mod fixtures;
 
 use std::fs;
 use std::io::Cursor;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use common::{PtyOptions, PtySize, make_fifo, open_pty, pty_stdio_all, spawn_fifo_writer};
+use fixtures::{
+    CliOpts as BaseCliOpts, TASKS_BIN, clean_env, invoke_cli_with, isolated_cmd, run_git,
+    run_git_stdin, tasks_cmd, test_sig_env,
+};
 
 use tasks::cli::workflow::{
     TaskSessionRecord, apply_cleanup, build_status_report, checkout_use_lock_path,
@@ -24,57 +28,12 @@ use tasks::state::{StateLock, repo_state_dir};
 use tasks::store::TaskStore;
 use tasks::terminal::Presentation;
 use tasks::terminal::ProgramStatus;
-use tasks::transactions::SignatureEnv;
 use tempfile::TempDir;
-
-fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
-        .args(args)
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
-}
-
-fn clean_env(home: &Path) -> DiscoveryEnv {
-    DiscoveryEnv {
-        home: Some(home.to_path_buf()),
-        git_config_nosystem: true,
-        ..Default::default()
-    }
-}
 
 fn init_store(repo_dir: &Path, home: &Path, prefix: &str) {
     let env = clean_env(home);
     let opened = open_fail_closed(repo_dir, &env, &OpenHooks::default()).unwrap();
     TaskStore::init(&opened, &env, prefix, None, &test_sig_env(), true).unwrap();
-}
-
-fn test_sig_env() -> SignatureEnv {
-    SignatureEnv {
-        author_name: Some("Tester".into()),
-        author_email: Some("tester@example.invalid".into()),
-        committer_name: Some("Tester".into()),
-        committer_email: Some("tester@example.invalid".into()),
-        fallback_unix_secs: 1_700_000_000,
-        ..Default::default()
-    }
 }
 
 struct CliOpts<'a> {
@@ -106,34 +65,20 @@ impl<'a> CliOpts<'a> {
 }
 
 fn invoke(cwd: &Path, args: &[&str], opts: CliOpts<'_>) -> (i32, String, String) {
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let mut cursor = opts.stdin_data.map(Cursor::new);
-    let argv: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-    let mut ctx = CliContext {
-        cwd: cwd.to_path_buf(),
-        env: clean_env(opts.home),
-        sig_env: test_sig_env(),
-        xdg_config_home: opts.xdg.map(Path::to_path_buf),
-        stdin_is_tty: opts.stdin_is_tty,
-        stdout_is_tty: opts.stdout_is_tty,
-        stderr_is_tty: opts.stderr_is_tty,
-        stdout_columns: 0,
-        stderr_columns: 0,
-        tmux: opts.tmux.map(str::to_owned),
-        term: opts.term.map(str::to_owned),
-        no_color: None,
-        terminal_status_env: opts.terminal_status_env.map(str::to_owned),
-        stdin: cursor.as_mut().map(|c| c as &mut dyn std::io::Read),
-        stdout: &mut out,
-        stderr: &mut err,
-        detached_ready_file: None,
-    };
-    let code = run_cli(&argv, &mut ctx);
-    (
-        code,
-        String::from_utf8_lossy(&out).into_owned(),
-        String::from_utf8_lossy(&err).into_owned(),
+    invoke_cli_with(
+        cwd,
+        args,
+        BaseCliOpts {
+            xdg: opts.xdg,
+            stdin_is_tty: opts.stdin_is_tty,
+            stdout_is_tty: opts.stdout_is_tty,
+            stderr_is_tty: opts.stderr_is_tty,
+            tmux: opts.tmux,
+            term: opts.term,
+            terminal_status_env: opts.terminal_status_env,
+            stdin_data: opts.stdin_data,
+            ..BaseCliOpts::piped(opts.home)
+        },
     )
 }
 
@@ -153,17 +98,13 @@ fn test_init_on_empty_orphan_tasks_branch_without_tasks_yml() {
     let repo_dir = init_basic_repo(&tmp);
 
     // Exact docs/usage/getting-started.md recipe: empty root commit on orphan refs/heads/tasks.
-    let empty_tree = Command::new("git")
-        .current_dir(&repo_dir)
-        .args(["hash-object", "-w", "-t", "tree", "--stdin"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
-    assert!(empty_tree.status.success());
-    let tree_oid = String::from_utf8(empty_tree.stdout)
-        .unwrap()
-        .trim()
-        .to_owned();
+    let tree_oid = run_git_stdin(
+        &repo_dir,
+        &["hash-object", "-w", "-t", "tree", "--stdin"],
+        b"",
+    )
+    .trim()
+    .to_owned();
     let commit_oid = run_git(
         &repo_dir,
         &[
@@ -342,21 +283,13 @@ fn test_program_status_config_gating_and_command_selection() {
             })
         };
 
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tasks"));
+        let mut cmd = tasks_cmd(&repo_dir, tmp.path());
         cmd.args(argv)
-            .current_dir(&repo_dir)
-            .env("HOME", tmp.path())
             .env("XDG_CONFIG_HOME", &xdg)
             .env("PATH", &test_path)
-            .env("GIT_AUTHOR_NAME", "Tester")
-            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
-            .env("GIT_COMMITTER_NAME", "Tester")
-            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", &no_gitconfig)
             .env("TMUX", "/tmp/tmux-1000/default,1,0")
-            .env("TERM", "xterm-256color")
-            .env_remove("TASKS_TERMINAL_STATUS");
+            .env("TERM", "xterm-256color");
         for &(k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -1325,14 +1258,9 @@ fn test_non_utf8_argv_returns_clean_exit_1_without_panic() {
     use std::os::unix::ffi::OsStrExt;
 
     let tmp = TempDir::new().unwrap();
-    let bin = env!("CARGO_BIN_EXE_tasks");
 
     // Non-UTF-8 value for --body
-    let out = Command::new(bin)
-        .current_dir(tmp.path())
-        .env("HOME", tmp.path())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    let out = tasks_cmd(tmp.path(), tmp.path())
         .arg("create")
         .arg("Valid Title")
         .arg("--body")
@@ -1345,11 +1273,7 @@ fn test_non_utf8_argv_returns_clean_exit_1_without_panic() {
     assert!(out.stdout.is_empty());
 
     // Non-UTF-8 positional argument
-    let out2 = Command::new(bin)
-        .current_dir(tmp.path())
-        .env("HOME", tmp.path())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    let out2 = tasks_cmd(tmp.path(), tmp.path())
         .arg(OsStr::from_bytes(b"\xfe\xff"))
         .output()
         .expect("run tasks");
@@ -1365,21 +1289,11 @@ fn test_body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_ove
     let tmp = TempDir::new().unwrap();
     let repo_dir = init_basic_repo(&tmp);
     init_store(&repo_dir, tmp.path(), "DEMO");
-    let bin = env!("CARGO_BIN_EXE_tasks");
-
     // 1. Named pipe (FIFO) passed via --body-file succeeds.
     let fifo = tmp.path().join("task-body.fifo");
     make_fifo(&fifo);
     let writer = spawn_fifo_writer(&fifo, b"Description delivered via FIFO\n");
-    let out = Command::new(bin)
-        .current_dir(&repo_dir)
-        .env("HOME", tmp.path())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+    let out = tasks_cmd(&repo_dir, tmp.path())
         .args(["create", "FIFO Task", "--body-file"])
         .arg(&fifo)
         .output()
@@ -1391,11 +1305,7 @@ fn test_body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_ove
         "FIFO --body-file failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let show = Command::new(bin)
-        .current_dir(&repo_dir)
-        .env("HOME", tmp.path())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    let show = tasks_cmd(&repo_dir, tmp.path())
         .args(["show", "1", "--raw"])
         .output()
         .expect("run tasks show");
@@ -1407,20 +1317,12 @@ fn test_body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_ove
     );
 
     // 2. Shell process substitution (<(...)) passed via --body-file succeeds.
-    let ps_out = Command::new("bash")
-        .current_dir(&repo_dir)
-        .env("HOME", tmp.path())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+    let ps_out = isolated_cmd("bash", &repo_dir, tmp.path())
         .args([
             "-c",
             r#""$1" create "Proc Sub Task" --body-file <(printf 'From process substitution\n')"#,
             "bash",
-            bin,
+            TASKS_BIN,
         ])
         .output()
         .expect("run bash process substitution");
@@ -1430,11 +1332,7 @@ fn test_body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_ove
         "process substitution --body-file failed: {}",
         String::from_utf8_lossy(&ps_out.stderr)
     );
-    let show2 = Command::new(bin)
-        .current_dir(&repo_dir)
-        .env("HOME", tmp.path())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    let show2 = tasks_cmd(&repo_dir, tmp.path())
         .args(["show", "2", "--raw"])
         .output()
         .expect("run tasks show 2");
@@ -1448,11 +1346,7 @@ fn test_body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_ove
     // 3. Directory passed to --body-file is rejected.
     let body_dir = tmp.path().join("body-dir");
     fs::create_dir(&body_dir).unwrap();
-    let dir_out = Command::new(bin)
-        .current_dir(&repo_dir)
-        .env("HOME", tmp.path())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    let dir_out = tasks_cmd(&repo_dir, tmp.path())
         .args(["create", "Dir Task", "--body-file"])
         .arg(&body_dir)
         .output()
@@ -1469,11 +1363,7 @@ fn test_body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_ove
     // 4. --body-file exceeding 8 MiB is rejected with the byte limit.
     let huge_body = tmp.path().join("huge-body.txt");
     fs::write(&huge_body, vec![b'a'; (8 << 20) + 1]).unwrap();
-    let huge_out = Command::new(bin)
-        .current_dir(&repo_dir)
-        .env("HOME", tmp.path())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    let huge_out = tasks_cmd(&repo_dir, tmp.path())
         .args(["create", "Huge Task", "--body-file"])
         .arg(&huge_body)
         .output()
@@ -1533,11 +1423,7 @@ fn test_git_config_global_dev_null_isolates_global_config() {
     }
 
     // Real binary succeeds with GIT_CONFIG_GLOBAL=/dev/null.
-    let out = Command::new(env!("CARGO_BIN_EXE_tasks"))
-        .current_dir(&repo_dir)
-        .env("HOME", tmp.path())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    let out = tasks_cmd(&repo_dir, tmp.path())
         .args(["list"])
         .output()
         .expect("run tasks list with GIT_CONFIG_GLOBAL=/dev/null");
@@ -2113,10 +1999,7 @@ fn test_piped_vs_pty_stderr_sanitization_and_stdout_write_error_propagation() {
     assert_eq!(tty_flag_err, "tasks: unrecognized argument: --bogus\n");
 
     // Verify real binary piped vs real PTY stderr sanitization as well.
-    let bin = env!("CARGO_BIN_EXE_tasks");
-    let piped_out = Command::new(bin)
-        .current_dir(&repo_dir)
-        .env("HOME", tmp.path())
+    let piped_out = tasks_cmd(&repo_dir, tmp.path())
         .arg(ansi_cmd)
         .output()
         .expect("spawn tasks");
@@ -2219,11 +2102,7 @@ fn test_piped_vs_pty_stderr_sanitization_and_stdout_write_error_propagation() {
         let (read_pipe, write_pipe) = std::io::pipe().expect("create stdout pipe");
         // Close read end immediately so any write to the write end fails with EPIPE.
         drop(read_pipe);
-        let out = Command::new(bin)
-            .current_dir(&repo_dir)
-            .env("HOME", tmp.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        let out = tasks_cmd(&repo_dir, tmp.path())
             .args(argv)
             .stdout(std::process::Stdio::from(write_pipe))
             .stderr(std::process::Stdio::piped())
@@ -2248,17 +2127,9 @@ fn run_in_pty(cwd: &Path, home: &Path, args: &[&str], stdin_bytes: &[u8]) -> (i3
     let (mut master_file, slave_file) = open_pty(PtyOptions::default());
     let (slave_in, slave_out, slave_err) = pty_stdio_all(slave_file);
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tasks"))
-        .current_dir(cwd)
-        .env("HOME", home)
+    let mut child = tasks_cmd(cwd, home)
         .env("TERM", "xterm-256color")
         .env("NO_COLOR", "1")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
         .args(args)
         .stdin(slave_in)
         .stdout(slave_out)

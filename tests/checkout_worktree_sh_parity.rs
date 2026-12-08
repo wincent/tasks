@@ -2,78 +2,28 @@
 
 #[allow(unsafe_code)]
 mod common;
+mod fixtures;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{PtyOptions, PtySize, open_pty, pid_alive, send_signal};
+use fixtures::{
+    CliOpts, clean_env, invoke_cli_with, run_git, run_git_stdin, tasks_cmd, write_executable,
+};
 
 use tasks::cli::workflow::{
     TaskSessionRecord, checkout_use_lock_path, find_checkout, write_task_session,
 };
-use tasks::cli::{CliContext, run_cli};
-use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::state::{StateLock, repo_state_dir};
-use tasks::transactions::SignatureEnv;
 use tempfile::TempDir;
-
-const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
-
-fn test_sig_env() -> SignatureEnv {
-    SignatureEnv {
-        author_name: Some("Test User".to_string()),
-        author_email: Some("test@example.invalid".to_string()),
-        author_date: None,
-        committer_name: Some("Test User".to_string()),
-        committer_email: Some("test@example.invalid".to_string()),
-        committer_date: None,
-        fallback_unix_secs: 1_700_000_000,
-    }
-}
-
-fn clean_env(home: &Path) -> DiscoveryEnv {
-    DiscoveryEnv {
-        home: Some(home.to_path_buf()),
-        xdg_config_home: Some(home.join(".config")),
-        git_config_nosystem: true,
-        git_config_global: Some(PathBuf::from("/dev/null")),
-        ..Default::default()
-    }
-}
-
-fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env("GIT_AUTHOR_NAME", "Test User")
-        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Test User")
-        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .args(args)
-        .output()
-        .expect("run git");
-    assert!(
-        out.status.success(),
-        "git {args:?} in {} failed:\nstdout: {}\nstderr: {}",
-        dir.display(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
 
 fn invoke_in_process(
     cwd: &Path,
@@ -81,77 +31,37 @@ fn invoke_in_process(
     stdout_is_tty: bool,
     args: &[&str],
 ) -> (i32, String, String) {
-    let argv: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-    let mut stdin_buf = Cursor::new(Vec::<u8>::new());
-    let mut stdout_buf = Vec::new();
-    let mut stderr_buf = Vec::new();
-    let mut ctx = CliContext {
-        cwd: cwd.to_path_buf(),
-        env: clean_env(home),
-        sig_env: test_sig_env(),
-        xdg_config_home: Some(home.join(".config")),
-        stdin_is_tty: false,
-        stdout_is_tty,
-        stderr_is_tty: false,
-        stdout_columns: if stdout_is_tty { 100 } else { 0 },
-        stderr_columns: 0,
-        tmux: None,
-        term: Some("xterm-256color".to_string()),
-        no_color: None,
-        terminal_status_env: Some("off".to_string()),
-        stdin: Some(&mut stdin_buf),
-        stdout: &mut stdout_buf,
-        stderr: &mut stderr_buf,
-        detached_ready_file: None,
-    };
-    let code = run_cli(&argv, &mut ctx);
-    (
-        code,
-        String::from_utf8_lossy(&stdout_buf).into_owned(),
-        String::from_utf8_lossy(&stderr_buf).into_owned(),
+    let xdg = home.join(".config");
+    invoke_cli_with(
+        cwd,
+        args,
+        CliOpts {
+            xdg: Some(&xdg),
+            stdout_is_tty,
+            stdout_columns: if stdout_is_tty { 100 } else { 0 },
+            terminal_status_env: Some("off"),
+            stdin_data: Some(b""),
+            ..CliOpts::piped(home)
+        },
     )
 }
 
 fn seed_tasks_branch(repo_dir: &Path, prefix: &str) {
-    let mut hash_cmd = Command::new("git")
-        .current_dir(repo_dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(["hash-object", "-w", "--stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    hash_cmd
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("prefix: {prefix}\n").as_bytes())
-        .unwrap();
-    let blob = String::from_utf8(hash_cmd.wait_with_output().unwrap().stdout)
-        .unwrap()
-        .trim()
-        .to_owned();
+    let blob = run_git_stdin(
+        repo_dir,
+        &["hash-object", "-w", "--stdin"],
+        format!("prefix: {prefix}\n").as_bytes(),
+    )
+    .trim()
+    .to_owned();
 
-    let mut mktree = Command::new("git")
-        .current_dir(repo_dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(["mktree"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    mktree
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("100644 blob {blob}\t.tasks.yml\n").as_bytes())
-        .unwrap();
-    let tree = String::from_utf8(mktree.wait_with_output().unwrap().stdout)
-        .unwrap()
-        .trim()
-        .to_owned();
+    let tree = run_git_stdin(
+        repo_dir,
+        &["mktree"],
+        format!("100644 blob {blob}\t.tasks.yml\n").as_bytes(),
+    )
+    .trim()
+    .to_owned();
 
     let commit = run_git(
         repo_dir,
@@ -197,29 +107,12 @@ fn run_tasks_bin(
     extra_env: &[(&str, &str)],
     args: &[&str],
 ) -> std::process::Output {
-    let mut cmd = Command::new(TASKS_BIN);
-    cmd.current_dir(cwd)
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("TASKS_TERMINAL_STATUS", "off")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .args(args);
+    let mut cmd = tasks_cmd(cwd, home);
+    cmd.env("TASKS_TERMINAL_STATUS", "off").args(args);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
     cmd.output().expect("run tasks binary")
-}
-
-fn write_executable(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[test]
@@ -844,13 +737,8 @@ fn test_sh_shared_lock_survives_sigkill_and_background_child() {
     let lease_path = checkout_use_lock_path(&state_dir, "LCK-1");
 
     // Part A: SIGKILL of `tasks sh` while foreground child is still alive keeps protecting worktree.
-    let mut launcher = Command::new(TASKS_BIN);
+    let mut launcher = tasks_cmd(&repo_dir, &home);
     launcher
-        .current_dir(&repo_dir)
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("TASKS_TERMINAL_STATUS", "off")
         .args([
             "sh",
@@ -975,13 +863,8 @@ fn test_sh_sigterm_forwarding_escalation_and_parent_wifsignaled() {
 
     // 1. Child traps SIGTERM, writes marker, and exits cleanly -> parent dies via WIFSIGNALED(SIGTERM).
     let marker = tmp.path().join("got-term");
-    let mut cmd = Command::new(TASKS_BIN);
-    cmd.current_dir(&repo_dir)
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("TASKS_TERMINAL_STATUS", "off")
+    let mut cmd = tasks_cmd(&repo_dir, &home);
+    cmd.env("TASKS_TERMINAL_STATUS", "off")
         .env("TERM_MARKER", &marker)
         .args([
             "sh",
@@ -1020,13 +903,8 @@ fn test_sh_sigterm_forwarding_escalation_and_parent_wifsignaled() {
 
     // 2. Child ignores SIGTERM -> escalates to SIGKILL after ~1s, parent still dies via WIFSIGNALED(SIGTERM).
     let stubborn_pid_file = tmp.path().join("stubborn.pid");
-    let mut cmd2 = Command::new(TASKS_BIN);
-    cmd2.current_dir(&repo_dir)
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("TASKS_TERMINAL_STATUS", "off")
+    let mut cmd2 = tasks_cmd(&repo_dir, &home);
+    cmd2.env("TASKS_TERMINAL_STATUS", "off")
         .env("STUBBORN_PID", &stubborn_pid_file)
         .args([
             "sh",
@@ -1182,12 +1060,7 @@ fn test_worktree_real_pty_strips_ansi_and_bel() {
         disable_onlcr: false,
     });
 
-    let mut child = Command::new(TASKS_BIN)
-        .current_dir(&repo_dir)
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    let mut child = tasks_cmd(&repo_dir, &home)
         .env("TASKS_TERMINAL_STATUS", "off")
         .args(["worktree", "1"])
         .stdin(Stdio::null())

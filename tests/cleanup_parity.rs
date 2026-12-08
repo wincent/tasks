@@ -2,76 +2,24 @@
 
 #[allow(unsafe_code)]
 mod common;
+mod fixtures;
 
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 
 use common::{PtyOptions, PtySize, open_pty};
+use fixtures::{CliOpts, clean_env, invoke_cli_with, run_git, tasks_cmd, test_sig_env};
 
 use gix::objs::tree::EntryKind;
 use tasks::cli::workflow::{checkout_use_lock_path, task_lock_path};
-use tasks::cli::{CliContext, run_cli};
-use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::reference_exact;
 use tasks::state::{StateLock, repo_state_dir};
 use tasks::store::TaskStore;
-use tasks::transactions::SignatureEnv;
 use tempfile::TempDir;
-
-const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
-
-fn test_sig_env() -> SignatureEnv {
-    SignatureEnv {
-        author_name: Some("Test User".to_string()),
-        author_email: Some("test@example.invalid".to_string()),
-        author_date: None,
-        committer_name: Some("Test User".to_string()),
-        committer_email: Some("test@example.invalid".to_string()),
-        committer_date: None,
-        fallback_unix_secs: 1_700_000_000,
-    }
-}
-
-fn clean_env(home: &Path) -> DiscoveryEnv {
-    DiscoveryEnv {
-        home: Some(home.to_path_buf()),
-        xdg_config_home: Some(home.join(".config")),
-        git_config_nosystem: true,
-        git_config_global: Some(PathBuf::from("/dev/null")),
-        ..Default::default()
-    }
-}
-
-fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env("GIT_AUTHOR_NAME", "Test User")
-        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Test User")
-        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .args(args)
-        .output()
-        .expect("run git");
-    assert!(
-        out.status.success(),
-        "git {args:?} in {} failed:\nstdout: {}\nstderr: {}",
-        dir.display(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
 
 fn invoke_cli(
     cwd: &Path,
@@ -80,34 +28,20 @@ fn invoke_cli(
     stderr_is_tty: bool,
     args: &[&str],
 ) -> (i32, String, String) {
-    let argv: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-    let mut stdin_buf = Cursor::new(Vec::<u8>::new());
-    let mut stdout_buf = Vec::new();
-    let mut stderr_buf = Vec::new();
-    let mut ctx = CliContext {
-        cwd: cwd.to_path_buf(),
-        env: clean_env(home),
-        sig_env: test_sig_env(),
-        xdg_config_home: Some(home.join(".config")),
-        stdin_is_tty: false,
-        stdout_is_tty,
-        stderr_is_tty,
-        stdout_columns: if stdout_is_tty { 100 } else { 0 },
-        stderr_columns: if stderr_is_tty { 100 } else { 0 },
-        tmux: None,
-        term: Some("xterm-256color".to_string()),
-        no_color: None,
-        terminal_status_env: Some("off".to_string()),
-        stdin: Some(&mut stdin_buf),
-        stdout: &mut stdout_buf,
-        stderr: &mut stderr_buf,
-        detached_ready_file: None,
-    };
-    let code = run_cli(&argv, &mut ctx);
-    (
-        code,
-        String::from_utf8_lossy(&stdout_buf).into_owned(),
-        String::from_utf8_lossy(&stderr_buf).into_owned(),
+    let xdg = home.join(".config");
+    invoke_cli_with(
+        cwd,
+        args,
+        CliOpts {
+            xdg: Some(&xdg),
+            stdout_is_tty,
+            stderr_is_tty,
+            stdout_columns: if stdout_is_tty { 100 } else { 0 },
+            stderr_columns: if stderr_is_tty { 100 } else { 0 },
+            terminal_status_env: Some("off"),
+            stdin_data: Some(b""),
+            ..CliOpts::piped(home)
+        },
     )
 }
 
@@ -1130,12 +1064,7 @@ fn test_cleanup_apply_real_pty_sanitizes_ansi_escapes_in_labels_and_reasons() {
         disable_onlcr: false,
     });
 
-    let mut child = Command::new(TASKS_BIN)
-        .current_dir(&repo_dir)
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    let mut child = tasks_cmd(&repo_dir, &home)
         .env("TASKS_TERMINAL_STATUS", "off")
         .args(["cleanup", "--apply"])
         .stdin(Stdio::null())

@@ -1,12 +1,12 @@
 #![deny(unsafe_code)]
 
+mod fixtures;
+
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
-use tasks::cli::{CliContext, run_cli};
+use fixtures::{CliOpts, clean_env, invoke_cli_with, run_git, test_sig_env};
 use tasks::config::{UserConfig, parse_user_config};
-use tasks::discovery::DiscoveryEnv;
 use tasks::process::split_words;
 use tasks::query::{QueryRecord, parse_query};
 use tasks::signing::{parse_signing_policy, validate_armor};
@@ -16,73 +16,17 @@ use tasks::tail::{
     ActivityTracker, open_validated_tail_session, render_entry, tail_session_file, validate_header,
 };
 use tasks::terminal::{ProgramStatus, plain};
-use tasks::transactions::SignatureEnv;
 use tempfile::TempDir;
 
-fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
-        .args(args)
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
-}
-
 fn invoke_cli(cwd: &Path, xdg: Option<&Path>, args: &[&str]) -> (i32, String, String) {
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let argv: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-    let mut ctx = CliContext {
-        cwd: cwd.to_path_buf(),
-        env: DiscoveryEnv {
-            home: Some(cwd.to_path_buf()),
-            git_config_nosystem: true,
-            ..Default::default()
+    invoke_cli_with(
+        cwd,
+        args,
+        CliOpts {
+            xdg,
+            term: None,
+            ..CliOpts::piped(cwd)
         },
-        sig_env: SignatureEnv {
-            author_name: Some("Tester".into()),
-            author_email: Some("tester@example.invalid".into()),
-            committer_name: Some("Tester".into()),
-            committer_email: Some("tester@example.invalid".into()),
-            fallback_unix_secs: 1700000000,
-            ..Default::default()
-        },
-        xdg_config_home: xdg.map(Path::to_path_buf),
-        stdin_is_tty: false,
-        stdout_is_tty: false,
-        stderr_is_tty: false,
-        stdout_columns: 0,
-        stderr_columns: 0,
-        tmux: None,
-        term: None,
-        no_color: None,
-        terminal_status_env: None,
-        stdin: None,
-        stdout: &mut out,
-        stderr: &mut err,
-        detached_ready_file: None,
-    };
-    let code = run_cli(&argv, &mut ctx);
-    (
-        code,
-        String::from_utf8_lossy(&out).into_owned(),
-        String::from_utf8_lossy(&err).into_owned(),
     )
 }
 
@@ -239,24 +183,14 @@ fn test_end_to_end_cli_full_lifecycle() {
     );
 
     // 2. Bootstrap orphan `refs/heads/tasks` with `.tasks.yml` and run `tasks init`
-    let env = DiscoveryEnv {
-        home: Some(tmp.path().to_path_buf()),
-        ..DiscoveryEnv::default()
-    };
+    let env = clean_env(tmp.path());
     let opened = tasks::discovery::open_fail_closed(
         &repo_dir,
         &env,
         &tasks::discovery::OpenHooks::default(),
     )
     .unwrap();
-    let sig_env = SignatureEnv {
-        author_name: Some("Test User".to_string()),
-        author_email: Some("test@example.com".to_string()),
-        committer_name: Some("Test User".to_string()),
-        committer_email: Some("test@example.com".to_string()),
-        fallback_unix_secs: 1_700_000_000,
-        ..Default::default()
-    };
+    let sig_env = test_sig_env();
     tasks::store::TaskStore::init(&opened, &env, "DEMO", None, &sig_env, false).unwrap();
     drop(opened);
     let (code, out, err) = invoke_cli(&repo_dir, None, &["init"]);

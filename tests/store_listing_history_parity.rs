@@ -1,69 +1,20 @@
 #![deny(unsafe_code)]
 
+mod fixtures;
+
 use std::fs;
-use std::io::{Cursor, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use tasks::cli::{CliContext, run_cli};
-use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+use fixtures::{
+    CliOpts, clean_env, dated_sig_env as sig_env, init_tasks_repo_with, invoke_cli_with, run_git,
+    run_git_env, run_git_stdin,
+};
+use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::tree_at;
 use tasks::store::{BRANCH, CONFIG_SETUP, TaskStore};
-use tasks::transactions::SignatureEnv;
 use tempfile::TempDir;
-
-fn run_git_env(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> String {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(dir)
-        .args(args)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.com")
-        .env("GIT_COMMITTER_NAME", "Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.com");
-    for &(k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    let out = cmd.output().expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {:?} in {} failed:\nstdout: {}\nstderr: {}",
-        args,
-        dir.display(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).expect("utf8 git stdout")
-}
-
-fn run_git(dir: &Path, args: &[&str]) -> String {
-    run_git_env(dir, args, &[])
-}
-
-fn clean_env(home: &Path) -> DiscoveryEnv {
-    DiscoveryEnv {
-        home: Some(home.to_path_buf()),
-        xdg_config_home: Some(home.join(".config")),
-        git_config_global: Some(PathBuf::from("/dev/null")),
-        git_config_nosystem: true,
-        ..DiscoveryEnv::default()
-    }
-}
-
-fn sig_env(unix_secs: i64) -> SignatureEnv {
-    SignatureEnv {
-        author_name: Some("Test".to_string()),
-        author_email: Some("test@example.com".to_string()),
-        author_date: Some(format!("{unix_secs} +0000")),
-        committer_name: Some("Test".to_string()),
-        committer_email: Some("test@example.com".to_string()),
-        committer_date: Some(format!("{unix_secs} +0000")),
-        fallback_unix_secs: unix_secs,
-    }
-}
 
 fn invoke_cli_opts(
     cwd: &Path,
@@ -72,34 +23,19 @@ fn invoke_cli_opts(
     stdout_is_tty: bool,
     unix_secs: i64,
 ) -> (i32, String, String) {
-    let argv: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-    let mut stdin = Cursor::new(Vec::<u8>::new());
-    let mut stdout = Vec::<u8>::new();
-    let mut stderr = Vec::<u8>::new();
-    let mut ctx = CliContext {
-        cwd: cwd.to_path_buf(),
-        env: clean_env(home),
-        sig_env: sig_env(unix_secs),
-        xdg_config_home: Some(home.join(".config")),
-        stdin_is_tty: false,
-        stdout_is_tty,
-        stderr_is_tty: false,
-        stdout_columns: if stdout_is_tty { 120 } else { 0 },
-        stderr_columns: 0,
-        tmux: None,
-        term: Some("xterm-256color".to_string()),
-        no_color: None,
-        terminal_status_env: None,
-        stdin: Some(&mut stdin),
-        stdout: &mut stdout,
-        stderr: &mut stderr,
-        detached_ready_file: None,
-    };
-    let code = run_cli(&argv, &mut ctx);
-    (
-        code,
-        String::from_utf8_lossy(&stdout).into_owned(),
-        String::from_utf8_lossy(&stderr).into_owned(),
+    let xdg = home.join(".config");
+    invoke_cli_with(
+        cwd,
+        args,
+        CliOpts {
+            xdg: Some(&xdg),
+            sig_env_unix_secs: unix_secs,
+            explicit_dates: true,
+            stdout_is_tty,
+            stdout_columns: if stdout_is_tty { 120 } else { 0 },
+            stdin_data: Some(b""),
+            ..CliOpts::piped(home)
+        },
     )
 }
 
@@ -108,61 +44,17 @@ fn invoke_cli(cwd: &Path, home: &Path, args: &[&str]) -> (i32, String, String) {
 }
 
 fn init_repo(tmp: &TempDir, prefix: &str, checkout_tasks: bool) -> (PathBuf, PathBuf) {
-    let home = tmp.path().join("home");
-    fs::create_dir_all(&home).unwrap();
-    let repo = tmp.path().join("repo");
-    fs::create_dir_all(&repo).unwrap();
-    run_git(&repo, &["init", "-b", "main"]);
-    fs::write(repo.join("README.md"), "hello\n").unwrap();
-    run_git(&repo, &["add", "README.md"]);
-    run_git(&repo, &["commit", "-m", "initial"]);
-
-    let env = clean_env(&home);
-    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-    TaskStore::init(
-        &opened,
-        &env,
-        prefix,
-        None,
-        &sig_env(1_700_000_000),
-        checkout_tasks,
-    )
-    .unwrap();
-    (repo, home)
+    init_tasks_repo_with(tmp, prefix, None, checkout_tasks)
 }
 
 fn mktree_bytes(repo: &Path, input: &[u8]) -> String {
-    let mut child = Command::new("git")
-        .current_dir(repo)
-        .args(["mktree"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn git mktree");
-    child.stdin.as_mut().unwrap().write_all(input).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "git mktree failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    run_git_stdin(repo, &["mktree"], input).trim().to_owned()
 }
 
 fn hash_blob(repo: &Path, data: &[u8]) -> String {
-    let mut child = Command::new("git")
-        .current_dir(repo)
-        .args(["hash-object", "-w", "--stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn git hash-object");
-    child.stdin.as_mut().unwrap().write_all(data).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success());
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    run_git_stdin(repo, &["hash-object", "-w", "--stdin"], data)
+        .trim()
+        .to_owned()
 }
 
 #[test]

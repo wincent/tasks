@@ -2,246 +2,32 @@
 
 #[allow(unsafe_code)]
 mod common;
+mod fixtures;
 
 use std::fs;
-use std::io::Read;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Stdio;
+use std::time::Duration;
 
 use common::{
     ProcessGroupGuard, PtyOptions, PtySize, open_pty, pid_alive, pty_stdio_all, send_signal,
 };
+use fixtures::{TestEnv as TestRepo, read_pid_file, wait_until};
 
 use tasks::cli::workflow::{
     TaskSessionRecord, checkout_use_lock_path, run_lock_path, task_lock_path, write_task_session,
 };
-use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
-use tasks::state::{LockError, StateLock, probe_any_lock_held, probe_lock_held, repo_state_dir};
-use tasks::store::TaskStore;
-use tempfile::TempDir;
+use tasks::state::{LockError, StateLock, probe_any_lock_held, probe_lock_held};
 
-const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
-
-fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
-        .args(args)
-        .output()
-        .expect("git failed to spawn");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-fn clean_env(home: &Path) -> DiscoveryEnv {
-    DiscoveryEnv {
-        home: Some(home.to_path_buf()),
-        git_config_nosystem: true,
-        ..Default::default()
-    }
-}
-
-fn write_executable(path: &Path, script: &str) {
-    fs::write(path, script).unwrap();
-    let mut perms = fs::metadata(path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).unwrap();
-}
-
-fn wait_until<F: FnMut() -> bool>(timeout: Duration, desc: &str, mut pred: F) {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if pred() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("timed out after {timeout:?} waiting for {desc}");
-}
-
-fn read_pid_file(path: &Path) -> libc::pid_t {
-    wait_until(
-        Duration::from_secs(10),
-        &format!("pid file {}", path.display()),
-        || {
-            fs::read_to_string(path)
-                .ok()
-                .and_then(|s| s.trim().parse::<libc::pid_t>().ok())
-                .is_some_and(|p| p > 1)
-        },
-    );
-    fs::read_to_string(path)
-        .unwrap()
-        .trim()
-        .parse::<libc::pid_t>()
-        .unwrap()
-}
-
-struct TestRepo {
-    tmp: TempDir,
-    repo_dir: PathBuf,
-    bin_dir: PathBuf,
-    xdg_dir: PathBuf,
-    no_gitconfig: PathBuf,
-}
-
-impl TestRepo {
-    fn new(prefix: &str) -> Self {
-        let tmp = TempDir::new().unwrap();
-        let repo_dir = tmp.path().join("repo");
-        fs::create_dir(&repo_dir).unwrap();
-        run_git(&repo_dir, &["init", "-b", "main"]);
-        fs::write(repo_dir.join("README.md"), "# demo\n").unwrap();
-        run_git(&repo_dir, &["add", "README.md"]);
-        run_git(&repo_dir, &["commit", "-m", "initial"]);
-
-        let bin_dir = tmp.path().join("bin");
-        fs::create_dir(&bin_dir).unwrap();
-        let xdg_dir = tmp.path().join("xdg");
-        fs::create_dir(&xdg_dir).unwrap();
-        let no_gitconfig = tmp.path().join("empty.gitconfig");
-        fs::write(&no_gitconfig, "").unwrap();
-
-        let env = Self {
-            repo_dir: fs::canonicalize(&repo_dir).unwrap(),
-            tmp,
-            bin_dir,
-            xdg_dir,
-            no_gitconfig,
-        };
-        let d_env = tasks::discovery::DiscoveryEnv {
-            home: Some(env.tmp.path().to_path_buf()),
-            ..tasks::discovery::DiscoveryEnv::default()
-        };
-        let opened = tasks::discovery::open_fail_closed(
-            &env.repo_dir,
-            &d_env,
-            &tasks::discovery::OpenHooks::default(),
-        )
-        .unwrap();
-        let sig_env = tasks::transactions::SignatureEnv {
-            author_name: Some("Tester".to_string()),
-            author_email: Some("tester@example.invalid".to_string()),
-            committer_name: Some("Tester".to_string()),
-            committer_email: Some("tester@example.invalid".to_string()),
-            fallback_unix_secs: 1_700_000_000,
-            ..Default::default()
-        };
-        tasks::store::TaskStore::init(&opened, &d_env, prefix, None, &sig_env, true).unwrap();
-        drop(opened);
-        let info_dir = env.repo_dir.join(".git/info");
-        fs::create_dir_all(&info_dir).unwrap();
-        fs::write(info_dir.join("exclude"), "/tasks/\n/.agent-worktrees/\n").unwrap();
-        env
-    }
-
-    fn install_mock_pi(&self, script: &str) {
-        write_executable(&self.bin_dir.join("pi"), script);
-    }
-
-    fn path_env(&self) -> String {
-        let orig = std::env::var("PATH").unwrap_or_default();
-        format!("{}:{orig}", self.bin_dir.display())
-    }
-
-    fn base_cmd(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Command {
-        let mut cmd = Command::new(TASKS_BIN);
-        cmd.args(args)
-            .current_dir(&self.repo_dir)
-            .env("HOME", self.tmp.path())
-            .env("XDG_CONFIG_HOME", &self.xdg_dir)
-            .env("PATH", self.path_env())
-            .env("GIT_AUTHOR_NAME", "Tester")
-            .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-            .env("GIT_COMMITTER_NAME", "Tester")
-            .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", &self.no_gitconfig)
-            .env_remove("PI_CODING_AGENT_DIR")
-            .env_remove("TASKS_TERMINAL_STATUS")
-            .env_remove("TMUX")
-            .env_remove("NO_COLOR")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE");
-        for &(k, v) in extra_env {
-            cmd.env(k, v);
-        }
-        cmd
-    }
-
-    fn run_tasks(&self, args: &[&str], extra_env: &[(&str, &str)]) -> (i32, String, String) {
-        let out = self
-            .base_cmd(args, extra_env)
-            .stdin(Stdio::null())
-            .output()
-            .expect("spawn tasks");
-        (
-            out.status.code().unwrap_or(1),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
-    }
-
-    fn run_tasks_in_pty(&self, args: &[&str], extra_env: &[(&str, &str)]) -> (i32, String) {
-        let (mut master, slave) = open_pty(PtyOptions {
-            size: Some(PtySize {
-                rows: 24,
-                cols: 120,
-            }),
-            disable_onlcr: true,
-        });
-        let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
-
-        let mut cmd = self.base_cmd(args, extra_env);
-        cmd.env("TERM", "xterm-256color")
-            .stdin(slave_in)
-            .stdout(slave_out)
-            .stderr(slave_err);
-        let mut child = cmd.spawn().expect("spawn tasks in pty");
-        drop(cmd);
-
-        let reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = master.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
-        });
-        let status = child.wait().expect("wait pty child");
-        let output = reader.join().unwrap();
-        (status.code().unwrap_or(1), output)
-    }
-
-    fn create_task(&self, title: &str, body: &str) {
-        let (code, _, err) = self.run_tasks(&["create", title, "--body", body], &[]);
-        assert_eq!(code, 0, "create task failed: {err}");
-    }
-
-    fn state_dir(&self) -> PathBuf {
-        let env = clean_env(self.tmp.path());
-        let opened = open_fail_closed(&self.repo_dir, &env, &OpenHooks::default()).unwrap();
-        repo_state_dir(&opened.common_dir)
-    }
-
-    fn task_status(&self, number: usize) -> String {
-        let env = clean_env(self.tmp.path());
-        let opened = open_fail_closed(&self.repo_dir, &env, &OpenHooks::default()).unwrap();
-        let store = TaskStore::open(&opened, &env).unwrap();
-        store.read(number).unwrap().status
-    }
+fn run_tasks_in_pty(repo: &TestRepo, args: &[&str], extra_env: &[(&str, &str)]) -> (i32, String) {
+    let (master, slave) = open_pty(PtyOptions {
+        size: Some(PtySize {
+            rows: 24,
+            cols: 120,
+        }),
+        disable_onlcr: true,
+    });
+    repo.run_tasks_with_pty(master, pty_stdio_all(slave), args, extra_env)
 }
 
 #[test]
@@ -535,7 +321,7 @@ fn test_lock_lending_across_sigkill_and_background_grandchildren() {
         "#!/bin/sh\nsleep 60 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > \"{}\"\nexit 0\n",
         bg3_pid_file.display(),
     ));
-    let (code3, pty_out3) = repo.run_tasks_in_pty(&["pi", "3"], &[]);
+    let (code3, pty_out3) = run_tasks_in_pty(&repo, &["pi", "3"], &[]);
     assert_eq!(
         code3, 1,
         "tasks pi 3 without commits should exit 1: {pty_out3}"

@@ -2,6 +2,7 @@
 
 #[allow(unsafe_code)]
 mod common;
+mod fixtures;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -12,6 +13,7 @@ use std::process::Command;
 use std::thread;
 
 use common::{PtyOptions, is_root, make_fifo, open_pty, pty_stdio_all};
+use fixtures::{clean_env, run_git, tasks_cmd, test_sig_env};
 
 use gix::objs::tree::{Entry as TreeEntryObj, EntryKind};
 use gix::prelude::Write as ObjWrite;
@@ -33,57 +35,11 @@ use tasks::sparse_merge::{SparseMergeError, merge_clean_into_index, sparse_check
 use tasks::state::repo_state_dir;
 use tasks::store::TaskStore;
 use tasks::terminal::Presentation;
-use tasks::transactions::{SignatureEnv, commit_buffer, write_signed_commit};
+use tasks::transactions::{commit_buffer, write_signed_commit};
 use tasks::worktrees::{
     ActorSignature, add_attached_worktree, add_detached_worktree_with_committer,
 };
 use tempfile::TempDir;
-
-const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
-
-fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
-        .args(args)
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-fn clean_env(home: &Path) -> DiscoveryEnv {
-    DiscoveryEnv {
-        home: Some(home.to_path_buf()),
-        git_config_nosystem: true,
-        git_config_global: None,
-        ..Default::default()
-    }
-}
-
-fn test_sig_env() -> SignatureEnv {
-    SignatureEnv {
-        author_name: Some("Tester".into()),
-        author_email: Some("tester@example.invalid".into()),
-        committer_name: Some("Tester".into()),
-        committer_email: Some("tester@example.invalid".into()),
-        ..Default::default()
-    }
-}
 
 fn init_tasks_repo(tmp: &TempDir) -> std::path::PathBuf {
     let repo_dir = tmp.path().join("repo");
@@ -536,22 +492,9 @@ printf 'Edited body from test\n' > "$draft"
     let (mut master, slave) = open_pty(PtyOptions::default());
     let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
 
-    let mut child = Command::new(TASKS_BIN)
-        .current_dir(&repo_dir)
-        .env("HOME", tmp.path())
+    let mut child = tasks_cmd(&repo_dir, tmp.path())
         .env("VISUAL", fake_editor.as_os_str())
         .env_remove("EDITOR")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_CONFIG_GLOBAL")
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
         .args(["create", "Editor permissions check"])
         .stdin(slave_in)
         .stdout(slave_out)

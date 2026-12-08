@@ -2,97 +2,26 @@
 
 #[allow(unsafe_code)]
 mod common;
+mod fixtures;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use common::{PtyOptions, PtySize, open_pty, pty_stdio_all};
+use fixtures::{
+    CliOpts, clean_env, init_tasks_repo, invoke_cli_with, run_git, tasks_cmd, test_sig_env,
+    write_executable,
+};
 
 use tasks::cli::workflow::task_lock_path;
-use tasks::cli::{CliContext, run_cli};
-use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::state::{StateLock, repo_state_dir};
 use tasks::store::TaskStore;
-use tasks::transactions::SignatureEnv;
 use tempfile::TempDir;
 
-fn clean_env(home: &Path) -> DiscoveryEnv {
-    DiscoveryEnv {
-        home: Some(home.to_path_buf()),
-        git_config_nosystem: true,
-        ..Default::default()
-    }
-}
-
-fn test_sig_env() -> SignatureEnv {
-    SignatureEnv {
-        author_name: Some("Tester".into()),
-        author_email: Some("tester@example.invalid".into()),
-        committer_name: Some("Tester".into()),
-        committer_email: Some("tester@example.invalid".into()),
-        fallback_unix_secs: 1_700_000_000,
-        ..Default::default()
-    }
-}
-
-fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
 fn init_repo_with_tasks(tmp: &TempDir, prefix: &str) -> PathBuf {
-    let repo_dir = tmp.path().join("repo");
-    fs::create_dir_all(&repo_dir).unwrap();
-    run_git(&repo_dir, &["init", "-b", "main"]);
-    run_git(&repo_dir, &["config", "user.name", "Tester"]);
-    run_git(
-        &repo_dir,
-        &["config", "user.email", "tester@example.invalid"],
-    );
+    let (repo_dir, _home) = init_tasks_repo(tmp, prefix);
     run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
-    fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
-    run_git(&repo_dir, &["add", "README.md"]);
-    run_git(&repo_dir, &["commit", "-m", "initial"]);
-
-    let repo_dir = fs::canonicalize(&repo_dir).unwrap();
-    let d_env = tasks::discovery::DiscoveryEnv {
-        home: Some(tmp.path().to_path_buf()),
-        ..tasks::discovery::DiscoveryEnv::default()
-    };
-    let opened = tasks::discovery::open_fail_closed(
-        &repo_dir,
-        &d_env,
-        &tasks::discovery::OpenHooks::default(),
-    )
-    .unwrap();
-    let sig_env = tasks::transactions::SignatureEnv {
-        author_name: Some("Tester".to_string()),
-        author_email: Some("tester@example.invalid".to_string()),
-        committer_name: Some("Tester".to_string()),
-        committer_email: Some("tester@example.invalid".to_string()),
-        fallback_unix_secs: 1_700_000_000,
-        ..Default::default()
-    };
-    tasks::store::TaskStore::init(&opened, &d_env, prefix, None, &sig_env, true).unwrap();
-    drop(opened);
     repo_dir
 }
 
@@ -148,33 +77,19 @@ impl<'a> Opts<'a> {
 }
 
 fn invoke(cwd: &Path, args: &[&str], opts: Opts<'_>) -> (i32, String, String) {
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let argv: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-    let mut ctx = CliContext {
-        cwd: cwd.to_path_buf(),
-        env: clean_env(opts.home),
-        sig_env: test_sig_env(),
-        xdg_config_home: None,
-        stdin_is_tty: opts.stdout_is_tty,
-        stdout_is_tty: opts.stdout_is_tty,
-        stderr_is_tty: opts.stderr_is_tty,
-        stdout_columns: opts.stdout_columns,
-        stderr_columns: opts.stderr_columns,
-        tmux: None,
-        term: opts.term.map(str::to_owned),
-        no_color: opts.no_color.map(str::to_owned),
-        terminal_status_env: None,
-        stdin: None,
-        stdout: &mut out,
-        stderr: &mut err,
-        detached_ready_file: None,
-    };
-    let code = run_cli(&argv, &mut ctx);
-    (
-        code,
-        String::from_utf8_lossy(&out).into_owned(),
-        String::from_utf8_lossy(&err).into_owned(),
+    invoke_cli_with(
+        cwd,
+        args,
+        CliOpts {
+            stdin_is_tty: opts.stdout_is_tty,
+            stdout_is_tty: opts.stdout_is_tty,
+            stderr_is_tty: opts.stderr_is_tty,
+            stdout_columns: opts.stdout_columns,
+            stderr_columns: opts.stderr_columns,
+            term: opts.term,
+            no_color: opts.no_color,
+            ..CliOpts::piped(opts.home)
+        },
     )
 }
 
@@ -620,8 +535,8 @@ fn test_merge_headlines_destination_width_and_conflict_presentation() {
 }
 
 fn spawn_tasks_in_pty(
-    tasks_bin: &Path,
     cwd: &Path,
+    home: &Path,
     args: &[&str],
     extra_env: &[(&str, &str)],
     cols: u16,
@@ -635,14 +550,12 @@ fn spawn_tasks_in_pty(
     });
     let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
 
-    let mut cmd = Command::new(tasks_bin);
+    let mut cmd = tasks_cmd(cwd, home);
     cmd.args(args)
-        .current_dir(cwd)
         .stdin(slave_in)
         .stdout(slave_out)
         .stderr(slave_err)
-        .env("TERM", "xterm-256color")
-        .env_remove("NO_COLOR");
+        .env("TERM", "xterm-256color");
     for &(k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -682,7 +595,7 @@ fn test_launch_pi_completion_headlines_in_real_pty() {
     let fake_bin = tmp.path().join("bin");
     fs::create_dir_all(&fake_bin).unwrap();
     let fake_pi = fake_bin.join("pi");
-    fs::write(
+    write_executable(
         &fake_pi,
         r#"#!/bin/sh
 set -e
@@ -702,28 +615,17 @@ if [ "${FAKE_PI_COMMIT:-0}" = "1" ]; then
 fi
 exit 0
 "#,
-    )
-    .unwrap();
-    let mut perms = fs::metadata(&fake_pi).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&fake_pi, perms).unwrap();
+    );
 
     let orig_path = std::env::var("PATH").unwrap_or_default();
     let path_env = format!("{}:{orig_path}", fake_bin.display());
-    let home_str = tmp.path().to_str().unwrap();
-    let tasks_bin = Path::new(env!("CARGO_BIN_EXE_tasks"));
 
     // 1. `tasks run 1 --no-merge` with commit -> `✅ ... ready for review.`
     let (code, out) = spawn_tasks_in_pty(
-        tasks_bin,
         &repo_dir,
+        tmp.path(),
         &["run", "1", "--no-merge"],
-        &[
-            ("PATH", &path_env),
-            ("HOME", home_str),
-            ("GIT_CONFIG_NOSYSTEM", "1"),
-            ("FAKE_PI_COMMIT", "1"),
-        ],
+        &[("PATH", &path_env), ("FAKE_PI_COMMIT", "1")],
         120,
     );
     assert_eq!(code, 0, "run --no-merge failed:\n{out}");
@@ -740,15 +642,10 @@ exit 0
 
     // 2. `tasks run 2` with no changes -> `✅ ... closed without changes.`
     let (code, out) = spawn_tasks_in_pty(
-        tasks_bin,
         &repo_dir,
+        tmp.path(),
         &["run", "2"],
-        &[
-            ("PATH", &path_env),
-            ("HOME", home_str),
-            ("GIT_CONFIG_NOSYSTEM", "1"),
-            ("FAKE_PI_COMMIT", "0"),
-        ],
+        &[("PATH", &path_env), ("FAKE_PI_COMMIT", "0")],
         120,
     );
     assert_eq!(code, 0, "run no-changes failed:\n{out}");
@@ -761,15 +658,10 @@ exit 0
 
     // 3. `tasks pi 3` on a `done` task with no changes -> `ℹ️ ... remains done without new changes.`
     let (code, out) = spawn_tasks_in_pty(
-        tasks_bin,
         &repo_dir,
+        tmp.path(),
         &["pi", "3"],
-        &[
-            ("PATH", &path_env),
-            ("HOME", home_str),
-            ("GIT_CONFIG_NOSYSTEM", "1"),
-            ("FAKE_PI_COMMIT", "0"),
-        ],
+        &[("PATH", &path_env), ("FAKE_PI_COMMIT", "0")],
         120,
     );
     assert_eq!(code, 0, "pi remains done failed:\n{out}");

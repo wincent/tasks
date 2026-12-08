@@ -2,11 +2,12 @@
 
 #[allow(unsafe_code)]
 mod common;
+mod fixtures;
 
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::Read;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -14,110 +15,29 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use common::{PidGuard, PtyOptions, PtySize, open_pty, pid_alive, send_signal};
+use fixtures::{
+    clean_env, init_tasks_repo as init_base_tasks_repo, invoke_cli as invoke_piped, tasks_cmd,
+    test_sig_env, write_executable,
+};
 
 use tasks::cli::workflow::{
     PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions, TaskSessionRecord, WATCH_ENTER,
     WATCH_LEAVE, WATCH_POLL_INTERVAL, WatchWaitEvent, launch_parallel_runs, run_lock_path,
     run_log_path, watch_status_scoped_with_clock, write_task_session,
 };
-use tasks::cli::{CliContext, run_cli};
-use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::query::format_utc_rfc3339_nano;
 use tasks::state::{StateLock, repo_state_dir};
 use tasks::store::{TaskStore, with_status};
 use tasks::terminal::{Presentation, ProgramStatus};
-use tasks::transactions::SignatureEnv;
 use tempfile::TempDir;
 
-fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .expect("git invocation");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-fn clean_env(home: &Path) -> DiscoveryEnv {
-    DiscoveryEnv {
-        home: Some(home.to_path_buf()),
-        git_config_nosystem: true,
-        git_config_global: Some(home.join(".nonexistent-gitconfig")),
-        ..Default::default()
-    }
-}
-
-fn test_sig_env() -> SignatureEnv {
-    SignatureEnv {
-        author_name: Some("Tester".to_string()),
-        author_email: Some("tester@example.com".to_string()),
-        committer_name: Some("Tester".to_string()),
-        committer_email: Some("tester@example.com".to_string()),
-        fallback_unix_secs: 1_700_000_000,
-        ..Default::default()
-    }
-}
-
-fn invoke_piped(cwd: &Path, home: &Path, argv: &[&str]) -> (i32, String, String) {
-    let args: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
-    let mut stdin = Cursor::new(Vec::<u8>::new());
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let mut ctx = CliContext {
-        cwd: cwd.to_path_buf(),
-        env: clean_env(home),
-        sig_env: test_sig_env(),
-        xdg_config_home: None,
-        stdin_is_tty: false,
-        stdout_is_tty: false,
-        stderr_is_tty: false,
-        stdout_columns: 0,
-        stderr_columns: 0,
-        tmux: None,
-        term: Some("xterm-256color".to_string()),
-        no_color: None,
-        terminal_status_env: None,
-        stdin: Some(&mut stdin),
-        stdout: &mut stdout,
-        stderr: &mut stderr,
-        detached_ready_file: None,
-    };
-    let code = run_cli(&args, &mut ctx);
-    (
-        code,
-        String::from_utf8_lossy(&stdout).into_owned(),
-        String::from_utf8_lossy(&stderr).into_owned(),
-    )
-}
-
 fn init_tasks_repo(tmp: &TempDir, prefix: &str) -> PathBuf {
-    let repo_dir = tmp.path().join("repo");
-    fs::create_dir(&repo_dir).unwrap();
-    run_git(&repo_dir, &["init", "-b", "main"]);
-    fs::write(repo_dir.join("README.md"), "# Demo\n").unwrap();
-    run_git(&repo_dir, &["add", "README.md"]);
-    run_git(&repo_dir, &["commit", "-m", "initial"]);
-
-    let env = clean_env(tmp.path());
-    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-    TaskStore::init(&opened, &env, prefix, None, &test_sig_env(), true).unwrap();
-    drop(opened);
+    let (repo_dir, _home) = init_base_tasks_repo(tmp, prefix);
     let info_dir = repo_dir.join(".git/info");
     fs::create_dir_all(&info_dir).unwrap();
     fs::write(info_dir.join("exclude"), "/tasks/\n/.agent-worktrees/\n").unwrap();
-    fs::canonicalize(&repo_dir).unwrap()
+    repo_dir
 }
 
 fn create_task(repo_dir: &Path, home: &Path, title: &str, body: &str) {
@@ -147,13 +67,6 @@ fn open_pty_pair(cols: u16, rows: u16) -> (fs::File, fs::File) {
         size: Some(PtySize { rows, cols }),
         disable_onlcr: false,
     })
-}
-
-fn write_executable(path: &Path, script: &str) {
-    fs::write(path, script).unwrap();
-    let mut perms = fs::metadata(path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).unwrap();
 }
 
 /// Regression test for TASKS-320 bug 1 & bug 2:
@@ -556,17 +469,9 @@ fn test_parallel_preflight_missing_task_and_missing_pi_emit_no_osc7501() {
     // 2. Missing `pi` on PATH via real binary -> fails fast with exact message.
     let empty_bin = tmp.path().join("empty-bin");
     fs::create_dir(&empty_bin).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_tasks"))
+    let output = tasks_cmd(&repo_dir, tmp.path())
         .args(["run", "--parallel", "1", "2"])
-        .current_dir(&repo_dir)
-        .env("HOME", tmp.path())
         .env("PATH", &empty_bin)
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", tmp.path().join(".no-gitconfig"))
         .env("TMUX", "/tmp/tmux-1,1,0")
         .env("TERM", "tmux-256color")
         .output()
@@ -754,20 +659,11 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
 
     let orig_path = std::env::var("PATH").unwrap_or_default();
     let test_path = format!("{}:{orig_path}", bin_dir.display());
-    let no_gitconfig = tmp.path().join(".nonexistent-gitconfig");
 
     // 1. Concurrent merge of tasks 1 & 2 (non-TTY piped stdout/stderr).
-    let out1 = Command::new(env!("CARGO_BIN_EXE_tasks"))
+    let out1 = tasks_cmd(&repo_dir, tmp.path())
         .args(["run", "--parallel", "1", "2"])
-        .current_dir(&repo_dir)
-        .env("HOME", tmp.path())
         .env("PATH", &test_path)
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", &no_gitconfig)
         .output()
         .unwrap();
     let stdout1 = String::from_utf8_lossy(&out1.stdout);
@@ -805,17 +701,9 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
 
     // 2. Mixed success + blocked with `--no-merge`: task 4 succeeds (`done`), task 3 blocks.
     create_task(&repo_dir, tmp.path(), "Delta review", "implement delta");
-    let out2 = Command::new(env!("CARGO_BIN_EXE_tasks"))
+    let out2 = tasks_cmd(&repo_dir, tmp.path())
         .args(["run", "--parallel", "--no-merge", "4", "3"])
-        .current_dir(&repo_dir)
-        .env("HOME", tmp.path())
         .env("PATH", &test_path)
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", &no_gitconfig)
         .output()
         .unwrap();
     assert_eq!(out2.status.code(), Some(1));
@@ -861,23 +749,14 @@ fn test_parallel_real_pty_watch_and_sigint_clean_termination() {
 
     let orig_path = std::env::var("PATH").unwrap_or_default();
     let test_path = format!("{}:{orig_path}", bin_dir.display());
-    let no_gitconfig = tmp.path().join(".nonexistent-gitconfig");
 
     let (mut master, slave) = open_pty_pair(120, 30);
     let slave_out = slave.try_clone().unwrap();
     let slave_err = slave.try_clone().unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tasks"))
+    let mut child = tasks_cmd(&repo_dir, tmp.path())
         .args(["run", "--parallel", "1", "2"])
-        .current_dir(&repo_dir)
-        .env("HOME", tmp.path())
         .env("PATH", &test_path)
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", &no_gitconfig)
         .env("TMUX", "/tmp/tmux-1000/default,123,0")
         .env("TERM", "tmux-256color")
         .env("NO_COLOR", "1")
@@ -975,24 +854,15 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
 
     let orig_path = std::env::var("PATH").unwrap_or_default();
     let test_path = format!("{}:{orig_path}", bin_dir.display());
-    let no_gitconfig = tmp.path().join(".nonexistent-gitconfig");
 
     // 1. Real PTY with TERM=dumb skips alt-screen and OSC 7501.
     let (mut master, slave) = open_pty_pair(120, 30);
     let slave_out = slave.try_clone().unwrap();
     let slave_err = slave.try_clone().unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tasks"))
+    let mut child = tasks_cmd(&repo_dir, tmp.path())
         .args(["run", "--parallel", "1", "2"])
-        .current_dir(&repo_dir)
-        .env("HOME", tmp.path())
         .env("PATH", &test_path)
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", &no_gitconfig)
         .env("TMUX", "/tmp/tmux-1000/default,123,0")
         .env("TERM", "dumb")
         .stdin(Stdio::from(slave))
@@ -1041,17 +911,9 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
         ),
     );
 
-    let mut term_child = Command::new(env!("CARGO_BIN_EXE_tasks"))
+    let mut term_child = tasks_cmd(&repo_dir, tmp.path())
         .args(["run", "--parallel", "3", "4"])
-        .current_dir(&repo_dir)
-        .env("HOME", tmp.path())
         .env("PATH", &test_path)
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", &no_gitconfig)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -2,14 +2,15 @@
 
 #[allow(unsafe_code)]
 mod common;
+mod fixtures;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use common::make_fifo;
+use fixtures::{clean_env_minimal as clean_env, run_git};
 
 use gix::bstr::ByteSlice;
 use gix::index::entry::Flags;
@@ -27,13 +28,6 @@ use tempfile::TempDir;
 // read-only admission and zero ODB mutation/freshening).
 // ---------------------------------------------------------------------------
 
-fn clean_env() -> DiscoveryEnv {
-    DiscoveryEnv {
-        git_config_nosystem: true,
-        ..Default::default()
-    }
-}
-
 fn env_with_counted(pairs: &[(&str, &str)]) -> DiscoveryEnv {
     let mut env = clean_env();
     env.git_config_count = Some(pairs.len().to_string());
@@ -42,33 +36,6 @@ fn env_with_counted(pairs: &[(&str, &str)]) -> DiscoveryEnv {
         .map(|(k, v)| (Some((*k).to_string()), Some((*v).to_string())))
         .collect();
     env
-}
-
-fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env("GIT_AUTHOR_NAME", "Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .args(args)
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed in {}:\nstdout: {}\nstderr: {}",
-        args,
-        dir.display(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
 }
 
 fn init_repo(dir: &Path, bare: bool) {
@@ -626,12 +593,8 @@ fn test_repository_format_safety_and_post_open_swap_race() {
 
     // Real SHA-256 repository opens cleanly!
     let sha256_repo = tmp.path().join("fmt-sha256");
-    let st = std::process::Command::new("git")
-        .args(["init", "-q", "--object-format=sha256"])
-        .arg(&sha256_repo)
-        .status()
-        .unwrap();
-    assert!(st.success(), "git init --object-format=sha256 failed");
+    fs::create_dir_all(&sha256_repo).unwrap();
+    run_git(&sha256_repo, &["init", "-q", "--object-format=sha256"]);
     let opened_sha256 =
         open_fail_closed(&sha256_repo, &clean_env(), &OpenHooks::default()).unwrap();
     assert_eq!(opened_sha256.repo.object_hash(), gix::hash::Kind::Sha256);

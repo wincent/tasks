@@ -2,110 +2,51 @@
 
 #[allow(unsafe_code)]
 mod common;
+mod fixtures;
 
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 
 use common::{PtyOptions, PtySize, open_pty, pty_stdio_all, send_signal, set_nonblocking};
+use fixtures::{run_git, run_git_stdin, tasks_cmd, write_executable};
 use tempfile::TempDir;
-
-const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
-
-fn run_git(dir: &Path, home: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_CONFIG_GLOBAL")
-        .output()
-        .expect("run git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
 
 fn init_tasks_repo(tmp: &TempDir, prefix: &str) -> (PathBuf, PathBuf) {
     let home = tmp.path().join("home");
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo).unwrap();
-    run_git(&repo, &home, &["init", "-b", "main"]);
+    run_git(&repo, &["init", "-b", "main"]);
     fs::write(repo.join("README.md"), "hello\n").unwrap();
     fs::write(repo.join(".gitignore"), ".agent-worktrees/\n").unwrap();
-    run_git(&repo, &home, &["add", "README.md", ".gitignore"]);
-    run_git(&repo, &home, &["commit", "-m", "initial"]);
+    run_git(&repo, &["add", "README.md", ".gitignore"]);
+    run_git(&repo, &["commit", "-m", "initial"]);
 
     // Commit `.tasks.yml` on orphan `refs/heads/tasks` matching Go setup.
-    let blob = {
-        let mut child = Command::new("git")
-            .current_dir(&repo)
-            .args(["hash-object", "-w", "--stdin"])
-            .env("HOME", &home)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("GIT_CONFIG_GLOBAL")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        use std::io::Write;
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(format!("prefix: {prefix}\n").as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success());
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    };
-    let tree = {
-        let mut child = Command::new("git")
-            .current_dir(&repo)
-            .args(["mktree"])
-            .env("HOME", &home)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("GIT_CONFIG_GLOBAL")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        use std::io::Write;
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(format!("100644 blob {blob}\t.tasks.yml\n").as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success());
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    };
+    let blob = run_git_stdin(
+        &repo,
+        &["hash-object", "-w", "--stdin"],
+        format!("prefix: {prefix}\n").as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    let tree = run_git_stdin(
+        &repo,
+        &["mktree"],
+        format!("100644 blob {blob}\t.tasks.yml\n").as_bytes(),
+    )
+    .trim()
+    .to_owned();
     let commit = run_git(
         &repo,
-        &home,
         &["commit-tree", &tree, "-m", "chore: initialize task store"],
     )
     .trim()
     .to_owned();
-    run_git(
-        &repo,
-        &home,
-        &["update-ref", "refs/heads/tasks", &commit, ""],
-    );
+    run_git(&repo, &["update-ref", "refs/heads/tasks", &commit, ""]);
     (repo, home)
 }
 
@@ -115,19 +56,9 @@ fn run_piped(
     args: &[&str],
     extra_env: &[(&str, &str)],
 ) -> (i32, String, String) {
-    let mut cmd = Command::new(TASKS_BIN);
-    cmd.current_dir(repo)
-        .args(args)
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
+    let mut cmd = tasks_cmd(repo, home);
+    cmd.args(args)
         .env("TERM", "xterm-256color")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
-        .env_remove("NO_COLOR")
-        .env_remove("GIT_CONFIG_GLOBAL")
-        .env_remove("GIT_CONFIG_NOSYSTEM")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -157,19 +88,9 @@ fn run_in_pty(
     });
     let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
 
-    let mut cmd = Command::new(TASKS_BIN);
-    cmd.current_dir(repo)
-        .args(args)
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
+    let mut cmd = tasks_cmd(repo, home);
+    cmd.args(args)
         .env("TERM", "xterm-256color")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
-        .env_remove("NO_COLOR")
-        .env_remove("GIT_CONFIG_GLOBAL")
-        .env_remove("GIT_CONFIG_NOSYSTEM")
         .stdin(slave_in)
         .stdout(slave_out)
         .stderr(slave_err);
@@ -208,19 +129,9 @@ fn run_in_pty_until(
     });
     let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
 
-    let mut cmd = Command::new(TASKS_BIN);
-    cmd.current_dir(repo)
-        .args(args)
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
+    let mut cmd = tasks_cmd(repo, home);
+    cmd.args(args)
         .env("TERM", "xterm-256color")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
-        .env_remove("NO_COLOR")
-        .env_remove("GIT_CONFIG_GLOBAL")
-        .env_remove("GIT_CONFIG_NOSYSTEM")
         .stdin(slave_in)
         .stdout(slave_out)
         .stderr(slave_err);
@@ -473,8 +384,7 @@ fn test_show_archived_worktree_missing_check_multi_and_editor_banners_parity() {
 
     // TTY editor banners + empty cancel messages for create, edit, comment, close.
     let noop_editor = tmp.path().join("ed_noop.sh");
-    fs::write(&noop_editor, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&noop_editor, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&noop_editor, "#!/bin/sh\nexit 0\n");
     let ed_str = noop_editor.to_str().unwrap();
 
     let (code, out) = run_in_pty(
@@ -526,8 +436,8 @@ fn test_show_archived_worktree_missing_check_multi_and_editor_banners_parity() {
         "# PAR-99: Bad heading\n\nStatus: open\n",
     )
     .unwrap();
-    run_git(&td, &home, &["add", "."]);
-    run_git(&td, &home, &["commit", "-m", "add malformed tickets"]);
+    run_git(&td, &["add", "."]);
+    run_git(&td, &["commit", "-m", "add malformed tickets"]);
 
     let (code, _, err) = run_piped(&repo, &home, &["check"], &[]);
     assert_eq!(code, 1);
@@ -564,7 +474,7 @@ fn test_run_missing_pi_needs_attention_styling_and_tail_header_parity() {
     let bin_dir = tmp.path().join("bin");
     fs::create_dir(&bin_dir).unwrap();
     let mock_pi = bin_dir.join("pi");
-    fs::write(
+    write_executable(
         &mock_pi,
         r#"#!/bin/sh
 session=""
@@ -578,9 +488,7 @@ printf '{"type":"message","message":{"role":"assistant","content":[{"type":"thin
 printf '{"type":"message","message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","content":[{"type":"text","text":"ok\\n"}],"isError":false}}\n' >> "$session"
 printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Needs attention: API key required."}]}}\n'
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&mock_pi, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let path_env = format!(
         "{}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
         bin_dir.display()
@@ -666,7 +574,6 @@ fn test_tail_epipe_invalid_header_legacy_launch_and_infer_wrapper() {
     let wt = repo.join(".agent-worktrees").join("tail-1-legacy");
     run_git(
         &repo,
-        &home,
         &[
             "worktree",
             "add",
@@ -728,15 +635,9 @@ fn test_tail_epipe_invalid_header_legacy_launch_and_infer_wrapper() {
     );
 
     // 3. Broken-pipe early exit: reading 1 line and closing stdout causes `tasks tail 1` to exit 0 immediately.
-    let mut child = Command::new(TASKS_BIN)
-        .current_dir(&repo)
+    let mut child = tasks_cmd(&repo, &home)
         .args(["tail", "1"])
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("TERM", "xterm-256color")
-        .env_remove("NO_COLOR")
-        .env_remove("GIT_CONFIG_GLOBAL")
-        .env_remove("GIT_CONFIG_NOSYSTEM")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

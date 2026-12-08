@@ -1,62 +1,22 @@
 #![deny(unsafe_code)]
 
+mod fixtures;
+
 use std::collections::HashSet;
 use std::fs;
-use std::io::Cursor;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Barrier};
 
-use tasks::cli::{CliContext, run_cli};
-use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+use fixtures::{
+    CliOpts, clean_env, init_tasks_repo_with, invoke_cli_with, run_git, run_git_stdin,
+    sig_env_at as sig_env,
+};
+use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::reference_exact;
 use tasks::store::{BRANCH, TaskStore, ensure_tasks_excluded};
-use tasks::transactions::SignatureEnv;
 use tasks::worktrees::add_attached_worktree;
 use tempfile::TempDir;
-
-fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed in {}: {}",
-        args,
-        dir.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).expect("utf8 stdout")
-}
-
-fn clean_env(home: &Path) -> DiscoveryEnv {
-    DiscoveryEnv {
-        home: Some(home.to_path_buf()),
-        git_config_nosystem: true,
-        git_config_global: Some(PathBuf::from("/dev/null")),
-        ..DiscoveryEnv::default()
-    }
-}
-
-fn sig_env(ts: i64) -> SignatureEnv {
-    SignatureEnv {
-        author_name: Some("Tester".to_string()),
-        author_email: Some("tester@example.invalid".to_string()),
-        committer_name: Some("Tester".to_string()),
-        committer_email: Some("tester@example.invalid".to_string()),
-        fallback_unix_secs: ts,
-        ..Default::default()
-    }
-}
 
 fn invoke_cli_opts(
     cwd: &Path,
@@ -65,34 +25,21 @@ fn invoke_cli_opts(
     stdin_bytes: Option<&[u8]>,
     tty: bool,
 ) -> (i32, String, String) {
-    let argv: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-    let mut stdin_cursor = Cursor::new(stdin_bytes.unwrap_or(&[]).to_vec());
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let mut ctx = CliContext {
-        cwd: cwd.to_path_buf(),
-        env: clean_env(home),
-        sig_env: sig_env(1_700_000_000),
-        xdg_config_home: Some(home.join("xdg")),
-        stdin_is_tty: tty,
-        stdout_is_tty: tty,
-        stderr_is_tty: tty,
-        stdout_columns: 80,
-        stderr_columns: 80,
-        tmux: None,
-        term: Some("xterm-256color".to_string()),
-        no_color: None,
-        terminal_status_env: Some("0".to_string()),
-        stdin: Some(&mut stdin_cursor),
-        stdout: &mut out,
-        stderr: &mut err,
-        detached_ready_file: None,
-    };
-    let code = run_cli(&argv, &mut ctx);
-    (
-        code,
-        String::from_utf8_lossy(&out).into_owned(),
-        String::from_utf8_lossy(&err).into_owned(),
+    let xdg = home.join("xdg");
+    invoke_cli_with(
+        cwd,
+        args,
+        CliOpts {
+            xdg: Some(&xdg),
+            stdin_is_tty: tty,
+            stdout_is_tty: tty,
+            stderr_is_tty: tty,
+            stdout_columns: 80,
+            stderr_columns: 80,
+            terminal_status_env: Some("0"),
+            stdin_data: Some(stdin_bytes.unwrap_or(&[])),
+            ..CliOpts::piped(home)
+        },
     )
 }
 
@@ -101,29 +48,7 @@ fn invoke_cli(cwd: &Path, home: &Path, args: &[&str]) -> (i32, String, String) {
 }
 
 fn init_repo(tmp: &TempDir, prefix: &str, checkout_tasks: bool) -> (PathBuf, PathBuf) {
-    let home = tmp.path().join("home");
-    fs::create_dir_all(&home).unwrap();
-    let repo = tmp.path().join("repo");
-    fs::create_dir_all(&repo).unwrap();
-    run_git(&repo, &["init", "-b", "main"]);
-    run_git(&repo, &["config", "user.name", "Tester"]);
-    run_git(&repo, &["config", "user.email", "tester@example.invalid"]);
-    fs::write(repo.join("README.md"), "hello\n").unwrap();
-    run_git(&repo, &["add", "README.md"]);
-    run_git(&repo, &["commit", "-m", "initial"]);
-
-    let env = clean_env(&home);
-    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-    TaskStore::init(
-        &opened,
-        &env,
-        prefix,
-        None,
-        &sig_env(1_700_000_000),
-        checkout_tasks,
-    )
-    .unwrap();
-    (repo, home)
+    init_tasks_repo_with(tmp, prefix, None, checkout_tasks)
 }
 
 fn is_case_insensitive_fs(dir: &Path) -> bool {
@@ -424,25 +349,14 @@ fn numbering_respects_prefix_changes_untracked_staged_remote_tips_and_fail_close
     run_git(&tasks_dir, &["reset", "--", "NEW-15 Staged.md"]);
 
     // 4d. Remote tip `refs/remotes/origin/tasks` reserves historical numbers (even under older prefix!).
-    let remote_blob = run_git(&repo, &["hash-object", "-w", "--stdin"]);
-    let mut mktree = Command::new("git")
-        .current_dir(&repo)
-        .args(["mktree"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    use std::io::Write;
-    writeln!(
-        mktree.stdin.as_mut().unwrap(),
-        "100644 blob {}\tLEGACY-25 Remote.md",
-        remote_blob.trim()
+    let remote_blob = run_git_stdin(&repo, &["hash-object", "-w", "--stdin"], b"");
+    let remote_tree = run_git_stdin(
+        &repo,
+        &["mktree"],
+        format!("100644 blob {}\tLEGACY-25 Remote.md\n", remote_blob.trim()).as_bytes(),
     )
-    .unwrap();
-    let remote_tree = String::from_utf8(mktree.wait_with_output().unwrap().stdout)
-        .unwrap()
-        .trim()
-        .to_owned();
+    .trim()
+    .to_owned();
     let remote_commit = run_git(
         &repo,
         &["commit-tree", &remote_tree, "-m", "remote tasks tip"],

@@ -1,109 +1,25 @@
 #![deny(unsafe_code)]
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod fixtures;
 
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use fixtures::{
+    clean_env, init_tasks_repo, invoke_cli as invoke, run_git, tasks_cmd, write_executable,
+};
 use tasks::cli::workflow::{TaskSessionRecord, read_task_session, write_task_session};
-use tasks::cli::{CliContext, run_cli};
-use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::{
     ExpectedWorktreePaths, describe_changes, read_head, remove_worktree_with_cwd,
     status_and_index_audit,
 };
 use tasks::state::repo_state_dir;
 use tasks::store::TaskStore;
-use tasks::transactions::SignatureEnv;
 use tempfile::TempDir;
 
-fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_AUTHOR_NAME", "Merge Test")
-        .env("GIT_AUTHOR_EMAIL", "merge@example.com")
-        .env("GIT_COMMITTER_NAME", "Merge Test")
-        .env("GIT_COMMITTER_EMAIL", "merge@example.com")
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed in {}: {}",
-        dir.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-fn clean_env(home: &Path) -> DiscoveryEnv {
-    DiscoveryEnv {
-        home: Some(home.to_path_buf()),
-        xdg_config_home: Some(home.join(".config")),
-        git_config_global: Some(PathBuf::from("/dev/null")),
-        git_config_nosystem: true,
-        ..Default::default()
-    }
-}
-
-fn test_sig_env() -> SignatureEnv {
-    SignatureEnv {
-        author_name: Some("Merge Test".to_string()),
-        author_email: Some("merge@example.com".to_string()),
-        committer_name: Some("Merge Test".to_string()),
-        committer_email: Some("merge@example.com".to_string()),
-        ..Default::default()
-    }
-}
-
 fn init_repo_with_tasks(tmp: &TempDir) -> (PathBuf, PathBuf) {
-    let home = fs::canonicalize(tmp.path()).unwrap();
-    let repo = home.join("repo");
-    fs::create_dir(&repo).unwrap();
-    run_git(&repo, &["init", "-b", "main"]);
-    run_git(&repo, &["config", "user.name", "Merge Test"]);
-    run_git(&repo, &["config", "user.email", "merge@example.com"]);
-    fs::write(repo.join("README.md"), "# Demo\n").unwrap();
-    run_git(&repo, &["add", "README.md"]);
-    run_git(&repo, &["commit", "-m", "initial"]);
-
-    let env = clean_env(&home);
-    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-    TaskStore::init(&opened, &env, "MRG", None, &test_sig_env(), true).unwrap();
-    (repo, home)
-}
-
-fn invoke(cwd: &Path, home: &Path, argv: &[&str]) -> (i32, String, String) {
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let args: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
-    let mut ctx = CliContext {
-        cwd: cwd.to_path_buf(),
-        env: clean_env(home),
-        sig_env: test_sig_env(),
-        xdg_config_home: Some(home.join(".config")),
-        stdin_is_tty: false,
-        stdout_is_tty: false,
-        stderr_is_tty: false,
-        stdout_columns: 0,
-        stderr_columns: 0,
-        tmux: None,
-        term: None,
-        no_color: None,
-        terminal_status_env: None,
-        stdin: None,
-        stdout: &mut out,
-        stderr: &mut err,
-        detached_ready_file: None,
-    };
-    let code = run_cli(&args, &mut ctx);
-    (
-        code,
-        String::from_utf8_lossy(&out).into_owned(),
-        String::from_utf8_lossy(&err).into_owned(),
-    )
+    init_tasks_repo(tmp, "MRG")
 }
 
 fn add_task_worktree(repo: &Path, tmp: &TempDir, name: &str, branch: &str, base: &str) -> PathBuf {
@@ -116,8 +32,7 @@ fn add_task_worktree(repo: &Path, tmp: &TempDir, name: &str, branch: &str, base:
 fn write_hook(hooks_dir: &Path, name: &str, body: &str) -> PathBuf {
     fs::create_dir_all(hooks_dir).unwrap();
     let p = hooks_dir.join(name);
-    fs::write(&p, body).unwrap();
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&p, body);
     p
 }
 
@@ -833,8 +748,6 @@ fn test_crash_recovery_staged_only_destination_and_untracked_dir_trailing_slash(
 
 #[test]
 fn test_mid_run_topic_change_aborts_auto_merge_and_no_change_close_uses_run_result_heading() {
-    let bin = env!("CARGO_BIN_EXE_tasks");
-
     // 1. Mid-run `Topic:` change aborts auto-merge before mutating old target branch `main`!
     {
         let tmp = TempDir::new().unwrap();
@@ -853,9 +766,9 @@ fn test_mid_run_topic_change_aborts_auto_merge_and_no_change_close_uses_run_resu
         let mock_pi = mock_bin.join("pi");
         let tasks_dir = repo.join("tasks");
         let task_file = tasks_dir.join("MRG-1 Mid-run topic.md");
-        fs::write(
+        write_executable(
             &mock_pi,
-            format!(
+            &format!(
                 r#"#!/bin/sh
 set -e
 # Commit work in the task worktree (find it from .agent-worktrees)
@@ -877,27 +790,16 @@ printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type
                 task_file = task_file.display(),
                 tasks_dir = tasks_dir.display(),
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&mock_pi, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let path_env = format!(
             "{}:{}",
             mock_bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let out = Command::new(bin)
+        let out = tasks_cmd(&repo, &home)
             .args(["run", "1"])
-            .current_dir(&repo)
             .env("PATH", path_env)
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "Merge Test")
-            .env("GIT_AUTHOR_EMAIL", "merge@example.com")
-            .env("GIT_COMMITTER_NAME", "Merge Test")
-            .env("GIT_COMMITTER_EMAIL", "merge@example.com")
             .output()
             .unwrap();
         assert!(!out.status.success(), "mid-run topic change must abort");
@@ -935,30 +837,19 @@ printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type
         let mock_bin = home.join("mock-bin");
         fs::create_dir(&mock_bin).unwrap();
         let mock_pi = mock_bin.join("pi");
-        fs::write(
+        write_executable(
             &mock_pi,
             "#!/bin/sh\nprintf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Already satisfied.\"}]}}\\n'\n",
-        )
-        .unwrap();
-        fs::set_permissions(&mock_pi, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let path_env = format!(
             "{}:{}",
             mock_bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let out = Command::new(bin)
+        let out = tasks_cmd(&repo, &home)
             .args(["run", "1"])
-            .current_dir(&repo)
             .env("PATH", path_env)
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "Merge Test")
-            .env("GIT_AUTHOR_EMAIL", "merge@example.com")
-            .env("GIT_COMMITTER_NAME", "Merge Test")
-            .env("GIT_COMMITTER_EMAIL", "merge@example.com")
             .output()
             .unwrap();
         assert!(

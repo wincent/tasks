@@ -2,42 +2,19 @@
 
 #[allow(unsafe_code)]
 mod common;
+mod fixtures;
 
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 
 use common::{PtyOptions, PtySize, make_fifo, open_pty, spawn_fifo_writer};
+use fixtures::{
+    TASKS_BIN, clean_env, isolated_cmd, run_git, tasks_cmd, test_sig_env, write_executable,
+};
 use tempfile::TempDir;
-
-const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
-
-fn run_git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
-        .args(args)
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
 
 fn setup_repo() -> (TempDir, PathBuf) {
     let tmp = TempDir::new().unwrap();
@@ -48,21 +25,11 @@ fn setup_repo() -> (TempDir, PathBuf) {
     run_git(&root, &["add", "README.md"]);
     run_git(&root, &["commit", "-m", "initial"]);
 
-    let d_env = tasks::discovery::DiscoveryEnv {
-        home: Some(tmp.path().to_path_buf()),
-        ..tasks::discovery::DiscoveryEnv::default()
-    };
+    let d_env = clean_env(tmp.path());
     let opened =
         tasks::discovery::open_fail_closed(&root, &d_env, &tasks::discovery::OpenHooks::default())
             .unwrap();
-    let sig_env = tasks::transactions::SignatureEnv {
-        author_name: Some("Tester".to_string()),
-        author_email: Some("tester@example.invalid".to_string()),
-        committer_name: Some("Tester".to_string()),
-        committer_email: Some("tester@example.invalid".to_string()),
-        fallback_unix_secs: 1_700_000_000,
-        ..Default::default()
-    };
+    let sig_env = test_sig_env();
     tasks::store::TaskStore::init(&opened, &d_env, "EXAMPLE", None, &sig_env, true).unwrap();
     drop(opened);
     (tmp, root)
@@ -75,23 +42,8 @@ fn run_tasks_piped(
     extra_env: &[(&str, &str)],
     stdin_bytes: Option<&[u8]>,
 ) -> (i32, String, String) {
-    let mut cmd = Command::new(TASKS_BIN);
-    cmd.current_dir(cwd)
-        .env("HOME", home)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut cmd = tasks_cmd(cwd, home);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());
     } else {
@@ -130,17 +82,8 @@ fn run_tasks_ui_pty(
     });
     let slave_err = slave_in.try_clone().unwrap();
 
-    let mut cmd = Command::new(TASKS_BIN);
-    cmd.current_dir(cwd)
-        .env("HOME", home)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("VISUAL")
+    let mut cmd = tasks_cmd(cwd, home);
+    cmd.env_remove("VISUAL")
         .env_remove("EDITOR")
         .stdin(Stdio::from(slave_in))
         .stdout(Stdio::piped())
@@ -152,11 +95,6 @@ fn run_tasks_ui_pty(
             .env_remove("GIT_COMMITTER_NAME")
             .env_remove("GIT_COMMITTER_EMAIL")
             .env_remove("EMAIL");
-    } else {
-        cmd.env("GIT_AUTHOR_NAME", "Tester")
-            .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-            .env("GIT_COMMITTER_NAME", "Tester")
-            .env("GIT_COMMITTER_EMAIL", "tester@example.invalid");
     }
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -207,21 +145,8 @@ fn run_tasks_stdout_pty(
         disable_onlcr: false,
     });
 
-    let mut cmd = Command::new(TASKS_BIN);
-    cmd.current_dir(cwd)
-        .env("HOME", home)
-        .env("TERM", "dumb")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+    let mut cmd = tasks_cmd(cwd, home);
+    cmd.env("TERM", "dumb")
         .stdin(Stdio::null())
         .stdout(Stdio::from(slave_out))
         .stderr(Stdio::piped())
@@ -258,11 +183,6 @@ fn run_tasks_stdout_pty(
     let stdout = stdout_thread.join().unwrap();
     let stderr = stderr_thread.join().unwrap();
     (status.code().unwrap_or(-1), stdout, stderr)
-}
-
-fn write_executable(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[test]
@@ -340,15 +260,7 @@ fn test_empty_body_rejection_and_fifo_body_file_across_commands() {
         None,
     );
     assert_eq!(code, 0, "{err}");
-    let ps_out = Command::new("bash")
-        .current_dir(&root)
-        .env("HOME", home)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+    let ps_out = isolated_cmd("bash", &root, home)
         .args([
             "-c",
             r#""$1" comment 2 --body-file <(printf 'From proc sub\n')"#,
@@ -1539,24 +1451,14 @@ fn test_store_symlinks_large_file_preopen_collision_and_tty_sanitization() {
     fs::write(ctrl_repo.join("README.md"), "hi\n").unwrap();
     run_git(&ctrl_repo, &["add", "README.md"]);
     run_git(&ctrl_repo, &["commit", "-m", "init"]);
-    let d_env = tasks::discovery::DiscoveryEnv {
-        home: Some(home.to_path_buf()),
-        ..tasks::discovery::DiscoveryEnv::default()
-    };
+    let d_env = clean_env(home);
     let opened = tasks::discovery::open_fail_closed(
         &ctrl_repo,
         &d_env,
         &tasks::discovery::OpenHooks::default(),
     )
     .unwrap();
-    let sig_env = tasks::transactions::SignatureEnv {
-        author_name: Some("Tester".to_string()),
-        author_email: Some("tester@example.invalid".to_string()),
-        committer_name: Some("Tester".to_string()),
-        committer_email: Some("tester@example.invalid".to_string()),
-        fallback_unix_secs: 1_700_000_000,
-        ..Default::default()
-    };
+    let sig_env = test_sig_env();
     tasks::store::TaskStore::init(&opened, &d_env, "CTRL", None, &sig_env, true).unwrap();
     drop(opened);
     let (code, _, err) =

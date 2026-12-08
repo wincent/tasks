@@ -1,13 +1,16 @@
 #![deny(unsafe_code)]
 
+mod fixtures;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
-use std::process::Command;
+
+use fixtures::{clean_env_minimal as clean_env, run_git, run_git_stdin, tasks_cmd};
 
 use gix::prelude::Write as ObjWrite;
-use tasks::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed};
+use tasks::discovery::{OpenHooks, OpenedRepository, open_fail_closed};
 use tasks::history::{
     HistoryRecordRequest, TOPIC_BLOB_CONFLICT_MARKER, TOPIC_BLOB_INVALID_UTF8,
     TOPIC_BLOB_TOPIC_HEADER, commit_info, history_paths_unsorted, history_record, history_records,
@@ -27,39 +30,6 @@ use tasks::transactions::{
 };
 use tasks::worktrees::{ActorSignature, add_attached_worktree};
 use tempfile::TempDir;
-
-fn clean_env() -> DiscoveryEnv {
-    DiscoveryEnv {
-        git_config_nosystem: true,
-        ..Default::default()
-    }
-}
-
-fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env("GIT_AUTHOR_NAME", "Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .args(args)
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed:\nstdout: {}\nstderr: {}",
-        args,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
-}
 
 fn init_repo(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
@@ -1385,17 +1355,9 @@ fn test_fallback_signature_uses_local_timezone_offset() {
 
     // 2. Subprocess CLI check with non-UTC `TZ` (positive half-hour +0530 and negative -0500)
     //    proving real CLI commits use `localtime_r` (`tm_gmtoff`) instead of `+0000`!
-    let empty_global_cfg = tmp.path().join("empty-gitconfig");
-    fs::write(&empty_global_cfg, "").unwrap();
-    let bin = env!("CARGO_BIN_EXE_tasks");
     let run_tasks = |tz: &str, author_date: Option<&str>, args: &[&str]| {
-        let mut cmd = Command::new(bin);
-        cmd.current_dir(&repo_dir)
-            .env("TZ", tz)
-            .env("HOME", tmp.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", &empty_global_cfg)
-            .env_remove("XDG_CONFIG_HOME")
+        let mut cmd = tasks_cmd(&repo_dir, tmp.path());
+        cmd.env("TZ", tz)
             .env_remove("GIT_AUTHOR_DATE")
             .env_remove("GIT_COMMITTER_DATE")
             .env_remove("GIT_AUTHOR_NAME")
@@ -1417,47 +1379,20 @@ fn test_fallback_signature_uses_local_timezone_offset() {
     };
 
     // Bootstrap orphan refs/heads/tasks with `.tasks.yml` (local-only contract).
-    let cfg_blob = {
-        let mut child = Command::new("git")
-            .current_dir(&repo_dir)
-            .args(["hash-object", "-w", "--stdin"])
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", &empty_global_cfg)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        use std::io::Write;
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(b"prefix: TZTEST\n")
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success());
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    };
-    let cfg_tree = {
-        let mut child = Command::new("git")
-            .current_dir(&repo_dir)
-            .args(["mktree"])
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", &empty_global_cfg)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        use std::io::Write;
-        writeln!(
-            child.stdin.as_mut().unwrap(),
-            "100644 blob {cfg_blob}\t.tasks.yml"
-        )
-        .unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success());
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    };
+    let cfg_blob = run_git_stdin(
+        &repo_dir,
+        &["hash-object", "-w", "--stdin"],
+        b"prefix: TZTEST\n",
+    )
+    .trim()
+    .to_owned();
+    let cfg_tree = run_git_stdin(
+        &repo_dir,
+        &["mktree"],
+        format!("100644 blob {cfg_blob}\t.tasks.yml\n").as_bytes(),
+    )
+    .trim()
+    .to_owned();
     let orphan_commit = run_git(
         &repo_dir,
         &["commit-tree", &cfg_tree, "-m", "chore: initialize tasks"],
@@ -1694,17 +1629,9 @@ fn test_validate_index_format_file_live_split_and_sparse_indexes() {
     let topic_tip = commit_files(&sparse_repo, &[("keep/topic.txt", "topic\n")], "topic");
     run_git(&sparse_repo, &["checkout", "main"]);
 
-    let sparse_init = Command::new("git")
-        .current_dir(&sparse_repo)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(["sparse-checkout", "init", "--cone", "--sparse-index"])
-        .output()
-        .expect("git sparse-checkout init");
-    assert!(
-        sparse_init.status.success(),
-        "git sparse-checkout init --cone --sparse-index failed: {}",
-        String::from_utf8_lossy(&sparse_init.stderr)
+    run_git(
+        &sparse_repo,
+        &["sparse-checkout", "init", "--cone", "--sparse-index"],
     );
     run_git(&sparse_repo, &["sparse-checkout", "set", "keep"]);
 

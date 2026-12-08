@@ -2,49 +2,25 @@
 
 #[path = "../src/build_version.rs"]
 mod build_version;
+mod fixtures;
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
+use fixtures::{run_git_env, tasks_cmd};
 use tasks::cli::{VERSION, resolve_version};
 use tempfile::TempDir;
-
-const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
     run_git_with_date(dir, args, "1700000000 +0000")
 }
 
 fn run_git_with_date(dir: &Path, args: &[&str], date: &str) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
-        .env("GIT_AUTHOR_DATE", date)
-        .env("GIT_COMMITTER_DATE", date)
-        .args(args)
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
+    run_git_env(
+        dir,
         args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
+        &[("GIT_AUTHOR_DATE", date), ("GIT_COMMITTER_DATE", date)],
+    )
 }
 
 fn init_repo_with_commit(date: &str) -> (TempDir, String) {
@@ -401,14 +377,7 @@ fn compiled_binary_reports_matching_version_outside_git_repo() {
     );
 
     let run = |arg: &str| {
-        let out = Command::new(TASKS_BIN)
-            .current_dir(outside.path())
-            .env("HOME", outside.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("GIT_CONFIG_GLOBAL")
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
+        let out = tasks_cmd(outside.path(), outside.path())
             .arg(arg)
             .output()
             .expect("run tasks");

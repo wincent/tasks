@@ -2,17 +2,22 @@
 
 #[allow(unsafe_code)]
 mod common;
+mod fixtures;
 
 use std::cell::Cell;
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::Read;
 use std::os::unix::fs::symlink;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{PtyOptions, PtySize, open_pty, send_signal};
+use fixtures::{
+    CliOpts as BaseCliOpts, clean_env, init_tasks_repo as init_base_tasks_repo, invoke_cli_with,
+    run_git, tasks_cmd, test_sig_env,
+};
 
 use tasks::cli::workflow::{
     HomeAbbreviator, StatusTaskEntry, TaskSessionRecord, WATCH_ENTER, WATCH_IDLE_POLL_INTERVAL,
@@ -22,73 +27,16 @@ use tasks::cli::workflow::{
     next_elapsed_step, next_watch_wait, prepare_pi_session, read_task_session, render_watch_lines,
     run_lock_path, task_lock_path, watch_status_with_clock, write_task_session,
 };
-use tasks::cli::{CliContext, run_cli};
-use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::query::format_utc_rfc3339_nano;
 use tasks::state::{StateLock, repo_state_dir};
 use tasks::store::{TaskStore, with_status};
 use tasks::tail::SessionActivity;
 use tasks::terminal::{Presentation, ProgramStatus, display_width, plain};
-use tasks::transactions::SignatureEnv;
 use tempfile::TempDir;
 
-fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .expect("git invocation");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-fn clean_env(home: &Path) -> DiscoveryEnv {
-    DiscoveryEnv {
-        home: Some(home.to_path_buf()),
-        git_config_nosystem: true,
-        git_config_global: Some(home.join(".nonexistent-gitconfig")),
-        ..Default::default()
-    }
-}
-
-fn test_sig_env() -> SignatureEnv {
-    SignatureEnv {
-        author_name: Some("Tester".to_string()),
-        author_email: Some("tester@example.com".to_string()),
-        committer_name: Some("Tester".to_string()),
-        committer_email: Some("tester@example.com".to_string()),
-        fallback_unix_secs: 1_700_000_000,
-        ..Default::default()
-    }
-}
-
 fn init_tasks_repo(tmp: &TempDir, prefix: &str) -> PathBuf {
-    let repo_dir = tmp.path().join("repo");
-    fs::create_dir(&repo_dir).unwrap();
-    run_git(&repo_dir, &["init", "-b", "main"]);
-    fs::write(repo_dir.join("README.md"), "# Demo\n").unwrap();
-    run_git(&repo_dir, &["add", "README.md"]);
-    run_git(&repo_dir, &["commit", "-m", "initial"]);
-
-    let env = DiscoveryEnv {
-        home: Some(tmp.path().to_path_buf()),
-        ..DiscoveryEnv::default()
-    };
-    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-    TaskStore::init(&opened, &env, prefix, None, &test_sig_env(), true).unwrap();
-    drop(opened);
-    fs::canonicalize(&repo_dir).unwrap()
+    init_base_tasks_repo(tmp, prefix).0
 }
 
 struct CliOpts<'a> {
@@ -137,40 +85,24 @@ impl<'a> CliOpts<'a> {
 }
 
 fn invoke(cwd: &Path, argv: &[&str], opts: CliOpts<'_>) -> (i32, String, String) {
-    let args: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
-    let mut stdin = Cursor::new(Vec::<u8>::new());
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let env = DiscoveryEnv {
-        home: opts.home.map(Path::to_path_buf),
-        git_config_nosystem: true,
-        git_config_global: Some(opts.home.unwrap_or(cwd).join(".nonexistent-gitconfig")),
-        ..Default::default()
-    };
-    let mut ctx = CliContext {
-        cwd: cwd.to_path_buf(),
-        env,
-        sig_env: test_sig_env(),
-        xdg_config_home: opts.xdg.map(Path::to_path_buf),
-        stdin_is_tty: opts.stdin_is_tty,
-        stdout_is_tty: opts.stdout_is_tty,
-        stderr_is_tty: opts.stderr_is_tty,
-        stdout_columns: opts.stdout_columns,
-        stderr_columns: opts.stdout_columns,
-        tmux: opts.tmux.map(str::to_owned),
-        term: opts.term.map(str::to_owned),
-        no_color: opts.no_color.map(str::to_owned),
-        terminal_status_env: opts.terminal_status_env.map(str::to_owned),
-        stdin: Some(&mut stdin),
-        stdout: &mut stdout,
-        stderr: &mut stderr,
-        detached_ready_file: None,
-    };
-    let code = run_cli(&args, &mut ctx);
-    (
-        code,
-        String::from_utf8_lossy(&stdout).into_owned(),
-        String::from_utf8_lossy(&stderr).into_owned(),
+    invoke_cli_with(
+        cwd,
+        argv,
+        BaseCliOpts {
+            home: opts.home,
+            xdg: opts.xdg,
+            stdin_is_tty: opts.stdin_is_tty,
+            stdout_is_tty: opts.stdout_is_tty,
+            stderr_is_tty: opts.stderr_is_tty,
+            stdout_columns: opts.stdout_columns,
+            stderr_columns: opts.stdout_columns,
+            tmux: opts.tmux,
+            term: opts.term,
+            no_color: opts.no_color,
+            terminal_status_env: opts.terminal_status_env,
+            stdin_data: Some(b""),
+            ..BaseCliOpts::piped(cwd)
+        },
     )
 }
 
@@ -1135,27 +1067,17 @@ fn test_status_watch_validation_and_real_pty_sigint_clean_exit() {
     write_task_session(&state_dir, 1, &rec).unwrap();
     let _live = StateLock::try_exclusive(&run_lock_path(&state_dir, 1)).unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_tasks");
     let xdg = tmp.path().join("xdg");
     fs::create_dir_all(&xdg).unwrap();
 
     let run_pty_watch = |extra_env: &[(&str, &str)]| -> (Option<i32>, String, String) {
         let (mut master, slave) = open_pty_pair(100, 24);
         let slave_out = slave.try_clone().unwrap();
-        let mut cmd = Command::new(bin);
+        let mut cmd = tasks_cmd(&repo_dir, &fake_home);
         cmd.args(["status", "--watch"])
-            .current_dir(&repo_dir)
-            .env("HOME", &fake_home)
             .env("XDG_CONFIG_HOME", &xdg)
             .env("TERM", "xterm-256color")
             .env("TMUX", "/tmp/tmux-1,1,0")
-            .env_remove("NO_COLOR")
-            .env_remove("TASKS_TERMINAL_STATUS")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env(
-                "GIT_CONFIG_GLOBAL",
-                fake_home.join(".nonexistent-gitconfig"),
-            )
             .stdin(Stdio::from(slave))
             .stdout(Stdio::from(slave_out))
             .stderr(Stdio::piped());
