@@ -1,6 +1,6 @@
 # TASKS-380: Eliminate O(N*M) bulk archive/unarchive preflight scans and duplicate prospective filter pass in TaskStore
 
-Status: active
+Status: merged
 
 ## Description
 
