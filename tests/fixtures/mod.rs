@@ -3,12 +3,11 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{Cursor, Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::common::{PtyOptions, PtySize, open_pty, pty_stdio_all};
-pub use crate::common::{read_pid_file, wait_until};
+pub use crate::common::{read_pid_file, wait_until, write_executable};
 use tasks::cli::{CliContext, run_cli};
 use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
 use tasks::state::repo_state_dir;
@@ -329,14 +328,6 @@ pub fn init_tasks_repo_with(
 /// Initialize a fresh Git repository with a checked-out `tasks/` store.
 pub fn init_tasks_repo(tmp: &TempDir, prefix: &str) -> (PathBuf, PathBuf) {
     init_tasks_repo_with(tmp, prefix, None, true)
-}
-
-/// Write an executable script (`0o755`) to `path`.
-pub fn write_executable(path: &Path, script: &str) {
-    fs::write(path, script).unwrap();
-    let mut perms = fs::metadata(path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).unwrap();
 }
 
 /// Parse all `PID: <pid>` lines emitted by background `tasks run` output.

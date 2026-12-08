@@ -628,3 +628,41 @@ pub fn read_pid_file(path: &Path) -> libc::pid_t {
     );
     parsed.unwrap()
 }
+
+/// Write an executable script (`0o755`) to `path` without opening the target
+/// executable inode for writing in this multithreaded test process.
+///
+/// On Linux, opening an executable file for writing in a multithreaded test
+/// runner allows a sibling test thread's `fork()` -> `execve()` window to
+/// inherit that writable file descriptor (even with `O_CLOEXEC`), causing a
+/// subsequent `execve(path)` to fail transiently with `ETXTBSY` (`os error 26`).
+/// Staging the contents in a non-executed temporary file and materializing
+/// `path` in a short-lived single-threaded `install -m 0755` child process
+/// ensures the test runner never holds a writable descriptor to `path`'s inode.
+pub fn write_executable(path: &Path, script: &str) {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(parent)
+        .unwrap_or_else(|e| panic!("create staging file for {}: {e}", path.display()));
+    staged
+        .write_all(script.as_bytes())
+        .unwrap_or_else(|e| panic!("write staging file for {}: {e}", path.display()));
+    let staged_path = staged.into_temp_path();
+    let out = Command::new("install")
+        .args(["-m", "0755", "--"])
+        .arg(&staged_path)
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("spawn install for {}: {e}", path.display()));
+    assert!(
+        out.status.success(),
+        "install -m 0755 failed for {} ({}): {}",
+        path.display(),
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    drop(staged_path);
+}

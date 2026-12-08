@@ -1014,8 +1014,7 @@ mod tests {
     fn run_captured_direct_execve_rejects_enoexec_and_honors_custom_env() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let bad_script = tmp.path().join("no-shebang");
-        fs::write(&bad_script, "echo SHOULD_NOT_RUN\n").expect("write script");
-        fs::set_permissions(&bad_script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_common::write_executable(&bad_script, "echo SHOULD_NOT_RUN\n");
 
         let res = run_captured(
             &[bad_script.to_string_lossy().into_owned()],

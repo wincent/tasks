@@ -1,9 +1,10 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::fixtures::{CliOpts, clean_env, invoke_cli_with, run_git, test_sig_env};
+use crate::fixtures::{
+    CliOpts, clean_env, invoke_cli_with, run_git, test_sig_env, write_executable,
+};
 use tasks::cli::workflow::{
     apply_cleanup, resolve_hooks_dir, run_cleanup, run_hook_if_present_streaming, watch_status_loop,
 };
@@ -39,8 +40,7 @@ fn test_signing_verify_merge_gpg_and_ssh_policies() {
     // Create fake GPG script that emits controlled [GNUPG:] status lines.
     let fake_gpg = tmp.path().join("fake-gpg.sh");
     let make_gpg = |body: &str| {
-        fs::write(&fake_gpg, format!("#!/bin/sh\ncat >/dev/null\n{body}\n")).unwrap();
-        fs::set_permissions(&fake_gpg, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&fake_gpg, &format!("#!/bin/sh\ncat >/dev/null\n{body}\n"));
     };
 
     let sig = b"-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n-----END PGP SIGNATURE-----\n";
@@ -97,12 +97,10 @@ fn test_signing_verify_merge_gpg_and_ssh_policies() {
 
     // 5. SSH verification with fake ssh-keygen (including missing revocation warning & epoch-0 timestamp!)
     let fake_ssh = tmp.path().join("fake-ssh-keygen.sh");
-    fs::write(
+    write_executable(
         &fake_ssh,
         "#!/bin/sh\nif [ \"$2\" = \"find-principals\" ]; then echo 'alice@example.invalid'; exit 0; fi\ncat >/dev/null\necho 'Good \"git\" signature for alice@example.invalid with ED25519 key SHA256:abc'\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let allowed = tmp.path().join("allowed_signers");
     fs::write(&allowed, "alice@example.invalid ssh-ed25519 AAAA\n").unwrap();
@@ -513,12 +511,10 @@ fn test_critical_fixes_diverged_signed_merge_uncommitted_filter_cleanup_toctou_x
 
     // Configure fake GPG signer so we prove `merge_task` actually signs 3-way merge commits!
     let fake_gpg = tmp.path().join("fake-gpg-sign.sh");
-    fs::write(
+    write_executable(
         &fake_gpg,
         "#!/bin/sh\ncat >/dev/null\nprintf '[GNUPG:] SIG_CREATED D 1 8 00 1700000000 AAAA\\n' >&2\nprintf -- '-----BEGIN PGP SIGNATURE-----\\n\\nQUJDRA==\\n-----END PGP SIGNATURE-----\\n'\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake_gpg, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     run_git(&repo_dir, &["config", "commit.gpgsign", "true"]);
     run_git(
         &repo_dir,
@@ -819,7 +815,7 @@ fn publish_merge_emits_missing_ssh_revocation_file_warning_to_stderr() {
     let allowed = tmp.path().join("allowed_signers");
     fs::write(&allowed, "alice@example.invalid ssh-ed25519 AAAA\n").unwrap();
     let fake_ssh = tmp.path().join("fake-ssh-verify.sh");
-    fs::write(
+    write_executable(
         &fake_ssh,
         r#"#!/bin/sh
 if [ "$2" = "find-principals" ]; then
@@ -829,9 +825,7 @@ fi
 cat >/dev/null
 echo 'Good "git" signature for alice@example.invalid with ED25519 key SHA256:abc'
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let missing_revocation = tmp.path().join("missing_revocations");
     run_git(&repo_dir, &["config", "merge.verifySignatures", "true"]);

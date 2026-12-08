@@ -7,7 +7,9 @@ use std::process::Command;
 use std::thread;
 
 use crate::common::{PtyOptions, is_root, make_fifo, open_pty, pty_stdio_all};
-use crate::fixtures::{clean_env, init_tasks_repo_with, run_git, tasks_cmd, test_sig_env};
+use crate::fixtures::{
+    clean_env, init_tasks_repo_with, run_git, tasks_cmd, test_sig_env, write_executable,
+};
 
 use gix::objs::tree::{Entry as TreeEntryObj, EntryKind};
 use gix::prelude::Write as ObjWrite;
@@ -73,9 +75,9 @@ fn ssh_verify_time_uses_utc_z_and_revocation_fails_closed() {
     let args_log = tmp.path().join("ssh-args.log");
     let mode_log = tmp.path().join("sig-modes.log");
     let fake_ssh = tmp.path().join("fake-ssh-keygen.sh");
-    fs::write(
+    write_executable(
         &fake_ssh,
-        format!(
+        &format!(
             r#"#!/bin/sh
 printf '%s\n' "$*" >> "{args_log}"
 sig=""
@@ -104,9 +106,7 @@ echo 'Good "git" signature for alice@example.invalid with ED25519 key SHA256:abc
             args_log = args_log.display(),
             mode_log = mode_log.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let allowed = tmp.path().join("allowed_signers");
     fs::write(&allowed, "alice@example.invalid ssh-ed25519 AAAA\n").unwrap();
@@ -295,12 +295,10 @@ fn real_ssh_keygen_verify_time_respects_utc_across_timezones() {
         let wrapper = tmp
             .path()
             .join(format!("ssh-tz-{}.sh", tz.replace('/', "_")));
-        fs::write(
+        write_executable(
             &wrapper,
-            format!("#!/bin/sh\nexport TZ={tz}\nexec ssh-keygen \"$@\"\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\nexport TZ={tz}\nexec ssh-keygen \"$@\"\n"),
+        );
 
         let records = vec![
             ConfigRecord {
@@ -335,21 +333,19 @@ fn ssh_sign_payload_utf8_default_key_command_and_private_temp_files() {
     fs::create_dir(&utf8_dir).unwrap();
     let arg_capture = tmp.path().join("utf8-arg.txt");
     let key_cmd = utf8_dir.join("key-cmd.sh");
-    fs::write(
+    write_executable(
         &key_cmd,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf '%s' \"$1\" > \"{}\"\nprintf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey\\n'\n",
             arg_capture.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&key_cmd, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let mode_log = tmp.path().join("sign-modes.log");
     let fake_ssh = tmp.path().join("fake-ssh-sign.sh");
-    fs::write(
+    write_executable(
         &fake_ssh,
-        format!(
+        &format!(
             r#"#!/bin/sh
 key=""
 prev=""
@@ -371,9 +367,7 @@ printf -- '-----BEGIN SSH SIGNATURE-----\n\nQUJDRA==\n-----END SSH SIGNATURE----
 "#,
             mode_log = mode_log.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let records = vec![
         ConfigRecord {
@@ -453,9 +447,9 @@ fn edit_in_editor_creates_0700_dir_and_0600_draft_and_cleans_up() {
     let repo_dir = init_tasks_repo(&tmp);
     let record_file = tmp.path().join("editor-record.txt");
     let fake_editor = tmp.path().join("fake-editor.sh");
-    fs::write(
+    write_executable(
         &fake_editor,
-        format!(
+        &format!(
             r#"#!/bin/sh
 draft="$1"
 dir=$(dirname "$draft")
@@ -468,9 +462,7 @@ printf 'Edited body from test\n' > "$draft"
 "#,
             rec = record_file.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_editor, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     // Open a PTY so `tasks create` runs interactive `edit_in_editor`.
     let (mut master, slave) = open_pty(PtyOptions::default());
@@ -771,9 +763,9 @@ fn merge_task_unchecked_out_dest_passes_common_dir_to_verifier_and_signer() {
 
     let pwd_log = tmp.path().join("verifier-pwd.log");
     let fake_ssh = tmp.path().join("fake-ssh-verify.sh");
-    fs::write(
+    write_executable(
         &fake_ssh,
-        format!(
+        &format!(
             r#"#!/bin/sh
 pwd -P >> "{pwd_log}"
 if [ ! -f "allowed_signers" ]; then
@@ -789,9 +781,7 @@ echo 'Good "git" signature for alice@example.invalid with ED25519 key SHA256:abc
 "#,
             pwd_log = pwd_log.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     run_git(&repo_dir, &["config", "merge.verifySignatures", "true"]);
     run_git(&repo_dir, &["config", "gpg.format", "ssh"]);
@@ -843,9 +833,9 @@ echo 'Good "git" signature for alice@example.invalid with ED25519 key SHA256:abc
     };
     let signer_pwd_log = tmp.path().join("signer-pwd.log");
     let fake_gpg_sign = tmp.path().join("fake-gpg-sign.sh");
-    fs::write(
+    write_executable(
         &fake_gpg_sign,
-        format!(
+        &format!(
             r#"#!/bin/sh
 pwd -P >> "{pwd_log}"
 cat >/dev/null
@@ -854,9 +844,7 @@ printf -- '-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n-----END PGP SIGNATURE----
 "#,
             pwd_log = signer_pwd_log.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_gpg_sign, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let topic_cfg = tmp.path().join("topic-signing.gitconfig");
     fs::write(
         &topic_cfg,
