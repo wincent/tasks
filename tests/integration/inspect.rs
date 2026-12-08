@@ -367,7 +367,7 @@ fn status_and_index_audit_refuses_uncommitted_gitattributes_clean_filter() {
 }
 
 #[test]
-fn test_reference_exact_case_sensitivity_loose_and_packed() {
+fn reference_exact_case_sensitivity_loose_and_packed() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
@@ -396,7 +396,7 @@ fn test_reference_exact_case_sensitivity_loose_and_packed() {
 }
 
 #[test]
-fn test_status_unreadable_directory_fail_closed_and_ignored_skip() {
+fn status_unreadable_directory_fail_closed_and_ignored_skip() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
@@ -450,7 +450,7 @@ fn test_status_unreadable_directory_fail_closed_and_ignored_skip() {
 }
 
 #[test]
-fn test_status_categories_literal_paths_and_external_clean_filter_refusal() {
+fn status_categories_literal_paths_and_external_clean_filter_refusal() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
@@ -500,7 +500,7 @@ fn test_status_categories_literal_paths_and_external_clean_filter_refusal() {
 }
 
 #[test]
-fn test_tree_changes_history_paths_records_and_topic_blobs() {
+fn tree_changes_history_paths_records_and_topic_blobs() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
@@ -636,7 +636,7 @@ fn test_tree_changes_history_paths_records_and_topic_blobs() {
 }
 
 #[test]
-fn test_validate_index_format_bytes_and_edit_tree() {
+fn validate_index_format_bytes_and_edit_tree() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
@@ -757,7 +757,7 @@ fn append_index_extension(index_path: &Path, ext_name: &[u8; 4], ext_body: &[u8]
 }
 
 #[test]
-fn test_validate_index_format_wired_into_inspect_sparse_merge_and_store() {
+fn validate_index_format_wired_into_inspect_sparse_merge_and_store() {
     for (ext, expected_substr) in [
         (b"link", "split Git index"),
         (b"sdir", "sparse Git index"),
@@ -868,7 +868,7 @@ fn test_validate_index_format_wired_into_inspect_sparse_merge_and_store() {
 }
 
 #[test]
-fn test_validate_index_format_file_live_split_and_sparse_indexes() {
+fn validate_index_format_file_live_split_and_sparse_indexes() {
     // 1. Live split index created by `git update-index --split-index`.
     let tmp_split = TempDir::new().unwrap();
     let split_repo = tmp_split.path().join("split-repo");

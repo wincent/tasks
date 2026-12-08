@@ -1,46 +1,16 @@
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 use crate::fixtures::{
-    CliOpts, clean_env, init_tasks_repo_with, invoke_cli_with, run_git, run_git_stdin,
+    CliOpts, clean_env, init_tasks_repo, init_tasks_repo_with, invoke_cli, invoke_cli_with,
+    run_git, run_git_stdin,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::tree_at;
 use tasks::store::{BRANCH, CONFIG_SETUP, TaskStore};
 use tempfile::TempDir;
-
-fn invoke_cli_opts(
-    cwd: &Path,
-    home: &Path,
-    args: &[&str],
-    stdout_is_tty: bool,
-    unix_secs: i64,
-) -> (i32, String, String) {
-    let xdg = home.join(".config");
-    invoke_cli_with(
-        cwd,
-        args,
-        CliOpts {
-            xdg: Some(&xdg),
-            sig_env_unix_secs: unix_secs,
-            explicit_dates: true,
-            stdout_is_tty,
-            stdout_columns: if stdout_is_tty { 120 } else { 0 },
-            stdin_data: Some(b""),
-            ..CliOpts::piped(home)
-        },
-    )
-}
-
-fn invoke_cli(cwd: &Path, home: &Path, args: &[&str]) -> (i32, String, String) {
-    invoke_cli_opts(cwd, home, args, false, 1_700_000_000)
-}
-
-fn init_repo(tmp: &TempDir, prefix: &str, checkout_tasks: bool) -> (PathBuf, PathBuf) {
-    init_tasks_repo_with(tmp, prefix, None, checkout_tasks)
-}
 
 fn mktree_bytes(repo: &Path, input: &[u8]) -> String {
     run_git_stdin(repo, &["mktree"], input).trim().to_owned()
@@ -53,11 +23,11 @@ fn hash_blob(repo: &Path, data: &[u8]) -> String {
 }
 
 #[test]
-fn test_open_validates_tasks_checkout_symbolic_target_and_non_regular_config() {
+fn open_validates_tasks_checkout_symbolic_target_and_non_regular_config() {
     // 1. File obstructing `tasks`
     {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo(&tmp, "VAL", false);
+        let (repo, home) = init_tasks_repo_with(&tmp, "VAL", None, false);
         fs::write(repo.join("tasks"), "not a dir\n").unwrap();
         let (code, _, err) = invoke_cli(&repo, &home, &["list"]);
         assert_eq!(code, 1);
@@ -70,7 +40,7 @@ fn test_open_validates_tasks_checkout_symbolic_target_and_non_regular_config() {
     // 2. Symlink obstructing `tasks`
     {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo(&tmp, "VAL", false);
+        let (repo, home) = init_tasks_repo_with(&tmp, "VAL", None, false);
         let outside = tmp.path().join("outside");
         fs::create_dir(&outside).unwrap();
         symlink(&outside, repo.join("tasks")).unwrap();
@@ -85,7 +55,7 @@ fn test_open_validates_tasks_checkout_symbolic_target_and_non_regular_config() {
     // 3. Unregistered `tasks/` directory
     {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo(&tmp, "VAL", false);
+        let (repo, home) = init_tasks_repo_with(&tmp, "VAL", None, false);
         fs::create_dir(repo.join("tasks")).unwrap();
         let (code, _, err) = invoke_cli(&repo, &home, &["list"]);
         assert_eq!(code, 1);
@@ -98,7 +68,7 @@ fn test_open_validates_tasks_checkout_symbolic_target_and_non_regular_config() {
     // 4. Wrong branch and detached HEAD in checked-out `tasks/`
     {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo(&tmp, "VAL", true);
+        let (repo, home) = init_tasks_repo(&tmp, "VAL");
         let td = repo.join("tasks");
         run_git(&td, &["checkout", "--detach", "HEAD"]);
         let (code, _, err) = invoke_cli(&repo, &home, &["list"]);
@@ -120,7 +90,7 @@ fn test_open_validates_tasks_checkout_symbolic_target_and_non_regular_config() {
     // 5. `refs/heads/tasks` checked out at a different path
     {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo(&tmp, "VAL", false);
+        let (repo, home) = init_tasks_repo_with(&tmp, "VAL", None, false);
         let elsewhere = tmp.path().join("elsewhere");
         run_git(
             &repo,
@@ -137,7 +107,7 @@ fn test_open_validates_tasks_checkout_symbolic_target_and_non_regular_config() {
     // 6. Symbolic `default_target_branch` rejected on `TaskStore::open`
     {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo(&tmp, "VAL", false);
+        let (repo, home) = init_tasks_repo_with(&tmp, "VAL", None, false);
         run_git(&repo, &["branch", "trunk", "main"]);
         run_git(
             &repo,
@@ -154,7 +124,7 @@ fn test_open_validates_tasks_checkout_symbolic_target_and_non_regular_config() {
     // 7. Non-regular `.tasks.yml` (symlink, tree, gitlink) distinguished from missing
     {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo(&tmp, "VAL", false);
+        let (repo, home) = init_tasks_repo_with(&tmp, "VAL", None, false);
         let head_main = run_git(&repo, &["rev-parse", "main"]).trim().to_owned();
         let empty_tree = run_git(&repo, &["hash-object", "-t", "tree", "/dev/null"])
             .trim()
@@ -187,9 +157,9 @@ fn test_open_validates_tasks_checkout_symbolic_target_and_non_regular_config() {
 }
 
 #[test]
-fn test_live_worktree_edits_untracked_and_local_deletions() {
+fn live_worktree_edits_untracked_and_local_deletions() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo(&tmp, "LIVE", true);
+    let (repo, home) = init_tasks_repo(&tmp, "LIVE");
     let td = repo.join("tasks");
 
     let (code, _, err) = invoke_cli(&repo, &home, &["create", "First task", "--body", "Body 1"]);
@@ -259,9 +229,9 @@ fn test_live_worktree_edits_untracked_and_local_deletions() {
 }
 
 #[test]
-fn test_partial_error_listings_text_json_bare_status_propagation_and_archived_tty() {
+fn partial_error_listings_text_json_bare_status_propagation_and_archived_tty() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo(&tmp, "PART", true);
+    let (repo, home) = init_tasks_repo(&tmp, "PART");
     let td = repo.join("tasks");
 
     // Bare `tasks` outside a git repo propagates error instead of swallowing into help + exit 0
@@ -295,12 +265,14 @@ fn test_partial_error_listings_text_json_bare_status_propagation_and_archived_tt
     assert_eq!(code, 0, "{err}");
 
     // TTY output: plain " (archived)" (not dim), preserving green "open"
-    let (code, out, err) = invoke_cli_opts(
+    let (code, out, err) = invoke_cli_with(
         &repo,
-        &home,
         &["list", "all", "--include-archived"],
-        true,
-        1_700_000_000,
+        CliOpts {
+            stdout_is_tty: true,
+            stdout_columns: 120,
+            ..CliOpts::piped(&home)
+        },
     );
     assert_eq!(code, 0, "{err}");
     assert!(
@@ -409,9 +381,9 @@ fn test_partial_error_listings_text_json_bare_status_propagation_and_archived_tt
 }
 
 #[test]
-fn test_check_completeness_structural_duplicates_ordering_and_non_utf8() {
+fn check_completeness_structural_duplicates_ordering_and_obstructed_dirs() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo(&tmp, "CHK", true);
+    let (repo, home) = init_tasks_repo(&tmp, "CHK");
     let td = repo.join("tasks");
 
     // Valid task + dotfiles + storage dir (skipped)
@@ -516,7 +488,7 @@ fn test_check_completeness_structural_duplicates_ordering_and_non_utf8() {
 
     // Non-directory `archive` and `storage` files reported
     let tmp2 = TempDir::new().unwrap();
-    let (repo2, home2) = init_repo(&tmp2, "CHK", true);
+    let (repo2, home2) = init_tasks_repo(&tmp2, "CHK");
     let td2 = repo2.join("tasks");
     fs::write(td2.join("storage"), "not a dir\n").unwrap();
     fs::write(td2.join("archive"), "not a dir\n").unwrap();
@@ -531,12 +503,15 @@ fn test_check_completeness_structural_duplicates_ordering_and_non_utf8() {
             || err.contains("archive: expected 'CHK-<positive number> <title>.md'"),
         "{err}"
     );
+}
 
+#[test]
+fn prospective_non_utf8_committed_filenames_fail_per_entry_and_in_read_latest() {
     // Non-UTF-8 committed filename in prospective mode preserves lossy entry with
     // `invalid_utf8: true` so `list`/`check` report per-entry errors alongside valid tasks,
     // unrelated `show` succeeds, and highest-numbered non-UTF-8 `show` (latest) fails closed.
     let tmp3 = TempDir::new().unwrap();
-    let (repo3, home3) = init_repo(&tmp3, "CHK", false);
+    let (repo3, home3) = init_tasks_repo_with(&tmp3, "CHK", None, false);
     let cfg_blob = hash_blob(&repo3, b"prefix: CHK\n");
     let good_blob = hash_blob(&repo3, b"# CHK-1: Good\n\nStatus: open\n");
     let bad_blob = hash_blob(&repo3, b"# CHK-2: Bad\n\nStatus: open\n");
@@ -620,9 +595,9 @@ fn test_check_completeness_structural_duplicates_ordering_and_non_utf8() {
 }
 
 #[test]
-fn test_show_and_worktree_relaxed_display_and_latest_scan() {
+fn show_and_worktree_relaxed_display_and_latest_scan() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo(&tmp, "SHW", true);
+    let (repo, home) = init_tasks_repo(&tmp, "SHW");
     let td = repo.join("tasks");
 
     // Task 1: valid task
@@ -696,352 +671,349 @@ fn test_show_and_worktree_relaxed_display_and_latest_scan() {
 }
 
 #[test]
-fn test_batched_updated_history_archive_moves_merges_and_320_task_benchmark() {
-    // Part A: Correctness across archive moves, mode-only changes, and 2nd-parent merges
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo(&tmp, "HIS", false);
-        let env = clean_env(&home);
-        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-        let gix_repo = &opened.repo;
+fn batched_updated_history_handles_archive_moves_mode_changes_and_merges() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo_with(&tmp, "HIS", None, false);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let gix_repo = &opened.repo;
 
-        let make_commit =
-            |tree: gix::ObjectId, parents: &[gix::ObjectId], ts: i64, msg: &str| -> gix::ObjectId {
-                let sig = gix::actor::Signature {
-                    name: "Tester".into(),
-                    email: "tester@example.invalid".into(),
-                    time: gix::date::Time::new(ts, 0),
-                };
-                let commit = gix::objs::Commit {
-                    tree,
-                    parents: parents.iter().copied().collect(),
-                    author: sig.clone(),
-                    committer: sig,
-                    encoding: None,
-                    message: format!("{msg}\n").into(),
-                    extra_headers: Vec::new(),
-                };
-                gix_repo.write_object(commit).unwrap().detach()
-            };
-        let empty = gix::ObjectId::empty_tree(gix_repo.object_hash());
-        let build_tree = |entries: &[(&str, gix::objs::tree::EntryKind, gix::ObjectId)]| {
-            let mut editor = gix_repo.edit_tree(empty).unwrap();
-            for &(path, kind, id) in entries {
-                editor.upsert(path, kind, id).unwrap();
-            }
-            editor.write().unwrap().detach()
-        };
-
-        let cfg_blob = gix_repo.write_blob(b"prefix: HIS\n").unwrap().detach();
-        let t1_blob = gix_repo
-            .write_blob(b"# HIS-1: Archive me\n\nStatus: done\n")
-            .unwrap()
-            .detach();
-        let t2_blob = gix_repo
-            .write_blob(b"# HIS-2: Mode change\n\nStatus: open\n")
-            .unwrap()
-            .detach();
-        let t3_blob = gix_repo
-            .write_blob(b"# HIS-3: Side branch\n\nStatus: open\n")
-            .unwrap()
-            .detach();
-        let t4_blob = gix_repo
-            .write_blob(b"# HIS-4: Merge introduced\n\nStatus: open\n")
-            .unwrap()
-            .detach();
-
-        let blob = gix::objs::tree::EntryKind::Blob;
-        let exec = gix::objs::tree::EntryKind::BlobExecutable;
-
-        // Commit 1 (2024-01-10): create HIS-1 and HIS-2
-        let tree1 = build_tree(&[
-            (".tasks.yml", blob, cfg_blob),
-            ("HIS-1 Archive me.md", blob, t1_blob),
-            ("HIS-2 Mode change.md", blob, t2_blob),
-        ]);
-        let c1_ts = 1_704_844_800i64; // 2024-01-10T00:00:00Z
-        let c1 = make_commit(tree1, &[], c1_ts, "create 1 and 2");
-
-        // Commit 2 on branch A (2024-02-15): archive HIS-1 and chmod +x HIS-2 (neither is an edit!)
-        let tree2 = build_tree(&[
-            (".tasks.yml", blob, cfg_blob),
-            ("archive/0/HIS-1 Archive me.md", blob, t1_blob),
-            ("HIS-2 Mode change.md", exec, t2_blob),
-        ]);
-        let c2_ts = 1_707_955_200i64; // 2024-02-15T00:00:00Z
-        let c2 = make_commit(tree2, &[c1], c2_ts, "archive 1 and mode 2");
-
-        // Commit 3 on side branch B (2024-01-20, parent c1): create HIS-3
-        let tree3 = build_tree(&[
-            (".tasks.yml", blob, cfg_blob),
-            ("HIS-1 Archive me.md", blob, t1_blob),
-            ("HIS-2 Mode change.md", blob, t2_blob),
-            ("HIS-3 Side branch.md", blob, t3_blob),
-        ]);
-        let c3_ts = 1_705_708_800i64; // 2024-01-20T00:00:00Z
-        let c3 = make_commit(tree3, &[c1], c3_ts, "create 3 on side branch");
-
-        // Commit 4 merge (2024-03-01, parents c2 and c3): keeps HIS-1 archived, HIS-2 mode-changed,
-        // brings HIS-3 from 2nd parent c3, and introduces HIS-4 in the merge itself!
-        let tree4 = build_tree(&[
-            (".tasks.yml", blob, cfg_blob),
-            ("archive/0/HIS-1 Archive me.md", blob, t1_blob),
-            ("HIS-2 Mode change.md", exec, t2_blob),
-            ("HIS-3 Side branch.md", blob, t3_blob),
-            ("HIS-4 Merge introduced.md", blob, t4_blob),
-        ]);
-        let c4_ts = 1_709_251_200i64; // 2024-03-01T00:00:00Z
-        let c4 = make_commit(tree4, &[c2, c3], c4_ts, "merge branches");
-        drop(opened);
-        run_git(&repo, &["update-ref", BRANCH, &c4.to_string()]);
-
-        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-        let store = TaskStore::open(&opened, &env).unwrap();
-        let mut hist = store.task_history(store.head_id);
-        let updates = hist.last_updates(&[1, 2, 3, 4]).unwrap();
-
-        assert_eq!(
-            updates[&1].unix_secs, c1_ts,
-            "archive move must keep original edit time"
-        );
-        assert_eq!(
-            updates[&2].unix_secs, c1_ts,
-            "mode-only change must keep original edit time"
-        );
-        assert_eq!(
-            updates[&3].unix_secs, c3_ts,
-            "2nd-parent task must resolve to 2nd-parent commit time"
-        );
-        assert_eq!(
-            updates[&4].unix_secs, c4_ts,
-            "merge-introduced task must resolve to merge commit time"
-        );
-
-        // Verify via CLI `list all --include-archived -q 'updated: ...'`
-        let (code, out, err) = invoke_cli(
-            &repo,
-            &home,
-            &[
-                "list",
-                "all",
-                "--include-archived",
-                "-q",
-                "updated: 2024-01-10",
-            ],
-        );
-        assert_eq!(code, 0, "{err}");
-        assert!(out.contains("HIS-1\tdone\tArchive me (archived)"), "{out}");
-        assert!(out.contains("HIS-2\topen\tMode change"), "{out}");
-        assert!(!out.contains("HIS-3"), "{out}");
-        assert!(!out.contains("HIS-4"), "{out}");
-
-        let (code, out, err) = invoke_cli(
-            &repo,
-            &home,
-            &[
-                "list",
-                "all",
-                "--include-archived",
-                "-q",
-                "updated: 2024-01-20",
-            ],
-        );
-        assert_eq!(code, 0, "{err}");
-        assert!(out.contains("HIS-3\topen\tSide branch"), "{out}");
-        assert!(!out.contains("HIS-1") && !out.contains("HIS-4"), "{out}");
-
-        let (code, out, err) = invoke_cli(
-            &repo,
-            &home,
-            &[
-                "list",
-                "all",
-                "--include-archived",
-                "-q",
-                "updated: 2024-03-01",
-            ],
-        );
-        assert_eq!(code, 0, "{err}");
-        assert!(out.contains("HIS-4\topen\tMerge introduced"), "{out}");
-        assert!(
-            !out.contains("HIS-1") && !out.contains("HIS-2") && !out.contains("HIS-3"),
-            "{out}"
-        );
-    }
-
-    // Part B: 320-task benchmark (batched TaskHistory via CLI `list all --include-archived -q 'updated:...'`)
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo(&tmp, "BENCH", false);
-        let env = clean_env(&home);
-        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-        let store = TaskStore::open(&opened, &env).unwrap();
-
-        // Build the 320-commit chain directly via `gix` object/tree builders
-        // plus one `update-ref` per ADR-0011 so fixture setup does not dominate
-        // the benchmark wall time.
-        const N: usize = 320;
-        let base_ts = 1_700_000_000i64;
-        let initial_head = store.head_id;
-        let initial_tree = opened
-            .repo
-            .find_commit(initial_head)
-            .unwrap()
-            .tree()
-            .unwrap();
-        let mut root_entries: Vec<gix::objs::tree::Entry> = initial_tree
-            .iter()
-            .map(|e| {
-                let e = e.unwrap();
-                gix::objs::tree::Entry {
-                    mode: e.mode(),
-                    filename: e.filename().to_owned(),
-                    oid: e.object_id(),
-                }
-            })
-            .collect();
-        let mut archive0_entries: Vec<gix::objs::tree::Entry> = Vec::with_capacity(160);
-        let mut archive_entry_idx: Option<usize> = None;
-        let mut parent_id = initial_head;
-        for i in 1..=N {
-            let status = if i <= 160 { "done" } else { "open" };
-            let filename = format!("BENCH-{i} Task {i}.md");
-            let body = format!(
-                "# BENCH-{i}: Task {i}\n\nStatus: {status}\n\n## Description\n\nBody {i}.\n"
-            );
-            let ts = base_ts + (i as i64) * 60;
-            let blob_id = opened.repo.write_blob(body.as_bytes()).unwrap().detach();
-            let entry = gix::objs::tree::Entry {
-                mode: gix::objs::tree::EntryKind::Blob.into(),
-                filename: filename.into(),
-                oid: blob_id,
-            };
-            if i <= 160 {
-                archive0_entries.push(entry);
-                archive0_entries.sort();
-                let arch0_id = opened
-                    .repo
-                    .write_object(gix::objs::Tree {
-                        entries: archive0_entries.clone(),
-                    })
-                    .unwrap()
-                    .detach();
-                let arch_id = opened
-                    .repo
-                    .write_object(gix::objs::Tree {
-                        entries: vec![gix::objs::tree::Entry {
-                            mode: gix::objs::tree::EntryKind::Tree.into(),
-                            filename: "0".into(),
-                            oid: arch0_id,
-                        }],
-                    })
-                    .unwrap()
-                    .detach();
-                if let Some(idx) = archive_entry_idx {
-                    root_entries[idx].oid = arch_id;
-                } else {
-                    root_entries.push(gix::objs::tree::Entry {
-                        mode: gix::objs::tree::EntryKind::Tree.into(),
-                        filename: "archive".into(),
-                        oid: arch_id,
-                    });
-                    root_entries.sort();
-                    archive_entry_idx = root_entries.iter().position(|e| e.filename == "archive");
-                }
-            } else {
-                root_entries.push(entry);
-                root_entries.sort();
-            }
-            let tree_id = opened
-                .repo
-                .write_object(gix::objs::Tree {
-                    entries: root_entries.clone(),
-                })
-                .unwrap()
-                .detach();
+    let make_commit =
+        |tree: gix::ObjectId, parents: &[gix::ObjectId], ts: i64, msg: &str| -> gix::ObjectId {
             let sig = gix::actor::Signature {
                 name: "Tester".into(),
                 email: "tester@example.invalid".into(),
                 time: gix::date::Time::new(ts, 0),
             };
             let commit = gix::objs::Commit {
-                tree: tree_id,
-                parents: [parent_id].into(),
+                tree,
+                parents: parents.iter().copied().collect(),
                 author: sig.clone(),
                 committer: sig,
                 encoding: None,
-                message: format!("chore: add BENCH-{i}\n").into(),
+                message: format!("{msg}\n").into(),
                 extra_headers: Vec::new(),
             };
-            parent_id = opened.repo.write_object(commit).unwrap().detach();
+            gix_repo.write_object(commit).unwrap().detach()
+        };
+    let empty = gix::ObjectId::empty_tree(gix_repo.object_hash());
+    let build_tree = |entries: &[(&str, gix::objs::tree::EntryKind, gix::ObjectId)]| {
+        let mut editor = gix_repo.edit_tree(empty).unwrap();
+        for &(path, kind, id) in entries {
+            editor.upsert(path, kind, id).unwrap();
         }
-        drop(initial_tree);
-        drop(store);
-        drop(opened);
-        run_git(
-            &repo,
-            &[
-                "update-ref",
-                BRANCH,
-                &parent_id.to_string(),
-                &initial_head.to_string(),
-            ],
-        );
+        editor.write().unwrap().detach()
+    };
 
-        let start = Instant::now();
-        let (code, out, err) = invoke_cli_opts(
-            &repo,
-            &home,
-            &[
-                "list",
-                "all",
-                "--include-archived",
-                "-q",
-                "updated: > 2020-01-01",
-            ],
-            false,
-            base_ts + (N as i64 + 10) * 60,
-        );
-        let elapsed = start.elapsed();
-        assert_eq!(code, 0, "{err}");
-        let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), N, "expected all {N} tasks in output");
-        assert!(
-            elapsed.as_secs_f64() < 5.0,
-            "320-task batched updated: query (prospective) took too long: {elapsed:?}"
-        );
-        eprintln!("320-task batched updated: query (prospective) completed in {elapsed:?}");
+    let cfg_blob = gix_repo.write_blob(b"prefix: HIS\n").unwrap().detach();
+    let t1_blob = gix_repo
+        .write_blob(b"# HIS-1: Archive me\n\nStatus: done\n")
+        .unwrap()
+        .detach();
+    let t2_blob = gix_repo
+        .write_blob(b"# HIS-2: Mode change\n\nStatus: open\n")
+        .unwrap()
+        .detach();
+    let t3_blob = gix_repo
+        .write_blob(b"# HIS-3: Side branch\n\nStatus: open\n")
+        .unwrap()
+        .detach();
+    let t4_blob = gix_repo
+        .write_blob(b"# HIS-4: Merge introduced\n\nStatus: open\n")
+        .unwrap()
+        .detach();
 
-        // Also check out `tasks/` and verify checked-out mode performance on 320 tasks.
-        let (code, _, err) = invoke_cli(&repo, &home, &["init"]);
-        assert_eq!(code, 0, "{err}");
-        let start_wt = Instant::now();
-        let (code, out_wt, err_wt) = invoke_cli_opts(
-            &repo,
-            &home,
-            &[
-                "list",
-                "all",
-                "--include-archived",
-                "-q",
-                "updated: > 2020-01-01",
-            ],
-            false,
-            base_ts + (N as i64 + 10) * 60,
-        );
-        let elapsed_wt = start_wt.elapsed();
-        assert_eq!(code, 0, "{err_wt}");
-        assert_eq!(out_wt.lines().count(), N);
-        assert!(
-            elapsed_wt.as_secs_f64() < 5.0,
-            "320-task batched updated: query (checked-out) took too long: {elapsed_wt:?}"
-        );
-        eprintln!("320-task batched updated: query (checked-out) completed in {elapsed_wt:?}");
-    }
+    let blob = gix::objs::tree::EntryKind::Blob;
+    let exec = gix::objs::tree::EntryKind::BlobExecutable;
+
+    // Commit 1 (2024-01-10): create HIS-1 and HIS-2
+    let tree1 = build_tree(&[
+        (".tasks.yml", blob, cfg_blob),
+        ("HIS-1 Archive me.md", blob, t1_blob),
+        ("HIS-2 Mode change.md", blob, t2_blob),
+    ]);
+    let c1_ts = 1_704_844_800i64; // 2024-01-10T00:00:00Z
+    let c1 = make_commit(tree1, &[], c1_ts, "create 1 and 2");
+
+    // Commit 2 on branch A (2024-02-15): archive HIS-1 and chmod +x HIS-2 (neither is an edit!)
+    let tree2 = build_tree(&[
+        (".tasks.yml", blob, cfg_blob),
+        ("archive/0/HIS-1 Archive me.md", blob, t1_blob),
+        ("HIS-2 Mode change.md", exec, t2_blob),
+    ]);
+    let c2_ts = 1_707_955_200i64; // 2024-02-15T00:00:00Z
+    let c2 = make_commit(tree2, &[c1], c2_ts, "archive 1 and mode 2");
+
+    // Commit 3 on side branch B (2024-01-20, parent c1): create HIS-3
+    let tree3 = build_tree(&[
+        (".tasks.yml", blob, cfg_blob),
+        ("HIS-1 Archive me.md", blob, t1_blob),
+        ("HIS-2 Mode change.md", blob, t2_blob),
+        ("HIS-3 Side branch.md", blob, t3_blob),
+    ]);
+    let c3_ts = 1_705_708_800i64; // 2024-01-20T00:00:00Z
+    let c3 = make_commit(tree3, &[c1], c3_ts, "create 3 on side branch");
+
+    // Commit 4 merge (2024-03-01, parents c2 and c3): keeps HIS-1 archived, HIS-2 mode-changed,
+    // brings HIS-3 from 2nd parent c3, and introduces HIS-4 in the merge itself!
+    let tree4 = build_tree(&[
+        (".tasks.yml", blob, cfg_blob),
+        ("archive/0/HIS-1 Archive me.md", blob, t1_blob),
+        ("HIS-2 Mode change.md", exec, t2_blob),
+        ("HIS-3 Side branch.md", blob, t3_blob),
+        ("HIS-4 Merge introduced.md", blob, t4_blob),
+    ]);
+    let c4_ts = 1_709_251_200i64; // 2024-03-01T00:00:00Z
+    let c4 = make_commit(tree4, &[c2, c3], c4_ts, "merge branches");
+    drop(opened);
+    run_git(&repo, &["update-ref", BRANCH, &c4.to_string()]);
+
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+    let mut hist = store.task_history(store.head_id);
+    let updates = hist.last_updates(&[1, 2, 3, 4]).unwrap();
+
+    assert_eq!(
+        updates[&1].unix_secs, c1_ts,
+        "archive move must keep original edit time"
+    );
+    assert_eq!(
+        updates[&2].unix_secs, c1_ts,
+        "mode-only change must keep original edit time"
+    );
+    assert_eq!(
+        updates[&3].unix_secs, c3_ts,
+        "2nd-parent task must resolve to 2nd-parent commit time"
+    );
+    assert_eq!(
+        updates[&4].unix_secs, c4_ts,
+        "merge-introduced task must resolve to merge commit time"
+    );
+
+    // Verify via CLI `list all --include-archived -q 'updated: ...'`
+    let (code, out, err) = invoke_cli(
+        &repo,
+        &home,
+        &[
+            "list",
+            "all",
+            "--include-archived",
+            "-q",
+            "updated: 2024-01-10",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("HIS-1\tdone\tArchive me (archived)"), "{out}");
+    assert!(out.contains("HIS-2\topen\tMode change"), "{out}");
+    assert!(!out.contains("HIS-3"), "{out}");
+    assert!(!out.contains("HIS-4"), "{out}");
+
+    let (code, out, err) = invoke_cli(
+        &repo,
+        &home,
+        &[
+            "list",
+            "all",
+            "--include-archived",
+            "-q",
+            "updated: 2024-01-20",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("HIS-3\topen\tSide branch"), "{out}");
+    assert!(!out.contains("HIS-1") && !out.contains("HIS-4"), "{out}");
+
+    let (code, out, err) = invoke_cli(
+        &repo,
+        &home,
+        &[
+            "list",
+            "all",
+            "--include-archived",
+            "-q",
+            "updated: 2024-03-01",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("HIS-4\topen\tMerge introduced"), "{out}");
+    assert!(
+        !out.contains("HIS-1") && !out.contains("HIS-2") && !out.contains("HIS-3"),
+        "{out}"
+    );
 }
 
 #[test]
-fn test_open_rejects_tasks_branch_sharing_history_with_main() {
+fn batched_updated_history_320_task_benchmark() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo_with(&tmp, "BENCH", None, false);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+
+    // Build the 320-commit chain directly via `gix` object/tree builders
+    // plus one `update-ref` per ADR-0011 so fixture setup does not dominate
+    // the benchmark wall time.
+    const N: usize = 320;
+    let base_ts = 1_700_000_000i64;
+    let initial_head = store.head_id;
+    let initial_tree = opened
+        .repo
+        .find_commit(initial_head)
+        .unwrap()
+        .tree()
+        .unwrap();
+    let mut root_entries: Vec<gix::objs::tree::Entry> = initial_tree
+        .iter()
+        .map(|e| {
+            let e = e.unwrap();
+            gix::objs::tree::Entry {
+                mode: e.mode(),
+                filename: e.filename().to_owned(),
+                oid: e.object_id(),
+            }
+        })
+        .collect();
+    let mut archive0_entries: Vec<gix::objs::tree::Entry> = Vec::with_capacity(160);
+    let mut archive_entry_idx: Option<usize> = None;
+    let mut parent_id = initial_head;
+    for i in 1..=N {
+        let status = if i <= 160 { "done" } else { "open" };
+        let filename = format!("BENCH-{i} Task {i}.md");
+        let body =
+            format!("# BENCH-{i}: Task {i}\n\nStatus: {status}\n\n## Description\n\nBody {i}.\n");
+        let ts = base_ts + (i as i64) * 60;
+        let blob_id = opened.repo.write_blob(body.as_bytes()).unwrap().detach();
+        let entry = gix::objs::tree::Entry {
+            mode: gix::objs::tree::EntryKind::Blob.into(),
+            filename: filename.into(),
+            oid: blob_id,
+        };
+        if i <= 160 {
+            archive0_entries.push(entry);
+            archive0_entries.sort();
+            let arch0_id = opened
+                .repo
+                .write_object(gix::objs::Tree {
+                    entries: archive0_entries.clone(),
+                })
+                .unwrap()
+                .detach();
+            let arch_id = opened
+                .repo
+                .write_object(gix::objs::Tree {
+                    entries: vec![gix::objs::tree::Entry {
+                        mode: gix::objs::tree::EntryKind::Tree.into(),
+                        filename: "0".into(),
+                        oid: arch0_id,
+                    }],
+                })
+                .unwrap()
+                .detach();
+            if let Some(idx) = archive_entry_idx {
+                root_entries[idx].oid = arch_id;
+            } else {
+                root_entries.push(gix::objs::tree::Entry {
+                    mode: gix::objs::tree::EntryKind::Tree.into(),
+                    filename: "archive".into(),
+                    oid: arch_id,
+                });
+                root_entries.sort();
+                archive_entry_idx = root_entries.iter().position(|e| e.filename == "archive");
+            }
+        } else {
+            root_entries.push(entry);
+            root_entries.sort();
+        }
+        let tree_id = opened
+            .repo
+            .write_object(gix::objs::Tree {
+                entries: root_entries.clone(),
+            })
+            .unwrap()
+            .detach();
+        let sig = gix::actor::Signature {
+            name: "Tester".into(),
+            email: "tester@example.invalid".into(),
+            time: gix::date::Time::new(ts, 0),
+        };
+        let commit = gix::objs::Commit {
+            tree: tree_id,
+            parents: [parent_id].into(),
+            author: sig.clone(),
+            committer: sig,
+            encoding: None,
+            message: format!("chore: add BENCH-{i}\n").into(),
+            extra_headers: Vec::new(),
+        };
+        parent_id = opened.repo.write_object(commit).unwrap().detach();
+    }
+    drop(initial_tree);
+    drop(store);
+    drop(opened);
+    run_git(
+        &repo,
+        &[
+            "update-ref",
+            BRANCH,
+            &parent_id.to_string(),
+            &initial_head.to_string(),
+        ],
+    );
+
+    let bench_opts = CliOpts {
+        sig_env_unix_secs: base_ts + (N as i64 + 10) * 60,
+        explicit_dates: true,
+        ..CliOpts::piped(&home)
+    };
+    let start = Instant::now();
+    let (code, out, err) = invoke_cli_with(
+        &repo,
+        &[
+            "list",
+            "all",
+            "--include-archived",
+            "-q",
+            "updated: > 2020-01-01",
+        ],
+        bench_opts,
+    );
+    let elapsed = start.elapsed();
+    assert_eq!(code, 0, "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), N, "expected all {N} tasks in output");
+    assert!(
+        elapsed.as_secs_f64() < 5.0,
+        "320-task batched updated: query (prospective) took too long: {elapsed:?}"
+    );
+    eprintln!("320-task batched updated: query (prospective) completed in {elapsed:?}");
+
+    // Also check out `tasks/` and verify checked-out mode performance on 320 tasks.
+    let (code, _, err) = invoke_cli(&repo, &home, &["init"]);
+    assert_eq!(code, 0, "{err}");
+    let start_wt = Instant::now();
+    let (code, out_wt, err_wt) = invoke_cli_with(
+        &repo,
+        &[
+            "list",
+            "all",
+            "--include-archived",
+            "-q",
+            "updated: > 2020-01-01",
+        ],
+        bench_opts,
+    );
+    let elapsed_wt = start_wt.elapsed();
+    assert_eq!(code, 0, "{err_wt}");
+    assert_eq!(out_wt.lines().count(), N);
+    assert!(
+        elapsed_wt.as_secs_f64() < 5.0,
+        "320-task batched updated: query (checked-out) took too long: {elapsed_wt:?}"
+    );
+    eprintln!("320-task batched updated: query (checked-out) completed in {elapsed_wt:?}");
+}
+
+#[test]
+fn open_rejects_tasks_branch_sharing_history_with_main() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     fs::create_dir(&repo_dir).unwrap();

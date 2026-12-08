@@ -8,12 +8,11 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use crate::common::{
-    ProcessGroupGuard, PtyOptions, PtySize, fd_has_cloexec, open_pty as open_pty_with, pgid_alive,
-    pid_alive, send_signal, spawn_with_inherited_fd,
+    ProcessGroupGuard, fd_has_cloexec, pgid_alive, pid_alive, send_signal, spawn_with_inherited_fd,
 };
 use crate::fixtures::{
-    TASKS_BIN, TestEnv, clean_env, isolated_cmd, parse_bg_pid, read_pid_file, run_git,
-    test_sig_env, wait_until, write_executable,
+    TASKS_BIN, TestEnv, clean_env, init_tasks_repo, invoke_cli, isolated_cmd, open_pty_pair,
+    parse_bg_pid, read_pid_file, run_git, test_sig_env, wait_until, write_executable,
 };
 
 use tasks::cli::workflow::{DetachedReady, checkout_session_path, read_task_session, run_log_path};
@@ -22,22 +21,12 @@ use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::store::{TaskStore, with_status};
 use tempfile::TempDir;
 
-fn open_pty() -> (fs::File, fs::File) {
-    open_pty_with(PtyOptions {
-        size: Some(PtySize {
-            rows: 24,
-            cols: 120,
-        }),
-        disable_onlcr: true,
-    })
-}
-
 // `tasks pi` non-TTY refusal (stdin-not-TTY, stdout-not-TTY, both-not-TTY),
 // archived rejection across `pi`/`run`/`run --parallel`/`run --background`,
 // task validation BEFORE `pi` on PATH, and dirty `tasks/` ticket refusal even
 // when `task.status == "active"`.
 #[test]
-fn test_pi_tty_guard_archived_rejection_preflight_order_and_dirty_active_ticket() {
+fn pi_tty_guard_archived_rejection_preflight_order_and_dirty_active_ticket() {
     let env = TestEnv::new("GRD");
     env.create_task("Active work", "body 1");
     env.create_task("Archived work", "body 2");
@@ -61,7 +50,7 @@ fn test_pi_tty_guard_archived_rejection_preflight_order_and_dirty_active_ticket(
 
     // 1b. `tasks pi 1` with TTY stdout but piped stdin still refuses.
     {
-        let (mut master, slave) = open_pty();
+        let (mut master, slave) = open_pty_pair(24, 120, true);
         let mut cmd = env.base_cmd(&["pi", "1"], &[]);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::from(slave))
@@ -169,7 +158,7 @@ fn test_pi_tty_guard_archived_rejection_preflight_order_and_dirty_active_ticket(
 // finishes session metadata, emits OSC 7501 `working` -> `clear` on stdout ONLY
 // (never stderr, never `done`/`error`), and re-raises `SIGINT`.
 #[test]
-fn test_foreground_sigint_kills_mock_pi_marks_blocked_and_emits_osc7501_clear_on_stdout() {
+fn foreground_sigint_kills_mock_pi_marks_blocked_and_emits_osc7501_clear_on_stdout() {
     let env = TestEnv::new("SIG");
     env.create_task("Long running task", "body 1");
 
@@ -192,7 +181,7 @@ wait
 
     // Attach PTY to stdout+stdin ONLY and pipe stderr so we assert OSC 7501 is
     // strictly on stdout and never on stderr.
-    let (mut out_master, out_slave) = open_pty();
+    let (mut out_master, out_slave) = open_pty_pair(24, 120, true);
     let in_slave = out_slave.try_clone().unwrap();
     let mut cmd = env.base_cmd(
         &["run", "1"],
@@ -274,7 +263,7 @@ wait
     // Also test foreground `tasks go` SIGINT -> OSC 7501 clear on stdout!
     let _ = fs::remove_file(&pid_file);
     let _ = fs::remove_file(&child_pid_file);
-    let (mut out_master2, out_slave2) = open_pty();
+    let (mut out_master2, out_slave2) = open_pty_pair(24, 120, true);
     let in_slave2 = out_slave2.try_clone().unwrap();
     let mut cmd2 = env.base_cmd(
         &["go", "Go interrupted"],
@@ -324,7 +313,7 @@ wait
 // and failure-reason precedence (`code != 0` takes precedence over `stopReason: "error"`
 // and `Needs attention:`).
 #[test]
-fn test_exit_code_propagation_signal_death_and_failure_precedence() {
+fn exit_code_propagation_signal_death_and_failure_precedence() {
     let env = TestEnv::new("EXC");
     for i in 1..=5 {
         env.create_task(&format!("Exit case {i}"), "body");
@@ -401,7 +390,7 @@ esac
 // `post-checkout` hook runs with `<zero-oid> <base-oid> 1` on fresh checkout
 // creation (not on resume), and blocks the task if the hook fails.
 #[test]
-fn test_post_checkout_hook_executes_on_fresh_checkout_and_blocks_on_failure() {
+fn post_checkout_hook_executes_on_fresh_checkout_and_blocks_on_failure() {
     let env = TestEnv::new("HK");
     env.create_task("Hook succeeds", "body 1");
     env.create_task("Hook fails", "body 2");
@@ -480,7 +469,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
 // `checkout-<hash>.json` fallback resumes the same Pi session when
 // `claim-<N>.json` is removed, and corrupt or symlinked session files fail closed.
 #[test]
-fn test_checkout_hash_session_resume_and_corrupt_or_symlink_session_fail_closed() {
+fn checkout_hash_session_resume_and_corrupt_or_symlink_session_fail_closed() {
     let env = TestEnv::new("SES");
     env.create_task("Session resume", "body 1");
 
@@ -565,7 +554,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
 // (`--background` and `--parallel`), `--prompt=-leading-dash` in `--background`
 // & `--parallel`, and single-write background error log.
 #[test]
-fn test_background_fresh_repo_log_preservation_leading_dash_prompt_and_single_error_log() {
+fn background_fresh_repo_log_preservation_leading_dash_prompt_and_single_error_log() {
     let env = TestEnv::new("BGX");
     for i in 1..=4 {
         env.create_task(&format!("BG task {i}"), &format!("body {i}"));
@@ -720,7 +709,7 @@ esac
 // close notes), 1 MiB JSON progress line cap, missing `toolName` text parity,
 // and consistent ANSI-stripped `needs_attn` detection.
 #[test]
-fn test_json_progress_truncation_1mib_line_cap_missing_toolname_and_needs_attention() {
+fn json_progress_truncation_1mib_line_cap_missing_toolname_and_needs_attention() {
     let env = TestEnv::new("PRG");
     env.create_task("Long summary close", "body 1");
     env.create_task("Oversized line and missing toolName", "body 2");
@@ -814,7 +803,7 @@ esac
 // while valid inherited descriptors and `tasks run --background` continue to
 // report readiness cleanly.
 #[test]
-fn test_detached_ready_fd_adoption_rejects_uninherited_before_repo_discovery() {
+fn detached_ready_fd_adoption_rejects_uninherited_before_repo_discovery() {
     let env = TestEnv::new("RFD");
     env.create_task("Ready FD test", "body 1");
 
@@ -965,7 +954,7 @@ exit 0
 // descriptors; in-process callers must supply an already-owned `fs::File` via
 // `CliContext::detached_ready_file`.
 #[test]
-fn test_run_cli_rejects_numeric_ready_fd_and_accepts_owned_file() {
+fn run_cli_rejects_numeric_ready_fd_and_accepts_owned_file() {
     let env = TestEnv::new("SAFE");
     env.create_task("Owned ready file task", "body 1");
     let non_repo = TempDir::new().unwrap();
@@ -1099,7 +1088,7 @@ fn test_run_cli_rejects_numeric_ready_fd_and_accepts_owned_file() {
 // inherited non-FIFO descriptors (regular files, directories) and read-only
 // pipe descriptors before opening the repository or writing JSON.
 #[test]
-fn test_detached_startup_rejects_non_fifo_and_read_only_ready_fd() {
+fn detached_startup_rejects_non_fifo_and_read_only_ready_fd() {
     let env = TestEnv::new("RFD2");
     env.create_task("Ready FD type check", "body 1");
 
@@ -1183,4 +1172,132 @@ fn test_detached_startup_rejects_non_fifo_and_read_only_ready_fd() {
         "expected read-only pipe error, got {err_ro:?}"
     );
     assert_eq!(env.task_status(1), "open");
+}
+
+#[test]
+fn go_validates_topic_and_reference_title_before_commit() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo(&tmp, "GO");
+
+    for (args, expected_code, expected_err) in [
+        (
+            &["go", "Valid title", "--topic", "bad..topic"][..],
+            2,
+            "--topic requires a local implementation branch name",
+        ),
+        (
+            &["go", "Valid title", "--topic", "refs/heads/main"][..],
+            2,
+            "--topic requires a local implementation branch name",
+        ),
+        (
+            &["go", "Valid title", "--topic", "task/go-1"][..],
+            2,
+            "reserved task/",
+        ),
+        (&["go", "42"][..], 2, "use `tasks run 42`"),
+        (&["go", "GO-42"][..], 2, "use `tasks run 42`"),
+        (
+            &[
+                "go",
+                "Should not launch",
+                "--background",
+                "--topic",
+                "TASK/go-1",
+            ][..],
+            2,
+            "reserved task/",
+        ),
+        (
+            &[
+                "go",
+                "Should not launch",
+                "--background",
+                "--topic",
+                "Task/Mixed",
+            ][..],
+            2,
+            "reserved task/",
+        ),
+        (
+            &[
+                "go",
+                "Should not launch",
+                "--background",
+                "--topic",
+                "tasks",
+            ][..],
+            2,
+            "--topic requires a local implementation branch name; got \"tasks\"",
+        ),
+        (
+            &[
+                "go",
+                "Should not launch",
+                "--background",
+                "--topic",
+                "TASKS",
+            ][..],
+            2,
+            "--topic requires a local implementation branch name",
+        ),
+        (
+            &[
+                "go",
+                "Should not launch",
+                "--background",
+                "--topic",
+                "refs/heads/feature",
+            ][..],
+            2,
+            "--topic requires a local implementation branch name",
+        ),
+        (
+            &[
+                "go",
+                "Should not launch",
+                "--background",
+                "--topic",
+                "bad..name",
+            ][..],
+            2,
+            "--topic requires a local implementation branch name",
+        ),
+        (
+            &[
+                "go",
+                "Should not launch",
+                "--background",
+                "--topic",
+                "has space",
+            ][..],
+            2,
+            "--topic requires a local implementation branch name",
+        ),
+        (
+            &["go", "Should not launch", "--background", "--topic", "@"][..],
+            2,
+            "--topic requires a local implementation branch name",
+        ),
+        (
+            &["go", "Should not launch", "--background", "--topic", ""][..],
+            2,
+            "--topic requires a local implementation branch name",
+        ),
+    ] {
+        let (code, _, err) = invoke_cli(&repo_dir, &home, args);
+        assert_eq!(code, expected_code, "expected failure for {args:?}");
+        assert!(
+            err.contains(expected_err),
+            "for {args:?} expected {expected_err:?}, got: {err:?}"
+        );
+    }
+
+    // Verify ZERO tasks were committed on `refs/heads/tasks`!
+    let (code, out, err) = invoke_cli(&repo_dir, &home, &["list", "all"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.trim().is_empty(),
+        "failed `tasks go` validations must not commit tasks: {out}"
+    );
 }

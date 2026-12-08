@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::process::Command;
 
-use crate::fixtures::{clean_env, git_cmd, invoke_cli, run_git, run_git_stdin, test_sig_env};
+use crate::fixtures::{
+    clean_env, generate_ssh_ed25519_keypair, git_cmd, invoke_cli, run_git, run_git_stdin,
+    test_sig_env,
+};
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::{reference_exact, status_and_index_audit};
 use tasks::store::TaskStore;
@@ -14,7 +16,7 @@ use tasks::worktrees::ActorSignature;
 use tempfile::TempDir;
 
 #[test]
-fn test_sha256_full_core_workflow() {
+fn sha256_full_core_workflow() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     fs::create_dir(&repo_dir).unwrap();
@@ -236,7 +238,7 @@ fn test_sha256_full_core_workflow() {
 }
 
 #[test]
-fn test_sha256_index_v2_v4_split_sparse_and_packed_refs() {
+fn sha256_index_v2_v4_split_sparse_and_packed_refs() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     fs::create_dir(&repo_dir).unwrap();
@@ -359,17 +361,9 @@ fn test_sha256_index_v2_v4_split_sparse_and_packed_refs() {
 }
 
 #[test]
-fn test_sha256_signed_commits_gpgsig_sha256_and_merge_verification() {
+fn sha256_signed_commits_gpgsig_sha256_and_merge_verification() {
     let tmp = TempDir::new().unwrap();
-    let key_path = tmp.path().join("id_ed25519");
-    let keygen = Command::new("ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-        .arg(&key_path)
-        .status()
-        .expect("spawn ssh-keygen");
-    assert!(keygen.success(), "ssh-keygen failed");
-    let pub_key_path = tmp.path().join("id_ed25519.pub");
-    let pub_key = fs::read_to_string(&pub_key_path).unwrap();
+    let (_key_path, pub_key_path, pub_key) = generate_ssh_ed25519_keypair(tmp.path());
     let allowed_path = tmp.path().join("allowed_signers");
     fs::write(&allowed_path, format!("tester@example.invalid {pub_key}")).unwrap();
 
@@ -478,7 +472,7 @@ fn test_sha256_signed_commits_gpgsig_sha256_and_merge_verification() {
 }
 
 #[test]
-fn test_reftable_and_unsupported_extensions_fail_closed() {
+fn reftable_and_unsupported_extensions_fail_closed() {
     let tmp = TempDir::new().unwrap();
     let env = clean_env(tmp.path());
 

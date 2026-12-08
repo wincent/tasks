@@ -7,48 +7,28 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::common::{PtyOptions, PtySize, make_fifo, open_pty, send_signal};
+use crate::common::{make_fifo, send_signal};
 use crate::fixtures::{
-    CliOpts, clean_env, create_task_record, init_tasks_repo as init_base_tasks_repo,
-    init_tasks_repo_with, invoke_cli_with as invoke, run_git, tasks_cmd, test_sig_env,
+    CliOpts, clean_env, create_task_record, init_tasks_repo, init_tasks_repo_with, invoke_cli,
+    invoke_cli_with as invoke, open_pty_pair, run_git, set_task_status, tasks_cmd, test_sig_env,
 };
 
 use tasks::cli::workflow::{
     HomeAbbreviator, StatusTaskEntry, TaskSessionRecord, WATCH_ENTER, WATCH_IDLE_POLL_INTERVAL,
     WATCH_LEAVE, WATCH_POLL_INTERVAL, WatchError, WatchProgramStatus, WatchSnapshot,
     WatchStateCollector, WatchWaitEvent, WatchedTask, build_status_report, describe_task_activity,
-    format_activity_duration, format_elapsed_duration, format_watch_frame, next_activity_step,
-    next_elapsed_step, next_watch_wait, prepare_pi_session, read_task_session, render_watch_lines,
-    run_lock_path, task_lock_path, watch_status_loop, watch_status_with_clock, write_task_session,
+    ensure_task_worktree, format_activity_duration, format_elapsed_duration, format_watch_frame,
+    next_activity_step, next_elapsed_step, next_watch_wait, prepare_pi_session, read_task_session,
+    render_watch_lines, run_lock_path, task_lock_path, watch_status_loop, watch_status_with_clock,
+    write_task_session,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::query::format_utc_rfc3339_nano;
 use tasks::state::{StateLock, repo_state_dir};
-use tasks::store::{TaskStore, with_status};
+use tasks::store::TaskStore;
 use tasks::tail::SessionActivity;
 use tasks::terminal::{Presentation, ProgramStatus, display_width, plain};
 use tempfile::TempDir;
-
-fn init_tasks_repo(tmp: &TempDir, prefix: &str) -> PathBuf {
-    init_base_tasks_repo(tmp, prefix).0
-}
-
-fn set_task_status(repo_dir: &Path, home: &Path, number: usize, status: &str) {
-    let env = clean_env(home);
-    let opened = open_fail_closed(repo_dir, &env, &OpenHooks::default()).unwrap();
-    let mut store = TaskStore::open(&opened, &env).unwrap();
-    let task = store.read(number).unwrap();
-    let updated = with_status(&task.content, status).unwrap();
-    let rel = store.relative_path(&task);
-    store
-        .commit_changes(
-            &[(&rel, updated.as_bytes())],
-            &[],
-            &format!("chore: set status {status}"),
-            &test_sig_env(),
-        )
-        .unwrap();
-}
 
 fn write_session_fixture(
     state_dir: &Path,
@@ -86,15 +66,8 @@ fn write_session_fixture(
     session_file
 }
 
-fn open_pty_pair(cols: u16, rows: u16) -> (fs::File, fs::File) {
-    open_pty(PtyOptions {
-        size: Some(PtySize { rows, cols }),
-        disable_onlcr: false,
-    })
-}
-
 #[test]
-fn test_home_abbreviator_matches_go_cases() {
+fn home_abbreviator_matches_go_cases() {
     for (home, path, want) in [
         (
             "/Users/alice",
@@ -174,7 +147,7 @@ fn test_home_abbreviator_matches_go_cases() {
 }
 
 #[test]
-fn test_task_session_record_start_finish_and_crashed_recovery() {
+fn task_session_record_start_finish_and_crashed_recovery() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
     let scope = tmp.path().join("repo");
@@ -246,9 +219,9 @@ fn test_task_session_record_start_finish_and_crashed_recovery() {
 }
 
 #[test]
-fn test_describe_activity_semantics_and_json_schema() {
+fn describe_activity_semantics_and_json_schema() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE").0;
 
     for title in [
         "Live running task",
@@ -427,9 +400,9 @@ fn test_describe_activity_semantics_and_json_schema() {
 }
 
 #[test]
-fn test_status_human_formatting_styled_piped_and_home_abbreviation() {
+fn status_human_formatting_styled_piped_and_home_abbreviation() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE").0;
 
     // Idle state.
     for cmd in ["status", "st"] {
@@ -565,7 +538,7 @@ fn test_status_human_formatting_styled_piped_and_home_abbreviation() {
 }
 
 #[test]
-fn test_watch_duration_formatting_and_next_wait_alignment() {
+fn watch_duration_formatting_and_next_wait_alignment() {
     for (ms, want_act, want_act_step_ms, want_elapsed, want_elapsed_step_ms) in [
         (0u64, "0.0s", 100u64, "0s", 1000u64),
         (50, "0.0s", 50, "0s", 950),
@@ -657,7 +630,7 @@ fn test_watch_duration_formatting_and_next_wait_alignment() {
 }
 
 #[test]
-fn test_render_watch_lines_ellipsization_styling_and_frame_format() {
+fn render_watch_lines_ellipsization_styling_and_frame_format() {
     let now = UNIX_EPOCH + Duration::from_secs(1_775_037_610);
     let tmp = TempDir::new().unwrap();
     let home = fs::canonicalize(tmp.path()).unwrap();
@@ -727,9 +700,9 @@ fn test_render_watch_lines_ellipsization_styling_and_frame_format() {
 }
 
 #[test]
-fn test_watch_status_with_clock_cadence_and_osc7501_transitions() {
+fn watch_status_with_clock_cadence_and_osc7501_transitions() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE").0;
     let (code, _, err) = invoke(
         &repo_dir,
         &["create", "Watched task", "--body", "details"],
@@ -910,9 +883,9 @@ fn test_watch_status_with_clock_cadence_and_osc7501_transitions() {
 }
 
 #[test]
-fn test_status_watch_validation_and_real_pty_sigint_clean_exit() {
+fn status_watch_validation_and_real_pty_sigint_clean_exit() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE").0;
 
     // Validation matrix for both `status` and `st`.
     for cmd in ["status", "st"] {
@@ -997,7 +970,7 @@ fn test_status_watch_validation_and_real_pty_sigint_clean_exit() {
     fs::create_dir_all(&xdg).unwrap();
 
     let run_pty_watch = |extra_env: &[(&str, &str)]| -> (Option<i32>, String, String) {
-        let (mut master, slave) = open_pty_pair(100, 24);
+        let (mut master, slave) = open_pty_pair(24, 100, false);
         let slave_out = slave.try_clone().unwrap();
         let mut cmd = tasks_cmd(&repo_dir, &fake_home);
         cmd.args(["status", "--watch"])
@@ -1081,9 +1054,9 @@ fn test_status_watch_validation_and_real_pty_sigint_clean_exit() {
 }
 
 #[test]
-fn test_status_partial_errors_corrupt_claim_and_locks() {
+fn status_partial_errors_corrupt_claim_and_locks() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE").0;
 
     for title in [
         "Valid active task",
@@ -1245,9 +1218,9 @@ fn test_status_partial_errors_corrupt_claim_and_locks() {
 }
 
 #[test]
-fn test_status_partial_errors_unrecognized_task_filenames() {
+fn status_partial_errors_unrecognized_task_filenames() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE").0;
 
     let (code, _, err) = invoke(
         &repo_dir,
@@ -1343,7 +1316,7 @@ fn test_status_partial_errors_unrecognized_task_filenames() {
 
     // With no active/blocked tasks and only an unrecognized .md file, text status suppresses the idle line.
     let tmp2 = TempDir::new().unwrap();
-    let repo_dir2 = init_tasks_repo(&tmp2, "EXAMPLE");
+    let repo_dir2 = init_tasks_repo(&tmp2, "EXAMPLE").0;
     fs::write(repo_dir2.join("tasks/stray.md"), "# stray\n").unwrap();
 
     let (code, out, err) = invoke(&repo_dir2, &["status"], CliOpts::piped(tmp2.path()));
@@ -1370,7 +1343,7 @@ fn test_status_partial_errors_unrecognized_task_filenames() {
 }
 
 #[test]
-fn test_status_watch_preflight_order_outside_repo_and_uninitialized() {
+fn status_watch_preflight_order_outside_repo_and_uninitialized() {
     let tmp = TempDir::new().unwrap();
 
     // 1. Outside a Git repository: piped `status --watch` and `st --watch` report the
@@ -1415,7 +1388,7 @@ fn test_status_watch_preflight_order_outside_repo_and_uninitialized() {
     }
 
     // 3. Once initialized, piped `status --watch` reaches the interactive terminal check.
-    let init_repo = init_tasks_repo(&tmp, "EXAMPLE");
+    let init_repo = init_tasks_repo(&tmp, "EXAMPLE").0;
     for cmd in ["status", "st"] {
         let (code, out, err) = invoke(&init_repo, &[cmd, "--watch"], CliOpts::piped(tmp.path()));
         assert_eq!(code, 1, "{cmd} initialized piped: out={out:?} err={err:?}");
@@ -1428,9 +1401,9 @@ fn test_status_watch_preflight_order_outside_repo_and_uninitialized() {
 }
 
 #[test]
-fn test_status_fails_closed_when_state_dir_is_regular_file_with_zero_tasks() {
+fn status_fails_closed_when_state_dir_is_regular_file_with_zero_tasks() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE").0;
 
     let env = clean_env(tmp.path());
     let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
@@ -1481,9 +1454,9 @@ fn test_status_fails_closed_when_state_dir_is_regular_file_with_zero_tasks() {
 }
 
 #[test]
-fn test_watch_status_loop_renders_alt_screen_frame_with_blocked_task() {
+fn watch_status_loop_renders_alt_screen_frame_with_blocked_task() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = init_tasks_repo(&tmp, "TST");
+    let repo_dir = init_tasks_repo(&tmp, "TST").0;
     let (code, _, err) = invoke(
         &repo_dir,
         &["create", "Task One", "--body", "Details"],
@@ -1658,4 +1631,140 @@ fn build_status_report_rejects_symlink_fifo_and_invalid_session_headers() {
         "session file missing valid header must be rejected"
     );
     collector.close();
+}
+
+#[test]
+fn status_read_only_merge_probe_full_json_paths_and_metadata() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = fs::canonicalize(tmp.path()).unwrap();
+    let repo_dir = fake_home.join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("README.md"), "# Demo\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "initial"]);
+
+    let env = clean_env(&fake_home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    TaskStore::init(&opened, &env, "ST", None, &test_sig_env(), true).unwrap();
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &fake_home,
+        &["create", "Status check", "--body", "Body"],
+    );
+    assert_eq!(code, 0, "{err}");
+
+    // Remove state dir completely to prove `status` is strictly read-only!
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let _ = fs::remove_dir_all(&state_dir);
+    assert!(!state_dir.exists());
+
+    // 1. `build_status_report` and `tasks status --json` must NOT create `<common_dir>/tasks/` or `merge.lock`.
+    let store = TaskStore::open(&opened, &env).unwrap();
+    let report = build_status_report(&opened, &env, &store).unwrap();
+    assert!(!report.merging);
+    assert!(report.tasks.is_empty());
+    assert!(
+        !state_dir.exists(),
+        "build_status_report must not create state directory"
+    );
+
+    let (code, out, err) = invoke_cli(&repo_dir, &fake_home, &["status", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        !state_dir.exists(),
+        "tasks status --json must not create state dir"
+    );
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["merging"], false);
+
+    // 2. When `merge.lock` IS held exclusively, `status --json` reports `merging: true`.
+    let merge_lock = StateLock::try_exclusive(&state_dir.join("merge.lock")).unwrap();
+    let (code, out, err) = invoke_cli(&repo_dir, &fake_home, &["status", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["merging"], true);
+    drop(merge_lock);
+
+    // 3. Full metadata preservation + NO `~` abbreviation in `--json` vs `~` abbreviation in text output.
+    let wt1 = ensure_task_worktree(
+        &opened,
+        &env,
+        &store,
+        &store.read(1).unwrap(),
+        None,
+        &test_sig_env(),
+    )
+    .unwrap();
+    let wt1_canon = fs::canonicalize(&wt1).unwrap();
+    let rec = prepare_pi_session(
+        &state_dir,
+        &repo_dir,
+        &wt1_canon,
+        "refs/heads/task/st-1",
+        1,
+        Some(&fake_home),
+    )
+    .unwrap();
+    let claim = TaskSessionRecord {
+        worktree: wt1_canon.to_string_lossy().into_owned(),
+        branch: rec.branch.clone(),
+        session_id: rec.session_id.clone(),
+        session_file: rec.session_file.clone(),
+        reason: "waiting on review".to_string(),
+        pid: Some(42424),
+        ..Default::default()
+    };
+    fs::write(
+        state_dir.join("claim-1.json"),
+        serde_json::to_vec(&claim).unwrap(),
+    )
+    .unwrap();
+
+    // Hold `run-1.lock` to simulate live active run.
+    let live_lock = StateLock::try_exclusive(&state_dir.join("run-1.lock")).unwrap();
+    let (code, json_out, err) = invoke_cli(&repo_dir, &fake_home, &["status", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    let t0 = &v["tasks"][0];
+    assert_eq!(t0["number"], 1);
+    assert_eq!(t0["title"], "Status check");
+    assert_eq!(t0["status"], "active");
+    assert_eq!(t0["pid"], 42424);
+    assert_eq!(t0["worktree"], wt1_canon.to_string_lossy().as_ref());
+    assert_eq!(t0["session"], rec.session_file.as_str());
+    assert_eq!(t0["reason"], "waiting on review");
+    assert!(
+        t0.get("id").is_none() && t0.get("activity").is_none(),
+        "status --json must match Go taskActivity schema without extra id/activity fields: {json_out}"
+    );
+    assert!(
+        !t0["worktree"].as_str().unwrap().starts_with("~/"),
+        "status --json must not abbreviate ~ in worktree: {json_out}"
+    );
+    assert!(
+        !t0["session"].as_str().unwrap().starts_with("~/"),
+        "status --json must not abbreviate ~ in session: {json_out}"
+    );
+
+    // Human text output DOES abbreviate `$HOME` to `~/` and uses Go multi-line layout!
+    let (code, text_out, err) = invoke_cli(&repo_dir, &fake_home, &["status"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        text_out.contains("ST-1  active (pid 42424)  Status check\n"),
+        "got: {text_out}"
+    );
+    assert!(
+        text_out.contains("  Checkout: ~/repo/.agent-worktrees/"),
+        "got: {text_out}"
+    );
+    assert!(
+        text_out.contains("  Session: ~/.pi/agent/sessions/"),
+        "got: {text_out}"
+    );
+    assert!(
+        text_out.contains("  waiting on review\n"),
+        "got: {text_out}"
+    );
+    drop(live_lock);
 }

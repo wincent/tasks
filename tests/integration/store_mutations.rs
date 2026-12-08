@@ -5,47 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 
 use crate::fixtures::{
-    CliOpts, clean_env, init_tasks_repo_with, invoke_cli_with, run_git, run_git_stdin,
-    sig_env_at as sig_env, test_sig_env,
+    CliOpts, clean_env, init_tasks_repo, init_tasks_repo_with, invoke_cli, invoke_cli_with,
+    run_git, run_git_stdin, sig_env_at as sig_env, test_sig_env,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::reference_exact;
 use tasks::store::{BRANCH, TaskStore, ensure_tasks_excluded};
 use tasks::worktrees::add_attached_worktree;
 use tempfile::TempDir;
-
-fn invoke_cli_opts(
-    cwd: &Path,
-    home: &Path,
-    args: &[&str],
-    stdin_bytes: Option<&[u8]>,
-    tty: bool,
-) -> (i32, String, String) {
-    let xdg = home.join("xdg");
-    invoke_cli_with(
-        cwd,
-        args,
-        CliOpts {
-            xdg: Some(&xdg),
-            stdin_is_tty: tty,
-            stdout_is_tty: tty,
-            stderr_is_tty: tty,
-            stdout_columns: 80,
-            stderr_columns: 80,
-            terminal_status_env: Some("0"),
-            stdin_data: Some(stdin_bytes.unwrap_or(&[])),
-            ..CliOpts::piped(home)
-        },
-    )
-}
-
-fn invoke_cli(cwd: &Path, home: &Path, args: &[&str]) -> (i32, String, String) {
-    invoke_cli_opts(cwd, home, args, None, false)
-}
-
-fn init_repo(tmp: &TempDir, prefix: &str, checkout_tasks: bool) -> (PathBuf, PathBuf) {
-    init_tasks_repo_with(tmp, prefix, None, checkout_tasks)
-}
 
 fn is_case_insensitive_fs(dir: &Path) -> bool {
     let lower = dir.join(".case-probe-lower");
@@ -172,7 +139,7 @@ fn exclude_hardening_rejects_symlinks_unreadable_and_preserves_mode_inode_and_ex
 #[test]
 fn double_checkout_prevented_when_tasks_branch_checked_out_in_main_worktree() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo(&tmp, "DBL", false);
+    let (repo, home) = init_tasks_repo_with(&tmp, "DBL", None, false);
 
     // Check out refs/heads/tasks directly in the main worktree!
     run_git(&repo, &["checkout", "tasks"]);
@@ -228,7 +195,7 @@ fn double_checkout_prevented_when_tasks_branch_checked_out_in_main_worktree() {
 #[test]
 fn concurrent_tasks_create_allocates_strictly_unique_numbers() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo(&tmp, "RACE", true);
+    let (repo, home) = init_tasks_repo(&tmp, "RACE");
 
     const WORKERS: usize = 8;
     let barrier = Arc::new(Barrier::new(WORKERS));
@@ -285,7 +252,7 @@ fn concurrent_tasks_create_allocates_strictly_unique_numbers() {
 #[test]
 fn numbering_respects_prefix_changes_untracked_staged_remote_tips_and_fail_closed_ledger() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo(&tmp, "OLD", true);
+    let (repo, home) = init_tasks_repo(&tmp, "OLD");
     let tasks_dir = repo.join("tasks");
 
     // 4a. Create OLD-1..OLD-3, delete OLD-3, change prefix to NEW -> next must be NEW-4!
@@ -417,7 +384,7 @@ fn numbering_respects_prefix_changes_untracked_staged_remote_tips_and_fail_close
 #[test]
 fn apfs_rename_and_artifact_case_collisions_and_literal_case_preservation() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo(&tmp, "APFS", true);
+    let (repo, home) = init_tasks_repo(&tmp, "APFS");
     let tasks_dir = repo.join("tasks");
     let case_insensitive = is_case_insensitive_fs(&tasks_dir);
 
@@ -543,7 +510,7 @@ fn apfs_rename_and_artifact_case_collisions_and_literal_case_preservation() {
 fn symlinked_and_obstructed_archive_and_storage_dirs_fail_before_commit_and_artifacts_propagates_errors()
  {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo(&tmp, "OBS", true);
+    let (repo, home) = init_tasks_repo(&tmp, "OBS");
     let tasks_dir = repo.join("tasks");
     let outside = tmp.path().join("outside");
     fs::create_dir_all(&outside).unwrap();
@@ -624,7 +591,7 @@ fn symlinked_and_obstructed_archive_and_storage_dirs_fail_before_commit_and_arti
 #[test]
 fn archive_and_unarchive_preserve_executable_100755_mode_and_commit_messages() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo(&tmp, "MODE", true);
+    let (repo, home) = init_tasks_repo(&tmp, "MODE");
     let tasks_dir = repo.join("tasks");
 
     let (code, _, err) = invoke_cli(&repo, &home, &["create", "Exec Task", "--body", "desc"]);
@@ -696,12 +663,14 @@ fn archive_and_unarchive_preserve_executable_100755_mode_and_commit_messages() {
     );
 
     // Single-task `--query` archive uses `chore: archive 1 selected tasks`!
-    let (code, _, err) = invoke_cli_opts(
+    let (code, _, err) = invoke_cli_with(
         &repo,
-        &home,
         &["archive", "--query", "title:Exec"],
-        Some(b"yes\n"),
-        true,
+        CliOpts {
+            stdin_data: Some(b"yes\n"),
+            terminal_status_env: Some("0"),
+            ..CliOpts::styled_tty(&home, 80)
+        },
     );
     assert_eq!(code, 0, "query archive failed: {err}");
     let commit_msg = run_git(&repo, &["log", "-1", "--format=%s", BRANCH]);
@@ -715,7 +684,7 @@ fn archive_and_unarchive_preserve_executable_100755_mode_and_commit_messages() {
 #[test]
 fn archive_rejects_index_duplicates_and_query_rejects_missing_and_uncommitted_candidates() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo(&tmp, "DUP", true);
+    let (repo, home) = init_tasks_repo(&tmp, "DUP");
     let tasks_dir = repo.join("tasks");
 
     let (code, _, err) = invoke_cli(&repo, &home, &["create", "Original", "--body", "desc"]);
@@ -774,7 +743,7 @@ fn filter_safety_rejects_storage_external_filter_in_checked_out_and_prospective_
     // 9a. Checked-out store with uncommitted `.gitattributes` `storage/** filter=custom`
     for op in ["clean", "process"] {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo(&tmp, "FLT", true);
+        let (repo, home) = init_tasks_repo(&tmp, "FLT");
         let tasks_dir = repo.join("tasks");
 
         let (code, _, err) = invoke_cli(&repo, &home, &["create", "Filtered", "--body", "desc"]);
@@ -812,7 +781,7 @@ fn filter_safety_rejects_storage_external_filter_in_checked_out_and_prospective_
     //     `storage/** filter=custom` must refuse BEFORE materializing `tasks/`!
     {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo(&tmp, "PFLT", false);
+        let (repo, home) = init_tasks_repo_with(&tmp, "PFLT", None, false);
         let env = clean_env(&home);
         let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
         let mut store = TaskStore::open(&opened, &env).unwrap();
@@ -859,7 +828,7 @@ fn filter_safety_rejects_storage_external_filter_in_checked_out_and_prospective_
 #[test]
 fn store_artifacts_rejects_concurrent_archive_of_task() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo(&tmp, "CONC", true);
+    let (repo, home) = init_tasks_repo(&tmp, "CONC");
 
     let (code, _, err) = invoke_cli(&repo, &home, &["create", "Race target", "--body", "desc"]);
     assert_eq!(code, 0, "{err}");
@@ -968,12 +937,14 @@ fn bare_repo_rejects_all_mutating_store_commands_and_allows_reads() {
     }
 
     // Confirmed `archive --query` in bare repo also rejects!
-    let (code, _, err) = invoke_cli_opts(
+    let (code, _, err) = invoke_cli_with(
         &bare,
-        &home,
         &["archive", "--query", "status:open"],
-        Some(b"yes\n"),
-        true,
+        CliOpts {
+            stdin_data: Some(b"yes\n"),
+            terminal_status_env: Some("0"),
+            ..CliOpts::styled_tty(&home, 80)
+        },
     );
     assert_eq!(code, 1, "confirmed bare archive --query must fail");
     assert!(
@@ -992,7 +963,7 @@ fn prospective_mutating_commands_bootstrap_tasks_checkout_so_piped_paths_exist()
     // 12a. `create`
     {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo(&tmp, "PRO", false);
+        let (repo, home) = init_tasks_repo_with(&tmp, "PRO", None, false);
         assert!(fs::symlink_metadata(repo.join("tasks")).is_err());
         let (code, out, err) = invoke_cli(&repo, &home, &["create", "First", "--body", "body"]);
         assert_eq!(code, 0, "prospective create failed: {err}");
@@ -1007,7 +978,7 @@ fn prospective_mutating_commands_bootstrap_tasks_checkout_so_piped_paths_exist()
 
     // Helper to create a prospective repo with PRO-1 already committed (and no tasks/ dir).
     let make_prospective_with_task = |tmp: &TempDir| -> (PathBuf, PathBuf) {
-        let (repo, home) = init_repo(tmp, "PRO", false);
+        let (repo, home) = init_tasks_repo_with(tmp, "PRO", None, false);
         let env = clean_env(&home);
         let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
         let mut store = TaskStore::open(&opened, &env).unwrap();
@@ -1209,7 +1180,7 @@ fn bare_in_dot_git_root_rejects_all_store_mutating_commands() {
 #[test]
 fn metadata_lock_uses_git_tasks_lock_filename() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo(&tmp, "LCK", true);
+    let (repo, home) = init_tasks_repo(&tmp, "LCK");
 
     let (code, _, err) = invoke_cli(&repo, &home, &["create", "Lock test", "--body", "Body"]);
     assert_eq!(code, 0, "create failed: {err}");
@@ -1235,7 +1206,7 @@ fn metadata_lock_uses_git_tasks_lock_filename() {
 #[test]
 fn move_tasks_rejects_duplicate_numbers_without_committing_or_desyncing() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo(&tmp, "DUP", true);
+    let (repo, home) = init_tasks_repo(&tmp, "DUP");
     let env = clean_env(&home);
     let sig = sig_env(1_700_000_010);
 
@@ -1295,7 +1266,7 @@ fn move_tasks_rejects_duplicate_numbers_without_committing_or_desyncing() {
 #[test]
 fn comment_refuses_to_clobber_uncommitted_edit_in_tasks_worktree() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo(&tmp, "CLOB", true);
+    let (repo, home) = init_tasks_repo(&tmp, "CLOB");
     let (code, _, err) = invoke_cli(&repo, &home, &["create", "Dirty edit", "--body", "Initial"]);
     assert_eq!(code, 0, "{err}");
 
