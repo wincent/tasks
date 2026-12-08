@@ -1,6 +1,6 @@
 # TASKS-369: Support file-to-directory and directory-to-file transitions in src/sparse_merge.rs
 
-Status: active
+Status: merged
 
 ## Description
 
