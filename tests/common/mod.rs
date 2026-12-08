@@ -501,10 +501,10 @@ pub fn is_root() -> bool {
 /// Return `true` if `FD_CLOEXEC` is set on `fd`.
 ///
 /// Panics if `fcntl(F_GETFD)` fails (for example, if `fd` is not open).
-pub fn fd_has_cloexec(fd: &impl AsRawFd) -> bool {
-    let raw = fd.as_raw_fd();
-    // SAFETY: `libc::fcntl(F_GETFD)` takes no pointer arguments and safely
-    // returns `-1` (`EBADF`) if `raw` is not an open descriptor.
+pub fn fd_has_cloexec(fd: &impl AsFd) -> bool {
+    let raw = fd.as_fd().as_raw_fd();
+    // SAFETY: `fd` is a live `AsFd` handle and `libc::fcntl(F_GETFD)` takes no
+    // pointer arguments.
     let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
     assert!(
         flags >= 0,
@@ -552,16 +552,8 @@ impl PidGuard {
         Self(Vec::new())
     }
 
-    pub fn with_pids(pids: impl IntoIterator<Item = libc::pid_t>) -> Self {
-        Self(pids.into_iter().collect())
-    }
-
     pub fn push(&mut self, pid: libc::pid_t) {
         self.0.push(pid);
-    }
-
-    pub fn extend(&mut self, pids: impl IntoIterator<Item = libc::pid_t>) {
-        self.0.extend(pids);
     }
 
     pub fn pids(&self) -> &[libc::pid_t] {
@@ -598,10 +590,6 @@ impl ProcessGroupGuard {
 
     pub fn extend(&mut self, pids: impl IntoIterator<Item = libc::pid_t>) {
         self.0.extend(pids);
-    }
-
-    pub fn pids(&self) -> &[libc::pid_t] {
-        &self.0
     }
 }
 

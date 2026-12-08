@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -828,7 +828,7 @@ pub fn watch_status_interactive(
         None,
         SystemTime::now,
         || {
-            let cols = terminal::columns_fd(libc::STDOUT_FILENO);
+            let cols = terminal::columns_fd(io::stdout().as_fd());
             if cols > 0 { cols } else { presentation.columns }
         },
         |wait| signals.wait(wait),

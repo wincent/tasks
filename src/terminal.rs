@@ -1,6 +1,7 @@
 use std::io::Write;
+use std::os::fd::BorrowedFd;
 
-pub fn columns_fd(fd: i32) -> usize {
+pub fn columns_fd(fd: BorrowedFd<'_>) -> usize {
     crate::sys::terminal_columns_fd(fd)
 }
 
@@ -1222,5 +1223,22 @@ mod tests {
             .write_task_result(&mut res, "Created", "EXAMPLE-1", "Task title", "/abs/path")
             .unwrap();
         assert_eq!(String::from_utf8(res).unwrap(), "/abs/path\n");
+    }
+
+    #[test]
+    fn columns_fd_queries_pty_width_and_returns_zero_for_non_tty() {
+        use std::os::fd::AsFd as _;
+
+        let (_master, slave) = crate::test_common::open_pty(crate::test_common::PtyOptions {
+            size: Some(crate::test_common::PtySize {
+                rows: 24,
+                cols: 113,
+            }),
+            disable_onlcr: false,
+        });
+        assert_eq!(columns_fd(slave.as_fd()), 113);
+
+        let (pipe_r, _pipe_w) = std::io::pipe().expect("pipe");
+        assert_eq!(columns_fd(pipe_r.as_fd()), 0);
     }
 }

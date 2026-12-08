@@ -671,7 +671,7 @@ fn launch_parallel_runs_inner(
             Some(launched_scope),
             SystemTime::now,
             || {
-                let cols = terminal::columns_fd(libc::STDOUT_FILENO);
+                let cols = terminal::columns_fd(io::stdout().as_fd());
                 if cols > 0 { cols } else { cols_fallback }
             },
             |dur| match signals {

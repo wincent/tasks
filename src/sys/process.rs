@@ -219,18 +219,21 @@ pub(crate) fn configure_new_session(cmd: &mut Command) {
     }
 }
 
-/// Configure a detached child command to start a new session (`setsid`), clear
-/// `FD_CLOEXEC` on `inherit_fd` so it is inherited across `exec`, and reset
-/// child signals to default dispositions.
+/// Spawn a detached child command configured to start a new session
+/// (`setsid`), clear `FD_CLOEXEC` on `inherit_fd` so it is inherited across
+/// `exec`, and reset child signals to default dispositions, then close the
+/// caller's handle once `spawn` returns.
 ///
-/// The caller must keep the descriptor backing `inherit_fd` open until
-/// `cmd.spawn()` returns.
-pub(crate) fn configure_detached_child(cmd: &mut Command, inherit_fd: &impl AsFd) {
+/// Taking both `cmd` and `inherit_fd` by value guarantees `inherit_fd` remains
+/// open across `fork`/`exec`, cannot be observed by a later reuse of `cmd`,
+/// and is closed in the parent immediately after spawning.
+pub(crate) fn spawn_detached_child<T: AsFd>(mut cmd: Command, inherit_fd: T) -> io::Result<Child> {
     let raw_fd = inherit_fd.as_fd().as_raw_fd();
     // SAFETY: Runs in the forked child before `execve` and only invokes
     // async-signal-safe libc calls (`setsid`, `fcntl`, and
     // `reset_child_signals`). `fcntl(F_GETFD/F_SETFD)` takes no pointer
-    // arguments.
+    // arguments, and `inherit_fd` stays owned and open in the parent until
+    // after `cmd.spawn()` returns.
     unsafe {
         cmd.pre_exec(move || {
             if libc::setsid() == -1 {
@@ -247,6 +250,9 @@ pub(crate) fn configure_detached_child(cmd: &mut Command, inherit_fd: &impl AsFd
             Ok(())
         });
     }
+    let res = cmd.spawn();
+    drop(inherit_fd);
+    res
 }
 
 /// Wait until direct child `child_pid` exits without reaping it (`WNOWAIT`), so
@@ -688,5 +694,56 @@ mod tests {
             closed_err.contains("invalid readiness descriptor"),
             "expected closed fd error, got {closed_err:?}"
         );
+    }
+
+    #[test]
+    fn spawn_detached_child_inherits_fd_starts_session_and_drops_parent_handle() {
+        use std::io::{BufRead as _, BufReader, Read as _};
+
+        // 1. Child inherits `write_pipe` across `exec`, runs in its own
+        //    session/process group, and parent's copy is closed immediately on
+        //    spawn so `read_pipe` reaches EOF as soon as the child exits.
+        let (mut read_pipe, write_pipe) = io::pipe().expect("readiness pipe");
+        let (gate_r, gate_w) = io::pipe().expect("gate pipe");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "echo started; read _ || true"])
+            .stdin(Stdio::from(gate_r))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let mut child = spawn_detached_child(cmd, write_pipe).expect("spawn detached child");
+        let mut stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("read started line");
+        assert_eq!(line, "started\n");
+
+        assert!(
+            process_group_alive(child.id()),
+            "detached child should be leader of its own process group"
+        );
+        assert!(
+            !poll_fd_ready(read_pipe.as_fd(), Some(Duration::from_millis(20))),
+            "child must hold inherited write end open across exec"
+        );
+
+        drop(gate_w);
+        let status = child.wait().expect("wait detached child");
+        assert!(status.success());
+
+        let mut buf = Vec::new();
+        read_pipe
+            .read_to_end(&mut buf)
+            .expect("read EOF after child exit");
+        assert!(buf.is_empty());
+
+        // 2. Spawn failure still drops `inherit_fd` so the read end hits EOF.
+        let (mut err_read, err_write) = io::pipe().expect("error pipe");
+        let bad_cmd = Command::new("/nonexistent/tasks-detached-child-binary");
+        assert!(spawn_detached_child(bad_cmd, err_write).is_err());
+        let mut err_buf = Vec::new();
+        err_read
+            .read_to_end(&mut err_buf)
+            .expect("read EOF after failed spawn");
+        assert!(err_buf.is_empty());
     }
 }

@@ -4,6 +4,7 @@ pub mod workflow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -116,12 +117,12 @@ impl<'a> CliContext<'a> {
         let no_color = std::env::var_os("NO_COLOR").map(|v| v.to_string_lossy().into_owned());
         let terminal_status_env = std::env::var("TASKS_TERMINAL_STATUS").ok();
         let stdout_columns = if stdout_is_tty {
-            terminal::columns_fd(libc::STDOUT_FILENO)
+            terminal::columns_fd(io::stdout().as_fd())
         } else {
             0
         };
         let stderr_columns = if stderr_is_tty {
-            terminal::columns_fd(libc::STDERR_FILENO)
+            terminal::columns_fd(io::stderr().as_fd())
         } else {
             0
         };

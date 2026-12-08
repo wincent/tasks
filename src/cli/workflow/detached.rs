@@ -370,14 +370,11 @@ fn start_detached_worker_with_exe(
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::null());
 
-    sys::configure_detached_child(&mut cmd, &write_pipe);
-
-    let mut child = cmd.spawn().map_err(|e| DetachedStartError::Failed {
-        code: 1,
-        message: format!("spawn background task runner: {e}"),
-    })?;
-    // Close parent's write end so EOF is observed if the child exits early.
-    drop(write_pipe);
+    let mut child =
+        sys::spawn_detached_child(cmd, write_pipe).map_err(|e| DetachedStartError::Failed {
+            code: 1,
+            message: format!("spawn background task runner: {e}"),
+        })?;
 
     const MAX_READY_BYTES: usize = 64 * 1024;
     let mut data = Vec::new();

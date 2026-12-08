@@ -9,6 +9,7 @@ pub(crate) mod fs;
 pub(crate) mod process;
 pub(crate) mod signal;
 
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::Once;
 
 pub(crate) use fs::{
@@ -18,10 +19,9 @@ pub(crate) use fs::{
 };
 pub use process::adopt_inherited_fd;
 pub(crate) use process::{
-    DirectExecConfig, PreparedExec, configure_detached_child, configure_new_session,
-    configure_reset_child_signals, is_executable_access, poll_fd_ready, poll_readable,
-    process_group_alive, redirect_stderr_to, signal_pid, signal_process_group, spawn_direct_execve,
-    wait_child_nowait,
+    DirectExecConfig, PreparedExec, configure_new_session, configure_reset_child_signals,
+    is_executable_access, poll_fd_ready, poll_readable, process_group_alive, redirect_stderr_to,
+    signal_pid, signal_process_group, spawn_detached_child, spawn_direct_execve, wait_child_nowait,
 };
 #[cfg(test)]
 pub(crate) use signal::SIGNAL_TEST_LOCK;
@@ -29,14 +29,15 @@ pub(crate) use signal::{InteractiveSignalGuard, WatchSignals, reraise_signal};
 
 /// Query the terminal column width of `fd` via `ioctl(TIOCGWINSZ)`.
 /// Returns `0` if `fd` is not a TTY or the query fails.
-pub(crate) fn terminal_columns_fd(fd: i32) -> usize {
+pub(crate) fn terminal_columns_fd(fd: BorrowedFd<'_>) -> usize {
     // SAFETY: `libc::winsize` is a plain C struct of integers where an
     // all-zero bit pattern is valid.
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    // SAFETY: `&mut ws` is a valid, aligned writable `libc::winsize` buffer
-    // for `TIOCGWINSZ`; if `fd` is closed or not a TTY, `ioctl` returns `-1`
-    // without modifying the result and `terminal_columns_fd` returns `0`.
-    let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
+    // SAFETY: `fd` is a live `BorrowedFd<'_>` valid for the duration of this
+    // call, and `&mut ws` is a valid, aligned writable `libc::winsize` buffer
+    // for `TIOCGWINSZ`; if `fd` is not a TTY, `ioctl` returns `-1` without
+    // modifying the result and `terminal_columns_fd` returns `0`.
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) };
     if rc == 0 { ws.ws_col as usize } else { 0 }
 }
 
