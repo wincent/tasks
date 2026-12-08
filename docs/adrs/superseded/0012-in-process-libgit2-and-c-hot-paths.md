@@ -2,7 +2,7 @@
 
 ## Status
 
-Superseded by [ADR-0013](0013-rust-and-gitoxide-port.md). Kept for historical context on the former Go + cgo + libgit2 architecture.
+Superseded by [ADR-0013](../0013-rust-and-gitoxide-port.md). Kept for historical context on the former Go + cgo + libgit2 architecture.
 
 ## Context
 
@@ -16,9 +16,9 @@ Keep Git operations in-process via libgit2, isolate tight per-entry loops in sin
 
 ### In-process libgit2 with Go orchestration and C hot paths
 
-- Use shared libgit2 1.9.x as the core Git engine ([ADR-0005](0005-minimize-dependency-footprint.md)), keeping command orchestration, policy checks, and error semantics in Go.
+- Use shared libgit2 1.9.x as the core Git engine ([ADR-0005](../0005-minimize-dependency-footprint.md)), keeping command orchestration, policy checks, and error semantics in Go.
 - When profiling shows an O(N) per-entry cgo loop is a material bottleneck, move the tight loop into a focused C helper that crosses cgo once and returns or accepts contiguous packed byte/struct slabs (for example, `task_write_tree` for tree construction, `task_history_paths` for raw-ODB tree diffing and subtree deduplication, `HistoryRecords` for batched tree lookups, and `task_sparse_walk` / `task_copy_index` for sparse-aware merge scans).
-- Avoid speculative C rewrites: keep low-frequency and complex policy code in Go unless profiling shows a material, user-visible bottleneck (see also [ADR-0006](0006-periodic-technical-debt-sweeps.md)), and preserve exact libgit2 error codes, merge precedence, and validation behavior. Do not add new C hot paths or custom binary parsers for single-digit millisecond wins, minor allocation reductions, or cold/fallback paths.
+- Avoid speculative C rewrites: keep low-frequency and complex policy code in Go unless profiling shows a material, user-visible bottleneck (see also [ADR-0006](../0006-periodic-technical-debt-sweeps.md)), and preserve exact libgit2 error codes, merge precedence, and validation behavior. Do not add new C hot paths or custom binary parsers for single-digit millisecond wins, minor allocation reductions, or cold/fallback paths.
 
 ### Witness-validated configuration caching and pure-ODB fast paths
 
@@ -29,7 +29,7 @@ Keep Git operations in-process via libgit2, isolate tight per-entry loops in sin
 
 ### cgo safety and platform isolation
 
-- Bounds-check all native-to-Go byte copies via `copyNativeBytes` rather than `C.GoBytes` ([ADR-0008](0008-security-trust-boundaries.md)), and verify cgo-boundary changes with both `-race` and `GOEXPERIMENT=cgocheck2`.
+- Bounds-check all native-to-Go byte copies via `copyNativeBytes` rather than `C.GoBytes` ([ADR-0008](../0008-security-trust-boundaries.md)), and verify cgo-boundary changes with both `-race` and `GOEXPERIMENT=cgocheck2`.
 - Isolate platform-specific C library hazards cleanly behind OS-guarded C wrappers rather than weakening concurrency in Go. For example, on macOS (`__APPLE__`), serialize `iconv_open` and `iconv_close` behind a static `pthread_mutex_t` (leaving `iconv` and `iconvctl` unlocked) to avoid the macOS 14+ Citrus `libiconv` `pthread_rwlock_t` lost-wakeup deadlock triggered by Go's `SIGURG` async preemption and `SIGCHLD` signals during concurrent conversions.
 
 ## Consequences
