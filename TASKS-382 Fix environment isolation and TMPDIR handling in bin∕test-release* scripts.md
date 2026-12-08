@@ -1,6 +1,6 @@
 # TASKS-382: Fix environment isolation and TMPDIR handling in bin/test-release* scripts
 
-Status: active
+Status: merged
 
 ## Description
 
