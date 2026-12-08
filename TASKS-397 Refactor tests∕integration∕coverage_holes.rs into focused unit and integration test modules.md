@@ -1,6 +1,6 @@
 # TASKS-397: Refactor tests/integration/coverage_holes.rs into focused unit and integration test modules
 
-Status: blocked
+Status: merged
 
 ## Description
 
