@@ -10,12 +10,12 @@ Because `tasks` integrates `gix` ([ADR-0013](0013-rust-and-gitoxide-port.md)), G
 
 ## Decision
 
-Standardize the test suite (`tests/*.rs`) around strict environment and config isolation, injectable seams, in-process fixtures where practical, real `git` interoperability oracles, and parallel-safe `cargo test` execution.
+Standardize the integration test suite—consolidated into `tests/integration.rs` (aggregating `tests/integration/*.rs` with shared safe fixtures in `tests/fixtures/mod.rs` and low-level POSIX harness helpers in `tests/common/mod.rs`), plus the standalone single-test binary `tests/state_bare_relative_paths.rs` for process-CWD-mutating tests—around strict environment and config isolation, injectable seams, in-process fixtures where practical, real `git` interoperability oracles, and parallel-safe `cargo test` execution.
 
 ### Isolate host environment and Git configuration
 
 - Pass explicit `DiscoveryEnv`, `SignatureEnv`, and `CliContext` values into tests rather than mutating process-global environment variables (`std::env::set_var`), so every test runs safely in parallel under `cargo test` without inheriting personal dotfiles, host `safe.directory`, or `GIT_CONFIG_*` overrides.
-- Set `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, and remove `GIT_DIR`/`GIT_WORK_TREE`/`GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_COUNT` on every `git` fixture subprocess.
+- Centralize subprocess environment scrubbing in `tests/fixtures/mod.rs` (for integration tests) and `test_git` in `src/lib.rs` (for unit tests): set isolated `HOME`/`XDG_CONFIG_HOME`, `GIT_CONFIG_NOSYSTEM=1`, and `GIT_CONFIG_GLOBAL=/dev/null`, and remove host Git, terminal, and editor overrides (including `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, and—for `tasks` subprocesses—`VISUAL`/`EDITOR`) on every fixture subprocess.
 - Use injectable `OpenHooks` (`owner_check`, `before_open`) to deterministically test foreign-owned repositories and discovery-to-open swap races without requiring root privileges or timing sleeps.
 
 ### Prefer deterministic synchronization and in-process plumbing
@@ -26,6 +26,6 @@ Standardize the test suite (`tests/*.rs`) around strict environment and config i
 
 ## Consequences
 
-The full integration suite (`bin/test`) executes in seconds across all `tests/*.rs` suites with zero process-global env mutation, zero reliance on host Git configuration, and full compatibility with restricted sandboxes and CI.
+The full test suite (`bin/test`) executes in seconds across unit tests, the consolidated `tests/integration.rs` binary (`tests/integration/*.rs` with `tests/fixtures/mod.rs`), and standalone `tests/state_bare_relative_paths.rs` with zero process-global env mutation, zero reliance on host Git configuration, and full compatibility with restricted sandboxes and CI.
 
 The trade-offs are plumbing explicit `DiscoveryEnv`, `SignatureEnv`, and `CliContext` structs through entrypoints and maintaining injectable hooks for ownership and swap-race testing.

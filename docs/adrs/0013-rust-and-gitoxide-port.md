@@ -16,7 +16,7 @@ Implement `tasks` in Rust (edition 2024) backed by `gitoxide` (`gix`), shipping 
 
 ### Replace libgit2 and C hot paths with `gix`
 
-- Use `gix` with `default-features = false` and only the features `tasks` requires (`sha1`, `sha256`, `basic`, `merge`, `worktree-mutation`, `excludes`, `attributes`, `status`, `encoding-western`, `encoding-legacy`, `encoding-asian`).
+- Use `gix` with `default-features = false` and only the features `tasks` requires (`sha1`, `sha256`, `basic`, `merge`, `excludes`, `attributes`, `status`, `encoding-legacy`, `encoding-asian`).
 - Replace the C hot-path layer ([ADR-0012](0012-in-process-libgit2-and-c-hot-paths.md)) with ordinary in-process Rust using `gix` plumbing (`TreeRefIter`, `enable_object_memory()`, `gix::worktree::sparse::apply_patterns`, `gix_filter::Pipeline`, `gix_merge::tree`, `gix_ref` transactions, and `gix_object::Commit`).
 - Replace custom `working-tree-encoding` and macOS `iconv` locking with `gix-filter` and `gix-encoding` (pure-Rust Git/`iconv` mappings), explicitly setting `UnknownEncoding::Fail` so unknown encodings fail closed.
 
@@ -34,4 +34,4 @@ Implement `tasks` in Rust (edition 2024) backed by `gitoxide` (`gix`), shipping 
 
 `tasks` builds and distributes as a self-contained binary (~7 MB stripped) requiring only standard OS system libraries (`libSystem` on macOS, `libc` on Linux), with zero cgo/C code and faster cold-start CLI execution. Release packaging no longer needs `libgit2-dev`, `pkg-config`, or Homebrew `libgit2`.
 
-The trade-offs are accepting a statically linked Cargo crate graph (~125 host crates, dominated by 53 `gix-*` workspace crates), absorbing upstream pre-1.0 `gix` API churn when upgrading for security or bug fixes, waiting on upstream `gix` for reftable reference storage (`gix` 0.91.0 hardcodes `gix_ref::file::Store`), and maintaining explicit Rust wrappers where `gix` defaults are more permissive than `tasks`'s ADR-0008 trust boundaries.
+The trade-offs are accepting a statically linked Cargo crate graph (~117 host dependency crates, dominated by 52 `gix`/`gix-*` workspace crates; 110 runtime crates excluding proc-macros), absorbing upstream pre-1.0 `gix` API churn when upgrading for security or bug fixes, waiting on upstream `gix` for reftable reference storage (`gix` 0.91.0 hardcodes `gix_ref::file::Store`), and maintaining explicit Rust wrappers where `gix` defaults are more permissive than `tasks`'s ADR-0008 trust boundaries.

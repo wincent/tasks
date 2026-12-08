@@ -25,7 +25,7 @@ Treat `unsafe` Rust as a narrowly scoped, compiler-enforced FFI boundary for POS
 
 Permit `unsafe` only for direct POSIX/`libc` FFI where `std` provides no safe equivalent at our MSRV (`1.100.1`) and adding a wrapper crate is unjustified under [ADR-0005](0005-minimize-dependency-footprint.md) and [ADR-0013](0013-rust-and-gitoxide-port.md):
 
-- Directory-FD `*at` syscalls required for symlink- and TOCTOU-safe filesystem operations ([ADR-0008](0008-security-trust-boundaries.md)): `openat`, `mkdirat`, `fstatat`, `unlinkat`, and `symlinkat`.
+- Directory-FD `*at` syscalls and directory-FD iteration required for symlink- and TOCTOU-safe filesystem operations ([ADR-0008](0008-security-trust-boundaries.md)): `openat`, `mkdirat`, `fstatat`, `readlinkat`, `unlinkat`, `symlinkat`, and `fdopendir`/`readdir`/`rewinddir`/`closedir`.
 - Process, session, signal, and terminal control: `setsid`, `CommandExt::pre_exec`, direct `execve` (via `PreparedExec` to preserve `ENOEXEC` without `execvp`'s `/bin/sh` fallback), `waitid` (`WNOWAIT`), `poll`, `kill`, `sigaction`, `sigprocmask`, `pthread_sigmask`, `raise`, `ioctl` (`TIOCGWINSZ`), and `dup2` where exact descriptor targeting cannot be expressed through `File::try_clone` or `Stdio`.
 - Miscellaneous POSIX queries and descriptor flags without safe `std` wrappers: `geteuid`, `access`, `fstat` (for validating an unowned raw descriptor before adoption), and `fcntl` (such as `O_NONBLOCK`, `F_GETFL`, and `FD_CLOEXEC` updates on existing descriptors).
 - Local timezone offset lookup: `localtime_r` and one-time `tzset` initialization (serialized via `std::sync::Once`).
@@ -35,7 +35,7 @@ Permit `unsafe` only for direct POSIX/`libc` FFI where `std` provides no safe eq
 
 - Isolate all production POSIX/`libc` FFI implementations inside the dedicated internal `src/sys` module (`src/sys/mod.rs`, `src/sys/fs.rs`, `src/sys/process.rs`, and `src/sys/signal.rs`), exposing small, safe, RAII-backed `pub(crate)` wrappers to the rest of the crate.
 - Enforce the production boundary at compile time with crate-wide `#![deny(unsafe_code)]` in both `src/lib.rs` and `src/main.rs`, restricting module-level `#[allow(unsafe_code)]` strictly to `pub(crate) mod sys` and `#[cfg(test)] pub(crate) mod test_common` (which maps to `tests/common/mod.rs`). The sole `unsafe` call site outside `src/sys` is the single documented `#[allow(unsafe_code)]` invocation of `unsafe fn tasks::cli::adopt_inherited_ready_fd` (re-exported from `sys::adopt_inherited_fd`) at process startup in `src/main.rs`, which adopts the numeric `--ready-fd` inherited across `exec` from the parent launcher before opening any other descriptors and passes the owned `std::fs::File` into `CliContext::detached_ready_file`; safe `pub fn tasks::cli::run_cli` never adopts raw numeric descriptors.
-- Isolate all integration-test `unsafe` code exclusively in `tests/common/mod.rs`, enforced via `#![deny(unsafe_code)]` in every integration test file under `tests/` (with `#[allow(unsafe_code)]` allowed only on `mod common;` where those shared helpers are imported).
+- Isolate all integration-test `unsafe` code exclusively in `tests/common/mod.rs`, enforced via `#![deny(unsafe_code)]` at every integration crate root (`tests/integration.rs`, governing all `tests/integration/*.rs` submodules, and standalone `tests/state_bare_relative_paths.rs`) and in `tests/fixtures/mod.rs` (with `#[allow(unsafe_code)]` allowed only on `mod common;` in `tests/integration.rs`).
 
 ### Mandatory discipline for every `unsafe` site
 
