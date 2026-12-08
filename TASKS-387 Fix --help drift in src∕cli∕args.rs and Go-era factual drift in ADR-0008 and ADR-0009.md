@@ -1,6 +1,6 @@
 # TASKS-387: Fix --help drift in src/cli/args.rs and Go-era factual drift in ADR-0008 and ADR-0009
 
-Status: active
+Status: merged
 
 ## Description
 
