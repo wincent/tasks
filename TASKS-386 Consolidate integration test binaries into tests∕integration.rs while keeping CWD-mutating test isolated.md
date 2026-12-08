@@ -1,6 +1,6 @@
 # TASKS-386: Consolidate integration test binaries into tests/integration.rs while keeping CWD-mutating test isolated
 
-Status: active
+Status: merged
 
 ## Description
 
