@@ -1,6 +1,6 @@
 # TASKS-371: Handle core.symlinks = false in src/sparse_merge.rs and src/worktrees.rs
 
-Status: active
+Status: merged
 
 ## Description
 
