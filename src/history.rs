@@ -405,6 +405,58 @@ pub fn history_record(
     }
 }
 
+struct DecodedTreeEntry {
+    entry: TreeEntry,
+    /// Original raw filename bytes when `entry.invalid_utf8` is true, so binary
+    /// search compares against the exact Git tree sort key without allocating
+    /// in the common valid-UTF-8 case.
+    raw_name: Option<Box<[u8]>>,
+}
+
+impl DecodedTreeEntry {
+    fn raw_name(&self) -> &[u8] {
+        self.raw_name
+            .as_deref()
+            .unwrap_or(self.entry.name.as_bytes())
+    }
+
+    fn is_tree(&self) -> bool {
+        self.entry.mode == 0o040000
+    }
+}
+
+fn scan_entries(
+    entries: &[DecodedTreeEntry],
+    prefix: &str,
+    found: &mut Option<TreeEntry>,
+    err: &mut Option<String>,
+) {
+    debug_assert!(!prefix.contains('/') && !prefix.contains('\0'));
+    let prefix_bytes = prefix.as_bytes();
+    let prefix_bstr = prefix_bytes.as_bstr();
+    let start = entries.partition_point(|e| {
+        cmp_tree_entries(e.raw_name().as_bstr(), e.is_tree(), prefix_bstr, false)
+            == std::cmp::Ordering::Less
+    });
+    for e in &entries[start..] {
+        if !e.raw_name().starts_with(prefix_bytes) {
+            break;
+        }
+        if !matches_ticket_filename(&e.entry.name, prefix) {
+            continue;
+        }
+        if found.is_some() {
+            *err = Some("ambiguous committed record".to_string());
+            return;
+        }
+        if e.entry.mode != 0o100644 && e.entry.mode != 0o100755 {
+            *err = Some("not a regular committed record".to_string());
+            return;
+        }
+        *found = Some(e.entry.clone());
+    }
+}
+
 /// Batch version of `history_record`, caching decoded bucket trees across requests.
 pub fn history_records(
     opened: &OpenedRepository,
@@ -412,7 +464,8 @@ pub fn history_records(
     requests: &[HistoryRecordRequest],
 ) -> Result<Vec<HistoryRecordResult>, String> {
     let root_entries = decode_tree_entries(opened, root_tree_id)?;
-    let mut bucket_cache: HashMap<String, Result<Option<Vec<TreeEntry>>, String>> = HashMap::new();
+    let mut bucket_cache: HashMap<String, Result<Option<Vec<DecodedTreeEntry>>, String>> =
+        HashMap::new();
     let mut results = Vec::with_capacity(requests.len());
 
     for req in requests {
@@ -425,28 +478,6 @@ pub fn history_records(
         }
         let mut found: Option<TreeEntry> = None;
         let mut err: Option<String> = None;
-
-        fn scan_entries(
-            entries: &[TreeEntry],
-            prefix: &str,
-            found: &mut Option<TreeEntry>,
-            err: &mut Option<String>,
-        ) {
-            for e in entries {
-                if !matches_ticket_filename(&e.name, prefix) {
-                    continue;
-                }
-                if found.is_some() {
-                    *err = Some("ambiguous committed record".to_string());
-                    return;
-                }
-                if e.mode != 0o100644 && e.mode != 0o100755 {
-                    *err = Some("not a regular committed record".to_string());
-                    return;
-                }
-                *found = Some(e.clone());
-            }
-        }
 
         scan_entries(&root_entries, &req.prefix, &mut found, &mut err);
         if err.is_none() && !req.bucket.is_empty() {
@@ -540,12 +571,15 @@ pub fn tree_ticket_entries(
 fn decode_tree_entries(
     opened: &OpenedRepository,
     tree_id: gix::ObjectId,
-) -> Result<Vec<TreeEntry>, String> {
+) -> Result<Vec<DecodedTreeEntry>, String> {
     let raw = load_raw_tree(opened, tree_id)?;
     let mut entries = Vec::new();
     for e in TreeRefIter::from_bytes(&raw, opened.repo.object_hash()) {
         let e = e.map_err(|err| format!("parse tree: {err}"))?;
-        entries.push(raw_to_entry(e));
+        let raw_bytes = e.filename.as_bytes();
+        let entry = raw_to_entry(e);
+        let raw_name = entry.invalid_utf8.then(|| raw_bytes.into());
+        entries.push(DecodedTreeEntry { entry, raw_name });
     }
     Ok(entries)
 }
@@ -593,7 +627,7 @@ fn resolve_bucket_tree(
     opened: &OpenedRepository,
     root_tree_id: gix::ObjectId,
     bucket: &str,
-) -> Result<Option<Vec<TreeEntry>>, String> {
+) -> Result<Option<Vec<DecodedTreeEntry>>, String> {
     match resolve_bucket_tree_id(opened, root_tree_id, bucket)? {
         Some(id) => Ok(Some(decode_tree_entries(opened, id)?)),
         None => Ok(None),
@@ -676,5 +710,396 @@ pub fn scan_topic_blobs(opened: &OpenedRepository, ids: &[gix::ObjectId]) -> Top
         matches,
         failed_index: None,
         failed_err: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_oid(byte: u8) -> gix::ObjectId {
+        gix::ObjectId::from_bytes_or_panic(&[byte; 20])
+    }
+
+    fn decoded_entry(raw_name: &[u8], mode: u32, id_byte: u8) -> DecodedTreeEntry {
+        let (name, invalid_utf8, stored_raw) = match std::str::from_utf8(raw_name) {
+            Ok(s) => (s.to_owned(), false, None),
+            Err(_) => (
+                raw_name.as_bstr().to_str_lossy().into_owned(),
+                true,
+                Some(raw_name.into()),
+            ),
+        };
+        DecodedTreeEntry {
+            entry: TreeEntry {
+                name,
+                id: dummy_oid(id_byte),
+                mode,
+                invalid_utf8,
+            },
+            raw_name: stored_raw,
+        }
+    }
+
+    fn sort_git_tree_order(entries: &mut [DecodedTreeEntry]) {
+        entries.sort_by(|a, b| {
+            cmp_tree_entries(
+                a.raw_name().as_bstr(),
+                a.is_tree(),
+                b.raw_name().as_bstr(),
+                b.is_tree(),
+            )
+        });
+    }
+
+    fn linear_scan_reference(
+        entries: &[DecodedTreeEntry],
+        prefix: &str,
+    ) -> (Option<TreeEntry>, Option<String>) {
+        let mut found: Option<TreeEntry> = None;
+        let mut err: Option<String> = None;
+        for e in entries {
+            if !e.raw_name().starts_with(prefix.as_bytes())
+                || !matches_ticket_filename(&e.entry.name, prefix)
+            {
+                continue;
+            }
+            if found.is_some() {
+                err = Some("ambiguous committed record".to_string());
+                break;
+            }
+            if e.entry.mode != 0o100644 && e.entry.mode != 0o100755 {
+                err = Some("not a regular committed record".to_string());
+                break;
+            }
+            found = Some(e.entry.clone());
+        }
+        (if err.is_some() { None } else { found }, err)
+    }
+
+    fn run_scan(entries: &[DecodedTreeEntry], prefix: &str) -> (Option<TreeEntry>, Option<String>) {
+        let mut found = None;
+        let mut err = None;
+        scan_entries(entries, prefix, &mut found, &mut err);
+        (if err.is_some() { None } else { found }, err)
+    }
+
+    #[test]
+    fn scan_entries_handles_shared_file_and_directory_prefixes() {
+        // Includes `foo-1` (file), `foo-1.md` (file, too short for `foo-1`),
+        // `foo-1/` (directory), `foo-10.md` (file after `foo-1/`),
+        // `foo/` (directory sorting AFTER `foo-*` because `'/' > '-'`), and `foo0.md`.
+        let mut entries = vec![
+            decoded_entry(b"foo", 0o040000, 1),
+            decoded_entry(b"foo-1", 0o100644, 2),
+            decoded_entry(b"foo-1.md", 0o100644, 3),
+            decoded_entry(b"foo-1", 0o040000, 4),
+            decoded_entry(b"foo-10.md", 0o100644, 5),
+            decoded_entry(b"foo0.md", 0o100644, 6),
+        ];
+        sort_git_tree_order(&mut entries);
+
+        // Verify Git tree sort order places `foo-1/` between `foo-1.md` and `foo-10.md`,
+        // and places `foo/` after `foo-10.md` (because `'-' < '.' < '/' < '0'`).
+        let ordered: Vec<(&str, bool)> = entries
+            .iter()
+            .map(|e| (e.entry.name.as_str(), e.is_tree()))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                ("foo-1", false),
+                ("foo-1.md", false),
+                ("foo-1", true),
+                ("foo-10.md", false),
+                ("foo", true),
+                ("foo0.md", false),
+            ]
+        );
+
+        // Prefix `foo-1` skips `foo-1` (no `.md`), skips `foo-1.md` (empty title),
+        // crosses over `foo-1/` directory, and matches `foo-10.md`.
+        let (found, err) = run_scan(&entries, "foo-1");
+        assert_eq!(err, None);
+        assert_eq!(found.as_ref().map(|e| e.name.as_str()), Some("foo-10.md"));
+
+        // Prefix `foo-1 ` finds nothing even though `foo-1` file, `foo-1.md`, `foo-1/`,
+        // and `foo/` surround it.
+        let (found, err) = run_scan(&entries, "foo-1 ");
+        assert_eq!(err, None);
+        assert_eq!(found, None);
+
+        // Prefix `foo` matches `foo-1.md`, crosses over `foo-1/` and `foo/`,
+        // and detects ambiguity with `foo-10.md`.
+        let (found, err) = run_scan(&entries, "foo");
+        assert_eq!(found, None);
+        assert_eq!(err.as_deref(), Some("ambiguous committed record"));
+
+        // Prefix `foo0` skips `foo/` (`'/' < '0'`) and does not match `foo0.md` (empty title).
+        let (found, err) = run_scan(&entries, "foo0");
+        assert_eq!(err, None);
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn scan_entries_reports_non_regular_matching_directory_and_symlink() {
+        let mut entries = vec![
+            decoded_entry(b"foo-1", 0o040000, 1),
+            decoded_entry(b"foo-1 title.md", 0o040000, 2),
+            decoded_entry(b"foo-2 link.md", 0o120000, 3),
+            decoded_entry(b"foo-3 exec.md", 0o100755, 4),
+        ];
+        sort_git_tree_order(&mut entries);
+
+        let (found, err) = run_scan(&entries, "foo-1 ");
+        assert_eq!(found, None);
+        assert_eq!(err.as_deref(), Some("not a regular committed record"));
+
+        let (found, err) = run_scan(&entries, "foo-2 ");
+        assert_eq!(found, None);
+        assert_eq!(err.as_deref(), Some("not a regular committed record"));
+
+        let (found, err) = run_scan(&entries, "foo-3 ");
+        assert_eq!(err, None);
+        assert_eq!(
+            found.as_ref().map(|e| (e.name.as_str(), e.mode)),
+            Some(("foo-3 exec.md", 0o100755))
+        );
+    }
+
+    #[test]
+    fn scan_entries_matches_linear_reference_across_diverse_entries_and_prefixes() {
+        let mut entries = vec![
+            decoded_entry(b"a", 0o100644, 1),
+            decoded_entry(b"a", 0o040000, 2),
+            decoded_entry(b"a.md", 0o100644, 3),
+            decoded_entry(b"foo", 0o100644, 4),
+            decoded_entry(b"foo", 0o040000, 5),
+            decoded_entry(b"foo-1", 0o100644, 6),
+            decoded_entry(b"foo-1", 0o040000, 7),
+            decoded_entry(b"foo-1 a.md", 0o100644, 8),
+            decoded_entry(b"foo-1.md", 0o100644, 9),
+            decoded_entry(b"foo-10.md", 0o100755, 10),
+            decoded_entry(b"foo-2 dup1.md", 0o100644, 11),
+            decoded_entry(b"foo-2 dup2.md", 0o100644, 12),
+            decoded_entry(b"foo-3 dir.md", 0o040000, 13),
+            decoded_entry(b"foo-4 sym.md", 0o120000, 14),
+            decoded_entry(b"foo0a.md", 0o100644, 15),
+            decoded_entry(b"TASKS-1 \xff.md", 0o100644, 16),
+            decoded_entry(b"\x80bad.md", 0o100644, 17),
+            decoded_entry("é-1 title.md".as_bytes(), 0o100644, 18),
+            decoded_entry(b"\xfftail.md", 0o100644, 19),
+        ];
+        sort_git_tree_order(&mut entries);
+
+        let prefixes = [
+            "", "0", "TASKS-1 ", "TASKS-2 ", "a", "a.", "b", "foo", "foo-", "foo-1", "foo-1 ",
+            "foo-1.", "foo-10", "foo-2 ", "foo-3 ", "foo-4 ", "foo-9 ", "foo0", "foo0a", "zzz",
+            "é-1 ",
+        ];
+
+        for prefix in prefixes {
+            assert_eq!(
+                run_scan(&entries, prefix),
+                linear_scan_reference(&entries, prefix),
+                "mismatch for prefix {prefix:?}"
+            );
+        }
+
+        // Empty slice edge case.
+        assert_eq!(run_scan(&[], "foo-1 "), (None, None));
+        assert_eq!(run_scan(&[], ""), (None, None));
+    }
+
+    #[test]
+    fn history_records_binary_search_end_to_end_with_git_trees() {
+        use std::path::PathBuf;
+        use std::process::Command;
+
+        use crate::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+        use gix::objs::tree::Entry as TreeEntryObj;
+        use gix::prelude::Write as ObjWrite;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir(&repo_dir).unwrap();
+        let out = Command::new("git")
+            .current_dir(&repo_dir)
+            .args(["init", "-b", "main"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("git init");
+        assert!(out.status.success());
+
+        let env = DiscoveryEnv {
+            git_config_global: Some(PathBuf::from("/dev/null")),
+            git_config_nosystem: true,
+            ..DiscoveryEnv::default()
+        };
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+        let write_tree = |mut entries: Vec<TreeEntryObj>| -> gix::ObjectId {
+            entries.sort_by(|a, b| {
+                cmp_tree_entries(
+                    a.filename.as_bstr(),
+                    a.mode.is_tree(),
+                    b.filename.as_bstr(),
+                    b.mode.is_tree(),
+                )
+            });
+            let tree = gix::objs::Tree { entries };
+            let mut buf = Vec::new();
+            gix::objs::WriteTo::write_to(&tree, &mut buf).unwrap();
+            ObjWrite::write_buf(&opened.repo, gix::objs::Kind::Tree, &buf).unwrap()
+        };
+
+        let blob_a = opened.repo.write_blob(b"a\n").unwrap().detach();
+        let blob_b = opened.repo.write_blob(b"b\n").unwrap().detach();
+        let dummy_sub = write_tree(vec![TreeEntryObj {
+            mode: EntryKind::Blob.into(),
+            filename: "nested.txt".into(),
+            oid: blob_a,
+        }]);
+
+        let bucket_tree = write_tree(vec![
+            TreeEntryObj {
+                mode: EntryKind::Tree.into(),
+                filename: "foo-9".into(),
+                oid: dummy_sub,
+            },
+            TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: "foo-9.md".into(),
+                oid: blob_a,
+            },
+            TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: "foo-9 archived.md".into(),
+                oid: blob_b,
+            },
+        ]);
+        let archive_tree = write_tree(vec![TreeEntryObj {
+            mode: EntryKind::Tree.into(),
+            filename: "0000".into(),
+            oid: bucket_tree,
+        }]);
+
+        // Root tree exercises file/dir prefix collisions (`foo-1.md`, `foo-1/`,
+        // `foo-1 title.md`, `foo-10.md`, `foo/`), directory matching `.md`, and
+        // invalid UTF-8 sorting before a non-ASCII UTF-8 prefix (`é-1 `).
+        let root_tree = write_tree(vec![
+            TreeEntryObj {
+                mode: EntryKind::Tree.into(),
+                filename: "archive".into(),
+                oid: archive_tree,
+            },
+            TreeEntryObj {
+                mode: EntryKind::Tree.into(),
+                filename: "foo".into(),
+                oid: dummy_sub,
+            },
+            TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: "foo-1.md".into(),
+                oid: blob_a,
+            },
+            TreeEntryObj {
+                mode: EntryKind::Tree.into(),
+                filename: "foo-1".into(),
+                oid: dummy_sub,
+            },
+            TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: "foo-1 title.md".into(),
+                oid: blob_a,
+            },
+            TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: "foo-10.md".into(),
+                oid: blob_b,
+            },
+            TreeEntryObj {
+                mode: EntryKind::Tree.into(),
+                filename: "foo-2 dir.md".into(),
+                oid: dummy_sub,
+            },
+            TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: b"\x80invalid.md".as_slice().into(),
+                oid: blob_a,
+            },
+            TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: "é-1 utf8.md".into(),
+                oid: blob_b,
+            },
+        ]);
+
+        let results = history_records(
+            &opened,
+            root_tree,
+            &[
+                HistoryRecordRequest {
+                    bucket: "archive/0000".into(),
+                    prefix: "foo-1 ".into(),
+                },
+                HistoryRecordRequest {
+                    bucket: "archive/0000".into(),
+                    prefix: "foo-1".into(),
+                },
+                HistoryRecordRequest {
+                    bucket: "archive/0000".into(),
+                    prefix: "foo-2 ".into(),
+                },
+                HistoryRecordRequest {
+                    bucket: "archive/0000".into(),
+                    prefix: "foo-9 ".into(),
+                },
+                HistoryRecordRequest {
+                    bucket: "archive/0000".into(),
+                    prefix: "é-1 ".into(),
+                },
+                HistoryRecordRequest {
+                    bucket: "archive/0000".into(),
+                    prefix: "foo-missing ".into(),
+                },
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            results[0].entry.as_ref().map(|e| e.name.as_str()),
+            Some("foo-1 title.md")
+        );
+        assert_eq!(results[0].err, None);
+
+        // `foo-1` matches both `foo-1 title.md` (before `foo-1/`) and `foo-10.md` (after `foo-1/`).
+        assert_eq!(results[1].entry, None);
+        assert_eq!(
+            results[1].err.as_deref(),
+            Some("ambiguous committed record")
+        );
+
+        assert_eq!(results[2].entry, None);
+        assert_eq!(
+            results[2].err.as_deref(),
+            Some("not a regular committed record")
+        );
+
+        assert_eq!(
+            results[3].entry.as_ref().map(|e| e.name.as_str()),
+            Some("foo-9 archived.md")
+        );
+        assert_eq!(results[3].err, None);
+
+        assert_eq!(
+            results[4].entry.as_ref().map(|e| e.name.as_str()),
+            Some("é-1 utf8.md")
+        );
+        assert_eq!(results[4].err, None);
+
+        assert_eq!(results[5].entry, None);
+        assert_eq!(results[5].err, None);
     }
 }
