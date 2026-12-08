@@ -1,3 +1,9 @@
+# Action versions in `uses:` are intentionally version tags rather than raw
+# commit SHAs. GitHub Actions enforces `.github/workflows/actions.lock`
+# natively at runtime, holding the locked commit or rejecting the dependency if
+# an upstream tag moves. Do not replace `uses:` tags with raw commit SHAs.
+# See docs/adrs/0002-provenance-based-releases.md.
+
 name: CI
 
 on:
@@ -22,6 +28,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # v0.5.0 is an immutable release.
           gh extension install github/gh-actions-lock --pin v0.5.0
           gh actions-lock --verify
 
