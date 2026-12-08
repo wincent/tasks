@@ -17,8 +17,8 @@ use gix::objs::tree::{Entry as TreeEntryObj, EntryKind};
 use gix::prelude::Write as ObjWrite;
 use tasks::cli::workflow::{
     TaskSessionRecord, WatchStateCollector, apply_cleanup, default_task_worktree_dir,
-    ensure_task_worktree, find_cleanup_candidates, find_task_worktree, merge_task,
-    planned_worktree_parent, prepare_pi_session,
+    ensure_task_worktree, find_task_worktree, merge_task, planned_worktree_parent,
+    prepare_pi_session, run_cleanup,
 };
 use tasks::cli::{CliContext, run_cli};
 use tasks::discovery::{ConfigRecord, ConfigScope, DiscoveryEnv, OpenHooks, open_fail_closed};
@@ -1915,9 +1915,28 @@ fn ensure_task_worktree_creates_dot_agent_worktrees_unique_dir_and_keeps_primary
 
     let opened_after = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
     let store_after = TaskStore::open(&opened_after, &env).unwrap();
-    let cands = find_cleanup_candidates(&opened_after, &env, &store_after, Some(1)).unwrap();
-    assert_eq!(cands.len(), 1);
-    assert_eq!(cands[0].branch, expected_branch1);
+    let mut preview_out = Vec::new();
+    let preview_removals = run_cleanup(
+        &repo_dir,
+        &opened_after,
+        &env,
+        &store_after.config.prefix,
+        Some(1),
+        false,
+        &test_sig_env(),
+        &mut preview_out,
+        Presentation::new(false, None, None, 0),
+    )
+    .unwrap();
+    let preview_str = String::from_utf8(preview_out).unwrap();
+    let expected_short = expected_branch1
+        .strip_prefix("refs/heads/")
+        .unwrap_or(&expected_branch1);
+    assert_eq!(preview_removals, 2, "got: {preview_str}");
+    assert!(
+        preview_str.contains(&format!("Would remove branch {expected_short}")),
+        "got: {preview_str}"
+    );
     let mut cleanup_out = Vec::new();
     apply_cleanup(
         &repo_dir,

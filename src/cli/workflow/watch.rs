@@ -697,32 +697,26 @@ where
     let mut status_tracker = WatchProgramStatus::new();
     let mut collector = WatchStateCollector::with_scope(state_dir, scope);
 
-    let mut initial_opened = Some(initial_opened);
+    let first_now = now_fn();
+    let mut snapshot = collector.collect(Some(&initial_store), None, first_now);
+    drop(initial_store);
+    drop(initial_opened);
+
     let mut last_frame = String::new();
-    let mut snapshot = WatchSnapshot::default();
-    let mut last_poll = UNIX_EPOCH_FALLBACK;
+    let mut last_poll = first_now;
     let mut first = true;
-    let mut poll_due = true;
+    let mut poll_due = false;
     let mut force_redraw = false;
 
     let loop_res = (|| -> Result<(), WatchError> {
         loop {
-            let now = now_fn();
-            let elapsed_since_poll = now.duration_since(last_poll).unwrap_or(Duration::ZERO);
-            let mut polled = false;
-            if first || poll_due || elapsed_since_poll >= watch_state_interval(&snapshot) {
-                if first {
-                    first = false;
-                    let opened = initial_opened.take().unwrap();
-                    match TaskStore::open(&opened, env) {
-                        Ok(store) => {
-                            snapshot = collector.collect(Some(&store), None, now);
-                        }
-                        Err(e) => {
-                            snapshot = collector.collect(None, Some(e), now);
-                        }
-                    }
-                } else {
+            let (now, polled) = if first {
+                first = false;
+                (first_now, true)
+            } else {
+                let now = now_fn();
+                let elapsed_since_poll = now.duration_since(last_poll).unwrap_or(Duration::ZERO);
+                if poll_due || elapsed_since_poll >= watch_state_interval(&snapshot) {
                     match open_fail_closed(cwd, env, &OpenHooks::default()) {
                         Ok(opened) => match TaskStore::open(&opened, env) {
                             Ok(store) => {
@@ -736,10 +730,12 @@ where
                             snapshot = collector.collect(None, Some(e), now);
                         }
                     }
+                    last_poll = now;
+                    (now, true)
+                } else {
+                    (now, false)
                 }
-                last_poll = now;
-                polled = true;
-            }
+            };
 
             let columns = columns_fn();
             let frame = format_watch_frame(&render_watch_lines(
@@ -802,8 +798,6 @@ where
     let _ = write_watch_bytes(out, WATCH_LEAVE);
     loop_res
 }
-
-const UNIX_EPOCH_FALLBACK: SystemTime = SystemTime::UNIX_EPOCH;
 
 /// Interactive `tasks status --watch` entrypoint installing SIGINT/SIGTERM/SIGWINCH
 /// handlers, using dynamic terminal width and OSC 7501 status on `out`.

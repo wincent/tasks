@@ -68,10 +68,6 @@ impl HomeAbbreviator {
     }
 }
 
-pub fn abbreviate_home(path: &Path, home: Option<&Path>) -> String {
-    HomeAbbreviator::new(home).abbreviate(&path.to_string_lossy())
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StatusReport {
     pub tasks: Vec<StatusTaskEntry>,

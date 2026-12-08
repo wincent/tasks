@@ -29,18 +29,6 @@ use super::worktrees::{
     TaskCheckout, checkout_use_lock_path, resolve_canonical_path, task_branch_number,
 };
 
-#[derive(Debug)]
-pub struct CleanupCandidate {
-    pub id: String,
-    pub number: usize,
-    pub branch: String,
-    pub tip: gix::ObjectId,
-    pub worktree: Option<(String, PathBuf)>,
-    pub topic: String,
-    pub dest_ref: String,
-    pub dest_tip: gix::ObjectId,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReservationKind {
     CheckedOut,
@@ -1006,77 +994,6 @@ pub fn run_cleanup(
     }
 
     Ok(preview_removals)
-}
-
-pub fn find_cleanup_candidates(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
-    store: &TaskStore<'_>,
-    filter_number: Option<usize>,
-) -> Result<Vec<CleanupCandidate>, String> {
-    let entries = list_checkouts_for_cleanup(opened, env)?;
-    let recorded = store.recorded_topics()?;
-    let topic_index = TopicIndex::from_topics(&recorded);
-    let branch_prefix = format!(
-        "refs/heads/task/{}-",
-        store.config.prefix.to_ascii_lowercase()
-    );
-    let refs = references_with_prefix(opened, &branch_prefix)?;
-    let mut out = Vec::new();
-
-    for (ref_name, target) in refs {
-        if target.symbolic.is_some() {
-            continue;
-        }
-        let Some(tip) = target.id else { continue };
-        let Some(num) = task_branch_number(&store.config.prefix, &ref_name) else {
-            continue;
-        };
-        if let Some(want) = filter_number {
-            if num != want {
-                continue;
-            }
-        }
-        // ADR-0009: Never delete a task branch recorded as another task's `Topic:` destination!
-        if topic_index.check(&ref_name).is_err() {
-            continue;
-        }
-        let Ok(selected) = cleanup_destination_with_store(store, num) else {
-            continue;
-        };
-        let Ok(dest_tip) = resolve_destination_tip_uncached(
-            opened,
-            &selected.default_target,
-            &selected.destination,
-        ) else {
-            continue;
-        };
-        let dest_ref = format!("refs/heads/{}", selected.destination);
-        let Ok(true) =
-            check_cleanup_integrated(opened, env, tip, dest_tip, &selected.destination, &entries)
-        else {
-            continue;
-        };
-        let wt = entries
-            .iter()
-            .find(|e| {
-                e.name.is_some()
-                    && e.invalid_reason.is_none()
-                    && e.head.branch.as_deref() == Some(ref_name.as_str())
-            })
-            .and_then(|e| e.name.clone().map(|name| (name, e.work_dir.clone())));
-        out.push(CleanupCandidate {
-            id: format_id(&store.config.prefix, num),
-            number: num,
-            branch: ref_name,
-            tip,
-            worktree: wt,
-            topic: selected.destination,
-            dest_ref,
-            dest_tip,
-        });
-    }
-    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -7,8 +7,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use tasks::cli::workflow::{
-    apply_cleanup, find_cleanup_candidates, resolve_hooks_dir, run_hook_if_present,
-    watch_status_loop,
+    apply_cleanup, resolve_hooks_dir, run_cleanup, run_hook_if_present_streaming, watch_status_loop,
 };
 use tasks::cli::{CliContext, run_cli};
 use tasks::config::{UserConfig, parse_user_config};
@@ -368,7 +367,7 @@ fn test_store_fenced_description_crlf_history_independence_and_hooks() {
     run_git(&repo_dir, &["config", "core.hooksPath", ""]);
     let opened2 = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
     assert_eq!(resolve_hooks_dir(&opened2, &env).unwrap(), None);
-    run_hook_if_present(&opened2, &env, "post-merge", &["0"]).unwrap();
+    run_hook_if_present_streaming(&opened2, &env, "post-merge", &["0"], &mut Vec::new()).unwrap();
 
     // 5. DurableBatch + Shared/Exclusive locks
     let mut batch = DurableBatch::default();
@@ -488,8 +487,25 @@ fn test_merge_ff_only_verify_signatures_watch_and_cleanup_cwd_guard() {
     );
     let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
     let store = TaskStore::open(&opened, &env).unwrap();
-    let cands = find_cleanup_candidates(&opened, &env, &store, Some(2)).unwrap();
-    assert_eq!(cands.len(), 1);
+    let mut preview_out = Vec::new();
+    let preview_removals = run_cleanup(
+        &repo_dir,
+        &opened,
+        &env,
+        &store.config.prefix,
+        Some(2),
+        false,
+        &test_sig_env(),
+        &mut preview_out,
+        Presentation::new(false, None, None, 0),
+    )
+    .unwrap();
+    let preview_str = String::from_utf8(preview_out).unwrap();
+    assert_eq!(preview_removals, 2, "got: {preview_str}");
+    assert!(
+        preview_str.contains("Would remove branch task/tst-2"),
+        "got: {preview_str}"
+    );
     let mut out_buf = Vec::new();
     apply_cleanup(
         &wt2,
@@ -659,10 +675,27 @@ fn test_critical_fixes_diverged_signed_merge_uncommitted_filter_cleanup_toctou_x
     run_git(&tasks_wt, &["commit", "-m", "add child topic task"]);
     let opened2 = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
     let store2 = TaskStore::open(&opened2, &env).unwrap();
-    let cands_protected = find_cleanup_candidates(&opened2, &env, &store2, Some(1)).unwrap();
+    let mut protected_out = Vec::new();
+    let protected_removals = run_cleanup(
+        &repo_dir,
+        &opened2,
+        &env,
+        &store2.config.prefix,
+        Some(1),
+        false,
+        &test_sig_env(),
+        &mut protected_out,
+        Presentation::new(false, None, None, 0),
+    )
+    .unwrap();
+    let protected_str = String::from_utf8(protected_out).unwrap();
+    assert_eq!(
+        protected_removals, 0,
+        "branch referenced as Topic: must not be eligible for cleanup! got: {protected_str}"
+    );
     assert!(
-        cands_protected.is_empty(),
-        "branch referenced as Topic: must not be eligible for cleanup!"
+        protected_str.contains("branch is the recorded destination for FIX-2"),
+        "got: {protected_str}"
     );
 
     // Create task 3 with an integrated branch, preview it, then advance task/fix-3 BEFORE apply -> MUST refuse!
@@ -675,8 +708,25 @@ fn test_critical_fixes_diverged_signed_merge_uncommitted_filter_cleanup_toctou_x
     run_git(&repo_dir, &["branch", "task/fix-3", "main"]);
     let opened3 = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
     let store3 = TaskStore::open(&opened3, &env).unwrap();
-    let cands3 = find_cleanup_candidates(&opened3, &env, &store3, Some(3)).unwrap();
-    assert_eq!(cands3.len(), 1);
+    let mut preview3_out = Vec::new();
+    let preview3_removals = run_cleanup(
+        &repo_dir,
+        &opened3,
+        &env,
+        &store3.config.prefix,
+        Some(3),
+        false,
+        &test_sig_env(),
+        &mut preview3_out,
+        Presentation::new(false, None, None, 0),
+    )
+    .unwrap();
+    let preview3_str = String::from_utf8(preview3_out).unwrap();
+    assert_eq!(preview3_removals, 1, "got: {preview3_str}");
+    assert!(
+        preview3_str.contains("Would remove branch task/fix-3"),
+        "got: {preview3_str}"
+    );
     // Advance `task/fix-3` with unmerged work between preview and apply!
     let wt3 = tmp.path().join("wt-fix-3");
     run_git(

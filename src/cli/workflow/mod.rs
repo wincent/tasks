@@ -10,7 +10,7 @@ mod status;
 mod watch;
 mod worktrees;
 
-pub use cleanup::{CleanupCandidate, apply_cleanup, find_cleanup_candidates, run_cleanup};
+pub use cleanup::{apply_cleanup, run_cleanup};
 pub use detached::{
     DetachedLaunch, DetachedReady, DetachedReadyReporter, DetachedRuntime,
     launch_detached_background, print_detached_launch, run_detached_command,
@@ -18,9 +18,9 @@ pub use detached::{
 pub use editor::{
     EditorDraft, EditorRunError, create_editor_draft, resolve_editor_command, run_editor_command,
 };
-pub use hooks::{resolve_hooks_dir, run_hook_if_present, run_hook_if_present_streaming};
+pub use hooks::{resolve_hooks_dir, run_hook_if_present_streaming};
 pub use launch::{launch_pi_with_detached, launch_pi_with_status};
-pub use merge::{merge_task, merge_task_with_presentation, merge_task_with_presentation_and_cwd};
+pub use merge::{merge_task, merge_task_with_presentation_and_cwd};
 pub use parallel::{
     PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions, ParallelWorkerCmdBuilder,
     find_executable_in_path, launch_parallel_runs, launch_parallel_runs_with_stdout_status,
@@ -33,8 +33,8 @@ pub use sessions::{
 };
 pub use status::{
     ActivityState, DescribedTaskActivity, HomeAbbreviator, StatusReport, StatusReportResult,
-    StatusTaskEntry, abbreviate_home, build_status_report, build_status_report_with_errors,
-    describe_task_activity, describe_task_activity_in_state, render_status_report,
+    StatusTaskEntry, build_status_report, build_status_report_with_errors, describe_task_activity,
+    describe_task_activity_in_state, render_status_report,
 };
 pub use watch::{
     SessionActivityCache, WATCH_COMPACT_THRESHOLD, WATCH_ENTER, WATCH_FAST_STEP,

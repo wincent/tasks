@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::discovery::{DiscoveryEnv, OpenedRepository, expand_config_path};
-use crate::process::{RunResult, format_failure, run_captured, signal_name};
+use crate::process::{RunResult, format_failure, signal_name};
 
 /// Resolve hooks directory matching Git's `core.hooksPath` (ADR-0008):
 /// an explicitly empty `core.hooksPath` disables hooks; `~` expands via `HOME`.
@@ -160,46 +160,4 @@ pub fn run_hook_if_present_streaming(
             },
         )),
     }
-}
-
-/// Run a Git hook if present and executable, following symlinks and falling
-/// back to `/bin/sh` on `ENOEXEC` (matching Git and Go `internal/cli/hooks.go`).
-pub fn run_hook_if_present(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
-    hook_name: &str,
-    args: &[&str],
-) -> Result<(), String> {
-    let Some(hooks_dir) = resolve_hooks_dir(opened, env)? else {
-        return Ok(());
-    };
-    let hook = hooks_dir.join(hook_name);
-    let meta = match fs::metadata(&hook) {
-        Ok(m) => m,
-        Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound
-                || e.raw_os_error() == Some(libc::ENOTDIR) =>
-        {
-            return Ok(());
-        }
-        Err(e) => return Err(format!("inspect hook {}: {e}", hook.display())),
-    };
-    if !meta.file_type().is_file() || (meta.permissions().mode() & 0o111 == 0) {
-        return Ok(());
-    }
-    let mut cmd_args = vec![hook.to_string_lossy().into_owned()];
-    cmd_args.extend(args.iter().map(|s| (*s).to_owned()));
-    let workdir = opened.work_dir.as_deref().unwrap_or(&opened.common_dir);
-    let mut res = run_captured(&cmd_args, Some(workdir), None, None, true);
-    if res.raw_os_error == Some(libc::ENOEXEC) {
-        let mut sh_args = Vec::with_capacity(cmd_args.len() + 1);
-        sh_args.push("/bin/sh".to_string());
-        sh_args.extend(cmd_args);
-        cmd_args = sh_args;
-        res = run_captured(&cmd_args, Some(workdir), None, None, true);
-    }
-    if res.code != 0 || res.err.is_some() {
-        return Err(format_failure(&cmd_args, &res));
-    }
-    Ok(())
 }

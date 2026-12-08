@@ -14,8 +14,8 @@ use common::{PtyOptions, PtySize, make_fifo, open_pty, pty_stdio_all, spawn_fifo
 
 use tasks::cli::workflow::{
     TaskSessionRecord, apply_cleanup, build_status_report, checkout_use_lock_path,
-    ensure_task_worktree, find_cleanup_candidates, merge_task, prepare_pi_session,
-    run_hook_if_present, task_lock_path, watch_status_loop_with_status,
+    ensure_task_worktree, merge_task, prepare_pi_session, run_cleanup,
+    run_hook_if_present_streaming, task_lock_path, watch_status_loop_with_status,
 };
 use tasks::cli::{CliContext, run_cli};
 use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
@@ -905,9 +905,32 @@ fn test_sh_propagates_exit_codes_verbatim_and_holds_shared_checkout_use_lock() {
     );
     assert_eq!(code2, 0, "concurrent tasks sh failed: {err2}");
 
-    // `apply_cleanup` keeps the worktree because `tasks sh` holds the shared checkout-use lock.
-    let cands = find_cleanup_candidates(&opened, &env, &store, Some(1)).unwrap();
-    assert_eq!(cands.len(), 1);
+    // Both preview (`run_cleanup(..., false, ...)`) and `apply_cleanup` keep the worktree
+    // because `tasks sh` holds the shared checkout-use lock.
+    let mut preview_out = Vec::new();
+    let preview_removals = run_cleanup(
+        &repo_dir,
+        &opened,
+        &env,
+        &store.config.prefix,
+        Some(1),
+        false,
+        &test_sig_env(),
+        &mut preview_out,
+        Presentation::new(false, None, None, 0),
+    )
+    .unwrap();
+    let preview_str = String::from_utf8(preview_out).unwrap();
+    assert_eq!(preview_removals, 0, "got: {preview_str}");
+    assert!(
+        preview_str.contains("checkout is in use by tasks sh"),
+        "expected checkout-use lock refusal in preview, got: {preview_str}"
+    );
+    assert!(
+        preview_str.contains("Keep branch task/sh-1")
+            && preview_str.contains(": still checked out at"),
+        "expected retained branch Keep line in preview, got: {preview_str}"
+    );
     let mut cleanup_out = Vec::new();
     apply_cleanup(
         &repo_dir,
@@ -937,7 +960,7 @@ fn test_sh_propagates_exit_codes_verbatim_and_holds_shared_checkout_use_lock() {
 }
 
 #[test]
-fn test_run_hook_if_present_supports_symlinks_and_enoexec_sh_fallback() {
+fn test_run_hook_if_present_streaming_supports_symlinks_and_enoexec_sh_fallback() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = init_basic_repo(&tmp);
     let env = clean_env(tmp.path());
@@ -960,13 +983,13 @@ fn test_run_hook_if_present_supports_symlinks_and_enoexec_sh_fallback() {
     let hook_link = hooks_dir.join("post-merge");
     symlink(&real_hook, &hook_link).unwrap();
 
-    run_hook_if_present(&opened, &env, "post-merge", &["0"]).unwrap();
+    run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new()).unwrap();
     assert_eq!(fs::read_to_string(&marker_sym).unwrap(), "0");
     fs::remove_file(&hook_link).unwrap();
 
     // 2. Dangling symlink hook is silently skipped.
     symlink(tmp.path().join("missing-hook-target"), &hook_link).unwrap();
-    run_hook_if_present(&opened, &env, "post-merge", &["0"]).unwrap();
+    run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new()).unwrap();
     fs::remove_file(&hook_link).unwrap();
 
     // 3. Executable hook script WITHOUT `#!` shebang falls back to `/bin/sh` on ENOEXEC!
@@ -977,13 +1000,19 @@ fn test_run_hook_if_present_supports_symlinks_and_enoexec_sh_fallback() {
     )
     .unwrap();
     fs::set_permissions(&hook_link, fs::Permissions::from_mode(0o755)).unwrap();
-    run_hook_if_present(&opened, &env, "post-merge", &["0"]).unwrap();
+    run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new()).unwrap();
     assert_eq!(fs::read_to_string(&marker_sh).unwrap(), "ran:0");
 
-    // 4. Failing shebang-less hook still propagates failure.
+    // 4. Failing shebang-less hook streams stderr and propagates exit status.
     fs::write(&hook_link, "echo boom >&2\nexit 7\n").unwrap();
-    let err = run_hook_if_present(&opened, &env, "post-merge", &["0"]).unwrap_err();
-    assert!(err.contains("boom") && err.contains("exit 7"), "got: {err}");
+    let mut hook_err = Vec::new();
+    let err = run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut hook_err)
+        .unwrap_err();
+    let streamed = String::from_utf8(hook_err).unwrap();
+    assert!(
+        streamed.contains("boom") && err.contains("exit 7"),
+        "streamed: {streamed:?}, err: {err}"
+    );
 }
 
 #[test]
