@@ -9,7 +9,7 @@ use crate::common::{
 };
 use crate::fixtures::{
     CliOpts, TASKS_BIN, clean_env, invoke_cli_with as invoke, isolated_cmd, run_git, run_git_stdin,
-    tasks_cmd, test_sig_env, wait_until,
+    tasks_cmd, test_sig_env, wait_until, write_executable,
 };
 
 use tasks::cli::workflow::{
@@ -202,10 +202,7 @@ fn test_program_status_config_gating_and_command_selection() {
     let bin_dir = tmp.path().join("bin");
     fs::create_dir(&bin_dir).unwrap();
     let mock_pi = bin_dir.join("pi");
-    fs::write(&mock_pi, "#!/bin/sh\nexit 17\n").unwrap();
-    let mut perms = fs::metadata(&mock_pi).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&mock_pi, perms).unwrap();
+    write_executable(&mock_pi, "#!/bin/sh\nexit 17\n");
     let test_path = format!(
         "{}:{}",
         bin_dir.display(),
@@ -851,15 +848,13 @@ fn test_run_hook_if_present_streaming_supports_symlinks_and_enoexec_sh_fallback(
     // 1. Symlinked executable hook runs and receives args.
     let marker_sym = tmp.path().join("symlink-hook.out");
     let real_hook = tmp.path().join("real-post-merge.sh");
-    fs::write(
+    write_executable(
         &real_hook,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf '%s' \"$1\" > '{}'\n",
             marker_sym.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&real_hook, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let hook_link = hooks_dir.join("post-merge");
     symlink(&real_hook, &hook_link).unwrap();
 
@@ -874,17 +869,15 @@ fn test_run_hook_if_present_streaming_supports_symlinks_and_enoexec_sh_fallback(
 
     // 3. Executable hook script WITHOUT `#!` shebang falls back to `/bin/sh` on ENOEXEC!
     let marker_sh = tmp.path().join("enoexec-hook.out");
-    fs::write(
+    write_executable(
         &hook_link,
-        format!("printf 'ran:%s' \"$1\" > '{}'\n", marker_sh.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&hook_link, fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("printf 'ran:%s' \"$1\" > '{}'\n", marker_sh.display()),
+    );
     run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new()).unwrap();
     assert_eq!(fs::read_to_string(&marker_sh).unwrap(), "ran:0");
 
     // 4. Failing shebang-less hook streams stderr and propagates exit status.
-    fs::write(&hook_link, "echo boom >&2\nexit 7\n").unwrap();
+    write_executable(&hook_link, "echo boom >&2\nexit 7\n");
     let mut hook_err = Vec::new();
     let err = run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut hook_err)
         .unwrap_err();

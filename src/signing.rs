@@ -866,8 +866,10 @@ QUJDRA==
         let tmp = tempfile::TempDir::new().unwrap();
         let fake_gpg = tmp.path().join("fake-gpg.sh");
         let make_gpg = |body: &str| {
-            fs::write(&fake_gpg, format!("#!/bin/sh\ncat >/dev/null\n{body}\n")).unwrap();
-            fs::set_permissions(&fake_gpg, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_common::write_executable(
+                &fake_gpg,
+                &format!("#!/bin/sh\ncat >/dev/null\n{body}\n"),
+            );
         };
 
         let sig = b"-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n-----END PGP SIGNATURE-----\n";
@@ -929,12 +931,10 @@ QUJDRA==
 
         let tmp = tempfile::TempDir::new().unwrap();
         let fake_ssh = tmp.path().join("fake-ssh-keygen.sh");
-        fs::write(
+        crate::test_common::write_executable(
             &fake_ssh,
             "#!/bin/sh\nif [ \"$2\" = \"find-principals\" ]; then echo 'alice@example.invalid'; exit 0; fi\ncat >/dev/null\necho 'Good \"git\" signature for alice@example.invalid with ED25519 key SHA256:abc'\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let allowed = tmp.path().join("allowed_signers");
         fs::write(&allowed, "alice@example.invalid ssh-ed25519 AAAA\n").unwrap();

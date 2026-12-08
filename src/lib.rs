@@ -211,12 +211,13 @@ pub(crate) mod test_common;
 mod test_common_tests {
     use std::fs;
     use std::io::{self, Read};
-    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::process::Command;
 
     use crate::test_common::{
         PtyOptions, PtySize, fd_has_cloexec, is_root, kill_process_group, make_fifo, open_pty,
         pgid_alive, pid_alive, pty_onlcr_enabled, pty_size, raise_signal, send_signal,
-        spawn_fifo_writer,
+        spawn_fifo_writer, write_executable,
     };
 
     #[test]
@@ -322,5 +323,35 @@ mod test_common_tests {
         assert!(pid_alive(self_pid));
         assert!(send_signal(self_pid, 0).is_ok());
         let _ = is_root();
+    }
+
+    #[test]
+    fn write_executable_creates_and_replaces_executable_scripts() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("josé-日本語");
+        fs::create_dir(&dir).unwrap();
+        let script = dir.join("-run.sh");
+
+        write_executable(&script, "#!/bin/sh\nprintf 'v1'\n");
+        let meta1 = fs::symlink_metadata(&script).unwrap();
+        assert_eq!(meta1.permissions().mode() & 0o777, 0o755);
+        let out1 = Command::new(&script).output().unwrap();
+        assert!(out1.status.success());
+        assert_eq!(out1.stdout, b"v1");
+
+        // Overwriting replaces the executable cleanly (new inode, no leftover staging files).
+        write_executable(&script, "#!/bin/sh\nprintf 'v2'\n");
+        let meta2 = fs::symlink_metadata(&script).unwrap();
+        assert_eq!(meta2.permissions().mode() & 0o777, 0o755);
+        assert_ne!(meta1.ino(), meta2.ino());
+        let out2 = Command::new(&script).output().unwrap();
+        assert!(out2.status.success());
+        assert_eq!(out2.stdout, b"v2");
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("-run.sh")]);
     }
 }

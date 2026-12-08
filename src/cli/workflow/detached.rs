@@ -627,7 +627,7 @@ pub fn launch_detached_background(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_common::write_executable;
     use std::process::Command;
     use tempfile::TempDir;
 
@@ -703,10 +703,7 @@ mod tests {
                  sleep 30\n",
                 pid_file.display()
             );
-            fs::write(&script_path, script).unwrap();
-            let mut perms = fs::metadata(&script_path).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&script_path, perms).unwrap();
+            write_executable(&script_path, &script);
 
             let guard = if use_signals {
                 Some(WatchSignalGuard::install().expect("install signal guard"))
@@ -802,10 +799,7 @@ mod tests {
         // worker exits before writing anything to --ready-fd.
         let tmp = TempDir::new().unwrap();
         let script = tmp.path().join("early-exit.sh");
-        fs::write(&script, "#!/bin/sh\nexit 42\n").unwrap();
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
+        write_executable(&script, "#!/bin/sh\nexit 42\n");
         let res = start_detached_worker_with_exe(
             &script,
             tmp.path(),
