@@ -1,6 +1,6 @@
 # TASKS-374: Fix YAML quoting in format_repo_config, relative parent cleaning in lexically_clean, and duplicate checks in move_tasks
 
-Status: open
+Status: active
 
 ## Description
 
