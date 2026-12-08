@@ -1,6 +1,6 @@
 # TASKS-389: Scrub ambient Git env vars and check access(X_OK) in src/cli/workflow/hooks.rs
 
-Status: open
+Status: active
 
 ## Description
 
