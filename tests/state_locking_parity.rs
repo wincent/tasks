@@ -14,10 +14,8 @@ use common::{
 };
 use fixtures::{TestEnv as TestRepo, read_pid_file, wait_until};
 
-use tasks::cli::workflow::{
-    TaskSessionRecord, checkout_use_lock_path, run_lock_path, task_lock_path, write_task_session,
-};
-use tasks::state::{LockError, StateLock, probe_any_lock_held, probe_lock_held};
+use tasks::cli::workflow::{TaskSessionRecord, run_lock_path, task_lock_path, write_task_session};
+use tasks::state::{LockError, StateLock, probe_lock_held};
 
 fn run_tasks_in_pty(repo: &TestRepo, args: &[&str], extra_env: &[(&str, &str)]) -> (i32, String) {
     let (master, slave) = open_pty(PtyOptions {
@@ -57,9 +55,6 @@ fn test_state_dir_uses_common_dir_tasks_and_rejects_symlink_and_file() {
         0o700
     );
 
-    // Install mock pi so `tasks run` reaches lock acquisition rather than failing on missing pi.
-    repo.install_mock_pi("#!/bin/sh\nexit 0\n");
-
     // Replace `<common_dir>/tasks` with a symlink pointing to an external directory.
     fs::remove_dir_all(&state_dir).unwrap();
     let outside = repo.tmp.path().join("outside-target");
@@ -75,7 +70,7 @@ fn test_state_dir_uses_common_dir_tasks_and_rejects_symlink_and_file() {
         &["merge", "1"][..],
         &["sh", "1", "--", "/bin/sh", "-c", "exit 0"][..],
     ] {
-        let (code, _, err) = repo.run_tasks(args, &[]);
+        let (code, _, err) = repo.invoke_cli(args);
         assert_ne!(code, 0, "{args:?} must fail when .git/tasks is a symlink");
         assert!(
             err.contains("task state must be a real directory"),
@@ -95,7 +90,7 @@ fn test_state_dir_uses_common_dir_tasks_and_rejects_symlink_and_file() {
         &["edit", "1", "--title", "Should fail"][..],
         &["run", "1"][..],
     ] {
-        let (code, _, err) = repo.run_tasks(args, &[]);
+        let (code, _, err) = repo.invoke_cli(args);
         assert_ne!(
             code, 0,
             "{args:?} must fail when .git/tasks is a regular file"
@@ -112,7 +107,6 @@ fn test_task_lock_prefix_naming_run_collision_guard_and_busy_diagnostics() {
     // 1. Standard prefix (`DEMO`) uses `demo-<N>.lock` and Go busy diagnostics.
     let demo = TestRepo::new("DEMO");
     demo.create_task("Lock diag task", "requirements");
-    demo.install_mock_pi("#!/bin/sh\nexit 0\n");
 
     let state_dir = demo.state_dir();
     let demo_lock_path = task_lock_path(&state_dir, "DEMO", 1);
@@ -128,7 +122,7 @@ fn test_task_lock_prefix_naming_run_collision_guard_and_busy_diagnostics() {
         &["merge", "1"][..],
         &["run", "1"][..],
     ] {
-        let (code, _, err) = demo.run_tasks(args, &[]);
+        let (code, _, err) = demo.invoke_cli(args);
         assert_eq!(code, 1, "{args:?} should fail while demo-1.lock is held");
         assert!(
             err.contains("DEMO-1 already has a running agent or task operation"),
@@ -157,7 +151,7 @@ fn test_task_lock_prefix_naming_run_collision_guard_and_busy_diagnostics() {
         &["archive", "1"][..],
         &["run", "1"][..],
     ] {
-        let (code, _, err) = demo.run_tasks(args, &[]);
+        let (code, _, err) = demo.invoke_cli(args);
         assert_eq!(code, 1);
         assert!(
             err.contains(&format!(
@@ -205,7 +199,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
 
     // Holding `task-run-1.lock` blocks `tasks run 1` with `RUN-1` busy diagnostic.
     let busy_run = StateLock::try_exclusive(&op_lock).unwrap();
-    let (code, _, err) = run_repo.run_tasks(&["run", "1"], &[]);
+    let (code, _, err) = run_repo.invoke_cli(&["run", "1"]);
     assert_eq!(code, 1);
     assert!(
         err.contains("RUN-1 already has a running agent or task operation"),
@@ -232,7 +226,6 @@ fn test_lock_lending_across_sigkill_and_background_grandchildren() {
     repo.create_task("SIGKILL run launcher", "requirements");
     repo.create_task("Background grandchild run", "requirements");
     repo.create_task("Background grandchild pi", "requirements");
-    repo.create_task("Shell lending", "requirements");
 
     let state_dir = repo.state_dir();
     let mut guard = ProcessGroupGuard::new();
@@ -343,92 +336,4 @@ fn test_lock_lending_across_sigkill_and_background_grandchildren() {
     wait_until(Duration::from_secs(5), "bg3 locks to release", || {
         !probe_lock_held(&tlock3).unwrap() && !probe_lock_held(&rlock3).unwrap()
     });
-
-    // Case 4: `tasks sh 4` launcher SIGKILL and backgrounded grandchild preserve shared lease.
-    repo.install_mock_pi(
-        r#"#!/bin/sh
-set -eu
-SESSION=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --session) SESSION="$2"; shift 2 ;;
-    --) shift; break ;;
-    *) shift ;;
-  esac
-done
-WT=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$SESSION")
-cd "$WT"
-echo "ready" > lend-4.txt
-git add lend-4.txt
-git commit -q -m "feat: create checkout for LEND-4"
-echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done."}]}}'
-"#,
-    );
-    let (code4, _, err4) = repo.run_tasks(&["run", "4", "--no-merge"], &[]);
-    assert_eq!(code4, 0, "prepare LEND-4 checkout failed: {err4}");
-
-    let lease4 = checkout_use_lock_path(&state_dir, "LEND-4");
-    let sh_pid_file = repo.tmp.path().join("sh4.pid");
-    let sh_gate = repo.tmp.path().join("sh4.gate");
-    let sh_script = format!(
-        "echo $$ > \"{}\"; while [ ! -f \"{}\" ]; do sleep 0.02; done",
-        sh_pid_file.display(),
-        sh_gate.display()
-    );
-    let mut sh_launcher = repo
-        .base_cmd(&["sh", "4", "--", "/bin/sh", "-c", &sh_script], &[])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn tasks sh 4");
-    let sh_launcher_pid = sh_launcher.id() as libc::pid_t;
-    guard.push(sh_launcher_pid);
-
-    let sh_child_pid = read_pid_file(&sh_pid_file);
-    guard.push(sh_child_pid);
-
-    // SIGKILL the `tasks sh` launcher and reap it.
-    let _ = send_signal(sh_launcher_pid, libc::SIGKILL);
-    let _ = sh_launcher.wait();
-
-    // Shared checkout-use lock stays held (exclusive fails Busy, concurrent shared succeeds).
-    assert!(
-        matches!(StateLock::try_exclusive(&lease4), Err(LockError::Busy)),
-        "checkout-use lease lost after tasks sh launcher SIGKILL"
-    );
-    assert!(probe_any_lock_held(&lease4).unwrap());
-    let shared_ok = StateLock::try_shared(&lease4).unwrap();
-    drop(shared_ok);
-
-    fs::write(&sh_gate, b"done").unwrap();
-    wait_until(Duration::from_secs(10), "tasks sh child to exit", || {
-        !pid_alive(sh_child_pid)
-    });
-    wait_until(Duration::from_secs(5), "lease4 to release", || {
-        !probe_any_lock_held(&lease4).unwrap()
-    });
-
-    // Also verify `tasks sh 4` backgrounded grandchild retains the shared lease after exit.
-    let sh_bg_pid_file = repo.tmp.path().join("sh4-bg.pid");
-    let sh_bg_script = format!(
-        "sleep 60 </dev/null >/dev/null 2>&1 & printf '%s\\n' \"$!\" > \"{}\"",
-        sh_bg_pid_file.display()
-    );
-    let (sh_bg_code, _, sh_bg_err) =
-        repo.run_tasks(&["sh", "4", "--", "/bin/sh", "-c", &sh_bg_script], &[]);
-    assert_eq!(sh_bg_code, 0, "tasks sh 4 bg failed: {sh_bg_err}");
-    let sh_bg_pid = read_pid_file(&sh_bg_pid_file);
-    guard.push(sh_bg_pid);
-
-    assert!(
-        matches!(StateLock::try_exclusive(&lease4), Err(LockError::Busy)),
-        "checkout-use lease must remain held by surviving tasks sh grandchild"
-    );
-    let _ = send_signal(sh_bg_pid, libc::SIGKILL);
-    wait_until(
-        Duration::from_secs(5),
-        "lease4 to release after grandchild kill",
-        || !probe_any_lock_held(&lease4).unwrap(),
-    );
 }

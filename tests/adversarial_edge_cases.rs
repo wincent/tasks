@@ -1045,57 +1045,159 @@ fn test_merge_preflight_quarantines_blobs_across_loose_packed_alternate() {
     }
 }
 
+fn seed_merge_case_repo(
+    repo_dir: &Path,
+    base_files: &[(&str, &str)],
+    right_removes: &[&str],
+    right_files: &[(&str, &str)],
+    left_files: &[(&str, &str)],
+) -> (gix::ObjectId, String) {
+    let repo = gix::init(repo_dir).unwrap();
+    fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    let sig = gix::actor::Signature {
+        name: "Test".into(),
+        email: "test@example.invalid".into(),
+        time: gix::date::Time::new(1700000000, 0),
+    };
+    let make_commit = |parent: Option<gix::ObjectId>,
+                       removes: &[&str],
+                       files: &[(&str, &str)],
+                       msg: &str|
+     -> gix::ObjectId {
+        let base_tree = match parent {
+            Some(p) => repo.find_commit(p).unwrap().tree_id().unwrap().detach(),
+            None => gix::ObjectId::empty_tree(repo.object_hash()),
+        };
+        let mut editor = repo.edit_tree(base_tree).unwrap();
+        for &rel in removes {
+            editor.remove(rel).unwrap();
+        }
+        for &(rel, content) in files {
+            let blob_id = repo.write_blob(content.as_bytes()).unwrap().detach();
+            editor
+                .upsert(rel, gix::objs::tree::EntryKind::Blob, blob_id)
+                .unwrap();
+        }
+        let tree_id = editor.write().unwrap().detach();
+        let parents: Vec<gix::ObjectId> = parent.into_iter().collect();
+        let commit = gix::objs::Commit {
+            tree: tree_id,
+            parents: parents.into(),
+            author: sig.clone(),
+            committer: sig.clone(),
+            encoding: None,
+            message: msg.into(),
+            extra_headers: Vec::new(),
+        };
+        repo.write_object(commit).unwrap().detach()
+    };
+
+    let base = make_commit(None, &[], base_files, "base");
+    let right = make_commit(Some(base), right_removes, right_files, "right");
+    let left = make_commit(Some(base), &[], left_files, "left");
+
+    fs::create_dir_all(repo_dir.join(".git/refs/heads")).unwrap();
+    fs::write(repo_dir.join(".git/refs/heads/main"), format!("{left}\n")).unwrap();
+    fs::write(
+        repo_dir.join(".git/refs/heads/source"),
+        format!("{right}\n"),
+    )
+    .unwrap();
+
+    let left_tree = repo.find_commit(left).unwrap().tree().unwrap();
+    for entry in left_tree.iter() {
+        let entry = entry.unwrap();
+        let name = entry.filename().to_str().unwrap();
+        let blob = repo.find_blob(entry.object_id()).unwrap();
+        fs::write(repo_dir.join(name), &blob.data).unwrap();
+    }
+    let state =
+        gix::index::State::from_tree(&left_tree.id, &repo.objects, Default::default()).unwrap();
+    let mut index_file = gix::index::File::from_state(state, repo_dir.join(".git/index"));
+    index_file
+        .write(Default::default(), Default::default())
+        .unwrap();
+
+    let base_config = fs::read_to_string(repo_dir.join(".git/config")).unwrap();
+    (right, base_config)
+}
+
 #[test]
 fn test_merge_preflight_default_builtin_shadowing_and_renames() {
-    let mut cases = Vec::new();
-    for driver in ["custom", "text", "binary", "union"] {
-        for attr in ["named", "default"] {
-            cases.push((driver, attr));
+    // 1. `merge.default` shadowing across custom + all three builtins shares one
+    //    commit graph and varies only `.git/config`.
+    {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("default-repo");
+        let (right, base_config) = seed_merge_case_repo(
+            &repo_dir,
+            &[
+                (".gitattributes", ""),
+                ("content", "one\ntwo\nthree\nfour\nfive\n"),
+            ],
+            &[],
+            &[("content", "one\ntwo\nthree\nfour\nright\n")],
+            &[("content", "left\ntwo\nthree\nfour\nfive\n")],
+        );
+        for driver in ["custom", "text", "binary", "union"] {
+            fs::write(
+                repo_dir.join(".git/config"),
+                format!(
+                    "{base_config}\n[merge \"{driver}\"]\n\tdriver = never-run\n[merge]\n\tdefault = {driver}\n"
+                ),
+            )
+            .unwrap();
+            let opened = open_default(&repo_dir);
+            let before = snapshot_tree(&[&repo_dir]);
+            let err = merge_clean_into_index(&opened, right).unwrap_err();
+            assert!(
+                matches!(err, SparseMergeError::ExternalMergeDriver { .. }),
+                "{driver}/default: expected ExternalMergeDriver, got: {err}"
+            );
+            assert_eq!(before, snapshot_tree(&[&repo_dir]));
         }
     }
-    cases.push(("custom", "boolean"));
-    cases.push(("custom", "one-sided"));
 
+    // 2. Named `merge=<driver>`, boolean `merge`, and one-sided change cases.
+    let cases = [
+        ("custom", "named"),
+        ("text", "named"),
+        ("binary", "named"),
+        ("union", "named"),
+        ("custom", "boolean"),
+        ("custom", "one-sided"),
+    ];
     for (driver, attr) in cases {
         let tmp = TempDir::new().unwrap();
         let repo_dir = tmp.path().join("repo");
-        init_repo(&repo_dir, false);
         let attrs = match attr {
-            "named" => format!("content merge={driver}\n"),
-            "default" => String::new(),
+            "named" | "one-sided" => format!("content merge={driver}\n"),
             "boolean" => "content merge\n".to_string(),
-            "one-sided" => format!("content merge={driver}\n"),
             _ => unreachable!(),
         };
-        commit_files(
+        let left_files: &[(&str, &str)] = if attr == "one-sided" {
+            &[("unrelated", "left\n")]
+        } else {
+            &[("content", "left\ntwo\nthree\nfour\nfive\n")]
+        };
+        let (right, base_config) = seed_merge_case_repo(
             &repo_dir,
             &[
                 (".gitattributes", &attrs),
                 ("content", "one\ntwo\nthree\nfour\nfive\n"),
             ],
-            "base",
-        );
-        run_git(&repo_dir, &["checkout", "-b", "source"]);
-        let right = commit_files(
-            &repo_dir,
+            &[],
             &[("content", "one\ntwo\nthree\nfour\nright\n")],
-            "right",
+            left_files,
         );
-        run_git(&repo_dir, &["checkout", "main"]);
-        if attr == "one-sided" {
-            commit_files(&repo_dir, &[("unrelated", "left\n")], "left");
-        } else {
-            commit_files(
-                &repo_dir,
-                &[("content", "left\ntwo\nthree\nfour\nfive\n")],
-                "left",
-            );
-        }
-        run_git(
-            &repo_dir,
-            &["config", &format!("merge.{driver}.driver"), "never-run"],
-        );
-        run_git(&repo_dir, &["config", "merge.default", driver]);
+        fs::write(
+            repo_dir.join(".git/config"),
+            format!(
+                "{base_config}\n[merge \"{driver}\"]\n\tdriver = never-run\n[merge]\n\tdefault = {driver}\n"
+            ),
+        )
+        .unwrap();
 
         let opened = open_default(&repo_dir);
         if attr == "boolean" || attr == "one-sided" {
@@ -1112,29 +1214,27 @@ fn test_merge_preflight_default_builtin_shadowing_and_renames() {
         }
     }
 
-    // Rename destination attribute path check!
+    // 3. Rename destination attribute path check!
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("rename-repo");
-    init_repo(&repo_dir, false);
     let body = "stable line\n".repeat(30);
-    commit_files(
+    let right_body = format!("{body}right\n");
+    let left_body = format!("left\n{body}");
+    let (right, base_config) = seed_merge_case_repo(
         &repo_dir,
         &[
             (".gitattributes", "renamed merge=custom\n"),
             ("original", &body),
         ],
-        "base",
+        &["original"],
+        &[("renamed", &right_body)],
+        &[("original", &left_body)],
     );
-    run_git(&repo_dir, &["checkout", "-b", "source"]);
-    fs::remove_file(repo_dir.join("original")).unwrap();
-    let right = commit_files(
-        &repo_dir,
-        &[("renamed", &format!("{body}right\n"))],
-        "rename",
-    );
-    run_git(&repo_dir, &["checkout", "main"]);
-    commit_files(&repo_dir, &[("original", &format!("left\n{body}"))], "left");
-    run_git(&repo_dir, &["config", "merge.custom.driver", "never-run"]);
+    fs::write(
+        repo_dir.join(".git/config"),
+        format!("{base_config}\n[merge \"custom\"]\n\tdriver = never-run\n"),
+    )
+    .unwrap();
 
     let opened = open_default(&repo_dir);
     let err = merge_clean_into_index(&opened, right).unwrap_err();

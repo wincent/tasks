@@ -11,7 +11,9 @@ use std::process::Stdio;
 use std::thread;
 
 use common::{PtyOptions, PtySize, open_pty, pty_stdio_all, send_signal, set_nonblocking};
-use fixtures::{run_git, run_git_stdin, tasks_cmd, write_executable};
+use fixtures::{clean_env, invoke_cli, run_git, tasks_cmd, test_sig_env, write_executable};
+use tasks::discovery::{OpenHooks, open_fail_closed};
+use tasks::store::TaskStore;
 use tempfile::TempDir;
 
 fn init_tasks_repo(tmp: &TempDir, prefix: &str) -> (PathBuf, PathBuf) {
@@ -25,32 +27,15 @@ fn init_tasks_repo(tmp: &TempDir, prefix: &str) -> (PathBuf, PathBuf) {
     run_git(&repo, &["add", "README.md", ".gitignore"]);
     run_git(&repo, &["commit", "-m", "initial"]);
 
-    // Commit `.tasks.yml` on orphan `refs/heads/tasks` matching Go setup.
-    let blob = run_git_stdin(
-        &repo,
-        &["hash-object", "-w", "--stdin"],
-        format!("prefix: {prefix}\n").as_bytes(),
-    )
-    .trim()
-    .to_owned();
-    let tree = run_git_stdin(
-        &repo,
-        &["mktree"],
-        format!("100644 blob {blob}\t.tasks.yml\n").as_bytes(),
-    )
-    .trim()
-    .to_owned();
-    let commit = run_git(
-        &repo,
-        &["commit-tree", &tree, "-m", "chore: initialize task store"],
-    )
-    .trim()
-    .to_owned();
-    run_git(&repo, &["update-ref", "refs/heads/tasks", &commit, ""]);
+    let repo = fs::canonicalize(&repo).unwrap();
+    let home = fs::canonicalize(&home).unwrap();
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    TaskStore::init(&opened, &env, prefix, None, &test_sig_env(), false).unwrap();
     (repo, home)
 }
 
-fn run_piped(
+fn run_piped_bin(
     repo: &Path,
     home: &Path,
     args: &[&str],
@@ -179,7 +164,7 @@ fn run_in_pty_until(
 fn test_help_usage_exit_codes_and_typo_autocorrection_parity() {
     let tmp = TempDir::new().unwrap();
     let (repo, home) = init_tasks_repo(&tmp, "PAR");
-    let (code, out, err) = run_piped(&repo, &home, &["init"], &[]);
+    let (code, out, err) = invoke_cli(&repo, &home, &["init"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out.trim(),
@@ -190,13 +175,13 @@ fn test_help_usage_exit_codes_and_typo_autocorrection_parity() {
     );
 
     // `help <unknown>` exits 2.
-    let (code, _, err) = run_piped(&repo, &home, &["help", "unknowncmd"], &[]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["help", "unknowncmd"]);
     assert_eq!(code, 2);
     assert_eq!(err.trim(), "tasks: unknown command: unknowncmd");
 
     // `help comment` and `help close` retain 2-space option indentation and full editor note.
     for cmd in ["comment", "close"] {
-        let (code, out, _) = run_piped(&repo, &home, &["help", cmd], &[]);
+        let (code, out, _) = invoke_cli(&repo, &home, &["help", cmd]);
         assert_eq!(code, 0);
         assert!(
             out.contains("\n  --body TEXT       Use the given text.\n"),
@@ -209,7 +194,7 @@ fn test_help_usage_exit_codes_and_typo_autocorrection_parity() {
     }
 
     // `help go`, `help create`, `help archive`, and `help list` stay aligned and accurate.
-    let (code, out, _) = run_piped(&repo, &home, &["help", "go"], &[]);
+    let (code, out, _) = invoke_cli(&repo, &home, &["help", "go"]);
     assert_eq!(code, 0);
     assert!(!out.contains("resume"), "{out}");
     assert!(
@@ -223,21 +208,21 @@ fn test_help_usage_exit_codes_and_typo_autocorrection_parity() {
         "{out}"
     );
 
-    let (code, out, _) = run_piped(&repo, &home, &["help", "create"], &[]);
+    let (code, out, _) = invoke_cli(&repo, &home, &["help", "create"]);
     assert_eq!(code, 0);
     assert!(
         out.contains("Without --body or --body-file, open your editor in an interactive terminal."),
         "{out}"
     );
 
-    let (code, out, _) = run_piped(&repo, &home, &["help", "archive"], &[]);
+    let (code, out, _) = invoke_cli(&repo, &home, &["help", "archive"]);
     assert_eq!(code, 0);
     assert!(
         out.contains("Use `tasks unarchive NUMBER [NUMBER ...]` to restore tickets."),
         "{out}"
     );
 
-    let (code, out, _) = run_piped(&repo, &home, &["help", "list"], &[]);
+    let (code, out, _) = invoke_cli(&repo, &home, &["help", "list"]);
     assert_eq!(code, 0);
     assert!(
         out.contains(
@@ -252,57 +237,46 @@ fn test_help_usage_exit_codes_and_typo_autocorrection_parity() {
         "{out}"
     );
 
-    // Unknown option, bad status, bad topic, missing search/sh/create args all exit 2 with Go messages.
-    let (code, _, err) = run_piped(&repo, &home, &["list", "--unknown-flag"], &[]);
-    assert_eq!(code, 2);
-    assert_eq!(err.trim(), "tasks: unrecognized argument: --unknown-flag");
-
-    let (code, _, err) = run_piped(&repo, &home, &["list", "bogus"], &[]);
+    // Distinct usage error wording assertions (exit 2).
+    let (code, _, err) = invoke_cli(&repo, &home, &["list", "bogus"]);
     assert_eq!(code, 2);
     assert_eq!(err.trim(), "tasks: invalid status: bogus");
 
-    let (code, _, err) = run_piped(&repo, &home, &["create", "--topic", "tasks", "Bad"], &[]);
-    assert_eq!(code, 2);
-    assert_eq!(
-        err.trim(),
-        "tasks: --topic requires a local implementation branch name; got \"tasks\""
-    );
-
-    let (code, _, err) = run_piped(&repo, &home, &["search"], &[]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["search"]);
     assert_eq!(code, 2);
     assert_eq!(
         err.trim(),
         "tasks: `tasks search` requires one literal title pattern (PATTERN)"
     );
 
-    let (code, _, err) = run_piped(&repo, &home, &["sh", "1"], &[]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["sh", "1"]);
     assert_eq!(code, 2);
     assert_eq!(
         err.trim(),
         "tasks: `tasks sh` expects a task number and a command"
     );
 
-    let (code, _, err) = run_piped(&repo, &home, &["config", "extra"], &[]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["config", "extra"]);
     assert_eq!(code, 2);
     assert_eq!(
         err.trim(),
         "tasks: `tasks config` expects 0 positional argument(s)"
     );
 
-    // Typo autocorrection: read-only `lst` executes with warning; mutating `clenaup --apply` and `mrege` refuse with exit 2.
-    let (code, _, err) = run_piped(&repo, &home, &["lst"], &[]);
+    // Typo autocorrection: read-only `lst` executes with warning; mutating `clenaup --apply` and `creat` refuse with exit 2.
+    let (code, _, err) = invoke_cli(&repo, &home, &["lst"]);
     assert_eq!(code, 0, "{err}");
     assert!(
         err.contains("warning: subcommand `lst` does not exist; using `list` instead."),
         "{err}"
     );
-    let (code, _, err) = run_piped(&repo, &home, &["clenaup", "--apply"], &[]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["clenaup", "--apply"]);
     assert_eq!(code, 2);
     assert_eq!(
         err.trim(),
         "tasks: subcommand `clenaup` does not exist; did you mean `cleanup`?"
     );
-    let (code, _, err) = run_piped(&repo, &home, &["creat", "T", "--body", "b"], &[]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["creat", "T", "--body", "b"]);
     assert_eq!(code, 2);
     assert_eq!(
         err.trim(),
@@ -314,27 +288,27 @@ fn test_help_usage_exit_codes_and_typo_autocorrection_parity() {
 fn test_show_archived_worktree_missing_check_multi_and_editor_banners_parity() {
     let tmp = TempDir::new().unwrap();
     let (repo, home) = init_tasks_repo(&tmp, "PAR");
-    let (code, _, err) = run_piped(&repo, &home, &["init"], &[]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["init"]);
     assert_eq!(code, 0, "{err}");
 
     // Empty `show` diagnostic.
-    let (code, _, err) = run_piped(&repo, &home, &["show"], &[]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["show"]);
     assert_eq!(code, 1);
     assert_eq!(err.trim(), "tasks: no tasks in the shared store");
 
     // Non-TTY create/comment/close without --body fail closed.
-    let (code, _, err) = run_piped(&repo, &home, &["create", "No body"], &[]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "No body"]);
     assert_eq!(code, 1);
     assert_eq!(
         err.trim(),
         "tasks: --body or --body-file is required outside an interactive terminal (use `--body-file -` for stdin)"
     );
 
-    let (code, _, err) = run_piped(&repo, &home, &["create", "First", "--body", "Body"], &[]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "First", "--body", "Body"]);
     assert_eq!(code, 0, "{err}");
 
     for cmd in ["comment", "close"] {
-        let (code, _, err) = run_piped(&repo, &home, &[cmd, "1"], &[]);
+        let (code, _, err) = invoke_cli(&repo, &home, &[cmd, "1"]);
         assert_eq!(code, 1);
         assert_eq!(
             err.trim(),
@@ -343,19 +317,19 @@ fn test_show_archived_worktree_missing_check_multi_and_editor_banners_parity() {
     }
 
     // `worktree` on missing task exits 1; `sh` / `tail` / `merge` missing diagnostics match Go.
-    let (code, _, err) = run_piped(&repo, &home, &["worktree", "99"], &[]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["worktree", "99"]);
     assert_eq!(code, 1);
     assert!(err.contains("PAR-99"), "{err}");
 
-    let (code, _, err) = run_piped(&repo, &home, &["sh", "1", "true"], &[]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["sh", "1", "true"]);
     assert_eq!(code, 1);
     assert_eq!(err.trim(), "tasks: no checkout for PAR-1");
 
-    let (code, _, err) = run_piped(&repo, &home, &["tail", "1"], &[]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["tail", "1"]);
     assert_eq!(code, 1);
     assert_eq!(err.trim(), "tasks: no saved Pi session for PAR-1");
 
-    let (code, _, err) = run_piped(&repo, &home, &["merge", "1"], &[]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
     assert_eq!(code, 1);
     assert_eq!(
         err.trim(),
@@ -363,10 +337,10 @@ fn test_show_archived_worktree_missing_check_multi_and_editor_banners_parity() {
     );
 
     // Archived `show`: prepends blockquote notice normally; prints notice to stderr with `--raw`.
-    let (code, _, err) = run_piped(&repo, &home, &["archive", "1"], &[]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["archive", "1"]);
     assert_eq!(code, 0, "{err}");
 
-    let (code, out, err) = run_piped(&repo, &home, &["show", "1"], &[]);
+    let (code, out, err) = invoke_cli(&repo, &home, &["show", "1"]);
     assert_eq!(code, 0, "{err}");
     assert!(
         out.starts_with("> PAR-1 is archived.\n\n# PAR-1: First\n"),
@@ -374,12 +348,12 @@ fn test_show_archived_worktree_missing_check_multi_and_editor_banners_parity() {
     );
     assert!(err.is_empty());
 
-    let (code, out, err) = run_piped(&repo, &home, &["show", "1", "--raw"], &[]);
+    let (code, out, err) = invoke_cli(&repo, &home, &["show", "1", "--raw"]);
     assert_eq!(code, 0, "{err}");
     assert!(out.starts_with("# PAR-1: First\n"), "{out:?}");
     assert_eq!(err.trim(), "PAR-1 is archived.");
 
-    let (code, _, err) = run_piped(&repo, &home, &["unarchive", "1"], &[]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["unarchive", "1"]);
     assert_eq!(code, 0, "{err}");
 
     // TTY editor banners + empty cancel messages for create, edit, comment, close.
@@ -439,7 +413,7 @@ fn test_show_archived_worktree_missing_check_multi_and_editor_banners_parity() {
     run_git(&td, &["add", "."]);
     run_git(&td, &["commit", "-m", "add malformed tickets"]);
 
-    let (code, _, err) = run_piped(&repo, &home, &["check"], &[]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["check"]);
     assert_eq!(code, 1);
     let canon_td = fs::canonicalize(&td).unwrap();
     assert!(
@@ -453,18 +427,13 @@ fn test_show_archived_worktree_missing_check_multi_and_editor_banners_parity() {
 fn test_run_missing_pi_needs_attention_styling_and_tail_header_parity() {
     let tmp = TempDir::new().unwrap();
     let (repo, home) = init_tasks_repo(&tmp, "RUN");
-    let (code, _, err) = run_piped(&repo, &home, &["init"], &[]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["init"]);
     assert_eq!(code, 0, "{err}");
-    let (code, _, err) = run_piped(
-        &repo,
-        &home,
-        &["create", "Task one", "--body", "Do it"],
-        &[],
-    );
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Task one", "--body", "Do it"]);
     assert_eq!(code, 0, "{err}");
 
     // Missing `pi` on PATH fails cleanly BEFORE creating a worktree or printing launch header.
-    let (code, out, err) = run_piped(&repo, &home, &["run", "1"], &[("PATH", "/usr/bin:/bin")]);
+    let (code, out, err) = run_piped_bin(&repo, &home, &["run", "1"], &[("PATH", "/usr/bin:/bin")]);
     assert_eq!(code, 1);
     assert!(out.is_empty(), "{out:?}");
     assert_eq!(err.trim(), "tasks: pi executable not found on PATH");
@@ -532,7 +501,7 @@ printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop",
     );
 
     // Undocumented `--no-follow` flag is rejected with exit code 2 matching Go.
-    let (code, out, err) = run_piped(&repo, &home, &["tail", "1", "--no-follow"], &[]);
+    let (code, out, err) = invoke_cli(&repo, &home, &["tail", "1", "--no-follow"]);
     assert_eq!(code, 2, "stdout={out:?} stderr={err:?}");
     assert!(out.is_empty());
     assert!(
@@ -549,19 +518,9 @@ fn test_tail_epipe_invalid_header_legacy_launch_and_infer_wrapper() {
 
     let tmp = TempDir::new().unwrap();
     let (repo, home) = init_tasks_repo(&tmp, "TAIL");
-    let (code, _, err) = run_piped(
-        &repo,
-        &home,
-        &["create", "Tail target", "--body", "spec"],
-        &[],
-    );
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Tail target", "--body", "spec"]);
     assert_eq!(code, 0, "{err}");
-    let (code, _, err) = run_piped(
-        &repo,
-        &home,
-        &["create", "Second task", "--body", "spec"],
-        &[],
-    );
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Second task", "--body", "spec"]);
     assert_eq!(code, 0, "{err}");
 
     let common_dir = fs::canonicalize(repo.join(".git")).unwrap();
@@ -683,7 +642,7 @@ fn test_tail_epipe_invalid_header_legacy_launch_and_infer_wrapper() {
         },
     )
     .unwrap();
-    let (code, out, err) = run_piped(&repo, &home, &["tail", "1"], &[]);
+    let (code, out, err) = invoke_cli(&repo, &home, &["tail", "1"]);
     assert_eq!(code, 1, "stdout={out:?} stderr={err:?}");
     assert!(out.is_empty());
     assert!(
@@ -698,7 +657,7 @@ fn test_tail_epipe_invalid_header_legacy_launch_and_infer_wrapper() {
     // 5. Active-inference error wrapper when claim-2.json is corrupt.
     let mut corrupt_claim = fs::File::create(state_dir.join("claim-2.json")).unwrap();
     corrupt_claim.write_all(b"{not json").unwrap();
-    let (code, out, err) = run_piped(&repo, &home, &["tail"], &[]);
+    let (code, out, err) = invoke_cli(&repo, &home, &["tail"]);
     assert_eq!(code, 1, "stdout={out:?} stderr={err:?}");
     assert!(out.is_empty());
     assert!(

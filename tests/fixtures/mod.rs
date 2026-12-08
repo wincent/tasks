@@ -466,8 +466,19 @@ impl TestEnv {
         (status.code().unwrap_or(-1), reader.join().unwrap())
     }
 
+    pub fn invoke_cli(&self, args: &[&str]) -> (i32, String, String) {
+        invoke_cli_with(
+            &self.repo_dir,
+            args,
+            CliOpts {
+                xdg: Some(&self.xdg_dir),
+                ..CliOpts::piped(self.tmp.path())
+            },
+        )
+    }
+
     pub fn create_task(&self, title: &str, body: &str) {
-        let (code, _, err) = self.run_tasks(&["create", title, "--body", body], &[]);
+        let (code, _, err) = self.invoke_cli(&["create", title, "--body", body]);
         assert_eq!(code, 0, "create {title:?} failed: {err}");
     }
 

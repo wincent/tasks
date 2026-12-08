@@ -22,7 +22,7 @@ use tasks::cli::workflow::{
     TaskSessionRecord, checkout_use_lock_path, find_checkout, write_task_session,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
-use tasks::state::{StateLock, repo_state_dir};
+use tasks::state::{LockError, StateLock, probe_any_lock_held, repo_state_dir};
 use tempfile::TempDir;
 
 fn invoke_in_process(
@@ -763,6 +763,15 @@ fn test_sh_shared_lock_survives_sigkill_and_background_child() {
     send_signal(child.id() as libc::pid_t, libc::SIGKILL).expect("send SIGKILL to tasks sh");
     let status = child.wait().unwrap();
     assert_eq!(status.signal(), Some(libc::SIGKILL));
+
+    // Shared checkout-use lock stays held (exclusive fails Busy, concurrent shared succeeds).
+    assert!(
+        matches!(StateLock::try_exclusive(&lease_path), Err(LockError::Busy)),
+        "checkout-use lease lost after tasks sh launcher SIGKILL"
+    );
+    assert!(probe_any_lock_held(&lease_path).unwrap());
+    let shared_ok = StateLock::try_shared(&lease_path).unwrap();
+    drop(shared_ok);
 
     // Surviving child must still hold the shared checkout-use flock, blocking cleanup!
     let cleanup_out = run_tasks_bin(&repo_dir, &home, &[], &["cleanup", "1", "--apply"]);

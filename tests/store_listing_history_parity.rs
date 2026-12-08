@@ -7,10 +7,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use fixtures::{
-    CliOpts, clean_env, dated_sig_env as sig_env, init_tasks_repo_with, invoke_cli_with, run_git,
-    run_git_env, run_git_stdin,
-};
+use fixtures::{CliOpts, clean_env, init_tasks_repo_with, invoke_cli_with, run_git, run_git_stdin};
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::tree_at;
 use tasks::store::{BRANCH, CONFIG_SETUP, TaskStore};
@@ -706,134 +703,100 @@ fn test_batched_updated_history_archive_moves_merges_and_320_task_benchmark() {
     {
         let tmp = TempDir::new().unwrap();
         let (repo, home) = init_repo(&tmp, "HIS", false);
-        let cfg_blob = hash_blob(&repo, b"prefix: HIS\n");
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let gix_repo = &opened.repo;
+
+        let make_commit =
+            |tree: gix::ObjectId, parents: &[gix::ObjectId], ts: i64, msg: &str| -> gix::ObjectId {
+                let sig = gix::actor::Signature {
+                    name: "Tester".into(),
+                    email: "tester@example.invalid".into(),
+                    time: gix::date::Time::new(ts, 0),
+                };
+                let commit = gix::objs::Commit {
+                    tree,
+                    parents: parents.iter().copied().collect(),
+                    author: sig.clone(),
+                    committer: sig,
+                    encoding: None,
+                    message: format!("{msg}\n").into(),
+                    extra_headers: Vec::new(),
+                };
+                gix_repo.write_object(commit).unwrap().detach()
+            };
+        let empty = gix::ObjectId::empty_tree(gix_repo.object_hash());
+        let build_tree = |entries: &[(&str, gix::objs::tree::EntryKind, gix::ObjectId)]| {
+            let mut editor = gix_repo.edit_tree(empty).unwrap();
+            for &(path, kind, id) in entries {
+                editor.upsert(path, kind, id).unwrap();
+            }
+            editor.write().unwrap().detach()
+        };
+
+        let cfg_blob = gix_repo.write_blob(b"prefix: HIS\n").unwrap().detach();
+        let t1_blob = gix_repo
+            .write_blob(b"# HIS-1: Archive me\n\nStatus: done\n")
+            .unwrap()
+            .detach();
+        let t2_blob = gix_repo
+            .write_blob(b"# HIS-2: Mode change\n\nStatus: open\n")
+            .unwrap()
+            .detach();
+        let t3_blob = gix_repo
+            .write_blob(b"# HIS-3: Side branch\n\nStatus: open\n")
+            .unwrap()
+            .detach();
+        let t4_blob = gix_repo
+            .write_blob(b"# HIS-4: Merge introduced\n\nStatus: open\n")
+            .unwrap()
+            .detach();
+
+        let blob = gix::objs::tree::EntryKind::Blob;
+        let exec = gix::objs::tree::EntryKind::BlobExecutable;
 
         // Commit 1 (2024-01-10): create HIS-1 and HIS-2
-        let t1_blob = hash_blob(&repo, b"# HIS-1: Archive me\n\nStatus: done\n");
-        let t2_blob = hash_blob(&repo, b"# HIS-2: Mode change\n\nStatus: open\n");
-        let tree1 = mktree_bytes(
-            &repo,
-            format!(
-                "100644 blob {cfg_blob}\t.tasks.yml\n\
-                 100644 blob {t1_blob}\tHIS-1 Archive me.md\n\
-                 100644 blob {t2_blob}\tHIS-2 Mode change.md\n"
-            )
-            .as_bytes(),
-        );
+        let tree1 = build_tree(&[
+            (".tasks.yml", blob, cfg_blob),
+            ("HIS-1 Archive me.md", blob, t1_blob),
+            ("HIS-2 Mode change.md", blob, t2_blob),
+        ]);
         let c1_ts = 1_704_844_800i64; // 2024-01-10T00:00:00Z
-        let c1 = run_git_env(
-            &repo,
-            &["commit-tree", &tree1, "-m", "create 1 and 2"],
-            &[
-                ("GIT_AUTHOR_DATE", &format!("{c1_ts} +0000")),
-                ("GIT_COMMITTER_DATE", &format!("{c1_ts} +0000")),
-            ],
-        )
-        .trim()
-        .to_owned();
+        let c1 = make_commit(tree1, &[], c1_ts, "create 1 and 2");
 
         // Commit 2 on branch A (2024-02-15): archive HIS-1 and chmod +x HIS-2 (neither is an edit!)
-        let arch0 = mktree_bytes(
-            &repo,
-            format!("100644 blob {t1_blob}\tHIS-1 Archive me.md\n").as_bytes(),
-        );
-        let arch = mktree_bytes(&repo, format!("040000 tree {arch0}\t0\n").as_bytes());
-        let tree2 = mktree_bytes(
-            &repo,
-            format!(
-                "100644 blob {cfg_blob}\t.tasks.yml\n\
-                 040000 tree {arch}\tarchive\n\
-                 100755 blob {t2_blob}\tHIS-2 Mode change.md\n"
-            )
-            .as_bytes(),
-        );
+        let tree2 = build_tree(&[
+            (".tasks.yml", blob, cfg_blob),
+            ("archive/0/HIS-1 Archive me.md", blob, t1_blob),
+            ("HIS-2 Mode change.md", exec, t2_blob),
+        ]);
         let c2_ts = 1_707_955_200i64; // 2024-02-15T00:00:00Z
-        let c2 = run_git_env(
-            &repo,
-            &[
-                "commit-tree",
-                &tree2,
-                "-p",
-                &c1,
-                "-m",
-                "archive 1 and mode 2",
-            ],
-            &[
-                ("GIT_AUTHOR_DATE", &format!("{c2_ts} +0000")),
-                ("GIT_COMMITTER_DATE", &format!("{c2_ts} +0000")),
-            ],
-        )
-        .trim()
-        .to_owned();
+        let c2 = make_commit(tree2, &[c1], c2_ts, "archive 1 and mode 2");
 
         // Commit 3 on side branch B (2024-01-20, parent c1): create HIS-3
-        let t3_blob = hash_blob(&repo, b"# HIS-3: Side branch\n\nStatus: open\n");
-        let tree3 = mktree_bytes(
-            &repo,
-            format!(
-                "100644 blob {cfg_blob}\t.tasks.yml\n\
-                 100644 blob {t1_blob}\tHIS-1 Archive me.md\n\
-                 100644 blob {t2_blob}\tHIS-2 Mode change.md\n\
-                 100644 blob {t3_blob}\tHIS-3 Side branch.md\n"
-            )
-            .as_bytes(),
-        );
+        let tree3 = build_tree(&[
+            (".tasks.yml", blob, cfg_blob),
+            ("HIS-1 Archive me.md", blob, t1_blob),
+            ("HIS-2 Mode change.md", blob, t2_blob),
+            ("HIS-3 Side branch.md", blob, t3_blob),
+        ]);
         let c3_ts = 1_705_708_800i64; // 2024-01-20T00:00:00Z
-        let c3 = run_git_env(
-            &repo,
-            &[
-                "commit-tree",
-                &tree3,
-                "-p",
-                &c1,
-                "-m",
-                "create 3 on side branch",
-            ],
-            &[
-                ("GIT_AUTHOR_DATE", &format!("{c3_ts} +0000")),
-                ("GIT_COMMITTER_DATE", &format!("{c3_ts} +0000")),
-            ],
-        )
-        .trim()
-        .to_owned();
+        let c3 = make_commit(tree3, &[c1], c3_ts, "create 3 on side branch");
 
         // Commit 4 merge (2024-03-01, parents c2 and c3): keeps HIS-1 archived, HIS-2 mode-changed,
         // brings HIS-3 from 2nd parent c3, and introduces HIS-4 in the merge itself!
-        let t4_blob = hash_blob(&repo, b"# HIS-4: Merge introduced\n\nStatus: open\n");
-        let tree4 = mktree_bytes(
-            &repo,
-            format!(
-                "100644 blob {cfg_blob}\t.tasks.yml\n\
-                 040000 tree {arch}\tarchive\n\
-                 100755 blob {t2_blob}\tHIS-2 Mode change.md\n\
-                 100644 blob {t3_blob}\tHIS-3 Side branch.md\n\
-                 100644 blob {t4_blob}\tHIS-4 Merge introduced.md\n"
-            )
-            .as_bytes(),
-        );
+        let tree4 = build_tree(&[
+            (".tasks.yml", blob, cfg_blob),
+            ("archive/0/HIS-1 Archive me.md", blob, t1_blob),
+            ("HIS-2 Mode change.md", exec, t2_blob),
+            ("HIS-3 Side branch.md", blob, t3_blob),
+            ("HIS-4 Merge introduced.md", blob, t4_blob),
+        ]);
         let c4_ts = 1_709_251_200i64; // 2024-03-01T00:00:00Z
-        let c4 = run_git_env(
-            &repo,
-            &[
-                "commit-tree",
-                &tree4,
-                "-p",
-                &c2,
-                "-p",
-                &c3,
-                "-m",
-                "merge branches",
-            ],
-            &[
-                ("GIT_AUTHOR_DATE", &format!("{c4_ts} +0000")),
-                ("GIT_COMMITTER_DATE", &format!("{c4_ts} +0000")),
-            ],
-        )
-        .trim()
-        .to_owned();
-        run_git(&repo, &["update-ref", BRANCH, &c4]);
+        let c4 = make_commit(tree4, &[c2, c3], c4_ts, "merge branches");
+        drop(opened);
+        run_git(&repo, &["update-ref", BRANCH, &c4.to_string()]);
 
-        let env = clean_env(&home);
         let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
         let store = TaskStore::open(&opened, &env).unwrap();
         let mut hist = store.task_history(store.head_id);
@@ -914,32 +877,118 @@ fn test_batched_updated_history_archive_moves_merges_and_320_task_benchmark() {
         let (repo, home) = init_repo(&tmp, "BENCH", false);
         let env = clean_env(&home);
         let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-        let mut store = TaskStore::open(&opened, &env).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
 
+        // Build the 320-commit chain directly via `gix` object/tree builders
+        // plus one `update-ref` per ADR-0011 so fixture setup does not dominate
+        // the benchmark wall time.
         const N: usize = 320;
         let base_ts = 1_700_000_000i64;
+        let initial_head = store.head_id;
+        let initial_tree = opened
+            .repo
+            .find_commit(initial_head)
+            .unwrap()
+            .tree()
+            .unwrap();
+        let mut root_entries: Vec<gix::objs::tree::Entry> = initial_tree
+            .iter()
+            .map(|e| {
+                let e = e.unwrap();
+                gix::objs::tree::Entry {
+                    mode: e.mode(),
+                    filename: e.filename().to_owned(),
+                    oid: e.object_id(),
+                }
+            })
+            .collect();
+        let mut archive0_entries: Vec<gix::objs::tree::Entry> = Vec::with_capacity(160);
+        let mut archive_entry_idx: Option<usize> = None;
+        let mut parent_id = initial_head;
         for i in 1..=N {
             let status = if i <= 160 { "done" } else { "open" };
-            let rel = if i <= 160 {
-                format!("archive/0/BENCH-{i} Task {i}.md")
-            } else {
-                format!("BENCH-{i} Task {i}.md")
-            };
+            let filename = format!("BENCH-{i} Task {i}.md");
             let body = format!(
                 "# BENCH-{i}: Task {i}\n\nStatus: {status}\n\n## Description\n\nBody {i}.\n"
             );
             let ts = base_ts + (i as i64) * 60;
-            store
-                .commit_changes(
-                    &[(&rel, body.as_bytes())],
-                    &[],
-                    &format!("chore: add BENCH-{i}"),
-                    &sig_env(ts),
-                )
-                .unwrap();
+            let blob_id = opened.repo.write_blob(body.as_bytes()).unwrap().detach();
+            let entry = gix::objs::tree::Entry {
+                mode: gix::objs::tree::EntryKind::Blob.into(),
+                filename: filename.into(),
+                oid: blob_id,
+            };
+            if i <= 160 {
+                archive0_entries.push(entry);
+                archive0_entries.sort();
+                let arch0_id = opened
+                    .repo
+                    .write_object(gix::objs::Tree {
+                        entries: archive0_entries.clone(),
+                    })
+                    .unwrap()
+                    .detach();
+                let arch_id = opened
+                    .repo
+                    .write_object(gix::objs::Tree {
+                        entries: vec![gix::objs::tree::Entry {
+                            mode: gix::objs::tree::EntryKind::Tree.into(),
+                            filename: "0".into(),
+                            oid: arch0_id,
+                        }],
+                    })
+                    .unwrap()
+                    .detach();
+                if let Some(idx) = archive_entry_idx {
+                    root_entries[idx].oid = arch_id;
+                } else {
+                    root_entries.push(gix::objs::tree::Entry {
+                        mode: gix::objs::tree::EntryKind::Tree.into(),
+                        filename: "archive".into(),
+                        oid: arch_id,
+                    });
+                    root_entries.sort();
+                    archive_entry_idx = root_entries.iter().position(|e| e.filename == "archive");
+                }
+            } else {
+                root_entries.push(entry);
+                root_entries.sort();
+            }
+            let tree_id = opened
+                .repo
+                .write_object(gix::objs::Tree {
+                    entries: root_entries.clone(),
+                })
+                .unwrap()
+                .detach();
+            let sig = gix::actor::Signature {
+                name: "Tester".into(),
+                email: "tester@example.invalid".into(),
+                time: gix::date::Time::new(ts, 0),
+            };
+            let commit = gix::objs::Commit {
+                tree: tree_id,
+                parents: [parent_id].into(),
+                author: sig.clone(),
+                committer: sig,
+                encoding: None,
+                message: format!("chore: add BENCH-{i}\n").into(),
+                extra_headers: Vec::new(),
+            };
+            parent_id = opened.repo.write_object(commit).unwrap().detach();
         }
+        drop(initial_tree);
         drop(store);
         drop(opened);
+        run_git(
+            &repo,
+            &[
+                "update-ref",
+                BRANCH,
+                &parent_id.to_string(),
+                &initial_head.to_string(),
+            ],
+        );
 
         let start = Instant::now();
         let (code, out, err) = invoke_cli_opts(

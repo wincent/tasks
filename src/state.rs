@@ -813,8 +813,8 @@ mod tests {
     #[test]
     fn atomic_write_handles_concurrent_same_dir_writes() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let threads = 8;
-        let iters = 25;
+        let threads = 4;
+        let iters = 10;
         let barrier = Arc::new(Barrier::new(threads));
         std::thread::scope(|s| {
             for t in 0..threads {

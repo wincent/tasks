@@ -1121,6 +1121,93 @@ fn test_go_validates_topic_and_reference_title_before_commit() {
         ),
         (&["go", "42"][..], 2, "use `tasks run 42`"),
         (&["go", "GO-42"][..], 2, "use `tasks run 42`"),
+        (
+            &[
+                "go",
+                "Should not launch",
+                "--background",
+                "--topic",
+                "TASK/go-1",
+            ][..],
+            2,
+            "reserved task/",
+        ),
+        (
+            &[
+                "go",
+                "Should not launch",
+                "--background",
+                "--topic",
+                "Task/Mixed",
+            ][..],
+            2,
+            "reserved task/",
+        ),
+        (
+            &[
+                "go",
+                "Should not launch",
+                "--background",
+                "--topic",
+                "tasks",
+            ][..],
+            2,
+            "--topic requires a local implementation branch name; got \"tasks\"",
+        ),
+        (
+            &[
+                "go",
+                "Should not launch",
+                "--background",
+                "--topic",
+                "TASKS",
+            ][..],
+            2,
+            "--topic requires a local implementation branch name",
+        ),
+        (
+            &[
+                "go",
+                "Should not launch",
+                "--background",
+                "--topic",
+                "refs/heads/feature",
+            ][..],
+            2,
+            "--topic requires a local implementation branch name",
+        ),
+        (
+            &[
+                "go",
+                "Should not launch",
+                "--background",
+                "--topic",
+                "bad..name",
+            ][..],
+            2,
+            "--topic requires a local implementation branch name",
+        ),
+        (
+            &[
+                "go",
+                "Should not launch",
+                "--background",
+                "--topic",
+                "has space",
+            ][..],
+            2,
+            "--topic requires a local implementation branch name",
+        ),
+        (
+            &["go", "Should not launch", "--background", "--topic", "@"][..],
+            2,
+            "--topic requires a local implementation branch name",
+        ),
+        (
+            &["go", "Should not launch", "--background", "--topic", ""][..],
+            2,
+            "--topic requires a local implementation branch name",
+        ),
     ] {
         let (code, _, err) = invoke(&repo_dir, args, CliOpts::non_tty(tmp.path()));
         assert_eq!(code, expected_code, "expected failure for {args:?}");
@@ -1289,31 +1376,27 @@ fn test_body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_ove
     let tmp = TempDir::new().unwrap();
     let repo_dir = init_basic_repo(&tmp);
     init_store(&repo_dir, tmp.path(), "DEMO");
+
     // 1. Named pipe (FIFO) passed via --body-file succeeds.
     let fifo = tmp.path().join("task-body.fifo");
     make_fifo(&fifo);
     let writer = spawn_fifo_writer(&fifo, b"Description delivered via FIFO\n");
-    let out = tasks_cmd(&repo_dir, tmp.path())
-        .args(["create", "FIFO Task", "--body-file"])
-        .arg(&fifo)
-        .output()
-        .expect("run tasks create --body-file fifo");
-    writer.finish().unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "FIFO --body-file failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+    let (code, _, err) = invoke(
+        &repo_dir,
+        &["create", "FIFO Task", "--body-file", fifo.to_str().unwrap()],
+        CliOpts::non_tty(tmp.path()),
     );
-    let show = tasks_cmd(&repo_dir, tmp.path())
-        .args(["show", "1", "--raw"])
-        .output()
-        .expect("run tasks show");
-    assert_eq!(show.status.code(), Some(0));
+    writer.finish().unwrap();
+    assert_eq!(code, 0, "FIFO --body-file failed: {err}");
+    let (code, show_out, show_err) = invoke(
+        &repo_dir,
+        &["show", "1", "--raw"],
+        CliOpts::non_tty(tmp.path()),
+    );
+    assert_eq!(code, 0, "{show_err}");
     assert!(
-        String::from_utf8_lossy(&show.stdout).contains("Description delivered via FIFO"),
-        "expected FIFO body in task, got:\n{}",
-        String::from_utf8_lossy(&show.stdout)
+        show_out.contains("Description delivered via FIFO"),
+        "expected FIFO body in task, got:\n{show_out}"
     );
 
     // 2. Shell process substitution (<(...)) passed via --body-file succeeds.
@@ -1332,48 +1415,53 @@ fn test_body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_ove
         "process substitution --body-file failed: {}",
         String::from_utf8_lossy(&ps_out.stderr)
     );
-    let show2 = tasks_cmd(&repo_dir, tmp.path())
-        .args(["show", "2", "--raw"])
-        .output()
-        .expect("run tasks show 2");
-    assert_eq!(show2.status.code(), Some(0));
+    let (code, show2_out, show2_err) = invoke(
+        &repo_dir,
+        &["show", "2", "--raw"],
+        CliOpts::non_tty(tmp.path()),
+    );
+    assert_eq!(code, 0, "{show2_err}");
     assert!(
-        String::from_utf8_lossy(&show2.stdout).contains("From process substitution"),
-        "expected process substitution body in task, got:\n{}",
-        String::from_utf8_lossy(&show2.stdout)
+        show2_out.contains("From process substitution"),
+        "expected process substitution body in task, got:\n{show2_out}"
     );
 
     // 3. Directory passed to --body-file is rejected.
     let body_dir = tmp.path().join("body-dir");
     fs::create_dir(&body_dir).unwrap();
-    let dir_out = tasks_cmd(&repo_dir, tmp.path())
-        .args(["create", "Dir Task", "--body-file"])
-        .arg(&body_dir)
-        .output()
-        .expect("run tasks create --body-file dir");
-    assert_eq!(dir_out.status.code(), Some(1));
+    let (code, _, dir_err) = invoke(
+        &repo_dir,
+        &[
+            "create",
+            "Dir Task",
+            "--body-file",
+            body_dir.to_str().unwrap(),
+        ],
+        CliOpts::non_tty(tmp.path()),
+    );
+    assert_eq!(code, 1);
     assert!(
-        String::from_utf8_lossy(&dir_out.stderr)
-            .to_ascii_lowercase()
-            .contains("is a directory"),
-        "expected directory error, got: {}",
-        String::from_utf8_lossy(&dir_out.stderr)
+        dir_err.to_ascii_lowercase().contains("is a directory"),
+        "expected directory error, got: {dir_err}"
     );
 
     // 4. --body-file exceeding 8 MiB is rejected with the byte limit.
     let huge_body = tmp.path().join("huge-body.txt");
     fs::write(&huge_body, vec![b'a'; (8 << 20) + 1]).unwrap();
-    let huge_out = tasks_cmd(&repo_dir, tmp.path())
-        .args(["create", "Huge Task", "--body-file"])
-        .arg(&huge_body)
-        .output()
-        .expect("run tasks create --body-file huge");
-    assert_eq!(huge_out.status.code(), Some(1));
+    let (code, _, huge_err) = invoke(
+        &repo_dir,
+        &[
+            "create",
+            "Huge Task",
+            "--body-file",
+            huge_body.to_str().unwrap(),
+        ],
+        CliOpts::non_tty(tmp.path()),
+    );
+    assert_eq!(code, 1);
     assert!(
-        String::from_utf8_lossy(&huge_out.stderr)
-            .contains("file exceeds maximum size of 8388608 bytes"),
-        "expected 8 MiB limit error, got: {}",
-        String::from_utf8_lossy(&huge_out.stderr)
+        huge_err.contains("file exceeds maximum size of 8388608 bytes"),
+        "expected 8 MiB limit error, got: {huge_err}"
     );
 }
 

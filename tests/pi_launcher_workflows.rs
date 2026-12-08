@@ -950,65 +950,6 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
     assert!(args.contains("Run asynchronously"), "{args}");
 }
 
-/// Covers additional `cmd_go --topic` validation edge cases (including uppercase
-/// `TASK/` namespace, reserved `tasks` branch, whitespace/empty/`@` names, and
-/// rejection BEFORE creating a task or spawning a `--background` runner).
-#[test]
-fn test_cmd_go_topic_validation_rejects_reserved_and_invalid_with_background() {
-    let env = TestEnv::new("VAL");
-    let marker = env.tmp.path().join("pi-must-not-run");
-    env.install_mock_pi(&format!(
-        "#!/bin/sh\ntouch '{}'\nexit 0\n",
-        marker.display()
-    ));
-
-    for (topic, expected) in [
-        ("TASK/val-1", "reserved task/"),
-        ("Task/Mixed", "reserved task/"),
-        (
-            "tasks",
-            "--topic requires a local implementation branch name",
-        ),
-        (
-            "TASKS",
-            "--topic requires a local implementation branch name",
-        ),
-        (
-            "refs/heads/feature",
-            "--topic requires a local implementation branch name",
-        ),
-        (
-            "bad..name",
-            "--topic requires a local implementation branch name",
-        ),
-        (
-            "has space",
-            "--topic requires a local implementation branch name",
-        ),
-        ("@", "--topic requires a local implementation branch name"),
-        ("", "--topic requires a local implementation branch name"),
-    ] {
-        let (code, _, err) = env.run_tasks(
-            &["go", "Should not launch", "--background", "--topic", topic],
-            &[],
-        );
-        assert_eq!(code, 2, "expected rejection for --topic {topic:?}");
-        assert!(
-            err.contains(expected),
-            "for --topic {topic:?} expected {expected:?}, got: {err:?}"
-        );
-    }
-
-    // Zero tasks committed and mock pi never ran.
-    let (code, list_out, _) = env.run_tasks(&["list", "all"], &[]);
-    assert_eq!(code, 0);
-    assert!(
-        list_out.trim().is_empty(),
-        "failed `tasks go` must not commit tasks: {list_out}"
-    );
-    assert!(!marker.exists(), "mock pi should not have been invoked");
-}
-
 #[test]
 fn test_launch_pi_refreshes_stale_store_snapshot_after_task_lock() {
     let tmp = TempDir::new().unwrap();
