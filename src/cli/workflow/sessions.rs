@@ -793,4 +793,46 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn prepare_pi_session_uses_pi_dir_valid_v3_header_and_reuses_on_resume() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let wt = tmp.path().join("wt-3");
+        let sess_home = tmp.path().join("pi-home");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        fs::create_dir_all(&sess_home).unwrap();
+
+        let rec1 = prepare_pi_session(
+            &state_dir,
+            &repo_dir,
+            &wt,
+            "refs/heads/task/fix-3",
+            3,
+            Some(&sess_home),
+        )
+        .unwrap();
+        assert!(
+            rec1.session_file.contains("sessions/dev.wincent.tasks/"),
+            "expected Pi session dir, got: {}",
+            rec1.session_file
+        );
+        let header_line = fs::read_to_string(&rec1.session_file).unwrap();
+        crate::tail::validate_header(header_line.as_bytes(), &wt, rec1.session_id.as_deref())
+            .unwrap();
+
+        let rec2 = prepare_pi_session(
+            &state_dir,
+            &repo_dir,
+            &wt,
+            "refs/heads/task/fix-3",
+            3,
+            Some(&sess_home),
+        )
+        .unwrap();
+        assert_eq!(rec1.session_file, rec2.session_file);
+        assert_eq!(rec1.session_id, rec2.session_id);
+    }
 }

@@ -29,7 +29,7 @@ use tasks::sparse_merge::{SparseMergeError, merge_clean_into_index, sparse_check
 use tasks::state::repo_state_dir;
 use tasks::store::TaskStore;
 use tasks::terminal::Presentation;
-use tasks::transactions::{commit_buffer, write_signed_commit};
+use tasks::transactions::{SignatureEnv, branch_signatures, commit_buffer, write_signed_commit};
 use tasks::worktrees::{
     ActorSignature, add_attached_worktree, add_detached_worktree_with_committer,
 };
@@ -3172,4 +3172,68 @@ fn status_and_index_audit_detects_unreadable_tracked_symlink_under_core_symlinks
 
     // Restore permissions so TempDir cleans up cleanly.
     fs::set_permissions(&link_path, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[test]
+fn status_and_index_audit_refuses_uncommitted_gitattributes_clean_filter() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_tasks_repo(&tmp);
+    let marker = tmp.path().join("filter-ran");
+    run_git(
+        &repo_dir,
+        &[
+            "config",
+            "filter.trap.clean",
+            &format!("touch {}", marker.display()),
+        ],
+    );
+    fs::write(repo_dir.join(".gitattributes"), "README.md filter=trap\n").unwrap();
+    fs::write(repo_dir.join("README.md"), "dirty-content\n").unwrap();
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let status_err = status_and_index_audit(&opened, false, None).unwrap_err();
+    assert!(
+        status_err.contains("external filter"),
+        "expected external filter refusal for uncommitted .gitattributes, got: {status_err}"
+    );
+    assert!(!marker.exists(), "external clean filter executed!");
+}
+
+#[test]
+fn xdg_git_config_supplies_branch_signature_identity() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    // Do NOT configure local user.name/user.email so identity resolves from XDG config.
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("base.txt"), "base\n").unwrap();
+    run_git(&repo_dir, &["add", "base.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "base"]);
+
+    let xdg_home = tmp.path().join("fake-home");
+    fs::create_dir_all(xdg_home.join(".config/git")).unwrap();
+    fs::write(
+        xdg_home.join(".config/git/config"),
+        "[user]\n\tname = XDG User\n\temail = xdg@example.invalid\n",
+    )
+    .unwrap();
+    let xdg_env = DiscoveryEnv {
+        home: Some(xdg_home),
+        git_config_nosystem: true,
+        ..Default::default()
+    };
+    let xdg_open = open_fail_closed(&repo_dir, &xdg_env, &OpenHooks::default()).unwrap();
+    let resolved = branch_signatures(
+        &xdg_open,
+        &xdg_env,
+        "refs/heads/tasks",
+        &SignatureEnv {
+            fallback_unix_secs: 1_700_000_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(resolved.author.name, "XDG User");
+    assert_eq!(resolved.author.email, "xdg@example.invalid");
 }

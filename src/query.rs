@@ -766,4 +766,62 @@ mod tests {
             "unexpected error for huge months count: {huge_err}"
         );
     }
+
+    #[test]
+    fn query_precedence_and_date_evaluation() {
+        use crate::store::valid_status;
+
+        let now = 1_700_000_000i64; // 2023-11-14T22:13:20Z
+        let open_updated = now;
+        let closed_updated = now - 40 * 86_400;
+        let r_open = QueryRecord {
+            status: "open",
+            title: "Alpha Beta",
+        };
+        let r_closed = QueryRecord {
+            status: "closed",
+            title: "Gamma",
+        };
+
+        // Precedence: NOT > AND > OR.
+        let e = parse_query(
+            "status:closed OR status:open AND NOT title:gamma",
+            now,
+            valid_status,
+        )
+        .unwrap();
+        assert!(e.evaluate(&r_open, || Ok(open_updated)).unwrap());
+        assert!(e.evaluate(&r_closed, || Ok(closed_updated)).unwrap());
+
+        // Calendar & relative dates (today, unquoted N days ago, YYYY).
+        let e_today = parse_query("updated:today", now, valid_status).unwrap();
+        assert!(e_today.evaluate(&r_open, || Ok(now)).unwrap());
+        assert!(!e_today.evaluate(&r_closed, || Ok(closed_updated)).unwrap());
+
+        let e_unquoted_rel = parse_query("updated:>= 10 days ago", now, valid_status).unwrap();
+        assert!(
+            e_unquoted_rel
+                .evaluate(&r_open, || Ok(now - 2 * 86_400))
+                .unwrap()
+        );
+        assert!(
+            !e_unquoted_rel
+                .evaluate(&r_closed, || Ok(now - 20 * 86_400))
+                .unwrap()
+        );
+
+        let e_year = parse_query("updated:2023", now, valid_status).unwrap();
+        assert!(e_year.evaluate(&r_open, || Ok(now)).unwrap());
+    }
+
+    #[test]
+    fn query_syntax_and_validation_errors() {
+        use crate::store::valid_status;
+
+        let now = 1_700_000_000i64;
+        assert!(parse_query("bogus:val", now, valid_status).is_err());
+        assert!(parse_query("status:invalid", now, valid_status).is_err());
+        assert!(parse_query("title:\"unterminated", now, valid_status).is_err());
+        assert!(parse_query("(status:open", now, valid_status).is_err());
+    }
 }

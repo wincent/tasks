@@ -10,11 +10,12 @@ use crate::fixtures::{
 };
 
 use gix::objs::tree::EntryKind;
-use tasks::cli::workflow::{checkout_use_lock_path, task_lock_path};
+use tasks::cli::workflow::{apply_cleanup, checkout_use_lock_path, run_cleanup, task_lock_path};
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::reference_exact;
 use tasks::state::{StateLock, repo_state_dir};
 use tasks::store::TaskStore;
+use tasks::terminal::Presentation;
 use tempfile::TempDir;
 
 fn invoke_cli(
@@ -1313,5 +1314,240 @@ fn test_cleanup_shallow_repo_with_invalid_worktree_prefers_invalid_worktree_reas
         after_prune
             .contains("Keep branch task/shl-1: cannot simulate cleanup merge with shallow history"),
         "expected shallow-history reason once invalid worktree is gone, got:\n{after_prune}"
+    );
+}
+
+#[test]
+fn test_cleanup_cwd_guard_and_piped_vs_tty_preview_hint() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_repo(&tmp, "TST");
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        false,
+        false,
+        &["create", "Task One", "--body", "Details"],
+    );
+    assert_eq!(code, 0, "{err}");
+
+    run_git(&repo_dir, &["branch", "task/tst-1", "main"]);
+    let wt = fs::canonicalize(tmp.path()).unwrap().join("wt-1");
+    run_git(
+        &repo_dir,
+        &["worktree", "add", wt.to_str().unwrap(), "task/tst-1"],
+    );
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+
+    let mut preview_out = Vec::new();
+    let preview_removals = run_cleanup(
+        &repo_dir,
+        &opened,
+        &env,
+        &store.config.prefix,
+        Some(1),
+        false,
+        &test_sig_env(),
+        &mut preview_out,
+        Presentation::new(false, None, None, 0),
+    )
+    .unwrap();
+    let preview_str = String::from_utf8(preview_out).unwrap();
+    assert_eq!(preview_removals, 2, "got: {preview_str}");
+    assert!(
+        preview_str.contains("Would remove branch task/tst-1"),
+        "got: {preview_str}"
+    );
+
+    // Running apply with cwd inside `wt` refuses removing the worktree and keeps the branch.
+    let mut out_buf = Vec::new();
+    apply_cleanup(
+        &wt,
+        &opened,
+        &env,
+        &store.config.prefix,
+        Some(1),
+        &test_sig_env(),
+        &mut out_buf,
+        Presentation::new(false, None, None, 0),
+    )
+    .unwrap();
+    let out_str = String::from_utf8(out_buf).unwrap();
+    assert!(
+        out_str.contains("current directory is inside this checkout"),
+        "got: {out_str}"
+    );
+    assert!(
+        out_str.contains("Keep branch task/tst-1: still checked out at"),
+        "got: {out_str}"
+    );
+    assert!(wt.exists(), "worktree must be kept when cwd is inside it");
+
+    // Piped preview prints `Would remove` lines with no TTY hint on stderr.
+    let (code, out, err) = invoke_cli(&repo_dir, &home, false, false, &["cleanup", "1"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("Would remove branch task/tst-1"),
+        "expected Go preview output, got: {out}"
+    );
+    assert!(
+        err.is_empty(),
+        "piped cleanup preview must not emit TTY hint, got: {err}"
+    );
+
+    // TTY preview emits the `--apply` hint on stderr.
+    let (code_tty, out_tty, err_tty) = invoke_cli(&repo_dir, &home, true, true, &["cleanup", "1"]);
+    assert_eq!(code_tty, 0);
+    assert!(out_tty.contains("Would remove branch task/tst-1"));
+    assert!(
+        err_tty.contains("Run `tasks cleanup --apply` to perform removals."),
+        "expected --apply hint on TTY stderr, got: {err_tty}"
+    );
+}
+
+#[test]
+fn test_create_rejects_reserved_topic_and_cleanup_protects_committed_task_topic() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_repo(&tmp, "FIX");
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        false,
+        false,
+        &["create", "Target branch", "--body", "Body"],
+    );
+    assert_eq!(code, 0, "{err}");
+    run_git(&repo_dir, &["branch", "task/fix-1", "main"]);
+
+    // `create --topic task/...` is rejected with exit code 2.
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        false,
+        false,
+        &[
+            "create",
+            "Child on task/fix-1",
+            "--topic",
+            "task/fix-1",
+            "--body",
+            "Body",
+        ],
+    );
+    assert_eq!(
+        code, 2,
+        "reserved task/ topic should fail with exit 2: {err}"
+    );
+    assert!(err.contains("reserved task/"), "got: {err}");
+
+    // A pre-existing committed ticket with `Topic: task/fix-1` still protects the branch.
+    let tasks_wt = repo_dir.join("tasks");
+    fs::write(
+        tasks_wt.join("FIX-2 Child on task\u{2215}fix-1.md"),
+        "# FIX-2: Child on task/fix-1\n\nStatus: open\nTopic: task/fix-1\n\n## Description\n\nBody\n",
+    )
+    .unwrap();
+    run_git(&tasks_wt, &["add", "FIX-2 Child on task\u{2215}fix-1.md"]);
+    run_git(&tasks_wt, &["commit", "-m", "add child topic task"]);
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+    let mut protected_out = Vec::new();
+    let protected_removals = run_cleanup(
+        &repo_dir,
+        &opened,
+        &env,
+        &store.config.prefix,
+        Some(1),
+        false,
+        &test_sig_env(),
+        &mut protected_out,
+        Presentation::new(false, None, None, 0),
+    )
+    .unwrap();
+    let protected_str = String::from_utf8(protected_out).unwrap();
+    assert_eq!(
+        protected_removals, 0,
+        "branch referenced as Topic: must not be eligible for cleanup! got: {protected_str}"
+    );
+    assert!(
+        protected_str.contains("branch is the recorded destination for FIX-2"),
+        "got: {protected_str}"
+    );
+}
+
+#[test]
+fn test_cleanup_apply_refuses_toctou_unmerged_commits_after_preview() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_repo(&tmp, "FIX");
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        false,
+        false,
+        &["create", "TOCTOU branch", "--body", "Body"],
+    );
+    assert_eq!(code, 0, "{err}");
+    run_git(&repo_dir, &["branch", "task/fix-1", "main"]);
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+
+    // Preview sees an integrated branch eligible for removal.
+    let mut preview_out = Vec::new();
+    let preview_removals = run_cleanup(
+        &repo_dir,
+        &opened,
+        &env,
+        &store.config.prefix,
+        Some(1),
+        false,
+        &test_sig_env(),
+        &mut preview_out,
+        Presentation::new(false, None, None, 0),
+    )
+    .unwrap();
+    let preview_str = String::from_utf8(preview_out).unwrap();
+    assert_eq!(preview_removals, 1, "got: {preview_str}");
+    assert!(
+        preview_str.contains("Would remove branch task/fix-1"),
+        "got: {preview_str}"
+    );
+
+    // Advance `task/fix-1` with unmerged work between preview and apply.
+    let wt = fs::canonicalize(tmp.path()).unwrap().join("wt-fix-1");
+    run_git(
+        &repo_dir,
+        &["worktree", "add", wt.to_str().unwrap(), "task/fix-1"],
+    );
+    fs::write(wt.join("unmerged.txt"), "precious\n").unwrap();
+    run_git(&wt, &["add", "unmerged.txt"]);
+    run_git(&wt, &["commit", "-m", "new work after preview"]);
+
+    // Apply must re-verify and refuse deleting the branch.
+    let mut out_buf = Vec::new();
+    apply_cleanup(
+        &repo_dir,
+        &opened,
+        &env,
+        &store.config.prefix,
+        Some(1),
+        &test_sig_env(),
+        &mut out_buf,
+        Presentation::new(false, None, None, 0),
+    )
+    .unwrap();
+    let toctou_out = String::from_utf8(out_buf).unwrap();
+    assert!(
+        toctou_out.contains("Keep branch task/fix-1: branch is not merged into local main"),
+        "expected TOCTOU Keep refusal, got: {toctou_out}"
+    );
+    assert!(
+        reference_exact(&opened, "refs/heads/task/fix-1").is_ok(),
+        "branch with unmerged work was deleted!"
     );
 }

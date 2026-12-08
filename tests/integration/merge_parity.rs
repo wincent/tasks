@@ -4,14 +4,19 @@ use std::path::{Path, PathBuf};
 use crate::fixtures::{
     clean_env, init_tasks_repo, invoke_cli as invoke, run_git, tasks_cmd, write_executable,
 };
-use tasks::cli::workflow::{TaskSessionRecord, read_task_session, write_task_session};
+use tasks::cli::workflow::{
+    TaskSessionRecord, read_task_session, resolve_hooks_dir, run_hook_if_present_streaming,
+    write_task_session,
+};
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::{
-    ExpectedWorktreePaths, describe_changes, read_head, remove_worktree_with_cwd,
+    ExpectedWorktreePaths, describe_changes, read_head, reference_exact, remove_worktree_with_cwd,
     status_and_index_audit,
 };
 use tasks::state::repo_state_dir;
 use tasks::store::TaskStore;
+use tasks::transactions::{commit_buffer, write_signed_commit};
+use tasks::worktrees::ActorSignature;
 use tempfile::TempDir;
 
 fn init_repo_with_tasks(tmp: &TempDir) -> (PathBuf, PathBuf) {
@@ -1161,5 +1166,199 @@ done
     assert_eq!(
         fs::canonicalize(recorded.trim()).unwrap(),
         fs::canonicalize(&repo).unwrap()
+    );
+}
+
+#[test]
+fn test_empty_core_hooks_path_disables_hooks() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_repo_with_tasks(&tmp);
+    write_hook(
+        &repo.join(".git/hooks"),
+        "post-merge",
+        "#!/bin/sh\nexit 1\n",
+    );
+    run_git(&repo, &["config", "core.hooksPath", ""]);
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    assert_eq!(resolve_hooks_dir(&opened, &env).unwrap(), None);
+    run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new()).unwrap();
+}
+
+#[test]
+fn test_merge_verify_signatures_refuses_unsigned_and_ff_only_case_insensitive() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_repo_with_tasks(&tmp);
+    let (code, _, err) = invoke(&repo, &home, &["create", "Task One", "--body", "Details"]);
+    assert_eq!(code, 0, "{err}");
+
+    let wt = add_task_worktree(&repo, &tmp, "wt-1", "task/mrg-1", "main");
+    fs::write(wt.join("task.txt"), "work\n").unwrap();
+    run_git(&wt, &["add", "task.txt"]);
+    run_git(&wt, &["commit", "-m", "task work"]);
+    fs::write(repo.join("main.txt"), "main\n").unwrap();
+    run_git(&repo, &["add", "main.txt"]);
+    run_git(&repo, &["commit", "-m", "advance main"]);
+
+    // 1. `merge.verifySignatures = true` refuses unsigned task tip.
+    run_git(&repo, &["config", "merge.verifySignatures", "true"]);
+    let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("not signed"), "got: {err}");
+    run_git(&repo, &["config", "--unset", "merge.verifySignatures"]);
+
+    // 2. `merge.ff = ONLY` (case-insensitive) refuses diverged merge.
+    run_git(&repo, &["config", "merge.ff", "ONLY"]);
+    let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("merge.ff=only"), "got: {err}");
+}
+
+#[test]
+fn test_diverged_three_way_signed_merge_passes_fsck() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_repo_with_tasks(&tmp);
+    let (code, _, err) = invoke(
+        &repo,
+        &home,
+        &["create", "Diverged merge", "--body", "Body"],
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let wt = add_task_worktree(&repo, &tmp, "wt-1", "task/mrg-1", "main");
+    fs::write(wt.join("side.txt"), "from-task\n").unwrap();
+    run_git(&wt, &["add", "side.txt"]);
+    run_git(&wt, &["commit", "-m", "task side"]);
+
+    // Advance main so merge must create a 3-way tree and 2-parent merge commit.
+    fs::write(repo.join("main-only.txt"), "from-main\n").unwrap();
+    run_git(&repo, &["add", "main-only.txt"]);
+    run_git(&repo, &["commit", "-m", "main side"]);
+
+    // Configure fake GPG signer so `merge_task` signs the 3-way merge commit.
+    let fake_gpg = tmp.path().join("fake-gpg-sign.sh");
+    write_executable(
+        &fake_gpg,
+        "#!/bin/sh\ncat >/dev/null\nprintf '[GNUPG:] SIG_CREATED D 1 8 00 1700000000 AAAA\\n' >&2\nprintf -- '-----BEGIN PGP SIGNATURE-----\\n\\nQUJDRA==\\n-----END PGP SIGNATURE-----\\n'\n",
+    );
+    run_git(&repo, &["config", "commit.gpgsign", "true"]);
+    run_git(
+        &repo,
+        &["config", "gpg.program", fake_gpg.to_str().unwrap()],
+    );
+
+    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 0, "diverged signed 3-way merge failed: {err}");
+    assert!(
+        out.contains("MRG-1 (Diverged merge) merged into local main."),
+        "got: {out}"
+    );
+    assert!(repo.join("side.txt").exists());
+    assert!(repo.join("main-only.txt").exists());
+    let head_obj = run_git(&repo, &["cat-file", "-p", "HEAD"]);
+    assert!(
+        head_obj.contains("gpgsig "),
+        "merge commit was not signed:\n{head_obj}"
+    );
+    run_git(&repo, &["fsck", "--strict"]);
+}
+
+#[test]
+fn publish_merge_emits_missing_ssh_revocation_file_warning_to_stderr() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_repo_with_tasks(&tmp);
+
+    let (code, _, err) = invoke(
+        &repo,
+        &home,
+        &["create", "Signed task", "--body", "Details"],
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let wt_dir = add_task_worktree(&repo, &tmp, "wt-sig-1", "task/mrg-1", "main");
+    fs::write(wt_dir.join("signed.txt"), "signed work\n").unwrap();
+    run_git(&wt_dir, &["add", "signed.txt"]);
+    run_git(&wt_dir, &["commit", "-m", "unsigned placeholder"]);
+
+    // Replace tip of task/mrg-1 with a commit carrying SSH signature armor.
+    let env = clean_env(&home);
+    let signed_tip = {
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let cur_id = reference_exact(&opened, "refs/heads/task/mrg-1")
+            .unwrap()
+            .id
+            .unwrap();
+        let commit = opened.repo.find_commit(cur_id).unwrap();
+        let tree_id = commit.tree_id().unwrap().detach();
+        let parent_id = commit.parent_ids().next().unwrap().detach();
+        let actor = ActorSignature {
+            name: "Tester".into(),
+            email: "tester@example.invalid".into(),
+            unix_seconds: 1_717_245_000,
+            offset_minutes: 0,
+        };
+        let payload = commit_buffer(
+            &opened,
+            tree_id,
+            &[parent_id],
+            &actor,
+            &actor,
+            "signed task commit\n",
+        )
+        .unwrap();
+        let sig = b"-----BEGIN SSH SIGNATURE-----\n\nQUJDRA==\n-----END SSH SIGNATURE-----\n";
+        write_signed_commit(&opened, &payload, sig).unwrap()
+    };
+    run_git(&wt_dir, &["reset", "--hard", &signed_tip.to_string()]);
+
+    let allowed = tmp.path().join("allowed_signers");
+    fs::write(&allowed, "alice@example.invalid ssh-ed25519 AAAA\n").unwrap();
+    let fake_ssh = tmp.path().join("fake-ssh-verify.sh");
+    write_executable(
+        &fake_ssh,
+        r#"#!/bin/sh
+if [ "$2" = "find-principals" ]; then
+    echo 'alice@example.invalid'
+    exit 0
+fi
+cat >/dev/null
+echo 'Good "git" signature for alice@example.invalid with ED25519 key SHA256:abc'
+"#,
+    );
+
+    let missing_revocation = tmp.path().join("missing_revocations");
+    run_git(&repo, &["config", "merge.verifySignatures", "true"]);
+    run_git(&repo, &["config", "gpg.format", "ssh"]);
+    run_git(
+        &repo,
+        &["config", "gpg.ssh.program", fake_ssh.to_str().unwrap()],
+    );
+    run_git(
+        &repo,
+        &[
+            "config",
+            "gpg.ssh.allowedSignersFile",
+            allowed.to_str().unwrap(),
+        ],
+    );
+    run_git(
+        &repo,
+        &[
+            "config",
+            "gpg.ssh.revocationFile",
+            missing_revocation.to_str().unwrap(),
+        ],
+    );
+
+    let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 0, "merge failed: {err}");
+    assert!(
+        err.contains("warning: ssh signing revocation file configured but not found:"),
+        "expected missing SSH revocation file warning on stderr, got: {err:?}"
+    );
+    assert!(
+        err.contains("missing_revocations"),
+        "expected configured revocation path in stderr warning, got: {err:?}"
     );
 }

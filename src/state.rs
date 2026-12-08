@@ -1079,4 +1079,26 @@ mod tests {
         assert_eq!(outside_meta.permissions().mode() & 0o777, 0o600);
         assert_eq!(fs::read(&outside).unwrap(), b"keep-0600\n");
     }
+
+    #[test]
+    fn durable_batch_and_shared_exclusive_lock_semantics() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        let b1 = tmp.path().join("b1.txt");
+        let b2 = tmp.path().join("b2.txt");
+        let mut batch = DurableBatch::default();
+        batch.atomic_write(&b1, b"one").unwrap();
+        batch.atomic_write(&b2, b"two").unwrap();
+        batch.sync_directories().unwrap();
+        assert_eq!(fs::read(&b1).unwrap(), b"one");
+        assert_eq!(fs::read(&b2).unwrap(), b"two");
+
+        let lp = tmp.path().join("shared.lock");
+        let s1 = StateLock::try_shared(&lp).unwrap();
+        let s2 = StateLock::try_shared(&lp).unwrap();
+        assert!(StateLock::try_exclusive(&lp).is_err());
+        drop(s1);
+        drop(s2);
+        assert!(StateLock::acquire_with_timeout(&lp, Duration::from_millis(50)).is_ok());
+    }
 }

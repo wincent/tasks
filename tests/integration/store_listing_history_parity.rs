@@ -1039,3 +1039,23 @@ fn test_batched_updated_history_archive_moves_merges_and_320_task_benchmark() {
         eprintln!("320-task batched updated: query (checked-out) completed in {elapsed_wt:?}");
     }
 }
+
+#[test]
+fn test_open_rejects_tasks_branch_sharing_history_with_main() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    fs::write(repo_dir.join(".tasks.yml"), "prefix: BAD\n").unwrap();
+    run_git(&repo_dir, &["add", ".tasks.yml"]);
+    run_git(&repo_dir, &["commit", "-m", "shared-root"]);
+    run_git(&repo_dir, &["branch", "tasks", "main"]);
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let err = TaskStore::open(&opened, &env).err().unwrap();
+    assert!(
+        err.contains("orphan"),
+        "expected orphan history rejection, got: {err}"
+    );
+}

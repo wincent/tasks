@@ -1298,6 +1298,12 @@ Keep comment.
                 "ABC",
                 "main",
             ),
+            (
+                "custom default_target_branch",
+                "prefix: DEMO\ndefault_target_branch: develop\n",
+                "DEMO",
+                "develop",
+            ),
         ];
 
         for &(name, data, want_prefix, want_target) in cases {
@@ -1448,6 +1454,11 @@ Keep comment.
                 "at line 2: unsupported control character 0x1b",
             ),
             (
+                "raw C0 SOH in comment",
+                b"prefix: DEMO\n# bad\x01comment\n",
+                "at line 2: unsupported control character 0x01",
+            ),
+            (
                 "escaped ESC",
                 b"prefix: \"DEMO\\e\"\n",
                 "at line 1: unsupported control character 0x1b",
@@ -1530,5 +1541,18 @@ Keep comment.
             let err = parse_title_header(bad_doc, "DEMO-1").unwrap_err();
             assert_eq!(err, want, "doc = {bad_doc:?}");
         }
+    }
+
+    #[test]
+    fn with_description_title_and_status_preserve_crlf_and_skip_fenced_headings() {
+        let doc = "# DEMO-1: Title\r\n\r\nStatus: open\r\n\r\n## Description\r\n\r\n```md\r\n## Inside Fence\r\n```\r\n\r\n## Comment (2025-01-01T00:00:00Z)\r\n\r\nKeep me.\r\n";
+        let updated = with_description(doc, "New body\nline 2").unwrap();
+        assert!(updated.contains("New body\r\nline 2\r\n\r\n## Comment (2025-01-01T00:00:00Z)"));
+        assert!(!updated.contains("Inside Fence"));
+
+        let renamed = with_title(&updated, "DEMO-1", "New/Title").unwrap();
+        assert!(renamed.starts_with("# DEMO-1: New/Title\r\n"));
+        let closed = with_status(&renamed, "closed").unwrap();
+        assert!(closed.contains("Status: closed\r\n"));
     }
 }

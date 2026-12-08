@@ -858,4 +858,132 @@ QUJDRA==
         let _ = fs::remove_dir_all(&d1);
         let _ = fs::remove_dir_all(&d2);
     }
+
+    #[test]
+    fn verify_merge_signature_gpg_trust_and_status_policies() {
+        use crate::discovery::ConfigScope;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let fake_gpg = tmp.path().join("fake-gpg.sh");
+        let make_gpg = |body: &str| {
+            fs::write(&fake_gpg, format!("#!/bin/sh\ncat >/dev/null\n{body}\n")).unwrap();
+            fs::set_permissions(&fake_gpg, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let sig = b"-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n-----END PGP SIGNATURE-----\n";
+        let payload = b"tree 0000000000000000000000000000000000000000\ncommitter Test <t@e> 1700000000 +0000\n\nmsg\n";
+
+        let records = vec![
+            ConfigRecord {
+                key: "merge.verifysignatures".into(),
+                value: Some("true".into()),
+                origin: None,
+                scope: ConfigScope::Local,
+            },
+            ConfigRecord {
+                key: "gpg.program".into(),
+                value: Some(fake_gpg.to_string_lossy().into_owned()),
+                origin: None,
+                scope: ConfigScope::Local,
+            },
+            ConfigRecord {
+                key: "gpg.mintrustlevel".into(),
+                value: Some("fully".into()),
+                origin: None,
+                scope: ConfigScope::Local,
+            },
+        ];
+        let policy = parse_signing_policy(&records, Some(tmp.path())).unwrap();
+        assert!(policy.verify && policy.minimum_trust == 3);
+
+        // 1. GOODSIG + VALIDSIG + TRUST_ULTIMATE -> OK.
+        make_gpg(
+            "printf '[GNUPG:] GOODSIG 1234 Test\\n[GNUPG:] VALIDSIG 1234\\n[GNUPG:] TRUST_ULTIMATE 0 pgp\\n'",
+        );
+        verify_merge_signature(&policy, payload, sig, tmp.path(), None).unwrap();
+
+        // 2. TRUST_MARGINAL below `fully` -> rejected.
+        make_gpg(
+            "printf '[GNUPG:] GOODSIG 1234 Test\\n[GNUPG:] VALIDSIG 1234\\n[GNUPG:] TRUST_MARGINAL 0 pgp\\n'",
+        );
+        let err = verify_merge_signature(&policy, payload, sig, tmp.path(), None).unwrap_err();
+        assert!(err.contains("below fully"), "got: {err}");
+
+        // 3. Duplicate TRUST line -> rejected.
+        make_gpg(
+            "printf '[GNUPG:] GOODSIG 1234 Test\\n[GNUPG:] VALIDSIG 1234\\n[GNUPG:] TRUST_ULTIMATE 0 pgp\\n[GNUPG:] TRUST_NEVER 0 pgp\\n'",
+        );
+        let err = verify_merge_signature(&policy, payload, sig, tmp.path(), None).unwrap_err();
+        assert!(err.contains("duplicate"), "got: {err}");
+
+        // 4. EXPSIG -> rejected.
+        make_gpg(
+            "printf '[GNUPG:] EXPSIG 1234 Test\\n[GNUPG:] VALIDSIG 1234\\n[GNUPG:] TRUST_ULTIMATE 0 pgp\\n'",
+        );
+        assert!(verify_merge_signature(&policy, payload, sig, tmp.path(), None).is_err());
+    }
+
+    #[test]
+    fn verify_merge_signature_ssh_missing_revocation_warning_and_epoch0() {
+        use crate::discovery::ConfigScope;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let fake_ssh = tmp.path().join("fake-ssh-keygen.sh");
+        fs::write(
+            &fake_ssh,
+            "#!/bin/sh\nif [ \"$2\" = \"find-principals\" ]; then echo 'alice@example.invalid'; exit 0; fi\ncat >/dev/null\necho 'Good \"git\" signature for alice@example.invalid with ED25519 key SHA256:abc'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let allowed = tmp.path().join("allowed_signers");
+        fs::write(&allowed, "alice@example.invalid ssh-ed25519 AAAA\n").unwrap();
+        let ssh_records = vec![
+            ConfigRecord {
+                key: "merge.verifysignatures".into(),
+                value: Some("true".into()),
+                origin: None,
+                scope: ConfigScope::Local,
+            },
+            ConfigRecord {
+                key: "gpg.ssh.program".into(),
+                value: Some(fake_ssh.to_string_lossy().into_owned()),
+                origin: None,
+                scope: ConfigScope::Local,
+            },
+            ConfigRecord {
+                key: "gpg.ssh.allowedsignersfile".into(),
+                value: Some(allowed.to_string_lossy().into_owned()),
+                origin: None,
+                scope: ConfigScope::Local,
+            },
+            ConfigRecord {
+                key: "gpg.ssh.revocationfile".into(),
+                value: Some(
+                    tmp.path()
+                        .join("missing-revocations")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                origin: None,
+                scope: ConfigScope::Local,
+            },
+        ];
+        let ssh_policy = parse_signing_policy(&ssh_records, Some(tmp.path())).unwrap();
+        let ssh_sig = b"-----BEGIN SSH SIGNATURE-----\n\nQUJDRA==\n-----END SSH SIGNATURE-----\n";
+        let epoch0_payload =
+            b"tree 0000000000000000000000000000000000000000\ncommitter Test <t@e> 0 +0000\n\nmsg\n";
+        let mut diag = Vec::new();
+        verify_merge_signature(
+            &ssh_policy,
+            epoch0_payload,
+            ssh_sig,
+            tmp.path(),
+            Some(&mut diag),
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8_lossy(&diag).contains("revocation file configured but not found")
+        );
+    }
 }

@@ -18,8 +18,6 @@ mod cleanup_parity;
 mod cli_parity;
 #[path = "integration/command_editor_parity.rs"]
 mod command_editor_parity;
-#[path = "integration/coverage_holes.rs"]
-mod coverage_holes;
 #[path = "integration/e2e_full_port.rs"]
 mod e2e_full_port;
 #[path = "integration/hardening_regressions.rs"]

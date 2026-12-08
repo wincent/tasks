@@ -1291,3 +1291,23 @@ fn move_tasks_rejects_duplicate_numbers_without_committing_or_desyncing() {
         "archived task file must remain intact"
     );
 }
+
+#[test]
+fn comment_refuses_to_clobber_uncommitted_edit_in_tasks_worktree() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_repo(&tmp, "CLOB", true);
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Dirty edit", "--body", "Initial"]);
+    assert_eq!(code, 0, "{err}");
+
+    let task_file = repo.join("tasks").join("CLOB-1 Dirty edit.md");
+    let manual_edit = "# CLOB-1: Dirty edit\n\nStatus: open\n\n## Description\n\nManual edit\n";
+    fs::write(&task_file, manual_edit).unwrap();
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["comment", "1", "--body", "auto"]);
+    assert_eq!(
+        code, 1,
+        "expected refusal on dirty task file in tasks/ worktree"
+    );
+    assert!(err.contains("uncommitted changes"), "got: {err}");
+    assert_eq!(fs::read_to_string(&task_file).unwrap(), manual_edit);
+}

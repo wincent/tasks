@@ -19,7 +19,7 @@ use tasks::cli::workflow::{
     WatchStateCollector, WatchWaitEvent, WatchedTask, build_status_report, describe_task_activity,
     format_activity_duration, format_elapsed_duration, format_watch_frame, next_activity_step,
     next_elapsed_step, next_watch_wait, prepare_pi_session, read_task_session, render_watch_lines,
-    run_lock_path, task_lock_path, watch_status_with_clock, write_task_session,
+    run_lock_path, task_lock_path, watch_status_loop, watch_status_with_clock, write_task_session,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::query::format_utc_rfc3339_nano;
@@ -1478,4 +1478,53 @@ fn test_status_fails_closed_when_state_dir_is_regular_file_with_zero_tasks() {
         snap.err
     );
     collector.close();
+}
+
+#[test]
+fn test_watch_status_loop_renders_alt_screen_frame_with_blocked_task() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_tasks_repo(&tmp, "TST");
+    let (code, _, err) = invoke(
+        &repo_dir,
+        &["create", "Task One", "--body", "Details"],
+        CliOpts::piped(tmp.path()),
+    );
+    assert_eq!(code, 0, "{err}");
+
+    set_task_status(&repo_dir, tmp.path(), 1, "blocked");
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+    write_task_session(
+        &state_dir,
+        1,
+        &TaskSessionRecord {
+            worktree: repo_dir.to_string_lossy().into_owned(),
+            branch: "refs/heads/task/tst-1".to_string(),
+            reason: "merge.ff=only: merge local main into the task branch, then retry".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut watch_out = Vec::new();
+    watch_status_loop(
+        &repo_dir,
+        &env,
+        &mut watch_out,
+        Duration::from_millis(1),
+        Some(2),
+    )
+    .unwrap();
+    let w_str = String::from_utf8_lossy(&watch_out);
+    assert!(
+        w_str.starts_with("\x1b[?1049h\x1b[?25l")
+            && w_str.contains("\x1b[?2026h\x1b[H")
+            && w_str.contains("\x1b[K\x1b[J\x1b[?2026l")
+            && w_str.ends_with("\x1b[?25h\x1b[?1049l")
+            && w_str.contains("TST-1  blocked  Task One")
+            && w_str.contains("merge.ff=only: merge local main into the task branch, then retry")
+            && !w_str.contains("tasks status (watching"),
+        "unexpected watch output: {w_str:?}"
+    );
 }

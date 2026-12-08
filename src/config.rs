@@ -702,6 +702,7 @@ mod tests {
             "models:\n  aliases:\n    fast: \"\\x€\"\n",
             "models:\n  aliases:\n    fast: \"\\xaé\"\n",
             "models:\n  aliases:\n    fast: \"\\u€€\"\n",
+            "models:\n  aliases:\n    fast: \"\\u12éa\"\n",
             "models:\n  aliases:\n    fast: \"\\U€€€\"\n",
             "models:\n  aliases:\n    fast: \"\\x+1\"\n",
         ] {
@@ -1107,5 +1108,35 @@ mod tests {
         let (decoded, tail) = parse_double_quoted("\"\\/\\ \\\t\"").unwrap();
         assert_eq!(decoded, "/ \t");
         assert_eq!(tail, "");
+    }
+
+    #[test]
+    fn parse_user_config_yaml_edge_cases_and_roundtrip() {
+        let raw = b"# comment\nmodels:\n  aliases:\n    'sonnet': \"anthropic/claude:high\" # trailing\n    fast: provider/mini\nterminal:\n  status: true\n";
+        let cfg = parse_user_config(raw).unwrap();
+        assert_eq!(cfg.model_aliases["sonnet"], "anthropic/claude:high");
+        assert_eq!(cfg.model_aliases["fast"], "provider/mini");
+        assert_eq!(cfg.terminal_status, Some(true));
+        let formatted = cfg.format_yaml();
+        let reparsed = parse_user_config(formatted.as_bytes()).unwrap();
+        assert_eq!(cfg, reparsed);
+
+        // Reject tabs, unknown root keys, duplicate alias keys, sequences, flow collections,
+        // unquoted colons in keys, invalid booleans, and YAML document markers.
+        for bad in [
+            "models:\n\taliases:\n",
+            "unknown: 1\n",
+            "models:\n  aliases:\n    a: 1\n    a: 2\n",
+            "models:\n  - item\n",
+            "models: {}\n",
+            "models:\n  aliases:\n    bad:name: val\n",
+            "terminal:\n  status: maybe\n",
+            "---\nmodels:\n",
+        ] {
+            assert!(
+                parse_user_config(bad.as_bytes()).is_err(),
+                "should reject: {bad:?}"
+            );
+        }
     }
 }
