@@ -1,6 +1,6 @@
 # TASKS-359: Audit findings: security concerns
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -62,3 +62,16 @@ Overall posture is strong: repository ownership checks, bounded in-memory Git co
 - **`// SAFETY:` justifications**: Verified all blocks in `src/sys/mod.rs` (confirmed zero `set_var`/`remove_var`/`setenv`/`unsetenv` calls in `src/` so `tzset`/`localtime_r` cannot race), `src/sys/fs.rs`, `src/sys/process.rs` (including `PreparedExec` field drop/pointer stability), `src/sys/signal.rs` (never-closed `OnceLock<SelfPipe>` descriptors, `Release`/`Acquire` ordering, `ErrnoGuard`), and `tests/common/mod.rs`. All justifications hold except the violated caller precondition in Finding 1 (and the borrow-lifetime rough edge in Finding 6).
 - **Async-signal safety**: Verified `stop_signal_handler`, `winch_signal_handler`, and all five `Command::pre_exec` closures (`spawn_direct_execve`, `configure_reset_child_signals`, `configure_new_session`, `configure_detached_child`, `tests/common/mod.rs:spawn_with_inherited_fd`). Handlers use only `ErrnoGuard`, lock-free atomics, and `libc::write` to a never-closed non-blocking pipe; `pre_exec` closures perform zero heap allocations and invoke only async-signal-safe syscalls.
 - **MSRV `1.100.1` `std` replaceability**: Confirmed `Cargo.toml` specifies `rust-version = "1.100.1"`. Previously redundant POSIX wrappers (`open`, `flock`, `pipe`, `isatty`, `dup`/`F_DUPFD_CLOEXEC`) are already replaced by safe `std` APIs. Every remaining `libc` call in `src/sys/` and `tests/common/mod.rs` has no safe `std` equivalent at Rust `1.100.1`.
+
+## Closed (2026-12-08T08:15:35Z)
+
+Split all 7 verified findings from this security audit into focused implementation tasks:
+
+- `TASKS-364`: Prevent unsound --ready-fd adoption through safe pub fn run_cli (Finding #1)
+- `TASKS-365`: Harden Git config filter neutralization, repo include symlinks, and duplicate include expansion in src/discovery.rs (Findings #2 and #3, grouped with `TASKS-360` Finding #4)
+- `TASKS-367`: Fix symlink and TOCTOU gaps in src/sparse_merge.rs preflight, parent pruning, and MERGE_HEAD writes (Finding #4, `src/sparse_merge.rs` portion)
+- `TASKS-368`: Apply permissions on temp FDs in atomic writes and restrict Pi session file permissions (Finding #4 `src/store/mod.rs` portion, and Finding #5)
+- `TASKS-370`: Pin action commit SHAs or verify actions.lock in .github/workflows/release.yml (Finding #7)
+- `TASKS-375`: Harden internal FD ownership and BorrowedFd types in src/sys, src/terminal, and tests/common/mod.rs (Finding #6, grouped with `TASKS-362` Finding #13)
+
+Rejected or deferred: none.
