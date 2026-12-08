@@ -750,11 +750,16 @@ pub fn merge_task(
     sig_env: &SignatureEnv,
     out: &mut dyn Write,
 ) -> Result<(), String> {
+    let cwd = opened
+        .work_dir
+        .as_deref()
+        .unwrap_or(opened.common_dir.as_path());
     let mut sink = std::io::sink();
-    merge_task_with_presentation(
+    merge_task_with_presentation_and_cwd(
         opened,
         env,
         store,
+        cwd,
         number,
         custom_worktree,
         sig_env,
@@ -768,38 +773,6 @@ pub fn merge_task(
         WorkflowError::Interrupted(sig) => format!("interrupted by {}", signal_name(sig)),
         WorkflowError::Reported(_) => format!("merge conflict for task {number}"),
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn merge_task_with_presentation(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
-    store: &mut TaskStore<'_>,
-    number: usize,
-    custom_worktree: Option<&Path>,
-    sig_env: &SignatureEnv,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-    out_pres: Presentation,
-    err_pres: Presentation,
-) -> Result<(), WorkflowError> {
-    let cwd = opened
-        .work_dir
-        .as_deref()
-        .unwrap_or(opened.common_dir.as_path());
-    merge_task_with_presentation_and_cwd(
-        opened,
-        env,
-        store,
-        cwd,
-        number,
-        custom_worktree,
-        sig_env,
-        out,
-        err,
-        out_pres,
-        err_pres,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
