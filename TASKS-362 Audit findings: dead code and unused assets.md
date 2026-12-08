@@ -1,6 +1,6 @@
 # TASKS-362: Audit findings: dead code and unused assets
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -87,3 +87,14 @@ Found 14 verified actionable items: 1 unused `gix` Cargo feature pulling in unne
 - **Scripts in `bin/` (16 scripts)** and **`.github/workflows/` (`ci.yml`, `release.yml`, `actions.lock`)**: All scripts, action pins, and Rust toolchain (`1.100.1`) are live and consistent.
 - **Other direct dependencies in `Cargo.toml`**: `libc`, `serde` (with `derive`), `serde_json`, and `tempfile` are all actively used.
 - **Excluded per audit criteria**: Intentional ADR-0011 test/library seams (`OpenHooks`, `DiscoveryEnv`, `SignatureEnv`, `CliContext`, etc.), `#[path = ...]` includes, OS `cfg(...)` code, and ADR-0008/0010 fail-closed guards.
+
+## Closed (2026-12-08T08:15:35Z)
+
+Split all 14 verified findings from this dead-code and unused-assets audit into focused implementation tasks:
+
+- `TASKS-375`: Harden internal FD ownership and BorrowedFd types in src/sys, src/terminal, and tests/common/mod.rs (Finding #13, grouped with `TASKS-359` Finding #6)
+- `TASKS-376`: Remove unused gix worktree-mutation and redundant encoding-western features from Cargo.toml (Finding #1)
+- `TASKS-377`: Remove dead duplicate hook and cleanup functions, unused shims, and redundant startup open in src/cli/workflow.rs (Findings #3, #4, #7, and #11, grouped with `TASKS-358` Finding #6)
+- `TASKS-378`: Remove dead pub items, unread fields, suppressed help constants, and unused pkg_version chain across src/ and build.rs (Findings #2, #5, #6, #8, #9, #10, #12, and #14)
+
+Rejected or deferred: none (redundant `"excludes"`/`"attributes"` in `Cargo.toml` remain optional to keep explicit in `TASKS-376` since they add zero extra crates, while `"worktree-mutation"` and `"encoding-western"` are removed).
