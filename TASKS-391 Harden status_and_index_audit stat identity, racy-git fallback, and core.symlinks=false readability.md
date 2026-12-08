@@ -1,6 +1,6 @@
 # TASKS-391: Harden status_and_index_audit stat identity, racy-git fallback, and core.symlinks=false readability
 
-Status: active
+Status: merged
 
 ## Description
 
