@@ -76,6 +76,7 @@ fn invoke_cli(cwd: &Path, xdg: Option<&Path>, args: &[&str]) -> (i32, String, St
         stdin: None,
         stdout: &mut out,
         stderr: &mut err,
+        detached_ready_file: None,
     };
     let code = run_cli(&argv, &mut ctx);
     (

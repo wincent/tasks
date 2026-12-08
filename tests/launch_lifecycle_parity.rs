@@ -4,8 +4,8 @@
 mod common;
 
 use std::fs;
-use std::io::{self, Read};
-use std::os::fd::AsRawFd;
+use std::io::{self, Read, Write as _};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -18,9 +18,11 @@ use common::{
 };
 
 use tasks::cli::workflow::{DetachedReady, checkout_session_path, read_task_session, run_log_path};
+use tasks::cli::{CliContext, run_cli};
 use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
 use tasks::state::repo_state_dir;
 use tasks::store::{TaskStore, with_status};
+use tasks::transactions::SignatureEnv;
 use tempfile::TempDir;
 
 const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
@@ -1188,4 +1190,235 @@ exit 0
         || env.task_status(1) == "closed" && !pid_alive(pid),
     );
     assert!(pi_marker.exists(), "expected mock pi to have executed");
+}
+
+// TASKS-364: Safe `pub fn run_cli` must never adopt numeric `--ready-fd` raw
+// descriptors; in-process callers must supply an already-owned `fs::File` via
+// `CliContext::detached_ready_file`.
+#[test]
+fn test_run_cli_rejects_numeric_ready_fd_and_accepts_owned_file() {
+    let env = TestEnv::new("SAFE");
+    env.create_task("Owned ready file task", "body 1");
+    let non_repo = TempDir::new().unwrap();
+
+    let invoke_in_process =
+        |cwd: &Path, argv: &[String], ready_file: Option<fs::File>| -> (i32, String, String) {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let mut ctx = CliContext {
+                cwd: cwd.to_path_buf(),
+                env: clean_env(env.tmp.path()),
+                sig_env: SignatureEnv {
+                    author_name: Some("Tester".into()),
+                    author_email: Some("tester@example.invalid".into()),
+                    committer_name: Some("Tester".into()),
+                    committer_email: Some("tester@example.invalid".into()),
+                    fallback_unix_secs: 1_700_000_000,
+                    ..Default::default()
+                },
+                xdg_config_home: Some(env.xdg_dir.clone()),
+                stdin_is_tty: false,
+                stdout_is_tty: false,
+                stderr_is_tty: false,
+                stdout_columns: 0,
+                stderr_columns: 0,
+                tmux: None,
+                term: Some("xterm-256color".to_string()),
+                no_color: None,
+                terminal_status_env: Some("off".to_string()),
+                stdin: None,
+                stdout: &mut out,
+                stderr: &mut err,
+                detached_ready_file: ready_file,
+            };
+            let code = run_cli(argv, &mut ctx);
+            (
+                code,
+                String::from_utf8_lossy(&out).into_owned(),
+                String::from_utf8_lossy(&err).into_owned(),
+            )
+        };
+
+    // 1. Safe `run_cli` rejects numeric `--ready-fd` without adopting, writing
+    //    to, or closing an unrelated live writable pipe owned by the caller.
+    let (mut live_r, mut live_w) = io::pipe().expect("live pipe");
+    let live_raw = live_w.as_raw_fd();
+    assert!(live_raw >= 3);
+    let argv = vec![
+        "__run-detached".to_string(),
+        format!("--ready-fd={live_raw}"),
+        "1".to_string(),
+    ];
+    let (code, out_str, err_str) = invoke_in_process(&env.repo_dir, &argv, None);
+    assert_eq!(
+        code, 2,
+        "expected usage error, got code={code} err={err_str:?}"
+    );
+    assert!(
+        err_str.contains("numeric --ready-fd adoption is only permitted at process startup"),
+        "unexpected error: {err_str:?}"
+    );
+    assert!(out_str.is_empty());
+
+    // Even when `detached_ready_file` is supplied, passing numeric `--ready-fd`
+    // to safe `run_cli` is still rejected without touching either descriptor.
+    let (_extra_r, extra_w) = io::pipe().expect("extra pipe");
+    let extra_file = fs::File::from(OwnedFd::from(extra_w));
+    let (code2, _, err2) = invoke_in_process(&env.repo_dir, &argv, Some(extra_file));
+    assert_eq!(code2, 2, "err={err2:?}");
+
+    // Prove the caller's live pipe was neither closed nor written into.
+    live_w
+        .write_all(b"untouched\n")
+        .expect("live pipe must remain open after safe run_cli rejection");
+    drop(live_w);
+    let mut live_got = String::new();
+    live_r
+        .read_to_string(&mut live_got)
+        .expect("read live pipe");
+    assert_eq!(live_got, "untouched\n");
+
+    // 2. Omitting both `--ready-fd` and `detached_ready_file` exits 2.
+    let (code3, _, err3) = invoke_in_process(
+        &env.repo_dir,
+        &["__run-detached".to_string(), "1".to_string()],
+        None,
+    );
+    assert_eq!(code3, 2);
+    assert!(err3.contains("--ready-fd is required"), "err={err3:?}");
+
+    // 3. In-process caller supplying an owned `File` via
+    //    `CliContext::detached_ready_file` receives structured readiness JSON
+    //    without passing numeric `--ready-fd` (outside a repo).
+    let (mut pipe_r, pipe_w) = io::pipe().expect("owned ready pipe");
+    let ready_file = fs::File::from(OwnedFd::from(pipe_w));
+    let (code4, _, err4) = invoke_in_process(
+        non_repo.path(),
+        &["__run-detached".to_string(), "1".to_string()],
+        Some(ready_file),
+    );
+    assert_eq!(code4, 1, "err={err4:?}");
+    let mut ready_buf = String::new();
+    pipe_r
+        .read_to_string(&mut ready_buf)
+        .expect("read in-process readiness json");
+    let decoded: DetachedReady =
+        serde_json::from_str(ready_buf.trim()).expect("decode in-process DetachedReady json");
+    assert!(!decoded.ok);
+    assert_eq!(decoded.exit_code, 1);
+    assert!(!decoded.error.is_empty());
+
+    // 4. In-process caller inside a valid repository with a missing task number
+    //    passes repo discovery + store opening and reports the structured error
+    //    through the owned `File`.
+    let (mut pipe_r2, pipe_w2) = io::pipe().expect("owned ready pipe 2");
+    let ready_file2 = fs::File::from(OwnedFd::from(pipe_w2));
+    let (code5, _, err5) = invoke_in_process(
+        &env.repo_dir,
+        &["__run-detached".to_string(), "999".to_string()],
+        Some(ready_file2),
+    );
+    assert_eq!(code5, 1, "err={err5:?}");
+    let mut ready_buf2 = String::new();
+    pipe_r2
+        .read_to_string(&mut ready_buf2)
+        .expect("read missing-task readiness json");
+    let decoded2: DetachedReady =
+        serde_json::from_str(ready_buf2.trim()).expect("decode missing-task DetachedReady json");
+    assert!(!decoded2.ok);
+    assert_eq!(decoded2.exit_code, 1);
+    assert!(
+        decoded2.error.contains("999"),
+        "expected task 999 error in readiness payload: {decoded2:?}"
+    );
+}
+
+// TASKS-364: Process-startup `--ready-fd` adoption in `main` must reject
+// inherited non-FIFO descriptors (regular files, directories) and read-only
+// pipe descriptors before opening the repository or writing JSON.
+#[test]
+fn test_detached_startup_rejects_non_fifo_and_read_only_ready_fd() {
+    let env = TestEnv::new("RFD2");
+    env.create_task("Ready FD type check", "body 1");
+
+    // 1. Inherited writable regular file is rejected as non-FIFO and untouched.
+    let reg_path = env.tmp.path().join("not-a-fifo.txt");
+    let reg_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&reg_path)
+        .expect("open regular file");
+    let reg_raw = reg_file.as_raw_fd();
+    assert!(reg_raw >= 3);
+    let mut cmd_reg = env.base_cmd(
+        &["__run-detached", &format!("--ready-fd={reg_raw}"), "1"],
+        &[],
+    );
+    cmd_reg
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out_reg = spawn_with_inherited_fd(cmd_reg, reg_file)
+        .expect("spawn __run-detached with regular file")
+        .wait_with_output()
+        .expect("wait regular-file child");
+    let err_reg = String::from_utf8_lossy(&out_reg.stderr);
+    assert_eq!(out_reg.status.code(), Some(1), "err={err_reg:?}");
+    assert!(
+        err_reg.contains("invalid readiness descriptor") && err_reg.contains("not a pipe or FIFO"),
+        "expected non-FIFO error, got {err_reg:?}"
+    );
+    assert!(
+        fs::read_to_string(&reg_path).unwrap().is_empty(),
+        "regular file must not be written to when rejected"
+    );
+
+    // 2. Inherited directory FD is rejected as non-FIFO.
+    let dir_file = fs::File::open(env.tmp.path()).expect("open dir");
+    let dir_raw = dir_file.as_raw_fd();
+    assert!(dir_raw >= 3);
+    let mut cmd_dir = env.base_cmd(
+        &["__run-detached", &format!("--ready-fd={dir_raw}"), "1"],
+        &[],
+    );
+    cmd_dir
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out_dir = spawn_with_inherited_fd(cmd_dir, dir_file)
+        .expect("spawn __run-detached with dir fd")
+        .wait_with_output()
+        .expect("wait dir child");
+    let err_dir = String::from_utf8_lossy(&out_dir.stderr);
+    assert_eq!(out_dir.status.code(), Some(1), "err={err_dir:?}");
+    assert!(
+        err_dir.contains("invalid readiness descriptor") && err_dir.contains("not a pipe or FIFO"),
+        "expected non-FIFO error for dir, got {err_dir:?}"
+    );
+
+    // 3. Inherited read-only end of a pipe is rejected as not open for writing.
+    let (pipe_r, _pipe_w) = io::pipe().expect("pipe");
+    let r_raw = pipe_r.as_raw_fd();
+    assert!(r_raw >= 3);
+    let mut cmd_ro = env.base_cmd(
+        &["__run-detached", &format!("--ready-fd={r_raw}"), "1"],
+        &[],
+    );
+    cmd_ro
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out_ro = spawn_with_inherited_fd(cmd_ro, pipe_r)
+        .expect("spawn __run-detached with read-only pipe")
+        .wait_with_output()
+        .expect("wait read-only child");
+    let err_ro = String::from_utf8_lossy(&out_ro.stderr);
+    assert_eq!(out_ro.status.code(), Some(1), "err={err_ro:?}");
+    assert!(
+        err_ro.contains("invalid readiness descriptor") && err_ro.contains("not open for writing"),
+        "expected read-only pipe error, got {err_ro:?}"
+    );
+    assert_eq!(env.task_status(1), "open");
 }

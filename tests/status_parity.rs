@@ -164,6 +164,7 @@ fn invoke(cwd: &Path, argv: &[&str], opts: CliOpts<'_>) -> (i32, String, String)
         stdin: Some(&mut stdin),
         stdout: &mut stdout,
         stderr: &mut stderr,
+        detached_ready_file: None,
     };
     let code = run_cli(&args, &mut ctx);
     (

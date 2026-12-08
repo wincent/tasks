@@ -92,6 +92,7 @@ fn invoke_piped(cwd: &Path, home: &Path, argv: &[&str]) -> (i32, String, String)
         stdin: Some(&mut stdin),
         stdout: &mut stdout,
         stderr: &mut stderr,
+        detached_ready_file: None,
     };
     let code = run_cli(&args, &mut ctx);
     (

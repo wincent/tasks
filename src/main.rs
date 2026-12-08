@@ -1,8 +1,8 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use std::io::{self, IsTerminal as _, Write as _};
 
-use tasks::cli::{CliContext, run_cli};
+use tasks::cli::{CliContext, adopt_inherited_ready_fd, run_cli, take_startup_detached_ready_fd};
 
 fn main() {
     let mut argv = Vec::new();
@@ -16,6 +16,35 @@ fn main() {
             }
         }
     }
+
+    // Sole `unsafe` call boundary outside `src/sys`: adopt the inherited
+    // numeric `--ready-fd` passed across `exec` from the parent launcher once
+    // at process startup, before opening any repository or other files.
+    let detached_ready_file = if let Some(ready_fd) = take_startup_detached_ready_fd(&mut argv) {
+        #[allow(unsafe_code)]
+        let adopted = {
+            // SAFETY: Executed once at process startup in `main` before
+            // opening any descriptors beyond stdio (0, 1, 2). `ready_fd`
+            // (`>= 3`) is the numeric `--ready-fd` inherited across `exec`
+            // exclusively for this `__run-detached` worker process, and
+            // `adopt_inherited_ready_fd` verifies via `fcntl(F_GETFD)`,
+            // `fstat` (`S_IFIFO`), and `fcntl(F_GETFL)` (writable) before
+            // setting `FD_CLOEXEC` and wrapping the FD, failing closed without
+            // closing an unowned descriptor.
+            unsafe { adopt_inherited_ready_fd(ready_fd) }
+        };
+        match adopted {
+            Ok(file) => Some(file),
+            Err(msg) => {
+                let mut stderr = io::stderr().lock();
+                let _ = writeln!(stderr, "tasks: {msg}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
     let stdin = io::stdin();
     let stdout = io::stdout();
     let stderr = io::stderr();
@@ -33,6 +62,7 @@ fn main() {
         stdout_is_tty,
         stderr_is_tty,
     );
+    ctx.detached_ready_file = detached_ready_file;
     let code = run_cli(&argv, &mut ctx);
     std::process::exit(code);
 }

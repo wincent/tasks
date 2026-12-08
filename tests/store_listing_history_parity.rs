@@ -93,6 +93,7 @@ fn invoke_cli_opts(
         stdin: Some(&mut stdin),
         stdout: &mut stdout,
         stderr: &mut stderr,
+        detached_ready_file: None,
     };
     let code = run_cli(&argv, &mut ctx);
     (
