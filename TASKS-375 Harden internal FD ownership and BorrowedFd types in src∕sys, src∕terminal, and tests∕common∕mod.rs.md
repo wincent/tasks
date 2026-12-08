@@ -1,6 +1,6 @@
 # TASKS-375: Harden internal FD ownership and BorrowedFd types in src/sys, src/terminal, and tests/common/mod.rs
 
-Status: open
+Status: active
 
 ## Description
 
