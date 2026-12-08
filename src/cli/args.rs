@@ -81,7 +81,6 @@ pub struct TaskArg {
 
 #[derive(Debug, Clone, Default)]
 pub struct ParsedArgs {
-    pub command: String,
     pub corrected_from: Option<String>,
     pub positional: Vec<String>,
     pub tasks: Vec<TaskArg>,
@@ -104,20 +103,6 @@ impl ParsedArgs {
 
 pub const DETACHED_COMMAND_NAME: &str = "__run-detached";
 
-const QUERY_HELP_BODY: &str = "Queries use recorded status (status:merged), a case-insensitive title\n\
-substring (title:\"export report\"), or the last committed ticket edit\n\
-(updated:<30.days.ago). Combine predicates with NOT, AND, OR (in that order\n\
-of precedence) and parentheses. Use quotes around the whole expression\n\
-at the shell. Dates use UTC: YYYY, YYYY-MM, YYYY-MM-DD, today, or yesterday\n\
-match the whole period. < and >= compare to its start; <= and > compare\n\
-to its end. Relative values accept minutes, hours, days, weeks, and 30-day\n\
-months (for example, 30 days ago or 30.days.ago). Comparators use the\n\
-exact cutoff; without one, match its UTC day, hour, or minute.";
-
-const LISTING_HELP: &str = "In text output, (M) marks modified tasks and (?) marks untracked tasks.\n\
-If any task files are invalid, valid results still appear on standard output.\n\
-Errors go to standard error and the command exits with status 1.";
-
 const BODY_HELP: &str = concat!(
     "Options:\n",
     "  --body TEXT       Use the given text.\n",
@@ -125,23 +110,6 @@ const BODY_HELP: &str = concat!(
     "Without either option, open your editor in an interactive terminal.\n",
     "Leave the draft empty to cancel."
 );
-
-const MODEL_HELP: &str = "  --model MODEL    Override Pi's model for this launch, including on resume.\n\
-                   Uses Pi syntax (e.g. openai-codex/gpt-6.2-sol:high) or an\n\
-                   alias from $XDG_CONFIG_HOME/tasks/config.yml (default:\n\
-                   ~/.config/tasks/config.yml) under models.aliases. Append\n\
-                   :THINKING to an alias to set or override its thinking\n\
-                   level. If omitted, Pi chooses the default for new sessions\n\
-                   or tries to restore the previous model on resume.";
-
-const PROMPT_HELP: &str = "  --prompt TEXT    Append instructions to Pi for this run only.\n\
-                   Use --prompt=TEXT if TEXT looks like an option.";
-
-const TOPIC_HELP: &str = "  --topic BRANCH    Record a local branch to start from and merge into.\n\
-                    If missing, create it from the default target branch on\n\
-                    first launch.";
-
-const WORKTREE_HELP: &str = "  --worktree PATH  Select an existing checkout for this task.";
 
 pub fn all_commands() -> &'static [CommandSpec] {
     &[
@@ -841,18 +809,6 @@ pub fn all_commands() -> &'static [CommandSpec] {
     ]
 }
 
-// Keep unused help constants referenced so clippy stays clean if refactored.
-#[allow(dead_code)]
-const _HELP_PARTS: [&str; 5] = [
-    QUERY_HELP_BODY,
-    LISTING_HELP,
-    MODEL_HELP,
-    PROMPT_HELP,
-    TOPIC_HELP,
-];
-#[allow(dead_code)]
-const _WORKTREE_HELP_REF: &str = WORKTREE_HELP;
-
 pub fn find_command(name: &str) -> Option<&'static CommandSpec> {
     all_commands().iter().find(|c| c.name == name)
 }
@@ -965,17 +921,12 @@ fn reject_go_task_reference(raw_title: &str) -> Result<(), String> {
     }
 }
 
-pub fn parse_command_args(spec: &CommandSpec, argv: &[String]) -> Result<ParsedArgs, String> {
-    parse_command_args_with_correction(spec, argv, None)
-}
-
 pub fn parse_command_args_with_correction(
     spec: &CommandSpec,
     argv: &[String],
     corrected_from: Option<&str>,
 ) -> Result<ParsedArgs, String> {
     let mut parsed = ParsedArgs {
-        command: spec.name.to_owned(),
         corrected_from: corrected_from.map(str::to_owned),
         ..Default::default()
     };

@@ -8,13 +8,9 @@ pub struct BuildVersion {
     pub rerun_paths: Vec<PathBuf>,
 }
 
-pub fn cargo_directives(
-    repo_dir: &Path,
-    release_version: Option<&str>,
-    pkg_version: &str,
-) -> Vec<String> {
+pub fn cargo_directives(repo_dir: &Path, release_version: Option<&str>) -> Vec<String> {
     let mut directives = vec!["cargo::rerun-if-env-changed=TASKS_RELEASE_VERSION".to_string()];
-    let derived = derive_build_version(repo_dir, release_version, pkg_version);
+    let derived = derive_build_version(repo_dir, release_version);
     for path in &derived.rerun_paths {
         if let Some(s) = path.to_str() {
             if !s.contains(['\n', '\r']) {
@@ -29,11 +25,7 @@ pub fn cargo_directives(
     directives
 }
 
-pub fn derive_build_version(
-    repo_dir: &Path,
-    release_version: Option<&str>,
-    pkg_version: &str,
-) -> BuildVersion {
+pub fn derive_build_version(repo_dir: &Path, release_version: Option<&str>) -> BuildVersion {
     if let Some(v) = release_version {
         if !v.is_empty() {
             assert!(
@@ -47,7 +39,7 @@ pub fn derive_build_version(
         }
     }
 
-    let fallback = fallback_version(pkg_version);
+    let fallback = fallback_version();
     let dot_git = repo_dir.join(".git");
     let Ok(dot_git_meta) = fs::symlink_metadata(&dot_git) else {
         return BuildVersion {
@@ -126,7 +118,7 @@ fn parse_semver_component(s: &str) -> Option<u64> {
     s.parse::<u64>().ok()
 }
 
-fn fallback_version(_pkg_version: &str) -> String {
+fn fallback_version() -> String {
     "(devel)".to_string()
 }
 

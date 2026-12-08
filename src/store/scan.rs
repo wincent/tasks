@@ -696,13 +696,6 @@ impl<'a> TaskStore<'a> {
     pub fn task_history(&self, head: gix::ObjectId) -> TaskHistory<'_> {
         TaskHistory::new(self, head)
     }
-
-    /// Resolve last-modified UTC commit timestamp (seconds) for a task on `refs/heads/tasks`.
-    pub fn task_updated_unix(&self, task: &Task) -> Result<i64, String> {
-        self.task_history(self.head_id)
-            .last_update(task.number)
-            .map(|u| u.unix_secs)
-    }
 }
 
 pub(super) fn metadata_parents(root: &Path, directory: &str, kind: &str) -> Result<bool, String> {

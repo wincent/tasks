@@ -910,42 +910,6 @@ where
     }
 }
 
-/// Run an interactive external command inheriting stdio and distinguish normal
-/// exit codes, signal termination, interruption, and spawn failures (127).
-pub fn run_interactive_detailed(
-    args: &[String],
-    dir: Option<&Path>,
-    extra_env: &[(String, String)],
-) -> InteractiveOutcome {
-    run_interactive_detailed_with_files(args, dir, extra_env, Vec::new())
-}
-
-/// Run an interactive external command inheriting stdio and optional
-/// non-`O_CLOEXEC` file descriptors (closing parent duplicates immediately
-/// after `spawn`).
-pub fn run_interactive_with_files(
-    args: &[String],
-    dir: Option<&Path>,
-    extra_env: &[(String, String)],
-    inherited_files: Vec<File>,
-) -> Result<i32, String> {
-    match run_interactive_detailed_with_files(args, dir, extra_env, inherited_files) {
-        InteractiveOutcome::Exited(code) => Ok(code),
-        InteractiveOutcome::Signaled(sig) | InteractiveOutcome::Interrupted(sig) => Ok(-sig),
-        InteractiveOutcome::SpawnError { message, .. }
-        | InteractiveOutcome::WaitError { message } => Err(message),
-    }
-}
-
-/// Run an interactive external command inheriting stdio.
-pub fn run_interactive(
-    args: &[String],
-    dir: Option<&Path>,
-    extra_env: &[(String, String)],
-) -> Result<i32, String> {
-    run_interactive_with_files(args, dir, extra_env, Vec::new())
-}
-
 fn quote_arg(value: &str) -> String {
     if !value.is_empty()
         && !value

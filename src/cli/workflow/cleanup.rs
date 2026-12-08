@@ -387,7 +387,6 @@ fn list_checkouts_for_cleanup(
                 head: HeadInfo {
                     branch: None,
                     id: None,
-                    unborn: false,
                 },
                 locked: wt.locked,
                 invalid_reason: Some(reason),
@@ -406,7 +405,6 @@ fn list_checkouts_for_cleanup(
                         head: HeadInfo {
                             branch: None,
                             id: None,
-                            unborn: false,
                         },
                         locked: wt.locked,
                         invalid_reason: Some(e),
@@ -425,7 +423,6 @@ fn list_checkouts_for_cleanup(
                     head: HeadInfo {
                         branch: None,
                         id: None,
-                        unborn: false,
                     },
                     locked: wt.locked,
                     invalid_reason: Some(e),
@@ -442,7 +439,6 @@ fn list_checkouts_for_cleanup(
                 head: HeadInfo {
                     branch: None,
                     id: None,
-                    unborn: false,
                 },
                 locked: wt.locked,
                 invalid_reason: Some(format!(

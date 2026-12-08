@@ -36,10 +36,6 @@ impl<'a> TaskStore<'a> {
     /// all historical paths reachable from `refs/heads/tasks` and
     /// `refs/remotes/*/tasks` (across prefix changes) so retired numbers are
     /// never reused.
-    pub fn next_task_number(&self) -> Result<usize, String> {
-        self.next_task_number_at(self.head_id)
-    }
-
     fn next_task_number_at(&self, current_head: gix::ObjectId) -> Result<usize, String> {
         let state_dir = repo_state_dir(&self.opened.common_dir);
         validate_existing_state_dir(&state_dir)?;

@@ -26,7 +26,6 @@ use crate::worktrees::{configured_external_filters, list_worktrees};
 pub struct HeadInfo {
     pub branch: Option<String>,
     pub id: Option<gix::ObjectId>,
-    pub unborn: bool,
 }
 
 pub fn read_head(opened: &OpenedRepository) -> Result<HeadInfo, String> {
@@ -43,7 +42,6 @@ pub fn read_head(opened: &OpenedRepository) -> Result<HeadInfo, String> {
             Ok(HeadInfo {
                 branch: None,
                 id: Some(oid.to_owned()),
-                unborn: false,
             })
         }
         gix::refs::TargetRef::Symbolic(sym) => {
@@ -59,7 +57,6 @@ pub fn read_head(opened: &OpenedRepository) -> Result<HeadInfo, String> {
                 return Ok(HeadInfo {
                     branch: Some(branch),
                     id: None,
-                    unborn: true,
                 });
             };
             match target.target() {
@@ -74,7 +71,6 @@ pub fn read_head(opened: &OpenedRepository) -> Result<HeadInfo, String> {
                     Ok(HeadInfo {
                         branch: Some(branch),
                         id: Some(oid.to_owned()),
-                        unborn: false,
                     })
                 }
             }

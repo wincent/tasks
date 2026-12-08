@@ -369,7 +369,6 @@ fn list_all_checkouts(
                 head: HeadInfo {
                     branch: None,
                     id: None,
-                    unborn: false,
                 },
                 locked: wt.locked,
                 invalid_reason: Some(reason),

@@ -678,12 +678,3 @@ pub fn scan_topic_blobs(opened: &OpenedRepository, ids: &[gix::ObjectId]) -> Top
         failed_err: None,
     }
 }
-
-/// Helper to read a raw blob by OID.
-pub fn read_blob(opened: &OpenedRepository, id: gix::ObjectId) -> Result<Vec<u8>, String> {
-    let blob = opened
-        .repo
-        .find_blob(id)
-        .map_err(|e| format!("read blob {id}: {e}"))?;
-    Ok(blob.detach().data)
-}

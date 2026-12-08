@@ -104,7 +104,6 @@ pub struct OpenedRepository {
     pub git_dir: PathBuf,
     pub common_dir: PathBuf,
     pub work_dir: Option<PathBuf>,
-    pub via_dot_git: bool,
     pub effective_records: Vec<ConfigRecord>,
 }
 
@@ -1224,7 +1223,6 @@ pub fn open_fail_closed(
         git_dir: resolved_git_dir,
         common_dir: resolved_common_dir,
         work_dir: resolved_workdir,
-        via_dot_git,
         effective_records,
     })
 }

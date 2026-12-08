@@ -327,7 +327,6 @@ fn build_merge_commit(
     let mut expected_head = HeadInfo {
         branch: None,
         id: Some(dest_tip),
-        unborn: false,
     };
     let mut merged_tree: Option<gix::ObjectId> = None;
     let mut committed = false;
