@@ -1,14 +1,14 @@
 #![deny(unsafe_code)]
-#![allow(dead_code)]
 
 use std::ffi::OsStr;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
+use crate::common::{PtyOptions, PtySize, open_pty, pty_stdio_all};
+pub use crate::common::{read_pid_file, wait_until};
 use tasks::cli::{CliContext, run_cli};
 use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
 use tasks::state::repo_state_dir;
@@ -25,9 +25,16 @@ const SCRUBBED_ENV_VARS: &[&str] = &[
     "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
     "GIT_CONFIG_SYSTEM",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_DATE",
+    "VISUAL",
+    "EDITOR",
     "TMUX",
     "NO_COLOR",
     "TASKS_TERMINAL_STATUS",
@@ -40,7 +47,7 @@ const SCRUBBED_ENV_VARS: &[&str] = &[
 /// `GIT_CONFIG_GLOBAL=/dev/null`, and default test Git author/committer
 /// identities, and strips host Git/terminal/launcher variables before any
 /// test-specific overrides are applied.
-pub fn scrub_isolated_env(cmd: &mut Command, home: &Path) {
+fn scrub_isolated_env(cmd: &mut Command, home: &Path) {
     cmd.env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -169,7 +176,7 @@ pub fn sig_env_at(unix_secs: i64) -> SignatureEnv {
 
 /// Construct a deterministic test [`SignatureEnv`] with explicit UTC author
 /// and committer dates.
-pub fn dated_sig_env(unix_secs: i64) -> SignatureEnv {
+fn dated_sig_env(unix_secs: i64) -> SignatureEnv {
     let date = format!("{unix_secs} +0000");
     SignatureEnv {
         author_name: Some("Tester".to_string()),
@@ -332,34 +339,27 @@ pub fn write_executable(path: &Path, script: &str) {
     fs::set_permissions(path, perms).unwrap();
 }
 
-/// Poll `cond` until it returns `true` or panic after `timeout`.
-pub fn wait_until(timeout: Duration, desc: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if cond() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("timed out after {timeout:?} waiting for {desc}");
+/// Parse all `PID: <pid>` lines emitted by background `tasks run` output.
+pub fn parse_bg_pids(stdout: &str) -> Vec<libc::pid_t> {
+    stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("PID: "))
+        .map(|raw| {
+            raw.trim()
+                .parse::<libc::pid_t>()
+                .unwrap_or_else(|e| panic!("invalid PID line in {stdout:?}: {e}"))
+        })
+        .collect()
 }
 
-/// Wait for `path` to contain a newline-terminated valid PID (`> 1`) and return it.
-pub fn read_pid_file(path: &Path) -> libc::pid_t {
-    let mut parsed = None;
-    wait_until(
-        Duration::from_secs(10),
-        &format!("pid file {}", path.display()),
-        || {
-            parsed = fs::read_to_string(path)
-                .ok()
-                .filter(|s| s.ends_with('\n'))
-                .and_then(|s| s.trim().parse::<libc::pid_t>().ok())
-                .filter(|&p| p > 1);
-            parsed.is_some()
-        },
+/// Parse the first `PID: <pid>` line emitted by background `tasks run` output.
+pub fn parse_bg_pid(stdout: &str) -> libc::pid_t {
+    let pids = parse_bg_pids(stdout);
+    assert!(
+        !pids.is_empty(),
+        "missing 'PID: <num>' line in stdout: {stdout:?}"
     );
-    parsed.unwrap()
+    pids[0]
 }
 
 /// Shared isolated repository + mock `pi` launcher test harness.
@@ -439,13 +439,15 @@ impl TestEnv {
         )
     }
 
-    pub fn run_tasks_with_pty(
-        &self,
-        mut master: File,
-        (slave_in, slave_out, slave_err): (Stdio, Stdio, Stdio),
-        args: &[&str],
-        extra_env: &[(&str, &str)],
-    ) -> (i32, String) {
+    pub fn run_tasks_in_pty(&self, args: &[&str], extra_env: &[(&str, &str)]) -> (i32, String) {
+        let (mut master, slave) = open_pty(PtyOptions {
+            size: Some(PtySize {
+                rows: 24,
+                cols: 120,
+            }),
+            disable_onlcr: true,
+        });
+        let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
         let mut cmd = self.base_cmd(args, &[]);
         cmd.stdin(slave_in)
             .stdout(slave_out)

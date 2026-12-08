@@ -3,10 +3,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use crate::common::{
-    ProcessGroupGuard, PtyOptions, PtySize, is_root, open_pty, pid_alive, pty_stdio_all,
+use crate::common::{ProcessGroupGuard, is_root, pid_alive};
+use crate::fixtures::{
+    TestEnv, clean_env, parse_bg_pid, parse_bg_pids, run_git, wait_until, write_executable,
 };
-use crate::fixtures::{TestEnv, clean_env, run_git, wait_until, write_executable};
 
 use tasks::cli::workflow::{
     WorkflowError, find_executable_in_path, launch_pi_with_detached, read_task_session,
@@ -19,38 +19,6 @@ use tasks::store::TaskStore;
 use tasks::terminal::Presentation;
 use tasks::transactions::SignatureEnv;
 use tempfile::TempDir;
-
-fn run_tasks_in_pty(env: &TestEnv, args: &[&str], extra_env: &[(&str, &str)]) -> (i32, String) {
-    let (master, slave) = open_pty(PtyOptions {
-        size: Some(PtySize {
-            rows: 24,
-            cols: 120,
-        }),
-        disable_onlcr: true,
-    });
-    env.run_tasks_with_pty(master, pty_stdio_all(slave), args, extra_env)
-}
-
-fn parse_bg_pids(stdout: &str) -> Vec<libc::pid_t> {
-    stdout
-        .lines()
-        .filter_map(|line| line.strip_prefix("PID: "))
-        .map(|raw| {
-            raw.trim()
-                .parse::<libc::pid_t>()
-                .unwrap_or_else(|e| panic!("invalid PID line in {stdout:?}: {e}"))
-        })
-        .collect()
-}
-
-fn parse_bg_pid(stdout: &str) -> libc::pid_t {
-    let pids = parse_bg_pids(stdout);
-    assert!(
-        !pids.is_empty(),
-        "missing 'PID: <num>' line in stdout: {stdout:?}"
-    );
-    pids[0]
-}
 
 /// Covers foreground `tasks run`:
 /// - resolves `--model` alias from user config and passes `--mode json`, `--session`,
@@ -322,8 +290,7 @@ esac
     ));
 
     // 1. `tasks pi 1` commits -> marks `done` (does NOT merge into `main`) and emits no OSC 7501.
-    let (code, pty_out) = run_tasks_in_pty(
-        &env,
+    let (code, pty_out) = env.run_tasks_in_pty(
         &[
             "pi",
             "1",
@@ -363,7 +330,7 @@ esac
         .to_string();
 
     // 2. Resuming `tasks pi 1` on `done` task reuses the exact same session file and stays `done`.
-    let (code, pty_out2) = run_tasks_in_pty(&env, &["pi", "1"], &[("PI_CALL", "2")]);
+    let (code, pty_out2) = env.run_tasks_in_pty(&["pi", "1"], &[("PI_CALL", "2")]);
     assert_eq!(code, 0, "resume tasks pi 1 failed:\n{pty_out2}");
     assert!(
         pty_out2.contains("PI-1 (Interactive commit) ready for review."),
@@ -378,7 +345,7 @@ esac
     assert_eq!(session_2, session_1, "resume must reuse session file");
 
     // 3. `tasks pi 2` exiting cleanly without commits on an `open` task marks it `blocked`.
-    let (code, pty_out3) = run_tasks_in_pty(&env, &["pi", "2"], &[]);
+    let (code, pty_out3) = env.run_tasks_in_pty(&["pi", "2"], &[]);
     assert_eq!(code, 1, "pty_out3={pty_out3:?}");
     assert!(
         pty_out3.contains("without implementation commits"),
@@ -387,7 +354,7 @@ esac
     assert_eq!(env.task_status(2), "blocked");
 
     // 4. `tasks pi 3` non-zero exit propagates exit code 4 and marks it `blocked`.
-    let (code, pty_out4) = run_tasks_in_pty(&env, &["pi", "3"], &[]);
+    let (code, pty_out4) = env.run_tasks_in_pty(&["pi", "3"], &[]);
     assert_eq!(code, 4, "pty_out4={pty_out4:?}");
     assert!(
         pty_out4.contains("exited with status 4"),
@@ -469,8 +436,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
     assert_eq!(topic_blob, "go-2\n");
 
     // 3. Foreground `tasks go` in a real PTY inside tmux emits OSC 7501 working -> done.
-    let (code, pty_out) = run_tasks_in_pty(
-        &env,
+    let (code, pty_out) = env.run_tasks_in_pty(
         &["go", "TTY osc check"],
         &[("TMUX", "/tmp/tmux-1000/default,1,0")],
     );

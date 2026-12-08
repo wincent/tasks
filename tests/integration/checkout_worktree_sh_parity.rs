@@ -2,14 +2,15 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::common::{PtyOptions, PtySize, open_pty, pid_alive, send_signal};
+use crate::common::{PidGuard, PtyOptions, PtySize, open_pty, pid_alive, send_signal};
 use crate::fixtures::{
-    CliOpts, clean_env, invoke_cli_with, run_git, run_git_stdin, tasks_cmd, write_executable,
+    CliOpts, clean_env, init_tasks_repo, invoke_cli, invoke_cli_with, read_pid_file, run_git,
+    tasks_cmd, test_sig_env, write_executable,
 };
 
 use tasks::cli::workflow::{
@@ -17,81 +18,11 @@ use tasks::cli::workflow::{
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::state::{LockError, StateLock, probe_any_lock_held, repo_state_dir};
+use tasks::store::TaskStore;
 use tempfile::TempDir;
 
-fn invoke_in_process(
-    cwd: &Path,
-    home: &Path,
-    stdout_is_tty: bool,
-    args: &[&str],
-) -> (i32, String, String) {
-    let xdg = home.join(".config");
-    invoke_cli_with(
-        cwd,
-        args,
-        CliOpts {
-            xdg: Some(&xdg),
-            stdout_is_tty,
-            stdout_columns: if stdout_is_tty { 100 } else { 0 },
-            terminal_status_env: Some("off"),
-            stdin_data: Some(b""),
-            ..CliOpts::piped(home)
-        },
-    )
-}
-
-fn seed_tasks_branch(repo_dir: &Path, prefix: &str) {
-    let blob = run_git_stdin(
-        repo_dir,
-        &["hash-object", "-w", "--stdin"],
-        format!("prefix: {prefix}\n").as_bytes(),
-    )
-    .trim()
-    .to_owned();
-
-    let tree = run_git_stdin(
-        repo_dir,
-        &["mktree"],
-        format!("100644 blob {blob}\t.tasks.yml\n").as_bytes(),
-    )
-    .trim()
-    .to_owned();
-
-    let commit = run_git(
-        repo_dir,
-        &["commit-tree", &tree, "-m", "chore: initialize task store"],
-    );
-    run_git(
-        repo_dir,
-        &["update-ref", "refs/heads/tasks", commit.trim(), ""],
-    );
-}
-
-fn init_tasks_repo(tmp: &TempDir, name: &str, prefix: &str) -> (PathBuf, PathBuf) {
-    let home = tmp.path().join(format!("{name}-home"));
-    fs::create_dir_all(&home).unwrap();
-    let repo_dir = tmp.path().join(name);
-    fs::create_dir_all(&repo_dir).unwrap();
-    run_git(&repo_dir, &["init", "-b", "main"]);
-    run_git(&repo_dir, &["config", "user.name", "Test User"]);
-    run_git(&repo_dir, &["config", "user.email", "test@example.invalid"]);
-    fs::write(repo_dir.join("README.md"), b"hello\n").unwrap();
-    run_git(&repo_dir, &["add", "README.md"]);
-    run_git(&repo_dir, &["commit", "-m", "initial"]);
-
-    seed_tasks_branch(&repo_dir, prefix);
-    let (code, _, err) = invoke_in_process(&repo_dir, &home, false, &["init"]);
-    assert_eq!(code, 0, "tasks init failed: {err}");
-    (fs::canonicalize(&repo_dir).unwrap(), home)
-}
-
 fn create_task(repo_dir: &Path, home: &Path, title: &str) {
-    let (code, _, err) = invoke_in_process(
-        repo_dir,
-        home,
-        false,
-        &["create", title, "--body", "Task body"],
-    );
+    let (code, _, err) = invoke_cli(repo_dir, home, &["create", title, "--body", "Task body"]);
     assert_eq!(code, 0, "create failed: {err}");
 }
 
@@ -112,7 +43,7 @@ fn run_tasks_bin(
 #[test]
 fn test_primary_checkout_detection_and_bare_in_dot_git_parity() {
     let tmp = TempDir::new().unwrap();
-    let (repo_dir, home) = init_tasks_repo(&tmp, "primary-repo", "EX");
+    let (repo_dir, home) = init_tasks_repo(&tmp, "EX");
     create_task(&repo_dir, &home, "Primary task");
     create_task(&repo_dir, &home, "Linked task");
 
@@ -139,11 +70,11 @@ fn test_primary_checkout_detection_and_bare_in_dot_git_parity() {
     );
 
     // 1. `tasks worktree 1` detects primary checkout from both primary and linked worktree.
-    let (code, out, err) = invoke_in_process(&repo_dir, &home, false, &["worktree", "1"]);
+    let (code, out, err) = invoke_cli(&repo_dir, &home, &["worktree", "1"]);
     assert_eq!(code, 0, "worktree from primary failed: {err}");
     assert_eq!(out.trim(), ".");
 
-    let (code, out, err) = invoke_in_process(&linked2, &home, false, &["worktree", "1"]);
+    let (code, out, err) = invoke_cli(&linked2, &home, &["worktree", "1"]);
     assert_eq!(code, 0, "worktree from linked failed: {err}");
     assert_eq!(out.trim(), "../..");
 
@@ -194,7 +125,7 @@ fn test_primary_checkout_detection_and_bare_in_dot_git_parity() {
     fs::write(repo_dir.join("primary-feature.txt"), b"from primary\n").unwrap();
     run_git(&repo_dir, &["add", "primary-feature.txt"]);
     run_git(&repo_dir, &["commit", "-m", "feat: primary commit"]);
-    let (code, out, err) = invoke_in_process(&repo_dir, &home, false, &["merge", "1"]);
+    let (code, out, err) = invoke_cli(&repo_dir, &home, &["merge", "1"]);
     assert_eq!(code, 0, "merge from primary failed: {err}");
     assert!(out.contains("merged into local main."), "stdout={out}");
     assert!(repo_dir.exists(), "primary checkout must never be removed");
@@ -233,9 +164,17 @@ fn test_primary_checkout_detection_and_bare_in_dot_git_parity() {
         &bare_git,
         &["worktree", "add", main_wt.to_str().unwrap(), "main"],
     );
-    seed_tasks_branch(&main_wt, "TASKS");
-    let (code, _, err) = invoke_in_process(&main_wt, &home, false, &["init"]);
-    assert_eq!(code, 0, "bare init failed: {err}");
+    let bare_env = clean_env(&home);
+    let bare_opened = open_fail_closed(&main_wt, &bare_env, &OpenHooks::default()).unwrap();
+    TaskStore::init(
+        &bare_opened,
+        &bare_env,
+        "TASKS",
+        None,
+        &test_sig_env(),
+        true,
+    )
+    .unwrap();
     create_task(&main_wt, &home, "Bare task");
     let bare_wt1 = bare_container.join("task-1");
     run_git(
@@ -251,7 +190,7 @@ fn test_primary_checkout_detection_and_bare_in_dot_git_parity() {
     // Corrupt the bare repository's HEAD to point at a non-branch ref.
     fs::write(bare_git.join("HEAD"), b"ref: refs/tags/not-a-branch\n").unwrap();
 
-    let (code, out, err) = invoke_in_process(&main_wt, &home, false, &["worktree", "1"]);
+    let (code, out, err) = invoke_cli(&main_wt, &home, &["worktree", "1"]);
     assert_eq!(
         code, 0,
         "bare-in-.git must ignore bare HEAD when listing checkouts: {err}"
@@ -262,7 +201,7 @@ fn test_primary_checkout_detection_and_bare_in_dot_git_parity() {
 #[test]
 fn test_ambiguous_checkouts_claim_disambiguation_switched_invalid_and_corrupt_head() {
     let tmp = TempDir::new().unwrap();
-    let (repo_dir, home) = init_tasks_repo(&tmp, "ambig-repo", "AMB");
+    let (repo_dir, home) = init_tasks_repo(&tmp, "AMB");
     create_task(&repo_dir, &home, "Ambiguous task");
     create_task(&repo_dir, &home, "Second task");
 
@@ -306,7 +245,7 @@ fn test_ambiguous_checkouts_claim_disambiguation_switched_invalid_and_corrupt_he
     let wt_2 = fs::canonicalize(&wt_2).unwrap();
 
     // 1. Ambiguous without claim-1.json fails from primary.
-    let (code, _, err) = invoke_in_process(&repo_dir, &home, false, &["worktree", "1"]);
+    let (code, _, err) = invoke_cli(&repo_dir, &home, &["worktree", "1"]);
     assert_eq!(code, 1);
     assert!(
         err.contains(
@@ -316,7 +255,7 @@ fn test_ambiguous_checkouts_claim_disambiguation_switched_invalid_and_corrupt_he
     );
 
     // Caller checkout wins even when ambiguous.
-    let (code, out, err) = invoke_in_process(&wt_a, &home, false, &["worktree", "1"]);
+    let (code, out, err) = invoke_cli(&wt_a, &home, &["worktree", "1"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(out.trim(), ".");
 
@@ -362,17 +301,17 @@ fn test_ambiguous_checkouts_claim_disambiguation_switched_invalid_and_corrupt_he
     )
     .unwrap();
 
-    let (code, out, err) = invoke_in_process(&repo_dir, &home, false, &["worktree", "1"]);
+    let (code, out, err) = invoke_cli(&repo_dir, &home, &["worktree", "1"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(out.trim(), ".agent-worktrees/amb-1-b");
 
-    let (code, out, err) = invoke_in_process(&wt_a, &home, false, &["worktree", "1"]);
+    let (code, out, err) = invoke_cli(&wt_a, &home, &["worktree", "1"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(out.trim(), ".");
 
     // 3. Switched saved checkout fails closed.
     run_git(&wt_b, &["checkout", "--detach", "HEAD"]);
-    let (code, _, err) = invoke_in_process(&repo_dir, &home, false, &["worktree", "1"]);
+    let (code, _, err) = invoke_cli(&repo_dir, &home, &["worktree", "1"]);
     assert_eq!(code, 1);
     assert!(
         err.contains(&format!(
@@ -385,12 +324,12 @@ fn test_ambiguous_checkouts_claim_disambiguation_switched_invalid_and_corrupt_he
     run_git(&wt_b, &["checkout", "task/amb-1-b"]);
     let claim1_path = state_dir.join("claim-1.json");
     fs::write(&claim1_path, b"{not json").unwrap();
-    let (code, _, err) = invoke_in_process(&repo_dir, &home, false, &["worktree", "1"]);
+    let (code, _, err) = invoke_cli(&repo_dir, &home, &["worktree", "1"]);
     assert_eq!(code, 1);
     assert!(err.contains("claim-1.json"), "corrupt JSON error: {err}");
 
     fs::write(&claim1_path, b"{\"worktree\":\"relative/wt\"}\n").unwrap();
-    let (code, _, err) = invoke_in_process(&repo_dir, &home, false, &["worktree", "1"]);
+    let (code, _, err) = invoke_cli(&repo_dir, &home, &["worktree", "1"]);
     assert_eq!(code, 1);
     assert!(
         err.contains("invalid saved checkout or session in claim-1.json"),
@@ -405,7 +344,7 @@ fn test_ambiguous_checkouts_claim_disambiguation_switched_invalid_and_corrupt_he
         ),
     )
     .unwrap();
-    let (code, _, err) = invoke_in_process(&repo_dir, &home, false, &["worktree", "1"]);
+    let (code, _, err) = invoke_cli(&repo_dir, &home, &["worktree", "1"]);
     assert_eq!(code, 1);
     assert!(
         err.contains("invalid saved checkout or session in claim-1.json"),
@@ -427,7 +366,7 @@ fn test_ambiguous_checkouts_claim_disambiguation_switched_invalid_and_corrupt_he
     let wt_b_commondir = wt_b_open.git_dir.join("commondir");
     let saved_wt_b_commondir = fs::read(&wt_b_commondir).unwrap();
     fs::remove_file(&wt_b_commondir).unwrap();
-    let (code, _, err) = invoke_in_process(&repo_dir, &home, false, &["worktree", "1"]);
+    let (code, _, err) = invoke_cli(&repo_dir, &home, &["worktree", "1"]);
     assert_eq!(code, 1);
     assert!(
         err.contains("saved checkout")
@@ -442,7 +381,7 @@ fn test_ambiguous_checkouts_claim_disambiguation_switched_invalid_and_corrupt_he
     let dot_git_b = wt_b.join(".git");
     let saved_dot_git_b = fs::read(&dot_git_b).unwrap();
     fs::remove_file(&dot_git_b).unwrap();
-    let (code, _, err) = invoke_in_process(&repo_dir, &home, false, &["worktree", "2"]);
+    let (code, _, err) = invoke_cli(&repo_dir, &home, &["worktree", "2"]);
     assert_eq!(
         code, 1,
         "deleted .git file without claim-<N>.json must fail closed, not be swallowed"
@@ -453,7 +392,7 @@ fn test_ambiguous_checkouts_claim_disambiguation_switched_invalid_and_corrupt_he
     );
     // Test corrupt `.git` file content (also triggers open_fail_closed error).
     fs::write(&dot_git_b, b"not a valid gitdir pointer\n").unwrap();
-    let (code, _, err) = invoke_in_process(&repo_dir, &home, false, &["worktree", "2"]);
+    let (code, _, err) = invoke_cli(&repo_dir, &home, &["worktree", "2"]);
     assert_eq!(
         code, 1,
         "corrupt .git file must fail closed, not be swallowed"
@@ -470,7 +409,7 @@ fn test_ambiguous_checkouts_claim_disambiguation_switched_invalid_and_corrupt_he
     let wt_2_head_path = wt_2_open.git_dir.join("HEAD");
     fs::write(&wt_2_head_path, b"ref: refs/tags/not-a-branch\n").unwrap();
 
-    let (code, _, err) = invoke_in_process(&repo_dir, &home, false, &["worktree", "1"]);
+    let (code, _, err) = invoke_cli(&repo_dir, &home, &["worktree", "1"]);
     assert_eq!(code, 1, "non-branch HEAD in linked wt must fail closed");
     assert!(
         err.contains("non-branch"),
@@ -514,7 +453,7 @@ fn test_ambiguous_checkouts_claim_disambiguation_switched_invalid_and_corrupt_he
 #[test]
 fn test_worktree_relaxed_invalid_status_and_tty_sanitization() {
     let tmp = TempDir::new().unwrap();
-    let (repo_dir, home) = init_tasks_repo(&tmp, "wt-tty-repo", "WT");
+    let (repo_dir, home) = init_tasks_repo(&tmp, "WT");
     create_task(&repo_dir, &home, "Control path task");
 
     // Corrupt Status: in the ticket to verify `tasks worktree` uses relaxed lookup (`read_for_display`).
@@ -552,12 +491,16 @@ fn test_worktree_relaxed_invalid_status_and_tty_sanitization() {
     );
 
     // Non-TTY preserves raw path verbatim (and succeeds despite invalid Status:).
-    let (code, raw_out, err) = invoke_in_process(&repo_dir, &home, false, &["worktree", "1"]);
+    let (code, raw_out, err) = invoke_cli(&repo_dir, &home, &["worktree", "1"]);
     assert_eq!(code, 0, "worktree non-TTY failed: {err}");
     assert_eq!(raw_out, format!(".agent-worktrees/{tricky_name}\n"));
 
     // TTY strips ANSI escapes AND C0 controls like BEL (\x07).
-    let (code, tty_out, err) = invoke_in_process(&repo_dir, &home, true, &["worktree", "1"]);
+    let (code, tty_out, err) = invoke_cli_with(
+        &repo_dir,
+        &["worktree", "1"],
+        CliOpts::styled_tty(&home, 100),
+    );
     assert_eq!(code, 0, "worktree TTY failed: {err}");
     assert_eq!(tty_out, ".agent-worktrees/wt-1-red--end\n");
     assert!(!tty_out.contains('\x1b'));
@@ -567,7 +510,7 @@ fn test_worktree_relaxed_invalid_status_and_tty_sanitization() {
 #[test]
 fn test_sh_and_run_worktree_strict_validation() {
     let tmp = TempDir::new().unwrap();
-    let (repo_dir, home) = init_tasks_repo(&tmp, "val-repo", "VAL");
+    let (repo_dir, home) = init_tasks_repo(&tmp, "VAL");
     create_task(&repo_dir, &home, "Task one");
     create_task(&repo_dir, &home, "Task two");
 
@@ -628,25 +571,20 @@ fn test_sh_and_run_worktree_strict_validation() {
     fs::create_dir_all(&arbitrary).unwrap();
     let subdir = wt1.join("nested");
     fs::create_dir_all(&subdir).unwrap();
-    let (other_repo, _) = init_tasks_repo(&tmp, "other-repo", "VAL");
+    let other_tmp = TempDir::new().unwrap();
+    let (other_repo, _) = init_tasks_repo(&other_tmp, "VAL");
     run_git(&other_repo, &["checkout", "-b", "task/val-1"]);
 
     // 1. Empty `--worktree=` exits 2.
-    let (code, _, err) = invoke_in_process(
-        &repo_dir,
-        &home,
-        false,
-        &["sh", "--worktree=", "1", "/bin/pwd"],
-    );
+    let (code, _, err) = invoke_cli(&repo_dir, &home, &["sh", "--worktree=", "1", "/bin/pwd"]);
     assert_eq!(code, 2);
     assert!(err.contains("--worktree requires a nonempty path"), "{err}");
 
     // 2. Nonexistent path fails.
     let missing = tmp.path().join("does-not-exist");
-    let (code, _, err) = invoke_in_process(
+    let (code, _, err) = invoke_cli(
         &repo_dir,
         &home,
-        false,
         &[
             "sh",
             "--worktree",
@@ -669,10 +607,9 @@ fn test_sh_and_run_worktree_strict_validation() {
         ("foreign-repo", &other_repo),
     ] {
         let canon = fs::canonicalize(bad_path).unwrap();
-        let (code, _, err) = invoke_in_process(
+        let (code, _, err) = invoke_cli(
             &repo_dir,
             &home,
-            false,
             &[
                 "sh",
                 "--worktree",
@@ -713,7 +650,7 @@ fn test_sh_and_run_worktree_strict_validation() {
 #[test]
 fn test_sh_shared_lock_survives_sigkill_and_background_child() {
     let tmp = TempDir::new().unwrap();
-    let (repo_dir, home) = init_tasks_repo(&tmp, "lock-repo", "LCK");
+    let (repo_dir, home) = init_tasks_repo(&tmp, "LCK");
     create_task(&repo_dir, &home, "Lock survival");
 
     let wt_parent = repo_dir.join(".agent-worktrees");
@@ -731,6 +668,7 @@ fn test_sh_shared_lock_survives_sigkill_and_background_child() {
     let lease_path = checkout_use_lock_path(&state_dir, "LCK-1");
 
     // Part A: SIGKILL of `tasks sh` while foreground child is still alive keeps protecting worktree.
+    let mut guard = PidGuard::new();
     let mut launcher = tasks_cmd(&repo_dir, &home);
     launcher
         .env("TASKS_TERMINAL_STATUS", "off")
@@ -746,6 +684,7 @@ fn test_sh_shared_lock_survives_sigkill_and_background_child() {
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     let mut child = launcher.spawn().expect("spawn tasks sh");
+    guard.push(child.id() as libc::pid_t);
     let mut child_stdin = child.stdin.take().unwrap();
     let mut child_stdout = BufReader::new(child.stdout.take().unwrap());
 
@@ -797,30 +736,40 @@ fn test_sh_shared_lock_survives_sigkill_and_background_child() {
 
     // Part B: Background grandchild outliving `tasks sh` keeps protecting worktree until killed.
     let pid_file = tmp.path().join("bg.pid");
+    let pid_tmp = tmp.path().join("bg.pid.tmp");
     let bg_out = run_tasks_bin(
         &repo_dir,
         &home,
-        &[("BG_PID_FILE", pid_file.to_str().unwrap())],
+        &[
+            ("BG_PID_FILE", pid_file.to_str().unwrap()),
+            ("BG_PID_TMP", pid_tmp.to_str().unwrap()),
+        ],
         &[
             "sh",
             "1",
             "--",
             "/bin/sh",
             "-c",
-            r#"sleep 60 </dev/null >/dev/null 2>&1 & printf '%s\n' "$!" > "$BG_PID_FILE""#,
+            r#"sleep 60 </dev/null >/dev/null 2>&1 & printf '%s\n' "$!" > "$BG_PID_TMP" && mv "$BG_PID_TMP" "$BG_PID_FILE""#,
         ],
     );
+    let bg_pid = if pid_file.exists() {
+        let pid = read_pid_file(&pid_file);
+        guard.push(pid);
+        Some(pid)
+    } else {
+        None
+    };
     assert!(
         bg_out.status.success(),
         "background spawn via sh failed: {}",
         String::from_utf8_lossy(&bg_out.stderr)
     );
-    let bg_pid: libc::pid_t = fs::read_to_string(&pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    assert!(bg_pid > 0);
+    let bg_pid = bg_pid.unwrap_or_else(|| {
+        let pid = read_pid_file(&pid_file);
+        guard.push(pid);
+        pid
+    });
 
     let cleanup_out2 = run_tasks_bin(&repo_dir, &home, &[], &["cleanup", "1", "--apply"]);
     let cleanup_combined2 = format!(
@@ -853,8 +802,9 @@ fn test_sh_shared_lock_survives_sigkill_and_background_child() {
 #[test]
 fn test_sh_sigterm_forwarding_escalation_and_parent_wifsignaled() {
     let tmp = TempDir::new().unwrap();
-    let (repo_dir, home) = init_tasks_repo(&tmp, "sig-repo", "SIG");
+    let (repo_dir, home) = init_tasks_repo(&tmp, "SIG");
     create_task(&repo_dir, &home, "Signal forwarding");
+    let mut guard = PidGuard::new();
 
     let wt_parent = repo_dir.join(".agent-worktrees");
     fs::create_dir_all(&wt_parent).unwrap();
@@ -881,6 +831,7 @@ fn test_sh_sigterm_forwarding_escalation_and_parent_wifsignaled() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().unwrap();
+    guard.push(child.id() as libc::pid_t);
     let mut reader = BufReader::new(child.stdout.take().unwrap());
     let mut ready = String::new();
     reader.read_line(&mut ready).unwrap();
@@ -906,25 +857,30 @@ fn test_sh_sigterm_forwarding_escalation_and_parent_wifsignaled() {
 
     // 2. Child ignores SIGTERM -> escalates to SIGKILL after ~1s, parent still dies via WIFSIGNALED(SIGTERM).
     let stubborn_pid_file = tmp.path().join("stubborn.pid");
+    let stubborn_pid_tmp = tmp.path().join("stubborn.pid.tmp");
     let mut cmd2 = tasks_cmd(&repo_dir, &home);
     cmd2.env("TASKS_TERMINAL_STATUS", "off")
         .env("STUBBORN_PID", &stubborn_pid_file)
+        .env("STUBBORN_PID_TMP", &stubborn_pid_tmp)
         .args([
             "sh",
             "1",
             "--",
             "/bin/sh",
             "-c",
-            r#"trap '' TERM; printf '%s\n' "$$" > "$STUBBORN_PID"; echo ready; while :; do sleep 0.1; done"#,
+            r#"trap '' TERM; printf '%s\n' "$$" > "$STUBBORN_PID_TMP" && mv "$STUBBORN_PID_TMP" "$STUBBORN_PID"; echo ready; while :; do sleep 0.1; done"#,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child2 = cmd2.spawn().unwrap();
+    guard.push(child2.id() as libc::pid_t);
     let mut reader2 = BufReader::new(child2.stdout.take().unwrap());
     let mut ready2 = String::new();
     reader2.read_line(&mut ready2).unwrap();
     assert_eq!(ready2, "ready\n");
+    let stubborn_pid = read_pid_file(&stubborn_pid_file);
+    guard.push(stubborn_pid);
 
     let start2 = Instant::now();
     send_signal(child2.id() as libc::pid_t, libc::SIGTERM).expect("send SIGTERM to tasks sh");
@@ -939,11 +895,6 @@ fn test_sh_sigterm_forwarding_escalation_and_parent_wifsignaled() {
         elapsed2 >= Duration::from_millis(800) && elapsed2 < Duration::from_secs(5),
         "expected ~1s escalation grace before SIGKILL, took {elapsed2:?}"
     );
-    let stubborn_pid: libc::pid_t = fs::read_to_string(&stubborn_pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
     let alive = pid_alive(stubborn_pid);
     assert!(
         !alive,
@@ -954,7 +905,7 @@ fn test_sh_sigterm_forwarding_escalation_and_parent_wifsignaled() {
 #[test]
 fn test_sh_no_enoexec_sh_fallback_exit_127_and_posix_signal_names() {
     let tmp = TempDir::new().unwrap();
-    let (repo_dir, home) = init_tasks_repo(&tmp, "exec-repo", "EXE");
+    let (repo_dir, home) = init_tasks_repo(&tmp, "EXE");
     create_task(&repo_dir, &home, "Exec format and signals");
 
     let wt_parent = repo_dir.join(".agent-worktrees");
@@ -1037,7 +988,7 @@ fn test_sh_no_enoexec_sh_fallback_exit_127_and_posix_signal_names() {
 #[test]
 fn test_worktree_real_pty_strips_ansi_and_bel() {
     let tmp = TempDir::new().unwrap();
-    let (repo_dir, home) = init_tasks_repo(&tmp, "pty-wt-repo", "PWT");
+    let (repo_dir, home) = init_tasks_repo(&tmp, "PWT");
     create_task(&repo_dir, &home, "PTY sanitize");
 
     let wt_parent = repo_dir.join(".agent-worktrees");

@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use crate::common::{
     ProcessGroupGuard, PtyOptions, PtySize, fd_has_cloexec, open_pty as open_pty_with, pgid_alive,
-    pid_alive, pty_stdio_all, send_signal, spawn_with_inherited_fd,
+    pid_alive, send_signal, spawn_with_inherited_fd,
 };
 use crate::fixtures::{
-    TASKS_BIN, TestEnv, clean_env, isolated_cmd, read_pid_file, run_git, test_sig_env, wait_until,
-    write_executable,
+    TASKS_BIN, TestEnv, clean_env, isolated_cmd, parse_bg_pid, read_pid_file, run_git,
+    test_sig_env, wait_until, write_executable,
 };
 
 use tasks::cli::workflow::{DetachedReady, checkout_session_path, read_task_session, run_log_path};
@@ -21,16 +21,6 @@ use tasks::cli::{CliContext, run_cli};
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::store::{TaskStore, with_status};
 use tempfile::TempDir;
-
-fn parse_bg_pid(stdout: &str) -> libc::pid_t {
-    stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("PID: "))
-        .unwrap_or_else(|| panic!("missing PID line in stdout: {stdout:?}"))
-        .trim()
-        .parse()
-        .unwrap()
-}
 
 fn open_pty() -> (fs::File, fs::File) {
     open_pty_with(PtyOptions {
@@ -40,11 +30,6 @@ fn open_pty() -> (fs::File, fs::File) {
         }),
         disable_onlcr: true,
     })
-}
-
-fn run_tasks_in_pty(env: &TestEnv, args: &[&str], extra_env: &[(&str, &str)]) -> (i32, String) {
-    let (master, slave) = open_pty();
-    env.run_tasks_with_pty(master, pty_stdio_all(slave), args, extra_env)
 }
 
 // `tasks pi` non-TTY refusal (stdin-not-TTY, stdout-not-TTY, both-not-TTY),
@@ -99,7 +84,7 @@ fn test_pi_tty_guard_archived_rejection_preflight_order_and_dirty_active_ticket(
 
     // 1c. Archived task rejection in `pi`, `run`, `run --parallel`, and `run --background`.
     let want_arch = "GRD-2 is archived; run 'tasks unarchive GRD-2' first";
-    let (code, pty_out) = run_tasks_in_pty(&env, &["pi", "2"], &[]);
+    let (code, pty_out) = env.run_tasks_in_pty(&["pi", "2"], &[]);
     assert_eq!(code, 1);
     assert!(pty_out.contains(want_arch), "pi archived: {pty_out:?}");
 
@@ -170,7 +155,7 @@ fn test_pi_tty_guard_archived_rejection_preflight_order_and_dirty_active_ticket(
         err.contains("uncommitted changes"),
         "expected dirty tasks/ rejection for active task, got: {err:?}"
     );
-    let (code, pty_out) = run_tasks_in_pty(&env, &["pi", "1"], &[]);
+    let (code, pty_out) = env.run_tasks_in_pty(&["pi", "1"], &[]);
     assert_eq!(code, 1);
     assert!(
         pty_out.contains("uncommitted changes"),

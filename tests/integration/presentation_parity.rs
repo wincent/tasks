@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use crate::common::{PtyOptions, PtySize, open_pty, pty_stdio_all};
 use crate::fixtures::{
-    CliOpts, clean_env, init_tasks_repo, invoke_cli_with, run_git, tasks_cmd, test_sig_env,
-    write_executable,
+    CliOpts, clean_env, init_tasks_repo, invoke_cli_with as invoke, run_git, tasks_cmd,
+    test_sig_env, write_executable,
 };
 
 use tasks::cli::workflow::task_lock_path;
@@ -19,72 +19,22 @@ fn init_repo_with_tasks(tmp: &TempDir, prefix: &str) -> PathBuf {
     repo_dir
 }
 
-#[derive(Clone, Copy)]
-struct Opts<'a> {
-    home: &'a Path,
-    stdout_is_tty: bool,
-    stderr_is_tty: bool,
-    stdout_columns: usize,
-    stderr_columns: usize,
-    term: Option<&'a str>,
-    no_color: Option<&'a str>,
+fn styled_opts(home: &Path) -> CliOpts<'_> {
+    CliOpts::styled_tty(home, 120)
 }
 
-impl<'a> Opts<'a> {
-    fn piped(home: &'a Path) -> Self {
-        Self {
-            home,
-            stdout_is_tty: false,
-            stderr_is_tty: false,
-            stdout_columns: 0,
-            stderr_columns: 0,
-            term: Some("xterm"),
-            no_color: Some(""),
-        }
-    }
-
-    fn styled(home: &'a Path) -> Self {
-        Self {
-            home,
-            stdout_is_tty: true,
-            stderr_is_tty: true,
-            stdout_columns: 120,
-            stderr_columns: 120,
-            term: Some("xterm"),
-            no_color: Some(""),
-        }
-    }
-
-    fn no_color(home: &'a Path) -> Self {
-        Self {
-            no_color: Some("1"),
-            ..Self::styled(home)
-        }
-    }
-
-    fn dumb(home: &'a Path) -> Self {
-        Self {
-            term: Some("dumb"),
-            ..Self::styled(home)
-        }
+fn no_color_opts(home: &Path) -> CliOpts<'_> {
+    CliOpts {
+        no_color: Some("1"),
+        ..styled_opts(home)
     }
 }
 
-fn invoke(cwd: &Path, args: &[&str], opts: Opts<'_>) -> (i32, String, String) {
-    invoke_cli_with(
-        cwd,
-        args,
-        CliOpts {
-            stdin_is_tty: opts.stdout_is_tty,
-            stdout_is_tty: opts.stdout_is_tty,
-            stderr_is_tty: opts.stderr_is_tty,
-            stdout_columns: opts.stdout_columns,
-            stderr_columns: opts.stderr_columns,
-            term: opts.term,
-            no_color: opts.no_color,
-            ..CliOpts::piped(opts.home)
-        },
-    )
+fn dumb_opts(home: &Path) -> CliOpts<'_> {
+    CliOpts {
+        term: Some("dumb"),
+        ..styled_opts(home)
+    }
 }
 
 fn commit_status(repo_dir: &Path, home: &Path, number: usize, status: &str) {
@@ -120,7 +70,7 @@ fn test_listing_search_and_bare_recent_tty_and_piped_presentation() {
         let (code, _, err) = invoke(
             &repo_dir,
             &["create", title, "--body", "details"],
-            Opts::piped(tmp.path()),
+            CliOpts::piped(tmp.path()),
         );
         assert_eq!(code, 0, "{err}");
         let n = match status {
@@ -138,7 +88,7 @@ fn test_listing_search_and_bare_recent_tty_and_piped_presentation() {
     }
 
     // Archive task 6 (closed).
-    let (code, _, err) = invoke(&repo_dir, &["archive", "6"], Opts::piped(tmp.path()));
+    let (code, _, err) = invoke(&repo_dir, &["archive", "6"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 0, "{err}");
 
     // Hold example-2.lock so task 2's effective status is genuinely `active`.
@@ -158,7 +108,7 @@ fn test_listing_search_and_bare_recent_tty_and_piped_presentation() {
     let (code, out, err) = invoke(
         &repo_dir,
         &["list", "all", "--include-archived"],
-        Opts::styled(tmp.path()),
+        styled_opts(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     assert!(err.is_empty(), "{err}");
@@ -181,7 +131,7 @@ fn test_listing_search_and_bare_recent_tty_and_piped_presentation() {
         "EXAMPLE-5  merged   Merged task\n",
         "EXAMPLE-6  closed   Closed task (archived)\n",
     );
-    for opts in [Opts::no_color(tmp.path()), Opts::dumb(tmp.path())] {
+    for opts in [no_color_opts(tmp.path()), dumb_opts(tmp.path())] {
         let (code, out, err) = invoke(&repo_dir, &["list", "all", "--include-archived"], opts);
         assert_eq!(code, 0, "{err}");
         assert_eq!(out, want_unstyled_tty);
@@ -191,7 +141,7 @@ fn test_listing_search_and_bare_recent_tty_and_piped_presentation() {
     let (code, out, err) = invoke(
         &repo_dir,
         &["list", "all", "--include-archived"],
-        Opts::piped(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     let want_piped = concat!(
@@ -205,11 +155,7 @@ fn test_listing_search_and_bare_recent_tty_and_piped_presentation() {
     assert_eq!(out, want_piped);
 
     // 4. `tasks search` styled TTY aligns to matched status width (`open` -> 2 spaces).
-    let (code, out, err) = invoke(
-        &repo_dir,
-        &["search", "Open task"],
-        Opts::styled(tmp.path()),
-    );
+    let (code, out, err) = invoke(&repo_dir, &["search", "Open task"], styled_opts(tmp.path()));
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out,
@@ -217,7 +163,7 @@ fn test_listing_search_and_bare_recent_tty_and_piped_presentation() {
     );
 
     // 5. Bare `tasks` recent: bold heading, non-archived descending order, aligned TTY columns + help.
-    let (code, out, err) = invoke(&repo_dir, &[], Opts::styled(tmp.path()));
+    let (code, out, err) = invoke(&repo_dir, &[], styled_opts(tmp.path()));
     assert_eq!(code, 0, "{err}");
     assert!(err.is_empty(), "{err}");
     let want_recent_prefix = concat!(
@@ -235,7 +181,7 @@ fn test_listing_search_and_bare_recent_tty_and_piped_presentation() {
     assert!(out.contains("Usage: tasks"), "missing general help: {out}");
 
     // Bare `tasks` piped uses tab separators and plain heading.
-    let (code, out, err) = invoke(&repo_dir, &[], Opts::piped(tmp.path()));
+    let (code, out, err) = invoke(&repo_dir, &[], CliOpts::piped(tmp.path()));
     assert_eq!(code, 0, "{err}");
     assert!(
         out.starts_with("Recent tasks:\nEXAMPLE-5\tmerged\tMerged task\n"),
@@ -249,7 +195,7 @@ fn test_empty_state_hints_across_list_search_and_bare_recent() {
     let repo_dir = init_repo_with_tasks(&tmp, "HINT");
 
     // 1. Empty store bare `tasks` prints creation hint on stdout.
-    let (code, out, err) = invoke(&repo_dir, &[], Opts::styled(tmp.path()));
+    let (code, out, err) = invoke(&repo_dir, &[], styled_opts(tmp.path()));
     assert_eq!(code, 0, "{err}");
     assert!(err.is_empty(), "{err}");
     assert!(
@@ -260,7 +206,7 @@ fn test_empty_state_hints_across_list_search_and_bare_recent() {
     );
 
     // 2. Empty store `tasks list` prints no uncompleted tasks hint on stderr.
-    let (code, out, err) = invoke(&repo_dir, &["list"], Opts::piped(tmp.path()));
+    let (code, out, err) = invoke(&repo_dir, &["list"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 0);
     assert!(out.is_empty());
     assert_eq!(
@@ -269,12 +215,16 @@ fn test_empty_state_hints_across_list_search_and_bare_recent() {
     );
 
     // 3. `tasks list done` when empty prints no hint.
-    let (code, out, err) = invoke(&repo_dir, &["list", "done"], Opts::piped(tmp.path()));
+    let (code, out, err) = invoke(&repo_dir, &["list", "done"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 0);
     assert!(out.is_empty() && err.is_empty());
 
     // 4. `tasks search` / `tasks list --query` when empty prints filter hint on stderr.
-    let (code, out, err) = invoke(&repo_dir, &["search", "missing"], Opts::piped(tmp.path()));
+    let (code, out, err) = invoke(
+        &repo_dir,
+        &["search", "missing"],
+        CliOpts::piped(tmp.path()),
+    );
     assert_eq!(code, 0);
     assert!(out.is_empty());
     assert_eq!(err, "No tasks match the specified filters.\n");
@@ -283,13 +233,13 @@ fn test_empty_state_hints_across_list_search_and_bare_recent() {
     let (code, _, err) = invoke(
         &repo_dir,
         &["create", "Running task", "--body", "details"],
-        Opts::piped(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     let (code, _, err) = invoke(
         &repo_dir,
         &["create", "Stopped task", "--body", "details"],
-        Opts::piped(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     commit_status(&repo_dir, tmp.path(), 1, "active");
@@ -300,7 +250,7 @@ fn test_empty_state_hints_across_list_search_and_bare_recent() {
     let state_dir = repo_state_dir(&opened.common_dir);
     let _live = StateLock::try_exclusive(&task_lock_path(&state_dir, "HINT", 1)).unwrap();
 
-    let (code, out, err) = invoke(&repo_dir, &["list", "open"], Opts::piped(tmp.path()));
+    let (code, out, err) = invoke(&repo_dir, &["list", "open"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 0);
     assert!(out.is_empty());
     assert_eq!(
@@ -322,7 +272,7 @@ fn test_mutation_confirmations_tty_and_piped() {
     let (code, out, err) = invoke(
         &repo_dir,
         &["create", "Task title", "--body", "details"],
-        Opts::styled(tmp.path()),
+        styled_opts(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     assert!(err.is_empty());
@@ -334,7 +284,7 @@ fn test_mutation_confirmations_tty_and_piped() {
     let (code, out, err) = invoke(
         &repo_dir,
         &["create", "Task title", "--body", "details"],
-        Opts::no_color(tmp.path()),
+        no_color_opts(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     assert_eq!(out, "Created: EXAMPLE-2 Task title\n");
@@ -342,7 +292,7 @@ fn test_mutation_confirmations_tty_and_piped() {
     let (code, out, err) = invoke(
         &repo_dir,
         &["create", "Task title", "--body", "details"],
-        Opts::dumb(tmp.path()),
+        dumb_opts(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     assert_eq!(out, "Created: EXAMPLE-3 Task title\n");
@@ -350,7 +300,7 @@ fn test_mutation_confirmations_tty_and_piped() {
     let (code, out, err) = invoke(
         &repo_dir,
         &["create", "Scripted", "--body", "details"],
-        Opts::piped(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     let p = Path::new(out.trim_end_matches('\n'));
@@ -360,7 +310,7 @@ fn test_mutation_confirmations_tty_and_piped() {
     let (code, out, err) = invoke(
         &repo_dir,
         &["edit", "1", "--title", "Task title"],
-        Opts::styled(tmp.path()),
+        styled_opts(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     assert_eq!(
@@ -372,7 +322,7 @@ fn test_mutation_confirmations_tty_and_piped() {
     let (code, out, err) = invoke(
         &repo_dir,
         &["edit", "1", "--title", "Renamed title"],
-        Opts::styled(tmp.path()),
+        styled_opts(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     assert_eq!(
@@ -384,7 +334,7 @@ fn test_mutation_confirmations_tty_and_piped() {
     let (code, out, err) = invoke(
         &repo_dir,
         &["comment", "1", "--body", "note"],
-        Opts::styled(tmp.path()),
+        styled_opts(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     assert_eq!(
@@ -395,7 +345,7 @@ fn test_mutation_confirmations_tty_and_piped() {
     let (code, out, err) = invoke(
         &repo_dir,
         &["close", "1", "--body", "done"],
-        Opts::styled(tmp.path()),
+        styled_opts(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     assert_eq!(
@@ -403,14 +353,14 @@ fn test_mutation_confirmations_tty_and_piped() {
         "✅ \x1b[1;32mClosed:\x1b[0m \x1b[4;32mEXAMPLE-1\x1b[0m \x1b[3;32mRenamed title\x1b[0m\n"
     );
 
-    let (code, out, err) = invoke(&repo_dir, &["archive", "1"], Opts::styled(tmp.path()));
+    let (code, out, err) = invoke(&repo_dir, &["archive", "1"], styled_opts(tmp.path()));
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out,
         "✅ \x1b[1;32mArchived:\x1b[0m \x1b[4;32mEXAMPLE-1\x1b[0m \x1b[3;32mRenamed title\x1b[0m\n"
     );
 
-    let (code, out, err) = invoke(&repo_dir, &["unarchive", "1"], Opts::styled(tmp.path()));
+    let (code, out, err) = invoke(&repo_dir, &["unarchive", "1"], styled_opts(tmp.path()));
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out,
@@ -432,7 +382,7 @@ fn test_merge_headlines_destination_width_and_conflict_presentation() {
                 "--body",
                 "requirements",
             ],
-            Opts::piped(tmp.path()),
+            CliOpts::piped(tmp.path()),
         );
         assert_eq!(code, 0, "{err}");
 
@@ -446,10 +396,10 @@ fn test_merge_headlines_destination_width_and_conflict_presentation() {
         run_git(&wt, &["add", "feature.txt"]);
         run_git(&wt, &["commit", "-m", "implement"]);
 
-        let opts = Opts {
+        let opts = CliOpts {
             stdout_columns: 50,
             stderr_columns: 47,
-            ..Opts::styled(tmp.path())
+            ..styled_opts(tmp.path())
         };
         let (code, out, err) = invoke(&repo_dir, &["merge", "1"], opts);
         assert_eq!(code, 0, "err={err}");
@@ -479,7 +429,7 @@ fn test_merge_headlines_destination_width_and_conflict_presentation() {
         let (code, _, err) = invoke(
             &repo_dir,
             &["create", "Conflict", "--body", "requirements"],
-            Opts::piped(tmp.path()),
+            CliOpts::piped(tmp.path()),
         );
         assert_eq!(code, 0, "{name}: {err}");
 
@@ -498,10 +448,10 @@ fn test_merge_headlines_destination_width_and_conflict_presentation() {
         run_git(&repo_dir, &["commit", "-m", "main side"]);
 
         let mode_opts = match name {
-            "styled" => Opts::styled(tmp.path()),
-            "no_color" => Opts::no_color(tmp.path()),
-            "dumb" => Opts::dumb(tmp.path()),
-            "piped" => Opts::piped(tmp.path()),
+            "styled" => styled_opts(tmp.path()),
+            "no_color" => no_color_opts(tmp.path()),
+            "dumb" => dumb_opts(tmp.path()),
+            "piped" => CliOpts::piped(tmp.path()),
             _ => unreachable!(),
         };
         let (code, out, err) = invoke(&repo_dir, &["merge", "1"], mode_opts);
@@ -520,7 +470,7 @@ fn test_merge_headlines_destination_width_and_conflict_presentation() {
         assert_eq!(err, want_err, "{name}: stderr mismatch");
 
         // Task status should now be recorded as blocked.
-        let (_, list_out, _) = invoke(&repo_dir, &["list", "blocked"], Opts::piped(tmp.path()));
+        let (_, list_out, _) = invoke(&repo_dir, &["list", "blocked"], CliOpts::piped(tmp.path()));
         assert!(
             list_out.contains("EXAMPLE-1\tblocked\tConflict"),
             "{name}: expected blocked status, got {list_out:?}"
@@ -579,7 +529,7 @@ fn test_launch_pi_completion_headlines_in_real_pty() {
         let (code, _, err) = invoke(
             &repo_dir,
             &["create", title, "--body", "details"],
-            Opts::piped(tmp.path()),
+            CliOpts::piped(tmp.path()),
         );
         assert_eq!(code, 0, "{err}");
     }

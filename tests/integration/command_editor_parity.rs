@@ -3,30 +3,18 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::thread;
+use std::time::Duration;
 
 use crate::common::{PtyOptions, PtySize, make_fifo, open_pty, spawn_fifo_writer};
 use crate::fixtures::{
-    CliOpts, TASKS_BIN, clean_env, invoke_cli_with, isolated_cmd, run_git, tasks_cmd, test_sig_env,
-    write_executable,
+    CliOpts, TASKS_BIN, clean_env, init_tasks_repo, invoke_cli_with, isolated_cmd, run_git,
+    tasks_cmd, test_sig_env, wait_until, write_executable,
 };
 use tempfile::TempDir;
 
 fn setup_repo() -> (TempDir, PathBuf) {
     let tmp = TempDir::new().unwrap();
-    let root = tmp.path().join("repo");
-    fs::create_dir(&root).unwrap();
-    run_git(&root, &["init", "-b", "main"]);
-    fs::write(root.join("README.md"), "hello\n").unwrap();
-    run_git(&root, &["add", "README.md"]);
-    run_git(&root, &["commit", "-m", "initial"]);
-
-    let d_env = clean_env(tmp.path());
-    let opened =
-        tasks::discovery::open_fail_closed(&root, &d_env, &tasks::discovery::OpenHooks::default())
-            .unwrap();
-    let sig_env = test_sig_env();
-    tasks::store::TaskStore::init(&opened, &d_env, "EXAMPLE", None, &sig_env, true).unwrap();
-    drop(opened);
+    let (root, _home) = init_tasks_repo(&tmp, "EXAMPLE");
     (tmp, root)
 }
 
@@ -450,6 +438,8 @@ echo ran > "$TEST_MARKER"
     }
 
     // 2. Missing Git actor identity fails BEFORE launching the editor.
+    run_git(&root, &["config", "--unset-all", "user.name"]);
+    run_git(&root, &["config", "--unset-all", "user.email"]);
     for args in [
         vec!["create", "No identity"],
         vec!["comment", "1"],
@@ -945,14 +935,9 @@ done
             false,
         )
     });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !close_ready.exists() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for close editor to open"
-        );
-        thread::sleep(std::time::Duration::from_millis(10));
-    }
+    wait_until(Duration::from_secs(5), "close editor to open", || {
+        close_ready.exists()
+    });
     // Acquire the task lock while `close`'s editor is open — proves `close` does
     // NOT hold the lock across the editor session!
     let mid_lock = tasks::cli::workflow::acquire_task_lock(&state_dir, "EXAMPLE", 1)
