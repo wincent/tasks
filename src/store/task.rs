@@ -360,9 +360,89 @@ pub fn format_repo_config(cfg: &RepoConfig) -> String {
     } else {
         format!(
             "prefix: {}\ndefault_target_branch: {}\n",
-            cfg.prefix, cfg.default_target_branch
+            cfg.prefix,
+            format_yaml_scalar(&cfg.default_target_branch)
         )
     }
+}
+
+fn format_yaml_scalar(s: &str) -> String {
+    if !needs_yaml_quoting(s) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\0' => out.push_str("\\0"),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\x0b' => out.push_str("\\v"),
+            '\x0c' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            '\x1b' => out.push_str("\\e"),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn needs_yaml_quoting(s: &str) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    if matches!(bytes[0], b' ' | b'\t') || matches!(bytes[bytes.len() - 1], b' ' | b'\t') {
+        return true;
+    }
+    if matches!(
+        bytes[0],
+        b'#' | b'\''
+            | b'"'
+            | b'['
+            | b'{'
+            | b'|'
+            | b'>'
+            | b'&'
+            | b'*'
+            | b'!'
+            | b'%'
+            | b'@'
+            | b'`'
+            | b','
+            | b']'
+            | b'}'
+            | b'?'
+            | b':'
+    ) {
+        return true;
+    }
+    for prefix in ["-", "---", "..."] {
+        if s == prefix
+            || s.starts_with(&format!("{prefix} "))
+            || s.starts_with(&format!("{prefix}\t"))
+        {
+            return true;
+        }
+    }
+    for (i, ch) in s.char_indices() {
+        if ch.is_control() {
+            return true;
+        }
+        if ch == '#' && i > 0 && matches!(bytes[i - 1], b' ' | b'\t') {
+            return true;
+        }
+        if ch == ':' && (i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t')) {
+            return true;
+        }
+    }
+    false
 }
 
 fn parse_config_line(line: &str) -> Result<(String, String), String> {
@@ -1225,6 +1305,75 @@ Keep comment.
                 .unwrap_or_else(|e| panic!("case {name}: unexpected error: {e}"));
             assert_eq!(cfg.prefix, want_prefix, "case {name}");
             assert_eq!(cfg.default_target_branch, want_target, "case {name}");
+        }
+    }
+
+    #[test]
+    fn format_repo_config_quotes_yaml_indicators_and_round_trips() {
+        assert_eq!(
+            format_repo_config(&RepoConfig {
+                prefix: "DEMO".to_string(),
+                default_target_branch: "main".to_string(),
+            }),
+            "prefix: DEMO\n"
+        );
+        assert_eq!(
+            format_repo_config(&RepoConfig {
+                prefix: "DEMO".to_string(),
+                default_target_branch: String::new(),
+            }),
+            "prefix: DEMO\n"
+        );
+        assert_eq!(
+            format_repo_config(&RepoConfig {
+                prefix: "DEMO".to_string(),
+                default_target_branch: "develop".to_string(),
+            }),
+            "prefix: DEMO\ndefault_target_branch: develop\n"
+        );
+        assert_eq!(
+            format_repo_config(&RepoConfig {
+                prefix: "DEMO".to_string(),
+                default_target_branch: "release/1.0".to_string(),
+            }),
+            "prefix: DEMO\ndefault_target_branch: release/1.0\n"
+        );
+
+        let indicator_branches = [
+            "@release",
+            "!main",
+            "%dev",
+            "{dev}",
+            "'name'",
+            "\"name\"",
+            "#release",
+            ",release",
+            "]release",
+            "}release",
+            "|dev",
+            ">dev",
+            "&dev",
+            "`dev",
+            "'feat''s/\"quoted\"'",
+        ];
+        for branch in indicator_branches {
+            assert!(
+                valid_topic(branch),
+                "test branch {branch:?} should be a valid topic"
+            );
+            let cfg = RepoConfig {
+                prefix: "DEMO".to_string(),
+                default_target_branch: branch.to_string(),
+            };
+            let formatted = format_repo_config(&cfg);
+            assert!(
+                formatted.contains("default_target_branch: \""),
+                "expected quoted default_target_branch for {branch:?}, got: {formatted:?}"
+            );
+            let parsed = parse_repo_config(formatted.as_bytes()).unwrap_or_else(|e| {
+                panic!("round-trip failed for {branch:?} ({formatted:?}): {e}")
+            });
+            assert_eq!(parsed, cfg, "round-trip mismatch for {branch:?}");
         }
     }
 

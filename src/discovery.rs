@@ -686,13 +686,28 @@ fn is_dev_null_path(path: &Path) -> bool {
 
 pub fn lexically_clean(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
+    let mut is_abs = false;
+    let mut normal_depth = 0usize;
     for comp in path.components() {
         match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => {
+                is_abs = true;
+                out.push(comp.as_os_str());
+            }
             Component::CurDir => {}
             Component::ParentDir => {
-                out.pop();
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else if !is_abs {
+                    out.push(comp.as_os_str());
+                }
             }
-            other => out.push(other.as_os_str()),
+            Component::Normal(seg) => {
+                out.push(seg);
+                normal_depth += 1;
+            }
         }
     }
     if out.as_os_str().is_empty() {
@@ -1517,4 +1532,37 @@ pub fn prospective_worktree_config(
     }
     out.extend(evaluate_records_with_includes(&cmd, &ctx, true, true)?);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lexically_clean;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn lexically_clean_preserves_leading_parent_dirs_on_relative_paths() {
+        let cases = [
+            ("", "."),
+            (".", "."),
+            ("..", ".."),
+            ("../foo", "../foo"),
+            ("a/../../b", "../b"),
+            ("a/../../..", "../.."),
+            ("a/..", "."),
+            ("../a/../b", "../b"),
+            ("../../a/..", "../.."),
+            ("./a/./b/../c", "a/c"),
+            ("/..", "/"),
+            ("/a/../../b", "/b"),
+            ("/a/./b/../c", "/a/c"),
+            ("/.", "/"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                lexically_clean(Path::new(input)),
+                PathBuf::from(expected),
+                "input: {input:?}"
+            );
+        }
+    }
 }

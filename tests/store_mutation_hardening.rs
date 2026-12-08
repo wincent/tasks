@@ -1321,3 +1321,63 @@ fn metadata_lock_uses_git_tasks_lock_filename() {
         "legacy metadata.lock filename must not be created"
     );
 }
+
+#[test]
+fn move_tasks_rejects_duplicate_numbers_without_committing_or_desyncing() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_repo(&tmp, "DUP", true);
+    let env = clean_env(&home);
+    let sig = sig_env(1_700_000_010);
+
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let mut store = TaskStore::open(&opened, &env).unwrap();
+    let (num, id, _) = store
+        .create_task("Duplicate move target", None, "Body", &sig, true)
+        .unwrap();
+    assert_eq!(num, 1);
+    assert_eq!(id, "DUP-1");
+
+    let head_before = reference_exact(&opened, BRANCH).unwrap().id.unwrap();
+    let root_task = store.worktree_path.join("DUP-1 Duplicate move target.md");
+    let archived_task = store
+        .worktree_path
+        .join("archive/0/DUP-1 Duplicate move target.md");
+    assert!(root_task.is_file());
+    assert!(!archived_task.exists());
+
+    // Direct library call with duplicate numbers must fail up front without modifying
+    // refs/heads/tasks or the checked-out tasks/ worktree.
+    let err = store.move_tasks(&[1, 1], true, &sig).unwrap_err();
+    assert_eq!(err, "duplicate task number: DUP-1");
+    assert_eq!(
+        reference_exact(&opened, BRANCH).unwrap().id.unwrap(),
+        head_before,
+        "refs/heads/tasks must not advance on duplicate move_tasks"
+    );
+    assert!(root_task.is_file(), "root task file must remain intact");
+    assert!(
+        !archived_task.exists(),
+        "archive destination must not be created"
+    );
+
+    // Archiving once succeeds, then duplicate unarchive must also be rejected cleanly.
+    let moved = store.move_tasks(&[1], true, &sig).unwrap();
+    assert_eq!(moved.len(), 1);
+    assert!(moved[0].archived);
+    assert!(!root_task.exists());
+    assert!(archived_task.is_file());
+
+    let head_after_archive = reference_exact(&opened, BRANCH).unwrap().id.unwrap();
+    let err = store.move_tasks(&[1, 1], false, &sig).unwrap_err();
+    assert_eq!(err, "duplicate task number: DUP-1");
+    assert_eq!(
+        reference_exact(&opened, BRANCH).unwrap().id.unwrap(),
+        head_after_archive,
+        "refs/heads/tasks must not advance on duplicate unarchive"
+    );
+    assert!(!root_task.exists(), "root task file must not be recreated");
+    assert!(
+        archived_task.is_file(),
+        "archived task file must remain intact"
+    );
+}

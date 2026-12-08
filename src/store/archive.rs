@@ -6,7 +6,9 @@ use crate::state::StateLock;
 use crate::transactions::SignatureEnv;
 
 use super::commit::{CommitSpec, UpsertItem, lookup_entry_in_tree};
-use super::{BRANCH, Task, TaskStore, archive_bucket, metadata_lock_path, parse_ticket_base};
+use super::{
+    BRANCH, Task, TaskStore, archive_bucket, format_id, metadata_lock_path, parse_ticket_base,
+};
 
 /// Snapshot of one task planned for `tasks archive --query` confirmation.
 #[derive(Debug, Clone)]
@@ -177,6 +179,15 @@ impl<'a> TaskStore<'a> {
         if numbers.is_empty() {
             return Ok(Vec::new());
         }
+        let mut seen = HashSet::with_capacity(numbers.len());
+        for &n in numbers {
+            if !seen.insert(n) {
+                return Err(format!(
+                    "duplicate task number: {}",
+                    format_id(&self.config.prefix, n)
+                ));
+            }
+        }
         let lock_path = metadata_lock_path(&self.opened.common_dir);
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
@@ -213,6 +224,12 @@ impl<'a> TaskStore<'a> {
         message: &str,
         sig_env: &SignatureEnv,
     ) -> Result<Vec<Task>, String> {
+        let mut seen = HashSet::with_capacity(selected.len());
+        for t in &selected {
+            if !seen.insert(t.number) {
+                return Err(format!("duplicate task number: {}", t.id()));
+            }
+        }
         let mut upserts_owned: Vec<(String, Vec<u8>)> = Vec::with_capacity(selected.len());
         let mut deletes_owned: Vec<String> = Vec::with_capacity(selected.len());
         let mut moves: Vec<(usize, String, String, bool)> = Vec::with_capacity(selected.len());
