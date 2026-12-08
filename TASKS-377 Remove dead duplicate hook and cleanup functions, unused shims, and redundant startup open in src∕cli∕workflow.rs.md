@@ -1,6 +1,6 @@
 # TASKS-377: Remove dead duplicate hook and cleanup functions, unused shims, and redundant startup open in src/cli/workflow.rs
 
-Status: open
+Status: active
 
 ## Description
 
