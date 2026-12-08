@@ -1,6 +1,6 @@
 # TASKS-373: Fix missing SSH revocation warning, stale TaskStore on launch, and PATH access check in src/cli/workflow.rs
 
-Status: open
+Status: active
 
 ## Description
 
