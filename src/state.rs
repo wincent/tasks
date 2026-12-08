@@ -42,13 +42,29 @@ impl std::fmt::Display for LockError {
 
 impl std::error::Error for LockError {}
 
+fn is_non_regular_open_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EISDIR | libc::ELOOP | libc::ENXIO | libc::EOPNOTSUPP)
+    )
+}
+
 fn open_lock_file(path: &Path) -> Result<File, LockError> {
     let file = OpenOptions::new()
         .read(true)
         .mode(0o600)
         .custom_flags(libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-        .map_err(|err| LockError::Io(format!("open lock {}: {err}", path.display())))?;
+        .map_err(|err| {
+            if is_non_regular_open_error(&err) {
+                LockError::Io(format!(
+                    "task lock is not a regular file: {}",
+                    path.display()
+                ))
+            } else {
+                LockError::Io(format!("open lock {}: {err}", path.display()))
+            }
+        })?;
     let meta = file.metadata().map_err(|e| LockError::Io(e.to_string()))?;
     if !meta.file_type().is_file() {
         return Err(LockError::Io(format!(
@@ -261,6 +277,12 @@ fn probe_lock_mode(path: &Path, mode: LockMode) -> Result<bool, LockError> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(false);
         }
+        Err(err) if is_non_regular_open_error(&err) => {
+            return Err(LockError::Io(format!(
+                "lock probe requires a regular file: {}",
+                path.display()
+            )));
+        }
         Err(err) => {
             return Err(LockError::Io(format!(
                 "probe lock {}: {err}",
@@ -399,6 +421,12 @@ impl LockProbeCache {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(false);
+            }
+            Err(err) if is_non_regular_open_error(&err) => {
+                return Err(LockError::Io(format!(
+                    "lock probe requires a regular file: {}",
+                    path.display()
+                )));
             }
             Err(err) => {
                 return Err(LockError::Io(format!(
@@ -913,7 +941,7 @@ mod tests {
         assert!(ensure_state_dir(&reg_parent.join("sub")).is_err());
         assert!(validate_existing_state_dir(&reg_parent.join("sub")).is_err());
 
-        // open_lock_file rejects a FIFO and a directory as non-regular.
+        // open_lock_file rejects a FIFO, directory, and symlink as non-regular.
         let fifo = tmp.path().join("lock.fifo");
         crate::test_common::make_fifo(&fifo);
         let fifo_err = open_lock_file(&fifo).unwrap_err().to_string();
@@ -922,6 +950,17 @@ mod tests {
         fs::create_dir(&dir_lock).unwrap();
         let dir_err = open_lock_file(&dir_lock).unwrap_err().to_string();
         assert!(dir_err.contains("not a regular file"), "{dir_err}");
+        let sym_target = tmp.path().join("lock.target");
+        fs::write(&sym_target, b"").unwrap();
+        let sym_lock = tmp.path().join("lock.sym");
+        std::os::unix::fs::symlink(&sym_target, &sym_lock).unwrap();
+        let sym_err = open_lock_file(&sym_lock).unwrap_err().to_string();
+        assert!(sym_err.contains("not a regular file"), "{sym_err}");
+        let probe_sym_err = probe_lock_held(&sym_lock).unwrap_err().to_string();
+        assert!(
+            probe_sym_err.contains("lock probe requires a regular file"),
+            "{probe_sym_err}"
+        );
 
         // StateLock::path() and acquire_with_timeout expiring with LockError::Busy.
         let lock_path = tmp.path().join("busy.lock");
