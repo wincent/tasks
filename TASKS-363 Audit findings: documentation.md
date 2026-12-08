@@ -1,6 +1,6 @@
 # TASKS-363: Audit findings: documentation
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -43,3 +43,11 @@ User-facing Markdown (`README.md`, `docs/usage/`), contributor/agent docs (`CONT
 - `docs/usage/getting-started.md`, `docs/usage/configuration.md`, `docs/usage/model-aliases.md`: Setup steps, `.tasks.yml` rules (`prefix`, `default_target_branch`), XDG `config.yml` path/subset/symlink rules, `terminal.status` / `TASKS_TERMINAL_STATUS` gating and precedence, and model alias + Pi thinking-level suffix resolution match `src/store/task.rs`, `src/store/mod.rs`, `src/config.rs`, `src/terminal.rs`, and `src/cli/mod.rs`.
 - `CONTRIBUTING.md` and `AGENTS.md`: All referenced `bin/` scripts, `dprint` pinning in `.github/workflows/ci.yml` and `.dprint.jsonc`, and release workflow requirements match the repository scripts and workflows.
 - `docs/adrs/` (`0001`-`0007`, `0010`-`0015`): Checked file paths, symbols, Cargo features/dependencies, `unsafe` boundary enforcement (`#![forbid(unsafe_code)]` in `src/main.rs`, `#![deny(unsafe_code)]` in `src/lib.rs` and all 23 `tests/*.rs`, sole external `unsafe` call `sys::adopt_inherited_fd` in `cmd_run_detached`), and `src/sys/` syscalls; no additional factual drift found.
+
+## Closed (2026-12-08T08:15:35Z)
+
+Split all 4 verified findings from this documentation audit into one focused implementation task:
+
+- `TASKS-387`: Fix --help drift in src/cli/args.rs and Go-era factual drift in ADR-0008 and ADR-0009 (Findings #1, #2, #3, and #4; scheduled after dead-code removal in `src/cli/args.rs` via `TASKS-378`)
+
+Rejected or deferred: none (no subjective prose churn or over-documentation proposals were reported).
