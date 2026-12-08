@@ -1,6 +1,6 @@
 # TASKS-390: Replace unsafe F_DUPFD_CLOEXEC and share errno_ptr for clear_errno in src/sys/fs.rs
 
-Status: open
+Status: active
 
 ## Description
 
