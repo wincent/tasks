@@ -1,15 +1,17 @@
 #![deny(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{Cursor, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::common::{PtyOptions, PtySize, open_pty, pty_stdio_all};
 pub use crate::common::{read_pid_file, wait_until, write_executable};
 use tasks::cli::{CliContext, run_cli};
-use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+use tasks::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed};
 use tasks::state::repo_state_dir;
 use tasks::store::TaskStore;
 use tasks::transactions::SignatureEnv;
@@ -151,6 +153,183 @@ pub fn clean_env_minimal() -> DiscoveryEnv {
         git_config_global: Some(PathBuf::from("/dev/null")),
         ..DiscoveryEnv::default()
     }
+}
+
+/// Construct an isolated [`DiscoveryEnv`] populated with counted
+/// `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_*` / `GIT_CONFIG_VALUE_*` entries.
+pub fn env_with_counted(pairs: &[(&str, &str)]) -> DiscoveryEnv {
+    let mut env = clean_env_minimal();
+    env.git_config_count = Some(pairs.len().to_string());
+    env.git_config_entries = pairs
+        .iter()
+        .map(|(k, v)| (Some((*k).to_string()), Some((*v).to_string())))
+        .collect();
+    env
+}
+
+/// Initialize an empty Git repository (bare or non-bare) on branch `main`.
+pub fn init_git_repo(dir: &Path, bare: bool) {
+    fs::create_dir_all(dir).unwrap();
+    if bare {
+        run_git(dir, &["init", "--bare", "-b", "main"]);
+    } else {
+        run_git(dir, &["init", "-b", "main"]);
+    }
+}
+
+/// Write `files` into `dir`, stage everything, commit with `msg`, and return
+/// the resulting `HEAD` commit ID.
+pub fn commit_files(dir: &Path, files: &[(&str, &str)], msg: &str) -> gix::ObjectId {
+    for (rel, content) in files {
+        let p = dir.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&p, content).unwrap();
+    }
+    run_git(dir, &["add", "-A"]);
+    run_git(dir, &["commit", "--allow-empty", "-m", msg]);
+    gix::ObjectId::from_hex(run_git(dir, &["rev-parse", "HEAD"]).trim().as_bytes()).unwrap()
+}
+
+/// Write a commit directly via `gix` plumbing without touching the worktree or
+/// index (useful for seeding commits with filters or encodings).
+pub fn commit_tree_plumbing(
+    dir: &Path,
+    parent: Option<gix::ObjectId>,
+    files: &[(&str, &str)],
+    msg: &str,
+) -> gix::ObjectId {
+    let repo = gix::open(dir).unwrap();
+    let base_tree = match parent {
+        Some(p) => repo.find_commit(p).unwrap().tree_id().unwrap().detach(),
+        None => gix::ObjectId::empty_tree(repo.object_hash()),
+    };
+    let mut editor = repo.edit_tree(base_tree).unwrap();
+    for (rel, content) in files {
+        let blob_id = repo.write_blob(content.as_bytes()).unwrap().detach();
+        editor
+            .upsert(*rel, gix::objs::tree::EntryKind::Blob, blob_id)
+            .unwrap();
+    }
+    let tree_id = editor.write().unwrap().detach();
+    let parents: Vec<gix::ObjectId> = parent.into_iter().collect();
+    let sig = gix::actor::Signature {
+        name: "Test".into(),
+        email: "test@example.invalid".into(),
+        time: gix::date::Time::new(1_700_000_000, 0),
+    };
+    let commit = gix::objs::Commit {
+        tree: tree_id,
+        parents: parents.into(),
+        author: sig.clone(),
+        committer: sig,
+        encoding: None,
+        message: msg.into(),
+        extra_headers: Vec::new(),
+    };
+    repo.write_object(commit).unwrap().detach()
+}
+
+/// Open a repository at `dir` with [`clean_env_minimal`] and default hooks.
+pub fn open_default(dir: &Path) -> OpenedRepository {
+    open_fail_closed(dir, &clean_env_minimal(), &OpenHooks::default()).unwrap()
+}
+
+/// Snapshot of path metadata/content for proving zero mutations and zero object
+/// freshening on refused operations.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EntryMeta {
+    pub kind: u8,
+    pub size: u64,
+    pub mtime_s: i64,
+    pub mtime_ns: i64,
+    pub bytes: Vec<u8>,
+}
+
+/// Recursively snapshot every directory, symlink, and regular file under `roots`.
+pub fn snapshot_tree(roots: &[&Path]) -> BTreeMap<PathBuf, EntryMeta> {
+    let mut map = BTreeMap::new();
+    for root in roots {
+        walk_snapshot(root, &mut map);
+    }
+    map
+}
+
+fn walk_snapshot(cur: &Path, map: &mut BTreeMap<PathBuf, EntryMeta>) {
+    let Ok(rd) = fs::read_dir(cur) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let meta = fs::symlink_metadata(&p).unwrap();
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            map.insert(
+                p.clone(),
+                EntryMeta {
+                    kind: 1,
+                    size: 0,
+                    mtime_s: 0,
+                    mtime_ns: 0,
+                    bytes: Vec::new(),
+                },
+            );
+            walk_snapshot(&p, map);
+        } else if ft.is_symlink() {
+            let link = fs::read_link(&p).unwrap();
+            map.insert(
+                p.clone(),
+                EntryMeta {
+                    kind: 2,
+                    size: meta.len(),
+                    mtime_s: meta.mtime(),
+                    mtime_ns: meta.mtime_nsec(),
+                    bytes: link.to_string_lossy().as_bytes().to_vec(),
+                },
+            );
+        } else if ft.is_file() {
+            let bytes = fs::read(&p).unwrap();
+            map.insert(
+                p.clone(),
+                EntryMeta {
+                    kind: 3,
+                    size: meta.len(),
+                    mtime_s: meta.mtime(),
+                    mtime_ns: meta.mtime_nsec(),
+                    bytes,
+                },
+            );
+        }
+    }
+}
+
+/// Commit a minimal active task Markdown record directly into the repository's
+/// `TaskStore`.
+pub fn create_task_record(
+    repo_dir: &Path,
+    env: &DiscoveryEnv,
+    prefix: &str,
+    number: usize,
+    title: &str,
+    topic: Option<&str>,
+) {
+    let opened = open_fail_closed(repo_dir, env, &OpenHooks::default()).unwrap();
+    let mut store = TaskStore::open(&opened, env).unwrap();
+    let id = format!("{prefix}-{number}");
+    let topic_line = match topic {
+        Some(t) => format!("Topic: {t}\n"),
+        None => String::new(),
+    };
+    let content =
+        format!("# {id}: {title}\n\nStatus: active\n{topic_line}\n## Description\n\nBody.\n");
+    let filename = format!("{id} {title}.md");
+    store
+        .commit_changes(
+            &[(&filename, content.as_bytes())],
+            &[],
+            &format!("create {id}"),
+            &test_sig_env(),
+        )
+        .unwrap();
 }
 
 /// Construct a deterministic test [`SignatureEnv`] with fallback timestamp

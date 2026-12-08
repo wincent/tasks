@@ -1727,4 +1727,27 @@ mod tests {
         );
         assert!(outside.join("empty").is_dir());
     }
+
+    #[test]
+    fn private_temp_helpers_enforce_modes_and_o_excl() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir1 = create_private_temp_dir(tmp.path(), "priv-").unwrap();
+        let dir2 = create_private_temp_dir(tmp.path(), "priv-").unwrap();
+        assert_ne!(dir1, dir2);
+        assert_eq!(
+            fs::symlink_metadata(&dir1).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let f = dir1.join("secret.md");
+        write_private_new_file(&f, b"hello").unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // O_EXCL refuses overwriting an existing file.
+        let err = write_private_new_file(&f, b"overwrite").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&f).unwrap(), b"hello");
+    }
 }

@@ -6,7 +6,7 @@ use std::sync::{Arc, Barrier};
 
 use crate::fixtures::{
     CliOpts, clean_env, init_tasks_repo_with, invoke_cli_with, run_git, run_git_stdin,
-    sig_env_at as sig_env,
+    sig_env_at as sig_env, test_sig_env,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::reference_exact;
@@ -1310,4 +1310,109 @@ fn comment_refuses_to_clobber_uncommitted_edit_in_tasks_worktree() {
     );
     assert!(err.contains("uncommitted changes"), "got: {err}");
     assert_eq!(fs::read_to_string(&task_file).unwrap(), manual_edit);
+}
+
+#[test]
+fn store_committed_topics_includes_legacy_prefixes_and_store_artifacts_rejects_batch_duplicates() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.name", "Tester"]);
+    run_git(
+        &repo_dir,
+        &["config", "user.email", "tester@example.invalid"],
+    );
+    fs::write(repo_dir.join("README.md"), "hi\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let mut store =
+        TaskStore::init(&opened, &env, "TASKS", Some("main"), &test_sig_env(), false).unwrap();
+
+    // Commit a TASKS-1 ticket, legacy-prefix tickets (active + archived), and non-ticket files.
+    store
+        .commit_changes(
+            &[
+                (
+                    "TASKS-1 Real.md",
+                    b"# TASKS-1: Real\n\nStatus: active\nTopic: real-topic\n\n## Description\n\nBody.\n",
+                ),
+                (
+                    "OTHER-1 Legacy.md",
+                    b"# OTHER-1: Legacy\n\nStatus: active\nTopic: legacy-topic\n\n## Description\n\nBody.\n",
+                ),
+                (
+                    "archive/0/OTHER-3 Archived.md",
+                    b"# OTHER-3: Archived\n\nStatus: done\nTopic: legacy-archived\n",
+                ),
+                ("notes.md", b"\xff\xfeTopic: ignored-non-ticket\n"),
+            ],
+            &[],
+            "add mixed prefix files",
+            &test_sig_env(),
+        )
+        .unwrap();
+
+    // 1. committed_topics must protect all valid ticket prefixes (including legacy prefixes)
+    //    while ignoring non-ticket files.
+    let topics = store.committed_topics().unwrap();
+    assert_eq!(topics.len(), 3, "unexpected topics: {topics:?}");
+    assert_eq!(
+        topics.get("real-topic").map(String::as_str),
+        Some("TASKS-1")
+    );
+    assert_eq!(
+        topics.get("legacy-topic").map(String::as_str),
+        Some("OTHER-1")
+    );
+    assert_eq!(
+        topics.get("legacy-archived").map(String::as_str),
+        Some("OTHER-3")
+    );
+
+    // A legacy-prefix ticket with invalid UTF-8 content must fail closed in committed_topics.
+    store
+        .commit_changes(
+            &[("OTHER-2 InvalidUtf8.md", b"\xff\xfeTopic: bad\n")],
+            &[],
+            "add invalid utf8 legacy ticket",
+            &test_sig_env(),
+        )
+        .unwrap();
+    let utf8_err = store.committed_topics().unwrap_err();
+    assert!(
+        utf8_err.contains("OTHER-2 InvalidUtf8.md") && utf8_err.contains("task must be UTF-8"),
+        "expected fail-closed UTF-8 error for legacy-prefix ticket, got: {utf8_err}"
+    );
+    store
+        .commit_changes(
+            &[],
+            &["OTHER-2 InvalidUtf8.md"],
+            "remove invalid utf8 legacy ticket",
+            &test_sig_env(),
+        )
+        .unwrap();
+
+    // 2. store_artifacts must reject duplicate filenames within a single batch before committing.
+    let task = store.read(1).unwrap();
+    let head_before = store.head_id;
+    let dup_err = store
+        .store_artifacts(
+            &task,
+            &[
+                ("report.txt".to_string(), b"first".to_vec()),
+                ("report.txt".to_string(), b"second".to_vec()),
+            ],
+            &test_sig_env(),
+        )
+        .unwrap_err();
+    assert!(
+        dup_err.contains("duplicate artifact name"),
+        "expected duplicate artifact error, got: {dup_err}"
+    );
+    assert_eq!(store.head_id, head_before);
+    assert!(store.artifacts(&task).unwrap().is_empty());
 }

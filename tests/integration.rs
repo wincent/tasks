@@ -4,10 +4,6 @@
 mod common;
 mod fixtures;
 
-#[path = "integration/adversarial_chunk2.rs"]
-mod adversarial_chunk2;
-#[path = "integration/adversarial_edge_cases.rs"]
-mod adversarial_edge_cases;
 #[path = "integration/build_version.rs"]
 mod build_version;
 #[path = "integration/checkout_worktree_sh_parity.rs"]
@@ -18,10 +14,12 @@ mod cleanup_parity;
 mod cli_parity;
 #[path = "integration/command_editor_parity.rs"]
 mod command_editor_parity;
+#[path = "integration/discovery.rs"]
+mod discovery;
 #[path = "integration/e2e_full_port.rs"]
 mod e2e_full_port;
-#[path = "integration/hardening_regressions.rs"]
-mod hardening_regressions;
+#[path = "integration/inspect.rs"]
+mod inspect;
 #[path = "integration/launch_lifecycle_parity.rs"]
 mod launch_lifecycle_parity;
 #[path = "integration/merge_parity.rs"]
@@ -38,11 +36,19 @@ mod presentation_parity;
 mod sha256_and_reftable;
 #[path = "integration/show_glow.rs"]
 mod show_glow;
+#[path = "integration/signing.rs"]
+mod signing;
+#[path = "integration/sparse_merge.rs"]
+mod sparse_merge;
 #[path = "integration/state_locking_parity.rs"]
 mod state_locking_parity;
 #[path = "integration/status_parity.rs"]
 mod status_parity;
 #[path = "integration/store_listing_history_parity.rs"]
 mod store_listing_history_parity;
-#[path = "integration/store_mutation_hardening.rs"]
-mod store_mutation_hardening;
+#[path = "integration/store_mutations.rs"]
+mod store_mutations;
+#[path = "integration/transactions.rs"]
+mod transactions;
+#[path = "integration/worktrees.rs"]
+mod worktrees;

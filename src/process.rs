@@ -1052,4 +1052,24 @@ mod tests {
             format!("direct_execve_ok:{}", canonical.display())
         );
     }
+
+    #[test]
+    fn run_captured_streams_large_stdin_and_stdout_without_pipe_deadlock() {
+        // 512 KiB comfortably exceeds the OS pipe buffer (64 KiB on Linux/macOS).
+        let payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+        let cat_args = vec!["/bin/cat".to_string()];
+        let res = run_captured(&cat_args, None, None, Some(&payload), false);
+        assert_eq!(res.code, 0, "cat failed: {:?}", res.err);
+        assert_eq!(res.stdout, payload);
+        assert!(res.stderr.is_empty());
+
+        // Early-exiting child that ignores large stdin must not hang or fail.
+        let early_args = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "exit 0".to_string(),
+        ];
+        let early = run_captured(&early_args, None, None, Some(&payload), false);
+        assert_eq!(early.code, 0, "early exit failed: {:?}", early.err);
+    }
 }

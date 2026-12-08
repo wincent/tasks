@@ -5,10 +5,10 @@ use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
 
-use crate::common::{PtyOptions, PtySize, make_fifo, open_pty, spawn_fifo_writer};
+use crate::common::{PtyOptions, PtySize, make_fifo, open_pty, pty_stdio_all, spawn_fifo_writer};
 use crate::fixtures::{
-    CliOpts, TASKS_BIN, clean_env, init_tasks_repo, invoke_cli_with, isolated_cmd, run_git,
-    tasks_cmd, test_sig_env, wait_until, write_executable,
+    CliOpts, TASKS_BIN, clean_env, init_tasks_repo, init_tasks_repo_with, invoke_cli_with,
+    isolated_cmd, run_git, tasks_cmd, test_sig_env, wait_until, write_executable,
 };
 use tempfile::TempDir;
 
@@ -1401,5 +1401,69 @@ fn test_store_symlinks_large_file_preopen_collision_and_tty_sanitization() {
     assert_eq!(
         tty_save_out,
         "../repo-ansi/tasks/storage/CTRL-1/saved.txt\n"
+    );
+}
+
+#[test]
+fn edit_in_editor_creates_0700_dir_and_0600_draft_and_cleans_up() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_tasks_repo_with(&tmp, "T", Some("main"), true).0;
+    let record_file = tmp.path().join("editor-record.txt");
+    let fake_editor = tmp.path().join("fake-editor.sh");
+    write_executable(
+        &fake_editor,
+        &format!(
+            r#"#!/bin/sh
+draft="$1"
+dir=$(dirname "$draft")
+if stat -f '%Lp' "$dir" >/dev/null 2>&1; then
+    printf 'dir=%s file=%s path=%s\n' "$(stat -f '%Lp' "$dir")" "$(stat -f '%Lp' "$draft")" "$draft" > "{rec}"
+else
+    printf 'dir=%s file=%s path=%s\n' "$(stat -c '%a' "$dir")" "$(stat -c '%a' "$draft")" "$draft" > "{rec}"
+fi
+printf 'Edited body from test\n' > "$draft"
+"#,
+            rec = record_file.display()
+        ),
+    );
+
+    // Open a PTY so `tasks create` runs interactive `edit_in_editor`.
+    let (mut master, slave) = open_pty(PtyOptions::default());
+    let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
+
+    let mut child = tasks_cmd(&repo_dir, tmp.path())
+        .env("VISUAL", fake_editor.as_os_str())
+        .env_remove("EDITOR")
+        .args(["create", "Editor permissions check"])
+        .stdin(slave_in)
+        .stdout(slave_out)
+        .stderr(slave_err)
+        .spawn()
+        .expect("spawn tasks create");
+
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = master.read_to_end(&mut buf);
+        buf
+    });
+    let status = child.wait().expect("wait tasks create");
+    let output = reader.join().unwrap();
+    assert!(
+        status.success(),
+        "tasks create failed: {}",
+        String::from_utf8_lossy(&output)
+    );
+
+    let recorded = fs::read_to_string(&record_file).unwrap();
+    let trimmed = recorded.trim();
+    assert!(
+        trimmed.starts_with("dir=700 file=600 path="),
+        "expected 0o700 dir and 0o600 draft, got: {trimmed}"
+    );
+    let draft_path = Path::new(trimmed.strip_prefix("dir=700 file=600 path=").unwrap());
+    assert!(!draft_path.exists(), "draft file should be cleaned up");
+    assert!(
+        !draft_path.parent().unwrap().exists(),
+        "private draft tempdir should be cleaned up"
     );
 }

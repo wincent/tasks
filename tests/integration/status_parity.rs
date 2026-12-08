@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::common::{PtyOptions, PtySize, open_pty, send_signal};
+use crate::common::{PtyOptions, PtySize, make_fifo, open_pty, send_signal};
 use crate::fixtures::{
-    CliOpts, clean_env, init_tasks_repo as init_base_tasks_repo, invoke_cli_with as invoke,
-    run_git, tasks_cmd, test_sig_env,
+    CliOpts, clean_env, create_task_record, init_tasks_repo as init_base_tasks_repo,
+    init_tasks_repo_with, invoke_cli_with as invoke, run_git, tasks_cmd, test_sig_env,
 };
 
 use tasks::cli::workflow::{
@@ -1527,4 +1527,135 @@ fn test_watch_status_loop_renders_alt_screen_frame_with_blocked_task() {
             && !w_str.contains("tasks status (watching"),
         "unexpected watch output: {w_str:?}"
     );
+}
+
+#[test]
+fn build_status_report_rejects_symlink_fifo_and_invalid_session_headers() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_tasks_repo_with(&tmp, "T", Some("main"), true).0;
+    let env = clean_env(tmp.path());
+    create_task_record(&repo_dir, &env, "T", 1, "Status session hardening", None);
+
+    run_git(&repo_dir, &["branch", "task/t-1", "main"]);
+    let wt_t1 = tmp.path().join("wt-t1");
+    run_git(
+        &repo_dir,
+        &["worktree", "add", wt_t1.to_str().unwrap(), "task/t-1"],
+    );
+    let other_wt = tmp.path().join("other-wt");
+    fs::create_dir(&other_wt).unwrap();
+
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+
+    let sess_home = tmp.path().join("pi-home");
+    fs::create_dir_all(&sess_home).unwrap();
+    let rec = prepare_pi_session(
+        &state_dir,
+        &repo_dir,
+        &wt_t1,
+        "refs/heads/task/t-1",
+        1,
+        Some(&sess_home),
+    )
+    .unwrap();
+    let valid_session = std::path::PathBuf::from(&rec.session_file);
+    let session_id = rec.session_id.clone().unwrap();
+    let canonical_wt = fs::canonicalize(&wt_t1).unwrap();
+    let activity_line = "{\"type\":\"message\",\"timestamp\":1700000010,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"bash\"}]}}\n";
+    let mut valid_contents = fs::read_to_string(&valid_session).unwrap();
+    valid_contents.push_str(activity_line);
+    fs::write(&valid_session, &valid_contents).unwrap();
+
+    let write_claim = |session_file: &Path, expected_id: Option<&str>| {
+        let claim = TaskSessionRecord {
+            worktree: canonical_wt.to_string_lossy().into_owned(),
+            branch: "refs/heads/task/t-1".to_string(),
+            session_id: expected_id.map(str::to_owned),
+            session_file: session_file.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&claim).unwrap();
+        fs::write(state_dir.join("claim-1.json"), bytes).unwrap();
+    };
+
+    let mut collector = WatchStateCollector::new(state_dir.clone());
+    let now = std::time::SystemTime::now();
+
+    // 1. Positive control: valid regular session file with matching header reports activity.
+    let snap = collector.collect(Some(&store), None, now);
+    assert_eq!(snap.tasks.len(), 1);
+    assert_eq!(
+        snap.tasks[0]
+            .activity
+            .as_ref()
+            .map(|a| a.description.as_str()),
+        Some("Running bash...")
+    );
+
+    // 2. Symlinked session file is rejected (O_NOFOLLOW).
+    let link_session = tmp.path().join("link-session.jsonl");
+    symlink(&valid_session, &link_session).unwrap();
+    write_claim(&link_session, Some(&session_id));
+    let snap = collector.collect(Some(&store), None, now);
+    assert_eq!(
+        snap.tasks[0].activity, None,
+        "symlinked session file must not be followed"
+    );
+
+    // 3. FIFO session file is rejected immediately without blocking (O_NONBLOCK + fstat).
+    let fifo_session = tmp.path().join("fifo-session.jsonl");
+    make_fifo(&fifo_session);
+    write_claim(&fifo_session, Some(&session_id));
+    let snap = collector.collect(Some(&store), None, now);
+    assert_eq!(
+        snap.tasks[0].activity, None,
+        "FIFO session file must be rejected without blocking"
+    );
+
+    // 4. Session belonging to another worktree is rejected by validate_header.
+    let wrong_wt_session = tmp.path().join("wrong-wt.jsonl");
+    fs::write(
+        &wrong_wt_session,
+        format!(
+            "{{\"type\":\"session\",\"id\":\"{session_id}\",\"cwd\":\"{}\"}}\n{activity_line}",
+            other_wt.display()
+        ),
+    )
+    .unwrap();
+    write_claim(&wrong_wt_session, Some(&session_id));
+    let snap = collector.collect(Some(&store), None, now);
+    assert_eq!(
+        snap.tasks[0].activity, None,
+        "session for another worktree must be rejected"
+    );
+
+    // 5. Session with mismatched session_id is rejected by validate_header.
+    let wrong_id_session = tmp.path().join("wrong-id.jsonl");
+    fs::write(
+        &wrong_id_session,
+        format!(
+            "{{\"type\":\"session\",\"id\":\"different-id\",\"cwd\":\"{}\"}}\n{activity_line}",
+            canonical_wt.display()
+        ),
+    )
+    .unwrap();
+    write_claim(&wrong_id_session, Some(&session_id));
+    let snap = collector.collect(Some(&store), None, now);
+    assert_eq!(
+        snap.tasks[0].activity, None,
+        "session with mismatched session_id must be rejected"
+    );
+
+    // 6. Regular file without a valid session header is rejected before polling.
+    let no_header_session = tmp.path().join("no-header.jsonl");
+    fs::write(&no_header_session, activity_line).unwrap();
+    write_claim(&no_header_session, Some(&session_id));
+    let snap = collector.collect(Some(&store), None, now);
+    assert_eq!(
+        snap.tasks[0].activity, None,
+        "session file missing valid header must be rejected"
+    );
+    collector.close();
 }
