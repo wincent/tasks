@@ -2,18 +2,20 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use crate::common::{PtyOptions, PtySize, open_pty, pty_stdio_all};
+use crate::common::{PtyOptions, PtySize, open_pty, pty_stdio_all, send_signal, set_nonblocking};
 pub use crate::common::{read_pid_file, wait_until, write_executable};
 use tasks::cli::{CliContext, run_cli};
 use tasks::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed};
 use tasks::state::repo_state_dir;
-use tasks::store::TaskStore;
+use tasks::store::{TaskStore, with_status};
 use tasks::transactions::SignatureEnv;
 use tempfile::TempDir;
 
@@ -80,6 +82,289 @@ pub fn git_cmd(dir: &Path, home: &Path) -> Command {
 /// `HOME`/`XDG_CONFIG_HOME`.
 pub fn tasks_cmd(cwd: &Path, home: &Path) -> Command {
     isolated_cmd(TASKS_BIN, cwd, home)
+}
+
+/// Open a PTY `(master, slave)` pair with explicit dimensions and `ONLCR`
+/// setting.
+pub fn open_pty_pair(rows: u16, cols: u16, disable_onlcr: bool) -> (File, File) {
+    open_pty(PtyOptions {
+        size: Some(PtySize { rows, cols }),
+        disable_onlcr,
+    })
+}
+
+/// Read all bytes from a PTY master until EOF or `EIO`, optionally normalizing
+/// `\r\n` to `\n`.
+pub fn drain_pty_master(mut master: File, normalize_crlf: bool) -> String {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match master.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => panic!("read pty master failed: {e}"),
+        }
+    }
+    let text = String::from_utf8_lossy(&out).into_owned();
+    if normalize_crlf {
+        text.replace("\r\n", "\n")
+    } else {
+        text
+    }
+}
+
+/// Configuration for running the `tasks` binary attached to a PTY.
+#[derive(Clone, Copy)]
+pub struct PtyRunConfig<'a> {
+    pub rows: u16,
+    pub cols: u16,
+    pub disable_onlcr: bool,
+    pub term: Option<&'a str>,
+    pub extra_env: &'a [(&'a str, &'a str)],
+    pub remove_env: &'a [&'a str],
+}
+
+impl Default for PtyRunConfig<'_> {
+    fn default() -> Self {
+        Self {
+            rows: 24,
+            cols: 120,
+            disable_onlcr: true,
+            term: Some("xterm-256color"),
+            extra_env: &[],
+            remove_env: &[],
+        }
+    }
+}
+
+fn build_pty_tasks_cmd(cwd: &Path, home: &Path, args: &[&str], cfg: PtyRunConfig<'_>) -> Command {
+    let mut cmd = tasks_cmd(cwd, home);
+    cmd.args(args);
+    if let Some(term) = cfg.term {
+        cmd.env("TERM", term);
+    }
+    for &var in cfg.remove_env {
+        cmd.env_remove(var);
+    }
+    for &(k, v) in cfg.extra_env {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+/// Run `tasks` with stdin, stdout, and stderr all attached to one PTY,
+/// returning `(exit_code, combined_output)`.
+pub fn run_tasks_pty_combined(
+    cwd: &Path,
+    home: &Path,
+    args: &[&str],
+    cfg: PtyRunConfig<'_>,
+) -> (i32, String) {
+    let (master, slave) = open_pty_pair(cfg.rows, cfg.cols, cfg.disable_onlcr);
+    let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
+    let mut cmd = build_pty_tasks_cmd(cwd, home, args, cfg);
+    cmd.stdin(slave_in).stdout(slave_out).stderr(slave_err);
+    let mut child = cmd.spawn().expect("spawn tasks in pty");
+    drop(cmd);
+
+    let reader = thread::spawn(move || drain_pty_master(master, false));
+    let status = child.wait().expect("wait tasks in pty");
+    (status.code().unwrap_or(-1), reader.join().unwrap())
+}
+
+/// Run `tasks` with all stdio on a PTY, sending `reply` as soon as `expect`
+/// bytes arrive and asserting the prompt appeared before exit.
+pub fn run_tasks_pty_prompt(
+    cwd: &Path,
+    home: &Path,
+    args: &[&str],
+    cfg: PtyRunConfig<'_>,
+    expect: &[u8],
+    reply: &[u8],
+) -> (i32, String) {
+    let (mut master, slave) = open_pty_pair(cfg.rows, cfg.cols, cfg.disable_onlcr);
+    let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
+    let mut cmd = build_pty_tasks_cmd(cwd, home, args, cfg);
+    cmd.stdin(slave_in).stdout(slave_out).stderr(slave_err);
+    let mut child = cmd.spawn().expect("spawn tasks in pty");
+    drop(cmd);
+
+    let mut output = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut replied = false;
+    loop {
+        match master.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                output.extend_from_slice(&buf[..n]);
+                if !replied && output.windows(expect.len()).any(|w| w == expect) {
+                    master.write_all(reply).expect("write PTY reply");
+                    master.flush().expect("flush PTY reply");
+                    replied = true;
+                }
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let status = child.wait().expect("wait PTY child");
+    let out_str = String::from_utf8_lossy(&output).into_owned();
+    assert!(
+        replied,
+        "PTY child exited before emitting expected prompt; output={out_str:?}"
+    );
+    (status.code().unwrap_or(1), out_str)
+}
+
+/// Run `tasks` with all stdio on a PTY until `sentinel` appears in output,
+/// then send `SIGINT` (or `SIGKILL` after 5s) and return captured output.
+pub fn run_tasks_pty_until(
+    cwd: &Path,
+    home: &Path,
+    args: &[&str],
+    cfg: PtyRunConfig<'_>,
+    sentinel: &str,
+) -> String {
+    let (mut master, slave) = open_pty_pair(cfg.rows, cfg.cols, cfg.disable_onlcr);
+    let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
+    let mut cmd = build_pty_tasks_cmd(cwd, home, args, cfg);
+    cmd.stdin(slave_in).stdout(slave_out).stderr(slave_err);
+    let mut child = cmd.spawn().expect("spawn tasks in pty");
+    drop(cmd);
+
+    let child_pid = child.id() as libc::pid_t;
+    let sentinel = sentinel.to_owned();
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        set_nonblocking(&master);
+        loop {
+            match master.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if String::from_utf8_lossy(&buf).contains(&sentinel) {
+                        let _ = send_signal(child_pid, libc::SIGINT);
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        let _ = send_signal(child_pid, libc::SIGKILL);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+        buf
+    });
+    let _ = child.wait();
+    let bytes = reader.join().unwrap();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Run `tasks` with stdin null, stdout attached to a PTY, and stderr piped,
+/// returning `(status, stdout, stderr)`.
+pub fn run_tasks_stdout_pty_status(
+    cwd: &Path,
+    home: &Path,
+    args: &[&str],
+    cfg: PtyRunConfig<'_>,
+) -> (ExitStatus, String, String) {
+    let (master, slave) = open_pty_pair(cfg.rows, cfg.cols, cfg.disable_onlcr);
+    let mut cmd = build_pty_tasks_cmd(cwd, home, args, cfg);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(slave))
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn tasks");
+    drop(cmd);
+
+    let mut stderr_pipe = child.stderr.take().expect("stderr pipe");
+    let stderr_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let normalize = !cfg.disable_onlcr;
+    let stdout_thread = thread::spawn(move || drain_pty_master(master, normalize));
+
+    let status = child.wait().expect("wait tasks");
+    let stdout = stdout_thread.join().expect("join stdout thread");
+    let stderr = stderr_thread.join().expect("join stderr thread");
+    (status, stdout, stderr)
+}
+
+/// Run `tasks` with stdin null, stdout attached to a PTY, and stderr piped,
+/// returning `(exit_code, stdout, stderr)`.
+pub fn run_tasks_stdout_pty(
+    cwd: &Path,
+    home: &Path,
+    args: &[&str],
+    cfg: PtyRunConfig<'_>,
+) -> (i32, String, String) {
+    let (status, stdout, stderr) = run_tasks_stdout_pty_status(cwd, home, args, cfg);
+    (status.code().unwrap_or(-1), stdout, stderr)
+}
+
+/// Run `tasks` with stdin and stderr attached to a PTY and stdout piped
+/// (matching `path=$(tasks create|edit|close|comment ...)`).
+pub fn run_tasks_ui_pty(
+    cwd: &Path,
+    home: &Path,
+    args: &[&str],
+    cfg: PtyRunConfig<'_>,
+) -> (i32, String, String) {
+    let (master, slave_in) = open_pty_pair(cfg.rows, cfg.cols, cfg.disable_onlcr);
+    let slave_err = slave_in.try_clone().expect("clone pty slave for stderr");
+    let mut cmd = build_pty_tasks_cmd(cwd, home, args, cfg);
+    cmd.stdin(Stdio::from(slave_in))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(slave_err));
+    let mut child = cmd.spawn().expect("spawn tasks");
+    drop(cmd);
+
+    let mut stdout_pipe = child.stdout.take().expect("stdout pipe");
+    let stdout_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let normalize = !cfg.disable_onlcr;
+    let stderr_thread = thread::spawn(move || drain_pty_master(master, normalize));
+
+    let status = child.wait().expect("wait tasks");
+    let stdout = stdout_thread.join().expect("join stdout thread");
+    let stderr = stderr_thread.join().expect("join stderr thread");
+    (status.code().unwrap_or(-1), stdout, stderr)
+}
+
+/// Generate a fresh Ed25519 SSH keypair in `dir` via `ssh-keygen`, returning
+/// `(private_key_path, public_key_path, public_key_contents)`.
+///
+/// Fails loudly if `ssh-keygen` is unavailable or returns non-zero so SSH
+/// signing integration tests never silently pass without running.
+pub fn generate_ssh_ed25519_keypair(dir: &Path) -> (PathBuf, PathBuf, String) {
+    let key_path = dir.join("id_ed25519");
+    let out = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key_path)
+        .output()
+        .expect("ssh-keygen is required for SSH signing integration tests");
+    assert!(
+        out.status.success(),
+        "ssh-keygen failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pub_key_path = dir.join("id_ed25519.pub");
+    let pub_key = fs::read_to_string(&pub_key_path).expect("read generated SSH public key");
+    (key_path, pub_key_path, pub_key)
 }
 
 /// Run `git` in `dir` with full host-environment isolation and optional
@@ -332,6 +617,25 @@ pub fn create_task_record(
         .unwrap();
 }
 
+/// Commit a status update for an existing task directly into the repository's
+/// `TaskStore`.
+pub fn set_task_status(repo_dir: &Path, home: &Path, number: usize, status: &str) {
+    let env = clean_env(home);
+    let opened = open_fail_closed(repo_dir, &env, &OpenHooks::default()).unwrap();
+    let mut store = TaskStore::open(&opened, &env).unwrap();
+    let task = store.read(number).unwrap();
+    let updated = with_status(&task.content, status).unwrap();
+    let rel = store.relative_path(&task);
+    store
+        .commit_changes(
+            &[(&rel, updated.as_bytes())],
+            &[],
+            &format!("chore: set status {status}"),
+            &test_sig_env(),
+        )
+        .unwrap();
+}
+
 /// Construct a deterministic test [`SignatureEnv`] with fallback timestamp
 /// `1_700_000_000`.
 pub fn test_sig_env() -> SignatureEnv {
@@ -402,7 +706,7 @@ impl<'a> CliOpts<'a> {
             term: Some("xterm-256color"),
             no_color: None,
             terminal_status_env: None,
-            stdin_data: None,
+            stdin_data: Some(b""),
         }
     }
 
@@ -466,14 +770,26 @@ pub fn invoke_cli(cwd: &Path, home: &Path, args: &[&str]) -> (i32, String, Strin
     invoke_cli_with(cwd, args, CliOpts::piped(home))
 }
 
-/// Initialize a fresh Git repository on `main` with an initial commit and an
-/// initialized `TaskStore`, returning `(canonical_repo_dir, canonical_home)`.
-pub fn init_tasks_repo_with(
-    tmp: &TempDir,
-    prefix: &str,
-    default_branch: Option<&str>,
-    checkout_tasks: bool,
-) -> (PathBuf, PathBuf) {
+/// Invoke `tasks::cli::run_cli` in-process in non-TTY piped mode with stdin data.
+pub fn invoke_cli_stdin(
+    cwd: &Path,
+    home: &Path,
+    args: &[&str],
+    stdin_data: &[u8],
+) -> (i32, String, String) {
+    invoke_cli_with(
+        cwd,
+        args,
+        CliOpts {
+            stdin_data: Some(stdin_data),
+            ..CliOpts::piped(home)
+        },
+    )
+}
+
+/// Initialize a fresh Git repository on `main` with an initial commit,
+/// returning `(canonical_repo_dir, canonical_home)`.
+pub fn init_basic_repo(tmp: &TempDir) -> (PathBuf, PathBuf) {
     let home = tmp.path().join("home");
     fs::create_dir_all(&home).unwrap();
     let repo_dir = tmp.path().join("repo");
@@ -488,8 +804,21 @@ pub fn init_tasks_repo_with(
     run_git(&repo_dir, &["add", "README.md"]);
     run_git(&repo_dir, &["commit", "-m", "initial"]);
 
-    let repo_dir = fs::canonicalize(&repo_dir).unwrap();
-    let home = fs::canonicalize(&home).unwrap();
+    (
+        fs::canonicalize(&repo_dir).unwrap(),
+        fs::canonicalize(&home).unwrap(),
+    )
+}
+
+/// Initialize a fresh Git repository on `main` with an initial commit and an
+/// initialized `TaskStore`, returning `(canonical_repo_dir, canonical_home)`.
+pub fn init_tasks_repo_with(
+    tmp: &TempDir,
+    prefix: &str,
+    default_branch: Option<&str>,
+    checkout_tasks: bool,
+) -> (PathBuf, PathBuf) {
+    let (repo_dir, home) = init_basic_repo(tmp);
     let env = clean_env(&home);
     let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
     TaskStore::init(
@@ -610,32 +939,23 @@ impl TestEnv {
     }
 
     pub fn run_tasks_in_pty(&self, args: &[&str], extra_env: &[(&str, &str)]) -> (i32, String) {
-        let (mut master, slave) = open_pty(PtyOptions {
-            size: Some(PtySize {
-                rows: 24,
-                cols: 120,
-            }),
-            disable_onlcr: true,
-        });
-        let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
-        let mut cmd = self.base_cmd(args, &[]);
-        cmd.stdin(slave_in)
-            .stdout(slave_out)
-            .stderr(slave_err)
-            .env("TERM", "xterm-256color")
-            .env("NO_COLOR", "1");
-        for &(k, v) in extra_env {
-            cmd.env(k, v);
-        }
-        let mut child = cmd.spawn().expect("spawn tasks in pty");
-        drop(cmd);
-        let reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = master.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
-        });
-        let status = child.wait().expect("wait tasks in pty");
-        (status.code().unwrap_or(-1), reader.join().unwrap())
+        let xdg_str = self.xdg_dir.to_string_lossy().into_owned();
+        let path_str = self.path_env();
+        let mut env_pairs: Vec<(&str, &str)> = vec![
+            ("XDG_CONFIG_HOME", &xdg_str),
+            ("PATH", &path_str),
+            ("NO_COLOR", "1"),
+        ];
+        env_pairs.extend_from_slice(extra_env);
+        run_tasks_pty_combined(
+            &self.repo_dir,
+            self.tmp.path(),
+            args,
+            PtyRunConfig {
+                extra_env: &env_pairs,
+                ..PtyRunConfig::default()
+            },
+        )
     }
 
     pub fn invoke_cli(&self, args: &[&str]) -> (i32, String, String) {

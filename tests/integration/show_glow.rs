@@ -6,8 +6,11 @@ use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
 
-use crate::common::{PidGuard, PtyOptions, PtySize, open_pty, send_signal};
-use crate::fixtures::{init_tasks_repo, invoke_cli, tasks_cmd, wait_until, write_executable};
+use crate::common::{PidGuard, send_signal};
+use crate::fixtures::{
+    PtyRunConfig, drain_pty_master, init_tasks_repo, invoke_cli, open_pty_pair,
+    run_tasks_stdout_pty, tasks_cmd, wait_until, write_executable,
+};
 use tempfile::TempDir;
 
 fn setup_repo_with_task_body(body: &str) -> (TempDir, PathBuf, PathBuf, String) {
@@ -21,76 +24,32 @@ fn setup_repo_with_task_body(body: &str) -> (TempDir, PathBuf, PathBuf, String) 
     (tmp, repo_dir, home, content)
 }
 
-fn run_tasks_in_pty_status(
-    cwd: &Path,
-    home: &Path,
-    path_env: &str,
-    extra_env: &[(&str, &str)],
-    args: &[&str],
-) -> (std::process::ExitStatus, String, String) {
-    let (mut master_file, slave_file) = open_pty(PtyOptions {
-        size: Some(PtySize {
-            rows: 40,
-            cols: 120,
-        }),
-        disable_onlcr: false,
-    });
-
-    let mut cmd = tasks_cmd(cwd, home);
-    cmd.env("PATH", path_env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(slave_file))
-        .stderr(Stdio::piped())
-        .args(args);
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-
-    let mut child = cmd.spawn().expect("spawn tasks");
-    // Drop Command so the parent's slave fd closes immediately.
-    drop(cmd);
-
-    let mut stderr_pipe = child.stderr.take().expect("stderr pipe");
-    let stderr_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-
-    let stdout_thread = thread::spawn(move || {
-        let mut out = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            match master_file.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => out.extend_from_slice(&chunk[..n]),
-                Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => panic!("read pty master failed: {e}"),
-            }
-        }
-        String::from_utf8_lossy(&out).replace("\r\n", "\n")
-    });
-
-    let status = child.wait().expect("wait tasks");
-    let stdout = stdout_thread.join().expect("join stdout thread");
-    let stderr = stderr_thread.join().expect("join stderr thread");
-    (status, stdout, stderr)
-}
-
-fn run_tasks_in_pty(
+fn run_glow_pty(
     cwd: &Path,
     home: &Path,
     path_env: &str,
     extra_env: &[(&str, &str)],
     args: &[&str],
 ) -> (i32, String, String) {
-    let (status, stdout, stderr) = run_tasks_in_pty_status(cwd, home, path_env, extra_env, args);
-    (status.code().unwrap_or(-1), stdout, stderr)
+    let mut env_pairs = vec![("PATH", path_env)];
+    env_pairs.extend_from_slice(extra_env);
+    run_tasks_stdout_pty(
+        cwd,
+        home,
+        args,
+        PtyRunConfig {
+            rows: 40,
+            cols: 120,
+            disable_onlcr: false,
+            term: None,
+            extra_env: &env_pairs,
+            remove_env: &[],
+        },
+    )
 }
 
 #[test]
-fn test_show_tty_invokes_glow_without_width_flag_and_inherits_stdio() {
+fn show_tty_invokes_glow_without_width_flag_and_inherits_stdio() {
     let raw_body = "\x1b[31mred\x1b[0m \x1b]52;c;ZGF0YQ==\x07\u{009b}32mgreen\u{009b}0m";
     let (_tmp, repo_dir, home, raw) = setup_repo_with_task_body(raw_body);
     let sanitized = raw.replace(raw_body, "red green");
@@ -118,7 +77,7 @@ printf 'glow stderr note\n' >&2
     );
 
     let path_env = format!("{}:/usr/bin:/bin", tools.path().display());
-    let (code, stdout, stderr) = run_tasks_in_pty(
+    let (code, stdout, stderr) = run_glow_pty(
         &repo_dir,
         &home,
         &path_env,
@@ -139,13 +98,13 @@ printf 'glow stderr note\n' >&2
 }
 
 #[test]
-fn test_show_tty_falls_back_silently_when_glow_missing() {
+fn show_tty_falls_back_silently_when_glow_missing() {
     let raw_body = "\x1b[31mred\x1b[0m \x1b]0;title\x07visible";
     let (_tmp, repo_dir, home, raw) = setup_repo_with_task_body(raw_body);
     let sanitized = raw.replace(raw_body, "red visible");
     let empty_bin = TempDir::new().unwrap();
 
-    let (code, stdout, stderr) = run_tasks_in_pty(
+    let (code, stdout, stderr) = run_glow_pty(
         &repo_dir,
         &home,
         empty_bin.path().to_str().unwrap(),
@@ -159,7 +118,7 @@ fn test_show_tty_falls_back_silently_when_glow_missing() {
 }
 
 #[test]
-fn test_show_tty_warns_and_falls_back_when_glow_fails() {
+fn show_tty_warns_and_falls_back_when_glow_fails() {
     let raw_body = "\x1b[31mred\x1b[0m";
     let (_tmp, repo_dir, home, raw) = setup_repo_with_task_body(raw_body);
     let sanitized = raw.replace(raw_body, "red");
@@ -175,7 +134,7 @@ exit 7
 "#,
     );
     let path_env = format!("{}:/usr/bin:/bin", tools.path().display());
-    let (code, stdout, stderr) = run_tasks_in_pty(
+    let (code, stdout, stderr) = run_glow_pty(
         &repo_dir,
         &home,
         &path_env,
@@ -197,8 +156,7 @@ exit 7
         "#!/bin/sh\ncat >/dev/null\nkill -KILL $$\n",
     );
     let killed_path = format!("{}:/usr/bin:/bin", killed_tools.path().display());
-    let (code, stdout, stderr) =
-        run_tasks_in_pty(&repo_dir, &home, &killed_path, &[], &["show", "1"]);
+    let (code, stdout, stderr) = run_glow_pty(&repo_dir, &home, &killed_path, &[], &["show", "1"]);
     assert_eq!(code, 0);
     assert_eq!(stdout, sanitized);
     assert_eq!(
@@ -212,7 +170,7 @@ exit 7
         &bad_tools.path().join("glow"),
         "#!/nonexistent/interpreter/for/tasks-test\n",
     );
-    let (code, stdout, stderr) = run_tasks_in_pty(
+    let (code, stdout, stderr) = run_glow_pty(
         &repo_dir,
         &home,
         bad_tools.path().to_str().unwrap(),
@@ -228,7 +186,7 @@ exit 7
 }
 
 #[test]
-fn test_show_tty_distinguishes_child_signal_fallback_from_parent_cancellation() {
+fn show_tty_distinguishes_child_signal_fallback_from_parent_cancellation() {
     let raw_body = "\x1b[31mBody\x1b[0m";
     let (_tmp, repo_dir, home, raw) = setup_repo_with_task_body(raw_body);
     let sanitized = raw.replace(raw_body, "Body");
@@ -242,8 +200,7 @@ fn test_show_tty_distinguishes_child_signal_fallback_from_parent_cancellation() 
             &format!("#!/bin/sh\ncat >/dev/null\nkill -{sig_name} $$\n"),
         );
         let path_env = format!("{}:/usr/bin:/bin", tools.path().display());
-        let (code, stdout, stderr) =
-            run_tasks_in_pty(&repo_dir, &home, &path_env, &[], &["show", "1"]);
+        let (code, stdout, stderr) = run_glow_pty(&repo_dir, &home, &path_env, &[], &["show", "1"]);
         assert_eq!(code, 0, "child-only {sig_name}: stderr={stderr:?}");
         assert_eq!(
             stdout, sanitized,
@@ -270,13 +227,7 @@ exec sleep 10
         );
         let path_env = format!("{}:/usr/bin:/bin", tools.path().display());
 
-        let (mut master_file, slave_file) = open_pty(PtyOptions {
-            size: Some(PtySize {
-                rows: 40,
-                cols: 120,
-            }),
-            disable_onlcr: false,
-        });
+        let (master_file, slave_file) = open_pty_pair(40, 120, false);
 
         let mut cmd = tasks_cmd(&repo_dir, &home);
         cmd.env("PATH", &path_env)
@@ -297,20 +248,7 @@ exec sleep 10
             let _ = stderr_pipe.read_to_end(&mut buf);
             String::from_utf8_lossy(&buf).into_owned()
         });
-        let stdout_thread = thread::spawn(move || {
-            let mut out = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                match master_file.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => out.extend_from_slice(&chunk[..n]),
-                    Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => panic!("read pty master failed: {e}"),
-                }
-            }
-            String::from_utf8_lossy(&out).replace("\r\n", "\n")
-        });
+        let stdout_thread = thread::spawn(move || drain_pty_master(master_file, true));
 
         wait_until(
             Duration::from_secs(5),
@@ -334,7 +272,7 @@ exec sleep 10
 }
 
 #[test]
-fn test_show_tty_refuses_relative_path_glow() {
+fn show_tty_refuses_relative_path_glow() {
     let raw_body = "\x1b[31mSafe body\x1b[0m";
     let (_tmp, repo_dir, home, raw) = setup_repo_with_task_body(raw_body);
     let sanitized = raw.replace(raw_body, "Safe body");
@@ -358,7 +296,7 @@ echo "evil output"
     );
 
     for rel_path in [".", "./rel-bin", "rel-bin"] {
-        let (code, stdout, stderr) = run_tasks_in_pty(
+        let (code, stdout, stderr) = run_glow_pty(
             &repo_dir,
             &home,
             rel_path,
@@ -379,7 +317,7 @@ echo "evil output"
 }
 
 #[test]
-fn test_show_raw_and_piped_skip_glow_and_preserve_raw_bytes() {
+fn show_raw_and_piped_skip_glow_and_preserve_raw_bytes() {
     let raw_body = "\x1b[31mred\x1b[0m \x1b]52;c;ZGF0YQ==\x07\u{009b}32mgreen\u{009b}0m";
     let (_tmp, repo_dir, home, raw) = setup_repo_with_task_body(raw_body);
 
@@ -394,7 +332,7 @@ echo invoked > "$GLOW_INVOKED"
     let path_env = format!("{}:/usr/bin:/bin", tools.path().display());
 
     // 1. --raw on a TTY skips glow and preserves escape sequences.
-    let (code, stdout, stderr) = run_tasks_in_pty(
+    let (code, stdout, stderr) = run_glow_pty(
         &repo_dir,
         &home,
         &path_env,

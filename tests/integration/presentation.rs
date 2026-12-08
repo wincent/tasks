@@ -1,23 +1,19 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
 
-use crate::common::{PtyOptions, PtySize, open_pty, pty_stdio_all};
 use crate::fixtures::{
-    CliOpts, clean_env, init_tasks_repo, invoke_cli_with as invoke, run_git, tasks_cmd,
-    test_sig_env, write_executable,
+    CliOpts, PtyRunConfig, clean_env, init_tasks_repo, invoke_cli, invoke_cli_with as invoke,
+    open_pty_pair, run_git, run_tasks_pty_combined, set_task_status, tasks_cmd, write_executable,
 };
 
-use tasks::cli::workflow::task_lock_path;
+use tasks::cli::workflow::{task_lock_path, watch_status_loop_with_status};
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::state::{StateLock, repo_state_dir};
-use tasks::store::TaskStore;
+use tasks::terminal::ProgramStatus;
 use tempfile::TempDir;
-
-fn init_repo_with_tasks(tmp: &TempDir, prefix: &str) -> PathBuf {
-    let (repo_dir, _home) = init_tasks_repo(tmp, prefix);
-    run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
-    repo_dir
-}
 
 fn styled_opts(home: &Path) -> CliOpts<'_> {
     CliOpts::styled_tty(home, 120)
@@ -37,27 +33,10 @@ fn dumb_opts(home: &Path) -> CliOpts<'_> {
     }
 }
 
-fn commit_status(repo_dir: &Path, home: &Path, number: usize, status: &str) {
-    let env = clean_env(home);
-    let opened = open_fail_closed(repo_dir, &env, &OpenHooks::default()).unwrap();
-    let mut store = TaskStore::open(&opened, &env).unwrap();
-    let task = store.read(number).unwrap();
-    let updated = tasks::store::with_status(&task.content, status).unwrap();
-    let rel = store.relative_path(&task);
-    store
-        .commit_changes(
-            &[(&rel, updated.as_bytes())],
-            &[],
-            &format!("chore: set status {status}"),
-            &test_sig_env(),
-        )
-        .unwrap();
-}
-
 #[test]
-fn test_listing_search_and_bare_recent_tty_and_piped_presentation() {
+fn listing_search_and_bare_recent_tty_and_piped_presentation() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = init_repo_with_tasks(&tmp, "EXAMPLE");
+    let (repo_dir, home) = init_tasks_repo(&tmp, "EXAMPLE");
 
     for (title, status) in [
         ("Open task", "open"),
@@ -67,11 +46,7 @@ fn test_listing_search_and_bare_recent_tty_and_piped_presentation() {
         ("Merged task", "merged"),
         ("Closed task", "closed"),
     ] {
-        let (code, _, err) = invoke(
-            &repo_dir,
-            &["create", title, "--body", "details"],
-            CliOpts::piped(tmp.path()),
-        );
+        let (code, _, err) = invoke_cli(&repo_dir, &home, &["create", title, "--body", "details"]);
         assert_eq!(code, 0, "{err}");
         let n = match status {
             "open" => 1,
@@ -83,17 +58,16 @@ fn test_listing_search_and_bare_recent_tty_and_piped_presentation() {
             _ => unreachable!(),
         };
         if status != "open" {
-            commit_status(&repo_dir, tmp.path(), n, status);
+            set_task_status(&repo_dir, &home, n, status);
         }
     }
 
     // Archive task 6 (closed).
-    let (code, _, err) = invoke(&repo_dir, &["archive", "6"], CliOpts::piped(tmp.path()));
+    let (code, _, err) = invoke_cli(&repo_dir, &home, &["archive", "6"]);
     assert_eq!(code, 0, "{err}");
 
     // Hold example-2.lock so task 2's effective status is genuinely `active`.
-    let opened =
-        open_fail_closed(&repo_dir, &clean_env(tmp.path()), &OpenHooks::default()).unwrap();
+    let opened = open_fail_closed(&repo_dir, &clean_env(&home), &OpenHooks::default()).unwrap();
     let state_dir = repo_state_dir(&opened.common_dir);
     let _active_lock = StateLock::try_exclusive(&task_lock_path(&state_dir, "EXAMPLE", 2)).unwrap();
 
@@ -190,12 +164,12 @@ fn test_listing_search_and_bare_recent_tty_and_piped_presentation() {
 }
 
 #[test]
-fn test_empty_state_hints_across_list_search_and_bare_recent() {
+fn empty_state_hints_across_list_search_and_bare_recent() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = init_repo_with_tasks(&tmp, "HINT");
+    let (repo_dir, home) = init_tasks_repo(&tmp, "HINT");
 
     // 1. Empty store bare `tasks` prints creation hint on stdout.
-    let (code, out, err) = invoke(&repo_dir, &[], styled_opts(tmp.path()));
+    let (code, out, err) = invoke(&repo_dir, &[], styled_opts(&home));
     assert_eq!(code, 0, "{err}");
     assert!(err.is_empty(), "{err}");
     assert!(
@@ -242,11 +216,10 @@ fn test_empty_state_hints_across_list_search_and_bare_recent() {
         CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
-    commit_status(&repo_dir, tmp.path(), 1, "active");
-    commit_status(&repo_dir, tmp.path(), 2, "active"); // without lock -> effective blocked!
+    set_task_status(&repo_dir, &home, 1, "active");
+    set_task_status(&repo_dir, &home, 2, "active"); // without lock -> effective blocked!
 
-    let opened =
-        open_fail_closed(&repo_dir, &clean_env(tmp.path()), &OpenHooks::default()).unwrap();
+    let opened = open_fail_closed(&repo_dir, &clean_env(&home), &OpenHooks::default()).unwrap();
     let state_dir = repo_state_dir(&opened.common_dir);
     let _live = StateLock::try_exclusive(&task_lock_path(&state_dir, "HINT", 1)).unwrap();
 
@@ -264,9 +237,9 @@ fn test_empty_state_hints_across_list_search_and_bare_recent() {
 }
 
 #[test]
-fn test_mutation_confirmations_tty_and_piped() {
+fn mutation_confirmations_tty_and_piped() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = init_repo_with_tasks(&tmp, "EXAMPLE");
+    let (repo_dir, _) = init_tasks_repo(&tmp, "EXAMPLE");
 
     // Create: styled, NO_COLOR, dumb, piped.
     let (code, out, err) = invoke(
@@ -369,11 +342,11 @@ fn test_mutation_confirmations_tty_and_piped() {
 }
 
 #[test]
-fn test_merge_headlines_destination_width_and_conflict_presentation() {
+fn merge_headlines_destination_width_and_conflict_presentation() {
     // 1. Destination width ellipsizing matching Go TestMergeHeadlinesUseDestinationWidth.
     {
         let tmp = TempDir::new().unwrap();
-        let repo_dir = init_repo_with_tasks(&tmp, "EXAMPLE");
+        let (repo_dir, _) = init_tasks_repo(&tmp, "EXAMPLE");
         let (code, _, err) = invoke(
             &repo_dir,
             &[
@@ -421,7 +394,7 @@ fn test_merge_headlines_destination_width_and_conflict_presentation() {
         ("piped", false),
     ] {
         let tmp = TempDir::new().unwrap();
-        let repo_dir = init_repo_with_tasks(&tmp, "EXAMPLE");
+        let (repo_dir, _) = init_tasks_repo(&tmp, "EXAMPLE");
         fs::write(repo_dir.join("conflict"), "base\n").unwrap();
         run_git(&repo_dir, &["add", "conflict"]);
         run_git(&repo_dir, &["commit", "-m", "base conflict file"]);
@@ -478,62 +451,20 @@ fn test_merge_headlines_destination_width_and_conflict_presentation() {
     }
 }
 
-fn spawn_tasks_in_pty(
-    cwd: &Path,
-    home: &Path,
-    args: &[&str],
-    extra_env: &[(&str, &str)],
-    cols: u16,
-) -> (i32, String) {
-    use std::io::Read;
-
-    // Disable ONLCR so we compare raw `\n` instead of `\r\n`.
-    let (mut reader, slave) = open_pty(PtyOptions {
-        size: Some(PtySize { rows: 24, cols }),
-        disable_onlcr: true,
-    });
-    let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
-
-    let mut cmd = tasks_cmd(cwd, home);
-    cmd.args(args)
-        .stdin(slave_in)
-        .stdout(slave_out)
-        .stderr(slave_err)
-        .env("TERM", "xterm-256color");
-    for &(k, v) in extra_env {
-        cmd.env(k, v);
-    }
-
-    let mut child = cmd.spawn().expect("spawn tasks in pty");
-    drop(cmd);
-
-    let mut buf = Vec::new();
-    let _ = reader.read_to_end(&mut buf);
-    let status = child.wait().expect("wait tasks");
-    (
-        status.code().unwrap_or(1),
-        String::from_utf8_lossy(&buf).into_owned(),
-    )
-}
-
 #[test]
-fn test_launch_pi_completion_headlines_in_real_pty() {
+fn launch_pi_completion_headlines_in_real_pty() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = init_repo_with_tasks(&tmp, "EXAMPLE");
+    let (repo_dir, home) = init_tasks_repo(&tmp, "EXAMPLE");
 
     for title in [
         "Ready for review task",
         "No changes task",
         "Done remains task",
     ] {
-        let (code, _, err) = invoke(
-            &repo_dir,
-            &["create", title, "--body", "details"],
-            CliOpts::piped(tmp.path()),
-        );
+        let (code, _, err) = invoke_cli(&repo_dir, &home, &["create", title, "--body", "details"]);
         assert_eq!(code, 0, "{err}");
     }
-    commit_status(&repo_dir, tmp.path(), 3, "done");
+    set_task_status(&repo_dir, &home, 3, "done");
 
     // Fake `pi` executable that commits when FAKE_PI_COMMIT=1, otherwise exits cleanly.
     let fake_bin = tmp.path().join("bin");
@@ -565,12 +496,14 @@ exit 0
     let path_env = format!("{}:{orig_path}", fake_bin.display());
 
     // 1. `tasks run 1 --no-merge` with commit -> `✅ ... ready for review.`
-    let (code, out) = spawn_tasks_in_pty(
+    let (code, out) = run_tasks_pty_combined(
         &repo_dir,
-        tmp.path(),
+        &home,
         &["run", "1", "--no-merge"],
-        &[("PATH", &path_env), ("FAKE_PI_COMMIT", "1")],
-        120,
+        PtyRunConfig {
+            extra_env: &[("PATH", &path_env), ("FAKE_PI_COMMIT", "1")],
+            ..PtyRunConfig::default()
+        },
     );
     assert_eq!(code, 0, "run --no-merge failed:\n{out}");
     assert!(
@@ -585,12 +518,14 @@ exit 0
     );
 
     // 2. `tasks run 2` with no changes -> `✅ ... closed without changes.`
-    let (code, out) = spawn_tasks_in_pty(
+    let (code, out) = run_tasks_pty_combined(
         &repo_dir,
-        tmp.path(),
+        &home,
         &["run", "2"],
-        &[("PATH", &path_env), ("FAKE_PI_COMMIT", "0")],
-        120,
+        PtyRunConfig {
+            extra_env: &[("PATH", &path_env), ("FAKE_PI_COMMIT", "0")],
+            ..PtyRunConfig::default()
+        },
     );
     assert_eq!(code, 0, "run no-changes failed:\n{out}");
     assert!(
@@ -601,12 +536,14 @@ exit 0
     );
 
     // 3. `tasks pi 3` on a `done` task with no changes -> `ℹ️ ... remains done without new changes.`
-    let (code, out) = spawn_tasks_in_pty(
+    let (code, out) = run_tasks_pty_combined(
         &repo_dir,
-        tmp.path(),
+        &home,
         &["pi", "3"],
-        &[("PATH", &path_env), ("FAKE_PI_COMMIT", "0")],
-        120,
+        PtyRunConfig {
+            extra_env: &[("PATH", &path_env), ("FAKE_PI_COMMIT", "0")],
+            ..PtyRunConfig::default()
+        },
     );
     assert_eq!(code, 0, "pi remains done failed:\n{out}");
     assert!(
@@ -614,5 +551,255 @@ exit 0
             "ℹ️ \x1b[4mEXAMPLE-3\x1b[0m (\x1b[3mDone remains task\x1b[0m) \x1b[1;36mremains done without new changes\x1b[0m.\n"
         ),
         "missing remains done headline:\n{out:?}"
+    );
+}
+
+#[test]
+fn program_status_crud_preflight_and_watch_gating() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo(&tmp, "PS");
+    let xdg = tmp.path().join("xdg");
+    fs::create_dir_all(xdg.join("tasks")).unwrap();
+
+    let tty_tmux = || CliOpts {
+        xdg: Some(&xdg),
+        stdin_is_tty: true,
+        stdout_is_tty: true,
+        stderr_is_tty: true,
+        tmux: Some("/tmp/tmux-502/default,1,0"),
+        ..CliOpts::piped(&home)
+    };
+
+    // 1. CRUD commands NEVER emit OSC 7501 even on TTY inside tmux.
+    for cmd in [
+        &["create", "CRUD task", "--body", "Details"][..],
+        &["comment", "1", "--body", "Note"][..],
+        &["edit", "1", "--title", "Renamed task"][..],
+        &["close", "1", "--body", "Done"][..],
+        &["archive", "1"][..],
+        &["unarchive", "1"][..],
+        &["list", "all"][..],
+        &["status"][..],
+    ] {
+        let (code, out, err) = invoke(&repo_dir, cmd, tty_tmux());
+        assert_eq!(code, 0, "{cmd:?} failed: {err}");
+        assert!(
+            !out.contains("7501") && !err.contains("7501"),
+            "CRUD command {cmd:?} must not emit OSC 7501; out={out:?} err={err:?}"
+        );
+    }
+
+    // 2. Invalid `TASKS_TERMINAL_STATUS` fails BEFORE creating a task in `go` and emits no OSC 7501.
+    let mut bad_env_opts = tty_tmux();
+    bad_env_opts.terminal_status_env = Some("maybe");
+    let (code, _, err) = invoke(&repo_dir, &["go", "Should not commit"], bad_env_opts);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("TASKS_TERMINAL_STATUS"),
+        "expected TASKS_TERMINAL_STATUS error, got: {err}"
+    );
+    assert!(
+        !err.contains("7501"),
+        "must not emit OSC 7501 on config error"
+    );
+    let (_, list_out, _) = invoke_cli(&repo_dir, &home, &["list", "all"]);
+    assert!(
+        !list_out.contains("Should not commit"),
+        "go must not commit when TASKS_TERMINAL_STATUS is invalid"
+    );
+
+    // 3. Preflight failure (task lock busy) must NOT emit OSC 7501 on stdout or stderr.
+    let opened = open_fail_closed(&repo_dir, &clean_env(&home), &OpenHooks::default()).unwrap();
+    let lock_path = task_lock_path(&repo_state_dir(&opened.common_dir), "PS", 1);
+    let busy = StateLock::try_exclusive(&lock_path).unwrap();
+    let (code, out, err) = invoke(&repo_dir, &["run", "1"], tty_tmux());
+    assert_eq!(code, 1);
+    assert!(
+        !out.contains("7501") && !err.contains("7501"),
+        "preflight failure must not emit OSC 7501; out={out:?} err={err:?}"
+    );
+    drop(busy);
+
+    // 4. `status --watch`: rejects invalid TASKS_TERMINAL_STATUS and emits OSC 7501 when active.
+    let mut watch_bad = tty_tmux();
+    watch_bad.terminal_status_env = Some("nope");
+    let (code, _, err) = invoke(&repo_dir, &["status", "--watch"], watch_bad);
+    assert_eq!(code, 1);
+    assert!(err.contains("TASKS_TERMINAL_STATUS"), "got: {err}");
+
+    let run_lock_path = repo_state_dir(&opened.common_dir).join("run-1.lock");
+    let _live_run = StateLock::try_exclusive(&run_lock_path).unwrap();
+
+    let mut watch_out = Vec::new();
+    let mut status_err = Vec::new();
+    let mut ps = ProgramStatus::new(true, "/tmp/tmux-1", "xterm-256color");
+    watch_status_loop_with_status(
+        &repo_dir,
+        &clean_env(&home),
+        &mut watch_out,
+        Duration::from_millis(1),
+        Some(1),
+        Some((&mut ps, &mut status_err)),
+    )
+    .unwrap();
+    let status_text = String::from_utf8_lossy(&status_err);
+    assert!(
+        status_text.contains("7501;state=working:") && status_text.contains("7501;state=clear:"),
+        "watch_status_loop_with_status should emit working+clear; got: {status_text:?}"
+    );
+}
+
+#[test]
+fn program_status_run_and_pi_tty_config_and_env_overrides() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo(&tmp, "PS");
+    let xdg = tmp.path().join("xdg");
+    fs::create_dir_all(xdg.join("tasks")).unwrap();
+    let (code, _, err) = invoke_cli(&repo_dir, &home, &["create", "Task 1", "--body", "Details"]);
+    assert_eq!(code, 0, "{err}");
+
+    // Install a mock `pi` that exits 17 so real binary runs past preflight and transitions
+    // OSC 7501 `working` -> `error` strictly on stdout (never stderr).
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir(&bin_dir).unwrap();
+    write_executable(&bin_dir.join("pi"), "#!/bin/sh\nexit 17\n");
+    let test_path = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let no_gitconfig = tmp.path().join(".nonexistent-gitconfig");
+
+    let run_split_tty = |argv: &[&str],
+                         stdout_tty: bool,
+                         stderr_tty: bool,
+                         extra_env: &[(&str, &str)]|
+     -> (i32, String, String) {
+        let mut cmd = tasks_cmd(&repo_dir, &home);
+        cmd.args(argv)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("PATH", &test_path)
+            .env("GIT_CONFIG_GLOBAL", &no_gitconfig)
+            .env("TMUX", "/tmp/tmux-1000/default,1,0")
+            .env("TERM", "xterm-256color");
+        for &(k, v) in extra_env {
+            cmd.env(k, v);
+        }
+
+        let (mut out_master, out_stdin_tty) = if stdout_tty {
+            let (m, s) = open_pty_pair(24, 120, false);
+            let s_in = s.try_clone().unwrap();
+            cmd.stdout(Stdio::from(s));
+            (Some(m), Some(s_in))
+        } else {
+            cmd.stdout(Stdio::piped());
+            (None, None)
+        };
+        let mut err_master = if stderr_tty {
+            let (m, s) = open_pty_pair(24, 120, false);
+            cmd.stderr(Stdio::from(s));
+            Some(m)
+        } else {
+            cmd.stderr(Stdio::piped());
+            None
+        };
+        if let Some(s_in) = out_stdin_tty {
+            cmd.stdin(Stdio::from(s_in));
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+
+        let mut child = cmd.spawn().unwrap();
+        drop(cmd);
+
+        let out_pipe = child.stdout.take();
+        let err_pipe = child.stderr.take();
+        let out_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut m) = out_master {
+                let _ = m.read_to_end(&mut buf);
+            } else if let Some(mut p) = out_pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let err_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut m) = err_master {
+                let _ = m.read_to_end(&mut buf);
+            } else if let Some(mut p) = err_pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let status = child.wait().unwrap();
+        let out = out_thread.join().unwrap();
+        let err = err_thread.join().unwrap();
+        (status.code().unwrap_or(-1), out, err)
+    };
+
+    // 1. stdout_is_tty=true, stderr_is_tty=false -> emits OSC 7501 on stdout ONLY!
+    let (code, out, err) = run_split_tty(&["run", "1"], true, false, &[]);
+    assert_eq!(code, 17, "err={err:?}");
+    assert!(
+        !err.contains("7501"),
+        "OSC 7501 must never be written to stderr; err={err:?}"
+    );
+    assert!(
+        out.contains("\x1bPtmux;\x1b\x1b]7501;state=working:") && out.contains("7501;state=error:"),
+        "expected working+error OSC 7501 on stdout, got: {out:?}"
+    );
+
+    // 2. stderr_is_tty=true, stdout_is_tty=false -> MUST NOT emit OSC 7501!
+    let (code, out, err) = run_split_tty(&["run", "1"], false, true, &[]);
+    assert_eq!(code, 17, "err={err:?}");
+    assert!(
+        !out.contains("7501") && !err.contains("7501"),
+        "must not emit OSC 7501 when stdout is not a TTY; out={out:?} err={err:?}"
+    );
+
+    // 3. `terminal.status: false` in config.yml suppresses OSC 7501.
+    fs::write(xdg.join("tasks/config.yml"), "terminal:\n  status: false\n").unwrap();
+    let (code, out, err) = run_split_tty(&["run", "1"], true, false, &[]);
+    assert_eq!(code, 17);
+    assert!(
+        !out.contains("7501") && !err.contains("7501"),
+        "terminal.status=false must disable OSC 7501; out={out:?} err={err:?}"
+    );
+
+    // 4. `TASKS_TERMINAL_STATUS=on` overrides `terminal.status: false`!
+    let (code, out, err) = run_split_tty(
+        &["run", "1"],
+        true,
+        false,
+        &[("TASKS_TERMINAL_STATUS", "on")],
+    );
+    assert_eq!(code, 17);
+    assert!(!err.contains("7501"));
+    assert!(
+        out.contains("7501;state=working:") && out.contains("7501;state=error:"),
+        "TASKS_TERMINAL_STATUS=on should override config on stdout; out={out:?}"
+    );
+
+    // 5. `TASKS_TERMINAL_STATUS=off` overrides `terminal.status: true`!
+    fs::write(xdg.join("tasks/config.yml"), "terminal:\n  status: true\n").unwrap();
+    let (code, out, err) = run_split_tty(
+        &["run", "1"],
+        true,
+        false,
+        &[("TASKS_TERMINAL_STATUS", "off")],
+    );
+    assert_eq!(code, 17);
+    assert!(
+        !out.contains("7501") && !err.contains("7501"),
+        "TASKS_TERMINAL_STATUS=off should override config; out={out:?} err={err:?}"
+    );
+
+    // 6. `pi` does NOT emit OSC 7501 even when enabled.
+    let (code, out, err) = run_split_tty(&["pi", "1"], true, false, &[]);
+    assert_eq!(code, 17);
+    assert!(
+        !out.contains("7501") && !err.contains("7501"),
+        "interactive pi must not emit OSC 7501; out={out:?} err={err:?}"
     );
 }

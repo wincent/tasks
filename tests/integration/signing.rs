@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::common::is_root;
-use crate::fixtures::write_executable;
+use crate::fixtures::{generate_ssh_ed25519_keypair, write_executable};
 use tasks::discovery::{ConfigRecord, ConfigScope};
 use tasks::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
 use tasks::worktrees::ActorSignature;
@@ -193,19 +193,8 @@ echo 'Good "git" signature for alice@example.invalid with ED25519 key SHA256:abc
 
 #[test]
 fn real_ssh_keygen_verify_time_respects_utc_across_timezones() {
-    if Command::new("ssh-keygen").arg("-V").output().is_err() {
-        return;
-    }
     let tmp = TempDir::new().unwrap();
-    let key_path = tmp.path().join("id_ed25519");
-    let keygen = Command::new("ssh-keygen")
-        .args(["-t", "ed25519", "-N", "", "-f"])
-        .arg(&key_path)
-        .arg("-q")
-        .output()
-        .expect("run ssh-keygen");
-    assert!(keygen.status.success());
-    let pub_key = fs::read_to_string(tmp.path().join("id_ed25519.pub")).unwrap();
+    let (key_path, _pub_key_path, pub_key) = generate_ssh_ed25519_keypair(tmp.path());
 
     // Key is valid ONLY between 2024-06-01T12:00:00Z and 2024-06-01T13:00:00Z.
     // Without the trailing 'Z', TZ=America/Los_Angeles (UTC-7) shifts 12:30 to

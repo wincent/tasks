@@ -29,7 +29,7 @@ use tempfile::TempDir;
 /// - `--no-merge` leaves task `done` with worktree intact
 /// - sequential multi-task `tasks run 3 4` merges both in order.
 #[test]
-fn test_tasks_run_foreground_merge_model_alias_prompt_and_sequential_multi() {
+fn tasks_run_foreground_merge_model_alias_prompt_and_sequential_multi() {
     let env = TestEnv::new("DEMO");
     env.write_user_config("models:\n  aliases:\n    fast: provider/fast-model:medium\n");
     env.create_task("First task", "Implement first");
@@ -131,7 +131,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
 /// non-zero exit, JSON `stopReason: "error"`, `Needs attention:`, uncommitted
 /// changes in worktree, and switching away from the task branch.
 #[test]
-fn test_tasks_run_blocked_paths_and_status_reasons() {
+fn tasks_run_blocked_paths_and_status_reasons() {
     let env = TestEnv::new("BLK");
     for title in [
         "Nonzero exit",
@@ -237,7 +237,7 @@ esac
 /// - non-zero exit marks task `blocked`
 /// - never emits OSC 7501 even on a TTY inside tmux.
 #[test]
-fn test_tasks_pi_interactive_commit_resume_no_commit_nonzero_and_no_osc7501() {
+fn tasks_pi_interactive_commit_resume_no_commit_nonzero_and_no_osc7501() {
     let env = TestEnv::new("PI");
     env.write_user_config(
         "models:\n  aliases:\n    smart: provider/opus:high\nterminal:\n  status: true\n",
@@ -368,7 +368,7 @@ esac
 /// - custom `--topic` branch (deferred topic creation, merges into topic without touching `main`)
 /// - emits OSC 7501 `working` -> `done` on stderr TTY inside tmux.
 #[test]
-fn test_tasks_go_foreground_default_topic_and_osc7501() {
+fn tasks_go_foreground_default_topic_and_osc7501() {
     let env = TestEnv::new("GO");
     env.write_user_config(
         "models:\n  aliases:\n    fast: provider/mini:low\nterminal:\n  status: true\n",
@@ -458,7 +458,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
 /// 3. Explicit metadata `lock` contention: holding `lock` while 2 parallel
 ///    workers start causes them to wait cleanly and succeed once released.
 #[test]
-fn test_tasks_run_parallel_serializes_concurrent_merge_lock_and_metadata_lock() {
+fn tasks_run_parallel_serializes_concurrent_merge_lock_and_metadata_lock() {
     let env = TestEnv::new("PAR");
     for i in 1..=9 {
         env.create_task(&format!("Parallel task {i}"), &format!("body {i}"));
@@ -651,7 +651,7 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
 /// Covers `tasks run --background` (single task with forwarded `--model`/`--prompt`,
 /// `--no-merge`, and `--background --parallel`).
 #[test]
-fn test_tasks_run_background_single_no_merge_and_parallel() {
+fn tasks_run_background_single_no_merge_and_parallel() {
     let env = TestEnv::new("BG");
     env.write_user_config(
         "models:\n  aliases:\n    fast: provider/bg-model:low\nterminal:\n  status: true\n",
@@ -803,7 +803,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
 /// commits the task immediately, returns the detached PID without waiting for
 /// `pi`, and merges the resulting commit into the topic branch asynchronously.
 #[test]
-fn test_tasks_go_background_creates_task_immediately_and_merges_detached() {
+fn tasks_go_background_creates_task_immediately_and_merges_detached() {
     let env = TestEnv::new("GOBG");
     env.write_user_config("models:\n  aliases:\n    fast: provider/gobg:medium\n");
 
@@ -915,7 +915,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
 }
 
 #[test]
-fn test_launch_pi_refreshes_stale_store_snapshot_after_task_lock() {
+fn launch_pi_refreshes_stale_store_snapshot_after_task_lock() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     fs::create_dir(&repo_dir).unwrap();
@@ -1063,7 +1063,7 @@ fn test_launch_pi_refreshes_stale_store_snapshot_after_task_lock() {
 }
 
 #[test]
-fn test_find_executable_in_path_skips_inaccessible_executable_bits() {
+fn find_executable_in_path_skips_inaccessible_executable_bits() {
     let tmp = TempDir::new().unwrap();
     let dir_masked = tmp.path().join("bin-masked");
     let dir_valid = tmp.path().join("bin-valid");

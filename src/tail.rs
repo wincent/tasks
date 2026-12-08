@@ -1729,7 +1729,7 @@ mod tests {
     }
 
     #[test]
-    fn activity_tracker_all_event_types_timestamps_truth_and_utf8() {
+    fn activity_tracker_session_messages_and_tool_lifecycle() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("activity.jsonl");
         let ts = |secs: u64| format!("2026-04-01T12:00:{secs:02}Z");
@@ -1890,6 +1890,30 @@ mod tests {
             tracker.poll(1_775_044_812).unwrap().unwrap().description,
             "RIGHT"
         );
+    }
+
+    #[test]
+    fn activity_tracker_timestamps_utf8_recovery_and_bash_errors() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("activity-ts.jsonl");
+        let ts = |secs: u64| format!("2026-04-01T12:00:{secs:02}Z");
+
+        fs::write(
+            &path,
+            format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"s1\",\"cwd\":\"/tmp\",\"timestamp\":\"{}\"}}\n",
+                ts(0)
+            ),
+        )
+        .unwrap();
+        let f = File::open(&path).unwrap();
+        let mut tracker = ActivityTracker::new(f, path.clone()).unwrap();
+
+        let append = |bytes: &[u8]| {
+            let mut w = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            w.write_all(bytes).unwrap();
+            w.flush().unwrap();
+        };
 
         // Numeric timestamp is always decoded as Unix milliseconds (even small positive numbers).
         append(
@@ -1998,8 +2022,8 @@ mod tests {
     }
 
     #[test]
-    fn render_entry_colored_tools_previews_and_all_entry_kinds() {
-        // 1. render_tool_block variants: edits count, sorted fallback keys, non-object args, >160 char truncation.
+    fn render_tool_block_and_preview_text_variants() {
+        // render_tool_block variants: edits count, sorted fallback keys, non-object args, >160 char truncation.
         let edit_tool = json!({
             "type": "toolCall",
             "name": "edit",
@@ -2049,7 +2073,23 @@ mod tests {
             "[tool ?]"
         );
 
-        // 2. render_content edge cases: None, non-string/non-array, thinking/image/unknown blocks.
+        // preview_text: >3 lines, >300 chars, colored vs plain omission note.
+        let five_lines = "l1\nl2\nl3\nl4\nl5";
+        let prev_color = preview_text(five_lines, true);
+        assert!(
+            prev_color.contains("\x1b[2m\n[… 6 characters omitted]\x1b[0m"),
+            "{prev_color:?}"
+        );
+        let prev_plain = preview_text(&"a".repeat(320), false);
+        assert!(
+            prev_plain.ends_with("\n[… 20 characters omitted]"),
+            "{prev_plain:?}"
+        );
+    }
+
+    #[test]
+    fn render_entry_assistant_tool_result_and_bash_variants() {
+        // render_content edge cases: None, non-string/non-array, thinking/image/unknown blocks.
         assert_eq!(render_content(None, true, true), "");
         assert_eq!(render_content(Some(&json!(42)), true, true), "");
         let rich = json!({
@@ -2073,7 +2113,7 @@ mod tests {
         assert!(rich_out.contains("\x1b[1m**answer**\x1b[0m \x1b[36m`ok`\x1b[0m"));
         assert!(rich_out.contains("[image]"));
 
-        // 3. Assistant errorMessage and stopReason (error/aborted).
+        // Assistant errorMessage and stopReason (error/aborted).
         let err_msg = json!({
             "type": "message",
             "message": {
@@ -2103,20 +2143,7 @@ mod tests {
             );
         }
 
-        // 4. preview_text: >3 lines, >300 chars, colored vs plain omission note.
-        let five_lines = "l1\nl2\nl3\nl4\nl5";
-        let prev_color = preview_text(five_lines, true);
-        assert!(
-            prev_color.contains("\x1b[2m\n[… 6 characters omitted]\x1b[0m"),
-            "{prev_color:?}"
-        );
-        let prev_plain = preview_text(&"a".repeat(320), false);
-        assert!(
-            prev_plain.ends_with("\n[… 20 characters omitted]"),
-            "{prev_plain:?}"
-        );
-
-        // 5. toolResult error (red, not truncated).
+        // toolResult error (red, not truncated).
         let long_err = "line1\nline2\nline3\nline4\nline5";
         let tr_err = json!({
             "type": "message",
@@ -2132,7 +2159,7 @@ mod tests {
             Some("\x1b[1;31m[result bash: ERROR]\x1b[0m\nline1\nline2\nline3\nline4\nline5")
         );
 
-        // 6. bashExecution success (truncated) and failure (full).
+        // bashExecution success (truncated) and failure (full).
         let bash_ok = json!({
             "type": "message",
             "message": {
@@ -2161,9 +2188,10 @@ mod tests {
             bash_fail_out,
             "\x1b[1;31m[bash: ERROR, exit 2]\x1b[0m false\na\nb\nc\nd"
         );
+    }
 
-        // 7. custom message role & top-level compaction, branch_summary, model_change,
-        //    thinking_level_change, custom_message (including single-line timestamp append).
+    #[test]
+    fn render_entry_custom_compaction_branch_model_and_thinking_level() {
         let hidden_custom = json!({
             "type": "message",
             "message": {"role": "custom", "customType": "ext", "display": false, "content": "nope"}
@@ -2232,7 +2260,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_header_activity_tracker_and_follow_wait_edge_cases() {
+    fn validate_header_and_json_helper_edge_cases() {
         let tmp = TempDir::new().unwrap();
         let wt = tmp.path().join("wt");
         fs::create_dir(&wt).unwrap();
@@ -2268,9 +2296,11 @@ mod tests {
         assert!(parse_timestamp(Some(&json!(1_700_000_000_500.5))).is_some());
         assert_eq!(parse_timestamp(Some(&json!(0.0))), None);
         assert_eq!(parse_timestamp(Some(&json!(true))), None);
+    }
 
-        // ActivityTracker additional event types, fallback tool completion, negative timestamp,
-        // truncation, and replacement.
+    #[test]
+    fn activity_tracker_extra_events_fallback_completion_and_file_mutations() {
+        let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("act-extra.jsonl");
         fs::write(
             &path,
@@ -2427,6 +2457,13 @@ mod tests {
             tracker.poll(119).unwrap_err(),
             "saved Pi session was replaced"
         );
+    }
+
+    #[test]
+    fn follow_wait_backoff_and_tail_session_file_follow_poll() {
+        let tmp = TempDir::new().unwrap();
+        let wt = tmp.path().join("wt");
+        fs::create_dir(&wt).unwrap();
 
         // next_follow_wait backoff & cap.
         assert_eq!(

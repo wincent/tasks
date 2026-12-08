@@ -1,14 +1,14 @@
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
 
-use crate::common::{PtyOptions, PtySize, make_fifo, open_pty, pty_stdio_all, spawn_fifo_writer};
+use crate::common::{make_fifo, spawn_fifo_writer};
 use crate::fixtures::{
-    CliOpts, TASKS_BIN, clean_env, init_tasks_repo, init_tasks_repo_with, invoke_cli_with,
-    isolated_cmd, run_git, tasks_cmd, test_sig_env, wait_until, write_executable,
+    PtyRunConfig, TASKS_BIN, clean_env, init_tasks_repo, init_tasks_repo_with, invoke_cli,
+    invoke_cli_stdin, isolated_cmd, run_git, run_tasks_pty_combined,
+    run_tasks_stdout_pty as run_stdout_pty_with, run_tasks_ui_pty as run_ui_pty_with, test_sig_env,
+    wait_until, write_executable,
 };
 use tempfile::TempDir;
 
@@ -16,22 +16,6 @@ fn setup_repo() -> (TempDir, PathBuf) {
     let tmp = TempDir::new().unwrap();
     let (root, _home) = init_tasks_repo(&tmp, "EXAMPLE");
     (tmp, root)
-}
-
-fn run_tasks_piped(
-    cwd: &Path,
-    home: &Path,
-    args: &[&str],
-    stdin_bytes: Option<&[u8]>,
-) -> (i32, String, String) {
-    invoke_cli_with(
-        cwd,
-        args,
-        CliOpts {
-            stdin_data: stdin_bytes,
-            ..CliOpts::piped(home)
-        },
-    )
 }
 
 /// Run `tasks` with stdin and stderr attached to a real PTY and stdout piped
@@ -43,126 +27,57 @@ fn run_tasks_ui_pty(
     extra_env: &[(&str, &str)],
     remove_identity: bool,
 ) -> (i32, String, String) {
-    let (mut master_file, slave_in) = open_pty(PtyOptions {
-        size: Some(PtySize {
+    const IDENTITY_VARS: &[&str] = &[
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+        "EMAIL",
+    ];
+    run_ui_pty_with(
+        cwd,
+        home,
+        args,
+        PtyRunConfig {
             rows: 40,
             cols: 120,
-        }),
-        disable_onlcr: false,
-    });
-    let slave_err = slave_in.try_clone().unwrap();
-
-    let mut cmd = tasks_cmd(cwd, home);
-    cmd.env_remove("VISUAL")
-        .env_remove("EDITOR")
-        .stdin(Stdio::from(slave_in))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::from(slave_err))
-        .args(args);
-    if remove_identity {
-        cmd.env_remove("GIT_AUTHOR_NAME")
-            .env_remove("GIT_AUTHOR_EMAIL")
-            .env_remove("GIT_COMMITTER_NAME")
-            .env_remove("GIT_COMMITTER_EMAIL")
-            .env_remove("EMAIL");
-    }
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-
-    let mut child = cmd.spawn().expect("spawn tasks");
-    drop(cmd);
-
-    let mut stdout_pipe = child.stdout.take().unwrap();
-    let stdout_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-    let stderr_thread = thread::spawn(move || {
-        let mut out = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            match master_file.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => out.extend_from_slice(&chunk[..n]),
-                Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => panic!("read pty master failed: {e}"),
-            }
-        }
-        String::from_utf8_lossy(&out).replace("\r\n", "\n")
-    });
-
-    let status = child.wait().expect("wait tasks");
-    let stdout = stdout_thread.join().unwrap();
-    let stderr = stderr_thread.join().unwrap();
-    (status.code().unwrap_or(-1), stdout, stderr)
+            disable_onlcr: false,
+            term: None,
+            extra_env,
+            remove_env: if remove_identity { IDENTITY_VARS } else { &[] },
+        },
+    )
 }
 
-/// Run `tasks` with stdout attached to a real PTY and stderr piped.
+/// Run `tasks` with stdout attached to a real PTY (`TERM=dumb`) and stderr piped.
 fn run_tasks_stdout_pty(
     cwd: &Path,
     home: &Path,
     args: &[&str],
     extra_env: &[(&str, &str)],
 ) -> (i32, String, String) {
-    let (mut master_file, slave_out) = open_pty(PtyOptions {
-        size: Some(PtySize {
+    run_stdout_pty_with(
+        cwd,
+        home,
+        args,
+        PtyRunConfig {
             rows: 40,
             cols: 120,
-        }),
-        disable_onlcr: false,
-    });
-
-    let mut cmd = tasks_cmd(cwd, home);
-    cmd.env("TERM", "dumb")
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(slave_out))
-        .stderr(Stdio::piped())
-        .args(args);
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-
-    let mut child = cmd.spawn().expect("spawn tasks");
-    drop(cmd);
-
-    let mut stderr_pipe = child.stderr.take().unwrap();
-    let stderr_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-    let stdout_thread = thread::spawn(move || {
-        let mut out = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            match master_file.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => out.extend_from_slice(&chunk[..n]),
-                Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => panic!("read pty master failed: {e}"),
-            }
-        }
-        String::from_utf8_lossy(&out).replace("\r\n", "\n")
-    });
-
-    let status = child.wait().expect("wait tasks");
-    let stdout = stdout_thread.join().unwrap();
-    let stderr = stderr_thread.join().unwrap();
-    (status.code().unwrap_or(-1), stdout, stderr)
+            disable_onlcr: false,
+            term: Some("dumb"),
+            extra_env,
+            remove_env: &[],
+        },
+    )
 }
 
 #[test]
-fn test_empty_body_rejection_and_fifo_body_file_across_commands() {
+fn empty_body_rejection_and_fifo_body_file_across_commands() {
     let (tmp, root) = setup_repo();
     let home = tmp.path();
 
     // Seed task 1 so comment/close/edit have a target.
-    let (code, _, err) =
-        run_tasks_piped(&root, home, &["create", "Seed", "--body", "Initial"], None);
+    let (code, _, err) = invoke_cli(&root, home, &["create", "Seed", "--body", "Initial"]);
     assert_eq!(code, 0, "{err}");
 
     let empty_file = home.join("empty.txt");
@@ -188,7 +103,10 @@ fn test_empty_body_rejection_and_fifo_body_file_across_commands() {
         ] {
             let mut argv = cmd_prefix.clone();
             argv.extend(extra);
-            let (code, out, err) = run_tasks_piped(&root, home, &argv, stdin_data);
+            let (code, out, err) = match stdin_data {
+                Some(bytes) => invoke_cli_stdin(&root, home, &argv, bytes),
+                None => invoke_cli(&root, home, &argv),
+            };
             assert_eq!(code, 1, "argv={argv:?} out={out:?} err={err:?}");
             assert_eq!(err, "tasks: task text must not be empty\n", "argv={argv:?}");
             assert!(out.is_empty(), "argv={argv:?} out={out:?}");
@@ -200,24 +118,22 @@ fn test_empty_body_rejection_and_fifo_body_file_across_commands() {
         let fifo = home.join(format!("note-{idx}.fifo"));
         make_fifo(&fifo);
         let writer = spawn_fifo_writer(&fifo, format!("FIFO {op} note\n"));
-        let (code, _, err) = run_tasks_piped(
+        let (code, _, err) = invoke_cli(
             &root,
             home,
             &[op, "1", "--body-file", fifo.to_str().unwrap()],
-            None,
         );
         writer.finish().unwrap();
         assert_eq!(code, 0, "fifo {op} failed: {err}");
     }
-    let (code, shown, _) = run_tasks_piped(&root, home, &["show", "1", "--raw"], None);
+    let (code, shown, _) = invoke_cli(&root, home, &["show", "1", "--raw"]);
     assert_eq!(code, 0);
     assert!(shown.contains("FIFO comment note"), "{shown}");
     assert!(shown.contains("FIFO close note"), "{shown}");
     assert!(shown.contains("Status: closed"), "{shown}");
 
     // Process substitution <(cmd) succeeds for comment on a fresh task.
-    let (code, _, err) =
-        run_tasks_piped(&root, home, &["create", "ProcSub", "--body", "Base"], None);
+    let (code, _, err) = invoke_cli(&root, home, &["create", "ProcSub", "--body", "Base"]);
     assert_eq!(code, 0, "{err}");
     let ps_out = isolated_cmd("bash", &root, home)
         .args([
@@ -234,13 +150,13 @@ fn test_empty_body_rejection_and_fifo_body_file_across_commands() {
         "stderr: {}",
         String::from_utf8_lossy(&ps_out.stderr)
     );
-    let (code, shown2, _) = run_tasks_piped(&root, home, &["show", "2", "--raw"], None);
+    let (code, shown2, _) = invoke_cli(&root, home, &["show", "2", "--raw"]);
     assert_eq!(code, 0);
     assert!(shown2.contains("From proc sub"), "{shown2}");
 }
 
 #[test]
-fn test_interactive_editor_stdout_to_stderr_and_state_dir_draft_paths() {
+fn interactive_editor_stdout_to_stderr_and_state_dir_draft_paths() {
     let (tmp, root) = setup_repo();
     let home = tmp.path();
     let state_dir = fs::canonicalize(&root).unwrap().join(".git/tasks");
@@ -398,12 +314,11 @@ printf '%s' "$TEST_NEW_CONTENT" > "$draft"
 }
 
 #[test]
-fn test_preflights_before_editor_and_spawn_and_nonzero_exit_handling() {
+fn preflights_before_editor_and_spawn_and_nonzero_exit_handling() {
     let (tmp, root) = setup_repo();
     let home = tmp.path();
     let state_dir = root.join(".git/tasks");
-    let (code, out, err) =
-        run_tasks_piped(&root, home, &["create", "Target", "--body", "Orig"], None);
+    let (code, out, err) = invoke_cli(&root, home, &["create", "Target", "--body", "Orig"]);
     assert_eq!(code, 0, "{err}");
     let task_path = PathBuf::from(out.trim());
 
@@ -596,15 +511,10 @@ echo ran > "$TEST_MARKER"
 }
 
 #[test]
-fn test_draft_retention_on_post_editor_failures() {
+fn draft_retention_on_post_editor_failures() {
     let (tmp, root) = setup_repo();
     let home = tmp.path();
-    let (code, out, err) = run_tasks_piped(
-        &root,
-        home,
-        &["create", "Retain target", "--body", "Orig"],
-        None,
-    );
+    let (code, out, err) = invoke_cli(&root, home, &["create", "Retain target", "--body", "Orig"]);
     assert_eq!(code, 0, "{err}");
     let task_path = PathBuf::from(out.trim());
 
@@ -757,17 +667,12 @@ printf 'Body whose commit will fail signing\n' > "$1"
 }
 
 #[test]
-fn test_comment_close_edit_lock_scoping_and_concurrent_merge() {
+fn comment_close_and_edit_task_lock_scoping() {
     let (tmp, root) = setup_repo();
     let home = tmp.path();
     let state_dir = root.join(".git/tasks");
 
-    let (code, _, err) = run_tasks_piped(
-        &root,
-        home,
-        &["create", "Lock test", "--body", "Orig"],
-        None,
-    );
+    let (code, _, err) = invoke_cli(&root, home, &["create", "Lock test", "--body", "Orig"]);
     assert_eq!(code, 0, "{err}");
 
     let comment_editor = home.join("comment-concurrent.sh");
@@ -782,18 +687,13 @@ printf 'Interactive comment body\n' > "$1"
         ),
     );
 
-    // 1. While task lock is held:
+    // While task lock is held:
     // - `comment` (both non-interactive and interactive) MUST succeed!
     // - `close` MUST fail BEFORE launching editor!
     // - `edit` body-only MUST succeed, while rename / Topic: change MUST fail!
-    let lock = tasks::cli::workflow::acquire_task_lock(&state_dir, "EXAMPLE", 1).unwrap();
+    let _lock = tasks::cli::workflow::acquire_task_lock(&state_dir, "EXAMPLE", 1).unwrap();
 
-    let (code, _, err) = run_tasks_piped(
-        &root,
-        home,
-        &["comment", "1", "--body", "While locked"],
-        None,
-    );
+    let (code, _, err) = invoke_cli(&root, home, &["comment", "1", "--body", "While locked"]);
     assert_eq!(code, 0, "comment should ignore task lock: {err}");
 
     let (code, _, stderr) = run_tasks_ui_pty(
@@ -804,7 +704,7 @@ printf 'Interactive comment body\n' > "$1"
         false,
     );
     assert_eq!(code, 0, "interactive comment while locked failed: {stderr}");
-    let (code, shown, _) = run_tasks_piped(&root, home, &["show", "1", "--raw"], None);
+    let (code, shown, _) = invoke_cli(&root, home, &["show", "1", "--raw"]);
     assert_eq!(code, 0);
     assert!(shown.contains("While locked"), "{shown}");
     assert!(
@@ -837,18 +737,16 @@ printf 'Interactive comment body\n' > "$1"
     );
 
     // Non-interactive body-only edit succeeds while locked; rename fails!
-    let (code, _, err) = run_tasks_piped(
+    let (code, _, err) = invoke_cli(
         &root,
         home,
         &["edit", "1", "--body", "Updated while locked"],
-        None,
     );
     assert_eq!(code, 0, "body-only edit should succeed while locked: {err}");
-    let (code, _, err) = run_tasks_piped(
+    let (code, _, err) = invoke_cli(
         &root,
         home,
         &["edit", "1", "--title", "Renamed while locked"],
-        None,
     );
     assert_eq!(code, 1);
     assert!(err.contains("already has a running agent"), "err={err:?}");
@@ -896,10 +794,21 @@ awk '{ print; if ($0 == "Status: open") print "Topic: feat/locked" }' "$1" > "$1
         stderr.contains("Task edit was not completed; draft retained at "),
         "stderr={stderr:?}"
     );
+}
 
-    drop(lock);
+#[test]
+fn close_editor_releases_lock_during_edit_and_preserves_concurrent_comment() {
+    let (tmp, root) = setup_repo();
+    let home = tmp.path();
+    let state_dir = root.join(".git/tasks");
 
-    // 2. Unlocked `close` editor:
+    let (code, _, err) = invoke_cli(
+        &root,
+        home,
+        &["create", "Close lock test", "--body", "Orig"],
+    );
+    assert_eq!(code, 0, "{err}");
+
     // (a) Does NOT hold the task lock while the editor is open; if another holder
     //     acquires it before the editor exits, `close` fails post-editor and retains draft.
     let close_ready = home.join("close-ready");
@@ -975,7 +884,7 @@ printf 'Closing note from editor\n' > "$1"
         false,
     );
     assert_eq!(code, 0, "close failed: {stderr}");
-    let (code, shown, _) = run_tasks_piped(&root, home, &["show", "1", "--raw"], None);
+    let (code, shown, _) = invoke_cli(&root, home, &["show", "1", "--raw"]);
     assert_eq!(code, 0);
     assert!(shown.contains("Status: closed"), "{shown}");
     assert!(shown.contains("Concurrent during close editor"), "{shown}");
@@ -983,23 +892,18 @@ printf 'Closing note from editor\n' > "$1"
 }
 
 #[test]
-fn test_archived_rejection_and_conflict_marker_revalidation() {
+fn archived_rejection_and_conflict_marker_revalidation() {
     let (tmp, root) = setup_repo();
     let home = tmp.path();
 
-    let (code, _, err) = run_tasks_piped(
-        &root,
-        home,
-        &["create", "Archive target", "--body", "Orig"],
-        None,
-    );
+    let (code, _, err) = invoke_cli(&root, home, &["create", "Archive target", "--body", "Orig"]);
     assert_eq!(code, 0, "{err}");
     let art = home.join("evidence.txt");
     fs::write(&art, "data\n").unwrap();
-    let (code, _, err) = run_tasks_piped(&root, home, &["store", "1", art.to_str().unwrap()], None);
+    let (code, _, err) = invoke_cli(&root, home, &["store", "1", art.to_str().unwrap()]);
     assert_eq!(code, 0, "{err}");
 
-    let (code, _, err) = run_tasks_piped(&root, home, &["archive", "1"], None);
+    let (code, _, err) = invoke_cli(&root, home, &["archive", "1"]);
     assert_eq!(code, 0, "{err}");
 
     let want_archived = "EXAMPLE-1 is archived; run 'tasks unarchive EXAMPLE-1' first";
@@ -1014,7 +918,7 @@ fn test_archived_rejection_and_conflict_marker_revalidation() {
         vec!["close", "1", "--body", "Nope"],
         vec!["store", "1", art2.to_str().unwrap()],
     ] {
-        let (code, _, err) = run_tasks_piped(&root, home, &args, None);
+        let (code, _, err) = invoke_cli(&root, home, &args);
         assert_eq!(code, 1, "args={args:?} err={err:?}");
         assert!(err.contains(want_archived), "args={args:?} err={err:?}");
     }
@@ -1043,19 +947,19 @@ fn test_archived_rejection_and_conflict_marker_revalidation() {
     }
 
     // Read-only `store 1` STILL works on archived tasks!
-    let (code, out, err) = run_tasks_piped(&root, home, &["store", "1"], None);
+    let (code, out, err) = invoke_cli(&root, home, &["store", "1"]);
     assert_eq!(code, 0, "read-only store on archived task failed: {err}");
     assert_eq!(out, "tasks/storage/EXAMPLE-1/evidence.txt\n");
 
     // Unarchive and test conflict-marker re-validation in comment and close.
-    let (code, _, err) = run_tasks_piped(&root, home, &["unarchive", "1"], None);
+    let (code, _, err) = invoke_cli(&root, home, &["unarchive", "1"]);
     assert_eq!(code, 0, "{err}");
 
     let unfenced = "Before\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> incoming\nAfter";
     let fenced = "Example:\n```diff\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> incoming\n```";
 
     for op in ["comment", "close"] {
-        let (code, _, err) = run_tasks_piped(&root, home, &[op, "1", "--body", unfenced], None);
+        let (code, _, err) = invoke_cli(&root, home, &[op, "1", "--body", unfenced]);
         assert_eq!(code, 1, "{op} should reject unfenced conflict markers");
         assert!(
             err.contains("unresolved merge conflict markers"),
@@ -1088,15 +992,15 @@ fn test_archived_rejection_and_conflict_marker_revalidation() {
 
     // Fenced conflict markers succeed in comment and close.
     for op in ["comment", "close"] {
-        let (code, _, err) = run_tasks_piped(&root, home, &[op, "1", "--body", fenced], None);
+        let (code, _, err) = invoke_cli(&root, home, &[op, "1", "--body", fenced]);
         assert_eq!(code, 0, "{op} should allow fenced conflict markers: {err}");
     }
-    let (code, _, err) = run_tasks_piped(&root, home, &["check"], None);
+    let (code, _, err) = invoke_cli(&root, home, &["check"]);
     assert_eq!(code, 0, "tasks check failed after fenced markers: {err}");
 }
 
 #[test]
-fn test_edit_self_heal_reserved_topic_and_noop_dirty_check() {
+fn edit_self_heal_reserved_topic_and_noop_dirty_check() {
     let (tmp, root) = setup_repo();
     let home = tmp.path();
     let tasks_dir = root.join("tasks");
@@ -1111,12 +1015,11 @@ fn test_edit_self_heal_reserved_topic_and_noop_dirty_check() {
     run_git(&tasks_dir, &["add", "EXAMPLE-1 Old name.md"]);
     run_git(&tasks_dir, &["commit", "-m", "seed mismatch 1"]);
 
-    let (code, _, err) = run_tasks_piped(&root, home, &["check"], None);
+    let (code, _, err) = invoke_cli(&root, home, &["check"]);
     assert_eq!(code, 1);
     assert!(err.contains("does not match filename"), "err={err:?}");
 
-    let (code, out, err) =
-        run_tasks_piped(&root, home, &["edit", "1", "--title", "New/name"], None);
+    let (code, out, err) = invoke_cli(&root, home, &["edit", "1", "--title", "New/name"]);
     assert_eq!(code, 0, "self-heal rename failed: {err}");
     assert!(
         out.trim().ends_with("EXAMPLE-1 New\u{2215}name.md"),
@@ -1134,12 +1037,7 @@ fn test_edit_self_heal_reserved_topic_and_noop_dirty_check() {
     run_git(&tasks_dir, &["add", "EXAMPLE-2 Keep filename.md"]);
     run_git(&tasks_dir, &["commit", "-m", "seed mismatch 2"]);
 
-    let (code, out, err) = run_tasks_piped(
-        &root,
-        home,
-        &["edit", "2", "--title", "Keep filename"],
-        None,
-    );
+    let (code, out, err) = invoke_cli(&root, home, &["edit", "2", "--title", "Keep filename"]);
     assert_eq!(code, 0, "self-heal heading failed: {err}");
     assert!(
         out.trim().ends_with("EXAMPLE-2 Keep filename.md"),
@@ -1177,7 +1075,7 @@ sed 's/Original\./Repaired./' "$1" > "$1.tmp" && mv "$1.tmp" "$1"
         "out={out:?}"
     );
     assert!(!path3.exists());
-    let (code, _, err) = run_tasks_piped(&root, home, &["check"], None);
+    let (code, _, err) = invoke_cli(&root, home, &["check"]);
     assert_eq!(code, 0, "tasks check failed after self-heal: {err}");
 
     // 3. Reserved `Topic: task/...` (case-insensitive) rejected in both non-interactive and interactive edit.
@@ -1190,7 +1088,7 @@ sed 's/Original\./Repaired./' "$1" > "$1.tmp" && mv "$1.tmp" "$1"
     run_git(&tasks_dir, &["add", "EXAMPLE-4 Bad topic.md"]);
     run_git(&tasks_dir, &["commit", "-m", "seed reserved topic"]);
 
-    let (code, _, err) = run_tasks_piped(&root, home, &["edit", "4", "--body", "New body"], None);
+    let (code, _, err) = invoke_cli(&root, home, &["edit", "4", "--body", "New body"]);
     assert_eq!(code, 1);
     assert!(err.contains("reserved task/"), "err={err:?}");
 
@@ -1218,12 +1116,7 @@ awk '{ print; if ($0 == "Status: open") print "Topic: Task/Sneaky" }' "$1" > "$1
     // 4. No-op (`Unchanged`) edit checks dirty `tasks/` worktree before returning early.
     let orig2 = fs::read_to_string(&path2).unwrap();
     fs::write(&path2, format!("{orig2}\nmanual uncommitted change\n")).unwrap();
-    let (code, _, err) = run_tasks_piped(
-        &root,
-        home,
-        &["edit", "2", "--title", "Keep filename"],
-        None,
-    );
+    let (code, _, err) = invoke_cli(&root, home, &["edit", "2", "--title", "Keep filename"]);
     assert_eq!(code, 1, "no-op edit should fail on dirty tasks worktree");
     assert!(
         err.contains("uncommitted changes"),
@@ -1232,15 +1125,10 @@ awk '{ print; if ($0 == "Status: open") print "Topic: Task/Sneaky" }' "$1" > "$1
 }
 
 #[test]
-fn test_store_symlinks_large_file_preopen_collision_and_tty_sanitization() {
+fn store_symlinks_large_file_preopen_collision_and_tty_sanitization() {
     let (tmp, root) = setup_repo();
     let home = tmp.path();
-    let (code, _, err) = run_tasks_piped(
-        &root,
-        home,
-        &["create", "Artifacts", "--body", "Evidence"],
-        None,
-    );
+    let (code, _, err) = invoke_cli(&root, home, &["create", "Artifacts", "--body", "Evidence"]);
     assert_eq!(code, 0, "{err}");
 
     // 1. Symlink (regular target), dangling symlink, directory, and FIFO rejected.
@@ -1257,7 +1145,7 @@ fn test_store_symlinks_large_file_preopen_collision_and_tty_sanitization() {
 
     for bad in [&symlink, &dangling, &dir, &fifo] {
         let raw = bad.to_str().unwrap();
-        let (code, out, err) = run_tasks_piped(&root, home, &["store", "1", raw], None);
+        let (code, out, err) = invoke_cli(&root, home, &["store", "1", raw]);
         assert_eq!(code, 1, "bad={raw} out={out:?} err={err:?}");
         assert_eq!(
             err,
@@ -1268,21 +1156,19 @@ fn test_store_symlinks_large_file_preopen_collision_and_tty_sanitization() {
     // 2. Regular file > 16 MiB (17 MiB) succeeds!
     let big = home.join("large-17m.bin");
     fs::write(&big, vec![0x5Au8; 17 << 20]).unwrap();
-    let (code, out, err) =
-        run_tasks_piped(&root, home, &["store", "1", big.to_str().unwrap()], None);
+    let (code, out, err) = invoke_cli(&root, home, &["store", "1", big.to_str().unwrap()]);
     assert_eq!(code, 0, ">16 MiB store failed: {err}");
     assert_eq!(out, "tasks/storage/EXAMPLE-1/large-17m.bin\n");
 
     // Store one more file so we can verify multi-artifact collision reporting.
     let alpha = home.join("alpha.txt");
     fs::write(&alpha, "alpha\n").unwrap();
-    let (code, _, err) =
-        run_tasks_piped(&root, home, &["store", "1", alpha.to_str().unwrap()], None);
+    let (code, _, err) = invoke_cli(&root, home, &["store", "1", alpha.to_str().unwrap()]);
     assert_eq!(code, 0, "{err}");
 
     // 3. Pre-open collision report: NONE of these input paths exist on disk, yet
     // collisions are checked across the whole batch BEFORE opening any file!
-    let (code, out, err) = run_tasks_piped(
+    let (code, out, err) = invoke_cli(
         &root,
         home,
         &[
@@ -1294,7 +1180,6 @@ fn test_store_symlinks_large_file_preopen_collision_and_tty_sanitization() {
             "non-colliding-missing-file",
             "other/large-17m.bin",
         ],
-        None,
     );
     assert_eq!(code, 1);
     assert!(out.is_empty(), "out={out:?}");
@@ -1342,7 +1227,7 @@ fn test_store_symlinks_large_file_preopen_collision_and_tty_sanitization() {
     );
 
     // Piped listing preserves raw bytes.
-    let (code, piped_list, _) = run_tasks_piped(&root, home, &["store", "1"], None);
+    let (code, piped_list, _) = invoke_cli(&root, home, &["store", "1"]);
     assert_eq!(code, 0);
     assert!(piped_list.contains(dirty_name), "piped_list={piped_list:?}");
 
@@ -1379,7 +1264,7 @@ fn test_store_symlinks_large_file_preopen_collision_and_tty_sanitization() {
     let sig_env = test_sig_env();
     tasks::store::TaskStore::init(&opened, &d_env, "CTRL", None, &sig_env, true).unwrap();
     drop(opened);
-    let (code, _, err) = run_tasks_piped(&ctrl_repo, home, &["create", "T", "--body", "B"], None);
+    let (code, _, err) = invoke_cli(&ctrl_repo, home, &["create", "T", "--body", "B"]);
     assert_eq!(code, 0, "{err}");
     // Create a linked worktree outside `ctrl_repo` so the relative path from the
     // linked worktree to `ctrl_repo/tasks/storage/CTRL-1/saved.txt` contains
@@ -1428,31 +1313,19 @@ printf 'Edited body from test\n' > "$draft"
     );
 
     // Open a PTY so `tasks create` runs interactive `edit_in_editor`.
-    let (mut master, slave) = open_pty(PtyOptions::default());
-    let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
-
-    let mut child = tasks_cmd(&repo_dir, tmp.path())
-        .env("VISUAL", fake_editor.as_os_str())
-        .env_remove("EDITOR")
-        .args(["create", "Editor permissions check"])
-        .stdin(slave_in)
-        .stdout(slave_out)
-        .stderr(slave_err)
-        .spawn()
-        .expect("spawn tasks create");
-
-    let reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = master.read_to_end(&mut buf);
-        buf
-    });
-    let status = child.wait().expect("wait tasks create");
-    let output = reader.join().unwrap();
-    assert!(
-        status.success(),
-        "tasks create failed: {}",
-        String::from_utf8_lossy(&output)
+    let (code, output) = run_tasks_pty_combined(
+        &repo_dir,
+        tmp.path(),
+        &["create", "Editor permissions check"],
+        PtyRunConfig {
+            disable_onlcr: false,
+            term: None,
+            extra_env: &[("VISUAL", fake_editor.to_str().unwrap())],
+            remove_env: &[],
+            ..PtyRunConfig::default()
+        },
     );
+    assert_eq!(code, 0, "tasks create failed: {output}");
 
     let recorded = fs::read_to_string(&record_file).unwrap();
     let trimmed = recorded.trim();

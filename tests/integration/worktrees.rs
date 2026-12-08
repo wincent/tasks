@@ -3,13 +3,13 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 
 use crate::fixtures::{
     clean_env, clean_env_minimal, commit_files, commit_tree_plumbing, create_task_record,
-    env_with_counted, init_git_repo, init_tasks_repo_with, open_default, run_git, snapshot_tree,
-    test_sig_env,
+    env_with_counted, init_git_repo, init_tasks_repo, init_tasks_repo_with, invoke_cli,
+    open_default, run_git, snapshot_tree, test_sig_env,
 };
 use gix::objs::tree::{Entry as TreeEntryObj, EntryKind};
 use gix::prelude::Write as ObjWrite;
 use tasks::cli::workflow::{
-    apply_cleanup, default_task_worktree_dir, ensure_task_worktree, find_task_worktree,
+    apply_cleanup, default_task_worktree_dir, ensure_task_worktree, find_task_worktree, merge_task,
     planned_worktree_parent, run_cleanup,
 };
 use tasks::cli::{CliContext, run_cli};
@@ -644,7 +644,7 @@ fn ensure_task_worktree_refuses_symlink_and_non_directory_parent() {
 }
 
 #[test]
-fn test_worktree_inventory_includes_locked_and_missing() {
+fn worktree_inventory_includes_locked_and_missing() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
@@ -683,7 +683,7 @@ fn test_worktree_inventory_includes_locked_and_missing() {
 }
 
 #[test]
-fn test_detached_worktree_uses_final_frozen_configuration() {
+fn detached_worktree_uses_final_frozen_configuration() {
     for mode in ["branch-transform", "branch-filter", "frozen-gitdir"] {
         let tmp = TempDir::new().unwrap();
         let repo_dir = tmp.path().join("repo");
@@ -774,7 +774,7 @@ fn test_detached_worktree_uses_final_frozen_configuration() {
 }
 
 #[test]
-fn test_detached_worktree_admission_is_read_only_and_preserves_collisions() {
+fn detached_worktree_admission_is_read_only_and_preserves_collisions() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
@@ -942,7 +942,7 @@ fn test_detached_worktree_admission_is_read_only_and_preserves_collisions() {
 }
 
 #[test]
-fn test_remove_worktree_protects_locked_dirty_ignored_flagged_and_midop() {
+fn remove_worktree_protects_locked_dirty_ignored_flagged_and_midop() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
@@ -1058,4 +1058,185 @@ fn test_remove_worktree_protects_locked_dirty_ignored_flagged_and_midop() {
     .unwrap();
     assert!(!wt_dir.exists());
     assert!(!repo_dir.join(".git/worktrees/wt-name").exists());
+}
+
+#[test]
+fn ensure_task_worktree_deferred_topic_creation_and_rerun_after_merge() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo(&tmp, "TOP");
+    let env = clean_env(&home);
+
+    // 1. Create a task targeting a not-yet-existing custom topic `feature/export`.
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        &[
+            "create",
+            "Export CSV",
+            "--topic",
+            "feature/export",
+            "--body",
+            "Deferred topic creation.",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    assert!(
+        reference_exact(&opened, "refs/heads/feature/export").is_err(),
+        "topic branch creation must be deferred until launch"
+    );
+
+    // Advance `main` AFTER task creation; deferred topic must start from latest `main`!
+    fs::write(repo_dir.join("main-v2.txt"), "v2\n").unwrap();
+    run_git(&repo_dir, &["add", "main-v2.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "advance main"]);
+    let main_v2 = run_git(&repo_dir, &["rev-parse", "refs/heads/main"])
+        .trim()
+        .to_owned();
+
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let mut store = TaskStore::open(&opened, &env).unwrap();
+    let task1 = store.read(1).unwrap();
+    let wt1 = ensure_task_worktree(&opened, &env, &store, &task1, None, &test_sig_env()).unwrap();
+    let topic_tip = run_git(&repo_dir, &["rev-parse", "refs/heads/feature/export"])
+        .trim()
+        .to_owned();
+    assert_eq!(
+        topic_tip, main_v2,
+        "deferred topic branch must be created at current default_target_branch"
+    );
+    let wt1_head = run_git(&wt1, &["rev-parse", "HEAD"]).trim().to_owned();
+    assert_eq!(wt1_head, main_v2);
+
+    // Commit work on task 1 and merge into `feature/export` (main stays unchanged).
+    fs::write(wt1.join("export.csv"), "a,b\n").unwrap();
+    run_git(&wt1, &["add", "export.csv"]);
+    run_git(&wt1, &["commit", "-m", "add export"]);
+    let first_commit = run_git(&wt1, &["rev-parse", "HEAD"]).trim().to_owned();
+    let wt1_open = open_fail_closed(&wt1, &env, &OpenHooks::default()).unwrap();
+    let first_branch = read_head(&wt1_open).unwrap().branch.unwrap();
+    let mut merge_out = Vec::new();
+    merge_task(
+        &opened,
+        &env,
+        &mut store,
+        1,
+        None,
+        &test_sig_env(),
+        &mut merge_out,
+    )
+    .unwrap();
+    assert!(!wt1.exists());
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/feature/export"]).trim(),
+        first_commit
+    );
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/main"]).trim(),
+        main_v2
+    );
+
+    // 2. Advance `feature/export` with another commit, then rerun task 1 (auto-worktree):
+    // must start at the current `feature/export` tip, not the stale merged branch tip!
+    let topic_wt = tmp.path().join("topic-wt");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            topic_wt.to_str().unwrap(),
+            "feature/export",
+        ],
+    );
+    fs::write(topic_wt.join("meanwhile.txt"), "topic moved\n").unwrap();
+    run_git(&topic_wt, &["add", "meanwhile.txt"]);
+    run_git(&topic_wt, &["commit", "-m", "advance topic"]);
+    let topic_v2 = run_git(&topic_wt, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    let opened2 = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store2 = TaskStore::open(&opened2, &env).unwrap();
+    let task1_refreshed = store2.read(1).unwrap();
+    let wt1_rerun = ensure_task_worktree(
+        &opened2,
+        &env,
+        &store2,
+        &task1_refreshed,
+        None,
+        &test_sig_env(),
+    )
+    .unwrap();
+    assert_eq!(
+        run_git(&wt1_rerun, &["rev-parse", "HEAD"]).trim(),
+        topic_v2,
+        "rerun after merge must start at current destination tip"
+    );
+    // Old merged branch stays intact.
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", &first_branch]).trim(),
+        first_commit
+    );
+    run_git(
+        &repo_dir,
+        &["worktree", "remove", wt1_rerun.to_str().unwrap()],
+    );
+
+    // 3. Rerun with custom `--worktree` when unsuffixed `refs/heads/task/top-2` exists at an
+    // already-merged commit: resets `refs/heads/task/top-2` to current `main` tip!
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        &["create", "Custom wt rerun", "--body", "Body"],
+    );
+    assert_eq!(code, 0, "{err}");
+    let main_v1 = run_git(&repo_dir, &["rev-parse", "main~1"])
+        .trim()
+        .to_owned();
+    run_git(&repo_dir, &["branch", "task/top-2", &main_v1]);
+    let custom_wt = tmp.path().join("custom-top-2");
+    let opened3 = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store3 = TaskStore::open(&opened3, &env).unwrap();
+    let task2 = store3.read(2).unwrap();
+    let wt2 = ensure_task_worktree(
+        &opened3,
+        &env,
+        &store3,
+        &task2,
+        Some(&custom_wt),
+        &test_sig_env(),
+    )
+    .unwrap();
+    assert_eq!(wt2, custom_wt);
+    assert_eq!(
+        run_git(&custom_wt, &["rev-parse", "HEAD"]).trim(),
+        main_v2,
+        "custom worktree rerun must reset merged task branch to current target tip"
+    );
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/task/top-2"]).trim(),
+        main_v2
+    );
+
+    // 4. Deleting a recorded topic after task 1 already ran must NOT recreate it from `main`.
+    run_git(
+        &repo_dir,
+        &["worktree", "remove", topic_wt.to_str().unwrap()],
+    );
+    run_git(&repo_dir, &["branch", "-D", "feature/export"]);
+    let opened4 = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store4 = TaskStore::open(&opened4, &env).unwrap();
+    let err = ensure_task_worktree(
+        &opened4,
+        &env,
+        &store4,
+        &task1_refreshed,
+        None,
+        &test_sig_env(),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("recorded topic") && err.contains("missing"),
+        "expected missing recorded topic refusal, got: {err}"
+    );
+    assert!(reference_exact(&opened4, "refs/heads/feature/export").is_err());
 }

@@ -1,24 +1,25 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::common::{PidGuard, PtyOptions, PtySize, open_pty, pid_alive, send_signal};
+use crate::common::{PidGuard, pid_alive, send_signal};
 use crate::fixtures::{
-    CliOpts, clean_env, init_tasks_repo, invoke_cli, invoke_cli_with, read_pid_file, run_git,
-    tasks_cmd, test_sig_env, write_executable,
+    CliOpts, PtyRunConfig, clean_env, init_tasks_repo, invoke_cli, invoke_cli_with, read_pid_file,
+    run_git, run_tasks_stdout_pty, tasks_cmd, test_sig_env, wait_until, write_executable,
 };
 
 use tasks::cli::workflow::{
-    TaskSessionRecord, checkout_use_lock_path, find_checkout, write_task_session,
+    TaskSessionRecord, apply_cleanup, checkout_use_lock_path, ensure_task_worktree, find_checkout,
+    run_cleanup, task_lock_path, write_task_session,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::state::{LockError, StateLock, probe_any_lock_held, repo_state_dir};
 use tasks::store::TaskStore;
+use tasks::terminal::Presentation;
 use tempfile::TempDir;
 
 fn create_task(repo_dir: &Path, home: &Path, title: &str) {
@@ -41,7 +42,7 @@ fn run_tasks_bin(
 }
 
 #[test]
-fn test_primary_checkout_detection_and_bare_in_dot_git_parity() {
+fn primary_checkout_detection_and_bare_in_dot_git() {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo(&tmp, "EX");
     create_task(&repo_dir, &home, "Primary task");
@@ -198,10 +199,8 @@ fn test_primary_checkout_detection_and_bare_in_dot_git_parity() {
     assert_eq!(out.trim(), "../task-1");
 }
 
-#[test]
-fn test_ambiguous_checkouts_claim_disambiguation_switched_invalid_and_corrupt_head() {
-    let tmp = TempDir::new().unwrap();
-    let (repo_dir, home) = init_tasks_repo(&tmp, "AMB");
+fn setup_ambiguous_checkouts(tmp: &TempDir) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+    let (repo_dir, home) = init_tasks_repo(tmp, "AMB");
     create_task(&repo_dir, &home, "Ambiguous task");
     create_task(&repo_dir, &home, "Second task");
 
@@ -240,9 +239,19 @@ fn test_ambiguous_checkouts_claim_disambiguation_switched_invalid_and_corrupt_he
             wt_2.to_str().unwrap(),
         ],
     );
-    let wt_a = fs::canonicalize(&wt_a).unwrap();
-    let wt_b = fs::canonicalize(&wt_b).unwrap();
-    let wt_2 = fs::canonicalize(&wt_2).unwrap();
+    (
+        repo_dir,
+        home,
+        fs::canonicalize(&wt_a).unwrap(),
+        fs::canonicalize(&wt_b).unwrap(),
+        fs::canonicalize(&wt_2).unwrap(),
+    )
+}
+
+#[test]
+fn ambiguous_checkouts_and_claim_disambiguation() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home, wt_a, wt_b, _wt_2) = setup_ambiguous_checkouts(&tmp);
 
     // 1. Ambiguous without claim-1.json fails from primary.
     let (code, _, err) = invoke_cli(&repo_dir, &home, &["worktree", "1"]);
@@ -308,8 +317,28 @@ fn test_ambiguous_checkouts_claim_disambiguation_switched_invalid_and_corrupt_he
     let (code, out, err) = invoke_cli(&wt_a, &home, &["worktree", "1"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(out.trim(), ".");
+}
 
-    // 3. Switched saved checkout fails closed.
+#[test]
+fn saved_checkout_switched_and_corrupt_claim_fail_closed() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home, _wt_a, wt_b, _wt_2) = setup_ambiguous_checkouts(&tmp);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+    fs::create_dir_all(&state_dir).unwrap();
+    write_task_session(
+        &state_dir,
+        1,
+        &TaskSessionRecord {
+            worktree: wt_b.to_string_lossy().into_owned(),
+            branch: "refs/heads/task/amb-1-b".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Switched saved checkout fails closed.
     run_git(&wt_b, &["checkout", "--detach", "HEAD"]);
     let (code, _, err) = invoke_cli(&repo_dir, &home, &["worktree", "1"]);
     assert_eq!(code, 1);
@@ -350,8 +379,19 @@ fn test_ambiguous_checkouts_claim_disambiguation_switched_invalid_and_corrupt_he
         err.contains("invalid saved checkout or session in claim-1.json"),
         "relative session_file error: {err}"
     );
+}
 
-    // 4. Invalid saved checkout (missing `<wt_admin>/commondir`) fails closed.
+#[test]
+fn invalid_worktree_metadata_and_corrupt_head_fail_closed() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home, wt_a, wt_b, wt_2) = setup_ambiguous_checkouts(&tmp);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+    fs::create_dir_all(&state_dir).unwrap();
+    let claim1_path = state_dir.join("claim-1.json");
+
+    // 1. Invalid saved checkout (missing `<wt_admin>/commondir`) fails closed.
     write_task_session(
         &state_dir,
         1,
@@ -404,7 +444,7 @@ fn test_ambiguous_checkouts_claim_disambiguation_switched_invalid_and_corrupt_he
     // Restore valid `.git` file.
     fs::write(&dot_git_b, &saved_dot_git_b).unwrap();
 
-    // 5. Corrupt HEAD (non-branch ref) fails closed on scan, while selecting unrelated wt_a succeeds.
+    // 2. Corrupt HEAD (non-branch ref) fails closed on scan, while selecting unrelated wt_a succeeds.
     let wt_2_open = open_fail_closed(&wt_2, &env, &OpenHooks::default()).unwrap();
     let wt_2_head_path = wt_2_open.git_dir.join("HEAD");
     fs::write(&wt_2_head_path, b"ref: refs/tags/not-a-branch\n").unwrap();
@@ -451,7 +491,7 @@ fn test_ambiguous_checkouts_claim_disambiguation_switched_invalid_and_corrupt_he
 }
 
 #[test]
-fn test_worktree_relaxed_invalid_status_and_tty_sanitization() {
+fn worktree_relaxed_invalid_status_and_tty_sanitization() {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo(&tmp, "WT");
     create_task(&repo_dir, &home, "Control path task");
@@ -508,7 +548,7 @@ fn test_worktree_relaxed_invalid_status_and_tty_sanitization() {
 }
 
 #[test]
-fn test_sh_and_run_worktree_strict_validation() {
+fn sh_and_run_worktree_strict_validation() {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo(&tmp, "VAL");
     create_task(&repo_dir, &home, "Task one");
@@ -648,7 +688,7 @@ fn test_sh_and_run_worktree_strict_validation() {
 }
 
 #[test]
-fn test_sh_shared_lock_survives_sigkill_and_background_child() {
+fn sh_shared_lock_survives_sigkill_and_background_child() {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo(&tmp, "LCK");
     create_task(&repo_dir, &home, "Lock survival");
@@ -800,7 +840,7 @@ fn test_sh_shared_lock_survives_sigkill_and_background_child() {
 }
 
 #[test]
-fn test_sh_sigterm_forwarding_escalation_and_parent_wifsignaled() {
+fn sh_sigterm_forwarding_escalation_and_parent_wifsignaled() {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo(&tmp, "SIG");
     create_task(&repo_dir, &home, "Signal forwarding");
@@ -903,7 +943,7 @@ fn test_sh_sigterm_forwarding_escalation_and_parent_wifsignaled() {
 }
 
 #[test]
-fn test_sh_no_enoexec_sh_fallback_exit_127_and_posix_signal_names() {
+fn sh_no_enoexec_sh_fallback_exit_127_and_posix_signal_names() {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo(&tmp, "EXE");
     create_task(&repo_dir, &home, "Exec format and signals");
@@ -986,7 +1026,7 @@ fn test_sh_no_enoexec_sh_fallback_exit_127_and_posix_signal_names() {
 }
 
 #[test]
-fn test_worktree_real_pty_strips_ansi_and_bel() {
+fn worktree_real_pty_strips_ansi_and_bel() {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo(&tmp, "PWT");
     create_task(&repo_dir, &home, "PTY sanitize");
@@ -1006,40 +1046,164 @@ fn test_worktree_real_pty_strips_ansi_and_bel() {
         ],
     );
 
-    let (mut master, slave) = open_pty(PtyOptions {
-        size: Some(PtySize {
+    let (code, pty_out, stderr) = run_tasks_stdout_pty(
+        &repo_dir,
+        &home,
+        &["worktree", "1"],
+        PtyRunConfig {
             rows: 24,
             cols: 100,
-        }),
-        disable_onlcr: false,
-    });
-
-    let mut child = tasks_cmd(&repo_dir, &home)
-        .env("TASKS_TERMINAL_STATUS", "off")
-        .args(["worktree", "1"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(slave))
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-
-    let reader = thread::spawn(move || {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            match master.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => out.extend_from_slice(&buf[..n]),
-                Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-        String::from_utf8_lossy(&out).replace("\r\n", "\n")
-    });
-
-    let status = child.wait().unwrap();
-    let pty_out = reader.join().unwrap();
-    assert!(status.success(), "status={status:?}, out={pty_out:?}");
+            disable_onlcr: false,
+            term: None,
+            extra_env: &[("TASKS_TERMINAL_STATUS", "off")],
+            remove_env: &[],
+        },
+    );
+    assert_eq!(code, 0, "out={pty_out:?}, stderr={stderr:?}");
     assert_eq!(pty_out, ".agent-worktrees/pwt-1-green-bel\n");
+}
+
+#[test]
+fn sh_propagates_exit_codes_verbatim_and_holds_shared_checkout_use_lock() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo(&tmp, "SH");
+    let env = clean_env(&home);
+    create_task(&repo_dir, &home, "Shell task");
+
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+    let task1 = store.read(1).unwrap();
+    let _wt = ensure_task_worktree(&opened, &env, &store, &task1, None, &test_sig_env()).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+
+    // 1. Verbatim exit codes: non-zero exit (19), signal termination (128+SIGTERM), missing binary (127).
+    let (code, _, _) = invoke_cli(
+        &repo_dir,
+        &home,
+        &["sh", "1", "--", "/bin/sh", "-c", "exit 19"],
+    );
+    assert_eq!(code, 19);
+
+    let (code, _, _) = invoke_cli(
+        &repo_dir,
+        &home,
+        &["sh", "1", "--", "/bin/sh", "-c", "kill -TERM $$"],
+    );
+    assert_eq!(code, 128 + libc::SIGTERM);
+
+    let (code, _, _) = invoke_cli(
+        &repo_dir,
+        &home,
+        &["sh", "1", "--", "./definitely-missing-executable-xyz"],
+    );
+    assert_eq!(code, 127);
+
+    // 2. `tasks sh` works while `sh-1.lock` is held by an agent.
+    let task_lock = StateLock::try_exclusive(&task_lock_path(&state_dir, "SH", 1)).unwrap();
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        &["sh", "1", "--", "/bin/sh", "-c", "exit 0"],
+    );
+    assert_eq!(code, 0, "tasks sh should ignore sh-1.lock: {err}");
+    drop(task_lock);
+
+    // 3. `tasks sh` fails while exclusive `checkout-use-sh-1.lock` is held (cleanup in progress).
+    // Poll briefly so a concurrent sibling test's `fork()`->`execve()` window closes
+    // its inherited `FD_CLOEXEC` copy of the lent shared lock from step 2.
+    let lease_path = checkout_use_lock_path(&state_dir, "SH-1");
+    let excl = StateLock::acquire_with_timeout(&lease_path, Duration::from_secs(2)).unwrap();
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        &["sh", "1", "--", "/bin/sh", "-c", "exit 0"],
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("checkout cleanup in progress"), "got: {err}");
+    drop(excl);
+
+    // 4. While `tasks sh` is running, a second `tasks sh` shares the lock AND `apply_cleanup` is blocked!
+    let ready_file = tmp.path().join("sh-ready");
+    let release_file = tmp.path().join("sh-release");
+    let script = format!(
+        "touch '{}'; while [ ! -f '{}' ]; do sleep 0.02; done",
+        ready_file.display(),
+        release_file.display()
+    );
+    let repo_clone = repo_dir.clone();
+    let home_clone = home.clone();
+    let handle = std::thread::spawn(move || {
+        invoke_cli(
+            &repo_clone,
+            &home_clone,
+            &["sh", "1", "--", "/bin/sh", "-c", &script],
+        )
+    });
+
+    wait_until(
+        Duration::from_secs(5),
+        "background tasks sh to start",
+        || ready_file.exists(),
+    );
+
+    // Concurrent `tasks sh` succeeds (shared lock).
+    let (code2, _, err2) = invoke_cli(
+        &repo_dir,
+        &home,
+        &["sh", "1", "--", "/bin/sh", "-c", "exit 0"],
+    );
+    assert_eq!(code2, 0, "concurrent tasks sh failed: {err2}");
+
+    // Both preview (`run_cleanup(..., false, ...)`) and `apply_cleanup` keep the worktree
+    // because `tasks sh` holds the shared checkout-use lock.
+    let mut preview_out = Vec::new();
+    let preview_removals = run_cleanup(
+        &repo_dir,
+        &opened,
+        &env,
+        &store.config.prefix,
+        Some(1),
+        false,
+        &test_sig_env(),
+        &mut preview_out,
+        Presentation::new(false, None, None, 0),
+    )
+    .unwrap();
+    let preview_str = String::from_utf8(preview_out).unwrap();
+    assert_eq!(preview_removals, 0, "got: {preview_str}");
+    assert!(
+        preview_str.contains("checkout is in use by tasks sh"),
+        "expected checkout-use lock refusal in preview, got: {preview_str}"
+    );
+    assert!(
+        preview_str.contains("Keep branch task/sh-1")
+            && preview_str.contains(": still checked out at"),
+        "expected retained branch Keep line in preview, got: {preview_str}"
+    );
+    let mut cleanup_out = Vec::new();
+    apply_cleanup(
+        &repo_dir,
+        &opened,
+        &env,
+        &store.config.prefix,
+        Some(1),
+        &test_sig_env(),
+        &mut cleanup_out,
+        Presentation::new(false, None, None, 0),
+    )
+    .unwrap();
+    let cleanup_str = String::from_utf8(cleanup_out).unwrap();
+    assert!(
+        cleanup_str.contains("checkout is in use by tasks sh"),
+        "expected checkout-use lock refusal, got: {cleanup_str}"
+    );
+    assert!(
+        cleanup_str.contains("Keep branch task/sh-1")
+            && cleanup_str.contains(": still checked out at"),
+        "expected retained branch Keep line, got: {cleanup_str}"
+    );
+
+    fs::write(&release_file, b"go").unwrap();
+    let (code1, _, err1) = handle.join().unwrap();
+    assert_eq!(code1, 0, "first tasks sh failed: {err1}");
 }

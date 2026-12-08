@@ -1,9 +1,11 @@
 use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
+use crate::common::is_root;
 use crate::fixtures::{
-    clean_env, create_task_record, init_tasks_repo, init_tasks_repo_with, invoke_cli as invoke,
-    run_git, tasks_cmd, test_sig_env, write_executable,
+    clean_env, create_task_record, init_basic_repo, init_tasks_repo, init_tasks_repo_with,
+    invoke_cli as invoke, run_git, tasks_cmd, test_sig_env, write_executable,
 };
 use tasks::cli::workflow::{
     TaskSessionRecord, merge_task, read_task_session, resolve_hooks_dir,
@@ -20,10 +22,6 @@ use tasks::transactions::{commit_buffer, write_signed_commit};
 use tasks::worktrees::ActorSignature;
 use tempfile::TempDir;
 
-fn init_repo_with_tasks(tmp: &TempDir) -> (PathBuf, PathBuf) {
-    init_tasks_repo(tmp, "MRG")
-}
-
 fn add_task_worktree(repo: &Path, tmp: &TempDir, name: &str, branch: &str, base: &str) -> PathBuf {
     run_git(repo, &["branch", branch, base]);
     let wt = fs::canonicalize(tmp.path()).unwrap().join(name);
@@ -39,11 +37,11 @@ fn write_hook(hooks_dir: &Path, name: &str, body: &str) -> PathBuf {
 }
 
 #[test]
-fn test_auto_removal_safety_cwd_submodule_nested_git_nested_worktree_and_discard_ignored() {
+fn auto_removal_safety_cwd_submodule_nested_git_nested_worktree_and_discard_ignored() {
     // 1. Clean checkout with gitignored build files IS removed (discard_ignored = true).
     {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo_with_tasks(&tmp);
+        let (repo, home) = init_tasks_repo(&tmp, "MRG");
         fs::write(repo.join(".gitignore"), "target/\n*.tmp\n").unwrap();
         run_git(&repo, &["add", ".gitignore"]);
         run_git(&repo, &["commit", "-m", "add gitignore"]);
@@ -75,7 +73,7 @@ fn test_auto_removal_safety_cwd_submodule_nested_git_nested_worktree_and_discard
     // 2. Cwd inside checkout refuses removal and prints `Kept checkout <path>: ...`.
     {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo_with_tasks(&tmp);
+        let (repo, home) = init_tasks_repo(&tmp, "MRG");
         let (code, _, err) = invoke(&repo, &home, &["create", "Cwd inside", "--body", "b"]);
         assert_eq!(code, 0, "{err}");
         let wt = add_task_worktree(&repo, &tmp, "wt-cwd", "task/mrg-1", "main");
@@ -97,7 +95,7 @@ fn test_auto_removal_safety_cwd_submodule_nested_git_nested_worktree_and_discard
     // 3. Submodule (gitlink in index) refuses auto-removal and prints `Kept checkout`.
     {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo_with_tasks(&tmp);
+        let (repo, home) = init_tasks_repo(&tmp, "MRG");
         let sub_src = home.join("sub-src");
         fs::create_dir(&sub_src).unwrap();
         run_git(&sub_src, &["init", "-b", "main"]);
@@ -135,7 +133,7 @@ fn test_auto_removal_safety_cwd_submodule_nested_git_nested_worktree_and_discard
     // 4. Nested `.git` repository inside a gitignored directory refuses removal!
     {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo_with_tasks(&tmp);
+        let (repo, home) = init_tasks_repo(&tmp, "MRG");
         fs::write(repo.join(".gitignore"), "ignored-dir/\n").unwrap();
         run_git(&repo, &["add", ".gitignore"]);
         run_git(&repo, &["commit", "-m", "ignore dir"]);
@@ -168,7 +166,7 @@ fn test_auto_removal_safety_cwd_submodule_nested_git_nested_worktree_and_discard
     // 5. Nested registered worktree inside checkout refuses removal!
     {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo_with_tasks(&tmp);
+        let (repo, home) = init_tasks_repo(&tmp, "MRG");
         fs::write(repo.join(".gitignore"), "inner-wt/\n").unwrap();
         run_git(&repo, &["add", ".gitignore"]);
         run_git(&repo, &["commit", "-m", "ignore inner-wt"]);
@@ -220,132 +218,129 @@ fn test_auto_removal_safety_cwd_submodule_nested_git_nested_worktree_and_discard
 }
 
 #[test]
-fn test_all_four_merge_hooks_streaming_abort_and_post_merge_semantics() {
-    // 1. Happy path: all 4 hooks fire in order on a 3-way merge; `pre-merge-commit` stages a file
-    //    into the index tree; `prepare-commit-msg` receives `Merge MRG-1: Hooked merge\n` + `merge`
-    //    and edits `MERGE_MSG`; `commit-msg` appends trailer; `post-merge` streams stdout+stderr
-    //    to stderr and warns without failing exit code on non-zero exit!
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo_with_tasks(&tmp);
-        let (code, _, err) = invoke(&repo, &home, &["create", "Hooked merge", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
+fn merge_hooks_order_staging_message_editing_and_post_merge_warning() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    let (code, _, err) = invoke(&repo, &home, &["create", "Hooked merge", "--body", "b"]);
+    assert_eq!(code, 0, "{err}");
 
-        let wt = add_task_worktree(&repo, &tmp, "wt-hooks", "task/mrg-1", "main");
-        fs::write(wt.join("task.txt"), "task\n").unwrap();
-        run_git(&wt, &["add", "task.txt"]);
-        run_git(&wt, &["commit", "-m", "task commit"]);
+    let wt = add_task_worktree(&repo, &tmp, "wt-hooks", "task/mrg-1", "main");
+    fs::write(wt.join("task.txt"), "task\n").unwrap();
+    run_git(&wt, &["add", "task.txt"]);
+    run_git(&wt, &["commit", "-m", "task commit"]);
 
-        // Diverge main so 3-way merge runs.
-        fs::write(repo.join("main.txt"), "main\n").unwrap();
-        run_git(&repo, &["add", "main.txt"]);
-        run_git(&repo, &["commit", "-m", "main commit"]);
+    // Diverge main so 3-way merge runs.
+    fs::write(repo.join("main.txt"), "main\n").unwrap();
+    run_git(&repo, &["add", "main.txt"]);
+    run_git(&repo, &["commit", "-m", "main commit"]);
 
-        let trace_file = home.join("hook-trace.log");
-        let hooks_dir = home.join("hooks");
-        run_git(
-            &repo,
-            &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
-        );
+    let trace_file = home.join("hook-trace.log");
+    let hooks_dir = home.join("hooks");
+    run_git(
+        &repo,
+        &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
+    );
 
-        write_hook(
-            &hooks_dir,
-            "pre-merge-commit",
-            &format!(
-                "#!/bin/sh\necho pre-merge-stdout\necho pre-merge-stderr >&2\necho pre-merge >> '{}'\nprintf 'from-hook\\n' > hook-staged.txt\ngit add hook-staged.txt\n",
-                trace_file.display()
-            ),
-        );
-        write_hook(
-            &hooks_dir,
-            "prepare-commit-msg",
-            &format!(
-                "#!/bin/sh\necho \"prepare:$2:$(cat \"$1\")\" >> '{}'\nprintf 'Edited-By: prepare-commit-msg\\n' >> \"$1\"\n",
-                trace_file.display()
-            ),
-        );
-        write_hook(
-            &hooks_dir,
-            "commit-msg",
-            &format!(
-                "#!/bin/sh\necho commit-msg >> '{}'\nprintf 'Checked-By: commit-msg\\n' >> \"$1\"\n",
-                trace_file.display()
-            ),
-        );
-        write_hook(
-            &hooks_dir,
-            "post-merge",
-            &format!(
-                "#!/bin/sh\necho \"post-merge-arg:$1\" >> '{}'\necho post-merge-stdout-line\necho post-merge-stderr-line >&2\nexit 9\n",
-                trace_file.display()
-            ),
-        );
+    write_hook(
+        &hooks_dir,
+        "pre-merge-commit",
+        &format!(
+            "#!/bin/sh\necho pre-merge-stdout\necho pre-merge-stderr >&2\necho pre-merge >> '{}'\nprintf 'from-hook\\n' > hook-staged.txt\ngit add hook-staged.txt\n",
+            trace_file.display()
+        ),
+    );
+    write_hook(
+        &hooks_dir,
+        "prepare-commit-msg",
+        &format!(
+            "#!/bin/sh\necho \"prepare:$2:$(cat \"$1\")\" >> '{}'\nprintf 'Edited-By: prepare-commit-msg\\n' >> \"$1\"\n",
+            trace_file.display()
+        ),
+    );
+    write_hook(
+        &hooks_dir,
+        "commit-msg",
+        &format!(
+            "#!/bin/sh\necho commit-msg >> '{}'\nprintf 'Checked-By: commit-msg\\n' >> \"$1\"\n",
+            trace_file.display()
+        ),
+    );
+    write_hook(
+        &hooks_dir,
+        "post-merge",
+        &format!(
+            "#!/bin/sh\necho \"post-merge-arg:$1\" >> '{}'\necho post-merge-stdout-line\necho post-merge-stderr-line >&2\nexit 9\n",
+            trace_file.display()
+        ),
+    );
 
-        let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
-        assert_eq!(
-            code, 0,
-            "post-merge failure must still exit 0; out={out} err={err}"
-        );
-        assert!(
-            out.contains("MRG-1 (Hooked merge) merged into local main."),
-            "expected success headline on stdout, got: {out}"
-        );
-        assert!(
-            err.contains("pre-merge-stdout") && err.contains("pre-merge-stderr"),
-            "pre-merge-commit stdout/stderr must stream to stderr: {err}"
-        );
-        assert!(
-            err.contains("post-merge-stdout-line") && err.contains("post-merge-stderr-line"),
-            "post-merge stdout/stderr must stream to stderr: {err}"
-        );
-        assert!(
-            err.contains("Local main was updated, but post-merge failed:"),
-            "expected post-merge warning on stderr, got: {err}"
-        );
+    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+    assert_eq!(
+        code, 0,
+        "post-merge failure must still exit 0; out={out} err={err}"
+    );
+    assert!(
+        out.contains("MRG-1 (Hooked merge) merged into local main."),
+        "expected success headline on stdout, got: {out}"
+    );
+    assert!(
+        err.contains("pre-merge-stdout") && err.contains("pre-merge-stderr"),
+        "pre-merge-commit stdout/stderr must stream to stderr: {err}"
+    );
+    assert!(
+        err.contains("post-merge-stdout-line") && err.contains("post-merge-stderr-line"),
+        "post-merge stdout/stderr must stream to stderr: {err}"
+    );
+    assert!(
+        err.contains("Local main was updated, but post-merge failed:"),
+        "expected post-merge warning on stderr, got: {err}"
+    );
 
-        let trace = fs::read_to_string(&trace_file).unwrap();
-        assert!(
-            trace.contains(
-                "pre-merge\nprepare:merge:Merge MRG-1: Hooked merge\ncommit-msg\npost-merge-arg:0\n"
-            ),
-            "unexpected hook trace:\n{trace}"
-        );
+    let trace = fs::read_to_string(&trace_file).unwrap();
+    assert!(
+        trace.contains(
+            "pre-merge\nprepare:merge:Merge MRG-1: Hooked merge\ncommit-msg\npost-merge-arg:0\n"
+        ),
+        "unexpected hook trace:\n{trace}"
+    );
 
-        // Verify hook-staged file and edited commit message landed in the merge commit!
-        assert_eq!(
-            fs::read_to_string(repo.join("hook-staged.txt")).unwrap(),
-            "from-hook\n"
-        );
-        let merge_msg = run_git(&repo, &["log", "-1", "--format=%B", "main"]);
-        assert!(
-            merge_msg.contains("Merge MRG-1: Hooked merge"),
-            "{merge_msg}"
-        );
-        assert!(
-            merge_msg.contains("Edited-By: prepare-commit-msg"),
-            "{merge_msg}"
-        );
-        assert!(merge_msg.contains("Checked-By: commit-msg"), "{merge_msg}");
+    // Verify hook-staged file and edited commit message landed in the merge commit!
+    assert_eq!(
+        fs::read_to_string(repo.join("hook-staged.txt")).unwrap(),
+        "from-hook\n"
+    );
+    let merge_msg = run_git(&repo, &["log", "-1", "--format=%B", "main"]);
+    assert!(
+        merge_msg.contains("Merge MRG-1: Hooked merge"),
+        "{merge_msg}"
+    );
+    assert!(
+        merge_msg.contains("Edited-By: prepare-commit-msg"),
+        "{merge_msg}"
+    );
+    assert!(merge_msg.contains("Checked-By: commit-msg"), "{merge_msg}");
 
-        // Verify metadata commit subject and NO extra `## Merged` note body!
-        let tasks_subject = run_git(&repo, &["log", "-1", "--format=%s", "refs/heads/tasks"]);
-        assert_eq!(tasks_subject.trim(), "chore: record merged for MRG-1");
-        let env = clean_env(&home);
-        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-        let store = TaskStore::open(&opened, &env).unwrap();
-        let t = store.read(1).unwrap();
-        assert_eq!(t.status, "merged");
-        assert!(
-            !t.content.contains("## Merged"),
-            "merge must not append extra ## Merged note body: {}",
-            t.content
-        );
-    }
+    // Verify metadata commit subject and NO extra `## Merged` note body!
+    let tasks_subject = run_git(&repo, &["log", "-1", "--format=%s", "refs/heads/tasks"]);
+    assert_eq!(tasks_subject.trim(), "chore: record merged for MRG-1");
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+    let t = store.read(1).unwrap();
+    assert_eq!(t.status, "merged");
+    assert!(
+        !t.content.contains("## Merged"),
+        "merge must not append extra ## Merged note body: {}",
+        t.content
+    );
+}
 
-    // 2. Non-zero `pre-merge-commit` and `commit-msg` abort merge and mark task blocked.
+#[test]
+fn merge_hooks_abort_on_nonzero_and_reject_symlink_merge_msg() {
+    // 1. Non-zero `pre-merge-commit` and `commit-msg` abort merge and mark task blocked.
     for failing_hook in ["pre-merge-commit", "commit-msg"] {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo_with_tasks(&tmp);
+        let (repo, home) = init_tasks_repo(&tmp, "MRG");
         let (code, _, err) = invoke(&repo, &home, &["create", "Abort hook", "--body", "b"]);
         assert_eq!(code, 0, "{err}");
         let wt = add_task_worktree(&repo, &tmp, "wt-abort", "task/mrg-1", "main");
@@ -388,65 +383,10 @@ fn test_all_four_merge_hooks_streaming_abort_and_post_merge_semantics() {
         assert!(!rec.reason.is_empty());
     }
 
-    // 3. `post-merge` must NOT run when `dest_checkout.is_none()` (unchecked-out topic)
-    //    and must NOT run when `already_ancestor` is true!
+    // 2. Non-regular `MERGE_MSG` (symlink replaced by `prepare-commit-msg`) is rejected fail-closed.
     {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo_with_tasks(&tmp);
-        run_git(&repo, &["branch", "topic/unchecked", "main"]);
-        let (code, _, err) = invoke(
-            &repo,
-            &home,
-            &[
-                "create",
-                "Unchecked topic",
-                "--topic",
-                "topic/unchecked",
-                "--body",
-                "b",
-            ],
-        );
-        assert_eq!(code, 0, "{err}");
-        let wt = add_task_worktree(&repo, &tmp, "wt-u", "task/mrg-1", "topic/unchecked");
-        fs::write(wt.join("u.txt"), "u\n").unwrap();
-        run_git(&wt, &["add", "u.txt"]);
-        run_git(&wt, &["commit", "-m", "u"]);
-
-        let marker = home.join("post-merge-ran");
-        let hooks_dir = home.join("hooks");
-        run_git(
-            &repo,
-            &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
-        );
-        write_hook(
-            &hooks_dir,
-            "post-merge",
-            &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
-        );
-
-        let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
-        assert_eq!(code, 0, "out={out} err={err}");
-        assert!(
-            !marker.exists(),
-            "post-merge must NOT fall back to caller worktree when destination is unchecked-out"
-        );
-
-        // Now rerun `tasks merge 1` on already-merged main task (checked out in repo):
-        let (code, _, err) = invoke(&repo, &home, &["create", "Already merged", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-        let _wt2 = add_task_worktree(&repo, &tmp, "wt-a", "task/mrg-2", "main");
-        let (code, _, err) = invoke(&repo, &home, &["merge", "2"]);
-        assert_eq!(code, 0, "{err}");
-        assert!(
-            !marker.exists(),
-            "post-merge must NOT run when task is already an ancestor"
-        );
-    }
-
-    // 4. Non-regular `MERGE_MSG` (symlink replaced by `prepare-commit-msg`) is rejected fail-closed.
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo_with_tasks(&tmp);
+        let (repo, home) = init_tasks_repo(&tmp, "MRG");
         let (code, _, err) = invoke(&repo, &home, &["create", "Symlink msg", "--body", "b"]);
         assert_eq!(code, 0, "{err}");
         let wt = add_task_worktree(&repo, &tmp, "wt-sym", "task/mrg-1", "main");
@@ -479,11 +419,65 @@ fn test_all_four_merge_hooks_streaming_abort_and_post_merge_semantics() {
 }
 
 #[test]
-fn test_preflight_assume_unchanged_merge_ff_off_bogus_reserved_topic_and_messages() {
+fn post_merge_hook_skipped_when_dest_unchecked_out_or_already_ancestor() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    run_git(&repo, &["branch", "topic/unchecked", "main"]);
+    let (code, _, err) = invoke(
+        &repo,
+        &home,
+        &[
+            "create",
+            "Unchecked topic",
+            "--topic",
+            "topic/unchecked",
+            "--body",
+            "b",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let wt = add_task_worktree(&repo, &tmp, "wt-u", "task/mrg-1", "topic/unchecked");
+    fs::write(wt.join("u.txt"), "u\n").unwrap();
+    run_git(&wt, &["add", "u.txt"]);
+    run_git(&wt, &["commit", "-m", "u"]);
+
+    let marker = home.join("post-merge-ran");
+    let hooks_dir = home.join("hooks");
+    run_git(
+        &repo,
+        &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
+    );
+    write_hook(
+        &hooks_dir,
+        "post-merge",
+        &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    );
+
+    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 0, "out={out} err={err}");
+    assert!(
+        !marker.exists(),
+        "post-merge must NOT fall back to caller worktree when destination is unchecked-out"
+    );
+
+    // Now rerun `tasks merge 2` on already-merged main task (checked out in repo):
+    let (code, _, err) = invoke(&repo, &home, &["create", "Already merged", "--body", "b"]);
+    assert_eq!(code, 0, "{err}");
+    let _wt2 = add_task_worktree(&repo, &tmp, "wt-a", "task/mrg-2", "main");
+    let (code, _, err) = invoke(&repo, &home, &["merge", "2"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        !marker.exists(),
+        "post-merge must NOT run when task is already an ancestor"
+    );
+}
+
+#[test]
+fn preflight_assume_unchanged_merge_ff_off_bogus_reserved_topic_and_messages() {
     // 1. `assume-unchanged` on task checkout is rejected and marks blocked.
     {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo_with_tasks(&tmp);
+        let (repo, home) = init_tasks_repo(&tmp, "MRG");
         let (code, _, err) = invoke(&repo, &home, &["create", "Assume valid", "--body", "b"]);
         assert_eq!(code, 0, "{err}");
         let wt = add_task_worktree(&repo, &tmp, "wt-av", "task/mrg-1", "main");
@@ -506,7 +500,7 @@ fn test_preflight_assume_unchanged_merge_ff_off_bogus_reserved_topic_and_message
     //    and `merge.ff=bogus` propagates a parse error!
     {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo_with_tasks(&tmp);
+        let (repo, home) = init_tasks_repo(&tmp, "MRG");
         let (code, _, err) = invoke(&repo, &home, &["create", "FF config", "--body", "b"]);
         assert_eq!(code, 0, "{err}");
         let wt = add_task_worktree(&repo, &tmp, "wt-ff", "task/mrg-1", "main");
@@ -541,7 +535,7 @@ fn test_preflight_assume_unchanged_merge_ff_off_bogus_reserved_topic_and_message
     //    plus aligned error messages for missing branch inference and missing recorded topic.
     {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo_with_tasks(&tmp);
+        let (repo, home) = init_tasks_repo(&tmp, "MRG");
         let (code, _, err) = invoke(&repo, &home, &["create", "Reserved topic", "--body", "b"]);
         assert_eq!(code, 0, "{err}");
 
@@ -587,9 +581,9 @@ fn test_preflight_assume_unchanged_merge_ff_off_bogus_reserved_topic_and_message
 }
 
 #[test]
-fn test_dirty_tasks_preflight_before_publish_and_post_publish_metadata_error_wrapping() {
+fn dirty_tasks_preflight_before_publish_and_post_publish_metadata_error_wrapping() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo_with_tasks(&tmp);
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
     let (code, _, err) = invoke(&repo, &home, &["create", "Metadata pin", "--body", "b"]);
     assert_eq!(code, 0, "{err}");
     let wt = add_task_worktree(&repo, &tmp, "wt-meta", "task/mrg-1", "main");
@@ -651,9 +645,9 @@ fn test_dirty_tasks_preflight_before_publish_and_post_publish_metadata_error_wra
 }
 
 #[test]
-fn test_already_ancestor_dirty_checkout_and_clear_stale_claim_reason() {
+fn already_ancestor_dirty_checkout_and_clear_stale_claim_reason() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo_with_tasks(&tmp);
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
     let (code, _, err) = invoke(&repo, &home, &["create", "Already in main", "--body", "b"]);
     assert_eq!(code, 0, "{err}");
     let wt = add_task_worktree(&repo, &tmp, "wt-anc", "task/mrg-1", "main");
@@ -701,9 +695,9 @@ fn test_already_ancestor_dirty_checkout_and_clear_stale_claim_reason() {
 }
 
 #[test]
-fn test_crash_recovery_staged_only_destination_and_untracked_dir_trailing_slash() {
+fn crash_recovery_staged_only_destination_and_untracked_dir_trailing_slash() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo_with_tasks(&tmp);
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
     let (code, _, err) = invoke(&repo, &home, &["create", "Crash recovery", "--body", "b"]);
     assert_eq!(code, 0, "{err}");
     let wt = add_task_worktree(&repo, &tmp, "wt-cr", "task/mrg-1", "main");
@@ -749,11 +743,11 @@ fn test_crash_recovery_staged_only_destination_and_untracked_dir_trailing_slash(
 }
 
 #[test]
-fn test_mid_run_topic_change_aborts_auto_merge_and_no_change_close_uses_run_result_heading() {
+fn mid_run_topic_change_aborts_auto_merge_and_no_change_close_uses_run_result_heading() {
     // 1. Mid-run `Topic:` change aborts auto-merge before mutating old target branch `main`!
     {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo_with_tasks(&tmp);
+        let (repo, home) = init_tasks_repo(&tmp, "MRG");
         run_git(&repo, &["branch", "topic/new", "main"]);
         let (code, _, err) = invoke(&repo, &home, &["create", "Mid-run topic", "--body", "b"]);
         assert_eq!(code, 0, "{err}");
@@ -828,7 +822,7 @@ printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type
     // 2. No-change close from `tasks run` uses `## Run result (<TS>)` and `chore: record closed for <ID>`.
     {
         let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_repo_with_tasks(&tmp);
+        let (repo, home) = init_tasks_repo(&tmp, "MRG");
         let (code, _, err) = invoke(&repo, &home, &["create", "No changes", "--body", "b"]);
         assert_eq!(code, 0, "{err}");
 
@@ -871,9 +865,9 @@ printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type
 }
 
 #[test]
-fn test_primary_checkout_and_foreign_worktree_merge_handling() {
+fn primary_checkout_and_foreign_worktree_merge_handling() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo_with_tasks(&tmp);
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
     let (code, _, err) = invoke(&repo, &home, &["create", "Primary task", "--body", "b"]);
     assert_eq!(code, 0, "{err}");
 
@@ -911,9 +905,9 @@ fn test_primary_checkout_and_foreign_worktree_merge_handling() {
 }
 
 #[test]
-fn test_merge_preflight_invalid_status_rejects_before_mutating_main() {
+fn merge_preflight_invalid_status_rejects_before_mutating_main() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo_with_tasks(&tmp);
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
     let (code, _, err) = invoke(&repo, &home, &["create", "Bad status", "--body", "b"]);
     assert_eq!(code, 0, "{err}");
 
@@ -950,9 +944,9 @@ fn test_merge_preflight_invalid_status_rejects_before_mutating_main() {
 }
 
 #[test]
-fn test_three_way_merge_hook_untracked_file_blocks_publication_and_keeps_scratch_checkout() {
+fn three_way_merge_hook_untracked_file_blocks_publication_and_keeps_scratch_checkout() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo_with_tasks(&tmp);
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
     let (code, _, err) = invoke(&repo, &home, &["create", "Stray hook file", "--body", "b"]);
     assert_eq!(code, 0, "{err}");
 
@@ -1025,9 +1019,9 @@ fn test_three_way_merge_hook_untracked_file_blocks_publication_and_keeps_scratch
 }
 
 #[test]
-fn test_merge_failure_surfaces_secondary_session_and_blocked_status_errors() {
+fn merge_failure_surfaces_secondary_session_and_blocked_status_errors() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo_with_tasks(&tmp);
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
     let (code, _, err) = invoke(
         &repo,
         &home,
@@ -1084,9 +1078,9 @@ fn test_merge_failure_surfaces_secondary_session_and_blocked_status_errors() {
 }
 
 #[test]
-fn test_merge_hooks_scrub_ambient_git_env_vars() {
+fn merge_hooks_scrub_ambient_git_env_vars() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo_with_tasks(&tmp);
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
     let (code, _, err) = invoke(
         &repo,
         &home,
@@ -1171,9 +1165,9 @@ done
 }
 
 #[test]
-fn test_empty_core_hooks_path_disables_hooks() {
+fn empty_core_hooks_path_disables_hooks() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo_with_tasks(&tmp);
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
     write_hook(
         &repo.join(".git/hooks"),
         "post-merge",
@@ -1188,9 +1182,9 @@ fn test_empty_core_hooks_path_disables_hooks() {
 }
 
 #[test]
-fn test_merge_verify_signatures_refuses_unsigned_and_ff_only_case_insensitive() {
+fn merge_verify_signatures_refuses_unsigned_and_ff_only_case_insensitive() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo_with_tasks(&tmp);
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
     let (code, _, err) = invoke(&repo, &home, &["create", "Task One", "--body", "Details"]);
     assert_eq!(code, 0, "{err}");
 
@@ -1217,9 +1211,9 @@ fn test_merge_verify_signatures_refuses_unsigned_and_ff_only_case_insensitive() 
 }
 
 #[test]
-fn test_diverged_three_way_signed_merge_passes_fsck() {
+fn diverged_three_way_signed_merge_passes_fsck() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo_with_tasks(&tmp);
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
     let (code, _, err) = invoke(
         &repo,
         &home,
@@ -1268,7 +1262,7 @@ fn test_diverged_three_way_signed_merge_passes_fsck() {
 #[test]
 fn publish_merge_emits_missing_ssh_revocation_file_warning_to_stderr() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_repo_with_tasks(&tmp);
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
 
     let (code, _, err) = invoke(
         &repo,
@@ -1839,4 +1833,75 @@ fn merge_task_bare_in_dot_git_layout_syncs_linked_dest_worktree() {
             .trim()
             .is_empty()
     );
+}
+
+#[test]
+fn run_hook_if_present_streaming_supports_symlinks_and_enoexec_sh_fallback() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_basic_repo(&tmp);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let hooks_dir = repo_dir.join(".git/hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+
+    // 1. Symlinked executable hook runs and receives args.
+    let marker_sym = tmp.path().join("symlink-hook.out");
+    let real_hook = tmp.path().join("real-post-merge.sh");
+    write_executable(
+        &real_hook,
+        &format!(
+            "#!/bin/sh\nprintf '%s' \"$1\" > '{}'\n",
+            marker_sym.display()
+        ),
+    );
+    let hook_link = hooks_dir.join("post-merge");
+    symlink(&real_hook, &hook_link).unwrap();
+
+    run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new()).unwrap();
+    assert_eq!(fs::read_to_string(&marker_sym).unwrap(), "0");
+    fs::remove_file(&hook_link).unwrap();
+
+    // 2. Dangling symlink hook is silently skipped.
+    symlink(tmp.path().join("missing-hook-target"), &hook_link).unwrap();
+    run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new()).unwrap();
+    fs::remove_file(&hook_link).unwrap();
+
+    // 3. Executable hook script WITHOUT `#!` shebang falls back to `/bin/sh` on ENOEXEC!
+    let marker_sh = tmp.path().join("enoexec-hook.out");
+    write_executable(
+        &hook_link,
+        &format!("printf 'ran:%s' \"$1\" > '{}'\n", marker_sh.display()),
+    );
+    run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new()).unwrap();
+    assert_eq!(fs::read_to_string(&marker_sh).unwrap(), "ran:0");
+
+    // 4. Failing shebang-less hook streams stderr and propagates exit status.
+    write_executable(&hook_link, "echo boom >&2\nexit 7\n");
+    let mut hook_err = Vec::new();
+    let err = run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut hook_err)
+        .unwrap_err();
+    let streamed = String::from_utf8(hook_err).unwrap();
+    assert!(
+        streamed.contains("boom") && err.contains("exit 7"),
+        "streamed: {streamed:?}, err: {err}"
+    );
+
+    // 5. Hook with execute bit set only for others (0o601) has `mode & 0o111 != 0`,
+    //    yet fails `access(X_OK)` for the non-root owner and must be skipped like Git
+    //    rather than failing with EACCES on spawn.
+    if !is_root() {
+        let marker_inaccessible = tmp.path().join("inaccessible-hook.out");
+        fs::write(
+            &hook_link,
+            format!("#!/bin/sh\ntouch '{}'\n", marker_inaccessible.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&hook_link, fs::Permissions::from_mode(0o601)).unwrap();
+        run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
+            .unwrap();
+        assert!(
+            !marker_inaccessible.exists(),
+            "inaccessible 0o601 hook must be skipped via access(X_OK)"
+        );
+    }
 }

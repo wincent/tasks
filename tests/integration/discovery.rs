@@ -12,7 +12,7 @@ use tasks::transactions::{SignatureEnv, branch_signatures};
 use tempfile::TempDir;
 
 #[test]
-fn test_protected_bare_repository_discovery_matrix() {
+fn protected_bare_repository_discovery_matrix() {
     let modes = [
         "bare",
         "nested-bare",
@@ -127,7 +127,7 @@ fn test_protected_bare_repository_discovery_matrix() {
 }
 
 #[test]
-fn test_protected_bare_repository_precedence_and_redaction() {
+fn protected_bare_repository_precedence_and_redaction() {
     let tmp = TempDir::new().unwrap();
     let bare = tmp.path().join("bare.git");
     init_git_repo(&bare, true);
@@ -176,7 +176,7 @@ fn test_protected_bare_repository_precedence_and_redaction() {
 }
 
 #[test]
-fn test_command_ownership_policy_rejected_before_open() {
+fn command_ownership_policy_rejected_before_open() {
     let tmp = TempDir::new().unwrap();
     let nonexistent = tmp.path().join("does-not-exist");
 
@@ -233,7 +233,7 @@ fn test_command_ownership_policy_rejected_before_open() {
 }
 
 #[test]
-fn test_unowned_repo_commondir_escape_and_gitfile_symlink_ownership() {
+fn unowned_repo_commondir_escape_and_gitfile_symlink_ownership() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("foreign-repo");
     init_git_repo(&repo_dir, false);
@@ -299,7 +299,7 @@ fn test_unowned_repo_commondir_escape_and_gitfile_symlink_ownership() {
 }
 
 #[test]
-fn test_config_safety_fifo_symlink_nul_oversized_depth_hasconfig_and_redaction() {
+fn config_safety_fifo_symlink_nul_oversized_depth_hasconfig_and_redaction() {
     let tmp = TempDir::new().unwrap();
 
     // 1. Symlink `.git/config` rejected (O_NOFOLLOW)
@@ -396,7 +396,7 @@ fn test_config_safety_fifo_symlink_nul_oversized_depth_hasconfig_and_redaction()
 }
 
 #[test]
-fn test_repository_format_safety_and_post_open_swap_race() {
+fn repository_format_safety_and_post_open_swap_race() {
     let tmp = TempDir::new().unwrap();
 
     // 1. Reftable, unsupported objectFormat values, unknown v1 extensions, and
@@ -465,7 +465,7 @@ fn test_repository_format_safety_and_post_open_swap_race() {
 }
 
 #[test]
-fn test_filter_neutralization_and_command_overrides_with_equals_and_whitespace() {
+fn filter_neutralization_and_command_overrides_with_equals_and_whitespace() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
@@ -599,7 +599,7 @@ fn test_filter_neutralization_and_command_overrides_with_equals_and_whitespace()
 }
 
 #[test]
-fn test_repo_include_symlinks_rejected_while_global_include_symlinks_allowed() {
+fn repo_include_symlinks_rejected_while_global_include_symlinks_allowed() {
     let tmp = TempDir::new().unwrap();
     let real_inc = tmp.path().join("real-include.cfg");
     fs::write(&real_inc, "[tasktool]\nfromInclude = yes\n").unwrap();
@@ -693,7 +693,7 @@ fn test_repo_include_symlinks_rejected_while_global_include_symlinks_allowed() {
 }
 
 #[test]
-fn test_nested_includes_expanded_once_in_open_fail_closed() {
+fn nested_includes_expanded_once_in_open_fail_closed() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
@@ -770,7 +770,7 @@ fn test_nested_includes_expanded_once_in_open_fail_closed() {
 }
 
 #[test]
-fn test_xdg_git_config_observed_by_effective_records_repo_and_status() {
+fn xdg_git_config_observed_by_effective_records_repo_and_status() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
@@ -891,7 +891,7 @@ fn test_xdg_git_config_observed_by_effective_records_repo_and_status() {
 }
 
 #[test]
-fn test_default_excludes_isolated_to_discovery_env_not_host() {
+fn default_excludes_isolated_to_discovery_env_not_host() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);

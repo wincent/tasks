@@ -1010,7 +1010,7 @@ fn core_symlinks_false_worktree_checkout_and_merge_bypass_filters() {
 }
 
 #[test]
-fn test_merge_preflight_quarantines_blobs_across_loose_packed_alternate() {
+fn merge_preflight_quarantines_blobs_across_loose_packed_alternate() {
     let cases = [
         ("loose", "driver"),
         ("packed", "driver"),
@@ -1195,7 +1195,7 @@ fn seed_merge_case_repo(
 }
 
 #[test]
-fn test_merge_preflight_default_builtin_shadowing_and_renames() {
+fn merge_preflight_default_builtin_shadowing_and_renames() {
     // 1. `merge.default` shadowing across custom + all three builtins shares one
     //    commit graph and varies only `.git/config`.
     {
@@ -1340,7 +1340,7 @@ fn setup_sparse_repo(tmp: &TempDir, patterns: &str) -> (PathBuf, gix::ObjectId) 
 }
 
 #[test]
-fn test_sparse_merge_and_transitions_edge_cases() {
+fn sparse_merge_omitted_conflict_dirty_hidden_and_skip_worktree_preservation() {
     // 1. Conflict OUTSIDE sparse selection MUST be refused without materializing or writing MERGE_HEAD!
     {
         let tmp = TempDir::new().unwrap();
@@ -1444,8 +1444,11 @@ fn test_sparse_merge_and_transitions_edge_cases() {
         let assumed_entry = idx.entry_by_path("assumed".into()).unwrap();
         assert!(assumed_entry.flags.contains(Flags::ASSUME_VALID));
     }
+}
 
-    // 4. Pattern transition (expand / contract) + omitted unknown working-tree-encoding!
+#[test]
+fn sparse_checkout_pattern_transitions_linked_wt_encoding_and_case_rename() {
+    // 1. Pattern transition (expand / contract) + symlink sparse-checkout refusal!
     {
         let tmp = TempDir::new().unwrap();
         let (repo_dir, base) = setup_sparse_repo(&tmp, "/*\n!/*/\n/keep/\n");
@@ -1614,7 +1617,7 @@ fn test_sparse_merge_and_transitions_edge_cases() {
 }
 
 #[test]
-fn test_merge_would_keep_tree_and_cleanup_allowlist() {
+fn merge_would_keep_tree_and_cleanup_allowlist() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);

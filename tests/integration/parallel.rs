@@ -8,12 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use crate::common::{
-    PidGuard, ProcessGroupGuard, PtyOptions, PtySize, open_pty, pgid_alive, pid_alive, send_signal,
-};
+use crate::common::{PidGuard, ProcessGroupGuard, pgid_alive, pid_alive, send_signal};
 use crate::fixtures::{
-    clean_env, init_tasks_repo as init_base_tasks_repo, invoke_cli as invoke_piped, read_pid_file,
-    tasks_cmd, test_sig_env, wait_until, write_executable,
+    clean_env, init_tasks_repo, invoke_cli as invoke_piped, open_pty_pair, read_pid_file,
+    set_task_status, tasks_cmd, test_sig_env, wait_until, write_executable,
 };
 
 use tasks::cli::workflow::{
@@ -24,12 +22,12 @@ use tasks::cli::workflow::{
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::query::format_utc_rfc3339_nano;
 use tasks::state::{StateLock, repo_state_dir};
-use tasks::store::{TaskStore, with_status};
+use tasks::store::TaskStore;
 use tasks::terminal::{Presentation, ProgramStatus};
 use tempfile::TempDir;
 
-fn init_tasks_repo(tmp: &TempDir, prefix: &str) -> PathBuf {
-    let (repo_dir, _home) = init_base_tasks_repo(tmp, prefix);
+fn init_parallel_repo(tmp: &TempDir, prefix: &str) -> PathBuf {
+    let (repo_dir, _home) = init_tasks_repo(tmp, prefix);
     let info_dir = repo_dir.join(".git/info");
     fs::create_dir_all(&info_dir).unwrap();
     fs::write(info_dir.join("exclude"), "/tasks/\n/.agent-worktrees/\n").unwrap();
@@ -41,30 +39,6 @@ fn create_task(repo_dir: &Path, home: &Path, title: &str, body: &str) {
     assert_eq!(code, 0, "create failed: {err}");
 }
 
-fn set_task_status(repo_dir: &Path, home: &Path, number: usize, status: &str) {
-    let env = clean_env(home);
-    let opened = open_fail_closed(repo_dir, &env, &OpenHooks::default()).unwrap();
-    let mut store = TaskStore::open(&opened, &env).unwrap();
-    let task = store.read(number).unwrap();
-    let updated = with_status(&task.content, status).unwrap();
-    let rel = store.relative_path(&task);
-    store
-        .commit_changes(
-            &[(&rel, updated.as_bytes())],
-            &[],
-            &format!("chore: set status {status}"),
-            &test_sig_env(),
-        )
-        .unwrap();
-}
-
-fn open_pty_pair(cols: u16, rows: u16) -> (fs::File, fs::File) {
-    open_pty(PtyOptions {
-        size: Some(PtySize { rows, cols }),
-        disable_onlcr: false,
-    })
-}
-
 /// Regression test for TASKS-320 bug 1 & bug 2:
 /// A mock worker prints noisy stdout and `nono` stderr banners, spawns a
 /// detached `sleep 30` grandchild that inherits BOTH stdout and stderr, and
@@ -72,9 +46,9 @@ fn open_pty_pair(cols: u16, rows: u16) -> (fs::File, fs::File) {
 /// workers exit (never hanging on pipe EOF), capture output into `run-<N>.log`
 /// (mode 0600), and keep terminal stdout/stderr free of worker noise.
 #[test]
-fn test_parallel_detached_grandchild_holding_stdout_does_not_hang() {
+fn parallel_detached_grandchild_holding_stdout_does_not_hang() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+    let repo_dir = init_parallel_repo(&tmp, "EXAMPLE");
     create_task(&repo_dir, tmp.path(), "First task", "body 1");
     create_task(&repo_dir, tmp.path(), "Second task", "body 2");
     set_task_status(&repo_dir, tmp.path(), 1, "merged");
@@ -177,12 +151,11 @@ fn test_parallel_detached_grandchild_holding_stdout_does_not_hang() {
     }
 }
 
-/// Tests Go-parity summary ordering, blocked/failed diagnostics, exit code
-/// preservation, partial startup failure, and all-startup failure.
+/// Tests summary ordering, blocked/failed diagnostics, and exit code preservation.
 #[test]
-fn test_parallel_summary_statuses_reasons_exit_codes_and_startup_failures() {
+fn parallel_summary_order_blocked_reasons_and_exit_code_preservation() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+    let repo_dir = init_parallel_repo(&tmp, "EXAMPLE");
     create_task(&repo_dir, tmp.path(), "First", "1");
     create_task(&repo_dir, tmp.path(), "Second", "2");
     create_task(&repo_dir, tmp.path(), "Third", "3");
@@ -345,12 +318,36 @@ fn test_parallel_summary_statuses_reasons_exit_codes_and_startup_failures() {
         String::from_utf8(out).unwrap(),
         format!("EXAMPLE-1  merged  First\nEXAMPLE-2  failed  Second\n  Log: {log2}\n")
     );
+}
 
-    // 5. Partial startup failure (symlink planted at run-2.log): healthy tasks 1 and 3 still run.
+/// Tests partial startup failure (healthy siblings still run) and all-startup
+/// failure (exits immediately without entering watch view).
+#[test]
+fn parallel_startup_failures_partial_and_all_skip_watch_view() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_parallel_repo(&tmp, "EXAMPLE");
+    create_task(&repo_dir, tmp.path(), "First", "1");
+    create_task(&repo_dir, tmp.path(), "Second", "2");
+    create_task(&repo_dir, tmp.path(), "Third", "3");
+    set_task_status(&repo_dir, tmp.path(), 1, "merged");
     set_task_status(&repo_dir, tmp.path(), 3, "merged");
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+
+    let ok_worker = |_n: usize, _log: &Path| -> Result<Command, String> {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "exit 0"]);
+        Ok(c)
+    };
+
+    // 1. Partial startup failure (symlink planted at run-2.log): healthy tasks 1 and 3 still run.
     let _ = fs::remove_file(run_log_path(&state_dir, 2));
     let decoy = tmp.path().join("decoy.txt");
     fs::write(&decoy, "do-not-truncate").unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
     symlink(&decoy, run_log_path(&state_dir, 2)).unwrap();
 
     let mut out = Vec::new();
@@ -382,7 +379,7 @@ fn test_parallel_summary_statuses_reasons_exit_codes_and_startup_failures() {
     let status_str = String::from_utf8(status_out).unwrap();
     assert!(status_str.contains("7501;state=working:") && status_str.contains("7501;state=error:"));
 
-    // 6. All tasks fail startup -> exits immediately WITHOUT entering watch view.
+    // 2. All tasks fail startup -> exits immediately WITHOUT entering watch view.
     let _ = fs::remove_file(run_log_path(&state_dir, 1));
     symlink(&decoy, run_log_path(&state_dir, 1)).unwrap();
     let mut out = Vec::new();
@@ -417,9 +414,9 @@ fn test_parallel_summary_statuses_reasons_exit_codes_and_startup_failures() {
 /// Preflight errors (missing task, missing `pi` on PATH) fail fast without
 /// spawning workers or emitting OSC 7501.
 #[test]
-fn test_parallel_preflight_missing_task_and_missing_pi_emit_no_osc7501() {
+fn parallel_preflight_missing_task_and_missing_pi_emit_no_osc7501() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+    let repo_dir = init_parallel_repo(&tmp, "EXAMPLE");
     create_task(&repo_dir, tmp.path(), "One", "1");
     create_task(&repo_dir, tmp.path(), "Two", "2");
 
@@ -484,9 +481,9 @@ fn test_parallel_preflight_missing_task_and_missing_pi_emit_no_osc7501() {
 /// keeps completed launched tasks visible until all workers exit, and puts the
 /// final summary strictly AFTER `WATCH_LEAVE`.
 #[test]
-fn test_parallel_scoped_watch_view_hides_unrelated_and_keeps_completed() {
+fn parallel_scoped_watch_view_hides_unrelated_and_keeps_completed() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+    let repo_dir = init_parallel_repo(&tmp, "EXAMPLE");
     create_task(&repo_dir, tmp.path(), "Launched one", "1");
     create_task(&repo_dir, tmp.path(), "Launched two", "2");
     create_task(&repo_dir, tmp.path(), "Unrelated active task", "3");
@@ -613,9 +610,9 @@ fn test_parallel_scoped_watch_view_hides_unrelated_and_keeps_completed() {
 /// verifies concurrent merge, `--no-merge`, clean non-TTY summary, per-task
 /// `run-<N>.log` capture, and failure/blocked reporting with `Log:` + reason.
 #[test]
-fn test_parallel_end_to_end_real_binary_with_mock_pi_and_nono_stderr() {
+fn parallel_end_to_end_real_binary_with_mock_pi_and_nono_stderr() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+    let repo_dir = init_parallel_repo(&tmp, "EXAMPLE");
     create_task(&repo_dir, tmp.path(), "Alpha feature", "implement alpha");
     create_task(&repo_dir, tmp.path(), "Beta feature", "implement beta");
     create_task(&repo_dir, tmp.path(), "Gamma blocked", "will block");
@@ -722,9 +719,9 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
 /// forwards `SIGINT` to worker process groups, exits 130 (`128 + SIGINT`),
 /// and emits OSC 7501 `working` -> `clear` (never `done` or `error`).
 #[test]
-fn test_parallel_real_pty_watch_and_sigint_clean_termination() {
+fn parallel_real_pty_watch_and_sigint_clean_termination() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+    let repo_dir = init_parallel_repo(&tmp, "EXAMPLE");
     create_task(&repo_dir, tmp.path(), "Slow one", "1");
     create_task(&repo_dir, tmp.path(), "Slow two", "2");
 
@@ -744,7 +741,7 @@ fn test_parallel_real_pty_watch_and_sigint_clean_termination() {
     let orig_path = std::env::var("PATH").unwrap_or_default();
     let test_path = format!("{}:{orig_path}", bin_dir.display());
 
-    let (mut master, slave) = open_pty_pair(120, 30);
+    let (mut master, slave) = open_pty_pair(30, 120, false);
     let slave_out = slave.try_clone().unwrap();
     let slave_err = slave.try_clone().unwrap();
 
@@ -843,9 +840,9 @@ fn test_parallel_real_pty_watch_and_sigint_clean_termination() {
 /// printing the clean summary; real non-interactive `SIGTERM` exits 143
 /// (`128 + SIGTERM`) and terminates workers promptly.
 #[test]
-fn test_parallel_real_pty_dumb_term_and_sigterm_handling() {
+fn parallel_real_pty_dumb_term_and_sigterm_handling() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = init_tasks_repo(&tmp, "EXAMPLE");
+    let repo_dir = init_parallel_repo(&tmp, "EXAMPLE");
     create_task(&repo_dir, tmp.path(), "Dumb one", "1");
     create_task(&repo_dir, tmp.path(), "Dumb two", "2");
 
@@ -865,7 +862,7 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
     let test_path = format!("{}:{orig_path}", bin_dir.display());
 
     // 1. Real PTY with TERM=dumb skips alt-screen and OSC 7501.
-    let (mut master, slave) = open_pty_pair(120, 30);
+    let (mut master, slave) = open_pty_pair(30, 120, false);
     let slave_out = slave.try_clone().unwrap();
     let slave_err = slave.try_clone().unwrap();
 

@@ -10,7 +10,7 @@ use tasks::cli::workflow::{TaskSessionRecord, run_lock_path, task_lock_path, wri
 use tasks::state::{LockError, StateLock, probe_lock_held};
 
 #[test]
-fn test_state_dir_uses_common_dir_tasks_and_rejects_symlink_and_file() {
+fn state_dir_uses_common_dir_tasks_and_rejects_symlink_and_file() {
     let repo = TestRepo::new("DEMO");
     repo.create_task("First task", "requirements");
 
@@ -84,7 +84,7 @@ fn test_state_dir_uses_common_dir_tasks_and_rejects_symlink_and_file() {
 }
 
 #[test]
-fn test_task_lock_prefix_naming_run_collision_guard_and_busy_diagnostics() {
+fn task_lock_prefix_naming_run_collision_guard_and_busy_diagnostics() {
     // 1. Standard prefix (`DEMO`) uses `demo-<N>.lock` and Go busy diagnostics.
     let demo = TestRepo::new("DEMO");
     demo.create_task("Lock diag task", "requirements");
@@ -202,7 +202,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
 }
 
 #[test]
-fn test_lock_lending_across_sigkill_and_background_grandchildren() {
+fn lock_lending_across_sigkill_and_background_grandchildren() {
     let repo = TestRepo::new("LEND");
     repo.create_task("SIGKILL run launcher", "requirements");
     repo.create_task("Background grandchild run", "requirements");

@@ -1,32 +1,22 @@
 use std::fs;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::thread;
 
-use crate::common::{PtyOptions, PtySize, open_pty, pty_stdio_all, send_signal, set_nonblocking};
-use crate::fixtures::{clean_env, invoke_cli, run_git, tasks_cmd, test_sig_env, write_executable};
-use tasks::discovery::{OpenHooks, open_fail_closed};
-use tasks::store::TaskStore;
+use crate::fixtures::{
+    PtyRunConfig, init_tasks_repo_with, invoke_cli, run_git, run_tasks_pty_combined,
+    run_tasks_pty_until, tasks_cmd, write_executable,
+};
 use tempfile::TempDir;
 
-fn init_tasks_repo(tmp: &TempDir, prefix: &str) -> (PathBuf, PathBuf) {
-    let home = tmp.path().join("home");
-    let repo = tmp.path().join("repo");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-    run_git(&repo, &["init", "-b", "main"]);
-    fs::write(repo.join("README.md"), "hello\n").unwrap();
-    fs::write(repo.join(".gitignore"), ".agent-worktrees/\n").unwrap();
-    run_git(&repo, &["add", "README.md", ".gitignore"]);
-    run_git(&repo, &["commit", "-m", "initial"]);
-
-    let repo = fs::canonicalize(&repo).unwrap();
-    let home = fs::canonicalize(&home).unwrap();
-    let env = clean_env(&home);
-    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-    TaskStore::init(&opened, &env, prefix, None, &test_sig_env(), false).unwrap();
-    (repo, home)
+fn pty_cfg<'a>(extra_env: &'a [(&'a str, &'a str)]) -> PtyRunConfig<'a> {
+    PtyRunConfig {
+        rows: 24,
+        cols: 100,
+        disable_onlcr: false,
+        extra_env,
+        ..PtyRunConfig::default()
+    }
 }
 
 fn run_piped_bin(
@@ -52,112 +42,10 @@ fn run_piped_bin(
     )
 }
 
-fn run_in_pty(
-    repo: &Path,
-    home: &Path,
-    args: &[&str],
-    extra_env: &[(&str, &str)],
-) -> (i32, String) {
-    let (mut master, slave) = open_pty(PtyOptions {
-        size: Some(PtySize {
-            rows: 24,
-            cols: 100,
-        }),
-        disable_onlcr: false,
-    });
-    let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
-
-    let mut cmd = tasks_cmd(repo, home);
-    cmd.args(args)
-        .env("TERM", "xterm-256color")
-        .stdin(slave_in)
-        .stdout(slave_out)
-        .stderr(slave_err);
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    let mut child = cmd.spawn().expect("spawn tasks in pty");
-    drop(cmd);
-
-    let reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = master.read_to_end(&mut buf);
-        buf
-    });
-    let status = child.wait().expect("wait tasks");
-    let bytes = reader.join().unwrap();
-    (
-        status.code().unwrap_or(1),
-        String::from_utf8_lossy(&bytes).into_owned(),
-    )
-}
-
-fn run_in_pty_until(
-    repo: &Path,
-    home: &Path,
-    args: &[&str],
-    extra_env: &[(&str, &str)],
-    sentinel: &str,
-) -> String {
-    let (mut master, slave) = open_pty(PtyOptions {
-        size: Some(PtySize {
-            rows: 24,
-            cols: 100,
-        }),
-        disable_onlcr: false,
-    });
-    let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
-
-    let mut cmd = tasks_cmd(repo, home);
-    cmd.args(args)
-        .env("TERM", "xterm-256color")
-        .stdin(slave_in)
-        .stdout(slave_out)
-        .stderr(slave_err);
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    let mut child = cmd.spawn().expect("spawn tasks in pty");
-    drop(cmd);
-
-    let child_pid = child.id() as libc::pid_t;
-    let sentinel = sentinel.to_owned();
-    let reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        set_nonblocking(&master);
-        loop {
-            match master.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    buf.extend_from_slice(&chunk[..n]);
-                    if String::from_utf8_lossy(&buf).contains(&sentinel) {
-                        let _ = send_signal(child_pid, libc::SIGINT);
-                        break;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if std::time::Instant::now() >= deadline {
-                        let _ = send_signal(child_pid, libc::SIGKILL);
-                        break;
-                    }
-                    thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(_) => break,
-            }
-        }
-        buf
-    });
-    let _ = child.wait();
-    let bytes = reader.join().unwrap();
-    String::from_utf8_lossy(&bytes).into_owned()
-}
-
 #[test]
-fn test_help_usage_exit_codes_and_typo_autocorrection_parity() {
+fn help_usage_exit_codes_and_typo_autocorrection() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "PAR");
+    let (repo, home) = init_tasks_repo_with(&tmp, "PAR", None, false);
     let (code, out, err) = invoke_cli(&repo, &home, &["init"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(
@@ -279,9 +167,9 @@ fn test_help_usage_exit_codes_and_typo_autocorrection_parity() {
 }
 
 #[test]
-fn test_show_archived_worktree_missing_check_multi_and_editor_banners_parity() {
+fn show_archived_worktree_missing_check_multi_and_editor_banners() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "PAR");
+    let (repo, home) = init_tasks_repo_with(&tmp, "PAR", None, false);
     let (code, _, err) = invoke_cli(&repo, &home, &["init"]);
     assert_eq!(code, 0, "{err}");
 
@@ -355,11 +243,11 @@ fn test_show_archived_worktree_missing_check_multi_and_editor_banners_parity() {
     write_executable(&noop_editor, "#!/bin/sh\nexit 0\n");
     let ed_str = noop_editor.to_str().unwrap();
 
-    let (code, out) = run_in_pty(
+    let (code, out) = run_tasks_pty_combined(
         &repo,
         &home,
         &["create", "Cancelled"],
-        &[("EDITOR", ed_str)],
+        pty_cfg(&[("EDITOR", ed_str)]),
     );
     assert_eq!(code, 1);
     assert!(
@@ -367,7 +255,8 @@ fn test_show_archived_worktree_missing_check_multi_and_editor_banners_parity() {
         "{out:?}"
     );
 
-    let (code, out) = run_in_pty(&repo, &home, &["edit", "1"], &[("EDITOR", ed_str)]);
+    let (code, out) =
+        run_tasks_pty_combined(&repo, &home, &["edit", "1"], pty_cfg(&[("EDITOR", ed_str)]));
     assert_eq!(code, 0);
     assert!(
         out.contains("\x1b[1mEditing\x1b[0m \x1b[4mPAR-1\x1b[0m \x1b[3mFirst\x1b[0m. Save and quit to commit; leave unchanged to cancel."),
@@ -375,7 +264,12 @@ fn test_show_archived_worktree_missing_check_multi_and_editor_banners_parity() {
     );
     assert!(out.contains("Unchanged:"), "{out:?}");
 
-    let (code, out) = run_in_pty(&repo, &home, &["comment", "1"], &[("EDITOR", ed_str)]);
+    let (code, out) = run_tasks_pty_combined(
+        &repo,
+        &home,
+        &["comment", "1"],
+        pty_cfg(&[("EDITOR", ed_str)]),
+    );
     assert_eq!(code, 1);
     assert!(
         out.contains("\x1b[4mPAR-1\x1b[0m: \x1b[3mFirst\x1b[0m")
@@ -384,7 +278,12 @@ fn test_show_archived_worktree_missing_check_multi_and_editor_banners_parity() {
         "{out:?}"
     );
 
-    let (code, out) = run_in_pty(&repo, &home, &["close", "1"], &[("EDITOR", ed_str)]);
+    let (code, out) = run_tasks_pty_combined(
+        &repo,
+        &home,
+        &["close", "1"],
+        pty_cfg(&[("EDITOR", ed_str)]),
+    );
     assert_eq!(code, 1);
     assert!(
         out.contains("Write the comment, then save and quit. Leave it empty to cancel.")
@@ -418,9 +317,12 @@ fn test_show_archived_worktree_missing_check_multi_and_editor_banners_parity() {
 }
 
 #[test]
-fn test_run_missing_pi_needs_attention_styling_and_tail_header_parity() {
+fn run_missing_pi_needs_attention_styling_and_tail_header() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "RUN");
+    let (repo, home) = init_tasks_repo_with(&tmp, "RUN", None, false);
+    fs::write(repo.join(".gitignore"), ".agent-worktrees/\n").unwrap();
+    run_git(&repo, &["add", ".gitignore"]);
+    run_git(&repo, &["commit", "-m", "ignore worktrees"]);
     let (code, _, err) = invoke_cli(&repo, &home, &["init"]);
     assert_eq!(code, 0, "{err}");
     let (code, _, err) = invoke_cli(&repo, &home, &["create", "Task one", "--body", "Do it"]);
@@ -457,7 +359,8 @@ printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop",
         bin_dir.display()
     );
 
-    let (code, pty_out) = run_in_pty(&repo, &home, &["run", "1"], &[("PATH", &path_env)]);
+    let (code, pty_out) =
+        run_tasks_pty_combined(&repo, &home, &["run", "1"], pty_cfg(&[("PATH", &path_env)]));
     assert_eq!(code, 1);
     assert!(
         pty_out.contains("\x1b[1;4mNeeds attention:\x1b[0m API key required."),
@@ -465,7 +368,13 @@ printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop",
     );
 
     // `tasks tail 1` prints Go-format stderr header and Go-format styled entries on PTY!
-    let tail_pty = run_in_pty_until(&repo, &home, &["tail", "1"], &[], "[result bash: ok]");
+    let tail_pty = run_tasks_pty_until(
+        &repo,
+        &home,
+        &["tail", "1"],
+        pty_cfg(&[]),
+        "[result bash: ok]",
+    );
     assert!(
         tail_pty.contains("RUN-1: Task one")
             && tail_pty.contains("Following ")
@@ -479,11 +388,11 @@ printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop",
     );
 
     // `NO_COLOR=""` (present, even empty) disables ANSI color in `tasks tail` on a PTY.
-    let tail_no_color = run_in_pty_until(
+    let tail_no_color = run_tasks_pty_until(
         &repo,
         &home,
         &["tail", "1"],
-        &[("NO_COLOR", "")],
+        pty_cfg(&[("NO_COLOR", "")]),
         "[result bash: ok]",
     );
     assert!(
@@ -505,13 +414,13 @@ printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop",
 }
 
 #[test]
-fn test_tail_epipe_invalid_header_legacy_launch_and_infer_wrapper() {
+fn tail_epipe_invalid_header_legacy_launch_and_infer_wrapper() {
     use std::io::{BufRead, BufReader, Write as _};
     use tasks::cli::workflow::{TaskSessionRecord, legacy_session_launch_path, write_task_session};
     use tasks::state::repo_state_dir;
 
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "TAIL");
+    let (repo, home) = init_tasks_repo_with(&tmp, "TAIL", None, false);
     let (code, _, err) = invoke_cli(&repo, &home, &["create", "Tail target", "--body", "spec"]);
     assert_eq!(code, 0, "{err}");
     let (code, _, err) = invoke_cli(&repo, &home, &["create", "Second task", "--body", "spec"]);
@@ -562,7 +471,8 @@ fn test_tail_epipe_invalid_header_legacy_launch_and_infer_wrapper() {
     let launch_path = legacy_session_launch_path(&state_dir, &canonical_wt_str, 1);
     fs::write(&launch_path, format!("{}\n", legacy_session_path.display())).unwrap();
 
-    let pty_legacy = run_in_pty_until(&repo, &home, &["tail", "1"], &[], "LEGACY_LINE_39");
+    let pty_legacy =
+        run_tasks_pty_until(&repo, &home, &["tail", "1"], pty_cfg(&[]), "LEGACY_LINE_39");
     assert!(
         pty_legacy.contains("TAIL-1: Tail target") && pty_legacy.contains("LEGACY_LINE_0"),
         "expected legacy fallback output, got: {pty_legacy:?}"
@@ -581,7 +491,8 @@ fn test_tail_epipe_invalid_header_legacy_launch_and_infer_wrapper() {
         },
     )
     .unwrap();
-    let pty_legacy_claim = run_in_pty_until(&repo, &home, &["tail", "1"], &[], "LEGACY_LINE_39");
+    let pty_legacy_claim =
+        run_tasks_pty_until(&repo, &home, &["tail", "1"], pty_cfg(&[]), "LEGACY_LINE_39");
     assert!(
         pty_legacy_claim.contains("LEGACY_LINE_39"),
         "expected legacy fallback with empty session_file, got: {pty_legacy_claim:?}"

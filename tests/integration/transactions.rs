@@ -16,7 +16,7 @@ use tasks::worktrees::ActorSignature;
 use tempfile::TempDir;
 
 #[test]
-fn test_ref_transaction_cas_lock_guards_and_delete() {
+fn ref_transaction_cas_lock_guards_and_delete() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
@@ -86,7 +86,7 @@ fn test_ref_transaction_cas_lock_guards_and_delete() {
 }
 
 #[test]
-fn test_ref_transaction_prepared_lock_continuity_exact_case_and_no_prevalidation_dirs() {
+fn ref_transaction_prepared_lock_continuity_and_abort() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
@@ -178,8 +178,27 @@ fn test_ref_transaction_prepared_lock_continuity_exact_case_and_no_prevalidation
         reference_exact(&opened, "refs/heads/topic").unwrap().id,
         Some(c2)
     );
+}
 
-    // 3. No `fs::create_dir_all` before validation succeeds, and CAS failure cleans up empty dirs.
+#[test]
+fn ref_transaction_no_prevalidation_dirs_cas_errors_and_exact_case() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    let c1 = commit_files(&repo_dir, &[("a.txt", "1\n")], "c1");
+    let c2 = commit_files(&repo_dir, &[("a.txt", "2\n")], "c2");
+    run_git(&repo_dir, &["branch", "topic", &c2.to_string()]);
+    run_git(&repo_dir, &["branch", "lower/a", &c1.to_string()]);
+
+    let opened = open_default(&repo_dir);
+    let actor = ActorSignature {
+        name: "Publisher".into(),
+        email: "pub@example.invalid".into(),
+        unix_seconds: 1700000100,
+        offset_minutes: 0,
+    };
+
+    // 1. No `fs::create_dir_all` before validation succeeds, and CAS failure cleans up empty dirs.
     let mut bad_del = BTreeMap::new();
     bad_del.insert("refs/heads/no-dir-1/sub".to_string(), None);
     assert!(matches!(
@@ -386,7 +405,7 @@ fn test_ref_transaction_prepared_lock_continuity_exact_case_and_no_prevalidation
 }
 
 #[test]
-fn test_signatures_branch_context_and_commit_signing_roundtrip() {
+fn signatures_branch_context_and_commit_signing_roundtrip() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
@@ -460,7 +479,7 @@ fn test_signatures_branch_context_and_commit_signing_roundtrip() {
 }
 
 #[test]
-fn test_raw_gpgsig_byte_fidelity_negative_zero_header_order_and_extra_headers() {
+fn raw_gpgsig_byte_fidelity_negative_zero_header_order_and_extra_headers() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
@@ -599,7 +618,7 @@ dup\n"
 }
 
 #[test]
-fn test_fallback_signature_uses_local_timezone_offset() {
+fn fallback_signature_uses_local_timezone_offset() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
@@ -754,7 +773,7 @@ fn test_fallback_signature_uses_local_timezone_offset() {
 }
 
 #[test]
-fn test_raw_extract_commit_signature_roundtrip_with_negative_zero_encoding_and_mergetag() {
+fn raw_extract_commit_signature_roundtrip_with_negative_zero_encoding_and_mergetag() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
