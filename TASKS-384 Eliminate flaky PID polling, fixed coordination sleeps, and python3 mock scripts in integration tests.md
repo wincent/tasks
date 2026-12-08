@@ -1,6 +1,6 @@
 # TASKS-384: Eliminate flaky PID polling, fixed coordination sleeps, and python3 mock scripts in integration tests
 
-Status: open
+Status: active
 
 ## Description
 
