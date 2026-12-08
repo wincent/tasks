@@ -1,6 +1,6 @@
 # TASKS-372: Fix split_git_cmdline whitespace handling and gpg.openpgp.program precedence in src/signing.rs
 
-Status: active
+Status: merged
 
 ## Description
 
