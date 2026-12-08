@@ -12,8 +12,9 @@ pub(crate) mod signal;
 use std::sync::Once;
 
 pub(crate) use fs::{
-    EntryKind, fstatat_nofollow, geteuid, mkdirat, openat_create_excl_nofollow,
-    openat_dir_nofollow, set_nonblocking, symlinkat, unlinkat,
+    EntryKind, EntryStat, dir_fd_is_empty, fstatat_nofollow, fstatat_stat_nofollow, geteuid,
+    mkdirat, openat_create_excl_nofollow, openat_dir_nofollow, openat_readonly_nofollow,
+    readlinkat, set_nonblocking, symlinkat, unlinkat,
 };
 pub(crate) use process::{
     DirectExecConfig, PreparedExec, adopt_inherited_fd, configure_detached_child,

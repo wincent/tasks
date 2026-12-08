@@ -8,7 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::sys::{self, EntryKind};
+use crate::sys::{self, EntryKind, EntryStat};
 
 pub const MAX_CONFIG_BYTES: u64 = 8 << 20; // 8 MiB (matches configurationParseCacheBytes)
 pub const MAX_COMMONDIR_BYTES: u64 = 64 << 10; // 64 KiB
@@ -584,6 +584,180 @@ pub fn remove_worktree_entry(root: &Path, rela_path: &[u8]) -> Result<bool, Stri
         .map_err(|e| format!("remove '{}': {e}", String::from_utf8_lossy(rela_path)))
 }
 
+/// Remove an empty directory at `rela_path` under `root` without ever
+/// traversing symlinked parent directories or `.git` components, and without
+/// unlinking files or symlinks (`unlinkat(..., AT_REMOVEDIR)`).
+pub fn remove_worktree_empty_dir(root: &Path, rela_path: &[u8]) -> Result<bool, String> {
+    let parts = validate_worktree_rel_path(rela_path)?;
+    let (&leaf, parents) = parts.split_last().unwrap();
+    let Some(parent_fd) = open_or_create_parent_dir(root, parents, false, rela_path)? else {
+        return Ok(false);
+    };
+    let c_leaf = to_c_path(leaf)?;
+    match sys::unlinkat(&parent_fd, &c_leaf, true) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!(
+            "remove empty dir '{}': {err}",
+            String::from_utf8_lossy(rela_path)
+        )),
+    }
+}
+
+/// Coarse file type returned by `inspect_worktree_entry`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeEntryKind {
+    Dir,
+    File,
+    Symlink,
+    Other,
+}
+
+impl From<EntryKind> for WorktreeEntryKind {
+    fn from(kind: EntryKind) -> Self {
+        match kind {
+            EntryKind::Dir => Self::Dir,
+            EntryKind::File => Self::File,
+            EntryKind::Symlink => Self::Symlink,
+            EntryKind::Other => Self::Other,
+        }
+    }
+}
+
+/// `lstat`-equivalent metadata for a leaf inspected under a verified parent
+/// directory FD anchored at a worktree root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorktreeEntryStat {
+    pub kind: WorktreeEntryKind,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+impl From<EntryStat> for WorktreeEntryStat {
+    fn from(stat: EntryStat) -> Self {
+        Self {
+            kind: stat.kind.into(),
+            dev: stat.dev,
+            ino: stat.ino,
+        }
+    }
+}
+
+/// An existing worktree leaf anchored to its verified (non-symlink) parent
+/// directory FD. Follow-up operations (`open_regular_file`, `read_link`,
+/// `is_empty_dir`) run `*at` syscalls directly against `parent_fd`, avoiding
+/// path-based parent-symlink TOCTOU windows.
+pub struct WorktreeLeaf {
+    parent_fd: OwnedFd,
+    leaf: CString,
+    stat: WorktreeEntryStat,
+}
+
+impl WorktreeLeaf {
+    pub fn stat(&self) -> WorktreeEntryStat {
+        self.stat
+    }
+
+    /// Open this leaf as a regular file relative to its verified parent FD
+    /// using `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verified with
+    /// `fstat`.
+    pub fn open_regular_file(&self) -> Result<(File, Metadata), SafeFsError> {
+        let file = sys::openat_readonly_nofollow(&self.parent_fd, &self.leaf).map_err(|err| {
+            let raw = err.raw_os_error().unwrap_or(0);
+            if err.kind() == io::ErrorKind::NotFound {
+                return SafeFsError::NotFound;
+            }
+            if raw == libc::ELOOP
+                || raw == libc::EISDIR
+                || raw == libc::ENXIO
+                || raw == libc::EOPNOTSUPP
+            {
+                return SafeFsError::NotRegularFile;
+            }
+            SafeFsError::Io(err)
+        })?;
+        let meta = file.metadata().map_err(SafeFsError::Io)?;
+        if !meta.file_type().is_file() {
+            return Err(SafeFsError::NotRegularFile);
+        }
+        Ok((file, meta))
+    }
+
+    /// Read this leaf's symlink target bytes relative to its verified parent FD.
+    pub fn read_link(&self) -> io::Result<Vec<u8>> {
+        sys::readlinkat(&self.parent_fd, &self.leaf)
+    }
+
+    /// Open this leaf as a directory without following symlinks and check
+    /// whether it contains any entries other than `.` and `..`.
+    pub fn is_empty_dir(&self) -> io::Result<bool> {
+        let dir_fd = sys::openat_dir_nofollow(&self.parent_fd, &self.leaf)?;
+        sys::dir_fd_is_empty(dir_fd)
+    }
+}
+
+/// Inspect `rela_path` under `root` by walking every parent component with
+/// `O_DIRECTORY | O_NOFOLLOW` and `fstatat(..., AT_SYMLINK_NOFOLLOW)` on the
+/// leaf.
+///
+/// Returns `Ok(None)` when a parent component or the leaf does not exist, or
+/// when a non-directory/symlink parent prefix is listed in `scheduled_deletes`
+/// (in which case the symlink is never traversed). Refuses any other symlinked
+/// or non-directory parent component.
+pub fn inspect_worktree_entry(
+    root: &Path,
+    rela_path: &[u8],
+    scheduled_deletes: &std::collections::HashSet<&[u8]>,
+) -> Result<Option<WorktreeLeaf>, String> {
+    let parts = validate_worktree_rel_path(rela_path)?;
+    let (&leaf, parents) = parts.split_last().unwrap();
+    let mut dir = open_worktree_root_dir(root)?;
+    let mut prefix = Vec::new();
+    for &comp in parents {
+        if !prefix.is_empty() {
+            prefix.push(b'/');
+        }
+        prefix.extend_from_slice(comp);
+        let c_comp = to_c_path(comp)?;
+        match sys::openat_dir_nofollow(&dir, &c_comp) {
+            Ok(next) => {
+                dir = next;
+            }
+            Err(err) => {
+                let raw = err.raw_os_error().unwrap_or(0);
+                if err.kind() == io::ErrorKind::NotFound {
+                    return Ok(None);
+                }
+                if raw == libc::ELOOP || raw == libc::ENOTDIR {
+                    if scheduled_deletes.contains(prefix.as_slice()) {
+                        return Ok(None);
+                    }
+                    return Err(format!(
+                        "refusing symlinked or non-directory parent '{}' for '{}': {err}",
+                        String::from_utf8_lossy(&prefix),
+                        String::from_utf8_lossy(rela_path)
+                    ));
+                }
+                return Err(format!(
+                    "open parent directory for '{}': {err}",
+                    String::from_utf8_lossy(rela_path)
+                ));
+            }
+        }
+    }
+    let c_leaf = to_c_path(leaf)?;
+    let Some(stat) = sys::fstatat_stat_nofollow(&dir, &c_leaf)
+        .map_err(|e| format!("inspect '{}': {e}", String::from_utf8_lossy(rela_path)))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(WorktreeLeaf {
+        parent_fd: dir,
+        leaf: c_leaf,
+        stat: stat.into(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1087,5 +1261,139 @@ mod tests {
             fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o700)).unwrap();
             fs::set_permissions(&nox_sub, fs::Permissions::from_mode(0o700)).unwrap();
         }
+    }
+
+    #[test]
+    fn inspect_worktree_entry_anchors_reads_to_parent_fd_and_refuses_symlinked_parents() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"outside-secret\n").unwrap();
+
+        let empty_deletes = std::collections::HashSet::new();
+
+        // Missing path and missing parent return Ok(None).
+        assert!(
+            inspect_worktree_entry(&root, b"no/such/file.txt", &empty_deletes)
+                .unwrap()
+                .is_none()
+        );
+
+        // Regular file: fstatat + parent-FD open_regular_file reads exact contents.
+        write_worktree_file(&root, b"dir/file.txt", b"hello\n", false, Some(0o644)).unwrap();
+        let leaf = inspect_worktree_entry(&root, b"dir/file.txt", &empty_deletes)
+            .unwrap()
+            .expect("regular file leaf");
+        assert_eq!(leaf.stat().kind, WorktreeEntryKind::File);
+        let (mut f, meta) = leaf.open_regular_file().unwrap();
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"hello\n");
+        assert_eq!(meta.ino(), leaf.stat().ino);
+        assert_eq!(meta.dev(), leaf.stat().dev);
+
+        // Symlink leaf: read_link returns exact target bytes, open_regular_file refuses it.
+        write_worktree_symlink(&root, b"dir/link", b"file.txt", false).unwrap();
+        let sym_leaf = inspect_worktree_entry(&root, b"dir/link", &empty_deletes)
+            .unwrap()
+            .expect("symlink leaf");
+        assert_eq!(sym_leaf.stat().kind, WorktreeEntryKind::Symlink);
+        assert_eq!(sym_leaf.read_link().unwrap(), b"file.txt");
+        assert!(matches!(
+            sym_leaf.open_regular_file(),
+            Err(SafeFsError::NotRegularFile)
+        ));
+
+        // Empty vs non-empty directory.
+        ensure_worktree_empty_dir(&root, b"dir/empty_sub", false).unwrap();
+        let empty_dir_leaf = inspect_worktree_entry(&root, b"dir/empty_sub", &empty_deletes)
+            .unwrap()
+            .expect("empty dir leaf");
+        assert_eq!(empty_dir_leaf.stat().kind, WorktreeEntryKind::Dir);
+        assert!(empty_dir_leaf.is_empty_dir().unwrap());
+
+        let nonempty_dir_leaf = inspect_worktree_entry(&root, b"dir", &empty_deletes)
+            .unwrap()
+            .expect("non-empty dir leaf");
+        assert_eq!(nonempty_dir_leaf.stat().kind, WorktreeEntryKind::Dir);
+        assert!(!nonempty_dir_leaf.is_empty_dir().unwrap());
+
+        // FIFO leaf: open_regular_file rejects without blocking.
+        make_fifo(&root.join("dir/trap.fifo"));
+        let fifo_leaf = inspect_worktree_entry(&root, b"dir/trap.fifo", &empty_deletes)
+            .unwrap()
+            .expect("fifo leaf");
+        assert_eq!(fifo_leaf.stat().kind, WorktreeEntryKind::Other);
+        assert!(matches!(
+            fifo_leaf.open_regular_file(),
+            Err(SafeFsError::NotRegularFile)
+        ));
+
+        // Symlinked parent is refused when not in scheduled_deletes, and returns
+        // Ok(None) without traversing when listed in scheduled_deletes.
+        symlink(&outside, root.join("escape")).unwrap();
+        let err = inspect_worktree_entry(&root, b"escape/secret.txt", &empty_deletes)
+            .err()
+            .expect("expected symlinked parent refusal");
+        assert!(
+            err.contains("refusing symlinked or non-directory parent 'escape'"),
+            "{err}"
+        );
+        let mut scheduled = std::collections::HashSet::new();
+        scheduled.insert(b"escape".as_slice());
+        assert!(
+            inspect_worktree_entry(&root, b"escape/secret.txt", &scheduled)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn remove_worktree_empty_dir_prunes_empty_dirs_and_refuses_symlinks_and_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(outside.join("empty")).unwrap();
+
+        // 1. Removes empty nested directory and returns false when already absent.
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        assert!(remove_worktree_empty_dir(&root, b"a/b").unwrap());
+        assert!(!root.join("a/b").exists());
+        assert!(!remove_worktree_empty_dir(&root, b"a/b").unwrap());
+        assert!(remove_worktree_empty_dir(&root, b"a").unwrap());
+        assert!(!root.join("a").exists());
+
+        // 2. Refuses non-empty directory.
+        write_worktree_file(&root, b"keep/file.txt", b"x", false, None).unwrap();
+        assert!(remove_worktree_empty_dir(&root, b"keep").is_err());
+        assert!(root.join("keep/file.txt").exists());
+
+        // 3. Refuses regular file leaf without unlinking it.
+        assert!(remove_worktree_empty_dir(&root, b"keep/file.txt").is_err());
+        assert!(root.join("keep/file.txt").exists());
+
+        // 4. Refuses symlinked ancestor without touching outside directory.
+        symlink(&outside, root.join("link")).unwrap();
+        let anc_err = remove_worktree_empty_dir(&root, b"link/empty").unwrap_err();
+        assert!(
+            anc_err.contains("symlinked or non-directory parent"),
+            "{anc_err}"
+        );
+        assert!(outside.join("empty").is_dir());
+
+        // 5. Refuses symlink leaf (even pointing to an empty directory) without
+        //    unlinking the symlink or removing the target directory.
+        symlink(outside.join("empty"), root.join("keep/symdir")).unwrap();
+        assert!(remove_worktree_empty_dir(&root, b"keep/symdir").is_err());
+        assert!(
+            fs::symlink_metadata(root.join("keep/symdir"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(outside.join("empty").is_dir());
     }
 }

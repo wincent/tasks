@@ -1,14 +1,23 @@
 use std::ffi::CStr;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 
-/// Coarse file type returned by `fstatat_nofollow`.
+/// Coarse file type returned by `fstatat_nofollow` / `fstatat_stat_nofollow`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntryKind {
     Dir,
+    File,
     Symlink,
     Other,
+}
+
+/// Minimal `lstat`-equivalent metadata returned by `fstatat_stat_nofollow`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EntryStat {
+    pub(crate) kind: EntryKind,
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
 }
 
 /// Set or clear `O_NONBLOCK` on an open file descriptor.
@@ -68,6 +77,21 @@ pub(crate) fn openat_dir_nofollow(dir: &impl AsFd, name: &CStr) -> io::Result<Ow
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// Open an existing entry `name` relative to `dir` for reading with
+/// `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
+pub(crate) fn openat_readonly_nofollow(dir: &impl AsFd, name: &CStr) -> io::Result<File> {
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: `dir` is a live borrowed directory fd and `name` is a valid
+    // NUL-terminated `CStr`. `O_CREAT` is not set, so no mode argument is used.
+    let fd = unsafe { libc::openat(dir.as_fd().as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd >= 0` was just returned by `openat`, transferring sole
+    // ownership of the opened file descriptor to `File`.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
 /// Atomically create a new regular file `name` relative to `dir` with
 /// `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` and `mode`.
 pub(crate) fn openat_create_excl_nofollow(
@@ -108,7 +132,7 @@ pub(crate) fn mkdirat(dir: &impl AsFd, name: &CStr, mode: u32) -> io::Result<()>
 
 /// Inspect the entry `name` relative to `dir` without following symlinks
 /// (`AT_SYMLINK_NOFOLLOW`). Returns `Ok(None)` if `name` does not exist.
-pub(crate) fn fstatat_nofollow(dir: &impl AsFd, name: &CStr) -> io::Result<Option<EntryKind>> {
+pub(crate) fn fstatat_stat_nofollow(dir: &impl AsFd, name: &CStr) -> io::Result<Option<EntryStat>> {
     // SAFETY: `libc::stat` is a plain C POD struct where all-zero bits are
     // valid prior to initialization by `fstatat`.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -125,16 +149,131 @@ pub(crate) fn fstatat_nofollow(dir: &impl AsFd, name: &CStr) -> io::Result<Optio
     if rc == 0 {
         let kind = match st.st_mode & libc::S_IFMT {
             libc::S_IFDIR => EntryKind::Dir,
+            libc::S_IFREG => EntryKind::File,
             libc::S_IFLNK => EntryKind::Symlink,
             _ => EntryKind::Other,
         };
-        return Ok(Some(kind));
+        #[allow(clippy::unnecessary_cast)]
+        return Ok(Some(EntryStat {
+            kind,
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+        }));
     }
     let err = io::Error::last_os_error();
     if err.kind() == io::ErrorKind::NotFound {
         Ok(None)
     } else {
         Err(err)
+    }
+}
+
+/// Inspect the entry `name` relative to `dir` without following symlinks
+/// (`AT_SYMLINK_NOFOLLOW`), returning only its coarse `EntryKind`.
+pub(crate) fn fstatat_nofollow(dir: &impl AsFd, name: &CStr) -> io::Result<Option<EntryKind>> {
+    Ok(fstatat_stat_nofollow(dir, name)?.map(|s| s.kind))
+}
+
+/// Read the target bytes of symbolic link `name` relative to `dir`.
+pub(crate) fn readlinkat(dir: &impl AsFd, name: &CStr) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; 256];
+    loop {
+        // SAFETY: `dir` is a live borrowed directory fd, `name` is a valid
+        // NUL-terminated `CStr`, and `buf` is a valid writable buffer of length
+        // `buf.len()`.
+        let n = unsafe {
+            libc::readlinkat(
+                dir.as_fd().as_raw_fd(),
+                name.as_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = n as usize;
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(buf);
+        }
+        if buf.len() >= 1 << 20 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "symlink target exceeds maximum supported length",
+            ));
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
+}
+
+fn clear_errno() {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    // SAFETY: `__error()` returns a valid thread-local pointer to `errno`.
+    unsafe {
+        *libc::__error() = 0;
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: `__errno_location()` returns a valid thread-local pointer to `errno`.
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+}
+
+/// Return `true` if the open directory `dir_fd` contains no entries other than
+/// `.` and `..`. Takes ownership of `dir_fd`.
+pub(crate) fn dir_fd_is_empty(dir_fd: OwnedFd) -> io::Result<bool> {
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid `DIR*` returned by `fdopendir` and
+            // closed exactly once here.
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+
+    let raw_fd = dir_fd.into_raw_fd();
+    // SAFETY: `raw_fd` is a valid open directory fd whose ownership transfers
+    // to `fdopendir` on success; on failure we reclaim and close it below.
+    let dirp = unsafe { libc::fdopendir(raw_fd) };
+    if dirp.is_null() {
+        let err = io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed, so `raw_fd` was not adopted and must be
+        // closed to avoid leaking the descriptor.
+        unsafe {
+            let _ = OwnedFd::from_raw_fd(raw_fd);
+        }
+        return Err(err);
+    }
+    let _guard = DirGuard(dirp);
+
+    loop {
+        clear_errno();
+        // SAFETY: `dirp` is a valid live `DIR*` owned exclusively by `_guard`.
+        let entry = unsafe { libc::readdir(dirp) };
+        if entry.is_null() {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error().unwrap_or(0) != 0 {
+                return Err(err);
+            }
+            return Ok(true);
+        }
+        // SAFETY: `entry` is non-null and valid until the next `readdir` or
+        // `closedir`; `d_name` is a NUL-terminated C string within `dirent`.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let bytes = name.to_bytes();
+        if bytes != b"." && bytes != b".." {
+            return Ok(false);
+        }
     }
 }
 
