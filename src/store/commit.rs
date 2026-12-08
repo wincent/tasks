@@ -23,7 +23,7 @@ use crate::safe_fs::{
     write_worktree_file,
 };
 use crate::signing::{parse_signing_policy, sign_payload};
-use crate::state::atomic_write;
+use crate::state::{atomic_write, atomic_write_with_mode};
 use crate::transactions::{
     RefTransaction, SignatureEnv, TreeEdit, branch_signatures, commit_buffer, edit_tree,
     evaluate_branch_config, validate_index_format_file, write_signed_commit,
@@ -536,10 +536,10 @@ impl<'a> TaskStore<'a> {
                 } else {
                     ensure_worktree_parent_dirs(&self.worktree_path, u.path)?;
                     let full = self.worktree_path.join(u.path);
-                    atomic_write(&full, u.bytes)?;
                     if let Some(mode) = perm {
-                        fs::set_permissions(&full, fs::Permissions::from_mode(mode))
-                            .map_err(|e| format!("chmod {}: {e}", u.path))?;
+                        atomic_write_with_mode(&full, u.bytes, mode)?;
+                    } else {
+                        atomic_write(&full, u.bytes)?;
                     }
                 }
             }
@@ -1062,4 +1062,161 @@ pub(super) fn lookup_entry_in_tree(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("utf8 stdout")
+    }
+
+    #[test]
+    fn sync_checked_out_worktree_spec_preserves_executable_mode_without_path_chmod() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        fs::write(repo_dir.join("README.md"), b"hi\n").unwrap();
+        run_git(&repo_dir, &["add", "README.md"]);
+        run_git(&repo_dir, &["commit", "-m", "init"]);
+
+        let env = DiscoveryEnv {
+            home: Some(tmp.path().to_path_buf()),
+            ..DiscoveryEnv::default()
+        };
+        let sig_env = SignatureEnv {
+            author_name: Some("Test".to_string()),
+            author_email: Some("test@example.com".to_string()),
+            committer_name: Some("Test".to_string()),
+            committer_email: Some("test@example.com".to_string()),
+            ..SignatureEnv::default()
+        };
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "MODE", None, &sig_env, true).unwrap();
+
+        let rel = "MODE-1 Exec.md";
+        let initial = b"# MODE-1: Exec\n\nStatus: open\n";
+        let updated = b"# MODE-1: Exec\n\nStatus: active\n";
+
+        // 1. Update an existing file in place with mode 0o100755 (create_only = false).
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![UpsertItem {
+                        path: rel,
+                        bytes: initial,
+                        mode: 0o100755,
+                        blob_id: None,
+                        create_only: true,
+                    }],
+                    deletes: Vec::new(),
+                    message: "add exec task",
+                    require_exact_head: false,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![UpsertItem {
+                        path: rel,
+                        bytes: updated,
+                        mode: 0o100755,
+                        blob_id: None,
+                        create_only: false,
+                    }],
+                    deletes: Vec::new(),
+                    message: "update exec task",
+                    require_exact_head: false,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+
+        let task_path = store.worktree_path.join(rel);
+        let meta = fs::symlink_metadata(&task_path).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::read(&task_path).unwrap(), updated);
+        assert_eq!(
+            run_git(&store.worktree_path, &["status", "--porcelain"]).trim(),
+            ""
+        );
+
+        // 2. Directly exercise sync_checked_out_worktree_spec when the target slot
+        //    is a symlink to an outside 0o600 file: temp-FD permissions + atomic
+        //    rename replace the symlink without chmod'ing its target.
+        let outside = tmp.path().join("outside-target");
+        fs::write(&outside, b"secret\n").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_file(&task_path).unwrap();
+        symlink(&outside, &task_path).unwrap();
+
+        let wt_opened =
+            open_fail_closed(&store.worktree_path, &env, &OpenHooks::default()).unwrap();
+        let head_tree = opened
+            .repo
+            .find_commit(store.head_id)
+            .unwrap()
+            .tree_id()
+            .unwrap()
+            .detach();
+        store
+            .sync_checked_out_worktree_spec(
+                &wt_opened,
+                head_tree,
+                &[UpsertItem {
+                    path: rel,
+                    bytes: updated,
+                    mode: 0o100755,
+                    blob_id: None,
+                    create_only: false,
+                }],
+                &[],
+                None,
+            )
+            .unwrap();
+
+        let replaced_meta = fs::symlink_metadata(&task_path).unwrap();
+        assert!(replaced_meta.file_type().is_file());
+        assert!(!replaced_meta.file_type().is_symlink());
+        assert_eq!(replaced_meta.permissions().mode() & 0o777, 0o755);
+
+        let outside_meta = fs::symlink_metadata(&outside).unwrap();
+        assert_eq!(outside_meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&outside).unwrap(), b"secret\n");
+    }
 }

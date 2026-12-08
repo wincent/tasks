@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -9,7 +10,8 @@ use crate::discovery::lexically_clean;
 use crate::query::{format_utc_rfc3339_nano, parse_rfc3339_system_time};
 use crate::safe_fs::{SafeFsError, open_regular_file, read_bounded_regular_file};
 use crate::state::{
-    DurableBatch, LockError, StateLock, atomic_write, probe_lock_held, validate_existing_state_dir,
+    DurableBatch, LockError, StateLock, atomic_write_with_mode, probe_lock_held,
+    validate_existing_state_dir,
 };
 use crate::store::format_id;
 use crate::tail::{ActivityTracker, validate_header};
@@ -488,8 +490,22 @@ pub fn prepare_pi_session(
     }
 
     let sessions_dir = pi_sessions_dir(scope, home)?;
-    fs::create_dir_all(&sessions_dir)
-        .map_err(|e| format!("create Pi sessions dir {}: {e}", sessions_dir.display()))?;
+    if let Some(parent) = sessions_dir.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create Pi sessions dir {}: {e}", sessions_dir.display()))?;
+        }
+    }
+    match fs::DirBuilder::new().mode(0o700).create(&sessions_dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(format!(
+                "create Pi sessions dir {}: {e}",
+                sessions_dir.display()
+            ));
+        }
+    }
     let dir_meta = fs::symlink_metadata(&sessions_dir)
         .map_err(|e| format!("inspect Pi sessions dir {}: {e}", sessions_dir.display()))?;
     if !dir_meta.file_type().is_dir() {
@@ -509,7 +525,7 @@ pub fn prepare_pi_session(
     });
     let mut line = serde_json::to_string(&header).map_err(|e| e.to_string())?;
     line.push('\n');
-    atomic_write(&session_file, line.as_bytes())?;
+    atomic_write_with_mode(&session_file, line.as_bytes(), 0o600)?;
 
     record.session_id = Some(id);
     record.session_file = session_file.to_string_lossy().into_owned();
@@ -671,6 +687,110 @@ mod tests {
             fs::write(&launch_path, bad).unwrap();
             let err = legacy_session(&state_dir, "/tmp/wt", 1).unwrap_err();
             assert_eq!(err, "invalid saved task session path", "bad={bad:?}");
+        }
+    }
+
+    #[test]
+    fn prepare_pi_session_creates_0700_leaf_dir_and_0600_session_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = TempDir::new().unwrap();
+        let scope = tmp.path().join("repo");
+        let wt = tmp.path().join("wt-1");
+        fs::create_dir_all(&scope).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+
+        // 1. Fresh home where ancestor directories do not exist yet.
+        let fresh_home = tmp.path().join("fresh-home");
+        fs::create_dir_all(&fresh_home).unwrap();
+        let state_fresh = tmp.path().join("state-fresh");
+        let rec1 = prepare_pi_session(
+            &state_fresh,
+            &scope,
+            &wt,
+            "refs/heads/task/t-1",
+            1,
+            Some(&fresh_home),
+        )
+        .unwrap();
+        let session_path1 = Path::new(&rec1.session_file);
+        let leaf_dir1 = session_path1.parent().unwrap();
+        assert_eq!(
+            fs::symlink_metadata(leaf_dir1)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(session_path1)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // 2. Existing 0o755 parent `sessions/` directory: leaf `dev.wincent.tasks`
+        //    is still created 0o700 and the new session file is 0o600.
+        let existing_home = tmp.path().join("existing-home");
+        let sessions_parent = existing_home.join(".pi").join("agent").join("sessions");
+        fs::create_dir_all(&sessions_parent).unwrap();
+        fs::set_permissions(&sessions_parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let state_existing = tmp.path().join("state-existing");
+        let rec2 = prepare_pi_session(
+            &state_existing,
+            &scope,
+            &wt,
+            "refs/heads/task/t-2",
+            2,
+            Some(&existing_home),
+        )
+        .unwrap();
+        let session_path2 = Path::new(&rec2.session_file);
+        let leaf_dir2 = session_path2.parent().unwrap();
+        assert_eq!(
+            fs::symlink_metadata(leaf_dir2)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(session_path2)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // 3. Symlinked leaf `sessions_dir` (to an existing dir or dangling) is rejected.
+        for (name, create_target) in [("sym-dir", true), ("sym-dangling", false)] {
+            let sym_home = tmp.path().join(name);
+            let sym_parent = sym_home.join(".pi").join("agent").join("sessions");
+            fs::create_dir_all(&sym_parent).unwrap();
+            let target = tmp.path().join(format!("{name}-target"));
+            if create_target {
+                fs::create_dir(&target).unwrap();
+            }
+            symlink(&target, sym_parent.join("dev.wincent.tasks")).unwrap();
+            let state_sym = tmp.path().join(format!("state-{name}"));
+            let err = prepare_pi_session(
+                &state_sym,
+                &scope,
+                &wt,
+                "refs/heads/task/t-3",
+                3,
+                Some(&sym_home),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("session directory is not a real directory"),
+                "{name}: expected real-dir error, got: {err}"
+            );
         }
     }
 }

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -453,10 +453,21 @@ impl LockProbeCache {
 /// Durable atomic write: writes temp file in target dir, `fsync`s file, renames,
 /// and `fsync`s containing directory (ADR-0010).
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
-    atomic_write_inner(path, data, true)
+    atomic_write_inner(path, data, None, true)
 }
 
-fn atomic_write_inner(path: &Path, data: &[u8], sync_dir: bool) -> Result<(), String> {
+/// Durable atomic write that applies `mode` on the open temporary file
+/// descriptor before rename, avoiding post-rename path-based `chmod` races.
+pub fn atomic_write_with_mode(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
+    atomic_write_inner(path, data, Some(mode), true)
+}
+
+fn atomic_write_inner(
+    path: &Path,
+    data: &[u8],
+    mode: Option<u32>,
+    sync_dir: bool,
+) -> Result<(), String> {
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     let dir = parent_dir(path);
@@ -470,11 +481,12 @@ fn atomic_write_inner(path: &Path, data: &[u8], sync_dir: bool) -> Result<(), St
     for _ in 0..64 {
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = dir.join(format!(".task-{pid}-{nanos}-{seq}"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        if let Some(m) = mode {
+            opts.mode(m);
+        }
+        match opts.open(&candidate) {
             Ok(file) => {
                 opened = Some((candidate, file));
                 break;
@@ -489,6 +501,10 @@ fn atomic_write_inner(path: &Path, data: &[u8], sync_dir: bool) -> Result<(), St
     let write_res = (|| -> Result<(), String> {
         f.write_all(data)
             .map_err(|e| format!("write temp state: {e}"))?;
+        if let Some(m) = mode {
+            f.set_permissions(fs::Permissions::from_mode(m))
+                .map_err(|e| format!("chmod temp state: {e}"))?;
+        }
         f.sync_all().map_err(|e| format!("sync temp state: {e}"))?;
         Ok(())
     })();
@@ -527,7 +543,7 @@ pub struct DurableBatch {
 
 impl DurableBatch {
     pub fn atomic_write(&mut self, path: &Path, data: &[u8]) -> Result<(), String> {
-        atomic_write_inner(path, data, false)?;
+        atomic_write_inner(path, data, None, false)?;
         let clean = parent_dir(path).to_path_buf();
         if self.seen.insert(clean.clone()) {
             self.dirs.push(clean);
@@ -555,7 +571,7 @@ pub fn repo_state_dir(common_dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
     use std::process::Command;
     use std::sync::{Arc, Barrier};
 
@@ -981,5 +997,47 @@ mod tests {
             assert!(!cache.held(&lp).unwrap());
         }
         assert_eq!(cache.entries.len(), MAX_CACHED_LOCK_PROBES);
+    }
+
+    #[test]
+    fn atomic_write_with_mode_applies_mode_on_temp_fd_before_rename() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // 1. Private 0o600 file.
+        let private = tmp.path().join("private.jsonl");
+        atomic_write_with_mode(&private, b"{\"secret\":1}\n", 0o600).unwrap();
+        assert_eq!(fs::read(&private).unwrap(), b"{\"secret\":1}\n");
+        let meta = fs::symlink_metadata(&private).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        // 2. Executable 0o755 file, including overwriting an existing 0o644 file.
+        let exec = tmp.path().join("tool.sh");
+        fs::write(&exec, b"old\n").unwrap();
+        fs::set_permissions(&exec, fs::Permissions::from_mode(0o644)).unwrap();
+        atomic_write_with_mode(&exec, b"#!/bin/sh\n", 0o755).unwrap();
+        assert_eq!(fs::read(&exec).unwrap(), b"#!/bin/sh\n");
+        let exec_meta = fs::symlink_metadata(&exec).unwrap();
+        assert!(exec_meta.file_type().is_file());
+        assert_eq!(exec_meta.permissions().mode() & 0o777, 0o755);
+
+        // 3. Replacing a symlink applies mode on the temp FD before rename and
+        //    never follows the symlink to chmod its target.
+        let outside = tmp.path().join("outside-secret");
+        fs::write(&outside, b"keep-0600\n").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = tmp.path().join("swapped-exec");
+        symlink(&outside, &link).unwrap();
+
+        atomic_write_with_mode(&link, b"replaced\n", 0o755).unwrap();
+        let link_meta = fs::symlink_metadata(&link).unwrap();
+        assert!(link_meta.file_type().is_file());
+        assert!(!link_meta.file_type().is_symlink());
+        assert_eq!(link_meta.permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::read(&link).unwrap(), b"replaced\n");
+
+        let outside_meta = fs::symlink_metadata(&outside).unwrap();
+        assert_eq!(outside_meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&outside).unwrap(), b"keep-0600\n");
     }
 }
