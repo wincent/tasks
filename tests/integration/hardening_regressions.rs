@@ -3103,3 +3103,83 @@ fn core_symlinks_false_worktree_checkout_and_merge_bypass_filters() {
         "expected changed file type refusal when core.symlinks=true, got: {type_err:?}"
     );
 }
+
+#[test]
+fn status_and_index_audit_detects_unreadable_tracked_symlink_under_core_symlinks_false() {
+    if is_root() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.name", "Tester"]);
+    run_git(
+        &repo_dir,
+        &["config", "user.email", "tester@example.invalid"],
+    );
+
+    fs::write(repo_dir.join("target.txt"), "hello\n").unwrap();
+    symlink("target.txt", repo_dir.join("link_item")).unwrap();
+    run_git(&repo_dir, &["add", "target.txt", "link_item"]);
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+
+    // Disable symlinks and re-checkout `link_item` so Git materializes the
+    // tracked symlink as a regular file on disk while keeping `Mode::SYMLINK`
+    // in the index.
+    run_git(&repo_dir, &["config", "core.symlinks", "false"]);
+    fs::remove_file(repo_dir.join("link_item")).unwrap();
+    run_git(&repo_dir, &["checkout", "--", "link_item"]);
+
+    let link_path = repo_dir.join("link_item");
+    let link_meta = fs::symlink_metadata(&link_path).unwrap();
+    assert!(
+        link_meta.file_type().is_file() && !link_meta.file_type().is_symlink(),
+        "expected regular file materialization under core.symlinks=false"
+    );
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let idx = opened.repo.open_index().unwrap();
+    assert_eq!(
+        idx.entry_by_path("link_item".into())
+            .expect("tracked symlink index entry")
+            .mode,
+        gix::index::entry::Mode::SYMLINK
+    );
+
+    // Clean baseline before chmod 000.
+    let (clean, _) = status_and_index_audit(&opened, false, None).unwrap();
+    assert!(clean.is_empty(), "expected clean status, got: {clean:?}");
+
+    // chmod 000 on the materialized symlink regular file must emit
+    // STATUS_WT_UNREADABLE instead of letting gix-status abort on PermissionDenied.
+    fs::set_permissions(&link_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let (full, _) = status_and_index_audit(&opened, false, None).unwrap();
+    assert_eq!(full.len(), 1, "got: {full:?}");
+    assert_eq!(full[0].path, "link_item");
+    assert_ne!(full[0].status & STATUS_WT_UNREADABLE, 0);
+
+    let (scoped, _) = status_and_index_audit(&opened, false, Some(&["link_item"])).unwrap();
+    assert_eq!(scoped.len(), 1, "got: {scoped:?}");
+    assert_eq!(scoped[0].path, "link_item");
+    assert_ne!(scoped[0].status & STATUS_WT_UNREADABLE, 0);
+
+    let (unrelated, _) = status_and_index_audit(&opened, false, Some(&["target.txt"])).unwrap();
+    assert!(
+        unrelated.is_empty(),
+        "expected unrelated path clean, got: {unrelated:?}"
+    );
+
+    // Also verify with core.trustctime=false.
+    run_git(&repo_dir, &["config", "core.trustctime", "false"]);
+    let opened_no_ctime = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let (full_no_ctime, _) = status_and_index_audit(&opened_no_ctime, false, None).unwrap();
+    assert_eq!(full_no_ctime.len(), 1, "got: {full_no_ctime:?}");
+    assert_eq!(full_no_ctime[0].path, "link_item");
+    assert_ne!(full_no_ctime[0].status & STATUS_WT_UNREADABLE, 0);
+
+    // Restore permissions so TempDir cleans up cleanly.
+    fs::set_permissions(&link_path, fs::Permissions::from_mode(0o644)).unwrap();
+}

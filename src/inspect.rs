@@ -11,7 +11,7 @@ use gix::objs::TreeRefIter;
 use gix::status::index_worktree::Item as IwItem;
 
 use crate::discovery::{
-    DiscoveryEnv, OpenHooks, OpenedRepository, lexically_clean, open_fail_closed,
+    DiscoveryEnv, OpenHooks, OpenedRepository, lexically_clean, open_fail_closed, parse_git_bool,
 };
 use crate::history::TreeEntry;
 use crate::safe_fs::{FileIdentity, SafeFsError, open_regular_file};
@@ -718,16 +718,28 @@ impl<'a> LiteralPathMatcher<'a> {
     }
 }
 
-fn stat_matches_index_entry(meta: &fs::Metadata, stat: &gix::index::entry::Stat) -> bool {
-    if meta.mtime() < 0 || meta.ctime() < 0 || meta.mtime_nsec() < 0 || meta.ctime_nsec() < 0 {
+fn stat_matches_index_entry(
+    meta: &fs::Metadata,
+    stat: &gix::index::entry::Stat,
+    index_timestamp_secs: i64,
+) -> bool {
+    // Guard against the racy-git window: if the entry's ctime or mtime is at or
+    // after the index timestamp (at whole-second granularity, matching gix-status's
+    // default `use_nsec = false` racy check), fall back to `open_regular_file`.
+    if i64::from(stat.ctime.secs) >= index_timestamp_secs
+        || i64::from(stat.mtime.secs) >= index_timestamp_secs
+    {
         return false;
     }
-    (meta.mtime() as u32) == stat.mtime.secs
-        && (meta.mtime_nsec() as u32) == stat.mtime.nsecs
-        && (meta.ctime() as u32) == stat.ctime.secs
-        && (meta.ctime_nsec() as u32) == stat.ctime.nsecs
+    u32::try_from(meta.mtime()).ok() == Some(stat.mtime.secs)
+        && u32::try_from(meta.mtime_nsec()).ok() == Some(stat.mtime.nsecs)
+        && u32::try_from(meta.ctime()).ok() == Some(stat.ctime.secs)
+        && u32::try_from(meta.ctime_nsec()).ok() == Some(stat.ctime.nsecs)
         && u32::try_from(meta.len()).ok() == Some(stat.size)
+        && (meta.dev() as u32) == stat.dev
         && (meta.ino() as u32) == stat.ino
+        && meta.uid() == stat.uid
+        && meta.gid() == stat.gid
 }
 
 fn inspect_tracked_entry_readability(
@@ -735,6 +747,7 @@ fn inspect_tracked_entry_readability(
     idx: usize,
     workdir: &Path,
     euid: u32,
+    symlinks: bool,
     by_path: &mut BTreeMap<String, u32>,
     unreadable_indices: &mut Vec<usize>,
 ) -> Result<(), String> {
@@ -748,9 +761,12 @@ fn inspect_tracked_entry_readability(
     {
         return Ok(());
     }
-    if entry.mode != gix::index::entry::Mode::FILE
-        && entry.mode != gix::index::entry::Mode::FILE_EXECUTABLE
-    {
+    let is_regular_entry = matches!(
+        entry.mode,
+        gix::index::entry::Mode::FILE | gix::index::entry::Mode::FILE_EXECUTABLE
+    );
+    let is_symlink_as_file = !symlinks && entry.mode == gix::index::entry::Mode::SYMLINK;
+    if !is_regular_entry && !is_symlink_as_file {
         return Ok(());
     }
     let raw_path = entry.path(index);
@@ -785,7 +801,7 @@ fn inspect_tracked_entry_readability(
     }
     let needs_open = meta.uid() != euid
         || (meta.mode() & 0o400) == 0
-        || !stat_matches_index_entry(&meta, &entry.stat);
+        || !stat_matches_index_entry(&meta, &entry.stat, index.timestamp().unix_seconds());
     if !needs_open {
         return Ok(());
     }
@@ -898,10 +914,22 @@ pub fn status_and_index_audit(
 
     let matcher = literal_paths.map(LiteralPathMatcher::new);
     let euid = crate::sys::geteuid();
+    let symlinks = match opened
+        .effective_records
+        .iter()
+        .rev()
+        .find(|rec| rec.key == "core.symlinks")
+    {
+        Some(rec) => {
+            parse_git_bool(rec.value.as_deref()).map_err(|e| format!("core.symlinks: {e}"))?
+        }
+        None => true,
+    };
 
-    // Detect unreadable tracked regular files in scope so we emit STATUS_WT_UNREADABLE
-    // cleanly rather than letting `gix-status` abort on PermissionDenied or skip them
-    // when `core.trustctime=false`.
+    // Detect unreadable tracked regular files (and tracked symlinks materialized
+    // as regular files when `core.symlinks=false`) in scope so we emit
+    // STATUS_WT_UNREADABLE cleanly rather than letting `gix-status` abort on
+    // PermissionDenied or skip them when `core.trustctime=false`.
     let mut by_path: BTreeMap<String, u32> = BTreeMap::new();
     let mut unreadable_indices: Vec<usize> = Vec::new();
     match literal_paths {
@@ -912,6 +940,7 @@ pub fn status_and_index_audit(
                     idx,
                     workdir,
                     euid,
+                    symlinks,
                     &mut by_path,
                     &mut unreadable_indices,
                 )?;
@@ -934,6 +963,7 @@ pub fn status_and_index_audit(
                         idx,
                         workdir,
                         euid,
+                        symlinks,
                         &mut by_path,
                         &mut unreadable_indices,
                     )?;
@@ -948,6 +978,7 @@ pub fn status_and_index_audit(
                                 idx,
                                 workdir,
                                 euid,
+                                symlinks,
                                 &mut by_path,
                                 &mut unreadable_indices,
                             )?;
@@ -1512,7 +1543,7 @@ mod tests {
     }
 
     #[test]
-    fn stat_matches_index_entry_checks_mtime_ctime_size_and_ino() {
+    fn stat_matches_index_entry_checks_stat_identity_and_racy_git_window() {
         let tmp = tempfile::TempDir::new().unwrap();
         let file = tmp.path().join("sample.txt");
         fs::write(&file, b"hello\n").unwrap();
@@ -1533,36 +1564,73 @@ mod tests {
             gid: meta.gid(),
             size: meta.len() as u32,
         };
-        assert!(stat_matches_index_entry(&meta, &exact));
+        let fresh_index_ts = meta.ctime().max(meta.mtime()) + 1;
+        assert!(stat_matches_index_entry(&meta, &exact, fresh_index_ts));
 
         let mut diff_mtime_s = exact;
         diff_mtime_s.mtime.secs = diff_mtime_s.mtime.secs.wrapping_add(1);
-        assert!(!stat_matches_index_entry(&meta, &diff_mtime_s));
+        assert!(!stat_matches_index_entry(
+            &meta,
+            &diff_mtime_s,
+            fresh_index_ts + 2
+        ));
 
         let mut diff_mtime_ns = exact;
         diff_mtime_ns.mtime.nsecs = diff_mtime_ns.mtime.nsecs.wrapping_add(1);
-        assert!(!stat_matches_index_entry(&meta, &diff_mtime_ns));
+        assert!(!stat_matches_index_entry(
+            &meta,
+            &diff_mtime_ns,
+            fresh_index_ts
+        ));
 
         let mut diff_ctime_s = exact;
         diff_ctime_s.ctime.secs = diff_ctime_s.ctime.secs.wrapping_add(1);
-        assert!(!stat_matches_index_entry(&meta, &diff_ctime_s));
+        assert!(!stat_matches_index_entry(
+            &meta,
+            &diff_ctime_s,
+            fresh_index_ts + 2
+        ));
 
         let mut diff_ctime_ns = exact;
         diff_ctime_ns.ctime.nsecs = diff_ctime_ns.ctime.nsecs.wrapping_add(1);
-        assert!(!stat_matches_index_entry(&meta, &diff_ctime_ns));
+        assert!(!stat_matches_index_entry(
+            &meta,
+            &diff_ctime_ns,
+            fresh_index_ts
+        ));
 
         let mut diff_size = exact;
         diff_size.size = diff_size.size.wrapping_add(1);
-        assert!(!stat_matches_index_entry(&meta, &diff_size));
+        assert!(!stat_matches_index_entry(&meta, &diff_size, fresh_index_ts));
+
+        let mut diff_dev = exact;
+        diff_dev.dev = diff_dev.dev.wrapping_add(1);
+        assert!(!stat_matches_index_entry(&meta, &diff_dev, fresh_index_ts));
 
         let mut diff_ino = exact;
         diff_ino.ino = diff_ino.ino.wrapping_add(1);
-        assert!(!stat_matches_index_entry(&meta, &diff_ino));
+        assert!(!stat_matches_index_entry(&meta, &diff_ino, fresh_index_ts));
+
+        let mut diff_uid = exact;
+        diff_uid.uid = diff_uid.uid.wrapping_add(1);
+        assert!(!stat_matches_index_entry(&meta, &diff_uid, fresh_index_ts));
+
+        let mut diff_gid = exact;
+        diff_gid.gid = diff_gid.gid.wrapping_add(1);
+        assert!(!stat_matches_index_entry(&meta, &diff_gid, fresh_index_ts));
+
+        // Racy-git window: ctime/mtime at or after index timestamp must fall back to open.
+        assert!(!stat_matches_index_entry(&meta, &exact, meta.ctime()));
+        assert!(!stat_matches_index_entry(&meta, &exact, meta.ctime() - 1));
+        assert!(!stat_matches_index_entry(&meta, &exact, meta.mtime()));
+        assert!(!stat_matches_index_entry(&meta, &exact, 0));
+        assert!(!stat_matches_index_entry(&meta, &exact, -1));
 
         // Zeroed stat (e.g. written without lstat metadata) never skips open check.
         assert!(!stat_matches_index_entry(
             &meta,
-            &gix::index::entry::Stat::default()
+            &gix::index::entry::Stat::default(),
+            fresh_index_ts,
         ));
     }
 }
