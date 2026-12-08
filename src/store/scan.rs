@@ -1056,39 +1056,12 @@ pub(super) fn metadata_parents(root: &Path, directory: &str, kind: &str) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
     use tempfile::TempDir;
 
     use crate::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
     use crate::store::commit::{CommitSpec, UpsertItem};
+    use crate::test_git::run_git;
     use crate::transactions::SignatureEnv;
-
-    fn run_git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
-            .current_dir(dir)
-            .args(args)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_CONFIG_COUNT")
-            .env_remove("GIT_CONFIG_SYSTEM")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .expect("spawn git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
 
     #[test]
     fn match_ticket_filename_bytes_handles_valid_invalid_utf8_and_rejects_malformed() {

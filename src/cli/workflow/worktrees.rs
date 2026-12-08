@@ -889,7 +889,6 @@ pub fn ensure_task_worktree(
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::process::Command;
     use tempfile::TempDir;
 
     #[test]
@@ -1024,25 +1023,7 @@ mod tests {
         let repo = tmp.path().join("repo");
         fs::create_dir(&repo).unwrap();
         let run = |args: &[&str]| {
-            let out = Command::new("git")
-                .current_dir(&repo)
-                .args(args)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_COMMON_DIR")
-                .env_remove("GIT_INDEX_FILE")
-                .env_remove("GIT_CONFIG_PARAMETERS")
-                .env_remove("GIT_CONFIG_COUNT")
-                .env_remove("GIT_CONFIG_SYSTEM")
-                .env("GIT_AUTHOR_NAME", "Test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.com")
-                .env("GIT_COMMITTER_NAME", "Test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.com")
-                .output()
-                .expect("git");
-            assert!(out.status.success(), "git {args:?} failed");
+            crate::test_git::run_git(&repo, args);
         };
         run(&["init", "-b", "main"]);
         fs::write(repo.join("README.md"), "hi\n").unwrap();

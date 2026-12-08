@@ -20,6 +20,189 @@ pub mod transactions;
 pub mod worktrees;
 
 #[cfg(test)]
+pub(crate) mod test_git {
+    use std::io::Write;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    use tempfile::TempDir;
+
+    const SCRUBBED_ENV_VARS: &[&str] = &[
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_AUTHOR_DATE",
+        "GIT_COMMITTER_DATE",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_TEMPLATE_DIR",
+        "GIT_NAMESPACE",
+        "GIT_GRAFT_FILE",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "TMUX",
+        "NO_COLOR",
+        "TASKS_TERMINAL_STATUS",
+        "PI_CODING_AGENT_DIR",
+    ];
+
+    /// Build an isolated `git` command in `dir` using `home` for `HOME`/`XDG_CONFIG_HOME`.
+    pub(crate) fn git_cmd(dir: &Path, home: &Path) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(dir)
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.invalid");
+        for var in SCRUBBED_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        cmd
+    }
+
+    /// Run `git` in `dir` with full host-environment isolation and optional
+    /// test-specific environment overrides, returning UTF-8 stdout on success.
+    pub(crate) fn run_git_env(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> String {
+        let home = TempDir::new().expect("create isolated git home");
+        let mut cmd = git_cmd(dir, home.path());
+        cmd.args(args);
+        for &(k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed in {}:\nstdout: {}\nstderr: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("utf8 stdout")
+    }
+
+    /// Run `git` in `dir` with full host-environment isolation, returning UTF-8 stdout.
+    pub(crate) fn run_git(dir: &Path, args: &[&str]) -> String {
+        run_git_env(dir, args, &[])
+    }
+
+    /// Run `git` in `dir` with piped stdin and full host-environment isolation,
+    /// returning UTF-8 stdout on success.
+    pub(crate) fn run_git_stdin(dir: &Path, args: &[&str], stdin_bytes: &[u8]) -> String {
+        let home = TempDir::new().expect("create isolated git home");
+        let mut child = git_cmd(dir, home.path())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn git");
+        {
+            let mut stdin = child.stdin.take().expect("git stdin pipe");
+            stdin.write_all(stdin_bytes).expect("write git stdin");
+        }
+        let out = child.wait_with_output().expect("wait git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed in {}:\nstdout: {}\nstderr: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("utf8 stdout")
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::collections::HashMap;
+        use std::ffi::{OsStr, OsString};
+        use std::fs;
+
+        use super::*;
+
+        #[test]
+        fn git_cmd_sets_isolated_env_and_scrubs_host_overrides() {
+            let tmp = TempDir::new().unwrap();
+            let repo_dir = tmp.path().join("repo");
+            let home_dir = tmp.path().join("home");
+            let cmd = git_cmd(&repo_dir, &home_dir);
+
+            assert_eq!(cmd.get_program(), OsStr::new("git"));
+            assert_eq!(cmd.get_current_dir(), Some(repo_dir.as_path()));
+
+            let envs: HashMap<OsString, Option<OsString>> = cmd
+                .get_envs()
+                .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+                .collect();
+
+            assert_eq!(
+                envs.get(OsStr::new("HOME")),
+                Some(&Some(home_dir.as_os_str().to_os_string()))
+            );
+            assert_eq!(
+                envs.get(OsStr::new("XDG_CONFIG_HOME")),
+                Some(&Some(home_dir.join(".config").into_os_string()))
+            );
+            assert_eq!(
+                envs.get(OsStr::new("GIT_CONFIG_NOSYSTEM")),
+                Some(&Some(OsString::from("1")))
+            );
+            assert_eq!(
+                envs.get(OsStr::new("GIT_CONFIG_GLOBAL")),
+                Some(&Some(OsString::from("/dev/null")))
+            );
+            assert_eq!(
+                envs.get(OsStr::new("GIT_ATTR_NOSYSTEM")),
+                Some(&Some(OsString::from("1")))
+            );
+            for var in SCRUBBED_ENV_VARS {
+                assert_eq!(
+                    envs.get(OsStr::new(var)),
+                    Some(&None),
+                    "expected {var} to be removed"
+                );
+            }
+        }
+
+        #[test]
+        fn run_git_helpers_support_env_overrides_and_stdin() {
+            let tmp = TempDir::new().unwrap();
+            let repo_dir = tmp.path().join("repo");
+            fs::create_dir(&repo_dir).unwrap();
+
+            run_git(&repo_dir, &["init", "-b", "main"]);
+            let blob = run_git_stdin(&repo_dir, &["hash-object", "-w", "--stdin"], b"hello\n");
+            let entry = format!("100644 blob {}\thello.txt\n", blob.trim());
+            let tree = run_git_stdin(&repo_dir, &["mktree"], entry.as_bytes());
+            let commit = run_git_env(
+                &repo_dir,
+                &["commit-tree", tree.trim(), "-m", "initial"],
+                &[
+                    ("GIT_AUTHOR_DATE", "1700000000 +0000"),
+                    ("GIT_COMMITTER_DATE", "1700000000 +0000"),
+                ],
+            );
+            let show = run_git(
+                &repo_dir,
+                &["show", "-s", "--format=%at:%ct", commit.trim()],
+            );
+            assert_eq!(show.trim(), "1700000000:1700000000");
+        }
+    }
+}
+
+#[cfg(test)]
 #[allow(unsafe_code)]
 #[path = "../tests/common/mod.rs"]
 pub(crate) mod test_common;

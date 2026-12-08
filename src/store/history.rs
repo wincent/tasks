@@ -683,72 +683,15 @@ fn regular_record(entry: &TreeEntry) -> bool {
 mod tests {
     use super::*;
     use crate::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+    use crate::test_git::{run_git, run_git_env, run_git_stdin};
     use crate::transactions::SignatureEnv;
-    use std::io::Write;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
     use tempfile::TempDir;
 
-    fn run_git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .current_dir(dir)
-            .args(args)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_CONFIG_COUNT")
-            .env_remove("GIT_CONFIG_SYSTEM")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .expect("spawn git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed:\nstdout: {}\nstderr: {}",
-            args,
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap()
-    }
-
-    fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> String {
-        let mut child = Command::new("git")
-            .current_dir(dir)
-            .args(args)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_CONFIG_COUNT")
-            .env_remove("GIT_CONFIG_SYSTEM")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn git");
-        child.stdin.as_mut().unwrap().write_all(input).unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    }
-
     fn hash_blob(repo: &Path, content: &str) -> String {
-        git_stdin(repo, &["hash-object", "-w", "--stdin"], content.as_bytes())
+        run_git_stdin(repo, &["hash-object", "-w", "--stdin"], content.as_bytes())
+            .trim()
+            .to_owned()
     }
 
     fn mktree(repo: &Path, entries: &[(&str, &str, &str, &str)]) -> String {
@@ -756,7 +699,9 @@ mod tests {
         for (mode, kind, oid, name) in entries {
             buf.push_str(&format!("{mode} {kind} {oid}\t{name}\n"));
         }
-        git_stdin(repo, &["mktree"], buf.as_bytes())
+        run_git_stdin(repo, &["mktree"], buf.as_bytes())
+            .trim()
+            .to_owned()
     }
 
     fn commit_tree(repo: &Path, tree: &str, parents: &[&str], ts: i64, msg: &str) -> gix::ObjectId {
@@ -768,32 +713,15 @@ mod tests {
         args.push("-m");
         args.push(msg);
         let ts_str = format!("{ts} +0000");
-        let out = Command::new("git")
-            .current_dir(repo)
-            .args(&args)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_CONFIG_COUNT")
-            .env_remove("GIT_CONFIG_SYSTEM")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_AUTHOR_DATE", &ts_str)
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_DATE", &ts_str)
-            .output()
-            .expect("commit-tree");
-        assert!(
-            out.status.success(),
-            "commit-tree failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+        let stdout = run_git_env(
+            repo,
+            &args,
+            &[
+                ("GIT_AUTHOR_DATE", &ts_str),
+                ("GIT_COMMITTER_DATE", &ts_str),
+            ],
         );
-        let hex = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        let hex = stdout.trim();
         gix::ObjectId::from_hex(hex.as_bytes()).unwrap()
     }
 

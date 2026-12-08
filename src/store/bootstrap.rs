@@ -579,36 +579,8 @@ pub fn ensure_tasks_excluded(common_dir: &std::path::Path) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
+    use crate::test_git::{run_git, run_git_stdin};
     use tempfile::TempDir;
-
-    fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .current_dir(dir)
-            .args(args)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_CONFIG_COUNT")
-            .env_remove("GIT_CONFIG_SYSTEM")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .expect("spawn git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).expect("utf8 stdout")
-    }
 
     #[test]
     fn open_reports_go_guidance_for_missing_and_symlink_tasks_yml() {
@@ -641,32 +613,8 @@ mod tests {
 
         // Symlink .tasks.yml on refs/heads/tasks
         let blob = run_git(&repo_dir, &["hash-object", "-w", "--stdin"]);
-        let mut mktree = Command::new("git")
-            .current_dir(&repo_dir)
-            .args(["mktree"])
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_CONFIG_COUNT")
-            .env_remove("GIT_CONFIG_SYSTEM")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        use std::io::Write;
-        writeln!(
-            mktree.stdin.as_mut().unwrap(),
-            "120000 blob {}\t.tasks.yml",
-            blob.trim()
-        )
-        .unwrap();
-        let mktree_out = mktree.wait_with_output().unwrap();
-        assert!(mktree_out.status.success());
-        let symlink_tree = String::from_utf8(mktree_out.stdout).unwrap();
+        let mktree_entry = format!("120000 blob {}\t.tasks.yml\n", blob.trim());
+        let symlink_tree = run_git_stdin(&repo_dir, &["mktree"], mktree_entry.as_bytes());
         let symlink_commit = run_git(
             &repo_dir,
             &[

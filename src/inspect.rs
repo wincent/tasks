@@ -1444,37 +1444,12 @@ mod tests {
     #[test]
     fn resolve_commit_peels_tags_and_rejects_nul_missing_and_non_commits() {
         use crate::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
-        use std::process::Command;
 
         let tmp = tempfile::TempDir::new().unwrap();
         let repo = tmp.path().join("repo");
         fs::create_dir(&repo).unwrap();
-        let run = |args: &[&str]| -> String {
-            let out = Command::new("git")
-                .current_dir(&repo)
-                .args(args)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_COMMON_DIR")
-                .env_remove("GIT_INDEX_FILE")
-                .env_remove("GIT_CONFIG_PARAMETERS")
-                .env_remove("GIT_CONFIG_COUNT")
-                .env_remove("GIT_CONFIG_SYSTEM")
-                .env("GIT_AUTHOR_NAME", "Test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.com")
-                .env("GIT_COMMITTER_NAME", "Test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.com")
-                .output()
-                .expect("git");
-            assert!(
-                out.status.success(),
-                "git {args:?} failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8(out.stdout).unwrap().trim().to_owned()
-        };
+        let run =
+            |args: &[&str]| -> String { crate::test_git::run_git(&repo, args).trim().to_owned() };
         run(&["init", "-b", "main"]);
         fs::write(repo.join("README.md"), "hello\n").unwrap();
         run(&["add", "README.md"]);
