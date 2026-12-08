@@ -952,6 +952,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn split_words_handles_multiword_quotes_and_escapes() {
+        assert_eq!(
+            split_words("nvim -u 'my init.lua' \"a \\\"b\\\"\"").unwrap(),
+            vec!["nvim", "-u", "my init.lua", "a \"b\""]
+        );
+        assert_eq!(
+            split_words(" \t code \r\n --wait   file\\ name.md \t ").unwrap(),
+            vec!["code", "--wait", "file name.md"]
+        );
+        // Single quotes preserve backslashes and double quotes literally.
+        assert_eq!(
+            split_words("ed 'a\\b\\n\"c\"'").unwrap(),
+            vec!["ed", "a\\b\\n\"c\""]
+        );
+        // Double quotes unescape \" and \\, preserve other \x sequences, and keep single quotes.
+        assert_eq!(
+            split_words("ed \"a'b\" \"c\\\\d\" \"e\\nf\" \"g\\\"h\"").unwrap(),
+            vec!["ed", "a'b", "c\\d", "e\\nf", "g\"h"]
+        );
+        // Unquoted escapes and adjacent quoted/unquoted segments concatenate into one word.
+        assert_eq!(
+            split_words("vi foo'bar'\"baz\" a\\'b\\\"c\\\\d").unwrap(),
+            vec!["vi", "foobarbaz", "a'b\"c\\d"]
+        );
+        // Empty quoted non-program arguments are preserved.
+        assert_eq!(
+            split_words("nvim '' \"\" -c \"\"").unwrap(),
+            vec!["nvim", "", "", "-c", ""]
+        );
+    }
+
+    #[test]
+    fn split_words_rejects_invalid_and_empty_commands() {
+        assert_eq!(
+            split_words("nvim \\").unwrap_err(),
+            "editor command ends with an escape"
+        );
+        assert_eq!(
+            split_words("nvim \"arg\\").unwrap_err(),
+            "editor command ends with an escape"
+        );
+        assert_eq!(
+            split_words("unterminated 'quote").unwrap_err(),
+            "editor command has an unterminated quote"
+        );
+        assert_eq!(
+            split_words("nvim \"unterminated").unwrap_err(),
+            "editor command has an unterminated quote"
+        );
+        for empty in ["", "   \t\r\n ", "'' --flag", "\"\" --flag"] {
+            assert_eq!(
+                split_words(empty).unwrap_err(),
+                "editor command must not be empty",
+                "expected empty error for {empty:?}"
+            );
+        }
+    }
+
+    #[test]
     fn run_captured_direct_execve_rejects_enoexec_and_honors_custom_env() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let bad_script = tmp.path().join("no-shebang");
