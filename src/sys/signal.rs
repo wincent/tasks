@@ -3,6 +3,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use super::errno_ptr;
 use super::fs::create_nonblocking_pipe;
 use super::process::poll_readable;
 
@@ -60,70 +61,6 @@ pub(crate) fn reraise_signal(sig: i32) -> i32 {
         }
     }
     128 + sig
-}
-
-/// Return a pointer to the calling thread's thread-local `errno`.
-///
-/// # Safety
-/// Callers must only dereference the returned pointer on the same thread that
-/// called `errno_ptr`, without creating overlapping Rust references to `errno`.
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "watchos",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-))]
-#[inline]
-unsafe fn errno_ptr() -> *mut libc::c_int {
-    // SAFETY: `libc::__error` is async-signal-safe and always returns a valid,
-    // aligned pointer to the calling thread's thread-local `errno`.
-    unsafe { libc::__error() }
-}
-
-/// Return a pointer to the calling thread's thread-local `errno`.
-///
-/// # Safety
-/// Callers must only dereference the returned pointer on the same thread that
-/// called `errno_ptr`, without creating overlapping Rust references to `errno`.
-#[cfg(any(target_os = "linux", target_os = "hurd", target_os = "redox"))]
-#[inline]
-unsafe fn errno_ptr() -> *mut libc::c_int {
-    // SAFETY: `libc::__errno_location` is async-signal-safe and always returns
-    // a valid, aligned pointer to the calling thread's thread-local `errno`.
-    unsafe { libc::__errno_location() }
-}
-
-/// Return a pointer to the calling thread's thread-local `errno`.
-///
-/// # Safety
-/// Callers must only dereference the returned pointer on the same thread that
-/// called `errno_ptr`, without creating overlapping Rust references to `errno`.
-#[cfg(any(
-    target_os = "android",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "cygwin",
-))]
-#[inline]
-unsafe fn errno_ptr() -> *mut libc::c_int {
-    // SAFETY: `libc::__errno` is async-signal-safe and always returns a valid,
-    // aligned pointer to the calling thread's thread-local `errno`.
-    unsafe { libc::__errno() }
-}
-
-/// Return a pointer to the calling thread's thread-local `errno`.
-///
-/// # Safety
-/// Callers must only dereference the returned pointer on the same thread that
-/// called `errno_ptr`, without creating overlapping Rust references to `errno`.
-#[cfg(any(target_os = "solaris", target_os = "illumos"))]
-#[inline]
-unsafe fn errno_ptr() -> *mut libc::c_int {
-    // SAFETY: `libc::___errno` is async-signal-safe and always returns a
-    // valid, aligned pointer to the calling thread's thread-local `errno`.
-    unsafe { libc::___errno() }
 }
 
 /// Async-signal-safe RAII guard that preserves the calling thread's `errno`

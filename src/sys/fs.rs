@@ -208,22 +208,11 @@ pub(crate) fn readlinkat(dir: &impl AsFd, name: &CStr) -> io::Result<Vec<u8>> {
 }
 
 fn clear_errno() {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    // SAFETY: `__error()` returns a valid thread-local pointer to `errno`.
+    // SAFETY: `errno_ptr()` returns a valid, aligned pointer to this thread's
+    // thread-local `errno` slot, dereferenced on the same thread without
+    // creating overlapping Rust references.
     unsafe {
-        *libc::__error() = 0;
-    }
-    #[cfg(target_os = "linux")]
-    // SAFETY: `__errno_location()` returns a valid thread-local pointer to `errno`.
-    unsafe {
-        *libc::__errno_location() = 0;
+        *super::errno_ptr() = 0;
     }
 }
 
@@ -281,12 +270,7 @@ pub(crate) fn dir_fd_is_empty(dir_fd: OwnedFd) -> io::Result<bool> {
 /// List all entry names (excluding `.` and `..`) inside the open directory
 /// `dir`, without consuming or closing `dir`.
 pub(crate) fn read_dir_entry_names(dir: &impl AsFd) -> io::Result<Vec<CString>> {
-    // SAFETY: `dir` is a live borrowed directory fd and `F_DUPFD_CLOEXEC` takes
-    // a minimum fd integer argument (`0`).
-    let dup_fd = unsafe { libc::fcntl(dir.as_fd().as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    if dup_fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let dup_fd = dir.as_fd().try_clone_to_owned()?.into_raw_fd();
     // SAFETY: `dup_fd` is a valid open directory fd whose ownership transfers
     // to `fdopendir` on success; on failure we reclaim and close it below.
     let dirp = unsafe { libc::fdopendir(dup_fd) };
@@ -350,4 +334,81 @@ pub(crate) fn symlinkat(target: &CStr, dir: &impl AsFd, link_name: &CStr) -> io:
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fn open_dir_fd(path: &std::path::Path) -> OwnedFd {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(path)
+            .expect("open directory");
+        OwnedFd::from(file)
+    }
+
+    #[test]
+    fn read_dir_entry_names_preserves_dir_fd_and_ignores_stale_errno() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(tmp.path().join("alpha"), b"a").expect("write alpha");
+        std::fs::write(tmp.path().join("beta"), b"b").expect("write beta");
+
+        let dir_fd = open_dir_fd(tmp.path());
+
+        // Pre-populate thread-local `errno` with a stale error before each read
+        // to ensure `clear_errno()` clears it before `readdir`.
+        // SAFETY: `errno_ptr()` returns this thread's live, aligned `errno`
+        // slot, accessed exclusively on the current thread.
+        unsafe {
+            *super::super::errno_ptr() = libc::EXDEV;
+        }
+        let mut first: Vec<Vec<u8>> = read_dir_entry_names(&dir_fd)
+            .expect("first read_dir_entry_names")
+            .into_iter()
+            .map(|c| c.into_bytes())
+            .collect();
+        first.sort();
+        assert_eq!(first, vec![b"alpha".to_vec(), b"beta".to_vec()]);
+
+        // Repeated call on the same borrowed `dir_fd` verifies `try_clone_to_owned`
+        // did not close `dir_fd` and `rewinddir` resets the stream.
+        // SAFETY: `errno_ptr()` returns this thread's live, aligned `errno`
+        // slot, accessed exclusively on the current thread.
+        unsafe {
+            *super::super::errno_ptr() = libc::ENOENT;
+        }
+        let mut second: Vec<Vec<u8>> = read_dir_entry_names(&dir_fd)
+            .expect("second read_dir_entry_names")
+            .into_iter()
+            .map(|c| c.into_bytes())
+            .collect();
+        second.sort();
+        assert_eq!(second, vec![b"alpha".to_vec(), b"beta".to_vec()]);
+    }
+
+    #[test]
+    fn dir_fd_is_empty_ignores_stale_errno() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+
+        let empty_fd = open_dir_fd(tmp.path());
+        // SAFETY: `errno_ptr()` returns this thread's live, aligned `errno`
+        // slot, accessed exclusively on the current thread.
+        unsafe {
+            *super::super::errno_ptr() = libc::EXDEV;
+        }
+        assert!(dir_fd_is_empty(empty_fd).expect("empty dir check"));
+
+        std::fs::write(tmp.path().join("entry"), b"x").expect("write entry");
+        let nonempty_fd = open_dir_fd(tmp.path());
+        // SAFETY: `errno_ptr()` returns this thread's live, aligned `errno`
+        // slot, accessed exclusively on the current thread.
+        unsafe {
+            *super::super::errno_ptr() = libc::EXDEV;
+        }
+        assert!(!dir_fd_is_empty(nonempty_fd).expect("non-empty dir check"));
+    }
 }
