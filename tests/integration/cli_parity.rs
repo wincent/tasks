@@ -8,8 +8,8 @@ use crate::common::{
     PtyOptions, PtySize, is_root, make_fifo, open_pty, pty_stdio_all, spawn_fifo_writer,
 };
 use crate::fixtures::{
-    CliOpts as BaseCliOpts, TASKS_BIN, clean_env, invoke_cli_with, isolated_cmd, run_git,
-    run_git_stdin, tasks_cmd, test_sig_env,
+    CliOpts, TASKS_BIN, clean_env, invoke_cli_with as invoke, isolated_cmd, run_git, run_git_stdin,
+    tasks_cmd, test_sig_env, wait_until,
 };
 
 use tasks::cli::workflow::{
@@ -30,52 +30,6 @@ fn init_store(repo_dir: &Path, home: &Path, prefix: &str) {
     let env = clean_env(home);
     let opened = open_fail_closed(repo_dir, &env, &OpenHooks::default()).unwrap();
     TaskStore::init(&opened, &env, prefix, None, &test_sig_env(), true).unwrap();
-}
-
-struct CliOpts<'a> {
-    home: &'a Path,
-    xdg: Option<&'a Path>,
-    stdin_is_tty: bool,
-    stdout_is_tty: bool,
-    stderr_is_tty: bool,
-    tmux: Option<&'a str>,
-    term: Option<&'a str>,
-    terminal_status_env: Option<&'a str>,
-    stdin_data: Option<&'a [u8]>,
-}
-
-impl<'a> CliOpts<'a> {
-    fn non_tty(home: &'a Path) -> Self {
-        Self {
-            home,
-            xdg: None,
-            stdin_is_tty: false,
-            stdout_is_tty: false,
-            stderr_is_tty: false,
-            tmux: None,
-            term: None,
-            terminal_status_env: None,
-            stdin_data: None,
-        }
-    }
-}
-
-fn invoke(cwd: &Path, args: &[&str], opts: CliOpts<'_>) -> (i32, String, String) {
-    invoke_cli_with(
-        cwd,
-        args,
-        BaseCliOpts {
-            xdg: opts.xdg,
-            stdin_is_tty: opts.stdin_is_tty,
-            stdout_is_tty: opts.stdout_is_tty,
-            stderr_is_tty: opts.stderr_is_tty,
-            tmux: opts.tmux,
-            term: opts.term,
-            terminal_status_env: opts.terminal_status_env,
-            stdin_data: opts.stdin_data,
-            ..BaseCliOpts::piped(opts.home)
-        },
-    )
 }
 
 fn init_basic_repo(tmp: &TempDir) -> PathBuf {
@@ -118,7 +72,7 @@ fn test_init_on_empty_orphan_tasks_branch_without_tasks_yml() {
     );
 
     // 1. `tasks init` succeeds without `--prefix` even though `.tasks.yml` is not yet committed.
-    let (code, out, err) = invoke(&repo_dir, &["init"], CliOpts::non_tty(tmp.path()));
+    let (code, out, err) = invoke(&repo_dir, &["init"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 0, "tasks init on empty orphan failed: {err}");
     assert_eq!(
         out.trim(),
@@ -140,7 +94,7 @@ fn test_init_on_empty_orphan_tasks_branch_without_tasks_yml() {
     );
 
     // 2. Running `tasks init` again is idempotent.
-    let (code, _, err) = invoke(&repo_dir, &["init"], CliOpts::non_tty(tmp.path()));
+    let (code, _, err) = invoke(&repo_dir, &["init"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 0, "second tasks init failed: {err}");
 
     // 3. Committing `tasks/.tasks.yml` enables normal task creation and listing.
@@ -153,10 +107,10 @@ fn test_init_on_empty_orphan_tasks_branch_without_tasks_yml() {
     let (code, _, err) = invoke(
         &repo_dir,
         &["create", "First task", "--body", "Body"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "create failed: {err}");
-    let (code, out, _) = invoke(&repo_dir, &["list"], CliOpts::non_tty(tmp.path()));
+    let (code, out, _) = invoke(&repo_dir, &["list"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 0);
     assert!(out.contains("DEMO-1\topen\tFirst task"), "got: {out}");
 
@@ -164,7 +118,7 @@ fn test_init_on_empty_orphan_tasks_branch_without_tasks_yml() {
     let bad_tmp = TempDir::new().unwrap();
     let bad_repo = init_basic_repo(&bad_tmp);
     run_git(&bad_repo, &["branch", "tasks", "main"]);
-    let (code, _, err) = invoke(&bad_repo, &["init"], CliOpts::non_tty(bad_tmp.path()));
+    let (code, _, err) = invoke(&bad_repo, &["init"], CliOpts::piped(bad_tmp.path()));
     assert_eq!(code, 1);
     assert!(
         err.contains("orphan"),
@@ -183,15 +137,12 @@ fn test_program_status_config_gating_and_command_selection() {
     init_store(&repo_dir, tmp.path(), "PS");
 
     let tty_tmux = || CliOpts {
-        home: tmp.path(),
         xdg: Some(&xdg),
         stdin_is_tty: true,
         stdout_is_tty: true,
         stderr_is_tty: true,
         tmux: Some("/tmp/tmux-502/default,1,0"),
-        term: Some("xterm-256color"),
-        terminal_status_env: None,
-        stdin_data: None,
+        ..CliOpts::piped(tmp.path())
     };
 
     // 1. CRUD commands NEVER emit OSC 7501 even on TTY inside tmux.
@@ -227,7 +178,7 @@ fn test_program_status_config_gating_and_command_selection() {
         !err.contains("7501"),
         "must not emit OSC 7501 on config error"
     );
-    let (_, list_out, _) = invoke(&repo_dir, &["list", "all"], CliOpts::non_tty(tmp.path()));
+    let (_, list_out, _) = invoke(&repo_dir, &["list", "all"], CliOpts::piped(tmp.path()));
     assert!(
         !list_out.contains("Should not commit"),
         "go must not commit when TASKS_TERMINAL_STATUS is invalid"
@@ -457,7 +408,7 @@ fn test_ensure_task_worktree_deferred_topic_creation_and_rerun_after_merge() {
             "--body",
             "Deferred topic creation.",
         ],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
 
@@ -566,7 +517,7 @@ fn test_ensure_task_worktree_deferred_topic_creation_and_rerun_after_merge() {
     let (code, _, err) = invoke(
         &repo_dir,
         &["create", "Custom wt rerun", "--body", "Body"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     let main_v1 = run_git(&repo_dir, &["rev-parse", "main~1"])
@@ -632,7 +583,7 @@ fn test_archive_query_tty_prompt_and_numbered_task_locking() {
         let (code, _, err) = invoke(
             &repo_dir,
             &["create", title, "--body", "Body"],
-            CliOpts::non_tty(tmp.path()),
+            CliOpts::piped(tmp.path()),
         );
         assert_eq!(code, 0, "{err}");
     }
@@ -641,7 +592,7 @@ fn test_archive_query_tty_prompt_and_numbered_task_locking() {
     let (code, out, err) = invoke(
         &repo_dir,
         &["archive", "--query", "status:open"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("Tasks to archive (3):"), "got: {out}");
@@ -651,7 +602,7 @@ fn test_archive_query_tty_prompt_and_numbered_task_locking() {
     );
 
     // 2. TTY `archive --query` with "no\n" cancels without archiving.
-    let mut tty_no = CliOpts::non_tty(tmp.path());
+    let mut tty_no = CliOpts::piped(tmp.path());
     tty_no.stdin_is_tty = true;
     tty_no.stdout_is_tty = true;
     tty_no.stdin_data = Some(b"no\n");
@@ -670,21 +621,21 @@ fn test_archive_query_tty_prompt_and_numbered_task_locking() {
     let (code, _, err) = invoke(
         &repo_dir,
         &["archive", "1", "2"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 1);
     assert!(
         err.contains("ARC-2 already has a running agent or task operation"),
         "got: {err}"
     );
-    let (_, list_out, _) = invoke(&repo_dir, &["list"], CliOpts::non_tty(tmp.path()));
+    let (_, list_out, _) = invoke(&repo_dir, &["list"], CliOpts::piped(tmp.path()));
     assert!(
         list_out.contains("ARC-1") && list_out.contains("ARC-2"),
         "neither task should be archived when one lock is held: {list_out}"
     );
 
     // 4. TTY `archive --query` with "yes\n" also respects `<prefix>-<n>.lock`!
-    let mut tty_yes_locked = CliOpts::non_tty(tmp.path());
+    let mut tty_yes_locked = CliOpts::piped(tmp.path());
     tty_yes_locked.stdin_is_tty = true;
     tty_yes_locked.stdout_is_tty = true;
     tty_yes_locked.stdin_data = Some(b"yes\n");
@@ -704,20 +655,20 @@ fn test_archive_query_tty_prompt_and_numbered_task_locking() {
     let (code, _, err) = invoke(
         &repo_dir,
         &["archive", "1", "1"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 2);
     assert!(err.contains("duplicate task number"), "got: {err}");
 
     // 6. TTY `archive --query` with "yes\n" archives all matching tasks in a single commit.
-    let mut tty_yes = CliOpts::non_tty(tmp.path());
+    let mut tty_yes = CliOpts::piped(tmp.path());
     tty_yes.stdin_is_tty = true;
     tty_yes.stdout_is_tty = true;
     tty_yes.stdin_data = Some(b"yes\n");
     let (code, out, err) = invoke(&repo_dir, &["archive", "--query", "status:open"], tty_yes);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("Archived 3 task(s)."), "got: {out}");
-    let (_, list_out, _) = invoke(&repo_dir, &["list"], CliOpts::non_tty(tmp.path()));
+    let (_, list_out, _) = invoke(&repo_dir, &["list"], CliOpts::piped(tmp.path()));
     assert!(
         list_out.trim().is_empty(),
         "all 3 should be archived: {list_out}"
@@ -727,7 +678,7 @@ fn test_archive_query_tty_prompt_and_numbered_task_locking() {
     let (code, out, err) = invoke(
         &repo_dir,
         &["archive", "--query", "status:open"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     assert!(
@@ -746,7 +697,7 @@ fn test_sh_propagates_exit_codes_verbatim_and_holds_shared_checkout_use_lock() {
     let (code, _, err) = invoke(
         &repo_dir,
         &["create", "Shell task", "--body", "Body"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
 
@@ -760,21 +711,21 @@ fn test_sh_propagates_exit_codes_verbatim_and_holds_shared_checkout_use_lock() {
     let (code, _, _) = invoke(
         &repo_dir,
         &["sh", "1", "--", "/bin/sh", "-c", "exit 19"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 19);
 
     let (code, _, _) = invoke(
         &repo_dir,
         &["sh", "1", "--", "/bin/sh", "-c", "kill -TERM $$"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 128 + libc::SIGTERM);
 
     let (code, _, _) = invoke(
         &repo_dir,
         &["sh", "1", "--", "./definitely-missing-executable-xyz"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 127);
 
@@ -783,7 +734,7 @@ fn test_sh_propagates_exit_codes_verbatim_and_holds_shared_checkout_use_lock() {
     let (code, _, err) = invoke(
         &repo_dir,
         &["sh", "1", "--", "/bin/sh", "-c", "exit 0"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "tasks sh should ignore sh-1.lock: {err}");
     drop(task_lock);
@@ -796,7 +747,7 @@ fn test_sh_propagates_exit_codes_verbatim_and_holds_shared_checkout_use_lock() {
     let (code, _, err) = invoke(
         &repo_dir,
         &["sh", "1", "--", "/bin/sh", "-c", "exit 0"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 1);
     assert!(err.contains("checkout cleanup in progress"), "got: {err}");
@@ -816,23 +767,21 @@ fn test_sh_propagates_exit_codes_verbatim_and_holds_shared_checkout_use_lock() {
         invoke(
             &repo_clone,
             &["sh", "1", "--", "/bin/sh", "-c", &script],
-            CliOpts::non_tty(&home_clone),
+            CliOpts::piped(&home_clone),
         )
     });
 
-    for _ in 0..200 {
-        if ready_file.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(ready_file.exists(), "background tasks sh never started");
+    wait_until(
+        Duration::from_secs(5),
+        "background tasks sh to start",
+        || ready_file.exists(),
+    );
 
     // Concurrent `tasks sh` succeeds (shared lock).
     let (code2, _, err2) = invoke(
         &repo_dir,
         &["sh", "1", "--", "/bin/sh", "-c", "exit 0"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code2, 0, "concurrent tasks sh failed: {err2}");
 
@@ -981,7 +930,7 @@ fn test_status_read_only_merge_probe_full_json_paths_and_metadata() {
     let (code, _, err) = invoke(
         &repo_dir,
         &["create", "Status check", "--body", "Body"],
-        CliOpts::non_tty(&fake_home),
+        CliOpts::piped(&fake_home),
     );
     assert_eq!(code, 0, "{err}");
 
@@ -1001,11 +950,7 @@ fn test_status_read_only_merge_probe_full_json_paths_and_metadata() {
         "build_status_report must not create state directory"
     );
 
-    let (code, out, err) = invoke(
-        &repo_dir,
-        &["status", "--json"],
-        CliOpts::non_tty(&fake_home),
-    );
+    let (code, out, err) = invoke(&repo_dir, &["status", "--json"], CliOpts::piped(&fake_home));
     assert_eq!(code, 0, "{err}");
     assert!(
         !state_dir.exists(),
@@ -1016,11 +961,7 @@ fn test_status_read_only_merge_probe_full_json_paths_and_metadata() {
 
     // 2. When `merge.lock` IS held exclusively, `status --json` reports `merging: true`.
     let merge_lock = StateLock::try_exclusive(&state_dir.join("merge.lock")).unwrap();
-    let (code, out, err) = invoke(
-        &repo_dir,
-        &["status", "--json"],
-        CliOpts::non_tty(&fake_home),
-    );
+    let (code, out, err) = invoke(&repo_dir, &["status", "--json"], CliOpts::piped(&fake_home));
     assert_eq!(code, 0, "{err}");
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["merging"], true);
@@ -1063,11 +1004,8 @@ fn test_status_read_only_merge_probe_full_json_paths_and_metadata() {
 
     // Hold `run-1.lock` to simulate live active run.
     let live_lock = StateLock::try_exclusive(&state_dir.join("run-1.lock")).unwrap();
-    let (code, json_out, err) = invoke(
-        &repo_dir,
-        &["status", "--json"],
-        CliOpts::non_tty(&fake_home),
-    );
+    let (code, json_out, err) =
+        invoke(&repo_dir, &["status", "--json"], CliOpts::piped(&fake_home));
     assert_eq!(code, 0, "{err}");
     let v: serde_json::Value = serde_json::from_str(&json_out).unwrap();
     let t0 = &v["tasks"][0];
@@ -1092,7 +1030,7 @@ fn test_status_read_only_merge_probe_full_json_paths_and_metadata() {
     );
 
     // Human text output DOES abbreviate `$HOME` to `~/` and uses Go multi-line layout!
-    let (code, text_out, err) = invoke(&repo_dir, &["status"], CliOpts::non_tty(&fake_home));
+    let (code, text_out, err) = invoke(&repo_dir, &["status"], CliOpts::piped(&fake_home));
     assert_eq!(code, 0, "{err}");
     assert!(
         text_out.contains("ST-1  active (pid 42424)  Status check\n"),
@@ -1226,7 +1164,7 @@ fn test_go_validates_topic_and_reference_title_before_commit() {
             "--topic requires a local implementation branch name",
         ),
     ] {
-        let (code, _, err) = invoke(&repo_dir, args, CliOpts::non_tty(tmp.path()));
+        let (code, _, err) = invoke(&repo_dir, args, CliOpts::piped(tmp.path()));
         assert_eq!(code, expected_code, "expected failure for {args:?}");
         assert!(
             err.contains(expected_err),
@@ -1235,7 +1173,7 @@ fn test_go_validates_topic_and_reference_title_before_commit() {
     }
 
     // Verify ZERO tasks were committed on `refs/heads/tasks`!
-    let (code, out, err) = invoke(&repo_dir, &["list", "all"], CliOpts::non_tty(tmp.path()));
+    let (code, out, err) = invoke(&repo_dir, &["list", "all"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 0, "{err}");
     assert!(
         out.trim().is_empty(),
@@ -1253,13 +1191,13 @@ fn test_list_rejects_dual_status_and_verbose_includes_checkout_and_session() {
     let (code, _, err) = invoke(
         &repo_dir,
         &["create", "First", "--body", "Body"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     let (code, _, err) = invoke(
         &repo_dir,
         &["create", "Second", "--body", "Body"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
 
@@ -1267,7 +1205,7 @@ fn test_list_rejects_dual_status_and_verbose_includes_checkout_and_session() {
     let (code, _, err) = invoke(
         &repo_dir,
         &["list", "open", "--status", "done"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(
         code, 2,
@@ -1282,7 +1220,7 @@ fn test_list_rejects_dual_status_and_verbose_includes_checkout_and_session() {
     let (code, out, err) = invoke(
         &repo_dir,
         &["search", "First", "--status", "open"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("LS-1"));
@@ -1324,7 +1262,7 @@ fn test_list_rejects_dual_status_and_verbose_includes_checkout_and_session() {
     let (code, out, err) = invoke(
         &repo_dir,
         &["list", "--verbose"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     assert!(
@@ -1341,7 +1279,7 @@ fn test_list_rejects_dual_status_and_verbose_includes_checkout_and_session() {
     let (code, json_out, err) = invoke(
         &repo_dir,
         &["list", "--verbose", "--json"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     let arr: serde_json::Value = serde_json::from_str(&json_out).unwrap();
@@ -1401,14 +1339,14 @@ fn test_body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_ove
     let (code, _, err) = invoke(
         &repo_dir,
         &["create", "FIFO Task", "--body-file", fifo.to_str().unwrap()],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     writer.finish().unwrap();
     assert_eq!(code, 0, "FIFO --body-file failed: {err}");
     let (code, show_out, show_err) = invoke(
         &repo_dir,
         &["show", "1", "--raw"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{show_err}");
     assert!(
@@ -1435,7 +1373,7 @@ fn test_body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_ove
     let (code, show2_out, show2_err) = invoke(
         &repo_dir,
         &["show", "2", "--raw"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{show2_err}");
     assert!(
@@ -1454,7 +1392,7 @@ fn test_body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_ove
             "--body-file",
             body_dir.to_str().unwrap(),
         ],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 1);
     assert!(
@@ -1473,7 +1411,7 @@ fn test_body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_ove
             "--body-file",
             huge_body.to_str().unwrap(),
         ],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 1);
     assert!(
@@ -1568,7 +1506,7 @@ fn test_help_trailing_option_validation_version_guard_and_hidden_help() {
             let (code, out, err) = invoke(
                 non_repo,
                 &[spec.name, help_flag, "--bogus"],
-                CliOpts::non_tty(tmp.path()),
+                CliOpts::piped(tmp.path()),
             );
             assert_eq!(
                 code, 2,
@@ -1592,7 +1530,7 @@ fn test_help_trailing_option_validation_version_guard_and_hidden_help() {
     let (code, out, err) = invoke(
         non_repo,
         &["lsti", "--help", "--bogus"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 2);
     assert!(out.is_empty(), "got stdout: {out:?}");
@@ -1603,7 +1541,7 @@ fn test_help_trailing_option_validation_version_guard_and_hidden_help() {
     );
 
     // 3. Valid typo-corrected `lsti --help` warns and prints `list` help (exit 0).
-    let (code, out, err) = invoke(non_repo, &["lsti", "--help"], CliOpts::non_tty(tmp.path()));
+    let (code, out, err) = invoke(non_repo, &["lsti", "--help"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 0, "{err}");
     assert!(
         err.contains("warning: subcommand `lsti` does not exist; using `list` instead."),
@@ -1615,18 +1553,18 @@ fn test_help_trailing_option_validation_version_guard_and_hidden_help() {
     let (code, out, err) = invoke(
         non_repo,
         &["clenaup", "--apply", "--help"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     assert!(out.starts_with("Usage: tasks cleanup "), "got: {out}");
 
     // 5. Top-level `--version` only dispatches when it is the sole argument.
-    let (code, out, err) = invoke(non_repo, &["--version"], CliOpts::non_tty(tmp.path()));
+    let (code, out, err) = invoke(non_repo, &["--version"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 0, "{err}");
     assert!(!out.trim().is_empty());
 
     for bad_ver in [&["--version", "extra"][..], &["--version", "--help"][..]] {
-        let (code, out, err) = invoke(non_repo, bad_ver, CliOpts::non_tty(tmp.path()));
+        let (code, out, err) = invoke(non_repo, bad_ver, CliOpts::piped(tmp.path()));
         assert_eq!(code, 2, "for {bad_ver:?}, got out={out:?}, err={err:?}");
         assert_eq!(err.trim(), "tasks: unknown command: --version");
         assert!(out.is_empty());
@@ -1637,7 +1575,7 @@ fn test_help_trailing_option_validation_version_guard_and_hidden_help() {
         let (code, out, err) = invoke(
             non_repo,
             &["__run-detached", help_flag],
-            CliOpts::non_tty(tmp.path()),
+            CliOpts::piped(tmp.path()),
         );
         assert_eq!(code, 0, "{err}");
         assert!(
@@ -1649,7 +1587,7 @@ fn test_help_trailing_option_validation_version_guard_and_hidden_help() {
     let (code, _, err) = invoke(
         non_repo,
         &["help", "__run-detached"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 2);
     assert_eq!(err.trim(), "tasks: unknown command: __run-detached");
@@ -1693,7 +1631,7 @@ fn test_parse_time_validation_exit_code_2_before_repo_discovery_and_prefix_dupli
             } else {
                 vec![cmd, bad]
             };
-            let (code, _, err) = invoke(non_repo, &argv, CliOpts::non_tty(tmp.path()));
+            let (code, _, err) = invoke(non_repo, &argv, CliOpts::piped(tmp.path()));
             assert_eq!(
                 code, 2,
                 "{argv:?} outside repo must exit 2 before open_repo, got err={err:?}"
@@ -1712,7 +1650,7 @@ fn test_parse_time_validation_exit_code_2_before_repo_discovery_and_prefix_dupli
         &["arcihve", "-1"][..],
         &["taill", "abc"][..],
     ] {
-        let (code, _, err) = invoke(non_repo, argv, CliOpts::non_tty(tmp.path()));
+        let (code, _, err) = invoke(non_repo, argv, CliOpts::piped(tmp.path()));
         assert_eq!(code, 2, "{argv:?}: {err}");
         assert!(
             !err.contains("warning: subcommand"),
@@ -1728,7 +1666,7 @@ fn test_parse_time_validation_exit_code_2_before_repo_discovery_and_prefix_dupli
         &["archive", "--query", "updated:notadate"][..],
         &["lsti", "--query", "status:bogus"][..],
     ] {
-        let (code, _, err) = invoke(non_repo, argv, CliOpts::non_tty(tmp.path()));
+        let (code, _, err) = invoke(non_repo, argv, CliOpts::piped(tmp.path()));
         assert_eq!(code, 2, "{argv:?}: {err}");
         assert!(
             !err.contains("warning: subcommand"),
@@ -1737,7 +1675,7 @@ fn test_parse_time_validation_exit_code_2_before_repo_discovery_and_prefix_dupli
     }
 
     // 3. Empty literal pattern `tasks search ""` exits 2 before repo discovery.
-    let (code, _, err) = invoke(non_repo, &["search", ""], CliOpts::non_tty(tmp.path()));
+    let (code, _, err) = invoke(non_repo, &["search", ""], CliOpts::piped(tmp.path()));
     assert_eq!(code, 2);
     assert_eq!(
         err.trim(),
@@ -1763,7 +1701,7 @@ fn test_parse_time_validation_exit_code_2_before_repo_discovery_and_prefix_dupli
             "use `tasks run NUMBER` with a valid positive task number",
         ),
     ] {
-        let (code, _, err) = invoke(non_repo, &["go", title], CliOpts::non_tty(tmp.path()));
+        let (code, _, err) = invoke(non_repo, &["go", title], CliOpts::piped(tmp.path()));
         assert_eq!(code, 2, "go {title:?}: {err}");
         assert!(
             err.contains(expected_substr),
@@ -1773,7 +1711,7 @@ fn test_parse_time_validation_exit_code_2_before_repo_discovery_and_prefix_dupli
 
     // 5. Empty command for `sh` and empty `--worktree` across sh/merge/pi/run exit 2 before repo discovery.
     for argv in [&["sh", "1", ""][..], &["sh", "1", "--", ""][..]] {
-        let (code, _, err) = invoke(non_repo, argv, CliOpts::non_tty(tmp.path()));
+        let (code, _, err) = invoke(non_repo, argv, CliOpts::piped(tmp.path()));
         assert_eq!(code, 2, "{argv:?}: {err}");
         assert_eq!(err.trim(), "tasks: command must not be empty");
     }
@@ -1783,7 +1721,7 @@ fn test_parse_time_validation_exit_code_2_before_repo_discovery_and_prefix_dupli
         &["pi", "1", "--worktree="][..],
         &["run", "1", "--worktree="][..],
     ] {
-        let (code, _, err) = invoke(non_repo, argv, CliOpts::non_tty(tmp.path()));
+        let (code, _, err) = invoke(non_repo, argv, CliOpts::piped(tmp.path()));
         assert_eq!(code, 2, "{argv:?}: {err}");
         assert_eq!(err.trim(), "tasks: --worktree requires a nonempty path");
     }
@@ -1792,7 +1730,7 @@ fn test_parse_time_validation_exit_code_2_before_repo_discovery_and_prefix_dupli
     let (code, _, err) = invoke(
         non_repo,
         &["run", "1", "2", "--no-merge"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 2);
     assert!(
@@ -1803,7 +1741,7 @@ fn test_parse_time_validation_exit_code_2_before_repo_discovery_and_prefix_dupli
         &["run", "1", "2", "--worktree", "/tmp/wt"][..],
         &["run", "1", "2", "--parallel", "--worktree", "/tmp/wt"][..],
     ] {
-        let (code, _, err) = invoke(non_repo, argv, CliOpts::non_tty(tmp.path()));
+        let (code, _, err) = invoke(non_repo, argv, CliOpts::piped(tmp.path()));
         assert_eq!(code, 2, "{argv:?}: {err}");
         assert_eq!(
             err.trim(),
@@ -1817,19 +1755,19 @@ fn test_parse_time_validation_exit_code_2_before_repo_discovery_and_prefix_dupli
     let (code, _, err) = invoke(
         &repo_dir,
         &["create", "First open task", "--body", "Body"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     let (code, _, err) = invoke(
         &repo_dir,
         &["create", "Second closed task", "--body", "Body"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     let (code, _, err) = invoke(
         &repo_dir,
         &["close", "2", "--body", "Done"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
 
@@ -1839,7 +1777,7 @@ fn test_parse_time_validation_exit_code_2_before_repo_discovery_and_prefix_dupli
         } else {
             vec![cmd, "OTHER-1"]
         };
-        let (code, _, err) = invoke(&repo_dir, &argv, CliOpts::non_tty(tmp.path()));
+        let (code, _, err) = invoke(&repo_dir, &argv, CliOpts::piped(tmp.path()));
         assert_eq!(code, 2, "{argv:?}: {err}");
         assert_eq!(
             err.trim(),
@@ -1858,7 +1796,7 @@ fn test_parse_time_validation_exit_code_2_before_repo_discovery_and_prefix_dupli
         &["run", "1", "1", "--parallel", "--background"][..],
         &["run", "DEMO-1", "1"][..],
     ] {
-        let (code, _, err) = invoke(&repo_dir, argv, CliOpts::non_tty(tmp.path()));
+        let (code, _, err) = invoke(&repo_dir, argv, CliOpts::piped(tmp.path()));
         assert_eq!(code, 2, "{argv:?}: {err}");
         assert_eq!(err.trim(), "tasks: duplicate task number: DEMO-1");
     }
@@ -1867,7 +1805,7 @@ fn test_parse_time_validation_exit_code_2_before_repo_discovery_and_prefix_dupli
     let (code, _, err) = invoke(
         &repo_dir,
         &["run", "1", "--parallel", "--worktree", "/nonexistent/wt"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_ne!(
         code, 2,
@@ -1879,7 +1817,7 @@ fn test_parse_time_validation_exit_code_2_before_repo_discovery_and_prefix_dupli
     );
 
     // 9. Empty `--status ""` and `list ""` normalize to omitted/default.
-    let (code, out_pos, err) = invoke(&repo_dir, &["list", ""], CliOpts::non_tty(tmp.path()));
+    let (code, out_pos, err) = invoke(&repo_dir, &["list", ""], CliOpts::piped(tmp.path()));
     assert_eq!(code, 0, "{err}");
     assert!(
         out_pos.contains("DEMO-1\topen\tFirst open task"),
@@ -1893,7 +1831,7 @@ fn test_parse_time_validation_exit_code_2_before_repo_discovery_and_prefix_dupli
     let (code, out_opt, err) = invoke(
         &repo_dir,
         &["list", "--status", ""],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     assert_eq!(out_opt, out_pos);
@@ -1901,7 +1839,7 @@ fn test_parse_time_validation_exit_code_2_before_repo_discovery_and_prefix_dupli
     let (code, out_search, err) = invoke(
         &repo_dir,
         &["search", "task", "--status", ""],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
     assert!(out_search.contains("DEMO-1"), "{out_search}");
@@ -1913,7 +1851,7 @@ fn test_parse_time_validation_exit_code_2_before_repo_discovery_and_prefix_dupli
     let (code, _, err) = invoke(
         &repo_dir,
         &["list", "", "--status", ""],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 2);
     assert!(
@@ -1932,13 +1870,13 @@ fn test_autocorrected_archive_confirmation_guard_piped_and_pty() {
         let (code, _, err) = invoke(
             &repo_dir,
             &["create", title, "--body", "Body"],
-            CliOpts::non_tty(tmp.path()),
+            CliOpts::piped(tmp.path()),
         );
         assert_eq!(code, 0, "{err}");
     }
 
     // 1. Piped `tasks arcihve 1` refuses without a terminal and leaves task 1 unarchived.
-    let (code, out, err) = invoke(&repo_dir, &["arcihve", "1"], CliOpts::non_tty(tmp.path()));
+    let (code, out, err) = invoke(&repo_dir, &["arcihve", "1"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 1);
     assert!(out.is_empty(), "got stdout: {out:?}");
     assert!(
@@ -1949,14 +1887,14 @@ fn test_autocorrected_archive_confirmation_guard_piped_and_pty() {
         err.contains("tasks: confirmation requires a terminal; use `tasks archive` explicitly"),
         "got: {err}"
     );
-    let (_, list_out, _) = invoke(&repo_dir, &["list"], CliOpts::non_tty(tmp.path()));
+    let (_, list_out, _) = invoke(&repo_dir, &["list"], CliOpts::piped(tmp.path()));
     assert!(list_out.contains("ARC-1"), "ARC-1 must remain unarchived");
 
     // 2. Wrong prefix on autocorrected `arcihve OTHER-1` exits 2 before terminal check.
     let (code, _, err) = invoke(
         &repo_dir,
         &["arcihve", "OTHER-1"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 2);
     assert!(
@@ -1965,7 +1903,7 @@ fn test_autocorrected_archive_confirmation_guard_piped_and_pty() {
     );
 
     // 3. TTY `tasks arcihve 1` cancelled with "no\n" prints prompt & cancel, leaves ARC-1 unarchived.
-    let mut tty_no = CliOpts::non_tty(tmp.path());
+    let mut tty_no = CliOpts::piped(tmp.path());
     tty_no.stdin_is_tty = true;
     tty_no.stdout_is_tty = true;
     tty_no.stdin_data = Some(b"no\n");
@@ -1979,7 +1917,7 @@ fn test_autocorrected_archive_confirmation_guard_piped_and_pty() {
         out.contains("Archive cancelled; no changes made."),
         "got: {out}"
     );
-    let (_, list_out, _) = invoke(&repo_dir, &["list"], CliOpts::non_tty(tmp.path()));
+    let (_, list_out, _) = invoke(&repo_dir, &["list"], CliOpts::piped(tmp.path()));
     assert!(list_out.contains("ARC-1"), "ARC-1 must remain unarchived");
 
     // 4. Real PTY test of `tasks arcihve 1` with "yes\n" archives ARC-1.
@@ -1994,14 +1932,14 @@ fn test_autocorrected_archive_confirmation_guard_piped_and_pty() {
         pty_out.contains("Archive ARC-1? Type yes to confirm:"),
         "got: {pty_out}"
     );
-    let (_, list_out, _) = invoke(&repo_dir, &["list"], CliOpts::non_tty(tmp.path()));
+    let (_, list_out, _) = invoke(&repo_dir, &["list"], CliOpts::piped(tmp.path()));
     assert!(
         !list_out.contains("ARC-1"),
         "ARC-1 should now be archived: {list_out}"
     );
 
     // 5. TTY `tasks arcihve 2 3` lists both IDs in the confirmation prompt.
-    let mut tty_yes = CliOpts::non_tty(tmp.path());
+    let mut tty_yes = CliOpts::piped(tmp.path());
     tty_yes.stdin_is_tty = true;
     tty_yes.stdout_is_tty = true;
     tty_yes.stdin_data = Some(b"yes\n");
@@ -2011,7 +1949,7 @@ fn test_autocorrected_archive_confirmation_guard_piped_and_pty() {
         out.contains("Archive ARC-2, ARC-3? Type yes to confirm: "),
         "got: {out}"
     );
-    let (_, list_out, _) = invoke(&repo_dir, &["list"], CliOpts::non_tty(tmp.path()));
+    let (_, list_out, _) = invoke(&repo_dir, &["list"], CliOpts::piped(tmp.path()));
     assert!(
         list_out.trim().is_empty(),
         "all 3 tasks should be archived: {list_out}"
@@ -2025,18 +1963,14 @@ fn test_init_rejects_undocumented_flags_and_uninitialized_repo_guidance() {
 
     // 1. Undocumented `--prefix` and `--default-target-branch` rejected with exit 2.
     for (flag, val) in [("--prefix", "FOO"), ("--default-target-branch", "develop")] {
-        let (code, _, err) = invoke(
-            &repo_dir,
-            &["init", flag, val],
-            CliOpts::non_tty(tmp.path()),
-        );
+        let (code, _, err) = invoke(&repo_dir, &["init", flag, val], CliOpts::piped(tmp.path()));
         assert_eq!(code, 2, "init {flag} {val}: {err}");
         assert_eq!(err.trim(), format!("tasks: unrecognized argument: {flag}"));
     }
 
     // 2. Uninitialized repo emits Go's full manual fetch/orphan-branch guidance on init, list, show, check.
     for argv in [&["init"][..], &["list"][..], &["show"][..], &["check"][..]] {
-        let (code, _, err) = invoke(&repo_dir, argv, CliOpts::non_tty(tmp.path()));
+        let (code, _, err) = invoke(&repo_dir, argv, CliOpts::piped(tmp.path()));
         assert_eq!(code, 1, "{argv:?}: {err}");
         assert!(
             err.contains("local refs/heads/tasks is missing; task initialization never probes or fetches remotes"),
@@ -2065,7 +1999,7 @@ fn test_piped_vs_pty_stderr_sanitization_and_stdout_write_error_propagation() {
     let (code, _, err) = invoke(
         &repo_dir,
         &["create", "Sample task", "--body", "Body"],
-        CliOpts::non_tty(tmp.path()),
+        CliOpts::piped(tmp.path()),
     );
     assert_eq!(code, 0, "{err}");
 
@@ -2073,7 +2007,7 @@ fn test_piped_vs_pty_stderr_sanitization_and_stdout_write_error_propagation() {
     let ansi_cmd = "\x1b[31mbadcmd\x1b[0m";
     let ansi_flag = "--\x1b[31mbogus\x1b[0m";
 
-    let (code, _, piped_err) = invoke(&repo_dir, &[ansi_cmd], CliOpts::non_tty(tmp.path()));
+    let (code, _, piped_err) = invoke(&repo_dir, &[ansi_cmd], CliOpts::piped(tmp.path()));
     assert_eq!(code, 2);
     assert_eq!(
         piped_err,
@@ -2082,7 +2016,7 @@ fn test_piped_vs_pty_stderr_sanitization_and_stdout_write_error_propagation() {
     );
 
     let tty_stderr_opts = || {
-        let mut o = CliOpts::non_tty(tmp.path());
+        let mut o = CliOpts::piped(tmp.path());
         o.stderr_is_tty = true;
         o
     };
@@ -2093,11 +2027,8 @@ fn test_piped_vs_pty_stderr_sanitization_and_stdout_write_error_propagation() {
         "TTY stderr must strip escape sequences"
     );
 
-    let (code, _, piped_flag_err) = invoke(
-        &repo_dir,
-        &["list", ansi_flag],
-        CliOpts::non_tty(tmp.path()),
-    );
+    let (code, _, piped_flag_err) =
+        invoke(&repo_dir, &["list", ansi_flag], CliOpts::piped(tmp.path()));
     assert_eq!(code, 2);
     assert_eq!(
         piped_flag_err,

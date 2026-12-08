@@ -5,7 +5,9 @@ use std::process::Stdio;
 use std::thread;
 
 use crate::common::{PtyOptions, PtySize, open_pty};
-use crate::fixtures::{CliOpts, clean_env, invoke_cli_with, run_git, tasks_cmd, test_sig_env};
+use crate::fixtures::{
+    CliOpts, clean_env, init_tasks_repo_with, invoke_cli_with, run_git, tasks_cmd, test_sig_env,
+};
 
 use gix::objs::tree::EntryKind;
 use tasks::cli::workflow::{checkout_use_lock_path, task_lock_path};
@@ -40,21 +42,7 @@ fn invoke_cli(
 }
 
 fn init_repo(tmp: &TempDir, prefix: &str) -> (PathBuf, PathBuf) {
-    let home = tmp.path().join("home");
-    fs::create_dir_all(&home).unwrap();
-    let repo_dir = tmp.path().join("repo");
-    fs::create_dir(&repo_dir).unwrap();
-    run_git(&repo_dir, &["init", "-b", "main"]);
-    run_git(&repo_dir, &["config", "user.name", "Test User"]);
-    run_git(&repo_dir, &["config", "user.email", "test@example.invalid"]);
-    fs::write(repo_dir.join("base.txt"), "base\n").unwrap();
-    run_git(&repo_dir, &["add", "base.txt"]);
-    run_git(&repo_dir, &["commit", "-m", "initial"]);
-
-    let env = clean_env(&home);
-    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-    TaskStore::init(&opened, &env, prefix, Some("main"), &test_sig_env(), true).unwrap();
-    (fs::canonicalize(&repo_dir).unwrap(), home)
+    init_tasks_repo_with(tmp, prefix, Some("main"), true)
 }
 
 fn branch_exists(repo_dir: &Path, home: &Path, full_ref: &str) -> bool {
@@ -897,11 +885,11 @@ fn test_cleanup_mixed_batch_ordering_locks_and_preview_apply_parity() {
     )
     .unwrap();
     // 6: skip-worktree
-    run_git(&wts[5].1, &["update-index", "--skip-worktree", "base.txt"]);
+    run_git(&wts[5].1, &["update-index", "--skip-worktree", "README.md"]);
     // 7: assume-unchanged
     run_git(
         &wts[6].1,
-        &["update-index", "--assume-unchanged", "base.txt"],
+        &["update-index", "--assume-unchanged", "README.md"],
     );
     // 9: busy task lock
     let state_dir = repo_state_dir(&repo_dir.join(".git"));

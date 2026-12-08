@@ -855,11 +855,13 @@ fn launch_parallel_runs_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_common::{ProcessGroupGuard, read_pid_file, wait_until};
     use tempfile::TempDir;
 
     #[test]
     fn managed_worker_terminate_forwards_signal_and_escalates_to_sigkill_on_pgroup() {
         let tmp = TempDir::new().unwrap();
+        let mut guard = ProcessGroupGuard::new();
 
         // 1. Graceful exit on SIGTERM without waiting for the full grace period.
         let ready1 = tmp.path().join("ready1");
@@ -877,19 +879,15 @@ mod tests {
         .stderr(Stdio::null());
         sys::configure_new_session(&mut cmd1);
         let child1 = cmd1.spawn().unwrap();
+        guard.push(child1.id() as libc::pid_t);
         let w1 = Arc::new(ManagedWorker::new(
             child1.id(),
             tmp.path().join("run-1.log"),
         ));
         let h1 = spawn_worker_monitor(child1, Arc::clone(&w1), None, None);
-        let wait_ready = Instant::now();
-        while !ready1.exists() {
-            assert!(
-                wait_ready.elapsed() < Duration::from_secs(5),
-                "worker 1 never signaled ready"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until(Duration::from_secs(5), "worker 1 to signal ready", || {
+            ready1.exists()
+        });
         let start = Instant::now();
         w1.terminate(libc::SIGTERM, Duration::from_secs(5));
         let elapsed = start.elapsed();
@@ -907,12 +905,15 @@ mod tests {
         // must escalate to SIGKILL after grace period and kill the whole process group.
         let ready2 = tmp.path().join("ready2");
         let child_pid_file = tmp.path().join("child.pid");
+        let child_pid_tmp = tmp.path().join("child.pid.tmp");
         let mut cmd2 = Command::new("/bin/sh");
         cmd2.args([
             "-c",
             &format!(
-                "trap '' TERM; sleep 60 & echo $! > {:?}; echo ready > {:?}; wait",
-                child_pid_file, ready2
+                "trap '' TERM; sleep 60 </dev/null >/dev/null 2>&1 & printf '%s\\n' \"$!\" > {tmp:?} && mv {tmp:?} {pid:?}; echo ready > {ready:?}; wait",
+                tmp = child_pid_tmp,
+                pid = child_pid_file,
+                ready = ready2,
             ),
         ])
         .stdin(Stdio::null())
@@ -920,24 +921,17 @@ mod tests {
         .stderr(Stdio::null());
         sys::configure_new_session(&mut cmd2);
         let child2 = cmd2.spawn().unwrap();
+        guard.push(child2.id() as libc::pid_t);
         let w2 = Arc::new(ManagedWorker::new(
             child2.id(),
             tmp.path().join("run-2.log"),
         ));
         let h2 = spawn_worker_monitor(child2, Arc::clone(&w2), None, None);
-        let wait_ready2 = Instant::now();
-        while !ready2.exists() {
-            assert!(
-                wait_ready2.elapsed() < Duration::from_secs(5),
-                "worker 2 never signaled ready"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let grandchild_pid: libc::pid_t = fs::read_to_string(&child_pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        wait_until(Duration::from_secs(5), "worker 2 to signal ready", || {
+            ready2.exists()
+        });
+        let grandchild_pid = read_pid_file(&child_pid_file);
+        guard.push(grandchild_pid);
         let grace = Duration::from_millis(200);
         let start2 = Instant::now();
         w2.terminate(libc::SIGTERM, grace);
@@ -953,22 +947,17 @@ mod tests {
             "worker ignoring SIGTERM should be killed with SIGKILL"
         );
         // Verify grandchild in the worker process group is also dead.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if !crate::test_common::pid_alive(grandchild_pid) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "grandchild pid {grandchild_pid} survived process-group SIGKILL"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until(
+            Duration::from_secs(2),
+            &format!("grandchild pid {grandchild_pid} to exit after process-group SIGKILL"),
+            || !crate::test_common::pid_alive(grandchild_pid),
+        );
     }
 
     #[test]
     fn managed_worker_terminate_never_signals_after_exited_before_reaped() {
         let tmp = TempDir::new().unwrap();
+        let mut pg_guard = ProcessGroupGuard::new();
         let mut cmd = Command::new("/bin/sleep");
         cmd.arg("60")
             .stdin(Stdio::null())
@@ -977,6 +966,7 @@ mod tests {
         sys::configure_new_session(&mut cmd);
         let mut child = cmd.spawn().unwrap();
         let pid = child.id() as libc::pid_t;
+        pg_guard.push(pid);
         let worker = Arc::new(ManagedWorker::new(child.id(), tmp.path().join("run.log")));
 
         // Simulate the window after `wait_child_nowait` sets `exited = true`

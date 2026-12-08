@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use std::ffi::CString;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -10,6 +10,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread;
+use std::time::{Duration, Instant};
 
 /// Window dimensions passed to `openpty`.
 #[derive(Debug, Clone, Copy)]
@@ -580,10 +581,6 @@ impl ProcessGroupGuard {
         Self(Vec::new())
     }
 
-    pub fn with_pids(pids: impl IntoIterator<Item = libc::pid_t>) -> Self {
-        Self(pids.into_iter().collect())
-    }
-
     pub fn push(&mut self, pid: libc::pid_t) {
         self.0.push(pid);
     }
@@ -600,4 +597,34 @@ impl Drop for ProcessGroupGuard {
             let _ = send_signal(pid, libc::SIGKILL);
         }
     }
+}
+
+/// Poll `cond` until it returns `true` or panic after `timeout`.
+pub fn wait_until(timeout: Duration, desc: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out after {timeout:?} waiting for {desc}");
+}
+
+/// Wait for `path` to contain a newline-terminated valid PID (`> 1`) and return it.
+pub fn read_pid_file(path: &Path) -> libc::pid_t {
+    let mut parsed = None;
+    wait_until(
+        Duration::from_secs(10),
+        &format!("pid file {}", path.display()),
+        || {
+            parsed = fs::read_to_string(path)
+                .ok()
+                .filter(|s| s.ends_with('\n'))
+                .and_then(|s| s.trim().parse::<libc::pid_t>().ok())
+                .filter(|&p| p > 1);
+            parsed.is_some()
+        },
+    );
+    parsed.unwrap()
 }

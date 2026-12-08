@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::common::{PtyOptions, PtySize, open_pty, send_signal};
 use crate::fixtures::{
-    CliOpts as BaseCliOpts, clean_env, init_tasks_repo as init_base_tasks_repo, invoke_cli_with,
+    CliOpts, clean_env, init_tasks_repo as init_base_tasks_repo, invoke_cli_with as invoke,
     run_git, tasks_cmd, test_sig_env,
 };
 
@@ -31,73 +31,6 @@ use tempfile::TempDir;
 
 fn init_tasks_repo(tmp: &TempDir, prefix: &str) -> PathBuf {
     init_base_tasks_repo(tmp, prefix).0
-}
-
-struct CliOpts<'a> {
-    home: Option<&'a Path>,
-    xdg: Option<&'a Path>,
-    stdin_is_tty: bool,
-    stdout_is_tty: bool,
-    stderr_is_tty: bool,
-    stdout_columns: usize,
-    term: Option<&'a str>,
-    no_color: Option<&'a str>,
-    tmux: Option<&'a str>,
-    terminal_status_env: Option<&'a str>,
-}
-
-impl<'a> CliOpts<'a> {
-    fn piped(home: &'a Path) -> Self {
-        Self {
-            home: Some(home),
-            xdg: None,
-            stdin_is_tty: false,
-            stdout_is_tty: false,
-            stderr_is_tty: false,
-            stdout_columns: 0,
-            term: Some("xterm-256color"),
-            no_color: None,
-            tmux: None,
-            terminal_status_env: None,
-        }
-    }
-
-    fn styled_tty(home: &'a Path, cols: usize) -> Self {
-        Self {
-            home: Some(home),
-            xdg: None,
-            stdin_is_tty: true,
-            stdout_is_tty: true,
-            stderr_is_tty: true,
-            stdout_columns: cols,
-            term: Some("xterm-256color"),
-            no_color: None,
-            tmux: None,
-            terminal_status_env: None,
-        }
-    }
-}
-
-fn invoke(cwd: &Path, argv: &[&str], opts: CliOpts<'_>) -> (i32, String, String) {
-    invoke_cli_with(
-        cwd,
-        argv,
-        BaseCliOpts {
-            home: opts.home,
-            xdg: opts.xdg,
-            stdin_is_tty: opts.stdin_is_tty,
-            stdout_is_tty: opts.stdout_is_tty,
-            stderr_is_tty: opts.stderr_is_tty,
-            stdout_columns: opts.stdout_columns,
-            stderr_columns: opts.stdout_columns,
-            tmux: opts.tmux,
-            term: opts.term,
-            no_color: opts.no_color,
-            terminal_status_env: opts.terminal_status_env,
-            stdin_data: Some(b""),
-            ..BaseCliOpts::piped(cwd)
-        },
-    )
 }
 
 fn set_task_status(repo_dir: &Path, home: &Path, number: usize, status: &str) {

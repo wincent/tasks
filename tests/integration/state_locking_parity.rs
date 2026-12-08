@@ -3,24 +3,11 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::Stdio;
 use std::time::Duration;
 
-use crate::common::{
-    ProcessGroupGuard, PtyOptions, PtySize, open_pty, pid_alive, pty_stdio_all, send_signal,
-};
+use crate::common::{ProcessGroupGuard, pid_alive, send_signal};
 use crate::fixtures::{TestEnv as TestRepo, read_pid_file, wait_until};
 
 use tasks::cli::workflow::{TaskSessionRecord, run_lock_path, task_lock_path, write_task_session};
 use tasks::state::{LockError, StateLock, probe_lock_held};
-
-fn run_tasks_in_pty(repo: &TestRepo, args: &[&str], extra_env: &[(&str, &str)]) -> (i32, String) {
-    let (master, slave) = open_pty(PtyOptions {
-        size: Some(PtySize {
-            rows: 24,
-            cols: 120,
-        }),
-        disable_onlcr: true,
-    });
-    repo.run_tasks_with_pty(master, pty_stdio_all(slave), args, extra_env)
-}
 
 #[test]
 fn test_state_dir_uses_common_dir_tasks_and_rejects_symlink_and_file() {
@@ -226,11 +213,13 @@ fn test_lock_lending_across_sigkill_and_background_grandchildren() {
 
     // Case 1: `tasks run 1` launcher killed with SIGKILL while mock `pi` is running.
     let pi1_pid_file = repo.tmp.path().join("pi1.pid");
+    let pi1_pid_tmp = repo.tmp.path().join("pi1.pid.tmp");
     let pi1_gate = repo.tmp.path().join("pi1.gate");
     repo.install_mock_pi(&format!(
-        "#!/bin/sh\necho $$ > \"{}\"\nwhile [ ! -f \"{}\" ]; do sleep 0.02; done\nexit 0\n",
-        pi1_pid_file.display(),
-        pi1_gate.display(),
+        "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{pid}\"\nwhile [ ! -f \"{gate}\" ]; do sleep 0.02; done\nexit 0\n",
+        tmp = pi1_pid_tmp.display(),
+        pid = pi1_pid_file.display(),
+        gate = pi1_gate.display(),
     ));
     let mut launcher = repo
         .base_cmd(&["run", "1"], &[])
@@ -274,18 +263,30 @@ fn test_lock_lending_across_sigkill_and_background_grandchildren() {
 
     // Case 2: `tasks run 2` where mock `pi` spawns a backgrounded grandchild and exits 0.
     let bg2_pid_file = repo.tmp.path().join("bg2.pid");
+    let bg2_pid_tmp = repo.tmp.path().join("bg2.pid.tmp");
     repo.install_mock_pi(&format!(
-        "#!/bin/sh\nsleep 60 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > \"{}\"\nexit 0\n",
-        bg2_pid_file.display(),
+        "#!/bin/sh\nsleep 60 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > \"{tmp}\" && mv \"{tmp}\" \"{pid}\"\nexit 0\n",
+        tmp = bg2_pid_tmp.display(),
+        pid = bg2_pid_file.display(),
     ));
     let (code2, _, err2) = repo.run_tasks(&["run", "2"], &[]);
+    let bg2_pid = if bg2_pid_file.exists() {
+        let pid = read_pid_file(&bg2_pid_file);
+        guard.push(pid);
+        Some(pid)
+    } else {
+        None
+    };
     assert_eq!(code2, 1, "tasks run 2 should fail when grandchild survives");
     assert!(
         err2.contains("process group still has running tools"),
         "expected process-group diagnostic, got: {err2:?}"
     );
-    let bg2_pid = read_pid_file(&bg2_pid_file);
-    guard.push(bg2_pid);
+    let bg2_pid = bg2_pid.unwrap_or_else(|| {
+        let pid = read_pid_file(&bg2_pid_file);
+        guard.push(pid);
+        pid
+    });
 
     let tlock2 = task_lock_path(&state_dir, "LEND", 2);
     let rlock2 = run_lock_path(&state_dir, 2);
@@ -304,17 +305,29 @@ fn test_lock_lending_across_sigkill_and_background_grandchildren() {
 
     // Case 3: `tasks pi 3` where interactive mock `pi` spawns a backgrounded grandchild and exits 0.
     let bg3_pid_file = repo.tmp.path().join("bg3.pid");
+    let bg3_pid_tmp = repo.tmp.path().join("bg3.pid.tmp");
     repo.install_mock_pi(&format!(
-        "#!/bin/sh\nsleep 60 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > \"{}\"\nexit 0\n",
-        bg3_pid_file.display(),
+        "#!/bin/sh\nsleep 60 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > \"{tmp}\" && mv \"{tmp}\" \"{pid}\"\nexit 0\n",
+        tmp = bg3_pid_tmp.display(),
+        pid = bg3_pid_file.display(),
     ));
-    let (code3, pty_out3) = run_tasks_in_pty(&repo, &["pi", "3"], &[]);
+    let (code3, pty_out3) = repo.run_tasks_in_pty(&["pi", "3"], &[]);
+    let bg3_pid = if bg3_pid_file.exists() {
+        let pid = read_pid_file(&bg3_pid_file);
+        guard.push(pid);
+        Some(pid)
+    } else {
+        None
+    };
     assert_eq!(
         code3, 1,
         "tasks pi 3 without commits should exit 1: {pty_out3}"
     );
-    let bg3_pid = read_pid_file(&bg3_pid_file);
-    guard.push(bg3_pid);
+    let bg3_pid = bg3_pid.unwrap_or_else(|| {
+        let pid = read_pid_file(&bg3_pid_file);
+        guard.push(pid);
+        pid
+    });
 
     let tlock3 = task_lock_path(&state_dir, "LEND", 3);
     let rlock3 = run_lock_path(&state_dir, 3);

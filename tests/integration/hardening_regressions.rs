@@ -7,7 +7,7 @@ use std::process::Command;
 use std::thread;
 
 use crate::common::{PtyOptions, is_root, make_fifo, open_pty, pty_stdio_all};
-use crate::fixtures::{clean_env, run_git, tasks_cmd, test_sig_env};
+use crate::fixtures::{clean_env, init_tasks_repo_with, run_git, tasks_cmd, test_sig_env};
 
 use gix::objs::tree::{Entry as TreeEntryObj, EntryKind};
 use gix::prelude::Write as ObjWrite;
@@ -36,17 +36,7 @@ use tasks::worktrees::{
 use tempfile::TempDir;
 
 fn init_tasks_repo(tmp: &TempDir) -> std::path::PathBuf {
-    let repo_dir = tmp.path().join("repo");
-    fs::create_dir(&repo_dir).unwrap();
-    run_git(&repo_dir, &["init", "-b", "main"]);
-    fs::write(repo_dir.join("base.txt"), "base\n").unwrap();
-    run_git(&repo_dir, &["add", "base.txt"]);
-    run_git(&repo_dir, &["commit", "-m", "initial"]);
-
-    let env = clean_env(tmp.path());
-    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-    let _ = TaskStore::init(&opened, &env, "T", Some("main"), &test_sig_env(), true).unwrap();
-    repo_dir
+    init_tasks_repo_with(tmp, "T", Some("main"), true).0
 }
 
 fn create_task_record(
@@ -549,7 +539,7 @@ fn merge_task_syncs_linked_and_primary_destination_worktrees_and_preflights_befo
     run_git(&wt_t1, &["commit", "-m", "add feat"]);
 
     // 1a. Dirty linked destination worktree MUST refuse BEFORE publishing `refs/heads/topic/feat`!
-    fs::write(wt_topic.join("base.txt"), "dirty local edit\n").unwrap();
+    fs::write(wt_topic.join("README.md"), "dirty local edit\n").unwrap();
     let before_tip = {
         let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
         reference_exact(&opened, "refs/heads/topic/feat")
@@ -586,7 +576,7 @@ fn merge_task_syncs_linked_and_primary_destination_worktrees_and_preflights_befo
     }
 
     // Restore clean `wt_topic`, now test colliding IGNORED file caught by checkout preflight BEFORE publish!
-    fs::write(wt_topic.join("base.txt"), "base\n").unwrap();
+    fs::write(wt_topic.join("README.md"), "# Demo\n").unwrap();
     fs::write(wt_topic.join(".gitignore"), "ignored.out\n").unwrap();
     run_git(&wt_topic, &["add", ".gitignore"]);
     run_git(&wt_topic, &["commit", "-m", "ignore ignored.out"]);
