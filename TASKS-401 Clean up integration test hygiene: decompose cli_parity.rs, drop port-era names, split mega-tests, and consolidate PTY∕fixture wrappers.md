@@ -1,6 +1,6 @@
 # TASKS-401: Clean up integration test hygiene: decompose cli_parity.rs, drop port-era names, split mega-tests, and consolidate PTY/fixture wrappers
 
-Status: active
+Status: merged
 
 ## Description
 
