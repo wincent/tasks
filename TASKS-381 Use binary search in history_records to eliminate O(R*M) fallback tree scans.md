@@ -1,6 +1,6 @@
 # TASKS-381: Use binary search in history_records to eliminate O(R*M) fallback tree scans
 
-Status: active
+Status: merged
 
 ## Description
 
