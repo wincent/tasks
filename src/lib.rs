@@ -332,18 +332,31 @@ mod test_common_tests {
         fs::create_dir(&dir).unwrap();
         let script = dir.join("-run.sh");
 
-        write_executable(&script, "#!/bin/sh\nprintf 'v1'\n");
+        let v1_script = "#!/bin/sh\nprintf 'v1'\n";
+        write_executable(&script, v1_script);
         let meta1 = fs::symlink_metadata(&script).unwrap();
         assert_eq!(meta1.permissions().mode() & 0o777, 0o755);
         let out1 = Command::new(&script).output().unwrap();
         assert!(out1.status.success());
         assert_eq!(out1.stdout, b"v1");
 
+        // Pin v1's inode with a read-only handle across the overwrite so the
+        // filesystem cannot recycle the freed inode number when `install`
+        // unlinks and recreates the path, and verify v1 was not overwritten in
+        // place.
+        let mut pinned_v1 = fs::File::open(&script).unwrap();
+
         // Overwriting replaces the executable cleanly (new inode, no leftover staging files).
         write_executable(&script, "#!/bin/sh\nprintf 'v2'\n");
         let meta2 = fs::symlink_metadata(&script).unwrap();
         assert_eq!(meta2.permissions().mode() & 0o777, 0o755);
         assert_ne!(meta1.ino(), meta2.ino());
+
+        let mut pinned_contents = String::new();
+        pinned_v1.read_to_string(&mut pinned_contents).unwrap();
+        assert_eq!(pinned_contents, v1_script);
+        drop(pinned_v1);
+
         let out2 = Command::new(&script).output().unwrap();
         assert!(out2.status.success());
         assert_eq!(out2.stdout, b"v2");
