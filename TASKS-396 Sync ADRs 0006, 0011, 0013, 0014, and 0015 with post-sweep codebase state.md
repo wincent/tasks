@@ -1,6 +1,6 @@
 # TASKS-396: Sync ADRs 0006, 0011, 0013, 0014, and 0015 with post-sweep codebase state
 
-Status: active
+Status: merged
 
 ## Description
 
