@@ -12,7 +12,7 @@ A single unguarded path—parsing `.git/config` before checking ownership, follo
 
 ## Decision
 
-Enforce explicit, fail-closed trust boundaries across repository discovery, configuration parsing, filesystem access, native memory copies, and interactive terminal output. Treat these invariants as standing requirements for new code and as a baseline for periodic security sweeps ([ADR-0006](0006-periodic-technical-debt-sweeps.md)), complementing the open-source leak processes in [ADR-0001](0001-processes-for-ensuring-suitability-for-open-source.md) and [ADR-0003](0003-monitor-public-repository-for-leaks.md).
+Enforce explicit, fail-closed trust boundaries across repository discovery, configuration parsing, filesystem access, directory and reference checks, and interactive terminal output. Treat these invariants as standing requirements for new code and as a baseline for periodic security sweeps ([ADR-0006](0006-periodic-technical-debt-sweeps.md)), complementing the open-source leak processes in [ADR-0001](0001-processes-for-ensuring-suitability-for-open-source.md) and [ADR-0003](0003-monitor-public-repository-for-leaks.md).
 
 ### Validate repository ownership before untrusted reads
 

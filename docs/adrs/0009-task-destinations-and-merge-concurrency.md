@@ -36,7 +36,7 @@ Model task destinations explicitly, pin confirmed metadata revisions across conc
 
 - During `tasks cleanup`, consider a task branch safe to remove when its tip is an ancestor of its recorded destination or when an effective-merge check proves its changes are already present in the current destination tree (covering squash, rebase, and cherry-pick workflows without trusting `Status: merged` alone).
 - Protect any task branch that is currently recorded as the destination of another task.
-- Restrict destination-tip caching in `cleanup` strictly to read-only previews (`!apply`). During destructive `tasks cleanup --apply`, resolve each candidate's destination tip fresh and zero `Head.ID` on cached worktree entries so no destructive decision can rely on a stale branch tip or commit OID.
+- Restrict destination-tip and checkout-list caching in `cleanup` strictly to read-only previews (`!apply`). During destructive `tasks cleanup --apply`, resolve each candidate's destination tip uncached and re-read worktree registrations fresh via `list_checkouts_for_cleanup`, then pin the task branch, destination ref, and `refs/heads/tasks` with `RefTransaction` ref locks (`RefTransaction::lock_refs` for worktrees, CAS `RefTransaction::prepare` for branches) while re-verifying worktree `HEAD` and branch reservations so no destructive decision can rely on a stale branch tip or commit OID.
 
 ## Consequences
 

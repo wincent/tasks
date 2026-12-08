@@ -297,6 +297,50 @@ fn test_help_usage_exit_codes_and_typo_autocorrection_parity() {
         );
     }
 
+    // `help go`, `help create`, `help archive`, and `help list` stay aligned and accurate.
+    let (code, out, _) = run_piped(&repo, &home, &["help", "go"], &[]);
+    assert_eq!(code, 0);
+    assert!(!out.contains("resume"), "{out}");
+    assert!(
+        out.contains("\n  --model MODEL    Override Pi's model for this launch.\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "\n  --topic BRANCH   Record a local branch to start from and merge into.\n                   If missing, create it from the default target branch on\n                   first launch.\n"
+        ),
+        "{out}"
+    );
+
+    let (code, out, _) = run_piped(&repo, &home, &["help", "create"], &[]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("Without --body or --body-file, open your editor in an interactive terminal."),
+        "{out}"
+    );
+
+    let (code, out, _) = run_piped(&repo, &home, &["help", "archive"], &[]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("Use `tasks unarchive NUMBER [NUMBER ...]` to restore tickets."),
+        "{out}"
+    );
+
+    let (code, out, _) = run_piped(&repo, &home, &["help", "list"], &[]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains(
+            "Usage: tasks list [S|--status S] [--query EXPR --include-archived --json --verbose]\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "  -q, --query EXPR    Narrow these results. Use `list all` for all statuses.\n"
+        ),
+        "{out}"
+    );
+
     // Unknown option, bad status, bad topic, missing search/sh/create args all exit 2 with Go messages.
     let (code, _, err) = run_piped(&repo, &home, &["list", "--unknown-flag"], &[]);
     assert_eq!(code, 2);
