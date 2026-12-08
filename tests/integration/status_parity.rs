@@ -743,7 +743,6 @@ fn test_render_watch_lines_ellipsization_styling_and_frame_format() {
             },
             activity: Some(SessionActivity {
                 description: "Implemented EX-100 on branch `task/ex-100-492215883` in commit `deadbeef` with extra trailing words.".to_string(),
-                at_unix_secs: 1_775_037_608,
                 at: now - Duration::from_millis(1_500),
             }),
             elapsed: Duration::from_secs(60),

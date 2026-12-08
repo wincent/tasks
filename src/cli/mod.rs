@@ -603,7 +603,6 @@ impl<'a> QueryMatcher<'a> {
             let rec = QueryRecord {
                 status: &task.status,
                 title: &task.title,
-                updated_unix_secs: 0,
             };
             match expr.evaluate(&rec, || Err(NEEDS_UPDATED_SENTINEL.to_string())) {
                 Err(ref e) if e == NEEDS_UPDATED_SENTINEL => needed.push(task.number),
@@ -629,7 +628,6 @@ impl<'a> QueryMatcher<'a> {
         let rec = QueryRecord {
             status: &task.status,
             title: &task.title,
-            updated_unix_secs: 0,
         };
         let mut cached: Option<i64> = None;
         let num = task.number;

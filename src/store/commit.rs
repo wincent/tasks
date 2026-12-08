@@ -987,13 +987,23 @@ fn install_alias_rename(
             .open(&candidate)
         {
             Ok(mut f) => {
-                if let Err(e) = f.write_all(content).and_then(|()| f.sync_all()) {
-                    drop(f);
+                let write_res = (|| -> Result<(), String> {
+                    f.write_all(content)
+                        .map_err(|e| format!("write rename temp {}: {e}", candidate.display()))?;
+                    if mode == 0o100755 {
+                        f.set_permissions(fs::Permissions::from_mode(0o755))
+                            .map_err(|e| {
+                                format!("chmod rename temp {}: {e}", candidate.display())
+                            })?;
+                    }
+                    f.sync_all()
+                        .map_err(|e| format!("sync rename temp {}: {e}", candidate.display()))?;
+                    Ok(())
+                })();
+                drop(f);
+                if let Err(e) = write_res {
                     let _ = fs::remove_file(&candidate);
-                    return Err(format!("write rename temp {}: {e}", candidate.display()));
-                }
-                if mode == 0o100755 {
-                    let _ = f.set_permissions(fs::Permissions::from_mode(0o755));
+                    return Err(e);
                 }
                 temp_path = Some(candidate);
                 break;

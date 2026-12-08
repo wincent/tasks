@@ -204,15 +204,15 @@ fn test_config_yaml_edge_cases_and_roundtrip() {
 #[test]
 fn test_query_grammar_precedence_dates_and_errors() {
     let now = 1_700_000_000i64; // 2023-11-14T22:13:20Z
+    let open_updated = now;
+    let closed_updated = now - 40 * 86_400;
     let r_open = QueryRecord {
         status: "open",
         title: "Alpha Beta",
-        updated_unix_secs: now,
     };
     let r_closed = QueryRecord {
         status: "closed",
         title: "Gamma",
-        updated_unix_secs: now - 40 * 86_400,
     };
 
     // Precedence: NOT > AND > OR
@@ -222,23 +222,13 @@ fn test_query_grammar_precedence_dates_and_errors() {
         valid_status,
     )
     .unwrap();
-    assert!(
-        e.evaluate(&r_open, || Ok(r_open.updated_unix_secs))
-            .unwrap()
-    );
-    assert!(
-        e.evaluate(&r_closed, || Ok(r_closed.updated_unix_secs))
-            .unwrap()
-    );
+    assert!(e.evaluate(&r_open, || Ok(open_updated)).unwrap());
+    assert!(e.evaluate(&r_closed, || Ok(closed_updated)).unwrap());
 
     // Calendar & relative dates (today, yesterday, YYYY, YYYY-MM, YYYY-MM-DD, unquoted N days ago)
     let e_today = parse_query("updated:today", now, valid_status).unwrap();
     assert!(e_today.evaluate(&r_open, || Ok(now)).unwrap());
-    assert!(
-        !e_today
-            .evaluate(&r_closed, || Ok(r_closed.updated_unix_secs))
-            .unwrap()
-    );
+    assert!(!e_today.evaluate(&r_closed, || Ok(closed_updated)).unwrap());
 
     let e_unquoted_rel = parse_query("updated:>= 10 days ago", now, valid_status).unwrap();
     assert!(

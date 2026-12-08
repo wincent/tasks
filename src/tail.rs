@@ -18,7 +18,6 @@ const FOLLOW_MAX_POLL_INTERVAL: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionActivity {
     pub description: String,
-    pub at_unix_secs: i64,
     pub at: SystemTime,
 }
 
@@ -408,13 +407,8 @@ impl ActivityTracker {
         if description.is_empty() {
             return;
         }
-        let at_unix_secs = match at.duration_since(UNIX_EPOCH) {
-            Ok(d) => d.as_secs() as i64,
-            Err(e) => -(e.duration().as_secs() as i64),
-        };
         self.latest = Some(SessionActivity {
             description: description.to_owned(),
-            at_unix_secs,
             at,
         });
     }
@@ -2287,7 +2281,10 @@ mod tests {
         // Poll with negative unix time exercises pre-epoch fallback.
         assert!(tracker.poll(-5).unwrap().is_some());
         tracker.set("pre-epoch", UNIX_EPOCH - Duration::from_secs(5));
-        assert_eq!(tracker.latest.as_ref().unwrap().at_unix_secs, -5);
+        assert_eq!(
+            tracker.latest.as_ref().unwrap().at,
+            UNIX_EPOCH - Duration::from_secs(5)
+        );
 
         let append = |line: &str| {
             let mut w = fs::OpenOptions::new().append(true).open(&path).unwrap();

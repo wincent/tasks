@@ -907,21 +907,6 @@ fn load_protected_config_parts(env: &DiscoveryEnv) -> Result<ProtectedConfig, St
     })
 }
 
-/// Load system, global, and command-scope protected configuration records BEFORE
-/// touching any repository path. Rejects command-scope `safe.directory` up front.
-pub fn load_protected_config(
-    env: &DiscoveryEnv,
-) -> Result<(Vec<ConfigRecord>, Vec<ConfigRecord>), String> {
-    let parts = load_protected_config_parts(env)?;
-    let expanded_cmd = parts
-        .protected_records
-        .iter()
-        .filter(|r| r.scope == ConfigScope::Command)
-        .cloned()
-        .collect();
-    Ok((parts.protected_records, expanded_cmd))
-}
-
 fn parse_discovery_across_fs(raw: Option<&str>) -> Result<bool, String> {
     match raw.map(|s| s.to_ascii_lowercase()).as_deref() {
         None | Some("" | "0" | "false" | "no" | "off") => Ok(false),

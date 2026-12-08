@@ -5,7 +5,6 @@
 pub struct QueryRecord<'a> {
     pub status: &'a str,
     pub title: &'a str,
-    pub updated_unix_secs: i64,
 }
 
 #[derive(Debug, Clone)]
