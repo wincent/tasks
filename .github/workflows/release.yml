@@ -1,3 +1,10 @@
+# Action versions in `uses:` are intentionally version tags rather than raw
+# commit SHAs. GitHub Actions enforces `.github/workflows/actions.lock`
+# natively at runtime, holding the locked commit or rejecting the dependency if
+# an upstream tag moves. Do not replace `uses:` tags with raw commit SHAs or
+# add a redundant `gh actions-lock --verify` step here.
+# See docs/adrs/0002-provenance-based-releases.md.
+
 name: Release
 
 on:
