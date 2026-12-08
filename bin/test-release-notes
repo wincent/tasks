@@ -98,7 +98,7 @@ See [CHANGES.md](https://github.com/wincent/tasks/blob/v1.2.3/CHANGES.md) for th
 
 ## Installation and verification
 
-These binaries are self-contained and require no external Git library at runtime (only standard OS system libraries). Linux binaries are built on Ubuntu 26.04; macOS binaries are built on macOS 15. See `BUILD-INFO.txt` and `THIRD-PARTY-NOTICES.txt` inside each archive for the exact build toolchain and statically linked crate versions.
+See `BUILD-INFO.txt` and `THIRD-PARTY-NOTICES.txt` inside each archive for the exact build toolchain and statically linked crate versions.
 
 Verify the archive before extracting it, as described in [ADR-0002](https://github.com/wincent/tasks/blob/v1.2.3/docs/adrs/0002-provenance-based-releases.md).
 EOF

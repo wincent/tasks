@@ -230,7 +230,7 @@ printf 'See [CHANGES.md](%s/CHANGES.md) for the full changelog.\n\n' "$blob_base
 cat <<'EOF'
 ## Installation and verification
 
-These binaries are self-contained and require no external Git library at runtime (only standard OS system libraries). Linux binaries are built on Ubuntu 26.04; macOS binaries are built on macOS 15. See `BUILD-INFO.txt` and `THIRD-PARTY-NOTICES.txt` inside each archive for the exact build toolchain and statically linked crate versions.
+See `BUILD-INFO.txt` and `THIRD-PARTY-NOTICES.txt` inside each archive for the exact build toolchain and statically linked crate versions.
 
 EOF
 printf 'Verify the archive before extracting it, as described in [ADR-0002](%s/docs/adrs/0002-provenance-based-releases.md).\n' "$blob_base"
