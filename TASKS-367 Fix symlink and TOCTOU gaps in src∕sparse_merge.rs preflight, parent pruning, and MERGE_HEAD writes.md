@@ -1,6 +1,6 @@
 # TASKS-367: Fix symlink and TOCTOU gaps in src/sparse_merge.rs preflight, parent pruning, and MERGE_HEAD writes
 
-Status: open
+Status: active
 
 ## Description
 
