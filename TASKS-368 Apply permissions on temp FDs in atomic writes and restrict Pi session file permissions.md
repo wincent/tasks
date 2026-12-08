@@ -1,6 +1,6 @@
 # TASKS-368: Apply permissions on temp FDs in atomic writes and restrict Pi session file permissions
 
-Status: active
+Status: merged
 
 ## Description
 
