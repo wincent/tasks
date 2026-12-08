@@ -1473,6 +1473,115 @@ fn inspect_validates_literal_path_readability_and_emits_wt_unreadable() {
 }
 
 #[test]
+fn status_and_index_audit_detects_unreadable_tracked_files_under_trustctime_false_and_preserves_scoped_boundaries()
+ {
+    if is_root() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.name", "Tester"]);
+    run_git(
+        &repo_dir,
+        &["config", "user.email", "tester@example.invalid"],
+    );
+    run_git(&repo_dir, &["config", "core.trustctime", "false"]);
+
+    fs::create_dir_all(repo_dir.join("sub")).unwrap();
+    fs::create_dir_all(repo_dir.join("sub-other")).unwrap();
+    fs::write(repo_dir.join("root.txt"), "root\n").unwrap();
+    fs::write(repo_dir.join("sub/a.txt"), "alpha\n").unwrap();
+    fs::write(repo_dir.join("sub/b.txt"), "beta\n").unwrap();
+    fs::write(repo_dir.join("sub-other/c.txt"), "gamma\n").unwrap();
+    run_git(
+        &repo_dir,
+        &[
+            "add",
+            "root.txt",
+            "sub/a.txt",
+            "sub/b.txt",
+            "sub-other/c.txt",
+        ],
+    );
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+    // Unreadable sibling directory outside literal_paths scope must remain untouched.
+    let locked_sibling = repo_dir.join("unrelated/locked");
+    fs::create_dir_all(&locked_sibling).unwrap();
+    fs::write(locked_sibling.join("secret"), "x\n").unwrap();
+    fs::set_permissions(&locked_sibling, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let (clean_scoped, _) =
+        status_and_index_audit(&opened, true, Some(&["root.txt", "sub/a.txt"])).unwrap();
+    assert!(
+        clean_scoped.is_empty(),
+        "expected clean scoped status, got: {clean_scoped:?}"
+    );
+
+    // chmod 000 on unmodified tracked files must emit STATUS_WT_UNREADABLE even when
+    // core.trustctime=false (mtime/size/ino are unchanged!).
+    let root_path = repo_dir.join("root.txt");
+    let sub_a_path = repo_dir.join("sub/a.txt");
+    let sub_b_path = repo_dir.join("sub/b.txt");
+    fs::set_permissions(&root_path, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(&sub_a_path, fs::Permissions::from_mode(0o000)).unwrap();
+    // Write-only (mode 0200): owner read bit cleared.
+    fs::set_permissions(&sub_b_path, fs::Permissions::from_mode(0o200)).unwrap();
+
+    // Scoped exact file lookup must not collapse root-level pathspecs to "" and fail on sibling dir.
+    let (scoped_root, _) =
+        status_and_index_audit(&opened, true, Some(&["root.txt", "nonexistent.txt"])).unwrap();
+    assert_eq!(scoped_root.len(), 1, "got: {scoped_root:?}");
+    assert_eq!(scoped_root[0].path, "root.txt");
+    assert_ne!(scoped_root[0].status & STATUS_WT_UNREADABLE, 0);
+
+    // Scoped directory prefix must find tracked files under `sub/` without touching `sub-other/` or sibling dir.
+    let (scoped_dir, _) = status_and_index_audit(&opened, false, Some(&["sub"])).unwrap();
+    let scoped_dir_map: BTreeMap<_, _> = scoped_dir
+        .iter()
+        .map(|c| (c.path.as_str(), c.status))
+        .collect();
+    assert_eq!(scoped_dir_map.len(), 2, "got: {scoped_dir:?}");
+    assert_ne!(scoped_dir_map["sub/a.txt"] & STATUS_WT_UNREADABLE, 0);
+    assert_ne!(scoped_dir_map["sub/b.txt"] & STATUS_WT_UNREADABLE, 0);
+
+    // Overlapping and duplicate literal pathspecs must deduplicate cleanly.
+    let (scoped_overlap, _) =
+        status_and_index_audit(&opened, false, Some(&["sub", "sub/a.txt", "sub/a.txt"])).unwrap();
+    assert_eq!(scoped_overlap, scoped_dir);
+
+    // Sibling prefix (`sub-other/c.txt`) remains clean and does not collide with `sub`.
+    let (scoped_other, _) =
+        status_and_index_audit(&opened, false, Some(&["sub-other/c.txt"])).unwrap();
+    assert!(
+        scoped_other.is_empty(),
+        "expected sub-other/c.txt clean, got: {scoped_other:?}"
+    );
+
+    // Restore & remove unrelated locked directory, then verify full worktree scan.
+    fs::set_permissions(&locked_sibling, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir_all(repo_dir.join("unrelated")).unwrap();
+
+    let (full, _) = status_and_index_audit(&opened, false, None).unwrap();
+    let full_map: BTreeMap<_, _> = full.iter().map(|c| (c.path.as_str(), c.status)).collect();
+    assert_eq!(full_map.len(), 3, "got: {full:?}");
+    assert_ne!(full_map["root.txt"] & STATUS_WT_UNREADABLE, 0);
+    assert_ne!(full_map["sub/a.txt"] & STATUS_WT_UNREADABLE, 0);
+    assert_ne!(full_map["sub/b.txt"] & STATUS_WT_UNREADABLE, 0);
+    assert!(!full_map.contains_key("sub-other/c.txt"));
+
+    // Cleanup permissions so TempDir removes cleanly.
+    fs::set_permissions(&root_path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&sub_a_path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&sub_b_path, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[test]
 fn add_attached_worktree_writes_initial_head_reflog_respecting_log_all_ref_updates() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
