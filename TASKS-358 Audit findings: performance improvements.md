@@ -1,6 +1,6 @@
 # TASKS-358: Audit findings: performance improvements
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -55,3 +55,14 @@ Found 4 genuine latency/scaling cliffs (2 high-impact, 2 medium-impact) verified
 - `TaskStore::next_task_number_at` and `history_paths_unsorted` (`src/store/mod.rs:1240`, `src/history.rs:229`): Deduplicates commits, root trees, and subtrees; measured 71.6 ms on 2,000 commits during `tasks create`.
 - `TaskStore::committed_topics_at` and `scan_topic_blobs` (`src/store/mod.rs:1596`, `src/history.rs:536`), `QueryExpr` (`src/query.rs`), YAML parsers (`src/config.rs`, `src/store/task.rs`), `tail` (`src/tail.rs`), `terminal` (`src/terminal.rs`), `state::LockProbeCache` / `DurableBatch` (`src/state.rs`), `merge_would_keep_tree` (`src/transactions.rs`), and `merge_clean_into_index` (`src/sparse_merge.rs`): All linear or bounded with no scaling cliffs.
 - `check_readable_directories` and `check_no_nested_git_repos` (`src/inspect.rs`): Intentional ADR-0008 fail-closed safety walks; not flagged.
+
+## Closed (2026-12-08T08:15:34Z)
+
+Split all 6 verified findings from this performance audit into focused implementation tasks:
+
+- `TASKS-377`: Remove dead duplicate hook and cleanup functions, unused shims, and redundant startup open in src/cli/workflow.rs (Finding #6: negative-complexity `run_watch_engine` startup simplification, grouped with `src/cli/workflow.rs` dead-code removal)
+- `TASKS-379`: Eliminate per-file open/close cliff and O(N*M) literal pathspec scan in status_and_index_audit (Findings #1 and #3)
+- `TASKS-380`: Eliminate O(N*M) bulk archive/unarchive preflight scans and duplicate prospective filter pass in TaskStore (Findings #2 and #5)
+- `TASKS-381`: Use binary search in history_records to eliminate O(R*M) fallback tree scans (Finding #4)
+
+Rejected or deferred: none of the 6 reported findings were rejected (all 6 are either genuine scaling/latency cliffs fixable with local safe Rust or negative-complexity deletions; lower-value caching/micro-optimization ideas such as a `TaskHistory::last_updates` raw-tree cache were already filtered out during the audit under ADR-0013 and ADR-0014).
