@@ -1,6 +1,6 @@
 # TASKS-365: Harden Git config filter neutralization, repo include symlinks, and duplicate include expansion in src/discovery.rs
 
-Status: open
+Status: active
 
 ## Description
 
