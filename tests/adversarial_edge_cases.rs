@@ -1477,3 +1477,307 @@ fn test_sparse_merge_and_transitions_edge_cases() {
         );
     }
 }
+
+#[test]
+fn test_filter_neutralization_and_command_overrides_with_equals_and_whitespace() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_repo(&repo_dir, false);
+    commit_files(
+        &repo_dir,
+        &[
+            (".gitattributes", "*.txt filter=a=b\n"),
+            ("file.txt", "v1\n"),
+        ],
+        "base",
+    );
+    fs::write(repo_dir.join("file.txt"), "v2\n").unwrap();
+
+    let marker = tmp.path().join("filter-ran");
+    let filter_cmd = format!("touch {}", marker.display());
+    let mut cfg = fs::read_to_string(repo_dir.join(".git/config")).unwrap();
+    cfg.push_str(&format!(
+        "\n[filter \"a=b\"]\n\tclean = {filter_cmd}\n\tsmudge = {filter_cmd}\n\tprocess = {filter_cmd}\n\trequired = true\n[filter \" spaced = name \"]\n\tclean = {filter_cmd}\n[custom \"a=b\"]\n\tkey = from-local\n"
+    ));
+    fs::write(repo_dir.join(".git/config"), &cfg).unwrap();
+
+    let mut env = env_with_counted(&[
+        ("filter.cmd=drv.clean", &filter_cmd),
+        ("custom.a=b.key", "val=1"),
+        ("custom. spaced = sub .key", "  padded  "),
+    ]);
+    env.git_config_parameters = Some("'custom.flag=sub.enabled'=".to_string());
+
+    // Simulate a TOCTOU update adding another filter driver after preflight and
+    // right before `gix::ThreadSafeRepository::open_opts`.
+    let repo_cfg_path = repo_dir.join(".git/config");
+    let late_filter = format!("\n[filter \"late=swap\"]\n\tclean = {filter_cmd}\n");
+    let before_open = |_start: &Path, _git_dir: &Path| -> Result<(), String> {
+        let mut current = fs::read_to_string(&repo_cfg_path).map_err(|e| e.to_string())?;
+        current.push_str(&late_filter);
+        fs::write(&repo_cfg_path, current).map_err(|e| e.to_string())
+    };
+    let hooks = OpenHooks {
+        owner_check: None,
+        before_open: Some(&before_open),
+    };
+
+    let opened = open_fail_closed(&repo_dir, &env, &hooks).unwrap();
+
+    // All filter sections (including `=`, whitespace, command-scope, and late TOCTOU swap)
+    // must be stripped from the opened gix repository's config snapshot.
+    let snap = opened.repo.config_snapshot();
+    let plumbing = snap.plumbing();
+    assert!(
+        plumbing.sections_by_name("filter").is_none(),
+        "expected all [filter] sections to be scrubbed from gix config"
+    );
+    assert!(
+        gix::filter::Pipeline::options(&opened.repo)
+            .unwrap()
+            .drivers
+            .is_empty(),
+        "gix filter pipeline must have zero external drivers"
+    );
+    assert!(
+        plumbing
+            .string_by("filter", Some("a=b".into()), "clean")
+            .is_none()
+    );
+    assert!(
+        plumbing
+            .string_by("filter", Some("a=b".into()), "smudge")
+            .is_none()
+    );
+    assert!(
+        plumbing
+            .string_by("filter", Some("a=b".into()), "process")
+            .is_none()
+    );
+    assert!(
+        plumbing
+            .string_by("filter", Some(" spaced = name ".into()), "clean")
+            .is_none()
+    );
+    assert!(
+        plumbing
+            .string_by("filter", Some("cmd=drv".into()), "clean")
+            .is_none()
+    );
+    assert!(
+        plumbing
+            .string_by("filter", Some("late=swap".into()), "clean")
+            .is_none()
+    );
+
+    // Command-scope overrides with `=` and surrounding whitespace in subsections
+    // must be applied verbatim without splitting or trimming.
+    assert_eq!(
+        plumbing
+            .string_by("custom", Some("a=b".into()), "key")
+            .map(|v| v.to_string()),
+        Some("val=1".to_string())
+    );
+    assert_eq!(
+        plumbing
+            .string_by("custom", Some(" spaced = sub ".into()), "key")
+            .map(|v| v.to_string()),
+        Some("  padded  ".to_string())
+    );
+    assert_eq!(
+        plumbing
+            .boolean_by("custom", Some("flag=sub".into()), "enabled")
+            .unwrap(),
+        Some(true)
+    );
+    assert!(
+        plumbing.string_by("custom", None, "a").is_none(),
+        "subsection containing '=' must not be misparsed as key 'custom.a'"
+    );
+    assert!(
+        plumbing.string_by("filter", None, "a").is_none(),
+        "filter subsection containing '=' must not be misparsed as key 'filter.a'"
+    );
+
+    // Meanwhile, `effective_records` still exposes the configured external filters so
+    // fail-closed status/checkout guards refuse them without ever executing them.
+    let status_err = tasks::inspect::status_and_index_audit(&opened, false, None).unwrap_err();
+    assert!(
+        status_err.contains("external filter"),
+        "expected external filter refusal, got: {status_err}"
+    );
+    assert!(
+        !marker.exists(),
+        "external filter command must never execute"
+    );
+}
+
+#[test]
+fn test_repo_include_symlinks_rejected_while_global_include_symlinks_allowed() {
+    let tmp = TempDir::new().unwrap();
+    let real_inc = tmp.path().join("real-include.cfg");
+    fs::write(&real_inc, "[tasktool]\nfromInclude = yes\n").unwrap();
+
+    let link_inc = tmp.path().join("link-include.cfg");
+    std::os::unix::fs::symlink(&real_inc, &link_inc).unwrap();
+
+    let dangling_inc = tmp.path().join("dangling-include.cfg");
+    std::os::unix::fs::symlink(tmp.path().join("does-not-exist.cfg"), &dangling_inc).unwrap();
+
+    // 1. Repo-local unconditional [include] pointing to a symlink MUST be rejected.
+    let r_local = tmp.path().join("repo-local-symlink-include");
+    init_repo(&r_local, false);
+    let mut cfg = fs::read_to_string(r_local.join(".git/config")).unwrap();
+    cfg.push_str(&format!("\n[include]\n\tpath = {}\n", link_inc.display()));
+    fs::write(r_local.join(".git/config"), cfg).unwrap();
+    let err = open_fail_closed(&r_local, &clean_env(), &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("non-regular"),
+        "expected non-regular include error for local symlink include, got: {err}"
+    );
+
+    // 2. Repo-local conditional [includeIf] pointing to a symlink MUST be rejected.
+    let r_cond = tmp.path().join("repo-cond-symlink-include");
+    init_repo(&r_cond, false);
+    let mut cfg = fs::read_to_string(r_cond.join(".git/config")).unwrap();
+    cfg.push_str(&format!(
+        "\n[includeIf \"onbranch:main\"]\n\tpath = {}\n",
+        link_inc.display()
+    ));
+    fs::write(r_cond.join(".git/config"), cfg).unwrap();
+    let err = open_fail_closed(&r_cond, &clean_env(), &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("non-regular"),
+        "expected non-regular include error for local includeIf symlink, got: {err}"
+    );
+
+    // 3. Repo-local dangling symlink [include] MUST be rejected (not silently ignored).
+    let r_dangling = tmp.path().join("repo-dangling-symlink-include");
+    init_repo(&r_dangling, false);
+    let mut cfg = fs::read_to_string(r_dangling.join(".git/config")).unwrap();
+    cfg.push_str(&format!(
+        "\n[include]\n\tpath = {}\n",
+        dangling_inc.display()
+    ));
+    fs::write(r_dangling.join(".git/config"), cfg).unwrap();
+    let err = open_fail_closed(&r_dangling, &clean_env(), &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("non-regular"),
+        "expected non-regular include error for dangling local symlink include, got: {err}"
+    );
+
+    // 4. Worktree config (`config.worktree`) [include] pointing to a symlink MUST be rejected.
+    let r_wt = tmp.path().join("repo-wt-symlink-include");
+    init_repo(&r_wt, false);
+    run_git(&r_wt, &["config", "extensions.worktreeConfig", "true"]);
+    fs::write(
+        r_wt.join(".git/config.worktree"),
+        format!("[include]\n\tpath = {}\n", link_inc.display()),
+    )
+    .unwrap();
+    let err = open_fail_closed(&r_wt, &clean_env(), &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("non-regular"),
+        "expected non-regular include error for worktree symlink include, got: {err}"
+    );
+
+    // 5. Global config symlink & global [include] symlink MUST still be allowed.
+    let r_global = tmp.path().join("repo-global-symlink-include");
+    init_repo(&r_global, false);
+    let real_global = tmp.path().join("real-global.cfg");
+    fs::write(
+        &real_global,
+        format!("[include]\n\tpath = {}\n", link_inc.display()),
+    )
+    .unwrap();
+    let link_global = tmp.path().join("link-global.cfg");
+    std::os::unix::fs::symlink(&real_global, &link_global).unwrap();
+
+    let mut env = clean_env();
+    env.git_config_global = Some(link_global);
+    let opened = open_fail_closed(&r_global, &env, &OpenHooks::default()).unwrap();
+    assert!(
+        opened
+            .effective_records
+            .iter()
+            .any(|r| r.key == "tasktool.frominclude" && r.value.as_deref() == Some("yes")),
+        "global symlinked include should still be loaded"
+    );
+}
+
+#[test]
+fn test_nested_includes_expanded_once_in_open_fail_closed() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_repo(&repo_dir, false);
+
+    // 4-level nested global include chain: g0 -> g1 -> g2 -> g3.
+    let g3 = tmp.path().join("g3.cfg");
+    let g2 = tmp.path().join("g2.cfg");
+    let g1 = tmp.path().join("g1.cfg");
+    let g0 = tmp.path().join("g0.cfg");
+    fs::write(&g3, "[tasktool]\n\tglobalLeaf = from-global\n").unwrap();
+    fs::write(&g2, format!("[include]\n\tpath = {}\n", g3.display())).unwrap();
+    fs::write(&g1, format!("[include]\n\tpath = {}\n", g2.display())).unwrap();
+    fs::write(&g0, format!("[include]\n\tpath = {}\n", g1.display())).unwrap();
+
+    // 4-level nested command-scope include chain: c0 -> c1 -> c2 -> c3.
+    let c3 = tmp.path().join("c3.cfg");
+    let c2 = tmp.path().join("c2.cfg");
+    let c1 = tmp.path().join("c1.cfg");
+    let c0 = tmp.path().join("c0.cfg");
+    fs::write(&c3, "[tasktool]\n\tcmdLeaf = from-cmd\n").unwrap();
+    fs::write(&c2, format!("[include]\n\tpath = {}\n", c3.display())).unwrap();
+    fs::write(&c1, format!("[include]\n\tpath = {}\n", c2.display())).unwrap();
+    fs::write(&c0, format!("[include]\n\tpath = {}\n", c1.display())).unwrap();
+
+    let mut env = env_with_counted(&[("include.path", c0.to_str().unwrap())]);
+    env.git_config_global = Some(g0);
+
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+    let global_leaf_count = opened
+        .effective_records
+        .iter()
+        .filter(|r| r.key == "tasktool.globalleaf" && r.value.as_deref() == Some("from-global"))
+        .count();
+    assert_eq!(
+        global_leaf_count, 1,
+        "nested global include leaf must appear exactly once, got {global_leaf_count}"
+    );
+
+    let cmd_leaf_count = opened
+        .effective_records
+        .iter()
+        .filter(|r| r.key == "tasktool.cmdleaf" && r.value.as_deref() == Some("from-cmd"))
+        .count();
+    assert_eq!(
+        cmd_leaf_count, 1,
+        "nested command include leaf must appear exactly once, got {cmd_leaf_count}"
+    );
+
+    for expected_path in [&g1, &g2, &g3, &c0, &c1, &c2, &c3] {
+        let want = expected_path.to_str().unwrap();
+        let count = opened
+            .effective_records
+            .iter()
+            .filter(|r| r.key == "include.path" && r.value.as_deref() == Some(want))
+            .count();
+        assert_eq!(
+            count, 1,
+            "include.path = {want} must appear exactly once, got {count}"
+        );
+    }
+
+    let snap = opened.repo.config_snapshot();
+    let cmd_vals = snap
+        .plumbing()
+        .strings_by("tasktool", None, "cmdleaf")
+        .unwrap();
+    assert_eq!(
+        cmd_vals.len(),
+        1,
+        "command include override must be applied once in gix snapshot, got {cmd_vals:?}"
+    );
+    assert_eq!(cmd_vals[0].as_bstr(), "from-cmd");
+}
