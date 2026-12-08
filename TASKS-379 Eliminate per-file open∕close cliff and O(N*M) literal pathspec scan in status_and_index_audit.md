@@ -1,6 +1,6 @@
 # TASKS-379: Eliminate per-file open/close cliff and O(N*M) literal pathspec scan in status_and_index_audit
 
-Status: open
+Status: active
 
 ## Description
 
