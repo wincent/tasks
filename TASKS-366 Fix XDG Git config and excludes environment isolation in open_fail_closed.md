@@ -1,6 +1,6 @@
 # TASKS-366: Fix XDG Git config and excludes environment isolation in open_fail_closed
 
-Status: open
+Status: active
 
 ## Description
 
