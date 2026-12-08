@@ -1,6 +1,6 @@
 # TASKS-400: Expand ADR-0006 Dimension 4 to audit test organization, catch-all modules, and mega-tests
 
-Status: active
+Status: merged
 
 ## Description
 
