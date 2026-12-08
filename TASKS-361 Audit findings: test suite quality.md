@@ -1,6 +1,6 @@
 # TASKS-361: Audit findings: test suite quality
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -65,3 +65,16 @@ All 23 `tests/*.rs` integration test files already enforce `#![deny(unsafe_code)
 8. **Two mock `pi` scripts depend on `python3` where sibling tests use POSIX `sed`** (`tests/presentation_parity.rs:697`, `tests/merge_parity.rs:866`)
    - **Rationale**: Both mock `pi` scripts invoke `python3 -c` for trivial one-line text extraction/insertion (whereas sibling tests extract `"cwd"` with POSIX `sed`), adding an implicit `python3` prerequisite and interpreter startup cost to `bin/test`.
    - **Recommended fix**: Replace both `python3 -c` snippets with POSIX `sed`/`awk` matching sibling mock `pi` scripts.
+
+## Closed (2026-12-08T08:15:35Z)
+
+Split all 8 verified findings from this test suite audit into focused implementation tasks:
+
+- `TASKS-366`: Fix XDG Git config and excludes environment isolation in open_fail_closed (Finding #1, deduplicated with `TASKS-360` Finding #1)
+- `TASKS-382`: Fix environment isolation and TMPDIR handling in bin/test-release* scripts (Finding #2 `bin/test-release-tag` portion, and Finding #7)
+- `TASKS-383`: Consolidate safe integration test fixtures in tests/fixtures/mod.rs and enforce ADR-0011 host-env isolation (Finding #2 Rust test portions, and Finding #5)
+- `TASKS-384`: Eliminate flaky PID polling, fixed coordination sleeps, and python3 mock scripts in integration tests (Findings #3 and #8)
+- `TASKS-385`: Speed up slow tests and remove verified duplicate test coverage (Finding #4 slow fixtures / `run_cli` conversions / `src/state.rs`, and Finding #6)
+- `TASKS-386`: Consolidate integration test binaries into tests/integration.rs while keeping CWD-mutating test isolated (Finding #4 binary consolidation portion; isolated in its own final task so it can be run or skipped independently after measuring `TASKS-385`)
+
+Rejected or deferred: none (`bin/test-release-tag`'s `SOCKET_TMPDIR:-/tmp` remains intentionally untouched for macOS GPG Unix socket `sun_path` limits).
