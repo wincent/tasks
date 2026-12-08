@@ -21,6 +21,14 @@ fn run_git_with_date(dir: &Path, args: &[&str], date: &str) -> String {
     )
 }
 
+fn derive_build_version(
+    repo_dir: &Path,
+    release_version: Option<&str>,
+) -> build_version::BuildVersion {
+    let home = TempDir::new().expect("create isolated build_version home");
+    build_version::derive_build_version_isolated(repo_dir, release_version, home.path())
+}
+
 fn init_repo_with_commit(date: &str) -> (TempDir, String) {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
@@ -125,7 +133,7 @@ fn release_version_override_takes_precedence_even_in_dirty_repo() {
 #[test]
 fn empty_release_version_falls_through_to_git_derivation() {
     let (tmp, sha) = init_repo_with_commit("1709251199 +0000");
-    let derived = build_version::derive_build_version(tmp.path(), Some(""));
+    let derived = derive_build_version(tmp.path(), Some(""));
     assert_eq!(
         derived.version,
         format!("v0.0.0-20240229235959-{}", &sha[..12])
@@ -136,7 +144,7 @@ fn empty_release_version_falls_through_to_git_derivation() {
 #[should_panic(expected = "TASKS_RELEASE_VERSION must not contain newlines")]
 fn release_version_with_newline_panics() {
     let tmp = TempDir::new().unwrap();
-    let _ = build_version::derive_build_version(tmp.path(), Some("v1.0.0\ncargo::warning=bad"));
+    let _ = derive_build_version(tmp.path(), Some("v1.0.0\ncargo::warning=bad"));
 }
 
 #[test]
@@ -151,7 +159,7 @@ fn tagged_commit_clean_and_dirty_variants() {
     run_git(root, &["tag", "v0.11.0-rc.1"]);
     run_git(root, &["tag", "v-not-a-version"]);
 
-    let clean = build_version::derive_build_version(root, None);
+    let clean = derive_build_version(root, None);
     assert_eq!(clean.version, "v0.10.0");
 
     // Ignored files must not mark the checkout dirty.
@@ -162,38 +170,23 @@ fn tagged_commit_clean_and_dirty_variants() {
     run_git(root, &["tag", "v0.10.1"]);
     fs::create_dir_all(root.join("target")).unwrap();
     fs::write(root.join("target/build.out"), "artifact\n").unwrap();
-    assert_eq!(
-        build_version::derive_build_version(root, None).version,
-        "v0.10.1"
-    );
+    assert_eq!(derive_build_version(root, None).version, "v0.10.1");
 
     // Unstaged tracked modification -> +dirty
     fs::write(root.join("README.md"), "edited\n").unwrap();
-    assert_eq!(
-        build_version::derive_build_version(root, None).version,
-        "v0.10.1+dirty"
-    );
+    assert_eq!(derive_build_version(root, None).version, "v0.10.1+dirty");
 
     // Staged modification -> +dirty
     run_git(root, &["add", "README.md"]);
-    assert_eq!(
-        build_version::derive_build_version(root, None).version,
-        "v0.10.1+dirty"
-    );
+    assert_eq!(derive_build_version(root, None).version, "v0.10.1+dirty");
 
     // Reset back to clean
     run_git(root, &["reset", "--hard", "HEAD"]);
-    assert_eq!(
-        build_version::derive_build_version(root, None).version,
-        "v0.10.1"
-    );
+    assert_eq!(derive_build_version(root, None).version, "v0.10.1");
 
     // Untracked non-ignored file -> +dirty
     fs::write(root.join("untracked.txt"), "new\n").unwrap();
-    assert_eq!(
-        build_version::derive_build_version(root, None).version,
-        "v0.10.1+dirty"
-    );
+    assert_eq!(derive_build_version(root, None).version, "v0.10.1+dirty");
 }
 
 #[test]
@@ -220,7 +213,7 @@ fn untagged_commit_derives_pseudo_version_from_highest_reachable_tag() {
     );
     let sha = run_git(root, &["rev-parse", "HEAD"]).trim().to_string();
 
-    let clean = build_version::derive_build_version(root, None);
+    let clean = derive_build_version(root, None);
     assert_eq!(
         clean.version,
         format!("v0.10.1-0.20240229235959-{}", &sha[..12])
@@ -228,7 +221,7 @@ fn untagged_commit_derives_pseudo_version_from_highest_reachable_tag() {
 
     // Dirty untagged commit appends +dirty
     fs::write(root.join("README.md"), "dirty\n").unwrap();
-    let dirty = build_version::derive_build_version(root, None);
+    let dirty = derive_build_version(root, None);
     assert_eq!(
         dirty.version,
         format!("v0.10.1-0.20240229235959-{}+dirty", &sha[..12])
@@ -241,14 +234,14 @@ fn untagged_commit_without_any_release_tag_uses_v0_0_0_pseudo_version() {
     let root = tmp.path();
     run_git(root, &["tag", "non-semver"]);
 
-    let clean = build_version::derive_build_version(root, None);
+    let clean = derive_build_version(root, None);
     assert_eq!(
         clean.version,
         format!("v0.0.0-20240229235959-{}", &sha[..12])
     );
 
     fs::write(root.join("README.md"), "dirty\n").unwrap();
-    let dirty = build_version::derive_build_version(root, None);
+    let dirty = derive_build_version(root, None);
     assert_eq!(
         dirty.version,
         format!("v0.0.0-20240229235959-{}+dirty", &sha[..12])
@@ -281,7 +274,7 @@ fn detached_head_linked_worktree_and_packed_refs() {
         ],
     );
 
-    let wt_derived = build_version::derive_build_version(&wt_dir, None);
+    let wt_derived = derive_build_version(&wt_dir, None);
     assert_eq!(
         wt_derived.version,
         format!("v0.10.1-0.20240229235959-{}", &head_sha[..12])
@@ -308,7 +301,7 @@ fn detached_head_linked_worktree_and_packed_refs() {
 
     // Pack all refs so the loose branch ref disappears and packed-refs exists.
     run_git(&wt_dir, &["pack-refs", "--all"]);
-    let packed = build_version::derive_build_version(&wt_dir, None);
+    let packed = derive_build_version(&wt_dir, None);
     assert_eq!(packed.version, wt_derived.version);
     for path in &packed.rerun_paths {
         assert!(
@@ -328,12 +321,12 @@ fn detached_head_linked_worktree_and_packed_refs() {
 
     // Detached HEAD at exact tag
     run_git(&wt_dir, &["checkout", "--detach", "v0.10.0"]);
-    let detached_tag = build_version::derive_build_version(&wt_dir, None);
+    let detached_tag = derive_build_version(&wt_dir, None);
     assert_eq!(detached_tag.version, "v0.10.0");
 
     // Detached HEAD at untagged commit
     run_git(&wt_dir, &["checkout", "--detach", &head_sha]);
-    let detached_untagged = build_version::derive_build_version(&wt_dir, None);
+    let detached_untagged = derive_build_version(&wt_dir, None);
     assert_eq!(
         detached_untagged.version,
         format!("v0.10.1-0.20240229235959-{}", &head_sha[..12])
@@ -344,7 +337,7 @@ fn detached_head_linked_worktree_and_packed_refs() {
 fn non_git_directory_and_nested_non_git_tarball_fall_back_cleanly() {
     // Plain non-Git directory
     let plain = TempDir::new().unwrap();
-    let derived = build_version::derive_build_version(plain.path(), None);
+    let derived = derive_build_version(plain.path(), None);
     assert_eq!(derived.version, "(devel)");
 
     // Non-Git directory nested inside an unrelated Git repo (must not leak parent repo's tag/SHA)
@@ -353,7 +346,7 @@ fn non_git_directory_and_nested_non_git_tarball_fall_back_cleanly() {
     let nested = parent_repo.path().join("extracted-source-tarball");
     fs::create_dir_all(&nested).unwrap();
 
-    let nested_derived = build_version::derive_build_version(&nested, None);
+    let nested_derived = derive_build_version(&nested, None);
     assert_eq!(nested_derived.version, "(devel)");
 }
 
@@ -361,7 +354,7 @@ fn non_git_directory_and_nested_non_git_tarball_fall_back_cleanly() {
 fn unborn_git_repo_falls_back_cleanly() {
     let tmp = TempDir::new().unwrap();
     run_git(tmp.path(), &["init", "-b", "main"]);
-    let derived = build_version::derive_build_version(tmp.path(), None);
+    let derived = derive_build_version(tmp.path(), None);
     assert_eq!(derived.version, "(devel)");
 }
 

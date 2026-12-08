@@ -740,6 +740,113 @@ committer Alice <alice@example.invalid> 0 +0000\n\nmsg\n";
     }
 
     #[test]
+    fn validate_armor_accepts_valid_pgp_ssh_and_x509_armor() {
+        let pgp_sig = "\
+-----BEGIN PGP SIGNATURE-----
+Version: GnuPG v2
+
+QUJDRA==
+=abcd
+-----END PGP SIGNATURE-----
+";
+        validate_armor(pgp_sig, "openpgp").unwrap();
+
+        let pgp_msg = "\
+-----BEGIN PGP MESSAGE-----
+
+QUJDREVGR0g=
+-----END PGP MESSAGE-----";
+        validate_armor(pgp_msg, "openpgp").unwrap();
+
+        let ssh_sig = "\
+-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAA=
+-----END SSH SIGNATURE-----
+";
+        validate_armor(ssh_sig, "ssh").unwrap();
+
+        let x509_sig = "\
+-----BEGIN SIGNED MESSAGE-----
+QUJDRA==
+-----END SIGNED MESSAGE-----
+";
+        validate_armor(x509_sig, "x509").unwrap();
+    }
+
+    #[test]
+    fn validate_armor_rejects_mismatched_and_malformed_armor() {
+        let pgp_sig = "-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n-----END PGP SIGNATURE-----\n";
+        let ssh_sig = "-----BEGIN SSH SIGNATURE-----\nQUJDRA==\n-----END SSH SIGNATURE-----\n";
+
+        // Format mismatch, non-armor, empty, and embedded NUL.
+        for (sig, format) in [
+            (pgp_sig, "ssh"),
+            (ssh_sig, "openpgp"),
+            ("not armor", "openpgp"),
+            ("", "openpgp"),
+            (
+                "-----BEGIN PGP SIGNATURE-----\n\nQUJD\0RA==\n-----END PGP SIGNATURE-----\n",
+                "openpgp",
+            ),
+        ] {
+            assert_eq!(
+                validate_armor(sig, format).unwrap_err(),
+                "signer returned an empty or incompatible signature",
+                "expected incompatible error for {sig:?} as {format:?}"
+            );
+        }
+
+        // Malformed armor framing (too few lines, missing/mismatched END line).
+        for (sig, format) in [
+            (
+                "-----BEGIN PGP SIGNATURE-----\n-----END PGP SIGNATURE-----\n",
+                "openpgp",
+            ),
+            (
+                "-----BEGIN PGP SIGNATURE-----\nQUJDRA==\n-----END SSH SIGNATURE-----\n",
+                "openpgp",
+            ),
+            ("-----BEGIN SSH SIGNATURE-----\nQUJDRA==\n", "ssh"),
+        ] {
+            assert_eq!(
+                validate_armor(sig, format).unwrap_err(),
+                "signer returned malformed signature armor",
+                "expected malformed armor error for {sig:?}"
+            );
+        }
+
+        // Malformed base64 payload (empty body, bad length, bad padding, invalid chars).
+        for (sig, format) in [
+            (
+                "-----BEGIN PGP SIGNATURE-----\nVersion: GnuPG\n\n=abcd\n-----END PGP SIGNATURE-----\n",
+                "openpgp",
+            ),
+            (
+                "-----BEGIN PGP SIGNATURE-----\n\nABC\n-----END PGP SIGNATURE-----\n",
+                "openpgp",
+            ),
+            (
+                "-----BEGIN SSH SIGNATURE-----\nA===\n-----END SSH SIGNATURE-----\n",
+                "ssh",
+            ),
+            (
+                "-----BEGIN SSH SIGNATURE-----\nAB=C\n-----END SSH SIGNATURE-----\n",
+                "ssh",
+            ),
+            (
+                "-----BEGIN SSH SIGNATURE-----\n!@#$\n-----END SSH SIGNATURE-----\n",
+                "ssh",
+            ),
+        ] {
+            assert_eq!(
+                validate_armor(sig, format).unwrap_err(),
+                "signer returned malformed signature data",
+                "expected malformed data error for {sig:?}"
+            );
+        }
+    }
+
+    #[test]
     fn make_temp_sig_dir_creates_0700_unique_dirs() {
         let d1 = make_temp_sig_dir().unwrap();
         let d2 = make_temp_sig_dir().unwrap();

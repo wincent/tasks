@@ -26,6 +26,23 @@ pub fn cargo_directives(repo_dir: &Path, release_version: Option<&str>) -> Vec<S
 }
 
 pub fn derive_build_version(repo_dir: &Path, release_version: Option<&str>) -> BuildVersion {
+    derive_build_version_inner(repo_dir, release_version, None)
+}
+
+#[cfg(test)]
+pub fn derive_build_version_isolated(
+    repo_dir: &Path,
+    release_version: Option<&str>,
+    home: &Path,
+) -> BuildVersion {
+    derive_build_version_inner(repo_dir, release_version, Some(home))
+}
+
+fn derive_build_version_inner(
+    repo_dir: &Path,
+    release_version: Option<&str>,
+    isolated_home: Option<&Path>,
+) -> BuildVersion {
     if let Some(v) = release_version {
         if !v.is_empty() {
             assert!(
@@ -49,7 +66,11 @@ pub fn derive_build_version(repo_dir: &Path, release_version: Option<&str>) -> B
     };
 
     let canonical_repo = fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
-    let Some(toplevel_raw) = run_git(&canonical_repo, &["rev-parse", "--show-toplevel"]) else {
+    let Some(toplevel_raw) = run_git(
+        &canonical_repo,
+        &["rev-parse", "--show-toplevel"],
+        isolated_home,
+    ) else {
         return BuildVersion {
             version: fallback,
             rerun_paths: collect_static_rerun_paths(repo_dir, false),
@@ -64,12 +85,13 @@ pub fn derive_build_version(repo_dir: &Path, release_version: Option<&str>) -> B
         };
     }
 
-    let mut rerun_paths = collect_git_rerun_paths(&canonical_repo, dot_git_meta.is_file());
+    let mut rerun_paths =
+        collect_git_rerun_paths(&canonical_repo, dot_git_meta.is_file(), isolated_home);
     for path in collect_static_rerun_paths(repo_dir, true) {
         push_unique_existing(&mut rerun_paths, path);
     }
 
-    let version = derive_git_version(&canonical_repo).unwrap_or(fallback);
+    let version = derive_git_version(&canonical_repo, isolated_home).unwrap_or(fallback);
     BuildVersion {
         version,
         rerun_paths,
@@ -122,9 +144,13 @@ fn fallback_version() -> String {
     "(devel)".to_string()
 }
 
-fn derive_git_version(repo_dir: &Path) -> Option<String> {
-    let exact_tags = run_git(repo_dir, &["tag", "--points-at", "HEAD", "--list", "v*"])?;
-    let dirty = is_working_tree_dirty(repo_dir)?;
+fn derive_git_version(repo_dir: &Path, isolated_home: Option<&Path>) -> Option<String> {
+    let exact_tags = run_git(
+        repo_dir,
+        &["tag", "--points-at", "HEAD", "--list", "v*"],
+        isolated_home,
+    )?;
+    let dirty = is_working_tree_dirty(repo_dir, isolated_home)?;
 
     if let Some((major, minor, patch)) = highest_release_tag(&exact_tags) {
         let mut version = format!("v{major}.{minor}.{patch}");
@@ -134,8 +160,12 @@ fn derive_git_version(repo_dir: &Path) -> Option<String> {
         return Some(version);
     }
 
-    let (unix_secs, sha) = read_head_commit(repo_dir)?;
-    let merged_tags = run_git(repo_dir, &["tag", "--merged", "HEAD", "--list", "v*"])?;
+    let (unix_secs, sha) = read_head_commit(repo_dir, isolated_home)?;
+    let merged_tags = run_git(
+        repo_dir,
+        &["tag", "--merged", "HEAD", "--list", "v*"],
+        isolated_home,
+    )?;
     let timestamp = format_utc_compact(unix_secs);
     let short_sha = &sha[..12];
 
@@ -159,10 +189,11 @@ fn highest_release_tag(output: &str) -> Option<(u64, u64, u64)> {
         .max()
 }
 
-fn read_head_commit(repo_dir: &Path) -> Option<(i64, String)> {
+fn read_head_commit(repo_dir: &Path, isolated_home: Option<&Path>) -> Option<(i64, String)> {
     let out = run_git(
         repo_dir,
         &["show", "-s", "--no-notes", "--format=%ct%n%H", "HEAD"],
+        isolated_home,
     )?;
     let mut lines = out.lines();
     let ts_str = lines.next()?.trim();
@@ -174,10 +205,11 @@ fn read_head_commit(repo_dir: &Path) -> Option<(i64, String)> {
     Some((unix_secs, sha.to_ascii_lowercase()))
 }
 
-fn is_working_tree_dirty(repo_dir: &Path) -> Option<bool> {
+fn is_working_tree_dirty(repo_dir: &Path, isolated_home: Option<&Path>) -> Option<bool> {
     let out = run_git(
         repo_dir,
         &["status", "--porcelain", "--untracked-files=normal"],
+        isolated_home,
     )?;
     Some(!out.trim().is_empty())
 }
@@ -195,22 +227,26 @@ fn collect_static_rerun_paths(repo_dir: &Path, include_src: bool) -> Vec<PathBuf
     paths
 }
 
-fn collect_git_rerun_paths(repo_dir: &Path, dot_git_is_file: bool) -> Vec<PathBuf> {
+fn collect_git_rerun_paths(
+    repo_dir: &Path,
+    dot_git_is_file: bool,
+    isolated_home: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if dot_git_is_file {
         push_unique_existing(&mut paths, repo_dir.join(".git"));
     }
 
     for git_rel in ["HEAD", "index", "packed-refs", "refs/tags"] {
-        if let Some(resolved) = resolve_git_path(repo_dir, git_rel) {
+        if let Some(resolved) = resolve_git_path(repo_dir, git_rel, isolated_home) {
             push_unique_existing(&mut paths, resolved);
         }
     }
 
-    if let Some(symref_raw) = run_git(repo_dir, &["symbolic-ref", "-q", "HEAD"]) {
+    if let Some(symref_raw) = run_git(repo_dir, &["symbolic-ref", "-q", "HEAD"], isolated_home) {
         let symref = symref_raw.trim();
         if !symref.is_empty() {
-            if let Some(ref_path) = resolve_git_path(repo_dir, symref) {
+            if let Some(ref_path) = resolve_git_path(repo_dir, symref, isolated_home) {
                 if ref_path.exists() {
                     push_unique_existing(&mut paths, ref_path);
                 } else {
@@ -230,8 +266,8 @@ fn collect_git_rerun_paths(repo_dir: &Path, dot_git_is_file: bool) -> Vec<PathBu
     paths
 }
 
-fn resolve_git_path(repo_dir: &Path, rel: &str) -> Option<PathBuf> {
-    let raw = run_git(repo_dir, &["rev-parse", "--git-path", rel])?;
+fn resolve_git_path(repo_dir: &Path, rel: &str, isolated_home: Option<&Path>) -> Option<PathBuf> {
+    let raw = run_git(repo_dir, &["rev-parse", "--git-path", rel], isolated_home)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -250,7 +286,7 @@ fn push_unique_existing(paths: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
-fn run_git(repo_dir: &Path, args: &[&str]) -> Option<String> {
+fn run_git(repo_dir: &Path, args: &[&str], isolated_home: Option<&Path>) -> Option<String> {
     let mut cmd = Command::new("git");
     cmd.args(["-c", "color.ui=never", "-c", "column.ui=never"])
         .arg("-C")
@@ -265,6 +301,19 @@ fn run_git(repo_dir: &Path, args: &[&str]) -> Option<String> {
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     ] {
         cmd.env_remove(var);
+    }
+    if let Some(home) = isolated_home {
+        cmd.env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        for var in [
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_SYSTEM",
+        ] {
+            cmd.env_remove(var);
+        }
     }
     if let Some(parent) = repo_dir.parent() {
         cmd.env("GIT_CEILING_DIRECTORIES", parent);
