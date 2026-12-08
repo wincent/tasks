@@ -604,6 +604,121 @@ pub fn remove_worktree_empty_dir(root: &Path, rela_path: &[u8]) -> Result<bool, 
     }
 }
 
+/// Remove an empty directory tree at `rela_path` under `root` without ever
+/// traversing symlinks, touching `.git` components, or unlinking files or
+/// symlinks (uses only `openat(O_DIRECTORY | O_NOFOLLOW)` and
+/// `unlinkat(..., AT_REMOVEDIR)`).
+///
+/// Returns `Ok(true)` if `rela_path` was removed, `Ok(false)` if it did not
+/// exist, and `Err(...)` if `rela_path` or any descendant is a non-directory,
+/// symlink, `.git`, or non-empty directory.
+pub fn remove_worktree_empty_dir_tree(root: &Path, rela_path: &[u8]) -> Result<bool, String> {
+    let parts = validate_worktree_rel_path(rela_path)?;
+    let (&leaf, parents) = parts.split_last().unwrap();
+    let Some(parent_fd) = open_or_create_parent_dir(root, parents, false, rela_path)? else {
+        return Ok(false);
+    };
+    let c_leaf = to_c_path(leaf)?;
+    let root_dir_fd = match sys::openat_dir_nofollow(&parent_fd, &c_leaf) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(format!(
+                "remove empty dir tree '{}': {err}",
+                String::from_utf8_lossy(rela_path)
+            ));
+        }
+    };
+    let root_names = sys::read_dir_entry_names(&root_dir_fd).map_err(|e| {
+        format!(
+            "read empty dir tree '{}': {e}",
+            String::from_utf8_lossy(rela_path)
+        )
+    })?;
+
+    struct Frame {
+        dir_fd: OwnedFd,
+        name_in_parent: CString,
+        rel_path: Vec<u8>,
+        pending: std::vec::IntoIter<CString>,
+    }
+
+    let mut stack = vec![Frame {
+        dir_fd: root_dir_fd,
+        name_in_parent: c_leaf,
+        rel_path: rela_path.to_vec(),
+        pending: root_names.into_iter(),
+    }];
+
+    while let Some(top) = stack.last_mut() {
+        let Some(c_name) = top.pending.next() else {
+            let finished = stack.pop().unwrap();
+            drop(finished.dir_fd);
+            let parent = stack.last().map(|f| &f.dir_fd).unwrap_or(&parent_fd);
+            match sys::unlinkat(parent, &finished.name_in_parent, true) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "remove empty dir '{}': {err}",
+                        String::from_utf8_lossy(&finished.rel_path)
+                    ));
+                }
+            }
+            continue;
+        };
+
+        let mut child_rel = Vec::with_capacity(top.rel_path.len() + 1 + c_name.as_bytes().len());
+        child_rel.extend_from_slice(&top.rel_path);
+        child_rel.push(b'/');
+        child_rel.extend_from_slice(c_name.as_bytes());
+
+        if c_name.as_bytes().eq_ignore_ascii_case(b".git") {
+            return Err(format!(
+                "refusing unsafe worktree path '{}'",
+                String::from_utf8_lossy(&child_rel)
+            ));
+        }
+
+        let Some(kind) = sys::fstatat_nofollow(&top.dir_fd, &c_name)
+            .map_err(|e| format!("inspect '{}': {e}", String::from_utf8_lossy(&child_rel)))?
+        else {
+            continue;
+        };
+        if kind != EntryKind::Dir {
+            return Err(format!(
+                "refusing to remove non-directory entry '{}'",
+                String::from_utf8_lossy(&child_rel)
+            ));
+        }
+
+        let child_fd = match sys::openat_dir_nofollow(&top.dir_fd, &c_name) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(format!(
+                    "open subdirectory '{}': {err}",
+                    String::from_utf8_lossy(&child_rel)
+                ));
+            }
+        };
+        let child_names = sys::read_dir_entry_names(&child_fd).map_err(|e| {
+            format!(
+                "read subdirectory '{}': {e}",
+                String::from_utf8_lossy(&child_rel)
+            )
+        })?;
+        stack.push(Frame {
+            dir_fd: child_fd,
+            name_in_parent: c_name,
+            rel_path: child_rel,
+            pending: child_names.into_iter(),
+        });
+    }
+
+    Ok(true)
+}
+
 /// Coarse file type returned by `inspect_worktree_entry`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorktreeEntryKind {
@@ -643,10 +758,24 @@ impl From<EntryStat> for WorktreeEntryStat {
     }
 }
 
+/// Outcome of checking whether a worktree directory contains only entries
+/// scheduled for deletion (and empty subdirectories).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirCleanliness {
+    /// Every non-directory descendant (found recursively without following
+    /// symlinks) has its repository-relative path in `scheduled_deletes`, and
+    /// no `.git` component was encountered.
+    Clean,
+    /// An entry was found that is not scheduled for deletion, is a `.git`
+    /// component, or swapped away from a directory concurrently.
+    Dirty(Vec<u8>),
+}
+
 /// An existing worktree leaf anchored to its verified (non-symlink) parent
 /// directory FD. Follow-up operations (`open_regular_file`, `read_link`,
-/// `is_empty_dir`) run `*at` syscalls directly against `parent_fd`, avoiding
-/// path-based parent-symlink TOCTOU windows.
+/// `is_empty_dir`, `check_dir_only_scheduled_deletes`) run `*at` syscalls
+/// directly against `parent_fd`, avoiding path-based parent-symlink TOCTOU
+/// windows.
 pub struct WorktreeLeaf {
     parent_fd: OwnedFd,
     leaf: CString,
@@ -693,6 +822,87 @@ impl WorktreeLeaf {
     pub fn is_empty_dir(&self) -> io::Result<bool> {
         let dir_fd = sys::openat_dir_nofollow(&self.parent_fd, &self.leaf)?;
         sys::dir_fd_is_empty(dir_fd)
+    }
+
+    /// Recursively verify without following symlinks that every non-directory
+    /// entry inside this directory leaf belongs to `scheduled_deletes` and that
+    /// no `.git` component exists inside the subtree.
+    pub fn check_dir_only_scheduled_deletes(
+        &self,
+        rela_path: &[u8],
+        scheduled_deletes: &std::collections::HashSet<&[u8]>,
+    ) -> io::Result<DirCleanliness> {
+        let root_dir_fd = match sys::openat_dir_nofollow(&self.parent_fd, &self.leaf) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(DirCleanliness::Clean);
+            }
+            Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+                return Ok(DirCleanliness::Dirty(rela_path.to_vec()));
+            }
+            Err(err) => return Err(err),
+        };
+        let root_names = sys::read_dir_entry_names(&root_dir_fd)?;
+
+        struct Frame {
+            dir_fd: OwnedFd,
+            rel_path: Vec<u8>,
+            pending: std::vec::IntoIter<CString>,
+        }
+
+        let mut stack = vec![Frame {
+            dir_fd: root_dir_fd,
+            rel_path: rela_path.to_vec(),
+            pending: root_names.into_iter(),
+        }];
+
+        while let Some(top) = stack.last_mut() {
+            let Some(c_name) = top.pending.next() else {
+                stack.pop();
+                continue;
+            };
+
+            let name_bytes = c_name.as_bytes();
+            let mut child_rel = Vec::with_capacity(top.rel_path.len() + 1 + name_bytes.len());
+            child_rel.extend_from_slice(&top.rel_path);
+            child_rel.push(b'/');
+            child_rel.extend_from_slice(name_bytes);
+
+            if name_bytes.eq_ignore_ascii_case(b".git") {
+                return Ok(DirCleanliness::Dirty(child_rel));
+            }
+
+            let Some(kind) = sys::fstatat_nofollow(&top.dir_fd, &c_name)? else {
+                continue;
+            };
+            match kind {
+                EntryKind::Dir => {
+                    let child_fd = match sys::openat_dir_nofollow(&top.dir_fd, &c_name) {
+                        Ok(fd) => fd,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                        Err(err)
+                            if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) =>
+                        {
+                            return Ok(DirCleanliness::Dirty(child_rel));
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    let child_names = sys::read_dir_entry_names(&child_fd)?;
+                    stack.push(Frame {
+                        dir_fd: child_fd,
+                        rel_path: child_rel,
+                        pending: child_names.into_iter(),
+                    });
+                }
+                EntryKind::File | EntryKind::Symlink | EntryKind::Other => {
+                    if !scheduled_deletes.contains(child_rel.as_slice()) {
+                        return Ok(DirCleanliness::Dirty(child_rel));
+                    }
+                }
+            }
+        }
+
+        Ok(DirCleanliness::Clean)
     }
 }
 
@@ -1390,6 +1600,127 @@ mod tests {
         assert!(remove_worktree_empty_dir(&root, b"keep/symdir").is_err());
         assert!(
             fs::symlink_metadata(root.join("keep/symdir"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(outside.join("empty").is_dir());
+    }
+
+    #[test]
+    fn check_dir_only_scheduled_deletes_verifies_subtrees_without_following_symlinks() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("outside.txt"), b"keep\n").unwrap();
+
+        write_worktree_file(&root, b"dir/a.txt", b"a", false, None).unwrap();
+        write_worktree_file(&root, b"dir/sub/b.txt", b"b", false, None).unwrap();
+        fs::create_dir(root.join("dir/empty_sub")).unwrap();
+        symlink(&outside, root.join("dir/link")).unwrap();
+
+        let mut scheduled = std::collections::HashSet::new();
+        scheduled.insert(b"dir/a.txt".as_slice());
+        scheduled.insert(b"dir/sub/b.txt".as_slice());
+        scheduled.insert(b"dir/link".as_slice());
+
+        // 1. All non-directory entries (including tracked symlink to non-empty outside
+        //    dir) are scheduled for deletion, plus empty subdir -> Clean.
+        let leaf = inspect_worktree_entry(&root, b"dir", &scheduled)
+            .unwrap()
+            .expect("dir leaf");
+        assert_eq!(
+            leaf.check_dir_only_scheduled_deletes(b"dir", &scheduled)
+                .unwrap(),
+            DirCleanliness::Clean
+        );
+
+        // 2. Untracked symlink to outside directory -> Dirty without traversing outside.
+        scheduled.remove(b"dir/link".as_slice());
+        assert_eq!(
+            leaf.check_dir_only_scheduled_deletes(b"dir", &scheduled)
+                .unwrap(),
+            DirCleanliness::Dirty(b"dir/link".to_vec())
+        );
+        scheduled.insert(b"dir/link".as_slice());
+
+        // 3. Untracked file in nested subdirectory -> Dirty.
+        write_worktree_file(&root, b"dir/sub/extra.txt", b"x", false, None).unwrap();
+        assert_eq!(
+            leaf.check_dir_only_scheduled_deletes(b"dir", &scheduled)
+                .unwrap(),
+            DirCleanliness::Dirty(b"dir/sub/extra.txt".to_vec())
+        );
+        fs::remove_file(root.join("dir/sub/extra.txt")).unwrap();
+
+        // 4. Nested `.git` directory (even empty) -> Dirty.
+        fs::create_dir(root.join("dir/.git")).unwrap();
+        assert_eq!(
+            leaf.check_dir_only_scheduled_deletes(b"dir", &scheduled)
+                .unwrap(),
+            DirCleanliness::Dirty(b"dir/.git".to_vec())
+        );
+        fs::remove_dir(root.join("dir/.git")).unwrap();
+
+        // 5. Untracked FIFO -> Dirty without blocking.
+        make_fifo(&root.join("dir/trap.fifo"));
+        assert_eq!(
+            leaf.check_dir_only_scheduled_deletes(b"dir", &scheduled)
+                .unwrap(),
+            DirCleanliness::Dirty(b"dir/trap.fifo".to_vec())
+        );
+    }
+
+    #[test]
+    fn remove_worktree_empty_dir_tree_removes_nested_empty_dirs_and_refuses_non_dirs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(outside.join("empty")).unwrap();
+
+        // 1. Missing path returns Ok(false).
+        assert!(!remove_worktree_empty_dir_tree(&root, b"missing").unwrap());
+
+        // 2. Removes nested empty directory tree cleanly.
+        fs::create_dir_all(root.join("tree/a/b")).unwrap();
+        fs::create_dir_all(root.join("tree/c")).unwrap();
+        assert!(remove_worktree_empty_dir_tree(&root, b"tree").unwrap());
+        assert!(!root.join("tree").exists());
+
+        // 3. Refuses directory containing a file without unlinking the file.
+        write_worktree_file(&root, b"hasfile/sub/keep.txt", b"keep", false, None).unwrap();
+        assert!(remove_worktree_empty_dir_tree(&root, b"hasfile").is_err());
+        assert!(root.join("hasfile/sub/keep.txt").is_file());
+
+        // 4. Refuses directory containing a symlink to outside empty dir without
+        //    unlinking symlink or outside dir.
+        fs::create_dir(root.join("hassym")).unwrap();
+        symlink(outside.join("empty"), root.join("hassym/link")).unwrap();
+        assert!(remove_worktree_empty_dir_tree(&root, b"hassym").is_err());
+        assert!(
+            fs::symlink_metadata(root.join("hassym/link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(outside.join("empty").is_dir());
+
+        // 5. Refuses directory containing `.git`.
+        fs::create_dir_all(root.join("hasgit/.git")).unwrap();
+        assert!(remove_worktree_empty_dir_tree(&root, b"hasgit").is_err());
+        assert!(root.join("hasgit/.git").is_dir());
+
+        // 6. Refuses regular file or symlink leaf without unlinking.
+        write_worktree_file(&root, b"plain.txt", b"x", false, None).unwrap();
+        assert!(remove_worktree_empty_dir_tree(&root, b"plain.txt").is_err());
+        assert!(root.join("plain.txt").is_file());
+        symlink(&outside, root.join("symleaf")).unwrap();
+        assert!(remove_worktree_empty_dir_tree(&root, b"symleaf").is_err());
+        assert!(
+            fs::symlink_metadata(root.join("symleaf"))
                 .unwrap()
                 .file_type()
                 .is_symlink()

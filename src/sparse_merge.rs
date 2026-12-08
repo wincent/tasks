@@ -16,10 +16,10 @@ use gix::worktree::stack::state::attributes::Source as AttrSource;
 
 use crate::discovery::{ConfigRecord, OpenedRepository, parse_git_bool};
 use crate::safe_fs::{
-    MAX_CONFIG_BYTES, SafeFsError, WorktreeEntryKind, check_no_symlinked_parents,
+    DirCleanliness, MAX_CONFIG_BYTES, SafeFsError, WorktreeEntryKind, check_no_symlinked_parents,
     ensure_worktree_empty_dir, inspect_worktree_entry, open_regular_truncate,
-    read_bounded_regular_file, remove_worktree_empty_dir, remove_worktree_entry,
-    validate_worktree_rel_path, write_worktree_file, write_worktree_symlink,
+    read_bounded_regular_file, remove_worktree_empty_dir, remove_worktree_empty_dir_tree,
+    remove_worktree_entry, validate_worktree_rel_path, write_worktree_file, write_worktree_symlink,
 };
 use crate::transactions::validate_index_format_file;
 use crate::worktrees::{configured_external_filters, safe_filter_options_from_records};
@@ -648,6 +648,14 @@ struct SparseUpdate {
 struct SparsePlan {
     updates: Vec<SparseUpdate>,
     selected: Vec<BString>,
+    replace_dirs: Vec<BString>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorktreePathState {
+    Absent,
+    Present,
+    CleanDirToReplace,
 }
 
 fn check_staged_vs_baseline(
@@ -749,6 +757,7 @@ fn plan_sparse_transition(
     let mut plan = SparsePlan {
         updates: Vec::new(),
         selected: Vec::new(),
+        replace_dirs: Vec::new(),
     };
     let mut smudge_paths: Vec<(BString, gix::ObjectId)> = Vec::new();
 
@@ -800,13 +809,14 @@ fn plan_sparse_transition(
     }
 
     // Refuse symlinked (or non-directory) parent components for any planned
-    // filesystem operation unless that exact prefix is scheduled for deletion
-    // in step 1. Run this BEFORE `check_worktree_path_clean` touches disk so
-    // symlinked parents inside the worktree are never traversed or read.
+    // filesystem operation unless that exact prefix is a tracked entry
+    // scheduled for deletion in step 1. Run this BEFORE
+    // `check_worktree_path_clean` touches disk so symlinked parents inside the
+    // worktree are never traversed or read.
     let scheduled_deletes: HashSet<&[u8]> = plan
         .updates
         .iter()
-        .filter(|u| u.omitted || !u.has_next)
+        .filter(|u| (u.omitted || !u.has_next) && current.contains_key(&u.path))
         .map(|u| u.path.as_bytes())
         .collect();
     for u in &plan.updates {
@@ -819,7 +829,7 @@ fn plan_sparse_transition(
     for u in &plan.updates {
         let a = after.get(&u.path);
         let c = current.get(&u.path);
-        let present = check_worktree_path_clean(
+        let state = check_worktree_path_clean(
             eval_repo,
             workdir,
             u.path.as_bstr(),
@@ -832,9 +842,13 @@ fn plan_sparse_transition(
             &mut cur_attr_stack,
             &mut pipeline,
         )?;
+        let present = state == WorktreePathState::Present;
 
         if !u.omitted || present {
             plan.selected.push(u.path.clone());
+        }
+        if state == WorktreePathState::CleanDirToReplace && !u.omitted && u.has_next {
+            plan.replace_dirs.push(u.path.clone());
         }
         if !u.omitted {
             if let Some(next_entry) = a {
@@ -925,15 +939,32 @@ fn check_worktree_path_clean(
     external_filters: &HashMap<String, HashSet<String>>,
     attr_stack: &mut gix::worktree::Stack,
     pipeline: &mut gix_filter::Pipeline,
-) -> Result<bool, SparseMergeError> {
+) -> Result<WorktreePathState, SparseMergeError> {
     let Some(leaf) = inspect_worktree_entry(workdir, path.as_bytes(), scheduled_deletes)
         .map_err(SparseMergeError::Other)?
     else {
-        return Ok(false);
+        return Ok(WorktreePathState::Absent);
     };
     let stat = leaf.stat();
 
     let Some(entry) = current_entry else {
+        // Directory-to-file transition: allow an existing directory when every
+        // file inside it (recursively, without following symlinks) is tracked
+        // and scheduled for deletion.
+        if has_next && stat.kind == WorktreeEntryKind::Dir {
+            match leaf
+                .check_dir_only_scheduled_deletes(path.as_bytes(), scheduled_deletes)
+                .map_err(|e| SparseMergeError::Other(e.to_string()))?
+            {
+                DirCleanliness::Clean => return Ok(WorktreePathState::CleanDirToReplace),
+                DirCleanliness::Dirty(dirty_path) => {
+                    return Err(SparseMergeError::DirtyWorktree(format!(
+                        "checkout would overwrite untracked or ignored path \"{}\"",
+                        String::from_utf8_lossy(&dirty_path)
+                    )));
+                }
+            }
+        }
         // Untracked path exists on disk! Check for case-only rename alias first.
         if has_next && stat.kind != WorktreeEntryKind::Dir {
             let lower = path.to_str_lossy().to_ascii_lowercase();
@@ -989,7 +1020,7 @@ fn check_worktree_path_clean(
                 path
             )));
         }
-        return Ok(true);
+        return Ok(WorktreePathState::Present);
     }
 
     if entry.mode == Mode::SYMLINK && stat.kind == WorktreeEntryKind::Symlink {
@@ -1015,7 +1046,7 @@ fn check_worktree_path_clean(
                 path
             )));
         }
-        return Ok(true);
+        return Ok(WorktreePathState::Present);
     }
 
     if (entry.mode == Mode::FILE || entry.mode == Mode::FILE_EXECUTABLE)
@@ -1100,7 +1131,7 @@ fn check_worktree_path_clean(
                 path
             )));
         }
-        return Ok(true);
+        return Ok(WorktreePathState::Present);
     }
 
     Err(SparseMergeError::DirtyWorktree(format!(
@@ -1148,6 +1179,15 @@ fn apply_sparse_plan(
                 prune_empty_parents(workdir, path.as_bytes());
             }
         }
+    }
+
+    // 1b. Clear any remaining empty directory trees at paths transitioning from
+    //     a directory to a file, symlink, or submodule (for example, nested
+    //     empty subdirectories or directories left behind when deleted tracked
+    //     files were already absent from disk).
+    for dir_path in &plan.replace_dirs {
+        remove_worktree_empty_dir_tree(workdir, dir_path.as_bytes())
+            .map_err(SparseMergeError::Other)?;
     }
 
     // 2. Write selected (non-omitted) target files to worktree!
