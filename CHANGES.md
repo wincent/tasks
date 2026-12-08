@@ -1,5 +1,10 @@
 # Changes
 
+## v0.11.0 — 2026-12-08
+
+- feat: port `tasks` from Go and `libgit2` to pure Rust and `gitoxide` (`gix`), shipping self-contained binaries with faster cold-start performance and no external `libgit2` runtime dependency (only standard OS system libraries). See [ADR-0013](https://github.com/wincent/tasks/blob/v0.11.0/docs/adrs/0013-rust-and-gitoxide-port.md) for details.
+- feat: add support for Git repositories using the SHA-256 object format (`extensions.objectFormat = sha256`).
+
 ## v0.10.0 — 2026-12-04
 
 - feat: ellipsize long task titles to fit the terminal width in `tasks status --watch` (and the foreground `tasks run --parallel` live view), leaving non-watch `tasks status` output unwrapped.
