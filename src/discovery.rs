@@ -571,7 +571,8 @@ fn load_included_file(
     scope: ConfigScope,
     allow_missing: bool,
 ) -> Result<Vec<ConfigRecord>, String> {
-    match read_bounded_regular_file(path, false, MAX_CONFIG_BYTES) {
+    let no_follow = matches!(scope, ConfigScope::Local | ConfigScope::Worktree);
+    match read_bounded_regular_file(path, no_follow, MAX_CONFIG_BYTES) {
         Ok((bytes, _)) => parse_config_bytes_safe(&bytes, Some(path.to_path_buf()), scope),
         Err(SafeFsError::NotFound) if allow_missing => Ok(Vec::new()),
         Err(SafeFsError::NotRegularFile) => {
@@ -848,18 +849,20 @@ pub fn load_system_and_global_records(env: &DiscoveryEnv) -> Result<Vec<ConfigRe
     Ok(file_records)
 }
 
-/// Load system, global, and command-scope protected configuration records BEFORE
-/// touching any repository path. Rejects command-scope `safe.directory` up front.
-pub fn load_protected_config(
-    env: &DiscoveryEnv,
-) -> Result<(Vec<ConfigRecord>, Vec<ConfigRecord>), String> {
-    let file_records = load_system_and_global_records(env)?;
+struct ProtectedConfig {
+    protected_records: Vec<ConfigRecord>,
+    raw_file_records: Vec<ConfigRecord>,
+    raw_cmd_records: Vec<ConfigRecord>,
+}
+
+fn load_protected_config_parts(env: &DiscoveryEnv) -> Result<ProtectedConfig, String> {
+    let raw_file_records = load_system_and_global_records(env)?;
 
     // Command scope: GIT_CONFIG_COUNT first, then GIT_CONFIG_PARAMETERS (matching Git precedence).
-    let mut cmd_records = parse_git_config_count(env)?;
+    let mut raw_cmd_records = parse_git_config_count(env)?;
     if let Some(ref params) = env.git_config_parameters {
         if !params.is_empty() {
-            cmd_records.extend(parse_git_config_parameters(params)?);
+            raw_cmd_records.extend(parse_git_config_parameters(params)?);
         }
     }
 
@@ -873,12 +876,32 @@ pub fn load_protected_config(
 
     // Validate command-scope records immediately (even before discovery!) so
     // command-scope safe.directory or malformed command includes fail before any FS access.
-    let expanded_cmd = evaluate_records_with_includes(&cmd_records, &protected_ctx, true, true)?;
-    let mut expanded_files =
-        evaluate_records_with_includes(&file_records, &protected_ctx, true, false)?;
-    expanded_files.extend(expanded_cmd.clone());
+    let expanded_cmd =
+        evaluate_records_with_includes(&raw_cmd_records, &protected_ctx, true, true)?;
+    let mut protected_records =
+        evaluate_records_with_includes(&raw_file_records, &protected_ctx, true, false)?;
+    protected_records.extend(expanded_cmd);
 
-    Ok((expanded_files, expanded_cmd))
+    Ok(ProtectedConfig {
+        protected_records,
+        raw_file_records,
+        raw_cmd_records,
+    })
+}
+
+/// Load system, global, and command-scope protected configuration records BEFORE
+/// touching any repository path. Rejects command-scope `safe.directory` up front.
+pub fn load_protected_config(
+    env: &DiscoveryEnv,
+) -> Result<(Vec<ConfigRecord>, Vec<ConfigRecord>), String> {
+    let parts = load_protected_config_parts(env)?;
+    let expanded_cmd = parts
+        .protected_records
+        .iter()
+        .filter(|r| r.scope == ConfigScope::Command)
+        .cloned()
+        .collect();
+    Ok((parts.protected_records, expanded_cmd))
 }
 
 fn parse_discovery_across_fs(raw: Option<&str>) -> Result<bool, String> {
@@ -897,7 +920,8 @@ pub fn open_fail_closed(
     hooks: &OpenHooks<'_>,
 ) -> Result<OpenedRepository, String> {
     // 1. Validate environment & protected configuration BEFORE touching the repo.
-    let (protected_records, cmd_records) = load_protected_config(env)?;
+    let protected = load_protected_config_parts(env)?;
+    let protected_records = &protected.protected_records;
     let across_fs = parse_discovery_across_fs(env.git_discovery_across_filesystem.as_deref())?;
     let ceiling_dirs: Vec<PathBuf> = env
         .git_ceiling_directories
@@ -1104,11 +1128,7 @@ pub fn open_fail_closed(
         home: env.home.as_deref(),
         protected_only: false,
     };
-    let mut combined_before_worktree = protected_records
-        .iter()
-        .filter(|r| r.scope != ConfigScope::Command)
-        .cloned()
-        .collect::<Vec<_>>();
+    let mut combined_before_worktree = protected.raw_file_records;
     combined_before_worktree.extend(local_records);
     let expanded_local =
         evaluate_records_with_includes(&combined_before_worktree, &full_ctx, true, false)?;
@@ -1143,8 +1163,9 @@ pub fn open_fail_closed(
             Err(_) => return Err("cannot read ordinary Git configuration".to_string()),
         }
     }
-    // Re-evaluate command scope with full context (command overrides win last).
-    let expanded_cmd_full = evaluate_records_with_includes(&cmd_records, &full_ctx, true, true)?;
+    // Evaluate raw command-scope records once with full context (command overrides win last).
+    let expanded_cmd_full =
+        evaluate_records_with_includes(&protected.raw_cmd_records, &full_ctx, true, true)?;
     effective_records.extend(expanded_cmd_full);
 
     // 9. Optional test hook to simulate discovery-to-open races.
@@ -1152,39 +1173,15 @@ pub fn open_fail_closed(
         hook(&abs_start, &raw_git_dir)?;
     }
 
-    // 10. Open with gix, injecting validated command-scope overrides (excluding
-    //     already-expanded `include.*`/`includeif.*` directives) AND neutralizing
-    //     any configured external `filter.*.{clean,smudge,process}` drivers as
-    //     defense-in-depth so `gix-status`/`gix-filter` can never spawn external filters!
-    let mut cli_overrides = Vec::new();
-    let mut filter_drivers_to_neutralize = std::collections::HashSet::new();
-    for rec in &effective_records {
-        if let Some(rest) = rec.key.strip_prefix("filter.") {
-            if let Some(dot) = rest.rfind('.') {
-                let op = &rest[dot + 1..];
-                if matches!(op, "clean" | "smudge" | "process") {
-                    filter_drivers_to_neutralize.insert(rec.key.clone());
-                }
-            }
-        }
-        if rec.scope == ConfigScope::Command {
-            if rec.key == "include.path" || rec.key.starts_with("includeif.") {
-                continue;
-            }
-            if let Some(ref v) = rec.value {
-                cli_overrides.push(BString::from(format!("{}={}", rec.key, v)));
-            } else {
-                cli_overrides.push(BString::from(rec.key.clone()));
-            }
-        }
-    }
-    for key in filter_drivers_to_neutralize {
-        cli_overrides.push(BString::from(format!("{key}=")));
-    }
+    // 10. Open with gix, then apply validated command-scope overrides (excluding
+    //     already-expanded `include.*`/`includeif.*` directives) and scrub all
+    //     external filter sections directly on `repo.config_snapshot_mut()` so
+    //     subsections containing `=` or whitespace cannot bypass overrides or
+    //     filter neutralization and any TOCTOU changes before `open_opts` still
+    //     have their filter sections stripped.
     let mut open_opts = gix::open::Options::isolated()
         .with_enforced_trust(gix::sec::Trust::Full)
-        .open_path_as_is(false)
-        .config_overrides(cli_overrides);
+        .open_path_as_is(false);
     // Re-enable local + worktree + includes now that every target has been preflighted.
     let mut perms = gix::open::Permissions::all();
     perms.config.system = !env.git_config_nosystem
@@ -1197,7 +1194,7 @@ pub fn open_fail_closed(
         Some(g) => !g.as_os_str().is_empty() && !is_dev_null_path(g),
         None => env.home.is_some() || env.xdg_config_home.is_some(),
     };
-    perms.config.env = false; // We already evaluated and injected env config safely above!
+    perms.config.env = false; // We already evaluated and injected env config safely below!
     open_opts = open_opts.permissions(perms);
     if let Some(ref sys) = env.git_config_system {
         if !env.git_config_nosystem && !sys.as_os_str().is_empty() {
@@ -1206,9 +1203,11 @@ pub fn open_fail_closed(
     }
 
     let open_target = resolved_workdir.as_deref().unwrap_or(raw_git_dir.as_path());
-    let repo = gix::ThreadSafeRepository::open_opts(open_target, open_opts)
+    let mut repo = gix::ThreadSafeRepository::open_opts(open_target, open_opts)
         .map_err(|e| format!("open repository: {e}"))?
         .to_thread_local();
+
+    apply_command_overrides_and_scrub_filters(&mut repo, &effective_records)?;
 
     // 11. Post-open identity verification: verify (dev, ino) matches pre-open validation!
     verify_post_open_identity(repo.git_dir(), &resolved_git_dir, validated_git_id)?;
@@ -1222,6 +1221,57 @@ pub fn open_fail_closed(
         via_dot_git,
         effective_records,
     })
+}
+
+fn apply_command_overrides_and_scrub_filters(
+    repo: &mut gix::Repository,
+    effective_records: &[ConfigRecord],
+) -> Result<(), String> {
+    let mut snap = repo.config_snapshot_mut();
+
+    for rec in effective_records {
+        if rec.scope != ConfigScope::Command {
+            continue;
+        }
+        if rec.key == "include.path" || rec.key.starts_with("includeif.") {
+            continue;
+        }
+        let Some((sec_name, rest)) = rec.key.split_once('.') else {
+            continue;
+        };
+        if sec_name == "filter" {
+            continue;
+        }
+        let (subsection, var_name) = match rest.rsplit_once('.') {
+            Some((sub, var)) => (Some(BString::from(sub.as_bytes())), var),
+            None => (None, rest),
+        };
+        let mut meta = gix::config::file::Metadata::from(gix::config::Source::Cli);
+        if let Some(ref origin) = rec.origin {
+            meta = meta.at(origin.clone());
+        }
+        let mut section = snap
+            .new_section_with_meta(sec_name, subsection, meta)
+            .map_err(|e| format!("apply command Git configuration '{}': {e}", rec.key))?;
+        let val_ref: Option<&BStr> = rec.value.as_deref().map(BStr::new);
+        section
+            .push(var_name, val_ref)
+            .map_err(|e| format!("apply command Git configuration '{}': {e}", rec.key))?;
+    }
+
+    let filter_section_ids: Vec<_> = snap
+        .sections_and_ids_by_name("filter")
+        .into_iter()
+        .flatten()
+        .map(|(_, id)| id)
+        .collect();
+    for id in filter_section_ids {
+        snap.remove_section_by_id(id);
+    }
+
+    snap.commit()
+        .map_err(|e| format!("apply repository configuration: {e}"))?;
+    Ok(())
 }
 
 fn read_bounded_head_branch(git_dir: &Path) -> Result<Option<String>, String> {
