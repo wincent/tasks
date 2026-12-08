@@ -1,6 +1,6 @@
 # TASKS-392: Remove orphaned load_protected_config and unread query/tail fields, and tighten install_alias_rename
 
-Status: open
+Status: active
 
 ## Description
 
