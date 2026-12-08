@@ -231,6 +231,13 @@ fn test_primary_checkout_detection_and_bare_in_dot_git_parity() {
 
     // Check out task/ex-1 directly in the primary worktree, and create a linked worktree for task 2.
     run_git(&repo_dir, &["checkout", "-b", "task/ex-1"]);
+    let exclude_path = repo_dir.join(".git/info/exclude");
+    let mut exclude = fs::read_to_string(&exclude_path).unwrap_or_default();
+    if !exclude.ends_with('\n') && !exclude.is_empty() {
+        exclude.push('\n');
+    }
+    exclude.push_str(".agent-worktrees/\n");
+    fs::write(&exclude_path, exclude).unwrap();
     let linked2 = repo_dir.join(".agent-worktrees").join("ex-2-linked");
     fs::create_dir_all(linked2.parent().unwrap()).unwrap();
     run_git(

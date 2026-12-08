@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use gix::bstr::{BStr, BString, ByteSlice};
@@ -798,6 +799,19 @@ fn is_implicit_git_directory(path: &Path) -> bool {
         || s.contains("/.git/modules/")
 }
 
+fn default_xdg_git_file(env: &DiscoveryEnv, filename: &str) -> Option<PathBuf> {
+    match &env.xdg_config_home {
+        Some(xdg) if !xdg.as_os_str().is_empty() && xdg.is_absolute() => {
+            Some(xdg.join("git").join(filename))
+        }
+        _ => env
+            .home
+            .as_ref()
+            .filter(|h| !h.as_os_str().is_empty())
+            .map(|h| h.join(".config").join("git").join(filename)),
+    }
+}
+
 /// Load raw system, XDG, and global Git config records (without expanding includes)
 /// following Git's exact precedence:
 /// 1. System config (`GIT_CONFIG_SYSTEM`, or `/etc/gitconfig` when unset and `!GIT_CONFIG_NOSYSTEM`)
@@ -823,17 +837,7 @@ pub fn load_system_and_global_records(env: &DiscoveryEnv) -> Result<Vec<ConfigRe
             file_records.extend(load_included_file(g, ConfigScope::Global, true)?);
         }
     } else {
-        let xdg_path = match &env.xdg_config_home {
-            Some(xdg) if !xdg.as_os_str().is_empty() && xdg.is_absolute() => {
-                Some(xdg.join("git").join("config"))
-            }
-            _ => env
-                .home
-                .as_ref()
-                .filter(|h| !h.as_os_str().is_empty())
-                .map(|h| h.join(".config").join("git").join("config")),
-        };
-        if let Some(xp) = xdg_path {
+        if let Some(xp) = default_xdg_git_file(env, "config") {
             file_records.extend(load_included_file(&xp, ConfigScope::Global, true)?);
         }
         if let Some(ref home) = env.home {
@@ -1173,41 +1177,28 @@ pub fn open_fail_closed(
         hook(&abs_start, &raw_git_dir)?;
     }
 
-    // 10. Open with gix, then apply validated command-scope overrides (excluding
-    //     already-expanded `include.*`/`includeif.*` directives) and scrub all
-    //     external filter sections directly on `repo.config_snapshot_mut()` so
-    //     subsections containing `=` or whitespace cannot bypass overrides or
-    //     filter neutralization and any TOCTOU changes before `open_opts` still
-    //     have their filter sections stripped.
-    let mut open_opts = gix::open::Options::isolated()
+    // 10. Open with gix isolated from host environment and config files, then
+    //     replace `repo.config_snapshot_mut()` strictly with the preflighted,
+    //     include-expanded `effective_records` (with `filter.*` sections
+    //     stripped and `core.excludesFile` / `core.attributesFile` resolved
+    //     against `DiscoveryEnv`). This keeps `opened.repo` in lockstep with
+    //     `opened.effective_records` (including XDG Git config), avoids
+    //     duplicate global config loads and TOCTOU config changes before
+    //     `open_opts`, and prevents `gix` from reading host `$HOME`,
+    //     `$XDG_CONFIG_HOME`, or `getpwuid` defaults such as `~/.config/git/ignore`.
+    let mut perms = gix::open::Permissions::isolated();
+    perms.attributes.system = !env.git_config_nosystem;
+    let open_opts = gix::open::Options::isolated()
         .with_enforced_trust(gix::sec::Trust::Full)
-        .open_path_as_is(false);
-    // Re-enable local + worktree + includes now that every target has been preflighted.
-    let mut perms = gix::open::Permissions::all();
-    perms.config.system = !env.git_config_nosystem
-        && env
-            .git_config_system
-            .as_deref()
-            .is_none_or(|p| !p.as_os_str().is_empty());
-    perms.config.git = false;
-    perms.config.user = match &env.git_config_global {
-        Some(g) => !g.as_os_str().is_empty() && !is_dev_null_path(g),
-        None => env.home.is_some() || env.xdg_config_home.is_some(),
-    };
-    perms.config.env = false; // We already evaluated and injected env config safely below!
-    open_opts = open_opts.permissions(perms);
-    if let Some(ref sys) = env.git_config_system {
-        if !env.git_config_nosystem && !sys.as_os_str().is_empty() {
-            open_opts = open_opts.system_config_path(sys);
-        }
-    }
+        .open_path_as_is(false)
+        .permissions(perms);
 
     let open_target = resolved_workdir.as_deref().unwrap_or(raw_git_dir.as_path());
     let mut repo = gix::ThreadSafeRepository::open_opts(open_target, open_opts)
         .map_err(|e| format!("open repository: {e}"))?
         .to_thread_local();
 
-    apply_command_overrides_and_scrub_filters(&mut repo, &effective_records)?;
+    apply_effective_config(&mut repo, &effective_records, env)?;
 
     // 11. Post-open identity verification: verify (dev, ino) matches pre-open validation!
     verify_post_open_identity(repo.git_dir(), &resolved_git_dir, validated_git_id)?;
@@ -1223,16 +1214,45 @@ pub fn open_fail_closed(
     })
 }
 
-fn apply_command_overrides_and_scrub_filters(
-    repo: &mut gix::Repository,
-    effective_records: &[ConfigRecord],
-) -> Result<(), String> {
-    let mut snap = repo.config_snapshot_mut();
+fn expand_gix_config_path_value(raw: &str, home: Option<&Path>) -> BString {
+    let (prefix, rest) = match raw.strip_prefix(":(optional)") {
+        Some(rest) => (":(optional)", rest),
+        None => ("", raw),
+    };
+    if (rest == "~" || rest.starts_with("~/"))
+        && let Some(h) = home.filter(|h| !h.as_os_str().is_empty())
+    {
+        let expanded = if rest == "~" {
+            h.to_path_buf()
+        } else {
+            h.join(&rest[2..])
+        };
+        let mut out = BString::from(prefix.as_bytes());
+        out.extend_from_slice(expanded.as_os_str().as_bytes());
+        return out;
+    }
+    BString::from(raw.as_bytes())
+}
 
-    for rec in effective_records {
-        if rec.scope != ConfigScope::Command {
-            continue;
-        }
+/// Build a `gix::config::File` strictly from preflighted, include-expanded
+/// `records` and `DiscoveryEnv`:
+/// - skips already-expanded `include.path` / `includeif.*` directives,
+/// - omits all external `filter.*` sections so `gix` can never invoke clean,
+///   smudge, or process filters,
+/// - expands `~` / `~/` in `core.excludesFile` and `core.attributesFile`
+///   against `env.home`, and
+/// - wires default XDG `ignore` / `attributes` paths from `DiscoveryEnv` when
+///   `core.excludesFile` / `core.attributesFile` is not explicitly configured.
+pub(crate) fn build_gix_config_from_records(
+    records: &[ConfigRecord],
+    env: &DiscoveryEnv,
+    base_meta: gix::config::file::Metadata,
+) -> Result<gix::config::File, String> {
+    let mut cfg = gix::config::File::new(base_meta);
+    let mut has_excludes_file = false;
+    let mut has_attributes_file = false;
+
+    for rec in records {
         if rec.key == "include.path" || rec.key.starts_with("includeif.") {
             continue;
         }
@@ -1242,33 +1262,79 @@ fn apply_command_overrides_and_scrub_filters(
         if sec_name == "filter" {
             continue;
         }
+        if rec.key == "core.excludesfile" {
+            has_excludes_file = true;
+        } else if rec.key == "core.attributesfile" {
+            has_attributes_file = true;
+        }
         let (subsection, var_name) = match rest.rsplit_once('.') {
             Some((sub, var)) => (Some(BString::from(sub.as_bytes())), var),
             None => (None, rest),
         };
-        let mut meta = gix::config::file::Metadata::from(gix::config::Source::Cli);
+        let source = match rec.scope {
+            ConfigScope::System => gix::config::Source::System,
+            ConfigScope::Global => gix::config::Source::User,
+            ConfigScope::Local => gix::config::Source::Local,
+            ConfigScope::Worktree => gix::config::Source::Worktree,
+            ConfigScope::Command => gix::config::Source::Cli,
+        };
+        let mut meta = gix::config::file::Metadata::from(source);
         if let Some(ref origin) = rec.origin {
             meta = meta.at(origin.clone());
         }
-        let mut section = snap
+        let mut section = cfg
             .new_section_with_meta(sec_name, subsection, meta)
-            .map_err(|e| format!("apply command Git configuration '{}': {e}", rec.key))?;
-        let val_ref: Option<&BStr> = rec.value.as_deref().map(BStr::new);
+            .map_err(|e| format!("apply Git configuration '{}': {e}", rec.key))?;
+        let value_buf: Option<BString> = match rec.value.as_deref() {
+            Some(v) if rec.key == "core.excludesfile" || rec.key == "core.attributesfile" => {
+                Some(expand_gix_config_path_value(v, env.home.as_deref()))
+            }
+            Some(v) => Some(BString::from(v.as_bytes())),
+            None => None,
+        };
+        let val_ref: Option<&BStr> = value_buf.as_deref().map(BStr::new);
         section
             .push(var_name, val_ref)
-            .map_err(|e| format!("apply command Git configuration '{}': {e}", rec.key))?;
+            .map_err(|e| format!("apply Git configuration '{}': {e}", rec.key))?;
     }
 
-    let filter_section_ids: Vec<_> = snap
-        .sections_and_ids_by_name("filter")
-        .into_iter()
-        .flatten()
-        .map(|(_, id)| id)
-        .collect();
-    for id in filter_section_ids {
-        snap.remove_section_by_id(id);
+    if !has_excludes_file {
+        if let Some(path) = default_xdg_git_file(env, "ignore") {
+            let meta = gix::config::file::Metadata::from(gix::config::Source::Git);
+            let mut section = cfg
+                .new_section_with_meta("core", None, meta)
+                .map_err(|e| format!("apply default excludesFile configuration: {e}"))?;
+            section
+                .push("excludesfile", Some(BStr::new(path.as_os_str().as_bytes())))
+                .map_err(|e| format!("apply default excludesFile configuration: {e}"))?;
+        }
+    }
+    if !has_attributes_file {
+        if let Some(path) = default_xdg_git_file(env, "attributes") {
+            let meta = gix::config::file::Metadata::from(gix::config::Source::Git);
+            let mut section = cfg
+                .new_section_with_meta("core", None, meta)
+                .map_err(|e| format!("apply default attributesFile configuration: {e}"))?;
+            section
+                .push(
+                    "attributesfile",
+                    Some(BStr::new(path.as_os_str().as_bytes())),
+                )
+                .map_err(|e| format!("apply default attributesFile configuration: {e}"))?;
+        }
     }
 
+    Ok(cfg)
+}
+
+fn apply_effective_config(
+    repo: &mut gix::Repository,
+    effective_records: &[ConfigRecord],
+    env: &DiscoveryEnv,
+) -> Result<(), String> {
+    let mut snap = repo.config_snapshot_mut();
+    let cfg = build_gix_config_from_records(effective_records, env, snap.meta().clone())?;
+    *snap = cfg;
     snap.commit()
         .map_err(|e| format!("apply repository configuration: {e}"))?;
     Ok(())

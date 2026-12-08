@@ -14,6 +14,7 @@ use common::make_fifo;
 use gix::bstr::ByteSlice;
 use gix::index::entry::Flags;
 use tasks::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed};
+use tasks::inspect::{STATUS_IGNORED, STATUS_WT_NEW, status_and_index_audit};
 use tasks::sparse_merge::{SparseMergeError, merge_clean_into_index, sparse_checkout_trees};
 use tasks::worktrees::{
     ActorSignature, add_attached_worktree, add_detached_worktree_with_committer, list_worktrees,
@@ -1780,4 +1781,210 @@ fn test_nested_includes_expanded_once_in_open_fail_closed() {
         "command include override must be applied once in gix snapshot, got {cmd_vals:?}"
     );
     assert_eq!(cmd_vals[0].as_bstr(), "from-cmd");
+}
+
+#[test]
+fn test_xdg_git_config_observed_by_effective_records_repo_and_status() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_repo(&repo_dir, false);
+    commit_files(&repo_dir, &[("tracked.txt", "hello\n")], "init");
+
+    fs::write(repo_dir.join("ignored-by-xdg.txt"), "secret\n").unwrap();
+    fs::write(repo_dir.join("kept-untracked.txt"), "visible\n").unwrap();
+
+    let empty_home = tmp.path().join("empty-home");
+    fs::create_dir_all(&empty_home).unwrap();
+    let xdg_dir = tmp.path().join("xdg");
+    fs::create_dir_all(xdg_dir.join("git")).unwrap();
+    let custom_ignore = tmp.path().join("xdg-custom.ignore");
+    fs::write(&custom_ignore, "ignored-by-xdg.txt\n").unwrap();
+    fs::write(
+        xdg_dir.join("git/config"),
+        format!(
+            "[core]\n\texcludesFile = {}\n[merge]\n\tconflictStyle = diff3\n\trenormalize = true\n",
+            custom_ignore.display()
+        ),
+    )
+    .unwrap();
+
+    let env = DiscoveryEnv {
+        home: Some(empty_home.clone()),
+        xdg_config_home: Some(xdg_dir.clone()),
+        git_config_nosystem: true,
+        ..Default::default()
+    };
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+    // 1. effective_records observes XDG settings.
+    assert!(
+        opened.effective_records.iter().any(|r| {
+            r.key == "core.excludesfile"
+                && r.value.as_deref() == Some(custom_ignore.to_str().unwrap())
+        }),
+        "expected core.excludesFile in effective_records"
+    );
+    assert!(
+        opened
+            .effective_records
+            .iter()
+            .any(|r| r.key == "merge.conflictstyle" && r.value.as_deref() == Some("diff3")),
+        "expected merge.conflictStyle in effective_records"
+    );
+
+    // 2. opened.repo config snapshot observes XDG settings in lockstep.
+    {
+        let snap = opened.repo.config_snapshot();
+        assert_eq!(
+            snap.string("core.excludesFile").unwrap().as_bstr(),
+            custom_ignore.to_str().unwrap()
+        );
+        assert_eq!(
+            snap.string("merge.conflictStyle").unwrap().as_bstr(),
+            "diff3"
+        );
+        assert_eq!(snap.boolean("merge.renormalize"), Some(true));
+    }
+
+    // 3. status_and_index_audit observes core.excludesFile from XDG config.
+    let (changes, _) = status_and_index_audit(&opened, false, None).unwrap();
+    assert_eq!(changes.len(), 1, "unexpected status changes: {changes:?}");
+    assert_eq!(changes[0].path, "kept-untracked.txt");
+    assert_eq!(changes[0].status & STATUS_WT_NEW, STATUS_WT_NEW);
+
+    let (changes_with_ignored, _) = status_and_index_audit(&opened, true, None).unwrap();
+    assert!(
+        changes_with_ignored
+            .iter()
+            .any(|c| c.path == "ignored-by-xdg.txt" && (c.status & STATUS_IGNORED) != 0),
+        "expected ignored-by-xdg.txt to be classified as ignored: {changes_with_ignored:?}"
+    );
+
+    // 4. Tilde expansion in XDG core.excludesFile resolves against DiscoveryEnv.home, not host HOME.
+    fs::write(empty_home.join("tilde.ignore"), "ignored-by-xdg.txt\n").unwrap();
+    fs::write(
+        xdg_dir.join("git/config"),
+        "[core]\n\texcludesFile = ~/tilde.ignore\n",
+    )
+    .unwrap();
+    let opened_tilde = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let (tilde_changes, _) = status_and_index_audit(&opened_tilde, false, None).unwrap();
+    assert_eq!(
+        tilde_changes.len(),
+        1,
+        "expected ~/tilde.ignore from DiscoveryEnv.home to ignore ignored-by-xdg.txt: {tilde_changes:?}"
+    );
+    assert_eq!(tilde_changes[0].path, "kept-untracked.txt");
+
+    // 5. GIT_CONFIG_GLOBAL overrides XDG config and is loaded once without duplicates.
+    let global_cfg = tmp.path().join("explicit-global.cfg");
+    fs::write(&global_cfg, "[tasktool]\n\tonlyGlobal = once\n").unwrap();
+    let env_global = DiscoveryEnv {
+        home: Some(empty_home),
+        xdg_config_home: Some(xdg_dir),
+        git_config_global: Some(global_cfg),
+        git_config_nosystem: true,
+        ..Default::default()
+    };
+    let opened_global = open_fail_closed(&repo_dir, &env_global, &OpenHooks::default()).unwrap();
+    let snap = opened_global.repo.config_snapshot();
+    let vals = snap
+        .plumbing()
+        .strings_by("tasktool", None, "onlyglobal")
+        .unwrap();
+    assert_eq!(
+        vals.len(),
+        1,
+        "GIT_CONFIG_GLOBAL must be loaded once without duplicates: {vals:?}"
+    );
+    assert_eq!(vals[0].as_bstr(), "once");
+    assert!(
+        snap.string("merge.conflictStyle").is_none(),
+        "XDG config must not load when GIT_CONFIG_GLOBAL is set"
+    );
+}
+
+#[test]
+fn test_default_excludes_isolated_to_discovery_env_not_host() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_repo(&repo_dir, false);
+    commit_files(&repo_dir, &[("tracked.txt", "hello\n")], "init");
+
+    fs::write(repo_dir.join("xdg-default-ignored.txt"), "ignored\n").unwrap();
+    fs::create_dir_all(repo_dir.join(".agent-worktrees")).unwrap();
+    fs::write(repo_dir.join(".agent-worktrees/nested.txt"), "untracked\n").unwrap();
+
+    // A. Default $XDG_CONFIG_HOME/git/ignore from DiscoveryEnv applies even when GIT_CONFIG_GLOBAL=/dev/null.
+    let xdg_dir = tmp.path().join("xdg");
+    fs::create_dir_all(xdg_dir.join("git")).unwrap();
+    fs::write(xdg_dir.join("git/ignore"), "xdg-default-ignored.txt\n").unwrap();
+    let empty_home = tmp.path().join("empty-home");
+    fs::create_dir_all(&empty_home).unwrap();
+
+    let env_with_xdg_ignore = DiscoveryEnv {
+        home: Some(empty_home.clone()),
+        xdg_config_home: Some(xdg_dir.clone()),
+        git_config_global: Some(PathBuf::from("/dev/null")),
+        git_config_nosystem: true,
+        ..Default::default()
+    };
+    let opened_a =
+        open_fail_closed(&repo_dir, &env_with_xdg_ignore, &OpenHooks::default()).unwrap();
+    let (changes_a, _) = status_and_index_audit(&opened_a, false, None).unwrap();
+    let paths_a: Vec<&str> = changes_a.iter().map(|c| c.path.as_str()).collect();
+    assert!(
+        !paths_a.contains(&"xdg-default-ignored.txt"),
+        "expected DiscoveryEnv $XDG_CONFIG_HOME/git/ignore to take effect: {paths_a:?}"
+    );
+    assert!(
+        paths_a.iter().any(|p| p.starts_with(".agent-worktrees")),
+        "expected .agent-worktrees not to be ignored by host ~/.config/git/ignore: {paths_a:?}"
+    );
+
+    // B. Isolated empty HOME and XDG_CONFIG_HOME never read host ~/.config/git/ignore.
+    let env_empty = DiscoveryEnv {
+        home: Some(empty_home.clone()),
+        xdg_config_home: Some(empty_home.join(".config")),
+        git_config_global: Some(PathBuf::from("/dev/null")),
+        git_config_nosystem: true,
+        ..Default::default()
+    };
+    let opened_b = open_fail_closed(&repo_dir, &env_empty, &OpenHooks::default()).unwrap();
+    let (changes_b, _) = status_and_index_audit(&opened_b, false, None).unwrap();
+    let paths_b: Vec<&str> = changes_b.iter().map(|c| c.path.as_str()).collect();
+    assert!(
+        paths_b.contains(&"xdg-default-ignored.txt")
+            && paths_b.iter().any(|p| p.starts_with(".agent-worktrees")),
+        "expected both untracked entries under isolated empty HOME/XDG: {paths_b:?}"
+    );
+
+    // C. Completely unset HOME and XDG_CONFIG_HOME never fall back via getpwuid to host ~/.config/git/ignore.
+    let env_unset = DiscoveryEnv {
+        home: None,
+        xdg_config_home: None,
+        git_config_nosystem: true,
+        ..Default::default()
+    };
+    let opened_c = open_fail_closed(&repo_dir, &env_unset, &OpenHooks::default()).unwrap();
+    let (changes_c, _) = status_and_index_audit(&opened_c, false, None).unwrap();
+    let paths_c: Vec<&str> = changes_c.iter().map(|c| c.path.as_str()).collect();
+    assert!(
+        paths_c.contains(&"xdg-default-ignored.txt")
+            && paths_c.iter().any(|p| p.starts_with(".agent-worktrees")),
+        "expected unset HOME/XDG not to fall back to host passwd home: {paths_c:?}"
+    );
+
+    // D. Explicit empty `core.excludesFile =` disables default XDG ignore fallback.
+    let mut env_reset = env_with_xdg_ignore;
+    env_reset.git_config_count = Some("1".to_string());
+    env_reset.git_config_entries =
+        vec![(Some("core.excludesFile".to_string()), Some(String::new()))];
+    let opened_d = open_fail_closed(&repo_dir, &env_reset, &OpenHooks::default()).unwrap();
+    let (changes_d, _) = status_and_index_audit(&opened_d, false, None).unwrap();
+    let paths_d: Vec<&str> = changes_d.iter().map(|c| c.path.as_str()).collect();
+    assert!(
+        paths_d.contains(&"xdg-default-ignored.txt"),
+        "expected empty core.excludesFile to disable XDG ignore fallback: {paths_d:?}"
+    );
 }
