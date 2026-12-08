@@ -73,6 +73,8 @@ pub fn parse_signing_policy(
     if !p.sign && !p.verify {
         return Ok(p);
     }
+    let mut legacy_gpg_program: Option<String> = None;
+    let mut has_openpgp_program = false;
     for rec in records {
         let key = rec.key.as_str();
         if !matches!(
@@ -117,20 +119,34 @@ pub fn parse_signing_policy(
                     .to_string_lossy()
                     .into_owned();
             }
+            "gpg.program" => {
+                legacy_gpg_program = Some(
+                    expand_config_path(val, home)?
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            "gpg.openpgp.program" => {
+                let expanded = expand_config_path(val, home)?
+                    .to_string_lossy()
+                    .into_owned();
+                p.programs.insert("openpgp".to_owned(), expanded);
+                has_openpgp_program = true;
+            }
             _ => {
-                let fmt = if key == "gpg.program" {
-                    "openpgp"
-                } else {
-                    key.strip_prefix("gpg.")
-                        .and_then(|r| r.strip_suffix(".program"))
-                        .unwrap_or("openpgp")
-                };
+                let fmt = key
+                    .strip_prefix("gpg.")
+                    .and_then(|r| r.strip_suffix(".program"))
+                    .unwrap_or("openpgp");
                 let expanded = expand_config_path(val, home)?
                     .to_string_lossy()
                     .into_owned();
                 p.programs.insert(fmt.to_owned(), expanded);
             }
         }
+    }
+    if !has_openpgp_program && let Some(program) = legacy_gpg_program {
+        p.programs.insert("openpgp".to_owned(), program);
     }
     Ok(p)
 }
@@ -147,12 +163,16 @@ fn split_git_cmdline(value: &str) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
     let mut word: Vec<u8> = Vec::new();
     let mut quote: Option<u8> = None;
+    let mut in_word = false;
     let bytes = value.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i];
         if quote.is_none() && matches!(c, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c) {
-            push_word(&mut args, &mut word)?;
+            if in_word {
+                push_word(&mut args, &mut word)?;
+                in_word = false;
+            }
             while i + 1 < bytes.len()
                 && matches!(bytes[i + 1], b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
             {
@@ -160,6 +180,7 @@ fn split_git_cmdline(value: &str) -> Result<Vec<String>, String> {
             }
         } else if quote.is_none() && (c == b'\'' || c == b'"') {
             quote = Some(c);
+            in_word = true;
         } else if quote == Some(c) {
             quote = None;
         } else {
@@ -172,14 +193,17 @@ fn split_git_cmdline(value: &str) -> Result<Vec<String>, String> {
                 ch = bytes[i];
             }
             word.push(ch);
+            in_word = true;
         }
         i += 1;
     }
     if quote.is_some() {
         return Err("defaultKeyCommand has unclosed quote".to_string());
     }
-    push_word(&mut args, &mut word)?;
-    if args[0].is_empty() {
+    if in_word {
+        push_word(&mut args, &mut word)?;
+    }
+    if args.first().is_none_or(String::is_empty) {
         return Err("defaultKeyCommand has empty executable".to_string());
     }
     Ok(args)
@@ -617,6 +641,102 @@ committer Alice <alice@example.invalid> 0 +0000\n\nmsg\n";
                 "é",
             ]
         );
+    }
+
+    #[test]
+    fn split_git_cmdline_handles_leading_trailing_and_consecutive_whitespace() {
+        assert_eq!(
+            split_git_cmdline(" ssh-add -L").unwrap(),
+            vec!["ssh-add", "-L"]
+        );
+        assert_eq!(
+            split_git_cmdline("ssh-add -L ").unwrap(),
+            vec!["ssh-add", "-L"]
+        );
+        assert_eq!(
+            split_git_cmdline(" \t\n\r\x0b\x0c ssh-add   \t\n -L  \t ").unwrap(),
+            vec!["ssh-add", "-L"]
+        );
+    }
+
+    #[test]
+    fn split_git_cmdline_preserves_quoted_empty_args_and_rejects_empty_executable() {
+        assert_eq!(
+            split_git_cmdline("ssh-add \"\" '' -L \"\"").unwrap(),
+            vec!["ssh-add", "", "", "-L", ""]
+        );
+        assert_eq!(
+            split_git_cmdline("  ssh-add \"\"  ").unwrap(),
+            vec!["ssh-add", ""]
+        );
+        assert_eq!(
+            split_git_cmdline("").unwrap_err(),
+            "defaultKeyCommand has empty executable"
+        );
+        assert_eq!(
+            split_git_cmdline("   \t\n ").unwrap_err(),
+            "defaultKeyCommand has empty executable"
+        );
+        assert_eq!(
+            split_git_cmdline("\"\" -L").unwrap_err(),
+            "defaultKeyCommand has empty executable"
+        );
+        assert_eq!(
+            split_git_cmdline("  '' -L").unwrap_err(),
+            "defaultKeyCommand has empty executable"
+        );
+    }
+
+    #[test]
+    fn parse_signing_policy_openpgp_program_takes_precedence_over_gpg_program() {
+        use crate::discovery::ConfigScope;
+
+        let rec = |key: &str, value: &str| ConfigRecord {
+            key: key.to_string(),
+            value: Some(value.to_string()),
+            origin: None,
+            scope: ConfigScope::Local,
+        };
+
+        // gpg.program before gpg.openpgp.program
+        let p = parse_signing_policy(
+            &[
+                rec("commit.gpgsign", "true"),
+                rec("gpg.program", "/legacy/gpg"),
+                rec("gpg.openpgp.program", "/explicit/gpg"),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(p.programs["openpgp"], "/explicit/gpg");
+
+        // gpg.openpgp.program before gpg.program (later gpg.program must not clobber)
+        let p = parse_signing_policy(
+            &[
+                rec("commit.gpgsign", "true"),
+                rec("gpg.openpgp.program", "/explicit/gpg"),
+                rec("gpg.program", "/legacy/gpg"),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(p.programs["openpgp"], "/explicit/gpg");
+
+        // Only gpg.program falls back to openpgp (last value wins)
+        let p = parse_signing_policy(
+            &[
+                rec("commit.gpgsign", "true"),
+                rec("gpg.program", "/legacy/gpg1"),
+                rec("gpg.program", "/legacy/gpg2"),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(p.programs["openpgp"], "/legacy/gpg2");
+
+        // Neither set preserves default
+        let p = parse_signing_policy(&[rec("commit.gpgsign", "true")], None).unwrap();
+        assert_eq!(p.programs["openpgp"], "gpg");
     }
 
     #[test]
