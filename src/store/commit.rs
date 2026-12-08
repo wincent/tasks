@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -32,7 +33,10 @@ use crate::worktrees::{
     ActorSignature, configured_external_filters, safe_filter_options_from_records,
 };
 
-use super::{BRANCH, TaskStore, format_id, in_ticket_location, parse_ticket_base};
+use super::scan::BatchTicketReader;
+use super::{
+    BRANCH, TaskStore, format_id, in_ticket_location, parse_decimal_number, parse_ticket_base_raw,
+};
 
 pub(super) struct UpsertItem<'a> {
     pub(super) path: &'a str,
@@ -73,6 +77,7 @@ impl<'a> TaskStore<'a> {
         }
 
         // 2. Re-read fresh head under the metadata lock.
+        let mut tree_cache = TreeLookupCache::new(self.opened);
         let cur_head = reference_exact(self.opened, BRANCH)?
             .id
             .ok_or_else(|| "refs/heads/tasks is symbolic".to_string())?;
@@ -102,8 +107,8 @@ impl<'a> TaskStore<'a> {
                 .map(|u| u.path)
                 .chain(spec.deletes.iter().copied())
             {
-                let prev_entry = lookup_entry_in_tree(self.opened, old_tree, rel)?;
-                let cur_entry = lookup_entry_in_tree(self.opened, cur_tree, rel)?;
+                let prev_entry = tree_cache.lookup(old_tree, rel)?;
+                let cur_entry = tree_cache.lookup(cur_tree, rel)?;
                 if prev_entry != cur_entry {
                     return Err(format!(
                         "refs/heads/tasks modified {rel:?} concurrently; retry"
@@ -125,13 +130,12 @@ impl<'a> TaskStore<'a> {
         // 3. Populate preserved committed blob OID + mode for archive/unarchive moves.
         if !spec.moves.is_empty() {
             for (idx, (_, src, dst, _)) in spec.moves.iter().enumerate() {
-                if lookup_entry_in_tree(self.opened, base_tree, dst)?.is_some() {
+                if tree_cache.lookup(base_tree, dst)?.is_some() {
                     return Err(format!(
                         "archive move destination path already committed: {dst}"
                     ));
                 }
-                let Some((src_mode, src_oid)) = lookup_entry_in_tree(self.opened, base_tree, src)?
-                else {
+                let Some((src_mode, src_oid)) = tree_cache.lookup(base_tree, src)? else {
                     return Err(format!("archive source is not committed: {src}"));
                 };
                 if src_mode != 0o100644 && src_mode != 0o100755 {
@@ -146,23 +150,24 @@ impl<'a> TaskStore<'a> {
 
         // 4. Preflight committed tree parent obstructions and create_only collisions.
         for u in &spec.upserts {
-            preflight_tree_parents(self.opened, base_tree, u.path)?;
-            if u.create_only && lookup_entry_in_tree(self.opened, base_tree, u.path)?.is_some() {
+            tree_cache.preflight_parents(base_tree, u.path)?;
+            if u.create_only && tree_cache.lookup(base_tree, u.path)?.is_some() {
                 return Err(format!("path already committed: {}", u.path));
             }
         }
         if let Some(ref ren) = spec.rename {
-            if lookup_entry_in_tree(self.opened, base_tree, ren.destination)?.is_some() {
+            if tree_cache.lookup(base_tree, ren.destination)?.is_some() {
                 return Err(format!(
                     "destination path already committed: {}",
                     ren.destination
                 ));
             }
         }
+        drop(tree_cache);
 
         // 5. If prospective, validate prospective filter attributes BEFORE bootstrapping
         //    `tasks/` (so a filter refusal never materializes `tasks/`).
-        if !self.checked_out {
+        let prospective_cleaned = if !self.checked_out {
             let prospective_records =
                 prospective_worktree_config(self.opened, self.env, "tasks", Some(BRANCH))?;
             let prospective_index = self
@@ -170,7 +175,7 @@ impl<'a> TaskStore<'a> {
                 .repo
                 .index_from_tree(&base_tree)
                 .map_err(|e| format!("read prospective tasks tree index: {e}"))?;
-            let _ = validate_mutation_filters(
+            let cleaned = validate_mutation_filters(
                 &self.opened.repo,
                 &prospective_records,
                 &prospective_index,
@@ -182,13 +187,20 @@ impl<'a> TaskStore<'a> {
             if spec.bootstrap_checkout {
                 Self::ensure_checkout_locked(self.opened, self.env)?;
                 self.checked_out = true;
+                None
+            } else {
+                Some(cleaned)
             }
-        }
+        } else {
+            None
+        };
 
         // 6. Preflight checked-out `tasks/` worktree (filters, cleanliness, index
         //    obstructions, parent symlinks, APFS rename collisions, move duplicates).
         let mut rename_alias: Option<FileIdentity> = None;
-        let (wt_opened, cleaned_blobs) = if self.checked_out {
+        let (wt_opened, cleaned_blobs) = if let Some(cleaned) = prospective_cleaned {
+            (None, cleaned)
+        } else {
             let wt = open_fail_closed(&self.worktree_path, self.env, &OpenHooks::default())
                 .map_err(|e| {
                     format!("open tasks worktree {}: {e}", self.worktree_path.display())
@@ -241,11 +253,24 @@ impl<'a> TaskStore<'a> {
                 }
             }
 
+            // Single O(M) pass over index entries for obstruction and duplicate-ticket checks.
+            let ticket_prefix = if spec.rename.is_some() || !spec.moves.is_empty() {
+                Some(self.config.prefix.as_str())
+            } else {
+                None
+            };
+            let index_preflight = IndexPreflight::build(&index, ticket_prefix);
+
             // Preflight parent directories on disk (symlink_metadata) + index obstructions
             // BEFORE status scan and BEFORE committing `refs/heads/tasks`.
+            let mut checked_parent_dirs: HashSet<&str> = HashSet::new();
             for u in &spec.upserts {
-                preflight_worktree_parents(&self.worktree_path, u.path)?;
-                if let Some(obs) = find_index_obstruction(&index, u.path, u.create_only) {
+                if let Some((parent, _)) = u.path.rsplit_once('/') {
+                    if checked_parent_dirs.insert(parent) {
+                        preflight_worktree_parents(&self.worktree_path, u.path)?;
+                    }
+                }
+                if let Some(obs) = index_preflight.find_obstruction(u.path, u.create_only) {
                     return Err(format!("path is obstructed in the task index: {obs}"));
                 }
                 if u.create_only {
@@ -283,8 +308,12 @@ impl<'a> TaskStore<'a> {
                 if self.relative_path(&fresh) != ren.source {
                     return Err(format!("{} moved during edit planning; retry", fresh.id()));
                 }
-                check_index_ticket_duplicates(&index, &self.config.prefix, ren.number, ren.source)?;
-                if let Some(obs) = find_index_obstruction(&index, ren.destination, true) {
+                index_preflight.check_ticket_duplicates(
+                    &self.config.prefix,
+                    ren.number,
+                    ren.source,
+                )?;
+                if let Some(obs) = index_preflight.find_obstruction(ren.destination, true) {
                     return Err(format!(
                         "destination path is obstructed in the task index: {obs}"
                     ));
@@ -373,21 +402,27 @@ impl<'a> TaskStore<'a> {
             }
 
             // Archive/unarchive move preflight: worktree & index duplicate-ticket checks.
-            for &(number, ref src, _, archive) in &spec.moves {
-                let fresh = self.read(number)?;
-                if self.relative_path(&fresh) != *src {
-                    return Err(format!(
-                        "{} moved during archive planning; retry",
-                        fresh.id()
-                    ));
-                }
-                if fresh.archived == archive {
-                    if archive {
-                        return Err(format!("{} is already archived", fresh.id()));
+            if !spec.moves.is_empty() {
+                let mut reader = BatchTicketReader::new(
+                    self,
+                    spec.moves.iter().map(|&(number, _, _, _)| number),
+                );
+                for &(number, ref src, _, archive) in &spec.moves {
+                    let fresh = reader.read(number)?;
+                    if self.relative_path(&fresh) != *src {
+                        return Err(format!(
+                            "{} moved during archive planning; retry",
+                            fresh.id()
+                        ));
                     }
-                    return Err(format!("{} is not archived", fresh.id()));
+                    if fresh.archived == archive {
+                        if archive {
+                            return Err(format!("{} is already archived", fresh.id()));
+                        }
+                        return Err(format!("{} is not archived", fresh.id()));
+                    }
+                    index_preflight.check_ticket_duplicates(&self.config.prefix, number, src)?;
                 }
-                check_index_ticket_duplicates(&index, &self.config.prefix, number, src)?;
             }
 
             let selected: Vec<&str> = spec
@@ -404,24 +439,6 @@ impl<'a> TaskStore<'a> {
                 ));
             }
             (Some(wt), cleaned)
-        } else {
-            let prospective_records =
-                prospective_worktree_config(self.opened, self.env, "tasks", Some(BRANCH))?;
-            let prospective_index = self
-                .opened
-                .repo
-                .index_from_tree(&base_tree)
-                .map_err(|e| format!("read prospective tasks tree index: {e}"))?;
-            let cleaned = validate_mutation_filters(
-                &self.opened.repo,
-                &prospective_records,
-                &prospective_index,
-                AttrSource::IdMapping,
-                &spec.upserts,
-                &spec.deletes,
-                &spec.moves,
-            )?;
-            (None, cleaned)
         };
 
         // 7. Build tree edits (writing blobs only after all preflight checks pass).
@@ -577,28 +594,98 @@ impl<'a> TaskStore<'a> {
     }
 }
 
-pub(super) fn preflight_tree_parents(
-    opened: &OpenedRepository,
-    base_tree: gix::ObjectId,
-    rel: &str,
-) -> Result<(), String> {
-    let parts: Vec<&str> = rel.split('/').collect();
-    if parts.len() <= 1 {
-        return Ok(());
-    }
-    let mut prefix = String::new();
-    for &part in &parts[..parts.len() - 1] {
-        if !prefix.is_empty() {
-            prefix.push('/');
+pub(super) struct TreeLookupCache<'a> {
+    opened: &'a OpenedRepository,
+    trees: HashMap<gix::ObjectId, HashMap<Vec<u8>, (u32, gix::ObjectId)>>,
+}
+
+impl<'a> TreeLookupCache<'a> {
+    pub(super) fn new(opened: &'a OpenedRepository) -> Self {
+        Self {
+            opened,
+            trees: HashMap::new(),
         }
-        prefix.push_str(part);
-        if let Some((mode, _)) = lookup_entry_in_tree(opened, base_tree, &prefix)? {
-            if mode != 0o040000 {
-                return Err(format!("directory is obstructed in tasks: {prefix}"));
+    }
+
+    fn tree_entries(
+        &mut self,
+        tree_id: gix::ObjectId,
+    ) -> Result<&HashMap<Vec<u8>, (u32, gix::ObjectId)>, String> {
+        if !self.trees.contains_key(&tree_id) {
+            let hash_kind = self.opened.repo.object_hash();
+            let obj = self
+                .opened
+                .repo
+                .find_object(tree_id)
+                .map_err(|e| format!("read tree {tree_id}: {e}"))?;
+            let mut entries = HashMap::new();
+            for e in TreeRefIter::from_bytes(&obj.data, hash_kind) {
+                let e = e.map_err(|err| format!("parse tree: {err}"))?;
+                entries.insert(
+                    e.filename.as_bytes().to_vec(),
+                    (e.mode.value() as u32, e.oid.to_owned()),
+                );
+            }
+            self.trees.insert(tree_id, entries);
+        }
+        Ok(&self.trees[&tree_id])
+    }
+
+    pub(super) fn lookup(
+        &mut self,
+        root_tree: gix::ObjectId,
+        rel_path: &str,
+    ) -> Result<Option<(u32, gix::ObjectId)>, String> {
+        let mut tree_id = root_tree;
+        let mut parts = rel_path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            let is_last = parts.peek().is_none();
+            let entries = self.tree_entries(tree_id)?;
+            match entries.get(part.as_bytes()).copied() {
+                Some((mode, oid)) => {
+                    if is_last {
+                        return Ok(Some((mode, oid)));
+                    } else if mode == 0o040000 {
+                        tree_id = oid;
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                None => return Ok(None),
             }
         }
+        Ok(None)
     }
-    Ok(())
+
+    pub(super) fn preflight_parents(
+        &mut self,
+        base_tree: gix::ObjectId,
+        rel: &str,
+    ) -> Result<(), String> {
+        let mut tree_id = base_tree;
+        let mut parts = rel.split('/').peekable();
+        let mut prefix = String::new();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_none() {
+                break;
+            }
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            let entries = self.tree_entries(tree_id)?;
+            match entries.get(part.as_bytes()).copied() {
+                Some((mode, oid)) => {
+                    if mode != 0o040000 {
+                        return Err(format!("directory is obstructed in tasks: {prefix}"));
+                    }
+                    tree_id = oid;
+                }
+                None => return Ok(()),
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn preflight_worktree_parents(root: &Path, rel: &str) -> Result<(), String> {
@@ -646,62 +733,87 @@ fn ensure_worktree_parent_dirs(root: &Path, rel: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn find_index_obstruction(
-    index: &gix::index::State,
-    rel: &str,
-    reject_exact: bool,
-) -> Option<String> {
-    let mut ancestors: Vec<String> = Vec::new();
-    let parts: Vec<&str> = rel.split('/').collect();
-    if parts.len() > 1 {
-        let mut prefix = String::new();
-        for &part in &parts[..parts.len() - 1] {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(part);
-            ancestors.push(prefix.clone());
-        }
-    }
-    let child_prefix = format!("{rel}/");
-    for entry in index.entries() {
-        let p = entry.path(index).to_str_lossy();
-        if reject_exact && p == rel {
-            return Some(p.into_owned());
-        }
-        if p.starts_with(&child_prefix) {
-            return Some(p.into_owned());
-        }
-        if ancestors.iter().any(|a| a == p.as_ref()) {
-            return Some(p.into_owned());
-        }
-    }
-    None
+struct IndexPreflight<'a> {
+    paths: HashSet<Cow<'a, str>>,
+    dir_children: HashMap<Cow<'a, str>, Cow<'a, str>>,
+    ticket_paths: HashMap<usize, Vec<Cow<'a, str>>>,
 }
 
-fn check_index_ticket_duplicates(
-    index: &gix::index::State,
-    prefix: &str,
-    number: usize,
-    expected_source: &str,
-) -> Result<(), String> {
-    for entry in index.entries() {
-        let p = entry.path(index).to_str_lossy();
-        let base = p.rsplit('/').next().unwrap_or(&p);
-        if let Some((pref, n, _)) = parse_ticket_base(base) {
-            if pref == prefix
-                && n == number
-                && in_ticket_location(&p, n)
-                && p.as_ref() != expected_source
-            {
-                return Err(format!(
-                    "ambiguous {}: duplicate path in the task index: {p}",
-                    format_id(prefix, number)
-                ));
+impl<'a> IndexPreflight<'a> {
+    fn build(index: &'a gix::index::State, ticket_prefix: Option<&str>) -> Self {
+        let entries = index.entries();
+        let mut paths = HashSet::with_capacity(entries.len());
+        let mut dir_children: HashMap<Cow<'a, str>, Cow<'a, str>> = HashMap::new();
+        let mut ticket_paths: HashMap<usize, Vec<Cow<'a, str>>> = HashMap::new();
+
+        for entry in entries {
+            let p = entry.path(index).to_str_lossy();
+            for (slash_idx, _) in p.match_indices('/') {
+                let prefix_str = &p[..slash_idx];
+                if !dir_children.contains_key(prefix_str) {
+                    let prefix_key = match &p {
+                        Cow::Borrowed(s) => Cow::Borrowed(&s[..slash_idx]),
+                        Cow::Owned(s) => Cow::Owned(s[..slash_idx].to_owned()),
+                    };
+                    dir_children.insert(prefix_key, p.clone());
+                }
             }
+            if let Some(prefix) = ticket_prefix {
+                let base = p.rsplit('/').next().unwrap_or(p.as_ref());
+                if let Some((pref, digits, _)) = parse_ticket_base_raw(base) {
+                    if pref == prefix {
+                        if let Ok(n) = parse_decimal_number(digits) {
+                            if in_ticket_location(p.as_ref(), n) {
+                                ticket_paths.entry(n).or_default().push(p.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            paths.insert(p);
+        }
+
+        Self {
+            paths,
+            dir_children,
+            ticket_paths,
         }
     }
-    Ok(())
+
+    fn find_obstruction(&self, rel: &str, reject_exact: bool) -> Option<String> {
+        if reject_exact && self.paths.contains(rel) {
+            return Some(rel.to_owned());
+        }
+        if let Some(child) = self.dir_children.get(rel) {
+            return Some(child.clone().into_owned());
+        }
+        for (slash_idx, _) in rel.match_indices('/') {
+            let ancestor = &rel[..slash_idx];
+            if self.paths.contains(ancestor) {
+                return Some(ancestor.to_owned());
+            }
+        }
+        None
+    }
+
+    fn check_ticket_duplicates(
+        &self,
+        prefix: &str,
+        number: usize,
+        expected_source: &str,
+    ) -> Result<(), String> {
+        if let Some(paths) = self.ticket_paths.get(&number) {
+            for p in paths {
+                if p.as_ref() != expected_source {
+                    return Err(format!(
+                        "ambiguous {}: duplicate path in the task index: {p}",
+                        format_id(prefix, number)
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn validate_mutation_filters(
@@ -1029,41 +1141,6 @@ pub(super) fn create_tasks_commit(
         .map(|id| id.detach())
 }
 
-pub(super) fn lookup_entry_in_tree(
-    opened: &OpenedRepository,
-    mut tree_id: gix::ObjectId,
-    rel_path: &str,
-) -> Result<Option<(u32, gix::ObjectId)>, String> {
-    let hash_kind = opened.repo.object_hash();
-    let parts: Vec<&str> = rel_path.split('/').collect();
-    for (idx, &part) in parts.iter().enumerate() {
-        let is_last = idx + 1 == parts.len();
-        let obj = opened
-            .repo
-            .find_object(tree_id)
-            .map_err(|e| format!("read tree {tree_id}: {e}"))?;
-        let mut found = None;
-        for e in TreeRefIter::from_bytes(&obj.data, hash_kind) {
-            let e = e.map_err(|err| format!("parse tree: {err}"))?;
-            if e.filename == part.as_bytes().as_bstr() {
-                if is_last {
-                    return Ok(Some((e.mode.value() as u32, e.oid.to_owned())));
-                } else if e.mode.is_tree() {
-                    found = Some(e.oid.to_owned());
-                    break;
-                } else {
-                    return Ok(None);
-                }
-            }
-        }
-        match found {
-            Some(next) => tree_id = next,
-            None => return Ok(None),
-        }
-    }
-    Ok(None)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1218,5 +1295,400 @@ mod tests {
         let outside_meta = fs::symlink_metadata(&outside).unwrap();
         assert_eq!(outside_meta.permissions().mode() & 0o777, 0o600);
         assert_eq!(fs::read(&outside).unwrap(), b"secret\n");
+    }
+
+    fn init_test_repo(tmp: &TempDir) -> (PathBuf, DiscoveryEnv, SignatureEnv) {
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        fs::write(repo_dir.join("README.md"), b"hi\n").unwrap();
+        run_git(&repo_dir, &["add", "README.md"]);
+        run_git(&repo_dir, &["commit", "-m", "init"]);
+
+        let env = DiscoveryEnv {
+            home: Some(tmp.path().to_path_buf()),
+            ..DiscoveryEnv::default()
+        };
+        let sig_env = SignatureEnv {
+            author_name: Some("Test".to_string()),
+            author_email: Some("test@example.com".to_string()),
+            committer_name: Some("Test".to_string()),
+            committer_email: Some("test@example.com".to_string()),
+            ..SignatureEnv::default()
+        };
+        (repo_dir, env, sig_env)
+    }
+
+    #[test]
+    fn tree_lookup_cache_deduplicates_tree_decodes_and_detects_parent_obstructions() {
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, env, sig_env) = init_test_repo(&tmp);
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "CACHE", None, &sig_env, false).unwrap();
+
+        let body1 = b"# CACHE-1: One\n\nStatus: open\n";
+        let body2 = b"# CACHE-2: Two\n\nStatus: open\n";
+        let body1005 = b"# CACHE-1005: Thousand Five\n\nStatus: open\n";
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![
+                        UpsertItem {
+                            path: "CACHE-1 One.md",
+                            bytes: body1,
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                        UpsertItem {
+                            path: "archive/0/CACHE-2 Two.md",
+                            bytes: body2,
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                        UpsertItem {
+                            path: "archive/1000/CACHE-1005 Thousand Five.md",
+                            bytes: body1005,
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                        UpsertItem {
+                            path: "blocked",
+                            bytes: b"not a dir\n",
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                    ],
+                    deletes: Vec::new(),
+                    message: "seed tree",
+                    require_exact_head: false,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+
+        let head_tree = opened
+            .repo
+            .find_commit(store.head_id)
+            .unwrap()
+            .tree_id()
+            .unwrap()
+            .detach();
+        let mut cache = TreeLookupCache::new(&opened);
+
+        assert!(cache.lookup(head_tree, "CACHE-1 One.md").unwrap().is_some());
+        assert_eq!(cache.trees.len(), 1);
+        assert!(
+            cache
+                .lookup(head_tree, "archive/0/CACHE-2 Two.md")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(cache.trees.len(), 3); // root, archive, archive/0
+        assert!(
+            cache
+                .lookup(head_tree, "archive/1000/CACHE-1005 Thousand Five.md")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(cache.trees.len(), 4); // + archive/1000
+        // Repeated lookups reuse cached decoded trees.
+        assert!(
+            cache
+                .lookup(head_tree, "archive/0/CACHE-2 Two.md")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            cache
+                .lookup(head_tree, "blocked/child.md")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup(head_tree, "missing/child.md")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(cache.trees.len(), 4);
+
+        cache
+            .preflight_parents(head_tree, "archive/0/CACHE-3 Three.md")
+            .unwrap();
+        cache
+            .preflight_parents(head_tree, "missing/sub/file.md")
+            .unwrap();
+        let err = cache
+            .preflight_parents(head_tree, "blocked/child.md")
+            .unwrap_err();
+        assert_eq!(err, "directory is obstructed in tasks: blocked");
+    }
+
+    #[test]
+    fn index_preflight_detects_exact_child_ancestor_obstructions_and_ticket_duplicates() {
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, env, sig_env) = init_test_repo(&tmp);
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "IDX", None, &sig_env, true).unwrap();
+
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![
+                        UpsertItem {
+                            path: "IDX-1 Alpha.md",
+                            bytes: b"# IDX-1: Alpha\n\nStatus: open\n",
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                        UpsertItem {
+                            path: "archive/0/IDX-1 Alpha.md",
+                            bytes: b"# IDX-1: Alpha\n\nStatus: open\n",
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                        UpsertItem {
+                            path: "archive/0/IDX-2 Beta.md",
+                            bytes: b"# IDX-2: Beta\n\nStatus: open\n",
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                        UpsertItem {
+                            path: "dir/sub/file.md",
+                            bytes: b"hello\n",
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                        UpsertItem {
+                            path: "other/IDX-3 Ignored.md",
+                            bytes: b"# IDX-3: Ignored\n\nStatus: open\n",
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                    ],
+                    deletes: Vec::new(),
+                    message: "seed index",
+                    require_exact_head: false,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+
+        let wt = open_fail_closed(&store.worktree_path, &env, &OpenHooks::default()).unwrap();
+        let index = wt.repo.open_index().unwrap();
+        let preflight = IndexPreflight::build(&index, Some("IDX"));
+
+        // Exact obstruction.
+        assert_eq!(
+            preflight
+                .find_obstruction("IDX-1 Alpha.md", true)
+                .as_deref(),
+            Some("IDX-1 Alpha.md")
+        );
+        assert_eq!(preflight.find_obstruction("IDX-1 Alpha.md", false), None);
+
+        // Child obstruction (rel is a directory prefix of an index entry).
+        assert_eq!(
+            preflight.find_obstruction("dir", false).as_deref(),
+            Some("dir/sub/file.md")
+        );
+        assert_eq!(
+            preflight.find_obstruction("dir/sub", true).as_deref(),
+            Some("dir/sub/file.md")
+        );
+
+        // Ancestor obstruction (an index entry is an ancestor of rel).
+        assert_eq!(
+            preflight
+                .find_obstruction("IDX-1 Alpha.md/nested", false)
+                .as_deref(),
+            Some("IDX-1 Alpha.md")
+        );
+        assert_eq!(
+            preflight
+                .find_obstruction("dir/sub/file.md/deep", true)
+                .as_deref(),
+            Some("dir/sub/file.md")
+        );
+
+        // Unobstructed sibling.
+        assert_eq!(
+            preflight.find_obstruction("archive/0/IDX-3 Gamma.md", true),
+            None
+        );
+
+        // Ticket duplicates.
+        let dup_err = preflight
+            .check_ticket_duplicates("IDX", 1, "IDX-1 Alpha.md")
+            .unwrap_err();
+        assert_eq!(
+            dup_err,
+            "ambiguous IDX-1: duplicate path in the task index: archive/0/IDX-1 Alpha.md"
+        );
+        preflight
+            .check_ticket_duplicates("IDX", 2, "archive/0/IDX-2 Beta.md")
+            .unwrap();
+        // Out-of-location path `other/IDX-3 Ignored.md` does not count as a ticket duplicate.
+        preflight
+            .check_ticket_duplicates("IDX", 3, "IDX-3 Real.md")
+            .unwrap();
+    }
+
+    #[test]
+    fn prospective_commit_reuses_step5_cleaned_blobs_without_bootstrapping_checkout() {
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, env, sig_env) = init_test_repo(&tmp);
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "PROSP", None, &sig_env, false).unwrap();
+        assert!(!store.checked_out);
+        assert!(!store.worktree_path.exists());
+
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![UpsertItem {
+                        path: ".gitattributes",
+                        bytes: b"*.md text eol=lf\n",
+                        mode: 0o100644,
+                        blob_id: None,
+                        create_only: true,
+                    }],
+                    deletes: Vec::new(),
+                    message: "add attributes",
+                    require_exact_head: false,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+        assert!(!store.checked_out);
+        assert!(!store.worktree_path.exists());
+
+        let crlf_body = b"# PROSP-1: Cleaned\r\n\r\nStatus: open\r\n";
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![UpsertItem {
+                        path: "PROSP-1 Cleaned.md",
+                        bytes: crlf_body,
+                        mode: 0o100644,
+                        blob_id: None,
+                        create_only: true,
+                    }],
+                    deletes: Vec::new(),
+                    message: "add crlf task",
+                    require_exact_head: false,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+
+        assert!(!store.checked_out);
+        assert!(!store.worktree_path.exists());
+
+        let head_tree = opened
+            .repo
+            .find_commit(store.head_id)
+            .unwrap()
+            .tree_id()
+            .unwrap()
+            .detach();
+        let mut cache = TreeLookupCache::new(&opened);
+        let (_, blob_id) = cache
+            .lookup(head_tree, "PROSP-1 Cleaned.md")
+            .unwrap()
+            .expect("committed task blob");
+        let blob = opened.repo.find_blob(blob_id).unwrap().detach().data;
+        assert_eq!(blob, b"# PROSP-1: Cleaned\n\nStatus: open\n");
+    }
+
+    #[test]
+    fn bulk_archive_plan_and_move_round_trip_across_multiple_buckets() {
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, env, sig_env) = init_test_repo(&tmp);
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "BULK", None, &sig_env, true).unwrap();
+
+        let all_nums: Vec<usize> = (1..=150).chain(1001..=1050).chain(2001..=2050).collect();
+        let count = all_nums.len();
+        let files: Vec<(String, Vec<u8>)> = all_nums
+            .iter()
+            .map(|&n| {
+                let rel = format!("BULK-{n} Task {n}.md");
+                let body = format!("# BULK-{n}: Task {n}\n\nStatus: done\n").into_bytes();
+                (rel, body)
+            })
+            .collect();
+        let upserts: Vec<UpsertItem<'_>> = files
+            .iter()
+            .map(|(p, b)| UpsertItem {
+                path: p.as_str(),
+                bytes: b.as_slice(),
+                mode: 0o100644,
+                blob_id: None,
+                create_only: true,
+            })
+            .collect();
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts,
+                    deletes: Vec::new(),
+                    message: "seed 250 tasks",
+                    require_exact_head: false,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+
+        let candidates = store.scan_archive_candidates().unwrap();
+        assert_eq!(candidates.len(), count);
+        let plan = store.plan_archive(&candidates, &HashMap::new()).unwrap();
+        assert_eq!(plan.tickets.len(), count);
+
+        let archived = store.archive_planned_tasks(&plan, &sig_env).unwrap();
+        assert_eq!(archived.len(), count);
+        assert!(archived.iter().all(|t| t.archived));
+        assert!(store.worktree_path.join("archive/0").is_dir());
+        assert!(store.worktree_path.join("archive/1000").is_dir());
+        assert!(store.worktree_path.join("archive/2000").is_dir());
+        assert!(store.scan(false, false).unwrap().is_empty());
+        assert_eq!(store.scan(true, false).unwrap().len(), count);
+        assert_eq!(
+            run_git(&store.worktree_path, &["status", "--porcelain"]).trim(),
+            ""
+        );
+
+        let unarchived = store.move_tasks(&all_nums, false, &sig_env).unwrap();
+        assert_eq!(unarchived.len(), count);
+        assert!(unarchived.iter().all(|t| !t.archived));
+        assert_eq!(store.scan(false, false).unwrap().len(), count);
+        assert_eq!(
+            run_git(&store.worktree_path, &["status", "--porcelain"]).trim(),
+            ""
+        );
     }
 }

@@ -5,7 +5,8 @@ use crate::inspect::{reference_exact, tree_at};
 use crate::state::StateLock;
 use crate::transactions::SignatureEnv;
 
-use super::commit::{CommitSpec, UpsertItem, lookup_entry_in_tree};
+use super::commit::{CommitSpec, TreeLookupCache, UpsertItem};
+use super::scan::BatchTicketReader;
 use super::{
     BRANCH, Task, TaskStore, archive_bucket, format_id, metadata_lock_path, parse_ticket_base,
 };
@@ -63,16 +64,18 @@ impl<'a> TaskStore<'a> {
             .tree_id()
             .map_err(|e| format!("read tasks tree: {e}"))?
             .detach();
+        let mut tree_cache = TreeLookupCache::new(self.opened);
+        let mut reader = BatchTicketReader::new(self, selected.iter().map(|t| t.number));
         let mut tickets = Vec::with_capacity(selected.len());
         for task in selected {
             let rel = self.relative_path(task);
-            let Some(entry) = lookup_entry_in_tree(self.opened, head_tree, &rel)? else {
+            let Some(entry) = tree_cache.lookup(head_tree, &rel)? else {
                 return Err(format!(
                     "{}: cannot preview an uncommitted or missing archive source",
                     task.id()
                 ));
             };
-            let current = self.read(task.number)?;
+            let current = reader.read(task.number)?;
             if current.archived {
                 return Err(format!("{} is already archived", task.id()));
             }
@@ -125,10 +128,12 @@ impl<'a> TaskStore<'a> {
             .map_err(|e| format!("read tasks tree: {e}"))?
             .detach();
 
+        let mut tree_cache = TreeLookupCache::new(self.opened);
+        let mut reader = BatchTicketReader::new(self, plan.tickets.iter().map(|p| p.task.number));
         let mut selected = Vec::with_capacity(plan.tickets.len());
         let mut need_history = Vec::new();
         for planned in &plan.tickets {
-            let current = self.read(planned.task.number)?;
+            let current = reader.read(planned.task.number)?;
             if current.archived
                 || current.path != planned.task.path
                 || current.content != planned.task.content
@@ -139,7 +144,7 @@ impl<'a> TaskStore<'a> {
                 ));
             }
             let rel = self.relative_path(&current);
-            let entry = lookup_entry_in_tree(self.opened, cur_tree, &rel)?;
+            let entry = tree_cache.lookup(cur_tree, &rel)?;
             if entry != Some(planned.entry) {
                 return Err(format!(
                     "{} changed since archive selection; retry",
@@ -197,9 +202,10 @@ impl<'a> TaskStore<'a> {
             .ok_or_else(|| "refs/heads/tasks is symbolic".to_string())?;
         self.head_id = cur_head;
 
+        let mut reader = BatchTicketReader::new(self, numbers.iter().copied());
         let mut selected = Vec::with_capacity(numbers.len());
         for &n in numbers {
-            let t = self.read(n)?;
+            let t = reader.read(n)?;
             if archive && t.archived {
                 return Err(format!("{} is already archived", t.id()));
             }

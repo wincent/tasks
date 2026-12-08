@@ -12,8 +12,7 @@ use crate::state::StateLock;
 use crate::transactions::SignatureEnv;
 
 use super::commit::{
-    CommitSpec, UpsertItem, preflight_tree_parents, preflight_worktree_parents,
-    validate_mutation_filters,
+    CommitSpec, TreeLookupCache, UpsertItem, preflight_worktree_parents, validate_mutation_filters,
 };
 use super::{BRANCH, Task, TaskStore, metadata_lock_path, valid_artifact_name};
 
@@ -135,9 +134,11 @@ impl<'a> TaskStore<'a> {
             .tree_id()
             .map_err(|e| format!("read tasks tree: {e}"))?
             .detach();
+        let mut tree_cache = TreeLookupCache::new(self.opened);
         for rel in &stored_paths {
-            preflight_tree_parents(self.opened, base_tree, rel)?;
+            tree_cache.preflight_parents(base_tree, rel)?;
         }
+        drop(tree_cache);
         let upsert_items: Vec<UpsertItem<'_>> = stored_paths
             .iter()
             .zip(files.iter())
