@@ -42,7 +42,10 @@ pub fn find_executable_in_path(
         }
         let candidate = dir.join(name);
         if let Ok(meta) = fs::metadata(&candidate) {
-            if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
+            if meta.is_file()
+                && (meta.permissions().mode() & 0o111 != 0)
+                && sys::is_executable_access(&candidate)
+            {
                 return Some(candidate);
             }
         }

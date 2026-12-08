@@ -530,9 +530,14 @@ fn publish_merge(
                     "verify incoming commit signature: merge.verifySignatures is enabled, but {id} ({source_tip}) is not signed"
                 ))
             })?;
-        verify_merge_signature(&sig_policy, &payload_bytes, &sig_bytes, crypto_dir, None).map_err(
-            |e| PublishMergeError::Other(format!("verify incoming commit signature: {e}")),
-        )?;
+        verify_merge_signature(
+            &sig_policy,
+            &payload_bytes,
+            &sig_bytes,
+            crypto_dir,
+            Some(&mut *err),
+        )
+        .map_err(|e| PublishMergeError::Other(format!("verify incoming commit signature: {e}")))?;
     }
 
     let merged = if ff {

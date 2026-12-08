@@ -369,6 +369,14 @@ pub fn launch_pi_with_detached(
         release_on_drop: true,
     };
 
+    // Re-open fresh metadata from `refs/heads/tasks` after acquiring the task
+    // lock so concurrent commits or multi-task launches do not act on a stale
+    // `TaskStore` snapshot.
+    let fresh_store = TaskStore::open(opened, env)?;
+    store.head_id = fresh_store.head_id;
+    store.config = fresh_store.config;
+    store.checked_out = fresh_store.checked_out;
+
     // Read and validate the task BEFORE checking `pi` on PATH (matching Go launch.go).
     let task = store.read_working(number)?;
     let original_status = task.status.clone();

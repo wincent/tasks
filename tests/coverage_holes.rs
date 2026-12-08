@@ -783,3 +783,118 @@ fn test_critical_fixes_diverged_signed_merge_uncommitted_filter_cleanup_toctou_x
     assert_eq!(rec1.session_file, rec2.session_file);
     assert_eq!(rec1.session_id, rec2.session_id);
 }
+
+#[test]
+fn publish_merge_emits_missing_ssh_revocation_file_warning_to_stderr() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("README.md"), "# Demo\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    TaskStore::init(&opened, &env, "SIG", None, &test_sig_env(), true).unwrap();
+    drop(opened);
+
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &["create", "Signed task", "--body", "Details"],
+        false,
+    );
+    assert_eq!(code, 0, "{err}");
+
+    run_git(&repo_dir, &["branch", "task/sig-1", "main"]);
+    let wt_dir = tmp.path().join("wt-sig-1");
+    run_git(
+        &repo_dir,
+        &["worktree", "add", wt_dir.to_str().unwrap(), "task/sig-1"],
+    );
+    fs::write(wt_dir.join("signed.txt"), "signed work\n").unwrap();
+    run_git(&wt_dir, &["add", "signed.txt"]);
+    run_git(&wt_dir, &["commit", "-m", "unsigned placeholder"]);
+
+    // Replace tip of task/sig-1 with a commit carrying SSH signature armor.
+    let signed_tip = {
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let cur_id = tasks::inspect::reference_exact(&opened, "refs/heads/task/sig-1")
+            .unwrap()
+            .id
+            .unwrap();
+        let commit = opened.repo.find_commit(cur_id).unwrap();
+        let tree_id = commit.tree_id().unwrap().detach();
+        let parent_id = commit.parent_ids().next().unwrap().detach();
+        let actor = tasks::worktrees::ActorSignature {
+            name: "Tester".into(),
+            email: "tester@example.invalid".into(),
+            unix_seconds: 1_717_245_000,
+            offset_minutes: 0,
+        };
+        let payload = tasks::transactions::commit_buffer(
+            &opened,
+            tree_id,
+            &[parent_id],
+            &actor,
+            &actor,
+            "signed task commit\n",
+        )
+        .unwrap();
+        let sig = b"-----BEGIN SSH SIGNATURE-----\n\nQUJDRA==\n-----END SSH SIGNATURE-----\n";
+        tasks::transactions::write_signed_commit(&opened, &payload, sig).unwrap()
+    };
+    run_git(&wt_dir, &["reset", "--hard", &signed_tip.to_string()]);
+
+    let allowed = tmp.path().join("allowed_signers");
+    fs::write(&allowed, "alice@example.invalid ssh-ed25519 AAAA\n").unwrap();
+    let fake_ssh = tmp.path().join("fake-ssh-verify.sh");
+    fs::write(
+        &fake_ssh,
+        r#"#!/bin/sh
+if [ "$2" = "find-principals" ]; then
+    echo 'alice@example.invalid'
+    exit 0
+fi
+cat >/dev/null
+echo 'Good "git" signature for alice@example.invalid with ED25519 key SHA256:abc'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let missing_revocation = tmp.path().join("missing_revocations");
+    run_git(&repo_dir, &["config", "merge.verifySignatures", "true"]);
+    run_git(&repo_dir, &["config", "gpg.format", "ssh"]);
+    run_git(
+        &repo_dir,
+        &["config", "gpg.ssh.program", fake_ssh.to_str().unwrap()],
+    );
+    run_git(
+        &repo_dir,
+        &[
+            "config",
+            "gpg.ssh.allowedSignersFile",
+            allowed.to_str().unwrap(),
+        ],
+    );
+    run_git(
+        &repo_dir,
+        &[
+            "config",
+            "gpg.ssh.revocationFile",
+            missing_revocation.to_str().unwrap(),
+        ],
+    );
+
+    let (code, _, err) = invoke_cli(&repo_dir, &["merge", "1"], false);
+    assert_eq!(code, 0, "merge failed: {err}");
+    assert!(
+        err.contains("warning: ssh signing revocation file configured but not found:"),
+        "expected missing SSH revocation file warning on stderr, got: {err:?}"
+    );
+    assert!(
+        err.contains("missing_revocations"),
+        "expected configured revocation path in stderr warning, got: {err:?}"
+    );
+}

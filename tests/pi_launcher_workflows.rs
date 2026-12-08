@@ -10,11 +10,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{ProcessGroupGuard, PtyOptions, PtySize, open_pty, pid_alive, pty_stdio_all};
+use common::{ProcessGroupGuard, PtyOptions, PtySize, is_root, open_pty, pid_alive, pty_stdio_all};
 
+use tasks::cli::workflow::{WorkflowError, find_executable_in_path, launch_pi_with_detached};
+use tasks::config::UserConfig;
 use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
 use tasks::state::{StateLock, repo_state_dir};
 use tasks::store::TaskStore;
+use tasks::terminal::Presentation;
+use tasks::transactions::SignatureEnv;
 use tempfile::TempDir;
 
 const TASKS_BIN: &str = env!("CARGO_BIN_EXE_tasks");
@@ -1184,4 +1188,186 @@ fn test_cmd_go_topic_validation_rejects_reserved_and_invalid_with_background() {
         "failed `tasks go` must not commit tasks: {list_out}"
     );
     assert!(!marker.exists(), "mock pi should not have been invoked");
+}
+
+#[test]
+fn test_launch_pi_refreshes_stale_store_snapshot_after_task_lock() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("README.md"), "# Demo\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "initial"]);
+
+    let d_env = clean_env(tmp.path());
+    let sig_env = SignatureEnv {
+        fallback_unix_secs: 1_717_245_000,
+        author_name: Some("Tester".into()),
+        author_email: Some("tester@example.invalid".into()),
+        committer_name: Some("Tester".into()),
+        committer_email: Some("tester@example.invalid".into()),
+        ..Default::default()
+    };
+
+    let opened = open_fail_closed(&repo_dir, &d_env, &OpenHooks::default()).unwrap();
+    // Initialize WITHOUT checking out `tasks/` so `checked_out == false`.
+    let mut init_store = TaskStore::init(&opened, &d_env, "REF", None, &sig_env, false).unwrap();
+    init_store
+        .create_task("First task", None, "Details 1", &sig_env, false)
+        .unwrap();
+    init_store
+        .create_task("Second task", None, "Details 2", &sig_env, false)
+        .unwrap();
+
+    // Capture two stale snapshots BEFORE concurrent mutations to `refs/heads/tasks`
+    // and `tasks/` checkout.
+    let mut stale_store_1 = TaskStore::open(&opened, &d_env).unwrap();
+    let mut stale_store_2 = TaskStore::open(&opened, &d_env).unwrap();
+    let stale_head = stale_store_1.head_id;
+    assert_eq!(stale_store_1.config.default_target_branch, "main");
+    assert!(!stale_store_1.checked_out);
+
+    // Concurrently advance `refs/heads/tasks`:
+    // 1. Update `.tasks.yml` to change `default_target_branch` to `develop`.
+    // 2. Archive REF-1 by moving it into its archive bucket so `read_working(1)` rejects it.
+    // 3. Bootstrap the `tasks/` worktree so `checked_out` flips from `false` to `true`.
+    let mut fresh = TaskStore::open(&opened, &d_env).unwrap();
+    let t1 = fresh.read_working(1).unwrap();
+    let t1_rel = fresh.relative_path(&t1);
+    let t1_archived_rel = format!("{}/{t1_rel}", tasks::store::archive_bucket(1));
+    fresh
+        .commit_changes(
+            &[
+                (
+                    ".tasks.yml",
+                    b"prefix: REF\ndefault_target_branch: develop\n",
+                ),
+                (&t1_archived_rel, t1.content.as_bytes()),
+            ],
+            &[&t1_rel],
+            "chore: archive REF-1 and update default target branch",
+            &sig_env,
+        )
+        .unwrap();
+    fresh
+        .create_task("Third task", None, "Details 3", &sig_env, true)
+        .unwrap();
+    let latest_head = fresh.head_id;
+    assert_ne!(latest_head, stale_head);
+    assert!(fresh.checked_out);
+
+    // Dirty REF-2 inside the newly checked-out `tasks/` worktree.
+    let t2_file = fresh.worktree_path.join("REF-2 Second task.md");
+    fs::write(
+        &t2_file,
+        "# REF-2: Second task\n\nStatus: open\n\n## Description\n\nUncommitted edit\n",
+    )
+    .unwrap();
+
+    // 1. Launching REF-1 through `stale_store_1` must refresh `head_id`, `config`,
+    //    and `checked_out` after acquiring `task_lock`, observing that REF-1 is now
+    //    archived BEFORE touching `PATH` or spawning `pi`.
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let res1 = launch_pi_with_detached(
+        &opened,
+        &d_env,
+        &mut stale_store_1,
+        &UserConfig::default(),
+        1,
+        false,
+        None,
+        None,
+        None,
+        true,
+        &sig_env,
+        &mut out,
+        &mut err,
+        Presentation::default(),
+        Presentation::default(),
+        None,
+        None,
+    );
+    match res1 {
+        Err(WorkflowError::Message(msg)) => {
+            assert!(
+                msg.contains("REF-1 is archived"),
+                "expected archived error from refreshed TaskStore, got: {msg:?}"
+            );
+        }
+        other => panic!("expected archived error for REF-1, got: {other:?}"),
+    }
+    assert_eq!(stale_store_1.head_id, latest_head);
+    assert_eq!(stale_store_1.config.default_target_branch, "develop");
+    assert!(stale_store_1.checked_out);
+
+    // 2. Launching REF-2 through `stale_store_2` (which had `checked_out == false`)
+    //    must refresh `checked_out` to `true` and reject the dirty ticket file in
+    //    `tasks/` via `require_clean` BEFORE checking `pi` on `PATH`.
+    let res2 = launch_pi_with_detached(
+        &opened,
+        &d_env,
+        &mut stale_store_2,
+        &UserConfig::default(),
+        2,
+        false,
+        None,
+        None,
+        None,
+        true,
+        &sig_env,
+        &mut out,
+        &mut err,
+        Presentation::default(),
+        Presentation::default(),
+        None,
+        None,
+    );
+    match res2 {
+        Err(WorkflowError::Message(msg)) => {
+            assert!(
+                msg.contains("uncommitted changes"),
+                "expected uncommitted-changes refusal from refreshed checked_out=true, got: {msg:?}"
+            );
+        }
+        other => panic!("expected dirty-worktree refusal for REF-2, got: {other:?}"),
+    }
+    assert_eq!(stale_store_2.head_id, latest_head);
+    assert_eq!(stale_store_2.config.default_target_branch, "develop");
+    assert!(stale_store_2.checked_out);
+}
+
+#[test]
+fn test_find_executable_in_path_skips_inaccessible_executable_bits() {
+    let tmp = TempDir::new().unwrap();
+    let dir_masked = tmp.path().join("bin-masked");
+    let dir_valid = tmp.path().join("bin-valid");
+    fs::create_dir(&dir_masked).unwrap();
+    fs::create_dir(&dir_valid).unwrap();
+
+    // A regular file with mode 0o601 has `mode & 0o111 != 0` (other execute bit),
+    // yet for the non-root owner `access(X_OK)` fails with EACCES.
+    let masked_pi = dir_masked.join("pi");
+    fs::write(&masked_pi, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&masked_pi, fs::Permissions::from_mode(0o601)).unwrap();
+
+    let valid_pi = dir_valid.join("pi");
+    write_executable(&valid_pi, "#!/bin/sh\nexit 0\n");
+
+    let path_both = std::env::join_paths([&dir_masked, &dir_valid]).unwrap();
+    let path_masked_only = std::env::join_paths([&dir_masked]).unwrap();
+
+    if !is_root() {
+        assert_eq!(
+            find_executable_in_path("pi", Some(&path_both), tmp.path()),
+            Some(valid_pi),
+            "inaccessible 0o601 file earlier in PATH must not mask valid executable later in PATH"
+        );
+        assert_eq!(
+            find_executable_in_path("pi", Some(&path_masked_only), tmp.path()),
+            None,
+            "inaccessible 0o601 file must not be treated as executable"
+        );
+    }
 }
