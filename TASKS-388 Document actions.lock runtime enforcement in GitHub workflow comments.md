@@ -1,6 +1,6 @@
 # TASKS-388: Document actions.lock runtime enforcement in GitHub workflow comments
 
-Status: active
+Status: merged
 
 ## Description
 
