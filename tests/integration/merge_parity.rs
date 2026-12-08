@@ -1076,3 +1076,90 @@ fn test_merge_failure_surfaces_secondary_session_and_blocked_status_errors() {
         "expected surfaced secondary commit_status_for_topic error, got:\n{err}"
     );
 }
+
+#[test]
+fn test_merge_hooks_scrub_ambient_git_env_vars() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_repo_with_tasks(&tmp);
+    let (code, _, err) = invoke(
+        &repo,
+        &home,
+        &["create", "Ambient env merge", "--body", "b"],
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let wt = add_task_worktree(&repo, &tmp, "wt-ambient", "task/mrg-1", "main");
+    fs::write(wt.join("task.txt"), "task\n").unwrap();
+    run_git(&wt, &["add", "task.txt"]);
+    run_git(&wt, &["commit", "-m", "task commit"]);
+
+    // Diverge main so 3-way merge runs `pre-merge-commit`, `prepare-commit-msg`,
+    // `commit-msg`, and `post-merge`.
+    fs::write(repo.join("main.txt"), "main\n").unwrap();
+    run_git(&repo, &["add", "main.txt"]);
+    run_git(&repo, &["commit", "-m", "main commit"]);
+
+    let post_merge_toplevel = home.join("post-merge-toplevel.txt");
+    let hooks_dir = home.join("hooks-ambient");
+    run_git(
+        &repo,
+        &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
+    );
+
+    let env_check = r#"for v in GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; do
+  if eval '[ -n "${'"$v"'+x}" ]'; then
+    echo "leaked $v" >&2
+    exit 1
+  fi
+done
+"#;
+
+    write_hook(
+        &hooks_dir,
+        "pre-merge-commit",
+        &format!(
+            "#!/bin/sh\nset -e\n{env_check}printf 'from-hook\\n' > hook-staged.txt\ngit add hook-staged.txt\n"
+        ),
+    );
+    write_hook(
+        &hooks_dir,
+        "post-merge",
+        &format!(
+            "#!/bin/sh\nset -e\n{env_check}git rev-parse --show-toplevel > '{}'\n",
+            post_merge_toplevel.display()
+        ),
+    );
+
+    let out = tasks_cmd(&repo, &home)
+        .env("GIT_DIR", "/nonexistent-git-dir")
+        .env("GIT_WORK_TREE", "/nonexistent-work-tree")
+        .env("GIT_COMMON_DIR", "/nonexistent-common-dir")
+        .env("GIT_INDEX_FILE", "/nonexistent-index")
+        .env("GIT_OBJECT_DIRECTORY", "/nonexistent-objects")
+        .env(
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "/nonexistent-alt-objects",
+        )
+        .args(["merge", "1"])
+        .output()
+        .expect("spawn tasks merge");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "tasks merge with ambient Git env vars failed:\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("post-merge failed"),
+        "post-merge must succeed with ambient Git env vars scrubbed:\nstderr={stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("hook-staged.txt")).unwrap(),
+        "from-hook\n"
+    );
+    let recorded = fs::read_to_string(&post_merge_toplevel).unwrap();
+    assert_eq!(
+        fs::canonicalize(recorded.trim()).unwrap(),
+        fs::canonicalize(&repo).unwrap()
+    );
+}

@@ -36,6 +36,15 @@ pub fn resolve_hooks_dir(
     }
 }
 
+const AMBIENT_GIT_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
 fn spawn_hook_streaming(
     cmd_args: &[String],
     workdir: &Path,
@@ -53,6 +62,9 @@ fn spawn_hook_streaming(
         .stdin(Stdio::null())
         .stdout(Stdio::from(write_pipe))
         .stderr(Stdio::from(write_pipe2));
+    for var in AMBIENT_GIT_ENV_VARS {
+        cmd.env_remove(var);
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -109,7 +121,10 @@ pub fn run_hook_if_present_streaming(
         }
         Err(e) => return Err(format!("inspect hook {}: {e}", hook.display())),
     };
-    if !meta.file_type().is_file() || (meta.permissions().mode() & 0o111 == 0) {
+    if !meta.file_type().is_file()
+        || (meta.permissions().mode() & 0o111 == 0)
+        || !crate::sys::is_executable_access(&hook)
+    {
         return Ok(());
     }
     let mut cmd_args = vec![hook.to_string_lossy().into_owned()];
