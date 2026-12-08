@@ -4,7 +4,9 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::common::{PtyOptions, PtySize, make_fifo, open_pty, pty_stdio_all, spawn_fifo_writer};
+use crate::common::{
+    PtyOptions, PtySize, is_root, make_fifo, open_pty, pty_stdio_all, spawn_fifo_writer,
+};
 use crate::fixtures::{
     CliOpts as BaseCliOpts, TASKS_BIN, clean_env, invoke_cli_with, isolated_cmd, run_git,
     run_git_stdin, tasks_cmd, test_sig_env,
@@ -942,6 +944,25 @@ fn test_run_hook_if_present_streaming_supports_symlinks_and_enoexec_sh_fallback(
         streamed.contains("boom") && err.contains("exit 7"),
         "streamed: {streamed:?}, err: {err}"
     );
+
+    // 5. Hook with execute bit set only for others (0o601) has `mode & 0o111 != 0`,
+    //    yet fails `access(X_OK)` for the non-root owner and must be skipped like Git
+    //    rather than failing with EACCES on spawn.
+    if !is_root() {
+        let marker_inaccessible = tmp.path().join("inaccessible-hook.out");
+        fs::write(
+            &hook_link,
+            format!("#!/bin/sh\ntouch '{}'\n", marker_inaccessible.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&hook_link, fs::Permissions::from_mode(0o601)).unwrap();
+        run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
+            .unwrap();
+        assert!(
+            !marker_inaccessible.exists(),
+            "inaccessible 0o601 hook must be skipped via access(X_OK)"
+        );
+    }
 }
 
 #[test]
