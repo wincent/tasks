@@ -1,6 +1,6 @@
 # TASKS-383: Consolidate safe integration test fixtures in tests/fixtures/mod.rs and enforce ADR-0011 host-env isolation
 
-Status: open
+Status: active
 
 ## Description
 
