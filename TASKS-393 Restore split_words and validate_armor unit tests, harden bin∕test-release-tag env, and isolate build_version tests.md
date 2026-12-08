@@ -1,6 +1,6 @@
 # TASKS-393: Restore split_words and validate_armor unit tests, harden bin/test-release-tag env, and isolate build_version tests
 
-Status: open
+Status: active
 
 ## Description
 
