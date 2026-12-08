@@ -96,6 +96,7 @@ fn invoke(cwd: &Path, home: &Path, argv: &[&str]) -> (i32, String, String) {
         stdin: None,
         stdout: &mut out,
         stderr: &mut err,
+        detached_ready_file: None,
     };
     let code = run_cli(&args, &mut ctx);
     (

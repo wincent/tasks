@@ -127,6 +127,7 @@ fn invoke(cwd: &Path, args: &[&str], opts: CliOpts<'_>) -> (i32, String, String)
         stdin: cursor.as_mut().map(|c| c as &mut dyn std::io::Read),
         stdout: &mut out,
         stderr: &mut err,
+        detached_ready_file: None,
     };
     let code = run_cli(&argv, &mut ctx);
     (
@@ -2168,6 +2169,7 @@ fn test_piped_vs_pty_stderr_sanitization_and_stdout_write_error_propagation() {
                 stdin: Some(&mut stdin),
                 stdout: &mut stdout,
                 stderr: &mut stderr,
+                detached_ready_file: None,
             };
             let args: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
             let code = run_cli(&args, &mut ctx);

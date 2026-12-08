@@ -102,6 +102,7 @@ fn invoke_in_process(
         stdin: Some(&mut stdin_buf),
         stdout: &mut stdout_buf,
         stderr: &mut stderr_buf,
+        detached_ready_file: None,
     };
     let code = run_cli(&argv, &mut ctx);
     (

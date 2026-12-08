@@ -1186,13 +1186,14 @@ pub fn parse_command_args_with_correction(
             }
         }
         DETACHED_COMMAND_NAME => {
-            let raw = parsed.value("--ready-fd").unwrap_or("");
-            if raw.is_empty() {
-                return Err("--ready-fd is required".to_string());
-            }
-            match raw.parse::<i32>() {
-                Ok(fd) if fd >= 3 => {}
-                _ => return Err(format!("invalid --ready-fd value: {raw}")),
+            if let Some(raw) = parsed.value("--ready-fd") {
+                if raw.is_empty() {
+                    return Err("--ready-fd is required".to_string());
+                }
+                match raw.parse::<i32>() {
+                    Ok(fd) if fd >= 3 => {}
+                    _ => return Err(format!("invalid --ready-fd value: {raw}")),
+                }
             }
             if parsed.positional.len() > 1 {
                 if parsed.flag("--no-merge") {

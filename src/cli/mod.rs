@@ -27,9 +27,11 @@ use crate::terminal::{self, Presentation, ProgramStatus};
 use crate::transactions::{SignatureEnv, branch_signatures};
 
 use args::{
-    AutoCorrect, DETACHED_COMMAND_NAME, ParsedArgs, closest_command, find_command,
+    AutoCorrect, DETACHED_COMMAND_NAME, OptKind, ParsedArgs, closest_command, find_command,
     format_command_help, format_general_help, parse_command_args_with_correction,
 };
+
+pub use crate::sys::adopt_inherited_fd as adopt_inherited_ready_fd;
 use workflow::{
     ActivityState, DetachedReadyReporter, EditorDraft, EditorRunError, HomeAbbreviator,
     PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions, WatchError, WorkflowError,
@@ -79,6 +81,13 @@ pub struct CliContext<'a> {
     pub stdin: Option<&'a mut dyn Read>,
     pub stdout: &'a mut dyn Write,
     pub stderr: &'a mut dyn Write,
+    /// Pre-owned readiness pipe/file for internal `__run-detached` invocations.
+    ///
+    /// Process startup (`src/main.rs`) populates this once by adopting an
+    /// inherited numeric `--ready-fd` before opening other descriptors;
+    /// in-process callers and tests can supply an already-owned `fs::File`
+    /// directly instead of passing numeric `--ready-fd` to safe `run_cli`.
+    pub detached_ready_file: Option<fs::File>,
 }
 
 impl<'a> CliContext<'a> {
@@ -133,6 +142,7 @@ impl<'a> CliContext<'a> {
             stdin: Some(stdin),
             stdout,
             stderr,
+            detached_ready_file: None,
         }
     }
 
@@ -197,6 +207,60 @@ fn make_program_status(enabled: bool, ctx: &CliContext<'_>) -> ProgramStatus {
         ctx.tmux.as_deref().unwrap_or(""),
         ctx.term.as_deref().unwrap_or(""),
     )
+}
+
+/// If `argv` invokes the internal detached worker (`__run-detached`) with
+/// valid arguments (not `--help`) and a numeric `--ready-fd >= 3`, strip that
+/// `--ready-fd` option from `argv` and return the raw descriptor number so the
+/// binary entrypoint (`src/main.rs`) can adopt it once at process startup
+/// before opening any other descriptors.
+///
+/// Returns `None` without modifying `argv` for all other commands, `--help`,
+/// missing/invalid `--ready-fd`, or CLI usage errors (which `run_cli` reports
+/// with exit code 2).
+pub fn take_startup_detached_ready_fd(argv: &mut Vec<String>) -> Option<i32> {
+    if argv.first().map(String::as_str) != Some(DETACHED_COMMAND_NAME) {
+        return None;
+    }
+    let spec = find_command(DETACHED_COMMAND_NAME)?;
+    let parsed = parse_command_args_with_correction(spec, &argv[1..], None).ok()?;
+    if parsed.help {
+        return None;
+    }
+    let raw = parsed.value("--ready-fd")?;
+    let ready_fd: i32 = raw.parse().ok()?;
+    if ready_fd < 3 {
+        return None;
+    }
+
+    let mut i = 1;
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with("--ready-fd=") {
+            argv.remove(i);
+            break;
+        }
+        if arg == "--ready-fd" {
+            let end = (i + 2).min(argv.len());
+            argv.drain(i..end);
+            break;
+        }
+        if !arg.contains('=')
+            && spec
+                .options
+                .iter()
+                .any(|&(opt, kind)| opt == arg && kind == OptKind::Value)
+        {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    Some(ready_fd)
 }
 
 pub fn run_cli(argv: &[String], ctx: &mut CliContext<'_>) -> i32 {
@@ -2412,28 +2476,16 @@ fn cmd_go(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
 }
 
 fn cmd_run_detached(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
-    let raw_fd = args
-        .value("--ready-fd")
-        .ok_or_else(|| CommandError::Usage("--ready-fd is required".to_string()))?;
-    let ready_fd: i32 = raw_fd
-        .parse()
-        .map_err(|_| CommandError::Usage(format!("invalid --ready-fd value: {raw_fd}")))?;
-    if ready_fd < 3 {
-        return Err(CommandError::Usage(format!(
-            "invalid --ready-fd value: {ready_fd}"
-        )));
+    if args.value("--ready-fd").is_some() {
+        return Err(CommandError::Usage(
+            "numeric --ready-fd adoption is only permitted at process startup; pass an owned File via CliContext::detached_ready_file"
+                .to_string(),
+        ));
     }
-    // Sole `unsafe` call boundary outside `src/sys`: adopt the inherited
-    // numeric `--ready-fd` passed across `exec` from the parent launcher.
-    #[allow(unsafe_code)]
-    let ready_file = {
-        // SAFETY: `cmd_run_detached` is the internal `__run-detached` entrypoint
-        // invoked before opening the repository or any other files; `ready_fd`
-        // (`>= 3`) is exclusively inherited across `exec` from the parent
-        // launcher, and `adopt_inherited_fd` fails closed via `fcntl(F_GETFD)`
-        // if the descriptor is closed or invalid.
-        unsafe { crate::sys::adopt_inherited_fd(ready_fd) }
-    }?;
+    let ready_file = ctx
+        .detached_ready_file
+        .take()
+        .ok_or_else(|| CommandError::Usage("--ready-fd is required".to_string()))?;
     let mut reporter = DetachedReadyReporter::from_file(ready_file, String::new());
 
     let report_early = |reporter: &mut DetachedReadyReporter, err: CommandError| -> CommandError {
@@ -2560,5 +2612,51 @@ fn path_relative_to(path: &Path, base: &Path) -> PathBuf {
         PathBuf::from(".")
     } else {
         rel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn take_startup_detached_ready_fd_strips_valid_and_ignores_invalid() {
+        let mut argv = s(&["__run-detached", "--ready-fd=7", "--no-merge", "1"]);
+        assert_eq!(take_startup_detached_ready_fd(&mut argv), Some(7));
+        assert_eq!(argv, s(&["__run-detached", "--no-merge", "1"]));
+
+        let mut argv_sep = s(&[
+            "__run-detached",
+            "--prompt=--ready-fd=9",
+            "--ready-fd",
+            "11",
+            "1",
+        ]);
+        assert_eq!(take_startup_detached_ready_fd(&mut argv_sep), Some(11));
+        assert_eq!(
+            argv_sep,
+            s(&["__run-detached", "--prompt=--ready-fd=9", "1"])
+        );
+
+        for unchanged in [
+            s(&["run", "1"]),
+            s(&["__run-detached", "1"]),
+            s(&["__run-detached", "--ready-fd=2", "1"]),
+            s(&["__run-detached", "--ready-fd=abc", "1"]),
+            s(&["__run-detached", "--ready-fd=7", "--help"]),
+            s(&["__run-detached", "--ready-fd=7"]),
+        ] {
+            let mut copy = unchanged.clone();
+            assert_eq!(
+                take_startup_detached_ready_fd(&mut copy),
+                None,
+                "expected None for {unchanged:?}"
+            );
+            assert_eq!(copy, unchanged);
+        }
     }
 }

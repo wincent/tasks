@@ -1894,6 +1894,7 @@ fn ensure_task_worktree_creates_dot_agent_worktrees_unique_dir_and_keeps_primary
             stdin: None,
             stdout: &mut out,
             stderr: &mut err,
+            detached_ready_file: None,
         };
         let code = run_cli(&["merge".to_string()], &mut ctx);
         let err_str = String::from_utf8_lossy(&err);

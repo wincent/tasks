@@ -388,49 +388,80 @@ pub(crate) fn redirect_stderr_to(file: &impl AsFd) -> io::Result<()> {
     unsafe { dup2_retry_eintr(file.as_fd().as_raw_fd(), libc::STDERR_FILENO) }
 }
 
-/// Validate an inherited file descriptor (`fd >= 3`), mark it `FD_CLOEXEC` so
-/// child processes never inherit it, verify it via `fstat`, and take exclusive
-/// ownership of it as a `File`.
+/// Validate an inherited readiness file descriptor (`fd >= 3`), verify via
+/// `fstat` and `fcntl(F_GETFL)` that it is an open FIFO/pipe open for writing
+/// (`O_WRONLY` or `O_RDWR`), mark it `FD_CLOEXEC` so child processes never
+/// inherit it, and take exclusive ownership of it as a `File`.
+///
+/// Fails closed without mutating `FD_CLOEXEC` or closing `fd` if `fd < 3`,
+/// closed, not a pipe/FIFO, or not open for writing.
 ///
 /// # Safety
 ///
-/// If `fd >= 3` refers to an open file descriptor in this process, the caller
-/// must guarantee exclusive ownership of `fd` (for example, a descriptor
-/// inherited across `exec` specifically for this worker) and that no other
+/// If `fd >= 3` refers to an open writable pipe/FIFO in this process, the
+/// caller must guarantee exclusive ownership of `fd` (for example, a
+/// descriptor inherited across `exec` specifically for this process, adopted
+/// once at process startup before opening other descriptors) and that no other
 /// `OwnedFd`, `File`, or handle in the process owns, borrows, or will
-/// independently close `fd`. Passing a `< 3` or closed descriptor fails closed
-/// with `Err` without adopting it; passing an open descriptor owned elsewhere
-/// violates I/O safety (double-close or closing an unrelated descriptor).
-pub(crate) unsafe fn adopt_inherited_fd(fd: i32) -> Result<File, String> {
+/// independently close `fd`. Passing a `< 3`, closed, non-FIFO, or read-only
+/// descriptor fails closed with `Err` without adopting or closing it; passing
+/// an open writable pipe/FIFO owned elsewhere violates I/O safety
+/// (double-close or writing to/closing an unrelated descriptor).
+pub unsafe fn adopt_inherited_fd(fd: i32) -> Result<File, String> {
     if fd < 3 {
         return Err(format!("invalid --ready-fd value: {fd}"));
     }
-    // SAFETY: `fd >= 3`, and `F_GETFD`/`F_SETFD` take no pointer arguments. If
-    // `fd` is not open, `F_GETFD` fails closed (`EBADF`); if open, the caller
-    // guarantees exclusive ownership under `# Safety`.
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFD);
-        if flags < 0 {
-            return Err(format!(
-                "invalid readiness descriptor: {}",
-                io::Error::last_os_error()
-            ));
-        }
-        if libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
-            return Err(format!(
-                "invalid readiness descriptor: {}",
-                io::Error::last_os_error()
-            ));
-        }
+    // SAFETY: `fd >= 3`, and `F_GETFD` takes no pointer arguments; if `fd` is
+    // closed, `fcntl` fails closed (`EBADF`) without modifying anything.
+    let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if fd_flags < 0 {
+        return Err(format!(
+            "invalid readiness descriptor: {}",
+            io::Error::last_os_error()
+        ));
     }
-    // SAFETY: `fcntl(F_GETFD)` confirmed `fd >= 3` is an open descriptor, and
-    // the caller guarantees exclusive ownership under `# Safety`, transferring
-    // sole ownership to `file`.
-    let file = unsafe { File::from_raw_fd(fd) };
-    if let Err(e) = file.metadata() {
-        return Err(format!("invalid readiness descriptor: {e}"));
+    // SAFETY: `libc::stat` is a plain C POD struct where all-zero bits are
+    // valid prior to initialization by `fstat`.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd >= 3` is an open descriptor and `&mut st` is a valid,
+    // aligned writable buffer for `fstat`. Checking before `File::from_raw_fd`
+    // ensures non-FIFO descriptors fail closed without being closed.
+    if unsafe { libc::fstat(fd, &mut st) } < 0 {
+        return Err(format!(
+            "invalid readiness descriptor: {}",
+            io::Error::last_os_error()
+        ));
     }
-    Ok(file)
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFIFO {
+        return Err("invalid readiness descriptor: not a pipe or FIFO".to_string());
+    }
+    // SAFETY: `fd >= 3` is open, and `F_GETFL` takes no pointer arguments.
+    // Checking before `File::from_raw_fd` ensures read-only descriptors fail
+    // closed without being closed.
+    let status_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if status_flags < 0 {
+        return Err(format!(
+            "invalid readiness descriptor: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let access_mode = status_flags & libc::O_ACCMODE;
+    if access_mode != libc::O_WRONLY && access_mode != libc::O_RDWR {
+        return Err("invalid readiness descriptor: not open for writing".to_string());
+    }
+    // SAFETY: `fd >= 3` has been verified as an open writable pipe/FIFO owned
+    // exclusively by the caller under `# Safety`, and `F_SETFD` takes no
+    // pointer arguments.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(format!(
+            "invalid readiness descriptor: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `fd >= 3` is verified open, a pipe/FIFO, writable, and
+    // `FD_CLOEXEC`, and the caller guarantees exclusive ownership under
+    // `# Safety`, transferring sole ownership to the returned `File`.
+    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 #[cfg(test)]
@@ -531,5 +562,131 @@ mod tests {
         let mut buf = String::new();
         r.read_to_string(&mut buf).expect("read adopted payload");
         assert_eq!(buf, "ready\n");
+    }
+
+    #[test]
+    fn adopt_inherited_fd_rejects_non_fifo_and_read_only_without_closing() {
+        use std::fs::OpenOptions;
+        use std::io::{Read as _, Seek as _, Write as _};
+        use std::os::fd::{IntoRawFd, OwnedFd};
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        // 1. Regular file (even opened read-write) is rejected without closing
+        //    the caller's descriptor.
+        let mut reg = tempfile::tempfile().expect("tempfile");
+        let reg_raw = reg.as_raw_fd();
+        assert!(reg_raw >= 3);
+        // SAFETY: `reg` is a regular file (not a pipe/FIFO); `adopt_inherited_fd`
+        // fails closed at `fstat` before `File::from_raw_fd` and leaves `reg_raw` open.
+        let reg_err = unsafe { adopt_inherited_fd(reg_raw) }.unwrap_err();
+        assert!(
+            reg_err.contains("not a pipe or FIFO"),
+            "expected non-FIFO rejection, got {reg_err:?}"
+        );
+        reg.write_all(b"still-open")
+            .expect("regular file must remain open after rejection");
+        reg.rewind().expect("rewind regular file");
+        let mut reg_contents = String::new();
+        reg.read_to_string(&mut reg_contents)
+            .expect("read regular file after rejection");
+        assert_eq!(reg_contents, "still-open");
+
+        // 2. Directory FD is rejected without closing it.
+        let dir_tmp = tempfile::TempDir::new().expect("tempdir");
+        let dir_file = File::open(dir_tmp.path()).expect("open dir");
+        let dir_raw = dir_file.as_raw_fd();
+        assert!(dir_raw >= 3);
+        // SAFETY: `dir_file` is a directory (not a pipe/FIFO); fails closed at
+        // `fstat` without adopting or closing `dir_raw`.
+        let dir_err = unsafe { adopt_inherited_fd(dir_raw) }.unwrap_err();
+        assert!(
+            dir_err.contains("not a pipe or FIFO"),
+            "expected non-FIFO rejection for dir, got {dir_err:?}"
+        );
+        assert!(
+            dir_file.metadata().is_ok(),
+            "directory fd must remain open after rejection"
+        );
+
+        // 3. Read-only end of a pipe is rejected without closing it.
+        let (mut pipe_r, mut pipe_w) = io::pipe().expect("pipe");
+        let r_raw = pipe_r.as_raw_fd();
+        assert!(r_raw >= 3);
+        // SAFETY: `pipe_r` is opened `O_RDONLY`; fails closed at `F_GETFL`
+        // without adopting or closing `r_raw`.
+        let ro_err = unsafe { adopt_inherited_fd(r_raw) }.unwrap_err();
+        assert!(
+            ro_err.contains("not open for writing"),
+            "expected read-only rejection, got {ro_err:?}"
+        );
+        pipe_w.write_all(b"ok").expect("write pipe after rejection");
+        drop(pipe_w);
+        let mut got = String::new();
+        pipe_r
+            .read_to_string(&mut got)
+            .expect("read end must remain open after rejection");
+        assert_eq!(got, "ok");
+
+        // 4. Read-only named FIFO is rejected without closing it, while an
+        //    `O_RDWR` named FIFO is accepted and marked `FD_CLOEXEC`.
+        let fifo_path = dir_tmp.path().join("ready.fifo");
+        crate::test_common::make_fifo(&fifo_path);
+        let fifo_ro = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo_path)
+            .expect("open fifo O_RDONLY|O_NONBLOCK");
+        let fifo_ro_raw = fifo_ro.as_raw_fd();
+        // SAFETY: `fifo_ro` is opened `O_RDONLY`; fails closed at `F_GETFL`
+        // without adopting or closing `fifo_ro_raw`.
+        let fifo_ro_err = unsafe { adopt_inherited_fd(fifo_ro_raw) }.unwrap_err();
+        assert!(
+            fifo_ro_err.contains("not open for writing"),
+            "expected read-only FIFO rejection, got {fifo_ro_err:?}"
+        );
+        assert!(
+            fifo_ro.metadata().is_ok(),
+            "read-only FIFO fd must remain open after rejection"
+        );
+        drop(fifo_ro);
+
+        let fifo_rw = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo_path)
+            .expect("open fifo O_RDWR|O_NONBLOCK");
+        let fifo_rw_raw = OwnedFd::from(fifo_rw).into_raw_fd();
+        assert!(fifo_rw_raw >= 3);
+        // SAFETY: `fifo_rw_raw` is an exclusively owned `O_RDWR` FIFO released
+        // via `OwnedFd::into_raw_fd()`.
+        unsafe {
+            let flags = libc::fcntl(fifo_rw_raw, libc::F_GETFD);
+            assert!(flags >= 0);
+            assert_eq!(
+                libc::fcntl(fifo_rw_raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC),
+                0
+            );
+        }
+        // SAFETY: `fifo_rw_raw >= 3` is exclusively owned by this test and open
+        // `O_RDWR` on a FIFO, transferring sole ownership to `adopted_fifo`.
+        let adopted_fifo = unsafe { adopt_inherited_fd(fifo_rw_raw) }.expect("adopt O_RDWR FIFO");
+        assert!(
+            crate::test_common::fd_has_cloexec(&adopted_fifo),
+            "adopted O_RDWR FIFO must have FD_CLOEXEC set"
+        );
+        drop(adopted_fifo);
+
+        // 5. Closed FD fails closed with `invalid readiness descriptor`.
+        let (closed_r, closed_w) = io::pipe().expect("pipe for closed fd");
+        let closed_raw = closed_w.as_raw_fd();
+        drop(closed_w);
+        drop(closed_r);
+        // SAFETY: `closed_raw` is closed; `fcntl(F_GETFD)` fails with `EBADF`.
+        let closed_err = unsafe { adopt_inherited_fd(closed_raw) }.unwrap_err();
+        assert!(
+            closed_err.contains("invalid readiness descriptor"),
+            "expected closed fd error, got {closed_err:?}"
+        );
     }
 }

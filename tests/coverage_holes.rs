@@ -88,6 +88,7 @@ fn invoke_cli(cwd: &Path, args: &[&str], tty: bool) -> (i32, String, String) {
         stdin: None,
         stdout: &mut out,
         stderr: &mut err,
+        detached_ready_file: None,
     };
     let code = run_cli(&argv, &mut ctx);
     (
