@@ -1,14 +1,10 @@
-#![deny(unsafe_code)]
-
-mod fixtures;
-
 use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 
-use fixtures::{
+use crate::fixtures::{
     CliOpts, clean_env, init_tasks_repo_with, invoke_cli_with, run_git, run_git_stdin,
     sig_env_at as sig_env,
 };

@@ -1,17 +1,11 @@
-#![deny(unsafe_code)]
-
-#[allow(unsafe_code)]
-mod common;
-mod fixtures;
-
 use std::fs;
 use std::io::Cursor;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{PtyOptions, PtySize, make_fifo, open_pty, pty_stdio_all, spawn_fifo_writer};
-use fixtures::{
+use crate::common::{PtyOptions, PtySize, make_fifo, open_pty, pty_stdio_all, spawn_fifo_writer};
+use crate::fixtures::{
     CliOpts as BaseCliOpts, TASKS_BIN, clean_env, invoke_cli_with, isolated_cmd, run_git,
     run_git_stdin, tasks_cmd, test_sig_env,
 };
@@ -793,8 +787,10 @@ fn test_sh_propagates_exit_codes_verbatim_and_holds_shared_checkout_use_lock() {
     drop(task_lock);
 
     // 3. `tasks sh` fails while exclusive `checkout-use-sh-1.lock` is held (cleanup in progress).
+    // Poll briefly so a concurrent sibling test's `fork()`->`execve()` window closes
+    // its inherited `FD_CLOEXEC` copy of the lent shared lock from step 2.
     let lease_path = checkout_use_lock_path(&state_dir, "SH-1");
-    let excl = StateLock::try_exclusive(&lease_path).unwrap();
+    let excl = StateLock::acquire_with_timeout(&lease_path, Duration::from_secs(2)).unwrap();
     let (code, _, err) = invoke(
         &repo_dir,
         &["sh", "1", "--", "/bin/sh", "-c", "exit 0"],

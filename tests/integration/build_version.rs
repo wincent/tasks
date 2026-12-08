@@ -1,13 +1,11 @@
-#![deny(unsafe_code)]
-
-#[path = "../src/build_version.rs"]
-mod build_version;
-mod fixtures;
+#[path = "../../src/build_version.rs"]
+mod build_version_impl;
 
 use std::fs;
 use std::path::Path;
 
-use fixtures::{run_git_env, tasks_cmd};
+use crate::fixtures::{run_git_env, tasks_cmd};
+use build_version_impl as build_version;
 use tasks::cli::{VERSION, resolve_version};
 use tempfile::TempDir;
 

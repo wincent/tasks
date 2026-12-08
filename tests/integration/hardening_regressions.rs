@@ -1,9 +1,3 @@
-#![deny(unsafe_code)]
-
-#[allow(unsafe_code)]
-mod common;
-mod fixtures;
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
@@ -12,8 +6,8 @@ use std::path::Path;
 use std::process::Command;
 use std::thread;
 
-use common::{PtyOptions, is_root, make_fifo, open_pty, pty_stdio_all};
-use fixtures::{clean_env, run_git, tasks_cmd, test_sig_env};
+use crate::common::{PtyOptions, is_root, make_fifo, open_pty, pty_stdio_all};
+use crate::fixtures::{clean_env, run_git, tasks_cmd, test_sig_env};
 
 use gix::objs::tree::{Entry as TreeEntryObj, EntryKind};
 use gix::prelude::Write as ObjWrite;

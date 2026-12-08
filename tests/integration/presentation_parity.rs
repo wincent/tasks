@@ -1,14 +1,8 @@
-#![deny(unsafe_code)]
-
-#[allow(unsafe_code)]
-mod common;
-mod fixtures;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::{PtyOptions, PtySize, open_pty, pty_stdio_all};
-use fixtures::{
+use crate::common::{PtyOptions, PtySize, open_pty, pty_stdio_all};
+use crate::fixtures::{
     CliOpts, clean_env, init_tasks_repo, invoke_cli_with, run_git, tasks_cmd, test_sig_env,
     write_executable,
 };

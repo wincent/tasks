@@ -1,13 +1,9 @@
-#![deny(unsafe_code)]
-
-mod fixtures;
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
-use fixtures::{clean_env_minimal as clean_env, run_git, run_git_stdin, tasks_cmd};
+use crate::fixtures::{clean_env_minimal as clean_env, run_git, run_git_stdin, tasks_cmd};
 
 use gix::prelude::Write as ObjWrite;
 use tasks::discovery::{OpenHooks, OpenedRepository, open_fail_closed};

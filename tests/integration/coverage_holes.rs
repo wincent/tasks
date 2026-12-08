@@ -1,13 +1,9 @@
-#![deny(unsafe_code)]
-
-mod fixtures;
-
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-use fixtures::{CliOpts, clean_env, invoke_cli_with, run_git, test_sig_env};
+use crate::fixtures::{CliOpts, clean_env, invoke_cli_with, run_git, test_sig_env};
 use tasks::cli::workflow::{
     apply_cleanup, resolve_hooks_dir, run_cleanup, run_hook_if_present_streaming, watch_status_loop,
 };

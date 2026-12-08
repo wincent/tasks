@@ -1,9 +1,3 @@
-#![deny(unsafe_code)]
-
-#[allow(unsafe_code)]
-mod common;
-mod fixtures;
-
 use std::cell::Cell;
 use std::fs;
 use std::io::Read;
@@ -13,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::{PtyOptions, PtySize, open_pty, send_signal};
-use fixtures::{
+use crate::common::{PtyOptions, PtySize, open_pty, send_signal};
+use crate::fixtures::{
     CliOpts as BaseCliOpts, clean_env, init_tasks_repo as init_base_tasks_repo, invoke_cli_with,
     run_git, tasks_cmd, test_sig_env,
 };

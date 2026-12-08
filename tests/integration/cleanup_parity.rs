@@ -1,17 +1,11 @@
-#![deny(unsafe_code)]
-
-#[allow(unsafe_code)]
-mod common;
-mod fixtures;
-
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::thread;
 
-use common::{PtyOptions, PtySize, open_pty};
-use fixtures::{CliOpts, clean_env, invoke_cli_with, run_git, tasks_cmd, test_sig_env};
+use crate::common::{PtyOptions, PtySize, open_pty};
+use crate::fixtures::{CliOpts, clean_env, invoke_cli_with, run_git, tasks_cmd, test_sig_env};
 
 use gix::objs::tree::EntryKind;
 use tasks::cli::workflow::{checkout_use_lock_path, task_lock_path};

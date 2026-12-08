@@ -1,11 +1,8 @@
-#![deny(unsafe_code)]
-
-mod fixtures;
-
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
-use fixtures::{CliOpts, clean_env, invoke_cli_with, run_git, test_sig_env};
+use crate::fixtures::{CliOpts, clean_env, invoke_cli_with, run_git, test_sig_env};
 use tempfile::TempDir;
 
 fn invoke_cli(cwd: &Path, xdg: Option<&Path>, args: &[&str]) -> (i32, String, String) {
@@ -51,6 +48,7 @@ fn test_end_to_end_cli_full_lifecycle() {
     .unwrap();
     let sig_env = test_sig_env();
     tasks::store::TaskStore::init(&opened, &env, "DEMO", None, &sig_env, false).unwrap();
+    let state_dir = tasks::state::repo_state_dir(&opened.common_dir);
     drop(opened);
     let (code, out, err) = invoke_cli(&repo_dir, None, &["init"]);
     assert_eq!(code, 0, "init failed: {err}");
@@ -141,6 +139,14 @@ fn test_end_to_end_cli_full_lifecycle() {
         &["sh", "1", "--", "test", "-f", "feature.rs"],
     );
     assert_eq!(code, 0, "sh failed: {err}");
+
+    // Wait for any sibling test's `fork()`->`execve()` window to close its
+    // inherited `FD_CLOEXEC` copy of the lent shared `checkout-use` lock
+    // before `merge` attempts its non-blocking exclusive worktree-removal lock.
+    let lease_path = tasks::cli::workflow::checkout_use_lock_path(&state_dir, "DEMO-1");
+    drop(
+        tasks::state::StateLock::acquire_with_timeout(&lease_path, Duration::from_secs(2)).unwrap(),
+    );
 
     let (code, out, err) = invoke_cli(&repo_dir, None, &["merge", "1"]);
     assert_eq!(code, 0, "merge failed: {err}");

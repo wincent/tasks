@@ -1,9 +1,3 @@
-#![deny(unsafe_code)]
-
-#[allow(unsafe_code)]
-mod common;
-mod fixtures;
-
 use std::fs;
 use std::io::Read;
 use std::os::unix::process::ExitStatusExt;
@@ -11,8 +5,8 @@ use std::path::Path;
 use std::process::Stdio;
 use std::thread;
 
-use common::{PtyOptions, PtySize, open_pty, send_signal};
-use fixtures::{clean_env, run_git, tasks_cmd, test_sig_env, write_executable};
+use crate::common::{PtyOptions, PtySize, open_pty, send_signal};
+use crate::fixtures::{clean_env, run_git, tasks_cmd, test_sig_env, write_executable};
 use tempfile::TempDir;
 
 fn setup_repo_with_task_body(body: &str) -> (TempDir, String) {

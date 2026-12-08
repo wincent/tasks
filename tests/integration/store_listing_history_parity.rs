@@ -1,13 +1,11 @@
-#![deny(unsafe_code)]
-
-mod fixtures;
-
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use fixtures::{CliOpts, clean_env, init_tasks_repo_with, invoke_cli_with, run_git, run_git_stdin};
+use crate::fixtures::{
+    CliOpts, clean_env, init_tasks_repo_with, invoke_cli_with, run_git, run_git_stdin,
+};
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::tree_at;
 use tasks::store::{BRANCH, CONFIG_SETUP, TaskStore};

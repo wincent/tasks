@@ -1,16 +1,10 @@
-#![deny(unsafe_code)]
-
-#[allow(unsafe_code)]
-mod common;
-mod fixtures;
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use common::make_fifo;
-use fixtures::{clean_env_minimal as clean_env, run_git};
+use crate::common::make_fifo;
+use crate::fixtures::{clean_env_minimal as clean_env, run_git};
 
 use gix::bstr::ByteSlice;
 use gix::index::entry::Flags;

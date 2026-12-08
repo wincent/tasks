@@ -1,9 +1,3 @@
-#![deny(unsafe_code)]
-
-#[allow(unsafe_code)]
-mod common;
-mod fixtures;
-
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -13,8 +7,8 @@ use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{PtyOptions, PtySize, open_pty, pid_alive, send_signal};
-use fixtures::{
+use crate::common::{PtyOptions, PtySize, open_pty, pid_alive, send_signal};
+use crate::fixtures::{
     CliOpts, clean_env, invoke_cli_with, run_git, run_git_stdin, tasks_cmd, write_executable,
 };
 

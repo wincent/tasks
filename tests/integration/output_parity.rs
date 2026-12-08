@@ -1,17 +1,11 @@
-#![deny(unsafe_code)]
-
-#[allow(unsafe_code)]
-mod common;
-mod fixtures;
-
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::thread;
 
-use common::{PtyOptions, PtySize, open_pty, pty_stdio_all, send_signal, set_nonblocking};
-use fixtures::{clean_env, invoke_cli, run_git, tasks_cmd, test_sig_env, write_executable};
+use crate::common::{PtyOptions, PtySize, open_pty, pty_stdio_all, send_signal, set_nonblocking};
+use crate::fixtures::{clean_env, invoke_cli, run_git, tasks_cmd, test_sig_env, write_executable};
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::store::TaskStore;
 use tempfile::TempDir;

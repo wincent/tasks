@@ -1,18 +1,12 @@
-#![deny(unsafe_code)]
-
-#[allow(unsafe_code)]
-mod common;
-mod fixtures;
-
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::Stdio;
 use std::time::Duration;
 
-use common::{
+use crate::common::{
     ProcessGroupGuard, PtyOptions, PtySize, open_pty, pid_alive, pty_stdio_all, send_signal,
 };
-use fixtures::{TestEnv as TestRepo, read_pid_file, wait_until};
+use crate::fixtures::{TestEnv as TestRepo, read_pid_file, wait_until};
 
 use tasks::cli::workflow::{TaskSessionRecord, run_lock_path, task_lock_path, write_task_session};
 use tasks::state::{LockError, StateLock, probe_lock_held};

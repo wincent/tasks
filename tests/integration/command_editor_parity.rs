@@ -1,17 +1,11 @@
-#![deny(unsafe_code)]
-
-#[allow(unsafe_code)]
-mod common;
-mod fixtures;
-
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::thread;
 
-use common::{PtyOptions, PtySize, make_fifo, open_pty, spawn_fifo_writer};
-use fixtures::{
+use crate::common::{PtyOptions, PtySize, make_fifo, open_pty, spawn_fifo_writer};
+use crate::fixtures::{
     CliOpts, TASKS_BIN, clean_env, invoke_cli_with, isolated_cmd, run_git, tasks_cmd, test_sig_env,
     write_executable,
 };

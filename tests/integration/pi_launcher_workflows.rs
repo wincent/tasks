@@ -1,16 +1,12 @@
-#![deny(unsafe_code)]
-
-#[allow(unsafe_code)]
-mod common;
-mod fixtures;
-
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use common::{ProcessGroupGuard, PtyOptions, PtySize, is_root, open_pty, pid_alive, pty_stdio_all};
-use fixtures::{TestEnv, clean_env, run_git, wait_until, write_executable};
+use crate::common::{
+    ProcessGroupGuard, PtyOptions, PtySize, is_root, open_pty, pid_alive, pty_stdio_all,
+};
+use crate::fixtures::{TestEnv, clean_env, run_git, wait_until, write_executable};
 
 use tasks::cli::workflow::{
     WorkflowError, find_executable_in_path, launch_pi_with_detached, read_task_session,
@@ -524,13 +520,15 @@ git commit -q -m "feat: parallel ${TASKS_NUMBER}"
 if [ -n "${BARRIER_DIR:-}" ] && [ -n "${BARRIER_COUNT:-}" ]; then
   : > "${BARRIER_DIR}/ready-${TASKS_NUMBER}"
   i=0
-  while [ "$(ls -1 "${BARRIER_DIR}" | wc -l | tr -d ' ')" -lt "${BARRIER_COUNT}" ]; do
+  while :; do
+    set -- "${BARRIER_DIR}"/ready-*
+    [ "$#" -ge "${BARRIER_COUNT}" ] && break
     i=$((i + 1))
     if [ "$i" -gt 400 ]; then
       echo "barrier timeout" >&2
       exit 1
     fi
-    sleep 0.02
+    sleep 0.05
   done
 fi
 echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done '"${TASKS_NUMBER}"'"}]}}'
@@ -595,7 +593,7 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
     // recorded their summaries, and released their run locks while still
     // holding their task locks (blocked on `merge.lock`).
     wait_until(
-        Duration::from_secs(10),
+        Duration::from_secs(20),
         "all 3 workers entering merge.lock contention",
         || {
             (5..=7).all(|n| {
@@ -647,7 +645,7 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
     // Wait until both workers have acquired their run locks and reached the
     // `commit_status_for_topic(..., "active")` call blocked on `metadata_lock_path`.
     wait_until(
-        Duration::from_secs(10),
+        Duration::from_secs(20),
         "both workers reaching metadata lock contention",
         || {
             probe_lock_held(&run_lock_path(&state_dir, 8)).unwrap_or(false)

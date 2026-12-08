@@ -1,9 +1,3 @@
-#![deny(unsafe_code)]
-
-#[allow(unsafe_code)]
-mod common;
-mod fixtures;
-
 use std::fs;
 use std::io::{self, Read, Write as _};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -13,11 +7,11 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use common::{
+use crate::common::{
     ProcessGroupGuard, PtyOptions, PtySize, fd_has_cloexec, open_pty as open_pty_with, pgid_alive,
     pid_alive, pty_stdio_all, send_signal, spawn_with_inherited_fd,
 };
-use fixtures::{
+use crate::fixtures::{
     TASKS_BIN, TestEnv, clean_env, isolated_cmd, read_pid_file, run_git, test_sig_env, wait_until,
     write_executable,
 };

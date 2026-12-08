@@ -1,9 +1,3 @@
-#![deny(unsafe_code)]
-
-#[allow(unsafe_code)]
-mod common;
-mod fixtures;
-
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs;
@@ -14,10 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use common::{
+use crate::common::{
     PidGuard, ProcessGroupGuard, PtyOptions, PtySize, open_pty, pgid_alive, pid_alive, send_signal,
 };
-use fixtures::{
+use crate::fixtures::{
     clean_env, init_tasks_repo as init_base_tasks_repo, invoke_cli as invoke_piped, read_pid_file,
     tasks_cmd, test_sig_env, wait_until, write_executable,
 };

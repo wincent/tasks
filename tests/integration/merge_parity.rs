@@ -1,11 +1,7 @@
-#![deny(unsafe_code)]
-
-mod fixtures;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use fixtures::{
+use crate::fixtures::{
     clean_env, init_tasks_repo, invoke_cli as invoke, run_git, tasks_cmd, write_executable,
 };
 use tasks::cli::workflow::{TaskSessionRecord, read_task_session, write_task_session};

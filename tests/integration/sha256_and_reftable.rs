@@ -1,12 +1,8 @@
-#![deny(unsafe_code)]
-
-mod fixtures;
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::process::Command;
 
-use fixtures::{clean_env, git_cmd, invoke_cli, run_git, run_git_stdin, test_sig_env};
+use crate::fixtures::{clean_env, git_cmd, invoke_cli, run_git, run_git_stdin, test_sig_env};
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::{reference_exact, status_and_index_audit};
 use tasks::store::TaskStore;
