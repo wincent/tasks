@@ -1,6 +1,6 @@
 # TASKS-378: Remove dead pub items, unread fields, suppressed help constants, and unused pkg_version chain across src/ and build.rs
 
-Status: open
+Status: active
 
 ## Description
 
