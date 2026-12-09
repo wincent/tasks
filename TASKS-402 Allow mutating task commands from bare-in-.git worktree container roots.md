@@ -1,6 +1,6 @@
 # TASKS-402: Allow mutating task commands from bare-in-.git worktree container roots
 
-Status: active
+Status: merged
 
 ## Description
 
