@@ -113,7 +113,9 @@ pub fn primary_worktree_path(opened: &OpenedRepository) -> Option<PathBuf> {
         if opened.repo.is_bare() {
             return None;
         }
-        return opened.work_dir.clone();
+        if opened.work_dir.is_some() {
+            return opened.work_dir.clone();
+        }
     }
     // Caller is in a linked worktree; inspect shared (non-worktree) config to
     // determine whether the primary repository is bare or has a worktree.

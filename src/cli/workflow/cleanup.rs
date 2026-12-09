@@ -327,7 +327,7 @@ fn list_checkouts_for_cleanup(
     let trees = list_worktrees(opened)?;
     let mut primary: Option<TaskCheckout> = None;
 
-    if opened.git_dir == opened.common_dir {
+    if opened.git_dir == opened.common_dir && opened.work_dir.is_some() {
         if !opened.repo.is_bare() {
             if let Some(ref wd) = opened.work_dir {
                 let head = read_head(opened)?;

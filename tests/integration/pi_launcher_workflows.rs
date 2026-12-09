@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use crate::common::{ProcessGroupGuard, is_root, pid_alive};
 use crate::fixtures::{
-    TestEnv, clean_env, parse_bg_pid, parse_bg_pids, run_git, wait_until, write_executable,
+    TestEnv, clean_env, parse_bg_pid, parse_bg_pids, run_git, tasks_cmd, wait_until,
+    write_executable,
 };
 
 use tasks::cli::workflow::{
@@ -1094,4 +1095,190 @@ fn find_executable_in_path_skips_inaccessible_executable_bits() {
             "inaccessible 0o601 file must not be treated as executable"
         );
     }
+}
+
+/// Covers `tasks go` (foreground + `--background`) and `tasks run` launched from
+/// a bare-in-`.git` container root (including under `safe.bareRepository=explicit`),
+/// plus rejection from inside `<container>/.git`.
+#[test]
+fn tasks_go_and_run_from_bare_in_dot_git_container_root() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let bin_dir = tmp.path().join("bin");
+    let cap_dir = tmp.path().join("captures");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&cap_dir).unwrap();
+
+    // Set up bare-in-.git container:
+    //   <container>/.git      (bare repo, core.bare = true)
+    //   <container>/main      (linked implementation worktree)
+    let container = tmp.path().join("bare-container");
+    fs::create_dir_all(&container).unwrap();
+    let bare_git = container.join(".git");
+    run_git(&container, &["init", "--bare", bare_git.to_str().unwrap()]);
+
+    let seed = tmp.path().join("seed");
+    fs::create_dir_all(&seed).unwrap();
+    run_git(&seed, &["init", "-b", "main"]);
+    run_git(&seed, &["config", "user.name", "Tester"]);
+    run_git(&seed, &["config", "user.email", "tester@example.invalid"]);
+    fs::write(seed.join("README.md"), b"bare\n").unwrap();
+    run_git(&seed, &["add", "README.md"]);
+    run_git(&seed, &["commit", "-m", "init"]);
+    run_git(
+        &seed,
+        &[
+            "push",
+            bare_git.to_str().unwrap(),
+            "refs/heads/main:refs/heads/main",
+        ],
+    );
+
+    let main_wt = container.join("main");
+    run_git(
+        &bare_git,
+        &["worktree", "add", main_wt.to_str().unwrap(), "main"],
+    );
+    run_git(&bare_git, &["config", "user.name", "Tester"]);
+    run_git(
+        &bare_git,
+        &["config", "user.email", "tester@example.invalid"],
+    );
+
+    let d_env = clean_env(&home);
+    let sig_env = SignatureEnv {
+        author_name: Some("Tester".to_string()),
+        author_email: Some("tester@example.invalid".to_string()),
+        committer_name: Some("Tester".to_string()),
+        committer_email: Some("tester@example.invalid".to_string()),
+        fallback_unix_secs: 1_700_000_000,
+        ..SignatureEnv::default()
+    };
+    let main_opened = open_fail_closed(&main_wt, &d_env, &OpenHooks::default()).unwrap();
+    TaskStore::init(&main_opened, &d_env, "BARE", None, &sig_env, false).unwrap();
+
+    write_executable(
+        &bin_dir.join("pi"),
+        &format!(
+            r#"#!/bin/sh
+set -e
+session=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --session) session="$2"; shift 2 ;;
+    --) shift; break ;;
+    *) shift ;;
+  esac
+done
+wt=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$session")
+{{
+  printf 'PWD=%s\n' "$(pwd -P)"
+  printf 'WT=%s\n' "$wt"
+  printf 'TASKS_ID=%s\n' "${{TASKS_ID:-}}"
+}} > "{cap}/task-${{TASKS_NUMBER}}.txt"
+cd "$wt"
+printf 'bare-work-%s\n' "${{TASKS_NUMBER}}" > "bare-${{TASKS_NUMBER}}.txt"
+git add "bare-${{TASKS_NUMBER}}.txt"
+git commit -q -m "feat: bare task ${{TASKS_NUMBER}}"
+echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Completed bare task '"${{TASKS_NUMBER}}"'"}}]}}}}'
+"#,
+            cap = cap_dir.display()
+        ),
+    );
+
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let path_val = format!("{}:{base_path}", bin_dir.display());
+    let canon_container = fs::canonicalize(&container).unwrap();
+
+    let run_in = |dir: &std::path::Path, args: &[&str]| -> (i32, String, String) {
+        let mut cmd = tasks_cmd(dir, &home);
+        cmd.args(args)
+            .env("PATH", &path_val)
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "safe.bareRepository")
+            .env("GIT_CONFIG_VALUE_0", "explicit");
+        let out = cmd.output().expect("spawn tasks");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // 1. Foreground `tasks go` from `<container>/` under `safe.bareRepository=explicit`.
+    let (code, out, err) = run_in(&container, &["go", "Foreground bare go"]);
+    assert_eq!(code, 0, "tasks go failed:\nout={out}\nerr={err}");
+    assert!(
+        out.contains("BARE-1 (Foreground bare go) merged into local main."),
+        "out={out}"
+    );
+    assert!(container.join("tasks").is_dir());
+    assert_eq!(
+        fs::read_to_string(main_wt.join("bare-1.txt")).unwrap(),
+        "bare-work-1\n"
+    );
+    let cap1 = fs::read_to_string(cap_dir.join("task-1.txt")).unwrap();
+    assert!(
+        cap1.contains(&format!("PWD={}\n", canon_container.display())),
+        "expected pi cwd to be container root, got:\n{cap1}"
+    );
+    assert!(
+        cap1.contains(&format!(
+            "WT={}/.agent-worktrees/bare-1",
+            canon_container.display()
+        )),
+        "expected worktree under container/.agent-worktrees, got:\n{cap1}"
+    );
+    assert!(
+        !container.join(".agent-worktrees/bare-1").exists(),
+        "merged task worktree should be auto-removed"
+    );
+
+    // 2. Background `tasks go --background` from `<container>/`.
+    let (code, out, err) = run_in(&container, &["go", "--background", "Background bare go"]);
+    assert_eq!(
+        code, 0,
+        "tasks go --background failed:\nout={out}\nerr={err}"
+    );
+    assert!(out.contains("BARE-2: Background bare go"), "out={out}");
+    assert!(out.contains("Checkout: "), "out={out}");
+    let bg_pid = parse_bg_pid(&out);
+    wait_until(
+        Duration::from_secs(15),
+        "background bare go worker to finish and merge",
+        || !pid_alive(bg_pid) && main_wt.join("bare-2.txt").is_file(),
+    );
+    assert_eq!(
+        fs::read_to_string(main_wt.join("bare-2.txt")).unwrap(),
+        "bare-work-2\n"
+    );
+
+    // 3. `tasks create` + `tasks run 3` from `<container>/`.
+    let (code, _, err) = run_in(&container, &["create", "Run bare task", "--body", "Run it"]);
+    assert_eq!(code, 0, "tasks create 3 failed: {err}");
+    let (code, out, err) = run_in(&container, &["run", "3"]);
+    assert_eq!(code, 0, "tasks run 3 failed:\nout={out}\nerr={err}");
+    assert!(
+        out.contains("BARE-3 (Run bare task) merged into local main."),
+        "out={out}"
+    );
+    assert_eq!(
+        fs::read_to_string(main_wt.join("bare-3.txt")).unwrap(),
+        "bare-work-3\n"
+    );
+
+    // 4. `tasks go` from inside `<container>/.git` fails closed without creating a task.
+    let (code, _, err) = run_in(&bare_git, &["go", "Blocked inside dot git"]);
+    assert_eq!(code, 1, "tasks go inside .git/ must fail");
+    assert!(
+        err.contains("run task commands from an implementation worktree"),
+        "got: {err}"
+    );
+    let opened_after = open_fail_closed(&main_wt, &d_env, &OpenHooks::default()).unwrap();
+    let store_after = TaskStore::open(&opened_after, &d_env).unwrap();
+    assert!(
+        store_after.read(4).is_err(),
+        "rejected tasks go inside .git/ must not create BARE-4"
+    );
 }

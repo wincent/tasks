@@ -977,19 +977,26 @@ pub fn open_fail_closed(
     }
     let validated_git_id = FileIdentity::from_metadata(&git_dir_meta);
 
-    let resolved_workdir = match maybe_workdir {
-        Some(ref wd) => {
-            let abs_wd = if wd.is_absolute() {
-                wd.clone()
-            } else {
-                std::env::current_dir().map_err(|e| e.to_string())?.join(wd)
-            };
-            Some(
-                std::fs::canonicalize(&abs_wd)
-                    .map_err(|_| "cannot validate repository identity".to_string())?,
-            )
+    let resolved_start = std::fs::canonicalize(&abs_start).unwrap_or_else(|_| abs_start.clone());
+    let inside_git_dir = resolved_start.starts_with(&resolved_git_dir);
+
+    let resolved_workdir = if inside_git_dir {
+        None
+    } else {
+        match maybe_workdir {
+            Some(ref wd) => {
+                let abs_wd = if wd.is_absolute() {
+                    wd.clone()
+                } else {
+                    std::env::current_dir().map_err(|e| e.to_string())?.join(wd)
+                };
+                Some(
+                    std::fs::canonicalize(&abs_wd)
+                        .map_err(|_| "cannot validate repository identity".to_string())?,
+                )
+            }
+            None => None,
         }
-        None => None,
     };
     let via_dot_git = resolved_workdir.is_some();
 
