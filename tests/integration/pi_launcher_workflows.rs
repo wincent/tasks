@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -19,29 +20,10 @@ use tasks::terminal::Presentation;
 use tasks::transactions::SignatureEnv;
 use tempfile::TempDir;
 
-/// Covers foreground `tasks run`:
-/// - resolves `--model` alias from user config and passes `--mode json`, `--session`,
-///   `-- <prompt>`, `TASKS_ID`, `TASKS_NUMBER`
-/// - executes mock `pi` with cwd = repository container while session header cwd = worktree
-/// - streams `PiJsonProgress` tool/assistant events to stdout
-/// - auto-merges into `main`, marks task `merged`, removes worktree
-/// - `--no-merge` leaves task `done` with worktree intact
-/// - sequential multi-task `tasks run 3 4` merges both in order.
-#[test]
-fn tasks_run_foreground_merge_model_alias_prompt_and_sequential_multi() {
-    let env = TestEnv::new("DEMO");
-    env.write_user_config("models:\n  aliases:\n    fast: provider/fast-model:medium\n");
-    env.create_task("First task", "Implement first");
-    env.create_task("No merge task", "Implement second");
-    env.create_task("Seq one", "Implement third");
-    env.create_task("Seq two", "Implement fourth");
-
-    let capture_dir = env.tmp.path().join("captures");
-    fs::create_dir(&capture_dir).unwrap();
-    env.install_mock_pi(&format!(
-        r#"#!/bin/sh
-set -e
-cap="{cap}/run-${{TASKS_NUMBER}}.txt"
+fn install_foreground_mock_pi(env: &TestEnv, capture_dir: Option<&Path>) {
+    let capture_snippet = match capture_dir {
+        Some(dir) => format!(
+            r#"cap="{cap}/run-${{TASKS_NUMBER}}.txt"
 {{
   printf 'PWD=%s\n' "$(pwd -P)"
   printf 'TASKS_ID=%s\n' "${{TASKS_ID:-}}"
@@ -50,7 +32,16 @@ cap="{cap}/run-${{TASKS_NUMBER}}.txt"
     printf 'ARG=%s\n' "$a"
   done
 }} > "$cap"
-session=""
+"#,
+            cap = dir.display()
+        ),
+        None => String::new(),
+    };
+
+    env.install_mock_pi(&format!(
+        r#"#!/bin/sh
+set -e
+{capture_snippet}session=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --session) session="$2"; shift 2 ;;
@@ -66,11 +57,20 @@ git commit -q -m "feat: task ${{TASKS_NUMBER}}"
 echo '{{"type":"tool_execution_start","toolName":"bash"}}'
 echo '{{"type":"tool_execution_end","toolName":"bash","isError":true}}'
 echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Summary for task '"${{TASKS_NUMBER}}"'"}}]}}}}'
-"#,
-        cap = capture_dir.display()
+"#
     ));
+}
 
-    // 1. Foreground `tasks run 1 --model fast --prompt "Extra focus"` merges into `main`.
+#[test]
+fn tasks_run_foreground_merges_with_model_alias_prompt_and_progress() {
+    let env = TestEnv::new("DEMO");
+    env.write_user_config("models:\n  aliases:\n    fast: provider/fast-model:medium\n");
+    env.create_task("First task", "Implement first");
+
+    let capture_dir = env.tmp.path().join("captures");
+    fs::create_dir(&capture_dir).unwrap();
+    install_foreground_mock_pi(&env, Some(&capture_dir));
+
     let (code, out, err) = env.run_tasks(
         &["run", "1", "--model", "fast", "--prompt", "Extra focus"],
         &[],
@@ -108,41 +108,116 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
         cap1.contains("Extra focus"),
         "expected custom prompt, got:\n{cap1}"
     );
+}
 
-    // 2. `tasks run 2 --no-merge` leaves task `done` without merging into `main`.
-    let (code, out, err) = env.run_tasks(&["run", "2", "--no-merge"], &[]);
-    assert_eq!(code, 0, "tasks run 2 --no-merge failed:\n{out}\n{err}");
-    assert!(out.contains("DEMO-2 (No merge task) ready for review."));
-    assert_eq!(env.task_status(2), "done");
-    assert!(!env.repo_dir.join("task-2.txt").exists());
+#[test]
+fn tasks_run_no_merge_leaves_task_done_without_merging() {
+    let env = TestEnv::new("DEMO");
+    env.create_task("No merge task", "Implement second");
+    install_foreground_mock_pi(&env, None);
 
-    // 3. Sequential multi-task `tasks run 3 4` merges both tasks cleanly.
-    let (code, out, err) = env.run_tasks(&["run", "3", "4"], &[]);
-    assert_eq!(code, 0, "tasks run 3 4 failed:\n{out}\n{err}");
-    assert_eq!(env.task_status(3), "merged");
-    assert_eq!(env.task_status(4), "merged");
-    assert!(env.repo_dir.join("task-3.txt").exists());
-    assert!(env.repo_dir.join("task-4.txt").exists());
+    let (code, out, err) = env.run_tasks(&["run", "1", "--no-merge"], &[]);
+    assert_eq!(code, 0, "tasks run 1 --no-merge failed:\n{out}\n{err}");
+    assert!(out.contains("DEMO-1 (No merge task) ready for review."));
+    assert_eq!(env.task_status(1), "done");
+    assert!(!env.repo_dir.join("task-1.txt").exists());
+}
+
+#[test]
+fn tasks_run_sequential_multi_task_merges_both_in_order() {
+    let env = TestEnv::new("DEMO");
+    env.create_task("Seq one", "Implement third");
+    env.create_task("Seq two", "Implement fourth");
+    install_foreground_mock_pi(&env, None);
+
+    let (code, out, err) = env.run_tasks(&["run", "1", "2"], &[]);
+    assert_eq!(code, 0, "tasks run 1 2 failed:\n{out}\n{err}");
+    assert_eq!(env.task_status(1), "merged");
+    assert_eq!(env.task_status(2), "merged");
+    assert!(env.repo_dir.join("task-1.txt").exists());
+    assert!(env.repo_dir.join("task-2.txt").exists());
     run_git(&env.repo_dir, &["fsck", "--strict"]);
 }
 
-/// Covers all blocked failure paths of `tasks run`:
-/// non-zero exit, JSON `stopReason: "error"`, `Needs attention:`, uncommitted
-/// changes in worktree, and switching away from the task branch.
-#[test]
-fn tasks_run_blocked_paths_and_status_reasons() {
+fn assert_run_blocked_with_status_reason(
+    title: &str,
+    mock_pi: &str,
+    expected_code: i32,
+    expected_reason: &str,
+) {
     let env = TestEnv::new("BLK");
-    for title in [
-        "Nonzero exit",
-        "Stop reason error",
-        "Needs attention",
-        "Dirty worktree",
-        "Branch switch",
-    ] {
-        env.create_task(title, "body");
-    }
+    env.create_task(title, "body");
+    env.install_mock_pi(mock_pi);
 
-    env.install_mock_pi(
+    let (code, _, err) = env.run_tasks(&["run", "1"], &[]);
+    assert_eq!(code, expected_code, "task 1 should exit {expected_code}");
+    assert!(
+        err.contains(expected_reason),
+        "stderr missing {expected_reason:?}: {err:?}"
+    );
+    assert_eq!(
+        env.task_status(1),
+        "blocked",
+        "task 1 must be marked blocked"
+    );
+
+    let (code, status_json, err) = env.run_tasks(&["status", "--json"], &[]);
+    assert_eq!(code, 0, "status --json failed: {err}");
+    let v: serde_json::Value = serde_json::from_str(&status_json).unwrap();
+    let tasks = v["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1);
+    let entry = &tasks[0];
+    assert_eq!(entry["number"].as_u64(), Some(1));
+    assert_eq!(entry["status"], "blocked");
+    assert!(
+        entry["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains(expected_reason),
+        "reason mismatch: {entry}"
+    );
+}
+
+#[test]
+fn tasks_run_blocks_on_nonzero_exit_and_records_status_reason() {
+    assert_run_blocked_with_status_reason(
+        "Nonzero exit",
+        "#!/bin/sh\nexit 9\n",
+        9,
+        "exited with status 9",
+    );
+}
+
+#[test]
+fn tasks_run_blocks_on_json_stop_reason_error_and_records_status_reason() {
+    assert_run_blocked_with_status_reason(
+        "Stop reason error",
+        r#"#!/bin/sh
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"upstream rate limit","content":[{"type":"text","text":"failed"}]}}'
+exit 0
+"#,
+        1,
+        "upstream rate limit",
+    );
+}
+
+#[test]
+fn tasks_run_blocks_on_needs_attention_and_records_status_reason() {
+    assert_run_blocked_with_status_reason(
+        "Needs attention",
+        r#"#!/bin/sh
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Needs attention: missing fixture data"}]}}'
+exit 0
+"#,
+        1,
+        "Needs attention: missing fixture data",
+    );
+}
+
+#[test]
+fn tasks_run_blocks_on_dirty_worktree_and_records_status_reason() {
+    assert_run_blocked_with_status_reason(
+        "Dirty worktree",
         r#"#!/bin/sh
 set -e
 session=""
@@ -154,78 +229,37 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 wt=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$session")
-case "${TASKS_NUMBER}" in
-  1)
-    exit 9
-    ;;
-  2)
-    echo '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"upstream rate limit","content":[{"type":"text","text":"failed"}]}}'
-    exit 0
-    ;;
-  3)
-    echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Needs attention: missing fixture data"}]}}'
-    exit 0
-    ;;
-  4)
-    printf 'uncommitted\n' > "$wt/dirty.txt"
-    echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Left dirty."}]}}'
-    exit 0
-    ;;
-  5)
-    git -C "$wt" checkout -q -b stray-branch
-    echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Switched branch."}]}}'
-    exit 0
-    ;;
-esac
+printf 'uncommitted\n' > "$wt/dirty.txt"
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Left dirty."}]}}'
+exit 0
 "#,
+        1,
+        "worktree is dirty:",
     );
+}
 
-    let cases = [
-        (1usize, 9i32, "exited with status 9"),
-        (2, 1, "upstream rate limit"),
-        (3, 1, "Needs attention: missing fixture data"),
-        (4, 1, "worktree is dirty:"),
-        (5, 1, "changed the task branch"),
-    ];
-
-    for (num, expected_code, expected_reason) in cases {
-        let num_str = num.to_string();
-        let (code, _, err) = env.run_tasks(&["run", &num_str], &[]);
-        assert_eq!(
-            code, expected_code,
-            "task {num} should exit {expected_code}"
-        );
-        assert!(
-            err.contains(expected_reason),
-            "task {num} stderr missing {expected_reason:?}: {err:?}"
-        );
-        assert_eq!(
-            env.task_status(num),
-            "blocked",
-            "task {num} must be marked blocked"
-        );
-    }
-
-    // Verify `tasks status --json` surfaces the recorded claim reasons.
-    let (code, status_json, err) = env.run_tasks(&["status", "--json"], &[]);
-    assert_eq!(code, 0, "status --json failed: {err}");
-    let v: serde_json::Value = serde_json::from_str(&status_json).unwrap();
-    let tasks = v["tasks"].as_array().unwrap();
-    assert_eq!(tasks.len(), 5);
-    for (num, _, expected_reason) in cases {
-        let entry = tasks
-            .iter()
-            .find(|t| t["number"].as_u64() == Some(num as u64))
-            .unwrap_or_else(|| panic!("missing task {num} in status --json: {status_json}"));
-        assert_eq!(entry["status"], "blocked");
-        assert!(
-            entry["reason"]
-                .as_str()
-                .unwrap_or("")
-                .contains(expected_reason),
-            "task {num} reason mismatch: {entry}"
-        );
-    }
+#[test]
+fn tasks_run_blocks_on_branch_switch_and_records_status_reason() {
+    assert_run_blocked_with_status_reason(
+        "Branch switch",
+        r#"#!/bin/sh
+set -e
+session=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --session) session="$2"; shift 2 ;;
+    --) shift; break ;;
+    *) shift ;;
+  esac
+done
+wt=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$session")
+git -C "$wt" checkout -q -b stray-branch
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Switched branch."}]}}'
+exit 0
+"#,
+        1,
+        "changed the task branch",
+    );
 }
 
 /// Covers interactive `tasks pi`:
@@ -447,25 +481,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
     assert_eq!(env.task_status(3), "merged");
 }
 
-/// Verifies `tasks run --parallel` serializes concurrent `merge.lock` and
-/// metadata `lock` acquisitions without dropping commits, losing status
-/// transitions, or corrupting refs:
-/// 1. 4 concurrent workers synchronize on a barrier right before exiting so all
-///    4 race simultaneously into `merge.lock` and `lock`.
-/// 2. Explicit `merge.lock` contention: holding `merge.lock` while 3 parallel
-///    workers are ready to merge causes them to wait cleanly and succeed once released.
-/// 3. Explicit metadata `lock` contention: holding `lock` while 2 parallel
-///    workers start causes them to wait cleanly and succeed once released.
-#[test]
-fn tasks_run_parallel_serializes_concurrent_merge_lock_and_metadata_lock() {
-    let env = TestEnv::new("PAR");
-    for i in 1..=9 {
-        env.create_task(&format!("Parallel task {i}"), &format!("body {i}"));
-    }
-
-    // 1. Barrier-synchronized 4-way merge/metadata race.
-    let barrier_dir = env.tmp.path().join("barrier-4");
-    fs::create_dir(&barrier_dir).unwrap();
+fn install_parallel_barrier_mock_pi(env: &TestEnv) {
     env.install_mock_pi(
         r#"#!/bin/sh
 set -e
@@ -499,6 +515,18 @@ fi
 echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done '"${TASKS_NUMBER}"'"}]}}'
 "#,
     );
+}
+
+#[test]
+fn tasks_run_parallel_four_way_barrier_merges_all_without_corruption() {
+    let env = TestEnv::new("PAR");
+    for i in 1..=4 {
+        env.create_task(&format!("Parallel task {i}"), &format!("body {i}"));
+    }
+    install_parallel_barrier_mock_pi(&env);
+
+    let barrier_dir = env.tmp.path().join("barrier-4");
+    fs::create_dir(&barrier_dir).unwrap();
 
     let (code, out, err) = env.run_tasks(
         &["run", "--parallel", "1", "2", "3", "4"],
@@ -532,8 +560,17 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
             "tasks/ worktree missing merged status for PAR-{n}"
         );
     }
+    run_git(&env.repo_dir, &["fsck", "--strict"]);
+}
 
-    // 2. Explicit `merge.lock` contention while 3 parallel workers are ready to merge.
+#[test]
+fn tasks_run_parallel_waits_for_merge_lock_contention() {
+    let env = TestEnv::new("PAR");
+    for i in 1..=3 {
+        env.create_task(&format!("Parallel task {i}"), &format!("body {i}"));
+    }
+    install_parallel_barrier_mock_pi(&env);
+
     let state_dir = env.state_dir();
     let merge_lock_path = state_dir.join("merge.lock");
     let merge_barrier = env.tmp.path().join("barrier-merge-lock");
@@ -542,7 +579,7 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
     let held_merge_lock = StateLock::try_exclusive(&merge_lock_path).unwrap();
     let child = env
         .base_cmd(
-            &["run", "--parallel", "5", "6", "7"],
+            &["run", "--parallel", "1", "2", "3"],
             &[
                 ("BARRIER_DIR", merge_barrier.to_str().unwrap()),
                 ("BARRIER_COUNT", "3"),
@@ -561,7 +598,7 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
         Duration::from_secs(20),
         "all 3 workers entering merge.lock contention",
         || {
-            (5..=7).all(|n| {
+            (1..=3).all(|n| {
                 let summary_ready = read_task_session(&state_dir, n)
                     .ok()
                     .flatten()
@@ -574,9 +611,9 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
         },
     );
     assert!(
-        !env.repo_dir.join("par-5.txt").exists()
-            && !env.repo_dir.join("par-6.txt").exists()
-            && !env.repo_dir.join("par-7.txt").exists(),
+        !env.repo_dir.join("par-1.txt").exists()
+            && !env.repo_dir.join("par-2.txt").exists()
+            && !env.repo_dir.join("par-3.txt").exists(),
         "no worker may merge into main while merge.lock is exclusively held"
     );
     drop(held_merge_lock);
@@ -588,19 +625,29 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
         out.status.success(),
         "merge.lock contention run failed:\nstdout={stdout}\nstderr={stderr}"
     );
-    for n in 5..=7 {
+    for n in 1..=3 {
         assert_eq!(env.task_status(n), "merged");
         assert_eq!(
             fs::read_to_string(env.repo_dir.join(format!("par-{n}.txt"))).unwrap(),
             format!("parallel-{n}\n")
         );
     }
+    run_git(&env.repo_dir, &["fsck", "--strict"]);
+}
 
-    // 3. Explicit metadata `lock` contention while 2 parallel workers start & update status.
+#[test]
+fn tasks_run_parallel_waits_for_metadata_lock_contention() {
+    let env = TestEnv::new("PAR");
+    for i in 1..=2 {
+        env.create_task(&format!("Parallel task {i}"), &format!("body {i}"));
+    }
+    install_parallel_barrier_mock_pi(&env);
+
+    let state_dir = env.state_dir();
     let metadata_lock_path = state_dir.join("lock");
     let held_meta_lock = StateLock::try_exclusive(&metadata_lock_path).unwrap();
-    let child2 = env
-        .base_cmd(&["run", "--parallel", "8", "9"], &[])
+    let child = env
+        .base_cmd(&["run", "--parallel", "1", "2"], &[])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -613,60 +660,51 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
         Duration::from_secs(20),
         "both workers reaching metadata lock contention",
         || {
-            probe_lock_held(&run_lock_path(&state_dir, 8)).unwrap_or(false)
-                && probe_lock_held(&run_lock_path(&state_dir, 9)).unwrap_or(false)
+            probe_lock_held(&run_lock_path(&state_dir, 1)).unwrap_or(false)
+                && probe_lock_held(&run_lock_path(&state_dir, 2)).unwrap_or(false)
         },
     );
     assert_eq!(
-        env.task_status(8),
+        env.task_status(1),
         "open",
-        "task 8 must not transition while metadata lock is held"
+        "task 1 must not transition while metadata lock is held"
     );
     assert_eq!(
-        env.task_status(9),
+        env.task_status(2),
         "open",
-        "task 9 must not transition while metadata lock is held"
+        "task 2 must not transition while metadata lock is held"
     );
     drop(held_meta_lock);
 
-    let out2 = child2.wait_with_output().unwrap();
-    let stdout2 = String::from_utf8_lossy(&out2.stdout);
-    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        out2.status.success(),
-        "metadata lock contention run failed:\nstdout={stdout2}\nstderr={stderr2}"
+        out.status.success(),
+        "metadata lock contention run failed:\nstdout={stdout}\nstderr={stderr}"
     );
-    for n in 8..=9 {
+    for n in 1..=2 {
         assert_eq!(env.task_status(n), "merged");
         assert_eq!(
             fs::read_to_string(env.repo_dir.join(format!("par-{n}.txt"))).unwrap(),
             format!("parallel-{n}\n")
         );
     }
-
     run_git(&env.repo_dir, &["fsck", "--strict"]);
 }
 
-/// Covers `tasks run --background` (single task with forwarded `--model`/`--prompt`,
-/// `--no-merge`, and `--background --parallel`).
-#[test]
-fn tasks_run_background_single_no_merge_and_parallel() {
-    let env = TestEnv::new("BG");
-    env.write_user_config(
-        "models:\n  aliases:\n    fast: provider/bg-model:low\nterminal:\n  status: true\n",
-    );
-    for i in 1..=4 {
-        env.create_task(&format!("Background task {i}"), &format!("body {i}"));
-    }
-
-    let cap_dir = env.tmp.path().join("bg-cap");
-    fs::create_dir(&cap_dir).unwrap();
-    let gate_file = env.tmp.path().join("bg-release");
+fn install_background_mock_pi(env: &TestEnv, cap_dir: Option<&Path>) {
+    let cap_line = match cap_dir {
+        Some(dir) => format!(
+            "printf '%s\\n' \"$@\" > \"{cap}/bg-${{TASKS_NUMBER}}.args\"\n",
+            cap = dir.display()
+        ),
+        None => String::new(),
+    };
     env.install_mock_pi(&format!(
         r#"#!/bin/sh
 set -e
-printf '%s\n' "$@" > "{cap}/bg-${{TASKS_NUMBER}}.args"
-if [ -n "${{BG_GATE:-}}" ]; then
+{cap_line}if [ -n "${{BG_GATE:-}}" ]; then
   i=0
   while [ ! -f "${{BG_GATE}}" ]; do
     i=$((i + 1))
@@ -691,14 +729,25 @@ printf 'bg-%s\n' "${{TASKS_NUMBER}}" > "bg-${{TASKS_NUMBER}}.txt"
 git add "bg-${{TASKS_NUMBER}}.txt"
 git commit -q -m "feat: background ${{TASKS_NUMBER}}"
 echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"BG done '"${{TASKS_NUMBER}}"'"}}]}}}}'
-"#,
-        cap = cap_dir.display()
+"#
     ));
+}
+
+#[test]
+fn tasks_run_background_returns_immediately_and_forwards_model_and_prompt() {
+    let env = TestEnv::new("BG");
+    env.write_user_config(
+        "models:\n  aliases:\n    fast: provider/bg-model:low\nterminal:\n  status: true\n",
+    );
+    env.create_task("Background task 1", "body 1");
+
+    let cap_dir = env.tmp.path().join("bg-cap");
+    fs::create_dir(&cap_dir).unwrap();
+    let gate_file = env.tmp.path().join("bg-release");
+    install_background_mock_pi(&env, Some(&cap_dir));
 
     let mut guard = ProcessGroupGuard::new();
 
-    // 1. `tasks run 1 --background --model fast --prompt "BG custom"` returns immediately
-    //    even while mock `pi` is blocked on `gate_file`, and emits no OSC 7501.
     let start = Instant::now();
     let (code, out, err) = env.run_tasks(
         &[
@@ -759,41 +808,56 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
         "{args1}"
     );
     assert!(args1.contains("BG custom"), "{args1}");
+}
 
-    // 2. `tasks run 2 --background --no-merge` transitions to `done` without merging into `main`.
-    let (code, out, err) = env.run_tasks(&["run", "2", "--background", "--no-merge"], &[]);
+#[test]
+fn tasks_run_background_no_merge_leaves_task_done() {
+    let env = TestEnv::new("BG");
+    env.create_task("Background no merge", "body");
+    install_background_mock_pi(&env, None);
+
+    let mut guard = ProcessGroupGuard::new();
+    let (code, out, err) = env.run_tasks(&["run", "1", "--background", "--no-merge"], &[]);
     assert_eq!(code, 0, "run --background --no-merge failed: {err}");
-    let pid2 = parse_bg_pid(&out);
-    guard.push(pid2);
+    let pid = parse_bg_pid(&out);
+    guard.push(pid);
     wait_until(
         Duration::from_secs(15),
-        "background --no-merge task 2 to finish",
-        || env.task_status(2) == "done" && !pid_alive(pid2),
+        "background --no-merge task 1 to finish",
+        || env.task_status(1) == "done" && !pid_alive(pid),
     );
-    assert!(!env.repo_dir.join("bg-2.txt").exists());
+    assert!(!env.repo_dir.join("bg-1.txt").exists());
+}
 
-    // 3. `tasks run --background --parallel 3 4` runs both in parallel detached and merges both.
-    let (code, out, err) = env.run_tasks(&["run", "--background", "--parallel", "3", "4"], &[]);
+#[test]
+fn tasks_run_background_parallel_merges_all_tasks() {
+    let env = TestEnv::new("BG");
+    env.create_task("Background parallel 1", "body 1");
+    env.create_task("Background parallel 2", "body 2");
+    install_background_mock_pi(&env, None);
+
+    let mut guard = ProcessGroupGuard::new();
+    let (code, out, err) = env.run_tasks(&["run", "--background", "--parallel", "1", "2"], &[]);
     assert_eq!(code, 0, "run --background --parallel failed: {err}");
-    let pids34 = parse_bg_pids(&out);
-    assert_eq!(pids34.len(), 2, "expected 2 detached PIDs, got: {out:?}");
-    guard.extend(pids34.iter().copied());
+    let pids = parse_bg_pids(&out);
+    assert_eq!(pids.len(), 2, "expected 2 detached PIDs, got: {out:?}");
+    guard.extend(pids.iter().copied());
     wait_until(
         Duration::from_secs(15),
-        "background parallel tasks 3 & 4 to merge and exit",
+        "background parallel tasks 1 & 2 to merge and exit",
         || {
-            env.task_status(3) == "merged"
-                && env.task_status(4) == "merged"
-                && pids34.iter().all(|&p| !pid_alive(p))
+            env.task_status(1) == "merged"
+                && env.task_status(2) == "merged"
+                && pids.iter().all(|&p| !pid_alive(p))
         },
     );
     assert_eq!(
-        fs::read_to_string(env.repo_dir.join("bg-3.txt")).unwrap(),
-        "bg-3\n"
+        fs::read_to_string(env.repo_dir.join("bg-1.txt")).unwrap(),
+        "bg-1\n"
     );
     assert_eq!(
-        fs::read_to_string(env.repo_dir.join("bg-4.txt")).unwrap(),
-        "bg-4\n"
+        fs::read_to_string(env.repo_dir.join("bg-2.txt")).unwrap(),
+        "bg-2\n"
     );
     run_git(&env.repo_dir, &["fsck", "--strict"]);
 }
@@ -1063,71 +1127,78 @@ fn launch_pi_refreshes_stale_store_snapshot_after_task_lock() {
     assert!(stale_store_2.checked_out);
 }
 
-/// Covers `tasks go` (foreground + `--background`) and `tasks run` launched from
-/// a bare-in-`.git` container root (including under `safe.bareRepository=explicit`),
-/// plus rejection from inside `<container>/.git`.
-#[test]
-fn tasks_go_and_run_from_bare_in_dot_git_container_root() {
-    let tmp = TempDir::new().unwrap();
-    let home = tmp.path().join("home");
-    let bin_dir = tmp.path().join("bin");
-    let cap_dir = tmp.path().join("captures");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&bin_dir).unwrap();
-    fs::create_dir_all(&cap_dir).unwrap();
+struct BareContainerFixture {
+    _tmp: TempDir,
+    home: PathBuf,
+    cap_dir: PathBuf,
+    container: PathBuf,
+    bare_git: PathBuf,
+    main_wt: PathBuf,
+    path_val: String,
+}
 
-    // Set up bare-in-.git container:
-    //   <container>/.git      (bare repo, core.bare = true)
-    //   <container>/main      (linked implementation worktree)
-    let container = tmp.path().join("bare-container");
-    fs::create_dir_all(&container).unwrap();
-    let bare_git = container.join(".git");
-    run_git(&container, &["init", "--bare", bare_git.to_str().unwrap()]);
+impl BareContainerFixture {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let bin_dir = tmp.path().join("bin");
+        let cap_dir = tmp.path().join("captures");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&cap_dir).unwrap();
 
-    let seed = tmp.path().join("seed");
-    fs::create_dir_all(&seed).unwrap();
-    run_git(&seed, &["init", "-b", "main"]);
-    run_git(&seed, &["config", "user.name", "Tester"]);
-    run_git(&seed, &["config", "user.email", "tester@example.invalid"]);
-    fs::write(seed.join("README.md"), b"bare\n").unwrap();
-    run_git(&seed, &["add", "README.md"]);
-    run_git(&seed, &["commit", "-m", "init"]);
-    run_git(
-        &seed,
-        &[
-            "push",
-            bare_git.to_str().unwrap(),
-            "refs/heads/main:refs/heads/main",
-        ],
-    );
+        // Set up bare-in-.git container:
+        //   <container>/.git      (bare repo, core.bare = true)
+        //   <container>/main      (linked implementation worktree)
+        let container = tmp.path().join("bare-container");
+        fs::create_dir_all(&container).unwrap();
+        let bare_git = container.join(".git");
+        run_git(&container, &["init", "--bare", bare_git.to_str().unwrap()]);
 
-    let main_wt = container.join("main");
-    run_git(
-        &bare_git,
-        &["worktree", "add", main_wt.to_str().unwrap(), "main"],
-    );
-    run_git(&bare_git, &["config", "user.name", "Tester"]);
-    run_git(
-        &bare_git,
-        &["config", "user.email", "tester@example.invalid"],
-    );
+        let seed = tmp.path().join("seed");
+        fs::create_dir_all(&seed).unwrap();
+        run_git(&seed, &["init", "-b", "main"]);
+        run_git(&seed, &["config", "user.name", "Tester"]);
+        run_git(&seed, &["config", "user.email", "tester@example.invalid"]);
+        fs::write(seed.join("README.md"), b"bare\n").unwrap();
+        run_git(&seed, &["add", "README.md"]);
+        run_git(&seed, &["commit", "-m", "init"]);
+        run_git(
+            &seed,
+            &[
+                "push",
+                bare_git.to_str().unwrap(),
+                "refs/heads/main:refs/heads/main",
+            ],
+        );
 
-    let d_env = clean_env(&home);
-    let sig_env = SignatureEnv {
-        author_name: Some("Tester".to_string()),
-        author_email: Some("tester@example.invalid".to_string()),
-        committer_name: Some("Tester".to_string()),
-        committer_email: Some("tester@example.invalid".to_string()),
-        fallback_unix_secs: 1_700_000_000,
-        ..SignatureEnv::default()
-    };
-    let main_opened = open_fail_closed(&main_wt, &d_env, &OpenHooks::default()).unwrap();
-    TaskStore::init(&main_opened, &d_env, "BARE", None, &sig_env, false).unwrap();
+        let main_wt = container.join("main");
+        run_git(
+            &bare_git,
+            &["worktree", "add", main_wt.to_str().unwrap(), "main"],
+        );
+        run_git(&bare_git, &["config", "user.name", "Tester"]);
+        run_git(
+            &bare_git,
+            &["config", "user.email", "tester@example.invalid"],
+        );
 
-    write_executable(
-        &bin_dir.join("pi"),
-        &format!(
-            r#"#!/bin/sh
+        let d_env = clean_env(&home);
+        let sig_env = SignatureEnv {
+            author_name: Some("Tester".to_string()),
+            author_email: Some("tester@example.invalid".to_string()),
+            committer_name: Some("Tester".to_string()),
+            committer_email: Some("tester@example.invalid".to_string()),
+            fallback_unix_secs: 1_700_000_000,
+            ..SignatureEnv::default()
+        };
+        let main_opened = open_fail_closed(&main_wt, &d_env, &OpenHooks::default()).unwrap();
+        TaskStore::init(&main_opened, &d_env, "BARE", None, &sig_env, false).unwrap();
+
+        write_executable(
+            &bin_dir.join("pi"),
+            &format!(
+                r#"#!/bin/sh
 set -e
 session=""
 while [ "$#" -gt 0 ]; do
@@ -1149,18 +1220,27 @@ git add "bare-${{TASKS_NUMBER}}.txt"
 git commit -q -m "feat: bare task ${{TASKS_NUMBER}}"
 echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Completed bare task '"${{TASKS_NUMBER}}"'"}}]}}}}'
 "#,
-            cap = cap_dir.display()
-        ),
-    );
+                cap = cap_dir.display()
+            ),
+        );
 
-    let base_path = std::env::var("PATH").unwrap_or_default();
-    let path_val = format!("{}:{base_path}", bin_dir.display());
-    let canon_container = fs::canonicalize(&container).unwrap();
+        let base_path = std::env::var("PATH").unwrap_or_default();
+        let path_val = format!("{}:{base_path}", bin_dir.display());
+        Self {
+            _tmp: tmp,
+            home,
+            cap_dir,
+            container,
+            bare_git,
+            main_wt,
+            path_val,
+        }
+    }
 
-    let run_in = |dir: &std::path::Path, args: &[&str]| -> (i32, String, String) {
-        let mut cmd = tasks_cmd(dir, &home);
+    fn run_in(&self, dir: &Path, args: &[&str]) -> (i32, String, String) {
+        let mut cmd = tasks_cmd(dir, &self.home);
         cmd.args(args)
-            .env("PATH", &path_val)
+            .env("PATH", &self.path_val)
             .env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", "safe.bareRepository")
             .env("GIT_CONFIG_VALUE_0", "explicit");
@@ -1170,21 +1250,26 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
             String::from_utf8_lossy(&out.stdout).into_owned(),
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
-    };
+    }
+}
 
-    // 1. Foreground `tasks go` from `<container>/` under `safe.bareRepository=explicit`.
-    let (code, out, err) = run_in(&container, &["go", "Foreground bare go"]);
+#[test]
+fn tasks_go_foreground_from_bare_in_dot_git_container_root() {
+    let fx = BareContainerFixture::new();
+    let canon_container = fs::canonicalize(&fx.container).unwrap();
+
+    let (code, out, err) = fx.run_in(&fx.container, &["go", "Foreground bare go"]);
     assert_eq!(code, 0, "tasks go failed:\nout={out}\nerr={err}");
     assert!(
         out.contains("BARE-1 (Foreground bare go) merged into local main."),
         "out={out}"
     );
-    assert!(container.join("tasks").is_dir());
+    assert!(fx.container.join("tasks").is_dir());
     assert_eq!(
-        fs::read_to_string(main_wt.join("bare-1.txt")).unwrap(),
+        fs::read_to_string(fx.main_wt.join("bare-1.txt")).unwrap(),
         "bare-work-1\n"
     );
-    let cap1 = fs::read_to_string(cap_dir.join("task-1.txt")).unwrap();
+    let cap1 = fs::read_to_string(fx.cap_dir.join("task-1.txt")).unwrap();
     assert!(
         cap1.contains(&format!("PWD={}\n", canon_container.display())),
         "expected pi cwd to be container root, got:\n{cap1}"
@@ -1197,55 +1282,73 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
         "expected worktree under container/.agent-worktrees, got:\n{cap1}"
     );
     assert!(
-        !container.join(".agent-worktrees/bare-1").exists(),
+        !fx.container.join(".agent-worktrees/bare-1").exists(),
         "merged task worktree should be auto-removed"
     );
+}
 
-    // 2. Background `tasks go --background` from `<container>/`.
-    let (code, out, err) = run_in(&container, &["go", "--background", "Background bare go"]);
+#[test]
+fn tasks_go_background_from_bare_in_dot_git_container_root() {
+    let fx = BareContainerFixture::new();
+    let mut guard = ProcessGroupGuard::new();
+
+    let (code, out, err) = fx.run_in(&fx.container, &["go", "--background", "Background bare go"]);
     assert_eq!(
         code, 0,
         "tasks go --background failed:\nout={out}\nerr={err}"
     );
-    assert!(out.contains("BARE-2: Background bare go"), "out={out}");
+    assert!(out.contains("BARE-1: Background bare go"), "out={out}");
     assert!(out.contains("Checkout: "), "out={out}");
     let bg_pid = parse_bg_pid(&out);
+    guard.push(bg_pid);
     wait_until(
         Duration::from_secs(15),
         "background bare go worker to finish and merge",
-        || !pid_alive(bg_pid) && main_wt.join("bare-2.txt").is_file(),
+        || !pid_alive(bg_pid) && fx.main_wt.join("bare-1.txt").is_file(),
     );
     assert_eq!(
-        fs::read_to_string(main_wt.join("bare-2.txt")).unwrap(),
-        "bare-work-2\n"
+        fs::read_to_string(fx.main_wt.join("bare-1.txt")).unwrap(),
+        "bare-work-1\n"
     );
+}
 
-    // 3. `tasks create` + `tasks run 3` from `<container>/`.
-    let (code, _, err) = run_in(&container, &["create", "Run bare task", "--body", "Run it"]);
-    assert_eq!(code, 0, "tasks create 3 failed: {err}");
-    let (code, out, err) = run_in(&container, &["run", "3"]);
-    assert_eq!(code, 0, "tasks run 3 failed:\nout={out}\nerr={err}");
+#[test]
+fn tasks_run_from_bare_in_dot_git_container_root() {
+    let fx = BareContainerFixture::new();
+
+    let (code, _, err) = fx.run_in(
+        &fx.container,
+        &["create", "Run bare task", "--body", "Run it"],
+    );
+    assert_eq!(code, 0, "tasks create 1 failed: {err}");
+    let (code, out, err) = fx.run_in(&fx.container, &["run", "1"]);
+    assert_eq!(code, 0, "tasks run 1 failed:\nout={out}\nerr={err}");
     assert!(
-        out.contains("BARE-3 (Run bare task) merged into local main."),
+        out.contains("BARE-1 (Run bare task) merged into local main."),
         "out={out}"
     );
     assert_eq!(
-        fs::read_to_string(main_wt.join("bare-3.txt")).unwrap(),
-        "bare-work-3\n"
+        fs::read_to_string(fx.main_wt.join("bare-1.txt")).unwrap(),
+        "bare-work-1\n"
     );
+}
 
-    // 4. `tasks go` from inside `<container>/.git` fails closed without creating a task.
-    let (code, _, err) = run_in(&bare_git, &["go", "Blocked inside dot git"]);
+#[test]
+fn tasks_go_from_inside_bare_dot_git_fails_closed() {
+    let fx = BareContainerFixture::new();
+
+    let (code, _, err) = fx.run_in(&fx.bare_git, &["go", "Blocked inside dot git"]);
     assert_eq!(code, 1, "tasks go inside .git/ must fail");
     assert!(
         err.contains("run task commands from an implementation worktree"),
         "got: {err}"
     );
-    let opened_after = open_fail_closed(&main_wt, &d_env, &OpenHooks::default()).unwrap();
+    let d_env = clean_env(&fx.home);
+    let opened_after = open_fail_closed(&fx.main_wt, &d_env, &OpenHooks::default()).unwrap();
     let store_after = TaskStore::open(&opened_after, &d_env).unwrap();
     assert!(
-        store_after.read(4).is_err(),
-        "rejected tasks go inside .git/ must not create BARE-4"
+        store_after.read(1).is_err(),
+        "rejected tasks go inside .git/ must not create BARE-1"
     );
 }
 

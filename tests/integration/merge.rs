@@ -37,185 +37,205 @@ fn write_hook(hooks_dir: &Path, name: &str, body: &str) -> PathBuf {
     p
 }
 
+fn setup_committed_task_worktree(
+    repo: &Path,
+    home: &Path,
+    tmp: &TempDir,
+    title: &str,
+    wt_name: &str,
+    file: &str,
+    content: &str,
+) -> PathBuf {
+    let (code, _, err) = invoke(repo, home, &["create", title, "--body", "b"]);
+    assert_eq!(code, 0, "{err}");
+    let wt = add_task_worktree(repo, tmp, wt_name, "task/mrg-1", "main");
+    fs::write(wt.join(file), content).unwrap();
+    run_git(&wt, &["add", file]);
+    run_git(&wt, &["commit", "-m", file]);
+    wt
+}
+
 #[test]
-fn auto_removal_safety_cwd_submodule_nested_git_nested_worktree_and_discard_ignored() {
-    // 1. Clean checkout with gitignored build files IS removed (discard_ignored = true).
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        fs::write(repo.join(".gitignore"), "target/\n*.tmp\n").unwrap();
-        run_git(&repo, &["add", ".gitignore"]);
-        run_git(&repo, &["commit", "-m", "add gitignore"]);
+fn auto_removal_discards_gitignored_files_in_clean_checkout() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    fs::write(repo.join(".gitignore"), "target/\n*.tmp\n").unwrap();
+    run_git(&repo, &["add", ".gitignore"]);
+    run_git(&repo, &["commit", "-m", "add gitignore"]);
 
-        let (code, _, err) = invoke(&repo, &home, &["create", "Clean ignored", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-        let wt = add_task_worktree(&repo, &tmp, "wt-1", "task/mrg-1", "main");
-        fs::write(wt.join("feat.txt"), "ok\n").unwrap();
-        run_git(&wt, &["add", "feat.txt"]);
-        run_git(&wt, &["commit", "-m", "feat"]);
-        // Create gitignored build artifacts inside the task checkout.
-        fs::create_dir_all(wt.join("target/debug")).unwrap();
-        fs::write(wt.join("target/debug/out.o"), "obj").unwrap();
-        fs::write(wt.join("scratch.tmp"), "tmp").unwrap();
+    let wt = setup_committed_task_worktree(
+        &repo,
+        &home,
+        &tmp,
+        "Clean ignored",
+        "wt-1",
+        "feat.txt",
+        "ok\n",
+    );
+    // Create gitignored build artifacts inside the task checkout.
+    fs::create_dir_all(wt.join("target/debug")).unwrap();
+    fs::write(wt.join("target/debug/out.o"), "obj").unwrap();
+    fs::write(wt.join("scratch.tmp"), "tmp").unwrap();
 
-        let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
-        assert_eq!(code, 0, "stderr={err}");
-        assert!(out.contains("merged into local main."), "out={out}");
-        assert!(
-            !err.contains("Kept checkout"),
-            "should auto-remove ignored files: err={err}"
-        );
-        assert!(
-            !wt.exists(),
-            "task worktree with only gitignored files must be removed"
-        );
-    }
+    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(out.contains("merged into local main."), "out={out}");
+    assert!(
+        !err.contains("Kept checkout"),
+        "should auto-remove ignored files: err={err}"
+    );
+    assert!(
+        !wt.exists(),
+        "task worktree with only gitignored files must be removed"
+    );
+}
 
-    // 2. Cwd inside checkout refuses removal and prints `Kept checkout <path>: ...`.
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        let (code, _, err) = invoke(&repo, &home, &["create", "Cwd inside", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-        let wt = add_task_worktree(&repo, &tmp, "wt-cwd", "task/mrg-1", "main");
-        fs::write(wt.join("a.txt"), "hello\n").unwrap();
-        run_git(&wt, &["add", "a.txt"]);
-        run_git(&wt, &["commit", "-m", "a"]);
+#[test]
+fn auto_removal_keeps_checkout_when_cwd_is_inside_it() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    let wt = setup_committed_task_worktree(
+        &repo,
+        &home,
+        &tmp,
+        "Cwd inside",
+        "wt-cwd",
+        "a.txt",
+        "hello\n",
+    );
 
-        let (code, out, err) = invoke(&wt, &home, &["merge"]);
-        assert_eq!(code, 0, "stderr={err}");
-        assert!(out.contains("merged into local main."), "out={out}");
-        assert!(
-            err.contains(&format!("Kept checkout {}: ", wt.display()))
-                && err.contains("current directory is inside this checkout"),
-            "expected Kept checkout notice, got: {err}"
-        );
-        assert!(wt.exists(), "worktree must be kept when cwd is inside it");
-    }
+    let (code, out, err) = invoke(&wt, &home, &["merge"]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(out.contains("merged into local main."), "out={out}");
+    assert!(
+        err.contains(&format!("Kept checkout {}: ", wt.display()))
+            && err.contains("current directory is inside this checkout"),
+        "expected Kept checkout notice, got: {err}"
+    );
+    assert!(wt.exists(), "worktree must be kept when cwd is inside it");
+}
 
-    // 3. Submodule (gitlink in index) refuses auto-removal and prints `Kept checkout`.
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        let sub_src = home.join("sub-src");
-        fs::create_dir(&sub_src).unwrap();
-        run_git(&sub_src, &["init", "-b", "main"]);
-        fs::write(sub_src.join("s.txt"), "sub\n").unwrap();
-        run_git(&sub_src, &["add", "s.txt"]);
-        run_git(&sub_src, &["commit", "-m", "sub init"]);
-        let sub_sha = run_git(&sub_src, &["rev-parse", "HEAD"]).trim().to_owned();
+#[test]
+fn auto_removal_keeps_checkout_containing_submodule_gitlink() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    let sub_src = home.join("sub-src");
+    fs::create_dir(&sub_src).unwrap();
+    run_git(&sub_src, &["init", "-b", "main"]);
+    fs::write(sub_src.join("s.txt"), "sub\n").unwrap();
+    run_git(&sub_src, &["add", "s.txt"]);
+    run_git(&sub_src, &["commit", "-m", "sub init"]);
+    let sub_sha = run_git(&sub_src, &["rev-parse", "HEAD"]).trim().to_owned();
 
-        let (code, _, err) = invoke(&repo, &home, &["create", "With submodule", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-        let wt = add_task_worktree(&repo, &tmp, "wt-sub", "task/mrg-1", "main");
-        // Add a gitlink entry directly to the index + empty subdir so it's clean with a gitlink.
-        fs::create_dir(wt.join("submod")).unwrap();
-        run_git(
-            &wt,
-            &[
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                &format!("160000,{sub_sha},submod"),
-            ],
-        );
-        run_git(&wt, &["commit", "-m", "add gitlink"]);
+    let (code, _, err) = invoke(&repo, &home, &["create", "With submodule", "--body", "b"]);
+    assert_eq!(code, 0, "{err}");
+    let wt = add_task_worktree(&repo, &tmp, "wt-sub", "task/mrg-1", "main");
+    // Add a gitlink entry directly to the index + empty subdir so it's clean with a gitlink.
+    fs::create_dir(wt.join("submod")).unwrap();
+    run_git(
+        &wt,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub_sha},submod"),
+        ],
+    );
+    run_git(&wt, &["commit", "-m", "add gitlink"]);
 
-        let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
-        assert_eq!(code, 0, "stderr={err}");
-        assert!(out.contains("merged into local main."), "out={out}");
-        assert!(
-            err.contains(&format!("Kept checkout {}: ", wt.display())) && err.contains("submodule"),
-            "expected submodule Kept checkout notice, got: {err}"
-        );
-        assert!(wt.exists(), "worktree containing submodule must be kept");
-    }
+    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(out.contains("merged into local main."), "out={out}");
+    assert!(
+        err.contains(&format!("Kept checkout {}: ", wt.display())) && err.contains("submodule"),
+        "expected submodule Kept checkout notice, got: {err}"
+    );
+    assert!(wt.exists(), "worktree containing submodule must be kept");
+}
 
-    // 4. Nested `.git` repository inside a gitignored directory refuses removal!
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        fs::write(repo.join(".gitignore"), "ignored-dir/\n").unwrap();
-        run_git(&repo, &["add", ".gitignore"]);
-        run_git(&repo, &["commit", "-m", "ignore dir"]);
+#[test]
+fn auto_removal_keeps_checkout_containing_nested_git_repo_in_ignored_dir() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    fs::write(repo.join(".gitignore"), "ignored-dir/\n").unwrap();
+    run_git(&repo, &["add", ".gitignore"]);
+    run_git(&repo, &["commit", "-m", "ignore dir"]);
 
-        let (code, _, err) = invoke(&repo, &home, &["create", "Nested git", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-        let wt = add_task_worktree(&repo, &tmp, "wt-nested-git", "task/mrg-1", "main");
-        fs::write(wt.join("c.txt"), "c\n").unwrap();
-        run_git(&wt, &["add", "c.txt"]);
-        run_git(&wt, &["commit", "-m", "c"]);
+    let wt = setup_committed_task_worktree(
+        &repo,
+        &home,
+        &tmp,
+        "Nested git",
+        "wt-nested-git",
+        "c.txt",
+        "c\n",
+    );
 
-        let nested_repo = wt.join("ignored-dir/nested");
-        fs::create_dir_all(&nested_repo).unwrap();
-        run_git(&nested_repo, &["init", "-b", "main"]);
+    let nested_repo = wt.join("ignored-dir/nested");
+    fs::create_dir_all(&nested_repo).unwrap();
+    run_git(&nested_repo, &["init", "-b", "main"]);
 
-        let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
-        assert_eq!(code, 0, "stderr={err}");
-        assert!(out.contains("merged into local main."), "out={out}");
-        assert!(
-            err.contains(&format!("Kept checkout {}: ", wt.display()))
-                && err.contains("nested Git repository"),
-            "expected nested Git repository Kept checkout notice, got: {err}"
-        );
-        assert!(
-            nested_repo.join(".git").exists(),
-            "nested git repo must be preserved"
-        );
-    }
+    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(out.contains("merged into local main."), "out={out}");
+    assert!(
+        err.contains(&format!("Kept checkout {}: ", wt.display()))
+            && err.contains("nested Git repository"),
+        "expected nested Git repository Kept checkout notice, got: {err}"
+    );
+    assert!(
+        nested_repo.join(".git").exists(),
+        "nested git repo must be preserved"
+    );
+}
 
-    // 5. Nested registered worktree inside checkout refuses removal!
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        fs::write(repo.join(".gitignore"), "inner-wt/\n").unwrap();
-        run_git(&repo, &["add", ".gitignore"]);
-        run_git(&repo, &["commit", "-m", "ignore inner-wt"]);
+#[test]
+fn auto_removal_refuses_checkout_containing_nested_registered_worktree() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    fs::write(repo.join(".gitignore"), "inner-wt/\n").unwrap();
+    run_git(&repo, &["add", ".gitignore"]);
+    run_git(&repo, &["commit", "-m", "ignore inner-wt"]);
 
-        let (code, _, err) = invoke(&repo, &home, &["create", "Nested wt", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-        let wt = add_task_worktree(&repo, &tmp, "wt-outer", "task/mrg-1", "main");
-        fs::write(wt.join("d.txt"), "d\n").unwrap();
-        run_git(&wt, &["add", "d.txt"]);
-        run_git(&wt, &["commit", "-m", "d"]);
+    let wt =
+        setup_committed_task_worktree(&repo, &home, &tmp, "Nested wt", "wt-outer", "d.txt", "d\n");
 
-        let inner_wt = wt.join("inner-wt");
-        run_git(
-            &repo,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                "other-branch",
-                inner_wt.to_str().unwrap(),
-                "main",
-            ],
-        );
+    let inner_wt = wt.join("inner-wt");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "other-branch",
+            inner_wt.to_str().unwrap(),
+            "main",
+        ],
+    );
 
-        let opened = open_fail_closed(&repo, &clean_env(&home), &OpenHooks::default()).unwrap();
-        let wt_open = open_fail_closed(&wt, &clean_env(&home), &OpenHooks::default()).unwrap();
-        let head = read_head(&wt_open).unwrap();
-        let exp = ExpectedWorktreePaths {
-            git_dir: wt_open.git_dir.clone(),
-            common_dir: wt_open.common_dir.clone(),
-            work_dir: wt.clone(),
-        };
-        let err = remove_worktree_with_cwd(
-            &opened,
-            &clean_env(&home),
-            "wt-outer",
-            &exp,
-            &head,
-            true,
-            Some(&repo),
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("another registered worktree"),
-            "expected nested registered worktree refusal, got: {err}"
-        );
-        assert!(inner_wt.exists());
-    }
+    let opened = open_fail_closed(&repo, &clean_env(&home), &OpenHooks::default()).unwrap();
+    let wt_open = open_fail_closed(&wt, &clean_env(&home), &OpenHooks::default()).unwrap();
+    let head = read_head(&wt_open).unwrap();
+    let exp = ExpectedWorktreePaths {
+        git_dir: wt_open.git_dir.clone(),
+        common_dir: wt_open.common_dir.clone(),
+        work_dir: wt.clone(),
+    };
+    let err = remove_worktree_with_cwd(
+        &opened,
+        &clean_env(&home),
+        "wt-outer",
+        &exp,
+        &head,
+        true,
+        Some(&repo),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("another registered worktree"),
+        "expected nested registered worktree refusal, got: {err}"
+    );
+    assert!(inner_wt.exists());
 }
 
 #[test]
@@ -1551,7 +1571,7 @@ fn merge_task_syncs_linked_and_primary_destination_worktrees_and_preflights_befo
 }
 
 #[test]
-fn merge_task_unchecked_out_dest_passes_common_dir_to_verifier_and_signer() {
+fn merge_task_unchecked_out_dest_passes_common_dir_to_verifier() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = init_tasks_repo_with(&tmp, "T", Some("main"), true).0;
     let env = clean_env(tmp.path());
@@ -1675,9 +1695,23 @@ echo 'Good "git" signature for alice@example.invalid with ED25519 key SHA256:abc
             "unchecked-out verifier must run in common_dir ({expected_dir}), not caller work_dir"
         );
     }
+}
 
-    // Also verify `sign_payload` runs in `common_dir` for a diverged 3-way merge
-    // into an unchecked-out destination!
+#[test]
+fn merge_task_unchecked_out_dest_passes_common_dir_to_signer() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_tasks_repo_with(&tmp, "T", Some("main"), true).0;
+    let env = clean_env(tmp.path());
+    let common_dir = fs::canonicalize(repo_dir.join(".git")).unwrap();
+
+    // Advance `topic/unchecked` by one commit ahead of `main`, then switch back
+    // to `main` so `topic/unchecked` is unchecked out and diverged from `task/t-1`.
+    run_git(&repo_dir, &["checkout", "-b", "topic/unchecked", "main"]);
+    fs::write(repo_dir.join("topic-base.txt"), "topic\n").unwrap();
+    run_git(&repo_dir, &["add", "topic-base.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "advance topic"]);
+    run_git(&repo_dir, &["checkout", "main"]);
+
     let topic_tip_before = {
         let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
         reference_exact(&opened, "refs/heads/topic/unchecked")
@@ -1685,6 +1719,7 @@ echo 'Good "git" signature for alice@example.invalid with ED25519 key SHA256:abc
             .id
             .unwrap()
     };
+
     let signer_pwd_log = tmp.path().join("signer-pwd.log");
     let fake_gpg_sign = tmp.path().join("fake-gpg-sign.sh");
     write_executable(
@@ -1708,7 +1743,6 @@ printf -- '-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n-----END PGP SIGNATURE----
         ),
     )
     .unwrap();
-    run_git(&repo_dir, &["config", "--unset", "merge.verifySignatures"]);
     run_git(
         &repo_dir,
         &[
@@ -1718,24 +1752,24 @@ printf -- '-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n-----END PGP SIGNATURE----
         ],
     );
 
-    // Create task 2 from `main` (which is behind `topic/unchecked`, forcing a 3-way merge!).
+    // Create task 1 from `main` (behind `topic/unchecked`, forcing a 3-way merge!).
     create_task_record(
         &repo_dir,
         &env,
         "T",
-        2,
+        1,
         "Diverged signed unchecked merge",
         Some("topic/unchecked"),
     );
-    run_git(&repo_dir, &["branch", "task/t-2", "main"]);
-    let wt_t2 = tmp.path().join("wt-t2");
+    run_git(&repo_dir, &["branch", "task/t-1", "main"]);
+    let wt_t1 = tmp.path().join("wt-t1");
     run_git(
         &repo_dir,
-        &["worktree", "add", wt_t2.to_str().unwrap(), "task/t-2"],
+        &["worktree", "add", wt_t1.to_str().unwrap(), "task/t-1"],
     );
-    fs::write(wt_t2.join("side2.txt"), "side2\n").unwrap();
-    run_git(&wt_t2, &["add", "side2.txt"]);
-    run_git(&wt_t2, &["commit", "-m", "side2"]);
+    fs::write(wt_t1.join("side2.txt"), "side2\n").unwrap();
+    run_git(&wt_t1, &["add", "side2.txt"]);
+    run_git(&wt_t1, &["commit", "-m", "side2"]);
 
     {
         let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
@@ -1745,14 +1779,16 @@ printf -- '-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n-----END PGP SIGNATURE----
             &opened,
             &env,
             &mut store,
-            2,
+            1,
             None,
             &test_sig_env(),
             &mut out,
         )
         .unwrap();
     }
+
     let signer_pwds = fs::read_to_string(&signer_pwd_log).unwrap();
+    let expected_dir = common_dir.to_string_lossy();
     assert!(!signer_pwds.trim().is_empty());
     for line in signer_pwds.lines() {
         assert_eq!(
@@ -1766,6 +1802,12 @@ printf -- '-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n-----END PGP SIGNATURE----
         .id
         .unwrap();
     assert_ne!(topic_tip_after, topic_tip_before);
+    let merge_commit = opened.repo.find_commit(topic_tip_after).unwrap();
+    assert_eq!(
+        merge_commit.parent_ids().count(),
+        2,
+        "expected a 3-way merge commit on topic/unchecked"
+    );
 }
 
 #[test]

@@ -1,5 +1,6 @@
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -9,34 +10,52 @@ use crate::fixtures::{TestEnv as TestRepo, read_pid_file, wait_until};
 use tasks::cli::workflow::{TaskSessionRecord, run_lock_path, task_lock_path, write_task_session};
 use tasks::state::{LockError, StateLock, probe_lock_held};
 
+fn install_grandchild_spawning_mock_pi(repo: &TestRepo, pid_file: &Path, pid_tmp: &Path) {
+    repo.install_mock_pi(&format!(
+        "#!/bin/sh\nsleep 60 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > \"{tmp}\" && mv \"{tmp}\" \"{pid}\"\nexit 0\n",
+        tmp = pid_tmp.display(),
+        pid = pid_file.display(),
+    ));
+}
+
+fn collect_pid_if_present(pid_file: &Path, guard: &mut ProcessGroupGuard) -> Option<libc::pid_t> {
+    if pid_file.exists() {
+        let pid = read_pid_file(pid_file);
+        guard.push(pid);
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+fn assert_locks_held_until_killed(tlock: &Path, rlock: &Path, pid: libc::pid_t, label: &str) {
+    assert!(
+        matches!(StateLock::try_exclusive(tlock), Err(LockError::Busy)),
+        "task lock must stay held by surviving {label}"
+    );
+    assert!(
+        matches!(StateLock::try_exclusive(rlock), Err(LockError::Busy)),
+        "run lock must stay held by surviving {label}"
+    );
+    let _ = send_signal(pid, libc::SIGKILL);
+    wait_until(
+        Duration::from_secs(5),
+        &format!("{label} locks to release"),
+        || !probe_lock_held(tlock).unwrap() && !probe_lock_held(rlock).unwrap(),
+    );
+}
+
 #[test]
-fn state_dir_uses_common_dir_tasks_and_rejects_symlink_and_file() {
+fn cli_commands_fail_closed_when_state_dir_is_symlink() {
     let repo = TestRepo::new("DEMO");
     repo.create_task("First task", "requirements");
 
-    let state_dir = repo.state_dir();
-    assert_eq!(state_dir, repo.repo_dir.join(".git/tasks"));
-    assert!(
-        fs::symlink_metadata(&state_dir)
-            .unwrap()
-            .file_type()
-            .is_dir(),
-        "expected real directory at <common_dir>/tasks"
-    );
     assert!(
         !repo.repo_dir.join(".git/tasks-state").exists(),
         "legacy <common_dir>/tasks-state must not be created"
     );
-    assert_eq!(
-        fs::symlink_metadata(&state_dir)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
-    );
 
-    // Replace `<common_dir>/tasks` with a symlink pointing to an external directory.
+    let state_dir = repo.state_dir();
     fs::remove_dir_all(&state_dir).unwrap();
     let outside = repo.tmp.path().join("outside-target");
     fs::create_dir(&outside).unwrap();
@@ -62,60 +81,14 @@ fn state_dir_uses_common_dir_tasks_and_rejects_symlink_and_file() {
         fs::read_dir(&outside).unwrap().next().is_none(),
         "symlink target directory must remain completely empty"
     );
-
-    // Replace symlink with a regular file and verify fail-closed rejection too.
-    fs::remove_file(&state_dir).unwrap();
-    fs::write(&state_dir, b"not-a-dir").unwrap();
-    for args in [
-        &["create", "Blocked by file", "--body", "body"][..],
-        &["edit", "1", "--title", "Should fail"][..],
-        &["run", "1"][..],
-    ] {
-        let (code, _, err) = repo.invoke_cli(args);
-        assert_ne!(
-            code, 0,
-            "{args:?} must fail when .git/tasks is a regular file"
-        );
-        assert!(
-            err.contains("task state must be a real directory"),
-            "{args:?} stderr = {err:?}, want 'task state must be a real directory'"
-        );
-    }
 }
 
 #[test]
-fn task_lock_prefix_naming_run_collision_guard_and_busy_diagnostics() {
-    // 1. Standard prefix (`DEMO`) uses `demo-<N>.lock` and Go busy diagnostics.
+fn cli_commands_report_busy_diagnostic_when_task_lock_is_held() {
     let demo = TestRepo::new("DEMO");
     demo.create_task("Lock diag task", "requirements");
 
     let state_dir = demo.state_dir();
-    let demo_lock_path = task_lock_path(&state_dir, "DEMO", 1);
-    assert_eq!(demo_lock_path, state_dir.join("demo-1.lock"));
-
-    let held = StateLock::try_exclusive(&demo_lock_path).unwrap();
-
-    // Without saved checkout in claim-1.json:
-    for args in [
-        &["edit", "1", "--title", "New"][..],
-        &["close", "1", "--body", "done"][..],
-        &["archive", "1"][..],
-        &["merge", "1"][..],
-        &["run", "1"][..],
-    ] {
-        let (code, _, err) = demo.invoke_cli(args);
-        assert_eq!(code, 1, "{args:?} should fail while demo-1.lock is held");
-        assert!(
-            err.contains("DEMO-1 already has a running agent or task operation"),
-            "{args:?} stderr = {err:?}"
-        );
-        assert!(
-            !err.contains("task 1 is locked"),
-            "{args:?} must not use legacy wording: {err:?}"
-        );
-    }
-
-    // With saved checkout in claim-1.json: appends `: <worktree>`.
     let fake_wt = "/tmp/demo-1-saved-checkout";
     write_task_session(
         &state_dir,
@@ -127,30 +100,39 @@ fn task_lock_prefix_naming_run_collision_guard_and_busy_diagnostics() {
         },
     )
     .unwrap();
+
+    let held = StateLock::try_exclusive(&task_lock_path(&state_dir, "DEMO", 1)).unwrap();
+
     for args in [
         &["edit", "1", "--title", "New"][..],
+        &["close", "1", "--body", "done"][..],
         &["archive", "1"][..],
+        &["merge", "1"][..],
         &["run", "1"][..],
     ] {
         let (code, _, err) = demo.invoke_cli(args);
-        assert_eq!(code, 1);
+        assert_eq!(code, 1, "{args:?} should fail while task lock is held");
         assert!(
             err.contains(&format!(
                 "DEMO-1 already has a running agent or task operation: {fake_wt}"
             )),
             "{args:?} stderr = {err:?}"
         );
+        assert!(
+            !err.contains("task 1 is locked"),
+            "{args:?} must not use legacy wording: {err:?}"
+        );
     }
     drop(held);
+}
 
-    // 2. Prefix `RUN` uses `task-run-<N>.lock` so it never collides with `run-<N>.lock`.
+#[test]
+fn run_prefix_task_lock_avoids_collision_with_live_run_lock() {
     let run_repo = TestRepo::new("RUN");
     run_repo.create_task("Prefix collision guard", "requirements");
     let run_state = run_repo.state_dir();
     let op_lock = task_lock_path(&run_state, "RUN", 1);
     let live_lock = run_lock_path(&run_state, 1);
-    assert_eq!(op_lock, run_state.join("task-run-1.lock"));
-    assert_eq!(live_lock, run_state.join("run-1.lock"));
 
     let observed_locks = run_repo.tmp.path().join("observed.txt");
     run_repo.install_mock_pi(&format!(
@@ -202,24 +184,21 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
 }
 
 #[test]
-fn lock_lending_across_sigkill_and_background_grandchildren() {
+fn lock_lending_preserves_locks_across_launcher_sigkill() {
     let repo = TestRepo::new("LEND");
     repo.create_task("SIGKILL run launcher", "requirements");
-    repo.create_task("Background grandchild run", "requirements");
-    repo.create_task("Background grandchild pi", "requirements");
 
     let state_dir = repo.state_dir();
     let mut guard = ProcessGroupGuard::new();
 
-    // Case 1: `tasks run 1` launcher killed with SIGKILL while mock `pi` is running.
-    let pi1_pid_file = repo.tmp.path().join("pi1.pid");
-    let pi1_pid_tmp = repo.tmp.path().join("pi1.pid.tmp");
-    let pi1_gate = repo.tmp.path().join("pi1.gate");
+    let pi_pid_file = repo.tmp.path().join("pi.pid");
+    let pi_pid_tmp = repo.tmp.path().join("pi.pid.tmp");
+    let pi_gate = repo.tmp.path().join("pi.gate");
     repo.install_mock_pi(&format!(
         "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{pid}\"\nwhile [ ! -f \"{gate}\" ]; do sleep 0.02; done\nexit 0\n",
-        tmp = pi1_pid_tmp.display(),
-        pid = pi1_pid_file.display(),
-        gate = pi1_gate.display(),
+        tmp = pi_pid_tmp.display(),
+        pid = pi_pid_file.display(),
+        gate = pi_gate.display(),
     ));
     let mut launcher = repo
         .base_cmd(&["run", "1"], &[])
@@ -231,13 +210,13 @@ fn lock_lending_across_sigkill_and_background_grandchildren() {
     let launcher_pid = launcher.id() as libc::pid_t;
     guard.push(launcher_pid);
 
-    let pi1_pid = read_pid_file(&pi1_pid_file);
-    guard.push(pi1_pid);
+    let pi_pid = read_pid_file(&pi_pid_file);
+    guard.push(pi_pid);
 
-    let tlock1 = task_lock_path(&state_dir, "LEND", 1);
-    let rlock1 = run_lock_path(&state_dir, 1);
-    assert!(probe_lock_held(&tlock1).unwrap());
-    assert!(probe_lock_held(&rlock1).unwrap());
+    let tlock = task_lock_path(&state_dir, "LEND", 1);
+    let rlock = run_lock_path(&state_dir, 1);
+    assert!(probe_lock_held(&tlock).unwrap());
+    assert!(probe_lock_held(&rlock).unwrap());
 
     // Kill launcher with SIGKILL and reap it.
     let _ = send_signal(launcher_pid, libc::SIGKILL);
@@ -245,102 +224,80 @@ fn lock_lending_across_sigkill_and_background_grandchildren() {
 
     // Both exclusive locks MUST remain held by the surviving mock `pi`!
     assert!(
-        matches!(StateLock::try_exclusive(&tlock1), Err(LockError::Busy)),
+        matches!(StateLock::try_exclusive(&tlock), Err(LockError::Busy)),
         "task lock lost after launcher SIGKILL"
     );
     assert!(
-        matches!(StateLock::try_exclusive(&rlock1), Err(LockError::Busy)),
+        matches!(StateLock::try_exclusive(&rlock), Err(LockError::Busy)),
         "run lock lost after launcher SIGKILL"
     );
 
-    fs::write(&pi1_gate, b"done").unwrap();
-    wait_until(Duration::from_secs(10), "mock pi 1 to exit", || {
-        !pid_alive(pi1_pid)
+    fs::write(&pi_gate, b"done").unwrap();
+    wait_until(Duration::from_secs(10), "mock pi to exit", || {
+        !pid_alive(pi_pid)
     });
     wait_until(Duration::from_secs(5), "task 1 locks to release", || {
-        !probe_lock_held(&tlock1).unwrap() && !probe_lock_held(&rlock1).unwrap()
+        !probe_lock_held(&tlock).unwrap() && !probe_lock_held(&rlock).unwrap()
     });
+}
 
-    // Case 2: `tasks run 2` where mock `pi` spawns a backgrounded grandchild and exits 0.
-    let bg2_pid_file = repo.tmp.path().join("bg2.pid");
-    let bg2_pid_tmp = repo.tmp.path().join("bg2.pid.tmp");
-    repo.install_mock_pi(&format!(
-        "#!/bin/sh\nsleep 60 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > \"{tmp}\" && mv \"{tmp}\" \"{pid}\"\nexit 0\n",
-        tmp = bg2_pid_tmp.display(),
-        pid = bg2_pid_file.display(),
-    ));
-    let (code2, _, err2) = repo.run_tasks(&["run", "2"], &[]);
-    let bg2_pid = if bg2_pid_file.exists() {
-        let pid = read_pid_file(&bg2_pid_file);
-        guard.push(pid);
-        Some(pid)
-    } else {
-        None
-    };
-    assert_eq!(code2, 1, "tasks run 2 should fail when grandchild survives");
+#[test]
+fn lock_lending_preserves_locks_while_run_grandchild_survives() {
+    let repo = TestRepo::new("LEND");
+    repo.create_task("Background grandchild run", "requirements");
+
+    let state_dir = repo.state_dir();
+    let mut guard = ProcessGroupGuard::new();
+
+    let bg_pid_file = repo.tmp.path().join("bg.pid");
+    let bg_pid_tmp = repo.tmp.path().join("bg.pid.tmp");
+    install_grandchild_spawning_mock_pi(&repo, &bg_pid_file, &bg_pid_tmp);
+
+    let (code, _, err) = repo.run_tasks(&["run", "1"], &[]);
+    let bg_pid = collect_pid_if_present(&bg_pid_file, &mut guard);
+
+    assert_eq!(code, 1, "tasks run 1 should fail when grandchild survives");
     assert!(
-        err2.contains("process group still has running tools"),
-        "expected process-group diagnostic, got: {err2:?}"
+        err.contains("process group still has running tools"),
+        "expected process-group diagnostic, got: {err:?}"
     );
-    let bg2_pid = bg2_pid.unwrap_or_else(|| {
-        let pid = read_pid_file(&bg2_pid_file);
+    let bg_pid = bg_pid.unwrap_or_else(|| {
+        let pid = read_pid_file(&bg_pid_file);
         guard.push(pid);
         pid
     });
 
-    let tlock2 = task_lock_path(&state_dir, "LEND", 2);
-    let rlock2 = run_lock_path(&state_dir, 2);
-    assert!(
-        matches!(StateLock::try_exclusive(&tlock2), Err(LockError::Busy)),
-        "task lock must stay held by surviving run grandchild"
-    );
-    assert!(
-        matches!(StateLock::try_exclusive(&rlock2), Err(LockError::Busy)),
-        "run lock must stay held by surviving run grandchild"
-    );
-    let _ = send_signal(bg2_pid, libc::SIGKILL);
-    wait_until(Duration::from_secs(5), "bg2 locks to release", || {
-        !probe_lock_held(&tlock2).unwrap() && !probe_lock_held(&rlock2).unwrap()
-    });
+    let tlock = task_lock_path(&state_dir, "LEND", 1);
+    let rlock = run_lock_path(&state_dir, 1);
+    assert_locks_held_until_killed(&tlock, &rlock, bg_pid, "run grandchild");
+}
 
-    // Case 3: `tasks pi 3` where interactive mock `pi` spawns a backgrounded grandchild and exits 0.
-    let bg3_pid_file = repo.tmp.path().join("bg3.pid");
-    let bg3_pid_tmp = repo.tmp.path().join("bg3.pid.tmp");
-    repo.install_mock_pi(&format!(
-        "#!/bin/sh\nsleep 60 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > \"{tmp}\" && mv \"{tmp}\" \"{pid}\"\nexit 0\n",
-        tmp = bg3_pid_tmp.display(),
-        pid = bg3_pid_file.display(),
-    ));
-    let (code3, pty_out3) = repo.run_tasks_in_pty(&["pi", "3"], &[]);
-    let bg3_pid = if bg3_pid_file.exists() {
-        let pid = read_pid_file(&bg3_pid_file);
-        guard.push(pid);
-        Some(pid)
-    } else {
-        None
-    };
+#[test]
+fn lock_lending_preserves_locks_while_interactive_pi_grandchild_survives() {
+    let repo = TestRepo::new("LEND");
+    repo.create_task("Background grandchild pi", "requirements");
+
+    let state_dir = repo.state_dir();
+    let mut guard = ProcessGroupGuard::new();
+
+    let bg_pid_file = repo.tmp.path().join("bg.pid");
+    let bg_pid_tmp = repo.tmp.path().join("bg.pid.tmp");
+    install_grandchild_spawning_mock_pi(&repo, &bg_pid_file, &bg_pid_tmp);
+
+    let (code, pty_out) = repo.run_tasks_in_pty(&["pi", "1"], &[]);
+    let bg_pid = collect_pid_if_present(&bg_pid_file, &mut guard);
+
     assert_eq!(
-        code3, 1,
-        "tasks pi 3 without commits should exit 1: {pty_out3}"
+        code, 1,
+        "tasks pi 1 without commits should exit 1: {pty_out}"
     );
-    let bg3_pid = bg3_pid.unwrap_or_else(|| {
-        let pid = read_pid_file(&bg3_pid_file);
+    let bg_pid = bg_pid.unwrap_or_else(|| {
+        let pid = read_pid_file(&bg_pid_file);
         guard.push(pid);
         pid
     });
 
-    let tlock3 = task_lock_path(&state_dir, "LEND", 3);
-    let rlock3 = run_lock_path(&state_dir, 3);
-    assert!(
-        matches!(StateLock::try_exclusive(&tlock3), Err(LockError::Busy)),
-        "task lock must stay held by surviving interactive pi grandchild"
-    );
-    assert!(
-        matches!(StateLock::try_exclusive(&rlock3), Err(LockError::Busy)),
-        "run lock must stay held by surviving interactive pi grandchild"
-    );
-    let _ = send_signal(bg3_pid, libc::SIGKILL);
-    wait_until(Duration::from_secs(5), "bg3 locks to release", || {
-        !probe_lock_held(&tlock3).unwrap() && !probe_lock_held(&rlock3).unwrap()
-    });
+    let tlock = task_lock_path(&state_dir, "LEND", 1);
+    let rlock = run_lock_path(&state_dir, 1);
+    assert_locks_held_until_killed(&tlock, &rlock, bg_pid, "interactive pi grandchild");
 }

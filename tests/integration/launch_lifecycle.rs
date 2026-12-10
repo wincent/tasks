@@ -255,44 +255,17 @@ wait
     assert_eq!(env.task_status(2), "blocked");
 }
 
-// Exit code propagation (17, 42, 128+SIGTERM) in `run`, `go`, and `run --parallel`,
-// and failure-reason precedence (`code != 0` takes precedence over `stopReason: "error"`
-// and `Needs attention:`).
 #[test]
-fn exit_code_propagation_signal_death_and_failure_precedence() {
+fn tasks_run_nonzero_exit_takes_precedence_over_stop_reason_and_needs_attention() {
     let env = TestEnv::new("EXC");
-    for i in 1..=5 {
-        env.create_task(&format!("Exit case {i}"), "body");
-    }
-
+    env.create_task("Exit precedence", "body");
     env.install_mock_pi(
         r#"#!/bin/sh
-case "${TASKS_NUMBER}" in
-  1)
-    echo '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"provider exploded","content":[{"type":"text","text":"Needs attention: masked"}]}}'
-    exit 17
-    ;;
-  2)
-    exit 42
-    ;;
-  3)
-    kill -TERM $$
-    ;;
-  4)
-    echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"No changes needed."}]}}'
-    exit 0
-    ;;
-  5)
-    exit 42
-    ;;
-  6)
-    exit 17
-    ;;
-esac
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"provider exploded","content":[{"type":"text","text":"Needs attention: masked"}]}}'
+exit 17
 "#,
     );
 
-    // 4a. Non-zero exit 17 takes precedence over stopReason:"error" and Needs attention.
     let (code, _, err) = env.run_tasks(&["run", "1"], &[]);
     assert_eq!(code, 17, "expected exit 17, got {code}: {err}");
     assert!(
@@ -300,37 +273,73 @@ esac
         "expected exit-status reason to win over stopReason:error, got: {err:?}"
     );
     assert!(!err.contains("provider exploded"), "got: {err:?}");
-    let rec1 = read_task_session(&env.state_dir(), 1).unwrap().unwrap();
-    assert_eq!(rec1.reason, "Pi exited with status 17");
+    let rec = read_task_session(&env.state_dir(), 1).unwrap().unwrap();
+    assert_eq!(rec.reason, "Pi exited with status 17");
     assert_eq!(env.task_status(1), "blocked");
+}
 
-    // 4b. Exit 42 propagation in `tasks run`.
-    let (code, _, err) = env.run_tasks(&["run", "2"], &[]);
+#[test]
+fn tasks_run_propagates_nonzero_exit_code() {
+    let env = TestEnv::new("EXC");
+    env.create_task("Exit 42", "body");
+    env.install_mock_pi("#!/bin/sh\nexit 42\n");
+
+    let (code, _, err) = env.run_tasks(&["run", "1"], &[]);
     assert_eq!(code, 42, "expected exit 42, got {code}: {err}");
-    assert_eq!(env.task_status(2), "blocked");
+    assert_eq!(env.task_status(1), "blocked");
+}
 
-    // 4c. Signal death (SIGTERM) propagates 128 + SIGTERM (143).
-    let (code, _, err) = env.run_tasks(&["run", "3"], &[]);
+#[test]
+fn tasks_run_propagates_signal_death_exit_code() {
+    let env = TestEnv::new("EXC");
+    env.create_task("Signal SIGTERM", "body");
+    env.install_mock_pi("#!/bin/sh\nkill -TERM $$\n");
+
+    let (code, _, err) = env.run_tasks(&["run", "1"], &[]);
     assert_eq!(
         code,
         128 + libc::SIGTERM,
         "expected 128+SIGTERM, got {code}: {err}"
     );
-    assert_eq!(env.task_status(3), "blocked");
+    assert_eq!(env.task_status(1), "blocked");
+}
 
-    // 4d. Exit code 42 propagates through `tasks run --parallel`.
-    let (code, out, err) = env.run_tasks(&["run", "--parallel", "4", "5"], &[]);
+#[test]
+fn tasks_run_parallel_propagates_worker_exit_code() {
+    let env = TestEnv::new("EXC");
+    env.create_task("Parallel ok", "body");
+    env.create_task("Parallel fails 42", "body");
+    env.install_mock_pi(
+        r#"#!/bin/sh
+case "${TASKS_NUMBER}" in
+  1)
+    echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"No changes needed."}]}}'
+    exit 0
+    ;;
+  2)
+    exit 42
+    ;;
+esac
+"#,
+    );
+
+    let (code, out, err) = env.run_tasks(&["run", "--parallel", "1", "2"], &[]);
     assert_eq!(
         code, 42,
         "expected parallel exit 42, out={out:?} err={err:?}"
     );
-    assert_eq!(env.task_status(4), "closed");
-    assert_eq!(env.task_status(5), "blocked");
+    assert_eq!(env.task_status(1), "closed");
+    assert_eq!(env.task_status(2), "blocked");
+}
 
-    // 4e. Exit code 17 propagates through `tasks go`.
+#[test]
+fn tasks_go_propagates_nonzero_exit_code() {
+    let env = TestEnv::new("EXC");
+    env.install_mock_pi("#!/bin/sh\nexit 17\n");
+
     let (code, _, err) = env.run_tasks(&["go", "Go fails 17"], &[]);
     assert_eq!(code, 17, "expected tasks go exit 17, got {code}: {err}");
-    assert_eq!(env.task_status(6), "blocked");
+    assert_eq!(env.task_status(1), "blocked");
 }
 
 // `post-checkout` hook runs with `<zero-oid> <base-oid> 1` on fresh checkout
