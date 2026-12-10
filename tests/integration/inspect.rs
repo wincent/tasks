@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use crate::common::is_root;
 use crate::fixtures::{
-    clean_env, clean_env_minimal, commit_files, init_git_repo, init_tasks_repo_with, open_default,
-    run_git,
+    PermissionsGuard, clean_env, clean_env_minimal, commit_files, init_git_repo,
+    init_tasks_repo_with, open_default, run_git,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::history::{
@@ -28,7 +28,11 @@ use tempfile::TempDir;
 
 #[test]
 fn inspect_validates_literal_path_readability_and_emits_wt_unreadable() {
+    if is_root() {
+        return;
+    }
     let tmp = TempDir::new().unwrap();
+    let mut perms = PermissionsGuard::new();
     let repo_dir = tmp.path().join("repo");
     fs::create_dir(&repo_dir).unwrap();
     run_git(&repo_dir, &["init", "-b", "main"]);
@@ -54,7 +58,7 @@ fn inspect_validates_literal_path_readability_and_emits_wt_unreadable() {
     let unrelated = repo_dir.join("storage/secret");
     fs::create_dir_all(&unrelated).unwrap();
     fs::write(unrelated.join("blob"), "hidden\n").unwrap();
-    fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o000)).unwrap();
+    perms.set_mode(&unrelated, 0o000, 0o755);
     let (clean, _) = status_and_index_audit(&opened, true, Some(&["content.txt"])).unwrap();
     assert!(clean.is_empty(), "got unexpected changes: {clean:?}");
 
@@ -62,7 +66,7 @@ fn inspect_validates_literal_path_readability_and_emits_wt_unreadable() {
     let hidden = repo_dir.join("hidden");
     fs::create_dir(&hidden).unwrap();
     fs::write(hidden.join("precious"), "local\n").unwrap();
-    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+    perms.set_mode(&hidden, 0o000, 0o755);
     let err_parent =
         status_and_index_audit(&opened, false, Some(&["hidden/precious"])).unwrap_err();
     assert!(
@@ -78,13 +82,13 @@ fn inspect_validates_literal_path_readability_and_emits_wt_unreadable() {
     let noexec = repo_dir.join("noexec");
     fs::create_dir(&noexec).unwrap();
     fs::write(noexec.join("file.txt"), "data\n").unwrap();
-    fs::set_permissions(&noexec, fs::Permissions::from_mode(0o444)).unwrap();
+    perms.set_mode(&noexec, 0o444, 0o755);
     let err_noexec = status_and_index_audit(&opened, true, Some(&["noexec/file.txt"])).unwrap_err();
     assert!(
         err_noexec.contains("inspect worktree directories"),
         "got: {err_noexec}"
     );
-    fs::set_permissions(&noexec, fs::Permissions::from_mode(0o755)).unwrap();
+    perms.restore_now(&noexec);
     fs::remove_dir_all(&noexec).unwrap();
 
     // 3. Ignored unreadable parent is skipped only when include_ignored=false & untracked.
@@ -98,12 +102,12 @@ fn inspect_validates_literal_path_readability_and_emits_wt_unreadable() {
         err_ign_inc.contains("inspect worktree directories"),
         "got: {err_ign_inc}"
     );
-    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o755)).unwrap();
+    perms.restore_now(&hidden);
     fs::remove_dir_all(&hidden).unwrap();
 
     // 4. Tracked nested unreadable directory under ignored ancestor MUST fail even when include_ignored=false!
     let deep_sub = repo_dir.join("deep/sub");
-    fs::set_permissions(&deep_sub, fs::Permissions::from_mode(0o000)).unwrap();
+    perms.set_mode(&deep_sub, 0o000, 0o755);
     let err_deep_file =
         status_and_index_audit(&opened, false, Some(&["deep/sub/one.txt"])).unwrap_err();
     assert!(
@@ -115,10 +119,10 @@ fn inspect_validates_literal_path_readability_and_emits_wt_unreadable() {
         err_deep_dir.contains("inspect worktree directories"),
         "got: {err_deep_dir}"
     );
-    fs::set_permissions(&deep_sub, fs::Permissions::from_mode(0o755)).unwrap();
+    perms.restore_now(&deep_sub);
 
     // Restore unrelated dir so we can also test full-worktree status with unreadable files.
-    fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o755)).unwrap();
+    perms.restore_now(&unrelated);
     fs::remove_dir_all(repo_dir.join("storage")).unwrap();
 
     // 5. Unreadable tracked regular file emits STATUS_WT_UNREADABLE cleanly (both scoped & full)
@@ -126,11 +130,11 @@ fn inspect_validates_literal_path_readability_and_emits_wt_unreadable() {
     let content_path = repo_dir.join("content.txt");
     fs::write(&content_path, "world\n").unwrap(); // same size as "hello\n"
     run_git(&repo_dir, &["add", "content.txt"]); // staged modification too!
-    fs::set_permissions(&content_path, fs::Permissions::from_mode(0o000)).unwrap();
+    perms.set_mode(&content_path, 0o000, 0o644);
     fs::write(repo_dir.join("other.txt"), "dirty-other\n").unwrap();
     let untracked_secret = repo_dir.join("untracked-secret.txt");
     fs::write(&untracked_secret, "nope\n").unwrap();
-    fs::set_permissions(&untracked_secret, fs::Permissions::from_mode(0o000)).unwrap();
+    perms.set_mode(&untracked_secret, 0o000, 0o644);
 
     let (scoped, _) = status_and_index_audit(&opened, false, Some(&["content.txt"])).unwrap();
     assert_eq!(scoped.len(), 1, "got: {scoped:?}");
@@ -148,8 +152,8 @@ fn inspect_validates_literal_path_readability_and_emits_wt_unreadable() {
     assert_ne!(by_path["untracked-secret.txt"] & STATUS_WT_UNREADABLE, 0);
 
     // Cleanup permissions so TempDir removes cleanly.
-    fs::set_permissions(&content_path, fs::Permissions::from_mode(0o644)).unwrap();
-    fs::set_permissions(&untracked_secret, fs::Permissions::from_mode(0o644)).unwrap();
+    perms.restore_now(&content_path);
+    perms.restore_now(&untracked_secret);
 }
 
 #[test]
@@ -159,6 +163,7 @@ fn status_and_index_audit_detects_unreadable_tracked_files_under_trustctime_fals
         return;
     }
     let tmp = TempDir::new().unwrap();
+    let mut perms = PermissionsGuard::new();
     let repo_dir = tmp.path().join("repo");
     fs::create_dir(&repo_dir).unwrap();
     run_git(&repo_dir, &["init", "-b", "main"]);
@@ -194,7 +199,7 @@ fn status_and_index_audit_detects_unreadable_tracked_files_under_trustctime_fals
     let locked_sibling = repo_dir.join("unrelated/locked");
     fs::create_dir_all(&locked_sibling).unwrap();
     fs::write(locked_sibling.join("secret"), "x\n").unwrap();
-    fs::set_permissions(&locked_sibling, fs::Permissions::from_mode(0o000)).unwrap();
+    perms.set_mode(&locked_sibling, 0o000, 0o755);
 
     let (clean_scoped, _) =
         status_and_index_audit(&opened, true, Some(&["root.txt", "sub/a.txt"])).unwrap();
@@ -208,10 +213,10 @@ fn status_and_index_audit_detects_unreadable_tracked_files_under_trustctime_fals
     let root_path = repo_dir.join("root.txt");
     let sub_a_path = repo_dir.join("sub/a.txt");
     let sub_b_path = repo_dir.join("sub/b.txt");
-    fs::set_permissions(&root_path, fs::Permissions::from_mode(0o000)).unwrap();
-    fs::set_permissions(&sub_a_path, fs::Permissions::from_mode(0o000)).unwrap();
+    perms.set_mode(&root_path, 0o000, 0o644);
+    perms.set_mode(&sub_a_path, 0o000, 0o644);
     // Write-only (mode 0200): owner read bit cleared.
-    fs::set_permissions(&sub_b_path, fs::Permissions::from_mode(0o200)).unwrap();
+    perms.set_mode(&sub_b_path, 0o200, 0o644);
 
     // Scoped exact file lookup must not collapse root-level pathspecs to "" and fail on sibling dir.
     let (scoped_root, _) =
@@ -244,7 +249,7 @@ fn status_and_index_audit_detects_unreadable_tracked_files_under_trustctime_fals
     );
 
     // Restore & remove unrelated locked directory, then verify full worktree scan.
-    fs::set_permissions(&locked_sibling, fs::Permissions::from_mode(0o755)).unwrap();
+    perms.restore_now(&locked_sibling);
     fs::remove_dir_all(repo_dir.join("unrelated")).unwrap();
 
     let (full, _) = status_and_index_audit(&opened, false, None).unwrap();
@@ -256,9 +261,9 @@ fn status_and_index_audit_detects_unreadable_tracked_files_under_trustctime_fals
     assert!(!full_map.contains_key("sub-other/c.txt"));
 
     // Cleanup permissions so TempDir removes cleanly.
-    fs::set_permissions(&root_path, fs::Permissions::from_mode(0o644)).unwrap();
-    fs::set_permissions(&sub_a_path, fs::Permissions::from_mode(0o644)).unwrap();
-    fs::set_permissions(&sub_b_path, fs::Permissions::from_mode(0o644)).unwrap();
+    perms.restore_now(&root_path);
+    perms.restore_now(&sub_a_path);
+    perms.restore_now(&sub_b_path);
 }
 
 #[test]
@@ -267,6 +272,7 @@ fn status_and_index_audit_detects_unreadable_tracked_symlink_under_core_symlinks
         return;
     }
     let tmp = TempDir::new().unwrap();
+    let mut perms = PermissionsGuard::new();
     let repo_dir = tmp.path().join("repo");
     fs::create_dir(&repo_dir).unwrap();
     run_git(&repo_dir, &["init", "-b", "main"]);
@@ -311,7 +317,7 @@ fn status_and_index_audit_detects_unreadable_tracked_symlink_under_core_symlinks
 
     // chmod 000 on the materialized symlink regular file must emit
     // STATUS_WT_UNREADABLE instead of letting gix-status abort on PermissionDenied.
-    fs::set_permissions(&link_path, fs::Permissions::from_mode(0o000)).unwrap();
+    perms.set_mode(&link_path, 0o000, 0o644);
 
     let (full, _) = status_and_index_audit(&opened, false, None).unwrap();
     assert_eq!(full.len(), 1, "got: {full:?}");
@@ -338,7 +344,7 @@ fn status_and_index_audit_detects_unreadable_tracked_symlink_under_core_symlinks
     assert_ne!(full_no_ctime[0].status & STATUS_WT_UNREADABLE, 0);
 
     // Restore permissions so TempDir cleans up cleanly.
-    fs::set_permissions(&link_path, fs::Permissions::from_mode(0o644)).unwrap();
+    perms.restore_now(&link_path);
 }
 
 #[test]
@@ -398,7 +404,11 @@ fn reference_exact_case_sensitivity_loose_and_packed() {
 
 #[test]
 fn status_unreadable_directory_fail_closed_and_ignored_skip() {
+    if is_root() {
+        return;
+    }
     let tmp = TempDir::new().unwrap();
+    let mut perms = PermissionsGuard::new();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
     commit_files(
@@ -414,10 +424,10 @@ fn status_unreadable_directory_fail_closed_and_ignored_skip() {
     // 1. Unreadable untracked directory -> MUST fail closed!
     let secret_dir = repo_dir.join("untracked-secret");
     fs::create_dir(&secret_dir).unwrap();
-    fs::set_permissions(&secret_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    perms.set_mode(&secret_dir, 0o000, 0o755);
     let opened = open_default(&repo_dir);
     let err = status_and_index_audit(&opened, false, None).unwrap_err();
-    fs::set_permissions(&secret_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    perms.restore_now(&secret_dir);
     fs::remove_dir(&secret_dir).unwrap();
     assert!(err.contains("inspect worktree directories"), "got: {err}");
 
@@ -425,14 +435,14 @@ fn status_unreadable_directory_fail_closed_and_ignored_skip() {
     //    rejected when include_ignored=true!
     let ign_dir = repo_dir.join("ignored-dir");
     fs::create_dir(&ign_dir).unwrap();
-    fs::set_permissions(&ign_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    perms.set_mode(&ign_dir, 0o000, 0o755);
     let (changes, _) = status_and_index_audit(&opened, false, None).unwrap();
     assert!(
         changes.is_empty(),
         "expected clean status skipping ignored dir: {changes:?}"
     );
     let err_ign = status_and_index_audit(&opened, true, None).unwrap_err();
-    fs::set_permissions(&ign_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    perms.restore_now(&ign_dir);
     fs::remove_dir(&ign_dir).unwrap();
     assert!(
         err_ign.contains("inspect worktree directories"),
@@ -441,9 +451,9 @@ fn status_unreadable_directory_fail_closed_and_ignored_skip() {
 
     // 3. Unreadable TRACKED directory matching .gitignore -> MUST STILL fail closed!
     let tracked_dir = repo_dir.join("tracked-ignored");
-    fs::set_permissions(&tracked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    perms.set_mode(&tracked_dir, 0o000, 0o755);
     let err_tracked = status_and_index_audit(&opened, false, None).unwrap_err();
-    fs::set_permissions(&tracked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    perms.restore_now(&tracked_dir);
     assert!(
         err_tracked.contains("inspect worktree directories"),
         "got: {err_tracked}"
@@ -1070,12 +1080,40 @@ fn validate_literal_path_and_readable_dir_match_dot_git_case_insensitively() {
     }
 
     if !is_root() {
+        let mut perms = PermissionsGuard::new();
         let upper_dot_git = repo.join("sub/.GIT");
         fs::create_dir_all(&upper_dot_git).unwrap();
-        fs::set_permissions(&upper_dot_git, fs::Permissions::from_mode(0o000)).unwrap();
+        perms.set_mode(&upper_dot_git, 0o000, 0o755);
         let index = opened.repo.open_index().unwrap();
         let res = check_readable_directories(&opened, &index, true);
-        fs::set_permissions(&upper_dot_git, fs::Permissions::from_mode(0o755)).unwrap();
+        perms.restore_now(&upper_dot_git);
         res.expect("visit_readable_dir should skip .GIT directories like .git");
     }
+}
+
+#[test]
+fn permissions_guard_restores_nested_locked_dirs_on_panic() {
+    if is_root() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let parent = tmp.path().join("locked-parent");
+    let child = parent.join("locked-child");
+    fs::create_dir_all(&child).unwrap();
+    let file = child.join("secret.txt");
+    fs::write(&file, "secret\n").unwrap();
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut perms = PermissionsGuard::new();
+        // Lock child first, then parent, so drop must restore parent before child.
+        perms.set_mode(&file, 0o000, 0o644);
+        perms.set_mode(&child, 0o000, 0o755);
+        perms.set_mode(&parent, 0o000, 0o755);
+        panic!("simulated assertion failure");
+    }));
+    assert!(res.is_err());
+
+    assert_eq!(fs::read_to_string(&file).unwrap(), "secret\n");
+    tmp.close()
+        .expect("TempDir must remove cleanly after unwind");
 }

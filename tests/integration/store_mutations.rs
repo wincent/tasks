@@ -4,9 +4,10 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 
+use crate::common::is_root;
 use crate::fixtures::{
-    CliOpts, clean_env, init_tasks_repo, init_tasks_repo_with, invoke_cli, invoke_cli_with,
-    run_git, run_git_stdin, sig_env_at as sig_env, test_sig_env, write_executable,
+    CliOpts, PermissionsGuard, clean_env, init_tasks_repo, init_tasks_repo_with, invoke_cli,
+    invoke_cli_with, run_git, run_git_stdin, sig_env_at as sig_env, test_sig_env, write_executable,
 };
 use tasks::cli::{CliContext, run_cli};
 use tasks::discovery::{OpenHooks, open_fail_closed};
@@ -72,19 +73,20 @@ fn exclude_hardening_rejects_symlinks_unreadable_and_preserves_mode_inode_and_ex
     }
 
     // 1c. Unreadable 0000 exclude file propagates error and is NEVER clobbered.
-    {
+    if !is_root() {
         let tmp = TempDir::new().unwrap();
+        let mut perms = PermissionsGuard::new();
         let common = tmp.path().join("common");
         fs::create_dir_all(common.join("info")).unwrap();
         let exclude = common.join("info").join("exclude");
         fs::write(&exclude, b"# secret rules\n").unwrap();
         let before_ino = fs::symlink_metadata(&exclude).unwrap().ino();
-        fs::set_permissions(&exclude, fs::Permissions::from_mode(0o000)).unwrap();
+        perms.set_mode(&exclude, 0o000, 0o644);
 
         let res = ensure_tasks_excluded(&common);
         // Restore permissions before asserting so TempDir cleanup always succeeds.
         let after_meta = fs::symlink_metadata(&exclude).unwrap();
-        fs::set_permissions(&exclude, fs::Permissions::from_mode(0o644)).unwrap();
+        perms.restore_now(&exclude);
 
         assert!(res.is_err(), "unreadable 0000 exclude must fail closed");
         assert_eq!(after_meta.ino(), before_ino, "inode must not be replaced");

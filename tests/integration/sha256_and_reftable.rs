@@ -471,12 +471,43 @@ fn sha256_signed_commits_gpgsig_sha256_and_merge_verification() {
     );
 }
 
+fn is_unsupported_reftable_error(exit_code: Option<i32>, stderr: &str) -> bool {
+    matches!(exit_code, Some(128 | 129))
+        && ((stderr.contains("unknown option") && stderr.contains("ref-format"))
+            || (stderr.contains("unknown ref storage format") && stderr.contains("reftable")))
+}
+
+#[test]
+fn reftable_unsupported_error_classifier_only_matches_missing_reftable_support() {
+    assert!(is_unsupported_reftable_error(
+        Some(129),
+        "error: unknown option `ref-format=reftable'\nusage: git init ...\n"
+    ));
+    assert!(is_unsupported_reftable_error(
+        Some(128),
+        "fatal: unknown ref storage format 'reftable'\n"
+    ));
+    assert!(!is_unsupported_reftable_error(
+        Some(128),
+        "fatal: cannot mkdir repo: Permission denied\n"
+    ));
+    assert!(!is_unsupported_reftable_error(
+        Some(1),
+        "error: unknown option `ref-format=reftable'\n"
+    ));
+    assert!(!is_unsupported_reftable_error(
+        None,
+        "fatal: unknown ref storage format 'reftable'\n"
+    ));
+}
+
 #[test]
 fn reftable_and_unsupported_extensions_fail_closed() {
     let tmp = TempDir::new().unwrap();
     let env = clean_env(tmp.path());
 
     // 1. Real reftable repositories (both SHA-1 and SHA-256) fail closed cleanly!
+    let mut reftable_supported: Option<bool> = None;
     for (name, init_args) in [
         (
             "reftable-sha1",
@@ -496,14 +527,28 @@ fn reftable_and_unsupported_extensions_fail_closed() {
     ] {
         let dir = tmp.path().join(name);
         fs::create_dir(&dir).unwrap();
-        let st = git_cmd(&dir, tmp.path())
+        let out = git_cmd(&dir, tmp.path())
+            .env("LC_ALL", "C")
             .args(&init_args)
-            .status()
+            .output()
             .expect("spawn git");
-        if !st.success() {
-            // Older Git without `--ref-format=reftable`: skip live init check.
-            continue;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if reftable_supported != Some(true)
+                && is_unsupported_reftable_error(out.status.code(), &stderr)
+            {
+                reftable_supported = Some(false);
+                // Older Git without `--ref-format=reftable`: skip live init check.
+                continue;
+            }
+            panic!(
+                "git {init_args:?} failed unexpectedly for {name} ({}):\nstdout: {}\nstderr: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                stderr
+            );
         }
+        reftable_supported = Some(true);
         fs::write(dir.join("README.md"), "reftable\n").unwrap();
         run_git(&dir, &["add", "README.md"]);
         run_git(&dir, &["commit", "-m", "initial"]);
