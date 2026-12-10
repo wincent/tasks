@@ -1,6 +1,6 @@
 # TASKS-428: Consolidate duplicated PTY, binary-runner, and polling helpers in tests/fixtures/mod.rs
 
-Status: active
+Status: merged
 
 ## Description
 
