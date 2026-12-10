@@ -1905,3 +1905,150 @@ fn run_hook_if_present_streaming_supports_symlinks_and_enoexec_sh_fallback() {
         );
     }
 }
+
+#[test]
+fn merge_and_remove_worktree_block_intent_to_add_files() {
+    // 1. Source task checkout with `git add -N` file blocks `tasks merge` and preserves the file.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_tasks_repo(&tmp, "ITA");
+        let (code, _, err) = invoke(&repo, &home, &["create", "Source intent", "--body", "b"]);
+        assert_eq!(code, 0, "{err}");
+        let wt = add_task_worktree(&repo, &tmp, "wt-source-ita", "task/ita-1", "main");
+        fs::write(wt.join("committed.txt"), "ok\n").unwrap();
+        run_git(&wt, &["add", "committed.txt"]);
+        run_git(&wt, &["commit", "-m", "committed work"]);
+
+        let intent_file = wt.join("wip-intent.txt");
+        fs::write(&intent_file, "do not lose me\n").unwrap();
+        run_git(&wt, &["add", "-N", "wip-intent.txt"]);
+
+        let main_before = run_git(&repo, &["rev-parse", "main"]);
+        let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
+        assert_ne!(code, 0, "merge must refuse source checkout with git add -N");
+        assert!(
+            err.contains("worktree is dirty:"),
+            "expected dirty worktree error, got: {err}"
+        );
+        assert_eq!(
+            run_git(&repo, &["rev-parse", "main"]),
+            main_before,
+            "main must remain unchanged"
+        );
+        assert!(wt.exists(), "source checkout must be preserved");
+        assert_eq!(
+            fs::read_to_string(&intent_file).unwrap(),
+            "do not lose me\n",
+            "git add -N file must be preserved"
+        );
+    }
+
+    // 2. Destination (`main`) checkout with `git add -N` file blocks `tasks merge`.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_tasks_repo(&tmp, "ITA");
+        let (code, _, err) = invoke(&repo, &home, &["create", "Dest intent", "--body", "b"]);
+        assert_eq!(code, 0, "{err}");
+        let wt = add_task_worktree(&repo, &tmp, "wt-dest-ita", "task/ita-1", "main");
+        fs::write(wt.join("feat.txt"), "ok\n").unwrap();
+        run_git(&wt, &["add", "feat.txt"]);
+        run_git(&wt, &["commit", "-m", "feat"]);
+
+        let dest_intent = repo.join("dest-intent.txt");
+        fs::write(&dest_intent, "local wip on main\n").unwrap();
+        run_git(&repo, &["add", "-N", "dest-intent.txt"]);
+
+        let main_before = run_git(&repo, &["rev-parse", "main"]);
+        let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
+        assert_ne!(
+            code, 0,
+            "merge must refuse destination checkout with git add -N"
+        );
+        assert!(
+            err.contains("worktree is dirty: main"),
+            "expected dirty destination error, got: {err}"
+        );
+        assert_eq!(
+            run_git(&repo, &["rev-parse", "main"]),
+            main_before,
+            "main must remain unchanged"
+        );
+        assert_eq!(
+            fs::read_to_string(&dest_intent).unwrap(),
+            "local wip on main\n"
+        );
+    }
+
+    // 3. Direct `remove_worktree_with_cwd` refuses a worktree with a `git add -N` file.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_tasks_repo(&tmp, "ITA");
+        let wt = add_task_worktree(&repo, &tmp, "wt-rm-ita", "task/ita-1", "main");
+        let intent_file = wt.join("keep-me.txt");
+        fs::write(&intent_file, "precious\n").unwrap();
+        run_git(&wt, &["add", "-N", "keep-me.txt"]);
+
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let wt_open = open_fail_closed(&wt, &env, &OpenHooks::default()).unwrap();
+        let head = read_head(&wt_open).unwrap();
+        let exp = ExpectedWorktreePaths {
+            git_dir: wt_open.git_dir.clone(),
+            common_dir: wt_open.common_dir.clone(),
+            work_dir: wt.clone(),
+        };
+        let err = remove_worktree_with_cwd(
+            &opened,
+            &env,
+            "wt-rm-ita",
+            &exp,
+            &head,
+            true,
+            Some(tmp.path()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("untracked") && err.contains("keep-me.txt"),
+            "expected untracked keep-me.txt refusal, got: {err}"
+        );
+        assert_eq!(fs::read_to_string(&intent_file).unwrap(), "precious\n");
+    }
+}
+
+#[test]
+fn auto_removal_protects_nested_uppercase_dot_git_repo() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    fs::write(repo.join(".gitignore"), "ignored-dir/\n").unwrap();
+    run_git(&repo, &["add", ".gitignore"]);
+    run_git(&repo, &["commit", "-m", "ignore dir"]);
+
+    let (code, _, err) = invoke(&repo, &home, &["create", "Nested upper git", "--body", "b"]);
+    assert_eq!(code, 0, "{err}");
+    let wt = add_task_worktree(&repo, &tmp, "wt-nested-upper-git", "task/mrg-1", "main");
+    fs::write(wt.join("c.txt"), "c\n").unwrap();
+    run_git(&wt, &["add", "c.txt"]);
+    run_git(&wt, &["commit", "-m", "c"]);
+
+    let nested_repo = wt.join("ignored-dir/nested");
+    fs::create_dir_all(nested_repo.join(".GIT")).unwrap();
+    fs::write(nested_repo.join(".GIT/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(nested_repo.join("keep.txt"), "do not delete\n").unwrap();
+
+    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(out.contains("merged into local main."), "out={out}");
+    assert!(
+        err.contains(&format!("Kept checkout {}: ", wt.display()))
+            && err.contains("nested Git repository"),
+        "expected nested Git repository Kept checkout notice for .GIT, got: {err}"
+    );
+    assert!(
+        nested_repo.join(".GIT").exists(),
+        "nested .GIT repo must be preserved"
+    );
+    assert_eq!(
+        fs::read_to_string(nested_repo.join("keep.txt")).unwrap(),
+        "do not delete\n"
+    );
+}

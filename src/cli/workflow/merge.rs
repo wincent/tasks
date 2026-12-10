@@ -249,7 +249,11 @@ fn cleanup_aborted_merge(
     let Ok((changes, audit)) = status_and_index_audit(int_open, true, None) else {
         return;
     };
-    if audit.has_assume_valid || audit.has_skip_worktree || audit.has_gitlink || audit.has_conflicts
+    if audit.has_assume_valid
+        || audit.has_skip_worktree
+        || audit.has_intent_to_add
+        || audit.has_gitlink
+        || audit.has_conflicts
     {
         return;
     }

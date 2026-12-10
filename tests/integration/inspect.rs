@@ -15,8 +15,9 @@ use tasks::history::{
     scan_topic_blobs, tree_changes, tree_ticket_entries,
 };
 use tasks::inspect::{
-    STATUS_IGNORED, STATUS_INDEX_MODIFIED, STATUS_INDEX_NEW, STATUS_WT_MODIFIED, STATUS_WT_NEW,
-    STATUS_WT_UNREADABLE, describe_changes, reference_exact, status_and_index_audit, tree_at,
+    STATUS_IGNORED, STATUS_INDEX_MODIFIED, STATUS_INDEX_NEW, STATUS_WT_DELETED, STATUS_WT_MODIFIED,
+    STATUS_WT_NEW, STATUS_WT_UNREADABLE, check_readable_directories, describe_changes,
+    reference_exact, status_and_index_audit, tree_at, validate_literal_path,
 };
 use tasks::sparse_merge::{merge_clean_into_index, sparse_checkout_trees};
 use tasks::store::TaskStore;
@@ -940,4 +941,141 @@ fn validate_index_format_file_live_split_and_sparse_indexes() {
         merge_err.to_string().contains("sparse Git index"),
         "expected merge_clean_into_index rejection on live sparse index, got: {merge_err}"
     );
+}
+
+#[test]
+fn status_and_index_audit_detects_intent_to_add_files() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo, false);
+    commit_files(&repo, &[("README.md", "base\n")], "init");
+
+    fs::write(repo.join("intent.txt"), "uncommitted\n").unwrap();
+    fs::write(repo.join("empty-intent.txt"), "").unwrap();
+    fs::create_dir_all(repo.join("sub")).unwrap();
+    fs::write(repo.join("sub/nested-intent.txt"), "nested\n").unwrap();
+    run_git(
+        &repo,
+        &[
+            "add",
+            "-N",
+            "intent.txt",
+            "empty-intent.txt",
+            "sub/nested-intent.txt",
+        ],
+    );
+
+    let opened = open_default(&repo);
+    let (changes, audit) = status_and_index_audit(&opened, false, None).unwrap();
+    assert!(
+        audit.has_intent_to_add,
+        "expected has_intent_to_add=true in IndexAudit"
+    );
+    let by_path: BTreeMap<_, _> = changes
+        .iter()
+        .map(|c| (c.path.as_str(), c.status))
+        .collect();
+    for path in ["intent.txt", "empty-intent.txt", "sub/nested-intent.txt"] {
+        let status = by_path
+            .get(path)
+            .copied()
+            .unwrap_or_else(|| panic!("missing intent-to-add path {path:?} in {changes:?}"));
+        assert_eq!(
+            status, STATUS_WT_NEW,
+            "expected STATUS_WT_NEW for {path:?}, got {status:#x}"
+        );
+    }
+    assert!(
+        describe_changes(&changes).contains("untracked"),
+        "got: {}",
+        describe_changes(&changes)
+    );
+
+    // Scoped literal paths report matching intent-to-add entries and keep unrelated scopes empty.
+    let (scoped_file, scoped_audit) =
+        status_and_index_audit(&opened, false, Some(&["intent.txt"])).unwrap();
+    assert!(scoped_audit.has_intent_to_add);
+    assert_eq!(scoped_file.len(), 1);
+    assert_eq!(scoped_file[0].path, "intent.txt");
+    assert_eq!(scoped_file[0].status, STATUS_WT_NEW);
+
+    let (scoped_dir, _) = status_and_index_audit(&opened, false, Some(&["sub"])).unwrap();
+    assert_eq!(scoped_dir.len(), 1);
+    assert_eq!(scoped_dir[0].path, "sub/nested-intent.txt");
+    assert_eq!(scoped_dir[0].status, STATUS_WT_NEW);
+
+    let (unrelated, unrelated_audit) =
+        status_and_index_audit(&opened, false, Some(&["README.md"])).unwrap();
+    assert!(unrelated.is_empty(), "got: {unrelated:?}");
+    assert!(unrelated_audit.has_intent_to_add);
+
+    // Removing an intent-to-add file from disk still reports it as deleted.
+    fs::remove_file(repo.join("empty-intent.txt")).unwrap();
+    let (after_rm, audit_rm) = status_and_index_audit(&opened, false, None).unwrap();
+    assert!(audit_rm.has_intent_to_add);
+    let by_path_rm: BTreeMap<_, _> = after_rm
+        .iter()
+        .map(|c| (c.path.as_str(), c.status))
+        .collect();
+    assert_ne!(by_path_rm["empty-intent.txt"] & STATUS_WT_DELETED, 0);
+    assert_eq!(by_path_rm["intent.txt"], STATUS_WT_NEW);
+
+    // Staging and committing clears intent-to-add from both status and IndexAudit.
+    run_git(&repo, &["rm", "--cached", "empty-intent.txt"]);
+    run_git(&repo, &["add", "intent.txt", "sub/nested-intent.txt"]);
+    run_git(&repo, &["commit", "-m", "commit intent files"]);
+    let (clean, clean_audit) = status_and_index_audit(&opened, false, None).unwrap();
+    assert!(clean.is_empty(), "expected clean status, got: {clean:?}");
+    assert!(!clean_audit.has_intent_to_add);
+}
+
+#[test]
+fn validate_literal_path_and_readable_dir_match_dot_git_case_insensitively() {
+    for bad in [
+        ".git",
+        ".GIT",
+        ".Git",
+        ".gIt",
+        ".GIT/config",
+        "sub/.GIT",
+        "sub/.Git/HEAD",
+    ] {
+        let err = validate_literal_path(bad).unwrap_err();
+        assert!(
+            err.contains("invalid literal repository path"),
+            "expected rejection for {bad:?}, got: {err}"
+        );
+    }
+    for ok in [
+        ".gitignore",
+        ".gitattributes",
+        ".github/workflows/ci.yml",
+        "sub/.gitkeep",
+    ] {
+        validate_literal_path(ok).unwrap_or_else(|e| panic!("unexpected error for {ok:?}: {e}"));
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo, false);
+    commit_files(&repo, &[("README.md", "base\n")], "init");
+    let opened = open_default(&repo);
+
+    for bad in [".GIT/config", "sub/.Git"] {
+        let err = status_and_index_audit(&opened, false, Some(&[bad])).unwrap_err();
+        assert!(
+            err.contains("invalid literal repository path"),
+            "expected status_and_index_audit rejection for {bad:?}, got: {err}"
+        );
+    }
+
+    if !is_root() {
+        let upper_dot_git = repo.join("sub/.GIT");
+        fs::create_dir_all(&upper_dot_git).unwrap();
+        fs::set_permissions(&upper_dot_git, fs::Permissions::from_mode(0o000)).unwrap();
+        let index = opened.repo.open_index().unwrap();
+        let res = check_readable_directories(&opened, &index, true);
+        fs::set_permissions(&upper_dot_git, fs::Permissions::from_mode(0o755)).unwrap();
+        res.expect("visit_readable_dir should skip .GIT directories like .git");
+    }
 }
