@@ -1,6 +1,6 @@
 # TASKS-439: Reject symlinked worktrees dir and fix dir-sync ordering in src/worktrees.rs
 
-Status: open
+Status: active
 
 ## Description
 
