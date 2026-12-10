@@ -324,11 +324,10 @@ pub(super) fn prevalidate_parallel_launch(
     check_pi_on_path: bool,
 ) -> Result<(String, PathBuf, HashMap<usize, String>), String> {
     let _ = branch_signatures(opened, env, STORE_BRANCH, sig_env)?;
-    let default_target = &store.config.default_target_branch;
     let mut titles = HashMap::with_capacity(numbers.len());
     for &n in numbers {
         let task = store.read_working(n)?;
-        let _ = resolve_task_destination(&task, default_target)?;
+        let _ = resolve_task_destination(&task, &store.config)?;
         titles.insert(n, task.title);
     }
     if check_pi_on_path

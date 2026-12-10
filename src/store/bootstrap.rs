@@ -21,8 +21,9 @@ use crate::worktrees::{
 
 use super::commit::create_tasks_commit;
 use super::{
-    BRANCH, CONFIG_SETUP, DEFAULT_TARGET_BRANCH, LOCAL_HISTORY_SETUP, RepoConfig, TaskStore,
-    format_repo_config, metadata_lock_path, parse_repo_config, valid_prefix, valid_topic,
+    BRANCH, CONFIG_SETUP, DEFAULT_TARGET_BRANCH, DEFAULT_TASK_BRANCH_PREFIX, LOCAL_HISTORY_SETUP,
+    RepoConfig, TaskStore, format_repo_config, metadata_lock_path, parse_repo_config, valid_prefix,
+    valid_topic, validate_destination_name,
 };
 
 impl<'a> TaskStore<'a> {
@@ -313,7 +314,9 @@ impl<'a> TaskStore<'a> {
             ));
         }
         let target_branch = default_target_branch.unwrap_or(DEFAULT_TARGET_BRANCH);
-        if !valid_topic(target_branch) || target_branch.to_ascii_lowercase().starts_with("task/") {
+        if !valid_topic(target_branch)
+            || validate_destination_name(target_branch, &upper, DEFAULT_TASK_BRANCH_PREFIX).is_err()
+        {
             return Err(format!("invalid default_target_branch {target_branch:?}"));
         }
 
@@ -327,6 +330,7 @@ impl<'a> TaskStore<'a> {
         let cfg = RepoConfig {
             prefix: upper,
             default_target_branch: target_branch.to_owned(),
+            task_branch_prefix: DEFAULT_TASK_BRANCH_PREFIX.to_owned(),
         };
         let cfg_text = format_repo_config(&cfg);
         let cfg_blob = opened

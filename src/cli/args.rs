@@ -1099,11 +1099,6 @@ pub fn parse_command_args_with_correction(
                         "--topic requires a local implementation branch name; got {topic:?}"
                     ));
                 }
-                if topic.to_ascii_lowercase().starts_with("task/") {
-                    return Err(format!(
-                        "topic {topic:?} is in the reserved task/ branch namespace"
-                    ));
-                }
             }
         }
         "sh" => {
@@ -1193,8 +1188,9 @@ pub fn format_general_help() -> String {
     }
     out.push_str(concat!(
         "\nWithout a command, show recent tasks. Use 123 or PREFIX-123. Repository\n",
-        "settings (prefix and optional default_target_branch, defaulting to main)\n",
-        "come from .tasks.yml on refs/heads/tasks.\n\n",
+        "settings (prefix, optional default_target_branch defaulting to main, and\n",
+        "optional task_branch_prefix defaulting to task/) come from .tasks.yml on\n",
+        "refs/heads/tasks.\n\n",
         "For a quick task, use `tasks go \"Task title\"` to create and run it.\n",
         "To write a description first, use `tasks create \"Task title\"`, then\n",
         "`tasks run NUMBER`. To review before merging, use `tasks run NUMBER --no-merge`,\n",

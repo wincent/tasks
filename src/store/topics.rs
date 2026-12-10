@@ -15,8 +15,8 @@ use crate::transactions::validate_index_format_file;
 
 use super::scan::metadata_parents;
 use super::{
-    ARCHIVE_DIR, Task, TaskStore, format_id, in_ticket_location, parse_ticket_base, parse_topic,
-    parse_topic_header,
+    ARCHIVE_DIR, DEFAULT_TASK_BRANCH_PREFIX, RepoConfig, Task, TaskStore, format_id,
+    in_ticket_location, parse_number, parse_ticket_base, parse_topic, parse_topic_header,
 };
 
 fn parse_ticket_topic_path(name: &str) -> Option<String> {
@@ -28,26 +28,69 @@ fn parse_ticket_topic_path(name: &str) -> Option<String> {
     Some(format_id(&prefix, number))
 }
 
-/// Validate that a destination branch name is not in the reserved `task/`
-/// namespace (case-insensitively), matching Go `destination.validate`.
-pub fn validate_destination_name(topic: &str) -> Result<(), String> {
-    if topic.to_ascii_lowercase().starts_with("task/") {
+/// Validate that a destination branch name does not collide or create a Git
+/// directory/file conflict with task branches under `task_branch_prefix`
+/// (checked case-insensitively).
+///
+/// When `task_branch_prefix` is the default `task/`, the entire `task/`
+/// namespace (and `task` itself) is reserved. When a custom prefix is
+/// configured, a narrow reservation applies so sibling topic branches under
+/// the same prefix remain usable.
+pub fn validate_destination_name(
+    topic: &str,
+    prefix: &str,
+    task_branch_prefix: &str,
+) -> Result<(), String> {
+    let topic_lower = topic.to_ascii_lowercase();
+    let tbp_lower = task_branch_prefix.to_ascii_lowercase();
+
+    if task_branch_prefix == DEFAULT_TASK_BRANCH_PREFIX {
+        if topic_lower.starts_with(DEFAULT_TASK_BRANCH_PREFIX) {
+            return Err(format!(
+                "topic {topic:?} is in the reserved task/ branch namespace"
+            ));
+        }
+        if tbp_lower.starts_with(&format!("{topic_lower}/")) {
+            return Err(format!(
+                "topic {topic:?} conflicts with the reserved task/ branch namespace"
+            ));
+        }
+        return Ok(());
+    }
+
+    if tbp_lower.starts_with(&format!("{topic_lower}/")) {
         return Err(format!(
-            "topic {topic:?} is in the reserved task/ branch namespace"
+            "topic {topic:?} conflicts with configured task_branch_prefix {task_branch_prefix:?}"
         ));
     }
+
+    let id_prefix = format!("{tbp_lower}{}-", prefix.to_ascii_lowercase());
+    if let Some(rest) = topic_lower.strip_prefix(&id_prefix) {
+        let number_part = rest.split(['-', '/']).next().unwrap_or("");
+        if let Ok((None, _)) = parse_number(number_part) {
+            return Err(format!(
+                "topic {topic:?} conflicts with reserved task branch pattern under {task_branch_prefix:?}"
+            ));
+        }
+    }
+
     Ok(())
 }
 
-/// Resolve the destination branch for `task`, validating both `default_target`
-/// and any `Topic:` header against the reserved `task/` namespace.
-pub fn resolve_task_destination(task: &Task, default_target: &str) -> Result<String, String> {
-    validate_destination_name(default_target)?;
+/// Resolve the destination branch for `task`, validating both
+/// `default_target_branch` and any `Topic:` header against `config`.
+pub fn resolve_task_destination(task: &Task, config: &RepoConfig) -> Result<String, String> {
+    validate_destination_name(
+        &config.default_target_branch,
+        &config.prefix,
+        &config.task_branch_prefix,
+    )?;
     let dest = match parse_topic(&task.content)? {
         Some(topic) => topic,
-        None => default_target.to_owned(),
+        None => config.default_target_branch.clone(),
     };
-    validate_destination_name(&dest).map_err(|e| format!("{}: {e}", task.id()))?;
+    validate_destination_name(&dest, &config.prefix, &config.task_branch_prefix)
+        .map_err(|e| format!("{}: {e}", task.id()))?;
     Ok(dest)
 }
 
@@ -267,5 +310,144 @@ impl<'a> TaskStore<'a> {
             }
         }
         Ok(topics)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_destination_name_default_task_prefix_reserves_entire_namespace() {
+        for rejected in ["task/demo-1", "TASK/anything", "Task/Mixed", "task", "TASK"] {
+            let err = validate_destination_name(rejected, "DEMO", DEFAULT_TASK_BRANCH_PREFIX)
+                .unwrap_err();
+            assert!(
+                err.contains("reserved task/"),
+                "expected reserved task/ error for {rejected:?}, got: {err:?}"
+            );
+        }
+        for allowed in ["main", "task-feature", "greg-hurrell/my-feature", "tasks-1"] {
+            validate_destination_name(allowed, "DEMO", DEFAULT_TASK_BRANCH_PREFIX)
+                .unwrap_or_else(|e| panic!("expected {allowed:?} to be allowed, got: {e}"));
+        }
+    }
+
+    #[test]
+    fn validate_destination_name_custom_slash_prefix_uses_narrow_reservation() {
+        for allowed in [
+            "greg-hurrell/my-feature",
+            "Greg-Hurrell/my-feature",
+            "greg-hurrell/other-1",
+            "greg-hurrell/demo-01",
+            "greg-hurrell/demo-0",
+            "greg-hurrell/demo-1a",
+            "greg-hurrell/demo-1a/sub",
+            "greg-hurrell/demo-notes",
+            "greg-hurrell/demo-",
+            "task/demo-1",
+            "task",
+            "main",
+        ] {
+            validate_destination_name(allowed, "DEMO", "Greg-Hurrell/")
+                .unwrap_or_else(|e| panic!("expected {allowed:?} to be allowed, got: {e}"));
+        }
+
+        for rejected in [
+            "greg-hurrell",
+            "Greg-Hurrell",
+            "greg-hurrell/demo-1",
+            "GREG-HURRELL/DEMO-1",
+            "greg-hurrell/demo-1-3765155700",
+            "greg-hurrell/demo-1-anything",
+            "greg-hurrell/demo-1-123/sub",
+            "greg-hurrell/demo-1/sub",
+            "GREG-HURRELL/DEMO-1/sub",
+        ] {
+            assert!(
+                validate_destination_name(rejected, "DEMO", "Greg-Hurrell/").is_err(),
+                "expected {rejected:?} to be rejected"
+            );
+        }
+
+        // Multi-segment slash prefix.
+        for rejected in ["a", "A", "a/b", "a/B", "a/b/demo-2", "a/b/demo-2/sub"] {
+            assert!(
+                validate_destination_name(rejected, "DEMO", "a/b/").is_err(),
+                "expected {rejected:?} to be rejected for a/b/"
+            );
+        }
+        for allowed in ["a/c", "a/b/my-feature", "a/b/other-2"] {
+            validate_destination_name(allowed, "DEMO", "a/b/").unwrap_or_else(|e| {
+                panic!("expected {allowed:?} to be allowed for a/b/, got: {e}")
+            });
+        }
+    }
+
+    #[test]
+    fn validate_destination_name_custom_hyphen_prefix_uses_narrow_reservation() {
+        for allowed in [
+            "greg-hurrell",
+            "greg-hurrell/my-feature",
+            "greg-hurrell-my-feature",
+            "greg-hurrell-other-1",
+            "greg-hurrell-demo-01",
+            "greg-hurrell-demo-1a",
+            "task/demo-1",
+        ] {
+            validate_destination_name(allowed, "DEMO", "greg-hurrell-")
+                .unwrap_or_else(|e| panic!("expected {allowed:?} to be allowed, got: {e}"));
+        }
+
+        for rejected in [
+            "greg-hurrell-demo-1",
+            "GREG-HURRELL-DEMO-1",
+            "greg-hurrell-demo-1-3765155700",
+            "greg-hurrell-demo-1/sub",
+            "GREG-HURRELL-DEMO-1/sub",
+        ] {
+            assert!(
+                validate_destination_name(rejected, "DEMO", "greg-hurrell-").is_err(),
+                "expected {rejected:?} to be rejected"
+            );
+        }
+
+        // Multi-segment hyphen prefix rejects ancestor `a`, allows sibling `a/b`.
+        assert!(validate_destination_name("a", "DEMO", "a/b-").is_err());
+        assert!(validate_destination_name("A", "DEMO", "a/b-").is_err());
+        validate_destination_name("a/b", "DEMO", "a/b-").unwrap();
+        validate_destination_name("a/b-feature", "DEMO", "a/b-").unwrap();
+        assert!(validate_destination_name("a/b-demo-5", "DEMO", "a/b-").is_err());
+        assert!(validate_destination_name("a/b-demo-5/sub", "DEMO", "a/b-").is_err());
+    }
+
+    #[test]
+    fn resolve_task_destination_uses_repo_config_prefix_and_task_branch_prefix() {
+        let cfg = RepoConfig {
+            prefix: "DEMO".to_string(),
+            default_target_branch: "main".to_string(),
+            task_branch_prefix: "greg-hurrell/".to_string(),
+        };
+        let make_task = |topic_line: &str| Task {
+            number: 1,
+            title: "Example".to_string(),
+            status: "open".to_string(),
+            path: "DEMO-1 Example.md".to_string(),
+            archived: false,
+            content: format!("# DEMO-1: Example\n\nStatus: open\n{topic_line}\n## Description\n"),
+            activity: Vec::new(),
+        };
+
+        assert_eq!(
+            resolve_task_destination(&make_task(""), &cfg).unwrap(),
+            "main"
+        );
+        assert_eq!(
+            resolve_task_destination(&make_task("Topic: greg-hurrell/my-feature\n"), &cfg).unwrap(),
+            "greg-hurrell/my-feature"
+        );
+        let err =
+            resolve_task_destination(&make_task("Topic: greg-hurrell/demo-1\n"), &cfg).unwrap_err();
+        assert!(err.starts_with("DEMO-1: "), "got: {err}");
     }
 }

@@ -482,8 +482,17 @@ fn invalid_worktree_metadata_and_corrupt_head_fail_closed() {
 
     // Selecting corrupted wt_2 directly propagates the HeadErr.
     let opened2 = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-    let sel_err =
-        find_checkout(&opened2, &repo_dir, &env, "AMB", 2, Some(&wt_2), None).unwrap_err();
+    let sel_err = find_checkout(
+        &opened2,
+        &repo_dir,
+        &env,
+        "AMB",
+        "task/",
+        2,
+        Some(&wt_2),
+        None,
+    )
+    .unwrap_err();
     assert!(
         sel_err.contains("non-branch"),
         "selecting corrupted wt_2 must propagate non-branch error: {sel_err}"
@@ -1162,6 +1171,7 @@ fn sh_propagates_exit_codes_verbatim_and_holds_shared_checkout_use_lock() {
         &opened,
         &env,
         &store.config.prefix,
+        &store.config.task_branch_prefix,
         Some(1),
         false,
         &test_sig_env(),
@@ -1186,6 +1196,7 @@ fn sh_propagates_exit_codes_verbatim_and_holds_shared_checkout_use_lock() {
         &opened,
         &env,
         &store.config.prefix,
+        &store.config.task_branch_prefix,
         Some(1),
         &test_sig_env(),
         &mut cleanup_out,

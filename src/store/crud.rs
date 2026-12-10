@@ -211,6 +211,17 @@ impl<'a> TaskStore<'a> {
             self.checked_out = true;
         }
 
+        if let Some(t) = topic {
+            if !super::valid_topic(t) {
+                return Err(format!("invalid topic branch name {t:?}"));
+            }
+            super::validate_destination_name(
+                t,
+                &self.config.prefix,
+                &self.config.task_branch_prefix,
+            )?;
+        }
+
         let n = self.next_task_number_at(cur_head)?;
         let id = format_id(&self.config.prefix, n);
         let filename = task_filename(&id, title);
@@ -398,7 +409,7 @@ impl<'a> TaskStore<'a> {
         self.checked_out = fresh.checked_out;
         let head_id = self.head_id;
         let task = self.read_working(number)?;
-        let actual = resolve_task_destination(&task, &self.config.default_target_branch)?;
+        let actual = resolve_task_destination(&task, &self.config)?;
         if actual != expected_topic {
             return Err(format!(
                 "{}: topic changed from {expected_topic:?} to {actual:?}; review and retry",
@@ -438,7 +449,7 @@ impl<'a> TaskStore<'a> {
 
         let mut task = self.read_working(number)?;
         if let Some(expected) = expected_topic {
-            let actual = resolve_task_destination(&task, &self.config.default_target_branch)?;
+            let actual = resolve_task_destination(&task, &self.config)?;
             if actual != expected {
                 return Err(format!(
                     "{}: topic changed from {expected:?} to {actual:?}; review and retry",

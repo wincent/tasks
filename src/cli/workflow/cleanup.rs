@@ -299,7 +299,11 @@ fn cleanup_destination_with_store(
 ) -> Result<CleanupTarget, String> {
     let head_id = store.current_head_id()?;
     let default_target = store.config.default_target_branch.clone();
-    validate_destination_name(&default_target)?;
+    validate_destination_name(
+        &default_target,
+        &store.config.prefix,
+        &store.config.task_branch_prefix,
+    )?;
     let mut target = CleanupTarget {
         destination: default_target.clone(),
         default_target: default_target.clone(),
@@ -309,7 +313,7 @@ fn cleanup_destination_with_store(
     if let Some(task) = store.read_optional(number)? {
         let rel = store.relative_path(&task);
         store.require_clean(&[&rel])?;
-        target.destination = resolve_task_destination(&task, &default_target)?;
+        target.destination = resolve_task_destination(&task, &store.config)?;
     }
 
     // Pin the revision even when no record exists: a commit can add one.
@@ -886,6 +890,7 @@ pub fn run_cleanup(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
     prefix: &str,
+    task_branch_prefix: &str,
     filter_number: Option<usize>,
     apply: bool,
     _sig_env: &SignatureEnv,
@@ -900,12 +905,17 @@ pub fn run_cleanup(
     }
 
     let entries = list_checkouts_for_cleanup(opened, env)?;
-    let branch_prefix = format!("refs/heads/task/{}-", prefix.to_ascii_lowercase());
+    let branch_prefix = format!(
+        "refs/heads/{task_branch_prefix}{}-",
+        prefix.to_ascii_lowercase()
+    );
     let refs = references_with_prefix(opened, &branch_prefix)?;
     let matches = |n: usize| n != 0 && filter_number.is_none_or(|want| want == n);
     let branches: Vec<(String, crate::inspect::RefTarget)> = refs
         .into_iter()
-        .filter(|(name, _)| task_branch_number(prefix, name).is_some_and(matches))
+        .filter(|(name, _)| {
+            task_branch_number(prefix, task_branch_prefix, name).is_some_and(matches)
+        })
         .collect();
 
     let mut pass = CleanupPass::new(opened, env, apply, entries.clone());
@@ -956,7 +966,7 @@ pub fn run_cleanup(
             .head
             .branch
             .as_deref()
-            .and_then(|b| task_branch_number(prefix, b))
+            .and_then(|b| task_branch_number(prefix, task_branch_prefix, b))
             .unwrap_or(0);
         if !matches(n) || entry.name.is_none() {
             retained.push(entry.clone());
@@ -976,7 +986,7 @@ pub fn run_cleanup(
 
     // Pass 2: branches sorted by full ref name (`BTreeMap` iteration order).
     for (name, target_ref) in &branches {
-        let Some(n) = task_branch_number(prefix, name) else {
+        let Some(n) = task_branch_number(prefix, task_branch_prefix, name) else {
             continue;
         };
         let short = name.strip_prefix("refs/heads/").unwrap_or(name);
@@ -998,6 +1008,7 @@ pub fn apply_cleanup(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
     prefix: &str,
+    task_branch_prefix: &str,
     filter_number: Option<usize>,
     sig_env: &SignatureEnv,
     out: &mut dyn Write,
@@ -1008,6 +1019,7 @@ pub fn apply_cleanup(
         opened,
         env,
         prefix,
+        task_branch_prefix,
         filter_number,
         true,
         sig_env,

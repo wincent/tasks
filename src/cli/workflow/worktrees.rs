@@ -18,15 +18,18 @@ pub fn checkout_use_lock_path(state_dir: &Path, id: &str) -> PathBuf {
     state_dir.join(format!("checkout-use-{}.lock", id.to_ascii_lowercase()))
 }
 
-pub fn task_branch_name(id: &str) -> String {
-    format!("refs/heads/task/{}", id.to_ascii_lowercase())
+pub fn task_branch_name(task_branch_prefix: &str, id: &str) -> String {
+    format!("refs/heads/{task_branch_prefix}{}", id.to_ascii_lowercase())
 }
 
 /// Parse the task number from a task branch ref such as
-/// `refs/heads/task/demo-1` or `refs/heads/task/demo-1-123456`, matching Go's
-/// `taskBranchNumber`.
-pub fn task_branch_number(prefix: &str, branch: &str) -> Option<usize> {
-    let want_prefix = format!("refs/heads/task/{}-", prefix.to_ascii_lowercase());
+/// `refs/heads/task/demo-1` or `refs/heads/task/demo-1-123456` (or the
+/// configured `task_branch_prefix`), matching Go's `taskBranchNumber`.
+pub fn task_branch_number(prefix: &str, task_branch_prefix: &str, branch: &str) -> Option<usize> {
+    let want_prefix = format!(
+        "refs/heads/{task_branch_prefix}{}-",
+        prefix.to_ascii_lowercase()
+    );
     let rest = branch.strip_prefix(&want_prefix)?;
     let number_part = rest.split('-').next()?;
     let (pref_opt, num) = parse_number(number_part).ok()?;
@@ -37,9 +40,10 @@ pub fn task_branch_number(prefix: &str, branch: &str) -> Option<usize> {
 }
 
 /// Check whether `branch` belongs to task `id` (either exact
-/// `refs/heads/task/<id>` or collision-free `refs/heads/task/<id>-<suffix>`).
-pub fn is_task_branch_for_id(branch: &str, id: &str) -> bool {
-    let want = task_branch_name(id);
+/// `refs/heads/<task_branch_prefix><id>` or collision-free
+/// `refs/heads/<task_branch_prefix><id>-<suffix>`).
+pub fn is_task_branch_for_id(task_branch_prefix: &str, branch: &str, id: &str) -> bool {
+    let want = task_branch_name(task_branch_prefix, id);
     branch == want
         || branch
             .strip_prefix(&want)
@@ -111,12 +115,14 @@ pub(super) fn is_ancestor(
 
 fn retained_task_branches(
     opened: &OpenedRepository,
+    task_branch_prefix: &str,
     id: &str,
 ) -> Result<Vec<(String, gix::ObjectId)>, String> {
-    let refs = references_with_prefix(opened, "refs/heads/task/")?;
+    let ref_prefix = format!("refs/heads/{task_branch_prefix}");
+    let refs = references_with_prefix(opened, &ref_prefix)?;
     let mut matches = Vec::new();
     for (branch, target) in refs {
-        if !is_task_branch_for_id(&branch, id) {
+        if !is_task_branch_for_id(task_branch_prefix, &branch, id) {
             continue;
         }
         let Some(oid) = target.id else {
@@ -129,10 +135,11 @@ fn retained_task_branches(
 
 pub(super) fn retained_task_branch(
     opened: &OpenedRepository,
+    task_branch_prefix: &str,
     id: &str,
     saved_branch: Option<&str>,
 ) -> Result<Option<(String, gix::ObjectId)>, String> {
-    let matches = retained_task_branches(opened, id)?;
+    let matches = retained_task_branches(opened, task_branch_prefix, id)?;
     if let Some(saved) = saved_branch {
         if let Some(found) = matches.iter().find(|(b, _)| b == saved) {
             return Ok(Some(found.clone()));
@@ -208,10 +215,14 @@ fn resolve_or_create_destination(
     Ok(default_id)
 }
 
-fn allocate_unique_task_branch(opened: &OpenedRepository, stem: &str) -> Result<String, String> {
+fn allocate_unique_task_branch(
+    opened: &OpenedRepository,
+    task_branch_prefix: &str,
+    stem: &str,
+) -> Result<String, String> {
     for _ in 0..64 {
         let suffix = random_u32_suffix()?;
-        let candidate = format!("refs/heads/task/{stem}-{suffix}");
+        let candidate = format!("refs/heads/{task_branch_prefix}{stem}-{suffix}");
         if reference_exact(opened, &candidate).is_err() {
             return Ok(candidate);
         }
@@ -222,6 +233,7 @@ fn allocate_unique_task_branch(opened: &OpenedRepository, stem: &str) -> Result<
 fn reserve_unique_checkout(
     opened: &OpenedRepository,
     parent: &Path,
+    task_branch_prefix: &str,
     stem: &str,
     existing_branch: Option<&str>,
 ) -> Result<(String, PathBuf, String), String> {
@@ -255,7 +267,7 @@ fn reserve_unique_checkout(
         let branch = match existing_branch {
             Some(b) => b.to_owned(),
             None => {
-                let candidate = format!("refs/heads/task/{name}");
+                let candidate = format!("refs/heads/{task_branch_prefix}{name}");
                 if reference_exact(opened, &candidate).is_ok() {
                     let _ = fs::remove_dir(&wt_path);
                     continue;
@@ -405,11 +417,13 @@ fn list_all_checkouts(
 /// linked worktree or primary checkout belonging to `opened.common_dir` that
 /// is checked out to a branch for task `number`, matching Go's
 /// `findSelectedCheckout`.
+#[allow(clippy::too_many_arguments)]
 pub fn find_selected_checkout(
     opened: &OpenedRepository,
     cwd: &Path,
     env: &DiscoveryEnv,
     prefix: &str,
+    task_branch_prefix: &str,
     number: usize,
     selected: &Path,
 ) -> Result<TaskCheckout, String> {
@@ -456,7 +470,7 @@ pub fn find_selected_checkout(
         if head
             .branch
             .as_deref()
-            .and_then(|b| task_branch_number(prefix, b))
+            .and_then(|b| task_branch_number(prefix, task_branch_prefix, b))
             == Some(number)
         {
             return Ok(TaskCheckout {
@@ -484,7 +498,7 @@ pub fn find_selected_checkout(
                     if head
                         .branch
                         .as_deref()
-                        .and_then(|b| task_branch_number(prefix, b))
+                        .and_then(|b| task_branch_number(prefix, task_branch_prefix, b))
                         == Some(number)
                     {
                         return Ok(TaskCheckout {
@@ -512,7 +526,7 @@ pub fn find_selected_checkout(
                 if head
                     .branch
                     .as_deref()
-                    .and_then(|b| task_branch_number(prefix, b))
+                    .and_then(|b| task_branch_number(prefix, task_branch_prefix, b))
                     == Some(number)
                 {
                     return Ok(TaskCheckout {
@@ -541,17 +555,20 @@ pub fn find_selected_checkout(
 ///   prefers the caller's checkout, fails closed when a saved checkout in
 ///   `claim-<N>.json` became invalid or switched off the task branch, uses
 ///   `saved` to disambiguate multiple checkouts, and errors if >1 remain.
+#[allow(clippy::too_many_arguments)]
 pub fn find_checkout(
     opened: &OpenedRepository,
     cwd: &Path,
     env: &DiscoveryEnv,
     prefix: &str,
+    task_branch_prefix: &str,
     number: usize,
     selected: Option<&Path>,
     saved: Option<&TaskSessionRecord>,
 ) -> Result<Option<TaskCheckout>, String> {
     if let Some(sel) = selected {
-        return find_selected_checkout(opened, cwd, env, prefix, number, sel).map(Some);
+        return find_selected_checkout(opened, cwd, env, prefix, task_branch_prefix, number, sel)
+            .map(Some);
     }
     let entries = list_all_checkouts(opened, env)?;
     let caller_wd = opened
@@ -586,7 +603,7 @@ pub fn find_checkout(
             .head
             .branch
             .as_deref()
-            .and_then(|b| task_branch_number(prefix, b))
+            .and_then(|b| task_branch_number(prefix, task_branch_prefix, b))
             != Some(number)
         {
             if let Some(s) = saved {
@@ -649,12 +666,13 @@ fn find_worktree_for_branch(
 }
 
 /// Find an existing checkout (primary or linked worktree) checked out to a task
-/// branch for `id` (`refs/heads/task/<id>` or `refs/heads/task/<id>-<suffix>`),
-/// if any. Returns `("", path)` for the primary checkout or `(name, path)` for
-/// a linked worktree.
+/// branch for `id` (`refs/heads/<task_branch_prefix><id>` or
+/// `refs/heads/<task_branch_prefix><id>-<suffix>`), if any. Returns `("", path)`
+/// for the primary checkout or `(name, path)` for a linked worktree.
 pub fn find_task_worktree(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
+    task_branch_prefix: &str,
     id: &str,
 ) -> Result<Option<(String, PathBuf)>, String> {
     let (prefix, num_str) = id
@@ -669,10 +687,17 @@ pub fn find_task_worktree(
         .work_dir
         .as_deref()
         .unwrap_or(opened.common_dir.as_path());
-    Ok(
-        find_checkout(opened, cwd, env, prefix, number, None, saved.as_ref())?
-            .map(|c| (c.name.unwrap_or_default(), c.work_dir)),
-    )
+    Ok(find_checkout(
+        opened,
+        cwd,
+        env,
+        prefix,
+        task_branch_prefix,
+        number,
+        None,
+        saved.as_ref(),
+    )?
+    .map(|c| (c.name.unwrap_or_default(), c.work_dir)))
 }
 
 /// Ensure the task branch and linked worktree exist, starting from `topic` (or
@@ -688,6 +713,7 @@ pub fn ensure_task_worktree(
     sig_env: &SignatureEnv,
 ) -> Result<PathBuf, String> {
     let id = task.id();
+    let task_branch_prefix = &store.config.task_branch_prefix;
     let state_dir = repo_state_dir(&opened.common_dir);
     let saved = read_task_session(&state_dir, task.number)?;
     let cwd = opened
@@ -703,6 +729,7 @@ pub fn ensure_task_worktree(
         cwd,
         env,
         &store.config.prefix,
+        task_branch_prefix,
         task.number,
         None,
         saved.as_ref(),
@@ -717,7 +744,7 @@ pub fn ensure_task_worktree(
     let saved_branch = saved
         .as_ref()
         .and_then(|s| (!s.branch.is_empty()).then_some(s.branch.as_str()));
-    let retained_list = retained_task_branches(opened, &id)?;
+    let retained_list = retained_task_branches(opened, task_branch_prefix, &id)?;
     let fresh = retained_list.is_empty() && saved.is_none();
 
     let base_id = resolve_or_create_destination(
@@ -769,7 +796,7 @@ pub fn ensure_task_worktree(
         let branch = match existing_branch {
             Some(b) => b,
             None => {
-                let candidate = task_branch_name(&id);
+                let candidate = task_branch_name(task_branch_prefix, &id);
                 match reference_exact(opened, &candidate) {
                     Err(_) => {
                         let sigs =
@@ -824,7 +851,8 @@ pub fn ensure_task_worktree(
                             tx.commit().map_err(|e| e.to_string())?;
                             candidate
                         } else {
-                            let fresh_branch = allocate_unique_task_branch(opened, &stem)?;
+                            let fresh_branch =
+                                allocate_unique_task_branch(opened, task_branch_prefix, &stem)?;
                             let sigs = resolve_signatures_from_records(
                                 &opened.effective_records,
                                 sig_env,
@@ -859,8 +887,13 @@ pub fn ensure_task_worktree(
 
     let parent = ensure_worktree_parent(&planned_worktree_parent(opened))?;
     let stem = task_worktree_name(&id);
-    let (name, wt_path, branch) =
-        reserve_unique_checkout(opened, &parent, &stem, existing_branch.as_deref())?;
+    let (name, wt_path, branch) = reserve_unique_checkout(
+        opened,
+        &parent,
+        task_branch_prefix,
+        &stem,
+        existing_branch.as_deref(),
+    )?;
     if existing_branch.is_none() {
         let sigs = resolve_signatures_from_records(&opened.effective_records, sig_env)?;
         let mut expected = BTreeMap::new();
@@ -894,54 +927,145 @@ mod tests {
     #[test]
     fn task_branch_number_and_id_matching_cover_exact_and_suffixed_branches() {
         assert_eq!(
-            task_branch_number("TASKS", "refs/heads/task/tasks-318"),
+            task_branch_name("task/", "TASKS-318"),
+            "refs/heads/task/tasks-318"
+        );
+        assert_eq!(
+            task_branch_name("Greg-Hurrell/", "FOO-10"),
+            "refs/heads/Greg-Hurrell/foo-10"
+        );
+        assert_eq!(
+            task_branch_name("greg-hurrell-", "FOO-10"),
+            "refs/heads/greg-hurrell-foo-10"
+        );
+
+        assert_eq!(
+            task_branch_number("TASKS", "task/", "refs/heads/task/tasks-318"),
             Some(318)
         );
         assert_eq!(
-            task_branch_number("TASKS", "refs/heads/task/tasks-318-2051813783"),
+            task_branch_number("TASKS", "task/", "refs/heads/task/tasks-318-2051813783"),
             Some(318)
         );
         assert_eq!(
-            task_branch_number("TASKS", "refs/heads/task/tasks-318-alt-2"),
+            task_branch_number("TASKS", "task/", "refs/heads/task/tasks-318-alt-2"),
             Some(318)
         );
         assert_eq!(
-            task_branch_number("TASKS", "refs/heads/task/tasks-0318"),
+            task_branch_number("TASKS", "task/", "refs/heads/task/tasks-0318"),
             None
         );
         assert_eq!(
-            task_branch_number("TASKS", "refs/heads/task/tasks-318a"),
+            task_branch_number("TASKS", "task/", "refs/heads/task/tasks-318a"),
             None
         );
         assert_eq!(
-            task_branch_number("TASKS", "refs/heads/task/tasks-318/sub"),
+            task_branch_number("TASKS", "task/", "refs/heads/task/tasks-318/sub"),
             None
         );
         assert_eq!(
-            task_branch_number("TASKS", "refs/heads/task/other-318"),
+            task_branch_number("TASKS", "task/", "refs/heads/task/other-318"),
             None
         );
-        assert_eq!(task_branch_number("TASKS", "refs/heads/main"), None);
+        assert_eq!(
+            task_branch_number("TASKS", "task/", "refs/heads/main"),
+            None
+        );
+
+        // Custom slash and hyphen prefixes (with exact configured casing and no legacy task/ fallback).
+        assert_eq!(
+            task_branch_number(
+                "FOO",
+                "Greg-Hurrell/",
+                "refs/heads/Greg-Hurrell/foo-10-3765155700"
+            ),
+            Some(10)
+        );
+        assert_eq!(
+            task_branch_number("FOO", "Greg-Hurrell/", "refs/heads/Greg-Hurrell/foo-10"),
+            Some(10)
+        );
+        assert_eq!(
+            task_branch_number("FOO", "Greg-Hurrell/", "refs/heads/Greg-Hurrell/my-feature"),
+            None
+        );
+        assert_eq!(
+            task_branch_number("FOO", "Greg-Hurrell/", "refs/heads/task/foo-10"),
+            None
+        );
+        assert_eq!(
+            task_branch_number("FOO", "Greg-Hurrell/", "refs/heads/greg-hurrell/foo-10"),
+            None
+        );
+        assert_eq!(
+            task_branch_number(
+                "FOO",
+                "greg-hurrell-",
+                "refs/heads/greg-hurrell-foo-10-3765155700"
+            ),
+            Some(10)
+        );
+        assert_eq!(
+            task_branch_number("FOO", "greg-hurrell-", "refs/heads/greg-hurrell-foo-10"),
+            Some(10)
+        );
+        assert_eq!(
+            task_branch_number("FOO", "greg-hurrell-", "refs/heads/greg-hurrell-my-feature"),
+            None
+        );
+        assert_eq!(
+            task_branch_number("FOO", "a/b/", "refs/heads/a/b/foo-42-99"),
+            Some(42)
+        );
+        assert_eq!(
+            task_branch_number("FOO", "a/b-", "refs/heads/a/b-foo-42-99"),
+            Some(42)
+        );
 
         assert!(is_task_branch_for_id(
+            "task/",
             "refs/heads/task/tasks-318",
             "TASKS-318"
         ));
         assert!(is_task_branch_for_id(
+            "task/",
             "refs/heads/task/tasks-318-2051813783",
             "TASKS-318"
         ));
         assert!(!is_task_branch_for_id(
+            "task/",
             "refs/heads/task/tasks-3180",
             "TASKS-318"
         ));
         assert!(!is_task_branch_for_id(
+            "task/",
             "refs/heads/task/tasks-318/sub",
             "TASKS-318"
         ));
         assert!(!is_task_branch_for_id(
+            "task/",
             "refs/heads/task/other-318",
             "TASKS-318"
+        ));
+        assert!(is_task_branch_for_id(
+            "Greg-Hurrell/",
+            "refs/heads/Greg-Hurrell/foo-10",
+            "FOO-10"
+        ));
+        assert!(is_task_branch_for_id(
+            "Greg-Hurrell/",
+            "refs/heads/Greg-Hurrell/foo-10-3765155700",
+            "FOO-10"
+        ));
+        assert!(!is_task_branch_for_id(
+            "Greg-Hurrell/",
+            "refs/heads/task/foo-10",
+            "FOO-10"
+        ));
+        assert!(is_task_branch_for_id(
+            "greg-hurrell-",
+            "refs/heads/greg-hurrell-foo-10-123",
+            "FOO-10"
         ));
     }
 
@@ -1038,11 +1162,24 @@ mod tests {
         };
         let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
 
-        let branch = allocate_unique_task_branch(&opened, "tasks-1").unwrap();
+        let branch = allocate_unique_task_branch(&opened, "task/", "tasks-1").unwrap();
         assert!(
             branch.starts_with("refs/heads/task/tasks-1-"),
             "unexpected branch name: {branch}"
         );
         assert!(reference_exact(&opened, &branch).is_err());
+
+        let custom_slash =
+            allocate_unique_task_branch(&opened, "Greg-Hurrell/", "tasks-1").unwrap();
+        assert!(
+            custom_slash.starts_with("refs/heads/Greg-Hurrell/tasks-1-"),
+            "unexpected branch name: {custom_slash}"
+        );
+
+        let custom_dash = allocate_unique_task_branch(&opened, "greg-hurrell-", "tasks-1").unwrap();
+        assert!(
+            custom_dash.starts_with("refs/heads/greg-hurrell-tasks-1-"),
+            "unexpected branch name: {custom_dash}"
+        );
     }
 }

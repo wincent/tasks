@@ -682,11 +682,10 @@ fn auto_remove_merged_checkout(
 
     // Re-confirm recorded topic and ensure branch is not another task's destination.
     let fresh_store = TaskStore::open(opened, env)?;
-    let default_target = fresh_store.config.default_target_branch.clone();
     if let Ok(fresh_task) = fresh_store.read(number) {
         let rel = fresh_store.relative_path(&fresh_task);
         fresh_store.require_clean(&[&rel])?;
-        let actual_topic = resolve_task_destination(&fresh_task, &default_target)?;
+        let actual_topic = resolve_task_destination(&fresh_task, &fresh_store.config)?;
         if actual_topic != topic {
             return Err(format!(
                 "topic changed from {topic:?} to {actual_topic:?}; review and retry"
@@ -834,7 +833,7 @@ pub(super) fn merge_task_locked(
     let _ = crate::store::parse_status(&task.content)?;
     let id = task.id();
     let default_target = store.config.default_target_branch.clone();
-    let topic = resolve_task_destination(&task, &default_target)?;
+    let topic = resolve_task_destination(&task, &store.config)?;
     if let Some(launched) = launched_target {
         if launched != topic {
             return Err(WorkflowError::Message(format!(
@@ -850,6 +849,7 @@ pub(super) fn merge_task_locked(
         cwd,
         env,
         &store.config.prefix,
+        &store.config.task_branch_prefix,
         number,
         custom_worktree,
         saved.as_ref(),
@@ -864,7 +864,8 @@ pub(super) fn merge_task_locked(
             let saved_branch = saved
                 .as_ref()
                 .and_then(|s| (!s.branch.is_empty()).then_some(s.branch.as_str()));
-            match retained_task_branch(opened, &id, saved_branch)? {
+            match retained_task_branch(opened, &store.config.task_branch_prefix, &id, saved_branch)?
+            {
                 Some((branch, tip)) => (branch, tip),
                 None => {
                     return Err(WorkflowError::Message(format!(

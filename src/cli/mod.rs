@@ -20,9 +20,9 @@ use crate::query::{QueryExpr, QueryRecord, format_utc_rfc3339};
 use crate::safe_fs::{SafeFsError, read_bounded_stream, read_regular_file};
 use crate::state::{LockError, StateLock, repo_state_dir};
 use crate::store::{
-    Activity, BRANCH, Task, TaskHistory, TaskStore, append_note, format_id, parse_status,
-    parse_title_header, parse_topic, task_filename, valid_status, valid_title, valid_topic,
-    with_description, with_status, with_title,
+    Activity, BRANCH, RepoConfig, Task, TaskHistory, TaskStore, append_note, format_id,
+    parse_status, parse_title_header, parse_topic, task_filename, valid_status, valid_title,
+    valid_topic, validate_destination_name, with_description, with_status, with_title,
 };
 use crate::tail::{now_unix_secs, open_validated_tail_session, tail_session_file};
 use crate::terminal::{self, Presentation, ProgramStatus};
@@ -1080,16 +1080,12 @@ fn cmd_check(ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
     Ok(())
 }
 
-fn validate_task_destination(content: &str, default_target: &str) -> Result<String, String> {
+fn validate_task_destination(content: &str, config: &RepoConfig) -> Result<String, String> {
     let dest = match parse_topic(content)? {
         Some(t) => t,
-        None => default_target.to_owned(),
+        None => config.default_target_branch.clone(),
     };
-    if dest.to_ascii_lowercase().starts_with("task/") {
-        return Err(format!(
-            "topic {dest:?} is in the reserved task/ branch namespace"
-        ));
-    }
+    validate_destination_name(&dest, &config.prefix, &config.task_branch_prefix)?;
     Ok(dest)
 }
 
@@ -1185,13 +1181,8 @@ fn cmd_create(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), Command
     }
     if let Some(topic) = args.value("--topic") {
         if !valid_topic(topic) {
-            return Err(CommandError::Message(format!(
+            return Err(CommandError::Usage(format!(
                 "invalid topic branch name {topic:?}"
-            )));
-        }
-        if topic.to_ascii_lowercase().starts_with("task/") {
-            return Err(CommandError::Message(format!(
-                "topic {topic:?} is in the reserved task/ branch namespace"
             )));
         }
     }
@@ -1199,6 +1190,15 @@ fn cmd_create(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), Command
     let body_input = read_body_input(&ctx.cwd, args, ctx.stdin.as_deref_mut())?;
     let opened = open_repo(ctx)?;
     require_worktree_or_bare_container(&opened)?;
+    if let Some(topic) = args.value("--topic") {
+        let store = TaskStore::open(&opened, &ctx.env)?;
+        validate_destination_name(
+            topic,
+            &store.config.prefix,
+            &store.config.task_branch_prefix,
+        )
+        .map_err(CommandError::Usage)?;
+    }
     let _ = branch_signatures(&opened, &ctx.env, BRANCH, &ctx.sig_env)?;
     let state_dir = repo_state_dir(&opened.common_dir);
 
@@ -1392,7 +1392,7 @@ fn cmd_edit(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandEr
 
 fn apply_non_interactive_edits(
     task: &Task,
-    default_target: &str,
+    config: &RepoConfig,
     title_opt: Option<&str>,
     body_opt: Option<&str>,
 ) -> Result<(String, String, bool), String> {
@@ -1401,7 +1401,7 @@ fn apply_non_interactive_edits(
     let mut title = task.title.clone();
     let mut content = task.content.clone();
     let _ = parse_status(&content)?;
-    let _ = validate_task_destination(&content, default_target)?;
+    let _ = validate_task_destination(&content, config)?;
     let mut renaming = false;
     if let Some(new_title) = title_opt {
         content = with_title(&content, &id, new_title)?;
@@ -1439,20 +1439,16 @@ fn cmd_edit_non_interactive(
 
     let task = store.read_working(n)?;
     let old_rel = store.relative_path(&task);
-    let (mut title, mut content, mut renaming) = match apply_non_interactive_edits(
-        &task,
-        &store.config.default_target_branch,
-        title_opt,
-        body_opt.as_deref(),
-    ) {
-        Ok(v) => v,
-        Err(err) => {
-            if let Err(clean_err) = store.require_clean(&[&old_rel]) {
-                return Err(CommandError::Message(clean_err));
+    let (mut title, mut content, mut renaming) =
+        match apply_non_interactive_edits(&task, &store.config, title_opt, body_opt.as_deref()) {
+            Ok(v) => v,
+            Err(err) => {
+                if let Err(clean_err) = store.require_clean(&[&old_rel]) {
+                    return Err(CommandError::Message(clean_err));
+                }
+                return Err(CommandError::Message(err));
             }
-            return Err(CommandError::Message(err));
-        }
-    };
+        };
 
     let mut active_task = task;
     let mut active_rel = old_rel;
@@ -1466,7 +1462,7 @@ fn cmd_edit_non_interactive(
         active_rel = store.relative_path(&active_task);
         let applied = match apply_non_interactive_edits(
             &active_task,
-            &store.config.default_target_branch,
+            &store.config,
             title_opt,
             body_opt.as_deref(),
         ) {
@@ -1616,7 +1612,7 @@ fn cmd_edit_interactive(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(
             .map_err(|_| CommandError::Message("edited task must be UTF-8".to_string()))?;
         let edited_title = parse_title_header(&edited, &id)?;
         let _ = parse_status(&edited)?;
-        let target = validate_task_destination(&edited, &store.config.default_target_branch)?;
+        let target = validate_task_destination(&edited, &store.config)?;
 
         let new_base = task_filename(&id, &edited_title);
         let renaming = new_base != old_base;
@@ -1642,7 +1638,7 @@ fn cmd_edit_interactive(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(
         };
 
         let mut fresh_store = TaskStore::open(&opened, &ctx.env)?;
-        let _ = validate_task_destination(&edited, &fresh_store.config.default_target_branch)?;
+        let _ = validate_task_destination(&edited, &fresh_store.config)?;
         let current = fresh_store.read_working(n)?;
         const CONFLICT_ERR: &str =
             "task changed while the editor was open; reconcile the draft and retry";
@@ -2016,6 +2012,7 @@ fn cmd_worktree(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), Comma
         &ctx.cwd,
         &ctx.env,
         &store.config.prefix,
+        &store.config.task_branch_prefix,
         n,
         None,
         saved.as_ref(),
@@ -2070,6 +2067,7 @@ fn cmd_sh(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
         &ctx.cwd,
         &ctx.env,
         &store.config.prefix,
+        &store.config.task_branch_prefix,
         n,
         args.value("--worktree").map(Path::new),
         saved.as_ref(),
@@ -2223,6 +2221,7 @@ fn cmd_tail(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandEr
             &ctx.cwd,
             &ctx.env,
             &store.config.prefix,
+            &store.config.task_branch_prefix,
             n,
             None,
             None,
@@ -2287,7 +2286,9 @@ fn cmd_merge(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandE
         let head = read_head(&opened)?;
         head.branch
             .as_deref()
-            .and_then(|b| task_branch_number(&store.config.prefix, b))
+            .and_then(|b| {
+                task_branch_number(&store.config.prefix, &store.config.task_branch_prefix, b)
+            })
             .ok_or_else(|| {
                 "cannot infer task from current branch; use `tasks merge NUMBER`".to_string()
             })?
@@ -2430,13 +2431,8 @@ fn cmd_go(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
     }
     if let Some(topic) = args.value("--topic") {
         if !valid_topic(topic) {
-            return Err(CommandError::Message(format!(
+            return Err(CommandError::Usage(format!(
                 "invalid topic branch name {topic:?}"
-            )));
-        }
-        if topic.to_ascii_lowercase().starts_with("task/") {
-            return Err(CommandError::Message(format!(
-                "topic {topic:?} is in the reserved task/ branch namespace"
             )));
         }
     }
@@ -2445,6 +2441,14 @@ fn cmd_go(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
     let opened = open_repo(ctx)?;
     require_worktree_or_bare_container(&opened)?;
     let mut store = TaskStore::open(&opened, &ctx.env)?;
+    if let Some(topic) = args.value("--topic") {
+        validate_destination_name(
+            topic,
+            &store.config.prefix,
+            &store.config.task_branch_prefix,
+        )
+        .map_err(CommandError::Usage)?;
+    }
     let (n, id, full_path) = store.create_task(
         title,
         args.value("--topic"),
@@ -2589,6 +2593,7 @@ fn cmd_cleanup(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), Comman
         &opened,
         &ctx.env,
         &config.prefix,
+        &config.task_branch_prefix,
         filter,
         apply,
         &ctx.sig_env,

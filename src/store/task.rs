@@ -5,8 +5,9 @@ pub const ARCHIVE_DIR: &str = "archive";
 pub const ARCHIVE_BUCKET_SIZE: usize = 1000;
 pub const ARTIFACT_STORAGE: &str = "storage";
 pub const DEFAULT_TARGET_BRANCH: &str = "main";
+pub const DEFAULT_TASK_BRANCH_PREFIX: &str = "task/";
 pub const FILENAME_SLASH: char = '\u{2215}'; // DIVISION SLASH (∕)
-pub const CONFIG_SETUP: &str = "commit a root .tasks.yml to refs/heads/tasks with 'prefix: YOURPREFIX' (uppercase ASCII letters, optionally followed by digits or more letters) and optional 'default_target_branch: BRANCH'";
+pub const CONFIG_SETUP: &str = "commit a root .tasks.yml to refs/heads/tasks with 'prefix: YOURPREFIX' (uppercase ASCII letters, optionally followed by digits or more letters) and optional 'default_target_branch: BRANCH' and 'task_branch_prefix: PREFIX'";
 pub const LOCAL_HISTORY_SETUP: &str = concat!(
     "local refs/heads/tasks is missing; task initialization never probes or fetches remotes and never creates independent history automatically.\n",
     "For existing shared history, use your normal Git/OpenSSH configuration from this repository (replace REMOTE with your chosen remote):\n\n",
@@ -27,6 +28,7 @@ const MERGE_CONFLICT_ERR: &str =
 pub struct RepoConfig {
     pub prefix: String,
     pub default_target_branch: String,
+    pub task_branch_prefix: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -271,12 +273,46 @@ pub fn parse_ticket_base(base: &str) -> Option<(String, usize, String)> {
     Some((prefix.to_owned(), number, decode_filename_title(raw_title)))
 }
 
+/// Validate and normalize a configured `task_branch_prefix` value.
+///
+/// Appends `/` unless the value already ends with `/` or `-`, preserves case,
+/// and rejects empty strings, `refs/` prefixes (case-insensitively), values
+/// whose first `/`-delimited component is `tasks` (case-insensitively), and any
+/// value that cannot form a valid Git branch name when concatenated with
+/// `<prefix>-<number>`.
+pub fn normalize_task_branch_prefix(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err(format!("invalid task_branch_prefix {raw:?}"));
+    }
+    let normalized = if raw.ends_with('/') || raw.ends_with('-') {
+        raw.to_owned()
+    } else {
+        format!("{raw}/")
+    };
+    if normalized.len() >= 5 && normalized[..5].eq_ignore_ascii_case("refs/") {
+        return Err(format!("invalid task_branch_prefix {raw:?}"));
+    }
+    if normalized
+        .split('/')
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case("tasks"))
+    {
+        return Err(format!("invalid task_branch_prefix {raw:?}"));
+    }
+    if !valid_branch_name(&format!("{normalized}a-1")) {
+        return Err(format!("invalid task_branch_prefix {raw:?}"));
+    }
+    Ok(normalized)
+}
+
 pub fn parse_repo_config(data: &[u8]) -> Result<RepoConfig, String> {
     let text = std::str::from_utf8(data)
         .map_err(|_| format!("invalid .tasks.yml: file must be UTF-8; {CONFIG_SETUP}"))?;
     let mut prefix: Option<String> = None;
     let mut default_target = DEFAULT_TARGET_BRANCH.to_string();
-    let mut seen_target = false;
+    let mut target_line_no: Option<usize> = None;
+    let mut task_branch_prefix = DEFAULT_TASK_BRANCH_PREFIX.to_string();
+    let mut prefix_line_no: Option<usize> = None;
 
     for (idx, raw_line) in text.split('\n').enumerate() {
         let line_no = idx + 1;
@@ -327,18 +363,31 @@ pub fn parse_repo_config(data: &[u8]) -> Result<RepoConfig, String> {
                 prefix = Some(val);
             }
             "default_target_branch" => {
-                if seen_target {
+                if target_line_no.is_some() {
                     return Err(format!(
                         "invalid .tasks.yml at line {line_no}: duplicate key {key:?}; {CONFIG_SETUP}"
                     ));
                 }
-                if !valid_topic(&val) || val.to_ascii_lowercase().starts_with("task/") {
+                if !valid_topic(&val) {
                     return Err(format!(
                         "invalid .tasks.yml at line {line_no}: invalid default_target_branch {val:?}; {CONFIG_SETUP}"
                     ));
                 }
                 default_target = val;
-                seen_target = true;
+                target_line_no = Some(line_no);
+            }
+            "task_branch_prefix" => {
+                if prefix_line_no.is_some() {
+                    return Err(format!(
+                        "invalid .tasks.yml at line {line_no}: duplicate key {key:?}; {CONFIG_SETUP}"
+                    ));
+                }
+                task_branch_prefix = normalize_task_branch_prefix(&val).map_err(|_| {
+                    format!(
+                        "invalid .tasks.yml at line {line_no}: invalid task_branch_prefix {val:?}; {CONFIG_SETUP}"
+                    )
+                })?;
+                prefix_line_no = Some(line_no);
             }
             _ => {
                 return Err(format!(
@@ -348,22 +397,41 @@ pub fn parse_repo_config(data: &[u8]) -> Result<RepoConfig, String> {
         }
     }
     let prefix = prefix.ok_or_else(|| format!("missing prefix in .tasks.yml; {CONFIG_SETUP}"))?;
+    if let Err(reason) =
+        super::validate_destination_name(&default_target, &prefix, &task_branch_prefix)
+    {
+        if let Some(line_no) = target_line_no {
+            return Err(format!(
+                "invalid .tasks.yml at line {line_no}: invalid default_target_branch {default_target:?}: {reason}; {CONFIG_SETUP}"
+            ));
+        }
+        let line_no = prefix_line_no.unwrap_or(1);
+        return Err(format!(
+            "invalid .tasks.yml at line {line_no}: invalid task_branch_prefix {task_branch_prefix:?}: conflicts with default_target_branch {default_target:?} ({reason}); {CONFIG_SETUP}"
+        ));
+    }
     Ok(RepoConfig {
         prefix,
         default_target_branch: default_target,
+        task_branch_prefix,
     })
 }
 
 pub fn format_repo_config(cfg: &RepoConfig) -> String {
-    if cfg.default_target_branch == DEFAULT_TARGET_BRANCH || cfg.default_target_branch.is_empty() {
-        format!("prefix: {}\n", cfg.prefix)
-    } else {
-        format!(
-            "prefix: {}\ndefault_target_branch: {}\n",
-            cfg.prefix,
+    let mut out = format!("prefix: {}\n", cfg.prefix);
+    if !cfg.default_target_branch.is_empty() && cfg.default_target_branch != DEFAULT_TARGET_BRANCH {
+        out.push_str(&format!(
+            "default_target_branch: {}\n",
             format_yaml_scalar(&cfg.default_target_branch)
-        )
+        ));
     }
+    if !cfg.task_branch_prefix.is_empty() && cfg.task_branch_prefix != DEFAULT_TASK_BRANCH_PREFIX {
+        out.push_str(&format!(
+            "task_branch_prefix: {}\n",
+            format_yaml_scalar(&cfg.task_branch_prefix)
+        ));
+    }
+    out
 }
 
 fn format_yaml_scalar(s: &str) -> String {
@@ -1311,6 +1379,345 @@ Keep comment.
                 .unwrap_or_else(|e| panic!("case {name}: unexpected error: {e}"));
             assert_eq!(cfg.prefix, want_prefix, "case {name}");
             assert_eq!(cfg.default_target_branch, want_target, "case {name}");
+            assert_eq!(
+                cfg.task_branch_prefix, DEFAULT_TASK_BRANCH_PREFIX,
+                "case {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_repo_config_task_branch_prefix_normalization_and_validation() {
+        let valid_cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "omitted defaults to task/",
+                "prefix: DEMO\n",
+                "main",
+                "task/",
+            ),
+            (
+                "explicit task without slash",
+                "prefix: DEMO\ntask_branch_prefix: task\n",
+                "main",
+                "task/",
+            ),
+            (
+                "explicit task with slash",
+                "prefix: DEMO\ntask_branch_prefix: task/\n",
+                "main",
+                "task/",
+            ),
+            (
+                "single segment without slash",
+                "prefix: DEMO\ntask_branch_prefix: foo\n",
+                "main",
+                "foo/",
+            ),
+            (
+                "single segment with slash",
+                "prefix: DEMO\ntask_branch_prefix: foo/\n",
+                "main",
+                "foo/",
+            ),
+            (
+                "single segment with hyphen",
+                "prefix: DEMO\ntask_branch_prefix: foo-\n",
+                "main",
+                "foo-",
+            ),
+            (
+                "multi segment without slash",
+                "prefix: DEMO\ntask_branch_prefix: a/b\n",
+                "main",
+                "a/b/",
+            ),
+            (
+                "multi segment with slash",
+                "prefix: DEMO\ntask_branch_prefix: a/b/\n",
+                "main",
+                "a/b/",
+            ),
+            (
+                "multi segment with hyphen",
+                "prefix: DEMO\ntask_branch_prefix: a/b-\n",
+                "main",
+                "a/b-",
+            ),
+            (
+                "preserves mixed case",
+                "prefix: FOO\ntask_branch_prefix: Greg-Hurrell\n",
+                "main",
+                "Greg-Hurrell/",
+            ),
+            (
+                "tasks- allowed",
+                "prefix: DEMO\ntask_branch_prefix: tasks-\n",
+                "main",
+                "tasks-",
+            ),
+            (
+                "refs- allowed",
+                "prefix: DEMO\ntask_branch_prefix: refs-\n",
+                "main",
+                "refs-",
+            ),
+            (
+                "nested tasks segment allowed",
+                "prefix: DEMO\ntask_branch_prefix: team/tasks\n",
+                "main",
+                "team/tasks/",
+            ),
+            (
+                "lock hyphen prefix allowed",
+                "prefix: DEMO\ntask_branch_prefix: foo.lock-\n",
+                "main",
+                "foo.lock-",
+            ),
+            (
+                "task/ target allowed when custom prefix configured regardless of key order",
+                "default_target_branch: task/main\nprefix: DEMO\ntask_branch_prefix: greg-hurrell\n",
+                "task/main",
+                "greg-hurrell/",
+            ),
+            (
+                "sibling target under same custom prefix allowed",
+                "prefix: DEMO\ndefault_target_branch: greg-hurrell/main\ntask_branch_prefix: greg-hurrell/\n",
+                "greg-hurrell/main",
+                "greg-hurrell/",
+            ),
+            (
+                "target matching hyphen prefix stem allowed",
+                "prefix: DEMO\ndefault_target_branch: greg-hurrell\ntask_branch_prefix: greg-hurrell-\n",
+                "greg-hurrell",
+                "greg-hurrell-",
+            ),
+        ];
+
+        for &(name, data, want_target, want_tbp) in valid_cases {
+            let cfg = parse_repo_config(data.as_bytes())
+                .unwrap_or_else(|e| panic!("case {name}: unexpected error: {e}"));
+            assert_eq!(cfg.default_target_branch, want_target, "case {name}");
+            assert_eq!(cfg.task_branch_prefix, want_tbp, "case {name}");
+        }
+
+        let invalid_cases: &[(&str, &[u8], &str)] = &[
+            (
+                "empty prefix",
+                b"prefix: DEMO\ntask_branch_prefix: \"\"\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "refs bare",
+                b"prefix: DEMO\ntask_branch_prefix: refs\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "refs slash",
+                b"prefix: DEMO\ntask_branch_prefix: refs/\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "REFS mixed case",
+                b"prefix: DEMO\ntask_branch_prefix: Refs/Heads/\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "tasks bare",
+                b"prefix: DEMO\ntask_branch_prefix: tasks\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "TASKS slash",
+                b"prefix: DEMO\ntask_branch_prefix: TASKS/\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "tasks sub",
+                b"prefix: DEMO\ntask_branch_prefix: tasks/sub/\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "Tasks sub hyphen",
+                b"prefix: DEMO\ntask_branch_prefix: Tasks/sub-\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "leading slash",
+                b"prefix: DEMO\ntask_branch_prefix: /foo\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "slash only",
+                b"prefix: DEMO\ntask_branch_prefix: /\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "hyphen only",
+                b"prefix: DEMO\ntask_branch_prefix: -\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "leading hyphen",
+                b"prefix: DEMO\ntask_branch_prefix: -foo\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "double slash",
+                b"prefix: DEMO\ntask_branch_prefix: a//b\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "double dot",
+                b"prefix: DEMO\ntask_branch_prefix: a..b\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "reflog syntax",
+                b"prefix: DEMO\ntask_branch_prefix: \"a@{b\"\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "dot lock component",
+                b"prefix: DEMO\ntask_branch_prefix: foo.lock\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "nested dot lock component",
+                b"prefix: DEMO\ntask_branch_prefix: a/b.lock/c\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "leading dot component",
+                b"prefix: DEMO\ntask_branch_prefix: a/.hidden\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "leading dot component hyphen",
+                b"prefix: DEMO\ntask_branch_prefix: a/.hidden-\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "space in prefix",
+                b"prefix: DEMO\ntask_branch_prefix: \"foo bar\"\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "tilde in prefix",
+                b"prefix: DEMO\ntask_branch_prefix: foo~bar\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "caret in prefix",
+                b"prefix: DEMO\ntask_branch_prefix: foo^bar\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "colon in prefix",
+                b"prefix: DEMO\ntask_branch_prefix: \"foo:bar\"\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "question mark in prefix",
+                b"prefix: DEMO\ntask_branch_prefix: \"foo?bar\"\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "asterisk in prefix",
+                b"prefix: DEMO\ntask_branch_prefix: \"foo*bar\"\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "bracket in prefix",
+                b"prefix: DEMO\ntask_branch_prefix: \"foo[bar\"\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "backslash in prefix",
+                b"prefix: DEMO\ntask_branch_prefix: 'foo\\bar'\n",
+                "invalid task_branch_prefix",
+            ),
+            (
+                "duplicate task_branch_prefix",
+                b"prefix: DEMO\ntask_branch_prefix: a/\ntask_branch_prefix: b/\n",
+                "duplicate key \"task_branch_prefix\"",
+            ),
+            (
+                "control char in task_branch_prefix",
+                b"prefix: DEMO\ntask_branch_prefix: \"foo\\u009b/\"\n",
+                "unsupported control character 0x9b",
+            ),
+            (
+                "tab in single-quoted task_branch_prefix",
+                b"prefix: DEMO\ntask_branch_prefix: 'foo\t/'\n",
+                "unsupported control character 0x09",
+            ),
+            (
+                "D/F conflict with implicit default_target_branch main",
+                b"prefix: DEMO\ntask_branch_prefix: main\n",
+                "conflicts with default_target_branch",
+            ),
+            (
+                "case-insensitive D/F conflict with implicit main",
+                b"prefix: DEMO\ntask_branch_prefix: MAIN/\n",
+                "conflicts with default_target_branch",
+            ),
+            (
+                "D/F conflict with explicit default_target_branch",
+                b"prefix: DEMO\ndefault_target_branch: greg-hurrell\ntask_branch_prefix: greg-hurrell/\n",
+                "invalid default_target_branch",
+            ),
+            (
+                "case-insensitive D/F conflict with explicit default_target_branch",
+                b"prefix: DEMO\ndefault_target_branch: Greg-Hurrell\ntask_branch_prefix: greg-hurrell/\n",
+                "invalid default_target_branch",
+            ),
+            (
+                "D/F conflict with multi-segment task_branch_prefix ancestor",
+                b"prefix: DEMO\ndefault_target_branch: a\ntask_branch_prefix: a/b/\n",
+                "invalid default_target_branch",
+            ),
+            (
+                "D/F conflict with multi-segment hyphen prefix ancestor",
+                b"prefix: DEMO\ndefault_target_branch: a\ntask_branch_prefix: a/b-\n",
+                "invalid default_target_branch",
+            ),
+            (
+                "D/F conflict with default task/",
+                b"prefix: DEMO\ndefault_target_branch: task\n",
+                "invalid default_target_branch",
+            ),
+            (
+                "default_target_branch matches custom task branch",
+                b"prefix: DEMO\ndefault_target_branch: greg-hurrell/demo-1\ntask_branch_prefix: greg-hurrell/\n",
+                "invalid default_target_branch",
+            ),
+            (
+                "default_target_branch matches custom suffixed task branch case-insensitively",
+                b"default_target_branch: GREG-HURRELL/DEMO-1-999\ntask_branch_prefix: greg-hurrell/\nprefix: DEMO\n",
+                "invalid default_target_branch",
+            ),
+            (
+                "default_target_branch D/F conflicts with unsuffixed custom task branch",
+                b"prefix: DEMO\ndefault_target_branch: greg-hurrell/demo-1/sub\ntask_branch_prefix: greg-hurrell/\n",
+                "invalid default_target_branch",
+            ),
+            (
+                "default_target_branch D/F conflicts with unsuffixed hyphen task branch",
+                b"prefix: DEMO\ndefault_target_branch: greg-hurrell-demo-1/sub\ntask_branch_prefix: greg-hurrell-\n",
+                "invalid default_target_branch",
+            ),
+        ];
+
+        for &(name, data, want_substr) in invalid_cases {
+            let err = parse_repo_config(data).unwrap_err();
+            assert!(
+                err.contains(want_substr),
+                "case {name}: error {err:?} missing substring {want_substr:?}"
+            );
+            assert!(
+                err.contains(CONFIG_SETUP),
+                "case {name}: error {err:?} missing guidance suffix {CONFIG_SETUP:?}"
+            );
         }
     }
 
@@ -1320,6 +1727,7 @@ Keep comment.
             format_repo_config(&RepoConfig {
                 prefix: "DEMO".to_string(),
                 default_target_branch: "main".to_string(),
+                task_branch_prefix: "task/".to_string(),
             }),
             "prefix: DEMO\n"
         );
@@ -1327,6 +1735,7 @@ Keep comment.
             format_repo_config(&RepoConfig {
                 prefix: "DEMO".to_string(),
                 default_target_branch: String::new(),
+                task_branch_prefix: String::new(),
             }),
             "prefix: DEMO\n"
         );
@@ -1334,6 +1743,7 @@ Keep comment.
             format_repo_config(&RepoConfig {
                 prefix: "DEMO".to_string(),
                 default_target_branch: "develop".to_string(),
+                task_branch_prefix: "task/".to_string(),
             }),
             "prefix: DEMO\ndefault_target_branch: develop\n"
         );
@@ -1341,8 +1751,25 @@ Keep comment.
             format_repo_config(&RepoConfig {
                 prefix: "DEMO".to_string(),
                 default_target_branch: "release/1.0".to_string(),
+                task_branch_prefix: "task/".to_string(),
             }),
             "prefix: DEMO\ndefault_target_branch: release/1.0\n"
+        );
+        assert_eq!(
+            format_repo_config(&RepoConfig {
+                prefix: "DEMO".to_string(),
+                default_target_branch: "main".to_string(),
+                task_branch_prefix: "greg-hurrell/".to_string(),
+            }),
+            "prefix: DEMO\ntask_branch_prefix: greg-hurrell/\n"
+        );
+        assert_eq!(
+            format_repo_config(&RepoConfig {
+                prefix: "DEMO".to_string(),
+                default_target_branch: "develop".to_string(),
+                task_branch_prefix: "Greg-Hurrell-".to_string(),
+            }),
+            "prefix: DEMO\ndefault_target_branch: develop\ntask_branch_prefix: Greg-Hurrell-\n"
         );
 
         let indicator_branches = [
@@ -1370,6 +1797,7 @@ Keep comment.
             let cfg = RepoConfig {
                 prefix: "DEMO".to_string(),
                 default_target_branch: branch.to_string(),
+                task_branch_prefix: DEFAULT_TASK_BRANCH_PREFIX.to_string(),
             };
             let formatted = format_repo_config(&cfg);
             assert!(
@@ -1380,6 +1808,42 @@ Keep comment.
                 panic!("round-trip failed for {branch:?} ({formatted:?}): {e}")
             });
             assert_eq!(parsed, cfg, "round-trip mismatch for {branch:?}");
+        }
+
+        let indicator_prefixes = [
+            "@user/",
+            "!team/",
+            "%dev-",
+            "{team}/",
+            "'name'/",
+            "\"name\"/",
+            "#team/",
+            ",team-",
+            "]team/",
+            "}team/",
+            "|team/",
+            ">team/",
+            "&team/",
+            "`team/",
+        ];
+        for tbp in indicator_prefixes {
+            let cfg = RepoConfig {
+                prefix: "DEMO".to_string(),
+                default_target_branch: DEFAULT_TARGET_BRANCH.to_string(),
+                task_branch_prefix: tbp.to_string(),
+            };
+            let formatted = format_repo_config(&cfg);
+            assert!(
+                formatted.contains("task_branch_prefix: \""),
+                "expected quoted task_branch_prefix for {tbp:?}, got: {formatted:?}"
+            );
+            let parsed = parse_repo_config(formatted.as_bytes()).unwrap_or_else(|e| {
+                panic!("round-trip failed for task_branch_prefix {tbp:?} ({formatted:?}): {e}")
+            });
+            assert_eq!(
+                parsed, cfg,
+                "round-trip mismatch for task_branch_prefix {tbp:?}"
+            );
         }
     }
 

@@ -382,7 +382,7 @@ pub fn launch_pi_with_detached(
     let original_status = task.status.clone();
     let id = task.id();
     let default_target = store.config.default_target_branch.clone();
-    let topic = resolve_task_destination(&task, &default_target)?;
+    let topic = resolve_task_destination(&task, &store.config)?;
     // Validate `tasks/` worktree cleanliness on the ticket path even when
     // `task.status == "active"`.
     let ticket_rel = store.relative_path(&task);
@@ -405,6 +405,7 @@ pub fn launch_pi_with_detached(
         cwd,
         env,
         &store.config.prefix,
+        &store.config.task_branch_prefix,
         number,
         custom_worktree,
         saved.as_ref(),
@@ -423,7 +424,10 @@ pub fn launch_pi_with_detached(
                     scope.display()
                 )));
             }
-            let branch = source.head.branch.unwrap_or_else(|| task_branch_name(&id));
+            let branch = source
+                .head
+                .branch
+                .unwrap_or_else(|| task_branch_name(&store.config.task_branch_prefix, &id));
             (source.work_dir, source.head.id, branch)
         }
         None => {
@@ -436,7 +440,10 @@ pub fn launch_pi_with_detached(
             let wt_open = open_fail_closed(&created, env, &OpenHooks::default())?;
             let head = read_head(&wt_open)?;
             let canonical = resolve_canonical_path(&created)?;
-            let branch = head.branch.clone().unwrap_or_else(|| task_branch_name(&id));
+            let branch = head
+                .branch
+                .clone()
+                .unwrap_or_else(|| task_branch_name(&store.config.task_branch_prefix, &id));
             if let Some(det) = detached.as_deref_mut() {
                 if !opened_log {
                     det.switch_log(&log_path).map_err(WorkflowError::Message)?;
