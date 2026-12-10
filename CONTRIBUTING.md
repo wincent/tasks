@@ -10,6 +10,8 @@ Before pushing, run `bin/ci` to run the same checks as GitHub Actions, including
 gh extension install github/gh-actions-lock --pin v0.5.0
 ```
 
+Cargo dependency updates enforce a 7-day publish cooldown via [.cargo/config.toml](.cargo/config.toml); for urgent security or yank fixes, override for a single command with `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow`.
+
 ## Updating dprint
 
 `dprint` is pinned in two places: the CI binary in [.github/workflows/ci.yml](.github/workflows/ci.yml) and the Markdown plugin in [.dprint.jsonc](.dprint.jsonc).

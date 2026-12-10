@@ -1,0 +1,5 @@
+[registry]
+# Require newly resolved crate versions to be at least 7 days old (RFC 3923).
+# For urgent security or yank fixes, override for a single command with:
+# CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update ...
+global-min-publish-age = "7 days"
