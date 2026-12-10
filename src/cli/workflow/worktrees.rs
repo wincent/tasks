@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use crate::discovery::{
     DiscoveryEnv, OpenHooks, OpenedRepository, lexically_clean, open_fail_closed,
 };
-use crate::inspect::{HeadInfo, read_head, reference_exact, references_with_prefix};
+use crate::inspect::{
+    HeadInfo, read_head, reference_exact, references_with_prefix, try_reference_exact,
+};
 use crate::state::{StateLock, repo_state_dir};
 use crate::store::{Task, TaskStore, format_id, parse_number, parse_topic};
 use crate::transactions::{RefTransaction, SignatureEnv, resolve_signatures_from_records};
@@ -154,6 +156,29 @@ pub(super) fn retained_task_branch(
     }
 }
 
+fn lookup_destination_ref(
+    opened: &OpenedRepository,
+    branch: &str,
+) -> Result<Option<gix::ObjectId>, String> {
+    let dest_ref = format!("refs/heads/{branch}");
+    match try_reference_exact(opened, &dest_ref) {
+        Ok(Some(found)) => found
+            .id
+            .map(Some)
+            .ok_or_else(|| format!("target branch {branch:?} must not be symbolic")),
+        Ok(None) => Ok(None),
+        Err(err) => {
+            if err.contains("casing mismatch") {
+                Err(format!(
+                    "local branch {branch:?} changed or does not match the exact branch name"
+                ))
+            } else {
+                Err(format!("read local {branch}: {err}"))
+            }
+        }
+    }
+}
+
 fn resolve_or_create_destination(
     opened: &OpenedRepository,
     state_dir: &Path,
@@ -162,11 +187,8 @@ fn resolve_or_create_destination(
     fresh: bool,
     sig_env: &SignatureEnv,
 ) -> Result<gix::ObjectId, String> {
-    let dest_ref = format!("refs/heads/{dest_topic}");
-    if let Ok(found) = reference_exact(opened, &dest_ref) {
-        return found
-            .id
-            .ok_or_else(|| format!("target branch {dest_topic:?} must not be symbolic"));
+    if let Some(id) = lookup_destination_ref(opened, dest_topic)? {
+        return Ok(id);
     }
 
     if dest_topic == default_target {
@@ -185,17 +207,14 @@ fn resolve_or_create_destination(
         StateLock::acquire_with_timeout(&merge_lock_path, std::time::Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
 
-    if let Ok(found) = reference_exact(opened, &dest_ref) {
-        return found
-            .id
-            .ok_or_else(|| format!("target branch {dest_topic:?} must not be symbolic"));
+    if let Some(id) = lookup_destination_ref(opened, dest_topic)? {
+        return Ok(id);
     }
 
+    let dest_ref = format!("refs/heads/{dest_topic}");
     let default_ref = format!("refs/heads/{default_target}");
-    let default_id = reference_exact(opened, &default_ref)
-        .map_err(|_| format!("target branch {default_target:?} does not exist"))?
-        .id
-        .ok_or_else(|| format!("target branch {default_target:?} must not be symbolic"))?;
+    let default_id = lookup_destination_ref(opened, default_target)?
+        .ok_or_else(|| format!("target branch {default_target:?} does not exist"))?;
 
     let sigs = resolve_signatures_from_records(&opened.effective_records, sig_env)?;
     let mut expected = BTreeMap::new();
@@ -757,11 +776,11 @@ pub fn ensure_task_worktree(
     )?;
 
     let mut existing_branch = None;
-    if let Some(sb) = saved_branch {
-        if let Some((ret_branch, ret_id)) = retained_list.iter().find(|(b, _)| b == sb) {
-            if !is_ancestor(opened, *ret_id, base_id)? {
-                existing_branch = Some(ret_branch.clone());
-            }
+    if let Some((ret_branch, ret_id)) =
+        saved_branch.and_then(|sb| retained_list.iter().find(|(b, _)| b == sb))
+    {
+        if !is_ancestor(opened, *ret_id, base_id)? {
+            existing_branch = Some(ret_branch.clone());
         }
     } else if retained_list.len() == 1 {
         let (ret_branch, ret_id) = &retained_list[0];

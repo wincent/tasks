@@ -9,8 +9,8 @@ use crate::fixtures::{
 use gix::objs::tree::{Entry as TreeEntryObj, EntryKind};
 use gix::prelude::Write as ObjWrite;
 use tasks::cli::workflow::{
-    apply_cleanup, default_task_worktree_dir, ensure_task_worktree, find_task_worktree, merge_task,
-    planned_worktree_parent, run_cleanup,
+    TaskSessionRecord, apply_cleanup, default_task_worktree_dir, ensure_task_worktree,
+    find_task_worktree, merge_task, planned_worktree_parent, run_cleanup, write_task_session,
 };
 use tasks::cli::{CliContext, run_cli};
 use tasks::discovery::{OpenHooks, open_fail_closed};
@@ -19,6 +19,7 @@ use tasks::inspect::{
     status_and_index_audit,
 };
 use tasks::sparse_merge::{merge_clean_into_index, sparse_checkout_trees};
+use tasks::state::{StateLock, repo_state_dir};
 use tasks::store::TaskStore;
 use tasks::terminal::Presentation;
 use tasks::worktrees::{
@@ -1892,4 +1893,403 @@ fn symlinked_gitdir_never_echoes_target_contents_in_bootstrap_merge_or_cleanup_e
         !bootstrap_err.contains(canary),
         "bootstrap leaked symlinked gitdir target contents: {bootstrap_err}"
     );
+}
+
+#[test]
+fn ensure_task_worktree_recovers_retained_branches_when_claim_records_stale_deleted_branch() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo_with(&tmp, "REC", Some("main"), true);
+    let env = clean_env(&home);
+
+    // 1. Task 1 has a stale claim pointing at a deleted branch and a single live
+    //    unmerged retained branch: ensure_task_worktree must reuse the retained
+    //    branch rather than forking a fresh branch from main.
+    create_task_record(&repo_dir, &env, "REC", 1, "Recover retained branch", None);
+    let temp_wt1 = tmp.path().join("seed-wt-1");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "task/rec-1-live",
+            temp_wt1.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::write(temp_wt1.join("unmerged.txt"), "keep this work\n").unwrap();
+    run_git(&temp_wt1, &["add", "unmerged.txt"]);
+    run_git(&temp_wt1, &["commit", "-m", "unmerged work on retained"]);
+    let unmerged_tip = run_git(&temp_wt1, &["rev-parse", "HEAD"]).trim().to_owned();
+    run_git(
+        &repo_dir,
+        &["worktree", "remove", temp_wt1.to_str().unwrap()],
+    );
+
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+    write_task_session(
+        &state_dir,
+        1,
+        &TaskSessionRecord {
+            worktree: tmp
+                .path()
+                .join("deleted-wt-1")
+                .to_string_lossy()
+                .into_owned(),
+            branch: "refs/heads/task/rec-1-deleted".to_string(),
+            ..TaskSessionRecord::default()
+        },
+    )
+    .unwrap();
+
+    let store = TaskStore::open(&opened, &env).unwrap();
+    let task1 = store.read(1).unwrap();
+    let wt1 = ensure_task_worktree(&opened, &env, &store, &task1, None, &test_sig_env()).unwrap();
+    let wt1_open = open_fail_closed(&wt1, &env, &OpenHooks::default()).unwrap();
+    assert_eq!(
+        read_head(&wt1_open).unwrap().branch.as_deref(),
+        Some("refs/heads/task/rec-1-live"),
+        "must recover the live unmerged retained branch despite stale claim"
+    );
+    assert_eq!(
+        run_git(&wt1, &["rev-parse", "HEAD"]).trim(),
+        unmerged_tip,
+        "recovered worktree must preserve the unmerged commit"
+    );
+    assert_eq!(
+        fs::read_to_string(wt1.join("unmerged.txt")).unwrap(),
+        "keep this work\n"
+    );
+    let rec1_branches: Vec<String> = references_with_prefix(&opened, "refs/heads/task/rec-1")
+        .unwrap()
+        .into_keys()
+        .collect();
+    assert_eq!(
+        rec1_branches,
+        vec!["refs/heads/task/rec-1-live".to_string()],
+        "must not fork a duplicate task branch"
+    );
+    run_git(&repo_dir, &["worktree", "remove", wt1.to_str().unwrap()]);
+
+    // 2. Task 2 has a stale claim pointing at a deleted branch and multiple live
+    //    retained branches with unmerged work: ensure_task_worktree must refuse
+    //    with the ambiguity error instead of silently forking from main.
+    create_task_record(&repo_dir, &env, "REC", 2, "Ambiguous retained", None);
+    for suffix in ["alpha", "beta"] {
+        let seed_wt = tmp.path().join(format!("seed-wt-2-{suffix}"));
+        let branch = format!("task/rec-2-{suffix}");
+        run_git(
+            &repo_dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &branch,
+                seed_wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+        fs::write(seed_wt.join(format!("{suffix}.txt")), format!("{suffix}\n")).unwrap();
+        run_git(&seed_wt, &["add", "."]);
+        run_git(&seed_wt, &["commit", "-m", &format!("work {suffix}")]);
+        run_git(
+            &repo_dir,
+            &["worktree", "remove", seed_wt.to_str().unwrap()],
+        );
+    }
+    write_task_session(
+        &state_dir,
+        2,
+        &TaskSessionRecord {
+            worktree: tmp
+                .path()
+                .join("deleted-wt-2")
+                .to_string_lossy()
+                .into_owned(),
+            branch: "refs/heads/task/rec-2-deleted".to_string(),
+            ..TaskSessionRecord::default()
+        },
+    )
+    .unwrap();
+
+    let opened2 = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store2 = TaskStore::open(&opened2, &env).unwrap();
+    let task2 = store2.read(2).unwrap();
+    let err2 =
+        ensure_task_worktree(&opened2, &env, &store2, &task2, None, &test_sig_env()).unwrap_err();
+    assert!(
+        err2.contains("multiple REC-2 branches without a checkout"),
+        "expected ambiguity error for multiple unmerged retained branches, got: {err2}"
+    );
+
+    // 3. Task 3 has a stale claim and a single ALREADY-MERGED retained branch:
+    //    ensure_task_worktree must still start fresh at current main.
+    create_task_record(&repo_dir, &env, "REC", 3, "Merged retained", None);
+    let main_v1 = run_git(&repo_dir, &["rev-parse", "main"]).trim().to_owned();
+    run_git(&repo_dir, &["branch", "task/rec-3-old", &main_v1]);
+    fs::write(repo_dir.join("main-v2.txt"), "v2\n").unwrap();
+    run_git(&repo_dir, &["add", "main-v2.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "advance main"]);
+    let main_v2 = run_git(&repo_dir, &["rev-parse", "main"]).trim().to_owned();
+
+    write_task_session(
+        &state_dir,
+        3,
+        &TaskSessionRecord {
+            worktree: tmp
+                .path()
+                .join("deleted-wt-3")
+                .to_string_lossy()
+                .into_owned(),
+            branch: "refs/heads/task/rec-3-deleted".to_string(),
+            ..TaskSessionRecord::default()
+        },
+    )
+    .unwrap();
+
+    let opened3 = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store3 = TaskStore::open(&opened3, &env).unwrap();
+    let task3 = store3.read(3).unwrap();
+    let wt3 = ensure_task_worktree(&opened3, &env, &store3, &task3, None, &test_sig_env()).unwrap();
+    assert_eq!(
+        run_git(&wt3, &["rev-parse", "HEAD"]).trim(),
+        main_v2,
+        "already-merged retained branch must start rerun at current main tip"
+    );
+    let wt3_open = open_fail_closed(&wt3, &env, &OpenHooks::default()).unwrap();
+    assert_ne!(
+        read_head(&wt3_open).unwrap().branch.as_deref(),
+        Some("refs/heads/task/rec-3-old")
+    );
+}
+
+#[test]
+fn ensure_task_worktree_surfaces_destination_ref_casing_mismatch_and_read_errors_immediately() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo_with(&tmp, "DST", Some("main"), true);
+    let env = clean_env(&home);
+
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+
+    // 1. Corrupt loose destination ref (non-NotFound read error) fails immediately
+    //    for both fresh and non-fresh tasks WITHOUT waiting on merge.lock or
+    //    collapsing into "does not exist" / "is missing".
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        &[
+            "create",
+            "Corrupt topic",
+            "--topic",
+            "topic/corrupt",
+            "--body",
+            "Body",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let corrupt_ref = opened.common_dir.join("refs/heads/topic/corrupt");
+    fs::create_dir_all(corrupt_ref.parent().unwrap()).unwrap();
+    fs::write(&corrupt_ref, "not-a-valid-oid\n").unwrap();
+
+    // Hold merge.lock exclusively so any code path that drops errors and falls
+    // through to deferred topic creation under merge.lock would block/timeout.
+    let held_merge_lock = StateLock::try_exclusive(&state_dir.join("merge.lock")).unwrap();
+
+    let opened_corrupt = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store_corrupt = TaskStore::open(&opened_corrupt, &env).unwrap();
+    let task1 = store_corrupt.read(1).unwrap();
+    let err_fresh = ensure_task_worktree(
+        &opened_corrupt,
+        &env,
+        &store_corrupt,
+        &task1,
+        None,
+        &test_sig_env(),
+    )
+    .unwrap_err();
+    assert!(
+        err_fresh.contains("read local topic/corrupt:"),
+        "expected immediate read error on fresh task, got: {err_fresh}"
+    );
+    assert!(
+        !err_fresh.contains("is missing") && !err_fresh.contains("does not exist"),
+        "must not collapse read error into missing branch message: {err_fresh}"
+    );
+
+    // Same corrupt ref with a recorded claim (fresh == false) must still surface the read error.
+    write_task_session(
+        &state_dir,
+        1,
+        &TaskSessionRecord {
+            worktree: tmp
+                .path()
+                .join("deleted-wt-corrupt")
+                .to_string_lossy()
+                .into_owned(),
+            branch: "refs/heads/task/dst-1-old".to_string(),
+            ..TaskSessionRecord::default()
+        },
+    )
+    .unwrap();
+    let err_nonfresh = ensure_task_worktree(
+        &opened_corrupt,
+        &env,
+        &store_corrupt,
+        &task1,
+        None,
+        &test_sig_env(),
+    )
+    .unwrap_err();
+    assert!(
+        err_nonfresh.contains("read local topic/corrupt:"),
+        "expected immediate read error on non-fresh task, got: {err_nonfresh}"
+    );
+    assert!(
+        !err_nonfresh.contains("is missing"),
+        "must not collapse non-fresh read error into missing topic message: {err_nonfresh}"
+    );
+
+    // 2. Symbolic destination branch fails immediately before merge.lock.
+    run_git(
+        &repo_dir,
+        &["symbolic-ref", "refs/heads/topic/sym", "refs/heads/main"],
+    );
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        &[
+            "create",
+            "Symbolic topic",
+            "--topic",
+            "topic/sym",
+            "--body",
+            "Body",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let opened_sym = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store_sym = TaskStore::open(&opened_sym, &env).unwrap();
+    let task2 = store_sym.read(2).unwrap();
+    let err_sym =
+        ensure_task_worktree(&opened_sym, &env, &store_sym, &task2, None, &test_sig_env())
+            .unwrap_err();
+    assert!(
+        err_sym.contains("must not be symbolic"),
+        "expected symbolic target branch refusal, got: {err_sym}"
+    );
+
+    // 3. On case-insensitive filesystems (e.g. macOS APFS), a casing mismatch
+    //    against an existing loose branch must surface immediately before
+    //    merge.lock for fresh topics, non-fresh topics, and default_target_branch.
+    let fs_case_insensitive = opened.common_dir.join("refs/heads/Main").exists();
+    if fs_case_insensitive {
+        run_git(&repo_dir, &["branch", "feature/export", "main"]);
+        let feature_tip_before = run_git(&repo_dir, &["rev-parse", "refs/heads/feature/export"])
+            .trim()
+            .to_owned();
+
+        // 3a. Fresh task with wrong-cased custom topic `Feature/export`.
+        let (code, _, err) = invoke_cli(
+            &repo_dir,
+            &home,
+            &[
+                "create",
+                "Wrong case topic",
+                "--topic",
+                "Feature/export",
+                "--body",
+                "Body",
+            ],
+        );
+        assert_eq!(code, 0, "{err}");
+        let opened_case = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let store_case = TaskStore::open(&opened_case, &env).unwrap();
+        let task3 = store_case.read(3).unwrap();
+        let err_fresh_case = ensure_task_worktree(
+            &opened_case,
+            &env,
+            &store_case,
+            &task3,
+            None,
+            &test_sig_env(),
+        )
+        .unwrap_err();
+        assert!(
+            err_fresh_case.contains(
+                "local branch \"Feature/export\" changed or does not match the exact branch name"
+            ),
+            "expected immediate casing mismatch error for fresh topic, got: {err_fresh_case}"
+        );
+
+        // 3b. Non-fresh task with wrong-cased custom topic `Feature/export`.
+        write_task_session(
+            &state_dir,
+            3,
+            &TaskSessionRecord {
+                worktree: tmp
+                    .path()
+                    .join("deleted-wt-case")
+                    .to_string_lossy()
+                    .into_owned(),
+                branch: "refs/heads/task/dst-3-old".to_string(),
+                ..TaskSessionRecord::default()
+            },
+        )
+        .unwrap();
+        let err_nonfresh_case = ensure_task_worktree(
+            &opened_case,
+            &env,
+            &store_case,
+            &task3,
+            None,
+            &test_sig_env(),
+        )
+        .unwrap_err();
+        assert!(
+            err_nonfresh_case.contains(
+                "local branch \"Feature/export\" changed or does not match the exact branch name"
+            ),
+            "expected immediate casing mismatch error for non-fresh topic, got: {err_nonfresh_case}"
+        );
+
+        // 3c. Default target branch configured as `Main` when only `main` exists on disk.
+        let tasks_dir = repo_dir.join("tasks");
+        fs::write(
+            tasks_dir.join(".tasks.yml"),
+            "prefix: DST\ndefault_target_branch: Main\n",
+        )
+        .unwrap();
+        run_git(&tasks_dir, &["add", ".tasks.yml"]);
+        run_git(
+            &tasks_dir,
+            &["commit", "-m", "set default_target_branch Main"],
+        );
+        create_task_record(&repo_dir, &env, "DST", 4, "Wrong case default", None);
+
+        let opened_def = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let store_def = TaskStore::open(&opened_def, &env).unwrap();
+        let task4 = store_def.read(4).unwrap();
+        let err_def_case =
+            ensure_task_worktree(&opened_def, &env, &store_def, &task4, None, &test_sig_env())
+                .unwrap_err();
+        assert!(
+            err_def_case
+                .contains("local branch \"Main\" changed or does not match the exact branch name"),
+            "expected casing mismatch error for default target branch, got: {err_def_case}"
+        );
+        assert!(
+            !err_def_case.contains("does not exist"),
+            "must not collapse casing mismatch into 'does not exist': {err_def_case}"
+        );
+
+        assert_eq!(
+            run_git(&repo_dir, &["rev-parse", "refs/heads/feature/export"]).trim(),
+            feature_tip_before,
+            "existing loose branch must remain untouched"
+        );
+    }
+
+    drop(held_merge_lock);
 }

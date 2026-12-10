@@ -114,9 +114,14 @@ fn is_per_worktree_ref(name: &str) -> bool {
         || name.starts_with("refs/rewritten/")
 }
 
-/// Exact-case reference lookup: rejects case-folded APFS/HFS+ false matches
-/// (e.g. looking up `refs/heads/Main` when only `refs/heads/main` exists on disk).
-pub fn reference_exact(opened: &OpenedRepository, name: &str) -> Result<RefTarget, String> {
+/// Exact-case reference lookup returning `Ok(None)` when the reference does not
+/// exist, and `Err` for casing mismatches, invalid reference names, and read
+/// errors. Rejects case-folded APFS/HFS+ false matches (e.g. looking up
+/// `refs/heads/Main` when only `refs/heads/main` exists on disk).
+pub fn try_reference_exact(
+    opened: &OpenedRepository,
+    name: &str,
+) -> Result<Option<RefTarget>, String> {
     let parts: Vec<&str> = name.split('/').collect();
     if parts.is_empty()
         || parts
@@ -125,10 +130,13 @@ pub fn reference_exact(opened: &OpenedRepository, name: &str) -> Result<RefTarge
     {
         return Err(format!("invalid reference name {name:?}"));
     }
-    let reference = opened
+    let Some(reference) = opened
         .repo
-        .find_reference(name)
-        .map_err(|e| format!("lookup reference {name:?}: {e}"))?;
+        .try_find_reference(name)
+        .map_err(|e| format!("lookup reference {name:?}: {e}"))?
+    else {
+        return Ok(None);
+    };
     let target = match reference.target() {
         gix::refs::TargetRef::Object(oid) => RefTarget {
             name: name.to_owned(),
@@ -154,7 +162,7 @@ pub fn reference_exact(opened: &OpenedRepository, name: &str) -> Result<RefTarge
             if !verify_exact_path_components(base_dir, &parts)? {
                 return Err(format!("reference casing mismatch for {name:?}"));
             }
-            return Ok(target);
+            return Ok(Some(target));
         }
         Ok(_) => return Err(format!("reference {name:?} is a directory")),
         Err(e)
@@ -184,7 +192,14 @@ pub fn reference_exact(opened: &OpenedRepository, name: &str) -> Result<RefTarge
     {
         return Err(format!("reference casing mismatch for {name:?}"));
     }
-    Ok(target)
+    Ok(Some(target))
+}
+
+/// Exact-case reference lookup: rejects case-folded APFS/HFS+ false matches
+/// (e.g. looking up `refs/heads/Main` when only `refs/heads/main` exists on disk).
+pub fn reference_exact(opened: &OpenedRepository, name: &str) -> Result<RefTarget, String> {
+    try_reference_exact(opened, name)?
+        .ok_or_else(|| format!("lookup reference {name:?}: reference not found"))
 }
 
 /// Verify each path component exists with exact byte spelling in its parent directory.
