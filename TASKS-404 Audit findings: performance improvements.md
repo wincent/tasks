@@ -1,6 +1,6 @@
 # TASKS-404: Audit findings: performance improvements
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -44,3 +44,15 @@ Several hot paths are already well-optimized (`TaskHistory::last_updates` fronti
 6. **Redundant full-index `BTreeMap` rebuilds in `plan_sparse_transition` -> `check_staged_vs_baseline`** (`src/sparse_merge.rs:661-720`)
    - **Rationale**: `plan_sparse_transition` constructs `before = index_to_map(before_index)`, `after = index_to_map(after_index)`, and `current = index_to_map(current_index)` (cloning every tracked path in the repository into `BTreeMap<BString, EntrySnap>`), and on the very next line (`if is_merge`, line 719) calls `check_staged_vs_baseline(before_index, current_index, Some(&after))`, which immediately rebuilds `before = index_to_map(before_index)` and `current = index_to_map(current_index)` a second time (lines 666-667).
    - **Recommended fix**: Change private `check_staged_vs_baseline` to accept `&BTreeMap<BString, EntrySnap>` for `before` and `current` so `plan_sparse_transition` passes `&before` and `&current` directly (and the sole other call site on the conflict path at `src/sparse_merge.rs:372` passes `&index_to_map(&before_index)` and `&index_to_map(&current_index)`). This deletes two redundant `O(N log N)` full-repository index map constructions with zero added complexity.
+
+## Closed (2026-12-10T11:47:28Z)
+
+Split approved findings into focused implementation tasks:
+
+- `TASKS-423`: Eliminate redundant directory scans in cmd_archive and repo opens in cleanup --apply (Findings 1 and 5)
+- `TASKS-424`: Avoid redundant blob conversion and zeroed index stats during worktree materialization (Findings 3 and 4)
+- `TASKS-425`: Pass existing index maps into check_staged_vs_baseline in src/sparse_merge.rs (Finding 6)
+
+Deferred:
+
+- Finding 2 (`TaskStore::next_task_number_at` full-history walk / persistent witness cache under `<common_dir>/tasks/`): Deferred because persisting a custom on-disk witness cache introduces ongoing invalidation, corruption-handling, and prefix-change/overflow-error maintenance complexity for an already-fast, infrequent command (`tasks create`), and `history_paths_unsorted`'s `seen_subtrees` already deduplicates unchanged `storage/` subtrees across commits. Revisit only if `tasks create` shows human-noticeable latency on multi-thousand-commit `refs/heads/tasks` histories.
