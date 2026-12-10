@@ -1,6 +1,6 @@
 # TASKS-412: Detect IntentToAdd files and match .git case-insensitively in src/inspect.rs
 
-Status: open
+Status: active
 
 ## Description
 
