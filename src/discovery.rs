@@ -451,6 +451,96 @@ struct EvalBudget {
     visited_records: usize,
 }
 
+/// Read-only pre-scan across all participating config scopes to collect
+/// `remote.*.url` values for `includeIf "hasconfig:remote.*.url:..."`.
+/// Expands unconditional `[include]` and non-`hasconfig` `[includeIf]` within
+/// the shared `MAX_INCLUDE_DEPTH` / `MAX_VISITED_RECORDS` budget, matching
+/// Git's rule that files included via `hasconfig:` cannot define remote URLs
+/// for `hasconfig:` evaluation.
+pub fn prescan_remote_urls(
+    scopes: &[&[ConfigRecord]],
+    ctx: &IncludeContext<'_>,
+    allow_missing: bool,
+) -> Result<Vec<String>, String> {
+    let mut remote_urls = Vec::new();
+    let mut budget = EvalBudget { visited_records: 0 };
+    for records in scopes {
+        prescan_slice(
+            records,
+            ctx,
+            0,
+            allow_missing,
+            &mut budget,
+            &mut remote_urls,
+        )?;
+    }
+    Ok(remote_urls)
+}
+
+fn prescan_slice(
+    records: &[ConfigRecord],
+    ctx: &IncludeContext<'_>,
+    depth: usize,
+    allow_missing: bool,
+    budget: &mut EvalBudget,
+    remote_urls: &mut Vec<String>,
+) -> Result<(), String> {
+    if depth > MAX_INCLUDE_DEPTH {
+        return Err("Git configuration include depth exceeded limit".to_string());
+    }
+    for rec in records {
+        budget.visited_records += 1;
+        if budget.visited_records > MAX_VISITED_RECORDS {
+            return Err("Git configuration include expansion exceeded record limit".to_string());
+        }
+        if is_remote_url_key(&rec.key) {
+            if let Some(ref url) = rec.value {
+                remote_urls.push(url.clone());
+            }
+        }
+
+        if rec.key == "include.path" {
+            let target =
+                resolve_include_path(rec.value.as_deref(), rec.origin.as_deref(), ctx.home)?;
+            let included = load_included_file(&target, rec.scope, allow_missing)?;
+            if !included.is_empty() {
+                prescan_slice(
+                    &included,
+                    ctx,
+                    depth + 1,
+                    allow_missing,
+                    budget,
+                    remote_urls,
+                )?;
+            }
+        } else if let Some(cond) = rec
+            .key
+            .strip_prefix("includeif.")
+            .and_then(|rest| rest.strip_suffix(".path"))
+        {
+            if ctx.protected_only || cond.starts_with("hasconfig:") {
+                continue;
+            }
+            if condition_matches(cond, rec.origin.as_deref(), ctx, &[])? {
+                let target =
+                    resolve_include_path(rec.value.as_deref(), rec.origin.as_deref(), ctx.home)?;
+                let included = load_included_file(&target, rec.scope, allow_missing)?;
+                if !included.is_empty() {
+                    prescan_slice(
+                        &included,
+                        ctx,
+                        depth + 1,
+                        allow_missing,
+                        budget,
+                        remote_urls,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Evaluates `records` and recursively expands `[include]` / `[includeIf]`
 /// strictly through `read_bounded_regular_file` (`O_NONBLOCK`, size-capped,
 /// `O_NOFOLLOW` for repo configs) and `parse_config_bytes_safe` (in-memory,
@@ -460,9 +550,9 @@ pub fn evaluate_records_with_includes(
     ctx: &IncludeContext<'_>,
     allow_missing: bool,
     reject_command_safe_dir: bool,
+    remote_urls: &[String],
 ) -> Result<Vec<ConfigRecord>, String> {
     let mut out = Vec::new();
-    let mut remote_urls: Vec<String> = Vec::new();
     let mut budget = EvalBudget { visited_records: 0 };
     eval_slice(
         initial,
@@ -470,7 +560,7 @@ pub fn evaluate_records_with_includes(
         0,
         allow_missing,
         reject_command_safe_dir,
-        &mut remote_urls,
+        remote_urls,
         &mut budget,
         &mut out,
     )?;
@@ -484,7 +574,7 @@ fn eval_slice(
     depth: usize,
     allow_missing: bool,
     reject_command_safe_dir: bool,
-    remote_urls: &mut Vec<String>,
+    remote_urls: &[String],
     budget: &mut EvalBudget,
     out: &mut Vec<ConfigRecord>,
 ) -> Result<(), String> {
@@ -504,11 +594,6 @@ fn eval_slice(
                 "command-scope safe.directory is unsupported; configure safe.directory in global or system Git configuration"
                     .to_string(),
             );
-        }
-        if is_remote_url_key(&rec.key) {
-            if let Some(ref url) = rec.value {
-                remote_urls.push(url.clone());
-            }
         }
         out.push(rec.clone());
 
@@ -896,9 +981,9 @@ fn load_protected_config_parts(env: &DiscoveryEnv) -> Result<ProtectedConfig, St
     // Validate command-scope records immediately (even before discovery!) so
     // command-scope safe.directory or malformed command includes fail before any FS access.
     let expanded_cmd =
-        evaluate_records_with_includes(&raw_cmd_records, &protected_ctx, true, true)?;
+        evaluate_records_with_includes(&raw_cmd_records, &protected_ctx, true, true, &[])?;
     let mut protected_records =
-        evaluate_records_with_includes(&raw_file_records, &protected_ctx, true, false)?;
+        evaluate_records_with_includes(&raw_file_records, &protected_ctx, true, false, &[])?;
     protected_records.extend(expanded_cmd);
 
     Ok(ProtectedConfig {
@@ -1546,13 +1631,9 @@ pub fn open_fail_closed(
         home: env.home.as_deref(),
         protected_only: false,
     };
-    let mut combined_before_worktree = protected.raw_file_records;
-    combined_before_worktree.extend(local_records);
-    let expanded_local =
-        evaluate_records_with_includes(&combined_before_worktree, &full_ctx, true, false)?;
 
     let mut worktree_config_enabled = false;
-    for rec in &expanded_local {
+    for rec in &local_records {
         if rec.key == "extensions.worktreeconfig" {
             worktree_config_enabled = parse_git_bool(rec.value.as_deref())
                 .map_err(|_| "invalid extensions.worktreeConfig".to_string())?;
@@ -1560,10 +1641,8 @@ pub fn open_fail_closed(
     }
 
     let worktree_cfg_path = resolved_git_dir.join("config.worktree");
-    let mut effective_records = expanded_local;
-    if worktree_config_enabled {
-        let wt_records = match read_bounded_regular_file(&worktree_cfg_path, true, MAX_CONFIG_BYTES)
-        {
+    let wt_records = if worktree_config_enabled {
+        match read_bounded_regular_file(&worktree_cfg_path, true, MAX_CONFIG_BYTES) {
             Ok((bytes, _)) => parse_config_bytes_safe(
                 &bytes,
                 Some(worktree_cfg_path.clone()),
@@ -1571,19 +1650,48 @@ pub fn open_fail_closed(
             )?,
             Err(SafeFsError::NotFound) => Vec::new(),
             Err(_) => return Err("cannot read ordinary Git configuration".to_string()),
-        };
-        let expanded_wt = evaluate_records_with_includes(&wt_records, &full_ctx, true, false)?;
-        effective_records.extend(expanded_wt);
+        }
     } else {
         // Still reject non-regular / oversized config.worktree if present on disk.
         match read_bounded_regular_file(&worktree_cfg_path, true, MAX_CONFIG_BYTES) {
-            Ok(_) | Err(SafeFsError::NotFound) => {}
+            Ok(_) | Err(SafeFsError::NotFound) => Vec::new(),
             Err(_) => return Err("cannot read ordinary Git configuration".to_string()),
         }
+    };
+
+    let mut combined_before_worktree = protected.raw_file_records;
+    combined_before_worktree.extend(local_records);
+
+    let remote_urls = prescan_remote_urls(
+        &[
+            &combined_before_worktree,
+            &wt_records,
+            &protected.raw_cmd_records,
+        ],
+        &full_ctx,
+        true,
+    )?;
+
+    let mut effective_records = evaluate_records_with_includes(
+        &combined_before_worktree,
+        &full_ctx,
+        true,
+        false,
+        &remote_urls,
+    )?;
+    if worktree_config_enabled {
+        let expanded_wt =
+            evaluate_records_with_includes(&wt_records, &full_ctx, true, false, &remote_urls)?;
+        effective_records.extend(expanded_wt);
     }
     // Evaluate raw command-scope records once with full context (command overrides win last).
-    let expanded_cmd_full =
-        evaluate_records_with_includes(&protected.raw_cmd_records, &full_ctx, true, true)?;
+    let expanded_cmd_full = evaluate_records_with_includes(
+        &protected.raw_cmd_records,
+        &full_ctx,
+        true,
+        true,
+        &remote_urls,
+    )?;
     effective_records.extend(expanded_cmd_full);
 
     // 9. Optional test hook to simulate discovery-to-open races.
@@ -1924,15 +2032,21 @@ pub fn prospective_worktree_config(
         Err(SafeFsError::NotFound) => {}
         Err(_) => return Err("cannot read repository configuration".to_string()),
     }
-    let mut out = evaluate_records_with_includes(&base, &ctx, true, false)?;
-
     let mut cmd = parse_git_config_count(env)?;
     if let Some(ref params) = env.git_config_parameters {
         if !params.is_empty() {
             cmd.extend(parse_git_config_parameters(params)?);
         }
     }
-    out.extend(evaluate_records_with_includes(&cmd, &ctx, true, true)?);
+    let remote_urls = prescan_remote_urls(&[&base, &cmd], &ctx, true)?;
+    let mut out = evaluate_records_with_includes(&base, &ctx, true, false, &remote_urls)?;
+    out.extend(evaluate_records_with_includes(
+        &cmd,
+        &ctx,
+        true,
+        true,
+        &remote_urls,
+    )?);
     Ok(out)
 }
 
