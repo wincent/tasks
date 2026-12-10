@@ -1,6 +1,6 @@
 # TASKS-431: Split oversized workflow and launcher mega-tests into single-scenario tests
 
-Status: open
+Status: active
 
 ## Description
 
