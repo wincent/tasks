@@ -1,6 +1,6 @@
 # TASKS-423: Eliminate redundant directory scans in cmd_archive and repo opens in cleanup --apply
 
-Status: open
+Status: active
 
 ## Description
 
