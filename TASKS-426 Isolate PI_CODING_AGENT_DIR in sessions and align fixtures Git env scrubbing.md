@@ -1,6 +1,6 @@
 # TASKS-426: Isolate PI_CODING_AGENT_DIR in sessions and align fixtures Git env scrubbing
 
-Status: open
+Status: active
 
 ## Description
 
