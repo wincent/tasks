@@ -1,4 +1,4 @@
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr};
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
@@ -345,12 +345,26 @@ fn open_or_create_parent_dir(
     create_missing: bool,
     full_label: &[u8],
 ) -> Result<Option<OwnedFd>, String> {
+    open_or_create_parent_dir_tracking(root, parents, create_missing, full_label, None)
+}
+
+fn open_or_create_parent_dir_tracking(
+    root: &Path,
+    parents: &[&[u8]],
+    create_missing: bool,
+    full_label: &[u8],
+    mut created_parents: Option<&mut Vec<PathBuf>>,
+) -> Result<Option<OwnedFd>, String> {
     let mut dir = open_worktree_root_dir(root)?;
+    let mut cur_path = created_parents.as_ref().map(|_| root.to_path_buf());
     for &comp in parents {
         let c_comp = to_c_path(comp)?;
         match sys::openat_dir_nofollow(&dir, &c_comp) {
             Ok(next) => {
                 dir = next;
+                if let Some(ref mut p) = cur_path {
+                    p.push(OsStr::from_bytes(comp));
+                }
                 continue;
             }
             Err(err) => {
@@ -359,12 +373,19 @@ fn open_or_create_parent_dir(
                     if !create_missing {
                         return Ok(None);
                     }
-                    if let Err(mk_err) = sys::mkdirat(&dir, &c_comp, 0o777) {
-                        if mk_err.kind() != io::ErrorKind::AlreadyExists {
+                    let created = match sys::mkdirat(&dir, &c_comp, 0o777) {
+                        Ok(()) => true,
+                        Err(mk_err) if mk_err.kind() == io::ErrorKind::AlreadyExists => false,
+                        Err(mk_err) => {
                             return Err(format!(
                                 "create parent directory for '{}': {mk_err}",
                                 String::from_utf8_lossy(full_label)
                             ));
+                        }
+                    };
+                    if created {
+                        if let (Some(out), Some(p)) = (created_parents.as_deref_mut(), &cur_path) {
+                            out.push(p.clone());
                         }
                     }
                     dir = sys::openat_dir_nofollow(&dir, &c_comp).map_err(|retry_err| {
@@ -373,6 +394,9 @@ fn open_or_create_parent_dir(
                             String::from_utf8_lossy(full_label)
                         )
                     })?;
+                    if let Some(ref mut p) = cur_path {
+                        p.push(OsStr::from_bytes(comp));
+                    }
                     continue;
                 }
                 if raw == libc::ELOOP || raw == libc::ENOTDIR {
@@ -475,10 +499,48 @@ pub fn write_worktree_file(
     replace: bool,
     perm_mode: Option<u32>,
 ) -> Result<(), String> {
+    write_worktree_file_inner(root, rela_path, data, replace, perm_mode, false)?;
+    Ok(())
+}
+
+/// Durable variant of [`write_worktree_file`] that flushes the created file
+/// descriptor with `sync_all()` (ADR-0010) and returns touched directories in
+/// bottom-up order (the file's parent directory followed by any parent
+/// directory in which a missing subdirectory was created) so callers can
+/// batch-sync them via [`crate::state::DurableBatch`].
+pub fn write_worktree_file_durable(
+    root: &Path,
+    rela_path: &[u8],
+    data: &[u8],
+    replace: bool,
+    perm_mode: Option<u32>,
+) -> Result<Vec<PathBuf>, String> {
+    write_worktree_file_inner(root, rela_path, data, replace, perm_mode, true)
+}
+
+fn write_worktree_file_inner(
+    root: &Path,
+    rela_path: &[u8],
+    data: &[u8],
+    replace: bool,
+    perm_mode: Option<u32>,
+    sync_file: bool,
+) -> Result<Vec<PathBuf>, String> {
     let parts = validate_worktree_rel_path(rela_path)?;
     let (&leaf, parents) = parts.split_last().unwrap();
-    let parent_fd = open_or_create_parent_dir(root, parents, true, rela_path)?
-        .ok_or_else(|| "missing parent directory".to_string())?;
+    let mut created_parents = Vec::new();
+    let parent_fd = open_or_create_parent_dir_tracking(
+        root,
+        parents,
+        true,
+        rela_path,
+        if sync_file {
+            Some(&mut created_parents)
+        } else {
+            None
+        },
+    )?
+    .ok_or_else(|| "missing parent directory".to_string())?;
     let c_leaf = to_c_path(leaf)?;
     if replace {
         remove_entry_at(&parent_fd, &c_leaf)
@@ -486,13 +548,35 @@ pub fn write_worktree_file(
     }
     let mut file = sys::openat_create_excl_nofollow(&parent_fd, &c_leaf, 0o666)
         .map_err(|e| format!("create '{}': {e}", String::from_utf8_lossy(rela_path)))?;
-    file.write_all(data)
-        .map_err(|e| format!("write '{}': {e}", String::from_utf8_lossy(rela_path)))?;
-    if let Some(mode) = perm_mode {
-        file.set_permissions(fs::Permissions::from_mode(mode))
-            .map_err(|e| format!("chmod '{}': {e}", String::from_utf8_lossy(rela_path)))?;
+    let write_res = (|| -> Result<(), String> {
+        file.write_all(data)
+            .map_err(|e| format!("write '{}': {e}", String::from_utf8_lossy(rela_path)))?;
+        if let Some(mode) = perm_mode {
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("chmod '{}': {e}", String::from_utf8_lossy(rela_path)))?;
+        }
+        if sync_file {
+            file.sync_all()
+                .map_err(|e| format!("sync '{}': {e}", String::from_utf8_lossy(rela_path)))?;
+        }
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = sys::unlinkat(&parent_fd, &c_leaf, false);
+        return Err(e);
     }
-    Ok(())
+    if !sync_file {
+        return Ok(Vec::new());
+    }
+    let mut leaf_parent = root.to_path_buf();
+    for &comp in parents {
+        leaf_parent.push(OsStr::from_bytes(comp));
+    }
+    let mut touched_dirs = Vec::with_capacity(created_parents.len() + 1);
+    touched_dirs.push(leaf_parent);
+    touched_dirs.extend(created_parents.into_iter().rev());
+    Ok(touched_dirs)
 }
 
 /// Create a symlink under `root` at slash-separated `rela_path` without ever
@@ -1749,5 +1833,53 @@ mod tests {
         let err = write_private_new_file(&f, b"overwrite").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&f).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn write_worktree_file_durable_reports_touched_dirs_and_enforces_mode_and_safety() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        fs::create_dir(&root).unwrap();
+
+        // Top-level file touches only root.
+        let dirs =
+            write_worktree_file_durable(&root, b"top.md", b"hello\n", false, Some(0o755)).unwrap();
+        assert_eq!(dirs, vec![root.clone()]);
+        assert_eq!(fs::read(root.join("top.md")).unwrap(), b"hello\n");
+        assert_eq!(
+            fs::symlink_metadata(root.join("top.md"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        // Nested file under new directories returns leaf parent then created parents bottom-up.
+        let dirs = write_worktree_file_durable(&root, b"archive/0/T-1.md", b"body\n", false, None)
+            .unwrap();
+        assert_eq!(
+            dirs,
+            vec![root.join("archive/0"), root.join("archive"), root.clone()]
+        );
+        assert_eq!(fs::read(root.join("archive/0/T-1.md")).unwrap(), b"body\n");
+
+        // Subsequent file in already-existing directory touches only that directory.
+        let dirs = write_worktree_file_durable(&root, b"archive/0/T-2.md", b"body2\n", false, None)
+            .unwrap();
+        assert_eq!(dirs, vec![root.join("archive/0")]);
+
+        // replace=false refuses overwriting an existing file.
+        let err = write_worktree_file_durable(&root, b"archive/0/T-2.md", b"dup", false, None)
+            .unwrap_err();
+        assert!(err.contains("create 'archive/0/T-2.md'"), "{err}");
+
+        // Symlinked parent directory is still refused.
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, root.join("escape")).unwrap();
+        let err =
+            write_worktree_file_durable(&root, b"escape/pwn.md", b"x", false, None).unwrap_err();
+        assert!(err.contains("refusing symlinked"), "{err}");
     }
 }

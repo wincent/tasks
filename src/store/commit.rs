@@ -21,10 +21,10 @@ use crate::discovery::{
 use crate::inspect::{read_head, reference_exact, require_idle, status_and_index_audit};
 use crate::safe_fs::{
     FileIdentity, create_private_temp_dir, remove_worktree_entry, validate_worktree_rel_path,
-    write_worktree_file,
+    write_worktree_file_durable,
 };
 use crate::signing::{parse_signing_policy, sign_payload};
-use crate::state::{atomic_write, atomic_write_with_mode};
+use crate::state::{DurableBatch, sync_directory};
 use crate::transactions::{
     RefTransaction, SignatureEnv, TreeEdit, branch_signatures, commit_buffer, edit_tree,
     evaluate_branch_config, validate_index_format_file, write_signed_commit,
@@ -533,8 +533,12 @@ impl<'a> TaskStore<'a> {
                 expected_src_id,
             )?;
         } else {
+            let mut batch = DurableBatch::default();
             for &del in deletes {
-                let _ = remove_worktree_entry(&self.worktree_path, del.as_bytes())?;
+                if remove_worktree_entry(&self.worktree_path, del.as_bytes())? {
+                    let full = self.worktree_path.join(del);
+                    batch.record_directory(full.parent().unwrap_or(&self.worktree_path));
+                }
             }
             for u in upserts {
                 let perm = if u.mode == 0o100755 {
@@ -543,23 +547,27 @@ impl<'a> TaskStore<'a> {
                     None
                 };
                 if u.create_only {
-                    write_worktree_file(
+                    let touched_dirs = write_worktree_file_durable(
                         &self.worktree_path,
                         u.path.as_bytes(),
                         u.bytes,
                         false,
                         perm,
                     )?;
+                    for dir in touched_dirs {
+                        batch.record_directory(&dir);
+                    }
                 } else {
-                    ensure_worktree_parent_dirs(&self.worktree_path, u.path)?;
+                    ensure_worktree_parent_dirs(&self.worktree_path, u.path, &mut batch)?;
                     let full = self.worktree_path.join(u.path);
                     if let Some(mode) = perm {
-                        atomic_write_with_mode(&full, u.bytes, mode)?;
+                        batch.atomic_write_with_mode(&full, u.bytes, mode)?;
                     } else {
-                        atomic_write(&full, u.bytes)?;
+                        batch.atomic_write(&full, u.bytes)?;
                     }
                 }
             }
+            batch.sync_directories()?;
         }
         let target_index = wt_opened
             .repo
@@ -709,13 +717,18 @@ pub(super) fn preflight_worktree_parents(root: &Path, rel: &str) -> Result<(), S
     Ok(())
 }
 
-fn ensure_worktree_parent_dirs(root: &Path, rel: &str) -> Result<(), String> {
+fn ensure_worktree_parent_dirs(
+    root: &Path,
+    rel: &str,
+    batch: &mut DurableBatch,
+) -> Result<(), String> {
     let parts: Vec<&str> = rel.split('/').collect();
     if parts.len() <= 1 {
         return Ok(());
     }
     let mut cur = root.to_path_buf();
     for &part in &parts[..parts.len() - 1] {
+        let parent = cur.clone();
         cur.push(part);
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
@@ -726,6 +739,7 @@ fn ensure_worktree_parent_dirs(root: &Path, rel: &str) -> Result<(), String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 fs::create_dir(&cur)
                     .map_err(|e| format!("create task worktree dir {}: {e}", cur.display()))?;
+                batch.record_directory(&parent);
             }
             Err(e) => return Err(format!("inspect {}: {e}", cur.display())),
         }
@@ -1067,12 +1081,14 @@ fn install_alias_rename(
     match literal_dir_entry_exists(parent_dir, dst_base) {
         Ok(true) => {
             let _ = fs::remove_file(&backup_path);
+            sync_directory(parent_dir)?;
             Ok(())
         }
         Ok(false) => {
             let _ = fs::remove_file(&dst_full);
             let _ = fs::hard_link(&backup_path, &src_full);
             let _ = fs::remove_file(&backup_path);
+            let _ = sync_directory(parent_dir);
             Err(format!(
                 "filesystem did not preserve renamed filename case: {destination}"
             ))
@@ -1680,6 +1696,144 @@ mod tests {
         assert_eq!(
             run_git(&store.worktree_path, &["status", "--porcelain"]).trim(),
             ""
+        );
+    }
+
+    #[test]
+    fn sync_checked_out_worktree_spec_handles_mixed_batched_mutations_and_alias_rename() {
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, env, sig_env) = init_test_repo(&tmp);
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "DUR", None, &sig_env, true).unwrap();
+
+        // Seed two files via create_only (one nested under new directories, one top-level).
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![
+                        UpsertItem {
+                            path: "DUR-1 First.md",
+                            bytes: b"# DUR-1: First\n\nStatus: open\n",
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                        UpsertItem {
+                            path: "archive/0/DUR-2 Second.md",
+                            bytes: b"# DUR-2: Second\n\nStatus: done\n",
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                    ],
+                    deletes: Vec::new(),
+                    message: "seed durable files",
+                    require_exact_head: false,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+
+        // Mixed batch: delete one, create_only a new nested file, and overwrite an
+        // existing file with create_only=false + executable mode.
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![
+                        UpsertItem {
+                            path: "DUR-1 First.md",
+                            bytes: b"# DUR-1: First\n\nStatus: active\n",
+                            mode: 0o100755,
+                            blob_id: None,
+                            create_only: false,
+                        },
+                        UpsertItem {
+                            path: "artifacts/1/note.txt",
+                            bytes: b"artifact\n",
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                        UpsertItem {
+                            path: "nested/new/DUR-3 Updated.md",
+                            bytes: b"# DUR-3: Updated\n\nStatus: open\n",
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: false,
+                        },
+                    ],
+                    deletes: vec!["archive/0/DUR-2 Second.md"],
+                    message: "mixed batched mutation",
+                    require_exact_head: false,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+
+        assert!(
+            !store
+                .worktree_path
+                .join("archive/0/DUR-2 Second.md")
+                .exists()
+        );
+        assert_eq!(
+            fs::read(store.worktree_path.join("DUR-1 First.md")).unwrap(),
+            b"# DUR-1: First\n\nStatus: active\n"
+        );
+        assert_eq!(
+            fs::symlink_metadata(store.worktree_path.join("DUR-1 First.md"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::read(store.worktree_path.join("artifacts/1/note.txt")).unwrap(),
+            b"artifact\n"
+        );
+        assert_eq!(
+            fs::read(store.worktree_path.join("nested/new/DUR-3 Updated.md")).unwrap(),
+            b"# DUR-3: Updated\n\nStatus: open\n"
+        );
+        assert_eq!(
+            run_git(&store.worktree_path, &["status", "--porcelain"]).trim(),
+            ""
+        );
+
+        // Directly exercise install_alias_rename (including its parent directory sync).
+        let src_rel = "DUR-1 First.md";
+        let dst_rel = "DUR-1 FIRST.md";
+        let src_id = FileIdentity::from_metadata(
+            &fs::symlink_metadata(store.worktree_path.join(src_rel)).unwrap(),
+        );
+        install_alias_rename(
+            &store.worktree_path,
+            src_rel,
+            dst_rel,
+            b"# DUR-1: FIRST\n\nStatus: active\n",
+            0o100755,
+            src_id,
+        )
+        .unwrap();
+        assert!(literal_dir_entry_exists(&store.worktree_path, dst_rel).unwrap());
+        assert_eq!(
+            fs::read(store.worktree_path.join(dst_rel)).unwrap(),
+            b"# DUR-1: FIRST\n\nStatus: active\n"
+        );
+        assert_eq!(
+            fs::symlink_metadata(store.worktree_path.join(dst_rel))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
         );
     }
 }
