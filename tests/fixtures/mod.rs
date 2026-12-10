@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -90,17 +90,93 @@ pub fn tasks_cmd(cwd: &Path, home: &Path) -> Command {
     isolated_cmd(TASKS_BIN, cwd, home)
 }
 
-/// Poll `child.try_wait()` via [`wait_until`] until `child` exits or panic
-/// after `timeout`.
+/// Poll `child.try_wait()` until `child` exits, or kill, reap, and panic after
+/// `timeout`.
 pub fn wait_child_exit(child: &mut Child, timeout: Duration, desc: &str) -> ExitStatus {
-    let mut status = None;
-    wait_until(timeout, desc, || {
-        status = child
-            .try_wait()
-            .unwrap_or_else(|e| panic!("try_wait failed while waiting for {desc}: {e}"));
-        status.is_some()
-    });
-    status.unwrap()
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("timed out after {timeout:?} waiting for {desc}");
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("try_wait failed while waiting for {desc}: {e}");
+            }
+        }
+    }
+}
+
+/// RAII guard owning a spawned [`Child`] that gracefully terminates (`SIGTERM`)
+/// and reaps the child (escalating to `SIGKILL` if it does not exit within a
+/// grace window) if dropped without being waited on.
+///
+/// Sending `SIGTERM` first lets supervisor processes such as
+/// `tasks run --parallel` terminate and reap their own `setsid()` worker
+/// process groups before held locks or `TempDir` fixtures are dropped.
+pub struct ChildGuard {
+    child: Option<Child>,
+    term_grace: Duration,
+}
+
+impl ChildGuard {
+    pub fn new(child: Child) -> Self {
+        Self {
+            child: Some(child),
+            term_grace: Duration::from_secs(7),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_grace(child: Child, term_grace: Duration) -> Self {
+        Self {
+            child: Some(child),
+            term_grace,
+        }
+    }
+
+    pub fn wait_with_output(mut self) -> std::io::Result<Output> {
+        self.child
+            .take()
+            .expect("ChildGuard child already consumed")
+            .wait_with_output()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        drop(child.stdin.take());
+        drop(child.stdout.take());
+        drop(child.stderr.take());
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let _ = send_signal(child.id() as libc::pid_t, libc::SIGTERM);
+        let deadline = Instant::now() + self.term_grace;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 /// Run the `tasks` binary with null stdin and piped stdout/stderr, returning
@@ -1409,6 +1485,77 @@ mod tests {
             )
             .trim(),
             "tester@example.invalid"
+        );
+    }
+
+    #[test]
+    fn wait_child_exit_kills_and_reaps_child_on_timeout() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id() as libc::pid_t;
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wait_child_exit(&mut child, Duration::from_millis(40), "sleep timeout test");
+        }));
+        assert!(res.is_err(), "expected timeout panic from wait_child_exit");
+        assert!(
+            !crate::common::pid_alive(pid),
+            "timed-out child {pid} must be killed and reaped"
+        );
+        assert!(
+            matches!(child.try_wait(), Ok(Some(_))),
+            "timed-out child must already be reaped"
+        );
+    }
+
+    #[test]
+    fn child_guard_terminates_and_reaps_on_drop_and_escalates_to_sigkill() {
+        // 1. Default SIGTERM path exits promptly and reaps child.
+        let pid_term = {
+            let child = Command::new("/bin/sh")
+                .args(["-c", "exec sleep 30"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn sleep");
+            let pid = child.id() as libc::pid_t;
+            let _guard = ChildGuard::with_grace(child, Duration::from_secs(2));
+            pid
+        };
+        assert!(
+            !crate::common::pid_alive(pid_term),
+            "ChildGuard drop must terminate and reap child {pid_term}"
+        );
+
+        // 2. Child ignoring SIGTERM is escalated to SIGKILL after grace and reaped.
+        let pid_kill = {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "trap '' TERM; echo ready; exec sleep 30"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn term-ignoring shell");
+            let mut ready = [0u8; 6];
+            child
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut ready)
+                .expect("read ready banner");
+            let pid = child.id() as libc::pid_t;
+            let _guard = ChildGuard::with_grace(child, Duration::from_millis(60));
+            pid
+        };
+        assert!(
+            !crate::common::pid_alive(pid_kill),
+            "ChildGuard drop must escalate to SIGKILL and reap child {pid_kill}"
         );
     }
 }

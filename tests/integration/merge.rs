@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::fixtures::{
     TASKS_BIN, clean_env, create_task_record, init_tasks_repo, init_tasks_repo_with,
-    invoke_cli as invoke, run_git, tasks_cmd, test_sig_env, write_executable,
+    invoke_cli as invoke, run_git, run_tasks_piped, tasks_cmd, test_sig_env, write_executable,
 };
 use tasks::cli::workflow::{
     TaskSessionRecord, merge_task, merge_task_with_presentation_and_cwd, read_task_session,
@@ -2167,7 +2167,7 @@ git -C '{tasks_dir}' -c commit.gpgsign=false -c user.name=Concurrent -c user.ema
             &format!("#!/bin/sh\ntouch '{}'\n", post_merge_marker.display()),
         );
 
-        let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
+        let (code, _, err) = run_tasks_piped(&repo, &home, &["merge", "1"], &[]);
         assert_eq!(
             code, 1,
             "merge must fail when refs/heads/tasks updates the task during pre-merge-commit"
@@ -2245,7 +2245,7 @@ git -C '{tasks_dir}' -c commit.gpgsign=false -c user.name=Concurrent -c user.ema
             ),
         );
 
-        let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
+        let (code, _, err) = run_tasks_piped(&repo, &home, &["merge", "1"], &[]);
         assert_eq!(
             code, 1,
             "merge must fail when .tasks.yml changes during pre-merge-commit"
@@ -2310,7 +2310,7 @@ fi
             ),
         );
 
-        let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+        let (code, out, err) = run_tasks_piped(&repo, &home, &["merge", "1"], &[]);
         assert_eq!(
             code, 0,
             "merge must retry cleanly when dest_ref moves while unlocked:\nout={out}\nerr={err}"

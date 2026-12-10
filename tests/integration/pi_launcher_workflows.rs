@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::common::{ProcessGroupGuard, pid_alive};
 use crate::fixtures::{
-    TestEnv, clean_env, parse_bg_pid, parse_bg_pids, run_git, tasks_cmd, wait_until,
+    ChildGuard, TestEnv, clean_env, parse_bg_pid, parse_bg_pids, run_git, tasks_cmd, wait_until,
     write_executable,
 };
 
@@ -577,8 +577,8 @@ fn tasks_run_parallel_waits_for_merge_lock_contention() {
     fs::create_dir(&merge_barrier).unwrap();
 
     let held_merge_lock = StateLock::try_exclusive(&merge_lock_path).unwrap();
-    let child = env
-        .base_cmd(
+    let child = ChildGuard::new(
+        env.base_cmd(
             &["run", "--parallel", "1", "2", "3"],
             &[
                 ("BARRIER_DIR", merge_barrier.to_str().unwrap()),
@@ -589,7 +589,8 @@ fn tasks_run_parallel_waits_for_merge_lock_contention() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn parallel merge-lock test");
+        .expect("spawn parallel merge-lock test"),
+    );
 
     // Wait until all 3 mock pi workers have passed the barrier, exited,
     // recorded their summaries, and released their run locks while still
@@ -646,13 +647,14 @@ fn tasks_run_parallel_waits_for_metadata_lock_contention() {
     let state_dir = env.state_dir();
     let metadata_lock_path = state_dir.join("lock");
     let held_meta_lock = StateLock::try_exclusive(&metadata_lock_path).unwrap();
-    let child = env
-        .base_cmd(&["run", "--parallel", "1", "2"], &[])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn parallel metadata-lock test");
+    let child = ChildGuard::new(
+        env.base_cmd(&["run", "--parallel", "1", "2"], &[])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn parallel metadata-lock test"),
+    );
 
     // Wait until both workers have acquired their run locks and reached the
     // `commit_status_for_topic(..., "active")` call blocked on `metadata_lock_path`.

@@ -1,9 +1,11 @@
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use crate::common::is_root;
-use crate::fixtures::{generate_ssh_ed25519_keypair, ssh_sign_git_payload, write_executable};
+use crate::fixtures::{
+    PermissionsGuard, generate_ssh_ed25519_keypair, ssh_sign_git_payload, write_executable,
+};
 use tasks::discovery::{ConfigRecord, ConfigScope};
 use tasks::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
 use tasks::worktrees::ActorSignature;
@@ -173,7 +175,8 @@ echo 'Good "git" signature for alice@example.invalid with ED25519 key SHA256:abc
         fs::create_dir(&locked_dir).unwrap();
         let locked_rev = locked_dir.join("revocations");
         fs::write(&locked_rev, "").unwrap();
-        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut perms = PermissionsGuard::new();
+        perms.set_mode(&locked_dir, 0o000, 0o700);
         let res = verify_merge_signature(
             &build_policy(Some(&locked_rev)),
             payload,
@@ -181,7 +184,7 @@ echo 'Good "git" signature for alice@example.invalid with ED25519 key SHA256:abc
             tmp.path(),
             None,
         );
-        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        perms.restore_now(&locked_dir);
         let err = res.unwrap_err();
         assert!(
             err.contains("stat ssh signing revocation file"),
