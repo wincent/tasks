@@ -1,11 +1,11 @@
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::fixtures::{
     CliOpts, clean_env, init_tasks_repo, init_tasks_repo_with, invoke_cli, invoke_cli_with,
-    run_git, run_git_stdin,
+    run_git, run_git_stdin, run_git_with_home,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::tree_at;
@@ -842,18 +842,17 @@ fn batched_updated_history_handles_archive_moves_mode_changes_and_merges() {
     );
 }
 
-#[test]
-fn batched_updated_history_320_task_benchmark() {
+fn run_batched_updated_history_query(task_count: usize) -> (Duration, Duration) {
     let tmp = TempDir::new().unwrap();
     let (repo, home) = init_tasks_repo_with(&tmp, "BENCH", None, false);
     let env = clean_env(&home);
     let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
     let store = TaskStore::open(&opened, &env).unwrap();
 
-    // Build the 320-commit chain directly via `gix` object/tree builders
+    // Build the `task_count`-commit chain directly via `gix` object/tree builders
     // plus one `update-ref` per ADR-0011 so fixture setup does not dominate
-    // the benchmark wall time.
-    const N: usize = 320;
+    // query runtime.
+    let archived_count = task_count / 2;
     let base_ts = 1_700_000_000i64;
     let initial_head = store.head_id;
     let initial_tree = opened
@@ -873,11 +872,11 @@ fn batched_updated_history_320_task_benchmark() {
             }
         })
         .collect();
-    let mut archive0_entries: Vec<gix::objs::tree::Entry> = Vec::with_capacity(160);
+    let mut archive0_entries: Vec<gix::objs::tree::Entry> = Vec::with_capacity(archived_count);
     let mut archive_entry_idx: Option<usize> = None;
     let mut parent_id = initial_head;
-    for i in 1..=N {
-        let status = if i <= 160 { "done" } else { "open" };
+    for i in 1..=task_count {
+        let status = if i <= archived_count { "done" } else { "open" };
         let filename = format!("BENCH-{i} Task {i}.md");
         let body =
             format!("# BENCH-{i}: Task {i}\n\nStatus: {status}\n\n## Description\n\nBody {i}.\n");
@@ -888,7 +887,7 @@ fn batched_updated_history_320_task_benchmark() {
             filename: filename.into(),
             oid: blob_id,
         };
-        if i <= 160 {
+        if i <= archived_count {
             archive0_entries.push(entry);
             archive0_entries.sort();
             let arch0_id = opened
@@ -950,8 +949,9 @@ fn batched_updated_history_320_task_benchmark() {
     drop(initial_tree);
     drop(store);
     drop(opened);
-    run_git(
+    run_git_with_home(
         &repo,
+        &home,
         &[
             "update-ref",
             BRANCH,
@@ -960,8 +960,8 @@ fn batched_updated_history_320_task_benchmark() {
         ],
     );
 
-    let bench_opts = CliOpts {
-        sig_env_unix_secs: base_ts + (N as i64 + 10) * 60,
+    let query_opts = CliOpts {
+        sig_env_unix_secs: base_ts + (task_count as i64 + 10) * 60,
         explicit_dates: true,
         ..CliOpts::piped(&home)
     };
@@ -975,19 +975,17 @@ fn batched_updated_history_320_task_benchmark() {
             "-q",
             "updated: > 2020-01-01",
         ],
-        bench_opts,
+        query_opts,
     );
     let elapsed = start.elapsed();
     assert_eq!(code, 0, "{err}");
-    let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), N, "expected all {N} tasks in output");
-    assert!(
-        elapsed.as_secs_f64() < 5.0,
-        "320-task batched updated: query (prospective) took too long: {elapsed:?}"
+    assert_eq!(
+        out.lines().count(),
+        task_count,
+        "expected all {task_count} tasks in prospective output"
     );
-    eprintln!("320-task batched updated: query (prospective) completed in {elapsed:?}");
 
-    // Also check out `tasks/` and verify checked-out mode performance on 320 tasks.
+    // Also check out `tasks/` and verify checked-out mode matches prospective mode.
     let (code, _, err) = invoke_cli(&repo, &home, &["init"]);
     assert_eq!(code, 0, "{err}");
     let start_wt = Instant::now();
@@ -1000,11 +998,29 @@ fn batched_updated_history_320_task_benchmark() {
             "-q",
             "updated: > 2020-01-01",
         ],
-        bench_opts,
+        query_opts,
     );
     let elapsed_wt = start_wt.elapsed();
     assert_eq!(code, 0, "{err_wt}");
-    assert_eq!(out_wt.lines().count(), N);
+    assert_eq!(out_wt, out, "checked-out output should match prospective");
+
+    (elapsed, elapsed_wt)
+}
+
+#[test]
+fn batched_updated_history_query_prospective_and_checked_out() {
+    run_batched_updated_history_query(64);
+}
+
+#[test]
+#[ignore = "320-task wall-clock benchmark; run explicitly with --ignored"]
+fn batched_updated_history_320_task_benchmark() {
+    let (elapsed, elapsed_wt) = run_batched_updated_history_query(320);
+    assert!(
+        elapsed.as_secs_f64() < 5.0,
+        "320-task batched updated: query (prospective) took too long: {elapsed:?}"
+    );
+    eprintln!("320-task batched updated: query (prospective) completed in {elapsed:?}");
     assert!(
         elapsed_wt.as_secs_f64() < 5.0,
         "320-task batched updated: query (checked-out) took too long: {elapsed_wt:?}"

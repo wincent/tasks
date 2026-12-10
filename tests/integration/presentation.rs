@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use crate::fixtures::{
     CliOpts, PtyRunConfig, SplitPtyMode, clean_env, init_tasks_repo, invoke_cli,
-    invoke_cli_with as invoke, run_git, run_tasks_pty_combined, set_task_status, spawn_split_pty,
-    tasks_cmd, write_executable,
+    invoke_cli_with as invoke, run_git_with_home, run_tasks_pty_combined, set_task_status,
+    spawn_split_pty, tasks_cmd, write_executable,
 };
 
 use tasks::cli::workflow::{task_lock_path, watch_status_loop_with_status};
@@ -345,7 +345,7 @@ fn merge_headlines_destination_width_and_conflict_presentation() {
     // 1. Destination width ellipsizing matching Go TestMergeHeadlinesUseDestinationWidth.
     {
         let tmp = TempDir::new().unwrap();
-        let (repo_dir, _) = init_tasks_repo(&tmp, "EXAMPLE");
+        let (repo_dir, home) = init_tasks_repo(&tmp, "EXAMPLE");
         let (code, _, err) = invoke(
             &repo_dir,
             &[
@@ -354,24 +354,25 @@ fn merge_headlines_destination_width_and_conflict_presentation() {
                 "--body",
                 "requirements",
             ],
-            CliOpts::piped(tmp.path()),
+            CliOpts::piped(&home),
         );
         assert_eq!(code, 0, "{err}");
 
         let wt = tmp.path().join("wt-1");
-        run_git(&repo_dir, &["branch", "task/example-1", "main"]);
-        run_git(
+        run_git_with_home(&repo_dir, &home, &["branch", "task/example-1", "main"]);
+        run_git_with_home(
             &repo_dir,
+            &home,
             &["worktree", "add", wt.to_str().unwrap(), "task/example-1"],
         );
         fs::write(wt.join("feature.txt"), "done\n").unwrap();
-        run_git(&wt, &["add", "feature.txt"]);
-        run_git(&wt, &["commit", "-m", "implement"]);
+        run_git_with_home(&wt, &home, &["add", "feature.txt"]);
+        run_git_with_home(&wt, &home, &["commit", "-m", "implement"]);
 
         let opts = CliOpts {
             stdout_columns: 50,
             stderr_columns: 47,
-            ..styled_opts(tmp.path())
+            ..styled_opts(&home)
         };
         let (code, out, err) = invoke(&repo_dir, &["merge", "1"], opts);
         assert_eq!(code, 0, "err={err}");
@@ -386,67 +387,65 @@ fn merge_headlines_destination_width_and_conflict_presentation() {
     }
 
     // 2. Merge conflict presentation across styled, NO_COLOR, dumb, and piped modes.
-    for (name, styled) in [
-        ("styled", true),
-        ("no_color", false),
-        ("dumb", false),
-        ("piped", false),
-    ] {
+    // A merge conflict leaves `main` unchanged, so build the conflicted repository
+    // once and exercise all four presentation modes against it.
+    {
         let tmp = TempDir::new().unwrap();
-        let (repo_dir, _) = init_tasks_repo(&tmp, "EXAMPLE");
+        let (repo_dir, home) = init_tasks_repo(&tmp, "EXAMPLE");
         fs::write(repo_dir.join("conflict"), "base\n").unwrap();
-        run_git(&repo_dir, &["add", "conflict"]);
-        run_git(&repo_dir, &["commit", "-m", "base conflict file"]);
+        run_git_with_home(&repo_dir, &home, &["add", "conflict"]);
+        run_git_with_home(&repo_dir, &home, &["commit", "-m", "base conflict file"]);
 
         let (code, _, err) = invoke(
             &repo_dir,
             &["create", "Conflict", "--body", "requirements"],
-            CliOpts::piped(tmp.path()),
+            CliOpts::piped(&home),
         );
-        assert_eq!(code, 0, "{name}: {err}");
+        assert_eq!(code, 0, "{err}");
 
         let wt = fs::canonicalize(tmp.path()).unwrap().join("wt-conflict");
-        run_git(&repo_dir, &["branch", "task/example-1", "main"]);
-        run_git(
+        run_git_with_home(&repo_dir, &home, &["branch", "task/example-1", "main"]);
+        run_git_with_home(
             &repo_dir,
+            &home,
             &["worktree", "add", wt.to_str().unwrap(), "task/example-1"],
         );
         fs::write(wt.join("conflict"), "task\n").unwrap();
-        run_git(&wt, &["add", "conflict"]);
-        run_git(&wt, &["commit", "-m", "task side"]);
+        run_git_with_home(&wt, &home, &["add", "conflict"]);
+        run_git_with_home(&wt, &home, &["commit", "-m", "task side"]);
 
         fs::write(repo_dir.join("conflict"), "main\n").unwrap();
-        run_git(&repo_dir, &["add", "conflict"]);
-        run_git(&repo_dir, &["commit", "-m", "main side"]);
+        run_git_with_home(&repo_dir, &home, &["add", "conflict"]);
+        run_git_with_home(&repo_dir, &home, &["commit", "-m", "main side"]);
 
-        let mode_opts = match name {
-            "styled" => styled_opts(tmp.path()),
-            "no_color" => no_color_opts(tmp.path()),
-            "dumb" => dumb_opts(tmp.path()),
-            "piped" => CliOpts::piped(tmp.path()),
-            _ => unreachable!(),
-        };
-        let (code, out, err) = invoke(&repo_dir, &["merge", "1"], mode_opts);
-        assert_eq!(code, 1, "{name}: expected conflict exit 1");
-        assert!(out.is_empty(), "{name}: stdout must be empty, got {out:?}");
         let wt_disp = wt.display();
-        let want_err = if styled {
-            format!(
-                "🔄 \x1b[1;36mMerging\x1b[0m \x1b[4mEXAMPLE-1\x1b[0m (\x1b[3mConflict\x1b[0m) into local main...\n🚫 EXAMPLE-1 needs attention: \x1b[4mmerge conflict; main is unchanged\x1b[0m. In {wt_disp}, merge main, resolve and commit, then retry with `tasks merge 1`.\n"
-            )
-        } else {
-            format!(
-                "Merging EXAMPLE-1 (Conflict) into local main...\nEXAMPLE-1 needs attention: merge conflict; main is unchanged. In {wt_disp}, merge main, resolve and commit, then retry with `tasks merge 1`.\n"
-            )
-        };
-        assert_eq!(err, want_err, "{name}: stderr mismatch");
+        for (name, styled, mode_opts) in [
+            ("styled", true, styled_opts(&home)),
+            ("no_color", false, no_color_opts(&home)),
+            ("dumb", false, dumb_opts(&home)),
+            ("piped", false, CliOpts::piped(&home)),
+        ] {
+            let (code, out, err) = invoke(&repo_dir, &["merge", "1"], mode_opts);
+            assert_eq!(code, 1, "{name}: expected conflict exit 1");
+            assert!(out.is_empty(), "{name}: stdout must be empty, got {out:?}");
+            let want_err = if styled {
+                format!(
+                    "🔄 \x1b[1;36mMerging\x1b[0m \x1b[4mEXAMPLE-1\x1b[0m (\x1b[3mConflict\x1b[0m) into local main...\n🚫 EXAMPLE-1 needs attention: \x1b[4mmerge conflict; main is unchanged\x1b[0m. In {wt_disp}, merge main, resolve and commit, then retry with `tasks merge 1`.\n"
+                )
+            } else {
+                format!(
+                    "Merging EXAMPLE-1 (Conflict) into local main...\nEXAMPLE-1 needs attention: merge conflict; main is unchanged. In {wt_disp}, merge main, resolve and commit, then retry with `tasks merge 1`.\n"
+                )
+            };
+            assert_eq!(err, want_err, "{name}: stderr mismatch");
 
-        // Task status should now be recorded as blocked.
-        let (_, list_out, _) = invoke(&repo_dir, &["list", "blocked"], CliOpts::piped(tmp.path()));
-        assert!(
-            list_out.contains("EXAMPLE-1\tblocked\tConflict"),
-            "{name}: expected blocked status, got {list_out:?}"
-        );
+            // Task status should now be recorded as blocked.
+            let (_, list_out, _) = invoke(&repo_dir, &["list", "blocked"], CliOpts::piped(&home));
+            assert!(
+                list_out.contains("EXAMPLE-1\tblocked\tConflict"),
+                "{name}: expected blocked status, got {list_out:?}"
+            );
+        }
     }
 }
 

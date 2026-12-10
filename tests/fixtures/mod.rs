@@ -574,11 +574,15 @@ pub fn ssh_sign_git_payload(key_path: &Path, payload: &[u8]) -> Vec<u8> {
     fs::read(tmp.path().join("payload.sig")).expect("read SSH signature")
 }
 
-/// Run `git` in `dir` with full host-environment isolation and optional
+/// Run `git` in `dir` using the supplied isolated `home` and optional
 /// test-specific environment overrides, returning stdout on success.
-pub fn run_git_env(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> String {
-    let home = TempDir::new().expect("create isolated git home");
-    let mut cmd = git_cmd(dir, home.path());
+pub fn run_git_env_with_home(
+    dir: &Path,
+    home: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> String {
+    let mut cmd = git_cmd(dir, home);
     cmd.args(args);
     for &(k, v) in extra_env {
         cmd.env(k, v);
@@ -592,6 +596,24 @@ pub fn run_git_env(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Str
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Run `git` in `dir` using the supplied isolated `home`, returning stdout.
+pub fn run_git_with_home(dir: &Path, home: &Path, args: &[&str]) -> String {
+    run_git_env_with_home(dir, home, args, &[])
+}
+
+/// Run `git` in `dir` with full host-environment isolation and optional
+/// test-specific environment overrides, returning stdout on success.
+///
+/// Reuses the supplied `HOME` entry in `extra_env` when present instead of
+/// allocating a throwaway temporary directory.
+pub fn run_git_env(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> String {
+    if let Some((_, supplied_home)) = extra_env.iter().rev().find(|&&(k, _)| k == "HOME") {
+        return run_git_env_with_home(dir, Path::new(supplied_home), args, extra_env);
+    }
+    let home = TempDir::new().expect("create isolated git home");
+    run_git_env_with_home(dir, home.path(), args, extra_env)
 }
 
 /// Run `git` in `dir` with full host-environment isolation, returning stdout.
@@ -679,9 +701,15 @@ pub fn commit_files(dir: &Path, files: &[(&str, &str)], msg: &str) -> gix::Objec
         }
         fs::write(&p, content).unwrap();
     }
-    run_git(dir, &["add", "-A"]);
-    run_git(dir, &["commit", "--allow-empty", "-m", msg]);
-    gix::ObjectId::from_hex(run_git(dir, &["rev-parse", "HEAD"]).trim().as_bytes()).unwrap()
+    let home = TempDir::new().expect("create isolated git home");
+    run_git_with_home(dir, home.path(), &["add", "-A"]);
+    run_git_with_home(dir, home.path(), &["commit", "--allow-empty", "-m", msg]);
+    gix::ObjectId::from_hex(
+        run_git_with_home(dir, home.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .as_bytes(),
+    )
+    .unwrap()
 }
 
 /// Write a commit directly via `gix` plumbing without touching the worktree or
@@ -1010,15 +1038,16 @@ pub fn init_basic_repo(tmp: &TempDir) -> (PathBuf, PathBuf) {
     fs::create_dir_all(&home).unwrap();
     let repo_dir = tmp.path().join("repo");
     fs::create_dir_all(&repo_dir).unwrap();
-    run_git(&repo_dir, &["init", "-b", "main"]);
-    run_git(&repo_dir, &["config", "user.name", "Tester"]);
-    run_git(
-        &repo_dir,
-        &["config", "user.email", "tester@example.invalid"],
-    );
+    run_git_with_home(&repo_dir, &home, &["init", "-b", "main"]);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(repo_dir.join(".git/config"))
+        .unwrap()
+        .write_all(b"[user]\n\tname = Tester\n\temail = tester@example.invalid\n")
+        .unwrap();
     fs::write(repo_dir.join("README.md"), "# Demo\n").unwrap();
-    run_git(&repo_dir, &["add", "README.md"]);
-    run_git(&repo_dir, &["commit", "-m", "initial"]);
+    run_git_with_home(&repo_dir, &home, &["add", "README.md"]);
+    run_git_with_home(&repo_dir, &home, &["commit", "-m", "initial"]);
 
     (
         fs::canonicalize(&repo_dir).unwrap(),
@@ -1090,10 +1119,10 @@ impl TestEnv {
         let tmp = TempDir::new().unwrap();
         let repo_dir = tmp.path().join("repo");
         fs::create_dir(&repo_dir).unwrap();
-        run_git(&repo_dir, &["init", "-b", "main"]);
+        run_git_with_home(&repo_dir, tmp.path(), &["init", "-b", "main"]);
         fs::write(repo_dir.join("README.md"), "# Demo\n").unwrap();
-        run_git(&repo_dir, &["add", "README.md"]);
-        run_git(&repo_dir, &["commit", "-m", "initial"]);
+        run_git_with_home(&repo_dir, tmp.path(), &["add", "README.md"]);
+        run_git_with_home(&repo_dir, tmp.path(), &["commit", "-m", "initial"]);
 
         let bin_dir = tmp.path().join("bin");
         fs::create_dir(&bin_dir).unwrap();
@@ -1361,5 +1390,25 @@ mod tests {
 
         let git = git_cmd(&repo_dir, &home_dir);
         assert_command_isolated(&git, OsStr::new("git"), &repo_dir, &home_dir);
+    }
+
+    #[test]
+    fn init_basic_repo_writes_user_identity_to_git_config() {
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, home) = init_basic_repo(&tmp);
+
+        assert_eq!(
+            run_git_with_home(&repo_dir, &home, &["config", "--local", "user.name"]).trim(),
+            "Tester"
+        );
+        assert_eq!(
+            run_git_env(
+                &repo_dir,
+                &["config", "--local", "user.email"],
+                &[("HOME", home.to_str().unwrap())],
+            )
+            .trim(),
+            "tester@example.invalid"
+        );
     }
 }
