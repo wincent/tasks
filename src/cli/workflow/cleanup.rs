@@ -543,6 +543,9 @@ fn check_cleanup_tree_integrated(
     let dest_ref = format!("refs/heads/{dest}");
     if let Some(entry) = destination_checkout_from_entries(entries, dest)? {
         let dest_open = open_fail_closed(&entry.work_dir, env, &OpenHooks::default())?;
+        if dest_open.git_dir != entry.git_dir || dest_open.common_dir != entry.common_dir {
+            return Err(format!("local {dest} changed during cleanup"));
+        }
         let cur_head = read_head(&dest_open)?;
         if cur_head.branch.as_deref() != Some(dest_ref.as_str()) || cur_head.id != Some(dest_tip) {
             return Err(format!("local {dest} changed during cleanup"));
@@ -768,6 +771,9 @@ fn clean_merged_worktree(
     }
 
     let wt_open = open_fail_closed(&entry.work_dir, env, &OpenHooks::default())?;
+    if wt_open.git_dir != entry.git_dir || wt_open.common_dir != entry.common_dir {
+        return Err("task checkout has changed".to_string());
+    }
     let cur_head = read_head(&wt_open)?;
     if cur_head != entry.head {
         return Err("task checkout has changed".to_string());
@@ -830,8 +836,8 @@ fn clean_merged_worktree(
     pass.require_unrecorded_destination_apply(selected.metadata, branch)?;
 
     let exp_paths = ExpectedWorktreePaths {
-        git_dir: wt_open.git_dir.clone(),
-        common_dir: wt_open.common_dir.clone(),
+        git_dir: entry.git_dir.clone(),
+        common_dir: entry.common_dir.clone(),
         work_dir: entry.work_dir.clone(),
     };
     remove_worktree_with_cwd(

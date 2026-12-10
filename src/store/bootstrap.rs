@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gix::bstr::ByteSlice;
@@ -72,29 +72,7 @@ impl<'a> TaskStore<'a> {
                         worktree_path.display()
                     ));
                 }
-                let expected_canon =
-                    fs::canonicalize(&worktree_path).unwrap_or_else(|_| worktree_path.clone());
-                let registered = worktrees.iter().any(|wt| {
-                    wt.invalid_reason.is_none()
-                        && fs::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone())
-                            == expected_canon
-                });
-                if !registered {
-                    return Err(format!(
-                        "expected a registered tasks worktree at {}; restore its tasks branch without resetting it",
-                        worktree_path.display()
-                    ));
-                }
-                let wt = open_fail_closed(&worktree_path, env, &OpenHooks::default())?;
-                let wt_common = fs::canonicalize(&wt.common_dir).unwrap_or(wt.common_dir.clone());
-                let orig_common =
-                    fs::canonicalize(&opened.common_dir).unwrap_or(opened.common_dir.clone());
-                if wt_common != orig_common {
-                    return Err(format!(
-                        "task checkout belongs to another repository: {}",
-                        worktree_path.display()
-                    ));
-                }
+                let wt = open_registered_tasks_worktree(opened, env, &worktree_path, &worktrees)?;
                 let wt_head = read_head(&wt)?;
                 let Some(wt_head_id) = wt_head.id else {
                     return Err(format!(
@@ -112,39 +90,7 @@ impl<'a> TaskStore<'a> {
                 true
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(primary_wd) = primary_worktree_path(opened) {
-                    let primary_branch = read_symbolic_head_branch(&opened.common_dir)?;
-                    if primary_branch.as_deref() == Some(BRANCH) {
-                        return Err(format!(
-                            "tasks is checked out at {}; relocate it to {} without resetting it",
-                            primary_wd.display(),
-                            worktree_path.display()
-                        ));
-                    }
-                }
-                let mut invalid_wt: Option<&crate::worktrees::WorktreeInfo> = None;
-                for wt in &worktrees {
-                    if wt.invalid_reason.is_some() {
-                        invalid_wt = Some(wt);
-                        break;
-                    }
-                    let wt_open = open_fail_closed(&wt.path, env, &OpenHooks::default())?;
-                    let wt_head = read_head(&wt_open)?;
-                    if wt_head.branch.as_deref() == Some(BRANCH) {
-                        return Err(format!(
-                            "tasks is checked out at {}; relocate it to {} without resetting it",
-                            wt.path.display(),
-                            worktree_path.display()
-                        ));
-                    }
-                }
-                if let Some(wt) = invalid_wt {
-                    return Err(format!(
-                        "inspect invalid worktree {} before bootstrapping tasks: {}",
-                        wt.path.display(),
-                        wt.invalid_reason.as_deref().unwrap_or("")
-                    ));
-                }
+                ensure_tasks_not_checked_out_elsewhere(opened, env, &worktree_path, &worktrees)?;
                 false
             }
             Err(e) => {
@@ -225,29 +171,7 @@ impl<'a> TaskStore<'a> {
                         worktree_path.display()
                     ));
                 }
-                let expected_canon =
-                    fs::canonicalize(&worktree_path).unwrap_or_else(|_| worktree_path.clone());
-                let registered = worktrees.iter().any(|wt| {
-                    wt.invalid_reason.is_none()
-                        && fs::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone())
-                            == expected_canon
-                });
-                if !registered {
-                    return Err(format!(
-                        "expected a registered tasks worktree at {}; restore its tasks branch without resetting it",
-                        worktree_path.display()
-                    ));
-                }
-                let wt = open_fail_closed(&worktree_path, env, &OpenHooks::default())?;
-                let wt_common = fs::canonicalize(&wt.common_dir).unwrap_or(wt.common_dir.clone());
-                let orig_common =
-                    fs::canonicalize(&opened.common_dir).unwrap_or(opened.common_dir.clone());
-                if wt_common != orig_common {
-                    return Err(format!(
-                        "task checkout belongs to another repository: {}",
-                        worktree_path.display()
-                    ));
-                }
+                let wt = open_registered_tasks_worktree(opened, env, &worktree_path, &worktrees)?;
                 let wt_head = read_head(&wt)?;
                 if wt_head.branch.as_deref() != Some(BRANCH) || wt_head.id.is_none() {
                     return Err(format!(
@@ -259,33 +183,7 @@ impl<'a> TaskStore<'a> {
                 Ok(worktree_path)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(primary_wd) = primary_worktree_path(opened) {
-                    let primary_branch = read_symbolic_head_branch(&opened.common_dir)?;
-                    if primary_branch.as_deref() == Some(BRANCH) {
-                        return Err(format!(
-                            "tasks is checked out at {}; relocate it to {} without resetting it",
-                            primary_wd.display(),
-                            worktree_path.display()
-                        ));
-                    }
-                }
-                for wt in &worktrees {
-                    if let Some(ref reason) = wt.invalid_reason {
-                        return Err(format!(
-                            "inspect invalid worktree {} before bootstrapping tasks: {reason}",
-                            wt.path.display()
-                        ));
-                    }
-                    let wt_open = open_fail_closed(&wt.path, env, &OpenHooks::default())?;
-                    let wt_head = read_head(&wt_open)?;
-                    if wt_head.branch.as_deref() == Some(BRANCH) {
-                        return Err(format!(
-                            "tasks is checked out at {}; relocate it to {} without resetting it",
-                            wt.path.display(),
-                            worktree_path.display()
-                        ));
-                    }
-                }
+                ensure_tasks_not_checked_out_elsewhere(opened, env, &worktree_path, &worktrees)?;
                 ensure_tasks_excluded(&opened.common_dir)?;
                 add_attached_worktree(opened, env, "tasks", &worktree_path, BRANCH)?;
                 Ok(worktree_path)
@@ -410,6 +308,112 @@ impl<'a> TaskStore<'a> {
             r.id.ok_or_else(|| "task checkout is not on the committed tasks branch".to_string())
         }
     }
+}
+
+fn open_registered_tasks_worktree(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    worktree_path: &Path,
+    worktrees: &[crate::worktrees::WorktreeInfo],
+) -> Result<OpenedRepository, String> {
+    let expected_canon =
+        fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
+    let Some(registered_wt) = worktrees.iter().find(|wt| {
+        wt.invalid_reason.is_none()
+            && fs::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone()) == expected_canon
+    }) else {
+        return Err(format!(
+            "expected a registered tasks worktree at {}; restore its tasks branch without resetting it",
+            worktree_path.display()
+        ));
+    };
+    let expected_git_dir = fs::canonicalize(
+        opened
+            .common_dir
+            .join("worktrees")
+            .join(&registered_wt.name),
+    )
+    .map_err(|e| {
+        format!(
+            "inspect invalid worktree {} before bootstrapping tasks: {e}",
+            worktree_path.display()
+        )
+    })?;
+    let wt = open_fail_closed(worktree_path, env, &OpenHooks::default()).map_err(|e| {
+        format!(
+            "inspect invalid worktree {} before bootstrapping tasks: {e}",
+            worktree_path.display()
+        )
+    })?;
+    if wt.common_dir != opened.common_dir {
+        return Err(format!(
+            "task checkout belongs to another repository: {}",
+            worktree_path.display()
+        ));
+    }
+    if wt.git_dir != expected_git_dir {
+        return Err(format!(
+            "inspect invalid worktree {} before bootstrapping tasks: invalid .git link (expected gitdir {})",
+            worktree_path.display(),
+            expected_git_dir.display()
+        ));
+    }
+    Ok(wt)
+}
+
+fn ensure_tasks_not_checked_out_elsewhere(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    worktree_path: &Path,
+    worktrees: &[crate::worktrees::WorktreeInfo],
+) -> Result<(), String> {
+    if let Some(primary_wd) = primary_worktree_path(opened) {
+        let primary_branch = read_symbolic_head_branch(&opened.common_dir)?;
+        if primary_branch.as_deref() == Some(BRANCH) {
+            return Err(format!(
+                "tasks is checked out at {}; relocate it to {} without resetting it",
+                primary_wd.display(),
+                worktree_path.display()
+            ));
+        }
+    }
+    for wt in worktrees {
+        if let Some(ref reason) = wt.invalid_reason {
+            return Err(format!(
+                "inspect invalid worktree {} before bootstrapping tasks: {reason}",
+                wt.path.display()
+            ));
+        }
+        let expected_git_dir = fs::canonicalize(opened.common_dir.join("worktrees").join(&wt.name))
+            .map_err(|e| {
+                format!(
+                    "inspect invalid worktree {} before bootstrapping tasks: {e}",
+                    wt.path.display()
+                )
+            })?;
+        let wt_open = open_fail_closed(&wt.path, env, &OpenHooks::default()).map_err(|e| {
+            format!(
+                "inspect invalid worktree {} before bootstrapping tasks: {e}",
+                wt.path.display()
+            )
+        })?;
+        if wt_open.common_dir != opened.common_dir || wt_open.git_dir != expected_git_dir {
+            return Err(format!(
+                "inspect invalid worktree {} before bootstrapping tasks: invalid .git link (expected gitdir {})",
+                wt.path.display(),
+                expected_git_dir.display()
+            ));
+        }
+        let wt_head = read_head(&wt_open)?;
+        if wt_head.branch.as_deref() == Some(BRANCH) {
+            return Err(format!(
+                "tasks is checked out at {}; relocate it to {} without resetting it",
+                wt.path.display(),
+                worktree_path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn read_config_at(

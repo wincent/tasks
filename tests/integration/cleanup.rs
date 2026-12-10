@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{self, Write};
 use std::path::Path;
 
 use crate::fixtures::{
@@ -1766,4 +1767,270 @@ fn cleanup_refuses_criss_cross_unmerged_branches_in_both_lca_orderings() {
         // Task 2 is still unmerged and must remain intact.
         assert!(branch_exists(&repo_dir, &home, "refs/heads/task/xcl-2"));
     }
+}
+
+struct MutatingAfterFirstLineWriter<F> {
+    buf: Vec<u8>,
+    trigger: String,
+    fired: bool,
+    on_trigger: F,
+}
+
+impl<F: FnMut()> MutatingAfterFirstLineWriter<F> {
+    fn new(trigger: String, on_trigger: F) -> Self {
+        Self {
+            buf: Vec::new(),
+            trigger,
+            fired: false,
+            on_trigger,
+        }
+    }
+
+    fn into_string(self) -> String {
+        String::from_utf8(self.buf).unwrap()
+    }
+}
+
+impl<F: FnMut()> Write for MutatingAfterFirstLineWriter<F> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        if !self.fired && String::from_utf8_lossy(&self.buf).contains(&self.trigger) {
+            self.fired = true;
+            (self.on_trigger)();
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn cleanup_refuses_worktree_whose_git_file_disappears_after_listing() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo_with(&tmp, "CLN", Some("main"), true);
+    fs::write(repo_dir.join(".gitignore"), ".agent-worktrees/\n").unwrap();
+    run_git(&repo_dir, &["add", ".gitignore"]);
+    run_git(&repo_dir, &["commit", "-m", "ignore agent worktrees"]);
+
+    for title in ["First task", "Second task"] {
+        let (code, _, err) = invoke_cli(&repo_dir, &home, &["create", title, "--body", "b"]);
+        assert_eq!(code, 0, "create failed: {err}");
+    }
+
+    let wt_parent = repo_dir.join(".agent-worktrees");
+    fs::create_dir_all(&wt_parent).unwrap();
+    let wt1 = wt_parent.join("a-wt1");
+    let wt2 = wt_parent.join("b-wt2");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "task/cln-1",
+            wt1.to_str().unwrap(),
+            "main",
+        ],
+    );
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "task/cln-2",
+            wt2.to_str().unwrap(),
+            "main",
+        ],
+    );
+
+    // Untracked file inside `wt2` that is ignored by the primary repo's
+    // `.gitignore` (`.agent-worktrees/`). Without post-reopen `git_dir`
+    // verification, removing `wt2/.git` and pointing primary `HEAD` to
+    // `refs/heads/task/cln-2` would cause `clean_merged_worktree` to audit the
+    // clean primary checkout and pass its `git_dir` into `remove_worktree_with_cwd`,
+    // destroying `wt2` and `keep-me.txt`.
+    let keep_file = wt2.join("keep-me.txt");
+    fs::write(&keep_file, "preserve me\n").unwrap();
+    let wt2_gitfile = fs::read(wt2.join(".git")).unwrap();
+
+    let env = clean_env(&home);
+    let sig_env = test_sig_env();
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+    // 1. Preview mode: after `a-wt1` completes, remove `b-wt2/.git` and point
+    //    primary HEAD at `refs/heads/task/cln-2` so `read_head(&wt_open)` still
+    //    matches `entry.head` while `wt_open.git_dir != entry.git_dir`.
+    let mut prev_out =
+        MutatingAfterFirstLineWriter::new(format!("Would remove {}\n", wt1.display()), || {
+            fs::remove_file(wt2.join(".git")).unwrap();
+            fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/task/cln-2\n").unwrap();
+        });
+    run_cleanup(
+        &repo_dir,
+        &opened,
+        &env,
+        "CLN",
+        "task/",
+        None,
+        false,
+        &sig_env,
+        &mut prev_out,
+        Presentation::new(false, None, None, 0),
+    )
+    .unwrap();
+    assert!(prev_out.fired, "expected mutation hook to run after a-wt1");
+    let prev_text = prev_out.into_string();
+    assert!(
+        prev_text.contains(&format!(
+            "Keep {}: task checkout has changed\n",
+            wt2.display()
+        )),
+        "expected preview to reject wt2 after git_dir identity mismatch, got:\n{prev_text}"
+    );
+
+    // 2. Apply mode: restore `wt2/.git` and primary HEAD, then repeat the exact
+    //    mid-cleanup swap and confirm `apply_cleanup` keeps `wt2` and `keep-me.txt`.
+    fs::write(wt2.join(".git"), &wt2_gitfile).unwrap();
+    fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let opened_apply = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let mut apply_out =
+        MutatingAfterFirstLineWriter::new(format!("Removed {}\n", wt1.display()), || {
+            fs::remove_file(wt2.join(".git")).unwrap();
+            fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/task/cln-2\n").unwrap();
+        });
+    apply_cleanup(
+        &repo_dir,
+        &opened_apply,
+        &env,
+        "CLN",
+        "task/",
+        None,
+        &sig_env,
+        &mut apply_out,
+        Presentation::new(false, None, None, 0),
+    )
+    .unwrap();
+    assert!(apply_out.fired, "expected mutation hook to run after a-wt1");
+    let apply_text = apply_out.into_string();
+    assert!(
+        apply_text.contains(&format!(
+            "Keep {}: task checkout has changed\n",
+            wt2.display()
+        )),
+        "expected apply to reject wt2 after git_dir identity mismatch, got:\n{apply_text}"
+    );
+    assert!(wt2.is_dir(), "wt2 directory must be preserved");
+    assert_eq!(
+        fs::read_to_string(&keep_file).unwrap(),
+        "preserve me\n",
+        "untracked file inside wt2 must not be destroyed"
+    );
+}
+
+#[test]
+fn cleanup_refuses_destination_worktree_whose_git_file_disappears_after_listing() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo_with(&tmp, "DST", Some("main"), true);
+    fs::write(repo_dir.join(".gitignore"), ".agent-worktrees/\n").unwrap();
+    run_git(&repo_dir, &["add", ".gitignore"]);
+    run_git(&repo_dir, &["commit", "-m", "ignore agent worktrees"]);
+
+    // Create task 1 targeting `main` and task 2 targeting topic `feat`.
+    let (code, _, err) = invoke_cli(&repo_dir, &home, &["create", "Main task", "--body", "b"]);
+    assert_eq!(code, 0, "create 1 failed: {err}");
+    run_git(&repo_dir, &["branch", "feat", "main"]);
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        &["create", "Topic task", "--topic", "feat", "--body", "b"],
+    );
+    assert_eq!(code, 0, "create 2 failed: {err}");
+
+    let wt_parent = repo_dir.join(".agent-worktrees");
+    fs::create_dir_all(&wt_parent).unwrap();
+    let wt1 = wt_parent.join("a-wt1");
+    let wt2 = wt_parent.join("b-wt2");
+    let dest_wt = wt_parent.join("dest-feat");
+
+    // Make `task/dst-2` a non-ancestor commit whose tree matches `feat` (squash
+    // merge), forcing `check_cleanup_tree_integrated` to re-open `dest_wt`.
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "task/dst-2",
+            wt2.to_str().unwrap(),
+            "feat",
+        ],
+    );
+    fs::write(wt2.join("squash.txt"), "integrated\n").unwrap();
+    run_git(&wt2, &["add", "squash.txt"]);
+    run_git(&wt2, &["commit", "-m", "task 2 change"]);
+
+    run_git(
+        &repo_dir,
+        &["worktree", "add", dest_wt.to_str().unwrap(), "feat"],
+    );
+    fs::write(dest_wt.join("squash.txt"), "integrated\n").unwrap();
+    run_git(&dest_wt, &["add", "squash.txt"]);
+    run_git(&dest_wt, &["commit", "-m", "squash task 2 into feat"]);
+
+    // Fast-forward `main` to `feat` so the primary checkout is clean at `feat`'s
+    // commit, and create `a-wt1` merged into `main`.
+    run_git(&repo_dir, &["merge", "--ff-only", "feat"]);
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "task/dst-1",
+            wt1.to_str().unwrap(),
+            "main",
+        ],
+    );
+
+    let env = clean_env(&home);
+    let sig_env = test_sig_env();
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+    // After `a-wt1` is evaluated in preview, remove `dest_wt/.git` and point
+    // primary `HEAD` at `refs/heads/feat` so `read_head(&dest_open)` still sees
+    // `feat` at `dest_tip` while `dest_open.git_dir != entry.git_dir`.
+    let mut prev_out =
+        MutatingAfterFirstLineWriter::new(format!("Would remove {}\n", wt1.display()), || {
+            fs::remove_file(dest_wt.join(".git")).unwrap();
+            fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/feat\n").unwrap();
+        });
+    run_cleanup(
+        &repo_dir,
+        &opened,
+        &env,
+        "DST",
+        "task/",
+        None,
+        false,
+        &sig_env,
+        &mut prev_out,
+        Presentation::new(false, None, None, 0),
+    )
+    .unwrap();
+    assert!(prev_out.fired, "expected mutation hook to run after a-wt1");
+    let prev_text = prev_out.into_string();
+    assert!(
+        prev_text.contains(&format!(
+            "Keep {}: local feat changed during cleanup\n",
+            wt2.display()
+        )),
+        "expected wt2 to fail closed when dest_wt git_dir identity changes, got:\n{prev_text}"
+    );
+    assert!(
+        prev_text.contains("Keep branch task/dst-2: local feat changed during cleanup\n"),
+        "expected task/dst-2 branch to fail closed when dest_wt git_dir identity changes, got:\n{prev_text}"
+    );
 }

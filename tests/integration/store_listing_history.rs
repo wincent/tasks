@@ -1047,3 +1047,106 @@ fn open_rejects_tasks_branch_sharing_history_with_main() {
         "expected orphan history rejection, got: {err}"
     );
 }
+
+#[test]
+fn open_and_ensure_checkout_reject_nested_tasks_worktree_missing_git_file() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "BST");
+    let tasks_wt = repo.join("tasks");
+    assert!(tasks_wt.join(".git").is_file());
+
+    // Removing `tasks/.git` leaves the directory and `.git/worktrees/tasks`
+    // registration intact; upward discovery from `tasks/` then opens the
+    // primary repository instead of the linked worktree admin dir.
+    fs::remove_file(tasks_wt.join(".git")).unwrap();
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+
+    let open_err = TaskStore::open(&opened, &env)
+        .err()
+        .expect("TaskStore::open must fail when tasks/.git is missing");
+    assert!(
+        open_err.contains("inspect invalid worktree")
+            && open_err.contains(&tasks_wt.display().to_string())
+            && open_err.contains("invalid .git link"),
+        "expected invalid worktree error from TaskStore::open, got: {open_err}"
+    );
+
+    let ensure_err = TaskStore::ensure_checkout(&opened, &env)
+        .expect_err("TaskStore::ensure_checkout must fail when tasks/.git is missing");
+    assert!(
+        ensure_err.contains("inspect invalid worktree")
+            && ensure_err.contains(&tasks_wt.display().to_string())
+            && ensure_err.contains("invalid .git link"),
+        "expected invalid worktree error from TaskStore::ensure_checkout, got: {ensure_err}"
+    );
+
+    // Even if the primary repository HEAD also points at `refs/heads/tasks`,
+    // `git_dir` identity verification must still reject the broken `tasks/`
+    // checkout rather than silently accepting the primary checkout.
+    fs::write(repo.join(".git/HEAD"), format!("ref: {BRANCH}\n")).unwrap();
+    let opened_tasks_head = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let open_err = TaskStore::open(&opened_tasks_head, &env)
+        .err()
+        .expect("TaskStore::open must reject mismatched git_dir even when primary HEAD is tasks");
+    assert!(
+        open_err.contains("inspect invalid worktree") && open_err.contains("invalid .git link"),
+        "expected invalid worktree error from TaskStore::open, got: {open_err}"
+    );
+    let ensure_err = TaskStore::ensure_checkout(&opened_tasks_head, &env).expect_err(
+        "TaskStore::ensure_checkout must reject mismatched git_dir even when primary HEAD is tasks",
+    );
+    assert!(
+        ensure_err.contains("inspect invalid worktree") && ensure_err.contains("invalid .git link"),
+        "expected invalid worktree error from TaskStore::ensure_checkout, got: {ensure_err}"
+    );
+}
+
+#[test]
+fn open_and_ensure_checkout_reject_nested_worktree_missing_git_file_when_tasks_absent() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo_with(&tmp, "BST", None, false);
+    let tasks_wt = repo.join("tasks");
+    assert!(!tasks_wt.exists());
+
+    let broken_wt = repo.join(".agent-worktrees").join("broken-nested");
+    fs::create_dir_all(broken_wt.parent().unwrap()).unwrap();
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            broken_wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::remove_file(broken_wt.join(".git")).unwrap();
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+
+    let open_err = TaskStore::open(&opened, &env)
+        .err()
+        .expect("TaskStore::open must fail closed on nested worktree missing .git");
+    assert!(
+        open_err.contains("inspect invalid worktree")
+            && open_err.contains(&broken_wt.display().to_string())
+            && open_err.contains("invalid .git link"),
+        "expected invalid worktree error from TaskStore::open, got: {open_err}"
+    );
+
+    let ensure_err = TaskStore::ensure_checkout(&opened, &env)
+        .expect_err("TaskStore::ensure_checkout must fail closed on nested worktree missing .git");
+    assert!(
+        ensure_err.contains("inspect invalid worktree")
+            && ensure_err.contains(&broken_wt.display().to_string())
+            && ensure_err.contains("invalid .git link"),
+        "expected invalid worktree error from TaskStore::ensure_checkout, got: {ensure_err}"
+    );
+    assert!(
+        !tasks_wt.exists(),
+        "ensure_checkout must not create tasks/ when a registered worktree is invalid"
+    );
+}
