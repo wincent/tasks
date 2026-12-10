@@ -1,6 +1,6 @@
 # TASKS-436: Verify linked worktree git_dir identity in find_destination_checkout_once
 
-Status: active
+Status: merged
 
 ## Description
 
