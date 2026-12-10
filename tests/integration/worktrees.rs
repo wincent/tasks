@@ -2823,3 +2823,140 @@ fn materialized_worktree_populates_index_stats_and_preserves_racy_git_protection
         "expected clean core.symlinks=false worktree status, got: {clean_nosym:?}"
     );
 }
+
+#[test]
+fn add_worktree_rejects_symlinked_and_non_directory_common_worktrees_dir() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    let tip = commit_files(&repo_dir, &[("hello.txt", "hello\n")], "init");
+    run_git(&repo_dir, &["branch", "wt-branch"]);
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let worktrees_dir = opened.common_dir.join("worktrees");
+    assert!(!worktrees_dir.exists());
+
+    let outside = tmp.path().join("outside-worktrees");
+    fs::create_dir(&outside).unwrap();
+    let good_sig = ActorSignature {
+        name: "Actor".into(),
+        email: "a@example.invalid".into(),
+        unix_seconds: 1700000000,
+        offset_minutes: 0,
+    };
+
+    for kind in ["symlink-dir", "dangling-symlink", "regular-file"] {
+        match kind {
+            "symlink-dir" => symlink(&outside, &worktrees_dir).unwrap(),
+            "dangling-symlink" => {
+                symlink(tmp.path().join("nonexistent-target"), &worktrees_dir).unwrap()
+            }
+            "regular-file" => fs::write(&worktrees_dir, b"not-a-dir").unwrap(),
+            _ => unreachable!(),
+        }
+
+        let before = snapshot_tree(&[&repo_dir]);
+
+        // 1. add_detached_worktree_with_committer must refuse BEFORE invoking prepare_parent
+        //    or creating abs_dest, and must never write admin files into `outside`.
+        let mut prepared = false;
+        let detached_dest = tmp.path().join(format!("parent-{kind}/detached"));
+        let mut prep = || -> Result<(), String> {
+            prepared = true;
+            fs::create_dir_all(detached_dest.parent().unwrap()).map_err(|e| e.to_string())
+        };
+        let detached_err = add_detached_worktree_with_committer(
+            &opened,
+            &env,
+            "wt-detached",
+            &detached_dest,
+            tip,
+            &good_sig,
+            Some(&mut prep),
+        )
+        .unwrap_err();
+        assert!(
+            detached_err.contains("not a real directory"),
+            "{kind}: expected detached refusal, got: {detached_err}"
+        );
+        assert!(
+            !prepared,
+            "{kind}: prepare_parent must not run when <common_dir>/worktrees is invalid"
+        );
+        assert!(
+            !detached_dest.exists() && !detached_dest.parent().unwrap().exists(),
+            "{kind}: detached destination or parent must not be created"
+        );
+        assert!(
+            fs::read_dir(&outside).unwrap().next().is_none(),
+            "{kind}: outside symlink target must remain untouched after detached refusal"
+        );
+        assert_eq!(
+            before,
+            snapshot_tree(&[&repo_dir]),
+            "{kind}: detached refusal must not mutate repo"
+        );
+
+        // 2. add_attached_worktree must also refuse BEFORE creating abs_dest or writing outside.
+        let attached_dest = tmp.path().join(format!("attached-{kind}"));
+        let attached_err = add_attached_worktree(
+            &opened,
+            &env,
+            "wt-attached",
+            &attached_dest,
+            "refs/heads/wt-branch",
+        )
+        .unwrap_err();
+        assert!(
+            attached_err.contains("not a real directory"),
+            "{kind}: expected attached refusal, got: {attached_err}"
+        );
+        assert!(
+            !attached_dest.exists(),
+            "{kind}: attached destination must not be created"
+        );
+        assert!(
+            fs::read_dir(&outside).unwrap().next().is_none(),
+            "{kind}: outside symlink target must remain untouched after attached refusal"
+        );
+        assert_eq!(
+            before,
+            snapshot_tree(&[&repo_dir]),
+            "{kind}: attached refusal must not mutate repo"
+        );
+
+        fs::remove_file(&worktrees_dir).unwrap();
+    }
+
+    // 3. Race/mutation during prepare_parent: if <common_dir>/worktrees is absent at admission
+    //    and replaced by a symlink before directory creation, ensure_worktrees_parent_dir still
+    //    rejects it before creating abs_dest or writing any admin files outside <common_dir>.
+    let race_dest = tmp.path().join("race-parent/detached");
+    let mut race_prep = || -> Result<(), String> {
+        fs::create_dir_all(race_dest.parent().unwrap()).map_err(|e| e.to_string())?;
+        symlink(&outside, &worktrees_dir).map_err(|e| e.to_string())
+    };
+    let race_err = add_detached_worktree_with_committer(
+        &opened,
+        &env,
+        "wt-race",
+        &race_dest,
+        tip,
+        &good_sig,
+        Some(&mut race_prep),
+    )
+    .unwrap_err();
+    assert!(
+        race_err.contains("not a real directory"),
+        "expected race symlink refusal, got: {race_err}"
+    );
+    assert!(
+        !race_dest.exists(),
+        "race symlink refusal must fail before creating abs_dest"
+    );
+    assert!(
+        fs::read_dir(&outside).unwrap().next().is_none(),
+        "outside symlink target must remain empty on race symlink refusal"
+    );
+}
