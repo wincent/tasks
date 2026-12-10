@@ -1,6 +1,6 @@
 # TASKS-410: Harden open_fail_closed upward discovery against FIFOs and verify post-open work_dir identity
 
-Status: open
+Status: active
 
 ## Description
 
