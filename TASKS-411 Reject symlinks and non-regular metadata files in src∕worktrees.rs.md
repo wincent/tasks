@@ -1,6 +1,6 @@
 # TASKS-411: Reject symlinks and non-regular metadata files in src/worktrees.rs
 
-Status: active
+Status: merged
 
 ## Description
 
