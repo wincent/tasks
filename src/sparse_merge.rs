@@ -27,6 +27,7 @@ use crate::worktrees::{configured_external_filters, safe_filter_options_from_rec
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SparseMergeError {
     Conflict,
+    MultipleMergeBases,
     ExternalMergeDriver { path: String, driver: String },
     ExternalFilter { path: String, driver: String },
     StagedConflict(String),
@@ -38,6 +39,9 @@ impl std::fmt::Display for SparseMergeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SparseMergeError::Conflict => f.write_str("merge conflicts"),
+            SparseMergeError::MultipleMergeBases => {
+                f.write_str("cannot merge commits with multiple merge bases (criss-cross history)")
+            }
             SparseMergeError::ExternalMergeDriver { path, driver } => write!(
                 f,
                 "path '{path}' requires external merge driver '{driver}'; tasktool does not execute external drivers (no text fallback)"
@@ -275,17 +279,18 @@ pub fn merge_clean_into_index(
     let mut mem_repo = opened.repo.clone();
     mem_repo.objects.enable_object_memory();
 
-    let base_tree_id = match mem_repo.merge_base(our_commit_id, their_commit_id) {
-        Ok(Some(base)) => mem_repo
+    let bases = mem_repo
+        .merge_bases_many(our_commit_id, &[their_commit_id])
+        .map_err(|e| SparseMergeError::Other(format!("resolve merge base: {e}")))?;
+    let base_tree_id = match bases.as_slice() {
+        [] => gix::ObjectId::empty_tree(mem_repo.object_hash()),
+        [base] => mem_repo
             .find_commit(base.detach())
             .map_err(|e| SparseMergeError::Other(format!("read merge base: {e}")))?
             .tree_id()
             .map_err(|e| SparseMergeError::Other(format!("read merge base tree: {e}")))?
             .detach(),
-        Ok(None) => gix::ObjectId::empty_tree(mem_repo.object_hash()),
-        Err(e) => {
-            return Err(SparseMergeError::Other(format!("resolve merge base: {e}")));
-        }
+        _ => return Err(SparseMergeError::MultipleMergeBases),
     };
 
     // 1. Preflight external merge drivers on every 3-way touched path (including

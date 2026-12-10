@@ -3,7 +3,7 @@ use std::path::Path;
 
 use crate::fixtures::{
     CliOpts, PtyRunConfig, clean_env, init_tasks_repo_with, invoke_cli, invoke_cli_with, run_git,
-    run_tasks_stdout_pty, test_sig_env,
+    run_git_env, run_tasks_stdout_pty, test_sig_env,
 };
 
 use gix::objs::tree::EntryKind;
@@ -1560,4 +1560,210 @@ fn cleanup_blocks_intent_to_add_and_nested_uppercase_dot_git_in_preview_and_appl
     );
     assert!(branch_exists(&repo_dir, &home, "refs/heads/task/ita-1"));
     assert!(branch_exists(&repo_dir, &home, "refs/heads/task/ita-2"));
+}
+
+#[test]
+fn cleanup_refuses_criss_cross_unmerged_branches_in_both_lca_orderings() {
+    let build_criss_cross = |repo_dir: &Path,
+                             dest_branch: &str,
+                             task_branch: &str,
+                             main_lca_newer: bool|
+     -> (gix::ObjectId, gix::ObjectId, gix::ObjectId, gix::ObjectId) {
+        let commit_at = |tree: &str, parents: &[&str], msg: &str, ts: &str| -> gix::ObjectId {
+            let mut args = vec!["commit-tree", tree];
+            for p in parents {
+                args.push("-p");
+                args.push(p);
+            }
+            args.push("-m");
+            args.push(msg);
+            let hex = run_git_env(
+                repo_dir,
+                &args,
+                &[("GIT_AUTHOR_DATE", ts), ("GIT_COMMITTER_DATE", ts)],
+            );
+            gix::ObjectId::from_hex(hex.trim().as_bytes()).unwrap()
+        };
+        let write_tree_for = |content: &str| -> String {
+            fs::write(repo_dir.join("conflict.txt"), content).unwrap();
+            run_git(repo_dir, &["add", "conflict.txt"]);
+            run_git(repo_dir, &["write-tree"]).trim().to_owned()
+        };
+
+        let base_tree = write_tree_for("base\n");
+        let root = commit_at(&base_tree, &[], "root", "1700000000 +0000");
+
+        let main_tree = write_tree_for("dest-side\n");
+        let task_tree = write_tree_for("task-side\n");
+        let (dest_ts, task_ts) = if main_lca_newer {
+            ("1700000200 +0000", "1700000100 +0000")
+        } else {
+            ("1700000100 +0000", "1700000200 +0000")
+        };
+        let root_hex = root.to_string();
+        let b_dest = commit_at(&main_tree, &[&root_hex], "b_dest", dest_ts);
+        let b_task = commit_at(&task_tree, &[&root_hex], "b_task", task_ts);
+
+        let b_dest_hex = b_dest.to_string();
+        let b_task_hex = b_task.to_string();
+        let m_dest = commit_at(
+            &main_tree,
+            &[&b_dest_hex, &b_task_hex],
+            "m_dest",
+            "1700000300 +0000",
+        );
+        let m_task = commit_at(
+            &task_tree,
+            &[&b_task_hex, &b_dest_hex],
+            "m_task",
+            "1700000400 +0000",
+        );
+
+        run_git(
+            repo_dir,
+            &[
+                "update-ref",
+                &format!("refs/heads/{dest_branch}"),
+                &m_dest.to_string(),
+            ],
+        );
+        run_git(
+            repo_dir,
+            &[
+                "update-ref",
+                &format!("refs/heads/{task_branch}"),
+                &m_task.to_string(),
+            ],
+        );
+        (b_dest, b_task, m_dest, m_task)
+    };
+
+    for main_lca_newer in [true, false] {
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, home) = init_tasks_repo_with(&tmp, "XCL", Some("main"), true);
+        let wt_base = fs::canonicalize(tmp.path()).unwrap();
+
+        // Task 1 targets checked-out `main` (with a linked worktree).
+        let (code, _, err) = invoke_cli(
+            &repo_dir,
+            &home,
+            &["create", "Checked-out dest", "--body", "b"],
+        );
+        assert_eq!(code, 0, "create 1 failed: {err}");
+
+        // Task 2 targets unchecked-out topic `feat` (branch only).
+        run_git(&repo_dir, &["branch", "feat", "main"]);
+        let (code, _, err) = invoke_cli(
+            &repo_dir,
+            &home,
+            &[
+                "create",
+                "Unchecked-out dest",
+                "--topic",
+                "feat",
+                "--body",
+                "b",
+            ],
+        );
+        assert_eq!(code, 0, "create 2 failed: {err}");
+
+        let (b_main, b_task1, m_main, m_task1) =
+            build_criss_cross(&repo_dir, "main", "task/xcl-1", main_lca_newer);
+        let (_, _, m_feat, m_task2) =
+            build_criss_cross(&repo_dir, "feat", "task/xcl-2", main_lca_newer);
+        run_git(&repo_dir, &["checkout", "main"]);
+        run_git(&repo_dir, &["reset", "--hard", &m_main.to_string()]);
+
+        let wt1 = wt_base.join("wt-xcl-1");
+        run_git(
+            &repo_dir,
+            &["worktree", "add", wt1.to_str().unwrap(), "task/xcl-1"],
+        );
+
+        // Verify both LCAs exist and single `merge_base` flips across orderings.
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let bases1: Vec<_> = opened
+            .repo
+            .merge_bases_many(m_main, &[m_task1])
+            .unwrap()
+            .into_iter()
+            .map(|id| id.detach())
+            .collect();
+        assert_eq!(bases1.len(), 2);
+        assert_eq!(
+            opened
+                .repo
+                .merge_base(m_main, m_task1)
+                .unwrap()
+                .unwrap()
+                .detach(),
+            if main_lca_newer { b_main } else { b_task1 }
+        );
+        assert_eq!(
+            opened
+                .repo
+                .merge_bases_many(m_feat, &[m_task2])
+                .unwrap()
+                .len(),
+            2
+        );
+        drop(opened);
+
+        // Both preview and `--apply` must keep the worktree and both unmerged branches!
+        let (code, prev, prev_err) = invoke_cli(&repo_dir, &home, &["cleanup"]);
+        assert_eq!(code, 0, "preview err={prev_err}");
+        for want in [
+            format!(
+                "Keep {}: cannot simulate cleanup merge with multiple merge bases\n",
+                wt1.display()
+            ),
+            "Keep branch task/xcl-1: cannot simulate cleanup merge with multiple merge bases\n"
+                .to_string(),
+            "Keep branch task/xcl-2: cannot simulate cleanup merge with multiple merge bases\n"
+                .to_string(),
+        ] {
+            assert!(
+                prev.contains(&want),
+                "main_lca_newer={main_lca_newer} missing {want:?} in preview:\n{prev}"
+            );
+        }
+
+        let (code, apply, apply_err) = invoke_cli(&repo_dir, &home, &["cleanup", "--apply"]);
+        assert_eq!(code, 0, "apply err={apply_err}");
+        assert_eq!(apply, prev);
+        assert!(
+            wt1.exists(),
+            "unmerged criss-cross worktree must not be deleted (main_lca_newer={main_lca_newer})"
+        );
+        assert!(
+            branch_exists(&repo_dir, &home, "refs/heads/task/xcl-1"),
+            "unmerged criss-cross branch task/xcl-1 must not be deleted (main_lca_newer={main_lca_newer})"
+        );
+        assert!(
+            branch_exists(&repo_dir, &home, "refs/heads/task/xcl-2"),
+            "unmerged criss-cross branch task/xcl-2 must not be deleted (main_lca_newer={main_lca_newer})"
+        );
+
+        // Once task/xcl-1 is actually merged into main (so it is a true ancestor),
+        // cleanup --apply removes its worktree and branch cleanly.
+        run_git(
+            &repo_dir,
+            &["merge", "-s", "ours", "--no-edit", "task/xcl-1"],
+        );
+        let (code, after_merge, err) = invoke_cli(&repo_dir, &home, &["cleanup", "1", "--apply"]);
+        assert_eq!(code, 0, "err={err}");
+        assert!(
+            after_merge.contains(&format!("Removed {}\n", wt1.display())),
+            "got:\n{after_merge}"
+        );
+        assert!(
+            after_merge.contains("Removed branch task/xcl-1\n"),
+            "got:\n{after_merge}"
+        );
+        assert!(!wt1.exists());
+        assert!(!branch_exists(&repo_dir, &home, "refs/heads/task/xcl-1"));
+        // Task 2 is still unmerged and must remain intact.
+        assert!(branch_exists(&repo_dir, &home, "refs/heads/task/xcl-2"));
+    }
 }
