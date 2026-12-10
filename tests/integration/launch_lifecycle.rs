@@ -968,6 +968,7 @@ fn run_cli_rejects_numeric_ready_fd_and_accepts_owned_file() {
                 env: clean_env(env.tmp.path()),
                 sig_env: test_sig_env(),
                 xdg_config_home: Some(env.xdg_dir.clone()),
+                pi_coding_agent_dir: None,
                 stdin_is_tty: false,
                 stdout_is_tty: false,
                 stderr_is_tty: false,

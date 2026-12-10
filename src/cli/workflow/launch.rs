@@ -295,6 +295,7 @@ pub fn launch_pi_with_status(
     custom_worktree: Option<&Path>,
     no_merge: bool,
     sig_env: &SignatureEnv,
+    pi_coding_agent_dir: Option<&Path>,
     out: &mut dyn Write,
     err: &mut dyn Write,
     out_pres: Presentation,
@@ -313,6 +314,7 @@ pub fn launch_pi_with_status(
         custom_worktree,
         no_merge,
         sig_env,
+        pi_coding_agent_dir,
         out,
         err,
         out_pres,
@@ -335,6 +337,7 @@ pub fn launch_pi_with_detached(
     custom_worktree: Option<&Path>,
     no_merge: bool,
     sig_env: &SignatureEnv,
+    pi_coding_agent_dir: Option<&Path>,
     out: &mut dyn Write,
     err: &mut dyn Write,
     out_pres: Presentation,
@@ -507,6 +510,7 @@ pub fn launch_pi_with_detached(
         &branch,
         number,
         env.home.as_deref(),
+        pi_coding_agent_dir,
     )?;
     let mut run_lock = StateLock::try_exclusive(&run_lock_path(&state_dir, number))
         .map_err(|e| WorkflowError::Message(e.to_string()))?;

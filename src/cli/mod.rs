@@ -70,6 +70,7 @@ pub struct CliContext<'a> {
     pub env: DiscoveryEnv,
     pub sig_env: SignatureEnv,
     pub xdg_config_home: Option<PathBuf>,
+    pub pi_coding_agent_dir: Option<PathBuf>,
     pub stdin_is_tty: bool,
     pub stdout_is_tty: bool,
     pub stderr_is_tty: bool,
@@ -112,6 +113,7 @@ impl<'a> CliContext<'a> {
             fallback_unix_secs: now_unix_secs(),
         };
         let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        let pi_coding_agent_dir = std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from);
         let tmux = std::env::var("TMUX").ok();
         let term = std::env::var("TERM").ok();
         let no_color = std::env::var_os("NO_COLOR").map(|v| v.to_string_lossy().into_owned());
@@ -131,6 +133,7 @@ impl<'a> CliContext<'a> {
             env,
             sig_env,
             xdg_config_home,
+            pi_coding_agent_dir,
             stdin_is_tty,
             stdout_is_tty,
             stderr_is_tty,
@@ -2409,6 +2412,7 @@ fn cmd_pi_or_run(
             custom_wt.as_deref(),
             no_merge,
             &ctx.sig_env,
+            ctx.pi_coding_agent_dir.as_deref(),
             ctx.stdout,
             ctx.stderr,
             out_pres,
@@ -2506,6 +2510,7 @@ fn cmd_go(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
         None,
         false,
         &ctx.sig_env,
+        ctx.pi_coding_agent_dir.as_deref(),
         ctx.stdout,
         ctx.stderr,
         out_pres,
@@ -2582,6 +2587,7 @@ fn cmd_run_detached(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), C
         custom_wt.as_deref(),
         args.flag("--no-merge"),
         &ctx.sig_env,
+        ctx.pi_coding_agent_dir.as_deref(),
     )
     .map_err(CommandError::from)
 }
