@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use crate::discovery::{
     DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed, parse_git_bool,
@@ -19,7 +20,8 @@ use crate::signing::{parse_signing_policy, sign_payload, verify_merge_signature}
 use crate::sparse_merge::{SparseMergeError, merge_clean_into_index, sparse_checkout_trees};
 use crate::state::{LockError, StateLock, atomic_write, repo_state_dir};
 use crate::store::{
-    BRANCH as STORE_BRANCH, Task, TaskStore, archive_bucket, format_id, resolve_task_destination,
+    BRANCH as STORE_BRANCH, Task, TaskStore, archive_bucket, format_id, metadata_lock_path,
+    resolve_task_destination,
 };
 use crate::terminal::{self, Presentation};
 use crate::transactions::{
@@ -253,6 +255,8 @@ impl From<String> for PublishMergeError {
 
 const MAX_DEST_RETRIES: usize = 32;
 const MAX_METADATA_RETRIES: usize = 16;
+const STORE_REF_LOCK_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
+const STORE_REF_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TaskMetadataFingerprint {
@@ -618,6 +622,7 @@ fn publish_merge(
     let id = task.id();
     let dest_ref = format!("refs/heads/{topic}");
     let merge_lock_path = state_dir.join("merge.lock");
+    let meta_lock_path = metadata_lock_path(&opened.common_dir);
     let mut dest_tip = initial_dest_tip;
     let mut pinned_metadata_head = initial_metadata_head;
     let mut published_dest: Option<OpenedRepository> = None;
@@ -791,11 +796,22 @@ fn publish_merge(
             continue;
         }
 
+        // Coordinate the brief, hook-free Phase 2 publication section with
+        // `metadata_lock_path` (always acquired AFTER `merge.lock` so lock
+        // order is strictly `task_lock` -> `checkout_use_lock` -> `merge.lock`
+        // -> `metadata_lock` -> ref locks, and neither lock is ever held
+        // across external Git hooks per ADR-0009).
+        let metadata_lock =
+            StateLock::acquire_with_timeout(&meta_lock_path, Duration::from_secs(30))
+                .map_err(|e| PublishMergeError::Other(e.to_string()))?;
+
         // Pin pre-hook `metadata_head` directly in `RefTransaction::prepare`
         // without re-snapshotting `refs/heads/tasks` after hooks (ADR-0009).
         let mut tx_opt = None;
         let mut retry_dest = false;
-        for meta_attempt in 0..=MAX_METADATA_RETRIES {
+        let mut meta_attempt = 0usize;
+        let lock_deadline = Instant::now() + STORE_REF_LOCK_RETRY_TIMEOUT;
+        loop {
             let mut expected = BTreeMap::new();
             expected.insert(dest_ref.clone(), Some(dest_tip));
             expected.insert(source_branch.to_owned(), Some(source_tip));
@@ -817,9 +833,10 @@ fn publish_merge(
                     break;
                 }
                 Err(ref tx_err @ RefTxError::Changed { ref name, .. }) if name == STORE_BRANCH => {
-                    if meta_attempt == MAX_METADATA_RETRIES {
+                    if meta_attempt >= MAX_METADATA_RETRIES {
                         return Err(PublishMergeError::StaleMetadata(tx_err.to_string()));
                     }
+                    meta_attempt += 1;
                     let next_head = verify_metadata_still_unchanged(
                         opened,
                         &store.config.prefix,
@@ -834,6 +851,15 @@ fn publish_merge(
                     pinned_metadata_head = next_head;
                     store.head_id = next_head;
                 }
+                Err(ref tx_err @ RefTxError::Locked { ref name, .. }) if name == STORE_BRANCH => {
+                    // An external Git process not coordinating on `metadata_lock_path`
+                    // may transiently hold `refs/heads/tasks.lock`. Retry briefly
+                    // before failing so transient external updates settle cleanly.
+                    if Instant::now() >= lock_deadline {
+                        return Err(PublishMergeError::Other(tx_err.to_string()));
+                    }
+                    std::thread::sleep(STORE_REF_LOCK_RETRY_INTERVAL);
+                }
                 Err(tx_err) => {
                     return Err(PublishMergeError::Other(tx_err.to_string()));
                 }
@@ -841,6 +867,7 @@ fn publish_merge(
         }
 
         if retry_dest {
+            drop(metadata_lock);
             drop(merge_lock);
             if dest_attempt == MAX_DEST_RETRIES {
                 return Err(PublishMergeError::Other(format!(
@@ -930,7 +957,9 @@ fn publish_merge(
             ))
         })?;
 
-        // Drop `merge.lock` BEFORE invoking external `post-merge` hook (ADR-0009).
+        // Drop `metadata_lock` and `merge.lock` BEFORE invoking external
+        // `post-merge` hook (ADR-0009).
+        drop(metadata_lock);
         drop(merge_lock);
         published_dest = current_dest;
         break;
@@ -986,6 +1015,9 @@ fn auto_remove_merged_checkout(
     })?;
     let merge_lock_path = state_dir.join("merge.lock");
     let _merge_lock = StateLock::try_exclusive(&merge_lock_path).map_err(|e| e.to_string())?;
+    let meta_lock_path = metadata_lock_path(&opened.common_dir);
+    let _metadata_lock = StateLock::acquire_with_timeout(&meta_lock_path, Duration::from_secs(30))
+        .map_err(|e| e.to_string())?;
 
     // Open fresh metadata and pin source branch, destination ref, and
     // `refs/heads/tasks` during verification and removal (matching `cleanup`).

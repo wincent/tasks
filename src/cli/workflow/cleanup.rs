@@ -16,7 +16,7 @@ use crate::state::{
     validate_existing_state_dir,
 };
 use crate::store::{
-    BRANCH as STORE_BRANCH, TaskStore, format_id, resolve_task_destination,
+    BRANCH as STORE_BRANCH, TaskStore, format_id, metadata_lock_path, resolve_task_destination,
     validate_destination_name,
 };
 use crate::terminal::Presentation;
@@ -821,6 +821,8 @@ fn clean_merged_worktree(
     })?;
     let _merge_lock =
         StateLock::try_exclusive(&state_dir.join("merge.lock")).map_err(|e| e.to_string())?;
+    let _metadata_lock = StateLock::try_exclusive(&metadata_lock_path(&opened.common_dir))
+        .map_err(|e| e.to_string())?;
     let dest_ref = format!("refs/heads/{}", selected.destination);
     let mut expected = BTreeMap::new();
     expected.insert(branch.clone(), Some(head_id));
@@ -877,6 +879,8 @@ fn clean_merged_branch(
 
     // Keep the merge check and the metadata that selected its destination
     // valid through deletion (ADR-0009).
+    let _metadata_lock = StateLock::try_exclusive(&metadata_lock_path(&opened.common_dir))
+        .map_err(|e| e.to_string())?;
     let dest_ref = format!("refs/heads/{}", selected.destination);
     let mut expected = BTreeMap::new();
     expected.insert(name.to_owned(), Some(ref_id));

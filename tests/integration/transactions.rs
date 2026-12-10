@@ -129,23 +129,39 @@ fn ref_transaction_prepared_lock_continuity_and_abort() {
     );
     let lock_ino = fs::symlink_metadata(&topic_lock).unwrap().ino();
 
-    // Concurrent prepare on target_ref and lock_refs on guard ref must both fail immediately.
+    // Concurrent prepare on target_ref and lock_refs on guard ref must both fail immediately
+    // with `RefTxError::Locked` identifying the contended ref.
     let mut topic_only = BTreeMap::new();
     topic_only.insert("refs/heads/topic".to_string(), Some(c1));
+    let target_err = RefTransaction::prepare(
+        &opened,
+        Some("refs/heads/topic"),
+        Some(c2),
+        &topic_only,
+        Some(actor.clone()),
+        "race",
+    )
+    .err()
+    .unwrap();
     assert!(
-        RefTransaction::prepare(
-            &opened,
-            Some("refs/heads/topic"),
-            Some(c2),
-            &topic_only,
-            Some(actor.clone()),
-            "race"
-        )
-        .is_err()
+        matches!(
+            &target_err,
+            RefTxError::Locked { name, .. } if name == "refs/heads/topic"
+        ),
+        "expected RefTxError::Locked for target_ref, got: {target_err:?}"
     );
     let mut main_only = BTreeMap::new();
     main_only.insert("refs/heads/main".to_string(), Some(c2));
-    assert!(RefTransaction::lock_refs(&opened, &main_only).is_err());
+    let guard_err = RefTransaction::lock_refs(&opened, &main_only)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            &guard_err,
+            RefTxError::Locked { name, .. } if name == "refs/heads/main"
+        ),
+        "expected RefTxError::Locked for guard ref, got: {guard_err:?}"
+    );
 
     tx.commit().unwrap();
     assert!(!topic_lock.exists());
