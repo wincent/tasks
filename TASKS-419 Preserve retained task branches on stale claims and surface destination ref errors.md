@@ -1,6 +1,6 @@
 # TASKS-419: Preserve retained task branches on stale claims and surface destination ref errors
 
-Status: open
+Status: active
 
 ## Description
 
