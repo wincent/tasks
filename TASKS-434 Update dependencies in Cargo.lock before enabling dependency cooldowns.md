@@ -1,6 +1,6 @@
 # TASKS-434: Update dependencies in Cargo.lock before enabling dependency cooldowns
 
-Status: open
+Status: active
 
 ## Description
 
