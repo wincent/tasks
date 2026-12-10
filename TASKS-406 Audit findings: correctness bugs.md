@@ -1,6 +1,6 @@
 # TASKS-406: Audit findings: correctness bugs
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -59,3 +59,18 @@ Full read-only audit of production code in `src/` and `build.rs` identified 3 hi
 9. **`resolve_or_create_destination` collapses ref casing-mismatch and read errors into "does not exist" / "missing" messages** (`src/cli/workflow/worktrees.rs:165-179`)
    - **Rationale**: Line 166 uses `if let Ok(found) = reference_exact(opened, &dest_ref)` and discards `Err(e)`. On case-insensitive filesystems (APFS) when a differing-case branch exists (e.g., `refs/heads/Feature` for `Topic: feature`), `reference_exact` returns `Err("reference casing mismatch ...")`. Unlike `resolve_destination_tip` (`src/cli/workflow/merge.rs:116-128`) and `resolve_destination_tip_uncached` (`src/cli/workflow/cleanup.rs:508-520`), which distinguish casing mismatches and I/O errors from missing branches, `resolve_or_create_destination` treats any `Err` as absent and either reports a misleading "does not exist"/"is missing" error or falls through to acquire `merge.lock` before failing in `RefTransaction::prepare`.
    - **Recommended fix**: Match `reference_exact` errors explicitly as in `merge.rs:116-128` and `cleanup.rs:508-520`, surfacing casing mismatches and non-NotFound errors immediately instead of treating them as missing branches.
+
+## Closed (2026-12-10T11:47:28Z)
+
+Split all findings into focused implementation tasks:
+
+- `TASKS-412`: Detect IntentToAdd files and match .git case-insensitively in src/inspect.rs (Finding 1, grouped with `TASKS-405` Finding 4)
+- `TASKS-413`: Handle multiple merge bases safely for criss-cross merges (Finding 2)
+- `TASKS-414`: Pin pre-hook metadata_head and stop holding merge.lock across Git hooks (Finding 3)
+- `TASKS-417`: Pre-scan remote.*.url across scopes for hasconfig:remote.*.url: includes (Finding 4)
+- `TASKS-418`: Fail closed on ticket read errors and check working_topics in auto_remove_merged_checkout (Finding 5)
+- `TASKS-419`: Preserve retained task branches on stale claims and surface destination ref errors (Findings 6 and 9)
+- `TASKS-420`: Ensure ADR-0010 fsync and directory-sync durability in tasks worktree mirroring and linked worktree admin files (Finding 7)
+- `TASKS-421`: Parse SSH commit verification timestamps from raw committer header bytes (Finding 8)
+
+Rejected/deferred: None.
