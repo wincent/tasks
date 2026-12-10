@@ -1,6 +1,6 @@
 # TASKS-407: Audit findings: test suite quality
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -56,3 +56,19 @@ ADR-0014 `unsafe` boundaries are compliant (`#![deny(unsafe_code)]` on `src/lib.
 8. **Overlapping assertions between `tests/integration/` and `src/` unit tests** (`tests/integration/state_locking.rs:14-149`, `tests/integration/output.rs:46-163`, `tests/integration/signing.rs:215`)
    - **Rationale**: `state_locking.rs:14-149` re-verifies low-level `repo_state_dir`, `0o700` creation, symlink/file rejection, `task_lock_path`, and `task_lock_busy_error` invariants already unit-tested in `src/state.rs:621-714` and `src/cli/workflow/sessions.rs:584-620`; `output.rs:46-163` re-tests subcommand typo autocorrection (`lst`, `clenaup --apply`, `creat`) already exercised in `tests/integration/cli.rs:29-40,695-771`; and `signing.rs:215` invokes `Command::new("ssh-keygen")` directly instead of sharing a helper with `fixtures::generate_ssh_ed25519_keypair` (`tests/fixtures/mod.rs:350`).
    - **Recommended fix**: Trim redundant low-level assertions during the `output.rs` and `state_locking.rs` cleanup while keeping distinct CLI-wiring and end-to-end coverage intact.
+
+## Closed (2026-12-10T11:47:28Z)
+
+Split approved findings into focused implementation tasks:
+
+- `TASKS-426`: Isolate PI_CODING_AGENT_DIR in sessions and align fixtures Git env scrubbing (Findings 1 and 2)
+- `TASKS-427`: Harden test prerequisite checks and root/panic safety on chmod 000 tests (Finding 3)
+- `TASKS-428`: Consolidate duplicated PTY, binary-runner, and polling helpers in tests/fixtures/mod.rs (Finding 7 and Finding 8 `signing.rs` helper overlap)
+- `TASKS-429`: Reduce integration fixture subprocess overhead and redundant test rebuilds (Finding 6 items 1, 2, and 3)
+- `TASKS-430`: Decompose catch-all tests/integration/output.rs and relocate misplaced tests (Finding 4 and Finding 8 `output.rs` overlap)
+- `TASKS-431`: Split oversized workflow and launcher mega-tests into single-scenario tests (Finding 5 workflow/launcher portion and Finding 8 `state_locking.rs` overlap)
+- `TASKS-432`: Split oversized store and git mega-tests into single-scenario tests (Finding 5 store/git portion)
+
+Deferred/rejected:
+
+- Finding 6 item 4 (`tests/integration/checkout_worktree_sh.rs:911-951` ~1s `SIGTERM`->`SIGKILL` escalation wait): Rejected/deferred because this test runs in parallel with the rest of the suite and exercises real end-to-end `tasks sh` binary signal escalation; adding a test-only grace-duration override to production `tasks sh` is not worth the complexity to shave ~1s of parallel wall time.
