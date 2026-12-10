@@ -1,6 +1,6 @@
 # TASKS-442: Harden test isolation, PermissionsGuard cleanup, and child PidGuards in integration tests
 
-Status: open
+Status: active
 
 ## Description
 
