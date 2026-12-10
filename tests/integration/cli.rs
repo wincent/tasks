@@ -463,6 +463,7 @@ fn list_rejects_dual_status_and_verbose_includes_checkout_and_session() {
         "refs/heads/task/ls-1",
         1,
         Some(&home),
+        None,
     )
     .unwrap();
     // Task 2 has a worktree without a saved claim file.
@@ -1301,6 +1302,7 @@ fn stdout_write_error_propagation_in_process_and_closed_pipe() {
                 env: clean_env(&home),
                 sig_env: test_sig_env(),
                 xdg_config_home: Some(xdg.clone()),
+                pi_coding_agent_dir: None,
                 stdin_is_tty: false,
                 stdout_is_tty: false,
                 stderr_is_tty: false,

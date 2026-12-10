@@ -170,6 +170,7 @@ pub fn run_detached_command(
     custom_worktree: Option<&Path>,
     no_merge: bool,
     sig_env: &SignatureEnv,
+    pi_coding_agent_dir: Option<&Path>,
 ) -> Result<(), WorkflowError> {
     let mut detached = DetachedRuntime {
         ready: reporter,
@@ -198,6 +199,7 @@ pub fn run_detached_command(
             custom_worktree,
             no_merge,
             sig_env,
+            pi_coding_agent_dir,
             &mut sink_out,
             &mut sink_err,
             Presentation::default(),
