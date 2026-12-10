@@ -36,6 +36,11 @@ const SCRUBBED_ENV_VARS: &[&str] = &[
     "GIT_DISCOVERY_ACROSS_FILESYSTEM",
     "GIT_AUTHOR_DATE",
     "GIT_COMMITTER_DATE",
+    "GIT_TEMPLATE_DIR",
+    "GIT_NAMESPACE",
+    "GIT_GRAFT_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_NO_REPLACE_OBJECTS",
     "VISUAL",
     "EDITOR",
     "TMUX",
@@ -47,14 +52,15 @@ const SCRUBBED_ENV_VARS: &[&str] = &[
 /// Apply canonical ADR-0011 host-environment isolation to a subprocess command.
 ///
 /// Unconditionally sets `HOME`, `XDG_CONFIG_HOME`, `GIT_CONFIG_NOSYSTEM=1`,
-/// `GIT_CONFIG_GLOBAL=/dev/null`, and default test Git author/committer
-/// identities, and strips host Git/terminal/launcher variables before any
-/// test-specific overrides are applied.
+/// `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ATTR_NOSYSTEM=1`, and default test Git
+/// author/committer identities, and strips host Git/terminal/launcher variables
+/// before any test-specific overrides are applied.
 fn scrub_isolated_env(cmd: &mut Command, home: &Path) {
     cmd.env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "Tester")
         .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
         .env("GIT_COMMITTER_NAME", "Tester")
@@ -743,6 +749,7 @@ pub fn invoke_cli_with(cwd: &Path, args: &[&str], opts: CliOpts<'_>) -> (i32, St
         env,
         sig_env,
         xdg_config_home: opts.xdg.map(Path::to_path_buf),
+        pi_coding_agent_dir: None,
         stdin_is_tty: opts.stdin_is_tty,
         stdout_is_tty: opts.stdout_is_tty,
         stderr_is_tty: opts.stderr_is_tty,
@@ -1052,5 +1059,83 @@ impl Drop for PermissionsGuard {
         for (path, mode) in self.restore.drain(..) {
             let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::ffi::{OsStr, OsString};
+
+    use super::*;
+
+    fn assert_command_isolated(
+        cmd: &Command,
+        expected_program: &OsStr,
+        expected_cwd: &Path,
+        home_dir: &Path,
+    ) {
+        assert_eq!(cmd.get_program(), expected_program);
+        assert_eq!(cmd.get_current_dir(), Some(expected_cwd));
+
+        let envs: HashMap<OsString, Option<OsString>> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+            .collect();
+
+        assert_eq!(
+            envs.get(OsStr::new("HOME")),
+            Some(&Some(home_dir.as_os_str().to_os_string()))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("XDG_CONFIG_HOME")),
+            Some(&Some(home_dir.join(".config").into_os_string()))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("GIT_CONFIG_NOSYSTEM")),
+            Some(&Some(OsString::from("1")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("GIT_CONFIG_GLOBAL")),
+            Some(&Some(OsString::from("/dev/null")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("GIT_ATTR_NOSYSTEM")),
+            Some(&Some(OsString::from("1")))
+        );
+        for var in SCRUBBED_ENV_VARS {
+            assert_eq!(
+                envs.get(OsStr::new(var)),
+                Some(&None),
+                "expected {var} to be removed"
+            );
+        }
+        for required in [
+            "GIT_TEMPLATE_DIR",
+            "GIT_NAMESPACE",
+            "GIT_GRAFT_FILE",
+            "GIT_REPLACE_REF_BASE",
+            "GIT_NO_REPLACE_OBJECTS",
+            "PI_CODING_AGENT_DIR",
+        ] {
+            assert_eq!(
+                envs.get(OsStr::new(required)),
+                Some(&None),
+                "expected {required} to be scrubbed"
+            );
+        }
+    }
+
+    #[test]
+    fn isolated_cmd_and_git_cmd_set_isolated_env_and_scrub_host_overrides() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let home_dir = tmp.path().join("home");
+
+        let isolated = isolated_cmd("sh", &repo_dir, &home_dir);
+        assert_command_isolated(&isolated, OsStr::new("sh"), &repo_dir, &home_dir);
+
+        let git = git_cmd(&repo_dir, &home_dir);
+        assert_command_isolated(&git, OsStr::new("git"), &repo_dir, &home_dir);
     }
 }

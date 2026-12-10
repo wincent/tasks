@@ -1402,6 +1402,7 @@ fn bare_in_dot_git_root_allows_mutating_commands_and_rejects_dot_git() {
             ..SignatureEnv::default()
         },
         xdg_config_home: Some(home.join(".config")),
+        pi_coding_agent_dir: None,
         stdin: Some(&mut stdin_cur),
         stdin_is_tty: false,
         stdout: &mut out_buf,

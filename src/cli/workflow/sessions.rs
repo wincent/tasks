@@ -365,20 +365,26 @@ pub fn legacy_session(
 /// Resolve Pi's session storage directory matching Go `newSessionDirectory`:
 /// `$PI_CODING_AGENT_DIR/sessions/dev.wincent.tasks` (defaulting to
 /// `$HOME/.pi/agent/sessions/dev.wincent.tasks`), which `nono`'s Pi sandbox allows.
-pub fn pi_sessions_dir(scope: &Path, home: Option<&Path>) -> Result<PathBuf, String> {
-    let raw = std::env::var("PI_CODING_AGENT_DIR").unwrap_or_default();
-    let agent_dir = if raw.is_empty() || raw == "~" || raw.starts_with("~/") {
+pub fn pi_sessions_dir(
+    scope: &Path,
+    home: Option<&Path>,
+    pi_coding_agent_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let raw = pi_coding_agent_dir.unwrap_or_else(|| Path::new(""));
+    let agent_dir = if raw.as_os_str().is_empty() {
         let h = home.ok_or_else(|| "locate Pi session store: HOME is unset".to_string())?;
-        if raw.is_empty() {
-            h.join(".pi").join("agent")
-        } else if raw == "~" {
+        h.join(".pi").join("agent")
+    } else if let Ok(rest) = raw.strip_prefix("~") {
+        let h = home.ok_or_else(|| "locate Pi session store: HOME is unset".to_string())?;
+        if rest.as_os_str().is_empty() {
             h.to_path_buf()
         } else {
-            h.join(&raw[2..])
+            h.join(rest)
         }
+    } else if raw.is_absolute() {
+        raw.to_path_buf()
     } else {
-        let p = PathBuf::from(&raw);
-        if p.is_absolute() { p } else { scope.join(p) }
+        scope.join(raw)
     };
     Ok(agent_dir.join("sessions").join("dev.wincent.tasks"))
 }
@@ -412,6 +418,7 @@ pub fn prepare_pi_session(
     branch: &str,
     number: usize,
     home: Option<&Path>,
+    pi_coding_agent_dir: Option<&Path>,
 ) -> Result<TaskSessionRecord, String> {
     let canonical_wt = fs::canonicalize(wt_path).unwrap_or_else(|_| wt_path.to_path_buf());
     let wt_str = canonical_wt.to_string_lossy().into_owned();
@@ -495,7 +502,7 @@ pub fn prepare_pi_session(
         record.set_elapsed_duration(d);
     }
 
-    let sessions_dir = pi_sessions_dir(scope, home)?;
+    let sessions_dir = pi_sessions_dir(scope, home, pi_coding_agent_dir)?;
     if let Some(parent) = sessions_dir.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -717,6 +724,7 @@ mod tests {
             "refs/heads/task/t-1",
             1,
             Some(&fresh_home),
+            None,
         )
         .unwrap();
         let session_path1 = Path::new(&rec1.session_file);
@@ -752,6 +760,7 @@ mod tests {
             "refs/heads/task/t-2",
             2,
             Some(&existing_home),
+            None,
         )
         .unwrap();
         let session_path2 = Path::new(&rec2.session_file);
@@ -791,6 +800,7 @@ mod tests {
                 "refs/heads/task/t-3",
                 3,
                 Some(&sym_home),
+                None,
             )
             .unwrap_err();
             assert!(
@@ -818,6 +828,7 @@ mod tests {
             "refs/heads/task/fix-3",
             3,
             Some(&sess_home),
+            None,
         )
         .unwrap();
         assert!(
@@ -836,9 +847,57 @@ mod tests {
             "refs/heads/task/fix-3",
             3,
             Some(&sess_home),
+            None,
         )
         .unwrap();
         assert_eq!(rec1.session_file, rec2.session_file);
         assert_eq!(rec1.session_id, rec2.session_id);
+    }
+
+    #[test]
+    fn pi_sessions_dir_resolves_explicit_override_without_reading_host_env() {
+        let scope = Path::new("/repo/container");
+        let home = Path::new("/users/tester");
+
+        assert_eq!(
+            pi_sessions_dir(scope, Some(home), None).unwrap(),
+            home.join(".pi/agent/sessions/dev.wincent.tasks")
+        );
+        assert_eq!(
+            pi_sessions_dir(scope, Some(home), Some(Path::new(""))).unwrap(),
+            home.join(".pi/agent/sessions/dev.wincent.tasks")
+        );
+        assert_eq!(
+            pi_sessions_dir(scope, Some(home), Some(Path::new("~"))).unwrap(),
+            home.join("sessions/dev.wincent.tasks")
+        );
+        assert_eq!(
+            pi_sessions_dir(scope, Some(home), Some(Path::new("~/"))).unwrap(),
+            home.join("sessions/dev.wincent.tasks")
+        );
+        assert_eq!(
+            pi_sessions_dir(scope, Some(home), Some(Path::new("~/custom-pi"))).unwrap(),
+            home.join("custom-pi/sessions/dev.wincent.tasks")
+        );
+        assert_eq!(
+            pi_sessions_dir(scope, None, Some(Path::new("/abs/pi"))).unwrap(),
+            PathBuf::from("/abs/pi/sessions/dev.wincent.tasks")
+        );
+        assert_eq!(
+            pi_sessions_dir(scope, None, Some(Path::new("rel/pi"))).unwrap(),
+            scope.join("rel/pi/sessions/dev.wincent.tasks")
+        );
+        assert_eq!(
+            pi_sessions_dir(scope, Some(home), Some(Path::new("~other"))).unwrap(),
+            scope.join("~other/sessions/dev.wincent.tasks")
+        );
+        assert_eq!(
+            pi_sessions_dir(scope, Some(home), Some(Path::new("./~"))).unwrap(),
+            scope.join("./~/sessions/dev.wincent.tasks")
+        );
+        for missing_home_case in [None, Some(Path::new("~")), Some(Path::new("~/sub"))] {
+            let err = pi_sessions_dir(scope, None, missing_home_case).unwrap_err();
+            assert_eq!(err, "locate Pi session store: HOME is unset");
+        }
     }
 }

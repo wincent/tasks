@@ -465,6 +465,7 @@ fn ensure_task_worktree_creates_dot_agent_worktrees_unique_dir_and_keeps_primary
             env: env.clone(),
             sig_env: test_sig_env(),
             xdg_config_home: None,
+            pi_coding_agent_dir: None,
             stdin_is_tty: false,
             stdout_is_tty: false,
             stderr_is_tty: false,

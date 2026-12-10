@@ -1007,6 +1007,7 @@ fn launch_pi_refreshes_stale_store_snapshot_after_task_lock() {
         None,
         true,
         &sig_env,
+        None,
         &mut out,
         &mut err,
         Presentation::default(),
@@ -1042,6 +1043,7 @@ fn launch_pi_refreshes_stale_store_snapshot_after_task_lock() {
         None,
         true,
         &sig_env,
+        None,
         &mut out,
         &mut err,
         Presentation::default(),
@@ -1280,5 +1282,40 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
     assert!(
         store_after.read(4).is_err(),
         "rejected tasks go inside .git/ must not create BARE-4"
+    );
+}
+
+#[test]
+fn tasks_run_honors_pi_coding_agent_dir_from_process_env() {
+    let env = TestEnv::new("PIDIR");
+    env.create_task("Custom agent dir", "Verify PI_CODING_AGENT_DIR");
+    env.install_mock_pi(
+        r#"#!/bin/sh
+set -e
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done"}]}}'
+"#,
+    );
+
+    let custom_agent_dir = env.tmp.path().join("custom-pi-agent");
+    let custom_str = custom_agent_dir.to_string_lossy().into_owned();
+    let (code, out, err) = env.run_tasks(
+        &["run", "1", "--no-merge"],
+        &[("PI_CODING_AGENT_DIR", &custom_str)],
+    );
+    assert_eq!(code, 0, "tasks run 1 failed:\nout={out}\nerr={err}");
+
+    let expected_prefix = custom_agent_dir.join("sessions/dev.wincent.tasks");
+    let claim = read_task_session(&env.state_dir(), 1)
+        .unwrap()
+        .expect("saved claim record");
+    assert!(
+        std::path::Path::new(&claim.session_file).starts_with(&expected_prefix),
+        "expected session file under {}, got {}",
+        expected_prefix.display(),
+        claim.session_file
+    );
+    assert!(
+        !env.tmp.path().join(".pi/agent/sessions").exists(),
+        "default $HOME/.pi/agent/sessions must not be created when PI_CODING_AGENT_DIR is set"
     );
 }
