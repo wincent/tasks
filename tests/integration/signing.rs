@@ -347,3 +347,56 @@ printf -- '-----BEGIN SSH SIGNATURE-----\n\nQUJDRA==\n-----END SSH SIGNATURE----
         "dir=700 key=600 payload=600"
     );
 }
+
+#[test]
+fn real_ssh_keygen_verifies_non_utf8_commit_payload() {
+    let tmp = TempDir::new().unwrap();
+    let (key_path, _pub_key_path, pub_key) = generate_ssh_ed25519_keypair(tmp.path());
+
+    // Key is valid only around 2024-06-01T12:30:00Z (1717245000), ensuring
+    // verification actually parsed the committer timestamp from raw bytes.
+    let allowed = tmp.path().join("allowed_signers");
+    fs::write(
+        &allowed,
+        format!(
+            "alice@example.invalid valid-after=\"20240601120000Z\",valid-before=\"20240601130000Z\" {}\n",
+            pub_key.trim()
+        ),
+    )
+    .unwrap();
+
+    let payload = b"tree 0000000000000000000000000000000000000000\n\
+author Jos\xe9 <jose@example.invalid> 1717245000 -0700\n\
+committer Ren\xe9 <rene@example.invalid> 1717245000 -0700\n\
+encoding ISO-8859-1\n\
+\n\
+caf\xe9 \xff\n";
+    let payload_file = tmp.path().join("payload");
+    fs::write(&payload_file, payload).unwrap();
+    let sign = Command::new("ssh-keygen")
+        .args(["-Y", "sign", "-n", "git", "-f"])
+        .arg(&key_path)
+        .arg(&payload_file)
+        .output()
+        .expect("sign payload");
+    assert!(sign.status.success());
+    let sig = fs::read(tmp.path().join("payload.sig")).unwrap();
+
+    let records = vec![
+        ConfigRecord {
+            key: "merge.verifysignatures".into(),
+            value: Some("true".into()),
+            origin: None,
+            scope: ConfigScope::Local,
+        },
+        ConfigRecord {
+            key: "gpg.ssh.allowedsignersfile".into(),
+            value: Some(allowed.to_string_lossy().into_owned()),
+            origin: None,
+            scope: ConfigScope::Local,
+        },
+    ];
+    let policy = parse_signing_policy(&records, Some(tmp.path())).unwrap();
+    verify_merge_signature(&policy, payload, &sig, tmp.path(), None)
+        .expect("SSH verification should succeed on non-UTF-8 commit payload");
+}

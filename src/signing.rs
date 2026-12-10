@@ -413,15 +413,21 @@ pub fn verify_merge_signature(
 }
 
 fn commit_verify_time_arg(payload: &[u8]) -> Result<Option<String>, String> {
-    let text = std::str::from_utf8(payload)
-        .map_err(|_| "signed commit has non-UTF-8 payload".to_string())?;
-    let header = text.split("\n\n").next().unwrap_or(text);
-    for line in header.lines() {
-        if !line.starts_with("committer ") {
+    let header = payload
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .map_or(payload, |i| &payload[..i]);
+    for raw_line in header.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if !line.starts_with(b"committer ") {
             continue;
         }
-        let Some(end) = line.rfind("> ") else { break };
-        let fields: Vec<&str> = line[end + 2..].split_whitespace().collect();
+        let Some(end) = line.windows(2).rposition(|w| w == b"> ") else {
+            break;
+        };
+        let tail = std::str::from_utf8(&line[end + 2..])
+            .map_err(|_| "signed commit has invalid committer timestamp".to_string())?;
+        let fields: Vec<&str> = tail.split_whitespace().collect();
         if fields.len() != 2 {
             break;
         }
@@ -625,6 +631,63 @@ committer Alice <alice@example.invalid> 1717245000 -0700\n\nmsg\n";
         let epoch0 = b"tree 0000000000000000000000000000000000000000\n\
 committer Alice <alice@example.invalid> 0 +0000\n\nmsg\n";
         assert_eq!(commit_verify_time_arg(epoch0).unwrap(), None);
+    }
+
+    #[test]
+    fn commit_verify_time_arg_handles_non_utf8_payload_and_rejects_malformed_timestamps() {
+        // Non-UTF-8 bytes in author header, committer name, and commit message body
+        // (e.g. ISO-8859-1 / legacy encoding) must not break timestamp parsing.
+        let payload = b"tree 0000000000000000000000000000000000000000\n\
+author Jos\xe9 <jose@example.invalid> 1717245000 -0700\n\
+committer Ren\xe9 <rene@example.invalid> 1717245000 -0700\n\
+encoding ISO-8859-1\n\
+\n\
+caf\xe9 \xff\n";
+        assert_eq!(
+            commit_verify_time_arg(payload).unwrap(),
+            Some("-Overify-time=20240601123000Z".to_string())
+        );
+
+        let epoch0_non_utf8 = b"tree 0000000000000000000000000000000000000000\n\
+author Jos\xe9 <jose@example.invalid> 0 +0000\n\
+committer Ren\xe9 <rene@example.invalid> 0 +0000\n\
+\n\
+\xfe\xff\n";
+        assert_eq!(commit_verify_time_arg(epoch0_non_utf8).unwrap(), None);
+
+        // Malformed committer headers and timestamps must still be rejected.
+        let malformed: &[&[u8]] = &[
+            // Missing committer header altogether.
+            b"tree 0000000000000000000000000000000000000000\n\
+author Jos\xe9 <jose@example.invalid> 1717245000 -0700\n\nmsg\n",
+            // Committer line only in message body (after \n\n), not in headers.
+            b"tree 0000000000000000000000000000000000000000\n\
+author Jos\xe9 <jose@example.invalid> 1717245000 -0700\n\n\
+committer Alice <alice@example.invalid> 1717245000 -0700\n",
+            // Missing "> " separator.
+            b"tree 0000000000000000000000000000000000000000\n\
+committer Alice 1717245000 -0700\n\nmsg\n",
+            // Missing timezone offset.
+            b"tree 0000000000000000000000000000000000000000\n\
+committer Alice <alice@example.invalid> 1717245000\n\nmsg\n",
+            // Extra trailing field.
+            b"tree 0000000000000000000000000000000000000000\n\
+committer Alice <alice@example.invalid> 1717245000 -0700 extra\n\nmsg\n",
+            // Non-numeric timestamp.
+            b"tree 0000000000000000000000000000000000000000\n\
+committer Alice <alice@example.invalid> not-a-ts -0700\n\nmsg\n",
+            // Non-UTF-8 bytes in timestamp/offset tail.
+            b"tree 0000000000000000000000000000000000000000\n\
+committer Alice <alice@example.invalid> 1717245000 \xff000\n\nmsg\n",
+        ];
+        for bad in malformed {
+            assert_eq!(
+                commit_verify_time_arg(bad).unwrap_err(),
+                "signed commit has invalid committer timestamp",
+                "expected invalid committer timestamp for {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
     }
 
     #[test]
