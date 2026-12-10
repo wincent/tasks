@@ -2657,3 +2657,71 @@ fn auto_removal_fails_closed_on_ticket_read_errors_and_pinned_refs() {
         );
     }
 }
+
+#[test]
+fn merge_reports_invalid_checkout_when_nested_worktree_loses_git_file() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    fs::write(repo.join(".gitignore"), ".agent-worktrees/\n").unwrap();
+    run_git(&repo, &["add", ".gitignore"]);
+    run_git(&repo, &["commit", "-m", "ignore agent worktrees"]);
+
+    let (code, _, err) = invoke(&repo, &home, &["create", "Broken nested wt", "--body", "b"]);
+    assert_eq!(code, 0, "{err}");
+
+    let wt = add_task_worktree(&repo, &tmp, "wt-1", "task/mrg-1", "main");
+    fs::write(wt.join("feat.txt"), "feat\n").unwrap();
+    run_git(&wt, &["add", "feat.txt"]);
+    run_git(&wt, &["commit", "-m", "feat"]);
+
+    // Create a linked worktree nested under `.agent-worktrees/` and remove only its
+    // `.git` file, leaving the checkout directory and `<common_dir>/worktrees/<name>`
+    // intact (simulating a broken nested checkout or mid-`remove_dir_all` window).
+    let broken_wt = repo.join(".agent-worktrees").join("broken-nested");
+    fs::create_dir_all(broken_wt.parent().unwrap()).unwrap();
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            broken_wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::remove_file(broken_wt.join(".git")).unwrap();
+    assert!(
+        repo.join(".git/worktrees/broken-nested").is_dir(),
+        "expected worktree admin dir to remain"
+    );
+
+    let main_before = run_git(&repo, &["rev-parse", "main"]).trim().to_owned();
+
+    // Pass `--worktree` so `find_checkout` selects `wt` directly and exercises
+    // `find_destination_checkout_once` (matching `tasks run` / `tasks merge --worktree`).
+    let (code, _, err) = invoke(
+        &repo,
+        &home,
+        &["merge", "1", "--worktree", wt.to_str().unwrap()],
+    );
+    assert_ne!(
+        code, 0,
+        "merge must fail when a registered worktree is invalid"
+    );
+    assert!(
+        !err.contains("checked out in multiple worktrees"),
+        "broken nested worktree must not be misdiagnosed as duplicate destination checkout: {err}"
+    );
+    assert!(
+        err.contains("cannot locate main with invalid checkout ")
+            && err.contains(&broken_wt.display().to_string())
+            && err.contains("inspect `git worktree list`"),
+        "expected invalid checkout error referencing {}, got: {err}",
+        broken_wt.display()
+    );
+    assert_eq!(
+        run_git(&repo, &["rev-parse", "main"]).trim(),
+        main_before,
+        "main must remain unchanged when destination checkout inspection fails"
+    );
+}
