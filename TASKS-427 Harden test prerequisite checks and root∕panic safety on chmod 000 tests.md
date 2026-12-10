@@ -1,6 +1,6 @@
 # TASKS-427: Harden test prerequisite checks and root/panic safety on chmod 000 tests
 
-Status: active
+Status: blocked
 
 ## Description
 
