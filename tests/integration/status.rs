@@ -1413,7 +1413,7 @@ fn status_fails_closed_when_state_dir_is_regular_file_with_zero_tasks() {
     }
     fs::write(&state_dir, b"not a directory\n").unwrap();
 
-    // 1. `tasks status` fails closed with exit 1 and `not a directory` even with 0 unarchived tasks.
+    // 1. `tasks status` fails closed with exit 1 even with 0 unarchived tasks.
     let (code, out, err) = invoke(&repo_dir, &["status"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 1, "status stdout={out:?} stderr={err:?}");
     assert!(
@@ -1421,11 +1421,11 @@ fn status_fails_closed_when_state_dir_is_regular_file_with_zero_tasks() {
         "status should not print idle message on state dir error: {out:?}"
     );
     assert!(
-        err.to_ascii_lowercase().contains("not a directory"),
-        "status expected ENOTDIR error, got: {err:?}"
+        err.contains("task state must be a real directory"),
+        "status expected state dir error, got: {err:?}"
     );
 
-    // 2. `tasks status --json` fails closed with exit 1 and `not a directory`.
+    // 2. `tasks status --json` fails closed with exit 1.
     let (code, json_out, err) =
         invoke(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 1, "status --json stdout={json_out:?} stderr={err:?}");
@@ -1433,11 +1433,11 @@ fn status_fails_closed_when_state_dir_is_regular_file_with_zero_tasks() {
     assert_eq!(parsed["merging"], false);
     assert!(parsed["tasks"].as_array().unwrap().is_empty());
     assert!(
-        err.to_ascii_lowercase().contains("not a directory"),
-        "status --json expected ENOTDIR error, got: {err:?}"
+        err.contains("task state must be a real directory"),
+        "status --json expected state dir error, got: {err:?}"
     );
 
-    // 3. `WatchStateCollector` (used by `tasks status --watch`) also fails closed on ENOTDIR.
+    // 3. `WatchStateCollector` (used by `tasks status --watch`) also fails closed.
     let store = TaskStore::open(&opened, &env).unwrap();
     let mut collector = WatchStateCollector::new(state_dir);
     let snap = collector.collect(Some(&store), None, SystemTime::now());
@@ -1446,8 +1446,8 @@ fn status_fails_closed_when_state_dir_is_regular_file_with_zero_tasks() {
     assert!(
         snap.err
             .as_deref()
-            .is_some_and(|e| e.to_ascii_lowercase().contains("not a directory")),
-        "expected watch snapshot ENOTDIR error, got: {:?}",
+            .is_some_and(|e| e.contains("task state must be a real directory")),
+        "expected watch snapshot state dir error, got: {:?}",
         snap.err
     );
     collector.close();
@@ -1767,4 +1767,126 @@ fn status_read_only_merge_probe_full_json_paths_and_metadata() {
         "got: {text_out}"
     );
     drop(live_lock);
+}
+
+#[test]
+fn read_commands_reject_symlinked_state_dir() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo(&tmp, "SYM");
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        &["create", "Read path symlink check", "--body", "Details"],
+    );
+    assert_eq!(code, 0, "create failed: {err}");
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+    if state_dir.exists() {
+        fs::remove_dir_all(&state_dir).unwrap();
+    }
+
+    // Populate an external directory with valid-looking claim/lock state and
+    // point `<common_dir>/tasks` to it via a symlink.
+    let outside = tmp.path().join("outside-state");
+    fs::create_dir(&outside).unwrap();
+    let fake_wt = tmp.path().join("fake-wt");
+    fs::create_dir(&fake_wt).unwrap();
+    let fake_session = outside.join("fake-session.jsonl");
+    fs::write(
+        &fake_session,
+        format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"s1\",\"cwd\":\"{}\",\"timestamp\":\"2026-01-01T00:00:00Z\"}}\n",
+            fake_wt.display()
+        ),
+    )
+    .unwrap();
+    write_task_session(
+        &outside,
+        1,
+        &TaskSessionRecord {
+            worktree: fake_wt.to_string_lossy().into_owned(),
+            branch: "refs/heads/task/sym-1".to_string(),
+            session_id: Some("s1".to_string()),
+            session_file: fake_session.to_string_lossy().into_owned(),
+            pid: Some(12345),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _outside_run_lock = StateLock::try_exclusive(&run_lock_path(&outside, 1)).unwrap();
+    let _outside_merge_lock = StateLock::try_exclusive(&outside.join("merge.lock")).unwrap();
+    symlink(&outside, &state_dir).unwrap();
+
+    // Direct helper must fail closed instead of reading claim-1.json through the symlink.
+    assert_eq!(
+        read_task_session(&state_dir, 1).unwrap_err(),
+        "task state must be a real directory"
+    );
+
+    // Watch collector must fail closed and report no tasks / no merging.
+    let mut collector = WatchStateCollector::new(state_dir.clone());
+    let snap = collector.collect(Some(&store), None, SystemTime::now());
+    assert!(!snap.merging);
+    assert!(snap.tasks.is_empty());
+    assert!(
+        snap.err
+            .as_deref()
+            .is_some_and(|e| e.contains("task state must be a real directory")),
+        "expected watch symlink rejection, got: {:?}",
+        snap.err
+    );
+    collector.close();
+
+    // Read-only CLI commands must fail closed with "task state must be a real directory".
+    for args in [
+        &["status"][..],
+        &["status", "--json"][..],
+        &["list"][..],
+        &["list", "--verbose"][..],
+        &["tail"][..],
+        &["tail", "1"][..],
+        &["worktree", "1"][..],
+    ] {
+        let (code, out, err) = invoke(&repo_dir, args, CliOpts::piped(&home));
+        assert_eq!(
+            code, 1,
+            "{args:?} must fail when .git/tasks is a symlink (stdout={out:?} stderr={err:?})"
+        );
+        assert!(
+            err.contains("task state must be a real directory"),
+            "{args:?} stderr = {err:?}, want 'task state must be a real directory'"
+        );
+        if args != ["status", "--json"] {
+            assert!(
+                out.is_empty(),
+                "{args:?} must not leak output through symlinked state dir: {out:?}"
+            );
+        }
+    }
+
+    // Dangling symlink `<common_dir>/tasks` must also fail closed on read paths.
+    fs::remove_file(&state_dir).unwrap();
+    symlink(tmp.path().join("does-not-exist"), &state_dir).unwrap();
+    for args in [
+        &["status"][..],
+        &["list"][..],
+        &["tail", "1"][..],
+        &["worktree", "1"][..],
+    ] {
+        let (code, out, err) = invoke(&repo_dir, args, CliOpts::piped(&home));
+        assert_eq!(
+            code, 1,
+            "{args:?} must fail on dangling .git/tasks symlink (stdout={out:?} stderr={err:?})"
+        );
+        assert!(
+            err.contains("task state must be a real directory"),
+            "{args:?} stderr = {err:?}, want 'task state must be a real directory'"
+        );
+        assert!(out.is_empty(), "{args:?} unexpected stdout: {out:?}");
+    }
 }

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::discovery::{DiscoveryEnv, OpenedRepository, lexically_clean};
-use crate::state::{probe_lock_held, repo_state_dir};
+use crate::state::{probe_lock_held, repo_state_dir, validate_existing_state_dir};
 use crate::store::{Task, TaskStore, format_id};
 use crate::terminal::Presentation;
 
@@ -118,29 +118,35 @@ pub struct ActivityState {
 }
 
 impl ActivityState {
-    pub fn read(directory: &Path) -> Self {
+    pub fn read(directory: &Path) -> Result<Self, String> {
+        if !validate_existing_state_dir(directory)? {
+            return Ok(Self {
+                directory: directory.to_path_buf(),
+                present: Some(HashSet::new()),
+            });
+        }
         let entries = match fs::read_dir(directory) {
             Ok(rd) => rd,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Self {
+                return Ok(Self {
                     directory: directory.to_path_buf(),
                     present: Some(HashSet::new()),
-                };
+                });
             }
             Err(_) => {
-                return Self {
+                return Ok(Self {
                     directory: directory.to_path_buf(),
                     present: None,
-                };
+                });
             }
         };
         let mut present = HashSet::new();
         for entry in entries {
             let Ok(entry) = entry else {
-                return Self {
+                return Ok(Self {
                     directory: directory.to_path_buf(),
                     present: None,
-                };
+                });
             };
             if let Some(name) = entry.file_name().to_str() {
                 if (name.starts_with("claim-") && name.ends_with(".json"))
@@ -150,10 +156,10 @@ impl ActivityState {
                 }
             }
         }
-        Self {
+        Ok(Self {
             directory: directory.to_path_buf(),
             present: Some(present),
-        }
+        })
     }
 
     pub(super) fn has(&self, name: &str) -> bool {
@@ -289,7 +295,7 @@ pub fn describe_task_activity(
     task: &Task,
     include_archived_session: bool,
 ) -> Result<DescribedTaskActivity, String> {
-    let state = ActivityState::read(state_dir);
+    let state = ActivityState::read(state_dir)?;
     describe_task_activity_in_state(&state, task, include_archived_session)
 }
 
@@ -310,7 +316,19 @@ pub fn build_status_report_with_errors(
         }
     };
     let state_dir = repo_state_dir(&opened.common_dir);
-    let activity = ActivityState::read(&state_dir);
+    let activity = match ActivityState::read(&state_dir) {
+        Ok(activity) => activity,
+        Err(e) => {
+            errors.push(e);
+            return StatusReportResult {
+                report: StatusReport {
+                    tasks: Vec::new(),
+                    merging: false,
+                },
+                errors,
+            };
+        }
+    };
     let merging = if activity.has("merge.lock") {
         match probe_lock_held(&state_dir.join("merge.lock")) {
             Ok(held) => held,

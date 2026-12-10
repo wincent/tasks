@@ -599,7 +599,8 @@ fn body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_oversize
 
     // 4. --body-file exceeding 8 MiB is rejected with the byte limit.
     let huge_body = tmp.path().join("huge-body.txt");
-    fs::write(&huge_body, vec![b'a'; (8 << 20) + 1]).unwrap();
+    let oversized = vec![b'a'; (8 << 20) + 1];
+    fs::write(&huge_body, &oversized).unwrap();
     let (code, _, huge_err) = invoke_cli(
         &repo_dir,
         &home,
@@ -615,6 +616,59 @@ fn body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_oversize
         huge_err.contains("file exceeds maximum size of 8388608 bytes"),
         "expected 8 MiB limit error, got: {huge_err}"
     );
+
+    // 5. --body-file - (stdin) exceeding 8 MiB is rejected with the same byte limit,
+    //    both via CliContext stdin and via the tasks binary's real stdin stream.
+    let mut oversized_stdin = CliOpts::piped(&home);
+    oversized_stdin.stdin_data = Some(&oversized);
+    let (code, _, stdin_err) = invoke(
+        &repo_dir,
+        &["create", "Huge Stdin Task", "--body-file", "-"],
+        oversized_stdin,
+    );
+    assert_eq!(code, 1);
+    assert!(
+        stdin_err.contains("file exceeds maximum size of 8388608 bytes"),
+        "expected 8 MiB limit error on stdin, got: {stdin_err}"
+    );
+
+    let mut oversized_comment_stdin = CliOpts::piped(&home);
+    oversized_comment_stdin.stdin_data = Some(&oversized);
+    let (code, _, comment_stdin_err) = invoke(
+        &repo_dir,
+        &["comment", "1", "--body-file", "-"],
+        oversized_comment_stdin,
+    );
+    assert_eq!(code, 1);
+    assert!(
+        comment_stdin_err.contains("file exceeds maximum size of 8388608 bytes"),
+        "expected 8 MiB limit error on comment stdin, got: {comment_stdin_err}"
+    );
+
+    let bin_out = tasks_cmd(&repo_dir, &home)
+        .args(["create", "Huge Stdin Binary Task", "--body-file", "-"])
+        .stdin(std::process::Stdio::from(
+            fs::File::open(&huge_body).unwrap(),
+        ))
+        .output()
+        .expect("run tasks with oversized stdin");
+    assert_eq!(bin_out.status.code(), Some(1));
+    let bin_err = String::from_utf8_lossy(&bin_out.stderr);
+    assert!(
+        bin_err.contains("file exceeds maximum size of 8388608 bytes"),
+        "expected 8 MiB limit error from binary stdin, got: {bin_err}"
+    );
+
+    // 6. --body-file - (stdin) at exactly 8 MiB succeeds.
+    let exact_limit = vec![b'b'; 8 << 20];
+    let mut exact_stdin = CliOpts::piped(&home);
+    exact_stdin.stdin_data = Some(&exact_limit);
+    let (code, _, exact_err) = invoke(
+        &repo_dir,
+        &["create", "Exact Limit Stdin Task", "--body-file", "-"],
+        exact_stdin,
+    );
+    assert_eq!(code, 0, "exact 8 MiB stdin failed: {exact_err}");
 }
 
 #[test]

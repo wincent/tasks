@@ -398,9 +398,21 @@ impl WatchStateCollector {
         inspect_err: Option<String>,
         now: SystemTime,
     ) -> WatchSnapshot {
-        let activity_state = ActivityState::read(&self.state_dir);
         let mut seen_locks = HashSet::new();
         let mut errors: Vec<String> = inspect_err.into_iter().collect();
+        let activity_state = match ActivityState::read(&self.state_dir) {
+            Ok(state) => state,
+            Err(e) => {
+                errors.push(e);
+                self.locks.prune(&seen_locks);
+                self.sessions.prune(&HashSet::new());
+                return WatchSnapshot {
+                    tasks: Vec::new(),
+                    merging: false,
+                    err: join_errors(errors),
+                };
+            }
+        };
         let mut merging = false;
 
         if activity_state.has("merge.lock") {
