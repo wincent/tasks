@@ -292,6 +292,7 @@ pub(super) fn start_detached_worker(
     cwd: &Path,
     env: &DiscoveryEnv,
     sig_env: &SignatureEnv,
+    pi_coding_agent_dir: Option<&Path>,
     numbers: &[usize],
     model: Option<&str>,
     prompt: Option<&str>,
@@ -308,7 +309,18 @@ pub(super) fn start_detached_worker(
         message: format!("locate tasks executable: {e}"),
     })?;
     start_detached_worker_with_exe(
-        &exe, cwd, env, sig_env, numbers, model, prompt, worktree, no_merge, detach, signals,
+        &exe,
+        cwd,
+        env,
+        sig_env,
+        pi_coding_agent_dir,
+        numbers,
+        model,
+        prompt,
+        worktree,
+        no_merge,
+        detach,
+        signals,
     )
 }
 
@@ -318,6 +330,7 @@ fn start_detached_worker_with_exe(
     cwd: &Path,
     env: &DiscoveryEnv,
     sig_env: &SignatureEnv,
+    pi_coding_agent_dir: Option<&Path>,
     numbers: &[usize],
     model: Option<&str>,
     prompt: Option<&str>,
@@ -367,7 +380,7 @@ fn start_detached_worker_with_exe(
     for n in numbers {
         cmd.arg(n.to_string());
     }
-    apply_worker_env(&mut cmd, env, sig_env);
+    apply_worker_env(&mut cmd, env, sig_env, pi_coding_agent_dir);
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::null());
@@ -539,6 +552,7 @@ pub fn launch_detached_background(
     store: &TaskStore<'_>,
     numbers: &[usize],
     sig_env: &SignatureEnv,
+    pi_coding_agent_dir: Option<&Path>,
     model: Option<&str>,
     prompt: Option<&str>,
     worktree: Option<&Path>,
@@ -561,6 +575,7 @@ pub fn launch_detached_background(
                             cwd,
                             env,
                             sig_env,
+                            pi_coding_agent_dir,
                             &[n],
                             model,
                             prompt,
@@ -616,7 +631,17 @@ pub fn launch_detached_background(
     }
 
     let (info, _) = start_detached_worker(
-        cwd, env, sig_env, numbers, model, prompt, worktree, no_merge, true, None,
+        cwd,
+        env,
+        sig_env,
+        pi_coding_agent_dir,
+        numbers,
+        model,
+        prompt,
+        worktree,
+        no_merge,
+        true,
+        None,
     )
     .map_err(|e| match e {
         DetachedStartError::Interrupted(sig) => WorkflowError::Interrupted(sig),
@@ -718,6 +743,7 @@ mod tests {
                 tmp.path(),
                 &env,
                 &sig_env,
+                None,
                 &[1],
                 None,
                 None,
@@ -807,6 +833,7 @@ mod tests {
             tmp.path(),
             &DiscoveryEnv::default(),
             &SignatureEnv::default(),
+            None,
             &[1],
             None,
             None,
@@ -827,6 +854,113 @@ mod tests {
                 panic!("unexpected interruption {sig}");
             }
             Ok(_) => panic!("expected early-exit failure"),
+        }
+    }
+
+    #[test]
+    fn start_detached_worker_with_exe_forwards_and_scrubs_pi_coding_agent_dir() {
+        let tmp = TempDir::new().unwrap();
+        let env = DiscoveryEnv::default();
+        let sig_env = SignatureEnv::default();
+        let custom_dir = tmp.path().join("custom-pi-agent");
+
+        // Mock `__run-detached` script that records whether `PI_CODING_AGENT_DIR`
+        // is set to the path passed via `--prompt=...` BEFORE emitting readiness,
+        // eliminating any race between capture writes and parent return.
+        let script = tmp.path().join("capture-worker.sh");
+        write_executable(
+            &script,
+            r#"#!/bin/sh
+set -e
+fd=""
+out=""
+for arg in "$@"; do
+    case "$arg" in
+        --ready-fd=*) fd="${arg#--ready-fd=}" ;;
+        --prompt=*) out="${arg#--prompt=}" ;;
+    esac
+done
+if [ "${PI_CODING_AGENT_DIR+set}" = "set" ]; then
+    printf 'SET=%s\n' "$PI_CODING_AGENT_DIR" > "$out"
+else
+    printf 'UNSET\n' > "$out"
+fi
+eval "printf '%s\n' '{\"ok\":true,\"launch\":{\"task_id\":\"TST-1\",\"title\":\"Capture\",\"pid\":'\$\$'}}' >&$fd"
+"#,
+        );
+
+        for (detach, label) in [(true, "background"), (false, "parallel")] {
+            let cap_some = tmp.path().join(format!("cap-{label}-some.txt"));
+            let cap_some_str = cap_some.to_string_lossy().into_owned();
+            let (launch_some, child_some) = start_detached_worker_with_exe(
+                &script,
+                tmp.path(),
+                &env,
+                &sig_env,
+                Some(&custom_dir),
+                &[1],
+                None,
+                Some(&cap_some_str),
+                None,
+                false,
+                detach,
+                None,
+            )
+            .unwrap_or_else(|e| match e {
+                DetachedStartError::Failed { code, message } => {
+                    panic!("{label} Some(dir) failed ({code}): {message}")
+                }
+                DetachedStartError::Interrupted(sig) => {
+                    panic!("{label} Some(dir) interrupted ({sig})")
+                }
+            });
+            if let Some(mut c) = child_some {
+                assert!(c.wait().unwrap().success());
+            } else {
+                assert!(detach, "expected Child handle when detach=false");
+                assert_eq!(launch_some.task_id, "TST-1");
+            }
+            assert_eq!(
+                fs::read_to_string(&cap_some).unwrap(),
+                format!("SET={}\n", custom_dir.display()),
+                "{label}: expected explicit PI_CODING_AGENT_DIR to be forwarded"
+            );
+
+            let cap_none = tmp.path().join(format!("cap-{label}-none.txt"));
+            let cap_none_str = cap_none.to_string_lossy().into_owned();
+            let (launch_none, child_none) = start_detached_worker_with_exe(
+                &script,
+                tmp.path(),
+                &env,
+                &sig_env,
+                None,
+                &[1],
+                None,
+                Some(&cap_none_str),
+                None,
+                false,
+                detach,
+                None,
+            )
+            .unwrap_or_else(|e| match e {
+                DetachedStartError::Failed { code, message } => {
+                    panic!("{label} None failed ({code}): {message}")
+                }
+                DetachedStartError::Interrupted(sig) => {
+                    panic!("{label} None interrupted ({sig})")
+                }
+            });
+            if let Some(mut c) = child_none {
+                assert!(c.wait().unwrap().success());
+            } else {
+                assert!(detach, "expected Child handle when detach=false");
+                assert_eq!(launch_none.task_id, "TST-1");
+            }
+            assert_eq!(
+                fs::read_to_string(&cap_none).unwrap(),
+                "UNSET\n",
+                "{label}: expected PI_CODING_AGENT_DIR to be scrubbed when None"
+            );
         }
     }
 }
