@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::config::parse::{EventRef, Events};
-use gix::discover::upwards::Options as UpwardsOptions;
 use gix::glob::wildmatch;
 
 use crate::safe_fs::{
@@ -915,6 +916,424 @@ fn parse_discovery_across_fs(raw: Option<&str>) -> Result<bool, String> {
     }
 }
 
+#[derive(Debug)]
+struct DiscoveredRepository {
+    raw_git_dir: PathBuf,
+    maybe_workdir: Option<PathBuf>,
+}
+
+enum ProbeOutcome {
+    Found(DiscoveredRepository),
+    NotARepo,
+}
+
+fn parse_ceiling_dirs(raw: &str) -> Vec<PathBuf> {
+    let mut resolve_symlinks = true;
+    let mut out = Vec::new();
+    for entry in std::env::split_paths(raw) {
+        if entry.as_os_str().is_empty() {
+            resolve_symlinks = false;
+            continue;
+        }
+        if !entry.is_absolute() {
+            continue;
+        }
+        let dir = if resolve_symlinks {
+            std::fs::canonicalize(&entry).unwrap_or_else(|_| lexically_clean(&entry))
+        } else {
+            lexically_clean(&entry)
+        };
+        out.push(dir);
+    }
+    out
+}
+
+fn find_ceiling_height(search_dir: &Path, ceiling_dirs: &[PathBuf]) -> Option<usize> {
+    ceiling_dirs
+        .iter()
+        .filter_map(|ceiling| {
+            search_dir
+                .strip_prefix(ceiling)
+                .ok()
+                .map(|rel| rel.components().count())
+                .filter(|&depth| depth > 0)
+        })
+        .min()
+}
+
+fn is_valid_head_bytes(bytes: &[u8]) -> bool {
+    if bytes.contains(&0) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let trimmed = text.trim_end_matches([' ', '\t', '\r', '\n']);
+    if let Some(rest) = trimmed.strip_prefix("ref:") {
+        let target = rest.trim_start_matches([' ', '\t']);
+        !target.is_empty() && !target.bytes().any(|b| b == b'\n' || b == b'\r')
+    } else {
+        (trimmed.len() == 40 || trimmed.len() == 64)
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+}
+
+fn parse_gitdir_file_bytes(bytes: &[u8], gitfile_path: &Path) -> Result<PathBuf, String> {
+    if bytes.contains(&0) {
+        return Err("discover repository: invalid .git file".to_string());
+    }
+    let rest = bytes
+        .strip_prefix(b"gitdir: ")
+        .ok_or_else(|| "discover repository: invalid .git file".to_string())?;
+    let trimmed = rest.trim_end();
+    if trimmed.is_empty() || trimmed.contains(&b'\n') || trimmed.contains(&b'\r') {
+        return Err("discover repository: invalid .git file".to_string());
+    }
+    let raw = Path::new(OsStr::from_bytes(trimmed));
+    if raw.is_absolute() {
+        Ok(raw.to_path_buf())
+    } else {
+        Ok(gitfile_path
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .join(raw))
+    }
+}
+
+fn read_plain_path_file(path: &Path, label: &str) -> Result<Option<PathBuf>, String> {
+    match read_bounded_regular_file(path, true, MAX_COMMONDIR_BYTES) {
+        Ok((bytes, _)) => {
+            if bytes.contains(&0) {
+                return Err(format!("discover repository: invalid {label} file"));
+            }
+            let trimmed = bytes.trim_end();
+            if trimmed.is_empty() || trimmed.contains(&b'\n') || trimmed.contains(&b'\r') {
+                return Err(format!("discover repository: invalid {label} file"));
+            }
+            let raw = Path::new(OsStr::from_bytes(trimmed));
+            if raw.is_absolute() {
+                Ok(Some(raw.to_path_buf()))
+            } else {
+                Ok(Some(
+                    path.parent().unwrap_or_else(|| Path::new("/")).join(raw),
+                ))
+            }
+        }
+        Err(SafeFsError::NotFound) => Ok(None),
+        Err(SafeFsError::NotRegularFile) => {
+            Err(format!("discover repository: non-regular {label} file"))
+        }
+        Err(SafeFsError::TooLarge(_)) => {
+            Err(format!("discover repository: oversized {label} file"))
+        }
+        Err(_) => Err(format!("discover repository: cannot read {label} file")),
+    }
+}
+
+fn without_dot_git_dir(mut path: PathBuf) -> PathBuf {
+    if path.file_name() == Some(OsStr::new(".git")) {
+        path.pop();
+    }
+    path
+}
+
+fn is_dir_stat(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+fn probe_git_dir_from_gitfile(
+    dot_git: &Path,
+    work_dir: &Path,
+    no_follow: bool,
+) -> Result<ProbeOutcome, String> {
+    let (bytes, _) = read_bounded_regular_file(dot_git, no_follow, MAX_COMMONDIR_BYTES).map_err(
+        |err| match err {
+            SafeFsError::NotRegularFile => "discover repository: non-regular .git file".to_string(),
+            SafeFsError::TooLarge(_) => "discover repository: oversized .git file".to_string(),
+            _ => "discover repository: cannot read .git file".to_string(),
+        },
+    )?;
+    let target_dir = parse_gitdir_file_bytes(&bytes, dot_git)?;
+    let target_meta = std::fs::symlink_metadata(&target_dir)
+        .map_err(|_| "discover repository: invalid .git gitdir target".to_string())?;
+    let target_is_dir = if target_meta.file_type().is_symlink() {
+        is_dir_stat(&target_dir)
+    } else {
+        target_meta.is_dir()
+    };
+    if !target_is_dir {
+        return Err("discover repository: non-directory .git gitdir target".to_string());
+    }
+
+    let head_path = target_dir.join("HEAD");
+    let (head_bytes, _) =
+        read_bounded_regular_file(&head_path, true, MAX_HEAD_BYTES).map_err(|err| match err {
+            SafeFsError::NotRegularFile => "discover repository: non-regular HEAD file".to_string(),
+            SafeFsError::TooLarge(_) => "discover repository: oversized HEAD file".to_string(),
+            _ => "discover repository: cannot read HEAD file".to_string(),
+        })?;
+    if !is_valid_head_bytes(&head_bytes) {
+        return Err("discover repository: invalid HEAD file".to_string());
+    }
+
+    let commondir = read_plain_path_file(&target_dir.join("commondir"), "commondir")?;
+    let _gitdir = read_plain_path_file(&target_dir.join("gitdir"), "gitdir")?;
+    let common_dir = commondir.as_deref().unwrap_or(target_dir.as_path());
+    if !is_dir_stat(&common_dir.join("objects")) || !is_dir_stat(&common_dir.join("refs")) {
+        return Err("discover repository: invalid .git gitdir target".to_string());
+    }
+
+    Ok(ProbeOutcome::Found(DiscoveredRepository {
+        raw_git_dir: target_dir,
+        maybe_workdir: Some(work_dir.to_path_buf()),
+    }))
+}
+
+fn probe_dot_git_dir(dot_git: &Path, work_dir: Option<&Path>) -> Result<ProbeOutcome, String> {
+    let head_path = dot_git.join("HEAD");
+    match read_bounded_regular_file(&head_path, true, MAX_HEAD_BYTES) {
+        Ok((bytes, _)) => {
+            if !is_valid_head_bytes(&bytes) {
+                return Err("discover repository: invalid HEAD file".to_string());
+            }
+        }
+        Err(SafeFsError::NotFound) => return Ok(ProbeOutcome::NotARepo),
+        Err(SafeFsError::NotRegularFile) => {
+            return Err("discover repository: non-regular HEAD file".to_string());
+        }
+        Err(SafeFsError::TooLarge(_)) => {
+            return Err("discover repository: oversized HEAD file".to_string());
+        }
+        Err(_) => return Err("discover repository: cannot read HEAD file".to_string()),
+    }
+
+    let commondir = read_plain_path_file(&dot_git.join("commondir"), "commondir")?;
+    let _gitdir = read_plain_path_file(&dot_git.join("gitdir"), "gitdir")?;
+    let common_dir = commondir.as_deref().unwrap_or(dot_git);
+    if !is_dir_stat(&common_dir.join("objects")) || !is_dir_stat(&common_dir.join("refs")) {
+        return Ok(ProbeOutcome::NotARepo);
+    }
+
+    Ok(ProbeOutcome::Found(DiscoveredRepository {
+        raw_git_dir: dot_git.to_path_buf(),
+        maybe_workdir: work_dir.map(Path::to_path_buf),
+    }))
+}
+
+fn probe_bare_candidate(dir: &Path) -> Result<ProbeOutcome, String> {
+    let head_path = dir.join("HEAD");
+    let head_lmeta = match std::fs::symlink_metadata(&head_path) {
+        Ok(m) => m,
+        Err(_) => return Ok(ProbeOutcome::NotARepo),
+    };
+    let head_ft = head_lmeta.file_type();
+    if head_ft.is_dir() {
+        return Ok(ProbeOutcome::NotARepo);
+    }
+    if head_ft.is_symlink() {
+        let looks_like_repo = (is_dir_stat(&dir.join("objects")) && is_dir_stat(&dir.join("refs")))
+            || std::fs::symlink_metadata(dir.join("commondir")).is_ok();
+        if looks_like_repo {
+            return Err("discover repository: non-regular HEAD file".to_string());
+        }
+        return Ok(ProbeOutcome::NotARepo);
+    }
+    if !head_ft.is_file() {
+        return Err("discover repository: non-regular HEAD file".to_string());
+    }
+
+    match read_bounded_regular_file(&head_path, true, MAX_HEAD_BYTES) {
+        Ok((bytes, _)) => {
+            if !is_valid_head_bytes(&bytes) {
+                return Ok(ProbeOutcome::NotARepo);
+            }
+        }
+        Err(SafeFsError::NotFound) => return Ok(ProbeOutcome::NotARepo),
+        Err(SafeFsError::NotRegularFile) => {
+            return Err("discover repository: non-regular HEAD file".to_string());
+        }
+        Err(SafeFsError::TooLarge(_)) => {
+            if is_dir_stat(&dir.join("objects")) && is_dir_stat(&dir.join("refs")) {
+                return Err("discover repository: oversized HEAD file".to_string());
+            }
+            return Ok(ProbeOutcome::NotARepo);
+        }
+        Err(_) => return Ok(ProbeOutcome::NotARepo),
+    }
+
+    let commondir = read_plain_path_file(&dir.join("commondir"), "commondir")?;
+    let gitdir = read_plain_path_file(&dir.join("gitdir"), "gitdir")?;
+    let common_dir = commondir.as_deref().unwrap_or(dir);
+    if !is_dir_stat(&common_dir.join("objects")) || !is_dir_stat(&common_dir.join("refs")) {
+        return Ok(ProbeOutcome::NotARepo);
+    }
+
+    let maybe_workdir = if commondir.is_some() {
+        gitdir.map(without_dot_git_dir)
+    } else {
+        None
+    };
+
+    Ok(ProbeOutcome::Found(DiscoveredRepository {
+        raw_git_dir: dir.to_path_buf(),
+        maybe_workdir,
+    }))
+}
+
+fn probe_directory(cur: &Path) -> Result<ProbeOutcome, String> {
+    if cur.file_name() == Some(OsStr::new(".git")) {
+        return probe_dot_git_dir(cur, None);
+    }
+
+    let dot_git = cur.join(".git");
+    match std::fs::symlink_metadata(&dot_git) {
+        Ok(lmeta) => {
+            let ft = lmeta.file_type();
+            if ft.is_file() {
+                return probe_git_dir_from_gitfile(&dot_git, cur, true);
+            }
+            if ft.is_dir() {
+                if let ProbeOutcome::Found(found) = probe_dot_git_dir(&dot_git, Some(cur))? {
+                    return Ok(ProbeOutcome::Found(found));
+                }
+            } else if ft.is_symlink() {
+                let target_meta = std::fs::metadata(&dot_git)
+                    .map_err(|_| "discover repository: invalid .git symlink".to_string())?;
+                if target_meta.is_file() {
+                    return probe_git_dir_from_gitfile(&dot_git, cur, false);
+                }
+                if target_meta.is_dir() {
+                    if let ProbeOutcome::Found(found) = probe_dot_git_dir(&dot_git, Some(cur))? {
+                        return Ok(ProbeOutcome::Found(found));
+                    }
+                } else {
+                    return Err("discover repository: non-regular .git entry".to_string());
+                }
+            } else {
+                return Err("discover repository: non-regular .git entry".to_string());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) if err.raw_os_error() == Some(libc::ENOTDIR) => {}
+        Err(_) => return Err("discover repository: cannot inspect .git entry".to_string()),
+    }
+
+    probe_bare_candidate(cur)
+}
+
+fn logical_equivalent(
+    logical_start: &Path,
+    ascents: usize,
+    physical_cur: &Path,
+) -> Option<PathBuf> {
+    let mut candidate = logical_start.to_path_buf();
+    for _ in 0..ascents {
+        if !candidate.pop() {
+            return None;
+        }
+    }
+    if std::fs::canonicalize(&candidate).ok().as_deref() == Some(physical_cur) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn discover_upwards(
+    abs_start: &Path,
+    ceiling_dirs: &[PathBuf],
+    cross_fs: bool,
+) -> Result<DiscoveredRepository, String> {
+    let start_meta = std::fs::metadata(abs_start).map_err(|_| {
+        format!(
+            "discover repository: cannot access directory '{}'",
+            abs_start.display()
+        )
+    })?;
+    if !start_meta.is_dir() {
+        return Err(format!(
+            "discover repository: '{}' is not a directory",
+            abs_start.display()
+        ));
+    }
+    let initial_dev = start_meta.dev();
+
+    let physical_start = std::fs::canonicalize(abs_start).ok();
+    let max_height = if ceiling_dirs.is_empty() {
+        None
+    } else {
+        find_ceiling_height(physical_start.as_deref().unwrap_or(abs_start), ceiling_dirs)
+    };
+
+    let logical_start = abs_start.to_path_buf();
+    let mut cur = abs_start.to_path_buf();
+    let mut using_physical = false;
+    let mut physical_ascents = 0usize;
+    let mut height = 0usize;
+
+    loop {
+        if max_height.is_some_and(|max| height >= max) {
+            return Err(format!(
+                "discover repository: could not find a git repository in '{}' within ceiling directories",
+                abs_start.display()
+            ));
+        }
+
+        if height > 0 && !cross_fs {
+            let cur_meta = std::fs::symlink_metadata(&cur).map_err(|_| {
+                format!(
+                    "discover repository: cannot access directory '{}'",
+                    cur.display()
+                )
+            })?;
+            if !cur_meta.is_dir() {
+                return Err(format!(
+                    "discover repository: '{}' is not a directory",
+                    cur.display()
+                ));
+            }
+            if cur_meta.dev() != initial_dev {
+                return Err(format!(
+                    "discover repository: could not find a git repository in '{}' within filesystem boundary",
+                    abs_start.display()
+                ));
+            }
+        }
+
+        let probe_cur = if using_physical {
+            logical_equivalent(&logical_start, physical_ascents, &cur)
+                .unwrap_or_else(|| cur.clone())
+        } else {
+            cur.clone()
+        };
+
+        if let ProbeOutcome::Found(found) = probe_directory(&probe_cur)? {
+            return Ok(found);
+        }
+
+        if height == 0 && !using_physical {
+            if let Some(ref phys) = physical_start {
+                if phys != &cur {
+                    cur = phys.clone();
+                    using_physical = true;
+                    physical_ascents = 0;
+                }
+            }
+        }
+
+        if !cur.pop() {
+            return Err(format!(
+                "discover repository: could not find a git repository in '{}' or any parent directory",
+                abs_start.display()
+            ));
+        }
+        if using_physical {
+            physical_ascents += 1;
+        }
+        height += 1;
+    }
+}
+
 /// Fail-closed repository discovery and opening (Slice 1).
 /// Enforces ADR-0008 invariants before `gix` ever opens `.git/config` or follows includes.
 pub fn open_fail_closed(
@@ -929,11 +1348,7 @@ pub fn open_fail_closed(
     let ceiling_dirs: Vec<PathBuf> = env
         .git_ceiling_directories
         .as_deref()
-        .map(|s| {
-            std::env::split_paths(s)
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect()
-        })
+        .map(parse_ceiling_dirs)
         .unwrap_or_default();
 
     let abs_start = if start.is_absolute() {
@@ -946,30 +1361,18 @@ pub fn open_fail_closed(
         )
     };
 
-    // 2. Discover gitdir read-only via gix-discover (never parses repo config!).
-    let disc_opts = UpwardsOptions {
-        cross_fs: across_fs,
-        ceiling_dirs,
-        match_ceiling_dir_or_error: false,
-        trust: gix::discover::upwards::TrustPolicy::Assume(gix::sec::Trust::Reduced),
-        ..Default::default()
-    };
-
-    let (repo_path, _trust) = gix::discover::upwards_opts(&abs_start, disc_opts)
-        .map_err(|e| format!("discover repository: {e}"))?;
-    let (raw_git_dir, maybe_workdir) = repo_path.into_repository_and_work_tree_directories();
-    let raw_git_dir = if raw_git_dir.is_absolute() {
-        lexically_clean(&raw_git_dir)
+    // 2. Discover gitdir read-only via non-blocking bounded upward walk (never parses repo config!).
+    let discovered = discover_upwards(&abs_start, &ceiling_dirs, across_fs)?;
+    let discovered_git_dir = if discovered.raw_git_dir.is_absolute() {
+        discovered.raw_git_dir
     } else {
-        lexically_clean(
-            &std::env::current_dir()
-                .map_err(|e| e.to_string())?
-                .join(&raw_git_dir),
-        )
+        std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(&discovered.raw_git_dir)
     };
-
-    let resolved_git_dir = std::fs::canonicalize(&raw_git_dir)
+    let resolved_git_dir = std::fs::canonicalize(&discovered_git_dir)
         .map_err(|_| "cannot validate repository identity".to_string())?;
+    let raw_git_dir = lexically_clean(&discovered_git_dir);
     let git_dir_meta = std::fs::symlink_metadata(&resolved_git_dir)
         .map_err(|_| "cannot validate repository identity".to_string())?;
     if !git_dir_meta.is_dir() {
@@ -980,22 +1383,27 @@ pub fn open_fail_closed(
     let resolved_start = std::fs::canonicalize(&abs_start).unwrap_or_else(|_| abs_start.clone());
     let inside_git_dir = resolved_start.starts_with(&resolved_git_dir);
 
-    let resolved_workdir = if inside_git_dir {
-        None
+    let (resolved_workdir, validated_work_id) = if inside_git_dir {
+        (None, None)
     } else {
-        match maybe_workdir {
+        match discovered.maybe_workdir {
             Some(ref wd) => {
                 let abs_wd = if wd.is_absolute() {
                     wd.clone()
                 } else {
                     std::env::current_dir().map_err(|e| e.to_string())?.join(wd)
                 };
-                Some(
-                    std::fs::canonicalize(&abs_wd)
-                        .map_err(|_| "cannot validate repository identity".to_string())?,
-                )
+                let canon = std::fs::canonicalize(&abs_wd)
+                    .map_err(|_| "cannot validate repository identity".to_string())?;
+                let wd_meta = std::fs::symlink_metadata(&canon)
+                    .map_err(|_| "cannot validate repository identity".to_string())?;
+                if !wd_meta.is_dir() {
+                    return Err("cannot validate repository identity".to_string());
+                }
+                let id = FileIdentity::from_metadata(&wd_meta);
+                (Some(canon), Some(id))
             }
-            None => None,
+            None => (None, None),
         }
     };
     let via_dot_git = resolved_workdir.is_some();
@@ -1209,6 +1617,10 @@ pub fn open_fail_closed(
     // 11. Post-open identity verification: verify (dev, ino) matches pre-open validation!
     verify_post_open_identity(repo.git_dir(), &resolved_git_dir, validated_git_id)?;
     verify_post_open_identity(repo.common_dir(), &resolved_common_dir, validated_common_id)?;
+    if let (Some(wd), Some(work_id)) = (resolved_workdir.as_deref(), validated_work_id) {
+        let opened_wd = repo.workdir().unwrap_or(wd);
+        verify_post_open_identity(opened_wd, wd, work_id)?;
+    }
 
     Ok(OpenedRepository {
         repo,
@@ -1526,7 +1938,10 @@ pub fn prospective_worktree_config(
 
 #[cfg(test)]
 mod tests {
-    use super::lexically_clean;
+    use super::{
+        find_ceiling_height, is_valid_head_bytes, lexically_clean, parse_ceiling_dirs,
+        parse_gitdir_file_bytes,
+    };
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -1554,5 +1969,70 @@ mod tests {
                 "input: {input:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_ceiling_dirs_resolves_symlinks_until_empty_marker_and_ignores_relative() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real = tmp.path().join("real");
+        let link = tmp.path().join("link");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let raw = format!("{}:relative::{}", link.display(), link.display());
+        let parsed = parse_ceiling_dirs(&raw);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0], std::fs::canonicalize(&real).unwrap());
+        assert_eq!(parsed[1], lexically_clean(&link));
+    }
+
+    #[test]
+    fn find_ceiling_height_uses_nearest_strict_ancestor() {
+        let ceilings = vec![
+            PathBuf::from("/a"),
+            PathBuf::from("/a/b"),
+            PathBuf::from("/a/b/c"),
+            PathBuf::from("/other"),
+        ];
+        assert_eq!(find_ceiling_height(Path::new("/a/b/c"), &ceilings), Some(1));
+        assert_eq!(find_ceiling_height(Path::new("/a/b"), &ceilings), Some(1));
+        assert_eq!(find_ceiling_height(Path::new("/a"), &ceilings), None);
+        assert_eq!(find_ceiling_height(Path::new("/x/y"), &ceilings), None);
+    }
+
+    #[test]
+    fn is_valid_head_bytes_accepts_refs_and_oids_and_rejects_malformed() {
+        assert!(is_valid_head_bytes(b"ref: refs/heads/main\n"));
+        assert!(is_valid_head_bytes(b"ref: refs/heads/.invalid\n"));
+        assert!(is_valid_head_bytes(
+            b"0123456789abcdef0123456789abcdef01234567\n"
+        ));
+        assert!(is_valid_head_bytes(
+            b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+        ));
+
+        assert!(!is_valid_head_bytes(b""));
+        assert!(!is_valid_head_bytes(b"ref:   \n"));
+        assert!(!is_valid_head_bytes(b"ref: refs/heads/a\nrefs/heads/b\n"));
+        assert!(!is_valid_head_bytes(b"ref: refs/heads/main\0\n"));
+        assert!(!is_valid_head_bytes(b"not a head file\n"));
+        assert!(!is_valid_head_bytes(b"0123456789abcdef\n"));
+    }
+
+    #[test]
+    fn parse_gitdir_file_bytes_resolves_paths_and_rejects_invalid() {
+        let gitfile = Path::new("/repo/wt/.git");
+        assert_eq!(
+            parse_gitdir_file_bytes(b"gitdir: /abs/git/dir\n", gitfile).unwrap(),
+            PathBuf::from("/abs/git/dir")
+        );
+        assert_eq!(
+            parse_gitdir_file_bytes(b"gitdir: ../.git/worktrees/wt\r\n", gitfile).unwrap(),
+            PathBuf::from("/repo/wt/../.git/worktrees/wt")
+        );
+        assert!(parse_gitdir_file_bytes(b"gitdir: \n", gitfile).is_err());
+        assert!(parse_gitdir_file_bytes(b"not-gitdir: /a\n", gitfile).is_err());
+        assert!(parse_gitdir_file_bytes(b"gitdir: /a\0b\n", gitfile).is_err());
+        assert!(parse_gitdir_file_bytes(b"gitdir: /a\n/b\n", gitfile).is_err());
     }
 }
