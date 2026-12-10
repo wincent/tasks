@@ -1,6 +1,6 @@
 # TASKS-418: Fail closed on ticket read errors and check working_topics in auto_remove_merged_checkout
 
-Status: open
+Status: active
 
 ## Description
 
