@@ -1,6 +1,6 @@
 # TASKS-405: Audit findings: security concerns
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -59,3 +59,15 @@ The `unsafe` boundaries (`src/sys/`, `src/main.rs`, `tests/common/mod.rs`), `// 
 7. **`--body-file -` (stdin) lacks the 8 MiB bound applied to file paths in `read_body_input`** (`src/cli/mod.rs:566-588`, `read_body_input`)
    - **Rationale**: `--body-file PATH` bounds reads to 8 MiB via `read_bounded_stream(&path, 8 << 20)` (`src/cli/mod.rs:585`), whereas `--body-file -` calls unbounded `reader.read_to_end(&mut buf)` (`src/cli/mod.rs:570,574`). Because stdin is caller-supplied rather than repository-controlled, this is a minor resource-limit inconsistency.
    - **Recommended fix**: Bound the `--body-file -` read with `reader.take((8 << 20) + 1)` and return an oversized error if more than 8 MiB is read.
+
+## Closed (2026-12-10T11:47:28Z)
+
+Split all findings into focused implementation tasks:
+
+- `TASKS-410`: Harden open_fail_closed upward discovery against FIFOs and verify post-open work_dir identity (Findings 1 and 6)
+- `TASKS-411`: Reject symlinks and non-regular metadata files in src/worktrees.rs (Finding 2)
+- `TASKS-412`: Detect IntentToAdd files and match .git case-insensitively in src/inspect.rs (Finding 4, grouped with `TASKS-406` Finding 1)
+- `TASKS-415`: Skip empty and relative PATH entries in src/process.rs::resolve_executable_path (Finding 3)
+- `TASKS-416`: Validate symlinked state dirs on read paths and cap --body-file stdin at 8 MiB (Findings 5 and 7)
+
+Rejected/deferred: None.
