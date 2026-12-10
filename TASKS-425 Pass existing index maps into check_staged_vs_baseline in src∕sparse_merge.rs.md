@@ -1,6 +1,6 @@
 # TASKS-425: Pass existing index maps into check_staged_vs_baseline in src/sparse_merge.rs
 
-Status: open
+Status: active
 
 ## Description
 
