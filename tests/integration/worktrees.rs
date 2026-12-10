@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
 use crate::fixtures::{
     clean_env, clean_env_minimal, commit_files, commit_tree_plumbing, create_task_record,
@@ -13,10 +13,10 @@ use tasks::cli::workflow::{
     find_task_worktree, merge_task, planned_worktree_parent, run_cleanup, write_task_session,
 };
 use tasks::cli::{CliContext, run_cli};
-use tasks::discovery::{OpenHooks, open_fail_closed};
+use tasks::discovery::{ConfigRecord, ConfigScope, OpenHooks, open_fail_closed};
 use tasks::inspect::{
-    ExpectedWorktreePaths, read_head, reference_exact, references_with_prefix, remove_worktree,
-    status_and_index_audit,
+    ExpectedWorktreePaths, STATUS_WT_MODIFIED, read_head, reference_exact, references_with_prefix,
+    remove_worktree, status_and_index_audit,
 };
 use tasks::sparse_merge::{merge_clean_into_index, sparse_checkout_trees};
 use tasks::state::{StateLock, repo_state_dir};
@@ -24,6 +24,7 @@ use tasks::store::TaskStore;
 use tasks::terminal::Presentation;
 use tasks::worktrees::{
     ActorSignature, add_attached_worktree, add_detached_worktree_with_committer, list_worktrees,
+    preflight_worktree_tree,
 };
 use tempfile::TempDir;
 
@@ -2292,4 +2293,386 @@ fn ensure_task_worktree_surfaces_destination_ref_casing_mismatch_and_read_errors
     }
 
     drop(held_merge_lock);
+}
+
+#[test]
+fn preflight_worktree_tree_skips_plain_blobs_and_rejects_encoding_safecrlf_and_filters() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    run_git(&repo_dir, &["config", "core.autocrlf", "false"]);
+    let base_tip = commit_files(&repo_dir, &[("init.txt", "init\n")], "init");
+    let opened = open_default(&repo_dir);
+
+    let rec = |key: &str, value: &str| ConfigRecord {
+        key: key.to_string(),
+        value: Some(value.to_string()),
+        origin: None,
+        scope: ConfigScope::Local,
+    };
+
+    // Helper to build a raw tree object with explicit entries (allowing a missing blob OID
+    // to prove whether preflight opens the blob in the ODB or skips it).
+    let write_raw_tree = |entries: Vec<TreeEntryObj>| -> gix::ObjectId {
+        let tree = gix::objs::Tree { entries };
+        let mut raw = Vec::new();
+        gix::objs::WriteTo::write_to(&tree, &mut raw).unwrap();
+        ObjWrite::write_buf(&opened.repo, gix::objs::Kind::Tree, &raw).unwrap()
+    };
+
+    let missing_blob_oid =
+        gix::ObjectId::from_hex(b"2222222222222222222222222222222222222222").unwrap();
+
+    // 1. Plain tree with text/eol attributes (no working-tree-encoding) and safecrlf != Fail:
+    //    preflight MUST NOT call repo.find_blob for plain.txt!
+    let plain_attrs_blob = opened
+        .repo
+        .write_blob(b"*.txt text eol=crlf !working-tree-encoding\n")
+        .unwrap()
+        .detach();
+    let plain_missing_tree = write_raw_tree(vec![
+        TreeEntryObj {
+            mode: EntryKind::Blob.into(),
+            filename: ".gitattributes".into(),
+            oid: plain_attrs_blob,
+        },
+        TreeEntryObj {
+            mode: EntryKind::Blob.into(),
+            filename: "plain.txt".into(),
+            oid: missing_blob_oid,
+        },
+    ]);
+
+    preflight_worktree_tree(
+        &opened.repo,
+        &[rec("core.safecrlf", "false")],
+        plain_missing_tree,
+    )
+    .expect("preflight should skip find_blob/convert_to_worktree for plain entries");
+    preflight_worktree_tree(
+        &opened.repo,
+        &[rec("core.safecrlf", "warn")],
+        plain_missing_tree,
+    )
+    .expect("preflight should skip find_blob/convert_to_worktree when safecrlf=warn");
+
+    // 2. When core.safecrlf=true (CrlfRoundTripCheck::Fail), preflight MUST inspect blobs.
+    let safecrlf_err = preflight_worktree_tree(
+        &opened.repo,
+        &[rec("core.safecrlf", "true")],
+        plain_missing_tree,
+    )
+    .unwrap_err();
+    assert!(
+        safecrlf_err.contains("read blob for 'plain.txt'"),
+        "expected safecrlf=true to read blob in preflight, got: {safecrlf_err}"
+    );
+
+    // Invalid core.safecrlf is rejected before touching disk.
+    let good_sig = ActorSignature {
+        name: "Actor".into(),
+        email: "a@example.invalid".into(),
+        unix_seconds: 1700000000,
+        offset_minutes: 0,
+    };
+    let bad_safecrlf_env = env_with_counted(&[("core.safecrlf", "bogus")]);
+    let opened_bad_safecrlf =
+        open_fail_closed(&repo_dir, &bad_safecrlf_env, &OpenHooks::default()).unwrap();
+    let bad_safecrlf_dest = tmp.path().join("wt-bad-safecrlf");
+    let bad_safecrlf_err = add_detached_worktree_with_committer(
+        &opened_bad_safecrlf,
+        &bad_safecrlf_env,
+        "wt-bad-safecrlf",
+        &bad_safecrlf_dest,
+        base_tip,
+        &good_sig,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        bad_safecrlf_err.contains("invalid core.safecrlf configuration"),
+        "expected invalid core.safecrlf rejection, got: {bad_safecrlf_err}"
+    );
+    assert!(!bad_safecrlf_dest.exists());
+
+    // 3. External smudge filter is still refused on all entries (even without reading blob).
+    let filter_attrs_blob = opened
+        .repo
+        .write_blob(b"*.txt filter=ext\n")
+        .unwrap()
+        .detach();
+    let filter_missing_tree = write_raw_tree(vec![
+        TreeEntryObj {
+            mode: EntryKind::Blob.into(),
+            filename: ".gitattributes".into(),
+            oid: filter_attrs_blob,
+        },
+        TreeEntryObj {
+            mode: EntryKind::Blob.into(),
+            filename: "plain.txt".into(),
+            oid: missing_blob_oid,
+        },
+    ]);
+    let filter_err = preflight_worktree_tree(
+        &opened.repo,
+        &[rec("filter.ext.smudge", "cat")],
+        filter_missing_tree,
+    )
+    .unwrap_err();
+    assert!(
+        filter_err.contains("external filter"),
+        "expected external filter refusal, got: {filter_err}"
+    );
+
+    // 4. working-tree-encoding errors (unknown encoding, unencodable UTF-8 payload,
+    //    boolean set, and boolean unset) are all rejected in preflight BEFORE touching disk.
+    let invalid_utf8_blob = opened.repo.write_blob(b"\xff\xfe\xfd").unwrap().detach();
+    let utf16_attrs_blob = opened
+        .repo
+        .write_blob(b"*.txt working-tree-encoding=UTF-16LE-BOM\n")
+        .unwrap()
+        .detach();
+    let unencodable_tree = write_raw_tree(vec![
+        TreeEntryObj {
+            mode: EntryKind::Blob.into(),
+            filename: ".gitattributes".into(),
+            oid: utf16_attrs_blob,
+        },
+        TreeEntryObj {
+            mode: EntryKind::Blob.into(),
+            filename: "bad.txt".into(),
+            oid: invalid_utf8_blob,
+        },
+    ]);
+    let unencodable_commit = opened
+        .repo
+        .write_object(gix::objs::Commit {
+            tree: unencodable_tree,
+            parents: vec![base_tip].into(),
+            author: gix::actor::Signature {
+                name: "Actor".into(),
+                email: "a@example.invalid".into(),
+                time: gix::date::Time::new(1700000010, 0),
+            },
+            committer: gix::actor::Signature {
+                name: "Actor".into(),
+                email: "a@example.invalid".into(),
+                time: gix::date::Time::new(1700000010, 0),
+            },
+            encoding: None,
+            message: "unencodable\n".into(),
+            extra_headers: Vec::new(),
+        })
+        .unwrap()
+        .detach();
+
+    let bool_set_commit = commit_tree_plumbing(
+        &repo_dir,
+        Some(base_tip),
+        &[
+            (".gitattributes", "*.txt working-tree-encoding\n"),
+            ("bad.txt", "hello\n"),
+        ],
+        "bool-set-encoding",
+    );
+    let bool_unset_commit = commit_tree_plumbing(
+        &repo_dir,
+        Some(base_tip),
+        &[
+            (".gitattributes", "*.txt -working-tree-encoding\n"),
+            ("bad.txt", "hello\n"),
+        ],
+        "bool-unset-encoding",
+    );
+
+    for (label, commit_id) in [
+        ("unencodable", unencodable_commit),
+        ("bool-set", bool_set_commit),
+        ("bool-unset", bool_unset_commit),
+    ] {
+        let dest = tmp.path().join(format!("wt-{label}"));
+        let err = add_detached_worktree_with_committer(
+            &opened,
+            &clean_env_minimal(),
+            &format!("wt-{label}"),
+            &dest,
+            commit_id,
+            &good_sig,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("encoding/filter preflight failed"),
+            "{label}: expected preflight encoding error, got: {err}"
+        );
+        assert!(
+            !dest.exists(),
+            "{label}: preflight failure must not create destination directory"
+        );
+        assert!(
+            !opened
+                .common_dir
+                .join("worktrees")
+                .join(format!("wt-{label}"))
+                .exists(),
+            "{label}: preflight failure must not create worktree admin directory"
+        );
+    }
+}
+
+#[test]
+fn materialized_worktree_populates_index_stats_and_preserves_racy_git_protection() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    run_git(&repo_dir, &["config", "core.autocrlf", "false"]);
+    run_git(&repo_dir, &["config", "core.filemode", "true"]);
+
+    fs::create_dir_all(repo_dir.join("scripts")).unwrap();
+    fs::write(repo_dir.join("hello.txt"), "hello\n").unwrap();
+    fs::write(repo_dir.join("empty.txt"), "").unwrap();
+    fs::write(repo_dir.join("scripts/run.sh"), "#!/bin/sh\necho ok\n").unwrap();
+    fs::set_permissions(
+        repo_dir.join("scripts/run.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    symlink("hello.txt", repo_dir.join("link.txt")).unwrap();
+    run_git(
+        &repo_dir,
+        &[
+            "add",
+            "hello.txt",
+            "empty.txt",
+            "scripts/run.sh",
+            "link.txt",
+        ],
+    );
+    run_git(&repo_dir, &["commit", "-m", "init files"]);
+    run_git(&repo_dir, &["branch", "wt-branch"]);
+    run_git(&repo_dir, &["branch", "wt-nosymlinks"]);
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let head_commit = opened.repo.head_commit().unwrap().id;
+    let good_sig = ActorSignature {
+        name: "Actor".into(),
+        email: "a@example.invalid".into(),
+        unix_seconds: 1700000000,
+        offset_minutes: 0,
+    };
+
+    let assert_stat_matches_disk = |wt: &std::path::Path, rel: &str| {
+        let wt_opened = open_fail_closed(wt, &env, &OpenHooks::default()).unwrap();
+        let index = wt_opened.repo.open_index().unwrap();
+        let entry = index
+            .entry_by_path(rel.into())
+            .unwrap_or_else(|| panic!("missing index entry for {rel}"));
+        assert_ne!(
+            entry.stat,
+            gix::index::entry::Stat::default(),
+            "expected populated non-zero index stat for {rel}"
+        );
+        let disk = fs::symlink_metadata(wt.join(rel)).unwrap();
+        assert_eq!(
+            entry.stat.mtime.secs,
+            disk.mtime() as u32,
+            "{rel} mtime.secs"
+        );
+        assert_eq!(
+            entry.stat.mtime.nsecs,
+            disk.mtime_nsec() as u32,
+            "{rel} mtime.nsecs"
+        );
+        assert_eq!(
+            entry.stat.ctime.secs,
+            disk.ctime() as u32,
+            "{rel} ctime.secs"
+        );
+        assert_eq!(
+            entry.stat.ctime.nsecs,
+            disk.ctime_nsec() as u32,
+            "{rel} ctime.nsecs"
+        );
+        assert_eq!(entry.stat.dev, disk.dev() as u32, "{rel} dev");
+        assert_eq!(entry.stat.ino, disk.ino() as u32, "{rel} ino");
+        assert_eq!(entry.stat.uid, disk.uid(), "{rel} uid");
+        assert_eq!(entry.stat.gid, disk.gid(), "{rel} gid");
+        assert_eq!(entry.stat.size, disk.len() as u32, "{rel} size");
+    };
+
+    // 1. Attached worktree populates index stats for regular, empty, and executable files.
+    let wt_attached = tmp.path().join("wt-attached");
+    add_attached_worktree(
+        &opened,
+        &env,
+        "wt-attached",
+        &wt_attached,
+        "refs/heads/wt-branch",
+    )
+    .unwrap();
+    for rel in ["hello.txt", "empty.txt", "scripts/run.sh"] {
+        assert_stat_matches_disk(&wt_attached, rel);
+    }
+    let wt_attached_opened = open_fail_closed(&wt_attached, &env, &OpenHooks::default()).unwrap();
+    let (clean_attached, _) = status_and_index_audit(&wt_attached_opened, false, None).unwrap();
+    assert!(
+        clean_attached.is_empty(),
+        "expected clean attached worktree status, got: {clean_attached:?}"
+    );
+    assert_eq!(run_git(&wt_attached, &["status", "--porcelain"]).trim(), "");
+
+    // 2. Detached worktree populates index stats AND preserves racy-git protection:
+    //    an immediate same-second, same-size overwrite MUST still be detected as modified!
+    let wt_detached = tmp.path().join("wt-detached");
+    add_detached_worktree_with_committer(
+        &opened,
+        &env,
+        "wt-detached",
+        &wt_detached,
+        head_commit,
+        &good_sig,
+        None,
+    )
+    .unwrap();
+    for rel in ["hello.txt", "empty.txt", "scripts/run.sh"] {
+        assert_stat_matches_disk(&wt_detached, rel);
+    }
+    let wt_detached_opened = open_fail_closed(&wt_detached, &env, &OpenHooks::default()).unwrap();
+    let (clean_detached, _) = status_and_index_audit(&wt_detached_opened, false, None).unwrap();
+    assert!(
+        clean_detached.is_empty(),
+        "expected clean detached worktree status, got: {clean_detached:?}"
+    );
+
+    // Same-length immediate rewrite right after materialization (racy-git window).
+    fs::write(wt_detached.join("hello.txt"), "HELLO\n").unwrap();
+    let (dirty_detached, _) = status_and_index_audit(&wt_detached_opened, false, None).unwrap();
+    assert_eq!(
+        dirty_detached.len(),
+        1,
+        "expected same-second same-size edit to be detected via racy-git, got: {dirty_detached:?}"
+    );
+    assert_eq!(dirty_detached[0].path, "hello.txt");
+    assert_ne!(dirty_detached[0].status & STATUS_WT_MODIFIED, 0);
+
+    // 3. core.symlinks=false writes symlink blobs as regular files and populates their stats too.
+    run_git(&repo_dir, &["config", "core.symlinks", "false"]);
+    let opened_nosym = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let wt_nosym = tmp.path().join("wt-nosym");
+    add_attached_worktree(
+        &opened_nosym,
+        &env,
+        "wt-nosym",
+        &wt_nosym,
+        "refs/heads/wt-nosymlinks",
+    )
+    .unwrap();
+    assert_stat_matches_disk(&wt_nosym, "link.txt");
+    let wt_nosym_opened = open_fail_closed(&wt_nosym, &env, &OpenHooks::default()).unwrap();
+    let (clean_nosym, _) = status_and_index_audit(&wt_nosym_opened, false, None).unwrap();
+    assert!(
+        clean_nosym.is_empty(),
+        "expected clean core.symlinks=false worktree status, got: {clean_nosym:?}"
+    );
 }
