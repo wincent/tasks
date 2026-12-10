@@ -958,10 +958,44 @@ fn auto_remove_merged_checkout(
     if source.locked || source.invalid_reason.is_some() {
         return Err("not an unlocked linked task checkout".to_string());
     }
+    let Some(ref branch) = source.head.branch else {
+        return Err("not an unlocked linked task checkout".to_string());
+    };
+    let Some(head_id) = source.head.id else {
+        return Err("task checkout has no commit".to_string());
+    };
 
-    // Re-confirm recorded topic and ensure branch is not another task's destination.
+    let lease_path = checkout_use_lock_path(state_dir, id);
+    let _lease = StateLock::try_exclusive(&lease_path).map_err(|e| match e {
+        LockError::Busy => "checkout is in use by tasks sh or cleanup".to_string(),
+        LockError::Io(msg) => msg,
+    })?;
+    let merge_lock_path = state_dir.join("merge.lock");
+    let _merge_lock = StateLock::try_exclusive(&merge_lock_path).map_err(|e| e.to_string())?;
+
+    // Open fresh metadata and pin source branch, destination ref, and
+    // `refs/heads/tasks` during verification and removal (matching `cleanup`).
     let fresh_store = TaskStore::open(opened, env)?;
-    if let Ok(fresh_task) = fresh_store.read(number) {
+    let metadata_head = fresh_store.current_head_id()?;
+    if metadata_head != fresh_store.head_id {
+        return Err("task metadata changed during merge cleanup; retry".to_string());
+    }
+    let dest_ref = format!("refs/heads/{topic}");
+    let dest_tip =
+        resolve_destination_tip(opened, topic, &fresh_store.config.default_target_branch)?;
+    let mut expected = BTreeMap::new();
+    expected.insert(branch.clone(), Some(head_id));
+    expected.insert(dest_ref, Some(dest_tip));
+    expected.insert(STORE_BRANCH.to_string(), Some(metadata_head));
+    let _refs = RefTransaction::lock_refs(opened, &expected).map_err(|e| e.to_string())?;
+
+    if !is_ancestor(opened, head_id, dest_tip)? {
+        return Err(format!("branch is not merged into local {topic}"));
+    }
+
+    // Re-confirm recorded topic (failing closed on ticket read errors) and
+    // ensure branch is not another task's committed or uncommitted destination.
+    if let Some(fresh_task) = fresh_store.read_optional(number)? {
         let rel = fresh_store.relative_path(&fresh_task);
         fresh_store.require_clean(&[&rel])?;
         let actual_topic = resolve_task_destination(&fresh_task, &fresh_store.config)?;
@@ -971,33 +1005,23 @@ fn auto_remove_merged_checkout(
             ));
         }
     }
-    if let Some(ref branch) = source.head.branch {
-        if let Some(short) = branch.strip_prefix("refs/heads/") {
-            let recorded = fresh_store.committed_topics()?;
-            let lower = short.to_ascii_lowercase();
-            let mut matched: Option<String> = None;
-            for (rec_topic, rec_id) in recorded {
-                if rec_topic.to_ascii_lowercase() == lower
-                    && matched.as_deref().is_none_or(|m| rec_id.as_str() < m)
-                {
-                    matched = Some(rec_id);
-                }
-            }
-            if let Some(rec_id) = matched {
-                return Err(format!(
-                    "branch is the recorded destination for {rec_id}; retarget that task first"
-                ));
+    if let Some(short) = branch.strip_prefix("refs/heads/") {
+        let recorded = fresh_store.recorded_topics()?;
+        let lower = short.to_lowercase();
+        let mut matched: Option<String> = None;
+        for (rec_topic, rec_id) in recorded {
+            if rec_topic.to_lowercase() == lower
+                && matched.as_deref().is_none_or(|m| rec_id.as_str() < m)
+            {
+                matched = Some(rec_id);
             }
         }
+        if let Some(rec_id) = matched {
+            return Err(format!(
+                "branch is the recorded destination for {rec_id}; retarget that task first"
+            ));
+        }
     }
-
-    let lease_path = checkout_use_lock_path(state_dir, id);
-    let _lease = StateLock::try_exclusive(&lease_path).map_err(|e| match e {
-        LockError::Busy => "checkout is in use by tasks sh or cleanup".to_string(),
-        LockError::Io(msg) => msg,
-    })?;
-    let merge_lock_path = state_dir.join("merge.lock");
-    let _merge_lock = StateLock::try_exclusive(&merge_lock_path).map_err(|e| e.to_string())?;
 
     let exp_paths = ExpectedWorktreePaths {
         git_dir: source.git_dir.clone(),

@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
@@ -8,8 +10,8 @@ use crate::fixtures::{
     init_tasks_repo_with, invoke_cli as invoke, run_git, tasks_cmd, test_sig_env, write_executable,
 };
 use tasks::cli::workflow::{
-    TaskSessionRecord, merge_task, read_task_session, resolve_hooks_dir,
-    run_hook_if_present_streaming, write_task_session,
+    TaskSessionRecord, merge_task, merge_task_with_presentation_and_cwd, read_task_session,
+    resolve_hooks_dir, run_hook_if_present_streaming, write_task_session,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::{
@@ -18,7 +20,8 @@ use tasks::inspect::{
 };
 use tasks::state::repo_state_dir;
 use tasks::store::TaskStore;
-use tasks::transactions::{commit_buffer, write_signed_commit};
+use tasks::terminal::Presentation;
+use tasks::transactions::{RefTransaction, commit_buffer, write_signed_commit};
 use tasks::worktrees::ActorSignature;
 use tempfile::TempDir;
 
@@ -2360,5 +2363,328 @@ fi
         let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
         let store = TaskStore::open(&opened, &env).unwrap();
         assert_eq!(store.read(1).unwrap().status, "merged");
+    }
+}
+
+struct PreAutoRemoveWriter<F> {
+    buf: Vec<u8>,
+    on_merged_headline: Option<F>,
+}
+
+impl<F: FnOnce()> PreAutoRemoveWriter<F> {
+    fn new(on_merged_headline: F) -> Self {
+        Self {
+            buf: Vec::new(),
+            on_merged_headline: Some(on_merged_headline),
+        }
+    }
+}
+
+impl<F: FnOnce()> Write for PreAutoRemoveWriter<F> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        if self.on_merged_headline.is_some()
+            && String::from_utf8_lossy(&self.buf).contains("merged into local ")
+        {
+            if let Some(cb) = self.on_merged_headline.take() {
+                cb();
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn auto_removal_protects_uncommitted_working_topics_and_rejects_corrupt_working_tickets() {
+    // 1. An uncommitted ticket in `tasks/` specifying `Topic: task/mrg-1` must
+    //    prevent post-merge auto-removal from deleting the task checkout.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_tasks_repo(&tmp, "MRG");
+        let (code, _, err) = invoke(&repo, &home, &["create", "Working topic", "--body", "b"]);
+        assert_eq!(code, 0, "{err}");
+
+        let wt = add_task_worktree(&repo, &tmp, "wt-working-topic", "task/mrg-1", "main");
+        fs::write(wt.join("feat.txt"), "feat\n").unwrap();
+        run_git(&wt, &["add", "feat.txt"]);
+        run_git(&wt, &["commit", "-m", "feat"]);
+
+        fs::write(
+            repo.join("tasks/MRG-2 Followup.md"),
+            "# MRG-2: Followup\n\nStatus: open\nTopic: TASK/MRG-1\n\n## Description\n\nTargets task/mrg-1.\n",
+        )
+        .unwrap();
+
+        let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+        assert_eq!(code, 0, "stderr={err}");
+        assert!(out.contains("merged into local main."), "out={out}");
+        assert!(
+            err.contains(&format!("Kept checkout {}: ", wt.display()))
+                && err.contains(
+                    "branch is the recorded destination for MRG-2; retarget that task first"
+                ),
+            "expected uncommitted working topic to protect checkout, got: {err}"
+        );
+        assert!(
+            wt.exists(),
+            "task worktree must be kept when an uncommitted working ticket targets its branch"
+        );
+    }
+
+    // 2. An uncommitted corrupt/conflicted sibling ticket in `tasks/` must cause
+    //    `recorded_topics()` to fail closed and preserve the task checkout.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_tasks_repo(&tmp, "MRG");
+        let (code, _, err) = invoke(&repo, &home, &["create", "Corrupt sibling", "--body", "b"]);
+        assert_eq!(code, 0, "{err}");
+
+        let wt = add_task_worktree(&repo, &tmp, "wt-corrupt-sibling", "task/mrg-1", "main");
+        fs::write(wt.join("feat.txt"), "feat\n").unwrap();
+        run_git(&wt, &["add", "feat.txt"]);
+        run_git(&wt, &["commit", "-m", "feat"]);
+
+        fs::write(
+            repo.join("tasks/MRG-2 Conflicted.md"),
+            "# MRG-2: Conflicted\n\n<<<<<<< HEAD\nStatus: open\nTopic: task/mrg-1\n=======\nStatus: open\n>>>>>>> other\n",
+        )
+        .unwrap();
+
+        let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+        assert_eq!(code, 0, "stderr={err}");
+        assert!(out.contains("merged into local main."), "out={out}");
+        assert!(
+            err.contains(&format!("Kept checkout {}: ", wt.display()))
+                && err.contains("merge conflict"),
+            "expected corrupt working ticket to fail closed during auto-removal, got: {err}"
+        );
+        assert!(
+            wt.exists(),
+            "task worktree must be kept when working_topics encounters conflict markers"
+        );
+    }
+}
+
+#[test]
+fn auto_removal_fails_closed_on_ticket_read_errors_and_pinned_refs() {
+    // Helper: runs `merge_task_with_presentation_and_cwd` with `mutate` invoked
+    // right after `commit_status_for_topic` and immediately before
+    // `auto_remove_merged_checkout`.
+    fn run_with_pre_removal_mutation(
+        label: &str,
+        mutate: impl FnOnce(&Path, &Path, &Path),
+        expected_err_substr: &str,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_tasks_repo(&tmp, "MRG");
+        let (code, _, err) = invoke(&repo, &home, &["create", label, "--body", "b"]);
+        assert_eq!(code, 0, "{err}");
+
+        let wt = add_task_worktree(&repo, &tmp, "wt-case", "task/mrg-1", "main");
+        fs::write(wt.join("feat.txt"), "feat\n").unwrap();
+        run_git(&wt, &["add", "feat.txt"]);
+        run_git(&wt, &["commit", "-m", "feat"]);
+
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::open(&opened, &env).unwrap();
+        let ticket_path = repo.join("tasks").join(format!("MRG-1 {label}.md"));
+        let repo_clone = repo.clone();
+        let wt_clone = wt.clone();
+        let mut out = PreAutoRemoveWriter::new(move || {
+            mutate(&repo_clone, &ticket_path, &wt_clone);
+        });
+        let mut err_buf = Vec::new();
+        merge_task_with_presentation_and_cwd(
+            &opened,
+            &env,
+            &mut store,
+            &repo,
+            1,
+            None,
+            &test_sig_env(),
+            &mut out,
+            &mut err_buf,
+            Presentation::default(),
+            Presentation::default(),
+        )
+        .unwrap_or_else(|e| panic!("[{label}] merge_task failed: {e:?}"));
+
+        let out_str = String::from_utf8_lossy(&out.buf);
+        let err_str = String::from_utf8_lossy(&err_buf);
+        assert!(
+            out_str.contains("merged into local main."),
+            "[{label}] out={out_str}"
+        );
+        assert!(
+            err_str.contains(&format!("Kept checkout {}: ", wt.display()))
+                && err_str.contains(expected_err_substr),
+            "[{label}] expected Kept checkout containing {expected_err_substr:?}, got: {err_str}"
+        );
+        assert!(
+            wt.exists(),
+            "[{label}] task worktree must be kept on auto-removal failure"
+        );
+    }
+
+    // 1. Committed merge conflict markers in the ticket file.
+    run_with_pre_removal_mutation(
+        "Conflict markers",
+        |repo, ticket_path, _| {
+            fs::write(
+                ticket_path,
+                "# MRG-1: Conflict markers\n\n<<<<<<< HEAD\nStatus: merged\n=======\nStatus: open\nTopic: other\n>>>>>>> branch\n",
+            )
+            .unwrap();
+            let tasks_dir = repo.join("tasks");
+            run_git(&tasks_dir, &["add", "."]);
+            run_git(
+                &tasks_dir,
+                &["commit", "-m", "corrupt ticket with conflict"],
+            );
+        },
+        "merge conflict",
+    );
+
+    // 2. Duplicate ticket file for the same number.
+    run_with_pre_removal_mutation(
+        "Duplicate ticket",
+        |repo, _, _| {
+            fs::write(
+                repo.join("tasks/MRG-1 Duplicate copy.md"),
+                "# MRG-1: Duplicate copy\n\nStatus: merged\n",
+            )
+            .unwrap();
+        },
+        "expected one MRG-1 task",
+    );
+
+    // 3. Invalid UTF-8 bytes in the ticket file.
+    run_with_pre_removal_mutation(
+        "Invalid utf8",
+        |_, ticket_path, _| {
+            fs::write(ticket_path, [0xff, 0xfe, 0x00]).unwrap();
+        },
+        "UTF-8",
+    );
+
+    // 4. Missing checked-out ticket file (still committed on `refs/heads/tasks`).
+    run_with_pre_removal_mutation(
+        "Missing file",
+        |_, ticket_path, _| {
+            fs::remove_file(ticket_path).unwrap();
+        },
+        "missing from the shared checkout",
+    );
+
+    // 5. Destination branch rewound after publication (no longer contains task tip).
+    run_with_pre_removal_mutation(
+        "Rewound dest",
+        |repo, _, _| {
+            let parent = run_git(repo, &["rev-parse", "main~1"]).trim().to_owned();
+            run_git(repo, &["update-ref", "refs/heads/main", &parent]);
+        },
+        "branch is not merged into local main",
+    );
+
+    // 6. Source branch moved before auto-removal (pinned by `RefTransaction::lock_refs`).
+    run_with_pre_removal_mutation(
+        "Moved source",
+        |_, _, wt| {
+            fs::write(wt.join("extra.txt"), "extra\n").unwrap();
+            run_git(wt, &["add", "extra.txt"]);
+            run_git(wt, &["commit", "-m", "extra commit"]);
+        },
+        "refs/heads/task/mrg-1",
+    );
+
+    // 7. Concurrent locks on `refs/heads/tasks`, `dest_ref`, or `source.head.branch`
+    //    held across auto-removal each fail `RefTransaction::lock_refs` and keep the checkout.
+    for locked_ref in [
+        "refs/heads/tasks",
+        "refs/heads/main",
+        "refs/heads/task/mrg-1",
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_tasks_repo(&tmp, "MRG");
+        let (code, _, err) = invoke(&repo, &home, &["create", "Locked ref", "--body", "b"]);
+        assert_eq!(code, 0, "{err}");
+
+        let wt = add_task_worktree(&repo, &tmp, "wt-locked-ref", "task/mrg-1", "main");
+        fs::write(wt.join("feat.txt"), "feat\n").unwrap();
+        run_git(&wt, &["add", "feat.txt"]);
+        run_git(&wt, &["commit", "-m", "feat"]);
+
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::open(&opened, &env).unwrap();
+
+        struct LockingWriter<'a> {
+            buf: Vec<u8>,
+            opened: &'a tasks::discovery::OpenedRepository,
+            locked_ref: &'static str,
+            held_tx: Option<RefTransaction<'a>>,
+        }
+        impl Write for LockingWriter<'_> {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.buf.extend_from_slice(data);
+                if self.held_tx.is_none()
+                    && String::from_utf8_lossy(&self.buf).contains("merged into local ")
+                {
+                    let head = reference_exact(self.opened, self.locked_ref)
+                        .unwrap()
+                        .id
+                        .unwrap();
+                    let mut expected = BTreeMap::new();
+                    expected.insert(self.locked_ref.to_string(), Some(head));
+                    self.held_tx = Some(RefTransaction::lock_refs(self.opened, &expected).unwrap());
+                }
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut out = LockingWriter {
+            buf: Vec::new(),
+            opened: &opened,
+            locked_ref,
+            held_tx: None,
+        };
+        let mut err_buf = Vec::new();
+        merge_task_with_presentation_and_cwd(
+            &opened,
+            &env,
+            &mut store,
+            &repo,
+            1,
+            None,
+            &test_sig_env(),
+            &mut out,
+            &mut err_buf,
+            Presentation::default(),
+            Presentation::default(),
+        )
+        .unwrap();
+
+        assert!(
+            out.held_tx.is_some(),
+            "expected pre-removal hook to acquire {locked_ref} lock"
+        );
+        let err_str = String::from_utf8_lossy(&err_buf);
+        assert!(
+            err_str.contains(&format!("Kept checkout {}: ", wt.display()))
+                && err_str.contains(locked_ref),
+            "expected Kept checkout due to locked {locked_ref}, got: {err_str}"
+        );
+        assert!(
+            wt.exists(),
+            "task worktree must be kept when {locked_ref} cannot be pinned"
+        );
     }
 }
