@@ -1,6 +1,6 @@
 # TASKS-435: Configure repo-local Cargo dependency cooldown in .cargo/config.toml
 
-Status: open
+Status: active
 
 ## Description
 
