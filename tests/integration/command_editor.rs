@@ -6,69 +6,23 @@ use std::time::Duration;
 use crate::common::{make_fifo, spawn_fifo_writer};
 use crate::fixtures::{
     PtyRunConfig, TASKS_BIN, clean_env, init_tasks_repo, init_tasks_repo_with, invoke_cli,
-    invoke_cli_stdin, isolated_cmd, run_git, run_tasks_pty_combined,
-    run_tasks_stdout_pty as run_stdout_pty_with, run_tasks_ui_pty as run_ui_pty_with, test_sig_env,
-    wait_until, write_executable,
+    invoke_cli_stdin, isolated_cmd, run_git, run_tasks_pty_combined, run_tasks_stdout_pty,
+    run_tasks_ui_pty, test_sig_env, wait_until, write_executable,
 };
 use tempfile::TempDir;
+
+const GIT_IDENTITY_VARS: &[&str] = &[
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "EMAIL",
+];
 
 fn setup_repo() -> (TempDir, PathBuf) {
     let tmp = TempDir::new().unwrap();
     let (root, _home) = init_tasks_repo(&tmp, "EXAMPLE");
     (tmp, root)
-}
-
-/// Run `tasks` with stdin and stderr attached to a real PTY and stdout piped
-/// (matching `path=$(tasks create|edit|close|comment ...)`).
-fn run_tasks_ui_pty(
-    cwd: &Path,
-    home: &Path,
-    args: &[&str],
-    extra_env: &[(&str, &str)],
-    remove_identity: bool,
-) -> (i32, String, String) {
-    const IDENTITY_VARS: &[&str] = &[
-        "GIT_AUTHOR_NAME",
-        "GIT_AUTHOR_EMAIL",
-        "GIT_COMMITTER_NAME",
-        "GIT_COMMITTER_EMAIL",
-        "EMAIL",
-    ];
-    run_ui_pty_with(
-        cwd,
-        home,
-        args,
-        PtyRunConfig {
-            rows: 40,
-            cols: 120,
-            disable_onlcr: false,
-            term: None,
-            extra_env,
-            remove_env: if remove_identity { IDENTITY_VARS } else { &[] },
-        },
-    )
-}
-
-/// Run `tasks` with stdout attached to a real PTY (`TERM=dumb`) and stderr piped.
-fn run_tasks_stdout_pty(
-    cwd: &Path,
-    home: &Path,
-    args: &[&str],
-    extra_env: &[(&str, &str)],
-) -> (i32, String, String) {
-    run_stdout_pty_with(
-        cwd,
-        home,
-        args,
-        PtyRunConfig {
-            rows: 40,
-            cols: 120,
-            disable_onlcr: false,
-            term: Some("dumb"),
-            extra_env,
-            remove_env: &[],
-        },
-    )
 }
 
 #[test]
@@ -181,12 +135,11 @@ printf '%s' "$TEST_NEW_CONTENT" > "$draft"
         &root,
         home,
         &["create", "Interactive task"],
-        &[
+        PtyRunConfig::interactive(&[
             ("VISUAL", editor.to_str().unwrap()),
             ("TEST_RECORD", record_file.to_str().unwrap()),
             ("TEST_NEW_CONTENT", "Created body via editor\n"),
-        ],
-        false,
+        ]),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(
@@ -236,12 +189,11 @@ printf '%s' "$TEST_NEW_CONTENT" > "$draft"
         &root,
         home,
         &["edit", "1"],
-        &[
+        PtyRunConfig::interactive(&[
             ("VISUAL", editor.to_str().unwrap()),
             ("TEST_RECORD", record_file.to_str().unwrap()),
             ("TEST_NEW_CONTENT", &edited_content),
-        ],
-        false,
+        ]),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(!stdout.contains("EDITOR_TUI_OUTPUT"), "stdout={stdout:?}");
@@ -282,12 +234,11 @@ printf '%s' "$TEST_NEW_CONTENT" > "$draft"
             &root,
             home,
             &[op, "1"],
-            &[
+            PtyRunConfig::interactive(&[
                 ("VISUAL", editor.to_str().unwrap()),
                 ("TEST_RECORD", record_file.to_str().unwrap()),
                 ("TEST_NEW_CONTENT", body),
-            ],
-            false,
+            ]),
         );
         assert_eq!(code, 0, "{op} stderr: {stderr}");
         assert!(
@@ -338,8 +289,12 @@ echo ran > "$TEST_MARKER"
         vec!["close", "1"],
         vec!["edit", "1"],
     ] {
-        let (code, stdout, stderr) =
-            run_tasks_ui_pty(&root, home, &args, &[("VISUAL", "'unterminated")], false);
+        let (code, stdout, stderr) = run_tasks_ui_pty(
+            &root,
+            home,
+            &args,
+            PtyRunConfig::interactive(&[("VISUAL", "'unterminated")]),
+        );
         assert_eq!(code, 1, "args={args:?} stderr={stderr:?}");
         assert!(stdout.is_empty());
         assert!(
@@ -365,11 +320,11 @@ echo ran > "$TEST_MARKER"
             &root,
             home,
             &args,
-            &[
+            PtyRunConfig::interactive(&[
                 ("VISUAL", sentinel_editor.to_str().unwrap()),
                 ("TEST_MARKER", marker.to_str().unwrap()),
-            ],
-            true,
+            ])
+            .with_remove_env(GIT_IDENTITY_VARS),
         );
         assert_eq!(code, 1, "missing identity args={args:?} stderr={stderr:?}");
         assert!(
@@ -390,11 +345,10 @@ echo ran > "$TEST_MARKER"
             &root,
             home,
             &args,
-            &[
+            PtyRunConfig::interactive(&[
                 ("VISUAL", sentinel_editor.to_str().unwrap()),
                 ("TEST_MARKER", marker.to_str().unwrap()),
-            ],
-            false,
+            ]),
         );
         assert_eq!(code, 1, "dirty preflight args={args:?} stderr={stderr:?}");
         assert!(
@@ -415,11 +369,10 @@ echo ran > "$TEST_MARKER"
         &root,
         home,
         &["create", "During merge"],
-        &[
+        PtyRunConfig::interactive(&[
             ("VISUAL", sentinel_editor.to_str().unwrap()),
             ("TEST_MARKER", marker.to_str().unwrap()),
-        ],
-        false,
+        ]),
     );
     fs::remove_file(tasks_git_dir.join("MERGE_HEAD")).unwrap();
     assert_eq!(code, 1, "create mid-op stderr={stderr:?}");
@@ -442,8 +395,7 @@ echo ran > "$TEST_MARKER"
             &root,
             home,
             &args,
-            &[("VISUAL", "/nonexistent/tasks-test-editor")],
-            false,
+            PtyRunConfig::interactive(&[("VISUAL", "/nonexistent/tasks-test-editor")]),
         );
         assert_eq!(code, 1, "spawn fail args={args:?} stderr={stderr:?}");
         assert!(
@@ -480,8 +432,7 @@ echo ran > "$TEST_MARKER"
             &root,
             home,
             &args,
-            &[("VISUAL", fail_editor.to_str().unwrap())],
-            false,
+            PtyRunConfig::interactive(&[("VISUAL", fail_editor.to_str().unwrap())]),
         );
         assert_eq!(code, 1, "fail exit args={args:?}");
         assert!(
@@ -496,8 +447,7 @@ echo ran > "$TEST_MARKER"
         &root,
         home,
         &["edit", "1"],
-        &[("VISUAL", fail_editor.to_str().unwrap())],
-        false,
+        PtyRunConfig::interactive(&[("VISUAL", fail_editor.to_str().unwrap())]),
     );
     assert_eq!(code, 1);
     assert!(
@@ -528,8 +478,7 @@ fn draft_retention_on_post_editor_failures() {
         &root,
         home,
         &["create", "Bad UTF8"],
-        &[("VISUAL", bad_utf8_editor.to_str().unwrap())],
-        false,
+        PtyRunConfig::interactive(&[("VISUAL", bad_utf8_editor.to_str().unwrap())]),
     );
     assert_eq!(code, 1);
     assert!(
@@ -563,8 +512,7 @@ fn draft_retention_on_post_editor_failures() {
         &root,
         home,
         &["edit", "1"],
-        &[("VISUAL", bad_heading_editor.to_str().unwrap())],
-        false,
+        PtyRunConfig::interactive(&[("VISUAL", bad_heading_editor.to_str().unwrap())]),
     );
     assert_eq!(code, 1);
     assert!(
@@ -600,8 +548,7 @@ printf '# EXAMPLE-1: Retain target\n\nStatus: open\n\n## Description\n\nMy local
         &root,
         home,
         &["edit", "1"],
-        &[("VISUAL", concurrent_editor.to_str().unwrap())],
-        false,
+        PtyRunConfig::interactive(&[("VISUAL", concurrent_editor.to_str().unwrap())]),
     );
     assert_eq!(code, 1);
     assert!(
@@ -645,8 +592,7 @@ printf 'Body whose commit will fail signing\n' > "$1"
         &root,
         home,
         &["create", "Signing fails"],
-        &[("VISUAL", break_signing_editor.to_str().unwrap())],
-        false,
+        PtyRunConfig::interactive(&[("VISUAL", break_signing_editor.to_str().unwrap())]),
     );
     assert_eq!(code, 1, "expected signing failure");
     let retained_line = stderr
@@ -700,8 +646,7 @@ printf 'Interactive comment body\n' > "$1"
         &root,
         home,
         &["comment", "1"],
-        &[("VISUAL", comment_editor.to_str().unwrap())],
-        false,
+        PtyRunConfig::interactive(&[("VISUAL", comment_editor.to_str().unwrap())]),
     );
     assert_eq!(code, 0, "interactive comment while locked failed: {stderr}");
     let (code, shown, _) = invoke_cli(&root, home, &["show", "1", "--raw"]);
@@ -720,11 +665,10 @@ printf 'Interactive comment body\n' > "$1"
         &root,
         home,
         &["close", "1"],
-        &[
+        PtyRunConfig::interactive(&[
             ("VISUAL", marker_editor.to_str().unwrap()),
             ("TEST_MARKER", marker.to_str().unwrap()),
-        ],
-        false,
+        ]),
     );
     assert_eq!(code, 1, "close should fail when locked");
     assert!(
@@ -763,8 +707,7 @@ sed 's/Updated while locked/Interactive body while locked/' "$1" > "$1.tmp" && m
         &root,
         home,
         &["edit", "1"],
-        &[("VISUAL", body_only_editor.to_str().unwrap())],
-        false,
+        PtyRunConfig::interactive(&[("VISUAL", body_only_editor.to_str().unwrap())]),
     );
     assert_eq!(
         code, 0,
@@ -782,8 +725,7 @@ awk '{ print; if ($0 == "Status: open") print "Topic: feat/locked" }' "$1" > "$1
         &root,
         home,
         &["edit", "1"],
-        &[("VISUAL", topic_change_editor.to_str().unwrap())],
-        false,
+        PtyRunConfig::interactive(&[("VISUAL", topic_change_editor.to_str().unwrap())]),
     );
     assert_eq!(code, 1, "topic change should require task lock");
     assert!(
@@ -836,12 +778,11 @@ done
             &root_bg,
             &home_bg,
             &["close", "1"],
-            &[
+            PtyRunConfig::interactive(&[
                 ("VISUAL", editor_bg.to_str().unwrap()),
                 ("TEST_READY", ready_bg.to_str().unwrap()),
                 ("TEST_PROCEED", proceed_bg.to_str().unwrap()),
-            ],
-            false,
+            ]),
         )
     });
     wait_until(Duration::from_secs(5), "close editor to open", || {
@@ -880,8 +821,7 @@ printf 'Closing note from editor\n' > "$1"
         &root,
         home,
         &["close", "1"],
-        &[("VISUAL", close_concurrent_editor.to_str().unwrap())],
-        false,
+        PtyRunConfig::interactive(&[("VISUAL", close_concurrent_editor.to_str().unwrap())]),
     );
     assert_eq!(code, 0, "close failed: {stderr}");
     let (code, shown, _) = invoke_cli(&root, home, &["show", "1", "--raw"]);
@@ -932,11 +872,10 @@ fn archived_rejection_and_conflict_marker_revalidation() {
             &root,
             home,
             &args,
-            &[
+            PtyRunConfig::interactive(&[
                 ("VISUAL", editor.to_str().unwrap()),
                 ("TEST_MARKER", marker.to_str().unwrap()),
-            ],
-            false,
+            ]),
         );
         assert_eq!(code, 1, "interactive archived args={args:?}");
         assert!(
@@ -977,8 +916,7 @@ fn archived_rejection_and_conflict_marker_revalidation() {
         &root,
         home,
         &["comment", "1"],
-        &[("VISUAL", conflict_editor.to_str().unwrap())],
-        false,
+        PtyRunConfig::interactive(&[("VISUAL", conflict_editor.to_str().unwrap())]),
     );
     assert_eq!(code, 1);
     assert!(
@@ -1065,8 +1003,7 @@ sed 's/Original\./Repaired./' "$1" > "$1.tmp" && mv "$1.tmp" "$1"
         &root,
         home,
         &["edit", "3"],
-        &[("VISUAL", repair_editor.to_str().unwrap())],
-        false,
+        PtyRunConfig::interactive(&[("VISUAL", repair_editor.to_str().unwrap())]),
     );
     assert_eq!(code, 0, "interactive self-heal failed: {stderr}");
     assert!(
@@ -1103,8 +1040,7 @@ awk '{ print; if ($0 == "Status: open") print "Topic: Task/Sneaky" }' "$1" > "$1
         &root,
         home,
         &["edit", "2"],
-        &[("VISUAL", reserved_topic_editor.to_str().unwrap())],
-        false,
+        PtyRunConfig::interactive(&[("VISUAL", reserved_topic_editor.to_str().unwrap())]),
     );
     assert_eq!(code, 1);
     assert!(stderr.contains("reserved task/"), "stderr={stderr:?}");
@@ -1215,7 +1151,12 @@ fn store_symlinks_large_file_preopen_collision_and_tty_sanitization() {
     );
     run_git(&tasks_dir, &["commit", "-m", "seed control artifact"]);
 
-    let (code, tty_list, err) = run_tasks_stdout_pty(&root, home, &["store", "1"], &[]);
+    let (code, tty_list, err) = run_tasks_stdout_pty(
+        &root,
+        home,
+        &["store", "1"],
+        PtyRunConfig::interactive(&[]).with_term(Some("dumb")),
+    );
     assert_eq!(code, 0, "err={err}");
     assert!(
         !tty_list.contains('\x1b') && !tty_list.contains('\x07') && !tty_list.contains('\u{009b}'),
@@ -1240,8 +1181,12 @@ fn store_symlinks_large_file_preopen_collision_and_tty_sanitization() {
     // Run from a sibling whose relative path to the repo doesn't have it, vs
     // creating a task repo inside a path with control chars so relative path to
     // tasks/storage/... contains the control sequence:
-    let (code, tty_save, err) =
-        run_tasks_stdout_pty(&ctrl_dir, home, &["store", "1", "clean.txt"], &[]);
+    let (code, tty_save, err) = run_tasks_stdout_pty(
+        &ctrl_dir,
+        home,
+        &["store", "1", "clean.txt"],
+        PtyRunConfig::interactive(&[]).with_term(Some("dumb")),
+    );
     assert_eq!(code, 0, "err={err}");
     assert_eq!(tty_save, "../tasks/storage/EXAMPLE-1/clean.txt\n");
 
@@ -1276,8 +1221,12 @@ fn store_symlinks_large_file_preopen_collision_and_tty_sanitization() {
     );
     let saved_in = linked.join("saved.txt");
     fs::write(&saved_in, "hello\n").unwrap();
-    let (code, tty_save_out, err) =
-        run_tasks_stdout_pty(&linked, home, &["store", "1", "saved.txt"], &[]);
+    let (code, tty_save_out, err) = run_tasks_stdout_pty(
+        &linked,
+        home,
+        &["store", "1", "saved.txt"],
+        PtyRunConfig::interactive(&[]).with_term(Some("dumb")),
+    );
     assert_eq!(code, 0, "err={err}");
     assert!(
         !tty_save_out.contains('\x1b') && !tty_save_out.contains('\x07'),

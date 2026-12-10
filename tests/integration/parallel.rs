@@ -10,8 +10,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::common::{PidGuard, ProcessGroupGuard, pgid_alive, pid_alive, send_signal};
 use crate::fixtures::{
-    clean_env, init_tasks_repo, invoke_cli as invoke_piped, open_pty_pair, read_pid_file,
-    set_task_status, tasks_cmd, test_sig_env, wait_until, write_executable,
+    PtyRunConfig, clean_env, create_task, init_tasks_repo, open_pty_pair, read_pid_file,
+    run_tasks_piped, run_tasks_pty_combined, set_task_status, tasks_cmd, test_sig_env, wait_until,
+    write_executable,
 };
 
 use tasks::cli::workflow::{
@@ -32,11 +33,6 @@ fn init_parallel_repo(tmp: &TempDir, prefix: &str) -> PathBuf {
     fs::create_dir_all(&info_dir).unwrap();
     fs::write(info_dir.join("exclude"), "/tasks/\n/.agent-worktrees/\n").unwrap();
     repo_dir
-}
-
-fn create_task(repo_dir: &Path, home: &Path, title: &str, body: &str) {
-    let (code, _, err) = invoke_piped(repo_dir, home, &["create", title, "--body", body]);
-    assert_eq!(code, 0, "create failed: {err}");
 }
 
 /// Regression test for TASKS-320 bug 1 & bug 2:
@@ -460,16 +456,17 @@ fn parallel_preflight_missing_task_and_missing_pi_emit_no_osc7501() {
     // 2. Missing `pi` on PATH via real binary -> fails fast with exact message.
     let empty_bin = tmp.path().join("empty-bin");
     fs::create_dir(&empty_bin).unwrap();
-    let output = tasks_cmd(&repo_dir, tmp.path())
-        .args(["run", "--parallel", "1", "2"])
-        .env("PATH", &empty_bin)
-        .env("TMUX", "/tmp/tmux-1,1,0")
-        .env("TERM", "tmux-256color")
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let (code, stdout, stderr) = run_tasks_piped(
+        &repo_dir,
+        tmp.path(),
+        &["run", "--parallel", "1", "2"],
+        &[
+            ("PATH", empty_bin.to_str().unwrap()),
+            ("TMUX", "/tmp/tmux-1,1,0"),
+            ("TERM", "tmux-256color"),
+        ],
+    );
+    assert_eq!(code, 1);
     assert!(
         stderr.contains("pi executable not found on PATH"),
         "stderr = {stderr:?}"
@@ -652,20 +649,19 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
     let test_path = format!("{}:{orig_path}", bin_dir.display());
 
     // 1. Concurrent merge of tasks 1 & 2 (non-TTY piped stdout/stderr).
-    let out1 = tasks_cmd(&repo_dir, tmp.path())
-        .args(["run", "--parallel", "1", "2"])
-        .env("PATH", &test_path)
-        .output()
-        .unwrap();
-    let stdout1 = String::from_utf8_lossy(&out1.stdout);
-    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    let (code1, stdout1, stderr1) = run_tasks_piped(
+        &repo_dir,
+        tmp.path(),
+        &["run", "--parallel", "1", "2"],
+        &[("PATH", &test_path)],
+    );
     let env = clean_env(tmp.path());
     let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
     let state_dir = repo_state_dir(&opened.common_dir);
-    assert!(
-        out1.status.success(),
-        "run --parallel 1 2 failed: status={:?}\nstdout={stdout1}\nstderr={stderr1}\nlog1={:?}\nlog2={:?}",
-        out1.status,
+    assert_eq!(
+        code1,
+        0,
+        "run --parallel 1 2 failed: code={code1}\nstdout={stdout1}\nstderr={stderr1}\nlog1={:?}\nlog2={:?}",
         fs::read_to_string(run_log_path(&state_dir, 1)),
         fs::read_to_string(run_log_path(&state_dir, 2)),
     );
@@ -692,13 +688,13 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
 
     // 2. Mixed success + blocked with `--no-merge`: task 4 succeeds (`done`), task 3 blocks.
     create_task(&repo_dir, tmp.path(), "Delta review", "implement delta");
-    let out2 = tasks_cmd(&repo_dir, tmp.path())
-        .args(["run", "--parallel", "--no-merge", "4", "3"])
-        .env("PATH", &test_path)
-        .output()
-        .unwrap();
-    assert_eq!(out2.status.code(), Some(1));
-    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    let (code2, stdout2, stderr2) = run_tasks_piped(
+        &repo_dir,
+        tmp.path(),
+        &["run", "--parallel", "--no-merge", "4", "3"],
+        &[("PATH", &test_path)],
+    );
+    assert_eq!(code2, 1);
     let log3 = run_log_path(&state_dir, 3).display().to_string();
     assert_eq!(
         stdout2,
@@ -706,7 +702,6 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
             "EXAMPLE-4  done  Delta review\nEXAMPLE-3  blocked  Gamma blocked\n  Log: {log3}\n  Needs attention: unit tests failed on gamma\n"
         )
     );
-    let stderr2 = String::from_utf8_lossy(&out2.stderr);
     assert!(
         !stderr2.contains("nono v0.9.0 capability sandbox"),
         "nono banner leaked to stderr: {stderr2:?}"
@@ -862,38 +857,21 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
     let test_path = format!("{}:{orig_path}", bin_dir.display());
 
     // 1. Real PTY with TERM=dumb skips alt-screen and OSC 7501.
-    let (mut master, slave) = open_pty_pair(30, 120, false);
-    let slave_out = slave.try_clone().unwrap();
-    let slave_err = slave.try_clone().unwrap();
-
-    let mut child = tasks_cmd(&repo_dir, tmp.path())
-        .args(["run", "--parallel", "1", "2"])
-        .env("PATH", &test_path)
-        .env("TMUX", "/tmp/tmux-1000/default,123,0")
-        .env("TERM", "dumb")
-        .stdin(Stdio::from(slave))
-        .stdout(Stdio::from(slave_out))
-        .stderr(Stdio::from(slave_err))
-        .spawn()
-        .unwrap();
-
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            match master.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            }
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-
-    let status = child.wait().unwrap();
-    let pty_out = reader.join().unwrap();
-    assert!(
-        status.success(),
-        "TERM=dumb run --parallel failed: {status:?}\n{pty_out:?}"
+    let (code, pty_out) = run_tasks_pty_combined(
+        &repo_dir,
+        tmp.path(),
+        &["run", "--parallel", "1", "2"],
+        PtyRunConfig::with_env(&[
+            ("PATH", &test_path),
+            ("TMUX", "/tmp/tmux-1000/default,123,0"),
+        ])
+        .with_rows(30)
+        .with_disable_onlcr(false)
+        .with_term(Some("dumb")),
+    );
+    assert_eq!(
+        code, 0,
+        "TERM=dumb run --parallel failed: code={code}\n{pty_out:?}"
     );
     for forbidden in [WATCH_ENTER, WATCH_LEAVE, "\x1b[?2026h", "7501;", "nono:"] {
         assert!(

@@ -11,8 +11,9 @@ use crate::common::{
     ProcessGroupGuard, fd_has_cloexec, pgid_alive, pid_alive, send_signal, spawn_with_inherited_fd,
 };
 use crate::fixtures::{
-    TASKS_BIN, TestEnv, clean_env, init_tasks_repo, invoke_cli, isolated_cmd, open_pty_pair,
-    parse_bg_pid, read_pid_file, run_git, test_sig_env, wait_until, write_executable,
+    SplitPtyMode, TASKS_BIN, TestEnv, clean_env, init_tasks_repo, invoke_cli, isolated_cmd,
+    parse_bg_pid, read_pid_file, run_git, spawn_split_pty, test_sig_env, wait_until,
+    write_executable,
 };
 
 use tasks::cli::workflow::{DetachedReady, checkout_session_path, read_task_session, run_log_path};
@@ -49,27 +50,12 @@ fn pi_tty_guard_archived_rejection_preflight_order_and_dirty_active_ticket() {
     assert_eq!(env.task_status(1), "open");
 
     // 1b. `tasks pi 1` with TTY stdout but piped stdin still refuses.
-    {
-        let (mut master, slave) = open_pty_pair(24, 120, true);
-        let mut cmd = env.base_cmd(&["pi", "1"], &[]);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::from(slave))
-            .stderr(Stdio::piped());
-        let child = cmd.spawn().unwrap();
-        drop(cmd);
-        let reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = master.read_to_end(&mut buf);
-            buf
-        });
-        let out = child.wait_with_output().unwrap();
-        let _ = reader.join();
-        assert_eq!(out.status.code(), Some(1));
-        assert!(
-            String::from_utf8_lossy(&out.stderr)
-                .contains("`tasks pi` requires a terminal; use `tasks run` for headless work")
-        );
-    }
+    let (code, _, err) = env.run_tasks_stdout_pty(&["pi", "1"], &[]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("`tasks pi` requires a terminal; use `tasks run` for headless work"),
+        "got: {err:?}"
+    );
 
     // 1c. Archived task rejection in `pi`, `run`, `run --parallel`, and `run --background`.
     let want_arch = "GRD-2 is archived; run 'tasks unarchive GRD-2' first";
@@ -181,33 +167,14 @@ wait
 
     // Attach PTY to stdout+stdin ONLY and pipe stderr so we assert OSC 7501 is
     // strictly on stdout and never on stderr.
-    let (mut out_master, out_slave) = open_pty_pair(24, 120, true);
-    let in_slave = out_slave.try_clone().unwrap();
-    let mut cmd = env.base_cmd(
+    let cmd = env.base_cmd(
         &["run", "1"],
         &[
             ("TMUX", "/tmp/tmux-1000/default,1,0"),
             ("TERM", "tmux-256color"),
         ],
     );
-    cmd.stdin(Stdio::from(in_slave))
-        .stdout(Stdio::from(out_slave))
-        .stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().unwrap();
-    drop(cmd);
-
-    let mut stderr_pipe = child.stderr.take().unwrap();
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = out_master.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    let child = spawn_split_pty(cmd, SplitPtyMode::StdinStdout, 24, 120, true);
 
     let mut guard = ProcessGroupGuard::new();
     let pi_pid = read_pid_file(&pid_file);
@@ -215,11 +182,9 @@ wait
     let grandchild_pid = read_pid_file(&child_pid_file);
     guard.push(grandchild_pid);
 
-    send_signal(child.id() as libc::pid_t, libc::SIGINT).expect("send SIGINT to tasks run");
+    send_signal(child.pid(), libc::SIGINT).expect("send SIGINT to tasks run");
 
-    let status = child.wait().unwrap();
-    let stdout = out_reader.join().unwrap();
-    let stderr = err_reader.join().unwrap();
+    let (status, stdout, stderr) = child.wait();
 
     assert_eq!(
         status.signal(),
@@ -263,40 +228,21 @@ wait
     // Also test foreground `tasks go` SIGINT -> OSC 7501 clear on stdout!
     let _ = fs::remove_file(&pid_file);
     let _ = fs::remove_file(&child_pid_file);
-    let (mut out_master2, out_slave2) = open_pty_pair(24, 120, true);
-    let in_slave2 = out_slave2.try_clone().unwrap();
-    let mut cmd2 = env.base_cmd(
+    let cmd2 = env.base_cmd(
         &["go", "Go interrupted"],
         &[
             ("TMUX", "/tmp/tmux-1000/default,1,0"),
             ("TERM", "tmux-256color"),
         ],
     );
-    cmd2.stdin(Stdio::from(in_slave2))
-        .stdout(Stdio::from(out_slave2))
-        .stderr(Stdio::piped());
-    let mut child2 = cmd2.spawn().unwrap();
-    drop(cmd2);
-    let mut stderr_pipe2 = child2.stderr.take().unwrap();
-    let out_reader2 = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = out_master2.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-    let err_reader2 = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe2.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    let child2 = spawn_split_pty(cmd2, SplitPtyMode::StdinStdout, 24, 120, true);
     let mut guard2 = ProcessGroupGuard::new();
     let pi_pid2 = read_pid_file(&pid_file);
     guard2.push(pi_pid2);
     let grandchild_pid2 = read_pid_file(&child_pid_file);
     guard2.push(grandchild_pid2);
-    send_signal(child2.id() as libc::pid_t, libc::SIGINT).expect("send SIGINT to tasks go");
-    let status2 = child2.wait().unwrap();
-    let stdout2 = out_reader2.join().unwrap();
-    let stderr2 = err_reader2.join().unwrap();
+    send_signal(child2.pid(), libc::SIGINT).expect("send SIGINT to tasks go");
+    let (status2, stdout2, stderr2) = child2.wait();
     assert_eq!(status2.signal(), Some(libc::SIGINT));
     wait_until(
         Duration::from_secs(5),

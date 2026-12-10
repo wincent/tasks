@@ -1,10 +1,9 @@
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
-use std::process::Command;
 
 use crate::common::is_root;
-use crate::fixtures::{generate_ssh_ed25519_keypair, write_executable};
+use crate::fixtures::{generate_ssh_ed25519_keypair, ssh_sign_git_payload, write_executable};
 use tasks::discovery::{ConfigRecord, ConfigScope};
 use tasks::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
 use tasks::worktrees::ActorSignature;
@@ -210,16 +209,7 @@ fn real_ssh_keygen_verify_time_respects_utc_across_timezones() {
     .unwrap();
 
     let payload = b"tree 0000000000000000000000000000000000000000\ncommitter Alice <alice@example.invalid> 1717245000 -0700\n\nmsg\n";
-    let payload_file = tmp.path().join("payload");
-    fs::write(&payload_file, payload).unwrap();
-    let sign = Command::new("ssh-keygen")
-        .args(["-Y", "sign", "-n", "git", "-f"])
-        .arg(&key_path)
-        .arg(&payload_file)
-        .output()
-        .expect("sign payload");
-    assert!(sign.status.success());
-    let sig = fs::read(tmp.path().join("payload.sig")).unwrap();
+    let sig = ssh_sign_git_payload(&key_path, payload);
 
     for tz in ["America/Los_Angeles", "Asia/Tokyo"] {
         let wrapper = tmp
@@ -371,16 +361,7 @@ committer Ren\xe9 <rene@example.invalid> 1717245000 -0700\n\
 encoding ISO-8859-1\n\
 \n\
 caf\xe9 \xff\n";
-    let payload_file = tmp.path().join("payload");
-    fs::write(&payload_file, payload).unwrap();
-    let sign = Command::new("ssh-keygen")
-        .args(["-Y", "sign", "-n", "git", "-f"])
-        .arg(&key_path)
-        .arg(&payload_file)
-        .output()
-        .expect("sign payload");
-    assert!(sign.status.success());
-    let sig = fs::read(tmp.path().join("payload.sig")).unwrap();
+    let sig = ssh_sign_git_payload(&key_path, payload);
 
     let records = vec![
         ConfigRecord {

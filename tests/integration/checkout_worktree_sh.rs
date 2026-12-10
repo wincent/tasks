@@ -2,14 +2,15 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use crate::common::{PidGuard, pid_alive, send_signal};
 use crate::fixtures::{
-    CliOpts, PtyRunConfig, clean_env, init_tasks_repo, invoke_cli, invoke_cli_with, read_pid_file,
-    run_git, run_tasks_stdout_pty, tasks_cmd, test_sig_env, wait_until, write_executable,
+    CliOpts, PtyRunConfig, clean_env, create_task, init_tasks_repo, invoke_cli, invoke_cli_with,
+    read_pid_file, run_git, run_tasks_piped, run_tasks_stdout_pty, tasks_cmd, test_sig_env,
+    wait_until, write_executable,
 };
 
 use tasks::cli::workflow::{
@@ -22,31 +23,12 @@ use tasks::store::TaskStore;
 use tasks::terminal::Presentation;
 use tempfile::TempDir;
 
-fn create_task(repo_dir: &Path, home: &Path, title: &str) {
-    let (code, _, err) = invoke_cli(repo_dir, home, &["create", title, "--body", "Task body"]);
-    assert_eq!(code, 0, "create failed: {err}");
-}
-
-fn run_tasks_bin(
-    cwd: &Path,
-    home: &Path,
-    extra_env: &[(&str, &str)],
-    args: &[&str],
-) -> std::process::Output {
-    let mut cmd = tasks_cmd(cwd, home);
-    cmd.env("TASKS_TERMINAL_STATUS", "off").args(args);
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    cmd.output().expect("run tasks binary")
-}
-
 #[test]
 fn primary_checkout_detection_and_bare_in_dot_git() {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo(&tmp, "EX");
-    create_task(&repo_dir, &home, "Primary task");
-    create_task(&repo_dir, &home, "Linked task");
+    create_task(&repo_dir, &home, "Primary task", "Task body");
+    create_task(&repo_dir, &home, "Linked task", "Task body");
 
     // Check out task/ex-1 directly in the primary worktree, and create a linked worktree for task 2.
     run_git(&repo_dir, &["checkout", "-b", "task/ex-1"]);
@@ -80,41 +62,28 @@ fn primary_checkout_detection_and_bare_in_dot_git() {
     assert_eq!(out.trim(), "../..");
 
     // 2. `tasks sh 1` runs in primary checkout (both implicit and explicit `--worktree`).
-    let sh_out = run_tasks_bin(&linked2, &home, &[], &["sh", "1", "/bin/pwd", "-P"]);
-    assert!(
-        sh_out.status.success(),
-        "sh implicit primary failed: {}",
-        String::from_utf8_lossy(&sh_out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&sh_out.stdout).trim(),
-        repo_dir.to_string_lossy()
-    );
+    let (sh_code, sh_out, sh_err) =
+        run_tasks_piped(&linked2, &home, &["sh", "1", "/bin/pwd", "-P"], &[]);
+    assert_eq!(sh_code, 0, "sh implicit primary failed: {sh_err}");
+    assert_eq!(sh_out.trim(), repo_dir.to_string_lossy());
 
-    let sh_out = run_tasks_bin(
+    let (sh_code, sh_out, sh_err) = run_tasks_piped(
         &linked2,
         &home,
-        &[],
         &["sh", "--worktree", "../..", "1", "/bin/pwd", "-P"],
+        &[],
     );
-    assert!(
-        sh_out.status.success(),
-        "sh explicit primary failed: {}",
-        String::from_utf8_lossy(&sh_out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&sh_out.stdout).trim(),
-        repo_dir.to_string_lossy()
-    );
+    assert_eq!(sh_code, 0, "sh explicit primary failed: {sh_err}");
+    assert_eq!(sh_out.trim(), repo_dir.to_string_lossy());
 
     // 3. `tasks run 1` rejects primary checkout even when primary is on task/ex-1.
     let bin_dir = tmp.path().join("mock-bin");
     fs::create_dir_all(&bin_dir).unwrap();
     write_executable(&bin_dir.join("pi"), "#!/bin/sh\nexit 0\n");
     let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
-    let run_out = run_tasks_bin(&repo_dir, &home, &[("PATH", &path_env)], &["run", "1"]);
-    assert_ne!(run_out.status.code(), Some(0));
-    let run_err = String::from_utf8_lossy(&run_out.stderr);
+    let (run_code, _, run_err) =
+        run_tasks_piped(&repo_dir, &home, &["run", "1"], &[("PATH", &path_env)]);
+    assert_ne!(run_code, 0);
     assert!(
         run_err.contains(
             "is the primary checkout; put the task branch in a linked worktree to run Pi"
@@ -176,7 +145,7 @@ fn primary_checkout_detection_and_bare_in_dot_git() {
         true,
     )
     .unwrap();
-    create_task(&main_wt, &home, "Bare task");
+    create_task(&main_wt, &home, "Bare task", "Task body");
     let bare_wt1 = bare_container.join("task-1");
     run_git(
         &main_wt,
@@ -201,8 +170,8 @@ fn primary_checkout_detection_and_bare_in_dot_git() {
 
 fn setup_ambiguous_checkouts(tmp: &TempDir) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
     let (repo_dir, home) = init_tasks_repo(tmp, "AMB");
-    create_task(&repo_dir, &home, "Ambiguous task");
-    create_task(&repo_dir, &home, "Second task");
+    create_task(&repo_dir, &home, "Ambiguous task", "Task body");
+    create_task(&repo_dir, &home, "Second task", "Task body");
 
     let wt_parent = repo_dir.join(".agent-worktrees");
     fs::create_dir_all(&wt_parent).unwrap();
@@ -271,10 +240,9 @@ fn ambiguous_checkouts_and_claim_disambiguation() {
     // Explicit `--worktree` disambiguates (including symlink).
     let link_b = tmp.path().join("link-to-b");
     symlink(&wt_b, &link_b).unwrap();
-    let sh_out = run_tasks_bin(
+    let (sh_code, sh_out, sh_err) = run_tasks_piped(
         &repo_dir,
         &home,
-        &[],
         &[
             "sh",
             "--worktree",
@@ -283,16 +251,10 @@ fn ambiguous_checkouts_and_claim_disambiguation() {
             "/bin/pwd",
             "-P",
         ],
+        &[],
     );
-    assert!(
-        sh_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&sh_out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&sh_out.stdout).trim(),
-        wt_b.to_string_lossy()
-    );
+    assert_eq!(sh_code, 0, "{sh_err}");
+    assert_eq!(sh_out.trim(), wt_b.to_string_lossy());
 
     // 2. `claim-1.json` disambiguates from primary, while caller checkout still wins from wt_a.
     let env = clean_env(&home);
@@ -457,10 +419,9 @@ fn invalid_worktree_metadata_and_corrupt_head_fail_closed() {
     );
 
     // Selecting unrelated healthy wt_a via `--worktree` avoids opening wt_2 and succeeds!
-    let sh_out = run_tasks_bin(
+    let (sh_code, sh_out, sh_err) = run_tasks_piped(
         &repo_dir,
         &home,
-        &[],
         &[
             "sh",
             "--worktree",
@@ -469,16 +430,13 @@ fn invalid_worktree_metadata_and_corrupt_head_fail_closed() {
             "/bin/pwd",
             "-P",
         ],
-    );
-    assert!(
-        sh_out.status.success(),
-        "selecting unrelated wt_a must not open corrupted wt_2: {}",
-        String::from_utf8_lossy(&sh_out.stderr)
+        &[],
     );
     assert_eq!(
-        String::from_utf8_lossy(&sh_out.stdout).trim(),
-        wt_a.to_string_lossy()
+        sh_code, 0,
+        "selecting unrelated wt_a must not open corrupted wt_2: {sh_err}"
     );
+    assert_eq!(sh_out.trim(), wt_a.to_string_lossy());
 
     // Selecting corrupted wt_2 directly propagates the HeadErr.
     let opened2 = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
@@ -503,7 +461,7 @@ fn invalid_worktree_metadata_and_corrupt_head_fail_closed() {
 fn worktree_relaxed_invalid_status_and_tty_sanitization() {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo(&tmp, "WT");
-    create_task(&repo_dir, &home, "Control path task");
+    create_task(&repo_dir, &home, "Control path task", "Task body");
 
     // Corrupt Status: in the ticket to verify `tasks worktree` uses relaxed lookup (`read_for_display`).
     let tasks_dir = repo_dir.join("tasks");
@@ -560,8 +518,8 @@ fn worktree_relaxed_invalid_status_and_tty_sanitization() {
 fn sh_and_run_worktree_strict_validation() {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo(&tmp, "VAL");
-    create_task(&repo_dir, &home, "Task one");
-    create_task(&repo_dir, &home, "Task two");
+    create_task(&repo_dir, &home, "Task one", "Task body");
+    create_task(&repo_dir, &home, "Task two", "Task body");
 
     let wt_parent = repo_dir.join(".agent-worktrees");
     fs::create_dir_all(&wt_parent).unwrap();
@@ -682,14 +640,13 @@ fn sh_and_run_worktree_strict_validation() {
     fs::create_dir_all(&bin_dir).unwrap();
     write_executable(&bin_dir.join("pi"), "#!/bin/sh\nexit 0\n");
     let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
-    let run_out = run_tasks_bin(
+    let (run_code, _, run_err) = run_tasks_piped(
         &repo_dir,
         &home,
-        &[("PATH", &path_env)],
         &["run", "1", "--worktree", wt_outside.to_str().unwrap()],
+        &[("PATH", &path_env)],
     );
-    assert_ne!(run_out.status.code(), Some(0));
-    let run_err = String::from_utf8_lossy(&run_out.stderr);
+    assert_ne!(run_code, 0);
     assert!(
         run_err.contains("is outside repository container"),
         "expected outside container error, got: {run_err}"
@@ -700,7 +657,7 @@ fn sh_and_run_worktree_strict_validation() {
 fn sh_shared_lock_survives_sigkill_and_background_child() {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo(&tmp, "LCK");
-    create_task(&repo_dir, &home, "Lock survival");
+    create_task(&repo_dir, &home, "Lock survival", "Task body");
 
     let wt_parent = repo_dir.join(".agent-worktrees");
     fs::create_dir_all(&wt_parent).unwrap();
@@ -756,12 +713,9 @@ fn sh_shared_lock_survives_sigkill_and_background_child() {
     drop(shared_ok);
 
     // Surviving child must still hold the shared checkout-use flock, blocking cleanup!
-    let cleanup_out = run_tasks_bin(&repo_dir, &home, &[], &["cleanup", "1", "--apply"]);
-    let cleanup_combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&cleanup_out.stdout),
-        String::from_utf8_lossy(&cleanup_out.stderr)
-    );
+    let (_, cleanup_out, cleanup_err) =
+        run_tasks_piped(&repo_dir, &home, &["cleanup", "1", "--apply"], &[]);
+    let cleanup_combined = format!("{cleanup_out}{cleanup_err}");
     assert!(
         cleanup_combined.contains("checkout is in use by tasks sh"),
         "cleanup must respect lent lock after SIGKILL: {cleanup_combined}"
@@ -786,13 +740,9 @@ fn sh_shared_lock_survives_sigkill_and_background_child() {
     // Part B: Background grandchild outliving `tasks sh` keeps protecting worktree until killed.
     let pid_file = tmp.path().join("bg.pid");
     let pid_tmp = tmp.path().join("bg.pid.tmp");
-    let bg_out = run_tasks_bin(
+    let (bg_code, _, bg_err) = run_tasks_piped(
         &repo_dir,
         &home,
-        &[
-            ("BG_PID_FILE", pid_file.to_str().unwrap()),
-            ("BG_PID_TMP", pid_tmp.to_str().unwrap()),
-        ],
         &[
             "sh",
             "1",
@@ -800,6 +750,10 @@ fn sh_shared_lock_survives_sigkill_and_background_child() {
             "/bin/sh",
             "-c",
             r#"sleep 60 </dev/null >/dev/null 2>&1 & printf '%s\n' "$!" > "$BG_PID_TMP" && mv "$BG_PID_TMP" "$BG_PID_FILE""#,
+        ],
+        &[
+            ("BG_PID_FILE", pid_file.to_str().unwrap()),
+            ("BG_PID_TMP", pid_tmp.to_str().unwrap()),
         ],
     );
     let bg_pid = if pid_file.exists() {
@@ -809,23 +763,16 @@ fn sh_shared_lock_survives_sigkill_and_background_child() {
     } else {
         None
     };
-    assert!(
-        bg_out.status.success(),
-        "background spawn via sh failed: {}",
-        String::from_utf8_lossy(&bg_out.stderr)
-    );
+    assert_eq!(bg_code, 0, "background spawn via sh failed: {bg_err}");
     let bg_pid = bg_pid.unwrap_or_else(|| {
         let pid = read_pid_file(&pid_file);
         guard.push(pid);
         pid
     });
 
-    let cleanup_out2 = run_tasks_bin(&repo_dir, &home, &[], &["cleanup", "1", "--apply"]);
-    let cleanup_combined2 = format!(
-        "{}{}",
-        String::from_utf8_lossy(&cleanup_out2.stdout),
-        String::from_utf8_lossy(&cleanup_out2.stderr)
-    );
+    let (_, cleanup_out2, cleanup_err2) =
+        run_tasks_piped(&repo_dir, &home, &["cleanup", "1", "--apply"], &[]);
+    let cleanup_combined2 = format!("{cleanup_out2}{cleanup_err2}");
     assert!(
         cleanup_combined2.contains("checkout is in use by tasks sh"),
         "cleanup must respect lent lock held by background grandchild: {cleanup_combined2}"
@@ -838,12 +785,11 @@ fn sh_shared_lock_survives_sigkill_and_background_child() {
         .expect("lease should release once background grandchild dies");
     drop(lock);
 
-    let cleanup_out3 = run_tasks_bin(&repo_dir, &home, &[], &["cleanup", "1", "--apply"]);
-    let cleanup_stdout3 = String::from_utf8_lossy(&cleanup_out3.stdout);
+    let (_, cleanup_stdout3, cleanup_stderr3) =
+        run_tasks_piped(&repo_dir, &home, &["cleanup", "1", "--apply"], &[]);
     assert!(
         cleanup_stdout3.contains("Removed"),
-        "cleanup should remove worktree once all holders exit: stdout={cleanup_stdout3}, stderr={}",
-        String::from_utf8_lossy(&cleanup_out3.stderr)
+        "cleanup should remove worktree once all holders exit: stdout={cleanup_stdout3}, stderr={cleanup_stderr3}"
     );
     assert!(!wt1_canon.exists());
 }
@@ -852,7 +798,7 @@ fn sh_shared_lock_survives_sigkill_and_background_child() {
 fn sh_sigterm_forwarding_escalation_and_parent_wifsignaled() {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo(&tmp, "SIG");
-    create_task(&repo_dir, &home, "Signal forwarding");
+    create_task(&repo_dir, &home, "Signal forwarding", "Task body");
     let mut guard = PidGuard::new();
 
     let wt_parent = repo_dir.join(".agent-worktrees");
@@ -955,7 +901,7 @@ fn sh_sigterm_forwarding_escalation_and_parent_wifsignaled() {
 fn sh_no_enoexec_sh_fallback_exit_127_and_posix_signal_names() {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo(&tmp, "EXE");
-    create_task(&repo_dir, &home, "Exec format and signals");
+    create_task(&repo_dir, &home, "Exec format and signals", "Task body");
 
     let wt_parent = repo_dir.join(".agent-worktrees");
     fs::create_dir_all(&wt_parent).unwrap();
@@ -968,16 +914,14 @@ fn sh_no_enoexec_sh_fallback_exit_127_and_posix_signal_names() {
     // 1. Executable without `#!` (triggers ENOEXEC): must NOT fall back to `/bin/sh` and must exit 127!
     let no_shebang = wt1.join("no-shebang");
     write_executable(&no_shebang, "echo SHOULD_NOT_EXECUTE_VIA_SH\n");
-    let out = run_tasks_bin(&repo_dir, &home, &[], &["sh", "1", "--", "./no-shebang"]);
+    let (code, stdout, stderr) =
+        run_tasks_piped(&repo_dir, &home, &["sh", "1", "--", "./no-shebang"], &[]);
     assert_eq!(
-        out.status.code(),
-        Some(127),
-        "ENOEXEC must exit 127: stdout={}, stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        code, 127,
+        "ENOEXEC must exit 127: stdout={stdout}, stderr={stderr}"
     );
     assert!(
-        !String::from_utf8_lossy(&out.stdout).contains("SHOULD_NOT_EXECUTE_VIA_SH"),
+        !stdout.contains("SHOULD_NOT_EXECUTE_VIA_SH"),
         "ENOEXEC must not fall back to /bin/sh"
     );
 
@@ -985,18 +929,13 @@ fn sh_no_enoexec_sh_fallback_exit_127_and_posix_signal_names() {
     let non_exec = wt1.join("not-executable");
     fs::write(&non_exec, b"#!/bin/sh\necho nope\n").unwrap();
     fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
-    let out = run_tasks_bin(
+    let (code, _, stderr) = run_tasks_piped(
         &repo_dir,
         &home,
-        &[],
         &["sh", "1", "--", "./not-executable"],
+        &[],
     );
-    assert_eq!(
-        out.status.code(),
-        Some(127),
-        "EACCES must exit 127: stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(code, 127, "EACCES must exit 127: stderr={stderr}");
 
     // 3. POSIX signal name formatting on stderr when child is killed by signal.
     for (kill_arg, sig_num, want_name) in [
@@ -1006,10 +945,9 @@ fn sh_no_enoexec_sh_fallback_exit_127_and_posix_signal_names() {
         ("ABRT", libc::SIGABRT, "abort trap"),
         ("USR1", libc::SIGUSR1, "user defined signal 1"),
     ] {
-        let out = run_tasks_bin(
+        let (code, _, stderr) = run_tasks_piped(
             &repo_dir,
             &home,
-            &[],
             &[
                 "sh",
                 "1",
@@ -1018,15 +956,13 @@ fn sh_no_enoexec_sh_fallback_exit_127_and_posix_signal_names() {
                 "-c",
                 &format!("kill -{kill_arg} $$"),
             ],
+            &[],
         );
         assert_eq!(
-            out.status.code(),
-            Some(128 + sig_num),
-            "signal {kill_arg}: status={:?}, stderr={}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
+            code,
+            128 + sig_num,
+            "signal {kill_arg}: code={code}, stderr={stderr}"
         );
-        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             stderr.contains(&format!("\"/bin/sh\": {want_name}")),
             "signal {kill_arg}: expected {want_name:?} in stderr, got: {stderr:?}"
@@ -1038,7 +974,7 @@ fn sh_no_enoexec_sh_fallback_exit_127_and_posix_signal_names() {
 fn worktree_real_pty_strips_ansi_and_bel() {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo(&tmp, "PWT");
-    create_task(&repo_dir, &home, "PTY sanitize");
+    create_task(&repo_dir, &home, "PTY sanitize", "Task body");
 
     let wt_parent = repo_dir.join(".agent-worktrees");
     fs::create_dir_all(&wt_parent).unwrap();
@@ -1059,14 +995,10 @@ fn worktree_real_pty_strips_ansi_and_bel() {
         &repo_dir,
         &home,
         &["worktree", "1"],
-        PtyRunConfig {
-            rows: 24,
-            cols: 100,
-            disable_onlcr: false,
-            term: None,
-            extra_env: &[("TASKS_TERMINAL_STATUS", "off")],
-            remove_env: &[],
-        },
+        PtyRunConfig::with_env(&[("TASKS_TERMINAL_STATUS", "off")])
+            .with_cols(100)
+            .with_disable_onlcr(false)
+            .with_term(None),
     );
     assert_eq!(code, 0, "out={pty_out:?}, stderr={stderr:?}");
     assert_eq!(pty_out, ".agent-worktrees/pwt-1-green-bel\n");
@@ -1077,7 +1009,7 @@ fn sh_propagates_exit_codes_verbatim_and_holds_shared_checkout_use_lock() {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo(&tmp, "SH");
     let env = clean_env(&home);
-    create_task(&repo_dir, &home, "Shell task");
+    create_task(&repo_dir, &home, "Shell task", "Task body");
 
     let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
     let store = TaskStore::open(&opened, &env).unwrap();
