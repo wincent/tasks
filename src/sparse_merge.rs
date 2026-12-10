@@ -374,7 +374,9 @@ pub fn merge_clean_into_index(
 
     if outcome.has_unresolved_conflicts(gix_merge::tree::TreatAsUnresolved::git()) {
         // Still check if current index has staged conflicts vs baseline first.
-        check_staged_vs_baseline(&before_index, &current_index, None)?;
+        let before = index_to_map(&before_index);
+        let current = index_to_map(&current_index);
+        check_staged_vs_baseline(&before, &current, None)?;
         return Err(SparseMergeError::Conflict);
     }
 
@@ -664,12 +666,10 @@ enum WorktreePathState {
 }
 
 fn check_staged_vs_baseline(
-    before_index: &gix::index::State,
-    current_index: &gix::index::State,
+    before: &BTreeMap<BString, EntrySnap>,
+    current: &BTreeMap<BString, EntrySnap>,
     after_map: Option<&BTreeMap<BString, EntrySnap>>,
 ) -> Result<(), SparseMergeError> {
-    let before = index_to_map(before_index);
-    let current = index_to_map(current_index);
     let mut all_paths: BTreeSet<&BStr> = BTreeSet::new();
     for p in before.keys() {
         all_paths.insert(p.as_bstr());
@@ -721,7 +721,7 @@ fn plan_sparse_transition(
     let current = index_to_map(current_index);
 
     if is_merge {
-        check_staged_vs_baseline(before_index, current_index, Some(&after))?;
+        check_staged_vs_baseline(&before, &current, Some(&after))?;
     }
 
     let omitted_in_after = compute_omitted_paths(&policy, after_index)?;
