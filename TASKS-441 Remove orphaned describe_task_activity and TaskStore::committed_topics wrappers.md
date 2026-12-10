@@ -1,6 +1,6 @@
 # TASKS-441: Remove orphaned describe_task_activity and TaskStore::committed_topics wrappers
 
-Status: open
+Status: active
 
 ## Description
 
