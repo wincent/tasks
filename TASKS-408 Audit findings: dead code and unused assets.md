@@ -1,6 +1,6 @@
 # TASKS-408: Audit findings: dead code and unused assets
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -36,3 +36,11 @@ The codebase is very clean overall. Found 2 verified dead-code items (`warning`)
 - **CLI flags, config keys, and dispatch shims**: All declared subcommands, options, short aliases, rejected flags, user config keys (`models.aliases`, `terminal.status`), and `.tasks.yml` keys (`prefix`, `default_target_branch`, `task_branch_prefix`) are live.
 - **`bin/` (16 scripts) and `.github/workflows/` (`ci.yml`, `release.yml`, `actions.lock`)**: Every script, internal helper function, workflow step, toolchain version (`1.100.1`), and locked action entry is live and consistent.
 - **`Cargo.toml`**: Direct dependencies (`gix`, `libc`, `serde`, `serde_json`, dev `tempfile`) and all 9 `gix` features match ADRs 0005 and 0013 and are exercised by production code and tests.
+
+## Closed (2026-12-10T11:47:28Z)
+
+Split all findings into a focused implementation task:
+
+- `TASKS-422`: Remove dead RefTransaction::close/RefTxError::Closed and StateLock::path (Findings 1 and 2)
+
+Rejected/deferred: None.
