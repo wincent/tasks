@@ -1,51 +1,21 @@
 use std::fs;
-use std::io::Read;
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::thread;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::common::{PidGuard, send_signal};
 use crate::fixtures::{
-    PtyRunConfig, drain_pty_master, init_tasks_repo, invoke_cli, open_pty_pair,
-    run_tasks_stdout_pty, tasks_cmd, wait_until, write_executable,
+    PtyRunConfig, SplitPtyMode, create_task, init_tasks_repo, run_tasks_piped,
+    run_tasks_stdout_pty, spawn_split_pty, tasks_cmd, wait_until, write_executable,
 };
 use tempfile::TempDir;
 
 fn setup_repo_with_task_body(body: &str) -> (TempDir, PathBuf, PathBuf, String) {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo(&tmp, "EXAMPLE");
-    let (code, task_path, err) =
-        invoke_cli(&repo_dir, &home, &["create", "Glow test", "--body", body]);
-    assert_eq!(code, 0, "tasks create failed: {err}");
-
-    let content = fs::read_to_string(task_path.trim()).unwrap();
+    let task_path = create_task(&repo_dir, &home, "Glow test", body);
+    let content = fs::read_to_string(task_path).unwrap();
     (tmp, repo_dir, home, content)
-}
-
-fn run_glow_pty(
-    cwd: &Path,
-    home: &Path,
-    path_env: &str,
-    extra_env: &[(&str, &str)],
-    args: &[&str],
-) -> (i32, String, String) {
-    let mut env_pairs = vec![("PATH", path_env)];
-    env_pairs.extend_from_slice(extra_env);
-    run_tasks_stdout_pty(
-        cwd,
-        home,
-        args,
-        PtyRunConfig {
-            rows: 40,
-            cols: 120,
-            disable_onlcr: false,
-            term: None,
-            extra_env: &env_pairs,
-            remove_env: &[],
-        },
-    )
 }
 
 #[test]
@@ -77,16 +47,16 @@ printf 'glow stderr note\n' >&2
     );
 
     let path_env = format!("{}:/usr/bin:/bin", tools.path().display());
-    let (code, stdout, stderr) = run_glow_pty(
+    let (code, stdout, stderr) = run_tasks_stdout_pty(
         &repo_dir,
         &home,
-        &path_env,
-        &[
+        &["show", "1"],
+        PtyRunConfig::interactive(&[
+            ("PATH", &path_env),
             ("GLOW_STDIN", stdin_file.to_str().unwrap()),
             ("GLOW_ARGS", args_file.to_str().unwrap()),
             ("GLOW_TTY", tty_file.to_str().unwrap()),
-        ],
-        &["show", "1"],
+        ]),
     );
 
     assert_eq!(code, 0, "stderr: {stderr}");
@@ -104,12 +74,11 @@ fn show_tty_falls_back_silently_when_glow_missing() {
     let sanitized = raw.replace(raw_body, "red visible");
     let empty_bin = TempDir::new().unwrap();
 
-    let (code, stdout, stderr) = run_glow_pty(
+    let (code, stdout, stderr) = run_tasks_stdout_pty(
         &repo_dir,
         &home,
-        empty_bin.path().to_str().unwrap(),
-        &[],
         &["show", "1"],
+        PtyRunConfig::interactive(&[("PATH", empty_bin.path().to_str().unwrap())]),
     );
 
     assert_eq!(code, 0, "stderr: {stderr}");
@@ -134,12 +103,14 @@ exit 7
 "#,
     );
     let path_env = format!("{}:/usr/bin:/bin", tools.path().display());
-    let (code, stdout, stderr) = run_glow_pty(
+    let (code, stdout, stderr) = run_tasks_stdout_pty(
         &repo_dir,
         &home,
-        &path_env,
-        &[("GLOW_STDIN", stdin_file.to_str().unwrap())],
         &["show", "1"],
+        PtyRunConfig::interactive(&[
+            ("PATH", &path_env),
+            ("GLOW_STDIN", stdin_file.to_str().unwrap()),
+        ]),
     );
     assert_eq!(code, 0);
     assert_eq!(fs::read_to_string(&stdin_file).unwrap(), sanitized);
@@ -156,7 +127,12 @@ exit 7
         "#!/bin/sh\ncat >/dev/null\nkill -KILL $$\n",
     );
     let killed_path = format!("{}:/usr/bin:/bin", killed_tools.path().display());
-    let (code, stdout, stderr) = run_glow_pty(&repo_dir, &home, &killed_path, &[], &["show", "1"]);
+    let (code, stdout, stderr) = run_tasks_stdout_pty(
+        &repo_dir,
+        &home,
+        &["show", "1"],
+        PtyRunConfig::interactive(&[("PATH", &killed_path)]),
+    );
     assert_eq!(code, 0);
     assert_eq!(stdout, sanitized);
     assert_eq!(
@@ -170,12 +146,11 @@ exit 7
         &bad_tools.path().join("glow"),
         "#!/nonexistent/interpreter/for/tasks-test\n",
     );
-    let (code, stdout, stderr) = run_glow_pty(
+    let (code, stdout, stderr) = run_tasks_stdout_pty(
         &repo_dir,
         &home,
-        bad_tools.path().to_str().unwrap(),
-        &[],
         &["show", "1"],
+        PtyRunConfig::interactive(&[("PATH", bad_tools.path().to_str().unwrap())]),
     );
     assert_eq!(code, 0);
     assert_eq!(stdout, sanitized);
@@ -200,7 +175,12 @@ fn show_tty_distinguishes_child_signal_fallback_from_parent_cancellation() {
             &format!("#!/bin/sh\ncat >/dev/null\nkill -{sig_name} $$\n"),
         );
         let path_env = format!("{}:/usr/bin:/bin", tools.path().display());
-        let (code, stdout, stderr) = run_glow_pty(&repo_dir, &home, &path_env, &[], &["show", "1"]);
+        let (code, stdout, stderr) = run_tasks_stdout_pty(
+            &repo_dir,
+            &home,
+            &["show", "1"],
+            PtyRunConfig::interactive(&[("PATH", &path_env)]),
+        );
         assert_eq!(code, 0, "child-only {sig_name}: stderr={stderr:?}");
         assert_eq!(
             stdout, sanitized,
@@ -227,40 +207,24 @@ exec sleep 10
         );
         let path_env = format!("{}:/usr/bin:/bin", tools.path().display());
 
-        let (master_file, slave_file) = open_pty_pair(40, 120, false);
-
         let mut cmd = tasks_cmd(&repo_dir, &home);
         cmd.env("PATH", &path_env)
             .env("GLOW_READY", &ready)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(slave_file))
-            .stderr(Stdio::piped())
             .args(["show", "1"]);
 
         let mut guard = PidGuard::new();
-        let mut child = cmd.spawn().expect("spawn tasks show");
-        guard.push(child.id() as libc::pid_t);
-        drop(cmd);
-
-        let mut stderr_pipe = child.stderr.take().expect("stderr pipe");
-        let stderr_thread = thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr_pipe.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
-        });
-        let stdout_thread = thread::spawn(move || drain_pty_master(master_file, true));
+        let child = spawn_split_pty(cmd, SplitPtyMode::Stdout, 40, 120, false);
+        guard.push(child.pid());
 
         wait_until(
             Duration::from_secs(5),
             &format!("fake glow ready file ({sig_name})"),
             || ready.exists(),
         );
-        send_signal(child.id() as libc::pid_t, sig_num)
+        send_signal(child.pid(), sig_num)
             .unwrap_or_else(|err| panic!("send SIG{sig_name} to tasks show failed: {err}"));
 
-        let status = child.wait().expect("wait tasks show");
-        let stdout = stdout_thread.join().expect("join stdout");
-        let stderr = stderr_thread.join().expect("join stderr");
+        let (status, stdout, stderr) = child.wait();
         assert_eq!(
             status.signal(),
             Some(sig_num),
@@ -296,12 +260,14 @@ echo "evil output"
     );
 
     for rel_path in [".", "./rel-bin", "rel-bin"] {
-        let (code, stdout, stderr) = run_glow_pty(
+        let (code, stdout, stderr) = run_tasks_stdout_pty(
             &repo_dir,
             &home,
-            rel_path,
-            &[("GLOW_INVOKED", invoked.to_str().unwrap())],
             &["show", "1"],
+            PtyRunConfig::interactive(&[
+                ("PATH", rel_path),
+                ("GLOW_INVOKED", invoked.to_str().unwrap()),
+            ]),
         );
         assert_eq!(code, 0, "PATH={rel_path}: stderr={stderr:?}");
         assert_eq!(stderr, "", "PATH={rel_path}: expected silent fallback");
@@ -332,12 +298,14 @@ echo invoked > "$GLOW_INVOKED"
     let path_env = format!("{}:/usr/bin:/bin", tools.path().display());
 
     // 1. --raw on a TTY skips glow and preserves escape sequences.
-    let (code, stdout, stderr) = run_glow_pty(
+    let (code, stdout, stderr) = run_tasks_stdout_pty(
         &repo_dir,
         &home,
-        &path_env,
-        &[("GLOW_INVOKED", invoked_file.to_str().unwrap())],
         &["show", "1", "--raw"],
+        PtyRunConfig::interactive(&[
+            ("PATH", &path_env),
+            ("GLOW_INVOKED", invoked_file.to_str().unwrap()),
+        ]),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stderr, "");
@@ -345,14 +313,17 @@ echo invoked > "$GLOW_INVOKED"
     assert!(!invoked_file.exists(), "glow should not run with --raw");
 
     // 2. Piped stdout (non-TTY) skips glow and preserves exact bytes.
-    let piped = tasks_cmd(&repo_dir, &home)
-        .env("PATH", &path_env)
-        .env("GLOW_INVOKED", &invoked_file)
-        .args(["show", "1"])
-        .output()
-        .expect("run piped tasks show");
-    assert!(piped.status.success());
-    assert_eq!(String::from_utf8(piped.stdout).unwrap(), raw);
-    assert_eq!(String::from_utf8(piped.stderr).unwrap(), "");
+    let (code, stdout, stderr) = run_tasks_piped(
+        &repo_dir,
+        &home,
+        &["show", "1"],
+        &[
+            ("PATH", &path_env),
+            ("GLOW_INVOKED", invoked_file.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(stdout, raw);
+    assert_eq!(stderr, "");
     assert!(!invoked_file.exists(), "glow should not run when piped");
 }

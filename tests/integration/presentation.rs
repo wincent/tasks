@@ -1,12 +1,11 @@
 use std::fs;
-use std::io::Read;
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
 use crate::fixtures::{
-    CliOpts, PtyRunConfig, clean_env, init_tasks_repo, invoke_cli, invoke_cli_with as invoke,
-    open_pty_pair, run_git, run_tasks_pty_combined, set_task_status, tasks_cmd, write_executable,
+    CliOpts, PtyRunConfig, SplitPtyMode, clean_env, init_tasks_repo, invoke_cli,
+    invoke_cli_with as invoke, run_git, run_tasks_pty_combined, set_task_status, spawn_split_pty,
+    tasks_cmd, write_executable,
 };
 
 use tasks::cli::workflow::{task_lock_path, watch_status_loop_with_status};
@@ -670,76 +669,23 @@ fn program_status_run_and_pi_tty_config_and_env_overrides() {
     );
     let no_gitconfig = tmp.path().join(".nonexistent-gitconfig");
 
-    let run_split_tty = |argv: &[&str],
-                         stdout_tty: bool,
-                         stderr_tty: bool,
-                         extra_env: &[(&str, &str)]|
-     -> (i32, String, String) {
-        let mut cmd = tasks_cmd(&repo_dir, &home);
-        cmd.args(argv)
-            .env("XDG_CONFIG_HOME", &xdg)
-            .env("PATH", &test_path)
-            .env("GIT_CONFIG_GLOBAL", &no_gitconfig)
-            .env("TMUX", "/tmp/tmux-1000/default,1,0")
-            .env("TERM", "xterm-256color");
-        for &(k, v) in extra_env {
-            cmd.env(k, v);
-        }
-
-        let (mut out_master, out_stdin_tty) = if stdout_tty {
-            let (m, s) = open_pty_pair(24, 120, false);
-            let s_in = s.try_clone().unwrap();
-            cmd.stdout(Stdio::from(s));
-            (Some(m), Some(s_in))
-        } else {
-            cmd.stdout(Stdio::piped());
-            (None, None)
-        };
-        let mut err_master = if stderr_tty {
-            let (m, s) = open_pty_pair(24, 120, false);
-            cmd.stderr(Stdio::from(s));
-            Some(m)
-        } else {
-            cmd.stderr(Stdio::piped());
-            None
-        };
-        if let Some(s_in) = out_stdin_tty {
-            cmd.stdin(Stdio::from(s_in));
-        } else {
-            cmd.stdin(Stdio::null());
-        }
-
-        let mut child = cmd.spawn().unwrap();
-        drop(cmd);
-
-        let out_pipe = child.stdout.take();
-        let err_pipe = child.stderr.take();
-        let out_thread = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut m) = out_master {
-                let _ = m.read_to_end(&mut buf);
-            } else if let Some(mut p) = out_pipe {
-                let _ = p.read_to_end(&mut buf);
+    let run_split_tty =
+        |argv: &[&str], mode: SplitPtyMode, extra_env: &[(&str, &str)]| -> (i32, String, String) {
+            let mut cmd = tasks_cmd(&repo_dir, &home);
+            cmd.args(argv)
+                .env("XDG_CONFIG_HOME", &xdg)
+                .env("PATH", &test_path)
+                .env("GIT_CONFIG_GLOBAL", &no_gitconfig)
+                .env("TMUX", "/tmp/tmux-1000/default,1,0")
+                .env("TERM", "xterm-256color");
+            for &(k, v) in extra_env {
+                cmd.env(k, v);
             }
-            String::from_utf8_lossy(&buf).into_owned()
-        });
-        let err_thread = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut m) = err_master {
-                let _ = m.read_to_end(&mut buf);
-            } else if let Some(mut p) = err_pipe {
-                let _ = p.read_to_end(&mut buf);
-            }
-            String::from_utf8_lossy(&buf).into_owned()
-        });
-        let status = child.wait().unwrap();
-        let out = out_thread.join().unwrap();
-        let err = err_thread.join().unwrap();
-        (status.code().unwrap_or(-1), out, err)
-    };
+            spawn_split_pty(cmd, mode, 24, 120, false).wait_code()
+        };
 
     // 1. stdout_is_tty=true, stderr_is_tty=false -> emits OSC 7501 on stdout ONLY!
-    let (code, out, err) = run_split_tty(&["run", "1"], true, false, &[]);
+    let (code, out, err) = run_split_tty(&["run", "1"], SplitPtyMode::StdinStdout, &[]);
     assert_eq!(code, 17, "err={err:?}");
     assert!(
         !err.contains("7501"),
@@ -751,7 +697,7 @@ fn program_status_run_and_pi_tty_config_and_env_overrides() {
     );
 
     // 2. stderr_is_tty=true, stdout_is_tty=false -> MUST NOT emit OSC 7501!
-    let (code, out, err) = run_split_tty(&["run", "1"], false, true, &[]);
+    let (code, out, err) = run_split_tty(&["run", "1"], SplitPtyMode::Stderr, &[]);
     assert_eq!(code, 17, "err={err:?}");
     assert!(
         !out.contains("7501") && !err.contains("7501"),
@@ -760,7 +706,7 @@ fn program_status_run_and_pi_tty_config_and_env_overrides() {
 
     // 3. `terminal.status: false` in config.yml suppresses OSC 7501.
     fs::write(xdg.join("tasks/config.yml"), "terminal:\n  status: false\n").unwrap();
-    let (code, out, err) = run_split_tty(&["run", "1"], true, false, &[]);
+    let (code, out, err) = run_split_tty(&["run", "1"], SplitPtyMode::StdinStdout, &[]);
     assert_eq!(code, 17);
     assert!(
         !out.contains("7501") && !err.contains("7501"),
@@ -770,8 +716,7 @@ fn program_status_run_and_pi_tty_config_and_env_overrides() {
     // 4. `TASKS_TERMINAL_STATUS=on` overrides `terminal.status: false`!
     let (code, out, err) = run_split_tty(
         &["run", "1"],
-        true,
-        false,
+        SplitPtyMode::StdinStdout,
         &[("TASKS_TERMINAL_STATUS", "on")],
     );
     assert_eq!(code, 17);
@@ -785,8 +730,7 @@ fn program_status_run_and_pi_tty_config_and_env_overrides() {
     fs::write(xdg.join("tasks/config.yml"), "terminal:\n  status: true\n").unwrap();
     let (code, out, err) = run_split_tty(
         &["run", "1"],
-        true,
-        false,
+        SplitPtyMode::StdinStdout,
         &[("TASKS_TERMINAL_STATUS", "off")],
     );
     assert_eq!(code, 17);
@@ -796,7 +740,7 @@ fn program_status_run_and_pi_tty_config_and_env_overrides() {
     );
 
     // 6. `pi` does NOT emit OSC 7501 even when enabled.
-    let (code, out, err) = run_split_tty(&["pi", "1"], true, false, &[]);
+    let (code, out, err) = run_split_tty(&["pi", "1"], SplitPtyMode::StdinStdout, &[]);
     assert_eq!(code, 17);
     assert!(
         !out.contains("7501") && !err.contains("7501"),

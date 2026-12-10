@@ -1,45 +1,17 @@
 use std::fs;
-use std::path::Path;
 use std::process::Stdio;
-use std::thread;
+use std::time::Duration;
 
 use crate::fixtures::{
-    PtyRunConfig, init_tasks_repo_with, invoke_cli, run_git, run_tasks_pty_combined,
-    run_tasks_pty_until, tasks_cmd, write_executable,
+    PtyRunConfig, init_tasks_repo_with, invoke_cli, run_git, run_tasks_piped,
+    run_tasks_pty_combined, run_tasks_pty_until, tasks_cmd, wait_child_exit, write_executable,
 };
 use tempfile::TempDir;
 
 fn pty_cfg<'a>(extra_env: &'a [(&'a str, &'a str)]) -> PtyRunConfig<'a> {
-    PtyRunConfig {
-        rows: 24,
-        cols: 100,
-        disable_onlcr: false,
-        extra_env,
-        ..PtyRunConfig::default()
-    }
-}
-
-fn run_piped_bin(
-    repo: &Path,
-    home: &Path,
-    args: &[&str],
-    extra_env: &[(&str, &str)],
-) -> (i32, String, String) {
-    let mut cmd = tasks_cmd(repo, home);
-    cmd.args(args)
-        .env("TERM", "xterm-256color")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    let out = cmd.output().expect("run tasks");
-    (
-        out.status.code().unwrap_or(1),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+    PtyRunConfig::with_env(extra_env)
+        .with_cols(100)
+        .with_disable_onlcr(false)
 }
 
 #[test]
@@ -329,7 +301,8 @@ fn run_missing_pi_needs_attention_styling_and_tail_header() {
     assert_eq!(code, 0, "{err}");
 
     // Missing `pi` on PATH fails cleanly BEFORE creating a worktree or printing launch header.
-    let (code, out, err) = run_piped_bin(&repo, &home, &["run", "1"], &[("PATH", "/usr/bin:/bin")]);
+    let (code, out, err) =
+        run_tasks_piped(&repo, &home, &["run", "1"], &[("PATH", "/usr/bin:/bin")]);
     assert_eq!(code, 1);
     assert!(out.is_empty(), "{out:?}");
     assert_eq!(err.trim(), "tasks: pi executable not found on PATH");
@@ -515,17 +488,11 @@ fn tail_epipe_invalid_header_legacy_launch_and_infer_wrapper() {
         assert_eq!(first_line.trim(), "[assistant]");
         // Dropping `reader` closes the read end of the pipe -> next write in child hits EPIPE!
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let status = loop {
-        if let Some(s) = child.try_wait().unwrap() {
-            break s;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "tasks tail hung after stdout pipe closed (EPIPE)"
-        );
-        thread::sleep(std::time::Duration::from_millis(20));
-    };
+    let status = wait_child_exit(
+        &mut child,
+        Duration::from_secs(5),
+        "tasks tail to exit after stdout pipe closed (EPIPE)",
+    );
     assert_eq!(
         status.code(),
         Some(0),
