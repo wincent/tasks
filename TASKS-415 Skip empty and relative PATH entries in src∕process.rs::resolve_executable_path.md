@@ -1,6 +1,6 @@
 # TASKS-415: Skip empty and relative PATH entries in src/process.rs::resolve_executable_path
 
-Status: open
+Status: active
 
 ## Description
 
