@@ -1390,8 +1390,22 @@ Keep comment.
         }
     }
 
+    fn assert_invalid_repo_config_cases(cases: &[(&str, &[u8], &str)]) {
+        for &(name, data, want_substr) in cases {
+            let err = parse_repo_config(data).unwrap_err();
+            assert!(
+                err.contains(want_substr),
+                "case {name}: error {err:?} missing substring {want_substr:?}"
+            );
+            assert!(
+                err.contains(CONFIG_SETUP),
+                "case {name}: error {err:?} missing guidance suffix {CONFIG_SETUP:?}"
+            );
+        }
+    }
+
     #[test]
-    fn parse_repo_config_task_branch_prefix_normalization_and_validation() {
+    fn parse_repo_config_normalizes_valid_task_branch_prefixes() {
         let valid_cases: &[(&str, &str, &str, &str)] = &[
             (
                 "omitted defaults to task/",
@@ -1515,8 +1529,11 @@ Keep comment.
             assert_eq!(cfg.default_target_branch, want_target, "case {name}");
             assert_eq!(cfg.task_branch_prefix, want_tbp, "case {name}");
         }
+    }
 
-        let invalid_cases: &[(&str, &[u8], &str)] = &[
+    #[test]
+    fn parse_repo_config_rejects_invalid_task_branch_prefix_syntax_and_reserved_names() {
+        assert_invalid_repo_config_cases(&[
             (
                 "empty prefix",
                 b"prefix: DEMO\ntask_branch_prefix: \"\"\n",
@@ -1667,6 +1684,12 @@ Keep comment.
                 b"prefix: DEMO\ntask_branch_prefix: 'foo\t/'\n",
                 "unsupported control character 0x09",
             ),
+        ]);
+    }
+
+    #[test]
+    fn parse_repo_config_rejects_task_branch_prefix_target_branch_conflicts() {
+        assert_invalid_repo_config_cases(&[
             (
                 "D/F conflict with implicit default_target_branch main",
                 b"prefix: DEMO\ntask_branch_prefix: main\n",
@@ -1722,19 +1745,7 @@ Keep comment.
                 b"prefix: DEMO\ndefault_target_branch: greg-hurrell-demo-1/sub\ntask_branch_prefix: greg-hurrell-\n",
                 "invalid default_target_branch",
             ),
-        ];
-
-        for &(name, data, want_substr) in invalid_cases {
-            let err = parse_repo_config(data).unwrap_err();
-            assert!(
-                err.contains(want_substr),
-                "case {name}: error {err:?} missing substring {want_substr:?}"
-            );
-            assert!(
-                err.contains(CONFIG_SETUP),
-                "case {name}: error {err:?} missing guidance suffix {CONFIG_SETUP:?}"
-            );
-        }
+        ]);
     }
 
     #[test]

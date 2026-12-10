@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::{Path, PathBuf};
 
 use crate::fixtures::{
     clean_env, generate_ssh_ed25519_keypair, git_cmd, invoke_cli, run_git, run_git_stdin,
@@ -15,9 +16,7 @@ use tasks::transactions::{
 use tasks::worktrees::ActorSignature;
 use tempfile::TempDir;
 
-#[test]
-fn sha256_full_core_workflow() {
-    let tmp = TempDir::new().unwrap();
+fn init_sha256_tasks_repo(tmp: &TempDir) -> PathBuf {
     let repo_dir = tmp.path().join("repo");
     fs::create_dir(&repo_dir).unwrap();
     run_git(&repo_dir, &["init", "--object-format=sha256", "-b", "main"]);
@@ -42,6 +41,21 @@ fn sha256_full_core_workflow() {
     let (code, out, err) = invoke_cli(&repo_dir, tmp.path(), &["init"]);
     assert_eq!(code, 0, "init failed: {err}");
     assert!(out.contains("tasks"), "got: {out}");
+    repo_dir
+}
+
+fn assert_git_fsck_clean(repo_dir: &Path) {
+    let fsck = run_git(repo_dir, &["fsck", "--full", "--strict"]);
+    assert!(
+        !fsck.contains("error") && !fsck.contains("missing"),
+        "git fsck reported issues: {fsck}"
+    );
+}
+
+#[test]
+fn sha256_task_lifecycle_create_edit_comment_archive_and_check() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_sha256_tasks_repo(&tmp);
 
     // `create`
     let (code, out, err) = invoke_cli(
@@ -126,6 +140,54 @@ fn sha256_full_core_workflow() {
     assert_eq!(code, 0, "status --json failed: {err}");
     let _: serde_json::Value = serde_json::from_str(&out).unwrap();
 
+    // `close`
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        tmp.path(),
+        &["close", "2", "--body", "Closed on SHA-256."],
+    );
+    assert_eq!(code, 0, "close failed: {err}");
+    let (code, out, err) = invoke_cli(&repo_dir, tmp.path(), &["show", "2"]);
+    assert_eq!(code, 0, "show 2 failed: {err}");
+    assert!(out.contains("Status: closed"), "got: {out}");
+
+    // `archive` & `unarchive`
+    let (code, _, err) = invoke_cli(&repo_dir, tmp.path(), &["archive", "1"]);
+    assert_eq!(code, 0, "archive failed: {err}");
+    let (code, out, err) = invoke_cli(
+        &repo_dir,
+        tmp.path(),
+        &["list", "all", "--include-archived"],
+    );
+    assert_eq!(code, 0, "list archived failed: {err}");
+    assert!(
+        out.contains("Renamed SHA-256 task (archived)"),
+        "got: {out}"
+    );
+
+    let (code, _, err) = invoke_cli(&repo_dir, tmp.path(), &["unarchive", "1"]);
+    assert_eq!(code, 0, "unarchive failed: {err}");
+
+    // `check`
+    let (code, out, err) = invoke_cli(&repo_dir, tmp.path(), &["check"]);
+    assert_eq!(code, 0, "check failed: {err}");
+    assert_eq!(out.trim(), "Checked 2 task(s): OK");
+
+    assert_git_fsck_clean(&repo_dir);
+}
+
+#[test]
+fn sha256_three_way_merge_creates_two_parent_commit_and_removes_worktree() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_sha256_tasks_repo(&tmp);
+
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        tmp.path(),
+        &["create", "Renamed SHA-256 task", "--body", "Merge body."],
+    );
+    assert_eq!(code, 0, "create 1 failed: {err}");
+
     // `merge` (three-way non-FF merge: advance `main` AND modify a separate file on `task/sha-1`)
     run_git(&repo_dir, &["branch", "task/sha-1", "main"]);
     let wt1 = tmp.path().join("wt-sha-1");
@@ -160,8 +222,42 @@ fn sha256_full_core_workflow() {
         assert_eq!(oid.len(), 64, "expected SHA-256 OID, got: {oid}");
     }
 
-    // Create a second task branch whose change is squash-merged into `main` so
-    // `tasks cleanup` exercises in-memory 3-way `merge_would_keep_tree` on SHA-256!
+    assert_git_fsck_clean(&repo_dir);
+}
+
+#[test]
+fn sha256_cleanup_removes_merged_and_squash_integrated_branches() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_sha256_tasks_repo(&tmp);
+
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        tmp.path(),
+        &["create", "Merged SHA-256 task", "--body", "Body 1."],
+    );
+    assert_eq!(code, 0, "create 1 failed: {err}");
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        tmp.path(),
+        &["create", "Squashed SHA-256 task", "--body", "Body 2."],
+    );
+    assert_eq!(code, 0, "create 2 failed: {err}");
+
+    // Task 1: merged directly into `main`.
+    run_git(&repo_dir, &["branch", "task/sha-1", "main"]);
+    let wt1 = tmp.path().join("wt-sha-1");
+    run_git(
+        &repo_dir,
+        &["worktree", "add", wt1.to_str().unwrap(), "task/sha-1"],
+    );
+    fs::write(wt1.join("sha256_feature.rs"), "pub fn sha256_ok() {}\n").unwrap();
+    run_git(&wt1, &["add", "sha256_feature.rs"]);
+    run_git(&wt1, &["commit", "-m", "add sha256 feature"]);
+    let (code, _, err) = invoke_cli(&repo_dir, tmp.path(), &["merge", "1"]);
+    assert_eq!(code, 0, "merge 1 failed: {err}");
+
+    // Task 2: squash-merged into `main` so `tasks cleanup` exercises in-memory
+    // 3-way `merge_would_keep_tree` on SHA-256.
     run_git(&repo_dir, &["branch", "task/sha-2", "main"]);
     let wt2 = tmp.path().join("wt-sha-2");
     run_git(
@@ -176,18 +272,14 @@ fn sha256_full_core_workflow() {
     run_git(&repo_dir, &["add", "squashed.txt"]);
     run_git(&repo_dir, &["commit", "-m", "squash onto main"]);
 
-    // `close` task 2
     let (code, _, err) = invoke_cli(
         &repo_dir,
         tmp.path(),
         &["close", "2", "--body", "Squashed onto main."],
     );
     assert_eq!(code, 0, "close failed: {err}");
-    let (code, out, err) = invoke_cli(&repo_dir, tmp.path(), &["show", "2"]);
-    assert_eq!(code, 0, "show 2 failed: {err}");
-    assert!(out.contains("Status: closed"), "got: {out}");
 
-    // `cleanup` preview and `--apply` (should clean up both `task/sha-1` and squash-integrated `task/sha-2`!)
+    // `cleanup` preview and `--apply` remove both `task/sha-1` and squash-integrated `task/sha-2`.
     let (code, out, err) = invoke_cli(&repo_dir, tmp.path(), &["cleanup"]);
     assert_eq!(code, 0, "cleanup preview failed: {err}");
     assert!(
@@ -207,34 +299,7 @@ fn sha256_full_core_workflow() {
     assert!(out.contains("Removed branch task/sha-2"), "got: {out}");
     assert!(!wt2.exists());
 
-    // `archive` & `unarchive`
-    let (code, _, err) = invoke_cli(&repo_dir, tmp.path(), &["archive", "1"]);
-    assert_eq!(code, 0, "archive failed: {err}");
-    let (code, out, err) = invoke_cli(
-        &repo_dir,
-        tmp.path(),
-        &["list", "all", "--include-archived"],
-    );
-    assert_eq!(code, 0, "list archived failed: {err}");
-    assert!(
-        out.contains("Renamed SHA-256 task (archived)"),
-        "got: {out}"
-    );
-
-    let (code, _, err) = invoke_cli(&repo_dir, tmp.path(), &["unarchive", "1"]);
-    assert_eq!(code, 0, "unarchive failed: {err}");
-
-    // `check`
-    let (code, out, err) = invoke_cli(&repo_dir, tmp.path(), &["check"]);
-    assert_eq!(code, 0, "check failed: {err}");
-    assert_eq!(out.trim(), "Checked 2 task(s): OK");
-
-    // Verify real `git fsck --full` accepts every object/tree/commit/ref written!
-    let fsck = run_git(&repo_dir, &["fsck", "--full", "--strict"]);
-    assert!(
-        !fsck.contains("error") && !fsck.contains("missing"),
-        "git fsck reported issues: {fsck}"
-    );
+    assert_git_fsck_clean(&repo_dir);
 }
 
 #[test]
