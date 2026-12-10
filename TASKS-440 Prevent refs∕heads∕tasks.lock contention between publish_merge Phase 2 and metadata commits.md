@@ -1,6 +1,6 @@
 # TASKS-440: Prevent refs/heads/tasks.lock contention between publish_merge Phase 2 and metadata commits
 
-Status: open
+Status: active
 
 ## Description
 
