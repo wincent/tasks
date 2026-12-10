@@ -1,6 +1,6 @@
 # TASKS-417: Pre-scan remote.*.url across scopes for hasconfig:remote.*.url: includes
 
-Status: open
+Status: active
 
 ## Description
 
