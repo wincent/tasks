@@ -1,6 +1,6 @@
 # TASKS-413: Handle multiple merge bases safely for criss-cross merges
 
-Status: active
+Status: merged
 
 ## Description
 
