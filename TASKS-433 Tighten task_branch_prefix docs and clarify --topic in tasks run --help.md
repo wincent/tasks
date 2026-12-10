@@ -1,6 +1,6 @@
 # TASKS-433: Tighten task_branch_prefix docs and clarify --topic in tasks run --help
 
-Status: open
+Status: active
 
 ## Description
 
