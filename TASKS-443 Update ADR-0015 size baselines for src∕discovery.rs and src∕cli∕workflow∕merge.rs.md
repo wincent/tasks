@@ -1,6 +1,6 @@
 # TASKS-443: Update ADR-0015 size baselines for src/discovery.rs and src/cli/workflow/merge.rs
 
-Status: active
+Status: merged
 
 ## Description
 
