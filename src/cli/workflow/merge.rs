@@ -36,7 +36,8 @@ use super::sessions::{
     TaskSessionRecord, acquire_task_lock, read_task_session, write_task_session,
 };
 use super::worktrees::{
-    TaskCheckout, checkout_use_lock_path, find_checkout, is_ancestor, retained_task_branch,
+    TaskCheckout, checkout_use_lock_path, find_checkout, is_ancestor, resolve_canonical_path,
+    retained_task_branch,
 };
 
 fn find_destination_checkout_once(
@@ -69,10 +70,23 @@ fn find_destination_checkout_once(
                 wt.path.display()
             ));
         }
+        let expected_git_dir = resolve_canonical_path(
+            &opened.common_dir.join("worktrees").join(&wt.name),
+        )
+        .map_err(|e| {
+            format!(
+                "cannot locate {topic} with invalid checkout {} ({e}); inspect `git worktree list`",
+                wt.path.display()
+            )
+        })?;
         let wt_open = open_fail_closed(&wt.path, env, &OpenHooks::default())
             .map_err(|e| format!("inspect linked checkout {}: {e}", wt.path.display()))?;
-        if wt_open.common_dir != opened.common_dir {
-            continue;
+        if wt_open.common_dir != opened.common_dir || wt_open.git_dir != expected_git_dir {
+            return Err(format!(
+                "cannot locate {topic} with invalid checkout {} (invalid .git link; expected gitdir {}); inspect `git worktree list`",
+                wt.path.display(),
+                expected_git_dir.display()
+            ));
         }
         let head = read_head(&wt_open)?;
         if head.branch.as_deref() == Some(dest_ref) {
