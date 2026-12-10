@@ -1,6 +1,6 @@
 # TASKS-420: Ensure ADR-0010 fsync and directory-sync durability in tasks worktree mirroring and linked worktree admin files
 
-Status: active
+Status: merged
 
 ## Description
 
