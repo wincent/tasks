@@ -1012,3 +1012,302 @@ fn xdg_git_config_supplies_branch_signature_identity() {
     assert_eq!(resolved.author.name, "XDG User");
     assert_eq!(resolved.author.email, "xdg@example.invalid");
 }
+
+#[test]
+fn upward_discovery_rejects_fifos_without_blocking() {
+    let tmp = TempDir::new().unwrap();
+    let env = clean_env_minimal();
+    let foreign_all = |_p: &Path| Ok(false);
+    let foreign_hooks = OpenHooks {
+        owner_check: Some(&foreign_all),
+        before_open: None,
+    };
+
+    // Nest cases inside a valid outer git repo to ensure FIFO rejection fails closed
+    // rather than silently ascending into a parent repository.
+    let outer = tmp.path().join("outer");
+    init_git_repo(&outer, false);
+
+    // 1. FIFO at `.git/HEAD` (including under untrusted foreign ownership).
+    let r_head = outer.join("fifo-head");
+    init_git_repo(&r_head, false);
+    fs::remove_file(r_head.join(".git/HEAD")).unwrap();
+    make_fifo(&r_head.join(".git/HEAD"));
+    for hooks in [OpenHooks::default(), foreign_hooks] {
+        let err = open_fail_closed(&r_head, &env, &hooks).unwrap_err();
+        assert!(
+            err.contains("non-regular HEAD"),
+            "expected non-regular HEAD rejection, got: {err}"
+        );
+    }
+
+    // 2. FIFO at `.git/commondir`.
+    let r_common = outer.join("fifo-commondir");
+    init_git_repo(&r_common, false);
+    make_fifo(&r_common.join(".git/commondir"));
+    let err = open_fail_closed(&r_common, &env, &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("non-regular commondir"),
+        "expected non-regular commondir rejection, got: {err}"
+    );
+
+    // 3. FIFO at `.git/gitdir` (both standalone and with commondir present in a linked worktree admin dir).
+    let r_gitdir = outer.join("fifo-gitdir");
+    init_git_repo(&r_gitdir, false);
+    make_fifo(&r_gitdir.join(".git/gitdir"));
+    let err = open_fail_closed(&r_gitdir, &env, &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("non-regular gitdir"),
+        "expected non-regular gitdir rejection, got: {err}"
+    );
+
+    let wt_host = tmp.path().join("wt-host");
+    init_git_repo(&wt_host, false);
+    commit_files(&wt_host, &[("a.txt", "1\n")], "init");
+    let wt_admin_checkout = tmp.path().join("wt-admin-checkout");
+    run_git(
+        &wt_host,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-fifo",
+            wt_admin_checkout.to_str().unwrap(),
+        ],
+    );
+    let wt_admin_dir = wt_host.join(".git/worktrees/wt-admin-checkout");
+    fs::remove_file(wt_admin_dir.join("gitdir")).unwrap();
+    make_fifo(&wt_admin_dir.join("gitdir"));
+    let err = open_fail_closed(&wt_admin_dir, &env, &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("non-regular gitdir"),
+        "expected non-regular gitdir rejection for linked worktree admin dir, got: {err}"
+    );
+    let err = open_fail_closed(&wt_admin_checkout, &env, &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("non-regular gitdir"),
+        "expected non-regular gitdir rejection via .git gitfile, got: {err}"
+    );
+
+    // 4. FIFO directly at `.git` and symlink at `.git` pointing to a FIFO.
+    let r_dotgit_fifo = outer.join("fifo-dot-git");
+    fs::create_dir_all(&r_dotgit_fifo).unwrap();
+    make_fifo(&r_dotgit_fifo.join(".git"));
+    let err = open_fail_closed(&r_dotgit_fifo, &env, &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("non-regular .git"),
+        "expected non-regular .git rejection for direct FIFO, got: {err}"
+    );
+
+    let r_dotgit_sym_fifo = outer.join("symlink-fifo-dot-git");
+    fs::create_dir_all(&r_dotgit_sym_fifo).unwrap();
+    let backing_fifo = tmp.path().join("dotgit-target.fifo");
+    make_fifo(&backing_fifo);
+    std::os::unix::fs::symlink(&backing_fifo, r_dotgit_sym_fifo.join(".git")).unwrap();
+    let err = open_fail_closed(&r_dotgit_sym_fifo, &env, &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("non-regular .git"),
+        "expected non-regular .git rejection for symlinked FIFO, got: {err}"
+    );
+
+    // 5. `.git` gitfile pointing to a gitdir with a FIFO at `HEAD` or `commondir`,
+    //    or pointing directly to a FIFO.
+    let gf_target_fifo = outer.join("gitfile-target-fifo");
+    fs::create_dir_all(&gf_target_fifo).unwrap();
+    fs::write(
+        gf_target_fifo.join(".git"),
+        format!("gitdir: {}\n", backing_fifo.display()),
+    )
+    .unwrap();
+    let err = open_fail_closed(&gf_target_fifo, &env, &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("non-directory .git gitdir target"),
+        "expected non-directory gitdir target rejection, got: {err}"
+    );
+
+    for (label, replace_existing) in [("HEAD", true), ("commondir", false)] {
+        let gd = tmp.path().join(format!("separate-fifo-{label}.git"));
+        init_git_repo(&gd, true);
+        let p = gd.join(label);
+        if replace_existing {
+            fs::remove_file(&p).unwrap();
+        }
+        make_fifo(&p);
+        let checkout = outer.join(format!("gitfile-fifo-{label}"));
+        fs::create_dir_all(&checkout).unwrap();
+        fs::write(checkout.join(".git"), format!("gitdir: {}\n", gd.display())).unwrap();
+        let err = open_fail_closed(&checkout, &env, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err.contains(&format!("non-regular {label}")),
+            "expected non-regular {label} rejection via .git gitfile, got: {err}"
+        );
+    }
+
+    // 6. Bare repository with FIFO at `HEAD`, `commondir`, or `gitdir`.
+    for (label, replace_existing) in [("HEAD", true), ("commondir", false), ("gitdir", false)] {
+        let bare = outer.join(format!("bare-fifo-{label}"));
+        init_git_repo(&bare, true);
+        let p = bare.join(label);
+        if replace_existing {
+            fs::remove_file(&p).unwrap();
+        }
+        make_fifo(&p);
+        let err = open_fail_closed(&bare, &env, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err.contains(&format!("non-regular {label}")),
+            "expected non-regular {label} rejection for bare candidate, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn post_open_work_dir_identity_verification_catches_swap_race() {
+    let tmp = TempDir::new().unwrap();
+    let env = clean_env_minimal();
+
+    // 1. Linked worktree: swap `work_dir` between preflight and `open_opts` with a
+    //    different directory whose `.git` file points back to the EXACT same `git_dir`
+    //    and `common_dir`. Only `work_dir` `(dev, ino)` changes.
+    let main_repo = tmp.path().join("main");
+    init_git_repo(&main_repo, false);
+    commit_files(&main_repo, &[("a.txt", "1\n")], "init");
+    let wt = tmp.path().join("wt");
+    run_git(
+        &main_repo,
+        &["worktree", "add", "-b", "wt-swap", wt.to_str().unwrap()],
+    );
+    let decoy_wt = tmp.path().join("decoy-wt");
+    fs::create_dir_all(&decoy_wt).unwrap();
+    fs::copy(wt.join(".git"), decoy_wt.join(".git")).unwrap();
+    let moved_wt = tmp.path().join("wt-moved");
+
+    let swap_wt = |_start: &Path, _gd: &Path| {
+        fs::rename(&wt, &moved_wt).map_err(|e| e.to_string())?;
+        fs::rename(&decoy_wt, &wt).map_err(|e| e.to_string())?;
+        Ok(())
+    };
+    let err = open_fail_closed(
+        &wt,
+        &env,
+        &OpenHooks {
+            owner_check: None,
+            before_open: Some(&swap_wt),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("changed during discovery"),
+        "expected post-open work_dir swap detection for linked worktree, got: {err}"
+    );
+
+    // 2. Separate-git-dir checkout: swap `work_dir` to another directory pointing to
+    //    the exact same `separate.git`.
+    let sep_gd = tmp.path().join("separate.git");
+    let sep_wd = tmp.path().join("separate-wd");
+    fs::create_dir_all(&sep_wd).unwrap();
+    run_git(
+        &sep_wd,
+        &[
+            "init",
+            "-b",
+            "main",
+            "--separate-git-dir",
+            sep_gd.to_str().unwrap(),
+        ],
+    );
+    let decoy_sep = tmp.path().join("decoy-separate-wd");
+    fs::create_dir_all(&decoy_sep).unwrap();
+    fs::copy(sep_wd.join(".git"), decoy_sep.join(".git")).unwrap();
+    let moved_sep = tmp.path().join("separate-wd-moved");
+
+    let swap_sep = |_start: &Path, _gd: &Path| {
+        fs::rename(&sep_wd, &moved_sep).map_err(|e| e.to_string())?;
+        fs::rename(&decoy_sep, &sep_wd).map_err(|e| e.to_string())?;
+        Ok(())
+    };
+    let err = open_fail_closed(
+        &sep_wd,
+        &env,
+        &OpenHooks {
+            owner_check: None,
+            before_open: Some(&swap_sep),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("changed during discovery"),
+        "expected post-open work_dir swap detection for separate-git-dir checkout, got: {err}"
+    );
+
+    // 3. Bare-in-.git container root (where `repo.workdir()` is `None` due to `core.bare = true`):
+    //    swapping the container directory while preserving the same symlinked `.git` target
+    //    must still fail post-open `work_dir` identity verification.
+    let shared_bare = tmp.path().join("shared-bare.git");
+    init_git_repo(&shared_bare, true);
+    let container = tmp.path().join("container");
+    let decoy_container = tmp.path().join("decoy-container");
+    fs::create_dir_all(&container).unwrap();
+    fs::create_dir_all(&decoy_container).unwrap();
+    std::os::unix::fs::symlink(&shared_bare, container.join(".git")).unwrap();
+    std::os::unix::fs::symlink(&shared_bare, decoy_container.join(".git")).unwrap();
+    let moved_container = tmp.path().join("container-moved");
+
+    let swap_container = |_start: &Path, _gd: &Path| {
+        fs::rename(&container, &moved_container).map_err(|e| e.to_string())?;
+        fs::rename(&decoy_container, &container).map_err(|e| e.to_string())?;
+        Ok(())
+    };
+    let err = open_fail_closed(
+        &container,
+        &env,
+        &OpenHooks {
+            owner_check: None,
+            before_open: Some(&swap_container),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("changed during discovery"),
+        "expected post-open work_dir swap detection for bare-in-.git container, got: {err}"
+    );
+}
+
+#[test]
+fn upward_discovery_honors_ceiling_directories_and_non_repo_head_entries() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo, false);
+    let sub = repo.join("sub");
+    let deep = sub.join("deep");
+    fs::create_dir_all(&deep).unwrap();
+
+    // Non-repo subdirectory named `HEAD/` and plain non-HEAD file named `HEAD` must not
+    // block upward discovery from finding the enclosing repository.
+    fs::create_dir_all(deep.join("HEAD")).unwrap();
+    fs::write(sub.join("HEAD"), "just some documentation text\n").unwrap();
+
+    let base_env = clean_env_minimal();
+    let opened = open_fail_closed(&deep, &base_env, &OpenHooks::default()).unwrap();
+    assert_eq!(opened.work_dir, Some(fs::canonicalize(&repo).unwrap()));
+
+    // Ceiling at `repo` stops upward discovery from `repo/sub/deep` before probing `repo`,
+    // while starting directly at `repo` still succeeds (matching Git semantics).
+    let mut env_at_repo = clean_env_minimal();
+    env_at_repo.git_ceiling_directories = Some(format!("relative-ignored:{}", repo.display()));
+    let err = open_fail_closed(&deep, &env_at_repo, &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("ceiling"),
+        "expected ceiling stop error, got: {err}"
+    );
+    open_fail_closed(&repo, &env_at_repo, &OpenHooks::default())
+        .expect("starting directly at ceiling directory must still discover repo");
+
+    // Ceiling at `repo/sub` also stops discovery from `repo/sub/deep`.
+    let mut env_at_sub = clean_env_minimal();
+    env_at_sub.git_ceiling_directories = Some(sub.display().to_string());
+    let err = open_fail_closed(&deep, &env_at_sub, &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("ceiling"),
+        "expected ceiling stop error at sub, got: {err}"
+    );
+}
