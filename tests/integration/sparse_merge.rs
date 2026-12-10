@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use crate::common::make_fifo;
 use crate::fixtures::{
-    clean_env, clean_env_minimal, commit_files, commit_tree_plumbing, init_git_repo, open_default,
-    run_git, snapshot_tree,
+    clean_env, clean_env_minimal, commit_files, commit_tree_plumbing, init_git_repo,
+    init_tasks_repo_with, invoke_cli, open_default, run_git, run_git_env, snapshot_tree,
 };
 use gix::bstr::ByteSlice;
 use gix::index::entry::Flags;
@@ -1697,4 +1697,222 @@ fn merge_would_keep_tree_and_cleanup_allowlist() {
         err.contains("unsupported cleanup merge policy"),
         "got: {err}"
     );
+}
+
+/// Build a criss-cross merge graph on `main` (`m_main`) and `task_branch` (`m_task`):
+///
+/// ```text
+///     R (f.txt = "base\n")
+///    / \
+/// b_main b_task   (b_main: "main-side\n", b_task: "task-side\n")
+///   |\ /|
+///   | X |
+///   |/ \|
+/// m_main m_task   (m_main keeps "main-side\n", m_task keeps "task-side\n")
+/// ```
+///
+/// `main_lca_newer` flips which LCA has the newer commit timestamp so `gix`'s
+/// single-LCA `merge_base` picks `b_main` vs `b_task` across the two orderings.
+fn build_criss_cross_history(
+    repo_dir: &Path,
+    dest_branch: &str,
+    task_branch: &str,
+    main_lca_newer: bool,
+) -> (gix::ObjectId, gix::ObjectId, gix::ObjectId, gix::ObjectId) {
+    let commit_at = |tree: &str, parents: &[&str], msg: &str, ts: &str| -> gix::ObjectId {
+        let mut args = vec!["commit-tree", tree];
+        for p in parents {
+            args.push("-p");
+            args.push(p);
+        }
+        args.push("-m");
+        args.push(msg);
+        let hex = run_git_env(
+            repo_dir,
+            &args,
+            &[("GIT_AUTHOR_DATE", ts), ("GIT_COMMITTER_DATE", ts)],
+        );
+        gix::ObjectId::from_hex(hex.trim().as_bytes()).unwrap()
+    };
+
+    let write_tree_for = |content: &str| -> String {
+        fs::write(repo_dir.join("f.txt"), content).unwrap();
+        run_git(repo_dir, &["add", "f.txt"]);
+        run_git(repo_dir, &["write-tree"]).trim().to_owned()
+    };
+
+    let base_tree = write_tree_for("base\n");
+    let root = commit_at(&base_tree, &[], "root", "1700000000 +0000");
+
+    let main_tree = write_tree_for("main-side\n");
+    let task_tree = write_tree_for("task-side\n");
+
+    let (main_ts, task_ts) = if main_lca_newer {
+        ("1700000200 +0000", "1700000100 +0000")
+    } else {
+        ("1700000100 +0000", "1700000200 +0000")
+    };
+    let root_hex = root.to_string();
+    let b_main = commit_at(&main_tree, &[&root_hex], "b_main", main_ts);
+    let b_task = commit_at(&task_tree, &[&root_hex], "b_task", task_ts);
+
+    let b_main_hex = b_main.to_string();
+    let b_task_hex = b_task.to_string();
+    let m_main = commit_at(
+        &main_tree,
+        &[&b_main_hex, &b_task_hex],
+        "m_main",
+        "1700000300 +0000",
+    );
+    let m_task = commit_at(
+        &task_tree,
+        &[&b_task_hex, &b_main_hex],
+        "m_task",
+        "1700000400 +0000",
+    );
+
+    run_git(
+        repo_dir,
+        &[
+            "update-ref",
+            &format!("refs/heads/{dest_branch}"),
+            &m_main.to_string(),
+        ],
+    );
+    run_git(
+        repo_dir,
+        &[
+            "update-ref",
+            &format!("refs/heads/{task_branch}"),
+            &m_task.to_string(),
+        ],
+    );
+    run_git(repo_dir, &["checkout", dest_branch]);
+    run_git(repo_dir, &["reset", "--hard", &m_main.to_string()]);
+
+    (b_main, b_task, m_main, m_task)
+}
+
+#[test]
+fn criss_cross_merge_refuses_multiple_merge_bases_in_both_lca_orderings() {
+    for main_lca_newer in [true, false] {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        init_git_repo(&repo_dir, false);
+        let (b_main, b_task, m_main, m_task) =
+            build_criss_cross_history(&repo_dir, "main", "task", main_lca_newer);
+
+        let opened = open_default(&repo_dir);
+        // Confirm the graph really has two distinct LCAs and that `merge_base`
+        // flips between `b_main` and `b_task` across the two orderings.
+        let bases: Vec<_> = opened
+            .repo
+            .merge_bases_many(m_main, &[m_task])
+            .unwrap()
+            .into_iter()
+            .map(|id| id.detach())
+            .collect();
+        assert_eq!(bases.len(), 2, "expected 2 LCAs, got {bases:?}");
+        assert!(bases.contains(&b_main) && bases.contains(&b_task));
+        let single_lca = opened
+            .repo
+            .merge_base(m_main, m_task)
+            .unwrap()
+            .unwrap()
+            .detach();
+        assert_eq!(
+            single_lca,
+            if main_lca_newer { b_main } else { b_task },
+            "single-LCA ordering must flip across main_lca_newer={main_lca_newer}"
+        );
+
+        let objs_dir = repo_dir.join(".git/objects");
+        let index_path = repo_dir.join(".git/index");
+        let before = snapshot_tree(&[&repo_dir, &objs_dir, &index_path]);
+
+        // `merge_clean_into_index` must fail closed without overwriting `main` or writing objects.
+        let merge_err = merge_clean_into_index(&opened, m_task).unwrap_err();
+        assert_eq!(
+            merge_err,
+            SparseMergeError::MultipleMergeBases,
+            "main_lca_newer={main_lca_newer}, got: {merge_err}"
+        );
+        assert!(
+            merge_err.to_string().contains("multiple merge bases"),
+            "got: {merge_err}"
+        );
+        assert!(!opened.git_dir.join("MERGE_HEAD").exists());
+        assert_eq!(
+            fs::read_to_string(repo_dir.join("f.txt")).unwrap(),
+            "main-side\n"
+        );
+        assert_eq!(
+            before,
+            snapshot_tree(&[&repo_dir, &objs_dir, &index_path]),
+            "failed criss-cross merge must leave worktree, ODB, and index untouched"
+        );
+
+        // `merge_would_keep_tree` must also fail closed in both checked-out and unchecked-out modes.
+        for checked_out in [true, false] {
+            let err = merge_would_keep_tree(
+                &opened,
+                &clean_env_minimal(),
+                m_task,
+                m_main,
+                "refs/heads/main",
+                checked_out,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("multiple merge bases"),
+                "main_lca_newer={main_lca_newer} checked_out={checked_out} got: {err}"
+            );
+        }
+    }
+
+    // End-to-end `tasks merge` CLI refuses criss-cross merges in both LCA orderings
+    // without silently overwriting `main`.
+    for main_lca_newer in [true, false] {
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, home) = init_tasks_repo_with(&tmp, "XCR", Some("main"), true);
+        let (code, _, err) = invoke_cli(
+            &repo_dir,
+            &home,
+            &["create", "Criss-cross task", "--body", "b"],
+        );
+        assert_eq!(code, 0, "create failed: {err}");
+
+        let (_, _, m_main, m_task) =
+            build_criss_cross_history(&repo_dir, "main", "task/xcr-1", main_lca_newer);
+        let wt = fs::canonicalize(tmp.path()).unwrap().join("wt-xcr-1");
+        run_git(
+            &repo_dir,
+            &["worktree", "add", wt.to_str().unwrap(), "task/xcr-1"],
+        );
+
+        let (code, _, err) = invoke_cli(&repo_dir, &home, &["merge", "1"]);
+        assert_ne!(
+            code, 0,
+            "tasks merge must refuse criss-cross merge (main_lca_newer={main_lca_newer})"
+        );
+        assert!(
+            err.contains("multiple merge bases"),
+            "expected multiple merge bases diagnostic (main_lca_newer={main_lca_newer}), got: {err}"
+        );
+        assert_eq!(
+            run_git(&repo_dir, &["rev-parse", "refs/heads/main"]).trim(),
+            m_main.to_string(),
+            "main ref must remain untouched"
+        );
+        assert_eq!(
+            run_git(&repo_dir, &["rev-parse", "refs/heads/task/xcr-1"]).trim(),
+            m_task.to_string(),
+            "task branch ref must remain untouched"
+        );
+        assert_eq!(
+            fs::read_to_string(repo_dir.join("f.txt")).unwrap(),
+            "main-side\n",
+            "main worktree must not be silently overwritten"
+        );
+    }
 }

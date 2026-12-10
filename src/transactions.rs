@@ -1360,15 +1360,22 @@ pub fn merge_would_keep_tree(
         .map_err(|e| format!("read cleanup source tree: {e}"))?
         .detach();
 
-    let base_tree = match mem_repo.merge_base(destination, source) {
-        Ok(Some(b)) => mem_repo
-            .find_commit(b.detach())
-            .map_err(|e| format!("read cleanup merge base: {e}"))?
-            .tree_id()
-            .map_err(|e| format!("read cleanup merge base tree: {e}"))?
-            .detach(),
-        Ok(None) | Err(_) => return Err("cannot find cleanup merge base".to_string()),
+    let bases = mem_repo
+        .merge_bases_many(destination, &[source])
+        .map_err(|_| "cannot find cleanup merge base".to_string())?;
+    let base_commit = match bases.as_slice() {
+        [] => return Err("cannot find cleanup merge base".to_string()),
+        [base] => base.detach(),
+        _ => {
+            return Err("cannot simulate cleanup merge with multiple merge bases".to_string());
+        }
     };
+    let base_tree = mem_repo
+        .find_commit(base_commit)
+        .map_err(|e| format!("read cleanup merge base: {e}"))?
+        .tree_id()
+        .map_err(|e| format!("read cleanup merge base tree: {e}"))?
+        .detach();
 
     // Always seed attribute stack from destination tree (IdMapping) for the
     // in-memory 3-way merge, then explicitly verify changed-path merge
