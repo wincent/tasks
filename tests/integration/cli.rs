@@ -2,21 +2,20 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Cursor;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::common::{make_fifo, spawn_fifo_writer};
 use crate::fixtures::{
-    CliOpts, PtyRunConfig, TASKS_BIN, clean_env, init_basic_repo, init_tasks_repo, invoke_cli,
-    invoke_cli_with as invoke, isolated_cmd, run_git, run_git_stdin, run_tasks_pty_combined,
-    run_tasks_pty_prompt, tasks_cmd, test_sig_env,
+    CliOpts, PtyRunConfig, TASKS_BIN, clean_env, init_basic_repo, init_tasks_repo,
+    init_tasks_repo_with, invoke_cli, invoke_cli_with as invoke, isolated_cmd, run_git,
+    run_git_stdin, run_tasks_pty_combined, run_tasks_pty_prompt, tasks_cmd, test_sig_env,
 };
 
 use tasks::cli::workflow::{
     checkout_use_lock_path, ensure_task_worktree, prepare_pi_session, task_lock_path,
 };
 use tasks::cli::{CliContext, run_cli};
-use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::state::{StateLock, repo_state_dir};
 use tasks::store::TaskStore;
 use tempfile::TempDir;
@@ -673,80 +672,6 @@ fn body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_oversize
 }
 
 #[test]
-fn git_config_global_dev_null_isolates_global_config() {
-    use tasks::discovery::load_system_and_global_records;
-
-    let tmp = TempDir::new().unwrap();
-    let (repo_dir, home) = init_tasks_repo(&tmp, "DEMO");
-
-    // Place a real ~/.gitconfig in HOME so we verify /dev/null isolates it rather than falling back.
-    fs::write(
-        home.join(".gitconfig"),
-        "[tasks-test]\n\tleaked = from-home\n",
-    )
-    .unwrap();
-
-    for dev_null in ["/dev/null", "//dev/./null"] {
-        let env = DiscoveryEnv {
-            home: Some(home.clone()),
-            git_config_nosystem: true,
-            git_config_global: Some(PathBuf::from(dev_null)),
-            ..Default::default()
-        };
-        let records = load_system_and_global_records(&env).unwrap();
-        assert!(
-            records.is_empty(),
-            "expected empty global records for GIT_CONFIG_GLOBAL={dev_null}, got: {records:?}"
-        );
-        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-        assert!(
-            !opened
-                .effective_records
-                .iter()
-                .any(|r| r.key == "tasks-test.leaked"),
-            "HOME/.gitconfig leaked despite GIT_CONFIG_GLOBAL={dev_null}"
-        );
-        assert!(
-            opened
-                .repo
-                .config_snapshot()
-                .string("tasks-test.leaked")
-                .is_none(),
-            "gix config snapshot leaked HOME/.gitconfig despite GIT_CONFIG_GLOBAL={dev_null}"
-        );
-    }
-
-    // Real binary succeeds with GIT_CONFIG_GLOBAL=/dev/null.
-    let out = tasks_cmd(&repo_dir, &home)
-        .args(["list"])
-        .output()
-        .expect("run tasks list with GIT_CONFIG_GLOBAL=/dev/null");
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "tasks list failed with GIT_CONFIG_GLOBAL=/dev/null: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    // Explicit [include] path = /dev/null inside repo .git/config is still rejected.
-    let cfg_path = repo_dir.join(".git/config");
-    let mut cfg = fs::read_to_string(&cfg_path).unwrap();
-    cfg.push_str("\n[include]\n\tpath = /dev/null\n");
-    fs::write(&cfg_path, cfg).unwrap();
-    let env = DiscoveryEnv {
-        home: Some(home),
-        git_config_nosystem: true,
-        git_config_global: Some(PathBuf::from("/dev/null")),
-        ..Default::default()
-    };
-    let err = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap_err();
-    assert!(
-        err.contains("non-regular"),
-        "expected repo [include] /dev/null to remain rejected, got: {err}"
-    );
-}
-
-#[test]
 fn help_trailing_option_validation_version_guard_and_hidden_help() {
     let tmp = TempDir::new().unwrap();
     let non_repo = tmp.path();
@@ -1353,4 +1278,213 @@ fn stdout_write_error_propagation_in_process_and_closed_pipe() {
             "binary {argv:?} expected broken pipe on stderr, got: {err_str:?}"
         );
     }
+}
+
+#[test]
+fn help_usage_exit_codes_and_mutating_typo_refusal() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo_with(&tmp, "DEMO", None, false);
+    let (code, out, err) = invoke_cli(&repo, &home, &["init"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.trim(),
+        fs::canonicalize(repo.join("tasks"))
+            .unwrap()
+            .display()
+            .to_string()
+    );
+
+    // `help <unknown>` exits 2.
+    let (code, _, err) = invoke_cli(&repo, &home, &["help", "unknowncmd"]);
+    assert_eq!(code, 2);
+    assert_eq!(err.trim(), "tasks: unknown command: unknowncmd");
+
+    // `help comment` and `help close` retain 2-space option indentation and full editor note.
+    for cmd in ["comment", "close"] {
+        let (code, out, _) = invoke_cli(&repo, &home, &["help", cmd]);
+        assert_eq!(code, 0);
+        assert!(
+            out.contains("\n  --body TEXT       Use the given text.\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Without either option, open your editor in an interactive terminal."),
+            "{out}"
+        );
+    }
+
+    // `help go`, `help create`, `help archive`, and `help list` stay aligned and accurate.
+    let (code, out, _) = invoke_cli(&repo, &home, &["help", "go"]);
+    assert_eq!(code, 0);
+    assert!(!out.contains("resume"), "{out}");
+    assert!(
+        out.contains("\n  --model MODEL    Override Pi's model for this launch.\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "\n  --topic BRANCH   Record a local branch to start from and merge into.\n                   If missing, create it from the default target branch on\n                   first launch.\n"
+        ),
+        "{out}"
+    );
+
+    let (code, out, _) = invoke_cli(&repo, &home, &["help", "create"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("Without --body or --body-file, open your editor in an interactive terminal."),
+        "{out}"
+    );
+
+    let (code, out, _) = invoke_cli(&repo, &home, &["help", "archive"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("Use `tasks unarchive NUMBER [NUMBER ...]` to restore tickets."),
+        "{out}"
+    );
+
+    let (code, out, _) = invoke_cli(&repo, &home, &["help", "list"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains(
+            "Usage: tasks list [S|--status S] [--query EXPR --include-archived --json --verbose]\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "  -q, --query EXPR    Narrow these results. Use `list all` for all statuses.\n"
+        ),
+        "{out}"
+    );
+
+    // Distinct usage error wording assertions (exit 2).
+    let (code, _, err) = invoke_cli(&repo, &home, &["list", "bogus"]);
+    assert_eq!(code, 2);
+    assert_eq!(err.trim(), "tasks: invalid status: bogus");
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["search"]);
+    assert_eq!(code, 2);
+    assert_eq!(
+        err.trim(),
+        "tasks: `tasks search` requires one literal title pattern (PATTERN)"
+    );
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["sh", "1"]);
+    assert_eq!(code, 2);
+    assert_eq!(
+        err.trim(),
+        "tasks: `tasks sh` expects a task number and a command"
+    );
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["config", "extra"]);
+    assert_eq!(code, 2);
+    assert_eq!(
+        err.trim(),
+        "tasks: `tasks config` expects 0 positional argument(s)"
+    );
+
+    // Flag-gated mutating typo (`cleanup --apply`) refuses with exit 2.
+    let (code, _, err) = invoke_cli(&repo, &home, &["clenaup", "--apply"]);
+    assert_eq!(code, 2);
+    assert_eq!(
+        err.trim(),
+        "tasks: subcommand `clenaup` does not exist; did you mean `cleanup`?"
+    );
+}
+
+#[test]
+fn show_archived_missing_diagnostics_and_check_multi_errors() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo_with(&tmp, "DEMO", None, false);
+    let (code, _, err) = invoke_cli(&repo, &home, &["init"]);
+    assert_eq!(code, 0, "{err}");
+
+    // Empty `show` diagnostic.
+    let (code, _, err) = invoke_cli(&repo, &home, &["show"]);
+    assert_eq!(code, 1);
+    assert_eq!(err.trim(), "tasks: no tasks in the shared store");
+
+    // Non-TTY create/comment/close without --body fail closed.
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "No body"]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        err.trim(),
+        "tasks: --body or --body-file is required outside an interactive terminal (use `--body-file -` for stdin)"
+    );
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "First", "--body", "Body"]);
+    assert_eq!(code, 0, "{err}");
+
+    for cmd in ["comment", "close"] {
+        let (code, _, err) = invoke_cli(&repo, &home, &[cmd, "1"]);
+        assert_eq!(code, 1);
+        assert_eq!(
+            err.trim(),
+            "tasks: --body or --body-file is required outside an interactive terminal (use `--body-file -` for stdin)"
+        );
+    }
+
+    // `worktree` on missing task exits 1; `sh` / `tail` / `merge` missing diagnostics.
+    let (code, _, err) = invoke_cli(&repo, &home, &["worktree", "99"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("DEMO-99"), "{err}");
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["sh", "1", "true"]);
+    assert_eq!(code, 1);
+    assert_eq!(err.trim(), "tasks: no checkout for DEMO-1");
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["tail", "1"]);
+    assert_eq!(code, 1);
+    assert_eq!(err.trim(), "tasks: no saved Pi session for DEMO-1");
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        err.trim(),
+        "tasks: no implementation branch for DEMO-1; use `tasks run 1`"
+    );
+
+    // Archived `show`: prepends blockquote notice normally; prints notice to stderr with `--raw`.
+    let (code, _, err) = invoke_cli(&repo, &home, &["archive", "1"]);
+    assert_eq!(code, 0, "{err}");
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["show", "1"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.starts_with("> DEMO-1 is archived.\n\n# DEMO-1: First\n"),
+        "{out:?}"
+    );
+    assert!(err.is_empty());
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["show", "1", "--raw"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("# DEMO-1: First\n"), "{out:?}");
+    assert_eq!(err.trim(), "DEMO-1 is archived.");
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["unarchive", "1"]);
+    assert_eq!(code, 0, "{err}");
+
+    // `check` reports ALL malformed files with full paths in one pass.
+    let td = repo.join("tasks");
+    fs::write(
+        td.join("DEMO-2 Bad status.md"),
+        "# DEMO-2: Bad status\n\nStatus: bogus\n",
+    )
+    .unwrap();
+    fs::write(
+        td.join("DEMO-3 Bad heading.md"),
+        "# DEMO-99: Bad heading\n\nStatus: open\n",
+    )
+    .unwrap();
+    run_git(&td, &["add", "."]);
+    run_git(&td, &["commit", "-m", "add malformed tickets"]);
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["check"]);
+    assert_eq!(code, 1);
+    let canon_td = fs::canonicalize(&td).unwrap();
+    assert!(
+        err.contains(&format!("{}/DEMO-2 Bad status.md:", canon_td.display()))
+            && err.contains(&format!("{}/DEMO-3 Bad heading.md:", canon_td.display())),
+        "expected both full-path errors, got: {err:?}"
+    );
 }

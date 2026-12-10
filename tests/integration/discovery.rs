@@ -3,10 +3,14 @@ use std::path::{Path, PathBuf};
 
 use crate::common::make_fifo;
 use crate::fixtures::{
-    clean_env_minimal, commit_files, env_with_counted, init_git_repo, run_git, snapshot_tree,
+    clean_env_minimal, commit_files, env_with_counted, init_git_repo, init_tasks_repo, run_git,
+    snapshot_tree, tasks_cmd,
 };
 use gix::bstr::ByteSlice;
-use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed, prospective_worktree_config};
+use tasks::discovery::{
+    DiscoveryEnv, OpenHooks, load_system_and_global_records, open_fail_closed,
+    prospective_worktree_config,
+};
 use tasks::inspect::{STATUS_IGNORED, STATUS_WT_NEW, status_and_index_audit};
 use tasks::transactions::{SignatureEnv, branch_signatures, evaluate_branch_config};
 use tempfile::TempDir;
@@ -1552,5 +1556,77 @@ fn hasconfig_remote_url_prescans_across_scopes_and_ordering() {
             "yes"
         ),
         "disabled config.worktree must not contribute remote.*.url to hasconfig pre-scan"
+    );
+}
+
+#[test]
+fn git_config_global_dev_null_isolates_global_config() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo(&tmp, "DEMO");
+
+    // Place a real ~/.gitconfig in HOME so we verify /dev/null isolates it rather than falling back.
+    fs::write(
+        home.join(".gitconfig"),
+        "[tasks-test]\n\tleaked = from-home\n",
+    )
+    .unwrap();
+
+    for dev_null in ["/dev/null", "//dev/./null"] {
+        let env = DiscoveryEnv {
+            home: Some(home.clone()),
+            git_config_nosystem: true,
+            git_config_global: Some(PathBuf::from(dev_null)),
+            ..Default::default()
+        };
+        let records = load_system_and_global_records(&env).unwrap();
+        assert!(
+            records.is_empty(),
+            "expected empty global records for GIT_CONFIG_GLOBAL={dev_null}, got: {records:?}"
+        );
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        assert!(
+            !opened
+                .effective_records
+                .iter()
+                .any(|r| r.key == "tasks-test.leaked"),
+            "HOME/.gitconfig leaked despite GIT_CONFIG_GLOBAL={dev_null}"
+        );
+        assert!(
+            opened
+                .repo
+                .config_snapshot()
+                .string("tasks-test.leaked")
+                .is_none(),
+            "gix config snapshot leaked HOME/.gitconfig despite GIT_CONFIG_GLOBAL={dev_null}"
+        );
+    }
+
+    // Real binary succeeds with GIT_CONFIG_GLOBAL=/dev/null.
+    let out = tasks_cmd(&repo_dir, &home)
+        .args(["list"])
+        .output()
+        .expect("run tasks list with GIT_CONFIG_GLOBAL=/dev/null");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "tasks list failed with GIT_CONFIG_GLOBAL=/dev/null: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Explicit [include] path = /dev/null inside repo .git/config is still rejected.
+    let cfg_path = repo_dir.join(".git/config");
+    let mut cfg = fs::read_to_string(&cfg_path).unwrap();
+    cfg.push_str("\n[include]\n\tpath = /dev/null\n");
+    fs::write(&cfg_path, cfg).unwrap();
+    let env = DiscoveryEnv {
+        home: Some(home),
+        git_config_nosystem: true,
+        git_config_global: Some(PathBuf::from("/dev/null")),
+        ..Default::default()
+    };
+    let err = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("non-regular"),
+        "expected repo [include] /dev/null to remain rejected, got: {err}"
     );
 }
