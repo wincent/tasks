@@ -176,3 +176,102 @@ pub fn run_hook_if_present_streaming(
         )),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+    use crate::test_common::{is_root, write_executable};
+    use crate::test_git::run_git;
+
+    #[test]
+    fn run_hook_if_present_streaming_supports_symlinks_and_enoexec_sh_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        fs::write(repo_dir.join("README.md"), "init\n").unwrap();
+        run_git(&repo_dir, &["add", "README.md"]);
+        run_git(&repo_dir, &["commit", "-m", "initial commit"]);
+
+        let env = DiscoveryEnv {
+            home: Some(tmp.path().to_path_buf()),
+            git_config_nosystem: true,
+            git_config_global: Some(PathBuf::from("/dev/null")),
+            ..Default::default()
+        };
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let hooks_dir = repo_dir.join(".git/hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+
+        // 1. Symlinked executable hook runs and receives args.
+        let marker_sym = tmp.path().join("symlink-hook.out");
+        let real_hook = tmp.path().join("real-post-merge.sh");
+        write_executable(
+            &real_hook,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$1\" > '{}'\n",
+                marker_sym.display()
+            ),
+        );
+        let hook_link = hooks_dir.join("post-merge");
+        symlink(&real_hook, &hook_link).unwrap();
+
+        run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
+            .unwrap();
+        assert_eq!(fs::read_to_string(&marker_sym).unwrap(), "0");
+        fs::remove_file(&hook_link).unwrap();
+
+        // 2. Dangling symlink hook is silently skipped.
+        symlink(tmp.path().join("missing-hook-target"), &hook_link).unwrap();
+        run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
+            .unwrap();
+        fs::remove_file(&hook_link).unwrap();
+
+        // 3. Executable hook script WITHOUT `#!` shebang falls back to `/bin/sh` on ENOEXEC!
+        let marker_sh = tmp.path().join("enoexec-hook.out");
+        write_executable(
+            &hook_link,
+            &format!("printf 'ran:%s' \"$1\" > '{}'\n", marker_sh.display()),
+        );
+        run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
+            .unwrap();
+        assert_eq!(fs::read_to_string(&marker_sh).unwrap(), "ran:0");
+
+        // 4. Failing shebang-less hook streams stderr and propagates exit status.
+        write_executable(&hook_link, "echo boom >&2\nexit 7\n");
+        let mut hook_err = Vec::new();
+        let err = run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut hook_err)
+            .unwrap_err();
+        let streamed = String::from_utf8(hook_err).unwrap();
+        assert!(
+            streamed.contains("boom") && err.contains("exit 7"),
+            "streamed: {streamed:?}, err: {err}"
+        );
+
+        // 5. Hook with execute bit set only for others (0o601) has `mode & 0o111 != 0`,
+        //    yet fails `access(X_OK)` for the non-root owner and must be skipped like Git
+        //    rather than failing with EACCES on spawn.
+        if !is_root() {
+            let marker_inaccessible = tmp.path().join("inaccessible-hook.out");
+            fs::write(
+                &hook_link,
+                format!("#!/bin/sh\ntouch '{}'\n", marker_inaccessible.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&hook_link, fs::Permissions::from_mode(0o601)).unwrap();
+            run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
+                .unwrap();
+            assert!(
+                !marker_inaccessible.exists(),
+                "inaccessible 0o601 hook must be skipped via access(X_OK)"
+            );
+        }
+    }
+}

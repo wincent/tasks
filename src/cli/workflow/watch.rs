@@ -968,7 +968,175 @@ pub fn watch_status_loop_with_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::fd::AsFd;
+    use std::time::UNIX_EPOCH;
+
+    use crate::terminal::{display_width, plain};
+    use tempfile::TempDir;
+
+    #[test]
+    fn watch_duration_formatting_and_next_wait_alignment() {
+        for (ms, want_act, want_act_step_ms, want_elapsed, want_elapsed_step_ms) in [
+            (0u64, "0.0s", 100u64, "0s", 1000u64),
+            (50, "0.0s", 50, "0s", 950),
+            (99, "0.0s", 1, "0s", 901),
+            (100, "0.1s", 100, "0s", 900),
+            (1_400, "1.4s", 100, "1s", 600),
+            (1_500, "1.5s", 100, "1s", 500),
+            (1_540, "1.5s", 60, "1s", 460),
+            (29_900, "29.9s", 100, "29s", 100),
+            (29_999, "29.9s", 1, "29s", 1),
+            (30_000, "30s", 1000, "30s", 1000),
+            (30_250, "30s", 750, "30s", 750),
+            (30_999, "30s", 1, "30s", 1),
+            (31_000, "31s", 1000, "31s", 1000),
+            (119_000, "119s", 1000, "119s", 1000),
+            (119_999, "119s", 1, "119s", 1),
+            (120_000, "2m0s", 1000, "2m0s", 1000),
+            (125_400, "2m5s", 600, "2m5s", 600),
+            (59 * 60 * 1000 + 30_000, "59m30s", 1000, "59m30s", 1000),
+            (3600 * 1000, "1h0m0s", 1000, "1h0m0s", 1000),
+            (
+                3600 * 1000 + 5 * 60 * 1000 + 15_000,
+                "1h5m15s",
+                1000,
+                "1h5m15s",
+                1000,
+            ),
+        ] {
+            let d = Duration::from_millis(ms);
+            assert_eq!(format_activity_duration(d), want_act, "ms={ms}");
+            assert_eq!(
+                next_activity_step(d),
+                Duration::from_millis(want_act_step_ms),
+                "ms={ms}"
+            );
+            assert_eq!(format_elapsed_duration(d), want_elapsed, "ms={ms}");
+            assert_eq!(
+                next_elapsed_step(d),
+                Duration::from_millis(want_elapsed_step_ms),
+                "ms={ms}"
+            );
+        }
+
+        let now = UNIX_EPOCH + Duration::from_secs(1_775_037_900);
+
+        // Idle snapshot polls at 1s.
+        assert_eq!(
+            next_watch_wait(&WatchSnapshot::default(), now),
+            (WATCH_IDLE_POLL_INTERVAL, true)
+        );
+
+        // Active ticking task 100ms before next 1s boundary aligns to 100ms without re-polling.
+        let snap = WatchSnapshot {
+            tasks: vec![WatchedTask {
+                info: StatusTaskEntry {
+                    number: 1,
+                    title: "T".to_string(),
+                    status: "active".to_string(),
+                    pid: None,
+                    worktree: None,
+                    session: None,
+                    reason: None,
+                },
+                activity: None,
+                elapsed: Duration::ZERO,
+                started_at: Some(now - Duration::from_millis(1_900)),
+                has_elapsed: true,
+                ticking: true,
+            }],
+            merging: false,
+            err: None,
+        };
+        assert_eq!(
+            next_watch_wait(&snap, now),
+            (Duration::from_millis(100), false)
+        );
+
+        // Active ticking task 500ms before next 1s boundary polls at 250ms.
+        let mut snap2 = snap.clone();
+        snap2.tasks[0].started_at = Some(now - Duration::from_millis(1_500));
+        assert_eq!(next_watch_wait(&snap2, now), (WATCH_POLL_INTERVAL, true));
+
+        // Frozen blocked task ignores elapsed boundary and polls at 250ms.
+        let mut snap3 = snap.clone();
+        snap3.tasks[0].info.status = "blocked".to_string();
+        snap3.tasks[0].elapsed = Duration::from_millis(1_900);
+        snap3.tasks[0].ticking = false;
+        assert_eq!(next_watch_wait(&snap3, now), (WATCH_POLL_INTERVAL, true));
+    }
+
+    #[test]
+    fn render_watch_lines_ellipsization_styling_and_frame_format() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_775_037_610);
+        let tmp = TempDir::new().unwrap();
+        let home = fs::canonicalize(tmp.path()).unwrap();
+
+        let snapshot = WatchSnapshot {
+            tasks: vec![WatchedTask {
+                info: StatusTaskEntry {
+                    number: 100,
+                    title: "A very long task title with \x1b[31mansi\x1b[0m and extra trailing words"
+                        .to_string(),
+                    status: "active".to_string(),
+                    pid: Some(4242),
+                    worktree: Some(format!("{}/wt-\x1b]52;c;abc\x071", home.display())),
+                    session: Some(format!("{}/.pi/sess.jsonl", home.display())),
+                    reason: Some("line one\nline two".to_string()),
+                },
+                activity: Some(SessionActivity {
+                    description: "Implemented EX-100 on branch `task/ex-100-492215883` in commit `deadbeef` with extra trailing words.".to_string(),
+                    at: now - Duration::from_millis(1_500),
+                }),
+                elapsed: Duration::from_secs(60),
+                started_at: Some(now - Duration::from_secs(65)),
+                has_elapsed: true,
+                ticking: true,
+            }],
+            merging: true,
+            err: None,
+        };
+
+        let p = Presentation::new(true, None, Some("xterm-256color"), 60);
+        let abbr = HomeAbbreviator::new(Some(&home));
+        let lines = render_watch_lines(p, &abbr, "EX", 60, &snapshot, now);
+        assert_eq!(
+            lines[0],
+            "🔄 \x1b[1;36mA local merge operation is in progress.\x1b[0m"
+        );
+        assert!(
+            lines[1].starts_with(
+                "\x1b[4mEX-100\x1b[0m  \x1b[36mactive\x1b[0m (2m5s, pid 4242)  \x1b[3m"
+            )
+        );
+        assert!(
+            display_width(&plain(&lines[1])) <= 60,
+            "headline exceeded 60 cols: {:?}",
+            plain(&lines[1])
+        );
+        assert!(
+            plain(&lines[1]).ends_with('…'),
+            "expected ellipsized title: {:?}",
+            plain(&lines[1])
+        );
+        assert_eq!(lines[2], "  Checkout: ~/wt-1");
+        assert_eq!(lines[3], "  Session: ~/.pi/sess.jsonl");
+        assert!(lines[4].starts_with("  Last activity (1.5s): Implemented EX-100"));
+        assert!(lines[4].ends_with('…'));
+        assert!(
+            display_width(&lines[4]) <= 60,
+            "activity line exceeded 60 cols: {:?}",
+            lines[4]
+        );
+        assert_eq!(lines[5], "  line one");
+        assert_eq!(lines[6], "line two");
+
+        let frame = format_watch_frame(&lines);
+        assert!(frame.starts_with("\x1b[?2026h\x1b[H"));
+        assert!(frame.ends_with("\x1b[K\x1b[J\x1b[?2026l"));
+        assert!(!frame.contains("tasks status (watching"));
+    }
 
     #[test]
     fn watch_signal_guard_handles_overlapping_installs_winch_and_stop_signals() {

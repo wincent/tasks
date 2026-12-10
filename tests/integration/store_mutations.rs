@@ -4,10 +4,11 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 
-use crate::common::is_root;
+use crate::common::{is_root, make_fifo};
 use crate::fixtures::{
-    CliOpts, PermissionsGuard, clean_env, init_tasks_repo, init_tasks_repo_with, invoke_cli,
-    invoke_cli_with, run_git, run_git_stdin, sig_env_at as sig_env, test_sig_env, write_executable,
+    CliOpts, PermissionsGuard, PtyRunConfig, clean_env, init_tasks_repo, init_tasks_repo_with,
+    invoke_cli, invoke_cli_with, run_git, run_git_stdin, run_tasks_stdout_pty,
+    sig_env_at as sig_env, test_sig_env, write_executable,
 };
 use tasks::cli::{CliContext, run_cli};
 use tasks::discovery::{OpenHooks, open_fail_closed};
@@ -1839,4 +1840,175 @@ fn store_committed_topics_includes_legacy_prefixes_and_store_artifacts_rejects_b
     );
     assert_eq!(store.head_id, head_before);
     assert!(store.artifacts(&task).unwrap().is_empty());
+}
+
+#[test]
+fn store_symlinks_large_file_preopen_collision_and_tty_sanitization() {
+    let tmp = TempDir::new().unwrap();
+    let (root, home_buf) = init_tasks_repo(&tmp, "EXAMPLE");
+    let home = home_buf.as_path();
+    let (code, _, err) = invoke_cli(&root, home, &["create", "Artifacts", "--body", "Evidence"]);
+    assert_eq!(code, 0, "{err}");
+
+    // 1. Symlink (regular target), dangling symlink, directory, and FIFO rejected.
+    let secret = home.join("secret.txt");
+    fs::write(&secret, "secret\n").unwrap();
+    let sym = home.join("link.txt");
+    symlink(&secret, &sym).unwrap();
+    let dangling = home.join("dangling.txt");
+    symlink(home.join("does-not-exist"), &dangling).unwrap();
+    let dir = home.join("subdir");
+    fs::create_dir(&dir).unwrap();
+    let fifo = home.join("art.fifo");
+    make_fifo(&fifo);
+
+    for bad in [&sym, &dangling, &dir, &fifo] {
+        let raw = bad.to_str().unwrap();
+        let (code, out, err) = invoke_cli(&root, home, &["store", "1", raw]);
+        assert_eq!(code, 1, "bad={raw} out={out:?} err={err:?}");
+        assert_eq!(
+            err,
+            format!("tasks: artifact must be a regular file: {raw:?}\n")
+        );
+    }
+
+    // 2. Regular file > 16 MiB (17 MiB) succeeds!
+    let big = home.join("large-17m.bin");
+    fs::write(&big, vec![0x5Au8; 17 << 20]).unwrap();
+    let (code, out, err) = invoke_cli(&root, home, &["store", "1", big.to_str().unwrap()]);
+    assert_eq!(code, 0, ">16 MiB store failed: {err}");
+    assert_eq!(out, "tasks/storage/EXAMPLE-1/large-17m.bin\n");
+
+    // Store one more file so we can verify multi-artifact collision reporting.
+    let alpha = home.join("alpha.txt");
+    fs::write(&alpha, "alpha\n").unwrap();
+    let (code, _, err) = invoke_cli(&root, home, &["store", "1", alpha.to_str().unwrap()]);
+    assert_eq!(code, 0, "{err}");
+
+    // 3. Pre-open collision report: NONE of these input paths exist on disk, yet
+    // collisions are checked across the whole batch BEFORE opening any file!
+    let (code, out, err) = invoke_cli(
+        &root,
+        home,
+        &[
+            "store",
+            "1",
+            "missing/alpha.txt",
+            "one/same",
+            "two/same",
+            "non-colliding-missing-file",
+            "other/large-17m.bin",
+        ],
+    );
+    assert_eq!(code, 1);
+    assert!(out.is_empty(), "out={out:?}");
+    for expected in [
+        "Colliding input: \"missing/alpha.txt\"\n",
+        "Colliding input: \"one/same\"\n",
+        "Colliding input: \"two/same\"\n",
+        "Colliding input: \"other/large-17m.bin\"\n",
+        "Stored artifacts for EXAMPLE-1:\n",
+        "tasks/storage/EXAMPLE-1/alpha.txt\n",
+        "tasks/storage/EXAMPLE-1/large-17m.bin\n",
+        "tasks: artifact filenames collide; rename conflicting files and retry the whole batch\n",
+    ] {
+        assert!(
+            err.contains(expected),
+            "missing {expected:?} in stderr:\n{err}"
+        );
+    }
+    assert!(
+        !err.contains("non-colliding-missing-file"),
+        "reported non-colliding input in stderr:\n{err}"
+    );
+
+    // 4. TTY stdout sanitization in both `store` listing and saving.
+    // Commit a dirty artifact name directly in tasks/ for listing defense-in-depth.
+    let dirty_name = "evil-\x1b]52;c;ZGF0YQ==\x07\u{009b}31m.txt";
+    let tasks_dir = root.join("tasks");
+    let dirty_path = tasks_dir.join("storage/EXAMPLE-1").join(dirty_name);
+    fs::write(&dirty_path, "payload\n").unwrap();
+    run_git(
+        &tasks_dir,
+        &["add", &format!("storage/EXAMPLE-1/{dirty_name}")],
+    );
+    run_git(&tasks_dir, &["commit", "-m", "seed control artifact"]);
+
+    let (code, tty_list, err) = run_tasks_stdout_pty(
+        &root,
+        home,
+        &["store", "1"],
+        PtyRunConfig::interactive(&[]).with_term(Some("dumb")),
+    );
+    assert_eq!(code, 0, "err={err}");
+    assert!(
+        !tty_list.contains('\x1b') && !tty_list.contains('\x07') && !tty_list.contains('\u{009b}'),
+        "TTY store listing leaked control chars: {tty_list:?}"
+    );
+    assert!(
+        tty_list.contains("tasks/storage/EXAMPLE-1/evil-.txt\n"),
+        "tty_list={tty_list:?}"
+    );
+
+    // Piped listing preserves raw bytes.
+    let (code, piped_list, _) = invoke_cli(&root, home, &["store", "1"]);
+    assert_eq!(code, 0);
+    assert!(piped_list.contains(dirty_name), "piped_list={piped_list:?}");
+
+    // Saving from a subdirectory whose relative path back to tasks/ traverses
+    // a directory name containing ANSI/control bytes sanitizes TTY stdout!
+    let ctrl_dir = root.join("sub-\x1b[31m\x07dir");
+    fs::create_dir(&ctrl_dir).unwrap();
+    let nested_art = ctrl_dir.join("clean.txt");
+    fs::write(&nested_art, "ok\n").unwrap();
+    let (code, tty_save, err) = run_tasks_stdout_pty(
+        &ctrl_dir,
+        home,
+        &["store", "1", "clean.txt"],
+        PtyRunConfig::interactive(&[]).with_term(Some("dumb")),
+    );
+    assert_eq!(code, 0, "err={err}");
+    assert_eq!(tty_save, "../tasks/storage/EXAMPLE-1/clean.txt\n");
+
+    // Also test a repo rooted under a directory with ANSI/control chars so
+    // `store 1 <file>` saving prints a path containing that directory name when
+    // run from its parent, verifying saving sanitizes TTY stdout!
+    let ctrl_repo = home.join("repo-\x1b[31m\x07ansi");
+    fs::create_dir(&ctrl_repo).unwrap();
+    run_git(&ctrl_repo, &["init", "-b", "main"]);
+    fs::write(ctrl_repo.join("README.md"), "hi\n").unwrap();
+    run_git(&ctrl_repo, &["add", "README.md"]);
+    run_git(&ctrl_repo, &["commit", "-m", "init"]);
+    let d_env = clean_env(home);
+    let opened = open_fail_closed(&ctrl_repo, &d_env, &OpenHooks::default()).unwrap();
+    let sig_env = test_sig_env();
+    TaskStore::init(&opened, &d_env, "CTRL", None, &sig_env, true).unwrap();
+    drop(opened);
+    let (code, _, err) = invoke_cli(&ctrl_repo, home, &["create", "T", "--body", "B"]);
+    assert_eq!(code, 0, "{err}");
+    // Create a linked worktree outside `ctrl_repo` so the relative path from the
+    // linked worktree to `ctrl_repo/tasks/storage/CTRL-1/saved.txt` contains
+    // `repo-\x1b[31m\x07ansi`!
+    let linked = home.join("linked-wt");
+    run_git(
+        &ctrl_repo,
+        &["worktree", "add", "-b", "feat", linked.to_str().unwrap()],
+    );
+    let saved_in = linked.join("saved.txt");
+    fs::write(&saved_in, "hello\n").unwrap();
+    let (code, tty_save_out, err) = run_tasks_stdout_pty(
+        &linked,
+        home,
+        &["store", "1", "saved.txt"],
+        PtyRunConfig::interactive(&[]).with_term(Some("dumb")),
+    );
+    assert_eq!(code, 0, "err={err}");
+    assert!(
+        !tty_save_out.contains('\x1b') && !tty_save_out.contains('\x07'),
+        "TTY store save leaked control chars: {tty_save_out:?}"
+    );
+    assert_eq!(
+        tty_save_out,
+        "../repo-ansi/tasks/storage/CTRL-1/saved.txt\n"
+    );
 }

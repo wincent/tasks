@@ -1,17 +1,15 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use crate::common::{ProcessGroupGuard, is_root, pid_alive};
+use crate::common::{ProcessGroupGuard, pid_alive};
 use crate::fixtures::{
     TestEnv, clean_env, parse_bg_pid, parse_bg_pids, run_git, tasks_cmd, wait_until,
     write_executable,
 };
 
 use tasks::cli::workflow::{
-    WorkflowError, find_executable_in_path, launch_pi_with_detached, read_task_session,
-    run_lock_path, task_lock_path,
+    WorkflowError, launch_pi_with_detached, read_task_session, run_lock_path, task_lock_path,
 };
 use tasks::config::UserConfig;
 use tasks::discovery::{OpenHooks, open_fail_closed};
@@ -1063,40 +1061,6 @@ fn launch_pi_refreshes_stale_store_snapshot_after_task_lock() {
     assert_eq!(stale_store_2.head_id, latest_head);
     assert_eq!(stale_store_2.config.default_target_branch, "develop");
     assert!(stale_store_2.checked_out);
-}
-
-#[test]
-fn find_executable_in_path_skips_inaccessible_executable_bits() {
-    let tmp = TempDir::new().unwrap();
-    let dir_masked = tmp.path().join("bin-masked");
-    let dir_valid = tmp.path().join("bin-valid");
-    fs::create_dir(&dir_masked).unwrap();
-    fs::create_dir(&dir_valid).unwrap();
-
-    // A regular file with mode 0o601 has `mode & 0o111 != 0` (other execute bit),
-    // yet for the non-root owner `access(X_OK)` fails with EACCES.
-    let masked_pi = dir_masked.join("pi");
-    fs::write(&masked_pi, "#!/bin/sh\nexit 1\n").unwrap();
-    fs::set_permissions(&masked_pi, fs::Permissions::from_mode(0o601)).unwrap();
-
-    let valid_pi = dir_valid.join("pi");
-    write_executable(&valid_pi, "#!/bin/sh\nexit 0\n");
-
-    let path_both = std::env::join_paths([&dir_masked, &dir_valid]).unwrap();
-    let path_masked_only = std::env::join_paths([&dir_masked]).unwrap();
-
-    if !is_root() {
-        assert_eq!(
-            find_executable_in_path("pi", Some(&path_both), tmp.path()),
-            Some(valid_pi),
-            "inaccessible 0o601 file earlier in PATH must not mask valid executable later in PATH"
-        );
-        assert_eq!(
-            find_executable_in_path("pi", Some(&path_masked_only), tmp.path()),
-            None,
-            "inaccessible 0o601 file must not be treated as executable"
-        );
-    }
 }
 
 /// Covers `tasks go` (foreground + `--background`) and `tasks run` launched from

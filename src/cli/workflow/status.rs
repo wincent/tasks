@@ -436,3 +436,94 @@ pub fn render_status_report(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn home_abbreviator_matches_go_cases() {
+        for (home, path, want) in [
+            (
+                "/Users/alice",
+                "/Users/alice/code/tasks/.agent-worktrees/tasks-306",
+                "~/code/tasks/.agent-worktrees/tasks-306",
+            ),
+            (
+                "/Users/alice",
+                "/Users/alice/.pi/agent/sessions/dev.wincent.tasks/session.jsonl",
+                "~/.pi/agent/sessions/dev.wincent.tasks/session.jsonl",
+            ),
+            ("/Users/alice", "/Users/alice", "~"),
+            ("/Users/alice", "/Users/alice/", "~"),
+            ("/Users/alice/", "/Users/alice/checkout", "~/checkout"),
+            ("/Users/alice", "/Users/alice//checkout", "~/checkout"),
+            (
+                "/Users/alice",
+                "/Users/alice2/checkout",
+                "/Users/alice2/checkout",
+            ),
+            ("/Users/alice", "/tmp/checkout", "/tmp/checkout"),
+            ("", "/Users/alice/checkout", "/Users/alice/checkout"),
+            ("/", "/tmp/checkout", "/tmp/checkout"),
+            ("///", "/", "/"),
+            (
+                "relative/home",
+                "relative/home/checkout",
+                "relative/home/checkout",
+            ),
+        ] {
+            let abbr = HomeAbbreviator::new(Some(Path::new(home)));
+            assert_eq!(
+                abbr.abbreviate(path),
+                want,
+                "abbreviate({path:?}) with home {home:?}"
+            );
+        }
+
+        // Unset HOME leaves paths untouched.
+        assert_eq!(
+            HomeAbbreviator::new(None).abbreviate("/Users/alice/checkout"),
+            "/Users/alice/checkout"
+        );
+
+        // Symlinked home abbreviates both literal and resolved prefixes.
+        let tmp = TempDir::new().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let real_home = base.join("real-home");
+        fs::create_dir(&real_home).unwrap();
+        let link_home = base.join("link-home");
+        symlink(&real_home, &link_home).unwrap();
+
+        let abbr = HomeAbbreviator::new(Some(&link_home));
+        assert_eq!(
+            abbr.abbreviate(&link_home.join(".pi/session.jsonl").to_string_lossy()),
+            "~/.pi/session.jsonl"
+        );
+        assert_eq!(
+            abbr.abbreviate(&real_home.join("code/wt").to_string_lossy()),
+            "~/code/wt"
+        );
+        assert_eq!(abbr.abbreviate(&link_home.to_string_lossy()), "~");
+        assert_eq!(abbr.abbreviate(&real_home.to_string_lossy()), "~");
+        let sibling = base.join("real-home-other/wt");
+        assert_eq!(
+            abbr.abbreviate(&sibling.to_string_lossy()),
+            sibling.to_string_lossy()
+        );
+
+        // Symlinked home pointing to "/" is ignored.
+        let root_link = tmp.path().join("root-link");
+        symlink(Path::new("/"), &root_link).unwrap();
+        assert_eq!(
+            HomeAbbreviator::new(Some(&root_link)).abbreviate("/tmp/checkout"),
+            "/tmp/checkout"
+        );
+    }
+}

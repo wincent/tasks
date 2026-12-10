@@ -22,8 +22,6 @@ mod inspect;
 mod launch_lifecycle;
 #[path = "integration/merge.rs"]
 mod merge;
-#[path = "integration/output.rs"]
-mod output;
 #[path = "integration/parallel.rs"]
 mod parallel;
 #[path = "integration/pi_launcher_workflows.rs"]
@@ -46,6 +44,8 @@ mod status;
 mod store_listing_history;
 #[path = "integration/store_mutations.rs"]
 mod store_mutations;
+#[path = "integration/tail.rs"]
+mod tail;
 #[path = "integration/transactions.rs"]
 mod transactions;
 #[path = "integration/worktrees.rs"]

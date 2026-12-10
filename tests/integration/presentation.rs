@@ -3,9 +3,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::fixtures::{
-    CliOpts, PtyRunConfig, SplitPtyMode, clean_env, init_tasks_repo, invoke_cli,
-    invoke_cli_with as invoke, run_git_with_home, run_tasks_pty_combined, set_task_status,
-    spawn_split_pty, tasks_cmd, write_executable,
+    CliOpts, PtyRunConfig, SplitPtyMode, clean_env, init_tasks_repo, init_tasks_repo_with,
+    invoke_cli, invoke_cli_with as invoke, run_git_with_home, run_tasks_piped,
+    run_tasks_pty_combined, set_task_status, spawn_split_pty, tasks_cmd, write_executable,
 };
 
 use tasks::cli::workflow::{task_lock_path, watch_status_loop_with_status};
@@ -744,5 +744,55 @@ fn program_status_run_and_pi_tty_config_and_env_overrides() {
     assert!(
         !out.contains("7501") && !err.contains("7501"),
         "interactive pi must not emit OSC 7501; out={out:?} err={err:?}"
+    );
+}
+
+#[test]
+fn run_missing_pi_preflight_and_needs_attention_styling() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo_with(&tmp, "RUN", None, false);
+    fs::write(repo.join(".gitignore"), ".agent-worktrees/\n").unwrap();
+    run_git_with_home(&repo, &home, &["add", ".gitignore"]);
+    run_git_with_home(&repo, &home, &["commit", "-m", "ignore worktrees"]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["init"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Task one", "--body", "Do it"]);
+    assert_eq!(code, 0, "{err}");
+
+    // Missing `pi` on PATH fails cleanly BEFORE creating a worktree or printing launch header.
+    let (code, out, err) =
+        run_tasks_piped(&repo, &home, &["run", "1"], &[("PATH", "/usr/bin:/bin")]);
+    assert_eq!(code, 1);
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(err.trim(), "tasks: pi executable not found on PATH");
+    assert!(!repo.join(".agent-worktrees").exists());
+
+    // Mock `pi` returning `Needs attention:` on TTY highlights the label bold+underline.
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir(&bin_dir).unwrap();
+    let mock_pi = bin_dir.join("pi");
+    write_executable(
+        &mock_pi,
+        r#"#!/bin/sh
+printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Needs attention: API key required."}]}}\n'
+"#,
+    );
+    let path_env = format!(
+        "{}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        bin_dir.display()
+    );
+
+    let (code, pty_out) = run_tasks_pty_combined(
+        &repo,
+        &home,
+        &["run", "1"],
+        PtyRunConfig::with_env(&[("PATH", &path_env)])
+            .with_cols(100)
+            .with_disable_onlcr(false),
+    );
+    assert_eq!(code, 1);
+    assert!(
+        pty_out.contains("\x1b[1;4mNeeds attention:\x1b[0m API key required."),
+        "expected bold+underline Needs attention: label, got: {pty_out:?}"
     );
 }
