@@ -1,6 +1,6 @@
 # TASKS-432: Split oversized store and git mega-tests into single-scenario tests
 
-Status: active
+Status: merged
 
 ## Description
 
