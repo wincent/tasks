@@ -1,6 +1,6 @@
 # TASKS-429: Reduce integration fixture subprocess overhead and redundant test rebuilds
 
-Status: active
+Status: blocked
 
 ## Description
 
