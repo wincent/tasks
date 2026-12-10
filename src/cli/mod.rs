@@ -550,6 +550,18 @@ fn resolve_task_numbers(
     Ok(nums)
 }
 
+const MAX_BODY_INPUT_BYTES: u64 = 8 << 20;
+
+fn read_bounded_reader(reader: &mut dyn Read, max_bytes: u64) -> Result<Vec<u8>, SafeFsError> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut buf).map_err(SafeFsError::Io)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(SafeFsError::TooLarge(max_bytes));
+    }
+    Ok(buf)
+}
+
 fn read_body_input<'r>(
     cwd: &Path,
     args: &ParsedArgs,
@@ -564,17 +576,13 @@ fn read_body_input<'r>(
         b.to_owned()
     } else if let Some(bf) = body_file {
         let bytes = if bf == "-" {
-            let mut buf = Vec::new();
             if let Some(reader) = stdin {
-                reader
-                    .read_to_end(&mut buf)
-                    .map_err(|e| format!("read stdin: {e}"))?;
+                read_bounded_reader(reader, MAX_BODY_INPUT_BYTES)
             } else {
-                io::stdin()
-                    .read_to_end(&mut buf)
-                    .map_err(|e| format!("read stdin: {e}"))?;
+                let mut stdin_handle = io::stdin();
+                read_bounded_reader(&mut stdin_handle, MAX_BODY_INPUT_BYTES)
             }
-            buf
+            .map_err(|e| format!("read stdin: {e}"))?
         } else {
             let raw_path = Path::new(bf);
             let path = if raw_path.is_absolute() {
@@ -582,7 +590,7 @@ fn read_body_input<'r>(
             } else {
                 cwd.join(raw_path)
             };
-            read_bounded_stream(&path, 8 << 20)
+            read_bounded_stream(&path, MAX_BODY_INPUT_BYTES)
                 .map_err(|e| format!("read --body-file {bf:?}: {e}"))?
         };
         String::from_utf8(bytes).map_err(|_| "task text must be UTF-8".to_string())?
@@ -805,7 +813,7 @@ fn list_tasks(ctx: &mut CliContext<'_>, opts: ListingOptions<'_>) -> Result<(), 
     let body_res: Result<(), CommandError> = (|| {
         let pattern_lower = opts.pattern.map(|p| p.to_lowercase());
         let state_dir = repo_state_dir(&opened.common_dir);
-        let activity_state = ActivityState::read(&state_dir);
+        let activity_state = ActivityState::read(&state_dir)?;
         let rel_base = opened.work_dir.as_deref().unwrap_or(cwd.as_path());
 
         let mut has_active = false;
@@ -2187,7 +2195,7 @@ fn cmd_tail(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandEr
         let scanned = store
             .scan(false, false)
             .map_err(|e| format!("cannot infer active task; use `tasks tail NUMBER`: {e}"))?;
-        let activity_state = ActivityState::read(&state_dir);
+        let activity_state = ActivityState::read(&state_dir)?;
         let mut active: Vec<Task> = Vec::new();
         for t in scanned {
             let desc = describe_task_activity_in_state(&activity_state, &t, false)

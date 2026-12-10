@@ -182,6 +182,9 @@ pub fn read_task_session(
     state_dir: &Path,
     number: usize,
 ) -> Result<Option<TaskSessionRecord>, String> {
+    if !validate_existing_state_dir(state_dir)? {
+        return Ok(None);
+    }
     let p = claim_path(state_dir, number);
     match read_bounded_regular_file(&p, true, 64 << 10) {
         Ok((bytes, _)) => {
@@ -334,6 +337,9 @@ pub fn legacy_session(
     worktree: &str,
     number: usize,
 ) -> Result<Option<String>, String> {
+    if !validate_existing_state_dir(state_dir)? {
+        return Ok(None);
+    }
     let launch_path = legacy_session_launch_path(state_dir, worktree, number);
     let bytes = match read_bounded_regular_file(&launch_path, true, 64 << 10) {
         Ok((bytes, _)) => bytes,
