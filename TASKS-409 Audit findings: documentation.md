@@ -1,6 +1,6 @@
 # TASKS-409: Audit findings: documentation
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -39,3 +39,11 @@ Overall documentation accuracy, formatting, and ADR alignment are strong (`READM
 - **`docs/usage/getting-started.md` and `docs/usage/model-aliases.md`**: Setup steps, `tasks init` semantics, title slash/U+2215 rules, 7 Pi thinking levels, alias resolution, and fail-fast config loading match implementation.
 - **`CONTRIBUTING.md` and `AGENTS.md`**: All `bin/` scripts, tool prerequisites, formatter/CI pins, and release workflow steps match the repository.
 - **`docs/adrs/0001` through `0015`**: All cited file paths, symbols, constants, crate counts, `#![deny(unsafe_code)]` boundaries, and ADR-0015 candidate sizes match `HEAD`.
+
+## Closed (2026-12-10T11:47:29Z)
+
+Split all findings into a focused implementation task:
+
+- `TASKS-433`: Tighten task_branch_prefix docs and clarify --topic in tasks run --help (Findings 1, 2, and 3)
+
+Rejected/deferred: None.
