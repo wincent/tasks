@@ -207,7 +207,6 @@ pub enum RefTxError {
         actual: String,
     },
     Publication(String),
-    Closed,
     Other(String),
 }
 
@@ -226,7 +225,6 @@ impl std::fmt::Display for RefTxError {
                 f,
                 "reference publication failed; inspect publication state before retrying: {msg}"
             ),
-            RefTxError::Closed => f.write_str("Git transaction is closed"),
             RefTxError::Other(msg) => f.write_str(msg),
         }
     }
@@ -250,7 +248,6 @@ pub struct RefTransaction<'a> {
     /// where `expected[target] == next`).
     has_target: bool,
     committer: Option<ActorSignature>,
-    closed: bool,
 }
 
 #[derive(Debug)]
@@ -567,7 +564,6 @@ impl<'a> RefTransaction<'a> {
             prepared,
             has_target: target_ref.is_some(),
             committer,
-            closed: false,
         })
     }
 
@@ -579,10 +575,6 @@ impl<'a> RefTransaction<'a> {
     }
 
     pub fn commit(mut self) -> Result<(), RefTxError> {
-        if self.closed {
-            return Err(RefTxError::Closed);
-        }
-        self.closed = true;
         if !self.has_target {
             return Err(RefTxError::Other(
                 "reference guard has no update to publish".to_string(),
@@ -603,12 +595,6 @@ impl<'a> RefTransaction<'a> {
             .commit(actor_ref)
             .map_err(|e| RefTxError::Publication(e.to_string()))?;
         Ok(())
-    }
-
-    pub fn close(&mut self) {
-        self.closed = true;
-        self.prepared.take();
-        self._guard_locks.clear();
     }
 }
 

@@ -21,7 +21,6 @@ enum LockMode {
 /// child's `pre_exec` hook.
 pub struct StateLock {
     file: Option<File>,
-    path: PathBuf,
     lent: bool,
 }
 
@@ -169,7 +168,6 @@ impl StateLock {
         try_flock(&file, path, LockMode::Exclusive)?;
         Ok(Self {
             file: Some(file),
-            path: path.to_path_buf(),
             lent: false,
         })
     }
@@ -180,7 +178,6 @@ impl StateLock {
         try_flock(&file, path, LockMode::Shared)?;
         Ok(Self {
             file: Some(file),
-            path: path.to_path_buf(),
             lent: false,
         })
     }
@@ -194,7 +191,6 @@ impl StateLock {
                 Ok(()) => {
                     return Ok(Self {
                         file: Some(file),
-                        path: path.to_path_buf(),
                         lent: false,
                     });
                 }
@@ -244,10 +240,6 @@ impl StateLock {
             }
             drop(file);
         }
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 }
 
@@ -982,10 +974,9 @@ mod tests {
             "{probe_sym_err}"
         );
 
-        // StateLock::path() and acquire_with_timeout expiring with LockError::Busy.
+        // acquire_with_timeout expiring with LockError::Busy.
         let lock_path = tmp.path().join("busy.lock");
         let held = StateLock::try_exclusive(&lock_path).unwrap();
-        assert_eq!(held.path(), lock_path.as_path());
         assert!(matches!(
             StateLock::acquire_with_timeout(&lock_path, Duration::from_millis(25)),
             Err(LockError::Busy)
