@@ -3,6 +3,7 @@ use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -448,6 +449,8 @@ pub fn preflight_worktree_tree(
 ) -> Result<(), String> {
     let external_filters = configured_external_filters(frozen_config);
     let filter_opts = safe_filter_options_from_records(frozen_config)?;
+    let crlf_roundtrip_fail =
+        filter_opts.crlf_roundtrip_check == gix_filter::pipeline::CrlfRoundTripCheck::Fail;
     let index = repo
         .index_from_tree(&tree_id)
         .map_err(|e| format!("preflight worktree index: {e}"))?;
@@ -458,13 +461,8 @@ pub fn preflight_worktree_tree(
 
     let mut pipeline =
         gix_filter::Pipeline::new(Default::default(), repo.object_hash(), filter_opts);
-    let mut attr_outcome = attr_stack.selected_attribute_matches([
-        "filter",
-        "working-tree-encoding",
-        "text",
-        "eol",
-        "ident",
-    ]);
+    let mut attr_outcome =
+        attr_stack.selected_attribute_matches(["filter", "working-tree-encoding"]);
 
     let objects = &repo.objects;
     for entry in index.entries() {
@@ -480,8 +478,10 @@ pub fn preflight_worktree_tree(
             .map_err(|e| format!("preflight attributes for '{}': {e}", rela_path))?;
         platform.matching_attributes(&mut attr_outcome);
 
+        let mut selected = attr_outcome.iter_selected();
+
         // 1. Refuse configured external smudge/process filters on this path.
-        if let Some(filter_match) = attr_outcome.iter_selected().next() {
+        if let Some(filter_match) = selected.next() {
             if let attrs::StateRef::Value(val) = filter_match.assignment.state {
                 let driver_name = val.as_bstr().to_str_lossy();
                 if let Some(ops) = external_filters.get(driver_name.as_ref()) {
@@ -495,7 +495,16 @@ pub fn preflight_worktree_tree(
             }
         }
 
-        // 2. Validate working-tree-encoding and smudge conversion in memory!
+        // 2. Only decompress and convert blobs during preflight when
+        //    `working-tree-encoding` is configured (including boolean Set/Unset,
+        //    which gix-filter rejects) or `core.safecrlf` is set to fail.
+        let needs_encoding_preflight = selected
+            .next()
+            .is_some_and(|m| !matches!(m.assignment.state, attrs::StateRef::Unspecified));
+        if !needs_encoding_preflight && !crlf_roundtrip_fail {
+            continue;
+        }
+
         let blob = repo
             .find_blob(entry.id)
             .map_err(|e| format!("read blob for '{}': {e}", rela_path))?;
@@ -868,7 +877,9 @@ fn materialize_worktree_with_frozen_config(
             if symlinks {
                 write_worktree_symlink(dest, rela_path.as_bytes(), &blob.data, false)?;
             } else {
-                write_worktree_file(dest, rela_path.as_bytes(), &blob.data, false, None)?;
+                let meta =
+                    write_worktree_file(dest, rela_path.as_bytes(), &blob.data, false, None)?;
+                index.entries_mut()[idx].stat = index_stat_from_metadata(&meta);
             }
         } else {
             buf.clear();
@@ -913,7 +924,8 @@ fn materialize_worktree_with_frozen_config(
             } else {
                 None
             };
-            write_worktree_file(dest, rela_path.as_bytes(), &buf, false, perm)?;
+            let meta = write_worktree_file(dest, rela_path.as_bytes(), &buf, false, perm)?;
+            index.entries_mut()[idx].stat = index_stat_from_metadata(&meta);
         }
     }
 
@@ -924,6 +936,28 @@ fn materialize_worktree_with_frozen_config(
         .write(Default::default(), Default::default())
         .map_err(|e| format!("write worktree index: {e}"))?;
     Ok(())
+}
+
+fn index_time_from_unix(secs: i64, nsecs: i64) -> gix::index::entry::stat::Time {
+    if secs < 0 || !(0..1_000_000_000).contains(&nsecs) {
+        return gix::index::entry::stat::Time::default();
+    }
+    gix::index::entry::stat::Time {
+        secs: secs as u32,
+        nsecs: nsecs as u32,
+    }
+}
+
+fn index_stat_from_metadata(meta: &fs::Metadata) -> gix::index::entry::Stat {
+    gix::index::entry::Stat {
+        mtime: index_time_from_unix(meta.mtime(), meta.mtime_nsec()),
+        ctime: index_time_from_unix(meta.ctime(), meta.ctime_nsec()),
+        dev: meta.dev() as u32,
+        ino: meta.ino() as u32,
+        uid: meta.uid(),
+        gid: meta.gid(),
+        size: meta.len() as u32,
+    }
 }
 
 fn format_path_line(prefix: &[u8], path: &Path) -> Vec<u8> {
@@ -1192,5 +1226,45 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("open dir for sync"), "{err}");
+    }
+
+    #[test]
+    fn index_stat_from_metadata_populates_all_fields_and_clamps_invalid_unix_times() {
+        assert_eq!(
+            index_time_from_unix(-1, 123),
+            gix::index::entry::stat::Time::default()
+        );
+        assert_eq!(
+            index_time_from_unix(100, -1),
+            gix::index::entry::stat::Time::default()
+        );
+        assert_eq!(
+            index_time_from_unix(100, 1_000_000_000),
+            gix::index::entry::stat::Time::default()
+        );
+        assert_eq!(
+            index_time_from_unix(1_700_000_000, 999_999_999),
+            gix::index::entry::stat::Time {
+                secs: 1_700_000_000,
+                nsecs: 999_999_999,
+            }
+        );
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("sample.txt");
+        fs::write(&file, b"payload\n").unwrap();
+        let meta = fs::symlink_metadata(&file).unwrap();
+        let stat = index_stat_from_metadata(&meta);
+
+        assert_ne!(stat, gix::index::entry::Stat::default());
+        assert_eq!(stat.mtime.secs, meta.mtime() as u32);
+        assert_eq!(stat.mtime.nsecs, meta.mtime_nsec() as u32);
+        assert_eq!(stat.ctime.secs, meta.ctime() as u32);
+        assert_eq!(stat.ctime.nsecs, meta.ctime_nsec() as u32);
+        assert_eq!(stat.dev, meta.dev() as u32);
+        assert_eq!(stat.ino, meta.ino() as u32);
+        assert_eq!(stat.uid, meta.uid());
+        assert_eq!(stat.gid, meta.gid());
+        assert_eq!(stat.size, meta.len() as u32);
     }
 }

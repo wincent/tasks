@@ -491,16 +491,18 @@ pub fn check_no_symlinked_parents(
 }
 
 /// Write a regular file under `root` at slash-separated `rela_path` without
-/// ever traversing symlinked parent directories or `.git` components.
+/// ever traversing symlinked parent directories or `.git` components, returning
+/// the created file's `fstat` metadata captured from the open descriptor after
+/// writing data and applying permissions.
 pub fn write_worktree_file(
     root: &Path,
     rela_path: &[u8],
     data: &[u8],
     replace: bool,
     perm_mode: Option<u32>,
-) -> Result<(), String> {
-    write_worktree_file_inner(root, rela_path, data, replace, perm_mode, false)?;
-    Ok(())
+) -> Result<Metadata, String> {
+    let (meta, _) = write_worktree_file_inner(root, rela_path, data, replace, perm_mode, false)?;
+    Ok(meta)
 }
 
 /// Durable variant of [`write_worktree_file`] that flushes the created file
@@ -515,7 +517,9 @@ pub fn write_worktree_file_durable(
     replace: bool,
     perm_mode: Option<u32>,
 ) -> Result<Vec<PathBuf>, String> {
-    write_worktree_file_inner(root, rela_path, data, replace, perm_mode, true)
+    let (_, touched_dirs) =
+        write_worktree_file_inner(root, rela_path, data, replace, perm_mode, true)?;
+    Ok(touched_dirs)
 }
 
 fn write_worktree_file_inner(
@@ -525,7 +529,7 @@ fn write_worktree_file_inner(
     replace: bool,
     perm_mode: Option<u32>,
     sync_file: bool,
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<(Metadata, Vec<PathBuf>), String> {
     let parts = validate_worktree_rel_path(rela_path)?;
     let (&leaf, parents) = parts.split_last().unwrap();
     let mut created_parents = Vec::new();
@@ -548,7 +552,7 @@ fn write_worktree_file_inner(
     }
     let mut file = sys::openat_create_excl_nofollow(&parent_fd, &c_leaf, 0o666)
         .map_err(|e| format!("create '{}': {e}", String::from_utf8_lossy(rela_path)))?;
-    let write_res = (|| -> Result<(), String> {
+    let write_res = (|| -> Result<Metadata, String> {
         file.write_all(data)
             .map_err(|e| format!("write '{}': {e}", String::from_utf8_lossy(rela_path)))?;
         if let Some(mode) = perm_mode {
@@ -559,15 +563,19 @@ fn write_worktree_file_inner(
             file.sync_all()
                 .map_err(|e| format!("sync '{}': {e}", String::from_utf8_lossy(rela_path)))?;
         }
-        Ok(())
+        file.metadata()
+            .map_err(|e| format!("stat '{}': {e}", String::from_utf8_lossy(rela_path)))
     })();
     drop(file);
-    if let Err(e) = write_res {
-        let _ = sys::unlinkat(&parent_fd, &c_leaf, false);
-        return Err(e);
-    }
+    let meta = match write_res {
+        Ok(meta) => meta,
+        Err(e) => {
+            let _ = sys::unlinkat(&parent_fd, &c_leaf, false);
+            return Err(e);
+        }
+    };
     if !sync_file {
-        return Ok(Vec::new());
+        return Ok((meta, Vec::new()));
     }
     let mut leaf_parent = root.to_path_buf();
     for &comp in parents {
@@ -576,7 +584,7 @@ fn write_worktree_file_inner(
     let mut touched_dirs = Vec::with_capacity(created_parents.len() + 1);
     touched_dirs.push(leaf_parent);
     touched_dirs.extend(created_parents.into_iter().rev());
-    Ok(touched_dirs)
+    Ok((meta, touched_dirs))
 }
 
 /// Create a symlink under `root` at slash-separated `rela_path` without ever
@@ -1881,5 +1889,33 @@ mod tests {
         let err =
             write_worktree_file_durable(&root, b"escape/pwn.md", b"x", false, None).unwrap_err();
         assert!(err.contains("refusing symlinked"), "{err}");
+    }
+
+    #[test]
+    fn write_worktree_file_returns_post_chmod_fstat_metadata() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        fs::create_dir(&root).unwrap();
+
+        let meta = write_worktree_file(
+            &root,
+            b"bin/run.sh",
+            b"#!/bin/sh\necho hi\n",
+            false,
+            Some(0o755),
+        )
+        .unwrap();
+        let disk = fs::symlink_metadata(root.join("bin/run.sh")).unwrap();
+
+        assert_eq!(meta.len(), disk.len());
+        assert_eq!(meta.dev(), disk.dev());
+        assert_eq!(meta.ino(), disk.ino());
+        assert_eq!(meta.uid(), disk.uid());
+        assert_eq!(meta.gid(), disk.gid());
+        assert_eq!(meta.mtime(), disk.mtime());
+        assert_eq!(meta.mtime_nsec(), disk.mtime_nsec());
+        assert_eq!(meta.ctime(), disk.ctime());
+        assert_eq!(meta.ctime_nsec(), disk.ctime_nsec());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755);
     }
 }
