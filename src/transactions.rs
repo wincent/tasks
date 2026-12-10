@@ -206,6 +206,10 @@ pub enum RefTxError {
         expected: Option<gix::ObjectId>,
         actual: String,
     },
+    Locked {
+        name: String,
+        detail: String,
+    },
     Publication(String),
     Other(String),
 }
@@ -221,6 +225,7 @@ impl std::fmt::Display for RefTxError {
                 f,
                 "reference {name} changed: expected {expected:?}, found {actual}; retry"
             ),
+            RefTxError::Locked { name, detail } => write!(f, "lock {name}: {detail}"),
             RefTxError::Publication(msg) => write!(
                 f,
                 "reference publication failed; inspect publication state before retrying: {msg}"
@@ -288,6 +293,12 @@ fn map_prepare_error(name: &str, expected: Option<gix::ObjectId>, err: gix::Erro
             name: name.to_owned(),
             expected,
             actual: "absent".to_string(),
+        };
+    }
+    if err.is_retryable() {
+        return RefTxError::Locked {
+            name: name.to_owned(),
+            detail: err.to_string(),
         };
     }
     RefTxError::Other(format!("lock {name}: {err}"))
@@ -493,7 +504,16 @@ impl<'a> RefTransaction<'a> {
                 Some(lock_boundary),
                 Default::default(),
             )
-            .map_err(|e| RefTxError::Other(format!("lock {name}: {e}")))?;
+            .map_err(|e| {
+                if e.is_retryable() {
+                    RefTxError::Locked {
+                        name: name.clone(),
+                        detail: e.to_string(),
+                    }
+                } else {
+                    RefTxError::Other(format!("lock {name}: {e}"))
+                }
+            })?;
             guard_locks.push(marker);
         }
 

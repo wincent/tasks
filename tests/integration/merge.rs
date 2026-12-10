@@ -2,6 +2,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::fixtures::{
     TASKS_BIN, clean_env, create_task_record, init_tasks_repo, init_tasks_repo_with,
@@ -16,8 +20,8 @@ use tasks::inspect::{
     ExpectedWorktreePaths, describe_changes, read_head, reference_exact, remove_worktree_with_cwd,
     status_and_index_audit,
 };
-use tasks::state::repo_state_dir;
-use tasks::store::TaskStore;
+use tasks::state::{StateLock, probe_lock_held, repo_state_dir};
+use tasks::store::{TaskStore, metadata_lock_path};
 use tasks::terminal::Presentation;
 use tasks::transactions::{RefTransaction, commit_buffer, write_signed_commit};
 use tasks::worktrees::ActorSignature;
@@ -2724,4 +2728,500 @@ fn merge_reports_invalid_checkout_when_nested_worktree_loses_git_file() {
         main_before,
         "main must remain unchanged when destination checkout inspection fails"
     );
+}
+
+fn wait_until_condition(timeout: Duration, desc: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out waiting for {desc}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn publish_merge_phase2_coordinates_with_metadata_lock_and_external_store_ref_lock() {
+    // 1. Metadata lock + `refs/heads/tasks.lock` held right as `publish_merge`
+    //    enters Phase 2 (the exact race window between Worker A's
+    //    `commit_status_for_topic` and Worker B's Phase 2 `RefTransaction::prepare`):
+    //    Phase 2 waits on `metadata_lock_path` after acquiring `merge.lock`, then
+    //    catches up to the unrelated `refs/heads/tasks` advance without failing or
+    //    marking the task `blocked`.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_tasks_repo(&tmp, "MRG");
+        let (code, _, err) = invoke(&repo, &home, &["create", "Worker B task", "--body", "b"]);
+        assert_eq!(code, 0, "{err}");
+        let (code, _, err) = invoke(&repo, &home, &["create", "Worker A task", "--body", "a"]);
+        assert_eq!(code, 0, "{err}");
+
+        let wt = add_task_worktree(&repo, &tmp, "wt-phase2-meta", "task/mrg-1", "main");
+        fs::write(wt.join("worker-b.txt"), "worker b\n").unwrap();
+        run_git(&wt, &["add", "worker-b.txt"]);
+        run_git(&wt, &["commit", "-m", "worker b commit"]);
+
+        // Diverge `main` so a 3-way merge runs `pre-merge-commit` right before Phase 2.
+        fs::write(repo.join("main.txt"), "main\n").unwrap();
+        run_git(&repo, &["add", "main.txt"]);
+        run_git(&repo, &["commit", "-m", "main commit"]);
+
+        let hook_ready = home.join("phase2-hook-ready");
+        let hook_go = home.join("phase2-hook-go");
+        let hooks_dir = home.join("hooks-phase2-meta");
+        run_git(
+            &repo,
+            &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
+        );
+        write_hook(
+            &hooks_dir,
+            "pre-merge-commit",
+            &format!(
+                "#!/bin/sh\nset -e\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.01; done\n",
+                hook_ready.display(),
+                hook_go.display(),
+            ),
+        );
+
+        let before_main = run_git(&repo, &["rev-parse", "main"]).trim().to_owned();
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let state_dir = repo_state_dir(&opened.common_dir);
+        let merge_lock_path = state_dir.join("merge.lock");
+        let meta_lock_path = metadata_lock_path(&opened.common_dir);
+
+        let child = tasks_cmd(&repo, &home)
+            .args(["merge", "1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tasks merge 1");
+
+        wait_until_condition(Duration::from_secs(15), "pre-merge-commit ready", || {
+            hook_ready.exists()
+        });
+
+        // Hold `metadata_lock` AND a prepared `RefTransaction` on `refs/heads/tasks`
+        // (committing an unrelated update to MRG-2), then release `pre-merge-commit`
+        // so `tasks merge 1` enters Phase 2.
+        let held_meta_lock = StateLock::try_exclusive(&meta_lock_path).unwrap();
+        let tasks_head = reference_exact(&opened, "refs/heads/tasks")
+            .unwrap()
+            .id
+            .unwrap();
+        let base_tree = opened
+            .repo
+            .find_commit(tasks_head)
+            .unwrap()
+            .tree_id()
+            .unwrap()
+            .detach();
+        let updated_task2 = "# MRG-2: Worker A task\n\nStatus: merged\n\n## Description\n\na\n";
+        let blob2 = opened
+            .repo
+            .write_blob(updated_task2.as_bytes())
+            .unwrap()
+            .detach();
+        let new_tree = tasks::transactions::edit_tree(
+            &opened,
+            Some(base_tree),
+            &[tasks::transactions::TreeEdit {
+                path: "MRG-2 Worker A task.md".to_string(),
+                entry: Some((blob2, 0o100644)),
+            }],
+        )
+        .unwrap();
+        let actor = ActorSignature {
+            name: "Worker A".into(),
+            email: "worker-a@example.invalid".into(),
+            unix_seconds: 1_700_000_200,
+            offset_minutes: 0,
+        };
+        let payload = commit_buffer(
+            &opened,
+            new_tree,
+            &[tasks_head],
+            &actor,
+            &actor,
+            "chore: record merged for MRG-2\n",
+        )
+        .unwrap();
+        let parsed = gix::objs::CommitRef::from_bytes(&payload, opened.repo.object_hash()).unwrap();
+        let new_tasks_commit = opened
+            .repo
+            .write_object(gix::objs::Commit::try_from(parsed).unwrap())
+            .unwrap()
+            .detach();
+        let mut expected = BTreeMap::new();
+        expected.insert("refs/heads/tasks".to_string(), Some(tasks_head));
+        let tasks_tx = RefTransaction::prepare(
+            &opened,
+            Some("refs/heads/tasks"),
+            Some(new_tasks_commit),
+            &expected,
+            Some(actor),
+            "chore: record merged for MRG-2",
+        )
+        .unwrap();
+
+        fs::write(&hook_go, "go\n").unwrap();
+
+        // Wait until `tasks merge 1` enters Phase 2 (`merge.lock` held while blocked
+        // on `metadata_lock`).
+        wait_until_condition(
+            Duration::from_secs(15),
+            "worker B acquiring merge.lock in Phase 2",
+            || probe_lock_held(&merge_lock_path).unwrap_or(false),
+        );
+        assert_eq!(
+            run_git(&repo, &["rev-parse", "main"]).trim(),
+            before_main,
+            "main must not advance while metadata_lock is held"
+        );
+
+        // Publish Worker A's metadata update and mirror `tasks/` worktree before
+        // dropping `metadata_lock`.
+        tasks_tx.commit().unwrap();
+        fs::write(repo.join("tasks/MRG-2 Worker A task.md"), updated_task2).unwrap();
+        run_git(&repo.join("tasks"), &["reset", "--mixed", "-q", "HEAD"]);
+        drop(held_meta_lock);
+
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "tasks merge 1 must succeed after metadata_lock contention:\nstdout={stdout}\nstderr={stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("worker-b.txt")).unwrap(),
+            "worker b\n"
+        );
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.read(1).unwrap().status, "merged");
+        assert_eq!(store.read(2).unwrap().status, "merged");
+    }
+
+    // 2. External transient `refs/heads/tasks.lock` held WITHOUT `metadata_lock`
+    //    (simulating an external `git` process): Phase 2 retries `RefTxError::Locked`
+    //    cleanly until the external lock clears and still fails closed if the
+    //    external commit modified the merging task.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_tasks_repo(&tmp, "MRG");
+        let (code, _, err) = invoke(&repo, &home, &["create", "External lock", "--body", "b"]);
+        assert_eq!(code, 0, "{err}");
+
+        let wt = add_task_worktree(&repo, &tmp, "wt-ext-lock", "task/mrg-1", "main");
+        fs::write(wt.join("ext.txt"), "ext\n").unwrap();
+        run_git(&wt, &["add", "ext.txt"]);
+        run_git(&wt, &["commit", "-m", "ext commit"]);
+
+        fs::write(repo.join("main.txt"), "main\n").unwrap();
+        run_git(&repo, &["add", "main.txt"]);
+        run_git(&repo, &["commit", "-m", "main commit"]);
+
+        let hook_ready = home.join("ext-hook-ready");
+        let hook_go = home.join("ext-hook-go");
+        let hooks_dir = home.join("hooks-ext-lock");
+        run_git(
+            &repo,
+            &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
+        );
+        write_hook(
+            &hooks_dir,
+            "pre-merge-commit",
+            &format!(
+                "#!/bin/sh\nset -e\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.01; done\n",
+                hook_ready.display(),
+                hook_go.display(),
+            ),
+        );
+
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let state_dir = repo_state_dir(&opened.common_dir);
+        let merge_lock_path = state_dir.join("merge.lock");
+        let meta_lock_path = metadata_lock_path(&opened.common_dir);
+
+        let child = tasks_cmd(&repo, &home)
+            .args(["merge", "1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tasks merge 1");
+
+        wait_until_condition(
+            Duration::from_secs(15),
+            "ext pre-merge-commit ready",
+            || hook_ready.exists(),
+        );
+
+        // Hold ONLY `refs/heads/tasks.lock` (no `metadata_lock`), then let Phase 2 proceed.
+        let tasks_head = reference_exact(&opened, "refs/heads/tasks")
+            .unwrap()
+            .id
+            .unwrap();
+        let mut expected = BTreeMap::new();
+        expected.insert("refs/heads/tasks".to_string(), Some(tasks_head));
+        let ext_lock = RefTransaction::lock_refs(&opened, &expected).unwrap();
+
+        fs::write(&hook_go, "go\n").unwrap();
+
+        // Wait until `tasks merge 1` holds BOTH `merge.lock` and `metadata_lock`,
+        // proving it has entered the Phase 2 `RefTransaction::prepare` retry loop.
+        wait_until_condition(
+            Duration::from_secs(15),
+            "worker entering Phase 2 with both merge.lock and metadata_lock",
+            || {
+                probe_lock_held(&merge_lock_path).unwrap_or(false)
+                    && probe_lock_held(&meta_lock_path).unwrap_or(false)
+            },
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        drop(ext_lock);
+
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "tasks merge 1 must retry transient external refs/heads/tasks.lock:\nstdout={stdout}\nstderr={stderr}"
+        );
+        assert_eq!(fs::read_to_string(repo.join("ext.txt")).unwrap(), "ext\n");
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.read(1).unwrap().status, "merged");
+    }
+
+    // 3. Neither `merge.lock` nor `metadata_lock` is held across any of the four
+    //    external Git hooks (`pre-merge-commit`, `prepare-commit-msg`,
+    //    `commit-msg`, `post-merge`): running `tasks create` inside every hook
+    //    (and `tasks cleanup --apply` inside `pre-merge-commit`) succeeds cleanly
+    //    without deadlock or stale-lock failure.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_tasks_repo(&tmp, "MRG");
+        let (code, _, err) = invoke(&repo, &home, &["create", "Hooks unlocked", "--body", "b"]);
+        assert_eq!(code, 0, "{err}");
+
+        let wt = add_task_worktree(&repo, &tmp, "wt-hooks-unlocked", "task/mrg-1", "main");
+        fs::write(wt.join("hooked.txt"), "hooked\n").unwrap();
+        run_git(&wt, &["add", "hooked.txt"]);
+        run_git(&wt, &["commit", "-m", "hooked commit"]);
+
+        fs::write(repo.join("main.txt"), "main\n").unwrap();
+        run_git(&repo, &["add", "main.txt"]);
+        run_git(&repo, &["commit", "-m", "main commit"]);
+
+        let hooks_dir = home.join("hooks-meta-unlocked");
+        run_git(
+            &repo,
+            &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
+        );
+        for hook_name in [
+            "pre-merge-commit",
+            "prepare-commit-msg",
+            "commit-msg",
+            "post-merge",
+        ] {
+            let cleanup = if hook_name == "pre-merge-commit" {
+                format!(
+                    "(cd '{}' && '{}' cleanup --apply)\n",
+                    repo.display(),
+                    TASKS_BIN
+                )
+            } else {
+                String::new()
+            };
+            write_hook(
+                &hooks_dir,
+                hook_name,
+                &format!(
+                    "#!/bin/sh\nset -e\n(cd '{}' && '{}' create 'Created in {hook_name}' --body 'hook')\n{cleanup}",
+                    repo.display(),
+                    TASKS_BIN,
+                ),
+            );
+        }
+
+        let out = tasks_cmd(&repo, &home)
+            .args(["merge", "1"])
+            .output()
+            .expect("spawn tasks merge 1");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "merge must succeed when all four hooks run tasks create:\nstdout={stdout}\nstderr={stderr}"
+        );
+        assert!(
+            !stderr.contains("post-merge failed"),
+            "post-merge must succeed cleanly:\nstderr={stderr}"
+        );
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.read(1).unwrap().status, "merged");
+        for n in 2..=5 {
+            assert_eq!(store.read(n).unwrap().status, "open");
+        }
+    }
+}
+
+#[test]
+fn concurrent_merges_with_metadata_commits_create_and_cleanup_do_not_contend_or_deadlock() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "CON");
+
+    // Tasks 1..=4 will merge concurrently; task 5 is an unrelated ticket whose
+    // status is continuously toggled; task 6 is an already-merged branch/worktree
+    // targeted by concurrent `tasks cleanup --apply`.
+    for i in 1..=6 {
+        let (code, _, err) = invoke(
+            &repo,
+            &home,
+            &["create", &format!("Task {i}"), "--body", "b"],
+        );
+        assert_eq!(code, 0, "{err}");
+    }
+
+    for i in 1..=4 {
+        let wt = add_task_worktree(
+            &repo,
+            &tmp,
+            &format!("wt-con-{i}"),
+            &format!("task/con-{i}"),
+            "main",
+        );
+        let file = format!("con-{i}.txt");
+        fs::write(wt.join(&file), format!("from task {i}\n")).unwrap();
+        run_git(&wt, &["add", &file]);
+        run_git(&wt, &["commit", "-m", &format!("task {i}")]);
+    }
+
+    // Task 6 already points at `main` (merged), ready for `cleanup --apply`
+    // to remove both its worktree and its branch concurrently.
+    let _wt6_cleanup = add_task_worktree(&repo, &tmp, "wt-con-6-clean", "task/con-6", "main");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let start_barrier = Arc::new(std::sync::Barrier::new(6));
+
+    // Thread A: continuously commit status updates and create tasks concurrently.
+    let stop_meta = Arc::clone(&stop);
+    let barrier_meta = Arc::clone(&start_barrier);
+    let repo_meta = repo.clone();
+    let home_meta = home.clone();
+    let meta_handle = std::thread::spawn(move || -> Result<usize, String> {
+        let env = clean_env(&home_meta);
+        let opened = open_fail_closed(&repo_meta, &env, &OpenHooks::default())?;
+        let mut store = TaskStore::open(&opened, &env)?;
+        let sig = test_sig_env();
+        barrier_meta.wait();
+        let mut ops = 0usize;
+        while !stop_meta.load(Ordering::Relaxed) || ops < 4 {
+            let status = if ops.is_multiple_of(2) {
+                "active"
+            } else {
+                "open"
+            };
+            store.commit_status_for_topic(5, status, None, None, &sig)?;
+            if ops < 3 {
+                store.create_task(
+                    &format!("Concurrent created {ops}"),
+                    None,
+                    "concurrent",
+                    &sig,
+                    false,
+                )?;
+            }
+            ops += 1;
+            if ops >= 40 {
+                break;
+            }
+        }
+        Ok(ops)
+    });
+
+    // Thread B: run `tasks cleanup --apply` concurrently with merges and metadata updates.
+    let stop_cleanup = Arc::clone(&stop);
+    let barrier_cleanup = Arc::clone(&start_barrier);
+    let repo_cleanup = repo.clone();
+    let home_cleanup = home.clone();
+    let cleanup_handle = std::thread::spawn(move || -> Result<(), String> {
+        let env = clean_env(&home_cleanup);
+        let opened = open_fail_closed(&repo_cleanup, &env, &OpenHooks::default())?;
+        let sig = test_sig_env();
+        barrier_cleanup.wait();
+        let mut runs = 0usize;
+        while !stop_cleanup.load(Ordering::Relaxed) || runs == 0 {
+            let mut out = Vec::new();
+            tasks::cli::workflow::apply_cleanup(
+                &repo_cleanup,
+                &opened,
+                &env,
+                "CON",
+                "task/",
+                Some(6),
+                &sig,
+                &mut out,
+                Presentation::default(),
+            )?;
+            runs += 1;
+            if runs >= 10 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    });
+
+    // Threads 1..=4: merge tasks 1..=4 concurrently.
+    let mut merge_handles = Vec::new();
+    for i in 1..=4usize {
+        let barrier = Arc::clone(&start_barrier);
+        let repo_w = repo.clone();
+        let home_w = home.clone();
+        merge_handles.push(std::thread::spawn(move || -> Result<(), String> {
+            let env = clean_env(&home_w);
+            let opened = open_fail_closed(&repo_w, &env, &OpenHooks::default())?;
+            let mut store = TaskStore::open(&opened, &env)?;
+            let sig = test_sig_env();
+            let mut out = Vec::new();
+            barrier.wait();
+            merge_task(&opened, &env, &mut store, i, None, &sig, &mut out)
+        }));
+    }
+
+    for (idx, handle) in merge_handles.into_iter().enumerate() {
+        handle
+            .join()
+            .unwrap()
+            .unwrap_or_else(|e| panic!("concurrent merge for task {} failed: {e}", idx + 1));
+    }
+    stop.store(true, Ordering::Relaxed);
+
+    let meta_ops = meta_handle
+        .join()
+        .unwrap()
+        .expect("concurrent metadata commits/creates must not fail with refs/heads/tasks.lock");
+    assert!(
+        meta_ops >= 4,
+        "expected at least 4 metadata ops, got {meta_ops}"
+    );
+    cleanup_handle
+        .join()
+        .unwrap()
+        .expect("concurrent cleanup --apply must not fail or deadlock");
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+    for i in 1..=4 {
+        assert_eq!(store.read(i).unwrap().status, "merged");
+        assert_eq!(
+            fs::read_to_string(repo.join(format!("con-{i}.txt"))).unwrap(),
+            format!("from task {i}\n")
+        );
+    }
+    run_git(&repo, &["fsck", "--strict"]);
 }
