@@ -81,6 +81,17 @@ impl ActorSignature {
 /// Invalid or missing-target registrations remain visible with `invalid_reason`.
 pub fn list_worktrees(opened: &OpenedRepository) -> Result<Vec<WorktreeInfo>, String> {
     let worktrees_dir = opened.common_dir.join("worktrees");
+    match fs::symlink_metadata(&worktrees_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "list linked worktrees: {} is not a real directory",
+                worktrees_dir.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("list linked worktrees: {e}")),
+    }
     let entries = match fs::read_dir(&worktrees_dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -92,7 +103,8 @@ pub fn list_worktrees(opened: &OpenedRepository) -> Result<Vec<WorktreeInfo>, St
         let entry = entry.map_err(|e| format!("list linked worktrees: {e}"))?;
         let wt_admin = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        let locked = fs::symlink_metadata(wt_admin.join("locked")).is_ok();
+        let locked = fs::symlink_metadata(&wt_admin).is_ok_and(|m| m.file_type().is_dir())
+            && fs::symlink_metadata(wt_admin.join("locked")).is_ok();
 
         let (path, invalid_reason) = inspect_worktree_registration(&wt_admin);
         result.push(WorktreeInfo {
@@ -155,7 +167,7 @@ pub fn primary_worktree_path(opened: &OpenedRepository) -> Option<PathBuf> {
 /// detached or absent.
 pub(crate) fn read_symbolic_head_branch(git_dir: &Path) -> Result<Option<String>, String> {
     let head_path = git_dir.join("HEAD");
-    let bytes = match read_bounded_regular_file(&head_path, false, MAX_HEAD_BYTES) {
+    let bytes = match read_bounded_regular_file(&head_path, true, MAX_HEAD_BYTES) {
         Ok((b, _)) => b,
         Err(SafeFsError::NotFound) => return Ok(None),
         Err(e) => return Err(format!("read {}: {e}", head_path.display())),
@@ -204,8 +216,24 @@ pub(crate) fn find_branch_checkout(
 }
 
 fn inspect_worktree_registration(wt_admin: &Path) -> (PathBuf, Option<String>) {
+    match fs::symlink_metadata(wt_admin) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return (
+                wt_admin.to_path_buf(),
+                Some("worktree admin entry is not a directory".to_string()),
+            );
+        }
+        Err(e) => {
+            return (
+                wt_admin.to_path_buf(),
+                Some(format!("unreadable worktree admin entry: {e}")),
+            );
+        }
+    }
+
     let gitdir_file = wt_admin.join("gitdir");
-    let raw_bytes = match read_bounded_regular_file(&gitdir_file, false, MAX_COMMONDIR_BYTES) {
+    let raw_bytes = match read_bounded_regular_file(&gitdir_file, true, MAX_COMMONDIR_BYTES) {
         Ok((b, _)) => b,
         Err(e) => {
             return (
@@ -234,16 +262,29 @@ fn inspect_worktree_registration(wt_admin: &Path) -> (PathBuf, Option<String>) {
             Some("gitdir file contains NUL byte".to_string()),
         );
     }
+    if trimmed.contains(&b'\n') || trimmed.contains(&b'\r') {
+        return (
+            wt_admin.to_path_buf(),
+            Some("gitdir file contains newline".to_string()),
+        );
+    }
     let raw_path = Path::new(OsStr::from_bytes(trimmed));
     let dot_git = if raw_path.is_absolute() {
         lexically_clean(raw_path)
     } else {
         lexically_clean(&wt_admin.join(raw_path))
     };
-    let checkout_path = if dot_git.file_name() == Some(OsStr::new(".git")) {
-        dot_git.parent().unwrap_or(&dot_git).to_path_buf()
-    } else {
-        dot_git.clone()
+    if dot_git.file_name() != Some(OsStr::new(".git")) {
+        return (
+            wt_admin.to_path_buf(),
+            Some("gitdir file does not reference a .git path".to_string()),
+        );
+    }
+    let Some(checkout_path) = dot_git.parent().map(Path::to_path_buf) else {
+        return (
+            wt_admin.to_path_buf(),
+            Some("gitdir file has no parent checkout directory".to_string()),
+        );
     };
 
     // Validate existence of checkout directory and worktree admin metadata.
@@ -255,14 +296,44 @@ fn inspect_worktree_registration(wt_admin: &Path) -> (PathBuf, Option<String>) {
             Some("worktree checkout directory is missing".to_string()),
         );
     }
-    if !wt_admin.join("HEAD").exists() {
-        return (checkout_path, Some("worktree HEAD is missing".to_string()));
+    match fs::symlink_metadata(wt_admin.join("HEAD")) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            return (
+                checkout_path,
+                Some("worktree HEAD is not a regular file".to_string()),
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (checkout_path, Some("worktree HEAD is missing".to_string()));
+        }
+        Err(e) => {
+            return (
+                checkout_path,
+                Some(format!("unreadable worktree HEAD: {e}")),
+            );
+        }
     }
-    if !wt_admin.join("commondir").exists() {
-        return (
-            checkout_path,
-            Some("worktree commondir is missing".to_string()),
-        );
+    match fs::symlink_metadata(wt_admin.join("commondir")) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            return (
+                checkout_path,
+                Some("worktree commondir is not a regular file".to_string()),
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (
+                checkout_path,
+                Some("worktree commondir is missing".to_string()),
+            );
+        }
+        Err(e) => {
+            return (
+                checkout_path,
+                Some(format!("unreadable worktree commondir: {e}")),
+            );
+        }
     }
     (checkout_path, None)
 }
@@ -953,6 +1024,75 @@ mod tests {
         assert_eq!(
             reason.as_deref(),
             Some("worktree checkout directory is missing")
+        );
+    }
+
+    #[test]
+    fn inspect_worktree_registration_rejects_non_path_gitdir_without_echoing_bytes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let wt_admin = tmp.path().join("wt");
+        fs::create_dir(&wt_admin).unwrap();
+
+        for (payload, expected_reason) in [
+            (
+                b"SECRET_MULTILINE_CANARY\n/nonexistent/.git\n".as_slice(),
+                "gitdir file contains newline",
+            ),
+            (
+                b"SECRET_PLAIN_CANARY\n".as_slice(),
+                "gitdir file does not reference a .git path",
+            ),
+        ] {
+            fs::write(wt_admin.join("gitdir"), payload).unwrap();
+            let (path, reason) = inspect_worktree_registration(&wt_admin);
+            assert_eq!(path, wt_admin);
+            assert_eq!(reason.as_deref(), Some(expected_reason));
+            assert!(
+                !path.display().to_string().contains("SECRET_"),
+                "must not echo gitdir bytes in path: {}",
+                path.display()
+            );
+            assert!(
+                !reason.as_deref().unwrap_or("").contains("SECRET_"),
+                "must not echo gitdir bytes in reason: {reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_symbolic_head_branch_rejects_symlink_and_non_regular_head() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let git_dir = tmp.path().join("gitdir");
+        fs::create_dir(&git_dir).unwrap();
+        let target = tmp.path().join("secret-head");
+        fs::write(&target, b"ref: refs/heads/secret-branch\n").unwrap();
+
+        symlink(&target, git_dir.join("HEAD")).unwrap();
+        let err = read_symbolic_head_branch(&git_dir).unwrap_err();
+        assert!(
+            err.contains("not a regular file"),
+            "expected symlink HEAD refusal, got: {err}"
+        );
+        assert!(
+            !err.contains("secret-branch"),
+            "must not echo symlink target contents: {err}"
+        );
+
+        fs::remove_file(git_dir.join("HEAD")).unwrap();
+        fs::create_dir(git_dir.join("HEAD")).unwrap();
+        let dir_err = read_symbolic_head_branch(&git_dir).unwrap_err();
+        assert!(
+            dir_err.contains("not a regular file"),
+            "expected directory HEAD refusal, got: {dir_err}"
+        );
+
+        fs::remove_dir(git_dir.join("HEAD")).unwrap();
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/tasks\n").unwrap();
+        assert_eq!(
+            read_symbolic_head_branch(&git_dir).unwrap().as_deref(),
+            Some("refs/heads/tasks")
         );
     }
 

@@ -1603,3 +1603,293 @@ fn custom_task_branch_prefix_hyphen_worktrees_topics_merge_and_cleanup() {
     assert!(reference_exact(&opened_after, "refs/heads/greg-hurrell/my-feature").is_ok());
     assert!(reference_exact(&opened_after, "refs/heads/greg-hurrell-notes").is_ok());
 }
+
+#[test]
+fn worktree_metadata_rejects_symlinks_and_non_regular_files_without_echoing_targets() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    commit_files(&repo_dir, &[("a.txt", "hello\n")], "init");
+
+    let wt_gitdir_sym = tmp.path().join("wt-gitdir-sym");
+    let wt_gitdir_dotgit_sym = tmp.path().join("wt-gitdir-dotgit-sym");
+    let wt_gitdir_fifo = tmp.path().join("wt-gitdir-fifo");
+    let wt_gitdir_nonpath = tmp.path().join("wt-gitdir-nonpath");
+    let wt_head_sym = tmp.path().join("wt-head-sym");
+    let wt_head_dir = tmp.path().join("wt-head-dir");
+    let wt_head_fifo = tmp.path().join("wt-head-fifo");
+    let wt_commondir_sym = tmp.path().join("wt-commondir-sym");
+    let wt_commondir_dir = tmp.path().join("wt-commondir-dir");
+    let wt_commondir_fifo = tmp.path().join("wt-commondir-fifo");
+
+    for (branch, path) in [
+        ("b-gitdir-sym", &wt_gitdir_sym),
+        ("b-gitdir-dotgit-sym", &wt_gitdir_dotgit_sym),
+        ("b-gitdir-fifo", &wt_gitdir_fifo),
+        ("b-gitdir-nonpath", &wt_gitdir_nonpath),
+        ("b-head-sym", &wt_head_sym),
+        ("b-head-dir", &wt_head_dir),
+        ("b-head-fifo", &wt_head_fifo),
+        ("b-commondir-sym", &wt_commondir_sym),
+        ("b-commondir-dir", &wt_commondir_dir),
+        ("b-commondir-fifo", &wt_commondir_fifo),
+    ] {
+        run_git(
+            &repo_dir,
+            &["worktree", "add", "-b", branch, path.to_str().unwrap()],
+        );
+    }
+
+    let common_dir = fs::canonicalize(repo_dir.join(".git")).unwrap();
+    let worktrees_dir = common_dir.join("worktrees");
+
+    // Secret target files whose contents must NEVER be read or echoed.
+    let secret_plain = tmp.path().join("secret-plain.txt");
+    let canary_plain = "CANARY_SECRET_PLAIN_9f3c";
+    fs::write(&secret_plain, format!("{canary_plain}\n")).unwrap();
+
+    let secret_dotgit = tmp.path().join("secret-dotgit.txt");
+    let canary_dotgit = "CANARY_SECRET_DOTGIT_7e2a";
+    fs::write(&secret_dotgit, format!("/{canary_dotgit}/.git\n")).unwrap();
+
+    let secret_head = tmp.path().join("secret-head.txt");
+    let canary_head = "CANARY_SECRET_HEAD_4b1d";
+    fs::write(&secret_head, format!("ref: refs/heads/{canary_head}\n")).unwrap();
+
+    let secret_commondir = tmp.path().join("secret-commondir.txt");
+    fs::write(&secret_commondir, "../..\n").unwrap();
+
+    // 1. Symlinked gitdir (both arbitrary text and `.git`-suffixed content), FIFO gitdir, and non-path regular gitdir.
+    let admin_gitdir_sym = worktrees_dir.join("wt-gitdir-sym");
+    fs::remove_file(admin_gitdir_sym.join("gitdir")).unwrap();
+    symlink(&secret_plain, admin_gitdir_sym.join("gitdir")).unwrap();
+
+    let admin_gitdir_dotgit_sym = worktrees_dir.join("wt-gitdir-dotgit-sym");
+    fs::remove_file(admin_gitdir_dotgit_sym.join("gitdir")).unwrap();
+    symlink(&secret_dotgit, admin_gitdir_dotgit_sym.join("gitdir")).unwrap();
+
+    let admin_gitdir_fifo = worktrees_dir.join("wt-gitdir-fifo");
+    fs::remove_file(admin_gitdir_fifo.join("gitdir")).unwrap();
+    crate::common::make_fifo(&admin_gitdir_fifo.join("gitdir"));
+
+    let admin_gitdir_nonpath = worktrees_dir.join("wt-gitdir-nonpath");
+    let canary_nonpath = "CANARY_NONPATH_FILE_8c5e";
+    fs::write(
+        admin_gitdir_nonpath.join("gitdir"),
+        format!("{canary_nonpath}\n"),
+    )
+    .unwrap();
+
+    // 2. Symlinked, directory, and FIFO HEAD under .git/worktrees/<name>/.
+    let admin_head_sym = worktrees_dir.join("wt-head-sym");
+    fs::remove_file(admin_head_sym.join("HEAD")).unwrap();
+    symlink(&secret_head, admin_head_sym.join("HEAD")).unwrap();
+
+    let admin_head_dir = worktrees_dir.join("wt-head-dir");
+    fs::remove_file(admin_head_dir.join("HEAD")).unwrap();
+    fs::create_dir(admin_head_dir.join("HEAD")).unwrap();
+
+    let admin_head_fifo = worktrees_dir.join("wt-head-fifo");
+    fs::remove_file(admin_head_fifo.join("HEAD")).unwrap();
+    crate::common::make_fifo(&admin_head_fifo.join("HEAD"));
+
+    // 3. Symlinked, directory, and FIFO commondir under .git/worktrees/<name>/.
+    let admin_commondir_sym = worktrees_dir.join("wt-commondir-sym");
+    fs::remove_file(admin_commondir_sym.join("commondir")).unwrap();
+    symlink(&secret_commondir, admin_commondir_sym.join("commondir")).unwrap();
+
+    let admin_commondir_dir = worktrees_dir.join("wt-commondir-dir");
+    fs::remove_file(admin_commondir_dir.join("commondir")).unwrap();
+    fs::create_dir(admin_commondir_dir.join("commondir")).unwrap();
+
+    let admin_commondir_fifo = worktrees_dir.join("wt-commondir-fifo");
+    fs::remove_file(admin_commondir_fifo.join("commondir")).unwrap();
+    crate::common::make_fifo(&admin_commondir_fifo.join("commondir"));
+
+    // 4. Symlinked worktree admin directory itself.
+    let outside_admin = tmp.path().join("outside-admin");
+    fs::create_dir(&outside_admin).unwrap();
+    let canary_admin = "CANARY_SYMLINK_ADMIN_3a9f";
+    fs::write(
+        outside_admin.join("gitdir"),
+        format!("/{canary_admin}/.git\n"),
+    )
+    .unwrap();
+    let admin_symlink = worktrees_dir.join("wt-admin-sym");
+    symlink(&outside_admin, &admin_symlink).unwrap();
+
+    let opened = open_default(&repo_dir);
+    let list = list_worktrees(&opened).unwrap();
+    assert_eq!(list.len(), 11);
+
+    let find = |name: &str| {
+        list.iter()
+            .find(|w| w.name == name)
+            .unwrap_or_else(|| panic!("missing worktree entry {name}"))
+    };
+
+    for (name, admin_dir) in [
+        ("wt-gitdir-sym", &admin_gitdir_sym),
+        ("wt-gitdir-dotgit-sym", &admin_gitdir_dotgit_sym),
+        ("wt-gitdir-fifo", &admin_gitdir_fifo),
+        ("wt-gitdir-nonpath", &admin_gitdir_nonpath),
+        ("wt-admin-sym", &admin_symlink),
+    ] {
+        let wt = find(name);
+        assert_eq!(
+            wt.path, *admin_dir,
+            "{name} should fall back to admin path, not untrusted file bytes"
+        );
+        assert!(wt.invalid_reason.is_some(), "{name} must be marked invalid");
+    }
+
+    for name in ["wt-head-sym", "wt-head-dir", "wt-head-fifo"] {
+        let wt = find(name);
+        let reason = wt
+            .invalid_reason
+            .as_deref()
+            .unwrap_or_else(|| panic!("{name} must be marked invalid"));
+        assert!(
+            reason.contains("HEAD is not a regular file"),
+            "{name}: unexpected reason: {reason}"
+        );
+    }
+
+    for name in ["wt-commondir-sym", "wt-commondir-dir", "wt-commondir-fifo"] {
+        let wt = find(name);
+        let reason = wt
+            .invalid_reason
+            .as_deref()
+            .unwrap_or_else(|| panic!("{name} must be marked invalid"));
+        assert!(
+            reason.contains("commondir is not a regular file"),
+            "{name}: unexpected reason: {reason}"
+        );
+    }
+
+    for wt in &list {
+        let path_str = wt.path.display().to_string();
+        let reason_str = wt.invalid_reason.as_deref().unwrap_or("");
+        for canary in [
+            canary_plain,
+            canary_dotgit,
+            canary_head,
+            canary_nonpath,
+            canary_admin,
+        ] {
+            assert!(
+                !path_str.contains(canary) && !reason_str.contains(canary),
+                "worktree {} leaked canary {canary}: path={path_str:?}, reason={reason_str:?}",
+                wt.name
+            );
+        }
+    }
+
+    // 5. read_symbolic_head_branch (invoked via add_attached_worktree -> find_branch_checkout)
+    //    must reject a symlinked <common_dir>/HEAD without following it.
+    run_git(&repo_dir, &["branch", "b-attached"]);
+    let env = clean_env(tmp.path());
+    let opened_for_attach = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    fs::remove_file(common_dir.join("HEAD")).unwrap();
+    symlink(&secret_head, common_dir.join("HEAD")).unwrap();
+    let attach_dest = tmp.path().join("wt-attached");
+    let attach_err = add_attached_worktree(
+        &opened_for_attach,
+        &env,
+        "wt-attached",
+        &attach_dest,
+        "refs/heads/b-attached",
+    )
+    .unwrap_err();
+    assert!(
+        attach_err.contains("not a regular file"),
+        "expected symlinked HEAD refusal in add_attached_worktree, got: {attach_err}"
+    );
+    assert!(
+        !attach_err.contains(canary_head),
+        "add_attached_worktree must not echo symlinked HEAD contents: {attach_err}"
+    );
+}
+
+#[test]
+fn symlinked_gitdir_never_echoes_target_contents_in_bootstrap_merge_or_cleanup_errors() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo_with(&tmp, "SEC", Some("main"), true);
+    let env = clean_env(&home);
+
+    create_task_record(&repo_dir, &env, "SEC", 1, "Security check", None);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+    let task1 = store.read(1).unwrap();
+    let wt1 = ensure_task_worktree(&opened, &env, &store, &task1, None, &test_sig_env()).unwrap();
+    fs::write(wt1.join("work.txt"), "done\n").unwrap();
+    run_git(&wt1, &["add", "work.txt"]);
+    run_git(&wt1, &["commit", "-m", "work"]);
+
+    // Register an additional linked worktree and replace its gitdir with a symlink to a secret file.
+    let victim_wt = tmp.path().join("wt-victim");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "victim-branch",
+            victim_wt.to_str().unwrap(),
+        ],
+    );
+    let secret = tmp.path().join("secret-target.txt");
+    let canary = "TOP_SECRET_TARGET_CONTENTS_6d4b";
+    fs::write(&secret, format!("{canary}\n")).unwrap();
+
+    let victim_admin = opened.common_dir.join("worktrees/wt-victim");
+    fs::remove_file(victim_admin.join("gitdir")).unwrap();
+    symlink(&secret, victim_admin.join("gitdir")).unwrap();
+
+    // 1. Cleanup caller (`src/cli/workflow/cleanup.rs`) must fail closed without echoing secret.
+    let (cleanup_code, cleanup_out, cleanup_err) = invoke_cli(&repo_dir, &home, &["cleanup", "1"]);
+    assert_eq!(cleanup_code, 0, "cleanup stderr: {cleanup_err}");
+    assert!(
+        cleanup_out.contains("invalid checkout") || cleanup_out.contains("invalid worktree"),
+        "expected invalid checkout/worktree notice in cleanup output, got:\n{cleanup_out}"
+    );
+    assert!(
+        cleanup_out.contains("wt-victim"),
+        "expected victim admin directory name in cleanup output, got:\n{cleanup_out}"
+    );
+    assert!(
+        !cleanup_out.contains(canary) && !cleanup_err.contains(canary),
+        "cleanup leaked symlinked gitdir target contents!\nstdout:\n{cleanup_out}\nstderr:\n{cleanup_err}"
+    );
+
+    // 2. Merge caller (`src/cli/workflow/merge.rs`) must fail closed without echoing secret.
+    let (merge_code, merge_out, merge_err) = invoke_cli(&repo_dir, &home, &["merge", "1"]);
+    assert_ne!(merge_code, 0, "merge must fail closed on invalid worktree");
+    assert!(
+        merge_err.contains("invalid checkout"),
+        "expected invalid checkout error in merge stderr, got:\n{merge_err}"
+    );
+    assert!(
+        !merge_out.contains(canary) && !merge_err.contains(canary),
+        "merge leaked symlinked gitdir target contents!\nstdout:\n{merge_out}\nstderr:\n{merge_err}"
+    );
+
+    // 3. Bootstrap caller (`src/store/bootstrap.rs`) when tasks checkout is absent must fail closed without echoing secret.
+    let tasks_wt = TaskStore::location(&opened);
+    run_git(
+        &repo_dir,
+        &["worktree", "remove", "--force", tasks_wt.to_str().unwrap()],
+    );
+    let opened_no_tasks = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let bootstrap_err = TaskStore::open(&opened_no_tasks, &env)
+        .err()
+        .expect("bootstrap must fail closed on invalid worktree");
+    assert!(
+        bootstrap_err.contains("inspect invalid worktree"),
+        "expected bootstrap invalid worktree error, got: {bootstrap_err}"
+    );
+    assert!(
+        !bootstrap_err.contains(canary),
+        "bootstrap leaked symlinked gitdir target contents: {bootstrap_err}"
+    );
+}
