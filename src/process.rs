@@ -130,7 +130,6 @@ fn is_executable_regular_file(path: &Path) -> Result<bool, bool> {
 
 fn resolve_executable_path(
     program: &str,
-    dir: Option<&Path>,
     path_env: Option<&OsString>,
 ) -> Result<PathBuf, io::Error> {
     if program.is_empty() {
@@ -151,21 +150,12 @@ fn resolve_executable_path(
     let mut saw_permission_denied = false;
     for segment in path_os.as_bytes().split(|&b| b == b':') {
         let seg_path = Path::new(std::ffi::OsStr::from_bytes(segment));
-        let (check_path, exec_candidate) = if segment.is_empty() || seg_path == Path::new(".") {
-            let check = dir
-                .map(|d| d.join(program))
-                .unwrap_or_else(|| PathBuf::from(program));
-            (check, PathBuf::from(program))
-        } else if seg_path.is_relative() {
-            let rel = seg_path.join(program);
-            let check = dir.map(|d| d.join(&rel)).unwrap_or_else(|| rel.clone());
-            (check, rel)
-        } else {
-            let full = seg_path.join(program);
-            (full.clone(), full)
-        };
-        match is_executable_regular_file(&check_path) {
-            Ok(true) => return Ok(exec_candidate),
+        if segment.is_empty() || !seg_path.is_absolute() {
+            continue;
+        }
+        let full = seg_path.join(program);
+        match is_executable_regular_file(&full) {
+            Ok(true) => return Ok(full),
             Ok(false) => {}
             Err(_) => saw_permission_denied = true,
         }
@@ -182,7 +172,6 @@ fn resolve_executable_path(
 
 fn prepare_exec(
     args: &[String],
-    dir: Option<&Path>,
     base_env: Option<&[(String, String)]>,
     extra_env: &[(String, String)],
 ) -> Result<PreparedExec, io::Error> {
@@ -214,7 +203,7 @@ fn prepare_exec(
         .find(|(k, _)| k.as_bytes() == b"PATH")
         .map(|(_, v)| v.clone());
 
-    let resolved_prog = resolve_executable_path(&args[0], dir, path_env.as_ref())?;
+    let resolved_prog = resolve_executable_path(&args[0], path_env.as_ref())?;
     let exec_path = CString::new(resolved_prog.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "executable path contains NUL"))?;
 
@@ -269,7 +258,7 @@ pub fn run_captured(
             raw_os_error: None,
         };
     }
-    let prepared = match prepare_exec(args, dir, env, &[]) {
+    let prepared = match prepare_exec(args, env, &[]) {
         Ok(p) => p,
         Err(e) => {
             return RunResult {
@@ -427,7 +416,7 @@ fn run_interactive_inner(
         return InteractiveOutcome::Interrupted(early_sig);
     }
 
-    let prepared = match prepare_exec(args, dir, None, extra_env) {
+    let prepared = match prepare_exec(args, None, extra_env) {
         Ok(p) => p,
         Err(e) => {
             drop(inherited_files);
@@ -703,7 +692,7 @@ where
         return GroupPipedOutcome::Interrupted(early_sig);
     }
 
-    let prepared = match prepare_exec(args, dir, None, extra_env) {
+    let prepared = match prepare_exec(args, None, extra_env) {
         Ok(p) => p,
         Err(e) => {
             drop(inherited_files);
@@ -1071,5 +1060,114 @@ mod tests {
         ];
         let early = run_captured(&early_args, None, None, Some(&payload), false);
         assert_eq!(early.code, 0, "early exit failed: {:?}", early.err);
+    }
+
+    #[test]
+    fn resolve_executable_path_skips_empty_and_relative_path_entries() {
+        let work_dir = tempfile::TempDir::new().expect("work_dir");
+        let rel_bin = work_dir.path().join("bin");
+        fs::create_dir(&rel_bin).expect("create rel bin");
+        let abs_bin = tempfile::TempDir::new().expect("abs_bin");
+
+        crate::test_common::write_executable(
+            &work_dir.path().join("tool"),
+            "#!/bin/sh\nprintf 'work-root'\n",
+        );
+        crate::test_common::write_executable(
+            &rel_bin.join("tool"),
+            "#!/bin/sh\nprintf 'work-rel-bin'\n",
+        );
+        crate::test_common::write_executable(
+            &abs_bin.path().join("tool"),
+            "#!/bin/sh\nprintf 'abs-bin'\n",
+        );
+
+        let non_exec = work_dir.path().join("nonexec");
+        fs::write(&non_exec, "#!/bin/sh\n").expect("write nonexec");
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+
+        // Empty and relative PATH entries never resolve executables from dir.
+        for path_val in ["", ":", "::", ".", "./bin", "bin", ":.:./bin:bin:"] {
+            let path_os = OsString::from(path_val);
+            let err = resolve_executable_path("tool", Some(&path_os))
+                .expect_err("empty/relative PATH must not resolve");
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::NotFound,
+                "PATH={path_val:?} should return NotFound, got {err:?}"
+            );
+
+            let env = vec![("PATH".to_string(), path_val.to_string())];
+            let res = run_captured(
+                &["tool".to_string()],
+                Some(work_dir.path()),
+                Some(&env),
+                None,
+                false,
+            );
+            assert_eq!(
+                res.code, 127,
+                "PATH={path_val:?} must not execute local binary from dir"
+            );
+            assert!(
+                res.stdout.is_empty(),
+                "PATH={path_val:?} unexpectedly executed: {:?}",
+                String::from_utf8_lossy(&res.stdout)
+            );
+        }
+
+        // Empty/relative entries must also not trigger EACCES for non-executable files in dir.
+        let nonexec_path = OsString::from(":.:");
+        let err = resolve_executable_path("nonexec", Some(&nonexec_path))
+            .expect_err("nonexec in relative PATH must be skipped");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // Leading, trailing, empty, and relative segments before an absolute PATH entry are skipped
+        // so the absolute entry wins.
+        let abs_dir = abs_bin.path().to_string_lossy();
+        for path_val in [
+            format!(":{abs_dir}"),
+            format!("{abs_dir}:"),
+            format!(":.:./bin:bin:{abs_dir}:"),
+            format!("/nonexistent-dir-tasks-415::{abs_dir}"),
+        ] {
+            let path_os = OsString::from(&path_val);
+            let resolved = resolve_executable_path("tool", Some(&path_os))
+                .unwrap_or_else(|e| panic!("PATH={path_val:?} should resolve abs tool: {e}"));
+            assert_eq!(resolved, abs_bin.path().join("tool"));
+
+            let env = vec![("PATH".to_string(), path_val.clone())];
+            let res = run_captured(
+                &["tool".to_string()],
+                Some(work_dir.path()),
+                Some(&env),
+                None,
+                false,
+            );
+            assert_eq!(res.code, 0, "PATH={path_val:?} err={:?}", res.err);
+            assert_eq!(
+                String::from_utf8_lossy(&res.stdout),
+                "abs-bin",
+                "PATH={path_val:?} must execute absolute PATH binary, not dir-local binary"
+            );
+        }
+
+        // Explicit slash-containing relative executable paths continue to work via the fast path.
+        for (prog, expected) in [("./tool", "work-root"), ("bin/tool", "work-rel-bin")] {
+            assert_eq!(
+                resolve_executable_path(prog, None).expect("explicit relative path"),
+                PathBuf::from(prog)
+            );
+            let empty_env = vec![("PATH".to_string(), String::new())];
+            let res = run_captured(
+                &[prog.to_string()],
+                Some(work_dir.path()),
+                Some(&empty_env),
+                None,
+                false,
+            );
+            assert_eq!(res.code, 0, "prog={prog:?} err={:?}", res.err);
+            assert_eq!(String::from_utf8_lossy(&res.stdout), expected);
+        }
     }
 }
