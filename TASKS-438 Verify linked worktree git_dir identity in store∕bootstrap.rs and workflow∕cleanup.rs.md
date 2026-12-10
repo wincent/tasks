@@ -1,6 +1,6 @@
 # TASKS-438: Verify linked worktree git_dir identity in store/bootstrap.rs and workflow/cleanup.rs
 
-Status: active
+Status: merged
 
 ## Description
 
