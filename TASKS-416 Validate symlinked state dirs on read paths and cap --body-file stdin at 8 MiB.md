@@ -1,6 +1,6 @@
 # TASKS-416: Validate symlinked state dirs on read paths and cap --body-file stdin at 8 MiB
 
-Status: open
+Status: active
 
 ## Description
 
