@@ -38,12 +38,11 @@ use workflow::{
     ActivityState, DetachedReadyReporter, EditorDraft, EditorRunError, HomeAbbreviator,
     PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions, WatchError, WorkflowError,
     acquire_task_lock, build_status_report_with_errors, check_task_unlocked,
-    checkout_use_lock_path, create_editor_draft, describe_task_activity,
-    describe_task_activity_in_state, find_checkout, find_executable_in_path,
-    launch_detached_background, launch_parallel_runs_with_stdout_status, launch_pi_with_status,
-    merge_task_with_presentation_and_cwd, render_status_report, resolve_editor_command,
-    run_cleanup, run_detached_command, run_editor_command, task_branch_number,
-    watch_status_interactive,
+    checkout_use_lock_path, create_editor_draft, describe_task_activity_in_state, find_checkout,
+    find_executable_in_path, launch_detached_background, launch_parallel_runs_with_stdout_status,
+    launch_pi_with_status, merge_task_with_presentation_and_cwd, render_status_report,
+    resolve_editor_command, run_cleanup, run_detached_command, run_editor_command,
+    task_branch_number, watch_status_interactive,
 };
 
 pub const fn resolve_version<'a>(
@@ -1798,8 +1797,9 @@ fn cmd_archive(
                 writeln!(ctx.stdout, "No unarchived tasks match the query.").map_err(io_err)?;
                 return Ok(());
             }
+            let activity_state = ActivityState::read(&state_dir)?;
             for t in &mut selected {
-                t.status = describe_task_activity(&state_dir, t, false)?.status;
+                t.status = describe_task_activity_in_state(&activity_state, t, false)?.status;
             }
             let heading = format!("Tasks to archive ({}):", selected.len());
             print_task_listing(

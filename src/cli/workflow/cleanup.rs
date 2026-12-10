@@ -521,7 +521,18 @@ fn resolve_destination_tip_uncached(
     }
 }
 
-fn check_cleanup_integrated(
+fn is_cleanup_ancestor(
+    opened: &OpenedRepository,
+    source: gix::ObjectId,
+    dest_tip: gix::ObjectId,
+) -> bool {
+    if dest_tip == source {
+        return true;
+    }
+    matches!(opened.repo.merge_base(dest_tip, source), Ok(Some(mb)) if mb.detach() == source)
+}
+
+fn check_cleanup_tree_integrated(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
     source: gix::ObjectId,
@@ -529,15 +540,7 @@ fn check_cleanup_integrated(
     dest: &str,
     entries: &[TaskCheckout],
 ) -> Result<bool, String> {
-    if dest_tip == source {
-        return Ok(true);
-    }
     let dest_ref = format!("refs/heads/{dest}");
-    if let Ok(Some(mb)) = opened.repo.merge_base(dest_tip, source) {
-        if mb.detach() == source {
-            return Ok(true);
-        }
-    }
     if let Some(entry) = destination_checkout_from_entries(entries, dest)? {
         let dest_open = open_fail_closed(&entry.work_dir, env, &OpenHooks::default())?;
         let cur_head = read_head(&dest_open)?;
@@ -639,19 +642,26 @@ impl<'a> CleanupPass<'a> {
             if let Some(&cached) = self.integrated.get(&key) {
                 return Ok(cached);
             }
-            let ok = check_cleanup_integrated(
-                self.opened,
-                self.env,
-                source,
-                dest_tip,
-                dest,
-                &self.preview_entries,
-            )?;
+            let ok = if is_cleanup_ancestor(self.opened, source, dest_tip) {
+                true
+            } else {
+                check_cleanup_tree_integrated(
+                    self.opened,
+                    self.env,
+                    source,
+                    dest_tip,
+                    dest,
+                    &self.preview_entries,
+                )?
+            };
             self.integrated.insert(key, ok);
             return Ok(ok);
         }
+        if is_cleanup_ancestor(self.opened, source, dest_tip) {
+            return Ok(true);
+        }
         let fresh = list_checkouts_for_cleanup(self.opened, self.env)?;
-        check_cleanup_integrated(self.opened, self.env, source, dest_tip, dest, &fresh)
+        check_cleanup_tree_integrated(self.opened, self.env, source, dest_tip, dest, &fresh)
     }
 
     fn require_unrecorded_destination_preview(&mut self, ref_name: &str) -> Result<(), String> {
@@ -1027,4 +1037,82 @@ pub fn apply_cleanup(
         out_pres,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_git::run_git;
+    use tempfile::TempDir;
+
+    fn test_env(home: &Path) -> DiscoveryEnv {
+        DiscoveryEnv {
+            home: Some(home.to_path_buf()),
+            xdg_config_home: Some(home.join(".config")),
+            git_config_global: Some(PathBuf::from("/dev/null")),
+            git_config_nosystem: true,
+            ..DiscoveryEnv::default()
+        }
+    }
+
+    #[test]
+    fn cleanup_integrated_apply_short_circuits_ancestors_without_listing_worktrees() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        fs::write(repo_dir.join("f.txt"), "v1\n").unwrap();
+        run_git(&repo_dir, &["add", "f.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "c1"]);
+        run_git(&repo_dir, &["branch", "ancestor"]);
+
+        run_git(&repo_dir, &["checkout", "-b", "squash", "main"]);
+        fs::write(repo_dir.join("f.txt"), "v2\n").unwrap();
+        run_git(&repo_dir, &["add", "f.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "task"]);
+
+        run_git(&repo_dir, &["checkout", "main"]);
+        fs::write(repo_dir.join("f.txt"), "v2\n").unwrap();
+        run_git(&repo_dir, &["add", "f.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "squash"]);
+
+        let env = test_env(tmp.path());
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let dest_tip = reference_exact(&opened, "refs/heads/main")
+            .unwrap()
+            .id
+            .unwrap();
+        let ancestor = reference_exact(&opened, "refs/heads/ancestor")
+            .unwrap()
+            .id
+            .unwrap();
+        let squash = reference_exact(&opened, "refs/heads/squash")
+            .unwrap()
+            .id
+            .unwrap();
+
+        // Replace `.git/worktrees` with a regular file so `list_checkouts_for_cleanup`
+        // fails immediately if invoked.
+        let worktrees_path = opened.common_dir.join("worktrees");
+        fs::write(&worktrees_path, b"not a directory").unwrap();
+
+        let mut pass = CleanupPass::new(&opened, &env, true, Vec::new());
+
+        // Equal tip and true ancestor both short-circuit without touching worktrees.
+        assert!(pass.cleanup_integrated(dest_tip, dest_tip, "main").unwrap());
+        assert!(pass.cleanup_integrated(ancestor, dest_tip, "main").unwrap());
+
+        // Non-ancestor squash commit falls through to `list_checkouts_for_cleanup`.
+        let err = pass
+            .cleanup_integrated(squash, dest_tip, "main")
+            .unwrap_err();
+        assert!(
+            err.contains("list linked worktrees:") && err.contains("is not a real directory"),
+            "expected list_checkouts_for_cleanup to run for non-ancestor commit, got: {err}"
+        );
+
+        // Restoring `.git/worktrees` lets the squash commit complete tree-merge simulation.
+        fs::remove_file(&worktrees_path).unwrap();
+        assert!(pass.cleanup_integrated(squash, dest_tip, "main").unwrap());
+    }
 }
