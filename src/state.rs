@@ -572,11 +572,31 @@ pub struct DurableBatch {
 impl DurableBatch {
     pub fn atomic_write(&mut self, path: &Path, data: &[u8]) -> Result<(), String> {
         atomic_write_inner(path, data, None, false)?;
-        let clean = parent_dir(path).to_path_buf();
-        if self.seen.insert(clean.clone()) {
-            self.dirs.push(clean);
-        }
+        self.record_directory(parent_dir(path));
         Ok(())
+    }
+
+    pub fn atomic_write_with_mode(
+        &mut self,
+        path: &Path,
+        data: &[u8],
+        mode: u32,
+    ) -> Result<(), String> {
+        atomic_write_inner(path, data, Some(mode), false)?;
+        self.record_directory(parent_dir(path));
+        Ok(())
+    }
+
+    pub fn record_directory(&mut self, dir: &Path) {
+        let clean: PathBuf = dir.components().collect();
+        let target = if clean.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            clean
+        };
+        if self.seen.insert(target.clone()) {
+            self.dirs.push(target);
+        }
     }
 
     pub fn sync_directories(&mut self) -> Result<(), String> {
@@ -1089,9 +1109,50 @@ mod tests {
         let mut batch = DurableBatch::default();
         batch.atomic_write(&b1, b"one").unwrap();
         batch.atomic_write(&b2, b"two").unwrap();
+        assert_eq!(batch.dirs.len(), 1);
         batch.sync_directories().unwrap();
+        assert!(batch.dirs.is_empty());
+        assert!(batch.seen.is_empty());
         assert_eq!(fs::read(&b1).unwrap(), b"one");
         assert_eq!(fs::read(&b2).unwrap(), b"two");
+
+        // atomic_write_with_mode applies mode on temp FD before rename without
+        // following symlinks and deduplicates containing directories.
+        let outside = tmp.path().join("batch-outside");
+        fs::write(&outside, b"keep\n").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+        let exec = tmp.path().join("batch-exec.sh");
+        symlink(&outside, &exec).unwrap();
+        batch
+            .atomic_write_with_mode(&exec, b"#!/bin/sh\n", 0o755)
+            .unwrap();
+        batch.record_directory(&tmp.path().join("."));
+        assert_eq!(batch.dirs.len(), 1);
+        batch.sync_directories().unwrap();
+        let exec_meta = fs::symlink_metadata(&exec).unwrap();
+        assert!(exec_meta.file_type().is_file());
+        assert_eq!(exec_meta.permissions().mode() & 0o777, 0o755);
+        assert_eq!(
+            fs::symlink_metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // record_directory deduplicates and sync_directories resumes after a
+        // partial failure without losing remaining directories.
+        let missing_dir = tmp.path().join("retry-later");
+        let ok_dir = tmp.path().join("after-missing");
+        fs::create_dir(&ok_dir).unwrap();
+        batch.record_directory(tmp.path());
+        batch.record_directory(&missing_dir);
+        batch.record_directory(&ok_dir);
+        batch.record_directory(&ok_dir.join("."));
+        assert_eq!(batch.dirs.len(), 3);
+        assert!(batch.sync_directories().is_err());
+        assert_eq!(batch.dirs, vec![missing_dir.clone(), ok_dir.clone()]);
+        fs::create_dir(&missing_dir).unwrap();
+        batch.sync_directories().unwrap();
+        assert!(batch.dirs.is_empty());
+        assert!(batch.seen.is_empty());
 
         let lp = tmp.path().join("shared.lock");
         let s1 = StateLock::try_shared(&lp).unwrap();

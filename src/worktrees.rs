@@ -22,6 +22,7 @@ use crate::safe_fs::{
     read_bounded_regular_file, validate_worktree_rel_path, write_worktree_file,
     write_worktree_symlink,
 };
+use crate::state;
 use crate::transactions::local_offset_minutes;
 
 /// Linked worktree registration metadata, mirroring `git.Worktree` in Go.
@@ -608,6 +609,7 @@ pub fn add_detached_worktree_with_committer(
         )
     })?;
     let worktrees_parent = opened.common_dir.join("worktrees");
+    let worktrees_parent_existed = fs::symlink_metadata(&worktrees_parent).is_ok();
     fs::create_dir_all(&worktrees_parent).map_err(|e| {
         format!(
             "detached worktree setup failed; inspect retained path {}: {e}",
@@ -637,6 +639,7 @@ pub fn add_detached_worktree_with_committer(
     write_new_file(&wt_admin.join("HEAD"), format!("{revision}\n").as_bytes()).map_err(retain)?;
 
     // Write HEAD reflog using the EXPLICIT admitted committer if logAllRefUpdates permits.
+    let mut created_logs_dir = None;
     if log_all_ref_updates_enabled(&frozen_config) {
         let logs_dir = wt_admin.join("logs");
         fs::create_dir_all(&logs_dir).map_err(|e| retain(e.to_string()))?;
@@ -646,7 +649,17 @@ pub fn add_detached_worktree_with_committer(
             committer.format_reflog_actor()
         );
         write_new_file(&logs_dir.join("HEAD"), line.as_bytes()).map_err(retain)?;
+        created_logs_dir = Some(logs_dir);
     }
+
+    sync_worktree_admin_dirs(
+        (!worktrees_parent_existed).then_some(opened.common_dir.as_path()),
+        &worktrees_parent,
+        &wt_admin,
+        created_logs_dir.as_deref(),
+        &abs_dest,
+    )
+    .map_err(retain)?;
 
     // 8. Materialize worktree and write index using the FROZEN prospective configuration!
     materialize_worktree_with_frozen_config(
@@ -727,8 +740,9 @@ pub fn add_attached_worktree(
     }
 
     fs::create_dir(&abs_dest).map_err(|e| format!("create worktree dir: {e}"))?;
-    fs::create_dir_all(opened.common_dir.join("worktrees"))
-        .map_err(|e| format!("create worktrees dir: {e}"))?;
+    let worktrees_parent = opened.common_dir.join("worktrees");
+    let worktrees_parent_existed = fs::symlink_metadata(&worktrees_parent).is_ok();
+    fs::create_dir_all(&worktrees_parent).map_err(|e| format!("create worktrees dir: {e}"))?;
     fs::create_dir(&wt_admin).map_err(|e| format!("create worktree admin dir: {e}"))?;
 
     write_new_file(&wt_admin.join("commondir"), b"../..\n")?;
@@ -740,6 +754,7 @@ pub fn add_attached_worktree(
         format!("ref: {branch}\n").as_bytes(),
     )?;
 
+    let mut created_logs_dir = None;
     if log_all_ref_updates_enabled(&frozen_config) {
         let logs_dir = wt_admin.join("logs");
         fs::create_dir_all(&logs_dir).map_err(|e| format!("create worktree logs dir: {e}"))?;
@@ -751,7 +766,16 @@ pub fn add_attached_worktree(
             actor.format_reflog_actor()
         );
         write_new_file(&logs_dir.join("HEAD"), line.as_bytes())?;
+        created_logs_dir = Some(logs_dir);
     }
+
+    sync_worktree_admin_dirs(
+        (!worktrees_parent_existed).then_some(opened.common_dir.as_path()),
+        &worktrees_parent,
+        &wt_admin,
+        created_logs_dir.as_deref(),
+        &abs_dest,
+    )?;
 
     materialize_worktree_with_frozen_config(
         &opened.repo,
@@ -919,6 +943,27 @@ fn write_new_file(path: &Path, data: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("create {}: {e}", path.display()))?;
     f.write_all(data)
         .map_err(|e| format!("write {}: {e}", path.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("sync {}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn sync_worktree_admin_dirs(
+    common_dir: Option<&Path>,
+    worktrees_parent: &Path,
+    wt_admin: &Path,
+    logs_dir: Option<&Path>,
+    abs_dest: &Path,
+) -> Result<(), String> {
+    if let Some(logs) = logs_dir {
+        state::sync_directory(logs)?;
+    }
+    state::sync_directory(wt_admin)?;
+    state::sync_directory(worktrees_parent)?;
+    if let Some(common) = common_dir {
+        state::sync_directory(common)?;
+    }
+    state::sync_directory(abs_dest)?;
     Ok(())
 }
 
@@ -1109,5 +1154,43 @@ mod tests {
         assert!(log_all_ref_updates_enabled(&[rec("false"), rec("always")]));
         assert!(log_all_ref_updates_enabled(&[rec("false"), rec("normal")]));
         assert!(!log_all_ref_updates_enabled(&[rec("always"), rec("0")]));
+    }
+
+    #[test]
+    fn write_new_file_and_sync_worktree_admin_dirs_enforce_durability_and_errors() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let common_dir = tmp.path().join(".git");
+        let worktrees_parent = common_dir.join("worktrees");
+        let wt_admin = worktrees_parent.join("wt");
+        let logs_dir = wt_admin.join("logs");
+        let abs_dest = tmp.path().join("checkout");
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::create_dir(&abs_dest).unwrap();
+
+        let head = wt_admin.join("HEAD");
+        write_new_file(&head, b"ref: refs/heads/main\n").unwrap();
+        assert_eq!(fs::read(&head).unwrap(), b"ref: refs/heads/main\n");
+        assert!(write_new_file(&head, b"dup").is_err());
+
+        sync_worktree_admin_dirs(
+            Some(&common_dir),
+            &worktrees_parent,
+            &wt_admin,
+            Some(&logs_dir),
+            &abs_dest,
+        )
+        .unwrap();
+        sync_worktree_admin_dirs(None, &worktrees_parent, &wt_admin, None, &abs_dest).unwrap();
+
+        let missing_logs = wt_admin.join("missing-logs");
+        let err = sync_worktree_admin_dirs(
+            None,
+            &worktrees_parent,
+            &wt_admin,
+            Some(&missing_logs),
+            &abs_dest,
+        )
+        .unwrap_err();
+        assert!(err.contains("open dir for sync"), "{err}");
     }
 }
