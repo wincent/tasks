@@ -1,6 +1,6 @@
 # TASKS-403: Support configurable task_branch_prefix in .tasks.yml
 
-Status: blocked
+Status: active
 
 ## Description
 
