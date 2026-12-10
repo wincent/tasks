@@ -1,6 +1,6 @@
 # TASKS-437: Thread PI_CODING_AGENT_DIR through detached and parallel worker launches
 
-Status: open
+Status: active
 
 ## Description
 
