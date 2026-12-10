@@ -1489,3 +1489,75 @@ fn cleanup_apply_refuses_toctou_unmerged_commits_after_preview() {
         "branch with unmerged work was deleted!"
     );
 }
+
+#[test]
+fn cleanup_blocks_intent_to_add_and_nested_uppercase_dot_git_in_preview_and_apply() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo_with(&tmp, "ITA", Some("main"), true);
+    let wt_base = fs::canonicalize(tmp.path()).unwrap();
+
+    fs::write(repo_dir.join(".gitignore"), "ignored-dir/\n").unwrap();
+    run_git(&repo_dir, &["add", ".gitignore"]);
+    run_git(&repo_dir, &["commit", "-m", "add gitignore"]);
+
+    // 1. Merged task worktree with a `git add -N` file must be kept in preview and `--apply`.
+    run_git(&repo_dir, &["branch", "task/ita-1", "main"]);
+    let wt1 = wt_base.join("wt-ita-1");
+    run_git(
+        &repo_dir,
+        &["worktree", "add", wt1.to_str().unwrap(), "task/ita-1"],
+    );
+    let intent_file = wt1.join("draft.txt");
+    fs::write(&intent_file, "uncommitted intent-to-add\n").unwrap();
+    run_git(&wt1, &["add", "-N", "draft.txt"]);
+
+    // 2. Merged task worktree with a gitignored nested `.GIT` repo must be kept in preview and `--apply`.
+    run_git(&repo_dir, &["branch", "task/ita-2", "main"]);
+    let wt2 = wt_base.join("wt-ita-2");
+    run_git(
+        &repo_dir,
+        &["worktree", "add", wt2.to_str().unwrap(), "task/ita-2"],
+    );
+    let nested_repo = wt2.join("ignored-dir/nested");
+    fs::create_dir_all(nested_repo.join(".GIT")).unwrap();
+    fs::write(nested_repo.join(".GIT/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(nested_repo.join("keep.txt"), "precious\n").unwrap();
+
+    let (code, prev, _) = invoke_cli(&repo_dir, &home, &["cleanup"]);
+    assert_eq!(code, 0);
+    for want in [
+        format!("Keep {}: worktree is dirty:", wt1.display()),
+        format!(
+            "Keep {}: nested Git repository at {}\n",
+            wt2.display(),
+            nested_repo.display()
+        ),
+        format!(
+            "Keep branch task/ita-1: still checked out at {}\n",
+            wt1.display()
+        ),
+        format!(
+            "Keep branch task/ita-2: still checked out at {}\n",
+            wt2.display()
+        ),
+    ] {
+        assert!(prev.contains(&want), "missing {want:?} in preview:\n{prev}");
+    }
+
+    let (code, apply, _) = invoke_cli(&repo_dir, &home, &["cleanup", "--apply"]);
+    assert_eq!(code, 0);
+    assert_eq!(apply, prev);
+    assert!(wt1.exists(), "worktree with git add -N must be preserved");
+    assert_eq!(
+        fs::read_to_string(&intent_file).unwrap(),
+        "uncommitted intent-to-add\n"
+    );
+    assert!(wt2.exists(), "worktree with nested .GIT must be preserved");
+    assert!(nested_repo.join(".GIT").exists());
+    assert_eq!(
+        fs::read_to_string(nested_repo.join("keep.txt")).unwrap(),
+        "precious\n"
+    );
+    assert!(branch_exists(&repo_dir, &home, "refs/heads/task/ita-1"));
+    assert!(branch_exists(&repo_dir, &home, "refs/heads/task/ita-2"));
+}

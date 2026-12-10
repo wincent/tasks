@@ -250,7 +250,11 @@ pub fn validate_literal_path(path: &str) -> Result<(), String> {
         return Err(format!("invalid literal repository path: {path:?}"));
     }
     for comp in path.split('/') {
-        if comp.is_empty() || comp == "." || comp == ".." || comp == ".git" {
+        if comp.is_empty()
+            || comp == "."
+            || comp == ".."
+            || comp.as_bytes().eq_ignore_ascii_case(b".git")
+        {
             return Err(format!("invalid literal repository path: {path:?}"));
         }
     }
@@ -372,6 +376,7 @@ pub struct IndexAudit {
     pub has_assume_valid: bool,
     pub assume_valid_path: Option<String>,
     pub has_skip_worktree: bool,
+    pub has_intent_to_add: bool,
     pub has_gitlink: bool,
     pub has_conflicts: bool,
 }
@@ -661,7 +666,7 @@ fn visit_readable_dir(
         if !ft.is_dir() || ft.is_symlink() {
             continue;
         }
-        if entry.file_name() == ".git" {
+        if entry.file_name().as_bytes().eq_ignore_ascii_case(b".git") {
             continue;
         }
         let child_rel = if rel.as_os_str().is_empty() {
@@ -848,6 +853,9 @@ pub fn status_and_index_audit(
         }
         if entry.flags.contains(Flags::SKIP_WORKTREE) {
             audit.has_skip_worktree = true;
+        }
+        if entry.flags.contains(Flags::INTENT_TO_ADD) {
+            audit.has_intent_to_add = true;
         }
         if entry.mode == gix::index::entry::Mode::COMMIT {
             audit.has_gitlink = true;
@@ -1081,7 +1089,8 @@ pub fn status_and_index_audit(
                         | EntryStatus::Change(Change::SubmoduleModification(_)) => {
                             STATUS_WT_MODIFIED
                         }
-                        EntryStatus::NeedsUpdate(_) | EntryStatus::IntentToAdd => 0,
+                        EntryStatus::IntentToAdd => STATUS_WT_NEW,
+                        EntryStatus::NeedsUpdate(_) => 0,
                     };
                     if bit != 0 {
                         *by_path
@@ -1251,7 +1260,7 @@ pub(crate) fn check_no_nested_git_repos(root: &Path) -> Result<(), String> {
             let ft = entry
                 .file_type()
                 .map_err(|e| format!("inspect worktree entry {}: {e}", path.display()))?;
-            if name == ".git" {
+            if name.as_bytes().eq_ignore_ascii_case(b".git") {
                 if dir != root {
                     return Err(format!("nested Git repository at {}", dir.display()));
                 }
@@ -1607,5 +1616,35 @@ mod tests {
             &gix::index::entry::Stat::default(),
             fresh_index_ts,
         ));
+    }
+
+    #[test]
+    fn check_no_nested_git_repos_rejects_dot_git_case_variants() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join(".git"), "gitdir: /somewhere\n").unwrap();
+        fs::create_dir_all(root.join("sub/.github")).unwrap();
+        fs::write(root.join("sub/.gitignore"), "*.log\n").unwrap();
+
+        check_no_nested_git_repos(&root).unwrap();
+
+        let nested_dir = root.join("sub/upper");
+        fs::create_dir_all(nested_dir.join(".GIT")).unwrap();
+        let err = check_no_nested_git_repos(&root).unwrap_err();
+        assert!(
+            err.contains("nested Git repository at") && err.contains("upper"),
+            "expected nested Git repository error for .GIT directory, got: {err}"
+        );
+        fs::remove_dir_all(&nested_dir).unwrap();
+
+        let nested_file = root.join("sub/mixed");
+        fs::create_dir_all(&nested_file).unwrap();
+        fs::write(nested_file.join(".Git"), "gitdir: /elsewhere\n").unwrap();
+        let err = check_no_nested_git_repos(&root).unwrap_err();
+        assert!(
+            err.contains("nested Git repository at") && err.contains("mixed"),
+            "expected nested Git repository error for .Git file, got: {err}"
+        );
     }
 }
