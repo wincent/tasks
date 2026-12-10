@@ -1,6 +1,6 @@
 # TASKS-422: Remove dead RefTransaction::close/RefTxError::Closed and StateLock::path
 
-Status: open
+Status: active
 
 ## Description
 
