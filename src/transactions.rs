@@ -16,6 +16,7 @@ use crate::discovery::{
     ConfigRecord, ConfigScope, DiscoveryEnv, IncludeContext, OpenedRepository,
     build_gix_config_from_records, evaluate_records_with_includes, load_system_and_global_records,
     parse_config_bytes_safe, parse_git_config_count, parse_git_config_parameters,
+    prescan_remote_urls,
 };
 use crate::inspect::{validate_literal_path, verify_exact_path_components};
 use crate::safe_fs::{MAX_CONFIG_BYTES, SafeFsError, read_bounded_regular_file};
@@ -757,14 +758,21 @@ pub fn evaluate_branch_config(
         Err(SafeFsError::NotFound) => {}
         Err(_) => return Err("cannot read repository configuration".to_string()),
     }
-    let mut out = evaluate_records_with_includes(&base, &ctx, true, false)?;
     let mut cmd = parse_git_config_count(env)?;
     if let Some(ref params) = env.git_config_parameters {
         if !params.is_empty() {
             cmd.extend(parse_git_config_parameters(params)?);
         }
     }
-    out.extend(evaluate_records_with_includes(&cmd, &ctx, true, true)?);
+    let remote_urls = prescan_remote_urls(&[&base, &cmd], &ctx, true)?;
+    let mut out = evaluate_records_with_includes(&base, &ctx, true, false, &remote_urls)?;
+    out.extend(evaluate_records_with_includes(
+        &cmd,
+        &ctx,
+        true,
+        true,
+        &remote_urls,
+    )?);
     Ok(out)
 }
 

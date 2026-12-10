@@ -6,9 +6,9 @@ use crate::fixtures::{
     clean_env_minimal, commit_files, env_with_counted, init_git_repo, run_git, snapshot_tree,
 };
 use gix::bstr::ByteSlice;
-use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed, prospective_worktree_config};
 use tasks::inspect::{STATUS_IGNORED, STATUS_WT_NEW, status_and_index_audit};
-use tasks::transactions::{SignatureEnv, branch_signatures};
+use tasks::transactions::{SignatureEnv, branch_signatures, evaluate_branch_config};
 use tempfile::TempDir;
 
 #[test]
@@ -1309,5 +1309,248 @@ fn upward_discovery_honors_ceiling_directories_and_non_repo_head_entries() {
     assert!(
         err.contains("ceiling"),
         "expected ceiling stop error at sub, got: {err}"
+    );
+}
+
+#[test]
+fn hasconfig_remote_url_prescans_across_scopes_and_ordering() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. `[includeIf "hasconfig:remote.*.url:..."]` in global config matching a local
+    //    `.git/config` remote URL, plus `[includeIf "hasconfig:..."]` placed BEFORE
+    //    `[remote "origin"]` in `.git/config`, plus `config.worktree` referencing the
+    //    local remote URL, plus global config matching a remote URL from `config.worktree`
+    //    and from a non-`hasconfig` (`gitdir:`) include.
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo, false);
+
+    let from_global = tmp.path().join("from-global.cfg");
+    fs::write(&from_global, "[tasktool]\n\tfromGlobal = yes\n").unwrap();
+
+    let from_system = tmp.path().join("from-system.cfg");
+    fs::write(&from_system, "[tasktool]\n\tfromSystem = yes\n").unwrap();
+
+    let from_local_before = tmp.path().join("from-local-before.cfg");
+    fs::write(&from_local_before, "[tasktool]\n\tfromLocalBefore = yes\n").unwrap();
+
+    let from_worktree = tmp.path().join("from-worktree.cfg");
+    fs::write(&from_worktree, "[tasktool]\n\tfromWorktree = yes\n").unwrap();
+
+    let from_wt_remote = tmp.path().join("from-wt-remote.cfg");
+    fs::write(&from_wt_remote, "[tasktool]\n\tfromWtRemote = yes\n").unwrap();
+
+    let uncond_inc = tmp.path().join("uncond-remote.cfg");
+    fs::write(
+        &uncond_inc,
+        "[remote \"uncond\"]\n\turl = https://uncond.example.com/org/repo.git\n",
+    )
+    .unwrap();
+
+    let from_uncond_inc = tmp.path().join("from-uncond-inc.cfg");
+    fs::write(&from_uncond_inc, "[tasktool]\n\tfromUncondInc = yes\n").unwrap();
+
+    let gitdir_inc = tmp.path().join("gitdir-remote.cfg");
+    fs::write(
+        &gitdir_inc,
+        "[remote \"inc\"]\n\turl = https://inc.example.com/org/repo.git\n",
+    )
+    .unwrap();
+
+    let from_gitdir_inc = tmp.path().join("from-gitdir-inc.cfg");
+    fs::write(&from_gitdir_inc, "[tasktool]\n\tfromGitdirInc = yes\n").unwrap();
+
+    let from_cmd_remote = tmp.path().join("from-cmd-remote.cfg");
+    fs::write(&from_cmd_remote, "[tasktool]\n\tfromCmdRemote = yes\n").unwrap();
+
+    // Chained hasconfig remote: a file included via hasconfig defines a remote URL;
+    // a second hasconfig matching that chained URL must NOT trigger.
+    let defines_chained = tmp.path().join("defines-chained.cfg");
+    fs::write(
+        &defines_chained,
+        "[remote \"chained\"]\n\turl = https://chained.example.com/org/repo.git\n",
+    )
+    .unwrap();
+    let from_chained = tmp.path().join("from-chained.cfg");
+    fs::write(&from_chained, "[tasktool]\n\tfromChained = yes\n").unwrap();
+
+    let system_cfg = tmp.path().join("system.cfg");
+    fs::write(
+        &system_cfg,
+        format!(
+            "[includeIf \"hasconfig:remote.*.url:https://local.example.com/**\"]\n\tpath = {}\n",
+            from_system.display(),
+        ),
+    )
+    .unwrap();
+
+    let global_cfg = tmp.path().join("global.cfg");
+    fs::write(
+        &global_cfg,
+        format!(
+            "[includeIf \"hasconfig:remote.*.url:https://local.example.com/**\"]\n\tpath = {from_global}\n\
+             [includeIf \"hasconfig:remote.*.url:https://wt.example.com/**\"]\n\tpath = {from_wt_remote}\n\
+             [includeIf \"hasconfig:remote.*.url:https://uncond.example.com/**\"]\n\tpath = {from_uncond_inc}\n\
+             [includeIf \"hasconfig:remote.*.url:https://inc.example.com/**\"]\n\tpath = {from_gitdir_inc}\n\
+             [includeIf \"hasconfig:remote.*.url:https://cmd.example.com/**\"]\n\tpath = {from_cmd_remote}\n\
+             [includeIf \"hasconfig:remote.*.url:https://local.example.com/**\"]\n\tpath = {defines_chained}\n\
+             [includeIf \"hasconfig:remote.*.url:https://chained.example.com/**\"]\n\tpath = {from_chained}\n\
+             [includeIf \"gitdir:{repo_git}/**\"]\n\tpath = {gitdir_inc}\n",
+            from_global = from_global.display(),
+            from_wt_remote = from_wt_remote.display(),
+            from_uncond_inc = from_uncond_inc.display(),
+            from_gitdir_inc = from_gitdir_inc.display(),
+            from_cmd_remote = from_cmd_remote.display(),
+            defines_chained = defines_chained.display(),
+            from_chained = from_chained.display(),
+            repo_git = fs::canonicalize(repo.join(".git")).unwrap().display(),
+            gitdir_inc = gitdir_inc.display(),
+        ),
+    )
+    .unwrap();
+
+    // Put `[includeIf "hasconfig:..."]` BEFORE `[remote "origin"]` in `.git/config`,
+    // and include an unconditional `[include]` defining another remote URL.
+    let base_local_cfg = fs::read_to_string(repo.join(".git/config")).unwrap();
+    fs::write(
+        repo.join(".git/config"),
+        format!(
+            "[includeIf \"hasconfig:remote.*.url:https://local.example.com/**\"]\n\tpath = {from_local_before}\n\
+             {base_local_cfg}\n\
+             [extensions]\n\tworktreeConfig = true\n\
+             [remote \"origin\"]\n\turl = https://local.example.com/org/repo.git\n\
+             [include]\n\tpath = {uncond_inc}\n",
+            from_local_before = from_local_before.display(),
+            uncond_inc = uncond_inc.display(),
+        ),
+    )
+    .unwrap();
+
+    // `config.worktree` both defines its own remote URL AND has a `hasconfig:`
+    // include referencing the local `.git/config` remote URL.
+    fs::write(
+        repo.join(".git/config.worktree"),
+        format!(
+            "[includeIf \"hasconfig:remote.*.url:https://local.example.com/**\"]\n\tpath = {}\n\
+             [remote \"wt\"]\n\turl = https://wt.example.com/org/repo.git\n",
+            from_worktree.display(),
+        ),
+    )
+    .unwrap();
+
+    let mut env = env_with_counted(&[("remote.cmd.url", "https://cmd.example.com/org/repo.git")]);
+    env.git_config_nosystem = false;
+    env.git_config_system = Some(system_cfg);
+    env.git_config_global = Some(global_cfg.clone());
+
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let has_rec = |records: &[tasks::discovery::ConfigRecord], key: &str, val: &str| {
+        records
+            .iter()
+            .any(|r| r.key == key && r.value.as_deref() == Some(val))
+    };
+
+    assert!(
+        has_rec(&opened.effective_records, "tasktool.fromsystem", "yes"),
+        "system hasconfig include should trigger from local remote.*.url"
+    );
+    assert!(
+        has_rec(&opened.effective_records, "tasktool.fromglobal", "yes"),
+        "global hasconfig include should trigger from local remote.*.url"
+    );
+    assert!(
+        has_rec(&opened.effective_records, "tasktool.fromlocalbefore", "yes"),
+        "local hasconfig include before [remote] should trigger"
+    );
+    assert!(
+        has_rec(&opened.effective_records, "tasktool.fromworktree", "yes"),
+        "config.worktree hasconfig include should trigger from local remote.*.url"
+    );
+    assert!(
+        has_rec(&opened.effective_records, "tasktool.fromwtremote", "yes"),
+        "global hasconfig include should trigger from config.worktree remote.*.url"
+    );
+    assert!(
+        has_rec(&opened.effective_records, "tasktool.fromuncondinc", "yes"),
+        "global hasconfig include should trigger from unconditionally included remote.*.url"
+    );
+    assert!(
+        has_rec(&opened.effective_records, "tasktool.fromgitdirinc", "yes"),
+        "global hasconfig include should trigger from gitdir-included remote.*.url"
+    );
+    assert!(
+        has_rec(&opened.effective_records, "tasktool.fromcmdremote", "yes"),
+        "global hasconfig include should trigger from command-scope remote.*.url"
+    );
+    assert!(
+        !has_rec(&opened.effective_records, "tasktool.fromchained", "yes"),
+        "remote.*.url inside a hasconfig-included file must NOT trigger another hasconfig include"
+    );
+
+    // Also verify `gix` config snapshot reflects the pre-scanned includes.
+    let snap = opened.repo.config_snapshot();
+    assert_eq!(snap.string("tasktool.fromglobal").unwrap().as_bstr(), "yes");
+    assert_eq!(
+        snap.string("tasktool.fromworktree").unwrap().as_bstr(),
+        "yes"
+    );
+
+    // 2. Verify `prospective_worktree_config` and `evaluate_branch_config` seed
+    //    `remote_urls` across system/global/local/command scopes.
+    let prospective =
+        prospective_worktree_config(&opened, &env, "future-wt", Some("refs/heads/main")).unwrap();
+    assert!(
+        has_rec(&prospective, "tasktool.fromglobal", "yes"),
+        "prospective_worktree_config should trigger global hasconfig from local remote.*.url"
+    );
+    assert!(
+        has_rec(&prospective, "tasktool.fromlocalbefore", "yes"),
+        "prospective_worktree_config should trigger local hasconfig before [remote]"
+    );
+    assert!(
+        has_rec(&prospective, "tasktool.fromcmdremote", "yes"),
+        "prospective_worktree_config should trigger global hasconfig from command remote.*.url"
+    );
+    assert!(
+        !has_rec(&prospective, "tasktool.fromchained", "yes"),
+        "prospective_worktree_config must not chain hasconfig remote.*.url"
+    );
+
+    let branch_cfg = evaluate_branch_config(&opened, &env, "refs/heads/main").unwrap();
+    assert!(
+        has_rec(&branch_cfg, "tasktool.fromglobal", "yes"),
+        "evaluate_branch_config should trigger global hasconfig from local remote.*.url"
+    );
+    assert!(
+        has_rec(&branch_cfg, "tasktool.fromlocalbefore", "yes"),
+        "evaluate_branch_config should trigger local hasconfig before [remote]"
+    );
+    assert!(
+        has_rec(&branch_cfg, "tasktool.fromcmdremote", "yes"),
+        "evaluate_branch_config should trigger global hasconfig from command remote.*.url"
+    );
+    assert!(
+        !has_rec(&branch_cfg, "tasktool.fromchained", "yes"),
+        "evaluate_branch_config must not chain hasconfig remote.*.url"
+    );
+
+    // 3. When `extensions.worktreeConfig` is NOT enabled, a `remote.*.url` in
+    //    `config.worktree` must NOT participate in pre-scanning.
+    let repo_no_wt = tmp.path().join("repo-no-wt");
+    init_git_repo(&repo_no_wt, false);
+    fs::write(
+        repo_no_wt.join(".git/config.worktree"),
+        "[remote \"wt\"]\n\turl = https://wt.example.com/org/repo.git\n",
+    )
+    .unwrap();
+    let mut env_no_wt = clean_env_minimal();
+    env_no_wt.git_config_global = Some(global_cfg);
+    let opened_no_wt = open_fail_closed(&repo_no_wt, &env_no_wt, &OpenHooks::default()).unwrap();
+    assert!(
+        !has_rec(
+            &opened_no_wt.effective_records,
+            "tasktool.fromwtremote",
+            "yes"
+        ),
+        "disabled config.worktree must not contribute remote.*.url to hasconfig pre-scan"
     );
 }
