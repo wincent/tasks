@@ -1,6 +1,6 @@
 # TASKS-421: Parse SSH commit verification timestamps from raw committer header bytes
 
-Status: active
+Status: merged
 
 ## Description
 
