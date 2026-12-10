@@ -1,5 +1,6 @@
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::PathBuf;
 
 use crate::fixtures::{
     clean_env, clean_env_minimal, commit_files, commit_tree_plumbing, create_task_record,
@@ -13,7 +14,9 @@ use tasks::cli::workflow::{
     find_task_worktree, merge_task, planned_worktree_parent, run_cleanup, write_task_session,
 };
 use tasks::cli::{CliContext, run_cli};
-use tasks::discovery::{ConfigRecord, ConfigScope, OpenHooks, open_fail_closed};
+use tasks::discovery::{
+    ConfigRecord, ConfigScope, DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed,
+};
 use tasks::inspect::{
     ExpectedWorktreePaths, STATUS_WT_MODIFIED, read_head, reference_exact, references_with_prefix,
     remove_worktree, status_and_index_audit,
@@ -28,9 +31,15 @@ use tasks::worktrees::{
 };
 use tempfile::TempDir;
 
-#[test]
-fn checkout_and_worktree_handle_submodules_guard_symlinks_and_dot_git_and_preserve_stat() {
-    let tmp = TempDir::new().unwrap();
+struct SubmodGuardFixture {
+    repo_dir: PathBuf,
+    env: DiscoveryEnv,
+    opened: OpenedRepository,
+    base_commit_id: gix::ObjectId,
+    base_tree: gix::ObjectId,
+}
+
+fn init_submod_guard_fixture(tmp: &TempDir) -> SubmodGuardFixture {
     let repo_dir = tmp.path().join("repo");
     fs::create_dir(&repo_dir).unwrap();
     run_git(&repo_dir, &["init", "-b", "main"]);
@@ -46,21 +55,52 @@ fn checkout_and_worktree_handle_submodules_guard_symlinks_and_dot_git_and_preser
 
     let env = clean_env(tmp.path());
     let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-    let base_commit = opened.repo.head_commit().unwrap();
-    let base_tree = base_commit.tree_id().unwrap().detach();
+    let (base_commit_id, base_tree) = {
+        let base_commit = opened.repo.head_commit().unwrap();
+        (base_commit.id, base_commit.tree_id().unwrap().detach())
+    };
+    SubmodGuardFixture {
+        repo_dir,
+        env,
+        opened,
+        base_commit_id,
+        base_tree,
+    }
+}
 
-    // Capture the real on-disk Stat for untouched.txt before checkout/merge.
-    let before_index = opened.repo.open_index().unwrap();
-    let before_stat = before_index
-        .entry_by_path("untouched.txt".into())
-        .expect("untouched entry")
-        .stat;
-    assert_ne!(before_stat, gix::index::entry::Stat::default());
+fn write_test_commit(
+    opened: &OpenedRepository,
+    tree: gix::ObjectId,
+    parent: gix::ObjectId,
+    time_secs: i64,
+    message: &str,
+) -> gix::ObjectId {
+    opened
+        .repo
+        .write_object(gix::objs::Commit {
+            tree,
+            parents: vec![parent].into(),
+            author: gix::actor::Signature {
+                name: "Tester".into(),
+                email: "tester@example.invalid".into(),
+                time: gix::date::Time::new(time_secs, 0),
+            },
+            committer: gix::actor::Signature {
+                name: "Tester".into(),
+                email: "tester@example.invalid".into(),
+                time: gix::date::Time::new(time_secs, 0),
+            },
+            encoding: None,
+            message: message.into(),
+            extra_headers: Vec::new(),
+        })
+        .unwrap()
+        .detach()
+}
 
-    // Build a target tree containing:
-    // - untouched.txt (unchanged)
-    // - changed.txt (updated)
-    // - submod (Mode::COMMIT pointing to an OID NOT in this ODB!)
+fn build_submod_tree(opened: &OpenedRepository, base_tree: gix::ObjectId) -> gix::ObjectId {
+    // Target tree with untouched.txt, updated changed.txt, and a submodule
+    // (Mode::COMMIT pointing to an OID NOT in this ODB).
     let fake_submod_oid =
         gix::ObjectId::from_hex(b"1111111111111111111111111111111111111111").unwrap();
     let v2_blob = opened.repo.write_blob(b"v2\n").unwrap().detach();
@@ -71,32 +111,23 @@ fn checkout_and_worktree_handle_submodules_guard_symlinks_and_dot_git_and_preser
     editor
         .upsert("libs/submod", EntryKind::Commit, fake_submod_oid)
         .unwrap();
-    let submod_tree = editor.write().unwrap().detach();
+    editor.write().unwrap().detach()
+}
 
-    // Create a branch pointing at a commit with submod_tree.
-    let submod_commit_id = opened
-        .repo
-        .write_object(gix::objs::Commit {
-            tree: submod_tree,
-            parents: vec![base_commit.id].into(),
-            author: gix::actor::Signature {
-                name: "Tester".into(),
-                email: "tester@example.invalid".into(),
-                time: gix::date::Time::new(1700000100, 0),
-            },
-            committer: gix::actor::Signature {
-                name: "Tester".into(),
-                email: "tester@example.invalid".into(),
-                time: gix::date::Time::new(1700000100, 0),
-            },
-            encoding: None,
-            message: "add submodule\n".into(),
-            extra_headers: Vec::new(),
-        })
-        .unwrap()
-        .detach();
+#[test]
+fn worktrees_materialize_submodule_commit_entry_as_empty_dir() {
+    let tmp = TempDir::new().unwrap();
+    let fx = init_submod_guard_fixture(&tmp);
+    let submod_tree = build_submod_tree(&fx.opened, fx.base_tree);
+    let submod_commit_id = write_test_commit(
+        &fx.opened,
+        submod_tree,
+        fx.base_commit_id,
+        1_700_000_100,
+        "add submodule\n",
+    );
     run_git(
-        &repo_dir,
+        &fx.repo_dir,
         &[
             "update-ref",
             "refs/heads/with-submod",
@@ -104,11 +135,11 @@ fn checkout_and_worktree_handle_submodules_guard_symlinks_and_dot_git_and_preser
         ],
     );
 
-    // 1. add_attached_worktree materializes Mode::COMMIT as an empty dir (never calling find_blob).
+    // Attached worktree materializes Mode::COMMIT as an empty dir (never calling find_blob).
     let wt_attached = tmp.path().join("wt-attached");
     add_attached_worktree(
-        &opened,
-        &env,
+        &fx.opened,
+        &fx.env,
         "wt-attached",
         &wt_attached,
         "refs/heads/with-submod",
@@ -122,17 +153,17 @@ fn checkout_and_worktree_handle_submodules_guard_symlinks_and_dot_git_and_preser
             .is_none()
     );
 
-    // 2. add_detached_worktree_with_committer also materializes Mode::COMMIT as an empty dir.
+    // Detached worktree also materializes Mode::COMMIT as an empty dir.
     let wt_detached = tmp.path().join("wt-detached");
     let committer = ActorSignature {
         name: "Tester".to_string(),
         email: "tester@example.invalid".to_string(),
-        unix_seconds: 1700000200,
+        unix_seconds: 1_700_000_200,
         offset_minutes: 0,
     };
     add_detached_worktree_with_committer(
-        &opened,
-        &env,
+        &fx.opened,
+        &fx.env,
         "wt-detached",
         &wt_detached,
         submod_commit_id,
@@ -141,16 +172,29 @@ fn checkout_and_worktree_handle_submodules_guard_symlinks_and_dot_git_and_preser
     )
     .unwrap();
     assert!(wt_detached.join("libs/submod").is_dir());
+}
 
-    // 3. sparse_checkout_trees materializes Mode::COMMIT as an empty dir AND preserves
-    //    untouched.txt's original Stat metadata in the index!
-    sparse_checkout_trees(&opened, base_tree, submod_tree).unwrap();
-    assert!(repo_dir.join("libs/submod").is_dir());
+#[test]
+fn sparse_checkout_materializes_submodule_preserves_untouched_stat_and_guards_removal() {
+    let tmp = TempDir::new().unwrap();
+    let fx = init_submod_guard_fixture(&tmp);
+
+    // Capture the real on-disk Stat for untouched.txt before checkout.
+    let before_index = fx.opened.repo.open_index().unwrap();
+    let before_stat = before_index
+        .entry_by_path("untouched.txt".into())
+        .expect("untouched entry")
+        .stat;
+    assert_ne!(before_stat, gix::index::entry::Stat::default());
+
+    let submod_tree = build_submod_tree(&fx.opened, fx.base_tree);
+    sparse_checkout_trees(&fx.opened, fx.base_tree, submod_tree).unwrap();
+    assert!(fx.repo_dir.join("libs/submod").is_dir());
     assert_eq!(
-        fs::read_to_string(repo_dir.join("changed.txt")).unwrap(),
+        fs::read_to_string(fx.repo_dir.join("changed.txt")).unwrap(),
         "v2\n"
     );
-    let after_index = opened.repo.open_index().unwrap();
+    let after_index = fx.opened.repo.open_index().unwrap();
     let after_stat = after_index
         .entry_by_path("untouched.txt".into())
         .expect("untouched entry")
@@ -160,65 +204,62 @@ fn checkout_and_worktree_handle_submodules_guard_symlinks_and_dot_git_and_preser
         "untouched entry Stat metadata must be preserved across apply_sparse_plan"
     );
 
-    // 4. Non-empty submodule directory blocks removal; empty submodule directory removes cleanly.
-    fs::write(repo_dir.join("libs/submod/local.txt"), "dirty\n").unwrap();
-    let dirty_err = sparse_checkout_trees(&opened, submod_tree, base_tree).unwrap_err();
+    // Non-empty submodule directory blocks removal; empty submodule directory removes cleanly.
+    fs::write(fx.repo_dir.join("libs/submod/local.txt"), "dirty\n").unwrap();
+    let dirty_err = sparse_checkout_trees(&fx.opened, submod_tree, fx.base_tree).unwrap_err();
     assert!(
         dirty_err.to_string().contains("non-empty submodule"),
         "expected non-empty submodule refusal, got: {dirty_err}"
     );
-    fs::remove_file(repo_dir.join("libs/submod/local.txt")).unwrap();
-    sparse_checkout_trees(&opened, submod_tree, base_tree).unwrap();
-    assert!(!repo_dir.join("libs/submod").exists());
+    fs::remove_file(fx.repo_dir.join("libs/submod/local.txt")).unwrap();
+    sparse_checkout_trees(&fx.opened, submod_tree, fx.base_tree).unwrap();
+    assert!(!fx.repo_dir.join("libs/submod").exists());
+}
 
-    // 5. Guard against symlinked parent directories during sparse_checkout_trees & merge_clean_into_index.
+#[test]
+fn sparse_checkout_and_merge_reject_symlinked_parent_directories() {
+    let tmp = TempDir::new().unwrap();
+    let fx = init_submod_guard_fixture(&tmp);
+
     let outside = tmp.path().join("outside");
     fs::create_dir(&outside).unwrap();
-    symlink(&outside, repo_dir.join("escape")).unwrap();
-    let pwn_blob = opened.repo.write_blob(b"pwned\n").unwrap().detach();
-    let mut escape_ed = opened.repo.edit_tree(base_tree).unwrap();
+    symlink(&outside, fx.repo_dir.join("escape")).unwrap();
+    let pwn_blob = fx.opened.repo.write_blob(b"pwned\n").unwrap().detach();
+    let mut escape_ed = fx.opened.repo.edit_tree(fx.base_tree).unwrap();
     escape_ed
         .upsert("escape/pwned.txt", EntryKind::Blob, pwn_blob)
         .unwrap();
     let escape_tree = escape_ed.write().unwrap().detach();
-    let escape_commit = opened
-        .repo
-        .write_object(gix::objs::Commit {
-            tree: escape_tree,
-            parents: vec![base_commit.id].into(),
-            author: gix::actor::Signature {
-                name: "Tester".into(),
-                email: "tester@example.invalid".into(),
-                time: gix::date::Time::new(1700000300, 0),
-            },
-            committer: gix::actor::Signature {
-                name: "Tester".into(),
-                email: "tester@example.invalid".into(),
-                time: gix::date::Time::new(1700000300, 0),
-            },
-            encoding: None,
-            message: "escape\n".into(),
-            extra_headers: Vec::new(),
-        })
-        .unwrap()
-        .detach();
-    let sym_err = sparse_checkout_trees(&opened, base_tree, escape_tree).unwrap_err();
+    let escape_commit = write_test_commit(
+        &fx.opened,
+        escape_tree,
+        fx.base_commit_id,
+        1_700_000_300,
+        "escape\n",
+    );
+
+    let sym_err = sparse_checkout_trees(&fx.opened, fx.base_tree, escape_tree).unwrap_err();
     assert!(
         sym_err.to_string().contains("symlinked parent"),
         "expected symlinked parent refusal, got: {sym_err}"
     );
     assert!(!outside.join("pwned.txt").exists());
-    let merge_sym_err = merge_clean_into_index(&opened, escape_commit).unwrap_err();
+
+    let merge_sym_err = merge_clean_into_index(&fx.opened, escape_commit).unwrap_err();
     assert!(
         merge_sym_err.to_string().contains("symlinked parent"),
         "expected symlinked parent refusal in merge, got: {merge_sym_err}"
     );
     assert!(!outside.join("pwned.txt").exists());
-    assert!(!opened.git_dir.join("MERGE_HEAD").exists());
-    fs::remove_file(repo_dir.join("escape")).unwrap();
+    assert!(!fx.opened.git_dir.join("MERGE_HEAD").exists());
+}
 
-    // 6. Guard against `.git` (and case-variant `.GIT`) path components in raw Git trees!
-    let evil_blob = opened.repo.write_blob(b"evil\n").unwrap().detach();
+#[test]
+fn sparse_checkout_and_worktree_reject_case_variant_dot_git_tree_entries() {
+    let tmp = TempDir::new().unwrap();
+    let fx = init_submod_guard_fixture(&tmp);
+
+    let evil_blob = fx.opened.repo.write_blob(b"evil\n").unwrap().detach();
     let inner_tree = gix::objs::Tree {
         entries: vec![TreeEntryObj {
             mode: EntryKind::Blob.into(),
@@ -229,7 +270,7 @@ fn checkout_and_worktree_handle_submodules_guard_symlinks_and_dot_git_and_preser
     let mut raw_inner = Vec::new();
     gix::objs::WriteTo::write_to(&inner_tree, &mut raw_inner).unwrap();
     let inner_tree_id =
-        ObjWrite::write_buf(&opened.repo, gix::objs::Kind::Tree, &raw_inner).unwrap();
+        ObjWrite::write_buf(&fx.opened.repo, gix::objs::Kind::Tree, &raw_inner).unwrap();
     let dotgit_tree = gix::objs::Tree {
         entries: vec![TreeEntryObj {
             mode: EntryKind::Tree.into(),
@@ -240,39 +281,32 @@ fn checkout_and_worktree_handle_submodules_guard_symlinks_and_dot_git_and_preser
     let mut raw_dotgit = Vec::new();
     gix::objs::WriteTo::write_to(&dotgit_tree, &mut raw_dotgit).unwrap();
     let dotgit_tree_id =
-        ObjWrite::write_buf(&opened.repo, gix::objs::Kind::Tree, &raw_dotgit).unwrap();
-    let dotgit_commit = opened
-        .repo
-        .write_object(gix::objs::Commit {
-            tree: dotgit_tree_id,
-            parents: vec![base_commit.id].into(),
-            author: gix::actor::Signature {
-                name: "Tester".into(),
-                email: "tester@example.invalid".into(),
-                time: gix::date::Time::new(1700000400, 0),
-            },
-            committer: gix::actor::Signature {
-                name: "Tester".into(),
-                email: "tester@example.invalid".into(),
-                time: gix::date::Time::new(1700000400, 0),
-            },
-            encoding: None,
-            message: "dotgit\n".into(),
-            extra_headers: Vec::new(),
-        })
-        .unwrap()
-        .detach();
+        ObjWrite::write_buf(&fx.opened.repo, gix::objs::Kind::Tree, &raw_dotgit).unwrap();
+    let dotgit_commit = write_test_commit(
+        &fx.opened,
+        dotgit_tree_id,
+        fx.base_commit_id,
+        1_700_000_400,
+        "dotgit\n",
+    );
 
     let checkout_dotgit_err =
-        sparse_checkout_trees(&opened, base_tree, dotgit_tree_id).unwrap_err();
+        sparse_checkout_trees(&fx.opened, fx.base_tree, dotgit_tree_id).unwrap_err();
     assert!(
         !checkout_dotgit_err.to_string().is_empty(),
         "expected .GIT/config checkout to fail closed"
     );
+
+    let committer = ActorSignature {
+        name: "Tester".to_string(),
+        email: "tester@example.invalid".to_string(),
+        unix_seconds: 1_700_000_200,
+        offset_minutes: 0,
+    };
     let wt_dotgit = tmp.path().join("wt-dotgit");
     let wt_dotgit_err = add_detached_worktree_with_committer(
-        &opened,
-        &env,
+        &fx.opened,
+        &fx.env,
         "wt-dotgit",
         &wt_dotgit,
         dotgit_commit,
@@ -341,22 +375,22 @@ fn add_attached_worktree_writes_initial_head_reflog_respecting_log_all_ref_updat
     );
 }
 
-#[test]
-fn ensure_task_worktree_creates_dot_agent_worktrees_unique_dir_and_keeps_primary_clean() {
-    let tmp = TempDir::new().unwrap();
-    let repo_dir = fs::canonicalize(init_tasks_repo_with(&tmp, "T", Some("main"), true).0).unwrap();
+fn init_dot_agent_worktrees_repo(tmp: &TempDir) -> (PathBuf, DiscoveryEnv) {
+    let repo_dir = fs::canonicalize(init_tasks_repo_with(tmp, "T", Some("main"), true).0).unwrap();
     let env = clean_env(tmp.path());
-
     // Mirror global Git ignore / Go workflow_test.go convention for `.agent-worktrees/`
     // (intentionally NOT ignoring `agent-worktrees/` without a leading dot).
     let info_dir = repo_dir.join(".git/info");
     fs::create_dir_all(&info_dir).unwrap();
     fs::write(info_dir.join("exclude"), "/tasks/\n/.agent-worktrees/\n").unwrap();
+    (repo_dir, env)
+}
 
+#[test]
+fn ensure_task_worktree_creates_dot_agent_worktrees_unique_dir_and_keeps_primary_clean() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, env) = init_dot_agent_worktrees_repo(&tmp);
     create_task_record(&repo_dir, &env, "T", 1, "Worktree placement", None);
-    create_task_record(&repo_dir, &env, "T", 2, "Collision avoidance", None);
-    create_task_record(&repo_dir, &env, "T", 3, "Legacy linked checkout", None);
-    create_task_record(&repo_dir, &env, "T", 4, "Retained unmerged branch", None);
 
     let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
     let store = TaskStore::open(&opened, &env).unwrap();
@@ -368,7 +402,7 @@ fn ensure_task_worktree_creates_dot_agent_worktrees_unique_dir_and_keeps_primary
         expected_parent.join("t-1")
     );
 
-    // 1. Auto-created worktree lives under `.agent-worktrees/t-1-<suffix>` with matching branch.
+    // Auto-created worktree lives under `.agent-worktrees/t-1-<suffix>` with matching branch.
     let task1 = store.read(1).unwrap();
     let wt1 = ensure_task_worktree(&opened, &env, &store, &task1, None, &test_sig_env()).unwrap();
     assert!(
@@ -405,7 +439,7 @@ fn ensure_task_worktree_creates_dot_agent_worktrees_unique_dir_and_keeps_primary
         "internal status audit should be clean, got: {changes:?}"
     );
 
-    // 2. Subsequent ensure_task_worktree and find_task_worktree reuse the existing checkout.
+    // Subsequent ensure_task_worktree and find_task_worktree reuse the existing checkout.
     let found1 = find_task_worktree(&opened, &env, &store.config.task_branch_prefix, "T-1")
         .unwrap()
         .unwrap();
@@ -420,24 +454,45 @@ fn ensure_task_worktree_creates_dot_agent_worktrees_unique_dir_and_keeps_primary
         fs::canonicalize(&wt1_again).unwrap(),
         fs::canonicalize(&wt1).unwrap()
     );
+}
 
-    // 3. Collision-free naming coexists safely with a pre-existing directory under `.agent-worktrees/`.
+#[test]
+fn ensure_task_worktree_avoids_collision_with_preexisting_directory() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, env) = init_dot_agent_worktrees_repo(&tmp);
+    create_task_record(&repo_dir, &env, "T", 2, "Collision avoidance", None);
+
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+
+    let expected_parent = repo_dir.join(".agent-worktrees");
     let pre_existing = expected_parent.join("t-2");
-    fs::create_dir(&pre_existing).unwrap();
+    fs::create_dir_all(&pre_existing).unwrap();
     fs::write(pre_existing.join("sentinel.txt"), b"keep me").unwrap();
+
     let task2 = store.read(2).unwrap();
     let wt2 = ensure_task_worktree(&opened, &env, &store, &task2, None, &test_sig_env()).unwrap();
     assert_ne!(wt2, pre_existing);
     assert_eq!(wt2.parent(), Some(expected_parent.as_path()));
     assert!(pre_existing.join("sentinel.txt").is_file());
+}
 
-    // 4. Existing linked checkout on legacy unsuffixed branch (`refs/heads/task/t-3`) is preserved & reused.
+#[test]
+fn ensure_task_worktree_reuses_legacy_unsuffixed_linked_checkout() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, env) = init_dot_agent_worktrees_repo(&tmp);
+    create_task_record(&repo_dir, &env, "T", 3, "Legacy linked checkout", None);
+
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+
     run_git(&repo_dir, &["branch", "task/t-3", "main"]);
     let legacy_wt = tmp.path().join("legacy-t-3");
     run_git(
         &repo_dir,
         &["worktree", "add", legacy_wt.to_str().unwrap(), "task/t-3"],
     );
+
     let task3 = store.read(3).unwrap();
     let found3 = find_task_worktree(&opened, &env, &store.config.task_branch_prefix, "T-3")
         .unwrap()
@@ -451,9 +506,21 @@ fn ensure_task_worktree_creates_dot_agent_worktrees_unique_dir_and_keeps_primary
         fs::canonicalize(&wt3).unwrap(),
         fs::canonicalize(&legacy_wt).unwrap()
     );
+}
 
-    // 5. Merging from inside the suffixed worktree (without NUMBER) merges cleanly,
-    //    keeps the checkout while cwd is inside it, and `apply_cleanup` from `repo_dir` removes it.
+#[test]
+fn merge_inside_suffixed_worktree_keeps_checkout_until_cleanup_from_primary() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, env) = init_dot_agent_worktrees_repo(&tmp);
+    create_task_record(&repo_dir, &env, "T", 1, "Worktree merge", None);
+
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+    let task1 = store.read(1).unwrap();
+    let wt1 = ensure_task_worktree(&opened, &env, &store, &task1, None, &test_sig_env()).unwrap();
+    let wt1_name = wt1.file_name().unwrap().to_str().unwrap().to_owned();
+    let expected_branch1 = format!("refs/heads/task/{wt1_name}");
+
     fs::write(wt1.join("feature.txt"), b"hello from suffixed wt\n").unwrap();
     run_git(&wt1, &["add", "feature.txt"]);
     run_git(&wt1, &["commit", "-m", "add feature"]);
@@ -544,18 +611,21 @@ fn ensure_task_worktree_creates_dot_agent_worktrees_unique_dir_and_keeps_primary
         "suffixed worktree admin dir should be removed by apply_cleanup"
     );
     assert!(reference_exact(&opened_after, &expected_branch1).is_err());
+}
 
-    // 6. Resuming a retained unmerged branch allocates a new collision-free checkout on that branch.
-    let task4 = store_after.read(4).unwrap();
-    let wt4_first = ensure_task_worktree(
-        &opened_after,
-        &env,
-        &store_after,
-        &task4,
-        None,
-        &test_sig_env(),
-    )
-    .unwrap();
+#[test]
+fn ensure_task_worktree_resumes_retained_unmerged_branch_in_new_checkout() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, env) = init_dot_agent_worktrees_repo(&tmp);
+    create_task_record(&repo_dir, &env, "T", 4, "Retained unmerged branch", None);
+
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+    let expected_parent = repo_dir.join(".agent-worktrees");
+
+    let task4 = store.read(4).unwrap();
+    let wt4_first =
+        ensure_task_worktree(&opened, &env, &store, &task4, None, &test_sig_env()).unwrap();
     let wt4_first_open = open_fail_closed(&wt4_first, &env, &OpenHooks::default()).unwrap();
     let retained_branch = read_head(&wt4_first_open).unwrap().branch.unwrap();
     fs::write(wt4_first.join("wip.txt"), b"unmerged wip\n").unwrap();
@@ -567,15 +637,8 @@ fn ensure_task_worktree_creates_dot_agent_worktrees_unique_dir_and_keeps_primary
     );
     assert!(!wt4_first.exists());
 
-    let wt4_second = ensure_task_worktree(
-        &opened_after,
-        &env,
-        &store_after,
-        &task4,
-        None,
-        &test_sig_env(),
-    )
-    .unwrap();
+    let wt4_second =
+        ensure_task_worktree(&opened, &env, &store, &task4, None, &test_sig_env()).unwrap();
     assert_eq!(wt4_second.parent(), Some(expected_parent.as_path()));
     let wt4_second_open = open_fail_closed(&wt4_second, &env, &OpenHooks::default()).unwrap();
     assert_eq!(
@@ -1250,11 +1313,8 @@ fn ensure_task_worktree_deferred_topic_creation_and_rerun_after_merge() {
     assert!(reference_exact(&opened4, "refs/heads/feature/export").is_err());
 }
 
-#[test]
-fn custom_task_branch_prefix_slash_worktrees_topics_merge_and_cleanup() {
-    let tmp = TempDir::new().unwrap();
-    let (repo_dir, home) = init_tasks_repo(&tmp, "FOO");
-
+fn init_custom_slash_prefix_repo(tmp: &TempDir) -> (PathBuf, PathBuf) {
+    let (repo_dir, home) = init_tasks_repo(tmp, "FOO");
     // Configure mixed-case `task_branch_prefix: Greg-Hurrell` (normalizes to `Greg-Hurrell/`).
     let tasks_dir = repo_dir.join("tasks");
     fs::write(
@@ -1267,9 +1327,15 @@ fn custom_task_branch_prefix_slash_worktrees_topics_merge_and_cleanup() {
         &tasks_dir,
         &["commit", "-m", "configure task_branch_prefix"],
     );
+    (repo_dir, home)
+}
 
-    // 1. Narrow reservation: sibling topics under `Greg-Hurrell/` (and `task/`) are accepted,
-    //    while prefix D/F conflicts and task-branch patterns are rejected with exit code 2.
+#[test]
+fn custom_task_branch_prefix_slash_reserves_task_namespace_and_allows_sibling_topics() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_custom_slash_prefix_repo(&tmp);
+
+    // Narrow reservation: prefix D/F conflicts and task-branch patterns are rejected with exit 2.
     for bad_topic in [
         "Greg-Hurrell",
         "greg-hurrell",
@@ -1301,6 +1367,7 @@ fn custom_task_branch_prefix_slash_worktrees_topics_merge_and_cleanup() {
     );
     assert_eq!(code, 2, "expected exit 2 for go with reserved topic: {err}");
 
+    // Sibling topics under `Greg-Hurrell/` and `task/` are accepted.
     let (code, _, err) = invoke_cli(
         &repo_dir,
         &home,
@@ -1318,29 +1385,41 @@ fn custom_task_branch_prefix_slash_worktrees_topics_merge_and_cleanup() {
     let (code, _, err) = invoke_cli(
         &repo_dir,
         &home,
-        &["create", "Custom wt task", "--body", "Body 2"],
-    );
-    assert_eq!(code, 0, "{err}");
-
-    let (code, _, err) = invoke_cli(
-        &repo_dir,
-        &home,
         &[
             "create",
             "Task namespace topic allowed",
             "--topic",
             "task/allowed",
             "--body",
-            "Body 3",
+            "Body 2",
         ],
     );
     assert_eq!(
         code, 0,
         "task/ topic should be allowed with custom prefix: {err}"
     );
+}
 
-    // 2. Worktree creation preserves configured prefix casing in branch ref while keeping
-    //    `.agent-worktrees/foo-1-<u32>` directory and admin names unchanged.
+#[test]
+fn custom_task_branch_prefix_slash_worktree_preserves_casing_and_creates_topic() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_custom_slash_prefix_repo(&tmp);
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        &[
+            "create",
+            "Feature work",
+            "--topic",
+            "Greg-Hurrell/my-feature",
+            "--body",
+            "Body 1",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+
+    // Worktree creation preserves configured prefix casing in branch ref while keeping
+    // `.agent-worktrees/foo-1-<u32>` directory and admin names unchanged.
     let env = clean_env(&home);
     let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
     let store = TaskStore::open(&opened, &env).unwrap();
@@ -1372,43 +1451,78 @@ fn custom_task_branch_prefix_slash_worktrees_topics_merge_and_cleanup() {
         .unwrap()
         .unwrap();
     assert_eq!(found1.0, wt1_name);
+}
 
-    // 3. `--worktree` unsuffixed branch creation and rerun reset.
+#[test]
+fn custom_task_branch_prefix_slash_custom_worktree_rerun_resets_merged_branch() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_custom_slash_prefix_repo(&tmp);
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        &["create", "Custom wt task", "--body", "Body 1"],
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+
     let main_v1 = run_git(&repo_dir, &["rev-parse", "main"]).trim().to_owned();
     fs::write(repo_dir.join("main-advance.txt"), "v2\n").unwrap();
     run_git(&repo_dir, &["add", "main-advance.txt"]);
     run_git(&repo_dir, &["commit", "-m", "advance main"]);
     let main_v2 = run_git(&repo_dir, &["rev-parse", "main"]).trim().to_owned();
 
-    run_git(&repo_dir, &["branch", "Greg-Hurrell/foo-2", &main_v1]);
-    let custom_wt = tmp.path().join("custom-foo-2");
-    let task2 = store.read(2).unwrap();
-    let wt2 = ensure_task_worktree(
+    run_git(&repo_dir, &["branch", "Greg-Hurrell/foo-1", &main_v1]);
+    let custom_wt = tmp.path().join("custom-foo-1");
+    let task1 = store.read(1).unwrap();
+    let wt = ensure_task_worktree(
         &opened,
         &env,
         &store,
-        &task2,
+        &task1,
         Some(&custom_wt),
         &test_sig_env(),
     )
     .unwrap();
-    assert_eq!(wt2, custom_wt);
+    assert_eq!(wt, custom_wt);
     assert_eq!(
         run_git(&custom_wt, &["rev-parse", "HEAD"]).trim(),
         main_v2,
         "custom worktree rerun must reset merged unsuffixed custom-prefix branch to current main"
     );
     assert_eq!(
-        run_git(&repo_dir, &["rev-parse", "refs/heads/Greg-Hurrell/foo-2"]).trim(),
+        run_git(&repo_dir, &["rev-parse", "refs/heads/Greg-Hurrell/foo-1"]).trim(),
         main_v2
     );
-    run_git(
-        &repo_dir,
-        &["worktree", "remove", custom_wt.to_str().unwrap()],
-    );
+}
 
-    // 4. `tasks merge` branch inference from custom-prefix worktree, and refusal on
-    //    sibling topic or legacy `task/` branches.
+#[test]
+fn custom_task_branch_prefix_slash_merge_infers_only_matching_task_branches() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_custom_slash_prefix_repo(&tmp);
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        &[
+            "create",
+            "Feature work",
+            "--topic",
+            "Greg-Hurrell/my-feature",
+            "--body",
+            "Body 1",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+    let task1 = store.read(1).unwrap();
+    let wt1 = ensure_task_worktree(&opened, &env, &store, &task1, None, &test_sig_env()).unwrap();
+
+    // `tasks merge` without NUMBER infers task 1 from custom-prefix worktree.
     fs::write(wt1.join("feature.txt"), "custom prefix work\n").unwrap();
     run_git(&wt1, &["add", "feature.txt"]);
     run_git(&wt1, &["commit", "-m", "work on custom prefix branch"]);
@@ -1457,14 +1571,46 @@ fn custom_task_branch_prefix_slash_worktrees_topics_merge_and_cleanup() {
         err.contains("cannot infer task from current branch"),
         "legacy task/ branch must not match under custom prefix, got: {err}"
     );
-    run_git(
-        &repo_dir,
-        &["worktree", "remove", legacy_wt.to_str().unwrap()],
-    );
+}
 
-    // 5. `tasks cleanup` removes merged custom-prefix task branches/worktrees while
-    //    leaving sibling `<handle>/<topic>`, non-task branches, and legacy `task/` untouched.
+#[test]
+fn custom_task_branch_prefix_slash_cleanup_targets_only_matching_task_branches() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_custom_slash_prefix_repo(&tmp);
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        &[
+            "create",
+            "Feature work",
+            "--topic",
+            "Greg-Hurrell/my-feature",
+            "--body",
+            "Body 1",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+    let task1 = store.read(1).unwrap();
+    let wt1 = ensure_task_worktree(&opened, &env, &store, &task1, None, &test_sig_env()).unwrap();
+    let wt1_name = wt1.file_name().unwrap().to_str().unwrap().to_owned();
+    let expected_branch1 = format!("refs/heads/Greg-Hurrell/{wt1_name}");
+
+    fs::write(wt1.join("feature.txt"), "custom prefix work\n").unwrap();
+    run_git(&wt1, &["add", "feature.txt"]);
+    run_git(&wt1, &["commit", "-m", "work on custom prefix branch"]);
+    let (code, _, err) = invoke_cli(&wt1, &home, &["merge"]);
+    assert_eq!(code, 0, "{err}");
+
+    run_git(&repo_dir, &["branch", "Greg-Hurrell/foo-2", "main"]);
     run_git(&repo_dir, &["branch", "Greg-Hurrell/foo-notes", "main"]);
+    run_git(&repo_dir, &["branch", "task/foo-2", "main"]);
+
+    // `tasks cleanup` removes merged custom-prefix task branches/worktrees while
+    // leaving sibling `<handle>/<topic>`, non-task branches, and legacy `task/` untouched.
     let (code, prev_out, prev_err) = invoke_cli(&repo_dir, &home, &["cleanup"]);
     assert_eq!(code, 0, "{prev_err}");
     let short_branch1 = expected_branch1.strip_prefix("refs/heads/").unwrap();

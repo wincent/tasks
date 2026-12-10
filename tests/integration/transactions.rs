@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 
 use crate::fixtures::{
     clean_env_minimal, commit_files, init_git_repo, open_default, run_git, run_git_stdin, tasks_cmd,
 };
 use gix::prelude::Write as ObjWrite;
+use tasks::discovery::OpenedRepository;
 use tasks::inspect::reference_exact;
 use tasks::transactions::{
     RefTransaction, RefTxError, SignatureEnv, branch_signatures, commit_buffer,
@@ -180,9 +182,15 @@ fn ref_transaction_prepared_lock_continuity_and_abort() {
     );
 }
 
-#[test]
-fn ref_transaction_no_prevalidation_dirs_cas_errors_and_exact_case() {
-    let tmp = TempDir::new().unwrap();
+struct RefTxFixture {
+    repo_dir: PathBuf,
+    opened: OpenedRepository,
+    c1: gix::ObjectId,
+    c2: gix::ObjectId,
+    actor: ActorSignature,
+}
+
+fn init_ref_tx_fixture(tmp: &TempDir) -> RefTxFixture {
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
     let c1 = commit_files(&repo_dir, &[("a.txt", "1\n")], "c1");
@@ -194,210 +202,235 @@ fn ref_transaction_no_prevalidation_dirs_cas_errors_and_exact_case() {
     let actor = ActorSignature {
         name: "Publisher".into(),
         email: "pub@example.invalid".into(),
-        unix_seconds: 1700000100,
+        unix_seconds: 1_700_000_100,
         offset_minutes: 0,
     };
+    RefTxFixture {
+        repo_dir,
+        opened,
+        c1,
+        c2,
+        actor,
+    }
+}
 
-    // 1. No `fs::create_dir_all` before validation succeeds, and CAS failure cleans up empty dirs.
+#[test]
+fn ref_transaction_does_not_create_dirs_on_validation_or_cas_failure() {
+    let tmp = TempDir::new().unwrap();
+    let fx = init_ref_tx_fixture(&tmp);
+
+    // No `fs::create_dir_all` before validation succeeds, and CAS failure cleans up empty dirs.
     let mut bad_del = BTreeMap::new();
     bad_del.insert("refs/heads/no-dir-1/sub".to_string(), None);
     assert!(matches!(
         RefTransaction::prepare(
-            &opened,
+            &fx.opened,
             Some("refs/heads/no-dir-1/sub"),
             None,
             &bad_del,
-            Some(actor.clone()),
+            Some(fx.actor.clone()),
             "invalid delete"
         ),
         Err(RefTxError::Other(_))
     ));
-    assert!(!opened.common_dir.join("refs/heads/no-dir-1").exists());
+    assert!(!fx.opened.common_dir.join("refs/heads/no-dir-1").exists());
 
     let bogus_oid = gix::ObjectId::from_hex(b"deadbeefdeadbeefdeadbeefdeadbeefdeadbeef").unwrap();
     let mut bad_oid = BTreeMap::new();
     bad_oid.insert("refs/heads/no-dir-2/sub".to_string(), None);
     assert!(matches!(
         RefTransaction::prepare(
-            &opened,
+            &fx.opened,
             Some("refs/heads/no-dir-2/sub"),
             Some(bogus_oid),
             &bad_oid,
-            Some(actor.clone()),
+            Some(fx.actor.clone()),
             "missing commit"
         ),
         Err(RefTxError::Other(_))
     ));
-    assert!(!opened.common_dir.join("refs/heads/no-dir-2").exists());
+    assert!(!fx.opened.common_dir.join("refs/heads/no-dir-2").exists());
 
     let bad_actor = ActorSignature {
         name: "Bad <Name>".into(),
         email: "bad@example.invalid".into(),
-        unix_seconds: 1700000100,
+        unix_seconds: 1_700_000_100,
         offset_minutes: 0,
     };
     let mut bad_committer = BTreeMap::new();
     bad_committer.insert("refs/heads/no-dir-3/sub".to_string(), None);
     assert!(matches!(
         RefTransaction::prepare(
-            &opened,
+            &fx.opened,
             Some("refs/heads/no-dir-3/sub"),
-            Some(c1),
+            Some(fx.c1),
             &bad_committer,
             Some(bad_actor),
             "bad actor"
         ),
         Err(RefTxError::Other(_))
     ));
-    assert!(!opened.common_dir.join("refs/heads/no-dir-3").exists());
+    assert!(!fx.opened.common_dir.join("refs/heads/no-dir-3").exists());
 
     let mut absent_cas = BTreeMap::new();
-    absent_cas.insert("refs/heads/no-dir-4/sub".to_string(), Some(c1));
+    absent_cas.insert("refs/heads/no-dir-4/sub".to_string(), Some(fx.c1));
     assert!(matches!(
         RefTransaction::prepare(
-            &opened,
+            &fx.opened,
             Some("refs/heads/no-dir-4/sub"),
-            Some(c2),
+            Some(fx.c2),
             &absent_cas,
-            Some(actor.clone()),
+            Some(fx.actor),
             "absent cas"
         ),
         Err(RefTxError::Changed { .. })
     ));
-    assert!(!opened.common_dir.join("refs/heads/no-dir-4").exists());
+    assert!(!fx.opened.common_dir.join("refs/heads/no-dir-4").exists());
+}
 
-    // 4. Pre-commit CAS failures map to `RefTxError::Changed` (never `Publication`).
-    //    Includes `expected = None` when ref exists with different OID AND with same OID,
-    //    stale delete, absent delete, and symbolic HEAD!
+#[test]
+fn ref_transaction_maps_precommit_cas_mismatches_to_changed() {
+    let tmp = TempDir::new().unwrap();
+    let fx = init_ref_tx_fixture(&tmp);
+
+    // Pre-commit CAS failures map to `RefTxError::Changed` (never `Publication`).
+    // Includes `expected = None` when ref exists with different OID AND with same OID,
+    // stale delete, absent delete, and symbolic HEAD.
     let mut exists_diff = BTreeMap::new();
     exists_diff.insert("refs/heads/topic".to_string(), None);
     assert!(matches!(
         RefTransaction::prepare(
-            &opened,
+            &fx.opened,
             Some("refs/heads/topic"),
-            Some(c1),
+            Some(fx.c1),
             &exists_diff,
-            Some(actor.clone()),
+            Some(fx.actor.clone()),
             "already exists diff"
         ),
         Err(RefTxError::Changed { .. })
     ));
     assert!(matches!(
         RefTransaction::prepare(
-            &opened,
+            &fx.opened,
             Some("refs/heads/topic"),
-            Some(c2),
+            Some(fx.c2),
             &exists_diff,
-            Some(actor.clone()),
+            Some(fx.actor.clone()),
             "already exists same oid"
         ),
         Err(RefTxError::Changed { .. })
     ));
     let mut stale_del = BTreeMap::new();
-    stale_del.insert("refs/heads/topic".to_string(), Some(c1));
+    stale_del.insert("refs/heads/topic".to_string(), Some(fx.c1));
     assert!(matches!(
         RefTransaction::prepare(
-            &opened,
+            &fx.opened,
             Some("refs/heads/topic"),
             None,
             &stale_del,
-            Some(actor.clone()),
+            Some(fx.actor.clone()),
             "stale delete"
         ),
         Err(RefTxError::Changed { .. })
     ));
     let mut absent_del = BTreeMap::new();
-    absent_del.insert("refs/heads/does-not-exist".to_string(), Some(c1));
+    absent_del.insert("refs/heads/does-not-exist".to_string(), Some(fx.c1));
     assert!(matches!(
         RefTransaction::prepare(
-            &opened,
+            &fx.opened,
             Some("refs/heads/does-not-exist"),
             None,
             &absent_del,
-            Some(actor.clone()),
+            Some(fx.actor.clone()),
             "absent delete"
         ),
         Err(RefTxError::Changed { .. })
     ));
     let mut sym_head = BTreeMap::new();
-    sym_head.insert("HEAD".to_string(), Some(c2));
+    sym_head.insert("HEAD".to_string(), Some(fx.c2));
     assert!(matches!(
         RefTransaction::prepare(
-            &opened,
+            &fx.opened,
             Some("HEAD"),
-            Some(c1),
+            Some(fx.c1),
             &sym_head,
-            Some(actor.clone()),
+            Some(fx.actor),
             "symbolic head"
         ),
         Err(RefTxError::Changed { .. })
     ));
+}
 
-    // 5. Exact-case verification on case-insensitive filesystems (APFS) and packed-refs.
+#[test]
+fn ref_transaction_enforces_exact_case_on_loose_and_packed_refs() {
+    let tmp = TempDir::new().unwrap();
+    let fx = init_ref_tx_fixture(&tmp);
+
+    // Exact-case verification on case-insensitive filesystems (APFS) and packed-refs.
     let mut wrong_case = BTreeMap::new();
-    wrong_case.insert("refs/heads/Main".to_string(), Some(c2));
+    wrong_case.insert("refs/heads/Main".to_string(), Some(fx.c2));
     assert!(matches!(
         RefTransaction::prepare(
-            &opened,
+            &fx.opened,
             Some("refs/heads/Main"),
-            Some(c1),
+            Some(fx.c1),
             &wrong_case,
-            Some(actor.clone()),
+            Some(fx.actor.clone()),
             "wrong case update"
         ),
         Err(RefTxError::Changed { .. })
     ));
     assert!(matches!(
         RefTransaction::prepare(
-            &opened,
+            &fx.opened,
             Some("refs/heads/Main"),
             None,
             &wrong_case,
-            Some(actor.clone()),
+            Some(fx.actor.clone()),
             "wrong case delete"
         ),
         Err(RefTxError::Changed { .. })
     ));
     assert!(matches!(
-        RefTransaction::lock_refs(&opened, &wrong_case),
+        RefTransaction::lock_refs(&fx.opened, &wrong_case),
         Err(RefTxError::Changed { .. })
     ));
     assert_eq!(
-        reference_exact(&opened, "refs/heads/main").unwrap().id,
-        Some(c2),
+        reference_exact(&fx.opened, "refs/heads/main").unwrap().id,
+        Some(fx.c2),
         "refs/heads/main must remain untouched after wrong-case attempts"
     );
 
     // If filesystem is case-insensitive (e.g. macOS APFS), creating `refs/heads/Lower/b`
     // under existing directory `refs/heads/lower` must also fail closed.
-    let fs_case_insensitive = opened.common_dir.join("refs/heads/Main").exists();
+    let fs_case_insensitive = fx.opened.common_dir.join("refs/heads/Main").exists();
     if fs_case_insensitive {
         let mut wrong_dir_case = BTreeMap::new();
         wrong_dir_case.insert("refs/heads/Lower/b".to_string(), None);
         assert!(matches!(
             RefTransaction::prepare(
-                &opened,
+                &fx.opened,
                 Some("refs/heads/Lower/b"),
-                Some(c2),
+                Some(fx.c2),
                 &wrong_dir_case,
-                Some(actor.clone()),
+                Some(fx.actor.clone()),
                 "wrong parent dir case"
             ),
             Err(RefTxError::Changed { .. })
         ));
-        assert!(!opened.common_dir.join("refs/heads/lower/b").exists());
+        assert!(!fx.opened.common_dir.join("refs/heads/lower/b").exists());
     }
 
     // Packed-refs exact-case check.
-    run_git(&repo_dir, &["pack-refs", "--all"]);
-    let opened_packed = open_default(&repo_dir);
+    run_git(&fx.repo_dir, &["pack-refs", "--all"]);
+    let opened_packed = open_default(&fx.repo_dir);
     assert!(matches!(
         RefTransaction::prepare(
             &opened_packed,
             Some("refs/heads/Main"),
-            Some(c1),
+            Some(fx.c1),
             &wrong_case,
-            Some(actor),
+            Some(fx.actor),
             "wrong case packed"
         ),
         Err(RefTxError::Changed { .. })

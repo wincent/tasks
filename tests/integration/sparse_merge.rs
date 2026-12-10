@@ -9,7 +9,7 @@ use crate::fixtures::{
 };
 use gix::bstr::ByteSlice;
 use gix::index::entry::Flags;
-use tasks::discovery::{OpenHooks, open_fail_closed};
+use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
 use tasks::sparse_merge::{SparseMergeError, merge_clean_into_index, sparse_checkout_trees};
 use tasks::transactions::merge_would_keep_tree;
 use tasks::worktrees::{
@@ -302,18 +302,22 @@ fn merge_clean_into_index_refuses_symlink_fifo_and_dir_merge_head() {
     );
 }
 
-#[test]
-fn sparse_checkout_and_merge_support_file_to_directory_and_directory_to_file_transitions() {
-    let tmp = TempDir::new().unwrap();
+struct FileDirTransitionFixture {
+    repo_dir: PathBuf,
+    outside: PathBuf,
+    env: DiscoveryEnv,
+    base_tree: gix::ObjectId,
+    ours_tree: gix::ObjectId,
+    theirs_tree: gix::ObjectId,
+    theirs_id: gix::ObjectId,
+}
+
+fn init_file_dir_transition_fixture(tmp: &TempDir) -> FileDirTransitionFixture {
     let env = clean_env(tmp.path());
     let outside = tmp.path().join("outside");
     fs::create_dir(&outside).unwrap();
     fs::write(outside.join("keep.txt"), "outside-untouched\n").unwrap();
 
-    // 1. Clean file-to-directory AND directory-to-file transitions in both
-    //    `sparse_checkout_trees` and `merge_clean_into_index`, including nested
-    //    paths, simultaneous swaps, empty subdirs, and tracked symlinks inside
-    //    a replaced directory.
     let repo_dir = tmp.path().join("transitions");
     fs::create_dir(&repo_dir).unwrap();
     run_git(&repo_dir, &["init", "-b", "main"]);
@@ -388,115 +392,140 @@ fn sparse_checkout_and_merge_support_file_to_directory_and_directory_to_file_tra
         .unwrap()
         .detach();
 
-    // 1a. `sparse_checkout_trees`: forward (file->dir & dir->file, with an
-    //     empty subdirectory inside `d2f`) and backward (reversing both!).
-    fs::create_dir_all(repo_dir.join("d2f/empty_sub/deep_empty")).unwrap();
-    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-    sparse_checkout_trees(&opened, ours_tree, theirs_tree).unwrap();
-    assert!(repo_dir.join("f2d").is_dir());
+    FileDirTransitionFixture {
+        repo_dir,
+        outside,
+        env,
+        base_tree,
+        ours_tree,
+        theirs_tree,
+        theirs_id,
+    }
+}
+
+#[test]
+fn sparse_checkout_supports_roundtrip_file_and_directory_transitions() {
+    let tmp = TempDir::new().unwrap();
+    let fx = init_file_dir_transition_fixture(&tmp);
+
+    // Forward (file->dir & dir->file, with an empty subdirectory inside `d2f`).
+    fs::create_dir_all(fx.repo_dir.join("d2f/empty_sub/deep_empty")).unwrap();
+    let opened = open_fail_closed(&fx.repo_dir, &fx.env, &OpenHooks::default()).unwrap();
+    sparse_checkout_trees(&opened, fx.ours_tree, fx.theirs_tree).unwrap();
+    assert!(fx.repo_dir.join("f2d").is_dir());
     assert_eq!(
-        fs::read_to_string(repo_dir.join("f2d/bar")).unwrap(),
+        fs::read_to_string(fx.repo_dir.join("f2d/bar")).unwrap(),
         "now-in-dir\n"
     );
     assert_eq!(
-        fs::read_to_string(repo_dir.join("f2d/sub/leaf")).unwrap(),
+        fs::read_to_string(fx.repo_dir.join("f2d/sub/leaf")).unwrap(),
         "deep-leaf\n"
     );
     assert_eq!(
-        fs::read_to_string(repo_dir.join("nested/item/deep/leaf.txt")).unwrap(),
+        fs::read_to_string(fx.repo_dir.join("nested/item/deep/leaf.txt")).unwrap(),
         "nested-dir\n"
     );
     assert!(
-        fs::symlink_metadata(repo_dir.join("d2f"))
+        fs::symlink_metadata(fx.repo_dir.join("d2f"))
             .unwrap()
             .file_type()
             .is_file()
     );
     assert_eq!(
-        fs::read_to_string(repo_dir.join("d2f")).unwrap(),
+        fs::read_to_string(fx.repo_dir.join("d2f")).unwrap(),
         "now-a-file\n"
     );
     assert_eq!(
-        fs::read_to_string(outside.join("keep.txt")).unwrap(),
+        fs::read_to_string(fx.outside.join("keep.txt")).unwrap(),
         "outside-untouched\n"
     );
 
     // Reverse checkout back to `ours_tree` (exercises both directions again).
-    sparse_checkout_trees(&opened, theirs_tree, ours_tree).unwrap();
+    sparse_checkout_trees(&opened, fx.theirs_tree, fx.ours_tree).unwrap();
     assert!(
-        fs::symlink_metadata(repo_dir.join("f2d"))
+        fs::symlink_metadata(fx.repo_dir.join("f2d"))
             .unwrap()
             .file_type()
             .is_file()
     );
     assert_eq!(
-        fs::read_to_string(repo_dir.join("f2d")).unwrap(),
+        fs::read_to_string(fx.repo_dir.join("f2d")).unwrap(),
         "was-a-file\n"
     );
     assert!(
-        fs::symlink_metadata(repo_dir.join("nested/item"))
+        fs::symlink_metadata(fx.repo_dir.join("nested/item"))
             .unwrap()
             .file_type()
             .is_file()
     );
-    assert!(repo_dir.join("d2f").is_dir());
+    assert!(fx.repo_dir.join("d2f").is_dir());
     assert_eq!(
-        fs::read_to_string(repo_dir.join("d2f/bar")).unwrap(),
+        fs::read_to_string(fx.repo_dir.join("d2f/bar")).unwrap(),
         "dir-bar\n"
     );
     assert_eq!(
-        fs::read_to_string(repo_dir.join("d2f/sub/baz")).unwrap(),
+        fs::read_to_string(fx.repo_dir.join("d2f/sub/baz")).unwrap(),
         "dir-baz\n"
     );
     assert!(
-        fs::symlink_metadata(repo_dir.join("d2f/link"))
+        fs::symlink_metadata(fx.repo_dir.join("d2f/link"))
             .unwrap()
             .file_type()
             .is_symlink()
     );
-    assert_eq!(run_git(&repo_dir, &["status", "--porcelain"]).trim(), "");
+    assert_eq!(run_git(&fx.repo_dir, &["status", "--porcelain"]).trim(), "");
+}
 
-    // 1b. `merge_clean_into_index` cleanly performs both transitions and merges
-    //     `shared.txt`.
-    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-    merge_clean_into_index(&opened, theirs_id).unwrap();
-    assert!(repo_dir.join("f2d").is_dir());
+#[test]
+fn merge_clean_into_index_supports_file_and_directory_transitions() {
+    let tmp = TempDir::new().unwrap();
+    let fx = init_file_dir_transition_fixture(&tmp);
+
+    let opened = open_fail_closed(&fx.repo_dir, &fx.env, &OpenHooks::default()).unwrap();
+    merge_clean_into_index(&opened, fx.theirs_id).unwrap();
+    assert!(fx.repo_dir.join("f2d").is_dir());
     assert_eq!(
-        fs::read_to_string(repo_dir.join("f2d/bar")).unwrap(),
+        fs::read_to_string(fx.repo_dir.join("f2d/bar")).unwrap(),
         "now-in-dir\n"
     );
     assert_eq!(
-        fs::read_to_string(repo_dir.join("f2d/sub/leaf")).unwrap(),
+        fs::read_to_string(fx.repo_dir.join("f2d/sub/leaf")).unwrap(),
         "deep-leaf\n"
     );
     assert_eq!(
-        fs::read_to_string(repo_dir.join("nested/item/deep/leaf.txt")).unwrap(),
+        fs::read_to_string(fx.repo_dir.join("nested/item/deep/leaf.txt")).unwrap(),
         "nested-dir\n"
     );
     assert!(
-        fs::symlink_metadata(repo_dir.join("d2f"))
+        fs::symlink_metadata(fx.repo_dir.join("d2f"))
             .unwrap()
             .file_type()
             .is_file()
     );
     assert_eq!(
-        fs::read_to_string(repo_dir.join("d2f")).unwrap(),
+        fs::read_to_string(fx.repo_dir.join("d2f")).unwrap(),
         "now-a-file\n"
     );
     assert_eq!(
-        fs::read_to_string(repo_dir.join("shared.txt")).unwrap(),
+        fs::read_to_string(fx.repo_dir.join("shared.txt")).unwrap(),
         "ours\ntwo\nthree\nfour\ntheirs\n"
     );
     assert_eq!(
-        fs::read_to_string(outside.join("keep.txt")).unwrap(),
+        fs::read_to_string(fx.outside.join("keep.txt")).unwrap(),
         "outside-untouched\n"
     );
     // Worktree matches merged index cleanly (only staged diffs against HEAD).
-    assert_eq!(run_git(&repo_dir, &["diff"]).trim(), "");
-    assert!(base_tree != theirs_tree);
+    assert_eq!(run_git(&fx.repo_dir, &["diff"]).trim(), "");
+    assert!(fx.base_tree != fx.theirs_tree);
+}
 
-    // 2. Sparse-checkout enabled: file->dir where target is omitted and dir->file
-    //    where target is omitted.
+#[test]
+fn sparse_checkout_supports_omitted_file_and_directory_transitions() {
+    let tmp = TempDir::new().unwrap();
+    let env = clean_env(tmp.path());
+
+    // Sparse-checkout enabled: file->dir where target is omitted and dir->file
+    // where target is omitted.
     let sparse_dir = tmp.path().join("sparse-transitions");
     fs::create_dir(&sparse_dir).unwrap();
     run_git(&sparse_dir, &["init", "-b", "main"]);
@@ -738,9 +767,15 @@ fn sparse_checkout_and_merge_reject_dirty_file_directory_transitions() {
     );
 }
 
-#[test]
-fn core_symlinks_false_worktree_checkout_and_merge_bypass_filters() {
-    let tmp = TempDir::new().unwrap();
+struct CoreSymlinksFalseFixture {
+    repo_dir: PathBuf,
+    env: DiscoveryEnv,
+    ours_tree: gix::ObjectId,
+    theirs_tree: gix::ObjectId,
+    theirs_commit_id: gix::ObjectId,
+}
+
+fn init_core_symlinks_false_fixture(tmp: &TempDir) -> CoreSymlinksFalseFixture {
     let env = clean_env(tmp.path());
     let repo_dir = tmp.path().join("repo");
     fs::create_dir(&repo_dir).unwrap();
@@ -800,7 +835,7 @@ fn core_symlinks_false_worktree_checkout_and_merge_bypass_filters() {
     run_git(&repo_dir, &["add", "note.txt"]);
     run_git(&repo_dir, &["commit", "-m", "ours update"]);
 
-    // Now disable symlinks and re-checkout `main` via Git so the worktree has
+    // Disable symlinks and re-checkout `main` via Git so the worktree has
     // symlink-as-regular-file materialization on disk.
     run_git(&repo_dir, &["config", "core.symlinks", "false"]);
     fs::remove_file(repo_dir.join("link_item")).unwrap();
@@ -820,8 +855,8 @@ fn core_symlinks_false_worktree_checkout_and_merge_bypass_filters() {
         b"ours-line1\r\nline2\r\nline3\r\nline4\r\n"
     );
 
-    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-    let ours_tree = opened
+    let ours_tree = open_fail_closed(&repo_dir, &env, &OpenHooks::default())
+        .unwrap()
         .repo
         .head_commit()
         .unwrap()
@@ -829,13 +864,28 @@ fn core_symlinks_false_worktree_checkout_and_merge_bypass_filters() {
         .unwrap()
         .detach();
 
-    // 1. `add_attached_worktree` under `core.symlinks = false` materializes the
-    //    symlink as a plain regular file with raw target bytes (no CRLF, no UTF-16,
-    //    no external filter error), while still applying CRLF to regular text files.
+    CoreSymlinksFalseFixture {
+        repo_dir,
+        env,
+        ours_tree,
+        theirs_tree,
+        theirs_commit_id,
+    }
+}
+
+#[test]
+fn core_symlinks_false_worktree_add_materializes_raw_symlink_bytes() {
+    let tmp = TempDir::new().unwrap();
+    let fx = init_core_symlinks_false_fixture(&tmp);
+    let opened = open_fail_closed(&fx.repo_dir, &fx.env, &OpenHooks::default()).unwrap();
+
+    // `add_attached_worktree` under `core.symlinks = false` materializes the
+    // symlink as a plain regular file with raw target bytes (no CRLF, no UTF-16,
+    // no external filter error), while still applying CRLF to regular text files.
     let wt_attached = tmp.path().join("wt-attached");
     add_attached_worktree(
         &opened,
-        &env,
+        &fx.env,
         "wt-attached",
         &wt_attached,
         "refs/heads/theirs",
@@ -854,7 +904,8 @@ fn core_symlinks_false_worktree_checkout_and_merge_bypass_filters() {
         fs::read(wt_attached.join("note.txt")).unwrap(),
         b"line1\r\nline2\r\nline3\r\ntheirs-line4\r\n"
     );
-    let wt_attached_opened = open_fail_closed(&wt_attached, &env, &OpenHooks::default()).unwrap();
+    let wt_attached_opened =
+        open_fail_closed(&wt_attached, &fx.env, &OpenHooks::default()).unwrap();
     let wt_attached_index = wt_attached_opened.repo.open_index().unwrap();
     assert_eq!(
         wt_attached_index
@@ -869,20 +920,20 @@ fn core_symlinks_false_worktree_checkout_and_merge_bypass_filters() {
         "attached worktree materialized under core.symlinks=false must be clean to git"
     );
 
-    // 2. `add_detached_worktree_with_committer` behaves identically under `core.symlinks = false`.
+    // `add_detached_worktree_with_committer` behaves identically under `core.symlinks = false`.
     let wt_detached = tmp.path().join("wt-detached");
     let committer = ActorSignature {
         name: "Tester".to_string(),
         email: "tester@example.invalid".to_string(),
-        unix_seconds: 1700000300,
+        unix_seconds: 1_700_000_300,
         offset_minutes: 0,
     };
     add_detached_worktree_with_committer(
         &opened,
-        &env,
+        &fx.env,
         "wt-detached",
         &wt_detached,
-        theirs_commit_id,
+        fx.theirs_commit_id,
         &committer,
         None,
     )
@@ -905,54 +956,68 @@ fn core_symlinks_false_worktree_checkout_and_merge_bypass_filters() {
         "",
         "detached worktree materialized under core.symlinks=false must be clean to git"
     );
+}
 
-    // 3. `sparse_checkout_trees` accepts a clean symlink-as-file (even if +x is set
-    //    under `core.filemode = true`) and writes the updated target verbatim without
-    //    CRLF/encoding/external filters.
+#[test]
+fn core_symlinks_false_sparse_checkout_roundtrip_bypasses_filters_and_filemode() {
+    let tmp = TempDir::new().unwrap();
+    let fx = init_core_symlinks_false_fixture(&tmp);
+    let opened = open_fail_closed(&fx.repo_dir, &fx.env, &OpenHooks::default()).unwrap();
+
+    // `sparse_checkout_trees` accepts a clean symlink-as-file (even if +x is set
+    // under `core.filemode = true`) and writes the updated target verbatim without
+    // CRLF/encoding/external filters.
     fs::set_permissions(
-        repo_dir.join("link_item"),
+        fx.repo_dir.join("link_item"),
         fs::Permissions::from_mode(0o755),
     )
     .unwrap();
-    sparse_checkout_trees(&opened, ours_tree, theirs_tree).unwrap();
-    let checked_out_meta = fs::symlink_metadata(repo_dir.join("link_item")).unwrap();
+    sparse_checkout_trees(&opened, fx.ours_tree, fx.theirs_tree).unwrap();
+    let checked_out_meta = fs::symlink_metadata(fx.repo_dir.join("link_item")).unwrap();
     assert!(checked_out_meta.file_type().is_file() && !checked_out_meta.file_type().is_symlink());
     assert_eq!(
-        fs::read(repo_dir.join("link_item")).unwrap(),
+        fs::read(fx.repo_dir.join("link_item")).unwrap(),
         b"dir/v2\ntarget-updated"
     );
     assert_eq!(
-        fs::read(repo_dir.join("note.txt")).unwrap(),
+        fs::read(fx.repo_dir.join("note.txt")).unwrap(),
         b"line1\r\nline2\r\nline3\r\ntheirs-line4\r\n"
     );
 
     // Reverse checkout back to `ours_tree` also succeeds cleanly.
-    sparse_checkout_trees(&opened, theirs_tree, ours_tree).unwrap();
+    sparse_checkout_trees(&opened, fx.theirs_tree, fx.ours_tree).unwrap();
     assert!(
-        fs::symlink_metadata(repo_dir.join("link_item"))
+        fs::symlink_metadata(fx.repo_dir.join("link_item"))
             .unwrap()
             .file_type()
             .is_file()
     );
     assert_eq!(
-        fs::read(repo_dir.join("link_item")).unwrap(),
+        fs::read(fx.repo_dir.join("link_item")).unwrap(),
         b"dir/v1\ntarget"
     );
     assert_eq!(
-        run_git(&repo_dir, &["status", "--porcelain"]).trim(),
+        run_git(&fx.repo_dir, &["status", "--porcelain"]).trim(),
         "",
         "worktree after sparse_checkout_trees under core.symlinks=false must be clean to git"
     );
+}
 
-    // 4. Dirty symlink-as-file (e.g. LF changed to CRLF) MUST be rejected because
-    //    symlink target bytes are hashed raw without clean filters.
-    fs::write(repo_dir.join("link_item"), b"dir/v1\r\ntarget").unwrap();
-    let dirty_checkout = sparse_checkout_trees(&opened, ours_tree, theirs_tree).unwrap_err();
+#[test]
+fn core_symlinks_false_rejects_dirty_symlink_file_and_merges_clean_symlink() {
+    let tmp = TempDir::new().unwrap();
+    let fx = init_core_symlinks_false_fixture(&tmp);
+    let opened = open_fail_closed(&fx.repo_dir, &fx.env, &OpenHooks::default()).unwrap();
+
+    // Dirty symlink-as-file (e.g. LF changed to CRLF) MUST be rejected because
+    // symlink target bytes are hashed raw without clean filters.
+    fs::write(fx.repo_dir.join("link_item"), b"dir/v1\r\ntarget").unwrap();
+    let dirty_checkout = sparse_checkout_trees(&opened, fx.ours_tree, fx.theirs_tree).unwrap_err();
     assert!(
         matches!(dirty_checkout, SparseMergeError::DirtyWorktree(ref msg) if msg.contains("dirty path")),
         "expected dirty path refusal for CRLF-modified symlink-as-file, got: {dirty_checkout:?}"
     );
-    let dirty_merge = merge_clean_into_index(&opened, theirs_commit_id).unwrap_err();
+    let dirty_merge = merge_clean_into_index(&opened, fx.theirs_commit_id).unwrap_err();
     assert!(
         matches!(dirty_merge, SparseMergeError::DirtyWorktree(ref msg) if msg.contains("dirty path")),
         "expected dirty path refusal in merge for CRLF-modified symlink-as-file, got: {dirty_merge:?}"
@@ -960,16 +1025,16 @@ fn core_symlinks_false_worktree_checkout_and_merge_bypass_filters() {
     assert!(!opened.git_dir.join("MERGE_HEAD").exists());
 
     // Restore exact raw symlink bytes and verify `merge_clean_into_index` succeeds cleanly.
-    fs::write(repo_dir.join("link_item"), b"dir/v1\ntarget").unwrap();
-    merge_clean_into_index(&opened, theirs_commit_id).unwrap();
-    let merged_meta = fs::symlink_metadata(repo_dir.join("link_item")).unwrap();
+    fs::write(fx.repo_dir.join("link_item"), b"dir/v1\ntarget").unwrap();
+    merge_clean_into_index(&opened, fx.theirs_commit_id).unwrap();
+    let merged_meta = fs::symlink_metadata(fx.repo_dir.join("link_item")).unwrap();
     assert!(merged_meta.file_type().is_file() && !merged_meta.file_type().is_symlink());
     assert_eq!(
-        fs::read(repo_dir.join("link_item")).unwrap(),
+        fs::read(fx.repo_dir.join("link_item")).unwrap(),
         b"dir/v2\ntarget-updated"
     );
     assert_eq!(
-        fs::read(repo_dir.join("note.txt")).unwrap(),
+        fs::read(fx.repo_dir.join("note.txt")).unwrap(),
         b"ours-line1\r\nline2\r\nline3\r\ntheirs-line4\r\n"
     );
     let merged_index = opened.repo.open_index().unwrap();
@@ -981,28 +1046,34 @@ fn core_symlinks_false_worktree_checkout_and_merge_bypass_filters() {
         gix::index::entry::Mode::SYMLINK
     );
     assert_eq!(
-        run_git(&repo_dir, &["status", "--porcelain"]),
+        run_git(&fx.repo_dir, &["status", "--porcelain"]),
         "M  link_item\nM  note.txt\n",
         "merged worktree under core.symlinks=false must have only staged merge changes"
     );
+}
 
-    // 5. Under `core.symlinks = true`, a regular file at a tracked symlink path
-    //    is still rejected as a changed file type even when its bytes match.
-    run_git(&repo_dir, &["merge", "--abort"]);
-    run_git(&repo_dir, &["config", "core.symlinks", "true"]);
-    let opened_symlinks_on = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-    // Ensure `link_item` is still a regular file with exact target bytes.
+#[test]
+fn core_symlinks_true_rejects_regular_file_at_tracked_symlink_path() {
+    let tmp = TempDir::new().unwrap();
+    let fx = init_core_symlinks_false_fixture(&tmp);
+
+    // Under `core.symlinks = true`, a regular file at a tracked symlink path
+    // is still rejected as a changed file type even when its bytes match.
+    run_git(&fx.repo_dir, &["config", "core.symlinks", "true"]);
+    let opened_symlinks_on =
+        open_fail_closed(&fx.repo_dir, &fx.env, &OpenHooks::default()).unwrap();
     assert!(
-        fs::symlink_metadata(repo_dir.join("link_item"))
+        fs::symlink_metadata(fx.repo_dir.join("link_item"))
             .unwrap()
             .file_type()
             .is_file()
     );
     assert_eq!(
-        fs::read(repo_dir.join("link_item")).unwrap(),
+        fs::read(fx.repo_dir.join("link_item")).unwrap(),
         b"dir/v1\ntarget"
     );
-    let type_err = sparse_checkout_trees(&opened_symlinks_on, ours_tree, theirs_tree).unwrap_err();
+    let type_err =
+        sparse_checkout_trees(&opened_symlinks_on, fx.ours_tree, fx.theirs_tree).unwrap_err();
     assert!(
         matches!(type_err, SparseMergeError::DirtyWorktree(ref msg) if msg.contains("changed file type")),
         "expected changed file type refusal when core.symlinks=true, got: {type_err:?}"
