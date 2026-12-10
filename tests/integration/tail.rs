@@ -3,6 +3,7 @@ use std::io::{BufRead, BufReader, Write as _};
 use std::process::Stdio;
 use std::time::Duration;
 
+use crate::common::PidGuard;
 use crate::fixtures::{
     PtyRunConfig, init_tasks_repo_with, invoke_cli, run_git, run_tasks_pty_combined,
     run_tasks_pty_until, tasks_cmd, wait_child_exit, write_executable,
@@ -184,32 +185,36 @@ fn tail_epipe_invalid_header_legacy_launch_and_infer_wrapper() {
     );
 
     // 3. Broken-pipe early exit: reading 1 line and closing stdout causes `tasks tail 1` to exit 0 immediately.
-    let mut child = tasks_cmd(&repo, &home)
-        .args(["tail", "1"])
-        .env("TERM", "xterm-256color")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn tasks tail 1");
     {
-        let stdout = child.stdout.take().unwrap();
-        let mut reader = BufReader::new(stdout);
-        let mut first_line = String::new();
-        reader.read_line(&mut first_line).unwrap();
-        assert_eq!(first_line.trim(), "[assistant]");
-        // Dropping `reader` closes the read end of the pipe -> next write in child hits EPIPE!
+        let mut guard = PidGuard::new();
+        let mut child = tasks_cmd(&repo, &home)
+            .args(["tail", "1"])
+            .env("TERM", "xterm-256color")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tasks tail 1");
+        guard.push(child.id() as libc::pid_t);
+        {
+            let stdout = child.stdout.take().unwrap();
+            let mut reader = BufReader::new(stdout);
+            let mut first_line = String::new();
+            reader.read_line(&mut first_line).unwrap();
+            assert_eq!(first_line.trim(), "[assistant]");
+            // Dropping `reader` closes the read end of the pipe -> next write in child hits EPIPE!
+        }
+        let status = wait_child_exit(
+            &mut child,
+            Duration::from_secs(5),
+            "tasks tail to exit after stdout pipe closed (EPIPE)",
+        );
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "expected clean exit 0 on broken pipe, got: {status:?}"
+        );
     }
-    let status = wait_child_exit(
-        &mut child,
-        Duration::from_secs(5),
-        "tasks tail to exit after stdout pipe closed (EPIPE)",
-    );
-    assert_eq!(
-        status.code(),
-        Some(0),
-        "expected clean exit 0 on broken pipe, got: {status:?}"
-    );
 
     // 4. Invalid header (missing trailing '\n' and wrong cwd) fails BEFORE printing `Following ` banner.
     let bad_session = sessions_dir.join("bad-header.jsonl");
