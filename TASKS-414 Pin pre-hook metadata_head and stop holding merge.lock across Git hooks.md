@@ -1,6 +1,6 @@
 # TASKS-414: Pin pre-hook metadata_head and stop holding merge.lock across Git hooks
 
-Status: open
+Status: active
 
 ## Description
 
