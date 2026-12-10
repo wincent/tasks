@@ -590,15 +590,18 @@ pub fn add_detached_worktree_with_committer(
     // 3. Preflight filters & encodings against target tree BEFORE any mutation!
     preflight_worktree_tree(&opened.repo, &frozen_config, tree_id)?;
 
-    // 4. Detect collisions BEFORE creating parent or admin directory.
+    // 4. Validate `<common_dir>/worktrees` and detect collisions BEFORE
+    //    invoking `prepare_parent` or creating any directory.
+    let worktrees_parent = opened.common_dir.join("worktrees");
+    let worktrees_parent_present = validate_worktrees_parent_dir(&worktrees_parent)?;
     if fs::symlink_metadata(&abs_dest).is_ok() {
         return Err(format!(
             "worktree destination already exists: {}",
             abs_dest.display()
         ));
     }
-    let wt_admin = opened.common_dir.join("worktrees").join(name);
-    if fs::symlink_metadata(&wt_admin).is_ok() {
+    let wt_admin = worktrees_parent.join(name);
+    if worktrees_parent_present && fs::symlink_metadata(&wt_admin).is_ok() {
         return Err(format!(
             "worktree registration already exists: {}",
             wt_admin.display()
@@ -611,17 +614,11 @@ pub fn add_detached_worktree_with_committer(
     }
 
     // 6. Exclusively create destination and admin directories (prevents races without deleting collisions).
+    let worktrees_parent_existed = ensure_worktrees_parent_dir(&worktrees_parent)
+        .map_err(|e| format!("detached worktree setup failed: {e}"))?;
     fs::create_dir(&abs_dest).map_err(|e| {
         format!(
             "worktree destination creation failed (retained {}): {e}",
-            abs_dest.display()
-        )
-    })?;
-    let worktrees_parent = opened.common_dir.join("worktrees");
-    let worktrees_parent_existed = fs::symlink_metadata(&worktrees_parent).is_ok();
-    fs::create_dir_all(&worktrees_parent).map_err(|e| {
-        format!(
-            "detached worktree setup failed; inspect retained path {}: {e}",
             abs_dest.display()
         )
     })?;
@@ -651,7 +648,7 @@ pub fn add_detached_worktree_with_committer(
     let mut created_logs_dir = None;
     if log_all_ref_updates_enabled(&frozen_config) {
         let logs_dir = wt_admin.join("logs");
-        fs::create_dir_all(&logs_dir).map_err(|e| retain(e.to_string()))?;
+        fs::create_dir(&logs_dir).map_err(|e| retain(e.to_string()))?;
         let zero = opened.repo.object_hash().null();
         let line = format!(
             "{zero} {revision} {}\tdetach integration candidate\n",
@@ -727,6 +724,9 @@ pub fn add_attached_worktree(
     let frozen_config = prospective_worktree_config(opened, env, name, Some(branch))?;
     preflight_worktree_tree(&opened.repo, &frozen_config, tree_id)?;
 
+    let worktrees_parent = opened.common_dir.join("worktrees");
+    let worktrees_parent_present = validate_worktrees_parent_dir(&worktrees_parent)?;
+
     if let Some(existing) = find_branch_checkout(opened, branch)? {
         return Err(format!(
             "branch {branch} is already checked out at {}",
@@ -740,18 +740,16 @@ pub fn add_attached_worktree(
             abs_dest.display()
         ));
     }
-    let wt_admin = opened.common_dir.join("worktrees").join(name);
-    if fs::symlink_metadata(&wt_admin).is_ok() {
+    let wt_admin = worktrees_parent.join(name);
+    if worktrees_parent_present && fs::symlink_metadata(&wt_admin).is_ok() {
         return Err(format!(
             "worktree registration already exists: {}",
             wt_admin.display()
         ));
     }
 
+    let worktrees_parent_existed = ensure_worktrees_parent_dir(&worktrees_parent)?;
     fs::create_dir(&abs_dest).map_err(|e| format!("create worktree dir: {e}"))?;
-    let worktrees_parent = opened.common_dir.join("worktrees");
-    let worktrees_parent_existed = fs::symlink_metadata(&worktrees_parent).is_ok();
-    fs::create_dir_all(&worktrees_parent).map_err(|e| format!("create worktrees dir: {e}"))?;
     fs::create_dir(&wt_admin).map_err(|e| format!("create worktree admin dir: {e}"))?;
 
     write_new_file(&wt_admin.join("commondir"), b"../..\n")?;
@@ -766,7 +764,7 @@ pub fn add_attached_worktree(
     let mut created_logs_dir = None;
     if log_all_ref_updates_enabled(&frozen_config) {
         let logs_dir = wt_admin.join("logs");
-        fs::create_dir_all(&logs_dir).map_err(|e| format!("create worktree logs dir: {e}"))?;
+        fs::create_dir(&logs_dir).map_err(|e| format!("create worktree logs dir: {e}"))?;
         let zero = opened.repo.object_hash().null();
         let actor = reflog_actor_from_records(&frozen_config);
         let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
@@ -982,6 +980,77 @@ fn write_new_file(path: &Path, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Check `<common_dir>/worktrees` without following symlinks or mutating disk.
+/// Returns `Ok(true)` when it exists as a real directory, `Ok(false)` when it
+/// does not exist yet, and an error when it is a symlink or non-directory.
+fn validate_worktrees_parent_dir(worktrees_parent: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(worktrees_parent) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(true),
+        Ok(_) => Err(format!(
+            "worktrees directory {} is not a real directory",
+            worktrees_parent.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!(
+            "inspect worktrees directory {}: {e}",
+            worktrees_parent.display()
+        )),
+    }
+}
+
+/// Ensure `<common_dir>/worktrees` is a real directory, creating it via
+/// `fs::create_dir` (never following symlinks) when absent. Returns `Ok(true)`
+/// when the directory already existed before this call and `Ok(false)` when it
+/// was newly created (or raced into existence, so `<common_dir>` should be synced).
+fn ensure_worktrees_parent_dir(worktrees_parent: &Path) -> Result<bool, String> {
+    if validate_worktrees_parent_dir(worktrees_parent)? {
+        return Ok(true);
+    }
+    match fs::create_dir(worktrees_parent) {
+        Ok(()) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if validate_worktrees_parent_dir(worktrees_parent)? {
+                Ok(false)
+            } else {
+                Err(format!(
+                    "create worktrees directory {}: entry disappeared after AlreadyExists",
+                    worktrees_parent.display()
+                ))
+            }
+        }
+        Err(e) => Err(format!(
+            "create worktrees directory {}: {e}",
+            worktrees_parent.display()
+        )),
+    }
+}
+
+fn sync_worktree_admin_dirs_with<F>(
+    common_dir: Option<&Path>,
+    worktrees_parent: &Path,
+    wt_admin: &Path,
+    logs_dir: Option<&Path>,
+    abs_dest: &Path,
+    mut sync_dir: F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path) -> Result<(), String>,
+{
+    sync_dir(abs_dest)?;
+    if let Some(dest_parent) = abs_dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        sync_dir(dest_parent)?;
+    }
+    if let Some(logs) = logs_dir {
+        sync_dir(logs)?;
+    }
+    sync_dir(wt_admin)?;
+    sync_dir(worktrees_parent)?;
+    if let Some(common) = common_dir {
+        sync_dir(common)?;
+    }
+    Ok(())
+}
+
 fn sync_worktree_admin_dirs(
     common_dir: Option<&Path>,
     worktrees_parent: &Path,
@@ -989,16 +1058,14 @@ fn sync_worktree_admin_dirs(
     logs_dir: Option<&Path>,
     abs_dest: &Path,
 ) -> Result<(), String> {
-    if let Some(logs) = logs_dir {
-        state::sync_directory(logs)?;
-    }
-    state::sync_directory(wt_admin)?;
-    state::sync_directory(worktrees_parent)?;
-    if let Some(common) = common_dir {
-        state::sync_directory(common)?;
-    }
-    state::sync_directory(abs_dest)?;
-    Ok(())
+    sync_worktree_admin_dirs_with(
+        common_dir,
+        worktrees_parent,
+        wt_admin,
+        logs_dir,
+        abs_dest,
+        state::sync_directory,
+    )
 }
 
 fn log_all_ref_updates_enabled(records: &[ConfigRecord]) -> bool {
@@ -1226,6 +1293,165 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("open dir for sync"), "{err}");
+
+        let missing_dest = tmp.path().join("missing-checkout");
+        let missing_dest_err =
+            sync_worktree_admin_dirs(None, &worktrees_parent, &wt_admin, None, &missing_dest)
+                .unwrap_err();
+        assert!(
+            missing_dest_err.contains("open dir for sync"),
+            "{missing_dest_err}"
+        );
+    }
+
+    #[test]
+    fn sync_worktree_admin_dirs_syncs_dest_and_parent_before_registration_dirs() {
+        let common_dir = Path::new("/repo/.git");
+        let worktrees_parent = Path::new("/repo/.git/worktrees");
+        let wt_admin = Path::new("/repo/.git/worktrees/wt");
+        let logs_dir = Path::new("/repo/.git/worktrees/wt/logs");
+        let dest_parent = Path::new("/repo/.agent-worktrees");
+        let abs_dest = Path::new("/repo/.agent-worktrees/wt");
+
+        let mut recorded = Vec::new();
+        sync_worktree_admin_dirs_with(
+            Some(common_dir),
+            worktrees_parent,
+            wt_admin,
+            Some(logs_dir),
+            abs_dest,
+            |dir| {
+                recorded.push(dir.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            recorded,
+            vec![
+                abs_dest.to_path_buf(),
+                dest_parent.to_path_buf(),
+                logs_dir.to_path_buf(),
+                wt_admin.to_path_buf(),
+                worktrees_parent.to_path_buf(),
+                common_dir.to_path_buf(),
+            ]
+        );
+
+        let mut minimal = Vec::new();
+        sync_worktree_admin_dirs_with(None, worktrees_parent, wt_admin, None, abs_dest, |dir| {
+            minimal.push(dir.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            minimal,
+            vec![
+                abs_dest.to_path_buf(),
+                dest_parent.to_path_buf(),
+                wt_admin.to_path_buf(),
+                worktrees_parent.to_path_buf(),
+            ]
+        );
+
+        // Root or single-component paths without a non-empty parent omit dest_parent cleanly.
+        for no_parent_dest in [Path::new("/"), Path::new("checkout")] {
+            let mut order = Vec::new();
+            sync_worktree_admin_dirs_with(
+                None,
+                worktrees_parent,
+                wt_admin,
+                None,
+                no_parent_dest,
+                |dir| {
+                    order.push(dir.to_path_buf());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                order,
+                vec![
+                    no_parent_dest.to_path_buf(),
+                    wt_admin.to_path_buf(),
+                    worktrees_parent.to_path_buf(),
+                ]
+            );
+        }
+
+        // Failure syncing `dest_parent` aborts before syncing `wt_admin`, `worktrees_parent`, or `common_dir`.
+        let mut aborted = Vec::new();
+        let err = sync_worktree_admin_dirs_with(
+            Some(common_dir),
+            worktrees_parent,
+            wt_admin,
+            Some(logs_dir),
+            abs_dest,
+            |dir| {
+                aborted.push(dir.to_path_buf());
+                if dir == dest_parent {
+                    Err("simulated dest_parent sync failure".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("simulated dest_parent sync failure"), "{err}");
+        assert_eq!(
+            aborted,
+            vec![abs_dest.to_path_buf(), dest_parent.to_path_buf()]
+        );
+    }
+
+    #[test]
+    fn validate_and_ensure_worktrees_parent_dir_reject_symlinks_and_non_dirs() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let common_dir = tmp.path().join(".git");
+        fs::create_dir(&common_dir).unwrap();
+        let worktrees_parent = common_dir.join("worktrees");
+
+        // 1. Absent -> validate returns Ok(false) without creating it; ensure creates real dir.
+        assert!(!validate_worktrees_parent_dir(&worktrees_parent).unwrap());
+        assert!(!worktrees_parent.exists());
+        assert!(!ensure_worktrees_parent_dir(&worktrees_parent).unwrap());
+        assert!(
+            fs::symlink_metadata(&worktrees_parent)
+                .unwrap()
+                .file_type()
+                .is_dir()
+        );
+        assert!(validate_worktrees_parent_dir(&worktrees_parent).unwrap());
+        assert!(ensure_worktrees_parent_dir(&worktrees_parent).unwrap());
+        fs::remove_dir(&worktrees_parent).unwrap();
+
+        // 2. Symlink to existing outside directory -> rejected by both validate and ensure.
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, &worktrees_parent).unwrap();
+        let err = validate_worktrees_parent_dir(&worktrees_parent).unwrap_err();
+        assert!(err.contains("not a real directory"), "{err}");
+        let err = ensure_worktrees_parent_dir(&worktrees_parent).unwrap_err();
+        assert!(err.contains("not a real directory"), "{err}");
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+        fs::remove_file(&worktrees_parent).unwrap();
+
+        // 3. Dangling symlink -> rejected.
+        symlink(tmp.path().join("missing-target"), &worktrees_parent).unwrap();
+        let err = validate_worktrees_parent_dir(&worktrees_parent).unwrap_err();
+        assert!(err.contains("not a real directory"), "{err}");
+        let err = ensure_worktrees_parent_dir(&worktrees_parent).unwrap_err();
+        assert!(err.contains("not a real directory"), "{err}");
+        fs::remove_file(&worktrees_parent).unwrap();
+
+        // 4. Regular file -> rejected.
+        fs::write(&worktrees_parent, b"not-a-dir").unwrap();
+        let err = validate_worktrees_parent_dir(&worktrees_parent).unwrap_err();
+        assert!(err.contains("not a real directory"), "{err}");
+        let err = ensure_worktrees_parent_dir(&worktrees_parent).unwrap_err();
+        assert!(err.contains("not a real directory"), "{err}");
     }
 
     #[test]
