@@ -1187,7 +1187,6 @@ fn cmd_create(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), Command
         }
     }
 
-    let body_input = read_body_input(&ctx.cwd, args, ctx.stdin.as_deref_mut())?;
     let opened = open_repo(ctx)?;
     require_worktree_or_bare_container(&opened)?;
     if let Some(topic) = args.value("--topic") {
@@ -1199,6 +1198,7 @@ fn cmd_create(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), Command
         )
         .map_err(CommandError::Usage)?;
     }
+    let body_input = read_body_input(&ctx.cwd, args, ctx.stdin.as_deref_mut())?;
     let _ = branch_signatures(&opened, &ctx.env, BRANCH, &ctx.sig_env)?;
     let state_dir = repo_state_dir(&opened.common_dir);
 

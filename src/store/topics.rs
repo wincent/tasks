@@ -44,7 +44,7 @@ pub fn validate_destination_name(
     let topic_lower = topic.to_ascii_lowercase();
     let tbp_lower = task_branch_prefix.to_ascii_lowercase();
 
-    if task_branch_prefix == DEFAULT_TASK_BRANCH_PREFIX {
+    if tbp_lower == DEFAULT_TASK_BRANCH_PREFIX {
         if topic_lower.starts_with(DEFAULT_TASK_BRANCH_PREFIX) {
             return Err(format!(
                 "topic {topic:?} is in the reserved task/ branch namespace"
@@ -319,13 +319,14 @@ mod tests {
 
     #[test]
     fn validate_destination_name_default_task_prefix_reserves_entire_namespace() {
-        for rejected in ["task/demo-1", "TASK/anything", "Task/Mixed", "task", "TASK"] {
-            let err = validate_destination_name(rejected, "DEMO", DEFAULT_TASK_BRANCH_PREFIX)
-                .unwrap_err();
-            assert!(
-                err.contains("reserved task/"),
-                "expected reserved task/ error for {rejected:?}, got: {err:?}"
-            );
+        for prefix_variant in [DEFAULT_TASK_BRANCH_PREFIX, "TASK/", "Task/"] {
+            for rejected in ["task/demo-1", "TASK/anything", "Task/Mixed", "task", "TASK"] {
+                let err = validate_destination_name(rejected, "DEMO", prefix_variant).unwrap_err();
+                assert!(
+                    err.contains("reserved task/"),
+                    "expected reserved task/ error for {rejected:?} under {prefix_variant:?}, got: {err:?}"
+                );
+            }
         }
         for allowed in ["main", "task-feature", "greg-hurrell/my-feature", "tasks-1"] {
             validate_destination_name(allowed, "DEMO", DEFAULT_TASK_BRANCH_PREFIX)

@@ -289,7 +289,11 @@ pub fn normalize_task_branch_prefix(raw: &str) -> Result<String, String> {
     } else {
         format!("{raw}/")
     };
-    if normalized.len() >= 5 && normalized[..5].eq_ignore_ascii_case("refs/") {
+    if normalized
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"refs/"))
+    {
         return Err(format!("invalid task_branch_prefix {raw:?}"));
     }
     if normalized
@@ -1472,6 +1476,18 @@ Keep comment.
                 "prefix: DEMO\ntask_branch_prefix: foo.lock-\n",
                 "main",
                 "foo.lock-",
+            ),
+            (
+                "multi-byte UTF-8 prefix across byte index 5",
+                "prefix: DEMO\ntask_branch_prefix: ééé\n",
+                "main",
+                "ééé/",
+            ),
+            (
+                "multi-byte UTF-8 hyphen prefix across byte index 5",
+                "prefix: DEMO\ntask_branch_prefix: ééé-\n",
+                "main",
+                "ééé-",
             ),
             (
                 "task/ target allowed when custom prefix configured regardless of key order",
