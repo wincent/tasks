@@ -14,11 +14,11 @@ use crate::fixtures::{
 };
 
 use tasks::cli::workflow::{
-    StatusTaskEntry, TaskSessionRecord, WATCH_ENTER, WATCH_IDLE_POLL_INTERVAL, WATCH_LEAVE,
-    WATCH_POLL_INTERVAL, WatchError, WatchProgramStatus, WatchSnapshot, WatchStateCollector,
-    WatchWaitEvent, WatchedTask, build_status_report, describe_task_activity, ensure_task_worktree,
-    prepare_pi_session, read_task_session, run_lock_path, task_lock_path, watch_status_loop,
-    watch_status_with_clock, write_task_session,
+    ActivityState, StatusTaskEntry, TaskSessionRecord, WATCH_ENTER, WATCH_IDLE_POLL_INTERVAL,
+    WATCH_LEAVE, WATCH_POLL_INTERVAL, WatchError, WatchProgramStatus, WatchSnapshot,
+    WatchStateCollector, WatchWaitEvent, WatchedTask, build_status_report,
+    describe_task_activity_in_state, ensure_task_worktree, prepare_pi_session, read_task_session,
+    run_lock_path, task_lock_path, watch_status_loop, watch_status_with_clock, write_task_session,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::query::format_utc_rfc3339_nano;
@@ -245,14 +245,18 @@ fn describe_activity_semantics_and_json_schema() {
     .unwrap();
     let _task_lock5 = StateLock::try_exclusive(&task_lock_path(&state_dir, "EXAMPLE", 5)).unwrap();
 
-    // Direct describe_task_activity checks.
-    let d1 = describe_task_activity(&state_dir, &store.read(1).unwrap(), false).unwrap();
+    // Direct describe_task_activity_in_state checks.
+    let activity_state = ActivityState::read(&state_dir).unwrap();
+    let d1 =
+        describe_task_activity_in_state(&activity_state, &store.read(1).unwrap(), false).unwrap();
     assert!(d1.live && d1.status == "active" && d1.pid == Some(98765));
 
-    let d2 = describe_task_activity(&state_dir, &store.read(2).unwrap(), false).unwrap();
+    let d2 =
+        describe_task_activity_in_state(&activity_state, &store.read(2).unwrap(), false).unwrap();
     assert!(!d2.live && d2.status == "active" && d2.pid.is_none() && d2.reason.is_none());
 
-    let d3 = describe_task_activity(&state_dir, &store.read(3).unwrap(), false).unwrap();
+    let d3 =
+        describe_task_activity_in_state(&activity_state, &store.read(3).unwrap(), false).unwrap();
     assert!(
         !d3.live
             && d3.status == "blocked"
@@ -260,10 +264,12 @@ fn describe_activity_semantics_and_json_schema() {
                 == Some("previous run stopped; run this task again to continue")
     );
 
-    let d4 = describe_task_activity(&state_dir, &store.read(4).unwrap(), false).unwrap();
+    let d4 =
+        describe_task_activity_in_state(&activity_state, &store.read(4).unwrap(), false).unwrap();
     assert!(!d4.live && d4.status == "done");
 
-    let d5 = describe_task_activity(&state_dir, &store.read(5).unwrap(), false).unwrap();
+    let d5 =
+        describe_task_activity_in_state(&activity_state, &store.read(5).unwrap(), false).unwrap();
     assert!(d5.live && d5.status == "active" && d5.pid.is_none());
 
     // `status --json` output matches Go taskActivity schema exactly.

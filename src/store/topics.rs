@@ -96,14 +96,9 @@ pub fn resolve_task_destination(task: &Task, config: &RepoConfig) -> Result<Stri
 
 impl<'a> TaskStore<'a> {
     /// Fast ODB scan of all committed `Topic:` values across active + archived
-    /// tickets at `self.head_id`, failing closed on invalid archive bucket
-    /// directories, non-regular ticket entries, invalid UTF-8, or malformed topics.
-    pub fn committed_topics(&self) -> Result<HashMap<String, String>, String> {
-        self.committed_topics_at(self.head_id)
-    }
-
-    /// Fast ODB scan of all committed `Topic:` values across active + archived
-    /// tickets (including legacy prefixes) at `revision`.
+    /// tickets (including legacy prefixes) at `revision`, failing closed on
+    /// invalid archive bucket directories, non-regular ticket entries, invalid
+    /// UTF-8, or malformed topics.
     pub fn committed_topics_at(
         &self,
         revision: gix::ObjectId,

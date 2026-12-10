@@ -290,15 +290,6 @@ pub fn describe_task_activity_in_state(
     })
 }
 
-pub fn describe_task_activity(
-    state_dir: &Path,
-    task: &Task,
-    include_archived_session: bool,
-) -> Result<DescribedTaskActivity, String> {
-    let state = ActivityState::read(state_dir)?;
-    describe_task_activity_in_state(&state, task, include_archived_session)
-}
-
 pub fn build_status_report_with_errors(
     opened: &OpenedRepository,
     _env: &DiscoveryEnv,

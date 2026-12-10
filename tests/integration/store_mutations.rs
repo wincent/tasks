@@ -1781,9 +1781,9 @@ fn store_committed_topics_includes_legacy_prefixes_and_store_artifacts_rejects_b
         )
         .unwrap();
 
-    // 1. committed_topics must protect all valid ticket prefixes (including legacy prefixes)
+    // 1. committed_topics_at must protect all valid ticket prefixes (including legacy prefixes)
     //    while ignoring non-ticket files.
-    let topics = store.committed_topics().unwrap();
+    let topics = store.committed_topics_at(store.head_id).unwrap();
     assert_eq!(topics.len(), 3, "unexpected topics: {topics:?}");
     assert_eq!(
         topics.get("real-topic").map(String::as_str),
@@ -1798,7 +1798,7 @@ fn store_committed_topics_includes_legacy_prefixes_and_store_artifacts_rejects_b
         Some("OTHER-3")
     );
 
-    // A legacy-prefix ticket with invalid UTF-8 content must fail closed in committed_topics.
+    // A legacy-prefix ticket with invalid UTF-8 content must fail closed in committed_topics_at.
     store
         .commit_changes(
             &[("OTHER-2 InvalidUtf8.md", b"\xff\xfeTopic: bad\n")],
@@ -1807,7 +1807,7 @@ fn store_committed_topics_includes_legacy_prefixes_and_store_artifacts_rejects_b
             &test_sig_env(),
         )
         .unwrap();
-    let utf8_err = store.committed_topics().unwrap_err();
+    let utf8_err = store.committed_topics_at(store.head_id).unwrap_err();
     assert!(
         utf8_err.contains("OTHER-2 InvalidUtf8.md") && utf8_err.contains("task must be UTF-8"),
         "expected fail-closed UTF-8 error for legacy-prefix ticket, got: {utf8_err}"

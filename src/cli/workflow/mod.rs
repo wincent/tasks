@@ -33,7 +33,7 @@ pub use sessions::{
 };
 pub use status::{
     ActivityState, DescribedTaskActivity, HomeAbbreviator, StatusReport, StatusReportResult,
-    StatusTaskEntry, build_status_report, build_status_report_with_errors, describe_task_activity,
+    StatusTaskEntry, build_status_report, build_status_report_with_errors,
     describe_task_activity_in_state, render_status_report,
 };
 pub use watch::{
