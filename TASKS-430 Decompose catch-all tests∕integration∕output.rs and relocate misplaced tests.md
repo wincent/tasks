@@ -1,6 +1,6 @@
 # TASKS-430: Decompose catch-all tests/integration/output.rs and relocate misplaced tests
 
-Status: open
+Status: active
 
 ## Description
 
