@@ -1,6 +1,6 @@
 # TASKS-424: Avoid redundant blob conversion and zeroed index stats during worktree materialization
 
-Status: open
+Status: active
 
 ## Description
 
