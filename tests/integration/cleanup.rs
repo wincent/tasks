@@ -1,18 +1,21 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
 
 use crate::fixtures::{
-    CliOpts, PtyRunConfig, clean_env, init_tasks_repo_with, invoke_cli, invoke_cli_with, run_git,
-    run_git_env, run_tasks_stdout_pty, test_sig_env,
+    ChildGuard, CliOpts, PtyRunConfig, clean_env, init_tasks_repo_with, invoke_cli,
+    invoke_cli_with, run_git, run_git_env, run_tasks_stdout_pty, tasks_cmd, test_sig_env,
+    wait_until,
 };
 
 use gix::objs::tree::EntryKind;
 use tasks::cli::workflow::{apply_cleanup, checkout_use_lock_path, run_cleanup, task_lock_path};
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::reference_exact;
-use tasks::state::{StateLock, repo_state_dir};
-use tasks::store::TaskStore;
+use tasks::state::{StateLock, probe_lock_held, repo_state_dir};
+use tasks::store::{TaskStore, metadata_lock_path};
 use tasks::terminal::Presentation;
 use tempfile::TempDir;
 
@@ -2032,5 +2035,131 @@ fn cleanup_refuses_destination_worktree_whose_git_file_disappears_after_listing(
     assert!(
         prev_text.contains("Keep branch task/dst-2: local feat changed during cleanup\n"),
         "expected task/dst-2 branch to fail closed when dest_wt git_dir identity changes, got:\n{prev_text}"
+    );
+}
+
+#[test]
+fn cleanup_apply_waits_for_transient_metadata_lock() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo_with(&tmp, "WAIT", Some("main"), true);
+    let wt_base = fs::canonicalize(tmp.path()).unwrap();
+
+    // Task 1: merged linked worktree + branch (exercises `clean_merged_worktree`).
+    let wt1 = wt_base.join("wt-wait-1");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "task/wait-1",
+            wt1.to_str().unwrap(),
+            "main",
+        ],
+    );
+    // Task 2: merged branch only (exercises `clean_merged_branch`).
+    run_git(&repo_dir, &["branch", "task/wait-2", "main"]);
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let merge_lock_path = state_dir.join("merge.lock");
+    let meta_lock_path = metadata_lock_path(&opened.common_dir);
+
+    // 1. `clean_merged_worktree` waits for a transiently held `metadata_lock_path`
+    //    rather than skipping immediately with `resource busy`.
+    let held_meta = StateLock::try_exclusive(&meta_lock_path).unwrap();
+    let child = ChildGuard::new(
+        tasks_cmd(&repo_dir, &home)
+            .args(["cleanup", "1", "--apply"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tasks cleanup 1 --apply"),
+    );
+    wait_until(
+        Duration::from_secs(15),
+        "cleanup 1 acquiring merge.lock while blocked on metadata_lock",
+        || probe_lock_held(&merge_lock_path).unwrap_or(false),
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        probe_lock_held(&merge_lock_path).unwrap(),
+        "cleanup 1 must stay blocked on metadata_lock instead of failing with resource busy"
+    );
+    drop(held_meta);
+
+    let out = child
+        .wait_with_output()
+        .expect("wait for tasks cleanup 1 --apply");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "cleanup 1 --apply failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stderr.is_empty(), "unexpected stderr:\n{stderr}");
+    assert!(
+        stdout.contains(&format!("Removed {}\n", wt1.display()))
+            && stdout.contains("Removed branch task/wait-1\n"),
+        "expected worktree and branch removal, got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("Keep ") && !stdout.contains("resource busy"),
+        "cleanup 1 should not skip with resource busy:\n{stdout}"
+    );
+    assert!(!wt1.exists(), "wt1 should be removed");
+    assert!(
+        !branch_exists(&repo_dir, &home, "refs/heads/task/wait-1"),
+        "task/wait-1 should be removed"
+    );
+
+    // 2. `clean_merged_branch` waits for a transiently held `metadata_lock_path`
+    //    rather than skipping immediately with `resource busy`.
+    let task_lock_2 = task_lock_path(&state_dir, "WAIT", 2);
+    let held_meta = StateLock::try_exclusive(&meta_lock_path).unwrap();
+    let child = ChildGuard::new(
+        tasks_cmd(&repo_dir, &home)
+            .args(["cleanup", "2", "--apply"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tasks cleanup 2 --apply"),
+    );
+    wait_until(
+        Duration::from_secs(15),
+        "cleanup 2 acquiring task lock while blocked on metadata_lock",
+        || probe_lock_held(&task_lock_2).unwrap_or(false),
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        probe_lock_held(&task_lock_2).unwrap(),
+        "cleanup 2 must stay blocked on metadata_lock instead of failing with resource busy"
+    );
+    drop(held_meta);
+
+    let out = child
+        .wait_with_output()
+        .expect("wait for tasks cleanup 2 --apply");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "cleanup 2 --apply failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stderr.is_empty(), "unexpected stderr:\n{stderr}");
+    assert!(
+        stdout.contains("Removed branch task/wait-2\n"),
+        "expected branch removal, got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("Keep ") && !stdout.contains("resource busy"),
+        "cleanup 2 should not skip with resource busy:\n{stdout}"
+    );
+    assert!(
+        !branch_exists(&repo_dir, &home, "refs/heads/task/wait-2"),
+        "task/wait-2 should be removed"
     );
 }
