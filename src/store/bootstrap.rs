@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use gix::objs::tree::EntryKind;
 use crate::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed};
 use crate::inspect::{read_head, reference_exact, try_reference_exact};
 use crate::safe_fs::{
-    SafeFsError, open_regular_append, open_regular_file, read_bounded_regular_file,
+    MAX_CONFIG_BYTES, SafeFsError, open_regular_append, read_bounded_regular_file,
 };
 use crate::state::{StateLock, atomic_write, repo_state_dir, validate_existing_state_dir};
 use crate::transactions::{RefTransaction, SignatureEnv, TreeEdit, branch_signatures, edit_tree};
@@ -537,13 +537,8 @@ pub fn ensure_tasks_excluded(common_dir: &std::path::Path) -> Result<(), String>
     }
 
     let exclude = info_dir.join("exclude");
-    let data = match open_regular_file(&exclude, true) {
-        Ok((mut file, _)) => {
-            let mut buf = Vec::new();
-            file.read_to_end(&mut buf)
-                .map_err(|e| format!("read Git exclude {}: {e}", exclude.display()))?;
-            buf
-        }
+    let data = match read_bounded_regular_file(&exclude, true, MAX_CONFIG_BYTES) {
+        Ok((buf, _)) => buf,
         Err(SafeFsError::NotFound) => Vec::new(),
         Err(SafeFsError::NotRegularFile) => {
             return Err(format!(
@@ -653,5 +648,26 @@ mod tests {
             err,
             format!(".tasks.yml on {BRANCH} must be a regular file; {CONFIG_SETUP}")
         );
+    }
+
+    #[test]
+    fn ensure_tasks_excluded_rejects_oversized_exclude_file() {
+        let tmp = TempDir::new().unwrap();
+        let common_dir = tmp.path().join("common");
+        let info_dir = common_dir.join("info");
+        fs::create_dir_all(&info_dir).unwrap();
+        let exclude = info_dir.join("exclude");
+        let file = fs::File::create(&exclude).unwrap();
+        file.set_len(MAX_CONFIG_BYTES + 1).unwrap();
+
+        let err = ensure_tasks_excluded(&common_dir).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "read Git exclude {}: file exceeds maximum size of {MAX_CONFIG_BYTES} bytes",
+                exclude.display()
+            )
+        );
+        assert_eq!(fs::metadata(&exclude).unwrap().len(), MAX_CONFIG_BYTES + 1);
     }
 }

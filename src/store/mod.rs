@@ -3,7 +3,7 @@ mod artifacts;
 mod bootstrap;
 mod commit;
 mod crud;
-pub mod history;
+mod history;
 mod scan;
 pub mod task;
 mod topics;

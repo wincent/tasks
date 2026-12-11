@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,8 +12,91 @@ use crate::terminal;
 
 const HISTORY_LINES: usize = 40;
 const SCAN_BUFFER_SIZE: usize = 64 * 1024;
+pub(crate) const MAX_SESSION_HEADER_BYTES: u64 = 64 << 10;
+const MAX_SESSION_LINE_BYTES: usize = 1024 * 1024;
 const FOLLOW_MIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const FOLLOW_MAX_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineStatus {
+    Eof,
+    Complete,
+    Oversized,
+}
+
+#[derive(Default)]
+struct BoundedLineBuffer {
+    pending: Vec<u8>,
+    oversized: bool,
+}
+
+impl BoundedLineBuffer {
+    fn reset(&mut self) {
+        self.oversized = false;
+        if self.pending.capacity() > SCAN_BUFFER_SIZE {
+            self.pending = Vec::new();
+        } else {
+            self.pending.clear();
+        }
+    }
+
+    fn shrink_if_idle(&mut self) {
+        if self.pending.is_empty() && self.pending.capacity() > SCAN_BUFFER_SIZE {
+            self.pending = Vec::new();
+        }
+    }
+
+    fn read_line<R: BufRead>(
+        &mut self,
+        reader: &mut R,
+        offset: &mut u64,
+        max_bytes: usize,
+        out: &mut Vec<u8>,
+    ) -> io::Result<LineStatus> {
+        out.clear();
+        loop {
+            let buf = match reader.fill_buf() {
+                Ok(buf) => buf,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if buf.is_empty() {
+                return Ok(LineStatus::Eof);
+            }
+            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let consumed = pos + 1;
+                let status =
+                    if self.oversized || self.pending.len().saturating_add(consumed) > max_bytes {
+                        self.reset();
+                        LineStatus::Oversized
+                    } else {
+                        if self.pending.is_empty() {
+                            out.extend_from_slice(&buf[..consumed]);
+                        } else {
+                            self.pending.extend_from_slice(&buf[..consumed]);
+                            std::mem::swap(out, &mut self.pending);
+                            self.shrink_if_idle();
+                        }
+                        LineStatus::Complete
+                    };
+                reader.consume(consumed);
+                *offset += consumed as u64;
+                return Ok(status);
+            }
+            let consumed = buf.len();
+            if !self.oversized {
+                if self.pending.len().saturating_add(consumed) > max_bytes {
+                    self.oversized = true;
+                    self.pending = Vec::new();
+                } else {
+                    self.pending.extend_from_slice(buf);
+                }
+            }
+            reader.consume(consumed);
+            *offset += consumed as u64;
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionActivity {
@@ -90,6 +173,8 @@ pub fn open_validated_tail_session(
     let mut reader = BufReader::with_capacity(SCAN_BUFFER_SIZE, file);
     let mut header_line = Vec::new();
     let n = reader
+        .by_ref()
+        .take(MAX_SESSION_HEADER_BYTES)
         .read_until(b'\n', &mut header_line)
         .map_err(|e| wrap(e.to_string()))?;
     if n == 0 || header_line.last() != Some(&b'\n') {
@@ -108,7 +193,7 @@ pub struct ActivityTracker {
     identity: FileIdentity,
     reader: BufReader<File>,
     offset: u64,
-    pending: Vec<u8>,
+    lines: BoundedLineBuffer,
     started: bool,
     calls: Vec<PendingToolCall>,
     latest: Option<SessionActivity>,
@@ -122,14 +207,15 @@ impl ActivityTracker {
             identity: FileIdentity::from_metadata(&meta),
             reader: BufReader::with_capacity(SCAN_BUFFER_SIZE, file),
             offset: 0,
-            pending: Vec::new(),
+            lines: BoundedLineBuffer::default(),
             started: false,
             calls: Vec::new(),
             latest: None,
         })
     }
 
-    pub fn poll(&mut self, now_unix: i64) -> Result<Option<SessionActivity>, String> {
+    #[cfg(test)]
+    fn poll(&mut self, now_unix: i64) -> Result<Option<SessionActivity>, String> {
         let now = if now_unix >= 0 {
             UNIX_EPOCH + Duration::from_secs(now_unix as u64)
         } else {
@@ -157,43 +243,33 @@ impl ActivityTracker {
             let fallback = open_meta.modified().ok().unwrap_or(now);
             let mut buf = Vec::new();
             loop {
-                buf.clear();
-                let n = self
-                    .reader
-                    .read_until(b'\n', &mut buf)
-                    .map_err(|e| e.to_string())?;
-                if n == 0 {
-                    self.started = true;
-                    break;
-                }
-                self.offset += n as u64;
-                if self.pending.is_empty() {
-                    if buf.last() == Some(&b'\n') {
+                match self
+                    .lines
+                    .read_line(
+                        &mut self.reader,
+                        &mut self.offset,
+                        MAX_SESSION_LINE_BYTES,
+                        &mut buf,
+                    )
+                    .map_err(|e| e.to_string())?
+                {
+                    LineStatus::Eof => {
+                        self.started = true;
+                        break;
+                    }
+                    LineStatus::Complete => {
                         self.started = true;
                         self.apply_record(&buf, fallback);
-                    } else {
-                        self.pending.extend_from_slice(&buf);
                     }
-                } else {
-                    self.pending.extend_from_slice(&buf);
-                    if self.pending.last() == Some(&b'\n') {
+                    LineStatus::Oversized => {
                         self.started = true;
-                        let full = std::mem::take(&mut self.pending);
-                        self.apply_record(&full, fallback);
-                        if full.capacity() <= SCAN_BUFFER_SIZE {
-                            let mut recycled = full;
-                            recycled.clear();
-                            self.pending = recycled;
-                        }
                     }
                 }
                 if buf.capacity() > SCAN_BUFFER_SIZE {
                     buf = Vec::new();
                 }
             }
-            if self.pending.is_empty() && self.pending.capacity() > SCAN_BUFFER_SIZE {
-                self.pending = Vec::new();
-            }
+            self.lines.shrink_if_idle();
         }
         Ok(self.latest.clone())
     }
@@ -940,6 +1016,8 @@ pub fn tail_session_file(
 
     let mut header_line = Vec::new();
     let header_len = reader
+        .by_ref()
+        .take(MAX_SESSION_HEADER_BYTES)
         .read_until(b'\n', &mut header_line)
         .map_err(|e| e.to_string())?;
     if header_len == 0 || header_line.last() != Some(&b'\n') {
@@ -964,7 +1042,7 @@ pub fn tail_session_file(
         .seek(SeekFrom::Start(start))
         .map_err(|e| e.to_string())?;
     let mut offset = start;
-    let mut pending: Vec<u8> = Vec::new();
+    let mut lines = BoundedLineBuffer::default();
     let mut line_buf: Vec<u8> = Vec::new();
     let mut wait = FOLLOW_MIN_POLL_INTERVAL;
     let mut at_eof = false;
@@ -1003,78 +1081,69 @@ pub fn tail_session_file(
             wait = FOLLOW_MIN_POLL_INTERVAL;
         }
 
-        line_buf.clear();
-        let n = reader
-            .read_until(b'\n', &mut line_buf)
-            .map_err(|e| e.to_string())?;
-        offset += n as u64;
-        if n > 0 {
-            wait = FOLLOW_MIN_POLL_INTERVAL;
-        }
-
-        let ended_with_newline = line_buf.last() == Some(&b'\n');
-        let complete = if pending.is_empty() {
-            if ended_with_newline {
-                true
-            } else {
-                if !line_buf.is_empty() {
-                    pending.extend_from_slice(&line_buf);
+        let before = offset;
+        match lines
+            .read_line(
+                &mut reader,
+                &mut offset,
+                MAX_SESSION_LINE_BYTES,
+                &mut line_buf,
+            )
+            .map_err(|e| e.to_string())?
+        {
+            LineStatus::Eof => {
+                if offset > before {
+                    wait = FOLLOW_MIN_POLL_INTERVAL;
                 }
-                false
+                if write_or_epipe(out.flush())? {
+                    return Ok(());
+                }
+                at_eof = true;
             }
-        } else {
-            pending.extend_from_slice(&line_buf);
-            pending.last() == Some(&b'\n')
-        };
-
-        if complete {
-            line_number += 1;
-            let record: &[u8] = if pending.is_empty() {
-                &line_buf
-            } else {
-                &pending
-            };
-            match decode_json_record(record) {
-                Ok(val) => {
-                    if let Some(rendered) = render_entry(&val, color) {
-                        if write_or_epipe(writeln!(out, "{rendered}\n"))? {
-                            return Ok(());
-                        }
-                        if write_or_epipe(out.flush())? {
-                            return Ok(());
+            LineStatus::Complete => {
+                wait = FOLLOW_MIN_POLL_INTERVAL;
+                line_number += 1;
+                match decode_json_record(&line_buf) {
+                    Ok(val) => {
+                        if let Some(rendered) = render_entry(&val, color) {
+                            if write_or_epipe(writeln!(out, "{rendered}\n"))? {
+                                return Ok(());
+                            }
+                            if write_or_epipe(out.flush())? {
+                                return Ok(());
+                            }
                         }
                     }
-                }
-                Err(_) => {
-                    if write_or_epipe(writeln!(
-                        diagnostic,
-                        "tasks tail: skipping malformed session record at line {line_number}"
-                    ))? {
-                        return Ok(());
-                    }
-                    if write_or_epipe(diagnostic.flush())? {
-                        return Ok(());
+                    Err(_) => {
+                        if write_or_epipe(writeln!(
+                            diagnostic,
+                            "tasks tail: skipping malformed session record at line {line_number}"
+                        ))? {
+                            return Ok(());
+                        }
+                        if write_or_epipe(diagnostic.flush())? {
+                            return Ok(());
+                        }
                     }
                 }
             }
-            if !pending.is_empty() {
-                if pending.capacity() > SCAN_BUFFER_SIZE {
-                    pending = Vec::new();
-                } else {
-                    pending.clear();
+            LineStatus::Oversized => {
+                wait = FOLLOW_MIN_POLL_INTERVAL;
+                line_number += 1;
+                if write_or_epipe(writeln!(
+                    diagnostic,
+                    "tasks tail: skipping oversized session record at line {line_number}"
+                ))? {
+                    return Ok(());
+                }
+                if write_or_epipe(diagnostic.flush())? {
+                    return Ok(());
                 }
             }
         }
 
         if line_buf.capacity() > SCAN_BUFFER_SIZE {
             line_buf = Vec::new();
-        }
-
-        if n == 0 || !ended_with_newline {
-            if write_or_epipe(out.flush())? {
-                return Ok(());
-            }
-            at_eof = true;
         }
     }
     Ok(())
@@ -2507,5 +2576,180 @@ mod tests {
         assert!(out_s.contains("\x1b[1;36m# Hi\x1b[0m"), "{out_s:?}");
         assert!(out_s.contains("\x1b[1m**bold**\x1b[0m"), "{out_s:?}");
         assert!(diag.is_empty());
+    }
+
+    #[test]
+    fn oversized_session_header_is_rejected_at_cap() {
+        let tmp = TempDir::new().unwrap();
+        let wt = tmp.path().join("wt");
+        fs::create_dir(&wt).unwrap();
+
+        let make_header_of_len = |total_len: usize| -> String {
+            let prefix = format!(
+                r#"{{"type":"session","id":"exact-session","cwd":{},"pad":""#,
+                serde_json::to_string(&wt.to_string_lossy()).unwrap()
+            );
+            let suffix = "\"}\n";
+            let pad_len = total_len - prefix.len() - suffix.len();
+            let line = format!("{prefix}{}{suffix}", "a".repeat(pad_len));
+            assert_eq!(line.len(), total_len);
+            line
+        };
+
+        // Exact MAX_SESSION_HEADER_BYTES (including trailing '\n') is accepted.
+        let exact_path = tmp.path().join("exact-header.jsonl");
+        let exact_header = make_header_of_len(MAX_SESSION_HEADER_BYTES as usize);
+        fs::write(&exact_path, &exact_header).unwrap();
+        let (file, identity) =
+            open_validated_tail_session(&exact_path, &wt, Some("exact-session")).unwrap();
+        let mut out = Vec::new();
+        let mut diag = Vec::new();
+        tail_session_file(
+            file,
+            identity,
+            &exact_path,
+            &wt,
+            Some("exact-session"),
+            &mut out,
+            &mut diag,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(diag.is_empty());
+
+        // MAX_SESSION_HEADER_BYTES + 1 (even with trailing '\n') is rejected by both entry points.
+        let over_path = tmp.path().join("over-header.jsonl");
+        let over_header = make_header_of_len(MAX_SESSION_HEADER_BYTES as usize + 1);
+        fs::write(&over_path, &over_header).unwrap();
+        let err = open_validated_tail_session(&over_path, &wt, Some("exact-session")).unwrap_err();
+        assert_eq!(
+            err,
+            "open saved Pi session over-header.jsonl: invalid saved Pi session header"
+        );
+
+        let file = File::open(&over_path).unwrap();
+        let identity = FileIdentity::from_metadata(&file.metadata().unwrap());
+        let mut out = Vec::new();
+        let mut diag = Vec::new();
+        let err = tail_session_file(
+            file,
+            identity,
+            &over_path,
+            &wt,
+            Some("exact-session"),
+            &mut out,
+            &mut diag,
+            false,
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, "invalid saved Pi session header");
+
+        // Unterminated oversized header is also rejected without reading past the cap.
+        let no_nl_path = tmp.path().join("over-no-nl.jsonl");
+        fs::write(
+            &no_nl_path,
+            "x".repeat(MAX_SESSION_HEADER_BYTES as usize + 4096),
+        )
+        .unwrap();
+        let err = open_validated_tail_session(&no_nl_path, &wt, Some("exact-session")).unwrap_err();
+        assert_eq!(
+            err,
+            "open saved Pi session over-no-nl.jsonl: invalid saved Pi session header"
+        );
+    }
+
+    #[test]
+    fn oversized_session_body_lines_are_skipped_in_tail_and_activity_tracker() {
+        let tmp = TempDir::new().unwrap();
+        let wt = tmp.path().join("wt");
+        fs::create_dir(&wt).unwrap();
+
+        let huge_record = record_line("assistant", &"z".repeat(MAX_SESSION_LINE_BYTES + 1024));
+        assert!(huge_record.len() > MAX_SESSION_LINE_BYTES);
+        let after_record = record_line("assistant", "AFTER_HUGE");
+        let bad_record = "not json\n";
+        let body = format!("{huge_record}{after_record}{bad_record}");
+        let path = write_session_file(&tmp, "huge-body.jsonl", &wt, body.as_bytes());
+
+        // tail_session_file skips the oversized line with a diagnostic, keeps line numbering,
+        // and continues rendering subsequent records.
+        let (file, identity) =
+            open_validated_tail_session(&path, &wt, Some("exact-session")).unwrap();
+        let mut out = Vec::new();
+        let mut diag = Vec::new();
+        tail_session_file(
+            file,
+            identity,
+            &path,
+            &wt,
+            Some("exact-session"),
+            &mut out,
+            &mut diag,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        let out_s = String::from_utf8(out).unwrap();
+        let diag_s = String::from_utf8(diag).unwrap();
+        assert!(out_s.contains("AFTER_HUGE"), "out={out_s:?}");
+        assert!(!out_s.contains("zzzzzz"), "out={out_s:?}");
+        assert_eq!(
+            diag_s,
+            "tasks tail: skipping oversized session record at line 2\n\
+             tasks tail: skipping malformed session record at line 4\n"
+        );
+
+        // ActivityTracker skips an oversized line split across multiple polls and still
+        // tracks subsequent valid records.
+        let tracker_path = tmp.path().join("huge-tracker.jsonl");
+        fs::write(
+            &tracker_path,
+            format!(
+                "{{\"type\":\"session\",\"id\":\"s1\",\"cwd\":{}}}\n",
+                serde_json::to_string(&wt.to_string_lossy()).unwrap()
+            ),
+        )
+        .unwrap();
+        let mut tracker =
+            ActivityTracker::new(File::open(&tracker_path).unwrap(), tracker_path.clone()).unwrap();
+        assert_eq!(
+            tracker.poll(100).unwrap().unwrap().description,
+            "Starting session..."
+        );
+
+        // Append first chunk of oversized record (already > MAX_SESSION_LINE_BYTES, no '\n' yet).
+        let split_at = MAX_SESSION_LINE_BYTES + 512;
+        {
+            let mut w = fs::OpenOptions::new()
+                .append(true)
+                .open(&tracker_path)
+                .unwrap();
+            w.write_all(&huge_record.as_bytes()[..split_at]).unwrap();
+        }
+        assert_eq!(
+            tracker.poll(101).unwrap().unwrap().description,
+            "Starting session..."
+        );
+
+        // Complete the oversized line and append a valid thinking_level_change record.
+        {
+            let mut w = fs::OpenOptions::new()
+                .append(true)
+                .open(&tracker_path)
+                .unwrap();
+            w.write_all(&huge_record.as_bytes()[split_at..]).unwrap();
+            w.write_all(br#"{"type":"thinking_level_change","thinkingLevel":"high"}"#)
+                .unwrap();
+            w.write_all(b"\n").unwrap();
+        }
+        assert_eq!(
+            tracker.poll(102).unwrap().unwrap().description,
+            "Set thinking level to high."
+        );
     }
 }

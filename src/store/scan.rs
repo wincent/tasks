@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +8,7 @@ use gix::objs::TreeRefIter;
 
 use crate::history::{TreeEntry, tree_ticket_entries};
 use crate::inspect::{tree_at, tree_at_optional};
-use crate::safe_fs::{SafeFsError, open_regular_file};
+use crate::safe_fs::{SafeFsError, read_regular_file};
 
 use super::{
     ARCHIVE_DIR, ARTIFACT_STORAGE, Task, TaskHistory, TaskStore, archive_bucket,
@@ -308,16 +307,11 @@ impl<'a> TaskStore<'a> {
     fn read_task_entry(&self, entry: &TaskEntry, committed: bool) -> Result<Vec<u8>, String> {
         let data = if !committed {
             let full = self.worktree_path.join(&entry.name);
-            let (mut file, _) = open_regular_file(&full, true).map_err(|e| match e {
+            let (buf, _) = read_regular_file(&full, true).map_err(|e| match e {
                 SafeFsError::NotFound => "task disappeared while reading".to_string(),
                 SafeFsError::NotRegularFile => "task must be a regular file".to_string(),
-                SafeFsError::TooLarge(limit) => {
-                    format!("file exceeds maximum size of {limit} bytes")
-                }
-                SafeFsError::Io(io_err) => io_err.to_string(),
+                other => other.to_string(),
             })?;
-            let mut buf = Vec::new();
-            file.read_to_end(&mut buf).map_err(|e| e.to_string())?;
             buf
         } else {
             let Some(ref tree) = entry.tree else {
