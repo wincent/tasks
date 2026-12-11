@@ -1243,7 +1243,7 @@ fn post_open_work_dir_identity_verification_catches_swap_race() {
         "expected post-open work_dir swap detection for separate-git-dir checkout, got: {err}"
     );
 
-    // 3. Bare-in-.git container root (where `repo.workdir()` is `None` due to `core.bare = true`):
+    // 3. Bare repository + worktrees layout root (where `repo.workdir()` is `None` due to `core.bare = true`):
     //    swapping the container directory while preserving the same symlinked `.git` target
     //    must still fail post-open `work_dir` identity verification.
     let shared_bare = tmp.path().join("shared-bare.git");
@@ -1272,7 +1272,7 @@ fn post_open_work_dir_identity_verification_catches_swap_race() {
     .unwrap_err();
     assert!(
         err.contains("changed during discovery"),
-        "expected post-open work_dir swap detection for bare-in-.git container, got: {err}"
+        "expected post-open work_dir swap detection for bare repository + worktrees layout, got: {err}"
     );
 }
 

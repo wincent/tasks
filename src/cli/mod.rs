@@ -491,12 +491,12 @@ fn open_repo(ctx: &CliContext<'_>) -> Result<OpenedRepository, String> {
     open_fail_closed(&ctx.cwd, &ctx.env, &OpenHooks::default())
 }
 
-/// Return `true` when `opened` was discovered from the container root (or a
-/// non-worktree subdirectory) of a bare-in-`.git` worktree layout: a bare
-/// `<container>/.git` (`core.bare = true`, `git_dir == common_dir`) where
-/// `opened.work_dir` is `Some(<container>)`, matching the `.git` exemption
+/// Return `true` when `opened` was discovered from the project root (or a
+/// non-worktree subdirectory) of a bare repository + worktrees layout: a bare
+/// `<root>/.git` (`core.bare = true`, `git_dir == common_dir`) where
+/// `opened.work_dir` is `Some(<root>)`, matching the `.git` exemption
 /// in `is_implicit_git_directory` (`src/discovery.rs`).
-fn is_bare_in_dot_git_container(opened: &OpenedRepository) -> bool {
+fn is_bare_repo_worktrees_root(opened: &OpenedRepository) -> bool {
     opened.git_dir == opened.common_dir
         && opened.repo.is_bare()
         && opened.common_dir.file_name() == Some(OsStr::new(".git"))
@@ -507,22 +507,21 @@ fn is_bare_in_dot_git_container(opened: &OpenedRepository) -> bool {
 }
 
 /// Require that a mutating or launching task command runs from either a normal
-/// or linked worktree or a bare-in-`.git` container root.
+/// or linked worktree or the project root of a bare repository + worktrees layout.
 ///
 /// Rejects traditional bare repositories (such as `repos/example.git/`, where
 /// `opened.work_dir.is_none()` and `common_dir.parent()` would point outside
 /// the repository), invocations from inside a `.git` directory itself
 /// (`opened.work_dir.is_none()`), and bare repositories reached via a `.git`
 /// gitlink outside the container.
-fn require_worktree_or_bare_container(opened: &OpenedRepository) -> Result<(), CommandError> {
+fn require_worktree_or_project_root(opened: &OpenedRepository) -> Result<(), CommandError> {
     if opened.work_dir.is_none()
         || (opened.git_dir == opened.common_dir
             && opened.repo.is_bare()
-            && !is_bare_in_dot_git_container(opened))
+            && !is_bare_repo_worktrees_root(opened))
     {
         return Err(CommandError::Message(
-            "run task commands from an implementation worktree or bare-in-.git repository root"
-                .to_string(),
+            "run task commands from a worktree or project root".to_string(),
         ));
     }
     Ok(())
@@ -973,7 +972,7 @@ fn cmd_bare_recent(ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
 
 fn cmd_init(ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
     let opened = open_repo(ctx)?;
-    require_worktree_or_bare_container(&opened)?;
+    require_worktree_or_project_root(&opened)?;
     let wt_path = TaskStore::ensure_checkout(&opened, &ctx.env)?;
     let disp = wt_path.display().to_string();
     writeln!(ctx.stdout, "{}", ctx.stdout_presentation().inline(&disp)).map_err(io_err)?;
@@ -1198,7 +1197,7 @@ fn cmd_create(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), Command
     }
 
     let opened = open_repo(ctx)?;
-    require_worktree_or_bare_container(&opened)?;
+    require_worktree_or_project_root(&opened)?;
     if let Some(topic) = args.value("--topic") {
         let store = TaskStore::open(&opened, &ctx.env)?;
         validate_destination_name(
@@ -1278,7 +1277,7 @@ fn cmd_note(
 ) -> Result<(), CommandError> {
     let body_input = read_body_input(&ctx.cwd, args, ctx.stdin.as_deref_mut())?;
     let opened = open_repo(ctx)?;
-    require_worktree_or_bare_container(&opened)?;
+    require_worktree_or_project_root(&opened)?;
     let _ = branch_signatures(&opened, &ctx.env, BRANCH, &ctx.sig_env)?;
     let state_dir = repo_state_dir(&opened.common_dir);
 
@@ -1440,7 +1439,7 @@ fn cmd_edit_non_interactive(
     }
 
     let opened = open_repo(ctx)?;
-    require_worktree_or_bare_container(&opened)?;
+    require_worktree_or_project_root(&opened)?;
     let _ = branch_signatures(&opened, &ctx.env, BRANCH, &ctx.sig_env)?;
     let mut store = TaskStore::open(&opened, &ctx.env)?;
     let nums = resolve_task_numbers(args, &store.config.prefix)?;
@@ -1539,7 +1538,7 @@ fn cmd_edit_non_interactive(
 
 fn cmd_edit_interactive(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
     let opened = open_repo(ctx)?;
-    require_worktree_or_bare_container(&opened)?;
+    require_worktree_or_project_root(&opened)?;
     let _ = branch_signatures(&opened, &ctx.env, BRANCH, &ctx.sig_env)?;
     let store = TaskStore::open(&opened, &ctx.env)?;
     let nums = resolve_task_numbers(args, &store.config.prefix)?;
@@ -1824,7 +1823,7 @@ fn cmd_archive(
             if !confirm_archive(ctx.stdout, ctx.stdin.as_deref_mut(), "these tasks")? {
                 return Ok(());
             }
-            require_worktree_or_bare_container(&opened)?;
+            require_worktree_or_project_root(&opened)?;
             let query_nums: Vec<usize> = selected.iter().map(|t| t.number).collect();
             let _locks = acquire_task_locks(&state_dir, &store.config.prefix, &query_nums)?;
             let moved = store.archive_planned_tasks(&plan, &ctx.sig_env)?;
@@ -1839,7 +1838,7 @@ fn cmd_archive(
             if archive { "archive" } else { "unarchive" }
         )));
     }
-    require_worktree_or_bare_container(&opened)?;
+    require_worktree_or_project_root(&opened)?;
 
     // Explicit numbers normally skip confirmation. Do not let a typo-corrected
     // spelling take that shortcut (matches Go `internal/cli/command_archive.go`).
@@ -1926,7 +1925,7 @@ fn cmd_store(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandE
         );
     }
 
-    require_worktree_or_bare_container(&opened)?;
+    require_worktree_or_project_root(&opened)?;
     let _ = branch_signatures(&opened, &ctx.env, BRANCH, &ctx.sig_env)?;
     let task = store.read_working(n)?;
     let existing = store.artifacts(&task)?;
@@ -2284,7 +2283,7 @@ fn cmd_tail(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandEr
 
 fn cmd_merge(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
     let opened = open_repo(ctx)?;
-    require_worktree_or_bare_container(&opened)?;
+    require_worktree_or_project_root(&opened)?;
     let mut store = TaskStore::open(&opened, &ctx.env)?;
     let nums = resolve_task_numbers(args, &store.config.prefix)?;
     let n = if let Some(&num) = nums.first() {
@@ -2332,7 +2331,7 @@ fn cmd_pi_or_run(
     let background = args.flag("--background");
     let custom_wt = resolve_worktree_arg(args, &ctx.cwd);
     let opened = open_repo(ctx)?;
-    require_worktree_or_bare_container(&opened)?;
+    require_worktree_or_project_root(&opened)?;
     let mut store = TaskStore::open(&opened, &ctx.env)?;
     let numbers = resolve_task_numbers(args, &store.config.prefix)?;
     if interactive && (!ctx.stdin_is_tty || !ctx.stdout_is_tty) {
@@ -2453,7 +2452,7 @@ fn cmd_go(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
     let user_cfg = load_user_config(ctx.xdg_config_home.as_deref(), ctx.env.home.as_deref())?;
     let terminal_status = resolve_terminal_status(&user_cfg, ctx)?;
     let opened = open_repo(ctx)?;
-    require_worktree_or_bare_container(&opened)?;
+    require_worktree_or_project_root(&opened)?;
     let mut store = TaskStore::open(&opened, &ctx.env)?;
     if let Some(topic) = args.value("--topic") {
         validate_destination_name(
@@ -2567,7 +2566,7 @@ fn cmd_run_detached(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), C
         Ok(o) => o,
         Err(e) => return Err(report_early(&mut reporter, CommandError::Message(e))),
     };
-    if let Err(e) = require_worktree_or_bare_container(&opened) {
+    if let Err(e) = require_worktree_or_project_root(&opened) {
         return Err(report_early(&mut reporter, e));
     }
     let mut store = match TaskStore::open(&opened, &ctx.env) {
@@ -2604,7 +2603,7 @@ fn cmd_cleanup(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), Comman
     let opened = open_repo(ctx)?;
     let apply = args.flag("--apply");
     if apply {
-        require_worktree_or_bare_container(&opened)?;
+        require_worktree_or_project_root(&opened)?;
     }
     let config = TaskStore::load_config(&opened).map_err(CommandError::Message)?;
     let nums = resolve_task_numbers(args, &config.prefix)?;

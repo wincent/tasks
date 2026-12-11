@@ -945,7 +945,7 @@ fn bare_repo_rejects_all_mutating_store_commands_and_allows_reads() {
         let (code, _, err) = invoke_cli(&bare, &home, cmd);
         assert_eq!(code, 1, "bare repo must reject `{cmd:?}`");
         assert!(
-            err.contains("run task commands from an implementation worktree"),
+            err.contains("run task commands from a worktree or project root"),
             "unexpected error for `{cmd:?}`: {err}"
         );
     }
@@ -962,7 +962,7 @@ fn bare_repo_rejects_all_mutating_store_commands_and_allows_reads() {
     );
     assert_eq!(code, 1, "confirmed bare archive --query must fail");
     assert!(
-        err.contains("run task commands from an implementation worktree"),
+        err.contains("run task commands from a worktree or project root"),
         "got: {err}"
     );
     assert!(
@@ -986,7 +986,7 @@ fn bare_repo_rejects_all_mutating_store_commands_and_allows_reads() {
     let (code, _, err) = invoke_cli(&gitlink_bare, &home, &["create", "Blocked", "--body", "b"]);
     assert_eq!(code, 1, "gitlink to bare.git must fail");
     assert!(
-        err.contains("run task commands from an implementation worktree"),
+        err.contains("run task commands from a worktree or project root"),
         "got: {err}"
     );
 
@@ -1007,7 +1007,7 @@ fn bare_repo_rejects_all_mutating_store_commands_and_allows_reads() {
     let (code, _, err) = invoke_cli(&gitlink_other, &home, &["create", "Blocked", "--body", "b"]);
     assert_eq!(code, 1, "gitlink to foreign bare .git must fail");
     assert!(
-        err.contains("run task commands from an implementation worktree"),
+        err.contains("run task commands from a worktree or project root"),
         "got: {err}"
     );
 
@@ -1045,7 +1045,7 @@ fn bare_repo_rejects_all_mutating_store_commands_and_allows_reads() {
         let (code, _, err) = invoke_cli(&normal_dot_git, &normal_home, cmd);
         assert_eq!(code, 1, "normal .git/ must reject `{cmd:?}`");
         assert!(
-            err.contains("run task commands from an implementation worktree"),
+            err.contains("run task commands from a worktree or project root"),
             "unexpected error for `{cmd:?}` inside .git/: {err}"
         );
     }
@@ -1169,18 +1169,18 @@ fn prospective_mutating_commands_bootstrap_tasks_checkout_so_piped_paths_exist()
     }
 }
 
-struct BareInDotGitLayout {
+struct BareRepoWorktreesLayout {
     home: PathBuf,
     container: PathBuf,
     bare_git: PathBuf,
     main_wt: PathBuf,
 }
 
-fn init_bare_in_dot_git_layout(tmp: &TempDir) -> BareInDotGitLayout {
+fn init_bare_repo_worktrees_layout(tmp: &TempDir) -> BareRepoWorktreesLayout {
     let home = tmp.path().join("home");
     fs::create_dir_all(&home).unwrap();
 
-    // Set up a bare-in-.git container layout:
+    // Set up a bare repository + worktrees layout:
     //   <container>/.git      (bare repo, core.bare = true)
     //   <container>/main      (linked implementation worktree)
     let container = tmp.path().join("bare-container");
@@ -1224,7 +1224,7 @@ fn init_bare_in_dot_git_layout(tmp: &TempDir) -> BareInDotGitLayout {
     )
     .unwrap();
 
-    BareInDotGitLayout {
+    BareRepoWorktreesLayout {
         home,
         container,
         bare_git,
@@ -1232,20 +1232,26 @@ fn init_bare_in_dot_git_layout(tmp: &TempDir) -> BareInDotGitLayout {
     }
 }
 
-fn init_bare_in_dot_git_with_checkout(tmp: &TempDir) -> BareInDotGitLayout {
-    let layout = init_bare_in_dot_git_layout(tmp);
+fn init_bare_repo_worktrees_with_checkout(tmp: &TempDir) -> BareRepoWorktreesLayout {
+    let layout = init_bare_repo_worktrees_layout(tmp);
     let (code, _, err) = invoke_cli(&layout.container, &layout.home, &["init"]);
-    assert_eq!(code, 0, "init from bare-in-.git root failed: {err}");
+    assert_eq!(
+        code, 0,
+        "init from bare repository + worktrees root failed: {err}"
+    );
     layout
 }
 
 #[test]
-fn bare_in_dot_git_root_init_materializes_tasks_and_exclude() {
+fn bare_repo_worktrees_root_init_materializes_tasks_and_exclude() {
     let tmp = TempDir::new().unwrap();
-    let layout = init_bare_in_dot_git_layout(&tmp);
+    let layout = init_bare_repo_worktrees_layout(&tmp);
 
     let (code, out, err) = invoke_cli(&layout.container, &layout.home, &["init"]);
-    assert_eq!(code, 0, "init from bare-in-.git root failed: {err}");
+    assert_eq!(
+        code, 0,
+        "init from bare repository + worktrees root failed: {err}"
+    );
     let tasks_dir = layout.container.join("tasks");
     assert!(
         tasks_dir.is_dir(),
@@ -1265,16 +1271,19 @@ fn bare_in_dot_git_root_init_materializes_tasks_and_exclude() {
 }
 
 #[test]
-fn bare_in_dot_git_root_allows_task_lifecycle_and_store_commands() {
+fn bare_repo_worktrees_root_allows_task_lifecycle_and_store_commands() {
     let tmp = TempDir::new().unwrap();
-    let layout = init_bare_in_dot_git_with_checkout(&tmp);
+    let layout = init_bare_repo_worktrees_with_checkout(&tmp);
 
     let (code, out, err) = invoke_cli(
         &layout.container,
         &layout.home,
         &["create", "Task one", "--body", "Body 1"],
     );
-    assert_eq!(code, 0, "create from bare-in-.git root failed: {err}");
+    assert_eq!(
+        code, 0,
+        "create from bare repository + worktrees root failed: {err}"
+    );
     assert!(Path::new(out.trim()).is_file(), "got: {out}");
 
     let (code, out, err) = invoke_cli(
@@ -1282,7 +1291,10 @@ fn bare_in_dot_git_root_allows_task_lifecycle_and_store_commands() {
         &layout.home,
         &["comment", "1", "--body", "Comment from container root"],
     );
-    assert_eq!(code, 0, "comment from bare-in-.git root failed: {err}");
+    assert_eq!(
+        code, 0,
+        "comment from bare repository + worktrees root failed: {err}"
+    );
     assert!(Path::new(out.trim()).is_file(), "got: {out}");
 
     let (code, out, err) = invoke_cli(
@@ -1290,7 +1302,10 @@ fn bare_in_dot_git_root_allows_task_lifecycle_and_store_commands() {
         &layout.home,
         &["edit", "1", "--title", "Task one renamed"],
     );
-    assert_eq!(code, 0, "edit from bare-in-.git root failed: {err}");
+    assert_eq!(
+        code, 0,
+        "edit from bare repository + worktrees root failed: {err}"
+    );
     assert!(out.contains("BARE-1 Task one renamed.md"), "got: {out}");
     assert!(Path::new(out.trim()).is_file(), "got: {out}");
 
@@ -1305,7 +1320,7 @@ fn bare_in_dot_git_root_allows_task_lifecycle_and_store_commands() {
     );
     assert_eq!(
         code, 0,
-        "write-mode store from bare-in-.git root failed: {err}"
+        "write-mode store from bare repository + worktrees root failed: {err}"
     );
     assert_eq!(
         out.trim(),
@@ -1317,7 +1332,7 @@ fn bare_in_dot_git_root_allows_task_lifecycle_and_store_commands() {
     let (code, out, err) = invoke_cli(&layout.container, &layout.home, &["store", "1"]);
     assert_eq!(
         code, 0,
-        "read-only store from bare-in-.git root failed: {err}"
+        "read-only store from bare repository + worktrees root failed: {err}"
     );
     assert_eq!(out.trim(), "tasks/storage/BARE-1/evidence.txt");
 
@@ -1326,18 +1341,27 @@ fn bare_in_dot_git_root_allows_task_lifecycle_and_store_commands() {
         &layout.home,
         &["close", "1", "--body", "Closing note"],
     );
-    assert_eq!(code, 0, "close from bare-in-.git root failed: {err}");
+    assert_eq!(
+        code, 0,
+        "close from bare repository + worktrees root failed: {err}"
+    );
     assert!(Path::new(out.trim()).is_file(), "got: {out}");
 
     let (code, out, err) = invoke_cli(&layout.container, &layout.home, &["archive", "1"]);
-    assert_eq!(code, 0, "archive from bare-in-.git root failed: {err}");
+    assert_eq!(
+        code, 0,
+        "archive from bare repository + worktrees root failed: {err}"
+    );
     assert!(
         out.contains("archive/0/BARE-1 Task one renamed.md"),
         "got: {out}"
     );
 
     let (code, out, err) = invoke_cli(&layout.container, &layout.home, &["unarchive", "1"]);
-    assert_eq!(code, 0, "unarchive from bare-in-.git root failed: {err}");
+    assert_eq!(
+        code, 0,
+        "unarchive from bare repository + worktrees root failed: {err}"
+    );
     assert!(out.contains("BARE-1 Task one renamed.md"), "got: {out}");
 
     let (code, out, err) = invoke_cli_with(
@@ -1351,15 +1375,15 @@ fn bare_in_dot_git_root_allows_task_lifecycle_and_store_commands() {
     );
     assert_eq!(
         code, 0,
-        "archive --query from bare-in-.git root failed: {err}"
+        "archive --query from bare repository + worktrees root failed: {err}"
     );
     assert!(out.contains("Archived 1 task(s)."), "got: {out}");
 }
 
 #[test]
-fn bare_in_dot_git_root_merge_requires_number_and_cleanup_applies() {
+fn bare_repo_worktrees_root_merge_requires_number_and_cleanup_applies() {
     let tmp = TempDir::new().unwrap();
-    let layout = init_bare_in_dot_git_with_checkout(&tmp);
+    let layout = init_bare_repo_worktrees_with_checkout(&tmp);
 
     let (code, _, err) = invoke_cli(
         &layout.container,
@@ -1401,7 +1425,10 @@ fn bare_in_dot_git_root_merge_requires_number_and_cleanup_applies() {
     fs::write(layout.bare_git.join("HEAD"), &saved_bare_head).unwrap();
 
     let (code, out, err) = invoke_cli(&layout.container, &layout.home, &["merge", "1"]);
-    assert_eq!(code, 0, "merge 1 from bare-in-.git root failed: {err}");
+    assert_eq!(
+        code, 0,
+        "merge 1 from bare repository + worktrees root failed: {err}"
+    );
     assert!(
         out.contains("BARE-1 (Merge from container) merged into local main."),
         "got: {out}"
@@ -1418,15 +1445,15 @@ fn bare_in_dot_git_root_merge_requires_number_and_cleanup_applies() {
     let (code, out, err) = invoke_cli(&layout.container, &layout.home, &["cleanup", "--apply"]);
     assert_eq!(
         code, 0,
-        "cleanup --apply from bare-in-.git root failed: {err}"
+        "cleanup --apply from bare repository + worktrees root failed: {err}"
     );
     assert!(out.contains("Removed branch task/bare-1"), "got: {out}");
 }
 
 #[test]
-fn bare_in_dot_git_root_isolates_worktree_config_under_explicit_safe_bare_repository() {
+fn bare_repo_worktrees_root_isolates_worktree_config_under_explicit_safe_bare_repository() {
     let tmp = TempDir::new().unwrap();
-    let layout = init_bare_in_dot_git_with_checkout(&tmp);
+    let layout = init_bare_repo_worktrees_with_checkout(&tmp);
 
     run_git(
         &layout.bare_git,
@@ -1497,9 +1524,9 @@ fn bare_in_dot_git_root_isolates_worktree_config_under_explicit_safe_bare_reposi
 }
 
 #[test]
-fn bare_in_dot_git_root_commit_signing_runs_in_container_cwd() {
+fn bare_repo_worktrees_root_commit_signing_runs_in_container_cwd() {
     let tmp = TempDir::new().unwrap();
-    let layout = init_bare_in_dot_git_with_checkout(&tmp);
+    let layout = init_bare_repo_worktrees_with_checkout(&tmp);
 
     let pwd_record = tmp.path().join("signer-pwd.txt");
     let fake_gpg = tmp.path().join("fake-gpg.sh");
@@ -1522,7 +1549,7 @@ fn bare_in_dot_git_root_commit_signing_runs_in_container_cwd() {
     );
     assert_eq!(
         code, 0,
-        "signed create from bare-in-.git root failed: {err}"
+        "signed create from bare repository + worktrees root failed: {err}"
     );
     assert_eq!(
         PathBuf::from(fs::read_to_string(&pwd_record).unwrap().trim()),
@@ -1537,9 +1564,9 @@ fn bare_in_dot_git_root_commit_signing_runs_in_container_cwd() {
 }
 
 #[test]
-fn bare_in_dot_git_dot_git_dir_and_subdirs_reject_mutating_commands_and_allow_reads() {
+fn bare_repo_worktrees_dot_git_dir_and_subdirs_reject_mutating_commands_and_allow_reads() {
     let tmp = TempDir::new().unwrap();
-    let layout = init_bare_in_dot_git_with_checkout(&tmp);
+    let layout = init_bare_repo_worktrees_with_checkout(&tmp);
 
     let artifact = tmp.path().join("evidence.txt");
     fs::write(&artifact, b"data\n").unwrap();
@@ -1597,7 +1624,7 @@ fn bare_in_dot_git_dot_git_dir_and_subdirs_reject_mutating_commands_and_allow_re
             "mutating command {args:?} from inside .git/ must exit 1, stderr: {err}"
         );
         assert!(
-            err.contains("run task commands from an implementation worktree"),
+            err.contains("run task commands from a worktree or project root"),
             "mutating command {args:?} expected worktree/container guard error, got: {err}"
         );
     }
@@ -1622,7 +1649,7 @@ fn bare_in_dot_git_dot_git_dir_and_subdirs_reject_mutating_commands_and_allow_re
     );
     assert_eq!(code, 1, "create inside .git/objects must exit 1");
     assert!(
-        err.contains("run task commands from an implementation worktree"),
+        err.contains("run task commands from a worktree or project root"),
         "got: {err}"
     );
     assert_eq!(

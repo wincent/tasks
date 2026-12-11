@@ -1149,7 +1149,7 @@ impl BareContainerFixture {
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(&cap_dir).unwrap();
 
-        // Set up bare-in-.git container:
+        // Set up bare repository + worktrees layout:
         //   <container>/.git      (bare repo, core.bare = true)
         //   <container>/main      (linked implementation worktree)
         let container = tmp.path().join("bare-container");
@@ -1256,7 +1256,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
 }
 
 #[test]
-fn tasks_go_foreground_from_bare_in_dot_git_container_root() {
+fn tasks_go_foreground_from_bare_repo_worktrees_root() {
     let fx = BareContainerFixture::new();
     let canon_container = fs::canonicalize(&fx.container).unwrap();
 
@@ -1290,7 +1290,7 @@ fn tasks_go_foreground_from_bare_in_dot_git_container_root() {
 }
 
 #[test]
-fn tasks_go_background_from_bare_in_dot_git_container_root() {
+fn tasks_go_background_from_bare_repo_worktrees_root() {
     let fx = BareContainerFixture::new();
     let mut guard = ProcessGroupGuard::new();
 
@@ -1315,7 +1315,7 @@ fn tasks_go_background_from_bare_in_dot_git_container_root() {
 }
 
 #[test]
-fn tasks_run_from_bare_in_dot_git_container_root() {
+fn tasks_run_from_bare_repo_worktrees_root() {
     let fx = BareContainerFixture::new();
 
     let (code, _, err) = fx.run_in(
@@ -1342,7 +1342,7 @@ fn tasks_go_from_inside_bare_dot_git_fails_closed() {
     let (code, _, err) = fx.run_in(&fx.bare_git, &["go", "Blocked inside dot git"]);
     assert_eq!(code, 1, "tasks go inside .git/ must fail");
     assert!(
-        err.contains("run task commands from an implementation worktree"),
+        err.contains("run task commands from a worktree or project root"),
         "got: {err}"
     );
     let d_env = clean_env(&fx.home);

@@ -1816,7 +1816,7 @@ printf -- '-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n-----END PGP SIGNATURE----
 }
 
 #[test]
-fn merge_task_bare_in_dot_git_layout_syncs_linked_dest_worktree() {
+fn merge_task_bare_repo_worktrees_layout_syncs_linked_dest_worktree() {
     let tmp = TempDir::new().unwrap();
     let container = tmp.path().join("container");
     let bare_git = container.join(".git");
@@ -1856,7 +1856,7 @@ fn merge_task_bare_in_dot_git_layout_syncs_linked_dest_worktree() {
     run_git(&wt_b1, &["add", "bare-sync.txt"]);
     run_git(&wt_b1, &["commit", "-m", "add bare-sync"]);
 
-    // Merge from `wt_b1` (NOT `main_wt`) in bare-in-.git layout.
+    // Merge from `wt_b1` (NOT `main_wt`) in a bare repository + worktrees layout.
     {
         let opened = open_fail_closed(&wt_b1, &env, &OpenHooks::default()).unwrap();
         let mut store = TaskStore::open(&opened, &env).unwrap();

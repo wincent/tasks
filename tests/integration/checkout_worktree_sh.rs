@@ -24,7 +24,7 @@ use tasks::terminal::Presentation;
 use tempfile::TempDir;
 
 #[test]
-fn primary_checkout_detection_and_bare_in_dot_git() {
+fn primary_checkout_detection_and_bare_repo_worktrees_layout() {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo(&tmp, "EX");
     create_task(&repo_dir, &home, "Primary task", "Task body");
@@ -105,7 +105,7 @@ fn primary_checkout_detection_and_bare_in_dot_git() {
         "commit from primary checkout must be merged into main: {main_tree}"
     );
 
-    // 5. Bare-in-.git layout ignores bare HEAD even when bare HEAD points to a non-branch ref.
+    // 5. Bare repository + worktrees layout ignores bare HEAD even when bare HEAD points to a non-branch ref.
     let bare_container = tmp.path().join("bare-container");
     fs::create_dir_all(&bare_container).unwrap();
     let bare_git = bare_container.join(".git");
@@ -163,7 +163,7 @@ fn primary_checkout_detection_and_bare_in_dot_git() {
     let (code, out, err) = invoke_cli(&main_wt, &home, &["worktree", "1"]);
     assert_eq!(
         code, 0,
-        "bare-in-.git must ignore bare HEAD when listing checkouts: {err}"
+        "bare repository + worktrees layout must ignore bare HEAD when listing checkouts: {err}"
     );
     assert_eq!(out.trim(), "../task-1");
 }
