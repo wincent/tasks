@@ -1,6 +1,6 @@
 # TASKS-473: Reuse merge_clean_into_index tree OID and skip redundant write_index_tree when no hooks run
 
-Status: active
+Status: merged
 
 ## Description
 
