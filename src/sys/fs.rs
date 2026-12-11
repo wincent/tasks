@@ -58,7 +58,7 @@ pub(crate) fn geteuid() -> u32 {
 }
 
 /// Open an existing subdirectory `name` relative to `dir` with
-/// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+/// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
 pub(crate) fn openat_dir_nofollow(dir: &impl AsFd, name: &CStr) -> io::Result<OwnedFd> {
     // SAFETY: `dir` is a live borrowed directory fd and `name` is a valid
     // NUL-terminated `CStr`.
@@ -66,7 +66,11 @@ pub(crate) fn openat_dir_nofollow(dir: &impl AsFd, name: &CStr) -> io::Result<Ow
         libc::openat(
             dir.as_fd().as_raw_fd(),
             name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY
+                | libc::O_DIRECTORY
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC,
         )
     };
     if fd < 0 {
