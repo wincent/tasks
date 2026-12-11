@@ -1,6 +1,6 @@
 # TASKS-483: Normalize standalone-flag backticks and document status/st partial-output exit-1 contract in --help
 
-Status: active
+Status: merged
 
 ## Description
 
