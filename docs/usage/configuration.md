@@ -14,7 +14,7 @@ task_branch_prefix: task/ # optional; defaults to task/
 
 - `prefix` (required): the task ID prefix, such as `DEMO` for `DEMO-1`. Use uppercase ASCII letters and digits, starting with a letter, without the dash. If the project already has tasks, keep its existing prefix.
 - `default_target_branch` (optional, defaults to `main`): the local implementation branch used when a task has no `Topic:` header. Set it to another branch (for example, `master`) if needed.
-- `task_branch_prefix` (optional, defaults to `task/`): the prefix for task branches. Values not ending with `/` or `-` get a trailing `/` (for example, `alice` becomes `alice/`, `alice-` stays `alice-`, and `team/alice` becomes `team/alice/`), preserving configured case while lowercasing the task prefix (for example, `Alice/demo-1`). Empty values (`""`), `refs/` prefixes and `tasks`/`tasks/...` (case-insensitively; `tasks-` is allowed), invalid Git branch names, and conflicts with `default_target_branch` are rejected. Destination branches (`Topic:` and `default_target_branch`) are checked case-insensitively: when `task_branch_prefix` is omitted or normalizes case-insensitively to `task/`, `task` and `task/...` are reserved; custom prefixes allow sibling branches such as `alice/my-feature` and reserve only matching task branches (`alice/demo-1`, `alice/demo-1-...`) and branch-path conflicts (`alice`, `alice/demo-1/...`). Only branches under the configured prefix are matched; changing `task_branch_prefix` does not fall back to earlier `task/` branches.
+- `task_branch_prefix` (optional, defaults to `task/`): the prefix for task branches. Values not ending with `/` or `-` get a trailing `/` (for example, `alice` becomes `alice/`, `alice-` stays `alice-`).
 
 ## User configuration
 
