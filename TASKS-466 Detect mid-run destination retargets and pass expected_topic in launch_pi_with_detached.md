@@ -1,6 +1,6 @@
 # TASKS-466: Detect mid-run destination retargets and pass expected_topic in launch_pi_with_detached
 
-Status: open
+Status: active
 
 ## Description
 
