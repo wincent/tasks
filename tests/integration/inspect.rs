@@ -88,8 +88,31 @@ fn inspect_validates_literal_path_readability_and_emits_wt_unreadable() {
         err_noexec.contains("inspect worktree directories"),
         "got: {err_noexec}"
     );
+    let err_noexec_dir = status_and_index_audit(&opened, true, Some(&["noexec"])).unwrap_err();
+    assert!(
+        err_noexec_dir.contains("inspect worktree directories"),
+        "got: {err_noexec_dir}"
+    );
     perms.restore_now(&noexec);
     fs::remove_dir_all(&noexec).unwrap();
+
+    // Symlinked directory pointing to an unreadable directory outside the worktree
+    // must never be followed during scoped or full directory readability checks.
+    let outside_locked = tmp.path().join("outside-locked");
+    fs::create_dir(&outside_locked).unwrap();
+    perms.set_mode(&outside_locked, 0o000, 0o755);
+    let link_to_locked = repo_dir.join("link-to-locked");
+    symlink(&outside_locked, &link_to_locked).unwrap();
+    let (scoped_link_child, _) =
+        status_and_index_audit(&opened, true, Some(&["link-to-locked/inside"])).unwrap();
+    assert!(scoped_link_child.is_empty(), "got: {scoped_link_child:?}");
+    let (scoped_link_self, _) =
+        status_and_index_audit(&opened, true, Some(&["link-to-locked"])).unwrap();
+    assert_eq!(scoped_link_self.len(), 1, "got: {scoped_link_self:?}");
+    assert_eq!(scoped_link_self[0].path, "link-to-locked");
+    fs::remove_file(&link_to_locked).unwrap();
+    perms.restore_now(&outside_locked);
+    fs::remove_dir(&outside_locked).unwrap();
 
     // 3. Ignored unreadable parent is skipped only when include_ignored=false & untracked.
     fs::create_dir_all(opened.common_dir.join("info")).unwrap();

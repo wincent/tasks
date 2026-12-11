@@ -1,5 +1,8 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs;
+use std::io;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -15,6 +18,7 @@ use crate::discovery::{
 };
 use crate::history::TreeEntry;
 use crate::safe_fs::{FileIdentity, SafeFsError, open_regular_file};
+use crate::sys::{self, EntryKind};
 use crate::transactions::validate_index_format_file;
 use crate::worktrees::{configured_external_filters, list_worktrees};
 
@@ -472,6 +476,7 @@ pub fn check_readable_directories(
         .work_dir
         .as_deref()
         .ok_or_else(|| "inspect worktree directories: bare repository".to_string())?;
+    let root_fd = open_dir_checked(workdir, false)?;
     let tracked_dirs = if include_ignored {
         HashSet::new()
     } else {
@@ -488,15 +493,15 @@ pub fn check_readable_directories(
         .detach();
 
     let mut visited = HashSet::new();
-    visit_readable_dir(
-        workdir,
-        Path::new(""),
-        &tracked_dirs,
-        &mut excludes,
-        &opened.repo.objects,
+    let mut walk = ReadableDirWalk {
+        root: workdir,
+        tracked_dirs: &tracked_dirs,
+        excludes: &mut excludes,
+        objects: &opened.repo.objects,
         include_ignored,
-        &mut visited,
-    )
+        visited: &mut visited,
+    };
+    walk.visit(Path::new(""), &root_fd)
 }
 
 /// Fail-closed readability check scoped to `literal_paths`: validates the worktree
@@ -514,7 +519,7 @@ pub fn check_readable_path_directories(
         .work_dir
         .as_deref()
         .ok_or_else(|| "inspect worktree directories: bare repository".to_string())?;
-    open_dir_checked(workdir, false)?;
+    let root_fd = open_dir_checked(workdir, false)?;
 
     let tracked_dirs = if include_ignored {
         HashSet::new()
@@ -531,112 +536,93 @@ pub fn check_readable_path_directories(
         .map_err(|e| format!("load ignore rules: {e}"))?
         .detach();
 
-    let mut checked_ancestors: HashMap<PathBuf, bool> = HashMap::new();
+    // Reuse the currently open verified ancestor FD chain across consecutive
+    // paths with shared prefixes (bounded by directory depth), and remember
+    // missing/non-directory/ignored prefixes without re-statting them.
+    let mut active_ancestors: Vec<(&str, OwnedFd)> = Vec::new();
+    let mut skipped_dirs: HashSet<PathBuf> = HashSet::new();
     let mut visited_subtrees: HashSet<PathBuf> = HashSet::new();
+    let mut walk = ReadableDirWalk {
+        root: workdir,
+        tracked_dirs: &tracked_dirs,
+        excludes: &mut excludes,
+        objects: &opened.repo.objects,
+        include_ignored,
+        visited: &mut visited_subtrees,
+    };
 
-    for &p in literal_paths {
-        let mut skipped = false;
-        let bytes = p.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'/' {
-                let dir_rel = PathBuf::from(&p[..i]);
-                if let Some(&ok) = checked_ancestors.get(&dir_rel) {
-                    if !ok {
-                        skipped = true;
-                        break;
-                    }
-                } else {
-                    let full = workdir.join(&dir_rel);
-                    let meta = match fs::symlink_metadata(&full) {
-                        Ok(m) => m,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            checked_ancestors.insert(dir_rel, false);
-                            skipped = true;
-                            break;
-                        }
-                        Err(e) => {
-                            return Err(format!(
-                                "inspect worktree directories: {}: {e}",
-                                full.display()
-                            ));
-                        }
-                    };
-                    if !meta.file_type().is_dir() {
-                        checked_ancestors.insert(dir_rel, false);
-                        skipped = true;
-                        break;
-                    }
-                    if !include_ignored && !tracked_dirs.contains(&dir_rel) {
-                        let bpath = gix::path::os_str_into_bstr(dir_rel.as_os_str())
-                            .map_err(|e| format!("inspect worktree directories: {e}"))?;
-                        let platform = excludes
-                            .at_path(
-                                bpath,
-                                Some(gix::index::entry::Mode::DIR),
-                                &opened.repo.objects,
-                            )
-                            .map_err(|e| format!("check directory ignore rules: {e}"))?;
-                        if platform.is_excluded() {
-                            checked_ancestors.insert(dir_rel, false);
-                            skipped = true;
-                            break;
-                        }
-                    }
-                    open_dir_checked(&full, true)?;
-                    checked_ancestors.insert(dir_rel, true);
-                }
-            }
-            i += 1;
-        }
-        if skipped {
-            continue;
+    'next_path: for &p in literal_paths {
+        validate_literal_path(p)?;
+        let parts: Vec<&str> = p.split('/').collect();
+        let shared = active_ancestors
+            .iter()
+            .zip(parts.iter())
+            .take_while(|((open_comp, _), part)| open_comp == *part)
+            .count();
+        active_ancestors.truncate(shared);
+
+        let mut cur_rel = PathBuf::new();
+        for &comp in &parts[..shared] {
+            cur_rel.push(comp);
         }
 
-        let target_rel = PathBuf::from(p);
-        let full = workdir.join(&target_rel);
-        let meta = match fs::symlink_metadata(&full) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                return Err(format!(
-                    "inspect worktree directories: {}: {e}",
-                    full.display()
-                ));
+        for &comp in &parts[shared..] {
+            cur_rel.push(comp);
+            if skipped_dirs.contains(&cur_rel) {
+                continue 'next_path;
             }
-        };
-        if !meta.file_type().is_dir() {
-            continue;
-        }
-        if !include_ignored && !tracked_dirs.contains(&target_rel) {
-            let bpath = gix::path::os_str_into_bstr(target_rel.as_os_str())
-                .map_err(|e| format!("inspect worktree directories: {e}"))?;
-            let platform = excludes
-                .at_path(
-                    bpath,
-                    Some(gix::index::entry::Mode::DIR),
-                    &opened.repo.objects,
-                )
-                .map_err(|e| format!("check directory ignore rules: {e}"))?;
-            if platform.is_excluded() {
-                continue;
+            let cur_full = workdir.join(&cur_rel);
+            let c_comp = CString::new(comp.as_bytes()).map_err(|e| {
+                format!("inspect worktree directories: {}: {e}", cur_full.display())
+            })?;
+            let parent_fd = active_ancestors
+                .last()
+                .map_or(root_fd.as_fd(), |(_, fd)| fd.as_fd());
+            let kind = sys::fstatat_nofollow(&parent_fd, &c_comp).map_err(|e| {
+                format!("inspect worktree directories: {}: {e}", cur_full.display())
+            })?;
+            if kind != Some(EntryKind::Dir) {
+                skipped_dirs.insert(cur_rel);
+                continue 'next_path;
             }
+            if walk.is_excluded(&cur_rel)? {
+                skipped_dirs.insert(cur_rel);
+                continue 'next_path;
+            }
+            let dir_fd = openat_dir_checked(&parent_fd, &c_comp, &cur_full)?;
+            active_ancestors.push((comp, dir_fd));
         }
-        visit_readable_dir(
-            workdir,
-            &target_rel,
-            &tracked_dirs,
-            &mut excludes,
-            &opened.repo.objects,
-            include_ignored,
-            &mut visited_subtrees,
-        )?;
+
+        if let Some((_, target_fd)) = active_ancestors.last() {
+            walk.visit(&cur_rel, target_fd)?;
+        }
     }
 
     Ok(())
 }
 
-fn open_dir_checked(path: &Path, no_follow: bool) -> Result<(), String> {
+fn verify_dir_traversable(dir_fd: &impl AsFd, display_path: &Path) -> Result<(), String> {
+    // Check execute (+x) permission directly on the opened directory descriptor
+    // by statting `.` relative to `dir_fd`, avoiding any path-based TOCTOU.
+    match sys::fstatat_nofollow(dir_fd, c".") {
+        Ok(Some(EntryKind::Dir)) => Ok(()),
+        Ok(Some(_)) => Err(format!(
+            "inspect worktree directories: {}: not a directory",
+            display_path.display()
+        )),
+        Ok(None) => Err(format!(
+            "inspect worktree directories: {}: {}",
+            display_path.display(),
+            io::Error::from(io::ErrorKind::NotFound)
+        )),
+        Err(e) => Err(format!(
+            "inspect worktree directories: {}: {e}",
+            display_path.display()
+        )),
+    }
+}
+
+fn open_dir_checked(path: &Path, no_follow: bool) -> Result<OwnedFd, String> {
     let mut flags = libc::O_DIRECTORY | libc::O_NONBLOCK;
     if no_follow {
         flags |= libc::O_NOFOLLOW;
@@ -646,70 +632,94 @@ fn open_dir_checked(path: &Path, no_follow: bool) -> Result<(), String> {
         .custom_flags(flags)
         .open(path)
         .map_err(|err| format!("inspect worktree directories: {}: {err}", path.display()))?;
-    drop(dir);
-    // Check execute (+x) permission by statting `<dir>/.`.
-    fs::symlink_metadata(path.join("."))
-        .map_err(|e| format!("inspect worktree directories: {}: {e}", path.display()))?;
-    Ok(())
+    let dir_fd = OwnedFd::from(dir);
+    verify_dir_traversable(&dir_fd, path)?;
+    Ok(dir_fd)
 }
 
-fn visit_readable_dir(
-    root: &Path,
-    rel: &Path,
-    tracked_dirs: &HashSet<PathBuf>,
-    excludes: &mut gix::worktree::Stack,
-    objects: &impl gix::objs::Find,
+fn openat_dir_checked(
+    parent_fd: &impl AsFd,
+    name: &CStr,
+    display_path: &Path,
+) -> Result<OwnedFd, String> {
+    let dir_fd = sys::openat_dir_nofollow(parent_fd, name).map_err(|err| {
+        format!(
+            "inspect worktree directories: {}: {err}",
+            display_path.display()
+        )
+    })?;
+    verify_dir_traversable(&dir_fd, display_path)?;
+    Ok(dir_fd)
+}
+
+struct ReadableDirWalk<'a, F> {
+    root: &'a Path,
+    tracked_dirs: &'a HashSet<PathBuf>,
+    excludes: &'a mut gix::worktree::Stack,
+    objects: &'a F,
     include_ignored: bool,
-    visited: &mut HashSet<PathBuf>,
-) -> Result<(), String> {
-    if !visited.insert(rel.to_path_buf()) {
-        return Ok(());
-    }
-    let full = if rel.as_os_str().is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(rel)
-    };
-    open_dir_checked(&full, !rel.as_os_str().is_empty())?;
-    let rd = fs::read_dir(&full)
-        .map_err(|e| format!("inspect worktree directories: {}: {e}", full.display()))?;
-    for entry in rd {
-        let entry = entry.map_err(|e| format!("inspect worktree directories: {e}"))?;
-        let ft = entry
-            .file_type()
+    visited: &'a mut HashSet<PathBuf>,
+}
+
+impl<F: gix::objs::Find> ReadableDirWalk<'_, F> {
+    fn is_excluded(&mut self, rel: &Path) -> Result<bool, String> {
+        if self.include_ignored || self.tracked_dirs.contains(rel) {
+            return Ok(false);
+        }
+        let bpath = gix::path::os_str_into_bstr(rel.as_os_str())
             .map_err(|e| format!("inspect worktree directories: {e}"))?;
-        if !ft.is_dir() || ft.is_symlink() {
-            continue;
+        let platform = self
+            .excludes
+            .at_path(bpath, Some(gix::index::entry::Mode::DIR), self.objects)
+            .map_err(|e| format!("check directory ignore rules: {e}"))?;
+        Ok(platform.is_excluded())
+    }
+
+    fn visit(&mut self, rel: &Path, dir_fd: &OwnedFd) -> Result<(), String> {
+        if !self.visited.insert(rel.to_path_buf()) {
+            return Ok(());
         }
-        if entry.file_name().as_bytes().eq_ignore_ascii_case(b".git") {
-            continue;
-        }
-        let child_rel = if rel.as_os_str().is_empty() {
-            PathBuf::from(entry.file_name())
+        let full = if rel.as_os_str().is_empty() {
+            self.root.to_path_buf()
         } else {
-            rel.join(entry.file_name())
+            self.root.join(rel)
         };
-        if !include_ignored && !tracked_dirs.contains(&child_rel) {
-            let bpath = gix::path::os_str_into_bstr(child_rel.as_os_str())
-                .map_err(|e| format!("inspect worktree directories: {e}"))?;
-            let platform = excludes
-                .at_path(bpath, Some(gix::index::entry::Mode::DIR), objects)
-                .map_err(|e| format!("check directory ignore rules: {e}"))?;
-            if platform.is_excluded() {
+        let names = sys::read_dir_entry_names(dir_fd)
+            .map_err(|e| format!("inspect worktree directories: {}: {e}", full.display()))?;
+        for c_name in names {
+            if c_name.as_bytes().eq_ignore_ascii_case(b".git") {
                 continue;
             }
+            let name_os = OsStr::from_bytes(c_name.as_bytes());
+            let child_rel = if rel.as_os_str().is_empty() {
+                PathBuf::from(name_os)
+            } else {
+                rel.join(name_os)
+            };
+            if self.visited.contains(&child_rel) {
+                continue;
+            }
+            let child_full = self.root.join(&child_rel);
+            let Some(kind) = sys::fstatat_nofollow(dir_fd, &c_name).map_err(|e| {
+                format!(
+                    "inspect worktree directories: {}: {e}",
+                    child_full.display()
+                )
+            })?
+            else {
+                continue;
+            };
+            if kind != EntryKind::Dir {
+                continue;
+            }
+            if self.is_excluded(&child_rel)? {
+                continue;
+            }
+            let child_fd = openat_dir_checked(dir_fd, &c_name, &child_full)?;
+            self.visit(&child_rel, &child_fd)?;
         }
-        visit_readable_dir(
-            root,
-            &child_rel,
-            tracked_dirs,
-            excludes,
-            objects,
-            include_ignored,
-            visited,
-        )?;
+        Ok(())
     }
-    Ok(())
 }
 
 struct LiteralPathMatcher<'a> {
@@ -1454,15 +1464,131 @@ mod tests {
         symlink(&real_dir, &link_dir).unwrap();
         let file = tmp.path().join("file.txt");
         fs::write(&file, b"hi").unwrap();
+        let fifo = tmp.path().join("pipe.fifo");
+        crate::test_common::make_fifo(&fifo);
 
-        open_dir_checked(&real_dir, true).unwrap();
-        open_dir_checked(&link_dir, false).unwrap();
+        let root_fd = open_dir_checked(tmp.path(), false).unwrap();
+        let _real_fd = open_dir_checked(&real_dir, true).unwrap();
+        let _link_fd = open_dir_checked(&link_dir, false).unwrap();
         assert!(open_dir_checked(&link_dir, true).is_err());
         assert!(open_dir_checked(&file, false).is_err());
+        assert!(open_dir_checked(&fifo, false).is_err());
+
+        let _at_real_fd = openat_dir_checked(&root_fd, c"real", &real_dir).unwrap();
+        assert!(openat_dir_checked(&root_fd, c"link", &link_dir).is_err());
+        assert!(openat_dir_checked(&root_fd, c"file.txt", &file).is_err());
+        assert!(openat_dir_checked(&root_fd, c"pipe.fifo", &fifo).is_err());
 
         let nul_dir = PathBuf::from(format!("{}\0ignored", real_dir.display()));
         assert!(open_dir_checked(&nul_dir, false).is_err());
         assert!(open_dir_checked(&nul_dir, true).is_err());
+    }
+
+    #[test]
+    fn open_dir_checked_and_openat_reject_unreadable_and_noexec_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if crate::test_common::is_root() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root_fd = open_dir_checked(tmp.path(), false).unwrap();
+
+        for (name, c_name, mode) in [
+            ("mode_000", c"mode_000", 0o000),
+            ("mode_444", c"mode_444", 0o444),
+            ("mode_111", c"mode_111", 0o111),
+        ] {
+            let dir = tmp.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+
+            let err_path = open_dir_checked(&dir, true).unwrap_err();
+            let err_at = openat_dir_checked(&root_fd, c_name, &dir).unwrap_err();
+
+            // Always restore permissions before asserting so TempDir cleans up cleanly.
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+            assert!(
+                err_path.contains("inspect worktree directories"),
+                "expected inspect error for mode {mode:o}, got: {err_path}"
+            );
+            assert!(
+                err_at.contains("inspect worktree directories"),
+                "expected openat inspect error for mode {mode:o}, got: {err_at}"
+            );
+        }
+    }
+
+    #[test]
+    fn readable_dir_walk_stays_anchored_to_opened_fd_after_path_swap() {
+        use crate::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+        use std::os::unix::fs::PermissionsExt;
+
+        if crate::test_common::is_root() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let run = |args: &[&str]| {
+            crate::test_git::run_git(&repo, args);
+        };
+        run(&["init", "-b", "main"]);
+        fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run(&["add", "README.md"]);
+        run(&["commit", "-m", "init"]);
+
+        let env = DiscoveryEnv {
+            git_config_global: Some(PathBuf::from("/dev/null")),
+            git_config_nosystem: true,
+            ..DiscoveryEnv::default()
+        };
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let index = opened.repo.open_index().unwrap();
+        let mut excludes = opened
+            .repo
+            .excludes(
+                &index,
+                None,
+                gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+            )
+            .unwrap()
+            .detach();
+
+        let real_root = tmp.path().join("walk-root");
+        fs::create_dir_all(real_root.join("sub")).unwrap();
+        let trap_root = tmp.path().join("trap-root");
+        let trap_locked = trap_root.join("locked");
+        fs::create_dir_all(&trap_locked).unwrap();
+        fs::set_permissions(&trap_locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Open the real root FD, then swap the filesystem path to a symlink
+        // pointing at `trap_root` (which contains a chmod 000 directory).
+        let root_fd = open_dir_checked(&real_root, false).unwrap();
+        let moved_root = tmp.path().join("moved-root");
+        fs::rename(&real_root, &moved_root).unwrap();
+        symlink(&trap_root, &real_root).unwrap();
+
+        let tracked_dirs = HashSet::new();
+        let mut visited = HashSet::new();
+        let mut walk = ReadableDirWalk {
+            root: &real_root,
+            tracked_dirs: &tracked_dirs,
+            excludes: &mut excludes,
+            objects: &opened.repo.objects,
+            include_ignored: true,
+            visited: &mut visited,
+        };
+        let res = walk.visit(Path::new(""), &root_fd);
+
+        // Restore permissions before asserting so TempDir cleans up cleanly.
+        fs::set_permissions(&trap_locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        res.expect("walk must stay anchored to opened root_fd and ignore swapped path");
+        assert!(visited.contains(Path::new("")));
+        assert!(visited.contains(Path::new("sub")));
+        assert!(!visited.contains(Path::new("locked")));
     }
 
     #[test]
