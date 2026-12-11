@@ -685,13 +685,32 @@ impl<'a> CleanupPass<'a> {
         }
     }
 
+    fn verify_apply_metadata(
+        &mut self,
+        number: usize,
+        selected: &CleanupTarget,
+        ref_name: &str,
+    ) -> Result<(), String> {
+        let fresh_store = TaskStore::open(self.opened, self.env)?;
+        let reverified = cleanup_destination_with_store(&fresh_store, number)?;
+        if reverified != *selected {
+            if reverified.destination != selected.destination {
+                return Err(format!(
+                    "task destination changed from {:?} to {:?} during cleanup; retry",
+                    selected.destination, reverified.destination
+                ));
+            }
+            return Err("task metadata changed during cleanup; retry".to_string());
+        }
+        self.require_unrecorded_destination_apply(&fresh_store, selected.metadata, ref_name)
+    }
+
     fn require_unrecorded_destination_apply(
         &mut self,
+        store: &TaskStore<'_>,
         expected_metadata: gix::ObjectId,
         ref_name: &str,
     ) -> Result<(), String> {
-        let store = TaskStore::open(self.opened, self.env)
-            .map_err(|e| format!("cannot verify task destinations: {e}"))?;
         let head_id = store
             .current_head_id()
             .map_err(|e| format!("cannot verify task destinations: {e}"))?;
@@ -839,7 +858,7 @@ fn clean_merged_worktree(
     expected.insert(dest_ref, Some(base));
     expected.insert(STORE_BRANCH.to_string(), Some(selected.metadata));
     let _refs = RefTransaction::lock_refs(opened, &expected).map_err(|e| e.to_string())?;
-    pass.require_unrecorded_destination_apply(selected.metadata, branch)?;
+    pass.verify_apply_metadata(number, selected, branch)?;
 
     let exp_paths = ExpectedWorktreePaths {
         git_dir: entry.git_dir.clone(),
@@ -864,6 +883,7 @@ fn clean_merged_branch(
     name: &str,
     target: &crate::inspect::RefTarget,
     retained: &[TaskCheckout],
+    number: usize,
     selected: &CleanupTarget,
     apply: bool,
     pass: &mut CleanupPass<'_>,
@@ -901,7 +921,7 @@ fn clean_merged_branch(
     expected.insert(STORE_BRANCH.to_string(), Some(selected.metadata));
     let tx = RefTransaction::prepare(opened, Some(name), None, &expected, None, "")
         .map_err(|e| e.to_string())?;
-    pass.require_unrecorded_destination_apply(selected.metadata, name)?;
+    pass.verify_apply_metadata(number, selected, name)?;
     let fresh = list_checkouts_for_cleanup(opened, env)?;
     check_branch_reservations(&fresh, name)?;
     tx.commit().map_err(|e| e.to_string())
@@ -1021,7 +1041,7 @@ pub fn run_cleanup(
         attempt(n, &label, &mut pass, &mut |pass| {
             let selected = pass.select_destination(n)?;
             clean_merged_branch(
-                opened, env, name, target_ref, &retained, &selected, apply, pass,
+                opened, env, name, target_ref, &retained, n, &selected, apply, pass,
             )
         });
     }
@@ -1131,5 +1151,175 @@ mod tests {
         // Restoring `.git/worktrees` lets the squash commit complete tree-merge simulation.
         fs::remove_file(&worktrees_path).unwrap();
         assert!(pass.cleanup_integrated(squash, dest_tip, "main").unwrap());
+    }
+
+    #[test]
+    fn clean_apply_re_verifies_ticket_cleanliness_and_target_after_select_destination() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        fs::write(repo_dir.join("f.txt"), "v1\n").unwrap();
+        run_git(&repo_dir, &["add", "f.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "c1"]);
+
+        let env = test_env(tmp.path());
+        let sig_env = SignatureEnv {
+            author_name: Some("Test".to_string()),
+            author_email: Some("test@example.invalid".to_string()),
+            committer_name: Some("Test".to_string()),
+            committer_email: Some("test@example.invalid".to_string()),
+            ..SignatureEnv::default()
+        };
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "UNIT", None, &sig_env, true).unwrap();
+        store
+            .commit_changes(
+                &[
+                    (
+                        "UNIT-1 Worktree.md",
+                        b"# UNIT-1: Worktree\n\nStatus: open\n\n## Description\n\nBody.\n",
+                    ),
+                    (
+                        "UNIT-2 Branch.md",
+                        b"# UNIT-2: Branch\n\nStatus: open\n\n## Description\n\nBody.\n",
+                    ),
+                ],
+                &[],
+                "add tickets",
+                &sig_env,
+            )
+            .unwrap();
+        let tasks_wt = store.worktree_path.clone();
+
+        let wt1_path = fs::canonicalize(tmp.path()).unwrap().join("wt-unit-1");
+        run_git(
+            &repo_dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "task/unit-1",
+                wt1_path.to_str().unwrap(),
+                "main",
+            ],
+        );
+        run_git(&repo_dir, &["branch", "task/unit-2", "main"]);
+        run_git(&repo_dir, &["branch", "task/unit-3", "main"]);
+
+        let state_dir = repo_state_dir(&opened.common_dir);
+        ensure_state_dir(&state_dir).unwrap();
+
+        // 1. Worktree: select_destination succeeds, then uncommitted Topic: edit arrives
+        //    before clean_merged_worktree acquires locks.
+        let entries = list_checkouts_for_cleanup(&opened, &env).unwrap();
+        let wt1_entry = entries
+            .iter()
+            .find(|e| e.head.branch.as_deref() == Some("refs/heads/task/unit-1"))
+            .unwrap()
+            .clone();
+        let mut pass = CleanupPass::new(&opened, &env, true, entries.clone());
+        let selected1 = pass.select_destination(1).unwrap();
+        assert_eq!(selected1.destination, "main");
+
+        fs::write(
+            tasks_wt.join("UNIT-1 Worktree.md"),
+            "# UNIT-1: Worktree\n\nStatus: open\nTopic: other\n\n## Description\n\nEdited.\n",
+        )
+        .unwrap();
+        let err = clean_merged_worktree(
+            &opened, &env, &state_dir, &wt1_entry, &repo_dir, "UNIT", 1, &selected1, true,
+            &mut pass,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("uncommitted changes"),
+            "expected uncommitted changes error for worktree, got: {err}"
+        );
+        assert!(wt1_path.exists(), "worktree must not be deleted");
+        run_git(&tasks_wt, &["checkout", "--", "UNIT-1 Worktree.md"]);
+
+        // 2. Branch: select_destination succeeds, then uncommitted Topic: edit arrives
+        //    before clean_merged_branch acquires locks.
+        let selected2 = pass.select_destination(2).unwrap();
+        assert_eq!(selected2.destination, "main");
+        let target2 = reference_exact(&opened, "refs/heads/task/unit-2").unwrap();
+        fs::write(
+            tasks_wt.join("UNIT-2 Branch.md"),
+            "# UNIT-2: Branch\n\nStatus: open\nTopic: other\n\n## Description\n\nEdited.\n",
+        )
+        .unwrap();
+        let err = clean_merged_branch(
+            &opened,
+            &env,
+            "refs/heads/task/unit-2",
+            &target2,
+            &entries,
+            2,
+            &selected2,
+            true,
+            &mut pass,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("uncommitted changes"),
+            "expected uncommitted changes error for branch, got: {err}"
+        );
+        assert!(
+            reference_exact(&opened, "refs/heads/task/unit-2").is_ok(),
+            "branch must not be deleted"
+        );
+        run_git(&tasks_wt, &["checkout", "--", "UNIT-2 Branch.md"]);
+
+        // 3. Previously ticketless branch: untracked ticket with conflict markers arrives
+        //    after select_destination.
+        let selected3 = pass.select_destination(3).unwrap();
+        let target3 = reference_exact(&opened, "refs/heads/task/unit-3").unwrap();
+        fs::write(
+            tasks_wt.join("UNIT-3 Untracked.md"),
+            "# UNIT-3: Untracked\n\n<<<<<<< HEAD\nTopic: a\n=======\nTopic: b\n>>>>>>> branch\n",
+        )
+        .unwrap();
+        let err = clean_merged_branch(
+            &opened,
+            &env,
+            "refs/heads/task/unit-3",
+            &target3,
+            &entries,
+            3,
+            &selected3,
+            true,
+            &mut pass,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("uncommitted changes"),
+            "expected uncommitted changes error for untracked ticket, got: {err}"
+        );
+        assert!(
+            reference_exact(&opened, "refs/heads/task/unit-3").is_ok(),
+            "branch must not be deleted"
+        );
+        fs::remove_file(tasks_wt.join("UNIT-3 Untracked.md")).unwrap();
+
+        // 4. Stale CleanupTarget rejected even when ticket is clean and refs/heads/tasks matches.
+        let mut stale = selected2.clone();
+        stale.destination = "other".to_string();
+        let err = pass
+            .verify_apply_metadata(2, &stale, "refs/heads/task/unit-2")
+            .unwrap_err();
+        assert!(
+            err.contains("task destination changed from \"other\" to \"main\""),
+            "expected destination mismatch error, got: {err}"
+        );
+        let mut stale_default = selected2;
+        stale_default.default_target = "other".to_string();
+        let err = pass
+            .verify_apply_metadata(2, &stale_default, "refs/heads/task/unit-2")
+            .unwrap_err();
+        assert!(
+            err.contains("task metadata changed during cleanup"),
+            "expected metadata mismatch error, got: {err}"
+        );
     }
 }

@@ -2163,3 +2163,313 @@ fn cleanup_apply_waits_for_transient_metadata_lock() {
         "task/wait-2 should be removed"
     );
 }
+
+#[test]
+fn cleanup_apply_re_verifies_candidate_ticket_cleanliness_under_lock() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo_with(&tmp, "TOCTOU", Some("main"), true);
+    let wt_base = fs::canonicalize(tmp.path()).unwrap();
+    let tasks_wt = repo_dir.join("tasks");
+
+    // Create an unmerged `other` branch so retargeting a candidate to `Topic: other`
+    // would change its destination without touching `refs/heads/tasks`.
+    run_git(&repo_dir, &["checkout", "-b", "other", "main"]);
+    fs::write(repo_dir.join("other.txt"), "diverged\n").unwrap();
+    run_git(&repo_dir, &["add", "other.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "other commit"]);
+    run_git(&repo_dir, &["checkout", "main"]);
+
+    // Task 1: committed ticket + merged linked worktree + branch (`clean_merged_worktree`).
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        &["create", "Worktree candidate", "--body", "Body"],
+    );
+    assert_eq!(code, 0, "{err}");
+    let wt1 = wt_base.join("wt-toctou-1");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "task/toctou-1",
+            wt1.to_str().unwrap(),
+            "main",
+        ],
+    );
+
+    // Task 2: committed ticket + merged branch only (`clean_merged_branch`).
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        &["create", "Branch candidate", "--body", "Body"],
+    );
+    assert_eq!(code, 0, "{err}");
+    run_git(&repo_dir, &["branch", "task/toctou-2", "main"]);
+
+    // Task 3: no committed ticket + merged linked worktree + branch.
+    let wt3 = wt_base.join("wt-toctou-3");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "task/toctou-3",
+            wt3.to_str().unwrap(),
+            "main",
+        ],
+    );
+
+    // Task 4: no committed ticket + merged branch only.
+    run_git(&repo_dir, &["branch", "task/toctou-4", "main"]);
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let merge_lock_path = state_dir.join("merge.lock");
+    let meta_lock_path = metadata_lock_path(&opened.common_dir);
+
+    // 1. Worktree cleanup: introduce an uncommitted `Topic: other` edit on TOCTOU-1
+    //    after `select_destination` has already succeeded and `clean_merged_worktree`
+    //    holds `merge.lock` waiting on `metadata_lock`.
+    let held_meta = StateLock::try_exclusive(&meta_lock_path).unwrap();
+    let child = ChildGuard::new(
+        tasks_cmd(&repo_dir, &home)
+            .args(["cleanup", "1", "--apply"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tasks cleanup 1 --apply"),
+    );
+    wait_until(
+        Duration::from_secs(15),
+        "cleanup 1 creating merge.lock while blocked on metadata_lock",
+        || merge_lock_path.exists(),
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    wait_until(
+        Duration::from_secs(15),
+        "cleanup 1 holding merge.lock while blocked on metadata_lock",
+        || probe_lock_held(&merge_lock_path).unwrap_or(false),
+    );
+    fs::write(
+        tasks_wt.join("TOCTOU-1 Worktree candidate.md"),
+        "# TOCTOU-1: Worktree candidate\n\nStatus: open\nTopic: other\n\n## Description\n\nEdited.\n",
+    )
+    .unwrap();
+    assert!(
+        probe_lock_held(&merge_lock_path).unwrap(),
+        "cleanup 1 should remain blocked on metadata_lock until released"
+    );
+    drop(held_meta);
+
+    let out = child
+        .wait_with_output()
+        .expect("wait for tasks cleanup 1 --apply");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "cleanup 1 --apply failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stderr.is_empty(), "unexpected stderr:\n{stderr}");
+    assert!(
+        stdout.contains(&format!("Keep {}: ", wt1.display()))
+            && stdout.contains("uncommitted changes")
+            && stdout.contains("Keep branch task/toctou-1: "),
+        "expected worktree and branch to be kept for uncommitted changes, got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("Removed "),
+        "candidate must not be removed when ticket became dirty:\n{stdout}"
+    );
+    assert!(wt1.exists(), "wt1 must be preserved");
+    assert!(
+        branch_exists(&repo_dir, &home, "refs/heads/task/toctou-1"),
+        "task/toctou-1 must be preserved"
+    );
+    run_git(
+        &tasks_wt,
+        &["checkout", "--", "TOCTOU-1 Worktree candidate.md"],
+    );
+
+    // 2. Branch cleanup: introduce an uncommitted `Topic: other` edit on TOCTOU-2
+    //    after `select_destination` has succeeded and `clean_merged_branch` is blocked
+    //    on `metadata_lock`.
+    let task_lock_2 = task_lock_path(&state_dir, "TOCTOU", 2);
+    let held_meta = StateLock::try_exclusive(&meta_lock_path).unwrap();
+    let child = ChildGuard::new(
+        tasks_cmd(&repo_dir, &home)
+            .args(["cleanup", "2", "--apply"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tasks cleanup 2 --apply"),
+    );
+    wait_until(
+        Duration::from_secs(15),
+        "cleanup 2 creating task lock while blocked on metadata_lock",
+        || task_lock_2.exists(),
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        probe_lock_held(&task_lock_2).unwrap(),
+        "cleanup 2 must stay blocked on metadata_lock after select_destination"
+    );
+    fs::write(
+        tasks_wt.join("TOCTOU-2 Branch candidate.md"),
+        "# TOCTOU-2: Branch candidate\n\nStatus: open\nTopic: other\n\n## Description\n\nEdited.\n",
+    )
+    .unwrap();
+    assert!(
+        probe_lock_held(&task_lock_2).unwrap(),
+        "cleanup 2 should remain blocked on metadata_lock until released"
+    );
+    drop(held_meta);
+
+    let out = child
+        .wait_with_output()
+        .expect("wait for tasks cleanup 2 --apply");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "cleanup 2 --apply failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stderr.is_empty(), "unexpected stderr:\n{stderr}");
+    assert!(
+        stdout.contains("Keep branch task/toctou-2: ") && stdout.contains("uncommitted changes"),
+        "expected branch to be kept for uncommitted changes, got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("Removed "),
+        "branch must not be removed when ticket became dirty:\n{stdout}"
+    );
+    assert!(
+        branch_exists(&repo_dir, &home, "refs/heads/task/toctou-2"),
+        "task/toctou-2 must be preserved"
+    );
+    run_git(
+        &tasks_wt,
+        &["checkout", "--", "TOCTOU-2 Branch candidate.md"],
+    );
+
+    // 3. Worktree cleanup for previously ticketless candidate: introduce an untracked
+    //    ticket file with `Topic: other` while blocked on `metadata_lock`.
+    let lease_lock_3 = checkout_use_lock_path(&state_dir, "TOCTOU-3");
+    let held_meta = StateLock::try_exclusive(&meta_lock_path).unwrap();
+    let child = ChildGuard::new(
+        tasks_cmd(&repo_dir, &home)
+            .args(["cleanup", "3", "--apply"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tasks cleanup 3 --apply"),
+    );
+    wait_until(
+        Duration::from_secs(15),
+        "cleanup 3 creating checkout lease lock before metadata_lock",
+        || lease_lock_3.exists(),
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    wait_until(
+        Duration::from_secs(15),
+        "cleanup 3 holding merge.lock while blocked on metadata_lock",
+        || probe_lock_held(&merge_lock_path).unwrap_or(false),
+    );
+    fs::write(
+        tasks_wt.join("TOCTOU-3 Untracked.md"),
+        "# TOCTOU-3: Untracked\n\nStatus: open\nTopic: other\n\n## Description\n\nUntracked.\n",
+    )
+    .unwrap();
+    drop(held_meta);
+
+    let out = child
+        .wait_with_output()
+        .expect("wait for tasks cleanup 3 --apply");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "cleanup 3 --apply failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stderr.is_empty(), "unexpected stderr:\n{stderr}");
+    assert!(
+        stdout.contains(&format!("Keep {}: ", wt3.display()))
+            && stdout.contains("uncommitted changes")
+            && stdout.contains("Keep branch task/toctou-3: "),
+        "expected worktree and branch to be kept for untracked ticket, got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("Removed "),
+        "candidate must not be removed when untracked ticket appeared:\n{stdout}"
+    );
+    assert!(wt3.exists(), "wt3 must be preserved");
+    assert!(
+        branch_exists(&repo_dir, &home, "refs/heads/task/toctou-3"),
+        "task/toctou-3 must be preserved"
+    );
+    fs::remove_file(tasks_wt.join("TOCTOU-3 Untracked.md")).unwrap();
+
+    // 4. Branch cleanup for previously ticketless candidate: introduce an untracked
+    //    ticket file with conflict markers while blocked on `metadata_lock`.
+    let task_lock_4 = task_lock_path(&state_dir, "TOCTOU", 4);
+    let held_meta = StateLock::try_exclusive(&meta_lock_path).unwrap();
+    let child = ChildGuard::new(
+        tasks_cmd(&repo_dir, &home)
+            .args(["cleanup", "4", "--apply"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tasks cleanup 4 --apply"),
+    );
+    wait_until(
+        Duration::from_secs(15),
+        "cleanup 4 creating task lock while blocked on metadata_lock",
+        || task_lock_4.exists(),
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        probe_lock_held(&task_lock_4).unwrap(),
+        "cleanup 4 must stay blocked on metadata_lock after select_destination"
+    );
+    fs::write(
+        tasks_wt.join("TOCTOU-4 Untracked.md"),
+        "# TOCTOU-4: Untracked\n\n<<<<<<< HEAD\nTopic: main\n=======\nTopic: other\n>>>>>>> branch\n",
+    )
+    .unwrap();
+    assert!(
+        probe_lock_held(&task_lock_4).unwrap(),
+        "cleanup 4 should remain blocked on metadata_lock until released"
+    );
+    drop(held_meta);
+
+    let out = child
+        .wait_with_output()
+        .expect("wait for tasks cleanup 4 --apply");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "cleanup 4 --apply failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stderr.is_empty(), "unexpected stderr:\n{stderr}");
+    assert!(
+        stdout.contains("Keep branch task/toctou-4: ") && stdout.contains("uncommitted changes"),
+        "expected branch to be kept for untracked conflicted ticket, got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("Removed "),
+        "branch must not be removed when untracked conflicted ticket appeared:\n{stdout}"
+    );
+    assert!(
+        branch_exists(&repo_dir, &home, "refs/heads/task/toctou-4"),
+        "task/toctou-4 must be preserved"
+    );
+}
