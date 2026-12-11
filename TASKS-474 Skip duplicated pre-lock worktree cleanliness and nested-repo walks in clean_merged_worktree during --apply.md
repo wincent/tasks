@@ -1,6 +1,6 @@
 # TASKS-474: Skip duplicated pre-lock worktree cleanliness and nested-repo walks in clean_merged_worktree during --apply
 
-Status: open
+Status: active
 
 ## Description
 
