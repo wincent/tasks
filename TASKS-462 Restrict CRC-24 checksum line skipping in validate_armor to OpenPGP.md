@@ -1,6 +1,6 @@
 # TASKS-462: Restrict CRC-24 checksum line skipping in validate_armor to OpenPGP
 
-Status: active
+Status: merged
 
 ## Description
 
