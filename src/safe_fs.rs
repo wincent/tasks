@@ -587,6 +587,309 @@ fn write_worktree_file_inner(
     Ok((meta, touched_dirs))
 }
 
+fn open_or_create_parent_dir_with_created_fds(
+    root: &Path,
+    parents: &[&[u8]],
+    full_label: &[u8],
+) -> Result<(OwnedFd, Vec<OwnedFd>), String> {
+    let mut dir = open_worktree_root_dir(root)?;
+    let mut created_parents = Vec::new();
+    for &comp in parents {
+        let c_comp = to_c_path(comp)?;
+        match sys::openat_dir_nofollow(&dir, &c_comp) {
+            Ok(next) => {
+                dir = next;
+                continue;
+            }
+            Err(err) => {
+                let raw = err.raw_os_error().unwrap_or(0);
+                if err.kind() == io::ErrorKind::NotFound {
+                    let created = match sys::mkdirat(&dir, &c_comp, 0o777) {
+                        Ok(()) => true,
+                        Err(mk_err) if mk_err.kind() == io::ErrorKind::AlreadyExists => false,
+                        Err(mk_err) => {
+                            return Err(format!(
+                                "create parent directory for '{}': {mk_err}",
+                                String::from_utf8_lossy(full_label)
+                            ));
+                        }
+                    };
+                    let next = sys::openat_dir_nofollow(&dir, &c_comp).map_err(|retry_err| {
+                        format!(
+                            "refusing symlinked or non-directory parent for '{}': {retry_err}",
+                            String::from_utf8_lossy(full_label)
+                        )
+                    })?;
+                    if created {
+                        created_parents.push(dir);
+                    }
+                    dir = next;
+                    continue;
+                }
+                if raw == libc::ELOOP || raw == libc::ENOTDIR {
+                    return Err(format!(
+                        "refusing symlinked or non-directory parent for '{}': {err}",
+                        String::from_utf8_lossy(full_label)
+                    ));
+                }
+                return Err(format!(
+                    "open parent directory for '{}': {err}",
+                    String::from_utf8_lossy(full_label)
+                ));
+            }
+        }
+    }
+    Ok((dir, created_parents))
+}
+
+fn create_temp_file_at(
+    parent_fd: &OwnedFd,
+    prefix: &str,
+    data: &[u8],
+    perm_mode: Option<u32>,
+    label: &str,
+) -> Result<CString, String> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let create_mode = perm_mode.unwrap_or(0o666);
+
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = format!("{prefix}{pid}-{nanos}-{seq}");
+        let c_tmp = to_c_path(candidate.as_bytes())?;
+        match sys::openat_create_excl_nofollow(parent_fd, &c_tmp, create_mode) {
+            Ok(file) => {
+                opened = Some((c_tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temp for {label}: {e}")),
+        }
+    }
+    let (c_tmp, mut file) = opened
+        .ok_or_else(|| format!("create temp for {label}: failed to allocate unique filename"))?;
+
+    let write_res = (|| -> Result<(), String> {
+        file.write_all(data)
+            .map_err(|e| format!("write temp for {label}: {e}"))?;
+        if let Some(mode) = perm_mode {
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("chmod temp for {label}: {e}"))?;
+        }
+        file.sync_all()
+            .map_err(|e| format!("sync temp for {label}: {e}"))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = sys::unlinkat(parent_fd, &c_tmp, false);
+        return Err(e);
+    }
+    Ok(c_tmp)
+}
+
+/// Atomically write or replace a regular file under `root` at slash-separated
+/// `rela_path` without ever traversing symlinked parent directories or `.git`
+/// components (ADR-0008).
+///
+/// Walks and creates missing parent directories via `openat(O_DIRECTORY |
+/// O_NOFOLLOW)`, creates and `sync_all()`s a temporary file via
+/// `openat_create_excl_nofollow` inside the verified `parent_fd`, calls
+/// `renameat` within `parent_fd`, and fsyncs `parent_fd` (and any newly created
+/// ancestor directory FDs bottom-up) per ADR-0010.
+pub fn atomic_replace_worktree_file(
+    root: &Path,
+    rela_path: &[u8],
+    data: &[u8],
+    perm_mode: Option<u32>,
+) -> Result<(), String> {
+    let parts = validate_worktree_rel_path(rela_path)?;
+    let (&leaf, parents) = parts.split_last().unwrap();
+    let (parent_fd, created_parent_fds) =
+        open_or_create_parent_dir_with_created_fds(root, parents, rela_path)?;
+    let c_leaf = to_c_path(leaf)?;
+    let label = format!("'{}'", String::from_utf8_lossy(rela_path));
+    let c_tmp = create_temp_file_at(&parent_fd, ".task-", data, perm_mode, &label)?;
+
+    if let Err(e) = sys::renameat(&parent_fd, &c_tmp, &parent_fd, &c_leaf) {
+        let _ = sys::unlinkat(&parent_fd, &c_tmp, false);
+        return Err(format!("replace {label}: {e}"));
+    }
+
+    File::from(parent_fd)
+        .sync_all()
+        .map_err(|e| format!("sync parent dir for {label}: {e}"))?;
+    for ancestor_fd in created_parent_fds.into_iter().rev() {
+        File::from(ancestor_fd)
+            .sync_all()
+            .map_err(|e| format!("sync parent dir for {label}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Perform a case-/Unicode-aliasing in-directory rename of `source` to
+/// `destination` under `root`, anchored strictly to a verified (non-symlink)
+/// `parent_fd` so parent-directory symlinks cannot redirect temp files, hard
+/// links, unlinks, or directory reads outside the worktree (ADR-0008).
+///
+/// Writes and fsyncs the replacement contents to a temp file in `parent_fd`,
+/// creates a backup hard link of `source` in `parent_fd`, verifies `source`'s
+/// `(dev, ino)` identity and regular-file type via `fstatat(AT_SYMLINK_NOFOLLOW)`,
+/// vacates `source`, hard-links the temp file to `destination`, verifies the
+/// literal destination entry name via `parent_fd`, removes backup/temp links,
+/// and fsyncs `parent_fd` (ADR-0010).
+pub fn install_worktree_alias_rename(
+    root: &Path,
+    source: &[u8],
+    destination: &[u8],
+    content: &[u8],
+    perm_mode: Option<u32>,
+    expected_src_id: FileIdentity,
+) -> Result<(), String> {
+    static BACKUP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let src_parts = validate_worktree_rel_path(source)?;
+    let dst_parts = validate_worktree_rel_path(destination)?;
+    let (&src_leaf, src_parents) = src_parts.split_last().unwrap();
+    let (&dst_leaf, dst_parents) = dst_parts.split_last().unwrap();
+    if src_parents != dst_parents {
+        return Err(format!(
+            "alias rename paths must share parent directory: '{}' -> '{}'",
+            String::from_utf8_lossy(source),
+            String::from_utf8_lossy(destination)
+        ));
+    }
+
+    let parent_fd =
+        open_or_create_parent_dir(root, dst_parents, false, destination)?.ok_or_else(|| {
+            format!(
+                "inspect rename source {}: parent directory not found",
+                String::from_utf8_lossy(source)
+            )
+        })?;
+    let c_src = to_c_path(src_leaf)?;
+    let c_dst = to_c_path(dst_leaf)?;
+    let src_label = String::from_utf8_lossy(source);
+    let dst_label = String::from_utf8_lossy(destination);
+
+    // 1. Write new contents to a unique temporary file in parent_fd and fsync.
+    let c_tmp = create_temp_file_at(
+        &parent_fd,
+        ".task-rename-",
+        content,
+        perm_mode,
+        &format!("rename '{dst_label}'"),
+    )?;
+
+    let check_src = |parent_fd: &OwnedFd| -> Result<(), String> {
+        let Some(cur_src) = sys::fstatat_stat_nofollow(parent_fd, &c_src)
+            .map_err(|e| format!("inspect rename source {src_label}: {e}"))?
+        else {
+            return Err(format!("inspect rename source {src_label}: not found"));
+        };
+        if cur_src.kind != EntryKind::File
+            || (FileIdentity {
+                dev: cur_src.dev,
+                ino: cur_src.ino,
+            }) != expected_src_id
+        {
+            return Err(format!("task rename source changed: {src_label}"));
+        }
+        Ok(())
+    };
+
+    // 2. Verify source identity and regular-file type before linking backup.
+    if let Err(e) = check_src(&parent_fd) {
+        let _ = sys::unlinkat(&parent_fd, &c_tmp, false);
+        return Err(e);
+    }
+
+    // 3. Link a durable backup of source inside parent_fd before vacating the
+    //    aliased slot.
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut c_backup = None;
+    for _ in 0..64 {
+        let seq = BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = format!(".task-backup-{pid}-{nanos}-{seq}");
+        let c_cand = to_c_path(candidate.as_bytes())?;
+        match sys::linkat(&parent_fd, &c_src, &parent_fd, &c_cand) {
+            Ok(()) => {
+                c_backup = Some(c_cand);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                let _ = sys::unlinkat(&parent_fd, &c_tmp, false);
+                return Err(format!("create rename backup link: {e}"));
+            }
+        }
+    }
+    let c_backup = match c_backup {
+        Some(name) => name,
+        None => {
+            let _ = sys::unlinkat(&parent_fd, &c_tmp, false);
+            return Err("could not reserve backup name for task rename".to_string());
+        }
+    };
+
+    // 4. Re-verify source inode, vacate source, and install destination with
+    //    exact casing inside parent_fd.
+    if let Err(e) = check_src(&parent_fd) {
+        let _ = sys::unlinkat(&parent_fd, &c_tmp, false);
+        let _ = sys::unlinkat(&parent_fd, &c_backup, false);
+        return Err(e);
+    }
+    if let Err(e) = sys::unlinkat(&parent_fd, &c_src, false) {
+        let _ = sys::unlinkat(&parent_fd, &c_tmp, false);
+        let _ = sys::unlinkat(&parent_fd, &c_backup, false);
+        return Err(format!("remove rename source {src_label}: {e}"));
+    }
+    if let Err(e) = sys::linkat(&parent_fd, &c_tmp, &parent_fd, &c_dst) {
+        let _ = sys::linkat(&parent_fd, &c_backup, &parent_fd, &c_src);
+        let _ = sys::unlinkat(&parent_fd, &c_tmp, false);
+        let _ = sys::unlinkat(&parent_fd, &c_backup, false);
+        return Err(format!("install rename destination {dst_label}: {e}"));
+    }
+    let _ = sys::unlinkat(&parent_fd, &c_tmp, false);
+
+    // 5. Verify literal destination casing on disk via parent_fd and fsync.
+    let exists = sys::read_dir_entry_names(&parent_fd)
+        .map(|names| names.iter().any(|n| n.as_bytes() == dst_leaf))
+        .map_err(|e| format!("read rename parent directory: {e}"));
+    match exists {
+        Ok(true) => {
+            let _ = sys::unlinkat(&parent_fd, &c_backup, false);
+            File::from(parent_fd)
+                .sync_all()
+                .map_err(|e| format!("sync rename parent directory: {e}"))?;
+            Ok(())
+        }
+        Ok(false) => {
+            let _ = sys::unlinkat(&parent_fd, &c_dst, false);
+            let _ = sys::linkat(&parent_fd, &c_backup, &parent_fd, &c_src);
+            let _ = sys::unlinkat(&parent_fd, &c_backup, false);
+            let _ = File::from(parent_fd).sync_all();
+            Err(format!(
+                "filesystem did not preserve renamed filename case: {dst_label}"
+            ))
+        }
+        Err(e) => {
+            let _ = sys::unlinkat(&parent_fd, &c_backup, false);
+            Err(e)
+        }
+    }
+}
+
 /// Create a symlink under `root` at slash-separated `rela_path` without ever
 /// traversing symlinked parent directories or `.git` components.
 pub fn write_worktree_symlink(
@@ -1917,5 +2220,211 @@ mod tests {
         assert_eq!(meta.ctime(), disk.ctime());
         assert_eq!(meta.ctime_nsec(), disk.ctime_nsec());
         assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn atomic_replace_worktree_file_creates_replaces_and_refuses_symlinked_parents() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("victim.md"), b"original-outside\n").unwrap();
+        fs::set_permissions(outside.join("victim.md"), fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 1. Creates missing nested parents and installs executable file atomically.
+        atomic_replace_worktree_file(&root, b"nested/sub/T-1.md", b"v1\n", Some(0o755)).unwrap();
+        assert_eq!(fs::read(root.join("nested/sub/T-1.md")).unwrap(), b"v1\n");
+        assert_eq!(
+            fs::symlink_metadata(root.join("nested/sub/T-1.md"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        // 2. Replaces existing file atomically with default mode.
+        atomic_replace_worktree_file(&root, b"nested/sub/T-1.md", b"v2\n", None).unwrap();
+        assert_eq!(fs::read(root.join("nested/sub/T-1.md")).unwrap(), b"v2\n");
+
+        // 3. Replaces a symlink leaf without modifying or chmod'ing its outside target.
+        let link_leaf = root.join("nested/sub/leaf-link.md");
+        symlink(outside.join("victim.md"), &link_leaf).unwrap();
+        atomic_replace_worktree_file(
+            &root,
+            b"nested/sub/leaf-link.md",
+            b"replaced-leaf\n",
+            Some(0o755),
+        )
+        .unwrap();
+        let leaf_meta = fs::symlink_metadata(&link_leaf).unwrap();
+        assert!(leaf_meta.file_type().is_file() && !leaf_meta.file_type().is_symlink());
+        assert_eq!(leaf_meta.permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::read(&link_leaf).unwrap(), b"replaced-leaf\n");
+        assert_eq!(
+            fs::read(outside.join("victim.md")).unwrap(),
+            b"original-outside\n"
+        );
+        assert_eq!(
+            fs::symlink_metadata(outside.join("victim.md"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // 4. Refuses symlinked top-level and nested parent directories without touching outside.
+        symlink(&outside, root.join("escape")).unwrap();
+        let err = atomic_replace_worktree_file(&root, b"escape/victim.md", b"pwned\n", Some(0o755))
+            .unwrap_err();
+        assert!(
+            err.contains("refusing symlinked or non-directory parent"),
+            "{err}"
+        );
+
+        symlink(&outside, root.join("nested/escape")).unwrap();
+        let nested_err = atomic_replace_worktree_file(
+            &root,
+            b"nested/escape/victim.md",
+            b"pwned\n",
+            Some(0o755),
+        )
+        .unwrap_err();
+        assert!(
+            nested_err.contains("refusing symlinked or non-directory parent"),
+            "{nested_err}"
+        );
+        assert_eq!(
+            fs::read(outside.join("victim.md")).unwrap(),
+            b"original-outside\n"
+        );
+        assert_eq!(
+            fs::symlink_metadata(outside.join("victim.md"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let outside_entries: Vec<_> = fs::read_dir(&outside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(outside_entries.len(), 1);
+
+        // 5. Refuses non-directory parent and unsafe .git paths.
+        let non_dir_err =
+            atomic_replace_worktree_file(&root, b"nested/sub/T-1.md/child", b"x", None)
+                .unwrap_err();
+        assert!(
+            non_dir_err.contains("refusing symlinked or non-directory parent"),
+            "{non_dir_err}"
+        );
+        let git_err =
+            atomic_replace_worktree_file(&root, b".git/hooks/post-checkout", b"x", Some(0o755))
+                .unwrap_err();
+        assert!(git_err.contains("unsafe worktree path"), "{git_err}");
+    }
+
+    #[test]
+    fn install_worktree_alias_rename_anchors_to_parent_fd_and_refuses_symlinked_parents() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(root.join("archive/0")).unwrap();
+        fs::create_dir(&outside).unwrap();
+
+        // 1. Nested real-directory alias rename preserves content, mode, and cleans temp/backup.
+        let src = root.join("archive/0/T-1 Alpha.md");
+        fs::write(&src, b"old\n").unwrap();
+        let src_id = FileIdentity::from_metadata(&fs::symlink_metadata(&src).unwrap());
+        install_worktree_alias_rename(
+            &root,
+            b"archive/0/T-1 Alpha.md",
+            b"archive/0/T-1 ALPHA.md",
+            b"new\n",
+            Some(0o755),
+            src_id,
+        )
+        .unwrap();
+        let dst = root.join("archive/0/T-1 ALPHA.md");
+        assert_eq!(fs::read(&dst).unwrap(), b"new\n");
+        assert_eq!(
+            fs::symlink_metadata(&dst).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        let remaining: Vec<_> = fs::read_dir(root.join("archive/0"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining, vec!["T-1 ALPHA.md".to_string()]);
+
+        // 2. Rejects source identity mismatch and leaves no temp/backup files behind.
+        let dst_id = FileIdentity::from_metadata(&fs::symlink_metadata(&dst).unwrap());
+        let wrong_id = FileIdentity {
+            dev: dst_id.dev,
+            ino: dst_id.ino.wrapping_add(1),
+        };
+        let mismatch_err = install_worktree_alias_rename(
+            &root,
+            b"archive/0/T-1 ALPHA.md",
+            b"archive/0/T-1 alpha.md",
+            b"should-not-write\n",
+            None,
+            wrong_id,
+        )
+        .unwrap_err();
+        assert!(
+            mismatch_err.contains("task rename source changed"),
+            "{mismatch_err}"
+        );
+        assert_eq!(fs::read(&dst).unwrap(), b"new\n");
+        let remaining_after_mismatch: Vec<_> = fs::read_dir(root.join("archive/0"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining_after_mismatch, vec!["T-1 ALPHA.md".to_string()]);
+
+        // 3. Rejects symlinked parent directory even when outside file matches expected_src_id.
+        let outside_file = outside.join("T-2 Beta.md");
+        fs::write(&outside_file, b"keep-outside\n").unwrap();
+        let outside_id = FileIdentity::from_metadata(&fs::symlink_metadata(&outside_file).unwrap());
+        symlink(&outside, root.join("archive/1000")).unwrap();
+        let sym_err = install_worktree_alias_rename(
+            &root,
+            b"archive/1000/T-2 Beta.md",
+            b"archive/1000/T-2 BETA.md",
+            b"pwned\n",
+            Some(0o755),
+            outside_id,
+        )
+        .unwrap_err();
+        assert!(
+            sym_err.contains("refusing symlinked or non-directory parent"),
+            "{sym_err}"
+        );
+        assert_eq!(fs::read(&outside_file).unwrap(), b"keep-outside\n");
+        let outside_entries: Vec<_> = fs::read_dir(&outside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(outside_entries, vec!["T-2 Beta.md".to_string()]);
+
+        // 4. Rejects mismatched parent directories.
+        let parent_err = install_worktree_alias_rename(
+            &root,
+            b"archive/0/T-1 ALPHA.md",
+            b"T-1 alpha.md",
+            b"x\n",
+            None,
+            src_id,
+        )
+        .unwrap_err();
+        assert!(
+            parent_err.contains("must share parent directory"),
+            "{parent_err}"
+        );
     }
 }
