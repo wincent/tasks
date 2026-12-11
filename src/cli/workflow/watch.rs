@@ -17,17 +17,17 @@ use super::status::{
     ActivityState, HomeAbbreviator, StatusTaskEntry, describe_task_activity_with_probe,
 };
 
-pub const WATCH_FAST_THRESHOLD: Duration = Duration::from_secs(30);
-pub const WATCH_COMPACT_THRESHOLD: Duration = Duration::from_secs(120);
-pub const WATCH_FAST_STEP: Duration = Duration::from_millis(100);
-pub const WATCH_SLOW_STEP: Duration = Duration::from_secs(1);
+const WATCH_FAST_THRESHOLD: Duration = Duration::from_secs(30);
+const WATCH_COMPACT_THRESHOLD: Duration = Duration::from_secs(120);
+const WATCH_FAST_STEP: Duration = Duration::from_millis(100);
+const WATCH_SLOW_STEP: Duration = Duration::from_secs(1);
 pub const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub const WATCH_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 pub const WATCH_ENTER: &str = "\x1b[?1049h\x1b[?25l";
 pub const WATCH_LEAVE: &str = "\x1b[?25h\x1b[?1049l";
 
-pub fn format_elapsed_duration(d: Duration) -> String {
+fn format_elapsed_duration(d: Duration) -> String {
     let total_secs = d.as_secs();
     if total_secs < WATCH_COMPACT_THRESHOLD.as_secs() {
         return format!("{total_secs}s");
@@ -42,7 +42,7 @@ pub fn format_elapsed_duration(d: Duration) -> String {
     }
 }
 
-pub fn format_activity_duration(d: Duration) -> String {
+fn format_activity_duration(d: Duration) -> String {
     if d < WATCH_FAST_THRESHOLD {
         let tenths = d.as_millis() / 100;
         return format!("{}.{}s", tenths / 10, tenths % 10);
@@ -50,7 +50,7 @@ pub fn format_activity_duration(d: Duration) -> String {
     format_elapsed_duration(d)
 }
 
-pub fn next_activity_step(age: Duration) -> Duration {
+fn next_activity_step(age: Duration) -> Duration {
     if age < WATCH_FAST_THRESHOLD {
         let step_ns = WATCH_FAST_STEP.as_nanos();
         let rem = age.as_nanos() % step_ns;
@@ -62,7 +62,7 @@ pub fn next_activity_step(age: Duration) -> Duration {
     }
 }
 
-pub fn next_elapsed_step(elapsed: Duration) -> Duration {
+fn next_elapsed_step(elapsed: Duration) -> Duration {
     let step_ns = WATCH_SLOW_STEP.as_nanos();
     let rem = elapsed.as_nanos() % step_ns;
     Duration::from_nanos((step_ns - rem) as u64)
@@ -82,16 +82,16 @@ struct TrackedSession {
 
 /// Incremental per-task Pi session activity cache matching Go `sessionActivityCache`.
 #[derive(Default)]
-pub struct SessionActivityCache {
+struct SessionActivityCache {
     sessions: HashMap<usize, TrackedSession>,
 }
 
 impl SessionActivityCache {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self::default()
     }
 
-    pub fn poll(
+    fn poll(
         &mut self,
         number: usize,
         record: Option<&TaskSessionRecord>,
@@ -126,11 +126,11 @@ impl SessionActivityCache {
         act
     }
 
-    pub fn prune(&mut self, seen: &HashSet<usize>) {
+    fn prune(&mut self, seen: &HashSet<usize>) {
         self.sessions.retain(|n, _| seen.contains(n));
     }
 
-    pub fn close(&mut self) {
+    fn close(&mut self) {
         self.sessions.clear();
     }
 }
@@ -166,11 +166,11 @@ pub struct WatchSnapshot {
     pub err: Option<String>,
 }
 
-pub fn watch_snapshot_idle(snapshot: &WatchSnapshot) -> bool {
+fn watch_snapshot_idle(snapshot: &WatchSnapshot) -> bool {
     snapshot.err.is_none() && !snapshot.merging && snapshot.tasks.is_empty()
 }
 
-pub fn watch_state_interval(snapshot: &WatchSnapshot) -> Duration {
+fn watch_state_interval(snapshot: &WatchSnapshot) -> Duration {
     if watch_snapshot_idle(snapshot) {
         WATCH_IDLE_POLL_INTERVAL
     } else {
@@ -178,7 +178,7 @@ pub fn watch_state_interval(snapshot: &WatchSnapshot) -> Duration {
     }
 }
 
-pub fn next_watch_wait(snapshot: &WatchSnapshot, now: SystemTime) -> (Duration, bool) {
+fn next_watch_wait(snapshot: &WatchSnapshot, now: SystemTime) -> (Duration, bool) {
     let mut wait = watch_state_interval(snapshot);
     let mut poll_on_wake = true;
     for task in &snapshot.tasks {
@@ -201,7 +201,7 @@ pub fn next_watch_wait(snapshot: &WatchSnapshot, now: SystemTime) -> (Duration, 
     (wait, poll_on_wake)
 }
 
-pub fn render_watch_lines(
+fn render_watch_lines(
     p: Presentation,
     home: &HomeAbbreviator,
     prefix: &str,
@@ -289,7 +289,7 @@ pub fn render_watch_lines(
     lines
 }
 
-pub fn format_watch_frame(lines: &[String]) -> String {
+fn format_watch_frame(lines: &[String]) -> String {
     let mut out = String::from("\x1b[?2026h\x1b[H");
     for (i, line) in lines.iter().enumerate() {
         if i > 0 {

@@ -13,7 +13,7 @@ mod worktrees;
 pub use cleanup::{apply_cleanup, run_cleanup};
 pub use detached::{
     DetachedLaunch, DetachedReady, DetachedReadyReporter, DetachedRuntime,
-    launch_detached_background, print_detached_launch, run_detached_command,
+    launch_detached_background, run_detached_command,
 };
 pub use editor::{
     EditorDraft, EditorRunError, create_editor_draft, resolve_editor_command, run_editor_command,
@@ -28,8 +28,8 @@ pub use parallel::{
 };
 pub use sessions::{
     TaskSessionRecord, acquire_task_lock, check_task_unlocked, checkout_session_path,
-    legacy_session, legacy_session_launch_path, pi_sessions_dir, prepare_pi_session,
-    read_task_session, run_lock_path, task_lock_busy_error, task_lock_path, write_task_session,
+    legacy_session, legacy_session_launch_path, prepare_pi_session, read_task_session,
+    run_lock_path, task_lock_path, write_task_session,
 };
 pub use status::{
     ActivityState, DescribedTaskActivity, HomeAbbreviator, StatusReport, StatusReportResult,
@@ -37,19 +37,14 @@ pub use status::{
     describe_task_activity_in_state, render_status_report,
 };
 pub use watch::{
-    SessionActivityCache, WATCH_COMPACT_THRESHOLD, WATCH_ENTER, WATCH_FAST_STEP,
-    WATCH_FAST_THRESHOLD, WATCH_IDLE_POLL_INTERVAL, WATCH_LEAVE, WATCH_POLL_INTERVAL,
-    WATCH_SLOW_STEP, WatchError, WatchProgramStatus, WatchSnapshot, WatchStateCollector,
-    WatchWaitEvent, WatchedTask, format_activity_duration, format_elapsed_duration,
-    format_watch_frame, next_activity_step, next_elapsed_step, next_watch_wait, render_watch_lines,
-    watch_snapshot_idle, watch_state_interval, watch_status_interactive, watch_status_loop,
-    watch_status_loop_with_status, watch_status_scoped_with_clock, watch_status_with_clock,
+    WATCH_ENTER, WATCH_IDLE_POLL_INTERVAL, WATCH_LEAVE, WATCH_POLL_INTERVAL, WatchError,
+    WatchProgramStatus, WatchSnapshot, WatchStateCollector, WatchWaitEvent, WatchedTask,
+    watch_status_interactive, watch_status_loop, watch_status_loop_with_status,
+    watch_status_scoped_with_clock, watch_status_with_clock,
 };
 pub use worktrees::{
     TaskCheckout, checkout_use_lock_path, default_task_worktree_dir, ensure_task_worktree,
-    ensure_worktree_parent, find_checkout, find_selected_checkout, find_task_worktree,
-    is_task_branch_for_id, planned_worktree_parent, task_branch_name, task_branch_number,
-    task_worktree_name,
+    find_checkout, find_task_worktree, planned_worktree_parent, task_branch_number,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
