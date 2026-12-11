@@ -106,7 +106,6 @@ pub fn peel_commit(opened: &OpenedRepository, id: gix::ObjectId) -> Result<gix::
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefTarget {
-    pub name: String,
     pub id: Option<gix::ObjectId>,
     pub symbolic: Option<String>,
 }
@@ -143,12 +142,10 @@ pub fn try_reference_exact(
     };
     let target = match reference.target() {
         gix::refs::TargetRef::Object(oid) => RefTarget {
-            name: name.to_owned(),
             id: Some(oid.to_owned()),
             symbolic: None,
         },
         gix::refs::TargetRef::Symbolic(sym) => RefTarget {
-            name: name.to_owned(),
             id: None,
             symbolic: Some(sym.as_bstr().to_str_lossy().into_owned()),
         },
@@ -244,12 +241,10 @@ pub fn references_with_prefix(
         let name = reference.name().as_bstr().to_str_lossy().into_owned();
         let target = match reference.target() {
             gix::refs::TargetRef::Object(oid) => RefTarget {
-                name: name.clone(),
                 id: Some(oid.to_owned()),
                 symbolic: None,
             },
             gix::refs::TargetRef::Symbolic(sym) => RefTarget {
-                name: name.clone(),
                 id: None,
                 symbolic: Some(sym.as_bstr().to_str_lossy().into_owned()),
             },
