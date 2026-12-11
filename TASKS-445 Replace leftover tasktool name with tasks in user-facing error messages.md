@@ -1,6 +1,6 @@
 # TASKS-445: Replace leftover tasktool name with tasks in user-facing error messages
 
-Status: open
+Status: active
 
 ## Description
 
