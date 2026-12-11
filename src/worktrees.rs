@@ -487,7 +487,7 @@ pub fn preflight_worktree_tree(
                 if let Some(ops) = external_filters.get(driver_name.as_ref()) {
                     if ops.contains("smudge") || ops.contains("process") {
                         return Err(format!(
-                            "path '{}' requires external filter '{}'; tasktool does not execute external filters",
+                            "path '{}' requires external filter '{}'; tasks does not execute external filters",
                             rela_path, driver_name
                         ));
                     }

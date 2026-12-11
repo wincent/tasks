@@ -925,7 +925,7 @@ pub fn status_and_index_audit(
                     if let Some(ops) = ext_filters.get(name.as_ref()) {
                         if ops.contains("clean") || ops.contains("process") {
                             return Err(format!(
-                                "path '{}' requires external filter '{}'; tasktool does not execute external filters",
+                                "path '{}' requires external filter '{}'; tasks does not execute external filters",
                                 p, name
                             ));
                         }

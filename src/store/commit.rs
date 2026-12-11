@@ -874,7 +874,7 @@ pub(super) fn validate_mutation_filters(
                 if let Some(ops) = ext_filters.get(driver.as_ref()) {
                     if ops.contains("clean") || ops.contains("process") {
                         return Err(format!(
-                            "path '{rel}' requires external filter '{driver}'; tasktool does not execute external filters"
+                            "path '{rel}' requires external filter '{driver}'; tasks does not execute external filters"
                         ));
                     }
                 }

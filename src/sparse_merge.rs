@@ -44,11 +44,11 @@ impl std::fmt::Display for SparseMergeError {
             }
             SparseMergeError::ExternalMergeDriver { path, driver } => write!(
                 f,
-                "path '{path}' requires external merge driver '{driver}'; tasktool does not execute external drivers (no text fallback)"
+                "path '{path}' requires external merge driver '{driver}'; tasks does not execute external drivers (no text fallback)"
             ),
             SparseMergeError::ExternalFilter { path, driver } => write!(
                 f,
-                "path '{path}' requires external filter '{driver}'; tasktool does not execute external filters"
+                "path '{path}' requires external filter '{driver}'; tasks does not execute external filters"
             ),
             SparseMergeError::StagedConflict(p) => {
                 write!(f, "merge would overwrite staged changes at \"{p}\"")
