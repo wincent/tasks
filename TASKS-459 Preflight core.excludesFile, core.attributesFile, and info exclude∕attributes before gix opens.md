@@ -1,6 +1,6 @@
 # TASKS-459: Preflight core.excludesFile, core.attributesFile, and info exclude/attributes before gix opens
 
-Status: open
+Status: active
 
 ## Description
 
