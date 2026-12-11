@@ -14,7 +14,7 @@ use crate::state::{
     validate_existing_state_dir,
 };
 use crate::store::format_id;
-use crate::tail::{ActivityTracker, validate_header};
+use crate::tail::{ActivityTracker, MAX_SESSION_HEADER_BYTES, validate_header};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskSessionRecord {
@@ -545,8 +545,6 @@ pub fn prepare_pi_session(
     write_task_session(state_dir, number, &record)?;
     Ok(record)
 }
-
-const MAX_SESSION_HEADER_BYTES: u64 = 64 << 10;
 
 pub(super) fn open_validated_session(
     record: &TaskSessionRecord,

@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
 
 use gix::bstr::ByteSlice;
 use gix::index::entry::Flags as IndexFlags;
@@ -10,7 +9,7 @@ use crate::history::{TOPIC_BLOB_INVALID_UTF8, TOPIC_BLOB_TOPIC_HEADER, scan_topi
 use crate::inspect::{
     STATUS_CONFLICTED, STATUS_INDEX_DELETED, STATUS_WT_DELETED, status_and_index_audit,
 };
-use crate::safe_fs::{SafeFsError, open_regular_file};
+use crate::safe_fs::{SafeFsError, read_regular_file};
 use crate::transactions::validate_index_format_file;
 
 use super::scan::metadata_parents;
@@ -251,8 +250,8 @@ impl<'a> TaskStore<'a> {
                 }
             }
             let full = self.worktree_path.join(&name);
-            let mut file = match open_regular_file(&full, true) {
-                Ok((f, _)) => f,
+            let buf = match read_regular_file(&full, true) {
+                Ok((buf, _)) => buf,
                 Err(SafeFsError::NotFound) => {
                     if candidate.allow_missing {
                         continue;
@@ -264,18 +263,10 @@ impl<'a> TaskStore<'a> {
                 Err(SafeFsError::NotRegularFile) => {
                     return Err(format!("read topic in {name}: task must be a regular file"));
                 }
-                Err(SafeFsError::TooLarge(limit)) => {
-                    return Err(format!(
-                        "read topic in {name}: file exceeds maximum size of {limit} bytes"
-                    ));
-                }
-                Err(SafeFsError::Io(e)) => {
-                    return Err(format!("read topic in {name}: {e}"));
+                Err(other) => {
+                    return Err(format!("read topic in {name}: {other}"));
                 }
             };
-            let mut buf = Vec::new();
-            file.read_to_end(&mut buf)
-                .map_err(|e| format!("read topic in {name}: {e}"))?;
             let text = std::str::from_utf8(&buf)
                 .map_err(|_| format!("read topic in {name}: task must be UTF-8"))?;
             let topic = parse_topic(text).map_err(|e| format!("read topic in {name}: {e}"))?;
