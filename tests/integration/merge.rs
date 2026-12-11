@@ -13,8 +13,8 @@ use crate::fixtures::{
     write_executable,
 };
 use tasks::cli::workflow::{
-    TaskSessionRecord, merge_task, merge_task_with_presentation_and_cwd, read_task_session,
-    resolve_hooks_dir, run_hook_if_present_streaming, write_task_session,
+    TaskSessionRecord, checkout_use_lock_path, merge_task, merge_task_with_presentation_and_cwd,
+    read_task_session, resolve_hooks_dir, run_hook_if_present_streaming, write_task_session,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::{
@@ -2758,6 +2758,100 @@ fn auto_removal_fails_closed_on_ticket_read_errors_and_pinned_refs() {
             "task worktree must be kept when {locked_ref} cannot be pinned"
         );
     }
+}
+
+#[test]
+fn auto_removal_waits_for_transient_merge_lock_and_removes_checkout() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    let wt = setup_committed_task_worktree(
+        &repo,
+        &home,
+        &tmp,
+        "Transient merge lock",
+        "wt-transient-lock",
+        "feat.txt",
+        "feat\n",
+    );
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let mut store = TaskStore::open(&opened, &env).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let merge_lock_path = state_dir.join("merge.lock");
+    let lease_path = checkout_use_lock_path(&state_dir, "MRG-1");
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_for_cb = Arc::clone(&done);
+    let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+
+    let mut out = PreAutoRemoveWriter::new(move || {
+        // Hold `merge.lock` exclusively right before `auto_remove_merged_checkout`
+        // starts, simulating a sibling worker acquiring `merge.lock` after
+        // `publish_merge` releases it.
+        let merge_lock = StateLock::try_exclusive(&merge_lock_path).unwrap();
+        let handle = std::thread::spawn(move || {
+            // `auto_remove_merged_checkout` acquires the checkout-use lease
+            // before waiting on `merge.lock`. Wait until it holds the lease
+            // (or finishes early on regression), verify it remains blocked on
+            // `merge.lock`, then release `merge.lock`.
+            wait_until(
+                Duration::from_secs(15),
+                "auto_remove_merged_checkout holding checkout lease while waiting on merge.lock",
+                || {
+                    probe_lock_held(&lease_path).unwrap_or(false)
+                        || done_for_cb.load(Ordering::Acquire)
+                },
+            );
+            let entered = probe_lock_held(&lease_path).unwrap_or(false);
+            let still_waiting = if entered {
+                std::thread::sleep(Duration::from_millis(50));
+                probe_lock_held(&lease_path).unwrap_or(false)
+            } else {
+                false
+            };
+            drop(merge_lock);
+            entered && still_waiting
+        });
+        handle_tx.send(handle).unwrap();
+    });
+    let mut err_buf = Vec::new();
+    let merge_res = merge_task_with_presentation_and_cwd(
+        &opened,
+        &env,
+        &mut store,
+        &repo,
+        1,
+        None,
+        &test_sig_env(),
+        &mut out,
+        &mut err_buf,
+        Presentation::default(),
+        Presentation::default(),
+    );
+    done.store(true, Ordering::Release);
+    let observed_wait = handle_rx
+        .try_recv()
+        .ok()
+        .map(|releaser| releaser.join().unwrap())
+        .unwrap_or(false);
+
+    merge_res.expect("merge_task must succeed");
+    let out_str = String::from_utf8_lossy(&out.buf);
+    let err_str = String::from_utf8_lossy(&err_buf);
+    assert!(out_str.contains("merged into local main."), "out={out_str}");
+    assert!(
+        observed_wait,
+        "expected auto_remove_merged_checkout to hold checkout lease and wait while merge.lock was held; stderr={err_str}"
+    );
+    assert!(
+        !err_str.contains("Kept checkout"),
+        "expected merged checkout to be removed cleanly, got: {err_str}"
+    );
+    assert!(
+        !wt.exists(),
+        "merged task worktree must be removed once transient merge.lock is released"
+    );
 }
 
 #[test]
