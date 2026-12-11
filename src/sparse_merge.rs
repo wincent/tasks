@@ -750,7 +750,7 @@ fn plan_sparse_transition(
     for (p, snap) in &current {
         if !after.contains_key(p) {
             removed_by_lower
-                .entry(p.to_str_lossy().to_ascii_lowercase())
+                .entry(p.to_str_lossy().to_lowercase())
                 .or_default()
                 .push((p.clone(), snap.clone()));
         }
@@ -976,7 +976,7 @@ fn check_worktree_path_clean(
         }
         // Untracked path exists on disk! Check for case-only rename alias first.
         if has_next && stat.kind != WorktreeEntryKind::Dir {
-            let lower = path.to_str_lossy().to_ascii_lowercase();
+            let lower = path.to_str_lossy().to_lowercase();
             if let Some(cands) = removed_by_lower.get(&lower) {
                 for (cand_path, cand_snap) in cands {
                     if cand_path.as_bstr() == path {
