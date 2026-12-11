@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::fixtures::{
-    TASKS_BIN, clean_env, create_task_record, init_tasks_repo, init_tasks_repo_with,
-    invoke_cli as invoke, run_git, run_tasks_piped, tasks_cmd, test_sig_env, write_executable,
+    ChildGuard, TASKS_BIN, clean_env, create_task_record, init_tasks_repo, init_tasks_repo_with,
+    invoke_cli as invoke, run_git, run_tasks_piped, tasks_cmd, test_sig_env, wait_until,
+    write_executable,
 };
 use tasks::cli::workflow::{
     TaskSessionRecord, merge_task, merge_task_with_presentation_and_cwd, read_task_session,
@@ -2730,14 +2731,6 @@ fn merge_reports_invalid_checkout_when_nested_worktree_loses_git_file() {
     );
 }
 
-fn wait_until_condition(timeout: Duration, desc: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while !cond() {
-        assert!(Instant::now() < deadline, "timed out waiting for {desc}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
 #[test]
 fn publish_merge_phase2_coordinates_with_metadata_lock_and_external_store_ref_lock() {
     // 1. Metadata lock + `refs/heads/tasks.lock` held right as `publish_merge`
@@ -2788,15 +2781,17 @@ fn publish_merge_phase2_coordinates_with_metadata_lock_and_external_store_ref_lo
         let merge_lock_path = state_dir.join("merge.lock");
         let meta_lock_path = metadata_lock_path(&opened.common_dir);
 
-        let child = tasks_cmd(&repo, &home)
-            .args(["merge", "1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn tasks merge 1");
+        let child = ChildGuard::new(
+            tasks_cmd(&repo, &home)
+                .args(["merge", "1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn tasks merge 1"),
+        );
 
-        wait_until_condition(Duration::from_secs(15), "pre-merge-commit ready", || {
+        wait_until(Duration::from_secs(15), "pre-merge-commit ready", || {
             hook_ready.exists()
         });
 
@@ -2867,7 +2862,7 @@ fn publish_merge_phase2_coordinates_with_metadata_lock_and_external_store_ref_lo
 
         // Wait until `tasks merge 1` enters Phase 2 (`merge.lock` held while blocked
         // on `metadata_lock`).
-        wait_until_condition(
+        wait_until(
             Duration::from_secs(15),
             "worker B acquiring merge.lock in Phase 2",
             || probe_lock_held(&merge_lock_path).unwrap_or(false),
@@ -2943,15 +2938,17 @@ fn publish_merge_phase2_coordinates_with_metadata_lock_and_external_store_ref_lo
         let merge_lock_path = state_dir.join("merge.lock");
         let meta_lock_path = metadata_lock_path(&opened.common_dir);
 
-        let child = tasks_cmd(&repo, &home)
-            .args(["merge", "1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn tasks merge 1");
+        let child = ChildGuard::new(
+            tasks_cmd(&repo, &home)
+                .args(["merge", "1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn tasks merge 1"),
+        );
 
-        wait_until_condition(
+        wait_until(
             Duration::from_secs(15),
             "ext pre-merge-commit ready",
             || hook_ready.exists(),
@@ -2970,7 +2967,7 @@ fn publish_merge_phase2_coordinates_with_metadata_lock_and_external_store_ref_lo
 
         // Wait until `tasks merge 1` holds BOTH `merge.lock` and `metadata_lock`,
         // proving it has entered the Phase 2 `RefTransaction::prepare` retry loop.
-        wait_until_condition(
+        wait_until(
             Duration::from_secs(15),
             "worker entering Phase 2 with both merge.lock and metadata_lock",
             || {
