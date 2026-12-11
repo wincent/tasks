@@ -1,6 +1,6 @@
 # TASKS-476: Align build_version.rs Git env scrubbing and move resolve_version_precedence to cli unit tests
 
-Status: active
+Status: merged
 
 ## Description
 
