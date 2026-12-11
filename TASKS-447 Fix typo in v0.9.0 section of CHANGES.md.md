@@ -1,6 +1,6 @@
 # TASKS-447: Fix typo in v0.9.0 section of CHANGES.md
 
-Status: open
+Status: active
 
 ## Description
 
