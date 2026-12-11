@@ -45,7 +45,7 @@ use workflow::{
     task_branch_number, watch_status_interactive,
 };
 
-pub const fn resolve_version<'a>(
+const fn resolve_version<'a>(
     release_version: Option<&'a str>,
     build_version: Option<&'a str>,
     fallback: &'a str,
@@ -2687,6 +2687,36 @@ mod tests {
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn resolve_version_precedence() {
+        assert_eq!(
+            resolve_version(
+                Some("v1.2.3"),
+                Some("v1.2.4-0.20260101000000-abcdef123456"),
+                "v0.10.0"
+            ),
+            "v1.2.3"
+        );
+        assert_eq!(
+            resolve_version(
+                Some(""),
+                Some("v0.10.1-0.20260101000000-abcdef123456"),
+                "v0.10.0"
+            ),
+            "v0.10.1-0.20260101000000-abcdef123456"
+        );
+        assert_eq!(
+            resolve_version(
+                None,
+                Some("v0.10.1-0.20260101000000-abcdef123456"),
+                "v0.10.0"
+            ),
+            "v0.10.1-0.20260101000000-abcdef123456"
+        );
+        assert_eq!(resolve_version(None, Some(""), "v0.10.0"), "v0.10.0");
+        assert_eq!(resolve_version(None, None, "v0.10.0"), "v0.10.0");
     }
 
     #[test]
