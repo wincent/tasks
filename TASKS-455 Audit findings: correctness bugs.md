@@ -1,6 +1,6 @@
 # TASKS-455: Audit findings: correctness bugs
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -55,3 +55,18 @@ Status: open
 - **Location**: `src/discovery.rs:77-80` (`DiscoveryEnv::from_process_env`)
 - **Rationale**: `from_process_env` checks `matches!(std::env::var("GIT_CONFIG_NOSYSTEM").ok().as_deref(), Some("1" | "true" | "yes" | "on"))`, whereas Git (`git_env_bool("GIT_CONFIG_NOSYSTEM", 0)`) and `parse_git_bool` / `parse_discovery_across_fs` (`src/discovery.rs:808, 997`) parse booleans case-insensitively. Setting `GIT_CONFIG_NOSYSTEM=TRUE` or `GIT_CONFIG_NOSYSTEM=Yes` suppresses `/etc/gitconfig` in `git` but not in `tasks`.
 - **Recommended fix**: Lowercase the value (or use `parse_git_bool` / `to_ascii_lowercase()`) in `DiscoveryEnv::from_process_env` at `src/discovery.rs:77-80` so `GIT_CONFIG_NOSYSTEM` matches Git's case-insensitive boolean parsing.
+
+## Closed (2026-12-11T16:54:12Z)
+
+Split all findings into focused implementation tasks:
+
+- `TASKS-462`: Restrict CRC-24 checksum line skipping in validate_armor to OpenPGP (Finding 1)
+- `TASKS-463`: Re-verify candidate ticket cleanliness and destination under lock in tasks cleanup --apply (Finding 2)
+- `TASKS-464`: Harden discovery workdir validation, pre-read .git symlink ownership, and GIT_CONFIG_NOSYSTEM parsing (Finding 8, grouped with `TASKS-454` Findings 4 and 6)
+- `TASKS-466`: Detect mid-run destination retargets and pass expected_topic in launch_pi_with_detached (Finding 3)
+- `TASKS-467`: Acquire merge.lock with a timeout in auto_remove_merged_checkout (Finding 4)
+- `TASKS-468`: Use Unicode case folding for case-only rename detection in sparse_merge (Finding 5)
+- `TASKS-469`: Use non-strict read_any and read_for_display in inspect_final_parallel_tasks and cmd_tail (Finding 6)
+- `TASKS-472`: Remove dead DetachedRuntime fields, trim unused workflow re-exports, and validate Topic in ensure_task_worktree (Finding 7, grouped with `TASKS-457` Findings 1 and 5)
+
+Rejected/deferred: None.
