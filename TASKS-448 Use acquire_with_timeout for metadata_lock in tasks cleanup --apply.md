@@ -1,6 +1,6 @@
 # TASKS-448: Use acquire_with_timeout for metadata_lock in tasks cleanup --apply
 
-Status: open
+Status: active
 
 ## Description
 
