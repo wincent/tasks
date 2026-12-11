@@ -1,6 +1,6 @@
 # TASKS-470: Remove dead RunResult.raw_os_error and unused plumbing in hooks.rs
 
-Status: open
+Status: active
 
 ## Description
 
