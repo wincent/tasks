@@ -1,6 +1,6 @@
 # TASKS-478: Add shared test fixtures and replace hardcoded PATH values across integration tests
 
-Status: active
+Status: blocked
 
 ## Description
 
