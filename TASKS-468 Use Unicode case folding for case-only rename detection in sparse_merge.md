@@ -1,6 +1,6 @@
 # TASKS-468: Use Unicode case folding for case-only rename detection in sparse_merge
 
-Status: open
+Status: active
 
 ## Description
 
