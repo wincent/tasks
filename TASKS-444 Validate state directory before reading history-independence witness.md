@@ -1,6 +1,6 @@
 # TASKS-444: Validate state directory before reading history-independence witness
 
-Status: active
+Status: merged
 
 ## Description
 
