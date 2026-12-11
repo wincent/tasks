@@ -1,5 +1,10 @@
 # Changes
 
+## v0.12.0 — 2026-12-11
+
+- feat: add an optional `task_branch_prefix` setting (defaulting to `task/`) to [`.tasks.yml`](https://github.com/wincent/tasks/blob/v0.12.0/docs/usage/configuration.md#repository-configuration) so repositories can customize task branch prefixes (eg. `alice/` or `alice-`).
+- feat: allow mutating and launching commands (`init`, `create`, `comment`, `close`, `edit`, `archive`, `unarchive`, `store`, `go`, `run`, `pi`, `merge`, and `cleanup --apply`) to run from the top-level project directory of a "bare repository + worktree" layout (as implemented by [`git wt`](https://github.com/wincent/wincent/blob/052fe0cdae910cfc543c19bf4fabb88c5d2aac89/aspects/dotfiles/files/.zsh/bin/git-wt)), while continuing to reject traditional bare repositories and `.git/` directories.
+
 ## v0.11.0 — 2026-12-08
 
 - feat: port `tasks` from Go and `libgit2` to pure Rust and `gitoxide` (`gix`), shipping self-contained binaries with faster cold-start performance and no external `libgit2` runtime dependency (only standard OS system libraries). See [ADR-0013](https://github.com/wincent/tasks/blob/v0.11.0/docs/adrs/0013-rust-and-gitoxide-port.md) for details.
