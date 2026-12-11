@@ -1,16 +1,15 @@
 use std::cell::Cell;
 use std::fs;
-use std::io::Read;
 use std::os::unix::fs::symlink;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::common::{make_fifo, send_signal};
 use crate::fixtures::{
-    CliOpts, clean_env, create_task_record, init_tasks_repo, init_tasks_repo_with, invoke_cli,
-    invoke_cli_with as invoke, open_pty_pair, run_git, set_task_status, tasks_cmd, test_sig_env,
+    CliOpts, PtyStdioMode, PtyUntilOptions, clean_env, create_task_record, init_tasks_repo,
+    init_tasks_repo_with, invoke_cli, invoke_cli_with as invoke, run_cmd_pty_until, run_git,
+    set_task_status, tasks_cmd, test_sig_env,
 };
 
 use tasks::cli::workflow::{
@@ -734,59 +733,29 @@ fn status_watch_validation_and_real_pty_sigint_clean_exit() {
     fs::create_dir_all(&xdg).unwrap();
 
     let run_pty_watch = |extra_env: &[(&str, &str)]| -> (Option<i32>, String, String) {
-        let (mut master, slave) = open_pty_pair(24, 100, false);
-        let slave_out = slave.try_clone().unwrap();
         let mut cmd = tasks_cmd(&repo_dir, &fake_home);
         cmd.args(["status", "--watch"])
             .env("XDG_CONFIG_HOME", &xdg)
             .env("TERM", "xterm-256color")
-            .env("TMUX", "/tmp/tmux-1,1,0")
-            .stdin(Stdio::from(slave))
-            .stdout(Stdio::from(slave_out))
-            .stderr(Stdio::piped());
+            .env("TMUX", "/tmp/tmux-1,1,0");
         for &(k, v) in extra_env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn tasks status --watch");
-        drop(cmd);
-
-        let child_pid = child.id() as libc::pid_t;
-        let reader = std::thread::spawn(move || {
-            let mut captured = Vec::new();
-            let mut buf = [0u8; 4096];
-            let mut sent_sigint = false;
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                match master.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        captured.extend_from_slice(&buf[..n]);
-                        if !sent_sigint {
-                            let s = String::from_utf8_lossy(&captured);
-                            if s.contains("\x1b[?2026l") {
-                                sent_sigint = true;
-                                let _ = send_signal(child_pid, libc::SIGINT);
-                            }
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-                if Instant::now() > deadline {
-                    let _ = send_signal(child_pid, libc::SIGKILL);
-                    break;
-                }
-            }
-            String::from_utf8_lossy(&captured).into_owned()
-        });
-
-        let mut stderr_text = String::new();
-        if let Some(mut se) = child.stderr.take() {
-            let _ = se.read_to_string(&mut stderr_text);
-        }
-        let status = child.wait().expect("wait child");
-        let pty_out = reader.join().expect("join pty reader");
-        (status.signal(), pty_out, stderr_text)
+        let out = run_cmd_pty_until(
+            cmd,
+            PtyUntilOptions {
+                rows: 24,
+                cols: 100,
+                disable_onlcr: false,
+                stdio: PtyStdioMode::StdinStdoutPipedStderr,
+                timeout: Duration::from_secs(10),
+            },
+            b"\x1b[?2026l",
+            |child_pid| {
+                send_signal(child_pid, libc::SIGINT).expect("send SIGINT to tasks status --watch");
+            },
+        );
+        (out.status.signal(), out.pty_output, out.stderr)
     };
 
     // With TMUX + default terminal.status=true -> emits working + clear, restores alt-screen, dies via SIGINT (WIFSIGNALED).

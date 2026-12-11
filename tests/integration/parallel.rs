@@ -1,7 +1,6 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -10,9 +9,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::common::{PidGuard, ProcessGroupGuard, pgid_alive, pid_alive, send_signal};
 use crate::fixtures::{
-    PtyRunConfig, clean_env, create_task, init_tasks_repo, open_pty_pair, read_pid_file,
-    run_tasks_piped, run_tasks_pty_combined, set_task_status, tasks_cmd, test_sig_env, wait_until,
-    write_executable,
+    ChildGuard, PtyRunConfig, PtyStdioMode, PtyUntilOptions, clean_env, create_task,
+    init_tasks_repo, read_pid_file, run_cmd_pty_until, run_tasks_piped, run_tasks_pty_combined,
+    set_task_status, tasks_cmd, test_sig_env, wait_until, write_executable,
 };
 
 use tasks::cli::workflow::{
@@ -736,69 +735,39 @@ fn parallel_real_pty_watch_and_sigint_clean_termination() {
     let orig_path = std::env::var("PATH").unwrap_or_default();
     let test_path = format!("{}:{orig_path}", bin_dir.display());
 
-    let (mut master, slave) = open_pty_pair(30, 120, false);
-    let slave_out = slave.try_clone().unwrap();
-    let slave_err = slave.try_clone().unwrap();
-
-    let mut child = tasks_cmd(&repo_dir, tmp.path())
-        .args(["run", "--parallel", "1", "2"])
+    let mut cmd = tasks_cmd(&repo_dir, tmp.path());
+    cmd.args(["run", "--parallel", "1", "2"])
         .env("PATH", &test_path)
         .env("TMUX", "/tmp/tmux-1000/default,123,0")
         .env("TERM", "tmux-256color")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::from(slave))
-        .stdout(Stdio::from(slave_out))
-        .stderr(Stdio::from(slave_err))
-        .spawn()
-        .unwrap();
+        .env("NO_COLOR", "1");
 
-    // Drain PTY master in background until EOF after child exits, signaling
-    // once alt-screen watch has entered.
-    let (enter_tx, enter_rx) = std::sync::mpsc::sync_channel::<()>(1);
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let mut saw_enter = false;
-        loop {
-            match master.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    buf.extend_from_slice(&chunk[..n]);
-                    if !saw_enter
-                        && buf
-                            .windows(WATCH_ENTER.len())
-                            .any(|w| w == WATCH_ENTER.as_bytes())
-                    {
-                        saw_enter = true;
-                        let _ = enter_tx.send(());
-                    }
-                }
-            }
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-
-    // Wait until both mock `pi` workers have started and record their process
-    // groups for cleanup (since `launch_pi` starts pi in its own session).
+    // Wait until alt-screen watch has entered and both mock `pi` workers have
+    // started, record their process groups for cleanup (since `launch_pi`
+    // starts pi in its own session), then send SIGINT to `tasks run --parallel`.
     let mut guard = ProcessGroupGuard::new();
     let mut pi_pids = Vec::new();
-    for n in [1usize, 2] {
-        let pid = read_pid_file(&pid_dir.join(format!("pi-{n}.pid")));
-        guard.push(pid);
-        pi_pids.push(pid);
-    }
-
-    // Wait until the PTY reader observes `WATCH_ENTER` so alt-screen watch is active.
-    enter_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("timed out waiting for WATCH_ENTER in PTY output");
-
-    // Send SIGINT to `tasks run --parallel`.
-    send_signal(child.id() as libc::pid_t, libc::SIGINT)
-        .expect("send SIGINT to tasks run --parallel");
-
-    let status = child.wait().unwrap();
-    let pty_out = reader.join().unwrap();
+    let out = run_cmd_pty_until(
+        cmd,
+        PtyUntilOptions {
+            rows: 30,
+            cols: 120,
+            disable_onlcr: false,
+            stdio: PtyStdioMode::Combined,
+            timeout: Duration::from_secs(10),
+        },
+        WATCH_ENTER.as_bytes(),
+        |child_pid| {
+            for n in [1usize, 2] {
+                let pid = read_pid_file(&pid_dir.join(format!("pi-{n}.pid")));
+                guard.push(pid);
+                pi_pids.push(pid);
+            }
+            send_signal(child_pid, libc::SIGINT).expect("send SIGINT to tasks run --parallel");
+        },
+    );
+    let status = out.status;
+    let pty_out = out.pty_output;
     wait_until(
         Duration::from_secs(5),
         "parallel mock pi process groups to exit on SIGINT",
@@ -895,14 +864,16 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
         ),
     );
 
-    let mut term_child = tasks_cmd(&repo_dir, tmp.path())
-        .args(["run", "--parallel", "3", "4"])
-        .env("PATH", &test_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let term_child = ChildGuard::new(
+        tasks_cmd(&repo_dir, tmp.path())
+            .args(["run", "--parallel", "3", "4"])
+            .env("PATH", &test_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
 
     let mut guard = ProcessGroupGuard::new();
     let mut term_pi_pids = Vec::new();
@@ -913,9 +884,8 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
     }
 
     let start = Instant::now();
-    send_signal(term_child.id() as libc::pid_t, libc::SIGTERM)
-        .expect("send SIGTERM to tasks run --parallel");
-    let term_status = term_child.wait().unwrap();
+    send_signal(term_child.pid(), libc::SIGTERM).expect("send SIGTERM to tasks run --parallel");
+    let term_status = term_child.wait_with_output().unwrap().status;
     wait_until(
         Duration::from_secs(5),
         "parallel mock pi process groups to exit on SIGTERM",

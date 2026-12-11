@@ -3,7 +3,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::common::{PidGuard, send_signal};
+use crate::common::send_signal;
 use crate::fixtures::{
     PtyRunConfig, SplitPtyMode, create_task, init_tasks_repo, run_tasks_piped,
     run_tasks_stdout_pty, spawn_split_pty, tasks_cmd, wait_until, write_executable,
@@ -212,9 +212,7 @@ exec sleep 10
             .env("GLOW_READY", &ready)
             .args(["show", "1"]);
 
-        let mut guard = PidGuard::new();
         let child = spawn_split_pty(cmd, SplitPtyMode::Stdout, 40, 120, false);
-        guard.push(child.pid());
 
         wait_until(
             Duration::from_secs(5),
