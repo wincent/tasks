@@ -1694,6 +1694,10 @@ pub fn open_fail_closed(
     )?;
     effective_records.extend(expanded_cmd_full);
 
+    // Preflight effective `core.excludesFile`, `core.attributesFile`, and
+    // `<commondir>/info/{exclude,attributes}` BEFORE gix::open!
+    preflight_excludes_and_attributes(&effective_records, &resolved_common_dir, env)?;
+
     // 9. Optional test hook to simulate discovery-to-open races.
     if let Some(hook) = hooks.before_open {
         hook(&abs_start, &raw_git_dir)?;
@@ -1757,6 +1761,84 @@ fn expand_gix_config_path_value(raw: &str, home: Option<&Path>) -> BString {
         return out;
     }
     BString::from(raw.as_bytes())
+}
+
+fn resolve_gix_config_path_target(raw: &str, env: &DiscoveryEnv) -> Option<PathBuf> {
+    let expanded = expand_gix_config_path_value(raw, env.home.as_deref());
+    let gix_path = gix::config::Path::from(expanded);
+    if gix_path.is_empty() {
+        return None;
+    }
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let ctx = gix::config::path::interpolate::Context {
+        git_install_dir: install_dir.as_deref(),
+        home_dir: None,
+        home_for_user: Some(gix::config::path::interpolate::home_for_user),
+    };
+    gix_path.interpolate(ctx).ok()
+}
+
+fn preflight_auxiliary_config_file(
+    path: &Path,
+    no_follow: bool,
+    label: &str,
+) -> Result<(), String> {
+    match read_bounded_regular_file(path, no_follow, MAX_CONFIG_BYTES) {
+        Ok(_) | Err(SafeFsError::NotFound) => Ok(()),
+        Err(SafeFsError::NotRegularFile) => {
+            Err(format!("cannot read non-regular Git {label} file"))
+        }
+        Err(SafeFsError::TooLarge(_)) => Err(format!("cannot read oversized Git {label} file")),
+        Err(_) => Err(format!("cannot read Git {label} file")),
+    }
+}
+
+/// Preflight effective `core.excludesFile`, `core.attributesFile` (including
+/// default XDG fallbacks when unset), and `<commondir>/info/{exclude,attributes}`
+/// via bounded, non-blocking regular-file reads before `gix` opens or applies
+/// configuration.
+pub(crate) fn preflight_excludes_and_attributes(
+    records: &[ConfigRecord],
+    common_dir: &Path,
+    env: &DiscoveryEnv,
+) -> Result<(), String> {
+    for (key, xdg_name, label) in [
+        ("core.excludesfile", "ignore", "core.excludesFile"),
+        ("core.attributesfile", "attributes", "core.attributesFile"),
+    ] {
+        match records.iter().rfind(|r| r.key == key) {
+            Some(rec) => {
+                if let Some(raw) = rec.value.as_deref()
+                    && let Some(target) = resolve_gix_config_path_target(raw, env)
+                {
+                    let no_follow = matches!(rec.scope, ConfigScope::Local | ConfigScope::Worktree);
+                    preflight_auxiliary_config_file(&target, no_follow, label)?;
+                }
+            }
+            None => {
+                if let Some(path) = default_xdg_git_file(env, xdg_name) {
+                    preflight_auxiliary_config_file(&path, false, label)?;
+                }
+            }
+        }
+    }
+
+    let info_dir = common_dir.join("info");
+    match std::fs::symlink_metadata(&info_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err("cannot read non-regular Git info directory".to_string());
+            }
+            preflight_auxiliary_config_file(&info_dir.join("exclude"), true, "info/exclude")?;
+            preflight_auxiliary_config_file(&info_dir.join("attributes"), true, "info/attributes")?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("cannot inspect Git info directory".to_string()),
+    }
+
+    Ok(())
 }
 
 /// Build a `gix::config::File` strictly from preflighted, include-expanded
@@ -2047,6 +2129,7 @@ pub fn prospective_worktree_config(
         true,
         &remote_urls,
     )?);
+    preflight_excludes_and_attributes(&out, &opened.common_dir, env)?;
     Ok(out)
 }
 

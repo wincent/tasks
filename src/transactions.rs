@@ -16,7 +16,7 @@ use crate::discovery::{
     ConfigRecord, ConfigScope, DiscoveryEnv, IncludeContext, OpenedRepository,
     build_gix_config_from_records, evaluate_records_with_includes, load_system_and_global_records,
     parse_config_bytes_safe, parse_git_config_count, parse_git_config_parameters,
-    prescan_remote_urls,
+    preflight_excludes_and_attributes, prescan_remote_urls,
 };
 use crate::inspect::{validate_literal_path, verify_exact_path_components};
 use crate::safe_fs::{MAX_CONFIG_BYTES, SafeFsError, read_bounded_regular_file};
@@ -779,6 +779,7 @@ pub fn evaluate_branch_config(
         true,
         &remote_urls,
     )?);
+    preflight_excludes_and_attributes(&out, &opened.common_dir, env)?;
     Ok(out)
 }
 

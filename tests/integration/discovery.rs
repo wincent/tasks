@@ -12,6 +12,7 @@ use tasks::discovery::{
     prospective_worktree_config,
 };
 use tasks::inspect::{STATUS_IGNORED, STATUS_WT_NEW, status_and_index_audit};
+use tasks::safe_fs::MAX_CONFIG_BYTES;
 use tasks::transactions::{SignatureEnv, branch_signatures, evaluate_branch_config};
 use tempfile::TempDir;
 
@@ -1629,4 +1630,421 @@ fn git_config_global_dev_null_isolates_global_config() {
         err.contains("non-regular"),
         "expected repo [include] /dev/null to remain rejected, got: {err}"
     );
+}
+
+fn write_oversized_file(path: &Path) {
+    let file = fs::File::create(path).unwrap();
+    file.set_len(MAX_CONFIG_BYTES + 1).unwrap();
+}
+
+#[test]
+fn preflight_excludes_and_attributes_files_rejects_fifo_oversized_and_local_symlinks() {
+    let tmp = TempDir::new().unwrap();
+    let base_env = clean_env_minimal();
+
+    let fifo = tmp.path().join("trap.fifo");
+    make_fifo(&fifo);
+    let oversized = tmp.path().join("huge.file");
+    write_oversized_file(&oversized);
+    let valid_regular = tmp.path().join("valid.file");
+    fs::write(&valid_regular, "*.tmp\n").unwrap();
+    let symlink_to_regular = tmp.path().join("link-to-regular");
+    std::os::unix::fs::symlink(&valid_regular, &symlink_to_regular).unwrap();
+    let symlink_to_fifo = tmp.path().join("link-to-fifo");
+    std::os::unix::fs::symlink(&fifo, &symlink_to_fifo).unwrap();
+    let missing = tmp.path().join("does-not-exist");
+
+    for (key, xdg_name) in [
+        ("core.excludesFile", "ignore"),
+        ("core.attributesFile", "attributes"),
+    ] {
+        let repo = tmp.path().join(format!("repo-{xdg_name}"));
+        init_git_repo(&repo, false);
+        let cfg_path = repo.join(".git/config");
+        let base_cfg = fs::read_to_string(&cfg_path).unwrap();
+
+        let write_local_key = |val: &str| {
+            fs::write(
+                &cfg_path,
+                format!(
+                    "{base_cfg}\n[core]\n\t{key_var} = {val}\n",
+                    key_var = key.strip_prefix("core.").unwrap()
+                ),
+            )
+            .unwrap();
+        };
+
+        // 1. Direct FIFO rejected without blocking.
+        write_local_key(&fifo.display().to_string());
+        let err = open_fail_closed(&repo, &base_env, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err.contains("non-regular") && err.contains(key),
+            "expected non-regular {key} error for FIFO, got: {err}"
+        );
+
+        // 2. :(optional) FIFO still rejected without blocking.
+        write_local_key(&format!(":(optional){}", fifo.display()));
+        let err = open_fail_closed(&repo, &base_env, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err.contains("non-regular") && err.contains(key),
+            "expected non-regular {key} error for :(optional) FIFO, got: {err}"
+        );
+
+        // 3. /dev/zero rejected without blocking/OOM.
+        write_local_key("/dev/zero");
+        let err = open_fail_closed(&repo, &base_env, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err.contains("non-regular") && err.contains(key),
+            "expected non-regular {key} error for /dev/zero, got: {err}"
+        );
+
+        // 4. Oversized file rejected (both plain and :(optional)).
+        write_local_key(&oversized.display().to_string());
+        let err = open_fail_closed(&repo, &base_env, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err.contains("oversized") && err.contains(key),
+            "expected oversized {key} error, got: {err}"
+        );
+
+        write_local_key(&format!(":(optional){}", oversized.display()));
+        let err = open_fail_closed(&repo, &base_env, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err.contains("oversized") && err.contains(key),
+            "expected oversized {key} error for :(optional), got: {err}"
+        );
+
+        // 5. Local symlink rejected (no_follow = true), even to a regular file.
+        write_local_key(&symlink_to_regular.display().to_string());
+        let err = open_fail_closed(&repo, &base_env, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err.contains("non-regular") && err.contains(key),
+            "expected local symlink {key} to fail closed, got: {err}"
+        );
+
+        // 6. Worktree-scope symlink and FIFO rejected when extensions.worktreeConfig = true.
+        fs::write(
+            &cfg_path,
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n",
+        )
+        .unwrap();
+        let wt_cfg_path = repo.join(".git/config.worktree");
+        let key_var = key.strip_prefix("core.").unwrap();
+        fs::write(
+            &wt_cfg_path,
+            format!("[core]\n\t{key_var} = {}\n", symlink_to_regular.display()),
+        )
+        .unwrap();
+        let err = open_fail_closed(&repo, &base_env, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err.contains("non-regular") && err.contains(key),
+            "expected worktree symlink {key} to fail closed, got: {err}"
+        );
+        fs::write(
+            &wt_cfg_path,
+            format!("[core]\n\t{key_var} = {}\n", fifo.display()),
+        )
+        .unwrap();
+        let err = open_fail_closed(&repo, &base_env, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err.contains("non-regular") && err.contains(key),
+            "expected worktree FIFO {key} to fail closed, got: {err}"
+        );
+        fs::remove_file(&wt_cfg_path).unwrap();
+
+        // 7. Missing targets (plain and :(optional)) are ignored.
+        write_local_key(&missing.display().to_string());
+        assert!(
+            open_fail_closed(&repo, &base_env, &OpenHooks::default()).is_ok(),
+            "missing {key} should be ignored"
+        );
+        write_local_key(&format!(":(optional){}", missing.display()));
+        assert!(
+            open_fail_closed(&repo, &base_env, &OpenHooks::default()).is_ok(),
+            "missing :(optional) {key} should be ignored"
+        );
+
+        // 8. Tilde-expanded FIFO and oversized targets in DiscoveryEnv.home rejected.
+        let fake_home = tmp.path().join(format!("home-{xdg_name}"));
+        fs::create_dir_all(&fake_home).unwrap();
+        make_fifo(&fake_home.join("tilde.fifo"));
+        write_oversized_file(&fake_home.join("tilde.huge"));
+        let env_home = DiscoveryEnv {
+            home: Some(fake_home),
+            git_config_nosystem: true,
+            ..Default::default()
+        };
+        write_local_key(":(optional)~/tilde.fifo");
+        let err = open_fail_closed(&repo, &env_home, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err.contains("non-regular") && err.contains(key),
+            "expected tilde FIFO {key} to fail closed, got: {err}"
+        );
+        write_local_key("~/tilde.huge");
+        let err = open_fail_closed(&repo, &env_home, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err.contains("oversized") && err.contains(key),
+            "expected tilde oversized {key} to fail closed, got: {err}"
+        );
+
+        // 9. Global scope follows symlinks to regular files, but still rejects symlink-to-FIFO.
+        fs::write(&cfg_path, &base_cfg).unwrap();
+        let global_cfg = tmp.path().join(format!("global-{xdg_name}.cfg"));
+        fs::write(
+            &global_cfg,
+            format!("[core]\n\t{key_var} = {}\n", symlink_to_regular.display()),
+        )
+        .unwrap();
+        let env_global = DiscoveryEnv {
+            git_config_global: Some(global_cfg.clone()),
+            git_config_nosystem: true,
+            ..Default::default()
+        };
+        assert!(
+            open_fail_closed(&repo, &env_global, &OpenHooks::default()).is_ok(),
+            "global symlink to regular file should be allowed for {key}"
+        );
+
+        fs::write(
+            &global_cfg,
+            format!("[core]\n\t{key_var} = {}\n", symlink_to_fifo.display()),
+        )
+        .unwrap();
+        let err = open_fail_closed(&repo, &env_global, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err.contains("non-regular") && err.contains(key),
+            "global symlink to FIFO must fail closed for {key}, got: {err}"
+        );
+
+        // 10. Effective value is last-one-wins: local regular file overrides global FIFO.
+        write_local_key(&valid_regular.display().to_string());
+        assert!(
+            open_fail_closed(&repo, &env_global, &OpenHooks::default()).is_ok(),
+            "overriding global FIFO {key} with local regular file should succeed"
+        );
+
+        // 11. Default XDG fallback ($XDG_CONFIG_HOME/git/{ignore,attributes}) preflighted when unset.
+        fs::write(&cfg_path, &base_cfg).unwrap();
+        let xdg_dir = tmp.path().join(format!("xdg-{xdg_name}"));
+        fs::create_dir_all(xdg_dir.join("git")).unwrap();
+        let xdg_file = xdg_dir.join("git").join(xdg_name);
+        make_fifo(&xdg_file);
+        let env_xdg = DiscoveryEnv {
+            xdg_config_home: Some(xdg_dir),
+            git_config_global: Some(PathBuf::from("/dev/null")),
+            git_config_nosystem: true,
+            ..Default::default()
+        };
+        let err = open_fail_closed(&repo, &env_xdg, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err.contains("non-regular") && err.contains(key),
+            "default XDG FIFO for {key} must fail closed, got: {err}"
+        );
+
+        fs::remove_file(&xdg_file).unwrap();
+        write_oversized_file(&xdg_file);
+        let err = open_fail_closed(&repo, &env_xdg, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err.contains("oversized") && err.contains(key),
+            "default XDG oversized file for {key} must fail closed, got: {err}"
+        );
+
+        // Explicit empty value disables XDG fallback and succeeds.
+        write_local_key("");
+        assert!(
+            open_fail_closed(&repo, &env_xdg, &OpenHooks::default()).is_ok(),
+            "explicit empty {key} should disable XDG fallback"
+        );
+    }
+}
+
+#[test]
+fn preflight_commondir_info_exclude_and_attributes_rejects_fifo_oversized_and_symlinks() {
+    let tmp = TempDir::new().unwrap();
+    let env = clean_env_minimal();
+
+    let regular_target = tmp.path().join("regular.txt");
+    fs::write(&regular_target, "*.log\n").unwrap();
+
+    for info_name in ["exclude", "attributes"] {
+        let label = format!("info/{info_name}");
+        let repo = tmp.path().join(format!("repo-info-{info_name}"));
+        init_git_repo(&repo, false);
+        commit_files(&repo, &[("a.txt", "hello\n")], "init");
+        let wt = tmp.path().join(format!("wt-info-{info_name}"));
+        run_git(
+            &repo,
+            &["worktree", "add", "-b", "wt-branch", wt.to_str().unwrap()],
+        );
+
+        let info_dir = repo.join(".git/info");
+        fs::create_dir_all(&info_dir).unwrap();
+        let target_path = info_dir.join(info_name);
+
+        // 1. FIFO at <commondir>/info/{exclude,attributes} rejected from main repo & linked worktree.
+        let _ = fs::remove_file(&target_path);
+        make_fifo(&target_path);
+        let err_main = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err_main.contains("non-regular") && err_main.contains(&label),
+            "expected non-regular {label} error, got: {err_main}"
+        );
+        let err_wt = open_fail_closed(&wt, &env, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err_wt.contains("non-regular") && err_wt.contains(&label),
+            "expected non-regular {label} error from linked worktree, got: {err_wt}"
+        );
+
+        // 2. Oversized file at <commondir>/info/{exclude,attributes} rejected from main & linked worktree.
+        fs::remove_file(&target_path).unwrap();
+        write_oversized_file(&target_path);
+        let err_main = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err_main.contains("oversized") && err_main.contains(&label),
+            "expected oversized {label} error, got: {err_main}"
+        );
+        let err_wt = open_fail_closed(&wt, &env, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err_wt.contains("oversized") && err_wt.contains(&label),
+            "expected oversized {label} error from linked worktree, got: {err_wt}"
+        );
+
+        // 3. Symlink at <commondir>/info/{exclude,attributes} rejected (no_follow = true).
+        fs::remove_file(&target_path).unwrap();
+        std::os::unix::fs::symlink(&regular_target, &target_path).unwrap();
+        let err_sym = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err_sym.contains("non-regular") && err_sym.contains(&label),
+            "expected symlink {label} to fail closed, got: {err_sym}"
+        );
+
+        // 4. Missing file succeeds.
+        fs::remove_file(&target_path).unwrap();
+        assert!(
+            open_fail_closed(&repo, &env, &OpenHooks::default()).is_ok(),
+            "missing {label} should be ignored"
+        );
+    }
+
+    // 5. Symlinked <commondir>/info directory rejected; missing info directory succeeds.
+    let repo_info_sym = tmp.path().join("repo-info-sym");
+    init_git_repo(&repo_info_sym, false);
+    let info_dir = repo_info_sym.join(".git/info");
+    if info_dir.exists() {
+        fs::remove_dir_all(&info_dir).unwrap();
+    }
+    assert!(
+        open_fail_closed(&repo_info_sym, &env, &OpenHooks::default()).is_ok(),
+        "missing info directory should succeed"
+    );
+    let outside_info = tmp.path().join("outside-info");
+    fs::create_dir_all(&outside_info).unwrap();
+    std::os::unix::fs::symlink(&outside_info, &info_dir).unwrap();
+    let err = open_fail_closed(&repo_info_sym, &env, &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("non-regular"),
+        "symlinked info directory must fail closed, got: {err}"
+    );
+}
+
+#[test]
+fn preflight_prospective_and_branch_config_rejects_fifo_and_oversized_excludes_attributes() {
+    let tmp = TempDir::new().unwrap();
+    let env = clean_env_minimal();
+
+    let fifo = tmp.path().join("branch-trap.fifo");
+    make_fifo(&fifo);
+    let oversized = tmp.path().join("branch-huge.file");
+    write_oversized_file(&oversized);
+
+    for (key, key_var) in [
+        ("core.excludesFile", "excludesFile"),
+        ("core.attributesFile", "attributesFile"),
+    ] {
+        for (case_name, target_value, expected_err) in [
+            ("fifo", fifo.display().to_string(), "non-regular"),
+            (
+                "optional-fifo",
+                format!(":(optional){}", fifo.display()),
+                "non-regular",
+            ),
+            ("oversized", oversized.display().to_string(), "oversized"),
+        ] {
+            let repo = tmp
+                .path()
+                .join(format!("repo-branch-{key_var}-{case_name}"));
+            init_git_repo(&repo, false);
+            commit_files(&repo, &[("base.txt", "base\n")], "init");
+
+            let feat_inc = repo.join(".git/feature-only.cfg");
+            fs::write(&feat_inc, format!("[core]\n\t{key_var} = {target_value}\n")).unwrap();
+            let cfg_path = repo.join(".git/config");
+            let mut cfg = fs::read_to_string(&cfg_path).unwrap();
+            cfg.push_str("\n[includeIf \"onbranch:feature\"]\n\tpath = feature-only.cfg\n");
+            fs::write(&cfg_path, cfg).unwrap();
+
+            // Repo is currently on `main`, so `open_fail_closed` succeeds.
+            let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+
+            // `prospective_worktree_config` for `refs/heads/feature` must fail closed.
+            let err_prospective =
+                prospective_worktree_config(&opened, &env, "future-wt", Some("refs/heads/feature"))
+                    .unwrap_err();
+            assert!(
+                err_prospective.contains(expected_err) && err_prospective.contains(key),
+                "prospective_worktree_config ({case_name} {key}) expected {expected_err}, got: {err_prospective}"
+            );
+
+            // `evaluate_branch_config` for `refs/heads/feature` must fail closed.
+            let err_branch =
+                evaluate_branch_config(&opened, &env, "refs/heads/feature").unwrap_err();
+            assert!(
+                err_branch.contains(expected_err) && err_branch.contains(key),
+                "evaluate_branch_config ({case_name} {key}) expected {expected_err}, got: {err_branch}"
+            );
+        }
+    }
+
+    // Mutating <commondir>/info/{exclude,attributes} into FIFO or oversized after open
+    // must also be caught by prospective_worktree_config and evaluate_branch_config.
+    for info_name in ["exclude", "attributes"] {
+        let label = format!("info/{info_name}");
+        let repo = tmp.path().join(format!("repo-branch-info-{info_name}"));
+        init_git_repo(&repo, false);
+        commit_files(&repo, &[("base.txt", "base\n")], "init");
+
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let info_dir = opened.common_dir.join("info");
+        fs::create_dir_all(&info_dir).unwrap();
+        let target = info_dir.join(info_name);
+
+        let _ = fs::remove_file(&target);
+        make_fifo(&target);
+        let err_p =
+            prospective_worktree_config(&opened, &env, "future-wt", Some("refs/heads/main"))
+                .unwrap_err();
+        assert!(
+            err_p.contains("non-regular") && err_p.contains(&label),
+            "prospective_worktree_config expected non-regular {label}, got: {err_p}"
+        );
+        let err_b = evaluate_branch_config(&opened, &env, "refs/heads/main").unwrap_err();
+        assert!(
+            err_b.contains("non-regular") && err_b.contains(&label),
+            "evaluate_branch_config expected non-regular {label}, got: {err_b}"
+        );
+
+        fs::remove_file(&target).unwrap();
+        write_oversized_file(&target);
+        let err_p =
+            prospective_worktree_config(&opened, &env, "future-wt", Some("refs/heads/main"))
+                .unwrap_err();
+        assert!(
+            err_p.contains("oversized") && err_p.contains(&label),
+            "prospective_worktree_config expected oversized {label}, got: {err_p}"
+        );
+        let err_b = evaluate_branch_config(&opened, &env, "refs/heads/main").unwrap_err();
+        assert!(
+            err_b.contains("oversized") && err_b.contains(&label),
+            "evaluate_branch_config expected oversized {label}, got: {err_b}"
+        );
+    }
 }
