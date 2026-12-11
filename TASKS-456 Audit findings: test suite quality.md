@@ -1,6 +1,6 @@
 # TASKS-456: Audit findings: test suite quality
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -110,3 +110,21 @@ Status: open
 - **Location**: `tests/integration/launch_lifecycle.rs:281-290` (`tasks_run_propagates_nonzero_exit_code`) vs `tests/integration/pi_launcher_workflows.rs:181-189` (`tasks_run_blocks_on_nonzero_exit_and_records_status_reason`).
 - **Rationale**: Both create a full `TestEnv`, install a mock `pi` with `#!/bin/sh\nexit <N>\n`, run `tasks run 1`, and assert exit code `<N>` and `blocked` status. `pi_launcher_workflows.rs:181-189` strictly subsumes `launch_lifecycle.rs:281-290` by also asserting stderr wording and `tasks status --json` output.
 - **Recommended fix**: Delete `tests/integration/launch_lifecycle.rs:281-290` to eliminate redundant `TestEnv` + subprocess work with zero coverage loss.
+
+## Closed (2026-12-11T16:54:12Z)
+
+Split approved findings into focused implementation tasks:
+
+- `TASKS-475`: Harden PTY test helpers, add RAII child cleanup in PTY and state.rs tests, and drop duplicate exit-code test (Findings 1, 7 `ChildGuard::try_wait`, and 9)
+- `TASKS-476`: Align build_version.rs Git env scrubbing and move resolve_version_precedence to cli unit tests (Findings 4 and 6 partial)
+- `TASKS-477`: Add unconditional synthesized reftable rejection test and explicit skip notices in sha256_and_reftable.rs (Finding 8 partial)
+- `TASKS-478`: Add shared test fixtures and replace hardcoded PATH values across integration tests (Findings 2, 5 foundation, 6 `PermissionsGuard`, and 8 `is_case_insensitive_fs`)
+- `TASKS-479`: Decompose tests/integration/merge.rs, split slow mega-tests, and harden Phase 2 lock-retry checks (Findings 3, 5, 6, and 7 for `merge.rs`)
+- `TASKS-480`: Split criss-cross mega-tests in cleanup.rs and sparse_merge.rs, adopt shared fixtures, and harden lock-wait checks (Findings 3, 5, and 7 for `cleanup.rs` and `sparse_merge.rs`)
+- `TASKS-481`: Split remaining slow mega-tests and migrate bare-layout, parallel-repo, and case-sensitivity boilerplate (Findings 3, 5, and 8 for `pi_launcher_workflows.rs`, `store_mutations.rs`, `status.rs`, `tail.rs`, and `parallel.rs`)
+- `TASKS-482`: Extract custom_branch_prefix and history/transactions test modules, relocate sparse_checkout tests, and tidy cli/inspect skips (Findings 6 and 8 for `worktrees.rs`, `inspect.rs`, and `cli.rs`)
+
+Rejected/deferred:
+
+- Finding 3 (moderate ~150-240 line cohesive test functions in `discovery.rs`, `worktrees.rs`, `command_editor.rs`, and `signing.rs`): Deferred to avoid low-ROI churn; focused splitting targets the 8 slowest multi-repo/multi-lifecycle mega-tests that dominate critical-path wall time.
+- Finding 6 (consolidating `--body-file` FIFO tests between `cli.rs` and `command_editor.rs`): Deferred as minor low-impact churn.
