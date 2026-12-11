@@ -1,6 +1,6 @@
 # TASKS-467: Acquire merge.lock with a timeout in auto_remove_merged_checkout
 
-Status: active
+Status: merged
 
 ## Description
 
