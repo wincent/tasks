@@ -1,6 +1,6 @@
 # TASKS-475: Harden PTY test helpers, add RAII child cleanup in PTY and state.rs tests, and drop duplicate exit-code test
 
-Status: active
+Status: merged
 
 ## Description
 
