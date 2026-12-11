@@ -1,6 +1,6 @@
 # TASKS-457: Audit findings: dead code and unused assets
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -58,3 +58,16 @@ Status: open
 - **CLI flags, subcommands, and config keys:** All 27 `CommandSpec` entries, 9 boolean flags, 10 value options, and short aliases in `src/cli/args.rs` match `.flag(...)`/`.value(...)` reads and dispatch arms in `src/cli/mod.rs`. All config keys in `src/config.rs` (`models.aliases`, `terminal.status`) and `src/store/task.rs` (`prefix`, `default_target_branch`, `task_branch_prefix`) are actively used.
 - **`bin/` scripts and `.github/workflows/`:** All 16 scripts in `bin/` are invoked by `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `bin/test-release`, or documented developer workflows (`bin/ci`, `bin/format`, `bin/install`, `bin/cloc`), with zero Go/libgit2 leftovers. `.github/workflows/actions.lock` matches every `uses:` entry in `ci.yml` and `release.yml`.
 - **`Cargo.toml` dependencies and features:** All direct dependencies (`gix`, `libc`, `serde` with `derive`, `serde_json`, and dev-dependency `tempfile`) are actively used. All 9 `gix` features (`sha1`, `sha256`, `basic`, `merge`, `excludes`, `attributes`, `status`, `encoding-legacy`, `encoding-asian`) match ADR-0013 (`excludes` and `attributes` are already transitively implied by `merge` and `status` in `gix` 0.91.0, so they add zero crates while documenting direct usage).
+
+## Closed (2026-12-11T16:54:13Z)
+
+Split approved findings into focused implementation tasks:
+
+- `TASKS-465`: Bound tail header and info/exclude reads, drop unreachable TooLarge arms, and narrow test-only/redundant store exports (Finding 4 `ActivityTracker::poll` and Finding 6 `pub mod history`, grouped with `TASKS-454` Finding 5)
+- `TASKS-470`: Remove dead RunResult.raw_os_error and unused plumbing in hooks.rs (Finding 3)
+- `TASKS-471`: Remove unused RefTarget.name field and redundant clones in src/inspect.rs (Finding 2)
+- `TASKS-472`: Remove dead DetachedRuntime fields, trim unused workflow re-exports, and validate Topic in ensure_task_worktree (Findings 1 and 5, grouped with `TASKS-455` Finding 7)
+
+Rejected/deferred:
+
+- Finding 6 (`TaskUpdate.commit` field in `src/store/history.rs:17`): Deferred because `commit` strengthens inline unit-test assertions on exact commit attribution across equal 1-second timestamps, and conditionally compiling a struct field with `#[cfg(test)]` adds clutter for negligible gain.
