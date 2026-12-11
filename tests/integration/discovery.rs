@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::common::make_fifo;
@@ -2045,6 +2046,289 @@ fn preflight_prospective_and_branch_config_rejects_fifo_and_oversized_excludes_a
         assert!(
             err_b.contains("oversized") && err_b.contains(&label),
             "evaluate_branch_config expected oversized {label}, got: {err_b}"
+        );
+    }
+}
+
+#[test]
+fn core_worktree_ownership_validated_when_resolved_workdir_is_none() {
+    let tmp = TempDir::new().unwrap();
+    let foreign_wd = tmp.path().join("foreign-workdir");
+    fs::create_dir_all(&foreign_wd).unwrap();
+    let foreign_wd_canon = fs::canonicalize(&foreign_wd).unwrap();
+
+    let deny_foreign_wd = |p: &Path| Ok(p != foreign_wd_canon);
+    let deny_hooks = OpenHooks {
+        owner_check: Some(&deny_foreign_wd),
+        before_open: None,
+    };
+
+    // 1. Bare repository with core.bare=false and core.worktree pointing to a foreign-owned dir.
+    let bare = tmp.path().join("bare.git");
+    init_git_repo(&bare, true);
+    run_git(&bare, &["config", "core.bare", "false"]);
+    run_git(
+        &bare,
+        &["config", "core.worktree", foreign_wd.to_str().unwrap()],
+    );
+
+    let err = open_fail_closed(&bare, &clean_env_minimal(), &deny_hooks).unwrap_err();
+    assert!(
+        err.contains("not owned by current user"),
+        "bare repo with foreign core.worktree must be rejected, got: {err}"
+    );
+
+    // Explicitly allowing the configured worktree via safe.directory accepts it.
+    let gcfg = tmp.path().join("global.gitconfig");
+    fs::write(
+        &gcfg,
+        format!("[safe]\n\tdirectory = {}\n", foreign_wd.display()),
+    )
+    .unwrap();
+    let mut env_safe = clean_env_minimal();
+    env_safe.git_config_global = Some(gcfg.clone());
+    let opened = open_fail_closed(&bare, &env_safe, &deny_hooks).unwrap();
+    assert_eq!(opened.work_dir, None);
+    assert_eq!(
+        opened.repo.workdir().and_then(|p| fs::canonicalize(p).ok()),
+        Some(foreign_wd_canon.clone())
+    );
+
+    // 2. Opening from inside `.git/` where repo config overrides core.worktree to a foreign dir.
+    let ordinary = tmp.path().join("ordinary");
+    init_git_repo(&ordinary, false);
+    run_git(
+        &ordinary,
+        &["config", "core.worktree", foreign_wd.to_str().unwrap()],
+    );
+    let inside_dot_git = ordinary.join(".git");
+    let err = open_fail_closed(&inside_dot_git, &clean_env_minimal(), &deny_hooks).unwrap_err();
+    assert!(
+        err.contains("not owned by current user"),
+        "inside .git with foreign core.worktree must be rejected, got: {err}"
+    );
+    open_fail_closed(&inside_dot_git, &env_safe, &deny_hooks)
+        .expect("safe.directory should allow configured core.worktree when inside .git");
+
+    // 3. Symlinked core.worktree: reject both foreign symlink target and foreign symlink entry.
+    let link_to_foreign = tmp.path().join("link-to-foreign");
+    std::os::unix::fs::symlink(&foreign_wd, &link_to_foreign).unwrap();
+    run_git(
+        &bare,
+        &["config", "core.worktree", link_to_foreign.to_str().unwrap()],
+    );
+    let err = open_fail_closed(&bare, &clean_env_minimal(), &deny_hooks).unwrap_err();
+    assert!(
+        err.contains("not owned by current user"),
+        "symlinked core.worktree to foreign dir must be rejected, got: {err}"
+    );
+
+    let owned_wd = tmp.path().join("owned-workdir");
+    fs::create_dir_all(&owned_wd).unwrap();
+    let foreign_link = tmp.path().join("foreign-link");
+    std::os::unix::fs::symlink(&owned_wd, &foreign_link).unwrap();
+    let foreign_link_canon = fs::canonicalize(tmp.path()).unwrap().join("foreign-link");
+    let deny_foreign_link = |p: &Path| Ok(p != foreign_link_canon);
+    run_git(
+        &bare,
+        &["config", "core.worktree", foreign_link.to_str().unwrap()],
+    );
+    let err = open_fail_closed(
+        &bare,
+        &clean_env_minimal(),
+        &OpenHooks {
+            owner_check: Some(&deny_foreign_link),
+            before_open: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("not owned by current user"),
+        "foreign-owned symlink core.worktree must be rejected, got: {err}"
+    );
+
+    // 4. Nonexistent or non-directory core.worktree fails closed.
+    let missing_wd = tmp.path().join("missing-workdir");
+    run_git(
+        &bare,
+        &["config", "core.worktree", missing_wd.to_str().unwrap()],
+    );
+    assert!(
+        open_fail_closed(&bare, &clean_env_minimal(), &OpenHooks::default()).is_err(),
+        "nonexistent core.worktree must fail closed"
+    );
+
+    let file_wd = tmp.path().join("file-not-a-dir");
+    fs::write(&file_wd, "not a directory\n").unwrap();
+    run_git(
+        &bare,
+        &["config", "core.worktree", file_wd.to_str().unwrap()],
+    );
+    assert!(
+        open_fail_closed(&bare, &clean_env_minimal(), &OpenHooks::default()).is_err(),
+        "regular-file core.worktree must fail closed"
+    );
+}
+
+#[test]
+fn dot_git_symlink_validates_ownership_before_following_target() {
+    let tmp = TempDir::new().unwrap();
+    let env = clean_env_minimal();
+
+    // Prepare diverse targets that would otherwise produce distinct error messages
+    // (oversized, invalid gitfile, unreadable, dangling, FIFO) if followed before ownership checks.
+    let oversized = tmp.path().join("oversized.txt");
+    fs::write(&oversized, vec![b'x'; (64 << 10) + 128]).unwrap();
+
+    let plain = tmp.path().join("plain.txt");
+    fs::write(&plain, "not a gitdir file\n").unwrap();
+
+    let unreadable = tmp.path().join("unreadable.txt");
+    fs::write(&unreadable, "secret\n").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let dangling = tmp.path().join("does-not-exist");
+
+    let fifo = tmp.path().join("target.fifo");
+    make_fifo(&fifo);
+
+    let real_git = tmp.path().join("real.git");
+    init_git_repo(&real_git, true);
+    let valid_gitfile = tmp.path().join("valid.gitfile");
+    fs::write(&valid_gitfile, format!("gitdir: {}\n", real_git.display())).unwrap();
+
+    // 1. Foreign-owned directory (`cur`) with `.git` symlink: every target must fail
+    //    with the ownership error without surfacing target existence, type, size, or permissions.
+    let foreign_all = |_p: &Path| Ok(false);
+    let foreign_hooks = OpenHooks {
+        owner_check: Some(&foreign_all),
+        before_open: None,
+    };
+    for (name, target) in [
+        ("oversized", &oversized),
+        ("plain", &plain),
+        ("unreadable", &unreadable),
+        ("dangling", &dangling),
+        ("fifo", &fifo),
+        ("valid-gitfile", &valid_gitfile),
+    ] {
+        let dir = tmp.path().join(format!("attacker-dir-{name}"));
+        fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(target, dir.join(".git")).unwrap();
+
+        let err = open_fail_closed(&dir, &env, &foreign_hooks).unwrap_err();
+        assert!(
+            err.contains("not owned by current user"),
+            "case {name}: expected ownership rejection before following .git symlink, got: {err}"
+        );
+    }
+
+    // 2. Owned `cur` directory with foreign-owned `.git` symlink (`lstat`):
+    //    rejected before following/reading the oversized target.
+    let owned_dir_foreign_link = tmp.path().join("owned-dir-foreign-link");
+    fs::create_dir_all(&owned_dir_foreign_link).unwrap();
+    std::os::unix::fs::symlink(&oversized, owned_dir_foreign_link.join(".git")).unwrap();
+    let foreign_dot_git = fs::canonicalize(&owned_dir_foreign_link)
+        .unwrap()
+        .join(".git");
+    let deny_link = |p: &Path| Ok(p != foreign_dot_git);
+    let err = open_fail_closed(
+        &owned_dir_foreign_link,
+        &env,
+        &OpenHooks {
+            owner_check: Some(&deny_link),
+            before_open: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("not owned by current user"),
+        "foreign .git symlink must be rejected before reading oversized target, got: {err}"
+    );
+
+    // 3. Owned `cur` and owned `.git` symlink pointing to a foreign-owned oversized file:
+    //    rejected before reading the target file.
+    let owned_dir_foreign_target = tmp.path().join("owned-dir-foreign-target");
+    fs::create_dir_all(&owned_dir_foreign_target).unwrap();
+    std::os::unix::fs::symlink(&oversized, owned_dir_foreign_target.join(".git")).unwrap();
+    let oversized_canon = fs::canonicalize(&oversized).unwrap();
+    let deny_target = |p: &Path| Ok(p != oversized_canon);
+    let err = open_fail_closed(
+        &owned_dir_foreign_target,
+        &env,
+        &OpenHooks {
+            owner_check: Some(&deny_target),
+            before_open: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("not owned by current user"),
+        "foreign .git symlink target must be rejected before reading oversized target, got: {err}"
+    );
+
+    // 4. Foreign-owned `.git` symlink to a valid gitfile succeeds when explicitly allowed
+    //    by protected `safe.directory`.
+    let allowed_dir = tmp.path().join("safe-symlink-checkout");
+    fs::create_dir_all(&allowed_dir).unwrap();
+    std::os::unix::fs::symlink(&valid_gitfile, allowed_dir.join(".git")).unwrap();
+    let gcfg = tmp.path().join("safe.gitconfig");
+    fs::write(
+        &gcfg,
+        format!(
+            "[safe]\n\tdirectory = {}\n\tdirectory = {}\n",
+            allowed_dir.display(),
+            real_git.display()
+        ),
+    )
+    .unwrap();
+    let mut env_safe = clean_env_minimal();
+    env_safe.git_config_global = Some(gcfg);
+    let opened = open_fail_closed(&allowed_dir, &env_safe, &foreign_hooks).unwrap();
+    assert_eq!(
+        opened.work_dir,
+        Some(fs::canonicalize(&allowed_dir).unwrap())
+    );
+
+    // Restore permissions so TempDir cleanup always succeeds.
+    let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
+}
+
+#[test]
+fn git_config_nosystem_env_parsed_case_insensitively() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo(&tmp, "DEMO");
+
+    // Malformed system config causes `tasks` to fail whenever system config is loaded.
+    let bad_sys_cfg = tmp.path().join("bad-system.gitconfig");
+    fs::write(&bad_sys_cfg, "[broken-system-config\n").unwrap();
+
+    for truthy in ["1", "true", "TRUE", "True", "yes", "YES", "on", "ON"] {
+        let out = tasks_cmd(&repo_dir, &home)
+            .env("GIT_CONFIG_SYSTEM", &bad_sys_cfg)
+            .env("GIT_CONFIG_NOSYSTEM", truthy)
+            .args(["list"])
+            .output()
+            .expect("run tasks list with truthy GIT_CONFIG_NOSYSTEM");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "expected GIT_CONFIG_NOSYSTEM={truthy:?} to skip system config, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    for falsy in ["0", "false", "FALSE", "no", "NO", "off", "OFF", ""] {
+        let out = tasks_cmd(&repo_dir, &home)
+            .env("GIT_CONFIG_SYSTEM", &bad_sys_cfg)
+            .env("GIT_CONFIG_NOSYSTEM", falsy)
+            .args(["list"])
+            .output()
+            .expect("run tasks list with falsy GIT_CONFIG_NOSYSTEM");
+        assert_ne!(
+            out.status.code(),
+            Some(0),
+            "expected GIT_CONFIG_NOSYSTEM={falsy:?} to load (and fail on) broken system config"
         );
     }
 }
