@@ -1,6 +1,6 @@
 # TASKS-469: Use non-strict read_any and read_for_display in inspect_final_parallel_tasks and cmd_tail
 
-Status: active
+Status: merged
 
 ## Description
 
