@@ -1632,3 +1632,117 @@ fn tasks_run_parallel_honors_and_scrubs_pi_coding_agent_dir() {
         );
     }
 }
+
+#[test]
+fn tasks_run_and_pi_reject_mid_run_topic_retarget_without_merge() {
+    let env = TestEnv::new("RTG");
+    run_git(&env.repo_dir, &["branch", "topic/new", "main"]);
+    env.create_task("No commit retarget", "body 1");
+    env.create_task("No merge retarget", "body 2");
+    env.create_task("Interactive no commit retarget", "body 3");
+
+    let before_main = run_git(&env.repo_dir, &["rev-parse", "main"])
+        .trim()
+        .to_owned();
+    let before_topic = run_git(&env.repo_dir, &["rev-parse", "topic/new"])
+        .trim()
+        .to_owned();
+
+    let tasks_dir = env.repo_dir.join("tasks");
+    env.install_mock_pi(&format!(
+        r#"#!/bin/sh
+set -e
+session=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --session) session="$2"; shift 2 ;;
+    --) shift; break ;;
+    *) shift ;;
+  esac
+done
+wt=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$session")
+if [ "${{TASKS_NUMBER}}" = "2" ]; then
+  printf 'work for 2\n' > "$wt/work-2.txt"
+  git -C "$wt" add work-2.txt
+  git -C "$wt" -c user.name=Pi -c user.email=pi@example.com commit -q -m "feat: task 2"
+fi
+task_file=$(ls '{tasks_dir}'/"${{TASKS_ID}} "*.md | head -n 1)
+awk '{{ print; if ($0 == "Status: active") print "Topic: topic/new" }}' "$task_file" > "$task_file.tmp"
+mv "$task_file.tmp" "$task_file"
+git -C '{tasks_dir}' add .
+git -C '{tasks_dir}' -c user.name=Pi -c user.email=pi@example.com commit -q -m "retarget ${{TASKS_ID}}"
+if [ "${{TASKS_NUMBER}}" != "3" ]; then
+  printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Done."}}]}}}}\n'
+fi
+"#,
+        tasks_dir = tasks_dir.display(),
+    ));
+
+    // 1. `tasks run 1` where Pi exits cleanly without creating new commits:
+    //    must reject the mid-run retarget instead of silently closing the task.
+    let (code, out, err) = env.run_tasks(&["run", "1"], &[]);
+    assert_ne!(
+        code, 0,
+        "mid-run retarget without new commits must fail:\nout={out}\nerr={err}"
+    );
+    assert!(
+        err.contains(
+            "RTG-1: topic changed during the run from \"main\" to \"topic/new\"; review and retry with `tasks merge 1`"
+        ),
+        "expected mid-run retarget error, got:\n{err}"
+    );
+    assert_eq!(
+        env.task_status(1),
+        "active",
+        "retargeted task must not be silently closed or blocked"
+    );
+
+    // 2. `tasks run 2 --no-merge` where Pi commits new work:
+    //    must reject the mid-run retarget instead of marking the task `done`.
+    let (code, out, err) = env.run_tasks(&["run", "2", "--no-merge"], &[]);
+    assert_ne!(
+        code, 0,
+        "mid-run retarget under --no-merge must fail:\nout={out}\nerr={err}"
+    );
+    assert!(
+        err.contains(
+            "RTG-2: topic changed during the run from \"main\" to \"topic/new\"; review and retry with `tasks merge 2`"
+        ),
+        "expected mid-run retarget error, got:\n{err}"
+    );
+    assert_eq!(
+        env.task_status(2),
+        "active",
+        "retargeted --no-merge task must not be silently marked done"
+    );
+
+    // 3. Interactive `tasks pi 3` where Pi exits cleanly without creating new commits:
+    //    must reject the mid-run retarget instead of blocking against the stale destination.
+    let (code, pty_out) = env.run_tasks_in_pty(&["pi", "3"], &[]);
+    assert_ne!(
+        code, 0,
+        "interactive mid-run retarget without new commits must fail:\n{pty_out}"
+    );
+    assert!(
+        pty_out.contains(
+            "RTG-3: topic changed during the run from \"main\" to \"topic/new\"; review and retry with `tasks merge 3`"
+        ),
+        "expected mid-run retarget error, got:\n{pty_out}"
+    );
+    assert_eq!(
+        env.task_status(3),
+        "active",
+        "retargeted interactive task must not be silently blocked"
+    );
+
+    assert_eq!(
+        run_git(&env.repo_dir, &["rev-parse", "main"]).trim(),
+        before_main,
+        "old target branch main must not be mutated"
+    );
+    assert_eq!(
+        run_git(&env.repo_dir, &["rev-parse", "topic/new"]).trim(),
+        before_topic,
+        "new target branch topic/new must not be mutated"
+    );
+}
