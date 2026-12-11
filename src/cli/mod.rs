@@ -2463,6 +2463,11 @@ fn cmd_go(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
         )
         .map_err(CommandError::Usage)?;
     }
+    if find_executable_in_path("pi", std::env::var_os("PATH").as_deref(), &ctx.cwd).is_none() {
+        return Err(CommandError::Message(
+            "pi executable not found on PATH".to_string(),
+        ));
+    }
     let (n, id, full_path) = store.create_task(
         title,
         args.value("--topic"),
