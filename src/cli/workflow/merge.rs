@@ -480,18 +480,17 @@ fn build_merge_commit(
         opened_int = Some(int_open);
         let int_open = opened_int.as_ref().unwrap();
 
-        if let Err(e) = merge_clean_into_index(int_open, source_tip) {
-            return match e {
-                SparseMergeError::Conflict => Err(PublishMergeError::Conflict {
-                    where_str: source_where.to_owned(),
-                }),
-                other => Err(PublishMergeError::Other(other.to_string())),
-            };
-        }
-        merged_tree = Some(write_index_tree(int_open)?);
+        let initial_tree = merge_clean_into_index(int_open, source_tip).map_err(|e| match e {
+            SparseMergeError::Conflict => PublishMergeError::Conflict {
+                where_str: source_where.to_owned(),
+            },
+            other => PublishMergeError::Other(other.to_string()),
+        })?;
+        merged_tree = Some(initial_tree);
 
         // Run `pre-merge-commit` hook before writing `MERGE_MSG`.
-        run_hook_if_present_streaming(int_open, env, "pre-merge-commit", &[], err)?;
+        let ran_pre_merge =
+            run_hook_if_present_streaming(int_open, env, "pre-merge-commit", &[], err)?;
 
         // Write `MERGE_MSG` with `Merge <ID>: <title>\n` (Go `internal/cli/merge.go:353`).
         let msg_path = int_open.git_dir.join("MERGE_MSG");
@@ -500,22 +499,27 @@ fn build_merge_commit(
         let msg_path_str = msg_path.to_string_lossy().into_owned();
 
         // Run `prepare-commit-msg <MERGE_MSG> merge` and `commit-msg <MERGE_MSG>`.
-        run_hook_if_present_streaming(
+        let ran_prepare_msg = run_hook_if_present_streaming(
             int_open,
             env,
             "prepare-commit-msg",
             &[&msg_path_str, "merge"],
             err,
         )?;
-        run_hook_if_present_streaming(int_open, env, "commit-msg", &[&msg_path_str], err)?;
+        let ran_commit_msg =
+            run_hook_if_present_streaming(int_open, env, "commit-msg", &[&msg_path_str], err)?;
 
         // Re-read `MERGE_MSG` fail-closed (regular file, no symlinks/FIFOs) and
-        // re-read the on-disk index tree in case hooks edited either.
+        // rebuild the on-disk index tree only if a hook ran and may have edited it.
         let (msg_bytes, _) = read_bounded_regular_file(&msg_path, true, 16 << 20)
             .map_err(|e| PublishMergeError::Other(format!("read MERGE_MSG: {e}")))?;
         let msg = String::from_utf8(msg_bytes)
             .map_err(|_| PublishMergeError::Other("MERGE_MSG must be valid UTF-8".to_string()))?;
-        let tree_id = write_index_tree(int_open)?;
+        let tree_id = if ran_pre_merge || ran_prepare_msg || ran_commit_msg {
+            write_index_tree(int_open)?
+        } else {
+            initial_tree
+        };
         let sigs = resolve_signatures_from_records(dest_records, sig_env)?;
         let payload = commit_buffer(
             opened,
