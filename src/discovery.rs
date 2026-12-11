@@ -1923,13 +1923,13 @@ fn validate_repository_format(records: &[ConfigRecord]) -> Result<(), String> {
                             || fmt.eq_ignore_ascii_case("sha256") => {}
                     None => {
                         return Err(
-                            "unsupported repository object format (extensions.objectformat); tasktool requires SHA-1 or SHA-256"
+                            "unsupported repository object format (extensions.objectformat); tasks requires SHA-1 or SHA-256"
                                 .to_string(),
                         );
                     }
                     Some(fmt) => {
                         return Err(format!(
-                            "unsupported repository object format (extensions.objectformat={fmt:?}); tasktool requires SHA-1 or SHA-256"
+                            "unsupported repository object format (extensions.objectformat={fmt:?}); tasks requires SHA-1 or SHA-256"
                         ));
                     }
                 }
@@ -1945,13 +1945,13 @@ fn validate_repository_format(records: &[ConfigRecord]) -> Result<(), String> {
                     Some(fmt) if fmt.eq_ignore_ascii_case("files") => {}
                     None => {
                         return Err(
-                            "unsupported repository reference storage (extensions.refstorage); tasktool requires files-based refs"
+                            "unsupported repository reference storage (extensions.refstorage); tasks requires files-based refs"
                                 .to_string(),
                         );
                     }
                     Some(fmt) => {
                         return Err(format!(
-                            "unsupported repository reference storage (extensions.refstorage={fmt:?}); tasktool requires files-based refs"
+                            "unsupported repository reference storage (extensions.refstorage={fmt:?}); tasks requires files-based refs"
                         ));
                     }
                 }
