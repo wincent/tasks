@@ -1,6 +1,6 @@
 # TASKS-461: Keep O_NOFOLLOW directory FD open across open_dir_checked and readable-dir traversal
 
-Status: active
+Status: merged
 
 ## Description
 
