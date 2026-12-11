@@ -581,9 +581,17 @@ pub fn validate_armor(sig: &str, expected_format: &str) -> Result<(), String> {
     if lines.len() < 3 || lines[lines.len() - 1] != lines[0].replacen("BEGIN", "END", 1) {
         return Err("signer returned malformed signature armor".to_string());
     }
+    let body = &lines[1..lines.len() - 1];
+    let last_non_empty = body.iter().rposition(|line| !line.is_empty());
     let mut b64 = String::new();
-    for &line in &lines[1..lines.len() - 1] {
-        if line.is_empty() || line.contains(':') || line.starts_with('=') {
+    for (idx, &line) in body.iter().enumerate() {
+        if line.is_empty() || line.contains(':') {
+            continue;
+        }
+        if expected_format == "openpgp"
+            && Some(idx) == last_non_empty
+            && is_openpgp_crc24_line(line)
+        {
             continue;
         }
         b64.push_str(line);
@@ -592,6 +600,11 @@ pub fn validate_armor(sig: &str, expected_format: &str) -> Result<(), String> {
         return Err("signer returned malformed signature data".to_string());
     }
     Ok(())
+}
+
+fn is_openpgp_crc24_line(line: &str) -> bool {
+    line.strip_prefix('=')
+        .is_some_and(|rest| rest.len() == 4 && !rest.contains('=') && is_valid_base64(rest))
 }
 
 fn is_valid_base64(s: &str) -> bool {
@@ -905,6 +918,123 @@ QUJDRA==
                 validate_armor(sig, format).unwrap_err(),
                 "signer returned malformed signature data",
                 "expected malformed data error for {sig:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_armor_accepts_70_column_wrapped_ssh_signature_ending_with_padding_line() {
+        // 52 raw bytes encode to 70 base64 data chars followed by "==".
+        // At OpenSSH's 70-column wrap width, "==" lands on its own line.
+        let line70 = "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert_eq!(line70.len(), 70);
+
+        let ssh_52 =
+            format!("-----BEGIN SSH SIGNATURE-----\n{line70}\n==\n-----END SSH SIGNATURE-----\n");
+        validate_armor(&ssh_52, "ssh").unwrap();
+
+        // 157 raw bytes (105 + 52) encode to 3 * 70 base64 data chars followed by "==".
+        let ssh_157 = format!(
+            "-----BEGIN SSH SIGNATURE-----\n{line70}\n{line70}\n{line70}\n==\n-----END SSH SIGNATURE-----\n"
+        );
+        validate_armor(&ssh_157, "ssh").unwrap();
+
+        // X.509 and OpenPGP payloads ending with a standalone "==" padding line are also preserved.
+        let x509_52 =
+            format!("-----BEGIN SIGNED MESSAGE-----\n{line70}\n==\n-----END SIGNED MESSAGE-----\n");
+        validate_armor(&x509_52, "x509").unwrap();
+
+        let pgp_52 =
+            format!("-----BEGIN PGP SIGNATURE-----\n\n{line70}\n==\n-----END PGP SIGNATURE-----\n");
+        validate_armor(&pgp_52, "openpgp").unwrap();
+    }
+
+    #[test]
+    fn validate_armor_restricts_crc24_checksum_skipping_to_valid_final_openpgp_line() {
+        // Valid OpenPGP CRC-24 lines (including '+'/'/', trailing blank line, PGP MESSAGE).
+        for sig in [
+            "-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n=A9+/\n-----END PGP SIGNATURE-----\n",
+            "-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n=abcd\n\n-----END PGP SIGNATURE-----\n",
+            "-----BEGIN PGP MESSAGE-----\n\nQUJDREVGR0g=\n=0123\n-----END PGP MESSAGE-----\n",
+        ] {
+            validate_armor(sig, "openpgp")
+                .unwrap_or_else(|e| panic!("expected valid openpgp armor for {sig:?}, got: {e}"));
+        }
+
+        // Invalid or misplaced CRC-24 lines in OpenPGP, and CRC-24-like lines in SSH / X.509.
+        let rejected = [
+            // CRC-24 not in final non-empty position.
+            (
+                "-----BEGIN PGP SIGNATURE-----\n\n=abcd\nQUJDRA==\n-----END PGP SIGNATURE-----\n",
+                "openpgp",
+            ),
+            (
+                "-----BEGIN PGP SIGNATURE-----\n\nQUJD\n=abcd\nRA==\n-----END PGP SIGNATURE-----\n",
+                "openpgp",
+            ),
+            (
+                "-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n=abcd\n=efgh\n-----END PGP SIGNATURE-----\n",
+                "openpgp",
+            ),
+            // Wrong length CRC-24 lines.
+            (
+                "-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n=abc\n-----END PGP SIGNATURE-----\n",
+                "openpgp",
+            ),
+            (
+                "-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n=abcde\n-----END PGP SIGNATURE-----\n",
+                "openpgp",
+            ),
+            (
+                "-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n=\n-----END PGP SIGNATURE-----\n",
+                "openpgp",
+            ),
+            (
+                "-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n==\n-----END PGP SIGNATURE-----\n",
+                "openpgp",
+            ),
+            // Padding or '=' inside the 4-char CRC-24 value.
+            (
+                "-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n=ab==\n-----END PGP SIGNATURE-----\n",
+                "openpgp",
+            ),
+            (
+                "-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n=abc=\n-----END PGP SIGNATURE-----\n",
+                "openpgp",
+            ),
+            (
+                "-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n=a=bc\n-----END PGP SIGNATURE-----\n",
+                "openpgp",
+            ),
+            (
+                "-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n==abc\n-----END PGP SIGNATURE-----\n",
+                "openpgp",
+            ),
+            // Non-base64 characters (ASCII and multi-byte UTF-8 with 5-byte total length).
+            (
+                "-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n=ab!c\n-----END PGP SIGNATURE-----\n",
+                "openpgp",
+            ),
+            (
+                "-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n=ébc\n-----END PGP SIGNATURE-----\n",
+                "openpgp",
+            ),
+            // Never skip '='-prefixed lines in SSH or X.509.
+            (
+                "-----BEGIN SSH SIGNATURE-----\nQUJDRA==\n=abcd\n-----END SSH SIGNATURE-----\n",
+                "ssh",
+            ),
+            (
+                "-----BEGIN SIGNED MESSAGE-----\nQUJDRA==\n=abcd\n-----END SIGNED MESSAGE-----\n",
+                "x509",
+            ),
+        ];
+
+        for (sig, format) in rejected {
+            assert_eq!(
+                validate_armor(sig, format).unwrap_err(),
+                "signer returned malformed signature data",
+                "expected malformed data error for {sig:?} as {format:?}"
             );
         }
     }
