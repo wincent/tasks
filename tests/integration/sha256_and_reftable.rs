@@ -6,7 +6,7 @@ use crate::fixtures::{
     clean_env, generate_ssh_ed25519_keypair, git_cmd, invoke_cli, run_git, run_git_stdin,
     test_sig_env,
 };
-use tasks::discovery::{OpenHooks, open_fail_closed};
+use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
 use tasks::inspect::{reference_exact, status_and_index_audit};
 use tasks::store::TaskStore;
 use tasks::transactions::{
@@ -566,6 +566,25 @@ fn reftable_unsupported_error_classifier_only_matches_missing_reftable_support()
     ));
 }
 
+fn assert_reftable_rejected(dir: &Path, tmp_root: &Path, env: &DiscoveryEnv, name: &str) {
+    let err = open_fail_closed(dir, env, &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("unsupported repository reference storage") && err.contains("reftable"),
+        "expected fail-closed reftable rejection for {name}, got: {err}"
+    );
+
+    for cli_args in [vec!["list"], vec!["status"], vec!["check"], vec!["init"]] {
+        let (code, _, stderr) = invoke_cli(dir, tmp_root, &cli_args);
+        assert_eq!(code, 1, "expected exit 1 for {:?} on {name}", cli_args);
+        assert!(
+            stderr.contains("unsupported repository reference storage")
+                && stderr.contains("reftable"),
+            "expected clear reftable error for {:?} on {name}, got: {stderr}",
+            cli_args
+        );
+    }
+}
+
 #[test]
 fn reftable_and_unsupported_extensions_fail_closed() {
     let tmp = TempDir::new().unwrap();
@@ -603,7 +622,10 @@ fn reftable_and_unsupported_extensions_fail_closed() {
                 && is_unsupported_reftable_error(out.status.code(), &stderr)
             {
                 reftable_supported = Some(false);
-                // Older Git without `--ref-format=reftable`: skip live init check.
+                eprintln!(
+                    "skipping live `git init --ref-format=reftable` check for {name}: host git lacks reftable support ({})",
+                    stderr.trim()
+                );
                 continue;
             }
             panic!(
@@ -618,24 +640,23 @@ fn reftable_and_unsupported_extensions_fail_closed() {
         run_git(&dir, &["add", "README.md"]);
         run_git(&dir, &["commit", "-m", "initial"]);
 
-        let err = open_fail_closed(&dir, &env, &OpenHooks::default()).unwrap_err();
-        assert!(
-            err.contains("unsupported repository reference storage") && err.contains("reftable"),
-            "expected fail-closed reftable rejection for {name}, got: {err}"
-        );
-
-        for cli_args in [vec!["list"], vec!["status"], vec!["check"], vec!["init"]] {
-            let (code, _, stderr) = invoke_cli(&dir, tmp.path(), &cli_args);
-            assert_eq!(code, 1, "expected exit 1 for {:?} on {name}", cli_args);
-            assert!(
-                stderr.contains("unsupported repository reference storage"),
-                "expected clear reftable error for {:?} on {name}, got: {stderr}",
-                cli_args
-            );
-        }
+        assert_reftable_rejected(&dir, tmp.path(), &env, name);
     }
 
-    // 2. Unsupported repositoryFormatVersion and unknown v1 extensions fail closed!
+    // 2. Unconditional synthesized reftable, unsupported repositoryFormatVersion,
+    //    and unknown v1 extensions fail closed regardless of host Git version!
+    {
+        let dir = tmp.path().join("synthesized-reftable");
+        fs::create_dir(&dir).unwrap();
+        run_git(&dir, &["init", "-b", "main"]);
+        fs::write(
+            dir.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefStorage = reftable\n",
+        )
+        .unwrap();
+        assert_reftable_rejected(&dir, tmp.path(), &env, "synthesized-reftable");
+    }
+
     for (name, config_text, expected_substr) in [
         (
             "bad-version-2",
