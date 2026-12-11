@@ -1,6 +1,6 @@
 # TASKS-463: Re-verify candidate ticket cleanliness and destination under lock in tasks cleanup --apply
 
-Status: open
+Status: active
 
 ## Description
 
