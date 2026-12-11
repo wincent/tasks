@@ -708,6 +708,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let env = DiscoveryEnv::default();
         let sig_env = SignatureEnv::default();
+        // Hold enough descriptors open to ensure `--ready-fd` is >= 10 even
+        // when this test runs in isolation.
+        let _high_fd_pad: Vec<_> = (0..5).map(|_| io::pipe().expect("pad pipe")).collect();
 
         for use_signals in [false, true] {
             let pid_file = tmp.path().join(format!("worker-{use_signals}.pid"));
@@ -715,7 +718,10 @@ mod tests {
             // Ignore SIGPIPE so the worker stays alive after the parent closes
             // `read_pipe` and writes >64 KiB (1 MiB) without a newline so it
             // blocks on the OS pipe buffer unless `read_pipe` is closed and the
-            // child process group is terminated before waiting.
+            // child process group is terminated before waiting. Write via
+            // `/dev/fd/$fd` rather than `>&$fd` because POSIX `sh`/`dash` only
+            // accepts single-digit descriptors (0-9) in `>&N` redirections, and
+            // parallel tests can allocate readiness pipes with fd >= 10.
             let script = format!(
                 "#!/bin/sh\n\
                  trap '' PIPE\n\
@@ -726,7 +732,7 @@ mod tests {
                      esac\n\
                  done\n\
                  printf '%s\\n' \"$$\" > '{}'\n\
-                 eval \"dd if=/dev/zero bs=4096 count=256 >&$fd 2>/dev/null\"\n\
+                 dd if=/dev/zero bs=4096 count=256 > \"/dev/fd/$fd\" 2>/dev/null\n\
                  sleep 30\n",
                 pid_file.display()
             );
@@ -866,7 +872,9 @@ mod tests {
 
         // Mock `__run-detached` script that records whether `PI_CODING_AGENT_DIR`
         // is set to the path passed via `--prompt=...` BEFORE emitting readiness,
-        // eliminating any race between capture writes and parent return.
+        // eliminating any race between capture writes and parent return. Write
+        // via `/dev/fd/$fd` rather than `>&$fd` so multi-digit inherited fds
+        // (>= 10) work under `dash` (`/bin/sh` on Debian/Ubuntu).
         let script = tmp.path().join("capture-worker.sh");
         write_executable(
             &script,
@@ -885,9 +893,13 @@ if [ "${PI_CODING_AGENT_DIR+set}" = "set" ]; then
 else
     printf 'UNSET\n' > "$out"
 fi
-eval "printf '%s\n' '{\"ok\":true,\"launch\":{\"task_id\":\"TST-1\",\"title\":\"Capture\",\"pid\":'\$\$'}}' >&$fd"
+printf '{"ok":true,"launch":{"task_id":"TST-1","title":"Capture","pid":%s}}\n' "$$" > "/dev/fd/$fd"
 "#,
         );
+
+        // Hold enough descriptors open to ensure `--ready-fd` is >= 10 even
+        // when this test runs in isolation.
+        let _high_fd_pad: Vec<_> = (0..5).map(|_| io::pipe().expect("pad pipe")).collect();
 
         for (detach, label) in [(true, "background"), (false, "parallel")] {
             let cap_some = tmp.path().join(format!("cap-{label}-some.txt"));
