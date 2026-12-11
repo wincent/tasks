@@ -1,6 +1,6 @@
 # TASKS-449: Map hook-dirtied ticket edits to StaleMetadata in publish_merge
 
-Status: open
+Status: active
 
 ## Description
 
