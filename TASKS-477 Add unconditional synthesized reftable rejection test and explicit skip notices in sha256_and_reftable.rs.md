@@ -1,6 +1,6 @@
 # TASKS-477: Add unconditional synthesized reftable rejection test and explicit skip notices in sha256_and_reftable.rs
 
-Status: open
+Status: active
 
 ## Description
 
