@@ -1,6 +1,6 @@
 # TASKS-460: Anchor sync_checked_out_worktree_spec and install_alias_rename on verified directory FDs
 
-Status: open
+Status: active
 
 ## Description
 
