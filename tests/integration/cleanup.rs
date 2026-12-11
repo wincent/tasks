@@ -968,6 +968,12 @@ fn cleanup_mixed_batch_ordering_locks_and_preview_matches_apply() {
     assert!(apply_lines[9].starts_with("Removed ") && apply_lines[9].contains("wt-z-ok"));
     assert!(apply_lines[10] == "Removed branch task/mix-1");
     assert!(apply_lines[12] == "Removed branch task/mix-2");
+    for idx in [1, 2, 3, 4, 5, 6, 8] {
+        assert_eq!(
+            apply_lines[idx], prev_lines[idx],
+            "expected preview and apply Keep diagnostics to match at index {idx}"
+        );
+    }
     assert!(apply_lines[7].contains("already has a running agent or task operation"));
     assert!(apply_lines[8].contains("checkout is in use by tasks sh or cleanup"));
 }
@@ -1888,7 +1894,7 @@ fn cleanup_refuses_worktree_whose_git_file_disappears_after_listing() {
     let prev_text = prev_out.into_string();
     assert!(
         prev_text.contains(&format!(
-            "Keep {}: task checkout has changed\n",
+            "Keep {}: worktree Git-directory identity changed\n",
             wt2.display()
         )),
         "expected preview to reject wt2 after git_dir identity mismatch, got:\n{prev_text}"
@@ -1920,7 +1926,7 @@ fn cleanup_refuses_worktree_whose_git_file_disappears_after_listing() {
     let apply_text = apply_out.into_string();
     assert!(
         apply_text.contains(&format!(
-            "Keep {}: task checkout has changed\n",
+            "Keep {}: worktree Git-directory identity changed\n",
             wt2.display()
         )),
         "expected apply to reject wt2 after git_dir identity mismatch, got:\n{apply_text}"

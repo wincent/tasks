@@ -8,8 +8,8 @@ use crate::discovery::{
     DiscoveryEnv, OpenHooks, OpenedRepository, lexically_clean, open_fail_closed,
 };
 use crate::inspect::{
-    ExpectedWorktreePaths, HeadInfo, check_no_nested_git_repos, read_head, reference_exact,
-    references_with_prefix, remove_worktree_with_cwd,
+    ExpectedWorktreePaths, HeadInfo, read_head, reference_exact, references_with_prefix,
+    remove_worktree_with_cwd, verify_worktree_removable,
 };
 use crate::safe_fs::{SafeFsError, read_bounded_regular_file};
 use crate::state::{
@@ -24,7 +24,6 @@ use crate::terminal::Presentation;
 use crate::transactions::{RefTransaction, SignatureEnv, merge_would_keep_tree};
 use crate::worktrees::{list_worktrees, primary_worktree_path};
 
-use super::merge::require_clean_worktree;
 use super::sessions::{acquire_task_lock, task_lock_path};
 use super::worktrees::{
     TaskCheckout, checkout_use_lock_path, resolve_canonical_path, task_branch_number,
@@ -790,53 +789,31 @@ fn clean_merged_worktree(
         ));
     }
 
-    let wt_open = open_fail_closed(&entry.work_dir, env, &OpenHooks::default())?;
-    if wt_open.git_dir != entry.git_dir || wt_open.common_dir != entry.common_dir {
-        return Err("task checkout has changed".to_string());
-    }
-    let cur_head = read_head(&wt_open)?;
-    if cur_head != entry.head {
-        return Err("task checkout has changed".to_string());
-    }
-
-    let audit = require_clean_worktree(&wt_open)?;
-    if audit.has_skip_worktree {
-        return Err("index has skip-worktree entries".to_string());
-    }
-    if audit.has_gitlink {
-        return Err("checkout contains a submodule".to_string());
-    }
-
-    for tree in list_worktrees(opened)? {
-        if tree.name == *wt_name {
-            continue;
-        }
-        let tree_clean = lexically_clean(&tree.path);
-        let tree_canon = fs::canonicalize(&tree.path).unwrap_or_else(|_| tree_clean.clone());
-        if tree_canon.starts_with(&target) || tree_clean.starts_with(&exp_clean) {
-            return Err("checkout contains another registered worktree".to_string());
-        }
-    }
-    if let Some(primary_wd) = primary_worktree_path(opened) {
-        let primary_clean = lexically_clean(&primary_wd);
-        let primary_canon = fs::canonicalize(&primary_wd).unwrap_or_else(|_| primary_clean.clone());
-        if primary_canon != target
-            && (primary_canon.starts_with(&target) || primary_clean.starts_with(&exp_clean))
-        {
-            return Err("checkout contains another registered worktree".to_string());
-        }
-    }
-    check_no_nested_git_repos(&target)?;
-
     let id = format_id(prefix, number);
     let lease_path = checkout_use_lock_path(state_dir, &id);
+    let exp_paths = ExpectedWorktreePaths {
+        git_dir: entry.git_dir.clone(),
+        common_dir: entry.common_dir.clone(),
+        work_dir: entry.work_dir.clone(),
+    };
     if !apply {
-        pass.require_unrecorded_destination_preview(branch)?;
         let held = probe_any_lock_held(&lease_path).map_err(|e| e.to_string())?;
         if held {
             return Err("checkout is in use by tasks sh or cleanup".to_string());
         }
-        return Ok(());
+        pass.require_unrecorded_destination_preview(branch)?;
+        let trees = list_worktrees(opened)?;
+        return verify_worktree_removable(
+            opened,
+            env,
+            wt_name,
+            &exp_paths,
+            &entry.head,
+            true,
+            &trees,
+            &target,
+            &exp_clean,
+        );
     }
 
     // Serialize removal with tasks merges and keep out new shell commands
@@ -860,11 +837,6 @@ fn clean_merged_worktree(
     let _refs = RefTransaction::lock_refs(opened, &expected).map_err(|e| e.to_string())?;
     pass.verify_apply_metadata(number, selected, branch)?;
 
-    let exp_paths = ExpectedWorktreePaths {
-        git_dir: entry.git_dir.clone(),
-        common_dir: entry.common_dir.clone(),
-        work_dir: entry.work_dir.clone(),
-    };
     remove_worktree_with_cwd(
         opened,
         env,
@@ -1321,5 +1293,147 @@ mod tests {
             err.contains("task metadata changed during cleanup"),
             "expected metadata mismatch error, got: {err}"
         );
+    }
+
+    #[test]
+    fn clean_merged_worktree_apply_defers_cleanliness_and_nested_repo_checks_until_locked() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        fs::write(repo_dir.join(".gitignore"), "ignored-nested/\n").unwrap();
+        run_git(&repo_dir, &["add", ".gitignore"]);
+        run_git(&repo_dir, &["commit", "-m", "c1"]);
+
+        let env = test_env(tmp.path());
+        let sig_env = SignatureEnv {
+            author_name: Some("Test".to_string()),
+            author_email: Some("test@example.invalid".to_string()),
+            committer_name: Some("Test".to_string()),
+            committer_email: Some("test@example.invalid".to_string()),
+            ..SignatureEnv::default()
+        };
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        TaskStore::init(&opened, &env, "DEF", None, &sig_env, true).unwrap();
+
+        let wt_path = fs::canonicalize(tmp.path()).unwrap().join("wt-def-1");
+        run_git(
+            &repo_dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "task/def-1",
+                wt_path.to_str().unwrap(),
+                "main",
+            ],
+        );
+        let dirty_file = wt_path.join("dirty.txt");
+        fs::write(&dirty_file, "wip\n").unwrap();
+        let nested_repo = wt_path.join("ignored-nested/sub");
+        fs::create_dir_all(nested_repo.join(".git")).unwrap();
+
+        let state_dir = repo_state_dir(&opened.common_dir);
+        ensure_state_dir(&state_dir).unwrap();
+
+        let entries = list_checkouts_for_cleanup(&opened, &env).unwrap();
+        let wt_entry = entries
+            .iter()
+            .find(|e| e.head.branch.as_deref() == Some("refs/heads/task/def-1"))
+            .unwrap()
+            .clone();
+
+        // While `merge.lock` is held, `--apply` must fail on lock acquisition without
+        // running any pre-lock cleanliness or nested-repo walk.
+        let merge_lock = StateLock::try_exclusive(&state_dir.join("merge.lock")).unwrap();
+        let mut apply_pass = CleanupPass::new(&opened, &env, true, entries.clone());
+        let selected = apply_pass.select_destination(1).unwrap();
+        let busy_err = clean_merged_worktree(
+            &opened,
+            &env,
+            &state_dir,
+            &wt_entry,
+            &repo_dir,
+            "DEF",
+            1,
+            &selected,
+            true,
+            &mut apply_pass,
+        )
+        .unwrap_err();
+        assert!(
+            !busy_err.contains("worktree is dirty") && !busy_err.contains("nested Git repository"),
+            "expected --apply to fail on merge.lock before worktree audit, got: {busy_err}"
+        );
+        drop(merge_lock);
+
+        // Once unlocked, preview and `--apply` emit identical diagnostics for both dirty
+        // worktrees and nested `.git` repositories.
+        let mut preview_pass = CleanupPass::new(&opened, &env, false, entries.clone());
+        let prev_dirty = clean_merged_worktree(
+            &opened,
+            &env,
+            &state_dir,
+            &wt_entry,
+            &repo_dir,
+            "DEF",
+            1,
+            &selected,
+            false,
+            &mut preview_pass,
+        )
+        .unwrap_err();
+        let apply_dirty = clean_merged_worktree(
+            &opened,
+            &env,
+            &state_dir,
+            &wt_entry,
+            &repo_dir,
+            "DEF",
+            1,
+            &selected,
+            true,
+            &mut apply_pass,
+        )
+        .unwrap_err();
+        assert!(
+            prev_dirty.starts_with("worktree is dirty: "),
+            "unexpected dirty diagnostic: {prev_dirty}"
+        );
+        assert_eq!(apply_dirty, prev_dirty);
+
+        fs::remove_file(&dirty_file).unwrap();
+        let prev_nested = clean_merged_worktree(
+            &opened,
+            &env,
+            &state_dir,
+            &wt_entry,
+            &repo_dir,
+            "DEF",
+            1,
+            &selected,
+            false,
+            &mut preview_pass,
+        )
+        .unwrap_err();
+        let apply_nested = clean_merged_worktree(
+            &opened,
+            &env,
+            &state_dir,
+            &wt_entry,
+            &repo_dir,
+            "DEF",
+            1,
+            &selected,
+            true,
+            &mut apply_pass,
+        )
+        .unwrap_err();
+        assert_eq!(
+            prev_nested,
+            format!("nested Git repository at {}", nested_repo.display())
+        );
+        assert_eq!(apply_nested, prev_nested);
+        assert!(wt_path.exists());
     }
 }
