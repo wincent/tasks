@@ -336,6 +336,54 @@ pub(crate) fn symlinkat(target: &CStr, dir: &impl AsFd, link_name: &CStr) -> io:
     Ok(())
 }
 
+/// Atomically rename `old_name` under `old_dir` to `new_name` under `new_dir`.
+pub(crate) fn renameat(
+    old_dir: &impl AsFd,
+    old_name: &CStr,
+    new_dir: &impl AsFd,
+    new_name: &CStr,
+) -> io::Result<()> {
+    // SAFETY: `old_dir` and `new_dir` are live borrowed directory fds and
+    // `old_name` / `new_name` are valid NUL-terminated `CStr`s.
+    let rc = unsafe {
+        libc::renameat(
+            old_dir.as_fd().as_raw_fd(),
+            old_name.as_ptr(),
+            new_dir.as_fd().as_raw_fd(),
+            new_name.as_ptr(),
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Create a hard link `new_name` under `new_dir` referring to `old_name` under
+/// `old_dir` without following symlinks (`flags = 0`).
+pub(crate) fn linkat(
+    old_dir: &impl AsFd,
+    old_name: &CStr,
+    new_dir: &impl AsFd,
+    new_name: &CStr,
+) -> io::Result<()> {
+    // SAFETY: `old_dir` and `new_dir` are live borrowed directory fds and
+    // `old_name` / `new_name` are valid NUL-terminated `CStr`s.
+    let rc = unsafe {
+        libc::linkat(
+            old_dir.as_fd().as_raw_fd(),
+            old_name.as_ptr(),
+            new_dir.as_fd().as_raw_fd(),
+            new_name.as_ptr(),
+            0,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,5 +458,48 @@ mod tests {
             *super::super::errno_ptr() = libc::EXDEV;
         }
         assert!(!dir_fd_is_empty(nonempty_fd).expect("non-empty dir check"));
+    }
+
+    #[test]
+    fn renameat_and_linkat_operate_relative_to_directory_fds() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let dir_fd = open_dir_fd(tmp.path());
+
+        std::fs::write(tmp.path().join("src.txt"), b"v1").expect("write src");
+        std::fs::write(tmp.path().join("dst.txt"), b"old").expect("write dst");
+
+        // linkat creates a hard link sharing the same (dev, ino) and fails if destination exists.
+        linkat(&dir_fd, c"src.txt", &dir_fd, c"hard.txt").expect("linkat");
+        let src_stat = fstatat_stat_nofollow(&dir_fd, c"src.txt")
+            .expect("stat src")
+            .expect("src exists");
+        let hard_stat = fstatat_stat_nofollow(&dir_fd, c"hard.txt")
+            .expect("stat hard")
+            .expect("hard exists");
+        assert_eq!(src_stat.dev, hard_stat.dev);
+        assert_eq!(src_stat.ino, hard_stat.ino);
+
+        let exists_err = linkat(&dir_fd, c"src.txt", &dir_fd, c"dst.txt").unwrap_err();
+        assert_eq!(exists_err.kind(), io::ErrorKind::AlreadyExists);
+
+        // renameat atomically replaces an existing entry within the same directory FD.
+        renameat(&dir_fd, c"src.txt", &dir_fd, c"dst.txt").expect("renameat");
+        assert!(
+            fstatat_nofollow(&dir_fd, c"src.txt")
+                .expect("stat moved src")
+                .is_none()
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join("dst.txt")).expect("read dst"),
+            b"v1"
+        );
+        let dst_stat = fstatat_stat_nofollow(&dir_fd, c"dst.txt")
+            .expect("stat dst")
+            .expect("dst exists");
+        assert_eq!(dst_stat.ino, hard_stat.ino);
+
+        // renameat reports NotFound when source is missing.
+        let missing_err = renameat(&dir_fd, c"missing.txt", &dir_fd, c"dst.txt").unwrap_err();
+        assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
     }
 }

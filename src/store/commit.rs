@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use gix::attrs;
@@ -20,11 +20,12 @@ use crate::discovery::{
 };
 use crate::inspect::{read_head, reference_exact, require_idle, status_and_index_audit};
 use crate::safe_fs::{
-    FileIdentity, create_private_temp_dir, remove_worktree_entry, validate_worktree_rel_path,
+    FileIdentity, atomic_replace_worktree_file, create_private_temp_dir,
+    install_worktree_alias_rename, remove_worktree_entry, validate_worktree_rel_path,
     write_worktree_file_durable,
 };
 use crate::signing::{parse_signing_policy, sign_payload};
-use crate::state::{DurableBatch, sync_directory};
+use crate::state::DurableBatch;
 use crate::transactions::{
     RefTransaction, SignatureEnv, TreeEdit, branch_signatures, commit_buffer, edit_tree,
     evaluate_branch_config, validate_index_format_file, write_signed_commit,
@@ -558,13 +559,12 @@ impl<'a> TaskStore<'a> {
                         batch.record_directory(&dir);
                     }
                 } else {
-                    ensure_worktree_parent_dirs(&self.worktree_path, u.path, &mut batch)?;
-                    let full = self.worktree_path.join(u.path);
-                    if let Some(mode) = perm {
-                        batch.atomic_write_with_mode(&full, u.bytes, mode)?;
-                    } else {
-                        batch.atomic_write(&full, u.bytes)?;
-                    }
+                    atomic_replace_worktree_file(
+                        &self.worktree_path,
+                        u.path.as_bytes(),
+                        u.bytes,
+                        perm,
+                    )?;
                 }
             }
             batch.sync_directories()?;
@@ -711,36 +711,6 @@ pub(super) fn preflight_worktree_parents(root: &Path, rel: &str) -> Result<(), S
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-            Err(e) => return Err(format!("inspect {}: {e}", cur.display())),
-        }
-    }
-    Ok(())
-}
-
-fn ensure_worktree_parent_dirs(
-    root: &Path,
-    rel: &str,
-    batch: &mut DurableBatch,
-) -> Result<(), String> {
-    let parts: Vec<&str> = rel.split('/').collect();
-    if parts.len() <= 1 {
-        return Ok(());
-    }
-    let mut cur = root.to_path_buf();
-    for &part in &parts[..parts.len() - 1] {
-        let parent = cur.clone();
-        cur.push(part);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(format!("directory is obstructed: {}", cur.display()));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&cur)
-                    .map_err(|e| format!("create task worktree dir {}: {e}", cur.display()))?;
-                batch.record_directory(&parent);
-            }
             Err(e) => return Err(format!("inspect {}: {e}", cur.display())),
         }
     }
@@ -961,17 +931,6 @@ fn clean_bytes_for_path(
     }
 }
 
-fn literal_dir_entry_exists(dir: &Path, target: &str) -> Result<bool, String> {
-    let rd = fs::read_dir(dir).map_err(|e| format!("read directory {}: {e}", dir.display()))?;
-    for item in rd {
-        let item = item.map_err(|e| format!("read directory {}: {e}", dir.display()))?;
-        if item.file_name().as_bytes() == target.as_bytes() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn install_alias_rename(
     root: &Path,
     source: &str,
@@ -980,124 +939,15 @@ fn install_alias_rename(
     mode: u32,
     expected_src_id: FileIdentity,
 ) -> Result<(), String> {
-    let src_full = root.join(source);
-    let dst_full = root.join(destination);
-    let parent_dir = dst_full.parent().unwrap_or(root);
-    let dst_base = destination.rsplit('/').next().unwrap_or(destination);
-
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-
-    // 1. Write new contents to a unique temporary file in parent_dir and fsync.
-    let mut temp_path = None;
-    for attempt in 0u64..64 {
-        let candidate = parent_dir.join(format!(".task-rename-{pid}-{nanos}-{attempt}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(mut f) => {
-                let write_res = (|| -> Result<(), String> {
-                    f.write_all(content)
-                        .map_err(|e| format!("write rename temp {}: {e}", candidate.display()))?;
-                    if mode == 0o100755 {
-                        f.set_permissions(fs::Permissions::from_mode(0o755))
-                            .map_err(|e| {
-                                format!("chmod rename temp {}: {e}", candidate.display())
-                            })?;
-                    }
-                    f.sync_all()
-                        .map_err(|e| format!("sync rename temp {}: {e}", candidate.display()))?;
-                    Ok(())
-                })();
-                drop(f);
-                if let Err(e) = write_res {
-                    let _ = fs::remove_file(&candidate);
-                    return Err(e);
-                }
-                temp_path = Some(candidate);
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("create rename temp: {e}")),
-        }
-    }
-    let temp_path = temp_path
-        .ok_or_else(|| "create rename temp: failed to allocate unique filename".to_string())?;
-
-    // 2. Link a durable backup of source before vacating the aliased slot.
-    let mut backup_path = None;
-    for attempt in 0u64..64 {
-        let candidate = parent_dir.join(format!(".task-backup-{pid}-{nanos}-{attempt}"));
-        match fs::hard_link(&src_full, &candidate) {
-            Ok(()) => {
-                backup_path = Some(candidate);
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                let _ = fs::remove_file(&temp_path);
-                return Err(format!("create rename backup link: {e}"));
-            }
-        }
-    }
-    let backup_path = match backup_path {
-        Some(p) => p,
-        None => {
-            let _ = fs::remove_file(&temp_path);
-            return Err("could not reserve backup name for task rename".to_string());
-        }
-    };
-
-    // 3. Verify source inode, vacate source, install destination with exact casing.
-    let cur_src = fs::symlink_metadata(&src_full).map_err(|e| {
-        let _ = fs::remove_file(&temp_path);
-        let _ = fs::remove_file(&backup_path);
-        format!("inspect rename source {source}: {e}")
-    })?;
-    if FileIdentity::from_metadata(&cur_src) != expected_src_id {
-        let _ = fs::remove_file(&temp_path);
-        let _ = fs::remove_file(&backup_path);
-        return Err(format!("task rename source changed: {source}"));
-    }
-    if let Err(e) = fs::remove_file(&src_full) {
-        let _ = fs::remove_file(&temp_path);
-        let _ = fs::remove_file(&backup_path);
-        return Err(format!("remove rename source {source}: {e}"));
-    }
-    if let Err(e) = fs::hard_link(&temp_path, &dst_full) {
-        let _ = fs::hard_link(&backup_path, &src_full);
-        let _ = fs::remove_file(&temp_path);
-        let _ = fs::remove_file(&backup_path);
-        return Err(format!("install rename destination {destination}: {e}"));
-    }
-    let _ = fs::remove_file(&temp_path);
-
-    // 4. Verify literal destination casing on disk.
-    match literal_dir_entry_exists(parent_dir, dst_base) {
-        Ok(true) => {
-            let _ = fs::remove_file(&backup_path);
-            sync_directory(parent_dir)?;
-            Ok(())
-        }
-        Ok(false) => {
-            let _ = fs::remove_file(&dst_full);
-            let _ = fs::hard_link(&backup_path, &src_full);
-            let _ = fs::remove_file(&backup_path);
-            let _ = sync_directory(parent_dir);
-            Err(format!(
-                "filesystem did not preserve renamed filename case: {destination}"
-            ))
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&backup_path);
-            Err(e)
-        }
-    }
+    let perm = if mode == 0o100755 { Some(0o755) } else { None };
+    install_worktree_alias_rename(
+        root,
+        source.as_bytes(),
+        destination.as_bytes(),
+        content,
+        perm,
+        expected_src_id,
+    )
 }
 
 fn filenames_alias_on_fs(probe_parent: &Path, a: &str, b: &str) -> Result<bool, String> {
@@ -1171,8 +1021,19 @@ pub(super) fn create_tasks_commit(
 mod tests {
     use super::*;
     use crate::test_git::run_git;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use tempfile::TempDir;
+
+    fn literal_dir_entry_exists(dir: &Path, target: &str) -> Result<bool, String> {
+        let rd = fs::read_dir(dir).map_err(|e| format!("read directory {}: {e}", dir.display()))?;
+        for item in rd {
+            let item = item.map_err(|e| format!("read directory {}: {e}", dir.display()))?;
+            if item.file_name().as_bytes() == target.as_bytes() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 
     #[test]
     fn sync_checked_out_worktree_spec_preserves_executable_mode_without_path_chmod() {
@@ -1835,5 +1696,175 @@ mod tests {
                 & 0o777,
             0o755
         );
+    }
+
+    #[test]
+    fn sync_checked_out_worktree_spec_and_alias_rename_reject_swapped_symlinked_parents() {
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, env, sig_env) = init_test_repo(&tmp);
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "SYM", None, &sig_env, true).unwrap();
+
+        let rel = "archive/0/SYM-1 Alpha.md";
+        let renamed_rel = "archive/0/SYM-1 ALPHA.md";
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![UpsertItem {
+                        path: rel,
+                        bytes: b"# SYM-1: Alpha\n\nStatus: done\n",
+                        mode: 0o100644,
+                        blob_id: None,
+                        create_only: true,
+                    }],
+                    deletes: Vec::new(),
+                    message: "seed archived task",
+                    require_exact_head: false,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let outside_victim = outside.join("SYM-1 Alpha.md");
+        fs::write(&outside_victim, b"secret-outside\n").unwrap();
+        fs::set_permissions(&outside_victim, fs::Permissions::from_mode(0o600)).unwrap();
+        let outside_victim_id =
+            FileIdentity::from_metadata(&fs::symlink_metadata(&outside_victim).unwrap());
+
+        // Simulate a parent-directory TOCTOU swap after preflight / external commit signing:
+        // replace `archive/0` inside the `tasks/` worktree with a symlink to `outside`.
+        fs::remove_dir_all(store.worktree_path.join("archive/0")).unwrap();
+        symlink(&outside, store.worktree_path.join("archive/0")).unwrap();
+
+        let wt_opened =
+            open_fail_closed(&store.worktree_path, &env, &OpenHooks::default()).unwrap();
+        let head_tree = opened
+            .repo
+            .find_commit(store.head_id)
+            .unwrap()
+            .tree_id()
+            .unwrap()
+            .detach();
+
+        // 1. `u.create_only == false` in `sync_checked_out_worktree_spec` refuses the
+        //    symlinked parent without writing, renaming, or chmod'ing outside.
+        let update_err = store
+            .sync_checked_out_worktree_spec(
+                &wt_opened,
+                head_tree,
+                &[UpsertItem {
+                    path: rel,
+                    bytes: b"pwned\n",
+                    mode: 0o100755,
+                    blob_id: None,
+                    create_only: false,
+                }],
+                &[],
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            update_err.contains("refusing symlinked or non-directory parent"),
+            "{update_err}"
+        );
+
+        // 2. `alias_rename` in `sync_checked_out_worktree_spec` (and `install_alias_rename`)
+        //    refuses the symlinked parent even when `expected_src_id` matches the outside file.
+        let ren = RenameCheck {
+            number: 1,
+            source: rel,
+            destination: renamed_rel,
+        };
+        let alias_err = store
+            .sync_checked_out_worktree_spec(
+                &wt_opened,
+                head_tree,
+                &[UpsertItem {
+                    path: renamed_rel,
+                    bytes: b"pwned-rename\n",
+                    mode: 0o100755,
+                    blob_id: None,
+                    create_only: false,
+                }],
+                &[rel],
+                Some((&ren, outside_victim_id)),
+            )
+            .unwrap_err();
+        assert!(
+            alias_err.contains("refusing symlinked or non-directory parent"),
+            "{alias_err}"
+        );
+
+        // Also test swapping the higher-level intermediate directory (`archive`) itself.
+        fs::remove_dir_all(store.worktree_path.join("archive")).unwrap();
+        let outside_nested = tmp.path().join("outside-nested");
+        fs::create_dir_all(outside_nested.join("0")).unwrap();
+        let nested_victim = outside_nested.join("0/SYM-1 Alpha.md");
+        fs::write(&nested_victim, b"secret-nested\n").unwrap();
+        let nested_victim_id =
+            FileIdentity::from_metadata(&fs::symlink_metadata(&nested_victim).unwrap());
+        symlink(&outside_nested, store.worktree_path.join("archive")).unwrap();
+
+        let higher_update_err = store
+            .sync_checked_out_worktree_spec(
+                &wt_opened,
+                head_tree,
+                &[UpsertItem {
+                    path: rel,
+                    bytes: b"pwned-higher\n",
+                    mode: 0o100644,
+                    blob_id: None,
+                    create_only: false,
+                }],
+                &[],
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            higher_update_err.contains("refusing symlinked or non-directory parent"),
+            "{higher_update_err}"
+        );
+
+        let higher_alias_err = install_alias_rename(
+            &store.worktree_path,
+            rel,
+            renamed_rel,
+            b"pwned-higher-rename\n",
+            0o100755,
+            nested_victim_id,
+        )
+        .unwrap_err();
+        assert!(
+            higher_alias_err.contains("refusing symlinked or non-directory parent"),
+            "{higher_alias_err}"
+        );
+
+        // Neither outside directory was modified, unlinked, chmod'd, or polluted with temp files.
+        assert_eq!(fs::read(&outside_victim).unwrap(), b"secret-outside\n");
+        assert_eq!(
+            fs::symlink_metadata(&outside_victim)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let outside_entries: Vec<_> = fs::read_dir(&outside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(outside_entries, vec!["SYM-1 Alpha.md".to_string()]);
+
+        assert_eq!(fs::read(&nested_victim).unwrap(), b"secret-nested\n");
+        let nested_entries: Vec<_> = fs::read_dir(outside_nested.join("0"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(nested_entries, vec!["SYM-1 Alpha.md".to_string()]);
     }
 }
