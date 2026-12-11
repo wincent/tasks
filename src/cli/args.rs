@@ -111,6 +111,15 @@ const BODY_HELP: &str = concat!(
     "Leave the draft empty to cancel."
 );
 
+const STATUS_HELP: &str = concat!(
+    "Options:\n",
+    "  --json   Print the status report as JSON.\n",
+    "  --watch  Watch status continuously in an interactive terminal.\n\n",
+    "Press Ctrl-C to stop watching.\n\n",
+    "If any task or state files are invalid, valid results still appear on standard\n",
+    "output, errors go to standard error, and the command exits with status 1."
+);
+
 pub fn all_commands() -> &'static [CommandSpec] {
     &[
         CommandSpec {
@@ -566,7 +575,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             details: concat!(
                 "Matches part of a title, ignoring case. Does not search descriptions.\n",
                 "PATTERN is literal text. Quote it if it contains spaces. For a leading dash,\n",
-                "put `--` before it (for example, `tasks search -- \"-draft\"`).\n",
+                "put -- before it (for example, `tasks search -- \"-draft\"`).\n",
                 "Archived tasks are hidden by default.\n\n",
                 "Options:\n",
                 "  --status STATUS     Filter by status (see `tasks list --help` for values).\n",
@@ -661,7 +670,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             numbered: NumberedArgs::None,
             usage: "[--json|--watch]",
             summary: "Alias for `tasks status`.",
-            details: "Options:\n  --json   Print the status report as JSON.\n  --watch  Watch status continuously in an interactive terminal.\n\nPress Ctrl-C to stop watching.",
+            details: STATUS_HELP,
             positional_error: None,
             min_pos: 0,
             max_pos: 0,
@@ -678,7 +687,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             numbered: NumberedArgs::None,
             usage: "[--json|--watch]",
             summary: "Show running agents, merges and tasks that need attention.",
-            details: "Options:\n  --json   Print the status report as JSON.\n  --watch  Watch status continuously in an interactive terminal.\n\nPress Ctrl-C to stop watching.",
+            details: STATUS_HELP,
             positional_error: None,
             min_pos: 0,
             max_pos: 0,
@@ -1195,7 +1204,7 @@ pub fn format_general_help() -> String {
         "To write a description first, use `tasks create \"Task title\"`, then\n",
         "`tasks run NUMBER`. To review before merging, use `tasks run NUMBER --no-merge`,\n",
         "then use `tasks merge NUMBER` when ready.\n",
-        "Use `--topic BRANCH` with create or go to target another branch.\n\n",
+        "Use --topic BRANCH with create or go to target another branch.\n\n",
         "Options:\n",
         "  -h, --help  Show this help.\n",
         "  --version   Print the version and exit.\n\n",

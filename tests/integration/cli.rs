@@ -1357,6 +1357,35 @@ fn help_usage_exit_codes_and_mutating_typo_refusal() {
         "{out}"
     );
 
+    // General help and `search --help` leave standalone flags unquoted.
+    let (code, out, _) = invoke_cli(&repo, &home, &["--help"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("Use --topic BRANCH with create or go to target another branch.\n"),
+        "{out}"
+    );
+    assert!(!out.contains("`--topic BRANCH`"), "{out}");
+
+    let (code, out, _) = invoke_cli(&repo, &home, &["search", "--help"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("put -- before it (for example, `tasks search -- \"-draft\"`).\n"),
+        "{out}"
+    );
+    assert!(!out.contains("`--`"), "{out}");
+
+    // `status --help` and `st --help` document the partial-output exit-1 contract.
+    for cmd in ["status", "st"] {
+        let (code, out, _) = invoke_cli(&repo, &home, &[cmd, "--help"]);
+        assert_eq!(code, 0);
+        assert!(
+            out.contains(
+                "If any task or state files are invalid, valid results still appear on standard\noutput, errors go to standard error, and the command exits with status 1."
+            ),
+            "{cmd} --help: {out}"
+        );
+    }
+
     // Distinct usage error wording assertions (exit 2).
     let (code, _, err) = invoke_cli(&repo, &home, &["list", "bogus"]);
     assert_eq!(code, 2);
