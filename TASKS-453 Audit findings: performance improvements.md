@@ -1,6 +1,6 @@
 # TASKS-453: Audit findings: performance improvements
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -65,3 +65,17 @@ All latency figures below were measured with the existing release binary (`./tar
 - `TaskHistory::last_updates` (`src/store/history.rs`, `src/history.rs`): already uses a single backwards frontier walk with delta/commit/head-index caches and binary-search tree scans (`208 ms` across 1,382 commits and 454 tasks on this repo).
 - `DurableBatch` / `write_worktree_file_durable` (`src/state.rs`, `src/store/commit.rs`): per-file `sync_all()` dominates bulk archive wall time (`5.98 s` for 1,000 files on APFS), which is an explicit ADR-0010 crash-safety trade-off rather than avoidable waste.
 - `sparse_merge.rs` and `worktrees.rs`: prior sweeps (`8425f08`, `281906a`, `86c9757`) already resolved the duplicate preflight conversions, zeroed worktree index stats, and duplicate index maps; no remaining scaling cliffs clear the bar.
+
+## Closed (2026-12-11T16:54:12Z)
+
+Split approved findings into focused implementation tasks:
+
+- `TASKS-463`: Re-verify candidate ticket cleanliness and destination under lock in tasks cleanup --apply (partially addresses Finding 2a by reusing the single locked `TaskStore` under `_metadata_lock` + `RefTransaction` rather than opening twice)
+- `TASKS-473`: Reuse merge_clean_into_index tree OID and skip redundant write_index_tree when no hooks run (Finding 4)
+- `TASKS-474`: Skip duplicated pre-lock worktree cleanliness and nested-repo walks in clean_merged_worktree during --apply (Finding 2b)
+
+Rejected/deferred:
+
+- Finding 1 (`O(N * M)` / `O(N^2)` pathspec matching in `src/inspect.rs::status_and_index_audit`): Deferred under ADR-0006/ADR-0013's cost-benefit bar. At realistic active-task counts (`N <= 500`, this repo has 454 total tasks and ~10 active), the overhead is `< 5 ms` on listing and `< 15 ms` even at `N = 1,000`; bypassing `gix-pathspec` with a bifurcated dual-path (`tree_index_status` + `Flags::ASSUME_VALID` + synthesized `:(glob)<dir>/*` patterns) inside security-critical `src/inspect.rs` (which already required follow-up hardening in `TASKS-391` after `TASKS-379`) introduces permanent maintenance and regression risk that outweighs real-world user benefit right now. Revisit only if active task counts grow into the thousands or upstream `gix-pathspec` does not index literal pathspecs.
+- Finding 2a (bypassing `open_fail_closed` in `TaskStore::current_head_id` to shave per-candidate opens in `tasks cleanup`): Rejected because weakening `current_head_id`'s fail-closed `open_fail_closed` verification adds trust-boundary risk to save a few milliseconds on typical 1-5 branch cleanups.
+- Finding 3 (`TaskStore::next_task_number_at` full-history walk / persistent witness cache under `<common_dir>/tasks/`): Deferred (same rationale as `TASKS-404`). Persisting a custom on-disk high-water witness cache introduces ongoing invalidation, corruption-handling, prefix-change, and overflow-error maintenance complexity for an infrequent, already-fast command (`tasks create` is < 50 ms on this 454-task / 1,382-commit repository, dwarfed by opening an editor or spawning `pi`). Revisit only if `tasks create` shows human-noticeable latency on multi-thousand-commit histories.
