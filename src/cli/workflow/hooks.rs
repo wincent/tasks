@@ -98,15 +98,18 @@ fn spawn_hook_streaming(
 /// Run a Git hook if present and executable, following symlinks, falling back
 /// to `/bin/sh` on `ENOEXEC`, and streaming hook stdout/stderr directly to
 /// `err` (matching Git and Go `internal/cli/hooks.go`).
+///
+/// Returns `Ok(true)` if the hook ran and exited with status 0, or `Ok(false)`
+/// if hooks are disabled or the hook is absent/not executable.
 pub fn run_hook_if_present_streaming(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
     hook_name: &str,
     args: &[&str],
     err: &mut dyn Write,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let Some(hooks_dir) = resolve_hooks_dir(opened, env)? else {
-        return Ok(());
+        return Ok(false);
     };
     let hook = hooks_dir.join(hook_name);
     let meta = match fs::metadata(&hook) {
@@ -115,7 +118,7 @@ pub fn run_hook_if_present_streaming(
             if e.kind() == std::io::ErrorKind::NotFound
                 || e.raw_os_error() == Some(libc::ENOTDIR) =>
         {
-            return Ok(());
+            return Ok(false);
         }
         Err(e) => return Err(format!("inspect hook {}: {e}", hook.display())),
     };
@@ -123,7 +126,7 @@ pub fn run_hook_if_present_streaming(
         || (meta.permissions().mode() & 0o111 == 0)
         || !crate::sys::is_executable_access(&hook)
     {
-        return Ok(());
+        return Ok(false);
     }
     let mut cmd_args = vec![hook.to_string_lossy().into_owned()];
     cmd_args.extend(args.iter().map(|s| (*s).to_owned()));
@@ -141,7 +144,7 @@ pub fn run_hook_if_present_streaming(
     };
 
     match outcome {
-        Ok(Ok(0)) => Ok(()),
+        Ok(Ok(0)) => Ok(true),
         Ok(Ok(code)) => Err(format_failure(
             &cmd_args,
             &RunResult {
@@ -205,6 +208,20 @@ mod tests {
         let hooks_dir = repo_dir.join(".git/hooks");
         fs::create_dir_all(&hooks_dir).unwrap();
 
+        // 0. Absent and non-executable hooks return Ok(false).
+        assert!(
+            !run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
+                .unwrap()
+        );
+        let hook_link = hooks_dir.join("post-merge");
+        fs::write(&hook_link, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&hook_link, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            !run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
+                .unwrap()
+        );
+        fs::remove_file(&hook_link).unwrap();
+
         // 1. Symlinked executable hook runs and receives args.
         let marker_sym = tmp.path().join("symlink-hook.out");
         let real_hook = tmp.path().join("real-post-merge.sh");
@@ -215,18 +232,21 @@ mod tests {
                 marker_sym.display()
             ),
         );
-        let hook_link = hooks_dir.join("post-merge");
         symlink(&real_hook, &hook_link).unwrap();
 
-        run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
-            .unwrap();
+        assert!(
+            run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
+                .unwrap()
+        );
         assert_eq!(fs::read_to_string(&marker_sym).unwrap(), "0");
         fs::remove_file(&hook_link).unwrap();
 
         // 2. Dangling symlink hook is silently skipped.
         symlink(tmp.path().join("missing-hook-target"), &hook_link).unwrap();
-        run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
-            .unwrap();
+        assert!(
+            !run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
+                .unwrap()
+        );
         fs::remove_file(&hook_link).unwrap();
 
         // 3. Executable hook script WITHOUT `#!` shebang falls back to `/bin/sh` on ENOEXEC!
@@ -235,8 +255,10 @@ mod tests {
             &hook_link,
             &format!("printf 'ran:%s' \"$1\" > '{}'\n", marker_sh.display()),
         );
-        run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
-            .unwrap();
+        assert!(
+            run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
+                .unwrap()
+        );
         assert_eq!(fs::read_to_string(&marker_sh).unwrap(), "ran:0");
 
         // 4. Failing shebang-less hook streams stderr and propagates exit status.
@@ -261,8 +283,16 @@ mod tests {
             )
             .unwrap();
             fs::set_permissions(&hook_link, fs::Permissions::from_mode(0o601)).unwrap();
-            run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
-                .unwrap();
+            assert!(
+                !run_hook_if_present_streaming(
+                    &opened,
+                    &env,
+                    "post-merge",
+                    &["0"],
+                    &mut Vec::new()
+                )
+                .unwrap()
+            );
             assert!(
                 !marker_inaccessible.exists(),
                 "inaccessible 0o601 hook must be skipped via access(X_OK)"

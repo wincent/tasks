@@ -362,6 +362,45 @@ fn merge_hooks_order_staging_message_editing_and_post_merge_warning() {
 }
 
 #[test]
+fn merge_commit_msg_hook_only_still_rebuilds_index_tree() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    let (code, _, err) = invoke(
+        &repo,
+        &home,
+        &["create", "Commit-msg hook index edit", "--body", "Details"],
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let wt = add_task_worktree(&repo, &tmp, "wt-commit-msg", "task/mrg-1", "main");
+    fs::write(wt.join("task.txt"), "task\n").unwrap();
+    run_git(&wt, &["add", "task.txt"]);
+    run_git(&wt, &["commit", "-m", "task commit"]);
+
+    fs::write(repo.join("main.txt"), "main\n").unwrap();
+    run_git(&repo, &["add", "main.txt"]);
+    run_git(&repo, &["commit", "-m", "main commit"]);
+
+    let hooks_dir = home.join("hooks-commit-msg-only");
+    run_git(
+        &repo,
+        &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
+    );
+    write_hook(
+        &hooks_dir,
+        "commit-msg",
+        "#!/bin/sh\nprintf 'from-commit-msg\\n' > commit-msg-staged.txt\ngit add commit-msg-staged.txt\n",
+    );
+
+    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 0, "out={out} err={err}");
+    assert_eq!(
+        fs::read_to_string(repo.join("commit-msg-staged.txt")).unwrap(),
+        "from-commit-msg\n"
+    );
+}
+
+#[test]
 fn merge_hooks_abort_on_nonzero_and_reject_symlink_merge_msg() {
     // 1. Non-zero `pre-merge-commit` and `commit-msg` abort merge and mark task blocked.
     for failing_hook in ["pre-merge-commit", "commit-msg"] {
@@ -1204,7 +1243,10 @@ fn empty_core_hooks_path_disables_hooks() {
     let env = clean_env(&home);
     let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
     assert_eq!(resolve_hooks_dir(&opened, &env).unwrap(), None);
-    run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new()).unwrap();
+    assert!(
+        !run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
+            .unwrap()
+    );
 }
 
 #[test]
