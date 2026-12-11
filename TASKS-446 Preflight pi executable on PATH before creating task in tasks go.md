@@ -1,6 +1,6 @@
 # TASKS-446: Preflight pi executable on PATH before creating task in tasks go
 
-Status: open
+Status: active
 
 ## Description
 
