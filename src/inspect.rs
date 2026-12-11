@@ -1268,7 +1268,7 @@ pub fn index_matches_commit(
     Ok(idx_tree == commit_tree)
 }
 
-pub(crate) fn check_no_nested_git_repos(root: &Path) -> Result<(), String> {
+fn check_no_nested_git_repos(root: &Path) -> Result<(), String> {
     fn walk(root: &Path, dir: &Path) -> Result<(), String> {
         let rd = fs::read_dir(dir)
             .map_err(|e| format!("inspect worktree directory {}: {e}", dir.display()))?;
@@ -1331,6 +1331,82 @@ pub fn remove_worktree(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_worktree_removable(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    name: &str,
+    expected: &ExpectedWorktreePaths,
+    expected_head: &HeadInfo,
+    discard_ignored: bool,
+    trees: &[crate::worktrees::WorktreeInfo],
+    want_path: &Path,
+    exp_clean: &Path,
+) -> Result<(), String> {
+    let wt_opened = open_fail_closed(&expected.work_dir, env, &OpenHooks::default())?;
+    let got_git = fs::canonicalize(&wt_opened.git_dir).map_err(|e| e.to_string())?;
+    let exp_git = fs::canonicalize(&expected.git_dir).map_err(|e| e.to_string())?;
+    let got_common = fs::canonicalize(&wt_opened.common_dir).map_err(|e| e.to_string())?;
+    let exp_common = fs::canonicalize(&expected.common_dir).map_err(|e| e.to_string())?;
+    if got_git != exp_git || got_common != exp_common {
+        return Err("worktree Git-directory identity changed".to_string());
+    }
+    let head = read_head(&wt_opened)?;
+    if &head != expected_head {
+        return Err("worktree HEAD changed".to_string());
+    }
+
+    let (changes, audit) = status_and_index_audit(&wt_opened, !discard_ignored, None)?;
+    if audit.has_assume_valid {
+        if let Some(ref path) = audit.assume_valid_path {
+            return Err(format!(
+                "cannot verify worktree with assume-unchanged index entry {path:?}"
+            ));
+        }
+        return Err("worktree has assume-unchanged index entries".to_string());
+    }
+    if audit.has_skip_worktree {
+        return Err("index has skip-worktree entries".to_string());
+    }
+    if audit.has_gitlink {
+        return Err("checkout contains a submodule".to_string());
+    }
+    if !changes.is_empty() {
+        return Err(format!(
+            "worktree is dirty: {}; preserve local changes before cleanup",
+            describe_changes(&changes)
+        ));
+    }
+    if audit.has_conflicts {
+        return Err(
+            "worktree is dirty: unresolved conflicts; preserve local changes before cleanup"
+                .to_string(),
+        );
+    }
+    require_idle(&wt_opened, None)?;
+
+    for tree in trees {
+        if tree.name == name {
+            continue;
+        }
+        let tree_clean = lexically_clean(&tree.path);
+        let tree_canon = fs::canonicalize(&tree.path).unwrap_or_else(|_| tree_clean.clone());
+        if tree_canon.starts_with(want_path) || tree_clean.starts_with(exp_clean) {
+            return Err("checkout contains another registered worktree".to_string());
+        }
+    }
+    if let Some(primary_wd) = crate::worktrees::primary_worktree_path(opened) {
+        let primary_clean = lexically_clean(&primary_wd);
+        let primary_canon = fs::canonicalize(&primary_wd).unwrap_or_else(|_| primary_clean.clone());
+        if primary_canon != want_path
+            && (primary_canon.starts_with(want_path) || primary_clean.starts_with(exp_clean))
+        {
+            return Err("checkout contains another registered worktree".to_string());
+        }
+    }
+    check_no_nested_git_repos(want_path)
+}
+
 pub fn remove_worktree_with_cwd(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
@@ -1380,54 +1456,17 @@ pub fn remove_worktree_with_cwd(
     }
     let dir_id = FileIdentity::from_metadata(&dir_meta);
 
-    let wt_opened = open_fail_closed(&expected.work_dir, env, &OpenHooks::default())?;
-    let got_git = fs::canonicalize(&wt_opened.git_dir).map_err(|e| e.to_string())?;
-    let exp_git = fs::canonicalize(&expected.git_dir).map_err(|e| e.to_string())?;
-    let got_common = fs::canonicalize(&wt_opened.common_dir).map_err(|e| e.to_string())?;
-    let exp_common = fs::canonicalize(&expected.common_dir).map_err(|e| e.to_string())?;
-    if got_git != exp_git || got_common != exp_common {
-        return Err("worktree Git-directory identity changed".to_string());
-    }
-    let head = read_head(&wt_opened)?;
-    if &head != expected_head {
-        return Err("worktree HEAD changed".to_string());
-    }
-
-    let (changes, audit) = status_and_index_audit(&wt_opened, !discard_ignored, None)?;
-    if audit.has_assume_valid || audit.has_skip_worktree {
-        return Err("worktree has assume-unchanged or skip-worktree index entries".to_string());
-    }
-    if audit.has_gitlink {
-        return Err("checkout contains a submodule".to_string());
-    }
-    if !changes.is_empty() {
-        return Err(format!(
-            "worktree has {}; preserve local changes before cleanup",
-            describe_changes(&changes)
-        ));
-    }
-    require_idle(&wt_opened, None)?;
-
-    for tree in &trees {
-        if tree.name == name {
-            continue;
-        }
-        let tree_clean = lexically_clean(&tree.path);
-        let tree_canon = fs::canonicalize(&tree.path).unwrap_or_else(|_| tree_clean.clone());
-        if tree_canon.starts_with(&want_path) || tree_clean.starts_with(&exp_clean) {
-            return Err("checkout contains another registered worktree".to_string());
-        }
-    }
-    if let Some(primary_wd) = crate::worktrees::primary_worktree_path(opened) {
-        let primary_clean = lexically_clean(&primary_wd);
-        let primary_canon = fs::canonicalize(&primary_wd).unwrap_or_else(|_| primary_clean.clone());
-        if primary_canon != want_path
-            && (primary_canon.starts_with(&want_path) || primary_clean.starts_with(&exp_clean))
-        {
-            return Err("checkout contains another registered worktree".to_string());
-        }
-    }
-    check_no_nested_git_repos(&want_path)?;
+    verify_worktree_removable(
+        opened,
+        env,
+        name,
+        expected,
+        expected_head,
+        discard_ignored,
+        &trees,
+        &want_path,
+        &exp_clean,
+    )?;
 
     let recheck_meta = fs::symlink_metadata(&expected.work_dir).map_err(|e| e.to_string())?;
     if FileIdentity::from_metadata(&recheck_meta) != dir_id {
