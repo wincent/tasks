@@ -1,6 +1,6 @@
 # TASKS-450: Use Unicode case folding in validate_destination_name
 
-Status: active
+Status: merged
 
 ## Description
 
