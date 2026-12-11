@@ -384,7 +384,6 @@ pub fn launch_pi_with_detached(
     let task = store.read_working(number)?;
     let original_status = task.status.clone();
     let id = task.id();
-    let default_target = store.config.default_target_branch.clone();
     let topic = resolve_task_destination(&task, &store.config)?;
     // Validate `tasks/` worktree cleanliness on the ticket path even when
     // `task.status == "active"`.
@@ -916,6 +915,25 @@ pub fn launch_pi_with_detached(
             sig_env,
         )
     })?;
+
+    // Re-open fresh metadata from `refs/heads/tasks` so mid-run retargets
+    // (such as `Topic:` or `default_target_branch` changes while Pi ran) are
+    // caught before ancestry checks or status updates.
+    let fresh_store = TaskStore::open(opened, env)?;
+    store.head_id = fresh_store.head_id;
+    store.config = fresh_store.config;
+    store.checked_out = fresh_store.checked_out;
+
+    let current_task = store.read_working(number)?;
+    let _ = crate::store::parse_status(&current_task.content)?;
+    let default_target = store.config.default_target_branch.clone();
+    let current_topic = resolve_task_destination(&current_task, &store.config)?;
+    if current_topic != topic {
+        return Err(WorkflowError::Message(format!(
+            "{id}: topic changed during the run from {topic:?} to {current_topic:?}; review and retry with `tasks merge {number}`"
+        )));
+    }
+
     let base = match resolve_destination_tip(opened, &topic, &default_target) {
         Ok(id) => id,
         Err(e) => {
@@ -949,7 +967,13 @@ pub fn launch_pi_with_detached(
                     ));
                 }
                 "merged" | "done" => {
-                    store.commit_status_for_topic(number, &original_status, None, None, sig_env)?;
+                    store.commit_status_for_topic(
+                        number,
+                        &original_status,
+                        None,
+                        Some(&topic),
+                        sig_env,
+                    )?;
                     out_pres.print_task_headline(
                         out,
                         &id,
@@ -980,7 +1004,7 @@ pub fn launch_pi_with_detached(
         } else {
             safe_run_result_note(&session.summary)
         };
-        store.commit_status_for_topic(number, "closed", Some(&note), None, sig_env)?;
+        store.commit_status_for_topic(number, "closed", Some(&note), Some(&topic), sig_env)?;
         out_pres.print_task_headline(
             out,
             &id,
@@ -999,7 +1023,7 @@ pub fn launch_pi_with_detached(
     }
 
     if interactive || no_merge {
-        store.commit_status_for_topic(number, "done", None, None, sig_env)?;
+        store.commit_status_for_topic(number, "done", None, Some(&topic), sig_env)?;
         out_pres.print_task_headline(
             out,
             &id,
