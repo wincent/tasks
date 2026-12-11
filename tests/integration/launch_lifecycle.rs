@@ -1257,3 +1257,58 @@ fn go_validates_topic_and_reference_title_before_commit() {
         "failed `tasks go` validations must not commit tasks: {out}"
     );
 }
+
+#[test]
+fn go_missing_pi_preflight_fails_before_creating_task() {
+    let env = TestEnv::new("GO");
+    let head_before = run_git(&env.repo_dir, &["rev-parse", "refs/heads/tasks"]);
+    let empty_bin = env.tmp.path().join("empty-bin");
+    fs::create_dir(&empty_bin).unwrap();
+    let empty_path = empty_bin.display().to_string();
+
+    // Topic validation still runs before the `pi` PATH preflight.
+    let (code, out, err) = env.run_tasks(
+        &["go", "Bad topic", "--topic", "task/go-1"],
+        &[("PATH", &empty_path)],
+    );
+    assert_eq!(code, 2, "expected topic validation failure: {err:?}");
+    assert!(out.is_empty(), "unexpected stdout: {out:?}");
+    assert!(
+        err.contains("reserved task/"),
+        "topic validation must precede pi PATH preflight, got: {err:?}"
+    );
+
+    // Both foreground `tasks go` and `tasks go --background` fail fast before creating a task.
+    for args in [
+        &["go", "Missing pi foreground"][..],
+        &["go", "--background", "Missing pi background"][..],
+    ] {
+        let (code, out, err) = env.run_tasks(args, &[("PATH", &empty_path)]);
+        assert_eq!(code, 1, "expected exit 1 for {args:?}, got err={err:?}");
+        assert!(
+            out.is_empty() && !out.contains("Created"),
+            "expected no stdout or Created line for {args:?}, got: {out:?}"
+        );
+        assert_eq!(
+            err.trim(),
+            "tasks: pi executable not found on PATH",
+            "unexpected stderr for {args:?}"
+        );
+    }
+
+    assert_eq!(
+        run_git(&env.repo_dir, &["rev-parse", "refs/heads/tasks"]),
+        head_before,
+        "`tasks go` must not commit a new task when `pi` is absent from PATH"
+    );
+    let (code, out, err) = env.run_tasks(&["list", "all"], &[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.trim().is_empty(),
+        "failed `tasks go` must not create any tasks: {out:?}"
+    );
+    assert!(
+        !env.repo_dir.join(".agent-worktrees").exists(),
+        "failed `tasks go` must not create a worktree"
+    );
+}
