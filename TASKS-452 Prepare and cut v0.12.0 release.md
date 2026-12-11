@@ -1,6 +1,6 @@
 # TASKS-452: Prepare and cut v0.12.0 release
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -62,3 +62,7 @@ git push --tags
 
 - Confirm the tag is signed by an authorized key in `RELEASE_GPG_PUBLIC_KEYS` (`CONTRIBUTING.md#releasing`).
 - Wait for `.github/workflows/release.yml` (`verify-tag` -> 4-target `build` + attestations -> `publish`) to complete and verify the published GitHub Release notes and 4 archive assets (`linux-amd64`, `linux-arm64`, `darwin-amd64`, `darwin-arm64`).
+
+## Closed (2026-12-11T15:15:59Z)
+
+Release: https://github.com/wincent/tasks/releases/tag/v0.12.0
