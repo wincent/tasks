@@ -1,6 +1,6 @@
 # TASKS-472: Remove dead DetachedRuntime fields, trim unused workflow re-exports, and validate Topic in ensure_task_worktree
 
-Status: open
+Status: active
 
 ## Description
 
