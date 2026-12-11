@@ -1,6 +1,6 @@
 # TASKS-451: Use try_reference_exact for default_target_branch in TaskStore::open and ensure_checkout_locked
 
-Status: open
+Status: active
 
 ## Description
 
