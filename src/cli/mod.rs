@@ -2222,7 +2222,7 @@ fn cmd_tail(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandEr
             }
         }
     };
-    let task = store.read(n)?;
+    let task = store.read_for_display(n)?;
     let id = task.id();
     let mut rec = workflow::read_task_session(&state_dir, n)?;
     if rec.is_none() {
