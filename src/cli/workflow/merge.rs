@@ -1016,7 +1016,8 @@ fn auto_remove_merged_checkout(
         LockError::Io(msg) => msg,
     })?;
     let merge_lock_path = state_dir.join("merge.lock");
-    let _merge_lock = StateLock::try_exclusive(&merge_lock_path).map_err(|e| e.to_string())?;
+    let _merge_lock = StateLock::acquire_with_timeout(&merge_lock_path, Duration::from_secs(30))
+        .map_err(|e| e.to_string())?;
     let meta_lock_path = metadata_lock_path(&opened.common_dir);
     let _metadata_lock = StateLock::acquire_with_timeout(&meta_lock_path, Duration::from_secs(30))
         .map_err(|e| e.to_string())?;
