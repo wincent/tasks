@@ -17,8 +17,9 @@ use tasks::cli::workflow::{
     ActivityState, StatusTaskEntry, TaskSessionRecord, WATCH_ENTER, WATCH_IDLE_POLL_INTERVAL,
     WATCH_LEAVE, WATCH_POLL_INTERVAL, WatchError, WatchProgramStatus, WatchSnapshot,
     WatchStateCollector, WatchWaitEvent, WatchedTask, build_status_report,
-    describe_task_activity_in_state, ensure_task_worktree, prepare_pi_session, read_task_session,
-    run_lock_path, task_lock_path, watch_status_loop, watch_status_with_clock, write_task_session,
+    build_status_report_with_errors, describe_task_activity_in_state, ensure_task_worktree,
+    prepare_pi_session, read_task_session, run_lock_path, task_lock_path, watch_status_loop,
+    watch_status_with_clock, write_task_session,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::query::format_utc_rfc3339_nano;
@@ -1170,6 +1171,7 @@ fn status_fails_closed_when_state_dir_is_regular_file_with_zero_tasks() {
 
     let env = clean_env(tmp.path());
     let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
     let state_dir = repo_state_dir(&opened.common_dir);
     if state_dir.exists() {
         fs::remove_dir_all(&state_dir).unwrap();
@@ -1188,20 +1190,32 @@ fn status_fails_closed_when_state_dir_is_regular_file_with_zero_tasks() {
         "status expected state dir error, got: {err:?}"
     );
 
-    // 2. `tasks status --json` fails closed with exit 1.
+    // 2. `tasks status --json` fails closed with exit 1 (rejected during TaskStore::open),
+    //    and `build_status_report_with_errors` also fails closed for a pre-opened store.
     let (code, json_out, err) =
         invoke(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 1, "status --json stdout={json_out:?} stderr={err:?}");
-    let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
-    assert_eq!(parsed["merging"], false);
-    assert!(parsed["tasks"].as_array().unwrap().is_empty());
+    assert!(
+        json_out.is_empty(),
+        "status --json should emit no output when TaskStore::open fails: {json_out:?}"
+    );
     assert!(
         err.contains("task state must be a real directory"),
         "status --json expected state dir error, got: {err:?}"
     );
+    let outcome = build_status_report_with_errors(&opened, &env, &store);
+    assert!(!outcome.report.merging);
+    assert!(outcome.report.tasks.is_empty());
+    assert!(
+        outcome
+            .errors
+            .iter()
+            .any(|e| e.contains("task state must be a real directory")),
+        "expected state dir error from build_status_report_with_errors, got: {:?}",
+        outcome.errors
+    );
 
     // 3. `WatchStateCollector` (used by `tasks status --watch`) also fails closed.
-    let store = TaskStore::open(&opened, &env).unwrap();
     let mut collector = WatchStateCollector::new(state_dir);
     let snap = collector.collect(Some(&store), None, SystemTime::now());
     assert!(!snap.merging);
@@ -1626,12 +1640,10 @@ fn read_commands_reject_symlinked_state_dir() {
             err.contains("task state must be a real directory"),
             "{args:?} stderr = {err:?}, want 'task state must be a real directory'"
         );
-        if args != ["status", "--json"] {
-            assert!(
-                out.is_empty(),
-                "{args:?} must not leak output through symlinked state dir: {out:?}"
-            );
-        }
+        assert!(
+            out.is_empty(),
+            "{args:?} must not leak output through symlinked state dir: {out:?}"
+        );
     }
 
     // Dangling symlink `<common_dir>/tasks` must also fail closed on read paths.

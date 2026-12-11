@@ -8,8 +8,9 @@ use crate::fixtures::{
     run_git, run_git_stdin, run_git_with_home,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
-use tasks::inspect::tree_at;
-use tasks::store::{BRANCH, CONFIG_SETUP, TaskStore};
+use tasks::inspect::{reference_exact, tree_at};
+use tasks::state::repo_state_dir;
+use tasks::store::{BRANCH, CONFIG_SETUP, TaskStore, verify_history_independence};
 use tempfile::TempDir;
 
 fn mktree_bytes(repo: &Path, input: &[u8]) -> String {
@@ -1046,6 +1047,154 @@ fn open_rejects_tasks_branch_sharing_history_with_main() {
         err.contains("orphan"),
         "expected orphan history rejection, got: {err}"
     );
+}
+
+#[test]
+fn open_and_verify_history_independence_reject_symlinked_and_non_dir_state_dir() {
+    // 1. Non-orphan `refs/heads/tasks` (distinct child commit of `main`, so `tasks_id != target_id`)
+    //    with a symlinked `<common_dir>/tasks` containing a forged `history-independence` witness
+    //    must fail closed instead of trusting the external witness file.
+    {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        fs::write(repo_dir.join("README.md"), "# Demo\n").unwrap();
+        run_git(&repo_dir, &["add", "README.md"]);
+        run_git(&repo_dir, &["commit", "-m", "main-root"]);
+
+        // Create `tasks` as a child commit of `main` so `tasks_id != main_id` while sharing ancestry.
+        run_git(&repo_dir, &["checkout", "-b", "tasks"]);
+        fs::write(repo_dir.join(".tasks.yml"), "prefix: BAD\n").unwrap();
+        run_git(&repo_dir, &["add", ".tasks.yml"]);
+        run_git(&repo_dir, &["commit", "-m", "shared-tasks-child"]);
+        run_git(&repo_dir, &["checkout", "main"]);
+
+        let env = clean_env(tmp.path());
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let main_id = reference_exact(&opened, "refs/heads/main")
+            .unwrap()
+            .id
+            .unwrap();
+        let tasks_id = reference_exact(&opened, BRANCH).unwrap().id.unwrap();
+        assert_ne!(tasks_id, main_id);
+
+        let outside = tmp.path().join("outside-state");
+        fs::create_dir(&outside).unwrap();
+        fs::write(
+            outside.join("history-independence"),
+            format!("v1\n{tasks_id} {main_id}\n"),
+        )
+        .unwrap();
+
+        let state_dir = repo_state_dir(&opened.common_dir);
+        if state_dir.exists() {
+            fs::remove_dir_all(&state_dir).unwrap();
+        }
+        symlink(&outside, &state_dir).unwrap();
+
+        assert_eq!(
+            verify_history_independence(&opened, tasks_id, main_id).unwrap_err(),
+            "task state must be a real directory"
+        );
+        assert_eq!(
+            TaskStore::open(&opened, &env).err().unwrap(),
+            "task state must be a real directory"
+        );
+        assert_eq!(
+            TaskStore::ensure_checkout(&opened, &env).unwrap_err(),
+            "task state must be a real directory"
+        );
+        let (code, out, err) = invoke_cli(&repo_dir, tmp.path(), &["list"]);
+        assert_eq!(code, 1, "list stdout={out:?} stderr={err:?}");
+        assert!(out.is_empty(), "unexpected stdout: {out:?}");
+        assert!(
+            err.contains("task state must be a real directory"),
+            "expected state dir error from list, got: {err:?}"
+        );
+    }
+
+    // 2. Genuine orphan `refs/heads/tasks`: symlink, dangling symlink, and regular file
+    //    `<common_dir>/tasks` fail closed; absent `<common_dir>/tasks` works read-only without
+    //    creating the directory; real `<common_dir>/tasks` persists the witness.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, home) = init_tasks_repo_with(&tmp, "WIT", None, false);
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let main_id = reference_exact(&opened, "refs/heads/main")
+            .unwrap()
+            .id
+            .unwrap();
+        let tasks_id = reference_exact(&opened, BRANCH).unwrap().id.unwrap();
+        let state_dir = repo_state_dir(&opened.common_dir);
+
+        // Symlinked state dir with crafted witness fails closed.
+        let outside = tmp.path().join("outside-orphan-state");
+        fs::create_dir(&outside).unwrap();
+        fs::write(
+            outside.join("history-independence"),
+            format!("v1\n{tasks_id} {main_id}\n"),
+        )
+        .unwrap();
+        if state_dir.exists() {
+            fs::remove_dir_all(&state_dir).unwrap();
+        }
+        symlink(&outside, &state_dir).unwrap();
+        assert_eq!(
+            verify_history_independence(&opened, tasks_id, main_id).unwrap_err(),
+            "task state must be a real directory"
+        );
+        assert_eq!(
+            TaskStore::open(&opened, &env).err().unwrap(),
+            "task state must be a real directory"
+        );
+
+        // Dangling symlink fails closed.
+        fs::remove_file(&state_dir).unwrap();
+        symlink(tmp.path().join("does-not-exist"), &state_dir).unwrap();
+        assert_eq!(
+            verify_history_independence(&opened, tasks_id, main_id).unwrap_err(),
+            "task state must be a real directory"
+        );
+        assert_eq!(
+            TaskStore::open(&opened, &env).err().unwrap(),
+            "task state must be a real directory"
+        );
+
+        // Regular file fails closed.
+        fs::remove_file(&state_dir).unwrap();
+        fs::write(&state_dir, b"not a dir\n").unwrap();
+        assert_eq!(
+            verify_history_independence(&opened, tasks_id, main_id).unwrap_err(),
+            "task state must be a real directory"
+        );
+        assert_eq!(
+            TaskStore::open(&opened, &env).err().unwrap(),
+            "task state must be a real directory"
+        );
+
+        // Absent state dir succeeds read-only without creating `<common_dir>/tasks`.
+        fs::remove_file(&state_dir).unwrap();
+        assert!(fs::symlink_metadata(&state_dir).is_err());
+        verify_history_independence(&opened, tasks_id, main_id).unwrap();
+        TaskStore::open(&opened, &env).unwrap();
+        assert!(
+            fs::symlink_metadata(&state_dir).is_err(),
+            "read-only open/verify must not create absent state dir"
+        );
+
+        // Real directory succeeds and persists the witness file.
+        fs::create_dir(&state_dir).unwrap();
+        TaskStore::open(&opened, &env).unwrap();
+        let witness = fs::read_to_string(state_dir.join("history-independence")).unwrap();
+        assert!(
+            witness
+                .lines()
+                .any(|line| line == format!("{tasks_id} {main_id}")),
+            "expected witness entry in {witness:?}"
+        );
+    }
 }
 
 #[test]
