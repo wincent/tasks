@@ -463,11 +463,17 @@ pub fn verify_history_independence(
                 .to_string(),
         );
     }
-    let witness_path = repo_state_dir(&opened.common_dir).join("history-independence");
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let state_dir_exists = validate_existing_state_dir(&state_dir)?;
+    let witness_path = state_dir.join("history-independence");
     let needle = format!("{tasks_id} {target_id}");
-    let existing_witness = read_bounded_regular_file(&witness_path, true, 16 << 10)
-        .ok()
-        .and_then(|(bytes, _)| String::from_utf8(bytes).ok());
+    let existing_witness = if state_dir_exists {
+        read_bounded_regular_file(&witness_path, true, 16 << 10)
+            .ok()
+            .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
+    } else {
+        None
+    };
     if let Some(ref text) = existing_witness {
         if text.lines().any(|l| l == needle) {
             return Ok(());
@@ -488,10 +494,7 @@ pub fn verify_history_independence(
         }
     }
     // Best-effort witness persistence when state dir exists as a real directory.
-    if witness_path
-        .parent()
-        .is_some_and(|dir| validate_existing_state_dir(dir).unwrap_or(false))
-    {
+    if state_dir_exists && validate_existing_state_dir(&state_dir)? {
         let existing = existing_witness.as_deref().unwrap_or("v1\n");
         let mut lines: Vec<&str> = existing
             .lines()
