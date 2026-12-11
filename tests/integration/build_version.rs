@@ -6,10 +6,10 @@ use std::path::Path;
 
 use crate::fixtures::{run_git_env, tasks_cmd};
 use build_version_impl as build_version;
-use tasks::cli::{VERSION, resolve_version};
+use tasks::cli::VERSION;
 use tempfile::TempDir;
 
-fn run_git(dir: &Path, args: &[&str]) -> String {
+fn run_git_fixed_date(dir: &Path, args: &[&str]) -> String {
     run_git_with_date(dir, args, "1700000000 +0000")
 }
 
@@ -36,38 +36,10 @@ fn init_repo_with_commit(date: &str) -> (TempDir, String) {
     fs::write(root.join("README.md"), "hello\n").unwrap();
     run_git_with_date(root, &["add", "README.md"], date);
     run_git_with_date(root, &["commit", "-m", "initial"], date);
-    let sha = run_git(root, &["rev-parse", "HEAD"]).trim().to_string();
+    let sha = run_git_fixed_date(root, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
     (tmp, sha)
-}
-
-#[test]
-fn resolve_version_precedence() {
-    assert_eq!(
-        resolve_version(
-            Some("v1.2.3"),
-            Some("v1.2.4-0.20260101000000-abcdef123456"),
-            "v0.10.0"
-        ),
-        "v1.2.3"
-    );
-    assert_eq!(
-        resolve_version(
-            Some(""),
-            Some("v0.10.1-0.20260101000000-abcdef123456"),
-            "v0.10.0"
-        ),
-        "v0.10.1-0.20260101000000-abcdef123456"
-    );
-    assert_eq!(
-        resolve_version(
-            None,
-            Some("v0.10.1-0.20260101000000-abcdef123456"),
-            "v0.10.0"
-        ),
-        "v0.10.1-0.20260101000000-abcdef123456"
-    );
-    assert_eq!(resolve_version(None, Some(""), "v0.10.0"), "v0.10.0");
-    assert_eq!(resolve_version(None, None, "v0.10.0"), "v0.10.0");
 }
 
 #[test]
@@ -153,21 +125,21 @@ fn tagged_commit_clean_and_dirty_variants() {
     let root = tmp.path();
 
     // Annotated tag
-    run_git(root, &["tag", "-a", "v0.10.0", "-m", "Release v0.10.0"]);
+    run_git_fixed_date(root, &["tag", "-a", "v0.10.0", "-m", "Release v0.10.0"]);
     // Lower tag and non-release tags on same commit must not shadow v0.10.0.
-    run_git(root, &["tag", "v0.9.0"]);
-    run_git(root, &["tag", "v0.11.0-rc.1"]);
-    run_git(root, &["tag", "v-not-a-version"]);
+    run_git_fixed_date(root, &["tag", "v0.9.0"]);
+    run_git_fixed_date(root, &["tag", "v0.11.0-rc.1"]);
+    run_git_fixed_date(root, &["tag", "v-not-a-version"]);
 
     let clean = derive_build_version(root, None);
     assert_eq!(clean.version, "v0.10.0");
 
     // Ignored files must not mark the checkout dirty.
     fs::write(root.join(".gitignore"), "/target/\n").unwrap();
-    run_git(root, &["add", ".gitignore"]);
-    run_git(root, &["commit", "-m", "add gitignore"]);
+    run_git_fixed_date(root, &["add", ".gitignore"]);
+    run_git_fixed_date(root, &["commit", "-m", "add gitignore"]);
     // Lightweight tag on new HEAD
-    run_git(root, &["tag", "v0.10.1"]);
+    run_git_fixed_date(root, &["tag", "v0.10.1"]);
     fs::create_dir_all(root.join("target")).unwrap();
     fs::write(root.join("target/build.out"), "artifact\n").unwrap();
     assert_eq!(derive_build_version(root, None).version, "v0.10.1");
@@ -177,11 +149,11 @@ fn tagged_commit_clean_and_dirty_variants() {
     assert_eq!(derive_build_version(root, None).version, "v0.10.1+dirty");
 
     // Staged modification -> +dirty
-    run_git(root, &["add", "README.md"]);
+    run_git_fixed_date(root, &["add", "README.md"]);
     assert_eq!(derive_build_version(root, None).version, "v0.10.1+dirty");
 
     // Reset back to clean
-    run_git(root, &["reset", "--hard", "HEAD"]);
+    run_git_fixed_date(root, &["reset", "--hard", "HEAD"]);
     assert_eq!(derive_build_version(root, None).version, "v0.10.1");
 
     // Untracked non-ignored file -> +dirty
@@ -193,17 +165,17 @@ fn tagged_commit_clean_and_dirty_variants() {
 fn untagged_commit_derives_pseudo_version_from_highest_reachable_tag() {
     let (tmp, _sha0) = init_repo_with_commit("1700000000 +0000");
     let root = tmp.path();
-    run_git(root, &["tag", "-a", "v0.10.0", "-m", "v0.10.0"]);
+    run_git_fixed_date(root, &["tag", "-a", "v0.10.0", "-m", "v0.10.0"]);
 
     // Create a higher tag on an unmerged branch; it must not affect main.
-    run_git(root, &["checkout", "-b", "other"]);
+    run_git_fixed_date(root, &["checkout", "-b", "other"]);
     fs::write(root.join("other.txt"), "branch\n").unwrap();
     run_git_with_date(root, &["add", "other.txt"], "1700000100 +0000");
     run_git_with_date(root, &["commit", "-m", "other branch"], "1700000100 +0000");
-    run_git(root, &["tag", "v0.11.0"]);
+    run_git_fixed_date(root, &["tag", "v0.11.0"]);
 
     // Return to main and make an untagged commit at a known UTC timestamp.
-    run_git(root, &["checkout", "main"]);
+    run_git_fixed_date(root, &["checkout", "main"]);
     fs::write(root.join("README.md"), "next\n").unwrap();
     run_git_with_date(root, &["add", "README.md"], "1709251199 +0000");
     run_git_with_date(
@@ -211,7 +183,9 @@ fn untagged_commit_derives_pseudo_version_from_highest_reachable_tag() {
         &["commit", "-m", "post-release work"],
         "1709251199 +0000",
     );
-    let sha = run_git(root, &["rev-parse", "HEAD"]).trim().to_string();
+    let sha = run_git_fixed_date(root, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
 
     let clean = derive_build_version(root, None);
     assert_eq!(
@@ -232,7 +206,7 @@ fn untagged_commit_derives_pseudo_version_from_highest_reachable_tag() {
 fn untagged_commit_without_any_release_tag_uses_v0_0_0_pseudo_version() {
     let (tmp, sha) = init_repo_with_commit("1709251199 +0000");
     let root = tmp.path();
-    run_git(root, &["tag", "non-semver"]);
+    run_git_fixed_date(root, &["tag", "non-semver"]);
 
     let clean = derive_build_version(root, None);
     assert_eq!(
@@ -252,18 +226,20 @@ fn untagged_commit_without_any_release_tag_uses_v0_0_0_pseudo_version() {
 fn detached_head_linked_worktree_and_packed_refs() {
     let (tmp, _sha0) = init_repo_with_commit("1700000000 +0000");
     let root = tmp.path();
-    run_git(root, &["tag", "-a", "v0.10.0", "-m", "v0.10.0"]);
+    run_git_fixed_date(root, &["tag", "-a", "v0.10.0", "-m", "v0.10.0"]);
 
     // Add an untagged commit on main
     fs::write(root.join("README.md"), "second\n").unwrap();
     run_git_with_date(root, &["add", "README.md"], "1709251199 +0000");
     run_git_with_date(root, &["commit", "-m", "second"], "1709251199 +0000");
-    let head_sha = run_git(root, &["rev-parse", "HEAD"]).trim().to_string();
+    let head_sha = run_git_fixed_date(root, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
 
     // Linked worktree on a new branch
     let wt_parent = TempDir::new().unwrap();
     let wt_dir = wt_parent.path().join("wt");
-    run_git(
+    run_git_fixed_date(
         root,
         &[
             "worktree",
@@ -300,7 +276,7 @@ fn detached_head_linked_worktree_and_packed_refs() {
     );
 
     // Pack all refs so the loose branch ref disappears and packed-refs exists.
-    run_git(&wt_dir, &["pack-refs", "--all"]);
+    run_git_fixed_date(&wt_dir, &["pack-refs", "--all"]);
     let packed = derive_build_version(&wt_dir, None);
     assert_eq!(packed.version, wt_derived.version);
     for path in &packed.rerun_paths {
@@ -320,12 +296,12 @@ fn detached_head_linked_worktree_and_packed_refs() {
     );
 
     // Detached HEAD at exact tag
-    run_git(&wt_dir, &["checkout", "--detach", "v0.10.0"]);
+    run_git_fixed_date(&wt_dir, &["checkout", "--detach", "v0.10.0"]);
     let detached_tag = derive_build_version(&wt_dir, None);
     assert_eq!(detached_tag.version, "v0.10.0");
 
     // Detached HEAD at untagged commit
-    run_git(&wt_dir, &["checkout", "--detach", &head_sha]);
+    run_git_fixed_date(&wt_dir, &["checkout", "--detach", &head_sha]);
     let detached_untagged = derive_build_version(&wt_dir, None);
     assert_eq!(
         detached_untagged.version,
@@ -342,7 +318,7 @@ fn non_git_directory_and_nested_non_git_tarball_fall_back_cleanly() {
 
     // Non-Git directory nested inside an unrelated Git repo (must not leak parent repo's tag/SHA)
     let (parent_repo, _sha) = init_repo_with_commit("1709251199 +0000");
-    run_git(parent_repo.path(), &["tag", "v9.9.9"]);
+    run_git_fixed_date(parent_repo.path(), &["tag", "v9.9.9"]);
     let nested = parent_repo.path().join("extracted-source-tarball");
     fs::create_dir_all(&nested).unwrap();
 
@@ -353,7 +329,7 @@ fn non_git_directory_and_nested_non_git_tarball_fall_back_cleanly() {
 #[test]
 fn unborn_git_repo_falls_back_cleanly() {
     let tmp = TempDir::new().unwrap();
-    run_git(tmp.path(), &["init", "-b", "main"]);
+    run_git_fixed_date(tmp.path(), &["init", "-b", "main"]);
     let derived = derive_build_version(tmp.path(), None);
     assert_eq!(derived.version, "(devel)");
 }

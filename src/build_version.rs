@@ -286,7 +286,7 @@ fn push_unique_existing(paths: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
-fn run_git(repo_dir: &Path, args: &[&str], isolated_home: Option<&Path>) -> Option<String> {
+fn build_git_command(repo_dir: &Path, args: &[&str], isolated_home: Option<&Path>) -> Command {
     let mut cmd = Command::new("git");
     cmd.args(["-c", "color.ui=never", "-c", "column.ui=never"])
         .arg("-C")
@@ -306,11 +306,22 @@ fn run_git(repo_dir: &Path, args: &[&str], isolated_home: Option<&Path>) -> Opti
         cmd.env("HOME", home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ATTR_NOSYSTEM", "1");
         for var in [
+            "GIT_CONFIG",
             "GIT_CONFIG_PARAMETERS",
             "GIT_CONFIG_COUNT",
             "GIT_CONFIG_SYSTEM",
+            "GIT_CEILING_DIRECTORIES",
+            "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+            "GIT_AUTHOR_DATE",
+            "GIT_COMMITTER_DATE",
+            "GIT_TEMPLATE_DIR",
+            "GIT_NAMESPACE",
+            "GIT_GRAFT_FILE",
+            "GIT_REPLACE_REF_BASE",
+            "GIT_NO_REPLACE_OBJECTS",
         ] {
             cmd.env_remove(var);
         }
@@ -318,9 +329,99 @@ fn run_git(repo_dir: &Path, args: &[&str], isolated_home: Option<&Path>) -> Opti
     if let Some(parent) = repo_dir.parent() {
         cmd.env("GIT_CEILING_DIRECTORIES", parent);
     }
-    let output = cmd.output().ok()?;
+    cmd
+}
+
+fn run_git(repo_dir: &Path, args: &[&str], isolated_home: Option<&Path>) -> Option<String> {
+    let output = build_git_command(repo_dir, args, isolated_home)
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
     String::from_utf8(output.stdout).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::ffi::{OsStr, OsString};
+    use std::path::Path;
+
+    use super::build_git_command;
+
+    #[test]
+    fn isolated_git_command_scrubs_host_git_env_vars() {
+        let repo_dir = Path::new("/tmp/tasks-repo");
+        let home_dir = Path::new("/tmp/tasks-home");
+        let cmd = build_git_command(repo_dir, &["status"], Some(home_dir));
+
+        let envs: HashMap<OsString, Option<OsString>> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+            .collect();
+
+        assert_eq!(
+            envs.get(OsStr::new("HOME")),
+            Some(&Some(home_dir.as_os_str().to_os_string()))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("XDG_CONFIG_HOME")),
+            Some(&Some(home_dir.join(".config").into_os_string()))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("GIT_CONFIG_NOSYSTEM")),
+            Some(&Some(OsString::from("1")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("GIT_CONFIG_GLOBAL")),
+            Some(&Some(OsString::from("/dev/null")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("GIT_ATTR_NOSYSTEM")),
+            Some(&Some(OsString::from("1")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("GIT_CEILING_DIRECTORIES")),
+            Some(&Some(OsString::from("/tmp")))
+        );
+
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+            "GIT_AUTHOR_DATE",
+            "GIT_COMMITTER_DATE",
+            "GIT_CONFIG",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_TEMPLATE_DIR",
+            "GIT_NAMESPACE",
+            "GIT_GRAFT_FILE",
+            "GIT_REPLACE_REF_BASE",
+            "GIT_NO_REPLACE_OBJECTS",
+        ] {
+            assert_eq!(
+                envs.get(OsStr::new(var)),
+                Some(&None),
+                "expected {var} to be removed"
+            );
+        }
+
+        // When repo_dir has no parent, GIT_CEILING_DIRECTORIES stays removed.
+        let root_cmd = build_git_command(Path::new("/"), &["status"], Some(home_dir));
+        let root_envs: HashMap<OsString, Option<OsString>> = root_cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+            .collect();
+        assert_eq!(
+            root_envs.get(OsStr::new("GIT_CEILING_DIRECTORIES")),
+            Some(&None)
+        );
+    }
 }
