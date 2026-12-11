@@ -1987,3 +1987,146 @@ fn criss_cross_merge_refuses_multiple_merge_bases_in_both_lca_orderings() {
         );
     }
 }
+
+#[test]
+fn non_ascii_case_only_rename_detection_uses_unicode_case_folding() {
+    let seed_repo = |repo_dir: &Path| -> gix::ObjectId {
+        init_git_repo(repo_dir, false);
+        run_git(repo_dir, &["config", "core.ignoreCase", "true"]);
+        let base = commit_files(repo_dir, &[("Éclair.txt", "hello\n")], "base");
+        // Build the rename commit (`Éclair.txt` -> `éclair.txt`) via plumbing so
+        // `main` stays cleanly checked out with `Éclair.txt` on disk without
+        // tripping Git's own ASCII-only `git mv`/`git checkout` checks on
+        // Unicode case-folding filesystems such as macOS APFS.
+        let repo = gix::open(repo_dir).unwrap();
+        let blob_id = repo.write_blob(b"hello\n").unwrap().detach();
+        let mut editor = repo
+            .edit_tree(gix::ObjectId::empty_tree(repo.object_hash()))
+            .unwrap();
+        editor
+            .upsert("éclair.txt", gix::objs::tree::EntryKind::Blob, blob_id)
+            .unwrap();
+        let tree_id = editor.write().unwrap().detach();
+        let sig = gix::actor::Signature {
+            name: "Test".into(),
+            email: "test@example.invalid".into(),
+            time: gix::date::Time::new(1_700_000_001, 0),
+        };
+        let commit = gix::objs::Commit {
+            tree: tree_id,
+            parents: [base].into(),
+            author: sig.clone(),
+            committer: sig,
+            encoding: None,
+            message: "unicode-case-rename\n".into(),
+            extra_headers: Vec::new(),
+        };
+        repo.write_object(&commit).unwrap().detach()
+    };
+
+    // 1. Clean non-ASCII case-only rename (`Éclair.txt` -> `éclair.txt`).
+    //    Only the non-ASCII leading character changes case (`É` U+00C9 -> `é` U+00E9),
+    //    so `.to_ascii_lowercase()` would miss `removed_by_lower` on Unicode
+    //    case-folding filesystems such as macOS APFS.
+    {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("unicode-case-repo");
+        let theirs = seed_repo(&repo_dir);
+
+        // On case-sensitive filesystems, simulate a case-insensitive filesystem
+        // alias by hard-linking `Éclair.txt` -> `éclair.txt` (shared `(dev, ino)`)
+        // so the `removed_by_lower` Unicode lookup is exercised on every platform.
+        if !repo_dir.join("éclair.txt").exists() {
+            fs::hard_link(repo_dir.join("Éclair.txt"), repo_dir.join("éclair.txt")).unwrap();
+        }
+
+        let opened = open_default(&repo_dir);
+        merge_clean_into_index(&opened, theirs).unwrap();
+        let idx = opened.repo.open_index().unwrap();
+        assert!(idx.entry_by_path("éclair.txt".into()).is_some());
+        assert!(idx.entry_by_path("Éclair.txt".into()).is_none());
+        assert_eq!(
+            fs::read_to_string(repo_dir.join("éclair.txt")).unwrap(),
+            "hello\n"
+        );
+        let dir_names: Vec<String> = fs::read_dir(&repo_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            dir_names
+                .iter()
+                .any(|n| n == "éclair.txt" || n == "e\u{0301}clair.txt"),
+            "expected renamed on-disk entry, got: {dir_names:?}"
+        );
+        assert!(
+            !dir_names
+                .iter()
+                .any(|n| n == "Éclair.txt" || n == "E\u{0301}clair.txt"),
+            "old casing should be removed from disk, got: {dir_names:?}"
+        );
+
+        // Also verify `sparse_checkout_trees` in reverse (`éclair.txt` -> `Éclair.txt`).
+        let base_tree = opened
+            .repo
+            .head_commit()
+            .unwrap()
+            .tree_id()
+            .unwrap()
+            .detach();
+        let theirs_tree = opened
+            .repo
+            .find_commit(theirs)
+            .unwrap()
+            .tree_id()
+            .unwrap()
+            .detach();
+        if !repo_dir.join("Éclair.txt").exists() {
+            fs::hard_link(repo_dir.join("éclair.txt"), repo_dir.join("Éclair.txt")).unwrap();
+        }
+        sparse_checkout_trees(&opened, theirs_tree, base_tree).unwrap();
+        let idx = opened.repo.open_index().unwrap();
+        assert!(idx.entry_by_path("Éclair.txt".into()).is_some());
+        assert!(idx.entry_by_path("éclair.txt".into()).is_none());
+        assert_eq!(
+            fs::read_to_string(repo_dir.join("Éclair.txt")).unwrap(),
+            "hello\n"
+        );
+    }
+
+    // 2. Dirty non-ASCII source file (`Éclair.txt` modified on disk) must still
+    //    fail with `SparseMergeError::DirtyWorktree`.
+    {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("unicode-case-dirty");
+        let theirs = seed_repo(&repo_dir);
+        fs::write(repo_dir.join("Éclair.txt"), "dirty\n").unwrap();
+
+        let opened = open_default(&repo_dir);
+        let err = merge_clean_into_index(&opened, theirs).unwrap_err();
+        assert!(
+            matches!(err, SparseMergeError::DirtyWorktree(_)),
+            "expected DirtyWorktree for dirty non-ASCII rename source, got: {err:?}"
+        );
+    }
+
+    // 3. On case-sensitive filesystems, an unrelated untracked `éclair.txt`
+    //    (distinct `(dev, ino)` from `Éclair.txt`) must still be rejected as
+    //    `SparseMergeError::DirtyWorktree`.
+    {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("unicode-case-distinct-inode");
+        let theirs = seed_repo(&repo_dir);
+
+        if !repo_dir.join("éclair.txt").exists() {
+            fs::write(repo_dir.join("éclair.txt"), "untracked\n").unwrap();
+            let opened = open_default(&repo_dir);
+            let err = merge_clean_into_index(&opened, theirs).unwrap_err();
+            assert!(
+                matches!(err, SparseMergeError::DirtyWorktree(_)),
+                "expected DirtyWorktree for distinct-inode untracked file, got: {err:?}"
+            );
+        }
+    }
+}
