@@ -2340,6 +2340,103 @@ fi
     }
 }
 
+#[test]
+fn hook_dirtied_ticket_during_pre_merge_commit_fails_as_stale_metadata_without_blocking() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    let (code, _, err) = invoke(&repo, &home, &["create", "Hook dirty draft", "--body", "b"]);
+    assert_eq!(code, 0, "{err}");
+
+    let wt = add_task_worktree(&repo, &tmp, "wt-hook-dirty", "task/mrg-1", "main");
+    fs::write(wt.join("task.txt"), "task\n").unwrap();
+    run_git(&wt, &["add", "task.txt"]);
+    run_git(&wt, &["commit", "-m", "task commit"]);
+
+    // Diverge main so 3-way merge runs `pre-merge-commit`.
+    fs::write(repo.join("main.txt"), "main\n").unwrap();
+    run_git(&repo, &["add", "main.txt"]);
+    run_git(&repo, &["commit", "-m", "main commit"]);
+
+    let before_main = run_git(&repo, &["rev-parse", "main"]).trim().to_owned();
+    let before_tasks_head = run_git(&repo, &["rev-parse", "refs/heads/tasks"])
+        .trim()
+        .to_owned();
+    let task_file = repo.join("tasks/MRG-1 Hook dirty draft.md");
+    let original_ticket = fs::read_to_string(&task_file).unwrap();
+    let draft_line = "Uncommitted draft edit from pre-merge-commit";
+    let expected_draft = format!("{original_ticket}\n{draft_line}\n");
+    let post_merge_marker = home.join("post-merge-should-not-run");
+
+    let hooks_dir = home.join("hooks-dirty-ticket");
+    run_git(
+        &repo,
+        &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
+    );
+    write_hook(
+        &hooks_dir,
+        "pre-merge-commit",
+        &format!(
+            "#!/bin/sh\nset -e\nprintf '\\n{draft_line}\\n' >> '{}'\n",
+            task_file.display(),
+        ),
+    );
+    write_hook(
+        &hooks_dir,
+        "post-merge",
+        &format!("#!/bin/sh\ntouch '{}'\n", post_merge_marker.display()),
+    );
+
+    let (code, _, err) = run_tasks_piped(&repo, &home, &["merge", "1"], &[]);
+    assert_eq!(
+        code, 1,
+        "merge must fail when pre-merge-commit leaves uncommitted edits on the ticket"
+    );
+    assert_eq!(
+        err.matches("has uncommitted changes on selected paths")
+            .count(),
+        1,
+        "dirty-ticket error should be reported once without a secondary blocked-recording error, got:\n{err}"
+    );
+    assert!(
+        !err.contains("blocked"),
+        "merge must not attempt or report blocked-status recording for a hook-dirtied ticket, got:\n{err}"
+    );
+    assert_eq!(
+        run_git(&repo, &["rev-parse", "main"]).trim(),
+        before_main,
+        "main must remain untouched when the ticket is dirtied during pre-merge-commit"
+    );
+    assert_eq!(
+        run_git(&repo, &["rev-parse", "refs/heads/tasks"]).trim(),
+        before_tasks_head,
+        "refs/heads/tasks must not be updated to blocked when the ticket is dirtied"
+    );
+    assert!(
+        !post_merge_marker.exists(),
+        "post-merge must not run when publication is rejected"
+    );
+    assert_eq!(
+        fs::read_to_string(&task_file).unwrap(),
+        expected_draft,
+        "uncommitted draft edit in tasks/ must be preserved verbatim"
+    );
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+    let ticket = store.read(1).unwrap();
+    assert_eq!(
+        ticket.status, "open",
+        "committed ticket status must remain open, not blocked:\n{}",
+        ticket.content
+    );
+    let state_dir = repo_state_dir(&opened.common_dir);
+    assert!(
+        read_task_session(&state_dir, 1).unwrap().is_none(),
+        "StaleMetadata abort should not write a blocked session failure reason"
+    );
+}
+
 struct PreAutoRemoveWriter<F> {
     buf: Vec<u8>,
     on_merged_headline: Option<F>,

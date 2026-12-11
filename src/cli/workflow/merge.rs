@@ -894,7 +894,9 @@ fn publish_merge(
         let tx = tx_opt.expect("RefTransaction prepared on non-retry path");
 
         // Ensure hooks did not leave uncommitted edits on this ticket in `tasks/`.
-        store.require_clean(&[task_rel_path])?;
+        store
+            .require_clean(&[task_rel_path])
+            .map_err(PublishMergeError::StaleMetadata)?;
 
         if let Some(src) = source {
             unchanged_source(src, env)?;
