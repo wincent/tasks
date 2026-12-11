@@ -41,8 +41,8 @@ pub fn validate_destination_name(
     prefix: &str,
     task_branch_prefix: &str,
 ) -> Result<(), String> {
-    let topic_lower = topic.to_ascii_lowercase();
-    let tbp_lower = task_branch_prefix.to_ascii_lowercase();
+    let topic_lower = topic.to_lowercase();
+    let tbp_lower = task_branch_prefix.to_lowercase();
 
     if tbp_lower == DEFAULT_TASK_BRANCH_PREFIX {
         if topic_lower.starts_with(DEFAULT_TASK_BRANCH_PREFIX) {
@@ -415,6 +415,66 @@ mod tests {
         validate_destination_name("a/b-feature", "DEMO", "a/b-").unwrap();
         assert!(validate_destination_name("a/b-demo-5", "DEMO", "a/b-").is_err());
         assert!(validate_destination_name("a/b-demo-5/sub", "DEMO", "a/b-").is_err());
+    }
+
+    #[test]
+    fn validate_destination_name_unicode_case_folding() {
+        for (prefix, rejected_topics, allowed_topics) in [
+            (
+                "ÉÉÉ/",
+                &[
+                    "ééé",
+                    "Ééé",
+                    "ééé/demo-1",
+                    "Ééé/DEMO-1",
+                    "ééé/demo-1-3765155700",
+                    "ééé/demo-1/sub",
+                ][..],
+                &[
+                    "ééé/my-feature",
+                    "ÉÉÉ/my-feature",
+                    "ééé/other-1",
+                    "ééé/demo-01",
+                ][..],
+            ),
+            (
+                "ééé/",
+                &["ÉÉÉ", "ÉÉÉ/demo-1", "Ééé/DEMO-1/sub"][..],
+                &["ÉÉÉ/my-feature", "ÉÉÉ/other-1"][..],
+            ),
+            (
+                "Ü/É/",
+                &["ü", "ü/é", "ü/é/demo-2", "Ü/é/DEMO-2/sub"][..],
+                &["ü/other", "ü/é/my-feature"][..],
+            ),
+            (
+                "ÉÉÉ-",
+                &[
+                    "ééé-demo-1",
+                    "Ééé-DEMO-1",
+                    "ééé-demo-1-3765155700",
+                    "ééé-demo-1/sub",
+                ][..],
+                &["ééé", "ééé/my-feature", "ééé-my-feature", "ééé-other-1"][..],
+            ),
+            (
+                "Ü/É-",
+                &["ü", "ü/é-demo-5", "ü/é-DEMO-5/sub"][..],
+                &["ü/é", "ü/é-feature"][..],
+            ),
+        ] {
+            for rejected in rejected_topics {
+                assert!(
+                    validate_destination_name(rejected, "DEMO", prefix).is_err(),
+                    "expected {rejected:?} to be rejected under {prefix:?}"
+                );
+            }
+            for allowed in allowed_topics {
+                validate_destination_name(allowed, "DEMO", prefix).unwrap_or_else(|e| {
+                    panic!("expected {allowed:?} to be allowed under {prefix:?}, got: {e}")
+                });
+            }
+        }
     }
 
     #[test]
