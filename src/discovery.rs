@@ -74,9 +74,8 @@ impl DiscoveryEnv {
             xdg_config_home: std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
             git_config_global: std::env::var_os("GIT_CONFIG_GLOBAL").map(PathBuf::from),
             git_config_system: std::env::var_os("GIT_CONFIG_SYSTEM").map(PathBuf::from),
-            git_config_nosystem: matches!(
+            git_config_nosystem: parse_git_config_nosystem(
                 std::env::var("GIT_CONFIG_NOSYSTEM").ok().as_deref(),
-                Some("1" | "true" | "yes" | "on")
             ),
             git_config_parameters: std::env::var("GIT_CONFIG_PARAMETERS").ok(),
             git_config_count: count_raw,
@@ -993,6 +992,10 @@ fn load_protected_config_parts(env: &DiscoveryEnv) -> Result<ProtectedConfig, St
     })
 }
 
+fn parse_git_config_nosystem(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| parse_git_bool(Some(value)).unwrap_or(false))
+}
+
 fn parse_discovery_across_fs(raw: Option<&str>) -> Result<bool, String> {
     match raw.map(|s| s.to_ascii_lowercase()).as_deref() {
         None | Some("" | "0" | "false" | "no" | "off") => Ok(false),
@@ -1265,7 +1268,11 @@ fn probe_bare_candidate(dir: &Path) -> Result<ProbeOutcome, String> {
     }))
 }
 
-fn probe_directory(cur: &Path) -> Result<ProbeOutcome, String> {
+fn probe_directory(
+    cur: &Path,
+    check_owner: &dyn Fn(&Path) -> Result<bool, String>,
+    safe_dir_values: &[Option<String>],
+) -> Result<ProbeOutcome, String> {
     if cur.file_name() == Some(OsStr::new(".git")) {
         return probe_dot_git_dir(cur, None);
     }
@@ -1282,17 +1289,35 @@ fn probe_directory(cur: &Path) -> Result<ProbeOutcome, String> {
                     return Ok(ProbeOutcome::Found(found));
                 }
             } else if ft.is_symlink() {
+                let canon_cur = std::fs::canonicalize(cur)
+                    .map_err(|_| "cannot validate repository ownership".to_string())?;
+                let canon_dot_git = canon_cur.join(".git");
+                let wd_owned = check_owner(&canon_cur)?;
+                let link_owned = check_owner(&canon_dot_git)?;
+                let mut wd_safe: Option<bool> = None;
+                let mut is_wd_safe = || -> bool {
+                    *wd_safe.get_or_insert_with(|| {
+                        safe_directory_allows(safe_dir_values, std::slice::from_ref(&canon_cur))
+                    })
+                };
+                if (!wd_owned || !link_owned) && !is_wd_safe() {
+                    return Err("repository path is not owned by current user".to_string());
+                }
                 let target_meta = std::fs::metadata(&dot_git)
                     .map_err(|_| "discover repository: invalid .git symlink".to_string())?;
+                if !target_meta.is_file() && !target_meta.is_dir() {
+                    return Err("discover repository: non-regular .git entry".to_string());
+                }
+                let target = std::fs::canonicalize(&canon_dot_git)
+                    .map_err(|_| "cannot validate repository ownership".to_string())?;
+                if !check_owner(&target)? && !is_wd_safe() {
+                    return Err("repository path is not owned by current user".to_string());
+                }
                 if target_meta.is_file() {
                     return probe_git_dir_from_gitfile(&dot_git, cur, false);
                 }
-                if target_meta.is_dir() {
-                    if let ProbeOutcome::Found(found) = probe_dot_git_dir(&dot_git, Some(cur))? {
-                        return Ok(ProbeOutcome::Found(found));
-                    }
-                } else {
-                    return Err("discover repository: non-regular .git entry".to_string());
+                if let ProbeOutcome::Found(found) = probe_dot_git_dir(&dot_git, Some(cur))? {
+                    return Ok(ProbeOutcome::Found(found));
                 }
             } else {
                 return Err("discover repository: non-regular .git entry".to_string());
@@ -1328,6 +1353,8 @@ fn discover_upwards(
     abs_start: &Path,
     ceiling_dirs: &[PathBuf],
     cross_fs: bool,
+    check_owner: &dyn Fn(&Path) -> Result<bool, String>,
+    safe_dir_values: &[Option<String>],
 ) -> Result<DiscoveredRepository, String> {
     let start_meta = std::fs::metadata(abs_start).map_err(|_| {
         format!(
@@ -1392,7 +1419,9 @@ fn discover_upwards(
             cur.clone()
         };
 
-        if let ProbeOutcome::Found(found) = probe_directory(&probe_cur)? {
+        if let ProbeOutcome::Found(found) =
+            probe_directory(&probe_cur, check_owner, safe_dir_values)?
+        {
             return Ok(found);
         }
 
@@ -1446,8 +1475,27 @@ pub fn open_fail_closed(
         )
     };
 
+    let check_owner = |p: &Path| -> Result<bool, String> {
+        let res = match hooks.owner_check {
+            Some(f) => f(p),
+            None => path_owned_by_current_user(p),
+        };
+        res.map_err(|_| "cannot validate repository ownership".to_string())
+    };
+    let safe_dir_values: Vec<Option<String>> = protected_records
+        .iter()
+        .filter(|r| r.key == "safe.directory")
+        .map(|r| r.value.clone())
+        .collect();
+
     // 2. Discover gitdir read-only via non-blocking bounded upward walk (never parses repo config!).
-    let discovered = discover_upwards(&abs_start, &ceiling_dirs, across_fs)?;
+    let discovered = discover_upwards(
+        &abs_start,
+        &ceiling_dirs,
+        across_fs,
+        &check_owner,
+        &safe_dir_values,
+    )?;
     let discovered_git_dir = if discovered.raw_git_dir.is_absolute() {
         discovered.raw_git_dir
     } else {
@@ -1494,19 +1542,6 @@ pub fn open_fail_closed(
     let via_dot_git = resolved_workdir.is_some();
 
     // 3. Pre-open ownership validation (gitdir, workdir, .git marker link & target).
-    let check_owner = |p: &Path| -> Result<bool, String> {
-        let res = match hooks.owner_check {
-            Some(f) => f(p),
-            None => path_owned_by_current_user(p),
-        };
-        res.map_err(|_| "cannot validate repository ownership".to_string())
-    };
-    let safe_dir_values: Vec<Option<String>> = protected_records
-        .iter()
-        .filter(|r| r.key == "safe.directory")
-        .map(|r| r.value.clone())
-        .collect();
-
     let git_dir_owned = check_owner(&resolved_git_dir)?;
     if let Some(ref wd) = resolved_workdir {
         let wd_owned = check_owner(wd)?;
@@ -1732,6 +1767,8 @@ pub fn open_fail_closed(
     if let (Some(wd), Some(work_id)) = (resolved_workdir.as_deref(), validated_work_id) {
         let opened_wd = repo.workdir().unwrap_or(wd);
         verify_post_open_identity(opened_wd, wd, work_id)?;
+    } else if let Some(opened_wd) = repo.workdir() {
+        validate_opened_workdir_ownership(opened_wd, &check_owner, &safe_dir_values)?;
     }
 
     Ok(OpenedRepository {
@@ -2068,6 +2105,41 @@ fn validate_repository_format(records: &[ConfigRecord]) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_opened_workdir_ownership(
+    opened_wd: &Path,
+    check_owner: &dyn Fn(&Path) -> Result<bool, String>,
+    safe_dir_values: &[Option<String>],
+) -> Result<(), String> {
+    let cleaned_wd = lexically_clean(opened_wd);
+    let link_path = match (cleaned_wd.parent(), cleaned_wd.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+            .map(|p| p.join(name))
+            .unwrap_or_else(|_| cleaned_wd.clone()),
+        _ => cleaned_wd,
+    };
+    let raw_meta = std::fs::symlink_metadata(&link_path)
+        .map_err(|_| "cannot validate repository ownership".to_string())?;
+    let canon_wd = std::fs::canonicalize(&link_path)
+        .map_err(|_| "cannot validate repository ownership".to_string())?;
+    let canon_meta = std::fs::symlink_metadata(&canon_wd)
+        .map_err(|_| "cannot validate repository ownership".to_string())?;
+    if !canon_meta.is_dir() {
+        return Err("cannot validate repository identity".to_string());
+    }
+    let link_owned = if raw_meta.file_type().is_symlink() {
+        check_owner(&link_path)?
+    } else {
+        true
+    };
+    let target_owned = check_owner(&canon_wd)?;
+    if (!link_owned || !target_owned)
+        && !safe_directory_allows(safe_dir_values, std::slice::from_ref(&canon_wd))
+    {
+        return Err("repository path is not owned by current user".to_string());
+    }
+    Ok(())
+}
+
 fn verify_post_open_identity(
     opened: &Path,
     validated_dir: &Path,
@@ -2137,7 +2209,7 @@ pub fn prospective_worktree_config(
 mod tests {
     use super::{
         find_ceiling_height, is_valid_head_bytes, lexically_clean, parse_ceiling_dirs,
-        parse_gitdir_file_bytes,
+        parse_git_config_nosystem, parse_gitdir_file_bytes,
     };
     use std::path::{Path, PathBuf};
 
@@ -2231,5 +2303,26 @@ mod tests {
         assert!(parse_gitdir_file_bytes(b"not-gitdir: /a\n", gitfile).is_err());
         assert!(parse_gitdir_file_bytes(b"gitdir: /a\0b\n", gitfile).is_err());
         assert!(parse_gitdir_file_bytes(b"gitdir: /a\n/b\n", gitfile).is_err());
+    }
+
+    #[test]
+    fn parse_git_config_nosystem_is_case_insensitive() {
+        for truthy in [
+            "1", "true", "TRUE", "True", "yes", "YES", "Yes", "on", "ON", "On",
+        ] {
+            assert!(
+                parse_git_config_nosystem(Some(truthy)),
+                "expected {truthy:?} to enable GIT_CONFIG_NOSYSTEM"
+            );
+        }
+        assert!(!parse_git_config_nosystem(None));
+        for falsy in [
+            "", "0", "false", "FALSE", "False", "no", "NO", "No", "off", "OFF", "Off", "invalid",
+        ] {
+            assert!(
+                !parse_git_config_nosystem(Some(falsy)),
+                "expected {falsy:?} not to enable GIT_CONFIG_NOSYSTEM"
+            );
+        }
     }
 }
