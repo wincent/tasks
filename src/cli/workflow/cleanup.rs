@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::discovery::{
     DiscoveryEnv, OpenHooks, OpenedRepository, lexically_clean, open_fail_closed,
@@ -827,8 +828,11 @@ fn clean_merged_worktree(
     })?;
     let _merge_lock =
         StateLock::try_exclusive(&state_dir.join("merge.lock")).map_err(|e| e.to_string())?;
-    let _metadata_lock = StateLock::try_exclusive(&metadata_lock_path(&opened.common_dir))
-        .map_err(|e| e.to_string())?;
+    let _metadata_lock = StateLock::acquire_with_timeout(
+        &metadata_lock_path(&opened.common_dir),
+        Duration::from_secs(30),
+    )
+    .map_err(|e| e.to_string())?;
     let dest_ref = format!("refs/heads/{}", selected.destination);
     let mut expected = BTreeMap::new();
     expected.insert(branch.clone(), Some(head_id));
@@ -885,8 +889,11 @@ fn clean_merged_branch(
 
     // Keep the merge check and the metadata that selected its destination
     // valid through deletion (ADR-0009).
-    let _metadata_lock = StateLock::try_exclusive(&metadata_lock_path(&opened.common_dir))
-        .map_err(|e| e.to_string())?;
+    let _metadata_lock = StateLock::acquire_with_timeout(
+        &metadata_lock_path(&opened.common_dir),
+        Duration::from_secs(30),
+    )
+    .map_err(|e| e.to_string())?;
     let dest_ref = format!("refs/heads/{}", selected.destination);
     let mut expected = BTreeMap::new();
     expected.insert(name.to_owned(), Some(ref_id));
