@@ -1,6 +1,6 @@
 # TASKS-454: Audit findings: security concerns
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -80,3 +80,15 @@ Status: open
 - **Interactive TTY output sanitization (`src/terminal.rs`, `src/cli/mod.rs`, `src/cli/workflow/`, `src/tail.rs`)**: `terminal::plain` strips all C0/DEL/C1 control characters and escape sequences except `\n` and `\t`, and every TTY output path routes repository-, task-, and session-controlled strings through `Presentation` or `terminal::plain`.
 - **Subprocess execution & `PATH` resolution (`src/process.rs`, `src/signing.rs`, `src/cli/workflow/hooks.rs`, `src/cli/workflow/editor.rs`, `src/build_version.rs`)**: `resolve_executable_path` and `find_executable_in_path` skip empty and relative `PATH` entries; `spawn_direct_execve` prevents `execvp`'s silent `/bin/sh` fallback on `ENOEXEC`; `signing.rs` uses private `0o700` temp dirs and `0o600` `O_CREAT|O_EXCL` temp files and validates OpenPGP/X.509/SSH verification outputs fail-closed; `hooks.rs` honors empty `core.hooksPath` as disabled and scrubs ambient `GIT_*` env vars.
 - **Dependency footprint (`Cargo.toml`)**: Only `gix` (minimal features), `libc`, `serde`, `serde_json` (plus dev-dep `tempfile`), fully compliant with ADR-0005.
+
+## Closed (2026-12-11T16:54:12Z)
+
+Split all findings into focused implementation tasks:
+
+- `TASKS-459`: Preflight core.excludesFile, core.attributesFile, and info exclude/attributes before gix opens (Finding 1)
+- `TASKS-460`: Anchor sync_checked_out_worktree_spec and install_alias_rename on verified directory FDs (Finding 2)
+- `TASKS-461`: Keep O_NOFOLLOW directory FD open across open_dir_checked and readable-dir traversal (Finding 3)
+- `TASKS-464`: Harden discovery workdir validation, pre-read .git symlink ownership, and GIT_CONFIG_NOSYSTEM parsing (Findings 4 and 6, grouped with `TASKS-455` Finding 8)
+- `TASKS-465`: Bound tail header and info/exclude reads, drop unreachable TooLarge arms, and narrow test-only/redundant store exports (Finding 5, grouped with `TASKS-457` Findings 4 and 6 partial)
+
+Rejected/deferred: None.
