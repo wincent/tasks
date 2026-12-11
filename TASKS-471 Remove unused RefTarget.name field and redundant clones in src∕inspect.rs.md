@@ -1,6 +1,6 @@
 # TASKS-471: Remove unused RefTarget.name field and redundant clones in src/inspect.rs
 
-Status: active
+Status: merged
 
 ## Description
 
