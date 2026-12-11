@@ -1,6 +1,6 @@
 # TASKS-465: Bound tail header and info/exclude reads, drop unreachable TooLarge arms, and narrow test-only/redundant store exports
 
-Status: open
+Status: active
 
 ## Description
 
