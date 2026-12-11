@@ -85,9 +85,7 @@ fn spawn_hook_streaming(
         }
     }
 
-    let status = child
-        .wait()
-        .map_err(|e| (e.raw_os_error(), e.to_string()))?;
+    let status = child.wait().map_err(|e| (None, e.to_string()))?;
     if let Some(code) = status.code() {
         Ok(Ok(code))
     } else if let Some(sig) = status.signal() {
@@ -151,7 +149,6 @@ pub fn run_hook_if_present_streaming(
                 stdout: Vec::new(),
                 stderr: Vec::new(),
                 err: None,
-                raw_os_error: None,
             },
         )),
         Ok(Err(sig)) => Err(format_failure(
@@ -161,17 +158,15 @@ pub fn run_hook_if_present_streaming(
                 stdout: Vec::new(),
                 stderr: Vec::new(),
                 err: Some(format!("signal: {}", signal_name(sig))),
-                raw_os_error: None,
             },
         )),
-        Err((raw, msg)) => Err(format_failure(
+        Err((_, msg)) => Err(format_failure(
             &cmd_args,
             &RunResult {
                 code: -1,
                 stdout: Vec::new(),
                 stderr: Vec::new(),
                 err: Some(msg),
-                raw_os_error: raw,
             },
         )),
     }

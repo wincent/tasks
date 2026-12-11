@@ -236,7 +236,6 @@ pub struct RunResult {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub err: Option<String>,
-    pub raw_os_error: Option<i32>,
 }
 
 /// Run an external non-Git command capturing stdout/stderr, optionally in its
@@ -255,7 +254,6 @@ pub fn run_captured(
             stdout: Vec::new(),
             stderr: Vec::new(),
             err: Some("empty external command".to_string()),
-            raw_os_error: None,
         };
     }
     let prepared = match prepare_exec(args, env, &[]) {
@@ -266,7 +264,6 @@ pub fn run_captured(
                 stdout: Vec::new(),
                 stderr: Vec::new(),
                 err: Some(e.to_string()),
-                raw_os_error: e.raw_os_error(),
             };
         }
     };
@@ -295,7 +292,6 @@ pub fn run_captured(
                 stdout: Vec::new(),
                 stderr: Vec::new(),
                 err: Some(e.to_string()),
-                raw_os_error: e.raw_os_error(),
             };
         }
     };
@@ -329,7 +325,6 @@ pub fn run_captured(
                 stdout: out.stdout,
                 stderr: out.stderr,
                 err: None,
-                raw_os_error: None,
             }
         }
         Err(e) => RunResult {
@@ -337,7 +332,6 @@ pub fn run_captured(
             stdout: Vec::new(),
             stderr: Vec::new(),
             err: Some(e.to_string()),
-            raw_os_error: e.raw_os_error(),
         },
     }
 }
@@ -1013,7 +1007,10 @@ mod tests {
             false,
         );
         assert_eq!(res.code, 127);
-        assert_eq!(res.raw_os_error, Some(libc::ENOEXEC));
+        assert_eq!(
+            res.err,
+            Some(io::Error::from_raw_os_error(libc::ENOEXEC).to_string())
+        );
         assert!(
             res.stdout.is_empty(),
             "ENOEXEC must not fall back to /bin/sh"
