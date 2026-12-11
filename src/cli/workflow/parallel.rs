@@ -306,7 +306,7 @@ fn inspect_final_parallel_tasks(
     if let Ok(opened) = open_fail_closed(cwd, env, &OpenHooks::default()) {
         if let Ok(store) = TaskStore::open(&opened, env) {
             for &n in numbers {
-                if let Ok(task) = store.read(n) {
+                if let Ok(task) = store.read_any(n) {
                     results.insert(
                         n,
                         FinalParallelTask {

@@ -936,3 +936,101 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
         start.elapsed()
     );
 }
+
+#[test]
+fn parallel_reports_final_status_for_heading_filename_mismatch() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = init_parallel_repo(&tmp, "EXAMPLE");
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let mut store = TaskStore::open(&opened, &env).unwrap();
+
+    store
+        .commit_changes(
+            &[
+                (
+                    "EXAMPLE-1 Old merged filename.md",
+                    b"# EXAMPLE-1: Merged heading\n\nStatus: merged\n\n## Description\n\nBody.\n",
+                ),
+                (
+                    "EXAMPLE-2 Old closed filename.md",
+                    b"# EXAMPLE-2: Closed heading\n\nStatus: closed\n\n## Description\n\nBody.\n",
+                ),
+                (
+                    "EXAMPLE-3 Old blocked filename.md",
+                    b"# EXAMPLE-3: Blocked heading\n\nStatus: blocked\n\n## Description\n\nBody.\n",
+                ),
+            ],
+            &[],
+            "seed heading/filename mismatch tickets",
+            &test_sig_env(),
+        )
+        .unwrap();
+
+    // Confirm strict `read` rejects all three tickets due to heading/filename mismatch.
+    for n in [1, 2, 3] {
+        assert!(
+            store.read(n).is_err(),
+            "expected strict store.read({n}) to reject heading/filename mismatch"
+        );
+    }
+
+    let ok_worker = |_n: usize, _log: &Path| -> Result<Command, String> {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "exit 0"]);
+        Ok(c)
+    };
+
+    // Final summary must report actual "merged" and "closed" statuses instead of falling back to "done".
+    let mut out = Vec::new();
+    launch_parallel_runs(
+        &repo_dir,
+        &env,
+        &opened,
+        &store,
+        &[1, 2],
+        &test_sig_env(),
+        ParallelRunOptions {
+            install_signals: false,
+            build_worker_cmd: Some(&ok_worker),
+            check_pi_on_path: false,
+            ..Default::default()
+        },
+        &mut out,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "EXAMPLE-1  merged  Merged heading\nEXAMPLE-2  closed  Closed heading\n"
+    );
+
+    // Final summary must also detect "blocked" on a mismatched ticket rather than reporting "done".
+    let mut blocked_out = Vec::new();
+    let blocked_res = launch_parallel_runs(
+        &repo_dir,
+        &env,
+        &opened,
+        &store,
+        &[3],
+        &test_sig_env(),
+        ParallelRunOptions {
+            install_signals: false,
+            build_worker_cmd: Some(&ok_worker),
+            check_pi_on_path: false,
+            ..Default::default()
+        },
+        &mut blocked_out,
+        None,
+    );
+    assert!(
+        matches!(blocked_res, Err(ParallelError::Exit { code: 1, .. })),
+        "expected blocked task to fail batch with exit code 1, got: {blocked_res:?}"
+    );
+    let blocked_str = String::from_utf8(blocked_out).unwrap();
+    assert!(
+        blocked_str.contains("EXAMPLE-3  blocked  Blocked heading\n"),
+        "expected blocked summary for mismatched ticket, got: {blocked_str:?}"
+    );
+}

@@ -5,11 +5,13 @@ use std::time::Duration;
 
 use crate::common::PidGuard;
 use crate::fixtures::{
-    PtyRunConfig, init_tasks_repo_with, invoke_cli, run_git, run_tasks_pty_combined,
-    run_tasks_pty_until, tasks_cmd, wait_child_exit, write_executable,
+    PtyRunConfig, clean_env, init_tasks_repo_with, invoke_cli, run_git, run_tasks_pty_combined,
+    run_tasks_pty_until, tasks_cmd, test_sig_env, wait_child_exit, write_executable,
 };
 use tasks::cli::workflow::{TaskSessionRecord, legacy_session_launch_path, write_task_session};
+use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::state::repo_state_dir;
+use tasks::store::TaskStore;
 use tempfile::TempDir;
 
 fn pty_cfg<'a>(extra_env: &'a [(&'a str, &'a str)]) -> PtyRunConfig<'a> {
@@ -253,4 +255,98 @@ fn tail_epipe_invalid_header_legacy_launch_and_infer_wrapper() {
         err.contains("cannot infer active task; use `tasks tail NUMBER`:"),
         "expected active-inference wrapper, got: {err:?}"
     );
+}
+
+#[test]
+fn tail_follows_ticket_with_heading_filename_mismatch_invalid_status_or_conflicts() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo_with(&tmp, "TAIL", None, false);
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let mut store = TaskStore::open(&opened, &env).unwrap();
+
+    store
+        .commit_changes(
+            &[
+                (
+                    "TAIL-1 Filename title.md",
+                    b"# TAIL-1: Heading title\n\nStatus: open\n\n## Description\n\nBody.\n",
+                ),
+                (
+                    "TAIL-2 Invalid status.md",
+                    b"# TAIL-2: Invalid status\n\nStatus: bogus-status\n\n## Description\n\nBody.\n",
+                ),
+                (
+                    "TAIL-3 Conflict task.md",
+                    b"# TAIL-3: Conflict task\n\nStatus: open\n\n<<<<<<< HEAD\nfoo\n=======\nbar\n>>>>>>> theirs\n",
+                ),
+            ],
+            &[],
+            "seed relaxed-display tickets",
+            &test_sig_env(),
+        )
+        .unwrap();
+
+    // Confirm strict `read` rejects all three tickets.
+    for n in [1, 2, 3] {
+        assert!(
+            store.read(n).is_err(),
+            "expected strict store.read({n}) to reject ticket"
+        );
+    }
+
+    let common_dir = fs::canonicalize(repo.join(".git")).unwrap();
+    let state_dir = repo_state_dir(&common_dir);
+    let sessions_dir = state_dir.join("sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+
+    let cases = [
+        (1usize, "TAIL-1: Heading title", "MISMATCH_OK"),
+        (2usize, "TAIL-2: Invalid status", "INVALID_STATUS_OK"),
+        (3usize, "TAIL-3: Conflict task", "CONFLICT_OK"),
+    ];
+
+    for (n, expected_header, marker) in cases {
+        let wt = repo.join(".agent-worktrees").join(format!("tail-{n}"));
+        fs::create_dir_all(&wt).unwrap();
+        let canonical_wt = fs::canonicalize(&wt).unwrap();
+        let canonical_wt_str = canonical_wt.to_string_lossy().into_owned();
+
+        let session_path = sessions_dir.join(format!("session-{n}.jsonl"));
+        let session_id = format!("session-id-{n}");
+        let header = serde_json::json!({
+            "type": "session",
+            "id": session_id,
+            "cwd": canonical_wt_str,
+        });
+        let msg = serde_json::json!({
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": marker,
+            }
+        });
+        fs::write(&session_path, format!("{header}\n{msg}\n")).unwrap();
+
+        write_task_session(
+            &state_dir,
+            n,
+            &TaskSessionRecord {
+                worktree: canonical_wt_str,
+                branch: format!("refs/heads/task/tail-{n}"),
+                session_id: Some(session_id),
+                session_file: session_path.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let num_str = n.to_string();
+        let out = run_tasks_pty_until(&repo, &home, &["tail", &num_str], pty_cfg(&[]), marker);
+        assert!(
+            out.contains(expected_header) && out.contains("Following ") && out.contains(marker),
+            "case {n}: unexpected tail output: {out:?}"
+        );
+    }
 }
