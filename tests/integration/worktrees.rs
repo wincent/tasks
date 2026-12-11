@@ -2402,29 +2402,33 @@ fn ensure_task_worktree_surfaces_destination_ref_casing_mismatch_and_read_errors
             "expected immediate casing mismatch error for non-fresh topic, got: {err_nonfresh_case}"
         );
 
-        // 3c. Default target branch configured as `Main` when only `main` exists on disk.
+        // 3c. Default target branch configured as `Develop`, absent when
+        //     `TaskStore::open` runs, with wrong-cased `develop` created
+        //     before `ensure_task_worktree` resolves the destination.
         let tasks_dir = repo_dir.join("tasks");
         fs::write(
             tasks_dir.join(".tasks.yml"),
-            "prefix: DST\ndefault_target_branch: Main\n",
+            "prefix: DST\ndefault_target_branch: Develop\n",
         )
         .unwrap();
         run_git(&tasks_dir, &["add", ".tasks.yml"]);
         run_git(
             &tasks_dir,
-            &["commit", "-m", "set default_target_branch Main"],
+            &["commit", "-m", "set default_target_branch Develop"],
         );
         create_task_record(&repo_dir, &env, "DST", 4, "Wrong case default", None);
 
         let opened_def = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
         let store_def = TaskStore::open(&opened_def, &env).unwrap();
         let task4 = store_def.read(4).unwrap();
+        run_git(&repo_dir, &["branch", "develop", "main"]);
         let err_def_case =
             ensure_task_worktree(&opened_def, &env, &store_def, &task4, None, &test_sig_env())
                 .unwrap_err();
         assert!(
-            err_def_case
-                .contains("local branch \"Main\" changed or does not match the exact branch name"),
+            err_def_case.contains(
+                "local branch \"Develop\" changed or does not match the exact branch name"
+            ),
             "expected casing mismatch error for default target branch, got: {err_def_case}"
         );
         assert!(

@@ -1299,3 +1299,131 @@ fn open_and_ensure_checkout_reject_nested_worktree_missing_git_file_when_tasks_a
         "ensure_checkout must not create tasks/ when a registered worktree is invalid"
     );
 }
+
+#[test]
+fn open_and_ensure_checkout_allow_missing_default_target_and_reject_ref_errors_and_casing_mismatch()
+{
+    // 1. Missing configured `default_target_branch` still succeeds in both
+    //    `TaskStore::open` and `TaskStore::ensure_checkout`.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_tasks_repo_with(&tmp, "DEF", Some("develop"), false);
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+
+        let store = TaskStore::open(&opened, &env)
+            .expect("TaskStore::open must allow missing default_target_branch");
+        assert_eq!(store.config.default_target_branch, "develop");
+        assert!(!store.checked_out);
+
+        let wt_path = TaskStore::ensure_checkout(&opened, &env)
+            .expect("TaskStore::ensure_checkout must allow missing default_target_branch");
+        assert!(wt_path.is_dir());
+
+        let store_after = TaskStore::open(&opened, &env)
+            .expect("TaskStore::open must succeed after checkout with missing target branch");
+        assert!(store_after.checked_out);
+    }
+
+    // 2. Non-NotFound read error on `default_target_branch` (corrupt loose ref)
+    //    fails closed in both `TaskStore::open` and `TaskStore::ensure_checkout`.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_tasks_repo_with(&tmp, "DEF", Some("develop"), false);
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+
+        let corrupt_ref = opened.common_dir.join("refs/heads/develop");
+        fs::write(&corrupt_ref, "not-a-valid-oid\n").unwrap();
+
+        let open_err = TaskStore::open(&opened, &env)
+            .err()
+            .expect("TaskStore::open must fail closed on unreadable default_target_branch");
+        assert!(
+            open_err.contains("refs/heads/develop"),
+            "expected ref lookup error from TaskStore::open, got: {open_err}"
+        );
+
+        let ensure_err = TaskStore::ensure_checkout(&opened, &env).expect_err(
+            "TaskStore::ensure_checkout must fail closed on unreadable default_target_branch",
+        );
+        assert!(
+            ensure_err.contains("refs/heads/develop"),
+            "expected ref lookup error from TaskStore::ensure_checkout, got: {ensure_err}"
+        );
+        assert!(
+            !repo.join("tasks").exists(),
+            "ensure_checkout must not create tasks/ when default_target_branch lookup fails"
+        );
+    }
+
+    // 3. `ensure_checkout` without `.tasks.yml` (falling back to `main`) also
+    //    allows a missing `main` ref and fails closed on a corrupt `main` ref.
+    {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("unborn");
+        let home = tmp.path().join("home");
+        fs::create_dir(&repo).unwrap();
+        fs::create_dir(&home).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        let empty_tree = run_git(&repo, &["hash-object", "-t", "tree", "/dev/null"]);
+        let empty_commit = run_git(
+            &repo,
+            &["commit-tree", empty_tree.trim(), "-m", "empty tasks"],
+        );
+        run_git(&repo, &["update-ref", BRANCH, empty_commit.trim(), ""]);
+
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+
+        // Corrupt `refs/heads/main` must fail closed before checking out `tasks/`.
+        let corrupt_main = opened.common_dir.join("refs/heads/main");
+        fs::write(&corrupt_main, "not-a-valid-oid\n").unwrap();
+        let ensure_err = TaskStore::ensure_checkout(&opened, &env)
+            .expect_err("ensure_checkout must fail closed on corrupt default main ref");
+        assert!(
+            ensure_err.contains("refs/heads/main"),
+            "expected ref lookup error from ensure_checkout, got: {ensure_err}"
+        );
+        assert!(!repo.join("tasks").exists());
+
+        // Removing the corrupt ref leaves `main` absent; ensure_checkout succeeds.
+        fs::remove_file(&corrupt_main).unwrap();
+        let wt_path = TaskStore::ensure_checkout(&opened, &env)
+            .expect("ensure_checkout must succeed when default main branch is absent");
+        assert!(wt_path.is_dir());
+    }
+
+    // 4. On case-insensitive filesystems (e.g. macOS APFS), a casing mismatch
+    //    between `default_target_branch` and the loose ref on disk fails closed
+    //    in both `TaskStore::open` and `TaskStore::ensure_checkout` rather than
+    //    silently skipping history-independence verification.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_tasks_repo_with(&tmp, "DEF", Some("Main"), false);
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+
+        if opened.common_dir.join("refs/heads/Main").exists() {
+            let open_err = TaskStore::open(&opened, &env).err().expect(
+                "TaskStore::open must fail closed on default_target_branch casing mismatch",
+            );
+            assert!(
+                open_err.contains("reference casing mismatch for \"refs/heads/Main\""),
+                "expected casing mismatch error from TaskStore::open, got: {open_err}"
+            );
+
+            let ensure_err = TaskStore::ensure_checkout(&opened, &env).expect_err(
+                "TaskStore::ensure_checkout must fail closed on default_target_branch casing mismatch",
+            );
+            assert!(
+                ensure_err.contains("reference casing mismatch for \"refs/heads/Main\""),
+                "expected casing mismatch error from TaskStore::ensure_checkout, got: {ensure_err}"
+            );
+            assert!(
+                !repo.join("tasks").exists(),
+                "ensure_checkout must not create tasks/ on default_target_branch casing mismatch"
+            );
+        }
+    }
+}

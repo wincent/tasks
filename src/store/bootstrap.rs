@@ -9,7 +9,7 @@ use gix::objs::TreeRefIter;
 use gix::objs::tree::EntryKind;
 
 use crate::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed};
-use crate::inspect::{read_head, reference_exact};
+use crate::inspect::{read_head, reference_exact, try_reference_exact};
 use crate::safe_fs::{
     SafeFsError, open_regular_append, open_regular_file, read_bounded_regular_file,
 };
@@ -103,7 +103,7 @@ impl<'a> TaskStore<'a> {
 
         // Enforce orphan history independence against default_target_branch (if it exists).
         let target_ref = format!("refs/heads/{}", config.default_target_branch);
-        if let Ok(target) = reference_exact(opened, &target_ref) {
+        if let Some(target) = try_reference_exact(opened, &target_ref)? {
             let Some(target_id) = target.id else {
                 return Err(format!(
                     "{} must be a direct branch to verify task history independence",
@@ -152,7 +152,7 @@ impl<'a> TaskStore<'a> {
         };
 
         let target_ref = format!("refs/heads/{target_branch}");
-        if let Ok(target) = reference_exact(opened, &target_ref) {
+        if let Some(target) = try_reference_exact(opened, &target_ref)? {
             let Some(target_id) = target.id else {
                 return Err(format!(
                     "{target_branch} must be a direct branch to verify task history independence"
