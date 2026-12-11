@@ -1,6 +1,6 @@
 # TASKS-458: Audit findings: documentation
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -43,3 +43,11 @@ None.
 - Cross-checked all options and short aliases in `src/cli/args.rs` against `usage`, `details`, `src/cli/mod.rs`, `src/cli/workflow/*.rs`, `src/store/*.rs`, `src/config.rs`, `src/query.rs`, `src/terminal.rs`, and `tests/integration/cli.rs`.
 - Cross-checked `CONTRIBUTING.md`, `AGENTS.md`, and `docs/adrs/0002-provenance-based-releases.md` against `Cargo.toml`, `.cargo/config.toml`, `.dprint.jsonc`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, and all scripts in `bin/`.
 - Verified cited file paths, symbols, `Cargo.toml` dependencies/`gix` features, `cargo tree --locked` crate counts, `#![deny(unsafe_code)]` / `#[allow(unsafe_code)]` boundaries, POSIX/`libc` FFI syscalls in `src/sys/`, and test-suite layout across `docs/adrs/0001`-`0015`.
+
+## Closed (2026-12-11T16:54:13Z)
+
+Split all findings into a focused implementation task:
+
+- `TASKS-483`: Normalize standalone-flag backticks and document status/st partial-output exit-1 contract in --help (Findings 1 and 2)
+
+Rejected/deferred: None.
