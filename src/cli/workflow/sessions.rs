@@ -86,7 +86,7 @@ pub fn task_lock_path(state_dir: &Path, prefix: &str, number: usize) -> PathBuf 
 /// Format a busy task lock error matching Go `internal/cli/worktrees.go:366-372`:
 /// `<ID> already has a running agent or task operation` (appending `: <worktree>`
 /// when a saved checkout is known).
-pub fn task_lock_busy_error(state_dir: &Path, prefix: &str, number: usize) -> String {
+fn task_lock_busy_error(state_dir: &Path, prefix: &str, number: usize) -> String {
     let id = format_id(prefix, number);
     if let Ok(Some(saved)) = read_task_session(state_dir, number) {
         if !saved.worktree.is_empty() {
@@ -114,7 +114,7 @@ pub fn check_task_unlocked(state_dir: &Path, prefix: &str, number: usize) -> Res
 }
 
 /// Acquire the exclusive task operation lock for `(prefix, number)`, formatting
-/// contention with [`task_lock_busy_error`] (matching Go `internal/cli/worktrees.go:374-380`).
+/// contention with `task_lock_busy_error` (matching Go `internal/cli/worktrees.go:374-380`).
 pub fn acquire_task_lock(
     state_dir: &Path,
     prefix: &str,
@@ -365,7 +365,7 @@ pub fn legacy_session(
 /// Resolve Pi's session storage directory matching Go `newSessionDirectory`:
 /// `$PI_CODING_AGENT_DIR/sessions/dev.wincent.tasks` (defaulting to
 /// `$HOME/.pi/agent/sessions/dev.wincent.tasks`), which `nono`'s Pi sandbox allows.
-pub fn pi_sessions_dir(
+fn pi_sessions_dir(
     scope: &Path,
     home: Option<&Path>,
     pi_coding_agent_dir: Option<&Path>,

@@ -2447,6 +2447,127 @@ fn ensure_task_worktree_surfaces_destination_ref_casing_mismatch_and_read_errors
 }
 
 #[test]
+fn ensure_task_worktree_rejects_reserved_topic_destinations() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo_with(&tmp, "DST", Some("main"), true);
+    let env = clean_env(&home);
+
+    // Default `task_branch_prefix` ("task/"): reject topics under `task/` and `task` itself.
+    create_task_record(
+        &repo_dir,
+        &env,
+        "DST",
+        1,
+        "Reserved namespace",
+        Some("task/foo"),
+    );
+    create_task_record(&repo_dir, &env, "DST", 2, "Reserved prefix", Some("task"));
+
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &env).unwrap();
+
+    let task1 = store.read(1).unwrap();
+    let err1 =
+        ensure_task_worktree(&opened, &env, &store, &task1, None, &test_sig_env()).unwrap_err();
+    assert!(
+        err1.contains(r#"DST-1: topic "task/foo" is in the reserved task/ branch namespace"#),
+        "expected reserved task/ namespace error, got: {err1}"
+    );
+    assert!(reference_exact(&opened, "refs/heads/task/foo").is_err());
+    assert!(reference_exact(&opened, "refs/heads/task/dst-1").is_err());
+    assert!(!planned_worktree_parent(&opened).exists());
+
+    // Even when an existing custom worktree path is passed, validation runs at the boundary.
+    let existing_custom = tmp.path().join("existing-custom");
+    fs::create_dir(&existing_custom).unwrap();
+    let err_custom = ensure_task_worktree(
+        &opened,
+        &env,
+        &store,
+        &task1,
+        Some(&existing_custom),
+        &test_sig_env(),
+    )
+    .unwrap_err();
+    assert!(
+        err_custom.contains(r#"DST-1: topic "task/foo" is in the reserved task/ branch namespace"#),
+        "expected reserved task/ namespace error for existing custom worktree, got: {err_custom}"
+    );
+
+    let task2 = store.read(2).unwrap();
+    let err2 =
+        ensure_task_worktree(&opened, &env, &store, &task2, None, &test_sig_env()).unwrap_err();
+    assert!(
+        err2.contains(r#"DST-2: topic "task" conflicts with the reserved task/ branch namespace"#),
+        "expected reserved task prefix conflict error, got: {err2}"
+    );
+    assert!(reference_exact(&opened, "refs/heads/task").is_err());
+    assert!(reference_exact(&opened, "refs/heads/task/dst-2").is_err());
+    assert!(!planned_worktree_parent(&opened).exists());
+
+    // Custom `task_branch_prefix` ("Greg-Hurrell/"): reject matching task branch pattern and bare prefix.
+    let tmp_custom = TempDir::new().unwrap();
+    let (custom_repo, custom_home) = init_custom_slash_prefix_repo(&tmp_custom);
+    let custom_env = clean_env(&custom_home);
+    create_task_record(
+        &custom_repo,
+        &custom_env,
+        "FOO",
+        1,
+        "Reserved custom pattern",
+        Some("greg-hurrell/foo-1"),
+    );
+    create_task_record(
+        &custom_repo,
+        &custom_env,
+        "FOO",
+        2,
+        "Reserved custom prefix",
+        Some("greg-hurrell"),
+    );
+
+    let opened_custom = open_fail_closed(&custom_repo, &custom_env, &OpenHooks::default()).unwrap();
+    let store_custom = TaskStore::open(&opened_custom, &custom_env).unwrap();
+
+    let ctask1 = store_custom.read(1).unwrap();
+    let cerr1 = ensure_task_worktree(
+        &opened_custom,
+        &custom_env,
+        &store_custom,
+        &ctask1,
+        None,
+        &test_sig_env(),
+    )
+    .unwrap_err();
+    assert!(
+        cerr1.contains(
+            r#"FOO-1: topic "greg-hurrell/foo-1" conflicts with reserved task branch pattern under "Greg-Hurrell/""#
+        ),
+        "expected reserved task branch pattern error, got: {cerr1}"
+    );
+    assert!(reference_exact(&opened_custom, "refs/heads/greg-hurrell/foo-1").is_err());
+
+    let ctask2 = store_custom.read(2).unwrap();
+    let cerr2 = ensure_task_worktree(
+        &opened_custom,
+        &custom_env,
+        &store_custom,
+        &ctask2,
+        None,
+        &test_sig_env(),
+    )
+    .unwrap_err();
+    assert!(
+        cerr2.contains(
+            r#"FOO-2: topic "greg-hurrell" conflicts with configured task_branch_prefix "Greg-Hurrell/""#
+        ),
+        "expected configured task_branch_prefix conflict error, got: {cerr2}"
+    );
+    assert!(reference_exact(&opened_custom, "refs/heads/greg-hurrell").is_err());
+    assert!(!planned_worktree_parent(&opened_custom).exists());
+}
+
+#[test]
 fn preflight_worktree_tree_skips_plain_blobs_and_rejects_encoding_safecrlf_and_filters() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");

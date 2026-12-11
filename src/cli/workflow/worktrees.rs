@@ -10,7 +10,7 @@ use crate::inspect::{
     HeadInfo, read_head, reference_exact, references_with_prefix, try_reference_exact,
 };
 use crate::state::{StateLock, repo_state_dir};
-use crate::store::{Task, TaskStore, format_id, parse_number, parse_topic};
+use crate::store::{Task, TaskStore, format_id, parse_number, resolve_task_destination};
 use crate::transactions::{RefTransaction, SignatureEnv, resolve_signatures_from_records};
 use crate::worktrees::{add_attached_worktree, list_worktrees, primary_worktree_path};
 
@@ -20,7 +20,7 @@ pub fn checkout_use_lock_path(state_dir: &Path, id: &str) -> PathBuf {
     state_dir.join(format!("checkout-use-{}.lock", id.to_ascii_lowercase()))
 }
 
-pub fn task_branch_name(task_branch_prefix: &str, id: &str) -> String {
+pub(super) fn task_branch_name(task_branch_prefix: &str, id: &str) -> String {
     format!("refs/heads/{task_branch_prefix}{}", id.to_ascii_lowercase())
 }
 
@@ -44,7 +44,7 @@ pub fn task_branch_number(prefix: &str, task_branch_prefix: &str, branch: &str) 
 /// Check whether `branch` belongs to task `id` (either exact
 /// `refs/heads/<task_branch_prefix><id>` or collision-free
 /// `refs/heads/<task_branch_prefix><id>-<suffix>`).
-pub fn is_task_branch_for_id(task_branch_prefix: &str, branch: &str, id: &str) -> bool {
+fn is_task_branch_for_id(task_branch_prefix: &str, branch: &str, id: &str) -> bool {
     let want = task_branch_name(task_branch_prefix, id);
     branch == want
         || branch
@@ -52,7 +52,7 @@ pub fn is_task_branch_for_id(task_branch_prefix: &str, branch: &str, id: &str) -
             .is_some_and(|rest| rest.starts_with('-'))
 }
 
-pub fn task_worktree_name(id: &str) -> String {
+fn task_worktree_name(id: &str) -> String {
     id.to_ascii_lowercase()
 }
 
@@ -69,7 +69,7 @@ pub fn planned_worktree_parent(opened: &OpenedRepository) -> PathBuf {
 /// Create `.agent-worktrees` with mode `0o755` if absent and verify via
 /// `symlink_metadata` that it is a real directory and not a symlink, matching
 /// Go's `ensureWorktreeParent`.
-pub fn ensure_worktree_parent(parent: &Path) -> Result<PathBuf, String> {
+fn ensure_worktree_parent(parent: &Path) -> Result<PathBuf, String> {
     use std::os::unix::fs::DirBuilderExt;
     let clean: PathBuf = parent.components().collect();
     match fs::DirBuilder::new().mode(0o755).create(&clean) {
@@ -437,7 +437,7 @@ fn list_all_checkouts(
 /// is checked out to a branch for task `number`, matching Go's
 /// `findSelectedCheckout`.
 #[allow(clippy::too_many_arguments)]
-pub fn find_selected_checkout(
+fn find_selected_checkout(
     opened: &OpenedRepository,
     cwd: &Path,
     env: &DiscoveryEnv,
@@ -731,6 +731,7 @@ pub fn ensure_task_worktree(
     custom_worktree: Option<&Path>,
     sig_env: &SignatureEnv,
 ) -> Result<PathBuf, String> {
+    let dest_topic = resolve_task_destination(task, &store.config)?;
     let id = task.id();
     let task_branch_prefix = &store.config.task_branch_prefix;
     let state_dir = repo_state_dir(&opened.common_dir);
@@ -757,7 +758,6 @@ pub fn ensure_task_worktree(
     }
 
     let default_target = &store.config.default_target_branch;
-    let dest_topic = parse_topic(&task.content)?.unwrap_or_else(|| default_target.clone());
     let dest_ref = format!("refs/heads/{dest_topic}");
 
     let saved_branch = saved

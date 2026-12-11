@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
@@ -125,26 +125,21 @@ impl DetachedReadyReporter {
 pub struct DetachedRuntime {
     pub ready: DetachedReadyReporter,
     pub log_file: Option<fs::File>,
-    pub log_path: PathBuf,
-    pub redirect_fd2: bool,
 }
 
 impl DetachedRuntime {
     pub fn switch_log(&mut self, path: &Path) -> Result<(), String> {
         let file = open_regular_truncate(path, 0o600)
             .map_err(|e| format!("open run log {}: {e}", path.display()))?;
-        if self.redirect_fd2 {
-            sys::redirect_stderr_to(&file)
-                .map_err(|e| format!("redirect stderr to {}: {e}", path.display()))?;
-        }
-        self.log_path = path.to_path_buf();
+        sys::redirect_stderr_to(&file)
+            .map_err(|e| format!("redirect stderr to {}: {e}", path.display()))?;
         self.ready.log_path = path.display().to_string();
         self.log_file = Some(file);
         Ok(())
     }
 }
 
-pub fn print_detached_launch(out: &mut dyn Write, p: Presentation, info: &DetachedLaunch) {
+fn print_detached_launch(out: &mut dyn Write, p: Presentation, info: &DetachedLaunch) {
     let _ = writeln!(
         out,
         "{}\nTopic: {}\nCheckout: {}\nSession: {}\nLog: {}\nPID: {}",
@@ -175,8 +170,6 @@ pub fn run_detached_command(
     let mut detached = DetachedRuntime {
         ready: reporter,
         log_file: None,
-        log_path: PathBuf::new(),
-        redirect_fd2: true,
     };
     let state_dir = repo_state_dir(&opened.common_dir);
     if let Err(e) = ensure_state_dir(&state_dir) {
