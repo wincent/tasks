@@ -1,6 +1,6 @@
 # TASKS-464: Harden discovery workdir validation, pre-read .git symlink ownership, and GIT_CONFIG_NOSYSTEM parsing
 
-Status: open
+Status: active
 
 ## Description
 
