@@ -279,17 +279,6 @@ exit 17
 }
 
 #[test]
-fn tasks_run_propagates_nonzero_exit_code() {
-    let env = TestEnv::new("EXC");
-    env.create_task("Exit 42", "body");
-    env.install_mock_pi("#!/bin/sh\nexit 42\n");
-
-    let (code, _, err) = env.run_tasks(&["run", "1"], &[]);
-    assert_eq!(code, 42, "expected exit 42, got {code}: {err}");
-    assert_eq!(env.task_status(1), "blocked");
-}
-
-#[test]
 fn tasks_run_propagates_signal_death_exit_code() {
     let env = TestEnv::new("EXC");
     env.create_task("Signal SIGTERM", "body");

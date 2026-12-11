@@ -7,6 +7,8 @@ use std::io::{Cursor, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -142,6 +144,27 @@ impl ChildGuard {
         }
     }
 
+    pub fn pid(&self) -> libc::pid_t {
+        self.child
+            .as_ref()
+            .expect("ChildGuard child already consumed")
+            .id() as libc::pid_t
+    }
+
+    pub fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.child
+            .as_mut()
+            .expect("ChildGuard child already consumed")
+            .try_wait()
+    }
+
+    pub fn wait(mut self) -> std::io::Result<ExitStatus> {
+        self.child
+            .take()
+            .expect("ChildGuard child already consumed")
+            .wait()
+    }
+
     pub fn wait_with_output(mut self) -> std::io::Result<Output> {
         self.child
             .take()
@@ -248,28 +271,62 @@ pub enum SplitPtyMode {
 ///
 /// Background reader threads drain both stdout and stderr concurrently (using
 /// [`drain_pty_master`] for PTY streams) so the child cannot deadlock on a
-/// full buffer while the caller inspects or signals it.
+/// full buffer while the caller inspects or signals it. Dropping the handle
+/// before calling [`SplitPtyChild::wait`] terminates and reaps the child via
+/// [`ChildGuard`] and joins both reader threads.
 pub struct SplitPtyChild {
-    child: Child,
-    stdout_thread: thread::JoinHandle<String>,
-    stderr_thread: thread::JoinHandle<String>,
+    child: Option<ChildGuard>,
+    stdout_thread: Option<thread::JoinHandle<String>>,
+    stderr_thread: Option<thread::JoinHandle<String>>,
 }
 
 impl SplitPtyChild {
     pub fn pid(&self) -> libc::pid_t {
-        self.child.id() as libc::pid_t
+        self.child
+            .as_ref()
+            .expect("SplitPtyChild child already consumed")
+            .pid()
     }
 
     pub fn wait(mut self) -> (ExitStatus, String, String) {
-        let status = self.child.wait().expect("wait split-pty child");
-        let stdout = self.stdout_thread.join().expect("join stdout thread");
-        let stderr = self.stderr_thread.join().expect("join stderr thread");
+        let status = self
+            .child
+            .take()
+            .expect("SplitPtyChild child already consumed")
+            .wait()
+            .expect("wait split-pty child");
+        let stdout = self
+            .stdout_thread
+            .take()
+            .expect("SplitPtyChild stdout thread already joined")
+            .join()
+            .expect("join stdout thread");
+        let stderr = self
+            .stderr_thread
+            .take()
+            .expect("SplitPtyChild stderr thread already joined")
+            .join()
+            .expect("join stderr thread");
         (status, stdout, stderr)
     }
 
     pub fn wait_code(self) -> (i32, String, String) {
         let (status, stdout, stderr) = self.wait();
         (status.code().unwrap_or(-1), stdout, stderr)
+    }
+}
+
+impl Drop for SplitPtyChild {
+    fn drop(&mut self) {
+        // Terminate and reap the child before joining reader threads so its
+        // PTY slave / pipe write ends close and the drain threads see EOF/EIO.
+        drop(self.child.take());
+        if let Some(handle) = self.stdout_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -327,22 +384,26 @@ pub fn spawn_split_pty(
         }
     };
 
-    let mut child = cmd.spawn().expect("spawn split-pty child");
+    let mut raw_child = cmd.spawn().expect("spawn split-pty child");
     drop(cmd);
+
+    let raw_stdout = raw_child.stdout.take();
+    let raw_stderr = raw_child.stderr.take();
+    let child = ChildGuard::new(raw_child);
 
     let stdout_thread = match stdout_master {
         Some(master) => thread::spawn(move || drain_pty_master(master, normalize)),
-        None => spawn_pipe_reader(child.stdout.take().expect("stdout pipe")),
+        None => spawn_pipe_reader(raw_stdout.expect("stdout pipe")),
     };
     let stderr_thread = match stderr_master {
         Some(master) => thread::spawn(move || drain_pty_master(master, normalize)),
-        None => spawn_pipe_reader(child.stderr.take().expect("stderr pipe")),
+        None => spawn_pipe_reader(raw_stderr.expect("stderr pipe")),
     };
 
     SplitPtyChild {
-        child,
-        stdout_thread,
-        stderr_thread,
+        child: Some(child),
+        stdout_thread: Some(stdout_thread),
+        stderr_thread: Some(stderr_thread),
     }
 }
 
@@ -444,7 +505,7 @@ pub fn run_tasks_pty_combined(
     let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
     let mut cmd = build_pty_tasks_cmd(cwd, home, args, cfg);
     cmd.stdin(slave_in).stdout(slave_out).stderr(slave_err);
-    let mut child = cmd.spawn().expect("spawn tasks in pty");
+    let child = ChildGuard::new(cmd.spawn().expect("spawn tasks in pty"));
     drop(cmd);
 
     let reader = thread::spawn(move || drain_pty_master(master, false));
@@ -452,23 +513,42 @@ pub fn run_tasks_pty_combined(
     (status.code().unwrap_or(-1), reader.join().unwrap())
 }
 
-/// Run `tasks` with all stdio on a PTY, sending `reply` as soon as `expect`
-/// bytes arrive and asserting the prompt appeared before exit.
-pub fn run_tasks_pty_prompt(
-    cwd: &Path,
-    home: &Path,
-    args: &[&str],
-    cfg: PtyRunConfig<'_>,
+fn write_all_nonblocking(file: &mut File, mut data: &[u8], deadline: Instant, desc: &str) {
+    while !data.is_empty() {
+        match file.write(data) {
+            Ok(0) => panic!("write zero bytes to {desc}"),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "timed out writing to {desc}");
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("write to {desc} failed: {e}"),
+        }
+    }
+}
+
+fn run_cmd_pty_prompt(
+    mut cmd: Command,
+    rows: u16,
+    cols: u16,
+    disable_onlcr: bool,
     expect: &[u8],
     reply: &[u8],
+    timeout: Duration,
 ) -> (i32, String) {
-    let (mut master, slave) = open_pty_pair(cfg.rows, cfg.cols, cfg.disable_onlcr);
+    assert!(
+        !expect.is_empty(),
+        "run_cmd_pty_prompt requires non-empty expect bytes"
+    );
+    let (mut master, slave) = open_pty_pair(rows, cols, disable_onlcr);
     let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
-    let mut cmd = build_pty_tasks_cmd(cwd, home, args, cfg);
     cmd.stdin(slave_in).stdout(slave_out).stderr(slave_err);
-    let mut child = cmd.spawn().expect("spawn tasks in pty");
+    let mut child = ChildGuard::new(cmd.spawn().expect("spawn tasks in pty"));
     drop(cmd);
 
+    set_nonblocking(&master);
+    let deadline = Instant::now() + timeout;
     let mut output = Vec::new();
     let mut buf = [0u8; 4096];
     let mut replied = false;
@@ -478,17 +558,39 @@ pub fn run_tasks_pty_prompt(
             Ok(n) => {
                 output.extend_from_slice(&buf[..n]);
                 if !replied && output.windows(expect.len()).any(|w| w == expect) {
-                    master.write_all(reply).expect("write PTY reply");
-                    master.flush().expect("flush PTY reply");
+                    write_all_nonblocking(&mut master, reply, deadline, "PTY reply");
                     replied = true;
                 }
             }
             Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    let out_str = String::from_utf8_lossy(&output);
+                    panic!(
+                        "timed out after {timeout:?} waiting for PTY prompt/exit (replied={replied}); output={out_str:?}"
+                    );
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("read PTY master failed: {e}"),
         }
     }
-    let status = child.wait().expect("wait PTY child");
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let out_str = String::from_utf8_lossy(&output);
+                    panic!(
+                        "timed out after {timeout:?} waiting for PTY prompt child to exit (replied={replied}); output={out_str:?}"
+                    );
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("try_wait PTY prompt child failed: {e}"),
+        }
+    };
     let out_str = String::from_utf8_lossy(&output).into_owned();
     assert!(
         replied,
@@ -497,8 +599,274 @@ pub fn run_tasks_pty_prompt(
     (status.code().unwrap_or(1), out_str)
 }
 
+/// Run `tasks` with all stdio on a PTY, sending `reply` as soon as `expect`
+/// bytes arrive and asserting the prompt appeared before exit under a bounded
+/// non-blocking timeout.
+pub fn run_tasks_pty_prompt(
+    cwd: &Path,
+    home: &Path,
+    args: &[&str],
+    cfg: PtyRunConfig<'_>,
+    expect: &[u8],
+    reply: &[u8],
+) -> (i32, String) {
+    let cmd = build_pty_tasks_cmd(cwd, home, args, cfg);
+    run_cmd_pty_prompt(
+        cmd,
+        cfg.rows,
+        cfg.cols,
+        cfg.disable_onlcr,
+        expect,
+        reply,
+        Duration::from_secs(10),
+    )
+}
+
+/// Stdio attachment layout for [`run_cmd_pty_until`].
+#[derive(Clone, Copy, Debug)]
+pub enum PtyStdioMode {
+    /// Attach stdin, stdout, and stderr to the same PTY slave.
+    Combined,
+    /// Attach stdin and stdout to the PTY slave and capture stderr via a pipe.
+    StdinStdoutPipedStderr,
+}
+
+/// Configuration for [`run_cmd_pty_until`].
+#[derive(Clone, Copy, Debug)]
+pub struct PtyUntilOptions {
+    pub rows: u16,
+    pub cols: u16,
+    pub disable_onlcr: bool,
+    pub stdio: PtyStdioMode,
+    pub timeout: Duration,
+}
+
+/// Captured output and exit status from [`run_cmd_pty_until`].
+#[derive(Debug)]
+pub struct PtyRunOutput {
+    pub status: ExitStatus,
+    pub pty_output: String,
+    pub stderr: String,
+}
+
+struct PtyUntilGuard {
+    child: Option<ChildGuard>,
+    stop: Arc<AtomicBool>,
+    reader: Option<thread::JoinHandle<Vec<u8>>>,
+    stderr_reader: Option<thread::JoinHandle<String>>,
+}
+
+impl PtyUntilGuard {
+    fn child_mut(&mut self) -> &mut ChildGuard {
+        self.child.as_mut().expect("PTY child already consumed")
+    }
+
+    fn pid(&self) -> libc::pid_t {
+        self.child
+            .as_ref()
+            .expect("PTY child already consumed")
+            .pid()
+    }
+
+    fn abort_and_collect(&mut self) -> (Option<ExitStatus>, String, String) {
+        let status = self
+            .child
+            .as_mut()
+            .and_then(|c| c.try_wait().ok().flatten());
+        drop(self.child.take());
+        self.stop.store(true, Ordering::Release);
+        let pty_bytes = self
+            .reader
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr = self
+            .stderr_reader
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        (
+            status,
+            String::from_utf8_lossy(&pty_bytes).into_owned(),
+            stderr,
+        )
+    }
+}
+
+impl Drop for PtyUntilGuard {
+    fn drop(&mut self) {
+        drop(self.child.take());
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_reader.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Spawn `cmd` attached to a PTY, wait up to `opts.timeout` for `sentinel`
+/// bytes under non-blocking I/O, run `on_sentinel(child_pid)` (e.g. to send
+/// `SIGINT` or inspect worker state first), and drain the PTY master to
+/// EOF/`EIO` (retrying `EINTR`) after the child exits.
+///
+/// The child is guarded by [`ChildGuard`] so any timeout or panic inside
+/// `on_sentinel` terminates and reaps the child and joins background reader
+/// threads cleanly.
+pub fn run_cmd_pty_until(
+    mut cmd: Command,
+    opts: PtyUntilOptions,
+    sentinel: &[u8],
+    on_sentinel: impl FnOnce(libc::pid_t),
+) -> PtyRunOutput {
+    assert!(
+        !sentinel.is_empty(),
+        "run_cmd_pty_until requires a non-empty sentinel"
+    );
+    let (mut master, slave) = open_pty_pair(opts.rows, opts.cols, opts.disable_onlcr);
+    match opts.stdio {
+        PtyStdioMode::Combined => {
+            let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
+            cmd.stdin(slave_in).stdout(slave_out).stderr(slave_err);
+        }
+        PtyStdioMode::StdinStdoutPipedStderr => {
+            let slave_out = slave.try_clone().expect("clone pty slave for stdout");
+            cmd.stdin(Stdio::from(slave))
+                .stdout(Stdio::from(slave_out))
+                .stderr(Stdio::piped());
+        }
+    }
+
+    let mut raw_child = cmd.spawn().expect("spawn PTY child");
+    drop(cmd);
+    let stderr_reader = raw_child.stderr.take().map(spawn_pipe_reader);
+    let child = ChildGuard::new(raw_child);
+
+    set_nonblocking(&master);
+    let (sentinel_tx, sentinel_rx) = mpsc::sync_channel::<()>(1);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_reader = Arc::clone(&stop);
+    let sentinel_bytes = sentinel.to_vec();
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut saw_sentinel = false;
+        loop {
+            match master.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if !saw_sentinel
+                        && buf
+                            .windows(sentinel_bytes.len())
+                            .any(|w| w == sentinel_bytes.as_slice())
+                    {
+                        saw_sentinel = true;
+                        let _ = sentinel_tx.send(());
+                    }
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stop_reader.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("read PTY master failed: {e}"),
+            }
+        }
+        buf
+    });
+
+    let mut state = PtyUntilGuard {
+        child: Some(child),
+        stop,
+        reader: Some(reader),
+        stderr_reader,
+    };
+
+    match sentinel_rx.recv_timeout(opts.timeout) {
+        Ok(()) => {}
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let (_, pty_out, stderr) = state.abort_and_collect();
+            panic!(
+                "timed out after {:?} waiting for PTY sentinel {:?}; pty_output={pty_out:?}, stderr={stderr:?}",
+                opts.timeout,
+                String::from_utf8_lossy(sentinel),
+            );
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let exit_deadline = Instant::now() + opts.timeout;
+            let mut status = None;
+            while Instant::now() < exit_deadline {
+                if let Ok(Some(s)) = state.child_mut().try_wait() {
+                    status = Some(s);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let (fallback_status, pty_out, stderr) = state.abort_and_collect();
+            let status = status.or(fallback_status);
+            panic!(
+                "PTY child exited ({status:?}) before emitting sentinel {:?}; pty_output={pty_out:?}, stderr={stderr:?}",
+                String::from_utf8_lossy(sentinel),
+            );
+        }
+    }
+
+    let pid = state.pid();
+    on_sentinel(pid);
+
+    let exit_deadline = Instant::now() + opts.timeout;
+    let status = loop {
+        match state.child_mut().try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= exit_deadline {
+                    let (_, pty_out, stderr) = state.abort_and_collect();
+                    panic!(
+                        "timed out after {:?} waiting for PTY child to exit after sentinel {:?}; pty_output={pty_out:?}, stderr={stderr:?}",
+                        opts.timeout,
+                        String::from_utf8_lossy(sentinel),
+                    );
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let (_, pty_out, stderr) = state.abort_and_collect();
+                panic!(
+                    "try_wait failed for PTY child after sentinel {:?}: {e}; pty_output={pty_out:?}, stderr={stderr:?}",
+                    String::from_utf8_lossy(sentinel),
+                );
+            }
+        }
+    };
+
+    // Child is already reaped; disarm ChildGuard and drain streams to EOF/EIO.
+    drop(state.child.take());
+    let pty_bytes = state
+        .reader
+        .take()
+        .expect("PTY reader thread already joined")
+        .join()
+        .expect("join PTY reader thread");
+    let stderr = state
+        .stderr_reader
+        .take()
+        .map(|h| h.join().expect("join PTY stderr thread"))
+        .unwrap_or_default();
+
+    PtyRunOutput {
+        status,
+        pty_output: String::from_utf8_lossy(&pty_bytes).into_owned(),
+        stderr,
+    }
+}
+
 /// Run `tasks` with all stdio on a PTY until `sentinel` appears in output,
-/// then send `SIGINT` (or `SIGKILL` after 5s) and return captured output.
+/// then send `SIGINT` and drain remaining output until exit.
 pub fn run_tasks_pty_until(
     cwd: &Path,
     home: &Path,
@@ -506,45 +874,22 @@ pub fn run_tasks_pty_until(
     cfg: PtyRunConfig<'_>,
     sentinel: &str,
 ) -> String {
-    let (mut master, slave) = open_pty_pair(cfg.rows, cfg.cols, cfg.disable_onlcr);
-    let (slave_in, slave_out, slave_err) = pty_stdio_all(slave);
-    let mut cmd = build_pty_tasks_cmd(cwd, home, args, cfg);
-    cmd.stdin(slave_in).stdout(slave_out).stderr(slave_err);
-    let mut child = cmd.spawn().expect("spawn tasks in pty");
-    drop(cmd);
-
-    let child_pid = child.id() as libc::pid_t;
-    let sentinel = sentinel.to_owned();
-    let reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let deadline = Instant::now() + Duration::from_secs(5);
-        set_nonblocking(&master);
-        loop {
-            match master.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    buf.extend_from_slice(&chunk[..n]);
-                    if String::from_utf8_lossy(&buf).contains(&sentinel) {
-                        let _ = send_signal(child_pid, libc::SIGINT);
-                        break;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if Instant::now() >= deadline {
-                        let _ = send_signal(child_pid, libc::SIGKILL);
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(20));
-                }
-                Err(_) => break,
-            }
-        }
-        buf
-    });
-    let _ = child.wait();
-    let bytes = reader.join().unwrap();
-    String::from_utf8_lossy(&bytes).into_owned()
+    let cmd = build_pty_tasks_cmd(cwd, home, args, cfg);
+    run_cmd_pty_until(
+        cmd,
+        PtyUntilOptions {
+            rows: cfg.rows,
+            cols: cfg.cols,
+            disable_onlcr: cfg.disable_onlcr,
+            stdio: PtyStdioMode::Combined,
+            timeout: Duration::from_secs(5),
+        },
+        sentinel.as_bytes(),
+        |pid| {
+            let _ = send_signal(pid, libc::SIGINT);
+        },
+    )
+    .pty_output
 }
 
 /// Run `tasks` with stdin null, stdout attached to a PTY, and stderr piped,
@@ -1556,6 +1901,206 @@ mod tests {
         assert!(
             !crate::common::pid_alive(pid_kill),
             "ChildGuard drop must escalate to SIGKILL and reap child {pid_kill}"
+        );
+    }
+
+    #[test]
+    fn child_guard_try_wait_observes_running_then_reaped_exit() {
+        let mut guard = ChildGuard::new(
+            Command::new("/bin/sh")
+                .args(["-c", "exec sleep 30"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn sleep"),
+        );
+        assert!(
+            guard.try_wait().unwrap().is_none(),
+            "running child should report None"
+        );
+        let pid = guard.pid();
+        send_signal(pid, libc::SIGTERM).expect("send SIGTERM");
+        let mut status = None;
+        wait_until(
+            Duration::from_secs(5),
+            "ChildGuard::try_wait exit status",
+            || {
+                status = guard.try_wait().unwrap();
+                status.is_some()
+            },
+        );
+        assert!(status.is_some());
+        drop(guard);
+        assert!(
+            !crate::common::pid_alive(pid),
+            "reaped child {pid} must no longer be alive"
+        );
+    }
+
+    #[test]
+    fn split_pty_child_drop_terminates_reaps_child_and_joins_readers() {
+        let pid = {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "printf 'hello\\n'; exec sleep 30"]);
+            let child = spawn_split_pty(cmd, SplitPtyMode::Stdout, 24, 80, true);
+            child.pid()
+        };
+        assert!(
+            !crate::common::pid_alive(pid),
+            "dropping SplitPtyChild must terminate and reap child {pid}"
+        );
+    }
+
+    #[test]
+    fn run_cmd_pty_prompt_replies_and_times_out_stalled_child() {
+        // 1. Happy path: prompt matches, reply is written, child echoes it and exits 0.
+        let mut ok_cmd = Command::new("/bin/sh");
+        ok_cmd.args([
+            "-c",
+            "printf 'Confirm? '; IFS= read -r ans; printf 'GOT:%s\\n' \"$ans\"",
+        ]);
+        let (code, out) = run_cmd_pty_prompt(
+            ok_cmd,
+            24,
+            80,
+            true,
+            b"Confirm? ",
+            b"yes\n",
+            Duration::from_secs(5),
+        );
+        assert_eq!(code, 0, "out={out:?}");
+        assert!(out.contains("GOT:yes"), "out={out:?}");
+
+        // 2. Stalled child times out under non-blocking read and is reaped by ChildGuard.
+        let tmp = TempDir::new().unwrap();
+        let pid_file = tmp.path().join("stalled.pid");
+        let pid_tmp = tmp.path().join("stalled.pid.tmp");
+        let mut stall_cmd = Command::new("/bin/sh");
+        stall_cmd.args([
+            "-c",
+            "printf '%s\\n' \"$$\" > \"$1\" && mv \"$1\" \"$2\"; printf 'waiting'; exec sleep 30",
+            "sh",
+            pid_tmp.to_str().unwrap(),
+            pid_file.to_str().unwrap(),
+        ]);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_cmd_pty_prompt(
+                stall_cmd,
+                24,
+                80,
+                true,
+                b"NEVER_EMITTED",
+                b"yes\n",
+                Duration::from_millis(120),
+            )
+        }));
+        assert!(
+            res.is_err(),
+            "expected timeout panic from run_cmd_pty_prompt"
+        );
+        if let Ok(raw) = fs::read_to_string(&pid_file) {
+            if let Ok(pid) = raw.trim().parse::<libc::pid_t>() {
+                assert!(
+                    !crate::common::pid_alive(pid),
+                    "timed-out PTY prompt child {pid} must be reaped"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn run_cmd_pty_until_drains_after_signal_and_cleans_up_on_timeout_or_hook_panic() {
+        // 1. Drain-after-signal with separate piped stderr captures output emitted after SIGINT.
+        let mut drain_cmd = Command::new("/bin/sh");
+        drain_cmd.args([
+            "-c",
+            "trap 'printf \"AFTER_INT\\n\"; exit 0' INT; printf 'ERR_NOTE\\n' >&2; printf 'READY\\n'; while :; do sleep 0.05; done",
+        ]);
+        let out = run_cmd_pty_until(
+            drain_cmd,
+            PtyUntilOptions {
+                rows: 24,
+                cols: 80,
+                disable_onlcr: true,
+                stdio: PtyStdioMode::StdinStdoutPipedStderr,
+                timeout: Duration::from_secs(5),
+            },
+            b"READY\n",
+            |pid| {
+                send_signal(pid, libc::SIGINT).expect("send SIGINT");
+            },
+        );
+        assert!(out.status.success(), "status={:?}", out.status);
+        assert!(
+            out.pty_output.contains("READY\n") && out.pty_output.contains("AFTER_INT\n"),
+            "expected post-signal output to drain: {:?}",
+            out.pty_output
+        );
+        assert_eq!(out.stderr, "ERR_NOTE\n");
+
+        // 2. Stalled child that never emits sentinel times out and is reaped.
+        let tmp = TempDir::new().unwrap();
+        let pid_file = tmp.path().join("until-stalled.pid");
+        let pid_tmp = tmp.path().join("until-stalled.pid.tmp");
+        let mut stall_cmd = Command::new("/bin/sh");
+        stall_cmd.args([
+            "-c",
+            "printf '%s\\n' \"$$\" > \"$1\" && mv \"$1\" \"$2\"; exec sleep 30",
+            "sh",
+            pid_tmp.to_str().unwrap(),
+            pid_file.to_str().unwrap(),
+        ]);
+        let timeout_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_cmd_pty_until(
+                stall_cmd,
+                PtyUntilOptions {
+                    rows: 24,
+                    cols: 80,
+                    disable_onlcr: true,
+                    stdio: PtyStdioMode::Combined,
+                    timeout: Duration::from_millis(120),
+                },
+                b"NEVER_SENT",
+                |_| {},
+            )
+        }));
+        assert!(timeout_res.is_err(), "expected timeout panic");
+        if let Ok(raw) = fs::read_to_string(&pid_file) {
+            if let Ok(pid) = raw.trim().parse::<libc::pid_t>() {
+                assert!(
+                    !crate::common::pid_alive(pid),
+                    "timed-out PTY until child {pid} must be reaped"
+                );
+            }
+        }
+
+        // 3. Panic inside on_sentinel still terminates and reaps the child.
+        let mut captured_pid = 0;
+        let mut panic_cmd = Command::new("/bin/sh");
+        panic_cmd.args(["-c", "printf 'GO\\n'; exec sleep 30"]);
+        let hook_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_cmd_pty_until(
+                panic_cmd,
+                PtyUntilOptions {
+                    rows: 24,
+                    cols: 80,
+                    disable_onlcr: true,
+                    stdio: PtyStdioMode::Combined,
+                    timeout: Duration::from_secs(5),
+                },
+                b"GO\n",
+                |pid| {
+                    captured_pid = pid;
+                    panic!("simulated hook failure");
+                },
+            )
+        }));
+        assert!(hook_res.is_err(), "expected hook panic to propagate");
+        assert!(captured_pid > 0);
+        assert!(
+            !crate::common::pid_alive(captured_pid),
+            "hook panic must still reap child {captured_pid}"
         );
     }
 }

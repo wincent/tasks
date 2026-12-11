@@ -814,17 +814,17 @@ mod tests {
         ]);
         // Spawns child with `FD_CLOEXEC` cleared on `lent` and drops parent's
         // lent duplicate immediately.
+        let mut guard = crate::test_common::PidGuard::new();
         let mut child = crate::test_common::spawn_with_inherited_fd(cmd, lent).unwrap();
+        guard.push(child.id() as libc::pid_t);
         // Drop parent's StateLock immediately as well.
         drop(lock);
 
-        for _ in 0..200 {
-            if ready.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(ready.exists(), "child never started");
+        crate::test_common::wait_until(
+            Duration::from_secs(5),
+            "child holding lent lock to start",
+            || ready.exists(),
+        );
         assert!(
             matches!(StateLock::try_exclusive(&lock_path), Err(LockError::Busy)),
             "lock must remain busy in child after parent dropped lock"
@@ -833,6 +833,7 @@ mod tests {
 
         fs::write(&gate, b"go").unwrap();
         let status = child.wait().unwrap();
+        drop(guard);
         assert!(status.success());
 
         wait_until_unlocked(
