@@ -1,6 +1,6 @@
 # TASKS-500: Run create_tasks_commit commit signers in common_dir or tasks worktree context
 
-Status: active
+Status: merged
 
 ## Description
 
