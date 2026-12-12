@@ -339,34 +339,42 @@ fn open_worktree_root_dir(root: &Path) -> Result<OwnedFd, String> {
     Ok(OwnedFd::from(file))
 }
 
+enum CreatedParentTracker<'a> {
+    None,
+    Paths {
+        cur_path: PathBuf,
+        out: &'a mut Vec<PathBuf>,
+    },
+    Fds(&'a mut Vec<OwnedFd>),
+}
+
 fn open_or_create_parent_dir(
     root: &Path,
     parents: &[&[u8]],
     create_missing: bool,
     full_label: &[u8],
 ) -> Result<Option<OwnedFd>, String> {
-    open_or_create_parent_dir_tracking(root, parents, create_missing, full_label, None)
+    open_or_create_parent_dir_with_tracker(
+        root,
+        parents,
+        create_missing,
+        full_label,
+        CreatedParentTracker::None,
+    )
 }
 
-fn open_or_create_parent_dir_tracking(
+fn open_or_create_parent_dir_with_tracker(
     root: &Path,
     parents: &[&[u8]],
     create_missing: bool,
     full_label: &[u8],
-    mut created_parents: Option<&mut Vec<PathBuf>>,
+    mut tracker: CreatedParentTracker<'_>,
 ) -> Result<Option<OwnedFd>, String> {
     let mut dir = open_worktree_root_dir(root)?;
-    let mut cur_path = created_parents.as_ref().map(|_| root.to_path_buf());
     for &comp in parents {
         let c_comp = to_c_path(comp)?;
-        match sys::openat_dir_nofollow(&dir, &c_comp) {
-            Ok(next) => {
-                dir = next;
-                if let Some(ref mut p) = cur_path {
-                    p.push(OsStr::from_bytes(comp));
-                }
-                continue;
-            }
+        let (next, created) = match sys::openat_dir_nofollow(&dir, &c_comp) {
+            Ok(next) => (next, false),
             Err(err) => {
                 let raw = err.raw_os_error().unwrap_or(0);
                 if err.kind() == io::ErrorKind::NotFound {
@@ -383,34 +391,41 @@ fn open_or_create_parent_dir_tracking(
                             ));
                         }
                     };
-                    if created {
-                        if let (Some(out), Some(p)) = (created_parents.as_deref_mut(), &cur_path) {
-                            out.push(p.clone());
-                        }
-                    }
-                    dir = sys::openat_dir_nofollow(&dir, &c_comp).map_err(|retry_err| {
+                    let next = sys::openat_dir_nofollow(&dir, &c_comp).map_err(|retry_err| {
                         format!(
                             "refusing symlinked or non-directory parent for '{}': {retry_err}",
                             String::from_utf8_lossy(full_label)
                         )
                     })?;
-                    if let Some(ref mut p) = cur_path {
-                        p.push(OsStr::from_bytes(comp));
-                    }
-                    continue;
-                }
-                if raw == libc::ELOOP || raw == libc::ENOTDIR {
+                    (next, created)
+                } else if raw == libc::ELOOP || raw == libc::ENOTDIR {
                     return Err(format!(
                         "refusing symlinked or non-directory parent for '{}': {err}",
                         String::from_utf8_lossy(full_label)
                     ));
+                } else {
+                    return Err(format!(
+                        "open parent directory for '{}': {err}",
+                        String::from_utf8_lossy(full_label)
+                    ));
                 }
-                return Err(format!(
-                    "open parent directory for '{}': {err}",
-                    String::from_utf8_lossy(full_label)
-                ));
+            }
+        };
+        match &mut tracker {
+            CreatedParentTracker::None => {}
+            CreatedParentTracker::Paths { cur_path, out } => {
+                if created {
+                    out.push(cur_path.clone());
+                }
+                cur_path.push(OsStr::from_bytes(comp));
+            }
+            CreatedParentTracker::Fds(out) => {
+                if created {
+                    out.push(dir);
+                }
             }
         }
+        dir = next;
     }
     Ok(Some(dir))
 }
@@ -533,18 +548,17 @@ fn write_worktree_file_inner(
     let parts = validate_worktree_rel_path(rela_path)?;
     let (&leaf, parents) = parts.split_last().unwrap();
     let mut created_parents = Vec::new();
-    let parent_fd = open_or_create_parent_dir_tracking(
-        root,
-        parents,
-        true,
-        rela_path,
-        if sync_file {
-            Some(&mut created_parents)
-        } else {
-            None
-        },
-    )?
-    .ok_or_else(|| "missing parent directory".to_string())?;
+    let tracker = if sync_file {
+        CreatedParentTracker::Paths {
+            cur_path: root.to_path_buf(),
+            out: &mut created_parents,
+        }
+    } else {
+        CreatedParentTracker::None
+    };
+    let parent_fd =
+        open_or_create_parent_dir_with_tracker(root, parents, true, rela_path, tracker)?
+            .ok_or_else(|| "missing parent directory".to_string())?;
     let c_leaf = to_c_path(leaf)?;
     if replace {
         remove_entry_at(&parent_fd, &c_leaf)
@@ -585,61 +599,6 @@ fn write_worktree_file_inner(
     touched_dirs.push(leaf_parent);
     touched_dirs.extend(created_parents.into_iter().rev());
     Ok((meta, touched_dirs))
-}
-
-fn open_or_create_parent_dir_with_created_fds(
-    root: &Path,
-    parents: &[&[u8]],
-    full_label: &[u8],
-) -> Result<(OwnedFd, Vec<OwnedFd>), String> {
-    let mut dir = open_worktree_root_dir(root)?;
-    let mut created_parents = Vec::new();
-    for &comp in parents {
-        let c_comp = to_c_path(comp)?;
-        match sys::openat_dir_nofollow(&dir, &c_comp) {
-            Ok(next) => {
-                dir = next;
-                continue;
-            }
-            Err(err) => {
-                let raw = err.raw_os_error().unwrap_or(0);
-                if err.kind() == io::ErrorKind::NotFound {
-                    let created = match sys::mkdirat(&dir, &c_comp, 0o777) {
-                        Ok(()) => true,
-                        Err(mk_err) if mk_err.kind() == io::ErrorKind::AlreadyExists => false,
-                        Err(mk_err) => {
-                            return Err(format!(
-                                "create parent directory for '{}': {mk_err}",
-                                String::from_utf8_lossy(full_label)
-                            ));
-                        }
-                    };
-                    let next = sys::openat_dir_nofollow(&dir, &c_comp).map_err(|retry_err| {
-                        format!(
-                            "refusing symlinked or non-directory parent for '{}': {retry_err}",
-                            String::from_utf8_lossy(full_label)
-                        )
-                    })?;
-                    if created {
-                        created_parents.push(dir);
-                    }
-                    dir = next;
-                    continue;
-                }
-                if raw == libc::ELOOP || raw == libc::ENOTDIR {
-                    return Err(format!(
-                        "refusing symlinked or non-directory parent for '{}': {err}",
-                        String::from_utf8_lossy(full_label)
-                    ));
-                }
-                return Err(format!(
-                    "open parent directory for '{}': {err}",
-                    String::from_utf8_lossy(full_label)
-                ));
-            }
-        }
-    }
-    Ok((dir, created_parents))
 }
 
 fn create_temp_file_at(
@@ -711,8 +670,15 @@ pub fn atomic_replace_worktree_file(
 ) -> Result<(), String> {
     let parts = validate_worktree_rel_path(rela_path)?;
     let (&leaf, parents) = parts.split_last().unwrap();
-    let (parent_fd, created_parent_fds) =
-        open_or_create_parent_dir_with_created_fds(root, parents, rela_path)?;
+    let mut created_parent_fds = Vec::new();
+    let parent_fd = open_or_create_parent_dir_with_tracker(
+        root,
+        parents,
+        true,
+        rela_path,
+        CreatedParentTracker::Fds(&mut created_parent_fds),
+    )?
+    .ok_or_else(|| "missing parent directory".to_string())?;
     let c_leaf = to_c_path(leaf)?;
     let label = format!("'{}'", String::from_utf8_lossy(rela_path));
     let c_tmp = create_temp_file_at(&parent_fd, ".task-", data, perm_mode, &label)?;
