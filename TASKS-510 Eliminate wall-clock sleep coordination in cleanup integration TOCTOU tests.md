@@ -1,6 +1,6 @@
 # TASKS-510: Eliminate wall-clock sleep coordination in cleanup integration TOCTOU tests
 
-Status: active
+Status: merged
 
 ## Description
 
