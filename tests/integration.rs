@@ -18,6 +18,8 @@ mod cli;
 mod command_editor;
 #[path = "integration/custom_branch_prefix.rs"]
 mod custom_branch_prefix;
+#[path = "integration/detached_ready_fd.rs"]
+mod detached_ready_fd;
 #[path = "integration/discovery.rs"]
 mod discovery;
 #[path = "integration/inspect.rs"]

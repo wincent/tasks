@@ -1,12 +1,12 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use crate::common::{ProcessGroupGuard, pid_alive};
 use crate::fixtures::{
-    BareRepoWorktreesLayout, ChildGuard, TestEnv, clean_env, parse_bg_pid, parse_bg_pids,
-    prepend_path, run_git, tasks_cmd, wait_until, write_executable,
+    ChildGuard, TestEnv, clean_env, mock_pi_session_script, parse_bg_pid, parse_bg_pids, run_git,
+    wait_until,
 };
 
 use tasks::cli::workflow::{
@@ -38,26 +38,14 @@ fn install_foreground_mock_pi(env: &TestEnv, capture_dir: Option<&Path>) {
         None => String::new(),
     };
 
-    env.install_mock_pi(&format!(
-        r#"#!/bin/sh
-set -e
-{capture_snippet}session=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --session) session="$2"; shift 2 ;;
-    --) shift; break ;;
-    *) shift ;;
-  esac
-done
-wt=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$session")
-cd "$wt"
+    env.install_mock_pi_with_session(&format!(
+        r#"{capture_snippet}cd "$wt"
 printf 'work for %s\n' "${{TASKS_NUMBER}}" > "task-${{TASKS_NUMBER}}.txt"
 git add "task-${{TASKS_NUMBER}}.txt"
 git commit -q -m "feat: task ${{TASKS_NUMBER}}"
 echo '{{"type":"tool_execution_start","toolName":"bash"}}'
 echo '{{"type":"tool_execution_end","toolName":"bash","isError":true}}'
-echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Summary for task '"${{TASKS_NUMBER}}"'"}}]}}}}'
-"#
+echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Summary for task '"${{TASKS_NUMBER}}"'"}}]}}}}'"#
     ));
 }
 
@@ -216,113 +204,54 @@ exit 0
 
 #[test]
 fn tasks_run_blocks_on_dirty_worktree_and_records_status_reason() {
-    assert_run_blocked_with_status_reason(
-        "Dirty worktree",
-        r#"#!/bin/sh
-set -e
-session=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --session) session="$2"; shift 2 ;;
-    --) shift; break ;;
-    *) shift ;;
-  esac
-done
-wt=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$session")
-printf 'uncommitted\n' > "$wt/dirty.txt"
+    let script = mock_pi_session_script(
+        r#"printf 'uncommitted\n' > "$wt/dirty.txt"
 echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Left dirty."}]}}'
-exit 0
-"#,
-        1,
-        "worktree is dirty:",
+exit 0"#,
     );
+    assert_run_blocked_with_status_reason("Dirty worktree", &script, 1, "worktree is dirty:");
 }
 
 #[test]
 fn tasks_run_blocks_on_branch_switch_and_records_status_reason() {
-    assert_run_blocked_with_status_reason(
-        "Branch switch",
-        r#"#!/bin/sh
-set -e
-session=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --session) session="$2"; shift 2 ;;
-    --) shift; break ;;
-    *) shift ;;
-  esac
-done
-wt=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$session")
-git -C "$wt" checkout -q -b stray-branch
+    let script = mock_pi_session_script(
+        r#"git -C "$wt" checkout -q -b stray-branch
 echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Switched branch."}]}}'
-exit 0
-"#,
-        1,
-        "changed the task branch",
+exit 0"#,
     );
+    assert_run_blocked_with_status_reason("Branch switch", &script, 1, "changed the task branch");
 }
 
-/// Covers interactive `tasks pi`:
-/// - never passes `--mode json`; passes `--session`, resolved `--model`, `-- <prompt>`
-/// - commit transitions task to `done` without merging into `main`
-/// - subsequent `tasks pi` resumes the exact same session file and session ID
-/// - clean exit without commits on an `open` task marks it `blocked` (unlike `tasks run`)
-/// - non-zero exit marks task `blocked`
-/// - never emits OSC 7501 even on a TTY inside tmux.
 #[test]
-fn tasks_pi_interactive_commit_resume_no_commit_nonzero_and_no_osc7501() {
+fn tasks_pi_interactive_commit_marks_done_resumes_session_and_omits_osc7501() {
     let env = TestEnv::new("PI");
     env.write_user_config(
         "models:\n  aliases:\n    smart: provider/opus:high\nterminal:\n  status: true\n",
     );
     env.create_task("Interactive commit", "body 1");
-    env.create_task("Interactive no commit", "body 2");
-    env.create_task("Interactive fail", "body 3");
 
     let cap_dir = env.tmp.path().join("pi-cap");
     fs::create_dir(&cap_dir).unwrap();
-    env.install_mock_pi(&format!(
-        r#"#!/bin/sh
-set -e
-log="{cap}/pi-${{TASKS_NUMBER}}-${{PI_CALL:-1}}.txt"
+    env.install_mock_pi_with_session(&format!(
+        r#"log="{cap}/pi-${{PI_CALL:-1}}.txt"
 {{
   printf 'TASKS_ID=%s\n' "${{TASKS_ID:-}}"
   printf 'TASKS_NUMBER=%s\n' "${{TASKS_NUMBER:-}}"
   for a in "$@"; do
     printf 'ARG=%s\n' "$a"
   done
+  printf 'SESSION=%s\n' "$session"
 }} > "$log"
-session=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --session) session="$2"; shift 2 ;;
-    --) shift; break ;;
-    *) shift ;;
-  esac
-done
-printf 'SESSION=%s\n' "$session" >> "$log"
-wt=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$session")
-case "${{TASKS_NUMBER}}" in
-  1)
-    if [ "${{PI_CALL:-1}}" = "1" ]; then
-      printf 'interactive work\n' > "$wt/pi-1.txt"
-      git -C "$wt" add pi-1.txt
-      git -C "$wt" commit -q -m "feat: interactive pi 1"
-    fi
-    exit 0
-    ;;
-  2)
-    exit 0
-    ;;
-  3)
-    exit 4
-    ;;
-esac
-"#,
+if [ "${{PI_CALL:-1}}" = "1" ]; then
+  printf 'interactive work\n' > "$wt/pi-1.txt"
+  git -C "$wt" add pi-1.txt
+  git -C "$wt" commit -q -m "feat: interactive pi 1"
+fi
+exit 0"#,
         cap = cap_dir.display()
     ));
 
-    // 1. `tasks pi 1` commits -> marks `done` (does NOT merge into `main`) and emits no OSC 7501.
+    // Committing marks `done` (does NOT merge into `main`) and emits no OSC 7501.
     let (code, pty_out) = env.run_tasks_in_pty(
         &[
             "pi",
@@ -349,7 +278,7 @@ esac
         "interactive `tasks pi` must not auto-merge into main"
     );
 
-    let cap1 = fs::read_to_string(cap_dir.join("pi-1-1.txt")).unwrap();
+    let cap1 = fs::read_to_string(cap_dir.join("pi-1.txt")).unwrap();
     assert!(!cap1.contains("ARG=--mode\n"), "pi passed --mode:\n{cap1}");
     assert!(
         cap1.contains("ARG=--model\nARG=provider/opus:high\n"),
@@ -362,7 +291,7 @@ esac
         .unwrap()
         .to_string();
 
-    // 2. Resuming `tasks pi 1` on `done` task reuses the exact same session file and stays `done`.
+    // Resuming `tasks pi 1` on a `done` task reuses the exact same session file and stays `done`.
     let (code, pty_out2) = env.run_tasks_in_pty(&["pi", "1"], &[("PI_CALL", "2")]);
     assert_eq!(code, 0, "resume tasks pi 1 failed:\n{pty_out2}");
     assert!(
@@ -370,30 +299,39 @@ esac
         "unexpected resume output:\n{pty_out2:?}"
     );
     assert_eq!(env.task_status(1), "done");
-    let cap1_resume = fs::read_to_string(cap_dir.join("pi-1-2.txt")).unwrap();
+    let cap1_resume = fs::read_to_string(cap_dir.join("pi-2.txt")).unwrap();
     let session_2 = cap1_resume
         .lines()
         .find_map(|l| l.strip_prefix("SESSION="))
         .unwrap();
     assert_eq!(session_2, session_1, "resume must reuse session file");
+}
 
-    // 3. `tasks pi 2` exiting cleanly without commits on an `open` task marks it `blocked`.
-    let (code, pty_out3) = env.run_tasks_in_pty(&["pi", "2"], &[]);
-    assert_eq!(code, 1, "pty_out3={pty_out3:?}");
-    assert!(
-        pty_out3.contains("without implementation commits"),
-        "expected no-commits blocked error, got: {pty_out3:?}"
-    );
-    assert_eq!(env.task_status(2), "blocked");
+#[test]
+fn tasks_pi_interactive_no_commit_on_open_task_marks_blocked() {
+    let env = TestEnv::new("PI");
+    env.create_task("Interactive no commit", "body");
+    env.install_mock_pi("#!/bin/sh\nexit 0\n");
 
-    // 4. `tasks pi 3` non-zero exit propagates exit code 4 and marks it `blocked`.
-    let (code, pty_out4) = env.run_tasks_in_pty(&["pi", "3"], &[]);
-    assert_eq!(code, 4, "pty_out4={pty_out4:?}");
+    let (code, pty_out) = env.run_tasks_in_pty(&["pi", "1"], &[]);
+    assert_eq!(code, 1, "pty_out={pty_out:?}");
     assert!(
-        pty_out4.contains("exited with status 4"),
-        "got: {pty_out4:?}"
+        pty_out.contains("without implementation commits"),
+        "expected no-commits blocked error, got: {pty_out:?}"
     );
-    assert_eq!(env.task_status(3), "blocked");
+    assert_eq!(env.task_status(1), "blocked");
+}
+
+#[test]
+fn tasks_pi_interactive_nonzero_exit_propagates_code_and_marks_blocked() {
+    let env = TestEnv::new("PI");
+    env.create_task("Interactive fail", "body");
+    env.install_mock_pi("#!/bin/sh\nexit 4\n");
+
+    let (code, pty_out) = env.run_tasks_in_pty(&["pi", "1"], &[]);
+    assert_eq!(code, 4, "pty_out={pty_out:?}");
+    assert!(pty_out.contains("exited with status 4"), "got: {pty_out:?}");
+    assert_eq!(env.task_status(1), "blocked");
 }
 
 /// Covers foreground `tasks go`:
@@ -409,25 +347,13 @@ fn tasks_go_foreground_default_topic_and_osc7501() {
 
     let cap_dir = env.tmp.path().join("go-cap");
     fs::create_dir(&cap_dir).unwrap();
-    env.install_mock_pi(&format!(
-        r#"#!/bin/sh
-set -e
-printf '%s\n' "$@" > "{cap}/go-${{TASKS_NUMBER}}.args"
-session=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --session) session="$2"; shift 2 ;;
-    --) shift; break ;;
-    *) shift ;;
-  esac
-done
-wt=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$session")
+    env.install_mock_pi_with_session(&format!(
+        r#"printf '%s\n' "$@" > "{cap}/go-${{TASKS_NUMBER}}.args"
 cd "$wt"
 printf 'go-%s\n' "${{TASKS_NUMBER}}" > "go-${{TASKS_NUMBER}}.txt"
 git add "go-${{TASKS_NUMBER}}.txt"
 git commit -q -m "feat: go task ${{TASKS_NUMBER}}"
-echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Completed go task '"${{TASKS_NUMBER}}"'"}}]}}}}'
-"#,
+echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Completed go task '"${{TASKS_NUMBER}}"'"}}]}}}}'"#,
         cap = cap_dir.display()
     ));
 
@@ -482,19 +408,8 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
 }
 
 fn install_parallel_barrier_mock_pi(env: &TestEnv) {
-    env.install_mock_pi(
-        r#"#!/bin/sh
-set -e
-session=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --session) session="$2"; shift 2 ;;
-    --) shift; break ;;
-    *) shift ;;
-  esac
-done
-wt=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$session")
-cd "$wt"
+    env.install_mock_pi_with_session(
+        r#"cd "$wt"
 printf 'parallel-%s\n' "${TASKS_NUMBER}" > "par-${TASKS_NUMBER}.txt"
 git add "par-${TASKS_NUMBER}.txt"
 git commit -q -m "feat: parallel ${TASKS_NUMBER}"
@@ -512,8 +427,7 @@ if [ -n "${BARRIER_DIR:-}" ] && [ -n "${BARRIER_COUNT:-}" ]; then
     sleep 0.05
   done
 fi
-echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done '"${TASKS_NUMBER}"'"}]}}'
-"#,
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done '"${TASKS_NUMBER}"'"}]}}'"#,
     );
 }
 
@@ -703,10 +617,8 @@ fn install_background_mock_pi(env: &TestEnv, cap_dir: Option<&Path>) {
         ),
         None => String::new(),
     };
-    env.install_mock_pi(&format!(
-        r#"#!/bin/sh
-set -e
-{cap_line}if [ -n "${{BG_GATE:-}}" ]; then
+    env.install_mock_pi_with_session(&format!(
+        r#"{cap_line}if [ -n "${{BG_GATE:-}}" ]; then
   i=0
   while [ ! -f "${{BG_GATE}}" ]; do
     i=$((i + 1))
@@ -717,21 +629,11 @@ set -e
     sleep 0.02
   done
 fi
-session=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --session) session="$2"; shift 2 ;;
-    --) shift; break ;;
-    *) shift ;;
-  esac
-done
-wt=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$session")
 cd "$wt"
 printf 'bg-%s\n' "${{TASKS_NUMBER}}" > "bg-${{TASKS_NUMBER}}.txt"
 git add "bg-${{TASKS_NUMBER}}.txt"
 git commit -q -m "feat: background ${{TASKS_NUMBER}}"
-echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"BG done '"${{TASKS_NUMBER}}"'"}}]}}}}'
-"#
+echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"BG done '"${{TASKS_NUMBER}}"'"}}]}}}}'"#
     ));
 }
 
@@ -875,10 +777,8 @@ fn tasks_go_background_creates_task_immediately_and_merges_detached() {
     let cap_dir = env.tmp.path().join("gobg-cap");
     fs::create_dir(&cap_dir).unwrap();
     let gate_file = env.tmp.path().join("gobg-release");
-    env.install_mock_pi(&format!(
-        r#"#!/bin/sh
-set -e
-printf '%s\n' "$@" > "{cap}/gobg-${{TASKS_NUMBER}}.args"
+    env.install_mock_pi_with_session(&format!(
+        r#"printf '%s\n' "$@" > "{cap}/gobg-${{TASKS_NUMBER}}.args"
 i=0
 while [ ! -f "{gate}" ]; do
   i=$((i + 1))
@@ -888,21 +788,11 @@ while [ ! -f "{gate}" ]; do
   fi
   sleep 0.02
 done
-session=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --session) session="$2"; shift 2 ;;
-    --) shift; break ;;
-    *) shift ;;
-  esac
-done
-wt=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$session")
 cd "$wt"
 printf 'gobg-impl\n' > "gobg-1.txt"
 git add gobg-1.txt
 git commit -q -m "feat: go background"
-echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Go background complete."}}]}}}}'
-"#,
+echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Go background complete."}}]}}}}'"#,
         cap = cap_dir.display(),
         gate = gate_file.display()
     ));
@@ -1129,217 +1019,6 @@ fn launch_pi_refreshes_stale_store_snapshot_after_task_lock() {
     assert!(stale_store_2.checked_out);
 }
 
-struct BareContainerFixture {
-    _tmp: TempDir,
-    home: PathBuf,
-    cap_dir: PathBuf,
-    container: PathBuf,
-    bare_git: PathBuf,
-    main_wt: PathBuf,
-    path_val: String,
-}
-
-impl BareContainerFixture {
-    fn new() -> Self {
-        let tmp = TempDir::new().unwrap();
-        let bin_dir = tmp.path().join("bin");
-        let cap_dir = tmp.path().join("captures");
-        fs::create_dir_all(&bin_dir).unwrap();
-        fs::create_dir_all(&cap_dir).unwrap();
-
-        let layout = BareRepoWorktreesLayout::init_tasks(&tmp, "BARE", None, false);
-
-        write_executable(
-            &bin_dir.join("pi"),
-            &format!(
-                r#"#!/bin/sh
-set -e
-session=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --session) session="$2"; shift 2 ;;
-    --) shift; break ;;
-    *) shift ;;
-  esac
-done
-wt=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$session")
-{{
-  printf 'PWD=%s\n' "$(pwd -P)"
-  printf 'WT=%s\n' "$wt"
-  printf 'TASKS_ID=%s\n' "${{TASKS_ID:-}}"
-}} > "{cap}/task-${{TASKS_NUMBER}}.txt"
-cd "$wt"
-printf 'bare-work-%s\n' "${{TASKS_NUMBER}}" > "bare-${{TASKS_NUMBER}}.txt"
-git add "bare-${{TASKS_NUMBER}}.txt"
-git commit -q -m "feat: bare task ${{TASKS_NUMBER}}"
-echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Completed bare task '"${{TASKS_NUMBER}}"'"}}]}}}}'
-"#,
-                cap = cap_dir.display()
-            ),
-        );
-
-        let path_val = prepend_path(&bin_dir);
-        Self {
-            _tmp: tmp,
-            home: layout.home,
-            cap_dir,
-            container: layout.container,
-            bare_git: layout.bare_git,
-            main_wt: layout.main_wt,
-            path_val,
-        }
-    }
-
-    fn run_in(&self, dir: &Path, args: &[&str]) -> (i32, String, String) {
-        let mut cmd = tasks_cmd(dir, &self.home);
-        cmd.args(args)
-            .env("PATH", &self.path_val)
-            .env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "safe.bareRepository")
-            .env("GIT_CONFIG_VALUE_0", "explicit");
-        let out = cmd.output().expect("spawn tasks");
-        (
-            out.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
-    }
-}
-
-#[test]
-fn tasks_go_foreground_from_bare_repo_worktrees_root() {
-    let fx = BareContainerFixture::new();
-    let canon_container = fs::canonicalize(&fx.container).unwrap();
-
-    let (code, out, err) = fx.run_in(&fx.container, &["go", "Foreground bare go"]);
-    assert_eq!(code, 0, "tasks go failed:\nout={out}\nerr={err}");
-    assert!(
-        out.contains("BARE-1 (Foreground bare go) merged into local main."),
-        "out={out}"
-    );
-    assert!(fx.container.join("tasks").is_dir());
-    assert_eq!(
-        fs::read_to_string(fx.main_wt.join("bare-1.txt")).unwrap(),
-        "bare-work-1\n"
-    );
-    let cap1 = fs::read_to_string(fx.cap_dir.join("task-1.txt")).unwrap();
-    assert!(
-        cap1.contains(&format!("PWD={}\n", canon_container.display())),
-        "expected pi cwd to be container root, got:\n{cap1}"
-    );
-    assert!(
-        cap1.contains(&format!(
-            "WT={}/.agent-worktrees/bare-1",
-            canon_container.display()
-        )),
-        "expected worktree under container/.agent-worktrees, got:\n{cap1}"
-    );
-    assert!(
-        !fx.container.join(".agent-worktrees/bare-1").exists(),
-        "merged task worktree should be auto-removed"
-    );
-}
-
-#[test]
-fn tasks_go_background_from_bare_repo_worktrees_root() {
-    let fx = BareContainerFixture::new();
-    let mut guard = ProcessGroupGuard::new();
-
-    let (code, out, err) = fx.run_in(&fx.container, &["go", "--background", "Background bare go"]);
-    assert_eq!(
-        code, 0,
-        "tasks go --background failed:\nout={out}\nerr={err}"
-    );
-    assert!(out.contains("BARE-1: Background bare go"), "out={out}");
-    assert!(out.contains("Checkout: "), "out={out}");
-    let bg_pid = parse_bg_pid(&out);
-    guard.push(bg_pid);
-    wait_until(
-        Duration::from_secs(15),
-        "background bare go worker to finish and merge",
-        || !pid_alive(bg_pid) && fx.main_wt.join("bare-1.txt").is_file(),
-    );
-    assert_eq!(
-        fs::read_to_string(fx.main_wt.join("bare-1.txt")).unwrap(),
-        "bare-work-1\n"
-    );
-}
-
-#[test]
-fn tasks_run_from_bare_repo_worktrees_root() {
-    let fx = BareContainerFixture::new();
-
-    let (code, _, err) = fx.run_in(
-        &fx.container,
-        &["create", "Run bare task", "--body", "Run it"],
-    );
-    assert_eq!(code, 0, "tasks create 1 failed: {err}");
-    let (code, out, err) = fx.run_in(&fx.container, &["run", "1"]);
-    assert_eq!(code, 0, "tasks run 1 failed:\nout={out}\nerr={err}");
-    assert!(
-        out.contains("BARE-1 (Run bare task) merged into local main."),
-        "out={out}"
-    );
-    assert_eq!(
-        fs::read_to_string(fx.main_wt.join("bare-1.txt")).unwrap(),
-        "bare-work-1\n"
-    );
-}
-
-#[test]
-fn tasks_go_from_inside_bare_dot_git_fails_closed() {
-    let fx = BareContainerFixture::new();
-
-    let (code, _, err) = fx.run_in(&fx.bare_git, &["go", "Blocked inside dot git"]);
-    assert_eq!(code, 1, "tasks go inside .git/ must fail");
-    assert!(
-        err.contains("run task commands from a worktree or project root"),
-        "got: {err}"
-    );
-    let d_env = clean_env(&fx.home);
-    let opened_after = open_fail_closed(&fx.main_wt, &d_env, &OpenHooks::default()).unwrap();
-    let store_after = TaskStore::open(&opened_after, &d_env).unwrap();
-    assert!(
-        store_after.read(1).is_err(),
-        "rejected tasks go inside .git/ must not create BARE-1"
-    );
-}
-
-#[test]
-fn tasks_run_honors_pi_coding_agent_dir_from_process_env() {
-    let env = TestEnv::new("PIDIR");
-    env.create_task("Custom agent dir", "Verify PI_CODING_AGENT_DIR");
-    env.install_mock_pi(
-        r#"#!/bin/sh
-set -e
-echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done"}]}}'
-"#,
-    );
-
-    let custom_agent_dir = env.tmp.path().join("custom-pi-agent");
-    let custom_str = custom_agent_dir.to_string_lossy().into_owned();
-    let (code, out, err) = env.run_tasks(
-        &["run", "1", "--no-merge"],
-        &[("PI_CODING_AGENT_DIR", &custom_str)],
-    );
-    assert_eq!(code, 0, "tasks run 1 failed:\nout={out}\nerr={err}");
-
-    let expected_prefix = custom_agent_dir.join("sessions/dev.wincent.tasks");
-    let claim = read_task_session(&env.state_dir(), 1)
-        .unwrap()
-        .expect("saved claim record");
-    assert!(
-        std::path::Path::new(&claim.session_file).starts_with(&expected_prefix),
-        "expected session file under {}, got {}",
-        expected_prefix.display(),
-        claim.session_file
-    );
-    assert!(
-        !env.tmp.path().join(".pi/agent/sessions").exists(),
-        "default $HOME/.pi/agent/sessions must not be created when PI_CODING_AGENT_DIR is set"
-    );
-}
-
 fn install_pi_dir_capturing_mock_pi(env: &TestEnv, capture_dir: &Path) {
     env.install_mock_pi(&format!(
         r#"#!/bin/sh
@@ -1350,19 +1029,6 @@ if [ "${{PI_CODING_AGENT_DIR+set}}" = "set" ]; then
 else
     printf 'UNSET\n' > "$cap"
 fi
-session=""
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        --session) session="$2"; shift 2 ;;
-        --) shift; break ;;
-        *) shift ;;
-    esac
-done
-wt=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$session")
-cd "$wt"
-printf 'work-%s\n' "${{TASKS_NUMBER}}" > "pidir-${{TASKS_NUMBER}}.txt"
-git add "pidir-${{TASKS_NUMBER}}.txt"
-git commit -q -m "feat: pidir ${{TASKS_NUMBER}}"
 echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Done"}}]}} }}'
 "#,
         cap = capture_dir.display()
@@ -1393,9 +1059,38 @@ fn assert_pi_dir_session_and_capture(
 }
 
 #[test]
+fn tasks_run_honors_pi_coding_agent_dir_from_process_env() {
+    let env = TestEnv::new("PIDIR");
+    env.create_task("Custom agent dir", "Verify PI_CODING_AGENT_DIR");
+    let capture_dir = env.tmp.path().join("captures");
+    fs::create_dir(&capture_dir).unwrap();
+    install_pi_dir_capturing_mock_pi(&env, &capture_dir);
+
+    let custom_agent_dir = env.tmp.path().join("custom-pi-agent");
+    let custom_str = custom_agent_dir.to_string_lossy().into_owned();
+    let (code, out, err) = env.run_tasks(
+        &["run", "1", "--no-merge"],
+        &[("PI_CODING_AGENT_DIR", &custom_str)],
+    );
+    assert_eq!(code, 0, "tasks run 1 failed:\nout={out}\nerr={err}");
+
+    assert_pi_dir_session_and_capture(
+        &env,
+        &capture_dir,
+        1,
+        &custom_agent_dir,
+        &format!("SET={custom_str}\n"),
+    );
+    assert!(
+        !env.tmp.path().join(".pi/agent/sessions").exists(),
+        "default $HOME/.pi/agent/sessions must not be created when PI_CODING_AGENT_DIR is set"
+    );
+}
+
+#[test]
 fn tasks_run_background_honors_pi_coding_agent_dir() {
     let env = TestEnv::new("PIDIRBG");
-    env.create_task("Single background", "Verify PI_CODING_AGENT_DIR");
+    env.create_task("Background custom agent dir", "Verify PI_CODING_AGENT_DIR");
 
     let capture_dir = env.tmp.path().join("captures");
     fs::create_dir(&capture_dir).unwrap();
@@ -1414,91 +1109,7 @@ fn tasks_run_background_honors_pi_coding_agent_dir() {
     wait_until(
         Duration::from_secs(15),
         "background task 1 to finish",
-        || env.task_status(1) == "done" && !pid_alive(pid),
-    );
-    assert_pi_dir_session_and_capture(
-        &env,
-        &capture_dir,
-        1,
-        &custom,
-        &format!("SET={custom_str}\n"),
-    );
-    assert!(
-        !env.tmp.path().join(".pi/agent/sessions").exists(),
-        "default $HOME/.pi/agent/sessions must not be created when PI_CODING_AGENT_DIR is set"
-    );
-}
-
-#[test]
-fn tasks_run_background_parallel_honors_pi_coding_agent_dir() {
-    let env = TestEnv::new("PIDIRBG");
-    env.create_task("Parallel background 1", "Verify PI_CODING_AGENT_DIR");
-    env.create_task("Parallel background 2", "Verify PI_CODING_AGENT_DIR");
-
-    let capture_dir = env.tmp.path().join("captures");
-    fs::create_dir(&capture_dir).unwrap();
-    install_pi_dir_capturing_mock_pi(&env, &capture_dir);
-
-    let mut guard = ProcessGroupGuard::new();
-    let custom = env.tmp.path().join("custom-bg-parallel");
-    let custom_str = custom.to_string_lossy().into_owned();
-    let (code, out, err) = env.run_tasks(
-        &["run", "--background", "--parallel", "--no-merge", "1", "2"],
-        &[("PI_CODING_AGENT_DIR", &custom_str)],
-    );
-    assert_eq!(
-        code, 0,
-        "run --background --parallel failed:\nout={out}\nerr={err}"
-    );
-    let pids = parse_bg_pids(&out);
-    assert_eq!(pids.len(), 2, "expected 2 detached PIDs, got: {out:?}");
-    guard.extend(pids.iter().copied());
-    wait_until(
-        Duration::from_secs(15),
-        "background parallel tasks 1 & 2 to finish",
-        || {
-            env.task_status(1) == "done"
-                && env.task_status(2) == "done"
-                && pids.iter().all(|&p| !pid_alive(p))
-        },
-    );
-    for n in [1usize, 2] {
-        assert_pi_dir_session_and_capture(
-            &env,
-            &capture_dir,
-            n,
-            &custom,
-            &format!("SET={custom_str}\n"),
-        );
-    }
-    assert!(
-        !env.tmp.path().join(".pi/agent/sessions").exists(),
-        "default $HOME/.pi/agent/sessions must not be created when PI_CODING_AGENT_DIR is set"
-    );
-}
-
-#[test]
-fn tasks_go_background_honors_pi_coding_agent_dir() {
-    let env = TestEnv::new("PIDIRBG");
-
-    let capture_dir = env.tmp.path().join("captures");
-    fs::create_dir(&capture_dir).unwrap();
-    install_pi_dir_capturing_mock_pi(&env, &capture_dir);
-
-    let mut guard = ProcessGroupGuard::new();
-    let custom = env.tmp.path().join("custom-go-bg");
-    let custom_str = custom.to_string_lossy().into_owned();
-    let (code, out, err) = env.run_tasks(
-        &["go", "--background", "Go custom agent dir"],
-        &[("PI_CODING_AGENT_DIR", &custom_str)],
-    );
-    assert_eq!(code, 0, "go --background failed:\nout={out}\nerr={err}");
-    let pid_go = parse_bg_pid(&out);
-    guard.push(pid_go);
-    wait_until(
-        Duration::from_secs(15),
-        "go --background task 1 to merge",
-        || env.task_status(1) == "merged" && !pid_alive(pid_go),
+        || env.task_status(1) == "closed" && !pid_alive(pid),
     );
     assert_pi_dir_session_and_capture(
         &env,
@@ -1533,7 +1144,7 @@ fn tasks_run_background_scrubs_pi_coding_agent_dir_when_unset() {
     wait_until(
         Duration::from_secs(15),
         "background task 1 to finish",
-        || env.task_status(1) == "done" && !pid_alive(pid),
+        || env.task_status(1) == "closed" && !pid_alive(pid),
     );
     assert_pi_dir_session_and_capture(
         &env,
@@ -1545,18 +1156,15 @@ fn tasks_run_background_scrubs_pi_coding_agent_dir_when_unset() {
 }
 
 #[test]
-fn tasks_run_parallel_honors_and_scrubs_pi_coding_agent_dir() {
+fn tasks_run_parallel_honors_pi_coding_agent_dir() {
     let env = TestEnv::new("PIDIRPAR");
     env.create_task("Parallel custom 1", "Verify PI_CODING_AGENT_DIR");
     env.create_task("Parallel custom 2", "Verify PI_CODING_AGENT_DIR");
-    env.create_task("Parallel default 1", "Verify unset PI_CODING_AGENT_DIR");
-    env.create_task("Parallel default 2", "Verify unset PI_CODING_AGENT_DIR");
 
     let capture_dir = env.tmp.path().join("captures");
     fs::create_dir(&capture_dir).unwrap();
     install_pi_dir_capturing_mock_pi(&env, &capture_dir);
 
-    // 1. `tasks run --parallel` with explicit `PI_CODING_AGENT_DIR`.
     let custom = env.tmp.path().join("custom-parallel");
     let custom_str = custom.to_string_lossy().into_owned();
     let (code, out, err) = env.run_tasks(
@@ -1565,54 +1173,46 @@ fn tasks_run_parallel_honors_and_scrubs_pi_coding_agent_dir() {
     );
     assert_eq!(code, 0, "run --parallel 1 2 failed:\nout={out}\nerr={err}");
     for n in [1usize, 2] {
-        let claim = read_task_session(&env.state_dir(), n)
-            .unwrap()
-            .expect("claim");
-        assert!(
-            Path::new(&claim.session_file).starts_with(custom.join("sessions/dev.wincent.tasks")),
-            "expected task {n} session under {}, got {}",
-            custom.display(),
-            claim.session_file
-        );
-        assert_eq!(
-            fs::read_to_string(capture_dir.join(format!("task-{n}.env"))).unwrap(),
-            format!("SET={custom_str}\n")
+        assert_pi_dir_session_and_capture(
+            &env,
+            &capture_dir,
+            n,
+            &custom,
+            &format!("SET={custom_str}\n"),
         );
     }
     assert!(
         !env.tmp.path().join(".pi/agent/sessions").exists(),
         "default $HOME/.pi/agent/sessions must not be created when PI_CODING_AGENT_DIR is set"
     );
-
-    // 2. `tasks run --parallel` without `PI_CODING_AGENT_DIR` falls back to `$HOME/.pi/agent`
-    //    and scrubs `PI_CODING_AGENT_DIR` from worker environments.
-    let (code, out, err) = env.run_tasks(&["run", "--parallel", "--no-merge", "3", "4"], &[]);
-    assert_eq!(code, 0, "run --parallel 3 4 failed:\nout={out}\nerr={err}");
-    let default_prefix = env.tmp.path().join(".pi/agent/sessions/dev.wincent.tasks");
-    for n in [3usize, 4] {
-        let claim = read_task_session(&env.state_dir(), n)
-            .unwrap()
-            .expect("claim");
-        assert!(
-            Path::new(&claim.session_file).starts_with(&default_prefix),
-            "expected task {n} session under {}, got {}",
-            default_prefix.display(),
-            claim.session_file
-        );
-        assert_eq!(
-            fs::read_to_string(capture_dir.join(format!("task-{n}.env"))).unwrap(),
-            "UNSET\n"
-        );
-    }
 }
 
 #[test]
-fn tasks_run_and_pi_reject_mid_run_topic_retarget_without_merge() {
+fn tasks_run_parallel_scrubs_pi_coding_agent_dir_when_unset() {
+    let env = TestEnv::new("PIDIRPAR");
+    env.create_task("Parallel default 1", "Verify unset PI_CODING_AGENT_DIR");
+    env.create_task("Parallel default 2", "Verify unset PI_CODING_AGENT_DIR");
+
+    let capture_dir = env.tmp.path().join("captures");
+    fs::create_dir(&capture_dir).unwrap();
+    install_pi_dir_capturing_mock_pi(&env, &capture_dir);
+
+    let (code, out, err) = env.run_tasks(&["run", "--parallel", "--no-merge", "1", "2"], &[]);
+    assert_eq!(code, 0, "run --parallel 1 2 failed:\nout={out}\nerr={err}");
+    let default_agent_dir = env.tmp.path().join(".pi/agent");
+    for n in [1usize, 2] {
+        assert_pi_dir_session_and_capture(&env, &capture_dir, n, &default_agent_dir, "UNSET\n");
+    }
+}
+
+fn setup_mid_run_retarget_fixture(
+    title: &str,
+    commit_work: bool,
+    emit_json_done: bool,
+) -> (TestEnv, String, String) {
     let env = TestEnv::new("RTG");
     run_git(&env.repo_dir, &["branch", "topic/new", "main"]);
-    env.create_task("No commit retarget", "body 1");
-    env.create_task("No merge retarget", "body 2");
-    env.create_task("Interactive no commit retarget", "body 3");
+    env.create_task(title, "body");
 
     let before_main = run_git(&env.repo_dir, &["rev-parse", "main"])
         .trim()
@@ -1621,38 +1221,38 @@ fn tasks_run_and_pi_reject_mid_run_topic_retarget_without_merge() {
         .trim()
         .to_owned();
 
+    let commit_snippet = if commit_work {
+        r#"printf 'work for 1\n' > "$wt/work-1.txt"
+git -C "$wt" add work-1.txt
+git -C "$wt" -c user.name=Pi -c user.email=pi@example.com commit -q -m "feat: task 1"
+"#
+    } else {
+        ""
+    };
+    let json_snippet = if emit_json_done {
+        r#"printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done."}]}}\n'"#
+    } else {
+        ""
+    };
     let tasks_dir = env.repo_dir.join("tasks");
-    env.install_mock_pi(&format!(
-        r#"#!/bin/sh
-set -e
-session=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --session) session="$2"; shift 2 ;;
-    --) shift; break ;;
-    *) shift ;;
-  esac
-done
-wt=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$session")
-if [ "${{TASKS_NUMBER}}" = "2" ]; then
-  printf 'work for 2\n' > "$wt/work-2.txt"
-  git -C "$wt" add work-2.txt
-  git -C "$wt" -c user.name=Pi -c user.email=pi@example.com commit -q -m "feat: task 2"
-fi
-task_file=$(ls '{tasks_dir}'/"${{TASKS_ID}} "*.md | head -n 1)
+    env.install_mock_pi_with_session(&format!(
+        r#"{commit_snippet}task_file=$(ls '{tasks_dir}'/"${{TASKS_ID}} "*.md | head -n 1)
 awk '{{ print; if ($0 == "Status: active") print "Topic: topic/new" }}' "$task_file" > "$task_file.tmp"
 mv "$task_file.tmp" "$task_file"
 git -C '{tasks_dir}' add .
 git -C '{tasks_dir}' -c user.name=Pi -c user.email=pi@example.com commit -q -m "retarget ${{TASKS_ID}}"
-if [ "${{TASKS_NUMBER}}" != "3" ]; then
-  printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Done."}}]}}}}\n'
-fi
-"#,
+{json_snippet}"#,
         tasks_dir = tasks_dir.display(),
     ));
 
-    // 1. `tasks run 1` where Pi exits cleanly without creating new commits:
-    //    must reject the mid-run retarget instead of silently closing the task.
+    (env, before_main, before_topic)
+}
+
+#[test]
+fn tasks_run_no_commit_rejects_mid_run_topic_retarget() {
+    let (env, before_main, before_topic) =
+        setup_mid_run_retarget_fixture("No commit retarget", false, true);
+
     let (code, out, err) = env.run_tasks(&["run", "1"], &[]);
     assert_ne!(
         code, 0,
@@ -1669,53 +1269,74 @@ fi
         "active",
         "retargeted task must not be silently closed or blocked"
     );
+    assert_eq!(
+        run_git(&env.repo_dir, &["rev-parse", "main"]).trim(),
+        before_main
+    );
+    assert_eq!(
+        run_git(&env.repo_dir, &["rev-parse", "topic/new"]).trim(),
+        before_topic
+    );
+}
 
-    // 2. `tasks run 2 --no-merge` where Pi commits new work:
-    //    must reject the mid-run retarget instead of marking the task `done`.
-    let (code, out, err) = env.run_tasks(&["run", "2", "--no-merge"], &[]);
+#[test]
+fn tasks_run_no_merge_rejects_mid_run_topic_retarget() {
+    let (env, before_main, before_topic) =
+        setup_mid_run_retarget_fixture("No merge retarget", true, true);
+
+    let (code, out, err) = env.run_tasks(&["run", "1", "--no-merge"], &[]);
     assert_ne!(
         code, 0,
         "mid-run retarget under --no-merge must fail:\nout={out}\nerr={err}"
     );
     assert!(
         err.contains(
-            "RTG-2: topic changed during the run from \"main\" to \"topic/new\"; review and retry with `tasks merge 2`"
+            "RTG-1: topic changed during the run from \"main\" to \"topic/new\"; review and retry with `tasks merge 1`"
         ),
         "expected mid-run retarget error, got:\n{err}"
     );
     assert_eq!(
-        env.task_status(2),
+        env.task_status(1),
         "active",
         "retargeted --no-merge task must not be silently marked done"
     );
+    assert_eq!(
+        run_git(&env.repo_dir, &["rev-parse", "main"]).trim(),
+        before_main
+    );
+    assert_eq!(
+        run_git(&env.repo_dir, &["rev-parse", "topic/new"]).trim(),
+        before_topic
+    );
+}
 
-    // 3. Interactive `tasks pi 3` where Pi exits cleanly without creating new commits:
-    //    must reject the mid-run retarget instead of blocking against the stale destination.
-    let (code, pty_out) = env.run_tasks_in_pty(&["pi", "3"], &[]);
+#[test]
+fn tasks_pi_interactive_rejects_mid_run_topic_retarget() {
+    let (env, before_main, before_topic) =
+        setup_mid_run_retarget_fixture("Interactive no commit retarget", false, false);
+
+    let (code, pty_out) = env.run_tasks_in_pty(&["pi", "1"], &[]);
     assert_ne!(
         code, 0,
         "interactive mid-run retarget without new commits must fail:\n{pty_out}"
     );
     assert!(
         pty_out.contains(
-            "RTG-3: topic changed during the run from \"main\" to \"topic/new\"; review and retry with `tasks merge 3`"
+            "RTG-1: topic changed during the run from \"main\" to \"topic/new\"; review and retry with `tasks merge 1`"
         ),
         "expected mid-run retarget error, got:\n{pty_out}"
     );
     assert_eq!(
-        env.task_status(3),
+        env.task_status(1),
         "active",
         "retargeted interactive task must not be silently blocked"
     );
-
     assert_eq!(
         run_git(&env.repo_dir, &["rev-parse", "main"]).trim(),
-        before_main,
-        "old target branch main must not be mutated"
+        before_main
     );
     assert_eq!(
         run_git(&env.repo_dir, &["rev-parse", "topic/new"]).trim(),
-        before_topic,
-        "new target branch topic/new must not be mutated"
+        before_topic
     );
 }

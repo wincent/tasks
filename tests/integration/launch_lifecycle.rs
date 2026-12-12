@@ -1,43 +1,28 @@
 use std::fs;
-use std::io::{self, Read, Write as _};
-use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
-use crate::common::{
-    ProcessGroupGuard, fd_has_cloexec, pgid_alive, pid_alive, send_signal, spawn_with_inherited_fd,
-};
+use crate::common::{ProcessGroupGuard, pgid_alive, pid_alive, send_signal};
 use crate::fixtures::{
-    SplitPtyMode, TASKS_BIN, TestEnv, clean_env, init_tasks_repo, invoke_cli, isolated_cmd,
-    parse_bg_pid, read_pid_file, run_git, spawn_split_pty, test_sig_env, wait_until,
-    write_executable,
+    SplitPtyMode, TestEnv, clean_env, init_tasks_repo, invoke_cli, parse_bg_pid, read_pid_file,
+    run_git, spawn_split_pty, test_sig_env, wait_until, write_executable,
 };
 
-use tasks::cli::workflow::{DetachedReady, checkout_session_path, read_task_session, run_log_path};
-use tasks::cli::{CliContext, run_cli};
+use tasks::cli::workflow::{checkout_session_path, read_task_session, run_log_path};
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::store::{TaskStore, with_status};
 use tempfile::TempDir;
 
-// `tasks pi` non-TTY refusal (stdin-not-TTY, stdout-not-TTY, both-not-TTY),
-// archived rejection across `pi`/`run`/`run --parallel`/`run --background`,
-// task validation BEFORE `pi` on PATH, and dirty `tasks/` ticket refusal even
-// when `task.status == "active"`.
 #[test]
-fn pi_tty_guard_archived_rejection_preflight_order_and_dirty_active_ticket() {
+fn pi_refuses_non_tty_stdin_or_stdout_without_mutating_state() {
     let env = TestEnv::new("GRD");
     env.create_task("Active work", "body 1");
-    env.create_task("Archived work", "body 2");
-    let (code, _, err) = env.run_tasks(&["archive", "2"], &[]);
-    assert_eq!(code, 0, "archive failed: {err}");
 
     let pi_invoked = env.tmp.path().join("pi-invoked");
     env.install_mock_pi(&format!("#!/bin/sh\ntouch {:?}\nexit 0\n", pi_invoked));
 
-    // 1a. `tasks pi 1` with piped stdin/stdout fails immediately without mutating state.
+    // Piped stdin and stdout fail immediately without mutating state.
     let (code, out, err) = env.run_tasks(&["pi", "1"], &[]);
     assert_eq!(code, 1);
     assert!(out.is_empty());
@@ -49,15 +34,27 @@ fn pi_tty_guard_archived_rejection_preflight_order_and_dirty_active_ticket() {
     assert!(!env.repo_dir.join(".agent-worktrees").exists());
     assert_eq!(env.task_status(1), "open");
 
-    // 1b. `tasks pi 1` with TTY stdout but piped stdin still refuses.
+    // TTY stdout with piped stdin still refuses.
     let (code, _, err) = env.run_tasks_stdout_pty(&["pi", "1"], &[]);
     assert_eq!(code, 1);
     assert!(
         err.contains("`tasks pi` requires a terminal; use `tasks run` for headless work"),
         "got: {err:?}"
     );
+    assert!(!pi_invoked.exists());
+}
 
-    // 1c. Archived task rejection in `pi`, `run`, `run --parallel`, and `run --background`.
+#[test]
+fn launch_commands_reject_archived_tasks() {
+    let env = TestEnv::new("GRD");
+    env.create_task("Active work", "body 1");
+    env.create_task("Archived work", "body 2");
+    let (code, _, err) = env.run_tasks(&["archive", "2"], &[]);
+    assert_eq!(code, 0, "archive failed: {err}");
+
+    let pi_invoked = env.tmp.path().join("pi-invoked");
+    env.install_mock_pi(&format!("#!/bin/sh\ntouch {:?}\nexit 0\n", pi_invoked));
+
     let want_arch = "GRD-2 is archived; run 'tasks unarchive GRD-2' first";
     let (code, pty_out) = env.run_tasks_in_pty(&["pi", "2"], &[]);
     assert_eq!(code, 1);
@@ -77,31 +74,52 @@ fn pi_tty_guard_archived_rejection_preflight_order_and_dirty_active_ticket() {
         err.contains(want_arch),
         "run --background archived: {err:?}"
     );
+    assert!(!pi_invoked.exists());
+}
 
-    // 1d. Task lookup & archived validation happen BEFORE checking `pi` on PATH.
+#[test]
+fn launch_validates_task_and_archived_before_pi_path_check() {
+    let env = TestEnv::new("GRD");
+    env.create_task("Active work", "body 1");
+    env.create_task("Archived work", "body 2");
+    let (code, _, err) = env.run_tasks(&["archive", "2"], &[]);
+    assert_eq!(code, 0, "archive failed: {err}");
+
+    let want_arch = "GRD-2 is archived; run 'tasks unarchive GRD-2' first";
     let empty_bin = env.tmp.path().join("empty-bin");
     fs::create_dir(&empty_bin).unwrap();
     let empty_path = empty_bin.display().to_string();
+
     let (code, _, err) = env.run_tasks(&["run", "999"], &[("PATH", &empty_path)]);
     assert_eq!(code, 1);
     assert!(
         !err.contains("pi executable not found"),
         "missing task must fail before pi PATH check, got: {err:?}"
     );
+
     let (code, _, err) = env.run_tasks(&["run", "2"], &[("PATH", &empty_path)]);
     assert_eq!(code, 1);
     assert!(
         err.contains(want_arch),
         "archived task must fail before pi PATH check, got: {err:?}"
     );
+
     let (code, _, err) = env.run_tasks(&["run", "--parallel", "1", "2"], &[("PATH", &empty_path)]);
     assert_eq!(code, 1);
     assert!(
         err.contains(want_arch),
         "parallel archived task must fail before pi PATH check, got: {err:?}"
     );
+}
 
-    // 1e. Dirty `tasks/` ticket path is rejected even when `task.status == "active"`.
+#[test]
+fn launch_rejects_dirty_tasks_ticket_even_when_active() {
+    let env = TestEnv::new("GRD");
+    env.create_task("Active work", "body 1");
+
+    let pi_invoked = env.tmp.path().join("pi-invoked");
+    env.install_mock_pi(&format!("#!/bin/sh\ntouch {:?}\nexit 0\n", pi_invoked));
+
     {
         let d_env = clean_env(env.tmp.path());
         let opened = open_fail_closed(&env.repo_dir, &d_env, &OpenHooks::default()).unwrap();
@@ -117,7 +135,7 @@ fn pi_tty_guard_archived_rejection_preflight_order_and_dirty_active_ticket() {
                 &test_sig_env(),
             )
             .unwrap();
-        // Now dirty the ticket file in `tasks/` without committing it.
+        // Dirty the ticket file in `tasks/` without committing it.
         let mut dirty = fs::read_to_string(&task1.path).unwrap();
         dirty.push_str("\nUncommitted local edit.\n");
         fs::write(&task1.path, dirty).unwrap();
@@ -225,7 +243,7 @@ wait
         "SIGINT must emit clear, not done/error: {stdout:?}"
     );
 
-    // Also test foreground `tasks go` SIGINT -> OSC 7501 clear on stdout!
+    // Also verify foreground `tasks go` SIGINT emits OSC 7501 clear on stdout.
     let _ = fs::remove_file(&pid_file);
     let _ = fs::remove_file(&child_pid_file);
     let cmd2 = env.base_cmd(
@@ -294,34 +312,6 @@ fn tasks_run_propagates_signal_death_exit_code() {
 }
 
 #[test]
-fn tasks_run_parallel_propagates_worker_exit_code() {
-    let env = TestEnv::new("EXC");
-    env.create_task("Parallel ok", "body");
-    env.create_task("Parallel fails 42", "body");
-    env.install_mock_pi(
-        r#"#!/bin/sh
-case "${TASKS_NUMBER}" in
-  1)
-    echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"No changes needed."}]}}'
-    exit 0
-    ;;
-  2)
-    exit 42
-    ;;
-esac
-"#,
-    );
-
-    let (code, out, err) = env.run_tasks(&["run", "--parallel", "1", "2"], &[]);
-    assert_eq!(
-        code, 42,
-        "expected parallel exit 42, out={out:?} err={err:?}"
-    );
-    assert_eq!(env.task_status(1), "closed");
-    assert_eq!(env.task_status(2), "blocked");
-}
-
-#[test]
 fn tasks_go_propagates_nonzero_exit_code() {
     let env = TestEnv::new("EXC");
     env.install_mock_pi("#!/bin/sh\nexit 17\n");
@@ -361,7 +351,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
         pi_count
     ));
 
-    // 5a. Fresh checkout invokes post-checkout with <zero-oid> <base-oid> 1.
+    // Fresh checkout invokes post-checkout with <zero-oid> <base-oid> 1.
     let (code, _, err) = env.run_tasks(&["run", "1", "--no-merge"], &[]);
     assert_eq!(code, 0, "run 1 failed: {err}");
     let log_lines: Vec<String> = fs::read_to_string(&hook_log)
@@ -377,7 +367,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
     let rec1 = read_task_session(&env.state_dir(), 1).unwrap().unwrap();
     assert_eq!(parts[3], rec1.worktree);
 
-    // 5b. Re-running on existing checkout does NOT re-run post-checkout.
+    // Re-running on an existing checkout does NOT re-run post-checkout.
     let (code, _, err) = env.run_tasks(&["run", "1", "--no-merge"], &[]);
     assert_eq!(code, 0, "rerun 1 failed: {err}");
     assert_eq!(
@@ -386,7 +376,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
         "post-checkout must not re-run when reusing existing checkout"
     );
 
-    // 5c. Failing post-checkout hook blocks the task without invoking `pi`.
+    // Failing post-checkout hook blocks the task without invoking `pi`.
     write_executable(
         &hook_path,
         "#!/bin/sh\necho 'hook refused checkout' >&2\nexit 7\n",
@@ -418,19 +408,9 @@ fn checkout_hash_session_resume_and_corrupt_or_symlink_session_fail_closed() {
     env.create_task("Session resume", "body 1");
 
     let seen_sessions = env.tmp.path().join("seen-sessions.txt");
-    env.install_mock_pi(&format!(
-        r#"#!/bin/sh
-session=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --session) session="$2"; shift 2 ;;
-    --) shift; break ;;
-    *) shift ;;
-  esac
-done
-printf '%s\n' "$session" >> {:?}
-echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"No changes."}}]}}}}'
-"#,
+    env.install_mock_pi_with_session(&format!(
+        r#"printf '%s\n' "$session" >> {:?}
+echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"No changes."}}]}}}}'"#,
         seen_sessions
     ));
 
@@ -494,15 +474,10 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
     );
 }
 
-// Fresh-repo `--background`, active log preservation on lock contention
-// (`--background` and `--parallel`), `--prompt=-leading-dash` in `--background`
-// & `--parallel`, and single-write background error log.
 #[test]
-fn background_fresh_repo_log_preservation_leading_dash_prompt_and_single_error_log() {
+fn background_fresh_repo_initializes_state_dir_and_forwards_leading_dash_prompt() {
     let env = TestEnv::new("BGX");
-    for i in 1..=4 {
-        env.create_task(&format!("BG task {i}"), &format!("body {i}"));
-    }
+    env.create_task("Fresh background", "body 1");
 
     // Remove `.git/tasks` completely so this is a genuinely fresh state directory.
     let state_dir = env.state_dir();
@@ -510,6 +485,51 @@ fn background_fresh_repo_log_preservation_leading_dash_prompt_and_single_error_l
         fs::remove_dir_all(&state_dir).unwrap();
     }
     assert!(!state_dir.exists());
+
+    let cap_dir = env.tmp.path().join("cap");
+    fs::create_dir(&cap_dir).unwrap();
+    env.install_mock_pi(&format!(
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "{cap}/args-${{TASKS_NUMBER}}.txt"
+echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"No changes needed."}}]}}}}'
+exit 0
+"#,
+        cap = cap_dir.display(),
+    ));
+
+    let mut guard = ProcessGroupGuard::new();
+    let (code, out, err) = env.run_tasks(
+        &["run", "1", "--background", "--prompt=-leading-dash-bg"],
+        &[],
+    );
+    assert_eq!(
+        code, 0,
+        "fresh-repo --background failed:\nout={out}\nerr={err}"
+    );
+    let pid = parse_bg_pid(&out);
+    guard.push(pid);
+
+    let state_meta = fs::symlink_metadata(&state_dir).unwrap();
+    assert!(state_meta.file_type().is_dir());
+    assert_eq!(state_meta.permissions().mode() & 0o777, 0o700);
+
+    wait_until(
+        Duration::from_secs(15),
+        "background task 1 to finish",
+        || env.task_status(1) == "closed" && !pid_alive(pid),
+    );
+    let args1 = fs::read_to_string(cap_dir.join("args-1.txt")).unwrap();
+    assert!(
+        args1.contains("-leading-dash-bg"),
+        "background worker dropped leading-dash prompt: {args1:?}"
+    );
+}
+
+#[test]
+fn contending_background_and_parallel_preserve_active_run_log() {
+    let env = TestEnv::new("BGX");
+    env.create_task("Active background", "body 1");
+    env.create_task("Parallel sibling", "body 2");
 
     let gate = env.tmp.path().join("gate");
     let cap_dir = env.tmp.path().join("cap");
@@ -520,7 +540,6 @@ printf '%s\n' "$@" > "{cap}/args-${{TASKS_NUMBER}}.txt"
 case "${{TASKS_NUMBER}}" in
   1)
     echo "ACTIVE_LOG_MARKER_DO_NOT_TRUNCATE" >&2
-    echo '{{"type":"tool_execution_start","toolName":"bash"}}'
     i=0
     while [ ! -f {gate:?} ]; do
       i=$((i + 1))
@@ -530,40 +549,23 @@ case "${{TASKS_NUMBER}}" in
     echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"No changes needed."}}]}}}}'
     exit 0
     ;;
-  2|3)
+  2)
     echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"No changes needed."}}]}}}}'
     exit 0
-    ;;
-  4)
-    echo "mock pi stderr line" >&2
-    echo '{{"type":"tool_execution_start","toolName":"bash"}}'
-    exit 17
     ;;
 esac
 "#,
         cap = cap_dir.display(),
-        gate = gate
+        gate = gate,
     ));
 
     let mut guard = ProcessGroupGuard::new();
-
-    // 7 & 9a. Fresh-repo `--background` with `--prompt=-leading-dash-bg`.
-    let (code, out, err) = env.run_tasks(
-        &["run", "1", "--background", "--prompt=-leading-dash-bg"],
-        &[],
-    );
-    assert_eq!(
-        code, 0,
-        "fresh-repo --background failed:\nout={out}\nerr={err}"
-    );
+    let (code, out, err) = env.run_tasks(&["run", "1", "--background"], &[]);
+    assert_eq!(code, 0, "background start failed:\nout={out}\nerr={err}");
     let pid1 = parse_bg_pid(&out);
     guard.push(pid1);
 
-    let state_meta = fs::symlink_metadata(&state_dir).unwrap();
-    assert!(state_meta.file_type().is_dir());
-    assert_eq!(state_meta.permissions().mode() & 0o777, 0o700);
-
-    let log1 = run_log_path(&state_dir, 1);
+    let log1 = run_log_path(&env.state_dir(), 1);
     wait_until(
         Duration::from_secs(10),
         "ACTIVE_LOG_MARKER in run-1.log",
@@ -574,7 +576,7 @@ esac
         },
     );
 
-    // 8a. Contending `--background 1` fails lock acquisition WITHOUT truncating `run-1.log`.
+    // Contending `--background 1` fails lock acquisition WITHOUT truncating `run-1.log`.
     let (code, _, err) = env.run_tasks(&["run", "1", "--background"], &[]);
     assert_eq!(code, 1);
     assert!(
@@ -587,8 +589,8 @@ esac
         "contending --background truncated active run-1.log: {log1_after_bg:?}"
     );
 
-    // 8b & 9b. Contending `--parallel 1 2` with `--prompt=--leading-double-dash`:
-    // task 1 fails startup WITHOUT truncating `run-1.log`, while task 2 runs with the leading-dash prompt!
+    // Contending `--parallel 1 2` with `--prompt=--leading-double-dash`:
+    // task 1 fails startup WITHOUT truncating `run-1.log`, while task 2 runs with the leading-dash prompt.
     let (code, par_out, par_err) = env.run_tasks(
         &[
             "run",
@@ -616,507 +618,85 @@ esac
         "parallel worker dropped leading-dash prompt: {args2:?}"
     );
 
-    // Release gate and verify task 1 finishes cleanly with its leading-dash prompt.
     fs::write(&gate, b"go").unwrap();
     wait_until(
         Duration::from_secs(15),
         "background task 1 to finish",
         || env.task_status(1) == "closed" && !pid_alive(pid1),
     );
-    let args1 = fs::read_to_string(cap_dir.join("args-1.txt")).unwrap();
-    assert!(
-        args1.contains("-leading-dash-bg"),
-        "background worker dropped leading-dash prompt: {args1:?}"
+}
+
+#[test]
+fn background_error_writes_single_log_entry_and_routes_progress_to_dev_null() {
+    let env = TestEnv::new("BGX");
+    env.create_task("Failing background", "body 1");
+
+    env.install_mock_pi(
+        r#"#!/bin/sh
+echo "mock pi stderr line" >&2
+echo '{"type":"tool_execution_start","toolName":"bash"}'
+exit 17
+"#,
     );
 
-    // 10. Single-write background error log (and detached stdout routed to /dev/null).
-    let (code, out4, err4) = env.run_tasks(&["run", "4", "--background"], &[]);
-    assert_eq!(code, 0, "run 4 --background start failed: {err4}");
-    let pid4 = parse_bg_pid(&out4);
-    guard.push(pid4);
-    wait_until(Duration::from_secs(15), "background task 4 to exit", || {
-        env.task_status(4) == "blocked" && !pid_alive(pid4)
+    let mut guard = ProcessGroupGuard::new();
+    let (code, out, err) = env.run_tasks(&["run", "1", "--background"], &[]);
+    assert_eq!(code, 0, "run 1 --background start failed: {err}");
+    let pid = parse_bg_pid(&out);
+    guard.push(pid);
+    wait_until(Duration::from_secs(15), "background task 1 to exit", || {
+        env.task_status(1) == "blocked" && !pid_alive(pid)
     });
-    let log4 = fs::read_to_string(run_log_path(&state_dir, 4)).unwrap();
-    let tasks_prefix_count = log4.matches("tasks: BGX-4 needs attention:").count();
+    let log = fs::read_to_string(run_log_path(&env.state_dir(), 1)).unwrap();
+    let tasks_prefix_count = log.matches("tasks: BGX-1 needs attention:").count();
     assert_eq!(
         tasks_prefix_count, 1,
-        "expected single `tasks:` error block in run-4.log, got {tasks_prefix_count}:\n{log4}"
+        "expected single `tasks:` error block in run-1.log, got {tasks_prefix_count}:\n{log}"
     );
     assert!(
-        !log4.contains("Running bash..."),
-        "detached worker stdout progress should go to /dev/null, not run-4.log:\n{log4}"
+        !log.contains("Running bash..."),
+        "detached worker stdout progress should go to /dev/null, not run-1.log:\n{log}"
     );
 }
 
-// 1200-rune `shortResult` truncation (for `session.summary` and no-change
-// close notes), 1 MiB JSON progress line cap, missing `toolName` text parity,
-// and consistent ANSI-stripped `needs_attn` detection.
+// End-to-end check that `tasks run` streams past a >1 MiB JSON line and
+// persists the 1200-char truncated `short_result` summary to both
+// `claim-1.json` and the no-change close note. Pure `PiJsonProgress` and
+// `short_result` edge cases are unit-tested in `src/cli/workflow/launch.rs`.
 #[test]
-fn json_progress_truncation_1mib_line_cap_missing_toolname_and_needs_attention() {
+fn json_progress_streams_oversized_line_and_truncates_persisted_summary() {
     let env = TestEnv::new("PRG");
-    env.create_task("Long summary close", "body 1");
-    env.create_task("Oversized line and missing toolName", "body 2");
-    env.create_task("ANSI needs attention", "body 3");
+    env.create_task("Oversized stream and long summary", "body 1");
 
-    let long_runes = "é".repeat(1500);
-    let long_file = env.tmp.path().join("long-summary.txt");
-    fs::write(&long_file, &long_runes).unwrap();
-
-    // Build a > 1 MiB JSON line (1.1 MiB) followed by a normal message_end line.
-    let big_line_file = env.tmp.path().join("big-stream.jsonl");
+    let long_chars = "é".repeat(1500);
     let big_payload = "x".repeat(1_150_000);
+    let stream_file = env.tmp.path().join("stream.jsonl");
     let stream_content = format!(
-        "{{\"type\":\"tool_execution_start\"}}\n\
-         {{\"type\":\"tool_execution_end\",\"isError\":true}}\n\
+        "{{\"type\":\"tool_execution_start\",\"toolName\":\"bash\"}}\n\
          {{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{big_payload}\"}}]}}}}\n\
-         {{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Survived oversized line.\"}}]}}}}\n"
+         {{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{long_chars}\"}}]}}}}\n"
     );
-    fs::write(&big_line_file, stream_content).unwrap();
+    fs::write(&stream_file, stream_content).unwrap();
 
-    env.install_mock_pi(&format!(
-        r#"#!/bin/sh
-case "${{TASKS_NUMBER}}" in
-  1)
-    summary=$(cat {long_file:?})
-    printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"%s"}}]}}}}\n' "$summary"
-    ;;
-  2)
-    cat {big_line_file:?}
-    ;;
-  3)
-    printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"\u001b[1mNeeds attention:\u001b[0m blocked after ANSI"}}]}} }}'
-    ;;
-esac
-"#,
-        long_file = long_file,
-        big_line_file = big_line_file
-    ));
+    env.install_mock_pi(&format!("#!/bin/sh\ncat {stream_file:?}\n"));
 
-    // 11a. 1500-rune summary truncated to 1200 runes + "\n(See the session for the rest.)"
-    //      in BOTH `claim-1.json` `summary` and the no-change close note.
-    let (code, _, err) = env.run_tasks(&["run", "1"], &[]);
+    let (code, out, err) = env.run_tasks(&["run", "1"], &[]);
     assert_eq!(code, 0, "run 1 failed: {err}");
+    assert!(out.contains("Running bash...\n"), "out={out:?}");
     assert_eq!(env.task_status(1), "closed");
+
     let expected_truncated = format!("{}\n(See the session for the rest.)", "é".repeat(1200));
     let rec1 = read_task_session(&env.state_dir(), 1).unwrap().unwrap();
     assert_eq!(rec1.summary, expected_truncated);
     let content1 = env.task_content(1);
     assert!(
         content1.contains(&expected_truncated),
-        "close note must be truncated to 1200 runes:\n{content1}"
+        "close note must be truncated to 1200 chars:\n{content1}"
     );
     assert!(
-        !content1.contains(&long_runes),
-        "close note must not contain full 1500-rune string"
+        !content1.contains(&long_chars),
+        "close note must not contain full 1500-char string"
     );
-
-    // 11b. > 1 MiB JSON line skipped cleanly, subsequent event processed, and missing
-    //      `toolName` renders `Running ...` and ` reported an error (see `tasks tail`).`.
-    let (code, out2, err2) = env.run_tasks(&["run", "2"], &[]);
-    assert_eq!(code, 0, "run 2 failed: {err2}");
-    assert!(
-        out2.contains("Running ...\n"),
-        "expected `Running ...` for missing toolName, got: {out2:?}"
-    );
-    assert!(
-        out2.contains(" reported an error (see `tasks tail`).\n"),
-        "expected ` reported an error (see `tasks tail`).` for missing toolName, got: {out2:?}"
-    );
-    assert!(
-        out2.contains("Survived oversized line.\n"),
-        "expected subsequent event after >1 MiB line, got: {out2:?}"
-    );
-    let rec2 = read_task_session(&env.state_dir(), 2).unwrap().unwrap();
-    assert_eq!(rec2.summary, "Survived oversized line.");
-
-    // 11c. ANSI-prefixed `Needs attention:` detected consistently and marks task `blocked`.
-    let (code, out3, err3) = env.run_tasks(&["run", "3"], &[]);
-    assert_eq!(
-        code, 1,
-        "expected blocked exit 1, out3={out3:?} err3={err3:?}"
-    );
-    assert!(out3.contains("Needs attention: blocked after ANSI"));
-    assert!(err3.contains("Needs attention: blocked after ANSI"));
-    assert_eq!(env.task_status(3), "blocked");
-}
-
-// TASKS-335: `__run-detached` must validate and adopt `--ready-fd` before
-// repository discovery (`open_repo` / `TaskStore::open`) so a closed/uninherited
-// descriptor fails closed instead of stealing an FD opened during discovery,
-// while valid inherited descriptors and `tasks run --background` continue to
-// report readiness cleanly.
-#[test]
-fn detached_ready_fd_adoption_rejects_uninherited_before_repo_discovery() {
-    let env = TestEnv::new("RFD");
-    env.create_task("Ready FD test", "body 1");
-
-    let pi_marker = env.tmp.path().join("pi-ran");
-    env.install_mock_pi(&format!(
-        r#"#!/bin/sh
-echo "ran" > {marker:?}
-echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"No changes needed."}}]}}}}'
-exit 0
-"#,
-        marker = pi_marker
-    ));
-
-    // 1. Inside a valid repository with closed FDs 3 and 4 (explicitly closed via
-    //    `sh` before `exec`ing `tasks`), `--ready-fd=3` / `--ready-fd=4` must fail
-    //    closed BEFORE `open_repo` / `TaskStore::open` can allocate those FDs.
-    for fd in ["3", "4"] {
-        let out = isolated_cmd("sh", &env.repo_dir, env.tmp.path())
-            .args([
-                "-c",
-                "exec 3>&- 4>&-; exec \"$1\" __run-detached \"--ready-fd=$2\" 1",
-                "_",
-                TASKS_BIN,
-                fd,
-            ])
-            .env("XDG_CONFIG_HOME", &env.xdg_dir)
-            .env("PATH", env.path_env())
-            .stdin(Stdio::null())
-            .output()
-            .expect("spawn sh for closed ready-fd");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(
-            out.status.code(),
-            Some(1),
-            "closed --ready-fd={fd} must exit 1; stdout={stdout:?} stderr={stderr:?}"
-        );
-        assert!(stdout.is_empty(), "expected empty stdout, got {stdout:?}");
-        assert!(
-            stderr.contains("invalid readiness descriptor"),
-            "closed --ready-fd={fd} expected readiness descriptor error, got {stderr:?}"
-        );
-    }
-
-    // Also verify a higher uninherited FD directly without `sh`.
-    let (code99, out99, err99) = env.run_tasks(&["__run-detached", "--ready-fd=99", "1"], &[]);
-    assert_eq!(code99, 1, "out={out99:?} err={err99:?}");
-    assert!(out99.is_empty());
-    assert!(
-        err99.contains("invalid readiness descriptor"),
-        "got {err99:?}"
-    );
-    assert!(
-        !pi_marker.exists(),
-        "mock pi must not run when --ready-fd is closed"
-    );
-    assert!(
-        !run_log_path(&env.state_dir(), 1).exists(),
-        "run log must not be created when --ready-fd is closed"
-    );
-    assert_eq!(env.task_status(1), "open");
-
-    // 2. Outside any git repository, closed `--ready-fd=3` still fails with
-    //    `invalid readiness descriptor` (NOT `not a git repository`), proving
-    //    FD adoption runs before `open_repo`.
-    let non_repo = TempDir::new().unwrap();
-    let out_non_repo = isolated_cmd("sh", non_repo.path(), env.tmp.path())
-        .args([
-            "-c",
-            "exec 3>&-; exec \"$1\" __run-detached --ready-fd=3 1",
-            "_",
-            TASKS_BIN,
-        ])
-        .env("XDG_CONFIG_HOME", &env.xdg_dir)
-        .stdin(Stdio::null())
-        .output()
-        .expect("spawn sh in non-repo");
-    let non_repo_err = String::from_utf8_lossy(&out_non_repo.stderr);
-    assert_eq!(out_non_repo.status.code(), Some(1), "err={non_repo_err:?}");
-    assert!(
-        non_repo_err.contains("invalid readiness descriptor"),
-        "expected readiness error before repo discovery, got {non_repo_err:?}"
-    );
-
-    // 3. Invalid `--ready-fd` values fail with exit code 2.
-    for args in [
-        &["__run-detached", "1"][..],
-        &["__run-detached", "--ready-fd=-1", "1"][..],
-        &["__run-detached", "--ready-fd=0", "1"][..],
-        &["__run-detached", "--ready-fd=1", "1"][..],
-        &["__run-detached", "--ready-fd=2", "1"][..],
-        &["__run-detached", "--ready-fd=abc", "1"][..],
-    ] {
-        let (code, _, err) = env.run_tasks(args, &[]);
-        assert_eq!(code, 2, "args={args:?} err={err:?}");
-    }
-
-    // 4. With a legitimately inherited readiness pipe in a non-repo directory,
-    //    `__run-detached` adopts the FD first and delivers the `open_repo`
-    //    failure as structured JSON on the readiness pipe.
-    let (mut pipe_r, pipe_w) = io::pipe().expect("readiness pipe");
-    assert!(fd_has_cloexec(&pipe_w), "std::io::pipe must set FD_CLOEXEC");
-    let write_raw = pipe_w.as_raw_fd();
-    let mut cmd = env.base_cmd(
-        &["__run-detached", &format!("--ready-fd={write_raw}"), "1"],
-        &[],
-    );
-    cmd.current_dir(non_repo.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let child = spawn_with_inherited_fd(cmd, pipe_w).expect("spawn __run-detached with valid pipe");
-    let mut ready_buf = String::new();
-    pipe_r
-        .read_to_string(&mut ready_buf)
-        .expect("read early error json");
-    let out_early = child.wait_with_output().expect("wait early child");
-    assert_eq!(out_early.status.code(), Some(1));
-    let decoded: DetachedReady =
-        serde_json::from_str(ready_buf.trim()).expect("decode early DetachedReady json");
-    assert!(!decoded.ok);
-    assert_eq!(decoded.exit_code, 1);
-    assert!(
-        !decoded.error.is_empty(),
-        "expected non-empty repo discovery error in readiness payload: {decoded:?}"
-    );
-
-    // 5. Normal `tasks run 1 --background` still reports readiness cleanly.
-    let mut guard = ProcessGroupGuard::new();
-    let (code, out, err) = env.run_tasks(&["run", "1", "--background"], &[]);
-    assert_eq!(code, 0, "run 1 --background failed:\nout={out}\nerr={err}");
-    assert!(out.contains("RFD-1: Ready FD test\n"), "out={out:?}");
-    assert!(out.contains("Topic: main\n"), "out={out:?}");
-    assert!(out.contains("Checkout: "), "out={out:?}");
-    assert!(out.contains("Session: "), "out={out:?}");
-    assert!(out.contains("Log: "), "out={out:?}");
-    let pid = parse_bg_pid(&out);
-    guard.push(pid);
-    wait_until(
-        Duration::from_secs(15),
-        "background task 1 to finish",
-        || env.task_status(1) == "closed" && !pid_alive(pid),
-    );
-    assert!(pi_marker.exists(), "expected mock pi to have executed");
-}
-
-// TASKS-364: Safe `pub fn run_cli` must never adopt numeric `--ready-fd` raw
-// descriptors; in-process callers must supply an already-owned `fs::File` via
-// `CliContext::detached_ready_file`.
-#[test]
-fn run_cli_rejects_numeric_ready_fd_and_accepts_owned_file() {
-    let env = TestEnv::new("SAFE");
-    env.create_task("Owned ready file task", "body 1");
-    let non_repo = TempDir::new().unwrap();
-
-    let invoke_in_process =
-        |cwd: &Path, argv: &[String], ready_file: Option<fs::File>| -> (i32, String, String) {
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let mut ctx = CliContext {
-                cwd: cwd.to_path_buf(),
-                env: clean_env(env.tmp.path()),
-                sig_env: test_sig_env(),
-                xdg_config_home: Some(env.xdg_dir.clone()),
-                pi_coding_agent_dir: None,
-                stdin_is_tty: false,
-                stdout_is_tty: false,
-                stderr_is_tty: false,
-                stdout_columns: 0,
-                stderr_columns: 0,
-                tmux: None,
-                term: Some("xterm-256color".to_string()),
-                no_color: None,
-                terminal_status_env: Some("off".to_string()),
-                stdin: None,
-                stdout: &mut out,
-                stderr: &mut err,
-                detached_ready_file: ready_file,
-            };
-            let code = run_cli(argv, &mut ctx);
-            (
-                code,
-                String::from_utf8_lossy(&out).into_owned(),
-                String::from_utf8_lossy(&err).into_owned(),
-            )
-        };
-
-    // 1. Safe `run_cli` rejects numeric `--ready-fd` without adopting, writing
-    //    to, or closing an unrelated live writable pipe owned by the caller.
-    let (mut live_r, mut live_w) = io::pipe().expect("live pipe");
-    let live_raw = live_w.as_raw_fd();
-    assert!(live_raw >= 3);
-    let argv = vec![
-        "__run-detached".to_string(),
-        format!("--ready-fd={live_raw}"),
-        "1".to_string(),
-    ];
-    let (code, out_str, err_str) = invoke_in_process(&env.repo_dir, &argv, None);
-    assert_eq!(
-        code, 2,
-        "expected usage error, got code={code} err={err_str:?}"
-    );
-    assert!(
-        err_str.contains("numeric --ready-fd adoption is only permitted at process startup"),
-        "unexpected error: {err_str:?}"
-    );
-    assert!(out_str.is_empty());
-
-    // Even when `detached_ready_file` is supplied, passing numeric `--ready-fd`
-    // to safe `run_cli` is still rejected without touching either descriptor.
-    let (_extra_r, extra_w) = io::pipe().expect("extra pipe");
-    let extra_file = fs::File::from(OwnedFd::from(extra_w));
-    let (code2, _, err2) = invoke_in_process(&env.repo_dir, &argv, Some(extra_file));
-    assert_eq!(code2, 2, "err={err2:?}");
-
-    // Prove the caller's live pipe was neither closed nor written into.
-    live_w
-        .write_all(b"untouched\n")
-        .expect("live pipe must remain open after safe run_cli rejection");
-    drop(live_w);
-    let mut live_got = String::new();
-    live_r
-        .read_to_string(&mut live_got)
-        .expect("read live pipe");
-    assert_eq!(live_got, "untouched\n");
-
-    // 2. Omitting both `--ready-fd` and `detached_ready_file` exits 2.
-    let (code3, _, err3) = invoke_in_process(
-        &env.repo_dir,
-        &["__run-detached".to_string(), "1".to_string()],
-        None,
-    );
-    assert_eq!(code3, 2);
-    assert!(err3.contains("--ready-fd is required"), "err={err3:?}");
-
-    // 3. In-process caller supplying an owned `File` via
-    //    `CliContext::detached_ready_file` receives structured readiness JSON
-    //    without passing numeric `--ready-fd` (outside a repo).
-    let (mut pipe_r, pipe_w) = io::pipe().expect("owned ready pipe");
-    let ready_file = fs::File::from(OwnedFd::from(pipe_w));
-    let (code4, _, err4) = invoke_in_process(
-        non_repo.path(),
-        &["__run-detached".to_string(), "1".to_string()],
-        Some(ready_file),
-    );
-    assert_eq!(code4, 1, "err={err4:?}");
-    let mut ready_buf = String::new();
-    pipe_r
-        .read_to_string(&mut ready_buf)
-        .expect("read in-process readiness json");
-    let decoded: DetachedReady =
-        serde_json::from_str(ready_buf.trim()).expect("decode in-process DetachedReady json");
-    assert!(!decoded.ok);
-    assert_eq!(decoded.exit_code, 1);
-    assert!(!decoded.error.is_empty());
-
-    // 4. In-process caller inside a valid repository with a missing task number
-    //    passes repo discovery + store opening and reports the structured error
-    //    through the owned `File`.
-    let (mut pipe_r2, pipe_w2) = io::pipe().expect("owned ready pipe 2");
-    let ready_file2 = fs::File::from(OwnedFd::from(pipe_w2));
-    let (code5, _, err5) = invoke_in_process(
-        &env.repo_dir,
-        &["__run-detached".to_string(), "999".to_string()],
-        Some(ready_file2),
-    );
-    assert_eq!(code5, 1, "err={err5:?}");
-    let mut ready_buf2 = String::new();
-    pipe_r2
-        .read_to_string(&mut ready_buf2)
-        .expect("read missing-task readiness json");
-    let decoded2: DetachedReady =
-        serde_json::from_str(ready_buf2.trim()).expect("decode missing-task DetachedReady json");
-    assert!(!decoded2.ok);
-    assert_eq!(decoded2.exit_code, 1);
-    assert!(
-        decoded2.error.contains("999"),
-        "expected task 999 error in readiness payload: {decoded2:?}"
-    );
-}
-
-// TASKS-364: Process-startup `--ready-fd` adoption in `main` must reject
-// inherited non-FIFO descriptors (regular files, directories) and read-only
-// pipe descriptors before opening the repository or writing JSON.
-#[test]
-fn detached_startup_rejects_non_fifo_and_read_only_ready_fd() {
-    let env = TestEnv::new("RFD2");
-    env.create_task("Ready FD type check", "body 1");
-
-    // 1. Inherited writable regular file is rejected as non-FIFO and untouched.
-    let reg_path = env.tmp.path().join("not-a-fifo.txt");
-    let reg_file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&reg_path)
-        .expect("open regular file");
-    let reg_raw = reg_file.as_raw_fd();
-    assert!(reg_raw >= 3);
-    let mut cmd_reg = env.base_cmd(
-        &["__run-detached", &format!("--ready-fd={reg_raw}"), "1"],
-        &[],
-    );
-    cmd_reg
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let out_reg = spawn_with_inherited_fd(cmd_reg, reg_file)
-        .expect("spawn __run-detached with regular file")
-        .wait_with_output()
-        .expect("wait regular-file child");
-    let err_reg = String::from_utf8_lossy(&out_reg.stderr);
-    assert_eq!(out_reg.status.code(), Some(1), "err={err_reg:?}");
-    assert!(
-        err_reg.contains("invalid readiness descriptor") && err_reg.contains("not a pipe or FIFO"),
-        "expected non-FIFO error, got {err_reg:?}"
-    );
-    assert!(
-        fs::read_to_string(&reg_path).unwrap().is_empty(),
-        "regular file must not be written to when rejected"
-    );
-
-    // 2. Inherited directory FD is rejected as non-FIFO.
-    let dir_file = fs::File::open(env.tmp.path()).expect("open dir");
-    let dir_raw = dir_file.as_raw_fd();
-    assert!(dir_raw >= 3);
-    let mut cmd_dir = env.base_cmd(
-        &["__run-detached", &format!("--ready-fd={dir_raw}"), "1"],
-        &[],
-    );
-    cmd_dir
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let out_dir = spawn_with_inherited_fd(cmd_dir, dir_file)
-        .expect("spawn __run-detached with dir fd")
-        .wait_with_output()
-        .expect("wait dir child");
-    let err_dir = String::from_utf8_lossy(&out_dir.stderr);
-    assert_eq!(out_dir.status.code(), Some(1), "err={err_dir:?}");
-    assert!(
-        err_dir.contains("invalid readiness descriptor") && err_dir.contains("not a pipe or FIFO"),
-        "expected non-FIFO error for dir, got {err_dir:?}"
-    );
-
-    // 3. Inherited read-only end of a pipe is rejected as not open for writing.
-    let (pipe_r, _pipe_w) = io::pipe().expect("pipe");
-    let r_raw = pipe_r.as_raw_fd();
-    assert!(r_raw >= 3);
-    let mut cmd_ro = env.base_cmd(
-        &["__run-detached", &format!("--ready-fd={r_raw}"), "1"],
-        &[],
-    );
-    cmd_ro
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let out_ro = spawn_with_inherited_fd(cmd_ro, pipe_r)
-        .expect("spawn __run-detached with read-only pipe")
-        .wait_with_output()
-        .expect("wait read-only child");
-    let err_ro = String::from_utf8_lossy(&out_ro.stderr);
-    assert_eq!(out_ro.status.code(), Some(1), "err={err_ro:?}");
-    assert!(
-        err_ro.contains("invalid readiness descriptor") && err_ro.contains("not open for writing"),
-        "expected read-only pipe error, got {err_ro:?}"
-    );
-    assert_eq!(env.task_status(1), "open");
 }
 
 #[test]
@@ -1238,7 +818,7 @@ fn go_validates_topic_and_reference_title_before_commit() {
         );
     }
 
-    // Verify ZERO tasks were committed on `refs/heads/tasks`!
+    // Verify ZERO tasks were committed on `refs/heads/tasks`.
     let (code, out, err) = invoke_cli(&repo_dir, &home, &["list", "all"]);
     assert_eq!(code, 0, "{err}");
     assert!(

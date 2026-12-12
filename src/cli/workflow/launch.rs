@@ -1061,3 +1061,182 @@ pub fn launch_pi_with_detached(
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn styled_pres() -> Presentation {
+        Presentation::new(true, None, Some("xterm-256color"), 120)
+    }
+
+    #[test]
+    fn pi_json_progress_tool_events_and_missing_tool_name() {
+        let mut progress = PiJsonProgress::default();
+        let mut out = Vec::new();
+        let stream = concat!(
+            "{\"type\":\"tool_execution_start\",\"toolName\":\"bash\"}\n",
+            "{\"type\":\"tool_execution_start\"}\n",
+            "{\"type\":\"tool_execution_start\",\"toolName\":\"\\u001b[31mread\\u001b[0m\"}\n",
+            "{\"type\":\"tool_execution_end\",\"toolName\":\"bash\",\"isError\":false}\n",
+            "{\"type\":\"tool_execution_end\",\"toolName\":\"bash\"}\n",
+            "{\"type\":\"tool_execution_end\",\"toolName\":\"bash\",\"isError\":true}\n",
+            "{\"type\":\"tool_execution_end\",\"isError\":true}\n",
+        );
+        progress.push_bytes(stream.as_bytes(), &mut out, Presentation::default());
+        progress.finish(&mut out, Presentation::default());
+
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            concat!(
+                "Running bash...\n",
+                "Running ...\n",
+                "Running read...\n",
+                "bash reported an error (see `tasks tail`).\n",
+                " reported an error (see `tasks tail`).\n",
+            )
+        );
+    }
+
+    #[test]
+    fn pi_json_progress_message_end_roles_stop_reasons_and_ansi_needs_attention() {
+        let mut progress = PiJsonProgress::default();
+        let mut out = Vec::new();
+
+        // Non-assistant role is ignored and does not touch summary or failure.
+        let user_msg = "{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"ignored\"}]}}\n";
+        progress.push_bytes(user_msg.as_bytes(), &mut out, styled_pres());
+        assert!(out.is_empty());
+        assert!(progress.summary.is_empty());
+
+        // stopReason with explicit errorMessage sets failure.
+        let err_msg = "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"error\",\"errorMessage\":\"rate limited\",\"content\":[{\"type\":\"text\",\"text\":\"first\"},{\"type\":\"thinking\",\"thinking\":\"skip\"},{\"type\":\"text\",\"text\":\"second\"}]}}\n";
+        progress.push_bytes(err_msg.as_bytes(), &mut out, styled_pres());
+        assert_eq!(progress.failure, "rate limited");
+        assert_eq!(progress.summary, "first\nsecond");
+
+        // stopReason without errorMessage falls back to "Pi stopped: <reason>".
+        let len_msg = "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"length\",\"content\":[]}}\n";
+        progress.push_bytes(len_msg.as_bytes(), &mut out, styled_pres());
+        assert_eq!(progress.failure, "Pi stopped: length");
+        assert!(progress.summary.is_empty());
+
+        // Subsequent normal assistant message clears failure and highlights ANSI-stripped Needs attention:.
+        let attn_msg = "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{\"type\":\"text\",\"text\":\"  \\u001b[1mNeeds attention:\\u001b[0m blocked after ANSI  \"}]}}\n";
+        progress.push_bytes(attn_msg.as_bytes(), &mut out, styled_pres());
+        progress.finish(&mut out, styled_pres());
+
+        assert!(progress.failure.is_empty());
+        assert_eq!(progress.summary, "Needs attention: blocked after ANSI");
+        assert!(needs_attention(&progress.summary));
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            concat!(
+                "first\nsecond\n",
+                "\x1b[1;4mNeeds attention:\x1b[0m blocked after ANSI\n",
+            )
+        );
+    }
+
+    #[test]
+    fn pi_json_progress_skips_over_1mib_lines_and_parses_subsequent_events() {
+        let mut progress = PiJsonProgress::default();
+        let mut out = Vec::new();
+        let big_payload = "x".repeat(PI_PROGRESS_MAX_LINE + 64);
+        let stream = format!(
+            "{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{big_payload}\"}}]}}}}\n\
+             {{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Survived oversized line.\"}}]}}}}\n"
+        );
+
+        // Push in arbitrary small chunks to test buffered skip state across chunk boundaries.
+        for chunk in stream.as_bytes().chunks(8192) {
+            progress.push_bytes(chunk, &mut out, Presentation::default());
+        }
+        progress.finish(&mut out, Presentation::default());
+
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Survived oversized line.\n"
+        );
+        assert_eq!(progress.summary, "Survived oversized line.");
+
+        // Unterminated oversized line is dropped cleanly by finish().
+        let mut progress2 = PiJsonProgress::default();
+        let mut out2 = Vec::new();
+        progress2.push_bytes(big_payload.as_bytes(), &mut out2, Presentation::default());
+        progress2.finish(&mut out2, Presentation::default());
+        assert!(out2.is_empty());
+        assert!(progress2.summary.is_empty());
+    }
+
+    #[test]
+    fn pi_json_progress_handles_chunked_crlf_invalid_lines_and_unterminated_finish() {
+        let mut progress = PiJsonProgress::default();
+        let mut out = Vec::new();
+
+        // Invalid UTF-8, invalid JSON, and unrelated event types are ignored.
+        progress.push_bytes(
+            b"\xff\xfe\"message_end\"\n",
+            &mut out,
+            Presentation::default(),
+        );
+        progress.push_bytes(
+            b"{\"type\":\"message_end\" broken json\n{\"type\":\"other\"}\n",
+            &mut out,
+            Presentation::default(),
+        );
+
+        // Split a CRLF-terminated event and a final unterminated event across tiny chunks.
+        let line1 = b"{\"type\":\"tool_execution_start\",\"toolName\":\"edit\"}\r\n";
+        let line2 = b"{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Final line\"}]}}";
+        for &b in line1.iter().chain(line2.iter()) {
+            progress.push_bytes(&[b], &mut out, Presentation::default());
+        }
+        progress.finish(&mut out, Presentation::default());
+
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Running edit...\nFinal line\n"
+        );
+        assert_eq!(progress.summary, "Final line");
+    }
+
+    #[test]
+    fn needs_attention_matches_case_insensitively_at_prefix_only() {
+        assert!(needs_attention("Needs attention: details"));
+        assert!(needs_attention("needs attention: lowercase"));
+        assert!(needs_attention("NEEDS ATTENTION:"));
+        assert!(!needs_attention("Needs attention"));
+        assert!(!needs_attention("Prefix Needs attention: mid"));
+        assert!(!needs_attention(""));
+    }
+
+    #[test]
+    fn short_result_truncates_by_unicode_scalar_count_after_stripping_ansi() {
+        assert_eq!(
+            short_result("  \x1b[1mDone\x1b[0m  "),
+            "Done",
+            "short text should be trimmed and ANSI-stripped"
+        );
+
+        // Exactly 1200 multibyte Unicode scalar values must not be truncated.
+        let exact_1200 = "é".repeat(1200);
+        let styled_1200 = format!("\x1b[32m{exact_1200}\x1b[0m");
+        assert_eq!(short_result(&styled_1200), exact_1200);
+
+        // 1500 multibyte scalar values truncate to 1200 plus footer.
+        let over_1200 = "é".repeat(1500);
+        let expected = format!("{exact_1200}\n(See the session for the rest.)");
+        assert_eq!(short_result(&over_1200), expected);
+    }
+
+    #[test]
+    fn safe_run_result_note_fences_only_when_conflict_markers_present() {
+        assert_eq!(safe_run_result_note("Plain summary."), "Plain summary.");
+        let with_conflict = "<<<<<<< HEAD\n```\nours\n=======\ntheirs\n>>>>>>> branch";
+        assert_eq!(
+            safe_run_result_note(with_conflict),
+            format!("````text\n{with_conflict}\n````")
+        );
+    }
+}

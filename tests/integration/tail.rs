@@ -6,9 +6,8 @@ use std::time::Duration;
 
 use crate::common::PidGuard;
 use crate::fixtures::{
-    PtyRunConfig, clean_env, init_tasks_repo_with, invoke_cli, prepend_path, run_git,
+    PtyRunConfig, TestEnv, clean_env, init_tasks_repo_with, invoke_cli, run_git,
     run_tasks_pty_combined, run_tasks_pty_until, tasks_cmd, test_sig_env, wait_child_exit,
-    write_executable,
 };
 use tasks::cli::workflow::{TaskSessionRecord, legacy_session_launch_path, write_task_session};
 use tasks::discovery::{OpenHooks, open_fail_closed};
@@ -24,44 +23,29 @@ fn pty_cfg<'a>(extra_env: &'a [(&'a str, &'a str)]) -> PtyRunConfig<'a> {
 
 #[test]
 fn tail_pty_header_styling_no_color_and_no_follow_flag() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo_with(&tmp, "TAIL", None, false);
-    fs::write(repo.join(".gitignore"), ".agent-worktrees/\n").unwrap();
-    run_git(&repo, &["add", ".gitignore"]);
-    run_git(&repo, &["commit", "-m", "ignore worktrees"]);
-    let (code, _, err) = invoke_cli(&repo, &home, &["init"]);
-    assert_eq!(code, 0, "{err}");
-    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Task one", "--body", "Do it"]);
-    assert_eq!(code, 0, "{err}");
-
-    let bin_dir = tmp.path().join("bin");
-    fs::create_dir(&bin_dir).unwrap();
-    let mock_pi = bin_dir.join("pi");
-    write_executable(
-        &mock_pi,
-        r#"#!/bin/sh
-session=""
-prev=""
-for a in "$@"; do
-  if [ "$prev" = "--session" ]; then session="$a"; fi
-  prev="$a"
-done
-printf '{"type":"message","message":{"role":"user","content":[{"type":"text","text":"Hello"}]}}\n' >> "$session"
+    let env = TestEnv::new("TAIL");
+    env.create_task("Task one", "Do it");
+    env.install_mock_pi_with_session(
+        r#"printf '{"type":"message","message":{"role":"user","content":[{"type":"text","text":"Hello"}]}}\n' >> "$session"
 printf '{"type":"message","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Hmm"},{"type":"text","text":"Checking"},{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"echo ok"}}]}}\n' >> "$session"
 printf '{"type":"message","message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","content":[{"type":"text","text":"ok\\n"}],"isError":false}}\n' >> "$session"
-printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Needs attention: API key required."}]}}\n'
-"#,
+printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Needs attention: API key required."}]}}\n'"#,
     );
-    let path_env = prepend_path(&bin_dir);
+    let path_env = env.path_env();
+    let xdg_str = env.xdg_dir.to_string_lossy().into_owned();
 
-    let (code, _) =
-        run_tasks_pty_combined(&repo, &home, &["run", "1"], pty_cfg(&[("PATH", &path_env)]));
+    let (code, _) = run_tasks_pty_combined(
+        &env.repo_dir,
+        env.tmp.path(),
+        &["run", "1"],
+        pty_cfg(&[("PATH", &path_env), ("XDG_CONFIG_HOME", &xdg_str)]),
+    );
     assert_eq!(code, 1);
 
     // `tasks tail 1` prints stderr header and styled entries on PTY.
     let tail_pty = run_tasks_pty_until(
-        &repo,
-        &home,
+        &env.repo_dir,
+        env.tmp.path(),
         &["tail", "1"],
         pty_cfg(&[]),
         "[result bash: ok]",
@@ -80,8 +64,8 @@ printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop",
 
     // `NO_COLOR=""` (present, even empty) disables ANSI color in `tasks tail` on a PTY.
     let tail_no_color = run_tasks_pty_until(
-        &repo,
-        &home,
+        &env.repo_dir,
+        env.tmp.path(),
         &["tail", "1"],
         pty_cfg(&[("NO_COLOR", "")]),
         "[result bash: ok]",
@@ -95,7 +79,7 @@ printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop",
     );
 
     // Undocumented `--no-follow` flag is rejected with exit code 2.
-    let (code, out, err) = invoke_cli(&repo, &home, &["tail", "1", "--no-follow"]);
+    let (code, out, err) = env.invoke_cli(&["tail", "1", "--no-follow"]);
     assert_eq!(code, 2, "stdout={out:?} stderr={err:?}");
     assert!(out.is_empty());
     assert!(

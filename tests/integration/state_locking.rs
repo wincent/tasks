@@ -135,26 +135,14 @@ fn run_prefix_task_lock_avoids_collision_with_live_run_lock() {
     let live_lock = run_lock_path(&run_state, 1);
 
     let observed_locks = run_repo.tmp.path().join("observed.txt");
-    run_repo.install_mock_pi(&format!(
-        r#"#!/bin/sh
-set -eu
-SESSION=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --session) SESSION="$2"; shift 2 ;;
-    --) shift; break ;;
-    *) shift ;;
-  esac
-done
-WT=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$SESSION")
-[ -f "{op}" ] && echo "op_exists=1" >> "{obs}"
+    run_repo.install_mock_pi_with_session(&format!(
+        r#"[ -f "{op}" ] && echo "op_exists=1" >> "{obs}"
 [ -f "{live}" ] && echo "live_exists=1" >> "{obs}"
-cd "$WT"
+cd "$wt"
 echo "implemented" > run-1.txt
 git add run-1.txt
 git commit -q -m "feat: implement RUN-1"
-echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Implemented RUN-1."}}]}}}}'
-"#,
+echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Implemented RUN-1."}}]}}}}'"#,
         op = op_lock.display(),
         live = live_lock.display(),
         obs = observed_locks.display(),

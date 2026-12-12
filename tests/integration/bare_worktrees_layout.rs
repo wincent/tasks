@@ -1,9 +1,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use crate::common::{ProcessGroupGuard, pid_alive};
 use crate::fixtures::{
     BareRepoWorktreesLayout, CliOpts, clean_env, init_tasks_repo, invoke_cli, invoke_cli_with,
-    run_git, sig_env_at as sig_env, write_executable,
+    mock_pi_session_script, parse_bg_pid, prepend_path, run_git, sig_env_at as sig_env, tasks_cmd,
+    wait_until, write_executable,
 };
 use tasks::cli::{CliContext, run_cli};
 use tasks::discovery::{OpenHooks, open_fail_closed};
@@ -603,5 +606,169 @@ fn bare_repo_worktrees_dot_git_dir_and_subdirs_reject_mutating_commands_and_allo
     assert_eq!(
         run_git(&layout.main_wt, &["rev-parse", BRANCH]),
         head_before
+    );
+}
+
+struct BareContainerFixture {
+    _tmp: TempDir,
+    home: PathBuf,
+    cap_dir: PathBuf,
+    container: PathBuf,
+    bare_git: PathBuf,
+    main_wt: PathBuf,
+    path_val: String,
+}
+
+impl BareContainerFixture {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let cap_dir = tmp.path().join("captures");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&cap_dir).unwrap();
+
+        let layout = BareRepoWorktreesLayout::init_tasks(&tmp, "BARE", None, false);
+
+        write_executable(
+            &bin_dir.join("pi"),
+            &mock_pi_session_script(&format!(
+                r#"{{
+  printf 'PWD=%s\n' "$(pwd -P)"
+  printf 'WT=%s\n' "$wt"
+  printf 'TASKS_ID=%s\n' "${{TASKS_ID:-}}"
+}} > "{cap}/task-${{TASKS_NUMBER}}.txt"
+cd "$wt"
+printf 'bare-work-%s\n' "${{TASKS_NUMBER}}" > "bare-${{TASKS_NUMBER}}.txt"
+git add "bare-${{TASKS_NUMBER}}.txt"
+git commit -q -m "feat: bare task ${{TASKS_NUMBER}}"
+echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Completed bare task '"${{TASKS_NUMBER}}"'"}}]}}}}'"#,
+                cap = cap_dir.display()
+            )),
+        );
+
+        let path_val = prepend_path(&bin_dir);
+        Self {
+            _tmp: tmp,
+            home: layout.home,
+            cap_dir,
+            container: layout.container,
+            bare_git: layout.bare_git,
+            main_wt: layout.main_wt,
+            path_val,
+        }
+    }
+
+    fn run_in(&self, dir: &Path, args: &[&str]) -> (i32, String, String) {
+        let mut cmd = tasks_cmd(dir, &self.home);
+        cmd.args(args)
+            .env("PATH", &self.path_val)
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "safe.bareRepository")
+            .env("GIT_CONFIG_VALUE_0", "explicit");
+        let out = cmd.output().expect("spawn tasks");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+}
+
+#[test]
+fn tasks_go_foreground_from_bare_repo_worktrees_root() {
+    let fx = BareContainerFixture::new();
+    let canon_container = fs::canonicalize(&fx.container).unwrap();
+
+    let (code, out, err) = fx.run_in(&fx.container, &["go", "Foreground bare go"]);
+    assert_eq!(code, 0, "tasks go failed:\nout={out}\nerr={err}");
+    assert!(
+        out.contains("BARE-1 (Foreground bare go) merged into local main."),
+        "out={out}"
+    );
+    assert!(fx.container.join("tasks").is_dir());
+    assert_eq!(
+        fs::read_to_string(fx.main_wt.join("bare-1.txt")).unwrap(),
+        "bare-work-1\n"
+    );
+    let cap1 = fs::read_to_string(fx.cap_dir.join("task-1.txt")).unwrap();
+    assert!(
+        cap1.contains(&format!("PWD={}\n", canon_container.display())),
+        "expected pi cwd to be container root, got:\n{cap1}"
+    );
+    assert!(
+        cap1.contains(&format!(
+            "WT={}/.agent-worktrees/bare-1",
+            canon_container.display()
+        )),
+        "expected worktree under container/.agent-worktrees, got:\n{cap1}"
+    );
+    assert!(
+        !fx.container.join(".agent-worktrees/bare-1").exists(),
+        "merged task worktree should be auto-removed"
+    );
+}
+
+#[test]
+fn tasks_go_background_from_bare_repo_worktrees_root() {
+    let fx = BareContainerFixture::new();
+    let mut guard = ProcessGroupGuard::new();
+
+    let (code, out, err) = fx.run_in(&fx.container, &["go", "--background", "Background bare go"]);
+    assert_eq!(
+        code, 0,
+        "tasks go --background failed:\nout={out}\nerr={err}"
+    );
+    assert!(out.contains("BARE-1: Background bare go"), "out={out}");
+    assert!(out.contains("Checkout: "), "out={out}");
+    let bg_pid = parse_bg_pid(&out);
+    guard.push(bg_pid);
+    wait_until(
+        Duration::from_secs(15),
+        "background bare go worker to finish and merge",
+        || !pid_alive(bg_pid) && fx.main_wt.join("bare-1.txt").is_file(),
+    );
+    assert_eq!(
+        fs::read_to_string(fx.main_wt.join("bare-1.txt")).unwrap(),
+        "bare-work-1\n"
+    );
+}
+
+#[test]
+fn tasks_run_from_bare_repo_worktrees_root() {
+    let fx = BareContainerFixture::new();
+
+    let (code, _, err) = fx.run_in(
+        &fx.container,
+        &["create", "Run bare task", "--body", "Run it"],
+    );
+    assert_eq!(code, 0, "tasks create 1 failed: {err}");
+    let (code, out, err) = fx.run_in(&fx.container, &["run", "1"]);
+    assert_eq!(code, 0, "tasks run 1 failed:\nout={out}\nerr={err}");
+    assert!(
+        out.contains("BARE-1 (Run bare task) merged into local main."),
+        "out={out}"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.main_wt.join("bare-1.txt")).unwrap(),
+        "bare-work-1\n"
+    );
+}
+
+#[test]
+fn tasks_go_from_inside_bare_dot_git_fails_closed() {
+    let fx = BareContainerFixture::new();
+
+    let (code, _, err) = fx.run_in(&fx.bare_git, &["go", "Blocked inside dot git"]);
+    assert_eq!(code, 1, "tasks go inside .git/ must fail");
+    assert!(
+        err.contains("run task commands from a worktree or project root"),
+        "got: {err}"
+    );
+    let d_env = clean_env(&fx.home);
+    let opened_after = open_fail_closed(&fx.main_wt, &d_env, &OpenHooks::default()).unwrap();
+    let store_after = TaskStore::open(&opened_after, &d_env).unwrap();
+    assert!(
+        store_after.read(1).is_err(),
+        "rejected tasks go inside .git/ must not create BARE-1"
     );
 }

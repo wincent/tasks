@@ -596,24 +596,13 @@ fn parallel_end_to_end_real_binary_with_mock_pi_and_nono_stderr() {
     fx.create_task("Beta feature", "implement beta");
     fx.create_task("Gamma blocked", "will block");
 
-    fx.install_mock_pi(
-        r#"#!/bin/sh
-set -e
-echo "nono v0.9.0 capability sandbox: granting read/write to /repo" >&2
+    fx.install_mock_pi_with_session(
+        r#"echo "nono v0.9.0 capability sandbox: granting read/write to /repo" >&2
 echo "nono: proxy listening on 127.0.0.1:12345" >&2
-session=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --session) session="$2"; shift 2 ;;
-    --) shift; break ;;
-    *) shift ;;
-  esac
-done
 if [ "${TASKS_NUMBER:-}" = "3" ]; then
   echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Needs attention: unit tests failed on gamma"}]}}'
   exit 0
 fi
-wt=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$session")
 cd "$wt"
 echo "implemented task ${TASKS_NUMBER}" > "task-${TASKS_NUMBER}.txt"
 git add "task-${TASKS_NUMBER}.txt"
@@ -948,4 +937,32 @@ fn parallel_reports_final_status_for_heading_filename_mismatch() {
         blocked_str.contains("EXAMPLE-3  blocked  Blocked heading\n"),
         "expected blocked summary for mismatched ticket, got: {blocked_str:?}"
     );
+}
+
+#[test]
+fn tasks_run_parallel_propagates_worker_exit_code() {
+    let env = TestEnv::new("EXC");
+    env.create_task("Parallel ok", "body");
+    env.create_task("Parallel fails 42", "body");
+    env.install_mock_pi(
+        r#"#!/bin/sh
+case "${TASKS_NUMBER}" in
+  1)
+    echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"No changes needed."}]}}'
+    exit 0
+    ;;
+  2)
+    exit 42
+    ;;
+esac
+"#,
+    );
+
+    let (code, out, err) = env.run_tasks(&["run", "--parallel", "1", "2"], &[]);
+    assert_eq!(
+        code, 42,
+        "expected parallel exit 42, out={out:?} err={err:?}"
+    );
+    assert_eq!(env.task_status(1), "closed");
+    assert_eq!(env.task_status(2), "blocked");
 }

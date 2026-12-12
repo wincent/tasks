@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::fixtures::{
-    CliOpts, PtyRunConfig, SplitPtyMode, clean_env, init_tasks_repo, init_tasks_repo_with,
+    CliOpts, PtyRunConfig, SplitPtyMode, TestEnv, clean_env, init_tasks_repo, init_tasks_repo_with,
     invoke_cli, invoke_cli_with as invoke, prepend_path, run_git_with_home, run_tasks_piped,
     run_tasks_pty_combined, set_task_status, spawn_split_pty, tasks_cmd, write_executable,
 };
@@ -341,167 +341,143 @@ fn mutation_confirmations_tty_and_piped() {
 }
 
 #[test]
-fn merge_headlines_destination_width_and_conflict_presentation() {
-    // 1. Destination width ellipsizing matching Go TestMergeHeadlinesUseDestinationWidth.
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo_dir, home) = init_tasks_repo(&tmp, "EXAMPLE");
-        let (code, _, err) = invoke(
-            &repo_dir,
-            &[
-                "create",
-                "界界界 Review the feature",
-                "--body",
-                "requirements",
-            ],
-            CliOpts::piped(&home),
-        );
-        assert_eq!(code, 0, "{err}");
+fn merge_headlines_use_destination_width_for_ellipsizing() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo(&tmp, "EXAMPLE");
+    let (code, _, err) = invoke(
+        &repo_dir,
+        &[
+            "create",
+            "界界界 Review the feature",
+            "--body",
+            "requirements",
+        ],
+        CliOpts::piped(&home),
+    );
+    assert_eq!(code, 0, "{err}");
 
-        let wt = tmp.path().join("wt-1");
-        run_git_with_home(&repo_dir, &home, &["branch", "task/example-1", "main"]);
-        run_git_with_home(
-            &repo_dir,
-            &home,
-            &["worktree", "add", wt.to_str().unwrap(), "task/example-1"],
-        );
-        fs::write(wt.join("feature.txt"), "done\n").unwrap();
-        run_git_with_home(&wt, &home, &["add", "feature.txt"]);
-        run_git_with_home(&wt, &home, &["commit", "-m", "implement"]);
+    let wt = tmp.path().join("wt-1");
+    run_git_with_home(&repo_dir, &home, &["branch", "task/example-1", "main"]);
+    run_git_with_home(
+        &repo_dir,
+        &home,
+        &["worktree", "add", wt.to_str().unwrap(), "task/example-1"],
+    );
+    fs::write(wt.join("feature.txt"), "done\n").unwrap();
+    run_git_with_home(&wt, &home, &["add", "feature.txt"]);
+    run_git_with_home(&wt, &home, &["commit", "-m", "implement"]);
 
-        let opts = CliOpts {
-            stdout_columns: 50,
-            stderr_columns: 47,
-            ..styled_opts(&home)
-        };
-        let (code, out, err) = invoke(&repo_dir, &["merge", "1"], opts);
-        assert_eq!(code, 0, "err={err}");
-        assert_eq!(
-            err,
-            "🔄 \x1b[1;36mMerging\x1b[0m \x1b[4mEXAMPLE-1\x1b[0m (\x1b[3m界界…\x1b[0m) into local main...\n"
-        );
-        assert_eq!(
-            out,
-            "✅ \x1b[4mEXAMPLE-1\x1b[0m (\x1b[3m界界界 Rev…\x1b[0m) \x1b[1;32mmerged into local main.\x1b[0m\n"
-        );
-    }
-
-    // 2. Merge conflict presentation across styled, NO_COLOR, dumb, and piped modes.
-    // A merge conflict leaves `main` unchanged, so build the conflicted repository
-    // once and exercise all four presentation modes against it.
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo_dir, home) = init_tasks_repo(&tmp, "EXAMPLE");
-        fs::write(repo_dir.join("conflict"), "base\n").unwrap();
-        run_git_with_home(&repo_dir, &home, &["add", "conflict"]);
-        run_git_with_home(&repo_dir, &home, &["commit", "-m", "base conflict file"]);
-
-        let (code, _, err) = invoke(
-            &repo_dir,
-            &["create", "Conflict", "--body", "requirements"],
-            CliOpts::piped(&home),
-        );
-        assert_eq!(code, 0, "{err}");
-
-        let wt = fs::canonicalize(tmp.path()).unwrap().join("wt-conflict");
-        run_git_with_home(&repo_dir, &home, &["branch", "task/example-1", "main"]);
-        run_git_with_home(
-            &repo_dir,
-            &home,
-            &["worktree", "add", wt.to_str().unwrap(), "task/example-1"],
-        );
-        fs::write(wt.join("conflict"), "task\n").unwrap();
-        run_git_with_home(&wt, &home, &["add", "conflict"]);
-        run_git_with_home(&wt, &home, &["commit", "-m", "task side"]);
-
-        fs::write(repo_dir.join("conflict"), "main\n").unwrap();
-        run_git_with_home(&repo_dir, &home, &["add", "conflict"]);
-        run_git_with_home(&repo_dir, &home, &["commit", "-m", "main side"]);
-
-        let wt_disp = wt.display();
-        for (name, styled, mode_opts) in [
-            ("styled", true, styled_opts(&home)),
-            ("no_color", false, no_color_opts(&home)),
-            ("dumb", false, dumb_opts(&home)),
-            ("piped", false, CliOpts::piped(&home)),
-        ] {
-            let (code, out, err) = invoke(&repo_dir, &["merge", "1"], mode_opts);
-            assert_eq!(code, 1, "{name}: expected conflict exit 1");
-            assert!(out.is_empty(), "{name}: stdout must be empty, got {out:?}");
-            let want_err = if styled {
-                format!(
-                    "🔄 \x1b[1;36mMerging\x1b[0m \x1b[4mEXAMPLE-1\x1b[0m (\x1b[3mConflict\x1b[0m) into local main...\n🚫 EXAMPLE-1 needs attention: \x1b[4mmerge conflict; main is unchanged\x1b[0m. In {wt_disp}, merge main, resolve and commit, then retry with `tasks merge 1`.\n"
-                )
-            } else {
-                format!(
-                    "Merging EXAMPLE-1 (Conflict) into local main...\nEXAMPLE-1 needs attention: merge conflict; main is unchanged. In {wt_disp}, merge main, resolve and commit, then retry with `tasks merge 1`.\n"
-                )
-            };
-            assert_eq!(err, want_err, "{name}: stderr mismatch");
-
-            // Task status should now be recorded as blocked.
-            let (_, list_out, _) = invoke(&repo_dir, &["list", "blocked"], CliOpts::piped(&home));
-            assert!(
-                list_out.contains("EXAMPLE-1\tblocked\tConflict"),
-                "{name}: expected blocked status, got {list_out:?}"
-            );
-        }
-    }
+    let opts = CliOpts {
+        stdout_columns: 50,
+        stderr_columns: 47,
+        ..styled_opts(&home)
+    };
+    let (code, out, err) = invoke(&repo_dir, &["merge", "1"], opts);
+    assert_eq!(code, 0, "err={err}");
+    assert_eq!(
+        err,
+        "🔄 \x1b[1;36mMerging\x1b[0m \x1b[4mEXAMPLE-1\x1b[0m (\x1b[3m界界…\x1b[0m) into local main...\n"
+    );
+    assert_eq!(
+        out,
+        "✅ \x1b[4mEXAMPLE-1\x1b[0m (\x1b[3m界界界 Rev…\x1b[0m) \x1b[1;32mmerged into local main.\x1b[0m\n"
+    );
 }
 
 #[test]
-fn launch_pi_completion_headlines_in_real_pty() {
+fn merge_conflict_presentation_across_tty_and_piped_modes() {
+    // A merge conflict leaves `main` unchanged, so build the conflicted repository
+    // once and exercise all four presentation modes against it.
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo(&tmp, "EXAMPLE");
+    fs::write(repo_dir.join("conflict"), "base\n").unwrap();
+    run_git_with_home(&repo_dir, &home, &["add", "conflict"]);
+    run_git_with_home(&repo_dir, &home, &["commit", "-m", "base conflict file"]);
 
-    for title in [
-        "Ready for review task",
-        "No changes task",
-        "Done remains task",
-    ] {
-        let (code, _, err) = invoke_cli(&repo_dir, &home, &["create", title, "--body", "details"]);
-        assert_eq!(code, 0, "{err}");
-    }
-    set_task_status(&repo_dir, &home, 3, "done");
-
-    // Fake `pi` executable that commits when FAKE_PI_COMMIT=1, otherwise exits cleanly.
-    let fake_bin = tmp.path().join("bin");
-    fs::create_dir_all(&fake_bin).unwrap();
-    let fake_pi = fake_bin.join("pi");
-    write_executable(
-        &fake_pi,
-        r#"#!/bin/sh
-set -e
-session=""
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --session) session="$2"; shift 2 ;;
-        --) shift; break ;;
-        *) shift ;;
-    esac
-done
-if [ "${FAKE_PI_COMMIT:-0}" = "1" ]; then
-    wt=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$session")
-    printf 'impl\n' > "$wt/work.txt"
-    git -C "$wt" add work.txt
-    git -C "$wt" -c user.name=Tester -c user.email=tester@example.invalid -c commit.gpgsign=false commit -q -m "fake pi work"
-fi
-exit 0
-"#,
+    let (code, _, err) = invoke(
+        &repo_dir,
+        &["create", "Conflict", "--body", "requirements"],
+        CliOpts::piped(&home),
     );
+    assert_eq!(code, 0, "{err}");
 
-    let path_env = prepend_path(&fake_bin);
-
-    // 1. `tasks run 1 --no-merge` with commit -> `✅ ... ready for review.`
-    let (code, out) = run_tasks_pty_combined(
+    let wt = fs::canonicalize(tmp.path()).unwrap().join("wt-conflict");
+    run_git_with_home(&repo_dir, &home, &["branch", "task/example-1", "main"]);
+    run_git_with_home(
         &repo_dir,
         &home,
-        &["run", "1", "--no-merge"],
-        PtyRunConfig {
-            extra_env: &[("PATH", &path_env), ("FAKE_PI_COMMIT", "1")],
-            ..PtyRunConfig::default()
-        },
+        &["worktree", "add", wt.to_str().unwrap(), "task/example-1"],
     );
+    fs::write(wt.join("conflict"), "task\n").unwrap();
+    run_git_with_home(&wt, &home, &["add", "conflict"]);
+    run_git_with_home(&wt, &home, &["commit", "-m", "task side"]);
+
+    fs::write(repo_dir.join("conflict"), "main\n").unwrap();
+    run_git_with_home(&repo_dir, &home, &["add", "conflict"]);
+    run_git_with_home(&repo_dir, &home, &["commit", "-m", "main side"]);
+
+    let wt_disp = wt.display();
+    for (name, styled, mode_opts) in [
+        ("styled", true, styled_opts(&home)),
+        ("no_color", false, no_color_opts(&home)),
+        ("dumb", false, dumb_opts(&home)),
+        ("piped", false, CliOpts::piped(&home)),
+    ] {
+        let (code, out, err) = invoke(&repo_dir, &["merge", "1"], mode_opts);
+        assert_eq!(code, 1, "{name}: expected conflict exit 1");
+        assert!(out.is_empty(), "{name}: stdout must be empty, got {out:?}");
+        let want_err = if styled {
+            format!(
+                "🔄 \x1b[1;36mMerging\x1b[0m \x1b[4mEXAMPLE-1\x1b[0m (\x1b[3mConflict\x1b[0m) into local main...\n🚫 EXAMPLE-1 needs attention: \x1b[4mmerge conflict; main is unchanged\x1b[0m. In {wt_disp}, merge main, resolve and commit, then retry with `tasks merge 1`.\n"
+            )
+        } else {
+            format!(
+                "Merging EXAMPLE-1 (Conflict) into local main...\nEXAMPLE-1 needs attention: merge conflict; main is unchanged. In {wt_disp}, merge main, resolve and commit, then retry with `tasks merge 1`.\n"
+            )
+        };
+        assert_eq!(err, want_err, "{name}: stderr mismatch");
+
+        // Task status should now be recorded as blocked.
+        let (_, list_out, _) = invoke(&repo_dir, &["list", "blocked"], CliOpts::piped(&home));
+        assert!(
+            list_out.contains("EXAMPLE-1\tblocked\tConflict"),
+            "{name}: expected blocked status, got {list_out:?}"
+        );
+    }
+}
+
+fn setup_completion_headline_env(title: &str, commit_work: bool) -> TestEnv {
+    let env = TestEnv::new("EXAMPLE");
+    env.create_task(title, "details");
+    if commit_work {
+        env.install_mock_pi_with_session(
+            r#"printf 'impl\n' > "$wt/work.txt"
+git -C "$wt" add work.txt
+git -C "$wt" -c user.name=Tester -c user.email=tester@example.invalid -c commit.gpgsign=false commit -q -m "fake pi work"
+exit 0"#,
+        );
+    } else {
+        env.install_mock_pi("#!/bin/sh\nexit 0\n");
+    }
+    env
+}
+
+fn run_styled_pty_in_env(env: &TestEnv, args: &[&str]) -> (i32, String) {
+    let path_env = env.path_env();
+    let xdg_str = env.xdg_dir.to_string_lossy().into_owned();
+    run_tasks_pty_combined(
+        &env.repo_dir,
+        env.tmp.path(),
+        args,
+        PtyRunConfig::with_env(&[("PATH", &path_env), ("XDG_CONFIG_HOME", &xdg_str)]),
+    )
+}
+
+#[test]
+fn launch_pi_ready_for_review_headline_in_real_pty() {
+    let env = setup_completion_headline_env("Ready for review task", true);
+
+    let (code, out) = run_styled_pty_in_env(&env, &["run", "1", "--no-merge"]);
     assert_eq!(code, 0, "run --no-merge failed:\n{out}");
     assert!(
         out.contains("\x1b[4mEXAMPLE-1\x1b[0m: \x1b[3mReady for review task\x1b[0m\n"),
@@ -513,39 +489,32 @@ exit 0
         ),
         "missing ready for review headline:\n{out:?}"
     );
+}
 
-    // 2. `tasks run 2` with no changes -> `✅ ... closed without changes.`
-    let (code, out) = run_tasks_pty_combined(
-        &repo_dir,
-        &home,
-        &["run", "2"],
-        PtyRunConfig {
-            extra_env: &[("PATH", &path_env), ("FAKE_PI_COMMIT", "0")],
-            ..PtyRunConfig::default()
-        },
-    );
+#[test]
+fn launch_pi_closed_without_changes_headline_in_real_pty() {
+    let env = setup_completion_headline_env("No changes task", false);
+
+    let (code, out) = run_styled_pty_in_env(&env, &["run", "1"]);
     assert_eq!(code, 0, "run no-changes failed:\n{out}");
     assert!(
         out.contains(
-            "✅ \x1b[4mEXAMPLE-2\x1b[0m (\x1b[3mNo changes task\x1b[0m) \x1b[1;32mclosed without changes\x1b[0m.\n"
+            "✅ \x1b[4mEXAMPLE-1\x1b[0m (\x1b[3mNo changes task\x1b[0m) \x1b[1;32mclosed without changes\x1b[0m.\n"
         ),
         "missing closed without changes headline:\n{out:?}"
     );
+}
 
-    // 3. `tasks pi 3` on a `done` task with no changes -> `ℹ️ ... remains done without new changes.`
-    let (code, out) = run_tasks_pty_combined(
-        &repo_dir,
-        &home,
-        &["pi", "3"],
-        PtyRunConfig {
-            extra_env: &[("PATH", &path_env), ("FAKE_PI_COMMIT", "0")],
-            ..PtyRunConfig::default()
-        },
-    );
+#[test]
+fn launch_pi_remains_done_without_changes_headline_in_real_pty() {
+    let env = setup_completion_headline_env("Done remains task", false);
+    set_task_status(&env.repo_dir, env.tmp.path(), 1, "done");
+
+    let (code, out) = run_styled_pty_in_env(&env, &["pi", "1"]);
     assert_eq!(code, 0, "pi remains done failed:\n{out}");
     assert!(
         out.contains(
-            "ℹ️ \x1b[4mEXAMPLE-3\x1b[0m (\x1b[3mDone remains task\x1b[0m) \x1b[1;36mremains done without new changes\x1b[0m.\n"
+            "ℹ️ \x1b[4mEXAMPLE-1\x1b[0m (\x1b[3mDone remains task\x1b[0m) \x1b[1;36mremains done without new changes\x1b[0m.\n"
         ),
         "missing remains done headline:\n{out:?}"
     );
@@ -743,7 +712,7 @@ fn program_status_run_and_pi_tty_config_and_env_overrides() {
 }
 
 #[test]
-fn run_missing_pi_preflight_and_needs_attention_styling() {
+fn run_missing_pi_preflight_fails_before_worktree_creation() {
     let tmp = TempDir::new().unwrap();
     let (repo, home) = init_tasks_repo_with(&tmp, "RUN", None, false);
     fs::write(repo.join(".gitignore"), ".agent-worktrees/\n").unwrap();
@@ -754,7 +723,6 @@ fn run_missing_pi_preflight_and_needs_attention_styling() {
     let (code, _, err) = invoke_cli(&repo, &home, &["create", "Task one", "--body", "Do it"]);
     assert_eq!(code, 0, "{err}");
 
-    // Missing `pi` on PATH fails cleanly BEFORE creating a worktree or printing launch header.
     let empty_bin = TempDir::new().unwrap();
     let (code, out, err) = run_tasks_piped(
         &repo,
@@ -766,24 +734,25 @@ fn run_missing_pi_preflight_and_needs_attention_styling() {
     assert!(out.is_empty(), "{out:?}");
     assert_eq!(err.trim(), "tasks: pi executable not found on PATH");
     assert!(!repo.join(".agent-worktrees").exists());
+}
 
-    // Mock `pi` returning `Needs attention:` on TTY highlights the label bold+underline.
-    let bin_dir = tmp.path().join("bin");
-    fs::create_dir(&bin_dir).unwrap();
-    let mock_pi = bin_dir.join("pi");
-    write_executable(
-        &mock_pi,
+#[test]
+fn run_needs_attention_label_styled_on_tty() {
+    let env = TestEnv::new("RUN");
+    env.create_task("Task one", "Do it");
+    env.install_mock_pi(
         r#"#!/bin/sh
 printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Needs attention: API key required."}]}}\n'
 "#,
     );
-    let path_env = prepend_path(&bin_dir);
+    let path_env = env.path_env();
+    let xdg_str = env.xdg_dir.to_string_lossy().into_owned();
 
     let (code, pty_out) = run_tasks_pty_combined(
-        &repo,
-        &home,
+        &env.repo_dir,
+        env.tmp.path(),
         &["run", "1"],
-        PtyRunConfig::with_env(&[("PATH", &path_env)])
+        PtyRunConfig::with_env(&[("PATH", &path_env), ("XDG_CONFIG_HOME", &xdg_str)])
             .with_cols(100)
             .with_disable_onlcr(false),
     );

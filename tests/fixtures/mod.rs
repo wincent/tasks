@@ -1810,6 +1810,35 @@ impl<F: FnOnce()> Write for TriggerWriter<F> {
     }
 }
 
+/// Build a POSIX `sh` mock `pi` script that extracts `--session` into
+/// `$session` and its JSONL header `"cwd"` into `$wt` (stopping at `--` and
+/// preserving `"$@"` intact), then executes `body` under `set -e`.
+pub fn mock_pi_session_script(body: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+set -e
+session=""
+_pi_prev=""
+for _pi_arg in "$@"; do
+  if [ "$_pi_prev" = "--session" ]; then
+    session="$_pi_arg"
+    _pi_prev=""
+    continue
+  fi
+  case "$_pi_arg" in
+    --) break ;;
+    --session) _pi_prev="--session" ;;
+  esac
+done
+wt=""
+if [ -n "$session" ] && [ -f "$session" ]; then
+  wt=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$session")
+fi
+{body}
+"#
+    )
+}
+
 /// Shared isolated repository + mock `pi` launcher test harness.
 pub struct TestEnv {
     pub tmp: TempDir,
@@ -1844,6 +1873,10 @@ impl TestEnv {
 
     pub fn install_mock_pi(&self, script: &str) {
         write_executable(&self.bin_dir.join("pi"), script);
+    }
+
+    pub fn install_mock_pi_with_session(&self, body: &str) {
+        self.install_mock_pi(&mock_pi_session_script(body));
     }
 
     pub fn path_env(&self) -> String {
@@ -2361,5 +2394,41 @@ mod tests {
         assert_eq!(writer.bytes(), b"WAIT\nREADY\nMORE READY\n");
         assert_eq!(writer.into_string(), "WAIT\nREADY\nMORE READY\n");
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn mock_pi_session_script_extracts_session_and_cwd_without_mutating_args() {
+        let tmp = TempDir::new().unwrap();
+        let session = tmp.path().join("s.jsonl");
+        fs::write(
+            &session,
+            "{\"type\":\"session\",\"version\":3,\"id\":\"id-1\",\"cwd\":\"/tmp/wt-path\"}\n",
+        )
+        .unwrap();
+        let script = tmp.path().join("pi");
+        write_executable(
+            &script,
+            &mock_pi_session_script(
+                "printf 'SESSION=%s\\nWT=%s\\nARGC=%s\\n' \"$session\" \"$wt\" \"$#\"",
+            ),
+        );
+        let out = Command::new(&script)
+            .args([
+                "--session",
+                session.to_str().unwrap(),
+                "--mode",
+                "json",
+                "--",
+                "--session",
+                "/ignored",
+            ])
+            .output()
+            .expect("run mock pi script");
+        assert!(out.status.success(), "{:?}", out);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout,
+            format!("SESSION={}\nWT=/tmp/wt-path\nARGC=7\n", session.display())
+        );
     }
 }
