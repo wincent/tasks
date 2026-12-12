@@ -96,6 +96,35 @@ pub(crate) fn openat_readonly_nofollow(dir: &impl AsFd, name: &CStr) -> io::Resu
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+/// Open or create a regular file `name` relative to `dir` for appending with
+/// `O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and
+/// `mode`.
+pub(crate) fn openat_append_nofollow(dir: &impl AsFd, name: &CStr, mode: u32) -> io::Result<File> {
+    let flags = libc::O_WRONLY
+        | libc::O_CREAT
+        | libc::O_APPEND
+        | libc::O_NOFOLLOW
+        | libc::O_NONBLOCK
+        | libc::O_CLOEXEC;
+    // SAFETY: `dir` is a live borrowed directory fd and `name` is a valid
+    // NUL-terminated `CStr`. On POSIX variadic `openat`, the `mode_t` argument
+    // is promoted to `libc::c_uint`.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_fd().as_raw_fd(),
+            name.as_ptr(),
+            flags,
+            mode as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd >= 0` was just returned by `openat`, transferring sole
+    // ownership of the opened file descriptor to `File`.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
 /// Atomically create a new regular file `name` relative to `dir` with
 /// `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` and `mode`.
 pub(crate) fn openat_create_excl_nofollow(

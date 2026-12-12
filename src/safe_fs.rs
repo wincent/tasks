@@ -2,7 +2,7 @@ use std::ffi::{CStr, CString, OsStr};
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -52,6 +52,39 @@ impl std::fmt::Display for SafeFsError {
 
 impl std::error::Error for SafeFsError {}
 
+fn map_open_regular_error(err: io::Error, no_follow: bool, allow_not_found: bool) -> SafeFsError {
+    let raw = err.raw_os_error().unwrap_or(0);
+    if allow_not_found && err.kind() == io::ErrorKind::NotFound {
+        return SafeFsError::NotFound;
+    }
+    if (no_follow && raw == libc::ELOOP)
+        || raw == libc::EISDIR
+        || raw == libc::ENXIO
+        || raw == libc::EOPNOTSUPP
+    {
+        return SafeFsError::NotRegularFile;
+    }
+    SafeFsError::Io(err)
+}
+
+fn read_bounded_from_file(
+    file: File,
+    meta: Metadata,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, Metadata), SafeFsError> {
+    if meta.len() > max_bytes {
+        return Err(SafeFsError::TooLarge(max_bytes));
+    }
+    let cap = (meta.len().min(max_bytes) as usize).min(1 << 20);
+    let mut buf = Vec::with_capacity(cap);
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut buf).map_err(SafeFsError::Io)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(SafeFsError::TooLarge(max_bytes));
+    }
+    Ok((buf, meta))
+}
+
 /// Single-open regular-file primitive using `O_RDONLY | O_NONBLOCK` (and
 /// `O_NOFOLLOW` when `no_follow` is true), verified with `fstat`.
 /// Never blocks on FIFOs or device nodes and eliminates Lstat-to-Open TOCTOU.
@@ -69,20 +102,7 @@ pub fn open_regular_file(path: &Path, no_follow: bool) -> Result<(File, Metadata
         .read(true)
         .custom_flags(flags)
         .open(path)
-        .map_err(|err| {
-            let raw = err.raw_os_error().unwrap_or(0);
-            if err.kind() == io::ErrorKind::NotFound {
-                return SafeFsError::NotFound;
-            }
-            if (no_follow && raw == libc::ELOOP)
-                || raw == libc::EISDIR
-                || raw == libc::ENXIO
-                || raw == libc::EOPNOTSUPP
-            {
-                return SafeFsError::NotRegularFile;
-            }
-            SafeFsError::Io(err)
-        })?;
+        .map_err(|err| map_open_regular_error(err, no_follow, true))?;
 
     let meta = file.metadata().map_err(SafeFsError::Io)?;
     if !meta.file_type().is_file() {
@@ -107,17 +127,7 @@ pub fn open_regular_truncate(path: &Path, mode: u32) -> Result<File, SafeFsError
         .mode(mode)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-        .map_err(|err| {
-            let raw = err.raw_os_error().unwrap_or(0);
-            if raw == libc::ELOOP
-                || raw == libc::EISDIR
-                || raw == libc::ENXIO
-                || raw == libc::EOPNOTSUPP
-            {
-                return SafeFsError::NotRegularFile;
-            }
-            SafeFsError::Io(err)
-        })?;
+        .map_err(|err| map_open_regular_error(err, true, false))?;
 
     let meta = file.metadata().map_err(SafeFsError::Io)?;
     if !meta.file_type().is_file() {
@@ -145,18 +155,29 @@ pub fn open_regular_append(path: &Path, mode: u32) -> Result<File, SafeFsError> 
         .mode(mode)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-        .map_err(|err| {
-            let raw = err.raw_os_error().unwrap_or(0);
-            if raw == libc::ELOOP
-                || raw == libc::EISDIR
-                || raw == libc::ENXIO
-                || raw == libc::EOPNOTSUPP
-            {
-                return SafeFsError::NotRegularFile;
-            }
-            SafeFsError::Io(err)
-        })?;
+        .map_err(|err| map_open_regular_error(err, true, false))?;
 
+    let meta = file.metadata().map_err(SafeFsError::Io)?;
+    if !meta.file_type().is_file() {
+        return Err(SafeFsError::NotRegularFile);
+    }
+    // Clear O_NONBLOCK now that regular-file verification succeeded.
+    sys::set_nonblocking(&file, false).map_err(SafeFsError::Io)?;
+    Ok(file)
+}
+
+/// Open or create `name` relative to directory descriptor `dir` for appending
+/// with `mode` using
+/// `O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`,
+/// verify via `fstat` that the opened descriptor refers to a regular file, and
+/// clear `O_NONBLOCK`. Preserves existing file permissions and inode.
+pub fn open_regular_append_at(
+    dir: &impl AsFd,
+    name: &CStr,
+    mode: u32,
+) -> Result<File, SafeFsError> {
+    let file = sys::openat_append_nofollow(dir, name, mode)
+        .map_err(|err| map_open_regular_error(err, true, false))?;
     let meta = file.metadata().map_err(SafeFsError::Io)?;
     if !meta.file_type().is_file() {
         return Err(SafeFsError::NotRegularFile);
@@ -185,17 +206,24 @@ pub fn read_bounded_regular_file(
     max_bytes: u64,
 ) -> Result<(Vec<u8>, Metadata), SafeFsError> {
     let (file, meta) = open_regular_file(path, no_follow)?;
-    if meta.len() > max_bytes {
-        return Err(SafeFsError::TooLarge(max_bytes));
+    read_bounded_from_file(file, meta, max_bytes)
+}
+
+/// Open and read at most `max_bytes` from regular file `name` relative to
+/// directory descriptor `dir` without following symlinks or blocking on
+/// FIFOs/devices (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `fstat`).
+pub fn read_bounded_regular_file_at(
+    dir: &impl AsFd,
+    name: &CStr,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, Metadata), SafeFsError> {
+    let file = sys::openat_readonly_nofollow(dir, name)
+        .map_err(|err| map_open_regular_error(err, true, true))?;
+    let meta = file.metadata().map_err(SafeFsError::Io)?;
+    if !meta.file_type().is_file() {
+        return Err(SafeFsError::NotRegularFile);
     }
-    let cap = (meta.len().min(max_bytes) as usize).min(1 << 20);
-    let mut buf = Vec::with_capacity(cap);
-    let mut limited = file.take(max_bytes.saturating_add(1));
-    limited.read_to_end(&mut buf).map_err(SafeFsError::Io)?;
-    if (buf.len() as u64) > max_bytes {
-        return Err(SafeFsError::TooLarge(max_bytes));
-    }
-    Ok((buf, meta))
+    read_bounded_from_file(file, meta, max_bytes)
 }
 
 /// Reads at most `max_bytes` from a user-supplied file or stream (such as a
@@ -1612,6 +1640,97 @@ mod tests {
         fs::create_dir(&subdir).unwrap();
         assert!(matches!(
             open_regular_append(&subdir, 0o644),
+            Err(SafeFsError::NotRegularFile)
+        ));
+    }
+
+    #[test]
+    fn dir_fd_anchored_read_and_append_reject_symlinks_fifos_dirs_and_oversized() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir_fd = open_worktree_root_dir(tmp.path()).unwrap();
+
+        // 1. Missing entry returns NotFound on read and is created by append.
+        assert!(matches!(
+            read_bounded_regular_file_at(&dir_fd, c"exclude", 64),
+            Err(SafeFsError::NotFound)
+        ));
+        let mut f = open_regular_append_at(&dir_fd, c"exclude", 0o600).unwrap();
+        f.write_all(b"first\n").unwrap();
+        drop(f);
+        let exclude_path = tmp.path().join("exclude");
+        let before = fs::symlink_metadata(&exclude_path).unwrap();
+        let (bytes, _) = read_bounded_regular_file_at(&dir_fd, c"exclude", 64).unwrap();
+        assert_eq!(bytes, b"first\n");
+
+        // 2. Append preserves existing mode and inode.
+        let mut f = open_regular_append_at(&dir_fd, c"exclude", 0o644).unwrap();
+        f.write_all(b"/tasks/\n").unwrap();
+        drop(f);
+        let after = fs::symlink_metadata(&exclude_path).unwrap();
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(after.mode() & 0o777, before.mode() & 0o777);
+        assert_eq!(fs::read(&exclude_path).unwrap(), b"first\n/tasks/\n");
+
+        // 3. Size cap enforced.
+        assert!(matches!(
+            read_bounded_regular_file_at(&dir_fd, c"exclude", 5),
+            Err(SafeFsError::TooLarge(5))
+        ));
+
+        // 4. Live and dangling symlinks refused without modifying or creating targets.
+        let outside = tmp.path().join("outside");
+        fs::write(&outside, b"keep\n").unwrap();
+        symlink(&outside, tmp.path().join("link")).unwrap();
+        assert!(matches!(
+            read_bounded_regular_file_at(&dir_fd, c"link", 64),
+            Err(SafeFsError::NotRegularFile)
+        ));
+        assert!(matches!(
+            open_regular_append_at(&dir_fd, c"link", 0o644),
+            Err(SafeFsError::NotRegularFile)
+        ));
+        assert_eq!(fs::read(&outside).unwrap(), b"keep\n");
+
+        let absent = tmp.path().join("absent");
+        symlink(&absent, tmp.path().join("dangling")).unwrap();
+        assert!(matches!(
+            read_bounded_regular_file_at(&dir_fd, c"dangling", 64),
+            Err(SafeFsError::NotRegularFile)
+        ));
+        assert!(matches!(
+            open_regular_append_at(&dir_fd, c"dangling", 0o644),
+            Err(SafeFsError::NotRegularFile)
+        ));
+        assert!(fs::symlink_metadata(&absent).is_err());
+
+        // 5. FIFO (without and with reader) and directory refused without blocking.
+        let fifo = tmp.path().join("trap.fifo");
+        make_fifo(&fifo);
+        assert!(matches!(
+            read_bounded_regular_file_at(&dir_fd, c"trap.fifo", 64),
+            Err(SafeFsError::NotRegularFile)
+        ));
+        assert!(matches!(
+            open_regular_append_at(&dir_fd, c"trap.fifo", 0o644),
+            Err(SafeFsError::NotRegularFile)
+        ));
+        let _reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        assert!(matches!(
+            open_regular_append_at(&dir_fd, c"trap.fifo", 0o644),
+            Err(SafeFsError::NotRegularFile)
+        ));
+
+        fs::create_dir(tmp.path().join("subdir")).unwrap();
+        assert!(matches!(
+            read_bounded_regular_file_at(&dir_fd, c"subdir", 64),
+            Err(SafeFsError::NotRegularFile)
+        ));
+        assert!(matches!(
+            open_regular_append_at(&dir_fd, c"subdir", 0o644),
             Err(SafeFsError::NotRegularFile)
         ));
     }
