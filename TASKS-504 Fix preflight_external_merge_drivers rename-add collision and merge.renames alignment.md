@@ -1,6 +1,6 @@
 # TASKS-504: Fix preflight_external_merge_drivers rename-add collision and merge.renames alignment
 
-Status: active
+Status: merged
 
 ## Description
 
