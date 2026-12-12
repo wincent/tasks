@@ -1,6 +1,6 @@
 # TASKS-495: Validate ownership before reading unowned regular .git files and .git directories
 
-Status: active
+Status: merged
 
 ## Description
 
