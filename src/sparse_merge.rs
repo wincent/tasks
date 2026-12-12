@@ -293,19 +293,29 @@ pub fn merge_clean_into_index(
         _ => return Err(SparseMergeError::MultipleMergeBases),
     };
 
+    let mut tree_opts: gix_merge::tree::Options = mem_repo
+        .tree_merge_options()
+        .map_err(|e| SparseMergeError::Other(format!("read merge options: {e}")))?
+        .into();
+    tree_opts.fail_on_conflict = Some(gix_merge::tree::TreatAsUnresolved::git());
+
     // 1. Preflight external merge drivers on every 3-way touched path (including
-    //    renames!) BEFORE running `gix_merge::tree`.
+    //    renames!) BEFORE running `gix_merge::tree`, using the exact rewrite
+    //    settings from `tree_merge_options()` (`merge.renames` / `merge.renameLimit`).
     let external_merge_drivers = configured_external_merge_drivers(&opened.effective_records);
     let default_driver = last_string(&opened.effective_records, "merge.default");
     if !external_merge_drivers.is_empty() {
         preflight_external_merge_drivers(
             &mem_repo,
-            base_tree_id,
-            our_tree_id,
-            their_tree_id,
+            MergeTreeIds {
+                base: base_tree_id,
+                ours: our_tree_id,
+                theirs: their_tree_id,
+            },
             &current_index,
             &external_merge_drivers,
             default_driver.as_deref(),
+            tree_opts.rewrites,
         )?;
     }
 
@@ -337,11 +347,6 @@ pub fn merge_clean_into_index(
     let mut diff_cache = mem_repo
         .diff_resource_cache_for_tree_diff()
         .map_err(|e| SparseMergeError::Other(format!("init diff cache: {e}")))?;
-    let mut tree_opts: gix_merge::tree::Options = mem_repo
-        .tree_merge_options()
-        .map_err(|e| SparseMergeError::Other(format!("read merge options: {e}")))?
-        .into();
-    tree_opts.fail_on_conflict = Some(gix_merge::tree::TreatAsUnresolved::git());
 
     let mut newly_written_blobs: Vec<(gix::ObjectId, Vec<u8>)> = Vec::new();
     let outcome = gix_merge::tree(
@@ -507,30 +512,142 @@ pub fn sparse_checkout_trees(
     apply_sparse_plan(opened, workdir, &after_index, &current_index, &plan)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct MergeTreeIds {
+    base: gix::ObjectId,
+    ours: gix::ObjectId,
+    theirs: gix::ObjectId,
+}
+
+#[derive(Debug, Default)]
+struct TreeSideChanges {
+    /// Changes to paths present in the base tree (`Modification` or non-copy
+    /// `Rewrite`): `source_location -> (dest_location, blob_id)`.
+    base_changes: HashMap<BString, (BString, gix::ObjectId)>,
+    /// Newly added paths (including copy rewrites, which `gix_merge::tree`
+    /// treats as additions): `location -> blob_id`.
+    additions: HashMap<BString, gix::ObjectId>,
+}
+
+impl TreeSideChanges {
+    fn record_change(&mut self, change: gix::object::tree::diff::ChangeDetached) {
+        use gix::object::tree::diff::ChangeDetached;
+        match change {
+            ChangeDetached::Addition {
+                location,
+                entry_mode,
+                id,
+                ..
+            } if entry_mode.is_blob() => {
+                self.additions.insert(location, id);
+            }
+            ChangeDetached::Modification {
+                location,
+                entry_mode,
+                id,
+                ..
+            } if entry_mode.is_blob() => {
+                self.base_changes.insert(location.clone(), (location, id));
+            }
+            ChangeDetached::Rewrite {
+                source_location,
+                location,
+                entry_mode,
+                id,
+                copy,
+                ..
+            } if entry_mode.is_blob() => {
+                if copy {
+                    self.additions.insert(location, id);
+                } else {
+                    self.base_changes.insert(source_location, (location, id));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn destinations(&self) -> impl Iterator<Item = (&BStr, gix::ObjectId)> {
+        self.base_changes
+            .values()
+            .map(|(dest, id)| (dest.as_bstr(), *id))
+            .chain(
+                self.additions
+                    .iter()
+                    .map(|(dest, id)| (dest.as_bstr(), *id)),
+            )
+    }
+}
+
+fn collect_three_way_paths(
+    our_changes: &TreeSideChanges,
+    their_changes: &TreeSideChanges,
+) -> BTreeSet<BString> {
+    let mut three_way_paths: BTreeSet<BString> = BTreeSet::new();
+
+    // Match changes originating from the same base path (modifications and renames).
+    for (src, (ours_dest, ours_id)) in &our_changes.base_changes {
+        if let Some((theirs_dest, theirs_id)) = their_changes.base_changes.get(src) {
+            if ours_id != theirs_id {
+                // Attribute path follows the rename destination (matching Git/libgit2).
+                // If both sides renamed to different destinations, check both.
+                if ours_dest != src && theirs_dest != src && ours_dest != theirs_dest {
+                    three_way_paths.insert(ours_dest.clone());
+                    three_way_paths.insert(theirs_dest.clone());
+                } else {
+                    let attr_path = if theirs_dest != src {
+                        theirs_dest
+                    } else {
+                        ours_dest
+                    };
+                    three_way_paths.insert(attr_path.clone());
+                }
+            }
+        }
+    }
+
+    // Also check collisions at identical destination paths across both base
+    // changes and additions (add/add, rename/add, copy/add, rename/rename-2to1).
+    let mut our_dests: HashMap<&BStr, Vec<gix::ObjectId>> = HashMap::new();
+    for (dest, id) in our_changes.destinations() {
+        our_dests.entry(dest).or_default().push(id);
+    }
+    for (theirs_dest, theirs_id) in their_changes.destinations() {
+        if let Some(ours_ids) = our_dests.get(theirs_dest) {
+            if ours_ids.iter().any(|ours_id| *ours_id != theirs_id) {
+                three_way_paths.insert(theirs_dest.to_owned());
+            }
+        }
+    }
+
+    three_way_paths
+}
+
 /// Preflight external merge drivers for all paths modified by BOTH sides
 /// (including renames detected by `gix-diff`'s rewrite tracker!).
 fn preflight_external_merge_drivers(
     mem_repo: &gix::Repository,
-    base_tree_id: gix::ObjectId,
-    our_tree_id: gix::ObjectId,
-    their_tree_id: gix::ObjectId,
+    trees: MergeTreeIds,
     current_index: &gix::index::State,
     external_drivers: &HashSet<String>,
     default_driver: Option<&str>,
+    rewrites: Option<gix::diff::Rewrites>,
 ) -> Result<(), SparseMergeError> {
     let base_tree = mem_repo
-        .find_tree(base_tree_id)
+        .find_tree(trees.base)
         .map_err(|e| SparseMergeError::Other(e.to_string()))?;
     let our_tree = mem_repo
-        .find_tree(our_tree_id)
+        .find_tree(trees.ours)
         .map_err(|e| SparseMergeError::Other(e.to_string()))?;
     let their_tree = mem_repo
-        .find_tree(their_tree_id)
+        .find_tree(trees.theirs)
         .map_err(|e| SparseMergeError::Other(e.to_string()))?;
 
-    // Collect (source_path -> dest_path) for both sides using rename tracking.
-    let our_changes = collect_tree_changes_with_renames(mem_repo, &base_tree, &our_tree)?;
-    let their_changes = collect_tree_changes_with_renames(mem_repo, &base_tree, &their_tree)?;
+    // Collect base-path changes and additions for both sides using the exact
+    // rewrite configuration from `tree_merge_options()`.
+    let our_changes = collect_tree_changes_with_renames(mem_repo, &base_tree, &our_tree, rewrites)?;
+    let their_changes =
+        collect_tree_changes_with_renames(mem_repo, &base_tree, &their_tree, rewrites)?;
 
     // Build attribute stack over our tree (with nested .gitattributes!) AND check
     // destination paths where BOTH sides touched the same base/dest file.
@@ -540,32 +657,7 @@ fn preflight_external_merge_drivers(
         .detach();
     let mut attr_out = attr_stack.selected_attribute_matches(["merge"]);
 
-    let mut three_way_paths: BTreeSet<BString> = BTreeSet::new();
-    for (src, (ours_dest, ours_id)) in &our_changes {
-        if let Some((theirs_dest, theirs_id)) = their_changes.get(src) {
-            if ours_id != theirs_id {
-                // Attribute path follows the rename destination (matching Git/libgit2).
-                let attr_path = if theirs_dest != src {
-                    theirs_dest
-                } else {
-                    ours_dest
-                };
-                three_way_paths.insert(attr_path.clone());
-            }
-        }
-    }
-    // Also check add/add at identical destination path.
-    let our_dests: HashMap<&BStr, gix::ObjectId> = our_changes
-        .values()
-        .map(|(d, id)| (d.as_bstr(), *id))
-        .collect();
-    for (theirs_dest, theirs_id) in their_changes.values() {
-        if let Some(ours_id) = our_dests.get(theirs_dest.as_bstr()) {
-            if ours_id != theirs_id {
-                three_way_paths.insert(theirs_dest.clone());
-            }
-        }
-    }
+    let three_way_paths = collect_three_way_paths(&our_changes, &their_changes);
 
     for path in three_way_paths {
         let entry = attr_stack
@@ -605,43 +697,17 @@ fn collect_tree_changes_with_renames(
     repo: &gix::Repository,
     from: &gix::Tree<'_>,
     to: &gix::Tree<'_>,
-) -> Result<HashMap<BString, (BString, gix::ObjectId)>, SparseMergeError> {
-    let mut map = HashMap::new();
+    rewrites: Option<gix::diff::Rewrites>,
+) -> Result<TreeSideChanges, SparseMergeError> {
+    let mut changes = TreeSideChanges::default();
+    let diff_opts = gix::diff::Options::default().with_rewrites(rewrites);
     let mut diff_platform = repo
-        .diff_tree_to_tree(Some(from), Some(to), None)
+        .diff_tree_to_tree(Some(from), Some(to), Some(diff_opts))
         .map_err(|e| SparseMergeError::Other(e.to_string()))?;
     for change in diff_platform.drain(..) {
-        use gix::object::tree::diff::ChangeDetached;
-        match change {
-            ChangeDetached::Addition {
-                location,
-                entry_mode,
-                id,
-                ..
-            } if entry_mode.is_blob() => {
-                map.insert(location.clone(), (location, id));
-            }
-            ChangeDetached::Modification {
-                location,
-                entry_mode,
-                id,
-                ..
-            } if entry_mode.is_blob() => {
-                map.insert(location.clone(), (location, id));
-            }
-            ChangeDetached::Rewrite {
-                source_location,
-                location,
-                entry_mode,
-                id,
-                ..
-            } if entry_mode.is_blob() => {
-                map.insert(source_location, (location, id));
-            }
-            _ => {}
-        }
+        changes.record_change(change);
     }
-    Ok(map)
+    Ok(changes)
 }
 
 #[derive(Debug)]
@@ -1419,5 +1485,131 @@ mod tests {
                 .is_symlink()
         );
         assert!(root.join("real").is_dir());
+    }
+
+    #[test]
+    fn collect_three_way_paths_preserves_simultaneous_rename_and_addition() {
+        use gix::object::tree::diff::ChangeDetached;
+        use gix::objs::tree::EntryMode;
+
+        let blob_mode = EntryMode::from(EntryKind::Blob);
+        let id = |byte: u8| {
+            let mut bytes = [0u8; 20];
+            bytes[19] = byte;
+            gix::ObjectId::Sha1(bytes)
+        };
+
+        let make_rename = || ChangeDetached::Rewrite {
+            source_location: BString::from("a"),
+            source_entry_mode: blob_mode,
+            source_relation: None,
+            source_id: id(1),
+            entry_mode: blob_mode,
+            id: id(2),
+            location: BString::from("b"),
+            relation: None,
+            similarity: None,
+            copy: false,
+        };
+        let make_add_a = || ChangeDetached::Addition {
+            location: BString::from("a"),
+            relation: None,
+            entry_mode: blob_mode,
+            id: id(3),
+        };
+        let make_mod_a = |oid: gix::ObjectId| ChangeDetached::Modification {
+            location: BString::from("a"),
+            previous_entry_mode: blob_mode,
+            previous_id: id(1),
+            entry_mode: blob_mode,
+            id: oid,
+        };
+
+        // 1. Simultaneous rename `a -> b` + add `a` in EITHER emission order
+        //    preserves both `a` and `b` when the other side modifies `a`.
+        for reverse in [false, true] {
+            let mut ours = TreeSideChanges::default();
+            ours.record_change(make_mod_a(id(4)));
+
+            let mut theirs = TreeSideChanges::default();
+            if reverse {
+                theirs.record_change(make_add_a());
+                theirs.record_change(make_rename());
+            } else {
+                theirs.record_change(make_rename());
+                theirs.record_change(make_add_a());
+            }
+
+            let paths = collect_three_way_paths(&ours, &theirs);
+            assert_eq!(
+                paths,
+                BTreeSet::from([BString::from("a"), BString::from("b")]),
+                "reverse={reverse}: both renamed dest `b` and added `a` must be checked"
+            );
+        }
+
+        // 2. Copy rewrite `a -> b` (`copy: true`) alongside `Modification("a")`
+        //    preserves both `a` (base modification) and `b` (addition) regardless
+        //    of emission order.
+        for reverse in [false, true] {
+            let mut ours = TreeSideChanges::default();
+            ours.record_change(make_mod_a(id(4)));
+            ours.record_change(ChangeDetached::Addition {
+                location: BString::from("b"),
+                relation: None,
+                entry_mode: blob_mode,
+                id: id(5),
+            });
+
+            let mut theirs = TreeSideChanges::default();
+            let copy_b = ChangeDetached::Rewrite {
+                source_location: BString::from("a"),
+                source_entry_mode: blob_mode,
+                source_relation: None,
+                source_id: id(1),
+                entry_mode: blob_mode,
+                id: id(6),
+                location: BString::from("b"),
+                relation: None,
+                similarity: None,
+                copy: true,
+            };
+            let mod_a = make_mod_a(id(7));
+            if reverse {
+                theirs.record_change(mod_a);
+                theirs.record_change(copy_b);
+            } else {
+                theirs.record_change(copy_b);
+                theirs.record_change(mod_a);
+            }
+
+            let paths = collect_three_way_paths(&ours, &theirs);
+            assert_eq!(
+                paths,
+                BTreeSet::from([BString::from("a"), BString::from("b")]),
+                "reverse={reverse}: copy rewrite must not collide with modification of source `a`"
+            );
+        }
+
+        // 3. Rename/rename (1-to-2) checks both rename destinations.
+        let mut ours = TreeSideChanges::default();
+        ours.record_change(make_rename());
+        let mut theirs = TreeSideChanges::default();
+        theirs.record_change(ChangeDetached::Rewrite {
+            source_location: BString::from("a"),
+            source_entry_mode: blob_mode,
+            source_relation: None,
+            source_id: id(1),
+            entry_mode: blob_mode,
+            id: id(8),
+            location: BString::from("c"),
+            relation: None,
+            similarity: None,
+            copy: false,
+        });
+        assert_eq!(
+            collect_three_way_paths(&ours, &theirs),
+            BTreeSet::from([BString::from("b"), BString::from("c")])
+        );
     }
 }

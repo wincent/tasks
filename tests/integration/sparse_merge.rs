@@ -1405,6 +1405,139 @@ fn merge_preflight_default_builtin_shadowing_and_renames() {
     );
 }
 
+#[test]
+fn merge_preflight_simultaneous_rename_and_add_at_same_path() {
+    let body = "stable line\n".repeat(30);
+    let right_moved_body = format!("{body}right\n");
+    let left_body = format!("left\n{body}");
+
+    // 1. `theirs` moves `a`'s content to `b` AND writes a new file at `a` while
+    //    `ours` modifies `a`. With `a merge=custom`, preflight must refuse `a`
+    //    under both default `merge.renames = true` and `merge.renames = copies`
+    //    without letting the `a -> b` copy/rename overwrite `a`.
+    for merge_renames in ["true", "copies"] {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("rename-and-add-a");
+        let (right, base_config) = seed_merge_case_repo(
+            &repo_dir,
+            &[(".gitattributes", "a merge=custom\n"), ("a", &body)],
+            &[],
+            &[("a", "brand new a on theirs\n"), ("b", &right_moved_body)],
+            &[("a", &left_body)],
+        );
+        fs::write(
+            repo_dir.join(".git/config"),
+            format!(
+                "{base_config}\n[merge]\n\trenames = {merge_renames}\n[merge \"custom\"]\n\tdriver = never-run\n"
+            ),
+        )
+        .unwrap();
+
+        let opened = open_default(&repo_dir);
+        let before = snapshot_tree(&[&repo_dir]);
+        let err = merge_clean_into_index(&opened, right).unwrap_err();
+        assert!(
+            matches!(err, SparseMergeError::ExternalMergeDriver { ref path, ref driver } if path == "a" && driver == "custom"),
+            "merge.renames={merge_renames}: expected ExternalMergeDriver on 'a', got: {err}"
+        );
+        assert_eq!(before, snapshot_tree(&[&repo_dir]));
+    }
+
+    // 2. Under `merge.renames = copies`, `diff_tree_to_tree(base, theirs)` emits
+    //    BOTH `Rewrite { source_location: "a", location: "b", copy: true }` AND
+    //    `Modification { location: "a" }`. When `ours` also adds `b` with
+    //    `b merge=custom`, preflight must preserve BOTH entries instead of letting
+    //    `Modification("a")` overwrite `Rewrite("a" -> "b")` under key `"a"`.
+    {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("rename-and-add-b");
+        let (right, base_config) = seed_merge_case_repo(
+            &repo_dir,
+            &[(".gitattributes", "b merge=custom\n"), ("a", &body)],
+            &[],
+            &[("a", "brand new a on theirs\n"), ("b", &right_moved_body)],
+            &[("b", "independent b on ours\n")],
+        );
+        fs::write(
+            repo_dir.join(".git/config"),
+            format!(
+                "{base_config}\n[merge]\n\trenames = copies\n[merge \"custom\"]\n\tdriver = never-run\n"
+            ),
+        )
+        .unwrap();
+
+        let opened = open_default(&repo_dir);
+        let before = snapshot_tree(&[&repo_dir]);
+        let err = merge_clean_into_index(&opened, right).unwrap_err();
+        assert!(
+            matches!(err, SparseMergeError::ExternalMergeDriver { ref path, ref driver } if path == "b" && driver == "custom"),
+            "expected ExternalMergeDriver on 'b', got: {err}"
+        );
+        assert_eq!(before, snapshot_tree(&[&repo_dir]));
+    }
+}
+
+#[test]
+fn merge_preflight_honors_merge_renames_over_diff_renames() {
+    let body = "stable line\n".repeat(30);
+    let right_body = format!("{body}right\n");
+    let left_body = format!("left\n{body}");
+
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("merge-renames-alignment");
+    let (right, base_config) = seed_merge_case_repo(
+        &repo_dir,
+        &[
+            (".gitattributes", "renamed merge=custom\n"),
+            ("original", &body),
+        ],
+        &["original"],
+        &[("renamed", &right_body)],
+        &[("original", &left_body)],
+    );
+
+    // 1. `diff.renames = false` with `merge.renames = true`: `gix_merge::tree`
+    //    tracks the rename `original -> renamed`, so preflight MUST also track
+    //    it and refuse the external merge driver on `renamed`.
+    fs::write(
+        repo_dir.join(".git/config"),
+        format!(
+            "{base_config}\n[diff]\n\trenames = false\n[merge]\n\trenames = true\n[merge \"custom\"]\n\tdriver = never-run\n"
+        ),
+    )
+    .unwrap();
+    let opened = open_default(&repo_dir);
+    let before = snapshot_tree(&[&repo_dir]);
+    let err = merge_clean_into_index(&opened, right).unwrap_err();
+    assert!(
+        matches!(err, SparseMergeError::ExternalMergeDriver { ref path, ref driver } if path == "renamed" && driver == "custom"),
+        "diff.renames=false + merge.renames=true: expected ExternalMergeDriver on 'renamed', got: {err}"
+    );
+    assert_eq!(before, snapshot_tree(&[&repo_dir]));
+
+    // 2. Conversely, `diff.renames = true` with `merge.renames = false`:
+    //    `gix_merge::tree` does NOT track renames (so `original` is a
+    //    modify/delete conflict and `renamed` is an independent addition),
+    //    so preflight must align with `merge.renames = false` and let the
+    //    merge report a conflict rather than an external driver on `renamed`.
+    fs::write(
+        repo_dir.join(".git/config"),
+        format!(
+            "{base_config}\n[diff]\n\trenames = true\n[merge]\n\trenames = false\n[merge \"custom\"]\n\tdriver = never-run\n"
+        ),
+    )
+    .unwrap();
+    let opened = open_default(&repo_dir);
+    let before = snapshot_tree(&[&repo_dir]);
+    let err = merge_clean_into_index(&opened, right).unwrap_err();
+    assert_eq!(
+        err,
+        SparseMergeError::Conflict,
+        "diff.renames=true + merge.renames=false: expected Conflict, got: {err}"
+    );
+    assert_eq!(before, snapshot_tree(&[&repo_dir]));
+}
+
 fn setup_sparse_repo(tmp: &TempDir, patterns: &str) -> (PathBuf, gix::ObjectId) {
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
