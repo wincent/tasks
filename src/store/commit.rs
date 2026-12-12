@@ -479,6 +479,7 @@ impl<'a> TaskStore<'a> {
         let commit_id = create_tasks_commit(
             self.opened,
             self.env,
+            &self.opened.common_dir,
             new_tree,
             &[cur_head],
             &sigs.author,
@@ -991,9 +992,11 @@ fn filenames_alias_on_fs(probe_parent: &Path, a: &str, b: &str) -> Result<bool, 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn create_tasks_commit(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
+    signing_dir: &Path,
     tree_id: gix::ObjectId,
     parents: &[gix::ObjectId],
     author: &ActorSignature,
@@ -1004,8 +1007,13 @@ pub(super) fn create_tasks_commit(
     let policy = parse_signing_policy(&records, env.home.as_deref())?;
     if policy.sign {
         let payload = commit_buffer(opened, tree_id, parents, author, committer, message)?;
-        let dir = opened.work_dir.as_deref().unwrap_or(&opened.common_dir);
-        let sig = sign_payload(&policy, &payload, committer, dir, env.home.as_deref())?;
+        let sig = sign_payload(
+            &policy,
+            &payload,
+            committer,
+            signing_dir,
+            env.home.as_deref(),
+        )?;
         return write_signed_commit(opened, &payload, &sig);
     }
     let commit = Commit {
