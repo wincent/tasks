@@ -22,6 +22,7 @@ scripts=(
   test-release-notes
   test-release-tag
   test-publish-release
+  test-package-release
 )
 logs=()
 

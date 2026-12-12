@@ -1,0 +1,363 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir=$(cd "$(dirname "$0")" && pwd)
+package_release="$script_dir/package-release"
+tmp=${TMPDIR:-/tmp}
+work=$(mktemp -d "${tmp%/}/tasks-package-test.XXXXXX")
+pids=()
+names=()
+logs=()
+case_index=0
+max_jobs=4
+
+# shellcheck disable=SC2329 # Invoked via EXIT trap.
+cleanup() {
+  if (( ${#pids[@]} > 0 )); then
+    kill "${pids[@]}" 2>/dev/null || :
+    wait "${pids[@]}" 2>/dev/null || :
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
+  GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+  GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_SYSTEM \
+  GIT_CEILING_DIRECTORIES
+mkdir -p "$work/home/.config"
+export HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+
+host_os=$(uname -s)
+host_arch=$(uname -m)
+case "$host_os-$host_arch" in
+  Linux-x86_64) target='linux-amd64' ;;
+  Linux-aarch64|Linux-arm64) target='linux-arm64' ;;
+  Darwin-x86_64) target='darwin-amd64' ;;
+  Darwin-arm64) target='darwin-arm64' ;;
+  *) printf 'Unsupported host platform: %s-%s\n' "$host_os" "$host_arch" >&2; exit 1 ;;
+esac
+
+mkdir "$work/mock"
+export PATH="$work/mock:$PATH"
+
+cat > "$work/mock/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  build)
+    shift
+    target_dir=''
+    while (( $# > 0 )); do
+      if [[ "$1" == '--target-dir' ]]; then
+        target_dir=$2
+        shift 2
+      else
+        shift
+      fi
+    done
+    [[ -n "$target_dir" ]] || { printf 'Missing --target-dir\n' >&2; exit 1; }
+    mkdir -p "$target_dir/release"
+    {
+      printf '#!/usr/bin/env bash\n'
+      printf 'set -euo pipefail\n'
+      printf 'case "${1:-}" in\n'
+      printf '  --help) printf "tasks mock help\\n" ;;\n'
+      printf '  version|--version) printf "%%s\\n" %q ;;\n' "${TASKS_RELEASE_VERSION:-}"
+      printf '  *) exit 1 ;;\n'
+      printf 'esac\n'
+    } > "$target_dir/release/tasks"
+    chmod +x "$target_dir/release/tasks"
+    ;;
+  tree)
+    cat "$MOCK_CARGO_TREE"
+    ;;
+  metadata)
+    cat "$MOCK_CARGO_METADATA"
+    ;;
+  --version)
+    printf 'cargo 1.100.1 (mock)\n'
+    ;;
+  *)
+    printf 'Unexpected cargo call: %s\n' "$*" >&2
+    exit 1
+    ;;
+esac
+EOF
+
+cat > "$work/mock/rustc" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'rustc 1.100.1 (mock)\n'
+EOF
+
+cat > "$work/mock/ldd" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'statically linked (mock)\n'
+EOF
+
+cat > "$work/mock/otool" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '/usr/lib/libSystem.B.dylib (mock)\n'
+EOF
+
+cat > "$work/mock/sw_vers" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'ProductName:\tmacOS (mock)\n'
+EOF
+
+chmod +x "$work/mock/cargo" "$work/mock/rustc" "$work/mock/ldd" "$work/mock/otool" "$work/mock/sw_vers"
+
+git init -q -b main "$work/repo"
+git -C "$work/repo" config user.name 'Package Test'
+git -C "$work/repo" config user.email 'package@example.invalid'
+printf 'Public domain.\n' > "$work/repo/UNLICENSE.md"
+git -C "$work/repo" add UNLICENSE.md
+git -C "$work/repo" -c commit.gpgsign=false commit -qm 'Initial commit'
+commit=$(git -C "$work/repo" rev-parse HEAD)
+
+# Sentinel files outside the crate directory that must never be packaged.
+printf 'SECRET OUTSIDE CRATE\n' > "$work/outside-secret.txt"
+mkdir -p "$work/outside-dir"
+printf 'SECRET OUTSIDE DIR\n' > "$work/outside-dir/secret.txt"
+
+# Shared read-only crate fixtures under a real directory and a symlinked parent directory.
+mkdir -p "$work/crates/demo/docs" "$work/crates/demo/real-sub"
+printf '[package]\nname = "demo"\nversion = "1.0.0"\n' > "$work/crates/demo/Cargo.toml"
+printf 'DEFAULT DEMO LICENSE\n' > "$work/crates/demo/LICENSE"
+printf 'CUSTOM DEMO LICENSE\n' > "$work/crates/demo/docs/CUSTOM-LICENSE.txt"
+printf 'DOTTY DEMO LICENSE\n' > "$work/crates/demo/docs/..LICENSE..txt"
+printf 'GLOBBY DEMO LICENSE\n' > "$work/crates/demo/docs/my [license] *.txt"
+printf 'REAL SUB LICENSE\n' > "$work/crates/demo/real-sub/CUSTOM.txt"
+ln -s "$work/outside-secret.txt" "$work/crates/demo/SYMLINK-OUTSIDE"
+ln -s 'LICENSE' "$work/crates/demo/SYMLINK-INSIDE"
+ln -s "$work/does-not-exist" "$work/crates/demo/SYMLINK-DANGLING"
+ln -s "$work/outside-dir" "$work/crates/demo/sub-outside"
+ln -s 'real-sub' "$work/crates/demo/sub-inside"
+ln -s "$work/crates" "$work/crates-symlink-parent"
+
+crate_manifest="$work/crates/demo/Cargo.toml"
+symlink_parent_manifest="$work/crates-symlink-parent/demo/Cargo.toml"
+
+wait_cases() {
+  local status=0
+  local i rc
+  if (( ${#pids[@]} > 0 )); then
+    for i in "${!pids[@]}"; do
+      rc=0
+      wait "${pids[$i]}" || rc=$?
+      unset 'pids[i]'
+      if (( rc != 0 )); then
+        printf '=== %s failed (exit %d) ===\n' "${names[$i]}" "$rc" >&2
+        cat "${logs[$i]}" >&2
+        status=1
+      fi
+    done
+  fi
+  pids=()
+  names=()
+  logs=()
+  return "$status"
+}
+
+run_case() {
+  local name=$1
+  shift
+  case_index=$((case_index + 1))
+  case_dir="$work/case-$case_index"
+  local log="$case_dir/case.log"
+  mkdir -p "$case_dir/out"
+  names+=("$name")
+  logs+=("$log")
+  "$@" > "$log" 2>&1 &
+  pids+=("$!")
+  if (( ${#pids[@]} >= max_jobs )); then
+    wait_cases
+  fi
+}
+
+prepare_metadata() {
+  local manifest_path=$1
+  local license_file=$2
+  export MOCK_CARGO_TREE="$case_dir/cargo-tree.txt"
+  export MOCK_CARGO_METADATA="$case_dir/cargo-metadata.json"
+  printf 'demo v1.0.0\n' > "$MOCK_CARGO_TREE"
+  if [[ -n "$license_file" ]]; then
+    jq -n \
+      --arg manifest "$manifest_path" \
+      --arg license_file "$license_file" \
+      '{packages: [{
+        name: "demo",
+        version: "1.0.0",
+        source: "registry+https://github.com/rust-lang/crates.io-index",
+        license: "MIT",
+        repository: "https://example.invalid/demo",
+        license_file: $license_file,
+        manifest_path: $manifest
+      }]}' > "$MOCK_CARGO_METADATA"
+  else
+    jq -n \
+      --arg manifest "$manifest_path" \
+      '{packages: [{
+        name: "demo",
+        version: "1.0.0",
+        source: "registry+https://github.com/rust-lang/crates.io-index",
+        license: "MIT",
+        repository: "https://example.invalid/demo",
+        license_file: null,
+        manifest_path: $manifest
+      }]}' > "$MOCK_CARGO_METADATA"
+  fi
+}
+
+case_accept() {
+  local manifest_path=$1
+  local license_file=$2
+  local expected_ref=$3
+  local expected_body=$4
+  local expected_ref_count=${5:-}
+  prepare_metadata "$manifest_path" "$license_file"
+  (cd "$work/repo" && "$package_release" "$commit" v1.0.0 "$target" "$case_dir/out")
+  local archive="$case_dir/out/tasks-$target.tar.gz"
+  [[ -f "$archive" ]] || { printf 'Missing archive: %s\n' "$archive" >&2; exit 1; }
+  tar -C "$case_dir" -xzf "$archive" THIRD-PARTY-NOTICES.txt
+  local notices="$case_dir/THIRD-PARTY-NOTICES.txt"
+  if grep -Fq 'SECRET OUTSIDE' "$notices"; then
+    printf 'Leaked outside content into THIRD-PARTY-NOTICES.txt\n' >&2
+    cat "$notices" >&2
+    exit 1
+  fi
+  if ! grep -Fq -- "$expected_ref" "$notices"; then
+    printf 'Missing expected ref (%s)\n' "$expected_ref" >&2
+    cat "$notices" >&2
+    exit 1
+  fi
+  if ! grep -Fq -- "$expected_body" "$notices"; then
+    printf 'Missing expected body (%s)\n' "$expected_body" >&2
+    cat "$notices" >&2
+    exit 1
+  fi
+  if [[ -n "$expected_ref_count" ]]; then
+    local count
+    count=$(grep -Fc -- "$expected_ref" "$notices")
+    if (( count != expected_ref_count )); then
+      printf 'Expected ref count %s for %s, found %d\n' "$expected_ref_count" "$expected_ref" "$count" >&2
+      exit 1
+    fi
+  fi
+}
+
+case_reject() {
+  local expected_message=$1
+  local manifest_path=$2
+  local license_file=$3
+  prepare_metadata "$manifest_path" "$license_file"
+  local log="$case_dir/package.log"
+  if (cd "$work/repo" && "$package_release" "$commit" v1.0.0 "$target" "$case_dir/out") > "$log" 2>&1; then
+    printf 'Expected rejection (%s), but succeeded\n' "$expected_message" >&2
+    cat "$log" >&2
+    exit 1
+  fi
+  if [[ $(<"$log") != *"$expected_message"* ]]; then
+    printf 'Expected message (%s)\n' "$expected_message" >&2
+    head -50 "$log" >&2
+    exit 1
+  fi
+  if [[ -e "$case_dir/out/tasks-$target.tar.gz" ]]; then
+    printf 'Archive should not exist after rejection\n' >&2
+    exit 1
+  fi
+}
+
+# --- Valid license_file cases ---
+
+run_case 'valid nested relative license_file' \
+  case_accept "$crate_manifest" 'docs/CUSTOM-LICENSE.txt' \
+  '  - demo 1.0.0 (docs/CUSTOM-LICENSE.txt)' 'CUSTOM DEMO LICENSE'
+
+run_case 'valid dot-slash license_file deduplicated with find' \
+  case_accept "$crate_manifest" './LICENSE' \
+  '  - demo 1.0.0 (LICENSE)' 'DEFAULT DEMO LICENSE' 1
+
+run_case 'valid filename containing double dots (not parent traversal)' \
+  case_accept "$crate_manifest" 'docs/..LICENSE..txt' \
+  '  - demo 1.0.0 (docs/..LICENSE..txt)' 'DOTTY DEMO LICENSE'
+
+run_case 'valid license_file with spaces and glob metacharacters' \
+  case_accept "$crate_manifest" 'docs/my [license] *.txt' \
+  '  - demo 1.0.0 (docs/my [license] *.txt)' 'GLOBBY DEMO LICENSE'
+
+run_case 'valid license_file under symlinked crate_dir ancestor' \
+  case_accept "$symlink_parent_manifest" 'docs/CUSTOM-LICENSE.txt' \
+  '  - demo 1.0.0 (docs/CUSTOM-LICENSE.txt)' 'CUSTOM DEMO LICENSE'
+
+run_case 'benign missing relative license_file falls back to find' \
+  case_accept "$crate_manifest" 'MISSING-LICENSE.txt' \
+  '  - demo 1.0.0 (LICENSE)' 'DEFAULT DEMO LICENSE'
+
+# --- Rejection cases (even when a valid LICENSE file also exists in crate_dir) ---
+
+run_case 'absolute path outside crate_dir' \
+  case_reject 'Invalid license_file for demo 1.0.0 (absolute path)' \
+  "$crate_manifest" "$work/outside-secret.txt"
+
+run_case 'absolute path inside crate_dir' \
+  case_reject 'Invalid license_file for demo 1.0.0 (absolute path)' \
+  "$crate_manifest" "$work/crates/demo/LICENSE"
+
+run_case 'parent traversal escaping crate_dir' \
+  case_reject 'Invalid license_file for demo 1.0.0 (parent traversal)' \
+  "$crate_manifest" '../../outside-secret.txt'
+
+run_case 'nested parent traversal escaping crate_dir' \
+  case_reject 'Invalid license_file for demo 1.0.0 (parent traversal)' \
+  "$crate_manifest" 'docs/../../../outside-secret.txt'
+
+run_case 'parent traversal normalizing back inside crate_dir' \
+  case_reject 'Invalid license_file for demo 1.0.0 (parent traversal)' \
+  "$crate_manifest" 'docs/../LICENSE'
+
+run_case 'direct symlink pointing outside crate_dir' \
+  case_reject 'Invalid license_file for demo 1.0.0 (symlink)' \
+  "$crate_manifest" 'SYMLINK-OUTSIDE'
+
+run_case 'dot-slash symlink pointing outside crate_dir' \
+  case_reject 'Invalid license_file for demo 1.0.0 (symlink)' \
+  "$crate_manifest" './SYMLINK-OUTSIDE'
+
+run_case 'direct symlink pointing inside crate_dir' \
+  case_reject 'Invalid license_file for demo 1.0.0 (symlink)' \
+  "$crate_manifest" 'SYMLINK-INSIDE'
+
+run_case 'dangling symlink license_file' \
+  case_reject 'Invalid license_file for demo 1.0.0 (symlink)' \
+  "$crate_manifest" 'SYMLINK-DANGLING'
+
+run_case 'intermediate symlink directory escaping crate_dir' \
+  case_reject 'Invalid license_file for demo 1.0.0 (symlink)' \
+  "$crate_manifest" 'sub-outside/secret.txt'
+
+run_case 'intermediate symlink directory inside crate_dir' \
+  case_reject 'Invalid license_file for demo 1.0.0 (symlink)' \
+  "$crate_manifest" 'sub-inside/CUSTOM.txt'
+
+run_case 'dot path referring to crate_dir itself' \
+  case_reject 'Invalid license_file for demo 1.0.0 (escapes crate directory)' \
+  "$crate_manifest" '.'
+
+run_case 'trailing-slash directory path' \
+  case_reject 'Invalid license_file for demo 1.0.0 (directory path)' \
+  "$crate_manifest" 'docs/'
+
+run_case 'directory path without trailing slash' \
+  case_reject 'Invalid license_file for demo 1.0.0 (not a regular file)' \
+  "$crate_manifest" 'docs'
+
+wait_cases
+printf '%s\n' 'Release package checks passed'
