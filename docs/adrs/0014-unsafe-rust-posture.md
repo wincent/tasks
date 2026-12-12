@@ -25,7 +25,7 @@ Treat `unsafe` Rust as a narrowly scoped, compiler-enforced FFI boundary for POS
 
 Permit `unsafe` only for direct POSIX/`libc` FFI where `std` provides no safe equivalent at our MSRV (`1.100.1`) and adding a wrapper crate is unjustified under [ADR-0005](0005-minimize-dependency-footprint.md) and [ADR-0013](0013-rust-and-gitoxide-port.md):
 
-- Directory-FD `*at` syscalls and directory-FD iteration required for symlink- and TOCTOU-safe filesystem operations ([ADR-0008](0008-security-trust-boundaries.md)): `openat`, `mkdirat`, `fstatat`, `readlinkat`, `unlinkat`, `symlinkat`, and `fdopendir`/`readdir`/`rewinddir`/`closedir`.
+- Directory-FD `*at` syscalls and directory-FD iteration required for symlink- and TOCTOU-safe filesystem operations ([ADR-0008](0008-security-trust-boundaries.md)): `openat`, `mkdirat`, `fstatat`, `readlinkat`, `unlinkat`, `symlinkat`, `renameat`, `linkat`, and `fdopendir`/`readdir`/`rewinddir`/`closedir`.
 - Process, session, signal, and terminal control: `setsid`, `CommandExt::pre_exec`, direct `execve` (via `PreparedExec` to preserve `ENOEXEC` without `execvp`'s `/bin/sh` fallback), `waitid` (`WNOWAIT`), `poll`, `kill`, `sigaction`, `sigprocmask`, `pthread_sigmask`, `raise`, `ioctl` (`TIOCGWINSZ`), and `dup2` where exact descriptor targeting cannot be expressed through `File::try_clone` or `Stdio`.
 - Miscellaneous POSIX queries and descriptor flags without safe `std` wrappers: `geteuid`, `access`, `fstat` (for validating an unowned raw descriptor before adoption), and `fcntl` (such as `O_NONBLOCK`, `F_GETFL`, and `FD_CLOEXEC` updates on existing descriptors).
 - Local timezone offset lookup: `localtime_r` and one-time `tzset` initialization (serialized via `std::sync::Once`).
