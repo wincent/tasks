@@ -1,6 +1,6 @@
 # TASKS-491: Audit findings: correctness bugs
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -61,3 +61,17 @@ Status: open
 - **Location**: `src/cli/workflow/cleanup.rs:828` (`clean_merged_worktree`)
 - **Rationale**: `clean_merged_worktree` acquires `merge.lock` with non-blocking `StateLock::try_exclusive`, whereas all other `merge.lock` callers (`publish_merge`, `auto_remove_merged_checkout`, `resolve_or_create_destination`) and `clean_merged_worktree`'s own `metadata_lock` (line 830) use `StateLock::acquire_with_timeout(..., Duration::from_secs(30))`. When a concurrent parallel worker briefly holds `merge.lock` during Phase 2 publication, `tasks cleanup --apply` immediately skips the worktree with `task operation is already running` instead of waiting briefly for Phase 2 to finish. Per ADR-0009, `merge.lock` is hook-free and brief, and `auto_remove_merged_checkout` already waits up to 30s.
 - **Recommended fix**: Switch line 828 to `StateLock::acquire_with_timeout(&state_dir.join("merge.lock"), Duration::from_secs(30))` (or map `LockError::Busy` to a clearer diagnostic if fail-fast is explicitly desired).
+
+## Closed (2026-12-12T10:56:17Z)
+
+Split approved findings into focused implementation tasks:
+
+- `TASKS-499`: Apply destination branch config to build_merge_commit integration worktree and pre-merge hooks (Finding 1)
+- `TASKS-500`: Run create_tasks_commit commit signers in common_dir or tasks worktree context (Finding 2)
+- `TASKS-501`: Harden store bootstrap: FD-anchor and fsync ensure_tasks_excluded, fix open config skew, and preflight init obstructions (Findings 3, 6, and 7; Finding 6 deduplicated with `TASKS-490` Finding 4)
+- `TASKS-504`: Fix preflight_external_merge_drivers rename-add collision and merge.renames alignment (Finding 4)
+- `TASKS-505`: Use reference_exact in add_attached_worktree to prevent case-insensitive ref mismatches (Finding 5)
+
+Rejected/deferred:
+
+- Finding 8 (`clean_merged_worktree` non-blocking `try_exclusive` on `merge.lock`): rejected because failing fast on `merge.lock` without waiting 30s or running pre-lock worktree audits is intentional and explicitly tested in `src/cli/workflow/cleanup.rs:1346-1366`.
