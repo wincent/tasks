@@ -1,6 +1,6 @@
 # TASKS-512: Decompose history_and_transactions.rs and split store_mutations.rs into domain-focused modules
 
-Status: open
+Status: active
 
 ## Description
 
