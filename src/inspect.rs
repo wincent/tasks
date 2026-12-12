@@ -1283,30 +1283,41 @@ pub fn index_matches_commit(
 }
 
 fn check_no_nested_git_repos(root: &Path) -> Result<(), String> {
-    fn walk(root: &Path, dir: &Path) -> Result<(), String> {
-        let rd = fs::read_dir(dir)
-            .map_err(|e| format!("inspect worktree directory {}: {e}", dir.display()))?;
-        for entry in rd {
-            let entry =
-                entry.map_err(|e| format!("inspect worktree directory {}: {e}", dir.display()))?;
-            let name = entry.file_name();
-            let path = entry.path();
-            let ft = entry
-                .file_type()
-                .map_err(|e| format!("inspect worktree entry {}: {e}", path.display()))?;
-            if name.as_bytes().eq_ignore_ascii_case(b".git") {
-                if dir != root {
-                    return Err(format!("nested Git repository at {}", dir.display()));
-                }
-                continue;
+    let root_fd = open_dir_checked(root, true)?;
+    check_no_nested_git_repos_from_fd(&root_fd, root, true)
+}
+
+fn check_no_nested_git_repos_from_fd(
+    dir_fd: &impl AsFd,
+    dir_path: &Path,
+    is_root: bool,
+) -> Result<(), String> {
+    let names = sys::read_dir_entry_names(dir_fd)
+        .map_err(|e| format!("inspect worktree directories: {}: {e}", dir_path.display()))?;
+    for c_name in names {
+        if c_name.as_bytes().eq_ignore_ascii_case(b".git") {
+            if !is_root {
+                return Err(format!("nested Git repository at {}", dir_path.display()));
             }
-            if ft.is_dir() && !ft.is_symlink() {
-                walk(root, &path)?;
-            }
+            continue;
         }
-        Ok(())
+        let child_path = dir_path.join(OsStr::from_bytes(c_name.as_bytes()));
+        let Some(kind) = sys::fstatat_nofollow(dir_fd, &c_name).map_err(|e| {
+            format!(
+                "inspect worktree directories: {}: {e}",
+                child_path.display()
+            )
+        })?
+        else {
+            continue;
+        };
+        if kind != EntryKind::Dir {
+            continue;
+        }
+        let child_fd = openat_dir_checked(dir_fd, &c_name, &child_path)?;
+        check_no_nested_git_repos_from_fd(&child_fd, &child_path, false)?;
     }
-    walk(root, root)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1912,6 +1923,127 @@ mod tests {
         assert!(
             err.contains("nested Git repository at") && err.contains("mixed"),
             "expected nested Git repository error for .Git file, got: {err}"
+        );
+    }
+
+    #[test]
+    fn check_no_nested_git_repos_handles_symlinks_fifos_and_unreadable_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join(".git"), "gitdir: /somewhere\n").unwrap();
+
+        // Symlinked root itself must fail closed via O_NOFOLLOW.
+        let root_link = tmp.path().join("wt-link");
+        symlink(&root, &root_link).unwrap();
+        let link_err = check_no_nested_git_repos(&root_link).unwrap_err();
+        assert!(
+            link_err.contains("inspect worktree directories"),
+            "expected symlinked root error, got: {link_err}"
+        );
+
+        // Symlinked subdirectory pointing to an external Git repo must not be followed.
+        let outside_repo = tmp.path().join("outside-repo");
+        fs::create_dir_all(outside_repo.join(".git")).unwrap();
+        symlink(&outside_repo, root.join("sub/link-to-repo")).unwrap();
+
+        // Dangling non-.git symlink and FIFO must be skipped without error or blocking.
+        symlink(tmp.path().join("does-not-exist"), root.join("sub/dangling")).unwrap();
+        crate::test_common::make_fifo(&root.join("sub/pipe.fifo"));
+
+        check_no_nested_git_repos(&root).unwrap();
+
+        // Symlinked `.git` (valid target and dangling) inside a real subdirectory must be rejected.
+        let nested_sym = root.join("sub/sym-git");
+        fs::create_dir_all(&nested_sym).unwrap();
+        symlink(&outside_repo, nested_sym.join(".git")).unwrap();
+        let err = check_no_nested_git_repos(&root).unwrap_err();
+        assert!(
+            err.contains("nested Git repository at") && err.contains("sym-git"),
+            "expected nested Git repository error for symlinked .git, got: {err}"
+        );
+        fs::remove_dir_all(&nested_sym).unwrap();
+
+        let nested_dangling = root.join("sub/dangling-git");
+        fs::create_dir_all(&nested_dangling).unwrap();
+        symlink(
+            tmp.path().join("missing-git-target"),
+            nested_dangling.join(".git"),
+        )
+        .unwrap();
+        let err = check_no_nested_git_repos(&root).unwrap_err();
+        assert!(
+            err.contains("nested Git repository at") && err.contains("dangling-git"),
+            "expected nested Git repository error for dangling .git symlink, got: {err}"
+        );
+        fs::remove_dir_all(&nested_dangling).unwrap();
+
+        if !crate::test_common::is_root() {
+            // Symlinked directory pointing to an unreadable external directory must not be followed.
+            let outside_locked = tmp.path().join("outside-locked");
+            fs::create_dir(&outside_locked).unwrap();
+            fs::set_permissions(&outside_locked, fs::Permissions::from_mode(0o000)).unwrap();
+            symlink(&outside_locked, root.join("sub/link-to-locked")).unwrap();
+            let res = check_no_nested_git_repos(&root);
+            fs::remove_file(root.join("sub/link-to-locked")).unwrap();
+            fs::set_permissions(&outside_locked, fs::Permissions::from_mode(0o755)).unwrap();
+            res.expect("symlink to unreadable external directory must not be followed");
+
+            // Unreadable or non-traversable real subdirectories must fail closed.
+            for (name, mode) in [
+                ("mode_000", 0o000),
+                ("mode_111", 0o111),
+                ("mode_444", 0o444),
+            ] {
+                let locked = root.join("sub").join(name);
+                fs::create_dir(&locked).unwrap();
+                fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+                let res = check_no_nested_git_repos(&root);
+                fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+                fs::remove_dir(&locked).unwrap();
+                let err = res.unwrap_err();
+                assert!(
+                    err.contains("inspect worktree directories"),
+                    "expected fail-closed error for mode {mode:o}, got: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn check_no_nested_git_repos_from_fd_stays_anchored_after_path_swap() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real_root = tmp.path().join("real-root");
+        fs::create_dir_all(real_root.join("sub")).unwrap();
+        fs::write(real_root.join(".git"), "gitdir: /somewhere\n").unwrap();
+
+        let trap_root = tmp.path().join("trap-root");
+        fs::create_dir_all(trap_root.join("sub/.git")).unwrap();
+
+        // Open real_root FD, then swap the path to a symlink pointing to trap_root
+        // (which contains a nested .git). Walking via the opened FD must stay
+        // anchored to the original directory and ignore the swapped path.
+        let root_fd = open_dir_checked(&real_root, true).unwrap();
+        let moved_root = tmp.path().join("moved-root");
+        fs::rename(&real_root, &moved_root).unwrap();
+        symlink(&trap_root, &real_root).unwrap();
+
+        check_no_nested_git_repos_from_fd(&root_fd, &real_root, true)
+            .expect("walk must stay anchored to opened root_fd and ignore swapped path");
+
+        // Conversely, opening trap_root and swapping its path to the clean directory
+        // must still detect the nested .git inside the opened trap_root FD.
+        let trap_fd = open_dir_checked(&trap_root, true).unwrap();
+        let moved_trap = tmp.path().join("moved-trap");
+        fs::rename(&trap_root, &moved_trap).unwrap();
+        symlink(&moved_root, &trap_root).unwrap();
+
+        let err = check_no_nested_git_repos_from_fd(&trap_fd, &trap_root, true).unwrap_err();
+        assert!(
+            err.contains("nested Git repository at"),
+            "expected nested Git repository error via anchored FD, got: {err}"
         );
     }
 }

@@ -10,10 +10,10 @@ use crate::fixtures::{
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::{
-    STATUS_IGNORED, STATUS_INDEX_MODIFIED, STATUS_INDEX_NEW, STATUS_WT_DELETED, STATUS_WT_MODIFIED,
-    STATUS_WT_NEW, STATUS_WT_UNREADABLE, check_readable_directories,
-    check_readable_path_directories, describe_changes, reference_exact, status_and_index_audit,
-    validate_literal_path,
+    ExpectedWorktreePaths, STATUS_IGNORED, STATUS_INDEX_MODIFIED, STATUS_INDEX_NEW,
+    STATUS_WT_DELETED, STATUS_WT_MODIFIED, STATUS_WT_NEW, STATUS_WT_UNREADABLE,
+    check_readable_directories, check_readable_path_directories, describe_changes, read_head,
+    reference_exact, remove_worktree_with_cwd, status_and_index_audit, validate_literal_path,
 };
 use tasks::safe_fs::MAX_CONFIG_BYTES;
 use tasks::sparse_merge::{merge_clean_into_index, sparse_checkout_trees};
@@ -991,5 +991,137 @@ fn status_and_readable_dir_checks_reject_fifo_and_oversized_worktree_rules() {
             "empty dir should be clean: {dir_changes:?}"
         );
         fs::remove_dir(&root_rule).unwrap();
+    }
+}
+
+#[test]
+fn remove_worktree_nested_repo_scan_skips_symlink_dirs_and_fails_closed_on_unreadable_dirs() {
+    let tmp = TempDir::new().unwrap();
+    let mut perms = PermissionsGuard::new();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    commit_files(
+        &repo_dir,
+        &[(".gitignore", "ignored/\n"), ("README.md", "hello\n")],
+        "initial",
+    );
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+    // External targets outside the worktree: one is a Git repo, another is chmod 000.
+    let outside_repo = tmp.path().join("outside-repo");
+    init_git_repo(&outside_repo, false);
+    let outside_locked = tmp.path().join("outside-locked");
+    fs::create_dir(&outside_locked).unwrap();
+    if !is_root() {
+        perms.set_mode(&outside_locked, 0o000, 0o755);
+    }
+
+    // 1. A worktree with gitignored symlinked directories pointing to an external
+    //    Git repo and an unreadable external directory must NOT traverse those
+    //    symlinks during nested-repo scanning, and removing the worktree must leave
+    //    both external targets untouched.
+    let wt_symlinks = tmp.path().join("wt-symlinks");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-symlinks",
+            wt_symlinks.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::create_dir_all(wt_symlinks.join("ignored/sub")).unwrap();
+    symlink(&outside_repo, wt_symlinks.join("ignored/sub/link-repo")).unwrap();
+    symlink(&outside_locked, wt_symlinks.join("ignored/sub/link-locked")).unwrap();
+
+    let wt_opened = open_fail_closed(&wt_symlinks, &env, &OpenHooks::default()).unwrap();
+    let wt_head = read_head(&wt_opened).unwrap();
+    let wt_expected = ExpectedWorktreePaths {
+        git_dir: wt_opened.git_dir.clone(),
+        common_dir: wt_opened.common_dir.clone(),
+        work_dir: wt_symlinks.clone(),
+    };
+    remove_worktree_with_cwd(
+        &opened,
+        &env,
+        "wt-symlinks",
+        &wt_expected,
+        &wt_head,
+        true,
+        Some(&repo_dir),
+    )
+    .expect("symlinked directories must not trigger nested-repo or unreadable-dir errors");
+    assert!(!wt_symlinks.exists());
+    assert!(outside_repo.join(".git").exists());
+    assert!(outside_locked.exists());
+
+    // 2. A real subdirectory with a symlinked `.git` entry must still be detected as
+    //    a nested Git repository and block removal.
+    let wt_sym_git = tmp.path().join("wt-sym-git");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-sym-git",
+            wt_sym_git.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let nested_dir = wt_sym_git.join("ignored/nested");
+    fs::create_dir_all(&nested_dir).unwrap();
+    symlink(&outside_repo, nested_dir.join(".git")).unwrap();
+
+    let wt_opened = open_fail_closed(&wt_sym_git, &env, &OpenHooks::default()).unwrap();
+    let wt_head = read_head(&wt_opened).unwrap();
+    let wt_expected = ExpectedWorktreePaths {
+        git_dir: wt_opened.git_dir.clone(),
+        common_dir: wt_opened.common_dir.clone(),
+        work_dir: wt_sym_git.clone(),
+    };
+    let err = remove_worktree_with_cwd(
+        &opened,
+        &env,
+        "wt-sym-git",
+        &wt_expected,
+        &wt_head,
+        true,
+        Some(&repo_dir),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("nested Git repository at") && err.contains("nested"),
+        "expected nested Git repository error for symlinked .git, got: {err}"
+    );
+    assert!(wt_sym_git.exists());
+
+    // 3. A gitignored unreadable or non-traversable subdirectory must fail closed
+    //    during pre-removal nested-repo scanning and preserve the worktree.
+    if !is_root() {
+        fs::remove_file(nested_dir.join(".git")).unwrap();
+        for mode in [0o000, 0o444] {
+            perms.set_mode(&nested_dir, mode, 0o755);
+            let err = remove_worktree_with_cwd(
+                &opened,
+                &env,
+                "wt-sym-git",
+                &wt_expected,
+                &wt_head,
+                true,
+                Some(&repo_dir),
+            )
+            .unwrap_err();
+            perms.restore_now(&nested_dir);
+            assert!(
+                err.contains("inspect worktree directories"),
+                "expected fail-closed error for ignored dir mode {mode:o}, got: {err}"
+            );
+            assert!(wt_sym_git.exists());
+        }
     }
 }
