@@ -19,7 +19,9 @@ use crate::discovery::{
     preflight_excludes_and_attributes, prescan_remote_urls,
 };
 use crate::inspect::{validate_literal_path, verify_exact_path_components};
-use crate::safe_fs::{MAX_CONFIG_BYTES, SafeFsError, read_bounded_regular_file};
+use crate::safe_fs::{
+    MAX_CONFIG_BYTES, SafeFsError, preflight_worktree_path_ancestors, read_bounded_regular_file,
+};
 use crate::worktrees::{ActorSignature, safe_filter_options_from_records};
 
 // ---------------------------------------------------------------------------
@@ -1294,6 +1296,9 @@ fn check_cleanup_merge_attrs(
     }
 
     if checked_out {
+        if let Some(workdir) = opened_repo.workdir() {
+            preflight_worktree_path_ancestors(workdir, changed_paths.iter().map(AsRef::as_ref))?;
+        }
         let wt_index = opened_repo
             .open_index()
             .map_err(|e| format!("open destination index for cleanup merge attributes: {e}"))?;

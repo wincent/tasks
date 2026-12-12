@@ -3,7 +3,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 
-use crate::common::is_root;
+use crate::common::{is_root, make_fifo};
 use crate::fixtures::{
     PermissionsGuard, clean_env, clean_env_minimal, commit_files, init_git_repo,
     init_tasks_repo_with, open_default, run_git,
@@ -11,9 +11,11 @@ use crate::fixtures::{
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::{
     STATUS_IGNORED, STATUS_INDEX_MODIFIED, STATUS_INDEX_NEW, STATUS_WT_DELETED, STATUS_WT_MODIFIED,
-    STATUS_WT_NEW, STATUS_WT_UNREADABLE, check_readable_directories, describe_changes,
-    reference_exact, status_and_index_audit, validate_literal_path,
+    STATUS_WT_NEW, STATUS_WT_UNREADABLE, check_readable_directories,
+    check_readable_path_directories, describe_changes, reference_exact, status_and_index_audit,
+    validate_literal_path,
 };
+use tasks::safe_fs::MAX_CONFIG_BYTES;
 use tasks::sparse_merge::{merge_clean_into_index, sparse_checkout_trees};
 use tasks::store::TaskStore;
 use tasks::transactions::{SignatureEnv, validate_index_format_file};
@@ -877,5 +879,117 @@ fn validate_literal_path_and_readable_dir_match_dot_git_case_insensitively() {
         let res = check_readable_directories(&opened, &index, true);
         perms.restore_now(&upper_dot_git);
         res.expect("visit_readable_dir should skip .GIT directories like .git");
+    }
+}
+
+#[test]
+fn status_and_readable_dir_checks_reject_fifo_and_oversized_worktree_rules() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo, false);
+    commit_files(
+        &repo,
+        &[("README.md", "base\n"), ("sub/tracked.txt", "tracked\n")],
+        "init",
+    );
+    fs::create_dir_all(repo.join("sub/child")).unwrap();
+    let opened = open_default(&repo);
+    let index = opened.repo.open_index().unwrap();
+
+    // 1. FIFO and oversized `.gitignore` / `.gitattributes` in both root and
+    //    nested directories must fail closed without blocking across full walk,
+    //    scoped literal-path walk, and status_and_index_audit.
+    for (dir_rel, scoped_path) in [("", "README.md"), ("sub", "sub/tracked.txt")] {
+        let target_dir = if dir_rel.is_empty() {
+            repo.clone()
+        } else {
+            repo.join(dir_rel)
+        };
+        for rule_name in [".gitignore", ".gitattributes"] {
+            let rule_path = target_dir.join(rule_name);
+
+            // FIFO (with no writer): must fail closed immediately instead of hanging in open(2).
+            make_fifo(&rule_path);
+            let full_err = status_and_index_audit(&opened, false, None).unwrap_err();
+            assert!(
+                full_err.contains("non-regular") && full_err.contains(rule_name),
+                "expected non-regular error for full status on FIFO {rule_path:?}, got: {full_err}"
+            );
+            let scoped_err =
+                status_and_index_audit(&opened, false, Some(&[scoped_path])).unwrap_err();
+            assert!(
+                scoped_err.contains("non-regular") && scoped_err.contains(rule_name),
+                "expected non-regular error for scoped status on FIFO {rule_path:?}, got: {scoped_err}"
+            );
+            let walk_err = check_readable_directories(&opened, &index, false).unwrap_err();
+            assert!(
+                walk_err.contains("non-regular") && walk_err.contains(rule_name),
+                "got: {walk_err}"
+            );
+            let path_err = check_readable_path_directories(&opened, &index, &[scoped_path], false)
+                .unwrap_err();
+            assert!(
+                path_err.contains("non-regular") && path_err.contains(rule_name),
+                "got: {path_err}"
+            );
+            fs::remove_file(&rule_path).unwrap();
+
+            // Oversized regular file (> MAX_CONFIG_BYTES): must fail closed.
+            fs::File::create(&rule_path)
+                .unwrap()
+                .set_len(MAX_CONFIG_BYTES + 1)
+                .unwrap();
+            let full_big = status_and_index_audit(&opened, false, None).unwrap_err();
+            assert!(
+                full_big.contains("oversized") && full_big.contains(rule_name),
+                "expected oversized error for full status on {rule_path:?}, got: {full_big}"
+            );
+            let scoped_big =
+                status_and_index_audit(&opened, false, Some(&[scoped_path])).unwrap_err();
+            assert!(
+                scoped_big.contains("oversized") && scoped_big.contains(rule_name),
+                "expected oversized error for scoped status on {rule_path:?}, got: {scoped_big}"
+            );
+            fs::remove_file(&rule_path).unwrap();
+        }
+    }
+
+    // 2. When external filters are configured, scoped `status_and_index_audit`
+    //    audits index attributes with WorktreeThenIdMapping; a FIFO `.gitattributes`
+    //    in another tracked directory must fail closed without hanging.
+    run_git(&repo, &["config", "filter.trap.clean", "false"]);
+    let opened_with_filter = open_default(&repo);
+    let sub_attrs = repo.join("sub/.gitattributes");
+    make_fifo(&sub_attrs);
+    let filter_err =
+        status_and_index_audit(&opened_with_filter, false, Some(&["README.md"])).unwrap_err();
+    assert!(
+        filter_err.contains("non-regular") && filter_err.contains(".gitattributes"),
+        "expected non-regular error before external-filter attribute audit, got: {filter_err}"
+    );
+    fs::remove_file(&sub_attrs).unwrap();
+    run_git(&repo, &["config", "--unset", "filter.trap.clean"]);
+
+    // 3. Symlinks (even pointing to a FIFO) and directories named `.gitignore`
+    //    or `.gitattributes` are ignored (matching Git).
+    let outside_fifo = tmp.path().join("outside-rule.fifo");
+    make_fifo(&outside_fifo);
+    for rule_name in [".gitignore", ".gitattributes"] {
+        let root_rule = repo.join(rule_name);
+        symlink(&outside_fifo, &root_rule).unwrap();
+        let (changes, _) = status_and_index_audit(&opened, false, None).unwrap();
+        assert!(
+            changes.iter().any(|c| c.path == rule_name),
+            "expected untracked symlink {rule_name} in status, got: {changes:?}"
+        );
+        fs::remove_file(&root_rule).unwrap();
+
+        fs::create_dir(&root_rule).unwrap();
+        let (dir_changes, _) = status_and_index_audit(&opened, false, None).unwrap();
+        assert!(
+            dir_changes.is_empty(),
+            "empty dir should be clean: {dir_changes:?}"
+        );
+        fs::remove_dir(&root_rule).unwrap();
     }
 }

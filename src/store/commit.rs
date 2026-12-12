@@ -21,8 +21,8 @@ use crate::discovery::{
 use crate::inspect::{read_head, reference_exact, require_idle, status_and_index_audit};
 use crate::safe_fs::{
     FileIdentity, atomic_replace_worktree_file, create_private_temp_dir,
-    install_worktree_alias_rename, remove_worktree_entry, validate_worktree_rel_path,
-    write_worktree_file_durable,
+    install_worktree_alias_rename, preflight_worktree_path_ancestors, remove_worktree_entry,
+    validate_worktree_rel_path, write_worktree_file_durable,
 };
 use crate::signing::{parse_signing_policy, sign_payload};
 use crate::state::DurableBatch;
@@ -809,6 +809,21 @@ pub(super) fn validate_mutation_filters(
     deletes: &[&str],
     moves: &[(usize, String, String, bool)],
 ) -> Result<Vec<Vec<u8>>, String> {
+    if matches!(
+        attr_source,
+        AttrSource::WorktreeThenIdMapping | AttrSource::IdMappingThenWorktree
+    ) && let Some(workdir) = repo.workdir()
+    {
+        preflight_worktree_path_ancestors(
+            workdir,
+            deletes
+                .iter()
+                .map(|p| p.as_bytes())
+                .chain(upserts.iter().map(|u| u.path.as_bytes()))
+                .chain(moves.iter().map(|(_, src, _, _)| src.as_bytes())),
+        )?;
+    }
+
     let ext_filters = configured_external_filters(records);
     let filter_opts = safe_filter_options_from_records(records)?;
     let mut attr_stack = repo
@@ -1866,5 +1881,168 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(nested_entries, vec!["SYM-1 Alpha.md".to_string()]);
+    }
+
+    #[test]
+    fn validate_mutation_filters_preflights_worktree_gitattributes_without_blocking() {
+        use crate::safe_fs::MAX_CONFIG_BYTES;
+        use crate::test_common::make_fifo;
+
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, env, sig_env) = init_test_repo(&tmp);
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::init(&opened, &env, "FLT", None, &sig_env, true).unwrap();
+        let wt_opened =
+            open_fail_closed(&store.worktree_path, &env, &OpenHooks::default()).unwrap();
+        let index = wt_opened.repo.open_index().unwrap();
+
+        let upsert = [UpsertItem {
+            path: "archive/0/FLT-1 Demo.md",
+            bytes: b"# FLT-1: Demo\n\nStatus: open\n",
+            mode: 0o100644,
+            blob_id: None,
+            create_only: true,
+        }];
+        fs::create_dir_all(store.worktree_path.join("archive/0")).unwrap();
+        fs::create_dir_all(store.worktree_path.join("moved")).unwrap();
+
+        // 1. Root FIFO `.gitattributes` fails closed under WorktreeThenIdMapping
+        //    without blocking, while IdMapping ignores worktree files.
+        let root_attrs = store.worktree_path.join(".gitattributes");
+        make_fifo(&root_attrs);
+        let err = validate_mutation_filters(
+            &wt_opened.repo,
+            &wt_opened.effective_records,
+            &index,
+            AttrSource::WorktreeThenIdMapping,
+            &upsert,
+            &[],
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("non-regular") && err.contains(".gitattributes"),
+            "expected non-regular .gitattributes error, got: {err}"
+        );
+        validate_mutation_filters(
+            &wt_opened.repo,
+            &wt_opened.effective_records,
+            &index,
+            AttrSource::IdMapping,
+            &upsert,
+            &[],
+            &[],
+        )
+        .expect("IdMapping must not open worktree .gitattributes FIFO");
+        fs::remove_file(&root_attrs).unwrap();
+
+        // 2. Nested ancestor FIFO `.gitattributes` fails closed for upserts,
+        //    deletes, and move sources.
+        let nested_attrs = store.worktree_path.join("archive/.gitattributes");
+        make_fifo(&nested_attrs);
+        let upsert_err = validate_mutation_filters(
+            &wt_opened.repo,
+            &wt_opened.effective_records,
+            &index,
+            AttrSource::WorktreeThenIdMapping,
+            &upsert,
+            &[],
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            upsert_err.contains("non-regular") && upsert_err.contains(".gitattributes"),
+            "got: {upsert_err}"
+        );
+
+        let delete_err = validate_mutation_filters(
+            &wt_opened.repo,
+            &wt_opened.effective_records,
+            &index,
+            AttrSource::WorktreeThenIdMapping,
+            &[],
+            &["archive/0/FLT-1 Demo.md"],
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            delete_err.contains("non-regular") && delete_err.contains(".gitattributes"),
+            "got: {delete_err}"
+        );
+        fs::remove_file(&nested_attrs).unwrap();
+
+        let move_attrs = store.worktree_path.join("moved/.gitattributes");
+        make_fifo(&move_attrs);
+        let move_err = validate_mutation_filters(
+            &wt_opened.repo,
+            &wt_opened.effective_records,
+            &index,
+            AttrSource::WorktreeThenIdMapping,
+            &[],
+            &[],
+            &[(
+                1,
+                "moved/FLT-1 Old.md".to_string(),
+                "FLT-1 New.md".to_string(),
+                false,
+            )],
+        )
+        .unwrap_err();
+        assert!(
+            move_err.contains("non-regular") && move_err.contains(".gitattributes"),
+            "got: {move_err}"
+        );
+        fs::remove_file(&move_attrs).unwrap();
+
+        // 3. Oversized ancestor `.gitattributes` fails closed.
+        fs::File::create(&nested_attrs)
+            .unwrap()
+            .set_len(MAX_CONFIG_BYTES + 1)
+            .unwrap();
+        let big_err = validate_mutation_filters(
+            &wt_opened.repo,
+            &wt_opened.effective_records,
+            &index,
+            AttrSource::WorktreeThenIdMapping,
+            &upsert,
+            &[],
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            big_err.contains("oversized") && big_err.contains(".gitattributes"),
+            "got: {big_err}"
+        );
+        fs::remove_file(&nested_attrs).unwrap();
+
+        // 4. Symlink (even pointing to a FIFO) and directory `.gitattributes`
+        //    are ignored matching Git.
+        let outside_fifo = tmp.path().join("outside-attrs.fifo");
+        make_fifo(&outside_fifo);
+        symlink(&outside_fifo, &nested_attrs).unwrap();
+        validate_mutation_filters(
+            &wt_opened.repo,
+            &wt_opened.effective_records,
+            &index,
+            AttrSource::WorktreeThenIdMapping,
+            &upsert,
+            &[],
+            &[],
+        )
+        .expect("symlink .gitattributes should be ignored");
+        fs::remove_file(&nested_attrs).unwrap();
+
+        fs::create_dir(&nested_attrs).unwrap();
+        validate_mutation_filters(
+            &wt_opened.repo,
+            &wt_opened.effective_records,
+            &index,
+            AttrSource::WorktreeThenIdMapping,
+            &upsert,
+            &[],
+            &[],
+        )
+        .expect("directory .gitattributes should be ignored");
+        fs::remove_dir(&nested_attrs).unwrap();
     }
 }

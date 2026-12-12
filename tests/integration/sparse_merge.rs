@@ -12,6 +12,7 @@ use gix::index::entry::Flags;
 use gix::objs::tree::{Entry as TreeEntryObj, EntryKind};
 use gix::prelude::Write as ObjWrite;
 use tasks::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed};
+use tasks::safe_fs::MAX_CONFIG_BYTES;
 use tasks::sparse_merge::{SparseMergeError, merge_clean_into_index, sparse_checkout_trees};
 use tasks::transactions::merge_would_keep_tree;
 use tasks::worktrees::{
@@ -2274,4 +2275,62 @@ fn sparse_checkout_and_worktree_reject_case_variant_dot_git_tree_entries() {
         "expected .GIT/config worktree add to fail closed"
     );
     assert!(!wt_dotgit.exists());
+}
+
+#[test]
+fn merge_would_keep_tree_preflights_checked_out_worktree_gitattributes() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    commit_files(&repo_dir, &[("sub/file.txt", "base\n")], "base");
+
+    run_git(&repo_dir, &["checkout", "-b", "topic"]);
+    commit_files(&repo_dir, &[("sub/file.txt", "topic\n")], "topic change");
+    let topic_oid =
+        gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
+            .unwrap();
+
+    run_git(&repo_dir, &["checkout", "main"]);
+    commit_files(
+        &repo_dir,
+        &[("sub/file.txt", "topic\n"), ("other.txt", "main\n")],
+        "squash on main",
+    );
+    let main_oid =
+        gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
+            .unwrap();
+
+    let opened = open_default(&repo_dir);
+    let env = clean_env_minimal();
+
+    // FIFO `.gitattributes` in changed ancestor fails closed in checked-out mode
+    // without blocking, while unchecked-out mode ignores worktree files.
+    let sub_attrs = repo_dir.join("sub/.gitattributes");
+    make_fifo(&sub_attrs);
+    let fifo_err =
+        merge_would_keep_tree(&opened, &env, topic_oid, main_oid, "refs/heads/main", true)
+            .unwrap_err();
+    assert!(
+        fifo_err.contains("non-regular") && fifo_err.contains(".gitattributes"),
+        "got: {fifo_err}"
+    );
+    assert!(
+        merge_would_keep_tree(&opened, &env, topic_oid, main_oid, "refs/heads/main", false)
+            .unwrap()
+    );
+    fs::remove_file(&sub_attrs).unwrap();
+
+    // Oversized `.gitattributes` also fails closed in checked-out mode.
+    fs::File::create(&sub_attrs)
+        .unwrap()
+        .set_len(MAX_CONFIG_BYTES + 1)
+        .unwrap();
+    let big_err =
+        merge_would_keep_tree(&opened, &env, topic_oid, main_oid, "refs/heads/main", true)
+            .unwrap_err();
+    assert!(
+        big_err.contains("oversized") && big_err.contains(".gitattributes"),
+        "got: {big_err}"
+    );
+    fs::remove_file(&sub_attrs).unwrap();
 }
