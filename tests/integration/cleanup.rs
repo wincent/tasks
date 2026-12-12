@@ -2156,7 +2156,7 @@ fn cleanup_apply_re_verifies_candidate_ticket_cleanliness_under_lock() {
     //    after `select_destination` has already succeeded and `clean_merged_worktree`
     //    holds `merge.lock` waiting on `metadata_lock`.
     let held_meta = StateLock::try_exclusive(&meta_lock_path).unwrap();
-    let child = ChildGuard::new(
+    let mut child = ChildGuard::new(
         tasks_cmd(&repo_dir, &home)
             .args(["cleanup", "1", "--apply"])
             .stdin(Stdio::null())
@@ -2165,12 +2165,6 @@ fn cleanup_apply_re_verifies_candidate_ticket_cleanliness_under_lock() {
             .spawn()
             .expect("spawn tasks cleanup 1 --apply"),
     );
-    wait_until(
-        Duration::from_secs(15),
-        "cleanup 1 creating merge.lock while blocked on metadata_lock",
-        || merge_lock_path.exists(),
-    );
-    std::thread::sleep(Duration::from_millis(20));
     wait_until(
         Duration::from_secs(15),
         "cleanup 1 holding merge.lock while blocked on metadata_lock",
@@ -2184,6 +2178,13 @@ fn cleanup_apply_re_verifies_candidate_ticket_cleanliness_under_lock() {
     assert!(
         probe_lock_held(&merge_lock_path).unwrap(),
         "cleanup 1 should remain blocked on metadata_lock until released"
+    );
+    let early_exit = child
+        .try_wait()
+        .expect("check cleanup 1 child liveness before releasing metadata_lock");
+    assert!(
+        early_exit.is_none(),
+        "cleanup 1 exited early while metadata_lock was still held: {early_exit:?}"
     );
     drop(held_meta);
 
@@ -2222,7 +2223,7 @@ fn cleanup_apply_re_verifies_candidate_ticket_cleanliness_under_lock() {
     //    on `metadata_lock`.
     let task_lock_2 = task_lock_path(&state_dir, "TOCTOU", 2);
     let held_meta = StateLock::try_exclusive(&meta_lock_path).unwrap();
-    let child = ChildGuard::new(
+    let mut child = ChildGuard::new(
         tasks_cmd(&repo_dir, &home)
             .args(["cleanup", "2", "--apply"])
             .stdin(Stdio::null())
@@ -2233,9 +2234,12 @@ fn cleanup_apply_re_verifies_candidate_ticket_cleanliness_under_lock() {
     );
     wait_until(
         Duration::from_secs(15),
-        "cleanup 2 creating task lock while blocked on metadata_lock",
-        || task_lock_2.exists(),
+        "cleanup 2 acquiring task lock while blocked on metadata_lock",
+        || probe_lock_held(&task_lock_2).unwrap_or(false),
     );
+    // `clean_merged_branch` acquires no intermediate lock between `task_lock` and
+    // `metadata_lock`; wait briefly so `select_destination` finishes before we
+    // dirty the ticket file.
     std::thread::sleep(Duration::from_millis(100));
     assert!(
         probe_lock_held(&task_lock_2).unwrap(),
@@ -2249,6 +2253,13 @@ fn cleanup_apply_re_verifies_candidate_ticket_cleanliness_under_lock() {
     assert!(
         probe_lock_held(&task_lock_2).unwrap(),
         "cleanup 2 should remain blocked on metadata_lock until released"
+    );
+    let early_exit = child
+        .try_wait()
+        .expect("check cleanup 2 child liveness before releasing metadata_lock");
+    assert!(
+        early_exit.is_none(),
+        "cleanup 2 exited early while metadata_lock was still held: {early_exit:?}"
     );
     drop(held_meta);
 
@@ -2281,9 +2292,8 @@ fn cleanup_apply_re_verifies_candidate_ticket_cleanliness_under_lock() {
 
     // 3. Worktree cleanup for previously ticketless candidate: introduce an untracked
     //    ticket file with `Topic: other` while blocked on `metadata_lock`.
-    let lease_lock_3 = checkout_use_lock_path(&state_dir, "TOCTOU-3");
     let held_meta = StateLock::try_exclusive(&meta_lock_path).unwrap();
-    let child = ChildGuard::new(
+    let mut child = ChildGuard::new(
         tasks_cmd(&repo_dir, &home)
             .args(["cleanup", "3", "--apply"])
             .stdin(Stdio::null())
@@ -2294,12 +2304,6 @@ fn cleanup_apply_re_verifies_candidate_ticket_cleanliness_under_lock() {
     );
     wait_until(
         Duration::from_secs(15),
-        "cleanup 3 creating checkout lease lock before metadata_lock",
-        || lease_lock_3.exists(),
-    );
-    std::thread::sleep(Duration::from_millis(20));
-    wait_until(
-        Duration::from_secs(15),
         "cleanup 3 holding merge.lock while blocked on metadata_lock",
         || probe_lock_held(&merge_lock_path).unwrap_or(false),
     );
@@ -2308,6 +2312,17 @@ fn cleanup_apply_re_verifies_candidate_ticket_cleanliness_under_lock() {
         "# TOCTOU-3: Untracked\n\nStatus: open\nTopic: other\n\n## Description\n\nUntracked.\n",
     )
     .unwrap();
+    assert!(
+        probe_lock_held(&merge_lock_path).unwrap(),
+        "cleanup 3 should remain blocked on metadata_lock until released"
+    );
+    let early_exit = child
+        .try_wait()
+        .expect("check cleanup 3 child liveness before releasing metadata_lock");
+    assert!(
+        early_exit.is_none(),
+        "cleanup 3 exited early while metadata_lock was still held: {early_exit:?}"
+    );
     drop(held_meta);
 
     let out = child
@@ -2341,7 +2356,7 @@ fn cleanup_apply_re_verifies_candidate_ticket_cleanliness_under_lock() {
     //    ticket file with conflict markers while blocked on `metadata_lock`.
     let task_lock_4 = task_lock_path(&state_dir, "TOCTOU", 4);
     let held_meta = StateLock::try_exclusive(&meta_lock_path).unwrap();
-    let child = ChildGuard::new(
+    let mut child = ChildGuard::new(
         tasks_cmd(&repo_dir, &home)
             .args(["cleanup", "4", "--apply"])
             .stdin(Stdio::null())
@@ -2352,9 +2367,12 @@ fn cleanup_apply_re_verifies_candidate_ticket_cleanliness_under_lock() {
     );
     wait_until(
         Duration::from_secs(15),
-        "cleanup 4 creating task lock while blocked on metadata_lock",
-        || task_lock_4.exists(),
+        "cleanup 4 acquiring task lock while blocked on metadata_lock",
+        || probe_lock_held(&task_lock_4).unwrap_or(false),
     );
+    // `clean_merged_branch` acquires no intermediate lock between `task_lock` and
+    // `metadata_lock`; wait briefly so `select_destination` finishes before we
+    // write the untracked ticket file.
     std::thread::sleep(Duration::from_millis(100));
     assert!(
         probe_lock_held(&task_lock_4).unwrap(),
@@ -2368,6 +2386,13 @@ fn cleanup_apply_re_verifies_candidate_ticket_cleanliness_under_lock() {
     assert!(
         probe_lock_held(&task_lock_4).unwrap(),
         "cleanup 4 should remain blocked on metadata_lock until released"
+    );
+    let early_exit = child
+        .try_wait()
+        .expect("check cleanup 4 child liveness before releasing metadata_lock");
+    assert!(
+        early_exit.is_none(),
+        "cleanup 4 exited early while metadata_lock was still held: {early_exit:?}"
     );
     drop(held_meta);
 
