@@ -1,6 +1,6 @@
 # TASKS-492: Audit findings: test suite quality
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -83,3 +83,18 @@ Status: open
 - **Location**: `tests/integration/store_mutations.rs:249,381,506,681,738,1054`, `tests/integration/launch_lifecycle.rs:337,501,656`, `tests/integration/sparse_merge.rs:1540`, `tests/integration/checkout_worktree_sh.rs`
 - **Rationale**: No leftover `*_port.rs` filenames remain, and `tests/integration/checkout_worktree_sh.rs` tests the `tasks worktree` and `tasks sh` subcommands (though `worktree_and_sh.rs` would avoid mistaking `_sh` for a shell script). However, 10 tests carry leftover non-sequential comment numbering from earlier monolithic test buckets (e.g., `// 4a.`, `// 5a.`, `// 8a.`, `// 10.`, `// 11a.`, `// 12a.`, and `// 1., // 5., // 6., // 7.`), and ~15 comments still reference Go source files or Go test names (`matching Go internal/process/process.go:59-61`, `TestMergeHeadlinesUseDestinationWidth`, `expected Go preview output`, `Prospective-bootstrap parity`).
 - **Recommended fix**: Renumber/clean comments when decomposing those mega-tests, replace obsolete Go-port references with direct behavioral invariants, and consider renaming `checkout_worktree_sh.rs` to `worktree_and_sh.rs`.
+
+## Closed (2026-12-12T10:56:17Z)
+
+Split approved findings into focused implementation tasks:
+
+- `TASKS-510`: Eliminate wall-clock sleep coordination in cleanup integration TOCTOU tests (Finding 1)
+- `TASKS-511`: Centralize PermissionsGuard and skip_if_root in tests/common and trim slow bulk-archive unit test (Findings 2, 6, and 7)
+- `TASKS-512`: Decompose history_and_transactions.rs and split store_mutations.rs into domain-focused modules (Findings 3 part 4, 5 parts 1-2, 8 `BareRepoWorktreesLayout` wrappers, 9 `store_mutations.rs` comments)
+- `TASKS-513`: Add shared mock-pi helper, unit-test launch progress parsing, and decompose launcher and presentation mega-tests (Findings 3 parts 1/5/6, 4 parts 1-2, 5 part 3 `launch_lifecycle`/`pi_launcher_workflows`, 8 mock-`pi` helper, 9 `launch_lifecycle.rs` comments)
+- `TASKS-514`: Decompose merge, sparse-merge, discovery, and CLI/editor mega-tests and consolidate boilerplate (Findings 3 parts 2/3/7/8/9, 4 part 3, 5 parts 3-4, 8 inline repo setup and `invoke_cli`, 9 `sparse_merge.rs` comments)
+
+Rejected/deferred:
+
+- Finding 8 (partial: `run_git` per-call `TempDir` and `commit_files` subprocess consolidation in `tests/fixtures/mod.rs:1007,1114`): deferred because `run_git`'s per-call `TempDir` enforces ADR-0011 `HOME` isolation when no `HOME` is supplied and rewriting 1,034 call sites adds churn for marginal benefit.
+- Finding 9 (partial: renaming `tests/integration/checkout_worktree_sh.rs` to `worktree_and_sh.rs`): rejected because the module covers checkout detection, `tasks worktree`, and `tasks sh`, so the existing name is accurate.
