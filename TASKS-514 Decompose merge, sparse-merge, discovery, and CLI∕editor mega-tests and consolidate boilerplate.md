@@ -1,6 +1,6 @@
 # TASKS-514: Decompose merge, sparse-merge, discovery, and CLI/editor mega-tests and consolidate boilerplate
 
-Status: open
+Status: active
 
 ## Description
 
