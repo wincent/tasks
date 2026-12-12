@@ -301,6 +301,7 @@ impl<'a> TaskStore<'a> {
         let commit_id = create_tasks_commit(
             opened,
             env,
+            &opened.common_dir,
             tree_id,
             &[],
             &sigs.author,

@@ -662,3 +662,270 @@ fn merge_task_bare_repo_worktrees_layout_syncs_linked_dest_worktree() {
             .is_empty()
     );
 }
+
+#[test]
+fn create_tasks_commit_resolves_relative_signers_and_keys_in_common_dir() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.name", "Tester"]);
+    run_git(
+        &repo_dir,
+        &["config", "user.email", "tester@example.invalid"],
+    );
+    fs::write(repo_dir.join("README.md"), "# Demo\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "initial commit"]);
+
+    let wt_other = tmp.path().join("wt-other");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feature/unrelated",
+            wt_other.to_str().unwrap(),
+            "main",
+        ],
+    );
+
+    let common_dir = fs::canonicalize(repo_dir.join(".git")).unwrap();
+    let signers_dir = common_dir.join("signers");
+    fs::create_dir_all(&signers_dir).unwrap();
+
+    // Place decoy failing scripts at the same relative path in caller worktrees
+    // to prove `create_tasks_commit` never resolves signers against caller `work_dir`.
+    for decoy_root in [&repo_dir, &wt_other] {
+        let decoy_dir = decoy_root.join("signers");
+        fs::create_dir_all(&decoy_dir).unwrap();
+        for name in ["fake-gpg.sh", "fake-ssh.sh", "default-key.sh"] {
+            write_executable(
+                &decoy_dir.join(name),
+                "#!/bin/sh\necho 'signer must not run in caller worktree' >&2\nexit 1\n",
+            );
+        }
+    }
+
+    // 1. OpenPGP signing with relative `gpg.program` across prospective init/create/update
+    //    and checked-out `tasks/` create/comment from both primary and unrelated worktrees.
+    let gpg_pwd_log = tmp.path().join("tasks-gpg-pwd.log");
+    write_executable(
+        &signers_dir.join("fake-gpg.sh"),
+        &format!(
+            r#"#!/bin/sh
+set -e
+pwd -P >> "{pwd_log}"
+cat >/dev/null
+printf '[GNUPG:] SIG_CREATED D 1 8 00 1717245000 AAAA\n' >&2
+printf -- '-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n-----END PGP SIGNATURE-----\n'
+"#,
+            pwd_log = gpg_pwd_log.display()
+        ),
+    );
+    run_git(&repo_dir, &["config", "commit.gpgsign", "true"]);
+    run_git(&repo_dir, &["config", "gpg.format", "openpgp"]);
+    run_git(
+        &repo_dir,
+        &["config", "gpg.program", "./signers/fake-gpg.sh"],
+    );
+
+    let env = clean_env(&home);
+    let sig_env = test_sig_env();
+
+    // 1a. Prospective `TaskStore::init` (no `tasks/` worktree yet) from primary checkout.
+    {
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        TaskStore::init(&opened, &env, "SIG", None, &sig_env, false).unwrap();
+    }
+    assert!(!repo_dir.join("tasks").exists());
+
+    // 1b. Prospective `create_task` + `commit_status_for_topic` from unrelated worktree.
+    {
+        let opened = open_fail_closed(&wt_other, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::open(&opened, &env).unwrap();
+        store
+            .create_task("Prospective task", None, "Body", &sig_env, false)
+            .unwrap();
+        store
+            .commit_status_for_topic(1, "active", None, None, &sig_env)
+            .unwrap();
+    }
+    assert!(!repo_dir.join("tasks").exists());
+
+    // 1c. Checked-out `tasks/` create from unrelated worktree + comment from primary checkout.
+    let (code, _, err) = invoke(
+        &wt_other,
+        &home,
+        &["create", "Checked-out task", "--body", "Body 2"],
+    );
+    assert_eq!(code, 0, "signed create from wt_other failed: {err}");
+    assert!(repo_dir.join("tasks").is_dir());
+
+    let (code, _, err) = invoke(
+        &repo_dir,
+        &home,
+        &["comment", "2", "--body", "Signed comment"],
+    );
+    assert_eq!(code, 0, "signed comment from repo_dir failed: {err}");
+
+    let expected_dir = common_dir.to_string_lossy();
+    let gpg_pwds: Vec<String> = fs::read_to_string(&gpg_pwd_log)
+        .unwrap()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(
+        gpg_pwds.len(),
+        5,
+        "expected 5 OpenPGP signer invocations, got: {gpg_pwds:?}"
+    );
+    for dir in &gpg_pwds {
+        assert_eq!(
+            dir,
+            expected_dir.as_ref(),
+            "tasks commit OpenPGP signer must run in common_dir ({expected_dir}), got {dir}"
+        );
+    }
+    let pgp_tip = run_git(&repo_dir, &["cat-file", "-p", "refs/heads/tasks"]);
+    assert!(
+        pgp_tip.contains("gpgsig -----BEGIN PGP SIGNATURE-----"),
+        "expected OpenPGP signature on tasks tip:\n{pgp_tip}"
+    );
+
+    // 2. SSH signing with relative `gpg.ssh.program` and relative `user.signingKey`
+    //    placed ONLY in `common_dir` (and decoy scripts in `tasks/` too).
+    let ssh_pwd_log = tmp.path().join("tasks-ssh-pwd.log");
+    fs::write(signers_dir.join("signing.key"), "COMMON_DIR_SSH_KEY\n").unwrap();
+    write_executable(
+        &signers_dir.join("fake-ssh.sh"),
+        &format!(
+            r#"#!/bin/sh
+set -e
+pwd -P >> "{pwd_log}"
+key=""
+prev=""
+payload=""
+for a in "$@"; do
+    if [ "$prev" = "-f" ]; then
+        key="$a"
+    fi
+    prev="$a"
+    payload="$a"
+done
+if [ ! -f "$key" ]; then
+    echo "missing signing key $key in $(pwd -P)" >&2
+    exit 1
+fi
+printf -- '-----BEGIN SSH SIGNATURE-----\n\nQUJDRA==\n-----END SSH SIGNATURE-----\n' > "${{payload}}.sig"
+"#,
+            pwd_log = ssh_pwd_log.display()
+        ),
+    );
+    let tasks_decoy_dir = repo_dir.join("tasks/signers");
+    fs::create_dir_all(&tasks_decoy_dir).unwrap();
+    write_executable(
+        &tasks_decoy_dir.join("fake-ssh.sh"),
+        "#!/bin/sh\necho 'signer must not run in tasks worktree' >&2\nexit 1\n",
+    );
+
+    run_git(&repo_dir, &["config", "gpg.format", "ssh"]);
+    run_git(
+        &repo_dir,
+        &["config", "gpg.ssh.program", "./signers/fake-ssh.sh"],
+    );
+    run_git(
+        &repo_dir,
+        &["config", "user.signingKey", "signers/signing.key"],
+    );
+
+    // 2a. Checked-out `tasks/` update from unrelated worktree.
+    let (code, _, err) = invoke(
+        &wt_other,
+        &home,
+        &["comment", "2", "--body", "SSH signed comment"],
+    );
+    assert_eq!(code, 0, "SSH-signed comment from wt_other failed: {err}");
+    let ssh_tip = run_git(&repo_dir, &["cat-file", "-p", "refs/heads/tasks"]);
+    assert!(
+        ssh_tip.contains("gpgsig -----BEGIN SSH SIGNATURE-----"),
+        "expected SSH signature on checked-out tasks tip:\n{ssh_tip}"
+    );
+
+    // 2b. Remove `tasks/` worktree to return to prospective mode and update from `wt_other`.
+    fs::remove_dir_all(&tasks_decoy_dir).unwrap();
+    run_git(&repo_dir, &["worktree", "remove", "tasks"]);
+    assert!(!repo_dir.join("tasks").exists());
+    {
+        let opened = open_fail_closed(&wt_other, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::open(&opened, &env).unwrap();
+        store
+            .commit_status_for_topic(2, "closed", None, None, &sig_env)
+            .unwrap();
+    }
+
+    // 3. Relative `gpg.ssh.defaultKeyCommand` also runs in `common_dir`.
+    let key_cmd_pwd_log = tmp.path().join("tasks-default-key-pwd.log");
+    write_executable(
+        &signers_dir.join("default-key.sh"),
+        &format!(
+            r#"#!/bin/sh
+set -e
+pwd -P >> "{pwd_log}"
+printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey\n'
+"#,
+            pwd_log = key_cmd_pwd_log.display()
+        ),
+    );
+    run_git(&repo_dir, &["config", "--unset", "user.signingKey"]);
+    run_git(
+        &repo_dir,
+        &[
+            "config",
+            "gpg.ssh.defaultKeyCommand",
+            "./signers/default-key.sh",
+        ],
+    );
+    {
+        let opened = open_fail_closed(&wt_other, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::open(&opened, &env).unwrap();
+        store
+            .create_task("Default key command task", None, "Body 3", &sig_env, false)
+            .unwrap();
+    }
+
+    let ssh_pwds: Vec<String> = fs::read_to_string(&ssh_pwd_log)
+        .unwrap()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(
+        ssh_pwds.len(),
+        3,
+        "expected 3 SSH signer invocations, got: {ssh_pwds:?}"
+    );
+    for dir in &ssh_pwds {
+        assert_eq!(
+            dir,
+            expected_dir.as_ref(),
+            "tasks commit SSH signer must run in common_dir ({expected_dir}), got {dir}"
+        );
+    }
+
+    let key_cmd_pwds: Vec<String> = fs::read_to_string(&key_cmd_pwd_log)
+        .unwrap()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(key_cmd_pwds, vec![expected_dir.into_owned()]);
+
+    let final_tip = run_git(&repo_dir, &["cat-file", "-p", "refs/heads/tasks"]);
+    assert!(
+        final_tip.contains("gpgsig -----BEGIN SSH SIGNATURE-----"),
+        "expected SSH signature on final tasks tip:\n{final_tip}"
+    );
+    run_git(&repo_dir, &["fsck", "--strict"]);
+}

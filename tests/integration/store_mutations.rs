@@ -1456,7 +1456,7 @@ fn bare_repo_worktrees_root_isolates_worktree_config_under_explicit_safe_bare_re
 }
 
 #[test]
-fn bare_repo_worktrees_root_commit_signing_runs_in_container_cwd() {
+fn bare_repo_worktrees_root_commit_signing_runs_in_common_dir() {
     let tmp = TempDir::new().unwrap();
     let layout = init_bare_repo_worktrees_with_checkout(&tmp);
 
@@ -1485,8 +1485,8 @@ fn bare_repo_worktrees_root_commit_signing_runs_in_container_cwd() {
     );
     assert_eq!(
         PathBuf::from(fs::read_to_string(&pwd_record).unwrap().trim()),
-        fs::canonicalize(&layout.container).unwrap(),
-        "commit signer should run in container root working directory"
+        fs::canonicalize(&layout.bare_git).unwrap(),
+        "commit signer should run in repository common_dir"
     );
     let raw_commit = run_git(&layout.main_wt, &["cat-file", "-p", BRANCH]);
     assert!(
