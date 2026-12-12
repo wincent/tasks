@@ -13,6 +13,77 @@ sha256_file() {
   printf '%s\n' "${digest%% *}"
 }
 
+resolve_crate_license_file() {
+  local canonical_crate_dir=$1
+  local license_file=$2
+  local name=$3
+  local version=$4
+
+  resolved_license_file=''
+  [[ -n "$license_file" ]] || return 0
+
+  if [[ "$license_file" == /* ]]; then
+    fail "Invalid license_file for $name $version (absolute path): $license_file"
+  fi
+
+  local remaining=$license_file
+  local comp
+  local current=$canonical_crate_dir
+  local rel=''
+  while [[ -n "$remaining" ]]; do
+    if [[ "$remaining" == */* ]]; then
+      comp=${remaining%%/*}
+      remaining=${remaining#*/}
+    else
+      comp=$remaining
+      remaining=''
+    fi
+    [[ -z "$comp" || "$comp" == '.' ]] && continue
+    if [[ "$comp" == '..' ]]; then
+      fail "Invalid license_file for $name $version (parent traversal): $license_file"
+    fi
+    current="${current%/}/$comp"
+    if [[ -L "$current" ]]; then
+      fail "Invalid license_file for $name $version (symlink): $license_file"
+    fi
+    if [[ -n "$rel" ]]; then
+      rel="$rel/$comp"
+    else
+      rel=$comp
+    fi
+  done
+
+  if [[ "$license_file" == */ ]]; then
+    fail "Invalid license_file for $name $version (directory path): $license_file"
+  fi
+  if [[ -z "$rel" ]]; then
+    fail "Invalid license_file for $name $version (escapes crate directory): $license_file"
+  fi
+
+  [[ -e "$current" ]] || return 0
+  if [[ ! -f "$current" || -L "$current" ]]; then
+    fail "Invalid license_file for $name $version (not a regular file): $license_file"
+  fi
+
+  local parent_dir base_name canonical_parent canonical_file crate_prefix
+  parent_dir=${current%/*}
+  [[ -n "$parent_dir" ]] || parent_dir='/'
+  base_name=${current##*/}
+  canonical_parent=$(CDPATH='' cd -P -- "$parent_dir" && pwd -P) \
+    || fail "Could not resolve license_file parent directory for $name $version: $license_file"
+  canonical_file="${canonical_parent%/}/$base_name"
+  crate_prefix="${canonical_crate_dir%/}/"
+
+  if [[ "$canonical_file" != "$crate_prefix"* || "$canonical_file" == "$canonical_crate_dir" ]]; then
+    fail "Invalid license_file for $name $version (escapes crate directory): $license_file"
+  fi
+  if [[ -L "$canonical_file" || ! -f "$canonical_file" ]]; then
+    fail "Invalid license_file for $name $version (not a regular file): $license_file"
+  fi
+
+  resolved_license_file=${canonical_file#"$crate_prefix"}
+}
+
 [[ $# == 4 ]] || fail "Usage: $0 <commit> <tag> <target> <output>"
 commit=$1
 tag=$2
@@ -77,24 +148,29 @@ while IFS= read -r -d '' name \
 
   crate_dir=$(dirname "$manifest_path")
   [[ -d "$crate_dir" ]] || fail "Crate source directory not found for $name $version: $crate_dir"
+  canonical_crate_dir=$(CDPATH='' cd -P -- "$crate_dir" && pwd -P) \
+    || fail "Could not resolve crate directory for $name $version: $crate_dir"
+
+  resolved_license_file=''
+  resolve_crate_license_file "$canonical_crate_dir" "$license_file" "$name" "$version"
 
   notice_found=0
   while IFS= read -r -d '' entry; do
     rel=${entry#./}
-    abs="$crate_dir/$rel"
-    [[ -f "$abs" ]] || continue
+    abs="${canonical_crate_dir%/}/$rel"
+    [[ -f "$abs" && ! -L "$abs" ]] || continue
     notice_found=$((notice_found + 1))
     digest=$(sha256_file "$abs")
     if [[ ! -f "$work/notices/$digest.body" ]]; then
-      cp "$abs" "$work/notices/$digest.body"
+      cp -- "$abs" "$work/notices/$digest.body"
       printf '%s\n' "$digest" >> "$work/notices/order"
     fi
     printf '  - %s %s (%s)\n' "$name" "$version" "$rel" >> "$work/notices/$digest.refs"
   done < <(
     (
-      cd "$crate_dir"
-      if [[ -n "$license_file" && -f "$license_file" ]]; then
-        printf './%s\0' "${license_file#./}"
+      CDPATH='' cd -P -- "$canonical_crate_dir"
+      if [[ -n "$resolved_license_file" ]]; then
+        printf './%s\0' "$resolved_license_file"
       fi
       find . -maxdepth 1 -mindepth 1 -type f \( \
         -iname 'license*' -o -iname 'licence*' -o -iname 'copying*' \
