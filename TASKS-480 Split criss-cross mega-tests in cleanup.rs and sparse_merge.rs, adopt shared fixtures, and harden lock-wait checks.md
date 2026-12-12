@@ -1,6 +1,6 @@
 # TASKS-480: Split criss-cross mega-tests in cleanup.rs and sparse_merge.rs, adopt shared fixtures, and harden lock-wait checks
 
-Status: open
+Status: active
 
 ## Description
 
