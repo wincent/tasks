@@ -14,7 +14,8 @@ use gix::objs::TreeRefIter;
 use gix::status::index_worktree::Item as IwItem;
 
 use crate::discovery::{
-    DiscoveryEnv, OpenHooks, OpenedRepository, lexically_clean, open_fail_closed, parse_git_bool,
+    ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, apply_effective_config,
+    lexically_clean, open_fail_closed, parse_git_bool,
 };
 use crate::history::TreeEntry;
 use crate::safe_fs::{FileIdentity, SafeFsError, open_regular_file};
@@ -1320,7 +1321,7 @@ pub fn remove_worktree(
     discard_ignored: bool,
 ) -> Result<(), String> {
     let cwd = std::env::current_dir().ok();
-    remove_worktree_with_cwd(
+    remove_worktree_with_cwd_and_config(
         opened,
         env,
         name,
@@ -1328,6 +1329,29 @@ pub fn remove_worktree(
         expected_head,
         discard_ignored,
         cwd.as_deref(),
+        None,
+    )
+}
+
+pub(crate) fn remove_worktree_with_config(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    name: &str,
+    expected: &ExpectedWorktreePaths,
+    expected_head: &HeadInfo,
+    discard_ignored: bool,
+    config_override: Option<&[ConfigRecord]>,
+) -> Result<(), String> {
+    let cwd = std::env::current_dir().ok();
+    remove_worktree_with_cwd_and_config(
+        opened,
+        env,
+        name,
+        expected,
+        expected_head,
+        discard_ignored,
+        cwd.as_deref(),
+        config_override,
     )
 }
 
@@ -1343,7 +1367,38 @@ pub(crate) fn verify_worktree_removable(
     want_path: &Path,
     exp_clean: &Path,
 ) -> Result<(), String> {
-    let wt_opened = open_fail_closed(&expected.work_dir, env, &OpenHooks::default())?;
+    verify_worktree_removable_inner(
+        opened,
+        env,
+        name,
+        expected,
+        expected_head,
+        discard_ignored,
+        trees,
+        want_path,
+        exp_clean,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_worktree_removable_inner(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    name: &str,
+    expected: &ExpectedWorktreePaths,
+    expected_head: &HeadInfo,
+    discard_ignored: bool,
+    trees: &[crate::worktrees::WorktreeInfo],
+    want_path: &Path,
+    exp_clean: &Path,
+    config_override: Option<&[ConfigRecord]>,
+) -> Result<(), String> {
+    let mut wt_opened = open_fail_closed(&expected.work_dir, env, &OpenHooks::default())?;
+    if let Some(records) = config_override {
+        wt_opened.effective_records = records.to_vec();
+        apply_effective_config(&mut wt_opened.repo, &wt_opened.effective_records, env)?;
+    }
     let got_git = fs::canonicalize(&wt_opened.git_dir).map_err(|e| e.to_string())?;
     let exp_git = fs::canonicalize(&expected.git_dir).map_err(|e| e.to_string())?;
     let got_common = fs::canonicalize(&wt_opened.common_dir).map_err(|e| e.to_string())?;
@@ -1416,6 +1471,29 @@ pub fn remove_worktree_with_cwd(
     discard_ignored: bool,
     cwd: Option<&Path>,
 ) -> Result<(), String> {
+    remove_worktree_with_cwd_and_config(
+        opened,
+        env,
+        name,
+        expected,
+        expected_head,
+        discard_ignored,
+        cwd,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remove_worktree_with_cwd_and_config(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    name: &str,
+    expected: &ExpectedWorktreePaths,
+    expected_head: &HeadInfo,
+    discard_ignored: bool,
+    cwd: Option<&Path>,
+    config_override: Option<&[ConfigRecord]>,
+) -> Result<(), String> {
     let trees = list_worktrees(opened)?;
     let wt = trees
         .iter()
@@ -1456,7 +1534,7 @@ pub fn remove_worktree_with_cwd(
     }
     let dir_id = FileIdentity::from_metadata(&dir_meta);
 
-    verify_worktree_removable(
+    verify_worktree_removable_inner(
         opened,
         env,
         name,
@@ -1466,6 +1544,7 @@ pub fn remove_worktree_with_cwd(
         &trees,
         &want_path,
         &exp_clean,
+        config_override,
     )?;
 
     let recheck_meta = fs::symlink_metadata(&expected.work_dir).map_err(|e| e.to_string())?;

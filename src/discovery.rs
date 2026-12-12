@@ -1971,7 +1971,7 @@ pub(crate) fn build_gix_config_from_records(
     Ok(cfg)
 }
 
-fn apply_effective_config(
+pub(crate) fn apply_effective_config(
     repo: &mut gix::Repository,
     effective_records: &[ConfigRecord],
     env: &DiscoveryEnv,

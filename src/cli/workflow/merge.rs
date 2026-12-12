@@ -5,13 +5,14 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::discovery::{
-    DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed, parse_git_bool,
+    ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, apply_effective_config,
+    open_fail_closed, parse_git_bool,
 };
 use crate::history::tree_ticket_entries;
 use crate::inspect::{
     ExpectedWorktreePaths, HeadInfo, IndexAudit, STATUS_INDEX_DELETED, STATUS_INDEX_MODIFIED,
     STATUS_INDEX_NEW, STATUS_INDEX_TYPECHANGE, describe_changes, index_matches_commit, read_head,
-    reference_exact, remove_worktree, remove_worktree_with_cwd, require_idle,
+    reference_exact, remove_worktree_with_config, remove_worktree_with_cwd, require_idle,
     status_and_index_audit, write_index_tree,
 };
 use crate::process::signal_name;
@@ -29,7 +30,7 @@ use crate::transactions::{
     extract_commit_signature, resolve_signatures_from_records, write_signed_commit,
 };
 use crate::worktrees::{
-    add_detached_worktree_with_committer, list_worktrees, primary_worktree_path,
+    add_detached_worktree_with_committer_and_config, list_worktrees, primary_worktree_path,
 };
 
 use super::WorkflowError;
@@ -423,11 +424,29 @@ fn cleanup_aborted_merge(
     let _ = cleanup_merge_operation_files(int_open);
 }
 
+/// Derive temporary integration worktree config records from `dest_records`.
+/// Omits worktree-private sparse-checkout toggles because the temporary detached
+/// integration worktree is always a full checkout without an
+/// `info/sparse-checkout` file of its own (Phase 2 applies any destination
+/// sparse-checkout policy on `dest_open`).
+fn integration_worktree_records(dest_records: &[ConfigRecord]) -> Vec<ConfigRecord> {
+    dest_records
+        .iter()
+        .filter(|rec| {
+            !matches!(
+                rec.key.as_str(),
+                "core.sparsecheckout" | "core.sparsecheckoutcone"
+            )
+        })
+        .cloned()
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_merge_commit(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
-    dest_records: &[crate::discovery::ConfigRecord],
+    dest_records: &[ConfigRecord],
     crypto_dir: &Path,
     sig_policy: &crate::signing::SigningPolicy,
     source_where: &str,
@@ -440,6 +459,7 @@ fn build_merge_commit(
     err_pres: Presentation,
 ) -> Result<gix::ObjectId, PublishMergeError> {
     let initial_sigs = resolve_signatures_from_records(dest_records, sig_env)?;
+    let int_records = integration_worktree_records(dest_records);
     let int_parent = create_private_temp_dir(&std::env::temp_dir(), "tasks-integrate-")
         .map_err(|e| PublishMergeError::Other(format!("create integration tempdir: {e}")))?;
     let int_name = int_parent
@@ -448,13 +468,14 @@ fn build_merge_commit(
         .unwrap_or("tasks-integrate")
         .to_owned();
     let int_dir = int_parent.join("worktree");
-    if let Err(e) = add_detached_worktree_with_committer(
+    if let Err(e) = add_detached_worktree_with_committer_and_config(
         opened,
         env,
         &int_name,
         &int_dir,
         dest_tip,
         &initial_sigs.committer,
+        Some(&int_records),
         None,
     ) {
         let _ = fs::remove_dir_all(&int_parent);
@@ -476,7 +497,14 @@ fn build_merge_commit(
     let mut opened_int: Option<OpenedRepository> = None;
 
     let merge_res = (|| -> Result<gix::ObjectId, PublishMergeError> {
-        let int_open = open_fail_closed(&int_dir, env, &OpenHooks::default())?;
+        let mut int_open = open_fail_closed(&int_dir, env, &OpenHooks::default())?;
+        // Apply destination branch / worktree config to the detached
+        // integration worktree so `[includeIf "onbranch:<dest>"]` and
+        // destination `config.worktree` settings take effect for 3-way merge
+        // creation and pre-merge hooks while preserving `int_open.work_dir`
+        // for relative `core.hooksPath` resolution and hook execution.
+        int_open.effective_records = int_records.clone();
+        apply_effective_config(&mut int_open.repo, &int_open.effective_records, env)?;
         opened_int = Some(int_open);
         let int_open = opened_int.as_ref().unwrap();
 
@@ -583,13 +611,14 @@ fn build_merge_commit(
 
     // Safely remove temporary integration worktree; keep it if hooks left
     // untracked/unstaged/ignored files or unexpected state.
-    if let Err(e) = remove_worktree(
+    if let Err(e) = remove_worktree_with_config(
         opened,
         env,
         &int_name,
         &expected_paths,
         &expected_head,
         false,
+        Some(&int_records),
     ) {
         let _ = writeln!(
             err,

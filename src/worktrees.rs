@@ -15,8 +15,8 @@ use gix::objs::tree::EntryKind;
 use gix::worktree::stack::state::attributes::Source as AttrSource;
 
 use crate::discovery::{
-    ConfigRecord, ConfigScope, DiscoveryEnv, OpenedRepository, lexically_clean, parse_git_bool,
-    prospective_worktree_config,
+    ConfigRecord, ConfigScope, DiscoveryEnv, OpenedRepository, apply_effective_config,
+    lexically_clean, parse_git_bool, prospective_worktree_config,
 };
 use crate::safe_fs::{
     MAX_COMMONDIR_BYTES, MAX_HEAD_BYTES, SafeFsError, ensure_worktree_empty_dir,
@@ -550,6 +550,7 @@ pub fn preflight_worktree_tree(
 ///    branch needed in `gix`!), records reflog with the explicit admitted committer,
 ///    and materializes using the FROZEN prospective configuration!
 /// 5. Retains evidence on post-write failure (never auto-deletes like `gix::add_worktree`).
+#[allow(clippy::too_many_arguments)]
 pub fn add_detached_worktree_with_committer(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
@@ -557,6 +558,52 @@ pub fn add_detached_worktree_with_committer(
     destination: &Path,
     revision: gix::ObjectId,
     committer: &ActorSignature,
+    prepare_parent: Option<&mut dyn FnMut() -> Result<(), String>>,
+) -> Result<PathBuf, String> {
+    add_detached_worktree_inner(
+        opened,
+        env,
+        name,
+        destination,
+        revision,
+        committer,
+        None,
+        prepare_parent,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_detached_worktree_with_committer_and_config(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    name: &str,
+    destination: &Path,
+    revision: gix::ObjectId,
+    committer: &ActorSignature,
+    config_override: Option<&[ConfigRecord]>,
+    prepare_parent: Option<&mut dyn FnMut() -> Result<(), String>>,
+) -> Result<PathBuf, String> {
+    add_detached_worktree_inner(
+        opened,
+        env,
+        name,
+        destination,
+        revision,
+        committer,
+        config_override,
+        prepare_parent,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_detached_worktree_inner(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    name: &str,
+    destination: &Path,
+    revision: gix::ObjectId,
+    committer: &ActorSignature,
+    config_override: Option<&[ConfigRecord]>,
     prepare_parent: Option<&mut dyn FnMut() -> Result<(), String>>,
 ) -> Result<PathBuf, String> {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
@@ -584,11 +631,26 @@ pub fn add_detached_worktree_with_committer(
         .map_err(|e| format!("read target tree: {e}"))?
         .detach();
 
-    // 2. Evaluate and FREEZE prospective configuration for detached worktree `name`.
-    let frozen_config = prospective_worktree_config(opened, env, name, None)?;
+    // 2. Evaluate and FREEZE prospective configuration for detached worktree `name`,
+    //    or use the caller-supplied destination config override.
+    let frozen_config = match config_override {
+        Some(records) => records.to_vec(),
+        None => prospective_worktree_config(opened, env, name, None)?,
+    };
+
+    let eval_repo_owned;
+    let eval_repo = match config_override {
+        Some(_) => {
+            let mut cloned = opened.repo.clone();
+            apply_effective_config(&mut cloned, &frozen_config, env)?;
+            eval_repo_owned = cloned;
+            &eval_repo_owned
+        }
+        None => &opened.repo,
+    };
 
     // 3. Preflight filters & encodings against target tree BEFORE any mutation!
-    preflight_worktree_tree(&opened.repo, &frozen_config, tree_id)?;
+    preflight_worktree_tree(eval_repo, &frozen_config, tree_id)?;
 
     // 4. Validate `<common_dir>/worktrees` and detect collisions BEFORE
     //    invoking `prepare_parent` or creating any directory.
@@ -669,7 +731,7 @@ pub fn add_detached_worktree_with_committer(
 
     // 8. Materialize worktree and write index using the FROZEN prospective configuration!
     materialize_worktree_with_frozen_config(
-        &opened.repo,
+        eval_repo,
         &wt_admin,
         &abs_dest,
         tree_id,
