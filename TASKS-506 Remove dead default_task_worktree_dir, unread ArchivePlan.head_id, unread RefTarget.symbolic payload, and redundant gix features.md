@@ -1,6 +1,6 @@
 # TASKS-506: Remove dead default_task_worktree_dir, unread ArchivePlan.head_id, unread RefTarget.symbolic payload, and redundant gix features
 
-Status: active
+Status: merged
 
 ## Description
 
