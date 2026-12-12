@@ -1,6 +1,6 @@
 # TASKS-479: Decompose tests/integration/merge.rs, split slow mega-tests, and harden Phase 2 lock-retry checks
 
-Status: active
+Status: merged
 
 ## Description
 
