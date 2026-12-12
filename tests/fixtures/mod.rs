@@ -225,7 +225,7 @@ pub fn run_tasks_piped(
 
 /// Open a PTY `(master, slave)` pair with explicit dimensions and `ONLCR`
 /// setting.
-pub fn open_pty_pair(rows: u16, cols: u16, disable_onlcr: bool) -> (File, File) {
+fn open_pty_pair(rows: u16, cols: u16, disable_onlcr: bool) -> (File, File) {
     open_pty(PtyOptions {
         size: Some(PtySize { rows, cols }),
         disable_onlcr,
@@ -234,7 +234,7 @@ pub fn open_pty_pair(rows: u16, cols: u16, disable_onlcr: bool) -> (File, File) 
 
 /// Read all bytes from a PTY master until EOF or `EIO`, optionally normalizing
 /// `\r\n` to `\n`.
-pub fn drain_pty_master(mut master: File, normalize_crlf: bool) -> String {
+fn drain_pty_master(mut master: File, normalize_crlf: bool) -> String {
     let mut out = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -894,7 +894,7 @@ pub fn run_tasks_pty_until(
 
 /// Run `tasks` with stdin null, stdout attached to a PTY, and stderr piped,
 /// returning `(status, stdout, stderr)`.
-pub fn run_tasks_stdout_pty_status(
+fn run_tasks_stdout_pty_status(
     cwd: &Path,
     home: &Path,
     args: &[&str],
@@ -997,7 +997,7 @@ pub fn ssh_sign_git_payload(key_path: &Path, payload: &[u8]) -> Vec<u8> {
 
 /// Run `git` in `dir` using the supplied isolated `home` and optional
 /// test-specific environment overrides, returning stdout on success.
-pub fn run_git_env_with_home(
+fn run_git_env_with_home(
     dir: &Path,
     home: &Path,
     args: &[&str],
