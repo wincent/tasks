@@ -9,7 +9,9 @@ use crate::fixtures::{
 };
 use gix::bstr::ByteSlice;
 use gix::index::entry::Flags;
-use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
+use gix::objs::tree::{Entry as TreeEntryObj, EntryKind};
+use gix::prelude::Write as ObjWrite;
+use tasks::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed};
 use tasks::sparse_merge::{SparseMergeError, merge_clean_into_index, sparse_checkout_trees};
 use tasks::transactions::merge_would_keep_tree;
 use tasks::worktrees::{
@@ -99,11 +101,27 @@ fn sparse_merge_preflight_refuses_symlinked_parents_before_reading_and_handles_s
     fs::create_dir(repo_dir.join("sub")).unwrap();
     fs::write(repo_dir.join("sub/file.txt"), "base\n").unwrap();
 
-    // 2. Untracked symlink `escape` pointing to an outside directory that ALREADY
-    //    contains `pwned.txt` MUST still fail with "symlinked parent" rather than
-    //    probing the outside directory and reporting an untracked file collision.
-    fs::write(outside.join("pwned.txt"), "outside-existing\n").unwrap();
+    // 2. Untracked symlink `escape` pointing to an outside directory MUST fail
+    //    with "symlinked parent" without creating `outside/pwned.txt` or writing
+    //    `MERGE_HEAD` — both when `outside/pwned.txt` is absent and when it
+    //    already exists (so preflight never probes the outside directory and
+    //    reports an untracked file collision).
     symlink(&outside, repo_dir.join("escape")).unwrap();
+    let absent_checkout_err = sparse_checkout_trees(&opened, base_tree, theirs_tree).unwrap_err();
+    assert!(
+        absent_checkout_err.to_string().contains("symlinked parent"),
+        "expected symlinked parent refusal without creating outside/pwned.txt, got: {absent_checkout_err}"
+    );
+    assert!(!outside.join("pwned.txt").exists());
+    let absent_merge_err = merge_clean_into_index(&opened, theirs_id).unwrap_err();
+    assert!(
+        absent_merge_err.to_string().contains("symlinked parent"),
+        "expected merge symlinked parent refusal without creating outside/pwned.txt, got: {absent_merge_err}"
+    );
+    assert!(!outside.join("pwned.txt").exists());
+    assert!(!opened.git_dir.join("MERGE_HEAD").exists());
+
+    fs::write(outside.join("pwned.txt"), "outside-existing\n").unwrap();
     let escape_checkout_err = sparse_checkout_trees(&opened, base_tree, theirs_tree).unwrap_err();
     assert!(
         escape_checkout_err.to_string().contains("symlinked parent"),
@@ -114,6 +132,7 @@ fn sparse_merge_preflight_refuses_symlinked_parents_before_reading_and_handles_s
         escape_merge_err.to_string().contains("symlinked parent"),
         "expected merge symlinked parent refusal without probing outside/pwned.txt, got: {escape_merge_err}"
     );
+    assert!(!opened.git_dir.join("MERGE_HEAD").exists());
     assert_eq!(
         fs::read_to_string(outside.join("pwned.txt")).unwrap(),
         "outside-existing\n"
@@ -2066,4 +2085,193 @@ fn non_ascii_case_only_rename_detection_uses_unicode_case_folding() {
             );
         }
     }
+}
+
+struct SubmodGuardFixture {
+    repo_dir: PathBuf,
+    env: DiscoveryEnv,
+    opened: OpenedRepository,
+    base_commit_id: gix::ObjectId,
+    base_tree: gix::ObjectId,
+}
+
+fn init_submod_guard_fixture(tmp: &TempDir) -> SubmodGuardFixture {
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.name", "Tester"]);
+    run_git(
+        &repo_dir,
+        &["config", "user.email", "tester@example.invalid"],
+    );
+    fs::write(repo_dir.join("untouched.txt"), "keep-me\n").unwrap();
+    fs::write(repo_dir.join("changed.txt"), "v1\n").unwrap();
+    run_git(&repo_dir, &["add", "untouched.txt", "changed.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "base"]);
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let (base_commit_id, base_tree) = {
+        let base_commit = opened.repo.head_commit().unwrap();
+        (base_commit.id, base_commit.tree_id().unwrap().detach())
+    };
+    SubmodGuardFixture {
+        repo_dir,
+        env,
+        opened,
+        base_commit_id,
+        base_tree,
+    }
+}
+
+fn write_test_commit(
+    opened: &OpenedRepository,
+    tree: gix::ObjectId,
+    parent: gix::ObjectId,
+    time_secs: i64,
+    message: &str,
+) -> gix::ObjectId {
+    opened
+        .repo
+        .write_object(gix::objs::Commit {
+            tree,
+            parents: vec![parent].into(),
+            author: gix::actor::Signature {
+                name: "Tester".into(),
+                email: "tester@example.invalid".into(),
+                time: gix::date::Time::new(time_secs, 0),
+            },
+            committer: gix::actor::Signature {
+                name: "Tester".into(),
+                email: "tester@example.invalid".into(),
+                time: gix::date::Time::new(time_secs, 0),
+            },
+            encoding: None,
+            message: message.into(),
+            extra_headers: Vec::new(),
+        })
+        .unwrap()
+        .detach()
+}
+
+#[test]
+fn sparse_checkout_materializes_submodule_preserves_untouched_stat_and_guards_removal() {
+    let tmp = TempDir::new().unwrap();
+    let fx = init_submod_guard_fixture(&tmp);
+
+    // Capture the real on-disk Stat for untouched.txt before checkout.
+    let before_index = fx.opened.repo.open_index().unwrap();
+    let before_stat = before_index
+        .entry_by_path("untouched.txt".into())
+        .expect("untouched entry")
+        .stat;
+    assert_ne!(before_stat, gix::index::entry::Stat::default());
+
+    // Target tree with untouched.txt, updated changed.txt, and a submodule
+    // (Mode::COMMIT pointing to an OID NOT in this ODB).
+    let fake_submod_oid =
+        gix::ObjectId::from_hex(b"1111111111111111111111111111111111111111").unwrap();
+    let v2_blob = fx.opened.repo.write_blob(b"v2\n").unwrap().detach();
+    let mut editor = fx.opened.repo.edit_tree(fx.base_tree).unwrap();
+    editor
+        .upsert("changed.txt", EntryKind::Blob, v2_blob)
+        .unwrap();
+    editor
+        .upsert("libs/submod", EntryKind::Commit, fake_submod_oid)
+        .unwrap();
+    let submod_tree = editor.write().unwrap().detach();
+
+    sparse_checkout_trees(&fx.opened, fx.base_tree, submod_tree).unwrap();
+    assert!(fx.repo_dir.join("libs/submod").is_dir());
+    assert_eq!(
+        fs::read_to_string(fx.repo_dir.join("changed.txt")).unwrap(),
+        "v2\n"
+    );
+    let after_index = fx.opened.repo.open_index().unwrap();
+    let after_stat = after_index
+        .entry_by_path("untouched.txt".into())
+        .expect("untouched entry")
+        .stat;
+    assert_eq!(
+        after_stat, before_stat,
+        "untouched entry Stat metadata must be preserved across apply_sparse_plan"
+    );
+
+    // Non-empty submodule directory blocks removal; empty submodule directory removes cleanly.
+    fs::write(fx.repo_dir.join("libs/submod/local.txt"), "dirty\n").unwrap();
+    let dirty_err = sparse_checkout_trees(&fx.opened, submod_tree, fx.base_tree).unwrap_err();
+    assert!(
+        dirty_err.to_string().contains("non-empty submodule"),
+        "expected non-empty submodule refusal, got: {dirty_err}"
+    );
+    fs::remove_file(fx.repo_dir.join("libs/submod/local.txt")).unwrap();
+    sparse_checkout_trees(&fx.opened, submod_tree, fx.base_tree).unwrap();
+    assert!(!fx.repo_dir.join("libs/submod").exists());
+}
+
+#[test]
+fn sparse_checkout_and_worktree_reject_case_variant_dot_git_tree_entries() {
+    let tmp = TempDir::new().unwrap();
+    let fx = init_submod_guard_fixture(&tmp);
+
+    let evil_blob = fx.opened.repo.write_blob(b"evil\n").unwrap().detach();
+    let inner_tree = gix::objs::Tree {
+        entries: vec![TreeEntryObj {
+            mode: EntryKind::Blob.into(),
+            filename: "config".into(),
+            oid: evil_blob,
+        }],
+    };
+    let mut raw_inner = Vec::new();
+    gix::objs::WriteTo::write_to(&inner_tree, &mut raw_inner).unwrap();
+    let inner_tree_id =
+        ObjWrite::write_buf(&fx.opened.repo, gix::objs::Kind::Tree, &raw_inner).unwrap();
+    let dotgit_tree = gix::objs::Tree {
+        entries: vec![TreeEntryObj {
+            mode: EntryKind::Tree.into(),
+            filename: ".GIT".into(),
+            oid: inner_tree_id,
+        }],
+    };
+    let mut raw_dotgit = Vec::new();
+    gix::objs::WriteTo::write_to(&dotgit_tree, &mut raw_dotgit).unwrap();
+    let dotgit_tree_id =
+        ObjWrite::write_buf(&fx.opened.repo, gix::objs::Kind::Tree, &raw_dotgit).unwrap();
+    let dotgit_commit = write_test_commit(
+        &fx.opened,
+        dotgit_tree_id,
+        fx.base_commit_id,
+        1_700_000_400,
+        "dotgit\n",
+    );
+
+    let checkout_dotgit_err =
+        sparse_checkout_trees(&fx.opened, fx.base_tree, dotgit_tree_id).unwrap_err();
+    assert!(
+        !checkout_dotgit_err.to_string().is_empty(),
+        "expected .GIT/config checkout to fail closed"
+    );
+
+    let committer = ActorSignature {
+        name: "Tester".to_string(),
+        email: "tester@example.invalid".to_string(),
+        unix_seconds: 1_700_000_200,
+        offset_minutes: 0,
+    };
+    let wt_dotgit = tmp.path().join("wt-dotgit");
+    let wt_dotgit_err = add_detached_worktree_with_committer(
+        &fx.opened,
+        &fx.env,
+        "wt-dotgit",
+        &wt_dotgit,
+        dotgit_commit,
+        &committer,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        !wt_dotgit_err.is_empty(),
+        "expected .GIT/config worktree add to fail closed"
+    );
+    assert!(!wt_dotgit.exists());
 }

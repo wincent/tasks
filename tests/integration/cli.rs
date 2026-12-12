@@ -1283,25 +1283,19 @@ fn stdout_write_error_propagation_in_process_and_closed_pipe() {
 #[test]
 fn help_usage_exit_codes_and_mutating_typo_refusal() {
     let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo_with(&tmp, "DEMO", None, false);
-    let (code, out, err) = invoke_cli(&repo, &home, &["init"]);
-    assert_eq!(code, 0, "{err}");
-    assert_eq!(
-        out.trim(),
-        fs::canonicalize(repo.join("tasks"))
-            .unwrap()
-            .display()
-            .to_string()
-    );
+    let cwd = tmp.path().join("empty");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&home).unwrap();
 
     // `help <unknown>` exits 2.
-    let (code, _, err) = invoke_cli(&repo, &home, &["help", "unknowncmd"]);
+    let (code, _, err) = invoke_cli(&cwd, &home, &["help", "unknowncmd"]);
     assert_eq!(code, 2);
     assert_eq!(err.trim(), "tasks: unknown command: unknowncmd");
 
     // `help comment` and `help close` retain 2-space option indentation and full editor note.
     for cmd in ["comment", "close"] {
-        let (code, out, _) = invoke_cli(&repo, &home, &["help", cmd]);
+        let (code, out, _) = invoke_cli(&cwd, &home, &["help", cmd]);
         assert_eq!(code, 0);
         assert!(
             out.contains("\n  --body TEXT       Use the given text.\n"),
@@ -1314,7 +1308,7 @@ fn help_usage_exit_codes_and_mutating_typo_refusal() {
     }
 
     // `help go`, `help create`, `help archive`, and `help list` stay aligned and accurate.
-    let (code, out, _) = invoke_cli(&repo, &home, &["help", "go"]);
+    let (code, out, _) = invoke_cli(&cwd, &home, &["help", "go"]);
     assert_eq!(code, 0);
     assert!(!out.contains("resume"), "{out}");
     assert!(
@@ -1328,21 +1322,21 @@ fn help_usage_exit_codes_and_mutating_typo_refusal() {
         "{out}"
     );
 
-    let (code, out, _) = invoke_cli(&repo, &home, &["help", "create"]);
+    let (code, out, _) = invoke_cli(&cwd, &home, &["help", "create"]);
     assert_eq!(code, 0);
     assert!(
         out.contains("Without --body or --body-file, open your editor in an interactive terminal."),
         "{out}"
     );
 
-    let (code, out, _) = invoke_cli(&repo, &home, &["help", "archive"]);
+    let (code, out, _) = invoke_cli(&cwd, &home, &["help", "archive"]);
     assert_eq!(code, 0);
     assert!(
         out.contains("Use `tasks unarchive NUMBER [NUMBER ...]` to restore tickets."),
         "{out}"
     );
 
-    let (code, out, _) = invoke_cli(&repo, &home, &["help", "list"]);
+    let (code, out, _) = invoke_cli(&cwd, &home, &["help", "list"]);
     assert_eq!(code, 0);
     assert!(
         out.contains(
@@ -1358,7 +1352,7 @@ fn help_usage_exit_codes_and_mutating_typo_refusal() {
     );
 
     // General help and `search --help` leave standalone flags unquoted.
-    let (code, out, _) = invoke_cli(&repo, &home, &["--help"]);
+    let (code, out, _) = invoke_cli(&cwd, &home, &["--help"]);
     assert_eq!(code, 0);
     assert!(
         out.contains("Use --topic BRANCH with create or go to target another branch.\n"),
@@ -1366,7 +1360,7 @@ fn help_usage_exit_codes_and_mutating_typo_refusal() {
     );
     assert!(!out.contains("`--topic BRANCH`"), "{out}");
 
-    let (code, out, _) = invoke_cli(&repo, &home, &["search", "--help"]);
+    let (code, out, _) = invoke_cli(&cwd, &home, &["search", "--help"]);
     assert_eq!(code, 0);
     assert!(
         out.contains("put -- before it (for example, `tasks search -- \"-draft\"`).\n"),
@@ -1376,7 +1370,7 @@ fn help_usage_exit_codes_and_mutating_typo_refusal() {
 
     // `status --help` and `st --help` document the partial-output exit-1 contract.
     for cmd in ["status", "st"] {
-        let (code, out, _) = invoke_cli(&repo, &home, &[cmd, "--help"]);
+        let (code, out, _) = invoke_cli(&cwd, &home, &[cmd, "--help"]);
         assert_eq!(code, 0);
         assert!(
             out.contains(
@@ -1387,25 +1381,25 @@ fn help_usage_exit_codes_and_mutating_typo_refusal() {
     }
 
     // Distinct usage error wording assertions (exit 2).
-    let (code, _, err) = invoke_cli(&repo, &home, &["list", "bogus"]);
+    let (code, _, err) = invoke_cli(&cwd, &home, &["list", "bogus"]);
     assert_eq!(code, 2);
     assert_eq!(err.trim(), "tasks: invalid status: bogus");
 
-    let (code, _, err) = invoke_cli(&repo, &home, &["search"]);
+    let (code, _, err) = invoke_cli(&cwd, &home, &["search"]);
     assert_eq!(code, 2);
     assert_eq!(
         err.trim(),
         "tasks: `tasks search` requires one literal title pattern (PATTERN)"
     );
 
-    let (code, _, err) = invoke_cli(&repo, &home, &["sh", "1"]);
+    let (code, _, err) = invoke_cli(&cwd, &home, &["sh", "1"]);
     assert_eq!(code, 2);
     assert_eq!(
         err.trim(),
         "tasks: `tasks sh` expects a task number and a command"
     );
 
-    let (code, _, err) = invoke_cli(&repo, &home, &["config", "extra"]);
+    let (code, _, err) = invoke_cli(&cwd, &home, &["config", "extra"]);
     assert_eq!(code, 2);
     assert_eq!(
         err.trim(),
@@ -1413,7 +1407,7 @@ fn help_usage_exit_codes_and_mutating_typo_refusal() {
     );
 
     // Flag-gated mutating typo (`cleanup --apply`) refuses with exit 2.
-    let (code, _, err) = invoke_cli(&repo, &home, &["clenaup", "--apply"]);
+    let (code, _, err) = invoke_cli(&cwd, &home, &["clenaup", "--apply"]);
     assert_eq!(code, 2);
     assert_eq!(
         err.trim(),
@@ -1425,8 +1419,15 @@ fn help_usage_exit_codes_and_mutating_typo_refusal() {
 fn show_archived_missing_diagnostics_and_check_multi_errors() {
     let tmp = TempDir::new().unwrap();
     let (repo, home) = init_tasks_repo_with(&tmp, "DEMO", None, false);
-    let (code, _, err) = invoke_cli(&repo, &home, &["init"]);
+    let (code, out, err) = invoke_cli(&repo, &home, &["init"]);
     assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.trim(),
+        fs::canonicalize(repo.join("tasks"))
+            .unwrap()
+            .display()
+            .to_string()
+    );
 
     // Empty `show` diagnostic.
     let (code, _, err) = invoke_cli(&repo, &home, &["show"]);

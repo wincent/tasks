@@ -14,8 +14,12 @@ mod cleanup;
 mod cli;
 #[path = "integration/command_editor.rs"]
 mod command_editor;
+#[path = "integration/custom_branch_prefix.rs"]
+mod custom_branch_prefix;
 #[path = "integration/discovery.rs"]
 mod discovery;
+#[path = "integration/history_and_transactions.rs"]
+mod history_and_transactions;
 #[path = "integration/inspect.rs"]
 mod inspect;
 #[path = "integration/launch_lifecycle.rs"]
