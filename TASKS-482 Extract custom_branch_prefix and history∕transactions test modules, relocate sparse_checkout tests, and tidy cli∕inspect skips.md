@@ -1,6 +1,6 @@
 # TASKS-482: Extract custom_branch_prefix and history/transactions test modules, relocate sparse_checkout tests, and tidy cli/inspect skips
 
-Status: open
+Status: active
 
 ## Description
 
