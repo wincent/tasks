@@ -69,9 +69,10 @@ impl<'a> TaskStore<'a> {
         mut spec: CommitSpec<'_>,
         sig_env: &SignatureEnv,
     ) -> Result<gix::ObjectId, String> {
-        // 1. Validate all literal paths before touching anything.
+        // 1. Validate all literal paths and regular-file modes before touching anything.
         for u in &spec.upserts {
             validate_worktree_rel_path(u.path.as_bytes())?;
+            upsert_index_mode(u.mode, u.path)?;
         }
         for &del in &spec.deletes {
             validate_worktree_rel_path(del.as_bytes())?;
@@ -450,7 +451,8 @@ impl<'a> TaskStore<'a> {
                 entry: None,
             });
         }
-        for (u, cleaned) in spec.upserts.iter().zip(cleaned_blobs.iter()) {
+        let mut resolved_upserts = Vec::with_capacity(spec.upserts.len());
+        for (u, cleaned) in spec.upserts.into_iter().zip(cleaned_blobs.iter()) {
             let blob_id = match u.blob_id {
                 Some(id) => id,
                 None => self
@@ -464,6 +466,7 @@ impl<'a> TaskStore<'a> {
                 path: u.path.to_owned(),
                 entry: Some((blob_id, u.mode)),
             });
+            resolved_upserts.push((u, blob_id));
         }
         let new_tree = edit_tree(self.opened, Some(base_tree), &edits)?;
         if new_tree == base_tree {
@@ -506,8 +509,7 @@ impl<'a> TaskStore<'a> {
         if let Some(wt) = wt_opened {
             self.sync_checked_out_worktree_spec(
                 &wt,
-                new_tree,
-                &spec.upserts,
+                &resolved_upserts,
                 &spec.deletes,
                 spec.rename.as_ref().zip(rename_alias),
             )?;
@@ -518,14 +520,17 @@ impl<'a> TaskStore<'a> {
     fn sync_checked_out_worktree_spec(
         &self,
         wt_opened: &OpenedRepository,
-        new_tree: gix::ObjectId,
-        upserts: &[UpsertItem<'_>],
+        upserts: &[(UpsertItem<'_>, gix::ObjectId)],
         deletes: &[&str],
         alias_rename: Option<(&RenameCheck<'_>, FileIdentity)>,
     ) -> Result<(), String> {
         validate_index_format_file(&wt_opened.repo.index_path(), wt_opened.repo.object_hash())?;
+        let index_modes: Vec<gix::index::entry::Mode> = upserts
+            .iter()
+            .map(|(u, _)| upsert_index_mode(u.mode, u.path))
+            .collect::<Result<_, _>>()?;
         if let Some((ren, expected_src_id)) = alias_rename {
-            let u = &upserts[0];
+            let (u, _) = &upserts[0];
             install_alias_rename(
                 &self.worktree_path,
                 ren.source,
@@ -542,7 +547,7 @@ impl<'a> TaskStore<'a> {
                     batch.record_directory(full.parent().unwrap_or(&self.worktree_path));
                 }
             }
-            for u in upserts {
+            for (u, _) in upserts {
                 let perm = if u.mode == 0o100755 {
                     Some(0o755)
                 } else {
@@ -570,36 +575,38 @@ impl<'a> TaskStore<'a> {
             }
             batch.sync_directories()?;
         }
-        let target_index = wt_opened
-            .repo
-            .index_from_tree(&new_tree)
-            .map_err(|e| format!("read updated tasks tree: {e}"))?;
         let mut current = wt_opened
             .repo
             .open_index()
             .map_err(|e| format!("open tasks index: {e}"))?;
         let touched: HashSet<&[u8]> = upserts
             .iter()
-            .map(|u| u.path.as_bytes())
+            .map(|(u, _)| u.path.as_bytes())
             .chain(deletes.iter().map(|p| p.as_bytes()))
             .collect();
         current.remove_entries(|_, path, _| touched.contains(&path.as_bytes()));
-        for u in upserts {
-            if let Some(entry) = target_index.entry_by_path(u.path.into()) {
-                current.dangerously_push_entry(
-                    gix::index::entry::Stat::default(),
-                    entry.id,
-                    gix::index::entry::Flags::empty(),
-                    entry.mode,
-                    u.path.into(),
-                );
-            }
+        for ((u, blob_id), mode) in upserts.iter().zip(index_modes) {
+            current.dangerously_push_entry(
+                gix::index::entry::Stat::default(),
+                *blob_id,
+                gix::index::entry::Flags::empty(),
+                mode,
+                u.path.into(),
+            );
         }
         current.sort_entries();
         current
             .write(Default::default(), Default::default())
             .map_err(|e| format!("write tasks index: {e}"))?;
         Ok(())
+    }
+}
+
+fn upsert_index_mode(mode: u32, path: &str) -> Result<gix::index::entry::Mode, String> {
+    match mode {
+        0o100644 => Ok(gix::index::entry::Mode::FILE),
+        0o100755 => Ok(gix::index::entry::Mode::FILE_EXECUTABLE),
+        other => Err(format!("unsupported task file mode {other:#o}: {path}")),
     }
 }
 
@@ -1152,24 +1159,20 @@ mod tests {
 
         let wt_opened =
             open_fail_closed(&store.worktree_path, &env, &OpenHooks::default()).unwrap();
-        let head_tree = opened
-            .repo
-            .find_commit(store.head_id)
-            .unwrap()
-            .tree_id()
-            .unwrap()
-            .detach();
+        let updated_blob_id = opened.repo.write_blob(updated).unwrap().detach();
         store
             .sync_checked_out_worktree_spec(
                 &wt_opened,
-                head_tree,
-                &[UpsertItem {
-                    path: rel,
-                    bytes: updated,
-                    mode: 0o100755,
-                    blob_id: None,
-                    create_only: false,
-                }],
+                &[(
+                    UpsertItem {
+                        path: rel,
+                        bytes: updated,
+                        mode: 0o100755,
+                        blob_id: Some(updated_blob_id),
+                        create_only: false,
+                    },
+                    updated_blob_id,
+                )],
                 &[],
                 None,
             )
@@ -1183,6 +1186,125 @@ mod tests {
         let outside_meta = fs::symlink_metadata(&outside).unwrap();
         assert_eq!(outside_meta.permissions().mode() & 0o777, 0o600);
         assert_eq!(fs::read(&outside).unwrap(), b"secret\n");
+        let synced_index = wt_opened.repo.open_index().unwrap();
+        let synced_entry = synced_index.entry_by_path(rel.into()).unwrap();
+        assert_eq!(synced_entry.id, updated_blob_id);
+        assert_eq!(synced_entry.mode, gix::index::entry::Mode::FILE_EXECUTABLE);
+        assert_eq!(
+            run_git(&store.worktree_path, &["status", "--porcelain"]).trim(),
+            ""
+        );
+    }
+
+    #[test]
+    fn sync_checked_out_worktree_spec_updates_index_modes_directly_and_rejects_unsupported_mode() {
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, env, sig_env) = init_test_repo(&tmp);
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "IDXSYNC", None, &sig_env, true).unwrap();
+
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![
+                        UpsertItem {
+                            path: "IDXSYNC-1 Keep.md",
+                            bytes: b"# IDXSYNC-1: Keep\n\nStatus: open\n",
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                        UpsertItem {
+                            path: "IDXSYNC-2 Drop.md",
+                            bytes: b"# IDXSYNC-2: Drop\n\nStatus: open\n",
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                    ],
+                    deletes: Vec::new(),
+                    message: "seed index sync test",
+                    require_exact_head: false,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+
+        let wt_opened =
+            open_fail_closed(&store.worktree_path, &env, &OpenHooks::default()).unwrap();
+        let regular_bytes = b"# IDXSYNC-3: Regular\n\nStatus: open\n";
+        let exec_bytes = b"# IDXSYNC-4: Exec\n\nStatus: open\n";
+        let regular_oid = opened.repo.write_blob(regular_bytes).unwrap().detach();
+        let exec_oid = opened.repo.write_blob(exec_bytes).unwrap().detach();
+
+        // Unsupported mode fails closed before touching disk or the index.
+        let bad_err = store
+            .sync_checked_out_worktree_spec(
+                &wt_opened,
+                &[(
+                    UpsertItem {
+                        path: "IDXSYNC-5 Link.md",
+                        bytes: b"target",
+                        mode: 0o120000,
+                        blob_id: Some(regular_oid),
+                        create_only: true,
+                    },
+                    regular_oid,
+                )],
+                &["IDXSYNC-2 Drop.md"],
+                None,
+            )
+            .unwrap_err();
+        assert!(bad_err.contains("unsupported task file mode"), "{bad_err}");
+        assert!(store.worktree_path.join("IDXSYNC-2 Drop.md").exists());
+        assert!(!store.worktree_path.join("IDXSYNC-5 Link.md").exists());
+
+        // Direct sync applies regular (0o100644) and executable (0o100755) entries,
+        // removes deleted paths, and leaves untouched index entries intact.
+        store
+            .sync_checked_out_worktree_spec(
+                &wt_opened,
+                &[
+                    (
+                        UpsertItem {
+                            path: "IDXSYNC-3 Regular.md",
+                            bytes: regular_bytes,
+                            mode: 0o100644,
+                            blob_id: Some(regular_oid),
+                            create_only: true,
+                        },
+                        regular_oid,
+                    ),
+                    (
+                        UpsertItem {
+                            path: "IDXSYNC-4 Exec.md",
+                            bytes: exec_bytes,
+                            mode: 0o100755,
+                            blob_id: Some(exec_oid),
+                            create_only: true,
+                        },
+                        exec_oid,
+                    ),
+                ],
+                &["IDXSYNC-2 Drop.md"],
+                None,
+            )
+            .unwrap();
+
+        let index = wt_opened.repo.open_index().unwrap();
+        assert!(index.entry_by_path("IDXSYNC-1 Keep.md".into()).is_some());
+        assert!(index.entry_by_path("IDXSYNC-2 Drop.md".into()).is_none());
+
+        let regular_entry = index.entry_by_path("IDXSYNC-3 Regular.md".into()).unwrap();
+        assert_eq!(regular_entry.id, regular_oid);
+        assert_eq!(regular_entry.mode, gix::index::entry::Mode::FILE);
+
+        let exec_entry = index.entry_by_path("IDXSYNC-4 Exec.md".into()).unwrap();
+        assert_eq!(exec_entry.id, exec_oid);
+        assert_eq!(exec_entry.mode, gix::index::entry::Mode::FILE_EXECUTABLE);
     }
 
     fn init_test_repo(tmp: &TempDir) -> (PathBuf, DiscoveryEnv, SignatureEnv) {
@@ -1766,27 +1888,23 @@ mod tests {
 
         let wt_opened =
             open_fail_closed(&store.worktree_path, &env, &OpenHooks::default()).unwrap();
-        let head_tree = opened
-            .repo
-            .find_commit(store.head_id)
-            .unwrap()
-            .tree_id()
-            .unwrap()
-            .detach();
+        let dummy_blob_id = gix::ObjectId::empty_blob(opened.repo.object_hash());
 
         // 1. `u.create_only == false` in `sync_checked_out_worktree_spec` refuses the
         //    symlinked parent without writing, renaming, or chmod'ing outside.
         let update_err = store
             .sync_checked_out_worktree_spec(
                 &wt_opened,
-                head_tree,
-                &[UpsertItem {
-                    path: rel,
-                    bytes: b"pwned\n",
-                    mode: 0o100755,
-                    blob_id: None,
-                    create_only: false,
-                }],
+                &[(
+                    UpsertItem {
+                        path: rel,
+                        bytes: b"pwned\n",
+                        mode: 0o100755,
+                        blob_id: Some(dummy_blob_id),
+                        create_only: false,
+                    },
+                    dummy_blob_id,
+                )],
                 &[],
                 None,
             )
@@ -1806,14 +1924,16 @@ mod tests {
         let alias_err = store
             .sync_checked_out_worktree_spec(
                 &wt_opened,
-                head_tree,
-                &[UpsertItem {
-                    path: renamed_rel,
-                    bytes: b"pwned-rename\n",
-                    mode: 0o100755,
-                    blob_id: None,
-                    create_only: false,
-                }],
+                &[(
+                    UpsertItem {
+                        path: renamed_rel,
+                        bytes: b"pwned-rename\n",
+                        mode: 0o100755,
+                        blob_id: Some(dummy_blob_id),
+                        create_only: false,
+                    },
+                    dummy_blob_id,
+                )],
                 &[rel],
                 Some((&ren, outside_victim_id)),
             )
@@ -1836,14 +1956,16 @@ mod tests {
         let higher_update_err = store
             .sync_checked_out_worktree_spec(
                 &wt_opened,
-                head_tree,
-                &[UpsertItem {
-                    path: rel,
-                    bytes: b"pwned-higher\n",
-                    mode: 0o100644,
-                    blob_id: None,
-                    create_only: false,
-                }],
+                &[(
+                    UpsertItem {
+                        path: rel,
+                        bytes: b"pwned-higher\n",
+                        mode: 0o100644,
+                        blob_id: Some(dummy_blob_id),
+                        create_only: false,
+                    },
+                    dummy_blob_id,
+                )],
                 &[],
                 None,
             )
