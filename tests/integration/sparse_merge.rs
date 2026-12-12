@@ -1770,7 +1770,8 @@ fn merge_would_keep_tree_and_cleanup_allowlist() {
     );
 }
 
-/// Build a criss-cross merge graph on `main` (`m_main`) and `task_branch` (`m_task`):
+/// Verify in-process criss-cross merge refusal on `main` (`m_main`) and
+/// `task` (`m_task`), which share two distinct LCAs (`b_main` and `b_task`):
 ///
 /// ```text
 ///     R (f.txt = "base\n")
@@ -1781,131 +1782,147 @@ fn merge_would_keep_tree_and_cleanup_allowlist() {
 ///   |/ \|
 /// m_main m_task   (m_main keeps "main-side\n", m_task keeps "task-side\n")
 /// ```
-///
-#[test]
-fn criss_cross_merge_refuses_multiple_merge_bases_in_both_lca_orderings() {
-    for main_lca_newer in [true, false] {
-        let tmp = TempDir::new().unwrap();
-        let repo_dir = tmp.path().join("repo");
-        init_git_repo(&repo_dir, false);
-        let (b_main, b_task, m_main, m_task) =
-            build_criss_cross_history(&repo_dir, "main", "task", main_lca_newer);
-        run_git(&repo_dir, &["reset", "--hard", &m_main.to_string()]);
+fn assert_criss_cross_merge_api_refuses_multiple_merge_bases(main_lca_newer: bool) {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    let (b_main, b_task, m_main, m_task) =
+        build_criss_cross_history(&repo_dir, "main", "task", main_lca_newer);
+    run_git(&repo_dir, &["reset", "--hard", &m_main.to_string()]);
 
-        let opened = open_default(&repo_dir);
-        // Confirm the graph really has two distinct LCAs and that `merge_base`
-        // flips between `b_main` and `b_task` across the two orderings.
-        let bases: Vec<_> = opened
-            .repo
-            .merge_bases_many(m_main, &[m_task])
-            .unwrap()
-            .into_iter()
-            .map(|id| id.detach())
-            .collect();
-        assert_eq!(bases.len(), 2, "expected 2 LCAs, got {bases:?}");
-        assert!(bases.contains(&b_main) && bases.contains(&b_task));
-        let single_lca = opened
-            .repo
-            .merge_base(m_main, m_task)
-            .unwrap()
-            .unwrap()
-            .detach();
-        assert_eq!(
-            single_lca,
-            if main_lca_newer { b_main } else { b_task },
-            "single-LCA ordering must flip across main_lca_newer={main_lca_newer}"
-        );
+    let opened = open_default(&repo_dir);
+    // Confirm the graph really has two distinct LCAs and that `merge_base`
+    // flips between `b_main` and `b_task` across the two orderings.
+    let bases: Vec<_> = opened
+        .repo
+        .merge_bases_many(m_main, &[m_task])
+        .unwrap()
+        .into_iter()
+        .map(|id| id.detach())
+        .collect();
+    assert_eq!(bases.len(), 2, "expected 2 LCAs, got {bases:?}");
+    assert!(bases.contains(&b_main) && bases.contains(&b_task));
+    let single_lca = opened
+        .repo
+        .merge_base(m_main, m_task)
+        .unwrap()
+        .unwrap()
+        .detach();
+    assert_eq!(
+        single_lca,
+        if main_lca_newer { b_main } else { b_task },
+        "single-LCA ordering must flip across main_lca_newer={main_lca_newer}"
+    );
 
-        let objs_dir = repo_dir.join(".git/objects");
-        let index_path = repo_dir.join(".git/index");
-        let before = snapshot_tree(&[&repo_dir, &objs_dir, &index_path]);
+    let objs_dir = repo_dir.join(".git/objects");
+    let index_path = repo_dir.join(".git/index");
+    let before = snapshot_tree(&[&repo_dir, &objs_dir, &index_path]);
 
-        // `merge_clean_into_index` must fail closed without overwriting `main` or writing objects.
-        let merge_err = merge_clean_into_index(&opened, m_task).unwrap_err();
-        assert_eq!(
-            merge_err,
-            SparseMergeError::MultipleMergeBases,
-            "main_lca_newer={main_lca_newer}, got: {merge_err}"
-        );
-        assert!(
-            merge_err.to_string().contains("multiple merge bases"),
-            "got: {merge_err}"
-        );
-        assert!(!opened.git_dir.join("MERGE_HEAD").exists());
-        assert_eq!(
-            fs::read_to_string(repo_dir.join("f.txt")).unwrap(),
-            "main-side\n"
-        );
-        assert_eq!(
-            before,
-            snapshot_tree(&[&repo_dir, &objs_dir, &index_path]),
-            "failed criss-cross merge must leave worktree, ODB, and index untouched"
-        );
+    // `merge_clean_into_index` must fail closed without overwriting `main` or writing objects.
+    let merge_err = merge_clean_into_index(&opened, m_task).unwrap_err();
+    assert_eq!(
+        merge_err,
+        SparseMergeError::MultipleMergeBases,
+        "main_lca_newer={main_lca_newer}, got: {merge_err}"
+    );
+    assert!(
+        merge_err.to_string().contains("multiple merge bases"),
+        "got: {merge_err}"
+    );
+    assert!(!opened.git_dir.join("MERGE_HEAD").exists());
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("f.txt")).unwrap(),
+        "main-side\n"
+    );
+    assert_eq!(
+        before,
+        snapshot_tree(&[&repo_dir, &objs_dir, &index_path]),
+        "failed criss-cross merge must leave worktree, ODB, and index untouched"
+    );
 
-        // `merge_would_keep_tree` must also fail closed in both checked-out and unchecked-out modes.
-        for checked_out in [true, false] {
-            let err = merge_would_keep_tree(
-                &opened,
-                &clean_env_minimal(),
-                m_task,
-                m_main,
-                "refs/heads/main",
-                checked_out,
-            )
-            .unwrap_err();
-            assert!(
-                err.contains("multiple merge bases"),
-                "main_lca_newer={main_lca_newer} checked_out={checked_out} got: {err}"
-            );
-        }
-    }
-
-    // End-to-end `tasks merge` CLI refuses criss-cross merges in both LCA orderings
-    // without silently overwriting `main`.
-    for main_lca_newer in [true, false] {
-        let tmp = TempDir::new().unwrap();
-        let (repo_dir, home) = init_tasks_repo_with(&tmp, "XCR", Some("main"), true);
-        let (code, _, err) = invoke_cli(
-            &repo_dir,
-            &home,
-            &["create", "Criss-cross task", "--body", "b"],
-        );
-        assert_eq!(code, 0, "create failed: {err}");
-
-        let (_, _, m_main, m_task) =
-            build_criss_cross_history(&repo_dir, "main", "task/xcr-1", main_lca_newer);
-        run_git(&repo_dir, &["reset", "--hard", &m_main.to_string()]);
-        let wt = fs::canonicalize(tmp.path()).unwrap().join("wt-xcr-1");
-        run_git(
-            &repo_dir,
-            &["worktree", "add", wt.to_str().unwrap(), "task/xcr-1"],
-        );
-
-        let (code, _, err) = invoke_cli(&repo_dir, &home, &["merge", "1"]);
-        assert_ne!(
-            code, 0,
-            "tasks merge must refuse criss-cross merge (main_lca_newer={main_lca_newer})"
-        );
+    // `merge_would_keep_tree` must also fail closed in both checked-out and unchecked-out modes.
+    for checked_out in [true, false] {
+        let err = merge_would_keep_tree(
+            &opened,
+            &clean_env_minimal(),
+            m_task,
+            m_main,
+            "refs/heads/main",
+            checked_out,
+        )
+        .unwrap_err();
         assert!(
             err.contains("multiple merge bases"),
-            "expected multiple merge bases diagnostic (main_lca_newer={main_lca_newer}), got: {err}"
-        );
-        assert_eq!(
-            run_git(&repo_dir, &["rev-parse", "refs/heads/main"]).trim(),
-            m_main.to_string(),
-            "main ref must remain untouched"
-        );
-        assert_eq!(
-            run_git(&repo_dir, &["rev-parse", "refs/heads/task/xcr-1"]).trim(),
-            m_task.to_string(),
-            "task branch ref must remain untouched"
-        );
-        assert_eq!(
-            fs::read_to_string(repo_dir.join("f.txt")).unwrap(),
-            "main-side\n",
-            "main worktree must not be silently overwritten"
+            "main_lca_newer={main_lca_newer} checked_out={checked_out} got: {err}"
         );
     }
+}
+
+/// Verify end-to-end `tasks merge` CLI refuses a criss-cross merge without
+/// silently overwriting `main`.
+fn assert_criss_cross_merge_cli_refuses_multiple_merge_bases(main_lca_newer: bool) {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo_with(&tmp, "XCR", Some("main"), true);
+    let (code, _, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        &["create", "Criss-cross task", "--body", "b"],
+    );
+    assert_eq!(code, 0, "create failed: {err}");
+
+    let (_, _, m_main, m_task) =
+        build_criss_cross_history(&repo_dir, "main", "task/xcr-1", main_lca_newer);
+    run_git(&repo_dir, &["reset", "--hard", &m_main.to_string()]);
+    let wt = fs::canonicalize(tmp.path()).unwrap().join("wt-xcr-1");
+    run_git(
+        &repo_dir,
+        &["worktree", "add", wt.to_str().unwrap(), "task/xcr-1"],
+    );
+
+    let (code, _, err) = invoke_cli(&repo_dir, &home, &["merge", "1"]);
+    assert_ne!(
+        code, 0,
+        "tasks merge must refuse criss-cross merge (main_lca_newer={main_lca_newer})"
+    );
+    assert!(
+        err.contains("multiple merge bases"),
+        "expected multiple merge bases diagnostic (main_lca_newer={main_lca_newer}), got: {err}"
+    );
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/main"]).trim(),
+        m_main.to_string(),
+        "main ref must remain untouched"
+    );
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/task/xcr-1"]).trim(),
+        m_task.to_string(),
+        "task branch ref must remain untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("f.txt")).unwrap(),
+        "main-side\n",
+        "main worktree must not be silently overwritten"
+    );
+}
+
+#[test]
+fn criss_cross_merge_api_refuses_multiple_merge_bases_when_main_lca_newer() {
+    assert_criss_cross_merge_api_refuses_multiple_merge_bases(true);
+}
+
+#[test]
+fn criss_cross_merge_api_refuses_multiple_merge_bases_when_task_lca_newer() {
+    assert_criss_cross_merge_api_refuses_multiple_merge_bases(false);
+}
+
+#[test]
+fn criss_cross_merge_cli_refuses_multiple_merge_bases_when_main_lca_newer() {
+    assert_criss_cross_merge_cli_refuses_multiple_merge_bases(true);
+}
+
+#[test]
+fn criss_cross_merge_cli_refuses_multiple_merge_bases_when_task_lca_newer() {
+    assert_criss_cross_merge_cli_refuses_multiple_merge_bases(false);
 }
 
 #[test]
