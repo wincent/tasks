@@ -1,6 +1,6 @@
 # TASKS-513: Add shared mock-pi helper, unit-test launch progress parsing, and decompose launcher and presentation mega-tests
 
-Status: open
+Status: active
 
 ## Description
 
