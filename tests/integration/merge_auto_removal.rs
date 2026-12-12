@@ -576,6 +576,7 @@ fn auto_removal_waits_for_transient_merge_lock_and_removes_checkout() {
 
     let done = Arc::new(AtomicBool::new(false));
     let done_for_cb = Arc::clone(&done);
+    let wt_for_cb = wt.clone();
     let (handle_tx, handle_rx) = std::sync::mpsc::channel();
 
     let mut out = TriggerWriter::new("merged into local ", move || {
@@ -586,8 +587,9 @@ fn auto_removal_waits_for_transient_merge_lock_and_removes_checkout() {
         let handle = std::thread::spawn(move || {
             // `auto_remove_merged_checkout` acquires the checkout-use lease
             // before waiting on `merge.lock`. Wait until it holds the lease
-            // (or finishes early on regression), verify it remains blocked on
-            // `merge.lock`, then release `merge.lock`.
+            // (or finishes early on regression), verify it has neither exited
+            // nor removed the checkout while `merge.lock` is held, then
+            // release `merge.lock`.
             wait_until(
                 Duration::from_secs(15),
                 "auto_remove_merged_checkout holding checkout lease while waiting on merge.lock",
@@ -596,15 +598,11 @@ fn auto_removal_waits_for_transient_merge_lock_and_removes_checkout() {
                         || done_for_cb.load(Ordering::Acquire)
                 },
             );
-            let entered = probe_lock_held(&lease_path).unwrap_or(false);
-            let still_waiting = if entered {
-                std::thread::sleep(Duration::from_millis(50));
-                probe_lock_held(&lease_path).unwrap_or(false)
-            } else {
-                false
-            };
+            let still_waiting = !done_for_cb.load(Ordering::Acquire)
+                && wt_for_cb.exists()
+                && probe_lock_held(&lease_path).unwrap_or(false);
             drop(merge_lock);
-            entered && still_waiting
+            still_waiting
         });
         handle_tx.send(handle).unwrap();
     });
