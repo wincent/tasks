@@ -1,6 +1,6 @@
 # TASKS-509: Remove redundant index_from_tree walk in sync_checked_out_worktree_spec
 
-Status: open
+Status: active
 
 ## Description
 
