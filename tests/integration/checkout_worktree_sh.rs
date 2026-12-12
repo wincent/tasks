@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use crate::common::{PidGuard, pid_alive, send_signal};
 use crate::fixtures::{
-    CliOpts, PtyRunConfig, clean_env, create_task, init_tasks_repo, invoke_cli, invoke_cli_with,
-    read_pid_file, run_git, run_tasks_piped, run_tasks_stdout_pty, tasks_cmd, test_sig_env,
-    wait_until, write_executable,
+    BareRepoWorktreesLayout, CliOpts, PtyRunConfig, clean_env, create_task, init_tasks_repo,
+    invoke_cli, invoke_cli_with, prepend_path, read_pid_file, run_git, run_tasks_piped,
+    run_tasks_stdout_pty, tasks_cmd, test_sig_env, wait_until, write_executable,
 };
 
 use tasks::cli::workflow::{
@@ -80,7 +80,7 @@ fn primary_checkout_detection_and_bare_repo_worktrees_layout() {
     let bin_dir = tmp.path().join("mock-bin");
     fs::create_dir_all(&bin_dir).unwrap();
     write_executable(&bin_dir.join("pi"), "#!/bin/sh\nexit 0\n");
-    let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+    let path_env = prepend_path(&bin_dir);
     let (run_code, _, run_err) =
         run_tasks_piped(&repo_dir, &home, &["run", "1"], &[("PATH", &path_env)]);
     assert_ne!(run_code, 0);
@@ -106,49 +106,12 @@ fn primary_checkout_detection_and_bare_repo_worktrees_layout() {
     );
 
     // 5. Bare repository + worktrees layout ignores bare HEAD even when bare HEAD points to a non-branch ref.
-    let bare_container = tmp.path().join("bare-container");
-    fs::create_dir_all(&bare_container).unwrap();
-    let bare_git = bare_container.join(".git");
+    let bare_tmp = TempDir::new().unwrap();
+    let layout = BareRepoWorktreesLayout::init_tasks(&bare_tmp, "TASKS", None, true);
+    create_task(&layout.main_wt, &layout.home, "Bare task", "Task body");
+    let bare_wt1 = layout.container.join("task-1");
     run_git(
-        &bare_container,
-        &["init", "--bare", bare_git.to_str().unwrap()],
-    );
-    let main_wt = bare_container.join("main");
-    let seed = tmp.path().join("seed");
-    fs::create_dir_all(&seed).unwrap();
-    run_git(&seed, &["init", "-b", "main"]);
-    run_git(&seed, &["config", "user.name", "Test User"]);
-    run_git(&seed, &["config", "user.email", "test@example.invalid"]);
-    fs::write(seed.join("README.md"), b"bare\n").unwrap();
-    run_git(&seed, &["add", "README.md"]);
-    run_git(&seed, &["commit", "-m", "init"]);
-    run_git(
-        &seed,
-        &[
-            "push",
-            bare_git.to_str().unwrap(),
-            "refs/heads/main:refs/heads/main",
-        ],
-    );
-    run_git(
-        &bare_git,
-        &["worktree", "add", main_wt.to_str().unwrap(), "main"],
-    );
-    let bare_env = clean_env(&home);
-    let bare_opened = open_fail_closed(&main_wt, &bare_env, &OpenHooks::default()).unwrap();
-    TaskStore::init(
-        &bare_opened,
-        &bare_env,
-        "TASKS",
-        None,
-        &test_sig_env(),
-        true,
-    )
-    .unwrap();
-    create_task(&main_wt, &home, "Bare task", "Task body");
-    let bare_wt1 = bare_container.join("task-1");
-    run_git(
-        &main_wt,
+        &layout.main_wt,
         &[
             "worktree",
             "add",
@@ -158,9 +121,13 @@ fn primary_checkout_detection_and_bare_repo_worktrees_layout() {
         ],
     );
     // Corrupt the bare repository's HEAD to point at a non-branch ref.
-    fs::write(bare_git.join("HEAD"), b"ref: refs/tags/not-a-branch\n").unwrap();
+    fs::write(
+        layout.bare_git.join("HEAD"),
+        b"ref: refs/tags/not-a-branch\n",
+    )
+    .unwrap();
 
-    let (code, out, err) = invoke_cli(&main_wt, &home, &["worktree", "1"]);
+    let (code, out, err) = invoke_cli(&layout.main_wt, &layout.home, &["worktree", "1"]);
     assert_eq!(
         code, 0,
         "bare repository + worktrees layout must ignore bare HEAD when listing checkouts: {err}"
@@ -639,7 +606,7 @@ fn sh_and_run_worktree_strict_validation() {
     let bin_dir = tmp.path().join("mock-bin");
     fs::create_dir_all(&bin_dir).unwrap();
     write_executable(&bin_dir.join("pi"), "#!/bin/sh\nexit 0\n");
-    let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+    let path_env = prepend_path(&bin_dir);
     let (run_code, _, run_err) = run_tasks_piped(
         &repo_dir,
         &home,

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::fixtures::{
     CliOpts, clean_env, init_tasks_repo, init_tasks_repo_with, invoke_cli, invoke_cli_with,
-    run_git, run_git_stdin, run_git_with_home,
+    is_case_insensitive_fs, run_git, run_git_stdin, run_git_with_home,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::{reference_exact, tree_at};
@@ -1404,7 +1404,7 @@ fn open_and_ensure_checkout_allow_missing_default_target_and_reject_ref_errors_a
         let env = clean_env(&home);
         let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
 
-        if opened.common_dir.join("refs/heads/Main").exists() {
+        if is_case_insensitive_fs(&opened.common_dir) {
             let open_err = TaskStore::open(&opened, &env).err().expect(
                 "TaskStore::open must fail closed on default_target_branch casing mismatch",
             );

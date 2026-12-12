@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::common::send_signal;
 use crate::fixtures::{
-    PtyRunConfig, SplitPtyMode, create_task, init_tasks_repo, run_tasks_piped,
+    PtyRunConfig, SplitPtyMode, create_task, init_tasks_repo, prepend_path, run_tasks_piped,
     run_tasks_stdout_pty, spawn_split_pty, tasks_cmd, wait_until, write_executable,
 };
 use tempfile::TempDir;
@@ -46,7 +46,7 @@ printf 'glow stderr note\n' >&2
 "#,
     );
 
-    let path_env = format!("{}:/usr/bin:/bin", tools.path().display());
+    let path_env = prepend_path(tools.path());
     let (code, stdout, stderr) = run_tasks_stdout_pty(
         &repo_dir,
         &home,
@@ -102,7 +102,7 @@ cat > "$GLOW_STDIN"
 exit 7
 "#,
     );
-    let path_env = format!("{}:/usr/bin:/bin", tools.path().display());
+    let path_env = prepend_path(tools.path());
     let (code, stdout, stderr) = run_tasks_stdout_pty(
         &repo_dir,
         &home,
@@ -126,7 +126,7 @@ exit 7
         &killed_tools.path().join("glow"),
         "#!/bin/sh\ncat >/dev/null\nkill -KILL $$\n",
     );
-    let killed_path = format!("{}:/usr/bin:/bin", killed_tools.path().display());
+    let killed_path = prepend_path(killed_tools.path());
     let (code, stdout, stderr) = run_tasks_stdout_pty(
         &repo_dir,
         &home,
@@ -174,7 +174,7 @@ fn show_tty_distinguishes_child_signal_fallback_from_parent_cancellation() {
             &tools.path().join("glow"),
             &format!("#!/bin/sh\ncat >/dev/null\nkill -{sig_name} $$\n"),
         );
-        let path_env = format!("{}:/usr/bin:/bin", tools.path().display());
+        let path_env = prepend_path(tools.path());
         let (code, stdout, stderr) = run_tasks_stdout_pty(
             &repo_dir,
             &home,
@@ -205,7 +205,7 @@ printf 'ready\n' > "$GLOW_READY"
 exec sleep 10
 "#,
         );
-        let path_env = format!("{}:/usr/bin:/bin", tools.path().display());
+        let path_env = prepend_path(tools.path());
 
         let mut cmd = tasks_cmd(&repo_dir, &home);
         cmd.env("PATH", &path_env)
@@ -293,7 +293,7 @@ fn show_raw_and_piped_skip_glow_and_preserve_raw_bytes() {
 echo invoked > "$GLOW_INVOKED"
 "#,
     );
-    let path_env = format!("{}:/usr/bin:/bin", tools.path().display());
+    let path_env = prepend_path(tools.path());
 
     // 1. --raw on a TTY skips glow and preserves escape sequences.
     let (code, stdout, stderr) = run_tasks_stdout_pty(

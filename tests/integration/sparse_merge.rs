@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use crate::common::make_fifo;
 use crate::fixtures::{
-    clean_env, clean_env_minimal, commit_files, commit_tree_plumbing, init_git_repo,
-    init_tasks_repo_with, invoke_cli, open_default, run_git, run_git_env, snapshot_tree,
+    build_criss_cross_history, clean_env, clean_env_minimal, commit_files, commit_tree_plumbing,
+    init_git_repo, init_tasks_repo_with, invoke_cli, open_default, run_git, snapshot_tree,
 };
 use gix::bstr::ByteSlice;
 use gix::index::entry::Flags;
@@ -1782,88 +1782,6 @@ fn merge_would_keep_tree_and_cleanup_allowlist() {
 /// m_main m_task   (m_main keeps "main-side\n", m_task keeps "task-side\n")
 /// ```
 ///
-/// `main_lca_newer` flips which LCA has the newer commit timestamp so `gix`'s
-/// single-LCA `merge_base` picks `b_main` vs `b_task` across the two orderings.
-fn build_criss_cross_history(
-    repo_dir: &Path,
-    dest_branch: &str,
-    task_branch: &str,
-    main_lca_newer: bool,
-) -> (gix::ObjectId, gix::ObjectId, gix::ObjectId, gix::ObjectId) {
-    let commit_at = |tree: &str, parents: &[&str], msg: &str, ts: &str| -> gix::ObjectId {
-        let mut args = vec!["commit-tree", tree];
-        for p in parents {
-            args.push("-p");
-            args.push(p);
-        }
-        args.push("-m");
-        args.push(msg);
-        let hex = run_git_env(
-            repo_dir,
-            &args,
-            &[("GIT_AUTHOR_DATE", ts), ("GIT_COMMITTER_DATE", ts)],
-        );
-        gix::ObjectId::from_hex(hex.trim().as_bytes()).unwrap()
-    };
-
-    let write_tree_for = |content: &str| -> String {
-        fs::write(repo_dir.join("f.txt"), content).unwrap();
-        run_git(repo_dir, &["add", "f.txt"]);
-        run_git(repo_dir, &["write-tree"]).trim().to_owned()
-    };
-
-    let base_tree = write_tree_for("base\n");
-    let root = commit_at(&base_tree, &[], "root", "1700000000 +0000");
-
-    let main_tree = write_tree_for("main-side\n");
-    let task_tree = write_tree_for("task-side\n");
-
-    let (main_ts, task_ts) = if main_lca_newer {
-        ("1700000200 +0000", "1700000100 +0000")
-    } else {
-        ("1700000100 +0000", "1700000200 +0000")
-    };
-    let root_hex = root.to_string();
-    let b_main = commit_at(&main_tree, &[&root_hex], "b_main", main_ts);
-    let b_task = commit_at(&task_tree, &[&root_hex], "b_task", task_ts);
-
-    let b_main_hex = b_main.to_string();
-    let b_task_hex = b_task.to_string();
-    let m_main = commit_at(
-        &main_tree,
-        &[&b_main_hex, &b_task_hex],
-        "m_main",
-        "1700000300 +0000",
-    );
-    let m_task = commit_at(
-        &task_tree,
-        &[&b_task_hex, &b_main_hex],
-        "m_task",
-        "1700000400 +0000",
-    );
-
-    run_git(
-        repo_dir,
-        &[
-            "update-ref",
-            &format!("refs/heads/{dest_branch}"),
-            &m_main.to_string(),
-        ],
-    );
-    run_git(
-        repo_dir,
-        &[
-            "update-ref",
-            &format!("refs/heads/{task_branch}"),
-            &m_task.to_string(),
-        ],
-    );
-    run_git(repo_dir, &["checkout", dest_branch]);
-    run_git(repo_dir, &["reset", "--hard", &m_main.to_string()]);
-
-    (b_main, b_task, m_main, m_task)
-}
-
 #[test]
 fn criss_cross_merge_refuses_multiple_merge_bases_in_both_lca_orderings() {
     for main_lca_newer in [true, false] {
@@ -1872,6 +1790,7 @@ fn criss_cross_merge_refuses_multiple_merge_bases_in_both_lca_orderings() {
         init_git_repo(&repo_dir, false);
         let (b_main, b_task, m_main, m_task) =
             build_criss_cross_history(&repo_dir, "main", "task", main_lca_newer);
+        run_git(&repo_dir, &["reset", "--hard", &m_main.to_string()]);
 
         let opened = open_default(&repo_dir);
         // Confirm the graph really has two distinct LCAs and that `merge_base`
@@ -1955,6 +1874,7 @@ fn criss_cross_merge_refuses_multiple_merge_bases_in_both_lca_orderings() {
 
         let (_, _, m_main, m_task) =
             build_criss_cross_history(&repo_dir, "main", "task/xcr-1", main_lca_newer);
+        run_git(&repo_dir, &["reset", "--hard", &m_main.to_string()]);
         let wt = fs::canonicalize(tmp.path()).unwrap().join("wt-xcr-1");
         run_git(
             &repo_dir,

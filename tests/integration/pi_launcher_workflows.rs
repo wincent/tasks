@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use crate::common::{ProcessGroupGuard, pid_alive};
 use crate::fixtures::{
-    ChildGuard, TestEnv, clean_env, parse_bg_pid, parse_bg_pids, run_git, tasks_cmd, wait_until,
-    write_executable,
+    BareRepoWorktreesLayout, ChildGuard, TestEnv, clean_env, parse_bg_pid, parse_bg_pids,
+    prepend_path, run_git, tasks_cmd, wait_until, write_executable,
 };
 
 use tasks::cli::workflow::{
@@ -1142,60 +1142,12 @@ struct BareContainerFixture {
 impl BareContainerFixture {
     fn new() -> Self {
         let tmp = TempDir::new().unwrap();
-        let home = tmp.path().join("home");
         let bin_dir = tmp.path().join("bin");
         let cap_dir = tmp.path().join("captures");
-        fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(&cap_dir).unwrap();
 
-        // Set up bare repository + worktrees layout:
-        //   <container>/.git      (bare repo, core.bare = true)
-        //   <container>/main      (linked implementation worktree)
-        let container = tmp.path().join("bare-container");
-        fs::create_dir_all(&container).unwrap();
-        let bare_git = container.join(".git");
-        run_git(&container, &["init", "--bare", bare_git.to_str().unwrap()]);
-
-        let seed = tmp.path().join("seed");
-        fs::create_dir_all(&seed).unwrap();
-        run_git(&seed, &["init", "-b", "main"]);
-        run_git(&seed, &["config", "user.name", "Tester"]);
-        run_git(&seed, &["config", "user.email", "tester@example.invalid"]);
-        fs::write(seed.join("README.md"), b"bare\n").unwrap();
-        run_git(&seed, &["add", "README.md"]);
-        run_git(&seed, &["commit", "-m", "init"]);
-        run_git(
-            &seed,
-            &[
-                "push",
-                bare_git.to_str().unwrap(),
-                "refs/heads/main:refs/heads/main",
-            ],
-        );
-
-        let main_wt = container.join("main");
-        run_git(
-            &bare_git,
-            &["worktree", "add", main_wt.to_str().unwrap(), "main"],
-        );
-        run_git(&bare_git, &["config", "user.name", "Tester"]);
-        run_git(
-            &bare_git,
-            &["config", "user.email", "tester@example.invalid"],
-        );
-
-        let d_env = clean_env(&home);
-        let sig_env = SignatureEnv {
-            author_name: Some("Tester".to_string()),
-            author_email: Some("tester@example.invalid".to_string()),
-            committer_name: Some("Tester".to_string()),
-            committer_email: Some("tester@example.invalid".to_string()),
-            fallback_unix_secs: 1_700_000_000,
-            ..SignatureEnv::default()
-        };
-        let main_opened = open_fail_closed(&main_wt, &d_env, &OpenHooks::default()).unwrap();
-        TaskStore::init(&main_opened, &d_env, "BARE", None, &sig_env, false).unwrap();
+        let layout = BareRepoWorktreesLayout::init_tasks(&tmp, "BARE", None, false);
 
         write_executable(
             &bin_dir.join("pi"),
@@ -1226,15 +1178,14 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
             ),
         );
 
-        let base_path = std::env::var("PATH").unwrap_or_default();
-        let path_val = format!("{}:{base_path}", bin_dir.display());
+        let path_val = prepend_path(&bin_dir);
         Self {
             _tmp: tmp,
-            home,
+            home: layout.home,
             cap_dir,
-            container,
-            bare_git,
-            main_wt,
+            container: layout.container,
+            bare_git: layout.bare_git,
+            main_wt: layout.main_wt,
             path_val,
         }
     }

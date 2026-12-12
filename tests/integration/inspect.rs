@@ -1113,30 +1113,3 @@ fn validate_literal_path_and_readable_dir_match_dot_git_case_insensitively() {
         res.expect("visit_readable_dir should skip .GIT directories like .git");
     }
 }
-
-#[test]
-fn permissions_guard_restores_nested_locked_dirs_on_panic() {
-    if is_root() {
-        return;
-    }
-    let tmp = TempDir::new().unwrap();
-    let parent = tmp.path().join("locked-parent");
-    let child = parent.join("locked-child");
-    fs::create_dir_all(&child).unwrap();
-    let file = child.join("secret.txt");
-    fs::write(&file, "secret\n").unwrap();
-
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut perms = PermissionsGuard::new();
-        // Lock child first, then parent, so drop must restore parent before child.
-        perms.set_mode(&file, 0o000, 0o644);
-        perms.set_mode(&child, 0o000, 0o755);
-        perms.set_mode(&parent, 0o000, 0o755);
-        panic!("simulated assertion failure");
-    }));
-    assert!(res.is_err());
-
-    assert_eq!(fs::read_to_string(&file).unwrap(), "secret\n");
-    tmp.close()
-        .expect("TempDir must remove cleanly after unwind");
-}

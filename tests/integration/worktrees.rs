@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use crate::fixtures::{
     clean_env, clean_env_minimal, commit_files, commit_tree_plumbing, create_task_record,
     env_with_counted, init_git_repo, init_tasks_repo, init_tasks_repo_with, invoke_cli,
-    open_default, run_git, snapshot_tree, test_sig_env,
+    is_case_insensitive_fs, open_default, run_git, snapshot_tree, test_sig_env,
 };
 use gix::objs::tree::{Entry as TreeEntryObj, EntryKind};
 use gix::prelude::Write as ObjWrite;
@@ -2331,7 +2331,7 @@ fn ensure_task_worktree_surfaces_destination_ref_casing_mismatch_and_read_errors
     // 3. On case-insensitive filesystems (e.g. macOS APFS), a casing mismatch
     //    against an existing loose branch must surface immediately before
     //    merge.lock for fresh topics, non-fresh topics, and default_target_branch.
-    let fs_case_insensitive = opened.common_dir.join("refs/heads/Main").exists();
+    let fs_case_insensitive = is_case_insensitive_fs(&opened.common_dir);
     if fs_case_insensitive {
         run_git(&repo_dir, &["branch", "feature/export", "main"]);
         let feature_tip_before = run_git(&repo_dir, &["rev-parse", "refs/heads/feature/export"])

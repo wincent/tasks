@@ -1,13 +1,12 @@
 use std::fs;
-use std::io::{self, Write};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
 use crate::fixtures::{
-    ChildGuard, CliOpts, PtyRunConfig, clean_env, init_tasks_repo_with, invoke_cli,
-    invoke_cli_with, run_git, run_git_env, run_tasks_stdout_pty, tasks_cmd, test_sig_env,
-    wait_until,
+    ChildGuard, CliOpts, PtyRunConfig, TriggerWriter, build_criss_cross_history, clean_env,
+    init_tasks_repo_with, invoke_cli, invoke_cli_with, run_git, run_tasks_stdout_pty, tasks_cmd,
+    test_sig_env, wait_until,
 };
 
 use gix::objs::tree::EntryKind;
@@ -1574,80 +1573,6 @@ fn cleanup_blocks_intent_to_add_and_nested_uppercase_dot_git_in_preview_and_appl
 
 #[test]
 fn cleanup_refuses_criss_cross_unmerged_branches_in_both_lca_orderings() {
-    let build_criss_cross = |repo_dir: &Path,
-                             dest_branch: &str,
-                             task_branch: &str,
-                             main_lca_newer: bool|
-     -> (gix::ObjectId, gix::ObjectId, gix::ObjectId, gix::ObjectId) {
-        let commit_at = |tree: &str, parents: &[&str], msg: &str, ts: &str| -> gix::ObjectId {
-            let mut args = vec!["commit-tree", tree];
-            for p in parents {
-                args.push("-p");
-                args.push(p);
-            }
-            args.push("-m");
-            args.push(msg);
-            let hex = run_git_env(
-                repo_dir,
-                &args,
-                &[("GIT_AUTHOR_DATE", ts), ("GIT_COMMITTER_DATE", ts)],
-            );
-            gix::ObjectId::from_hex(hex.trim().as_bytes()).unwrap()
-        };
-        let write_tree_for = |content: &str| -> String {
-            fs::write(repo_dir.join("conflict.txt"), content).unwrap();
-            run_git(repo_dir, &["add", "conflict.txt"]);
-            run_git(repo_dir, &["write-tree"]).trim().to_owned()
-        };
-
-        let base_tree = write_tree_for("base\n");
-        let root = commit_at(&base_tree, &[], "root", "1700000000 +0000");
-
-        let main_tree = write_tree_for("dest-side\n");
-        let task_tree = write_tree_for("task-side\n");
-        let (dest_ts, task_ts) = if main_lca_newer {
-            ("1700000200 +0000", "1700000100 +0000")
-        } else {
-            ("1700000100 +0000", "1700000200 +0000")
-        };
-        let root_hex = root.to_string();
-        let b_dest = commit_at(&main_tree, &[&root_hex], "b_dest", dest_ts);
-        let b_task = commit_at(&task_tree, &[&root_hex], "b_task", task_ts);
-
-        let b_dest_hex = b_dest.to_string();
-        let b_task_hex = b_task.to_string();
-        let m_dest = commit_at(
-            &main_tree,
-            &[&b_dest_hex, &b_task_hex],
-            "m_dest",
-            "1700000300 +0000",
-        );
-        let m_task = commit_at(
-            &task_tree,
-            &[&b_task_hex, &b_dest_hex],
-            "m_task",
-            "1700000400 +0000",
-        );
-
-        run_git(
-            repo_dir,
-            &[
-                "update-ref",
-                &format!("refs/heads/{dest_branch}"),
-                &m_dest.to_string(),
-            ],
-        );
-        run_git(
-            repo_dir,
-            &[
-                "update-ref",
-                &format!("refs/heads/{task_branch}"),
-                &m_task.to_string(),
-            ],
-        );
-        (b_dest, b_task, m_dest, m_task)
-    };
-
     for main_lca_newer in [true, false] {
         let tmp = TempDir::new().unwrap();
         let (repo_dir, home) = init_tasks_repo_with(&tmp, "XCL", Some("main"), true);
@@ -1678,9 +1603,9 @@ fn cleanup_refuses_criss_cross_unmerged_branches_in_both_lca_orderings() {
         assert_eq!(code, 0, "create 2 failed: {err}");
 
         let (b_main, b_task1, m_main, m_task1) =
-            build_criss_cross(&repo_dir, "main", "task/xcl-1", main_lca_newer);
+            build_criss_cross_history(&repo_dir, "main", "task/xcl-1", main_lca_newer);
         let (_, _, m_feat, m_task2) =
-            build_criss_cross(&repo_dir, "feat", "task/xcl-2", main_lca_newer);
+            build_criss_cross_history(&repo_dir, "feat", "task/xcl-2", main_lca_newer);
         run_git(&repo_dir, &["checkout", "main"]);
         run_git(&repo_dir, &["reset", "--hard", &m_main.to_string()]);
 
@@ -1778,43 +1703,6 @@ fn cleanup_refuses_criss_cross_unmerged_branches_in_both_lca_orderings() {
     }
 }
 
-struct MutatingAfterFirstLineWriter<F> {
-    buf: Vec<u8>,
-    trigger: String,
-    fired: bool,
-    on_trigger: F,
-}
-
-impl<F: FnMut()> MutatingAfterFirstLineWriter<F> {
-    fn new(trigger: String, on_trigger: F) -> Self {
-        Self {
-            buf: Vec::new(),
-            trigger,
-            fired: false,
-            on_trigger,
-        }
-    }
-
-    fn into_string(self) -> String {
-        String::from_utf8(self.buf).unwrap()
-    }
-}
-
-impl<F: FnMut()> Write for MutatingAfterFirstLineWriter<F> {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.buf.extend_from_slice(data);
-        if !self.fired && String::from_utf8_lossy(&self.buf).contains(&self.trigger) {
-            self.fired = true;
-            (self.on_trigger)();
-        }
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 #[test]
 fn cleanup_refuses_worktree_whose_git_file_disappears_after_listing() {
     let tmp = TempDir::new().unwrap();
@@ -1872,11 +1760,10 @@ fn cleanup_refuses_worktree_whose_git_file_disappears_after_listing() {
     // 1. Preview mode: after `a-wt1` completes, remove `b-wt2/.git` and point
     //    primary HEAD at `refs/heads/task/cln-2` so `read_head(&wt_open)` still
     //    matches `entry.head` while `wt_open.git_dir != entry.git_dir`.
-    let mut prev_out =
-        MutatingAfterFirstLineWriter::new(format!("Would remove {}\n", wt1.display()), || {
-            fs::remove_file(wt2.join(".git")).unwrap();
-            fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/task/cln-2\n").unwrap();
-        });
+    let mut prev_out = TriggerWriter::new(format!("Would remove {}\n", wt1.display()), || {
+        fs::remove_file(wt2.join(".git")).unwrap();
+        fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/task/cln-2\n").unwrap();
+    });
     run_cleanup(
         &repo_dir,
         &opened,
@@ -1890,7 +1777,10 @@ fn cleanup_refuses_worktree_whose_git_file_disappears_after_listing() {
         Presentation::new(false, None, None, 0),
     )
     .unwrap();
-    assert!(prev_out.fired, "expected mutation hook to run after a-wt1");
+    assert!(
+        prev_out.fired(),
+        "expected mutation hook to run after a-wt1"
+    );
     let prev_text = prev_out.into_string();
     assert!(
         prev_text.contains(&format!(
@@ -1905,11 +1795,10 @@ fn cleanup_refuses_worktree_whose_git_file_disappears_after_listing() {
     fs::write(wt2.join(".git"), &wt2_gitfile).unwrap();
     fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     let opened_apply = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-    let mut apply_out =
-        MutatingAfterFirstLineWriter::new(format!("Removed {}\n", wt1.display()), || {
-            fs::remove_file(wt2.join(".git")).unwrap();
-            fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/task/cln-2\n").unwrap();
-        });
+    let mut apply_out = TriggerWriter::new(format!("Removed {}\n", wt1.display()), || {
+        fs::remove_file(wt2.join(".git")).unwrap();
+        fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/task/cln-2\n").unwrap();
+    });
     apply_cleanup(
         &repo_dir,
         &opened_apply,
@@ -1922,7 +1811,10 @@ fn cleanup_refuses_worktree_whose_git_file_disappears_after_listing() {
         Presentation::new(false, None, None, 0),
     )
     .unwrap();
-    assert!(apply_out.fired, "expected mutation hook to run after a-wt1");
+    assert!(
+        apply_out.fired(),
+        "expected mutation hook to run after a-wt1"
+    );
     let apply_text = apply_out.into_string();
     assert!(
         apply_text.contains(&format!(
@@ -2011,11 +1903,10 @@ fn cleanup_refuses_destination_worktree_whose_git_file_disappears_after_listing(
     // After `a-wt1` is evaluated in preview, remove `dest_wt/.git` and point
     // primary `HEAD` at `refs/heads/feat` so `read_head(&dest_open)` still sees
     // `feat` at `dest_tip` while `dest_open.git_dir != entry.git_dir`.
-    let mut prev_out =
-        MutatingAfterFirstLineWriter::new(format!("Would remove {}\n", wt1.display()), || {
-            fs::remove_file(dest_wt.join(".git")).unwrap();
-            fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/feat\n").unwrap();
-        });
+    let mut prev_out = TriggerWriter::new(format!("Would remove {}\n", wt1.display()), || {
+        fs::remove_file(dest_wt.join(".git")).unwrap();
+        fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/feat\n").unwrap();
+    });
     run_cleanup(
         &repo_dir,
         &opened,
@@ -2029,7 +1920,10 @@ fn cleanup_refuses_destination_worktree_whose_git_file_disappears_after_listing(
         Presentation::new(false, None, None, 0),
     )
     .unwrap();
-    assert!(prev_out.fired, "expected mutation hook to run after a-wt1");
+    assert!(
+        prev_out.fired(),
+        "expected mutation hook to run after a-wt1"
+    );
     let prev_text = prev_out.into_string();
     assert!(
         prev_text.contains(&format!(

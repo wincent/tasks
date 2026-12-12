@@ -1527,6 +1527,263 @@ pub fn parse_bg_pid(stdout: &str) -> libc::pid_t {
     pids[0]
 }
 
+/// Prepend `dir` to the inherited `PATH` environment variable without
+/// hardcoding host-specific binary directories.
+pub fn prepend_path(dir: &Path) -> String {
+    match std::env::var("PATH") {
+        Ok(orig) if !orig.is_empty() => format!("{}:{orig}", dir.display()),
+        _ => dir.display().to_string(),
+    }
+}
+
+/// Probe whether the filesystem backing `dir` treats ASCII filenames
+/// case-insensitively (e.g. default macOS APFS).
+pub fn is_case_insensitive_fs(dir: &Path) -> bool {
+    let probe_dir = tempfile::Builder::new()
+        .prefix(".case-probe-")
+        .tempdir_in(dir)
+        .expect("create case-sensitivity probe directory");
+    let lower = probe_dir.path().join("probe-a");
+    let upper = probe_dir.path().join("PROBE-A");
+    fs::write(&lower, b"probe").expect("write case-sensitivity probe file");
+    fs::symlink_metadata(&upper).is_ok()
+}
+
+/// Bare repository + sibling linked worktrees layout:
+///   `<container>/.git` (bare repository, `core.bare = true`, default branch `main`)
+///   `<container>/main` (linked implementation worktree on `main` with initial commit)
+pub struct BareRepoWorktreesLayout {
+    pub home: PathBuf,
+    pub container: PathBuf,
+    pub bare_git: PathBuf,
+    pub main_wt: PathBuf,
+}
+
+impl BareRepoWorktreesLayout {
+    /// Create a bare repository + worktrees layout under `tmp` using
+    /// `git worktree add --orphan -b main` (avoiding a throwaway seed repo).
+    ///
+    /// Configures shared `[user]` identity (`Tester <tester@example.invalid>`)
+    /// in `<container>/.git/config` and commits an initial `README.md` on
+    /// `main`.
+    pub fn new(tmp: &TempDir) -> Self {
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let container = tmp.path().join("bare-container");
+        let bare_git = container.join(".git");
+        fs::create_dir_all(&bare_git).unwrap();
+        run_git_with_home(&bare_git, &home, &["init", "--bare", "-b", "main"]);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(bare_git.join("config"))
+            .unwrap()
+            .write_all(b"[user]\n\tname = Tester\n\temail = tester@example.invalid\n")
+            .unwrap();
+
+        let main_wt = container.join("main");
+        run_git_with_home(
+            &bare_git,
+            &home,
+            &[
+                "worktree",
+                "add",
+                "--orphan",
+                "-b",
+                "main",
+                main_wt.to_str().unwrap(),
+            ],
+        );
+        fs::write(main_wt.join("README.md"), "# Bare Demo\n").unwrap();
+        run_git_with_home(&main_wt, &home, &["add", "README.md"]);
+        run_git_with_home(&main_wt, &home, &["commit", "-m", "initial"]);
+
+        Self {
+            home: fs::canonicalize(&home).unwrap(),
+            container: fs::canonicalize(&container).unwrap(),
+            bare_git: fs::canonicalize(&bare_git).unwrap(),
+            main_wt: fs::canonicalize(&main_wt).unwrap(),
+        }
+    }
+
+    /// Create a bare repository + worktrees layout and initialize its
+    /// `TaskStore`.
+    pub fn init_tasks(
+        tmp: &TempDir,
+        prefix: &str,
+        default_branch: Option<&str>,
+        checkout_tasks: bool,
+    ) -> Self {
+        let layout = Self::new(tmp);
+        let env = clean_env(&layout.home);
+        let opened = open_fail_closed(&layout.main_wt, &env, &OpenHooks::default()).unwrap();
+        TaskStore::init(
+            &opened,
+            &env,
+            prefix,
+            default_branch,
+            &test_sig_env(),
+            checkout_tasks,
+        )
+        .unwrap();
+        layout
+    }
+}
+
+/// Build a criss-cross merge history in-process using `gix` plumbing (zero
+/// `git` subprocesses) and update `refs/heads/{dest_branch}` and
+/// `refs/heads/{task_branch}` to `m_main` and `m_task`, returning
+/// `(b_main, b_task, m_main, m_task)`.
+///
+/// `main_lca_newer` flips which LCA has the newer commit timestamp so `gix`'s
+/// single-LCA `merge_base` picks `b_main` vs `b_task` across the two orderings.
+///
+/// Callers that need the working tree and index synced to `m_main` should reset
+/// or check out `dest_branch` afterward.
+pub fn build_criss_cross_history(
+    repo_dir: &Path,
+    dest_branch: &str,
+    task_branch: &str,
+    main_lca_newer: bool,
+) -> (gix::ObjectId, gix::ObjectId, gix::ObjectId, gix::ObjectId) {
+    use gix::bstr::BString;
+    use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
+    use gix::refs::{FullName, Target};
+
+    let repo = gix::open(repo_dir).unwrap();
+    let empty_tree = gix::ObjectId::empty_tree(repo.object_hash());
+
+    let write_tree = |content: &str| -> gix::ObjectId {
+        let mut editor = repo.edit_tree(empty_tree).unwrap();
+        let blob_id = repo.write_blob(content.as_bytes()).unwrap().detach();
+        editor
+            .upsert("f.txt", gix::objs::tree::EntryKind::Blob, blob_id)
+            .unwrap();
+        editor.write().unwrap().detach()
+    };
+
+    let write_commit =
+        |tree: gix::ObjectId, parents: &[gix::ObjectId], msg: &str, ts: i64| -> gix::ObjectId {
+            let sig = gix::actor::Signature {
+                name: "Tester".into(),
+                email: "tester@example.invalid".into(),
+                time: gix::date::Time::new(ts, 0),
+            };
+            let commit = gix::objs::Commit {
+                tree,
+                parents: parents.iter().copied().collect(),
+                author: sig.clone(),
+                committer: sig,
+                encoding: None,
+                message: msg.into(),
+                extra_headers: Vec::new(),
+            };
+            repo.write_object(commit).unwrap().detach()
+        };
+
+    let base_tree = write_tree("base\n");
+    let root = write_commit(base_tree, &[], "root", 1_700_000_000);
+
+    let main_tree = write_tree("main-side\n");
+    let task_tree = write_tree("task-side\n");
+
+    let (main_ts, task_ts) = if main_lca_newer {
+        (1_700_000_200, 1_700_000_100)
+    } else {
+        (1_700_000_100, 1_700_000_200)
+    };
+    let b_main = write_commit(main_tree, &[root], "b_main", main_ts);
+    let b_task = write_commit(task_tree, &[root], "b_task", task_ts);
+    let m_main = write_commit(main_tree, &[b_main, b_task], "m_main", 1_700_000_300);
+    let m_task = write_commit(task_tree, &[b_task, b_main], "m_task", 1_700_000_400);
+
+    let edits = [
+        (format!("refs/heads/{dest_branch}"), m_main),
+        (format!("refs/heads/{task_branch}"), m_task),
+    ]
+    .into_iter()
+    .map(|(ref_name, oid)| RefEdit {
+        change: Change::Update {
+            log: LogChange {
+                mode: RefLog::AndReference,
+                force_create_reflog: false,
+                message: BString::from("criss-cross fixture"),
+            },
+            expected: PreviousValue::Any,
+            new: Target::Object(oid),
+        },
+        name: FullName::try_from(ref_name).unwrap(),
+        deref: false,
+    });
+
+    let committer = gix::actor::Signature {
+        name: "Tester".into(),
+        email: "tester@example.invalid".into(),
+        time: gix::date::Time::new(1_700_000_400, 0),
+    };
+    let mut time_buf = gix::date::parse::TimeBuf::default();
+    repo.refs
+        .transaction()
+        .prepare(
+            edits,
+            gix::lock::acquire::Fail::Immediately,
+            gix::lock::acquire::Fail::Immediately,
+        )
+        .unwrap()
+        .commit(Some(committer.to_ref(&mut time_buf)))
+        .unwrap();
+
+    (b_main, b_task, m_main, m_task)
+}
+
+/// `Write` wrapper that buffers written bytes and invokes `on_trigger` once as
+/// soon as the accumulated UTF-8 lossy output contains `trigger`.
+pub struct TriggerWriter<F> {
+    buf: Vec<u8>,
+    trigger: String,
+    on_trigger: Option<F>,
+}
+
+impl<F> TriggerWriter<F> {
+    pub fn new(trigger: impl Into<String>, on_trigger: F) -> Self {
+        Self {
+            buf: Vec::new(),
+            trigger: trigger.into(),
+            on_trigger: Some(on_trigger),
+        }
+    }
+
+    /// Returns `true` if the trigger substring was observed and the callback ran.
+    pub fn fired(&self) -> bool {
+        self.on_trigger.is_none()
+    }
+
+    /// Consume the writer and return the buffered UTF-8 output.
+    pub fn into_string(self) -> String {
+        String::from_utf8_lossy(&self.buf).into_owned()
+    }
+
+    /// Return the buffered bytes written so far.
+    pub fn bytes(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl<F: FnOnce()> Write for TriggerWriter<F> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        if self.on_trigger.is_some() && String::from_utf8_lossy(&self.buf).contains(&self.trigger) {
+            if let Some(cb) = self.on_trigger.take() {
+                cb();
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Shared isolated repository + mock `pi` launcher test harness.
 pub struct TestEnv {
     pub tmp: TempDir,
@@ -1538,33 +1795,21 @@ pub struct TestEnv {
 impl TestEnv {
     pub fn new(prefix: &str) -> Self {
         let tmp = TempDir::new().unwrap();
-        let repo_dir = tmp.path().join("repo");
-        fs::create_dir(&repo_dir).unwrap();
-        run_git_with_home(&repo_dir, tmp.path(), &["init", "-b", "main"]);
-        fs::write(repo_dir.join("README.md"), "# Demo\n").unwrap();
-        run_git_with_home(&repo_dir, tmp.path(), &["add", "README.md"]);
-        run_git_with_home(&repo_dir, tmp.path(), &["commit", "-m", "initial"]);
-
+        let (repo_dir, _) = init_tasks_repo(&tmp, prefix);
         let bin_dir = tmp.path().join("bin");
         fs::create_dir(&bin_dir).unwrap();
         let xdg_dir = tmp.path().join("xdg");
         fs::create_dir_all(xdg_dir.join("tasks")).unwrap();
-
-        let env = Self {
-            tmp,
-            repo_dir: fs::canonicalize(&repo_dir).unwrap(),
-            bin_dir,
-            xdg_dir,
-        };
-
-        let d_env = clean_env(env.tmp.path());
-        let opened = open_fail_closed(&env.repo_dir, &d_env, &OpenHooks::default()).unwrap();
-        TaskStore::init(&opened, &d_env, prefix, None, &test_sig_env(), true).unwrap();
-        drop(opened);
-        let info_dir = env.repo_dir.join(".git/info");
+        let info_dir = repo_dir.join(".git/info");
         fs::create_dir_all(&info_dir).unwrap();
         fs::write(info_dir.join("exclude"), "/tasks/\n/.agent-worktrees/\n").unwrap();
-        env
+
+        Self {
+            tmp,
+            repo_dir,
+            bin_dir,
+            xdg_dir,
+        }
     }
 
     pub fn write_user_config(&self, yaml: &str) {
@@ -1576,8 +1821,7 @@ impl TestEnv {
     }
 
     pub fn path_env(&self) -> String {
-        let orig = std::env::var("PATH").unwrap_or_default();
-        format!("{}:{orig}", self.bin_dir.display())
+        prepend_path(&self.bin_dir)
     }
 
     pub fn base_cmd(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Command {
@@ -2102,5 +2346,54 @@ mod tests {
             !crate::common::pid_alive(captured_pid),
             "hook panic must still reap child {captured_pid}"
         );
+    }
+
+    #[test]
+    fn permissions_guard_restores_nested_locked_dirs_on_panic() {
+        if crate::common::is_root() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let parent = tmp.path().join("locked-parent");
+        let child = parent.join("locked-child");
+        fs::create_dir_all(&child).unwrap();
+        let file = child.join("secret.txt");
+        fs::write(&file, "secret\n").unwrap();
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut perms = PermissionsGuard::new();
+            // Lock child first, then parent, so drop must restore parent before child.
+            perms.set_mode(&file, 0o000, 0o644);
+            perms.set_mode(&child, 0o000, 0o755);
+            perms.set_mode(&parent, 0o000, 0o755);
+            panic!("simulated assertion failure");
+        }));
+        assert!(res.is_err());
+
+        assert_eq!(fs::read_to_string(&file).unwrap(), "secret\n");
+        tmp.close()
+            .expect("TempDir must remove cleanly after unwind");
+    }
+
+    #[test]
+    fn prepend_path_and_trigger_writer_work_as_expected() {
+        let dir = Path::new("/tmp/tasks-test-bin");
+        let prepended = prepend_path(dir);
+        let first = prepended.split(':').next().unwrap();
+        assert_eq!(first, "/tmp/tasks-test-bin");
+        assert!(!prepended.ends_with(':'));
+
+        let mut count = 0usize;
+        let mut writer = TriggerWriter::new("READY\n", || {
+            count += 1;
+        });
+        assert!(!writer.fired());
+        write!(writer, "WAIT\nREA").unwrap();
+        assert!(!writer.fired());
+        write!(writer, "DY\nMORE READY\n").unwrap();
+        assert!(writer.fired());
+        assert_eq!(writer.bytes(), b"WAIT\nREADY\nMORE READY\n");
+        assert_eq!(writer.into_string(), "WAIT\nREADY\nMORE READY\n");
+        assert_eq!(count, 1);
     }
 }

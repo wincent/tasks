@@ -6,9 +6,9 @@ use std::sync::{Arc, Barrier};
 
 use crate::common::{is_root, make_fifo};
 use crate::fixtures::{
-    CliOpts, PermissionsGuard, PtyRunConfig, clean_env, init_tasks_repo, init_tasks_repo_with,
-    invoke_cli, invoke_cli_with, run_git, run_git_stdin, run_tasks_stdout_pty,
-    sig_env_at as sig_env, test_sig_env, write_executable,
+    BareRepoWorktreesLayout, CliOpts, PermissionsGuard, PtyRunConfig, clean_env, init_tasks_repo,
+    init_tasks_repo_with, invoke_cli, invoke_cli_with, is_case_insensitive_fs, run_git,
+    run_git_stdin, run_tasks_stdout_pty, sig_env_at as sig_env, test_sig_env, write_executable,
 };
 use tasks::cli::{CliContext, run_cli};
 use tasks::discovery::{OpenHooks, open_fail_closed};
@@ -17,15 +17,6 @@ use tasks::store::{BRANCH, TaskStore, ensure_tasks_excluded};
 use tasks::transactions::SignatureEnv;
 use tasks::worktrees::add_attached_worktree;
 use tempfile::TempDir;
-
-fn is_case_insensitive_fs(dir: &Path) -> bool {
-    let lower = dir.join(".case-probe-lower");
-    let upper = dir.join(".CASE-PROBE-LOWER");
-    fs::write(&lower, b"probe").unwrap();
-    let ci = fs::symlink_metadata(&upper).is_ok();
-    let _ = fs::remove_file(&lower);
-    ci
-}
 
 fn literal_entries(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
@@ -1169,67 +1160,8 @@ fn prospective_mutating_commands_bootstrap_tasks_checkout_so_piped_paths_exist()
     }
 }
 
-struct BareRepoWorktreesLayout {
-    home: PathBuf,
-    container: PathBuf,
-    bare_git: PathBuf,
-    main_wt: PathBuf,
-}
-
 fn init_bare_repo_worktrees_layout(tmp: &TempDir) -> BareRepoWorktreesLayout {
-    let home = tmp.path().join("home");
-    fs::create_dir_all(&home).unwrap();
-
-    // Set up a bare repository + worktrees layout:
-    //   <container>/.git      (bare repo, core.bare = true)
-    //   <container>/main      (linked implementation worktree)
-    let container = tmp.path().join("bare-container");
-    fs::create_dir_all(&container).unwrap();
-    let bare_git = container.join(".git");
-    run_git(&container, &["init", "--bare", bare_git.to_str().unwrap()]);
-
-    let seed = tmp.path().join("seed");
-    fs::create_dir_all(&seed).unwrap();
-    run_git(&seed, &["init", "-b", "main"]);
-    run_git(&seed, &["config", "user.name", "Test User"]);
-    run_git(&seed, &["config", "user.email", "test@example.invalid"]);
-    fs::write(seed.join("README.md"), b"bare\n").unwrap();
-    run_git(&seed, &["add", "README.md"]);
-    run_git(&seed, &["commit", "-m", "init"]);
-    run_git(
-        &seed,
-        &[
-            "push",
-            bare_git.to_str().unwrap(),
-            "refs/heads/main:refs/heads/main",
-        ],
-    );
-
-    let main_wt = container.join("main");
-    run_git(
-        &bare_git,
-        &["worktree", "add", main_wt.to_str().unwrap(), "main"],
-    );
-    run_git(&bare_git, &["config", "user.name", "Test User"]);
-    run_git(&bare_git, &["config", "user.email", "test@example.invalid"]);
-    let env = clean_env(&home);
-    let main_opened = open_fail_closed(&main_wt, &env, &OpenHooks::default()).unwrap();
-    TaskStore::init(
-        &main_opened,
-        &env,
-        "BARE",
-        None,
-        &sig_env(1_700_000_000),
-        false,
-    )
-    .unwrap();
-
-    BareRepoWorktreesLayout {
-        home,
-        container,
-        bare_git,
-        main_wt,
-    }
+    BareRepoWorktreesLayout::init_tasks(tmp, "BARE", None, false)
 }
 
 fn init_bare_repo_worktrees_with_checkout(tmp: &TempDir) -> BareRepoWorktreesLayout {
@@ -1518,7 +1450,7 @@ fn bare_repo_worktrees_root_isolates_worktree_config_under_explicit_safe_bare_re
     );
     assert_eq!(
         author.trim(),
-        "Test User <test@example.invalid>",
+        "Tester <tester@example.invalid>",
         "task commit must use shared config identity, not poisoned config.worktree"
     );
 }

@@ -4,7 +4,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 use crate::fixtures::{
-    clean_env_minimal, commit_files, init_git_repo, open_default, run_git, run_git_stdin, tasks_cmd,
+    clean_env_minimal, commit_files, init_git_repo, is_case_insensitive_fs, open_default, run_git,
+    run_git_stdin, tasks_cmd,
 };
 use gix::prelude::Write as ObjWrite;
 use tasks::discovery::OpenedRepository;
@@ -419,7 +420,7 @@ fn ref_transaction_enforces_exact_case_on_loose_and_packed_refs() {
 
     // If filesystem is case-insensitive (e.g. macOS APFS), creating `refs/heads/Lower/b`
     // under existing directory `refs/heads/lower` must also fail closed.
-    let fs_case_insensitive = fx.opened.common_dir.join("refs/heads/Main").exists();
+    let fs_case_insensitive = is_case_insensitive_fs(&fx.opened.common_dir);
     if fs_case_insensitive {
         let mut wrong_dir_case = BTreeMap::new();
         wrong_dir_case.insert("refs/heads/Lower/b".to_string(), None);

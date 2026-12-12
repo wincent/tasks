@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -8,9 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::fixtures::{
-    ChildGuard, TASKS_BIN, clean_env, create_task_record, init_tasks_repo, init_tasks_repo_with,
-    invoke_cli as invoke, run_git, run_tasks_piped, tasks_cmd, test_sig_env, wait_until,
-    write_executable,
+    BareRepoWorktreesLayout, ChildGuard, TASKS_BIN, TriggerWriter, clean_env, create_task_record,
+    init_tasks_repo, init_tasks_repo_with, invoke_cli as invoke, prepend_path, run_git,
+    run_tasks_piped, tasks_cmd, test_sig_env, wait_until, write_executable,
 };
 use tasks::cli::workflow::{
     TaskSessionRecord, checkout_use_lock_path, merge_task, merge_task_with_presentation_and_cwd,
@@ -849,11 +848,7 @@ printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type
             ),
         );
 
-        let path_env = format!(
-            "{}:{}",
-            mock_bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
+        let path_env = prepend_path(&mock_bin);
         let out = tasks_cmd(&repo, &home)
             .args(["run", "1"])
             .env("PATH", path_env)
@@ -899,11 +894,7 @@ printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type
             "#!/bin/sh\nprintf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Already satisfied.\"}]}}\\n'\n",
         );
 
-        let path_env = format!(
-            "{}:{}",
-            mock_bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
+        let path_env = prepend_path(&mock_bin);
         let out = tasks_cmd(&repo, &home)
             .args(["run", "1"])
             .env("PATH", path_env)
@@ -1860,38 +1851,13 @@ printf -- '-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n-----END PGP SIGNATURE----
 #[test]
 fn merge_task_bare_repo_worktrees_layout_syncs_linked_dest_worktree() {
     let tmp = TempDir::new().unwrap();
-    let container = tmp.path().join("container");
-    let bare_git = container.join(".git");
-    fs::create_dir_all(&bare_git).unwrap();
-    run_git(&bare_git, &["init", "--bare", "-b", "main"]);
-
-    // Seed an initial commit via a linked `main` worktree.
-    let main_wt = container.join("main");
+    let layout = BareRepoWorktreesLayout::init_tasks(&tmp, "B", Some("main"), true);
+    let env = clean_env(&layout.home);
+    create_task_record(&layout.main_wt, &env, "B", 1, "Bare layout merge", None);
+    run_git(&layout.main_wt, &["branch", "task/b-1", "main"]);
+    let wt_b1 = layout.container.join("wt-b1");
     run_git(
-        &bare_git,
-        &[
-            "worktree",
-            "add",
-            "--orphan",
-            "-b",
-            "main",
-            main_wt.to_str().unwrap(),
-        ],
-    );
-    fs::write(main_wt.join("README.md"), "hello\n").unwrap();
-    run_git(&main_wt, &["add", "README.md"]);
-    run_git(&main_wt, &["commit", "-m", "initial"]);
-
-    let env = clean_env(tmp.path());
-    {
-        let opened = open_fail_closed(&main_wt, &env, &OpenHooks::default()).unwrap();
-        let _ = TaskStore::init(&opened, &env, "B", Some("main"), &test_sig_env(), true).unwrap();
-    }
-    create_task_record(&main_wt, &env, "B", 1, "Bare layout merge", None);
-    run_git(&main_wt, &["branch", "task/b-1", "main"]);
-    let wt_b1 = container.join("wt-b1");
-    run_git(
-        &main_wt,
+        &layout.main_wt,
         &["worktree", "add", wt_b1.to_str().unwrap(), "task/b-1"],
     );
     fs::write(wt_b1.join("bare-sync.txt"), "synced\n").unwrap();
@@ -1915,11 +1881,11 @@ fn merge_task_bare_repo_worktrees_layout_syncs_linked_dest_worktree() {
         .unwrap();
     }
     assert_eq!(
-        fs::read_to_string(main_wt.join("bare-sync.txt")).unwrap(),
+        fs::read_to_string(layout.main_wt.join("bare-sync.txt")).unwrap(),
         "synced\n"
     );
     assert!(
-        run_git(&main_wt, &["status", "--porcelain"])
+        run_git(&layout.main_wt, &["status", "--porcelain"])
             .trim()
             .is_empty()
     );
@@ -2479,38 +2445,6 @@ fn hook_dirtied_ticket_during_pre_merge_commit_fails_as_stale_metadata_without_b
     );
 }
 
-struct PreAutoRemoveWriter<F> {
-    buf: Vec<u8>,
-    on_merged_headline: Option<F>,
-}
-
-impl<F: FnOnce()> PreAutoRemoveWriter<F> {
-    fn new(on_merged_headline: F) -> Self {
-        Self {
-            buf: Vec::new(),
-            on_merged_headline: Some(on_merged_headline),
-        }
-    }
-}
-
-impl<F: FnOnce()> Write for PreAutoRemoveWriter<F> {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.buf.extend_from_slice(data);
-        if self.on_merged_headline.is_some()
-            && String::from_utf8_lossy(&self.buf).contains("merged into local ")
-        {
-            if let Some(cb) = self.on_merged_headline.take() {
-                cb();
-            }
-        }
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[test]
 fn auto_removal_protects_uncommitted_working_topics_and_rejects_corrupt_working_tickets() {
     // 1. An uncommitted ticket in `tasks/` specifying `Topic: task/mrg-1` must
@@ -2608,7 +2542,7 @@ fn auto_removal_fails_closed_on_ticket_read_errors_and_pinned_refs() {
         let ticket_path = repo.join("tasks").join(format!("MRG-1 {label}.md"));
         let repo_clone = repo.clone();
         let wt_clone = wt.clone();
-        let mut out = PreAutoRemoveWriter::new(move || {
+        let mut out = TriggerWriter::new("merged into local ", move || {
             mutate(&repo_clone, &ticket_path, &wt_clone);
         });
         let mut err_buf = Vec::new();
@@ -2627,7 +2561,7 @@ fn auto_removal_fails_closed_on_ticket_read_errors_and_pinned_refs() {
         )
         .unwrap_or_else(|e| panic!("[{label}] merge_task failed: {e:?}"));
 
-        let out_str = String::from_utf8_lossy(&out.buf);
+        let out_str = out.into_string();
         let err_str = String::from_utf8_lossy(&err_buf);
         assert!(
             out_str.contains("merged into local main."),
@@ -2736,39 +2670,13 @@ fn auto_removal_fails_closed_on_ticket_read_errors_and_pinned_refs() {
         let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
         let mut store = TaskStore::open(&opened, &env).unwrap();
 
-        struct LockingWriter<'a> {
-            buf: Vec<u8>,
-            opened: &'a tasks::discovery::OpenedRepository,
-            locked_ref: &'static str,
-            held_tx: Option<RefTransaction<'a>>,
-        }
-        impl Write for LockingWriter<'_> {
-            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-                self.buf.extend_from_slice(data);
-                if self.held_tx.is_none()
-                    && String::from_utf8_lossy(&self.buf).contains("merged into local ")
-                {
-                    let head = reference_exact(self.opened, self.locked_ref)
-                        .unwrap()
-                        .id
-                        .unwrap();
-                    let mut expected = BTreeMap::new();
-                    expected.insert(self.locked_ref.to_string(), Some(head));
-                    self.held_tx = Some(RefTransaction::lock_refs(self.opened, &expected).unwrap());
-                }
-                Ok(data.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let mut out = LockingWriter {
-            buf: Vec::new(),
-            opened: &opened,
-            locked_ref,
-            held_tx: None,
-        };
+        let mut held_tx: Option<RefTransaction<'_>> = None;
+        let mut out = TriggerWriter::new("merged into local ", || {
+            let head = reference_exact(&opened, locked_ref).unwrap().id.unwrap();
+            let mut expected = BTreeMap::new();
+            expected.insert(locked_ref.to_string(), Some(head));
+            held_tx = Some(RefTransaction::lock_refs(&opened, &expected).unwrap());
+        });
         let mut err_buf = Vec::new();
         merge_task_with_presentation_and_cwd(
             &opened,
@@ -2786,7 +2694,12 @@ fn auto_removal_fails_closed_on_ticket_read_errors_and_pinned_refs() {
         .unwrap();
 
         assert!(
-            out.held_tx.is_some(),
+            out.fired(),
+            "expected pre-removal hook to acquire {locked_ref} lock"
+        );
+        drop(out);
+        assert!(
+            held_tx.is_some(),
             "expected pre-removal hook to acquire {locked_ref} lock"
         );
         let err_str = String::from_utf8_lossy(&err_buf);
@@ -2827,7 +2740,7 @@ fn auto_removal_waits_for_transient_merge_lock_and_removes_checkout() {
     let done_for_cb = Arc::clone(&done);
     let (handle_tx, handle_rx) = std::sync::mpsc::channel();
 
-    let mut out = PreAutoRemoveWriter::new(move || {
+    let mut out = TriggerWriter::new("merged into local ", move || {
         // Hold `merge.lock` exclusively right before `auto_remove_merged_checkout`
         // starts, simulating a sibling worker acquiring `merge.lock` after
         // `publish_merge` releases it.
@@ -2879,7 +2792,7 @@ fn auto_removal_waits_for_transient_merge_lock_and_removes_checkout() {
         .unwrap_or(false);
 
     merge_res.expect("merge_task must succeed");
-    let out_str = String::from_utf8_lossy(&out.buf);
+    let out_str = out.into_string();
     let err_str = String::from_utf8_lossy(&err_buf);
     assert!(out_str.contains("merged into local main."), "out={out_str}");
     assert!(

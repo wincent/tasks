@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use crate::common::PidGuard;
 use crate::fixtures::{
-    PtyRunConfig, clean_env, init_tasks_repo_with, invoke_cli, run_git, run_tasks_pty_combined,
-    run_tasks_pty_until, tasks_cmd, test_sig_env, wait_child_exit, write_executable,
+    PtyRunConfig, clean_env, init_tasks_repo_with, invoke_cli, prepend_path, run_git,
+    run_tasks_pty_combined, run_tasks_pty_until, tasks_cmd, test_sig_env, wait_child_exit,
+    write_executable,
 };
 use tasks::cli::workflow::{TaskSessionRecord, legacy_session_launch_path, write_task_session};
 use tasks::discovery::{OpenHooks, open_fail_closed};
@@ -50,10 +51,7 @@ printf '{"type":"message","message":{"role":"toolResult","toolCallId":"c1","tool
 printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Needs attention: API key required."}]}}\n'
 "#,
     );
-    let path_env = format!(
-        "{}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-        bin_dir.display()
-    );
+    let path_env = prepend_path(&bin_dir);
 
     let (code, _) =
         run_tasks_pty_combined(&repo, &home, &["run", "1"], pty_cfg(&[("PATH", &path_env)]));

@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use crate::common::{PidGuard, ProcessGroupGuard, pgid_alive, pid_alive, send_signal};
 use crate::fixtures::{
     ChildGuard, PtyRunConfig, PtyStdioMode, PtyUntilOptions, clean_env, create_task,
-    init_tasks_repo, read_pid_file, run_cmd_pty_until, run_tasks_piped, run_tasks_pty_combined,
-    set_task_status, tasks_cmd, test_sig_env, wait_until, write_executable,
+    init_tasks_repo, prepend_path, read_pid_file, run_cmd_pty_until, run_tasks_piped,
+    run_tasks_pty_combined, set_task_status, tasks_cmd, test_sig_env, wait_until, write_executable,
 };
 
 use tasks::cli::workflow::{
@@ -644,8 +644,7 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
 "#,
     );
 
-    let orig_path = std::env::var("PATH").unwrap_or_default();
-    let test_path = format!("{}:{orig_path}", bin_dir.display());
+    let test_path = prepend_path(&bin_dir);
 
     // 1. Concurrent merge of tasks 1 & 2 (non-TTY piped stdout/stderr).
     let (code1, stdout1, stderr1) = run_tasks_piped(
@@ -732,8 +731,7 @@ fn parallel_real_pty_watch_and_sigint_clean_termination() {
         ),
     );
 
-    let orig_path = std::env::var("PATH").unwrap_or_default();
-    let test_path = format!("{}:{orig_path}", bin_dir.display());
+    let test_path = prepend_path(&bin_dir);
 
     let mut cmd = tasks_cmd(&repo_dir, tmp.path());
     cmd.args(["run", "--parallel", "1", "2"])
@@ -822,8 +820,7 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
 "#,
     );
 
-    let orig_path = std::env::var("PATH").unwrap_or_default();
-    let test_path = format!("{}:{orig_path}", bin_dir.display());
+    let test_path = prepend_path(&bin_dir);
 
     // 1. Real PTY with TERM=dumb skips alt-screen and OSC 7501.
     let (code, pty_out) = run_tasks_pty_combined(

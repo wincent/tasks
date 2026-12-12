@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::fixtures::{
     CliOpts, PtyRunConfig, SplitPtyMode, clean_env, init_tasks_repo, init_tasks_repo_with,
-    invoke_cli, invoke_cli_with as invoke, run_git_with_home, run_tasks_piped,
+    invoke_cli, invoke_cli_with as invoke, prepend_path, run_git_with_home, run_tasks_piped,
     run_tasks_pty_combined, set_task_status, spawn_split_pty, tasks_cmd, write_executable,
 };
 
@@ -490,8 +490,7 @@ exit 0
 "#,
     );
 
-    let orig_path = std::env::var("PATH").unwrap_or_default();
-    let path_env = format!("{}:{orig_path}", fake_bin.display());
+    let path_env = prepend_path(&fake_bin);
 
     // 1. `tasks run 1 --no-merge` with commit -> `✅ ... ready for review.`
     let (code, out) = run_tasks_pty_combined(
@@ -661,11 +660,7 @@ fn program_status_run_and_pi_tty_config_and_env_overrides() {
     let bin_dir = tmp.path().join("bin");
     fs::create_dir(&bin_dir).unwrap();
     write_executable(&bin_dir.join("pi"), "#!/bin/sh\nexit 17\n");
-    let test_path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let test_path = prepend_path(&bin_dir);
     let no_gitconfig = tmp.path().join(".nonexistent-gitconfig");
 
     let run_split_tty =
@@ -760,8 +755,13 @@ fn run_missing_pi_preflight_and_needs_attention_styling() {
     assert_eq!(code, 0, "{err}");
 
     // Missing `pi` on PATH fails cleanly BEFORE creating a worktree or printing launch header.
-    let (code, out, err) =
-        run_tasks_piped(&repo, &home, &["run", "1"], &[("PATH", "/usr/bin:/bin")]);
+    let empty_bin = TempDir::new().unwrap();
+    let (code, out, err) = run_tasks_piped(
+        &repo,
+        &home,
+        &["run", "1"],
+        &[("PATH", empty_bin.path().to_str().unwrap())],
+    );
     assert_eq!(code, 1);
     assert!(out.is_empty(), "{out:?}");
     assert_eq!(err.trim(), "tasks: pi executable not found on PATH");
@@ -777,10 +777,7 @@ fn run_missing_pi_preflight_and_needs_attention_styling() {
 printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Needs attention: API key required."}]}}\n'
 "#,
     );
-    let path_env = format!(
-        "{}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-        bin_dir.display()
-    );
+    let path_env = prepend_path(&bin_dir);
 
     let (code, pty_out) = run_tasks_pty_combined(
         &repo,
