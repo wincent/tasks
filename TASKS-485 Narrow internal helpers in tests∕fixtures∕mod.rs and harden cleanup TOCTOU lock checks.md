@@ -1,6 +1,6 @@
 # TASKS-485: Narrow internal helpers in tests/fixtures/mod.rs and harden cleanup TOCTOU lock checks
 
-Status: active
+Status: merged
 
 ## Description
 
