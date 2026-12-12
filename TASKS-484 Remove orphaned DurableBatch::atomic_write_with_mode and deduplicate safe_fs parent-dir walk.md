@@ -1,6 +1,6 @@
 # TASKS-484: Remove orphaned DurableBatch::atomic_write_with_mode and deduplicate safe_fs parent-dir walk
 
-Status: open
+Status: active
 
 ## Description
 
