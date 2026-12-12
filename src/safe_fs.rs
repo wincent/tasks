@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::{CStr, CString, OsStr};
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
@@ -361,7 +362,7 @@ pub fn validate_worktree_rel_path(rela_path: &[u8]) -> Result<Vec<&[u8]>, String
 fn open_worktree_root_dir(root: &Path) -> Result<OwnedFd, String> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
         .open(root)
         .map_err(|e| format!("open worktree root {}: {e}", root.display()))?;
     Ok(OwnedFd::from(file))
@@ -1355,6 +1356,228 @@ pub fn inspect_worktree_entry(
         leaf: c_leaf,
         stat: stat.into(),
     }))
+}
+
+const WORKTREE_RULE_FILES: [&CStr; 2] = [c".gitignore", c".gitattributes"];
+
+fn preflight_worktree_rule_file(
+    dir_fd: &impl AsFd,
+    name: &CStr,
+    display_dir: &Path,
+) -> Result<(), String> {
+    let label = name.to_string_lossy();
+    let display_path = display_dir.join(label.as_ref());
+    match sys::fstatat_nofollow(dir_fd, name) {
+        Ok(None) | Ok(Some(EntryKind::Symlink | EntryKind::Dir)) => return Ok(()),
+        Ok(Some(EntryKind::Other)) => {
+            return Err(format!(
+                "cannot read non-regular Git {label} file: {}",
+                display_path.display()
+            ));
+        }
+        Ok(Some(EntryKind::File)) => {}
+        Err(err) => {
+            return Err(format!(
+                "cannot inspect Git {label} file {}: {err}",
+                display_path.display()
+            ));
+        }
+    }
+
+    // Re-verify via single non-blocking no-follow open + fstat so a concurrent
+    // swap to a symlink, FIFO, socket, or device cannot block or bypass.
+    let file = match sys::openat_readonly_nofollow(dir_fd, name) {
+        Ok(file) => file,
+        Err(err) => {
+            let raw = err.raw_os_error().unwrap_or(0);
+            if err.kind() == io::ErrorKind::NotFound || raw == libc::ELOOP || raw == libc::EISDIR {
+                return Ok(());
+            }
+            if raw == libc::ENXIO || raw == libc::EOPNOTSUPP {
+                return Err(format!(
+                    "cannot read non-regular Git {label} file: {}",
+                    display_path.display()
+                ));
+            }
+            return Err(format!(
+                "cannot read Git {label} file {}: {err}",
+                display_path.display()
+            ));
+        }
+    };
+
+    let meta = file.metadata().map_err(|err| {
+        format!(
+            "cannot inspect Git {label} file {}: {err}",
+            display_path.display()
+        )
+    })?;
+    if meta.file_type().is_dir() {
+        return Ok(());
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "cannot read non-regular Git {label} file: {}",
+            display_path.display()
+        ));
+    }
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "cannot read oversized Git {label} file: {} (exceeds {} bytes)",
+            display_path.display(),
+            MAX_CONFIG_BYTES
+        ));
+    }
+    Ok(())
+}
+
+/// Preflight `.gitignore` and `.gitattributes` inside an already-opened
+/// worktree directory descriptor `dir_fd` using `fstatat(AT_SYMLINK_NOFOLLOW)`
+/// and `openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` + `fstat`.
+///
+/// Missing files, symlinks, and directories are ignored (matching Git).
+/// FIFOs, sockets, devices, unreadable regular files, and files exceeding
+/// `MAX_CONFIG_BYTES` fail closed.
+pub(crate) fn preflight_worktree_dir_rules(
+    dir_fd: &impl AsFd,
+    display_dir: &Path,
+) -> Result<(), String> {
+    for name in WORKTREE_RULE_FILES {
+        preflight_worktree_rule_file(dir_fd, name, display_dir)?;
+    }
+    Ok(())
+}
+
+/// Preflight `.gitignore` and `.gitattributes` in `root` and in every existing
+/// ancestor directory of each repository-relative path in `rela_paths`.
+///
+/// Traverses ancestor directories with `openat(O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK)`
+/// anchored at `root`. Missing or non-directory intermediate components stop the
+/// walk for that path, while symlinked ancestor directories fail closed so
+/// `gix-worktree` cannot follow them into an unpreflighted directory.
+pub(crate) fn preflight_worktree_path_ancestors<'a>(
+    root: &Path,
+    rela_paths: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<(), String> {
+    let root_fd = open_worktree_root_dir(root)?;
+    preflight_worktree_dir_rules(&root_fd, root)?;
+
+    let mut active_ancestors: Vec<(Vec<u8>, OwnedFd)> = Vec::new();
+    let mut checked_dirs: HashSet<Vec<u8>> = HashSet::new();
+    let mut missing_or_nondir: HashSet<Vec<u8>> = HashSet::new();
+
+    'next_path: for rela_path in rela_paths {
+        let Some(last_slash) = rela_path.iter().rposition(|&b| b == b'/') else {
+            continue;
+        };
+        let parent_bytes = &rela_path[..last_slash];
+        if checked_dirs.contains(parent_bytes) || missing_or_nondir.contains(parent_bytes) {
+            continue;
+        }
+
+        let parts: Vec<&[u8]> = parent_bytes.split(|&b| b == b'/').collect();
+        for &comp in &parts {
+            if comp.is_empty() || comp == b"." || comp == b".." || comp.contains(&0) {
+                return Err(format!(
+                    "refusing unsafe worktree path '{}'",
+                    String::from_utf8_lossy(rela_path)
+                ));
+            }
+        }
+
+        let shared = active_ancestors
+            .iter()
+            .zip(parts.iter())
+            .take_while(|((open_comp, _), part)| open_comp.as_slice() == **part)
+            .count();
+        active_ancestors.truncate(shared);
+
+        let mut cur_rel = Vec::with_capacity(parent_bytes.len());
+        let mut cur_full = root.to_path_buf();
+        for &comp in &parts[..shared] {
+            if !cur_rel.is_empty() {
+                cur_rel.push(b'/');
+            }
+            cur_rel.extend_from_slice(comp);
+            cur_full.push(OsStr::from_bytes(comp));
+        }
+
+        for &comp in &parts[shared..] {
+            if !cur_rel.is_empty() {
+                cur_rel.push(b'/');
+            }
+            cur_rel.extend_from_slice(comp);
+            cur_full.push(OsStr::from_bytes(comp));
+
+            if missing_or_nondir.contains(&cur_rel) {
+                continue 'next_path;
+            }
+
+            let c_comp = to_c_path(comp)?;
+            let parent_ref = active_ancestors
+                .last()
+                .map_or(root_fd.as_fd(), |(_, fd)| fd.as_fd());
+            match sys::openat_dir_nofollow(&parent_ref, &c_comp) {
+                Ok(next_fd) => {
+                    if checked_dirs.insert(cur_rel.clone()) {
+                        preflight_worktree_dir_rules(&next_fd, &cur_full)?;
+                    }
+                    active_ancestors.push((comp.to_vec(), next_fd));
+                }
+                Err(err) => {
+                    let raw = err.raw_os_error().unwrap_or(0);
+                    if err.kind() == io::ErrorKind::NotFound {
+                        missing_or_nondir.insert(cur_rel);
+                        continue 'next_path;
+                    }
+                    if raw == libc::ELOOP {
+                        return Err(format!(
+                            "refusing symlinked directory while preflighting Git rules: {}",
+                            cur_full.display()
+                        ));
+                    }
+                    if raw == libc::ENOTDIR {
+                        // On macOS (XNU), `openat(..., O_DIRECTORY | O_NOFOLLOW)`
+                        // returns `ENOTDIR` for symlinks instead of `ELOOP`.
+                        // Disambiguate with `fstatat(AT_SYMLINK_NOFOLLOW)` so a
+                        // symlinked ancestor always fails closed before `gix` can
+                        // follow it, while a non-directory entry (regular file)
+                        // stops the ancestor walk cleanly.
+                        match sys::fstatat_nofollow(&parent_ref, &c_comp) {
+                            Ok(Some(EntryKind::Symlink)) => {
+                                return Err(format!(
+                                    "refusing symlinked directory while preflighting Git rules: {}",
+                                    cur_full.display()
+                                ));
+                            }
+                            Ok(Some(EntryKind::Dir)) => {
+                                return Err(format!(
+                                    "inspect worktree directories: {}: directory changed concurrently",
+                                    cur_full.display()
+                                ));
+                            }
+                            Ok(None) | Ok(Some(EntryKind::File | EntryKind::Other)) => {
+                                missing_or_nondir.insert(cur_rel);
+                                continue 'next_path;
+                            }
+                            Err(stat_err) => {
+                                return Err(format!(
+                                    "inspect worktree directories: {}: {stat_err}",
+                                    cur_full.display()
+                                ));
+                            }
+                        }
+                    }
+                    return Err(format!(
+                        "inspect worktree directories: {}: {err}",
+                        cur_full.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2511,5 +2734,111 @@ mod tests {
             parent_err.contains("must share parent directory"),
             "{parent_err}"
         );
+    }
+
+    #[test]
+    fn preflight_worktree_dir_rules_checks_types_and_size_bounds() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("wt");
+        fs::create_dir(&dir).unwrap();
+        let dir_fd = open_worktree_root_dir(&dir).unwrap();
+
+        // Missing `.gitignore` and `.gitattributes` are allowed.
+        preflight_worktree_dir_rules(&dir_fd, &dir).unwrap();
+
+        // Regular files up to and including `MAX_CONFIG_BYTES` are allowed.
+        for name in [".gitignore", ".gitattributes"] {
+            let p = dir.join(name);
+            let f = File::create(&p).unwrap();
+            f.set_len(MAX_CONFIG_BYTES).unwrap();
+            preflight_worktree_dir_rules(&dir_fd, &dir).unwrap();
+
+            // Exceeding `MAX_CONFIG_BYTES` fails closed.
+            f.set_len(MAX_CONFIG_BYTES + 1).unwrap();
+            let err = preflight_worktree_dir_rules(&dir_fd, &dir).unwrap_err();
+            assert!(
+                err.contains("oversized") && err.contains(name),
+                "expected oversized error for {name}, got: {err}"
+            );
+            fs::remove_file(&p).unwrap();
+
+            // FIFOs fail closed without blocking even with no writer.
+            make_fifo(&p);
+            let err = preflight_worktree_dir_rules(&dir_fd, &dir).unwrap_err();
+            assert!(
+                err.contains("non-regular") && err.contains(name),
+                "expected non-regular error for FIFO {name}, got: {err}"
+            );
+            fs::remove_file(&p).unwrap();
+
+            // Symlinks (even pointing to a FIFO or oversized file) are ignored matching Git.
+            let outside_fifo = tmp.path().join("outside.fifo");
+            if !outside_fifo.exists() {
+                make_fifo(&outside_fifo);
+            }
+            symlink(&outside_fifo, &p).unwrap();
+            preflight_worktree_dir_rules(&dir_fd, &dir).unwrap();
+            fs::remove_file(&p).unwrap();
+
+            // Directories named `.gitignore` or `.gitattributes` are ignored matching Git.
+            fs::create_dir(&p).unwrap();
+            preflight_worktree_dir_rules(&dir_fd, &dir).unwrap();
+            fs::remove_dir(&p).unwrap();
+        }
+    }
+
+    #[test]
+    fn preflight_worktree_path_ancestors_walks_and_rejects_bad_rules_and_symlinks() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::create_dir_all(root.join("other")).unwrap();
+
+        // Clean ancestors + missing/non-dir intermediate paths succeed.
+        fs::write(root.join("not-a-dir"), b"file\n").unwrap();
+        preflight_worktree_path_ancestors(
+            &root,
+            [
+                &b"root.txt"[..],
+                b"a/b/file1.txt",
+                b"a/b/file2.txt",
+                b"missing/deep/file.txt",
+                b"not-a-dir/child.txt",
+            ],
+        )
+        .unwrap();
+
+        // FIFO `.gitattributes` in an untouched directory does not affect other paths,
+        // but fails closed when that directory is an ancestor of a requested path.
+        let other_attrs = root.join("other/.gitattributes");
+        make_fifo(&other_attrs);
+        preflight_worktree_path_ancestors(&root, [&b"a/b/file1.txt"[..]]).unwrap();
+        let err = preflight_worktree_path_ancestors(&root, [&b"other/file.txt"[..]]).unwrap_err();
+        assert!(
+            err.contains("non-regular") && err.contains(".gitattributes"),
+            "{err}"
+        );
+        fs::remove_file(&other_attrs).unwrap();
+
+        // Oversized `.gitignore` in nested ancestor fails closed.
+        let nested_ignore = root.join("a/.gitignore");
+        File::create(&nested_ignore)
+            .unwrap()
+            .set_len(MAX_CONFIG_BYTES + 1)
+            .unwrap();
+        let err = preflight_worktree_path_ancestors(&root, [&b"a/b/file1.txt"[..]]).unwrap_err();
+        assert!(
+            err.contains("oversized") && err.contains(".gitignore"),
+            "{err}"
+        );
+        fs::remove_file(&nested_ignore).unwrap();
+
+        // Symlinked ancestor directory fails closed so gix cannot follow it.
+        let outside = tmp.path().join("outside-dir");
+        fs::create_dir(&outside).unwrap();
+        make_fifo(&outside.join(".gitattributes"));
+        symlink(&outside, root.join("sym-dir")).unwrap();
+        let err = preflight_worktree_path_ancestors(&root, [&b"sym-dir/file.txt"[..]]).unwrap_err();
+        assert!(err.contains("symlinked directory"), "{err}");
     }
 }

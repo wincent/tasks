@@ -17,7 +17,10 @@ use crate::discovery::{
     DiscoveryEnv, OpenHooks, OpenedRepository, lexically_clean, open_fail_closed, parse_git_bool,
 };
 use crate::history::TreeEntry;
-use crate::safe_fs::{FileIdentity, SafeFsError, open_regular_file};
+use crate::safe_fs::{
+    FileIdentity, SafeFsError, open_regular_file, preflight_worktree_dir_rules,
+    preflight_worktree_path_ancestors,
+};
 use crate::sys::{self, EntryKind};
 use crate::transactions::validate_index_format_file;
 use crate::worktrees::{configured_external_filters, list_worktrees};
@@ -515,6 +518,7 @@ pub fn check_readable_path_directories(
         .as_deref()
         .ok_or_else(|| "inspect worktree directories: bare repository".to_string())?;
     let root_fd = open_dir_checked(workdir, false)?;
+    preflight_worktree_dir_rules(&root_fd, workdir)?;
 
     let tracked_dirs = if include_ignored {
         HashSet::new()
@@ -585,6 +589,7 @@ pub fn check_readable_path_directories(
                 continue 'next_path;
             }
             let dir_fd = openat_dir_checked(&parent_fd, &c_comp, &cur_full)?;
+            preflight_worktree_dir_rules(&dir_fd, &cur_full)?;
             active_ancestors.push((comp, dir_fd));
         }
 
@@ -679,6 +684,7 @@ impl<F: gix::objs::Find> ReadableDirWalk<'_, F> {
         } else {
             self.root.join(rel)
         };
+        preflight_worktree_dir_rules(dir_fd, &full)?;
         let names = sys::read_dir_entry_names(dir_fd)
             .map_err(|e| format!("inspect worktree directories: {}: {e}", full.display()))?;
         for c_name in names {
@@ -905,6 +911,13 @@ pub fn status_and_index_audit(
     // and fail closed on any attribute error so uncommitted `.gitattributes` cannot bypass!
     let ext_filters = configured_external_filters(&opened.effective_records);
     if !ext_filters.is_empty() {
+        preflight_worktree_path_ancestors(
+            workdir,
+            index
+                .entries()
+                .iter()
+                .map(|entry| entry.path(&index).as_ref()),
+        )?;
         let mut attr_stack = opened
             .repo
             .attributes_only(
