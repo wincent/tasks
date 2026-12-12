@@ -1,6 +1,6 @@
 # TASKS-486: Update ADR-0014 syscall inventory for renameat/linkat and refresh ADR-0015 size baselines
 
-Status: active
+Status: merged
 
 ## Description
 
