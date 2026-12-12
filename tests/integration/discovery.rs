@@ -1034,18 +1034,34 @@ fn upward_discovery_rejects_fifos_without_blocking() {
     let outer = tmp.path().join("outer");
     init_git_repo(&outer, false);
 
-    // 1. FIFO at `.git/HEAD` (including under untrusted foreign ownership).
+    // 1. FIFO at `.git/HEAD` (owned, untrusted foreign ownership, and safe.directory-allowed foreign ownership).
     let r_head = outer.join("fifo-head");
     init_git_repo(&r_head, false);
     fs::remove_file(r_head.join(".git/HEAD")).unwrap();
     make_fifo(&r_head.join(".git/HEAD"));
-    for hooks in [OpenHooks::default(), foreign_hooks] {
-        let err = open_fail_closed(&r_head, &env, &hooks).unwrap_err();
-        assert!(
-            err.contains("non-regular HEAD"),
-            "expected non-regular HEAD rejection, got: {err}"
-        );
-    }
+    let err = open_fail_closed(&r_head, &env, &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("non-regular HEAD"),
+        "expected non-regular HEAD rejection for owned repo, got: {err}"
+    );
+    let err = open_fail_closed(&r_head, &env, &foreign_hooks).unwrap_err();
+    assert!(
+        err.contains("not owned by current user"),
+        "expected ownership rejection before opening FIFO HEAD in unowned repo, got: {err}"
+    );
+    let r_head_safe_cfg = tmp.path().join("r-head-safe.gitconfig");
+    fs::write(
+        &r_head_safe_cfg,
+        format!("[safe]\n\tdirectory = {}\n", r_head.display()),
+    )
+    .unwrap();
+    let mut env_r_head_safe = clean_env_minimal();
+    env_r_head_safe.git_config_global = Some(r_head_safe_cfg);
+    let err = open_fail_closed(&r_head, &env_r_head_safe, &foreign_hooks).unwrap_err();
+    assert!(
+        err.contains("non-regular HEAD"),
+        "expected non-regular HEAD rejection for safe.directory-allowed repo, got: {err}"
+    );
 
     // 2. FIFO at `.git/commondir`.
     let r_common = outer.join("fifo-commondir");
@@ -2292,6 +2308,471 @@ fn dot_git_symlink_validates_ownership_before_following_target() {
 
     // Restore permissions so TempDir cleanup always succeeds.
     let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
+}
+
+#[test]
+fn dot_git_file_validates_ownership_before_reading_target() {
+    let tmp = TempDir::new().unwrap();
+    let env = clean_env_minimal();
+
+    let foreign_all = |_p: &Path| Ok(false);
+    let foreign_hooks = OpenHooks {
+        owner_check: Some(&foreign_all),
+        before_open: None,
+    };
+
+    let missing_target = tmp.path().join("does-not-exist.git");
+    let plain_file = tmp.path().join("plain-target.txt");
+    fs::write(&plain_file, "not a directory\n").unwrap();
+    let fifo_target = tmp.path().join("target.fifo");
+    make_fifo(&fifo_target);
+
+    let fifo_head_git = tmp.path().join("fifo-head.git");
+    init_git_repo(&fifo_head_git, true);
+    fs::remove_file(fifo_head_git.join("HEAD")).unwrap();
+    make_fifo(&fifo_head_git.join("HEAD"));
+
+    let oversized_head_git = tmp.path().join("oversized-head.git");
+    init_git_repo(&oversized_head_git, true);
+    fs::write(
+        oversized_head_git.join("HEAD"),
+        vec![b'x'; (64 << 10) + 128],
+    )
+    .unwrap();
+
+    let invalid_head_git = tmp.path().join("invalid-head.git");
+    init_git_repo(&invalid_head_git, true);
+    fs::write(invalid_head_git.join("HEAD"), "not a valid head\n").unwrap();
+
+    let empty_dir_target = tmp.path().join("empty-target-dir");
+    fs::create_dir_all(&empty_dir_target).unwrap();
+
+    let real_git = tmp.path().join("real.git");
+    init_git_repo(&real_git, true);
+
+    // 1. Foreign-owned directory (`cur`) with regular `.git` file: every variant must fail
+    //    with the ownership error without surfacing `.git` size/syntax/permission or target errors.
+    let mut unreadable_paths = Vec::new();
+    for name in [
+        "oversized",
+        "invalid",
+        "unreadable",
+        "missing-target",
+        "file-target",
+        "fifo-target",
+        "fifo-head-target",
+        "oversized-head-target",
+        "valid-target",
+    ] {
+        let dir = tmp.path().join(format!("attacker-gitfile-{name}"));
+        fs::create_dir_all(&dir).unwrap();
+        let dot_git = dir.join(".git");
+        match name {
+            "oversized" => fs::write(&dot_git, vec![b'x'; (64 << 10) + 128]).unwrap(),
+            "invalid" => fs::write(&dot_git, "not a gitdir file\n").unwrap(),
+            "unreadable" => {
+                fs::write(&dot_git, format!("gitdir: {}\n", real_git.display())).unwrap();
+                fs::set_permissions(&dot_git, fs::Permissions::from_mode(0o000)).unwrap();
+                unreadable_paths.push(dot_git.clone());
+            }
+            "missing-target" => {
+                fs::write(&dot_git, format!("gitdir: {}\n", missing_target.display())).unwrap();
+            }
+            "file-target" => {
+                fs::write(&dot_git, format!("gitdir: {}\n", plain_file.display())).unwrap();
+            }
+            "fifo-target" => {
+                fs::write(&dot_git, format!("gitdir: {}\n", fifo_target.display())).unwrap();
+            }
+            "fifo-head-target" => {
+                fs::write(&dot_git, format!("gitdir: {}\n", fifo_head_git.display())).unwrap();
+            }
+            "oversized-head-target" => {
+                fs::write(
+                    &dot_git,
+                    format!("gitdir: {}\n", oversized_head_git.display()),
+                )
+                .unwrap();
+            }
+            "valid-target" => {
+                fs::write(&dot_git, format!("gitdir: {}\n", real_git.display())).unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        let err = open_fail_closed(&dir, &env, &foreign_hooks).unwrap_err();
+        assert!(
+            err.contains("not owned by current user"),
+            "case {name}: expected ownership rejection before reading regular .git file, got: {err}"
+        );
+    }
+
+    // 2. Owned `cur` directory with foreign-owned regular `.git` file:
+    //    rejected before reading oversized `.git` content.
+    let owned_dir_foreign_gitfile = tmp.path().join("owned-dir-foreign-gitfile");
+    fs::create_dir_all(&owned_dir_foreign_gitfile).unwrap();
+    fs::write(
+        owned_dir_foreign_gitfile.join(".git"),
+        vec![b'x'; (64 << 10) + 128],
+    )
+    .unwrap();
+    let foreign_dot_git = fs::canonicalize(&owned_dir_foreign_gitfile)
+        .unwrap()
+        .join(".git");
+    let deny_dot_git = |p: &Path| Ok(p != foreign_dot_git);
+    let err = open_fail_closed(
+        &owned_dir_foreign_gitfile,
+        &env,
+        &OpenHooks {
+            owner_check: Some(&deny_dot_git),
+            before_open: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("not owned by current user"),
+        "foreign regular .git file must be rejected before reading oversized file, got: {err}"
+    );
+
+    // 3. Owned `cur` and owned regular `.git` file pointing to a foreign-owned `target_dir`:
+    //    rejected before inspecting target type or reading HEAD/commondir/gitdir.
+    for (name, target) in [
+        ("oversized-head", &oversized_head_git),
+        ("fifo-head", &fifo_head_git),
+        ("invalid-head", &invalid_head_git),
+        ("empty-dir", &empty_dir_target),
+        ("plain-file", &plain_file),
+        ("fifo-file", &fifo_target),
+        ("valid-gitdir", &real_git),
+    ] {
+        let checkout = tmp
+            .path()
+            .join(format!("owned-checkout-foreign-target-{name}"));
+        fs::create_dir_all(&checkout).unwrap();
+        fs::write(
+            checkout.join(".git"),
+            format!("gitdir: {}\n", target.display()),
+        )
+        .unwrap();
+        let target_canon = fs::canonicalize(target).unwrap();
+        let deny_target = |p: &Path| Ok(p != target_canon);
+        let err = open_fail_closed(
+            &checkout,
+            &env,
+            &OpenHooks {
+                owner_check: Some(&deny_target),
+                before_open: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("not owned by current user"),
+            "case {name}: foreign gitdir target must be rejected before probing target, got: {err}"
+        );
+    }
+
+    // Foreign-owned symlink used as `gitdir:` target pointing to owned `real.git`.
+    let symlink_target = tmp.path().join("foreign-target-link");
+    std::os::unix::fs::symlink(&real_git, &symlink_target).unwrap();
+    let checkout_sym_target = tmp.path().join("owned-checkout-foreign-symlink-target");
+    fs::create_dir_all(&checkout_sym_target).unwrap();
+    fs::write(
+        checkout_sym_target.join(".git"),
+        format!("gitdir: {}\n", symlink_target.display()),
+    )
+    .unwrap();
+    let symlink_target_canon = fs::canonicalize(tmp.path())
+        .unwrap()
+        .join("foreign-target-link");
+    let deny_sym_target = |p: &Path| Ok(p != symlink_target_canon);
+    let err = open_fail_closed(
+        &checkout_sym_target,
+        &env,
+        &OpenHooks {
+            owner_check: Some(&deny_sym_target),
+            before_open: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("not owned by current user"),
+        "foreign symlink gitdir target must be rejected before probing target, got: {err}"
+    );
+
+    // 4. Owned `cur`, owned `.git`, and owned `target_dir` whose `commondir` points to a
+    //    foreign-owned directory (even without `objects`/`refs`): rejected before statting them.
+    let foreign_common = tmp.path().join("foreign-common-empty");
+    fs::create_dir_all(&foreign_common).unwrap();
+    let foreign_common_canon = fs::canonicalize(&foreign_common).unwrap();
+    let owned_admin = tmp.path().join("owned-admin.git");
+    fs::create_dir_all(&owned_admin).unwrap();
+    fs::write(owned_admin.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        owned_admin.join("commondir"),
+        format!("{}\n", foreign_common.display()),
+    )
+    .unwrap();
+    let checkout_foreign_common = tmp.path().join("owned-checkout-foreign-common");
+    fs::create_dir_all(&checkout_foreign_common).unwrap();
+    fs::write(
+        checkout_foreign_common.join(".git"),
+        format!("gitdir: {}\n", owned_admin.display()),
+    )
+    .unwrap();
+    let deny_common = |p: &Path| Ok(p != foreign_common_canon);
+    let err = open_fail_closed(
+        &checkout_foreign_common,
+        &env,
+        &OpenHooks {
+            owner_check: Some(&deny_common),
+            before_open: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("not owned by current user"),
+        "foreign commondir must be rejected before statting objects/refs, got: {err}"
+    );
+
+    // 5. Foreign-owned regular `.git` file succeeds when both checkout and target are allowed
+    //    by protected `safe.directory`, and rejects unallowed target before reading target HEAD.
+    let allowed_dir = tmp.path().join("safe-gitfile-checkout");
+    fs::create_dir_all(&allowed_dir).unwrap();
+    fs::write(
+        allowed_dir.join(".git"),
+        format!("gitdir: {}\n", real_git.display()),
+    )
+    .unwrap();
+    let gcfg_both = tmp.path().join("safe-both.gitconfig");
+    fs::write(
+        &gcfg_both,
+        format!(
+            "[safe]\n\tdirectory = {}\n\tdirectory = {}\n",
+            allowed_dir.display(),
+            real_git.display()
+        ),
+    )
+    .unwrap();
+    let mut env_safe_both = clean_env_minimal();
+    env_safe_both.git_config_global = Some(gcfg_both);
+    let opened = open_fail_closed(&allowed_dir, &env_safe_both, &foreign_hooks).unwrap();
+    assert_eq!(
+        opened.work_dir,
+        Some(fs::canonicalize(&allowed_dir).unwrap())
+    );
+
+    let allowed_wd_only = tmp.path().join("safe-wd-only-checkout");
+    fs::create_dir_all(&allowed_wd_only).unwrap();
+    fs::write(
+        allowed_wd_only.join(".git"),
+        format!("gitdir: {}\n", oversized_head_git.display()),
+    )
+    .unwrap();
+    let gcfg_wd_only = tmp.path().join("safe-wd-only.gitconfig");
+    fs::write(
+        &gcfg_wd_only,
+        format!("[safe]\n\tdirectory = {}\n", allowed_wd_only.display()),
+    )
+    .unwrap();
+    let mut env_wd_only = clean_env_minimal();
+    env_wd_only.git_config_global = Some(gcfg_wd_only);
+    let err = open_fail_closed(&allowed_wd_only, &env_wd_only, &foreign_hooks).unwrap_err();
+    assert!(
+        err.contains("not owned by current user"),
+        "unallowed foreign gitdir target must fail ownership before reading oversized HEAD, got: {err}"
+    );
+
+    for p in unreadable_paths {
+        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[test]
+fn dot_git_dir_validates_ownership_before_reading_metadata() {
+    let tmp = TempDir::new().unwrap();
+    let env = clean_env_minimal();
+
+    let foreign_all = |_p: &Path| Ok(false);
+    let foreign_hooks = OpenHooks {
+        owner_check: Some(&foreign_all),
+        before_open: None,
+    };
+
+    // Nest inside a valid outer git repo to ensure an unowned empty `.git/` fails closed
+    // on ownership instead of probing `HEAD` and ascending into the outer repository.
+    let outer = tmp.path().join("outer");
+    init_git_repo(&outer, false);
+
+    let symlink_head_target = tmp.path().join("head-target.txt");
+    fs::write(&symlink_head_target, "ref: refs/heads/main\n").unwrap();
+
+    // 1. Foreign-owned directory (`cur`) with regular `.git/` directory: every variant must
+    //    fail with the ownership error before opening HEAD, commondir, or gitdir.
+    let mut unreadable_paths = Vec::new();
+    for name in [
+        "oversized-head",
+        "invalid-head",
+        "unreadable-head",
+        "missing-head",
+        "fifo-head",
+        "symlink-head",
+        "fifo-commondir",
+        "valid-repo",
+    ] {
+        let dir = outer.join(format!("attacker-gitdir-{name}"));
+        if name == "missing-head" {
+            fs::create_dir_all(dir.join(".git")).unwrap();
+        } else {
+            init_git_repo(&dir, false);
+        }
+        let head = dir.join(".git/HEAD");
+        match name {
+            "oversized-head" => fs::write(&head, vec![b'x'; (64 << 10) + 128]).unwrap(),
+            "invalid-head" => fs::write(&head, "not a valid head\n").unwrap(),
+            "unreadable-head" => {
+                fs::set_permissions(&head, fs::Permissions::from_mode(0o000)).unwrap();
+                unreadable_paths.push(head.clone());
+            }
+            "missing-head" => {}
+            "fifo-head" => {
+                fs::remove_file(&head).unwrap();
+                make_fifo(&head);
+            }
+            "symlink-head" => {
+                fs::remove_file(&head).unwrap();
+                std::os::unix::fs::symlink(&symlink_head_target, &head).unwrap();
+            }
+            "fifo-commondir" => {
+                make_fifo(&dir.join(".git/commondir"));
+            }
+            "valid-repo" => {}
+            _ => unreachable!(),
+        }
+
+        let err = open_fail_closed(&dir, &env, &foreign_hooks).unwrap_err();
+        assert!(
+            err.contains("not owned by current user"),
+            "case {name}: expected ownership rejection before reading .git/ metadata, got: {err}"
+        );
+
+        // 2. Starting directly inside the foreign-owned `.git/` directory must also fail
+        //    with ownership rejection before reading HEAD/commondir/gitdir.
+        let err_inside = open_fail_closed(&dir.join(".git"), &env, &foreign_hooks).unwrap_err();
+        assert!(
+            err_inside.contains("not owned by current user"),
+            "case {name} (inside .git): expected ownership rejection before reading metadata, got: {err_inside}"
+        );
+    }
+
+    // 3. Owned `cur` directory with foreign-owned `.git/` directory:
+    //    rejected before reading oversized `.git/HEAD`.
+    let owned_dir_foreign_git = tmp.path().join("owned-dir-foreign-dotgit");
+    init_git_repo(&owned_dir_foreign_git, false);
+    fs::write(
+        owned_dir_foreign_git.join(".git/HEAD"),
+        vec![b'x'; (64 << 10) + 128],
+    )
+    .unwrap();
+    let foreign_dot_git = fs::canonicalize(&owned_dir_foreign_git)
+        .unwrap()
+        .join(".git");
+    let deny_dot_git = |p: &Path| Ok(p != foreign_dot_git);
+    let err = open_fail_closed(
+        &owned_dir_foreign_git,
+        &env,
+        &OpenHooks {
+            owner_check: Some(&deny_dot_git),
+            before_open: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("not owned by current user"),
+        "foreign .git/ directory must be rejected before reading oversized HEAD, got: {err}"
+    );
+
+    // 4. Owned `cur` and owned `.git/` directory whose `commondir` points to a foreign-owned
+    //    directory (even without `objects`/`refs`): rejected before statting them.
+    let foreign_common = tmp.path().join("foreign-dotgit-common-empty");
+    fs::create_dir_all(&foreign_common).unwrap();
+    let foreign_common_canon = fs::canonicalize(&foreign_common).unwrap();
+    let owned_dotgit_foreign_common = tmp.path().join("owned-dotgit-foreign-common");
+    fs::create_dir_all(owned_dotgit_foreign_common.join(".git")).unwrap();
+    fs::write(
+        owned_dotgit_foreign_common.join(".git/HEAD"),
+        "ref: refs/heads/main\n",
+    )
+    .unwrap();
+    fs::write(
+        owned_dotgit_foreign_common.join(".git/commondir"),
+        format!("{}\n", foreign_common.display()),
+    )
+    .unwrap();
+    let deny_common = |p: &Path| Ok(p != foreign_common_canon);
+    let err = open_fail_closed(
+        &owned_dotgit_foreign_common,
+        &env,
+        &OpenHooks {
+            owner_check: Some(&deny_common),
+            before_open: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("not owned by current user"),
+        "foreign commondir from .git/ must be rejected before statting objects/refs, got: {err}"
+    );
+
+    // 5. Foreign-owned `.git/` directory succeeds when allowed by protected `safe.directory`
+    //    (both from the worktree root and from inside `.git/`).
+    let allowed_dir = tmp.path().join("safe-gitdir-checkout");
+    init_git_repo(&allowed_dir, false);
+    let gcfg = tmp.path().join("safe-gitdir.gitconfig");
+    fs::write(
+        &gcfg,
+        format!("[safe]\n\tdirectory = {}\n", allowed_dir.display()),
+    )
+    .unwrap();
+    let mut env_safe = clean_env_minimal();
+    env_safe.git_config_global = Some(gcfg);
+    let opened = open_fail_closed(&allowed_dir, &env_safe, &foreign_hooks).unwrap();
+    assert_eq!(
+        opened.work_dir,
+        Some(fs::canonicalize(&allowed_dir).unwrap())
+    );
+    let opened_inside =
+        open_fail_closed(&allowed_dir.join(".git"), &env_safe, &foreign_hooks).unwrap();
+    assert_eq!(opened_inside.work_dir, None);
+    assert_eq!(
+        opened_inside.git_dir,
+        fs::canonicalize(allowed_dir.join(".git")).unwrap()
+    );
+
+    // 6. `.git` symlink pointing to an unallowed foreign gitdir with oversized HEAD when only
+    //    `cur` is in `safe.directory` must fail ownership before reading target HEAD.
+    let unallowed_target = tmp.path().join("unallowed-target.git");
+    init_git_repo(&unallowed_target, true);
+    fs::write(unallowed_target.join("HEAD"), vec![b'x'; (64 << 10) + 128]).unwrap();
+    let symlink_checkout = tmp.path().join("safe-cur-unallowed-symlink-dir");
+    fs::create_dir_all(&symlink_checkout).unwrap();
+    std::os::unix::fs::symlink(&unallowed_target, symlink_checkout.join(".git")).unwrap();
+    let gcfg_sym = tmp.path().join("safe-sym-cur-only.gitconfig");
+    fs::write(
+        &gcfg_sym,
+        format!("[safe]\n\tdirectory = {}\n", symlink_checkout.display()),
+    )
+    .unwrap();
+    let mut env_sym = clean_env_minimal();
+    env_sym.git_config_global = Some(gcfg_sym);
+    let err = open_fail_closed(&symlink_checkout, &env_sym, &foreign_hooks).unwrap_err();
+    assert!(
+        err.contains("not owned by current user"),
+        "unallowed symlinked .git dir target must fail ownership before reading oversized HEAD, got: {err}"
+    );
+
+    for p in unreadable_paths {
+        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+    }
 }
 
 #[test]
