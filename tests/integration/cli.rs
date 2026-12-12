@@ -1203,7 +1203,7 @@ fn help_usage_exit_codes_and_mutating_typo_refusal() {
     assert_eq!(code, 0);
     assert!(
         out.contains(
-            "Usage: tasks list [S|--status S] [--query EXPR --include-archived --json --verbose]\n"
+            "Usage: tasks list [S|--status S] [--query EXPR] [--include-archived]\n                  [--json] [--verbose]\n"
         ),
         "{out}"
     );

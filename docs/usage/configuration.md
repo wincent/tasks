@@ -22,7 +22,7 @@ Use `$XDG_CONFIG_HOME/tasks/config.yml` when `XDG_CONFIG_HOME` is an absolute pa
 
 Run `tasks config` to display the parsed user configuration. It prints nothing if the file is missing or has no configured settings, and exits with an error if it cannot read or parse the file.
 
-`config.yml` accepts a strict UTF-8 YAML subset: space-indented block mappings under `models.aliases` and `terminal.status`, plain or single/double-quoted keys and scalar values, blank lines, and `#` comments.
+`config.yml` accepts a strict UTF-8 YAML subset: space-indented block mappings for `models.aliases` and `terminal` (with boolean scalar `terminal.status`), plain or single/double-quoted keys and scalar values, blank lines, and `#` comments.
 
 ### Terminal status
 

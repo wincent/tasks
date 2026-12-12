@@ -410,7 +410,7 @@ pub fn all_commands() -> &'static [CommandSpec] {
             hidden: false,
             auto_correct: AutoCorrect::Always,
             numbered: NumberedArgs::None,
-            usage: "[S|--status S] [--query EXPR --include-archived --json --verbose]",
+            usage: "[S|--status S] [--query EXPR] [--include-archived]\n                  [--json] [--verbose]",
             summary: "List tasks by status.",
             details: concat!(
                 "By default, show open, active and blocked tasks in task number order.\n",
