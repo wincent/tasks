@@ -1,6 +1,6 @@
 # TASKS-507: Avoid O(N^2) literal pathspec matching in status_and_index_audit for large ticket sets
 
-Status: active
+Status: merged
 
 ## Description
 
