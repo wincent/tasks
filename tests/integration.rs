@@ -22,6 +22,12 @@ mod inspect;
 mod launch_lifecycle;
 #[path = "integration/merge.rs"]
 mod merge;
+#[path = "integration/merge_auto_removal.rs"]
+mod merge_auto_removal;
+#[path = "integration/merge_hooks.rs"]
+mod merge_hooks;
+#[path = "integration/merge_signing_and_sync.rs"]
+mod merge_signing_and_sync;
 #[path = "integration/parallel.rs"]
 mod parallel;
 #[path = "integration/pi_launcher_workflows.rs"]
