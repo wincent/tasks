@@ -1,6 +1,6 @@
 # TASKS-505: Use reference_exact in add_attached_worktree to prevent case-insensitive ref mismatches
 
-Status: open
+Status: active
 
 ## Description
 
