@@ -1,6 +1,6 @@
 # TASKS-498: Rewrite check_no_nested_git_repos to walk strictly via O_NOFOLLOW directory descriptors
 
-Status: active
+Status: merged
 
 ## Description
 
