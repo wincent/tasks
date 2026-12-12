@@ -1,6 +1,6 @@
 # TASKS-490: Audit findings: security concerns
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -61,3 +61,17 @@ Status: open
 - **`src/sys/signal.rs` (`InteractiveSignalGuard`, `WatchSignals`, `ErrnoGuard`, handlers)**: Clean. Both handlers save/restore thread-local `errno` via `!Send` `ErrnoGuard`, use lock-free atomics, and write 1 byte to process-lifetime non-blocking `OnceLock` `SelfPipe`s (backed by `std::io::pipe()`) that are never closed. Refcounted `sigaction` install/restore under `SIGNAL_STATE`. No safe `std` equivalents at MSRV `1.100.1`.
 - **`tests/common/mod.rs`**: Clean. Test-only PTY/FIFO/signal/inherited-FD helpers; all `// SAFETY:` justifications hold; no safe `std` equivalents at MSRV `1.100.1`.
 - **Other verified clean areas**: `src/safe_fs.rs`, `src/state.rs` locking, `src/signing.rs`, `src/config.rs`, `src/store/task.rs`, `src/terminal.rs`, `build.rs`, `src/build_version.rs`, `.github/workflows/{ci,release}.yml`, `bin/check-release-tag`, `bin/publish-release`.
+
+## Closed (2026-12-12T10:56:17Z)
+
+Split all findings into focused implementation tasks:
+
+- `TASKS-495`: Validate ownership before reading unowned regular .git files and .git directories (Finding 1)
+- `TASKS-496`: Preflight worktree .gitignore and .gitattributes with O_NONBLOCK and size bounds (Finding 2)
+- `TASKS-497`: Anchor atomic_write_inner on a single O_DIRECTORY O_NOFOLLOW descriptor (Finding 4, `src/state.rs` portion)
+- `TASKS-498`: Rewrite check_no_nested_git_repos to walk strictly via O_NOFOLLOW directory descriptors (Finding 3)
+- `TASKS-501`: Harden store bootstrap: FD-anchor and fsync ensure_tasks_excluded, fix open config skew, and preflight init obstructions (Finding 4, `src/store/bootstrap.rs` portion, deduplicated with `TASKS-491` Finding 6)
+- `TASKS-502`: Route run_piped_stdin_interactive through prepare_exec and spawn_direct_execve (Finding 5)
+- `TASKS-503`: Enforce non-symlink crate_dir containment for license_file in bin/package-release (Finding 6)
+
+Rejected/deferred: None.
