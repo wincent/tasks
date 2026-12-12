@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,9 +12,11 @@ use gix::objs::tree::EntryKind;
 use crate::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed};
 use crate::inspect::{read_head, reference_exact, try_reference_exact};
 use crate::safe_fs::{
-    MAX_CONFIG_BYTES, SafeFsError, open_regular_append, read_bounded_regular_file,
+    MAX_CONFIG_BYTES, SafeFsError, open_regular_append_at, read_bounded_regular_file,
+    read_bounded_regular_file_at,
 };
 use crate::state::{StateLock, atomic_write, repo_state_dir, validate_existing_state_dir};
+use crate::sys;
 use crate::transactions::{RefTransaction, SignatureEnv, TreeEdit, branch_signatures, edit_tree};
 use crate::worktrees::{
     add_attached_worktree, list_worktrees, primary_worktree_path, read_symbolic_head_branch,
@@ -60,7 +63,16 @@ impl<'a> TaskStore<'a> {
     /// worktree on read-only commands!). Validates any existing `tasks/`
     /// checkout or prospective worktree registrations matching Go `store.Inspect`.
     pub fn open(opened: &'a OpenedRepository, env: &'a DiscoveryEnv) -> Result<Self, String> {
-        let (config, mut head_id) = Self::load_config_with_head(opened)?;
+        Self::open_inner(opened, env, || {})
+    }
+
+    fn open_inner(
+        opened: &'a OpenedRepository,
+        env: &'a DiscoveryEnv,
+        before_worktree_head: impl FnOnce(),
+    ) -> Result<Self, String> {
+        let (mut config, mut head_id) = Self::load_config_with_head(opened)?;
+        before_worktree_head();
 
         let worktree_path = Self::location(opened);
         let worktrees = list_worktrees(opened)?;
@@ -86,7 +98,12 @@ impl<'a> TaskStore<'a> {
                         worktree_path.display()
                     ));
                 }
-                head_id = wt_head_id;
+                if wt_head_id != head_id {
+                    config = read_config_at(opened, wt_head_id)?.ok_or_else(|| {
+                        format!(".tasks.yml is missing from {BRANCH}; {CONFIG_SETUP}")
+                    })?;
+                    head_id = wt_head_id;
+                }
                 true
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -225,6 +242,41 @@ impl<'a> TaskStore<'a> {
             return Err("tasks branch already exists".to_string());
         }
 
+        let worktree_path = Self::location(opened);
+        if checkout_worktree {
+            let worktrees = list_worktrees(opened)?;
+            match fs::symlink_metadata(&worktree_path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(format!(
+                            "task checkout must be a real directory at {}; preserve obstructions and run `tasks init`",
+                            worktree_path.display()
+                        ));
+                    }
+                    let _ =
+                        open_registered_tasks_worktree(opened, env, &worktree_path, &worktrees)?;
+                    return Err(format!(
+                        "{} must have the committed tasks branch checked out; preserve its edits before switching branches",
+                        worktree_path.display()
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    ensure_tasks_not_checked_out_elsewhere(
+                        opened,
+                        env,
+                        &worktree_path,
+                        &worktrees,
+                    )?;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "inspect tasks checkout {}: {e}",
+                        worktree_path.display()
+                    ));
+                }
+            }
+        }
+
         let cfg = RepoConfig {
             prefix: upper,
             default_target_branch: target_branch.to_owned(),
@@ -269,13 +321,12 @@ impl<'a> TaskStore<'a> {
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
 
-        let worktree_path = Self::location(opened);
-        let mut checked_out = false;
-        if checkout_worktree && !worktree_path.exists() {
-            ensure_tasks_excluded(&opened.common_dir)?;
-            add_attached_worktree(opened, env, "tasks", &worktree_path, BRANCH)?;
-            checked_out = true;
-        }
+        let checked_out = if checkout_worktree {
+            Self::ensure_checkout_locked(opened, env)?;
+            true
+        } else {
+            false
+        };
 
         Ok(Self {
             opened,
@@ -518,26 +569,38 @@ pub fn verify_history_independence(
 
 /// Add `/tasks/` to `<common_dir>/info/exclude` when the tasks worktree sits
 /// inside the primary worktree, matching `bootstrap.go:ignoreCheckoutAt`.
-/// Validates `.git/info` via `symlink_metadata`, reads `exclude` via
-/// `O_NOFOLLOW | O_NONBLOCK` + regular-file check (propagating non-NotFound
-/// errors), matches exact `line == "/tasks/"` (stripping at most trailing `\r`),
-/// and appends via `O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK`
-/// + `fstat` regular check + `sync_all` to preserve existing mode and inode.
+/// Anchors `<common_dir>` and opens `<common_dir>/info` once via
+/// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, reads
+/// `exclude` relative to that directory FD with bounded non-blocking regular-file
+/// checks (propagating non-NotFound errors), matches exact `line == "/tasks/"`
+/// (stripping at most trailing `\r`), appends via `openat`
+/// (`O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`) +
+/// `fstat` regular check + `sync_all` to preserve existing mode and inode, and
+/// fsyncs the `info` directory FD (plus `<common_dir>` when `info` was newly
+/// created).
 pub fn ensure_tasks_excluded(common_dir: &std::path::Path) -> Result<(), String> {
-    let info_dir = common_dir.join("info");
-    if let Err(e) = fs::create_dir(&info_dir) {
-        if e.kind() != std::io::ErrorKind::AlreadyExists {
-            return Err(format!("create info dir: {e}"));
-        }
-    }
-    let info_meta =
-        fs::symlink_metadata(&info_dir).map_err(|e| format!("inspect info dir: {e}"))?;
-    if info_meta.file_type().is_symlink() || !info_meta.file_type().is_dir() {
-        return Err("Git info directory must be a real directory".to_string());
-    }
+    let common_fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(common_dir)
+        .map_err(|e| format!("open common dir {}: {e}", common_dir.display()))?;
 
-    let exclude = info_dir.join("exclude");
-    let data = match read_bounded_regular_file(&exclude, true, MAX_CONFIG_BYTES) {
+    let info_created = match sys::mkdirat(&common_fd, c"info", 0o777) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(format!("create info dir: {e}")),
+    };
+
+    let info_fd = sys::openat_dir_nofollow(&common_fd, c"info").map_err(|e| {
+        if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+            "Git info directory must be a real directory".to_string()
+        } else {
+            format!("inspect info dir: {e}")
+        }
+    })?;
+
+    let exclude = common_dir.join("info").join("exclude");
+    let data = match read_bounded_regular_file_at(&info_fd, c"exclude", MAX_CONFIG_BYTES) {
         Ok((buf, _)) => buf,
         Err(SafeFsError::NotFound) => Vec::new(),
         Err(SafeFsError::NotRegularFile) => {
@@ -560,6 +623,11 @@ pub fn ensure_tasks_excluded(common_dir: &std::path::Path) -> Result<(), String>
     for line in data.split(|&b| b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line == b"/tasks/" {
+            if info_created {
+                common_fd
+                    .sync_all()
+                    .map_err(|e| format!("sync common dir {}: {e}", common_dir.display()))?;
+            }
             return Ok(());
         }
     }
@@ -569,7 +637,7 @@ pub fn ensure_tasks_excluded(common_dir: &std::path::Path) -> Result<(), String>
     } else {
         "/tasks/\n"
     };
-    let mut file = open_regular_append(&exclude, 0o644).map_err(|e| match e {
+    let mut file = open_regular_append_at(&info_fd, c"exclude", 0o644).map_err(|e| match e {
         SafeFsError::NotRegularFile => {
             format!("Git exclude must be a regular file: {}", exclude.display())
         }
@@ -579,6 +647,15 @@ pub fn ensure_tasks_excluded(common_dir: &std::path::Path) -> Result<(), String>
         .map_err(|e| format!("write Git exclude {}: {e}", exclude.display()))?;
     file.sync_all()
         .map_err(|e| format!("sync Git exclude {}: {e}", exclude.display()))?;
+    drop(file);
+    fs::File::from(info_fd)
+        .sync_all()
+        .map_err(|e| format!("sync info dir {}: {e}", common_dir.join("info").display()))?;
+    if info_created {
+        common_fd
+            .sync_all()
+            .map_err(|e| format!("sync common dir {}: {e}", common_dir.display()))?;
+    }
     Ok(())
 }
 
@@ -586,7 +663,30 @@ pub fn ensure_tasks_excluded(common_dir: &std::path::Path) -> Result<(), String>
 mod tests {
     use super::*;
     use crate::test_git::{run_git, run_git_stdin};
+    use std::os::unix::fs::symlink;
     use tempfile::TempDir;
+
+    fn test_env(home: &Path) -> DiscoveryEnv {
+        DiscoveryEnv {
+            home: Some(home.to_path_buf()),
+            xdg_config_home: Some(home.join(".config")),
+            git_config_global: Some(PathBuf::from("/dev/null")),
+            git_config_nosystem: true,
+            ..DiscoveryEnv::default()
+        }
+    }
+
+    fn test_sig_env() -> SignatureEnv {
+        SignatureEnv {
+            author_name: Some("Test".to_string()),
+            author_email: Some("test@example.invalid".to_string()),
+            author_date: Some("1700000000 +0000".to_string()),
+            committer_name: Some("Test".to_string()),
+            committer_email: Some("test@example.invalid".to_string()),
+            committer_date: Some("1700000000 +0000".to_string()),
+            fallback_unix_secs: 1_700_000_000,
+        }
+    }
 
     #[test]
     fn open_reports_go_guidance_for_missing_and_symlink_tasks_yml() {
@@ -669,5 +769,264 @@ mod tests {
             )
         );
         assert_eq!(fs::metadata(&exclude).unwrap().len(), MAX_CONFIG_BYTES + 1);
+    }
+
+    #[test]
+    fn ensure_tasks_excluded_rejects_symlinked_info_and_exclude_and_creates_missing_info() {
+        // 1. Missing info dir is created and populated cleanly.
+        {
+            let tmp = TempDir::new().unwrap();
+            let common_dir = tmp.path().join("common");
+            fs::create_dir(&common_dir).unwrap();
+            ensure_tasks_excluded(&common_dir).unwrap();
+            assert_eq!(
+                fs::read(common_dir.join("info").join("exclude")).unwrap(),
+                b"/tasks/\n"
+            );
+        }
+
+        // 2. Live symlink, dangling symlink, and regular file at `info` are all rejected.
+        {
+            let tmp = TempDir::new().unwrap();
+            let common_dir = tmp.path().join("common");
+            let outside = tmp.path().join("outside-info");
+            fs::create_dir_all(&common_dir).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+
+            symlink(&outside, common_dir.join("info")).unwrap();
+            assert_eq!(
+                ensure_tasks_excluded(&common_dir).unwrap_err(),
+                "Git info directory must be a real directory"
+            );
+            assert!(fs::symlink_metadata(outside.join("exclude")).is_err());
+
+            fs::remove_file(common_dir.join("info")).unwrap();
+            symlink(tmp.path().join("dangling-info"), common_dir.join("info")).unwrap();
+            assert_eq!(
+                ensure_tasks_excluded(&common_dir).unwrap_err(),
+                "Git info directory must be a real directory"
+            );
+            assert!(fs::symlink_metadata(tmp.path().join("dangling-info")).is_err());
+
+            fs::remove_file(common_dir.join("info")).unwrap();
+            fs::write(common_dir.join("info"), b"not-a-dir").unwrap();
+            assert_eq!(
+                ensure_tasks_excluded(&common_dir).unwrap_err(),
+                "Git info directory must be a real directory"
+            );
+        }
+
+        // 3. Live and dangling symlink at `info/exclude` are rejected without touching targets.
+        {
+            let tmp = TempDir::new().unwrap();
+            let common_dir = tmp.path().join("common");
+            let info_dir = common_dir.join("info");
+            fs::create_dir_all(&info_dir).unwrap();
+            let exclude = info_dir.join("exclude");
+
+            let outside = tmp.path().join("precious.txt");
+            fs::write(&outside, b"keep\n").unwrap();
+            symlink(&outside, &exclude).unwrap();
+            let err = ensure_tasks_excluded(&common_dir).unwrap_err();
+            assert_eq!(
+                err,
+                format!("Git exclude must be a regular file: {}", exclude.display())
+            );
+            assert_eq!(fs::read(&outside).unwrap(), b"keep\n");
+
+            fs::remove_file(&exclude).unwrap();
+            let absent = tmp.path().join("absent-exclude");
+            symlink(&absent, &exclude).unwrap();
+            let err = ensure_tasks_excluded(&common_dir).unwrap_err();
+            assert_eq!(
+                err,
+                format!("Git exclude must be a regular file: {}", exclude.display())
+            );
+            assert!(fs::symlink_metadata(&absent).is_err());
+        }
+    }
+
+    #[test]
+    fn open_reloads_config_when_worktree_head_advances_and_fails_closed_if_missing() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        fs::write(repo_dir.join("README.md"), b"hello\n").unwrap();
+        run_git(&repo_dir, &["add", "README.md"]);
+        run_git(&repo_dir, &["commit", "-m", "initial"]);
+
+        let env = test_env(tmp.path());
+        let sig_env = test_sig_env();
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let initial = TaskStore::init(&opened, &env, "OLD", Some("main"), &sig_env, true).unwrap();
+        let old_id = initial.head_id.to_string();
+
+        // 1. Advancing refs/heads/tasks with a brand-new commit created AFTER `opened`
+        //    was opened (between `load_config_with_head` and `read_head(&wt)`) must
+        //    reload `.tasks.yml` from `wt_head_id`.
+        let reopened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut new_commit = String::new();
+        let store = TaskStore::open_inner(&reopened, &env, || {
+            let new_cfg_blob = run_git_stdin(
+                &repo_dir,
+                &["hash-object", "-w", "--stdin"],
+                b"prefix: NEW\ndefault_target_branch: develop\n",
+            );
+            let new_tree_entry = format!("100644 blob {}\t.tasks.yml\n", new_cfg_blob.trim());
+            let new_tree = run_git_stdin(&repo_dir, &["mktree"], new_tree_entry.as_bytes());
+            new_commit = run_git(
+                &repo_dir,
+                &[
+                    "commit-tree",
+                    new_tree.trim(),
+                    "-p",
+                    &old_id,
+                    "-m",
+                    "update .tasks.yml",
+                ],
+            )
+            .trim()
+            .to_string();
+            run_git(&repo_dir, &["update-ref", BRANCH, &new_commit, &old_id]);
+        })
+        .unwrap();
+        assert!(store.checked_out);
+        assert_eq!(store.head_id.to_string(), new_commit);
+        assert_eq!(store.config.prefix, "NEW");
+        assert_eq!(store.config.default_target_branch, "develop");
+
+        // 2. Advancing refs/heads/tasks to a commit missing `.tasks.yml` must fail closed.
+        run_git(&repo_dir, &["update-ref", BRANCH, &old_id, &new_commit]);
+        let reopened2 = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let err = TaskStore::open_inner(&reopened2, &env, || {
+            let empty_tree = run_git(&repo_dir, &["hash-object", "-t", "tree", "/dev/null"]);
+            let missing_cfg_commit = run_git(
+                &repo_dir,
+                &[
+                    "commit-tree",
+                    empty_tree.trim(),
+                    "-p",
+                    &old_id,
+                    "-m",
+                    "remove .tasks.yml",
+                ],
+            );
+            run_git(
+                &repo_dir,
+                &["update-ref", BRANCH, missing_cfg_commit.trim(), &old_id],
+            );
+        })
+        .err()
+        .unwrap();
+        assert_eq!(
+            err,
+            format!(".tasks.yml is missing from {BRANCH}; {CONFIG_SETUP}")
+        );
+    }
+
+    #[test]
+    fn init_preflights_worktree_obstructions_before_creating_tasks_branch() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        fs::write(repo_dir.join("README.md"), b"hello\n").unwrap();
+        run_git(&repo_dir, &["add", "README.md"]);
+        run_git(&repo_dir, &["commit", "-m", "initial"]);
+
+        let env = test_env(tmp.path());
+        let sig_env = test_sig_env();
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let worktree_path = TaskStore::location(&opened);
+
+        // 1. Dangling symlink at `tasks/` must fail before creating `refs/heads/tasks`.
+        let absent = tmp.path().join("absent-target");
+        symlink(&absent, &worktree_path).unwrap();
+        let err = TaskStore::init(&opened, &env, "OBS", None, &sig_env, true)
+            .err()
+            .unwrap();
+        assert!(
+            err.contains("task checkout must be a real directory"),
+            "unexpected error: {err}"
+        );
+        assert!(reference_exact(&opened, BRANCH).is_err());
+        assert!(
+            fs::symlink_metadata(&worktree_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(fs::symlink_metadata(&absent).is_err());
+        fs::remove_file(&worktree_path).unwrap();
+
+        // 2. Live symlink at `tasks/` must fail before creating `refs/heads/tasks`.
+        let outside = tmp.path().join("outside-dir");
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, &worktree_path).unwrap();
+        let err = TaskStore::init(&opened, &env, "OBS", None, &sig_env, true)
+            .err()
+            .unwrap();
+        assert!(
+            err.contains("task checkout must be a real directory"),
+            "unexpected error: {err}"
+        );
+        assert!(reference_exact(&opened, BRANCH).is_err());
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+        fs::remove_file(&worktree_path).unwrap();
+
+        // 3. Regular file at `tasks/` must fail before creating `refs/heads/tasks`.
+        fs::write(&worktree_path, b"user data\n").unwrap();
+        let err = TaskStore::init(&opened, &env, "OBS", None, &sig_env, true)
+            .err()
+            .unwrap();
+        assert!(
+            err.contains("task checkout must be a real directory"),
+            "unexpected error: {err}"
+        );
+        assert!(reference_exact(&opened, BRANCH).is_err());
+        assert_eq!(fs::read(&worktree_path).unwrap(), b"user data\n");
+        fs::remove_file(&worktree_path).unwrap();
+
+        // 4. Unregistered directory at `tasks/` must fail before creating `refs/heads/tasks`.
+        fs::create_dir(&worktree_path).unwrap();
+        fs::write(worktree_path.join("notes.txt"), b"keep\n").unwrap();
+        let err = TaskStore::init(&opened, &env, "OBS", None, &sig_env, true)
+            .err()
+            .unwrap();
+        assert!(
+            err.contains("expected a registered tasks worktree"),
+            "unexpected error: {err}"
+        );
+        assert!(reference_exact(&opened, BRANCH).is_err());
+        assert_eq!(
+            fs::read(worktree_path.join("notes.txt")).unwrap(),
+            b"keep\n"
+        );
+        fs::remove_dir_all(&worktree_path).unwrap();
+
+        // 5. Primary worktree on unborn `refs/heads/tasks` must fail before creating branch.
+        run_git(&repo_dir, &["checkout", "--orphan", "tasks"]);
+        let opened_orphan = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let err = TaskStore::init(&opened_orphan, &env, "OBS", None, &sig_env, true)
+            .err()
+            .unwrap();
+        assert!(
+            err.contains("tasks is checked out at"),
+            "unexpected error: {err}"
+        );
+        assert!(reference_exact(&opened_orphan, BRANCH).is_err());
+        run_git(&repo_dir, &["checkout", "-f", "main"]);
+
+        // 6. Clean repo initializes and checks out `tasks/` cleanly.
+        let opened_clean = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::init(&opened_clean, &env, "OBS", None, &sig_env, true).unwrap();
+        assert!(store.checked_out);
+        assert!(worktree_path.join(".tasks.yml").is_file());
+        assert!(
+            fs::read_to_string(opened_clean.common_dir.join("info").join("exclude"))
+                .unwrap()
+                .contains("/tasks/")
+        );
     }
 }
