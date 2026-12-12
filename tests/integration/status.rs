@@ -645,8 +645,90 @@ fn watch_status_with_clock_cadence_and_osc7501_transitions() {
     );
 }
 
+struct LivePtyWatchFixture {
+    // Declared before `_tmp` so the lock is released before `TempDir` cleans up.
+    _live_lock: StateLock,
+    repo_dir: PathBuf,
+    fake_home: PathBuf,
+    xdg: PathBuf,
+    _tmp: TempDir,
+}
+
+impl LivePtyWatchFixture {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = init_tasks_repo(&tmp, "EXAMPLE").0;
+
+        let (code, _, err) = invoke(
+            &repo_dir,
+            &["create", "Live PTY task", "--body", "details"],
+            CliOpts::piped(tmp.path()),
+        );
+        assert_eq!(code, 0, "{err}");
+
+        let fake_home = fs::canonicalize(tmp.path()).unwrap();
+        let env = clean_env(&fake_home);
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let state_dir = repo_state_dir(&opened.common_dir);
+        let now = SystemTime::now();
+        write_session_fixture(
+            &state_dir,
+            1,
+            &repo_dir,
+            "refs/heads/task/example-1-a",
+            now - Duration::from_secs(2),
+            &[format!(
+                "{{\"type\":\"message\",\"timestamp\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"read\"}}]}}}}",
+                format_utc_rfc3339_nano(now - Duration::from_secs(1))
+            )],
+        );
+        let mut rec = read_task_session(&state_dir, 1).unwrap().unwrap();
+        rec.started_at = format_utc_rfc3339_nano(now - Duration::from_secs(2));
+        rec.pid = Some(22222);
+        write_task_session(&state_dir, 1, &rec).unwrap();
+        let live_lock = StateLock::try_exclusive(&run_lock_path(&state_dir, 1)).unwrap();
+
+        let xdg = tmp.path().join("xdg");
+        fs::create_dir_all(&xdg).unwrap();
+
+        Self {
+            _live_lock: live_lock,
+            repo_dir,
+            fake_home,
+            xdg,
+            _tmp: tmp,
+        }
+    }
+
+    fn run_watch(&self, extra_env: &[(&str, &str)]) -> (Option<i32>, String, String) {
+        let mut cmd = tasks_cmd(&self.repo_dir, &self.fake_home);
+        cmd.args(["status", "--watch"])
+            .env("XDG_CONFIG_HOME", &self.xdg)
+            .env("TERM", "xterm-256color")
+            .env("TMUX", "/tmp/tmux-1,1,0");
+        for &(k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let out = run_cmd_pty_until(
+            cmd,
+            PtyUntilOptions {
+                rows: 24,
+                cols: 100,
+                disable_onlcr: false,
+                stdio: PtyStdioMode::StdinStdoutPipedStderr,
+                timeout: Duration::from_secs(10),
+            },
+            b"\x1b[?2026l",
+            |child_pid| {
+                send_signal(child_pid, libc::SIGINT).expect("send SIGINT to tasks status --watch");
+            },
+        );
+        (out.status.signal(), out.pty_output, out.stderr)
+    }
+}
+
 #[test]
-fn status_watch_validation_and_real_pty_sigint_clean_exit() {
+fn status_watch_rejects_invalid_flags_and_non_interactive_terminals() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = init_tasks_repo(&tmp, "EXAMPLE").0;
 
@@ -697,69 +779,14 @@ fn status_watch_validation_and_real_pty_sigint_clean_exit() {
             "{help}"
         );
     }
+}
 
-    // Real PTY subprocess test: run compiled `tasks status --watch`, wait for first
-    // synchronized frame, send SIGINT, verify clean terminal restoration & exit 130.
-    let (code, _, err) = invoke(
-        &repo_dir,
-        &["create", "Live PTY task", "--body", "details"],
-        CliOpts::piped(tmp.path()),
-    );
-    assert_eq!(code, 0, "{err}");
-
-    let fake_home = fs::canonicalize(tmp.path()).unwrap();
-    let env = clean_env(&fake_home);
-    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-    let state_dir = repo_state_dir(&opened.common_dir);
-    let now = SystemTime::now();
-    write_session_fixture(
-        &state_dir,
-        1,
-        &repo_dir,
-        "refs/heads/task/example-1-a",
-        now - Duration::from_secs(2),
-        &[format!(
-            "{{\"type\":\"message\",\"timestamp\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"read\"}}]}}}}",
-            format_utc_rfc3339_nano(now - Duration::from_secs(1))
-        )],
-    );
-    let mut rec = read_task_session(&state_dir, 1).unwrap().unwrap();
-    rec.started_at = format_utc_rfc3339_nano(now - Duration::from_secs(2));
-    rec.pid = Some(22222);
-    write_task_session(&state_dir, 1, &rec).unwrap();
-    let _live = StateLock::try_exclusive(&run_lock_path(&state_dir, 1)).unwrap();
-
-    let xdg = tmp.path().join("xdg");
-    fs::create_dir_all(&xdg).unwrap();
-
-    let run_pty_watch = |extra_env: &[(&str, &str)]| -> (Option<i32>, String, String) {
-        let mut cmd = tasks_cmd(&repo_dir, &fake_home);
-        cmd.args(["status", "--watch"])
-            .env("XDG_CONFIG_HOME", &xdg)
-            .env("TERM", "xterm-256color")
-            .env("TMUX", "/tmp/tmux-1,1,0");
-        for &(k, v) in extra_env {
-            cmd.env(k, v);
-        }
-        let out = run_cmd_pty_until(
-            cmd,
-            PtyUntilOptions {
-                rows: 24,
-                cols: 100,
-                disable_onlcr: false,
-                stdio: PtyStdioMode::StdinStdoutPipedStderr,
-                timeout: Duration::from_secs(10),
-            },
-            b"\x1b[?2026l",
-            |child_pid| {
-                send_signal(child_pid, libc::SIGINT).expect("send SIGINT to tasks status --watch");
-            },
-        );
-        (out.status.signal(), out.pty_output, out.stderr)
-    };
+#[test]
+fn status_watch_real_pty_sigint_restores_terminal_and_emits_osc7501() {
+    let fx = LivePtyWatchFixture::new();
 
     // With TMUX + default terminal.status=true -> emits working + clear, restores alt-screen, dies via SIGINT (WIFSIGNALED).
-    let (sig, pty_out, pty_err) = run_pty_watch(&[]);
+    let (sig, pty_out, pty_err) = fx.run_watch(&[]);
     assert_eq!(sig, Some(libc::SIGINT), "stderr={pty_err:?}");
     assert!(pty_err.is_empty(), "unexpected stderr: {pty_err:?}");
     assert!(
@@ -776,9 +803,14 @@ fn status_watch_validation_and_real_pty_sigint_clean_exit() {
         pty_out.contains("7501;state=working:") && pty_out.contains("7501;state=clear:"),
         "expected OSC 7501 working+clear in PTY output: {pty_out:?}"
     );
+}
+
+#[test]
+fn status_watch_real_pty_suppresses_osc7501_when_terminal_status_off() {
+    let fx = LivePtyWatchFixture::new();
 
     // With TASKS_TERMINAL_STATUS=off -> suppresses OSC 7501.
-    let (sig, pty_off, pty_err) = run_pty_watch(&[("TASKS_TERMINAL_STATUS", "off")]);
+    let (sig, pty_off, pty_err) = fx.run_watch(&[("TASKS_TERMINAL_STATUS", "off")]);
     assert_eq!(sig, Some(libc::SIGINT), "stderr={pty_err:?}");
     assert!(
         !pty_off.contains("7501"),
