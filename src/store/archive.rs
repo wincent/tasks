@@ -23,7 +23,6 @@ pub struct PlannedArchiveTicket {
 /// and revalidated under the metadata lock (`<common_dir>/tasks/lock`) before committing.
 #[derive(Debug, Clone)]
 pub struct ArchivePlan {
-    pub head_id: gix::ObjectId,
     pub tickets: Vec<PlannedArchiveTicket>,
 }
 
@@ -95,10 +94,7 @@ impl<'a> TaskStore<'a> {
         if cur_head != Some(self.head_id) {
             return Err("tasks changed during archive preview; retry".to_string());
         }
-        Ok(ArchivePlan {
-            head_id: self.head_id,
-            tickets,
-        })
+        Ok(ArchivePlan { tickets })
     }
 
     /// Revalidate a confirmed `ArchivePlan` under the metadata lock and archive

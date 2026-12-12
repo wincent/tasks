@@ -498,7 +498,7 @@ fn resolve_destination_tip_uncached(
     let dest_ref = format!("refs/heads/{dest}");
     match reference_exact(opened, &dest_ref) {
         Ok(target) => {
-            if target.symbolic.is_some() {
+            if target.symbolic {
                 return Err(format!("local {dest} is a symbolic ref"));
             }
             target
@@ -860,7 +860,7 @@ fn clean_merged_branch(
     apply: bool,
     pass: &mut CleanupPass<'_>,
 ) -> Result<(), String> {
-    if target.symbolic.is_some() {
+    if target.symbolic {
         return Err("symbolic branch refs are protected".to_string());
     }
     let Some(ref_id) = target.id else {

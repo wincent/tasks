@@ -88,10 +88,6 @@ fn ensure_worktree_parent(parent: &Path) -> Result<PathBuf, String> {
     Ok(clean)
 }
 
-pub fn default_task_worktree_dir(opened: &OpenedRepository, id: &str) -> PathBuf {
-    planned_worktree_parent(opened).join(id.to_ascii_lowercase())
-}
-
 fn random_u32_suffix() -> Result<u32, String> {
     let mut bytes = [0u8; 4];
     let mut f = fs::File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {e}"))?;

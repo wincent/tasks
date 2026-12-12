@@ -43,8 +43,8 @@ pub use watch::{
     watch_status_scoped_with_clock, watch_status_with_clock,
 };
 pub use worktrees::{
-    TaskCheckout, checkout_use_lock_path, default_task_worktree_dir, ensure_task_worktree,
-    find_checkout, find_task_worktree, planned_worktree_parent, task_branch_number,
+    TaskCheckout, checkout_use_lock_path, ensure_task_worktree, find_checkout, find_task_worktree,
+    planned_worktree_parent, task_branch_number,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]

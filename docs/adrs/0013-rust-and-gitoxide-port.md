@@ -16,7 +16,7 @@ Implement `tasks` in Rust (edition 2024) backed by `gitoxide` (`gix`), shipping 
 
 ### Replace libgit2 and C hot paths with `gix`
 
-- Use `gix` with `default-features = false` and only the features `tasks` requires (`sha1`, `sha256`, `basic`, `merge`, `excludes`, `attributes`, `status`, `encoding-legacy`, `encoding-asian`).
+- Use `gix` with `default-features = false` and only the features `tasks` requires (`sha1`, `sha256`, `basic`, `merge`, `status`, `encoding-legacy`, `encoding-asian`).
 - Replace the C hot-path layer ([ADR-0012](superseded/0012-in-process-libgit2-and-c-hot-paths.md)) with ordinary in-process Rust using `gix` plumbing (`TreeRefIter`, `enable_object_memory()`, `gix::worktree::sparse::apply_patterns`, `gix_filter::Pipeline`, `gix_merge::tree`, `gix_ref` transactions, and `gix_object::Commit`).
 - Replace custom `working-tree-encoding` and macOS `iconv` locking with `gix-filter` and `gix-encoding` (pure-Rust Git/`iconv` mappings), explicitly setting `UnknownEncoding::Fail` so unknown encodings fail closed.
 

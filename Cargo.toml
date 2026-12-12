@@ -14,8 +14,6 @@ gix = { version = "0.91.0", default-features = false, features = [
     "sha256",
     "basic",
     "merge",
-    "excludes",
-    "attributes",
     "status",
     "encoding-legacy",
     "encoding-asian",

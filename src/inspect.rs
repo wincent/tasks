@@ -111,7 +111,7 @@ pub fn peel_commit(opened: &OpenedRepository, id: gix::ObjectId) -> Result<gix::
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefTarget {
     pub id: Option<gix::ObjectId>,
-    pub symbolic: Option<String>,
+    pub symbolic: bool,
 }
 
 fn is_per_worktree_ref(name: &str) -> bool {
@@ -147,11 +147,11 @@ pub fn try_reference_exact(
     let target = match reference.target() {
         gix::refs::TargetRef::Object(oid) => RefTarget {
             id: Some(oid.to_owned()),
-            symbolic: None,
+            symbolic: false,
         },
-        gix::refs::TargetRef::Symbolic(sym) => RefTarget {
+        gix::refs::TargetRef::Symbolic(_) => RefTarget {
             id: None,
-            symbolic: Some(sym.as_bstr().to_str_lossy().into_owned()),
+            symbolic: true,
         },
     };
 
@@ -177,7 +177,7 @@ pub fn try_reference_exact(
     }
 
     // No loose ref file: symbolic and per-worktree refs are never packed.
-    if target.symbolic.is_some() || per_wt {
+    if target.symbolic || per_wt {
         return Err(format!("reference {name:?} vanished or mismatched"));
     }
 
@@ -246,11 +246,11 @@ pub fn references_with_prefix(
         let target = match reference.target() {
             gix::refs::TargetRef::Object(oid) => RefTarget {
                 id: Some(oid.to_owned()),
-                symbolic: None,
+                symbolic: false,
             },
-            gix::refs::TargetRef::Symbolic(sym) => RefTarget {
+            gix::refs::TargetRef::Symbolic(_) => RefTarget {
                 id: None,
-                symbolic: Some(sym.as_bstr().to_str_lossy().into_owned()),
+                symbolic: true,
             },
         };
         out.insert(name, target);

@@ -10,8 +10,8 @@ use crate::fixtures::{
 use gix::objs::tree::{Entry as TreeEntryObj, EntryKind};
 use gix::prelude::Write as ObjWrite;
 use tasks::cli::workflow::{
-    TaskSessionRecord, apply_cleanup, default_task_worktree_dir, ensure_task_worktree,
-    find_task_worktree, merge_task, planned_worktree_parent, run_cleanup, write_task_session,
+    TaskSessionRecord, apply_cleanup, ensure_task_worktree, find_task_worktree, merge_task,
+    planned_worktree_parent, run_cleanup, write_task_session,
 };
 use tasks::cli::{CliContext, run_cli};
 use tasks::discovery::{ConfigRecord, ConfigScope, DiscoveryEnv, OpenHooks, open_fail_closed};
@@ -210,10 +210,6 @@ fn ensure_task_worktree_creates_dot_agent_worktrees_unique_dir_and_keeps_primary
 
     let expected_parent = repo_dir.join(".agent-worktrees");
     assert_eq!(planned_worktree_parent(&opened), expected_parent);
-    assert_eq!(
-        default_task_worktree_dir(&opened, "T-1"),
-        expected_parent.join("t-1")
-    );
 
     // Auto-created worktree lives under `.agent-worktrees/t-1-<suffix>` with matching branch.
     let task1 = store.read(1).unwrap();
