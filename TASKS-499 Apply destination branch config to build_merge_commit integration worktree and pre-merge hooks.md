@@ -1,6 +1,6 @@
 # TASKS-499: Apply destination branch config to build_merge_commit integration worktree and pre-merge hooks
 
-Status: active
+Status: merged
 
 ## Description
 
