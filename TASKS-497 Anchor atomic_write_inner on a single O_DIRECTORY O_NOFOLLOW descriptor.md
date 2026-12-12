@@ -1,6 +1,6 @@
 # TASKS-497: Anchor atomic_write_inner on a single O_DIRECTORY O_NOFOLLOW descriptor
 
-Status: active
+Status: merged
 
 ## Description
 
