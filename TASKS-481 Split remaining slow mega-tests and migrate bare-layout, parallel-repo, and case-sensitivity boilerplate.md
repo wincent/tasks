@@ -1,6 +1,6 @@
 # TASKS-481: Split remaining slow mega-tests and migrate bare-layout, parallel-repo, and case-sensitivity boilerplate
 
-Status: open
+Status: active
 
 ## Description
 
