@@ -3,10 +3,10 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 
-use crate::common::{is_root, make_fifo};
+use crate::common::make_fifo;
 use crate::fixtures::{
     PermissionsGuard, clean_env, clean_env_minimal, commit_files, init_git_repo,
-    init_tasks_repo_with, open_default, run_git,
+    init_tasks_repo_with, open_default, run_git, skip_if_root,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::{
@@ -20,15 +20,6 @@ use tasks::sparse_merge::{merge_clean_into_index, sparse_checkout_trees};
 use tasks::store::TaskStore;
 use tasks::transactions::{SignatureEnv, validate_index_format_file};
 use tempfile::TempDir;
-
-fn skip_if_root(check: &str) -> bool {
-    if is_root() {
-        eprintln!("skipping {check}: root bypasses Unix permission checks");
-        true
-    } else {
-        false
-    }
-}
 
 #[test]
 fn inspect_validates_literal_path_readability_and_emits_wt_unreadable() {
@@ -1014,7 +1005,9 @@ fn remove_worktree_nested_repo_scan_skips_symlink_dirs_and_fails_closed_on_unrea
     init_git_repo(&outside_repo, false);
     let outside_locked = tmp.path().join("outside-locked");
     fs::create_dir(&outside_locked).unwrap();
-    if !is_root() {
+    if !skip_if_root(
+        "unreadable symlink target in remove_worktree_nested_repo_scan_skips_symlink_dirs_and_fails_closed_on_unreadable_dirs",
+    ) {
         perms.set_mode(&outside_locked, 0o000, 0o755);
     }
 
@@ -1102,7 +1095,9 @@ fn remove_worktree_nested_repo_scan_skips_symlink_dirs_and_fails_closed_on_unrea
 
     // 3. A gitignored unreadable or non-traversable subdirectory must fail closed
     //    during pre-removal nested-repo scanning and preserve the worktree.
-    if !is_root() {
+    if !skip_if_root(
+        "unreadable ignored subdirectory check in remove_worktree_nested_repo_scan_skips_symlink_dirs_and_fails_closed_on_unreadable_dirs",
+    ) {
         fs::remove_file(nested_dir.join(".git")).unwrap();
         for mode in [0o000, 0o444] {
             perms.set_mode(&nested_dir, mode, 0o755);

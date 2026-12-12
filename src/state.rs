@@ -1003,12 +1003,15 @@ mod tests {
         drop(held);
 
         // atomic_write under read-only directory reports temp file creation failure.
-        if !crate::test_common::is_root() {
+        if !crate::test_common::skip_if_root(
+            "read-only atomic_write check in state_dir_lock_timeout_non_regular_and_readonly_atomic_write_errors",
+        ) {
+            let mut perms = crate::test_common::PermissionsGuard::new();
             let ro_dir = tmp.path().join("ro");
             fs::create_dir(&ro_dir).unwrap();
-            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            perms.set_mode(&ro_dir, 0o500, 0o700);
             let err = atomic_write(&ro_dir.join("out.json"), b"{}").unwrap_err();
-            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            perms.restore_now(&ro_dir);
             assert!(err.contains("create temp state:"), "{err}");
         }
     }

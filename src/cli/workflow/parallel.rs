@@ -1058,6 +1058,11 @@ mod tests {
 
     #[test]
     fn find_executable_in_path_skips_inaccessible_executable_bits() {
+        if crate::test_common::skip_if_root(
+            "find_executable_in_path_skips_inaccessible_executable_bits",
+        ) {
+            return;
+        }
         let tmp = TempDir::new().unwrap();
         let dir_masked = tmp.path().join("bin-masked");
         let dir_valid = tmp.path().join("bin-valid");
@@ -1076,18 +1081,16 @@ mod tests {
         let path_both = std::env::join_paths([&dir_masked, &dir_valid]).unwrap();
         let path_masked_only = std::env::join_paths([&dir_masked]).unwrap();
 
-        if !crate::test_common::is_root() {
-            assert_eq!(
-                find_executable_in_path("pi", Some(&path_both), tmp.path()),
-                Some(valid_pi),
-                "inaccessible 0o601 file earlier in PATH must not mask valid executable later in PATH"
-            );
-            assert_eq!(
-                find_executable_in_path("pi", Some(&path_masked_only), tmp.path()),
-                None,
-                "inaccessible 0o601 file must not be treated as executable"
-            );
-        }
+        assert_eq!(
+            find_executable_in_path("pi", Some(&path_both), tmp.path()),
+            Some(valid_pi),
+            "inaccessible 0o601 file earlier in PATH must not mask valid executable later in PATH"
+        );
+        assert_eq!(
+            find_executable_in_path("pi", Some(&path_masked_only), tmp.path()),
+            None,
+            "inaccessible 0o601 file must not be treated as executable"
+        );
     }
 
     #[test]

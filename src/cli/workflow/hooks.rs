@@ -185,7 +185,7 @@ mod tests {
 
     use super::*;
     use crate::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
-    use crate::test_common::{is_root, write_executable};
+    use crate::test_common::{skip_if_root, write_executable};
     use crate::test_git::run_git;
 
     #[test]
@@ -275,7 +275,9 @@ mod tests {
         // 5. Hook with execute bit set only for others (0o601) has `mode & 0o111 != 0`,
         //    yet fails `access(X_OK)` for the non-root owner and must be skipped like Git
         //    rather than failing with EACCES on spawn.
-        if !is_root() {
+        if !skip_if_root(
+            "inaccessible 0o601 hook check in run_hook_if_present_streaming_supports_symlinks_and_enoexec_sh_fallback",
+        ) {
             let marker_inaccessible = tmp.path().join("inaccessible-hook.out");
             fs::write(
                 &hook_link,

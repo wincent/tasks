@@ -5,9 +5,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -499,6 +499,17 @@ pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// Return `true` and log a diagnostic to stderr when running as `root`
+/// (which bypasses Unix permission checks).
+pub fn skip_if_root(check: &str) -> bool {
+    if is_root() {
+        eprintln!("skipping {check}: root bypasses Unix permission checks");
+        true
+    } else {
+        false
+    }
+}
+
 /// Return `true` if `FD_CLOEXEC` is set on `fd`.
 ///
 /// Panics if `fcntl(F_GETFD)` fails (for example, if `fd` is not open).
@@ -595,6 +606,66 @@ impl Drop for ProcessGroupGuard {
         for &pid in &self.0 {
             let _ = kill_process_group(pid, libc::SIGKILL);
             let _ = send_signal(pid, libc::SIGKILL);
+        }
+    }
+}
+
+/// RAII guard that restores Unix permissions on tracked paths when dropped so
+/// assertion panics never leave `0o000` directories that `TempDir::drop` cannot
+/// remove.
+///
+/// Declare this guard **after** `TempDir` so it drops before `TempDir::drop`
+/// attempts recursive removal.
+#[derive(Debug, Default)]
+pub struct PermissionsGuard {
+    restore: Vec<(PathBuf, u32)>,
+}
+
+impl PermissionsGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set `path` to `mode` and record `restore_mode` to be restored on drop
+    /// (unless explicitly restored earlier via [`Self::restore_now`]).
+    pub fn set_mode(&mut self, path: impl Into<PathBuf>, mode: u32, restore_mode: u32) {
+        let path = path.into();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+            .unwrap_or_else(|e| panic!("set permissions {mode:#o} on {}: {e}", path.display()));
+        if let Some((_, existing_restore)) = self.restore.iter_mut().find(|(p, _)| *p == path) {
+            *existing_restore = restore_mode;
+        } else {
+            self.restore.push((path, restore_mode));
+        }
+    }
+
+    /// Immediately restore `path` to its recorded mode and remove it from the
+    /// guard's pending list.
+    pub fn restore_now(&mut self, path: &Path) {
+        let pos = self
+            .restore
+            .iter()
+            .position(|(p, _)| p == path)
+            .unwrap_or_else(|| {
+                panic!(
+                    "PermissionsGuard::restore_now called for untracked path {}",
+                    path.display()
+                )
+            });
+        let (path, mode) = self.restore.remove(pos);
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+            .unwrap_or_else(|e| panic!("restore permissions {mode:#o} on {}: {e}", path.display()));
+    }
+}
+
+impl Drop for PermissionsGuard {
+    fn drop(&mut self) {
+        // Restore shallower (ancestor) paths first so nested entries remain
+        // reachable if both a parent directory and a descendant were locked.
+        self.restore
+            .sort_by_key(|(path, _)| path.components().count());
+        for (path, mode) in self.restore.drain(..) {
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
         }
     }
 }

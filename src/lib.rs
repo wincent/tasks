@@ -217,7 +217,7 @@ mod test_common_tests {
     use crate::test_common::{
         PtyOptions, PtySize, fd_has_cloexec, is_root, kill_process_group, make_fifo, open_pty,
         pgid_alive, pid_alive, pty_onlcr_enabled, pty_size, raise_signal, send_signal,
-        spawn_fifo_writer, write_executable,
+        skip_if_root, spawn_fifo_writer, write_executable,
     };
 
     #[test]
@@ -322,7 +322,7 @@ mod test_common_tests {
         let self_pid = std::process::id() as libc::pid_t;
         assert!(pid_alive(self_pid));
         assert!(send_signal(self_pid, 0).is_ok());
-        let _ = is_root();
+        assert_eq!(skip_if_root("test_common_probe"), is_root());
     }
 
     #[test]

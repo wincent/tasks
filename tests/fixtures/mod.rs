@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,8 +12,10 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub use crate::common::{
+    PermissionsGuard, read_pid_file, skip_if_root, wait_until, write_executable,
+};
 use crate::common::{PtyOptions, PtySize, open_pty, pty_stdio_all, send_signal, set_nonblocking};
-pub use crate::common::{read_pid_file, wait_until, write_executable};
 use tasks::cli::{CliContext, run_cli};
 use tasks::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed};
 use tasks::state::repo_state_dir;
@@ -1944,66 +1946,6 @@ impl TestEnv {
     }
 }
 
-/// RAII guard that restores Unix permissions on tracked paths when dropped so
-/// assertion panics never leave `0o000` directories that `TempDir::drop` cannot
-/// remove.
-///
-/// Declare this guard **after** `TempDir` so it drops before `TempDir::drop`
-/// attempts recursive removal.
-#[derive(Debug, Default)]
-pub struct PermissionsGuard {
-    restore: Vec<(PathBuf, u32)>,
-}
-
-impl PermissionsGuard {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Set `path` to `mode` and record `restore_mode` to be restored on drop
-    /// (unless explicitly restored earlier via [`Self::restore_now`]).
-    pub fn set_mode(&mut self, path: impl Into<PathBuf>, mode: u32, restore_mode: u32) {
-        let path = path.into();
-        fs::set_permissions(&path, fs::Permissions::from_mode(mode))
-            .unwrap_or_else(|e| panic!("set permissions {mode:#o} on {}: {e}", path.display()));
-        if let Some((_, existing_restore)) = self.restore.iter_mut().find(|(p, _)| *p == path) {
-            *existing_restore = restore_mode;
-        } else {
-            self.restore.push((path, restore_mode));
-        }
-    }
-
-    /// Immediately restore `path` to its recorded mode and remove it from the
-    /// guard's pending list.
-    pub fn restore_now(&mut self, path: &Path) {
-        let pos = self
-            .restore
-            .iter()
-            .position(|(p, _)| p == path)
-            .unwrap_or_else(|| {
-                panic!(
-                    "PermissionsGuard::restore_now called for untracked path {}",
-                    path.display()
-                )
-            });
-        let (path, mode) = self.restore.remove(pos);
-        fs::set_permissions(&path, fs::Permissions::from_mode(mode))
-            .unwrap_or_else(|e| panic!("restore permissions {mode:#o} on {}: {e}", path.display()));
-    }
-}
-
-impl Drop for PermissionsGuard {
-    fn drop(&mut self) {
-        // Restore shallower (ancestor) paths first so nested entries remain
-        // reachable if both a parent directory and a descendant were locked.
-        self.restore
-            .sort_by_key(|(path, _)| path.components().count());
-        for (path, mode) in self.restore.drain(..) {
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -2374,7 +2316,7 @@ mod tests {
 
     #[test]
     fn permissions_guard_restores_nested_locked_dirs_on_panic() {
-        if crate::common::is_root() {
+        if skip_if_root("permissions_guard_restores_nested_locked_dirs_on_panic") {
             return;
         }
         let tmp = TempDir::new().unwrap();

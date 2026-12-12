@@ -2,9 +2,9 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 
-use crate::common::is_root;
 use crate::fixtures::{
-    PermissionsGuard, generate_ssh_ed25519_keypair, ssh_sign_git_payload, write_executable,
+    PermissionsGuard, generate_ssh_ed25519_keypair, skip_if_root, ssh_sign_git_payload,
+    write_executable,
 };
 use tasks::discovery::{ConfigRecord, ConfigScope};
 use tasks::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
@@ -170,7 +170,9 @@ echo 'Good "git" signature for alice@example.invalid with ED25519 key SHA256:abc
     );
 
     // 5. EACCES on revocationFile parent directory MUST fail closed (when non-root).
-    if !is_root() {
+    if !skip_if_root(
+        "EACCES revocationFile check in ssh_verify_time_uses_utc_z_and_revocation_fails_closed",
+    ) {
         let locked_dir = tmp.path().join("locked-rev-dir");
         fs::create_dir(&locked_dir).unwrap();
         let locked_rev = locked_dir.join("revocations");

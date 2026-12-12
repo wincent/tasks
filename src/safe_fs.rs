@@ -2143,15 +2143,18 @@ mod tests {
         fs::write(&own_file, b"hi").unwrap();
         assert!(path_owned_by_current_user(&own_file).unwrap());
 
-        if !crate::test_common::is_root() {
+        if !crate::test_common::skip_if_root(
+            "permission checks in defensive_io_device_ownership_and_permission_branches",
+        ) {
+            let mut perms = crate::test_common::PermissionsGuard::new();
             assert!(!path_owned_by_current_user(Path::new("/")).unwrap());
 
             // Unreadable file -> read_bounded_stream returns SafeFsError::Io.
             let secret = tmp.path().join("unreadable.txt");
             fs::write(&secret, b"nope").unwrap();
-            fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+            perms.set_mode(&secret, 0o000, 0o600);
             let stream_err = read_bounded_stream(&secret, 64);
-            fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+            perms.restore_now(&secret);
             assert!(matches!(stream_err, Err(SafeFsError::Io(_))));
 
             // Read-only parent dir -> mkdirat fails; non-searchable parent -> openat fails.
@@ -2159,20 +2162,17 @@ mod tests {
             fs::create_dir(&ro_root).unwrap();
             let ro_sub = ro_root.join("ro");
             fs::create_dir(&ro_sub).unwrap();
-            fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o500)).unwrap();
+            perms.set_mode(&ro_sub, 0o500, 0o700);
             let mk_err =
                 write_worktree_file(&ro_root, b"ro/newdir/f.txt", b"x", false, None).unwrap_err();
             assert!(mk_err.contains("create parent directory"), "{mk_err}");
 
             let nox_sub = ro_root.join("nox");
             fs::create_dir(&nox_sub).unwrap();
-            fs::set_permissions(&nox_sub, fs::Permissions::from_mode(0o000)).unwrap();
+            perms.set_mode(&nox_sub, 0o000, 0o700);
             let open_err =
                 write_worktree_file(&ro_root, b"nox/f.txt", b"x", false, None).unwrap_err();
             assert!(open_err.contains("open parent directory"), "{open_err}");
-
-            fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o700)).unwrap();
-            fs::set_permissions(&nox_sub, fs::Permissions::from_mode(0o700)).unwrap();
         }
     }
 

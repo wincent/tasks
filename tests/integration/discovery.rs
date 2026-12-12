@@ -1,11 +1,10 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::common::make_fifo;
 use crate::fixtures::{
-    clean_env_minimal, commit_files, env_with_counted, init_git_repo, init_tasks_repo, run_git,
-    snapshot_tree, tasks_cmd,
+    PermissionsGuard, clean_env_minimal, commit_files, env_with_counted, init_git_repo,
+    init_tasks_repo, run_git, snapshot_tree, tasks_cmd,
 };
 use gix::bstr::ByteSlice;
 use tasks::discovery::{
@@ -2189,6 +2188,7 @@ fn core_worktree_ownership_validated_when_resolved_workdir_is_none() {
 #[test]
 fn dot_git_symlink_validates_ownership_before_following_target() {
     let tmp = TempDir::new().unwrap();
+    let mut perms = PermissionsGuard::new();
     let env = clean_env_minimal();
 
     // Prepare diverse targets that would otherwise produce distinct error messages
@@ -2201,7 +2201,7 @@ fn dot_git_symlink_validates_ownership_before_following_target() {
 
     let unreadable = tmp.path().join("unreadable.txt");
     fs::write(&unreadable, "secret\n").unwrap();
-    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    perms.set_mode(&unreadable, 0o000, 0o600);
 
     let dangling = tmp.path().join("does-not-exist");
 
@@ -2305,14 +2305,12 @@ fn dot_git_symlink_validates_ownership_before_following_target() {
         opened.work_dir,
         Some(fs::canonicalize(&allowed_dir).unwrap())
     );
-
-    // Restore permissions so TempDir cleanup always succeeds.
-    let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
 }
 
 #[test]
 fn dot_git_file_validates_ownership_before_reading_target() {
     let tmp = TempDir::new().unwrap();
+    let mut perms = PermissionsGuard::new();
     let env = clean_env_minimal();
 
     let foreign_all = |_p: &Path| Ok(false);
@@ -2352,7 +2350,6 @@ fn dot_git_file_validates_ownership_before_reading_target() {
 
     // 1. Foreign-owned directory (`cur`) with regular `.git` file: every variant must fail
     //    with the ownership error without surfacing `.git` size/syntax/permission or target errors.
-    let mut unreadable_paths = Vec::new();
     for name in [
         "oversized",
         "invalid",
@@ -2372,8 +2369,7 @@ fn dot_git_file_validates_ownership_before_reading_target() {
             "invalid" => fs::write(&dot_git, "not a gitdir file\n").unwrap(),
             "unreadable" => {
                 fs::write(&dot_git, format!("gitdir: {}\n", real_git.display())).unwrap();
-                fs::set_permissions(&dot_git, fs::Permissions::from_mode(0o000)).unwrap();
-                unreadable_paths.push(dot_git.clone());
+                perms.set_mode(&dot_git, 0o000, 0o600);
             }
             "missing-target" => {
                 fs::write(&dot_git, format!("gitdir: {}\n", missing_target.display())).unwrap();
@@ -2581,15 +2577,12 @@ fn dot_git_file_validates_ownership_before_reading_target() {
         err.contains("not owned by current user"),
         "unallowed foreign gitdir target must fail ownership before reading oversized HEAD, got: {err}"
     );
-
-    for p in unreadable_paths {
-        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
-    }
 }
 
 #[test]
 fn dot_git_dir_validates_ownership_before_reading_metadata() {
     let tmp = TempDir::new().unwrap();
+    let mut perms = PermissionsGuard::new();
     let env = clean_env_minimal();
 
     let foreign_all = |_p: &Path| Ok(false);
@@ -2608,7 +2601,6 @@ fn dot_git_dir_validates_ownership_before_reading_metadata() {
 
     // 1. Foreign-owned directory (`cur`) with regular `.git/` directory: every variant must
     //    fail with the ownership error before opening HEAD, commondir, or gitdir.
-    let mut unreadable_paths = Vec::new();
     for name in [
         "oversized-head",
         "invalid-head",
@@ -2630,8 +2622,7 @@ fn dot_git_dir_validates_ownership_before_reading_metadata() {
             "oversized-head" => fs::write(&head, vec![b'x'; (64 << 10) + 128]).unwrap(),
             "invalid-head" => fs::write(&head, "not a valid head\n").unwrap(),
             "unreadable-head" => {
-                fs::set_permissions(&head, fs::Permissions::from_mode(0o000)).unwrap();
-                unreadable_paths.push(head.clone());
+                perms.set_mode(&head, 0o000, 0o600);
             }
             "missing-head" => {}
             "fifo-head" => {
@@ -2769,10 +2760,6 @@ fn dot_git_dir_validates_ownership_before_reading_metadata() {
         err.contains("not owned by current user"),
         "unallowed symlinked .git dir target must fail ownership before reading oversized HEAD, got: {err}"
     );
-
-    for p in unreadable_paths {
-        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
-    }
 }
 
 #[test]

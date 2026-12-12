@@ -4,11 +4,10 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 
-use crate::common::is_root;
 use crate::fixtures::{
     CliOpts, PermissionsGuard, clean_env, init_tasks_repo, init_tasks_repo_with, invoke_cli,
     invoke_cli_with, is_case_insensitive_fs, run_git, run_git_stdin, sig_env_at as sig_env,
-    test_sig_env,
+    skip_if_root, test_sig_env,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::reference_exact;
@@ -79,7 +78,9 @@ fn exclude_hardening_rejects_symlinks_unreadable_and_preserves_mode_inode_and_ex
     }
 
     // Unreadable 0000 exclude file propagates error and is never clobbered.
-    if !is_root() {
+    if !skip_if_root(
+        "unreadable exclude check in exclude_hardening_rejects_symlinks_unreadable_and_preserves_mode_inode_and_exact_line",
+    ) {
         let tmp = TempDir::new().unwrap();
         let mut perms = PermissionsGuard::new();
         let common = tmp.path().join("common");

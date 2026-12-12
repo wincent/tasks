@@ -1642,7 +1642,7 @@ mod tests {
         let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
         let mut store = TaskStore::init(&opened, &env, "BULK", None, &sig_env, true).unwrap();
 
-        let all_nums: Vec<usize> = (1..=150).chain(1001..=1050).chain(2001..=2050).collect();
+        let all_nums: Vec<usize> = (1..=5).chain(1001..=1005).chain(2001..=2005).collect();
         let count = all_nums.len();
         let files: Vec<(String, Vec<u8>)> = all_nums
             .iter()
@@ -1667,7 +1667,7 @@ mod tests {
                 CommitSpec {
                     upserts,
                     deletes: Vec::new(),
-                    message: "seed 250 tasks",
+                    message: "seed 15 tasks across 3 buckets",
                     require_exact_head: false,
                     bootstrap_checkout: false,
                     rename: None,

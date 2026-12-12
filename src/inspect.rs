@@ -1922,12 +1922,13 @@ mod tests {
 
     #[test]
     fn open_dir_checked_and_openat_reject_unreadable_and_noexec_dirs() {
-        use std::os::unix::fs::PermissionsExt;
-
-        if crate::test_common::is_root() {
+        if crate::test_common::skip_if_root(
+            "open_dir_checked_and_openat_reject_unreadable_and_noexec_dirs",
+        ) {
             return;
         }
         let tmp = tempfile::TempDir::new().unwrap();
+        let mut perms = crate::test_common::PermissionsGuard::new();
         let root_fd = open_dir_checked(tmp.path(), false).unwrap();
 
         for (name, c_name, mode) in [
@@ -1937,13 +1938,12 @@ mod tests {
         ] {
             let dir = tmp.path().join(name);
             fs::create_dir(&dir).unwrap();
-            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            perms.set_mode(&dir, mode, 0o755);
 
             let err_path = open_dir_checked(&dir, true).unwrap_err();
             let err_at = openat_dir_checked(&root_fd, c_name, &dir).unwrap_err();
 
-            // Always restore permissions before asserting so TempDir cleans up cleanly.
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+            perms.restore_now(&dir);
 
             assert!(
                 err_path.contains("inspect worktree directories"),
@@ -1959,12 +1959,14 @@ mod tests {
     #[test]
     fn readable_dir_walk_stays_anchored_to_opened_fd_after_path_swap() {
         use crate::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
-        use std::os::unix::fs::PermissionsExt;
 
-        if crate::test_common::is_root() {
+        if crate::test_common::skip_if_root(
+            "readable_dir_walk_stays_anchored_to_opened_fd_after_path_swap",
+        ) {
             return;
         }
         let tmp = tempfile::TempDir::new().unwrap();
+        let mut perms = crate::test_common::PermissionsGuard::new();
         let repo = tmp.path().join("repo");
         fs::create_dir(&repo).unwrap();
         let run = |args: &[&str]| {
@@ -1997,7 +1999,7 @@ mod tests {
         let trap_root = tmp.path().join("trap-root");
         let trap_locked = trap_root.join("locked");
         fs::create_dir_all(&trap_locked).unwrap();
-        fs::set_permissions(&trap_locked, fs::Permissions::from_mode(0o000)).unwrap();
+        perms.set_mode(&trap_locked, 0o000, 0o755);
 
         // Open the real root FD, then swap the filesystem path to a symlink
         // pointing at `trap_root` (which contains a chmod 000 directory).
@@ -2018,8 +2020,7 @@ mod tests {
         };
         let res = walk.visit(Path::new(""), &root_fd);
 
-        // Restore permissions before asserting so TempDir cleans up cleanly.
-        fs::set_permissions(&trap_locked, fs::Permissions::from_mode(0o755)).unwrap();
+        perms.restore_now(&trap_locked);
 
         res.expect("walk must stay anchored to opened root_fd and ignore swapped path");
         assert!(visited.contains(Path::new("")));
@@ -2227,8 +2228,6 @@ mod tests {
 
     #[test]
     fn check_no_nested_git_repos_handles_symlinks_fifos_and_unreadable_dirs() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path().join("wt");
         fs::create_dir_all(root.join("sub")).unwrap();
@@ -2279,15 +2278,18 @@ mod tests {
         );
         fs::remove_dir_all(&nested_dangling).unwrap();
 
-        if !crate::test_common::is_root() {
+        if !crate::test_common::skip_if_root(
+            "unreadable directory checks in check_no_nested_git_repos_handles_symlinks_fifos_and_unreadable_dirs",
+        ) {
+            let mut perms = crate::test_common::PermissionsGuard::new();
             // Symlinked directory pointing to an unreadable external directory must not be followed.
             let outside_locked = tmp.path().join("outside-locked");
             fs::create_dir(&outside_locked).unwrap();
-            fs::set_permissions(&outside_locked, fs::Permissions::from_mode(0o000)).unwrap();
+            perms.set_mode(&outside_locked, 0o000, 0o755);
             symlink(&outside_locked, root.join("sub/link-to-locked")).unwrap();
             let res = check_no_nested_git_repos(&root);
             fs::remove_file(root.join("sub/link-to-locked")).unwrap();
-            fs::set_permissions(&outside_locked, fs::Permissions::from_mode(0o755)).unwrap();
+            perms.restore_now(&outside_locked);
             res.expect("symlink to unreadable external directory must not be followed");
 
             // Unreadable or non-traversable real subdirectories must fail closed.
@@ -2298,9 +2300,9 @@ mod tests {
             ] {
                 let locked = root.join("sub").join(name);
                 fs::create_dir(&locked).unwrap();
-                fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+                perms.set_mode(&locked, mode, 0o755);
                 let res = check_no_nested_git_repos(&root);
-                fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+                perms.restore_now(&locked);
                 fs::remove_dir(&locked).unwrap();
                 let err = res.unwrap_err();
                 assert!(
@@ -2395,9 +2397,8 @@ mod tests {
 
     #[test]
     fn build_broad_pathspecs_excludes_unreferenced_top_level_dirs_without_following_symlinks() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::TempDir::new().unwrap();
+        let mut perms = crate::test_common::PermissionsGuard::new();
         let root = tmp.path().join("wt");
         fs::create_dir_all(root.join(".git")).unwrap();
         fs::create_dir_all(root.join("archive/0000-0999")).unwrap();
@@ -2407,8 +2408,10 @@ mod tests {
 
         let outside_locked = tmp.path().join("outside-locked");
         fs::create_dir(&outside_locked).unwrap();
-        if !crate::test_common::is_root() {
-            fs::set_permissions(&outside_locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if !crate::test_common::skip_if_root(
+            "unreadable symlink target in build_broad_pathspecs_excludes_unreferenced_top_level_dirs_without_following_symlinks",
+        ) {
+            perms.set_mode(&outside_locked, 0o000, 0o755);
         }
         symlink(&outside_locked, root.join("link-dir")).unwrap();
 
@@ -2439,9 +2442,5 @@ mod tests {
                 BString::from(":(top,exclude,literal)extra"),
             ]
         );
-
-        if !crate::test_common::is_root() {
-            fs::set_permissions(&outside_locked, fs::Permissions::from_mode(0o755)).unwrap();
-        }
     }
 }
