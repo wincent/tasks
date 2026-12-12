@@ -1,6 +1,6 @@
 # TASKS-496: Preflight worktree .gitignore and .gitattributes with O_NONBLOCK and size bounds
 
-Status: active
+Status: merged
 
 ## Description
 
