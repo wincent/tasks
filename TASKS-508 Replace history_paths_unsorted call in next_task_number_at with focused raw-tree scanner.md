@@ -1,6 +1,6 @@
 # TASKS-508: Replace history_paths_unsorted call in next_task_number_at with focused raw-tree scanner
 
-Status: active
+Status: merged
 
 ## Description
 
