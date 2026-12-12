@@ -1,12 +1,16 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::safe_fs::FileIdentity;
+use crate::sys;
 
 #[derive(Clone, Copy)]
 enum LockMode {
@@ -105,25 +109,36 @@ fn parent_dir(path: &Path) -> &Path {
     }
 }
 
-/// Ensure a local state directory exists with mode `0o700` and is a real
-/// directory (not a symlink or non-directory), matching Go's
-/// `ensureOperationStateDirectory` in `internal/cli/worktrees.go`.
-pub fn ensure_state_dir(dir: &Path) -> Result<PathBuf, String> {
-    use std::os::unix::fs::DirBuilderExt;
+fn normalize_state_dir(dir: &Path) -> PathBuf {
     let clean: PathBuf = dir.components().collect();
-    let target = if clean.as_os_str().is_empty() {
+    if clean.as_os_str().is_empty() {
         PathBuf::from(".")
     } else {
         clean
-    };
-    match fs::symlink_metadata(&target) {
-        Ok(meta) => {
-            if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
-                return Err("task state must be a real directory".to_string());
-            }
-            return Ok(target);
-        }
+    }
+}
+
+fn open_state_dir_fd(target: &Path) -> std::io::Result<OwnedFd> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(target)?;
+    Ok(OwnedFd::from(file))
+}
+
+fn is_non_dir_open_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+}
+
+fn ensure_and_open_state_dir(dir: &Path) -> Result<(PathBuf, OwnedFd), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let target = normalize_state_dir(dir);
+    match open_state_dir_fd(&target) {
+        Ok(fd) => return Ok((target, fd)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if is_non_dir_open_error(&e) => {
+            return Err("task state must be a real directory".to_string());
+        }
         Err(e) => return Err(e.to_string()),
     }
     match fs::DirBuilder::new().mode(0o700).create(&target) {
@@ -131,11 +146,20 @@ pub fn ensure_state_dir(dir: &Path) -> Result<PathBuf, String> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.to_string()),
     }
-    let meta = fs::symlink_metadata(&target).map_err(|e| e.to_string())?;
-    if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
-        return Err("task state must be a real directory".to_string());
+    match open_state_dir_fd(&target) {
+        Ok(fd) => Ok((target, fd)),
+        Err(e) if is_non_dir_open_error(&e) => {
+            Err("task state must be a real directory".to_string())
+        }
+        Err(e) => Err(e.to_string()),
     }
-    Ok(target)
+}
+
+/// Ensure a local state directory exists with mode `0o700` and is a real
+/// directory (not a symlink or non-directory), matching Go's
+/// `ensureOperationStateDirectory` in `internal/cli/worktrees.go`.
+pub fn ensure_state_dir(dir: &Path) -> Result<PathBuf, String> {
+    ensure_and_open_state_dir(dir).map(|(target, _)| target)
 }
 
 /// Check an existing state directory without creating it.
@@ -143,12 +167,7 @@ pub fn ensure_state_dir(dir: &Path) -> Result<PathBuf, String> {
 /// and `Err("task state must be a real directory")` when it is a symlink or
 /// non-directory.
 pub fn validate_existing_state_dir(dir: &Path) -> Result<bool, String> {
-    let clean: PathBuf = dir.components().collect();
-    let target = if clean.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        clean
-    };
+    let target = normalize_state_dir(dir);
     match fs::symlink_metadata(&target) {
         Ok(meta) => {
             if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
@@ -490,32 +509,45 @@ fn atomic_write_inner(
 ) -> Result<(), String> {
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+    let path_bytes = path.as_os_str().as_bytes();
+    if path_bytes.ends_with(b"/") || path_bytes.ends_with(b"/.") {
+        return Err(format!(
+            "install state {}: target path must name a file",
+            path.display()
+        ));
+    }
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("install state {}: missing file name", path.display()))?;
+    let c_target = CString::new(file_name.as_bytes())
+        .map_err(|_| format!("install state {}: path contains NUL byte", path.display()))?;
+
     let dir = parent_dir(path);
-    ensure_state_dir(dir)?;
+    let (_target_dir, dir_fd) = ensure_and_open_state_dir(dir)?;
+
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let create_mode = mode.unwrap_or(0o666);
+
     let mut opened = None;
     for _ in 0..64 {
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!(".task-{pid}-{nanos}-{seq}"));
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        if let Some(m) = mode {
-            opts.mode(m);
-        }
-        match opts.open(&candidate) {
+        let candidate = format!(".task-{pid}-{nanos}-{seq}");
+        let c_tmp = CString::new(candidate.as_bytes())
+            .map_err(|_| "create temp state: temp filename contains NUL byte".to_string())?;
+        match sys::openat_create_excl_nofollow(&dir_fd, &c_tmp, create_mode) {
             Ok(file) => {
-                opened = Some((candidate, file));
+                opened = Some((c_tmp, file));
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("create temp state: {e}")),
         }
     }
-    let (tmp, mut f) = opened.ok_or_else(|| {
+    let (c_tmp, mut f) = opened.ok_or_else(|| {
         "create temp state: failed to allocate unique temporary filename".to_string()
     })?;
     let write_res = (|| -> Result<(), String> {
@@ -530,15 +562,17 @@ fn atomic_write_inner(
     })();
     drop(f);
     if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
+        let _ = sys::unlinkat(&dir_fd, &c_tmp, false);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
+    if let Err(e) = sys::renameat(&dir_fd, &c_tmp, &dir_fd, &c_target) {
+        let _ = sys::unlinkat(&dir_fd, &c_tmp, false);
         return Err(format!("install state {}: {e}", path.display()));
     }
     if sync_dir {
-        sync_directory(dir)?;
+        File::from(dir_fd)
+            .sync_all()
+            .map_err(|e| format!("sync dir {}: {e}", dir.display()))?;
     }
     Ok(())
 }
@@ -569,12 +603,7 @@ impl DurableBatch {
     }
 
     pub fn record_directory(&mut self, dir: &Path) {
-        let clean: PathBuf = dir.components().collect();
-        let target = if clean.as_os_str().is_empty() {
-            PathBuf::from(".")
-        } else {
-            clean
-        };
+        let target = normalize_state_dir(dir);
         if self.seen.insert(target.clone()) {
             self.dirs.push(target);
         }
@@ -1121,5 +1150,125 @@ mod tests {
         drop(s1);
         drop(s2);
         assert!(StateLock::acquire_with_timeout(&lp, Duration::from_millis(50)).is_ok());
+    }
+
+    #[test]
+    fn atomic_write_and_replace_anchor_on_real_dir_and_cleanup_temp_files() {
+        use std::io::Read;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("tasks");
+        let target = state_dir.join("claim-1.json");
+
+        // 1. Auto-creates missing 0o700 state dir and writes file with no stray temp files.
+        atomic_write(&target, b"{\"v\":1}\n").unwrap();
+        let dir_meta = fs::symlink_metadata(&state_dir).unwrap();
+        assert!(dir_meta.file_type().is_dir() && !dir_meta.file_type().is_symlink());
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::read(&target).unwrap(), b"{\"v\":1}\n");
+
+        // Pin v1's inode so atomic replacement must install a distinct inode
+        // rather than truncating in place.
+        let v1_id = FileIdentity::from_metadata(&fs::symlink_metadata(&target).unwrap());
+        let mut pinned_v1 = File::open(&target).unwrap();
+
+        // 2. Atomic replace swaps in a new inode and leaves only the target entry.
+        atomic_write(&target, b"{\"v\":2}\n").unwrap();
+        let v2_id = FileIdentity::from_metadata(&fs::symlink_metadata(&target).unwrap());
+        assert_ne!(v1_id, v2_id);
+        assert_eq!(fs::read(&target).unwrap(), b"{\"v\":2}\n");
+
+        let mut old_bytes = Vec::new();
+        pinned_v1.read_to_end(&mut old_bytes).unwrap();
+        assert_eq!(old_bytes, b"{\"v\":1}\n");
+        drop(pinned_v1);
+
+        let entries: Vec<_> = fs::read_dir(&state_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("claim-1.json")]);
+
+        // 3. When renameat fails (target is an existing directory), temp file is unlinked.
+        let blocking_dir = state_dir.join("existing-dir");
+        fs::create_dir(&blocking_dir).unwrap();
+        let rename_err = atomic_write(&blocking_dir, b"nope\n").unwrap_err();
+        assert!(rename_err.contains("install state"), "{rename_err}");
+        let mut after_err: Vec<_> = fs::read_dir(&state_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        after_err.sort();
+        assert_eq!(
+            after_err,
+            vec![
+                std::ffi::OsString::from("claim-1.json"),
+                std::ffi::OsString::from("existing-dir"),
+            ]
+        );
+
+        // 4. Invalid target paths fail cleanly without creating stray temp files.
+        let trailing_slash = PathBuf::from(format!("{}/", target.display()));
+        assert!(atomic_write(&trailing_slash, b"x").is_err());
+        assert!(atomic_write(Path::new("/"), b"x").is_err());
+        assert!(atomic_write(Path::new("."), b"x").is_err());
+        assert!(atomic_write(Path::new(".."), b"x").is_err());
+        let nul_leaf = PathBuf::from(format!("{}\0ignored", target.display()));
+        assert!(atomic_write(&nul_leaf, b"x").is_err());
+        let nul_parent = PathBuf::from(format!("{}\0bad/claim.json", state_dir.display()));
+        assert!(atomic_write(&nul_parent, b"x").is_err());
+    }
+
+    #[test]
+    fn atomic_write_variants_reject_symlink_dangling_file_and_fifo_parents() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // Opened state directory FD has FD_CLOEXEC set.
+        let real_dir = tmp.path().join("real");
+        let (_, dir_fd) = ensure_and_open_state_dir(&real_dir).unwrap();
+        let dir_file = File::from(dir_fd);
+        assert!(
+            crate::test_common::fd_has_cloexec(&dir_file),
+            "state directory descriptor must have FD_CLOEXEC set"
+        );
+        drop(dir_file);
+
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let sym_parent = tmp.path().join("sym-parent");
+        symlink(&outside, &sym_parent).unwrap();
+
+        let dangling_parent = tmp.path().join("dangling-parent");
+        symlink(tmp.path().join("does-not-exist"), &dangling_parent).unwrap();
+
+        let file_parent = tmp.path().join("file-parent");
+        fs::write(&file_parent, b"not a dir").unwrap();
+
+        let fifo_parent = tmp.path().join("fifo-parent");
+        crate::test_common::make_fifo(&fifo_parent);
+
+        let mut batch = DurableBatch::default();
+        for parent in [&sym_parent, &dangling_parent, &file_parent, &fifo_parent] {
+            let p1 = parent.join("a.json");
+            let p2 = parent.join("b.json");
+            let p3 = parent.join("c.json");
+            assert_eq!(
+                atomic_write(&p1, b"{}\n").unwrap_err(),
+                "task state must be a real directory"
+            );
+            assert_eq!(
+                atomic_write_with_mode(&p2, b"{}\n", 0o600).unwrap_err(),
+                "task state must be a real directory"
+            );
+            assert_eq!(
+                batch.atomic_write(&p3, b"{}\n").unwrap_err(),
+                "task state must be a real directory"
+            );
+        }
+        assert!(batch.dirs.is_empty());
+        assert!(
+            fs::read_dir(&outside).unwrap().next().is_none(),
+            "symlink target directory must remain completely untouched"
+        );
     }
 }
