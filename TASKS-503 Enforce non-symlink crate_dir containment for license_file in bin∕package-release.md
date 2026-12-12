@@ -1,6 +1,6 @@
 # TASKS-503: Enforce non-symlink crate_dir containment for license_file in bin/package-release
 
-Status: active
+Status: merged
 
 ## Description
 
