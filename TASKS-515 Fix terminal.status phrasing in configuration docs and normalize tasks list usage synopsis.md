@@ -1,6 +1,6 @@
 # TASKS-515: Fix terminal.status phrasing in configuration docs and normalize tasks list usage synopsis
 
-Status: active
+Status: blocked
 
 ## Description
 
