@@ -1,6 +1,6 @@
 # TASKS-493: Audit findings: dead code and unused assets
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -45,3 +45,11 @@ Status: open
 - `build.rs` and `src/build_version.rs` (`#[path = ...]` include in `build.rs` and `tests/integration/build_version.rs`).
 - All CLI commands/flags (`src/cli/args.rs`), config keys (`src/config.rs`), `bin/` scripts (all 16 active), and `.github/workflows/` steps and lockfile entries.
 - Intentional ADR-0011 test seams (`OpenHooks`, `DiscoveryEnv`, `SignatureEnv`, `CliContext`, etc.) and ADR-0008/ADR-0010 fail-closed guards preserved.
+
+## Closed (2026-12-12T10:56:17Z)
+
+Split all findings into a focused implementation task:
+
+- `TASKS-506`: Remove dead default_task_worktree_dir, unread ArchivePlan.head_id, unread RefTarget.symbolic payload, and redundant gix features (Findings 1, 2, 3, and 4)
+
+Rejected/deferred: None.
