@@ -9,11 +9,12 @@ use crate::fixtures::{
 };
 use gix::prelude::Write as ObjWrite;
 use tasks::discovery::OpenedRepository;
+use tasks::history::tree_changes;
 use tasks::inspect::reference_exact;
 use tasks::transactions::{
-    RefTransaction, RefTxError, SignatureEnv, branch_signatures, commit_buffer,
-    extract_commit_signature, local_offset_minutes, resolve_signatures_from_records,
-    write_signed_commit,
+    RefTransaction, RefTxError, SignatureEnv, TreeEdit, branch_signatures, commit_buffer,
+    edit_tree, extract_commit_signature, local_offset_minutes, resolve_signatures_from_records,
+    validate_index_format_bytes, write_signed_commit,
 };
 use tasks::worktrees::ActorSignature;
 use tempfile::TempDir;
@@ -934,4 +935,110 @@ fn raw_extract_commit_signature_roundtrip_with_negative_zero_encoding_and_merget
         b"-----BEGIN SSH SIGNATURE-----\nU1NIU0lH\n-----END SSH SIGNATURE-----\n"
     );
     assert_eq!(got_stripped, raw_payload);
+}
+
+#[test]
+fn validate_index_format_bytes_and_edit_tree() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    commit_files(
+        &repo_dir,
+        &[("a/b.txt", "1\n"), ("keep.txt", "2\n")],
+        "init",
+    );
+
+    // Valid real Git v2 and v4 indexes pass.
+    let v2_bytes = fs::read(repo_dir.join(".git/index")).unwrap();
+    validate_index_format_bytes(&v2_bytes, gix::hash::Kind::Sha1).unwrap();
+    run_git(&repo_dir, &["update-index", "--index-version", "4"]);
+    let v4_bytes = fs::read(repo_dir.join(".git/index")).unwrap();
+    validate_index_format_bytes(&v4_bytes, gix::hash::Kind::Sha1).unwrap();
+
+    // Synthesize split (`link`), sparse (`sdir`), and unknown (`XXXX`) extensions -> must reject.
+    let make_empty_index_with_ext = |sig: &[u8; 4]| {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"DIRC");
+        buf.extend_from_slice(&2u32.to_be_bytes());
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(sig);
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&[0u8; 20]);
+        buf
+    };
+    assert!(
+        validate_index_format_bytes(&make_empty_index_with_ext(b"link"), gix::hash::Kind::Sha1)
+            .unwrap_err()
+            .contains("split")
+    );
+    assert!(
+        validate_index_format_bytes(&make_empty_index_with_ext(b"sdir"), gix::hash::Kind::Sha1)
+            .unwrap_err()
+            .contains("sparse")
+    );
+    assert!(
+        validate_index_format_bytes(&make_empty_index_with_ext(b"XXXX"), gix::hash::Kind::Sha1)
+            .unwrap_err()
+            .contains("unsupported Git index extension")
+    );
+    assert!(
+        validate_index_format_bytes(&make_empty_index_with_ext(b"TREE"), gix::hash::Kind::Sha1)
+            .is_ok()
+    );
+
+    // edit_tree: nested upsert + delete pruning empty subdir.
+    let opened = open_default(&repo_dir);
+    let head_tree = opened
+        .repo
+        .head_commit()
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+    let new_blob = opened.repo.write_blob(b"exec\n").unwrap().detach();
+    let edited = edit_tree(
+        &opened,
+        Some(head_tree),
+        &[
+            TreeEdit {
+                path: "a/b.txt".into(),
+                entry: None,
+            },
+            TreeEdit {
+                path: "bin/run.sh".into(),
+                entry: Some((new_blob, 0o100755)),
+            },
+        ],
+    )
+    .unwrap();
+    let changes = tree_changes(&opened, Some(head_tree), Some(edited), 0)
+        .unwrap()
+        .0;
+    let names: Vec<_> = changes
+        .iter()
+        .map(|c| {
+            c.after
+                .as_ref()
+                .or(c.before.as_ref())
+                .unwrap()
+                .name
+                .as_str()
+        })
+        .collect();
+    assert!(
+        names.contains(&"a") && names.contains(&"bin"),
+        "got: {names:?}"
+    );
+    // Reject invalid literal path `.git/evil`.
+    assert!(
+        edit_tree(
+            &opened,
+            Some(head_tree),
+            &[TreeEdit {
+                path: ".git/evil".into(),
+                entry: Some((new_blob, 0o100644)),
+            }],
+        )
+        .is_err()
+    );
 }

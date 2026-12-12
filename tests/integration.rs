@@ -4,6 +4,8 @@
 mod common;
 mod fixtures;
 
+#[path = "integration/bare_worktrees_layout.rs"]
+mod bare_worktrees_layout;
 #[path = "integration/build_version.rs"]
 mod build_version;
 #[path = "integration/checkout_worktree_sh.rs"]
@@ -18,8 +20,6 @@ mod command_editor;
 mod custom_branch_prefix;
 #[path = "integration/discovery.rs"]
 mod discovery;
-#[path = "integration/history_and_transactions.rs"]
-mod history_and_transactions;
 #[path = "integration/inspect.rs"]
 mod inspect;
 #[path = "integration/launch_lifecycle.rs"]
@@ -50,6 +50,8 @@ mod sparse_merge;
 mod state_locking;
 #[path = "integration/status.rs"]
 mod status;
+#[path = "integration/store_artifacts.rs"]
+mod store_artifacts;
 #[path = "integration/store_listing_history.rs"]
 mod store_listing_history;
 #[path = "integration/store_mutations.rs"]

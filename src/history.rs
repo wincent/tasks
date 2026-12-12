@@ -911,15 +911,11 @@ mod tests {
         assert_eq!(run_scan(&[], ""), (None, None));
     }
 
-    #[test]
-    fn history_records_binary_search_end_to_end_with_git_trees() {
+    fn open_empty_test_repo(tmp: &tempfile::TempDir) -> OpenedRepository {
         use std::path::PathBuf;
 
         use crate::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
-        use gix::objs::tree::Entry as TreeEntryObj;
-        use gix::prelude::Write as ObjWrite;
 
-        let tmp = tempfile::TempDir::new().unwrap();
         let repo_dir = tmp.path().join("repo");
         std::fs::create_dir(&repo_dir).unwrap();
         crate::test_git::run_git(&repo_dir, &["init", "-b", "main"]);
@@ -929,22 +925,60 @@ mod tests {
             git_config_nosystem: true,
             ..DiscoveryEnv::default()
         };
-        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap()
+    }
 
-        let write_tree = |mut entries: Vec<TreeEntryObj>| -> gix::ObjectId {
-            entries.sort_by(|a, b| {
-                cmp_tree_entries(
-                    a.filename.as_bstr(),
-                    a.mode.is_tree(),
-                    b.filename.as_bstr(),
-                    b.mode.is_tree(),
-                )
-            });
-            let tree = gix::objs::Tree { entries };
-            let mut buf = Vec::new();
-            gix::objs::WriteTo::write_to(&tree, &mut buf).unwrap();
-            ObjWrite::write_buf(&opened.repo, gix::objs::Kind::Tree, &buf).unwrap()
+    fn write_test_tree(
+        opened: &OpenedRepository,
+        mut entries: Vec<gix::objs::tree::Entry>,
+    ) -> gix::ObjectId {
+        use gix::prelude::Write as ObjWrite;
+
+        entries.sort_by(|a, b| {
+            cmp_tree_entries(
+                a.filename.as_bstr(),
+                a.mode.is_tree(),
+                b.filename.as_bstr(),
+                b.mode.is_tree(),
+            )
+        });
+        let tree = gix::objs::Tree { entries };
+        let mut buf = Vec::new();
+        gix::objs::WriteTo::write_to(&tree, &mut buf).unwrap();
+        ObjWrite::write_buf(&opened.repo, gix::objs::Kind::Tree, &buf).unwrap()
+    }
+
+    fn write_test_commit(
+        opened: &OpenedRepository,
+        tree: gix::ObjectId,
+        parents: &[gix::ObjectId],
+        unix_secs: i64,
+        msg: &str,
+    ) -> gix::ObjectId {
+        let sig = gix::actor::Signature {
+            name: "Tester".into(),
+            email: "tester@example.invalid".into(),
+            time: gix::date::Time::new(unix_secs, 0),
         };
+        let commit = gix::objs::Commit {
+            tree,
+            parents: parents.iter().copied().collect(),
+            author: sig.clone(),
+            committer: sig,
+            encoding: None,
+            message: msg.into(),
+            extra_headers: Vec::new(),
+        };
+        opened.repo.write_object(commit).unwrap().detach()
+    }
+
+    #[test]
+    fn history_records_binary_search_end_to_end_with_git_trees() {
+        use gix::objs::tree::Entry as TreeEntryObj;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let opened = open_empty_test_repo(&tmp);
+        let write_tree = |entries: Vec<TreeEntryObj>| write_test_tree(&opened, entries);
 
         let blob_a = opened.repo.write_blob(b"a\n").unwrap().detach();
         let blob_b = opened.repo.write_blob(b"b\n").unwrap().detach();
@@ -1093,5 +1127,374 @@ mod tests {
 
         assert_eq!(results[5].entry, None);
         assert_eq!(results[5].err, None);
+    }
+
+    #[test]
+    fn commit_info_and_tree_changes_respect_git_sort_order_and_limits() {
+        use gix::objs::tree::Entry as TreeEntryObj;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let opened = open_empty_test_repo(&tmp);
+
+        let b_task1 = opened
+            .repo
+            .write_blob(b"Topic: alpha\n\n## Description\nbody\n")
+            .unwrap()
+            .detach();
+        let b_foo_bar = opened
+            .repo
+            .write_blob(b"blob-before-dir\n")
+            .unwrap()
+            .detach();
+        let b_nested = opened.repo.write_blob(b"nested\n").unwrap().detach();
+        let b_deleted = opened.repo.write_blob(b"gone\n").unwrap().detach();
+        let b_task3 = opened
+            .repo
+            .write_blob(b"Topic: beta\n<<<<<<< conflict\n")
+            .unwrap()
+            .detach();
+        let foo_tree = write_test_tree(
+            &opened,
+            vec![TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: "nested.txt".into(),
+                oid: b_nested,
+            }],
+        );
+
+        let t1 = write_test_tree(
+            &opened,
+            vec![
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "TASKS-1 Initial.md".into(),
+                    oid: b_task1,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "foo-bar".into(),
+                    oid: b_foo_bar,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Tree.into(),
+                    filename: "foo".into(),
+                    oid: foo_tree,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "deleted-later.txt".into(),
+                    oid: b_deleted,
+                },
+            ],
+        );
+        let t2 = write_test_tree(
+            &opened,
+            vec![
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "TASKS-1 Initial.md".into(),
+                    oid: b_task1,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "TASKS-3 New.md".into(),
+                    oid: b_task3,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "foo-bar".into(),
+                    oid: b_foo_bar,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Tree.into(),
+                    filename: "foo".into(),
+                    oid: foo_tree,
+                },
+            ],
+        );
+
+        let c1 = write_test_commit(&opened, t1, &[], 1_700_000_000, "c1");
+        let c_side = write_test_commit(&opened, t1, &[c1], 1_700_000_010, "side");
+        let c2 = write_test_commit(&opened, t2, &[c1], 1_700_000_020, "c2");
+        let c_merge = write_test_commit(&opened, t2, &[c2, c_side], 1_700_000_030, "merge");
+
+        let info = commit_info(&opened, c_merge).unwrap();
+        assert_eq!(info.parents, vec![c2, c_side]);
+        assert_eq!(info.tree, t2);
+        assert_eq!(info.committer_unix_secs, 1_700_000_030);
+
+        let t1_loaded = commit_info(&opened, c1).unwrap().tree;
+        let t2_loaded = commit_info(&opened, c2).unwrap().tree;
+        let (changes, complete) =
+            tree_changes(&opened, Some(t1_loaded), Some(t2_loaded), 0).unwrap();
+        assert!(complete);
+        assert_eq!(changes.len(), 2);
+        let changed_names: Vec<&str> = changes
+            .iter()
+            .map(|c| {
+                c.after
+                    .as_ref()
+                    .or(c.before.as_ref())
+                    .unwrap()
+                    .name
+                    .as_str()
+            })
+            .collect();
+        assert_eq!(changed_names, vec!["TASKS-3 New.md", "deleted-later.txt"]);
+
+        let (limited, complete_lim) =
+            tree_changes(&opened, Some(t1_loaded), Some(t2_loaded), 1).unwrap();
+        assert!(!complete_lim && limited.is_empty());
+
+        let (same, complete_same) =
+            tree_changes(&opened, Some(t1_loaded), Some(t1_loaded), 1).unwrap();
+        assert!(complete_same && same.is_empty());
+    }
+
+    #[test]
+    fn history_paths_unsorted_walks_merges_deleted_files_depth_and_directory_filter() {
+        use gix::objs::tree::Entry as TreeEntryObj;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let opened = open_empty_test_repo(&tmp);
+
+        let b_deleted = opened.repo.write_blob(b"gone\n").unwrap().detach();
+        let b_keep = opened.repo.write_blob(b"keep\n").unwrap().detach();
+        let b_side = opened.repo.write_blob(b"side\n").unwrap().detach();
+
+        let deep_tree = write_test_tree(
+            &opened,
+            vec![TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: "file.txt".into(),
+                oid: b_side,
+            }],
+        );
+        let side_only_tree = write_test_tree(
+            &opened,
+            vec![TreeEntryObj {
+                mode: EntryKind::Tree.into(),
+                filename: "deep".into(),
+                oid: deep_tree,
+            }],
+        );
+
+        let t1 = write_test_tree(
+            &opened,
+            vec![
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "deleted-later.txt".into(),
+                    oid: b_deleted,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "keep.txt".into(),
+                    oid: b_keep,
+                },
+            ],
+        );
+        let t_side = write_test_tree(
+            &opened,
+            vec![
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "deleted-later.txt".into(),
+                    oid: b_deleted,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "keep.txt".into(),
+                    oid: b_keep,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Tree.into(),
+                    filename: "side-only".into(),
+                    oid: side_only_tree,
+                },
+            ],
+        );
+        let t2 = write_test_tree(
+            &opened,
+            vec![TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: "keep.txt".into(),
+                oid: b_keep,
+            }],
+        );
+        let t_merge = write_test_tree(
+            &opened,
+            vec![
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "keep.txt".into(),
+                    oid: b_keep,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Tree.into(),
+                    filename: "side-only".into(),
+                    oid: side_only_tree,
+                },
+            ],
+        );
+
+        let c1 = write_test_commit(&opened, t1, &[], 1_700_000_000, "c1");
+        let c_side = write_test_commit(&opened, t_side, &[c1], 1_700_000_010, "side");
+        let c2 = write_test_commit(&opened, t2, &[c1], 1_700_000_020, "c2");
+        let c_merge = write_test_commit(&opened, t_merge, &[c2, c_side], 1_700_000_030, "merge");
+
+        let all_paths = history_paths_unsorted(&opened, &[c_merge], "", 10).unwrap();
+        assert!(all_paths.contains(&"deleted-later.txt".to_string()));
+        assert!(all_paths.contains(&"side-only/deep/file.txt".to_string()));
+
+        let shallow_paths = history_paths_unsorted(&opened, &[c_merge], "", 0).unwrap();
+        assert!(shallow_paths.contains(&"deleted-later.txt".to_string()));
+        assert!(!shallow_paths.contains(&"side-only/deep/file.txt".to_string()));
+
+        let dir_filtered = history_paths_unsorted(&opened, &[c_merge], "side-only", 5).unwrap();
+        assert_eq!(dir_filtered, vec!["side-only/deep/file.txt".to_string()]);
+    }
+
+    #[test]
+    fn history_record_and_tree_ticket_entries_resolve_root_and_archive_bucket() {
+        use gix::objs::tree::Entry as TreeEntryObj;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let opened = open_empty_test_repo(&tmp);
+
+        let b_task1 = opened
+            .repo
+            .write_blob(b"Topic: alpha\n\n## Description\nbody\n")
+            .unwrap()
+            .detach();
+        let b_task2 = opened
+            .repo
+            .write_blob(b"# TASKS-2\n\n## Description\nok\n")
+            .unwrap()
+            .detach();
+        let bucket_tree = write_test_tree(
+            &opened,
+            vec![TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: "TASKS-2 Archived.md".into(),
+                oid: b_task2,
+            }],
+        );
+        let archive_tree = write_test_tree(
+            &opened,
+            vec![TreeEntryObj {
+                mode: EntryKind::Tree.into(),
+                filename: "0000".into(),
+                oid: bucket_tree,
+            }],
+        );
+        let root_tree = write_test_tree(
+            &opened,
+            vec![
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "TASKS-1 Initial.md".into(),
+                    oid: b_task1,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Tree.into(),
+                    filename: "archive".into(),
+                    oid: archive_tree,
+                },
+            ],
+        );
+        let commit = write_test_commit(&opened, root_tree, &[], 1_700_000_000, "seed");
+
+        let r1 = history_record(&opened, root_tree, "archive/0000", "TASKS-1 ")
+            .unwrap()
+            .unwrap();
+        assert_eq!(r1.name, "TASKS-1 Initial.md");
+        let r2 = history_record(&opened, root_tree, "archive/0000", "TASKS-2 ")
+            .unwrap()
+            .unwrap();
+        assert_eq!(r2.name, "TASKS-2 Archived.md");
+
+        let batch = history_records(
+            &opened,
+            root_tree,
+            &[
+                HistoryRecordRequest {
+                    bucket: "archive/0000".into(),
+                    prefix: "TASKS-1 ".into(),
+                },
+                HistoryRecordRequest {
+                    bucket: "archive/0000".into(),
+                    prefix: "TASKS-999 ".into(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(batch[0].entry.as_ref().unwrap().name, "TASKS-1 Initial.md");
+        assert!(batch[1].entry.is_none() && batch[1].err.is_none());
+
+        let ticket_entries =
+            tree_ticket_entries(&opened, commit, "archive/0000", "TASKS-2 ").unwrap();
+        assert_eq!(ticket_entries[0].name, "archive/0000/TASKS-2 Archived.md");
+        assert_eq!(
+            crate::inspect::tree_at(&opened, commit, Some("archive/0000"))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn scan_topic_blobs_handles_preamble_truncation_conflicts_invalid_utf8_and_missing_oid() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let opened = open_empty_test_repo(&tmp);
+
+        let clean_no_topic = opened
+            .repo
+            .write_blob(b"# Clean\n\n## Description\nhi\n")
+            .unwrap()
+            .detach();
+        let clean_topic = opened
+            .repo
+            .write_blob(b"Topic: alpha\n\n## Description\nbody\n")
+            .unwrap()
+            .detach();
+        let conflict_topic = opened
+            .repo
+            .write_blob(b"Topic: beta\n<<<<<<< conflict\n")
+            .unwrap()
+            .detach();
+        let bad_utf8_id = opened.repo.write_blob([0xFF, 0xFE, b'x']).unwrap().detach();
+        let missing_id =
+            gix::ObjectId::from_hex(b"1111111111111111111111111111111111111111").unwrap();
+
+        let scan = scan_topic_blobs(
+            &opened,
+            &[
+                clean_no_topic,
+                clean_topic,
+                conflict_topic,
+                bad_utf8_id,
+                missing_id,
+            ],
+        );
+        assert_eq!(scan.failed_index, Some(4));
+        assert_eq!(scan.matches.len(), 3);
+
+        // Clean Topic header retains only the preamble up to "\n## ".
+        assert_eq!(scan.matches[0].index, 1);
+        assert_eq!(scan.matches[0].flags, TOPIC_BLOB_TOPIC_HEADER);
+        assert_eq!(scan.matches[0].data, b"Topic: alpha\n");
+
+        // Topic + conflict marker retains the full blob.
+        assert_eq!(scan.matches[1].index, 2);
+        assert_eq!(
+            scan.matches[1].flags,
+            TOPIC_BLOB_TOPIC_HEADER | TOPIC_BLOB_CONFLICT_MARKER
+        );
+        assert!(scan.matches[1].data.windows(7).any(|w| w == b"<<<<<<<"));
+
+        // Invalid UTF-8 blob is flagged.
+        assert_eq!(scan.matches[2].index, 3);
+        assert_eq!(scan.matches[2].flags, TOPIC_BLOB_INVALID_UTF8);
     }
 }
