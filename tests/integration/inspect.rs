@@ -1125,3 +1125,315 @@ fn remove_worktree_nested_repo_scan_skips_symlink_dirs_and_fails_closed_on_unrea
         }
     }
 }
+
+#[test]
+fn status_and_index_audit_broad_pathspec_threshold_preserves_scoping_and_handles_unreadable_files()
+{
+    if skip_if_root(
+        "status_and_index_audit_broad_pathspec_threshold_preserves_scoping_and_handles_unreadable_files",
+    ) {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let mut perms = PermissionsGuard::new();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    run_git(&repo_dir, &["config", "core.trustctime", "false"]);
+
+    let mut initial_files: Vec<(String, String)> = Vec::new();
+    initial_files.push((
+        ".gitignore".to_string(),
+        "*.ign\nignored-dir/\n".to_string(),
+    ));
+    // 25 root tickets + 25 archive/0000-0999 tickets + 15 archive/1000-1999 tickets
+    for i in 1..=25 {
+        initial_files.push((format!("TASKS-{i:03} Root.md"), format!("# Root {i}\n")));
+    }
+    for i in 1..=25 {
+        initial_files.push((
+            format!("archive/0000-0999/TASKS-{i:03} ArchA.md"),
+            format!("# ArchA {i}\n"),
+        ));
+    }
+    for i in 1..=15 {
+        initial_files.push((
+            format!("archive/1000-1999/TASKS-{i:03} ArchB.md"),
+            format!("# ArchB {i}\n"),
+        ));
+    }
+    // Special in-scope files and unrelated tracked files in root, same bucket,
+    // other bucket, and `storage/`.
+    initial_files.push(("[glob].md".to_string(), "glob-base\n".to_string()));
+    initial_files.push(("dir-was-file".to_string(), "was-a-file\n".to_string()));
+    initial_files.push(("locked-ancestor-file".to_string(), "locked\n".to_string()));
+    initial_files.push((
+        "unrelated-root.txt".to_string(),
+        "root-secret\n".to_string(),
+    ));
+    initial_files.push((
+        "archive/0000-0999/unrelated-in-bucket.txt".to_string(),
+        "bucket-secret\n".to_string(),
+    ));
+    initial_files.push((
+        "archive/2000-2999/unrelated-other-bucket.txt".to_string(),
+        "other-bucket-secret\n".to_string(),
+    ));
+    initial_files.push((
+        "storage/1/artifact.bin".to_string(),
+        "stored-artifact\n".to_string(),
+    ));
+    let commit_refs: Vec<(&str, &str)> = initial_files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    commit_files(&repo_dir, &commit_refs, "init-large-set");
+
+    // Unrelated chmod 000 tracked files across every region of the worktree,
+    // plus an unreadable tracked regular file that appears as a path ancestor
+    // of a requested literal path (`locked-ancestor-file/child.md`).
+    let locked_ancestor_file = repo_dir.join("locked-ancestor-file");
+    let unrelated_root = repo_dir.join("unrelated-root.txt");
+    let unrelated_same_bucket = repo_dir.join("archive/0000-0999/unrelated-in-bucket.txt");
+    let unrelated_other_bucket = repo_dir.join("archive/2000-2999/unrelated-other-bucket.txt");
+    let storage_artifact = repo_dir.join("storage/1/artifact.bin");
+    for path in [
+        &locked_ancestor_file,
+        &unrelated_root,
+        &unrelated_same_bucket,
+        &unrelated_other_bucket,
+        &storage_artifact,
+    ] {
+        perms.set_mode(path, 0o000, 0o644);
+    }
+
+    // Unrelated unreadable directories, FIFO `.gitignore` traps inside
+    // unreferenced directories, and a symlink to an external locked directory.
+    let storage_locked = repo_dir.join("storage/locked");
+    fs::create_dir_all(&storage_locked).unwrap();
+    fs::write(storage_locked.join("hidden"), "x\n").unwrap();
+    perms.set_mode(&storage_locked, 0o000, 0o755);
+
+    make_fifo(&repo_dir.join("storage/.gitignore"));
+    fs::write(repo_dir.join("storage/untracked.txt"), "u\n").unwrap();
+
+    let unref_bucket_locked = repo_dir.join("archive/2000-2999/locked");
+    fs::create_dir_all(&unref_bucket_locked).unwrap();
+    perms.set_mode(&unref_bucket_locked, 0o000, 0o755);
+
+    let unref_nested = repo_dir.join("archive/0000-0999/unreferenced-sub");
+    fs::create_dir_all(&unref_nested).unwrap();
+    make_fifo(&unref_nested.join(".gitignore"));
+    fs::write(unref_nested.join("untracked.txt"), "u\n").unwrap();
+
+    let outside_locked = tmp.path().join("outside-locked");
+    fs::create_dir(&outside_locked).unwrap();
+    perms.set_mode(&outside_locked, 0o000, 0o755);
+    symlink(&outside_locked, repo_dir.join("link-to-locked")).unwrap();
+
+    // Unrelated untracked chmod 000 file at root and in same bucket.
+    let unrelated_untracked_root = repo_dir.join("unrelated-untracked.txt");
+    fs::write(&unrelated_untracked_root, "u\n").unwrap();
+    perms.set_mode(&unrelated_untracked_root, 0o000, 0o644);
+
+    // In-scope changes across root and archive buckets.
+    fs::write(repo_dir.join("TASKS-001 Root.md"), "# Root 1 dirty\n").unwrap();
+    let unreadable_root_ticket = repo_dir.join("TASKS-002 Root.md");
+    perms.set_mode(&unreadable_root_ticket, 0o000, 0o644);
+    fs::write(repo_dir.join("[glob].md"), "glob-dirty\n").unwrap();
+    fs::write(repo_dir.join("TASKS-999 Untracked.md"), "# New\n").unwrap();
+    fs::write(repo_dir.join("TASKS-998.ign"), "# Ignored\n").unwrap();
+
+    // Tracked file replaced by a directory containing an in-scope child.
+    fs::remove_file(repo_dir.join("dir-was-file")).unwrap();
+    fs::create_dir(repo_dir.join("dir-was-file")).unwrap();
+    fs::write(repo_dir.join("dir-was-file/child.md"), "# Child\n").unwrap();
+
+    // Ignored directory containing an in-scope file.
+    fs::create_dir(repo_dir.join("ignored-dir")).unwrap();
+    fs::write(repo_dir.join("ignored-dir/item.md"), "# Ignored dir item\n").unwrap();
+
+    // Archived changes: staged mod, unstaged mod, unreadable tracked, untracked, ignored.
+    fs::write(
+        repo_dir.join("archive/0000-0999/TASKS-001 ArchA.md"),
+        "# ArchA 1 staged\n",
+    )
+    .unwrap();
+    run_git(&repo_dir, &["add", "archive/0000-0999/TASKS-001 ArchA.md"]);
+    let unreadable_arch_ticket = repo_dir.join("archive/0000-0999/TASKS-002 ArchA.md");
+    perms.set_mode(&unreadable_arch_ticket, 0o000, 0o644);
+    fs::write(
+        repo_dir.join("archive/1000-1999/TASKS-001 ArchB.md"),
+        "# ArchB 1 dirty\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.join("archive/1000-1999/TASKS-999 NewArchB.md"),
+        "# New ArchB\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.join("archive/1000-1999/TASKS-998.ign"),
+        "# Ignored ArchB\n",
+    )
+    .unwrap();
+
+    let opened = open_default(&repo_dir);
+
+    // 1. Mixed root + archive/<bucket>/ selection (>32 entries) with storage/ exclusion.
+    let mut mixed_owned: Vec<String> = (1..=25).map(|i| format!("TASKS-{i:03} Root.md")).collect();
+    mixed_owned.extend((1..=10).map(|i| format!("archive/0000-0999/TASKS-{i:03} ArchA.md")));
+    mixed_owned.extend((1..=10).map(|i| format!("archive/1000-1999/TASKS-{i:03} ArchB.md")));
+    mixed_owned.extend(
+        [
+            "[glob].md",
+            "TASKS-999 Untracked.md",
+            "TASKS-998.ign",
+            "dir-was-file/child.md",
+            "locked-ancestor-file/child.md",
+            "ignored-dir/item.md",
+            "archive/1000-1999/TASKS-999 NewArchB.md",
+            "archive/1000-1999/TASKS-998.ign",
+            "nonexistent-ticket.md",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    assert!(mixed_owned.len() > 32);
+    let mixed_refs: Vec<&str> = mixed_owned.iter().map(String::as_str).collect();
+
+    let (mixed_with_ign, mixed_audit) =
+        status_and_index_audit(&opened, true, Some(&mixed_refs)).unwrap();
+    assert!(!mixed_audit.has_assume_valid);
+    let mixed_map: BTreeMap<_, _> = mixed_with_ign
+        .iter()
+        .map(|c| (c.path.as_str(), c.status))
+        .collect();
+    assert_eq!(mixed_map.len(), 12, "got: {mixed_with_ign:?}");
+    assert_ne!(mixed_map["TASKS-001 Root.md"] & STATUS_WT_MODIFIED, 0);
+    assert_ne!(mixed_map["TASKS-002 Root.md"] & STATUS_WT_UNREADABLE, 0);
+    assert_ne!(mixed_map["[glob].md"] & STATUS_WT_MODIFIED, 0);
+    assert_ne!(mixed_map["TASKS-999 Untracked.md"] & STATUS_WT_NEW, 0);
+    assert_ne!(mixed_map["TASKS-998.ign"] & STATUS_IGNORED, 0);
+    assert_ne!(mixed_map["dir-was-file/child.md"] & STATUS_WT_NEW, 0);
+    assert_ne!(mixed_map["ignored-dir/item.md"] & STATUS_IGNORED, 0);
+    assert_ne!(
+        mixed_map["archive/0000-0999/TASKS-001 ArchA.md"] & STATUS_INDEX_MODIFIED,
+        0
+    );
+    assert_ne!(
+        mixed_map["archive/0000-0999/TASKS-002 ArchA.md"] & STATUS_WT_UNREADABLE,
+        0
+    );
+    assert_ne!(
+        mixed_map["archive/1000-1999/TASKS-001 ArchB.md"] & STATUS_WT_MODIFIED,
+        0
+    );
+    assert_ne!(
+        mixed_map["archive/1000-1999/TASKS-999 NewArchB.md"] & STATUS_WT_NEW,
+        0
+    );
+    assert_ne!(
+        mixed_map["archive/1000-1999/TASKS-998.ign"] & STATUS_IGNORED,
+        0
+    );
+
+    let (mixed_no_ign, _) = status_and_index_audit(&opened, false, Some(&mixed_refs)).unwrap();
+    assert_eq!(mixed_no_ign.len(), 9, "got: {mixed_no_ign:?}");
+    assert!(!mixed_no_ign.iter().any(|c| c.path.ends_with(".ign")));
+    assert!(!mixed_no_ign.iter().any(|c| c.path == "ignored-dir/item.md"));
+
+    // 2. Subdirectory-only selection (>32 entries strictly under `archive/<bucket>/`)
+    //    exercising parent-directory collapse.
+    let mut sub_owned: Vec<String> = (1..=25)
+        .map(|i| format!("archive/0000-0999/TASKS-{i:03} ArchA.md"))
+        .collect();
+    sub_owned.extend((1..=15).map(|i| format!("archive/1000-1999/TASKS-{i:03} ArchB.md")));
+    sub_owned.push("archive/1000-1999/TASKS-999 NewArchB.md".to_string());
+    sub_owned.push("archive/1000-1999/TASKS-998.ign".to_string());
+    assert!(sub_owned.len() > 32);
+    let sub_refs: Vec<&str> = sub_owned.iter().map(String::as_str).collect();
+
+    let (sub_changes, _) = status_and_index_audit(&opened, true, Some(&sub_refs)).unwrap();
+    let sub_map: BTreeMap<_, _> = sub_changes
+        .iter()
+        .map(|c| (c.path.as_str(), c.status))
+        .collect();
+    assert_eq!(sub_map.len(), 5, "got: {sub_changes:?}");
+    assert_ne!(
+        sub_map["archive/0000-0999/TASKS-001 ArchA.md"] & STATUS_INDEX_MODIFIED,
+        0
+    );
+    assert_ne!(
+        sub_map["archive/0000-0999/TASKS-002 ArchA.md"] & STATUS_WT_UNREADABLE,
+        0
+    );
+    assert_ne!(
+        sub_map["archive/1000-1999/TASKS-001 ArchB.md"] & STATUS_WT_MODIFIED,
+        0
+    );
+    assert_ne!(
+        sub_map["archive/1000-1999/TASKS-999 NewArchB.md"] & STATUS_WT_NEW,
+        0
+    );
+    assert_ne!(
+        sub_map["archive/1000-1999/TASKS-998.ign"] & STATUS_IGNORED,
+        0
+    );
+
+    // 3. Fail-closed directory readability check still rejects unreadable ancestor
+    //    directories of requested paths when >32 paths are supplied.
+    let locked_bucket = repo_dir.join("archive/1000-1999");
+    perms.set_mode(&locked_bucket, 0o000, 0o755);
+    let err = status_and_index_audit(&opened, true, Some(&sub_refs)).unwrap_err();
+    perms.restore_now(&locked_bucket);
+    assert!(
+        err.contains("inspect worktree directories"),
+        "expected fail-closed dir check error, got: {err}"
+    );
+
+    // 4. Directory prefix + >32 root paths (matching `TaskStore::working_topics` shape):
+    //    selecting `archive/1000-1999` as a directory plus 35 root entries still
+    //    discovers nested changes under `archive/1000-1999` while excluding `storage/`.
+    let mut topics_owned: Vec<String> = (1..=25).map(|i| format!("TASKS-{i:03} Root.md")).collect();
+    topics_owned.extend((26..=36).map(|i| format!("TASKS-{i:03} Missing.md")));
+    topics_owned.push("archive/1000-1999".to_string());
+    assert!(topics_owned.len() > 32);
+    let topics_refs: Vec<&str> = topics_owned.iter().map(String::as_str).collect();
+    let (topics_changes, _) = status_and_index_audit(&opened, true, Some(&topics_refs)).unwrap();
+    let topics_map: BTreeMap<_, _> = topics_changes
+        .iter()
+        .map(|c| (c.path.as_str(), c.status))
+        .collect();
+    assert_eq!(topics_map.len(), 5, "got: {topics_changes:?}");
+    assert_ne!(topics_map["TASKS-001 Root.md"] & STATUS_WT_MODIFIED, 0);
+    assert_ne!(topics_map["TASKS-002 Root.md"] & STATUS_WT_UNREADABLE, 0);
+    assert_ne!(
+        topics_map["archive/1000-1999/TASKS-001 ArchB.md"] & STATUS_WT_MODIFIED,
+        0
+    );
+    assert_ne!(
+        topics_map["archive/1000-1999/TASKS-999 NewArchB.md"] & STATUS_WT_NEW,
+        0
+    );
+    assert_ne!(
+        topics_map["archive/1000-1999/TASKS-998.ign"] & STATUS_IGNORED,
+        0
+    );
+
+    // Cleanup permissions and FIFOs so TempDir removes cleanly.
+    for path in [
+        &locked_ancestor_file,
+        &unrelated_root,
+        &unrelated_same_bucket,
+        &unrelated_other_bucket,
+        &storage_artifact,
+        &storage_locked,
+        &unref_bucket_locked,
+        &outside_locked,
+        &unrelated_untracked_root,
+        &unreadable_root_ticket,
+        &unreadable_arch_ticket,
+    ] {
+        perms.restore_now(path);
+    }
+}

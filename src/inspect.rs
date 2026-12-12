@@ -6,6 +6,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use gix::bstr::{BString, ByteSlice};
 use gix::dir::walk::EmissionMode;
@@ -724,6 +725,8 @@ impl<F: gix::objs::Find> ReadableDirWalk<'_, F> {
     }
 }
 
+const BROAD_PATHSPEC_THRESHOLD: usize = 32;
+
 struct LiteralPathMatcher<'a> {
     exact: HashSet<&'a str>,
 }
@@ -747,6 +750,243 @@ impl<'a> LiteralPathMatcher<'a> {
 
     fn matches(&self, path: &str) -> bool {
         self.exact.contains(path) || self.has_strict_ancestor(path)
+    }
+}
+
+fn collect_ancestor_dirs<'a>(
+    paths: &[&'a str],
+    ignore_case: bool,
+) -> (HashSet<&'a str>, HashSet<Vec<u8>>) {
+    let mut exact = HashSet::new();
+    let mut ci = HashSet::new();
+    for &p in paths {
+        let bytes = p.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'/' {
+                let anc = &p[..i];
+                if exact.insert(anc) && ignore_case {
+                    ci.insert(anc.as_bytes().to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    (exact, ci)
+}
+
+fn unreferenced_top_level_dir_excludes(
+    workdir: &Path,
+    paths: &[&str],
+    ignore_case: bool,
+) -> Result<Vec<BString>, String> {
+    let mut referenced_top: HashSet<&[u8]> = HashSet::new();
+    let mut referenced_top_ci: HashSet<Vec<u8>> = HashSet::new();
+    for &p in paths {
+        let top = p.split('/').next().unwrap_or(p).as_bytes();
+        if referenced_top.insert(top) && ignore_case {
+            referenced_top_ci.insert(top.to_ascii_lowercase());
+        }
+    }
+
+    let root_fd = open_dir_checked(workdir, false)?;
+    let mut names = sys::read_dir_entry_names(&root_fd)
+        .map_err(|e| format!("inspect worktree directories: {}: {e}", workdir.display()))?;
+    names.sort();
+
+    let mut excludes = Vec::new();
+    for c_name in names {
+        let bytes = c_name.as_bytes();
+        if bytes.eq_ignore_ascii_case(b".git") {
+            continue;
+        }
+        let is_referenced = referenced_top.contains(bytes)
+            || (ignore_case && referenced_top_ci.contains(&bytes.to_ascii_lowercase()));
+        if is_referenced {
+            continue;
+        }
+        let Some(kind) = sys::fstatat_nofollow(&root_fd, &c_name).map_err(|e| {
+            let full = workdir.join(OsStr::from_bytes(bytes));
+            format!("inspect worktree directories: {}: {e}", full.display())
+        })?
+        else {
+            continue;
+        };
+        if kind == EntryKind::Dir {
+            let mut pat = BString::from(":(top,exclude,literal)");
+            pat.extend_from_slice(bytes);
+            excludes.push(pat);
+        }
+    }
+    Ok(excludes)
+}
+
+/// Build an O(1)-sized `gix` pathspec list for large `literal_paths` sets so
+/// `gix-pathspec::Search` avoids O(N^2) linear pattern scanning across all entries.
+fn build_broad_pathspecs(
+    workdir: &Path,
+    paths: &[&str],
+    ignore_case: bool,
+) -> Result<Vec<BString>, String> {
+    let has_root_path = paths.iter().any(|p| !p.contains('/'));
+    if !has_root_path {
+        let mut parents: Vec<&str> = paths
+            .iter()
+            .filter_map(|p| p.rsplit_once('/').map(|(parent, _)| parent))
+            .collect();
+        parents.sort_unstable();
+        parents.dedup();
+        let parent_matcher = LiteralPathMatcher::new(&parents);
+        let minimal: Vec<&str> = parents
+            .iter()
+            .copied()
+            .filter(|d| !parent_matcher.has_strict_ancestor(d))
+            .collect();
+        if minimal.len() <= BROAD_PATHSPEC_THRESHOLD {
+            return Ok(minimal
+                .into_iter()
+                .map(|d| BString::from(format!(":(top,literal){d}")))
+                .collect());
+        }
+
+        let mut top_dirs: Vec<&str> = minimal
+            .iter()
+            .map(|d| d.split('/').next().unwrap_or(d))
+            .collect();
+        top_dirs.sort_unstable();
+        top_dirs.dedup();
+        if top_dirs.len() <= BROAD_PATHSPEC_THRESHOLD {
+            return Ok(top_dirs
+                .into_iter()
+                .map(|d| BString::from(format!(":(top,literal){d}")))
+                .collect());
+        }
+    }
+
+    let excludes = unreferenced_top_level_dir_excludes(workdir, paths, ignore_case)?;
+    if excludes.len() <= BROAD_PATHSPEC_THRESHOLD {
+        Ok(excludes)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+struct ScopedDirwalkDelegate<'a> {
+    matcher: &'a LiteralPathMatcher<'a>,
+    ancestor_dirs: &'a HashSet<&'a str>,
+    ancestor_dirs_ci: &'a HashSet<Vec<u8>>,
+    ignore_case: bool,
+    include_ignored: bool,
+    entries: Vec<gix::dir::Entry>,
+}
+
+impl gix::dir::walk::Delegate for ScopedDirwalkDelegate<'_> {
+    fn emit(
+        &mut self,
+        entry: gix::dir::EntryRef<'_>,
+        _collapsed_directory_status: Option<gix::dir::entry::Status>,
+    ) -> gix::dir::walk::Action {
+        if entry.disk_kind != Some(gix::dir::entry::Kind::Untrackable) {
+            let path = entry.rela_path.to_str_lossy();
+            if self.matcher.matches(path.as_ref()) {
+                self.entries.push(entry.to_owned());
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+
+    fn can_recurse(
+        &mut self,
+        entry: gix::dir::EntryRef<'_>,
+        for_deletion: Option<gix::dir::walk::ForDeletionMode>,
+        worktree_root_is_repository: bool,
+    ) -> bool {
+        if entry.rela_path.is_empty() {
+            return entry.status.can_recurse(
+                entry.disk_kind,
+                entry.pathspec_match,
+                for_deletion,
+                worktree_root_is_repository,
+            );
+        }
+        if entry.pathspec_match == Some(gix::dir::entry::PathspecMatch::Excluded) {
+            return false;
+        }
+        let is_recursable = entry.disk_kind.is_some_and(|ft| {
+            if worktree_root_is_repository {
+                ft.is_dir()
+            } else {
+                ft == gix::dir::entry::Kind::Directory
+            }
+        });
+        if !is_recursable {
+            return false;
+        }
+        let path = entry.rela_path.to_str_lossy();
+        let in_scope = self.matcher.matches(path.as_ref())
+            || self.ancestor_dirs.contains(path.as_ref())
+            || (self.ignore_case
+                && !self.ancestor_dirs_ci.is_empty()
+                && self
+                    .ancestor_dirs_ci
+                    .contains(&entry.rela_path.as_bytes().to_ascii_lowercase()));
+        if !in_scope {
+            return false;
+        }
+        match entry.status {
+            gix::dir::entry::Status::Pruned => false,
+            gix::dir::entry::Status::Ignored(_) => self.include_ignored,
+            gix::dir::entry::Status::Untracked | gix::dir::entry::Status::Tracked => true,
+        }
+    }
+}
+
+fn record_dirwalk_entry(
+    entry: &gix::dir::Entry,
+    workdir: &Path,
+    include_ignored: bool,
+    matcher: Option<&LiteralPathMatcher<'_>>,
+    by_path: &mut BTreeMap<String, u32>,
+) {
+    use gix::dir::entry::Status as DirStatus;
+    let mut bit = match entry.status {
+        DirStatus::Untracked => STATUS_WT_NEW,
+        DirStatus::Ignored(_) => {
+            if include_ignored {
+                STATUS_IGNORED
+            } else {
+                0
+            }
+        }
+        DirStatus::Tracked | DirStatus::Pruned => 0,
+    };
+    if bit == 0 {
+        return;
+    }
+    let rela_lossy = entry.rela_path.to_str_lossy();
+    let mut is_dir = matches!(
+        entry.disk_kind,
+        Some(gix::dir::entry::Kind::Directory | gix::dir::entry::Kind::Repository)
+    );
+    if let Ok(rel) = gix::path::from_bstr(entry.rela_path.as_bstr()) {
+        let full = workdir.join(rel.as_ref());
+        if !is_dir && entry.disk_kind.is_none() {
+            if let Ok(meta) = fs::symlink_metadata(&full) {
+                is_dir = meta.file_type().is_dir();
+            }
+        }
+        if !is_dir && matcher.is_none_or(|m| m.matches(rela_lossy.as_ref())) {
+            if let Err(SafeFsError::Io(e)) = open_regular_file(&full, true) {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    bit |= STATUS_WT_UNREADABLE;
+                }
+            }
+        }
+    }
+    let mut path = rela_lossy.into_owned();
+    if is_dir && !path.ends_with('/') {
+        path.push('/');
+    }
+    if matcher.is_none_or(|m| m.matches(&path)) {
+        *by_path.entry(path).or_default() |= bit;
     }
 }
 
@@ -967,6 +1207,17 @@ pub fn status_and_index_audit(
         }
         None => true,
     };
+    let ignore_case = match opened
+        .effective_records
+        .iter()
+        .rev()
+        .find(|rec| rec.key == "core.ignorecase")
+    {
+        Some(rec) => {
+            parse_git_bool(rec.value.as_deref()).map_err(|e| format!("core.ignorecase: {e}"))?
+        }
+        None => false,
+    };
 
     // Detect unreadable tracked regular files (and tracked symlinks materialized
     // as regular files when `core.symlinks=false`) in scope so we emit
@@ -1050,21 +1301,103 @@ pub fn status_and_index_audit(
         })
         .index_worktree_rewrites(None);
 
-    if !unreadable_indices.is_empty() {
+    let broad_paths = literal_paths.filter(|paths| paths.len() > BROAD_PATHSPEC_THRESHOLD);
+    let patterns: Vec<BString> = match (literal_paths, broad_paths) {
+        (_, Some(paths)) => build_broad_pathspecs(workdir, paths, ignore_case)?,
+        (Some(paths), None) => paths
+            .iter()
+            .map(|p| BString::from(format!(":(literal){p}")))
+            .collect(),
+        (None, _) => Vec::new(),
+    };
+
+    if let Some(paths) = broad_paths {
+        let m = matcher.as_ref().expect("matcher present for literal_paths");
+        let (ancestor_dirs, ancestor_dirs_ci) = collect_ancestor_dirs(paths, ignore_case);
+
+        // In broad-pathspec mode, mark tracked entries outside `literal_paths`
+        // as `ASSUME_VALID` in our in-memory index copy so unrelated `chmod 000`
+        // files within the broader scan scope do not abort `gix-status`, while
+        // preserving directory traversal if an ancestor file was replaced by a
+        // directory on disk.
+        let mut out_of_scope_indices: Vec<usize> = Vec::new();
+        let mut scratch_by_path: BTreeMap<String, u32> = BTreeMap::new();
+        for idx in 0..index.entries().len() {
+            let raw_path = index.entry(idx).path(&index);
+            let path_lossy = raw_path.to_str_lossy();
+            if m.matches(path_lossy.as_ref()) {
+                continue;
+            }
+            let is_ancestor = ancestor_dirs.contains(path_lossy.as_ref())
+                || (ignore_case
+                    && !ancestor_dirs_ci.is_empty()
+                    && ancestor_dirs_ci.contains(&raw_path.as_bytes().to_ascii_lowercase()));
+            if is_ancestor {
+                inspect_tracked_entry_readability(
+                    &index,
+                    idx,
+                    workdir,
+                    euid,
+                    symlinks,
+                    &mut scratch_by_path,
+                    &mut out_of_scope_indices,
+                )?;
+            } else {
+                out_of_scope_indices.push(idx);
+            }
+        }
+
+        if !unreadable_indices.is_empty() || !out_of_scope_indices.is_empty() {
+            let entries = index.entries_mut();
+            for idx in unreadable_indices.drain(..) {
+                entries[idx].flags |= Flags::ASSUME_VALID;
+            }
+            for idx in out_of_scope_indices {
+                entries[idx].flags |= Flags::ASSUME_VALID;
+            }
+        }
+
+        // Run the directory walk with a strictly scoped delegate so `gix-dir`
+        // never recurses into unreferenced directories (e.g. `storage/` or
+        // sibling subdirectories under a collapsed parent).
+        let mut custom_dirwalk_opts = None;
+        platform = platform.index_worktree_options_mut(|opts| {
+            custom_dirwalk_opts = opts.dirwalk_options.take();
+        });
+        if let Some(dirwalk_opts) = custom_dirwalk_opts {
+            let dirwalk_opts = dirwalk_opts.empty_patterns_match_prefix(false);
+            let should_interrupt = AtomicBool::new(false);
+            let mut delegate = ScopedDirwalkDelegate {
+                matcher: m,
+                ancestor_dirs: &ancestor_dirs,
+                ancestor_dirs_ci: &ancestor_dirs_ci,
+                ignore_case,
+                include_ignored,
+                entries: Vec::new(),
+            };
+            opened
+                .repo
+                .dirwalk(
+                    &index,
+                    &patterns,
+                    &should_interrupt,
+                    dirwalk_opts,
+                    &mut delegate,
+                )
+                .map_err(|e| format!("run status dirwalk: {e}"))?;
+            for entry in &delegate.entries {
+                record_dirwalk_entry(entry, workdir, include_ignored, Some(m), &mut by_path);
+            }
+        }
+
+        platform = platform.index(gix::worktree::IndexPersistedOrInMemory::InMemory(index));
+    } else if !unreadable_indices.is_empty() {
         let entries = index.entries_mut();
         for idx in unreadable_indices {
             entries[idx].flags |= Flags::ASSUME_VALID;
         }
         platform = platform.index(gix::worktree::IndexPersistedOrInMemory::InMemory(index));
     }
-
-    let patterns: Vec<BString> = match literal_paths {
-        Some(paths) => paths
-            .iter()
-            .map(|p| BString::from(format!(":(literal){p}")))
-            .collect(),
-        None => Vec::new(),
-    };
 
     let iter = platform
         .into_iter(patterns)
@@ -1133,47 +1466,13 @@ pub fn status_and_index_audit(
                     }
                 }
                 IwItem::DirectoryContents { entry, .. } => {
-                    use gix::dir::entry::Status as DirStatus;
-                    let mut bit = match entry.status {
-                        DirStatus::Untracked => STATUS_WT_NEW,
-                        DirStatus::Ignored(_) => {
-                            if include_ignored {
-                                STATUS_IGNORED
-                            } else {
-                                0
-                            }
-                        }
-                        DirStatus::Tracked | DirStatus::Pruned => 0,
-                    };
-                    if bit != 0 {
-                        let mut is_dir = matches!(
-                            entry.disk_kind,
-                            Some(
-                                gix::dir::entry::Kind::Directory
-                                    | gix::dir::entry::Kind::Repository
-                            )
-                        );
-                        if let Ok(rel) = gix::path::from_bstr(entry.rela_path.as_bstr()) {
-                            let full = workdir.join(rel.as_ref());
-                            if !is_dir && entry.disk_kind.is_none() {
-                                if let Ok(meta) = fs::symlink_metadata(&full) {
-                                    is_dir = meta.file_type().is_dir();
-                                }
-                            }
-                            if !is_dir {
-                                if let Err(SafeFsError::Io(e)) = open_regular_file(&full, true) {
-                                    if e.kind() == std::io::ErrorKind::PermissionDenied {
-                                        bit |= STATUS_WT_UNREADABLE;
-                                    }
-                                }
-                            }
-                        }
-                        let mut path = entry.rela_path.to_str_lossy().into_owned();
-                        if is_dir && !path.ends_with('/') {
-                            path.push('/');
-                        }
-                        *by_path.entry(path).or_default() |= bit;
-                    }
+                    record_dirwalk_entry(
+                        &entry,
+                        workdir,
+                        include_ignored,
+                        matcher.as_ref(),
+                        &mut by_path,
+                    );
                 }
                 IwItem::Rewrite { dirwalk_entry, .. } => {
                     *by_path
@@ -2045,5 +2344,104 @@ mod tests {
             err.contains("nested Git repository at"),
             "expected nested Git repository error via anchored FD, got: {err}"
         );
+    }
+
+    #[test]
+    fn build_broad_pathspecs_collapses_parents_and_top_level_dirs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        fs::create_dir(&root).unwrap();
+
+        // 1. Subdirectory-only paths collapse to minimal deduplicated parent dirs,
+        //    pruning descendants even when sibling names contain '-' (< '/').
+        let mut owned: Vec<String> = (0..40)
+            .map(|i| format!("archive/0000-0999/TASKS-{i}.md"))
+            .collect();
+        owned.push("archive/top.md".to_string());
+        owned.push("archive-other/TASKS-99.md".to_string());
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let patterns = build_broad_pathspecs(&root, &refs, false).unwrap();
+        assert_eq!(
+            patterns,
+            vec![
+                BString::from(":(top,literal)archive"),
+                BString::from(":(top,literal)archive-other"),
+            ]
+        );
+
+        // 2. Two archive buckets collapse to exactly those two parent dirs.
+        let bucket_owned: Vec<String> = (0..20)
+            .map(|i| format!("archive/0000-0999/TASKS-{i}.md"))
+            .chain((20..40).map(|i| format!("archive/1000-1999/TASKS-{i}.md")))
+            .collect();
+        let bucket_refs: Vec<&str> = bucket_owned.iter().map(String::as_str).collect();
+        let bucket_patterns = build_broad_pathspecs(&root, &bucket_refs, false).unwrap();
+        assert_eq!(
+            bucket_patterns,
+            vec![
+                BString::from(":(top,literal)archive/0000-0999"),
+                BString::from(":(top,literal)archive/1000-1999"),
+            ]
+        );
+
+        // 3. >32 distinct buckets under `archive/` collapse to `:(top,literal)archive`.
+        let many_buckets: Vec<String> = (0..40)
+            .map(|i| format!("archive/b{i:02}/TASKS-{i}.md"))
+            .collect();
+        let many_refs: Vec<&str> = many_buckets.iter().map(String::as_str).collect();
+        let many_patterns = build_broad_pathspecs(&root, &many_refs, false).unwrap();
+        assert_eq!(many_patterns, vec![BString::from(":(top,literal)archive")]);
+    }
+
+    #[test]
+    fn build_broad_pathspecs_excludes_unreferenced_top_level_dirs_without_following_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("archive/0000-0999")).unwrap();
+        fs::create_dir_all(root.join("storage")).unwrap();
+        fs::create_dir_all(root.join("extra")).unwrap();
+        fs::write(root.join("root-file.txt"), "hello\n").unwrap();
+
+        let outside_locked = tmp.path().join("outside-locked");
+        fs::create_dir(&outside_locked).unwrap();
+        if !crate::test_common::is_root() {
+            fs::set_permissions(&outside_locked, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        symlink(&outside_locked, root.join("link-dir")).unwrap();
+
+        let mut owned: Vec<String> = (0..35).map(|i| format!("TASKS-{i}.md")).collect();
+        owned.push("archive/0000-0999/TASKS-100.md".to_string());
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+
+        let patterns = build_broad_pathspecs(&root, &refs, false).unwrap();
+        assert_eq!(
+            patterns,
+            vec![
+                BString::from(":(top,exclude,literal)extra"),
+                BString::from(":(top,exclude,literal)storage"),
+            ]
+        );
+
+        // On case-insensitive repos, a top-level dir matching a referenced prefix
+        // case-insensitively must not be excluded.
+        let icase_refs: Vec<&str> = (0..35)
+            .map(|_| "TASKS-0.md")
+            .chain(std::iter::once("STORAGE/item.bin"))
+            .collect();
+        let icase_patterns = build_broad_pathspecs(&root, &icase_refs, true).unwrap();
+        assert_eq!(
+            icase_patterns,
+            vec![
+                BString::from(":(top,exclude,literal)archive"),
+                BString::from(":(top,exclude,literal)extra"),
+            ]
+        );
+
+        if !crate::test_common::is_root() {
+            fs::set_permissions(&outside_locked, fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 }
