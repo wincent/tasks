@@ -1,6 +1,6 @@
 # TASKS-502: Route run_piped_stdin_interactive through prepare_exec and spawn_direct_execve
 
-Status: active
+Status: merged
 
 ## Description
 
