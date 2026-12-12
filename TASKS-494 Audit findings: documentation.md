@@ -1,6 +1,6 @@
 # TASKS-494: Audit findings: documentation
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -35,3 +35,11 @@ Status: open
 - All config keys, defaults, and environment variables match `src/config.rs` and `src/store/task.rs`.
 - All `bin/` scripts and CI/release workflows match `CONTRIBUTING.md` and `AGENTS.md`.
 - All ADRs (`docs/adrs/0001` through `0015` and `docs/adrs/superseded/`) have zero factual drift on invariants, file paths, symbols, `cargo tree` dependency counts (117 third-party / 52 `gix` / 110 non-proc-macro), `unsafe`/`libc` boundaries, and ADR-0015 module size baselines.
+
+## Closed (2026-12-12T10:56:17Z)
+
+Split all findings into a focused implementation task:
+
+- `TASKS-515`: Fix terminal.status phrasing in configuration docs and normalize tasks list usage synopsis (Findings 1 and 2)
+
+Rejected/deferred: None.
