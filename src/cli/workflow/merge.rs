@@ -603,6 +603,51 @@ fn build_merge_commit(
     merge_res
 }
 
+enum Phase2PrepareOutcome<T> {
+    Prepared(T),
+    RetryDest,
+}
+
+fn prepare_phase2_ref_transaction<T>(
+    dest_ref: &str,
+    pinned_metadata_head: &mut gix::ObjectId,
+    mut prepare_tx: impl FnMut(gix::ObjectId) -> Result<T, RefTxError>,
+    mut verify_unchanged: impl FnMut(gix::ObjectId, String) -> Result<gix::ObjectId, PublishMergeError>,
+    mut wait_for_store_ref_lock: impl FnMut() -> bool,
+) -> Result<Phase2PrepareOutcome<T>, PublishMergeError> {
+    let mut meta_attempt = 0usize;
+    loop {
+        match prepare_tx(*pinned_metadata_head) {
+            Ok(tx) => return Ok(Phase2PrepareOutcome::Prepared(tx)),
+            Err(RefTxError::Changed { ref name, .. }) if name == dest_ref => {
+                return Ok(Phase2PrepareOutcome::RetryDest);
+            }
+            Err(ref tx_err @ RefTxError::Changed { ref name, .. }) if name == STORE_BRANCH => {
+                if meta_attempt >= MAX_METADATA_RETRIES {
+                    return Err(PublishMergeError::StaleMetadata(tx_err.to_string()));
+                }
+                meta_attempt += 1;
+                let next_head = verify_unchanged(*pinned_metadata_head, tx_err.to_string())?;
+                if next_head == *pinned_metadata_head {
+                    return Err(PublishMergeError::StaleMetadata(tx_err.to_string()));
+                }
+                *pinned_metadata_head = next_head;
+            }
+            Err(ref tx_err @ RefTxError::Locked { ref name, .. }) if name == STORE_BRANCH => {
+                // An external Git process not coordinating on `metadata_lock_path`
+                // may transiently hold `refs/heads/tasks.lock`. Retry briefly
+                // before failing so transient external updates settle cleanly.
+                if !wait_for_store_ref_lock() {
+                    return Err(PublishMergeError::Other(tx_err.to_string()));
+                }
+            }
+            Err(tx_err) => {
+                return Err(PublishMergeError::Other(tx_err.to_string()));
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish_merge(
     opened: &OpenedRepository,
@@ -811,91 +856,70 @@ fn publish_merge(
 
         // Pin pre-hook `metadata_head` directly in `RefTransaction::prepare`
         // without re-snapshotting `refs/heads/tasks` after hooks (ADR-0009).
-        let mut tx_opt = None;
-        let mut retry_dest = false;
-        let mut meta_attempt = 0usize;
         let lock_deadline = Instant::now() + STORE_REF_LOCK_RETRY_TIMEOUT;
-        loop {
-            let mut expected = BTreeMap::new();
-            expected.insert(dest_ref.clone(), Some(dest_tip));
-            expected.insert(source_branch.to_owned(), Some(source_tip));
-            expected.insert(STORE_BRANCH.to_string(), Some(pinned_metadata_head));
-            match RefTransaction::prepare(
-                opened,
-                Some(&dest_ref),
-                Some(merged),
-                &expected,
-                Some(sigs.committer.clone()),
-                "task merge",
-            ) {
-                Ok(tx) => {
-                    tx_opt = Some(tx);
-                    break;
+        let prepare_res = prepare_phase2_ref_transaction(
+            &dest_ref,
+            &mut pinned_metadata_head,
+            |meta_head| {
+                let mut expected = BTreeMap::new();
+                expected.insert(dest_ref.clone(), Some(dest_tip));
+                expected.insert(source_branch.to_owned(), Some(source_tip));
+                expected.insert(STORE_BRANCH.to_string(), Some(meta_head));
+                RefTransaction::prepare(
+                    opened,
+                    Some(&dest_ref),
+                    Some(merged),
+                    &expected,
+                    Some(sigs.committer.clone()),
+                    "task merge",
+                )
+            },
+            |cur_head, err_msg| {
+                verify_metadata_still_unchanged(
+                    opened,
+                    &store.config.prefix,
+                    task.number,
+                    cur_head,
+                    metadata_fingerprint,
+                    err_msg,
+                )
+            },
+            || {
+                if Instant::now() >= lock_deadline {
+                    return false;
                 }
-                Err(RefTxError::Changed { ref name, .. }) if name == &dest_ref => {
-                    retry_dest = true;
-                    break;
+                std::thread::sleep(STORE_REF_LOCK_RETRY_INTERVAL);
+                true
+            },
+        );
+        store.head_id = pinned_metadata_head;
+        let tx = match prepare_res? {
+            Phase2PrepareOutcome::Prepared(tx) => tx,
+            Phase2PrepareOutcome::RetryDest => {
+                drop(metadata_lock);
+                drop(merge_lock);
+                if dest_attempt == MAX_DEST_RETRIES {
+                    return Err(PublishMergeError::Other(format!(
+                        "{topic} changed concurrently during merge; retry"
+                    )));
                 }
-                Err(ref tx_err @ RefTxError::Changed { ref name, .. }) if name == STORE_BRANCH => {
-                    if meta_attempt >= MAX_METADATA_RETRIES {
-                        return Err(PublishMergeError::StaleMetadata(tx_err.to_string()));
-                    }
-                    meta_attempt += 1;
-                    let next_head = verify_metadata_still_unchanged(
+                dest_tip = resolve_destination_tip(opened, topic, default_target)?;
+                if is_ancestor(opened, source_tip, dest_tip)? {
+                    let stale_msg =
+                        format!("reference {STORE_BRANCH} changed while merging {id}; retry");
+                    let _ = verify_metadata_still_unchanged(
                         opened,
                         &store.config.prefix,
                         task.number,
                         pinned_metadata_head,
                         metadata_fingerprint,
-                        tx_err.to_string(),
+                        stale_msg,
                     )?;
-                    if next_head == pinned_metadata_head {
-                        return Err(PublishMergeError::StaleMetadata(tx_err.to_string()));
-                    }
-                    pinned_metadata_head = next_head;
-                    store.head_id = next_head;
+                    return Ok(());
                 }
-                Err(ref tx_err @ RefTxError::Locked { ref name, .. }) if name == STORE_BRANCH => {
-                    // An external Git process not coordinating on `metadata_lock_path`
-                    // may transiently hold `refs/heads/tasks.lock`. Retry briefly
-                    // before failing so transient external updates settle cleanly.
-                    if Instant::now() >= lock_deadline {
-                        return Err(PublishMergeError::Other(tx_err.to_string()));
-                    }
-                    std::thread::sleep(STORE_REF_LOCK_RETRY_INTERVAL);
-                }
-                Err(tx_err) => {
-                    return Err(PublishMergeError::Other(tx_err.to_string()));
-                }
+                continue;
             }
-        }
-
-        if retry_dest {
-            drop(metadata_lock);
-            drop(merge_lock);
-            if dest_attempt == MAX_DEST_RETRIES {
-                return Err(PublishMergeError::Other(format!(
-                    "{topic} changed concurrently during merge; retry"
-                )));
-            }
-            dest_tip = resolve_destination_tip(opened, topic, default_target)?;
-            if is_ancestor(opened, source_tip, dest_tip)? {
-                let stale_msg =
-                    format!("reference {STORE_BRANCH} changed while merging {id}; retry");
-                let _ = verify_metadata_still_unchanged(
-                    opened,
-                    &store.config.prefix,
-                    task.number,
-                    pinned_metadata_head,
-                    metadata_fingerprint,
-                    stale_msg,
-                )?;
-                return Ok(());
-            }
-            continue;
-        }
-
-        let tx = tx_opt.expect("RefTransaction prepared on non-retry path");
+        };
 
         // Ensure hooks did not leave uncommitted edits on this ticket in `tasks/`.
         store
@@ -1409,4 +1433,181 @@ pub(super) fn merge_task_locked(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+
+    fn oid(byte: u8) -> gix::ObjectId {
+        gix::ObjectId::Sha1([byte; 20])
+    }
+
+    #[test]
+    fn phase2_prepare_retries_transient_store_ref_lock_and_catches_up_after_advance() {
+        let mut pinned = oid(1);
+        let advanced = oid(2);
+        let mut scripted: VecDeque<Result<&'static str, RefTxError>> = VecDeque::from([
+            Err(RefTxError::Locked {
+                name: STORE_BRANCH.to_string(),
+                detail: "busy 1".to_string(),
+            }),
+            Err(RefTxError::Locked {
+                name: STORE_BRANCH.to_string(),
+                detail: "busy 2".to_string(),
+            }),
+            Err(RefTxError::Changed {
+                name: STORE_BRANCH.to_string(),
+                expected: Some(oid(1)),
+                actual: advanced.to_string(),
+            }),
+            Ok("prepared-tx"),
+        ]);
+        let mut seen_heads = Vec::new();
+        let mut wait_calls = 0usize;
+        let mut verify_calls = 0usize;
+
+        let outcome = prepare_phase2_ref_transaction(
+            "refs/heads/main",
+            &mut pinned,
+            |head| {
+                seen_heads.push(head);
+                scripted.pop_front().expect("scripted prepare result")
+            },
+            |cur_head, _| {
+                verify_calls += 1;
+                assert_eq!(cur_head, oid(1));
+                Ok(advanced)
+            },
+            || {
+                wait_calls += 1;
+                true
+            },
+        );
+
+        assert!(matches!(
+            outcome,
+            Ok(Phase2PrepareOutcome::Prepared("prepared-tx"))
+        ));
+        assert_eq!(wait_calls, 2);
+        assert_eq!(verify_calls, 1);
+        assert_eq!(pinned, advanced);
+        assert_eq!(seen_heads, vec![oid(1), oid(1), oid(1), advanced]);
+    }
+
+    #[test]
+    fn phase2_prepare_fails_when_store_ref_lock_retry_budget_exhausted() {
+        let mut pinned = oid(1);
+        let mut attempts = 0usize;
+        let mut wait_calls = 0usize;
+
+        let res: Result<Phase2PrepareOutcome<()>, PublishMergeError> =
+            prepare_phase2_ref_transaction(
+                "refs/heads/main",
+                &mut pinned,
+                |_| {
+                    attempts += 1;
+                    Err(RefTxError::Locked {
+                        name: STORE_BRANCH.to_string(),
+                        detail: "still locked".to_string(),
+                    })
+                },
+                |_, _| panic!("verify_unchanged must not run for RefTxError::Locked"),
+                || {
+                    wait_calls += 1;
+                    wait_calls < 3
+                },
+            );
+
+        assert_eq!(attempts, 3);
+        assert_eq!(wait_calls, 3);
+        match res {
+            Err(PublishMergeError::Other(msg)) => {
+                assert!(
+                    msg.contains(STORE_BRANCH) && msg.contains("still locked"),
+                    "{msg}"
+                );
+            }
+            _ => panic!("expected PublishMergeError::Other on lock timeout"),
+        }
+    }
+
+    #[test]
+    fn phase2_prepare_does_not_retry_lock_on_non_store_ref() {
+        let mut pinned = oid(1);
+        let mut attempts = 0usize;
+        let mut wait_calls = 0usize;
+
+        let res: Result<Phase2PrepareOutcome<()>, PublishMergeError> =
+            prepare_phase2_ref_transaction(
+                "refs/heads/main",
+                &mut pinned,
+                |_| {
+                    attempts += 1;
+                    Err(RefTxError::Locked {
+                        name: "refs/heads/main".to_string(),
+                        detail: "dest locked".to_string(),
+                    })
+                },
+                |_, _| panic!("verify_unchanged must not run for dest lock"),
+                || {
+                    wait_calls += 1;
+                    true
+                },
+            );
+
+        assert_eq!(attempts, 1);
+        assert_eq!(wait_calls, 0);
+        match res {
+            Err(PublishMergeError::Other(msg)) => {
+                assert!(
+                    msg.contains("refs/heads/main") && msg.contains("dest locked"),
+                    "{msg}"
+                );
+            }
+            _ => panic!("expected PublishMergeError::Other for non-store ref lock"),
+        }
+    }
+
+    #[test]
+    fn phase2_prepare_fails_closed_after_lock_when_external_commit_modifies_task() {
+        let mut pinned = oid(1);
+        let mut scripted: VecDeque<Result<(), RefTxError>> = VecDeque::from([
+            Err(RefTxError::Locked {
+                name: STORE_BRANCH.to_string(),
+                detail: "external git commit".to_string(),
+            }),
+            Err(RefTxError::Changed {
+                name: STORE_BRANCH.to_string(),
+                expected: Some(oid(1)),
+                actual: oid(3).to_string(),
+            }),
+        ]);
+        let mut wait_calls = 0usize;
+
+        let res = prepare_phase2_ref_transaction(
+            "refs/heads/main",
+            &mut pinned,
+            |_| scripted.pop_front().expect("scripted prepare result"),
+            |_, err_msg| Err(PublishMergeError::StaleMetadata(err_msg)),
+            || {
+                wait_calls += 1;
+                true
+            },
+        );
+
+        assert_eq!(wait_calls, 1);
+        assert_eq!(pinned, oid(1));
+        match res {
+            Err(PublishMergeError::StaleMetadata(msg)) => {
+                assert!(
+                    msg.contains(STORE_BRANCH) && msg.contains("changed"),
+                    "{msg}"
+                );
+            }
+            _ => panic!("expected PublishMergeError::StaleMetadata on conflicting external commit"),
+        }
+    }
 }

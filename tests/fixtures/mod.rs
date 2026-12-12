@@ -1504,6 +1504,30 @@ pub fn init_tasks_repo(tmp: &TempDir, prefix: &str) -> (PathBuf, PathBuf) {
     init_tasks_repo_with(tmp, prefix, None, true)
 }
 
+/// Create branch `branch` at `base` and check it out in a linked worktree at
+/// `<canonical(tmp)>/<name>`, returning the worktree path.
+pub fn add_task_worktree(
+    repo: &Path,
+    tmp: &TempDir,
+    name: &str,
+    branch: &str,
+    base: &str,
+) -> PathBuf {
+    run_git(repo, &["branch", branch, base]);
+    let wt = fs::canonicalize(tmp.path()).unwrap().join(name);
+    run_git(repo, &["worktree", "add", wt.to_str().unwrap(), branch]);
+    wt
+}
+
+/// Write an executable Git hook script `name` into `hooks_dir`, creating
+/// `hooks_dir` if needed, and return its path.
+pub fn write_hook(hooks_dir: &Path, name: &str, body: &str) -> PathBuf {
+    fs::create_dir_all(hooks_dir).unwrap();
+    let p = hooks_dir.join(name);
+    write_executable(&p, body);
+    p
+}
+
 /// Parse all `PID: <pid>` lines emitted by background `tasks run` output.
 pub fn parse_bg_pids(stdout: &str) -> Vec<libc::pid_t> {
     stdout

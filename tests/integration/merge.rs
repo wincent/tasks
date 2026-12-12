@@ -1,20 +1,16 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::fixtures::{
-    BareRepoWorktreesLayout, ChildGuard, TASKS_BIN, TriggerWriter, clean_env, create_task_record,
-    init_tasks_repo, init_tasks_repo_with, invoke_cli as invoke, prepend_path, run_git,
-    run_tasks_piped, tasks_cmd, test_sig_env, wait_until, write_executable,
+    ChildGuard, add_task_worktree, clean_env, init_tasks_repo, invoke_cli as invoke, prepend_path,
+    run_git, tasks_cmd, test_sig_env, wait_until, write_executable, write_hook,
 };
-use tasks::cli::workflow::{
-    TaskSessionRecord, checkout_use_lock_path, merge_task, merge_task_with_presentation_and_cwd,
-    read_task_session, resolve_hooks_dir, run_hook_if_present_streaming, write_task_session,
-};
+use tasks::cli::workflow::{TaskSessionRecord, merge_task, read_task_session, write_task_session};
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::{
     ExpectedWorktreePaths, describe_changes, read_head, reference_exact, remove_worktree_with_cwd,
@@ -23,517 +19,87 @@ use tasks::inspect::{
 use tasks::state::{StateLock, probe_lock_held, repo_state_dir};
 use tasks::store::{TaskStore, metadata_lock_path};
 use tasks::terminal::Presentation;
-use tasks::transactions::{RefTransaction, commit_buffer, write_signed_commit};
+use tasks::transactions::{RefTransaction, commit_buffer};
 use tasks::worktrees::ActorSignature;
 use tempfile::TempDir;
 
-fn add_task_worktree(repo: &Path, tmp: &TempDir, name: &str, branch: &str, base: &str) -> PathBuf {
-    run_git(repo, &["branch", branch, base]);
-    let wt = fs::canonicalize(tmp.path()).unwrap().join(name);
-    run_git(repo, &["worktree", "add", wt.to_str().unwrap(), branch]);
-    wt
+struct PausedPhase2Merge {
+    repo: PathBuf,
+    home: PathBuf,
+    hook_go: PathBuf,
+    child: ChildGuard,
 }
 
-fn write_hook(hooks_dir: &Path, name: &str, body: &str) -> PathBuf {
-    fs::create_dir_all(hooks_dir).unwrap();
-    let p = hooks_dir.join(name);
-    write_executable(&p, body);
-    p
-}
-
-fn setup_committed_task_worktree(
-    repo: &Path,
-    home: &Path,
+/// Initialize a repo with a diverged task 1 (plus optional extra tasks) and a
+/// `pre-merge-commit` hook that pauses right before `publish_merge` Phase 2,
+/// spawning `tasks merge 1` and waiting until the hook signals readiness.
+fn setup_phase2_paused_merge(
     tmp: &TempDir,
     title: &str,
+    extra_tasks: &[(&str, &str)],
     wt_name: &str,
-    file: &str,
-    content: &str,
-) -> PathBuf {
-    let (code, _, err) = invoke(repo, home, &["create", title, "--body", "b"]);
+    task_file: &str,
+    task_content: &str,
+    hooks_dir_name: &str,
+) -> PausedPhase2Merge {
+    let (repo, home) = init_tasks_repo(tmp, "MRG");
+    let (code, _, err) = invoke(&repo, &home, &["create", title, "--body", "b"]);
     assert_eq!(code, 0, "{err}");
-    let wt = add_task_worktree(repo, tmp, wt_name, "task/mrg-1", "main");
-    fs::write(wt.join(file), content).unwrap();
-    run_git(&wt, &["add", file]);
-    run_git(&wt, &["commit", "-m", file]);
-    wt
-}
+    for &(extra_title, extra_body) in extra_tasks {
+        let (code, _, err) = invoke(&repo, &home, &["create", extra_title, "--body", extra_body]);
+        assert_eq!(code, 0, "{err}");
+    }
 
-#[test]
-fn auto_removal_discards_gitignored_files_in_clean_checkout() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    fs::write(repo.join(".gitignore"), "target/\n*.tmp\n").unwrap();
-    run_git(&repo, &["add", ".gitignore"]);
-    run_git(&repo, &["commit", "-m", "add gitignore"]);
-
-    let wt = setup_committed_task_worktree(
-        &repo,
-        &home,
-        &tmp,
-        "Clean ignored",
-        "wt-1",
-        "feat.txt",
-        "ok\n",
-    );
-    // Create gitignored build artifacts inside the task checkout.
-    fs::create_dir_all(wt.join("target/debug")).unwrap();
-    fs::write(wt.join("target/debug/out.o"), "obj").unwrap();
-    fs::write(wt.join("scratch.tmp"), "tmp").unwrap();
-
-    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
-    assert_eq!(code, 0, "stderr={err}");
-    assert!(out.contains("merged into local main."), "out={out}");
-    assert!(
-        !err.contains("Kept checkout"),
-        "should auto-remove ignored files: err={err}"
-    );
-    assert!(
-        !wt.exists(),
-        "task worktree with only gitignored files must be removed"
-    );
-}
-
-#[test]
-fn auto_removal_keeps_checkout_when_cwd_is_inside_it() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    let wt = setup_committed_task_worktree(
-        &repo,
-        &home,
-        &tmp,
-        "Cwd inside",
-        "wt-cwd",
-        "a.txt",
-        "hello\n",
-    );
-
-    let (code, out, err) = invoke(&wt, &home, &["merge"]);
-    assert_eq!(code, 0, "stderr={err}");
-    assert!(out.contains("merged into local main."), "out={out}");
-    assert!(
-        err.contains(&format!("Kept checkout {}: ", wt.display()))
-            && err.contains("current directory is inside this checkout"),
-        "expected Kept checkout notice, got: {err}"
-    );
-    assert!(wt.exists(), "worktree must be kept when cwd is inside it");
-}
-
-#[test]
-fn auto_removal_keeps_checkout_containing_submodule_gitlink() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    let sub_src = home.join("sub-src");
-    fs::create_dir(&sub_src).unwrap();
-    run_git(&sub_src, &["init", "-b", "main"]);
-    fs::write(sub_src.join("s.txt"), "sub\n").unwrap();
-    run_git(&sub_src, &["add", "s.txt"]);
-    run_git(&sub_src, &["commit", "-m", "sub init"]);
-    let sub_sha = run_git(&sub_src, &["rev-parse", "HEAD"]).trim().to_owned();
-
-    let (code, _, err) = invoke(&repo, &home, &["create", "With submodule", "--body", "b"]);
-    assert_eq!(code, 0, "{err}");
-    let wt = add_task_worktree(&repo, &tmp, "wt-sub", "task/mrg-1", "main");
-    // Add a gitlink entry directly to the index + empty subdir so it's clean with a gitlink.
-    fs::create_dir(wt.join("submod")).unwrap();
-    run_git(
-        &wt,
-        &[
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            &format!("160000,{sub_sha},submod"),
-        ],
-    );
-    run_git(&wt, &["commit", "-m", "add gitlink"]);
-
-    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
-    assert_eq!(code, 0, "stderr={err}");
-    assert!(out.contains("merged into local main."), "out={out}");
-    assert!(
-        err.contains(&format!("Kept checkout {}: ", wt.display())) && err.contains("submodule"),
-        "expected submodule Kept checkout notice, got: {err}"
-    );
-    assert!(wt.exists(), "worktree containing submodule must be kept");
-}
-
-#[test]
-fn auto_removal_keeps_checkout_containing_nested_git_repo_in_ignored_dir() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    fs::write(repo.join(".gitignore"), "ignored-dir/\n").unwrap();
-    run_git(&repo, &["add", ".gitignore"]);
-    run_git(&repo, &["commit", "-m", "ignore dir"]);
-
-    let wt = setup_committed_task_worktree(
-        &repo,
-        &home,
-        &tmp,
-        "Nested git",
-        "wt-nested-git",
-        "c.txt",
-        "c\n",
-    );
-
-    let nested_repo = wt.join("ignored-dir/nested");
-    fs::create_dir_all(&nested_repo).unwrap();
-    run_git(&nested_repo, &["init", "-b", "main"]);
-
-    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
-    assert_eq!(code, 0, "stderr={err}");
-    assert!(out.contains("merged into local main."), "out={out}");
-    assert!(
-        err.contains(&format!("Kept checkout {}: ", wt.display()))
-            && err.contains("nested Git repository"),
-        "expected nested Git repository Kept checkout notice, got: {err}"
-    );
-    assert!(
-        nested_repo.join(".git").exists(),
-        "nested git repo must be preserved"
-    );
-}
-
-#[test]
-fn auto_removal_refuses_checkout_containing_nested_registered_worktree() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    fs::write(repo.join(".gitignore"), "inner-wt/\n").unwrap();
-    run_git(&repo, &["add", ".gitignore"]);
-    run_git(&repo, &["commit", "-m", "ignore inner-wt"]);
-
-    let wt =
-        setup_committed_task_worktree(&repo, &home, &tmp, "Nested wt", "wt-outer", "d.txt", "d\n");
-
-    let inner_wt = wt.join("inner-wt");
-    run_git(
-        &repo,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "other-branch",
-            inner_wt.to_str().unwrap(),
-            "main",
-        ],
-    );
-
-    let opened = open_fail_closed(&repo, &clean_env(&home), &OpenHooks::default()).unwrap();
-    let wt_open = open_fail_closed(&wt, &clean_env(&home), &OpenHooks::default()).unwrap();
-    let head = read_head(&wt_open).unwrap();
-    let exp = ExpectedWorktreePaths {
-        git_dir: wt_open.git_dir.clone(),
-        common_dir: wt_open.common_dir.clone(),
-        work_dir: wt.clone(),
-    };
-    let err = remove_worktree_with_cwd(
-        &opened,
-        &clean_env(&home),
-        "wt-outer",
-        &exp,
-        &head,
-        true,
-        Some(&repo),
-    )
-    .unwrap_err();
-    assert!(
-        err.contains("another registered worktree"),
-        "expected nested registered worktree refusal, got: {err}"
-    );
-    assert!(inner_wt.exists());
-}
-
-#[test]
-fn merge_hooks_order_staging_message_editing_and_post_merge_warning() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    let (code, _, err) = invoke(&repo, &home, &["create", "Hooked merge", "--body", "b"]);
-    assert_eq!(code, 0, "{err}");
-
-    let wt = add_task_worktree(&repo, &tmp, "wt-hooks", "task/mrg-1", "main");
-    fs::write(wt.join("task.txt"), "task\n").unwrap();
-    run_git(&wt, &["add", "task.txt"]);
+    let wt = add_task_worktree(&repo, tmp, wt_name, "task/mrg-1", "main");
+    fs::write(wt.join(task_file), task_content).unwrap();
+    run_git(&wt, &["add", task_file]);
     run_git(&wt, &["commit", "-m", "task commit"]);
 
-    // Diverge main so 3-way merge runs.
+    // Diverge `main` so a 3-way merge runs `pre-merge-commit` right before Phase 2.
     fs::write(repo.join("main.txt"), "main\n").unwrap();
     run_git(&repo, &["add", "main.txt"]);
     run_git(&repo, &["commit", "-m", "main commit"]);
 
-    let trace_file = home.join("hook-trace.log");
-    let hooks_dir = home.join("hooks");
+    let hook_ready = home.join(format!("{hooks_dir_name}-ready"));
+    let hook_go = home.join(format!("{hooks_dir_name}-go"));
+    let hooks_dir = home.join(hooks_dir_name);
     run_git(
         &repo,
         &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
     );
-
     write_hook(
         &hooks_dir,
         "pre-merge-commit",
         &format!(
-            "#!/bin/sh\necho pre-merge-stdout\necho pre-merge-stderr >&2\necho pre-merge >> '{}'\nprintf 'from-hook\\n' > hook-staged.txt\ngit add hook-staged.txt\n",
-            trace_file.display()
-        ),
-    );
-    write_hook(
-        &hooks_dir,
-        "prepare-commit-msg",
-        &format!(
-            "#!/bin/sh\necho \"prepare:$2:$(cat \"$1\")\" >> '{}'\nprintf 'Edited-By: prepare-commit-msg\\n' >> \"$1\"\n",
-            trace_file.display()
-        ),
-    );
-    write_hook(
-        &hooks_dir,
-        "commit-msg",
-        &format!(
-            "#!/bin/sh\necho commit-msg >> '{}'\nprintf 'Checked-By: commit-msg\\n' >> \"$1\"\n",
-            trace_file.display()
-        ),
-    );
-    write_hook(
-        &hooks_dir,
-        "post-merge",
-        &format!(
-            "#!/bin/sh\necho \"post-merge-arg:$1\" >> '{}'\necho post-merge-stdout-line\necho post-merge-stderr-line >&2\nexit 9\n",
-            trace_file.display()
+            "#!/bin/sh\nset -e\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.01; done\n",
+            hook_ready.display(),
+            hook_go.display(),
         ),
     );
 
-    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
-    assert_eq!(
-        code, 0,
-        "post-merge failure must still exit 0; out={out} err={err}"
-    );
-    assert!(
-        out.contains("MRG-1 (Hooked merge) merged into local main."),
-        "expected success headline on stdout, got: {out}"
-    );
-    assert!(
-        err.contains("pre-merge-stdout") && err.contains("pre-merge-stderr"),
-        "pre-merge-commit stdout/stderr must stream to stderr: {err}"
-    );
-    assert!(
-        err.contains("post-merge-stdout-line") && err.contains("post-merge-stderr-line"),
-        "post-merge stdout/stderr must stream to stderr: {err}"
-    );
-    assert!(
-        err.contains("Local main was updated, but post-merge failed:"),
-        "expected post-merge warning on stderr, got: {err}"
+    let mut child = ChildGuard::new(
+        tasks_cmd(&repo, &home)
+            .args(["merge", "1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tasks merge 1"),
     );
 
-    let trace = fs::read_to_string(&trace_file).unwrap();
-    assert!(
-        trace.contains(
-            "pre-merge\nprepare:merge:Merge MRG-1: Hooked merge\ncommit-msg\npost-merge-arg:0\n"
-        ),
-        "unexpected hook trace:\n{trace}"
-    );
+    wait_until(Duration::from_secs(15), "pre-merge-commit ready", || {
+        if let Some(status) = child.try_wait().expect("try_wait tasks merge 1") {
+            panic!("tasks merge 1 exited early ({status}) before pre-merge-commit became ready");
+        }
+        hook_ready.exists()
+    });
 
-    // Verify hook-staged file and edited commit message landed in the merge commit!
-    assert_eq!(
-        fs::read_to_string(repo.join("hook-staged.txt")).unwrap(),
-        "from-hook\n"
-    );
-    let merge_msg = run_git(&repo, &["log", "-1", "--format=%B", "main"]);
-    assert!(
-        merge_msg.contains("Merge MRG-1: Hooked merge"),
-        "{merge_msg}"
-    );
-    assert!(
-        merge_msg.contains("Edited-By: prepare-commit-msg"),
-        "{merge_msg}"
-    );
-    assert!(merge_msg.contains("Checked-By: commit-msg"), "{merge_msg}");
-
-    // Verify metadata commit subject and NO extra `## Merged` note body!
-    let tasks_subject = run_git(&repo, &["log", "-1", "--format=%s", "refs/heads/tasks"]);
-    assert_eq!(tasks_subject.trim(), "chore: record merged for MRG-1");
-    let env = clean_env(&home);
-    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-    let store = TaskStore::open(&opened, &env).unwrap();
-    let t = store.read(1).unwrap();
-    assert_eq!(t.status, "merged");
-    assert!(
-        !t.content.contains("## Merged"),
-        "merge must not append extra ## Merged note body: {}",
-        t.content
-    );
-}
-
-#[test]
-fn merge_commit_msg_hook_only_still_rebuilds_index_tree() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    let (code, _, err) = invoke(
-        &repo,
-        &home,
-        &["create", "Commit-msg hook index edit", "--body", "Details"],
-    );
-    assert_eq!(code, 0, "{err}");
-
-    let wt = add_task_worktree(&repo, &tmp, "wt-commit-msg", "task/mrg-1", "main");
-    fs::write(wt.join("task.txt"), "task\n").unwrap();
-    run_git(&wt, &["add", "task.txt"]);
-    run_git(&wt, &["commit", "-m", "task commit"]);
-
-    fs::write(repo.join("main.txt"), "main\n").unwrap();
-    run_git(&repo, &["add", "main.txt"]);
-    run_git(&repo, &["commit", "-m", "main commit"]);
-
-    let hooks_dir = home.join("hooks-commit-msg-only");
-    run_git(
-        &repo,
-        &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
-    );
-    write_hook(
-        &hooks_dir,
-        "commit-msg",
-        "#!/bin/sh\nprintf 'from-commit-msg\\n' > commit-msg-staged.txt\ngit add commit-msg-staged.txt\n",
-    );
-
-    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
-    assert_eq!(code, 0, "out={out} err={err}");
-    assert_eq!(
-        fs::read_to_string(repo.join("commit-msg-staged.txt")).unwrap(),
-        "from-commit-msg\n"
-    );
-}
-
-#[test]
-fn merge_hooks_abort_on_nonzero_and_reject_symlink_merge_msg() {
-    // 1. Non-zero `pre-merge-commit` and `commit-msg` abort merge and mark task blocked.
-    for failing_hook in ["pre-merge-commit", "commit-msg"] {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        let (code, _, err) = invoke(&repo, &home, &["create", "Abort hook", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-        let wt = add_task_worktree(&repo, &tmp, "wt-abort", "task/mrg-1", "main");
-        fs::write(wt.join("t.txt"), "t\n").unwrap();
-        run_git(&wt, &["add", "t.txt"]);
-        run_git(&wt, &["commit", "-m", "t"]);
-        fs::write(repo.join("m.txt"), "m\n").unwrap();
-        run_git(&repo, &["add", "m.txt"]);
-        run_git(&repo, &["commit", "-m", "m"]);
-
-        let before_main = run_git(&repo, &["rev-parse", "main"]).trim().to_owned();
-        let hooks_dir = home.join("hooks");
-        run_git(
-            &repo,
-            &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
-        );
-        write_hook(
-            &hooks_dir,
-            failing_hook,
-            "#!/bin/sh\necho hook-rejected >&2\nexit 1\n",
-        );
-
-        let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
-        assert_eq!(code, 1);
-        assert!(err.contains("hook-rejected"), "{err}");
-        assert!(err.contains("MRG-1 needs attention:"), "{err}");
-        assert!(err.contains("Retry with `tasks merge 1`"), "{err}");
-        assert_eq!(
-            run_git(&repo, &["rev-parse", "main"]).trim(),
-            before_main,
-            "main must not move when {failing_hook} aborts"
-        );
-        let env = clean_env(&home);
-        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-        let store = TaskStore::open(&opened, &env).unwrap();
-        assert_eq!(store.read(1).unwrap().status, "blocked");
-        let rec = read_task_session(&repo_state_dir(&opened.common_dir), 1)
-            .unwrap()
-            .expect("claim-1.json should be created on merge failure");
-        assert!(!rec.reason.is_empty());
+    PausedPhase2Merge {
+        repo,
+        home,
+        hook_go,
+        child,
     }
-
-    // 2. Non-regular `MERGE_MSG` (symlink replaced by `prepare-commit-msg`) is rejected fail-closed.
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        let (code, _, err) = invoke(&repo, &home, &["create", "Symlink msg", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-        let wt = add_task_worktree(&repo, &tmp, "wt-sym", "task/mrg-1", "main");
-        fs::write(wt.join("t.txt"), "t\n").unwrap();
-        run_git(&wt, &["add", "t.txt"]);
-        run_git(&wt, &["commit", "-m", "t"]);
-        fs::write(repo.join("m.txt"), "m\n").unwrap();
-        run_git(&repo, &["add", "m.txt"]);
-        run_git(&repo, &["commit", "-m", "m"]);
-
-        let secret = home.join("secret.txt");
-        fs::write(&secret, "TOP_SECRET_SENTINEL\n").unwrap();
-        let hooks_dir = home.join("hooks");
-        run_git(
-            &repo,
-            &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
-        );
-        write_hook(
-            &hooks_dir,
-            "prepare-commit-msg",
-            &format!(
-                "#!/bin/sh\nrm -f \"$1\"\nln -s '{}' \"$1\"\n",
-                secret.display()
-            ),
-        );
-        let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
-        assert_eq!(code, 1);
-        assert!(!err.contains("TOP_SECRET_SENTINEL"), "{err}");
-    }
-}
-
-#[test]
-fn post_merge_hook_skipped_when_dest_unchecked_out_or_already_ancestor() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    run_git(&repo, &["branch", "topic/unchecked", "main"]);
-    let (code, _, err) = invoke(
-        &repo,
-        &home,
-        &[
-            "create",
-            "Unchecked topic",
-            "--topic",
-            "topic/unchecked",
-            "--body",
-            "b",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    let wt = add_task_worktree(&repo, &tmp, "wt-u", "task/mrg-1", "topic/unchecked");
-    fs::write(wt.join("u.txt"), "u\n").unwrap();
-    run_git(&wt, &["add", "u.txt"]);
-    run_git(&wt, &["commit", "-m", "u"]);
-
-    let marker = home.join("post-merge-ran");
-    let hooks_dir = home.join("hooks");
-    run_git(
-        &repo,
-        &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
-    );
-    write_hook(
-        &hooks_dir,
-        "post-merge",
-        &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
-    );
-
-    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
-    assert_eq!(code, 0, "out={out} err={err}");
-    assert!(
-        !marker.exists(),
-        "post-merge must NOT fall back to caller worktree when destination is unchecked-out"
-    );
-
-    // Now rerun `tasks merge 2` on already-merged main task (checked out in repo):
-    let (code, _, err) = invoke(&repo, &home, &["create", "Already merged", "--body", "b"]);
-    assert_eq!(code, 0, "{err}");
-    let _wt2 = add_task_worktree(&repo, &tmp, "wt-a", "task/mrg-2", "main");
-    let (code, _, err) = invoke(&repo, &home, &["merge", "2"]);
-    assert_eq!(code, 0, "{err}");
-    assert!(
-        !marker.exists(),
-        "post-merge must NOT run when task is already an ancestor"
-    );
 }
 
 #[test]
@@ -1000,81 +566,6 @@ fn merge_preflight_invalid_status_rejects_before_mutating_main() {
 }
 
 #[test]
-fn three_way_merge_hook_untracked_file_blocks_publication_and_keeps_scratch_checkout() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    let (code, _, err) = invoke(&repo, &home, &["create", "Stray hook file", "--body", "b"]);
-    assert_eq!(code, 0, "{err}");
-
-    let wt = add_task_worktree(&repo, &tmp, "wt-stray", "task/mrg-1", "main");
-    fs::write(wt.join("task.txt"), "task\n").unwrap();
-    run_git(&wt, &["add", "task.txt"]);
-    run_git(&wt, &["commit", "-m", "task commit"]);
-
-    // Diverge `main` so a 3-way merge runs in a scratch checkout.
-    fs::write(repo.join("main.txt"), "main\n").unwrap();
-    run_git(&repo, &["add", "main.txt"]);
-    run_git(&repo, &["commit", "-m", "main commit"]);
-
-    let before_main = run_git(&repo, &["rev-parse", "main"]).trim().to_owned();
-    let hooks_dir = home.join("hooks");
-    run_git(
-        &repo,
-        &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
-    );
-    write_hook(
-        &hooks_dir,
-        "pre-merge-commit",
-        "#!/bin/sh\nprintf 'hook-stray\\n' > stray.txt\nexit 0\n",
-    );
-
-    let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
-    assert_eq!(
-        code, 1,
-        "hook-created untracked file must block merge: {err}"
-    );
-    assert_eq!(
-        run_git(&repo, &["rev-parse", "main"]).trim(),
-        before_main,
-        "main must remain untouched when scratch worktree is dirty"
-    );
-    assert!(
-        err.contains("worktree is dirty:"),
-        "expected dirty worktree error on stderr, got:\n{err}"
-    );
-    let kept_prefix = "Kept temporary merge checkout ";
-    let kept_line = err
-        .lines()
-        .find(|l| l.starts_with(kept_prefix))
-        .unwrap_or_else(|| panic!("expected `{kept_prefix}...` notice on stderr, got:\n{err}"));
-    let rest = &kept_line[kept_prefix.len()..];
-    let kept_path_str = rest
-        .split_once(": ")
-        .map(|(p, _)| p)
-        .unwrap_or_else(|| panic!("malformed kept line: {kept_line}"));
-    let kept_path = std::path::Path::new(kept_path_str);
-    assert!(
-        kept_path.exists(),
-        "temporary merge checkout must be preserved at {}",
-        kept_path.display()
-    );
-    assert_eq!(
-        fs::read_to_string(kept_path.join("stray.txt")).unwrap(),
-        "hook-stray\n"
-    );
-
-    let env = clean_env(&home);
-    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-    let store = TaskStore::open(&opened, &env).unwrap();
-    assert_eq!(store.read(1).unwrap().status, "blocked");
-
-    // Clean up preserved temporary integration checkout so test leaves no debris in temp_dir.
-    if let Some(parent) = kept_path.parent() {
-        let _ = fs::remove_dir_all(parent);
-    }
-}
-
-#[test]
 fn merge_failure_surfaces_secondary_session_and_blocked_status_errors() {
     let tmp = TempDir::new().unwrap();
     let (repo, home) = init_tasks_repo(&tmp, "MRG");
@@ -1130,764 +621,6 @@ fn merge_failure_surfaces_secondary_session_and_blocked_status_errors() {
     assert!(
         err.contains("uncommitted changes") || err.contains("dirty"),
         "expected surfaced secondary commit_status_for_topic error, got:\n{err}"
-    );
-}
-
-#[test]
-fn merge_hooks_scrub_ambient_git_env_vars() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    let (code, _, err) = invoke(
-        &repo,
-        &home,
-        &["create", "Ambient env merge", "--body", "b"],
-    );
-    assert_eq!(code, 0, "{err}");
-
-    let wt = add_task_worktree(&repo, &tmp, "wt-ambient", "task/mrg-1", "main");
-    fs::write(wt.join("task.txt"), "task\n").unwrap();
-    run_git(&wt, &["add", "task.txt"]);
-    run_git(&wt, &["commit", "-m", "task commit"]);
-
-    // Diverge main so 3-way merge runs `pre-merge-commit`, `prepare-commit-msg`,
-    // `commit-msg`, and `post-merge`.
-    fs::write(repo.join("main.txt"), "main\n").unwrap();
-    run_git(&repo, &["add", "main.txt"]);
-    run_git(&repo, &["commit", "-m", "main commit"]);
-
-    let post_merge_toplevel = home.join("post-merge-toplevel.txt");
-    let hooks_dir = home.join("hooks-ambient");
-    run_git(
-        &repo,
-        &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
-    );
-
-    let env_check = r#"for v in GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; do
-  if eval '[ -n "${'"$v"'+x}" ]'; then
-    echo "leaked $v" >&2
-    exit 1
-  fi
-done
-"#;
-
-    write_hook(
-        &hooks_dir,
-        "pre-merge-commit",
-        &format!(
-            "#!/bin/sh\nset -e\n{env_check}printf 'from-hook\\n' > hook-staged.txt\ngit add hook-staged.txt\n"
-        ),
-    );
-    write_hook(
-        &hooks_dir,
-        "post-merge",
-        &format!(
-            "#!/bin/sh\nset -e\n{env_check}git rev-parse --show-toplevel > '{}'\n",
-            post_merge_toplevel.display()
-        ),
-    );
-
-    let out = tasks_cmd(&repo, &home)
-        .env("GIT_DIR", "/nonexistent-git-dir")
-        .env("GIT_WORK_TREE", "/nonexistent-work-tree")
-        .env("GIT_COMMON_DIR", "/nonexistent-common-dir")
-        .env("GIT_INDEX_FILE", "/nonexistent-index")
-        .env("GIT_OBJECT_DIRECTORY", "/nonexistent-objects")
-        .env(
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-            "/nonexistent-alt-objects",
-        )
-        .args(["merge", "1"])
-        .output()
-        .expect("spawn tasks merge");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success(),
-        "tasks merge with ambient Git env vars failed:\nstdout={stdout}\nstderr={stderr}"
-    );
-    assert!(
-        !stderr.contains("post-merge failed"),
-        "post-merge must succeed with ambient Git env vars scrubbed:\nstderr={stderr}"
-    );
-    assert_eq!(
-        fs::read_to_string(repo.join("hook-staged.txt")).unwrap(),
-        "from-hook\n"
-    );
-    let recorded = fs::read_to_string(&post_merge_toplevel).unwrap();
-    assert_eq!(
-        fs::canonicalize(recorded.trim()).unwrap(),
-        fs::canonicalize(&repo).unwrap()
-    );
-}
-
-#[test]
-fn empty_core_hooks_path_disables_hooks() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    write_hook(
-        &repo.join(".git/hooks"),
-        "post-merge",
-        "#!/bin/sh\nexit 1\n",
-    );
-    run_git(&repo, &["config", "core.hooksPath", ""]);
-
-    let env = clean_env(&home);
-    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-    assert_eq!(resolve_hooks_dir(&opened, &env).unwrap(), None);
-    assert!(
-        !run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
-            .unwrap()
-    );
-}
-
-#[test]
-fn merge_verify_signatures_refuses_unsigned_and_ff_only_case_insensitive() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    let (code, _, err) = invoke(&repo, &home, &["create", "Task One", "--body", "Details"]);
-    assert_eq!(code, 0, "{err}");
-
-    let wt = add_task_worktree(&repo, &tmp, "wt-1", "task/mrg-1", "main");
-    fs::write(wt.join("task.txt"), "work\n").unwrap();
-    run_git(&wt, &["add", "task.txt"]);
-    run_git(&wt, &["commit", "-m", "task work"]);
-    fs::write(repo.join("main.txt"), "main\n").unwrap();
-    run_git(&repo, &["add", "main.txt"]);
-    run_git(&repo, &["commit", "-m", "advance main"]);
-
-    // 1. `merge.verifySignatures = true` refuses unsigned task tip.
-    run_git(&repo, &["config", "merge.verifySignatures", "true"]);
-    let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
-    assert_eq!(code, 1);
-    assert!(err.contains("not signed"), "got: {err}");
-    run_git(&repo, &["config", "--unset", "merge.verifySignatures"]);
-
-    // 2. `merge.ff = ONLY` (case-insensitive) refuses diverged merge.
-    run_git(&repo, &["config", "merge.ff", "ONLY"]);
-    let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
-    assert_eq!(code, 1);
-    assert!(err.contains("merge.ff=only"), "got: {err}");
-}
-
-#[test]
-fn diverged_three_way_signed_merge_passes_fsck() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    let (code, _, err) = invoke(
-        &repo,
-        &home,
-        &["create", "Diverged merge", "--body", "Body"],
-    );
-    assert_eq!(code, 0, "{err}");
-
-    let wt = add_task_worktree(&repo, &tmp, "wt-1", "task/mrg-1", "main");
-    fs::write(wt.join("side.txt"), "from-task\n").unwrap();
-    run_git(&wt, &["add", "side.txt"]);
-    run_git(&wt, &["commit", "-m", "task side"]);
-
-    // Advance main so merge must create a 3-way tree and 2-parent merge commit.
-    fs::write(repo.join("main-only.txt"), "from-main\n").unwrap();
-    run_git(&repo, &["add", "main-only.txt"]);
-    run_git(&repo, &["commit", "-m", "main side"]);
-
-    // Configure fake GPG signer so `merge_task` signs the 3-way merge commit.
-    let fake_gpg = tmp.path().join("fake-gpg-sign.sh");
-    write_executable(
-        &fake_gpg,
-        "#!/bin/sh\ncat >/dev/null\nprintf '[GNUPG:] SIG_CREATED D 1 8 00 1700000000 AAAA\\n' >&2\nprintf -- '-----BEGIN PGP SIGNATURE-----\\n\\nQUJDRA==\\n-----END PGP SIGNATURE-----\\n'\n",
-    );
-    run_git(&repo, &["config", "commit.gpgsign", "true"]);
-    run_git(
-        &repo,
-        &["config", "gpg.program", fake_gpg.to_str().unwrap()],
-    );
-
-    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
-    assert_eq!(code, 0, "diverged signed 3-way merge failed: {err}");
-    assert!(
-        out.contains("MRG-1 (Diverged merge) merged into local main."),
-        "got: {out}"
-    );
-    assert!(repo.join("side.txt").exists());
-    assert!(repo.join("main-only.txt").exists());
-    let head_obj = run_git(&repo, &["cat-file", "-p", "HEAD"]);
-    assert!(
-        head_obj.contains("gpgsig "),
-        "merge commit was not signed:\n{head_obj}"
-    );
-    run_git(&repo, &["fsck", "--strict"]);
-}
-
-#[test]
-fn publish_merge_emits_missing_ssh_revocation_file_warning_to_stderr() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "MRG");
-
-    let (code, _, err) = invoke(
-        &repo,
-        &home,
-        &["create", "Signed task", "--body", "Details"],
-    );
-    assert_eq!(code, 0, "{err}");
-
-    let wt_dir = add_task_worktree(&repo, &tmp, "wt-sig-1", "task/mrg-1", "main");
-    fs::write(wt_dir.join("signed.txt"), "signed work\n").unwrap();
-    run_git(&wt_dir, &["add", "signed.txt"]);
-    run_git(&wt_dir, &["commit", "-m", "unsigned placeholder"]);
-
-    // Replace tip of task/mrg-1 with a commit carrying SSH signature armor.
-    let env = clean_env(&home);
-    let signed_tip = {
-        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-        let cur_id = reference_exact(&opened, "refs/heads/task/mrg-1")
-            .unwrap()
-            .id
-            .unwrap();
-        let commit = opened.repo.find_commit(cur_id).unwrap();
-        let tree_id = commit.tree_id().unwrap().detach();
-        let parent_id = commit.parent_ids().next().unwrap().detach();
-        let actor = ActorSignature {
-            name: "Tester".into(),
-            email: "tester@example.invalid".into(),
-            unix_seconds: 1_717_245_000,
-            offset_minutes: 0,
-        };
-        let payload = commit_buffer(
-            &opened,
-            tree_id,
-            &[parent_id],
-            &actor,
-            &actor,
-            "signed task commit\n",
-        )
-        .unwrap();
-        let sig = b"-----BEGIN SSH SIGNATURE-----\n\nQUJDRA==\n-----END SSH SIGNATURE-----\n";
-        write_signed_commit(&opened, &payload, sig).unwrap()
-    };
-    run_git(&wt_dir, &["reset", "--hard", &signed_tip.to_string()]);
-
-    let allowed = tmp.path().join("allowed_signers");
-    fs::write(&allowed, "alice@example.invalid ssh-ed25519 AAAA\n").unwrap();
-    let fake_ssh = tmp.path().join("fake-ssh-verify.sh");
-    write_executable(
-        &fake_ssh,
-        r#"#!/bin/sh
-if [ "$2" = "find-principals" ]; then
-    echo 'alice@example.invalid'
-    exit 0
-fi
-cat >/dev/null
-echo 'Good "git" signature for alice@example.invalid with ED25519 key SHA256:abc'
-"#,
-    );
-
-    let missing_revocation = tmp.path().join("missing_revocations");
-    run_git(&repo, &["config", "merge.verifySignatures", "true"]);
-    run_git(&repo, &["config", "gpg.format", "ssh"]);
-    run_git(
-        &repo,
-        &["config", "gpg.ssh.program", fake_ssh.to_str().unwrap()],
-    );
-    run_git(
-        &repo,
-        &[
-            "config",
-            "gpg.ssh.allowedSignersFile",
-            allowed.to_str().unwrap(),
-        ],
-    );
-    run_git(
-        &repo,
-        &[
-            "config",
-            "gpg.ssh.revocationFile",
-            missing_revocation.to_str().unwrap(),
-        ],
-    );
-
-    let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
-    assert_eq!(code, 0, "merge failed: {err}");
-    assert!(
-        err.contains("warning: ssh signing revocation file configured but not found:"),
-        "expected missing SSH revocation file warning on stderr, got: {err:?}"
-    );
-    assert!(
-        err.contains("missing_revocations"),
-        "expected configured revocation path in stderr warning, got: {err:?}"
-    );
-}
-
-#[test]
-fn merge_task_syncs_linked_and_primary_destination_worktrees_and_preflights_before_publish() {
-    let tmp = TempDir::new().unwrap();
-    let repo_dir = init_tasks_repo_with(&tmp, "T", Some("main"), true).0;
-    let env = clean_env(tmp.path());
-
-    // 1. Linked destination worktree (`topic/feat`) synced when merging from primary (`main`).
-    run_git(&repo_dir, &["branch", "topic/feat", "main"]);
-    let wt_topic = tmp.path().join("wt-topic");
-    run_git(
-        &repo_dir,
-        &["worktree", "add", wt_topic.to_str().unwrap(), "topic/feat"],
-    );
-
-    create_task_record(&repo_dir, &env, "T", 1, "Feature work", Some("topic/feat"));
-    run_git(&repo_dir, &["branch", "task/t-1", "topic/feat"]);
-    let wt_t1 = tmp.path().join("wt-t1");
-    run_git(
-        &repo_dir,
-        &["worktree", "add", wt_t1.to_str().unwrap(), "task/t-1"],
-    );
-    fs::write(wt_t1.join("feat.txt"), "feature content\n").unwrap();
-    run_git(&wt_t1, &["add", "feat.txt"]);
-    run_git(&wt_t1, &["commit", "-m", "add feat"]);
-
-    // 1a. Dirty linked destination worktree MUST refuse BEFORE publishing `refs/heads/topic/feat`!
-    fs::write(wt_topic.join("README.md"), "dirty local edit\n").unwrap();
-    let before_tip = {
-        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-        reference_exact(&opened, "refs/heads/topic/feat")
-            .unwrap()
-            .id
-            .unwrap()
-    };
-    {
-        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-        let mut store = TaskStore::open(&opened, &env).unwrap();
-        let mut out = Vec::new();
-        let err = merge_task(
-            &opened,
-            &env,
-            &mut store,
-            1,
-            None,
-            &test_sig_env(),
-            &mut out,
-        )
-        .unwrap_err();
-        assert!(err.contains("dirty"), "expected dirty error, got: {err}");
-    }
-    {
-        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-        let after_tip = reference_exact(&opened, "refs/heads/topic/feat")
-            .unwrap()
-            .id
-            .unwrap();
-        assert_eq!(
-            after_tip, before_tip,
-            "dest_ref must not advance on dirty preflight failure"
-        );
-    }
-
-    // Restore clean `wt_topic`, now test colliding IGNORED file caught by checkout preflight BEFORE publish!
-    fs::write(wt_topic.join("README.md"), "# Demo\n").unwrap();
-    fs::write(wt_topic.join(".gitignore"), "ignored.out\n").unwrap();
-    run_git(&wt_topic, &["add", ".gitignore"]);
-    run_git(&wt_topic, &["commit", "-m", "ignore ignored.out"]);
-    fs::write(wt_topic.join("ignored.out"), "precious ignored file\n").unwrap();
-
-    fs::write(wt_t1.join("ignored.out"), "incoming ignored file\n").unwrap();
-    run_git(&wt_t1, &["add", "-f", "ignored.out"]);
-    run_git(&wt_t1, &["commit", "-m", "force add ignored.out"]);
-
-    let before_tip_ignored = {
-        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-        reference_exact(&opened, "refs/heads/topic/feat")
-            .unwrap()
-            .id
-            .unwrap()
-    };
-    {
-        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-        let mut store = TaskStore::open(&opened, &env).unwrap();
-        let mut out = Vec::new();
-        let err = merge_task(
-            &opened,
-            &env,
-            &mut store,
-            1,
-            None,
-            &test_sig_env(),
-            &mut out,
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("checkout merged destination"),
-            "expected checkout preflight failure on colliding ignored file, got: {err}"
-        );
-    }
-    {
-        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-        let after_tip = reference_exact(&opened, "refs/heads/topic/feat")
-            .unwrap()
-            .id
-            .unwrap();
-        assert_eq!(
-            after_tip, before_tip_ignored,
-            "dest_ref must NOT be published when destination checkout fails"
-        );
-        assert_eq!(
-            fs::read_to_string(wt_topic.join("ignored.out")).unwrap(),
-            "precious ignored file\n"
-        );
-    }
-
-    // Remove the colliding ignored file; now merge from primary MUST succeed and sync `wt_topic`!
-    fs::remove_file(wt_topic.join("ignored.out")).unwrap();
-    {
-        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-        let mut store = TaskStore::open(&opened, &env).unwrap();
-        let mut out = Vec::new();
-        merge_task(
-            &opened,
-            &env,
-            &mut store,
-            1,
-            None,
-            &test_sig_env(),
-            &mut out,
-        )
-        .unwrap();
-    }
-    assert_eq!(
-        fs::read_to_string(wt_topic.join("feat.txt")).unwrap(),
-        "feature content\n"
-    );
-    assert_eq!(
-        fs::read_to_string(wt_topic.join("ignored.out")).unwrap(),
-        "incoming ignored file\n"
-    );
-    assert!(
-        run_git(&wt_topic, &["status", "--porcelain"])
-            .trim()
-            .is_empty(),
-        "linked destination worktree should be clean after sync"
-    );
-    assert!(
-        !repo_dir.join("feat.txt").exists(),
-        "caller primary checkout on main must not receive topic/feat files"
-    );
-
-    // 2. Primary worktree (`main`) synced when caller invokes `merge_task` from a linked task worktree!
-    create_task_record(&repo_dir, &env, "T", 2, "Main work from linked wt", None);
-    run_git(&repo_dir, &["branch", "task/t-2", "main"]);
-    let wt_t2 = tmp.path().join("wt-t2");
-    run_git(
-        &repo_dir,
-        &["worktree", "add", wt_t2.to_str().unwrap(), "task/t-2"],
-    );
-    fs::write(wt_t2.join("from-linked.txt"), "hello main\n").unwrap();
-    run_git(&wt_t2, &["add", "from-linked.txt"]);
-    run_git(&wt_t2, &["commit", "-m", "work from linked"]);
-
-    {
-        // Open from `wt_t2` (the linked task worktree), NOT primary `repo_dir`!
-        let opened_from_linked = open_fail_closed(&wt_t2, &env, &OpenHooks::default()).unwrap();
-        let mut store = TaskStore::open(&opened_from_linked, &env).unwrap();
-        let mut out = Vec::new();
-        merge_task(
-            &opened_from_linked,
-            &env,
-            &mut store,
-            2,
-            None,
-            &test_sig_env(),
-            &mut out,
-        )
-        .unwrap();
-    }
-    assert_eq!(
-        fs::read_to_string(repo_dir.join("from-linked.txt")).unwrap(),
-        "hello main\n"
-    );
-    assert!(
-        run_git(&repo_dir, &["status", "--porcelain"])
-            .trim()
-            .is_empty(),
-        "primary destination worktree should be clean after cross-worktree merge"
-    );
-}
-
-#[test]
-fn merge_task_unchecked_out_dest_passes_common_dir_to_verifier() {
-    let tmp = TempDir::new().unwrap();
-    let repo_dir = init_tasks_repo_with(&tmp, "T", Some("main"), true).0;
-    let env = clean_env(tmp.path());
-
-    // Create an UNCHECKED-OUT destination branch `topic/unchecked`.
-    run_git(&repo_dir, &["branch", "topic/unchecked", "main"]);
-    create_task_record(
-        &repo_dir,
-        &env,
-        "T",
-        1,
-        "Signed unchecked merge",
-        Some("topic/unchecked"),
-    );
-
-    // Create a signed commit on `task/t-1` using `write_signed_commit`.
-    run_git(&repo_dir, &["branch", "task/t-1", "topic/unchecked"]);
-    let wt_t1 = tmp.path().join("wt-t1");
-    run_git(
-        &repo_dir,
-        &["worktree", "add", wt_t1.to_str().unwrap(), "task/t-1"],
-    );
-    fs::write(wt_t1.join("signed.txt"), "signed\n").unwrap();
-    run_git(&wt_t1, &["add", "signed.txt"]);
-    run_git(&wt_t1, &["commit", "-m", "unsigned first"]);
-    // Replace tip of task/t-1 with a signed commit having valid SSH signature armor.
-    let signed_tip = {
-        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-        let cur_id = reference_exact(&opened, "refs/heads/task/t-1")
-            .unwrap()
-            .id
-            .unwrap();
-        let commit = opened.repo.find_commit(cur_id).unwrap();
-        let tree_id = commit.tree_id().unwrap().detach();
-        let parent_id = commit.parent_ids().next().unwrap().detach();
-        let actor = ActorSignature {
-            name: "Tester".into(),
-            email: "tester@example.invalid".into(),
-            unix_seconds: 1_717_245_000,
-            offset_minutes: 0,
-        };
-        let payload = commit_buffer(
-            &opened,
-            tree_id,
-            &[parent_id],
-            &actor,
-            &actor,
-            "signed task\n",
-        )
-        .unwrap();
-        let sig = b"-----BEGIN SSH SIGNATURE-----\n\nQUJDRA==\n-----END SSH SIGNATURE-----\n";
-        write_signed_commit(&opened, &payload, sig).unwrap()
-    };
-    run_git(&wt_t1, &["reset", "--hard", &signed_tip.to_string()]);
-
-    // Place relative `allowed_signers` ONLY inside `.git` (`common_dir`), NOT in `repo_dir` (`work_dir`)!
-    let common_dir = fs::canonicalize(repo_dir.join(".git")).unwrap();
-    fs::write(
-        common_dir.join("allowed_signers"),
-        "alice@example.invalid ssh-ed25519 AAAA\n",
-    )
-    .unwrap();
-
-    let pwd_log = tmp.path().join("verifier-pwd.log");
-    let fake_ssh = tmp.path().join("fake-ssh-verify.sh");
-    write_executable(
-        &fake_ssh,
-        &format!(
-            r#"#!/bin/sh
-pwd -P >> "{pwd_log}"
-if [ ! -f "allowed_signers" ]; then
-    echo "missing relative allowed_signers in $(pwd -P)" >&2
-    exit 1
-fi
-if [ "$2" = "find-principals" ]; then
-    echo 'alice@example.invalid'
-    exit 0
-fi
-cat >/dev/null
-echo 'Good "git" signature for alice@example.invalid with ED25519 key SHA256:abc'
-"#,
-            pwd_log = pwd_log.display()
-        ),
-    );
-
-    run_git(&repo_dir, &["config", "merge.verifySignatures", "true"]);
-    run_git(&repo_dir, &["config", "gpg.format", "ssh"]);
-    run_git(
-        &repo_dir,
-        &["config", "gpg.ssh.program", fake_ssh.to_str().unwrap()],
-    );
-    // Relative path: MUST resolve against `opened.common_dir` when `topic/unchecked` is unchecked out!
-    run_git(
-        &repo_dir,
-        &["config", "gpg.ssh.allowedSignersFile", "allowed_signers"],
-    );
-
-    // Run `merge_task` from primary worktree (`repo_dir`, checked out to `main`).
-    {
-        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-        let mut store = TaskStore::open(&opened, &env).unwrap();
-        let mut out = Vec::new();
-        merge_task(
-            &opened,
-            &env,
-            &mut store,
-            1,
-            None,
-            &test_sig_env(),
-            &mut out,
-        )
-        .unwrap();
-    }
-
-    let pwds = fs::read_to_string(&pwd_log).unwrap();
-    let expected_dir = common_dir.to_string_lossy();
-    assert!(!pwds.trim().is_empty());
-    for line in pwds.lines() {
-        assert_eq!(
-            line, expected_dir,
-            "unchecked-out verifier must run in common_dir ({expected_dir}), not caller work_dir"
-        );
-    }
-}
-
-#[test]
-fn merge_task_unchecked_out_dest_passes_common_dir_to_signer() {
-    let tmp = TempDir::new().unwrap();
-    let repo_dir = init_tasks_repo_with(&tmp, "T", Some("main"), true).0;
-    let env = clean_env(tmp.path());
-    let common_dir = fs::canonicalize(repo_dir.join(".git")).unwrap();
-
-    // Advance `topic/unchecked` by one commit ahead of `main`, then switch back
-    // to `main` so `topic/unchecked` is unchecked out and diverged from `task/t-1`.
-    run_git(&repo_dir, &["checkout", "-b", "topic/unchecked", "main"]);
-    fs::write(repo_dir.join("topic-base.txt"), "topic\n").unwrap();
-    run_git(&repo_dir, &["add", "topic-base.txt"]);
-    run_git(&repo_dir, &["commit", "-m", "advance topic"]);
-    run_git(&repo_dir, &["checkout", "main"]);
-
-    let topic_tip_before = {
-        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-        reference_exact(&opened, "refs/heads/topic/unchecked")
-            .unwrap()
-            .id
-            .unwrap()
-    };
-
-    let signer_pwd_log = tmp.path().join("signer-pwd.log");
-    let fake_gpg_sign = tmp.path().join("fake-gpg-sign.sh");
-    write_executable(
-        &fake_gpg_sign,
-        &format!(
-            r#"#!/bin/sh
-pwd -P >> "{pwd_log}"
-cat >/dev/null
-printf '[GNUPG:] SIG_CREATED D 1 8 00 1717245000 AAAA\n' >&2
-printf -- '-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n-----END PGP SIGNATURE-----\n'
-"#,
-            pwd_log = signer_pwd_log.display()
-        ),
-    );
-    let topic_cfg = tmp.path().join("topic-signing.gitconfig");
-    fs::write(
-        &topic_cfg,
-        format!(
-            "[commit]\n\tgpgsign = true\n[gpg]\n\tformat = openpgp\n\tprogram = {}\n",
-            fake_gpg_sign.display()
-        ),
-    )
-    .unwrap();
-    run_git(
-        &repo_dir,
-        &[
-            "config",
-            "includeIf.onbranch:topic/unchecked.path",
-            topic_cfg.to_str().unwrap(),
-        ],
-    );
-
-    // Create task 1 from `main` (behind `topic/unchecked`, forcing a 3-way merge!).
-    create_task_record(
-        &repo_dir,
-        &env,
-        "T",
-        1,
-        "Diverged signed unchecked merge",
-        Some("topic/unchecked"),
-    );
-    run_git(&repo_dir, &["branch", "task/t-1", "main"]);
-    let wt_t1 = tmp.path().join("wt-t1");
-    run_git(
-        &repo_dir,
-        &["worktree", "add", wt_t1.to_str().unwrap(), "task/t-1"],
-    );
-    fs::write(wt_t1.join("side2.txt"), "side2\n").unwrap();
-    run_git(&wt_t1, &["add", "side2.txt"]);
-    run_git(&wt_t1, &["commit", "-m", "side2"]);
-
-    {
-        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-        let mut store = TaskStore::open(&opened, &env).unwrap();
-        let mut out = Vec::new();
-        merge_task(
-            &opened,
-            &env,
-            &mut store,
-            1,
-            None,
-            &test_sig_env(),
-            &mut out,
-        )
-        .unwrap();
-    }
-
-    let signer_pwds = fs::read_to_string(&signer_pwd_log).unwrap();
-    let expected_dir = common_dir.to_string_lossy();
-    assert!(!signer_pwds.trim().is_empty());
-    for line in signer_pwds.lines() {
-        assert_eq!(
-            line, expected_dir,
-            "unchecked-out signer must run in common_dir ({expected_dir}), not caller work_dir"
-        );
-    }
-    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-    let topic_tip_after = reference_exact(&opened, "refs/heads/topic/unchecked")
-        .unwrap()
-        .id
-        .unwrap();
-    assert_ne!(topic_tip_after, topic_tip_before);
-    let merge_commit = opened.repo.find_commit(topic_tip_after).unwrap();
-    assert_eq!(
-        merge_commit.parent_ids().count(),
-        2,
-        "expected a 3-way merge commit on topic/unchecked"
-    );
-}
-
-#[test]
-fn merge_task_bare_repo_worktrees_layout_syncs_linked_dest_worktree() {
-    let tmp = TempDir::new().unwrap();
-    let layout = BareRepoWorktreesLayout::init_tasks(&tmp, "B", Some("main"), true);
-    let env = clean_env(&layout.home);
-    create_task_record(&layout.main_wt, &env, "B", 1, "Bare layout merge", None);
-    run_git(&layout.main_wt, &["branch", "task/b-1", "main"]);
-    let wt_b1 = layout.container.join("wt-b1");
-    run_git(
-        &layout.main_wt,
-        &["worktree", "add", wt_b1.to_str().unwrap(), "task/b-1"],
-    );
-    fs::write(wt_b1.join("bare-sync.txt"), "synced\n").unwrap();
-    run_git(&wt_b1, &["add", "bare-sync.txt"]);
-    run_git(&wt_b1, &["commit", "-m", "add bare-sync"]);
-
-    // Merge from `wt_b1` (NOT `main_wt`) in a bare repository + worktrees layout.
-    {
-        let opened = open_fail_closed(&wt_b1, &env, &OpenHooks::default()).unwrap();
-        let mut store = TaskStore::open(&opened, &env).unwrap();
-        let mut out = Vec::new();
-        merge_task(
-            &opened,
-            &env,
-            &mut store,
-            1,
-            None,
-            &test_sig_env(),
-            &mut out,
-        )
-        .unwrap();
-    }
-    assert_eq!(
-        fs::read_to_string(layout.main_wt.join("bare-sync.txt")).unwrap(),
-        "synced\n"
-    );
-    assert!(
-        run_git(&layout.main_wt, &["status", "--porcelain"])
-            .trim()
-            .is_empty()
     );
 }
 
@@ -2001,815 +734,6 @@ fn merge_and_remove_worktree_block_intent_to_add_files() {
 }
 
 #[test]
-fn auto_removal_protects_nested_uppercase_dot_git_repo() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    fs::write(repo.join(".gitignore"), "ignored-dir/\n").unwrap();
-    run_git(&repo, &["add", ".gitignore"]);
-    run_git(&repo, &["commit", "-m", "ignore dir"]);
-
-    let (code, _, err) = invoke(&repo, &home, &["create", "Nested upper git", "--body", "b"]);
-    assert_eq!(code, 0, "{err}");
-    let wt = add_task_worktree(&repo, &tmp, "wt-nested-upper-git", "task/mrg-1", "main");
-    fs::write(wt.join("c.txt"), "c\n").unwrap();
-    run_git(&wt, &["add", "c.txt"]);
-    run_git(&wt, &["commit", "-m", "c"]);
-
-    let nested_repo = wt.join("ignored-dir/nested");
-    fs::create_dir_all(nested_repo.join(".GIT")).unwrap();
-    fs::write(nested_repo.join(".GIT/HEAD"), "ref: refs/heads/main\n").unwrap();
-    fs::write(nested_repo.join("keep.txt"), "do not delete\n").unwrap();
-
-    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
-    assert_eq!(code, 0, "stderr={err}");
-    assert!(out.contains("merged into local main."), "out={out}");
-    assert!(
-        err.contains(&format!("Kept checkout {}: ", wt.display()))
-            && err.contains("nested Git repository"),
-        "expected nested Git repository Kept checkout notice for .GIT, got: {err}"
-    );
-    assert!(
-        nested_repo.join(".GIT").exists(),
-        "nested .GIT repo must be preserved"
-    );
-    assert_eq!(
-        fs::read_to_string(nested_repo.join("keep.txt")).unwrap(),
-        "do not delete\n"
-    );
-}
-
-#[test]
-fn merge_lock_not_held_across_pre_and_post_merge_hooks() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    let (code, _, err) = invoke(&repo, &home, &["create", "Hook lock check", "--body", "b"]);
-    assert_eq!(code, 0, "{err}");
-
-    let wt = add_task_worktree(&repo, &tmp, "wt-hook-lock", "task/mrg-1", "main");
-    fs::write(wt.join("task.txt"), "task\n").unwrap();
-    run_git(&wt, &["add", "task.txt"]);
-    run_git(&wt, &["commit", "-m", "task commit"]);
-
-    // Diverge main so a 3-way merge executes all four hooks:
-    // pre-merge-commit, prepare-commit-msg, commit-msg, and post-merge.
-    fs::write(repo.join("main.txt"), "main\n").unwrap();
-    run_git(&repo, &["add", "main.txt"]);
-    run_git(&repo, &["commit", "-m", "main commit"]);
-
-    let hooks_dir = home.join("hooks-lock-check");
-    run_git(
-        &repo,
-        &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
-    );
-
-    let hook_names = [
-        "pre-merge-commit",
-        "prepare-commit-msg",
-        "commit-msg",
-        "post-merge",
-    ];
-    for hook_name in hook_names {
-        let json_out = home.join(format!("status-{hook_name}.json"));
-        let cleanup_check = if hook_name == "pre-merge-commit" {
-            format!(
-                "(cd '{}' && '{}' cleanup --apply)\n",
-                repo.display(),
-                TASKS_BIN
-            )
-        } else {
-            String::new()
-        };
-        write_hook(
-            &hooks_dir,
-            hook_name,
-            &format!(
-                "#!/bin/sh\nset -e\n(cd '{}' && '{}' status --json) > '{}'\n{cleanup_check}",
-                repo.display(),
-                TASKS_BIN,
-                json_out.display(),
-            ),
-        );
-    }
-
-    let out = tasks_cmd(&repo, &home)
-        .args(["merge", "1"])
-        .output()
-        .expect("spawn tasks merge");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success(),
-        "tasks merge failed:\nstdout={stdout}\nstderr={stderr}"
-    );
-    assert!(
-        stdout.contains("MRG-1 (Hook lock check) merged into local main."),
-        "stdout={stdout}"
-    );
-    assert!(
-        !stderr.contains("post-merge failed"),
-        "post-merge must succeed cleanly:\nstderr={stderr}"
-    );
-
-    for hook_name in hook_names {
-        let json_out = home.join(format!("status-{hook_name}.json"));
-        let raw = fs::read_to_string(&json_out)
-            .unwrap_or_else(|e| panic!("missing status JSON for {hook_name}: {e}"));
-        let parsed: serde_json::Value = serde_json::from_str(&raw)
-            .unwrap_or_else(|e| panic!("invalid status JSON for {hook_name}: {e}\nraw={raw}"));
-        assert_eq!(
-            parsed["merging"],
-            serde_json::Value::Bool(false),
-            "merge.lock must NOT be held during {hook_name}; status JSON:\n{raw}"
-        );
-    }
-}
-
-#[test]
-fn concurrent_metadata_update_during_pre_merge_commit_fails_cas_without_overwriting() {
-    // 1. Concurrent close of the task on `refs/heads/tasks` (keeping the same `Topic:`)
-    //    during `pre-merge-commit` must fail CAS publication cleanly rather than
-    //    silently overwriting the ticket to `Status: merged` or `Status: blocked`.
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        let (code, _, err) = invoke(&repo, &home, &["create", "Stale close", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-
-        let wt = add_task_worktree(&repo, &tmp, "wt-stale-close", "task/mrg-1", "main");
-        fs::write(wt.join("task.txt"), "task\n").unwrap();
-        run_git(&wt, &["add", "task.txt"]);
-        run_git(&wt, &["commit", "-m", "task commit"]);
-
-        // Diverge main so 3-way merge runs `pre-merge-commit`.
-        fs::write(repo.join("main.txt"), "main\n").unwrap();
-        run_git(&repo, &["add", "main.txt"]);
-        run_git(&repo, &["commit", "-m", "main commit"]);
-
-        let before_main = run_git(&repo, &["rev-parse", "main"]).trim().to_owned();
-        let tasks_dir = repo.join("tasks");
-        let task_file = tasks_dir.join("MRG-1 Stale close.md");
-        let post_merge_marker = home.join("post-merge-should-not-run");
-
-        let hooks_dir = home.join("hooks-stale-close");
-        run_git(
-            &repo,
-            &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
-        );
-        write_hook(
-            &hooks_dir,
-            "pre-merge-commit",
-            &format!(
-                r#"#!/bin/sh
-set -e
-awk '{{ if ($0 == "Status: open") print "Status: closed"; else print }}' '{task_file}' > '{task_file}.tmp'
-mv '{task_file}.tmp' '{task_file}'
-git -C '{tasks_dir}' add .
-git -C '{tasks_dir}' -c commit.gpgsign=false -c user.name=Concurrent -c user.email=concurrent@example.com commit -q -m "concurrent close MRG-1"
-"#,
-                task_file = task_file.display(),
-                tasks_dir = tasks_dir.display(),
-            ),
-        );
-        write_hook(
-            &hooks_dir,
-            "post-merge",
-            &format!("#!/bin/sh\ntouch '{}'\n", post_merge_marker.display()),
-        );
-
-        let (code, _, err) = run_tasks_piped(&repo, &home, &["merge", "1"], &[]);
-        assert_eq!(
-            code, 1,
-            "merge must fail when refs/heads/tasks updates the task during pre-merge-commit"
-        );
-        assert!(
-            err.contains("refs/heads/tasks"),
-            "expected stale refs/heads/tasks CAS diagnostic, got:\n{err}"
-        );
-        assert_eq!(
-            run_git(&repo, &["rev-parse", "main"]).trim(),
-            before_main,
-            "main must remain untouched when metadata CAS fails"
-        );
-        assert!(
-            !post_merge_marker.exists(),
-            "post-merge must not run when publication is rejected"
-        );
-
-        let env = clean_env(&home);
-        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-        let store = TaskStore::open(&opened, &env).unwrap();
-        let ticket = store.read(1).unwrap();
-        assert_eq!(
-            ticket.status, "closed",
-            "concurrent Status: closed must be preserved, not overwritten:\n{}",
-            ticket.content
-        );
-        assert!(
-            fs::read_to_string(&task_file)
-                .unwrap()
-                .contains("Status: closed"),
-            "tasks/ worktree must still show Status: closed"
-        );
-    }
-
-    // 2. Concurrent `.tasks.yml` edit on `refs/heads/tasks` during `pre-merge-commit`
-    //    must also fail CAS publication cleanly without mutating `main`.
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        run_git(&repo, &["branch", "develop", "main"]);
-        let (code, _, err) = invoke(&repo, &home, &["create", "Stale config", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-
-        let wt = add_task_worktree(&repo, &tmp, "wt-stale-cfg", "task/mrg-1", "main");
-        fs::write(wt.join("task.txt"), "task\n").unwrap();
-        run_git(&wt, &["add", "task.txt"]);
-        run_git(&wt, &["commit", "-m", "task commit"]);
-
-        fs::write(repo.join("main.txt"), "main\n").unwrap();
-        run_git(&repo, &["add", "main.txt"]);
-        run_git(&repo, &["commit", "-m", "main commit"]);
-
-        let before_main = run_git(&repo, &["rev-parse", "main"]).trim().to_owned();
-        let tasks_dir = repo.join("tasks");
-        let cfg_file = tasks_dir.join(".tasks.yml");
-
-        let hooks_dir = home.join("hooks-stale-cfg");
-        run_git(
-            &repo,
-            &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
-        );
-        write_hook(
-            &hooks_dir,
-            "pre-merge-commit",
-            &format!(
-                r#"#!/bin/sh
-set -e
-printf 'prefix: MRG\ndefault_target_branch: develop\n' > '{cfg_file}'
-git -C '{tasks_dir}' add .tasks.yml
-git -C '{tasks_dir}' -c commit.gpgsign=false -c user.name=Concurrent -c user.email=concurrent@example.com commit -q -m "retarget default branch"
-"#,
-                cfg_file = cfg_file.display(),
-                tasks_dir = tasks_dir.display(),
-            ),
-        );
-
-        let (code, _, err) = run_tasks_piped(&repo, &home, &["merge", "1"], &[]);
-        assert_eq!(
-            code, 1,
-            "merge must fail when .tasks.yml changes during pre-merge-commit"
-        );
-        assert!(
-            err.contains("refs/heads/tasks"),
-            "expected stale refs/heads/tasks CAS diagnostic, got:\n{err}"
-        );
-        assert_eq!(
-            run_git(&repo, &["rev-parse", "main"]).trim(),
-            before_main,
-            "main must remain untouched when .tasks.yml changes during hooks"
-        );
-        assert!(
-            fs::read_to_string(&cfg_file)
-                .unwrap()
-                .contains("default_target_branch: develop")
-        );
-    }
-
-    // 3. Concurrent destination branch advance while unlocked during `pre-merge-commit`
-    //    is detected under `merge.lock` and cleanly retried against the new tip.
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        let (code, _, err) = invoke(&repo, &home, &["create", "Dest moved", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-
-        let wt = add_task_worktree(&repo, &tmp, "wt-dest-moved", "task/mrg-1", "main");
-        fs::write(wt.join("task.txt"), "from task\n").unwrap();
-        run_git(&wt, &["add", "task.txt"]);
-        run_git(&wt, &["commit", "-m", "task commit"]);
-
-        fs::write(repo.join("main1.txt"), "main 1\n").unwrap();
-        run_git(&repo, &["add", "main1.txt"]);
-        run_git(&repo, &["commit", "-m", "main commit 1"]);
-
-        let once_marker = home.join("moved-once");
-        let hook_count = home.join("hook-runs.log");
-        let hooks_dir = home.join("hooks-dest-moved");
-        run_git(
-            &repo,
-            &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
-        );
-        write_hook(
-            &hooks_dir,
-            "pre-merge-commit",
-            &format!(
-                r#"#!/bin/sh
-set -e
-echo run >> '{hook_count}'
-if [ ! -f '{once_marker}' ]; then
-    touch '{once_marker}'
-    printf 'concurrent main\n' > '{repo}/main2.txt'
-    git -C '{repo}' add main2.txt
-    git -C '{repo}' -c commit.gpgsign=false -c user.name=Concurrent -c user.email=concurrent@example.com commit -q -m "concurrent main commit"
-fi
-"#,
-                hook_count = hook_count.display(),
-                once_marker = once_marker.display(),
-                repo = repo.display(),
-            ),
-        );
-
-        let (code, out, err) = run_tasks_piped(&repo, &home, &["merge", "1"], &[]);
-        assert_eq!(
-            code, 0,
-            "merge must retry cleanly when dest_ref moves while unlocked:\nout={out}\nerr={err}"
-        );
-        assert_eq!(
-            fs::read_to_string(repo.join("main1.txt")).unwrap(),
-            "main 1\n"
-        );
-        assert_eq!(
-            fs::read_to_string(repo.join("main2.txt")).unwrap(),
-            "concurrent main\n"
-        );
-        assert_eq!(
-            fs::read_to_string(repo.join("task.txt")).unwrap(),
-            "from task\n"
-        );
-        assert_eq!(
-            fs::read_to_string(&hook_count).unwrap().lines().count(),
-            2,
-            "pre-merge-commit should re-run on the rebuilt merge commit after dest_ref moved"
-        );
-        let env = clean_env(&home);
-        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-        let store = TaskStore::open(&opened, &env).unwrap();
-        assert_eq!(store.read(1).unwrap().status, "merged");
-    }
-}
-
-#[test]
-fn hook_dirtied_ticket_during_pre_merge_commit_fails_as_stale_metadata_without_blocking() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    let (code, _, err) = invoke(&repo, &home, &["create", "Hook dirty draft", "--body", "b"]);
-    assert_eq!(code, 0, "{err}");
-
-    let wt = add_task_worktree(&repo, &tmp, "wt-hook-dirty", "task/mrg-1", "main");
-    fs::write(wt.join("task.txt"), "task\n").unwrap();
-    run_git(&wt, &["add", "task.txt"]);
-    run_git(&wt, &["commit", "-m", "task commit"]);
-
-    // Diverge main so 3-way merge runs `pre-merge-commit`.
-    fs::write(repo.join("main.txt"), "main\n").unwrap();
-    run_git(&repo, &["add", "main.txt"]);
-    run_git(&repo, &["commit", "-m", "main commit"]);
-
-    let before_main = run_git(&repo, &["rev-parse", "main"]).trim().to_owned();
-    let before_tasks_head = run_git(&repo, &["rev-parse", "refs/heads/tasks"])
-        .trim()
-        .to_owned();
-    let task_file = repo.join("tasks/MRG-1 Hook dirty draft.md");
-    let original_ticket = fs::read_to_string(&task_file).unwrap();
-    let draft_line = "Uncommitted draft edit from pre-merge-commit";
-    let expected_draft = format!("{original_ticket}\n{draft_line}\n");
-    let post_merge_marker = home.join("post-merge-should-not-run");
-
-    let hooks_dir = home.join("hooks-dirty-ticket");
-    run_git(
-        &repo,
-        &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
-    );
-    write_hook(
-        &hooks_dir,
-        "pre-merge-commit",
-        &format!(
-            "#!/bin/sh\nset -e\nprintf '\\n{draft_line}\\n' >> '{}'\n",
-            task_file.display(),
-        ),
-    );
-    write_hook(
-        &hooks_dir,
-        "post-merge",
-        &format!("#!/bin/sh\ntouch '{}'\n", post_merge_marker.display()),
-    );
-
-    let (code, _, err) = run_tasks_piped(&repo, &home, &["merge", "1"], &[]);
-    assert_eq!(
-        code, 1,
-        "merge must fail when pre-merge-commit leaves uncommitted edits on the ticket"
-    );
-    assert_eq!(
-        err.matches("has uncommitted changes on selected paths")
-            .count(),
-        1,
-        "dirty-ticket error should be reported once without a secondary blocked-recording error, got:\n{err}"
-    );
-    assert!(
-        !err.contains("blocked"),
-        "merge must not attempt or report blocked-status recording for a hook-dirtied ticket, got:\n{err}"
-    );
-    assert_eq!(
-        run_git(&repo, &["rev-parse", "main"]).trim(),
-        before_main,
-        "main must remain untouched when the ticket is dirtied during pre-merge-commit"
-    );
-    assert_eq!(
-        run_git(&repo, &["rev-parse", "refs/heads/tasks"]).trim(),
-        before_tasks_head,
-        "refs/heads/tasks must not be updated to blocked when the ticket is dirtied"
-    );
-    assert!(
-        !post_merge_marker.exists(),
-        "post-merge must not run when publication is rejected"
-    );
-    assert_eq!(
-        fs::read_to_string(&task_file).unwrap(),
-        expected_draft,
-        "uncommitted draft edit in tasks/ must be preserved verbatim"
-    );
-
-    let env = clean_env(&home);
-    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-    let store = TaskStore::open(&opened, &env).unwrap();
-    let ticket = store.read(1).unwrap();
-    assert_eq!(
-        ticket.status, "open",
-        "committed ticket status must remain open, not blocked:\n{}",
-        ticket.content
-    );
-    let state_dir = repo_state_dir(&opened.common_dir);
-    assert!(
-        read_task_session(&state_dir, 1).unwrap().is_none(),
-        "StaleMetadata abort should not write a blocked session failure reason"
-    );
-}
-
-#[test]
-fn auto_removal_protects_uncommitted_working_topics_and_rejects_corrupt_working_tickets() {
-    // 1. An uncommitted ticket in `tasks/` specifying `Topic: task/mrg-1` must
-    //    prevent post-merge auto-removal from deleting the task checkout.
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        let (code, _, err) = invoke(&repo, &home, &["create", "Working topic", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-
-        let wt = add_task_worktree(&repo, &tmp, "wt-working-topic", "task/mrg-1", "main");
-        fs::write(wt.join("feat.txt"), "feat\n").unwrap();
-        run_git(&wt, &["add", "feat.txt"]);
-        run_git(&wt, &["commit", "-m", "feat"]);
-
-        fs::write(
-            repo.join("tasks/MRG-2 Followup.md"),
-            "# MRG-2: Followup\n\nStatus: open\nTopic: TASK/MRG-1\n\n## Description\n\nTargets task/mrg-1.\n",
-        )
-        .unwrap();
-
-        let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
-        assert_eq!(code, 0, "stderr={err}");
-        assert!(out.contains("merged into local main."), "out={out}");
-        assert!(
-            err.contains(&format!("Kept checkout {}: ", wt.display()))
-                && err.contains(
-                    "branch is the recorded destination for MRG-2; retarget that task first"
-                ),
-            "expected uncommitted working topic to protect checkout, got: {err}"
-        );
-        assert!(
-            wt.exists(),
-            "task worktree must be kept when an uncommitted working ticket targets its branch"
-        );
-    }
-
-    // 2. An uncommitted corrupt/conflicted sibling ticket in `tasks/` must cause
-    //    `recorded_topics()` to fail closed and preserve the task checkout.
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        let (code, _, err) = invoke(&repo, &home, &["create", "Corrupt sibling", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-
-        let wt = add_task_worktree(&repo, &tmp, "wt-corrupt-sibling", "task/mrg-1", "main");
-        fs::write(wt.join("feat.txt"), "feat\n").unwrap();
-        run_git(&wt, &["add", "feat.txt"]);
-        run_git(&wt, &["commit", "-m", "feat"]);
-
-        fs::write(
-            repo.join("tasks/MRG-2 Conflicted.md"),
-            "# MRG-2: Conflicted\n\n<<<<<<< HEAD\nStatus: open\nTopic: task/mrg-1\n=======\nStatus: open\n>>>>>>> other\n",
-        )
-        .unwrap();
-
-        let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
-        assert_eq!(code, 0, "stderr={err}");
-        assert!(out.contains("merged into local main."), "out={out}");
-        assert!(
-            err.contains(&format!("Kept checkout {}: ", wt.display()))
-                && err.contains("merge conflict"),
-            "expected corrupt working ticket to fail closed during auto-removal, got: {err}"
-        );
-        assert!(
-            wt.exists(),
-            "task worktree must be kept when working_topics encounters conflict markers"
-        );
-    }
-}
-
-#[test]
-fn auto_removal_fails_closed_on_ticket_read_errors_and_pinned_refs() {
-    // Helper: runs `merge_task_with_presentation_and_cwd` with `mutate` invoked
-    // right after `commit_status_for_topic` and immediately before
-    // `auto_remove_merged_checkout`.
-    fn run_with_pre_removal_mutation(
-        label: &str,
-        mutate: impl FnOnce(&Path, &Path, &Path),
-        expected_err_substr: &str,
-    ) {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        let (code, _, err) = invoke(&repo, &home, &["create", label, "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-
-        let wt = add_task_worktree(&repo, &tmp, "wt-case", "task/mrg-1", "main");
-        fs::write(wt.join("feat.txt"), "feat\n").unwrap();
-        run_git(&wt, &["add", "feat.txt"]);
-        run_git(&wt, &["commit", "-m", "feat"]);
-
-        let env = clean_env(&home);
-        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-        let mut store = TaskStore::open(&opened, &env).unwrap();
-        let ticket_path = repo.join("tasks").join(format!("MRG-1 {label}.md"));
-        let repo_clone = repo.clone();
-        let wt_clone = wt.clone();
-        let mut out = TriggerWriter::new("merged into local ", move || {
-            mutate(&repo_clone, &ticket_path, &wt_clone);
-        });
-        let mut err_buf = Vec::new();
-        merge_task_with_presentation_and_cwd(
-            &opened,
-            &env,
-            &mut store,
-            &repo,
-            1,
-            None,
-            &test_sig_env(),
-            &mut out,
-            &mut err_buf,
-            Presentation::default(),
-            Presentation::default(),
-        )
-        .unwrap_or_else(|e| panic!("[{label}] merge_task failed: {e:?}"));
-
-        let out_str = out.into_string();
-        let err_str = String::from_utf8_lossy(&err_buf);
-        assert!(
-            out_str.contains("merged into local main."),
-            "[{label}] out={out_str}"
-        );
-        assert!(
-            err_str.contains(&format!("Kept checkout {}: ", wt.display()))
-                && err_str.contains(expected_err_substr),
-            "[{label}] expected Kept checkout containing {expected_err_substr:?}, got: {err_str}"
-        );
-        assert!(
-            wt.exists(),
-            "[{label}] task worktree must be kept on auto-removal failure"
-        );
-    }
-
-    // 1. Committed merge conflict markers in the ticket file.
-    run_with_pre_removal_mutation(
-        "Conflict markers",
-        |repo, ticket_path, _| {
-            fs::write(
-                ticket_path,
-                "# MRG-1: Conflict markers\n\n<<<<<<< HEAD\nStatus: merged\n=======\nStatus: open\nTopic: other\n>>>>>>> branch\n",
-            )
-            .unwrap();
-            let tasks_dir = repo.join("tasks");
-            run_git(&tasks_dir, &["add", "."]);
-            run_git(
-                &tasks_dir,
-                &["commit", "-m", "corrupt ticket with conflict"],
-            );
-        },
-        "merge conflict",
-    );
-
-    // 2. Duplicate ticket file for the same number.
-    run_with_pre_removal_mutation(
-        "Duplicate ticket",
-        |repo, _, _| {
-            fs::write(
-                repo.join("tasks/MRG-1 Duplicate copy.md"),
-                "# MRG-1: Duplicate copy\n\nStatus: merged\n",
-            )
-            .unwrap();
-        },
-        "expected one MRG-1 task",
-    );
-
-    // 3. Invalid UTF-8 bytes in the ticket file.
-    run_with_pre_removal_mutation(
-        "Invalid utf8",
-        |_, ticket_path, _| {
-            fs::write(ticket_path, [0xff, 0xfe, 0x00]).unwrap();
-        },
-        "UTF-8",
-    );
-
-    // 4. Missing checked-out ticket file (still committed on `refs/heads/tasks`).
-    run_with_pre_removal_mutation(
-        "Missing file",
-        |_, ticket_path, _| {
-            fs::remove_file(ticket_path).unwrap();
-        },
-        "missing from the shared checkout",
-    );
-
-    // 5. Destination branch rewound after publication (no longer contains task tip).
-    run_with_pre_removal_mutation(
-        "Rewound dest",
-        |repo, _, _| {
-            let parent = run_git(repo, &["rev-parse", "main~1"]).trim().to_owned();
-            run_git(repo, &["update-ref", "refs/heads/main", &parent]);
-        },
-        "branch is not merged into local main",
-    );
-
-    // 6. Source branch moved before auto-removal (pinned by `RefTransaction::lock_refs`).
-    run_with_pre_removal_mutation(
-        "Moved source",
-        |_, _, wt| {
-            fs::write(wt.join("extra.txt"), "extra\n").unwrap();
-            run_git(wt, &["add", "extra.txt"]);
-            run_git(wt, &["commit", "-m", "extra commit"]);
-        },
-        "refs/heads/task/mrg-1",
-    );
-
-    // 7. Concurrent locks on `refs/heads/tasks`, `dest_ref`, or `source.head.branch`
-    //    held across auto-removal each fail `RefTransaction::lock_refs` and keep the checkout.
-    for locked_ref in [
-        "refs/heads/tasks",
-        "refs/heads/main",
-        "refs/heads/task/mrg-1",
-    ] {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        let (code, _, err) = invoke(&repo, &home, &["create", "Locked ref", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-
-        let wt = add_task_worktree(&repo, &tmp, "wt-locked-ref", "task/mrg-1", "main");
-        fs::write(wt.join("feat.txt"), "feat\n").unwrap();
-        run_git(&wt, &["add", "feat.txt"]);
-        run_git(&wt, &["commit", "-m", "feat"]);
-
-        let env = clean_env(&home);
-        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-        let mut store = TaskStore::open(&opened, &env).unwrap();
-
-        let mut held_tx: Option<RefTransaction<'_>> = None;
-        let mut out = TriggerWriter::new("merged into local ", || {
-            let head = reference_exact(&opened, locked_ref).unwrap().id.unwrap();
-            let mut expected = BTreeMap::new();
-            expected.insert(locked_ref.to_string(), Some(head));
-            held_tx = Some(RefTransaction::lock_refs(&opened, &expected).unwrap());
-        });
-        let mut err_buf = Vec::new();
-        merge_task_with_presentation_and_cwd(
-            &opened,
-            &env,
-            &mut store,
-            &repo,
-            1,
-            None,
-            &test_sig_env(),
-            &mut out,
-            &mut err_buf,
-            Presentation::default(),
-            Presentation::default(),
-        )
-        .unwrap();
-
-        assert!(
-            out.fired(),
-            "expected pre-removal hook to acquire {locked_ref} lock"
-        );
-        drop(out);
-        assert!(
-            held_tx.is_some(),
-            "expected pre-removal hook to acquire {locked_ref} lock"
-        );
-        let err_str = String::from_utf8_lossy(&err_buf);
-        assert!(
-            err_str.contains(&format!("Kept checkout {}: ", wt.display()))
-                && err_str.contains(locked_ref),
-            "expected Kept checkout due to locked {locked_ref}, got: {err_str}"
-        );
-        assert!(
-            wt.exists(),
-            "task worktree must be kept when {locked_ref} cannot be pinned"
-        );
-    }
-}
-
-#[test]
-fn auto_removal_waits_for_transient_merge_lock_and_removes_checkout() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    let wt = setup_committed_task_worktree(
-        &repo,
-        &home,
-        &tmp,
-        "Transient merge lock",
-        "wt-transient-lock",
-        "feat.txt",
-        "feat\n",
-    );
-
-    let env = clean_env(&home);
-    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-    let mut store = TaskStore::open(&opened, &env).unwrap();
-    let state_dir = repo_state_dir(&opened.common_dir);
-    let merge_lock_path = state_dir.join("merge.lock");
-    let lease_path = checkout_use_lock_path(&state_dir, "MRG-1");
-
-    let done = Arc::new(AtomicBool::new(false));
-    let done_for_cb = Arc::clone(&done);
-    let (handle_tx, handle_rx) = std::sync::mpsc::channel();
-
-    let mut out = TriggerWriter::new("merged into local ", move || {
-        // Hold `merge.lock` exclusively right before `auto_remove_merged_checkout`
-        // starts, simulating a sibling worker acquiring `merge.lock` after
-        // `publish_merge` releases it.
-        let merge_lock = StateLock::try_exclusive(&merge_lock_path).unwrap();
-        let handle = std::thread::spawn(move || {
-            // `auto_remove_merged_checkout` acquires the checkout-use lease
-            // before waiting on `merge.lock`. Wait until it holds the lease
-            // (or finishes early on regression), verify it remains blocked on
-            // `merge.lock`, then release `merge.lock`.
-            wait_until(
-                Duration::from_secs(15),
-                "auto_remove_merged_checkout holding checkout lease while waiting on merge.lock",
-                || {
-                    probe_lock_held(&lease_path).unwrap_or(false)
-                        || done_for_cb.load(Ordering::Acquire)
-                },
-            );
-            let entered = probe_lock_held(&lease_path).unwrap_or(false);
-            let still_waiting = if entered {
-                std::thread::sleep(Duration::from_millis(50));
-                probe_lock_held(&lease_path).unwrap_or(false)
-            } else {
-                false
-            };
-            drop(merge_lock);
-            entered && still_waiting
-        });
-        handle_tx.send(handle).unwrap();
-    });
-    let mut err_buf = Vec::new();
-    let merge_res = merge_task_with_presentation_and_cwd(
-        &opened,
-        &env,
-        &mut store,
-        &repo,
-        1,
-        None,
-        &test_sig_env(),
-        &mut out,
-        &mut err_buf,
-        Presentation::default(),
-        Presentation::default(),
-    );
-    done.store(true, Ordering::Release);
-    let observed_wait = handle_rx
-        .try_recv()
-        .ok()
-        .map(|releaser| releaser.join().unwrap())
-        .unwrap_or(false);
-
-    merge_res.expect("merge_task must succeed");
-    let out_str = out.into_string();
-    let err_str = String::from_utf8_lossy(&err_buf);
-    assert!(out_str.contains("merged into local main."), "out={out_str}");
-    assert!(
-        observed_wait,
-        "expected auto_remove_merged_checkout to hold checkout lease and wait while merge.lock was held; stderr={err_str}"
-    );
-    assert!(
-        !err_str.contains("Kept checkout"),
-        "expected merged checkout to be removed cleanly, got: {err_str}"
-    );
-    assert!(
-        !wt.exists(),
-        "merged task worktree must be removed once transient merge.lock is released"
-    );
-}
-
-#[test]
 fn merge_reports_invalid_checkout_when_nested_worktree_loses_git_file() {
     let tmp = TempDir::new().unwrap();
     let (repo, home) = init_tasks_repo(&tmp, "MRG");
@@ -2878,337 +802,215 @@ fn merge_reports_invalid_checkout_when_nested_worktree_loses_git_file() {
 }
 
 #[test]
-fn publish_merge_phase2_coordinates_with_metadata_lock_and_external_store_ref_lock() {
-    // 1. Metadata lock + `refs/heads/tasks.lock` held right as `publish_merge`
-    //    enters Phase 2 (the exact race window between Worker A's
-    //    `commit_status_for_topic` and Worker B's Phase 2 `RefTransaction::prepare`):
-    //    Phase 2 waits on `metadata_lock_path` after acquiring `merge.lock`, then
-    //    catches up to the unrelated `refs/heads/tasks` advance without failing or
-    //    marking the task `blocked`.
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        let (code, _, err) = invoke(&repo, &home, &["create", "Worker B task", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-        let (code, _, err) = invoke(&repo, &home, &["create", "Worker A task", "--body", "a"]);
-        assert_eq!(code, 0, "{err}");
+fn publish_merge_phase2_waits_for_metadata_lock_and_catches_up_to_unrelated_store_advance() {
+    // Metadata lock + `refs/heads/tasks.lock` held right as `publish_merge`
+    // enters Phase 2 (the exact race window between Worker A's
+    // `commit_status_for_topic` and Worker B's Phase 2 `RefTransaction::prepare`):
+    // Phase 2 waits on `metadata_lock_path` after acquiring `merge.lock`, then
+    // catches up to the unrelated `refs/heads/tasks` advance without failing or
+    // marking the task `blocked`.
+    let tmp = TempDir::new().unwrap();
+    let mut paused = setup_phase2_paused_merge(
+        &tmp,
+        "Worker B task",
+        &[("Worker A task", "a")],
+        "wt-phase2-meta",
+        "worker-b.txt",
+        "worker b\n",
+        "hooks-phase2-meta",
+    );
 
-        let wt = add_task_worktree(&repo, &tmp, "wt-phase2-meta", "task/mrg-1", "main");
-        fs::write(wt.join("worker-b.txt"), "worker b\n").unwrap();
-        run_git(&wt, &["add", "worker-b.txt"]);
-        run_git(&wt, &["commit", "-m", "worker b commit"]);
+    let before_main = run_git(&paused.repo, &["rev-parse", "main"])
+        .trim()
+        .to_owned();
+    let env = clean_env(&paused.home);
+    let opened = open_fail_closed(&paused.repo, &env, &OpenHooks::default()).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let merge_lock_path = state_dir.join("merge.lock");
+    let meta_lock_path = metadata_lock_path(&opened.common_dir);
 
-        // Diverge `main` so a 3-way merge runs `pre-merge-commit` right before Phase 2.
-        fs::write(repo.join("main.txt"), "main\n").unwrap();
-        run_git(&repo, &["add", "main.txt"]);
-        run_git(&repo, &["commit", "-m", "main commit"]);
-
-        let hook_ready = home.join("phase2-hook-ready");
-        let hook_go = home.join("phase2-hook-go");
-        let hooks_dir = home.join("hooks-phase2-meta");
-        run_git(
-            &repo,
-            &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
-        );
-        write_hook(
-            &hooks_dir,
-            "pre-merge-commit",
-            &format!(
-                "#!/bin/sh\nset -e\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.01; done\n",
-                hook_ready.display(),
-                hook_go.display(),
-            ),
-        );
-
-        let before_main = run_git(&repo, &["rev-parse", "main"]).trim().to_owned();
-        let env = clean_env(&home);
-        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-        let state_dir = repo_state_dir(&opened.common_dir);
-        let merge_lock_path = state_dir.join("merge.lock");
-        let meta_lock_path = metadata_lock_path(&opened.common_dir);
-
-        let child = ChildGuard::new(
-            tasks_cmd(&repo, &home)
-                .args(["merge", "1"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("spawn tasks merge 1"),
-        );
-
-        wait_until(Duration::from_secs(15), "pre-merge-commit ready", || {
-            hook_ready.exists()
-        });
-
-        // Hold `metadata_lock` AND a prepared `RefTransaction` on `refs/heads/tasks`
-        // (committing an unrelated update to MRG-2), then release `pre-merge-commit`
-        // so `tasks merge 1` enters Phase 2.
-        let held_meta_lock = StateLock::try_exclusive(&meta_lock_path).unwrap();
-        let tasks_head = reference_exact(&opened, "refs/heads/tasks")
-            .unwrap()
-            .id
-            .unwrap();
-        let base_tree = opened
-            .repo
-            .find_commit(tasks_head)
-            .unwrap()
-            .tree_id()
-            .unwrap()
-            .detach();
-        let updated_task2 = "# MRG-2: Worker A task\n\nStatus: merged\n\n## Description\n\na\n";
-        let blob2 = opened
-            .repo
-            .write_blob(updated_task2.as_bytes())
-            .unwrap()
-            .detach();
-        let new_tree = tasks::transactions::edit_tree(
-            &opened,
-            Some(base_tree),
-            &[tasks::transactions::TreeEdit {
-                path: "MRG-2 Worker A task.md".to_string(),
-                entry: Some((blob2, 0o100644)),
-            }],
-        )
+    // Hold `metadata_lock` AND a prepared `RefTransaction` on `refs/heads/tasks`
+    // (committing an unrelated update to MRG-2), then release `pre-merge-commit`
+    // so `tasks merge 1` enters Phase 2.
+    let held_meta_lock = StateLock::try_exclusive(&meta_lock_path).unwrap();
+    let tasks_head = reference_exact(&opened, "refs/heads/tasks")
+        .unwrap()
+        .id
         .unwrap();
-        let actor = ActorSignature {
-            name: "Worker A".into(),
-            email: "worker-a@example.invalid".into(),
-            unix_seconds: 1_700_000_200,
-            offset_minutes: 0,
-        };
-        let payload = commit_buffer(
-            &opened,
-            new_tree,
-            &[tasks_head],
-            &actor,
-            &actor,
-            "chore: record merged for MRG-2\n",
-        )
+    let base_tree = opened
+        .repo
+        .find_commit(tasks_head)
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+    let updated_task2 = "# MRG-2: Worker A task\n\nStatus: merged\n\n## Description\n\na\n";
+    let blob2 = opened
+        .repo
+        .write_blob(updated_task2.as_bytes())
+        .unwrap()
+        .detach();
+    let new_tree = tasks::transactions::edit_tree(
+        &opened,
+        Some(base_tree),
+        &[tasks::transactions::TreeEdit {
+            path: "MRG-2 Worker A task.md".to_string(),
+            entry: Some((blob2, 0o100644)),
+        }],
+    )
+    .unwrap();
+    let actor = ActorSignature {
+        name: "Worker A".into(),
+        email: "worker-a@example.invalid".into(),
+        unix_seconds: 1_700_000_200,
+        offset_minutes: 0,
+    };
+    let payload = commit_buffer(
+        &opened,
+        new_tree,
+        &[tasks_head],
+        &actor,
+        &actor,
+        "chore: record merged for MRG-2\n",
+    )
+    .unwrap();
+    let parsed = gix::objs::CommitRef::from_bytes(&payload, opened.repo.object_hash()).unwrap();
+    let new_tasks_commit = opened
+        .repo
+        .write_object(gix::objs::Commit::try_from(parsed).unwrap())
+        .unwrap()
+        .detach();
+    let mut expected = BTreeMap::new();
+    expected.insert("refs/heads/tasks".to_string(), Some(tasks_head));
+    let tasks_tx = RefTransaction::prepare(
+        &opened,
+        Some("refs/heads/tasks"),
+        Some(new_tasks_commit),
+        &expected,
+        Some(actor),
+        "chore: record merged for MRG-2",
+    )
+    .unwrap();
+
+    fs::write(&paused.hook_go, "go\n").unwrap();
+
+    // Wait until `tasks merge 1` enters Phase 2 (`merge.lock` held while blocked
+    // on `metadata_lock`).
+    wait_until(
+        Duration::from_secs(15),
+        "worker B acquiring merge.lock in Phase 2",
+        || {
+            if let Some(status) = paused.child.try_wait().expect("try_wait tasks merge 1") {
+                panic!("tasks merge 1 exited early ({status}) before acquiring merge.lock");
+            }
+            probe_lock_held(&merge_lock_path).unwrap_or(false)
+        },
+    );
+    assert_eq!(
+        run_git(&paused.repo, &["rev-parse", "main"]).trim(),
+        before_main,
+        "main must not advance while metadata_lock is held"
+    );
+
+    // Publish Worker A's metadata update and mirror `tasks/` worktree before
+    // dropping `metadata_lock`.
+    tasks_tx.commit().unwrap();
+    fs::write(
+        paused.repo.join("tasks/MRG-2 Worker A task.md"),
+        updated_task2,
+    )
+    .unwrap();
+    run_git(
+        &paused.repo.join("tasks"),
+        &["reset", "--mixed", "-q", "HEAD"],
+    );
+    drop(held_meta_lock);
+
+    let out = paused.child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "tasks merge 1 must succeed after metadata_lock contention:\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(paused.repo.join("worker-b.txt")).unwrap(),
+        "worker b\n"
+    );
+    let store = TaskStore::open(&opened, &env).unwrap();
+    assert_eq!(store.read(1).unwrap().status, "merged");
+    assert_eq!(store.read(2).unwrap().status, "merged");
+}
+
+#[test]
+fn publish_merge_phase2_retries_transient_external_store_ref_lock() {
+    // External transient `refs/heads/tasks.lock` held WITHOUT `metadata_lock`
+    // (simulating an external `git` process): Phase 2 retries `RefTxError::Locked`
+    // cleanly until the external lock clears.
+    let tmp = TempDir::new().unwrap();
+    let mut paused = setup_phase2_paused_merge(
+        &tmp,
+        "External lock",
+        &[],
+        "wt-ext-lock",
+        "ext.txt",
+        "ext\n",
+        "hooks-ext-lock",
+    );
+
+    let env = clean_env(&paused.home);
+    let opened = open_fail_closed(&paused.repo, &env, &OpenHooks::default()).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let merge_lock_path = state_dir.join("merge.lock");
+    let meta_lock_path = metadata_lock_path(&opened.common_dir);
+
+    // Hold ONLY `refs/heads/tasks.lock` (no `metadata_lock`), then let Phase 2 proceed.
+    let tasks_head = reference_exact(&opened, "refs/heads/tasks")
+        .unwrap()
+        .id
         .unwrap();
-        let parsed = gix::objs::CommitRef::from_bytes(&payload, opened.repo.object_hash()).unwrap();
-        let new_tasks_commit = opened
-            .repo
-            .write_object(gix::objs::Commit::try_from(parsed).unwrap())
-            .unwrap()
-            .detach();
-        let mut expected = BTreeMap::new();
-        expected.insert("refs/heads/tasks".to_string(), Some(tasks_head));
-        let tasks_tx = RefTransaction::prepare(
-            &opened,
-            Some("refs/heads/tasks"),
-            Some(new_tasks_commit),
-            &expected,
-            Some(actor),
-            "chore: record merged for MRG-2",
-        )
-        .unwrap();
+    let mut expected = BTreeMap::new();
+    expected.insert("refs/heads/tasks".to_string(), Some(tasks_head));
+    let ext_lock = RefTransaction::lock_refs(&opened, &expected).unwrap();
 
-        fs::write(&hook_go, "go\n").unwrap();
+    fs::write(&paused.hook_go, "go\n").unwrap();
 
-        // Wait until `tasks merge 1` enters Phase 2 (`merge.lock` held while blocked
-        // on `metadata_lock`).
-        wait_until(
-            Duration::from_secs(15),
-            "worker B acquiring merge.lock in Phase 2",
-            || probe_lock_held(&merge_lock_path).unwrap_or(false),
-        );
-        assert_eq!(
-            run_git(&repo, &["rev-parse", "main"]).trim(),
-            before_main,
-            "main must not advance while metadata_lock is held"
-        );
+    // Wait until `tasks merge 1` holds BOTH `merge.lock` and `metadata_lock`,
+    // proving it has entered the Phase 2 `RefTransaction::prepare` retry loop.
+    wait_until(
+        Duration::from_secs(15),
+        "worker entering Phase 2 with both merge.lock and metadata_lock",
+        || {
+            if let Some(status) = paused.child.try_wait().expect("try_wait tasks merge 1") {
+                panic!("tasks merge 1 exited early ({status}) before holding both Phase 2 locks");
+            }
+            probe_lock_held(&merge_lock_path).unwrap_or(false)
+                && probe_lock_held(&meta_lock_path).unwrap_or(false)
+        },
+    );
+    assert!(
+        paused
+            .child
+            .try_wait()
+            .expect("try_wait tasks merge 1 before releasing ext_lock")
+            .is_none(),
+        "tasks merge 1 must still be alive while waiting on external refs/heads/tasks.lock"
+    );
+    drop(ext_lock);
 
-        // Publish Worker A's metadata update and mirror `tasks/` worktree before
-        // dropping `metadata_lock`.
-        tasks_tx.commit().unwrap();
-        fs::write(repo.join("tasks/MRG-2 Worker A task.md"), updated_task2).unwrap();
-        run_git(&repo.join("tasks"), &["reset", "--mixed", "-q", "HEAD"]);
-        drop(held_meta_lock);
-
-        let out = child.wait_with_output().unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            out.status.success(),
-            "tasks merge 1 must succeed after metadata_lock contention:\nstdout={stdout}\nstderr={stderr}"
-        );
-        assert_eq!(
-            fs::read_to_string(repo.join("worker-b.txt")).unwrap(),
-            "worker b\n"
-        );
-        let store = TaskStore::open(&opened, &env).unwrap();
-        assert_eq!(store.read(1).unwrap().status, "merged");
-        assert_eq!(store.read(2).unwrap().status, "merged");
-    }
-
-    // 2. External transient `refs/heads/tasks.lock` held WITHOUT `metadata_lock`
-    //    (simulating an external `git` process): Phase 2 retries `RefTxError::Locked`
-    //    cleanly until the external lock clears and still fails closed if the
-    //    external commit modified the merging task.
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        let (code, _, err) = invoke(&repo, &home, &["create", "External lock", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-
-        let wt = add_task_worktree(&repo, &tmp, "wt-ext-lock", "task/mrg-1", "main");
-        fs::write(wt.join("ext.txt"), "ext\n").unwrap();
-        run_git(&wt, &["add", "ext.txt"]);
-        run_git(&wt, &["commit", "-m", "ext commit"]);
-
-        fs::write(repo.join("main.txt"), "main\n").unwrap();
-        run_git(&repo, &["add", "main.txt"]);
-        run_git(&repo, &["commit", "-m", "main commit"]);
-
-        let hook_ready = home.join("ext-hook-ready");
-        let hook_go = home.join("ext-hook-go");
-        let hooks_dir = home.join("hooks-ext-lock");
-        run_git(
-            &repo,
-            &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
-        );
-        write_hook(
-            &hooks_dir,
-            "pre-merge-commit",
-            &format!(
-                "#!/bin/sh\nset -e\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.01; done\n",
-                hook_ready.display(),
-                hook_go.display(),
-            ),
-        );
-
-        let env = clean_env(&home);
-        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-        let state_dir = repo_state_dir(&opened.common_dir);
-        let merge_lock_path = state_dir.join("merge.lock");
-        let meta_lock_path = metadata_lock_path(&opened.common_dir);
-
-        let child = ChildGuard::new(
-            tasks_cmd(&repo, &home)
-                .args(["merge", "1"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("spawn tasks merge 1"),
-        );
-
-        wait_until(
-            Duration::from_secs(15),
-            "ext pre-merge-commit ready",
-            || hook_ready.exists(),
-        );
-
-        // Hold ONLY `refs/heads/tasks.lock` (no `metadata_lock`), then let Phase 2 proceed.
-        let tasks_head = reference_exact(&opened, "refs/heads/tasks")
-            .unwrap()
-            .id
-            .unwrap();
-        let mut expected = BTreeMap::new();
-        expected.insert("refs/heads/tasks".to_string(), Some(tasks_head));
-        let ext_lock = RefTransaction::lock_refs(&opened, &expected).unwrap();
-
-        fs::write(&hook_go, "go\n").unwrap();
-
-        // Wait until `tasks merge 1` holds BOTH `merge.lock` and `metadata_lock`,
-        // proving it has entered the Phase 2 `RefTransaction::prepare` retry loop.
-        wait_until(
-            Duration::from_secs(15),
-            "worker entering Phase 2 with both merge.lock and metadata_lock",
-            || {
-                probe_lock_held(&merge_lock_path).unwrap_or(false)
-                    && probe_lock_held(&meta_lock_path).unwrap_or(false)
-            },
-        );
-        std::thread::sleep(Duration::from_millis(50));
-        drop(ext_lock);
-
-        let out = child.wait_with_output().unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            out.status.success(),
-            "tasks merge 1 must retry transient external refs/heads/tasks.lock:\nstdout={stdout}\nstderr={stderr}"
-        );
-        assert_eq!(fs::read_to_string(repo.join("ext.txt")).unwrap(), "ext\n");
-        let store = TaskStore::open(&opened, &env).unwrap();
-        assert_eq!(store.read(1).unwrap().status, "merged");
-    }
-
-    // 3. Neither `merge.lock` nor `metadata_lock` is held across any of the four
-    //    external Git hooks (`pre-merge-commit`, `prepare-commit-msg`,
-    //    `commit-msg`, `post-merge`): running `tasks create` inside every hook
-    //    (and `tasks cleanup --apply` inside `pre-merge-commit`) succeeds cleanly
-    //    without deadlock or stale-lock failure.
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        let (code, _, err) = invoke(&repo, &home, &["create", "Hooks unlocked", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-
-        let wt = add_task_worktree(&repo, &tmp, "wt-hooks-unlocked", "task/mrg-1", "main");
-        fs::write(wt.join("hooked.txt"), "hooked\n").unwrap();
-        run_git(&wt, &["add", "hooked.txt"]);
-        run_git(&wt, &["commit", "-m", "hooked commit"]);
-
-        fs::write(repo.join("main.txt"), "main\n").unwrap();
-        run_git(&repo, &["add", "main.txt"]);
-        run_git(&repo, &["commit", "-m", "main commit"]);
-
-        let hooks_dir = home.join("hooks-meta-unlocked");
-        run_git(
-            &repo,
-            &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
-        );
-        for hook_name in [
-            "pre-merge-commit",
-            "prepare-commit-msg",
-            "commit-msg",
-            "post-merge",
-        ] {
-            let cleanup = if hook_name == "pre-merge-commit" {
-                format!(
-                    "(cd '{}' && '{}' cleanup --apply)\n",
-                    repo.display(),
-                    TASKS_BIN
-                )
-            } else {
-                String::new()
-            };
-            write_hook(
-                &hooks_dir,
-                hook_name,
-                &format!(
-                    "#!/bin/sh\nset -e\n(cd '{}' && '{}' create 'Created in {hook_name}' --body 'hook')\n{cleanup}",
-                    repo.display(),
-                    TASKS_BIN,
-                ),
-            );
-        }
-
-        let out = tasks_cmd(&repo, &home)
-            .args(["merge", "1"])
-            .output()
-            .expect("spawn tasks merge 1");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            out.status.success(),
-            "merge must succeed when all four hooks run tasks create:\nstdout={stdout}\nstderr={stderr}"
-        );
-        assert!(
-            !stderr.contains("post-merge failed"),
-            "post-merge must succeed cleanly:\nstderr={stderr}"
-        );
-        let env = clean_env(&home);
-        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-        let store = TaskStore::open(&opened, &env).unwrap();
-        assert_eq!(store.read(1).unwrap().status, "merged");
-        for n in 2..=5 {
-            assert_eq!(store.read(n).unwrap().status, "open");
-        }
-    }
+    let out = paused.child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "tasks merge 1 must retry transient external refs/heads/tasks.lock:\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(paused.repo.join("ext.txt")).unwrap(),
+        "ext\n"
+    );
+    let store = TaskStore::open(&opened, &env).unwrap();
+    assert_eq!(store.read(1).unwrap().status, "merged");
 }
 
 #[test]
