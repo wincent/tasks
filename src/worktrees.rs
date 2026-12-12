@@ -18,6 +18,7 @@ use crate::discovery::{
     ConfigRecord, ConfigScope, DiscoveryEnv, OpenedRepository, lexically_clean, parse_git_bool,
     prospective_worktree_config,
 };
+use crate::inspect::reference_exact;
 use crate::safe_fs::{
     MAX_COMMONDIR_BYTES, MAX_HEAD_BYTES, SafeFsError, ensure_worktree_empty_dir,
     read_bounded_regular_file, validate_worktree_rel_path, write_worktree_file,
@@ -703,16 +704,11 @@ pub fn add_attached_worktree(
                 .join(destination),
         )
     };
-    let reference = opened
-        .repo
-        .find_reference(branch)
-        .map_err(|e| format!("lookup worktree branch: {e}"))?;
-    let commit_id = match reference.target() {
-        gix::refs::TargetRef::Object(id) => id.to_owned(),
-        gix::refs::TargetRef::Symbolic(_) => {
-            return Err("worktree branch must not be symbolic".to_string());
-        }
-    };
+    let target =
+        reference_exact(opened, branch).map_err(|e| format!("lookup worktree branch: {e}"))?;
+    let commit_id = target
+        .id
+        .ok_or_else(|| "worktree branch must not be symbolic".to_string())?;
     let tree_id = opened
         .repo
         .find_commit(commit_id)

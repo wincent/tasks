@@ -2469,3 +2469,119 @@ fn add_worktree_rejects_symlinked_and_non_directory_common_worktrees_dir() {
         "outside symlink target must remain empty on race symlink refusal"
     );
 }
+
+#[test]
+fn add_attached_worktree_enforces_exact_ref_casing_and_rejects_symbolic_branch() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.name", "Worktree Tester"]);
+    run_git(
+        &repo_dir,
+        &["config", "user.email", "worktree@example.invalid"],
+    );
+    fs::write(repo_dir.join("a.txt"), "hello\n").unwrap();
+    run_git(&repo_dir, &["add", "a.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+    run_git(&repo_dir, &["branch", "Task/demo-1"]);
+    run_git(
+        &repo_dir,
+        &[
+            "symbolic-ref",
+            "refs/heads/sym-branch",
+            "refs/heads/Task/demo-1",
+        ],
+    );
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let expected_tip = reference_exact(&opened, "refs/heads/Task/demo-1")
+        .unwrap()
+        .id
+        .expect("direct branch ref");
+
+    // 1. Differently-cased loose ref must be rejected without creating worktree or admin dir.
+    let wt_loose_case = tmp.path().join("wt-loose-case");
+    let loose_case_err = add_attached_worktree(
+        &opened,
+        &env,
+        "wt-loose-case",
+        &wt_loose_case,
+        "refs/heads/task/demo-1",
+    )
+    .unwrap_err();
+    assert!(
+        loose_case_err.contains("lookup worktree branch"),
+        "expected branch lookup error for wrong-cased loose ref, got: {loose_case_err}"
+    );
+    let case_insensitive_fs =
+        fs::symlink_metadata(opened.common_dir.join("refs/heads/task/demo-1")).is_ok();
+    if case_insensitive_fs {
+        assert!(
+            loose_case_err.contains("casing mismatch"),
+            "expected explicit casing mismatch on case-insensitive FS, got: {loose_case_err}"
+        );
+    }
+    assert!(
+        !wt_loose_case.exists() && !opened.common_dir.join("worktrees/wt-loose-case").exists(),
+        "wrong-cased loose ref refusal must not create worktree or admin dir"
+    );
+
+    // 2. Symbolic branch ref must be rejected without creating worktree or admin dir.
+    let wt_sym = tmp.path().join("wt-sym");
+    let sym_err = add_attached_worktree(&opened, &env, "wt-sym", &wt_sym, "refs/heads/sym-branch")
+        .unwrap_err();
+    assert!(
+        sym_err.contains("worktree branch must not be symbolic"),
+        "expected symbolic branch refusal, got: {sym_err}"
+    );
+    assert!(
+        !wt_sym.exists() && !opened.common_dir.join("worktrees/wt-sym").exists(),
+        "symbolic branch refusal must not create worktree or admin dir"
+    );
+
+    // 3. Differently-cased packed ref must also be rejected without creating worktree or admin dir.
+    run_git(&repo_dir, &["pack-refs", "--all"]);
+    assert!(
+        !opened.common_dir.join("refs/heads/Task/demo-1").exists(),
+        "expected Task/demo-1 to be packed"
+    );
+    let opened_packed = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let wt_packed_case = tmp.path().join("wt-packed-case");
+    let packed_case_err = add_attached_worktree(
+        &opened_packed,
+        &env,
+        "wt-packed-case",
+        &wt_packed_case,
+        "refs/heads/task/demo-1",
+    )
+    .unwrap_err();
+    assert!(
+        packed_case_err.contains("lookup worktree branch"),
+        "expected branch lookup error for wrong-cased packed ref, got: {packed_case_err}"
+    );
+    assert!(
+        !wt_packed_case.exists()
+            && !opened_packed
+                .common_dir
+                .join("worktrees/wt-packed-case")
+                .exists(),
+        "wrong-cased packed ref refusal must not create worktree or admin dir"
+    );
+
+    // 4. Exact-cased ref still attaches cleanly.
+    let wt_exact = tmp.path().join("wt-exact");
+    add_attached_worktree(
+        &opened_packed,
+        &env,
+        "wt-exact",
+        &wt_exact,
+        "refs/heads/Task/demo-1",
+    )
+    .unwrap();
+    let opened_wt = open_fail_closed(&wt_exact, &env, &OpenHooks::default()).unwrap();
+    let wt_head = read_head(&opened_wt).unwrap();
+    assert_eq!(wt_head.branch.as_deref(), Some("refs/heads/Task/demo-1"));
+    assert_eq!(wt_head.id, Some(expected_tip));
+}
