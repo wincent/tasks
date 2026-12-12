@@ -1340,3 +1340,58 @@ fn tasks_pi_interactive_rejects_mid_run_topic_retarget() {
         before_topic
     );
 }
+
+#[test]
+fn tasks_run_auto_merge_rejects_mid_run_topic_retarget() {
+    let (env, before_main, before_topic) =
+        setup_mid_run_retarget_fixture("Auto merge retarget", true, true);
+
+    let (code, out, err) = env.run_tasks(&["run", "1"], &[]);
+    assert_ne!(
+        code, 0,
+        "mid-run topic change must abort auto-merge:\nout={out}\nerr={err}"
+    );
+    assert!(
+        err.contains("topic changed during the run from \"main\" to \"topic/new\""),
+        "expected mid-run topic change error, got:\n{err}"
+    );
+    assert_eq!(
+        run_git(&env.repo_dir, &["rev-parse", "main"]).trim(),
+        before_main,
+        "old target branch main must NOT be mutated"
+    );
+    assert_eq!(
+        run_git(&env.repo_dir, &["rev-parse", "topic/new"]).trim(),
+        before_topic,
+        "new target branch must NOT be mutated without review"
+    );
+
+    let log = run_git(&env.repo_dir, &["log", "--format=%s", "refs/heads/tasks"]);
+    assert!(
+        log.contains("chore: record active for RTG-1"),
+        "expected chore: record active commit subject, got:\n{log}"
+    );
+}
+
+#[test]
+fn tasks_run_no_change_close_uses_run_result_heading() {
+    let env = TestEnv::new("MRG");
+    env.create_task("No changes", "b");
+    env.install_mock_pi(
+        "#!/bin/sh\nprintf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Already satisfied.\"}]}}\\n'\n",
+    );
+
+    let (code, _, err) = env.run_tasks(&["run", "1"], &[]);
+    assert_eq!(code, 0, "no-change run failed:\n{err}");
+    let subj = run_git(
+        &env.repo_dir,
+        &["log", "-1", "--format=%s", "refs/heads/tasks"],
+    );
+    assert_eq!(subj.trim(), "chore: record closed for MRG-1");
+    assert_eq!(env.task_status(1), "closed");
+    let content = env.task_content(1);
+    assert!(
+        content.contains("## Run result (") && content.contains("Already satisfied."),
+        "expected ## Run result heading on no-change close, got:\n{content}"
+    );
+}

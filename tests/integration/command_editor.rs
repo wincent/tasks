@@ -6,7 +6,8 @@ use std::time::Duration;
 use crate::common::{make_fifo, spawn_fifo_writer};
 use crate::fixtures::{
     PtyRunConfig, TASKS_BIN, init_tasks_repo, init_tasks_repo_with, invoke_cli, invoke_cli_stdin,
-    isolated_cmd, run_git, run_tasks_pty_combined, run_tasks_ui_pty, wait_until, write_executable,
+    isolated_cmd, run_git, run_tasks_pty_combined, run_tasks_ui_pty, tasks_cmd, wait_until,
+    write_executable,
 };
 use tempfile::TempDir;
 
@@ -18,19 +19,37 @@ const GIT_IDENTITY_VARS: &[&str] = &[
     "EMAIL",
 ];
 
-fn setup_repo() -> (TempDir, PathBuf) {
+fn setup_repo() -> (TempDir, PathBuf, PathBuf) {
     let tmp = TempDir::new().unwrap();
-    let (root, _home) = init_tasks_repo(&tmp, "EXAMPLE");
-    (tmp, root)
+    let (root, home) = init_tasks_repo(&tmp, "EXAMPLE");
+    (tmp, root, home)
+}
+
+fn setup_repo_with_target() -> (TempDir, PathBuf, PathBuf, PathBuf) {
+    let (tmp, root, home) = setup_repo();
+    let (code, out, err) = invoke_cli(&root, &home, &["create", "Target", "--body", "Orig"]);
+    assert_eq!(code, 0, "{err}");
+    (tmp, root, home, PathBuf::from(out.trim()))
+}
+
+fn write_sentinel_editor(home: &Path) -> (PathBuf, PathBuf) {
+    let marker = home.join("editor-ran");
+    let sentinel_editor = home.join("sentinel.sh");
+    write_executable(
+        &sentinel_editor,
+        r#"#!/bin/sh
+echo ran > "$TEST_MARKER"
+"#,
+    );
+    (sentinel_editor, marker)
 }
 
 #[test]
-fn empty_body_rejection_and_fifo_body_file_across_commands() {
-    let (tmp, root) = setup_repo();
-    let home = tmp.path();
+fn empty_body_and_body_file_rejected_across_commands() {
+    let (_tmp, root, home) = setup_repo();
 
     // Seed task 1 so comment/close/edit have a target.
-    let (code, _, err) = invoke_cli(&root, home, &["create", "Seed", "--body", "Initial"]);
+    let (code, _, err) = invoke_cli(&root, &home, &["create", "Seed", "--body", "Initial"]);
     assert_eq!(code, 0, "{err}");
 
     let empty_file = home.join("empty.txt");
@@ -57,38 +76,73 @@ fn empty_body_rejection_and_fifo_body_file_across_commands() {
             let mut argv = cmd_prefix.clone();
             argv.extend(extra);
             let (code, out, err) = match stdin_data {
-                Some(bytes) => invoke_cli_stdin(&root, home, &argv, bytes),
-                None => invoke_cli(&root, home, &argv),
+                Some(bytes) => invoke_cli_stdin(&root, &home, &argv, bytes),
+                None => invoke_cli(&root, &home, &argv),
             };
             assert_eq!(code, 1, "argv={argv:?} out={out:?} err={err:?}");
             assert_eq!(err, "tasks: task text must not be empty\n", "argv={argv:?}");
             assert!(out.is_empty(), "argv={argv:?} out={out:?}");
         }
     }
+}
 
-    // FIFO --body-file succeeds on comment and close as well as create.
+#[test]
+fn body_file_supports_fifo_and_process_substitution_across_commands() {
+    let (_tmp, root, home) = setup_repo();
+
+    // Named pipe (FIFO) passed via --body-file succeeds on create, comment, and close.
+    let create_fifo = home.join("create-body.fifo");
+    make_fifo(&create_fifo);
+    let writer = spawn_fifo_writer(&create_fifo, b"Description delivered via FIFO\n");
+    let (code, _, err) = invoke_cli(
+        &root,
+        &home,
+        &[
+            "create",
+            "FIFO Task",
+            "--body-file",
+            create_fifo.to_str().unwrap(),
+        ],
+    );
+    writer.finish().unwrap();
+    assert_eq!(code, 0, "FIFO create --body-file failed: {err}");
+
     for (idx, op) in ["comment", "close"].iter().enumerate() {
         let fifo = home.join(format!("note-{idx}.fifo"));
         make_fifo(&fifo);
         let writer = spawn_fifo_writer(&fifo, format!("FIFO {op} note\n"));
         let (code, _, err) = invoke_cli(
             &root,
-            home,
+            &home,
             &[op, "1", "--body-file", fifo.to_str().unwrap()],
         );
         writer.finish().unwrap();
         assert_eq!(code, 0, "fifo {op} failed: {err}");
     }
-    let (code, shown, _) = invoke_cli(&root, home, &["show", "1", "--raw"]);
-    assert_eq!(code, 0);
+    let (code, shown, show_err) = invoke_cli(&root, &home, &["show", "1", "--raw"]);
+    assert_eq!(code, 0, "{show_err}");
+    assert!(shown.contains("Description delivered via FIFO"), "{shown}");
     assert!(shown.contains("FIFO comment note"), "{shown}");
     assert!(shown.contains("FIFO close note"), "{shown}");
     assert!(shown.contains("Status: closed"), "{shown}");
 
-    // Process substitution <(cmd) succeeds for comment on a fresh task.
-    let (code, _, err) = invoke_cli(&root, home, &["create", "ProcSub", "--body", "Base"]);
-    assert_eq!(code, 0, "{err}");
-    let ps_out = isolated_cmd("bash", &root, home)
+    // Shell process substitution <(cmd) succeeds for both create and comment.
+    let ps_create = isolated_cmd("bash", &root, &home)
+        .args([
+            "-c",
+            r#""$1" create "Proc Sub Task" --body-file <(printf 'From process substitution\n')"#,
+            "bash",
+            TASKS_BIN,
+        ])
+        .output()
+        .expect("run bash process substitution for create");
+    assert_eq!(
+        ps_create.status.code(),
+        Some(0),
+        "process substitution create --body-file failed: {}",
+        String::from_utf8_lossy(&ps_create.stderr)
+    );
+    let ps_comment = isolated_cmd("bash", &root, &home)
         .args([
             "-c",
             r#""$1" comment 2 --body-file <(printf 'From proc sub\n')"#,
@@ -96,23 +150,120 @@ fn empty_body_rejection_and_fifo_body_file_across_commands() {
             TASKS_BIN,
         ])
         .output()
-        .expect("run bash process substitution");
+        .expect("run bash process substitution for comment");
     assert_eq!(
-        ps_out.status.code(),
+        ps_comment.status.code(),
         Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&ps_out.stderr)
+        "process substitution comment --body-file failed: {}",
+        String::from_utf8_lossy(&ps_comment.stderr)
     );
-    let (code, shown2, _) = invoke_cli(&root, home, &["show", "2", "--raw"]);
-    assert_eq!(code, 0);
+    let (code, shown2, show2_err) = invoke_cli(&root, &home, &["show", "2", "--raw"]);
+    assert_eq!(code, 0, "{show2_err}");
+    assert!(shown2.contains("From process substitution"), "{shown2}");
     assert!(shown2.contains("From proc sub"), "{shown2}");
 }
 
 #[test]
+fn body_file_rejects_directory_and_enforces_8_mib_limit() {
+    let (_tmp, root, home) = setup_repo();
+    let (code, _, err) = invoke_cli(&root, &home, &["create", "Seed", "--body", "Initial"]);
+    assert_eq!(code, 0, "{err}");
+
+    // Directory passed to --body-file is rejected.
+    let body_dir = home.join("body-dir");
+    fs::create_dir(&body_dir).unwrap();
+    let (code, _, dir_err) = invoke_cli(
+        &root,
+        &home,
+        &[
+            "create",
+            "Dir Task",
+            "--body-file",
+            body_dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 1);
+    assert!(
+        dir_err.to_ascii_lowercase().contains("is a directory"),
+        "expected directory error, got: {dir_err}"
+    );
+
+    // --body-file exceeding 8 MiB is rejected with the byte limit.
+    let huge_body = home.join("huge-body.txt");
+    let oversized = vec![b'a'; (8 << 20) + 1];
+    fs::write(&huge_body, &oversized).unwrap();
+    let (code, _, huge_err) = invoke_cli(
+        &root,
+        &home,
+        &[
+            "create",
+            "Huge Task",
+            "--body-file",
+            huge_body.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 1);
+    assert!(
+        huge_err.contains("file exceeds maximum size of 8388608 bytes"),
+        "expected 8 MiB limit error, got: {huge_err}"
+    );
+
+    // --body-file - (stdin) exceeding 8 MiB is rejected with the same byte limit,
+    // both via CliContext stdin (create and comment) and via the tasks binary's
+    // real stdin stream.
+    let (code, _, stdin_err) = invoke_cli_stdin(
+        &root,
+        &home,
+        &["create", "Huge Stdin Task", "--body-file", "-"],
+        &oversized,
+    );
+    assert_eq!(code, 1);
+    assert!(
+        stdin_err.contains("file exceeds maximum size of 8388608 bytes"),
+        "expected 8 MiB limit error on stdin, got: {stdin_err}"
+    );
+
+    let (code, _, comment_stdin_err) = invoke_cli_stdin(
+        &root,
+        &home,
+        &["comment", "1", "--body-file", "-"],
+        &oversized,
+    );
+    assert_eq!(code, 1);
+    assert!(
+        comment_stdin_err.contains("file exceeds maximum size of 8388608 bytes"),
+        "expected 8 MiB limit error on comment stdin, got: {comment_stdin_err}"
+    );
+
+    let bin_out = tasks_cmd(&root, &home)
+        .args(["create", "Huge Stdin Binary Task", "--body-file", "-"])
+        .stdin(std::process::Stdio::from(
+            fs::File::open(&huge_body).unwrap(),
+        ))
+        .output()
+        .expect("run tasks with oversized stdin");
+    assert_eq!(bin_out.status.code(), Some(1));
+    let bin_err = String::from_utf8_lossy(&bin_out.stderr);
+    assert!(
+        bin_err.contains("file exceeds maximum size of 8388608 bytes"),
+        "expected 8 MiB limit error from binary stdin, got: {bin_err}"
+    );
+
+    // --body-file - (stdin) at exactly 8 MiB succeeds.
+    let exact_limit = vec![b'b'; 8 << 20];
+    let (code, _, exact_err) = invoke_cli_stdin(
+        &root,
+        &home,
+        &["create", "Exact Limit Stdin Task", "--body-file", "-"],
+        &exact_limit,
+    );
+    assert_eq!(code, 0, "exact 8 MiB stdin failed: {exact_err}");
+}
+
+#[test]
 fn interactive_editor_stdout_to_stderr_and_state_dir_draft_paths() {
-    let (tmp, root) = setup_repo();
-    let home = tmp.path();
-    let state_dir = fs::canonicalize(&root).unwrap().join(".git/tasks");
+    let (_tmp, root, home) = setup_repo();
+    let state_dir = root.join(".git/tasks");
     let record_file = home.join("editor-record.txt");
     let editor = home.join("editor.sh");
     write_executable(
@@ -132,7 +283,7 @@ printf '%s' "$TEST_NEW_CONTENT" > "$draft"
     // 1. create
     let (code, stdout, stderr) = run_tasks_ui_pty(
         &root,
-        home,
+        &home,
         &["create", "Interactive task"],
         PtyRunConfig::interactive(&[
             ("VISUAL", editor.to_str().unwrap()),
@@ -186,7 +337,7 @@ printf '%s' "$TEST_NEW_CONTENT" > "$draft"
     let edited_content = orig_content.replace("Created body via editor", "Edited body via editor");
     let (code, stdout, stderr) = run_tasks_ui_pty(
         &root,
-        home,
+        &home,
         &["edit", "1"],
         PtyRunConfig::interactive(&[
             ("VISUAL", editor.to_str().unwrap()),
@@ -231,7 +382,7 @@ printf '%s' "$TEST_NEW_CONTENT" > "$draft"
     for (op, body) in [("comment", "Editor comment\n"), ("close", "Editor close\n")] {
         let (code, stdout, stderr) = run_tasks_ui_pty(
             &root,
-            home,
+            &home,
             &[op, "1"],
             PtyRunConfig::interactive(&[
                 ("VISUAL", editor.to_str().unwrap()),
@@ -264,24 +415,9 @@ printf '%s' "$TEST_NEW_CONTENT" > "$draft"
 }
 
 #[test]
-fn preflights_before_editor_and_spawn_and_nonzero_exit_handling() {
-    let (tmp, root) = setup_repo();
-    let home = tmp.path();
-    let state_dir = root.join(".git/tasks");
-    let (code, out, err) = invoke_cli(&root, home, &["create", "Target", "--body", "Orig"]);
-    assert_eq!(code, 0, "{err}");
-    let task_path = PathBuf::from(out.trim());
+fn invalid_visual_quoting_fails_before_editor_prompt() {
+    let (_tmp, root, home, _task_path) = setup_repo_with_target();
 
-    let marker = home.join("editor-ran");
-    let sentinel_editor = home.join("sentinel.sh");
-    write_executable(
-        &sentinel_editor,
-        r#"#!/bin/sh
-echo ran > "$TEST_MARKER"
-"#,
-    );
-
-    // 1. Bad $VISUAL quoting fails BEFORE printing stderr prompt or creating draft dirs.
     for args in [
         vec!["create", "Quoted"],
         vec!["comment", "1"],
@@ -290,7 +426,7 @@ echo ran > "$TEST_MARKER"
     ] {
         let (code, stdout, stderr) = run_tasks_ui_pty(
             &root,
-            home,
+            &home,
             &args,
             PtyRunConfig::interactive(&[("VISUAL", "'unterminated")]),
         );
@@ -305,8 +441,13 @@ echo ran > "$TEST_MARKER"
             "prompt printed before validating $VISUAL: args={args:?} stderr={stderr:?}"
         );
     }
+}
 
-    // 2. Missing Git actor identity fails BEFORE launching the editor.
+#[test]
+fn missing_git_identity_fails_before_launching_editor() {
+    let (_tmp, root, home, _task_path) = setup_repo_with_target();
+    let (sentinel_editor, marker) = write_sentinel_editor(&home);
+
     run_git(&root, &["config", "--unset-all", "user.name"]);
     run_git(&root, &["config", "--unset-all", "user.email"]);
     for args in [
@@ -317,7 +458,7 @@ echo ran > "$TEST_MARKER"
     ] {
         let (code, _, stderr) = run_tasks_ui_pty(
             &root,
-            home,
+            &home,
             &args,
             PtyRunConfig::interactive(&[
                 ("VISUAL", sentinel_editor.to_str().unwrap()),
@@ -331,8 +472,13 @@ echo ran > "$TEST_MARKER"
             "editor ran despite missing identity for {args:?}"
         );
     }
+}
 
-    // 3. Dirty target task file fails BEFORE launching editor for comment/close/edit.
+#[test]
+fn dirty_task_file_fails_before_launching_editor() {
+    let (_tmp, root, home, task_path) = setup_repo_with_target();
+    let (sentinel_editor, marker) = write_sentinel_editor(&home);
+
     let orig_bytes = fs::read(&task_path).unwrap();
     fs::write(
         &task_path,
@@ -342,7 +488,7 @@ echo ran > "$TEST_MARKER"
     for args in [vec!["comment", "1"], vec!["close", "1"], vec!["edit", "1"]] {
         let (code, _, stderr) = run_tasks_ui_pty(
             &root,
-            home,
+            &home,
             &args,
             PtyRunConfig::interactive(&[
                 ("VISUAL", sentinel_editor.to_str().unwrap()),
@@ -355,9 +501,13 @@ echo ran > "$TEST_MARKER"
             "editor ran despite dirty task file for {args:?}"
         );
     }
-    fs::write(&task_path, &orig_bytes).unwrap();
+}
 
-    // 4. Ongoing Git operation in tasks/ fails BEFORE launching editor for create.
+#[test]
+fn ongoing_git_operation_in_tasks_worktree_fails_before_launching_create_editor() {
+    let (_tmp, root, home, _task_path) = setup_repo_with_target();
+    let (sentinel_editor, marker) = write_sentinel_editor(&home);
+
     let tasks_git_dir = root.join(".git/worktrees/tasks");
     fs::write(
         tasks_git_dir.join("MERGE_HEAD"),
@@ -366,7 +516,7 @@ echo ran > "$TEST_MARKER"
     .unwrap();
     let (code, _, stderr) = run_tasks_ui_pty(
         &root,
-        home,
+        &home,
         &["create", "During merge"],
         PtyRunConfig::interactive(&[
             ("VISUAL", sentinel_editor.to_str().unwrap()),
@@ -376,8 +526,13 @@ echo ran > "$TEST_MARKER"
     fs::remove_file(tasks_git_dir.join("MERGE_HEAD")).unwrap();
     assert_eq!(code, 1, "create mid-op stderr={stderr:?}");
     assert!(!marker.exists(), "editor ran despite mid-op tasks worktree");
+}
 
-    // 5. Editor spawn failure cleans up temp dirs and emits Go-aligned cancellation message.
+#[test]
+fn editor_spawn_failure_cleans_up_drafts_without_retaining() {
+    let (_tmp, root, home, _task_path) = setup_repo_with_target();
+    let state_dir = root.join(".git/tasks");
+
     for (args, expected_prefix) in [
         (
             vec!["create", "Spawn fail"],
@@ -392,7 +547,7 @@ echo ran > "$TEST_MARKER"
     ] {
         let (code, _, stderr) = run_tasks_ui_pty(
             &root,
-            home,
+            &home,
             &args,
             PtyRunConfig::interactive(&[("VISUAL", "/nonexistent/tasks-test-editor")]),
         );
@@ -415,13 +570,17 @@ echo ran > "$TEST_MARKER"
             );
         }
     }
+}
 
-    // 6. Non-zero editor exit: create/comment/close clean up; edit retains draft.
+#[test]
+fn nonzero_editor_exit_cleans_up_body_drafts_and_retains_edit_draft() {
+    let (_tmp, root, home, _task_path) = setup_repo_with_target();
     let fail_editor = home.join("fail-editor.sh");
     write_executable(
         &fail_editor,
         "#!/bin/sh\nprintf 'partial' > \"$1\"\nexit 7\n",
     );
+
     for (args, op) in [
         (vec!["create", "Fail exit"], "task creation"),
         (vec!["comment", "1"], "task comment"),
@@ -429,7 +588,7 @@ echo ran > "$TEST_MARKER"
     ] {
         let (code, _, stderr) = run_tasks_ui_pty(
             &root,
-            home,
+            &home,
             &args,
             PtyRunConfig::interactive(&[("VISUAL", fail_editor.to_str().unwrap())]),
         );
@@ -444,7 +603,7 @@ echo ran > "$TEST_MARKER"
     }
     let (code, _, stderr) = run_tasks_ui_pty(
         &root,
-        home,
+        &home,
         &["edit", "1"],
         PtyRunConfig::interactive(&[("VISUAL", fail_editor.to_str().unwrap())]),
     );
@@ -461,8 +620,8 @@ echo ran > "$TEST_MARKER"
 
 #[test]
 fn draft_retention_on_post_editor_failures() {
-    let (tmp, root) = setup_repo();
-    let home = tmp.path();
+    let (_tmp, root, home) = setup_repo();
+    let home = home.as_path();
     let (code, out, err) = invoke_cli(&root, home, &["create", "Retain target", "--body", "Orig"]);
     assert_eq!(code, 0, "{err}");
     let task_path = PathBuf::from(out.trim());
@@ -613,8 +772,8 @@ printf 'Body whose commit will fail signing\n' > "$1"
 
 #[test]
 fn comment_close_and_edit_task_lock_scoping() {
-    let (tmp, root) = setup_repo();
-    let home = tmp.path();
+    let (_tmp, root, home) = setup_repo();
+    let home = home.as_path();
     let state_dir = root.join(".git/tasks");
 
     let (code, _, err) = invoke_cli(&root, home, &["create", "Lock test", "--body", "Orig"]);
@@ -739,8 +898,8 @@ awk '{ print; if ($0 == "Status: open") print "Topic: feat/locked" }' "$1" > "$1
 
 #[test]
 fn close_editor_releases_lock_during_edit_and_preserves_concurrent_comment() {
-    let (tmp, root) = setup_repo();
-    let home = tmp.path();
+    let (_tmp, root, home) = setup_repo();
+    let home = home.as_path();
     let state_dir = root.join(".git/tasks");
 
     let (code, _, err) = invoke_cli(
@@ -832,8 +991,8 @@ printf 'Closing note from editor\n' > "$1"
 
 #[test]
 fn archived_rejection_and_conflict_marker_revalidation() {
-    let (tmp, root) = setup_repo();
-    let home = tmp.path();
+    let (_tmp, root, home) = setup_repo();
+    let home = home.as_path();
 
     let (code, _, err) = invoke_cli(&root, home, &["create", "Archive target", "--body", "Orig"]);
     assert_eq!(code, 0, "{err}");
@@ -938,8 +1097,8 @@ fn archived_rejection_and_conflict_marker_revalidation() {
 
 #[test]
 fn edit_self_heal_reserved_topic_and_noop_dirty_check() {
-    let (tmp, root) = setup_repo();
-    let home = tmp.path();
+    let (_tmp, root, home) = setup_repo();
+    let home = home.as_path();
     let tasks_dir = root.join("tasks");
 
     // 1. Self-heal heading/filename mismatch via non-interactive `--title` (both directions).
@@ -1061,12 +1220,12 @@ awk '{ print; if ($0 == "Status: open") print "Topic: Task/Sneaky" }' "$1" > "$1
 
 #[test]
 fn tty_editor_banners_and_empty_cancel_messages() {
-    let (tmp, root) = setup_repo();
-    let home = tmp.path();
+    let (_tmp, root, home) = setup_repo();
+    let home = home.as_path();
     let (code, _, err) = invoke_cli(&root, home, &["create", "First", "--body", "Body"]);
     assert_eq!(code, 0, "{err}");
 
-    let noop_editor = tmp.path().join("ed_noop.sh");
+    let noop_editor = home.join("ed_noop.sh");
     write_executable(&noop_editor, "#!/bin/sh\nexit 0\n");
     let env = [("EDITOR", noop_editor.to_str().unwrap())];
     let cfg = || {
@@ -1111,9 +1270,9 @@ fn tty_editor_banners_and_empty_cancel_messages() {
 #[test]
 fn edit_in_editor_creates_0700_dir_and_0600_draft_and_cleans_up() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = init_tasks_repo_with(&tmp, "T", Some("main"), true).0;
-    let record_file = tmp.path().join("editor-record.txt");
-    let fake_editor = tmp.path().join("fake-editor.sh");
+    let (repo_dir, home) = init_tasks_repo_with(&tmp, "T", Some("main"), true);
+    let record_file = home.join("editor-record.txt");
+    let fake_editor = home.join("fake-editor.sh");
     write_executable(
         &fake_editor,
         &format!(
@@ -1134,7 +1293,7 @@ printf 'Edited body from test\n' > "$draft"
     // Open a PTY so `tasks create` runs interactive `edit_in_editor`.
     let (code, output) = run_tasks_pty_combined(
         &repo_dir,
-        tmp.path(),
+        &home,
         &["create", "Editor permissions check"],
         PtyRunConfig {
             disable_onlcr: false,

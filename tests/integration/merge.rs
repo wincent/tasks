@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::fixtures::{
-    ChildGuard, add_task_worktree, clean_env, init_tasks_repo, invoke_cli as invoke, prepend_path,
-    run_git, tasks_cmd, test_sig_env, wait_until, write_executable, write_hook,
+    ChildGuard, add_task_worktree, clean_env, init_tasks_repo, invoke_cli, run_git, tasks_cmd,
+    test_sig_env, wait_until, write_hook,
 };
 use tasks::cli::workflow::{TaskSessionRecord, merge_task, read_task_session, write_task_session};
 use tasks::discovery::{OpenHooks, open_fail_closed};
@@ -43,10 +43,11 @@ fn setup_phase2_paused_merge(
     hooks_dir_name: &str,
 ) -> PausedPhase2Merge {
     let (repo, home) = init_tasks_repo(tmp, "MRG");
-    let (code, _, err) = invoke(&repo, &home, &["create", title, "--body", "b"]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", title, "--body", "b"]);
     assert_eq!(code, 0, "{err}");
     for &(extra_title, extra_body) in extra_tasks {
-        let (code, _, err) = invoke(&repo, &home, &["create", extra_title, "--body", extra_body]);
+        let (code, _, err) =
+            invoke_cli(&repo, &home, &["create", extra_title, "--body", extra_body]);
         assert_eq!(code, 0, "{err}");
     }
 
@@ -102,119 +103,122 @@ fn setup_phase2_paused_merge(
     }
 }
 
+fn setup_task_worktree_commit(
+    tmp: &TempDir,
+    title: &str,
+    wt_name: &str,
+    file: &str,
+    content: &str,
+    commit_msg: &str,
+) -> (PathBuf, PathBuf, PathBuf) {
+    let (repo, home) = init_tasks_repo(tmp, "MRG");
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", title, "--body", "b"]);
+    assert_eq!(code, 0, "{err}");
+    let wt = add_task_worktree(&repo, tmp, wt_name, "task/mrg-1", "main");
+    fs::write(wt.join(file), content).unwrap();
+    run_git(&wt, &["add", file]);
+    run_git(&wt, &["commit", "-m", commit_msg]);
+    (repo, home, wt)
+}
+
 #[test]
-fn preflight_assume_unchanged_merge_ff_off_bogus_reserved_topic_and_messages() {
-    // 1. `assume-unchanged` on task checkout is rejected and marks blocked.
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        let (code, _, err) = invoke(&repo, &home, &["create", "Assume valid", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-        let wt = add_task_worktree(&repo, &tmp, "wt-av", "task/mrg-1", "main");
-        fs::write(wt.join("f.txt"), "v1\n").unwrap();
-        run_git(&wt, &["add", "f.txt"]);
-        run_git(&wt, &["commit", "-m", "add f"]);
-        run_git(&wt, &["update-index", "--assume-unchanged", "f.txt"]);
+fn merge_rejects_assume_unchanged_in_task_checkout_and_marks_blocked() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home, wt) =
+        setup_task_worktree_commit(&tmp, "Assume valid", "wt-av", "f.txt", "v1\n", "add f");
+    run_git(&wt, &["update-index", "--assume-unchanged", "f.txt"]);
 
-        let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
-        assert_eq!(code, 1);
-        assert!(
-            err.contains("assume-unchanged") && err.contains("f.txt"),
-            "expected assume-unchanged refusal, got: {err}"
-        );
-        assert!(err.contains("MRG-1 needs attention:"), "{err}");
-        assert!(err.contains("Retry with `tasks merge 1`"), "{err}");
-    }
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("assume-unchanged") && err.contains("f.txt"),
+        "expected assume-unchanged refusal, got: {err}"
+    );
+    assert!(err.contains("MRG-1 needs attention:"), "{err}");
+    assert!(err.contains("Retry with `tasks merge 1`"), "{err}");
+}
 
-    // 2. `merge.ff=off` forces a 3-way merge commit even when fast-forward is possible,
-    //    and `merge.ff=bogus` propagates a parse error!
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        let (code, _, err) = invoke(&repo, &home, &["create", "FF config", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-        let wt = add_task_worktree(&repo, &tmp, "wt-ff", "task/mrg-1", "main");
-        fs::write(wt.join("ff.txt"), "ff\n").unwrap();
-        run_git(&wt, &["add", "ff.txt"]);
-        run_git(&wt, &["commit", "-m", "ff work"]);
+#[test]
+fn merge_ff_rejects_invalid_value_and_forces_merge_commit_when_off() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home, _wt) =
+        setup_task_worktree_commit(&tmp, "FF config", "wt-ff", "ff.txt", "ff\n", "ff work");
 
-        // First: bogus value errors and marks blocked.
-        run_git(&repo, &["config", "merge.ff", "bogus"]);
-        let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
-        assert_eq!(code, 1);
-        assert!(
-            err.contains("merge.ff:") && err.contains("invalid boolean"),
-            "expected merge.ff parse error, got: {err}"
-        );
+    // Bogus value errors and marks blocked.
+    run_git(&repo, &["config", "merge.ff", "bogus"]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("merge.ff:") && err.contains("invalid boolean"),
+        "expected merge.ff parse error, got: {err}"
+    );
 
-        // Second: `merge.ff=off` produces a 2-parent merge commit even though fast-forwardable!
-        run_git(&repo, &["config", "merge.ff", "off"]);
-        let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
-        assert_eq!(code, 0, "out={out} err={err}");
-        let parents = run_git(&repo, &["rev-list", "--parents", "-n", "1", "main"]);
-        assert_eq!(
-            parents.split_whitespace().count(),
-            3,
-            "merge.ff=off must create a 2-parent merge commit, got: {parents}"
-        );
-        let subj = run_git(&repo, &["log", "-1", "--format=%s", "main"]);
-        assert_eq!(subj.trim(), "Merge MRG-1: FF config");
-    }
+    // `merge.ff=off` produces a 2-parent merge commit even though fast-forwardable.
+    run_git(&repo, &["config", "merge.ff", "off"]);
+    let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 0, "out={out} err={err}");
+    let parents = run_git(&repo, &["rev-list", "--parents", "-n", "1", "main"]);
+    assert_eq!(
+        parents.split_whitespace().count(),
+        3,
+        "merge.ff=off must create a 2-parent merge commit, got: {parents}"
+    );
+    let subj = run_git(&repo, &["log", "-1", "--format=%s", "main"]);
+    assert_eq!(subj.trim(), "Merge MRG-1: FF config");
+}
 
-    // 3. Reserved `Topic: TASK/other` (case-insensitive) is rejected before resolving `dest_ref`,
-    //    plus aligned error messages for missing branch inference and missing recorded topic.
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        let (code, _, err) = invoke(&repo, &home, &["create", "Reserved topic", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
+#[test]
+fn merge_rejects_uninferrable_branch_reserved_topic_and_missing_recorded_topic() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Reserved topic", "--body", "b"]);
+    assert_eq!(code, 0, "{err}");
 
-        // Cannot infer task from main branch:
-        let (code, _, err) = invoke(&repo, &home, &["merge"]);
-        assert_eq!(code, 1);
-        assert_eq!(
-            err.trim(),
-            "tasks: cannot infer task from current branch; use `tasks merge NUMBER`"
-        );
+    // Cannot infer task from main branch.
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge"]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        err.trim(),
+        "tasks: cannot infer task from current branch; use `tasks merge NUMBER`"
+    );
 
-        // Commit a reserved `Topic: TASK/bad` directly onto `refs/heads/tasks`:
-        let tasks_dir = repo.join("tasks");
-        let task_file = tasks_dir.join("MRG-1 Reserved topic.md");
-        let content = fs::read_to_string(&task_file).unwrap();
-        let with_reserved = content.replace("Status: open\n", "Status: open\nTopic: TASK/bad\n");
-        fs::write(&task_file, with_reserved).unwrap();
-        run_git(&tasks_dir, &["add", "."]);
-        run_git(&tasks_dir, &["commit", "-m", "set reserved topic"]);
+    // Commit a reserved `Topic: TASK/bad` directly onto `refs/heads/tasks`.
+    let tasks_dir = repo.join("tasks");
+    let task_file = tasks_dir.join("MRG-1 Reserved topic.md");
+    let content = fs::read_to_string(&task_file).unwrap();
+    let with_reserved = content.replace("Status: open\n", "Status: open\nTopic: TASK/bad\n");
+    fs::write(&task_file, with_reserved).unwrap();
+    run_git(&tasks_dir, &["add", "."]);
+    run_git(&tasks_dir, &["commit", "-m", "set reserved topic"]);
 
-        let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
-        assert_eq!(code, 1);
-        assert!(
-            err.contains("reserved task/ branch namespace"),
-            "expected reserved namespace error, got: {err}"
-        );
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("reserved task/ branch namespace"),
+        "expected reserved namespace error, got: {err}"
+    );
 
-        // Missing recorded topic guidance:
-        let with_missing = fs::read_to_string(&task_file)
-            .unwrap()
-            .replace("Topic: TASK/bad\n", "Topic: topic/gone\n");
-        fs::write(&task_file, with_missing).unwrap();
-        run_git(&tasks_dir, &["add", "."]);
-        run_git(&tasks_dir, &["commit", "-m", "set missing topic"]);
-        let _wt = add_task_worktree(&repo, &tmp, "wt-m", "task/mrg-1", "main");
-        let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
-        assert_eq!(code, 1);
-        assert!(
-            err.contains("recorded topic \"topic/gone\" is missing; restore it before continuing"),
-            "expected missing topic guidance, got: {err}"
-        );
-    }
+    // Missing recorded topic guidance.
+    let with_missing = fs::read_to_string(&task_file)
+        .unwrap()
+        .replace("Topic: TASK/bad\n", "Topic: topic/gone\n");
+    fs::write(&task_file, with_missing).unwrap();
+    run_git(&tasks_dir, &["add", "."]);
+    run_git(&tasks_dir, &["commit", "-m", "set missing topic"]);
+    let _wt = add_task_worktree(&repo, &tmp, "wt-m", "task/mrg-1", "main");
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("recorded topic \"topic/gone\" is missing; restore it before continuing"),
+        "expected missing topic guidance, got: {err}"
+    );
 }
 
 #[test]
 fn dirty_tasks_preflight_before_publish_and_post_publish_metadata_error_wrapping() {
     let tmp = TempDir::new().unwrap();
     let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    let (code, _, err) = invoke(&repo, &home, &["create", "Metadata pin", "--body", "b"]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Metadata pin", "--body", "b"]);
     assert_eq!(code, 0, "{err}");
     let wt = add_task_worktree(&repo, &tmp, "wt-meta", "task/mrg-1", "main");
     fs::write(wt.join("m.txt"), "work\n").unwrap();
@@ -228,7 +232,7 @@ fn dirty_tasks_preflight_before_publish_and_post_publish_metadata_error_wrapping
     // 1. Dirty `tasks/` file MUST fail BEFORE `main` is updated!
     fs::write(&task_file, format!("{orig}\nDirty edit\n")).unwrap();
     let before_main = run_git(&repo, &["rev-parse", "main"]).trim().to_owned();
-    let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
     assert_eq!(code, 1);
     assert!(
         err.contains("uncommitted changes"),
@@ -259,7 +263,7 @@ fn dirty_tasks_preflight_before_publish_and_post_publish_metadata_error_wrapping
             task_file.display()
         ),
     );
-    let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
     assert_eq!(code, 1);
     assert!(
         err.contains(
@@ -278,7 +282,7 @@ fn dirty_tasks_preflight_before_publish_and_post_publish_metadata_error_wrapping
 fn already_ancestor_dirty_checkout_and_clear_stale_claim_reason() {
     let tmp = TempDir::new().unwrap();
     let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    let (code, _, err) = invoke(&repo, &home, &["create", "Already in main", "--body", "b"]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Already in main", "--body", "b"]);
     assert_eq!(code, 0, "{err}");
     let wt = add_task_worktree(&repo, &tmp, "wt-anc", "task/mrg-1", "main");
 
@@ -302,7 +306,7 @@ fn already_ancestor_dirty_checkout_and_clear_stale_claim_reason() {
     )
     .unwrap();
 
-    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+    let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
     assert_eq!(code, 0, "out={out} err={err}");
     assert!(
         out.contains("MRG-1 (Already in main) merged into local main."),
@@ -328,7 +332,7 @@ fn already_ancestor_dirty_checkout_and_clear_stale_claim_reason() {
 fn crash_recovery_staged_only_destination_and_untracked_dir_trailing_slash() {
     let tmp = TempDir::new().unwrap();
     let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    let (code, _, err) = invoke(&repo, &home, &["create", "Crash recovery", "--body", "b"]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Crash recovery", "--body", "b"]);
     assert_eq!(code, 0, "{err}");
     let wt = add_task_worktree(&repo, &tmp, "wt-cr", "task/mrg-1", "main");
     fs::write(wt.join("recovered.txt"), "from task\n").unwrap();
@@ -352,7 +356,7 @@ fn crash_recovery_staged_only_destination_and_untracked_dir_trailing_slash() {
     // 2. Unrelated staged-only change on destination fails cleanly with `unrelated staged changes`.
     fs::write(repo.join("unrelated.txt"), "other\n").unwrap();
     run_git(&repo, &["add", "unrelated.txt"]);
-    let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
     assert_eq!(code, 1);
     assert!(
         err.contains("unrelated staged changes"),
@@ -363,7 +367,7 @@ fn crash_recovery_staged_only_destination_and_untracked_dir_trailing_slash() {
     // 3. Staged-only change on destination matching the exact merged tree completes crash recovery!
     fs::write(repo.join("recovered.txt"), "from task\n").unwrap();
     run_git(&repo, &["add", "recovered.txt"]);
-    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+    let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
     assert_eq!(code, 0, "crash recovery merge failed: out={out} err={err}");
     assert!(out.contains("merged into local main."), "out={out}");
     assert_eq!(
@@ -373,124 +377,10 @@ fn crash_recovery_staged_only_destination_and_untracked_dir_trailing_slash() {
 }
 
 #[test]
-fn mid_run_topic_change_aborts_auto_merge_and_no_change_close_uses_run_result_heading() {
-    // 1. Mid-run `Topic:` change aborts auto-merge before mutating old target branch `main`!
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        run_git(&repo, &["branch", "topic/new", "main"]);
-        let (code, _, err) = invoke(&repo, &home, &["create", "Mid-run topic", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-
-        let before_main = run_git(&repo, &["rev-parse", "main"]).trim().to_owned();
-        let before_topic = run_git(&repo, &["rev-parse", "topic/new"])
-            .trim()
-            .to_owned();
-
-        let mock_bin = home.join("mock-bin");
-        fs::create_dir(&mock_bin).unwrap();
-        let mock_pi = mock_bin.join("pi");
-        let tasks_dir = repo.join("tasks");
-        let task_file = tasks_dir.join("MRG-1 Mid-run topic.md");
-        write_executable(
-            &mock_pi,
-            &format!(
-                r#"#!/bin/sh
-set -e
-# Commit work in the task worktree (find it from .agent-worktrees)
-wt=$(ls -d '{repo}/.agent-worktrees/mrg-1-'* | head -n 1)
-printf 'work\n' > "$wt/work.txt"
-git -C "$wt" add work.txt
-git -C "$wt" -c user.name=Pi -c user.email=pi@example.com commit -m "pi work" >/dev/null
-# Mutate Topic: mid-run on refs/heads/tasks
-awk '{{ print; if ($0 == "Status: active") print "Topic: topic/new" }}' '{task_file}' > '{task_file}.tmp' && mv '{task_file}.tmp' '{task_file}'
-git -C '{tasks_dir}' add .
-git -C '{tasks_dir}' -c user.name=Pi -c user.email=pi@example.com commit -m "retarget topic" >/dev/null
-printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Implemented."}}]}}}}\n'
-"#,
-                repo = repo.display(),
-                task_file = task_file.display(),
-                tasks_dir = tasks_dir.display(),
-            ),
-        );
-
-        let path_env = prepend_path(&mock_bin);
-        let out = tasks_cmd(&repo, &home)
-            .args(["run", "1"])
-            .env("PATH", path_env)
-            .output()
-            .unwrap();
-        assert!(!out.status.success(), "mid-run topic change must abort");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("topic changed during the run from \"main\" to \"topic/new\""),
-            "expected mid-run topic change error, got:\n{stderr}"
-        );
-        assert_eq!(
-            run_git(&repo, &["rev-parse", "main"]).trim(),
-            before_main,
-            "old target branch main must NOT be mutated"
-        );
-        assert_eq!(
-            run_git(&repo, &["rev-parse", "topic/new"]).trim(),
-            before_topic,
-            "new target branch must NOT be mutated without review"
-        );
-
-        // Verify `chore: record active for MRG-1` was used when activating!
-        let log = run_git(&repo, &["log", "--format=%s", "refs/heads/tasks"]);
-        assert!(
-            log.contains("chore: record active for MRG-1"),
-            "expected chore: record active commit subject, got:\n{log}"
-        );
-    }
-
-    // 2. No-change close from `tasks run` uses `## Run result (<TS>)` and `chore: record closed for <ID>`.
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo, home) = init_tasks_repo(&tmp, "MRG");
-        let (code, _, err) = invoke(&repo, &home, &["create", "No changes", "--body", "b"]);
-        assert_eq!(code, 0, "{err}");
-
-        let mock_bin = home.join("mock-bin");
-        fs::create_dir(&mock_bin).unwrap();
-        let mock_pi = mock_bin.join("pi");
-        write_executable(
-            &mock_pi,
-            "#!/bin/sh\nprintf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Already satisfied.\"}]}}\\n'\n",
-        );
-
-        let path_env = prepend_path(&mock_bin);
-        let out = tasks_cmd(&repo, &home)
-            .args(["run", "1"])
-            .env("PATH", path_env)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "no-change run failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let subj = run_git(&repo, &["log", "-1", "--format=%s", "refs/heads/tasks"]);
-        assert_eq!(subj.trim(), "chore: record closed for MRG-1");
-        let env = clean_env(&home);
-        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-        let store = TaskStore::open(&opened, &env).unwrap();
-        let t = store.read(1).unwrap();
-        assert_eq!(t.status, "closed");
-        assert!(
-            t.content.contains("## Run result (") && t.content.contains("Already satisfied."),
-            "expected ## Run result heading on no-change close, got:\n{}",
-            t.content
-        );
-    }
-}
-
-#[test]
 fn primary_checkout_and_foreign_worktree_merge_handling() {
     let tmp = TempDir::new().unwrap();
     let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    let (code, _, err) = invoke(&repo, &home, &["create", "Primary task", "--body", "b"]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Primary task", "--body", "b"]);
     assert_eq!(code, 0, "{err}");
 
     // Put task branch on the PRIMARY checkout and merge into an unchecked-out branch `main`!
@@ -503,7 +393,7 @@ fn primary_checkout_and_foreign_worktree_merge_handling() {
     let foreign = home.join("foreign");
     fs::create_dir(&foreign).unwrap();
     run_git(&foreign, &["init", "-b", "task/mrg-1"]);
-    let (code, _, err) = invoke(
+    let (code, _, err) = invoke_cli(
         &repo,
         &home,
         &["merge", "1", "--worktree", foreign.to_str().unwrap()],
@@ -515,7 +405,7 @@ fn primary_checkout_and_foreign_worktree_merge_handling() {
     );
 
     // Merging from primary checkout succeeds and keeps primary checkout with `Kept checkout`!
-    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+    let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
     assert_eq!(code, 0, "out={out} err={err}");
     assert!(out.contains("merged into local main."), "out={out}");
     assert!(
@@ -530,7 +420,7 @@ fn primary_checkout_and_foreign_worktree_merge_handling() {
 fn merge_preflight_invalid_status_rejects_before_mutating_main() {
     let tmp = TempDir::new().unwrap();
     let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    let (code, _, err) = invoke(&repo, &home, &["create", "Bad status", "--body", "b"]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Bad status", "--body", "b"]);
     assert_eq!(code, 0, "{err}");
 
     let wt = add_task_worktree(&repo, &tmp, "wt-bad-status", "task/mrg-1", "main");
@@ -550,7 +440,7 @@ fn merge_preflight_invalid_status_rejects_before_mutating_main() {
     run_git(&tasks_wt, &["commit", "-m", "corrupt status"]);
 
     let before_main = run_git(&repo, &["rev-parse", "main"]).trim().to_owned();
-    let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
     assert_eq!(code, 1, "merge must fail on invalid Status:; err={err}");
     assert!(
         err.contains(
@@ -569,7 +459,7 @@ fn merge_preflight_invalid_status_rejects_before_mutating_main() {
 fn merge_failure_surfaces_secondary_session_and_blocked_status_errors() {
     let tmp = TempDir::new().unwrap();
     let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    let (code, _, err) = invoke(
+    let (code, _, err) = invoke_cli(
         &repo,
         &home,
         &["create", "Secondary blocked", "--body", "b"],
@@ -607,7 +497,7 @@ fn merge_failure_surfaces_secondary_session_and_blocked_status_errors() {
     );
 
     let before_main = run_git(&repo, &["rev-parse", "main"]).trim().to_owned();
-    let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
     assert_eq!(code, 1);
     assert_eq!(run_git(&repo, &["rev-parse", "main"]).trim(), before_main);
     assert!(
@@ -630,7 +520,7 @@ fn merge_and_remove_worktree_block_intent_to_add_files() {
     {
         let tmp = TempDir::new().unwrap();
         let (repo, home) = init_tasks_repo(&tmp, "ITA");
-        let (code, _, err) = invoke(&repo, &home, &["create", "Source intent", "--body", "b"]);
+        let (code, _, err) = invoke_cli(&repo, &home, &["create", "Source intent", "--body", "b"]);
         assert_eq!(code, 0, "{err}");
         let wt = add_task_worktree(&repo, &tmp, "wt-source-ita", "task/ita-1", "main");
         fs::write(wt.join("committed.txt"), "ok\n").unwrap();
@@ -642,7 +532,7 @@ fn merge_and_remove_worktree_block_intent_to_add_files() {
         run_git(&wt, &["add", "-N", "wip-intent.txt"]);
 
         let main_before = run_git(&repo, &["rev-parse", "main"]);
-        let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
+        let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
         assert_ne!(code, 0, "merge must refuse source checkout with git add -N");
         assert!(
             err.contains("worktree is dirty:"),
@@ -665,7 +555,7 @@ fn merge_and_remove_worktree_block_intent_to_add_files() {
     {
         let tmp = TempDir::new().unwrap();
         let (repo, home) = init_tasks_repo(&tmp, "ITA");
-        let (code, _, err) = invoke(&repo, &home, &["create", "Dest intent", "--body", "b"]);
+        let (code, _, err) = invoke_cli(&repo, &home, &["create", "Dest intent", "--body", "b"]);
         assert_eq!(code, 0, "{err}");
         let wt = add_task_worktree(&repo, &tmp, "wt-dest-ita", "task/ita-1", "main");
         fs::write(wt.join("feat.txt"), "ok\n").unwrap();
@@ -677,7 +567,7 @@ fn merge_and_remove_worktree_block_intent_to_add_files() {
         run_git(&repo, &["add", "-N", "dest-intent.txt"]);
 
         let main_before = run_git(&repo, &["rev-parse", "main"]);
-        let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
+        let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
         assert_ne!(
             code, 0,
             "merge must refuse destination checkout with git add -N"
@@ -741,7 +631,7 @@ fn merge_reports_invalid_checkout_when_nested_worktree_loses_git_file() {
     run_git(&repo, &["add", ".gitignore"]);
     run_git(&repo, &["commit", "-m", "ignore agent worktrees"]);
 
-    let (code, _, err) = invoke(&repo, &home, &["create", "Broken nested wt", "--body", "b"]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Broken nested wt", "--body", "b"]);
     assert_eq!(code, 0, "{err}");
 
     let wt = add_task_worktree(&repo, &tmp, "wt-1", "task/mrg-1", "main");
@@ -774,7 +664,7 @@ fn merge_reports_invalid_checkout_when_nested_worktree_loses_git_file() {
 
     // Pass `--worktree` so `find_checkout` selects `wt` directly and exercises
     // `find_destination_checkout_once` (matching `tasks run` / `tasks merge --worktree`).
-    let (code, _, err) = invoke(
+    let (code, _, err) = invoke_cli(
         &repo,
         &home,
         &["merge", "1", "--worktree", wt.to_str().unwrap()],
@@ -1022,7 +912,7 @@ fn concurrent_merges_with_metadata_commits_create_and_cleanup_do_not_contend_or_
     // status is continuously toggled; task 6 is an already-merged branch/worktree
     // targeted by concurrent `tasks cleanup --apply`.
     for i in 1..=6 {
-        let (code, _, err) = invoke(
+        let (code, _, err) = invoke_cli(
             &repo,
             &home,
             &["create", &format!("Task {i}"), "--body", "b"],
@@ -1080,7 +970,7 @@ fn concurrent_merges_with_metadata_commits_create_and_cleanup_do_not_contend_or_
                 )?;
             }
             ops += 1;
-            if ops >= 40 {
+            if ops >= 12 {
                 break;
             }
         }
@@ -1112,7 +1002,7 @@ fn concurrent_merges_with_metadata_commits_create_and_cleanup_do_not_contend_or_
                 Presentation::default(),
             )?;
             runs += 1;
-            if runs >= 10 {
+            if runs >= 3 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));

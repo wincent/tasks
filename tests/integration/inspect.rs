@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::common::make_fifo;
 use crate::fixtures::{
-    PermissionsGuard, clean_env, clean_env_minimal, commit_files, init_git_repo,
+    PermissionsGuard, clean_env, clean_env_minimal, commit_files, init_basic_repo, init_git_repo,
     init_tasks_repo_with, open_default, run_git, skip_if_root,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
@@ -28,25 +28,18 @@ fn inspect_validates_literal_path_readability_and_emits_wt_unreadable() {
     }
     let tmp = TempDir::new().unwrap();
     let mut perms = PermissionsGuard::new();
-    let repo_dir = tmp.path().join("repo");
-    fs::create_dir(&repo_dir).unwrap();
-    run_git(&repo_dir, &["init", "-b", "main"]);
-    run_git(&repo_dir, &["config", "user.name", "Tester"]);
-    run_git(
+    let (repo_dir, home) = init_basic_repo(&tmp);
+    commit_files(
         &repo_dir,
-        &["config", "user.email", "tester@example.invalid"],
+        &[
+            ("content.txt", "hello\n"),
+            ("other.txt", "other\n"),
+            ("deep/sub/one.txt", "tracked\n"),
+        ],
+        "seed files",
     );
-    fs::create_dir_all(repo_dir.join("deep/sub")).unwrap();
-    fs::write(repo_dir.join("content.txt"), "hello\n").unwrap();
-    fs::write(repo_dir.join("other.txt"), "other\n").unwrap();
-    fs::write(repo_dir.join("deep/sub/one.txt"), "tracked\n").unwrap();
-    run_git(
-        &repo_dir,
-        &["add", "content.txt", "other.txt", "deep/sub/one.txt"],
-    );
-    run_git(&repo_dir, &["commit", "-m", "init"]);
 
-    let env = clean_env(tmp.path());
+    let env = clean_env(&home);
     let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
 
     // 1. Unrelated unreadable directory must not break scoped literal_paths.
@@ -184,35 +177,20 @@ fn status_and_index_audit_detects_unreadable_tracked_files_under_trustctime_fals
     }
     let tmp = TempDir::new().unwrap();
     let mut perms = PermissionsGuard::new();
-    let repo_dir = tmp.path().join("repo");
-    fs::create_dir(&repo_dir).unwrap();
-    run_git(&repo_dir, &["init", "-b", "main"]);
-    run_git(&repo_dir, &["config", "user.name", "Tester"]);
-    run_git(
-        &repo_dir,
-        &["config", "user.email", "tester@example.invalid"],
-    );
+    let (repo_dir, home) = init_basic_repo(&tmp);
     run_git(&repo_dir, &["config", "core.trustctime", "false"]);
-
-    fs::create_dir_all(repo_dir.join("sub")).unwrap();
-    fs::create_dir_all(repo_dir.join("sub-other")).unwrap();
-    fs::write(repo_dir.join("root.txt"), "root\n").unwrap();
-    fs::write(repo_dir.join("sub/a.txt"), "alpha\n").unwrap();
-    fs::write(repo_dir.join("sub/b.txt"), "beta\n").unwrap();
-    fs::write(repo_dir.join("sub-other/c.txt"), "gamma\n").unwrap();
-    run_git(
+    commit_files(
         &repo_dir,
         &[
-            "add",
-            "root.txt",
-            "sub/a.txt",
-            "sub/b.txt",
-            "sub-other/c.txt",
+            ("root.txt", "root\n"),
+            ("sub/a.txt", "alpha\n"),
+            ("sub/b.txt", "beta\n"),
+            ("sub-other/c.txt", "gamma\n"),
         ],
+        "seed files",
     );
-    run_git(&repo_dir, &["commit", "-m", "init"]);
 
-    let env = clean_env(tmp.path());
+    let env = clean_env(&home);
     let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
 
     // Unreadable sibling directory outside literal_paths scope must remain untouched.
@@ -295,19 +273,12 @@ fn status_and_index_audit_detects_unreadable_tracked_symlink_under_core_symlinks
     }
     let tmp = TempDir::new().unwrap();
     let mut perms = PermissionsGuard::new();
-    let repo_dir = tmp.path().join("repo");
-    fs::create_dir(&repo_dir).unwrap();
-    run_git(&repo_dir, &["init", "-b", "main"]);
-    run_git(&repo_dir, &["config", "user.name", "Tester"]);
-    run_git(
-        &repo_dir,
-        &["config", "user.email", "tester@example.invalid"],
-    );
+    let (repo_dir, home) = init_basic_repo(&tmp);
 
     fs::write(repo_dir.join("target.txt"), "hello\n").unwrap();
     symlink("target.txt", repo_dir.join("link_item")).unwrap();
     run_git(&repo_dir, &["add", "target.txt", "link_item"]);
-    run_git(&repo_dir, &["commit", "-m", "init"]);
+    run_git(&repo_dir, &["commit", "-m", "add symlink"]);
 
     // Disable symlinks and re-checkout `link_item` so Git materializes the
     // tracked symlink as a regular file on disk while keeping `Mode::SYMLINK`
@@ -323,7 +294,7 @@ fn status_and_index_audit_detects_unreadable_tracked_symlink_under_core_symlinks
         "expected regular file materialization under core.symlinks=false"
     );
 
-    let env = clean_env(tmp.path());
+    let env = clean_env(&home);
     let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
     let idx = opened.repo.open_index().unwrap();
     assert_eq!(

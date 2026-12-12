@@ -4,8 +4,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::fixtures::{
-    CliOpts, clean_env, init_tasks_repo, init_tasks_repo_with, invoke_cli, invoke_cli_with,
-    is_case_insensitive_fs, run_git, run_git_stdin, run_git_with_home,
+    CliOpts, clean_env, init_basic_repo, init_tasks_repo, init_tasks_repo_with, invoke_cli,
+    invoke_cli_with, is_case_insensitive_fs, run_git, run_git_stdin, run_git_with_home,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::{reference_exact, tree_at};
@@ -1032,15 +1032,13 @@ fn batched_updated_history_320_task_benchmark() {
 #[test]
 fn open_rejects_tasks_branch_sharing_history_with_main() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = tmp.path().join("repo");
-    fs::create_dir(&repo_dir).unwrap();
-    run_git(&repo_dir, &["init", "-b", "main"]);
+    let (repo_dir, home) = init_basic_repo(&tmp);
     fs::write(repo_dir.join(".tasks.yml"), "prefix: BAD\n").unwrap();
-    run_git(&repo_dir, &["add", ".tasks.yml"]);
-    run_git(&repo_dir, &["commit", "-m", "shared-root"]);
-    run_git(&repo_dir, &["branch", "tasks", "main"]);
+    run_git_with_home(&repo_dir, &home, &["add", ".tasks.yml"]);
+    run_git_with_home(&repo_dir, &home, &["commit", "-m", "shared-root"]);
+    run_git_with_home(&repo_dir, &home, &["branch", "tasks", "main"]);
 
-    let env = clean_env(tmp.path());
+    let env = clean_env(&home);
     let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
     let err = TaskStore::open(&opened, &env).err().unwrap();
     assert!(
@@ -1056,21 +1054,16 @@ fn open_and_verify_history_independence_reject_symlinked_and_non_dir_state_dir()
     //    must fail closed instead of trusting the external witness file.
     {
         let tmp = TempDir::new().unwrap();
-        let repo_dir = tmp.path().join("repo");
-        fs::create_dir(&repo_dir).unwrap();
-        run_git(&repo_dir, &["init", "-b", "main"]);
-        fs::write(repo_dir.join("README.md"), "# Demo\n").unwrap();
-        run_git(&repo_dir, &["add", "README.md"]);
-        run_git(&repo_dir, &["commit", "-m", "main-root"]);
+        let (repo_dir, home) = init_basic_repo(&tmp);
 
         // Create `tasks` as a child commit of `main` so `tasks_id != main_id` while sharing ancestry.
-        run_git(&repo_dir, &["checkout", "-b", "tasks"]);
+        run_git_with_home(&repo_dir, &home, &["checkout", "-b", "tasks"]);
         fs::write(repo_dir.join(".tasks.yml"), "prefix: BAD\n").unwrap();
-        run_git(&repo_dir, &["add", ".tasks.yml"]);
-        run_git(&repo_dir, &["commit", "-m", "shared-tasks-child"]);
-        run_git(&repo_dir, &["checkout", "main"]);
+        run_git_with_home(&repo_dir, &home, &["add", ".tasks.yml"]);
+        run_git_with_home(&repo_dir, &home, &["commit", "-m", "shared-tasks-child"]);
+        run_git_with_home(&repo_dir, &home, &["checkout", "main"]);
 
-        let env = clean_env(tmp.path());
+        let env = clean_env(&home);
         let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
         let main_id = reference_exact(&opened, "refs/heads/main")
             .unwrap()

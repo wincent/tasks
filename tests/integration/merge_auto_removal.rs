@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::fixtures::{
-    TriggerWriter, add_task_worktree, clean_env, init_tasks_repo, invoke_cli as invoke, run_git,
+    TriggerWriter, add_task_worktree, clean_env, init_tasks_repo, invoke_cli, run_git,
     test_sig_env, wait_until,
 };
 use tasks::cli::workflow::{checkout_use_lock_path, merge_task_with_presentation_and_cwd};
@@ -27,7 +27,7 @@ fn setup_committed_task_worktree(
     file: &str,
     content: &str,
 ) -> PathBuf {
-    let (code, _, err) = invoke(repo, home, &["create", title, "--body", "b"]);
+    let (code, _, err) = invoke_cli(repo, home, &["create", title, "--body", "b"]);
     assert_eq!(code, 0, "{err}");
     let wt = add_task_worktree(repo, tmp, wt_name, "task/mrg-1", "main");
     fs::write(wt.join(file), content).unwrap();
@@ -178,7 +178,7 @@ fn auto_removal_discards_gitignored_files_in_clean_checkout() {
     fs::write(wt.join("target/debug/out.o"), "obj").unwrap();
     fs::write(wt.join("scratch.tmp"), "tmp").unwrap();
 
-    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+    let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
     assert_eq!(code, 0, "stderr={err}");
     assert!(out.contains("merged into local main."), "out={out}");
     assert!(
@@ -205,7 +205,7 @@ fn auto_removal_keeps_checkout_when_cwd_is_inside_it() {
         "hello\n",
     );
 
-    let (code, out, err) = invoke(&wt, &home, &["merge"]);
+    let (code, out, err) = invoke_cli(&wt, &home, &["merge"]);
     assert_eq!(code, 0, "stderr={err}");
     assert!(out.contains("merged into local main."), "out={out}");
     assert!(
@@ -228,7 +228,7 @@ fn auto_removal_keeps_checkout_containing_submodule_gitlink() {
     run_git(&sub_src, &["commit", "-m", "sub init"]);
     let sub_sha = run_git(&sub_src, &["rev-parse", "HEAD"]).trim().to_owned();
 
-    let (code, _, err) = invoke(&repo, &home, &["create", "With submodule", "--body", "b"]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "With submodule", "--body", "b"]);
     assert_eq!(code, 0, "{err}");
     let wt = add_task_worktree(&repo, &tmp, "wt-sub", "task/mrg-1", "main");
     // Add a gitlink entry directly to the index + empty subdir so it's clean with a gitlink.
@@ -244,7 +244,7 @@ fn auto_removal_keeps_checkout_containing_submodule_gitlink() {
     );
     run_git(&wt, &["commit", "-m", "add gitlink"]);
 
-    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+    let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
     assert_eq!(code, 0, "stderr={err}");
     assert!(out.contains("merged into local main."), "out={out}");
     assert!(
@@ -276,7 +276,7 @@ fn auto_removal_keeps_checkout_containing_nested_git_repo_in_ignored_dir() {
     fs::create_dir_all(&nested_repo).unwrap();
     run_git(&nested_repo, &["init", "-b", "main"]);
 
-    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+    let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
     assert_eq!(code, 0, "stderr={err}");
     assert!(out.contains("merged into local main."), "out={out}");
     assert!(
@@ -362,7 +362,7 @@ fn auto_removal_protects_nested_uppercase_dot_git_repo() {
     fs::write(nested_repo.join(".GIT/HEAD"), "ref: refs/heads/main\n").unwrap();
     fs::write(nested_repo.join("keep.txt"), "do not delete\n").unwrap();
 
-    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+    let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
     assert_eq!(code, 0, "stderr={err}");
     assert!(out.contains("merged into local main."), "out={out}");
     assert!(
@@ -403,7 +403,7 @@ fn auto_removal_protects_uncommitted_working_topics_and_rejects_corrupt_working_
         )
         .unwrap();
 
-        let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+        let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
         assert_eq!(code, 0, "stderr={err}");
         assert!(out.contains("merged into local main."), "out={out}");
         assert!(
@@ -440,7 +440,7 @@ fn auto_removal_protects_uncommitted_working_topics_and_rejects_corrupt_working_
         )
         .unwrap();
 
-        let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+        let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
         assert_eq!(code, 0, "stderr={err}");
         assert!(out.contains("merged into local main."), "out={out}");
         assert!(

@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::common::{make_fifo, send_signal};
 use crate::fixtures::{
     CliOpts, PtyStdioMode, PtyUntilOptions, clean_env, create_task_record, init_tasks_repo,
-    init_tasks_repo_with, invoke_cli, invoke_cli_with as invoke, run_cmd_pty_until, run_git,
-    set_task_status, tasks_cmd, test_sig_env,
+    init_tasks_repo_with, invoke_cli, invoke_cli_with, run_cmd_pty_until, run_git, set_task_status,
+    tasks_cmd, test_sig_env,
 };
 
 use tasks::cli::workflow::{
@@ -149,7 +149,7 @@ fn describe_activity_semantics_and_json_schema() {
         "Done task merging",
         "Legacy lock task",
     ] {
-        let (code, _, err) = invoke(
+        let (code, _, err) = invoke_cli_with(
             &repo_dir,
             &["create", title, "--body", "details"],
             CliOpts::piped(tmp.path()),
@@ -274,7 +274,7 @@ fn describe_activity_semantics_and_json_schema() {
 
     // `status --json` output matches Go taskActivity schema exactly.
     let (code, json_out, err) =
-        invoke(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
+        invoke_cli_with(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 0, "{err}");
     let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
     assert_eq!(parsed["merging"], false);
@@ -331,7 +331,7 @@ fn status_human_formatting_styled_piped_and_home_abbreviation() {
 
     // Idle state.
     for cmd in ["status", "st"] {
-        let (code, out, err) = invoke(&repo_dir, &[cmd], CliOpts::piped(tmp.path()));
+        let (code, out, err) = invoke_cli_with(&repo_dir, &[cmd], CliOpts::piped(tmp.path()));
         assert_eq!(code, 0, "{err}");
         assert_eq!(out, "No active runs, merges or blocked tasks.\n");
     }
@@ -342,12 +342,13 @@ fn status_human_formatting_styled_piped_and_home_abbreviation() {
 
     // Merging-only state: piped vs styled TTY.
     let merge_lock = StateLock::try_exclusive(&state_dir.join("merge.lock")).unwrap();
-    let (code, piped_merge, err) = invoke(&repo_dir, &["status"], CliOpts::piped(tmp.path()));
+    let (code, piped_merge, err) =
+        invoke_cli_with(&repo_dir, &["status"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 0, "{err}");
     assert_eq!(piped_merge, "A local merge operation is in progress.\n");
 
     let (code, styled_merge, err) =
-        invoke(&repo_dir, &["status"], CliOpts::styled_tty(tmp.path(), 80));
+        invoke_cli_with(&repo_dir, &["status"], CliOpts::styled_tty(tmp.path(), 80));
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         styled_merge,
@@ -364,7 +365,7 @@ fn status_human_formatting_styled_piped_and_home_abbreviation() {
     symlink(&real_home, &link_home).unwrap();
 
     for title in ["Home paths", "Outside home"] {
-        let (code, _, err) = invoke(
+        let (code, _, err) = invoke_cli_with(
             &repo_dir,
             &["create", title, "--body", "details"],
             CliOpts::piped(tmp.path()),
@@ -411,14 +412,14 @@ fn status_human_formatting_styled_piped_and_home_abbreviation() {
     );
 
     for cmd in ["status", "st"] {
-        let (code, out, err) = invoke(&repo_dir, &[cmd], CliOpts::piped(&link_home));
+        let (code, out, err) = invoke_cli_with(&repo_dir, &[cmd], CliOpts::piped(&link_home));
         assert_eq!(code, 0, "{err}");
         assert_eq!(out, want_plain);
     }
 
     // Styled TTY output has underline ID, yellow blocked, italic title.
     let (code, styled_out, err) =
-        invoke(&repo_dir, &["status"], CliOpts::styled_tty(&link_home, 100));
+        invoke_cli_with(&repo_dir, &["status"], CliOpts::styled_tty(&link_home, 100));
     assert_eq!(code, 0, "{err}");
     assert!(
         styled_out.contains(
@@ -432,7 +433,7 @@ fn status_human_formatting_styled_piped_and_home_abbreviation() {
     // Unset HOME prints full paths.
     let mut no_home = CliOpts::piped(&link_home);
     no_home.home = None;
-    let (code, full_out, err) = invoke(&repo_dir, &["status"], no_home);
+    let (code, full_out, err) = invoke_cli_with(&repo_dir, &["status"], no_home);
     assert_eq!(code, 0, "{err}");
     assert!(full_out.contains(&format!("  Checkout: {}\n", wt1.display())));
     assert!(full_out.contains(&format!("  Session: {}\n", sess1.display())));
@@ -454,7 +455,7 @@ fn status_human_formatting_styled_piped_and_home_abbreviation() {
     .unwrap();
     let mut dumb_tty = CliOpts::styled_tty(&link_home, 100);
     dumb_tty.term = Some("dumb");
-    let (code, clean_tty, err) = invoke(&repo_dir, &["status"], dumb_tty);
+    let (code, clean_tty, err) = invoke_cli_with(&repo_dir, &["status"], dumb_tty);
     assert_eq!(code, 0, "{err}");
     assert!(
         clean_tty.contains("  Checkout: ~/wt-1\n  Session: ~/sess-.jsonl\n"),
@@ -466,7 +467,7 @@ fn status_human_formatting_styled_piped_and_home_abbreviation() {
 fn watch_status_with_clock_cadence_and_osc7501_transitions() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = init_tasks_repo(&tmp, "EXAMPLE").0;
-    let (code, _, err) = invoke(
+    let (code, _, err) = invoke_cli_with(
         &repo_dir,
         &["create", "Watched task", "--body", "details"],
         CliOpts::piped(tmp.path()),
@@ -659,7 +660,7 @@ impl LivePtyWatchFixture {
         let tmp = TempDir::new().unwrap();
         let repo_dir = init_tasks_repo(&tmp, "EXAMPLE").0;
 
-        let (code, _, err) = invoke(
+        let (code, _, err) = invoke_cli_with(
             &repo_dir,
             &["create", "Live PTY task", "--body", "details"],
             CliOpts::piped(tmp.path()),
@@ -734,7 +735,7 @@ fn status_watch_rejects_invalid_flags_and_non_interactive_terminals() {
 
     // Validation matrix for both `status` and `st`.
     for cmd in ["status", "st"] {
-        let (code, _, err) = invoke(
+        let (code, _, err) = invoke_cli_with(
             &repo_dir,
             &[cmd, "--json", "--watch"],
             CliOpts::styled_tty(tmp.path(), 80),
@@ -746,33 +747,35 @@ fn status_watch_rejects_invalid_flags_and_non_interactive_terminals() {
         );
 
         // Piped.
-        let (code, _, err) = invoke(&repo_dir, &[cmd, "--watch"], CliOpts::piped(tmp.path()));
+        let (code, _, err) =
+            invoke_cli_with(&repo_dir, &[cmd, "--watch"], CliOpts::piped(tmp.path()));
         assert_eq!(code, 1);
         assert!(err.contains("requires an interactive terminal"), "{err}");
 
         // stdin not TTY.
         let mut no_stdin_tty = CliOpts::styled_tty(tmp.path(), 80);
         no_stdin_tty.stdin_is_tty = false;
-        let (code, _, err) = invoke(&repo_dir, &[cmd, "--watch"], no_stdin_tty);
+        let (code, _, err) = invoke_cli_with(&repo_dir, &[cmd, "--watch"], no_stdin_tty);
         assert_eq!(code, 1);
         assert!(err.contains("requires an interactive terminal"), "{err}");
 
         // stdout not TTY.
         let mut no_stdout_tty = CliOpts::styled_tty(tmp.path(), 80);
         no_stdout_tty.stdout_is_tty = false;
-        let (code, _, err) = invoke(&repo_dir, &[cmd, "--watch"], no_stdout_tty);
+        let (code, _, err) = invoke_cli_with(&repo_dir, &[cmd, "--watch"], no_stdout_tty);
         assert_eq!(code, 1);
         assert!(err.contains("requires an interactive terminal"), "{err}");
 
         // TERM=dumb.
         let mut dumb = CliOpts::styled_tty(tmp.path(), 80);
         dumb.term = Some("dumb");
-        let (code, _, err) = invoke(&repo_dir, &[cmd, "--watch"], dumb);
+        let (code, _, err) = invoke_cli_with(&repo_dir, &[cmd, "--watch"], dumb);
         assert_eq!(code, 1);
         assert!(err.contains("requires an interactive terminal"), "{err}");
 
         // Help output mentions --watch and Ctrl-C.
-        let (code, help, err) = invoke(&repo_dir, &[cmd, "--help"], CliOpts::piped(tmp.path()));
+        let (code, help, err) =
+            invoke_cli_with(&repo_dir, &[cmd, "--help"], CliOpts::piped(tmp.path()));
         assert_eq!(code, 0, "{err}");
         assert!(
             help.contains("--watch") && help.contains("Ctrl-C"),
@@ -829,7 +832,7 @@ fn status_partial_errors_corrupt_claim_and_locks() {
         "Valid blocked task",
         "Corrupt lock task",
     ] {
-        let (code, _, err) = invoke(
+        let (code, _, err) = invoke_cli_with(
             &repo_dir,
             &["create", title, "--body", "details"],
             CliOpts::piped(tmp.path()),
@@ -884,7 +887,7 @@ fn status_partial_errors_corrupt_claim_and_locks() {
 
     // Text `status` and `st`: emit merge banner + tasks 1 and 3 on stdout, both errors on stderr, exit 1.
     for cmd in ["status", "st"] {
-        let (code, out, err) = invoke(&repo_dir, &[cmd], CliOpts::piped(tmp.path()));
+        let (code, out, err) = invoke_cli_with(&repo_dir, &[cmd], CliOpts::piped(tmp.path()));
         assert_eq!(
             code, 1,
             "{cmd} expected exit 1; stdout={out:?} stderr={err:?}"
@@ -922,7 +925,7 @@ fn status_partial_errors_corrupt_claim_and_locks() {
 
     // `status --json`: emit valid JSON with merging=true and tasks [1, 3], both errors on stderr, exit 1.
     let (code, json_out, err) =
-        invoke(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
+        invoke_cli_with(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
     assert_eq!(
         code, 1,
         "expected exit 1; stdout={json_out:?} stderr={err:?}"
@@ -956,7 +959,7 @@ fn status_partial_errors_corrupt_claim_and_locks() {
     fs::remove_file(state_dir.join("merge.lock")).unwrap();
     fs::create_dir(state_dir.join("merge.lock")).unwrap();
 
-    let (code, out, err) = invoke(&repo_dir, &["status"], CliOpts::piped(tmp.path()));
+    let (code, out, err) = invoke_cli_with(&repo_dir, &["status"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 1, "expected exit 1; stdout={out:?} stderr={err:?}");
     assert!(
         out.is_empty(),
@@ -970,7 +973,7 @@ fn status_partial_errors_corrupt_claim_and_locks() {
     );
 
     let (code, json_out, err) =
-        invoke(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
+        invoke_cli_with(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
     assert_eq!(
         code, 1,
         "expected exit 1; stdout={json_out:?} stderr={err:?}"
@@ -987,7 +990,7 @@ fn status_partial_errors_unrecognized_task_filenames() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = init_tasks_repo(&tmp, "EXAMPLE").0;
 
-    let (code, _, err) = invoke(
+    let (code, _, err) = invoke_cli_with(
         &repo_dir,
         &["create", "Valid blocked task", "--body", "details"],
         CliOpts::piped(tmp.path()),
@@ -1000,7 +1003,7 @@ fn status_partial_errors_unrecognized_task_filenames() {
     fs::write(tasks_wt.join("notes.md"), "# Not a ticket\n").unwrap();
 
     // Live worktree: valid blocked task rendered alongside scan error (text + --json).
-    let (code, out, err) = invoke(&repo_dir, &["status"], CliOpts::piped(tmp.path()));
+    let (code, out, err) = invoke_cli_with(&repo_dir, &["status"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 1, "stdout={out:?} stderr={err:?}");
     assert!(
         out.contains("EXAMPLE-1  blocked  Valid blocked task\n"),
@@ -1016,7 +1019,7 @@ fn status_partial_errors_unrecognized_task_filenames() {
     );
 
     let (code, json_out, err) =
-        invoke(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
+        invoke_cli_with(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 1, "stdout={json_out:?} stderr={err:?}");
     let parsed: serde_json::Value = serde_json::from_str(&json_out)
         .unwrap_or_else(|e| panic!("expected valid JSON: {e}\n{json_out}"));
@@ -1037,7 +1040,7 @@ fn status_partial_errors_unrecognized_task_filenames() {
     run_git(&repo_dir, &["worktree", "remove", "--force", "tasks"]);
     assert!(!tasks_wt.exists());
 
-    let (code, out, err) = invoke(&repo_dir, &["status"], CliOpts::piped(tmp.path()));
+    let (code, out, err) = invoke_cli_with(&repo_dir, &["status"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 1, "prospective stdout={out:?} stderr={err:?}");
     assert!(
         out.contains("EXAMPLE-1  blocked  Valid blocked task\n"),
@@ -1049,7 +1052,7 @@ fn status_partial_errors_unrecognized_task_filenames() {
     );
 
     let (code, json_out, err) =
-        invoke(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
+        invoke_cli_with(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
     assert_eq!(
         code, 1,
         "prospective json stdout={json_out:?} stderr={err:?}"
@@ -1084,7 +1087,7 @@ fn status_partial_errors_unrecognized_task_filenames() {
     let repo_dir2 = init_tasks_repo(&tmp2, "EXAMPLE").0;
     fs::write(repo_dir2.join("tasks/stray.md"), "# stray\n").unwrap();
 
-    let (code, out, err) = invoke(&repo_dir2, &["status"], CliOpts::piped(tmp2.path()));
+    let (code, out, err) = invoke_cli_with(&repo_dir2, &["status"], CliOpts::piped(tmp2.path()));
     assert_eq!(code, 1, "stdout={out:?} stderr={err:?}");
     assert!(
         out.is_empty(),
@@ -1095,7 +1098,7 @@ fn status_partial_errors_unrecognized_task_filenames() {
         "stderr={err:?}"
     );
 
-    let (code, json_out, err) = invoke(
+    let (code, json_out, err) = invoke_cli_with(
         &repo_dir2,
         &["status", "--json"],
         CliOpts::piped(tmp2.path()),
@@ -1116,7 +1119,8 @@ fn status_watch_preflight_order_outside_repo_and_uninitialized() {
     let non_repo = tmp.path().join("not-a-repo");
     fs::create_dir(&non_repo).unwrap();
     for cmd in ["status", "st"] {
-        let (code, out, err) = invoke(&non_repo, &[cmd, "--watch"], CliOpts::piped(tmp.path()));
+        let (code, out, err) =
+            invoke_cli_with(&non_repo, &[cmd, "--watch"], CliOpts::piped(tmp.path()));
         assert_eq!(code, 1, "{cmd} outside repo: out={out:?} err={err:?}");
         assert!(out.is_empty(), "{cmd} unexpected stdout: {out:?}");
         assert!(
@@ -1139,7 +1143,8 @@ fn status_watch_preflight_order_outside_repo_and_uninitialized() {
     run_git(&uninit_repo, &["commit", "-m", "initial"]);
 
     for cmd in ["status", "st"] {
-        let (code, out, err) = invoke(&uninit_repo, &[cmd, "--watch"], CliOpts::piped(tmp.path()));
+        let (code, out, err) =
+            invoke_cli_with(&uninit_repo, &[cmd, "--watch"], CliOpts::piped(tmp.path()));
         assert_eq!(code, 1, "{cmd} uninitialized: out={out:?} err={err:?}");
         assert!(out.is_empty(), "{cmd} unexpected stdout: {out:?}");
         assert!(
@@ -1155,7 +1160,8 @@ fn status_watch_preflight_order_outside_repo_and_uninitialized() {
     // 3. Once initialized, piped `status --watch` reaches the interactive terminal check.
     let init_repo = init_tasks_repo(&tmp, "EXAMPLE").0;
     for cmd in ["status", "st"] {
-        let (code, out, err) = invoke(&init_repo, &[cmd, "--watch"], CliOpts::piped(tmp.path()));
+        let (code, out, err) =
+            invoke_cli_with(&init_repo, &[cmd, "--watch"], CliOpts::piped(tmp.path()));
         assert_eq!(code, 1, "{cmd} initialized piped: out={out:?} err={err:?}");
         assert!(out.is_empty(), "{cmd} unexpected stdout: {out:?}");
         assert!(
@@ -1180,7 +1186,7 @@ fn status_fails_closed_when_state_dir_is_regular_file_with_zero_tasks() {
     fs::write(&state_dir, b"not a directory\n").unwrap();
 
     // 1. `tasks status` fails closed with exit 1 even with 0 unarchived tasks.
-    let (code, out, err) = invoke(&repo_dir, &["status"], CliOpts::piped(tmp.path()));
+    let (code, out, err) = invoke_cli_with(&repo_dir, &["status"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 1, "status stdout={out:?} stderr={err:?}");
     assert!(
         out.is_empty(),
@@ -1194,7 +1200,7 @@ fn status_fails_closed_when_state_dir_is_regular_file_with_zero_tasks() {
     // 2. `tasks status --json` fails closed with exit 1 (rejected during TaskStore::open),
     //    and `build_status_report_with_errors` also fails closed for a pre-opened store.
     let (code, json_out, err) =
-        invoke(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
+        invoke_cli_with(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 1, "status --json stdout={json_out:?} stderr={err:?}");
     assert!(
         json_out.is_empty(),
@@ -1235,7 +1241,7 @@ fn status_fails_closed_when_state_dir_is_regular_file_with_zero_tasks() {
 fn watch_status_loop_renders_alt_screen_frame_with_blocked_task() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = init_tasks_repo(&tmp, "TST").0;
-    let (code, _, err) = invoke(
+    let (code, _, err) = invoke_cli_with(
         &repo_dir,
         &["create", "Task One", "--body", "Details"],
         CliOpts::piped(tmp.path()),
@@ -1632,7 +1638,7 @@ fn read_commands_reject_symlinked_state_dir() {
         &["tail", "1"][..],
         &["worktree", "1"][..],
     ] {
-        let (code, out, err) = invoke(&repo_dir, args, CliOpts::piped(&home));
+        let (code, out, err) = invoke_cli_with(&repo_dir, args, CliOpts::piped(&home));
         assert_eq!(
             code, 1,
             "{args:?} must fail when .git/tasks is a symlink (stdout={out:?} stderr={err:?})"
@@ -1656,7 +1662,7 @@ fn read_commands_reject_symlinked_state_dir() {
         &["tail", "1"][..],
         &["worktree", "1"][..],
     ] {
-        let (code, out, err) = invoke(&repo_dir, args, CliOpts::piped(&home));
+        let (code, out, err) = invoke_cli_with(&repo_dir, args, CliOpts::piped(&home));
         assert_eq!(
             code, 1,
             "{args:?} must fail on dangling .git/tasks symlink (stdout={out:?} stderr={err:?})"

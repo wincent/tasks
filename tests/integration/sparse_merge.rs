@@ -1564,280 +1564,272 @@ fn setup_sparse_repo(tmp: &TempDir, patterns: &str) -> (PathBuf, gix::ObjectId) 
 }
 
 #[test]
-fn sparse_merge_omitted_conflict_dirty_hidden_and_skip_worktree_preservation() {
-    // 1. Conflict OUTSIDE sparse selection MUST be refused without materializing or writing MERGE_HEAD!
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo_dir, _base) = setup_sparse_repo(&tmp, "/*\n!/*/\n/keep/\n");
-        run_git(&repo_dir, &["checkout", "-b", "theirs"]);
-        // Modify omit/file on theirs via plumbing/unsparse or direct write+add
-        fs::create_dir_all(repo_dir.join("omit")).unwrap();
-        fs::write(repo_dir.join("omit/file"), "theirs\n").unwrap();
-        run_git(&repo_dir, &["add", "--sparse", "omit/file"]);
-        run_git(&repo_dir, &["commit", "-m", "theirs"]);
-        let theirs =
-            gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
-                .unwrap();
+fn sparse_merge_refuses_conflict_outside_sparse_selection_without_materializing() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, _base) = setup_sparse_repo(&tmp, "/*\n!/*/\n/keep/\n");
+    run_git(&repo_dir, &["checkout", "-b", "theirs"]);
+    fs::create_dir_all(repo_dir.join("omit")).unwrap();
+    fs::write(repo_dir.join("omit/file"), "theirs\n").unwrap();
+    run_git(&repo_dir, &["add", "--sparse", "omit/file"]);
+    run_git(&repo_dir, &["commit", "-m", "theirs"]);
+    let theirs =
+        gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
+            .unwrap();
 
-        run_git(&repo_dir, &["checkout", "main"]);
-        fs::create_dir_all(repo_dir.join("omit")).unwrap();
-        fs::write(repo_dir.join("omit/file"), "ours\n").unwrap();
-        run_git(&repo_dir, &["add", "--sparse", "omit/file"]);
-        run_git(&repo_dir, &["commit", "-m", "ours"]);
-        run_git(&repo_dir, &["read-tree", "-mu", "HEAD"]);
-        assert!(!repo_dir.join("omit/file").exists());
+    run_git(&repo_dir, &["checkout", "main"]);
+    fs::create_dir_all(repo_dir.join("omit")).unwrap();
+    fs::write(repo_dir.join("omit/file"), "ours\n").unwrap();
+    run_git(&repo_dir, &["add", "--sparse", "omit/file"]);
+    run_git(&repo_dir, &["commit", "-m", "ours"]);
+    run_git(&repo_dir, &["read-tree", "-mu", "HEAD"]);
+    assert!(!repo_dir.join("omit/file").exists());
 
-        let idx_before = fs::read(repo_dir.join(".git/index")).unwrap();
-        let opened = open_default(&repo_dir);
-        let err = merge_clean_into_index(&opened, theirs).unwrap_err();
-        assert_eq!(err, SparseMergeError::Conflict);
-        assert!(
-            !repo_dir.join("omit/file").exists(),
-            "omitted conflict materialized!"
-        );
-        assert_eq!(idx_before, fs::read(repo_dir.join(".git/index")).unwrap());
-        assert!(!repo_dir.join(".git/MERGE_HEAD").exists());
-    }
-
-    // 2. Dirty hidden file on disk refuses merge without mutating index or MERGE_HEAD!
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo_dir, _base) = setup_sparse_repo(&tmp, "/*\n!/*/\n/keep/\n");
-        run_git(&repo_dir, &["checkout", "-b", "theirs"]);
-        fs::create_dir_all(repo_dir.join("omit")).unwrap();
-        fs::write(repo_dir.join("omit/file"), "theirs\n").unwrap();
-        run_git(&repo_dir, &["add", "--sparse", "omit/file"]);
-        run_git(&repo_dir, &["commit", "-m", "theirs"]);
-        let theirs =
-            gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
-                .unwrap();
-
-        run_git(&repo_dir, &["checkout", "main"]);
-        run_git(&repo_dir, &["read-tree", "-mu", "HEAD"]);
-        fs::create_dir_all(repo_dir.join("omit")).unwrap();
-        fs::write(repo_dir.join("omit/file"), "precious\n").unwrap();
-
-        let idx_before = fs::read(repo_dir.join(".git/index")).unwrap();
-        let opened = open_default(&repo_dir);
-        let err = merge_clean_into_index(&opened, theirs).unwrap_err();
-        assert!(
-            matches!(err, SparseMergeError::DirtyWorktree(_)),
-            "got: {err}"
-        );
-        assert_eq!(idx_before, fs::read(repo_dir.join(".git/index")).unwrap());
-        assert!(!repo_dir.join(".git/MERGE_HEAD").exists());
-    }
-
-    // 3. Clean sparse merge updates selected files, merges omitted files in index ONLY
-    //    (keeping SKIP_WORKTREE), and preserves ASSUME_VALID on untouched entries!
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo_dir, _base) = setup_sparse_repo(&tmp, "/*\n!/*/\n/keep/\n");
-        run_git(&repo_dir, &["checkout", "-b", "theirs"]);
-        fs::write(repo_dir.join("keep/file"), "from-theirs\n").unwrap();
-        fs::create_dir_all(repo_dir.join("omit")).unwrap();
-        fs::write(repo_dir.join("omit/file"), "from-theirs-omitted\n").unwrap();
-        run_git(&repo_dir, &["add", "--sparse", "keep/file", "omit/file"]);
-        run_git(&repo_dir, &["commit", "-m", "theirs"]);
-        let theirs =
-            gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
-                .unwrap();
-
-        run_git(&repo_dir, &["checkout", "main"]);
-        run_git(&repo_dir, &["read-tree", "-mu", "HEAD"]);
-        run_git(
-            &repo_dir,
-            &["update-index", "--assume-unchanged", "assumed"],
-        );
-
-        let opened = open_default(&repo_dir);
-        merge_clean_into_index(&opened, theirs).unwrap();
-        assert_eq!(
-            fs::read_to_string(repo_dir.join("keep/file")).unwrap(),
-            "from-theirs\n"
-        );
-        assert!(
-            !repo_dir.join("omit/file").exists(),
-            "omitted file must stay omitted!"
-        );
-        assert!(repo_dir.join(".git/MERGE_HEAD").exists());
-
-        let idx = opened.repo.open_index().unwrap();
-        let omit_entry = idx.entry_by_path("omit/file".into()).unwrap();
-        assert!(omit_entry.flags.contains(Flags::SKIP_WORKTREE));
-        let assumed_entry = idx.entry_by_path("assumed".into()).unwrap();
-        assert!(assumed_entry.flags.contains(Flags::ASSUME_VALID));
-    }
+    let idx_before = fs::read(repo_dir.join(".git/index")).unwrap();
+    let opened = open_default(&repo_dir);
+    let err = merge_clean_into_index(&opened, theirs).unwrap_err();
+    assert_eq!(err, SparseMergeError::Conflict);
+    assert!(
+        !repo_dir.join("omit/file").exists(),
+        "omitted conflict materialized!"
+    );
+    assert_eq!(idx_before, fs::read(repo_dir.join(".git/index")).unwrap());
+    assert!(!repo_dir.join(".git/MERGE_HEAD").exists());
 }
 
 #[test]
-fn sparse_checkout_pattern_transitions_linked_wt_encoding_and_case_rename() {
-    // 1. Pattern transition (expand / contract) + symlink sparse-checkout refusal!
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo_dir, base) = setup_sparse_repo(&tmp, "/*\n!/*/\n/keep/\n");
-        let base_tree = open_default(&repo_dir)
-            .repo
-            .find_commit(base)
-            .unwrap()
-            .tree_id()
-            .unwrap()
-            .detach();
+fn sparse_merge_refuses_dirty_hidden_file_without_mutating_index() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, _base) = setup_sparse_repo(&tmp, "/*\n!/*/\n/keep/\n");
+    run_git(&repo_dir, &["checkout", "-b", "theirs"]);
+    fs::create_dir_all(repo_dir.join("omit")).unwrap();
+    fs::write(repo_dir.join("omit/file"), "theirs\n").unwrap();
+    run_git(&repo_dir, &["add", "--sparse", "omit/file"]);
+    run_git(&repo_dir, &["commit", "-m", "theirs"]);
+    let theirs =
+        gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
+            .unwrap();
 
-        // Expand `/omit/`, contract `/keep/`!
-        fs::write(
-            repo_dir.join(".git/info/sparse-checkout"),
-            "/*\n!/*/\n/omit/\n",
-        )
-        .unwrap();
-        let opened = open_default(&repo_dir);
-        sparse_checkout_trees(&opened, base_tree, base_tree).unwrap();
-        assert_eq!(
-            fs::read_to_string(repo_dir.join("omit/file")).unwrap(),
-            "base\n"
-        );
-        assert!(!repo_dir.join("keep/file").exists());
+    run_git(&repo_dir, &["checkout", "main"]);
+    run_git(&repo_dir, &["read-tree", "-mu", "HEAD"]);
+    fs::create_dir_all(repo_dir.join("omit")).unwrap();
+    fs::write(repo_dir.join("omit/file"), "precious\n").unwrap();
 
-        // Symlink at info/sparse-checkout MUST be rejected!
-        let real_p = tmp.path().join("real-sparse");
-        fs::write(&real_p, "/*\n").unwrap();
-        fs::remove_file(repo_dir.join(".git/info/sparse-checkout")).unwrap();
-        std::os::unix::fs::symlink(&real_p, repo_dir.join(".git/info/sparse-checkout")).unwrap();
-        let err = sparse_checkout_trees(&opened, base_tree, base_tree).unwrap_err();
-        assert!(err.to_string().contains("regular file"), "got: {err}");
-    }
+    let idx_before = fs::read(repo_dir.join(".git/index")).unwrap();
+    let opened = open_default(&repo_dir);
+    let err = merge_clean_into_index(&opened, theirs).unwrap_err();
+    assert!(
+        matches!(err, SparseMergeError::DirtyWorktree(_)),
+        "got: {err}"
+    );
+    assert_eq!(idx_before, fs::read(repo_dir.join(".git/index")).unwrap());
+    assert!(!repo_dir.join(".git/MERGE_HEAD").exists());
+}
 
-    // 5. Omitted unknown working-tree-encoding does NOT block checkout!
-    {
-        let tmp = TempDir::new().unwrap();
-        let (repo_dir, base) = setup_sparse_repo(&tmp, "/*\n!/*/\n/keep/\n");
-        let opened = open_default(&repo_dir);
-        let base_tree = opened
-            .repo
-            .find_commit(base)
-            .unwrap()
-            .tree_id()
-            .unwrap()
-            .detach();
+#[test]
+fn sparse_merge_updates_selected_files_and_preserves_skip_worktree_and_assume_valid() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, _base) = setup_sparse_repo(&tmp, "/*\n!/*/\n/keep/\n");
+    run_git(&repo_dir, &["checkout", "-b", "theirs"]);
+    fs::write(repo_dir.join("keep/file"), "from-theirs\n").unwrap();
+    fs::create_dir_all(repo_dir.join("omit")).unwrap();
+    fs::write(repo_dir.join("omit/file"), "from-theirs-omitted\n").unwrap();
+    run_git(&repo_dir, &["add", "--sparse", "keep/file", "omit/file"]);
+    run_git(&repo_dir, &["commit", "-m", "theirs"]);
+    let theirs =
+        gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
+            .unwrap();
 
-        // Build target commit with unknown encoding on `omit/*` without checking out omit/*
-        run_git(&repo_dir, &["checkout", "-b", "enc-test"]);
-        fs::write(
-            repo_dir.join(".gitattributes"),
-            "omit/* working-tree-encoding=UNKNOWN-TEST-ENCODING\n",
-        )
-        .unwrap();
-        fs::write(repo_dir.join("keep/file"), "next\n").unwrap();
-        run_git(&repo_dir, &["add", ".gitattributes", "keep/file"]);
-        run_git(&repo_dir, &["commit", "-m", "unknown-enc-omitted"]);
-        let next =
-            gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
-                .unwrap();
-        run_git(&repo_dir, &["checkout", "main"]);
-        run_git(&repo_dir, &["read-tree", "-mu", "HEAD"]);
+    run_git(&repo_dir, &["checkout", "main"]);
+    run_git(&repo_dir, &["read-tree", "-mu", "HEAD"]);
+    run_git(
+        &repo_dir,
+        &["update-index", "--assume-unchanged", "assumed"],
+    );
 
-        let opened2 = open_default(&repo_dir);
-        let next_tree = opened2
-            .repo
-            .find_commit(next)
-            .unwrap()
-            .tree_id()
-            .unwrap()
-            .detach();
-        sparse_checkout_trees(&opened2, base_tree, next_tree).unwrap();
-        assert_eq!(
-            fs::read_to_string(repo_dir.join("keep/file")).unwrap(),
-            "next\n"
-        );
-    }
+    let opened = open_default(&repo_dir);
+    merge_clean_into_index(&opened, theirs).unwrap();
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("keep/file")).unwrap(),
+        "from-theirs\n"
+    );
+    assert!(
+        !repo_dir.join("omit/file").exists(),
+        "omitted file must stay omitted!"
+    );
+    assert!(repo_dir.join(".git/MERGE_HEAD").exists());
 
-    // 6. Linked worktree reads ONLY `<wt_gitdir>/info/sparse-checkout`, NEVER common!
-    {
-        let tmp = TempDir::new().unwrap();
-        let repo_dir = tmp.path().join("repo");
-        init_git_repo(&repo_dir, false);
-        let base = commit_files(
-            &repo_dir,
-            &[("keep/file", "base\n"), ("omit/file", "base\n")],
-            "base",
-        );
-        run_git(&repo_dir, &["branch", "linked"]);
-        let wt_dir = tmp.path().join("linked-wt");
-        let opened_main = open_default(&repo_dir);
-        add_attached_worktree(
-            &opened_main,
-            &clean_env_minimal(),
-            "linked",
-            &wt_dir,
-            "refs/heads/linked",
-        )
-        .unwrap();
+    let idx = opened.repo.open_index().unwrap();
+    let omit_entry = idx.entry_by_path("omit/file".into()).unwrap();
+    assert!(omit_entry.flags.contains(Flags::SKIP_WORKTREE));
+    let assumed_entry = idx.entry_by_path("assumed".into()).unwrap();
+    assert!(assumed_entry.flags.contains(Flags::ASSUME_VALID));
+}
 
-        fs::create_dir_all(repo_dir.join(".git/info")).unwrap();
-        fs::write(repo_dir.join(".git/info/sparse-checkout"), "/omit/\n").unwrap();
-        run_git(&repo_dir, &["config", "core.sparseCheckout", "true"]);
+#[test]
+fn sparse_checkout_expands_and_contracts_patterns_and_rejects_symlink_file() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, base) = setup_sparse_repo(&tmp, "/*\n!/*/\n/keep/\n");
+    let base_tree = open_default(&repo_dir)
+        .repo
+        .find_commit(base)
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
 
-        let wt_git = repo_dir.join(".git/worktrees/linked");
-        fs::create_dir_all(wt_git.join("info")).unwrap();
-        fs::write(wt_git.join("info/sparse-checkout"), "/keep/\n").unwrap();
+    // Expand `/omit/`, contract `/keep/`.
+    fs::write(
+        repo_dir.join(".git/info/sparse-checkout"),
+        "/*\n!/*/\n/omit/\n",
+    )
+    .unwrap();
+    let opened = open_default(&repo_dir);
+    sparse_checkout_trees(&opened, base_tree, base_tree).unwrap();
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("omit/file")).unwrap(),
+        "base\n"
+    );
+    assert!(!repo_dir.join("keep/file").exists());
 
-        let next = commit_tree_plumbing(
-            &repo_dir,
-            Some(base),
-            &[("keep/new", "included\n"), ("omit/new", "excluded\n")],
-            "next",
-        );
-        let opened_wt = open_default(&wt_dir);
-        let base_tree = opened_wt
-            .repo
-            .find_commit(base)
-            .unwrap()
-            .tree_id()
-            .unwrap()
-            .detach();
-        let next_tree = opened_wt
-            .repo
-            .find_commit(next)
-            .unwrap()
-            .tree_id()
-            .unwrap()
-            .detach();
-        sparse_checkout_trees(&opened_wt, base_tree, next_tree).unwrap();
-        assert_eq!(
-            fs::read_to_string(wt_dir.join("keep/new")).unwrap(),
-            "included\n"
-        );
-        assert!(
-            !wt_dir.join("omit/new").exists(),
-            "used common sparse patterns!"
-        );
-    }
+    // Symlink at info/sparse-checkout must be rejected.
+    let real_p = tmp.path().join("real-sparse");
+    fs::write(&real_p, "/*\n").unwrap();
+    fs::remove_file(repo_dir.join(".git/info/sparse-checkout")).unwrap();
+    std::os::unix::fs::symlink(&real_p, repo_dir.join(".git/info/sparse-checkout")).unwrap();
+    let err = sparse_checkout_trees(&opened, base_tree, base_tree).unwrap_err();
+    assert!(err.to_string().contains("regular file"), "got: {err}");
+}
 
-    // 7. Case-only rename (`Case.txt` -> `case.txt`) under `core.ignoreCase = true`!
-    {
-        let tmp = TempDir::new().unwrap();
-        let repo_dir = tmp.path().join("case-repo");
-        init_git_repo(&repo_dir, false);
-        run_git(&repo_dir, &["config", "core.ignoreCase", "true"]);
-        commit_files(&repo_dir, &[("Case.txt", "hello\n")], "base");
-        run_git(&repo_dir, &["checkout", "-b", "rename-branch"]);
-        run_git(&repo_dir, &["mv", "Case.txt", "case.txt"]);
-        run_git(&repo_dir, &["commit", "-m", "case-rename"]);
-        let theirs =
-            gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
-                .unwrap();
-        run_git(&repo_dir, &["checkout", "main"]);
+#[test]
+fn sparse_checkout_ignores_unknown_encoding_on_omitted_files() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, base) = setup_sparse_repo(&tmp, "/*\n!/*/\n/keep/\n");
+    let opened = open_default(&repo_dir);
+    let base_tree = opened
+        .repo
+        .find_commit(base)
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
 
-        let opened = open_default(&repo_dir);
-        merge_clean_into_index(&opened, theirs).unwrap();
-        let idx = opened.repo.open_index().unwrap();
-        assert!(idx.entry_by_path("case.txt".into()).is_some());
-        assert!(idx.entry_by_path("Case.txt".into()).is_none());
-        assert_eq!(
-            fs::read_to_string(repo_dir.join("case.txt")).unwrap(),
-            "hello\n"
-        );
-    }
+    // Build target commit with unknown encoding on `omit/*` without checking out omit/*.
+    run_git(&repo_dir, &["checkout", "-b", "enc-test"]);
+    fs::write(
+        repo_dir.join(".gitattributes"),
+        "omit/* working-tree-encoding=UNKNOWN-TEST-ENCODING\n",
+    )
+    .unwrap();
+    fs::write(repo_dir.join("keep/file"), "next\n").unwrap();
+    run_git(&repo_dir, &["add", ".gitattributes", "keep/file"]);
+    run_git(&repo_dir, &["commit", "-m", "unknown-enc-omitted"]);
+    let next =
+        gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
+            .unwrap();
+    run_git(&repo_dir, &["checkout", "main"]);
+    run_git(&repo_dir, &["read-tree", "-mu", "HEAD"]);
+
+    let opened2 = open_default(&repo_dir);
+    let next_tree = opened2
+        .repo
+        .find_commit(next)
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+    sparse_checkout_trees(&opened2, base_tree, next_tree).unwrap();
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("keep/file")).unwrap(),
+        "next\n"
+    );
+}
+
+#[test]
+fn sparse_checkout_in_linked_worktree_reads_only_worktree_sparse_patterns() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    let base = commit_files(
+        &repo_dir,
+        &[("keep/file", "base\n"), ("omit/file", "base\n")],
+        "base",
+    );
+    run_git(&repo_dir, &["branch", "linked"]);
+    let wt_dir = tmp.path().join("linked-wt");
+    let opened_main = open_default(&repo_dir);
+    add_attached_worktree(
+        &opened_main,
+        &clean_env_minimal(),
+        "linked",
+        &wt_dir,
+        "refs/heads/linked",
+    )
+    .unwrap();
+
+    fs::create_dir_all(repo_dir.join(".git/info")).unwrap();
+    fs::write(repo_dir.join(".git/info/sparse-checkout"), "/omit/\n").unwrap();
+    run_git(&repo_dir, &["config", "core.sparseCheckout", "true"]);
+
+    let wt_git = repo_dir.join(".git/worktrees/linked");
+    fs::create_dir_all(wt_git.join("info")).unwrap();
+    fs::write(wt_git.join("info/sparse-checkout"), "/keep/\n").unwrap();
+
+    let next = commit_tree_plumbing(
+        &repo_dir,
+        Some(base),
+        &[("keep/new", "included\n"), ("omit/new", "excluded\n")],
+        "next",
+    );
+    let opened_wt = open_default(&wt_dir);
+    let base_tree = opened_wt
+        .repo
+        .find_commit(base)
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+    let next_tree = opened_wt
+        .repo
+        .find_commit(next)
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+    sparse_checkout_trees(&opened_wt, base_tree, next_tree).unwrap();
+    assert_eq!(
+        fs::read_to_string(wt_dir.join("keep/new")).unwrap(),
+        "included\n"
+    );
+    assert!(
+        !wt_dir.join("omit/new").exists(),
+        "used common sparse patterns!"
+    );
+}
+
+#[test]
+fn sparse_merge_handles_case_only_rename_under_ignore_case() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("case-repo");
+    init_git_repo(&repo_dir, false);
+    run_git(&repo_dir, &["config", "core.ignoreCase", "true"]);
+    commit_files(&repo_dir, &[("Case.txt", "hello\n")], "base");
+    run_git(&repo_dir, &["checkout", "-b", "rename-branch"]);
+    run_git(&repo_dir, &["mv", "Case.txt", "case.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "case-rename"]);
+    let theirs =
+        gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
+            .unwrap();
+    run_git(&repo_dir, &["checkout", "main"]);
+
+    let opened = open_default(&repo_dir);
+    merge_clean_into_index(&opened, theirs).unwrap();
+    let idx = opened.repo.open_index().unwrap();
+    assert!(idx.entry_by_path("case.txt".into()).is_some());
+    assert!(idx.entry_by_path("Case.txt".into()).is_none());
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("case.txt")).unwrap(),
+        "hello\n"
+    );
 }
 
 #[test]

@@ -2,7 +2,7 @@ use std::fs;
 
 use crate::fixtures::{
     BareRepoWorktreesLayout, add_task_worktree, clean_env, create_task_record, init_tasks_repo,
-    init_tasks_repo_with, invoke_cli as invoke, run_git, test_sig_env, write_executable,
+    init_tasks_repo_with, invoke_cli, run_git, test_sig_env, write_executable,
 };
 use tasks::cli::workflow::merge_task;
 use tasks::discovery::{OpenHooks, open_fail_closed};
@@ -16,7 +16,7 @@ use tempfile::TempDir;
 fn merge_verify_signatures_refuses_unsigned_and_ff_only_case_insensitive() {
     let tmp = TempDir::new().unwrap();
     let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    let (code, _, err) = invoke(&repo, &home, &["create", "Task One", "--body", "Details"]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Task One", "--body", "Details"]);
     assert_eq!(code, 0, "{err}");
 
     let wt = add_task_worktree(&repo, &tmp, "wt-1", "task/mrg-1", "main");
@@ -29,14 +29,14 @@ fn merge_verify_signatures_refuses_unsigned_and_ff_only_case_insensitive() {
 
     // 1. `merge.verifySignatures = true` refuses unsigned task tip.
     run_git(&repo, &["config", "merge.verifySignatures", "true"]);
-    let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
     assert_eq!(code, 1);
     assert!(err.contains("not signed"), "got: {err}");
     run_git(&repo, &["config", "--unset", "merge.verifySignatures"]);
 
     // 2. `merge.ff = ONLY` (case-insensitive) refuses diverged merge.
     run_git(&repo, &["config", "merge.ff", "ONLY"]);
-    let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
     assert_eq!(code, 1);
     assert!(err.contains("merge.ff=only"), "got: {err}");
 }
@@ -45,7 +45,7 @@ fn merge_verify_signatures_refuses_unsigned_and_ff_only_case_insensitive() {
 fn diverged_three_way_signed_merge_passes_fsck() {
     let tmp = TempDir::new().unwrap();
     let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    let (code, _, err) = invoke(
+    let (code, _, err) = invoke_cli(
         &repo,
         &home,
         &["create", "Diverged merge", "--body", "Body"],
@@ -74,7 +74,7 @@ fn diverged_three_way_signed_merge_passes_fsck() {
         &["config", "gpg.program", fake_gpg.to_str().unwrap()],
     );
 
-    let (code, out, err) = invoke(&repo, &home, &["merge", "1"]);
+    let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
     assert_eq!(code, 0, "diverged signed 3-way merge failed: {err}");
     assert!(
         out.contains("MRG-1 (Diverged merge) merged into local main."),
@@ -95,7 +95,7 @@ fn publish_merge_emits_missing_ssh_revocation_file_warning_to_stderr() {
     let tmp = TempDir::new().unwrap();
     let (repo, home) = init_tasks_repo(&tmp, "MRG");
 
-    let (code, _, err) = invoke(
+    let (code, _, err) = invoke_cli(
         &repo,
         &home,
         &["create", "Signed task", "--body", "Details"],
@@ -177,7 +177,7 @@ echo 'Good "git" signature for alice@example.invalid with ED25519 key SHA256:abc
         ],
     );
 
-    let (code, _, err) = invoke(&repo, &home, &["merge", "1"]);
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
     assert_eq!(code, 0, "merge failed: {err}");
     assert!(
         err.contains("warning: ssh signing revocation file configured but not found:"),
@@ -757,7 +757,7 @@ printf -- '-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n-----END PGP SIGNATURE----
     assert!(!repo_dir.join("tasks").exists());
 
     // 1c. Checked-out `tasks/` create from unrelated worktree + comment from primary checkout.
-    let (code, _, err) = invoke(
+    let (code, _, err) = invoke_cli(
         &wt_other,
         &home,
         &["create", "Checked-out task", "--body", "Body 2"],
@@ -765,7 +765,7 @@ printf -- '-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n-----END PGP SIGNATURE----
     assert_eq!(code, 0, "signed create from wt_other failed: {err}");
     assert!(repo_dir.join("tasks").is_dir());
 
-    let (code, _, err) = invoke(
+    let (code, _, err) = invoke_cli(
         &repo_dir,
         &home,
         &["comment", "2", "--body", "Signed comment"],
@@ -843,7 +843,7 @@ printf -- '-----BEGIN SSH SIGNATURE-----\n\nQUJDRA==\n-----END SSH SIGNATURE----
     );
 
     // 2a. Checked-out `tasks/` update from unrelated worktree.
-    let (code, _, err) = invoke(
+    let (code, _, err) = invoke_cli(
         &wt_other,
         &home,
         &["comment", "2", "--body", "SSH signed comment"],

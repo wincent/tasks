@@ -4,11 +4,10 @@ use std::io::Cursor;
 use std::os::unix::ffi::OsStrExt;
 use std::time::Duration;
 
-use crate::common::{make_fifo, spawn_fifo_writer};
 use crate::fixtures::{
-    CliOpts, PtyRunConfig, TASKS_BIN, clean_env, init_basic_repo, init_tasks_repo,
-    init_tasks_repo_with, invoke_cli, invoke_cli_with as invoke, isolated_cmd, run_git,
-    run_git_stdin, run_tasks_pty_combined, run_tasks_pty_prompt, tasks_cmd, test_sig_env,
+    CliOpts, PtyRunConfig, clean_env, init_basic_repo, init_tasks_repo, init_tasks_repo_with,
+    invoke_cli, invoke_cli_with, run_git, run_git_stdin, run_tasks_pty_combined,
+    run_tasks_pty_prompt, tasks_cmd, test_sig_env,
 };
 
 use tasks::cli::workflow::{
@@ -188,7 +187,7 @@ fn end_to_end_cli_full_lifecycle() {
     let xdg = tmp.path().join("xdg");
     fs::create_dir_all(xdg.join("tasks")).unwrap();
     fs::write(xdg.join("tasks/config.yml"), "terminal:\n  status: false\n").unwrap();
-    let (code, out, err) = invoke(
+    let (code, out, err) = invoke_cli_with(
         &repo_dir,
         &["config"],
         CliOpts {
@@ -345,7 +344,8 @@ fn archive_query_tty_prompt_and_numbered_task_locking() {
     tty_no.stdin_is_tty = true;
     tty_no.stdout_is_tty = true;
     tty_no.stdin_data = Some(b"no\n");
-    let (code, out, err) = invoke(&repo_dir, &["archive", "--query", "status:open"], tty_no);
+    let (code, out, err) =
+        invoke_cli_with(&repo_dir, &["archive", "--query", "status:open"], tty_no);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("Archive these tasks? Type yes to confirm: "));
     assert!(
@@ -374,7 +374,7 @@ fn archive_query_tty_prompt_and_numbered_task_locking() {
     tty_yes_locked.stdin_is_tty = true;
     tty_yes_locked.stdout_is_tty = true;
     tty_yes_locked.stdin_data = Some(b"yes\n");
-    let (code, _, err) = invoke(
+    let (code, _, err) = invoke_cli_with(
         &repo_dir,
         &["archive", "--query", "status:open"],
         tty_yes_locked,
@@ -396,7 +396,8 @@ fn archive_query_tty_prompt_and_numbered_task_locking() {
     tty_yes.stdin_is_tty = true;
     tty_yes.stdout_is_tty = true;
     tty_yes.stdin_data = Some(b"yes\n");
-    let (code, out, err) = invoke(&repo_dir, &["archive", "--query", "status:open"], tty_yes);
+    let (code, out, err) =
+        invoke_cli_with(&repo_dir, &["archive", "--query", "status:open"], tty_yes);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("Archived 3 task(s)."), "got: {out}");
     let (_, list_out, _) = invoke_cli(&repo_dir, &home, &["list"]);
@@ -530,145 +531,6 @@ fn non_utf8_argv_returns_clean_exit_1_without_panic() {
         String::from_utf8_lossy(&out2.stderr),
         "tasks: task text must be UTF-8\n"
     );
-}
-
-#[test]
-fn body_file_supports_fifo_and_process_substitution_and_rejects_dir_and_oversized() {
-    let tmp = TempDir::new().unwrap();
-    let (repo_dir, home) = init_tasks_repo(&tmp, "DEMO");
-
-    // 1. Named pipe (FIFO) passed via --body-file succeeds.
-    let fifo = tmp.path().join("task-body.fifo");
-    make_fifo(&fifo);
-    let writer = spawn_fifo_writer(&fifo, b"Description delivered via FIFO\n");
-    let (code, _, err) = invoke_cli(
-        &repo_dir,
-        &home,
-        &["create", "FIFO Task", "--body-file", fifo.to_str().unwrap()],
-    );
-    writer.finish().unwrap();
-    assert_eq!(code, 0, "FIFO --body-file failed: {err}");
-    let (code, show_out, show_err) = invoke_cli(&repo_dir, &home, &["show", "1", "--raw"]);
-    assert_eq!(code, 0, "{show_err}");
-    assert!(
-        show_out.contains("Description delivered via FIFO"),
-        "expected FIFO body in task, got:\n{show_out}"
-    );
-
-    // 2. Shell process substitution (<(...)) passed via --body-file succeeds.
-    let ps_out = isolated_cmd("bash", &repo_dir, &home)
-        .args([
-            "-c",
-            r#""$1" create "Proc Sub Task" --body-file <(printf 'From process substitution\n')"#,
-            "bash",
-            TASKS_BIN,
-        ])
-        .output()
-        .expect("run bash process substitution");
-    assert_eq!(
-        ps_out.status.code(),
-        Some(0),
-        "process substitution --body-file failed: {}",
-        String::from_utf8_lossy(&ps_out.stderr)
-    );
-    let (code, show2_out, show2_err) = invoke_cli(&repo_dir, &home, &["show", "2", "--raw"]);
-    assert_eq!(code, 0, "{show2_err}");
-    assert!(
-        show2_out.contains("From process substitution"),
-        "expected process substitution body in task, got:\n{show2_out}"
-    );
-
-    // 3. Directory passed to --body-file is rejected.
-    let body_dir = tmp.path().join("body-dir");
-    fs::create_dir(&body_dir).unwrap();
-    let (code, _, dir_err) = invoke_cli(
-        &repo_dir,
-        &home,
-        &[
-            "create",
-            "Dir Task",
-            "--body-file",
-            body_dir.to_str().unwrap(),
-        ],
-    );
-    assert_eq!(code, 1);
-    assert!(
-        dir_err.to_ascii_lowercase().contains("is a directory"),
-        "expected directory error, got: {dir_err}"
-    );
-
-    // 4. --body-file exceeding 8 MiB is rejected with the byte limit.
-    let huge_body = tmp.path().join("huge-body.txt");
-    let oversized = vec![b'a'; (8 << 20) + 1];
-    fs::write(&huge_body, &oversized).unwrap();
-    let (code, _, huge_err) = invoke_cli(
-        &repo_dir,
-        &home,
-        &[
-            "create",
-            "Huge Task",
-            "--body-file",
-            huge_body.to_str().unwrap(),
-        ],
-    );
-    assert_eq!(code, 1);
-    assert!(
-        huge_err.contains("file exceeds maximum size of 8388608 bytes"),
-        "expected 8 MiB limit error, got: {huge_err}"
-    );
-
-    // 5. --body-file - (stdin) exceeding 8 MiB is rejected with the same byte limit,
-    //    both via CliContext stdin and via the tasks binary's real stdin stream.
-    let mut oversized_stdin = CliOpts::piped(&home);
-    oversized_stdin.stdin_data = Some(&oversized);
-    let (code, _, stdin_err) = invoke(
-        &repo_dir,
-        &["create", "Huge Stdin Task", "--body-file", "-"],
-        oversized_stdin,
-    );
-    assert_eq!(code, 1);
-    assert!(
-        stdin_err.contains("file exceeds maximum size of 8388608 bytes"),
-        "expected 8 MiB limit error on stdin, got: {stdin_err}"
-    );
-
-    let mut oversized_comment_stdin = CliOpts::piped(&home);
-    oversized_comment_stdin.stdin_data = Some(&oversized);
-    let (code, _, comment_stdin_err) = invoke(
-        &repo_dir,
-        &["comment", "1", "--body-file", "-"],
-        oversized_comment_stdin,
-    );
-    assert_eq!(code, 1);
-    assert!(
-        comment_stdin_err.contains("file exceeds maximum size of 8388608 bytes"),
-        "expected 8 MiB limit error on comment stdin, got: {comment_stdin_err}"
-    );
-
-    let bin_out = tasks_cmd(&repo_dir, &home)
-        .args(["create", "Huge Stdin Binary Task", "--body-file", "-"])
-        .stdin(std::process::Stdio::from(
-            fs::File::open(&huge_body).unwrap(),
-        ))
-        .output()
-        .expect("run tasks with oversized stdin");
-    assert_eq!(bin_out.status.code(), Some(1));
-    let bin_err = String::from_utf8_lossy(&bin_out.stderr);
-    assert!(
-        bin_err.contains("file exceeds maximum size of 8388608 bytes"),
-        "expected 8 MiB limit error from binary stdin, got: {bin_err}"
-    );
-
-    // 6. --body-file - (stdin) at exactly 8 MiB succeeds.
-    let exact_limit = vec![b'b'; 8 << 20];
-    let mut exact_stdin = CliOpts::piped(&home);
-    exact_stdin.stdin_data = Some(&exact_limit);
-    let (code, _, exact_err) = invoke(
-        &repo_dir,
-        &["create", "Exact Limit Stdin Task", "--body-file", "-"],
-        exact_stdin,
-    );
-    assert_eq!(code, 0, "exact 8 MiB stdin failed: {exact_err}");
 }
 
 #[test]
@@ -1040,7 +902,7 @@ fn autocorrected_archive_confirmation_guard_piped_and_pty() {
     tty_no.stdin_is_tty = true;
     tty_no.stdout_is_tty = true;
     tty_no.stdin_data = Some(b"no\n");
-    let (code, out, err) = invoke(&repo_dir, &["arcihve", "1"], tty_no);
+    let (code, out, err) = invoke_cli_with(&repo_dir, &["arcihve", "1"], tty_no);
     assert_eq!(code, 0, "{err}");
     assert!(
         out.contains("Archive ARC-1? Type yes to confirm: "),
@@ -1082,7 +944,7 @@ fn autocorrected_archive_confirmation_guard_piped_and_pty() {
     tty_yes.stdin_is_tty = true;
     tty_yes.stdout_is_tty = true;
     tty_yes.stdin_data = Some(b"yes\n");
-    let (code, out, err) = invoke(&repo_dir, &["arcihve", "2", "3"], tty_yes);
+    let (code, out, err) = invoke_cli_with(&repo_dir, &["arcihve", "2", "3"], tty_yes);
     assert_eq!(code, 0, "{err}");
     assert!(
         out.contains("Archive ARC-2, ARC-3? Type yes to confirm: "),
@@ -1117,7 +979,7 @@ fn piped_vs_pty_stderr_sanitization() {
         o.stderr_is_tty = true;
         o
     };
-    let (code, _, tty_err) = invoke(&repo_dir, &[ansi_cmd], tty_stderr_opts());
+    let (code, _, tty_err) = invoke_cli_with(&repo_dir, &[ansi_cmd], tty_stderr_opts());
     assert_eq!(code, 2);
     assert_eq!(
         tty_err, "tasks: unknown command: badcmd\n",
@@ -1131,7 +993,8 @@ fn piped_vs_pty_stderr_sanitization() {
         format!("tasks: unrecognized argument: {ansi_flag}\n")
     );
 
-    let (code, _, tty_flag_err) = invoke(&repo_dir, &["list", ansi_flag], tty_stderr_opts());
+    let (code, _, tty_flag_err) =
+        invoke_cli_with(&repo_dir, &["list", ansi_flag], tty_stderr_opts());
     assert_eq!(code, 2);
     assert_eq!(tty_flag_err, "tasks: unrecognized argument: --bogus\n");
 

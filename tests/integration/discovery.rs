@@ -304,93 +304,114 @@ fn unowned_repo_commondir_escape_and_gitfile_symlink_ownership() {
 }
 
 #[test]
-fn config_safety_fifo_symlink_nul_oversized_depth_hasconfig_and_redaction() {
+fn config_rejects_symlinked_git_config() {
     let tmp = TempDir::new().unwrap();
-
-    // 1. Symlink `.git/config` rejected (O_NOFOLLOW)
-    let r1 = tmp.path().join("r-symlink");
-    init_git_repo(&r1, false);
+    let repo = tmp.path().join("r-symlink");
+    init_git_repo(&repo, false);
     let target = tmp.path().join("real.cfg");
     fs::write(&target, "[core]\nrepositoryformatversion = 0\n").unwrap();
-    fs::remove_file(r1.join(".git/config")).unwrap();
-    std::os::unix::fs::symlink(&target, r1.join(".git/config")).unwrap();
-    assert!(open_fail_closed(&r1, &clean_env_minimal(), &OpenHooks::default()).is_err());
+    fs::remove_file(repo.join(".git/config")).unwrap();
+    std::os::unix::fs::symlink(&target, repo.join(".git/config")).unwrap();
+    assert!(open_fail_closed(&repo, &clean_env_minimal(), &OpenHooks::default()).is_err());
+}
 
-    // 2. FIFO included by `.git/config` rejected WITHOUT blocking!
-    let r2 = tmp.path().join("r-fifo-include");
-    init_git_repo(&r2, false);
+#[test]
+fn config_rejects_fifo_include_without_blocking() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("r-fifo-include");
+    init_git_repo(&repo, false);
     let fifo = tmp.path().join("trap.fifo");
     make_fifo(&fifo);
     fs::write(
-        r2.join(".git/config"),
+        repo.join(".git/config"),
         format!(
             "[core]\nrepositoryformatversion = 0\n[include]\npath = {}\n",
             fifo.display()
         ),
     )
     .unwrap();
-    let err = open_fail_closed(&r2, &clean_env_minimal(), &OpenHooks::default()).unwrap_err();
+    let err = open_fail_closed(&repo, &clean_env_minimal(), &OpenHooks::default()).unwrap_err();
     assert!(
         err.contains("non-regular"),
         "expected non-regular include error: {err}"
     );
+}
 
-    // 3. NUL bytes in config rejected!
-    let r3 = tmp.path().join("r-nul");
-    init_git_repo(&r3, false);
-    fs::write(r3.join(".git/config"), b"[core]\nkey = a\0b\n").unwrap();
-    assert!(open_fail_closed(&r3, &clean_env_minimal(), &OpenHooks::default()).is_err());
+#[test]
+fn config_rejects_nul_bytes_in_git_config() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("r-nul");
+    init_git_repo(&repo, false);
+    fs::write(repo.join(".git/config"), b"[core]\nkey = a\0b\n").unwrap();
+    assert!(open_fail_closed(&repo, &clean_env_minimal(), &OpenHooks::default()).is_err());
+}
 
-    // 4. Oversized (>8 MiB) config rejected!
-    let r4 = tmp.path().join("r-huge");
-    init_git_repo(&r4, false);
+#[test]
+fn config_rejects_oversized_git_config() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("r-huge");
+    init_git_repo(&repo, false);
     let huge = vec![b'#'; (8 << 20) + 1024];
-    fs::write(r4.join(".git/config"), huge).unwrap();
-    assert!(open_fail_closed(&r4, &clean_env_minimal(), &OpenHooks::default()).is_err());
+    fs::write(repo.join(".git/config"), huge).unwrap();
+    assert!(open_fail_closed(&repo, &clean_env_minimal(), &OpenHooks::default()).is_err());
+}
 
-    // 5. Same-line headers + recursive include cycle rejected!
-    let r5 = tmp.path().join("r-cycle");
-    init_git_repo(&r5, false);
+#[test]
+fn config_rejects_same_line_headers_and_include_cycle() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("r-cycle");
+    init_git_repo(&repo, false);
     let cyc = tmp.path().join("cycle.cfg");
     fs::write(&cyc, format!("[foo][include]\npath = {}\n", cyc.display())).unwrap();
     fs::write(
-        r5.join(".git/config"),
+        repo.join(".git/config"),
         format!(
             "[core]\nrepositoryformatversion = 0\n[include]\npath = {}\n",
             cyc.display()
         ),
     )
     .unwrap();
-    let err = open_fail_closed(&r5, &clean_env_minimal(), &OpenHooks::default()).unwrap_err();
+    let err = open_fail_closed(&repo, &clean_env_minimal(), &OpenHooks::default()).unwrap_err();
     assert!(err.contains("depth"), "expected include depth error: {err}");
+}
 
-    // 6. Malformed config error NEVER leaks secret file contents!
-    let r6 = tmp.path().join("r-redact");
-    init_git_repo(&r6, false);
-    fs::write(r6.join(".git/config"), "[broken SECRET_TOKEN_12345\n").unwrap();
-    let err = open_fail_closed(&r6, &clean_env_minimal(), &OpenHooks::default()).unwrap_err();
+#[test]
+fn config_malformed_error_redacts_file_contents() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("r-redact");
+    init_git_repo(&repo, false);
+    fs::write(repo.join(".git/config"), "[broken SECRET_TOKEN_12345\n").unwrap();
+    let err = open_fail_closed(&repo, &clean_env_minimal(), &OpenHooks::default()).unwrap_err();
     assert!(
         !err.contains("SECRET_TOKEN_12345"),
         "error leaked secret: {err}"
     );
+}
 
-    // 7. Relative command-scope include.path rejected!
+#[test]
+fn config_rejects_relative_command_include_path() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("r-rel-include");
+    init_git_repo(&repo, false);
     let env_rel = env_with_counted(&[("include.path", "relative.cfg")]);
-    let err = open_fail_closed(&r1, &env_rel, &OpenHooks::default()).unwrap_err();
+    let err = open_fail_closed(&repo, &env_rel, &OpenHooks::default()).unwrap_err();
     assert!(err.contains("relative command Git include.path"));
+}
 
-    // 8. `hasconfig:remote.*.url:` conditional include evaluated accurately!
-    let r8 = tmp.path().join("r-hasconfig");
-    init_git_repo(&r8, false);
+#[test]
+fn config_evaluates_hasconfig_remote_url_include_if() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("r-hasconfig");
+    init_git_repo(&repo, false);
     let extra = tmp.path().join("extra.cfg");
     fs::write(&extra, "[tasktool]\nfromHasconfig = yes\n").unwrap();
-    let mut cfg_txt = fs::read_to_string(r8.join(".git/config")).unwrap();
+    let mut cfg_txt = fs::read_to_string(repo.join(".git/config")).unwrap();
     cfg_txt.push_str(&format!(
         "\n[remote \"origin\"]\n\turl = https://example.com/org/repo.git\n[includeIf \"hasconfig:remote.*.url:https://example.com/**\"]\n\tpath = {}\n",
         extra.display()
     ));
-    fs::write(r8.join(".git/config"), cfg_txt).unwrap();
-    let opened = open_fail_closed(&r8, &clean_env_minimal(), &OpenHooks::default()).unwrap();
+    fs::write(repo.join(".git/config"), cfg_txt).unwrap();
+    let opened = open_fail_closed(&repo, &clean_env_minimal(), &OpenHooks::default()).unwrap();
     assert!(
         opened
             .effective_records
@@ -1653,98 +1674,135 @@ fn write_oversized_file(path: &Path) {
     file.set_len(MAX_CONFIG_BYTES + 1).unwrap();
 }
 
+const EXCLUDES_AND_ATTRIBUTES_KEYS: [(&str, &str); 2] = [
+    ("core.excludesFile", "ignore"),
+    ("core.attributesFile", "attributes"),
+];
+
+fn init_excludes_attrs_repo(tmp: &TempDir, xdg_name: &str) -> (PathBuf, PathBuf, String) {
+    let repo = tmp.path().join(format!("repo-{xdg_name}"));
+    init_git_repo(&repo, false);
+    let cfg_path = repo.join(".git/config");
+    let base_cfg = fs::read_to_string(&cfg_path).unwrap();
+    (repo, cfg_path, base_cfg)
+}
+
+fn write_local_core_key(cfg_path: &Path, base_cfg: &str, key: &str, val: &str) {
+    let key_var = key.strip_prefix("core.").unwrap();
+    fs::write(
+        cfg_path,
+        format!("{base_cfg}\n[core]\n\t{key_var} = {val}\n"),
+    )
+    .unwrap();
+}
+
 #[test]
-fn preflight_excludes_and_attributes_files_rejects_fifo_oversized_and_local_symlinks() {
+fn preflight_excludes_and_attributes_reject_fifo_and_dev_zero() {
     let tmp = TempDir::new().unwrap();
     let base_env = clean_env_minimal();
-
     let fifo = tmp.path().join("trap.fifo");
     make_fifo(&fifo);
-    let oversized = tmp.path().join("huge.file");
-    write_oversized_file(&oversized);
-    let valid_regular = tmp.path().join("valid.file");
-    fs::write(&valid_regular, "*.tmp\n").unwrap();
-    let symlink_to_regular = tmp.path().join("link-to-regular");
-    std::os::unix::fs::symlink(&valid_regular, &symlink_to_regular).unwrap();
-    let symlink_to_fifo = tmp.path().join("link-to-fifo");
-    std::os::unix::fs::symlink(&fifo, &symlink_to_fifo).unwrap();
-    let missing = tmp.path().join("does-not-exist");
 
-    for (key, xdg_name) in [
-        ("core.excludesFile", "ignore"),
-        ("core.attributesFile", "attributes"),
-    ] {
-        let repo = tmp.path().join(format!("repo-{xdg_name}"));
-        init_git_repo(&repo, false);
-        let cfg_path = repo.join(".git/config");
-        let base_cfg = fs::read_to_string(&cfg_path).unwrap();
+    for (key, xdg_name) in EXCLUDES_AND_ATTRIBUTES_KEYS {
+        let (repo, cfg_path, base_cfg) = init_excludes_attrs_repo(&tmp, xdg_name);
 
-        let write_local_key = |val: &str| {
-            fs::write(
-                &cfg_path,
-                format!(
-                    "{base_cfg}\n[core]\n\t{key_var} = {val}\n",
-                    key_var = key.strip_prefix("core.").unwrap()
-                ),
-            )
-            .unwrap();
-        };
-
-        // 1. Direct FIFO rejected without blocking.
-        write_local_key(&fifo.display().to_string());
+        // Direct FIFO rejected without blocking.
+        write_local_core_key(&cfg_path, &base_cfg, key, &fifo.display().to_string());
         let err = open_fail_closed(&repo, &base_env, &OpenHooks::default()).unwrap_err();
         assert!(
             err.contains("non-regular") && err.contains(key),
             "expected non-regular {key} error for FIFO, got: {err}"
         );
 
-        // 2. :(optional) FIFO still rejected without blocking.
-        write_local_key(&format!(":(optional){}", fifo.display()));
+        // :(optional) FIFO still rejected without blocking.
+        write_local_core_key(
+            &cfg_path,
+            &base_cfg,
+            key,
+            &format!(":(optional){}", fifo.display()),
+        );
         let err = open_fail_closed(&repo, &base_env, &OpenHooks::default()).unwrap_err();
         assert!(
             err.contains("non-regular") && err.contains(key),
             "expected non-regular {key} error for :(optional) FIFO, got: {err}"
         );
 
-        // 3. /dev/zero rejected without blocking/OOM.
-        write_local_key("/dev/zero");
+        // /dev/zero rejected without blocking/OOM.
+        write_local_core_key(&cfg_path, &base_cfg, key, "/dev/zero");
         let err = open_fail_closed(&repo, &base_env, &OpenHooks::default()).unwrap_err();
         assert!(
             err.contains("non-regular") && err.contains(key),
             "expected non-regular {key} error for /dev/zero, got: {err}"
         );
+    }
+}
 
-        // 4. Oversized file rejected (both plain and :(optional)).
-        write_local_key(&oversized.display().to_string());
+#[test]
+fn preflight_excludes_and_attributes_reject_oversized_files() {
+    let tmp = TempDir::new().unwrap();
+    let base_env = clean_env_minimal();
+    let oversized = tmp.path().join("huge.file");
+    write_oversized_file(&oversized);
+
+    for (key, xdg_name) in EXCLUDES_AND_ATTRIBUTES_KEYS {
+        let (repo, cfg_path, base_cfg) = init_excludes_attrs_repo(&tmp, xdg_name);
+
+        write_local_core_key(&cfg_path, &base_cfg, key, &oversized.display().to_string());
         let err = open_fail_closed(&repo, &base_env, &OpenHooks::default()).unwrap_err();
         assert!(
             err.contains("oversized") && err.contains(key),
             "expected oversized {key} error, got: {err}"
         );
 
-        write_local_key(&format!(":(optional){}", oversized.display()));
+        write_local_core_key(
+            &cfg_path,
+            &base_cfg,
+            key,
+            &format!(":(optional){}", oversized.display()),
+        );
         let err = open_fail_closed(&repo, &base_env, &OpenHooks::default()).unwrap_err();
         assert!(
             err.contains("oversized") && err.contains(key),
             "expected oversized {key} error for :(optional), got: {err}"
         );
+    }
+}
 
-        // 5. Local symlink rejected (no_follow = true), even to a regular file.
-        write_local_key(&symlink_to_regular.display().to_string());
+#[test]
+fn preflight_excludes_and_attributes_reject_local_and_worktree_symlinks_and_fifo() {
+    let tmp = TempDir::new().unwrap();
+    let base_env = clean_env_minimal();
+    let fifo = tmp.path().join("trap.fifo");
+    make_fifo(&fifo);
+    let valid_regular = tmp.path().join("valid.file");
+    fs::write(&valid_regular, "*.tmp\n").unwrap();
+    let symlink_to_regular = tmp.path().join("link-to-regular");
+    std::os::unix::fs::symlink(&valid_regular, &symlink_to_regular).unwrap();
+
+    for (key, xdg_name) in EXCLUDES_AND_ATTRIBUTES_KEYS {
+        let (repo, cfg_path, base_cfg) = init_excludes_attrs_repo(&tmp, xdg_name);
+        let key_var = key.strip_prefix("core.").unwrap();
+
+        // Local symlink rejected (no_follow = true), even to a regular file.
+        write_local_core_key(
+            &cfg_path,
+            &base_cfg,
+            key,
+            &symlink_to_regular.display().to_string(),
+        );
         let err = open_fail_closed(&repo, &base_env, &OpenHooks::default()).unwrap_err();
         assert!(
             err.contains("non-regular") && err.contains(key),
             "expected local symlink {key} to fail closed, got: {err}"
         );
 
-        // 6. Worktree-scope symlink and FIFO rejected when extensions.worktreeConfig = true.
+        // Worktree-scope symlink and FIFO rejected when extensions.worktreeConfig = true.
         fs::write(
             &cfg_path,
             "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n",
         )
         .unwrap();
         let wt_cfg_path = repo.join(".git/config.worktree");
-        let key_var = key.strip_prefix("core.").unwrap();
         fs::write(
             &wt_cfg_path,
             format!("[core]\n\t{key_var} = {}\n", symlink_to_regular.display()),
@@ -1755,6 +1813,7 @@ fn preflight_excludes_and_attributes_files_rejects_fifo_oversized_and_local_syml
             err.contains("non-regular") && err.contains(key),
             "expected worktree symlink {key} to fail closed, got: {err}"
         );
+
         fs::write(
             &wt_cfg_path,
             format!("[core]\n\t{key_var} = {}\n", fifo.display()),
@@ -1765,21 +1824,42 @@ fn preflight_excludes_and_attributes_files_rejects_fifo_oversized_and_local_syml
             err.contains("non-regular") && err.contains(key),
             "expected worktree FIFO {key} to fail closed, got: {err}"
         );
-        fs::remove_file(&wt_cfg_path).unwrap();
+    }
+}
 
-        // 7. Missing targets (plain and :(optional)) are ignored.
-        write_local_key(&missing.display().to_string());
+#[test]
+fn preflight_excludes_and_attributes_ignore_missing_targets() {
+    let tmp = TempDir::new().unwrap();
+    let base_env = clean_env_minimal();
+    let missing = tmp.path().join("does-not-exist");
+
+    for (key, xdg_name) in EXCLUDES_AND_ATTRIBUTES_KEYS {
+        let (repo, cfg_path, base_cfg) = init_excludes_attrs_repo(&tmp, xdg_name);
+
+        write_local_core_key(&cfg_path, &base_cfg, key, &missing.display().to_string());
         assert!(
             open_fail_closed(&repo, &base_env, &OpenHooks::default()).is_ok(),
             "missing {key} should be ignored"
         );
-        write_local_key(&format!(":(optional){}", missing.display()));
+        write_local_core_key(
+            &cfg_path,
+            &base_cfg,
+            key,
+            &format!(":(optional){}", missing.display()),
+        );
         assert!(
             open_fail_closed(&repo, &base_env, &OpenHooks::default()).is_ok(),
             "missing :(optional) {key} should be ignored"
         );
+    }
+}
 
-        // 8. Tilde-expanded FIFO and oversized targets in DiscoveryEnv.home rejected.
+#[test]
+fn preflight_excludes_and_attributes_reject_tilde_expanded_fifo_and_oversized() {
+    let tmp = TempDir::new().unwrap();
+
+    for (key, xdg_name) in EXCLUDES_AND_ATTRIBUTES_KEYS {
+        let (repo, cfg_path, base_cfg) = init_excludes_attrs_repo(&tmp, xdg_name);
         let fake_home = tmp.path().join(format!("home-{xdg_name}"));
         fs::create_dir_all(&fake_home).unwrap();
         make_fifo(&fake_home.join("tilde.fifo"));
@@ -1789,22 +1869,41 @@ fn preflight_excludes_and_attributes_files_rejects_fifo_oversized_and_local_syml
             git_config_nosystem: true,
             ..Default::default()
         };
-        write_local_key(":(optional)~/tilde.fifo");
+
+        write_local_core_key(&cfg_path, &base_cfg, key, ":(optional)~/tilde.fifo");
         let err = open_fail_closed(&repo, &env_home, &OpenHooks::default()).unwrap_err();
         assert!(
             err.contains("non-regular") && err.contains(key),
             "expected tilde FIFO {key} to fail closed, got: {err}"
         );
-        write_local_key("~/tilde.huge");
+
+        write_local_core_key(&cfg_path, &base_cfg, key, "~/tilde.huge");
         let err = open_fail_closed(&repo, &env_home, &OpenHooks::default()).unwrap_err();
         assert!(
             err.contains("oversized") && err.contains(key),
             "expected tilde oversized {key} to fail closed, got: {err}"
         );
+    }
+}
 
-        // 9. Global scope follows symlinks to regular files, but still rejects symlink-to-FIFO.
-        fs::write(&cfg_path, &base_cfg).unwrap();
+#[test]
+fn preflight_excludes_and_attributes_follow_global_regular_symlinks_and_allow_local_override() {
+    let tmp = TempDir::new().unwrap();
+    let fifo = tmp.path().join("trap.fifo");
+    make_fifo(&fifo);
+    let valid_regular = tmp.path().join("valid.file");
+    fs::write(&valid_regular, "*.tmp\n").unwrap();
+    let symlink_to_regular = tmp.path().join("link-to-regular");
+    std::os::unix::fs::symlink(&valid_regular, &symlink_to_regular).unwrap();
+    let symlink_to_fifo = tmp.path().join("link-to-fifo");
+    std::os::unix::fs::symlink(&fifo, &symlink_to_fifo).unwrap();
+
+    for (key, xdg_name) in EXCLUDES_AND_ATTRIBUTES_KEYS {
+        let (repo, cfg_path, base_cfg) = init_excludes_attrs_repo(&tmp, xdg_name);
+        let key_var = key.strip_prefix("core.").unwrap();
         let global_cfg = tmp.path().join(format!("global-{xdg_name}.cfg"));
+
+        // Global scope follows symlinks to regular files.
         fs::write(
             &global_cfg,
             format!("[core]\n\t{key_var} = {}\n", symlink_to_regular.display()),
@@ -1820,6 +1919,7 @@ fn preflight_excludes_and_attributes_files_rejects_fifo_oversized_and_local_syml
             "global symlink to regular file should be allowed for {key}"
         );
 
+        // Global scope still rejects symlink-to-FIFO.
         fs::write(
             &global_cfg,
             format!("[core]\n\t{key_var} = {}\n", symlink_to_fifo.display()),
@@ -1831,15 +1931,26 @@ fn preflight_excludes_and_attributes_files_rejects_fifo_oversized_and_local_syml
             "global symlink to FIFO must fail closed for {key}, got: {err}"
         );
 
-        // 10. Effective value is last-one-wins: local regular file overrides global FIFO.
-        write_local_key(&valid_regular.display().to_string());
+        // Effective value is last-one-wins: local regular file overrides global FIFO.
+        write_local_core_key(
+            &cfg_path,
+            &base_cfg,
+            key,
+            &valid_regular.display().to_string(),
+        );
         assert!(
             open_fail_closed(&repo, &env_global, &OpenHooks::default()).is_ok(),
             "overriding global FIFO {key} with local regular file should succeed"
         );
+    }
+}
 
-        // 11. Default XDG fallback ($XDG_CONFIG_HOME/git/{ignore,attributes}) preflighted when unset.
-        fs::write(&cfg_path, &base_cfg).unwrap();
+#[test]
+fn preflight_excludes_and_attributes_preflight_xdg_fallback_and_honor_empty_override() {
+    let tmp = TempDir::new().unwrap();
+
+    for (key, xdg_name) in EXCLUDES_AND_ATTRIBUTES_KEYS {
+        let (repo, cfg_path, base_cfg) = init_excludes_attrs_repo(&tmp, xdg_name);
         let xdg_dir = tmp.path().join(format!("xdg-{xdg_name}"));
         fs::create_dir_all(xdg_dir.join("git")).unwrap();
         let xdg_file = xdg_dir.join("git").join(xdg_name);
@@ -1850,6 +1961,7 @@ fn preflight_excludes_and_attributes_files_rejects_fifo_oversized_and_local_syml
             git_config_nosystem: true,
             ..Default::default()
         };
+
         let err = open_fail_closed(&repo, &env_xdg, &OpenHooks::default()).unwrap_err();
         assert!(
             err.contains("non-regular") && err.contains(key),
@@ -1865,7 +1977,7 @@ fn preflight_excludes_and_attributes_files_rejects_fifo_oversized_and_local_syml
         );
 
         // Explicit empty value disables XDG fallback and succeeds.
-        write_local_key("");
+        write_local_core_key(&cfg_path, &base_cfg, key, "");
         assert!(
             open_fail_closed(&repo, &env_xdg, &OpenHooks::default()).is_ok(),
             "explicit empty {key} should disable XDG fallback"
