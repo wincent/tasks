@@ -1,6 +1,6 @@
 # TASKS-489: Audit findings: performance improvements
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -43,3 +43,13 @@ Status: open
 - `Stat::default()` in `src/store/commit.rs`: measured only 1.4ms delta at 500 tasks (below ADR-0006 bar).
 - Repeated `parse_task_record` scans: <1ms (below bar).
 - Stateless `watch` polling: excluded to avoid introducing cross-module caches or state plumbing.
+
+## Closed (2026-12-12T10:56:16Z)
+
+Split all findings into focused implementation tasks:
+
+- `TASKS-507`: Avoid O(N^2) literal pathspec matching in status_and_index_audit for large ticket sets (Finding 1)
+- `TASKS-508`: Replace history_paths_unsorted call in next_task_number_at with focused raw-tree scanner (Finding 2)
+- `TASKS-509`: Remove redundant index_from_tree walk in sync_checked_out_worktree_spec (Finding 3)
+
+Rejected/deferred: None.
