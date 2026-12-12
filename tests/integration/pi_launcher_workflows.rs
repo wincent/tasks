@@ -1369,62 +1369,82 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
     ));
 }
 
+fn assert_pi_dir_session_and_capture(
+    env: &TestEnv,
+    capture_dir: &Path,
+    task_number: usize,
+    expected_agent_dir: &Path,
+    expected_capture: &str,
+) {
+    let claim = read_task_session(&env.state_dir(), task_number)
+        .unwrap()
+        .unwrap_or_else(|| panic!("missing claim for task {task_number}"));
+    let expected_prefix = expected_agent_dir.join("sessions/dev.wincent.tasks");
+    assert!(
+        Path::new(&claim.session_file).starts_with(&expected_prefix),
+        "expected task {task_number} session under {}, got {}",
+        expected_prefix.display(),
+        claim.session_file
+    );
+    assert_eq!(
+        fs::read_to_string(capture_dir.join(format!("task-{task_number}.env"))).unwrap(),
+        expected_capture
+    );
+}
+
 #[test]
-fn tasks_run_background_and_go_background_honor_and_scrub_pi_coding_agent_dir() {
+fn tasks_run_background_honors_pi_coding_agent_dir() {
     let env = TestEnv::new("PIDIRBG");
     env.create_task("Single background", "Verify PI_CODING_AGENT_DIR");
-    env.create_task("Parallel background 1", "Verify PI_CODING_AGENT_DIR");
-    env.create_task("Parallel background 2", "Verify PI_CODING_AGENT_DIR");
-    env.create_task(
-        "Default home background",
-        "Verify unset PI_CODING_AGENT_DIR",
-    );
 
     let capture_dir = env.tmp.path().join("captures");
     fs::create_dir(&capture_dir).unwrap();
     install_pi_dir_capturing_mock_pi(&env, &capture_dir);
 
     let mut guard = ProcessGroupGuard::new();
-
-    // 1. Single `tasks run --background` with explicit `PI_CODING_AGENT_DIR`.
-    let custom1 = env.tmp.path().join("custom-bg-1");
-    let custom1_str = custom1.to_string_lossy().into_owned();
+    let custom = env.tmp.path().join("custom-bg-1");
+    let custom_str = custom.to_string_lossy().into_owned();
     let (code, out, err) = env.run_tasks(
         &["run", "1", "--background", "--no-merge"],
-        &[("PI_CODING_AGENT_DIR", &custom1_str)],
+        &[("PI_CODING_AGENT_DIR", &custom_str)],
     );
     assert_eq!(code, 0, "run 1 --background failed:\nout={out}\nerr={err}");
-    let pid1 = parse_bg_pid(&out);
-    guard.push(pid1);
+    let pid = parse_bg_pid(&out);
+    guard.push(pid);
     wait_until(
         Duration::from_secs(15),
         "background task 1 to finish",
-        || env.task_status(1) == "done" && !pid_alive(pid1),
+        || env.task_status(1) == "done" && !pid_alive(pid),
     );
-    let claim1 = read_task_session(&env.state_dir(), 1)
-        .unwrap()
-        .expect("claim 1");
-    assert!(
-        Path::new(&claim1.session_file).starts_with(custom1.join("sessions/dev.wincent.tasks")),
-        "expected task 1 session under {}, got {}",
-        custom1.display(),
-        claim1.session_file
-    );
-    assert_eq!(
-        fs::read_to_string(capture_dir.join("task-1.env")).unwrap(),
-        format!("SET={custom1_str}\n")
+    assert_pi_dir_session_and_capture(
+        &env,
+        &capture_dir,
+        1,
+        &custom,
+        &format!("SET={custom_str}\n"),
     );
     assert!(
         !env.tmp.path().join(".pi/agent/sessions").exists(),
         "default $HOME/.pi/agent/sessions must not be created when PI_CODING_AGENT_DIR is set"
     );
+}
 
-    // 2. `tasks run --background --parallel` with explicit `PI_CODING_AGENT_DIR`.
-    let custom2 = env.tmp.path().join("custom-bg-parallel");
-    let custom2_str = custom2.to_string_lossy().into_owned();
+#[test]
+fn tasks_run_background_parallel_honors_pi_coding_agent_dir() {
+    let env = TestEnv::new("PIDIRBG");
+    env.create_task("Parallel background 1", "Verify PI_CODING_AGENT_DIR");
+    env.create_task("Parallel background 2", "Verify PI_CODING_AGENT_DIR");
+
+    let capture_dir = env.tmp.path().join("captures");
+    fs::create_dir(&capture_dir).unwrap();
+    install_pi_dir_capturing_mock_pi(&env, &capture_dir);
+
+    let mut guard = ProcessGroupGuard::new();
+    let custom = env.tmp.path().join("custom-bg-parallel");
+    let custom_str = custom.to_string_lossy().into_owned();
     let (code, out, err) = env.run_tasks(
-        &["run", "--background", "--parallel", "--no-merge", "2", "3"],
-        &[("PI_CODING_AGENT_DIR", &custom2_str)],
+        &["run", "--background", "--parallel", "--no-merge", "1", "2"],
+        &[("PI_CODING_AGENT_DIR", &custom_str)],
     );
     assert_eq!(
         code, 0,
@@ -1435,90 +1455,92 @@ fn tasks_run_background_and_go_background_honor_and_scrub_pi_coding_agent_dir() 
     guard.extend(pids.iter().copied());
     wait_until(
         Duration::from_secs(15),
-        "background parallel tasks 2 & 3 to finish",
+        "background parallel tasks 1 & 2 to finish",
         || {
-            env.task_status(2) == "done"
-                && env.task_status(3) == "done"
+            env.task_status(1) == "done"
+                && env.task_status(2) == "done"
                 && pids.iter().all(|&p| !pid_alive(p))
         },
     );
-    for n in [2usize, 3] {
-        let claim = read_task_session(&env.state_dir(), n)
-            .unwrap()
-            .expect("claim");
-        assert!(
-            Path::new(&claim.session_file).starts_with(custom2.join("sessions/dev.wincent.tasks")),
-            "expected task {n} session under {}, got {}",
-            custom2.display(),
-            claim.session_file
-        );
-        assert_eq!(
-            fs::read_to_string(capture_dir.join(format!("task-{n}.env"))).unwrap(),
-            format!("SET={custom2_str}\n")
+    for n in [1usize, 2] {
+        assert_pi_dir_session_and_capture(
+            &env,
+            &capture_dir,
+            n,
+            &custom,
+            &format!("SET={custom_str}\n"),
         );
     }
     assert!(
         !env.tmp.path().join(".pi/agent/sessions").exists(),
         "default $HOME/.pi/agent/sessions must not be created when PI_CODING_AGENT_DIR is set"
     );
+}
 
-    // 3. `tasks go --background` with explicit `PI_CODING_AGENT_DIR`.
-    let custom3 = env.tmp.path().join("custom-go-bg");
-    let custom3_str = custom3.to_string_lossy().into_owned();
+#[test]
+fn tasks_go_background_honors_pi_coding_agent_dir() {
+    let env = TestEnv::new("PIDIRBG");
+
+    let capture_dir = env.tmp.path().join("captures");
+    fs::create_dir(&capture_dir).unwrap();
+    install_pi_dir_capturing_mock_pi(&env, &capture_dir);
+
+    let mut guard = ProcessGroupGuard::new();
+    let custom = env.tmp.path().join("custom-go-bg");
+    let custom_str = custom.to_string_lossy().into_owned();
     let (code, out, err) = env.run_tasks(
         &["go", "--background", "Go custom agent dir"],
-        &[("PI_CODING_AGENT_DIR", &custom3_str)],
+        &[("PI_CODING_AGENT_DIR", &custom_str)],
     );
     assert_eq!(code, 0, "go --background failed:\nout={out}\nerr={err}");
     let pid_go = parse_bg_pid(&out);
     guard.push(pid_go);
     wait_until(
         Duration::from_secs(15),
-        "go --background task 5 to merge",
-        || env.task_status(5) == "merged" && !pid_alive(pid_go),
+        "go --background task 1 to merge",
+        || env.task_status(1) == "merged" && !pid_alive(pid_go),
     );
-    let claim5 = read_task_session(&env.state_dir(), 5)
-        .unwrap()
-        .expect("claim 5");
-    assert!(
-        Path::new(&claim5.session_file).starts_with(custom3.join("sessions/dev.wincent.tasks")),
-        "expected go task 5 session under {}, got {}",
-        custom3.display(),
-        claim5.session_file
-    );
-    assert_eq!(
-        fs::read_to_string(capture_dir.join("task-5.env")).unwrap(),
-        format!("SET={custom3_str}\n")
+    assert_pi_dir_session_and_capture(
+        &env,
+        &capture_dir,
+        1,
+        &custom,
+        &format!("SET={custom_str}\n"),
     );
     assert!(
         !env.tmp.path().join(".pi/agent/sessions").exists(),
         "default $HOME/.pi/agent/sessions must not be created when PI_CODING_AGENT_DIR is set"
     );
+}
 
-    // 4. `tasks run --background` without `PI_CODING_AGENT_DIR` falls back to `$HOME/.pi/agent`
-    //    and scrubs `PI_CODING_AGENT_DIR` from the worker environment.
-    let (code, out, err) = env.run_tasks(&["run", "4", "--background", "--no-merge"], &[]);
-    assert_eq!(code, 0, "run 4 --background failed:\nout={out}\nerr={err}");
-    let pid4 = parse_bg_pid(&out);
-    guard.push(pid4);
+#[test]
+fn tasks_run_background_scrubs_pi_coding_agent_dir_when_unset() {
+    let env = TestEnv::new("PIDIRBG");
+    env.create_task(
+        "Default home background",
+        "Verify unset PI_CODING_AGENT_DIR",
+    );
+
+    let capture_dir = env.tmp.path().join("captures");
+    fs::create_dir(&capture_dir).unwrap();
+    install_pi_dir_capturing_mock_pi(&env, &capture_dir);
+
+    let mut guard = ProcessGroupGuard::new();
+    let (code, out, err) = env.run_tasks(&["run", "1", "--background", "--no-merge"], &[]);
+    assert_eq!(code, 0, "run 1 --background failed:\nout={out}\nerr={err}");
+    let pid = parse_bg_pid(&out);
+    guard.push(pid);
     wait_until(
         Duration::from_secs(15),
-        "background task 4 to finish",
-        || env.task_status(4) == "done" && !pid_alive(pid4),
+        "background task 1 to finish",
+        || env.task_status(1) == "done" && !pid_alive(pid),
     );
-    let claim4 = read_task_session(&env.state_dir(), 4)
-        .unwrap()
-        .expect("claim 4");
-    let default_prefix = env.tmp.path().join(".pi/agent/sessions/dev.wincent.tasks");
-    assert!(
-        Path::new(&claim4.session_file).starts_with(&default_prefix),
-        "expected task 4 session under {}, got {}",
-        default_prefix.display(),
-        claim4.session_file
-    );
-    assert_eq!(
-        fs::read_to_string(capture_dir.join("task-4.env")).unwrap(),
-        "UNSET\n"
+    assert_pi_dir_session_and_capture(
+        &env,
+        &capture_dir,
+        1,
+        &env.tmp.path().join(".pi/agent"),
+        "UNSET\n",
     );
 }
 

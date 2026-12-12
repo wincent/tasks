@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write as _};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -103,73 +104,106 @@ printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop",
     );
 }
 
-#[test]
-fn tail_epipe_invalid_header_legacy_launch_and_infer_wrapper() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo_with(&tmp, "TAIL", None, false);
-    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Tail target", "--body", "spec"]);
-    assert_eq!(code, 0, "{err}");
-    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Second task", "--body", "spec"]);
-    assert_eq!(code, 0, "{err}");
+struct LegacyTailFixture {
+    _tmp: TempDir,
+    repo: PathBuf,
+    home: PathBuf,
+    state_dir: PathBuf,
+    sessions_dir: PathBuf,
+    canonical_wt_str: String,
+    header: serde_json::Value,
+}
 
-    let common_dir = fs::canonicalize(repo.join(".git")).unwrap();
-    let state_dir = repo_state_dir(&common_dir);
-    let sessions_dir = state_dir.join("sessions");
-    fs::create_dir_all(&sessions_dir).unwrap();
+impl LegacyTailFixture {
+    fn new(write_legacy_session: bool) -> Self {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_tasks_repo_with(&tmp, "TAIL", None, false);
+        let (code, _, err) = invoke_cli(&repo, &home, &["create", "Tail target", "--body", "spec"]);
+        assert_eq!(code, 0, "{err}");
 
-    // Create a linked task worktree for task 1 so legacy `.launch` fallback can resolve it
-    // even when `claim-1.json` is absent.
-    let wt = repo.join(".agent-worktrees").join("tail-1-legacy");
-    run_git(
-        &repo,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "task/tail-1-legacy",
-            wt.to_str().unwrap(),
-            "HEAD",
-        ],
-    );
-    let canonical_wt = fs::canonicalize(&wt).unwrap();
-    let canonical_wt_str = canonical_wt.to_string_lossy().into_owned();
+        let common_dir = fs::canonicalize(repo.join(".git")).unwrap();
+        let state_dir = repo_state_dir(&common_dir);
+        let sessions_dir = state_dir.join("sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
 
-    // 1. Legacy `.launch` fallback when `claim-1.json` is absent.
-    let legacy_session_path = sessions_dir.join("legacy-1.jsonl");
-    let header = serde_json::json!({
-        "type": "session",
-        "id": "legacy-id-1",
-        "cwd": canonical_wt_str,
-    });
-    let mut body = format!("{header}\n");
-    for i in 0..40 {
-        // Make each record ~2 KiB so total output (> 80 KiB) exceeds pipe buffers for EPIPE testing.
-        let msg = serde_json::json!({
-            "type": "message",
-            "message": {
-                "role": "assistant",
-                "content": format!("LEGACY_LINE_{i} {}", "x".repeat(2048))
-            }
+        let wt = repo.join(".agent-worktrees").join("tail-1-legacy");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "task/tail-1-legacy",
+                wt.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        let canonical_wt = fs::canonicalize(&wt).unwrap();
+        let canonical_wt_str = canonical_wt.to_string_lossy().into_owned();
+
+        let header = serde_json::json!({
+            "type": "session",
+            "id": "legacy-id-1",
+            "cwd": canonical_wt_str,
         });
-        body.push_str(&format!("{msg}\n"));
-    }
-    fs::write(&legacy_session_path, &body).unwrap();
-    let launch_path = legacy_session_launch_path(&state_dir, &canonical_wt_str, 1);
-    fs::write(&launch_path, format!("{}\n", legacy_session_path.display())).unwrap();
 
-    let pty_legacy =
-        run_tasks_pty_until(&repo, &home, &["tail", "1"], pty_cfg(&[]), "LEGACY_LINE_39");
+        if write_legacy_session {
+            let legacy_session_path = sessions_dir.join("legacy-1.jsonl");
+            let mut body = format!("{header}\n");
+            for i in 0..40 {
+                // Make each record ~2 KiB so total output (> 80 KiB) exceeds pipe buffers for EPIPE testing.
+                let msg = serde_json::json!({
+                    "type": "message",
+                    "message": {
+                        "role": "assistant",
+                        "content": format!("LEGACY_LINE_{i} {}", "x".repeat(2048))
+                    }
+                });
+                body.push_str(&format!("{msg}\n"));
+            }
+            fs::write(&legacy_session_path, &body).unwrap();
+            let launch_path = legacy_session_launch_path(&state_dir, &canonical_wt_str, 1);
+            fs::write(&launch_path, format!("{}\n", legacy_session_path.display())).unwrap();
+        }
+
+        Self {
+            _tmp: tmp,
+            repo,
+            home,
+            state_dir,
+            sessions_dir,
+            canonical_wt_str,
+            header,
+        }
+    }
+}
+
+#[test]
+fn tail_legacy_launch_fallback_without_claim() {
+    let fx = LegacyTailFixture::new(true);
+
+    let pty_legacy = run_tasks_pty_until(
+        &fx.repo,
+        &fx.home,
+        &["tail", "1"],
+        pty_cfg(&[]),
+        "LEGACY_LINE_39",
+    );
     assert!(
         pty_legacy.contains("TAIL-1: Tail target") && pty_legacy.contains("LEGACY_LINE_0"),
         "expected legacy fallback output, got: {pty_legacy:?}"
     );
+}
 
-    // 2. Legacy `.launch` fallback when `claim-1.json` exists with empty `session_file`.
+#[test]
+fn tail_legacy_launch_fallback_with_empty_claim_session_file() {
+    let fx = LegacyTailFixture::new(true);
+
     write_task_session(
-        &state_dir,
+        &fx.state_dir,
         1,
         &TaskSessionRecord {
-            worktree: canonical_wt_str.clone(),
+            worktree: fx.canonical_wt_str.clone(),
             branch: "refs/heads/task/tail-1-legacy".to_string(),
             session_id: None,
             session_file: String::new(),
@@ -177,53 +211,65 @@ fn tail_epipe_invalid_header_legacy_launch_and_infer_wrapper() {
         },
     )
     .unwrap();
-    let pty_legacy_claim =
-        run_tasks_pty_until(&repo, &home, &["tail", "1"], pty_cfg(&[]), "LEGACY_LINE_39");
+    let pty_legacy_claim = run_tasks_pty_until(
+        &fx.repo,
+        &fx.home,
+        &["tail", "1"],
+        pty_cfg(&[]),
+        "LEGACY_LINE_39",
+    );
     assert!(
         pty_legacy_claim.contains("LEGACY_LINE_39"),
         "expected legacy fallback with empty session_file, got: {pty_legacy_claim:?}"
     );
+}
 
-    // 3. Broken-pipe early exit: reading 1 line and closing stdout causes `tasks tail 1` to exit 0 immediately.
+#[test]
+fn tail_exits_cleanly_on_broken_pipe() {
+    let fx = LegacyTailFixture::new(true);
+
+    let mut guard = PidGuard::new();
+    let mut child = tasks_cmd(&fx.repo, &fx.home)
+        .args(["tail", "1"])
+        .env("TERM", "xterm-256color")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tasks tail 1");
+    guard.push(child.id() as libc::pid_t);
     {
-        let mut guard = PidGuard::new();
-        let mut child = tasks_cmd(&repo, &home)
-            .args(["tail", "1"])
-            .env("TERM", "xterm-256color")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn tasks tail 1");
-        guard.push(child.id() as libc::pid_t);
-        {
-            let stdout = child.stdout.take().unwrap();
-            let mut reader = BufReader::new(stdout);
-            let mut first_line = String::new();
-            reader.read_line(&mut first_line).unwrap();
-            assert_eq!(first_line.trim(), "[assistant]");
-            // Dropping `reader` closes the read end of the pipe -> next write in child hits EPIPE!
-        }
-        let status = wait_child_exit(
-            &mut child,
-            Duration::from_secs(5),
-            "tasks tail to exit after stdout pipe closed (EPIPE)",
-        );
-        assert_eq!(
-            status.code(),
-            Some(0),
-            "expected clean exit 0 on broken pipe, got: {status:?}"
-        );
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut first_line = String::new();
+        reader.read_line(&mut first_line).unwrap();
+        assert_eq!(first_line.trim(), "[assistant]");
+        // Dropping `reader` closes the read end of the pipe -> next write in child hits EPIPE!
     }
+    let status = wait_child_exit(
+        &mut child,
+        Duration::from_secs(5),
+        "tasks tail to exit after stdout pipe closed (EPIPE)",
+    );
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "expected clean exit 0 on broken pipe, got: {status:?}"
+    );
+}
 
-    // 4. Invalid header (missing trailing '\n' and wrong cwd) fails BEFORE printing `Following ` banner.
-    let bad_session = sessions_dir.join("bad-header.jsonl");
-    fs::write(&bad_session, header.to_string()).unwrap(); // no trailing '\n'
+#[test]
+fn tail_invalid_session_header_fails_before_printing_banner() {
+    let fx = LegacyTailFixture::new(false);
+
+    // Invalid header (missing trailing '\n') fails BEFORE printing `Following ` banner.
+    let bad_session = fx.sessions_dir.join("bad-header.jsonl");
+    fs::write(&bad_session, fx.header.to_string()).unwrap(); // no trailing '\n'
     write_task_session(
-        &state_dir,
+        &fx.state_dir,
         1,
         &TaskSessionRecord {
-            worktree: canonical_wt_str.clone(),
+            worktree: fx.canonical_wt_str.clone(),
             branch: "refs/heads/task/tail-1-legacy".to_string(),
             session_id: Some("legacy-id-1".to_string()),
             session_file: bad_session.to_string_lossy().into_owned(),
@@ -231,7 +277,7 @@ fn tail_epipe_invalid_header_legacy_launch_and_infer_wrapper() {
         },
     )
     .unwrap();
-    let (code, out, err) = invoke_cli(&repo, &home, &["tail", "1"]);
+    let (code, out, err) = invoke_cli(&fx.repo, &fx.home, &["tail", "1"]);
     assert_eq!(code, 1, "stdout={out:?} stderr={err:?}");
     assert!(out.is_empty());
     assert!(
@@ -242,8 +288,21 @@ fn tail_epipe_invalid_header_legacy_launch_and_infer_wrapper() {
         !err.contains("Following ") && !err.contains("Ctrl-C stops the viewer"),
         "premature banner printed on invalid header: {err:?}"
     );
+}
 
-    // 5. Active-inference error wrapper when claim-2.json is corrupt.
+#[test]
+fn tail_active_inference_wraps_corrupt_claim_error() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo_with(&tmp, "TAIL", None, false);
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Tail target", "--body", "spec"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Second task", "--body", "spec"]);
+    assert_eq!(code, 0, "{err}");
+
+    let common_dir = fs::canonicalize(repo.join(".git")).unwrap();
+    let state_dir = repo_state_dir(&common_dir);
+    fs::create_dir_all(&state_dir).unwrap();
+
     let mut corrupt_claim = fs::File::create(state_dir.join("claim-2.json")).unwrap();
     corrupt_claim.write_all(b"{not json").unwrap();
     let (code, out, err) = invoke_cli(&repo, &home, &["tail"]);
