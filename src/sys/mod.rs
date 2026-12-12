@@ -19,9 +19,9 @@ pub(crate) use fs::{
 };
 pub use process::adopt_inherited_fd;
 pub(crate) use process::{
-    DirectExecConfig, PreparedExec, configure_new_session, configure_reset_child_signals,
-    is_executable_access, poll_fd_ready, poll_readable, process_group_alive, redirect_stderr_to,
-    signal_pid, signal_process_group, spawn_detached_child, spawn_direct_execve, wait_child_nowait,
+    DirectExecConfig, PreparedExec, configure_new_session, is_executable_access, poll_fd_ready,
+    poll_readable, process_group_alive, redirect_stderr_to, signal_pid, signal_process_group,
+    spawn_detached_child, spawn_direct_execve, wait_child_nowait,
 };
 #[cfg(test)]
 pub(crate) use signal::SIGNAL_TEST_LOCK;

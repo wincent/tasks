@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::ffi::{CString, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::AsFd;
@@ -7,7 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use crate::sys::{self, DirectExecConfig, InteractiveSignalGuard, PreparedExec};
@@ -129,16 +129,18 @@ fn is_executable_regular_file(path: &Path) -> Result<bool, bool> {
 }
 
 fn resolve_executable_path(
-    program: &str,
+    program: impl AsRef<OsStr>,
     path_env: Option<&OsString>,
 ) -> Result<PathBuf, io::Error> {
-    if program.is_empty() {
+    let program = program.as_ref();
+    let prog_bytes = program.as_bytes();
+    if prog_bytes.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "empty external command",
         ));
     }
-    if program.contains('/') {
+    if prog_bytes.contains(&b'/') {
         return Ok(PathBuf::from(program));
     }
     let Some(path_os) = path_env.filter(|p| !p.is_empty()) else {
@@ -149,7 +151,7 @@ fn resolve_executable_path(
     };
     let mut saw_permission_denied = false;
     for segment in path_os.as_bytes().split(|&b| b == b':') {
-        let seg_path = Path::new(std::ffi::OsStr::from_bytes(segment));
+        let seg_path = Path::new(OsStr::from_bytes(segment));
         if segment.is_empty() || !seg_path.is_absolute() {
             continue;
         }
@@ -170,12 +172,12 @@ fn resolve_executable_path(
     }
 }
 
-fn prepare_exec(
-    args: &[String],
+fn prepare_exec<S: AsRef<OsStr>>(
+    args: &[S],
     base_env: Option<&[(String, String)]>,
     extra_env: &[(String, String)],
 ) -> Result<PreparedExec, io::Error> {
-    if args.is_empty() || args[0].is_empty() {
+    if args.is_empty() || args[0].as_ref().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "empty external command",
@@ -210,7 +212,7 @@ fn prepare_exec(
     let mut argv_cs = Vec::with_capacity(args.len());
     for arg in args {
         argv_cs.push(
-            CString::new(arg.as_bytes()).map_err(|_| {
+            CString::new(arg.as_ref().as_bytes()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "argument contains NUL")
             })?,
         );
@@ -511,6 +513,8 @@ fn run_interactive_inner(
 
 /// Run an external command with piped stdin and inherited stdout/stderr while
 /// tracking parent `SIGINT`/`SIGTERM` separately from child-only signals.
+/// Uses direct `execve` so invalid binaries fail with `ENOEXEC` rather than
+/// silently falling back to `/bin/sh`.
 pub fn run_piped_stdin_interactive(
     program: &Path,
     args: &[&str],
@@ -535,15 +539,42 @@ pub fn run_piped_stdin_interactive(
         return (InteractiveOutcome::Interrupted(early_sig), None);
     }
 
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    sys::configure_reset_child_signals(&mut cmd);
+    let mut argv: Vec<&OsStr> = Vec::with_capacity(1 + args.len());
+    argv.push(program.as_os_str());
+    argv.extend(args.iter().map(OsStr::new));
 
-    let mut child = match cmd.spawn() {
+    let prepared = match prepare_exec(&argv, None, &[]) {
+        Ok(p) => p,
+        Err(e) => {
+            let early = signal_guard.pending_stop_signal();
+            drop(signal_guard);
+            if let Some(sig) = early {
+                return (InteractiveOutcome::Interrupted(sig), None);
+            }
+            return (
+                InteractiveOutcome::SpawnError {
+                    code: 127,
+                    message: e.to_string(),
+                },
+                None,
+            );
+        }
+    };
+
+    let spawn_res = sys::spawn_direct_execve(
+        prepared,
+        DirectExecConfig {
+            dir: Some(dir),
+            stdin: Stdio::piped(),
+            stdout: Stdio::inherit(),
+            stderr: Stdio::inherit(),
+            new_session: false,
+            stdout_to_stderr: false,
+            inherit_files: &[],
+        },
+    );
+
+    let mut child = match spawn_res {
         Ok(c) => c,
         Err(e) => {
             let early = signal_guard.pending_stop_signal();
@@ -1057,6 +1088,77 @@ mod tests {
         ];
         let early = run_captured(&early_args, None, None, Some(&payload), false);
         assert_eq!(early.code, 0, "early exit failed: {:?}", early.err);
+    }
+
+    #[test]
+    fn run_piped_stdin_interactive_direct_execve_rejects_enoexec_and_pipes_stdin() {
+        let _lock = crate::sys::SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+
+        // 1. Executable script lacking a `#!` shebang must fail with ENOEXEC
+        //    rather than falling back to `/bin/sh`.
+        let bad_script = tmp.path().join("no-shebang");
+        let bad_marker = tmp.path().join("bad-ran");
+        crate::test_common::write_executable(&bad_script, "echo SHOULD_NOT_RUN > \"$1\"\n");
+
+        let (outcome, write_err) = run_piped_stdin_interactive(
+            &bad_script,
+            &[bad_marker.to_str().unwrap()],
+            tmp.path(),
+            b"ignored stdin\n",
+        );
+        assert_eq!(
+            outcome,
+            InteractiveOutcome::SpawnError {
+                code: 127,
+                message: io::Error::from_raw_os_error(libc::ENOEXEC).to_string(),
+            }
+        );
+        assert!(write_err.is_none());
+        assert!(
+            !bad_marker.exists(),
+            "ENOEXEC must not fall back to /bin/sh"
+        );
+
+        // 2. Valid executable receives piped stdin, arguments, and working dir.
+        let good_script = tmp.path().join("valid-script");
+        let captured_stdin = tmp.path().join("captured-stdin");
+        let captured_meta = tmp.path().join("captured-meta");
+        crate::test_common::write_executable(
+            &good_script,
+            "#!/bin/sh\ncat > \"$1\"\nprintf '%s:%s' \"$3\" \"$(pwd -P)\" > \"$2\"\n",
+        );
+        let payload = b"hello via piped stdin\nline 2\n";
+        let (outcome, write_err) = run_piped_stdin_interactive(
+            &good_script,
+            &[
+                captured_stdin.to_str().unwrap(),
+                captured_meta.to_str().unwrap(),
+                "arg-ok",
+            ],
+            tmp.path(),
+            payload,
+        );
+        assert_eq!(outcome, InteractiveOutcome::Exited(0));
+        assert!(write_err.is_none());
+        assert_eq!(fs::read(&captured_stdin).expect("read stdin"), payload);
+        let canonical = fs::canonicalize(tmp.path()).expect("canonicalize");
+        assert_eq!(
+            fs::read_to_string(&captured_meta).expect("read meta"),
+            format!("arg-ok:{}", canonical.display())
+        );
+
+        // 3. Early-exiting child ignoring large stdin treats broken pipe as benign.
+        let early_script = tmp.path().join("early-exit");
+        crate::test_common::write_executable(&early_script, "#!/bin/sh\nexit 0\n");
+        let large_payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+        let (outcome, write_err) =
+            run_piped_stdin_interactive(&early_script, &[], tmp.path(), &large_payload);
+        assert_eq!(outcome, InteractiveOutcome::Exited(0));
+        assert!(write_err.is_none());
     }
 
     #[test]

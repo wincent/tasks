@@ -189,20 +189,6 @@ pub(crate) fn is_executable_access(path: &Path) -> bool {
     unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
 }
 
-/// Configure `cmd` to reset `SIGINT`/`SIGTERM`/`SIGPIPE` dispositions and
-/// unblock `SIGINT`/`SIGTERM` in the child before `exec`.
-pub(crate) fn configure_reset_child_signals(cmd: &mut Command) {
-    // SAFETY: Runs in the forked child before `execve` and only calls
-    // `reset_child_signals()`, which performs async-signal-safe `sigaction`
-    // and `sigprocmask` calls.
-    unsafe {
-        cmd.pre_exec(|| {
-            reset_child_signals();
-            Ok(())
-        });
-    }
-}
-
 /// Configure `cmd` to start a new session and process group (`setsid()`) in
 /// the forked child before `exec`.
 pub(crate) fn configure_new_session(cmd: &mut Command) {
