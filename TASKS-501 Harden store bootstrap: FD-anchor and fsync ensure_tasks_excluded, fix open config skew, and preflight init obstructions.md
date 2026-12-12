@@ -1,6 +1,6 @@
 # TASKS-501: Harden store bootstrap: FD-anchor and fsync ensure_tasks_excluded, fix open config skew, and preflight init obstructions
 
-Status: open
+Status: active
 
 ## Description
 
