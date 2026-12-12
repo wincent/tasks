@@ -1,6 +1,6 @@
 # TASKS-511: Centralize PermissionsGuard and skip_if_root in tests/common and trim slow bulk-archive unit test
 
-Status: open
+Status: active
 
 ## Description
 
