@@ -1,6 +1,6 @@
 # TASKS-548: Tighten ADR-0006 audit thresholds, triage pruning, ADR-0015 snapshot framing, and AGENTS.md test hygiene
 
-Status: active
+Status: merged
 
 ## Description
 
