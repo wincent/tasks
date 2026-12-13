@@ -191,16 +191,14 @@ impl<'a> TaskStore<'a> {
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
 
-        // Refresh head and checkout state under the metadata lock so concurrent
-        // creators see the latest committed tasks and never allocate duplicates.
-        let cur_head = reference_exact(self.opened, BRANCH)?
-            .id
-            .ok_or_else(|| "refs/heads/tasks is symbolic".to_string())?;
-        self.head_id = cur_head;
-        if !self.checked_out && fs::symlink_metadata(&self.worktree_path).is_ok() {
-            Self::ensure_checkout_locked(self.opened, self.env)?;
-            self.checked_out = true;
-        }
+        // Refresh head, config, and checkout state under the metadata lock so
+        // concurrent creators see the latest `.tasks.yml`, committed tasks, and
+        // checkout state, and never allocate duplicates.
+        let fresh = Self::open(self.opened, self.env)?;
+        self.head_id = fresh.head_id;
+        self.config = fresh.config;
+        self.checked_out = fresh.checked_out;
+        let cur_head = self.head_id;
 
         if let Some(t) = topic {
             if !super::valid_topic(t) {
@@ -248,59 +246,86 @@ impl<'a> TaskStore<'a> {
         for &rel in selected {
             validate_worktree_rel_path(rel.as_bytes())?;
         }
-        if !self.checked_out {
-            if selected.is_empty() {
-                return Ok(());
-            }
-            let records =
-                prospective_worktree_config(self.opened, self.env, "tasks", Some(BRANCH))?;
-            let ext_filters = configured_external_filters(&records);
-            if ext_filters.is_empty() {
-                return Ok(());
-            }
-            let eval_repo = repo_with_effective_config(&self.opened.repo, &records, self.env)?;
-            let tree_id = eval_repo
-                .find_commit(self.head_id)
-                .map_err(|e| format!("read tasks commit: {e}"))?
-                .tree_id()
-                .map_err(|e| format!("read tasks tree: {e}"))?
-                .detach();
-            let index = eval_repo
-                .index_from_tree(&tree_id)
-                .map_err(|e| format!("build prospective tasks index: {e}"))?;
-            let mut attr_stack = eval_repo
-                .attributes_only(&index, AttrSource::IdMapping)
-                .map_err(|e| format!("load prospective tasks attributes: {e}"))?
-                .detach();
-            let mut attr_out = attr_stack.selected_attribute_matches(["filter"]);
-            for &rel in selected {
-                let plat = attr_stack
-                    .at_entry(
-                        rel.as_bytes().as_bstr(),
-                        Some(EntryKind::Blob.into()),
-                        &eval_repo.objects,
-                    )
-                    .map_err(|e| format!("read attributes for '{rel}': {e}"))?;
-                plat.matching_attributes(&mut attr_out);
-                if let Some(m) = attr_out.iter_selected().next() {
-                    if let attrs::StateRef::Value(v) = m.assignment.state {
-                        let driver = v.as_bstr().to_str_lossy();
-                        if let Some(ops) = ext_filters.get(driver.as_ref()) {
-                            if ops.contains("clean") || ops.contains("process") {
-                                return Err(format!(
-                                    "path '{rel}' requires external filter '{driver}'; tasks does not execute external filters"
-                                ));
+        let wt = if !self.checked_out {
+            match fs::symlink_metadata(&self.worktree_path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(format!(
+                            "task checkout must be a real directory at {}; preserve obstructions and run `tasks init`",
+                            self.worktree_path.display()
+                        ));
+                    }
+                    let worktrees = crate::worktrees::list_worktrees(self.opened)?;
+                    super::bootstrap::open_registered_tasks_worktree(
+                        self.opened,
+                        self.env,
+                        &self.worktree_path,
+                        &worktrees,
+                    )?
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if selected.is_empty() {
+                        return Ok(());
+                    }
+                    let records =
+                        prospective_worktree_config(self.opened, self.env, "tasks", Some(BRANCH))?;
+                    let ext_filters = configured_external_filters(&records);
+                    if ext_filters.is_empty() {
+                        return Ok(());
+                    }
+                    let eval_repo =
+                        repo_with_effective_config(&self.opened.repo, &records, self.env)?;
+                    let tree_id = eval_repo
+                        .find_commit(self.head_id)
+                        .map_err(|e| format!("read tasks commit: {e}"))?
+                        .tree_id()
+                        .map_err(|e| format!("read tasks tree: {e}"))?
+                        .detach();
+                    let index = eval_repo
+                        .index_from_tree(&tree_id)
+                        .map_err(|e| format!("build prospective tasks index: {e}"))?;
+                    let mut attr_stack = eval_repo
+                        .attributes_only(&index, AttrSource::IdMapping)
+                        .map_err(|e| format!("load prospective tasks attributes: {e}"))?
+                        .detach();
+                    let mut attr_out = attr_stack.selected_attribute_matches(["filter"]);
+                    for &rel in selected {
+                        let plat = attr_stack
+                            .at_entry(
+                                rel.as_bytes().as_bstr(),
+                                Some(EntryKind::Blob.into()),
+                                &eval_repo.objects,
+                            )
+                            .map_err(|e| format!("read attributes for '{rel}': {e}"))?;
+                        plat.matching_attributes(&mut attr_out);
+                        if let Some(m) = attr_out.iter_selected().next() {
+                            if let attrs::StateRef::Value(v) = m.assignment.state {
+                                let driver = v.as_bstr().to_str_lossy();
+                                if let Some(ops) = ext_filters.get(driver.as_ref()) {
+                                    if ops.contains("clean") || ops.contains("process") {
+                                        return Err(format!(
+                                            "path '{rel}' requires external filter '{driver}'; tasks does not execute external filters"
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
+                    return Ok(());
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "inspect tasks checkout {}: {e}",
+                        self.worktree_path.display()
+                    ));
                 }
             }
-            return Ok(());
-        }
-        let wt = open_fail_closed(&self.worktree_path, self.env, &OpenHooks::default())
-            .map_err(|e| format!("open tasks worktree {}: {e}", self.worktree_path.display()))?;
+        } else {
+            open_fail_closed(&self.worktree_path, self.env, &OpenHooks::default())
+                .map_err(|e| format!("open tasks worktree {}: {e}", self.worktree_path.display()))?
+        };
         let wt_head = read_head(&wt)?;
-        if wt_head.branch.as_deref() != Some(BRANCH) {
+        if wt_head.branch.as_deref() != Some(BRANCH) || wt_head.id.is_none() {
             return Err(format!(
                 "tasks worktree {} is not checked out to {BRANCH}",
                 self.worktree_path.display()

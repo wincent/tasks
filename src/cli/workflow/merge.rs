@@ -950,7 +950,19 @@ fn publish_merge(
             }
         };
 
-        // Ensure hooks did not leave uncommitted edits on this ticket in `tasks/`.
+        // Refresh store state under `metadata_lock` and the pinned ref lock so
+        // any newly materialized `tasks/` checkout is validated and confirmed
+        // to match `pinned_metadata_head`, then verify hooks did not leave
+        // uncommitted edits on this ticket in `tasks/`.
+        let fresh_store = TaskStore::open(opened, env).map_err(PublishMergeError::StaleMetadata)?;
+        if fresh_store.head_id != pinned_metadata_head {
+            return Err(PublishMergeError::StaleMetadata(format!(
+                "reference {STORE_BRANCH} changed while merging {id}; retry"
+            )));
+        }
+        store.head_id = fresh_store.head_id;
+        store.config = fresh_store.config;
+        store.checked_out = fresh_store.checked_out;
         store
             .require_clean(&[task_rel_path])
             .map_err(PublishMergeError::StaleMetadata)?;

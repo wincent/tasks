@@ -167,6 +167,24 @@ impl<'a> TaskStore<'a> {
         }
         drop(tree_cache);
 
+        // Detect a `tasks/` checkout (or obstruction) that materialized on disk
+        // after this `TaskStore` was opened prospectively.
+        if !self.checked_out {
+            match fs::symlink_metadata(&self.worktree_path) {
+                Ok(_) => {
+                    Self::ensure_checkout_locked(self.opened, self.env)?;
+                    self.checked_out = true;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "inspect tasks checkout {}: {e}",
+                        self.worktree_path.display()
+                    ));
+                }
+            }
+        }
+
         // 5. If prospective, validate prospective filter attributes BEFORE bootstrapping
         //    `tasks/` (so a filter refusal never materializes `tasks/`).
         let prospective_cleaned = if !self.checked_out {
