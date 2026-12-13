@@ -1,6 +1,6 @@
 # TASKS-523: Audit findings: security concerns
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -43,3 +43,14 @@ MSRV (`1.100.1`), `#![deny(unsafe_code)]` boundaries, `// SAFETY:` justification
 
 - **`unsafe` Rust boundaries (`docs/adrs/0014-unsafe-rust-posture.md`)**: `#![deny(unsafe_code)]` enforced on `src/lib.rs`, `src/main.rs`, `tests/integration.rs`, `tests/fixtures/mod.rs`, and `tests/state_bare_relative_paths.rs`; `#[allow(unsafe_code)]` restricted to `src/sys`, `tests/common/mod.rs`, and `adopt_inherited_ready_fd` in `src/main.rs:24-35`. All `// SAFETY:` justifications, environment immutability (`local_offset_minutes`), `PreparedExec` drop order, positive `pid`/`pgid` guards, async-signal safety in `src/sys/signal.rs` and `pre_exec`, and `libc` non-replaceability at MSRV `1.100.1` hold.
 - **Discovery, subprocesses, signing, terminal sanitization, and CI/release workflows**: Pre-open ownership checks, `Permissions::isolated()`, `spawn_direct_execve`, `AMBIENT_GIT_ENV_VARS` scrubbing, strict GPG/SSH verification, C0/C1 control-character sanitization, workflow `permissions`/`persist-credentials: false`/`actions.lock`/digest verification, and `bin/*` release scripts all hold.
+
+## Closed (2026-12-13T09:20:14Z)
+
+Split into focused tasks:
+
+- TASKS-528: Apply prospective core.attributesFile config before attribute preflights (Finding 1; deduplicated with TASKS-524 Finding 1)
+- TASKS-529: Eliminate lstat-to-open symlink TOCTOU on commondir/info in preflight_excludes_and_attributes (Finding 2)
+- TASKS-530: Use canonicalized worktree path and directory-FD commondir/worktrees checks before remove_dir_all (Finding 3)
+- TASKS-533: Use directory-FD *at syscalls when creating worktree admin directories and files (Finding 4)
+
+Rejected or deferred: None.
