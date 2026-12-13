@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::common::make_fifo;
 use crate::fixtures::{
     PermissionsGuard, clean_env_minimal, commit_files, env_with_counted, init_git_repo,
-    init_tasks_repo, run_git, snapshot_tree, tasks_cmd,
+    init_tasks_repo, run_git, skip_if_root, snapshot_tree, tasks_cmd,
 };
 use gix::bstr::ByteSlice;
 use tasks::discovery::{
@@ -2036,7 +2036,8 @@ fn preflight_commondir_info_exclude_and_attributes_rejects_fifo_oversized_and_sy
             "expected oversized {label} error from linked worktree, got: {err_wt}"
         );
 
-        // 3. Symlink at <commondir>/info/{exclude,attributes} rejected (no_follow = true).
+        // 3. Live and dangling symlinks at <commondir>/info/{exclude,attributes} rejected
+        //    from both main repo and linked worktree (O_NOFOLLOW via directory FD).
         fs::remove_file(&target_path).unwrap();
         std::os::unix::fs::symlink(&regular_target, &target_path).unwrap();
         let err_sym = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap_err();
@@ -2044,8 +2045,44 @@ fn preflight_commondir_info_exclude_and_attributes_rejects_fifo_oversized_and_sy
             err_sym.contains("non-regular") && err_sym.contains(&label),
             "expected symlink {label} to fail closed, got: {err_sym}"
         );
+        let err_sym_wt = open_fail_closed(&wt, &env, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err_sym_wt.contains("non-regular") && err_sym_wt.contains(&label),
+            "expected symlink {label} to fail closed from linked worktree, got: {err_sym_wt}"
+        );
 
-        // 4. Missing file succeeds.
+        let dangling_target = tmp.path().join(format!("dangling-{info_name}"));
+        fs::remove_file(&target_path).unwrap();
+        std::os::unix::fs::symlink(&dangling_target, &target_path).unwrap();
+        let err_dangling = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err_dangling.contains("non-regular") && err_dangling.contains(&label),
+            "expected dangling symlink {label} to fail closed, got: {err_dangling}"
+        );
+
+        // 4. Unreadable regular file at <commondir>/info/{exclude,attributes} fails closed.
+        fs::remove_file(&target_path).unwrap();
+        fs::write(&target_path, "*.tmp\n").unwrap();
+        assert!(
+            open_fail_closed(&repo, &env, &OpenHooks::default()).is_ok(),
+            "regular {label} should succeed"
+        );
+        assert!(
+            open_fail_closed(&wt, &env, &OpenHooks::default()).is_ok(),
+            "regular {label} should succeed from linked worktree"
+        );
+        if !skip_if_root("EACCES check on <commondir>/info/{exclude,attributes}") {
+            let mut perms = PermissionsGuard::new();
+            perms.set_mode(&target_path, 0o000, 0o600);
+            let err_unreadable = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap_err();
+            perms.restore_now(&target_path);
+            assert!(
+                err_unreadable.contains("cannot read Git") && err_unreadable.contains(&label),
+                "expected unreadable {label} to fail closed, got: {err_unreadable}"
+            );
+        }
+
+        // 5. Missing file succeeds.
         fs::remove_file(&target_path).unwrap();
         assert!(
             open_fail_closed(&repo, &env, &OpenHooks::default()).is_ok(),
@@ -2053,9 +2090,22 @@ fn preflight_commondir_info_exclude_and_attributes_rejects_fifo_oversized_and_sy
         );
     }
 
-    // 5. Symlinked <commondir>/info directory rejected; missing info directory succeeds.
+    // 6. <commondir>/info directory cases: missing succeeds; live symlink, dangling symlink,
+    //    regular file, FIFO, and unreadable directory all fail closed from main & linked worktree.
     let repo_info_sym = tmp.path().join("repo-info-sym");
     init_git_repo(&repo_info_sym, false);
+    commit_files(&repo_info_sym, &[("a.txt", "hello\n")], "init");
+    let wt_info_sym = tmp.path().join("wt-info-sym");
+    run_git(
+        &repo_info_sym,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-info-sym",
+            wt_info_sym.to_str().unwrap(),
+        ],
+    );
     let info_dir = repo_info_sym.join(".git/info");
     if info_dir.exists() {
         fs::remove_dir_all(&info_dir).unwrap();
@@ -2064,14 +2114,68 @@ fn preflight_commondir_info_exclude_and_attributes_rejects_fifo_oversized_and_sy
         open_fail_closed(&repo_info_sym, &env, &OpenHooks::default()).is_ok(),
         "missing info directory should succeed"
     );
+    assert!(
+        open_fail_closed(&wt_info_sym, &env, &OpenHooks::default()).is_ok(),
+        "missing info directory should succeed from linked worktree"
+    );
+
     let outside_info = tmp.path().join("outside-info");
     fs::create_dir_all(&outside_info).unwrap();
+    fs::write(outside_info.join("exclude"), "*.log\n").unwrap();
+    fs::write(outside_info.join("attributes"), "*.bin binary\n").unwrap();
     std::os::unix::fs::symlink(&outside_info, &info_dir).unwrap();
     let err = open_fail_closed(&repo_info_sym, &env, &OpenHooks::default()).unwrap_err();
     assert!(
-        err.contains("non-regular"),
+        err.contains("non-regular") && err.contains("info directory"),
         "symlinked info directory must fail closed, got: {err}"
     );
+    let err_wt = open_fail_closed(&wt_info_sym, &env, &OpenHooks::default()).unwrap_err();
+    assert!(
+        err_wt.contains("non-regular") && err_wt.contains("info directory"),
+        "symlinked info directory must fail closed from linked worktree, got: {err_wt}"
+    );
+
+    // Dangling symlink at <commondir>/info.
+    fs::remove_file(&info_dir).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("missing-outside-info"), &info_dir).unwrap();
+    let err_dangling = open_fail_closed(&repo_info_sym, &env, &OpenHooks::default()).unwrap_err();
+    assert!(
+        err_dangling.contains("non-regular") && err_dangling.contains("info directory"),
+        "dangling symlinked info directory must fail closed, got: {err_dangling}"
+    );
+
+    // Regular file at <commondir>/info.
+    fs::remove_file(&info_dir).unwrap();
+    fs::write(&info_dir, "not a dir\n").unwrap();
+    let err_file = open_fail_closed(&repo_info_sym, &env, &OpenHooks::default()).unwrap_err();
+    assert!(
+        err_file.contains("non-regular") && err_file.contains("info directory"),
+        "regular file at info directory must fail closed, got: {err_file}"
+    );
+
+    // FIFO at <commondir>/info rejected without blocking.
+    fs::remove_file(&info_dir).unwrap();
+    make_fifo(&info_dir);
+    let err_fifo = open_fail_closed(&repo_info_sym, &env, &OpenHooks::default()).unwrap_err();
+    assert!(
+        err_fifo.contains("non-regular") && err_fifo.contains("info directory"),
+        "FIFO at info directory must fail closed without blocking, got: {err_fifo}"
+    );
+
+    // Unreadable <commondir>/info directory fails closed.
+    fs::remove_file(&info_dir).unwrap();
+    fs::create_dir(&info_dir).unwrap();
+    if !skip_if_root("EACCES check on <commondir>/info directory") {
+        let mut perms = PermissionsGuard::new();
+        perms.set_mode(&info_dir, 0o000, 0o700);
+        let err_unreadable =
+            open_fail_closed(&repo_info_sym, &env, &OpenHooks::default()).unwrap_err();
+        perms.restore_now(&info_dir);
+        assert!(
+            err_unreadable.contains("cannot inspect Git info directory"),
+            "unreadable info directory must fail closed, got: {err_unreadable}"
+        );
+    }
 }
 
 #[test]
@@ -2173,6 +2277,24 @@ fn preflight_prospective_and_branch_config_rejects_fifo_and_oversized_excludes_a
         assert!(
             err_b.contains("oversized") && err_b.contains(&label),
             "evaluate_branch_config expected oversized {label}, got: {err_b}"
+        );
+
+        // Swapping <commondir>/info to a symlink after open must also fail closed.
+        fs::remove_dir_all(&info_dir).unwrap();
+        let outside_info = tmp.path().join(format!("outside-branch-info-{info_name}"));
+        fs::create_dir_all(&outside_info).unwrap();
+        std::os::unix::fs::symlink(&outside_info, &info_dir).unwrap();
+        let err_p =
+            prospective_worktree_config(&opened, &env, "future-wt", Some("refs/heads/main"))
+                .unwrap_err();
+        assert!(
+            err_p.contains("non-regular") && err_p.contains("info directory"),
+            "prospective_worktree_config expected non-regular info directory, got: {err_p}"
+        );
+        let err_b = evaluate_branch_config(&opened, &env, "refs/heads/main").unwrap_err();
+        assert!(
+            err_b.contains("non-regular") && err_b.contains("info directory"),
+            "evaluate_branch_config expected non-regular info directory, got: {err_b}"
         );
     }
 }

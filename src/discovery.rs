@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{CStr, OsStr};
+use std::fs::OpenOptions;
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use gix::bstr::{BStr, BString, ByteSlice};
@@ -10,8 +12,9 @@ use gix::glob::wildmatch;
 
 use crate::safe_fs::{
     FileIdentity, MAX_COMMONDIR_BYTES, MAX_CONFIG_BYTES, MAX_HEAD_BYTES, SafeFsError,
-    path_owned_by_current_user, read_bounded_regular_file,
+    path_owned_by_current_user, read_bounded_regular_file, read_bounded_regular_file_at,
 };
+use crate::sys;
 
 const MAX_INCLUDE_DEPTH: usize = 10;
 const MAX_VISITED_RECORDS: usize = 50_000;
@@ -2011,12 +2014,11 @@ fn resolve_gix_config_path_target(raw: &str, env: &DiscoveryEnv) -> Option<PathB
     gix_path.interpolate(ctx).ok()
 }
 
-fn preflight_auxiliary_config_file(
-    path: &Path,
-    no_follow: bool,
+fn map_preflight_auxiliary_config_result(
+    res: Result<(Vec<u8>, std::fs::Metadata), SafeFsError>,
     label: &str,
 ) -> Result<(), String> {
-    match read_bounded_regular_file(path, no_follow, MAX_CONFIG_BYTES) {
+    match res {
         Ok(_) | Err(SafeFsError::NotFound) => Ok(()),
         Err(SafeFsError::NotRegularFile) => {
             Err(format!("cannot read non-regular Git {label} file"))
@@ -2024,6 +2026,28 @@ fn preflight_auxiliary_config_file(
         Err(SafeFsError::TooLarge(_)) => Err(format!("cannot read oversized Git {label} file")),
         Err(_) => Err(format!("cannot read Git {label} file")),
     }
+}
+
+fn preflight_auxiliary_config_file(
+    path: &Path,
+    no_follow: bool,
+    label: &str,
+) -> Result<(), String> {
+    map_preflight_auxiliary_config_result(
+        read_bounded_regular_file(path, no_follow, MAX_CONFIG_BYTES),
+        label,
+    )
+}
+
+fn preflight_auxiliary_config_file_at(
+    dir: &impl AsFd,
+    name: &CStr,
+    label: &str,
+) -> Result<(), String> {
+    map_preflight_auxiliary_config_result(
+        read_bounded_regular_file_at(dir, name, MAX_CONFIG_BYTES),
+        label,
+    )
 }
 
 /// Preflight effective `core.excludesFile`, `core.attributesFile` (including
@@ -2056,16 +2080,20 @@ pub(crate) fn preflight_excludes_and_attributes(
         }
     }
 
-    let info_dir = common_dir.join("info");
-    match std::fs::symlink_metadata(&info_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err("cannot read non-regular Git info directory".to_string());
-            }
-            preflight_auxiliary_config_file(&info_dir.join("exclude"), true, "info/exclude")?;
-            preflight_auxiliary_config_file(&info_dir.join("attributes"), true, "info/attributes")?;
+    let common_fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(common_dir)
+        .map_err(|_| "cannot inspect Git info directory".to_string())?;
+    match sys::openat_dir_nofollow(&common_fd, c"info") {
+        Ok(info_fd) => {
+            preflight_auxiliary_config_file_at(&info_fd, c"exclude", "info/exclude")?;
+            preflight_auxiliary_config_file_at(&info_fd, c"attributes", "info/attributes")?;
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            return Err("cannot read non-regular Git info directory".to_string());
+        }
         Err(_) => return Err("cannot inspect Git info directory".to_string()),
     }
 
