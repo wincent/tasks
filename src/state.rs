@@ -577,13 +577,13 @@ fn atomic_write_inner(
     Ok(())
 }
 
+/// Flush directory metadata for a real (non-symlink) directory.
 pub fn sync_directory(dir: &Path) -> Result<(), String> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
-        .open(dir)
+    let target: PathBuf = dir.components().collect();
+    let fd = open_state_dir_fd(&target)
         .map_err(|err| format!("open dir for sync {}: {err}", dir.display()))?;
-    file.sync_all()
+    File::from(fd)
+        .sync_all()
         .map_err(|e| format!("sync dir {}: {e}", dir.display()))
 }
 
@@ -1273,5 +1273,82 @@ mod tests {
             fs::read_dir(&outside).unwrap().next().is_none(),
             "symlink target directory must remain completely untouched"
         );
+    }
+
+    #[test]
+    fn sync_directory_and_durable_batch_reject_symlinked_and_non_dir_targets() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // 1. Real directories (including trailing slash / dot) sync cleanly.
+        let real_dir = tmp.path().join("real");
+        fs::create_dir(&real_dir).unwrap();
+        sync_directory(&real_dir).unwrap();
+        sync_directory(&PathBuf::from(format!("{}/", real_dir.display()))).unwrap();
+        sync_directory(&real_dir.join(".")).unwrap();
+
+        // 2. Symlink to a real directory (with or without trailing slash / dot),
+        //    dangling symlink, regular file, FIFO, and empty path fail closed.
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let sym_dir = tmp.path().join("sym-dir");
+        symlink(&outside, &sym_dir).unwrap();
+        let sym_with_slash = PathBuf::from(format!("{}/", sym_dir.display()));
+        let sym_with_dot = sym_dir.join(".");
+
+        let dangling = tmp.path().join("dangling");
+        symlink(tmp.path().join("does-not-exist"), &dangling).unwrap();
+
+        let regular = tmp.path().join("regular");
+        fs::write(&regular, b"not a dir").unwrap();
+
+        let fifo = tmp.path().join("fifo");
+        crate::test_common::make_fifo(&fifo);
+
+        for bad in [
+            sym_dir.as_path(),
+            sym_with_slash.as_path(),
+            sym_with_dot.as_path(),
+            dangling.as_path(),
+            regular.as_path(),
+            fifo.as_path(),
+            Path::new(""),
+        ] {
+            let err = sync_directory(bad).unwrap_err();
+            assert!(
+                err.contains("open dir for sync"),
+                "expected open dir for sync error for {}: {err}",
+                bad.display()
+            );
+        }
+
+        // 3. DurableBatch::sync_directories rejects a symlinked directory recorded
+        //    directly via record_directory.
+        let mut direct_batch = DurableBatch::default();
+        direct_batch.record_directory(&sym_dir);
+        let direct_err = direct_batch.sync_directories().unwrap_err();
+        assert!(direct_err.contains("open dir for sync"), "{direct_err}");
+        assert_eq!(direct_batch.dirs, vec![sym_dir.clone()]);
+
+        // 4. DurableBatch::sync_directories rejects a state directory swapped to a
+        //    symlink between atomic_write and sync_directories, and resumes once
+        //    restored to a real directory.
+        let state_dir = tmp.path().join("state");
+        let backup_dir = tmp.path().join("state-backup");
+        let mut swapped_batch = DurableBatch::default();
+        swapped_batch
+            .atomic_write(&state_dir.join("claim-1.json"), b"{\"v\":1}\n")
+            .unwrap();
+        fs::rename(&state_dir, &backup_dir).unwrap();
+        symlink(&outside, &state_dir).unwrap();
+
+        let swap_err = swapped_batch.sync_directories().unwrap_err();
+        assert!(swap_err.contains("open dir for sync"), "{swap_err}");
+        assert_eq!(swapped_batch.dirs, vec![state_dir.clone()]);
+
+        fs::remove_file(&state_dir).unwrap();
+        fs::rename(&backup_dir, &state_dir).unwrap();
+        swapped_batch.sync_directories().unwrap();
+        assert!(swapped_batch.dirs.is_empty());
+        assert!(swapped_batch.seen.is_empty());
     }
 }
