@@ -518,49 +518,10 @@ pub fn write_worktree_file(
     replace: bool,
     perm_mode: Option<u32>,
 ) -> Result<Metadata, String> {
-    let (meta, _) = write_worktree_file_inner(root, rela_path, data, replace, perm_mode, false)?;
-    Ok(meta)
-}
-
-/// Durable variant of [`write_worktree_file`] that flushes the created file
-/// descriptor with `sync_all()` (ADR-0010) and returns touched directories in
-/// bottom-up order (the file's parent directory followed by any parent
-/// directory in which a missing subdirectory was created) so callers can
-/// batch-sync them via [`crate::state::DurableBatch`].
-pub fn write_worktree_file_durable(
-    root: &Path,
-    rela_path: &[u8],
-    data: &[u8],
-    replace: bool,
-    perm_mode: Option<u32>,
-) -> Result<Vec<PathBuf>, String> {
-    let (_, touched_dirs) =
-        write_worktree_file_inner(root, rela_path, data, replace, perm_mode, true)?;
-    Ok(touched_dirs)
-}
-
-fn write_worktree_file_inner(
-    root: &Path,
-    rela_path: &[u8],
-    data: &[u8],
-    replace: bool,
-    perm_mode: Option<u32>,
-    sync_file: bool,
-) -> Result<(Metadata, Vec<PathBuf>), String> {
     let parts = validate_worktree_rel_path(rela_path)?;
     let (&leaf, parents) = parts.split_last().unwrap();
-    let mut created_parents = Vec::new();
-    let tracker = if sync_file {
-        CreatedParentTracker::Paths {
-            cur_path: root.to_path_buf(),
-            out: &mut created_parents,
-        }
-    } else {
-        CreatedParentTracker::None
-    };
-    let parent_fd =
-        open_or_create_parent_dir_with_tracker(root, parents, true, rela_path, tracker)?
-            .ok_or_else(|| "missing parent directory".to_string())?;
+    let parent_fd = open_or_create_parent_dir(root, parents, true, rela_path)?
+        .ok_or_else(|| "missing parent directory".to_string())?;
     let c_leaf = to_c_path(leaf)?;
     if replace {
         remove_entry_at(&parent_fd, &c_leaf)
@@ -575,24 +536,64 @@ fn write_worktree_file_inner(
             file.set_permissions(fs::Permissions::from_mode(mode))
                 .map_err(|e| format!("chmod '{}': {e}", String::from_utf8_lossy(rela_path)))?;
         }
-        if sync_file {
-            file.sync_all()
-                .map_err(|e| format!("sync '{}': {e}", String::from_utf8_lossy(rela_path)))?;
-        }
         file.metadata()
             .map_err(|e| format!("stat '{}': {e}", String::from_utf8_lossy(rela_path)))
     })();
     drop(file);
-    let meta = match write_res {
-        Ok(meta) => meta,
+    match write_res {
+        Ok(meta) => Ok(meta),
         Err(e) => {
             let _ = sys::unlinkat(&parent_fd, &c_leaf, false);
-            return Err(e);
+            Err(e)
         }
-    };
-    if !sync_file {
-        return Ok((meta, Vec::new()));
     }
+}
+
+/// Durable variant of [`write_worktree_file`] that installs the file
+/// atomically per ADR-0010: writes and `sync_all()`s a temporary file inside
+/// the verified `parent_fd`, installs it to the target leaf via `linkat`
+/// (when `replace == false`, preserving exclusive non-overwrite and
+/// symlink-non-following semantics) or `renameat` (when `replace == true`),
+/// always unlinks any temporary entry, and returns touched directories in
+/// bottom-up order (the file's parent directory followed by any parent
+/// directory in which a missing subdirectory was created) so callers can
+/// batch-sync them via [`crate::state::DurableBatch`].
+pub fn write_worktree_file_durable(
+    root: &Path,
+    rela_path: &[u8],
+    data: &[u8],
+    replace: bool,
+    perm_mode: Option<u32>,
+) -> Result<Vec<PathBuf>, String> {
+    let parts = validate_worktree_rel_path(rela_path)?;
+    let (&leaf, parents) = parts.split_last().unwrap();
+    let mut created_parents = Vec::new();
+    let parent_fd = open_or_create_parent_dir_with_tracker(
+        root,
+        parents,
+        true,
+        rela_path,
+        CreatedParentTracker::Paths {
+            cur_path: root.to_path_buf(),
+            out: &mut created_parents,
+        },
+    )?
+    .ok_or_else(|| "missing parent directory".to_string())?;
+    let c_leaf = to_c_path(leaf)?;
+    let label = format!("'{}'", String::from_utf8_lossy(rela_path));
+    let c_tmp = create_temp_file_at(&parent_fd, ".task-", data, perm_mode, &label)?;
+
+    if replace {
+        if let Err(e) = sys::renameat(&parent_fd, &c_tmp, &parent_fd, &c_leaf) {
+            let _ = sys::unlinkat(&parent_fd, &c_tmp, false);
+            return Err(format!("replace {label}: {e}"));
+        }
+    } else {
+        let link_res = sys::linkat(&parent_fd, &c_tmp, &parent_fd, &c_leaf);
+        let _ = sys::unlinkat(&parent_fd, &c_tmp, false);
+        link_res.map_err(|e| format!("create {label}: {e}"))?;
+    }
+
     let mut leaf_parent = root.to_path_buf();
     for &comp in parents {
         leaf_parent.push(OsStr::from_bytes(comp));
@@ -600,7 +601,7 @@ fn write_worktree_file_inner(
     let mut touched_dirs = Vec::with_capacity(created_parents.len() + 1);
     touched_dirs.push(leaf_parent);
     touched_dirs.extend(created_parents.into_iter().rev());
-    Ok((meta, touched_dirs))
+    Ok(touched_dirs)
 }
 
 fn create_temp_file_at(
@@ -2407,6 +2408,192 @@ mod tests {
         let err =
             write_worktree_file_durable(&root, b"escape/pwn.md", b"x", false, None).unwrap_err();
         assert!(err.contains("refusing symlinked"), "{err}");
+    }
+
+    #[test]
+    fn write_worktree_file_durable_installs_atomically_with_mode_and_cleans_temp_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        fs::create_dir(&root).unwrap();
+
+        let dirs = write_worktree_file_durable(
+            &root,
+            b"dir/script.sh",
+            b"#!/bin/sh\n",
+            false,
+            Some(0o755),
+        )
+        .unwrap();
+        assert_eq!(dirs, vec![root.join("dir"), root.clone()]);
+
+        let script_meta = fs::symlink_metadata(root.join("dir/script.sh")).unwrap();
+        assert!(script_meta.file_type().is_file());
+        assert_eq!(script_meta.permissions().mode() & 0o777, 0o755);
+        assert_eq!(script_meta.nlink(), 1);
+        assert_eq!(
+            fs::read(root.join("dir/script.sh")).unwrap(),
+            b"#!/bin/sh\n"
+        );
+
+        let dirs =
+            write_worktree_file_durable(&root, b"dir/private.txt", b"secret\n", false, Some(0o600))
+                .unwrap();
+        assert_eq!(dirs, vec![root.join("dir")]);
+
+        let priv_meta = fs::symlink_metadata(root.join("dir/private.txt")).unwrap();
+        assert!(priv_meta.file_type().is_file());
+        assert_eq!(priv_meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(priv_meta.nlink(), 1);
+        assert_eq!(fs::read(root.join("dir/private.txt")).unwrap(), b"secret\n");
+
+        let mut entries: Vec<_> = fs::read_dir(root.join("dir"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["private.txt", "script.sh"]);
+    }
+
+    #[test]
+    fn write_worktree_file_durable_refuses_existing_targets_without_leaving_temp_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+
+        let outside_victim = outside.join("victim.md");
+        fs::write(&outside_victim, b"outside-original\n").unwrap();
+        fs::set_permissions(&outside_victim, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 1. Existing regular file: refused with AlreadyExists, content/inode untouched.
+        write_worktree_file_durable(&root, b"existing.md", b"v1\n", false, Some(0o644)).unwrap();
+        let orig_meta = fs::symlink_metadata(root.join("existing.md")).unwrap();
+        let file_err =
+            write_worktree_file_durable(&root, b"existing.md", b"v2\n", false, Some(0o755))
+                .unwrap_err();
+        let eexist_msg = io::Error::from_raw_os_error(libc::EEXIST).to_string();
+        assert!(file_err.contains("create 'existing.md'"), "{file_err}");
+        assert!(file_err.contains(&eexist_msg), "{file_err}");
+        assert_eq!(fs::read(root.join("existing.md")).unwrap(), b"v1\n");
+        let after_meta = fs::symlink_metadata(root.join("existing.md")).unwrap();
+        assert_eq!(after_meta.ino(), orig_meta.ino());
+        assert_eq!(after_meta.permissions().mode() & 0o777, 0o644);
+
+        // 2. Existing symlink to an outside file: refused without following or modifying target.
+        let live_link = root.join("live-link.md");
+        symlink(&outside_victim, &live_link).unwrap();
+        let link_err =
+            write_worktree_file_durable(&root, b"live-link.md", b"pwned\n", false, Some(0o755))
+                .unwrap_err();
+        assert!(link_err.contains("create 'live-link.md'"), "{link_err}");
+        assert!(link_err.contains(&eexist_msg), "{link_err}");
+        assert!(
+            fs::symlink_metadata(&live_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&outside_victim).unwrap(), b"outside-original\n");
+        assert_eq!(
+            fs::symlink_metadata(&outside_victim)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // 3. Existing dangling symlink: refused without creating the dangling target.
+        let dangling_target = outside.join("should-not-exist.md");
+        let dangling_link = root.join("dangling-link.md");
+        symlink(&dangling_target, &dangling_link).unwrap();
+        let dangling_err =
+            write_worktree_file_durable(&root, b"dangling-link.md", b"pwned\n", false, None)
+                .unwrap_err();
+        assert!(
+            dangling_err.contains("create 'dangling-link.md'"),
+            "{dangling_err}"
+        );
+        assert!(dangling_err.contains(&eexist_msg), "{dangling_err}");
+        assert!(
+            fs::symlink_metadata(&dangling_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!dangling_target.exists());
+
+        // 4. Existing directory at leaf: refused without leaving temp files behind.
+        fs::create_dir(root.join("subdir")).unwrap();
+        let dir_err =
+            write_worktree_file_durable(&root, b"subdir", b"x\n", false, None).unwrap_err();
+        assert!(dir_err.contains("create 'subdir'"), "{dir_err}");
+        assert!(dir_err.contains(&eexist_msg), "{dir_err}");
+        assert!(fs::symlink_metadata(root.join("subdir")).unwrap().is_dir());
+
+        // Verify no leftover temp files in root or outside.
+        let mut root_entries: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        root_entries.sort();
+        assert_eq!(
+            root_entries,
+            vec!["dangling-link.md", "existing.md", "live-link.md", "subdir"]
+        );
+        let outside_entries: Vec<_> = fs::read_dir(&outside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(outside_entries, vec!["victim.md"]);
+    }
+
+    #[test]
+    fn write_worktree_file_durable_replace_true_replaces_atomically_and_cleans_temp_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+
+        let outside_victim = outside.join("victim.md");
+        fs::write(&outside_victim, b"keep-outside\n").unwrap();
+
+        // Replace existing file atomically with new inode and mode.
+        write_worktree_file_durable(&root, b"item.md", b"v1\n", false, Some(0o644)).unwrap();
+        let v1_ino = fs::symlink_metadata(root.join("item.md")).unwrap().ino();
+        let dirs =
+            write_worktree_file_durable(&root, b"item.md", b"v2\n", true, Some(0o755)).unwrap();
+        assert_eq!(dirs, vec![root.clone()]);
+        let v2_meta = fs::symlink_metadata(root.join("item.md")).unwrap();
+        assert_ne!(v2_meta.ino(), v1_ino);
+        assert_eq!(v2_meta.permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::read(root.join("item.md")).unwrap(), b"v2\n");
+
+        // Replace symlink leaf without touching outside target.
+        let leaf_link = root.join("leaf-link.md");
+        symlink(&outside_victim, &leaf_link).unwrap();
+        write_worktree_file_durable(&root, b"leaf-link.md", b"replaced\n", true, Some(0o600))
+            .unwrap();
+        let link_meta = fs::symlink_metadata(&leaf_link).unwrap();
+        assert!(link_meta.file_type().is_file() && !link_meta.file_type().is_symlink());
+        assert_eq!(link_meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&leaf_link).unwrap(), b"replaced\n");
+        assert_eq!(fs::read(&outside_victim).unwrap(), b"keep-outside\n");
+
+        // Failing replace over directory cleans up its temp file.
+        fs::create_dir(root.join("existing-dir")).unwrap();
+        let err =
+            write_worktree_file_durable(&root, b"existing-dir", b"nope\n", true, None).unwrap_err();
+        assert!(err.contains("replace 'existing-dir'"), "{err}");
+
+        let mut entries: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["existing-dir", "item.md", "leaf-link.md"]);
     }
 
     #[test]
