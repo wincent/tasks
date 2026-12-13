@@ -1,6 +1,6 @@
 # TASKS-527: Audit findings: documentation
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -24,3 +24,11 @@ User-facing documentation, contributor/agent guides, in-app `--help` text, and A
 - **`docs/usage/*.md`**: Repository `.tasks.yml` keys/defaults, XDG `config.yml` resolution, strict YAML subset rules, `models.aliases` thinking-level suffix handling, OSC 7501 `terminal.status` gating and `TASKS_TERMINAL_STATUS` precedence, and `/` -> U+2215 title rules all match current code.
 - **`src/cli/args.rs` (`--help`)**: Every non-hidden command's `options` and `short_aliases` are documented in both `usage` and `details`, multi-line `usage` indents align, all `--help` lines stay within 80 columns, and behavioral contracts match implementation.
 - **`CONTRIBUTING.md`, `AGENTS.md`, and `docs/adrs/0001`-`0014`**: All `bin/` scripts, tool prerequisites, pinned versions, release procedures, ADR-referenced symbols, `Cargo.toml` dependencies/features, `#![deny(unsafe_code)]` boundaries, and permitted POSIX/`libc` syscalls match `HEAD` `08cc973e3c9f20f30ba59afccfbea4fa6321a3d4`.
+
+## Closed (2026-12-13T09:20:15Z)
+
+Split into focused tasks:
+
+- TASKS-547: Refresh post-sweep module line-count thresholds in ADR-0015 (Finding 1; scheduled in the final wave so metrics reflect the post-sweep codebase)
+
+Rejected or deferred: None.
