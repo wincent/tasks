@@ -1,6 +1,6 @@
 # TASKS-526: Audit findings: dead code and unused assets
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -39,3 +39,15 @@ Exhaustive static verification across all 460 `pub` items, 119 `pub` impl method
 - **Intentional ADR-0011/0015 test seams**: `derive_build_version_isolated`, `watch_status_with_clock`, `watch_status_scoped_with_clock`, `watch_status_loop`, `watch_status_loop_with_status`, `TaskUpdate.commit`, `OpenHooks`, `DiscoveryEnv`, `SignatureEnv`, and `CliContext` are all actively used.
 - **`allow(dead_code)` suppressions**: The sole suppression is `#![allow(dead_code)]` at `tests/common/mod.rs:1` (required because it is included by both `src/lib.rs` and `tests/integration.rs` with disjoint helper subsets); every helper in `tests/common/mod.rs` is actively called.
 - **`build.rs`, `tests/`, CLI/config/shims, `bin/`, `.github/workflows/`, and `Cargo.toml`**: All scripts, shell/awk/Perl functions, CLI flags/subcommands, `.tasks.yml`/`config.yml` keys, compatibility shims (`legacy_session`, `legacy_gpg_program`), workflow action pins, direct dependencies, and `gix` features are active and required.
+
+## Closed (2026-12-13T09:20:15Z)
+
+Split into focused tasks:
+
+- TASKS-536: Deduplicate YAML scalar quoting in src/store/task.rs and narrow redundant pub mod task (Finding 1 [YAML quoting deduplication] and Finding 3)
+- TASKS-537: Move test-only default-argument shims out of src/ into tests/fixtures/mod.rs (Finding 2 [7 pure default-argument shims])
+
+Rejected or deferred:
+
+- Finding 1 (removing `TaskStore::init` and `format_repo_config` from `src/`): intentionally retained as shared library/test-bootstrapping APIs because both `src/` unit tests and `tests/integration/` call `TaskStore::init` (and `src/` unit tests cannot import `tests/fixtures/mod.rs`); the duplicated YAML scalar quoting helper is deduplicated in TASKS-536.
+- Finding 2 (removing `TaskStore::commit_changes` and `add_detached_worktree_with_committer` from `src/`): intentionally retained as narrow library test seams wrapping internal/private helpers.
