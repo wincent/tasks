@@ -1,6 +1,6 @@
 # TASKS-532: Make write_worktree_file_durable install new mirrored files atomically via temp file, sync_all, and linkat
 
-Status: active
+Status: merged
 
 ## Description
 
