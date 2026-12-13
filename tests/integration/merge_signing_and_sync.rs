@@ -2,9 +2,8 @@ use std::fs;
 
 use crate::fixtures::{
     BareRepoWorktreesLayout, add_task_worktree, clean_env, create_task_record, init_tasks_repo,
-    init_tasks_repo_with, invoke_cli, run_git, test_sig_env, write_executable,
+    init_tasks_repo_with, invoke_cli, merge_task, run_git, test_sig_env, write_executable,
 };
-use tasks::cli::workflow::merge_task;
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::reference_exact;
 use tasks::store::TaskStore;

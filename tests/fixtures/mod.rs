@@ -16,10 +16,18 @@ pub use crate::common::{
     PermissionsGuard, read_pid_file, skip_if_root, wait_until, write_executable,
 };
 use crate::common::{PtyOptions, PtySize, open_pty, pty_stdio_all, send_signal, set_nonblocking};
+use tasks::cli::workflow::{
+    ParallelError, ParallelRunOptions, StatusReport, WatchStateCollector, WorkflowError,
+    build_status_report_with_errors, find_checkout, launch_parallel_runs_with_stdout_status,
+    merge_task_with_presentation_and_cwd, read_task_session, run_cleanup,
+};
 use tasks::cli::{CliContext, run_cli};
 use tasks::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed};
+use tasks::inspect::{ExpectedWorktreePaths, HeadInfo, remove_worktree_with_cwd};
+use tasks::process::signal_name;
 use tasks::state::repo_state_dir;
 use tasks::store::{TaskStore, with_status};
+use tasks::terminal::{Presentation, ProgramStatus};
 use tasks::transactions::SignatureEnv;
 use tempfile::TempDir;
 
@@ -1977,6 +1985,207 @@ impl TestEnv {
         let opened = open_fail_closed(&self.repo_dir, &env, &OpenHooks::default()).unwrap();
         repo_state_dir(&opened.common_dir)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Test-only default-argument shims delegating to canonical production APIs
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_cleanup(
+    cwd: &Path,
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    prefix: &str,
+    task_branch_prefix: &str,
+    filter_number: Option<usize>,
+    sig_env: &SignatureEnv,
+    out: &mut dyn Write,
+    out_pres: Presentation,
+) -> Result<(), String> {
+    run_cleanup(
+        cwd,
+        opened,
+        env,
+        prefix,
+        task_branch_prefix,
+        filter_number,
+        true,
+        sig_env,
+        out,
+        out_pres,
+    )?;
+    Ok(())
+}
+
+pub fn merge_task(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    store: &mut TaskStore<'_>,
+    number: usize,
+    custom_worktree: Option<&Path>,
+    sig_env: &SignatureEnv,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let cwd = opened
+        .work_dir
+        .as_deref()
+        .unwrap_or(opened.common_dir.as_path());
+    let mut sink = std::io::sink();
+    merge_task_with_presentation_and_cwd(
+        opened,
+        env,
+        store,
+        cwd,
+        number,
+        custom_worktree,
+        sig_env,
+        out,
+        &mut sink,
+        Presentation::default(),
+        Presentation::default(),
+    )
+    .map_err(|e| match e {
+        WorkflowError::Message(m) | WorkflowError::Exit { message: m, .. } => m,
+        WorkflowError::Interrupted(sig) => format!("interrupted by {}", signal_name(sig)),
+        WorkflowError::Reported(_) => format!("merge conflict for task {number}"),
+    })
+}
+
+struct SplitStatusWriter<'a> {
+    out: &'a mut dyn Write,
+    status_out: &'a mut dyn Write,
+}
+
+impl Write for SplitStatusWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        const PREFIX: &[u8] = b"\x1bPtmux;\x1b\x1b]7501;";
+        const SUFFIX: &[u8] = b"\x1b\x1b\\\x1b\\";
+        let mut rest = buf;
+        while let Some(start) = rest.windows(PREFIX.len()).position(|w| w == PREFIX) {
+            if start > 0 {
+                self.out.write_all(&rest[..start])?;
+            }
+            let after_prefix = &rest[start + PREFIX.len()..];
+            if let Some(end) = after_prefix.windows(SUFFIX.len()).position(|w| w == SUFFIX) {
+                let seq_end = start + PREFIX.len() + end + SUFFIX.len();
+                self.status_out.write_all(&rest[start..seq_end])?;
+                rest = &rest[seq_end..];
+            } else {
+                self.out.write_all(&rest[start..])?;
+                return Ok(buf.len());
+            }
+        }
+        if !rest.is_empty() {
+            self.out.write_all(rest)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()?;
+        self.status_out.flush()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn launch_parallel_runs(
+    cwd: &Path,
+    env: &DiscoveryEnv,
+    opened: &OpenedRepository,
+    store: &TaskStore<'_>,
+    numbers: &[usize],
+    sig_env: &SignatureEnv,
+    opts: ParallelRunOptions<'_>,
+    out: &mut dyn Write,
+    status_sink: Option<(&mut ProgramStatus, &mut dyn Write)>,
+) -> Result<(), ParallelError> {
+    match status_sink {
+        Some((ps, status_out)) => {
+            let mut split = SplitStatusWriter { out, status_out };
+            launch_parallel_runs_with_stdout_status(
+                cwd,
+                env,
+                opened,
+                store,
+                numbers,
+                sig_env,
+                opts,
+                &mut split,
+                Some(ps),
+            )
+        }
+        None => launch_parallel_runs_with_stdout_status(
+            cwd, env, opened, store, numbers, sig_env, opts, out, None,
+        ),
+    }
+}
+
+pub fn build_status_report(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    store: &TaskStore<'_>,
+) -> Result<StatusReport, String> {
+    let outcome = build_status_report_with_errors(opened, env, store);
+    if !outcome.errors.is_empty() {
+        return Err(outcome.errors.join("\n"));
+    }
+    Ok(outcome.report)
+}
+
+pub fn find_task_worktree(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    task_branch_prefix: &str,
+    id: &str,
+) -> Result<Option<(String, PathBuf)>, String> {
+    let (prefix, num_str) = id
+        .rsplit_once('-')
+        .ok_or_else(|| format!("invalid task id: {id}"))?;
+    let number: usize = num_str
+        .parse()
+        .map_err(|_| format!("invalid task id: {id}"))?;
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let saved = read_task_session(&state_dir, number)?;
+    let cwd = opened
+        .work_dir
+        .as_deref()
+        .unwrap_or(opened.common_dir.as_path());
+    Ok(find_checkout(
+        opened,
+        cwd,
+        env,
+        prefix,
+        task_branch_prefix,
+        number,
+        None,
+        saved.as_ref(),
+    )?
+    .map(|c| (c.name.unwrap_or_default(), c.work_dir)))
+}
+
+pub fn watch_state_collector(state_dir: PathBuf) -> WatchStateCollector {
+    WatchStateCollector::with_scope(state_dir, None)
+}
+
+pub fn remove_worktree(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    name: &str,
+    expected: &ExpectedWorktreePaths,
+    expected_head: &HeadInfo,
+    discard_ignored: bool,
+) -> Result<(), String> {
+    let cwd = std::env::current_dir().ok();
+    remove_worktree_with_cwd(
+        opened,
+        env,
+        name,
+        expected,
+        expected_head,
+        discard_ignored,
+        cwd.as_deref(),
+    )
 }
 
 #[cfg(test)]

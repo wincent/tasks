@@ -9,15 +9,15 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::common::{PidGuard, ProcessGroupGuard, pgid_alive, pid_alive, send_signal};
 use crate::fixtures::{
-    ChildGuard, PtyRunConfig, PtyStdioMode, PtyUntilOptions, TestEnv, clean_env, read_pid_file,
-    run_cmd_pty_until, run_tasks_piped, run_tasks_pty_combined, set_task_status, test_sig_env,
-    wait_until,
+    ChildGuard, PtyRunConfig, PtyStdioMode, PtyUntilOptions, TestEnv, clean_env,
+    launch_parallel_runs, read_pid_file, run_cmd_pty_until, run_tasks_piped,
+    run_tasks_pty_combined, set_task_status, test_sig_env, wait_until,
 };
 
 use tasks::cli::workflow::{
     PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions, TaskSessionRecord, WATCH_ENTER,
-    WATCH_LEAVE, WATCH_POLL_INTERVAL, WatchWaitEvent, launch_parallel_runs, run_lock_path,
-    run_log_path, watch_status_scoped_with_clock, write_task_session,
+    WATCH_LEAVE, WATCH_POLL_INTERVAL, WatchWaitEvent, run_lock_path, run_log_path,
+    watch_status_scoped_with_clock, write_task_session,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::query::format_utc_rfc3339_nano;

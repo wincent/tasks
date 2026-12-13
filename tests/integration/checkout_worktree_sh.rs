@@ -8,14 +8,14 @@ use std::time::{Duration, Instant};
 
 use crate::common::{PidGuard, pid_alive, send_signal};
 use crate::fixtures::{
-    BareRepoWorktreesLayout, CliOpts, PtyRunConfig, clean_env, create_task, init_tasks_repo,
-    invoke_cli, invoke_cli_with, prepend_path, read_pid_file, run_git, run_tasks_piped,
-    run_tasks_stdout_pty, tasks_cmd, test_sig_env, wait_until, write_executable,
+    BareRepoWorktreesLayout, CliOpts, PtyRunConfig, apply_cleanup, clean_env, create_task,
+    init_tasks_repo, invoke_cli, invoke_cli_with, prepend_path, read_pid_file, run_git,
+    run_tasks_piped, run_tasks_stdout_pty, tasks_cmd, test_sig_env, wait_until, write_executable,
 };
 
 use tasks::cli::workflow::{
-    TaskSessionRecord, apply_cleanup, checkout_use_lock_path, ensure_task_worktree, find_checkout,
-    run_cleanup, task_lock_path, write_task_session,
+    TaskSessionRecord, checkout_use_lock_path, ensure_task_worktree, find_checkout, run_cleanup,
+    task_lock_path, write_task_session,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::state::{LockError, StateLock, probe_any_lock_held, repo_state_dir};

@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::fixtures::{
-    ChildGuard, add_task_worktree, clean_env, init_tasks_repo, invoke_cli, run_git, tasks_cmd,
-    test_sig_env, wait_until, write_hook,
+    ChildGuard, add_task_worktree, apply_cleanup, clean_env, init_tasks_repo, invoke_cli,
+    merge_task, run_git, tasks_cmd, test_sig_env, wait_until, write_hook,
 };
-use tasks::cli::workflow::{TaskSessionRecord, merge_task, read_task_session, write_task_session};
+use tasks::cli::workflow::{TaskSessionRecord, read_task_session, write_task_session};
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::{
     ExpectedWorktreePaths, describe_changes, read_head, reference_exact, remove_worktree_with_cwd,
@@ -990,7 +990,7 @@ fn concurrent_merges_with_metadata_commits_create_and_cleanup_do_not_contend_or_
         let mut runs = 0usize;
         while !stop_cleanup.load(Ordering::Relaxed) || runs == 0 {
             let mut out = Vec::new();
-            tasks::cli::workflow::apply_cleanup(
+            apply_cleanup(
                 &repo_cleanup,
                 &opened,
                 &env,

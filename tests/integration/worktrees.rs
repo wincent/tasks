@@ -3,21 +3,22 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 
 use crate::fixtures::{
-    clean_env, clean_env_minimal, commit_files, commit_tree_plumbing, create_task_record,
-    env_with_counted, init_git_repo, init_tasks_repo, init_tasks_repo_with, invoke_cli,
-    is_case_insensitive_fs, open_default, run_git, snapshot_tree, test_sig_env,
+    apply_cleanup, clean_env, clean_env_minimal, commit_files, commit_tree_plumbing,
+    create_task_record, env_with_counted, find_task_worktree, init_git_repo, init_tasks_repo,
+    init_tasks_repo_with, invoke_cli, is_case_insensitive_fs, merge_task, open_default,
+    remove_worktree, run_git, snapshot_tree, test_sig_env,
 };
 use gix::objs::tree::{Entry as TreeEntryObj, EntryKind};
 use gix::prelude::Write as ObjWrite;
 use tasks::cli::workflow::{
-    TaskSessionRecord, apply_cleanup, ensure_task_worktree, find_task_worktree, merge_task,
-    planned_worktree_parent, run_cleanup, write_task_session,
+    TaskSessionRecord, ensure_task_worktree, planned_worktree_parent, run_cleanup,
+    write_task_session,
 };
 use tasks::cli::{CliContext, run_cli};
 use tasks::discovery::{ConfigRecord, ConfigScope, DiscoveryEnv, OpenHooks, open_fail_closed};
 use tasks::inspect::{
     ExpectedWorktreePaths, STATUS_WT_MODIFIED, read_head, reference_exact, references_with_prefix,
-    remove_worktree, status_and_index_audit,
+    status_and_index_audit,
 };
 use tasks::state::{StateLock, repo_state_dir};
 use tasks::store::TaskStore;

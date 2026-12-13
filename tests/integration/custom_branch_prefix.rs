@@ -1,8 +1,10 @@
 use std::fs;
 use std::path::PathBuf;
 
-use crate::fixtures::{clean_env, init_tasks_repo, invoke_cli, run_git, test_sig_env};
-use tasks::cli::workflow::{ensure_task_worktree, find_task_worktree, planned_worktree_parent};
+use crate::fixtures::{
+    clean_env, find_task_worktree, init_tasks_repo, invoke_cli, run_git, test_sig_env,
+};
+use tasks::cli::workflow::{ensure_task_worktree, planned_worktree_parent};
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::{read_head, reference_exact};
 use tasks::store::TaskStore;

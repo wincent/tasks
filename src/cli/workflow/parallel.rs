@@ -61,7 +61,7 @@ pub enum ParallelError {
 
 pub type ParallelWorkerCmdBuilder<'a> = &'a dyn Fn(usize, &Path) -> Result<Command, String>;
 
-/// Configuration for `launch_parallel_runs`.
+/// Configuration for `launch_parallel_runs_with_stdout_status`.
 pub struct ParallelRunOptions<'a> {
     pub model: Option<&'a str>,
     pub prompt: Option<&'a str>,
@@ -357,43 +357,13 @@ pub(super) fn prevalidate_parallel_launch(
 
 /// Run multiple task numbers concurrently in isolated worker processes with
 /// stdout/stderr redirected to per-task `run-<N>.log` files under
-/// `<common_dir>/tasks/`, matching Go `main:internal/cli/parallel.go`.
+/// `<common_dir>/tasks/`, emitting OSC 7501 status updates directly to `out`
+/// (`ctx.stdout`), matching Go `main:internal/cli/parallel.go`.
 ///
 /// Waits directly on `child.wait()` (never blocking on pipe EOF if a detached
 /// grandchild inherits stdout/stderr), presents a scoped live watch view on an
 /// interactive terminal, forwards `SIGINT`/`SIGTERM` to worker process groups
 /// with a grace period before `SIGKILL`, and prints a concise per-task summary.
-#[allow(clippy::too_many_arguments)]
-pub fn launch_parallel_runs(
-    cwd: &Path,
-    env: &DiscoveryEnv,
-    opened: &OpenedRepository,
-    store: &TaskStore<'_>,
-    numbers: &[usize],
-    sig_env: &SignatureEnv,
-    opts: ParallelRunOptions<'_>,
-    out: &mut dyn Write,
-    status_sink: Option<(&mut ProgramStatus, &mut dyn Write)>,
-) -> Result<(), ParallelError> {
-    let status_writer = match status_sink {
-        Some((ps, sink)) => StatusWriter::Separate(ps, sink),
-        None => StatusWriter::None,
-    };
-    launch_parallel_runs_inner(
-        cwd,
-        env,
-        opened,
-        store,
-        numbers,
-        sig_env,
-        opts,
-        out,
-        status_writer,
-    )
-}
-
-/// Variant of `launch_parallel_runs` that emits OSC 7501 status updates
-/// directly to `out` (`ctx.stdout`), matching Go `internal/cli/parallel.go`.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_parallel_runs_with_stdout_status(
     cwd: &Path,
@@ -406,35 +376,10 @@ pub fn launch_parallel_runs_with_stdout_status(
     out: &mut dyn Write,
     prog_status: Option<&mut ProgramStatus>,
 ) -> Result<(), ParallelError> {
-    let status_writer = match prog_status {
+    let mut status_writer = match prog_status {
         Some(ps) => StatusWriter::SameAsOut(ps),
         None => StatusWriter::None,
     };
-    launch_parallel_runs_inner(
-        cwd,
-        env,
-        opened,
-        store,
-        numbers,
-        sig_env,
-        opts,
-        out,
-        status_writer,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn launch_parallel_runs_inner(
-    cwd: &Path,
-    env: &DiscoveryEnv,
-    opened: &OpenedRepository,
-    store: &TaskStore<'_>,
-    numbers: &[usize],
-    sig_env: &SignatureEnv,
-    opts: ParallelRunOptions<'_>,
-    out: &mut dyn Write,
-    mut status_writer: StatusWriter<'_>,
-) -> Result<(), ParallelError> {
     let (prefix, state_dir, titles) = prevalidate_parallel_launch(
         cwd,
         opened,

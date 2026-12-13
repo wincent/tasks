@@ -1021,33 +1021,6 @@ pub fn run_cleanup(
     Ok(preview_removals)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn apply_cleanup(
-    cwd: &Path,
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
-    prefix: &str,
-    task_branch_prefix: &str,
-    filter_number: Option<usize>,
-    sig_env: &SignatureEnv,
-    out: &mut dyn Write,
-    out_pres: Presentation,
-) -> Result<(), String> {
-    run_cleanup(
-        cwd,
-        opened,
-        env,
-        prefix,
-        task_branch_prefix,
-        filter_number,
-        true,
-        sig_env,
-        out,
-        out_pres,
-    )?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -83,16 +83,6 @@ pub struct StatusReportResult {
     pub errors: Vec<String>,
 }
 
-impl StatusReportResult {
-    pub fn joined_error(&self) -> Option<String> {
-        if self.errors.is_empty() {
-            None
-        } else {
-            Some(self.errors.join("\n"))
-        }
-    }
-}
-
 /// JSON schema matching Go `taskActivity` in `internal/cli/status.go`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StatusTaskEntry {
@@ -363,18 +353,6 @@ pub fn build_status_report_with_errors(
         },
         errors,
     }
-}
-
-pub fn build_status_report(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
-    store: &TaskStore<'_>,
-) -> Result<StatusReport, String> {
-    let outcome = build_status_report_with_errors(opened, env, store);
-    if let Some(err) = outcome.joined_error() {
-        return Err(err);
-    }
-    Ok(outcome.report)
 }
 
 /// Render human-readable `tasks status` output matching Go `statusTask` in

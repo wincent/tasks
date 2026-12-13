@@ -379,10 +379,6 @@ pub struct WatchStateCollector {
 }
 
 impl WatchStateCollector {
-    pub fn new(state_dir: PathBuf) -> Self {
-        Self::with_scope(state_dir, None)
-    }
-
     pub fn with_scope(state_dir: PathBuf, scope: Option<HashSet<usize>>) -> Self {
         Self {
             state_dir,

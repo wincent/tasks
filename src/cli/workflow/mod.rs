@@ -10,7 +10,7 @@ mod status;
 mod watch;
 mod worktrees;
 
-pub use cleanup::{apply_cleanup, run_cleanup};
+pub use cleanup::run_cleanup;
 pub use detached::{
     DetachedLaunch, DetachedReady, DetachedReadyReporter, DetachedRuntime,
     launch_detached_background, run_detached_command,
@@ -20,11 +20,10 @@ pub use editor::{
 };
 pub use hooks::{resolve_hooks_dir, run_hook_if_present_streaming};
 pub use launch::{launch_pi_with_detached, launch_pi_with_status};
-pub use merge::{merge_task, merge_task_with_presentation_and_cwd};
+pub use merge::merge_task_with_presentation_and_cwd;
 pub use parallel::{
     PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions, ParallelWorkerCmdBuilder,
-    find_executable_in_path, launch_parallel_runs, launch_parallel_runs_with_stdout_status,
-    run_log_path,
+    find_executable_in_path, launch_parallel_runs_with_stdout_status, run_log_path,
 };
 pub use sessions::{
     TaskSessionRecord, acquire_task_lock, check_task_unlocked, checkout_session_path,
@@ -33,8 +32,8 @@ pub use sessions::{
 };
 pub use status::{
     ActivityState, DescribedTaskActivity, HomeAbbreviator, StatusReport, StatusReportResult,
-    StatusTaskEntry, build_status_report, build_status_report_with_errors,
-    describe_task_activity_in_state, render_status_report,
+    StatusTaskEntry, build_status_report_with_errors, describe_task_activity_in_state,
+    render_status_report,
 };
 pub use watch::{
     WATCH_ENTER, WATCH_IDLE_POLL_INTERVAL, WATCH_LEAVE, WATCH_POLL_INTERVAL, WatchError,
@@ -43,7 +42,7 @@ pub use watch::{
     watch_status_scoped_with_clock, watch_status_with_clock,
 };
 pub use worktrees::{
-    TaskCheckout, checkout_use_lock_path, ensure_task_worktree, find_checkout, find_task_worktree,
+    TaskCheckout, checkout_use_lock_path, ensure_task_worktree, find_checkout,
     planned_worktree_parent, task_branch_number,
 };
 

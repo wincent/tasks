@@ -15,7 +15,6 @@ use crate::inspect::{
     reference_exact, remove_worktree_with_config, remove_worktree_with_cwd, require_idle,
     status_and_index_audit, write_index_tree,
 };
-use crate::process::signal_name;
 use crate::safe_fs::{SafeFsError, create_private_temp_dir, read_bounded_regular_file};
 use crate::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
 use crate::sparse_merge::{SparseMergeError, merge_clean_into_index, sparse_checkout_trees};
@@ -1161,40 +1160,6 @@ fn auto_remove_merged_checkout(
 /// the checked-out destination worktree or a detached integration worktree when
 /// the destination branch isn't checked out!), publish via CAS `RefTransaction`,
 /// mark the task `merged`, and remove the task checkout if safe.
-pub fn merge_task(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
-    store: &mut TaskStore<'_>,
-    number: usize,
-    custom_worktree: Option<&Path>,
-    sig_env: &SignatureEnv,
-    out: &mut dyn Write,
-) -> Result<(), String> {
-    let cwd = opened
-        .work_dir
-        .as_deref()
-        .unwrap_or(opened.common_dir.as_path());
-    let mut sink = std::io::sink();
-    merge_task_with_presentation_and_cwd(
-        opened,
-        env,
-        store,
-        cwd,
-        number,
-        custom_worktree,
-        sig_env,
-        out,
-        &mut sink,
-        Presentation::default(),
-        Presentation::default(),
-    )
-    .map_err(|e| match e {
-        WorkflowError::Message(m) | WorkflowError::Exit { message: m, .. } => m,
-        WorkflowError::Interrupted(sig) => format!("interrupted by {}", signal_name(sig)),
-        WorkflowError::Reported(_) => format!("merge conflict for task {number}"),
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn merge_task_with_presentation_and_cwd(
     opened: &OpenedRepository,

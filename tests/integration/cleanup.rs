@@ -4,13 +4,13 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use crate::fixtures::{
-    ChildGuard, CliOpts, PtyRunConfig, TriggerWriter, build_criss_cross_history, clean_env,
-    init_tasks_repo_with, invoke_cli, invoke_cli_with, run_git, run_tasks_stdout_pty, tasks_cmd,
-    test_sig_env, wait_until,
+    ChildGuard, CliOpts, PtyRunConfig, TriggerWriter, apply_cleanup, build_criss_cross_history,
+    clean_env, init_tasks_repo_with, invoke_cli, invoke_cli_with, run_git, run_tasks_stdout_pty,
+    tasks_cmd, test_sig_env, wait_until,
 };
 
 use gix::objs::tree::EntryKind;
-use tasks::cli::workflow::{apply_cleanup, checkout_use_lock_path, run_cleanup, task_lock_path};
+use tasks::cli::workflow::{checkout_use_lock_path, run_cleanup, task_lock_path};
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::reference_exact;
 use tasks::state::{StateLock, probe_lock_held, repo_state_dir};

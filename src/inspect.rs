@@ -1800,32 +1800,6 @@ pub struct ExpectedWorktreePaths {
     pub work_dir: PathBuf,
 }
 
-/// Fail-closed linked worktree removal matching `Repository.RemoveWorktree`
-/// plus pre-delete safety checks: refuses locked, invalid, symlinked, dirty,
-/// ignored (unless `discard_ignored`), flagged (`ASSUME_VALID`/`SKIP_WORKTREE`),
-/// gitlink/submodule, nested `.git` repository, nested registered worktree,
-/// cwd-inside-checkout, mid-operation, or moved checkouts.
-pub fn remove_worktree(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
-    name: &str,
-    expected: &ExpectedWorktreePaths,
-    expected_head: &HeadInfo,
-    discard_ignored: bool,
-) -> Result<(), String> {
-    let cwd = std::env::current_dir().ok();
-    remove_worktree_with_cwd_and_config(
-        opened,
-        env,
-        name,
-        expected,
-        expected_head,
-        discard_ignored,
-        cwd.as_deref(),
-        None,
-    )
-}
-
 pub(crate) fn remove_worktree_with_config(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
@@ -1955,6 +1929,11 @@ fn verify_worktree_removable_inner(
     check_no_nested_git_repos(want_path)
 }
 
+/// Fail-closed linked worktree removal matching `Repository.RemoveWorktree`
+/// plus pre-delete safety checks: refuses locked, invalid, symlinked, dirty,
+/// ignored (unless `discard_ignored`), flagged (`ASSUME_VALID`/`SKIP_WORKTREE`),
+/// gitlink/submodule, nested `.git` repository, nested registered worktree,
+/// cwd-inside-checkout, mid-operation, or moved checkouts.
 pub fn remove_worktree_with_cwd(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,

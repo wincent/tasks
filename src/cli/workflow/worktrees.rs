@@ -680,41 +680,6 @@ fn find_worktree_for_branch(
     Ok(None)
 }
 
-/// Find an existing checkout (primary or linked worktree) checked out to a task
-/// branch for `id` (`refs/heads/<task_branch_prefix><id>` or
-/// `refs/heads/<task_branch_prefix><id>-<suffix>`), if any. Returns `("", path)`
-/// for the primary checkout or `(name, path)` for a linked worktree.
-pub fn find_task_worktree(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
-    task_branch_prefix: &str,
-    id: &str,
-) -> Result<Option<(String, PathBuf)>, String> {
-    let (prefix, num_str) = id
-        .rsplit_once('-')
-        .ok_or_else(|| format!("invalid task id: {id}"))?;
-    let number: usize = num_str
-        .parse()
-        .map_err(|_| format!("invalid task id: {id}"))?;
-    let state_dir = repo_state_dir(&opened.common_dir);
-    let saved = read_task_session(&state_dir, number)?;
-    let cwd = opened
-        .work_dir
-        .as_deref()
-        .unwrap_or(opened.common_dir.as_path());
-    Ok(find_checkout(
-        opened,
-        cwd,
-        env,
-        prefix,
-        task_branch_prefix,
-        number,
-        None,
-        saved.as_ref(),
-    )?
-    .map(|c| (c.name.unwrap_or_default(), c.work_dir)))
-}
-
 /// Ensure the task branch and linked worktree exist, starting from `topic` (or
 /// `default_target_branch`) if newly created. Creates a missing custom `Topic:`
 /// branch on demand from `default_target_branch` on first launch and starts

@@ -7,18 +7,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::common::{make_fifo, send_signal};
 use crate::fixtures::{
-    CliOpts, PtyStdioMode, PtyUntilOptions, clean_env, create_task_record, init_tasks_repo,
-    init_tasks_repo_with, invoke_cli, invoke_cli_with, run_cmd_pty_until, run_git, set_task_status,
-    tasks_cmd, test_sig_env,
+    CliOpts, PtyStdioMode, PtyUntilOptions, build_status_report, clean_env, create_task_record,
+    init_tasks_repo, init_tasks_repo_with, invoke_cli, invoke_cli_with, run_cmd_pty_until, run_git,
+    set_task_status, tasks_cmd, test_sig_env, watch_state_collector,
 };
 
 use tasks::cli::workflow::{
     ActivityState, StatusTaskEntry, TaskSessionRecord, WATCH_ENTER, WATCH_IDLE_POLL_INTERVAL,
     WATCH_LEAVE, WATCH_POLL_INTERVAL, WatchError, WatchProgramStatus, WatchSnapshot,
-    WatchStateCollector, WatchWaitEvent, WatchedTask, build_status_report,
-    build_status_report_with_errors, describe_task_activity_in_state, ensure_task_worktree,
-    prepare_pi_session, read_task_session, run_lock_path, task_lock_path, watch_status_loop,
-    watch_status_with_clock, write_task_session,
+    WatchWaitEvent, WatchedTask, build_status_report_with_errors, describe_task_activity_in_state,
+    ensure_task_worktree, prepare_pi_session, read_task_session, run_lock_path, task_lock_path,
+    watch_status_loop, watch_status_with_clock, write_task_session,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::query::format_utc_rfc3339_nano;
@@ -304,7 +303,7 @@ fn describe_activity_semantics_and_json_schema() {
     assert!(!obj1.contains_key("activity"));
 
     // Watch collector tracks ticking vs frozen elapsed properly.
-    let mut collector = WatchStateCollector::new(state_dir.clone());
+    let mut collector = watch_state_collector(state_dir.clone());
     let snap = collector.collect(Some(&store), None, t0 + Duration::from_secs(10));
     assert_eq!(snap.tasks.len(), 4);
     assert!(
@@ -1069,7 +1068,7 @@ fn status_partial_errors_unrecognized_task_filenames() {
     let env = clean_env(tmp.path());
     let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
     let store = TaskStore::open(&opened, &env).unwrap();
-    let mut collector = WatchStateCollector::new(repo_state_dir(&opened.common_dir));
+    let mut collector = watch_state_collector(repo_state_dir(&opened.common_dir));
     let snap = collector.collect(Some(&store), None, SystemTime::now());
     assert_eq!(snap.tasks.len(), 1);
     assert_eq!(snap.tasks[0].info.number, 1);
@@ -1223,7 +1222,7 @@ fn status_fails_closed_when_state_dir_is_regular_file_with_zero_tasks() {
     );
 
     // 3. `WatchStateCollector` (used by `tasks status --watch`) also fails closed.
-    let mut collector = WatchStateCollector::new(state_dir);
+    let mut collector = watch_state_collector(state_dir);
     let snap = collector.collect(Some(&store), None, SystemTime::now());
     assert!(!snap.merging);
     assert!(snap.tasks.is_empty());
@@ -1338,7 +1337,7 @@ fn build_status_report_rejects_symlink_fifo_and_invalid_session_headers() {
         fs::write(state_dir.join("claim-1.json"), bytes).unwrap();
     };
 
-    let mut collector = WatchStateCollector::new(state_dir.clone());
+    let mut collector = watch_state_collector(state_dir.clone());
     let now = std::time::SystemTime::now();
 
     // 1. Positive control: valid regular session file with matching header reports activity.
@@ -1615,7 +1614,7 @@ fn read_commands_reject_symlinked_state_dir() {
     );
 
     // Watch collector must fail closed and report no tasks / no merging.
-    let mut collector = WatchStateCollector::new(state_dir.clone());
+    let mut collector = watch_state_collector(state_dir.clone());
     let snap = collector.collect(Some(&store), None, SystemTime::now());
     assert!(!snap.merging);
     assert!(snap.tasks.is_empty());
