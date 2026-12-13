@@ -172,18 +172,23 @@ pub fn parse_config_bytes_safe(
         let (sec_name, subsection) = match section.header() {
             EventRef::SectionHeader {
                 name,
+                separator,
                 subsection_name,
-                ..
             } => (
                 name.to_str()
                     .map_err(|_| "cannot parse Git configuration".to_string())?
                     .to_ascii_lowercase(),
                 match subsection_name {
-                    Some(sub) => Some(
-                        sub.to_str()
-                            .map_err(|_| "cannot parse Git configuration".to_string())?
-                            .to_owned(),
-                    ),
+                    Some(sub) => {
+                        let sub = sub
+                            .to_str()
+                            .map_err(|_| "cannot parse Git configuration".to_string())?;
+                        Some(if separator == Some(BStr::new(b".")) {
+                            sub.to_ascii_lowercase()
+                        } else {
+                            sub.to_owned()
+                        })
+                    }
                     None => None,
                 },
             ),
@@ -2434,8 +2439,8 @@ pub fn prospective_worktree_config(
 #[cfg(test)]
 mod tests {
     use super::{
-        find_ceiling_height, is_valid_head_bytes, lexically_clean, parse_ceiling_dirs,
-        parse_git_config_nosystem, parse_gitdir_file_bytes,
+        ConfigScope, find_ceiling_height, is_valid_head_bytes, lexically_clean, parse_ceiling_dirs,
+        parse_config_bytes_safe, parse_git_config_nosystem, parse_gitdir_file_bytes,
     };
     use std::path::{Path, PathBuf};
 
@@ -2550,5 +2555,67 @@ mod tests {
                 "expected {falsy:?} not to enable GIT_CONFIG_NOSYSTEM"
             );
         }
+    }
+
+    #[test]
+    fn parse_config_bytes_safe_lowercases_legacy_dot_separated_subsections() {
+        let cfg = b"\
+[gpg.SSH]
+\tprogram = /usr/bin/ssh-keygen
+[branch.Main]
+\tmergeOptions = --no-ff
+[filter.LFS]
+\tclean = git-lfs clean -- %f
+[merge.Custom]
+\tdriver = custom-merge %O %A %B
+[branch.Feature.One]
+\tremote = origin
+";
+        let records = parse_config_bytes_safe(cfg, None, ConfigScope::Local).unwrap();
+        let pairs: Vec<(&str, Option<&str>)> = records
+            .iter()
+            .map(|r| (r.key.as_str(), r.value.as_deref()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("gpg.ssh.program", Some("/usr/bin/ssh-keygen")),
+                ("branch.main.mergeoptions", Some("--no-ff")),
+                ("filter.lfs.clean", Some("git-lfs clean -- %f")),
+                ("merge.custom.driver", Some("custom-merge %O %A %B")),
+                ("branch.feature.one.remote", Some("origin")),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_config_bytes_safe_preserves_quoted_subsection_case() {
+        let cfg = b"\
+[branch \"Main\"]
+\tmergeOptions = --no-ff
+[gpg \"SSH\"]
+\tprogram = /usr/bin/ssh-keygen
+[filter \"LFS\"]
+\tclean = git-lfs clean -- %f
+[merge \"Custom\"]
+\tdriver = custom-merge %O %A %B
+[branch \"Feature.One\"]
+\tremote = origin
+";
+        let records = parse_config_bytes_safe(cfg, None, ConfigScope::Local).unwrap();
+        let pairs: Vec<(&str, Option<&str>)> = records
+            .iter()
+            .map(|r| (r.key.as_str(), r.value.as_deref()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("branch.Main.mergeoptions", Some("--no-ff")),
+                ("gpg.SSH.program", Some("/usr/bin/ssh-keygen")),
+                ("filter.LFS.clean", Some("git-lfs clean -- %f")),
+                ("merge.Custom.driver", Some("custom-merge %O %A %B")),
+                ("branch.Feature.One.remote", Some("origin")),
+            ]
+        );
     }
 }
