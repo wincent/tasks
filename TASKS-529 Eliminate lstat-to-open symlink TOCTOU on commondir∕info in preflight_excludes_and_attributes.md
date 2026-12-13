@@ -1,6 +1,6 @@
 # TASKS-529: Eliminate lstat-to-open symlink TOCTOU on commondir/info in preflight_excludes_and_attributes
 
-Status: open
+Status: active
 
 ## Description
 
