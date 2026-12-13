@@ -1,6 +1,6 @@
 # TASKS-536: Deduplicate YAML scalar quoting in src/store/task.rs and narrow redundant pub mod task
 
-Status: active
+Status: blocked
 
 ## Description
 
