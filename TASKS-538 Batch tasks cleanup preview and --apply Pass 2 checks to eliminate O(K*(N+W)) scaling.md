@@ -1,6 +1,6 @@
 # TASKS-538: Batch tasks cleanup preview and --apply Pass 2 checks to eliminate O(K*(N+W)) scaling
 
-Status: open
+Status: active
 
 ## Description
 
