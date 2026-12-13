@@ -1,6 +1,6 @@
 # TASKS-516: Validate ownership before reading metadata in probe_bare_candidate
 
-Status: open
+Status: active
 
 ## Description
 
