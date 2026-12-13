@@ -1,6 +1,6 @@
 # TASKS-525: Audit findings: test suite quality
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -65,3 +65,19 @@ Observed baseline: 659 Rust `#[test]` functions (230 unit in 4.52s, 433 active +
 - **Locations**: `src/cli/args.rs` (1,233 lines, 0 unit tests; exercised via `tests/integration/cli.rs:537-768, 1147-1280`) and `src/transactions.rs` (1,482 lines, 0 unit tests; synthetic header/index byte parsing exercised via `tests/integration/transactions.rs:532-669, 943-991`).
 - **Rationale**: Exercising deterministic in-memory CLI argument parsing, help formatting, and synthetic commit/index byte validation only through the consolidated integration binary slows down `cargo test --lib` feedback.
 - **Recommended fix**: Move pure in-memory parsing/formatting checks into `#[cfg(test)]` unit tests in `src/cli/args.rs` and `src/transactions.rs`, retaining E2E CLI dispatch and real `git` interoperability oracle tests in `tests/integration/`.
+
+## Closed (2026-12-13T09:20:15Z)
+
+Split into focused tasks:
+
+- TASKS-541: Scrub host GITHUB_SERVER_URL, RELEASE_CHANGES_FILE, and GIT_* env vars in bin/test-release-* (Finding 1)
+- TASKS-542: Streamline test fixture Git/PTY/fake-signer boilerplate in tests/fixtures/mod.rs and src/lib.rs (Findings 5 [fixture parts] and 6)
+- TASKS-543: Split tests/integration/merge_hooks.rs mega-tests and relocate non-hook merge attribute tests (Finding 2)
+- TASKS-544: Decompose tests/integration/discovery.rs into cohesive domain modules and split mega-tests (Findings 3, 4, and 5 [discovery.rs])
+- TASKS-545: Split store_open_and_bootstrap.rs from store_listing_history.rs, decompose mega-tests, and relocate store signing tests (Findings 3, 4, and 7 [store_listing_history.rs pre-setup skip guard])
+- TASKS-546: Decompose mega-tests and redundant index-format setup across inspect, worktrees, and transactions integration tests (Findings 3, 4, and 5 [inspect.rs])
+
+Rejected or deferred:
+
+- Finding 7 (adding a macOS CI job in `.github/workflows/ci.yml` for APFS case-insensitive branches): deferred as a CI infrastructure/cost policy decision outside a code-hygiene sweep; the wasted repo setup before the skip in `tests/integration/store_listing_history.rs:1394-1421` is addressed in TASKS-545.
+- Finding 8 (migrating pure parsing/formatting tests from `tests/integration/{cli,transactions}.rs` into `src/cli/args.rs` and `src/transactions.rs`): deferred because those integration tests already run quickly, and moving ~400+ lines of test code into `src/cli/args.rs` (1,233 lines) and `src/transactions.rs` (1,482 lines) adds low-value churn and pushes both files closer to ADR-0015's ~2,000-line single-read threshold.
