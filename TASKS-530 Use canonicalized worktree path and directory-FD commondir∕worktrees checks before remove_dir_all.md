@@ -1,6 +1,6 @@
 # TASKS-530: Use canonicalized worktree path and directory-FD commondir/worktrees checks before remove_dir_all
 
-Status: active
+Status: merged
 
 ## Description
 
