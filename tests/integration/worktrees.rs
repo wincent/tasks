@@ -2581,3 +2581,317 @@ fn add_attached_worktree_enforces_exact_ref_casing_and_rejects_symbolic_branch()
     assert_eq!(wt_head.branch.as_deref(), Some("refs/heads/Task/demo-1"));
     assert_eq!(wt_head.id, Some(expected_tip));
 }
+
+#[test]
+fn prospective_worktree_checkouts_apply_effective_attributes_file_and_isolate_caller_config() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    run_git(&repo_dir, &["config", "core.autocrlf", "false"]);
+    let tip = commit_files(
+        &repo_dir,
+        &[(
+            "file.txt", "hello
+",
+        )],
+        "base",
+    );
+
+    for branch in [
+        "topic/clean",
+        "topic/filter",
+        "topic/encoding",
+        "topic/utf16",
+    ] {
+        run_git(&repo_dir, &["branch", branch, &tip.to_string()]);
+    }
+
+    let common_dir = fs::canonicalize(repo_dir.join(".git")).unwrap();
+
+    // Configure caller worktree-private `config.worktree` and caller-branch
+    // `[includeIf "onbranch:main"]` with hostile `core.attributesFile` rules
+    // (external smudge filter + unknown working-tree-encoding) plus a local
+    // external filter definition. Neither caller rule may leak into prospective
+    // detached or attached worktree preflights or materializations!
+    run_git(&repo_dir, &["config", "extensions.worktreeConfig", "true"]);
+    run_git(
+        &repo_dir,
+        &["config", "filter.callerext.smudge", "must-not-run"],
+    );
+    let caller_attrs = common_dir.join("caller-attrs");
+    fs::write(
+        &caller_attrs,
+        "*.txt filter=callerext working-tree-encoding=UNKNOWN-CALLER-ENC\n",
+    )
+    .unwrap();
+    run_git(
+        &repo_dir,
+        &[
+            "config",
+            "--worktree",
+            "core.attributesFile",
+            caller_attrs.to_str().unwrap(),
+        ],
+    );
+    let main_attrs = common_dir.join("main-attrs");
+    fs::write(
+        &main_attrs,
+        "*.txt filter=callerext working-tree-encoding=UNKNOWN-MAIN-ENC\n",
+    )
+    .unwrap();
+    fs::write(
+        common_dir.join("main-policy"),
+        format!("[core]\n\tattributesFile = {}\n", main_attrs.display()),
+    )
+    .unwrap();
+    run_git(
+        &repo_dir,
+        &["config", "includeIf.onbranch:main.path", "main-policy"],
+    );
+
+    // Configure target `[includeIf "gitdir:..."]` and `[includeIf "onbranch:..."]`
+    // `core.attributesFile` rules for external filters, unknown encoding, and valid UTF-16.
+    let filter_attrs = common_dir.join("target-filter-attrs");
+    fs::write(&filter_attrs, "*.txt filter=targetext\n").unwrap();
+    fs::write(
+        common_dir.join("target-filter-policy"),
+        format!(
+            "[core]\n\tattributesFile = {}\n[filter \"targetext\"]\n\tsmudge = must-not-run\n",
+            filter_attrs.display()
+        ),
+    )
+    .unwrap();
+
+    let bad_enc_attrs = common_dir.join("target-bad-enc-attrs");
+    fs::write(
+        &bad_enc_attrs,
+        "*.txt working-tree-encoding=NOT-A-CHARSET\n",
+    )
+    .unwrap();
+    fs::write(
+        common_dir.join("target-bad-enc-policy"),
+        format!("[core]\n\tattributesFile = {}\n", bad_enc_attrs.display()),
+    )
+    .unwrap();
+
+    let utf16_attrs = common_dir.join("target-utf16-attrs");
+    fs::write(&utf16_attrs, "*.txt working-tree-encoding=UTF-16LE-BOM\n").unwrap();
+    fs::write(
+        common_dir.join("target-utf16-policy"),
+        format!("[core]\n\tattributesFile = {}\n", utf16_attrs.display()),
+    )
+    .unwrap();
+
+    for (wt_name, policy) in [
+        ("det-filter", "target-filter-policy"),
+        ("det-enc", "target-bad-enc-policy"),
+        ("det-utf16", "target-utf16-policy"),
+        ("att-gd-filter", "target-filter-policy"),
+        ("att-gd-enc", "target-bad-enc-policy"),
+    ] {
+        let key = format!(
+            "includeIf.gitdir:{}.path",
+            common_dir.join("worktrees").join(wt_name).display()
+        );
+        run_git(&repo_dir, &["config", &key, policy]);
+    }
+    run_git(
+        &repo_dir,
+        &[
+            "config",
+            "includeIf.onbranch:topic/filter.path",
+            "target-filter-policy",
+        ],
+    );
+    run_git(
+        &repo_dir,
+        &[
+            "config",
+            "includeIf.onbranch:topic/encoding.path",
+            "target-bad-enc-policy",
+        ],
+    );
+    run_git(
+        &repo_dir,
+        &[
+            "config",
+            "includeIf.onbranch:topic/utf16.path",
+            "target-utf16-policy",
+        ],
+    );
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let committer = ActorSignature {
+        name: "Actor".into(),
+        email: "actor@example.invalid".into(),
+        unix_seconds: 1_700_000_000,
+        offset_minutes: 0,
+    };
+
+    // 1. Detached worktree (config_override = None): isolated from caller
+    //    config.worktree and onbranch:main core.attributesFile.
+    let det_clean = tmp.path().join("det-clean");
+    add_detached_worktree_with_committer(
+        &opened,
+        &env,
+        "det-clean",
+        &det_clean,
+        tip,
+        &committer,
+        None,
+    )
+    .unwrap();
+    assert_eq!(fs::read(det_clean.join("file.txt")).unwrap(), b"hello\n");
+
+    // 2. Detached worktree: honors target includeIf.gitdir core.attributesFile
+    //    for external smudge filter refusal (before prepare_parent or disk writes).
+    let mut prepared = false;
+    let det_filter = tmp.path().join("det-filter");
+    let mut prep_filter = || -> Result<(), String> {
+        prepared = true;
+        Ok(())
+    };
+    let err = add_detached_worktree_with_committer(
+        &opened,
+        &env,
+        "det-filter",
+        &det_filter,
+        tip,
+        &committer,
+        Some(&mut prep_filter),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("external filter"),
+        "expected external filter refusal for detached gitdir attributesFile, got: {err}"
+    );
+    assert!(!prepared, "prepare_parent must not run on filter refusal");
+    assert!(!det_filter.exists() && !common_dir.join("worktrees/det-filter").exists());
+
+    // 3. Detached worktree: honors target includeIf.gitdir core.attributesFile
+    //    for unknown working-tree-encoding refusal.
+    let det_enc = tmp.path().join("det-enc");
+    let err = add_detached_worktree_with_committer(
+        &opened, &env, "det-enc", &det_enc, tip, &committer, None,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("encoding"),
+        "expected encoding refusal for detached gitdir attributesFile, got: {err}"
+    );
+    assert!(!det_enc.exists() && !common_dir.join("worktrees/det-enc").exists());
+
+    // 4. Detached worktree: honors target includeIf.gitdir core.attributesFile
+    //    during materialization as well (UTF-16LE-BOM).
+    let det_utf16 = tmp.path().join("det-utf16");
+    add_detached_worktree_with_committer(
+        &opened,
+        &env,
+        "det-utf16",
+        &det_utf16,
+        tip,
+        &committer,
+        None,
+    )
+    .unwrap();
+    let det_utf16_bytes = fs::read(det_utf16.join("file.txt")).unwrap();
+    assert!(
+        det_utf16_bytes.starts_with(&[0xff, 0xfe]),
+        "expected UTF-16LE BOM from target gitdir attributesFile, got: {det_utf16_bytes:?}"
+    );
+
+    // 5. Attached worktree: isolated from caller config.worktree and onbranch:main
+    //    core.attributesFile.
+    let att_clean = tmp.path().join("att-clean");
+    add_attached_worktree(
+        &opened,
+        &env,
+        "att-clean",
+        &att_clean,
+        "refs/heads/topic/clean",
+    )
+    .unwrap();
+    assert_eq!(fs::read(att_clean.join("file.txt")).unwrap(), b"hello\n");
+
+    // 6. Attached worktree: honors target includeIf.onbranch core.attributesFile
+    //    for external filter and unknown working-tree-encoding refusals.
+    let att_br_filter = tmp.path().join("att-br-filter");
+    let err = add_attached_worktree(
+        &opened,
+        &env,
+        "att-br-filter",
+        &att_br_filter,
+        "refs/heads/topic/filter",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("external filter"),
+        "expected external filter refusal for attached onbranch attributesFile, got: {err}"
+    );
+    assert!(!att_br_filter.exists() && !common_dir.join("worktrees/att-br-filter").exists());
+
+    let att_br_enc = tmp.path().join("att-br-enc");
+    let err = add_attached_worktree(
+        &opened,
+        &env,
+        "att-br-enc",
+        &att_br_enc,
+        "refs/heads/topic/encoding",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("encoding"),
+        "expected encoding refusal for attached onbranch attributesFile, got: {err}"
+    );
+    assert!(!att_br_enc.exists() && !common_dir.join("worktrees/att-br-enc").exists());
+
+    // 7. Attached worktree: honors target includeIf.gitdir core.attributesFile
+    //    for external filter and unknown working-tree-encoding refusals.
+    let att_gd_filter = tmp.path().join("att-gd-filter");
+    let err = add_attached_worktree(
+        &opened,
+        &env,
+        "att-gd-filter",
+        &att_gd_filter,
+        "refs/heads/topic/clean",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("external filter"),
+        "expected external filter refusal for attached gitdir attributesFile, got: {err}"
+    );
+    assert!(!att_gd_filter.exists() && !common_dir.join("worktrees/att-gd-filter").exists());
+
+    let att_gd_enc = tmp.path().join("att-gd-enc");
+    let err = add_attached_worktree(
+        &opened,
+        &env,
+        "att-gd-enc",
+        &att_gd_enc,
+        "refs/heads/topic/clean",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("encoding"),
+        "expected encoding refusal for attached gitdir attributesFile, got: {err}"
+    );
+    assert!(!att_gd_enc.exists() && !common_dir.join("worktrees/att-gd-enc").exists());
+
+    // 8. Attached worktree: honors target includeIf.onbranch core.attributesFile
+    //    during materialization (UTF-16LE-BOM).
+    let att_utf16 = tmp.path().join("att-utf16");
+    add_attached_worktree(
+        &opened,
+        &env,
+        "att-utf16",
+        &att_utf16,
+        "refs/heads/topic/utf16",
+    )
+    .unwrap();
+    let att_utf16_bytes = fs::read(att_utf16.join("file.txt")).unwrap();
+    assert!(
+        att_utf16_bytes.starts_with(&[0xff, 0xfe]),
+        "expected UTF-16LE BOM from target onbranch attributesFile, got: {att_utf16_bytes:?}"
+    );
+}

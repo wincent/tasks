@@ -11,6 +11,7 @@ use gix::worktree::stack::state::attributes::Source as AttrSource;
 
 use crate::discovery::{
     OpenHooks, OpenedRepository, open_fail_closed, prospective_worktree_config,
+    repo_with_effective_config,
 };
 use crate::inspect::{
     peel_commit, read_head, reference_exact, references_with_prefix, require_idle, resolve_commit,
@@ -257,22 +258,17 @@ impl<'a> TaskStore<'a> {
             if ext_filters.is_empty() {
                 return Ok(());
             }
-            let tree_id = self
-                .opened
-                .repo
+            let eval_repo = repo_with_effective_config(&self.opened.repo, &records, self.env)?;
+            let tree_id = eval_repo
                 .find_commit(self.head_id)
                 .map_err(|e| format!("read tasks commit: {e}"))?
                 .tree_id()
                 .map_err(|e| format!("read tasks tree: {e}"))?
                 .detach();
-            let index = self
-                .opened
-                .repo
+            let index = eval_repo
                 .index_from_tree(&tree_id)
                 .map_err(|e| format!("build prospective tasks index: {e}"))?;
-            let mut attr_stack = self
-                .opened
-                .repo
+            let mut attr_stack = eval_repo
                 .attributes_only(&index, AttrSource::IdMapping)
                 .map_err(|e| format!("load prospective tasks attributes: {e}"))?
                 .detach();
@@ -282,7 +278,7 @@ impl<'a> TaskStore<'a> {
                     .at_entry(
                         rel.as_bytes().as_bstr(),
                         Some(EntryKind::Blob.into()),
-                        &self.opened.repo.objects,
+                        &eval_repo.objects,
                     )
                     .map_err(|e| format!("read attributes for '{rel}': {e}"))?;
                 plat.matching_attributes(&mut attr_out);

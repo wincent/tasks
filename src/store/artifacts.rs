@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use gix::worktree::stack::state::attributes::Source as AttrSource;
 
-use crate::discovery::{OpenHooks, open_fail_closed, prospective_worktree_config};
+use crate::discovery::{
+    OpenHooks, open_fail_closed, prospective_worktree_config, repo_with_effective_config,
+};
 use crate::inspect::{reference_exact, tree_at_optional};
 use crate::safe_fs::{FileIdentity, create_private_temp_dir};
 use crate::state::StateLock;
@@ -153,13 +155,13 @@ impl<'a> TaskStore<'a> {
         if !self.checked_out {
             let prospective_records =
                 prospective_worktree_config(self.opened, self.env, "tasks", Some(BRANCH))?;
-            let prospective_index = self
-                .opened
-                .repo
+            let eval_repo =
+                repo_with_effective_config(&self.opened.repo, &prospective_records, self.env)?;
+            let prospective_index = eval_repo
                 .index_from_tree(&base_tree)
                 .map_err(|e| format!("read prospective tasks tree index: {e}"))?;
             let _ = validate_mutation_filters(
-                &self.opened.repo,
+                &eval_repo,
                 &prospective_records,
                 &prospective_index,
                 AttrSource::IdMapping,

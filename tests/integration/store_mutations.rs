@@ -1074,3 +1074,238 @@ fn committed_topics_includes_legacy_prefixes_and_fails_closed_on_invalid_utf8() 
         "expected fail-closed UTF-8 error for legacy-prefix ticket, got: {utf8_err}"
     );
 }
+
+#[test]
+fn prospective_store_preflights_honor_target_attributes_file_and_isolate_caller_config() {
+    // 1. Caller `config.worktree` and caller-branch `[includeIf "onbranch:main"]`
+    //    `core.attributesFile` rules must NOT leak into prospective `require_clean`,
+    //    `commit_spec_locked`, or `store_artifacts`.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_prospective_repo_with_task(&tmp);
+        let common_dir = fs::canonicalize(repo.join(".git")).unwrap();
+
+        run_git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+        run_git(&repo, &["config", "filter.callerext.clean", "must-not-run"]);
+        run_git(
+            &repo,
+            &["config", "filter.callerext.smudge", "must-not-run"],
+        );
+
+        let caller_attrs = common_dir.join("caller-attrs");
+        fs::write(
+            &caller_attrs,
+            "*.md filter=callerext working-tree-encoding=UNKNOWN-CALLER-ENC\nstorage/** filter=callerext working-tree-encoding=UNKNOWN-CALLER-ENC\n",
+        )
+        .unwrap();
+        run_git(
+            &repo,
+            &[
+                "config",
+                "--worktree",
+                "core.attributesFile",
+                caller_attrs.to_str().unwrap(),
+            ],
+        );
+
+        let main_attrs = common_dir.join("main-attrs");
+        fs::write(
+            &main_attrs,
+            "*.md filter=callerext working-tree-encoding=UNKNOWN-MAIN-ENC\nstorage/** filter=callerext working-tree-encoding=UNKNOWN-MAIN-ENC\n",
+        )
+        .unwrap();
+        fs::write(
+            common_dir.join("main-policy"),
+            format!("[core]\n\tattributesFile = {}\n", main_attrs.display()),
+        )
+        .unwrap();
+        run_git(
+            &repo,
+            &["config", "includeIf.onbranch:main.path", "main-policy"],
+        );
+
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::open(&opened, &env).unwrap();
+        assert!(!store.checked_out);
+
+        store.require_clean(&["PRO-1 Seed.md"]).unwrap();
+
+        store
+            .commit_changes(
+                &[(
+                    "PRO-2 Isolated.md",
+                    b"# PRO-2: Isolated\n\nStatus: open\n\n## Description\n\nBody.\n",
+                )],
+                &[],
+                "create PRO-2 while prospective",
+                &sig_env(1_700_000_010),
+            )
+            .unwrap();
+        assert!(
+            fs::symlink_metadata(repo.join("tasks")).is_err(),
+            "commit_changes should keep store prospective"
+        );
+
+        let task = store.read_working(1).unwrap();
+        let stored = store
+            .store_artifacts(
+                &task,
+                &[("note.txt".to_string(), b"artifact payload\n".to_vec())],
+                &sig_env(1_700_000_020),
+            )
+            .unwrap();
+        assert_eq!(stored, vec!["storage/PRO-1/note.txt".to_string()]);
+        assert!(store.checked_out);
+    }
+
+    // 2. Target `[includeIf "onbranch:tasks"]` and `[includeIf "gitdir:<common_dir>/worktrees/tasks"]`
+    //    `core.attributesFile` rules with external clean/process filters and unknown
+    //    `working-tree-encoding` must fail closed in prospective `require_clean`,
+    //    `commit_spec_locked`, and `store_artifacts` without materializing `tasks/`.
+    for mode in ["onbranch", "gitdir"] {
+        // 2a. External clean/process filter via target core.attributesFile.
+        {
+            let tmp = TempDir::new().unwrap();
+            let (repo, home) = init_prospective_repo_with_task(&tmp);
+            let common_dir = fs::canonicalize(repo.join(".git")).unwrap();
+
+            let filter_attrs = common_dir.join("tasks-filter-attrs");
+            fs::write(
+                &filter_attrs,
+                "*.md filter=taskext\nstorage/** filter=taskext\n",
+            )
+            .unwrap();
+            let filter_op = if mode == "onbranch" {
+                "clean"
+            } else {
+                "process"
+            };
+            fs::write(
+                common_dir.join("tasks-filter-policy"),
+                format!(
+                    "[core]\n\tattributesFile = {}\n[filter \"taskext\"]\n\t{filter_op} = must-not-run\n",
+                    filter_attrs.display()
+                ),
+            )
+            .unwrap();
+            let include_key = if mode == "onbranch" {
+                "includeIf.onbranch:tasks.path".to_string()
+            } else {
+                format!(
+                    "includeIf.gitdir:{}.path",
+                    common_dir.join("worktrees/tasks").display()
+                )
+            };
+            run_git(&repo, &["config", &include_key, "tasks-filter-policy"]);
+
+            let env = clean_env(&home);
+            let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+            let mut store = TaskStore::open(&opened, &env).unwrap();
+            assert!(!store.checked_out);
+
+            let rc_err = store.require_clean(&["PRO-1 Seed.md"]).unwrap_err();
+            assert!(
+                rc_err.contains("PRO-1 Seed.md") && rc_err.contains("external filter"),
+                "mode={mode}: expected require_clean external filter refusal, got: {rc_err}"
+            );
+
+            let create_err = store
+                .create_task("Blocked", None, "Body.", &sig_env(1_700_000_030), true)
+                .unwrap_err();
+            assert!(
+                create_err.contains("PRO-2 Blocked.md") && create_err.contains("external filter"),
+                "mode={mode}: expected create_task external filter refusal, got: {create_err}"
+            );
+            assert!(
+                fs::symlink_metadata(repo.join("tasks")).is_err(),
+                "mode={mode}: refused create_task must not materialize tasks/"
+            );
+
+            let task = store.read_working(1).unwrap();
+            let art_err = store
+                .store_artifacts(
+                    &task,
+                    &[("note.txt".to_string(), b"artifact\n".to_vec())],
+                    &sig_env(1_700_000_040),
+                )
+                .unwrap_err();
+            assert!(
+                art_err.contains("storage/PRO-1/note.txt") && art_err.contains("external filter"),
+                "mode={mode}: expected store_artifacts external filter refusal, got: {art_err}"
+            );
+            assert!(
+                fs::symlink_metadata(repo.join("tasks")).is_err(),
+                "mode={mode}: refused store_artifacts must not materialize tasks/"
+            );
+        }
+
+        // 2b. Unknown working-tree-encoding via target core.attributesFile.
+        {
+            let tmp = TempDir::new().unwrap();
+            let (repo, home) = init_prospective_repo_with_task(&tmp);
+            let common_dir = fs::canonicalize(repo.join(".git")).unwrap();
+
+            let enc_attrs = common_dir.join("tasks-enc-attrs");
+            fs::write(
+                &enc_attrs,
+                "*.md working-tree-encoding=NOT-A-CHARSET\nstorage/** working-tree-encoding=NOT-A-CHARSET\n",
+            )
+            .unwrap();
+            fs::write(
+                common_dir.join("tasks-enc-policy"),
+                format!("[core]\n\tattributesFile = {}\n", enc_attrs.display()),
+            )
+            .unwrap();
+            let include_key = if mode == "onbranch" {
+                "includeIf.onbranch:tasks.path".to_string()
+            } else {
+                format!(
+                    "includeIf.gitdir:{}.path",
+                    common_dir.join("worktrees/tasks").display()
+                )
+            };
+            run_git(&repo, &["config", &include_key, "tasks-enc-policy"]);
+
+            let env = clean_env(&home);
+            let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+            let mut store = TaskStore::open(&opened, &env).unwrap();
+            assert!(!store.checked_out);
+
+            let create_err = store
+                .create_task(
+                    "Blocked Encoding",
+                    None,
+                    "Body.",
+                    &sig_env(1_700_000_050),
+                    true,
+                )
+                .unwrap_err();
+            assert!(
+                create_err.contains("PRO-2 Blocked Encoding.md") && create_err.contains("encoding"),
+                "mode={mode}: expected create_task encoding refusal, got: {create_err}"
+            );
+            assert!(
+                fs::symlink_metadata(repo.join("tasks")).is_err(),
+                "mode={mode}: refused create_task must not materialize tasks/"
+            );
+
+            let task = store.read_working(1).unwrap();
+            let art_err = store
+                .store_artifacts(
+                    &task,
+                    &[("note.txt".to_string(), b"artifact\n".to_vec())],
+                    &sig_env(1_700_000_060),
+                )
+                .unwrap_err();
+            assert!(
+                art_err.contains("storage/PRO-1/note.txt") && art_err.contains("encoding"),
+                "mode={mode}: expected store_artifacts encoding refusal, got: {art_err}"
+            );
+            assert!(
+                fs::symlink_metadata(repo.join("tasks")).is_err(),
+                "mode={mode}: refused store_artifacts must not materialize tasks/"
+            );
+        }
+    }
+}

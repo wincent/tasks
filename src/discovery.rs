@@ -2178,6 +2178,16 @@ pub(crate) fn apply_effective_config(
     Ok(())
 }
 
+pub(crate) fn repo_with_effective_config(
+    repo: &gix::Repository,
+    effective_records: &[ConfigRecord],
+    env: &DiscoveryEnv,
+) -> Result<gix::Repository, String> {
+    let mut cloned = repo.clone();
+    apply_effective_config(&mut cloned, effective_records, env)?;
+    Ok(cloned)
+}
+
 fn read_bounded_head_branch(git_dir: &Path) -> Result<Option<String>, String> {
     let head_path = git_dir.join("HEAD");
     let (bytes, _) = match read_bounded_regular_file(&head_path, true, MAX_HEAD_BYTES) {

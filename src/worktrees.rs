@@ -15,8 +15,8 @@ use gix::objs::tree::EntryKind;
 use gix::worktree::stack::state::attributes::Source as AttrSource;
 
 use crate::discovery::{
-    ConfigRecord, ConfigScope, DiscoveryEnv, OpenedRepository, apply_effective_config,
-    lexically_clean, parse_git_bool, prospective_worktree_config,
+    ConfigRecord, ConfigScope, DiscoveryEnv, OpenedRepository, lexically_clean, parse_git_bool,
+    prospective_worktree_config, repo_with_effective_config,
 };
 use crate::inspect::reference_exact;
 use crate::safe_fs::{
@@ -638,20 +638,10 @@ fn add_detached_worktree_inner(
         Some(records) => records.to_vec(),
         None => prospective_worktree_config(opened, env, name, None)?,
     };
-
-    let eval_repo_owned;
-    let eval_repo = match config_override {
-        Some(_) => {
-            let mut cloned = opened.repo.clone();
-            apply_effective_config(&mut cloned, &frozen_config, env)?;
-            eval_repo_owned = cloned;
-            &eval_repo_owned
-        }
-        None => &opened.repo,
-    };
+    let eval_repo = repo_with_effective_config(&opened.repo, &frozen_config, env)?;
 
     // 3. Preflight filters & encodings against target tree BEFORE any mutation!
-    preflight_worktree_tree(eval_repo, &frozen_config, tree_id)?;
+    preflight_worktree_tree(&eval_repo, &frozen_config, tree_id)?;
 
     // 4. Validate `<common_dir>/worktrees` and detect collisions BEFORE
     //    invoking `prepare_parent` or creating any directory.
@@ -732,7 +722,7 @@ fn add_detached_worktree_inner(
 
     // 8. Materialize worktree and write index using the FROZEN prospective configuration!
     materialize_worktree_with_frozen_config(
-        eval_repo,
+        &eval_repo,
         &wt_admin,
         &abs_dest,
         tree_id,
@@ -780,7 +770,8 @@ pub fn add_attached_worktree(
         .detach();
 
     let frozen_config = prospective_worktree_config(opened, env, name, Some(branch))?;
-    preflight_worktree_tree(&opened.repo, &frozen_config, tree_id)?;
+    let eval_repo = repo_with_effective_config(&opened.repo, &frozen_config, env)?;
+    preflight_worktree_tree(&eval_repo, &frozen_config, tree_id)?;
 
     let worktrees_parent = opened.common_dir.join("worktrees");
     let worktrees_parent_present = validate_worktrees_parent_dir(&worktrees_parent)?;
@@ -843,7 +834,7 @@ pub fn add_attached_worktree(
     )?;
 
     materialize_worktree_with_frozen_config(
-        &opened.repo,
+        &eval_repo,
         &wt_admin,
         &abs_dest,
         tree_id,
