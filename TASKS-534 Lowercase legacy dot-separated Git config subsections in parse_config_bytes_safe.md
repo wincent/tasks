@@ -1,6 +1,6 @@
 # TASKS-534: Lowercase legacy dot-separated Git config subsections in parse_config_bytes_safe
 
-Status: blocked
+Status: active
 
 ## Description
 
