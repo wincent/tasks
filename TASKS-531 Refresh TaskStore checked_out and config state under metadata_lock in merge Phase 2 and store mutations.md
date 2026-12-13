@@ -1,6 +1,6 @@
 # TASKS-531: Refresh TaskStore checked_out and config state under metadata_lock in merge Phase 2 and store mutations
 
-Status: open
+Status: active
 
 ## Description
 
