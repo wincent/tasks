@@ -1,6 +1,6 @@
 # TASKS-528: Apply prospective core.attributesFile config before attribute preflights
 
-Status: open
+Status: active
 
 ## Description
 
