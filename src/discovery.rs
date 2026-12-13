@@ -1363,7 +1363,11 @@ fn probe_dot_git_dir(
     }))
 }
 
-fn probe_bare_candidate(dir: &Path) -> Result<ProbeOutcome, String> {
+fn probe_bare_candidate(
+    dir: &Path,
+    check_owner: &dyn Fn(&Path) -> Result<bool, String>,
+    safe_dir_values: &[Option<String>],
+) -> Result<ProbeOutcome, String> {
     let head_path = dir.join("HEAD");
     let head_lmeta = match std::fs::symlink_metadata(&head_path) {
         Ok(m) => m,
@@ -1373,19 +1377,19 @@ fn probe_bare_candidate(dir: &Path) -> Result<ProbeOutcome, String> {
     if head_ft.is_dir() {
         return Ok(ProbeOutcome::NotARepo);
     }
-    if head_ft.is_symlink() {
-        let looks_like_repo = (is_dir_stat(&dir.join("objects")) && is_dir_stat(&dir.join("refs")))
-            || std::fs::symlink_metadata(dir.join("commondir")).is_ok();
-        if looks_like_repo {
-            return Err("discover repository: non-regular HEAD file".to_string());
-        }
+    let looks_like_repo = (is_dir_stat(&dir.join("objects")) && is_dir_stat(&dir.join("refs")))
+        || std::fs::symlink_metadata(dir.join("commondir")).is_ok();
+    if !looks_like_repo {
         return Ok(ProbeOutcome::NotARepo);
     }
+
+    let canon_dir = validate_git_dir_path_ownership(dir, check_owner, safe_dir_values)?;
     if !head_ft.is_file() {
         return Err("discover repository: non-regular HEAD file".to_string());
     }
 
-    match read_bounded_regular_file(&head_path, true, MAX_HEAD_BYTES) {
+    let canon_head_path = canon_dir.join("HEAD");
+    match read_bounded_regular_file(&canon_head_path, true, MAX_HEAD_BYTES) {
         Ok((bytes, _)) => {
             if !is_valid_head_bytes(&bytes) {
                 return Ok(ProbeOutcome::NotARepo);
@@ -1396,17 +1400,23 @@ fn probe_bare_candidate(dir: &Path) -> Result<ProbeOutcome, String> {
             return Err("discover repository: non-regular HEAD file".to_string());
         }
         Err(SafeFsError::TooLarge(_)) => {
-            if is_dir_stat(&dir.join("objects")) && is_dir_stat(&dir.join("refs")) {
-                return Err("discover repository: oversized HEAD file".to_string());
-            }
-            return Ok(ProbeOutcome::NotARepo);
+            return Err("discover repository: oversized HEAD file".to_string());
         }
         Err(_) => return Ok(ProbeOutcome::NotARepo),
     }
 
-    let commondir = read_plain_path_file(&dir.join("commondir"), "commondir")?;
-    let gitdir = read_plain_path_file(&dir.join("gitdir"), "gitdir")?;
-    let common_dir = commondir.as_deref().unwrap_or(dir);
+    let commondir = read_plain_path_file(&canon_dir.join("commondir"), "commondir")?;
+    let gitdir = read_plain_path_file(&canon_dir.join("gitdir"), "gitdir")?;
+    let common_dir = match commondir {
+        Some(ref raw_common) => {
+            match validate_optional_common_dir_ownership(raw_common, check_owner, safe_dir_values)?
+            {
+                Some(canon) => canon,
+                None => return Ok(ProbeOutcome::NotARepo),
+            }
+        }
+        None => canon_dir.clone(),
+    };
     if !is_dir_stat(&common_dir.join("objects")) || !is_dir_stat(&common_dir.join("refs")) {
         return Ok(ProbeOutcome::NotARepo);
     }
@@ -1512,7 +1522,7 @@ fn probe_directory(
         Err(_) => return Err("discover repository: cannot inspect .git entry".to_string()),
     }
 
-    probe_bare_candidate(cur)
+    probe_bare_candidate(cur, check_owner, safe_dir_values)
 }
 
 fn logical_equivalent(

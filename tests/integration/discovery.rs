@@ -2875,6 +2875,407 @@ fn dot_git_dir_validates_ownership_before_reading_metadata() {
 }
 
 #[test]
+fn bare_candidate_validates_ownership_before_reading_metadata() {
+    let tmp = TempDir::new().unwrap();
+    let mut perms = PermissionsGuard::new();
+    let env = clean_env_minimal();
+
+    let foreign_all = |_p: &Path| Ok(false);
+    let foreign_hooks = OpenHooks {
+        owner_check: Some(&foreign_all),
+        before_open: None,
+    };
+
+    // Nest candidates inside a valid outer repository to ensure unowned bare candidates fail
+    // closed on ownership instead of reading HEAD/commondir and ascending into the outer repo.
+    let outer = tmp.path().join("outer");
+    init_git_repo(&outer, false);
+
+    let real_common = tmp.path().join("real-common.git");
+    init_git_repo(&real_common, true);
+
+    let symlink_head_target = tmp.path().join("bare-head-target.txt");
+    fs::write(&symlink_head_target, "ref: refs/heads/main\n").unwrap();
+
+    // 1. Foreign-owned bare repository (`objects/` + `refs/` + `HEAD`): every variant must fail
+    //    with the ownership error before reading HEAD, commondir, or gitdir.
+    for name in [
+        "oversized-head",
+        "invalid-head",
+        "unreadable-head",
+        "fifo-head",
+        "symlink-head",
+        "fifo-commondir",
+        "fifo-gitdir",
+        "valid-bare",
+    ] {
+        let bare = outer.join(format!("attacker-bare-{name}.git"));
+        init_git_repo(&bare, true);
+        let head = bare.join("HEAD");
+        match name {
+            "oversized-head" => fs::write(&head, vec![b'x'; (64 << 10) + 128]).unwrap(),
+            "invalid-head" => fs::write(&head, "not a valid head\n").unwrap(),
+            "unreadable-head" => perms.set_mode(&head, 0o000, 0o600),
+            "fifo-head" => {
+                fs::remove_file(&head).unwrap();
+                make_fifo(&head);
+            }
+            "symlink-head" => {
+                fs::remove_file(&head).unwrap();
+                std::os::unix::fs::symlink(&symlink_head_target, &head).unwrap();
+            }
+            "fifo-commondir" => make_fifo(&bare.join("commondir")),
+            "fifo-gitdir" => make_fifo(&bare.join("gitdir")),
+            "valid-bare" => {}
+            _ => unreachable!(),
+        }
+
+        let err = open_fail_closed(&bare, &env, &foreign_hooks).unwrap_err();
+        assert!(
+            err.contains("not owned by current user"),
+            "bare case {name}: expected ownership rejection before reading metadata, got: {err}"
+        );
+
+        // Also confirm upward discovery from a subdirectory inside the bare repo rejects on
+        // ownership before probing metadata.
+        let err_sub = open_fail_closed(&bare.join("refs"), &env, &foreign_hooks).unwrap_err();
+        assert!(
+            err_sub.contains("not owned by current user"),
+            "bare case {name} (from refs/): expected ownership rejection before reading metadata, got: {err_sub}"
+        );
+    }
+
+    // 2. Foreign-owned non-`.git` worktree admin directory (`HEAD` + `commondir`, no `objects`/`refs`):
+    //    every variant must fail with the ownership error before reading HEAD, commondir, or gitdir.
+    for name in [
+        "oversized-head",
+        "invalid-head",
+        "unreadable-head",
+        "fifo-head",
+        "symlink-head",
+        "fifo-commondir",
+        "fifo-gitdir",
+        "valid-admin",
+    ] {
+        let admin = outer.join(format!("attacker-wt-admin-{name}"));
+        fs::create_dir_all(&admin).unwrap();
+        let head = admin.join("HEAD");
+        fs::write(&head, "ref: refs/heads/main\n").unwrap();
+        if name == "fifo-commondir" {
+            make_fifo(&admin.join("commondir"));
+        } else {
+            fs::write(
+                admin.join("commondir"),
+                format!("{}\n", real_common.display()),
+            )
+            .unwrap();
+        }
+        match name {
+            "oversized-head" => fs::write(&head, vec![b'x'; (64 << 10) + 128]).unwrap(),
+            "invalid-head" => fs::write(&head, "not a valid head\n").unwrap(),
+            "unreadable-head" => perms.set_mode(&head, 0o000, 0o600),
+            "fifo-head" => {
+                fs::remove_file(&head).unwrap();
+                make_fifo(&head);
+            }
+            "symlink-head" => {
+                fs::remove_file(&head).unwrap();
+                std::os::unix::fs::symlink(&symlink_head_target, &head).unwrap();
+            }
+            "fifo-commondir" => {}
+            "fifo-gitdir" => make_fifo(&admin.join("gitdir")),
+            "valid-admin" => {}
+            _ => unreachable!(),
+        }
+
+        let err = open_fail_closed(&admin, &env, &foreign_hooks).unwrap_err();
+        assert!(
+            err.contains("not owned by current user"),
+            "worktree admin case {name}: expected ownership rejection before reading metadata, got: {err}"
+        );
+    }
+
+    // 3. Foreign-owned symlink pointing to an owned bare repository with oversized HEAD:
+    //    must reject on symlink ownership before reading target HEAD.
+    let owned_oversized_bare = tmp.path().join("owned-oversized-bare.git");
+    init_git_repo(&owned_oversized_bare, true);
+    fs::write(
+        owned_oversized_bare.join("HEAD"),
+        vec![b'x'; (64 << 10) + 128],
+    )
+    .unwrap();
+    let foreign_bare_link = tmp.path().join("foreign-bare-link");
+    std::os::unix::fs::symlink(&owned_oversized_bare, &foreign_bare_link).unwrap();
+    let foreign_bare_link_canon = fs::canonicalize(tmp.path())
+        .unwrap()
+        .join("foreign-bare-link");
+    let deny_bare_link = |p: &Path| Ok(p != foreign_bare_link_canon);
+    let err = open_fail_closed(
+        &foreign_bare_link,
+        &env,
+        &OpenHooks {
+            owner_check: Some(&deny_bare_link),
+            before_open: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("not owned by current user"),
+        "foreign symlink to owned bare repo must fail ownership before reading oversized HEAD, got: {err}"
+    );
+
+    // 4. Owned non-`.git` worktree admin directory whose `commondir` points to unowned targets
+    //    (empty dir, foreign symlink to owned repo, owned symlink to foreign empty dir, or
+    //    dangling foreign symlink): rejected before statting `common_dir/{objects,refs}`.
+    let foreign_common_empty = tmp.path().join("bare-foreign-common-empty");
+    fs::create_dir_all(&foreign_common_empty).unwrap();
+    let foreign_common_empty_canon = fs::canonicalize(&foreign_common_empty).unwrap();
+
+    let admin_foreign_common = outer.join("owned-admin-foreign-common");
+    fs::create_dir_all(&admin_foreign_common).unwrap();
+    fs::write(admin_foreign_common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        admin_foreign_common.join("commondir"),
+        format!("{}\n", foreign_common_empty.display()),
+    )
+    .unwrap();
+    let deny_foreign_common = |p: &Path| Ok(p != foreign_common_empty_canon);
+    let err = open_fail_closed(
+        &admin_foreign_common,
+        &env,
+        &OpenHooks {
+            owner_check: Some(&deny_foreign_common),
+            before_open: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("not owned by current user"),
+        "foreign commondir directory must be rejected before statting objects/refs, got: {err}"
+    );
+
+    let foreign_common_symlink = tmp.path().join("foreign-common-symlink");
+    std::os::unix::fs::symlink(&real_common, &foreign_common_symlink).unwrap();
+    let foreign_common_symlink_canon = fs::canonicalize(tmp.path())
+        .unwrap()
+        .join("foreign-common-symlink");
+    let admin_foreign_common_link = outer.join("owned-admin-foreign-common-symlink");
+    fs::create_dir_all(&admin_foreign_common_link).unwrap();
+    fs::write(
+        admin_foreign_common_link.join("HEAD"),
+        "ref: refs/heads/main\n",
+    )
+    .unwrap();
+    fs::write(
+        admin_foreign_common_link.join("commondir"),
+        format!("{}\n", foreign_common_symlink.display()),
+    )
+    .unwrap();
+    let deny_common_symlink = |p: &Path| Ok(p != foreign_common_symlink_canon);
+    let err = open_fail_closed(
+        &admin_foreign_common_link,
+        &env,
+        &OpenHooks {
+            owner_check: Some(&deny_common_symlink),
+            before_open: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("not owned by current user"),
+        "foreign symlink commondir target must be rejected before statting objects/refs, got: {err}"
+    );
+
+    let owned_link_to_foreign_common = tmp.path().join("owned-link-to-foreign-common");
+    std::os::unix::fs::symlink(&foreign_common_empty, &owned_link_to_foreign_common).unwrap();
+    let admin_owned_link_foreign_common = outer.join("owned-admin-owned-link-foreign-common");
+    fs::create_dir_all(&admin_owned_link_foreign_common).unwrap();
+    fs::write(
+        admin_owned_link_foreign_common.join("HEAD"),
+        "ref: refs/heads/main\n",
+    )
+    .unwrap();
+    fs::write(
+        admin_owned_link_foreign_common.join("commondir"),
+        format!("{}\n", owned_link_to_foreign_common.display()),
+    )
+    .unwrap();
+    let err = open_fail_closed(
+        &admin_owned_link_foreign_common,
+        &env,
+        &OpenHooks {
+            owner_check: Some(&deny_foreign_common),
+            before_open: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("not owned by current user"),
+        "owned symlink to foreign commondir target must be rejected before statting objects/refs, got: {err}"
+    );
+
+    let foreign_dangling_common = tmp.path().join("foreign-dangling-common");
+    std::os::unix::fs::symlink(
+        tmp.path().join("nonexistent-common"),
+        &foreign_dangling_common,
+    )
+    .unwrap();
+    let foreign_dangling_common_canon = fs::canonicalize(tmp.path())
+        .unwrap()
+        .join("foreign-dangling-common");
+    let admin_dangling_common = outer.join("owned-admin-dangling-foreign-common");
+    fs::create_dir_all(&admin_dangling_common).unwrap();
+    fs::write(admin_dangling_common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        admin_dangling_common.join("commondir"),
+        format!("{}\n", foreign_dangling_common.display()),
+    )
+    .unwrap();
+    let deny_dangling_common = |p: &Path| Ok(p != foreign_dangling_common_canon);
+    let err = open_fail_closed(
+        &admin_dangling_common,
+        &env,
+        &OpenHooks {
+            owner_check: Some(&deny_dangling_common),
+            before_open: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("not owned by current user"),
+        "dangling foreign symlink commondir must be rejected on ownership, got: {err}"
+    );
+
+    // 5. Foreign-owned bare repository and foreign-owned commondir succeed when allowed by
+    //    protected `safe.directory`, and safe-listed bare repos still reject FIFO/oversized HEAD.
+    let safe_bare = tmp.path().join("safe-bare.git");
+    init_git_repo(&safe_bare, true);
+    let safe_bare_fifo = tmp.path().join("safe-bare-fifo.git");
+    init_git_repo(&safe_bare_fifo, true);
+    fs::remove_file(safe_bare_fifo.join("HEAD")).unwrap();
+    make_fifo(&safe_bare_fifo.join("HEAD"));
+    let safe_bare_oversized = tmp.path().join("safe-bare-oversized.git");
+    init_git_repo(&safe_bare_oversized, true);
+    fs::write(
+        safe_bare_oversized.join("HEAD"),
+        vec![b'x'; (64 << 10) + 128],
+    )
+    .unwrap();
+
+    let safe_common_host = tmp.path().join("safe-common-host");
+    init_git_repo(&safe_common_host, false);
+    commit_files(&safe_common_host, &[("a.txt", "1\n")], "init");
+    let safe_common_wt = tmp.path().join("safe-common-wt");
+    run_git(
+        &safe_common_host,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "safe-common-branch",
+            safe_common_wt.to_str().unwrap(),
+        ],
+    );
+    let admin_safe_common = safe_common_host.join(".git/worktrees/safe-common-wt");
+    let safe_common_git_dir = fs::canonicalize(safe_common_host.join(".git")).unwrap();
+
+    let safe_cfg = tmp.path().join("safe-bare.gitconfig");
+    fs::write(
+        &safe_cfg,
+        format!(
+            "[safe]\n\tdirectory = {}\n\tdirectory = {}\n\tdirectory = {}\n\tdirectory = {}\n",
+            safe_bare.display(),
+            safe_bare_fifo.display(),
+            safe_bare_oversized.display(),
+            safe_common_host.display(),
+        ),
+    )
+    .unwrap();
+    let mut env_safe = clean_env_minimal();
+    env_safe.git_config_global = Some(safe_cfg);
+
+    let opened_bare = open_fail_closed(&safe_bare, &env_safe, &foreign_hooks).unwrap();
+    assert_eq!(opened_bare.git_dir, fs::canonicalize(&safe_bare).unwrap());
+    assert_eq!(opened_bare.work_dir, None);
+
+    let err_fifo = open_fail_closed(&safe_bare_fifo, &env_safe, &foreign_hooks).unwrap_err();
+    assert!(
+        err_fifo.contains("non-regular HEAD"),
+        "safe.directory-allowed bare repo should reject FIFO HEAD as non-regular, got: {err_fifo}"
+    );
+
+    let err_oversized =
+        open_fail_closed(&safe_bare_oversized, &env_safe, &foreign_hooks).unwrap_err();
+    assert!(
+        err_oversized.contains("oversized HEAD"),
+        "safe.directory-allowed bare repo should reject oversized HEAD, got: {err_oversized}"
+    );
+
+    let deny_safe_common_git = |p: &Path| Ok(p != safe_common_git_dir);
+    let err_unallowed_common = open_fail_closed(
+        &admin_safe_common,
+        &env,
+        &OpenHooks {
+            owner_check: Some(&deny_safe_common_git),
+            before_open: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err_unallowed_common.contains("not owned by current user"),
+        "worktree admin dir with unallowed foreign commondir must fail ownership, got: {err_unallowed_common}"
+    );
+    let opened_admin = open_fail_closed(
+        &admin_safe_common,
+        &env_safe,
+        &OpenHooks {
+            owner_check: Some(&deny_safe_common_git),
+            before_open: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        opened_admin.git_dir,
+        fs::canonicalize(&admin_safe_common).unwrap()
+    );
+
+    // 6. Unowned non-repo ancestor directory (with or without a non-repo `HEAD` entry, and
+    //    without `objects`/`refs` or `commondir`) must not trigger false ownership rejections
+    //    or block upward discovery from finding an enclosing owned repository.
+    for variant in ["plain-head", "unreadable-head", "fifo-head"] {
+        let non_repo_parent = outer.join(format!("unowned-non-repo-{variant}"));
+        let child = non_repo_parent.join("child");
+        fs::create_dir_all(&child).unwrap();
+        let head = non_repo_parent.join("HEAD");
+        match variant {
+            "plain-head" => fs::write(&head, "documentation about HEAD\n").unwrap(),
+            "unreadable-head" => {
+                fs::write(&head, "secret\n").unwrap();
+                perms.set_mode(&head, 0o000, 0o600);
+            }
+            "fifo-head" => make_fifo(&head),
+            _ => unreachable!(),
+        }
+        let non_repo_parent_canon = fs::canonicalize(&non_repo_parent).unwrap();
+        let deny_non_repo_parent = |p: &Path| Ok(p != non_repo_parent_canon);
+        let opened = open_fail_closed(
+            &child,
+            &env,
+            &OpenHooks {
+                owner_check: Some(&deny_non_repo_parent),
+                before_open: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            opened.work_dir,
+            Some(fs::canonicalize(&outer).unwrap()),
+            "variant {variant}: unowned non-repo ancestor must not block upward discovery"
+        );
+    }
+}
+
+#[test]
 fn git_config_nosystem_env_parsed_case_insensitively() {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo(&tmp, "DEMO");
