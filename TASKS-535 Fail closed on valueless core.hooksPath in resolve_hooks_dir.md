@@ -1,6 +1,6 @@
 # TASKS-535: Fail closed on valueless core.hooksPath in resolve_hooks_dir
 
-Status: active
+Status: merged
 
 ## Description
 
