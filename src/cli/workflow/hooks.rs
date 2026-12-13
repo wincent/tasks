@@ -9,7 +9,8 @@ use crate::discovery::{DiscoveryEnv, OpenedRepository, expand_config_path};
 use crate::process::{RunResult, format_failure, signal_name};
 
 /// Resolve hooks directory matching Git's `core.hooksPath` (ADR-0008):
-/// an explicitly empty `core.hooksPath` disables hooks; `~` expands via `HOME`.
+/// an explicitly empty `core.hooksPath` disables hooks, a valueless entry fails
+/// closed, and `~` expands via `HOME`.
 pub fn resolve_hooks_dir(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
@@ -31,7 +32,7 @@ pub fn resolve_hooks_dir(
                 Ok(Some(base.join(expanded)))
             }
         }
-        Some(None) => Ok(None),
+        Some(None) => Err("core.hooksPath requires a value".to_string()),
         None => Ok(Some(opened.common_dir.join("hooks"))),
     }
 }
@@ -177,9 +178,10 @@ pub fn run_hook_if_present_streaming(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use tempfile::TempDir;
 
@@ -188,9 +190,7 @@ mod tests {
     use crate::test_common::{skip_if_root, write_executable};
     use crate::test_git::run_git;
 
-    #[test]
-    fn run_hook_if_present_streaming_supports_symlinks_and_enoexec_sh_fallback() {
-        let tmp = TempDir::new().unwrap();
+    fn init_test_repo(tmp: &TempDir) -> (PathBuf, DiscoveryEnv) {
         let repo_dir = tmp.path().join("repo");
         fs::create_dir(&repo_dir).unwrap();
         run_git(&repo_dir, &["init", "-b", "main"]);
@@ -204,6 +204,70 @@ mod tests {
             git_config_global: Some(PathBuf::from("/dev/null")),
             ..Default::default()
         };
+        (repo_dir, env)
+    }
+
+    fn append_config(repo_dir: &Path, snippet: &str) {
+        let mut cfg = OpenOptions::new()
+            .append(true)
+            .open(repo_dir.join(".git/config"))
+            .unwrap();
+        cfg.write_all(snippet.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn resolve_hooks_dir_rejects_valueless_core_hooks_path_in_config() {
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, env) = init_test_repo(&tmp);
+        append_config(&repo_dir, "\n[core]\n\thooksPath\n");
+
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let err = resolve_hooks_dir(&opened, &env).unwrap_err();
+        assert_eq!(err, "core.hooksPath requires a value");
+
+        let hook_err =
+            run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
+                .unwrap_err();
+        assert_eq!(hook_err, "core.hooksPath requires a value");
+    }
+
+    #[test]
+    fn resolve_hooks_dir_rejects_valueless_core_hooks_path_in_git_config_parameters() {
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, mut env) = init_test_repo(&tmp);
+        env.git_config_parameters = Some("'core.hooksPath'".to_string());
+
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let err = resolve_hooks_dir(&opened, &env).unwrap_err();
+        assert_eq!(err, "core.hooksPath requires a value");
+
+        let hook_err =
+            run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
+                .unwrap_err();
+        assert_eq!(hook_err, "core.hooksPath requires a value");
+    }
+
+    #[test]
+    fn resolve_hooks_dir_empty_core_hooks_path_disables_hooks() {
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, env) = init_test_repo(&tmp);
+        let hooks_dir = repo_dir.join(".git/hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        write_executable(&hooks_dir.join("post-merge"), "#!/bin/sh\nexit 1\n");
+        run_git(&repo_dir, &["config", "core.hooksPath", ""]);
+
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        assert_eq!(resolve_hooks_dir(&opened, &env).unwrap(), None);
+        assert!(
+            !run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn run_hook_if_present_streaming_supports_symlinks_and_enoexec_sh_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, env) = init_test_repo(&tmp);
         let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
         let hooks_dir = repo_dir.join(".git/hooks");
         fs::create_dir_all(&hooks_dir).unwrap();
