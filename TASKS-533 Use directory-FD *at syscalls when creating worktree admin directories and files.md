@@ -1,6 +1,6 @@
 # TASKS-533: Use directory-FD *at syscalls when creating worktree admin directories and files
 
-Status: open
+Status: active
 
 ## Description
 
