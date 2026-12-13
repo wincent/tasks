@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs;
 use std::io;
@@ -443,8 +443,26 @@ pub fn describe_changes(changes: &[StatusChange]) -> String {
     parts.join("; ")
 }
 
-fn collect_tracked_dirs(index: &gix::index::State) -> HashSet<PathBuf> {
+fn effective_ignore_case(opened: &OpenedRepository) -> Result<bool, String> {
+    match opened
+        .effective_records
+        .iter()
+        .rev()
+        .find(|rec| rec.key == "core.ignorecase")
+    {
+        Some(rec) => {
+            parse_git_bool(rec.value.as_deref()).map_err(|e| format!("core.ignorecase: {e}"))
+        }
+        None => Ok(false),
+    }
+}
+
+fn collect_tracked_dirs(
+    index: &gix::index::State,
+    ignore_case: bool,
+) -> (HashSet<PathBuf>, HashSet<Vec<u8>>) {
     let mut tracked_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut tracked_dirs_ci: HashSet<Vec<u8>> = HashSet::new();
     for entry in index.entries() {
         let p = entry.path(index);
         if let Ok(rel) = gix::path::from_bstr(p) {
@@ -456,11 +474,14 @@ fn collect_tracked_dirs(index: &gix::index::State) -> HashSet<PathBuf> {
                 if !tracked_dirs.insert(parent.to_path_buf()) {
                     break;
                 }
+                if ignore_case {
+                    tracked_dirs_ci.insert(parent.as_os_str().as_bytes().to_ascii_lowercase());
+                }
                 cur = parent.parent();
             }
         }
     }
-    tracked_dirs
+    (tracked_dirs, tracked_dirs_ci)
 }
 
 /// Fail-closed check that every relevant directory in the worktree is readable
@@ -476,11 +497,12 @@ pub fn check_readable_directories(
         .work_dir
         .as_deref()
         .ok_or_else(|| "inspect worktree directories: bare repository".to_string())?;
+    let ignore_case = effective_ignore_case(opened)?;
     let root_fd = open_dir_checked(workdir, false)?;
-    let tracked_dirs = if include_ignored {
-        HashSet::new()
+    let (tracked_dirs, tracked_dirs_ci) = if include_ignored {
+        (HashSet::new(), HashSet::new())
     } else {
-        collect_tracked_dirs(index)
+        collect_tracked_dirs(index, ignore_case)
     };
     let mut excludes = opened
         .repo
@@ -496,6 +518,7 @@ pub fn check_readable_directories(
     let mut walk = ReadableDirWalk {
         root: workdir,
         tracked_dirs: &tracked_dirs,
+        tracked_dirs_ci: &tracked_dirs_ci,
         excludes: &mut excludes,
         objects: &opened.repo.objects,
         include_ignored,
@@ -504,16 +527,152 @@ pub fn check_readable_directories(
     walk.visit(Path::new(""), &root_fd)
 }
 
+#[derive(Default)]
+struct CaseFoldedPathTrie {
+    is_target: bool,
+    children: HashMap<Vec<u8>, CaseFoldedPathTrie>,
+}
+
+impl CaseFoldedPathTrie {
+    fn insert(&mut self, path: &str) {
+        let mut node = self;
+        for comp in path.split('/') {
+            let key = comp.as_bytes().to_ascii_lowercase();
+            node = node.children.entry(key).or_default();
+        }
+        node.is_target = true;
+    }
+}
+
+fn check_case_folded_child<F: gix::objs::Find>(
+    workdir: &Path,
+    parent_fd: &OwnedFd,
+    c_name: &CStr,
+    child_rel: &Path,
+    child_full: &Path,
+    child_node: &CaseFoldedPathTrie,
+    walk: &mut ReadableDirWalk<'_, F>,
+) -> Result<(), String> {
+    let Some(kind) = sys::fstatat_nofollow(parent_fd, c_name).map_err(|e| {
+        format!(
+            "inspect worktree directories: {}: {e}",
+            child_full.display()
+        )
+    })?
+    else {
+        return Ok(());
+    };
+    if kind != EntryKind::Dir {
+        return Ok(());
+    }
+    if walk.is_excluded(child_rel)? {
+        return Ok(());
+    }
+    let child_fd = openat_dir_checked(parent_fd, c_name, child_full)?;
+    preflight_worktree_dir_rules(&child_fd, child_full)?;
+    walk_case_folded_path_trie(workdir, child_rel, &child_fd, child_node, walk)
+}
+
+fn walk_case_folded_path_trie<F: gix::objs::Find>(
+    workdir: &Path,
+    rel: &Path,
+    dir_fd: &OwnedFd,
+    node: &CaseFoldedPathTrie,
+    walk: &mut ReadableDirWalk<'_, F>,
+) -> Result<(), String> {
+    if node.is_target {
+        return walk.visit(rel, dir_fd);
+    }
+    if node.children.is_empty() {
+        return Ok(());
+    }
+
+    let has_ascii_alpha = node
+        .children
+        .keys()
+        .any(|key| key.iter().any(u8::is_ascii_alphabetic));
+    if !has_ascii_alpha {
+        let mut keys: Vec<&[u8]> = node.children.keys().map(Vec::as_slice).collect();
+        keys.sort_unstable();
+        for key in keys {
+            let child_node = &node.children[key];
+            let name_os = OsStr::from_bytes(key);
+            let child_rel = if rel.as_os_str().is_empty() {
+                PathBuf::from(name_os)
+            } else {
+                rel.join(name_os)
+            };
+            let child_full = workdir.join(&child_rel);
+            let c_name = CString::new(key).map_err(|e| {
+                format!(
+                    "inspect worktree directories: {}: {e}",
+                    child_full.display()
+                )
+            })?;
+            check_case_folded_child(
+                workdir,
+                dir_fd,
+                &c_name,
+                &child_rel,
+                &child_full,
+                child_node,
+                walk,
+            )?;
+        }
+        return Ok(());
+    }
+
+    let full = if rel.as_os_str().is_empty() {
+        workdir.to_path_buf()
+    } else {
+        workdir.join(rel)
+    };
+    let mut names = sys::read_dir_entry_names(dir_fd)
+        .map_err(|e| format!("inspect worktree directories: {}: {e}", full.display()))?;
+    names.sort();
+    for c_name in names {
+        let bytes = c_name.as_bytes();
+        if bytes.eq_ignore_ascii_case(b".git") {
+            continue;
+        }
+        let lower = bytes.to_ascii_lowercase();
+        let Some(child_node) = node.children.get(&lower) else {
+            continue;
+        };
+        let name_os = OsStr::from_bytes(bytes);
+        let child_rel = if rel.as_os_str().is_empty() {
+            PathBuf::from(name_os)
+        } else {
+            rel.join(name_os)
+        };
+        let child_full = workdir.join(&child_rel);
+        check_case_folded_child(
+            workdir,
+            dir_fd,
+            &c_name,
+            &child_rel,
+            &child_full,
+            child_node,
+            walk,
+        )?;
+    }
+
+    Ok(())
+}
+
 /// Fail-closed readability check scoped to `literal_paths`: validates the worktree
 /// root, every existing ancestor directory of each requested literal path, and the
-/// subtree under any requested literal path that is itself a directory. Unrelated
-/// directories outside `literal_paths` are not touched. Ignored untracked directories
-/// are skipped only when `include_ignored` is false and nothing under them is tracked.
+/// subtree under any requested literal path that is itself a directory. When
+/// `ignore_case` is true (matching `core.ignorecase`), ASCII case-variant real
+/// directories are also discovered and preflighted. Unrelated directories outside
+/// `literal_paths` are not touched. Ignored untracked directories are skipped only
+/// when `include_ignored` is false and nothing under them is tracked.
 pub fn check_readable_path_directories(
     opened: &OpenedRepository,
     index: &gix::index::State,
     literal_paths: &[&str],
     include_ignored: bool,
+    ignore_case: bool,
 ) -> Result<(), String> {
     let workdir = opened
         .work_dir
@@ -522,10 +681,10 @@ pub fn check_readable_path_directories(
     let root_fd = open_dir_checked(workdir, false)?;
     preflight_worktree_dir_rules(&root_fd, workdir)?;
 
-    let tracked_dirs = if include_ignored {
-        HashSet::new()
+    let (tracked_dirs, tracked_dirs_ci) = if include_ignored {
+        (HashSet::new(), HashSet::new())
     } else {
-        collect_tracked_dirs(index)
+        collect_tracked_dirs(index, ignore_case)
     };
     let mut excludes = opened
         .repo
@@ -537,20 +696,31 @@ pub fn check_readable_path_directories(
         .map_err(|e| format!("load ignore rules: {e}"))?
         .detach();
 
-    // Reuse the currently open verified ancestor FD chain across consecutive
-    // paths with shared prefixes (bounded by directory depth), and remember
-    // missing/non-directory/ignored prefixes without re-statting them.
-    let mut active_ancestors: Vec<(&str, OwnedFd)> = Vec::new();
-    let mut skipped_dirs: HashSet<PathBuf> = HashSet::new();
     let mut visited_subtrees: HashSet<PathBuf> = HashSet::new();
     let mut walk = ReadableDirWalk {
         root: workdir,
         tracked_dirs: &tracked_dirs,
+        tracked_dirs_ci: &tracked_dirs_ci,
         excludes: &mut excludes,
         objects: &opened.repo.objects,
         include_ignored,
         visited: &mut visited_subtrees,
     };
+
+    if ignore_case {
+        let mut trie = CaseFoldedPathTrie::default();
+        for &p in literal_paths {
+            validate_literal_path(p)?;
+            trie.insert(p);
+        }
+        return walk_case_folded_path_trie(workdir, Path::new(""), &root_fd, &trie, &mut walk);
+    }
+
+    // Reuse the currently open verified ancestor FD chain across consecutive
+    // paths with shared prefixes (bounded by directory depth), and remember
+    // missing/non-directory/ignored prefixes without re-statting them.
+    let mut active_ancestors: Vec<(&str, OwnedFd)> = Vec::new();
+    let mut skipped_dirs: HashSet<PathBuf> = HashSet::new();
 
     'next_path: for &p in literal_paths {
         validate_literal_path(p)?;
@@ -657,6 +827,7 @@ fn openat_dir_checked(
 struct ReadableDirWalk<'a, F> {
     root: &'a Path,
     tracked_dirs: &'a HashSet<PathBuf>,
+    tracked_dirs_ci: &'a HashSet<Vec<u8>>,
     excludes: &'a mut gix::worktree::Stack,
     objects: &'a F,
     include_ignored: bool,
@@ -665,7 +836,13 @@ struct ReadableDirWalk<'a, F> {
 
 impl<F: gix::objs::Find> ReadableDirWalk<'_, F> {
     fn is_excluded(&mut self, rel: &Path) -> Result<bool, String> {
-        if self.include_ignored || self.tracked_dirs.contains(rel) {
+        if self.include_ignored
+            || self.tracked_dirs.contains(rel)
+            || (!self.tracked_dirs_ci.is_empty()
+                && self
+                    .tracked_dirs_ci
+                    .contains(&rel.as_os_str().as_bytes().to_ascii_lowercase()))
+        {
             return Ok(false);
         }
         let bpath = gix::path::os_str_into_bstr(rel.as_os_str())
@@ -1132,11 +1309,15 @@ pub fn status_and_index_audit(
         }
     }
 
+    let ignore_case = effective_ignore_case(opened)?;
+
     // ADR-0008: Fail closed on unreadable worktree directories before status scan
     // (both for full scans and for `literal_paths` prefixes).
     match literal_paths {
         None => check_readable_directories(opened, &index, include_ignored)?,
-        Some(paths) => check_readable_path_directories(opened, &index, paths, include_ignored)?,
+        Some(paths) => {
+            check_readable_path_directories(opened, &index, paths, include_ignored, ignore_case)?
+        }
     }
     if literal_paths.is_some_and(<[&str]>::is_empty) {
         return Ok((Vec::new(), audit));
@@ -1206,17 +1387,6 @@ pub fn status_and_index_audit(
             parse_git_bool(rec.value.as_deref()).map_err(|e| format!("core.symlinks: {e}"))?
         }
         None => true,
-    };
-    let ignore_case = match opened
-        .effective_records
-        .iter()
-        .rev()
-        .find(|rec| rec.key == "core.ignorecase")
-    {
-        Some(rec) => {
-            parse_git_bool(rec.value.as_deref()).map_err(|e| format!("core.ignorecase: {e}"))?
-        }
-        None => false,
     };
 
     // Detect unreadable tracked regular files (and tracked symlinks materialized
@@ -2009,10 +2179,12 @@ mod tests {
         symlink(&trap_root, &real_root).unwrap();
 
         let tracked_dirs = HashSet::new();
+        let tracked_dirs_ci = HashSet::new();
         let mut visited = HashSet::new();
         let mut walk = ReadableDirWalk {
             root: &real_root,
             tracked_dirs: &tracked_dirs,
+            tracked_dirs_ci: &tracked_dirs_ci,
             excludes: &mut excludes,
             objects: &opened.repo.objects,
             include_ignored: true,
@@ -2442,5 +2614,24 @@ mod tests {
                 BString::from(":(top,exclude,literal)extra"),
             ]
         );
+    }
+
+    #[test]
+    fn case_folded_path_trie_merges_ascii_case_variants_and_targets() {
+        let mut trie = CaseFoldedPathTrie::default();
+        trie.insert("Archive/0000-0999/TASKS-1.md");
+        trie.insert("archive/0000-0999/tasks-2.md");
+        trie.insert("ARCHIVE/0000-0999");
+
+        assert!(!trie.is_target);
+        assert_eq!(trie.children.len(), 1);
+        let archive = trie.children.get(b"archive".as_slice()).unwrap();
+        assert!(!archive.is_target);
+        assert_eq!(archive.children.len(), 1);
+        let bucket = archive.children.get(b"0000-0999".as_slice()).unwrap();
+        assert!(bucket.is_target);
+        assert_eq!(bucket.children.len(), 2);
+        assert!(bucket.children[b"tasks-1.md".as_slice()].is_target);
+        assert!(bucket.children[b"tasks-2.md".as_slice()].is_target);
     }
 }
