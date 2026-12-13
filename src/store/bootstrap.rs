@@ -267,6 +267,22 @@ impl<'a> TaskStore<'a> {
                         &worktree_path,
                         &worktrees,
                     )?;
+                    let wt_admin = opened.common_dir.join("worktrees").join("tasks");
+                    match fs::symlink_metadata(&wt_admin) {
+                        Ok(_) => {
+                            return Err(format!(
+                                "worktree registration already exists: {}",
+                                wt_admin.display()
+                            ));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(format!(
+                                "inspect worktree registration {}: {e}",
+                                wt_admin.display()
+                            ));
+                        }
+                    }
                 }
                 Err(e) => {
                     return Err(format!(
@@ -1029,5 +1045,68 @@ mod tests {
                 .unwrap()
                 .contains("/tasks/")
         );
+    }
+
+    #[test]
+    fn init_rejects_preexisting_worktrees_tasks_admin_registration_before_creating_branch() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        fs::write(repo_dir.join("README.md"), b"hello\n").unwrap();
+        run_git(&repo_dir, &["add", "README.md"]);
+        run_git(&repo_dir, &["commit", "-m", "initial"]);
+
+        // Create a valid unrelated linked worktree whose basename is `tasks`,
+        // occupying `<common_dir>/worktrees/tasks` while `<repo>/tasks` is absent.
+        let unrelated_parent = tmp.path().join("other");
+        fs::create_dir(&unrelated_parent).unwrap();
+        let unrelated_wt = unrelated_parent.join("tasks");
+        run_git(
+            &repo_dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "other",
+                unrelated_wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+
+        let env = test_env(tmp.path());
+        let sig_env = test_sig_env();
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let worktree_path = TaskStore::location(&opened);
+        let wt_admin = opened.common_dir.join("worktrees").join("tasks");
+        assert!(!worktree_path.exists());
+        assert!(wt_admin.is_dir());
+
+        let err = TaskStore::init(&opened, &env, "ADM", None, &sig_env, true)
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            format!(
+                "worktree registration already exists: {}",
+                wt_admin.display()
+            )
+        );
+        assert!(
+            reference_exact(&opened, BRANCH).is_err(),
+            "refs/heads/tasks must not be created when worktrees/tasks admin dir already exists"
+        );
+        assert!(!worktree_path.exists());
+        assert!(unrelated_wt.join("README.md").is_file());
+
+        // Removing the unrelated worktree frees the registration so init succeeds.
+        run_git(
+            &repo_dir,
+            &["worktree", "remove", unrelated_wt.to_str().unwrap()],
+        );
+        let opened_clean = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::init(&opened_clean, &env, "ADM", None, &sig_env, true).unwrap();
+        assert!(store.checked_out);
+        assert!(worktree_path.join(".tasks.yml").is_file());
     }
 }
