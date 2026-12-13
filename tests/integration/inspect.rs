@@ -888,8 +888,9 @@ fn status_and_readable_dir_checks_reject_fifo_and_oversized_worktree_rules() {
                 walk_err.contains("non-regular") && walk_err.contains(rule_name),
                 "got: {walk_err}"
             );
-            let path_err = check_readable_path_directories(&opened, &index, &[scoped_path], false)
-                .unwrap_err();
+            let path_err =
+                check_readable_path_directories(&opened, &index, &[scoped_path], false, false)
+                    .unwrap_err();
             assert!(
                 path_err.contains("non-regular") && path_err.contains(rule_name),
                 "got: {path_err}"
@@ -1402,4 +1403,232 @@ fn status_and_index_audit_broad_pathspec_threshold_preserves_scoping_and_handles
     ] {
         perms.restore_now(path);
     }
+}
+
+#[test]
+fn status_and_path_dir_checks_preflight_case_variant_ancestors_under_ignorecase() {
+    let tmp = TempDir::new().unwrap();
+    let mut perms = PermissionsGuard::new();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo, false);
+    run_git(&repo, &["config", "core.ignorecase", "true"]);
+    commit_files(&repo, &[("README.md", "base\n")], "init");
+
+    // Untracked differently-cased ancestor directories on disk (`Archive/Sub`)
+    // when literal_paths asks for `archive/sub/TASKS-1.md`.
+    let archive_dir = repo.join("Archive");
+    let sub_dir = archive_dir.join("Sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::write(sub_dir.join("TASKS-1.md"), "# Task 1\n").unwrap();
+
+    // Unrelated directory containing both a FIFO `.gitignore` and an unreadable
+    // subdirectory must remain untouched throughout scoped checks.
+    let storage_locked = repo.join("Storage/locked");
+    fs::create_dir_all(&storage_locked).unwrap();
+    make_fifo(&repo.join("Storage/.gitignore"));
+    if !skip_if_root(
+        "unrelated Storage/locked setup in status_and_path_dir_checks_preflight_case_variant_ancestors_under_ignorecase",
+    ) {
+        perms.set_mode(&storage_locked, 0o000, 0o755);
+    }
+
+    let opened = open_default(&repo);
+    let index = opened.repo.open_index().unwrap();
+
+    let mut broad_owned: Vec<String> = (1..=35).map(|i| format!("TASKS-{i:03}.md")).collect();
+    broad_owned.push("archive/sub/TASKS-1.md".to_string());
+    let broad_refs: Vec<&str> = broad_owned.iter().map(String::as_str).collect();
+
+    // 1. FIFO and oversized `.gitignore` / `.gitattributes` in differently-cased
+    //    ancestor directories (`Archive/` and `Archive/Sub/`) must fail closed
+    //    immediately without blocking for both small and broad (>32) literal_paths.
+    for target_dir in [&archive_dir, &sub_dir] {
+        for rule_name in [".gitignore", ".gitattributes"] {
+            let rule_path = target_dir.join(rule_name);
+
+            make_fifo(&rule_path);
+            for include_ignored in [false, true] {
+                let path_err = check_readable_path_directories(
+                    &opened,
+                    &index,
+                    &["archive/sub/TASKS-1.md"],
+                    include_ignored,
+                    true,
+                )
+                .unwrap_err();
+                assert!(
+                    path_err.contains("non-regular")
+                        && path_err.contains(rule_name)
+                        && path_err.contains("Archive"),
+                    "expected non-regular error naming Archive/{rule_name}, got: {path_err}"
+                );
+
+                let scoped_err = status_and_index_audit(
+                    &opened,
+                    include_ignored,
+                    Some(&["archive/sub/TASKS-1.md"]),
+                )
+                .unwrap_err();
+                assert!(
+                    scoped_err.contains("non-regular")
+                        && scoped_err.contains(rule_name)
+                        && scoped_err.contains("Archive"),
+                    "expected scoped status error naming Archive/{rule_name}, got: {scoped_err}"
+                );
+            }
+            let broad_err = status_and_index_audit(&opened, false, Some(&broad_refs)).unwrap_err();
+            assert!(
+                broad_err.contains("non-regular")
+                    && broad_err.contains(rule_name)
+                    && broad_err.contains("Archive"),
+                "expected broad status error naming Archive/{rule_name}, got: {broad_err}"
+            );
+            fs::remove_file(&rule_path).unwrap();
+
+            fs::File::create(&rule_path)
+                .unwrap()
+                .set_len(MAX_CONFIG_BYTES + 1)
+                .unwrap();
+            let path_big = check_readable_path_directories(
+                &opened,
+                &index,
+                &["archive/sub/TASKS-1.md"],
+                false,
+                true,
+            )
+            .unwrap_err();
+            assert!(
+                path_big.contains("oversized")
+                    && path_big.contains(rule_name)
+                    && path_big.contains("Archive"),
+                "expected oversized error naming Archive/{rule_name}, got: {path_big}"
+            );
+            let scoped_big =
+                status_and_index_audit(&opened, false, Some(&["archive/sub/TASKS-1.md"]))
+                    .unwrap_err();
+            assert!(
+                scoped_big.contains("oversized")
+                    && scoped_big.contains(rule_name)
+                    && scoped_big.contains("Archive"),
+                "expected scoped oversized error naming Archive/{rule_name}, got: {scoped_big}"
+            );
+            let broad_big = status_and_index_audit(&opened, false, Some(&broad_refs)).unwrap_err();
+            assert!(
+                broad_big.contains("oversized")
+                    && broad_big.contains(rule_name)
+                    && broad_big.contains("Archive"),
+                "expected broad oversized error naming Archive/{rule_name}, got: {broad_big}"
+            );
+            fs::remove_file(&rule_path).unwrap();
+        }
+    }
+
+    // 2. Unreadable and non-traversable differently-cased subdirectories must
+    //    fail closed for both descendant requests (`archive/sub/TASKS-1.md`) and
+    //    target directory walks (`archive` and `archive/sub`).
+    if !skip_if_root(
+        "unreadable Archive/Sub check in status_and_path_dir_checks_preflight_case_variant_ancestors_under_ignorecase",
+    ) {
+        for mode in [0o000, 0o444] {
+            perms.set_mode(&sub_dir, mode, 0o755);
+            for paths in [
+                &["archive/sub/TASKS-1.md"][..],
+                &["archive/sub"][..],
+                &["archive"][..],
+                &broad_refs[..],
+            ] {
+                let path_err = check_readable_path_directories(&opened, &index, paths, false, true)
+                    .unwrap_err();
+                assert!(
+                    path_err.contains("inspect worktree directories")
+                        && path_err.contains("Archive"),
+                    "expected fail-closed dir error for {paths:?} (mode {mode:o}), got: {path_err}"
+                );
+                let status_err = status_and_index_audit(&opened, false, Some(paths)).unwrap_err();
+                assert!(
+                    status_err.contains("inspect worktree directories")
+                        && status_err.contains("Archive"),
+                    "expected fail-closed status error for {paths:?} (mode {mode:o}), got: {status_err}"
+                );
+            }
+            perms.restore_now(&sub_dir);
+        }
+    }
+
+    // 3. Clean scoped status succeeds while unrelated `Storage/` traps remain in place.
+    status_and_index_audit(&opened, false, Some(&["archive/sub/TASKS-1.md"]))
+        .expect("clean scoped check should ignore unrelated Storage/ traps");
+    status_and_index_audit(&opened, false, Some(&broad_refs))
+        .expect("clean broad scoped check should ignore unrelated Storage/ traps");
+
+    // 4. Non-ASCII-letter intermediate directories (exact-stat fast path inside
+    //    the case-folded walk) and symlinked case-variant ancestors.
+    let numeric_sub = archive_dir.join("0000-0999/Sub");
+    fs::create_dir_all(&numeric_sub).unwrap();
+    let numeric_fifo = archive_dir.join("0000-0999/.gitignore");
+    make_fifo(&numeric_fifo);
+    let numeric_err =
+        status_and_index_audit(&opened, false, Some(&["archive/0000-0999/sub/TASKS-2.md"]))
+            .unwrap_err();
+    assert!(
+        numeric_err.contains("non-regular")
+            && numeric_err.contains(".gitignore")
+            && numeric_err.contains("0000-0999"),
+        "expected FIFO error under numeric intermediate dir, got: {numeric_err}"
+    );
+    fs::remove_file(&numeric_fifo).unwrap();
+
+    let outside_locked = tmp.path().join("outside-locked");
+    fs::create_dir(&outside_locked).unwrap();
+    if !skip_if_root(
+        "symlink target setup in status_and_path_dir_checks_preflight_case_variant_ancestors_under_ignorecase",
+    ) {
+        perms.set_mode(&outside_locked, 0o000, 0o755);
+    }
+    let sym_archive = repo.join("SymArchive");
+    symlink(&outside_locked, &sym_archive).unwrap();
+    status_and_index_audit(&opened, true, Some(&["symarchive/TASKS-1.md"]))
+        .expect("symlinked case-variant ancestor must not be followed");
+    fs::remove_file(&sym_archive).unwrap();
+    perms.restore_now(&outside_locked);
+
+    // 5. Case-sensitive filesystem checks:
+    //    - `ignore_case = false` preserves exact-case skipping of `Archive/`.
+    //    - Coexisting exact-case `archive/` (or regular file `archive`) alongside
+    //      differently-cased `Archive/` still preflights `Archive/` under
+    //      `core.ignorecase = true`.
+    let is_case_sensitive = fs::symlink_metadata(repo.join("archive")).is_err();
+    if is_case_sensitive {
+        let archive_fifo = archive_dir.join(".gitignore");
+        make_fifo(&archive_fifo);
+        check_readable_path_directories(&opened, &index, &["archive/sub/TASKS-1.md"], false, false)
+            .expect("ignore_case = false must not probe differently-cased Archive/");
+
+        // Coexisting clean exact-case directory `archive/sub` alongside `Archive/.gitignore` FIFO.
+        fs::create_dir_all(repo.join("archive/sub")).unwrap();
+        let coexisting_dir_err =
+            status_and_index_audit(&opened, false, Some(&["archive/sub/TASKS-1.md"])).unwrap_err();
+        assert!(
+            coexisting_dir_err.contains("non-regular")
+                && coexisting_dir_err.contains(".gitignore")
+                && coexisting_dir_err.contains("Archive"),
+            "expected coexisting Archive/.gitignore FIFO to fail closed, got: {coexisting_dir_err}"
+        );
+        fs::remove_dir_all(repo.join("archive")).unwrap();
+
+        // Coexisting exact-case regular file `archive` alongside `Archive/.gitignore` FIFO.
+        fs::write(repo.join("archive"), "not a dir\n").unwrap();
+        let coexisting_file_err =
+            status_and_index_audit(&opened, false, Some(&["archive/sub/TASKS-1.md"])).unwrap_err();
+        assert!(
+            coexisting_file_err.contains("non-regular")
+                && coexisting_file_err.contains(".gitignore")
+                && coexisting_file_err.contains("Archive"),
+            "expected Archive/.gitignore FIFO alongside file `archive` to fail closed, got: {coexisting_file_err}"
+        );
+        fs::remove_file(repo.join("archive")).unwrap();
+        fs::remove_file(&archive_fifo).unwrap();
+    }
+
+    perms.restore_now(&storage_locked);
 }
