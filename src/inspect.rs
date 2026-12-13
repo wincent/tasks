@@ -23,7 +23,7 @@ use crate::safe_fs::{
     FileIdentity, SafeFsError, open_regular_file, preflight_worktree_dir_rules,
     preflight_worktree_path_ancestors,
 };
-use crate::sys::{self, EntryKind};
+use crate::sys::{self, EntryKind, EntryStat};
 use crate::transactions::validate_index_format_file;
 use crate::worktrees::{configured_external_filters, list_worktrees};
 
@@ -1976,6 +1976,132 @@ pub fn remove_worktree_with_cwd(
     )
 }
 
+struct OpenedWorktreeAdminDir {
+    worktrees_fd: OwnedFd,
+    c_name: CString,
+    dir_fd: OwnedFd,
+    stat: EntryStat,
+}
+
+fn open_unlocked_worktree_admin_dir(
+    common_dir: &Path,
+    name: &str,
+) -> Result<OpenedWorktreeAdminDir, String> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err("worktree admin directory name is invalid".to_string());
+    }
+    let c_name = CString::new(name.as_bytes())
+        .map_err(|_| "worktree admin directory name contains NUL".to_string())?;
+    let common_fd = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(common_dir)
+        .map_err(|e| format!("inspect worktree admin directory: {e}"))?;
+    let worktrees_fd = sys::openat_dir_nofollow(&common_fd, c"worktrees").map_err(|e| {
+        if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+            "worktrees admin directory is not a real directory".to_string()
+        } else {
+            format!("inspect worktrees admin directory: {e}")
+        }
+    })?;
+    let dir_fd = sys::openat_dir_nofollow(&worktrees_fd, &c_name).map_err(|e| {
+        if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+            "worktree admin directory is not a real directory".to_string()
+        } else {
+            format!("inspect worktree admin directory: {e}")
+        }
+    })?;
+    match sys::fstatat_nofollow(&dir_fd, c"locked") {
+        Ok(Some(_)) => return Err("worktree became locked".to_string()),
+        Ok(None) => {}
+        Err(e) => return Err(format!("inspect worktree lock file: {e}")),
+    }
+    let stat = match sys::fstatat_stat_nofollow(&dir_fd, c".") {
+        Ok(Some(stat)) if stat.kind == EntryKind::Dir => stat,
+        Ok(_) => return Err("worktree admin directory is not a real directory".to_string()),
+        Err(e) => return Err(format!("inspect worktree admin directory: {e}")),
+    };
+    Ok(OpenedWorktreeAdminDir {
+        worktrees_fd,
+        c_name,
+        dir_fd,
+        stat,
+    })
+}
+
+fn remove_dir_all_at(
+    parent_fd: &impl AsFd,
+    root_name: &CStr,
+    root_fd: OwnedFd,
+    root_stat: EntryStat,
+) -> io::Result<()> {
+    struct Frame {
+        dir_fd: OwnedFd,
+        name_in_parent: CString,
+        pending: std::vec::IntoIter<CString>,
+    }
+
+    let root_names = sys::read_dir_entry_names(&root_fd)?;
+    let mut stack = vec![Frame {
+        dir_fd: root_fd,
+        name_in_parent: root_name.to_owned(),
+        pending: root_names.into_iter(),
+    }];
+
+    while let Some(top) = stack.last_mut() {
+        let Some(c_name) = top.pending.next() else {
+            let finished = stack.pop().unwrap();
+            drop(finished.dir_fd);
+            if stack.is_empty() {
+                match sys::fstatat_stat_nofollow(parent_fd, &finished.name_in_parent)? {
+                    None => return Ok(()),
+                    Some(cur) if cur == root_stat => {}
+                    Some(_) => {
+                        return Err(io::Error::other(
+                            "worktree admin directory identity changed",
+                        ));
+                    }
+                }
+            }
+            let parent = stack
+                .last()
+                .map(|f| f.dir_fd.as_fd())
+                .unwrap_or_else(|| parent_fd.as_fd());
+            match sys::unlinkat(&parent, &finished.name_in_parent, true) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+            continue;
+        };
+
+        let Some(kind) = sys::fstatat_nofollow(&top.dir_fd, &c_name)? else {
+            continue;
+        };
+        if kind == EntryKind::Dir {
+            let child_fd = match sys::openat_dir_nofollow(&top.dir_fd, &c_name) {
+                Ok(fd) => fd,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            let child_names = sys::read_dir_entry_names(&child_fd)?;
+            stack.push(Frame {
+                dir_fd: child_fd,
+                name_in_parent: c_name,
+                pending: child_names.into_iter(),
+            });
+        } else {
+            match sys::unlinkat(&top.dir_fd, &c_name, false) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn remove_worktree_with_cwd_and_config(
     opened: &OpenedRepository,
@@ -2021,11 +2147,18 @@ fn remove_worktree_with_cwd_and_config(
         }
     }
 
-    let dir_meta = fs::symlink_metadata(&expected.work_dir).map_err(|e| e.to_string())?;
+    let exp_meta = fs::symlink_metadata(&expected.work_dir).map_err(|e| e.to_string())?;
+    if !exp_meta.is_dir() || exp_meta.file_type().is_symlink() {
+        return Err("worktree path is not a real directory".to_string());
+    }
+    let dir_meta = fs::symlink_metadata(&want_path).map_err(|e| e.to_string())?;
     if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
         return Err("worktree path is not a real directory".to_string());
     }
     let dir_id = FileIdentity::from_metadata(&dir_meta);
+    if FileIdentity::from_metadata(&exp_meta) != dir_id {
+        return Err("worktree directory identity changed".to_string());
+    }
 
     verify_worktree_removable_inner(
         opened,
@@ -2040,19 +2173,23 @@ fn remove_worktree_with_cwd_and_config(
         config_override,
     )?;
 
-    let recheck_meta = fs::symlink_metadata(&expected.work_dir).map_err(|e| e.to_string())?;
-    if FileIdentity::from_metadata(&recheck_meta) != dir_id {
+    let recheck_meta = fs::symlink_metadata(&want_path).map_err(|e| e.to_string())?;
+    if !recheck_meta.is_dir()
+        || recheck_meta.file_type().is_symlink()
+        || FileIdentity::from_metadata(&recheck_meta) != dir_id
+    {
         return Err("worktree directory identity changed".to_string());
     }
 
-    let wt_admin = opened.common_dir.join("worktrees").join(name);
-    if fs::symlink_metadata(wt_admin.join("locked")).is_ok() {
-        return Err("worktree became locked".to_string());
-    }
-    let _ = lexically_clean(&wt_admin);
-    fs::remove_dir_all(&expected.work_dir)
-        .map_err(|e| format!("remove worktree directory: {e}"))?;
-    fs::remove_dir_all(&wt_admin).map_err(|e| format!("remove worktree admin directory: {e}"))?;
+    let wt_admin = open_unlocked_worktree_admin_dir(&opened.common_dir, name)?;
+    fs::remove_dir_all(&want_path).map_err(|e| format!("remove worktree directory: {e}"))?;
+    remove_dir_all_at(
+        &wt_admin.worktrees_fd,
+        &wt_admin.c_name,
+        wt_admin.dir_fd,
+        wt_admin.stat,
+    )
+    .map_err(|e| format!("remove worktree admin directory: {e}"))?;
     Ok(())
 }
 
@@ -2614,6 +2751,207 @@ mod tests {
                 BString::from(":(top,exclude,literal)extra"),
             ]
         );
+    }
+
+    #[test]
+    fn open_unlocked_worktree_admin_dir_rejects_symlinks_non_dirs_locks_and_bad_names() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let common_dir = tmp.path().join("common");
+        let worktrees_dir = common_dir.join("worktrees");
+        let admin_dir = worktrees_dir.join("wt-1");
+        fs::create_dir_all(&admin_dir).unwrap();
+
+        // 1. Valid real directory without `locked` succeeds.
+        assert!(open_unlocked_worktree_admin_dir(&common_dir, "wt-1").is_ok());
+
+        // 2. Invalid admin directory names fail closed.
+        for bad in ["", ".", "..", "a/b", "wt\0bad"] {
+            let err = open_unlocked_worktree_admin_dir(&common_dir, bad)
+                .err()
+                .expect("invalid name must fail");
+            assert!(
+                err.contains("worktree admin directory name"),
+                "expected invalid name error for {bad:?}, got: {err}"
+            );
+        }
+
+        // 3. `locked` entry (regular file or dangling symlink) fails closed.
+        let lock_file = admin_dir.join("locked");
+        fs::write(&lock_file, "busy\n").unwrap();
+        assert_eq!(
+            open_unlocked_worktree_admin_dir(&common_dir, "wt-1").err(),
+            Some("worktree became locked".to_string())
+        );
+        fs::remove_file(&lock_file).unwrap();
+        symlink(tmp.path().join("missing-lock-target"), &lock_file).unwrap();
+        assert_eq!(
+            open_unlocked_worktree_admin_dir(&common_dir, "wt-1").err(),
+            Some("worktree became locked".to_string())
+        );
+        fs::remove_file(&lock_file).unwrap();
+
+        // 4. Non-traversable or unreadable admin dir fails closed (does not treat EACCES on
+        //    `locked` as unlocked).
+        if !crate::test_common::skip_if_root(
+            "permission checks in open_unlocked_worktree_admin_dir_rejects_symlinks_non_dirs_locks_and_bad_names",
+        ) {
+            let mut perms = crate::test_common::PermissionsGuard::new();
+            for mode in [0o000, 0o444, 0o111] {
+                perms.set_mode(&admin_dir, mode, 0o755);
+                let err = open_unlocked_worktree_admin_dir(&common_dir, "wt-1")
+                    .err()
+                    .expect("unreadable/non-traversable admin dir must fail");
+                perms.restore_now(&admin_dir);
+                assert!(
+                    err.contains("inspect worktree"),
+                    "expected inspect error for mode {mode:o}, got: {err}"
+                );
+            }
+        }
+
+        // 5. Symlinked (live and dangling), regular-file, FIFO, and missing `<commondir>/worktrees/<name>`.
+        let outside_admin = tmp.path().join("outside-admin");
+        fs::create_dir(&outside_admin).unwrap();
+        fs::remove_dir(&admin_dir).unwrap();
+        assert!(open_unlocked_worktree_admin_dir(&common_dir, "wt-1").is_err());
+
+        symlink(&outside_admin, &admin_dir).unwrap();
+        assert_eq!(
+            open_unlocked_worktree_admin_dir(&common_dir, "wt-1").err(),
+            Some("worktree admin directory is not a real directory".to_string())
+        );
+        fs::remove_file(&admin_dir).unwrap();
+
+        symlink(tmp.path().join("dangling-admin"), &admin_dir).unwrap();
+        assert_eq!(
+            open_unlocked_worktree_admin_dir(&common_dir, "wt-1").err(),
+            Some("worktree admin directory is not a real directory".to_string())
+        );
+        fs::remove_file(&admin_dir).unwrap();
+
+        fs::write(&admin_dir, "not a dir\n").unwrap();
+        assert_eq!(
+            open_unlocked_worktree_admin_dir(&common_dir, "wt-1").err(),
+            Some("worktree admin directory is not a real directory".to_string())
+        );
+        fs::remove_file(&admin_dir).unwrap();
+
+        crate::test_common::make_fifo(&admin_dir);
+        assert_eq!(
+            open_unlocked_worktree_admin_dir(&common_dir, "wt-1").err(),
+            Some("worktree admin directory is not a real directory".to_string())
+        );
+        fs::remove_file(&admin_dir).unwrap();
+
+        // 6. Symlinked (live and dangling), regular-file, FIFO, and missing `<commondir>/worktrees`.
+        let outside_worktrees = tmp.path().join("outside-worktrees");
+        fs::create_dir_all(outside_worktrees.join("wt-1")).unwrap();
+        fs::remove_dir(&worktrees_dir).unwrap();
+        assert!(open_unlocked_worktree_admin_dir(&common_dir, "wt-1").is_err());
+
+        symlink(&outside_worktrees, &worktrees_dir).unwrap();
+        assert_eq!(
+            open_unlocked_worktree_admin_dir(&common_dir, "wt-1").err(),
+            Some("worktrees admin directory is not a real directory".to_string())
+        );
+        fs::remove_file(&worktrees_dir).unwrap();
+
+        symlink(tmp.path().join("dangling-worktrees"), &worktrees_dir).unwrap();
+        assert_eq!(
+            open_unlocked_worktree_admin_dir(&common_dir, "wt-1").err(),
+            Some("worktrees admin directory is not a real directory".to_string())
+        );
+        fs::remove_file(&worktrees_dir).unwrap();
+
+        fs::write(&worktrees_dir, "not a dir\n").unwrap();
+        assert_eq!(
+            open_unlocked_worktree_admin_dir(&common_dir, "wt-1").err(),
+            Some("worktrees admin directory is not a real directory".to_string())
+        );
+        fs::remove_file(&worktrees_dir).unwrap();
+
+        crate::test_common::make_fifo(&worktrees_dir);
+        assert_eq!(
+            open_unlocked_worktree_admin_dir(&common_dir, "wt-1").err(),
+            Some("worktrees admin directory is not a real directory".to_string())
+        );
+        fs::remove_file(&worktrees_dir).unwrap();
+    }
+
+    #[test]
+    fn remove_dir_all_at_stays_anchored_to_opened_fds_and_preserves_symlink_targets() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let common_dir = tmp.path().join("common");
+        let worktrees_dir = common_dir.join("worktrees");
+        let admin_dir = worktrees_dir.join("wt-1");
+        fs::create_dir_all(admin_dir.join("logs/refs/heads")).unwrap();
+        fs::write(admin_dir.join("HEAD"), "ref: refs/heads/wt-1\n").unwrap();
+        fs::write(admin_dir.join("logs/refs/heads/wt-1"), "log\n").unwrap();
+        crate::test_common::make_fifo(&admin_dir.join("pipe.fifo"));
+
+        let outside_dir = tmp.path().join("outside-dir");
+        fs::create_dir(&outside_dir).unwrap();
+        fs::write(outside_dir.join("keep.txt"), "precious\n").unwrap();
+        symlink(&outside_dir, admin_dir.join("link-to-outside")).unwrap();
+        symlink(
+            tmp.path().join("missing-target"),
+            admin_dir.join("dangling-link"),
+        )
+        .unwrap();
+
+        let trap_worktrees = tmp.path().join("trap-worktrees");
+        fs::create_dir_all(trap_worktrees.join("wt-1")).unwrap();
+        fs::write(trap_worktrees.join("wt-1/sentinel.txt"), "do-not-delete\n").unwrap();
+
+        // Open verified FDs, then swap `<commondir>/worktrees` to a symlink pointing
+        // at `trap_worktrees`.
+        let opened_admin = open_unlocked_worktree_admin_dir(&common_dir, "wt-1").unwrap();
+        let moved_worktrees = tmp.path().join("moved-worktrees");
+        fs::rename(&worktrees_dir, &moved_worktrees).unwrap();
+        symlink(&trap_worktrees, &worktrees_dir).unwrap();
+
+        remove_dir_all_at(
+            &opened_admin.worktrees_fd,
+            &opened_admin.c_name,
+            opened_admin.dir_fd,
+            opened_admin.stat,
+        )
+        .expect("FD-anchored removal must remove original admin dir");
+
+        assert!(!moved_worktrees.join("wt-1").exists());
+        assert!(outside_dir.join("keep.txt").exists());
+        assert!(trap_worktrees.join("wt-1/sentinel.txt").exists());
+
+        // If the entry under `worktrees_fd` is replaced with a different empty
+        // directory before removal completes, the identity check must refuse to
+        // remove the replacement directory.
+        let wt2_dir = moved_worktrees.join("wt-2");
+        fs::create_dir(&wt2_dir).unwrap();
+        let opened_wt2 = open_unlocked_worktree_admin_dir(
+            &{
+                let c2 = tmp.path().join("common2");
+                fs::create_dir(&c2).unwrap();
+                fs::rename(&moved_worktrees, c2.join("worktrees")).unwrap();
+                c2
+            },
+            "wt-2",
+        )
+        .unwrap();
+        let c2_worktrees = tmp.path().join("common2/worktrees");
+        fs::rename(c2_worktrees.join("wt-2"), tmp.path().join("moved-wt-2")).unwrap();
+        fs::create_dir(c2_worktrees.join("wt-2")).unwrap();
+        let err = remove_dir_all_at(
+            &opened_wt2.worktrees_fd,
+            &opened_wt2.c_name,
+            opened_wt2.dir_fd,
+            opened_wt2.stat,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("identity changed"),
+            "expected identity changed error, got: {err}"
+        );
+        assert!(c2_worktrees.join("wt-2").exists());
     }
 
     #[test]

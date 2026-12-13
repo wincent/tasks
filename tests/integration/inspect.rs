@@ -1632,3 +1632,184 @@ fn status_and_path_dir_checks_preflight_case_variant_ancestors_under_ignorecase(
 
     perms.restore_now(&storage_locked);
 }
+
+#[test]
+fn remove_worktree_rejects_symlinked_commondir_worktrees_and_admin_dir() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    commit_files(&repo_dir, &[("README.md", "hello\n")], "initial");
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+    // 1. Symlinked worktree admin directory `<commondir>/worktrees/<name>` must
+    //    fail closed and leave both the worktree and the external target intact.
+    let wt_admin_sym = tmp.path().join("wt-admin-sym");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-admin-sym",
+            wt_admin_sym.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let wt_opened = open_fail_closed(&wt_admin_sym, &env, &OpenHooks::default()).unwrap();
+    let wt_head = read_head(&wt_opened).unwrap();
+    let wt_expected = ExpectedWorktreePaths {
+        git_dir: wt_opened.git_dir.clone(),
+        common_dir: wt_opened.common_dir.clone(),
+        work_dir: wt_admin_sym.clone(),
+    };
+
+    let admin_path = opened.common_dir.join("worktrees/wt-admin-sym");
+    let outside_admin = tmp.path().join("outside-admin");
+    fs::rename(&admin_path, &outside_admin).unwrap();
+    fs::write(outside_admin.join("sentinel.txt"), "keep-admin\n").unwrap();
+    symlink(&outside_admin, &admin_path).unwrap();
+
+    let err = remove_worktree_with_cwd(
+        &opened,
+        &env,
+        "wt-admin-sym",
+        &wt_expected,
+        &wt_head,
+        true,
+        Some(&repo_dir),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("invalid") || err.contains("not a real directory"),
+        "expected symlinked worktree admin directory rejection, got: {err}"
+    );
+    assert!(wt_admin_sym.join("README.md").exists());
+    assert!(outside_admin.join("sentinel.txt").exists());
+    assert!(
+        fs::symlink_metadata(&admin_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // Restore the real admin directory so we can test symlinked `<commondir>/worktrees`.
+    fs::remove_file(&admin_path).unwrap();
+    fs::remove_file(outside_admin.join("sentinel.txt")).unwrap();
+    fs::rename(&outside_admin, &admin_path).unwrap();
+
+    // 2. Symlinked `<commondir>/worktrees` directory must fail closed and leave
+    //    both the worktree and the external worktrees target intact.
+    let worktrees_path = opened.common_dir.join("worktrees");
+    let outside_worktrees = tmp.path().join("outside-worktrees");
+    fs::rename(&worktrees_path, &outside_worktrees).unwrap();
+    fs::write(outside_worktrees.join("sentinel.txt"), "keep-worktrees\n").unwrap();
+    symlink(&outside_worktrees, &worktrees_path).unwrap();
+
+    let err = remove_worktree_with_cwd(
+        &opened,
+        &env,
+        "wt-admin-sym",
+        &wt_expected,
+        &wt_head,
+        true,
+        Some(&repo_dir),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("not a real directory"),
+        "expected symlinked <commondir>/worktrees rejection, got: {err}"
+    );
+    assert!(wt_admin_sym.join("README.md").exists());
+    assert!(outside_worktrees.join("sentinel.txt").exists());
+    assert!(
+        fs::symlink_metadata(&worktrees_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // Restore real `<commondir>/worktrees` and verify canonicalized removal works
+    // through a symlinked ancestor while rejecting a leaf symlink at `expected.work_dir`.
+    fs::remove_file(&worktrees_path).unwrap();
+    fs::remove_file(outside_worktrees.join("sentinel.txt")).unwrap();
+    fs::rename(&outside_worktrees, &worktrees_path).unwrap();
+
+    let real_parent = tmp.path().join("real-parent");
+    fs::create_dir(&real_parent).unwrap();
+    let sym_parent = tmp.path().join("sym-parent");
+    symlink(&real_parent, &sym_parent).unwrap();
+
+    let wt_via_sym_parent = real_parent.join("wt-canon");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-canon",
+            wt_via_sym_parent.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let wt_canon_opened =
+        open_fail_closed(&wt_via_sym_parent, &env, &OpenHooks::default()).unwrap();
+    let wt_canon_head = read_head(&wt_canon_opened).unwrap();
+
+    // 3. Leaf symlink as `expected.work_dir` must be rejected without deleting the target.
+    let wt_leaf_link = tmp.path().join("wt-leaf-link");
+    symlink(&wt_via_sym_parent, &wt_leaf_link).unwrap();
+    let leaf_expected = ExpectedWorktreePaths {
+        git_dir: wt_canon_opened.git_dir.clone(),
+        common_dir: wt_canon_opened.common_dir.clone(),
+        work_dir: wt_leaf_link.clone(),
+    };
+    let err = remove_worktree_with_cwd(
+        &opened,
+        &env,
+        "wt-canon",
+        &leaf_expected,
+        &wt_canon_head,
+        true,
+        Some(&repo_dir),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("not a real directory"),
+        "expected leaf symlink work_dir rejection, got: {err}"
+    );
+    assert!(wt_via_sym_parent.join("README.md").exists());
+    assert!(
+        fs::symlink_metadata(&wt_leaf_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // 4. Intermediate symlink in `expected.work_dir` resolves to canonical `want_path`,
+    //    removes the worktree and its admin directory, and leaves the parent symlink intact.
+    let via_parent_expected = ExpectedWorktreePaths {
+        git_dir: wt_canon_opened.git_dir.clone(),
+        common_dir: wt_canon_opened.common_dir.clone(),
+        work_dir: sym_parent.join("wt-canon"),
+    };
+    remove_worktree_with_cwd(
+        &opened,
+        &env,
+        "wt-canon",
+        &via_parent_expected,
+        &wt_canon_head,
+        true,
+        Some(&repo_dir),
+    )
+    .expect("canonicalized removal through symlinked ancestor should succeed");
+    assert!(!wt_via_sym_parent.exists());
+    assert!(!opened.common_dir.join("worktrees/wt-canon").exists());
+    assert!(
+        fs::symlink_metadata(&sym_parent)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
