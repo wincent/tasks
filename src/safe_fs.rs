@@ -140,33 +140,6 @@ pub fn open_regular_truncate(path: &Path, mode: u32) -> Result<File, SafeFsError
     Ok(file)
 }
 
-/// Open or create `path` for appending with `mode` using
-/// `O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`,
-/// verify via `fstat` that the opened descriptor refers to a regular file, and
-/// clear `O_NONBLOCK` (matching Go `openRegularAppend`). Preserves existing
-/// file permissions and inode.
-pub fn open_regular_append(path: &Path, mode: u32) -> Result<File, SafeFsError> {
-    if path.as_os_str().as_bytes().contains(&0) {
-        return Err(SafeFsError::NotRegularFile);
-    }
-
-    let file = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(mode)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|err| map_open_regular_error(err, true, false))?;
-
-    let meta = file.metadata().map_err(SafeFsError::Io)?;
-    if !meta.file_type().is_file() {
-        return Err(SafeFsError::NotRegularFile);
-    }
-    // Clear O_NONBLOCK now that regular-file verification succeeded.
-    sys::set_nonblocking(&file, false).map_err(SafeFsError::Io)?;
-    Ok(file)
-}
-
 /// Open or create `name` relative to directory descriptor `dir` for appending
 /// with `mode` using
 /// `O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`,
@@ -1803,71 +1776,6 @@ mod tests {
     }
 
     #[test]
-    fn open_regular_append_preserves_mode_and_inode_and_rejects_symlinks_fifos_and_dirs() {
-        let tmp = tempfile::TempDir::new().unwrap();
-
-        // 1. Regular file preserves mode and inode.
-        let regular = tmp.path().join("exclude");
-        fs::write(&regular, b"existing\n").unwrap();
-        fs::set_permissions(&regular, fs::Permissions::from_mode(0o600)).unwrap();
-        let before = fs::symlink_metadata(&regular).unwrap();
-        let mut f = open_regular_append(&regular, 0o644).unwrap();
-        f.write_all(b"/tasks/\n").unwrap();
-        f.sync_all().unwrap();
-        drop(f);
-        let after = fs::symlink_metadata(&regular).unwrap();
-        assert_eq!(after.ino(), before.ino());
-        assert_eq!(after.mode() & 0o777, 0o600);
-        assert_eq!(fs::read(&regular).unwrap(), b"existing\n/tasks/\n");
-
-        // 2. Symlink to existing file refused without modifying target.
-        let outside = tmp.path().join("outside");
-        fs::write(&outside, b"precious\n").unwrap();
-        let link = tmp.path().join("link");
-        symlink(&outside, &link).unwrap();
-        assert!(matches!(
-            open_regular_append(&link, 0o644),
-            Err(SafeFsError::NotRegularFile)
-        ));
-        assert_eq!(fs::read(&outside).unwrap(), b"precious\n");
-
-        // 3. Dangling symlink refused without creating target.
-        let absent = tmp.path().join("absent");
-        let dangling = tmp.path().join("dangling");
-        symlink(&absent, &dangling).unwrap();
-        assert!(matches!(
-            open_regular_append(&dangling, 0o644),
-            Err(SafeFsError::NotRegularFile)
-        ));
-        assert!(fs::symlink_metadata(&absent).is_err());
-
-        // 4. FIFO without reader and with reader refused without blocking.
-        let fifo = tmp.path().join("trap.fifo");
-        make_fifo(&fifo);
-        assert!(matches!(
-            open_regular_append(&fifo, 0o644),
-            Err(SafeFsError::NotRegularFile)
-        ));
-        let _reader = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&fifo)
-            .unwrap();
-        assert!(matches!(
-            open_regular_append(&fifo, 0o644),
-            Err(SafeFsError::NotRegularFile)
-        ));
-
-        // 5. Directory refused.
-        let subdir = tmp.path().join("subdir");
-        fs::create_dir(&subdir).unwrap();
-        assert!(matches!(
-            open_regular_append(&subdir, 0o644),
-            Err(SafeFsError::NotRegularFile)
-        ));
-    }
-
-    #[test]
     fn dir_fd_anchored_read_and_append_reject_symlinks_fifos_dirs_and_oversized() {
         let tmp = tempfile::TempDir::new().unwrap();
         let dir_fd = open_worktree_root_dir(tmp.path()).unwrap();
@@ -1881,6 +1789,7 @@ mod tests {
         f.write_all(b"first\n").unwrap();
         drop(f);
         let exclude_path = tmp.path().join("exclude");
+        fs::set_permissions(&exclude_path, fs::Permissions::from_mode(0o600)).unwrap();
         let before = fs::symlink_metadata(&exclude_path).unwrap();
         let (bytes, _) = read_bounded_regular_file_at(&dir_fd, c"exclude", 64).unwrap();
         assert_eq!(bytes, b"first\n");
@@ -1888,10 +1797,11 @@ mod tests {
         // 2. Append preserves existing mode and inode.
         let mut f = open_regular_append_at(&dir_fd, c"exclude", 0o644).unwrap();
         f.write_all(b"/tasks/\n").unwrap();
+        f.sync_all().unwrap();
         drop(f);
         let after = fs::symlink_metadata(&exclude_path).unwrap();
         assert_eq!(after.ino(), before.ino());
-        assert_eq!(after.mode() & 0o777, before.mode() & 0o777);
+        assert_eq!(after.mode() & 0o777, 0o600);
         assert_eq!(fs::read(&exclude_path).unwrap(), b"first\n/tasks/\n");
 
         // 3. Size cap enforced.
@@ -1975,10 +1885,6 @@ mod tests {
         ));
         assert!(matches!(
             open_regular_truncate(&nul_file, 0o600),
-            Err(SafeFsError::NotRegularFile)
-        ));
-        assert!(matches!(
-            open_regular_append(&nul_file, 0o600),
             Err(SafeFsError::NotRegularFile)
         ));
         assert_eq!(fs::read(&real_file).unwrap(), b"keep");
@@ -2127,9 +2033,10 @@ mod tests {
             open_regular_truncate(&missing_child, 0o600),
             Err(SafeFsError::Io(_))
         ));
+        let dir_fd = open_worktree_root_dir(tmp.path()).unwrap();
         assert!(matches!(
-            open_regular_append(&missing_child, 0o600),
-            Err(SafeFsError::Io(_))
+            open_regular_append_at(&dir_fd, c"missing-parent/file.txt", 0o600),
+            Err(SafeFsError::Io(ref err)) if err.kind() == io::ErrorKind::NotFound
         ));
         assert_eq!(
             create_private_temp_dir(&tmp.path().join("missing-parent"), "p-")
