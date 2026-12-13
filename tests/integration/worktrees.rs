@@ -2467,6 +2467,222 @@ fn add_worktree_rejects_symlinked_and_non_directory_common_worktrees_dir() {
 }
 
 #[test]
+fn add_worktree_rejects_fifo_common_worktrees_and_symlink_registration_collisions() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    let tip = commit_files(&repo_dir, &[("hello.txt", "hello\n")], "init");
+    run_git(&repo_dir, &["branch", "wt-branch"]);
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let worktrees_dir = opened.common_dir.join("worktrees");
+    let good_sig = ActorSignature {
+        name: "Actor".into(),
+        email: "a@example.invalid".into(),
+        unix_seconds: 1700000000,
+        offset_minutes: 0,
+    };
+
+    // 1. FIFO at `<common_dir>/worktrees` must fail closed without blocking.
+    crate::common::make_fifo(&worktrees_dir);
+    let before_fifo = snapshot_tree(&[&repo_dir]);
+    let mut prepared = false;
+    let fifo_detached_dest = tmp.path().join("fifo-parent/detached");
+    let mut prep = || -> Result<(), String> {
+        prepared = true;
+        fs::create_dir_all(fifo_detached_dest.parent().unwrap()).map_err(|e| e.to_string())
+    };
+    let detached_fifo_err = add_detached_worktree_with_committer(
+        &opened,
+        &env,
+        "wt-fifo-detached",
+        &fifo_detached_dest,
+        tip,
+        &good_sig,
+        Some(&mut prep),
+    )
+    .unwrap_err();
+    assert!(
+        detached_fifo_err.contains("not a real directory"),
+        "expected FIFO detached refusal, got: {detached_fifo_err}"
+    );
+    assert!(!prepared, "prepare_parent must not run on FIFO refusal");
+    assert!(!fifo_detached_dest.exists());
+
+    let fifo_attached_dest = tmp.path().join("fifo-attached");
+    let attached_fifo_err = add_attached_worktree(
+        &opened,
+        &env,
+        "wt-fifo-attached",
+        &fifo_attached_dest,
+        "refs/heads/wt-branch",
+    )
+    .unwrap_err();
+    assert!(
+        attached_fifo_err.contains("not a real directory"),
+        "expected FIFO attached refusal, got: {attached_fifo_err}"
+    );
+    assert!(!fifo_attached_dest.exists());
+    assert_eq!(before_fifo, snapshot_tree(&[&repo_dir]));
+    fs::remove_file(&worktrees_dir).unwrap();
+
+    // 2. Pre-existing symlink or non-directory at `<common_dir>/worktrees/<name>`
+    //    must be rejected via `fstatat(AT_SYMLINK_NOFOLLOW)` before `prepare_parent`.
+    fs::create_dir(&worktrees_dir).unwrap();
+    let outside = tmp.path().join("outside-reg");
+    fs::create_dir(&outside).unwrap();
+
+    for kind in ["symlink-dir", "dangling-symlink", "regular-file"] {
+        let name = format!("wt-existing-{kind}");
+        let reg_entry = worktrees_dir.join(&name);
+        match kind {
+            "symlink-dir" => symlink(&outside, &reg_entry).unwrap(),
+            "dangling-symlink" => {
+                symlink(tmp.path().join("missing-reg-target"), &reg_entry).unwrap()
+            }
+            "regular-file" => fs::write(&reg_entry, b"occupied").unwrap(),
+            _ => unreachable!(),
+        }
+
+        let mut prepared = false;
+        let detached_dest = tmp.path().join(format!("reg-parent-{kind}/detached"));
+        let mut prep = || -> Result<(), String> {
+            prepared = true;
+            fs::create_dir_all(detached_dest.parent().unwrap()).map_err(|e| e.to_string())
+        };
+        let detached_err = add_detached_worktree_with_committer(
+            &opened,
+            &env,
+            &name,
+            &detached_dest,
+            tip,
+            &good_sig,
+            Some(&mut prep),
+        )
+        .unwrap_err();
+        assert!(
+            detached_err.contains("worktree registration already exists"),
+            "{kind}: expected detached registration collision, got: {detached_err}"
+        );
+        assert!(
+            !prepared,
+            "{kind}: prepare_parent must not run when registration already exists"
+        );
+        assert!(!detached_dest.exists());
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+
+        let attached_dest = tmp.path().join(format!("reg-attached-{kind}"));
+        let attached_err =
+            add_attached_worktree(&opened, &env, &name, &attached_dest, "refs/heads/wt-branch")
+                .unwrap_err();
+        assert!(
+            attached_err.contains("worktree registration already exists"),
+            "{kind}: expected attached registration collision, got: {attached_err}"
+        );
+        assert!(!attached_dest.exists());
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+
+        fs::remove_file(&reg_entry).unwrap();
+    }
+}
+
+#[test]
+fn add_detached_worktree_rejects_existing_worktrees_dir_swapped_or_collided_in_prepare_parent() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    let tip = commit_files(&repo_dir, &[("hello.txt", "hello\n")], "init");
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let worktrees_dir = opened.common_dir.join("worktrees");
+    let outside = tmp.path().join("outside-swap");
+    fs::create_dir(&outside).unwrap();
+    let good_sig = ActorSignature {
+        name: "Actor".into(),
+        email: "a@example.invalid".into(),
+        unix_seconds: 1700000000,
+        offset_minutes: 0,
+    };
+
+    // 1. `<common_dir>/worktrees` exists as a real dir at admission, then is swapped to a
+    //    symlink (or regular file) during `prepare_parent`.
+    for swap_kind in ["symlink", "regular-file"] {
+        fs::create_dir(&worktrees_dir).unwrap();
+        let dest = tmp.path().join(format!("swap-{swap_kind}/detached"));
+        let mut prep = || -> Result<(), String> {
+            fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
+            fs::remove_dir(&worktrees_dir).map_err(|e| e.to_string())?;
+            if swap_kind == "symlink" {
+                symlink(&outside, &worktrees_dir).map_err(|e| e.to_string())
+            } else {
+                fs::write(&worktrees_dir, b"not-a-dir").map_err(|e| e.to_string())
+            }
+        };
+        let err = add_detached_worktree_with_committer(
+            &opened,
+            &env,
+            "wt-swap",
+            &dest,
+            tip,
+            &good_sig,
+            Some(&mut prep),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("not a real directory"),
+            "{swap_kind}: expected post-prepare refusal, got: {err}"
+        );
+        assert!(
+            !dest.exists(),
+            "{swap_kind}: refusal must happen before creating abs_dest"
+        );
+        assert!(
+            fs::read_dir(&outside).unwrap().next().is_none(),
+            "{swap_kind}: outside target must remain untouched"
+        );
+        fs::remove_file(&worktrees_dir).unwrap();
+    }
+
+    // 2. `<common_dir>/worktrees` stays a real dir, and a symlink is placed at
+    //    `<common_dir>/worktrees/<name>` during `prepare_parent`: `mkdirat` must fail closed
+    //    without following or deleting the symlink and without writing into `outside`.
+    fs::create_dir(&worktrees_dir).unwrap();
+    let race_admin = worktrees_dir.join("wt-admin-race");
+    let race_dest = tmp.path().join("admin-race/detached");
+    let mut admin_race_prep = || -> Result<(), String> {
+        fs::create_dir_all(race_dest.parent().unwrap()).map_err(|e| e.to_string())?;
+        symlink(&outside, &race_admin).map_err(|e| e.to_string())
+    };
+    let race_err = add_detached_worktree_with_committer(
+        &opened,
+        &env,
+        "wt-admin-race",
+        &race_dest,
+        tip,
+        &good_sig,
+        Some(&mut admin_race_prep),
+    )
+    .unwrap_err();
+    assert!(
+        race_err.contains("detached worktree setup failed; inspect retained path"),
+        "expected retained setup failure on wt_admin symlink race, got: {race_err}"
+    );
+    assert!(
+        fs::symlink_metadata(&race_admin)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "colliding symlink at wt_admin must be preserved, never deleted or replaced"
+    );
+    assert!(
+        fs::read_dir(&outside).unwrap().next().is_none(),
+        "outside symlink target must remain empty when wt_admin races to a symlink"
+    );
+}
+
+#[test]
 fn add_attached_worktree_enforces_exact_ref_casing_and_rejects_symbolic_branch() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
