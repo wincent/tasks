@@ -378,7 +378,7 @@ impl<'a> TaskStore<'a> {
     }
 }
 
-fn open_registered_tasks_worktree(
+pub(super) fn open_registered_tasks_worktree(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
     worktree_path: &Path,

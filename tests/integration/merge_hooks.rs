@@ -2,8 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::fixtures::{
-    TASKS_BIN, add_task_worktree, clean_env, init_tasks_repo, invoke_cli, run_git, run_tasks_piped,
-    tasks_cmd, write_hook,
+    TASKS_BIN, add_task_worktree, clean_env, init_tasks_repo, init_tasks_repo_with, invoke_cli,
+    run_git, run_tasks_piped, tasks_cmd, test_sig_env, write_hook,
 };
 use tasks::cli::workflow::{read_task_session, resolve_hooks_dir, run_hook_if_present_streaming};
 use tasks::discovery::{OpenHooks, open_fail_closed};
@@ -1699,6 +1699,157 @@ fn build_merge_commit_honors_onbranch_and_worktree_merge_attributes_crlf_and_gua
         assert_eq!(
             run_git(&repo, &["show", "topic/crlf:shared.txt"]),
             "dest-line1\nline2\nline3\nline4\ntask-line5\n"
+        );
+    }
+}
+
+#[test]
+fn prospective_merge_phase1_hook_materializing_tasks_checkout_validates_cleanliness_before_publishing()
+ {
+    // 1. When a Phase 1 hook checks out `tasks/` and leaves uncommitted edits
+    //    on the merging ticket without advancing `refs/heads/tasks`, Phase 2
+    //    must detect the materialized checkout under `metadata_lock` and abort
+    //    BEFORE publishing `main` (ADR-0009).
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_tasks_repo_with(&tmp, "MRG", None, false);
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::open(&opened, &env).unwrap();
+        assert!(!store.checked_out);
+        let ticket_rel = "MRG-1 Prospective hook dirty.md";
+        let ticket_body =
+            b"# MRG-1: Prospective hook dirty\n\nStatus: open\n\n## Description\n\nInitial body.\n";
+        store
+            .commit_changes(
+                &[(ticket_rel, ticket_body)],
+                &[],
+                "seed MRG-1",
+                &test_sig_env(),
+            )
+            .unwrap();
+        assert!(fs::symlink_metadata(repo.join("tasks")).is_err());
+
+        let wt = add_task_worktree(&repo, &tmp, "wt-prosp-dirty", "task/mrg-1", "main");
+        fs::write(wt.join("task.txt"), "task\n").unwrap();
+        run_git(&wt, &["add", "task.txt"]);
+        run_git(&wt, &["commit", "-m", "task commit"]);
+
+        // Diverge main so Phase 1 executes a 3-way merge and runs `pre-merge-commit`.
+        fs::write(repo.join("main.txt"), "main\n").unwrap();
+        run_git(&repo, &["add", "main.txt"]);
+        run_git(&repo, &["commit", "-m", "main commit"]);
+
+        let before_main = run_git(&repo, &["rev-parse", "main"]).trim().to_owned();
+        let before_tasks = run_git(&repo, &["rev-parse", "refs/heads/tasks"])
+            .trim()
+            .to_owned();
+
+        let hooks_dir = home.join("hooks-prosp-dirty");
+        run_git(
+            &repo,
+            &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
+        );
+        let tasks_dir = repo.join("tasks");
+        let dirty_ticket = tasks_dir.join(ticket_rel);
+        let exclude_path = repo.join(".git").join("info").join("exclude");
+        write_hook(
+            &hooks_dir,
+            "pre-merge-commit",
+            &format!(
+                "#!/bin/sh\nset -e\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\nprintf '/tasks/\\n' >> '{}'\ngit -C '{}' worktree add '{}' tasks >/dev/null 2>&1\nprintf '\\nUncommitted hook edit\\n' >> '{}'\n",
+                exclude_path.display(),
+                repo.display(),
+                tasks_dir.display(),
+                dirty_ticket.display()
+            ),
+        );
+
+        let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+        assert_eq!(code, 1, "expected merge refusal; out={out}\nerr={err}");
+        assert!(
+            err.contains("uncommitted changes on selected paths"),
+            "expected dirty tasks checkout error, got: {err}"
+        );
+        assert_eq!(
+            run_git(&repo, &["rev-parse", "main"]).trim(),
+            before_main,
+            "main must not be published when a Phase 1 hook dirties a newly checked-out ticket"
+        );
+        assert_eq!(
+            run_git(&repo, &["rev-parse", "refs/heads/tasks"]).trim(),
+            before_tasks,
+            "refs/heads/tasks must not be modified on stale/dirty metadata refusal"
+        );
+        assert!(
+            fs::read_to_string(&dirty_ticket)
+                .unwrap()
+                .contains("Uncommitted hook edit"),
+            "hook's uncommitted edit in tasks/ must be preserved"
+        );
+    }
+
+    // 2. When a Phase 1 hook checks out `tasks/` cleanly (no uncommitted edits
+    //    on the ticket), Phase 2 validates the materialized checkout, publishes
+    //    `main`, and mirrors `Status: merged` cleanly to `tasks/`.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_tasks_repo_with(&tmp, "MRG", None, false);
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::open(&opened, &env).unwrap();
+        let ticket_rel = "MRG-1 Prospective hook clean.md";
+        let ticket_body =
+            b"# MRG-1: Prospective hook clean\n\nStatus: open\n\n## Description\n\nInitial body.\n";
+        store
+            .commit_changes(
+                &[(ticket_rel, ticket_body)],
+                &[],
+                "seed MRG-1",
+                &test_sig_env(),
+            )
+            .unwrap();
+        assert!(fs::symlink_metadata(repo.join("tasks")).is_err());
+
+        let wt = add_task_worktree(&repo, &tmp, "wt-prosp-clean", "task/mrg-1", "main");
+        fs::write(wt.join("task.txt"), "task\n").unwrap();
+        run_git(&wt, &["add", "task.txt"]);
+        run_git(&wt, &["commit", "-m", "task commit"]);
+
+        fs::write(repo.join("main.txt"), "main\n").unwrap();
+        run_git(&repo, &["add", "main.txt"]);
+        run_git(&repo, &["commit", "-m", "main commit"]);
+
+        let hooks_dir = home.join("hooks-prosp-clean");
+        run_git(
+            &repo,
+            &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
+        );
+        let tasks_dir = repo.join("tasks");
+        let exclude_path = repo.join(".git").join("info").join("exclude");
+        write_hook(
+            &hooks_dir,
+            "pre-merge-commit",
+            &format!(
+                "#!/bin/sh\nset -e\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\nprintf '/tasks/\\n' >> '{}'\ngit -C '{}' worktree add '{}' tasks >/dev/null 2>&1\n",
+                exclude_path.display(),
+                repo.display(),
+                tasks_dir.display()
+            ),
+        );
+
+        let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+        assert_eq!(code, 0, "expected clean merge; out={out}\nerr={err}");
+        assert!(
+            fs::read_to_string(tasks_dir.join(ticket_rel))
+                .unwrap()
+                .contains("Status: merged"),
+            "merged status must be mirrored into newly checked-out tasks/"
+        );
+        assert_eq!(
+            run_git(&tasks_dir, &["status", "--porcelain"]).trim(),
+            "",
+            "newly checked-out tasks/ must be clean after merge status recording"
         );
     }
 }

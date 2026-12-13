@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -1307,5 +1307,367 @@ fn prospective_store_preflights_honor_target_attributes_file_and_isolate_caller_
                 "mode={mode}: refused store_artifacts must not materialize tasks/"
             );
         }
+    }
+}
+
+#[test]
+fn prospective_require_clean_and_commit_changes_detect_concurrently_materialized_tasks_checkout() {
+    // 1. Clean concurrent `tasks/` materialization: `commit_changes` detects
+    //    the checkout under `metadata_lock`, validates it, commits to
+    //    `refs/heads/tasks`, and mirrors the change to `tasks/` (ADR-0010).
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_prospective_repo_with_task(&tmp);
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::open(&opened, &env).unwrap();
+        assert!(!store.checked_out);
+
+        TaskStore::ensure_checkout(&opened, &env).unwrap();
+        assert!(repo.join("tasks").is_dir());
+        assert!(!store.checked_out);
+
+        let body = b"# PRO-2: Concurrent Mirror\n\nStatus: open\n\n## Description\n\nMirrored.\n";
+        store
+            .commit_changes(
+                &[("PRO-2 Concurrent Mirror.md", body)],
+                &[],
+                "add PRO-2 after concurrent checkout",
+                &sig_env(1_700_000_100),
+            )
+            .unwrap();
+        assert!(store.checked_out);
+        assert_eq!(
+            fs::read(repo.join("tasks").join("PRO-2 Concurrent Mirror.md")).unwrap(),
+            body
+        );
+        assert_eq!(
+            run_git(&repo.join("tasks"), &["status", "--porcelain"]).trim(),
+            ""
+        );
+    }
+
+    // 2. Dirty concurrent `tasks/` materialization: both `require_clean` and
+    //    `commit_changes` fail closed without advancing `refs/heads/tasks`.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_prospective_repo_with_task(&tmp);
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::open(&opened, &env).unwrap();
+        assert!(!store.checked_out);
+
+        TaskStore::ensure_checkout(&opened, &env).unwrap();
+        let ticket_path = repo.join("tasks").join("PRO-1 Seed.md");
+        let dirty_bytes = b"# PRO-1: Seed\n\nStatus: open\n\n## Description\n\nDirty local edit.\n";
+        fs::write(&ticket_path, dirty_bytes).unwrap();
+
+        let rc_err = store.require_clean(&["PRO-1 Seed.md"]).unwrap_err();
+        assert!(
+            rc_err.contains("uncommitted changes on selected paths"),
+            "expected dirty require_clean error, got: {rc_err}"
+        );
+
+        let before_head = reference_exact(&opened, BRANCH).unwrap().id.unwrap();
+        let commit_err = store
+            .commit_changes(
+                &[(
+                    "PRO-1 Seed.md",
+                    b"# PRO-1: Seed\n\nStatus: done\n\n## Description\n\nCommitted.\n",
+                )],
+                &[],
+                "should refuse dirty materialized checkout",
+                &sig_env(1_700_000_110),
+            )
+            .unwrap_err();
+        assert!(
+            commit_err.contains("uncommitted changes on selected paths"),
+            "expected dirty commit_changes error, got: {commit_err}"
+        );
+        assert_eq!(
+            reference_exact(&opened, BRANCH).unwrap().id.unwrap(),
+            before_head,
+            "refs/heads/tasks must not advance when materialized tasks/ is dirty"
+        );
+        assert_eq!(fs::read(&ticket_path).unwrap(), dirty_bytes);
+    }
+
+    // 3. Obstruction (symlink) at `tasks/`: both `require_clean` and
+    //    `commit_changes` fail closed without following the symlink or
+    //    advancing `refs/heads/tasks`.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_prospective_repo_with_task(&tmp);
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::open(&opened, &env).unwrap();
+        assert!(!store.checked_out);
+
+        let outside = tmp.path().join("outside-tasks");
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, repo.join("tasks")).unwrap();
+
+        let rc_err = store.require_clean(&["PRO-1 Seed.md"]).unwrap_err();
+        assert!(
+            rc_err.contains("task checkout must be a real directory"),
+            "expected symlink refusal in require_clean, got: {rc_err}"
+        );
+
+        let before_head = reference_exact(&opened, BRANCH).unwrap().id.unwrap();
+        let commit_err = store
+            .commit_changes(
+                &[(
+                    "PRO-2 Blocked.md",
+                    b"# PRO-2: Blocked\n\nStatus: open\n\n## Description\n\nBody.\n",
+                )],
+                &[],
+                "should refuse symlinked tasks/",
+                &sig_env(1_700_000_120),
+            )
+            .unwrap_err();
+        assert!(
+            commit_err.contains("task checkout must be a real directory"),
+            "expected symlink refusal in commit_changes, got: {commit_err}"
+        );
+        assert_eq!(
+            reference_exact(&opened, BRANCH).unwrap().id.unwrap(),
+            before_head
+        );
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    }
+}
+
+#[test]
+fn store_mutations_refresh_config_and_checkout_under_metadata_lock() {
+    // 1. `create_task` reloads `.tasks.yml` (`prefix`, `default_target_branch`,
+    //    `task_branch_prefix`) and checkout state under `metadata_lock`.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_tasks_repo_with(&tmp, "OLD", Some("main"), false);
+        run_git(&repo, &["branch", "develop", "main"]);
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+
+        // Seed OLD-1 so we also verify monotonic numbering across prefix update.
+        let mut seed_store = TaskStore::open(&opened, &env).unwrap();
+        seed_store
+            .commit_changes(
+                &[(
+                    "OLD-1 Legacy.md",
+                    b"# OLD-1: Legacy\n\nStatus: open\n\n## Description\n\nBody.\n",
+                )],
+                &[],
+                "seed OLD-1",
+                &sig_env(1_700_000_200),
+            )
+            .unwrap();
+
+        // Open stale store before concurrent `.tasks.yml` update + checkout.
+        let mut stale_store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(stale_store.config.prefix, "OLD");
+        assert_eq!(stale_store.config.default_target_branch, "main");
+        assert!(!stale_store.checked_out);
+
+        let mut concurrent = TaskStore::open(&opened, &env).unwrap();
+        concurrent
+            .commit_changes(
+                &[(
+                    ".tasks.yml",
+                    b"prefix: NEW\ndefault_target_branch: develop\ntask_branch_prefix: work/\n",
+                )],
+                &[],
+                "update .tasks.yml concurrently",
+                &sig_env(1_700_000_205),
+            )
+            .unwrap();
+        TaskStore::ensure_checkout(&opened, &env).unwrap();
+
+        // Topic colliding with the refreshed `task_branch_prefix` ("work/") +
+        // refreshed `prefix` ("NEW") must be rejected.
+        let topic_err = stale_store
+            .create_task(
+                "Bad Topic",
+                Some("work/new-99"),
+                "Body.",
+                &sig_env(1_700_000_210),
+                true,
+            )
+            .unwrap_err();
+        assert!(
+            topic_err.contains("work/new-99"),
+            "expected rejection using refreshed prefix + task_branch_prefix, got: {topic_err}"
+        );
+
+        // Creating with topic == refreshed `default_target_branch` ("develop")
+        // must use refreshed prefix ("NEW") and omit `Topic: develop`.
+        let (num, id, path) = stale_store
+            .create_task(
+                "Refreshed Create",
+                Some("develop"),
+                "Body.",
+                &sig_env(1_700_000_215),
+                true,
+            )
+            .unwrap();
+        assert_eq!(num, 2);
+        assert_eq!(id, "NEW-2");
+        assert_eq!(stale_store.config.prefix, "NEW");
+        assert_eq!(stale_store.config.default_target_branch, "develop");
+        assert_eq!(stale_store.config.task_branch_prefix, "work/");
+        assert!(stale_store.checked_out);
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(
+            written.starts_with("# NEW-2: Refreshed Create\n"),
+            "{written}"
+        );
+        assert!(
+            !written.contains("Topic:"),
+            "topic matching refreshed default_target_branch must be omitted:\n{written}"
+        );
+        assert_eq!(
+            run_git(&repo.join("tasks"), &["status", "--porcelain"]).trim(),
+            ""
+        );
+    }
+
+    // 2. `move_tasks` reloads `.tasks.yml` and checkout state under `metadata_lock`.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_tasks_repo_with(&tmp, "OLD", Some("main"), false);
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+
+        let mut stale_store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(stale_store.config.prefix, "OLD");
+        assert!(!stale_store.checked_out);
+
+        let mut concurrent = TaskStore::open(&opened, &env).unwrap();
+        concurrent
+            .commit_changes(
+                &[
+                    (".tasks.yml", b"prefix: NEW\n"),
+                    (
+                        "NEW-1 Move Me.md",
+                        b"# NEW-1: Move Me\n\nStatus: done\n\n## Description\n\nBody.\n",
+                    ),
+                ],
+                &[],
+                "switch prefix to NEW and add NEW-1",
+                &sig_env(1_700_000_220),
+            )
+            .unwrap();
+        TaskStore::ensure_checkout(&opened, &env).unwrap();
+
+        let moved = stale_store
+            .move_tasks(&[1], true, &sig_env(1_700_000_225))
+            .unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].id(), "NEW-1");
+        assert!(moved[0].archived);
+        assert_eq!(stale_store.config.prefix, "NEW");
+        assert!(stale_store.checked_out);
+        assert!(repo.join("tasks/archive/0/NEW-1 Move Me.md").is_file());
+        assert_eq!(
+            run_git(&repo.join("tasks"), &["status", "--porcelain"]).trim(),
+            ""
+        );
+    }
+
+    // 3. `archive_planned_tasks` reloads `.tasks.yml` under `metadata_lock`,
+    //    returns a retry error if `prefix` changed since planning, and observes
+    //    a concurrently materialized dirty `tasks/` checkout.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_tasks_repo_with(&tmp, "OLD", Some("main"), true);
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::open(&opened, &env).unwrap();
+        store
+            .commit_changes(
+                &[(
+                    "OLD-1 Planned.md",
+                    b"# OLD-1: Planned\n\nStatus: done\n\n## Description\n\nBody.\n",
+                )],
+                &[],
+                "seed OLD-1",
+                &sig_env(1_700_000_230),
+            )
+            .unwrap();
+
+        let candidates = store.scan_archive_candidates().unwrap();
+        let plan = store.plan_archive(&candidates, &HashMap::new()).unwrap();
+        assert_eq!(plan.tickets.len(), 1);
+
+        let mut concurrent = TaskStore::open(&opened, &env).unwrap();
+        let updated_head = concurrent
+            .commit_changes(
+                &[(".tasks.yml", b"prefix: NEW\n")],
+                &[],
+                "change prefix to NEW",
+                &sig_env(1_700_000_235),
+            )
+            .unwrap();
+
+        let err = store
+            .archive_planned_tasks(&plan, &sig_env(1_700_000_240))
+            .unwrap_err();
+        assert!(
+            err.contains("retry"),
+            "expected retry error when prefix changed after planning, got: {err}"
+        );
+        assert_eq!(store.config.prefix, "NEW");
+        assert_eq!(
+            reference_exact(&opened, BRANCH).unwrap().id.unwrap(),
+            updated_head,
+            "refs/heads/tasks must not advance when archive plan is stale due to prefix change"
+        );
+        assert!(repo.join("tasks/OLD-1 Planned.md").is_file());
+        assert!(!repo.join("tasks/archive/0/OLD-1 Planned.md").exists());
+    }
+
+    {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home) = init_tasks_repo_with(&tmp, "OLD", Some("main"), false);
+        let env = clean_env(&home);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::open(&opened, &env).unwrap();
+        store
+            .commit_changes(
+                &[(
+                    "OLD-1 Prospective Plan.md",
+                    b"# OLD-1: Prospective Plan\n\nStatus: done\n\n## Description\n\nBody.\n",
+                )],
+                &[],
+                "seed OLD-1",
+                &sig_env(1_700_000_250),
+            )
+            .unwrap();
+
+        let candidates = store.scan_archive_candidates().unwrap();
+        let plan = store.plan_archive(&candidates, &HashMap::new()).unwrap();
+        assert!(!store.checked_out);
+
+        // Concurrently materialize `tasks/` and dirty the planned ticket.
+        TaskStore::ensure_checkout(&opened, &env).unwrap();
+        let dirty_file = repo.join("tasks/OLD-1 Prospective Plan.md");
+        fs::write(
+            &dirty_file,
+            b"# OLD-1: Prospective Plan\n\nStatus: open\n\n## Description\n\nReopened locally.\n",
+        )
+        .unwrap();
+
+        let before_head = reference_exact(&opened, BRANCH).unwrap().id.unwrap();
+        let err = store
+            .archive_planned_tasks(&plan, &sig_env(1_700_000_255))
+            .unwrap_err();
+        assert!(
+            err.contains("changed since archive selection; retry"),
+            "expected archive refusal on newly materialized dirty checkout, got: {err}"
+        );
+        assert!(store.checked_out);
+        assert_eq!(
+            reference_exact(&opened, BRANCH).unwrap().id.unwrap(),
+            before_head
+        );
     }
 }

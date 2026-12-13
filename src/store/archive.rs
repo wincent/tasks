@@ -111,10 +111,19 @@ impl<'a> TaskStore<'a> {
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
 
-        let cur_head = reference_exact(self.opened, BRANCH)?
-            .id
-            .ok_or_else(|| "refs/heads/tasks is symbolic".to_string())?;
-        self.head_id = cur_head;
+        let fresh = Self::open(self.opened, self.env)?;
+        let prefix_changed = fresh.config.prefix != self.config.prefix
+            || plan
+                .tickets
+                .iter()
+                .any(|p| p.task.prefix() != fresh.config.prefix);
+        self.head_id = fresh.head_id;
+        self.config = fresh.config;
+        self.checked_out = fresh.checked_out;
+        if prefix_changed {
+            return Err("task configuration changed since archive selection; retry".to_string());
+        }
+        let cur_head = self.head_id;
         let cur_tree = self
             .opened
             .repo
@@ -193,10 +202,10 @@ impl<'a> TaskStore<'a> {
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
 
-        let cur_head = reference_exact(self.opened, BRANCH)?
-            .id
-            .ok_or_else(|| "refs/heads/tasks is symbolic".to_string())?;
-        self.head_id = cur_head;
+        let fresh = Self::open(self.opened, self.env)?;
+        self.head_id = fresh.head_id;
+        self.config = fresh.config;
+        self.checked_out = fresh.checked_out;
 
         let mut reader = BatchTicketReader::new(self, numbers.iter().copied());
         let mut selected = Vec::with_capacity(numbers.len());
