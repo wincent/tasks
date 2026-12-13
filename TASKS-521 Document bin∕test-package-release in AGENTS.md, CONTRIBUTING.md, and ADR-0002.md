@@ -1,6 +1,6 @@
 # TASKS-521: Document bin/test-package-release in AGENTS.md, CONTRIBUTING.md, and ADR-0002
 
-Status: active
+Status: merged
 
 ## Description
 
