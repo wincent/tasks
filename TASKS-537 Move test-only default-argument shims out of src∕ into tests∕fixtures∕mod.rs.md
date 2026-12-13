@@ -1,6 +1,6 @@
 # TASKS-537: Move test-only default-argument shims out of src/ into tests/fixtures/mod.rs
 
-Status: active
+Status: merged
 
 ## Description
 
