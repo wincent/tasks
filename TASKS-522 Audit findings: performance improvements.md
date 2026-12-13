@@ -1,6 +1,6 @@
 # TASKS-522: Audit findings: performance improvements
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -47,3 +47,13 @@ Read-only timing measurements on this repository (`HEAD 08cc973`, `target/releas
 - `tasks cleanup` (0 task branches): 13.4 ms median
 
 Deliberately excluded after verification (do not clear the strict cost-benefit bar): `src/cli/workflow/watch.rs` (`run_watch_engine` 250 ms poll, ~23.7 ms total), `src/inspect.rs` (`status_and_index_audit` full-index external-filter preflight, explicitly tested at `tests/integration/inspect.rs:920-934`), `src/store/task.rs` (`parse_task_record`), `src/store/scan.rs` (double UTF-8 check), `src/history.rs` (`commit_info` `shallow_commits()`), and `src/inspect.rs` (`index_matches_commit` crash-recovery fallback).
+
+## Closed (2026-12-13T09:20:14Z)
+
+Split into focused tasks:
+
+- TASKS-538: Batch tasks cleanup preview and --apply Pass 2 checks to eliminate O(K*(N+W)) scaling (Finding 1)
+- TASKS-539: Add bounded content-addressed ancestor witness cache for scan_historical_max_task_number (Finding 2)
+- TASKS-540: Replace full-tree index_from_tree unpacking and repeated index map cloning in src/sparse_merge.rs (Finding 3)
+
+Rejected or deferred: None.
