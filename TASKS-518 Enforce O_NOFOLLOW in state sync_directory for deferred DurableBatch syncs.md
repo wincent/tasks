@@ -1,6 +1,6 @@
 # TASKS-518: Enforce O_NOFOLLOW in state sync_directory for deferred DurableBatch syncs
 
-Status: open
+Status: active
 
 ## Description
 
