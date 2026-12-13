@@ -1,6 +1,6 @@
 # TASKS-520: Remove newly orphaned history_paths_unsorted and open_regular_append helpers
 
-Status: open
+Status: active
 
 ## Description
 
