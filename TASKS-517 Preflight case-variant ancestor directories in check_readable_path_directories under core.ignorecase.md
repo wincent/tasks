@@ -1,6 +1,6 @@
 # TASKS-517: Preflight case-variant ancestor directories in check_readable_path_directories under core.ignorecase
 
-Status: active
+Status: merged
 
 ## Description
 
