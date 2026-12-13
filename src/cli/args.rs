@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::query::{QueryExpr, parse_query};
-use crate::store::task::{parse_number, valid_status, valid_topic};
+use crate::store::{parse_number, valid_status, valid_topic};
 use crate::tail::now_unix_secs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

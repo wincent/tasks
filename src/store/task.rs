@@ -1,5 +1,7 @@
 use serde::Serialize;
 
+use crate::config::format_yaml_scalar;
+
 pub const BRANCH: &str = "refs/heads/tasks";
 pub const ARCHIVE_DIR: &str = "archive";
 pub const ARCHIVE_BUCKET_SIZE: usize = 1000;
@@ -436,85 +438,6 @@ pub fn format_repo_config(cfg: &RepoConfig) -> String {
         ));
     }
     out
-}
-
-fn format_yaml_scalar(s: &str) -> String {
-    if !needs_yaml_quoting(s) {
-        return s.to_owned();
-    }
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\0' => out.push_str("\\0"),
-            '\x07' => out.push_str("\\a"),
-            '\x08' => out.push_str("\\b"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\x0b' => out.push_str("\\v"),
-            '\x0c' => out.push_str("\\f"),
-            '\r' => out.push_str("\\r"),
-            '\x1b' => out.push_str("\\e"),
-            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn needs_yaml_quoting(s: &str) -> bool {
-    if s.is_empty() {
-        return true;
-    }
-    let bytes = s.as_bytes();
-    if matches!(bytes[0], b' ' | b'\t') || matches!(bytes[bytes.len() - 1], b' ' | b'\t') {
-        return true;
-    }
-    if matches!(
-        bytes[0],
-        b'#' | b'\''
-            | b'"'
-            | b'['
-            | b'{'
-            | b'|'
-            | b'>'
-            | b'&'
-            | b'*'
-            | b'!'
-            | b'%'
-            | b'@'
-            | b'`'
-            | b','
-            | b']'
-            | b'}'
-            | b'?'
-            | b':'
-    ) {
-        return true;
-    }
-    for prefix in ["-", "---", "..."] {
-        if s == prefix
-            || s.starts_with(&format!("{prefix} "))
-            || s.starts_with(&format!("{prefix}\t"))
-        {
-            return true;
-        }
-    }
-    for (i, ch) in s.char_indices() {
-        if ch.is_control() {
-            return true;
-        }
-        if ch == '#' && i > 0 && matches!(bytes[i - 1], b' ' | b'\t') {
-            return true;
-        }
-        if ch == ':' && (i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t')) {
-            return true;
-        }
-    }
-    false
 }
 
 fn parse_config_line(line: &str) -> Result<(String, String), String> {

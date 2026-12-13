@@ -140,7 +140,7 @@ pub fn parse_bool_setting(s: &str) -> Result<bool, String> {
     }
 }
 
-fn format_yaml_scalar(s: &str) -> String {
+pub(crate) fn format_yaml_scalar(s: &str) -> String {
     if !needs_yaml_quoting(s) {
         return s.to_owned();
     }
@@ -177,11 +177,27 @@ fn needs_yaml_quoting(s: &str) -> bool {
     }
     if matches!(
         bytes[0],
-        b'#' | b'\'' | b'"' | b'|' | b'>' | b'{' | b'[' | b'&' | b'*' | b'!' | b'@' | b'`' | b'%'
+        b'#' | b'\''
+            | b'"'
+            | b'['
+            | b'{'
+            | b'|'
+            | b'>'
+            | b'&'
+            | b'*'
+            | b'!'
+            | b'%'
+            | b'@'
+            | b'`'
+            | b','
+            | b']'
+            | b'}'
+            | b'?'
+            | b':'
     ) {
         return true;
     }
-    for prefix in ["-", "?", ":", "---", "..."] {
+    for prefix in ["-", "---", "..."] {
         if s == prefix
             || s.starts_with(&format!("{prefix} "))
             || s.starts_with(&format!("{prefix}\t"))
@@ -846,13 +862,18 @@ mod tests {
             "@at",
             "`tick",
             "%dir",
+            ",comma",
+            "]rbracket",
+            "}rbrace",
             "-",
             "- item",
             "-\titem",
             "?",
+            "?foo",
             "? key",
             "?\tkey",
             ":",
+            ":foo",
             ": val",
             ":\tval",
             "---",

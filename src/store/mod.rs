@@ -5,7 +5,7 @@ mod commit;
 mod crud;
 mod history;
 mod scan;
-pub mod task;
+mod task;
 mod topics;
 
 use std::path::{Path, PathBuf};
