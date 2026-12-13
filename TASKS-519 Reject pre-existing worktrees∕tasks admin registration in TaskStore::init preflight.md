@@ -1,6 +1,6 @@
 # TASKS-519: Reject pre-existing worktrees/tasks admin registration in TaskStore::init preflight
 
-Status: open
+Status: active
 
 ## Description
 
