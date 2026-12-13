@@ -1,6 +1,6 @@
 # TASKS-524: Audit findings: correctness bugs
 
-Status: open
+Status: closed
 
 ## Description
 
@@ -55,3 +55,15 @@ Found 6 verified correctness defects in `src/` (no defects found in `build.rs`, 
 - **Locations**: `src/store/crud.rs:195-218` (`TaskStore::create_task`), `src/store/archive.rs:114-154` (`TaskStore::archive_planned_tasks`), and `src/store/archive.rs:196-219` (`TaskStore::move_tasks`).
 - **Rationale**: Unlike `confirm_merge_destination` (`src/store/crud.rs:396-399`) and `commit_status_for_topic` (`src/store/crud.rs:435-438`), which refresh `head_id`, `config`, and `checked_out` via `TaskStore::open(self.opened, self.env)?` under `metadata_lock`, these three methods only read `cur_head` and overwrite `self.head_id = cur_head`. If `.tasks.yml` (`prefix`, `default_target_branch`, or `task_branch_prefix`) changes on `refs/heads/tasks` between `TaskStore::open` and acquiring `metadata_lock`, `create_task` accepts the new `cur_head` (`require_exact_head: true` passes) while formatting and committing a new ticket using the stale `prefix` or `default_target_branch` (potentially writing a mismatched-prefix ticket or incorrect `Topic:` omission). Similarly, `move_tasks` and `archive_planned_tasks` read tickets via `BatchTicketReader` using stale `config.prefix` and stale `checked_out` state.
 - **Recommended fix**: Refresh via `TaskStore::open(self.opened, self.env)?` under `metadata_lock` in `create_task`, `move_tasks`, and `archive_planned_tasks` (and in `archive_planned_tasks`, reject with a retry error if `fresh.config.prefix != self.config.prefix` since the plan was built).
+
+## Closed (2026-12-13T09:20:15Z)
+
+Split into focused tasks:
+
+- TASKS-528: Apply prospective core.attributesFile config before attribute preflights (Finding 1; deduplicated with TASKS-523 Finding 1)
+- TASKS-531: Refresh TaskStore checked_out and config state under metadata_lock in merge Phase 2 and store mutations (Findings 2 and 6)
+- TASKS-532: Make write_worktree_file_durable install new mirrored files atomically via temp file, sync_all, and linkat (Finding 3)
+- TASKS-534: Lowercase legacy dot-separated Git config subsections in parse_config_bytes_safe (Finding 4)
+- TASKS-535: Fail closed on valueless core.hooksPath in resolve_hooks_dir (Finding 5)
+
+Rejected or deferred: None.
