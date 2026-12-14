@@ -488,6 +488,99 @@ fn empty_core_hooks_path_disables_hooks() {
 }
 
 #[test]
+fn fast_forward_rejects_valueless_hooks_path_in_destination_worktree() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    run_git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+
+    let dest = add_task_worktree(&repo, &tmp, "wt-dest", "topic/hooks", "main");
+    let (code, _, err) = invoke_cli(
+        &repo,
+        &home,
+        &[
+            "create",
+            "Forward hooks",
+            "--topic",
+            "topic/hooks",
+            "--body",
+            "b",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let source = add_task_worktree(&repo, &tmp, "wt-task", "task/mrg-1", "topic/hooks");
+    fs::write(source.join("task.txt"), "task\n").unwrap();
+    run_git(&source, &["add", "task.txt"]);
+    run_git(&source, &["commit", "-m", "task commit"]);
+    let dest_tip = run_git(&repo, &["rev-parse", "topic/hooks"]);
+    let source_tip = run_git(&repo, &["rev-parse", "task/mrg-1"]);
+    let dest_admin = repo.join(".git/worktrees/wt-dest");
+    let dest_index = dest_admin.join("index");
+    let before_index = fs::read(&dest_index).unwrap();
+    let dest_config = dest_admin.join("config.worktree");
+    fs::write(&dest_config, "[core]\n\thooksPath\n").unwrap();
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 1, "out={out}\nerr={err}");
+    assert!(err.contains("core.hooksPath requires a value"), "{err}");
+    assert_eq!(run_git(&repo, &["rev-parse", "topic/hooks"]), dest_tip);
+    assert_eq!(run_git(&repo, &["rev-parse", "task/mrg-1"]), source_tip);
+    assert!(!dest.join("task.txt").exists());
+    assert_eq!(fs::read(dest_index).unwrap(), before_index);
+
+    // An explicitly empty winner disables hooks, even over a valueless entry.
+    // The caller's private config must not affect the destination.
+    fs::write(dest_config, "[core]\n\thooksPath\n\thooksPath =\n").unwrap();
+    fs::write(repo.join(".git/config.worktree"), "[core]\n\thooksPath\n").unwrap();
+    let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 0, "out={out}\nerr={err}");
+    assert_eq!(run_git(&repo, &["rev-parse", "topic/hooks"]), source_tip);
+}
+
+#[test]
+fn fast_forward_rejects_valueless_hooks_path_in_unchecked_out_destination() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    run_git(&repo, &["branch", "topic/hooks", "main"]);
+    let (code, _, err) = invoke_cli(
+        &repo,
+        &home,
+        &[
+            "create",
+            "Forward hooks",
+            "--topic",
+            "topic/hooks",
+            "--body",
+            "b",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let source = add_task_worktree(&repo, &tmp, "wt-task", "task/mrg-1", "topic/hooks");
+    fs::write(source.join("task.txt"), "task\n").unwrap();
+    run_git(&source, &["add", "task.txt"]);
+    run_git(&source, &["commit", "-m", "task commit"]);
+    let before = run_git(&repo, &["rev-parse", "topic/hooks", "task/mrg-1"]);
+
+    let dest_config = home.join("dest.gitconfig");
+    fs::write(&dest_config, "[core]\n\thooksPath\n").unwrap();
+    run_git(
+        &repo,
+        &[
+            "config",
+            "includeIf.onbranch:topic/hooks.path",
+            dest_config.to_str().unwrap(),
+        ],
+    );
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 1, "out={out}\nerr={err}");
+    assert!(err.contains("core.hooksPath requires a value"), "{err}");
+    assert_eq!(
+        run_git(&repo, &["rev-parse", "topic/hooks", "task/mrg-1"]),
+        before
+    );
+}
+
+#[test]
 fn merge_lock_not_held_across_pre_and_post_merge_hooks() {
     let tmp = TempDir::new().unwrap();
     let (repo, home) = init_tasks_repo(&tmp, "MRG");

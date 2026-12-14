@@ -38,7 +38,9 @@ use crate::worktrees::{
 };
 
 use super::WorkflowError;
-use super::hooks::run_hook_if_present_streaming;
+use super::hooks::{
+    resolve_hooks_dir, resolve_hooks_dir_from_records, run_hook_if_present_streaming,
+};
 use super::sessions::{
     TaskSessionRecord, acquire_task_lock, read_task_session, write_task_session,
 };
@@ -1035,6 +1037,18 @@ fn publish_merge(
             return Err(PublishMergeError::Other(format!(
                 "{topic} checkout changed during merge; retry"
             )));
+        }
+
+        // Fast-forwards skip the pre-merge hooks and their config resolution.
+        // Validate before changing the worktree or ref, even when there is no
+        // checkout in which to run post-merge.
+        if ff {
+            match &current_dest {
+                Some(dest_open) => resolve_hooks_dir(dest_open, env)?,
+                None => {
+                    resolve_hooks_dir_from_records(&dest_records, env, &opened.common_dir, None)?
+                }
+            };
         }
 
         if let Some(ref dest_open) = current_dest {

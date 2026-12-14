@@ -19,7 +19,7 @@ use crate::transactions::{SignatureEnv, branch_signatures};
 
 use super::WorkflowError;
 use super::detached::{DetachedLaunch, DetachedRuntime};
-use super::hooks::run_hook_if_present_streaming;
+use super::hooks::{resolve_hooks_dir, run_hook_if_present_streaming};
 use super::merge::{
     merge_task_locked, require_clean_worktree, resolve_destination_tip, short_result,
 };
@@ -426,6 +426,16 @@ pub fn launch_pi_with_detached(
                     scope.display()
                 )));
             }
+            // Reusing a checkout skips post-checkout, not hooks config validation.
+            let wt_open = open_fail_closed(&source.work_dir, env, &OpenHooks::default())?;
+            if wt_open.git_dir != source.git_dir || wt_open.common_dir != source.common_dir {
+                return Err(WorkflowError::Message(format!(
+                    "task checkout {} changed during launch; retry",
+                    source.work_dir.display()
+                )));
+            }
+            resolve_hooks_dir(&wt_open, env)?;
+
             let branch = source
                 .head
                 .branch
