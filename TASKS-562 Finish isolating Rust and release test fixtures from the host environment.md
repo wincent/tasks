@@ -1,6 +1,6 @@
 # TASKS-562: Finish isolating Rust and release test fixtures from the host environment
 
-Status: active
+Status: merged
 
 ## Description
 
