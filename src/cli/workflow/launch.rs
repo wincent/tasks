@@ -324,6 +324,36 @@ pub fn launch_pi_with_status(
     )
 }
 
+fn revalidate_task_checkout(
+    work_dir: &Path,
+    expected_git_dir: &Path,
+    expected_common_dir: &Path,
+    expected_branch: Option<&str>,
+    env: &DiscoveryEnv,
+) -> Result<(), String> {
+    let wt_open = open_fail_closed(work_dir, env, &OpenHooks::default())?;
+    if wt_open.git_dir != expected_git_dir
+        || wt_open.common_dir != expected_common_dir
+        || wt_open.work_dir.as_deref() != Some(work_dir)
+    {
+        return Err(format!(
+            "task checkout {} changed during launch; retry",
+            work_dir.display()
+        ));
+    }
+    if let Some(expected) = expected_branch {
+        let head = read_head(&wt_open)?;
+        if head.branch.as_deref() != Some(expected) {
+            return Err(format!(
+                "task checkout {} changed during launch; retry",
+                work_dir.display()
+            ));
+        }
+    }
+    resolve_hooks_dir(&wt_open, env)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn launch_pi_with_detached(
     opened: &OpenedRepository,
@@ -427,14 +457,13 @@ pub fn launch_pi_with_detached(
                 )));
             }
             // Reusing a checkout skips post-checkout, not hooks config validation.
-            let wt_open = open_fail_closed(&source.work_dir, env, &OpenHooks::default())?;
-            if wt_open.git_dir != source.git_dir || wt_open.common_dir != source.common_dir {
-                return Err(WorkflowError::Message(format!(
-                    "task checkout {} changed during launch; retry",
-                    source.work_dir.display()
-                )));
-            }
-            resolve_hooks_dir(&wt_open, env)?;
+            revalidate_task_checkout(
+                &source.work_dir,
+                &source.git_dir,
+                &source.common_dir,
+                source.head.branch.as_deref(),
+                env,
+            )?;
 
             let branch = source
                 .head
@@ -481,7 +510,23 @@ pub fn launch_pi_with_detached(
                     err_target,
                 )
             };
-            if let Err(hook_err) = hook_res {
+            let validation_res = match hook_res {
+                Ok(true) => {
+                    // A successful post-checkout hook may mutate repository or
+                    // worktree configuration or the checkout itself; revalidate
+                    // without rerunning it.
+                    revalidate_task_checkout(
+                        &canonical,
+                        &wt_open.git_dir,
+                        &wt_open.common_dir,
+                        head.branch.as_deref(),
+                        env,
+                    )
+                }
+                Ok(false) => Ok(()),
+                Err(hook_err) => Err(hook_err),
+            };
+            if let Err(hook_err) = validation_res {
                 let mut blocked_session = TaskSessionRecord {
                     worktree: canonical.to_string_lossy().into_owned(),
                     branch: branch.clone(),

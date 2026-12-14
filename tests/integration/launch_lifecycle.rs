@@ -435,6 +435,96 @@ fn launch_rejects_valueless_hooks_path_in_fresh_and_reused_task_checkout() {
     assert!(!pi_invoked.exists());
 }
 
+#[test]
+fn launch_rejects_hooks_path_invalidated_by_successful_post_checkout_hook() {
+    let env = TestEnv::new("HK");
+    env.create_task("Post-checkout invalidates hooks path", "body");
+    let pi_invoked = env.tmp.path().join("pi-invoked");
+    env.install_mock_pi(&format!(
+        r#"#!/bin/sh
+touch {:?}
+echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"No changes."}}]}}}}'
+exit 0
+"#,
+        pi_invoked
+    ));
+
+    let hooks_dir = env.tmp.path().join("hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let hook_log = env.tmp.path().join("post-checkout.log");
+    let task_config = env.tmp.path().join("task.gitconfig");
+    fs::write(
+        &task_config,
+        format!("[core]\n\thooksPath = {}\n", hooks_dir.display()),
+    )
+    .unwrap();
+    run_git(
+        &env.repo_dir,
+        &[
+            "config",
+            "includeIf.onbranch:task/**.path",
+            task_config.to_str().unwrap(),
+        ],
+    );
+
+    // One-shot post-checkout hook succeeds (exit 0) after making the winning
+    // `core.hooksPath` valueless.
+    write_executable(
+        &hooks_dir.join("post-checkout"),
+        &format!(
+            "#!/bin/sh\nset -e\necho ran >> {:?}\nprintf '[core]\\n\\thooksPath\\n' > {:?}\nexit 0\n",
+            hook_log, task_config
+        ),
+    );
+
+    // 1. Fresh launch runs post-checkout once, revalidates the checkout and
+    //    effective setting, rejects before invoking Pi, and records blocked.
+    let (code, _, err) = env.run_tasks(&["run", "1", "--no-merge"], &[]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("core.hooksPath requires a value"), "{err}");
+    assert!(!pi_invoked.exists(), "Pi must not run after invalidation");
+    assert_eq!(
+        fs::read_to_string(&hook_log).unwrap(),
+        "ran\n",
+        "post-checkout must run once on fresh checkout"
+    );
+    assert_eq!(env.task_status(1), "blocked");
+    let session = read_task_session(&env.state_dir(), 1).unwrap().unwrap();
+    assert!(
+        std::path::Path::new(&session.worktree)
+            .join(".git")
+            .is_file()
+    );
+
+    // 2. Retrying while still invalid rejects again without rerunning
+    //    post-checkout or invoking Pi.
+    let (code, _, err) = env.run_tasks(&["run", "1", "--no-merge"], &[]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("core.hooksPath requires a value"), "{err}");
+    assert!(!pi_invoked.exists());
+    assert_eq!(
+        fs::read_to_string(&hook_log).unwrap(),
+        "ran\n",
+        "post-checkout must not rerun when resuming"
+    );
+
+    // 3. Restoring a valid hooksPath lets resume succeed without rerunning the
+    //    one-shot post-checkout hook (which is still executable in hooks_dir).
+    fs::write(
+        &task_config,
+        format!("[core]\n\thooksPath = {}\n", hooks_dir.display()),
+    )
+    .unwrap();
+    let (code, _, err) = env.run_tasks(&["run", "1", "--no-merge"], &[]);
+    assert_eq!(code, 0, "valid resume failed: {err}");
+    assert!(pi_invoked.exists(), "Pi should run on valid resume");
+    assert_eq!(
+        fs::read_to_string(&hook_log).unwrap(),
+        "ran\n",
+        "valid resume must not rerun post-checkout"
+    );
+}
+
 // `checkout-<hash>.json` fallback resumes the same Pi session when
 // `claim-<N>.json` is removed, and corrupt or symlinked session files fail closed.
 #[test]
