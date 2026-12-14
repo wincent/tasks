@@ -1,6 +1,6 @@
 # TASKS-539: Add bounded content-addressed ancestor witness cache for scan_historical_max_task_number
 
-Status: active
+Status: merged
 
 ## Description
 
