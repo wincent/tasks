@@ -1,6 +1,6 @@
 # TASKS-575: Refresh hooksPath after merge lock waits and successful post-checkout hooks
 
-Status: active
+Status: merged
 
 ## Description
 
