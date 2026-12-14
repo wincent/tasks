@@ -1,6 +1,6 @@
 # TASKS-546: Decompose mega-tests and redundant index-format setup across inspect, worktrees, and transactions integration tests
 
-Status: open
+Status: active
 
 ## Description
 
