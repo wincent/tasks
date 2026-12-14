@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::discovery::{
-    ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, apply_effective_config_override,
-    open_fail_closed, parse_git_bool,
+    ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed,
+    open_fail_closed_with_config_override, parse_git_bool,
 };
 use crate::history::tree_ticket_entries;
 use crate::inspect::{
@@ -540,13 +540,18 @@ fn build_merge_commit(
     let mut opened_int: Option<OpenedRepository> = None;
 
     let merge_res = (|| -> Result<gix::ObjectId, PublishMergeError> {
-        let mut int_open = open_fail_closed(&int_dir, env, &OpenHooks::default())?;
-        // Apply destination branch / worktree config to the detached
-        // integration worktree so `[includeIf "onbranch:<dest>"]` and
-        // destination `config.worktree` settings take effect for 3-way merge
-        // creation and pre-merge hooks while preserving `int_open.work_dir`
+        // Open the detached integration worktree directly with destination
+        // branch / worktree config so `[includeIf "onbranch:<dest>"]` and
+        // destination `config.worktree` settings take effect for preflight,
+        // 3-way merge creation, and pre-merge hooks without evaluating
+        // scratch-only gitdir includes, while preserving `int_open.work_dir`
         // for relative `core.hooksPath` resolution and hook execution.
-        apply_effective_config_override(&mut int_open, int_records.clone(), env)?;
+        let int_open = open_fail_closed_with_config_override(
+            &int_dir,
+            env,
+            &OpenHooks::default(),
+            &int_records,
+        )?;
         opened_int = Some(int_open);
         let int_open = opened_int.as_ref().unwrap();
 

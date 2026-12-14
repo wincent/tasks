@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::common::make_fifo;
 use crate::fixtures::{
     ChildGuard, add_task_worktree, apply_cleanup, clean_env, init_tasks_repo, invoke_cli,
     merge_task, run_git, tasks_cmd, test_sig_env, wait_until, write_hook,
@@ -1421,5 +1422,251 @@ fn build_merge_commit_honors_onbranch_autocrlf_and_safecrlf() {
     assert_eq!(
         run_git(&repo, &["show", "topic/crlf:shared.txt"]),
         "dest-line1\nline2\nline3\nline4\ntask-line5\n"
+    );
+}
+
+/// Destination `[includeIf "onbranch:<dest>"]` rules are honored during
+/// `build_merge_commit` and scratch removal, while a scratch-only
+/// `[includeIf "gitdir:worktrees/tasks-integrate-*/"]` pointing to non-regular
+/// auxiliary config files does not block the merge or retain the scratch
+/// checkout.
+#[test]
+fn build_merge_commit_honors_destination_include_and_ignores_scratch_only_auxiliary_config() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    fs::write(repo.join("notes.txt"), "header\n").unwrap();
+    run_git(&repo, &["add", "notes.txt"]);
+    run_git(&repo, &["commit", "-m", "base notes"]);
+    run_git(&repo, &["branch", "topic/dest-vs-scratch", "main"]);
+
+    let (code, _, err) = invoke_cli(
+        &repo,
+        &home,
+        &[
+            "create",
+            "Dest vs scratch include",
+            "--topic",
+            "topic/dest-vs-scratch",
+            "--body",
+            "b",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let wt_task = add_task_worktree(
+        &repo,
+        &tmp,
+        "wt-dvs-task",
+        "task/mrg-1",
+        "topic/dest-vs-scratch",
+    );
+    fs::write(wt_task.join("notes.txt"), "header\ntask-line\n").unwrap();
+    run_git(&wt_task, &["add", "notes.txt"]);
+    run_git(&wt_task, &["commit", "-m", "task notes"]);
+
+    let wt_adv = tmp.path().join("wt-dvs-adv");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            wt_adv.to_str().unwrap(),
+            "topic/dest-vs-scratch",
+        ],
+    );
+    fs::write(wt_adv.join("notes.txt"), "header\ndest-line\n").unwrap();
+    run_git(&wt_adv, &["add", "notes.txt"]);
+    run_git(&wt_adv, &["commit", "-m", "dest notes"]);
+    run_git(&repo, &["worktree", "remove", wt_adv.to_str().unwrap()]);
+
+    let dest_attrs = home.join("dest-union.gitattributes");
+    fs::write(&dest_attrs, "notes.txt merge=union\n").unwrap();
+    let dest_hooks = home.join("dest-hooks");
+    let dest_hook_ran = home.join("dest-hook-ran");
+    write_hook(
+        &dest_hooks,
+        "pre-merge-commit",
+        &format!(
+            "#!/bin/sh\nset -e\necho ok > '{}'\n",
+            dest_hook_ran.display()
+        ),
+    );
+    let dest_inc = home.join("dest.gitconfig");
+    fs::write(
+        &dest_inc,
+        format!(
+            "[core]\n\tattributesFile = {}\n\thooksPath = {}\n",
+            dest_attrs.display(),
+            dest_hooks.display()
+        ),
+    )
+    .unwrap();
+    run_git(
+        &repo,
+        &[
+            "config",
+            "includeIf.onbranch:topic/dest-vs-scratch.path",
+            dest_inc.to_str().unwrap(),
+        ],
+    );
+
+    let scratch_attrs_fifo = home.join("scratch-attrs.fifo");
+    let scratch_excludes_fifo = home.join("scratch-excludes.fifo");
+    make_fifo(&scratch_attrs_fifo);
+    make_fifo(&scratch_excludes_fifo);
+    let scratch_hooks = home.join("scratch-hooks");
+    let scratch_hook_ran = home.join("scratch-hook-ran");
+    write_hook(
+        &scratch_hooks,
+        "pre-merge-commit",
+        &format!(
+            "#!/bin/sh\nset -e\necho bad > '{}'\n",
+            scratch_hook_ran.display()
+        ),
+    );
+    let scratch_inc = home.join("scratch.gitconfig");
+    fs::write(
+        &scratch_inc,
+        format!(
+            "[core]\n\tattributesFile = {}\n\texcludesFile = {}\n\thooksPath = {}\n",
+            scratch_attrs_fifo.display(),
+            scratch_excludes_fifo.display(),
+            scratch_hooks.display()
+        ),
+    )
+    .unwrap();
+    run_git(
+        &repo,
+        &[
+            "config",
+            "includeIf.gitdir:worktrees/tasks-integrate-*/.path",
+            scratch_inc.to_str().unwrap(),
+        ],
+    );
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 0, "out={out}\nerr={err}");
+    assert!(
+        !err.contains("Kept temporary merge checkout"),
+        "scratch-only auxiliary config must not block scratch cleanup:\n{err}"
+    );
+    let merged = run_git(&repo, &["show", "topic/dest-vs-scratch:notes.txt"]);
+    assert!(
+        merged.contains("dest-line") && merged.contains("task-line"),
+        "expected destination union merge result, got:\n{merged}"
+    );
+    assert!(
+        dest_hook_ran.exists(),
+        "expected destination pre-merge-commit hook to run"
+    );
+    assert!(
+        !scratch_hook_ran.exists(),
+        "scratch-only pre-merge-commit hook must never run"
+    );
+    let wt_list = run_git(&repo, &["worktree", "list", "--porcelain"]);
+    assert!(
+        !wt_list.contains("tasks-integrate-"),
+        "temporary integration worktree must be removed:\n{wt_list}"
+    );
+}
+
+/// Checked-out destination worktree gitdir include rules are honored while a
+/// scratch-only gitdir include pointing to non-regular auxiliary config does
+/// not block the merge or its cleanup.
+#[test]
+fn build_merge_commit_honors_checked_out_dest_include_over_scratch_only_include() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    fs::write(repo.join("notes.txt"), "header\n").unwrap();
+    run_git(&repo, &["add", "notes.txt"]);
+    run_git(&repo, &["commit", "-m", "base notes"]);
+    run_git(&repo, &["branch", "topic/wt-dest", "main"]);
+
+    let wt_dest = tmp.path().join("wt-dest");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            wt_dest.to_str().unwrap(),
+            "topic/wt-dest",
+        ],
+    );
+
+    let (code, _, err) = invoke_cli(
+        &repo,
+        &home,
+        &[
+            "create",
+            "Checked-out dest vs scratch include",
+            "--topic",
+            "topic/wt-dest",
+            "--body",
+            "b",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let wt_task = add_task_worktree(&repo, &tmp, "wt-task", "task/mrg-1", "topic/wt-dest");
+    fs::write(wt_task.join("notes.txt"), "header\ntask-line\n").unwrap();
+    run_git(&wt_task, &["add", "notes.txt"]);
+    run_git(&wt_task, &["commit", "-m", "task notes"]);
+
+    fs::write(wt_dest.join("notes.txt"), "header\ndest-line\n").unwrap();
+    run_git(&wt_dest, &["add", "notes.txt"]);
+    run_git(&wt_dest, &["commit", "-m", "dest notes"]);
+
+    let dest_attrs = home.join("wt-dest-union.gitattributes");
+    fs::write(&dest_attrs, "notes.txt merge=union\n").unwrap();
+    let dest_inc = home.join("wt-dest.gitconfig");
+    fs::write(
+        &dest_inc,
+        format!("[core]\n\tattributesFile = {}\n", dest_attrs.display()),
+    )
+    .unwrap();
+    run_git(
+        &repo,
+        &[
+            "config",
+            "includeIf.gitdir:worktrees/wt-dest/.path",
+            dest_inc.to_str().unwrap(),
+        ],
+    );
+
+    let scratch_attrs_fifo = home.join("scratch-wt-attrs.fifo");
+    make_fifo(&scratch_attrs_fifo);
+    let scratch_inc = home.join("scratch-wt.gitconfig");
+    fs::write(
+        &scratch_inc,
+        format!(
+            "[core]\n\tattributesFile = {}\n",
+            scratch_attrs_fifo.display()
+        ),
+    )
+    .unwrap();
+    run_git(
+        &repo,
+        &[
+            "config",
+            "includeIf.gitdir:worktrees/tasks-integrate-*/.path",
+            scratch_inc.to_str().unwrap(),
+        ],
+    );
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 0, "out={out}\nerr={err}");
+    assert!(
+        !err.contains("Kept temporary merge checkout"),
+        "scratch-only auxiliary config must not block scratch cleanup:\n{err}"
+    );
+    let merged = fs::read_to_string(wt_dest.join("notes.txt")).unwrap();
+    assert!(
+        merged.contains("dest-line") && merged.contains("task-line"),
+        "expected destination worktree to receive union-merged notes.txt, got:\n{merged}"
+    );
+    let wt_list = run_git(&repo, &["worktree", "list", "--porcelain"]);
+    assert!(
+        !wt_list.contains("tasks-integrate-"),
+        "temporary integration worktree must be removed:\n{wt_list}"
     );
 }

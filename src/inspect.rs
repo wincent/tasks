@@ -15,8 +15,8 @@ use gix::objs::TreeRefIter;
 use gix::status::index_worktree::Item as IwItem;
 
 use crate::discovery::{
-    ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, apply_effective_config_override,
-    lexically_clean, open_fail_closed, parse_git_bool,
+    ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, lexically_clean, open_fail_closed,
+    open_fail_closed_with_config_override, parse_git_bool,
 };
 use crate::history::TreeEntry;
 use crate::info_rules::{
@@ -2266,10 +2266,12 @@ fn verify_worktree_removable_inner(
     verified_dir: &OpenedDirAt,
     config_override: Option<&[ConfigRecord]>,
 ) -> Result<FileIdentity, String> {
-    let mut wt_opened = open_fail_closed(want_path, env, &OpenHooks::default())?;
-    if let Some(records) = config_override {
-        apply_effective_config_override(&mut wt_opened, records.to_vec(), env)?;
-    }
+    let wt_opened = match config_override {
+        Some(records) => {
+            open_fail_closed_with_config_override(want_path, env, &OpenHooks::default(), records)?
+        }
+        None => open_fail_closed(want_path, env, &OpenHooks::default())?,
+    };
     let got_git = fs::canonicalize(&wt_opened.git_dir).map_err(|e| e.to_string())?;
     let exp_git = fs::canonicalize(&expected.git_dir).map_err(|e| e.to_string())?;
     let got_common = fs::canonicalize(&wt_opened.common_dir).map_err(|e| e.to_string())?;

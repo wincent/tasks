@@ -5,7 +5,10 @@ use crate::common::make_fifo;
 use crate::fixtures::{
     PermissionsGuard, clean_env_minimal, commit_files, init_git_repo, run_git, skip_if_root,
 };
-use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed, prospective_worktree_config};
+use tasks::discovery::{
+    ConfigRecord, ConfigScope, DiscoveryEnv, OpenHooks, open_fail_closed,
+    open_fail_closed_with_config_override, prospective_worktree_config,
+};
 use tasks::inspect::status_and_index_audit;
 use tasks::safe_fs::MAX_CONFIG_BYTES;
 use tasks::transactions::evaluate_branch_config;
@@ -721,5 +724,226 @@ fn preflight_and_consumption_preserve_access_through_searchable_non_listable_inf
     assert!(
         err_sym.contains("non-regular") && err_sym.contains("info/exclude"),
         "symlinked info/exclude beneath 0111 info dir must still fail closed, got: {err_sym}"
+    );
+}
+
+#[test]
+fn open_fail_closed_with_config_override_uses_override_rules_and_preserves_ordinary_discovery() {
+    let tmp = TempDir::new().unwrap();
+    let env = clean_env_minimal();
+
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo, false);
+
+    let dest_attrs = tmp.path().join("dest.gitattributes");
+    fs::write(&dest_attrs, "*.txt text eol=crlf\n").unwrap();
+    let dest_excludes = tmp.path().join("dest.gitignore");
+    fs::write(&dest_excludes, "dest-ignored.log\n").unwrap();
+    run_git(
+        &repo,
+        &[
+            "config",
+            "core.attributesFile",
+            dest_attrs.to_str().unwrap(),
+        ],
+    );
+    run_git(
+        &repo,
+        &[
+            "config",
+            "core.excludesFile",
+            dest_excludes.to_str().unwrap(),
+        ],
+    );
+
+    commit_files(&repo, &[("hello.txt", "line1\r\nline2\r\n")], "init");
+
+    let wt_scratch = tmp.path().join("wt-scratch");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_scratch.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+
+    // Scratch-only gitdir include points core.attributesFile & core.excludesFile to FIFOs.
+    let scratch_attrs_fifo = tmp.path().join("scratch-attrs.fifo");
+    let scratch_excludes_fifo = tmp.path().join("scratch-excludes.fifo");
+    make_fifo(&scratch_attrs_fifo);
+    make_fifo(&scratch_excludes_fifo);
+    let scratch_inc = tmp.path().join("scratch.gitconfig");
+    fs::write(
+        &scratch_inc,
+        format!(
+            "[core]\n\tattributesFile = {}\n\texcludesFile = {}\n",
+            scratch_attrs_fifo.display(),
+            scratch_excludes_fifo.display()
+        ),
+    )
+    .unwrap();
+    run_git(
+        &repo,
+        &[
+            "config",
+            "includeIf.gitdir:worktrees/wt-scratch/.path",
+            scratch_inc.to_str().unwrap(),
+        ],
+    );
+
+    // Ordinary discovery on the scratch checkout must still fail closed.
+    let ordinary_err = open_fail_closed(&wt_scratch, &env, &OpenHooks::default()).unwrap_err();
+    assert!(
+        ordinary_err.contains("non-regular")
+            && (ordinary_err.contains("core.attributesFile")
+                || ordinary_err.contains("core.excludesFile")),
+        "ordinary open_fail_closed must still reject scratch-only FIFO auxiliary config, got: {ordinary_err}"
+    );
+
+    // Opening with frozen destination records skips the scratch-only include
+    // and preflights + applies the destination auxiliary rules from the start.
+    let dest_opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let override_opened = open_fail_closed_with_config_override(
+        &wt_scratch,
+        &env,
+        &OpenHooks::default(),
+        &dest_opened.effective_records,
+    )
+    .expect("override-aware open should ignore scratch-only include");
+
+    // Verify destination attributes (`text eol=crlf`) and excludes (`dest-ignored.log`) apply.
+    fs::remove_file(wt_scratch.join("hello.txt")).unwrap();
+    fs::write(wt_scratch.join("hello.txt"), "line1\r\nline2\r\n").unwrap();
+    fs::write(wt_scratch.join("dest-ignored.log"), "noise\n").unwrap();
+    let (changes, _) = status_and_index_audit(&override_opened, false, None).unwrap();
+    assert!(
+        changes.is_empty(),
+        "override-aware open should honor destination attributes and excludes, got: {changes:?}"
+    );
+    let (with_ignored, _) = status_and_index_audit(&override_opened, true, None).unwrap();
+    assert!(
+        with_ignored.iter().any(|c| c.path == "dest-ignored.log"),
+        "expected dest-ignored.log to be classified as ignored: {with_ignored:?}"
+    );
+
+    // Invalid auxiliary config inside the override records itself must still fail closed.
+    let mut bad_records = dest_opened.effective_records.clone();
+    bad_records.push(ConfigRecord {
+        key: "core.attributesfile".to_string(),
+        value: Some(scratch_attrs_fifo.display().to_string()),
+        origin: None,
+        scope: ConfigScope::Local,
+    });
+    let bad_err = open_fail_closed_with_config_override(
+        &wt_scratch,
+        &env,
+        &OpenHooks::default(),
+        &bad_records,
+    )
+    .unwrap_err();
+    assert!(
+        bad_err.contains("non-regular") && bad_err.contains("core.attributesFile"),
+        "override records with non-regular core.attributesFile must fail closed, got: {bad_err}"
+    );
+}
+
+#[test]
+fn open_fail_closed_with_config_override_enforces_ownership_layout_format_and_identity() {
+    let tmp = TempDir::new().unwrap();
+    let env = clean_env_minimal();
+
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo, false);
+    commit_files(&repo, &[("a.txt", "a\n")], "init");
+
+    let wt = tmp.path().join("wt-check");
+    run_git(
+        &repo,
+        &["worktree", "add", "--detach", wt.to_str().unwrap(), "HEAD"],
+    );
+    let dest_opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+
+    // 1. Ownership check is still enforced.
+    let deny_owner = |_: &Path| Ok(false);
+    let foreign_hooks = OpenHooks {
+        owner_check: Some(&deny_owner),
+        before_open: None,
+    };
+    let owner_err = open_fail_closed_with_config_override(
+        &wt,
+        &env,
+        &foreign_hooks,
+        &dest_opened.effective_records,
+    )
+    .unwrap_err();
+    assert!(
+        owner_err.contains("not owned by current user"),
+        "expected ownership rejection, got: {owner_err}"
+    );
+
+    // 2. Non-regular config.worktree is still rejected as layout/config safety.
+    let wt_cfg = repo.join(".git/worktrees/wt-check/config.worktree");
+    make_fifo(&wt_cfg);
+    let wt_cfg_err = open_fail_closed_with_config_override(
+        &wt,
+        &env,
+        &OpenHooks::default(),
+        &dest_opened.effective_records,
+    )
+    .unwrap_err();
+    assert!(
+        wt_cfg_err.contains("cannot read ordinary Git configuration"),
+        "expected non-regular config.worktree rejection, got: {wt_cfg_err}"
+    );
+    fs::remove_file(&wt_cfg).unwrap();
+
+    // 3. Post-open identity swap is still rejected.
+    let decoy = tmp.path().join("decoy-repo");
+    init_git_repo(&decoy, false);
+    let moved_wt = tmp.path().join("wt-moved");
+    let swap_hook = |_: &Path, _: &Path| -> Result<(), String> {
+        fs::rename(&wt, &moved_wt).map_err(|e| e.to_string())?;
+        fs::rename(&decoy, &wt).map_err(|e| e.to_string())?;
+        Ok(())
+    };
+    let race_hooks = OpenHooks {
+        owner_check: None,
+        before_open: Some(&swap_hook),
+    };
+    let swap_err = open_fail_closed_with_config_override(
+        &wt,
+        &env,
+        &race_hooks,
+        &dest_opened.effective_records,
+    )
+    .unwrap_err();
+    assert!(
+        swap_err.contains("opened repository changed during discovery"),
+        "expected post-open identity rejection, got: {swap_err}"
+    );
+    fs::rename(&wt, &decoy).unwrap();
+    fs::rename(&moved_wt, &wt).unwrap();
+
+    // 4. Unsupported repository format version is still rejected.
+    let cfg_path = repo.join(".git/config");
+    let orig_cfg = fs::read_to_string(&cfg_path).unwrap();
+    fs::write(
+        &cfg_path,
+        format!("{orig_cfg}\n[core]\n\trepositoryformatversion = 2\n"),
+    )
+    .unwrap();
+    let fmt_err = open_fail_closed_with_config_override(
+        &wt,
+        &env,
+        &OpenHooks::default(),
+        &dest_opened.effective_records,
+    )
+    .unwrap_err();
+    assert!(
+        fmt_err.contains("unsupported repository format version"),
+        "expected repository format rejection, got: {fmt_err}"
     );
 }

@@ -1658,6 +1658,33 @@ pub fn open_fail_closed(
     env: &DiscoveryEnv,
     hooks: &OpenHooks<'_>,
 ) -> Result<OpenedRepository, String> {
+    open_fail_closed_inner(start, env, hooks, None)
+}
+
+/// Fail-closed repository discovery and opening using caller-supplied frozen
+/// effective configuration records instead of evaluating the discovered
+/// checkout's own conditional includes and worktree config.
+///
+/// Enforces the same protected-config, repository ownership, layout, format,
+/// and post-open identity checks as `open_fail_closed`, while preflighting and
+/// applying auxiliary config (`core.excludesFile`, `core.attributesFile`, and
+/// `<commondir>/info/{exclude,attributes}`) from `effective_records_override`
+/// from the start.
+pub fn open_fail_closed_with_config_override(
+    start: &Path,
+    env: &DiscoveryEnv,
+    hooks: &OpenHooks<'_>,
+    effective_records_override: &[ConfigRecord],
+) -> Result<OpenedRepository, String> {
+    open_fail_closed_inner(start, env, hooks, Some(effective_records_override))
+}
+
+fn open_fail_closed_inner(
+    start: &Path,
+    env: &DiscoveryEnv,
+    hooks: &OpenHooks<'_>,
+    config_override: Option<&[ConfigRecord]>,
+) -> Result<OpenedRepository, String> {
     // 1. Validate environment & protected configuration BEFORE touching the repo.
     let protected = load_protected_config_parts(env)?;
     let protected_records = &protected.protected_records;
@@ -1861,76 +1888,95 @@ pub fn open_fail_closed(
     };
     validate_repository_format(&local_records)?;
 
-    // 8. Preflight ALL local includes and `config.worktree` (and its includes) BEFORE gix::open!
-    let full_ctx = IncludeContext {
-        git_dir: Some(&resolved_git_dir),
-        raw_git_dir: Some(&raw_git_dir),
-        branch: branch_name.as_deref(),
-        home: env.home.as_deref(),
-        protected_only: false,
-    };
-
-    let mut worktree_config_enabled = false;
-    for rec in &local_records {
-        if rec.key == "extensions.worktreeconfig" {
-            worktree_config_enabled = parse_git_bool(rec.value.as_deref())
-                .map_err(|_| "invalid extensions.worktreeConfig".to_string())?;
-        }
-    }
-
+    // 8. Preflight ALL local includes and `config.worktree` (and its includes) BEFORE gix::open,
+    //    or use the caller-supplied frozen destination config override directly.
     let worktree_cfg_path = resolved_git_dir.join("config.worktree");
-    let wt_records = if worktree_config_enabled {
-        match read_bounded_regular_file(&worktree_cfg_path, true, MAX_CONFIG_BYTES) {
-            Ok((bytes, _)) => parse_config_bytes_safe(
-                &bytes,
-                Some(worktree_cfg_path.clone()),
-                ConfigScope::Worktree,
-            )?,
-            Err(SafeFsError::NotFound) => Vec::new(),
-            Err(_) => return Err("cannot read ordinary Git configuration".to_string()),
+    let effective_records = match config_override {
+        Some(override_records) => {
+            // Still reject non-regular / oversized config.worktree if present on disk.
+            match read_bounded_regular_file(&worktree_cfg_path, true, MAX_CONFIG_BYTES) {
+                Ok(_) | Err(SafeFsError::NotFound) => {}
+                Err(_) => return Err("cannot read ordinary Git configuration".to_string()),
+            }
+            override_records.to_vec()
         }
-    } else {
-        // Still reject non-regular / oversized config.worktree if present on disk.
-        match read_bounded_regular_file(&worktree_cfg_path, true, MAX_CONFIG_BYTES) {
-            Ok(_) | Err(SafeFsError::NotFound) => Vec::new(),
-            Err(_) => return Err("cannot read ordinary Git configuration".to_string()),
+        None => {
+            let full_ctx = IncludeContext {
+                git_dir: Some(&resolved_git_dir),
+                raw_git_dir: Some(&raw_git_dir),
+                branch: branch_name.as_deref(),
+                home: env.home.as_deref(),
+                protected_only: false,
+            };
+
+            let mut worktree_config_enabled = false;
+            for rec in &local_records {
+                if rec.key == "extensions.worktreeconfig" {
+                    worktree_config_enabled = parse_git_bool(rec.value.as_deref())
+                        .map_err(|_| "invalid extensions.worktreeConfig".to_string())?;
+                }
+            }
+
+            let wt_records = if worktree_config_enabled {
+                match read_bounded_regular_file(&worktree_cfg_path, true, MAX_CONFIG_BYTES) {
+                    Ok((bytes, _)) => parse_config_bytes_safe(
+                        &bytes,
+                        Some(worktree_cfg_path.clone()),
+                        ConfigScope::Worktree,
+                    )?,
+                    Err(SafeFsError::NotFound) => Vec::new(),
+                    Err(_) => return Err("cannot read ordinary Git configuration".to_string()),
+                }
+            } else {
+                // Still reject non-regular / oversized config.worktree if present on disk.
+                match read_bounded_regular_file(&worktree_cfg_path, true, MAX_CONFIG_BYTES) {
+                    Ok(_) | Err(SafeFsError::NotFound) => Vec::new(),
+                    Err(_) => return Err("cannot read ordinary Git configuration".to_string()),
+                }
+            };
+
+            let mut combined_before_worktree = protected.raw_file_records;
+            combined_before_worktree.extend(local_records);
+
+            let remote_urls = prescan_remote_urls(
+                &[
+                    &combined_before_worktree,
+                    &wt_records,
+                    &protected.raw_cmd_records,
+                ],
+                &full_ctx,
+                true,
+            )?;
+
+            let mut effective_records = evaluate_records_with_includes(
+                &combined_before_worktree,
+                &full_ctx,
+                true,
+                false,
+                &remote_urls,
+            )?;
+            if worktree_config_enabled {
+                let expanded_wt = evaluate_records_with_includes(
+                    &wt_records,
+                    &full_ctx,
+                    true,
+                    false,
+                    &remote_urls,
+                )?;
+                effective_records.extend(expanded_wt);
+            }
+            // Evaluate raw command-scope records once with full context (command overrides win last).
+            let expanded_cmd_full = evaluate_records_with_includes(
+                &protected.raw_cmd_records,
+                &full_ctx,
+                true,
+                true,
+                &remote_urls,
+            )?;
+            effective_records.extend(expanded_cmd_full);
+            effective_records
         }
     };
-
-    let mut combined_before_worktree = protected.raw_file_records;
-    combined_before_worktree.extend(local_records);
-
-    let remote_urls = prescan_remote_urls(
-        &[
-            &combined_before_worktree,
-            &wt_records,
-            &protected.raw_cmd_records,
-        ],
-        &full_ctx,
-        true,
-    )?;
-
-    let mut effective_records = evaluate_records_with_includes(
-        &combined_before_worktree,
-        &full_ctx,
-        true,
-        false,
-        &remote_urls,
-    )?;
-    if worktree_config_enabled {
-        let expanded_wt =
-            evaluate_records_with_includes(&wt_records, &full_ctx, true, false, &remote_urls)?;
-        effective_records.extend(expanded_wt);
-    }
-    // Evaluate raw command-scope records once with full context (command overrides win last).
-    let expanded_cmd_full = evaluate_records_with_includes(
-        &protected.raw_cmd_records,
-        &full_ctx,
-        true,
-        true,
-        &remote_urls,
-    )?;
-    effective_records.extend(expanded_cmd_full);
 
     // Preflight effective `core.excludesFile`, `core.attributesFile`, and
     // `<commondir>/info/{exclude,attributes}` BEFORE gix::open!
@@ -2257,19 +2303,6 @@ pub(crate) fn apply_effective_config(
     *snap = cfg;
     snap.commit()
         .map_err(|e| format!("apply repository configuration: {e}"))?;
-    Ok(())
-}
-
-pub(crate) fn apply_effective_config_override(
-    opened: &mut OpenedRepository,
-    effective_records: Vec<ConfigRecord>,
-    env: &DiscoveryEnv,
-) -> Result<(), String> {
-    let info_rules =
-        preflight_excludes_and_attributes(&effective_records, &opened.common_dir, env)?;
-    apply_effective_config(&mut opened.repo, &effective_records, env)?;
-    opened.effective_records = effective_records;
-    opened.info_rules = info_rules;
     Ok(())
 }
 
