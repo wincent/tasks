@@ -1,6 +1,6 @@
 # TASKS-561: Eliminate quadratic sparse checkout lookups in wide directories
 
-Status: active
+Status: merged
 
 ## Description
 
