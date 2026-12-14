@@ -659,7 +659,7 @@ struct CleanupPass<'a> {
     tips: HashMap<(String, String), Result<gix::ObjectId, String>>,
     integrated: HashMap<(gix::ObjectId, gix::ObjectId, String), bool>,
     preview_topics: Option<Result<TopicIndex, String>>,
-    committed_topics: HashMap<gix::ObjectId, TopicIndex>,
+    committed_topics: HashMap<gix::ObjectId, Result<TopicIndex, String>>,
     preview_reservations: Option<BranchReservations>,
 }
 
@@ -849,16 +849,19 @@ impl<'a> CleanupPass<'a> {
                     .to_string(),
             );
         }
-        if let std::collections::hash_map::Entry::Vacant(e) = self.committed_topics.entry(head_id) {
-            let raw = store
+        let committed = self.committed_topics.entry(head_id).or_insert_with(|| {
+            store
                 .committed_topics_at(head_id)
-                .map_err(|e| format!("cannot verify task destinations: {e}"))?;
-            e.insert(TopicIndex::from_topics(&raw));
+                .map(|raw| TopicIndex::from_topics(&raw))
+                .map_err(|e| format!("cannot verify task destinations: {e}"))
+        });
+        match committed {
+            Ok(idx) => idx.check(ref_name)?,
+            Err(e) => return Err(e.clone()),
         }
         let working = store
             .working_topics()
             .map_err(|e| format!("cannot verify task destinations: {e}"))?;
-        self.committed_topics[&head_id].check(ref_name)?;
         check_unrecorded_destination(&working, ref_name)
     }
 
@@ -978,16 +981,11 @@ fn clean_merged_worktree(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn clean_merged_branch(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
+fn preview_merged_branch(
     name: &str,
     target: &crate::inspect::RefTarget,
     retained: &[TaskCheckout],
-    number: usize,
     selected: &CleanupTarget,
-    apply: bool,
     pass: &mut CleanupPass<'_>,
 ) -> Result<(), String> {
     if target.symbolic {
@@ -1004,29 +1002,8 @@ fn clean_merged_branch(
             selected.destination
         ));
     }
-    if !apply {
-        pass.require_unrecorded_destination_preview(name)?;
-        return pass.check_preview_branch_reservations(retained, name);
-    }
-
-    // Keep the merge check and the metadata that selected its destination
-    // valid through deletion (ADR-0009).
-    let _metadata_lock = StateLock::acquire_with_timeout(
-        &metadata_lock_path(&opened.common_dir),
-        Duration::from_secs(30),
-    )
-    .map_err(|e| e.to_string())?;
-    let dest_ref = format!("refs/heads/{}", selected.destination);
-    let mut expected = BTreeMap::new();
-    expected.insert(name.to_owned(), Some(ref_id));
-    expected.insert(dest_ref, Some(tip));
-    expected.insert(STORE_BRANCH.to_string(), Some(selected.metadata));
-    let tx = RefTransaction::prepare(opened, Some(name), None, &expected, None, "")
-        .map_err(|e| e.to_string())?;
-    pass.verify_apply_metadata(number, selected, name)?;
-    let fresh = list_checkouts_for_cleanup(opened, env)?;
-    check_branch_reservations(&fresh, name)?;
-    tx.commit().map_err(|e| e.to_string())
+    pass.require_unrecorded_destination_preview(name)?;
+    pass.check_preview_branch_reservations(retained, name)
 }
 
 struct Pass2Branch<'a> {
@@ -1036,7 +1013,6 @@ struct Pass2Branch<'a> {
 }
 
 struct EligibleBranch<'a> {
-    idx: usize,
     name: &'a str,
     number: usize,
     ref_id: gix::ObjectId,
@@ -1044,25 +1020,51 @@ struct EligibleBranch<'a> {
     selected: CleanupTarget,
 }
 
-fn emit_pass2_outcomes(
-    candidates: &[Pass2Branch<'_>],
-    outcomes: &[Option<Result<(), String>>],
+enum PreflightOutcome<'a> {
+    Keep(String),
+    Eligible(EligibleBranch<'a>),
+}
+
+fn emit_pass2_outcome(
+    name: &str,
+    outcome: &Result<(), String>,
     out: &mut dyn Write,
     out_pres: Presentation,
 ) {
-    for (cand, outcome) in candidates.iter().zip(outcomes.iter()) {
-        let short = cand.name.strip_prefix("refs/heads/").unwrap_or(cand.name);
-        let label = format!("branch {short}");
-        let display = out_pres.inline(&label);
-        match outcome.as_ref().expect("pass 2 outcome populated") {
-            Err(reason) => {
-                let _ = writeln!(out, "Keep {display}: {}", out_pres.text(reason));
-            }
-            Ok(()) => {
-                let _ = writeln!(out, "Removed {display}");
-            }
+    let short = name.strip_prefix("refs/heads/").unwrap_or(name);
+    let label = format!("branch {short}");
+    let display = out_pres.inline(&label);
+    match outcome {
+        Err(reason) => {
+            let _ = writeln!(out, "Keep {display}: {}", out_pres.text(reason));
+        }
+        Ok(()) => {
+            let _ = writeln!(out, "Removed {display}");
         }
     }
+}
+
+fn verify_and_delete_branch_with_hook(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    cand: &EligibleBranch<'_>,
+    pass: &mut CleanupPass<'_>,
+    after_prepare: &mut impl FnMut(&str),
+) -> Result<(), String> {
+    // Keep the merge check, destination metadata, destination protection, and
+    // branch reservations valid inside the prepared ref transaction (ADR-0009).
+    let dest_ref = format!("refs/heads/{}", cand.selected.destination);
+    let mut expected = BTreeMap::new();
+    expected.insert(cand.name.to_owned(), Some(cand.ref_id));
+    expected.insert(dest_ref, Some(cand.tip));
+    expected.insert(STORE_BRANCH.to_string(), Some(cand.selected.metadata));
+    let tx = RefTransaction::prepare(opened, Some(cand.name), None, &expected, None, "")
+        .map_err(|e| e.to_string())?;
+    after_prepare(cand.name);
+    pass.verify_apply_metadata(cand.number, &cand.selected, cand.name)?;
+    let fresh = list_checkouts_for_cleanup(opened, env)?;
+    check_branch_reservations(&fresh, cand.name)?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1076,6 +1078,35 @@ fn run_apply_branch_pass(
     pass: &mut CleanupPass<'_>,
     out: &mut dyn Write,
     out_pres: Presentation,
+) {
+    run_apply_branch_pass_with_hooks(
+        opened,
+        env,
+        state_dir,
+        prefix,
+        task_branch_prefix,
+        branches,
+        pass,
+        out,
+        out_pres,
+        &mut || {},
+        &mut |_| {},
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_apply_branch_pass_with_hooks(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    state_dir: &Path,
+    prefix: &str,
+    task_branch_prefix: &str,
+    branches: &[(String, crate::inspect::RefTarget)],
+    pass: &mut CleanupPass<'_>,
+    out: &mut dyn Write,
+    out_pres: Presentation,
+    after_preflight: &mut impl FnMut(),
+    after_prepare: &mut impl FnMut(&str),
 ) {
     let candidates: Vec<Pass2Branch<'_>> = branches
         .iter()
@@ -1091,9 +1122,10 @@ fn run_apply_branch_pass(
         return;
     }
 
-    let mut outcomes: Vec<Option<Result<(), String>>> = vec![None; candidates.len()];
-
-    // Step 1: Unlocked preflight — batched destination selection + ancestry/merge simulation.
+    // Step 1: Speculative unlocked preflight — batched destination selection
+    // and ancestry/effective-merge filtering. No deletion relies on this
+    // preflight alone; every surviving branch revalidates mutable state inside
+    // its prepared ref transaction in Step 2.
     let preflight_numbers: Vec<usize> = candidates
         .iter()
         .map(|c| c.number)
@@ -1107,33 +1139,36 @@ fn run_apply_branch_pass(
     let dest_map = match preflight_targets {
         Ok(map) => map,
         Err(e) => {
-            for slot in &mut outcomes {
-                *slot = Some(Err(e.clone()));
+            for cand in &candidates {
+                emit_pass2_outcome(cand.name, &Err(e.clone()), out, out_pres);
             }
-            emit_pass2_outcomes(&candidates, &outcomes, out, out_pres);
             return;
         }
     };
 
     let mut tip_cache: HashMap<(String, String), Result<gix::ObjectId, String>> = HashMap::new();
     let mut preflight_checkouts: Option<Result<Vec<TaskCheckout>, String>> = None;
-    let mut eligible: Vec<EligibleBranch<'_>> = Vec::with_capacity(candidates.len());
+    let mut preflight: Vec<PreflightOutcome<'_>> = Vec::with_capacity(candidates.len());
 
-    for (idx, cand) in candidates.iter().enumerate() {
+    for cand in &candidates {
         let selected = match dest_map.get(&cand.number) {
             Some(Ok(target)) => target.clone(),
             Some(Err(e)) => {
-                outcomes[idx] = Some(Err(e.clone()));
+                preflight.push(PreflightOutcome::Keep(e.clone()));
                 continue;
             }
             None => unreachable!("all candidate task numbers were preflighted"),
         };
         if cand.target_ref.symbolic {
-            outcomes[idx] = Some(Err("symbolic branch refs are protected".to_string()));
+            preflight.push(PreflightOutcome::Keep(
+                "symbolic branch refs are protected".to_string(),
+            ));
             continue;
         }
         let Some(ref_id) = cand.target_ref.id else {
-            outcomes[idx] = Some(Err("symbolic branch refs are protected".to_string()));
+            preflight.push(PreflightOutcome::Keep(
+                "symbolic branch refs are protected".to_string(),
+            ));
             continue;
         };
         let tip_key = (
@@ -1153,7 +1188,7 @@ fn run_apply_branch_pass(
         {
             Ok(tip) => tip,
             Err(e) => {
-                outcomes[idx] = Some(Err(e));
+                preflight.push(PreflightOutcome::Keep(e));
                 continue;
             }
         };
@@ -1176,238 +1211,83 @@ fn run_apply_branch_pass(
             }
         };
         match integrated {
-            Ok(true) => eligible.push(EligibleBranch {
-                idx,
+            Ok(true) => preflight.push(PreflightOutcome::Eligible(EligibleBranch {
                 name: cand.name,
                 number: cand.number,
                 ref_id,
                 tip,
                 selected,
-            }),
-            Ok(false) => {
-                outcomes[idx] = Some(Err(format!(
-                    "branch is not merged into local {}",
-                    selected.destination
-                )));
-            }
-            Err(e) => {
-                outcomes[idx] = Some(Err(e));
-            }
+            })),
+            Ok(false) => preflight.push(PreflightOutcome::Keep(format!(
+                "branch is not merged into local {}",
+                selected.destination
+            ))),
+            Err(e) => preflight.push(PreflightOutcome::Keep(e)),
         }
     }
 
-    if eligible.is_empty() {
-        emit_pass2_outcomes(&candidates, &outcomes, out, out_pres);
-        return;
-    }
+    after_preflight();
 
-    // Step 2: Try-lock eligible branches' task locks in ascending task-number order,
-    // skipping busy tasks individually while preserving lock ordering.
-    let eligible_numbers: BTreeSet<usize> = eligible.iter().map(|c| c.number).collect();
-    let mut held_task_locks: BTreeMap<usize, StateLock> = BTreeMap::new();
-    let mut task_lock_errors: HashMap<usize, String> = HashMap::new();
-    for n in eligible_numbers {
-        match acquire_task_lock(state_dir, prefix, n) {
-            Ok(lock) => {
-                held_task_locks.insert(n, lock);
+    // Step 2: Process candidates in exact ref-name order while holding at most
+    // one live task lock at a time (`task_lock` -> `metadata_lock` -> ref locks).
+    // Contiguous eligible branches sharing the same task number (for example
+    // `task/foo-1` and `task/foo-1-99999`) share that single task lock while
+    // preparing and revalidating independent ref transactions per branch.
+    let mut idx = 0;
+    while idx < preflight.len() {
+        match &preflight[idx] {
+            PreflightOutcome::Keep(reason) => {
+                emit_pass2_outcome(candidates[idx].name, &Err(reason.clone()), out, out_pres);
+                idx += 1;
             }
-            Err(e) => {
-                task_lock_errors.insert(n, e);
-            }
-        }
-    }
-
-    let mut locked: Vec<EligibleBranch<'_>> = Vec::with_capacity(eligible.len());
-    for cand in eligible {
-        if let Some(err) = task_lock_errors.get(&cand.number) {
-            outcomes[cand.idx] = Some(Err(err.clone()));
-        } else {
-            locked.push(cand);
-        }
-    }
-
-    if !locked.is_empty() {
-        // Step 3: Acquire metadata lock once for the batch (task_lock -> metadata_lock -> ref locks).
-        match StateLock::acquire_with_timeout(
-            &metadata_lock_path(&opened.common_dir),
-            Duration::from_secs(30),
-        ) {
-            Err(e) => {
-                let err = e.to_string();
-                for cand in locked {
-                    outcomes[cand.idx] = Some(Err(err.clone()));
+            PreflightOutcome::Eligible(first) => {
+                let task_number = first.number;
+                let mut end = idx + 1;
+                while end < preflight.len() {
+                    if let PreflightOutcome::Eligible(next) = &preflight[end] {
+                        if next.number == task_number {
+                            end += 1;
+                            continue;
+                        }
+                    }
+                    break;
                 }
-            }
-            Ok(_metadata_lock) => {
-                verify_and_delete_locked_branches(opened, env, locked, pass, &mut outcomes);
-            }
-        }
-    }
 
-    drop(held_task_locks);
-    emit_pass2_outcomes(&candidates, &outcomes, out, out_pres);
-}
+                let group_outcomes: Vec<Result<(), String>> =
+                    match acquire_task_lock(state_dir, prefix, task_number) {
+                        Err(e) => vec![Err(e); end - idx],
+                        Ok(_task_lock) => match StateLock::acquire_with_timeout(
+                            &metadata_lock_path(&opened.common_dir),
+                            Duration::from_secs(30),
+                        ) {
+                            Err(e) => {
+                                let err = e.to_string();
+                                vec![Err(err); end - idx]
+                            }
+                            Ok(_metadata_lock) => preflight[idx..end]
+                                .iter()
+                                .map(|item| match item {
+                                    PreflightOutcome::Eligible(cand) => {
+                                        verify_and_delete_branch_with_hook(
+                                            opened,
+                                            env,
+                                            cand,
+                                            pass,
+                                            after_prepare,
+                                        )
+                                    }
+                                    PreflightOutcome::Keep(_) => unreachable!(),
+                                })
+                                .collect(),
+                        },
+                    };
 
-fn verify_and_delete_locked_branches(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
-    locked: Vec<EligibleBranch<'_>>,
-    pass: &mut CleanupPass<'_>,
-    outcomes: &mut [Option<Result<(), String>>],
-) {
-    let fresh_store = match TaskStore::open(opened, env) {
-        Ok(s) => s,
-        Err(e) => {
-            for cand in locked {
-                outcomes[cand.idx] = Some(Err(e.clone()));
-            }
-            return;
-        }
-    };
-
-    let locked_numbers: Vec<usize> = locked
-        .iter()
-        .map(|c| c.number)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let reverified_map = match cleanup_destinations_with_store(&fresh_store, &locked_numbers) {
-        Ok(m) => m,
-        Err(e) => {
-            for cand in locked {
-                outcomes[cand.idx] = Some(Err(e.clone()));
-            }
-            return;
-        }
-    };
-
-    let mut verified: Vec<EligibleBranch<'_>> = Vec::with_capacity(locked.len());
-    for cand in locked {
-        match reverified_map.get(&cand.number) {
-            Some(Ok(reverified)) if *reverified == cand.selected => verified.push(cand),
-            Some(Ok(reverified)) => {
-                let err = if reverified.destination != cand.selected.destination {
-                    format!(
-                        "task destination changed from {:?} to {:?} during cleanup; retry",
-                        cand.selected.destination, reverified.destination
-                    )
-                } else {
-                    "task metadata changed during cleanup; retry".to_string()
-                };
-                outcomes[cand.idx] = Some(Err(err));
-            }
-            Some(Err(e)) => {
-                outcomes[cand.idx] = Some(Err(e.clone()));
-            }
-            None => unreachable!("all locked task numbers were re-verified"),
-        }
-    }
-
-    if verified.is_empty() {
-        return;
-    }
-
-    let head_id = match fresh_store
-        .current_head_id()
-        .map_err(|e| format!("cannot verify task destinations: {e}"))
-    {
-        Ok(id) => id,
-        Err(e) => {
-            for cand in verified {
-                outcomes[cand.idx] = Some(Err(e.clone()));
-            }
-            return;
-        }
-    };
-
-    let mut pinned: Vec<EligibleBranch<'_>> = Vec::with_capacity(verified.len());
-    for cand in verified {
-        if cand.selected.metadata != head_id {
-            outcomes[cand.idx] = Some(Err(
-                "cannot verify task destinations: task metadata changed during cleanup; retry"
-                    .to_string(),
-            ));
-        } else {
-            pinned.push(cand);
-        }
-    }
-
-    if pinned.is_empty() {
-        return;
-    }
-
-    if let std::collections::hash_map::Entry::Vacant(e) = pass.committed_topics.entry(head_id) {
-        match fresh_store
-            .committed_topics_at(head_id)
-            .map_err(|err| format!("cannot verify task destinations: {err}"))
-        {
-            Ok(raw) => {
-                e.insert(TopicIndex::from_topics(&raw));
-            }
-            Err(err) => {
-                for cand in pinned {
-                    outcomes[cand.idx] = Some(Err(err.clone()));
+                for (cand, outcome) in candidates[idx..end].iter().zip(group_outcomes.iter()) {
+                    emit_pass2_outcome(cand.name, outcome, out, out_pres);
                 }
-                return;
+                idx = end;
             }
         }
-    }
-
-    let working_idx = match fresh_store
-        .working_topics()
-        .map_err(|e| format!("cannot verify task destinations: {e}"))
-    {
-        Ok(working) => TopicIndex::from_topics(&working),
-        Err(e) => {
-            for cand in pinned {
-                outcomes[cand.idx] = Some(Err(e.clone()));
-            }
-            return;
-        }
-    };
-
-    let committed_idx = &pass.committed_topics[&head_id];
-    let mut unrecorded: Vec<EligibleBranch<'_>> = Vec::with_capacity(pinned.len());
-    for cand in pinned {
-        if let Err(e) = committed_idx
-            .check(cand.name)
-            .and_then(|()| working_idx.check(cand.name))
-        {
-            outcomes[cand.idx] = Some(Err(e));
-        } else {
-            unrecorded.push(cand);
-        }
-    }
-
-    if unrecorded.is_empty() {
-        return;
-    }
-
-    let fresh_checkouts = match list_checkouts_for_cleanup(opened, env) {
-        Ok(entries) => entries,
-        Err(e) => {
-            for cand in unrecorded {
-                outcomes[cand.idx] = Some(Err(e.clone()));
-            }
-            return;
-        }
-    };
-    let reservations = collect_branch_reservations(&fresh_checkouts);
-
-    for cand in unrecorded {
-        if let Err(e) = reservations.check(cand.name) {
-            outcomes[cand.idx] = Some(Err(e));
-            continue;
-        }
-        let dest_ref = format!("refs/heads/{}", cand.selected.destination);
-        let mut expected = BTreeMap::new();
-        expected.insert(cand.name.to_owned(), Some(cand.ref_id));
-        expected.insert(dest_ref, Some(cand.tip));
-        expected.insert(STORE_BRANCH.to_string(), Some(cand.selected.metadata));
-        let res = RefTransaction::prepare(opened, Some(cand.name), None, &expected, None, "")
-            .and_then(|tx| tx.commit())
-            .map_err(|e| e.to_string());
-        outcomes[cand.idx] = Some(res);
     }
 }
 
@@ -1560,9 +1440,7 @@ pub fn run_cleanup(
             let label = format!("branch {short}");
             attempt(n, &label, &mut pass, &mut |pass| {
                 let selected = pass.select_destination(n)?;
-                clean_merged_branch(
-                    opened, env, name, target_ref, &retained, n, &selected, false, pass,
-                )
+                preview_merged_branch(name, target_ref, &retained, &selected, pass)
             });
         }
     }
@@ -1733,31 +1611,41 @@ mod tests {
         assert!(wt1_path.exists(), "worktree must not be deleted");
         run_git(&tasks_wt, &["checkout", "--", "UNIT-1 Worktree.md"]);
 
-        // 2. Branch: select_destination succeeds, then uncommitted Topic: edit arrives
-        //    before clean_merged_branch acquires locks.
+        // 2. Live Pass 2 branch path: batched preflight succeeds, then an
+        //    uncommitted `Topic:` edit arrives before the prepared ref
+        //    transaction commits.
         let selected2 = pass.select_destination(2).unwrap();
         assert_eq!(selected2.destination, "main");
         let target2 = reference_exact(&opened, "refs/heads/task/unit-2").unwrap();
-        fs::write(
-            tasks_wt.join("UNIT-2 Branch.md"),
-            "# UNIT-2: Branch\n\nStatus: open\nTopic: other\n\n## Description\n\nEdited.\n",
-        )
-        .unwrap();
-        let err = clean_merged_branch(
+        let branches2 = vec![("refs/heads/task/unit-2".to_string(), target2)];
+        let mut out2 = Vec::new();
+        let mut after_preflight_ran = false;
+        run_apply_branch_pass_with_hooks(
             &opened,
             &env,
-            "refs/heads/task/unit-2",
-            &target2,
-            &entries,
-            2,
-            &selected2,
-            true,
+            &state_dir,
+            "UNIT",
+            "task/",
+            &branches2,
             &mut pass,
-        )
-        .unwrap_err();
+            &mut out2,
+            Presentation::new(false, None, None, 0),
+            &mut || {
+                after_preflight_ran = true;
+                fs::write(
+                    tasks_wt.join("UNIT-2 Branch.md"),
+                    "# UNIT-2: Branch\n\nStatus: open\nTopic: other\n\n## Description\n\nEdited.\n",
+                )
+                .unwrap();
+            },
+            &mut |_| {},
+        );
+        assert!(after_preflight_ran);
+        let out2_str = String::from_utf8(out2).unwrap();
         assert!(
-            err.contains("uncommitted changes"),
-            "expected uncommitted changes error for branch, got: {err}"
+            out2_str.contains("Keep branch task/unit-2: ")
+                && out2_str.contains("uncommitted changes"),
+            "expected uncommitted changes error for Pass 2 branch, got: {out2_str}"
         );
         assert!(
             reference_exact(&opened, "refs/heads/task/unit-2").is_ok(),
@@ -1765,30 +1653,38 @@ mod tests {
         );
         run_git(&tasks_wt, &["checkout", "--", "UNIT-2 Branch.md"]);
 
-        // 3. Previously ticketless branch: untracked ticket with conflict markers arrives
-        //    after select_destination.
-        let selected3 = pass.select_destination(3).unwrap();
+        // 3. Previously ticketless branch on the live Pass 2 path: untracked
+        //    ticket with conflict markers materializes after preflight.
         let target3 = reference_exact(&opened, "refs/heads/task/unit-3").unwrap();
-        fs::write(
-            tasks_wt.join("UNIT-3 Untracked.md"),
-            "# UNIT-3: Untracked\n\n<<<<<<< HEAD\nTopic: a\n=======\nTopic: b\n>>>>>>> branch\n",
-        )
-        .unwrap();
-        let err = clean_merged_branch(
+        let branches3 = vec![("refs/heads/task/unit-3".to_string(), target3)];
+        let mut out3 = Vec::new();
+        let mut after_preflight_ran = false;
+        run_apply_branch_pass_with_hooks(
             &opened,
             &env,
-            "refs/heads/task/unit-3",
-            &target3,
-            &entries,
-            3,
-            &selected3,
-            true,
+            &state_dir,
+            "UNIT",
+            "task/",
+            &branches3,
             &mut pass,
-        )
-        .unwrap_err();
+            &mut out3,
+            Presentation::new(false, None, None, 0),
+            &mut || {
+                after_preflight_ran = true;
+                fs::write(
+                    tasks_wt.join("UNIT-3 Untracked.md"),
+                    "# UNIT-3: Untracked\n\n<<<<<<< HEAD\nTopic: a\n=======\nTopic: b\n>>>>>>> branch\n",
+                )
+                .unwrap();
+            },
+            &mut |_| {},
+        );
+        assert!(after_preflight_ran);
+        let out3_str = String::from_utf8(out3).unwrap();
         assert!(
-            err.contains("uncommitted changes"),
-            "expected uncommitted changes error for untracked ticket, got: {err}"
+            out3_str.contains("Keep branch task/unit-3: ")
+                && out3_str.contains("uncommitted changes"),
+            "expected uncommitted changes error for untracked ticket on Pass 2, got: {out3_str}"
         );
         assert!(
             reference_exact(&opened, "refs/heads/task/unit-3").is_ok(),
@@ -2036,5 +1932,291 @@ mod tests {
                 .contains("uncommitted changes")
         );
         assert_eq!(batched[&99].as_ref().unwrap().destination, "main");
+    }
+
+    #[test]
+    fn pass2_apply_revalidates_mutable_state_inside_prepared_ref_transaction() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        fs::write(repo_dir.join("f.txt"), "v1\n").unwrap();
+        run_git(&repo_dir, &["add", "f.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "c1"]);
+
+        let env = test_env(tmp.path());
+        let sig_env = SignatureEnv {
+            author_name: Some("Test".to_string()),
+            author_email: Some("test@example.invalid".to_string()),
+            committer_name: Some("Test".to_string()),
+            committer_email: Some("test@example.invalid".to_string()),
+            ..SignatureEnv::default()
+        };
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "TX", None, &sig_env, true).unwrap();
+        store
+            .commit_changes(
+                &[
+                    ("TX-1 Checkout.md", b"# TX-1: Checkout\n\nStatus: done\n"),
+                    ("TX-2 Rebase.md", b"# TX-2: Rebase\n\nStatus: done\n"),
+                    ("TX-3 Bisect.md", b"# TX-3: Bisect\n\nStatus: done\n"),
+                    ("TX-4 Dirty.md", b"# TX-4: Dirty\n\nStatus: done\n"),
+                    // TX-5 intentionally absent (ticketless at preflight).
+                    ("TX-6 Topic.md", b"# TX-6: Topic\n\nStatus: done\n"),
+                    ("TX-7 Clean.md", b"# TX-7: Clean\n\nStatus: done\n"),
+                ],
+                &[],
+                "seed tx tickets",
+                &sig_env,
+            )
+            .unwrap();
+        let tasks_wt = store.worktree_path.clone();
+
+        let wt_det = fs::canonicalize(tmp.path()).unwrap().join("wt-det");
+        run_git(
+            &repo_dir,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt_det.to_str().unwrap(),
+                "main",
+            ],
+        );
+        let det_gitdir = opened.common_dir.join("worktrees/wt-det");
+
+        for n in 1..=7 {
+            run_git(&repo_dir, &["branch", &format!("task/tx-{n}"), "main"]);
+        }
+
+        let state_dir = repo_state_dir(&opened.common_dir);
+        ensure_state_dir(&state_dir).unwrap();
+        let branches: Vec<(String, crate::inspect::RefTarget)> =
+            references_with_prefix(&opened, "refs/heads/task/tx-")
+                .unwrap()
+                .into_iter()
+                .collect();
+        let mut pass = CleanupPass::new(&opened, &env, true, Vec::new());
+        let mut out = Vec::new();
+        let mut seen_prepared: Vec<String> = Vec::new();
+
+        run_apply_branch_pass_with_hooks(
+            &opened,
+            &env,
+            &state_dir,
+            "TX",
+            "task/",
+            &branches,
+            &mut pass,
+            &mut out,
+            Presentation::new(false, None, None, 0),
+            &mut || {},
+            &mut |ref_name| {
+                // Verify all three pinned ref locks are live on disk before
+                // mutable-state revalidation runs.
+                assert!(
+                    opened.common_dir.join(format!("{ref_name}.lock")).exists(),
+                    "expected prepared target ref lock for {ref_name}"
+                );
+                assert!(
+                    opened.common_dir.join("refs/heads/main.lock").exists(),
+                    "expected prepared destination ref lock for {ref_name}"
+                );
+                assert!(
+                    opened.common_dir.join("refs/heads/tasks.lock").exists(),
+                    "expected prepared metadata ref lock for {ref_name}"
+                );
+                seen_prepared.push(ref_name.to_owned());
+
+                // Mutate non-ref state AFTER `RefTransaction::prepare` without
+                // touching any pinned ref OID.
+                match ref_name {
+                    "refs/heads/task/tx-1" => {
+                        fs::write(opened.git_dir.join("HEAD"), "ref: refs/heads/task/tx-1\n")
+                            .unwrap();
+                    }
+                    "refs/heads/task/tx-2" => {
+                        fs::create_dir_all(det_gitdir.join("rebase-merge")).unwrap();
+                        fs::write(
+                            det_gitdir.join("rebase-merge/head-name"),
+                            "refs/heads/task/tx-2\n",
+                        )
+                        .unwrap();
+                    }
+                    "refs/heads/task/tx-3" => {
+                        fs::write(det_gitdir.join("BISECT_START"), "refs/heads/task/tx-3\n")
+                            .unwrap();
+                    }
+                    "refs/heads/task/tx-4" => {
+                        fs::write(
+                            tasks_wt.join("TX-4 Dirty.md"),
+                            "# TX-4: Dirty\n\nStatus: done\nTopic: other\n",
+                        )
+                        .unwrap();
+                    }
+                    "refs/heads/task/tx-5" => {
+                        fs::write(
+                            tasks_wt.join("TX-5 New.md"),
+                            "# TX-5: New\n\nStatus: open\nTopic: other\n",
+                        )
+                        .unwrap();
+                    }
+                    "refs/heads/task/tx-6" => {
+                        fs::write(
+                            tasks_wt.join("TX-99 Protector.md"),
+                            "# TX-99: Protector\n\nStatus: open\nTopic: task/tx-6\n",
+                        )
+                        .unwrap();
+                    }
+                    "refs/heads/task/tx-7" => {}
+                    other => panic!("unexpected branch: {other}"),
+                }
+            },
+        );
+
+        assert_eq!(seen_prepared.len(), 7);
+        let out_str = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 7, "unexpected output:\n{out_str}");
+        assert!(
+            lines[0].contains("Keep branch task/tx-1: still checked out at "),
+            "got: {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("Keep branch task/tx-2: rebase at ")
+                && lines[1].contains("still uses the branch"),
+            "got: {}",
+            lines[1]
+        );
+        assert!(
+            lines[2].contains("Keep branch task/tx-3: bisect at ")
+                && lines[2].contains("still uses the branch"),
+            "got: {}",
+            lines[2]
+        );
+        assert!(
+            lines[3].contains("Keep branch task/tx-4: ")
+                && lines[3].contains("uncommitted changes"),
+            "got: {}",
+            lines[3]
+        );
+        assert!(
+            lines[4].contains("Keep branch task/tx-5: ")
+                && lines[4].contains("uncommitted changes"),
+            "got: {}",
+            lines[4]
+        );
+        assert_eq!(
+            lines[5],
+            "Keep branch task/tx-6: branch is the recorded destination for TX-99; retarget that task first"
+        );
+        assert_eq!(lines[6], "Removed branch task/tx-7");
+
+        for kept in 1..=6 {
+            let ref_name = format!("refs/heads/task/tx-{kept}");
+            assert!(
+                reference_exact(&opened, &ref_name).is_ok(),
+                "{ref_name} must be preserved when state changes after prepare"
+            );
+            assert!(
+                !opened.common_dir.join(format!("{ref_name}.lock")).exists(),
+                "stale ref lock left behind for {ref_name}"
+            );
+        }
+        assert!(
+            reference_exact(&opened, "refs/heads/task/tx-7").is_err(),
+            "untouched task/tx-7 should have been removed"
+        );
+        assert!(!opened.common_dir.join("refs/heads/main.lock").exists());
+        assert!(!opened.common_dir.join("refs/heads/tasks.lock").exists());
+    }
+
+    #[test]
+    fn pass2_apply_bounds_live_task_locks_to_one_task_at_a_time() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        fs::write(repo_dir.join("f.txt"), "v1\n").unwrap();
+        run_git(&repo_dir, &["add", "f.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "c1"]);
+
+        let env = test_env(tmp.path());
+        let sig_env = SignatureEnv {
+            author_name: Some("Test".to_string()),
+            author_email: Some("test@example.invalid".to_string()),
+            committer_name: Some("Test".to_string()),
+            committer_email: Some("test@example.invalid".to_string()),
+            ..SignatureEnv::default()
+        };
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        TaskStore::init(&opened, &env, "BND", None, &sig_env, true).unwrap();
+
+        let branch_names = [
+            "task/bnd-1",
+            "task/bnd-1-99999",
+            "task/bnd-2",
+            "task/bnd-3",
+            "task/bnd-4",
+            "task/bnd-5",
+            "task/bnd-6",
+        ];
+        for branch in branch_names {
+            run_git(&repo_dir, &["branch", branch, "main"]);
+        }
+
+        let state_dir = repo_state_dir(&opened.common_dir);
+        ensure_state_dir(&state_dir).unwrap();
+        let branches: Vec<(String, crate::inspect::RefTarget)> =
+            references_with_prefix(&opened, "refs/heads/task/bnd-")
+                .unwrap()
+                .into_iter()
+                .collect();
+        let mut pass = CleanupPass::new(&opened, &env, true, Vec::new());
+        let mut out = Vec::new();
+        let mut prepared_count = 0usize;
+
+        run_apply_branch_pass_with_hooks(
+            &opened,
+            &env,
+            &state_dir,
+            "BND",
+            "task/",
+            &branches,
+            &mut pass,
+            &mut out,
+            Presentation::new(false, None, None, 0),
+            &mut || {},
+            &mut |ref_name| {
+                prepared_count += 1;
+                let current = task_branch_number("BND", "task/", ref_name).unwrap();
+                let held: Vec<usize> = (1..=6)
+                    .filter(|&n| {
+                        probe_lock_held(&task_lock_path(&state_dir, "BND", n)).unwrap_or(false)
+                    })
+                    .collect();
+                assert_eq!(
+                    held,
+                    vec![current],
+                    "expected only current task {current} lock held while processing {ref_name}, got: {held:?}"
+                );
+            },
+        );
+
+        assert_eq!(prepared_count, branch_names.len());
+        for n in 1..=6 {
+            assert!(
+                !probe_lock_held(&task_lock_path(&state_dir, "BND", n)).unwrap_or(false),
+                "task lock {n} must be released after pass 2 finishes"
+            );
+        }
+        let out_str = String::from_utf8(out).unwrap();
+        let expected: Vec<String> = branch_names
+            .iter()
+            .map(|b| format!("Removed branch {b}"))
+            .collect();
+        let actual: Vec<&str> = out_str.lines().collect();
+        assert_eq!(actual, expected);
     }
 }
