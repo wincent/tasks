@@ -400,6 +400,41 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
     assert!(rec2.reason.contains("Command failed (exit 7)"));
 }
 
+#[test]
+fn launch_rejects_valueless_hooks_path_in_fresh_and_reused_task_checkout() {
+    let env = TestEnv::new("HK");
+    env.create_task("Invalid hooks path", "body");
+    let pi_invoked = env.tmp.path().join("pi-invoked");
+    env.install_mock_pi(&format!("#!/bin/sh\ntouch {:?}\nexit 0\n", pi_invoked));
+
+    let task_config = env.tmp.path().join("task.gitconfig");
+    fs::write(&task_config, "[core]\n\thooksPath\n").unwrap();
+    run_git(
+        &env.repo_dir,
+        &[
+            "config",
+            "includeIf.onbranch:task/**.path",
+            task_config.to_str().unwrap(),
+        ],
+    );
+
+    let (code, _, err) = env.run_tasks(&["run", "1", "--no-merge"], &[]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("core.hooksPath requires a value"), "{err}");
+    assert!(!pi_invoked.exists());
+    let session = read_task_session(&env.state_dir(), 1).unwrap().unwrap();
+    assert!(
+        std::path::Path::new(&session.worktree)
+            .join(".git")
+            .is_file()
+    );
+
+    let (code, _, err) = env.run_tasks(&["run", "1", "--no-merge"], &[]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("core.hooksPath requires a value"), "{err}");
+    assert!(!pi_invoked.exists());
+}
+
 // `checkout-<hash>.json` fallback resumes the same Pi session when
 // `claim-<N>.json` is removed, and corrupt or symlinked session files fail closed.
 #[test]

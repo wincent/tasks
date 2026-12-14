@@ -25,7 +25,7 @@ When parsing repository or included Git configuration files:
 - Parse configuration bytes in memory using `gix_config::parse::Events::from_bytes` without letting `gix-config` touch disk or follow includes directly, reject NUL bytes, and walk `[include]` / `[includeIf]` through bounded regular-file reads with explicit depth and record-count caps.
 - Enforce regular-file checks and explicit size bounds (8 MiB for configs, 64 KiB for `commondir`/`HEAD`) on configuration inputs, and redact parser diagnostics so untrusted repositories cannot surface contents of arbitrary files through error messages.
 - Refuse configured external merge drivers (`merge.<name>.driver`, `merge.default`, and builtin-name shadowing) and external clean/smudge/process filters before running merge, checkout, or status, passing `drivers: Vec::new()` to `gix-merge` and `gix-filter` as defense-in-depth, and set `UnknownEncoding::Fail` on `gix-filter`.
-- Match Git's `core.hooksPath` semantics: treat an explicitly configured empty value as disabling hooks rather than resolving against the worktree root, and expand `~` paths respecting the command environment's `HOME`.
+- Match Git's `core.hooksPath` semantics: treat an explicitly configured empty value as disabling hooks rather than resolving against the worktree root, reject a valueless effective setting before publishing a fast-forward or launching Pi (including on resume), and expand `~` paths respecting the command environment's `HOME`.
 
 ### Eliminate `lstat`-to-`open` symlink and FIFO TOCTOU windows
 

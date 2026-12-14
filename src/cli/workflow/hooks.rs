@@ -5,7 +5,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::discovery::{DiscoveryEnv, OpenedRepository, expand_config_path};
+use crate::discovery::{ConfigRecord, DiscoveryEnv, OpenedRepository, expand_config_path};
 use crate::process::{RunResult, format_failure, signal_name};
 
 /// Resolve hooks directory matching Git's `core.hooksPath` (ADR-0008):
@@ -15,25 +15,37 @@ pub fn resolve_hooks_dir(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
 ) -> Result<Option<PathBuf>, String> {
-    let mut configured: Option<Option<String>> = None;
-    for rec in &opened.effective_records {
-        if rec.key == "core.hookspath" {
-            configured = Some(rec.value.clone());
-        }
-    }
+    resolve_hooks_dir_from_records(
+        &opened.effective_records,
+        env,
+        &opened.common_dir,
+        opened.work_dir.as_deref(),
+    )
+}
+
+pub(super) fn resolve_hooks_dir_from_records(
+    records: &[ConfigRecord],
+    env: &DiscoveryEnv,
+    common_dir: &Path,
+    work_dir: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    let configured = records
+        .iter()
+        .rev()
+        .find(|rec| rec.key == "core.hookspath")
+        .map(|rec| rec.value.as_deref());
     match configured {
-        Some(Some(v)) if v.is_empty() => Ok(None), // Empty disables hooks!
+        Some(Some("")) => Ok(None),
         Some(Some(v)) => {
-            let expanded = expand_config_path(&v, env.home.as_deref())?;
+            let expanded = expand_config_path(v, env.home.as_deref())?;
             if expanded.is_absolute() {
                 Ok(Some(expanded))
             } else {
-                let base = opened.work_dir.as_deref().unwrap_or(&opened.common_dir);
-                Ok(Some(base.join(expanded)))
+                Ok(Some(work_dir.unwrap_or(common_dir).join(expanded)))
             }
         }
         Some(None) => Err("core.hooksPath requires a value".to_string()),
-        None => Ok(Some(opened.common_dir.join("hooks"))),
+        None => Ok(Some(common_dir.join("hooks"))),
     }
 }
 
