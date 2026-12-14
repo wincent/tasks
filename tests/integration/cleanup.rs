@@ -1964,7 +1964,7 @@ fn cleanup_apply_waits_for_transient_metadata_lock() {
             "main",
         ],
     );
-    // Task 2: merged branch only (exercises `clean_merged_branch`).
+    // Task 2: merged branch only (exercises Pass 2 `run_apply_branch_pass`).
     run_git(&repo_dir, &["branch", "task/wait-2", "main"]);
 
     let env = clean_env(&home);
@@ -2040,7 +2040,7 @@ fn cleanup_apply_waits_for_transient_metadata_lock() {
         "task/wait-1 should be removed"
     );
 
-    // 2. `clean_merged_branch` waits for a transiently held `metadata_lock_path`
+    // 2. Pass 2 (`run_apply_branch_pass`) waits for a transiently held `metadata_lock_path`
     //    rather than skipping immediately with `resource busy`.
     let task_lock_2 = task_lock_path(&state_dir, "WAIT", 2);
     let held_meta = StateLock::try_exclusive(&meta_lock_path).unwrap();
@@ -2291,11 +2291,10 @@ fn cleanup_apply_worktree_re_verifies_untracked_ticket_under_lock() {
 #[test]
 fn cleanup_apply_branch_keeps_dirty_and_untracked_conflicted_tickets() {
     // End-to-end CLI smoke check for dirty committed and untracked conflicted
-    // tickets on branch-only cleanup candidates. Post-`select_destination`
-    // under-lock re-verification for `clean_merged_branch` is tested
-    // deterministically in-process by
-    // `clean_apply_re_verifies_ticket_cleanliness_and_target_after_select_destination`
-    // in `src/cli/workflow/cleanup.rs`.
+    // tickets on branch-only cleanup candidates. Post-preflight and
+    // post-prepare under-lock revalidation for Pass 2 is tested
+    // deterministically in-process in `src/cli/workflow/cleanup.rs` and via
+    // `cleanup_apply_pass2_revalidates_mutable_state_changed_after_batch_scan`.
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home, tasks_wt) = init_toctou_repo(&tmp);
 
@@ -2507,31 +2506,26 @@ fn cleanup_apply_pass2_batches_mixed_clean_dirty_busy_and_protected_branches() {
     );
 
     let lock_1 = task_lock_path(&state_dir, "BAT", 1);
-    let lock_2 = task_lock_path(&state_dir, "BAT", 2);
-    let lock_4 = task_lock_path(&state_dir, "BAT", 4);
-    let lock_8 = task_lock_path(&state_dir, "BAT", 8);
-    let lock_10 = task_lock_path(&state_dir, "BAT", 10);
     wait_until(
         Duration::from_secs(15),
-        "Pass 2 holding sorted task locks while blocked on metadata_lock",
+        "Pass 2 holding only task 1 lock while blocked on metadata_lock",
         || {
             if let Some(status) = child.try_wait().expect("try_wait cleanup --apply") {
                 panic!("cleanup --apply exited early ({status}) while metadata_lock was held");
             }
             probe_lock_held(&lock_1).unwrap_or(false)
-                && probe_lock_held(&lock_2).unwrap_or(false)
-                && probe_lock_held(&lock_10).unwrap_or(false)
         },
     );
-    // Ineligible branches (dirty BAT-4, unmerged BAT-8) must not have their task locks held.
-    assert!(
-        !probe_lock_held(&lock_4).unwrap(),
-        "dirty BAT-4 should fail preflight without acquiring task_lock"
-    );
-    assert!(
-        !probe_lock_held(&lock_8).unwrap(),
-        "unmerged BAT-8 should fail preflight without acquiring task_lock"
-    );
+    // Bounded live task locks: only the active task (BAT-1) may hold its task
+    // lock while blocked on metadata_lock; other eligible tasks and preflight-
+    // rejected tasks (dirty BAT-4, unmerged BAT-8) must not hold locks.
+    for other in [2, 4, 5, 6, 7, 8, 9, 10] {
+        let lock_other = task_lock_path(&state_dir, "BAT", other);
+        assert!(
+            !probe_lock_held(&lock_other).unwrap(),
+            "task lock for BAT-{other} must not be held while Pass 2 is blocked on BAT-1"
+        );
+    }
 
     // Dirty BAT-2 mid-flight before releasing metadata_lock.
     fs::write(
@@ -2612,6 +2606,144 @@ fn cleanup_apply_pass2_batches_mixed_clean_dirty_busy_and_protected_branches() {
         assert!(
             branch_exists(&repo_dir, &home, kept),
             "{kept} should have been preserved"
+        );
+    }
+}
+
+#[test]
+fn cleanup_apply_pass2_revalidates_mutable_state_changed_after_batch_scan() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo_with(&tmp, "MID", Some("main"), true);
+    let tasks_wt = repo_dir.join("tasks");
+    let wt_base = fs::canonicalize(tmp.path()).unwrap();
+
+    // Create a detached linked worktree so mid-pass rebase and bisect
+    // reservations can be injected after the Pass 2 batch scan completes.
+    let wt_det = wt_base.join("wt-mid-det");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_det.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let det_gitdir = repo_dir.join(".git/worktrees/wt-mid-det");
+
+    for n in 1..=8 {
+        run_git(&repo_dir, &["branch", &format!("task/mid-{n}"), "main"]);
+    }
+    for (rel, body) in [
+        ("MID-1 First.md", "# MID-1: First\n\nStatus: done\n"),
+        ("MID-2 Checkout.md", "# MID-2: Checkout\n\nStatus: done\n"),
+        ("MID-3 Rebase.md", "# MID-3: Rebase\n\nStatus: done\n"),
+        ("MID-4 Bisect.md", "# MID-4: Bisect\n\nStatus: done\n"),
+        ("MID-5 Dirty.md", "# MID-5: Dirty\n\nStatus: done\n"),
+        // MID-6 intentionally absent (ticketless during preflight).
+        ("MID-7 Topic.md", "# MID-7: Topic\n\nStatus: done\n"),
+        ("MID-8 Clean.md", "# MID-8: Clean\n\nStatus: done\n"),
+    ] {
+        fs::write(tasks_wt.join(rel), body).unwrap();
+    }
+    run_git(&tasks_wt, &["add", "."]);
+    run_git(&tasks_wt, &["commit", "-m", "seed mid-pass tickets"]);
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+    // Once `task/mid-1` finishes and emits its output line, Pass 2's shared
+    // preflight batch scan has already completed across all 8 branches. Mutate
+    // non-ref state for tasks 2..=7 without changing any pinned ref OID.
+    let mut out = TriggerWriter::new("Removed branch task/mid-1\n", || {
+        fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/task/mid-2\n").unwrap();
+        fs::create_dir_all(det_gitdir.join("rebase-merge")).unwrap();
+        fs::write(
+            det_gitdir.join("rebase-merge/head-name"),
+            "refs/heads/task/mid-3\n",
+        )
+        .unwrap();
+        fs::write(det_gitdir.join("BISECT_START"), "refs/heads/task/mid-4\n").unwrap();
+        fs::write(
+            tasks_wt.join("MID-5 Dirty.md"),
+            "# MID-5: Dirty\n\nStatus: done\nTopic: other\n",
+        )
+        .unwrap();
+        fs::write(
+            tasks_wt.join("MID-6 Untracked.md"),
+            "# MID-6: Untracked\n\nStatus: open\nTopic: other\n",
+        )
+        .unwrap();
+        fs::write(
+            tasks_wt.join("MID-99 Working topic.md"),
+            "# MID-99: Working topic\n\nStatus: open\nTopic: task/mid-7\n",
+        )
+        .unwrap();
+    });
+
+    apply_cleanup(
+        &repo_dir,
+        &opened,
+        &env,
+        "MID",
+        "task/",
+        None,
+        &test_sig_env(),
+        &mut out,
+        Presentation::new(false, None, None, 0),
+    )
+    .unwrap();
+    assert!(
+        out.fired(),
+        "expected TriggerWriter to fire after task/mid-1 removal"
+    );
+
+    let text = out.into_string();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 8, "unexpected output:\n{text}");
+    assert_eq!(lines[0], "Removed branch task/mid-1");
+    assert!(
+        lines[1].starts_with("Keep branch task/mid-2: still checked out at "),
+        "got: {}",
+        lines[1]
+    );
+    assert!(
+        lines[2].starts_with("Keep branch task/mid-3: rebase at ")
+            && lines[2].contains("still uses the branch"),
+        "got: {}",
+        lines[2]
+    );
+    assert!(
+        lines[3].starts_with("Keep branch task/mid-4: bisect at ")
+            && lines[3].contains("still uses the branch"),
+        "got: {}",
+        lines[3]
+    );
+    assert!(
+        lines[4].starts_with("Keep branch task/mid-5: ")
+            && lines[4].contains("uncommitted changes"),
+        "got: {}",
+        lines[4]
+    );
+    assert!(
+        lines[5].starts_with("Keep branch task/mid-6: ")
+            && lines[5].contains("uncommitted changes"),
+        "got: {}",
+        lines[5]
+    );
+    assert_eq!(
+        lines[6],
+        "Keep branch task/mid-7: branch is the recorded destination for MID-99; retarget that task first"
+    );
+    assert_eq!(lines[7], "Removed branch task/mid-8");
+
+    assert!(!branch_exists(&repo_dir, &home, "refs/heads/task/mid-1"));
+    assert!(!branch_exists(&repo_dir, &home, "refs/heads/task/mid-8"));
+    for n in 2..=7 {
+        assert!(
+            branch_exists(&repo_dir, &home, &format!("refs/heads/task/mid-{n}")),
+            "task/mid-{n} must be preserved after mid-pass mutation"
         );
     }
 }
