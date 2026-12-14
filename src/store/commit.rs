@@ -21,8 +21,9 @@ use crate::discovery::{
 use crate::inspect::{read_head, reference_exact, require_idle, status_and_index_audit};
 use crate::safe_fs::{
     FileIdentity, atomic_replace_worktree_file, create_private_temp_dir,
-    install_worktree_alias_rename, preflight_worktree_path_ancestors, remove_worktree_entry,
-    validate_worktree_rel_path, write_worktree_file_durable,
+    install_worktree_alias_rename, preflight_worktree_durable_create_only,
+    preflight_worktree_path_ancestors, remove_worktree_entry, validate_worktree_rel_path,
+    write_worktree_file_durable,
 };
 use crate::signing::{parse_signing_policy, sign_payload};
 use crate::state::DurableBatch;
@@ -206,6 +207,11 @@ impl<'a> TaskStore<'a> {
                 &spec.moves,
             )?;
             if spec.bootstrap_checkout {
+                if spec.upserts.iter().any(|u| u.create_only) {
+                    if let Some(parent) = self.worktree_path.parent() {
+                        preflight_worktree_durable_create_only(parent, &[b"tasks"])?;
+                    }
+                }
                 Self::ensure_checkout_locked(self.opened, self.env)?;
                 self.checked_out = true;
                 None
@@ -462,6 +468,20 @@ impl<'a> TaskStore<'a> {
                     self.worktree_path.display()
                 ));
             }
+            if rename_alias.is_none() {
+                let create_only_paths: Vec<&[u8]> = spec
+                    .upserts
+                    .iter()
+                    .filter(|u| u.create_only)
+                    .map(|u| u.path.as_bytes())
+                    .collect();
+                if !create_only_paths.is_empty() {
+                    preflight_worktree_durable_create_only(
+                        &self.worktree_path,
+                        &create_only_paths,
+                    )?;
+                }
+            }
             (Some(wt), cleaned)
         };
 
@@ -563,12 +583,7 @@ impl<'a> TaskStore<'a> {
             )?;
         } else {
             let mut batch = DurableBatch::default();
-            for &del in deletes {
-                if remove_worktree_entry(&self.worktree_path, del.as_bytes())? {
-                    let full = self.worktree_path.join(del);
-                    batch.record_directory(full.parent().unwrap_or(&self.worktree_path));
-                }
-            }
+            let upsert_paths: HashSet<&str> = upserts.iter().map(|(u, _)| u.path).collect();
             for (u, _) in upserts {
                 let perm = if u.mode == 0o100755 {
                     Some(0o755)
@@ -593,6 +608,21 @@ impl<'a> TaskStore<'a> {
                         u.bytes,
                         perm,
                     )?;
+                }
+            }
+            // Flush installed upsert directories before removing any source
+            // entries (e.g., archive/unarchive moves) so a failed installation
+            // or crash never drops a source before its destination is durable.
+            if !deletes.is_empty() {
+                batch.sync_directories()?;
+            }
+            for &del in deletes {
+                if upsert_paths.contains(del) {
+                    continue;
+                }
+                if remove_worktree_entry(&self.worktree_path, del.as_bytes())? {
+                    let full = self.worktree_path.join(del);
+                    batch.record_directory(full.parent().unwrap_or(&self.worktree_path));
                 }
             }
             batch.sync_directories()?;
@@ -2196,5 +2226,418 @@ mod tests {
         )
         .expect("directory .gitattributes should be ignored");
         fs::remove_dir(&nested_attrs).unwrap();
+    }
+
+    #[test]
+    fn commit_spec_locked_fails_before_advancing_ref_when_create_only_publication_unsupported() {
+        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
+
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, env, sig_env) = init_test_repo(&tmp);
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "UNSUP", None, &sig_env, true).unwrap();
+        let before_head = reference_exact(&opened, BRANCH).unwrap().id.unwrap();
+        assert_eq!(store.head_id, before_head);
+
+        let _guard = install(PublishTestHooks {
+            before_publish: None,
+            renameat_noreplace: Some(Box::new(|_, _, _, _| {
+                Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
+            })),
+            linkat: Some(Box::new(|_, _, _, _| {
+                Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+            })),
+        });
+
+        let err = store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![UpsertItem {
+                        path: "UNSUP-1 New.md",
+                        bytes: b"# UNSUP-1: New\n\nStatus: open\n",
+                        mode: 0o100644,
+                        blob_id: None,
+                        create_only: true,
+                    }],
+                    deletes: Vec::new(),
+                    message: "create on unsupported fs",
+                    require_exact_head: true,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("does not support atomic create-only publication"),
+            "{err}"
+        );
+        assert_eq!(
+            reference_exact(&opened, BRANCH).unwrap().id.unwrap(),
+            before_head
+        );
+        assert_eq!(store.head_id, before_head);
+        assert!(!store.worktree_path.join("UNSUP-1 New.md").exists());
+        assert_eq!(
+            run_git(&store.worktree_path, &["status", "--porcelain"]).trim(),
+            ""
+        );
+    }
+
+    #[test]
+    fn prospective_bootstrap_commit_fails_before_advancing_ref_or_materializing_on_unsupported_fs()
+    {
+        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
+
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, env, sig_env) = init_test_repo(&tmp);
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "BOOT", None, &sig_env, false).unwrap();
+        let before_head = reference_exact(&opened, BRANCH).unwrap().id.unwrap();
+
+        let _guard = install(PublishTestHooks {
+            before_publish: None,
+            renameat_noreplace: Some(Box::new(|_, _, _, _| {
+                Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
+            })),
+            linkat: Some(Box::new(|_, _, _, _| {
+                Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+            })),
+        });
+
+        let err = store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![UpsertItem {
+                        path: "BOOT-1 New.md",
+                        bytes: b"# BOOT-1: New\n\nStatus: open\n",
+                        mode: 0o100644,
+                        blob_id: None,
+                        create_only: true,
+                    }],
+                    deletes: Vec::new(),
+                    message: "bootstrap on unsupported fs",
+                    require_exact_head: true,
+                    bootstrap_checkout: true,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("does not support atomic create-only publication"),
+            "{err}"
+        );
+        assert_eq!(
+            reference_exact(&opened, BRANCH).unwrap().id.unwrap(),
+            before_head
+        );
+        assert!(!store.checked_out);
+        assert!(!store.worktree_path.exists());
+    }
+
+    #[test]
+    fn archive_and_unarchive_fail_before_advancing_ref_or_removing_source_when_publication_unsupported()
+     {
+        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
+
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, env, sig_env) = init_test_repo(&tmp);
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "ARCH", None, &sig_env, true).unwrap();
+
+        let active_body = b"# ARCH-1: Active\n\nStatus: done\n";
+        let archived_body = b"# ARCH-2: Archived\n\nStatus: done\n";
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![
+                        UpsertItem {
+                            path: "ARCH-1 Active.md",
+                            bytes: active_body,
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                        UpsertItem {
+                            path: "archive/0/ARCH-2 Archived.md",
+                            bytes: archived_body,
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                    ],
+                    deletes: Vec::new(),
+                    message: "seed archive tests",
+                    require_exact_head: false,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+
+        let before_head = reference_exact(&opened, BRANCH).unwrap().id.unwrap();
+        let candidates = store.scan_archive_candidates().unwrap();
+        let plan = store.plan_archive(&candidates, &HashMap::new()).unwrap();
+
+        let _guard = install(PublishTestHooks {
+            before_publish: None,
+            renameat_noreplace: Some(Box::new(|_, _, _, _| {
+                Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
+            })),
+            linkat: Some(Box::new(|_, _, _, _| {
+                Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+            })),
+        });
+
+        let move_err = store.move_tasks(&[1], true, &sig_env).unwrap_err();
+        assert!(
+            move_err.contains("does not support atomic create-only publication"),
+            "{move_err}"
+        );
+        assert_eq!(
+            reference_exact(&opened, BRANCH).unwrap().id.unwrap(),
+            before_head
+        );
+        assert_eq!(
+            fs::read(store.worktree_path.join("ARCH-1 Active.md")).unwrap(),
+            active_body
+        );
+        assert!(
+            !store
+                .worktree_path
+                .join("archive/0/ARCH-1 Active.md")
+                .exists()
+        );
+
+        let plan_err = store.archive_planned_tasks(&plan, &sig_env).unwrap_err();
+        assert!(
+            plan_err.contains("does not support atomic create-only publication"),
+            "{plan_err}"
+        );
+        assert_eq!(
+            reference_exact(&opened, BRANCH).unwrap().id.unwrap(),
+            before_head
+        );
+        assert_eq!(
+            fs::read(store.worktree_path.join("ARCH-1 Active.md")).unwrap(),
+            active_body
+        );
+
+        let unarchive_err = store.move_tasks(&[2], false, &sig_env).unwrap_err();
+        assert!(
+            unarchive_err.contains("does not support atomic create-only publication"),
+            "{unarchive_err}"
+        );
+        assert_eq!(
+            reference_exact(&opened, BRANCH).unwrap().id.unwrap(),
+            before_head
+        );
+        assert_eq!(
+            fs::read(store.worktree_path.join("archive/0/ARCH-2 Archived.md")).unwrap(),
+            archived_body
+        );
+        assert!(!store.worktree_path.join("ARCH-2 Archived.md").exists());
+        assert_eq!(
+            run_git(&store.worktree_path, &["status", "--porcelain"]).trim(),
+            ""
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn store_create_archive_and_unarchive_succeed_without_hard_links_via_noreplace_rename() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
+
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, env, sig_env) = init_test_repo(&tmp);
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "NOLINK", None, &sig_env, true).unwrap();
+
+        let link_calls = Rc::new(Cell::new(0usize));
+        let link_calls_hook = Rc::clone(&link_calls);
+        let _guard = install(PublishTestHooks {
+            before_publish: None,
+            renameat_noreplace: None,
+            linkat: Some(Box::new(move |_, _, _, _| {
+                link_calls_hook.set(link_calls_hook.get() + 1);
+                Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+            })),
+        });
+
+        let body = b"# NOLINK-1: No Hard Links\n\nStatus: done\n";
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![UpsertItem {
+                        path: "NOLINK-1 No Hard Links.md",
+                        bytes: body,
+                        mode: 0o100644,
+                        blob_id: None,
+                        create_only: true,
+                    }],
+                    deletes: Vec::new(),
+                    message: "create without hard links",
+                    require_exact_head: true,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+
+        let archived = store.move_tasks(&[1], true, &sig_env).unwrap();
+        assert_eq!(archived.len(), 1);
+        assert!(archived[0].archived);
+        assert!(
+            !store
+                .worktree_path
+                .join("NOLINK-1 No Hard Links.md")
+                .exists()
+        );
+        assert_eq!(
+            fs::read(
+                store
+                    .worktree_path
+                    .join("archive/0/NOLINK-1 No Hard Links.md")
+            )
+            .unwrap(),
+            body
+        );
+
+        let unarchived = store.move_tasks(&[1], false, &sig_env).unwrap();
+        assert_eq!(unarchived.len(), 1);
+        assert!(!unarchived[0].archived);
+        assert!(
+            !store
+                .worktree_path
+                .join("archive/0/NOLINK-1 No Hard Links.md")
+                .exists()
+        );
+        assert_eq!(
+            fs::read(store.worktree_path.join("NOLINK-1 No Hard Links.md")).unwrap(),
+            body
+        );
+        assert_eq!(link_calls.get(), 0);
+        assert_eq!(
+            run_git(&store.worktree_path, &["status", "--porcelain"]).trim(),
+            ""
+        );
+    }
+
+    #[test]
+    fn sync_checked_out_worktree_spec_preserves_archive_source_when_mirror_installation_fails() {
+        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
+
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, env, sig_env) = init_test_repo(&tmp);
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "KEEP", None, &sig_env, true).unwrap();
+
+        let src_rel = "KEEP-1 Source.md";
+        let dst_rel = "archive/0/KEEP-1 Source.md";
+        let body = b"# KEEP-1: Source\n\nStatus: done\n";
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![UpsertItem {
+                        path: src_rel,
+                        bytes: body,
+                        mode: 0o100644,
+                        blob_id: None,
+                        create_only: true,
+                    }],
+                    deletes: Vec::new(),
+                    message: "seed source",
+                    require_exact_head: false,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+
+        let wt_opened =
+            open_fail_closed(&store.worktree_path, &env, &OpenHooks::default()).unwrap();
+        let blob_id = opened.repo.write_blob(body).unwrap().detach();
+
+        // 1. Unsupported publication during direct mirror sync leaves archive source intact.
+        {
+            let _guard = install(PublishTestHooks {
+                before_publish: None,
+                renameat_noreplace: Some(Box::new(|_, _, _, _| {
+                    Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
+                })),
+                linkat: Some(Box::new(|_, _, _, _| {
+                    Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+                })),
+            });
+            let err = store
+                .sync_checked_out_worktree_spec(
+                    &wt_opened,
+                    &[(
+                        UpsertItem {
+                            path: dst_rel,
+                            bytes: body,
+                            mode: 0o100644,
+                            blob_id: Some(blob_id),
+                            create_only: true,
+                        },
+                        blob_id,
+                    )],
+                    &[src_rel],
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                err.contains("does not support atomic create-only publication"),
+                "{err}"
+            );
+            assert_eq!(fs::read(store.worktree_path.join(src_rel)).unwrap(), body);
+            assert!(!store.worktree_path.join(dst_rel).exists());
+            let idx = wt_opened.repo.open_index().unwrap();
+            assert!(idx.entry_by_path(src_rel.into()).is_some());
+            assert!(idx.entry_by_path(dst_rel.into()).is_none());
+        }
+
+        // 2. Destination collision during direct mirror sync also leaves archive source intact.
+        fs::create_dir_all(store.worktree_path.join("archive/0")).unwrap();
+        fs::write(store.worktree_path.join(dst_rel), b"preexisting\n").unwrap();
+        let collide_err = store
+            .sync_checked_out_worktree_spec(
+                &wt_opened,
+                &[(
+                    UpsertItem {
+                        path: dst_rel,
+                        bytes: body,
+                        mode: 0o100644,
+                        blob_id: Some(blob_id),
+                        create_only: true,
+                    },
+                    blob_id,
+                )],
+                &[src_rel],
+                None,
+            )
+            .unwrap_err();
+        let eexist_msg = std::io::Error::from_raw_os_error(libc::EEXIST).to_string();
+        assert!(collide_err.contains(&eexist_msg), "{collide_err}");
+        assert_eq!(fs::read(store.worktree_path.join(src_rel)).unwrap(), body);
+        assert_eq!(
+            fs::read(store.worktree_path.join(dst_rel)).unwrap(),
+            b"preexisting\n"
+        );
+        let idx = wt_opened.repo.open_index().unwrap();
+        assert!(idx.entry_by_path(src_rel.into()).is_some());
+        assert!(idx.entry_by_path(dst_rel.into()).is_none());
     }
 }
