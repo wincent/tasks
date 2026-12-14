@@ -20,8 +20,9 @@ use crate::discovery::{
 };
 use crate::history::TreeEntry;
 use crate::safe_fs::{
-    FileIdentity, SafeFsError, open_regular_file, preflight_worktree_dir_rules,
-    preflight_worktree_path_ancestors,
+    FileIdentity, MAX_COMMONDIR_BYTES, OpenedDirAt, SafeFsError, open_dir_nofollow_from_root,
+    open_regular_file, preflight_worktree_dir_rules, preflight_worktree_path_ancestors,
+    read_bounded_regular_file_at, remove_dir_all_at,
 };
 use crate::sys::{self, EntryKind, EntryStat};
 use crate::transactions::validate_index_format_file;
@@ -1751,6 +1752,7 @@ pub fn index_matches_commit(
     Ok(idx_tree == commit_tree)
 }
 
+#[cfg(test)]
 fn check_no_nested_git_repos(root: &Path) -> Result<(), String> {
     let root_fd = open_dir_checked(root, true)?;
     check_no_nested_git_repos_from_fd(&root_fd, root, true)
@@ -1822,6 +1824,57 @@ pub(crate) fn remove_worktree_with_config(
     )
 }
 
+fn strip_trailing_slashes(path: &Path) -> &Path {
+    let bytes = path.as_os_str().as_bytes();
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    Path::new(OsStr::from_bytes(&bytes[..end]))
+}
+
+fn open_worktree_dir_nofollow(want_path: &Path) -> Result<OpenedDirAt, String> {
+    open_dir_nofollow_from_root(want_path).map_err(|e| {
+        if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+            "worktree path is not a real directory".to_string()
+        } else {
+            e.to_string()
+        }
+    })
+}
+
+fn check_expected_work_dir_binding(
+    expected_work_dir: &Path,
+    want_path: &Path,
+    expected_id: FileIdentity,
+    is_recheck: bool,
+) -> Result<(), String> {
+    let trimmed = strip_trailing_slashes(expected_work_dir);
+    let exp_meta = fs::symlink_metadata(trimmed).map_err(|e| {
+        if is_recheck {
+            "worktree directory identity changed".to_string()
+        } else {
+            e.to_string()
+        }
+    })?;
+    if !exp_meta.is_dir() || exp_meta.file_type().is_symlink() {
+        return Err(if is_recheck {
+            "worktree directory identity changed".to_string()
+        } else {
+            "worktree path is not a real directory".to_string()
+        });
+    }
+    if FileIdentity::from_metadata(&exp_meta) != expected_id {
+        return Err("worktree directory identity changed".to_string());
+    }
+    let exp_canon =
+        fs::canonicalize(trimmed).map_err(|_| "worktree directory identity changed".to_string())?;
+    if exp_canon != want_path {
+        return Err("worktree directory identity changed".to_string());
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_worktree_removable(
     opened: &OpenedRepository,
@@ -1834,6 +1887,12 @@ pub(crate) fn verify_worktree_removable(
     want_path: &Path,
     exp_clean: &Path,
 ) -> Result<(), String> {
+    let verified_dir = open_worktree_dir_nofollow(want_path)?;
+    let dir_id = FileIdentity {
+        dev: verified_dir.stat.dev,
+        ino: verified_dir.stat.ino,
+    };
+    check_expected_work_dir_binding(&expected.work_dir, want_path, dir_id, false)?;
     verify_worktree_removable_inner(
         opened,
         env,
@@ -1844,8 +1903,18 @@ pub(crate) fn verify_worktree_removable(
         trees,
         want_path,
         exp_clean,
+        &verified_dir,
         None,
-    )
+    )?;
+    check_expected_work_dir_binding(&expected.work_dir, want_path, dir_id, true)?;
+    let rechecked_dir = open_worktree_dir_nofollow(want_path)
+        .map_err(|_| "worktree directory identity changed".to_string())?;
+    if rechecked_dir.stat != verified_dir.stat
+        || rechecked_dir.parent_stat != verified_dir.parent_stat
+    {
+        return Err("worktree directory identity changed".to_string());
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1859,9 +1928,10 @@ fn verify_worktree_removable_inner(
     trees: &[crate::worktrees::WorktreeInfo],
     want_path: &Path,
     exp_clean: &Path,
+    verified_dir: &OpenedDirAt,
     config_override: Option<&[ConfigRecord]>,
-) -> Result<(), String> {
-    let mut wt_opened = open_fail_closed(&expected.work_dir, env, &OpenHooks::default())?;
+) -> Result<FileIdentity, String> {
+    let mut wt_opened = open_fail_closed(want_path, env, &OpenHooks::default())?;
     if let Some(records) = config_override {
         wt_opened.effective_records = records.to_vec();
         apply_effective_config(&mut wt_opened.repo, &wt_opened.effective_records, env)?;
@@ -1873,6 +1943,34 @@ fn verify_worktree_removable_inner(
     if got_git != exp_git || got_common != exp_common {
         return Err("worktree Git-directory identity changed".to_string());
     }
+    let exp_git_meta = fs::symlink_metadata(&exp_git).map_err(|e| e.to_string())?;
+    if !exp_git_meta.is_dir() || exp_git_meta.file_type().is_symlink() {
+        return Err("worktree admin directory is not a real directory".to_string());
+    }
+    let exp_git_id = FileIdentity::from_metadata(&exp_git_meta);
+
+    let audited_work_dir = wt_opened
+        .work_dir
+        .as_deref()
+        .ok_or_else(|| "worktree path is not a real directory".to_string())?;
+    if audited_work_dir != want_path {
+        return Err("worktree directory identity changed".to_string());
+    }
+    if let Some(repo_wd) = wt_opened.repo.workdir() {
+        let repo_wd_canon = fs::canonicalize(repo_wd)
+            .map_err(|_| "worktree directory identity changed".to_string())?;
+        if repo_wd_canon != want_path {
+            return Err("worktree directory identity changed".to_string());
+        }
+    }
+    let post_open_dir = open_worktree_dir_nofollow(want_path)
+        .map_err(|_| "worktree directory identity changed".to_string())?;
+    if post_open_dir.stat != verified_dir.stat
+        || post_open_dir.parent_stat != verified_dir.parent_stat
+    {
+        return Err("worktree directory identity changed".to_string());
+    }
+
     let head = read_head(&wt_opened)?;
     if &head != expected_head {
         return Err("worktree HEAD changed".to_string());
@@ -1926,7 +2024,9 @@ fn verify_worktree_removable_inner(
             return Err("checkout contains another registered worktree".to_string());
         }
     }
-    check_no_nested_git_repos(want_path)
+    verify_dir_traversable(&verified_dir.dir_fd, want_path)?;
+    check_no_nested_git_repos_from_fd(&verified_dir.dir_fd, want_path, true)?;
+    Ok(exp_git_id)
 }
 
 /// Fail-closed linked worktree removal matching `Repository.RemoveWorktree`
@@ -2008,77 +2108,52 @@ fn open_unlocked_worktree_admin_dir(
     })
 }
 
-fn remove_dir_all_at(
-    parent_fd: &impl AsFd,
-    root_name: &CStr,
-    root_fd: OwnedFd,
-    root_stat: EntryStat,
-) -> io::Result<()> {
-    struct Frame {
-        dir_fd: OwnedFd,
-        name_in_parent: CString,
-        pending: std::vec::IntoIter<CString>,
-    }
-
-    let root_names = sys::read_dir_entry_names(&root_fd)?;
-    let mut stack = vec![Frame {
-        dir_fd: root_fd,
-        name_in_parent: root_name.to_owned(),
-        pending: root_names.into_iter(),
-    }];
-
-    while let Some(top) = stack.last_mut() {
-        let Some(c_name) = top.pending.next() else {
-            let finished = stack.pop().unwrap();
-            drop(finished.dir_fd);
-            if stack.is_empty() {
-                match sys::fstatat_stat_nofollow(parent_fd, &finished.name_in_parent)? {
-                    None => return Ok(()),
-                    Some(cur) if cur == root_stat => {}
-                    Some(_) => {
-                        return Err(io::Error::other(
-                            "worktree admin directory identity changed",
-                        ));
-                    }
-                }
-            }
-            let parent = stack
-                .last()
-                .map(|f| f.dir_fd.as_fd())
-                .unwrap_or_else(|| parent_fd.as_fd());
-            match sys::unlinkat(&parent, &finished.name_in_parent, true) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
-            }
-            continue;
-        };
-
-        let Some(kind) = sys::fstatat_nofollow(&top.dir_fd, &c_name)? else {
-            continue;
-        };
-        if kind == EntryKind::Dir {
-            let child_fd = match sys::openat_dir_nofollow(&top.dir_fd, &c_name) {
-                Ok(fd) => fd,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(err),
-            };
-            let child_names = sys::read_dir_entry_names(&child_fd)?;
-            stack.push(Frame {
-                dir_fd: child_fd,
-                name_in_parent: c_name,
-                pending: child_names.into_iter(),
-            });
+fn verify_admin_gitdir_binding(
+    admin_dir_fd: &impl AsFd,
+    admin_dir_path: &Path,
+    want_path: &Path,
+) -> Result<(), String> {
+    let (raw_bytes, _) = read_bounded_regular_file_at(admin_dir_fd, c"gitdir", MAX_COMMONDIR_BYTES)
+        .map_err(|_| "worktree registration path changed".to_string())?;
+    let mut trimmed = raw_bytes.as_slice();
+    while let Some((&last, rest)) = trimmed.split_last() {
+        if last == b'\r' || last == b'\n' {
+            trimmed = rest;
         } else {
-            match sys::unlinkat(&top.dir_fd, &c_name, false) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
-            }
+            break;
         }
     }
-
+    if trimmed.is_empty()
+        || trimmed.contains(&0)
+        || trimmed.contains(&b'\n')
+        || trimmed.contains(&b'\r')
+    {
+        return Err("worktree registration path changed".to_string());
+    }
+    let raw_path = Path::new(OsStr::from_bytes(trimmed));
+    let dot_git = if raw_path.is_absolute() {
+        lexically_clean(raw_path)
+    } else {
+        lexically_clean(&admin_dir_path.join(raw_path))
+    };
+    if dot_git.file_name() != Some(OsStr::new(".git")) {
+        return Err("worktree registration path changed".to_string());
+    }
+    let Some(checkout_path) = dot_git.parent() else {
+        return Err("worktree registration path changed".to_string());
+    };
+    let actual_path = fs::canonicalize(checkout_path)
+        .map_err(|_| "worktree registration path changed".to_string())?;
+    if actual_path != want_path {
+        return Err("worktree registration path changed".to_string());
+    }
     Ok(())
+}
+
+#[derive(Default)]
+struct RemoveWorktreeHooks<'a> {
+    before_audit: Option<&'a dyn Fn() -> Result<(), String>>,
+    before_remove: Option<&'a dyn Fn() -> Result<(), String>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2091,6 +2166,31 @@ fn remove_worktree_with_cwd_and_config(
     discard_ignored: bool,
     cwd: Option<&Path>,
     config_override: Option<&[ConfigRecord]>,
+) -> Result<(), String> {
+    remove_worktree_with_cwd_and_config_with_hooks(
+        opened,
+        env,
+        name,
+        expected,
+        expected_head,
+        discard_ignored,
+        cwd,
+        config_override,
+        &RemoveWorktreeHooks::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remove_worktree_with_cwd_and_config_with_hooks(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    name: &str,
+    expected: &ExpectedWorktreePaths,
+    expected_head: &HeadInfo,
+    discard_ignored: bool,
+    cwd: Option<&Path>,
+    config_override: Option<&[ConfigRecord]>,
+    hooks: &RemoveWorktreeHooks<'_>,
 ) -> Result<(), String> {
     let trees = list_worktrees(opened)?;
     let wt = trees
@@ -2126,20 +2226,18 @@ fn remove_worktree_with_cwd_and_config(
         }
     }
 
-    let exp_meta = fs::symlink_metadata(&expected.work_dir).map_err(|e| e.to_string())?;
-    if !exp_meta.is_dir() || exp_meta.file_type().is_symlink() {
-        return Err("worktree path is not a real directory".to_string());
-    }
-    let dir_meta = fs::symlink_metadata(&want_path).map_err(|e| e.to_string())?;
-    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
-        return Err("worktree path is not a real directory".to_string());
-    }
-    let dir_id = FileIdentity::from_metadata(&dir_meta);
-    if FileIdentity::from_metadata(&exp_meta) != dir_id {
-        return Err("worktree directory identity changed".to_string());
+    let initial_dir = open_worktree_dir_nofollow(&want_path)?;
+    let dir_id = FileIdentity {
+        dev: initial_dir.stat.dev,
+        ino: initial_dir.stat.ino,
+    };
+    check_expected_work_dir_binding(&expected.work_dir, &want_path, dir_id, false)?;
+
+    if let Some(hook) = hooks.before_audit {
+        hook()?;
     }
 
-    verify_worktree_removable_inner(
+    let exp_git_id = verify_worktree_removable_inner(
         opened,
         env,
         name,
@@ -2149,24 +2247,53 @@ fn remove_worktree_with_cwd_and_config(
         &trees,
         &want_path,
         &exp_clean,
+        &initial_dir,
         config_override,
     )?;
 
-    let recheck_meta = fs::symlink_metadata(&want_path).map_err(|e| e.to_string())?;
-    if !recheck_meta.is_dir()
-        || recheck_meta.file_type().is_symlink()
-        || FileIdentity::from_metadata(&recheck_meta) != dir_id
+    if let Some(hook) = hooks.before_remove {
+        hook()?;
+    }
+
+    check_expected_work_dir_binding(&expected.work_dir, &want_path, dir_id, true)?;
+
+    let rechecked_dir = open_worktree_dir_nofollow(&want_path)
+        .map_err(|_| "worktree directory identity changed".to_string())?;
+    if rechecked_dir.stat != initial_dir.stat
+        || rechecked_dir.parent_stat != initial_dir.parent_stat
     {
         return Err("worktree directory identity changed".to_string());
     }
 
     let wt_admin = open_unlocked_worktree_admin_dir(&opened.common_dir, name)?;
-    fs::remove_dir_all(&want_path).map_err(|e| format!("remove worktree directory: {e}"))?;
+    let wt_admin_id = FileIdentity {
+        dev: wt_admin.stat.dev,
+        ino: wt_admin.stat.ino,
+    };
+    if wt_admin_id != exp_git_id {
+        return Err("worktree admin directory identity changed".to_string());
+    }
+    verify_admin_gitdir_binding(
+        &wt_admin.dir_fd,
+        &opened.common_dir.join("worktrees").join(name),
+        &want_path,
+    )?;
+
+    drop(initial_dir);
+    remove_dir_all_at(
+        &rechecked_dir.parent_fd,
+        &rechecked_dir.name,
+        rechecked_dir.dir_fd,
+        rechecked_dir.stat,
+        "worktree directory identity changed",
+    )
+    .map_err(|e| format!("remove worktree directory: {e}"))?;
     remove_dir_all_at(
         &wt_admin.worktrees_fd,
         &wt_admin.c_name,
         wt_admin.dir_fd,
         wt_admin.stat,
+        "worktree admin directory identity changed",
     )
     .map_err(|e| format!("remove worktree admin directory: {e}"))?;
     Ok(())
@@ -2894,6 +3021,7 @@ mod tests {
             &opened_admin.c_name,
             opened_admin.dir_fd,
             opened_admin.stat,
+            "worktree admin directory identity changed",
         )
         .expect("FD-anchored removal must remove original admin dir");
 
@@ -2924,6 +3052,7 @@ mod tests {
             &opened_wt2.c_name,
             opened_wt2.dir_fd,
             opened_wt2.stat,
+            "worktree admin directory identity changed",
         )
         .unwrap_err();
         assert!(
@@ -2950,5 +3079,383 @@ mod tests {
         assert_eq!(bucket.children.len(), 2);
         assert!(bucket.children[b"tasks-1.md".as_slice()].is_target);
         assert!(bucket.children[b"tasks-2.md".as_slice()].is_target);
+    }
+
+    struct WorktreeRemovalFixture {
+        _tmp: tempfile::TempDir,
+        canon_tmp: PathBuf,
+        repo: PathBuf,
+        env: DiscoveryEnv,
+        opened: OpenedRepository,
+        real_parent: PathBuf,
+        sym_parent: PathBuf,
+        wt_real: PathBuf,
+        wt_head: HeadInfo,
+        wt_git_dir: PathBuf,
+        wt_common_dir: PathBuf,
+    }
+
+    fn setup_worktree_removal_fixture(wt_name: &str) -> WorktreeRemovalFixture {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let canon_tmp = fs::canonicalize(tmp.path()).unwrap();
+        let repo = canon_tmp.join("repo");
+        fs::create_dir(&repo).unwrap();
+        crate::test_git::run_git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("README.md"), "hello\n").unwrap();
+        crate::test_git::run_git(&repo, &["add", "README.md"]);
+        crate::test_git::run_git(&repo, &["commit", "-m", "initial"]);
+
+        let real_parent = canon_tmp.join("real-parent");
+        fs::create_dir(&real_parent).unwrap();
+        let sym_parent = canon_tmp.join("sym-parent");
+        symlink(&real_parent, &sym_parent).unwrap();
+
+        let wt_real = real_parent.join(wt_name);
+        crate::test_git::run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                wt_name,
+                wt_real.to_str().unwrap(),
+                "main",
+            ],
+        );
+
+        let env = DiscoveryEnv {
+            git_config_global: Some(PathBuf::from("/dev/null")),
+            git_config_nosystem: true,
+            ..DiscoveryEnv::default()
+        };
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let wt_opened = open_fail_closed(&wt_real, &env, &OpenHooks::default()).unwrap();
+        let wt_head = read_head(&wt_opened).unwrap();
+        WorktreeRemovalFixture {
+            _tmp: tmp,
+            canon_tmp,
+            repo,
+            env,
+            opened,
+            real_parent,
+            sym_parent,
+            wt_real,
+            wt_head,
+            wt_git_dir: wt_opened.git_dir,
+            wt_common_dir: wt_opened.common_dir,
+        }
+    }
+
+    fn retarget_symlink(link: &Path, new_target: &Path) -> Result<(), String> {
+        fs::remove_file(link).map_err(|e| e.to_string())?;
+        symlink(new_target, link).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn remove_worktree_refuses_retargeted_ancestor_before_audit_and_audits_original_checkout() {
+        let fix = setup_worktree_removal_fixture("wt-rebind");
+        let decoy_parent = fix.canon_tmp.join("decoy-parent");
+        let decoy_wt = decoy_parent.join("wt-rebind");
+        fs::create_dir_all(&decoy_wt).unwrap();
+        fs::copy(fix.wt_real.join(".git"), decoy_wt.join(".git")).unwrap();
+        fs::copy(fix.wt_real.join("README.md"), decoy_wt.join("README.md")).unwrap();
+
+        let expected = ExpectedWorktreePaths {
+            git_dir: fix.wt_git_dir.clone(),
+            common_dir: fix.wt_common_dir.clone(),
+            work_dir: fix.sym_parent.join("wt-rebind"),
+        };
+
+        // 1. Original checkout is dirty while the decoy is clean. Retargeting
+        //    `sym_parent` to `decoy_parent` before audit must still audit
+        //    `wt_real` (refusing as dirty) and preserve both directories + admin dir.
+        let dirty_file = fix.wt_real.join("local-wip.txt");
+        fs::write(&dirty_file, "unsaved work\n").unwrap();
+        let retarget = || retarget_symlink(&fix.sym_parent, &decoy_parent);
+        let err = remove_worktree_with_cwd_and_config_with_hooks(
+            &fix.opened,
+            &fix.env,
+            "wt-rebind",
+            &expected,
+            &fix.wt_head,
+            true,
+            Some(&fix.repo),
+            None,
+            &RemoveWorktreeHooks {
+                before_audit: Some(&retarget),
+                before_remove: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("worktree is dirty"),
+            "expected audit of original dirty checkout, got: {err}"
+        );
+        assert!(dirty_file.exists());
+        assert!(decoy_wt.join("README.md").exists());
+        assert!(fix.opened.common_dir.join("worktrees/wt-rebind").exists());
+
+        // 2. Even when the original checkout is clean, retargeting `sym_parent`
+        //    before audit must fail the post-audit binding recheck and preserve
+        //    both directories and the admin directory.
+        fs::remove_file(&dirty_file).unwrap();
+        retarget_symlink(&fix.sym_parent, &fix.real_parent).unwrap();
+        let err = remove_worktree_with_cwd_and_config_with_hooks(
+            &fix.opened,
+            &fix.env,
+            "wt-rebind",
+            &expected,
+            &fix.wt_head,
+            true,
+            Some(&fix.repo),
+            None,
+            &RemoveWorktreeHooks {
+                before_audit: Some(&retarget),
+                before_remove: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "worktree directory identity changed");
+        assert!(fix.wt_real.join("README.md").exists());
+        assert!(decoy_wt.join("README.md").exists());
+        assert!(fix.opened.common_dir.join("worktrees/wt-rebind").exists());
+    }
+
+    #[test]
+    fn remove_worktree_refuses_retargeted_ancestor_after_audit_and_preserves_directories() {
+        let fix = setup_worktree_removal_fixture("wt-after-audit");
+        let other_parent = fix.canon_tmp.join("other-parent");
+        let other_wt = other_parent.join("wt-after-audit");
+        fs::create_dir_all(&other_wt).unwrap();
+        fs::write(other_wt.join("sentinel.txt"), "keep-other\n").unwrap();
+
+        let expected = ExpectedWorktreePaths {
+            git_dir: fix.wt_git_dir.clone(),
+            common_dir: fix.wt_common_dir.clone(),
+            work_dir: fix.sym_parent.join("wt-after-audit"),
+        };
+
+        let retarget = || retarget_symlink(&fix.sym_parent, &other_parent);
+        let err = remove_worktree_with_cwd_and_config_with_hooks(
+            &fix.opened,
+            &fix.env,
+            "wt-after-audit",
+            &expected,
+            &fix.wt_head,
+            true,
+            Some(&fix.repo),
+            None,
+            &RemoveWorktreeHooks {
+                before_audit: None,
+                before_remove: Some(&retarget),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "worktree directory identity changed");
+        assert!(fix.wt_real.join("README.md").exists());
+        assert!(other_wt.join("sentinel.txt").exists());
+        assert!(
+            fix.opened
+                .common_dir
+                .join("worktrees/wt-after-audit")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn remove_worktree_refuses_symlinked_canonical_parent_after_audit_even_for_same_inode() {
+        let fix = setup_worktree_removal_fixture("wt-sym-parent");
+        let moved_parent = fix.canon_tmp.join("moved-real-parent");
+        let expected = ExpectedWorktreePaths {
+            git_dir: fix.wt_git_dir.clone(),
+            common_dir: fix.wt_common_dir.clone(),
+            work_dir: fix.wt_real.clone(),
+        };
+
+        let swap_parent = || {
+            fs::rename(&fix.real_parent, &moved_parent).map_err(|e| e.to_string())?;
+            symlink(&moved_parent, &fix.real_parent).map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        let err = remove_worktree_with_cwd_and_config_with_hooks(
+            &fix.opened,
+            &fix.env,
+            "wt-sym-parent",
+            &expected,
+            &fix.wt_head,
+            true,
+            Some(&fix.repo),
+            None,
+            &RemoveWorktreeHooks {
+                before_audit: None,
+                before_remove: Some(&swap_parent),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "worktree directory identity changed");
+        assert!(
+            fs::symlink_metadata(&fix.real_parent)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(moved_parent.join("wt-sym-parent/README.md").exists());
+        assert!(
+            fix.opened
+                .common_dir
+                .join("worktrees/wt-sym-parent")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn remove_worktree_refuses_swapped_worktree_inode_and_leaf_symlink_after_audit() {
+        let fix = setup_worktree_removal_fixture("wt-leaf-swap");
+        let expected = ExpectedWorktreePaths {
+            git_dir: fix.wt_git_dir.clone(),
+            common_dir: fix.wt_common_dir.clone(),
+            work_dir: fix.wt_real.clone(),
+        };
+
+        // 1. Replace `wt_real` with a new directory (different inode) after audit.
+        let moved_wt = fix.canon_tmp.join("moved-wt");
+        let swap_new_dir = || {
+            fs::rename(&fix.wt_real, &moved_wt).map_err(|e| e.to_string())?;
+            fs::create_dir(&fix.wt_real).map_err(|e| e.to_string())?;
+            fs::write(fix.wt_real.join("sentinel.txt"), "keep-replacement\n")
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        let err = remove_worktree_with_cwd_and_config_with_hooks(
+            &fix.opened,
+            &fix.env,
+            "wt-leaf-swap",
+            &expected,
+            &fix.wt_head,
+            true,
+            Some(&fix.repo),
+            None,
+            &RemoveWorktreeHooks {
+                before_audit: None,
+                before_remove: Some(&swap_new_dir),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "worktree directory identity changed");
+        assert!(moved_wt.join("README.md").exists());
+        assert!(fix.wt_real.join("sentinel.txt").exists());
+        assert!(
+            fix.opened
+                .common_dir
+                .join("worktrees/wt-leaf-swap")
+                .exists()
+        );
+
+        // 2. Restore original worktree, then replace `wt_real` with a leaf symlink
+        //    pointing to the moved worktree after audit.
+        fs::remove_dir_all(&fix.wt_real).unwrap();
+        fs::rename(&moved_wt, &fix.wt_real).unwrap();
+        let moved_wt_2 = fix.canon_tmp.join("moved-wt-2");
+        let swap_leaf_link = || {
+            fs::rename(&fix.wt_real, &moved_wt_2).map_err(|e| e.to_string())?;
+            symlink(&moved_wt_2, &fix.wt_real).map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        let err = remove_worktree_with_cwd_and_config_with_hooks(
+            &fix.opened,
+            &fix.env,
+            "wt-leaf-swap",
+            &expected,
+            &fix.wt_head,
+            true,
+            Some(&fix.repo),
+            None,
+            &RemoveWorktreeHooks {
+                before_audit: None,
+                before_remove: Some(&swap_leaf_link),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "worktree directory identity changed");
+        assert!(
+            fs::symlink_metadata(&fix.wt_real)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(moved_wt_2.join("README.md").exists());
+        assert!(
+            fix.opened
+                .common_dir
+                .join("worktrees/wt-leaf-swap")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn remove_worktree_refuses_post_audit_admin_lock_and_gitdir_rebind() {
+        let fix = setup_worktree_removal_fixture("wt-admin-rebind");
+        let expected = ExpectedWorktreePaths {
+            git_dir: fix.wt_git_dir.clone(),
+            common_dir: fix.wt_common_dir.clone(),
+            work_dir: fix.wt_real.clone(),
+        };
+        let admin_dir = fix.opened.common_dir.join("worktrees/wt-admin-rebind");
+
+        // 1. Worktree locked after audit must fail closed before deleting checkout.
+        let lock_path = admin_dir.join("locked");
+        let add_lock = || fs::write(&lock_path, "busy\n").map_err(|e| e.to_string());
+        let err = remove_worktree_with_cwd_and_config_with_hooks(
+            &fix.opened,
+            &fix.env,
+            "wt-admin-rebind",
+            &expected,
+            &fix.wt_head,
+            true,
+            Some(&fix.repo),
+            None,
+            &RemoveWorktreeHooks {
+                before_audit: None,
+                before_remove: Some(&add_lock),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "worktree became locked");
+        assert!(fix.wt_real.join("README.md").exists());
+        assert!(admin_dir.exists());
+        fs::remove_file(&lock_path).unwrap();
+
+        // 2. Admin `gitdir` rebound to another directory after audit must fail closed.
+        let other_dir = fix.canon_tmp.join("other-checkout");
+        fs::create_dir(&other_dir).unwrap();
+        let gitdir_file = admin_dir.join("gitdir");
+        let orig_gitdir = fs::read(&gitdir_file).unwrap();
+        let rebind_gitdir = || {
+            fs::write(
+                &gitdir_file,
+                format!("{}\n", other_dir.join(".git").display()),
+            )
+            .map_err(|e| e.to_string())
+        };
+        let err = remove_worktree_with_cwd_and_config_with_hooks(
+            &fix.opened,
+            &fix.env,
+            "wt-admin-rebind",
+            &expected,
+            &fix.wt_head,
+            true,
+            Some(&fix.repo),
+            None,
+            &RemoveWorktreeHooks {
+                before_audit: None,
+                before_remove: Some(&rebind_gitdir),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "worktree registration path changed");
+        assert!(fix.wt_real.join("README.md").exists());
+        assert!(admin_dir.exists());
+        fs::write(&gitdir_file, orig_gitdir).unwrap();
     }
 }

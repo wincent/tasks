@@ -1816,3 +1816,97 @@ fn remove_worktree_rejects_symlinked_commondir_worktrees_and_admin_dir() {
             .is_symlink()
     );
 }
+
+#[test]
+fn remove_worktree_rejects_trailing_slash_leaf_symlink_and_retargeted_ancestor() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    commit_files(&repo_dir, &[("README.md", "hello\n")], "initial");
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+    let real_parent = tmp.path().join("real-parent");
+    let other_parent = tmp.path().join("other-parent");
+    fs::create_dir(&real_parent).unwrap();
+    fs::create_dir(&other_parent).unwrap();
+
+    let wt_real = real_parent.join("wt-bound");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-bound",
+            wt_real.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let wt_opened = open_fail_closed(&wt_real, &env, &OpenHooks::default()).unwrap();
+    let wt_head = read_head(&wt_opened).unwrap();
+
+    // 1. Leaf symlink with a trailing slash must still fail closed as non-directory
+    //    without deleting the symlink or its target checkout.
+    let wt_leaf_link = tmp.path().join("wt-leaf-slash");
+    symlink(&wt_real, &wt_leaf_link).unwrap();
+    let slash_expected = ExpectedWorktreePaths {
+        git_dir: wt_opened.git_dir.clone(),
+        common_dir: wt_opened.common_dir.clone(),
+        work_dir: PathBuf::from(format!("{}/", wt_leaf_link.display())),
+    };
+    let err = remove_worktree_with_cwd(
+        &opened,
+        &env,
+        "wt-bound",
+        &slash_expected,
+        &wt_head,
+        true,
+        Some(&repo_dir),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("not a real directory"),
+        "expected trailing-slash leaf symlink rejection, got: {err}"
+    );
+    assert!(wt_real.join("README.md").exists());
+    assert!(
+        fs::symlink_metadata(&wt_leaf_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // 2. Retargeted symlinked ancestor pointing at a different directory (even with
+    //    a matching `.git` pointer) must be rejected and preserve both directories
+    //    and the worktree admin directory.
+    let decoy_wt = other_parent.join("wt-bound");
+    fs::create_dir(&decoy_wt).unwrap();
+    fs::copy(wt_real.join(".git"), decoy_wt.join(".git")).unwrap();
+    fs::write(decoy_wt.join("sentinel.txt"), "keep-decoy\n").unwrap();
+    let sym_parent = tmp.path().join("sym-parent");
+    symlink(&other_parent, &sym_parent).unwrap();
+    let retargeted_expected = ExpectedWorktreePaths {
+        git_dir: wt_opened.git_dir.clone(),
+        common_dir: wt_opened.common_dir.clone(),
+        work_dir: sym_parent.join("wt-bound"),
+    };
+    let err = remove_worktree_with_cwd(
+        &opened,
+        &env,
+        "wt-bound",
+        &retargeted_expected,
+        &wt_head,
+        true,
+        Some(&repo_dir),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("registration path changed"),
+        "expected retargeted ancestor rejection, got: {err}"
+    );
+    assert!(wt_real.join("README.md").exists());
+    assert!(decoy_wt.join("sentinel.txt").exists());
+    assert!(opened.common_dir.join("worktrees/wt-bound").exists());
+}
