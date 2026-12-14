@@ -22,6 +22,10 @@ mod custom_branch_prefix;
 mod detached_ready_fd;
 #[path = "integration/discovery.rs"]
 mod discovery;
+#[path = "integration/discovery_config.rs"]
+mod discovery_config;
+#[path = "integration/excludes_attributes_preflight.rs"]
+mod excludes_attributes_preflight;
 #[path = "integration/inspect.rs"]
 mod inspect;
 #[path = "integration/launch_lifecycle.rs"]
