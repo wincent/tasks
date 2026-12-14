@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::discovery::{
@@ -12,10 +12,13 @@ use crate::history::tree_ticket_entries;
 use crate::inspect::{
     ExpectedWorktreePaths, HeadInfo, IndexAudit, STATUS_INDEX_DELETED, STATUS_INDEX_MODIFIED,
     STATUS_INDEX_NEW, STATUS_INDEX_TYPECHANGE, describe_changes, index_matches_commit, read_head,
-    reference_exact, remove_worktree_with_config, remove_worktree_with_cwd, require_idle,
-    status_and_index_audit, write_index_tree,
+    reference_exact, remove_created_worktree_admin, remove_worktree_with_config,
+    remove_worktree_with_cwd, require_idle, status_and_index_audit, write_index_tree,
 };
-use crate::safe_fs::{SafeFsError, create_private_temp_dir, read_bounded_regular_file};
+use crate::safe_fs::{
+    SafeFsError, VerifiedDirIdentity, capture_verified_dir_identity, create_private_temp_dir,
+    read_bounded_regular_file, remove_verified_dir_at_path,
+};
 use crate::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
 use crate::sparse_merge::{SparseMergeError, merge_clean_into_index, sparse_checkout_trees};
 use crate::state::{LockError, StateLock, atomic_write, repo_state_dir};
@@ -29,7 +32,9 @@ use crate::transactions::{
     extract_commit_signature, resolve_signatures_from_records, write_signed_commit,
 };
 use crate::worktrees::{
-    add_detached_worktree_with_committer_and_config, list_worktrees, primary_worktree_path,
+    ActorSignature, CreatedWorktreeAdmin, WorktreeSetupHooks,
+    add_detached_worktree_with_committer_and_config_with_hooks, list_worktrees,
+    primary_worktree_path,
 };
 
 use super::WorkflowError;
@@ -441,6 +446,50 @@ fn integration_worktree_records(dest_records: &[ConfigRecord]) -> Vec<ConfigReco
         .collect()
 }
 
+fn cleanup_failed_integration_worktree_setup(
+    int_parent_id: &VerifiedDirIdentity,
+    created_admin: Option<&CreatedWorktreeAdmin>,
+) {
+    let _ = remove_verified_dir_at_path(int_parent_id, "integration tempdir identity changed");
+    if let Some(admin) = created_admin {
+        let _ = remove_created_worktree_admin(admin);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn setup_integration_worktree_with_hooks(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    int_parent: &Path,
+    int_name: &str,
+    dest_tip: gix::ObjectId,
+    committer: &ActorSignature,
+    int_records: &[ConfigRecord],
+    hooks: &WorktreeSetupHooks<'_>,
+) -> Result<PathBuf, PublishMergeError> {
+    let int_parent_id = capture_verified_dir_identity(int_parent)
+        .map_err(|e| PublishMergeError::Other(format!("verify integration tempdir: {e}")))?;
+    let int_dir = int_parent.join("worktree");
+    if let Err(setup_err) = add_detached_worktree_with_committer_and_config_with_hooks(
+        opened,
+        env,
+        int_name,
+        &int_dir,
+        dest_tip,
+        committer,
+        Some(int_records),
+        None,
+        hooks,
+    ) {
+        cleanup_failed_integration_worktree_setup(
+            &int_parent_id,
+            setup_err.created_admin.as_deref(),
+        );
+        return Err(PublishMergeError::Other(setup_err.message));
+    }
+    Ok(int_dir)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_merge_commit(
     opened: &OpenedRepository,
@@ -466,21 +515,16 @@ fn build_merge_commit(
         .and_then(|n| n.to_str())
         .unwrap_or("tasks-integrate")
         .to_owned();
-    let int_dir = int_parent.join("worktree");
-    if let Err(e) = add_detached_worktree_with_committer_and_config(
+    let int_dir = setup_integration_worktree_with_hooks(
         opened,
         env,
+        &int_parent,
         &int_name,
-        &int_dir,
         dest_tip,
         &initial_sigs.committer,
-        Some(&int_records),
-        None,
-    ) {
-        let _ = fs::remove_dir_all(&int_parent);
-        let _ = fs::remove_dir_all(opened.common_dir.join("worktrees").join(&int_name));
-        return Err(PublishMergeError::Other(e));
-    }
+        &int_records,
+        &WorktreeSetupHooks::default(),
+    )?;
 
     let expected_paths = ExpectedWorktreePaths {
         git_dir: opened.common_dir.join("worktrees").join(&int_name),
@@ -1615,5 +1659,267 @@ mod tests {
             }
             _ => panic!("expected PublishMergeError::StaleMetadata on conflicting external commit"),
         }
+    }
+
+    fn init_merge_setup_fixture() -> (
+        tempfile::TempDir,
+        OpenedRepository,
+        DiscoveryEnv,
+        gix::ObjectId,
+        ActorSignature,
+    ) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        let run = |args: &[&str]| -> String {
+            crate::test_git::run_git(&repo_dir, args).trim().to_owned()
+        };
+        run(&["init", "-b", "main"]);
+        fs::write(repo_dir.join("file.txt"), b"hello\n").unwrap();
+        run(&["add", "file.txt"]);
+        run(&["commit", "-m", "initial"]);
+        let tip = gix::ObjectId::from_hex(run(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+        let env = DiscoveryEnv {
+            git_config_global: Some(PathBuf::from("/dev/null")),
+            git_config_nosystem: true,
+            ..DiscoveryEnv::default()
+        };
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let committer = ActorSignature {
+            name: "Tester".to_string(),
+            email: "tester@example.invalid".to_string(),
+            unix_seconds: 1_700_000_000,
+            offset_minutes: 0,
+        };
+        (tmp, opened, env, tip, committer)
+    }
+
+    #[test]
+    fn merge_setup_error_preserves_preexisting_directory_and_symlink_collisions() {
+        use std::os::unix::fs::symlink;
+
+        let (tmp, opened, env, tip, committer) = init_merge_setup_fixture();
+        let worktrees_dir = opened.common_dir.join("worktrees");
+        fs::create_dir_all(&worktrees_dir).unwrap();
+
+        // 1. Preexisting real admin registration directory at `<int_name>` is preserved.
+        let existing_admin = worktrees_dir.join("existing-admin");
+        fs::create_dir(&existing_admin).unwrap();
+        fs::write(existing_admin.join("sentinel.txt"), b"keep-existing\n").unwrap();
+
+        let int_parent1 = create_private_temp_dir(tmp.path(), "int-1-").unwrap();
+        let err1 = setup_integration_worktree_with_hooks(
+            &opened,
+            &env,
+            &int_parent1,
+            "existing-admin",
+            tip,
+            &committer,
+            &opened.effective_records,
+            &WorktreeSetupHooks::default(),
+        )
+        .expect_err("collision must fail setup");
+        assert!(matches!(err1, PublishMergeError::Other(ref m) if m.contains("already exists")));
+        assert!(
+            !int_parent1.exists(),
+            "owned temp parent should be cleaned up"
+        );
+        assert_eq!(
+            fs::read(existing_admin.join("sentinel.txt")).unwrap(),
+            b"keep-existing\n",
+            "preexisting admin registration must never be deleted on setup failure"
+        );
+
+        // 2. Preexisting symlink at `<int_name>` and its target are preserved.
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"outside-data\n").unwrap();
+        let symlink_admin = worktrees_dir.join("symlink-admin");
+        symlink(&outside, &symlink_admin).unwrap();
+
+        let int_parent2 = create_private_temp_dir(tmp.path(), "int-2-").unwrap();
+        let err2 = setup_integration_worktree_with_hooks(
+            &opened,
+            &env,
+            &int_parent2,
+            "symlink-admin",
+            tip,
+            &committer,
+            &opened.effective_records,
+            &WorktreeSetupHooks::default(),
+        )
+        .expect_err("symlink collision must fail setup");
+        assert!(matches!(err2, PublishMergeError::Other(ref m) if m.contains("already exists")));
+        assert!(!int_parent2.exists());
+        assert!(
+            fs::symlink_metadata(&symlink_admin)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read(outside.join("keep.txt")).unwrap(),
+            b"outside-data\n"
+        );
+
+        // 3. Preflight failure (invalid target commit) before ownership also preserves existing admin.
+        let int_parent3 = create_private_temp_dir(tmp.path(), "int-3-").unwrap();
+        let err3 = setup_integration_worktree_with_hooks(
+            &opened,
+            &env,
+            &int_parent3,
+            "existing-admin",
+            oid(0xaa),
+            &committer,
+            &opened.effective_records,
+            &WorktreeSetupHooks::default(),
+        )
+        .expect_err("invalid commit must fail setup");
+        assert!(matches!(err3, PublishMergeError::Other(_)));
+        assert!(!int_parent3.exists());
+        assert_eq!(
+            fs::read(existing_admin.join("sentinel.txt")).unwrap(),
+            b"keep-existing\n"
+        );
+    }
+
+    #[test]
+    fn merge_setup_error_removes_owned_admin_and_preserves_replaced_or_locked_admin() {
+        use std::os::unix::fs::symlink;
+
+        let (tmp, opened, env, tip, committer) = init_merge_setup_fixture();
+        let worktrees_dir = opened.common_dir.join("worktrees");
+
+        // 1. Post-creation failure with unchanged owned admin cleans up BOTH admin and tempdir.
+        let int_parent1 = create_private_temp_dir(tmp.path(), "int-owned-").unwrap();
+        let fail_materialize = || Err("simulated post-create failure".to_string());
+        let err1 = setup_integration_worktree_with_hooks(
+            &opened,
+            &env,
+            &int_parent1,
+            "owned-cleanup",
+            tip,
+            &committer,
+            &opened.effective_records,
+            &WorktreeSetupHooks {
+                before_materialize: Some(&fail_materialize),
+                before_final_verify: None,
+            },
+        )
+        .expect_err("hook failure must abort setup");
+        assert!(
+            matches!(err1, PublishMergeError::Other(ref m) if m.contains("simulated post-create failure"))
+        );
+        assert!(!int_parent1.exists());
+        assert!(
+            !worktrees_dir.join("owned-cleanup").exists(),
+            "owned admin registration with matching identity should be cleaned up"
+        );
+
+        // 2. Post-creation failure when admin dir was replaced by another directory preserves replacement.
+        let int_parent2 = create_private_temp_dir(tmp.path(), "int-replaced-").unwrap();
+        let admin2 = worktrees_dir.join("replaced-admin");
+        let moved2 = tmp.path().join("moved-admin2");
+        let swap_admin_dir = || {
+            fs::rename(&admin2, &moved2).map_err(|e| e.to_string())?;
+            fs::create_dir(&admin2).map_err(|e| e.to_string())?;
+            fs::write(admin2.join("replacement.txt"), b"new-owner\n").map_err(|e| e.to_string())
+        };
+        let err2 = setup_integration_worktree_with_hooks(
+            &opened,
+            &env,
+            &int_parent2,
+            "replaced-admin",
+            tip,
+            &committer,
+            &opened.effective_records,
+            &WorktreeSetupHooks {
+                before_materialize: Some(&swap_admin_dir),
+                before_final_verify: None,
+            },
+        )
+        .expect_err("swapped admin must fail final verification");
+        assert!(matches!(err2, PublishMergeError::Other(_)));
+        assert!(!int_parent2.exists());
+        assert_eq!(
+            fs::read(admin2.join("replacement.txt")).unwrap(),
+            b"new-owner\n",
+            "replacement admin registration must be preserved"
+        );
+        // Materialization and index stayed pinned to our original moved inode!
+        assert!(moved2.join("HEAD").is_file());
+        assert!(moved2.join("index").is_file());
+        assert!(!admin2.join("index").exists());
+
+        // 3. Post-creation failure when admin dir was replaced by a symlink preserves symlink & target.
+        let int_parent3 = create_private_temp_dir(tmp.path(), "int-sym-").unwrap();
+        let admin3 = worktrees_dir.join("sym-replaced-admin");
+        let moved3 = tmp.path().join("moved-admin3");
+        let outside = tmp.path().join("outside-sym");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"keep-outside\n").unwrap();
+        let swap_admin_symlink = || {
+            fs::rename(&admin3, &moved3).map_err(|e| e.to_string())?;
+            symlink(&outside, &admin3).map_err(|e| e.to_string())
+        };
+        let err3 = setup_integration_worktree_with_hooks(
+            &opened,
+            &env,
+            &int_parent3,
+            "sym-replaced-admin",
+            tip,
+            &committer,
+            &opened.effective_records,
+            &WorktreeSetupHooks {
+                before_materialize: Some(&swap_admin_symlink),
+                before_final_verify: None,
+            },
+        )
+        .expect_err("symlinked admin swap must fail final verification");
+        assert!(matches!(err3, PublishMergeError::Other(_)));
+        assert!(!int_parent3.exists());
+        assert!(
+            fs::symlink_metadata(&admin3)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read(outside.join("keep.txt")).unwrap(),
+            b"keep-outside\n"
+        );
+        assert!(
+            !outside.join("index").exists(),
+            "index must never be written into swapped symlink target"
+        );
+        assert!(moved3.join("index").is_file());
+
+        // 4. Post-creation failure when admin dir was locked preserves the locked registration.
+        let int_parent4 = create_private_temp_dir(tmp.path(), "int-locked-").unwrap();
+        let admin4 = worktrees_dir.join("locked-admin");
+        let lock_and_fail = || {
+            fs::write(admin4.join("locked"), b"busy\n").map_err(|e| e.to_string())?;
+            Err("fail after lock".to_string())
+        };
+        let err4 = setup_integration_worktree_with_hooks(
+            &opened,
+            &env,
+            &int_parent4,
+            "locked-admin",
+            tip,
+            &committer,
+            &opened.effective_records,
+            &WorktreeSetupHooks {
+                before_materialize: None,
+                before_final_verify: Some(&lock_and_fail),
+            },
+        )
+        .expect_err("hook failure must abort setup");
+        assert!(matches!(err4, PublishMergeError::Other(_)));
+        assert!(!int_parent4.exists());
+        assert!(
+            admin4.join("locked").is_file(),
+            "locked admin registration must be preserved by shared removal boundary"
+        );
     }
 }
