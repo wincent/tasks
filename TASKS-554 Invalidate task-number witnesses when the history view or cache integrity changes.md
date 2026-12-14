@@ -1,6 +1,6 @@
 # TASKS-554: Invalidate task-number witnesses when the history view or cache integrity changes
 
-Status: open
+Status: active
 
 ## Description
 
