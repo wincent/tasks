@@ -481,31 +481,160 @@ fn diff_tree_entries(
     Ok(diff)
 }
 
-fn find_tree_entry_in_bytes(
-    tree_bytes: &[u8],
-    kind: gix::hash::Kind,
-    name: &BStr,
-    want_tree: bool,
-) -> Result<Option<(gix::ObjectId, gix::objs::tree::EntryMode)>, SparseMergeError> {
-    for item in gix::objs::TreeRefIter::from_bytes(tree_bytes, kind) {
-        let entry =
-            item.map_err(|e| SparseMergeError::Other(format!("decode target tree: {e}")))?;
-        if entry.filename == name && entry.mode.is_tree() == want_tree {
-            return Ok(Some((entry.oid.to_owned(), entry.mode)));
-        }
+#[derive(Debug, Clone, Copy)]
+struct DecodedTreeEntry {
+    name_start: usize,
+    name_len: usize,
+    mode: gix::objs::tree::EntryMode,
+}
+
+impl DecodedTreeEntry {
+    fn name<'a>(&self, raw: &'a [u8]) -> &'a BStr {
+        raw[self.name_start..self.name_start + self.name_len].as_bstr()
     }
-    Ok(None)
+
+    fn oid(&self, raw: &[u8], kind: gix::hash::Kind) -> gix::ObjectId {
+        let start = self.name_start + self.name_len + 1;
+        let end = start + kind.len_in_bytes();
+        gix::ObjectId::from_bytes_or_panic(&raw[start..end])
+    }
+}
+
+struct DecodedDir {
+    raw: Vec<u8>,
+    entries: Vec<DecodedTreeEntry>,
+    /// Indices into `entries` for blob entries whose filename matches
+    /// `.gitattributes` case-insensitively.
+    gitattributes: Vec<usize>,
+}
+
+impl DecodedDir {
+    fn decode(raw: Vec<u8>, kind: gix::hash::Kind) -> Result<(Self, usize), SparseMergeError> {
+        let mut entries = Vec::new();
+        let mut gitattributes = Vec::new();
+        let mut decoded_entries = 0usize;
+        let hash_len = kind.len_in_bytes();
+
+        {
+            let mut prev: Option<(&BStr, bool)> = None;
+            let mut seen_names: HashSet<&[u8]> = HashSet::new();
+            let mut iter = gix::objs::TreeRefIter::from_bytes(&raw, kind);
+            while let Some(item) = iter.next() {
+                let entry =
+                    item.map_err(|e| SparseMergeError::Other(format!("decode target tree: {e}")))?;
+                decoded_entries += 1;
+                if let Some((prev_name, prev_is_tree)) = prev {
+                    if gix::objs::tree::name_order(
+                        prev_name,
+                        prev_is_tree,
+                        entry.filename,
+                        entry.mode.is_tree(),
+                    ) != Ordering::Less
+                    {
+                        return Err(SparseMergeError::Other(format!(
+                            "malformed target tree: entries are not strictly sorted at \"{}\"",
+                            entry.filename
+                        )));
+                    }
+                }
+                prev = Some((entry.filename, entry.mode.is_tree()));
+                if !seen_names.insert(entry.filename.as_bytes()) {
+                    return Err(SparseMergeError::Other(format!(
+                        "malformed target tree: duplicate entry name \"{}\"",
+                        entry.filename
+                    )));
+                }
+
+                let next_offset = iter.offset_to_next_entry(&raw);
+                let oid_start = next_offset.checked_sub(hash_len).ok_or_else(|| {
+                    SparseMergeError::Other("decode target tree: truncated oid".to_string())
+                })?;
+                let name_end = oid_start.checked_sub(1).ok_or_else(|| {
+                    SparseMergeError::Other("decode target tree: missing NUL delimiter".to_string())
+                })?;
+                let name_start = name_end.checked_sub(entry.filename.len()).ok_or_else(|| {
+                    SparseMergeError::Other(
+                        "decode target tree: invalid filename offset".to_string(),
+                    )
+                })?;
+                debug_assert_eq!(&raw[name_start..name_end], entry.filename.as_bytes());
+                debug_assert_eq!(&raw[oid_start..next_offset], entry.oid.as_bytes());
+
+                let idx = entries.len();
+                if entry.mode.kind() == EntryKind::Blob
+                    && entry.filename.eq_ignore_ascii_case(b".gitattributes")
+                {
+                    gitattributes.push(idx);
+                }
+                entries.push(DecodedTreeEntry {
+                    name_start,
+                    name_len: entry.filename.len(),
+                    mode: entry.mode,
+                });
+            }
+        }
+
+        Ok((
+            Self {
+                raw,
+                entries,
+                gitattributes,
+            },
+            decoded_entries,
+        ))
+    }
+
+    fn find(
+        &self,
+        name: &BStr,
+        want_tree: bool,
+        kind: gix::hash::Kind,
+    ) -> (Option<(gix::ObjectId, gix::objs::tree::EntryMode)>, usize) {
+        let mut comparisons = 0usize;
+        let found = self
+            .entries
+            .binary_search_by(|entry| {
+                comparisons += 1;
+                gix::objs::tree::name_order(
+                    entry.name(&self.raw),
+                    entry.mode.is_tree(),
+                    name,
+                    want_tree,
+                )
+            })
+            .ok()
+            .and_then(|idx| {
+                let entry = self.entries[idx];
+                if entry.name(&self.raw) == name && entry.mode.is_tree() == want_tree {
+                    Some((entry.oid(&self.raw, kind), entry.mode))
+                } else {
+                    None
+                }
+            });
+        (found, comparisons)
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TreeLookupStats {
+    tree_reads: usize,
+    decoded_entries: usize,
+    lookup_comparisons: usize,
 }
 
 /// On-demand cached directory reader for a single target tree.
-/// Reads only ancestor tree objects along queried paths iteratively (without
-/// call-stack recursion) instead of unpacking the full repository tree with
-/// `index_from_tree`.
+/// Reads and decodes each visited ancestor tree object once (iteratively,
+/// without call-stack recursion) and reuses binary-searchable decoded entries
+/// across leaf, subtree, and `.gitattributes` lookups instead of unpacking the
+/// full repository tree with `index_from_tree` or rescanning parents linearly.
 struct TreeLookupCache<'repo> {
     repo: &'repo gix::Repository,
     root_id: gix::ObjectId,
     protect: gix::validate::path::component::Options,
-    dirs: HashMap<BString, Option<Vec<u8>>>,
+    dirs: HashMap<BString, Option<DecodedDir>>,
+    #[cfg(test)]
+    stats: TreeLookupStats,
 }
 
 impl<'repo> TreeLookupCache<'repo> {
@@ -519,10 +648,29 @@ impl<'repo> TreeLookupCache<'repo> {
             root_id,
             protect,
             dirs: HashMap::new(),
+            #[cfg(test)]
+            stats: TreeLookupStats::default(),
         }
     }
 
-    fn dir_tree_bytes(&mut self, dir: &BStr) -> Result<Option<&[u8]>, SparseMergeError> {
+    #[cfg(test)]
+    fn record_tree_decode(&mut self, decoded_entries: usize) {
+        self.stats.tree_reads += 1;
+        self.stats.decoded_entries += decoded_entries;
+    }
+
+    #[cfg(not(test))]
+    fn record_tree_decode(&mut self, _decoded_entries: usize) {}
+
+    #[cfg(test)]
+    fn record_lookup_comparisons(&mut self, comparisons: usize) {
+        self.stats.lookup_comparisons += comparisons;
+    }
+
+    #[cfg(not(test))]
+    fn record_lookup_comparisons(&mut self, _comparisons: usize) {}
+
+    fn dir_entries(&mut self, dir: &BStr) -> Result<Option<&DecodedDir>, SparseMergeError> {
         if !self.dirs.contains_key(dir) {
             let mut missing: Vec<&BStr> = Vec::new();
             let mut cur = dir;
@@ -544,31 +692,38 @@ impl<'repo> TreeLookupCache<'repo> {
                         .repo
                         .find_tree(self.root_id)
                         .map_err(|e| SparseMergeError::Other(format!("read target tree: {e}")))?;
-                    Some(std::mem::take(&mut tree.data))
+                    let (decoded, decoded_entries) =
+                        DecodedDir::decode(std::mem::take(&mut tree.data), kind)?;
+                    self.record_tree_decode(decoded_entries);
+                    Some(decoded)
                 } else {
                     let (parent, name) = match prefix.rfind_byte(b'/') {
                         Some(pos) => (prefix[..pos].as_bstr(), prefix[pos + 1..].as_bstr()),
                         None => (BStr::new(b""), prefix),
                     };
-                    let child_oid = if let Some(parent_bytes) =
-                        self.dirs.get(parent).and_then(|v| v.as_deref())
-                    {
-                        match find_tree_entry_in_bytes(parent_bytes, kind, name, true)? {
-                            Some((oid, mode)) => {
-                                validate_tree_entry(name, mode, parent, self.protect)?;
-                                Some(oid)
-                            }
-                            None => None,
+                    let (found, comparisons) =
+                        if let Some(parent_dir) = self.dirs.get(parent).and_then(|v| v.as_ref()) {
+                            parent_dir.find(name, true, kind)
+                        } else {
+                            (None, 0)
+                        };
+                    self.record_lookup_comparisons(comparisons);
+                    let child_oid = match found {
+                        Some((oid, mode)) => {
+                            validate_tree_entry(name, mode, parent, self.protect)?;
+                            Some(oid)
                         }
-                    } else {
-                        None
+                        None => None,
                     };
                     match child_oid {
                         Some(oid) => {
                             let mut tree = self.repo.find_tree(oid).map_err(|e| {
                                 SparseMergeError::Other(format!("read target subtree: {e}"))
                             })?;
-                            Some(std::mem::take(&mut tree.data))
+                            let (decoded, decoded_entries) =
+                                DecodedDir::decode(std::mem::take(&mut tree.data), kind)?;
+                            self.record_tree_decode(decoded_entries);
+                            Some(decoded)
                         }
                         None => None,
                     }
@@ -576,7 +731,7 @@ impl<'repo> TreeLookupCache<'repo> {
                 self.dirs.insert(prefix.to_owned(), loaded);
             }
         }
-        Ok(self.dirs.get(dir).and_then(|v| v.as_deref()))
+        Ok(self.dirs.get(dir).and_then(|v| v.as_ref()))
     }
 
     fn lookup_leaf(&mut self, path: &BStr) -> Result<Option<TreeEntry>, SparseMergeError> {
@@ -585,10 +740,14 @@ impl<'repo> TreeLookupCache<'repo> {
             Some(pos) => (path[..pos].as_bstr(), path[pos + 1..].as_bstr()),
             None => (BStr::new(b""), path),
         };
-        let Some(parent_bytes) = self.dir_tree_bytes(parent)? else {
-            return Ok(None);
+        let (found, comparisons) = {
+            let Some(parent_dir) = self.dir_entries(parent)? else {
+                return Ok(None);
+            };
+            parent_dir.find(name, false, kind)
         };
-        let Some((id, mode)) = find_tree_entry_in_bytes(parent_bytes, kind, name, false)? else {
+        self.record_lookup_comparisons(comparisons);
+        let Some((id, mode)) = found else {
             return Ok(None);
         };
         validate_tree_entry(name, mode, parent, self.protect)?;
@@ -619,37 +778,29 @@ impl<'repo> TreeLookupCache<'repo> {
                 if !visited_dirs.insert(dir_bstr.to_owned()) {
                     break;
                 }
-                if let Some(tree_bytes) = self.dir_tree_bytes(dir_bstr)? {
-                    for item in gix::objs::TreeRefIter::from_bytes(tree_bytes, kind) {
-                        let entry = item.map_err(|e| {
-                            SparseMergeError::Other(format!("decode target tree: {e}"))
-                        })?;
-                        if entry.mode.kind() != EntryKind::Blob {
+                if let Some(decoded_dir) = self.dir_entries(dir_bstr)? {
+                    for &idx in &decoded_dir.gitattributes {
+                        let entry = decoded_dir.entries[idx];
+                        let name = entry.name(&decoded_dir.raw);
+                        if !ignore_case && name != b".gitattributes" {
                             continue;
                         }
-                        let is_gitattributes = if ignore_case {
-                            entry.filename.eq_ignore_ascii_case(b".gitattributes")
-                        } else {
-                            entry.filename == b".gitattributes"
-                        };
-                        if is_gitattributes {
-                            if entry.mode != entry.mode.normalized() {
-                                let mut mode_buf = [0u8; 6];
-                                let mode_str = entry.mode.as_bytes(&mut mode_buf);
-                                let display_path = join_entry_path(dir_bstr, entry.filename);
-                                return Err(SparseMergeError::Other(format!(
-                                    "invalid tree entry mode \"{mode_str}\" at \"{display_path}\""
-                                )));
-                            }
-                            let attr_path = join_entry_path(dir_bstr, entry.filename);
-                            attr_index.dangerously_push_entry(
-                                Stat::default(),
-                                entry.oid.to_owned(),
-                                Flags::empty(),
-                                Mode::FILE,
-                                attr_path.as_bstr(),
-                            );
+                        if entry.mode != entry.mode.normalized() {
+                            let mut mode_buf = [0u8; 6];
+                            let mode_str = entry.mode.as_bytes(&mut mode_buf);
+                            let display_path = join_entry_path(dir_bstr, name);
+                            return Err(SparseMergeError::Other(format!(
+                                "invalid tree entry mode \"{mode_str}\" at \"{display_path}\""
+                            )));
                         }
+                        let attr_path = join_entry_path(dir_bstr, name);
+                        attr_index.dangerously_push_entry(
+                            Stat::default(),
+                            entry.oid(&decoded_dir.raw, kind),
+                            Flags::empty(),
+                            Mode::FILE,
+                            attr_path.as_bstr(),
+                        );
                     }
                 }
                 if dir.is_empty() {
@@ -1219,6 +1370,8 @@ struct SparsePlan {
     after_attr_index: gix::index::State,
     /// Whether at least one selected regular file will be materialized to disk.
     has_regular_writes: bool,
+    #[cfg(test)]
+    lookup_stats: TreeLookupStats,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1809,6 +1962,8 @@ fn plan_sparse_transition(
         replace_dirs,
         after_attr_index,
         has_regular_writes,
+        #[cfg(test)]
+        lookup_stats: after_tree_cache.stats,
     })
 }
 
@@ -3212,6 +3367,28 @@ mod tests {
                 .build_attr_index([BStr::new(b"file.txt")], false)
                 .is_err()
         );
+        let unsorted_target = write_raw_tree_bytes(
+            &repo,
+            &[(b"100644", b"z.txt", blob), (b"100644", b"a.txt", blob)],
+        );
+        assert!(
+            TreeLookupCache::new(&repo, unsorted_target, protect)
+                .lookup_leaf(BStr::new(b"a.txt"))
+                .is_err()
+        );
+        let dup_target = write_raw_tree_bytes(
+            &repo,
+            &[
+                (b"100644", b"a", blob),
+                (b"100644", b"a-b", blob),
+                (b"40000", b"a", leaf_tree),
+            ],
+        );
+        assert!(
+            TreeLookupCache::new(&repo, dup_target, protect)
+                .lookup_leaf(BStr::new(b"a"))
+                .is_err()
+        );
 
         // 2. check_staged_vs_baseline rejects malformed baseline trees.
         let empty_idx = gix::index::State::new(repo.object_hash());
@@ -3603,5 +3780,462 @@ mod tests {
             .unwrap();
 
         handle.join().unwrap();
+    }
+
+    struct WideSparseFixture {
+        _tmp: tempfile::TempDir,
+        repo_dir: std::path::PathBuf,
+        env: crate::discovery::DiscoveryEnv,
+        tree_id: gix::ObjectId,
+        file_blob: gix::ObjectId,
+        untouched_blob: gix::ObjectId,
+        wide_entry_count: usize,
+    }
+
+    fn build_wide_sparse_fixture(file_count: usize, initially_omitted: bool) -> WideSparseFixture {
+        use gix::objs::tree::Entry as TreeEntryObj;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let repo = gix::init(&repo_dir).unwrap();
+
+        let file_blob = repo.write_blob(b"line1\nline2\n").unwrap().detach();
+        let attrs_blob = repo.write_blob(b"*.txt text eol=crlf\n").unwrap().detach();
+        let untouched_blob = repo.write_blob(b"untouched\n").unwrap().detach();
+        // Deliberately missing subtree OID: reading it would fail.
+        let missing_subtree_oid = gix::ObjectId::Sha1([0xde; 20]);
+
+        let mut wide_entries = Vec::with_capacity(file_count + 1);
+        wide_entries.push(TreeEntryObj {
+            mode: EntryKind::Blob.into(),
+            filename: ".gitattributes".into(),
+            oid: attrs_blob,
+        });
+        for i in 0..file_count {
+            wide_entries.push(TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: format!("file_{i:04}.txt").into(),
+                oid: file_blob,
+            });
+        }
+        let wide_entry_count = wide_entries.len();
+        let wide_tree = write_raw_tree(&repo, wide_entries);
+        let tree_id = write_raw_tree(
+            &repo,
+            vec![
+                TreeEntryObj {
+                    mode: EntryKind::Tree.into(),
+                    filename: "untouched".into(),
+                    oid: missing_subtree_oid,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Tree.into(),
+                    filename: "wide".into(),
+                    oid: wide_tree,
+                },
+            ],
+        );
+
+        let git_dir = repo.git_dir();
+        let mut config = fs::read_to_string(git_dir.join("config")).unwrap();
+        config.push_str("\n[core]\n\tsparseCheckout = true\n\tsparseCheckoutCone = true\n");
+        fs::write(git_dir.join("config"), config).unwrap();
+        fs::create_dir_all(git_dir.join("info")).unwrap();
+
+        let mut idx_state = gix::index::State::new(repo.object_hash());
+        idx_state.dangerously_push_entry(
+            Stat::default(),
+            untouched_blob,
+            Flags::SKIP_WORKTREE | Flags::EXTENDED,
+            Mode::FILE,
+            BStr::new(b"untouched/deep.txt"),
+        );
+
+        let wide_flags = if initially_omitted {
+            Flags::SKIP_WORKTREE | Flags::EXTENDED
+        } else {
+            Flags::empty()
+        };
+        if !initially_omitted {
+            fs::create_dir_all(repo_dir.join("wide")).unwrap();
+            fs::write(
+                repo_dir.join("wide/.gitattributes"),
+                b"*.txt text eol=crlf\n",
+            )
+            .unwrap();
+        }
+        idx_state.dangerously_push_entry(
+            Stat::default(),
+            attrs_blob,
+            wide_flags,
+            Mode::FILE,
+            BStr::new(b"wide/.gitattributes"),
+        );
+        for i in 0..file_count {
+            let rel = format!("wide/file_{i:04}.txt");
+            if !initially_omitted {
+                fs::write(repo_dir.join(&rel), b"line1\r\nline2\r\n").unwrap();
+            }
+            idx_state.dangerously_push_entry(
+                Stat::default(),
+                file_blob,
+                wide_flags,
+                Mode::FILE,
+                BStr::new(rel.as_bytes()),
+            );
+        }
+        idx_state.sort_entries();
+        let mut idx_file = gix::index::File::from_state(idx_state, repo.index_path());
+        idx_file
+            .write(Default::default(), Default::default())
+            .unwrap();
+
+        let env = test_env(tmp.path());
+        WideSparseFixture {
+            _tmp: tmp,
+            repo_dir,
+            env,
+            tree_id,
+            file_blob,
+            untouched_blob,
+            wide_entry_count,
+        }
+    }
+
+    #[test]
+    fn plan_sparse_transition_wide_expansion_scales_subquadratically() {
+        use crate::discovery::{OpenHooks, open_fail_closed};
+
+        let run_expansion = |file_count: usize| -> TreeLookupStats {
+            let fx = build_wide_sparse_fixture(file_count, true);
+            fs::write(
+                fx.repo_dir.join(".git/info/sparse-checkout"),
+                b"/*\n!/*/\n/wide/\n",
+            )
+            .unwrap();
+            let opened = open_fail_closed(&fx.repo_dir, &fx.env, &OpenHooks::default()).unwrap();
+            let current_index = opened.repo.open_index().unwrap();
+            let plan = plan_sparse_transition(
+                &opened,
+                &opened.repo,
+                &fx.repo_dir,
+                fx.tree_id,
+                fx.tree_id,
+                &current_index,
+                false,
+            )
+            .unwrap();
+            let stats = plan.lookup_stats;
+
+            // Only root (2 entries) and `wide` (file_count + 1 entries) are read and decoded once.
+            assert_eq!(stats.tree_reads, 2);
+            assert_eq!(stats.decoded_entries, 2 + fx.wide_entry_count);
+
+            apply_sparse_plan(&opened, &fx.repo_dir, &current_index, &plan).unwrap();
+
+            // Verify `.gitattributes` (eol=crlf), materialized files, untouched subtree, and flags.
+            assert_eq!(
+                fs::read(fx.repo_dir.join("wide/file_0000.txt")).unwrap(),
+                b"line1\r\nline2\r\n"
+            );
+            assert_eq!(
+                fs::read(
+                    fx.repo_dir
+                        .join(format!("wide/file_{:04}.txt", file_count - 1))
+                )
+                .unwrap(),
+                b"line1\r\nline2\r\n"
+            );
+            assert!(!fx.repo_dir.join("untouched").exists());
+
+            let updated_idx = opened.repo.open_index().unwrap();
+            let expanded = updated_idx
+                .entry_by_path(BStr::new(b"wide/file_0000.txt"))
+                .unwrap();
+            assert_eq!(expanded.id, fx.file_blob);
+            assert!(!expanded.flags.contains(Flags::SKIP_WORKTREE));
+            let omitted = updated_idx
+                .entry_by_path(BStr::new(b"untouched/deep.txt"))
+                .unwrap();
+            assert_eq!(omitted.id, fx.untouched_blob);
+            assert!(omitted.flags.contains(Flags::SKIP_WORKTREE));
+
+            stats
+        };
+
+        let small = run_expansion(64);
+        let large = run_expansion(512);
+
+        // Scaling N by 8x would grow quadratic scans by ~64x; cached decoded
+        // lookups keep decodes linear (~8x) and comparisons O(N log N) (<16x).
+        assert!(
+            large.decoded_entries < small.decoded_entries * 9,
+            "decoded_entries grew superlinearly: small={small:?}, large={large:?}"
+        );
+        assert!(
+            large.lookup_comparisons < small.lookup_comparisons * 16,
+            "lookup_comparisons grew quadratically: small={small:?}, large={large:?}"
+        );
+    }
+
+    #[test]
+    fn plan_sparse_transition_wide_contraction_avoids_quadratic_tree_decoding() {
+        use crate::discovery::{OpenHooks, open_fail_closed};
+
+        let file_count = 256;
+        let fx = build_wide_sparse_fixture(file_count, false);
+        fs::write(fx.repo_dir.join(".git/info/sparse-checkout"), b"/*\n!/*/\n").unwrap();
+
+        let opened = open_fail_closed(&fx.repo_dir, &fx.env, &OpenHooks::default()).unwrap();
+        let current_index = opened.repo.open_index().unwrap();
+        let plan = plan_sparse_transition(
+            &opened,
+            &opened.repo,
+            &fx.repo_dir,
+            fx.tree_id,
+            fx.tree_id,
+            &current_index,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(plan.lookup_stats.tree_reads, 2);
+        assert_eq!(plan.lookup_stats.decoded_entries, 2 + fx.wide_entry_count);
+        // Binary search over ~257 entries uses at most ~10 comparisons per lookup.
+        assert!(
+            plan.lookup_stats.lookup_comparisons <= fx.wide_entry_count * 12,
+            "unexpected lookup comparison count during wide contraction: {:?}",
+            plan.lookup_stats
+        );
+
+        apply_sparse_plan(&opened, &fx.repo_dir, &current_index, &plan).unwrap();
+        assert!(!fx.repo_dir.join("wide").exists());
+        assert!(!fx.repo_dir.join("untouched").exists());
+
+        let updated_idx = opened.repo.open_index().unwrap();
+        let contracted = updated_idx
+            .entry_by_path(BStr::new(b"wide/file_0000.txt"))
+            .unwrap();
+        assert!(contracted.flags.contains(Flags::SKIP_WORKTREE));
+        let omitted = updated_idx
+            .entry_by_path(BStr::new(b"untouched/deep.txt"))
+            .unwrap();
+        assert!(omitted.flags.contains(Flags::SKIP_WORKTREE));
+    }
+
+    #[test]
+    fn tree_lookup_cache_wide_sibling_dirs_for_attributes_scales_subquadratically() {
+        use gix::objs::tree::Entry as TreeEntryObj;
+
+        let run_sibling_attrs = |dir_count: usize| -> TreeLookupStats {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut repo = gix::init(tmp.path().join("repo")).unwrap();
+            repo.objects.enable_object_memory();
+
+            let file_blob = ObjWrite::write_buf(&repo, gix::objs::Kind::Blob, b"body\n").unwrap();
+            let root_attr =
+                ObjWrite::write_buf(&repo, gix::objs::Kind::Blob, b"*.txt text\n").unwrap();
+            let parent_attr =
+                ObjWrite::write_buf(&repo, gix::objs::Kind::Blob, b"*.txt eol=lf\n").unwrap();
+            let child_attr =
+                ObjWrite::write_buf(&repo, gix::objs::Kind::Blob, b"*.txt -text\n").unwrap();
+            let upper_attr =
+                ObjWrite::write_buf(&repo, gix::objs::Kind::Blob, b"*.txt binary\n").unwrap();
+            let missing_subtree_oid = gix::ObjectId::Sha1([0xef; 20]);
+
+            let mut sibling_entries = Vec::with_capacity(dir_count + 2);
+            sibling_entries.push(TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: ".gitattributes".into(),
+                oid: parent_attr,
+            });
+            sibling_entries.push(TreeEntryObj {
+                mode: EntryKind::Tree.into(),
+                filename: "untouched".into(),
+                oid: missing_subtree_oid,
+            });
+
+            let mut paths = Vec::with_capacity(dir_count);
+            let mut expected_child_entries = 0usize;
+            for i in 0..dir_count {
+                let mut child_entries = vec![TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "leaf.txt".into(),
+                    oid: file_blob,
+                }];
+                if i == 0 {
+                    child_entries.push(TreeEntryObj {
+                        mode: EntryKind::Blob.into(),
+                        filename: ".gitattributes".into(),
+                        oid: child_attr,
+                    });
+                } else if i == 1 {
+                    child_entries.push(TreeEntryObj {
+                        mode: EntryKind::Blob.into(),
+                        filename: ".GITATTRIBUTES".into(),
+                        oid: upper_attr,
+                    });
+                }
+                expected_child_entries += child_entries.len();
+                let child_tree = write_raw_tree(&repo, child_entries);
+                let dir_name = format!("d_{i:04}");
+                paths.push(BString::from(format!("siblings/{dir_name}/leaf.txt")));
+                sibling_entries.push(TreeEntryObj {
+                    mode: EntryKind::Tree.into(),
+                    filename: dir_name.into(),
+                    oid: child_tree,
+                });
+            }
+
+            let sibling_entry_count = sibling_entries.len();
+            let siblings_tree = write_raw_tree(&repo, sibling_entries);
+            let root_tree = write_raw_tree(
+                &repo,
+                vec![
+                    TreeEntryObj {
+                        mode: EntryKind::Blob.into(),
+                        filename: ".gitattributes".into(),
+                        oid: root_attr,
+                    },
+                    TreeEntryObj {
+                        mode: EntryKind::Tree.into(),
+                        filename: "siblings".into(),
+                        oid: siblings_tree,
+                    },
+                ],
+            );
+
+            // Case-sensitive attribute lookup.
+            let mut cache = TreeLookupCache::new(&repo, root_tree, test_protect_options());
+            let exact_idx = cache
+                .build_attr_index(paths.iter().map(|p| p.as_bstr()), false)
+                .unwrap();
+            let exact_attrs: Vec<(BString, gix::ObjectId)> = exact_idx
+                .entries()
+                .iter()
+                .map(|e| (e.path(&exact_idx).to_owned(), e.id))
+                .collect();
+            assert_eq!(
+                exact_attrs,
+                vec![
+                    (BString::from(".gitattributes"), root_attr),
+                    (BString::from("siblings/.gitattributes"), parent_attr),
+                    (BString::from("siblings/d_0000/.gitattributes"), child_attr),
+                ]
+            );
+            let stats = cache.stats;
+            assert_eq!(stats.tree_reads, 2 + dir_count);
+            assert_eq!(
+                stats.decoded_entries,
+                2 + sibling_entry_count + expected_child_entries
+            );
+
+            // Case-insensitive attribute lookup reuses cached decoded dirs with zero extra decodes.
+            let fold_idx = cache
+                .build_attr_index(paths.iter().map(|p| p.as_bstr()), true)
+                .unwrap();
+            let fold_attrs: Vec<(BString, gix::ObjectId)> = fold_idx
+                .entries()
+                .iter()
+                .map(|e| (e.path(&fold_idx).to_owned(), e.id))
+                .collect();
+            assert_eq!(
+                fold_attrs,
+                vec![
+                    (BString::from(".gitattributes"), root_attr),
+                    (BString::from("siblings/.gitattributes"), parent_attr),
+                    (BString::from("siblings/d_0000/.gitattributes"), child_attr),
+                    (BString::from("siblings/d_0001/.GITATTRIBUTES"), upper_attr),
+                ]
+            );
+            assert_eq!(cache.stats.tree_reads, stats.tree_reads);
+            assert_eq!(cache.stats.decoded_entries, stats.decoded_entries);
+
+            stats
+        };
+
+        let small = run_sibling_attrs(32);
+        let large = run_sibling_attrs(256);
+
+        assert!(
+            large.decoded_entries < small.decoded_entries * 9,
+            "sibling dir decoded_entries grew superlinearly: small={small:?}, large={large:?}"
+        );
+        assert!(
+            large.lookup_comparisons < small.lookup_comparisons * 16,
+            "sibling dir lookup_comparisons grew quadratically: small={small:?}, large={large:?}"
+        );
+    }
+
+    #[test]
+    fn tree_lookup_cache_preserves_exact_case_and_file_dir_distinction() {
+        use gix::objs::tree::Entry as TreeEntryObj;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut repo = gix::init(tmp.path().join("repo")).unwrap();
+        repo.objects.enable_object_memory();
+
+        let upper_blob = ObjWrite::write_buf(&repo, gix::objs::Kind::Blob, b"UPPER\n").unwrap();
+        let lower_blob = ObjWrite::write_buf(&repo, gix::objs::Kind::Blob, b"lower\n").unwrap();
+        let child_tree = write_raw_tree(
+            &repo,
+            vec![TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: "inside.txt".into(),
+                oid: lower_blob,
+            }],
+        );
+        let root_tree = write_raw_tree(
+            &repo,
+            vec![
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "Case.txt".into(),
+                    oid: upper_blob,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "case.txt".into(),
+                    oid: lower_blob,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Tree.into(),
+                    filename: "dir".into(),
+                    oid: child_tree,
+                },
+            ],
+        );
+
+        let mut cache = TreeLookupCache::new(&repo, root_tree, test_protect_options());
+        assert_eq!(
+            cache.lookup_leaf(BStr::new(b"Case.txt")).unwrap(),
+            Some(TreeEntry {
+                id: upper_blob,
+                mode: Mode::FILE,
+            })
+        );
+        assert_eq!(
+            cache.lookup_leaf(BStr::new(b"case.txt")).unwrap(),
+            Some(TreeEntry {
+                id: lower_blob,
+                mode: Mode::FILE,
+            })
+        );
+        assert_eq!(cache.lookup_leaf(BStr::new(b"CASE.TXT")).unwrap(), None);
+        // Directory entry is not returned as a leaf; file entry is not traversed as a directory.
+        assert_eq!(cache.lookup_leaf(BStr::new(b"dir")).unwrap(), None);
+        assert_eq!(
+            cache.lookup_leaf(BStr::new(b"case.txt/nested")).unwrap(),
+            None
+        );
+        assert_eq!(
+            cache.lookup_leaf(BStr::new(b"dir/inside.txt")).unwrap(),
+            Some(TreeEntry {
+                id: lower_blob,
+                mode: Mode::FILE,
+            })
+        );
+        assert_eq!(cache.stats.tree_reads, 2);
+        assert_eq!(cache.stats.decoded_entries, 4);
     }
 }
