@@ -1,6 +1,6 @@
 # TASKS-552: Bind worktree removal to the checkout that was audited
 
-Status: active
+Status: merged
 
 ## Description
 
