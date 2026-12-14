@@ -1,6 +1,6 @@
 # TASKS-553: Preserve ticket identity and refresh checkout state for locked store writes
 
-Status: active
+Status: merged
 
 ## Description
 
